@@ -27,7 +27,6 @@ impl ProxyHttp for Gateway {
             matched_route: None,
             path_params: HashMap::new(),
             target_instance: None,
-            gray_tag: None,
             plugins: None,
         }
     }
@@ -67,20 +66,13 @@ impl ProxyHttp for Gateway {
                 }
             }
 
-            // 3. 依据灰度标签进行过滤筛选
-            let filtered: Vec<&galax_discovery::ServiceInstance> = if let Some(tag) = ctx.gray_tag.as_deref() {
-                instances.iter().filter(|inst| inst.tags.contains(&tag.to_string())).collect()
-            } else {
-                instances.iter().collect()
-            };
-
-            if filtered.is_empty() {
+            if instances.is_empty() {
                 return Err(pingora::Error::new_str("NoAvailableInstance"));
             }
 
-            // 4. 对筛选后的列表进行无锁轮询选择
+            // 3. 对过滤筛选后的列表进行无锁轮询选择
             let idx = lb.next_index();
-            let instance = filtered[idx % filtered.len()];
+            let instance = &instances[idx % instances.len()];
 
             info!("成功挑选微服务 [{}] 后端实例: {}:{}", service_name, instance.ip, instance.port);
             let sni = if is_tls { service_name.to_string() } else { "".to_string() };
@@ -149,19 +141,17 @@ impl ProxyHttp for Gateway {
             }
         }
 
-        // 支持通过请求头 X-Gray-Tag 动态识别灰度流量
-        if let Some(tag) = headers.get("X-Gray-Tag") {
-            ctx.gray_tag = Some(tag.clone());
-        }
-
         // 检索匹配的路由规则
         let registry_guard = self.route_registry.load();
         let match_result = registry_guard.match_route(path, method, &headers);
 
         if match_result.is_none() {
-            warn!("无法为请求找到路由规则: {} {}，返回 404", method, path);
-            // 路由未找到，触发短路响应
-            let _ = galax_plugin::respond_short_circuit(session, 404, "{\"error\": \"Not Found\", \"message\": \"没有找到匹配的路由\"}").await;
+            warn!("请求匹配失败 uri: {}", req_header.uri);
+            let err_json = format!(
+                "{{\"error\": \"Not Found\", \"message\": \"请求匹配失败 uri: {}\"}}",
+                req_header.uri
+            );
+            let _ = galax_plugin::respond_short_circuit(session, 404, &err_json).await;
             return Ok(true); // 返回 Ok(true) 表示请求短路，Pingora 不再转发
         }
 

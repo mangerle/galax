@@ -12,8 +12,6 @@ pub struct GatewayCtx {
     pub path_params: HashMap<String, String>,
     /// 最终挑选出的物理服务后端实例
     pub target_instance: Option<ServiceInstance>,
-    /// 灰度发布的版本标签
-    pub gray_tag: Option<String>,
     /// 当前请求命中的所有插件链（全局 + 局部）的堆指针拷贝，后续阶段直接读取以消除 Map 查询
     pub plugins: Option<Vec<Arc<dyn GatewayPlugin>>>,
 }
