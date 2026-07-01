@@ -37,20 +37,26 @@ mod tests {
         headers.insert("X-Auth".to_string(), "Admin".to_string());
 
         // 匹配成功
-        let matched = registry.match_route("/user/profile/info", "GET", &headers);
+        let matched = registry.match_route("/user/profile/info", "GET", |n| {
+            headers.get(n).map(|s| s.as_str())
+        });
         assert!(matched.is_some());
         let (route, params) = matched.unwrap();
         assert_eq!(route.id, "user-service");
         assert_eq!(params.get("path").unwrap(), "profile/info");
 
         // 方法不匹配
-        let matched_wrong_method = registry.match_route("/user/profile/info", "POST", &headers);
+        let matched_wrong_method = registry.match_route("/user/profile/info", "POST", |n| {
+            headers.get(n).map(|s| s.as_str())
+        });
         assert!(matched_wrong_method.is_none());
 
         // 请求头不匹配
         let mut bad_headers = HashMap::new();
         bad_headers.insert("X-Auth".to_string(), "User".to_string());
-        let matched_wrong_header = registry.match_route("/user/profile/info", "GET", &bad_headers);
+        let matched_wrong_header = registry.match_route("/user/profile/info", "GET", |n| {
+            bad_headers.get(n).map(|s| s.as_str())
+        });
         assert!(matched_wrong_header.is_none());
     }
 }

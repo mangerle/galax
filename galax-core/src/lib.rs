@@ -4,6 +4,7 @@
 pub mod context;
 pub mod engine;
 pub mod syncer;
+pub mod error;
 
 pub use context::GatewayCtx;
 pub use engine::{Gateway, build_plugin_cache};
@@ -17,7 +18,7 @@ use pingora::upstreams::peer::HttpPeer;
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
 use std::time::Duration;
-use std::str::FromStr;
+use error::{respond_short_circuit, GatewayErrorResponse};
 
 #[async_trait]
 impl ProxyHttp for Gateway {
@@ -130,28 +131,24 @@ impl ProxyHttp for Gateway {
 
     /// 1. 路由检索与过滤器链驱动阶段。
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> pingora::Result<bool> {
-        let req_header = session.req_header();
-        let path = req_header.uri.path();
-        let method = req_header.method.as_str();
-
-        // 提取请求头用于路由匹配断言
-        let mut headers = HashMap::new();
-        for (k, v) in req_header.headers.iter() {
-            if let Ok(val_str) = v.to_str() {
-                headers.insert(k.to_string(), val_str.to_string());
-            }
-        }
-
-        // 检索匹配的路由规则
         let registry_guard = self.route_registry.load();
-        let match_result = registry_guard.match_route(path, method, &headers);
+
+        // 限制对 session 的不可变借用作用域，使后续短路及路径改写调用 &mut session 时不产生冲突
+        let (match_result, request_uri) = {
+            let req_header = session.req_header();
+            let path = req_header.uri.path();
+            let method = req_header.method.as_str();
+
+            // 检索匹配的路由规则 (采用闭包以延迟、按需零拷贝获取请求头，极大优化普通匹配与404性能)
+            let res = registry_guard.match_route(path, method, |name| {
+                req_header.headers.get(name).and_then(|val| val.to_str().ok())
+            });
+            (res, req_header.uri.clone())
+        };
 
         if match_result.is_none() {
-            warn!("请求匹配失败 uri: {}", req_header.uri);
-            let err_json = format!(
-                "{{\"error\": \"Not Found\", \"message\": \"请求匹配失败 uri: {}\"}}",
-                req_header.uri
-            );
+            warn!("请求匹配失败 uri: {}", request_uri);
+            let err_json = GatewayErrorResponse::new(None, "Not Found", &format!("请求匹配失败 uri: {}", request_uri));
             let _ = respond_short_circuit(session, 404, &err_json, None).await;
             return Ok(true); // 返回 Ok(true) 表示请求短路，Pingora 不再转发
         }
@@ -198,7 +195,7 @@ impl ProxyHttp for Gateway {
                     }
                     Err(e) => {
                         error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
-                        let err_json = format!("{{\"error\": \"Internal Server Error\", \"message\": \"网关内部插件执行失败: {}\"}}", e);
+                        let err_json = GatewayErrorResponse::new(None, "Internal Server Error", &format!("网关内部插件执行失败: {}", e));
                         let _ = respond_short_circuit(session, 500, &err_json, None).await;
                         return Ok(true);
                     }
@@ -284,11 +281,7 @@ impl ProxyHttp for Gateway {
             }
         };
 
-        let err_json = format!(
-            "{{\"error\": \"Gateway Error\", \"code\": \"{}\", \"message\": \"{}\"}}",
-            err_code,
-            err_msg
-        );
+        let err_json = GatewayErrorResponse::new(Some(err_code), "Gateway Error", &err_msg);
 
         // 使用我们自带的短路逻辑向客户端输出头部和内容，确保客户端绝不悬挂，且能收到中文报错 JSON
         let _ = respond_short_circuit(session, status_code, &err_json, None).await;
@@ -326,46 +319,6 @@ pub fn rewrite_path(
     } else {
         None
     }
-}
-
-/// 统一的短路响应函数，支持携带自定义响应头，确保连接安全关闭。
-pub async fn respond_short_circuit(
-    session: &mut Session,
-    status: u16,
-    msg: &str,
-    headers: Option<HashMap<String, String>>,
-) -> anyhow::Result<()> {
-    let mut resp = ResponseHeader::build(status, None)
-        .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
-
-    resp.insert_header("Content-Type", "application/json")
-        .map_err(|e| anyhow::anyhow!("插入 Content-Type 失败: {:?}", e))?;
-    resp.insert_header("Content-Length", msg.len().to_string())
-        .map_err(|e| anyhow::anyhow!("插入 Content-Length 失败: {:?}", e))?;
-
-    if let Some(h_map) = headers {
-        for (k, v) in h_map {
-            if let Ok(h_name) = http::header::HeaderName::from_str(&k) {
-                if let Ok(h_val) = http::header::HeaderValue::from_str(&v) {
-                    resp.insert_header(h_name, h_val)
-                        .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
-                }
-            }
-        }
-    }
-
-    session
-        .write_response_header(Box::new(resp), false)
-        .await
-        .map_err(|e| anyhow::anyhow!("写入响应头失败: {:?}", e))?;
-
-    let body_bytes = bytes::Bytes::copy_from_slice(msg.as_bytes());
-    session
-        .write_response_body(Some(body_bytes), true)
-        .await
-        .map_err(|e| anyhow::anyhow!("写入响应体失败: {:?}", e))?;
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -45,13 +45,21 @@ impl RouteRegistry {
         Ok(Self { routes, router })
     }
 
-    /// 匹配请求。传入路径、请求方法和请求头，返回匹配的运行时路由及解析出来的路径参数。
-    pub fn match_route(
+    /// 匹配请求。
+    /// 
+    /// # 性能设计说明
+    /// 为了避免在高并发环境下每次请求路由匹配时都去遍历与克隆整个 HTTP 头部并构建 HashMap，
+    /// 本函数采用闭包（get_header）的形式实现【零拷贝与按需延迟获取】。
+    /// 只有在当前候选路由明确配置了 Header 断言时，才会触发闭包去提取特定的请求头，从而消除了绝大多数普通路由和 404 场景下的无谓堆分配。
+    pub fn match_route<'a, F>(
         &self,
         path: &str,
         method: &str,
-        headers: &HashMap<String, String>,
-    ) -> Option<(&Route, HashMap<String, String>)> {
+        mut get_header: F,
+    ) -> Option<(&Route, HashMap<String, String>)>
+    where
+        F: FnMut(&str) -> Option<&'a str>,
+    {
         // 1. 首选在 matchit 树中进行路径检索
         let matched = self.router.at(path).ok()?;
         let route_id = matched.value;
@@ -76,7 +84,7 @@ impl RouteRegistry {
                     }
                 }
                 Predicate::Header { name, value } => {
-                    if let Some(actual_val) = headers.get(name) {
+                    if let Some(actual_val) = get_header(name) {
                         if actual_val != value {
                             log::debug!(
                                 "路由 {} 请求头断言不匹配: 键 {}, 期望值 {}, 实际值 {}",
