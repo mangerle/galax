@@ -3,18 +3,18 @@ use pingora::proxy::Session;
 use crate::traits::{GatewayPlugin, respond_short_circuit};
 
 /// Token 认证插件，用于演示短路流程。
-pub struct TokenAuthFilter {
+pub struct TokenAuthPlugin {
     required_token: String,
 }
 
-impl TokenAuthFilter {
+impl TokenAuthPlugin {
     pub fn new(required_token: String) -> Self {
         Self { required_token }
     }
 }
 
 #[async_trait]
-impl GatewayPlugin for TokenAuthFilter {
+impl GatewayPlugin for TokenAuthPlugin {
     fn name(&self) -> &str {
         "TokenAuth"
     }
@@ -46,14 +46,14 @@ pub struct TokenAuthConfig {
     pub token: String,
 }
 
-impl GatewayPluginWithConfig for TokenAuthFilter {
+impl GatewayPluginWithConfig for TokenAuthPlugin {
     type Config = TokenAuthConfig;
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
-        Ok(std::sync::Arc::new(TokenAuthFilter::new(config.token)))
+        Ok(std::sync::Arc::new(TokenAuthPlugin::new(config.token)))
     }
 }
 
 inventory::submit! {
-    &AutoPluginCreator::<TokenAuthFilter>::new("TokenAuth") as &'static dyn PluginCreator
+    &AutoPluginCreator::<TokenAuthPlugin>::new("TokenAuth") as &'static dyn PluginCreator
 }

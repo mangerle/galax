@@ -6,8 +6,13 @@ pub mod factory;
 
 pub use traits::{GatewayPlugin, respond_short_circuit, PluginCreator};
 pub use impls::{
-    AddRequestHeaderFilter,
-    TokenAuthFilter,
-    AddResponseHeaderFilter,
+    AddRequestHeaderPlugin,
+    TokenAuthPlugin,
+    AddResponseHeaderPlugin,
+    RemoveRequestHeaderPlugin,
+    RemoveResponseHeaderPlugin,
+    SetRequestHeaderPlugin,
+    SetResponseHeaderPlugin,
+    GrayReleasePlugin,
 };
 pub use factory::{create_plugin, PluginRegistry, get_registry};

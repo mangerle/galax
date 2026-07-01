@@ -1,0 +1,61 @@
+use async_trait::async_trait;
+use pingora::http::ResponseHeader;
+use pingora::proxy::Session;
+use crate::traits::GatewayPlugin;
+use std::collections::HashMap;
+use std::str::FromStr;
+
+/// 修改/设置响应头的后置插件（若已存在同名头则进行覆盖）。
+pub struct SetResponseHeaderPlugin {
+    pub headers: HashMap<String, String>,
+}
+
+impl SetResponseHeaderPlugin {
+    pub fn new(headers: HashMap<String, String>) -> Self {
+        Self { headers }
+    }
+}
+
+#[async_trait]
+impl GatewayPlugin for SetResponseHeaderPlugin {
+    fn name(&self) -> &str {
+        "SetResponseHeader"
+    }
+
+    async fn response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+    ) -> anyhow::Result<()> {
+        for (k, v) in &self.headers {
+            let header_name = http::header::HeaderName::from_str(k)
+                .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", k, e))?;
+            let header_value = http::header::HeaderValue::from_str(v)
+                .map_err(|e| anyhow::anyhow!("无效的 Header 值 [{}]: {}", v, e))?;
+            upstream_response.headers.insert(header_name, header_value);
+        }
+        Ok(())
+    }
+}
+
+use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub struct SetResponseHeaderConfig {
+    pub headers: HashMap<String, String>,
+}
+
+impl GatewayPluginWithConfig for SetResponseHeaderPlugin {
+    type Config = SetResponseHeaderConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
+        Ok(std::sync::Arc::new(SetResponseHeaderPlugin::new(
+            config.headers,
+        )))
+    }
+}
+
+inventory::submit! {
+    &AutoPluginCreator::<SetResponseHeaderPlugin>::new("SetResponseHeader") as &'static dyn PluginCreator
+}
