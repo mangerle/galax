@@ -6,7 +6,7 @@ pub mod route;
 pub mod registry;
 
 pub use predicates::Predicate;
-pub use route::{Route, RouteDefinition, PluginDefinition};
+pub use route::{Route, RouteDefinition, PluginDefinition, UpstreamTarget};
 pub use registry::RouteRegistry;
 
 #[cfg(test)]

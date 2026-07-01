@@ -32,6 +32,100 @@ pub struct RouteDefinition {
     pub strip_index: Option<usize>,
 }
 
+/// 目标后端服务类型及协议配置
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpstreamTarget {
+    /// 负载均衡模式（HTTP），例如 `lb://user-service` 或 `lbs://user-service`
+    LoadBalance {
+        service_name: String,
+        is_tls: bool,
+    },
+    /// 静态主机直连模式（HTTP），例如 `http://127.0.0.1:8080` 或 `https://example.com`
+    Direct {
+        host: String,
+        is_tls: bool,
+    },
+    /// 负载均衡模式（WebSocket），例如 `lb:ws://chat-service` 或 `lb:wss://chat-service`
+    LoadBalanceWs {
+        service_name: String,
+        is_tls: bool,
+    },
+    /// 静态主机直连模式（WebSocket），例如 `ws://127.0.0.1:8081` 或 `wss://chat.example.com`
+    DirectWs {
+        host: String,
+        is_tls: bool,
+    },
+}
+
+impl UpstreamTarget {
+    /// 从 URI 字符串解析目标类型与 TLS 配置
+    pub fn parse(uri: &str) -> Self {
+        if uri.starts_with("lb:ws://") {
+            Self::LoadBalanceWs {
+                service_name: uri["lb:ws://".len()..].to_string(),
+                is_tls: false,
+            }
+        } else if uri.starts_with("lb:wss://") {
+            Self::LoadBalanceWs {
+                service_name: uri["lb:wss://".len()..].to_string(),
+                is_tls: true,
+            }
+        } else if uri.starts_with("lb://") {
+            Self::LoadBalance {
+                service_name: uri["lb://".len()..].to_string(),
+                is_tls: false,
+            }
+        } else if uri.starts_with("lbs://") {
+            Self::LoadBalance {
+                service_name: uri["lbs://".len()..].to_string(),
+                is_tls: true,
+            }
+        } else if uri.starts_with("ws://") {
+            Self::DirectWs {
+                host: uri["ws://".len()..].to_string(),
+                is_tls: false,
+            }
+        } else if uri.starts_with("wss://") {
+            Self::DirectWs {
+                host: uri["wss://".len()..].to_string(),
+                is_tls: true,
+            }
+        } else if uri.starts_with("https://") {
+            Self::Direct {
+                host: uri["https://".len()..].to_string(),
+                is_tls: true,
+            }
+        } else {
+            // 兜底为普通 http:// 直连
+            let host = uri.trim_start_matches("http://").to_string();
+            Self::Direct {
+                host,
+                is_tls: false,
+            }
+        }
+    }
+
+    /// 获取是否为 TLS 加密模式
+    pub fn is_tls(&self) -> bool {
+        match self {
+            Self::LoadBalance { is_tls, .. } => *is_tls,
+            Self::Direct { is_tls, .. } => *is_tls,
+            Self::LoadBalanceWs { is_tls, .. } => *is_tls,
+            Self::DirectWs { is_tls, .. } => *is_tls,
+        }
+    }
+
+    /// 获取是否为负载均衡服务自发现模式
+    pub fn is_lb(&self) -> bool {
+        matches!(self, Self::LoadBalance { .. } | Self::LoadBalanceWs { .. })
+    }
+
+    /// 获取是否为 WebSocket 协议模式
+    pub fn is_ws(&self) -> bool {
+        matches!(self, Self::LoadBalanceWs { .. } | Self::DirectWs { .. })
+    }
+}
+
 /// 运行时路由实体。
 #[derive(Debug, Clone)]
 pub struct Route {
@@ -41,10 +135,12 @@ pub struct Route {
     pub plugins: Vec<PluginDefinition>,
     pub strip_prefix: Option<usize>,
     pub strip_index: Option<usize>,
+    pub target: UpstreamTarget,
 }
 
 impl From<RouteDefinition> for Route {
     fn from(def: RouteDefinition) -> Self {
+        let target = UpstreamTarget::parse(&def.uri);
         Route {
             id: def.id,
             uri: def.uri,
@@ -52,6 +148,7 @@ impl From<RouteDefinition> for Route {
             plugins: def.plugins,
             strip_prefix: def.strip_prefix,
             strip_index: def.strip_index,
+            target,
         }
     }
 }

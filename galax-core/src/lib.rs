@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::net::ToSocketAddrs;
 use std::time::Duration;
 use error::{respond_short_circuit, GatewayErrorResponse};
+use galax_router::UpstreamTarget;
 
 #[async_trait]
 impl ProxyHttp for Gateway {
@@ -39,71 +40,70 @@ impl ProxyHttp for Gateway {
             pingora::Error::new_str("RouteMissing")
         })?;
 
-        let uri_str = &route.uri;
-        let is_lb = uri_str.starts_with("lb://");
-        let is_tls = uri_str.starts_with("https://") || uri_str.starts_with("lbs://");
+        let is_tls = route.target.is_tls();
 
-        let (ip, port, sni_domain) = if is_lb {
-            // 负载均衡模式：从微服务名称中解析
-            let service_name = uri_str.trim_start_matches("lb://").trim_start_matches("lbs://");
+        let (ip, port, sni_domain) = match &route.target {
+            UpstreamTarget::LoadBalance { service_name, is_tls } |
+            UpstreamTarget::LoadBalanceWs { service_name, is_tls } => {
+                // 负载均衡模式：从微服务名称中解析
+                let lb = self
+                    .lb_registry
+                    .get_or_create_load_balancer(service_name)
+                    .await
+                    .map_err(|_| {
+                        pingora::Error::new_str("LoadBalancerError")
+                    })?;
 
-            // 懒加载负载均衡器（SingleFlight 防惊群机制）
-            let lb = self
-                .lb_registry
-                .get_or_create_load_balancer(service_name)
-                .await
-                .map_err(|_| {
-                    pingora::Error::new_str("LoadBalancerError")
-                })?;
+                // 1. 获取当前所有可用的物理服务实例
+                let mut instances = lb.get_all_instances();
 
-            // 1. 获取当前所有可用的物理服务实例
-            let mut instances = lb.get_all_instances();
-
-            // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
-            if let Some(plugins) = &ctx.plugins {
-                for plugin in plugins {
-                    if let Err(e) = plugin.upstream_peer_filter(session, &mut instances).await {
-                        error!("负载均衡插件 [{}] 执行失败: {:?}", plugin.name(), e);
+                // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
+                if let Some(plugins) = &ctx.plugins {
+                    for plugin in plugins {
+                        if let Err(e) = plugin.upstream_peer_filter(session, &mut instances).await {
+                            error!("负载均衡插件 [{}] 执行失败: {:?}", plugin.name(), e);
+                        }
                     }
                 }
+
+                if instances.is_empty() {
+                    return Err(pingora::Error::new_str("NoAvailableInstance"));
+                }
+
+                // 3. 对过滤筛选后的列表进行无锁轮询选择
+                let idx = lb.next_index();
+                let instance = &instances[idx % instances.len()];
+
+                info!("成功挑选微服务 [{}] 后端实例: {}:{}", service_name, instance.ip, instance.port);
+                let sni = if *is_tls { service_name.to_string() } else { "".to_string() };
+                ctx.target_instance = Some((*instance).clone());
+
+                (instance.ip.clone(), instance.port, sni)
             }
+            UpstreamTarget::Direct { host, is_tls } |
+            UpstreamTarget::DirectWs { host, is_tls } => {
+                // 静态直连模式
+                let parts: Vec<&str> = host.split(':').collect();
+                let domain = parts[0];
+                let port = if parts.len() > 1 {
+                    parts[1].parse::<u16>().unwrap_or(if *is_tls { 443 } else { 80 })
+                } else if *is_tls {
+                    443
+                } else {
+                    80
+                };
 
-            if instances.is_empty() {
-                return Err(pingora::Error::new_str("NoAvailableInstance"));
+                // 解析域名为 IP 地址
+                let socket_addr = format!("{}:{}", domain, port)
+                    .to_socket_addrs()
+                    .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?
+                    .next()
+                    .ok_or_else(|| {
+                        pingora::Error::new_str("DNSResolveFailed")
+                    })?;
+
+                (socket_addr.ip().to_string(), socket_addr.port(), domain.to_string())
             }
-
-            // 3. 对过滤筛选后的列表进行无锁轮询选择
-            let idx = lb.next_index();
-            let instance = &instances[idx % instances.len()];
-
-            info!("成功挑选微服务 [{}] 后端实例: {}:{}", service_name, instance.ip, instance.port);
-            let sni = if is_tls { service_name.to_string() } else { "".to_string() };
-            ctx.target_instance = Some((*instance).clone());
-
-            (instance.ip.clone(), instance.port, sni)
-        } else {
-            // 静态直连模式
-            let clean_uri = uri_str.trim_start_matches("http://").trim_start_matches("https://");
-            let parts: Vec<&str> = clean_uri.split(':').collect();
-            let host = parts[0];
-            let port = if parts.len() > 1 {
-                parts[1].parse::<u16>().unwrap_or(if is_tls { 443 } else { 80 })
-            } else if is_tls {
-                443
-            } else {
-                80
-            };
-
-            // 解析域名为 IP 地址
-            let socket_addr = format!("{}:{}", host, port)
-                .to_socket_addrs()
-                .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?
-                .next()
-                .ok_or_else(|| {
-                    pingora::Error::new_str("DNSResolveFailed")
-                })?;
-
-            (socket_addr.ip().to_string(), socket_addr.port(), host.to_string())
         };
 
         // 规避方案 1：强制重写 Host 头与 TLS SNI 域名对齐，避免下游 Nginx 返回 400 Mismatch
@@ -249,12 +249,11 @@ impl ProxyHttp for Gateway {
         Self::CTX: Send + Sync,
     {
         let target_service = ctx.matched_route.as_ref()
-            .map(|r| {
-                if r.uri.starts_with("lb://") || r.uri.starts_with("lbs://") {
-                    r.uri.trim_start_matches("lb://").trim_start_matches("lbs://").to_string()
-                } else {
-                    r.uri.clone()
-                }
+            .map(|r| match &r.target {
+                UpstreamTarget::LoadBalance { service_name, .. } |
+                UpstreamTarget::LoadBalanceWs { service_name, .. } => service_name.clone(),
+                UpstreamTarget::Direct { host, .. } |
+                UpstreamTarget::DirectWs { host, .. } => host.clone(),
             })
             .unwrap_or_else(|| "未知服务".to_string());
 
