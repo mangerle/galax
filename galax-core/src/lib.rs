@@ -6,7 +6,7 @@ pub mod engine;
 pub mod syncer;
 
 pub use context::GatewayCtx;
-pub use engine::{Gateway, build_filter_cache};
+pub use engine::{Gateway, build_plugin_cache};
 pub use syncer::RouteSyncer;
 
 use async_trait::async_trait;
@@ -28,7 +28,7 @@ impl ProxyHttp for Gateway {
             path_params: HashMap::new(),
             target_instance: None,
             gray_tag: None,
-            filters: None,
+            plugins: None,
         }
     }
 
@@ -59,10 +59,10 @@ impl ProxyHttp for Gateway {
             let mut instances = lb.get_all_instances();
 
             // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
-            if let Some(filters) = &ctx.filters {
-                for filter in filters {
-                    if let Err(e) = filter.upstream_peer_filter(session, &mut instances).await {
-                        error!("负载均衡过滤器 [{}] 执行失败: {:?}", filter.name(), e);
+            if let Some(plugins) = &ctx.plugins {
+                for plugin in plugins {
+                    if let Err(e) = plugin.upstream_peer_filter(session, &mut instances).await {
+                        error!("负载均衡插件 [{}] 执行失败: {:?}", plugin.name(), e);
                     }
                 }
             }
@@ -161,7 +161,7 @@ impl ProxyHttp for Gateway {
         if match_result.is_none() {
             warn!("无法为请求找到路由规则: {} {}，返回 404", method, path);
             // 路由未找到，触发短路响应
-            let _ = galax_filter::respond_short_circuit(session, 404, "{\"error\": \"Not Found\", \"message\": \"没有找到匹配的路由\"}").await;
+            let _ = galax_plugin::respond_short_circuit(session, 404, "{\"error\": \"Not Found\", \"message\": \"没有找到匹配的路由\"}").await;
             return Ok(true); // 返回 Ok(true) 表示请求短路，Pingora 不再转发
         }
 
@@ -171,26 +171,26 @@ impl ProxyHttp for Gateway {
 
         debug!("请求已成功匹配到路由 [{}] (目标 URI: {})", route.id, route.uri);
 
-        // 核心性能点：获取合并后的过滤器链并暂存在上下文里，供后续阶段直接使用
-        let cache_guard = self.filter_cache.load();
-        if let Some(filters) = cache_guard.get(&route.id) {
-            ctx.filters = Some(filters.clone());
+        // 核心性能点：获取合并后的插件链并暂存在上下文里，供后续阶段直接使用
+        let cache_guard = self.plugin_cache.load();
+        if let Some(plugins) = cache_guard.get(&route.id) {
+            ctx.plugins = Some(plugins.clone());
         }
 
-        // 串联执行前置过滤器
-        if let Some(filters) = &ctx.filters {
-            for filter in filters {
-                match filter.request_filter(session).await {
+        // 串联执行前置插件
+        if let Some(plugins) = &ctx.plugins {
+            for plugin in plugins {
+                match plugin.request_filter(session).await {
                     Ok(true) => {
-                        // 过滤器允许继续
+                        // 插件允许继续
                     }
                     Ok(false) => {
-                        info!("前置过滤器 [{}] 拦截了请求并触发了短路", filter.name());
+                        info!("前置插件 [{}] 拦截了请求并触发了短路", plugin.name());
                         return Ok(true); // 中断后续流程
                     }
                     Err(e) => {
-                        error!("前置过滤器 [{}] 执行异常: {:?}", filter.name(), e);
-                        let _ = galax_filter::respond_short_circuit(session, 500, "{\"error\": \"Internal Server Error\", \"message\": \"网关内部过滤器执行失败\"}").await;
+                        error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
+                        let _ = galax_plugin::respond_short_circuit(session, 500, "{\"error\": \"Internal Server Error\", \"message\": \"网关内部插件执行失败\"}").await;
                         return Ok(true);
                     }
                 }
@@ -200,24 +200,24 @@ impl ProxyHttp for Gateway {
         Ok(false) // 返回 Ok(false)，通知 Pingora 继续向后走，进入 upstream_peer 挑选目标主机
     }
 
-    /// 4. 响应过滤阶段：执行配置的后置过滤器，支持改写响应头部。
+    /// 4. 响应过滤阶段：执行配置的后置插件，支持改写响应头部。
     async fn response_filter(
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
-        if let Some(filters) = &ctx.filters {
-            for filter in filters {
-                if let Err(e) = filter.response_filter(session, upstream_response).await {
-                    error!("后置过滤器 [{}] 执行失败: {:?}", filter.name(), e);
+        if let Some(plugins) = &ctx.plugins {
+            for plugin in plugins {
+                if let Err(e) = plugin.response_filter(session, upstream_response).await {
+                    error!("后置插件 [{}] 执行失败: {:?}", plugin.name(), e);
                 }
             }
         }
         Ok(())
     }
 
-    /// 5. 请求日志阶段：在请求生命周期完全结束时，执行配置的日志监控过滤器
+    /// 5. 请求日志阶段：在请求生命周期完全结束时，执行配置的日志监控插件
     async fn logging(
         &self,
         session: &mut Session,
@@ -225,9 +225,9 @@ impl ProxyHttp for Gateway {
         ctx: &mut Self::CTX,
     ) {
         let _ = e;
-        if let Some(filters) = &ctx.filters {
-            for filter in filters {
-                filter.logging(session).await;
+        if let Some(plugins) = &ctx.plugins {
+            for plugin in plugins {
+                plugin.logging(session).await;
             }
         }
     }
@@ -282,7 +282,7 @@ impl ProxyHttp for Gateway {
         );
 
         // 使用我们自带的短路逻辑向客户端输出头部和内容，确保客户端绝不悬挂，且能收到中文报错 JSON
-        let _ = galax_filter::respond_short_circuit(session, status_code, &err_json).await;
+        let _ = galax_plugin::respond_short_circuit(session, status_code, &err_json).await;
 
         pingora::proxy::FailToProxy {
             error_code: status_code,

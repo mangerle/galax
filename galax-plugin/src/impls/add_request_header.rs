@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use pingora::proxy::Session;
-use crate::traits::GatewayFilter;
+use crate::traits::GatewayPlugin;
 
-/// 添加请求头的前置过滤器。
+/// 添加请求头的前置插件。
 pub struct AddRequestHeaderFilter {
     pub name: String,
     pub value: String,
@@ -15,7 +15,7 @@ impl AddRequestHeaderFilter {
 }
 
 #[async_trait]
-impl GatewayFilter for AddRequestHeaderFilter {
+impl GatewayPlugin for AddRequestHeaderFilter {
     fn name(&self) -> &str {
         "AddRequestHeader"
     }
@@ -34,26 +34,26 @@ impl GatewayFilter for AddRequestHeaderFilter {
     }
 }
 
-pub struct AddRequestHeaderCreator;
+use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use serde::Deserialize;
 
-impl crate::traits::FilterCreator for AddRequestHeaderCreator {
-    fn filter_name(&self) -> &'static str {
-        "AddRequestHeader"
-    }
+#[derive(Deserialize)]
+pub struct AddRequestHeaderConfig {
+    pub key: String,
+    pub value: String,
+}
 
-    fn create(&self, args: &str) -> anyhow::Result<std::sync::Arc<dyn GatewayFilter>> {
-        let sub_parts: Vec<&str> = args.split(',').collect();
-        if sub_parts.len() == 2 {
-            Ok(std::sync::Arc::new(AddRequestHeaderFilter::new(
-                sub_parts[0].trim().to_string(),
-                sub_parts[1].trim().to_string(),
-            )))
-        } else {
-            Err(anyhow::anyhow!("AddRequestHeader 参数格式无效，应为: Key,Value"))
-        }
+impl GatewayPluginWithConfig for AddRequestHeaderFilter {
+    type Config = AddRequestHeaderConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
+        Ok(std::sync::Arc::new(AddRequestHeaderFilter::new(
+            config.key,
+            config.value,
+        )))
     }
 }
 
 inventory::submit! {
-    &AddRequestHeaderCreator as &'static dyn crate::traits::FilterCreator
+    &AutoPluginCreator::<AddRequestHeaderFilter>::new("AddRequestHeader") as &'static dyn PluginCreator
 }

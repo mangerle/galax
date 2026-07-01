@@ -2,16 +2,16 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use galax_discovery::DiscoveryClient;
-use galax_router::{RouteRegistry, RouteDefinition, FilterDefinition};
-use crate::engine::{Gateway, build_filter_cache};
+use galax_router::{RouteRegistry, RouteDefinition, PluginDefinition};
+use crate::engine::{Gateway, build_plugin_cache};
 
 /// 路由动态自发现后台同步器。
-/// 定时检测微服务发现端的节点服务列表变化，并在后台静默重构路由匹配前缀树和过滤器执行链。
+/// 定时检测微服务发现端的节点服务列表变化，并在后台静默重构路由匹配前缀树和插件执行链。
 pub struct RouteSyncer {
     gateway: Arc<Gateway>,
     discovery_client: Arc<dyn DiscoveryClient>,
     base_routes: Vec<RouteDefinition>,
-    global_filters: Vec<FilterDefinition>,
+    global_plugins: Vec<PluginDefinition>,
 }
 
 impl RouteSyncer {
@@ -20,13 +20,13 @@ impl RouteSyncer {
         gateway: Arc<Gateway>,
         discovery_client: Arc<dyn DiscoveryClient>,
         base_routes: Vec<RouteDefinition>,
-        global_filters: Vec<FilterDefinition>,
+        global_plugins: Vec<PluginDefinition>,
     ) -> Self {
         Self {
             gateway,
             discovery_client,
             base_routes,
-            global_filters,
+            global_plugins,
         }
     }
 
@@ -79,10 +79,10 @@ impl RouteSyncer {
                             predicates: vec![
                                 galax_router::Predicate::Path(format!("/{}/**", svc))
                             ],
-                            filters: vec![
-                                FilterDefinition {
+                            plugins: vec![
+                                PluginDefinition {
                                     name: "StripPrefix".to_string(),
-                                    args: Some("1".to_string()),
+                                    args: Some(serde_json::json!({ "parts": 1 })),
                                     order: 0,
                                 }
                             ],
@@ -99,14 +99,14 @@ impl RouteSyncer {
                     }
                 };
 
-                // 5. 重构过滤器执行链缓存
-                let new_cache = build_filter_cache(&new_registry, &syncer.global_filters);
+                // 5. 重构插件执行链缓存
+                let new_cache = build_plugin_cache(&new_registry, &syncer.global_plugins);
 
                 // 6. 后台重构完成，通过 ArcSwap 原子地、线程安全地交换网关引擎内部的胖指针
                 syncer.gateway.route_registry.store(Arc::new(new_registry));
-                syncer.gateway.filter_cache.store(Arc::new(new_cache));
+                syncer.gateway.plugin_cache.store(Arc::new(new_cache));
 
-                log::info!("[Syncer] 成功原子热更新网关路由与过滤器执行链！");
+                log::info!("[Syncer] 成功原子热更新网关路由与插件执行链！");
                 last_services = current_services;
             }
         });

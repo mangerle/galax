@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use galax_discovery::ServiceInstance;
 use galax_router::Route;
-use galax_filter::GatewayFilter;
+use galax_plugin::GatewayPlugin;
 
 /// 请求处理上下文，用于在 Pingora 代理周期的不同阶段传递路由与负载均衡状态。
 pub struct GatewayCtx {
@@ -14,6 +14,6 @@ pub struct GatewayCtx {
     pub target_instance: Option<ServiceInstance>,
     /// 灰度发布的版本标签
     pub gray_tag: Option<String>,
-    /// 当前请求命中的所有过滤器链（全局 + 局部）的堆指针拷贝，后续阶段直接读取以消除 Map 查询
-    pub filters: Option<Vec<Arc<dyn GatewayFilter>>>,
+    /// 当前请求命中的所有插件链（全局 + 局部）的堆指针拷贝，后续阶段直接读取以消除 Map 查询
+    pub plugins: Option<Vec<Arc<dyn GatewayPlugin>>>,
 }

@@ -1,5 +1,5 @@
 [package]
-name = "galax-filter"
+name = "galax-plugin"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -18,3 +18,5 @@ http = { workspace = true }
 galax-discovery = { path = "../galax-discovery" }
 inventory = { workspace = true }
 galax-router = { path = "../galax-router" }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -6,7 +6,7 @@ pub mod route;
 pub mod registry;
 
 pub use predicates::Predicate;
-pub use route::{Route, RouteDefinition, FilterDefinition};
+pub use route::{Route, RouteDefinition, PluginDefinition};
 pub use registry::RouteRegistry;
 
 #[cfg(test)]
@@ -27,7 +27,7 @@ mod tests {
                     value: "Admin".to_string(),
                 },
             ],
-            filters: vec![],
+            plugins: vec![],
         };
 
         let registry = RouteRegistry::new(vec![def]).unwrap();

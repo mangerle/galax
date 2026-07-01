@@ -34,21 +34,21 @@ pub async fn respond_short_circuit(
     Ok(())
 }
 
-/// 统一的网关过滤器特征，提供和 Pingora 的代理执行阶段（Phases）相匹配的回调接口，共 7 个切面。
+/// 统一的网关插件特征，提供和 Pingora 的代理执行阶段（Phases）相匹配的回调接口，共 7 个切面。
 #[async_trait]
-pub trait GatewayFilter: Send + Sync {
-    /// 过滤器的唯一名称，例如 "StripPrefix"
+pub trait GatewayPlugin: Send + Sync {
+    /// 插件的唯一名称，例如 "StripPrefix"
     fn name(&self) -> &str;
     
     /// 1. 对应 Pingora 的 request_filter 阶段。在请求被转发给上游服务之前调用。
     /// 返回 `Ok(true)` 表示请求允许继续；
-    /// 返回 `Ok(false)` 表示该过滤器已拦截并完成了短路响应。
+    /// 返回 `Ok(false)` 表示该插件已拦截并完成了短路响应。
     async fn request_filter(&self, session: &mut Session) -> anyhow::Result<bool> {
         let _ = session;
         Ok(true)
     }
 
-    /// 2. 对应 Pingora 的 upstream_peer 阶段。允许过滤器动态调整从注册中心获取到的全量可用健康实例。
+    /// 2. 对应 Pingora 的 upstream_peer 阶段。允许插件动态调整从注册中心获取到的全量可用健康实例。
     async fn upstream_peer_filter(
         &self,
         session: &mut Session,
@@ -79,14 +79,59 @@ pub trait GatewayFilter: Send + Sync {
     }
 }
 
-/// 过滤器创建器特征，用于在工厂和注册表（FilterRegistry）中统一实例化特定的过滤器对象。
-pub trait FilterCreator: Send + Sync {
-    /// 该创建器能生产的过滤器的名称（如 "StripPrefix"）
-    fn filter_name(&self) -> &'static str;
+/// 插件创建器特征，用于在工厂和注册表（PluginRegistry）中统一实例化特定的插件对象。
+pub trait PluginCreator: Send + Sync {
+    /// 该创建器能生产的插件的名称（如 "StripPrefix"）
+    fn plugin_name(&self) -> &'static str;
 
-    /// 根据配置的参数字符串，动态实例化对应的 GatewayFilter 对象
-    fn create(&self, args: &str) -> anyhow::Result<Arc<dyn GatewayFilter>>;
+    /// 根据配置的参数，动态实例化对应的 GatewayPlugin 对象
+    fn create(&self, args: Option<&serde_json::Value>) -> anyhow::Result<Arc<dyn GatewayPlugin>>;
 }
 
-// 声明收集器，用于在编译期自动汇聚所有通过 inventory::submit! 注册的 FilterCreator
-inventory::collect!(&'static dyn FilterCreator);
+/// 具有强类型配置的插件特有特征
+pub trait GatewayPluginWithConfig: GatewayPlugin {
+    /// 插件对应的配置结构体，必须支持反序列化
+    type Config: serde::de::DeserializeOwned + Send + Sync;
+
+    /// 基于强类型配置创建插件实例
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>>
+    where
+        Self: Sized;
+}
+
+/// 自动根据 Value 配置反序列化并构造插件的通用创建器
+pub struct AutoPluginCreator<F> {
+    name: &'static str,
+    _marker: std::marker::PhantomData<F>,
+}
+
+impl<F> AutoPluginCreator<F> {
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<F> PluginCreator for AutoPluginCreator<F>
+where
+    F: GatewayPluginWithConfig + 'static,
+{
+    fn plugin_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn create(&self, args: Option<&serde_json::Value>) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        let config: F::Config = match args {
+            Some(val) => serde_json::from_value(val.clone())
+                .map_err(|e| anyhow::anyhow!("插件 [{}] 的配置解析失败: {:?}", self.name, e))?,
+            None => serde_json::from_value(serde_json::Value::Null)
+                .map_err(|e| anyhow::anyhow!("插件 [{}] 缺少配置参数: {:?}", self.name, e))?,
+        };
+        F::create_with_config(config)
+    }
+}
+
+// 声明收集器，用于在编译期自动汇聚所有通过 inventory::submit! 注册 of PluginCreator
+inventory::collect!(&'static dyn PluginCreator);

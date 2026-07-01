@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use crate::traits::GatewayFilter;
+use crate::traits::GatewayPlugin;
 
-/// 添加响应头的后置过滤器。
+/// 添加响应头的后置插件。
 pub struct AddResponseHeaderFilter {
     pub name: String,
     pub value: String,
@@ -16,7 +16,7 @@ impl AddResponseHeaderFilter {
 }
 
 #[async_trait]
-impl GatewayFilter for AddResponseHeaderFilter {
+impl GatewayPlugin for AddResponseHeaderFilter {
     fn name(&self) -> &str {
         "AddResponseHeader"
     }
@@ -38,26 +38,26 @@ impl GatewayFilter for AddResponseHeaderFilter {
     }
 }
 
-pub struct AddResponseHeaderCreator;
+use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use serde::Deserialize;
 
-impl crate::traits::FilterCreator for AddResponseHeaderCreator {
-    fn filter_name(&self) -> &'static str {
-        "AddResponseHeader"
-    }
+#[derive(Deserialize)]
+pub struct AddResponseHeaderConfig {
+    pub key: String,
+    pub value: String,
+}
 
-    fn create(&self, args: &str) -> anyhow::Result<std::sync::Arc<dyn GatewayFilter>> {
-        let sub_parts: Vec<&str> = args.split(',').collect();
-        if sub_parts.len() == 2 {
-            Ok(std::sync::Arc::new(AddResponseHeaderFilter::new(
-                sub_parts[0].trim().to_string(),
-                sub_parts[1].trim().to_string(),
-            )))
-        } else {
-            Err(anyhow::anyhow!("AddResponseHeader 参数格式无效，应为: Key,Value"))
-        }
+impl GatewayPluginWithConfig for AddResponseHeaderFilter {
+    type Config = AddResponseHeaderConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
+        Ok(std::sync::Arc::new(AddResponseHeaderFilter::new(
+            config.key,
+            config.value,
+        )))
     }
 }
 
 inventory::submit! {
-    &AddResponseHeaderCreator as &'static dyn crate::traits::FilterCreator
+    &AutoPluginCreator::<AddResponseHeaderFilter>::new("AddResponseHeader") as &'static dyn PluginCreator
 }

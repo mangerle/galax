@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use pingora::proxy::Session;
-use crate::traits::{GatewayFilter, respond_short_circuit};
+use crate::traits::{GatewayPlugin, respond_short_circuit};
 
-/// Token 认证过滤器，用于演示短路流程。
+/// Token 认证插件，用于演示短路流程。
 pub struct TokenAuthFilter {
     required_token: String,
 }
@@ -14,7 +14,7 @@ impl TokenAuthFilter {
 }
 
 #[async_trait]
-impl GatewayFilter for TokenAuthFilter {
+impl GatewayPlugin for TokenAuthFilter {
     fn name(&self) -> &str {
         "TokenAuth"
     }
@@ -28,7 +28,7 @@ impl GatewayFilter for TokenAuthFilter {
         }
 
         if !authorized {
-            log::warn!("TokenAuth 过滤器拦截: 凭证无效或缺失");
+            log::warn!("TokenAuth 插件拦截: 凭证无效或缺失");
             // 短路处理，返回 401 Unauthorized 并结束请求
             respond_short_circuit(session, 401, "{\"error\": \"Unauthorized\", \"message\": \"Token 无效或缺失\"}").await?;
             return Ok(false);
@@ -38,18 +38,22 @@ impl GatewayFilter for TokenAuthFilter {
     }
 }
 
-pub struct TokenAuthCreator;
+use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use serde::Deserialize;
 
-impl crate::traits::FilterCreator for TokenAuthCreator {
-    fn filter_name(&self) -> &'static str {
-        "TokenAuth"
-    }
+#[derive(Deserialize)]
+pub struct TokenAuthConfig {
+    pub token: String,
+}
 
-    fn create(&self, args: &str) -> anyhow::Result<std::sync::Arc<dyn GatewayFilter>> {
-        Ok(std::sync::Arc::new(TokenAuthFilter::new(args.to_string())))
+impl GatewayPluginWithConfig for TokenAuthFilter {
+    type Config = TokenAuthConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
+        Ok(std::sync::Arc::new(TokenAuthFilter::new(config.token)))
     }
 }
 
 inventory::submit! {
-    &TokenAuthCreator as &'static dyn crate::traits::FilterCreator
+    &AutoPluginCreator::<TokenAuthFilter>::new("TokenAuth") as &'static dyn PluginCreator
 }

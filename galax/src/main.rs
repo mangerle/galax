@@ -39,15 +39,15 @@ fn main() -> Result<()> {
     let lb_registry = Arc::new(LoadBalancerRegistry::new(composite_client.clone()));
 
     // 6. 初始化核心引擎网关的组件（带有 ArcSwap 支持运行时热更新）
-    let filter_cache = galax_core::build_filter_cache(&route_registry, &config.global_filters);
-    let gateway = Gateway::new(route_registry, lb_registry, filter_cache);
+    let plugin_cache = galax_core::build_plugin_cache(&route_registry, &config.global_plugins);
+    let gateway = Gateway::new(route_registry, lb_registry, plugin_cache);
 
     // 7. 启动动态路由自发现后台同步协程，每 5 秒自动检测服务变更并热更前缀路由匹配树
     let syncer = Arc::new(RouteSyncer::new(
         Arc::new(gateway.clone()),
         composite_client.clone(),
         config.routes,
-        config.global_filters,
+        config.global_plugins,
     ));
 
     // 进入刚才创建的 runtime 上下文，以保证后续 syncer.start() 内部的 tokio::spawn 能够正常派发后台任务

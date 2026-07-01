@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use galax_discovery::{
     DiscoveryClient, CompositeDiscoveryClient, StaticDiscoveryClient, NacosDiscoveryClient, ServiceInstance,
 };
-use galax_router::{RouteDefinition, FilterDefinition};
+use galax_router::{RouteDefinition, PluginDefinition};
 
 /// 服务发现多源配置枚举。支持 Static 本地发现和 Nacos 动态发现。
 #[derive(Debug, Serialize, Deserialize)]
@@ -39,9 +39,9 @@ pub struct GatewayConfig {
     /// 路由定义列表，如果在主配置中指定了 routes_file，则可以为空并通过外部文件加载
     #[serde(default)]
     pub routes: Vec<RouteDefinition>,
-    /// 全局结构化过滤器配置，作用于所有路由
+    /// 全局结构化插件配置，作用于所有路由
     #[serde(default)]
-    pub global_filters: Vec<FilterDefinition>,
+    pub global_plugins: Vec<PluginDefinition>,
     /// 服务发现多源配置列表
     #[serde(default)]
     pub discovery: Vec<DiscoveryConfig>,

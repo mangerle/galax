@@ -1,15 +1,15 @@
 use serde::{Deserialize, Serialize};
 use crate::predicates::Predicate;
 
-/// 过滤器配置定义，代表网关过滤器的结构化参数。
+/// 插件配置定义，代表网关插件的结构化参数。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FilterDefinition {
-    /// 过滤器插件名称，例如 "StripPrefix"
+pub struct PluginDefinition {
+    /// 插件名称，例如 "StripPrefix"
     pub name: String,
-    /// 过滤器参数，例如 "1"
-    pub args: Option<String>,
+    /// 插件参数
+    pub args: Option<serde_json::Value>,
     /// 优先级，数值越小越先执行。
-    /// 全局过滤器可以默认为 -100，路由过滤器默认为 0。
+    /// 全局插件可以默认为 -100，路由插件默认为 0。
     #[serde(default)]
     pub order: i32,
 }
@@ -23,9 +23,9 @@ pub struct RouteDefinition {
     pub uri: String,
     /// 路由断言列表，所有断言都满足时才匹配该路由
     pub predicates: Vec<Predicate>,
-    /// 结构化过滤器配置列表
+    /// 结构化插件配置列表
     #[serde(default)]
-    pub filters: Vec<FilterDefinition>,
+    pub plugins: Vec<PluginDefinition>,
 }
 
 /// 运行时路由实体。
@@ -34,7 +34,7 @@ pub struct Route {
     pub id: String,
     pub uri: String,
     pub predicates: Vec<Predicate>,
-    pub filters: Vec<FilterDefinition>,
+    pub plugins: Vec<PluginDefinition>,
 }
 
 impl From<RouteDefinition> for Route {
@@ -43,7 +43,7 @@ impl From<RouteDefinition> for Route {
             id: def.id,
             uri: def.uri,
             predicates: def.predicates,
-            filters: def.filters,
+            plugins: def.plugins,
         }
     }
 }

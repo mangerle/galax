@@ -965,10 +965,11 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "galax-discovery",
- "galax-filter",
+ "galax-plugin",
  "galax-router",
  "log",
  "pingora",
+ "serde_json",
  "tokio",
 ]
 
@@ -988,7 +989,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "galax-filter"
+name = "galax-plugin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1000,6 +1001,8 @@ dependencies = [
  "inventory",
  "log",
  "pingora",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1010,6 +1013,7 @@ dependencies = [
  "log",
  "matchit 0.7.3",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
