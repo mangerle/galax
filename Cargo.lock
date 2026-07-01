@@ -967,6 +967,7 @@ dependencies = [
  "galax-discovery",
  "galax-plugin",
  "galax-router",
+ "http 1.4.2",
  "log",
  "pingora",
  "serde_json",

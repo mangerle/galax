@@ -171,6 +171,22 @@ impl ProxyHttp for Gateway {
 
         debug!("请求已成功匹配到路由 [{}] (目标 URI: {})", route.id, route.uri);
 
+        // == 内置路径改写逻辑（strip_prefix 与 strip_index）==
+        let uri = session.req_header().uri.clone();
+        if let Some(new_path) = rewrite_path(uri.path(), route.strip_prefix, route.strip_index) {
+            let new_uri_str = if let Some(query) = uri.query() {
+                format!("{}?{}", new_path, query)
+            } else {
+                new_path
+            };
+            let new_uri: http::Uri = new_uri_str.parse().map_err(|e| {
+                error!("解析内置改写后的 URI 失败: {:?}", e);
+                pingora::Error::new_str("UriParseError")
+            })?;
+            session.req_header_mut().set_uri(new_uri);
+            info!("路由 [{}] 内置改写请求 URI 路径成功，当前路径为: {}", route.id, session.req_header().uri.path());
+        }
+
         // 核心性能点：获取合并后的插件链并暂存在上下文里，供后续阶段直接使用
         let cache_guard = self.plugin_cache.load();
         if let Some(plugins) = cache_guard.get(&route.id) {
@@ -288,5 +304,60 @@ impl ProxyHttp for Gateway {
             error_code: status_code,
             can_reuse_downstream: false,
         }
+    }
+}
+
+/// 核心路径改写函数（根据 strip_prefix 和 strip_index 重新构造路径）
+pub fn rewrite_path(
+    path: &str,
+    strip_prefix: Option<usize>,
+    strip_index: Option<usize>,
+) -> Option<String> {
+    let mut new_path_changed = false;
+    let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    // 1. 处理 strip_prefix (裁剪前 N 个前缀)
+    if let Some(count) = strip_prefix.filter(|&c| segments.len() >= c) {
+        segments = segments[count..].to_vec();
+        new_path_changed = true;
+    }
+
+    // 2. 处理 strip_index (裁剪第 N 个前缀，1-indexed)
+    if let Some(idx) = strip_index.filter(|&i| i >= 1 && segments.len() >= i) {
+        segments.remove(idx - 1);
+        new_path_changed = true;
+    }
+
+    if new_path_changed {
+        Some("/".to_string() + &segments.join("/"))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rewrite_path() {
+        // 1. 仅 strip_prefix
+        assert_eq!(rewrite_path("/api/v1/user/info", Some(1), None), Some("/v1/user/info".to_string()));
+        assert_eq!(rewrite_path("/api/v1/user/info", Some(2), None), Some("/user/info".to_string()));
+        assert_eq!(rewrite_path("/api/v1/user/info", Some(4), None), Some("/".to_string()));
+        assert_eq!(rewrite_path("/api/v1/user/info", Some(5), None), None); // 超出范围不改写
+
+        // 2. 仅 strip_index (1-indexed)
+        assert_eq!(rewrite_path("/api/v1/user/info", None, Some(1)), Some("/v1/user/info".to_string())); // 裁掉 api
+        assert_eq!(rewrite_path("/api/v1/user/info", None, Some(2)), Some("/api/user/info".to_string())); // 裁掉 v1
+        assert_eq!(rewrite_path("/api/v1/user/info", None, Some(4)), Some("/api/v1/user".to_string()));   // 裁掉 info
+        assert_eq!(rewrite_path("/api/v1/user/info", None, Some(5)), None); // 超出范围不改写
+
+        // 3. 同时配置
+        // 先裁剪前 1 个 -> ["v1", "user", "info"]，再裁第 2 个 (此时第 2 个是 user) -> ["v1", "info"]
+        assert_eq!(rewrite_path("/api/v1/user/info", Some(1), Some(2)), Some("/v1/info".to_string()));
+
+        // 4. 不配置任何参数
+        assert_eq!(rewrite_path("/api/v1/user/info", None, None), None);
     }
 }

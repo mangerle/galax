@@ -28,6 +28,8 @@ mod tests {
                 },
             ],
             plugins: vec![],
+            strip_prefix: None,
+            strip_index: None,
         };
 
         let registry = RouteRegistry::new(vec![def]).unwrap();

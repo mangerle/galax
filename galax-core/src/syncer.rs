@@ -79,13 +79,9 @@ impl RouteSyncer {
                             predicates: vec![
                                 galax_router::Predicate::Path(format!("/{}/**", svc))
                             ],
-                            plugins: vec![
-                                PluginDefinition {
-                                    name: "StripPrefix".to_string(),
-                                    args: Some(serde_json::json!({ "parts": 1 })),
-                                    order: 0,
-                                }
-                            ],
+                            plugins: vec![],
+                            strip_prefix: Some(1),
+                            strip_index: None,
                         });
                     }
                 }

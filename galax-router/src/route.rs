@@ -26,6 +26,10 @@ pub struct RouteDefinition {
     /// 结构化插件配置列表
     #[serde(default)]
     pub plugins: Vec<PluginDefinition>,
+    /// 裁剪前 N 个路径前缀分段
+    pub strip_prefix: Option<usize>,
+    /// 精确裁剪第 N 个路径前缀分段 (1-indexed)
+    pub strip_index: Option<usize>,
 }
 
 /// 运行时路由实体。
@@ -35,6 +39,8 @@ pub struct Route {
     pub uri: String,
     pub predicates: Vec<Predicate>,
     pub plugins: Vec<PluginDefinition>,
+    pub strip_prefix: Option<usize>,
+    pub strip_index: Option<usize>,
 }
 
 impl From<RouteDefinition> for Route {
@@ -44,6 +50,8 @@ impl From<RouteDefinition> for Route {
             uri: def.uri,
             predicates: def.predicates,
             plugins: def.plugins,
+            strip_prefix: def.strip_prefix,
+            strip_index: def.strip_index,
         }
     }
 }

@@ -22,10 +22,8 @@ routes:
     predicates:
       - type: "Path"
         args: "/user/**"
+    strip_prefix: 1
     plugins:
-      - name: "StripPrefix"
-        args:
-          parts: 1
       - name: "TokenAuth"
         args:
           token: "my-secret-token"
@@ -39,10 +37,8 @@ routes:
     predicates:
       - type: "Path"
         args: "/httpbin/**"
+    strip_prefix: 1
     plugins:
-      - name: "StripPrefix"
-        args:
-          parts: 1
       - name: "AddResponseHeader"
         args:
           key: "X-Processed-By"
