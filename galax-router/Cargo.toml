@@ -1,0 +1,15 @@
+[package]
+name = "galax-router"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+matchit = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }

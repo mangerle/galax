@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "galax",
+    "galax-core",
+    "galax-router",
+    "galax-discovery",
+    "galax-filter",
+    "galax-config"
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["wangle"]
+description = "Galax: An enterprise-grade, asynchronous, high-performance API Gateway built on Pingora"
+license = "Apache-2.0"
+repository = "https://github.com/mangerle/galax"
+homepage = "https://github.com/mangerle/galax"
+
+[workspace.dependencies]
+pingora = { version = "0.8", features = ["proxy"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+async-trait = "0.1"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1.0"
+arc-swap = "1.7"
+matchit = "0.7"
+bytes = "1"
+http = "1"
+reqwest = { version = "0.11", features = ["json"] }
+nacos-sdk = { version = "0.8" }
+inventory = "0.3"

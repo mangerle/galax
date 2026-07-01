@@ -1,0 +1,20 @@
+[package]
+name = "galax-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+pingora = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+arc-swap = { workspace = true }
+galax-router = { path = "../galax-router" }
+galax-filter = { path = "../galax-filter" }
+galax-discovery = { path = "../galax-discovery" }

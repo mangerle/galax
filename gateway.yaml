@@ -1,0 +1,64 @@
+# Galax 网关的主配置文件
+port: 8000
+
+# 1. Pingora 自身的运行底层配置
+pingora:
+  threads: 4
+  daemon: false
+  error_log: "error.log"
+
+# 2. 全局过滤器（结构化且支持优先级 order 排序）
+global_filters:
+  - name: "AddResponseHeader"
+    args: "X-Gateway,Galax"
+    order: -100 # order 越小越先跑，-100 保证跑在路由过滤器（默认 0）前面
+
+# 3. 路由配置列表
+routes:
+  - id: "user-service-route"
+    uri: "lb://user-service"
+    predicates:
+      - type: "Path"
+        args: "/user/**"
+    filters:
+      - name: "StripPrefix"
+        args: "1"
+      - name: "TokenAuth"
+        args: "my-secret-token"
+      - name: "AddResponseHeader"
+        args: "X-Processed-By,Galax-Gateway"
+
+  - id: "httpbin-route"
+    uri: "http://httpbin.org"
+    predicates:
+      - type: "Path"
+        args: "/httpbin/**"
+    filters:
+      - name: "StripPrefix"
+        args: "1"
+      - name: "AddResponseHeader"
+        args: "X-Processed-By,Galax-Gateway"
+
+# 4. 服务发现多源配置列表
+discovery:
+#  - type: "Static"
+#    services:
+#      user-service:
+#        - instance_id: "user-svc-inst-1"
+#          service_name: "user-service"
+#          ip: "127.0.0.1"
+#          port: 8081
+#          weight: 100
+#          healthy: true
+#        - instance_id: "user-svc-inst-2"
+#          service_name: "user-service"
+#          ip: "127.0.0.1"
+#          port: 8082
+#          weight: 100
+#          healthy: true
+  - type: "Nacos"
+    server_addr: "127.0.0.1:8848"
+    namespace_id: "public"
+    group_name: "DEFAULT_GROUP"
+    username: "nacos"         # Nacos 账号，可选，若开启了 Nacos 认证需填写
+    password: "nacos" # Nacos 密码，可选，若开启了 Nacos 认证需填写

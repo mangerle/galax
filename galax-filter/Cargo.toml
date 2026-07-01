@@ -1,0 +1,20 @@
+[package]
+name = "galax-filter"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+pingora = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+galax-discovery = { path = "../galax-discovery" }
+inventory = { workspace = true }
+galax-router = { path = "../galax-router" }

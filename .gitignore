@@ -1,0 +1,16 @@
+# Rust 编译输出目录
+/target/
+
+# Cargo 本地生成的临时文件及包发布缓存
+**/*.rs.bk
+Cargo.lock.back
+
+# 本地运行环境与临时日志
+*.log
+*.pid
+*.sock
+
+# IDE 及编辑器配置
+.idea/
+.vscode/
+.DS_Store
