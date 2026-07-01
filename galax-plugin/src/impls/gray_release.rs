@@ -26,12 +26,10 @@ impl GatewayPlugin for GrayReleasePlugin {
         instances: &mut Vec<ServiceInstance>,
     ) -> anyhow::Result<()> {
         let headers = &session.req_header().headers;
-        if let Some(tag_value) = headers.get(&self.header_name) {
-            if let Ok(tag) = tag_value.to_str() {
-                // 仅保留实例 tags 列表中包含指定灰度标签的实例
-                let tag_str = tag.to_string();
-                instances.retain(|inst| inst.tags.contains(&tag_str));
-            }
+        if let Some(tag) = headers.get(&self.header_name).and_then(|v| v.to_str().ok()) {
+            // 仅保留实例 tags 列表中包含指定灰度标签的实例
+            let tag_str = tag.to_string();
+            instances.retain(|inst| inst.tags.contains(&tag_str));
         }
         Ok(())
     }

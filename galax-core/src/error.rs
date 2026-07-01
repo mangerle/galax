@@ -17,13 +17,18 @@ pub struct GatewayErrorResponse {
 }
 
 impl GatewayErrorResponse {
-    /// 统一生成结构化且经过正确转义的 JSON 错误文本，code 字段会排在 error 字段之前。
-    pub fn new(code: Option<&str>, error: &str, message: &str) -> String {
-        let resp = Self {
+    /// 构造一个新的 GatewayErrorResponse 实例
+    pub fn new(code: Option<&str>, error: &str, message: &str) -> Self {
+        Self {
             code: code.map(|c| c.to_string()),
             error: error.to_string(),
             message: message.to_string(),
-        };
+        }
+    }
+
+    /// 统一生成结构化且经过正确转义的 JSON 错误文本，code 字段会排在 error 字段之前。
+    pub fn new_json(code: Option<&str>, error: &str, message: &str) -> String {
+        let resp = Self::new(code, error, message);
         serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
     }
 }
@@ -45,11 +50,12 @@ pub async fn respond_short_circuit(
 
     if let Some(h_map) = headers {
         for (k, v) in h_map {
-            if let Ok(h_name) = http::header::HeaderName::from_str(&k) {
-                if let Ok(h_val) = http::header::HeaderValue::from_str(&v) {
-                    resp.insert_header(h_name, h_val)
-                        .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
-                }
+            if let (Ok(h_name), Ok(h_val)) = (
+                http::header::HeaderName::from_str(&k),
+                http::header::HeaderValue::from_str(&v),
+            ) {
+                resp.insert_header(h_name, h_val)
+                    .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
             }
         }
     }

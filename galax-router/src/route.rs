@@ -56,43 +56,42 @@ pub enum UpstreamTarget {
         is_tls: bool,
     },
 }
-
 impl UpstreamTarget {
     /// 从 URI 字符串解析目标类型与 TLS 配置
     pub fn parse(uri: &str) -> Self {
-        if uri.starts_with("lb:ws://") {
+        if let Some(service_name) = uri.strip_prefix("lb:ws://") {
             Self::LoadBalanceWs {
-                service_name: uri["lb:ws://".len()..].to_string(),
+                service_name: service_name.to_string(),
                 is_tls: false,
             }
-        } else if uri.starts_with("lb:wss://") {
+        } else if let Some(service_name) = uri.strip_prefix("lb:wss://") {
             Self::LoadBalanceWs {
-                service_name: uri["lb:wss://".len()..].to_string(),
+                service_name: service_name.to_string(),
                 is_tls: true,
             }
-        } else if uri.starts_with("lb://") {
+        } else if let Some(service_name) = uri.strip_prefix("lb://") {
             Self::LoadBalance {
-                service_name: uri["lb://".len()..].to_string(),
+                service_name: service_name.to_string(),
                 is_tls: false,
             }
-        } else if uri.starts_with("lbs://") {
+        } else if let Some(service_name) = uri.strip_prefix("lbs://") {
             Self::LoadBalance {
-                service_name: uri["lbs://".len()..].to_string(),
+                service_name: service_name.to_string(),
                 is_tls: true,
             }
-        } else if uri.starts_with("ws://") {
+        } else if let Some(host) = uri.strip_prefix("ws://") {
             Self::DirectWs {
-                host: uri["ws://".len()..].to_string(),
+                host: host.to_string(),
                 is_tls: false,
             }
-        } else if uri.starts_with("wss://") {
+        } else if let Some(host) = uri.strip_prefix("wss://") {
             Self::DirectWs {
-                host: uri["wss://".len()..].to_string(),
+                host: host.to_string(),
                 is_tls: true,
             }
-        } else if uri.starts_with("https://") {
+        } else if let Some(host) = uri.strip_prefix("https://") {
             Self::Direct {
-                host: uri["https://".len()..].to_string(),
+                host: host.to_string(),
                 is_tls: true,
             }
         } else {

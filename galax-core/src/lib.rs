@@ -148,7 +148,7 @@ impl ProxyHttp for Gateway {
 
         if match_result.is_none() {
             warn!("请求匹配失败 uri: {}", request_uri);
-            let err_json = GatewayErrorResponse::new(None, "Not Found", &format!("请求匹配失败 uri: {}", request_uri));
+            let err_json = GatewayErrorResponse::new_json(None, "Not Found", &format!("请求匹配失败 uri: {}", request_uri));
             let _ = respond_short_circuit(session, 404, &err_json, None).await;
             return Ok(true); // 返回 Ok(true) 表示请求短路，Pingora 不再转发
         }
@@ -195,7 +195,7 @@ impl ProxyHttp for Gateway {
                     }
                     Err(e) => {
                         error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
-                        let err_json = GatewayErrorResponse::new(None, "Internal Server Error", &format!("网关内部插件执行失败: {}", e));
+                        let err_json = GatewayErrorResponse::new_json(None, "Internal Server Error", &format!("网关内部插件执行失败: {}", e));
                         let _ = respond_short_circuit(session, 500, &err_json, None).await;
                         return Ok(true);
                     }
@@ -280,7 +280,7 @@ impl ProxyHttp for Gateway {
             }
         };
 
-        let err_json = GatewayErrorResponse::new(Some(err_code), "Gateway Error", &err_msg);
+        let err_json = GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", &err_msg);
 
         // 使用我们自带的短路逻辑向客户端输出头部和内容，确保客户端绝不悬挂，且能收到中文报错 JSON
         let _ = respond_short_circuit(session, status_code, &err_json, None).await;
