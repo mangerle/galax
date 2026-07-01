@@ -1,6 +1,6 @@
 # Galax 网关的主配置文件
 port: 8000
-
+dynamic_route: true
 # 1. Pingora 自身的运行底层配置
 pingora:
   threads: 4

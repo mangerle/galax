@@ -3,12 +3,12 @@
 
 pub mod context;
 pub mod engine;
-pub mod syncer;
+pub mod dynamic_route;
 pub mod error;
 
 pub use context::GatewayCtx;
 pub use engine::{Gateway, build_plugin_cache};
-pub use syncer::RouteSyncer;
+pub use dynamic_route::DynamicRouteDiscoveryService;
 
 use async_trait::async_trait;
 use log::{debug, error, info, warn};

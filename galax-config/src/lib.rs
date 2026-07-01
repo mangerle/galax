@@ -45,6 +45,9 @@ pub struct GatewayConfig {
     /// 服务发现多源配置列表
     #[serde(default)]
     pub discovery: Vec<DiscoveryConfig>,
+    /// 是否开启路由动态自发现后台同步，默认为 false
+    #[serde(default)]
+    pub dynamic_route: bool,
     /// Pingora 原生服务器配置（可选），可以直接序列化并透明赋给 Pingora Server
     pub pingora: Option<pingora::server::configuration::ServerConf>,
 }
