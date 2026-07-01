@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use pingora::proxy::Session;
-use crate::traits::GatewayPlugin;
+use crate::traits::{GatewayPlugin, PluginAction};
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -21,7 +21,7 @@ impl GatewayPlugin for AddRequestHeaderPlugin {
         "AddRequestHeader"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<bool> {
+    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
         for (k, v) in &self.headers {
             let header_name = http::header::HeaderName::from_str(k)
                 .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", k, e))?;
@@ -29,7 +29,7 @@ impl GatewayPlugin for AddRequestHeaderPlugin {
                 .map_err(|e| anyhow::anyhow!("无效的 Header 值 [{}]: {}", v, e))?;
             session.req_header_mut().headers.append(header_name, header_value);
         }
-        Ok(true)
+        Ok(PluginAction::Continue)
     }
 }
 

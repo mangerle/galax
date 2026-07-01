@@ -4,7 +4,7 @@ pub mod traits;
 pub mod impls;
 pub mod factory;
 
-pub use traits::{GatewayPlugin, respond_short_circuit, PluginCreator};
+pub use traits::{GatewayPlugin, PluginAction, PluginCreator};
 pub use impls::{
     AddRequestHeaderPlugin,
     TokenAuthPlugin,

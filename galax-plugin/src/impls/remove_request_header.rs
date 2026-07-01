@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use pingora::proxy::Session;
-use crate::traits::GatewayPlugin;
+use crate::traits::{GatewayPlugin, PluginAction};
 use std::str::FromStr;
 
 /// 删除请求头的前置插件。
@@ -20,13 +20,13 @@ impl GatewayPlugin for RemoveRequestHeaderPlugin {
         "RemoveRequestHeader"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<bool> {
+    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
         for key in &self.keys {
             if let Ok(header_name) = http::header::HeaderName::from_str(key) {
                 session.req_header_mut().headers.remove(header_name);
             }
         }
-        Ok(true)
+        Ok(PluginAction::Continue)
     }
 }
 

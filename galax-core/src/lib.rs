@@ -17,6 +17,7 @@ use pingora::upstreams::peer::HttpPeer;
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
 use std::time::Duration;
+use std::str::FromStr;
 
 #[async_trait]
 impl ProxyHttp for Gateway {
@@ -151,7 +152,7 @@ impl ProxyHttp for Gateway {
                 "{{\"error\": \"Not Found\", \"message\": \"请求匹配失败 uri: {}\"}}",
                 req_header.uri
             );
-            let _ = galax_plugin::respond_short_circuit(session, 404, &err_json).await;
+            let _ = respond_short_circuit(session, 404, &err_json, None).await;
             return Ok(true); // 返回 Ok(true) 表示请求短路，Pingora 不再转发
         }
 
@@ -187,16 +188,18 @@ impl ProxyHttp for Gateway {
         if let Some(plugins) = &ctx.plugins {
             for plugin in plugins {
                 match plugin.request_filter(session).await {
-                    Ok(true) => {
+                    Ok(galax_plugin::PluginAction::Continue) => {
                         // 插件允许继续
                     }
-                    Ok(false) => {
+                    Ok(galax_plugin::PluginAction::ShortCircuit { status, body, headers }) => {
                         info!("前置插件 [{}] 拦截了请求并触发了短路", plugin.name());
+                        let _ = respond_short_circuit(session, status, &body, headers).await;
                         return Ok(true); // 中断后续流程
                     }
                     Err(e) => {
                         error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
-                        let _ = galax_plugin::respond_short_circuit(session, 500, "{\"error\": \"Internal Server Error\", \"message\": \"网关内部插件执行失败\"}").await;
+                        let err_json = format!("{{\"error\": \"Internal Server Error\", \"message\": \"网关内部插件执行失败: {}\"}}", e);
+                        let _ = respond_short_circuit(session, 500, &err_json, None).await;
                         return Ok(true);
                     }
                 }
@@ -288,7 +291,7 @@ impl ProxyHttp for Gateway {
         );
 
         // 使用我们自带的短路逻辑向客户端输出头部和内容，确保客户端绝不悬挂，且能收到中文报错 JSON
-        let _ = galax_plugin::respond_short_circuit(session, status_code, &err_json).await;
+        let _ = respond_short_circuit(session, status_code, &err_json, None).await;
 
         pingora::proxy::FailToProxy {
             error_code: status_code,
@@ -323,6 +326,46 @@ pub fn rewrite_path(
     } else {
         None
     }
+}
+
+/// 统一的短路响应函数，支持携带自定义响应头，确保连接安全关闭。
+pub async fn respond_short_circuit(
+    session: &mut Session,
+    status: u16,
+    msg: &str,
+    headers: Option<HashMap<String, String>>,
+) -> anyhow::Result<()> {
+    let mut resp = ResponseHeader::build(status, None)
+        .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
+
+    resp.insert_header("Content-Type", "application/json")
+        .map_err(|e| anyhow::anyhow!("插入 Content-Type 失败: {:?}", e))?;
+    resp.insert_header("Content-Length", msg.len().to_string())
+        .map_err(|e| anyhow::anyhow!("插入 Content-Length 失败: {:?}", e))?;
+
+    if let Some(h_map) = headers {
+        for (k, v) in h_map {
+            if let Ok(h_name) = http::header::HeaderName::from_str(&k) {
+                if let Ok(h_val) = http::header::HeaderValue::from_str(&v) {
+                    resp.insert_header(h_name, h_val)
+                        .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
+                }
+            }
+        }
+    }
+
+    session
+        .write_response_header(Box::new(resp), false)
+        .await
+        .map_err(|e| anyhow::anyhow!("写入响应头失败: {:?}", e))?;
+
+    let body_bytes = bytes::Bytes::copy_from_slice(msg.as_bytes());
+    session
+        .write_response_body(Some(body_bytes), true)
+        .await
+        .map_err(|e| anyhow::anyhow!("写入响应体失败: {:?}", e))?;
+
+    Ok(())
 }
 
 #[cfg(test)]

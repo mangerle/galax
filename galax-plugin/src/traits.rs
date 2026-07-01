@@ -3,35 +3,19 @@ use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use galax_discovery::ServiceInstance;
 use std::sync::Arc;
+use std::collections::HashMap;
 
-/// 统一的短路响应辅助函数，确保 EOF 正确关闭，避免客户端无限挂起。
-pub async fn respond_short_circuit(
-    session: &mut Session,
-    status: u16,
-    msg: &str,
-) -> anyhow::Result<()> {
-    let mut resp = ResponseHeader::build(status, None)
-        .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
-    
-    resp.insert_header("Content-Type", "application/json")
-        .map_err(|e| anyhow::anyhow!("插入 Content-Type 失败: {:?}", e))?;
-    resp.insert_header("Content-Length", msg.len().to_string())
-        .map_err(|e| anyhow::anyhow!("插入 Content-Length 失败: {:?}", e))?;
-    
-    // 写入 HTTP 头部，表示后面有 body 数据
-    session
-        .write_response_header(Box::new(resp), false)
-        .await
-        .map_err(|e| anyhow::anyhow!("写入响应头失败: {:?}", e))?;
-    
-    // 写入 HTTP Body。注意：第二个参数 (eof) 必须设为 true 以正确关闭响应流
-    let body_bytes = bytes::Bytes::copy_from_slice(msg.as_bytes());
-    session
-        .write_response_body(Some(body_bytes), true)
-        .await
-        .map_err(|e| anyhow::anyhow!("写入响应体失败: {:?}", e))?;
-    
-    Ok(())
+/// 插件在 request_filter 阶段的执行决策流。
+#[derive(Debug, Clone)]
+pub enum PluginAction {
+    /// 允许请求继续向下传递。
+    Continue,
+    /// 主动短路拦截请求，并声明需要的状态码、响应体和可选的自定义响应头。
+    ShortCircuit {
+        status: u16,
+        body: String,
+        headers: Option<HashMap<String, String>>,
+    },
 }
 
 /// 统一的网关插件特征，提供和 Pingora 的代理执行阶段（Phases）相匹配的回调接口，共 7 个切面。
@@ -41,11 +25,11 @@ pub trait GatewayPlugin: Send + Sync {
     fn name(&self) -> &str;
     
     /// 1. 对应 Pingora 的 request_filter 阶段。在请求被转发给上游服务之前调用。
-    /// 返回 `Ok(true)` 表示请求允许继续；
-    /// 返回 `Ok(false)` 表示该插件已拦截并完成了短路响应。
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<bool> {
+    /// 返回 `Ok(PluginAction::Continue)` 表示请求允许继续；
+    /// 返回 `Ok(PluginAction::ShortCircuit { .. })` 表示该插件要求拦截并执行短路。
+    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
         let _ = session;
-        Ok(true)
+        Ok(PluginAction::Continue)
     }
 
     /// 2. 对应 Pingora 的 upstream_peer 阶段。允许插件动态调整从注册中心获取到的全量可用健康实例。

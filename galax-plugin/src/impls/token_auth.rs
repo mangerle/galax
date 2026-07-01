@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use pingora::proxy::Session;
-use crate::traits::{GatewayPlugin, respond_short_circuit};
+use crate::traits::{GatewayPlugin, PluginAction};
 
 /// Token 认证插件，用于演示短路流程。
 pub struct TokenAuthPlugin {
@@ -19,7 +19,7 @@ impl GatewayPlugin for TokenAuthPlugin {
         "TokenAuth"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<bool> {
+    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
         let headers = session.req_header();
         let mut authorized = false;
         
@@ -29,12 +29,15 @@ impl GatewayPlugin for TokenAuthPlugin {
 
         if !authorized {
             log::warn!("TokenAuth 插件拦截: 凭证无效或缺失");
-            // 短路处理，返回 401 Unauthorized 并结束请求
-            respond_short_circuit(session, 401, "{\"error\": \"Unauthorized\", \"message\": \"Token 无效或缺失\"}").await?;
-            return Ok(false);
+            // 声明短路处理，返回 401 Unauthorized
+            return Ok(PluginAction::ShortCircuit {
+                status: 401,
+                body: "{\"error\": \"Unauthorized\", \"message\": \"Token 无效或缺失\"}".to_string(),
+                headers: None,
+            });
         }
 
-        Ok(true)
+        Ok(PluginAction::Continue)
     }
 }
 

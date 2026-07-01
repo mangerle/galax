@@ -964,6 +964,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
+ "bytes",
  "galax-discovery",
  "galax-plugin",
  "galax-router",
