@@ -106,9 +106,12 @@ impl Service for DynamicRouteDiscoveryService {
                     // 5. 重构插件执行链缓存
                     let new_cache = build_plugin_cache(&new_registry, &self.global_plugins);
 
-                    // 6. 后台重构完成，通过 ArcSwap 原子地、线程安全地交换网关引擎内部的胖指针
-                    self.gateway.route_registry.store(Arc::new(new_registry));
-                    self.gateway.plugin_cache.store(Arc::new(new_cache));
+                    // 6. 后台重构完成，整体打包为 GatewayState 进行原子更新，确保网关状态绝对一致
+                    let new_state = crate::engine::GatewayState {
+                        route_registry: Arc::new(new_registry),
+                        plugin_cache: Arc::new(new_cache),
+                    };
+                    self.gateway.state.store(Arc::new(new_state));
 
                     log::info!("动态路由成功原子热更新网关路由与插件执行链！");
                     last_services = current_services;

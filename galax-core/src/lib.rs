@@ -147,7 +147,8 @@ impl ProxyHttp for Gateway {
 
     /// 1. 路由检索与过滤器链驱动阶段。
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> pingora::Result<bool> {
-        let registry_guard = self.route_registry.load();
+        let state = self.state.load();
+        let registry_guard = &state.route_registry;
 
         // 限制对 session 的不可变借用作用域，使后续短路及路径改写调用 &mut session 时不产生冲突
         let (match_result, request_uri) = {
@@ -162,14 +163,15 @@ impl ProxyHttp for Gateway {
             (res, req_header.uri.clone())
         };
 
-        if match_result.is_none() {
-            warn!("请求匹配失败 uri: {}", request_uri);
-            let err_json = GatewayErrorResponse::new_json(None, "Not Found", &format!("请求匹配失败 uri: {}", request_uri));
-            let _ = respond_short_circuit(session, 404, &err_json, None).await;
-            return Ok(true); // 返回 Ok(true) 表示请求短路，Pingora 不再转发
-        }
-
-        let (route, path_params) = match_result.unwrap();
+        let (route, path_params) = match match_result {
+            Some(val) => val,
+            None => {
+                warn!("请求匹配失败 uri: {}", request_uri);
+                let err_json = GatewayErrorResponse::new_json(None, "Not Found", &format!("请求匹配失败 uri: {}", request_uri));
+                let _ = respond_short_circuit(session, 404, &err_json, None).await;
+                return Ok(true); // 返回 Ok(true) 表示请求短路，Pingora 不再转发
+            }
+        };
         ctx.matched_route = Some(route.clone());
         ctx.path_params = path_params;
 
@@ -191,9 +193,8 @@ impl ProxyHttp for Gateway {
             info!("路由 [{}] 内置改写请求 URI 路径成功，当前路径为: {}", route.id, session.req_header().uri.path());
         }
 
-        // 核心性能点：获取合并后的插件链并暂存在上下文里，供后续阶段直接使用
-        let cache_guard = self.plugin_cache.load();
-        if let Some(plugins) = cache_guard.get(&route.id) {
+        // 核心性能点：从当前原子快照中获取合并后的插件链并暂存在上下文里，供后续阶段直接使用
+        if let Some(plugins) = state.plugin_cache.get(&route.id) {
             ctx.plugins = Some(plugins.clone());
         }
 

@@ -5,13 +5,17 @@ use galax_plugin::{create_plugin, GatewayPlugin};
 use arc_swap::ArcSwap;
 use galax_router::{RouteRegistry, PluginDefinition};
 
+/// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
+pub struct GatewayState {
+    pub route_registry: Arc<RouteRegistry>,
+    pub plugin_cache: Arc<HashMap<String, Vec<Arc<dyn GatewayPlugin>>>>,
+}
+
 pub struct Gateway {
-    /// 路由匹配注册表（采用 ArcSwap 无锁支持热更新）
-    pub route_registry: ArcSwap<RouteRegistry>,
+    /// 包含路由匹配与插件缓存的原子状态实体
+    pub state: ArcSwap<GatewayState>,
     /// 负载均衡器注册表（管理所有微服务的懒加载 LB）
     pub lb_registry: Arc<LoadBalancerRegistry>,
-    /// 预解析并合并好的插件链条，键为路由 ID，值为合并后的插件列表（全局 + 局域，采用 ArcSwap 支持热更新）
-    pub plugin_cache: ArcSwap<HashMap<String, Vec<Arc<dyn GatewayPlugin>>>>,
 }
 
 /// 针对给定的路由表和全局插件列表，构建对应的插件缓存，并在此阶段执行基于 order 优先级的预合并排序。
@@ -57,9 +61,11 @@ impl Gateway {
         plugin_cache: HashMap<String, Vec<Arc<dyn GatewayPlugin>>>,
     ) -> Self {
         Self {
-            route_registry: ArcSwap::new(Arc::new(route_registry)),
+            state: ArcSwap::new(Arc::new(GatewayState {
+                route_registry: Arc::new(route_registry),
+                plugin_cache: Arc::new(plugin_cache),
+            })),
             lb_registry,
-            plugin_cache: ArcSwap::new(Arc::new(plugin_cache)),
         }
     }
 }
@@ -67,9 +73,8 @@ impl Gateway {
 impl Clone for Gateway {
     fn clone(&self) -> Self {
         Self {
-            route_registry: ArcSwap::new(self.route_registry.load_full()),
+            state: ArcSwap::new(self.state.load_full()),
             lb_registry: self.lb_registry.clone(),
-            plugin_cache: ArcSwap::new(self.plugin_cache.load_full()),
         }
     }
 }

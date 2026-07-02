@@ -111,19 +111,19 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                 guard[idx_val] = new_insts;
 
                 // 极速合并所有子客户端的实例并去重
-                let mut all_instances = Vec::new();
-                let mut seen_ids = HashSet::new();
+                let mut merged_instances = Vec::new();
+                let mut merged_seen_ids = HashSet::new();
                 for list in guard.iter() {
                     for inst in list {
-                        if seen_ids.insert(inst.instance_id.clone()) {
-                            all_instances.push(inst.clone());
+                        if merged_seen_ids.insert(inst.instance_id.clone()) {
+                            merged_instances.push(inst.clone());
                         }
                     }
                 }
                 drop(guard);
                 
                 // 在当前执行线程内直接触发回调更新负载均衡器缓存
-                callback_clone(all_instances);
+                callback_clone(merged_instances);
             });
 
             if let Err(e) = client.subscribe(service_name, sub_callback).await {

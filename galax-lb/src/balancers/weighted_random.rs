@@ -38,6 +38,6 @@ impl LoadBalancer for WeightedRandomBalancer {
             }
         }
 
-        Some(instances.last().unwrap().clone())
+        instances.last().cloned()
     }
 }
