@@ -98,3 +98,10 @@ graph TD
 | **`AddResponseHeader`**<br>**`SetResponseHeader`**<br>**`RemoveResponseHeader`** | `response_filter` | 针对上游返回的响应头进行追加或删除。常用于设置 `X-Gateway` 标记。 |
 | **`TokenAuth`** | `request_filter` | 简易 Token 权限拦截。从 `Authorization` 头中提取令牌，如果不匹配则返回 `PluginAction::ShortCircuit` 短路拦截响应，状态码为 401。 |
 | **`GrayRelease`** | `upstream_peer_filter` | 灰度发布/灰度路由。根据请求头中携带的灰度特征（如 `X-Beta = true`），自动从可用物理节点列表中过滤出匹配 `tags`（如 `beta`）的实例；若不满足则路由到普通节点。 |
+| **`IPRestriction`** | `request_filter` | 安全访问控制插件。支持 IP 精确匹配和 IPv4 的网段（CIDR）过滤（支持 `allow_list` 和 `deny_list`），若不满足访问控制则短路拦截返回 403。 |
+| **`Cors`** | `request_filter`<br>`response_filter` | 跨域资源共享插件。在 `request_filter` 中拦截并响应 `OPTIONS` 预检请求（204），在 `response_filter` 中向非预检跨域请求动态注入合规的 CORS 头部。 |
+| **`RequestSizeLimit`** | `request_filter` | 流量安全防御插件。限制请求体的大小，读取 `Content-Length` 头，一旦超出预设的最大字节限制，直接短路返回 413 Payload Too Large。 |
+| **`ApiSignature`** | `request_filter` | API 签名验签插件。提取 `X-App-Key`、`X-Signature` 和 `X-Timestamp` 请求头，在时钟偏差窗口内根据 AppSecret 通过 HMAC-SHA256 校验请求合法性，防重放和篡改，未通过时返回 401。 |
+| **`Redirect`** | `request_filter` | 静态重定向插件。根据配置直接拦截请求返回 301/302 状态码以及重定向 Location 响应头，阻断其向后传递。 |
+| **`CircuitBreaker`** | `request_filter`<br>`response_filter` | 熔断降级插件。在 `response_filter` 中计算请求耗时并捕获 5xx 异常，在滑动窗口内计算失败率与慢调用率。若超标则状态置为 Open，并在 `request_filter` 快速拦截并短路返回配置的降级响应（如 503 及友好提示包体）。熔断期过自动转为 HalfOpen 并探测上游。 |
+| **`RequestId`** | `request_filter` | 可观测性链路追踪基础插件。在 `request_filter` 阶段检查请求头中是否已存在 ID（默认 `X-Request-ID`），若有则沿用以保障链路完整性，若无则按配置算法（`uuid` 含横杠 / `short_uuid` 无横杠）自动生成唯一 ID，注入请求头并透传给上游服务。 |

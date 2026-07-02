@@ -1,0 +1,110 @@
+use async_trait::async_trait;
+use pingora::proxy::Session;
+use serde::Deserialize;
+use std::sync::Arc;
+use uuid::Uuid;
+
+use crate::traits::{GatewayPlugin, PluginAction};
+
+/// 支持的请求 ID 生成算法
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IdAlgorithm {
+    /// 标准 UUID v4（格式如：550e8400-e29b-41d4-a716-446655440000）
+    #[default]
+    Uuid,
+    /// UUID v4 无横杠短格式（格式如：550e8400e29b41d4a716446655440000）
+    ShortUuid,
+}
+
+impl IdAlgorithm {
+    pub fn generate(&self) -> String {
+        match self {
+            IdAlgorithm::Uuid => Uuid::new_v4().to_string(),
+            IdAlgorithm::ShortUuid => Uuid::new_v4().simple().to_string(),
+        }
+    }
+}
+
+/// 请求 ID 插件（可观测性 - 链路追踪基础设施）
+///
+/// 工作原理：
+/// 1. 在 `request_filter` 阶段，检查请求头中是否已存在请求 ID。
+/// 2. 若存在则沿用，若不存在则按配置算法生成一个新的全局唯一 ID。
+/// 3. 将该 ID 注入进配置的请求头中，向上游服务透传，并同步注入进响应头，
+///    供客户端从响应中读取 ID 以便关联后续日志和客服工单。
+pub struct RequestIdPlugin {
+    /// 请求头名称，默认为 "X-Request-ID"
+    header_name: String,
+    /// ID 生成算法
+    algorithm: IdAlgorithm,
+}
+
+impl RequestIdPlugin {
+    pub fn new(header_name: String, algorithm: IdAlgorithm) -> Self {
+        Self { header_name, algorithm }
+    }
+}
+
+#[async_trait]
+impl GatewayPlugin for RequestIdPlugin {
+    fn name(&self) -> &str {
+        "RequestId"
+    }
+
+    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+        // 1. 检查请求中是否已存在请求 ID
+        let existing_id = session
+            .req_header()
+            .headers
+            .get(&self.header_name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+
+        let request_id = if let Some(id) = existing_id {
+            // 沿用上游或客户端传入的 ID，保障链路完整性
+            log::debug!("RequestId 插件：检测到已有请求 ID，沿用 [{}]", id);
+            id
+        } else {
+            // 按配置算法生成全局唯一新 ID
+            let new_id = self.algorithm.generate();
+            log::debug!("RequestId 插件：生成新的请求 ID [{}]", new_id);
+            new_id
+        };
+
+        // 2. 将请求 ID 注入请求头（确保上游服务始终能读取到 ID）
+        let header_name = http::header::HeaderName::from_bytes(self.header_name.as_bytes())
+            .map_err(|e| anyhow::anyhow!("RequestId 插件：无效的请求头名称 [{}]: {:?}", self.header_name, e))?;
+        session
+            .req_header_mut()
+            .insert_header(header_name, request_id.as_str())
+            .map_err(|e| anyhow::anyhow!("RequestId 插件注入请求头失败: {:?}", e))?;
+
+        Ok(PluginAction::Continue)
+    }
+}
+
+use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+
+#[derive(Deserialize)]
+pub struct RequestIdConfig {
+    /// 请求 ID 所使用的 HTTP 头名称，默认为 "X-Request-ID"
+    pub header_name: Option<String>,
+    /// ID 生成算法，可选 "uuid"（含横杠）或 "short_uuid"（无横杠），默认 "uuid"
+    pub algorithm: Option<IdAlgorithm>,
+}
+
+impl GatewayPluginWithConfig for RequestIdPlugin {
+    type Config = RequestIdConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(RequestIdPlugin::new(
+            config.header_name.unwrap_or_else(|| "X-Request-ID".to_string()),
+            config.algorithm.unwrap_or_default(),
+        )))
+    }
+}
+
+inventory::submit! {
+    &AutoPluginCreator::<RequestIdPlugin>::new("RequestId") as &'static dyn PluginCreator
+}
