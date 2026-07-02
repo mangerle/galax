@@ -6,7 +6,8 @@ members = [
     "galax-router",
     "galax-discovery",
     "galax-plugin",
-    "galax-config"
+    "galax-config",
+    "galax-lb"
 ]
 
 [workspace.package]

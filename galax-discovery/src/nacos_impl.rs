@@ -97,6 +97,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
                     port,
                     tags,
                     weight: (inst.weight * 100.0) as u32,
+                    active_conns: Default::default(),
                 }
             })
             .collect();
@@ -175,6 +176,7 @@ impl NamingEventListener for NacosListener {
                     port,
                     tags,
                     weight: (inst.weight * 100.0) as u32,
+                    active_conns: Default::default(),
                 }
             })
             .collect();

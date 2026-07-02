@@ -20,3 +20,4 @@ galax-core = { path = "../galax-core" }
 galax-router = { path = "../galax-router" }
 galax-discovery = { path = "../galax-discovery" }
 galax-config = { path = "../galax-config" }
+galax-lb = { path = "../galax-lb" }

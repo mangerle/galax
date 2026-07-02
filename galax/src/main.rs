@@ -7,7 +7,8 @@ use pingora::server::Server;
 
 use galax_core::{DynamicRouteDiscoveryService, Gateway};
 use galax_config::GatewayConfig;
-use galax_discovery::LoadBalancerRegistry;
+
+use galax_lb::LoadBalancerRegistry;
 use galax_router::RouteRegistry;
 
 fn main() -> Result<()> {
@@ -36,7 +37,12 @@ fn main() -> Result<()> {
     info!("静态基础路由表构建完成，已加载静态路由数：{}", route_registry.get_routes().len());
 
     // 5. 构建负载均衡器注册表（处理懒加载及 SingleFlight）
-    let lb_registry = Arc::new(LoadBalancerRegistry::new(composite_client.clone()));
+    let service_policies: std::collections::HashMap<String, String> = config
+        .services
+        .iter()
+        .map(|(k, v)| (k.clone(), v.lb_policy.clone()))
+        .collect();
+    let lb_registry = Arc::new(LoadBalancerRegistry::new(composite_client.clone(), service_policies));
 
     // 6. 初始化核心引擎网关的组件（带有 ArcSwap 支持运行时热更新）
     let plugin_cache = galax_core::build_plugin_cache(&route_registry, &config.global_plugins);

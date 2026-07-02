@@ -70,15 +70,31 @@ impl ProxyHttp for Gateway {
                     return Err(pingora::Error::new_str("NoAvailableInstance"));
                 }
 
-                // 3. 对过滤筛选后的列表进行无锁轮询选择
-                let idx = lb.next_index();
-                let instance = &instances[idx % instances.len()];
+                // 3. 构造负载均衡上下文
+                let routing_key = session
+                    .req_header()
+                    .headers
+                    .get("x-consistent-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+                    .or_else(|| session.client_addr().map(|addr| addr.to_string()));
+                let lb_ctx = galax_lb::LbContext { routing_key };
+
+                // 4. 调用无状态/纯策略算法进行决策
+                let instance = lb.choose(&instances, Some(&lb_ctx))
+                    .ok_or_else(|| {
+                        error!("负载均衡决策器未能为服务 [{}] 挑选出可用实例", service_name);
+                        pingora::Error::new_str("NoAvailableInstance")
+                    })?;
 
                 info!("成功挑选微服务 [{}] 后端实例: {}:{}", service_name, instance.ip, instance.port);
                 let sni = if *is_tls { service_name.to_string() } else { "".to_string() };
-                ctx.target_instance = Some((*instance).clone());
+                
+                // 递增活跃连接数（用于最少连接数算法）
+                instance.active_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ctx.target_instance = Some(instance.clone());
 
-                (instance.ip.clone(), instance.port, sni)
+                (instance.ip, instance.port, sni)
             }
             UpstreamTarget::Direct { host, is_tls } |
             UpstreamTarget::DirectWs { host, is_tls } => {
@@ -223,13 +239,17 @@ impl ProxyHttp for Gateway {
         Ok(())
     }
 
-    /// 5. 请求日志阶段：在请求生命周期完全结束时，执行配置的日志监控插件
+    /// 5. 请求日志阶段：在请求生命周期完全结束时，释放活跃连接并执行配置的日志监控插件
     async fn logging(
         &self,
         session: &mut Session,
         e: Option<&pingora::Error>,
         ctx: &mut Self::CTX,
     ) {
+        // 请求结束，扣减活跃连接数
+        if let Some(ref inst) = ctx.target_instance {
+            inst.active_conns.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let _ = e;
         if let Some(plugins) = &ctx.plugins {
             for plugin in plugins {

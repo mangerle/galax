@@ -935,6 +935,7 @@ dependencies = [
  "galax-config",
  "galax-core",
  "galax-discovery",
+ "galax-lb",
  "galax-router",
  "log",
  "pingora",
@@ -966,6 +967,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "galax-discovery",
+ "galax-lb",
  "galax-plugin",
  "galax-router",
  "http 1.4.2",
@@ -987,6 +989,18 @@ dependencies = [
  "log",
  "nacos-sdk",
  "reqwest 0.11.27",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "galax-lb"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "galax-discovery",
+ "log",
  "serde",
  "tokio",
 ]

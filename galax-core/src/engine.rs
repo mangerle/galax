@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use galax_discovery::LoadBalancerRegistry;
+use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{create_plugin, GatewayPlugin};
 use arc_swap::ArcSwap;
 use galax_router::{RouteRegistry, PluginDefinition};

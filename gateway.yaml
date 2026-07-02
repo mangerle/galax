@@ -67,3 +67,8 @@ discovery:
     group_name: "DEFAULT_GROUP"
     username: "nacos"         # Nacos 账号，可选，若开启了 Nacos 认证需填写
     password: "nacos" # Nacos 密码，可选，若开启了 Nacos 认证需填写
+
+# 5. 服务级负载均衡策略配置
+services:
+  user-service:
+    lb_policy: "weighted_round_robin"

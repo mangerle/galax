@@ -31,6 +31,18 @@ pub enum DiscoveryConfig {
     },
 }
 
+/// 全局服务级配置模型。
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ServiceConfig {
+    /// 负载均衡策略名称，例如 "round_robin", "random", "weighted_random", "ip_hash", "rendezvous_hash"
+    #[serde(default = "default_lb_policy")]
+    pub lb_policy: String,
+}
+
+fn default_lb_policy() -> String {
+    "round_robin".to_string()
+}
+
 /// 网关全局配置模型。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -42,6 +54,9 @@ pub struct GatewayConfig {
     /// 全局结构化插件配置，作用于所有路由
     #[serde(default)]
     pub global_plugins: Vec<PluginDefinition>,
+    /// 服务配置映射，键为服务名，值为其全局策略配置
+    #[serde(default)]
+    pub services: HashMap<String, ServiceConfig>,
     /// 服务发现多源配置列表
     #[serde(default)]
     pub discovery: Vec<DiscoveryConfig>,

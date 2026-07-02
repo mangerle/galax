@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 /// 服务实例信息定义。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceInstance {
     /// 实例唯一标识，用于多源去重
     pub instance_id: String,
@@ -17,8 +19,28 @@ pub struct ServiceInstance {
     /// 权重，默认值为 100
     #[serde(default = "default_weight")]
     pub weight: u32,
+    /// 实例当前的活跃连接数（用于最少连接数负载均衡算法）
+    #[serde(skip, default = "default_active_conns")]
+    pub active_conns: Arc<AtomicUsize>,
 }
 
 fn default_weight() -> u32 {
     100
 }
+
+fn default_active_conns() -> Arc<AtomicUsize> {
+    Arc::new(AtomicUsize::new(0))
+}
+
+impl PartialEq for ServiceInstance {
+    fn eq(&self, other: &Self) -> bool {
+        self.instance_id == other.instance_id
+            && self.service_name == other.service_name
+            && self.ip == other.ip
+            && self.port == other.port
+            && self.tags == other.tags
+            && self.weight == other.weight
+    }
+}
+
+impl Eq for ServiceInstance {}
