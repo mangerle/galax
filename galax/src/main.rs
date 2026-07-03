@@ -1,3 +1,12 @@
+/// 在非 MSVC 平台启用 mimalloc 替代系统默认分配器,降低高并发下的分配器锁竞争。
+/// MSVC 工具链(Windows)下 mimalloc 与 CRT 交互存在已知注意点,回退到系统默认分配器。
+#[cfg(not(target_env = "msvc"))]
+use mimalloc::MiMalloc;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
 use anyhow::Result;
 use log::info;
 use std::sync::Arc;

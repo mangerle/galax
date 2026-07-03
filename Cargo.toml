@@ -41,6 +41,7 @@ hmac = "0.12"
 uuid = { version = "1", features = ["v4", "fast-rng"] }
 notify = "6"
 notify-debouncer-mini = "0.4"
+mimalloc = "0.1.52"
 
 [profile.release]
 # 注意:不启用 `panic = "abort"`——Pingora 依赖 catch_unwind 做请求级 panic 隔离,
