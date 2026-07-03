@@ -6,7 +6,7 @@
 #
 # 注意:同名插件在全局 + 路由级同时配置时,**不会去重**,会按 order 全部执行
 # (同 order 时全局先执行,因为 build_plugin_cache 走稳定排序)。
-# 下面的示例中,AddResponseHeader 仅放在全局,路由级暂无插件配置。
+# 下面的示例中,AddResponseHeader 仅放在全局,路由级只放 RateLimit,避免重复。
 
 # 1. 路由定义列表
 routes:
@@ -16,6 +16,16 @@ routes:
       - type: "Path"
         args: "/user1/**"
     strip_prefix: 1
+    plugins:
+      - name: "RateLimit"
+        args:
+          algorithm:
+            type: "TokenBucket"
+            capacity: 100      # 桶容量:允许 100 个请求的瞬时突发
+            refill_rate: 10    # 每秒补充 10 个令牌(长期平均 10 QPS)
+          # key 省略表示「本路由总量限流」(所有命中本路由的请求共用一个桶);
+          # 配 key: { type: "Ip" } 则按客户端 IP 分别计数,
+          # 配 key: { type: "Header", name: "X-User-Id" } 则按指定请求头分别计数。
 
   - id: "httpbin-route"
     uri: "http://httpbin.org"

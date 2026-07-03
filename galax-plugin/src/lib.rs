@@ -20,5 +20,6 @@ pub use impls::{
     RedirectPlugin,
     CircuitBreakerPlugin,
     RequestIdPlugin,
+    RateLimitPlugin,
 };
 pub use factory::{create_plugin, PluginRegistry, get_registry};

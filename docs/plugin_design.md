@@ -11,7 +11,7 @@
 ```rust
 #[async_trait]
 pub trait GatewayPlugin: Send + Sync {
-    // 插件的唯一标识名称，如 "RequestId"
+    // 插件的唯一标识名称，如 "RateLimit"
     fn name(&self) -> &str;
     
     // 1. 前置过滤 (request_filter 阶段)
@@ -96,6 +96,7 @@ graph TD
 | :--- | :--- | :--- |
 | **`AddRequestHeader`**<br>**`SetRequestHeader`**<br>**`RemoveRequestHeader`** | `request_filter` | 针对请求的头部信息进行增加、覆盖修改或剔除。常用于透传网关内部追踪 ID。 |
 | **`AddResponseHeader`**<br>**`SetResponseHeader`**<br>**`RemoveResponseHeader`** | `response_filter` | 针对上游返回的响应头进行追加或删除。常用于设置 `X-Gateway` 标记。 |
+| **`RateLimit`** | `request_filter` | 单机限流插件。内置令牌桶与滑动窗口两种算法;`key` 维度支持客户端 IP / 指定请求头(留空则为总量限流),作用范围由挂载位置(全局/路由插件)决定,二者正交可组合;超限时短路返回 429 并附带 `Retry-After` 响应头提示重试时机。 |
 | **`GrayRelease`** | `upstream_peer_filter` | 灰度发布/灰度路由。根据请求头中携带的灰度特征（如 `X-Beta = true`），自动从可用物理节点列表中过滤出匹配 `tags`（如 `beta`）的实例；若不满足则路由到普通节点。 |
 | **`IPRestriction`** | `request_filter` | 安全访问控制插件。支持 IP 精确匹配和 IPv4 的网段（CIDR）过滤（支持 `allow_list` 和 `deny_list`），若不满足访问控制则短路拦截返回 403。 |
 | **`Cors`** | `request_filter`<br>`response_filter` | 跨域资源共享插件。在 `request_filter` 中拦截并响应 `OPTIONS` 预检请求（204），在 `response_filter` 中向非预检跨域请求动态注入合规的 CORS 头部。 |
