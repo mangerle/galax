@@ -40,7 +40,8 @@ mod tests {
         );
 
         let static_client = StaticDiscoveryClient::new(static_config);
-        let registry = LoadBalancerRegistry::new(Arc::new(static_client), HashMap::new());
+        let registry = LoadBalancerRegistry::new(HashMap::new());
+        registry.set_discovery_client(Arc::new(static_client));
 
         let (lb1, lb2) = tokio::join!(
             registry.get_or_create_load_balancer("user-service"),

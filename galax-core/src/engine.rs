@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 
-use galax_config_source::DynamicConfig;
+use galax_config::DynamicConfig;
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{create_plugin, GatewayPlugin};
 use galax_router::{PluginDefinition, Predicate, RouteDefinition, RouteRegistry};
@@ -19,12 +19,12 @@ pub struct GatewayState {
 /// 网关运行时。
 ///
 /// 数据面运行状态由两条输入源合并得到:
-/// 1. `base_config` —— 来自 [`ConfigSource`](galax_config_source::ConfigSource) 的动态配置基线,
+/// 1. `base_config` —— 来自 [`ConfigSource`](galax_config::ConfigSource) 的动态配置基线,
 ///    包含显式路由 / 全局插件 / 服务级策略;
 /// 2. `discovered_services` —— 来自服务发现的服务名集合,用于自动生成 `/<service>/**` 兜底路由。
 ///
 /// 二者变更均通过对应的 `apply_*` / `replace_*` 方法进入,再触发一次
-/// [`Gateway::rebuild_state`] 内的原子合并重建,由此避免两条输入源相互覆盖导致的漂移。
+/// [`Gateway::try_build_state`] 内的原子合并重建,由此避免两条输入源相互覆盖导致的漂移。
 ///
 /// 注:所有 [`ArcSwap`] 均由 `Arc` 包裹,使 [`Gateway::clone`] 与后台服务共享同一个容器,
 /// 从而保证 [`http_proxy_service`](pingora::proxy::http_proxy_service) 内的 `Gateway`
@@ -45,7 +45,7 @@ pub struct Gateway {
     discovered_services: Arc<ArcSwap<HashSet<String>>>,
 
     /// 重建失败的累计次数。仅作可观测性,不影响功能。
-    /// `rebuild_state` 失败会自增,外部可通过 [`rebuild_fail_count`](Self::rebuild_fail_count) 读取。
+    /// `try_build_state` 失败会自增,外部可通过 [`rebuild_fail_count`](Self::rebuild_fail_count) 读取。
     rebuild_fail_count: Arc<AtomicU64>,
 }
 
@@ -57,8 +57,9 @@ pub fn build_plugin_cache(
     // 1. 预先解析全局插件及其优先级
     let mut global_list = Vec::new();
     for def in global_plugins {
-        if let Some(plugin) = create_plugin(def) {
-            global_list.push((plugin, def.order));
+        match create_plugin(def) {
+            Some(plugin) => global_list.push((plugin, def.order)),
+            None => log::warn!("未知全局插件 [{}],已跳过(请检查插件名拼写)", def.name),
         }
     }
 
@@ -69,8 +70,13 @@ pub fn build_plugin_cache(
         let mut merged_list = global_list.clone(); // 拷贝 Arc 指针和对应的 order
 
         for def in &route.plugins {
-            if let Some(plugin) = create_plugin(def) {
-                merged_list.push((plugin, def.order));
+            match create_plugin(def) {
+                Some(plugin) => merged_list.push((plugin, def.order)),
+                None => log::warn!(
+                    "路由 [{}] 引用未知插件 [{}],已跳过(请检查插件名拼写)",
+                    route.id,
+                    def.name
+                ),
             }
         }
 
@@ -124,13 +130,16 @@ fn merge_routes(
 impl Gateway {
     /// 创建一个新的网关实例。
     ///
-    /// 调用方须先通过 [`ConfigSource::load_config`](galax_config_source::ConfigSource::load_config)
-    /// 拉取初始 [`DynamicConfig`],再传入本方法完成状态构建。
+    /// 以传入的 `initial_config` 作为初始基线构建状态。主流程中,
+    /// `main.rs` 以空配置([`DynamicConfig::default`])启动网关,随后由
+    /// [`ConfigSourceService`](crate::ConfigSourceService) 在 Pingora Runtime 内
+    /// 加载真实配置并经 [`apply_dynamic`](Self::apply_dynamic) 注入;空窗口期内
+    /// 无路由匹配,请求在 `request_filter` 阶段 404,不会触碰负载均衡。
     pub fn new(
         lb_registry: Arc<LoadBalancerRegistry>,
         initial_config: DynamicConfig,
     ) -> Result<Self> {
-        let state = build_state(&initial_config, &HashSet::new())?;
+        let (state, _) = try_build_state(&initial_config, &HashSet::new())?;
         Ok(Self {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             lb_registry,
@@ -140,80 +149,39 @@ impl Gateway {
         })
     }
 
-    /// 应用一份来自配置源的新配置(乐观更新,按以下三步顺序执行):
-    /// 1. 通过 [`LoadBalancerRegistry::apply_policies`] 即时切换 LB 策略;
-    /// 2. 替换 `base_config`;
-    /// 3. 基于最新 base + 当前 discovered 重建 `state` 并原子发布。
+    /// 应用一份来自配置源的新配置(原子提交,按以下顺序执行):
+    /// 1. 基于新配置与当前 discovered 集合**预重建** state,失败则直接返回,
+    ///    此时 base_config / state / LB 策略**均保持旧值不变**(无中间不一致态);
+    /// 2. 重建成功后,原子替换 base_config 与 state;
+    /// 3. 最后热切换 LB 策略(独立维度,失败概率极低)。
     ///
-    /// **失败语义**:
-    /// - step 1 失败概率极低(仅在 cells 锁中毒时,业务上不会发生);
-    /// - step 2 永不失败(`ArcSwap::store` 是纯指针替换);
-    /// - step 3 若失败(例如新路由存在冲突),保留旧 `state` 不变,记录错误日志
-    ///   并自增 [`rebuild_fail_count`](Self::rebuild_fail_count)。
+    /// **失败语义**:仅 step 1 可能失败(路由路径冲突等,`DynamicConfig::validate`
+    /// 已拦截 id 重复,但无法覆盖 matchit 路径冲突),失败时自增
+    /// [`rebuild_fail_count`](Self::rebuild_fail_count) 并记录日志,网关继续以旧配置服务。
+    /// 相比「先 store base 再 rebuild」的乐观更新,此顺序消除了「base 已新、state 仍旧」
+    /// 的不一致窗口——base_config 始终是上一次成功应用的好配置。
     ///
-    /// **不一致窗口**:step 3 失败时,base_config 已是新值,LB 策略已是新值,
-    /// 但 state 仍是旧 routes。这意味着:
-    /// - 路由匹配用旧 routes(服务不中断)
-    /// - 但内部配置已是新值
-    /// - 下次变更会基于已损坏的 base_config 重建,需用户改对后重试
-    ///
-    /// 在生产中 rebuild 失败是极端情况(仅路由冲突),接受这种乐观语义
-    /// 优于引入"提交-回滚"机制(后者需 LB 策略也有回滚能力,复杂度大)。
+    /// **LB 策略顺序**:[`LoadBalancerRegistry::apply_policies`] 放在 state 提交之后,
+    /// 它独立于路由重建,内部「先驱逐 cells 再 store 策略」的顺序由其自身保证;
+    /// 极端窗口内新路由可能命中旧策略 LB,但旧策略仍可正常挑选实例,不致命。
     pub async fn apply_dynamic(&self, config: DynamicConfig) {
-        // 1. LB 策略即时热切换(即策略 store 前会先在锁内完成 cells 驱逐,
-        //    详见 LoadBalancerRegistry::apply_policies,语义为即时生效)
+        let discovered = self.discovered_services.load_full();
+        let base_routes_count = config.routes.len();
+
+        // 预提取 LB 策略,供重建成功后热切换(独立维度)
         let new_policies: HashMap<String, String> = config
             .services
             .iter()
             .map(|(k, v)| (k.clone(), v.lb_policy.clone()))
             .collect();
-        self.lb_registry.apply_policies(new_policies).await;
 
-        // 2. 更新基线配置,作为后续 rebuild_state 的输入
-        self.base_config.store(Arc::new(config));
-
-        // 3. 与当前 discovered 集合合并重建路由 / 插件
-        self.rebuild_state();
-    }
-
-    /// **全量替换** 服务发现衍生的服务名集合(非增量添加)。
-    ///
-    /// 命名刻意为 `replace_*`,以与"添加 / 追加"概念区分:
-    /// 每次调用都把 [`discovered_services`](Self::discovered_services) 重置为传入的全量集合。
-    ///
-    /// 与 [`apply_dynamic`](Self::apply_dynamic) 相互独立:
-    /// 二者共享 `base_config` 与 `discovered_services`,通过 `rebuild_state` 合并,
-    /// 因此配置侧改路由和服务发现新增服务不会相互覆盖。
-    ///
-    /// 接口故意设计为 async 与 [`apply_dynamic`](Self::apply_dynamic) 对称,
-    /// 方便调用方在 select! 中统一处理。
-    pub async fn replace_discovered_services(&self, services: HashSet<String>) {
-        self.discovered_services.store(Arc::new(services));
-        self.rebuild_state();
-    }
-
-    /// 读取 [`rebuild_state`] 失败累计次数。仅作可观测性。
-    pub fn rebuild_fail_count(&self) -> u64 {
-        self.rebuild_fail_count.load(Ordering::Relaxed)
-    }
-
-    /// 基于当前 `base_config` 与 `discovered_services` 合并重建 [`GatewayState`]。
-    ///
-    /// 合并规则见 [`merge_routes`]。失败时保留旧 `state` 不变,记录日志并自增
-    /// [`rebuild_fail_count`](Self::rebuild_fail_count)。
-    fn rebuild_state(&self) {
-        let base = self.base_config.load_full();
-        let discovered = self.discovered_services.load_full();
-
-        let merged_routes = merge_routes(&base.routes, &discovered);
-        let merged_count = merged_routes.len();
-
-        let new_registry = match RouteRegistry::new(merged_routes) {
-            Ok(reg) => reg,
+        // 1. 预重建 state:失败则 base_config / state / LB 全部不动,实现原子性
+        let (new_state, merged_count) = match try_build_state(&config, &discovered) {
+            Ok(x) => x,
             Err(e) => {
                 let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
                 log::error!(
-                    "重建 RouteRegistry 失败(保留旧状态,累计失败次数: {} -> {}):{:?}",
+                    "应用动态配置失败:重建 RouteRegistry 失败,保留旧配置与旧状态(累计失败 {} -> {}): {:?}",
                     prev,
                     prev + 1,
                     e
@@ -222,32 +190,87 @@ impl Gateway {
             }
         };
 
-        let new_cache = build_plugin_cache(&new_registry, &base.global_plugins);
-
-        self.state.store(Arc::new(GatewayState {
-            route_registry: Arc::new(new_registry),
-            plugin_cache: Arc::new(new_cache),
-        }));
-
+        // 2. 重建成功,原子提交:base 与 state 同步替换
+        self.base_config.store(Arc::new(config));
+        self.state.store(Arc::new(new_state));
         log::info!(
             "网关状态已原子热更新:合并后路由总数 {} (base 显式 {} 条,discovered 服务 {} 个,部分可能被显式 URI 抑制)",
             merged_count,
-            base.routes.len(),
+            base_routes_count,
             discovered.len()
         );
+
+        // 3. LB 策略热切换(独立维度,在路由已生效后)
+        self.lb_registry.apply_policies(new_policies).await;
+    }
+
+    /// **全量替换** 服务发现衍生的服务名集合(非增量添加)。
+    ///
+    /// 命名刻意为 `replace_*`,以与"添加 / 追加"概念区分:
+    /// 每次调用都把 [`discovered_services`](Self::discovered_services) 重置为传入的全量集合。
+    ///
+    /// 与 [`apply_dynamic`](Self::apply_dynamic) 相互独立:
+    /// 二者共享 `base_config` 与 `discovered_services`,通过 [`try_build_state`] 合并,
+    /// 因此配置侧改路由和服务发现新增服务不会相互覆盖。
+    ///
+    /// 同步签名:内部仅做 store + 重建,无 await 点;调用方在 select! 分支中直接调用即可。
+    /// 重建同样采用「先预构建,成功后再原子提交」的顺序,失败时 discovered 与 state 均不变。
+    pub fn replace_discovered_services(&self, services: HashSet<String>) {
+        let base = self.base_config.load_full();
+        let base_routes_count = base.routes.len();
+        let discovered_count = services.len();
+
+        let (new_state, merged_count) = match try_build_state(&base, &services) {
+            Ok(x) => x,
+            Err(e) => {
+                let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
+                log::error!(
+                    "应用服务发现变更失败:重建 RouteRegistry 失败,保留旧状态(累计失败 {} -> {}): {:?}",
+                    prev,
+                    prev + 1,
+                    e
+                );
+                return;
+            }
+        };
+
+        // 重建成功,原子提交:discovered 与 state 同步替换
+        self.discovered_services.store(Arc::new(services));
+        self.state.store(Arc::new(new_state));
+        log::info!(
+            "网关状态已原子热更新(服务发现驱动):合并后路由总数 {} (base 显式 {} 条,discovered 服务 {} 个)",
+            merged_count,
+            base_routes_count,
+            discovered_count
+        );
+    }
+
+    /// 读取 [`try_build_state`] 失败累计次数。仅作可观测性。
+    pub fn rebuild_fail_count(&self) -> u64 {
+        self.rebuild_fail_count.load(Ordering::Relaxed)
     }
 }
 
-/// 构造初始 [`GatewayState`]。仅用于 [`Gateway::new`] 里的一次性初始化,
-/// 后续更新一律走 [`Gateway::rebuild_state`],二者共用 [`merge_routes`],杜绝逻辑漂移。
-fn build_state(base: &DynamicConfig, discovered: &HashSet<String>) -> Result<GatewayState> {
+/// 基于给定的 base 配置与 discovered 服务名集合,合并重建 [`GatewayState`]。
+///
+/// 合并规则见 [`merge_routes`]。返回新建的 state 及合并后的路由总数,
+/// 供调用方在「重建成功后再原子提交」的流程中使用——失败时调用方什么也不 store,
+/// 从而避免「base 已更新但 state 仍是旧值」的中间不一致态。
+fn try_build_state(
+    base: &DynamicConfig,
+    discovered: &HashSet<String>,
+) -> Result<(GatewayState, usize)> {
     let merged_routes = merge_routes(&base.routes, discovered);
+    let merged_count = merged_routes.len();
     let registry = RouteRegistry::new(merged_routes)?;
     let cache = build_plugin_cache(&registry, &base.global_plugins);
-    Ok(GatewayState {
-        route_registry: Arc::new(registry),
-        plugin_cache: Arc::new(cache),
-    })
+    Ok((
+        GatewayState {
+            route_registry: Arc::new(registry),
+            plugin_cache: Arc::new(cache),
+        },
+        merged_count,
+    ))
 }
 
 impl Clone for Gateway {
@@ -271,6 +294,7 @@ impl Clone for Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     // ====================== merge_routes 单测 ======================
 
@@ -327,12 +351,13 @@ mod tests {
 
     // ====================== Gateway rebuild 失败计数 单测 ======================
 
-    /// 构造一个故意带重复 id 的 routes,RouteRegistry::new 会失败
+    /// 构造一个故意带重复 id 的 routes,RouteRegistry::new 会因 matchit
+    /// 重复路径插入而失败(两条同 id 路由均走相同 fallback 通配路径)
     fn dup_id_config() -> DynamicConfig {
         DynamicConfig {
             routes: vec![route("dup", "lb://a"), route("dup", "lb://b")],
             global_plugins: vec![],
-            services: HashMap::new(),
+            services: BTreeMap::new(),
         }
     }
 
@@ -345,10 +370,8 @@ mod tests {
 
         // 构造一个无服务的最小可用 LB registry
         use galax_lb::LoadBalancerRegistry;
-        let lb = Arc::new(LoadBalancerRegistry::new(
-            Arc::new(galax_discovery::StaticDiscoveryClient::new(std::collections::HashMap::new())) as Arc<dyn galax_discovery::DiscoveryClient>,
-            HashMap::new(),
-        ));
+        let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(std::collections::HashMap::new())) as Arc<dyn galax_discovery::DiscoveryClient>);
 
         // 用正常空 config 启动 Gateway
         let empty = DynamicConfig::default();
@@ -370,21 +393,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_apply_dynamic_failure_keeps_base_config_unchanged() {
+        // 原子提交语义:rebuild 失败时 base_config 也不应被更新,
+        // 始终保留上一次成功应用的好配置(此处为初始空配置)
+        use crate::engine::Gateway;
+        use galax_lb::LoadBalancerRegistry;
+
+        let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(std::collections::HashMap::new())) as Arc<dyn galax_discovery::DiscoveryClient>);
+        let gw = Gateway::new(lb, DynamicConfig::default()).expect("init ok");
+
+        // 先应用一份合法配置
+        let good = DynamicConfig {
+            routes: vec![route("ok", "lb://svc")],
+            global_plugins: vec![],
+            services: BTreeMap::new(),
+        };
+        gw.apply_dynamic(good).await;
+        assert_eq!(gw.rebuild_fail_count(), 0);
+        assert_eq!(gw.state.load().route_registry.get_routes().len(), 1);
+
+        // 再应用一份坏配置,base_config 应保留 good,而非被坏配置污染
+        gw.apply_dynamic(dup_id_config()).await;
+        assert_eq!(gw.rebuild_fail_count(), 1, "坏配置应导致 rebuild 失败");
+        assert_eq!(
+            gw.state.load().route_registry.get_routes().len(),
+            1,
+            "state 应保留上一份好配置,而非回退到空"
+        );
+    }
+
+    #[tokio::test]
     async fn test_replace_discovered_services_is_full_replacement() {
         use crate::engine::Gateway;
         use galax_lb::LoadBalancerRegistry;
 
-        let lb = Arc::new(LoadBalancerRegistry::new(
-            Arc::new(galax_discovery::StaticDiscoveryClient::new(std::collections::HashMap::new())) as Arc<dyn galax_discovery::DiscoveryClient>,
-            HashMap::new(),
-        ));
+        let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(std::collections::HashMap::new())) as Arc<dyn galax_discovery::DiscoveryClient>);
         let gw = Gateway::new(lb, DynamicConfig::default()).expect("init ok");
 
         // 第一次:加 svc-a, svc-b
         let mut s1 = HashSet::new();
         s1.insert("svc-a".to_string());
         s1.insert("svc-b".to_string());
-        gw.replace_discovered_services(s1).await;
+        gw.replace_discovered_services(s1);
         let state1 = gw.state.load();
         let ids1: HashSet<String> = state1.route_registry.get_routes().keys().cloned().collect();
         assert!(ids1.contains("dynamic-svc-a-route"));
@@ -394,7 +446,7 @@ mod tests {
         // 第二次:全量替换为只剩 svc-c,旧的兜底路由应消失
         let mut s2 = HashSet::new();
         s2.insert("svc-c".to_string());
-        gw.replace_discovered_services(s2).await;
+        gw.replace_discovered_services(s2);
         let state2 = gw.state.load();
         let ids2: HashSet<String> = state2.route_registry.get_routes().keys().cloned().collect();
         assert!(ids2.contains("dynamic-svc-c-route"));

@@ -986,25 +986,14 @@ name = "galax-config"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "galax-config-source",
- "galax-discovery",
- "log",
- "pingora",
- "serde",
- "serde_yaml",
-]
-
-[[package]]
-name = "galax-config-source"
-version = "0.1.0"
-dependencies = [
- "anyhow",
  "async-trait",
+ "galax-discovery",
  "galax-router",
  "log",
  "nacos-sdk",
  "notify",
  "notify-debouncer-mini",
+ "pingora",
  "serde",
  "serde_yaml",
  "tokio",
@@ -1018,7 +1007,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
- "galax-config-source",
+ "galax-config",
  "galax-discovery",
  "galax-lb",
  "galax-plugin",

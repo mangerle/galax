@@ -6,6 +6,34 @@ use nacos_sdk::api::props::ClientProps;
 use crate::client::DiscoveryClient;
 use crate::instance::ServiceInstance;
 
+/// 构造 Nacos 客户端公共属性(`ClientProps`)并返回是否需要启用 HTTP 认证插件。
+///
+/// NamingService(服务发现)与 ConfigService(配置中心)共用此逻辑,
+/// 避免地址清洗、命名空间、认证参数处理在两处实现间漂移。
+/// 返回 `has_auth=true` 时,调用方需自行 `builder.enable_auth_plugin_http()`
+/// (官方 SDK 要求显式开启,否则用户名密码不生效)。
+pub fn build_nacos_client_props(
+    server_addr: String,
+    namespace_id: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> (ClientProps, bool) {
+    let clean_addr = server_addr.trim_end_matches('/').to_string();
+    let mut props = ClientProps::new().server_addr(clean_addr);
+    if let Some(ns) = namespace_id {
+        // Nacos 命名空间,"" 代表 public,SDK 底层已自动兼容
+        props = props.namespace(ns);
+    }
+    let has_auth = username.is_some() || password.is_some();
+    if let Some(user) = username {
+        props = props.auth_username(user);
+    }
+    if let Some(pass) = password {
+        props = props.auth_password(pass);
+    }
+    (props, has_auth)
+}
+
 /// Nacos 服务发现客户端。
 pub struct NacosDiscoveryClient {
     naming_service: NamingService,
@@ -21,33 +49,17 @@ impl NacosDiscoveryClient {
         username: Option<String>,
         password: Option<String>,
     ) -> Result<Self> {
-        let clean_addr = server_addr.trim_end_matches('/').to_string();
-        let mut props = ClientProps::new().server_addr(clean_addr);
-        
-        if let Some(ns) = namespace_id {
-            // Nacos 命名空间，如果是 "" 代表 public，Nacos SDK 底层也进行了自动兼容
-            props = props.namespace(ns);
-        }
-        
-        let has_auth = username.is_some() || password.is_some();
-        if let Some(user) = username {
-            props = props.auth_username(user);
-        }
-        if let Some(pass) = password {
-            props = props.auth_password(pass);
-        }
-        
+        let (props, has_auth) =
+            build_nacos_client_props(server_addr, namespace_id, username, password);
         let mut builder = NamingServiceBuilder::new(props);
         if has_auth {
-            // 启用 Nacos 的 HTTP 认证插件（官方 SDK 要求必须显式开启，否则用户名密码不生效）
+            // 启用 Nacos HTTP 认证插件(官方 SDK 要求显式开启,否则用户名密码不生效)
             builder = builder.enable_auth_plugin_http();
         }
-        
         let naming_service = builder
             .build()
             .await
             .map_err(|e| anyhow::anyhow!("初始化 Nacos 失败: {:?}", e))?;
-            
         Ok(Self {
             naming_service,
             group_name: group_name.unwrap_or_else(|| "DEFAULT_GROUP".to_string()),

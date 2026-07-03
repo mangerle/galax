@@ -73,7 +73,7 @@ discovery:
   - type: "Nacos"
     server_addr: "127.0.0.1:8848"
     namespace_id: "public"
-    group_name: "DEFAULT_GROUP"
+    group: "DEFAULT_GROUP"
     username: "nacos"
     password: "nacos"
 

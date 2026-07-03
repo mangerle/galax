@@ -7,7 +7,6 @@ members = [
     "galax-discovery",
     "galax-plugin",
     "galax-config",
-    "galax-config-source",
     "galax-lb"
 ]
 

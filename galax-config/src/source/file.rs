@@ -1,14 +1,14 @@
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use notify::RecursiveMode;
 use notify_debouncer_mini::new_debouncer;
-use tokio::sync::mpsc::{self, Receiver};
+use tokio::sync::watch;
 
-use crate::config::DynamicConfig;
-use crate::traits::ConfigSource;
+use crate::dynamic::DynamicConfig;
+use super::ConfigSource;
 
 /// 基于本地文件系统的动态配置源(单文件模式)。
 ///
@@ -29,19 +29,20 @@ impl FileConfigSource {
         Self { path: path.into() }
     }
 
-    /// 纯同步版本的配置加载。该方法既服务于 async trait 实现,
-    /// 也服务于文件监听线程内的重扫描(无需 tokio 运行时上下文)。
-    fn load_config_sync(&self) -> Result<DynamicConfig> {
-        let content = std::fs::read_to_string(&self.path)
-            .with_context(|| format!("读取动态配置单文件 {:?} 失败", &self.path))?;
-        let config: DynamicConfig = serde_yaml::from_str(&content)
-            .with_context(|| format!("解析动态配置单文件 {:?} 失败", &self.path))?;
-        config
-            .validate()
-            .with_context(|| format!("动态配置单文件 {:?} 语义校验失败", &self.path))?;
+    /// 读取并解析指定路径的动态配置(读 + [`DynamicConfig::parse_yaml`])。
+    ///
+    /// 设计为关联函数(非 `&self` 方法):既服务于 async trait 实现,
+    /// 也服务于文件监听线程内的重扫描——后者在独立 OS 线程里只持有 `PathBuf`,
+    /// 不持有 `&self`。关联函数避免了「在闭包内重建一个 `FileConfigSource`」的脆弱模式
+    /// (未来给本类型新增字段时容易漏拷贝)。
+    fn load_from_path(path: &Path) -> Result<DynamicConfig> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("读取动态配置单文件 {:?} 失败", path))?;
+        let config = DynamicConfig::parse_yaml(&content)
+            .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))?;
         log::info!(
             "已从单文件 {:?} 加载动态配置:routes={}, global_plugins={}, services={}",
-            &self.path,
+            path,
             config.routes.len(),
             config.global_plugins.len(),
             config.services.len()
@@ -50,31 +51,35 @@ impl FileConfigSource {
     }
 }
 
+/// 计算用于挂载 inotify 监听的有效父目录。
+///
+/// 监听器只能稳定地挂到「父目录」上(inotify 对单文件的某些事件如 rename 会丢),
+/// 因此需要拿到目标文件的父目录。裸文件名(如 "dynamic.yaml")的 `parent()` 返回
+/// `Some("")`,空路径 `is_dir()` 为 false 会把合法场景误判为不可达,因此过滤空路径
+/// 回落到当前目录 "."。
+fn effective_parent(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 #[async_trait]
 impl ConfigSource for FileConfigSource {
     async fn load_config(&self) -> Result<DynamicConfig> {
         // 同步 I/O 直接调用即可,数量级极小(单进程本地文件),无需 spawn_blocking
-        self.load_config_sync()
+        Self::load_from_path(&self.path)
     }
 
-    async fn watch(&self) -> Result<Receiver<DynamicConfig>> {
-        // 先做最关键的可达性检查:父目录必须在,否则监听会失败;
-        // 这一步若直接交给 notify 库处理,会得到一段非常含糊的错误。
-        // 注意:裸文件名(如 "gateway-dynamic.yaml")的 parent() 返回 Some(""),
-        // 空路径 is_dir() 为 false,会把合法场景误判为不可达,因此需过滤空路径,
-        // 回落为当前目录 "."。
+    async fn watch(&self) -> Result<watch::Receiver<DynamicConfig>> {
         let path = self.path.clone();
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let parent = effective_parent(&path);
         if !parent.is_dir() {
             anyhow::bail!("动态配置单文件父目录 {:?} 不存在,无法挂载监听", parent);
         }
 
         // 同步完成 debouncer 构造与 watch 注册:任一失败都直接向上返回错误,
-        // 兑现 trait 契约"启动失败必须显式报错,杜绝 watch 已注册但实际没监听的静默不一致"。
+        // 兑现 trait 契约「启动失败必须显式报错,杜绝 watch 已注册但实际没监听的静默不一致」。
         // 之前的实现把这两步放在 spawn 线程内,失败只 log 后 return,
         // 而 watch() 已经返回 Ok(rx),调用方无从知晓监听其实未启动。
         let (raw_tx, raw_rx) = std::sync::mpsc::channel();
@@ -91,10 +96,10 @@ impl ConfigSource for FileConfigSource {
             parent
         );
 
-        // 内部通道:文件监听线程(同步上下文)→ ConfigWatchService(异步上下文)
-        // 使用 bounded 通道,容量见 CONFIG_CHANNEL_CAPACITY 常量;
-        // 通道满时新事件被丢弃,避免极端场景下内存无限增长。
-        let (tx, rx) = mpsc::channel::<DynamicConfig>(super::CONFIG_CHANNEL_CAPACITY);
+        // watch channel:文件监听线程(同步上下文)→ ConfigSourceService(异步上下文)。
+        // watch 天然只保留最新一份配置,慢消费者跳过中间值;初始值 default 仅占位,
+        // 调用方已先经 load_config apply 真实初始,首次 changed() 阻塞到第一次 send。
+        let (tx, rx) = watch::channel(DynamicConfig::default());
 
         // 单独一个 OS 线程承载 notify 的同步事件循环,避免与 tokio 调度器耦合。
         // 线程内部使用同步 I/O 重扫描,不再依赖 async 运行时。
@@ -103,11 +108,6 @@ impl ConfigSource for FileConfigSource {
             .name("galax-cfg-watcher".into())
             .spawn(move || {
                 let _debouncer = debouncer;
-                let src = FileConfigSource { path };
-                // 上次成功重扫的 mtime,用于"事件到达但 mtime 未变"的短路,
-                // 避免一次保存触发多个子事件(写 .swp / 写 target / rename /
-                // 删 .swp)导致的重复重扫 + 重复推送。
-                let mut last_mtime: Option<SystemTime> = None;
 
                 for res in raw_rx {
                     let events = match res {
@@ -135,41 +135,18 @@ impl ConfigSource for FileConfigSource {
                         events.iter().map(|e| &e.path).collect::<Vec<_>>()
                     );
 
-                    // mtime 短路:仅在文件 mtime 真正变化时才读+解析+推送。
-                    // 这样原子保存产生的多个子事件(写 .swp → 写 target →
-                    // rename → 删 .swp)只会推一次;其他无关文件变化(临时
-                    // 文件、邻居文件被改)也只在 mtime 不变时静默跳过。
-                    let current_mtime = std::fs::metadata(&src.path)
-                        .and_then(|m| m.modified())
-                        .ok();
-                    if last_mtime.is_some() && current_mtime == last_mtime {
-                        log::debug!(
-                            "{:?} mtime 未变化({:?}),跳过本次重扫,避免重复推送",
-                            src.path,
-                            current_mtime
-                        );
-                        continue;
-                    }
-
-                    match src.load_config_sync() {
+                    // 每次事件都直接重扫,不做 mtime 短路:重扫成本 < 1ms,
+                    // 而 mtime 短路在秒级精度文件系统上存在「同 mtime 但内容已变」
+                    // 的漏推风险。防抖已由 debouncer(300ms)承担,这里把正确性放首位,
+                    // 接受极端场景下的少量重复重扫——其唯一代价是一次无副作用的
+                    // 原子 store + 重建,远好于漏推一份用户刚保存的配置。
+                    match Self::load_from_path(&path) {
                         Ok(config) => {
-                            last_mtime = current_mtime;
-                            // try_send 三态处理:
-                            // - Ok:正常入队
-                            // - Full:通道满,丢弃本次(消费者暂时跟不上,丢一两次不致命)
-                            // - Closed:接收端已 drop,监听线程退出,避免空转
-                            match tx.try_send(config) {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    log::warn!(
-                                        "动态配置推送通道已满({}),丢弃本次更新,等待消费者跟上",
-                                        super::CONFIG_CHANNEL_CAPACITY
-                                    );
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    log::info!("动态配置接收端已关闭,监听线程退出");
-                                    break;
-                                }
+                            // watch::Sender::send 在所有 receiver drop 时返回 Err,
+                            // 据此退出监听线程,兑现 trait 契约「接收端 drop 后主动退出」。
+                            if tx.send(config).is_err() {
+                                log::info!("动态配置接收端已关闭,监听线程退出");
+                                break;
                             }
                         }
                         Err(e) => log::error!("动态配置热重载扫描失败:{:?}", e),
@@ -268,8 +245,8 @@ services:
         let err = src.load_config().await.expect_err("parse fail should error");
         let msg = format!("{:?}", err);
         assert!(
-            msg.contains("解析动态配置单文件"),
-            "错误信息应提示单文件解析失败,实际:{}",
+            msg.contains("加载动态配置单文件"),
+            "错误信息应提示单文件加载失败,实际:{}",
             msg
         );
 
@@ -296,86 +273,64 @@ services:
         );
     }
 
-    /// 验证"短时间内多次事件 + mtime 不变"时不会被重复推送到 channel。
-    /// 模拟 vim 原子保存产生的多次子事件(写 .swp → 写 target → rename → 删 .swp)
-    /// 在第一次成功后 mtime 不再变化,后续事件应被 mtime 短路跳过。
-    ///
-    /// 注:本测试不实际启动 watch 线程(那样会牵涉真实文件监听 + 进程间时序),
-    /// 而是直接复测"mtime 相同 → 跳过"的核心判定逻辑在 mtime 层面成立。
-    /// 真实的事件去重由 watch 循环里的 `if current_mtime == last_mtime { continue }` 保证。
+    /// 端到端验证:文件变更后,watch 通道应推送最新的完整配置。
+    /// 这是 FileConfigSource 最核心的行为,覆盖「debounce → 重扫 → send → changed()」全链路。
     #[tokio::test]
-    async fn test_mtime_short_circuit_skips_unchanged_file() {
-        use std::time::Duration;
-
+    async fn test_watch_propagates_file_change() {
         let dir = std::env::temp_dir()
-            .join(format!("galax-cfg-test-mtime-{}", std::process::id()));
+            .join(format!("galax-cfg-test-watch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dynamic.yaml");
 
-        fs::write(
-            &path,
-            r#"
-routes: []
-global_plugins: []
-services: {}
-"#,
-        )
-        .unwrap();
-
-        // 第一次 stat 拿 mtime
-        let mtime1 = fs::metadata(&path).unwrap().modified().unwrap();
-
-        // 不修改文件,稍等一会儿再 stat —— mtime 应保持不变
-        std::thread::sleep(Duration::from_millis(50));
-        let mtime2 = fs::metadata(&path).unwrap().modified().unwrap();
-        assert_eq!(
-            mtime1, mtime2,
-            "未修改文件的 mtime 必须保持不变,mtime 短路才有意义"
-        );
-
-        // 修改文件内容,mtime 应变化
-        std::thread::sleep(Duration::from_millis(1100)); // 跨文件系统 mtime 精度
-        fs::write(
-            &path,
-            r#"
-routes:
-  - id: new
-    uri: "lb://x"
-    predicates: []
-    plugins: []
-    strip_prefix: null
-    strip_index: null
-global_plugins: []
-services: {}
-"#,
-        )
-        .unwrap();
-        let mtime3 = fs::metadata(&path).unwrap().modified().unwrap();
-        assert_ne!(
-            mtime1, mtime3,
-            "修改文件后 mtime 必须变化,否则去重逻辑会误判"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// 验证裸文件名(无目录前缀)能正常启动监听。
-    /// 修复前:`"dynamic.yaml".parent()` 返回 `Some("")`,空路径 `is_dir()` 为 false,
-    /// watch() 会误报"父目录不存在";修复后空路径被过滤、回落到 ".",应正常返回 Ok。
-    #[tokio::test]
-    async fn test_watch_accepts_bare_filename_without_dir_prefix() {
-        // 在当前目录创建临时裸文件名,避免 chdir 影响并行测试
-        let path = std::path::PathBuf::from("galax-bare-filename-test.yaml");
         fs::write(&path, "routes: []\nglobal_plugins: []\nservices: {}\n").unwrap();
 
         let src = FileConfigSource::new(&path);
-        let result = src.watch().await;
+        let mut rx = src.watch().await.expect("watch 应成功启动");
 
-        // 无论结果如何都清理文件
-        let _ = fs::remove_file(&path);
+        // 修改文件,触发 debounce 后应收到新配置
+        fs::write(
+            &path,
+            "routes:\n  - id: x\n    uri: lb://x\n    predicates: []\nglobal_plugins: []\nservices: {}\n",
+        )
+        .unwrap();
 
-        let rx = result.expect("裸文件名应能正常启动监听,不应误报父目录不存在");
+        // debounce 300ms + 文件系统延迟,给足 2s 余量
+        let changed = tokio::time::timeout(Duration::from_secs(2), rx.changed()).await;
+        assert!(changed.is_ok(), "应在文件变更后收到推送");
+        let config = rx.borrow().clone();
+        assert_eq!(config.routes.len(), 1);
+        assert_eq!(config.routes[0].id, "x");
+
         drop(rx); // 触发监听线程退出,避免空转
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ====================== effective_parent 单测 ======================
+    // 覆盖原「裸文件名端到端 watch 测试」要验证的核心逻辑:
+    // parent() 返回空字符串时回落到 ".",避免误报父目录不存在。
+
+    #[test]
+    fn test_effective_parent_bare_filename_falls_back_to_dot() {
+        assert_eq!(
+            effective_parent(Path::new("dynamic.yaml")),
+            PathBuf::from(".")
+        );
+    }
+
+    #[test]
+    fn test_effective_parent_relative_path() {
+        assert_eq!(
+            effective_parent(Path::new("config/dynamic.yaml")),
+            PathBuf::from("config")
+        );
+    }
+
+    #[test]
+    fn test_effective_parent_absolute_path() {
+        assert_eq!(
+            effective_parent(Path::new("/etc/galax/dynamic.yaml")),
+            PathBuf::from("/etc/galax")
+        );
     }
 }

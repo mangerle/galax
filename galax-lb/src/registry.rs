@@ -15,7 +15,10 @@ use crate::load_balancer::{LbPolicy, ServiceLoadBalancer};
 /// - 服务级 LB 策略保存在 [`ArcSwap`] 中，可通过 [`apply_policies`](Self::apply_policies)
 ///   在运行时热切换；策略变更会驱逐对应服务的旧 LB 实例，使新策略即时生效。
 pub struct LoadBalancerRegistry {
-    discovery_client: Arc<dyn DiscoveryClient>,
+    /// 服务发现客户端,启动时由后台 Service 注入(OnceCell 延迟)。
+    /// 延迟注入是为了让 Nacos 等依赖 Runtime 的客户端能在 Pingora Runtime 内构造,
+    /// 避免在临时 Runtime 构造后因 Runtime 销毁导致长连接断开。
+    discovery_client: OnceCell<Arc<dyn DiscoveryClient>>,
     /// 服务名 → 负载均衡策略名 的映射。使用 [`ArcSwap`] 使得热路径读取无锁,
     /// [`apply_policies`](Self::apply_policies) 通过整体替换完成原子更新。
     service_policies: ArcSwap<HashMap<String, String>>,
@@ -24,19 +27,32 @@ pub struct LoadBalancerRegistry {
 }
 
 impl LoadBalancerRegistry {
-    pub fn new(
-        discovery_client: Arc<dyn DiscoveryClient>,
-        service_policies: HashMap<String, String>,
-    ) -> Self {
+    pub fn new(service_policies: HashMap<String, String>) -> Self {
         Self {
-            discovery_client,
+            discovery_client: OnceCell::new(),
             service_policies: ArcSwap::new(Arc::new(service_policies)),
             cells: TokioMutex::new(HashMap::new()),
         }
     }
 
+    /// 注入服务发现客户端。由 `DynamicRouteDiscoveryService` 在 Pingora Runtime
+    /// 内构造客户端后调用一次。重复注入会被忽略并告警。
+    pub fn set_discovery_client(&self, client: Arc<dyn DiscoveryClient>) {
+        if self.discovery_client.set(client).is_err() {
+            log::warn!("discovery_client 已注入,重复注入被忽略");
+        }
+    }
+
     /// 获取或懒加载创建指定微服务的负载均衡器。
     pub async fn get_or_create_load_balancer(&self, service_name: &str) -> Result<Arc<ServiceLoadBalancer>> {
+        // discovery_client 由后台 Service 在启动时注入;未注入时(空配置窗口期)快速失败。
+        // 空配置窗口期无路由匹配,请求在 request_filter 阶段 404,不会进入此处。
+        let discovery_client = self
+            .discovery_client
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("discovery_client 尚未注入,无法懒加载服务 [{}] 的负载均衡器", service_name))?
+            .clone();
+
         let mut lock = self.cells.lock().await;
 
         let cell = lock
@@ -51,7 +67,7 @@ impl LoadBalancerRegistry {
                 log::info!("首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...", service_name);
 
                 // 1. 物理拉取：从注册中心获取第一批实例
-                let initial_instances = match self.discovery_client.get_instances(service_name).await {
+                let initial_instances = match discovery_client.get_instances(service_name).await {
                     Ok(list) => list,
                     Err(e) => {
                         log::error!("首次拉取服务 [{}] 实例失败: {:?}", service_name, e);
@@ -65,7 +81,19 @@ impl LoadBalancerRegistry {
                     .get(service_name)
                     .map(|s| s.as_str())
                     .unwrap_or("round_robin");
-                let policy = LbPolicy::from_policy_name(policy_str);
+                let policy = match LbPolicy::from_policy_name(policy_str) {
+                    Some(p) => p,
+                    None => {
+                        // 拼错的策略名不静默生效:告警并回落 round_robin,
+                        // 让运维在首笔请求时即可从日志发现配置错误
+                        log::warn!(
+                            "服务 [{}] 配置了未知的负载均衡策略 {:?},回落到 round_robin",
+                            service_name,
+                            policy_str
+                        );
+                        LbPolicy::RoundRobin
+                    }
+                };
 
                 let lb = Arc::new(ServiceLoadBalancer::new(
                     service_name.to_string(),
@@ -74,7 +102,7 @@ impl LoadBalancerRegistry {
                 ));
 
                 // 2. 注册变更监听
-                let client_clone = self.discovery_client.clone();
+                let client_clone = discovery_client.clone();
                 let lb_clone = lb.clone();
                 let svc_name_str = service_name.to_string();
 
@@ -180,7 +208,8 @@ mod tests {
         // 仅通过 Arc::ptr_eq 证明驱逐发生。
         let mut init_p = StdHashMap::new();
         init_p.insert("X".to_string(), "round_robin".to_string());
-        let reg = LoadBalancerRegistry::new(empty_discovery(), init_p);
+        let reg = LoadBalancerRegistry::new(init_p);
+        reg.set_discovery_client(empty_discovery());
 
         let lb1 = reg
             .get_or_create_load_balancer("X")
@@ -207,7 +236,8 @@ mod tests {
         // 避免无谓的连接抖动
         let mut init_p = StdHashMap::new();
         init_p.insert("Y".to_string(), "round_robin".to_string());
-        let reg = LoadBalancerRegistry::new(empty_discovery(), init_p);
+        let reg = LoadBalancerRegistry::new(init_p);
+        reg.set_discovery_client(empty_discovery());
         let lb1 = reg
             .get_or_create_load_balancer("Y")
             .await
@@ -233,7 +263,8 @@ mod tests {
         // X 走默认策略,实现上选择"统一驱逐"以防策略含义变化,验证 X 被驱逐
         let mut init_p = StdHashMap::new();
         init_p.insert("X".to_string(), "round_robin".to_string());
-        let reg = LoadBalancerRegistry::new(empty_discovery(), init_p);
+        let reg = LoadBalancerRegistry::new(init_p);
+        reg.set_discovery_client(empty_discovery());
         let lb1 = reg
             .get_or_create_load_balancer("X")
             .await
@@ -255,7 +286,8 @@ mod tests {
     async fn test_apply_policies_new_service_evicts_previous_default() {
         // 场景:服务 X 此前以默认策略懒加载,之后用户在策略里显式配置 X=random。
         // 验证旧默认策略 LB 被驱逐。仅验证 Arc 指针不同,不窥探新 LB 的具体策略。
-        let reg = LoadBalancerRegistry::new(empty_discovery(), StdHashMap::new());
+        let reg = LoadBalancerRegistry::new(StdHashMap::new());
+        reg.set_discovery_client(empty_discovery());
         let lb1 = reg
             .get_or_create_load_balancer("X")
             .await

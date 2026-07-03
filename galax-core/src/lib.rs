@@ -4,13 +4,13 @@
 pub mod context;
 pub mod engine;
 pub mod dynamic_route;
-pub mod config_watch;
+pub mod config_source;
 pub mod error;
 
 pub use context::GatewayCtx;
 pub use engine::{Gateway, build_plugin_cache};
 pub use dynamic_route::DynamicRouteDiscoveryService;
-pub use config_watch::ConfigWatchService;
+pub use config_source::ConfigSourceService;
 
 use async_trait::async_trait;
 use log::{debug, error, info, warn};

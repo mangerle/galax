@@ -25,8 +25,8 @@ pingora:
 discovery:
   - type: "Nacos"
     server_addr: "127.0.0.1:8848"
-    namespace_id: "public"
-    group_name: "DEFAULT_GROUP"
+    namespace: "public"
+    group: "DEFAULT_GROUP"
     username: "nacos"
     password: "nacos"
 
@@ -38,7 +38,7 @@ dynamic_config:
   # Nacos 配置中心示例(替换上方 File 配置即可):
   # type: "Nacos"
   # server_addr: "127.0.0.1:8848"
-  # namespace_id: ""            # "" 或留空代表 public 命名空间
+  # namespace: "public"
   # group: "DEFAULT_GROUP"
   # data_id: "gateway-dynamic.yaml"
   # username: "nacos"

@@ -34,14 +34,27 @@ pub enum LbPolicy {
 }
 
 impl LbPolicy {
-    pub fn from_policy_name(s: &str) -> Self {
+    /// 将策略名称解析为 [`LbPolicy`]。
+    ///
+    /// 合法值(大小写不敏感)及别名:
+    /// - `round_robin`
+    /// - `random`
+    /// - `weighted_round_robin`(别名 `wrr`)
+    /// - `weighted_random`(别名 `wr`、`weight`)
+    /// - `least_connections`(别名 `least_conn`、`lc`)
+    /// - `p2c`(别名 `power_of_two_choices`)
+    ///
+    /// 未知名称返回 `None`,由调用方决定告警与回落策略,
+    /// 避免「拼错策略名静默生效 round_robin」的排坑灾难。
+    pub fn from_policy_name(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
-            "random" => Self::Random,
-            "weighted_round_robin" | "wrr" => Self::WeightedRoundRobin,
-            "weighted_random" | "wr" | "weight" => Self::WeightedRandom,
-            "least_connections" | "least_conn" | "lc" => Self::LeastConnections,
-            "p2c" | "power_of_two_choices" => Self::P2c,
-            _ => Self::RoundRobin,
+            "round_robin" => Some(Self::RoundRobin),
+            "random" => Some(Self::Random),
+            "weighted_round_robin" | "wrr" => Some(Self::WeightedRoundRobin),
+            "weighted_random" | "wr" | "weight" => Some(Self::WeightedRandom),
+            "least_connections" | "least_conn" | "lc" => Some(Self::LeastConnections),
+            "p2c" | "power_of_two_choices" => Some(Self::P2c),
+            _ => None,
         }
     }
 }

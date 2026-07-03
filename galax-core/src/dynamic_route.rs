@@ -6,28 +6,81 @@ use async_trait::async_trait;
 use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 
-use galax_discovery::DiscoveryClient;
+use galax_config::DiscoveryConfig;
+use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient, NacosDiscoveryClient, StaticDiscoveryClient};
+use galax_lb::LoadBalancerRegistry;
 
 use crate::engine::Gateway;
 
-/// 路由动态自发现后台同步服务。
+/// 路由动态自发现 + 服务发现客户端注入后台服务。
 ///
-/// 定时轮询服务发现,把「当前微服务名集合」**全量替换**给 [`Gateway`],
-/// 由 [`Gateway::replace_discovered_services`] 内部与配置源路由合并、原子重建。
-/// 本服务不再自己构建路由或修改插件缓存——那部分职责已收敛到 [`Gateway`]。
+/// 职责:
+/// 1. 在 Pingora Runtime 内构造 [`CompositeDiscoveryClient`] 并注入 [`LoadBalancerRegistry`]
+///    (Nacos NamingService 长连接依赖 Runtime,必须在 Pingora Runtime 构造);
+/// 2. 若开启 `dynamic_route`,定时轮询服务发现,把「微服务名集合」全量替换给
+///    [`Gateway`],由其与配置源路由合并、原子重建,生成 `/<service>/**` 兜底路由。
+///
+/// 无论 `dynamic_route` 是否开启,职责 1 都会执行——`lb_registry` 的懒加载依赖它。
+/// `dynamic_route=false` 时仅注入客户端、不衍生兜底路由。
 pub struct DynamicRouteDiscoveryService {
     gateway: Arc<Gateway>,
-    discovery_client: Arc<dyn DiscoveryClient>,
+    lb_registry: Arc<LoadBalancerRegistry>,
+    discovery_configs: Vec<DiscoveryConfig>,
+    /// 是否开启服务发现衍生的兜底路由自动同步
+    dynamic_route: bool,
 }
 
 impl DynamicRouteDiscoveryService {
-    /// 构造一个新的 DynamicRouteDiscoveryService 实例
-    pub fn new(gateway: Arc<Gateway>, discovery_client: Arc<dyn DiscoveryClient>) -> Self {
+    pub fn new(
+        gateway: Arc<Gateway>,
+        lb_registry: Arc<LoadBalancerRegistry>,
+        discovery_configs: Vec<DiscoveryConfig>,
+        dynamic_route: bool,
+    ) -> Self {
         Self {
             gateway,
-            discovery_client,
+            lb_registry,
+            discovery_configs,
+            dynamic_route,
         }
     }
+}
+
+/// 从配置列表构建服务发现融合客户端。
+/// 由 [`DynamicRouteDiscoveryService`] 在 Pingora Runtime 内调用,
+/// 确保底层 Nacos NamingService 长连接由 Pingora Runtime 持续驱动。
+async fn build_discovery_client(
+    configs: &[DiscoveryConfig],
+) -> anyhow::Result<Arc<CompositeDiscoveryClient>> {
+    let mut clients: Vec<Box<dyn DiscoveryClient>> = vec![];
+
+    for disc_cfg in configs {
+        match disc_cfg {
+            DiscoveryConfig::Static { services } => {
+                log::info!("正在从配置加载本地静态发现源，已载入静态服务数：{}", services.len());
+                let static_client = Arc::new(StaticDiscoveryClient::new(services.clone()));
+                clients.push(Box::new(static_client) as Box<dyn DiscoveryClient>);
+            }
+            DiscoveryConfig::Nacos { server_addr, namespace: namespace_id, group, username, password } => {
+                log::info!(
+                    "正在初始化 Nacos 动态发现源: 地址={}, 监听组={:?}, 认证={}",
+                    server_addr,
+                    group,
+                    username.is_some()
+                );
+                let nacos_client = Arc::new(NacosDiscoveryClient::new(
+                    server_addr.clone(),
+                    namespace_id.clone(),
+                    group.clone(),
+                    username.clone(),
+                    password.clone(),
+                ).await?);
+                clients.push(Box::new(nacos_client) as Box<dyn DiscoveryClient>);
+            }
+        }
+    }
+
+    Ok(Arc::new(CompositeDiscoveryClient::new(clients)))
 }
 
 #[async_trait]
@@ -39,6 +92,26 @@ impl Service for DynamicRouteDiscoveryService {
         _listeners_per_fd: usize,
     ) {
         log::info!("动态路由同步服务已启动");
+
+        // 1. 构造 discovery_client 并注入 lb_registry(总是执行,lb 懒加载依赖它)
+        let discovery_client = match build_discovery_client(&self.discovery_configs).await {
+            Ok(c) => c,
+            Err(e) => {
+                log::error!("构造服务发现客户端失败,服务退出: {:?}", e);
+                return;
+            }
+        };
+        self.lb_registry.set_discovery_client(discovery_client.clone());
+        log::info!("已注入 discovery_client 到 LoadBalancerRegistry");
+
+        // 2. 未开启衍生兜底路由:仅完成注入,等待停机
+        if !self.dynamic_route {
+            log::info!("dynamic_route 未开启,跳过兜底路由衍生,仅保留 discovery_client 注入");
+            let _ = shutdown.changed().await;
+            log::info!("动态路由同步服务收到优雅停机信号,退出");
+            return;
+        }
+
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         // 第一次 tick 瞬间完成
         interval.tick().await;
@@ -48,8 +121,8 @@ impl Service for DynamicRouteDiscoveryService {
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    // 1. 从服务发现中异步拉取最新的微服务名称列表
-                    let services = match self.discovery_client.get_services().await {
+                    // 从服务发现拉取最新微服务名称列表
+                    let services = match discovery_client.get_services().await {
                         Ok(list) => list,
                         Err(e) => {
                             log::error!("动态路由定时获取微服务列表失败: {:?}", e);
@@ -59,7 +132,7 @@ impl Service for DynamicRouteDiscoveryService {
 
                     let current_services: HashSet<String> = services.into_iter().collect();
 
-                    // 2. 差异化前置检查:若微服务列表没有实际变化,直接跳过下游合并逻辑,零性能损耗
+                    // 差异化前置检查:无变化则跳过,零性能损耗
                     if current_services == last_services {
                         continue;
                     }
@@ -70,10 +143,9 @@ impl Service for DynamicRouteDiscoveryService {
                         current_services.len()
                     );
 
-                    // 3. 委托给 Gateway 完成「与配置源路由合并 + 原子重建」的合并职责
-                    // 名称为 replace_* 表明这是「全量替换」,而非增量添加:
-                    // 每次刷新都把 discovered 集合重置为当前服务发现拉到的全量。
-                    self.gateway.replace_discovered_services(current_services.clone()).await;
+                    // 委托给 Gateway 完成「与配置源路由合并 + 原子重建」
+                    // replace_* 表明这是「全量替换」,而非增量添加
+                    self.gateway.replace_discovered_services(current_services.clone());
 
                     last_services = current_services;
                 }

@@ -11,8 +11,13 @@ homepage.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_yaml = { workspace = true }
+async-trait = { workspace = true }
 anyhow = { workspace = true }
-galax-discovery = { path = "../galax-discovery" }
-galax-config-source = { path = "../galax-config-source" }
-pingora = { workspace = true }
 log = { workspace = true }
+tokio = { workspace = true }
+galax-discovery = { path = "../galax-discovery" }
+galax-router = { path = "../galax-router" }
+pingora = { workspace = true }
+nacos-sdk = { workspace = true }
+notify = { workspace = true }
+notify-debouncer-mini = { workspace = true }

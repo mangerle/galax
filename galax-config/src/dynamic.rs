@@ -1,11 +1,37 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use galax_router::{PluginDefinition, RouteDefinition};
 
-use crate::models::ServiceConfig;
+/// 服务级配置模型。
+///
+/// 对应动态配置 YAML `services` 字段中以服务名为键的单个对象,
+/// 键值即为该服务在服务发现中的注册名。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    /// 负载均衡策略名称。合法值(大小写不敏感)及别名:
+    /// - `round_robin`
+    /// - `random`
+    /// - `weighted_round_robin`(别名 `wrr`)
+    /// - `weighted_random`(别名 `wr`、`weight`)
+    /// - `least_connections`(别名 `least_conn`、`lc`)
+    /// - `p2c`(别名 `power_of_two_choices`)
+    ///
+    /// 未指定时回落到 `round_robin`。未知值**不会静默生效**:首笔请求懒加载时
+    /// 会在日志中告警并回落到 `round_robin`,实现「拼错策略名也可见」。
+    /// 合法值定义在 galax-lb 的 `LbPolicy::from_policy_name`,此处不重复枚举,
+    /// 避免跨 crate 硬编码漂移。
+    ///
+    /// 变更后由 `LoadBalancerRegistry::apply_policies` 驱逐旧实例,实现即时生效。
+    #[serde(default = "default_lb_policy")]
+    pub lb_policy: String,
+}
+
+fn default_lb_policy() -> String {
+    "round_robin".to_string()
+}
 
 /// 动态配置内容。
 ///
@@ -13,8 +39,6 @@ use crate::models::ServiceConfig;
 /// 一个 [`ConfigSource`](crate::ConfigSource) 实现每次变更都会推送一份新的
 /// [`DynamicConfig`],由上层原子替换,从而保证任意瞬间网关看到的都是完整、
 /// 内部一致的配置内容。
-///
-/// 关于命名 `DynamicConfig` vs `DynamicSnapshot`,参见 crate 根 doc 的「命名说明」。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynamicConfig {
     /// 路由定义列表,来源于动态配置 YAML 的 `routes` 字段
@@ -26,12 +50,27 @@ pub struct DynamicConfig {
     pub global_plugins: Vec<PluginDefinition>,
 
     /// 服务级配置映射,键为服务名,来源于 YAML 的 `services` 字段
-    /// (以服务名为键的对象)
+    /// (以服务名为键的对象)。
+    ///
+    /// 使用 `BTreeMap` 而非 `HashMap`:配置加载为一次性操作,无需 O(1) 查找,
+    /// 而 `BTreeMap` 提供确定的键序,便于测试断言与未来可能的配置回写。
     #[serde(default)]
-    pub services: HashMap<String, ServiceConfig>,
+    pub services: BTreeMap<String, ServiceConfig>,
 }
 
 impl DynamicConfig {
+    /// 从 YAML 字符串反序列化并做语义校验。
+    ///
+    /// 供各 [`ConfigSource`](crate::ConfigSource) 实现共用,保证初始加载与变更回调
+    /// 两条路径的解析/校验完全一致,避免逻辑漂移。源特定的错误前缀由调用方
+    /// 用 `with_context` 叠加(如「单文件 xxx 失败」「Nacos 配置失败」)。
+    pub fn parse_yaml(content: &str) -> Result<Self> {
+        let config: DynamicConfig =
+            serde_yaml::from_str(content).context("解析动态配置内容失败")?;
+        config.validate().context("动态配置语义校验失败")?;
+        Ok(config)
+    }
+
     /// 校验配置语义,在反序列化后调用,实现"启动即暴露问题"。
     ///
     /// 当前校验项:
@@ -40,7 +79,8 @@ impl DynamicConfig {
     /// - 路由 uri 非空。
     ///
     /// 注:`lb_policy` 的合法性校验由 galax-lb 侧负责(合法值是其领域知识),
-    /// 此处不做,避免跨 crate 硬编码漂移。
+    /// 此处不做,避免跨 crate 硬编码漂移。未知值会在懒加载时告警回落,
+    /// 而非静默生效。
     pub fn validate(&self) -> Result<()> {
         let mut seen = HashSet::with_capacity(self.routes.len());
         for r in &self.routes {
@@ -78,7 +118,7 @@ mod tests {
         let cfg = DynamicConfig {
             routes: vec![route("a", "lb://svc-a"), route("b", "http://x")],
             global_plugins: vec![],
-            services: HashMap::new(),
+            services: BTreeMap::new(),
         };
         assert!(cfg.validate().is_ok(), "合法配置应通过校验");
     }
@@ -88,7 +128,7 @@ mod tests {
         let cfg = DynamicConfig {
             routes: vec![route("dup", "lb://a"), route("dup", "lb://b")],
             global_plugins: vec![],
-            services: HashMap::new(),
+            services: BTreeMap::new(),
         };
         let err = cfg.validate().expect_err("重复 id 应校验失败");
         assert!(
@@ -103,7 +143,7 @@ mod tests {
         let cfg = DynamicConfig {
             routes: vec![route("", "lb://a")],
             global_plugins: vec![],
-            services: HashMap::new(),
+            services: BTreeMap::new(),
         };
         let err = cfg.validate().expect_err("空 id 应校验失败");
         assert!(
@@ -118,7 +158,7 @@ mod tests {
         let cfg = DynamicConfig {
             routes: vec![route("ok-id", "")],
             global_plugins: vec![],
-            services: HashMap::new(),
+            services: BTreeMap::new(),
         };
         let err = cfg.validate().expect_err("空 uri 应校验失败");
         assert!(
