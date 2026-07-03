@@ -11,7 +11,7 @@
 ```rust
 #[async_trait]
 pub trait GatewayPlugin: Send + Sync {
-    // 插件的唯一标识名称，如 "TokenAuth"
+    // 插件的唯一标识名称，如 "RequestId"
     fn name(&self) -> &str;
     
     // 1. 前置过滤 (request_filter 阶段)
@@ -96,7 +96,6 @@ graph TD
 | :--- | :--- | :--- |
 | **`AddRequestHeader`**<br>**`SetRequestHeader`**<br>**`RemoveRequestHeader`** | `request_filter` | 针对请求的头部信息进行增加、覆盖修改或剔除。常用于透传网关内部追踪 ID。 |
 | **`AddResponseHeader`**<br>**`SetResponseHeader`**<br>**`RemoveResponseHeader`** | `response_filter` | 针对上游返回的响应头进行追加或删除。常用于设置 `X-Gateway` 标记。 |
-| **`TokenAuth`** | `request_filter` | 简易 Token 权限拦截。从 `Authorization` 头中提取令牌，如果不匹配则返回 `PluginAction::ShortCircuit` 短路拦截响应，状态码为 401。 |
 | **`GrayRelease`** | `upstream_peer_filter` | 灰度发布/灰度路由。根据请求头中携带的灰度特征（如 `X-Beta = true`），自动从可用物理节点列表中过滤出匹配 `tags`（如 `beta`）的实例；若不满足则路由到普通节点。 |
 | **`IPRestriction`** | `request_filter` | 安全访问控制插件。支持 IP 精确匹配和 IPv4 的网段（CIDR）过滤（支持 `allow_list` 和 `deny_list`），若不满足访问控制则短路拦截返回 403。 |
 | **`Cors`** | `request_filter`<br>`response_filter` | 跨域资源共享插件。在 `request_filter` 中拦截并响应 `OPTIONS` 预检请求（204），在 `response_filter` 中向非预检跨域请求动态注入合规的 CORS 头部。 |

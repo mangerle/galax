@@ -1,5 +1,4 @@
 pub mod add_request_header;
-pub mod token_auth;
 pub mod add_response_header;
 pub mod remove_request_header;
 pub mod remove_response_header;
@@ -15,7 +14,6 @@ pub mod circuit_breaker;
 pub mod request_id;
 
 pub use add_request_header::AddRequestHeaderPlugin;
-pub use token_auth::TokenAuthPlugin;
 pub use add_response_header::AddResponseHeaderPlugin;
 pub use remove_request_header::RemoveRequestHeaderPlugin;
 pub use remove_response_header::RemoveResponseHeaderPlugin;

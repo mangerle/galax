@@ -87,10 +87,6 @@ routes:
       - type: "Path"
         args: "/user/**"
     strip_prefix: 1
-    plugins:
-      - name: "TokenAuth"
-        args:
-          token: "my-secret-token"
 
 # 2. 全局插件列表(作用于所有路由，按 order 升序执行)
 global_plugins:

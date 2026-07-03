@@ -6,7 +6,7 @@
 #
 # 注意:同名插件在全局 + 路由级同时配置时,**不会去重**,会按 order 全部执行
 # (同 order 时全局先执行,因为 build_plugin_cache 走稳定排序)。
-# 下面的示例中,AddResponseHeader 仅放在全局,路由级只放 TokenAuth,避免重复。
+# 下面的示例中,AddResponseHeader 仅放在全局,路由级暂无插件配置。
 
 # 1. 路由定义列表
 routes:
@@ -16,10 +16,6 @@ routes:
       - type: "Path"
         args: "/user1/**"
     strip_prefix: 1
-    plugins:
-      - name: "TokenAuth"
-        args:
-          token: "my-secret-token"
 
   - id: "httpbin-route"
     uri: "http://httpbin.org"

@@ -7,7 +7,6 @@ pub mod factory;
 pub use traits::{GatewayPlugin, PluginAction, PluginCreator};
 pub use impls::{
     AddRequestHeaderPlugin,
-    TokenAuthPlugin,
     AddResponseHeaderPlugin,
     RemoveRequestHeaderPlugin,
     RemoveResponseHeaderPlugin,
