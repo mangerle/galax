@@ -1,35 +1,31 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use galax_discovery::DiscoveryClient;
-use galax_router::{RouteRegistry, RouteDefinition, PluginDefinition};
-use crate::engine::{Gateway, build_plugin_cache};
+
 use async_trait::async_trait;
-use pingora::services::Service;
 use pingora::server::ShutdownWatch;
+use pingora::services::Service;
+
+use galax_discovery::DiscoveryClient;
+
+use crate::engine::Gateway;
 
 /// 路由动态自发现后台同步服务。
-/// 定时检测微服务发现端的节点服务列表变化，并在后台静默重构路由匹配前缀树 and 插件执行链。
+///
+/// 定时轮询服务发现,把「当前微服务名集合」**全量替换**给 [`Gateway`],
+/// 由 [`Gateway::replace_discovered_services`] 内部与配置源路由合并、原子重建。
+/// 本服务不再自己构建路由或修改插件缓存——那部分职责已收敛到 [`Gateway`]。
 pub struct DynamicRouteDiscoveryService {
     gateway: Arc<Gateway>,
     discovery_client: Arc<dyn DiscoveryClient>,
-    base_routes: Vec<RouteDefinition>,
-    global_plugins: Vec<PluginDefinition>,
 }
 
 impl DynamicRouteDiscoveryService {
-    /// 构造一个新的 RouteDiscoveryService 实例
-    pub fn new(
-        gateway: Arc<Gateway>,
-        discovery_client: Arc<dyn DiscoveryClient>,
-        base_routes: Vec<RouteDefinition>,
-        global_plugins: Vec<PluginDefinition>,
-    ) -> Self {
+    /// 构造一个新的 DynamicRouteDiscoveryService 实例
+    pub fn new(gateway: Arc<Gateway>, discovery_client: Arc<dyn DiscoveryClient>) -> Self {
         Self {
             gateway,
             discovery_client,
-            base_routes,
-            global_plugins,
         }
     }
 }
@@ -63,61 +59,26 @@ impl Service for DynamicRouteDiscoveryService {
 
                     let current_services: HashSet<String> = services.into_iter().collect();
 
-                    // 2. 差异化前置检查：若微服务列表没有实际变化，直接跳过重构逻辑，零性能损耗
+                    // 2. 差异化前置检查:若微服务列表没有实际变化,直接跳过下游合并逻辑,零性能损耗
                     if current_services == last_services {
                         continue;
                     }
 
                     log::info!(
-                        "动态路由检测到微服务列表有变动 (之前数: {}, 当前数: {})，开始后台重建路由匹配树...",
+                        "动态路由检测到微服务列表有变动 (之前数: {}, 当前数: {}),推送至网关进行合并重建...",
                         last_services.len(),
                         current_services.len()
                     );
 
-                    // 3. 构建合并后的全新路由定义列表
-                    let mut new_routes = self.base_routes.clone();
-                    for svc in &current_services {
-                        let target_uri = format!("lb://{}", svc);
-                        // 避免和配置文件中的显式路由规则冲突
-                        if !new_routes.iter().any(|r| r.uri == target_uri) {
-                            let dynamic_route_id = format!("dynamic-{}-route", svc);
-                            new_routes.push(RouteDefinition {
-                                id: dynamic_route_id,
-                                uri: target_uri,
-                                predicates: vec![
-                                    galax_router::Predicate::Path(format!("/{}/**", svc))
-                                ],
-                                plugins: vec![],
-                                strip_prefix: Some(1),
-                                strip_index: None,
-                            });
-                        }
-                    }
+                    // 3. 委托给 Gateway 完成「与配置源路由合并 + 原子重建」的合并职责
+                    // 名称为 replace_* 表明这是「全量替换」,而非增量添加:
+                    // 每次刷新都把 discovered 集合重置为当前服务发现拉到的全量。
+                    self.gateway.replace_discovered_services(current_services.clone()).await;
 
-                    // 4. 重构高性能路由匹配前缀树
-                    let new_registry = match RouteRegistry::new(new_routes) {
-                        Ok(reg) => reg,
-                        Err(e) => {
-                            log::error!("动态路由重建 RouteRegistry 前缀树失败: {:?}", e);
-                            continue;
-                        }
-                    };
-
-                    // 5. 重构插件执行链缓存
-                    let new_cache = build_plugin_cache(&new_registry, &self.global_plugins);
-
-                    // 6. 后台重构完成，整体打包为 GatewayState 进行原子更新，确保网关状态绝对一致
-                    let new_state = crate::engine::GatewayState {
-                        route_registry: Arc::new(new_registry),
-                        plugin_cache: Arc::new(new_cache),
-                    };
-                    self.gateway.state.store(Arc::new(new_state));
-
-                    log::info!("动态路由成功原子热更新网关路由与插件执行链！");
                     last_services = current_services;
                 }
                 _ = shutdown.changed() => {
-                    log::info!("动态路由接收到优雅停机信号，动态路由同步服务优雅退出");
+                    log::info!("动态路由接收到优雅停机信号,动态路由同步服务优雅退出");
                     break;
                 }
             }

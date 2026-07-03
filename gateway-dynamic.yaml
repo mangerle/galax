@@ -1,0 +1,46 @@
+# Galax 网关的「动态配置」单文件。
+#
+# 直接对应 galax_config_source::DynamicConfig 的三个字段。
+# 修改本文件并保存后,网关会在 300ms 内自动重读并热更新路由/插件/LB 策略,
+# 无需重启进程。
+#
+# 注意:同名插件在全局 + 路由级同时配置时,**不会去重**,会按 order 全部执行
+# (同 order 时全局先执行,因为 build_plugin_cache 走稳定排序)。
+# 下面的示例中,AddResponseHeader 仅放在全局,路由级只放 TokenAuth,避免重复。
+
+# 1. 路由定义列表
+routes:
+  - id: "user-service-route"
+    uri: "lb://user-service"
+    predicates:
+      - type: "Path"
+        args: "/user1/**"
+    strip_prefix: 1
+    plugins:
+      - name: "TokenAuth"
+        args:
+          token: "my-secret-token"
+
+  - id: "httpbin-route"
+    uri: "http://httpbin.org"
+    predicates:
+      - type: "Path"
+        args: "/httpbin/**"
+    strip_prefix: 1
+
+# 2. 全局插件列表(作用于所有路由)
+global_plugins:
+  - name: "AddResponseHeader"
+    args:
+      headers:
+        X-Gateway: "Galax"
+        X-Processed-By: "Galax-Gateway"
+    # order 越小越先跑,-100 保证跑在路由插件(默认 0)前面
+    order: -100
+
+# 3. 服务级 LB 策略配置
+# 键为服务名,值为该服务的负载均衡策略
+# 修改后由 LoadBalancerRegistry::apply_policies 即时热切换(强制驱逐旧 LB)
+services:
+  user-service:
+    lb_policy: "round_robin"

@@ -13,7 +13,6 @@ serde = { workspace = true }
 serde_yaml = { workspace = true }
 anyhow = { workspace = true }
 galax-discovery = { path = "../galax-discovery" }
-galax-router = { path = "../galax-router" }
+galax-config-source = { path = "../galax-config-source" }
 pingora = { workspace = true }
 log = { workspace = true }
-tokio = { workspace = true }

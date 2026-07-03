@@ -1,74 +1,37 @@
-# Galax 网关的主配置文件
+# Galax 网关的「静态启动」配置文件。
+#
+# 该文件只包含启动必需的、变更频率极低的字段;
+# 与业务规则相关的路由、全局插件、服务级策略等已迁移至
+# dynamic/gateway-dynamic.yaml(参见 dynamic_config.path),
+# 支持运行期热更新,无需重启网关。
+#
+# 详细设计见 docs/architecture_design.md。
+
 port: 8000
+
+# 是否开启「服务发现衍生的兜底路由」自动同步。
+# 该开关与 dynamic_config 相互独立:打开后,服务发现新增的服务会自动获得
+# 一条 /<service>/** 的兜底路由,避免每接入一个新服务都要手动写路由 YAML。
 dynamic_route: true
-# 1. Pingora 自身的运行底层配置
+
+# Pingora 自身的运行底层配置(透传)
 pingora:
   threads: 4
   daemon: false
   error_log: "error.log"
 
-# 2. 全局插件（结构化且支持优先级 order 排序）
-global_plugins:
-  - name: "AddResponseHeader"
-    args:
-      headers:
-        X-Gateway: "Galax"
-    order: -100 # order 越小越先跑，-100 保证跑在路由插件（默认 0）前面
-
-# 3. 路由配置列表
-routes:
-  - id: "user-service-route"
-    uri: "lb://user-service"
-    predicates:
-      - type: "Path"
-        args: "/user/**"
-    strip_prefix: 1
-    plugins:
-      - name: "TokenAuth"
-        args:
-          token: "my-secret-token"
-      - name: "AddResponseHeader"
-        args:
-          headers:
-            X-Processed-By: "Galax-Gateway"
-
-  - id: "httpbin-route"
-    uri: "http://httpbin.org"
-    predicates:
-      - type: "Path"
-        args: "/httpbin/**"
-    strip_prefix: 1
-    plugins:
-      - name: "AddResponseHeader"
-        args:
-          headers:
-            X-Processed-By: "Galax-Gateway"
-
-# 4. 服务发现多源配置列表
+# 服务发现配置:从注册中心拉取「某个服务名下的物理实例列表」。
+# 与 dynamic_config 是两个独立概念,允许分别对接不同后端。
 discovery:
-#  - type: "Static"
-#    services:
-#      user-service:
-#        - instance_id: "user-svc-inst-1"
-#          service_name: "user-service"
-#          ip: "127.0.0.1"
-#          port: 8081
-#          weight: 100
-#          healthy: true
-#        - instance_id: "user-svc-inst-2"
-#          service_name: "user-service"
-#          ip: "127.0.0.1"
-#          port: 8082
-#          weight: 100
-#          healthy: true
   - type: "Nacos"
     server_addr: "127.0.0.1:8848"
     namespace_id: "public"
     group_name: "DEFAULT_GROUP"
-    username: "nacos"         # Nacos 账号，可选，若开启了 Nacos 认证需填写
-    password: "nacos" # Nacos 密码，可选，若开启了 Nacos 认证需填写
+    username: "nacos"
+    password: "nacos"
 
-# 5. 服务级负载均衡策略配置
-services:
-  user-service:
-    lb_policy: "weighted_round_robin"
+# 动态配置源规格:单文件模式,一份完整快照 YAML。
+# 后续可平滑扩展 Nacos / Etcd 等实现,网关零代码改动。
+dynamic_config:
+  type: "File"
+  path: "./gateway-dynamic.yaml"
