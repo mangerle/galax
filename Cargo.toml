@@ -41,3 +41,11 @@ hmac = "0.12"
 uuid = { version = "1", features = ["v4", "fast-rng"] }
 notify = "6"
 notify-debouncer-mini = "0.4"
+
+[profile.release]
+# 注意:不启用 `panic = "abort"`——Pingora 依赖 catch_unwind 做请求级 panic 隔离,
+# 设为 abort 会使单个请求的 panic 拖垮整个网关进程,对长期运行的服务不可接受。
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
