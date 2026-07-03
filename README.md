@@ -37,25 +37,49 @@
 
 ## 4. 快速开始
 
-### 4.1 配置文件说明 `gateway.yaml`
+### 4.1 配置文件说明
+
+Galax 采用「静态启动配置 + 动态配置」分层设计：启动必需的、变更频率低的字段放在静态配置文件，业务相关的路由/插件/服务策略放在动态配置文件，支持运行期热更新而无需重启。
+
+#### 4.1.1 静态启动配置 `gateway.yaml`
 
 在项目根目录下配置网关主配置文件 [gateway.yaml](file:///home/wsl/galax/gateway.yaml)：
 
 ```yaml
-# 监听端口
+# 网关监听端口
 port: 8000
-# 开启服务列表动态路由自发现
+
+# 是否开启「服务发现衍生的兜底路由」自动同步
 dynamic_route: true
 
-# 1. 全局插件链 (按 order 升序执行)
-global_plugins:
-  - name: "AddResponseHeader"
-    args:
-      headers:
-        X-Gateway: "Galax"
-    order: -100
+# Pingora 自身的运行底层配置(透传)
+pingora:
+  threads: 4
+  daemon: false
+  error_log: "error.log"
 
-# 2. 静态路由定义列表
+# 服务发现多源配置：从注册中心拉取某服务名下的物理实例列表
+discovery:
+  - type: "Nacos"
+    server_addr: "127.0.0.1:8848"
+    namespace: "public"          # 命名空间 ID，可选
+    group: "DEFAULT_GROUP"       # 监听组，可选，默认 DEFAULT_GROUP
+    username: "nacos"
+    password: "nacos"
+
+# 动态配置源规格：告诉网关「去哪里拉动态配置」
+# 支持 File(本地文件)与 Nacos(配置中心)，后续可平滑扩展 Etcd 等
+dynamic_config:
+  type: "File"
+  path: "./gateway-dynamic.yaml"
+```
+
+#### 4.1.2 动态配置 `gateway-dynamic.yaml`
+
+由 `dynamic_config.path` 指向的动态配置文件，直接对应 `DynamicConfig` 的三个字段(路由 / 全局插件 / 服务级策略)。修改保存后网关会在 300ms 内自动热重载，无需重启进程：
+
+```yaml
+# 1. 路由定义列表
 routes:
   - id: "user-service-route"
     uri: "lb://user-service" # 转发给服务发现的 user-service，并执行负载均衡挑选实例
@@ -68,19 +92,18 @@ routes:
         args:
           token: "my-secret-token"
 
-# 3. 服务发现多源配置
-discovery:
-  - type: "Nacos"
-    server_addr: "127.0.0.1:8848"
-    namespace_id: "public"
-    group: "DEFAULT_GROUP"
-    username: "nacos"
-    password: "nacos"
+# 2. 全局插件列表(作用于所有路由，按 order 升序执行)
+global_plugins:
+  - name: "AddResponseHeader"
+    args:
+      headers:
+        X-Gateway: "Galax"
+    order: -100
 
-# 4. 微服务的专有负载均衡算法
+# 3. 服务级 LB 策略配置(键为服务名，值为该服务的负载均衡策略)
 services:
   user-service:
-    lb_policy: "weighted_round_robin"
+    lb_policy: "round_robin"
 ```
 
 ### 4.2 编译与启动
@@ -93,7 +116,7 @@ services:
 cargo run --package galax
 ```
 
-网关启动后，将加载 [gateway.yaml](file:///home/wsl/galax/gateway.yaml) 并在本机 `8000` 端口开启代理监听。后台自动开启了动态路由自发现服务，定时从 Nacos 同步微服务列表并热更新路由规则。
+网关启动后，将加载 [gateway.yaml](file:///home/wsl/galax/gateway.yaml) 并在本机 `8000` 端口开启代理监听；随后根据 `dynamic_config` 拉取 [gateway-dynamic.yaml](file:///home/wsl/galax/gateway-dynamic.yaml) 完成路由/插件/LB 策略的初始装载。若开启 `dynamic_route`，后台还会自动从服务发现同步微服务列表并衍生兜底路由，全部通过 `ArcSwap` 原子热更新。
 
 ---
 

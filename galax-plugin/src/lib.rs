@@ -14,5 +14,12 @@ pub use impls::{
     SetRequestHeaderPlugin,
     SetResponseHeaderPlugin,
     GrayReleasePlugin,
+    IPRestrictionPlugin,
+    CorsPlugin,
+    RequestSizeLimitPlugin,
+    ApiSignaturePlugin,
+    RedirectPlugin,
+    CircuitBreakerPlugin,
+    RequestIdPlugin,
 };
 pub use factory::{create_plugin, PluginRegistry, get_registry};
