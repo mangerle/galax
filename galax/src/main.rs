@@ -36,7 +36,7 @@ fn main() -> Result<()> {
             // 3.2 根据 dynamic_config 规格构造 ConfigSource,并拉取初始动态配置
             //     watch() 内部自建通道、启动后台线程,直接返回 Receiver,
             //     任何"路径不可达"类错误都会显式失败,不会出现静默未监听状态
-            let config_source = config.dynamic_config.build()?;
+            let config_source = config.dynamic_config.build().await?;
             let initial_config = config_source.load_config().await?;
             let config_rx = config_source.watch().await?;
 

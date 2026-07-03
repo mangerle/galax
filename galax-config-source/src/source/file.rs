@@ -23,11 +23,6 @@ pub struct FileConfigSource {
     path: PathBuf,
 }
 
-/// 配置推送通道容量。设置较大缓冲以容忍下游消费的瞬时延迟,
-/// 但限制大小防止极端场景下(高频文件修改 + 消费者卡死)内存无限增长。
-/// 通道满时新事件会被丢弃——反正下一波新事件马上来,丢一次不致命。
-const CONFIG_CHANNEL_CAPACITY: usize = 128;
-
 impl FileConfigSource {
     /// 构造一个新的文件配置源实例。
     pub fn new<P: Into<PathBuf>>(path: P) -> Self {
@@ -99,7 +94,7 @@ impl ConfigSource for FileConfigSource {
         // 内部通道:文件监听线程(同步上下文)→ ConfigWatchService(异步上下文)
         // 使用 bounded 通道,容量见 CONFIG_CHANNEL_CAPACITY 常量;
         // 通道满时新事件被丢弃,避免极端场景下内存无限增长。
-        let (tx, rx) = mpsc::channel::<DynamicConfig>(CONFIG_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::channel::<DynamicConfig>(super::CONFIG_CHANNEL_CAPACITY);
 
         // 单独一个 OS 线程承载 notify 的同步事件循环,避免与 tokio 调度器耦合。
         // 线程内部使用同步 I/O 重扫描,不再依赖 async 运行时。
@@ -168,7 +163,7 @@ impl ConfigSource for FileConfigSource {
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     log::warn!(
                                         "动态配置推送通道已满({}),丢弃本次更新,等待消费者跟上",
-                                        CONFIG_CHANNEL_CAPACITY
+                                        super::CONFIG_CHANNEL_CAPACITY
                                     );
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {

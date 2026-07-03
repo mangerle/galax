@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use galax_config_source::{ConfigSource, FileConfigSource};
+use galax_config_source::{ConfigSource, FileConfigSource, NacosConfigSource};
 use galax_discovery::{
     CompositeDiscoveryClient, DiscoveryClient, NacosDiscoveryClient, ServiceInstance,
     StaticDiscoveryClient,
@@ -41,9 +41,8 @@ pub enum DiscoveryConfig {
 /// 动态配置源的静态描述:告诉网关「去哪里拉动态配置」。
 ///
 /// 网关启动时根据此字段选择并构造对应的 [`ConfigSource`] 实现。
-/// 第一版仅支持本地文件(单文件模式:一份完整 [`DynamicConfig`] YAML);
-/// 后续可平滑扩展 `Nacos { ... }` / `Etcd { ... }` 等分支,
-/// 均由 [`Self::build`] 内部转译为具体实现。
+/// 支持本地文件(`File`)与 Nacos 配置中心(`Nacos`)两种分支,
+/// 均由 [`Self::build`] 内部转译为具体实现;后续可平滑扩展 `Etcd` 等。
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DynamicConfigSpec {
@@ -53,15 +52,58 @@ pub enum DynamicConfigSpec {
         /// 完整配置 YAML 的物理路径
         path: String,
     },
+    /// 基于 Nacos 配置中心的动态配置源。一个 `data_id` 对应一份完整
+    /// [`DynamicConfig`] YAML 字符串,在 Nacos 控制台修改后经长连接实时推送热重载。
+    Nacos {
+        /// Nacos 服务器地址,例如 "127.0.0.1:8848"
+        server_addr: String,
+        /// 命名空间 ID,可选;"" 或 None 代表 public 命名空间
+        namespace_id: Option<String>,
+        /// 配置分组,可选,默认 DEFAULT_GROUP
+        group: Option<String>,
+        /// 配置 dataId,例如 "gateway-dynamic.yaml"
+        data_id: String,
+        /// 认证用户名,可选
+        username: Option<String>,
+        /// 认证密码,可选
+        password: Option<String>,
+    },
 }
 
 impl DynamicConfigSpec {
     /// 根据规格描述构造对应的 [`ConfigSource`] 实例。
-    pub fn build(&self) -> anyhow::Result<Arc<dyn ConfigSource>> {
+    ///
+    /// 异步签名:部分实现(如 Nacos)需在构造阶段初始化与服务端的长连接。
+    pub async fn build(&self) -> anyhow::Result<Arc<dyn ConfigSource>> {
         match self {
             DynamicConfigSpec::File { path } => {
                 log::info!("正在初始化本地文件动态配置源,单文件路径:{}", path);
                 Ok(Arc::new(FileConfigSource::new(path)) as Arc<dyn ConfigSource>)
+            }
+            DynamicConfigSpec::Nacos {
+                server_addr,
+                namespace_id,
+                group,
+                data_id,
+                username,
+                password,
+            } => {
+                log::info!(
+                    "正在初始化 Nacos 动态配置源:地址={}, data_id={}, group={:?}",
+                    server_addr,
+                    data_id,
+                    group
+                );
+                let source = NacosConfigSource::new(
+                    server_addr.clone(),
+                    namespace_id.clone(),
+                    group.clone(),
+                    data_id.clone(),
+                    username.clone(),
+                    password.clone(),
+                )
+                .await?;
+                Ok(Arc::new(source) as Arc<dyn ConfigSource>)
             }
         }
     }

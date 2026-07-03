@@ -1002,6 +1002,7 @@ dependencies = [
  "async-trait",
  "galax-router",
  "log",
+ "nacos-sdk",
  "notify",
  "notify-debouncer-mini",
  "serde",

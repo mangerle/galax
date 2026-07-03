@@ -20,3 +20,4 @@ pub use traits::ConfigSource;
 pub use config::DynamicConfig;
 pub use models::ServiceConfig;
 pub use source::file::FileConfigSource;
+pub use source::nacos::NacosConfigSource;
