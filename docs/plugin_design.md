@@ -105,3 +105,36 @@ graph TD
 | **`Redirect`** | `request_filter` | 静态重定向插件。根据配置直接拦截请求返回 301/302 状态码以及重定向 Location 响应头，阻断其向后传递。 |
 | **`CircuitBreaker`** | `request_filter`<br>`response_filter` | 熔断降级插件。在 `response_filter` 中计算请求耗时并捕获 5xx 异常，在滑动窗口内计算失败率与慢调用率。若超标则状态置为 Open，并在 `request_filter` 快速拦截并短路返回配置的降级响应（如 503 及友好提示包体）。熔断期过自动转为 HalfOpen 并探测上游。 |
 | **`RequestId`** | `request_filter` | 可观测性链路追踪基础插件。在 `request_filter` 阶段检查请求头中是否已存在 ID（默认 `X-Request-ID`），若有则沿用以保障链路完整性，若无则按配置算法（`uuid` 含横杠 / `short_uuid` 无横杠）自动生成唯一 ID，注入请求头并透传给上游服务。 |
+
+## 5. WebSocket 场景下的插件兼容性
+
+Galax 基于 Pingora 原生透传能力支持 WebSocket 代理:网关只负责完成 HTTP 握手阶段的路由、鉴权与负载均衡,**不解析也不干预升级后的 WS 字节流**。因此,现有 4 个插件切面对 WebSocket 的作用范围如下。
+
+### 5.1 切面作用范围
+
+| 切面 | WebSocket 下是否生效 | 作用说明 |
+| :--- | :--- | :--- |
+| `request_filter` | ✅ 握手前生效一次 | 鉴权、限流、签名校验等逻辑在 WS 握手(GET + `Upgrade: websocket`)前执行,语义与 HTTP 完全一致。 |
+| `upstream_peer_filter` | ✅ 握手前生效一次 | 灰度、一致性哈希等实例筛选在挑选上游节点时执行,选中的节点即 WS 连接的目标。 |
+| `response_filter` | ⚠️ 仅对 101 响应头生效 | 上游返回 `101 Switching Protocols` 后,本切面对该响应头执行一次;**无法干预升级后的 WS 字节流**。 |
+| `logging` | ✅ 连接关闭时生效 | WS 连接生命周期结束时触发,`active_conns` 计数在此扣减。 |
+
+### 5.2 内置插件兼容性矩阵
+
+| 插件 | WS 兼容性 | 注意事项 |
+| :--- | :--- | :--- |
+| `AddRequestHeader` / `SetRequestHeader` | ✅ 安全 | — |
+| `AddResponseHeader` / `SetResponseHeader` | ✅ 安全 | 作用于 101 响应头。 |
+| `RemoveRequestHeader` | ⚠️ 误配风险 | **禁止删除** `Upgrade`、`Connection`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version` 等握手头,否则握手失败。 |
+| `RemoveResponseHeader` | ⚠️ 误配风险 | **禁止删除** 101 响应中的 `Upgrade`、`Connection`、`Sec-WebSocket-Accept`,否则客户端握手校验失败。 |
+| `RateLimit` | ✅ 安全 | 握手前限流;按 IP/请求头维度计数时,同一客户端的多次 WS 连接会累计计数。 |
+| `GrayRelease` | ✅ 安全 | — |
+| `IPRestriction` | ✅ 安全 | — |
+| `Cors` | ✅ 安全 | 仅短路 `OPTIONS` 预检;WS 握手是 `GET`,不受预检逻辑影响。 |
+| `RequestSizeLimit` | ✅ 安全 | WS 握手无请求体,自动放行。 |
+| `ApiSignature` | ⚠️ 误配风险 | WS 握手请求通常不带签名参数,会触发 401 短路。**WS 路由不应挂载此插件**。 |
+| `Redirect` | ⚠️ 误配风险 | 无条件短路,挂载到 WS 路由会拦截所有握手。**WS 路由不应挂载此插件**。 |
+| `CircuitBreaker` | ✅ 安全 | 101 响应记为成功;WS 连接异常断开由 `logging` 阶段处理。 |
+| `RequestId` | ✅ 安全 | 注入追踪头到握手请求,便于全链路关联。 |
+
+> **设计原则**:第一版不在代码层对上述误配做硬性拦截(避免过度工程)。标 ⚠️ 的插件属于「用户将不合适的插件挂到 WS 路由」的配置错误,非插件实现缺陷,通过本文档明确边界即可。

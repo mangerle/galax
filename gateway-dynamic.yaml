@@ -28,11 +28,21 @@ routes:
           # 配 key: { type: "Header", name: "X-User-Id" } 则按指定请求头分别计数。
 
   - id: "httpbin-route"
-    uri: "http://httpbin.org"
+    uri: "lb://message"
     predicates:
       - type: "Path"
-        args: "/httpbin/**"
-    strip_prefix: 1
+        args: "/message/queryAllOnlineClients"
+
+  # WebSocket 路由示例:URI 使用 lb:ws://(负载均衡)或 ws://(直连)前缀;
+  # wss:// 与 lb:wss:// 表示 TLS 加密的 WebSocket。
+  # timeout 为路由级连接空闲超时(秒),覆盖全局 timeout.idle;
+  # WS 内置默认 300s,此处显式设为 120s 以适应较短的心跳间隔。
+  - id: "chat-ws-route"
+    uri: "lb:ws://message"
+    predicates:
+      - type: "Path"
+        args: "/websocket"
+    timeout: 120
 
 # 2. 全局插件列表(作用于所有路由)
 global_plugins:

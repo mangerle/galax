@@ -20,6 +20,7 @@
 - 🧭 **高性能断言路由匹配**：利用基数树（Radix Tree）匹配引擎，支持基于路径（`Path`）、请求方法（`Method`）、请求头（`Header`）的组合断言，并在匹配阶段通过**按需延迟获取请求头**，实现绝大多数场景下的零堆分配。
 - 🧩 **零锁与原子热更新**：全量路由匹配树与插件缓存通过 `ArcSwap` 进行原子托管，运行时读操作零锁竞争，配置加载与动态服务注册热更新平滑无抖动。
 - 🔌 **编译期汇聚插件框架**：利用 Rust 的 `inventory` 机制，在编译期自动收集分散的插件创建器，杜绝了硬编码插件表带来的开发痛点；支持请求前置过滤、物理节点重排序、响应改写、审计日志等 4 个代理生命周期切面。
+- 🔗 **WebSocket 代理**：基于 Pingora 原生透传能力,支持 `lb:ws://`、`ws://`、`wss://`、`lb:wss://` 四种上游协议;握手前插件链(鉴权、限流、灰度)完整生效,升级后连接自动进入双向字节流桥接,并提供协议感知的三级超时管理(详见[超时设计文档](file:///home/wsl/galax/docs/timeout_design.md))。
 
 ---
 
@@ -32,6 +33,7 @@
 - ⚖️ **[负载均衡设计文档](file:///home/wsl/galax/docs/lb_design.md)**：详细解析 `ArcSwap` 无锁化实例容器、OnceCell SingleFlight 懒加载保护以及 6 种经典的与动态的流量均衡算法。
 - 🧭 **[路由与断言设计文档](file:///home/wsl/galax/docs/router_design.md)**：介绍基于基数树的前缀路径匹配、零拷贝断言二次过滤以及内置的路径改写（`strip_prefix`/`strip_index`）原理。
 - 🔌 **[网关插件设计文档](file:///home/wsl/galax/docs/plugin_design.md)**：阅读基于编译期 `inventory` 汇聚的过滤器工厂、全局与局部插件合并排序以及短路拦截（Short Circuit）流转设计。
+- ⏱️ **[连接超时设计文档](file:///home/wsl/galax/docs/timeout_design.md)**：解析三级优先级(路由级 > 全局 > 内置默认)与协议感知映射机制,说明 `idle_timeout`/`read_timeout` 在 HTTP 与 WebSocket 下的不同生效语义。
 
 ---
 

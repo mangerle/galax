@@ -30,6 +30,10 @@ pub struct RouteDefinition {
     pub strip_prefix: Option<usize>,
     /// 精确裁剪第 N 个路径前缀分段 (1-indexed)
     pub strip_index: Option<usize>,
+    /// 路由级连接空闲超时（秒），覆盖全局 `timeout.idle`。
+    /// 未配置时回落到全局配置，再回落到内置默认（HTTP 路由 30s，WebSocket 路由 300s）。
+    #[serde(default)]
+    pub timeout: Option<u64>,
 }
 
 /// 目标后端服务类型及协议配置
@@ -122,6 +126,7 @@ pub struct Route {
     pub plugins: Vec<PluginDefinition>,
     pub strip_prefix: Option<usize>,
     pub strip_index: Option<usize>,
+    pub timeout: Option<u64>,
     pub target: UpstreamTarget,
 }
 
@@ -135,6 +140,7 @@ impl From<RouteDefinition> for Route {
             plugins: def.plugins,
             strip_prefix: def.strip_prefix,
             strip_index: def.strip_index,
+            timeout: def.timeout,
             target,
         }
     }

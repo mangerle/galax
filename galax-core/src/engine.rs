@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
@@ -47,6 +48,11 @@ pub struct Gateway {
     /// 重建失败的累计次数。仅作可观测性,不影响功能。
     /// `try_build_state` 失败会自增,外部可通过 [`rebuild_fail_count`](Self::rebuild_fail_count) 读取。
     rebuild_fail_count: Arc<AtomicU64>,
+
+    /// 全局连接空闲超时,来自静态配置 `timeout.idle`,不可热更新。
+    /// 路由级 `Route::timeout` 优先于此值;二者均缺省时由 `lib::resolve_idle_timeout`
+    /// 按协议回落到内置默认(HTTP 30s,WS 300s)。
+    pub(crate) global_timeout: Option<Duration>,
 }
 
 /// 针对给定的路由表和全局插件列表,构建对应的插件缓存,并在此阶段执行基于 order 优先级的预合并排序。
@@ -119,6 +125,7 @@ fn merge_routes(base: &[RouteDefinition], discovered: &HashSet<String>) -> Vec<R
             plugins: vec![],
             strip_prefix: Some(1),
             strip_index: None,
+            timeout: None,
         });
     }
 
@@ -136,6 +143,7 @@ impl Gateway {
     pub fn new(
         lb_registry: Arc<LoadBalancerRegistry>,
         initial_config: DynamicConfig,
+        global_timeout: Option<Duration>,
     ) -> Result<Self> {
         let (state, _) = try_build_state(&initial_config, &HashSet::new())?;
         Ok(Self {
@@ -144,6 +152,7 @@ impl Gateway {
             base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
+            global_timeout,
         })
     }
 
@@ -285,6 +294,7 @@ impl Clone for Gateway {
             base_config: self.base_config.clone(),
             discovered_services: self.discovered_services.clone(),
             rebuild_fail_count: self.rebuild_fail_count.clone(),
+            global_timeout: self.global_timeout,
         }
     }
 }
@@ -304,6 +314,7 @@ mod tests {
             plugins: vec![],
             strip_prefix: None,
             strip_index: None,
+            timeout: None,
         }
     }
 
@@ -375,7 +386,7 @@ mod tests {
 
         // 用正常空 config 启动 Gateway
         let empty = DynamicConfig::default();
-        let gw = Gateway::new(lb, empty).expect("init ok");
+        let gw = Gateway::new(lb, empty, None).expect("init ok");
 
         assert_eq!(gw.rebuild_fail_count(), 0, "初始 fail_count 应为 0");
 
@@ -403,7 +414,7 @@ mod tests {
         lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(
             std::collections::HashMap::new(),
         )) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default()).expect("init ok");
+        let gw = Gateway::new(lb, DynamicConfig::default(), None).expect("init ok");
 
         // 先应用一份合法配置
         let good = DynamicConfig {
@@ -434,7 +445,7 @@ mod tests {
         lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(
             std::collections::HashMap::new(),
         )) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default()).expect("init ok");
+        let gw = Gateway::new(lb, DynamicConfig::default(), None).expect("init ok");
 
         // 第一次:加 svc-a, svc-b
         let mut s1 = HashSet::new();

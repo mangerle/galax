@@ -37,14 +37,14 @@ impl NacosConfigSource {
     /// 客户端属性构造复用 [`build_nacos_client_props`],与服务发现侧统一,避免漂移。
     pub async fn new(
         server_addr: String,
-        namespace_id: Option<String>,
+        namespace: Option<String>,
         group: Option<String>,
         data_id: String,
         username: Option<String>,
         password: Option<String>,
     ) -> Result<Self> {
         let (props, has_auth) =
-            build_nacos_client_props(server_addr, namespace_id, username, password);
+            build_nacos_client_props(server_addr, namespace, username, password);
         let mut builder = ConfigServiceBuilder::new(props);
         if has_auth {
             // 启用 Nacos HTTP 认证插件(官方 SDK 要求显式开启,否则用户名密码不生效)

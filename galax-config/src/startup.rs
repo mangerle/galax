@@ -67,10 +67,11 @@ pub enum DynamicConfigSpec {
 }
 
 /// 日志输出格式。对应 `log.format` 配置项。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum LogFormat {
     /// 默认完整格式:时间戳 级别 target: 消息
+    #[default]
     Full,
     /// 紧凑格式:省略部分字段
     Compact,
@@ -80,32 +81,21 @@ pub enum LogFormat {
     Json,
 }
 
-impl Default for LogFormat {
-    fn default() -> Self {
-        LogFormat::Full
-    }
-}
-
 /// 终端输出目标。对应 `log.console.target` 配置项。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ConsoleTarget {
     /// 标准输出(默认)
+    #[default]
     Stdout,
     /// 标准错误
     Stderr,
 }
 
-impl Default for ConsoleTarget {
-    fn default() -> Self {
-        ConsoleTarget::Stdout
-    }
-}
-
 /// 终端日志配置。对应 `log.console` 配置项。
 ///
 /// 终端输出默认关闭;开启后日志会同时写入文件与终端(双写)。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConsoleConfig {
     /// 是否启用终端输出,默认 false。
     #[serde(default)]
@@ -116,20 +106,12 @@ pub struct ConsoleConfig {
     pub target: ConsoleTarget,
 }
 
-impl Default for ConsoleConfig {
-    fn default() -> Self {
-        ConsoleConfig {
-            enabled: false,
-            target: ConsoleTarget::default(),
-        }
-    }
-}
-
 /// ANSI 颜色模式。对应 `log.ansi` 配置项。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AnsiMode {
     /// 终端支持时启用(默认)
+    #[default]
     Auto,
     /// 总是启用
     Always,
@@ -137,17 +119,11 @@ pub enum AnsiMode {
     Never,
 }
 
-impl Default for AnsiMode {
-    fn default() -> Self {
-        AnsiMode::Auto
-    }
-}
-
 /// 文件日志轮转策略。对应 `log.file.rotation` 配置项。
 ///
 /// 注意:底层基于 tracing-appender,仅支持按**时间**轮转;
 /// 按**大小**轮转暂不支持(如需要需引入额外组件)。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum LogRotation {
     /// 不轮转,所有日志写入同一文件
@@ -155,13 +131,8 @@ pub enum LogRotation {
     /// 每小时轮转
     Hourly,
     /// 每天轮转(默认)
+    #[default]
     Daily,
-}
-
-impl Default for LogRotation {
-    fn default() -> Self {
-        LogRotation::Daily
-    }
 }
 
 /// 文件日志配置。对应 `log.file` 配置项,默认启用。
@@ -277,6 +248,26 @@ impl Default for LogConfig {
     }
 }
 
+/// 连接超时配置。对应静态启动配置 `gateway.yaml` 的 `timeout` 段。
+///
+/// 该配置为启动期一次性读取的静态配置，不支持运行时热更新，修改后需重启生效。
+///
+/// **优先级**：路由级 `timeout`（`RouteDefinition.timeout`） > 此处全局 `idle` >
+/// 内置默认（HTTP 路由 30s，WebSocket 路由 300s）。
+///
+/// **语义说明**：`idle` 同时作用于 HTTP 连接池清理与 WebSocket 升级后连接的空闲检测。
+/// 网关内部按协议映射到 Pingora 的不同超时字段：
+/// - HTTP 路由：映射到 `idle_timeout`（连接池空闲清理）+ `read_timeout`（慢速攻击防护）；
+/// - WebSocket 路由：映射到 `read_timeout` / `write_timeout`（升级后连接独占，不走连接池）。
+///
+/// 详见 `docs/timeout_design.md`。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TimeoutConfig {
+    /// 连接空闲超时（秒）。未配置时回落到内置默认（HTTP 30s，WS 300s）。
+    #[serde(default)]
+    pub idle: Option<u64>,
+}
+
 /// 网关启动配置。
 ///
 /// 遵循「静态-动态」分层原则:此处只保留启动必需的、变更频率极低的字段;
@@ -304,6 +295,10 @@ pub struct GatewayConfig {
 
     /// Pingora 原生服务器配置(可选),可以直接序列化并透明赋给 Pingora Server
     pub pingora: Option<pingora::server::configuration::ServerConf>,
+
+    /// 连接超时配置。未配置时回落到 [`TimeoutConfig::default`]（全部使用内置默认值）。
+    #[serde(default)]
+    pub timeout: TimeoutConfig,
 
     /// 日志子系统配置。未配置时回落到 [`LogConfig::default`]。
     #[serde(default)]
@@ -369,6 +364,7 @@ mod tests {
                 path: "x.yaml".to_string(),
             },
             pingora: None,
+            timeout: TimeoutConfig::default(),
             log: LogConfig::default(),
         }
     }

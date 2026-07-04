@@ -68,7 +68,7 @@ async fn build_discovery_client(
             }
             DiscoveryConfig::Nacos {
                 server_addr,
-                namespace: namespace_id,
+                namespace,
                 group,
                 username,
                 password,
@@ -82,7 +82,7 @@ async fn build_discovery_client(
                 let nacos_client = Arc::new(
                     NacosDiscoveryClient::new(
                         server_addr.clone(),
-                        namespace_id.clone(),
+                        namespace.clone(),
                         group.clone(),
                         username.clone(),
                         password.clone(),

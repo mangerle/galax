@@ -16,13 +16,13 @@ use std::sync::Arc;
 /// (官方 SDK 要求显式开启,否则用户名密码不生效)。
 pub fn build_nacos_client_props(
     server_addr: String,
-    namespace_id: Option<String>,
+    namespace: Option<String>,
     username: Option<String>,
     password: Option<String>,
 ) -> (ClientProps, bool) {
     let clean_addr = server_addr.trim_end_matches('/').to_string();
     let mut props = ClientProps::new().server_addr(clean_addr);
-    if let Some(ns) = namespace_id {
+    if let Some(ns) = namespace {
         // Nacos 命名空间,"" 代表 public,SDK 底层已自动兼容
         props = props.namespace(ns);
     }
@@ -46,13 +46,13 @@ impl NacosDiscoveryClient {
     /// 异步初始化官方 Nacos Naming 客户端，支持用户名密码认证
     pub async fn new(
         server_addr: String,
-        namespace_id: Option<String>,
+        namespace: Option<String>,
         group_name: Option<String>,
         username: Option<String>,
         password: Option<String>,
     ) -> Result<Self> {
         let (props, has_auth) =
-            build_nacos_client_props(server_addr, namespace_id, username, password);
+            build_nacos_client_props(server_addr, namespace, username, password);
         let mut builder = NamingServiceBuilder::new(props);
         if has_auth {
             // 启用 Nacos HTTP 认证插件(官方 SDK 要求显式开启,否则用户名密码不生效)

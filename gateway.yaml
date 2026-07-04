@@ -20,6 +20,13 @@ pingora:
   daemon: false
   error_log: "error.log"
 
+# 连接超时配置(启动期一次性读取,不支持热更新,修改后需重启)。
+# 作用于所有未配路由级 timeout 的路由;路由级 timeout 可覆盖此值。
+# 省略 idle 或整个 timeout 段时,回落到内置默认(HTTP 路由 30s,WebSocket 路由 300s)。
+# 详细说明见 docs/timeout_design.md。
+timeout:
+  idle: 60  # 全局空闲超时(秒)
+
 # 日志子系统配置(启动期一次性读取,不支持热更新,修改后需重启)。
 # 所有字段均可省略,省略时回落到默认:stdout + full 格式 + info 级别。
 log:
@@ -53,8 +60,8 @@ log:
 discovery:
   - type: "Nacos"
     server_addr: "127.0.0.1:8848"
-    namespace: "public"
-    group: "DEFAULT_GROUP"
+    namespace: "TE---DEV"
+    group: "DEV"
     username: "nacos"
     password: "nacos"
 

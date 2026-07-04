@@ -66,7 +66,7 @@ impl DynamicConfigSpec {
             }
             DynamicConfigSpec::Nacos {
                 server_addr,
-                namespace: namespace_id,
+                namespace,
                 group,
                 data_id,
                 username,
@@ -80,7 +80,7 @@ impl DynamicConfigSpec {
                 );
                 let source = NacosConfigSource::new(
                     server_addr.clone(),
-                    namespace_id.clone(),
+                    namespace.clone(),
                     group.clone(),
                     data_id.clone(),
                     username.clone(),
