@@ -63,8 +63,27 @@ fn main() -> Result<()> {
     // 浅克隆语义详见 engine.rs 的 `impl Clone for Gateway`:
     // 所有 ArcSwap 容器共享,因此 Pingora 内的副本能即时看到后台服务对 state 的更新。
     let mut gateway_service = http_proxy_service(&server.configuration, gateway.as_ref().clone());
-    let listen_addr = format!("0.0.0.0:{}", config.port);
-    gateway_service.add_tcp(&listen_addr);
+
+    // 业务监听端口:明文 HTTP 与下游 TLS 终止(HTTPS)相互独立,至少启用其一(已由
+    // validate 校验)。二者挂载到同一个 HttpProxyService 上,共享路由树与插件链——
+    // 这是 Pingora Listeners 原生支持的多端点能力,无需额外接线。
+    // 证书/私钥在启动期一次性加载,变更需重启;路由级上游协议(lb:// vs lbs://)
+    // 与此处下游监听相互独立。
+    if config.http.enabled {
+        let http_addr = format!("0.0.0.0:{}", config.http.port);
+        gateway_service.add_tcp(&http_addr);
+        info!("HTTP 监听: {}", http_addr);
+    }
+    if config.tls.enabled {
+        let tls_addr = format!("0.0.0.0:{}", config.tls.port);
+        // add_tls 采用 Mozilla Intermediate TLS 设置(TLS 1.2 + 1.3),证书/私钥路径
+        // 已在 validate 阶段检查存在性;此处加载失败会直接返回启动错误。
+        gateway_service.add_tls(&tls_addr, &config.tls.cert, &config.tls.key)?;
+        info!(
+            "已启用下游 TLS 终止,HTTPS 监听: {} (cert: {})",
+            tls_addr, config.tls.cert
+        );
+    }
 
     // 5. 注册动态配置源服务:在 Pingora Runtime 内构造 ConfigSource + 初始加载 + 监听消费。
     //    Nacos 等客户端的长连接由 Pingora Runtime 持续驱动,避免临时 Runtime 销毁后断连。
@@ -103,6 +122,14 @@ fn main() -> Result<()> {
         );
     }
 
-    info!("Galax 网关服务就绪,开始在 {} 监听流量", listen_addr);
+    // 汇总业务监听端点,便于启动日志一目了然
+    let mut endpoints: Vec<String> = Vec::new();
+    if config.http.enabled {
+        endpoints.push(format!("http://0.0.0.0:{}", config.http.port));
+    }
+    if config.tls.enabled {
+        endpoints.push(format!("https://0.0.0.0:{}", config.tls.port));
+    }
+    info!("Galax 网关服务就绪,业务监听: {}", endpoints.join(", "));
     server.run_forever();
 }

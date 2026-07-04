@@ -338,6 +338,93 @@ impl Default for ObservabilityConfig {
     }
 }
 
+/// 明文 HTTP 监听配置。对应静态启动配置 `gateway.yaml` 的 `http` 段。
+///
+/// 控制网关是否监听明文 HTTP 业务端口。该配置为启动期一次性读取的静态配置,
+/// 不支持运行时热更新,修改后需重启生效。
+///
+/// 与 [`TlsConfig`] 相互独立:可单独启用、同时启用(双栈)或仅启用其一;
+/// 但至少需要启用一个,否则 [`GatewayConfig::validate`] 校验失败。
+///
+/// 未配置 `http` 段时回落到 [`Default`](默认启用、端口 8000),保持向后兼容。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpConfig {
+    /// 是否启用明文 HTTP 监听,默认 true。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// 明文 HTTP 监听端口,默认 8000。监听地址固定 "0.0.0.0"。
+    #[serde(default = "default_http_port")]
+    pub port: u16,
+}
+
+fn default_http_port() -> u16 {
+    8000
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        HttpConfig {
+            enabled: true,
+            port: default_http_port(),
+        }
+    }
+}
+
+/// 下游 TLS 终止配置。对应静态启动配置 `gateway.yaml` 的 `tls` 段。
+///
+/// 控制网关是否额外监听一个 HTTPS(TLS) 端口,在网关侧终结 TLS。启用后,
+/// TLS listener 挂载到与明文 HTTP 相同的 `HttpProxyService` 上,共享路由树与
+/// 插件链——这是 Pingora `Listeners` 原生支持的多端点能力,无需额外接线。
+///
+/// 该配置为启动期一次性读取的静态配置,不支持运行时热更新,修改后需重启生效。
+/// **证书/私钥在启动期一次性加载,变更需重启**;后续如需运行期热更新证书,
+/// 可扩展 SNI 回调(`TlsAcceptCallbacks`,仅 openssl/boringssl 后端支持)。
+///
+/// TLS 版本与密码套件锁定为 [Mozilla Intermediate](https://wiki.mozilla.org/Security/Server_Side_TLS#Intermediate_compatibility_.28recommended.29)
+/// 兼容配置(TLS 1.2 + 1.3),由 `TlsSettings::intermediate` 提供,不开放自定义。
+///
+/// 未配置 `tls` 段时回落到 [`Default`](默认不启用),仅明文 HTTP,保持向后兼容;
+/// 需显式 `enabled: true` 开启。
+///
+/// **与上游 TLS 的关系**:本字段控制「下游终结」(客户端→网关);
+/// 「上游加密」(网关→后端)由路由 `uri` 的 scheme(`lb://` vs `lbs://`)决定,
+/// 二者独立。启用 openssl feature 后,上游 TLS 能力随之自动可用。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsConfig {
+    /// 是否启用下游 TLS 终止(HTTPS 监听),默认 false。
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// TLS 监听端口,默认 8443。启用时必须与 `http.port` 和 `observability.port` 不同。
+    /// 监听地址固定 "0.0.0.0"。
+    #[serde(default = "default_tls_port")]
+    pub port: u16,
+
+    /// PEM 格式证书文件路径。启用 TLS 时必填,启动校验会检查文件存在性。
+    #[serde(default)]
+    pub cert: String,
+
+    /// PEM 格式私钥文件路径。启用 TLS 时必填,启动校验会检查文件存在性。
+    #[serde(default)]
+    pub key: String,
+}
+
+fn default_tls_port() -> u16 {
+    8443
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        TlsConfig {
+            enabled: false,
+            port: default_tls_port(),
+            cert: String::new(),
+            key: String::new(),
+        }
+    }
+}
+
 /// 网关启动配置。
 ///
 /// 遵循「静态-动态」分层原则:此处只保留启动必需的、变更频率极低的字段;
@@ -345,8 +432,13 @@ impl Default for ObservabilityConfig {
 /// (参见 [`crate::dynamic::DynamicConfig`]),支持运行期热更新。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GatewayConfig {
-    /// 网关监听的本地端口，例如 8000
-    pub port: u16,
+    /// 明文 HTTP 监听配置。未配置时回落到 [`HttpConfig::default`](默认启用、端口 8000)。
+    #[serde(default)]
+    pub http: HttpConfig,
+
+    /// 下游 TLS 终止(HTTPS 监听)配置。未配置时回落到 [`TlsConfig::default`](默认不启用)。
+    #[serde(default)]
+    pub tls: TlsConfig,
 
     /// 服务发现多源配置列表(为空则不启用服务发现,直连模式)
     #[serde(default)]
@@ -400,9 +492,12 @@ impl GatewayConfig {
     /// 校验静态启动配置语义。在 [`load_from_opt`](Self::load_from_opt) 反序列化后调用,
     /// 实现"启动即暴露问题",避免运行时才因非法配置失败。
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.port == 0 {
-            anyhow::bail!("网关监听端口 port 不能为 0");
+        // 1. 至少启用一个业务监听端口(明文 HTTP 或 TLS),否则网关无入口
+        if !self.http.enabled && !self.tls.enabled {
+            anyhow::bail!("至少需要启用一个业务监听端口:http.enabled 或 tls.enabled");
         }
+
+        // 2. 动态配置源校验
         match &self.dynamic_config {
             DynamicConfigSpec::File { path } => {
                 if path.trim().is_empty() {
@@ -422,18 +517,60 @@ impl GatewayConfig {
                 }
             }
         }
-        // 可观测性管理端口校验:启用时端口非零且不与业务端口冲突
+
+        // 3. 明文 HTTP 监听校验:启用时端口非零
+        if self.http.enabled && self.http.port == 0 {
+            anyhow::bail!("http.port 不能为 0");
+        }
+
+        // 4. 下游 TLS 终止校验:启用时端口非零、证书/私钥路径非空且文件存在
+        if self.tls.enabled {
+            if self.tls.port == 0 {
+                anyhow::bail!("tls.port 不能为 0");
+            }
+            if self.tls.cert.trim().is_empty() {
+                anyhow::bail!("tls.cert 路径不能为空");
+            }
+            if self.tls.key.trim().is_empty() {
+                anyhow::bail!("tls.key 路径不能为空");
+            }
+            // 提前检查文件存在性,避免 Pingora 在 listener build 阶段才 panic
+            std::fs::metadata(&self.tls.cert)
+                .with_context(|| format!("tls.cert 文件不存在: {}", self.tls.cert))?;
+            std::fs::metadata(&self.tls.key)
+                .with_context(|| format!("tls.key 文件不存在: {}", self.tls.key))?;
+        }
+
+        // 5. 可观测性管理端口校验:启用时端口非零且不与业务端口冲突
         if self.observability.enabled {
             if self.observability.port == 0 {
                 anyhow::bail!("observability.port 不能为 0");
             }
-            if self.observability.port == self.port {
+            if self.http.enabled && self.observability.port == self.http.port {
                 anyhow::bail!(
-                    "observability.port ({}) 不能与业务端口相同",
+                    "observability.port ({}) 不能与 http.port 相同",
+                    self.observability.port
+                );
+            }
+            if self.tls.enabled && self.observability.port == self.tls.port {
+                anyhow::bail!(
+                    "observability.port ({}) 不能与 tls.port 相同",
                     self.observability.port
                 );
             }
         }
+
+        // 6. 明文 HTTP 与 TLS 端口不能相同(双栈模式下必须互异)
+        if self.http.enabled
+            && self.tls.enabled
+            && self.http.port == self.tls.port
+        {
+            anyhow::bail!(
+                "http.port ({}) 不能与 tls.port 相同",
+                self.http.port
+            );
+        }
+
         Ok(())
     }
 }
@@ -444,7 +581,11 @@ mod tests {
 
     fn cfg_with_port(port: u16) -> GatewayConfig {
         GatewayConfig {
-            port,
+            http: HttpConfig {
+                enabled: true,
+                port,
+            },
+            tls: TlsConfig::default(),
             discovery: vec![],
             dynamic_route: false,
             dynamic_config: DynamicConfigSpec::File {
@@ -457,13 +598,25 @@ mod tests {
         }
     }
 
+    /// 构造一个 TLS 已启用、cert/key 指向真实存在文件的配置(内容不校验,仅查存在性)。
+    /// 复用本 crate 的 Cargo.toml 作为「存在的文件」占位,避免引入临时文件依赖。
+    fn cfg_with_tls_enabled() -> GatewayConfig {
+        let existing = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let mut cfg = cfg_with_port(8000);
+        cfg.tls.enabled = true;
+        cfg.tls.port = 8443;
+        cfg.tls.cert = existing.to_string();
+        cfg.tls.key = existing.to_string();
+        cfg
+    }
+
     #[test]
     fn test_validate_rejects_zero_port() {
         let cfg = cfg_with_port(0);
-        let err = cfg.validate().expect_err("port=0 应校验失败");
+        let err = cfg.validate().expect_err("http.port=0 应校验失败");
         assert!(
-            format!("{:?}", err).contains("port"),
-            "错误信息应提示 port,实际:{}",
+            format!("{:?}", err).contains("http.port"),
+            "错误信息应提示 http.port,实际:{}",
             err
         );
     }
@@ -472,6 +625,64 @@ mod tests {
     fn test_validate_accepts_nonzero_port() {
         let cfg = cfg_with_port(8000);
         assert!(cfg.validate().is_ok(), "非零端口应通过校验");
+    }
+
+    #[test]
+    fn test_validate_rejects_no_listener() {
+        // 明文 HTTP 与 TLS 均未启用,应校验失败
+        let mut cfg = cfg_with_port(8000);
+        cfg.http.enabled = false;
+        let err = cfg.validate().expect_err("无任何监听端口应校验失败");
+        assert!(
+            format!("{:?}", err).contains("至少需要启用一个"),
+            "错误信息应提示至少启用一个监听端口,实际:{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_accepts_https_only() {
+        // 纯 HTTPS 模式:关闭明文 HTTP,仅 TLS,应通过校验
+        let mut cfg = cfg_with_tls_enabled();
+        cfg.http.enabled = false;
+        assert!(cfg.validate().is_ok(), "纯 HTTPS 模式应通过校验");
+    }
+
+    #[test]
+    fn test_validate_rejects_tls_enabled_missing_cert() {
+        let mut cfg = cfg_with_tls_enabled();
+        cfg.tls.cert = String::new();
+        let err = cfg.validate().expect_err("TLS 启用但 cert 为空应校验失败");
+        assert!(
+            format!("{:?}", err).contains("tls.cert"),
+            "错误信息应提示 tls.cert,实际:{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_tls_enabled_nonexistent_cert() {
+        let mut cfg = cfg_with_tls_enabled();
+        cfg.tls.cert = "/path/does/not/exist.crt".to_string();
+        let err = cfg.validate().expect_err("TLS cert 文件不存在应校验失败");
+        assert!(
+            format!("{:?}", err).contains("不存在"),
+            "错误信息应提示文件不存在,实际:{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_http_tls_port_conflict() {
+        // 双栈模式下 http.port 与 tls.port 相同应校验失败
+        let mut cfg = cfg_with_tls_enabled();
+        cfg.tls.port = cfg.http.port;
+        let err = cfg.validate().expect_err("http/tls 端口冲突应校验失败");
+        assert!(
+            format!("{:?}", err).contains("不能与 tls.port 相同"),
+            "错误信息应提示端口冲突,实际:{}",
+            err
+        );
     }
 
     #[test]

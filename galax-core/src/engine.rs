@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 
-use galax_config::DynamicConfig;
+use galax_config::{DynamicConfig, Scheme};
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{GatewayPlugin, create_plugin};
 use galax_router::{PluginDefinition, Predicate, RouteDefinition, RouteRegistry};
@@ -106,18 +106,26 @@ pub fn build_plugin_cache(
 /// 合并规则:
 /// - 显式路由完整保留(优先);
 /// - 对 discovered 中的每个服务名 `svc`,仅在 base 中**不存在同 URI** 的显式路由时
-///   才追加一条 `lb://svc` 的兜底路由,避免配置文件里的精细路由被自动路由回退掉。
+///   才追加一条兜底路由,避免配置文件里的精细路由被自动路由回退掉。
+/// - 兜底路由到后端的协议由 [`ServiceConfig::scheme`](galax_config::ServiceConfig)
+///   决定:默认 [`Scheme::Http`] 生成 `lb://svc`;配 [`Scheme::Https`] 时生成 `lbs://svc`,
+///   使自动发现的服务也能走 HTTPS 上游。未在 `services` 段声明的服务回落到 HTTP。
 ///
-/// 复杂度:O(B + D),其中 B = base.len(),D = discovered.len()。
+/// 复杂度:O(B + D),其中 B = base.routes.len(),D = discovered.len()。
 /// 通过把 base 的 URI 预收集到 HashSet 做 O(1) 查重,避免朴素 N² 实现。
-fn merge_routes(base: &[RouteDefinition], discovered: &HashSet<String>) -> Vec<RouteDefinition> {
-    let mut merged = base.to_vec();
+fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<RouteDefinition> {
+    let mut merged = base.routes.to_vec();
 
     // 把 base 路由的 URI 收集到 HashSet,O(B) 构建,O(1) 查询
-    let existing_uris: HashSet<&str> = base.iter().map(|r| r.uri.as_str()).collect();
+    let existing_uris: HashSet<&str> = base.routes.iter().map(|r| r.uri.as_str()).collect();
 
     for svc in discovered.iter() {
-        let target_uri = format!("lb://{}", svc);
+        // 查服务级 scheme:默认 Http(生成 lb://),配 Https 时生成 lbs://
+        let scheme = base.services.get(svc).map(|s| s.scheme).unwrap_or_default();
+        let target_uri = match scheme {
+            Scheme::Http => format!("lb://{}", svc),
+            Scheme::Https => format!("lbs://{}", svc),
+        };
         if existing_uris.contains(target_uri.as_str()) {
             // 已存在同目标的显式路由,跳过兜底
             continue;
@@ -304,7 +312,7 @@ fn try_build_state(
     base: &DynamicConfig,
     discovered: &HashSet<String>,
 ) -> Result<(GatewayState, usize)> {
-    let merged_routes = merge_routes(&base.routes, discovered);
+    let merged_routes = merge_routes(base, discovered);
     let merged_count = merged_routes.len();
     let registry = RouteRegistry::new(merged_routes)?;
     let cache = build_plugin_cache(&registry, &base.global_plugins);
@@ -356,9 +364,18 @@ mod tests {
         }
     }
 
+    /// 由路由列表构造最小 DynamicConfig(空全局插件、空 services),供 merge_routes 测试。
+    fn cfg_with_routes(routes: Vec<RouteDefinition>) -> DynamicConfig {
+        DynamicConfig {
+            routes,
+            global_plugins: vec![],
+            services: BTreeMap::new(),
+        }
+    }
+
     #[test]
     fn test_merge_routes_empty_discovered_keeps_base() {
-        let base = vec![route("a", "lb://svc-a"), route("b", "http://x")];
+        let base = cfg_with_routes(vec![route("a", "lb://svc-a"), route("b", "http://x")]);
         let merged = merge_routes(&base, &HashSet::new());
         assert_eq!(merged.len(), 2, "discovered 为空时,merge 长度等于 base");
         assert_eq!(merged[0].id, "a");
@@ -368,7 +385,7 @@ mod tests {
     #[test]
     fn test_merge_routes_explicit_uri_blocks_dynamic_fallback() {
         // 显式路由 lb://svc-a 应抑制 discovered 里 svc-a 的兜底
-        let base = vec![route("explicit-a", "lb://svc-a")];
+        let base = cfg_with_routes(vec![route("explicit-a", "lb://svc-a")]);
         let mut discovered = HashSet::new();
         discovered.insert("svc-a".to_string());
         discovered.insert("svc-b".to_string());
@@ -384,7 +401,7 @@ mod tests {
 
     #[test]
     fn test_merge_routes_dynamic_fallback_generates_correct_shape() {
-        let base: Vec<RouteDefinition> = vec![];
+        let base = cfg_with_routes(vec![]);
         let mut discovered = HashSet::new();
         discovered.insert("user-svc".to_string());
 
@@ -394,6 +411,57 @@ mod tests {
         assert_eq!(r.id, "dynamic-user-svc-route");
         assert_eq!(r.uri, "lb://user-svc");
         assert_eq!(r.strip_prefix, Some(1));
+    }
+
+    #[test]
+    fn test_merge_routes_https_scheme_generates_lbs_uri() {
+        // services 段声明 secure-svc 走 HTTPS,兜底路由应生成 lbs://
+        let mut base = cfg_with_routes(vec![]);
+        base.services.insert(
+            "secure-svc".to_string(),
+            galax_config::ServiceConfig {
+                lb_policy: "round_robin".to_string(),
+                scheme: Scheme::Https,
+            },
+        );
+        let mut discovered = HashSet::new();
+        discovered.insert("secure-svc".to_string());
+        discovered.insert("plain-svc".to_string());
+
+        let merged = merge_routes(&base, &discovered);
+        assert_eq!(merged.len(), 2);
+
+        let secure = merged
+            .iter()
+            .find(|r| r.id == "dynamic-secure-svc-route")
+            .expect("secure-svc 兜底路由应存在");
+        assert_eq!(secure.uri, "lbs://secure-svc", "声明 https 的服务应生成 lbs://");
+
+        let plain = merged
+            .iter()
+            .find(|r| r.id == "dynamic-plain-svc-route")
+            .expect("plain-svc 兜底路由应存在");
+        assert_eq!(plain.uri, "lb://plain-svc", "未声明的服务默认 http,生成 lb://");
+    }
+
+    #[test]
+    fn test_merge_routes_https_scheme_suppressed_by_explicit_lbs_uri() {
+        // 显式路由 lbs://secure-svc 应抑制 discovered 里 secure-svc 的兜底
+        // (即使 scheme=https 生成同 URI,也会被 existing_uris 查重跳过)
+        let mut base = cfg_with_routes(vec![route("explicit-secure", "lbs://secure-svc")]);
+        base.services.insert(
+            "secure-svc".to_string(),
+            galax_config::ServiceConfig {
+                lb_policy: "round_robin".to_string(),
+                scheme: Scheme::Https,
+            },
+        );
+        let mut discovered = HashSet::new();
+        discovered.insert("secure-svc".to_string());
+
+        let merged = merge_routes(&base, &discovered);
+        assert_eq!(merged.len(), 1, "显式同 URI 应抑制对应兜底");
+        assert!(merged.iter().all(|r| r.id == "explicit-secure"));
     }
 
     // ====================== Gateway rebuild 失败计数 单测 ======================

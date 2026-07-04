@@ -14,3 +14,10 @@ Cargo.lock.back
 .idea/
 .vscode/
 .DS_Store
+
+# TLS 证书与私钥:仅保留 certs/ 下已提交的开发证书(server.crt/server.key)与 README,
+# 其余证书文件一律忽略,防止误提交生产环境真实证书。
+certs/*
+!certs/server.crt
+!certs/server.key
+!certs/README.md

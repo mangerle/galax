@@ -5,6 +5,24 @@ use serde::{Deserialize, Serialize};
 
 use galax_router::{PluginDefinition, RouteDefinition};
 
+/// 上游协议方案。用于服务级配置 [`ServiceConfig::scheme`],
+/// 决定「服务发现衍生的兜底路由」到该服务后端时走 HTTP 还是 HTTPS。
+///
+/// **作用范围**:仅作用于 `merge_routes` 生成的动态兜底路由。
+/// 显式路由的协议由路由 `uri` 的 scheme(`lb://` vs `lbs://`)决定,不受此字段影响。
+///
+/// **与下游 TLS 的区别**:本字段控制「上游加密」(网关→后端);
+/// 下游 TLS 终止(客户端→网关)由静态配置 `tls` 段控制,二者相互独立。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scheme {
+    /// 明文 HTTP 上游(生成 `lb://` 兜底路由)
+    #[default]
+    Http,
+    /// HTTPS 上游(生成 `lbs://` 兜底路由)
+    Https,
+}
+
 /// 服务级配置模型。
 ///
 /// 对应动态配置 YAML `services` 字段中以服务名为键的单个对象,
@@ -27,6 +45,14 @@ pub struct ServiceConfig {
     /// 变更后由 `LoadBalancerRegistry::apply_policies` 驱逐旧实例,实现即时生效。
     #[serde(default = "default_lb_policy")]
     pub lb_policy: String,
+
+    /// 到该服务后端的协议方案,仅作用于动态兜底路由(`merge_routes` 生成)。
+    /// 默认 [`Scheme::Http`](生成 `lb://`);配 [`Scheme::Https`] 时生成 `lbs://`,
+    /// 使自动发现的服务也能走 HTTPS 上游。
+    ///
+    /// 变更随 `services` 段热更新,与 `lb_policy` 同路径生效。
+    #[serde(default)]
+    pub scheme: Scheme,
 }
 
 fn default_lb_policy() -> String {

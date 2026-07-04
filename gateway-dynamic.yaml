@@ -54,9 +54,12 @@ global_plugins:
     # order 越小越先跑,-100 保证跑在路由插件(默认 0)前面
     order: -100
 
-# 3. 服务级 LB 策略配置
-# 键为服务名,值为该服务的负载均衡策略
-# 修改后由 LoadBalancerRegistry::apply_policies 即时热切换(强制驱逐旧 LB)
+# 3. 服务级配置
+# 键为服务名,值为该服务的负载均衡策略与上游协议。
+# - lb_policy: 修改后由 LoadBalancerRegistry::apply_policies 即时热切换(强制驱逐旧 LB)
+# - scheme:   仅作用于「服务发现衍生的兜底路由」,决定到该服务后端走 http(默认)还是 https;
+#             显式路由的协议由路由 uri 的 scheme(lb:// vs lbs://)决定,不受此字段影响。
 services:
   user-service:
     lb_policy: "round_robin"
+    # scheme: "https"   # 该服务的动态兜底路由据此生成 lbs://(HTTPS 上游);默认 http

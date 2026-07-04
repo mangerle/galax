@@ -20,7 +20,12 @@ repository = "https://github.com/mangerle/galax"
 homepage = "https://github.com/mangerle/galax"
 
 [workspace.dependencies]
-pingora = { version = "0.8", features = ["proxy"] }
+# features.proxy 提供反向代理核心;features.openssl 启用 TLS 能力:
+#   - 下游 TLS 终止(HTTPS 监听,见 main.rs 的 add_tls)
+#   - 上游 TLS(到 https://、lbs://、wss:// 后端的加密连接)
+# 选用 openssl 而非 rustls:项目已通过 reqwest→native-tls 依赖系统 OpenSSL,
+# 复用同一套 crypto 栈,不引入额外构建/运行依赖。
+pingora = { version = "0.8", features = ["proxy", "openssl"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
