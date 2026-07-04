@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -53,6 +53,10 @@ pub struct Gateway {
     /// 路由级 `Route::timeout` 优先于此值;二者均缺省时由 `lib::resolve_idle_timeout`
     /// 按协议回落到内置默认(HTTP 30s,WS 300s)。
     pub(crate) global_timeout: Option<Duration>,
+
+    /// 网关就绪标志:首次成功应用动态配置或服务发现变更后置 true,供 `/ready` 健康检查放行。
+    /// 私有,外部通过 [`is_ready`](Self::is_ready) 读取。
+    ready: Arc<AtomicBool>,
 }
 
 /// 针对给定的路由表和全局插件列表,构建对应的插件缓存,并在此阶段执行基于 order 优先级的预合并排序。
@@ -145,7 +149,9 @@ impl Gateway {
         initial_config: DynamicConfig,
         global_timeout: Option<Duration>,
     ) -> Result<Self> {
-        let (state, _) = try_build_state(&initial_config, &HashSet::new())?;
+        let (state, route_count) = try_build_state(&initial_config, &HashSet::new())?;
+        // 同步初始路由总数(空配置启动时为 0,首次 apply_dynamic 后更新)
+        crate::metrics::ROUTES_COUNT.set(route_count as i64);
         Ok(Self {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             lb_registry,
@@ -153,6 +159,7 @@ impl Gateway {
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
             global_timeout,
+            ready: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -187,6 +194,9 @@ impl Gateway {
             Ok(x) => x,
             Err(e) => {
                 let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
+                // 用 inc() 而非 set(prev+1):两个后台 Service 可能并发失败,
+                // set 会在交错下回退;Counter 的 inc() 原子递增,保证单调。
+                crate::metrics::CONFIG_REBUILD_FAILURES.inc();
                 log::error!(
                     "应用动态配置失败:重建 RouteRegistry 失败,保留旧配置与旧状态(累计失败 {} -> {}): {:?}",
                     prev,
@@ -200,6 +210,10 @@ impl Gateway {
         // 2. 重建成功,原子提交:base 与 state 同步替换
         self.base_config.store(Arc::new(config));
         self.state.store(Arc::new(new_state));
+        // 首次成功应用配置后标记就绪,供 /ready 健康检查放行(幂等)
+        self.mark_ready();
+        // 同步当前生效路由总数到指标
+        crate::metrics::ROUTES_COUNT.set(merged_count as i64);
         log::info!(
             "网关状态已原子热更新:合并后路由总数 {} (base 显式 {} 条,discovered 服务 {} 个,部分可能被显式 URI 抑制)",
             merged_count,
@@ -231,6 +245,9 @@ impl Gateway {
             Ok(x) => x,
             Err(e) => {
                 let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
+                // 用 inc() 而非 set(prev+1):两个后台 Service 可能并发失败,
+                // set 会在交错下回退;Counter 的 inc() 原子递增,保证单调。
+                crate::metrics::CONFIG_REBUILD_FAILURES.inc();
                 log::error!(
                     "应用服务发现变更失败:重建 RouteRegistry 失败,保留旧状态(累计失败 {} -> {}): {:?}",
                     prev,
@@ -244,6 +261,10 @@ impl Gateway {
         // 重建成功,原子提交:discovered 与 state 同步替换
         self.discovered_services.store(Arc::new(services));
         self.state.store(Arc::new(new_state));
+        // 首次成功应用服务发现变更后标记就绪(与 apply_dynamic 共享 ready 标志,幂等)
+        self.mark_ready();
+        // 同步当前生效路由总数到指标
+        crate::metrics::ROUTES_COUNT.set(merged_count as i64);
         log::info!(
             "网关状态已原子热更新(服务发现驱动):合并后路由总数 {} (base 显式 {} 条,discovered 服务 {} 个)",
             merged_count,
@@ -255,6 +276,22 @@ impl Gateway {
     /// 读取 [`try_build_state`] 失败累计次数。仅作可观测性。
     pub fn rebuild_fail_count(&self) -> u64 {
         self.rebuild_fail_count.load(Ordering::Relaxed)
+    }
+
+    /// 标记网关已就绪。首次成功应用动态配置或服务发现变更后调用,
+    /// 使 `/ready` 健康检查放行。幂等:重复调用无副作用。
+    pub fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Relaxed);
+    }
+
+    /// 网关是否就绪(已至少成功应用一次配置)。供 `/ready` 健康检查读取。
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    /// 当前生效路由总数。供 `/health` 综合快照暴露。
+    pub fn route_count(&self) -> usize {
+        self.state.load().route_registry.get_routes().len()
     }
 }
 
@@ -295,6 +332,7 @@ impl Clone for Gateway {
             discovered_services: self.discovered_services.clone(),
             rebuild_fail_count: self.rebuild_fail_count.clone(),
             global_timeout: self.global_timeout,
+            ready: self.ready.clone(),
         }
     }
 }

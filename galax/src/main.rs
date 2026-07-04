@@ -7,15 +7,18 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+mod observability;
 mod logging;
 
 use anyhow::Result;
 use log::info;
 use std::sync::Arc;
 
+use pingora::apps::http_app::HttpServer;
 use pingora::proxy::http_proxy_service;
 use pingora::server::Server;
 use pingora::server::configuration::Opt;
+use pingora::services::listening::Service;
 
 use galax_config::{DynamicConfig, GatewayConfig};
 use galax_core::{ConfigSourceService, DynamicRouteDiscoveryService, Gateway};
@@ -80,6 +83,25 @@ fn main() -> Result<()> {
     server.add_service(route_discovery_service);
 
     server.add_service(gateway_service);
+
+    // 7. 可观测性管理端口(健康检查 + Prometheus 指标),独立于业务端口。
+    //    仅在 observability.enabled 时启动;复用 prometheus 全局 registry,
+    //    /metrics 与 Pingora 自身指标统一暴露。
+    if config.observability.enabled {
+        let observability_app = HttpServer::new_app(observability::ObservabilityApp::new(
+            gateway.clone(),
+            &config.observability,
+        ));
+        let mut observability_service =
+            Service::new("Galax 管理端口".to_string(), observability_app);
+        let observability_addr = format!("0.0.0.0:{}", config.observability.port);
+        observability_service.add_tcp(&observability_addr);
+        server.add_service(observability_service);
+        info!(
+            "可观测性管理端口已启用: {} (/live /ready /health /metrics)",
+            observability_addr
+        );
+    }
 
     info!("Galax 网关服务就绪,开始在 {} 监听流量", listen_addr);
     server.run_forever();

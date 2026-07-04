@@ -24,3 +24,6 @@ serde_json = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
+prometheus = { workspace = true }
+lazy_static = { workspace = true }
+itoa = { workspace = true }

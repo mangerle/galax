@@ -55,6 +55,14 @@ log:
   # ANSI 颜色:auto(默认,终端才着色) | always | never
   ansi: auto
 
+# 可观测性配置(管理端口:健康检查 + Prometheus 指标暴露)。
+# 独立于业务端口,实现管理面与数据面隔离;静态配置,不支持热更新,修改后需重启。
+# 未配置此段或 enabled: false 时,不启动管理端口(向后兼容)。
+# 详细说明见 docs/observability_design.md。
+observability:
+  enabled: true              # 是否启用管理端口
+  port: 9000                 # 管理端口,必须与业务 port 不同(监听地址固定 0.0.0.0)
+
 # 服务发现配置:从注册中心拉取「某个服务名下的物理实例列表」。
 # 与 dynamic_config 是两个独立概念,允许分别对接不同后端。
 discovery:

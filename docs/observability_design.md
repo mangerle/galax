@@ -1,0 +1,253 @@
+# Galax 可观测性设计文档
+
+本文档说明 Galax 网关的运维可观测性体系:健康检查端点、Prometheus 指标暴露,以及核心引擎的埋点采集机制。配置对应 `gateway.yaml` 的 `observability` 段,类型定义见 `galax-config::startup::ObservabilityConfig`。
+
+---
+
+## 1. 架构概述
+
+Galax 复用 Pingora 内置的 `prometheus` 依赖与 `ServeHttp` 应用框架,以**独立管理端口**承载健康检查与指标暴露,实现管理面与数据面隔离:
+
+| 组件 | 作用 |
+| :--- | :--- |
+| `prometheus` crate | 指标定义与注册,所有指标进入**全局静态 registry** |
+| `ObservabilityApp`(`galax::observability`) | 实现 Pingora `ServeHttp`,按路径分发 `/live` `/ready` `/health` `/metrics` |
+| `prometheus::gather()` | `/metrics` 端点调用,统一收集 Pingora 自身指标 + 网关自定义指标 |
+| `GatewayCtx` 埋点字段 | 跨 `ProxyHttp` 阶段传递请求起始时间、状态码、短路标记等 |
+
+**关键特性**:
+
+- **管理面与数据面隔离**:管理端口独立于业务 `port`,不在代理热路径增加路径判断,可通过网络策略限定仅 K8s 节点与监控系统可达。
+- **零侵入暴露层**:`/metrics` 复用 `prometheus::gather()`,与 Pingora 自身指标共用 registry,无需自写编码逻辑。
+- **核心引擎内建埋点**:指标采集写在 `ProxyHttp` 切面里,始终生效,不依赖用户挂载插件。
+
+---
+
+## 2. 管理端口与端点
+
+管理端口由 `observability.port` 配置(默认 9000),必须与业务 `port` 不同。所有端点由 `ObservabilityApp` 统一分发:
+
+| 端点 | 方法 | 语义 | 响应 |
+| :--- | :--- | :--- | :--- |
+| `/live` | GET | 进程存活,能响应即 200 | `200 ok` / `text/plain` |
+| `/ready` | GET | 网关就绪(已成功应用配置) | `200 ready` / `503 not ready` |
+| `/health` | GET | 综合健康快照 | `200` JSON |
+| `/metrics` | GET | Prometheus 指标 | `200` Prometheus 文本格式 |
+
+### 2.1 `/health` JSON 结构
+
+```json
+{
+  "live": true,
+  "ready": true,
+  "version": "0.1.0",
+  "route_count": 12,
+  "rebuild_failures": 0
+}
+```
+
+### 2.2 就绪判定
+
+- `/live`:进程能响应即 200,不检查任何状态(K8s livenessProbe,失败才重启)。
+- `/ready`:`Gateway` 内部 `ready: AtomicBool`,首次成功应用动态配置(`apply_dynamic`)或服务发现变更(`replace_discovered_services`)后置 true。`ready=false` 返回 503(K8s readinessProbe / startupProbe,失败则从负载均衡摘除)。
+- **不做上游探活**:上游可达性是服务发现/LB 的职责(已有健康检查),网关 ready 只代表"自身已加载配置、可接受流量"。
+
+---
+
+## 3. 指标清单
+
+所有指标以 `galax_` 为前缀,与 Pingora 自身指标(若存在)一同经 `/metrics` 暴露。
+
+### 3.1 请求核心指标
+
+| 指标 | 类型 | 标签 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `galax_requests_total` | Counter | `route`, `method`, `status` | 请求总数(含短路与代理错误) |
+| `galax_request_duration_seconds` | Histogram | `route`, `method` | 端到端耗时分布(秒)。**WebSocket 不记** |
+
+Histogram 桶(定制,适配网关延迟分布):
+
+```
+[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+```
+
+### 3.2 错误与拦截指标
+
+| 指标 | 类型 | 标签 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `galax_upstream_errors_total` | Counter | `route`, `error_type` | 上游代理错误。`error_type`: `connect_upstream_failed`(502) / `no_available_instance`(503) / `internal_error`(500) |
+| `galax_route_match_failures_total` | Counter | 无 | 路由未命中(404) |
+| `galax_plugin_short_circuits_total` | Counter | `route`, `plugin`, `status` | 插件短路拦截数 |
+
+### 3.3 连接与运行时指标
+
+| 指标 | 类型 | 标签 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `galax_active_requests` | Gauge | 无 | 当前并发处理的请求数(in-flight)。`request_filter` +1,`logging` -1(有 `request_start` 守卫,防 gauge 变负) |
+| `galax_ws_active_connections` | Gauge | 无 | 已升级的 WS 连接数。`response_filter` 收到 101 后 +1,`logging` -1(有 `ws_active_counted` 守卫) |
+| `galax_config_rebuild_failures` | Counter | 无 | 配置热更新重建失败累计次数(失败分支 `inc()`,与 `rebuild_fail_count` 并行原子递增) |
+| `galax_routes_count` | Gauge | 无 | 当前生效路由总数,配置热更新成功后同步 |
+
+### 3.4 进程级指标(由 ProcessCollector 自动采集)
+
+启用 `prometheus` crate 的 `process` feature 后,其 `DEFAULT_REGISTRY` 在 Linux 下会**自动注册** `ProcessCollector`(见 prometheus 0.13 `src/registry.rs` 的 `DEFAULT_REGISTRY` 定义),经 `/metrics` 暴露,无需也不可手动重复注册(否则 `AlreadyReg`):
+
+| 指标 | 说明 |
+| :--- | :--- |
+| `process_resident_memory_bytes` | RSS 常驻内存(字节) |
+| `process_cpu_seconds_total` | 累计 CPU 时间(秒),PromQL `rate()` 算使用率 |
+| `process_open_fds` | 打开文件描述符数 |
+| `process_max_fds` | FD 上限 |
+| `process_virtual_memory_bytes` | 虚拟内存(字节) |
+| `process_start_time_seconds` | 进程启动时间(算 uptime) |
+| `process_threads` | OS 线程数 |
+
+> 仅 Linux 平台可用(依赖 `/proc`);其他平台跳过,不影响网关运行。
+> **"使用率"不由应用计算**:应用暴露绝对值,CPU 使用率用 `rate(process_cpu_seconds_total[1m])`,内存占比用 `process_resident_memory_bytes / node_memory_MemTotal_bytes`(后者由 node_exporter 提供)。
+
+### 3.5 标签基数原则
+
+- **受控标签**:`route`(配置定义,数量有限)、`method`(固定 ~7)、`status`(固定 ~50)、`error_type`(3)、`plugin`(内置 ~13 个)。
+- **严禁做标签**:`path`、`client_ip`、`request_id`、`upstream_instance_ip`(高基数,会撑爆 Prometheus)。
+- 404 / 未命中路由的 `route` 标签用 `"unmatched"` 占位。
+
+---
+
+## 4. 埋点位置与生命周期
+
+埋点在 `galax-core::lib` 的 `ProxyHttp` 四个切面完成,`GatewayCtx` 携带跨阶段埋点状态:
+
+```mermaid
+graph TD
+    RF[request_filter] -->|记录 start + active_requests+1| M1[埋点]
+    RF -->|404 短路| M2[ROUTE_MATCH_FAILURES + REQUESTS status=404]
+    RF -->|插件短路 itoa| M3[PLUGIN_SHORT_CIRCUITS + REQUESTS]
+    RF -->|标记 is_websocket| Ctx[GatewayCtx]
+    UP[upstream_peer] --> Ctx
+    RF --> UP
+    UP -->|失败| FTP[fail_to_proxy]
+    FTP -->|UPSTREAM_ERRORS + upstream_status| M4[埋点]
+    Resp[response_filter] -->|upstream_status + WS 101 则 ws_active+1| Ctx
+    Log[logging 统一收口] -->|active_requests-1 守卫| M5[埋点]
+    Log -->|ws_active-1 守卫| M5
+    Log -->|非短路: REQUESTS itoa| M5
+    Log -->|非 WS: REQUEST_DURATION| M5
+    Engine[engine 失败分支] -->|CONFIG_REBUILD_FAILURES+1| M6[埋点]
+```
+
+### 4.1 `GatewayCtx` 扩展字段
+
+| 字段 | 写入位置 | 用途 |
+| :--- | :--- | :--- |
+| `request_start: Option<Instant>` | `request_filter` 开头 | `logging` 计算端到端耗时 |
+| `upstream_status: Option<u16>` | `response_filter` / `fail_to_proxy` | `logging` 提交 `REQUESTS` 的 status 标签 |
+| `short_circuited: bool` | `request_filter` 短路分支 | `logging` 去重:短路请求已计过 `REQUESTS` |
+| `is_websocket: bool` | `request_filter` 路由匹配后 | `logging` 决定是否记 `REQUEST_DURATION` |
+| `ws_active_counted: bool` | `response_filter` 收到 101 后 | `logging` 据此 dec `WS_ACTIVE_CONNECTIONS`,保证 inc/dec 精确配对 |
+
+### 4.2 去重语义
+
+`logging` 是 Pingora 保证的统一收口点(正常完成、短路、`fail_to_proxy` 均会调用):
+
+- **短路请求**(404 / 插件短路 / 插件异常 500):在 `request_filter` 已计 `REQUESTS` 并置 `short_circuited=true`,`logging` 跳过 `REQUESTS` 计数,避免重复。
+- **非短路请求**(正常代理 / `fail_to_proxy`):`logging` 统一计 `REQUESTS`,status 来自 `upstream_status`(无上游响应时记 `0`)。
+- **Gauge 守卫**:`ACTIVE_REQUESTS.dec()` 与 `WS_ACTIVE_CONNECTIONS.dec()` 均有守卫(`request_start.is_some()` / `ws_active_counted`),即使 Pingora 内置下游过滤器失败导致 `request_filter` 未执行但 `logging` 被调,gauge 也不会变负。
+- **热路径零侵入**:`CONFIG_REBUILD_FAILURES` 在 `engine` 失败分支更新(非每请求);`status` 标签用 `itoa` 栈格式化(零堆分配)。
+
+---
+
+## 5. 配置项
+
+`observability` 段所有字段均带默认值,省略整个段时 `enabled = false`(不启用管理端口,向后兼容)。
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | bool | `false` | 是否启用管理端口 |
+| `port` | u16 | `9000` | 管理端口,必须与业务 `port` 不同(监听地址固定 `0.0.0.0`) |
+| `metrics_path` | String | `/metrics` | Prometheus 指标路径 |
+| `live_path` | String | `/live` | liveness 路径 |
+| `ready_path` | String | `/ready` | readiness 路径 |
+| `health_path` | String | `/health` | 健康快照路径 |
+
+该配置为启动期一次性读取的静态配置,不支持运行时热更新,修改后需重启生效。`validate()` 会校验 `port != 0` 且 `port != 业务 port`。
+
+---
+
+## 6. K8s 探针对接
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /live
+    port: 9000
+  initialDelaySeconds: 10
+  periodSeconds: 10
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: 9000
+  initialDelaySeconds: 5
+  periodSeconds: 5
+startupProbe:
+  httpGet:
+    path: /ready
+    port: 9000
+  failureThreshold: 30
+  periodSeconds: 10
+```
+
+Prometheus 抓取配置:
+
+```yaml
+scrape_configs:
+  - job_name: "galax"
+    static_configs:
+      - targets: ["<网关地址>:9000"]
+    metrics_path: /metrics
+```
+
+---
+
+## 7. 关键约束:prometheus 版本对齐
+
+**最重要的一点**:网关直接依赖的 `prometheus` 版本**必须与 `pingora-core` 依赖的版本完全一致**(当前 0.13.4)。
+
+`prometheus` crate 的全局静态 registry 是**按 crate 版本隔离**的:若网关引 `0.14` 或 `0.12`,会出现两个独立的全局 registry,自定义指标注册在网关的 registry,而 `prometheus::gather()` 收集的是 `pingora-core` 依赖版本的 registry,导致 `/metrics` 中只出现 Pingora 自身指标,自定义指标丢失。
+
+因此 workspace `Cargo.toml` 中固定 `prometheus = "0.13"`,不可升不可降。
+
+---
+
+## 8. 设计决策
+
+### 8.1 为什么用独立管理端口而非同端口拦截
+
+- **安全**:管理端点(`/metrics` 暴露内部指标、`/health` 暴露就绪状态)不应被业务调用方访问。独立端口可通过 NetworkPolicy 限定仅 K8s 节点与监控系统可达;同端口意味着管理端点暴露在业务入口。
+- **零侵入热路径**:同端口需在 `request_filter` 开头做路径判断,每个业务请求都付出开销;独立端口完全不影响代理热路径。
+- **复用 Pingora 原生**:`/metrics` 直接调 `prometheus::gather()`,无需自写编码逻辑。
+- 业界惯例:Envoy(admin 15000)、Kong(admin 8001)、APISIX 均采用管理端口独立。
+
+### 8.2 为什么埋点是核心引擎内建而非插件
+
+- 指标是运维基础设施,不是可选业务逻辑;用户忘挂插件就没指标不符合运维诉求。
+- 插件 `logging` 钩子签名 `async fn logging(&self, session: &mut Session)` 拿不到路由/状态码等结构化信息。
+- 埋点需跨 `request_filter` → `logging` 传递状态,天然适合放在 `GatewayCtx`,而非插件。
+- 插件框架保持不动;后续若需"业务自定义指标",可单独扩展(本期不做)。
+
+### 8.3 为什么 WebSocket 不记 duration
+
+WebSocket 在 `logging` 阶段的 `elapsed` 是**连接时长**(可能数分钟至数小时),与 HTTP 请求耗时语义完全不同,混入 histogram 会严重扭曲延迟分布。WS 请求仅记 `galax_requests_total`(连接建立计数),不记 `galax_request_duration_seconds`。
+
+---
+
+## 9. 代码位置
+
+| 位置 | 职责 |
+| :--- | :--- |
+| `galax-core/src/metrics.rs` | 指标定义(`prometheus` 宏注册到全局 registry) |
+| `galax-core/src/context.rs` | `GatewayCtx` 埋点字段 |
+| `galax-core/src/lib.rs` | `ProxyHttp` 四切面埋点 |
+| `galax-core/src/engine.rs` | `Gateway` 的 `ready` 标志与 `is_ready`/`route_count`/`mark_ready` |
+| `galax-config/src/startup.rs` | `ObservabilityConfig` 配置定义 |
+| `galax/src/observability.rs` | `ObservabilityApp: ServeHttp`,端点分发与指标暴露 |
+| `galax/src/main.rs` | 管理端口 Service 装配 |

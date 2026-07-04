@@ -6,6 +6,7 @@ pub mod context;
 pub mod dynamic_route;
 pub mod engine;
 pub mod error;
+pub mod metrics;
 
 pub use config_source::ConfigSourceService;
 pub use context::GatewayCtx;
@@ -33,6 +34,11 @@ impl ProxyHttp for Gateway {
             path_params: HashMap::new(),
             target_instance: None,
             plugins: None,
+            request_start: None,
+            upstream_status: None,
+            short_circuited: false,
+            is_websocket: false,
+            ws_active_counted: false,
         }
     }
 
@@ -183,6 +189,10 @@ impl ProxyHttp for Gateway {
         session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<bool> {
+        // 可观测性埋点:记录请求起始时间,递增并发请求数
+        ctx.request_start = Some(std::time::Instant::now());
+        metrics::ACTIVE_REQUESTS.inc();
+
         let state = self.state.load();
         let registry_guard = &state.route_registry;
 
@@ -206,6 +216,13 @@ impl ProxyHttp for Gateway {
             Some(val) => val,
             None => {
                 warn!("请求匹配失败 uri: {}", request_uri);
+                // 可观测性:404 计入路由未命中与请求总数,标记短路以去重 logging
+                metrics::ROUTE_MATCH_FAILURES.inc();
+                let method = session.req_header().method.as_str();
+                metrics::REQUESTS
+                    .with_label_values(&["unmatched", method, "404"])
+                    .inc();
+                ctx.short_circuited = true;
                 let err_json = GatewayErrorResponse::new_json(
                     None,
                     "Not Found",
@@ -217,6 +234,9 @@ impl ProxyHttp for Gateway {
         };
         ctx.matched_route = Some(route.clone());
         ctx.path_params = path_params;
+        // 标记是否为 WebSocket 请求(决定是否记 duration histogram)
+        ctx.is_websocket = route.target.is_ws();
+        // WS 活跃连接计数推迟到 response_filter 收到 101 后(仅真正升级的连接才计入)
 
         debug!(
             "请求已成功匹配到路由 [{}] (目标 URI: {})",
@@ -261,11 +281,30 @@ impl ProxyHttp for Gateway {
                         headers,
                     }) => {
                         info!("前置插件 [{}] 拦截了请求并触发了短路", plugin.name());
+                        // 可观测性:插件短路拦截计数与请求总数
+                        let route_id = ctx.route_id();
+                        let method = session.req_header().method.as_str();
+                        let mut buf = itoa::Buffer::new();
+                        let status_str = buf.format(status);
+                        metrics::PLUGIN_SHORT_CIRCUITS
+                            .with_label_values(&[route_id, plugin.name(), status_str])
+                            .inc();
+                        metrics::REQUESTS
+                            .with_label_values(&[route_id, method, status_str])
+                            .inc();
+                        ctx.short_circuited = true;
                         let _ = respond_short_circuit(session, status, &body, headers).await;
                         return Ok(true); // 中断后续流程
                     }
                     Err(e) => {
                         error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
+                        // 可观测性:插件异常计 500
+                        let route_id = ctx.route_id();
+                        let method = session.req_header().method.as_str();
+                        metrics::REQUESTS
+                            .with_label_values(&[route_id, method, "500"])
+                            .inc();
+                        ctx.short_circuited = true;
                         let err_json = GatewayErrorResponse::new_json(
                             None,
                             "Internal Server Error",
@@ -288,6 +327,13 @@ impl ProxyHttp for Gateway {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
+        // 捕获上游响应状态码,供 logging 阶段提交 REQUESTS 指标
+        ctx.upstream_status = Some(upstream_response.status.as_u16());
+        // WebSocket 升级成功(101)时计入 WS 活跃连接,logging 阶段据此 dec
+        if ctx.is_websocket && ctx.upstream_status == Some(101) && !ctx.ws_active_counted {
+            metrics::WS_ACTIVE_CONNECTIONS.inc();
+            ctx.ws_active_counted = true;
+        }
         if let Some(plugins) = &ctx.plugins {
             for plugin in plugins {
                 if let Err(e) = plugin.response_filter(session, upstream_response).await {
@@ -305,11 +351,47 @@ impl ProxyHttp for Gateway {
         e: Option<&pingora::Error>,
         ctx: &mut Self::CTX,
     ) {
-        // 请求结束，扣减活跃连接数
+        // 请求结束，扣减实例级活跃连接数
         if let Some(ref inst) = ctx.target_instance {
             inst.active_conns
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
+        // 并发请求数指标:仅在 request_filter 执行过(已 inc)时 dec,
+        // 避免内置下游过滤器失败路径下 request_filter 未执行导致 gauge 变负
+        if ctx.request_start.is_some() {
+            metrics::ACTIVE_REQUESTS.dec();
+        }
+        // WS 活跃连接:仅在 response_filter 收到 101(已 inc)时 dec
+        if ctx.ws_active_counted {
+            metrics::WS_ACTIVE_CONNECTIONS.dec();
+        }
+
+        // 在块内完成所有指标标签提取与提交,确保对 session/ctx 的借用不延伸到后续插件调用
+        {
+            let method = session.req_header().method.as_str();
+            let route = ctx.route_id();
+
+            // 非短路请求在此统一计 REQUESTS(短路请求已在 request_filter 计过)
+            if !ctx.short_circuited {
+                let status = ctx.upstream_status.unwrap_or(0);
+                let mut buf = itoa::Buffer::new();
+                let status_str = buf.format(status);
+                metrics::REQUESTS
+                    .with_label_values(&[route, method, status_str])
+                    .inc();
+            }
+
+            // 非 WebSocket 请求记录端到端耗时(WS 的 elapsed 为连接时长,语义不符)
+            if !ctx.is_websocket {
+                if let Some(start) = ctx.request_start {
+                    let elapsed = start.elapsed().as_secs_f64();
+                    metrics::REQUEST_DURATION
+                        .with_label_values(&[route, method])
+                        .observe(elapsed);
+                }
+            }
+        }
+
         let _ = e;
         if let Some(plugins) = &ctx.plugins {
             for plugin in plugins {
@@ -368,6 +450,18 @@ impl ProxyHttp for Gateway {
                 }
             }
         };
+
+        // 可观测性:上游错误计数(不设 short_circuited,由 logging 统一计 REQUESTS)
+        let route_id = ctx.route_id();
+        let error_type = match status_code {
+            502 => "connect_upstream_failed",
+            503 => "no_available_instance",
+            _ => "internal_error",
+        };
+        metrics::UPSTREAM_ERRORS
+            .with_label_values(&[route_id, error_type])
+            .inc();
+        ctx.upstream_status = Some(status_code);
 
         let err_json = GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", &err_msg);
 

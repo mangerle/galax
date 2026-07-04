@@ -45,6 +45,13 @@ uuid = { version = "1", features = ["v4", "fast-rng"] }
 notify = "6"
 notify-debouncer-mini = "0.4"
 mimalloc = "0.1.52"
+# 指标采集:版本必须与 pingora-core 依赖的 prometheus 0.13.4 对齐,
+# 否则全局 registry 按版本隔离,PrometheusHttpApp 的 gather() 收不到自定义指标。
+# process feature 启用 ProcessCollector(进程级 CPU/内存/FD 指标),仅在 Linux 生效。
+prometheus = { version = "0.13", features = ["process"] }
+lazy_static = "1.4"
+# 零分配整数转字符串,用于指标标签(状态码)格式化,避免每请求 to_string() 堆分配。
+itoa = "1"
 
 [profile.release]
 # 注意:不启用 `panic = "abort"`——Pingora 依赖 catch_unwind 做请求级 panic 隔离,

@@ -14,4 +14,29 @@ pub struct GatewayCtx {
     pub target_instance: Option<ServiceInstance>,
     /// 当前请求命中的所有插件链（全局 + 局部）的堆指针拷贝，后续阶段直接读取以消除 Map 查询
     pub plugins: Option<Vec<Arc<dyn GatewayPlugin>>>,
+    // ── 可观测性埋点字段 ──
+    /// 请求进入时间，在 `request_filter` 开头记录，`logging` 阶段计算端到端耗时。
+    pub request_start: Option<std::time::Instant>,
+    /// 上游响应状态码，在 `response_filter` 捕获，供 `logging` 提交 `REQUESTS` 指标。
+    pub upstream_status: Option<u16>,
+    /// 是否已被插件短路。用于 `logging` 阶段去重:短路请求已在 `request_filter` 计过
+    /// `REQUESTS`，不再重复计数。
+    pub short_circuited: bool,
+    /// 是否为 WebSocket 请求。WS 不记 `REQUEST_DURATION`(连接时长语义不符)，仅记 `REQUESTS`。
+    pub is_websocket: bool,
+
+    /// WS 连接是否已计入 `WS_ACTIVE_CONNECTIONS`。
+    /// 在 `response_filter` 收到 `101` 后置 true,`logging` 阶段据此 dec,保证 inc/dec 精确配对。
+    pub ws_active_counted: bool,
+}
+
+impl GatewayCtx {
+    /// 返回当前请求的路由 ID,未匹配路由时返回 `"unmatched"`。
+    /// 供指标标签统一提取,避免多处重复 `matched_route.as_ref().map(...)` 样板。
+    pub fn route_id(&self) -> &str {
+        self.matched_route
+            .as_ref()
+            .map(|r| r.id.as_str())
+            .unwrap_or("unmatched")
+    }
 }

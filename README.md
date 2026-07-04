@@ -21,6 +21,7 @@
 - 🧩 **零锁与原子热更新**：全量路由匹配树与插件缓存通过 `ArcSwap` 进行原子托管，运行时读操作零锁竞争，配置加载与动态服务注册热更新平滑无抖动。
 - 🔌 **编译期汇聚插件框架**：利用 Rust 的 `inventory` 机制，在编译期自动收集分散的插件创建器，杜绝了硬编码插件表带来的开发痛点；支持请求前置过滤、物理节点重排序、响应改写、审计日志等 4 个代理生命周期切面。
 - 🔗 **WebSocket 代理**：基于 Pingora 原生透传能力,支持 `lb:ws://`、`ws://`、`wss://`、`lb:wss://` 四种上游协议;握手前插件链(鉴权、限流、灰度)完整生效,升级后连接自动进入双向字节流桥接,并提供协议感知的三级超时管理(详见[超时设计文档](file:///home/wsl/galax/docs/timeout_design.md))。
+- 📊 **运维可观测性**：内置独立管理端口,提供 `/live` `/ready` `/health` 健康检查端点(K8s 探针直连)与 `/metrics` Prometheus 指标暴露;核心引擎在请求生命周期四切面埋点,采集请求计数/耗时分布/上游错误/活跃连接等运行时指标(详见[可观测性设计文档](file:///home/wsl/galax/docs/observability_design.md))。
 
 ---
 
@@ -34,6 +35,7 @@
 - 🧭 **[路由与断言设计文档](file:///home/wsl/galax/docs/router_design.md)**：介绍基于基数树的前缀路径匹配、零拷贝断言二次过滤以及内置的路径改写（`strip_prefix`/`strip_index`）原理。
 - 🔌 **[网关插件设计文档](file:///home/wsl/galax/docs/plugin_design.md)**：阅读基于编译期 `inventory` 汇聚的过滤器工厂、全局与局部插件合并排序以及短路拦截（Short Circuit）流转设计。
 - ⏱️ **[连接超时设计文档](file:///home/wsl/galax/docs/timeout_design.md)**：解析三级优先级(路由级 > 全局 > 内置默认)与协议感知映射机制,说明 `idle_timeout`/`read_timeout` 在 HTTP 与 WebSocket 下的不同生效语义。
+- 📊 **[可观测性设计文档](file:///home/wsl/galax/docs/observability_design.md)**：了解独立管理端口、健康检查端点、Prometheus 指标暴露与核心引擎四切面埋点机制。
 
 ---
 

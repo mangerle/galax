@@ -268,6 +268,76 @@ pub struct TimeoutConfig {
     pub idle: Option<u64>,
 }
 
+/// 可观测性配置。对应静态启动配置 `gateway.yaml` 的 `observability` 段。
+///
+/// 控制管理端口(健康检查 + Prometheus 指标暴露)的启用与监听地址。
+/// 该配置为启动期一次性读取的静态配置,不支持运行时热更新,修改后需重启生效。
+///
+/// **管理面与数据面隔离**:管理端口独立于业务代理 `port`,不在代理热路径增加路径判断,
+/// 且可通过网络策略限定仅 K8s 节点与监控系统可达,避免管理端点暴露给业务调用方。
+///
+/// 未配置 `observability` 段时回落到 [`Default`],其中 `enabled = false`(不启用管理端口),
+/// 保持向后兼容;需显式 `enabled: true` 开启。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservabilityConfig {
+    /// 是否启用管理端口,默认 false。
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// 管理端口,默认 9000。必须与业务 `port` 不同。监听地址固定 "0.0.0.0"。
+    #[serde(default = "default_admin_port")]
+    pub port: u16,
+
+    /// Prometheus 指标暴露路径,默认 "/metrics"。
+    #[serde(default = "default_metrics_path")]
+    pub metrics_path: String,
+
+    /// liveness 探针路径(进程存活),默认 "/live"。
+    #[serde(default = "default_live_path")]
+    pub live_path: String,
+
+    /// readiness 探针路径(是否就绪接流),默认 "/ready"。
+    #[serde(default = "default_ready_path")]
+    pub ready_path: String,
+
+    /// 综合健康快照路径(返回 JSON),默认 "/health"。
+    #[serde(default = "default_health_path")]
+    pub health_path: String,
+}
+
+fn default_admin_port() -> u16 {
+    9000
+}
+
+fn default_metrics_path() -> String {
+    "/metrics".to_string()
+}
+
+fn default_live_path() -> String {
+    "/live".to_string()
+}
+
+fn default_ready_path() -> String {
+    "/ready".to_string()
+}
+
+fn default_health_path() -> String {
+    "/health".to_string()
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        ObservabilityConfig {
+            enabled: false,
+            port: default_admin_port(),
+            metrics_path: default_metrics_path(),
+            live_path: default_live_path(),
+            ready_path: default_ready_path(),
+            health_path: default_health_path(),
+        }
+    }
+}
+
 /// 网关启动配置。
 ///
 /// 遵循「静态-动态」分层原则:此处只保留启动必需的、变更频率极低的字段;
@@ -303,6 +373,11 @@ pub struct GatewayConfig {
     /// 日志子系统配置。未配置时回落到 [`LogConfig::default`]。
     #[serde(default)]
     pub log: LogConfig,
+
+    /// 可观测性配置(管理端口:健康检查 + Prometheus 指标暴露)。
+    /// 未配置时回落到 [`ObservabilityConfig::default`](默认不启用管理端口)。
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
 }
 
 impl GatewayConfig {
@@ -347,6 +422,18 @@ impl GatewayConfig {
                 }
             }
         }
+        // 可观测性管理端口校验:启用时端口非零且不与业务端口冲突
+        if self.observability.enabled {
+            if self.observability.port == 0 {
+                anyhow::bail!("observability.port 不能为 0");
+            }
+            if self.observability.port == self.port {
+                anyhow::bail!(
+                    "observability.port ({}) 不能与业务端口相同",
+                    self.observability.port
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -366,6 +453,7 @@ mod tests {
             pingora: None,
             timeout: TimeoutConfig::default(),
             log: LogConfig::default(),
+            observability: ObservabilityConfig::default(),
         }
     }
 
