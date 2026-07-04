@@ -1,11 +1,11 @@
+use crate::client::DiscoveryClient;
+use crate::instance::ServiceInstance;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex as TokioMutex;
-use crate::client::DiscoveryClient;
-use crate::instance::ServiceInstance;
 
 type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
 
@@ -28,7 +28,7 @@ impl StaticDiscoveryClient {
     pub async fn update_config(&self, new_config: HashMap<String, Vec<ServiceInstance>>) {
         // 1. 原子替换本地实例缓存
         self.instances.store(Arc::new(new_config.clone()));
-        
+
         // 2. 遍历触发所有已注册该服务的回调函数
         let subs = self.subscribers.lock().await;
         for (svc_name, list) in subs.iter() {

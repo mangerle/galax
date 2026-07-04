@@ -42,7 +42,10 @@ pub struct RequestIdPlugin {
 
 impl RequestIdPlugin {
     pub fn new(header_name: String, algorithm: IdAlgorithm) -> Self {
-        Self { header_name, algorithm }
+        Self {
+            header_name,
+            algorithm,
+        }
     }
 }
 
@@ -74,7 +77,13 @@ impl GatewayPlugin for RequestIdPlugin {
 
         // 2. 将请求 ID 注入请求头（确保上游服务始终能读取到 ID）
         let header_name = http::header::HeaderName::from_bytes(self.header_name.as_bytes())
-            .map_err(|e| anyhow::anyhow!("RequestId 插件：无效的请求头名称 [{}]: {:?}", self.header_name, e))?;
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "RequestId 插件：无效的请求头名称 [{}]: {:?}",
+                    self.header_name,
+                    e
+                )
+            })?;
         session
             .req_header_mut()
             .insert_header(header_name, request_id.as_str())
@@ -84,7 +93,7 @@ impl GatewayPlugin for RequestIdPlugin {
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 
 #[derive(Deserialize)]
 pub struct RequestIdConfig {
@@ -99,7 +108,9 @@ impl GatewayPluginWithConfig for RequestIdPlugin {
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(RequestIdPlugin::new(
-            config.header_name.unwrap_or_else(|| "X-Request-ID".to_string()),
+            config
+                .header_name
+                .unwrap_or_else(|| "X-Request-ID".to_string()),
             config.algorithm.unwrap_or_default(),
         )))
     }

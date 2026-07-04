@@ -10,8 +10,8 @@ use tokio::sync::watch;
 
 use galax_discovery::build_nacos_client_props;
 
-use crate::dynamic::DynamicConfig;
 use super::ConfigSource;
+use crate::dynamic::DynamicConfig;
 
 /// 基于 Nacos 配置中心的动态配置源。
 ///
@@ -138,7 +138,10 @@ impl ConfigSource for NacosConfigSource {
                 data_id,
                 group
             );
-            if let Err(e) = config_service.remove_listener(data_id, group, listener).await {
+            if let Err(e) = config_service
+                .remove_listener(data_id, group, listener)
+                .await
+            {
                 log::warn!("注销 Nacos 配置监听失败: {:?}", e);
             }
         });

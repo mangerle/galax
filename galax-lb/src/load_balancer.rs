@@ -1,11 +1,11 @@
 use arc_swap::ArcSwap;
-use std::sync::atomic::AtomicUsize;
-use std::sync::Arc;
 use galax_discovery::ServiceInstance;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use crate::balancers::{
-    RoundRobinBalancer, RandomBalancer, WeightedRoundRobinBalancer, 
-    WeightedRandomBalancer, LeastConnectionsBalancer, PowerOfTwoChoicesBalancer
+    LeastConnectionsBalancer, PowerOfTwoChoicesBalancer, RandomBalancer, RoundRobinBalancer,
+    WeightedRandomBalancer, WeightedRoundRobinBalancer,
 };
 
 /// 负载均衡算法上下文
@@ -19,7 +19,11 @@ pub struct LbContext {
 /// 负载均衡算法接口
 pub trait LoadBalancer: Send + Sync {
     /// 纯策略选择：从传入的可用实例切片中挑选一个
-    fn choose(&self, instances: &[ServiceInstance], ctx: Option<&LbContext>) -> Option<ServiceInstance>;
+    fn choose(
+        &self,
+        instances: &[ServiceInstance],
+        ctx: Option<&LbContext>,
+    ) -> Option<ServiceInstance>;
 }
 
 /// 负载均衡策略枚举
@@ -69,11 +73,19 @@ pub struct ServiceLoadBalancer {
 }
 
 impl ServiceLoadBalancer {
-    pub fn new(service_name: String, initial_instances: Vec<ServiceInstance>, policy: LbPolicy) -> Self {
+    pub fn new(
+        service_name: String,
+        initial_instances: Vec<ServiceInstance>,
+        policy: LbPolicy,
+    ) -> Self {
         let balancer: Arc<dyn LoadBalancer> = match policy {
-            LbPolicy::Random => Arc::new(RandomBalancer { index: AtomicUsize::new(0) }),
+            LbPolicy::Random => Arc::new(RandomBalancer {
+                index: AtomicUsize::new(0),
+            }),
             LbPolicy::WeightedRoundRobin => Arc::new(WeightedRoundRobinBalancer::new()),
-            LbPolicy::WeightedRandom => Arc::new(WeightedRandomBalancer { index: AtomicUsize::new(0) }),
+            LbPolicy::WeightedRandom => Arc::new(WeightedRandomBalancer {
+                index: AtomicUsize::new(0),
+            }),
             LbPolicy::LeastConnections => Arc::new(LeastConnectionsBalancer),
             LbPolicy::P2c => Arc::new(PowerOfTwoChoicesBalancer::new()),
             LbPolicy::RoundRobin => Arc::new(RoundRobinBalancer::new()),
@@ -91,11 +103,19 @@ impl ServiceLoadBalancer {
     }
 
     pub fn update_instances(&self, new_instances: Vec<ServiceInstance>) {
-        log::info!("服务 {} 的实例列表已刷新，数量: {}", self.service_name, new_instances.len());
+        log::info!(
+            "服务 {} 的实例列表已刷新，数量: {}",
+            self.service_name,
+            new_instances.len()
+        );
         self.instances.store(Arc::new(new_instances));
     }
 
-    pub fn choose(&self, candidates: &[ServiceInstance], ctx: Option<&LbContext>) -> Option<ServiceInstance> {
+    pub fn choose(
+        &self,
+        candidates: &[ServiceInstance],
+        ctx: Option<&LbContext>,
+    ) -> Option<ServiceInstance> {
         self.balancer.choose(candidates, ctx)
     }
 }

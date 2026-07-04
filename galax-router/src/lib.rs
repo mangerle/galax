@@ -2,12 +2,12 @@
 //! 它定义了路由定义、运行时路由、断言类型，并利用 `matchit` 实现了高性能的路由匹配。
 
 pub mod predicates;
-pub mod route;
 pub mod registry;
+pub mod route;
 
 pub use predicates::Predicate;
-pub use route::{Route, RouteDefinition, PluginDefinition, UpstreamTarget};
 pub use registry::RouteRegistry;
+pub use route::{PluginDefinition, Route, RouteDefinition, UpstreamTarget};
 
 #[cfg(test)]
 mod tests {

@@ -1,18 +1,20 @@
 //! galax-core 模块实现了 Pingora 的 `ProxyHttp` trait，是整个网关的运行时执行引擎。
 //! 它负责路由分发、过滤器链式驱动、服务实例挑选，并彻底规避了 Host/SNI 不匹配、死连接残留等工业级隐患。
 
-pub mod context;
-pub mod engine;
-pub mod dynamic_route;
 pub mod config_source;
+pub mod context;
+pub mod dynamic_route;
+pub mod engine;
 pub mod error;
 
-pub use context::GatewayCtx;
-pub use engine::{Gateway, build_plugin_cache};
-pub use dynamic_route::DynamicRouteDiscoveryService;
 pub use config_source::ConfigSourceService;
+pub use context::GatewayCtx;
+pub use dynamic_route::DynamicRouteDiscoveryService;
+pub use engine::{Gateway, build_plugin_cache};
 
 use async_trait::async_trait;
+use error::{GatewayErrorResponse, respond_short_circuit};
+use galax_router::UpstreamTarget;
 use log::{debug, error, info, warn};
 use pingora::http::ResponseHeader;
 use pingora::proxy::{ProxyHttp, Session};
@@ -20,8 +22,6 @@ use pingora::upstreams::peer::HttpPeer;
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
 use std::time::Duration;
-use error::{respond_short_circuit, GatewayErrorResponse};
-use galax_router::UpstreamTarget;
 
 #[async_trait]
 impl ProxyHttp for Gateway {
@@ -37,24 +37,33 @@ impl ProxyHttp for Gateway {
     }
 
     /// 2. 目标主机 IP 挑选与 HttpPeer 构建阶段。
-    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> pingora::Result<Box<HttpPeer>> {
-        let route = ctx.matched_route.as_ref().ok_or_else(|| {
-            pingora::Error::new_str("RouteMissing")
-        })?;
+    async fn upstream_peer(
+        &self,
+        session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> pingora::Result<Box<HttpPeer>> {
+        let route = ctx
+            .matched_route
+            .as_ref()
+            .ok_or_else(|| pingora::Error::new_str("RouteMissing"))?;
 
         let is_tls = route.target.is_tls();
 
         let (ip, port, sni_domain) = match &route.target {
-            UpstreamTarget::LoadBalance { service_name, is_tls } |
-            UpstreamTarget::LoadBalanceWs { service_name, is_tls } => {
+            UpstreamTarget::LoadBalance {
+                service_name,
+                is_tls,
+            }
+            | UpstreamTarget::LoadBalanceWs {
+                service_name,
+                is_tls,
+            } => {
                 // 负载均衡模式：从微服务名称中解析
                 let lb = self
                     .lb_registry
                     .get_or_create_load_balancer(service_name)
                     .await
-                    .map_err(|_| {
-                        pingora::Error::new_str("LoadBalancerError")
-                    })?;
+                    .map_err(|_| pingora::Error::new_str("LoadBalancerError"))?;
 
                 // 1. 获取当前所有可用的物理服务实例
                 let mut instances = lb.get_all_instances();
@@ -83,28 +92,37 @@ impl ProxyHttp for Gateway {
                 let lb_ctx = galax_lb::LbContext { routing_key };
 
                 // 4. 调用无状态/纯策略算法进行决策
-                let instance = lb.choose(&instances, Some(&lb_ctx))
-                    .ok_or_else(|| {
-                        error!("负载均衡决策器未能为服务 [{}] 挑选出可用实例", service_name);
-                        pingora::Error::new_str("NoAvailableInstance")
-                    })?;
+                let instance = lb.choose(&instances, Some(&lb_ctx)).ok_or_else(|| {
+                    error!("负载均衡决策器未能为服务 [{}] 挑选出可用实例", service_name);
+                    pingora::Error::new_str("NoAvailableInstance")
+                })?;
 
-                info!("成功挑选微服务 [{}] 后端实例: {}:{}", service_name, instance.ip, instance.port);
-                let sni = if *is_tls { service_name.to_string() } else { "".to_string() };
-                
+                info!(
+                    "成功挑选微服务 [{}] 后端实例: {}:{}",
+                    service_name, instance.ip, instance.port
+                );
+                let sni = if *is_tls {
+                    service_name.to_string()
+                } else {
+                    "".to_string()
+                };
+
                 // 递增活跃连接数（用于最少连接数算法）
-                instance.active_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                instance
+                    .active_conns
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ctx.target_instance = Some(instance.clone());
 
                 (instance.ip, instance.port, sni)
             }
-            UpstreamTarget::Direct { host, is_tls } |
-            UpstreamTarget::DirectWs { host, is_tls } => {
+            UpstreamTarget::Direct { host, is_tls } | UpstreamTarget::DirectWs { host, is_tls } => {
                 // 静态直连模式
                 let parts: Vec<&str> = host.split(':').collect();
                 let domain = parts[0];
                 let port = if parts.len() > 1 {
-                    parts[1].parse::<u16>().unwrap_or(if *is_tls { 443 } else { 80 })
+                    parts[1]
+                        .parse::<u16>()
+                        .unwrap_or(if *is_tls { 443 } else { 80 })
                 } else if *is_tls {
                     443
                 } else {
@@ -116,11 +134,13 @@ impl ProxyHttp for Gateway {
                     .to_socket_addrs()
                     .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?
                     .next()
-                    .ok_or_else(|| {
-                        pingora::Error::new_str("DNSResolveFailed")
-                    })?;
+                    .ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"))?;
 
-                (socket_addr.ip().to_string(), socket_addr.port(), domain.to_string())
+                (
+                    socket_addr.ip().to_string(),
+                    socket_addr.port(),
+                    domain.to_string(),
+                )
             }
         };
 
@@ -134,11 +154,12 @@ impl ProxyHttp for Gateway {
         session
             .req_header_mut()
             .insert_header("Host", &host_header_value)
-            .map_err(|_| {
-                pingora::Error::new_str("HeaderWriteError")
-            })?;
+            .map_err(|_| pingora::Error::new_str("HeaderWriteError"))?;
 
-        debug!("构建连接 Peer: 地址={:?}, TLS={}, SNI={:?}", peer_addr, is_tls, sni_domain);
+        debug!(
+            "构建连接 Peer: 地址={:?}, TLS={}, SNI={:?}",
+            peer_addr, is_tls, sni_domain
+        );
         let mut peer = HttpPeer::new(peer_addr, is_tls, sni_domain);
 
         // 开启空闲检测，加速失效连接的清理
@@ -148,7 +169,11 @@ impl ProxyHttp for Gateway {
     }
 
     /// 1. 路由检索与过滤器链驱动阶段。
-    async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> pingora::Result<bool> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> pingora::Result<bool> {
         let state = self.state.load();
         let registry_guard = &state.route_registry;
 
@@ -160,7 +185,10 @@ impl ProxyHttp for Gateway {
 
             // 检索匹配的路由规则 (采用闭包以延迟、按需零拷贝获取请求头，极大优化普通匹配与404性能)
             let res = registry_guard.match_route(path, method, |name| {
-                req_header.headers.get(name).and_then(|val| val.to_str().ok())
+                req_header
+                    .headers
+                    .get(name)
+                    .and_then(|val| val.to_str().ok())
             });
             (res, req_header.uri.clone())
         };
@@ -169,7 +197,11 @@ impl ProxyHttp for Gateway {
             Some(val) => val,
             None => {
                 warn!("请求匹配失败 uri: {}", request_uri);
-                let err_json = GatewayErrorResponse::new_json(None, "Not Found", &format!("请求匹配失败 uri: {}", request_uri));
+                let err_json = GatewayErrorResponse::new_json(
+                    None,
+                    "Not Found",
+                    &format!("请求匹配失败 uri: {}", request_uri),
+                );
                 let _ = respond_short_circuit(session, 404, &err_json, None).await;
                 return Ok(true); // 返回 Ok(true) 表示请求短路，Pingora 不再转发
             }
@@ -177,7 +209,10 @@ impl ProxyHttp for Gateway {
         ctx.matched_route = Some(route.clone());
         ctx.path_params = path_params;
 
-        debug!("请求已成功匹配到路由 [{}] (目标 URI: {})", route.id, route.uri);
+        debug!(
+            "请求已成功匹配到路由 [{}] (目标 URI: {})",
+            route.id, route.uri
+        );
 
         // == 内置路径改写逻辑（strip_prefix 与 strip_index）==
         let uri = session.req_header().uri.clone();
@@ -192,7 +227,11 @@ impl ProxyHttp for Gateway {
                 pingora::Error::new_str("UriParseError")
             })?;
             session.req_header_mut().set_uri(new_uri);
-            info!("路由 [{}] 内置改写请求 URI 路径成功，当前路径为: {}", route.id, session.req_header().uri.path());
+            info!(
+                "路由 [{}] 内置改写请求 URI 路径成功，当前路径为: {}",
+                route.id,
+                session.req_header().uri.path()
+            );
         }
 
         // 核心性能点：从当前原子快照中获取合并后的插件链并暂存在上下文里，供后续阶段直接使用
@@ -207,14 +246,22 @@ impl ProxyHttp for Gateway {
                     Ok(galax_plugin::PluginAction::Continue) => {
                         // 插件允许继续
                     }
-                    Ok(galax_plugin::PluginAction::ShortCircuit { status, body, headers }) => {
+                    Ok(galax_plugin::PluginAction::ShortCircuit {
+                        status,
+                        body,
+                        headers,
+                    }) => {
                         info!("前置插件 [{}] 拦截了请求并触发了短路", plugin.name());
                         let _ = respond_short_circuit(session, status, &body, headers).await;
                         return Ok(true); // 中断后续流程
                     }
                     Err(e) => {
                         error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
-                        let err_json = GatewayErrorResponse::new_json(None, "Internal Server Error", &format!("网关内部插件执行失败: {}", e));
+                        let err_json = GatewayErrorResponse::new_json(
+                            None,
+                            "Internal Server Error",
+                            &format!("网关内部插件执行失败: {}", e),
+                        );
                         let _ = respond_short_circuit(session, 500, &err_json, None).await;
                         return Ok(true);
                     }
@@ -251,7 +298,8 @@ impl ProxyHttp for Gateway {
     ) {
         // 请求结束，扣减活跃连接数
         if let Some(ref inst) = ctx.target_instance {
-            inst.active_conns.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            inst.active_conns
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
         let _ = e;
         if let Some(plugins) = &ctx.plugins {
@@ -271,12 +319,15 @@ impl ProxyHttp for Gateway {
     where
         Self::CTX: Send + Sync,
     {
-        let target_service = ctx.matched_route.as_ref()
+        let target_service = ctx
+            .matched_route
+            .as_ref()
             .map(|r| match &r.target {
-                UpstreamTarget::LoadBalance { service_name, .. } |
-                UpstreamTarget::LoadBalanceWs { service_name, .. } => service_name.clone(),
-                UpstreamTarget::Direct { host, .. } |
-                UpstreamTarget::DirectWs { host, .. } => host.clone(),
+                UpstreamTarget::LoadBalance { service_name, .. }
+                | UpstreamTarget::LoadBalanceWs { service_name, .. } => service_name.clone(),
+                UpstreamTarget::Direct { host, .. } | UpstreamTarget::DirectWs { host, .. } => {
+                    host.clone()
+                }
             })
             .unwrap_or_else(|| "未知服务".to_string());
 
@@ -284,20 +335,26 @@ impl ProxyHttp for Gateway {
             pingora::ErrorSource::Upstream => (
                 502,
                 "CONNECT_UPSTREAM_FAILED",
-                format!("连接上游服务 [{}] 失败，目标服务可能已下线或网络不可达", target_service)
+                format!(
+                    "连接上游服务 [{}] 失败，目标服务可能已下线或网络不可达",
+                    target_service
+                ),
             ),
             _ => {
                 if e.to_string().contains("NoAvailableInstance") {
                     (
                         503,
                         "NO_AVAILABLE_INSTANCE",
-                        format!("微服务 [{}] 当前在注册中心没有可用的健康节点实例", target_service)
+                        format!(
+                            "微服务 [{}] 当前在注册中心没有可用的健康节点实例",
+                            target_service
+                        ),
                     )
                 } else {
                     (
                         500,
                         "GATEWAY_INTERNAL_ERROR",
-                        format!("网关代理服务 [{}] 过程中遭遇内部异常", target_service)
+                        format!("网关代理服务 [{}] 过程中遭遇内部异常", target_service),
                     )
                 }
             }
@@ -350,20 +407,41 @@ mod tests {
     #[test]
     fn test_rewrite_path() {
         // 1. 仅 strip_prefix
-        assert_eq!(rewrite_path("/api/v1/user/info", Some(1), None), Some("/v1/user/info".to_string()));
-        assert_eq!(rewrite_path("/api/v1/user/info", Some(2), None), Some("/user/info".to_string()));
-        assert_eq!(rewrite_path("/api/v1/user/info", Some(4), None), Some("/".to_string()));
+        assert_eq!(
+            rewrite_path("/api/v1/user/info", Some(1), None),
+            Some("/v1/user/info".to_string())
+        );
+        assert_eq!(
+            rewrite_path("/api/v1/user/info", Some(2), None),
+            Some("/user/info".to_string())
+        );
+        assert_eq!(
+            rewrite_path("/api/v1/user/info", Some(4), None),
+            Some("/".to_string())
+        );
         assert_eq!(rewrite_path("/api/v1/user/info", Some(5), None), None); // 超出范围不改写
 
         // 2. 仅 strip_index (1-indexed)
-        assert_eq!(rewrite_path("/api/v1/user/info", None, Some(1)), Some("/v1/user/info".to_string())); // 裁掉 api
-        assert_eq!(rewrite_path("/api/v1/user/info", None, Some(2)), Some("/api/user/info".to_string())); // 裁掉 v1
-        assert_eq!(rewrite_path("/api/v1/user/info", None, Some(4)), Some("/api/v1/user".to_string()));   // 裁掉 info
+        assert_eq!(
+            rewrite_path("/api/v1/user/info", None, Some(1)),
+            Some("/v1/user/info".to_string())
+        ); // 裁掉 api
+        assert_eq!(
+            rewrite_path("/api/v1/user/info", None, Some(2)),
+            Some("/api/user/info".to_string())
+        ); // 裁掉 v1
+        assert_eq!(
+            rewrite_path("/api/v1/user/info", None, Some(4)),
+            Some("/api/v1/user".to_string())
+        ); // 裁掉 info
         assert_eq!(rewrite_path("/api/v1/user/info", None, Some(5)), None); // 超出范围不改写
 
         // 3. 同时配置
         // 先裁剪前 1 个 -> ["v1", "user", "info"]，再裁第 2 个 (此时第 2 个是 user) -> ["v1", "info"]
-        assert_eq!(rewrite_path("/api/v1/user/info", Some(1), Some(2)), Some("/v1/info".to_string()));
+        assert_eq!(
+            rewrite_path("/api/v1/user/info", Some(1), Some(2)),
+            Some("/v1/info".to_string())
+        );
 
         // 4. 不配置任何参数
         assert_eq!(rewrite_path("/api/v1/user/info", None, None), None);

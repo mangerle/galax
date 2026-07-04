@@ -1,10 +1,12 @@
-use anyhow::Result;
-use async_trait::async_trait;
-use std::sync::Arc;
-use nacos_sdk::api::naming::{NamingService, NamingServiceBuilder, NamingChangeEvent, NamingEventListener};
-use nacos_sdk::api::props::ClientProps;
 use crate::client::DiscoveryClient;
 use crate::instance::ServiceInstance;
+use anyhow::Result;
+use async_trait::async_trait;
+use nacos_sdk::api::naming::{
+    NamingChangeEvent, NamingEventListener, NamingService, NamingServiceBuilder,
+};
+use nacos_sdk::api::props::ClientProps;
+use std::sync::Arc;
 
 /// 构造 Nacos 客户端公共属性(`ClientProps`)并返回是否需要启用 HTTP 认证插件。
 ///
@@ -75,7 +77,8 @@ impl DiscoveryClient for NacosDiscoveryClient {
 
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
         // 调用官方 SDK 的 select_instances 查询 healthy_only = true 的节点
-        let instances = self.naming_service
+        let instances = self
+            .naming_service
             .select_instances(
                 service_name.to_string(),
                 Some(self.group_name.clone()),
@@ -98,10 +101,11 @@ impl DiscoveryClient for NacosDiscoveryClient {
                     tags.push(tag.clone());
                 }
                 let port = inst.port as u16;
-                let instance_id = inst.instance_id.clone().unwrap_or_else(|| {
-                    format!("{}#{:?}#{}", inst.ip, port, service_name)
-                });
-                
+                let instance_id = inst
+                    .instance_id
+                    .clone()
+                    .unwrap_or_else(|| format!("{}#{:?}#{}", inst.ip, port, service_name));
+
                 ServiceInstance {
                     instance_id,
                     service_name: service_name.to_string(),
@@ -119,15 +123,12 @@ impl DiscoveryClient for NacosDiscoveryClient {
 
     async fn get_services(&self) -> Result<Vec<String>> {
         // 调用官方 SDK 的 get_service_list 拉取当前组的所有微服务列表
-        let list = self.naming_service
-            .get_service_list(
-                1,
-                1000,
-                Some(self.group_name.clone()),
-            )
+        let list = self
+            .naming_service
+            .get_service_list(1, 1000, Some(self.group_name.clone()))
             .await
             .map_err(|e| anyhow::anyhow!("Nacos 拉取服务列表失败: {:?}", e))?;
-        
+
         Ok(list.0)
     }
 
@@ -162,8 +163,11 @@ struct NacosListener {
 
 impl NamingEventListener for NacosListener {
     fn event(&self, event: Arc<NamingChangeEvent>) {
-        log::info!("接收到 Nacos 实例变更 Push 事件，服务: {:?}", event.service_name);
-        
+        log::info!(
+            "接收到 Nacos 实例变更 Push 事件，服务: {:?}",
+            event.service_name
+        );
+
         let nacos_insts = event.instances.clone().unwrap_or_default();
         let instances: Vec<ServiceInstance> = nacos_insts
             .into_iter()
@@ -177,10 +181,11 @@ impl NamingEventListener for NacosListener {
                     tags.push(tag.clone());
                 }
                 let port = inst.port as u16;
-                let instance_id = inst.instance_id.clone().unwrap_or_else(|| {
-                    format!("{}#{:?}#{}", inst.ip, port, self.service_name)
-                });
-                
+                let instance_id = inst
+                    .instance_id
+                    .clone()
+                    .unwrap_or_else(|| format!("{}#{:?}#{}", inst.ip, port, self.service_name));
+
                 ServiceInstance {
                     instance_id,
                     service_name: self.service_name.clone(),
@@ -192,7 +197,7 @@ impl NamingEventListener for NacosListener {
                 }
             })
             .collect();
-            
+
         (self.callback)(instances);
     }
 }

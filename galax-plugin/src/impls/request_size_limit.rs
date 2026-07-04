@@ -1,6 +1,6 @@
+use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
-use crate::traits::{GatewayPlugin, PluginAction};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -22,16 +22,22 @@ impl GatewayPlugin for RequestSizeLimitPlugin {
 
     async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
         let req_header = session.req_header();
-        
+
         // 尝试从 Content-Length 头中获取请求体大小
-        let content_length = req_header.headers
+        let content_length = req_header
+            .headers
             .get("Content-Length")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
 
         if let Some(size) = content_length
-            && size > self.max_size {
-            log::warn!("RequestSizeLimit 插件拦截: 请求体大小为 [{}] 字节，超出最大限制 [{}] 字节", size, self.max_size);
+            && size > self.max_size
+        {
+            log::warn!(
+                "RequestSizeLimit 插件拦截: 请求体大小为 [{}] 字节，超出最大限制 [{}] 字节",
+                size,
+                self.max_size
+            );
             return Ok(PluginAction::ShortCircuit {
                 status: 413, // 413 Payload Too Large
                 body: format!(
@@ -46,7 +52,7 @@ impl GatewayPlugin for RequestSizeLimitPlugin {
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 
 #[derive(Deserialize)]
 pub struct RequestSizeLimitConfig {

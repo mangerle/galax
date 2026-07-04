@@ -2,15 +2,15 @@ pub mod balancers;
 pub mod load_balancer;
 pub mod registry;
 
-pub use load_balancer::{ServiceLoadBalancer, LbContext, LoadBalancer, LbPolicy};
+pub use load_balancer::{LbContext, LbPolicy, LoadBalancer, ServiceLoadBalancer};
 pub use registry::LoadBalancerRegistry;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_discovery::{ServiceInstance, StaticDiscoveryClient};
     use std::collections::HashMap;
     use std::sync::Arc;
-    use galax_discovery::{ServiceInstance, StaticDiscoveryClient};
 
     #[tokio::test]
     async fn test_load_balancer_lazy_load_and_round_robin() {
@@ -50,7 +50,7 @@ mod tests {
 
         let lb1 = lb1.unwrap();
         let lb2 = lb2.unwrap();
-        
+
         assert!(Arc::ptr_eq(&lb1, &lb2));
 
         let mut instances = lb1.get_all_instances();

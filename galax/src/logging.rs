@@ -11,11 +11,11 @@
 
 use std::io::IsTerminal;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use tracing_log::LogTracer;
 use tracing_subscriber::fmt::writer::{BoxMakeWriter, Tee};
 use tracing_subscriber::prelude::*;
-use tracing_subscriber::{fmt, EnvFilter};
+use tracing_subscriber::{EnvFilter, fmt};
 
 use galax_config::{
     AnsiMode, ConsoleConfig, ConsoleTarget, FileLogConfig, LogConfig, LogFormat, LogRotation,
@@ -76,25 +76,58 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
             install_subscriber!(config, filter.clone(), ansi, show_target, show_thread)
         }
         (LogFormat::Full, false) => install_subscriber!(
-            config, filter.clone(), ansi, show_target, show_thread, without_time
+            config,
+            filter.clone(),
+            ansi,
+            show_target,
+            show_thread,
+            without_time
         ),
         (LogFormat::Compact, true) => install_subscriber!(
-            config, filter.clone(), ansi, show_target, show_thread, compact
+            config,
+            filter.clone(),
+            ansi,
+            show_target,
+            show_thread,
+            compact
         ),
         (LogFormat::Compact, false) => install_subscriber!(
-            config, filter.clone(), ansi, show_target, show_thread, compact, without_time
+            config,
+            filter.clone(),
+            ansi,
+            show_target,
+            show_thread,
+            compact,
+            without_time
         ),
         (LogFormat::Pretty, true) => install_subscriber!(
-            config, filter.clone(), ansi, show_target, show_thread, pretty
+            config,
+            filter.clone(),
+            ansi,
+            show_target,
+            show_thread,
+            pretty
         ),
         (LogFormat::Pretty, false) => install_subscriber!(
-            config, filter.clone(), ansi, show_target, show_thread, pretty, without_time
+            config,
+            filter.clone(),
+            ansi,
+            show_target,
+            show_thread,
+            pretty,
+            without_time
         ),
-        (LogFormat::Json, true) => install_subscriber!(
-            config, filter.clone(), ansi, show_target, show_thread, json
-        ),
+        (LogFormat::Json, true) => {
+            install_subscriber!(config, filter.clone(), ansi, show_target, show_thread, json)
+        }
         (LogFormat::Json, false) => install_subscriber!(
-            config, filter.clone(), ansi, show_target, show_thread, json, without_time
+            config,
+            filter.clone(),
+            ansi,
+            show_target,
+            show_thread,
+            json,
+            without_time
         ),
     }
 
@@ -106,8 +139,9 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
 /// 优先级:显式 `level` > `RUST_LOG` 环境变量 > 内置默认 `"info"`。
 fn build_filter(level: &Option<String>) -> Result<EnvFilter> {
     Ok(match level {
-        Some(lv) => EnvFilter::try_new(lv)
-            .with_context(|| format!("解析 log.level 过滤器失败: {}", lv))?,
+        Some(lv) => {
+            EnvFilter::try_new(lv).with_context(|| format!("解析 log.level 过滤器失败: {}", lv))?
+        }
         None => EnvFilter::try_from_env("RUST_LOG")
             .unwrap_or_else(|_| EnvFilter::try_new("info").expect("内置默认过滤器 \"info\" 合法")),
     })

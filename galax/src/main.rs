@@ -14,8 +14,8 @@ use log::info;
 use std::sync::Arc;
 
 use pingora::proxy::http_proxy_service;
-use pingora::server::configuration::Opt;
 use pingora::server::Server;
+use pingora::server::configuration::Opt;
 
 use galax_config::{DynamicConfig, GatewayConfig};
 use galax_core::{ConfigSourceService, DynamicRouteDiscoveryService, Gateway};
@@ -59,7 +59,8 @@ fn main() -> Result<()> {
 
     // 5. 注册动态配置源服务:在 Pingora Runtime 内构造 ConfigSource + 初始加载 + 监听消费。
     //    Nacos 等客户端的长连接由 Pingora Runtime 持续驱动,避免临时 Runtime 销毁后断连。
-    let config_source_service = ConfigSourceService::new(gateway.clone(), config.dynamic_config.clone());
+    let config_source_service =
+        ConfigSourceService::new(gateway.clone(), config.dynamic_config.clone());
     server.add_service(config_source_service);
 
     // 6. 注册服务发现客户端注入 + 路由自发现服务(总是注册以注入 discovery_client;

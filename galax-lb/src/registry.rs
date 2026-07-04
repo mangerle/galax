@@ -44,13 +44,21 @@ impl LoadBalancerRegistry {
     }
 
     /// 获取或懒加载创建指定微服务的负载均衡器。
-    pub async fn get_or_create_load_balancer(&self, service_name: &str) -> Result<Arc<ServiceLoadBalancer>> {
+    pub async fn get_or_create_load_balancer(
+        &self,
+        service_name: &str,
+    ) -> Result<Arc<ServiceLoadBalancer>> {
         // discovery_client 由后台 Service 在启动时注入;未注入时(空配置窗口期)快速失败。
         // 空配置窗口期无路由匹配,请求在 request_filter 阶段 404,不会进入此处。
         let discovery_client = self
             .discovery_client
             .get()
-            .ok_or_else(|| anyhow::anyhow!("discovery_client 尚未注入,无法懒加载服务 [{}] 的负载均衡器", service_name))?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "discovery_client 尚未注入,无法懒加载服务 [{}] 的负载均衡器",
+                    service_name
+                )
+            })?
             .clone();
 
         let mut lock = self.cells.lock().await;
@@ -64,7 +72,10 @@ impl LoadBalancerRegistry {
 
         let lb = cell
             .get_or_init(|| async {
-                log::info!("首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...", service_name);
+                log::info!(
+                    "首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...",
+                    service_name
+                );
 
                 // 1. 物理拉取：从注册中心获取第一批实例
                 let initial_instances = match discovery_client.get_instances(service_name).await {
@@ -107,7 +118,10 @@ impl LoadBalancerRegistry {
                 let svc_name_str = service_name.to_string();
 
                 let callback = Arc::new(move |new_instances| {
-                    log::info!("接收到服务 [{}] 的实例变更推送事件，正在刷新本地负载均衡器...", svc_name_str);
+                    log::info!(
+                        "接收到服务 [{}] 的实例变更推送事件，正在刷新本地负载均衡器...",
+                        svc_name_str
+                    );
                     lb_clone.update_instances(new_instances);
                 });
 
@@ -170,7 +184,10 @@ impl LoadBalancerRegistry {
         for svc in &to_evict {
             if cells.remove(svc).is_some() {
                 evicted += 1;
-                log::info!("LB 策略变更:驱逐服务 [{}] 的负载均衡器,下次请求将以新策略重建", svc);
+                log::info!(
+                    "LB 策略变更:驱逐服务 [{}] 的负载均衡器,下次请求将以新策略重建",
+                    svc
+                );
             }
         }
         // 在 cells 锁内完成策略替换:新策略与"无旧 LB"对外同时可见
@@ -276,10 +293,7 @@ mod tests {
             .get_or_create_load_balancer("X")
             .await
             .expect("recreate ok");
-        assert!(
-            !Arc::ptr_eq(&lb1, &lb2),
-            "服务从策略表移除后必须驱逐旧 LB"
-        );
+        assert!(!Arc::ptr_eq(&lb1, &lb2), "服务从策略表移除后必须驱逐旧 LB");
     }
 
     #[tokio::test]

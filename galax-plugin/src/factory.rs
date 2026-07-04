@@ -1,7 +1,7 @@
+use crate::traits::{GatewayPlugin, PluginCreator};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use crate::traits::{GatewayPlugin, PluginCreator};
 
 /// 插件注册表，管理所有已注册的插件创建器。
 pub struct PluginRegistry {
@@ -18,19 +18,22 @@ impl Default for PluginRegistry {
 impl PluginRegistry {
     /// 统一注册所有已知的插件创建器。
     pub fn new() -> Self {
-        let mut reg = Self { creators: HashMap::new() };
-        
+        let mut reg = Self {
+            creators: HashMap::new(),
+        };
+
         // 自动迭代所有通过 inventory::submit! 提交过来的插件静态创建器
         for creator in inventory::iter::<&'static dyn PluginCreator> {
             reg.register(*creator);
         }
-        
+
         reg
     }
 
     /// 注册一个自定义插件创建器。
     pub fn register(&mut self, creator: &'static dyn PluginCreator) {
-        self.creators.insert(creator.plugin_name().to_string(), creator);
+        self.creators
+            .insert(creator.plugin_name().to_string(), creator);
     }
 
     /// 根据结构化的 PluginDefinition 配置，动态多态创建插件实例。

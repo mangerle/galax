@@ -1,17 +1,17 @@
+use crate::instance::ServiceInstance;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
-use crate::instance::ServiceInstance;
 
 /// 服务发现客户端特征。
 #[async_trait]
 pub trait DiscoveryClient: Send + Sync {
     /// 客户端名称，例如 "Static"、"Nacos"
     fn client_name(&self) -> &str;
-    
+
     /// 获取指定服务的可用物理实例列表。
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>>;
-    
+
     /// 获取注册中心上所有微服务的名称列表。
     async fn get_services(&self) -> Result<Vec<String>>;
 

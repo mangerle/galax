@@ -1,6 +1,6 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::load_balancer::{LbContext, LoadBalancer};
 use galax_discovery::ServiceInstance;
-use crate::load_balancer::{LoadBalancer, LbContext};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 1. 轮询负载均衡器 (Round-Robin)
 pub struct RoundRobinBalancer {
@@ -22,7 +22,11 @@ impl Default for RoundRobinBalancer {
 }
 
 impl LoadBalancer for RoundRobinBalancer {
-    fn choose(&self, instances: &[ServiceInstance], _ctx: Option<&LbContext>) -> Option<ServiceInstance> {
+    fn choose(
+        &self,
+        instances: &[ServiceInstance],
+        _ctx: Option<&LbContext>,
+    ) -> Option<ServiceInstance> {
         if instances.is_empty() {
             return None;
         }

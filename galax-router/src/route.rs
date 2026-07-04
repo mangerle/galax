@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use crate::predicates::Predicate;
+use serde::{Deserialize, Serialize};
 
 /// 插件配置定义，代表网关插件的结构化参数。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,25 +36,13 @@ pub struct RouteDefinition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpstreamTarget {
     /// 负载均衡模式（HTTP），例如 `lb://user-service` 或 `lbs://user-service`
-    LoadBalance {
-        service_name: String,
-        is_tls: bool,
-    },
+    LoadBalance { service_name: String, is_tls: bool },
     /// 静态主机直连模式（HTTP），例如 `http://127.0.0.1:8080` 或 `https://example.com`
-    Direct {
-        host: String,
-        is_tls: bool,
-    },
+    Direct { host: String, is_tls: bool },
     /// 负载均衡模式（WebSocket），例如 `lb:ws://chat-service` 或 `lb:wss://chat-service`
-    LoadBalanceWs {
-        service_name: String,
-        is_tls: bool,
-    },
+    LoadBalanceWs { service_name: String, is_tls: bool },
     /// 静态主机直连模式（WebSocket），例如 `ws://127.0.0.1:8081` 或 `wss://chat.example.com`
-    DirectWs {
-        host: String,
-        is_tls: bool,
-    },
+    DirectWs { host: String, is_tls: bool },
 }
 impl UpstreamTarget {
     /// 从 URI 字符串解析目标类型与 TLS 配置

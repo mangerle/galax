@@ -1,8 +1,8 @@
+use galax_discovery::ServiceInstance;
+use galax_plugin::GatewayPlugin;
+use galax_router::Route;
 use std::collections::HashMap;
 use std::sync::Arc;
-use galax_discovery::ServiceInstance;
-use galax_router::Route;
-use galax_plugin::GatewayPlugin;
 
 /// 请求处理上下文，用于在 Pingora 代理周期的不同阶段传递路由与负载均衡状态。
 pub struct GatewayCtx {

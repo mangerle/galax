@@ -1,0 +1,6 @@
+# Clippy 阈值配置。
+#
+# lint 级别仍以 Cargo/clippy 默认为准,不额外开启 pedantic 等严格集合,
+# 避免对存量代码一次性引入大量噪声;后续可按需在 workspace.lints 中逐步收紧。
+# MSRV 与 edition 2024 的最低要求对齐,使 clippy 的 msrv 相关 lint 判定准确。
+msrv = "1.85.0"

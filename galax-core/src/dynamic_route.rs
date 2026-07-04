@@ -7,7 +7,9 @@ use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 
 use galax_config::DiscoveryConfig;
-use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient, NacosDiscoveryClient, StaticDiscoveryClient};
+use galax_discovery::{
+    CompositeDiscoveryClient, DiscoveryClient, NacosDiscoveryClient, StaticDiscoveryClient,
+};
 use galax_lb::LoadBalancerRegistry;
 
 use crate::engine::Gateway;
@@ -57,24 +59,36 @@ async fn build_discovery_client(
     for disc_cfg in configs {
         match disc_cfg {
             DiscoveryConfig::Static { services } => {
-                log::info!("正在从配置加载本地静态发现源，已载入静态服务数：{}", services.len());
+                log::info!(
+                    "正在从配置加载本地静态发现源，已载入静态服务数：{}",
+                    services.len()
+                );
                 let static_client = Arc::new(StaticDiscoveryClient::new(services.clone()));
                 clients.push(Box::new(static_client) as Box<dyn DiscoveryClient>);
             }
-            DiscoveryConfig::Nacos { server_addr, namespace: namespace_id, group, username, password } => {
+            DiscoveryConfig::Nacos {
+                server_addr,
+                namespace: namespace_id,
+                group,
+                username,
+                password,
+            } => {
                 log::info!(
                     "正在初始化 Nacos 动态发现源: 地址={}, 监听组={:?}, 认证={}",
                     server_addr,
                     group,
                     username.is_some()
                 );
-                let nacos_client = Arc::new(NacosDiscoveryClient::new(
-                    server_addr.clone(),
-                    namespace_id.clone(),
-                    group.clone(),
-                    username.clone(),
-                    password.clone(),
-                ).await?);
+                let nacos_client = Arc::new(
+                    NacosDiscoveryClient::new(
+                        server_addr.clone(),
+                        namespace_id.clone(),
+                        group.clone(),
+                        username.clone(),
+                        password.clone(),
+                    )
+                    .await?,
+                );
                 clients.push(Box::new(nacos_client) as Box<dyn DiscoveryClient>);
             }
         }
@@ -101,7 +115,8 @@ impl Service for DynamicRouteDiscoveryService {
                 return;
             }
         };
-        self.lb_registry.set_discovery_client(discovery_client.clone());
+        self.lb_registry
+            .set_discovery_client(discovery_client.clone());
         log::info!("已注入 discovery_client 到 LoadBalancerRegistry");
 
         // 2. 未开启衍生兜底路由:仅完成注入,等待停机

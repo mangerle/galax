@@ -1,7 +1,7 @@
-use std::collections::HashMap;
-use matchit::Router as MatchitRouter;
 use crate::predicates::Predicate;
 use crate::route::{Route, RouteDefinition};
+use matchit::Router as MatchitRouter;
+use std::collections::HashMap;
 
 /// 路由注册中心（匹配引擎），用于高效检索匹配的路由。
 pub struct RouteRegistry {
@@ -26,7 +26,11 @@ impl RouteRegistry {
                 if let Predicate::Path(path_pattern) = pred {
                     // matchit 要求的路径格式必须以 '/' 开头。
                     let formatted_pattern = format_matchit_path(path_pattern);
-                    log::info!("正在向路由匹配树注册路径: {} -> 路由 ID: {}", formatted_pattern, route_id);
+                    log::info!(
+                        "正在向路由匹配树注册路径: {} -> 路由 ID: {}",
+                        formatted_pattern,
+                        route_id
+                    );
                     router.insert(formatted_pattern, route_id.clone())?;
                     path_registered = true;
                 }
@@ -34,7 +38,11 @@ impl RouteRegistry {
 
             // 如果该路由没有显式配置 Path 断言，我们可以提供一个默认的通配路径 "/{*path}" 作为兜底匹配
             if !path_registered {
-                log::warn!("路由 {} 未定义 Path 断言，注册默认通配匹配 '/{}_default_wildcard/*path'", route_id, route_id);
+                log::warn!(
+                    "路由 {} 未定义 Path 断言，注册默认通配匹配 '/{}_default_wildcard/*path'",
+                    route_id,
+                    route_id
+                );
                 let fallback_path = format!("/{}_default_wildcard/*path", route_id);
                 router.insert(fallback_path, route_id.clone())?;
             }
@@ -46,7 +54,7 @@ impl RouteRegistry {
     }
 
     /// 匹配请求。
-    /// 
+    ///
     /// # 性能设计说明
     /// 为了避免在高并发环境下每次请求路由匹配时都去遍历与克隆整个 HTTP 头部并构建 HashMap，
     /// 本函数采用闭包（get_header）的形式实现【零拷贝与按需延迟获取】。
@@ -79,7 +87,12 @@ impl RouteRegistry {
                 }
                 Predicate::Method(m) => {
                     if !m.eq_ignore_ascii_case(method) {
-                        log::debug!("路由 {} 方法断言不匹配: 期望 {}, 实际 {}", route_id, m, method);
+                        log::debug!(
+                            "路由 {} 方法断言不匹配: 期望 {}, 实际 {}",
+                            route_id,
+                            m,
+                            method
+                        );
                         return None;
                     }
                 }
@@ -88,7 +101,10 @@ impl RouteRegistry {
                         if actual_val != value {
                             log::debug!(
                                 "路由 {} 请求头断言不匹配: 键 {}, 期望值 {}, 实际值 {}",
-                                route_id, name, value, actual_val
+                                route_id,
+                                name,
+                                value,
+                                actual_val
                             );
                             return None;
                         }

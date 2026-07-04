@@ -1,9 +1,9 @@
+use crate::client::DiscoveryClient;
+use crate::instance::ServiceInstance;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::HashSet;
 use std::sync::Arc;
-use crate::client::DiscoveryClient;
-use crate::instance::ServiceInstance;
 
 /// 复合服务发现客户端，支持本地配置与动态注册中心的多源共存。
 pub struct CompositeDiscoveryClient {
@@ -59,7 +59,11 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     }
                 }
                 Err(e) => {
-                    log::warn!("服务发现客户端 {} 获取服务列表失败: {:?}", client.client_name(), e);
+                    log::warn!(
+                        "服务发现客户端 {} 获取服务列表失败: {:?}",
+                        client.client_name(),
+                        e
+                    );
                 }
             }
         }
@@ -71,26 +75,30 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         service_name: &str,
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
     ) -> Result<()> {
-        use std::sync::Mutex as StdMutex;
-        use tokio::time::{timeout, Duration};
         use futures::future::join_all;
+        use std::sync::Mutex as StdMutex;
+        use tokio::time::{Duration, timeout};
 
         let clients_len = self.clients.len();
         let cache = Arc::new(StdMutex::new(vec![Vec::new(); clients_len]));
 
         // 1. 并发并行拉取所有子客户端的初始实例列表，并增加 1 秒超时防阻塞保护
-        let futures: Vec<_> = self.clients.iter().map(|client| {
-            let svc = service_name.to_string();
-            async move {
-                match timeout(Duration::from_secs(1), client.get_instances(&svc)).await {
-                    Ok(Ok(insts)) => insts,
-                    _ => vec![],
+        let futures: Vec<_> = self
+            .clients
+            .iter()
+            .map(|client| {
+                let svc = service_name.to_string();
+                async move {
+                    match timeout(Duration::from_secs(1), client.get_instances(&svc)).await {
+                        Ok(Ok(insts)) => insts,
+                        _ => vec![],
+                    }
                 }
-            }
-        }).collect();
+            })
+            .collect();
 
         let initial_lists = join_all(futures).await;
-        
+
         // 2. 极速写入同步 cache
         {
             let mut guard = cache.lock().unwrap();
@@ -121,7 +129,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     }
                 }
                 drop(guard);
-                
+
                 // 在当前执行线程内直接触发回调更新负载均衡器缓存
                 callback_clone(merged_instances);
             });

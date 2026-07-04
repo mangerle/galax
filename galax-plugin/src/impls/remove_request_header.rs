@@ -1,6 +1,6 @@
+use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
-use crate::traits::{GatewayPlugin, PluginAction};
 use std::str::FromStr;
 
 /// 删除请求头的前置插件。
@@ -30,7 +30,7 @@ impl GatewayPlugin for RemoveRequestHeaderPlugin {
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -41,7 +41,9 @@ pub struct RemoveRequestHeaderConfig {
 impl GatewayPluginWithConfig for RemoveRequestHeaderPlugin {
     type Config = RemoveRequestHeaderConfig;
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
+    fn create_with_config(
+        config: Self::Config,
+    ) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
         Ok(std::sync::Arc::new(RemoveRequestHeaderPlugin::new(
             config.keys,
         )))

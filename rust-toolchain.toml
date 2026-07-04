@@ -1,0 +1,10 @@
+# 工具链锁定:确保所有开发者与 CI 使用同一 channel 与组件,
+# 消除「本地能编译、CI 失败」或团队成员工具链漂移问题。
+#
+# 项目使用 edition 2024,需 Rust >= 1.85。channel = "stable" 跟随稳定版滚动,
+# 不锁死具体 patch 版本,避免阻碍团队正常升级;如需强可复现性可改为
+# 具体版本号(如 "1.95.0")。
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

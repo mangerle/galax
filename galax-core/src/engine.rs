@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
 
 use galax_config::DynamicConfig;
 use galax_lb::LoadBalancerRegistry;
-use galax_plugin::{create_plugin, GatewayPlugin};
+use galax_plugin::{GatewayPlugin, create_plugin};
 use galax_router::{PluginDefinition, Predicate, RouteDefinition, RouteRegistry};
 
 /// 网关运行期核心状态,保证路由树与插件执行链更新的绝对原子一致性
@@ -84,7 +84,8 @@ pub fn build_plugin_cache(
         merged_list.sort_by_key(|item| item.1);
 
         // 提取最终有序的插件特征对象列表
-        let route_chain: Vec<Arc<dyn GatewayPlugin>> = merged_list.into_iter().map(|item| item.0).collect();
+        let route_chain: Vec<Arc<dyn GatewayPlugin>> =
+            merged_list.into_iter().map(|item| item.0).collect();
         plugin_map.insert(route_id.clone(), route_chain);
     }
     plugin_map
@@ -99,10 +100,7 @@ pub fn build_plugin_cache(
 ///
 /// 复杂度:O(B + D),其中 B = base.len(),D = discovered.len()。
 /// 通过把 base 的 URI 预收集到 HashSet 做 O(1) 查重,避免朴素 N² 实现。
-fn merge_routes(
-    base: &[RouteDefinition],
-    discovered: &HashSet<String>,
-) -> Vec<RouteDefinition> {
+fn merge_routes(base: &[RouteDefinition], discovered: &HashSet<String>) -> Vec<RouteDefinition> {
     let mut merged = base.to_vec();
 
     // 把 base 路由的 URI 收集到 HashSet,O(B) 构建,O(1) 查询
@@ -371,7 +369,9 @@ mod tests {
         // 构造一个无服务的最小可用 LB registry
         use galax_lb::LoadBalancerRegistry;
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(std::collections::HashMap::new())) as Arc<dyn galax_discovery::DiscoveryClient>);
+        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(
+            std::collections::HashMap::new(),
+        )) as Arc<dyn galax_discovery::DiscoveryClient>);
 
         // 用正常空 config 启动 Gateway
         let empty = DynamicConfig::default();
@@ -400,7 +400,9 @@ mod tests {
         use galax_lb::LoadBalancerRegistry;
 
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(std::collections::HashMap::new())) as Arc<dyn galax_discovery::DiscoveryClient>);
+        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(
+            std::collections::HashMap::new(),
+        )) as Arc<dyn galax_discovery::DiscoveryClient>);
         let gw = Gateway::new(lb, DynamicConfig::default()).expect("init ok");
 
         // 先应用一份合法配置
@@ -429,7 +431,9 @@ mod tests {
         use galax_lb::LoadBalancerRegistry;
 
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(std::collections::HashMap::new())) as Arc<dyn galax_discovery::DiscoveryClient>);
+        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(
+            std::collections::HashMap::new(),
+        )) as Arc<dyn galax_discovery::DiscoveryClient>);
         let gw = Gateway::new(lb, DynamicConfig::default()).expect("init ok");
 
         // 第一次:加 svc-a, svc-b
@@ -450,8 +454,14 @@ mod tests {
         let state2 = gw.state.load();
         let ids2: HashSet<String> = state2.route_registry.get_routes().keys().cloned().collect();
         assert!(ids2.contains("dynamic-svc-c-route"));
-        assert!(!ids2.contains("dynamic-svc-a-route"), "全量替换应清除旧兜底");
-        assert!(!ids2.contains("dynamic-svc-b-route"), "全量替换应清除旧兜底");
+        assert!(
+            !ids2.contains("dynamic-svc-a-route"),
+            "全量替换应清除旧兜底"
+        );
+        assert!(
+            !ids2.contains("dynamic-svc-b-route"),
+            "全量替换应清除旧兜底"
+        );
         assert_eq!(ids2.len(), 1);
     }
 }

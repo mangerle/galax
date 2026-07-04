@@ -1,6 +1,6 @@
+use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
-use crate::traits::{GatewayPlugin, PluginAction};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,7 +24,11 @@ impl GatewayPlugin for RedirectPlugin {
 
     async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
         let _ = session;
-        log::debug!("Redirect 插件触发，将请求重定向至: [{}], 状态码: {}", self.location, self.status);
+        log::debug!(
+            "Redirect 插件触发，将请求重定向至: [{}], 状态码: {}",
+            self.location,
+            self.status
+        );
 
         let mut headers = HashMap::new();
         headers.insert("Location".to_string(), self.location.clone());
@@ -37,7 +41,7 @@ impl GatewayPlugin for RedirectPlugin {
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 
 #[derive(Deserialize)]
 pub struct RedirectConfig {
@@ -51,7 +55,9 @@ impl GatewayPluginWithConfig for RedirectPlugin {
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         let status = config.status.unwrap_or(302);
         if !(300..=399).contains(&status) {
-            return Err(anyhow::anyhow!("重定向状态码必须为 3xx 范围，例如 301, 302, 307, 308"));
+            return Err(anyhow::anyhow!(
+                "重定向状态码必须为 3xx 范围，例如 301, 302, 307, 308"
+            ));
         }
         Ok(Arc::new(RedirectPlugin::new(status, config.location)))
     }

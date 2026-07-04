@@ -1,7 +1,7 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::hash::Hasher;
+use crate::load_balancer::{LbContext, LoadBalancer};
 use galax_discovery::ServiceInstance;
-use crate::load_balancer::{LoadBalancer, LbContext};
+use std::hash::Hasher;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 4. 加权随机负载均衡器 (Weighted Random)
 pub struct WeightedRandomBalancer {
@@ -9,7 +9,11 @@ pub struct WeightedRandomBalancer {
 }
 
 impl LoadBalancer for WeightedRandomBalancer {
-    fn choose(&self, instances: &[ServiceInstance], _ctx: Option<&LbContext>) -> Option<ServiceInstance> {
+    fn choose(
+        &self,
+        instances: &[ServiceInstance],
+        _ctx: Option<&LbContext>,
+    ) -> Option<ServiceInstance> {
         if instances.is_empty() {
             return None;
         }

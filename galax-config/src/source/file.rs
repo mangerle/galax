@@ -7,8 +7,8 @@ use notify::RecursiveMode;
 use notify_debouncer_mini::new_debouncer;
 use tokio::sync::watch;
 
-use crate::dynamic::DynamicConfig;
 use super::ConfigSource;
+use crate::dynamic::DynamicConfig;
 
 /// 基于本地文件系统的动态配置源(单文件模式)。
 ///
@@ -168,8 +168,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_loads_complete_config() {
-        let dir = std::env::temp_dir()
-            .join(format!("galax-cfg-test-single-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("galax-cfg-test-single-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dynamic.yaml");
@@ -220,7 +220,10 @@ services:
         let _ = fs::remove_dir_all(&path);
 
         let src = FileConfigSource::new(&path);
-        let err = src.load_config().await.expect_err("missing file should error");
+        let err = src
+            .load_config()
+            .await
+            .expect_err("missing file should error");
         let msg = format!("{:?}", err);
         assert!(
             msg.contains("读取动态配置单文件") || msg.contains("No such file"),
@@ -232,8 +235,7 @@ services:
     #[tokio::test]
     async fn test_propagates_parse_error() {
         // 内容无法反序列化为 DynamicConfig 必须返回错误
-        let dir = std::env::temp_dir()
-            .join(format!("galax-cfg-test-bad-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("galax-cfg-test-bad-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bad.yaml");
@@ -242,7 +244,10 @@ services:
         fs::write(&path, "routes: \"not-a-list\"\n").unwrap();
 
         let src = FileConfigSource::new(&path);
-        let err = src.load_config().await.expect_err("parse fail should error");
+        let err = src
+            .load_config()
+            .await
+            .expect_err("parse fail should error");
         let msg = format!("{:?}", err);
         assert!(
             msg.contains("加载动态配置单文件"),
@@ -257,14 +262,17 @@ services:
     async fn test_watch_returns_error_when_parent_dir_missing() {
         // watch 必须对"父目录不存在"这种情况显式失败,
         // 避免出现 watch "成功"但实际没监听的静默状态
-        let parent_dir = std::env::temp_dir()
-            .join(format!("galax-cfg-test-no-parent-{}", std::process::id()));
+        let parent_dir =
+            std::env::temp_dir().join(format!("galax-cfg-test-no-parent-{}", std::process::id()));
         let _ = fs::remove_dir_all(&parent_dir);
         // parent 目录刻意不创建
         let path = parent_dir.join("x.yaml");
 
         let src = FileConfigSource::new(&path);
-        let err = src.watch().await.expect_err("watch should fail when parent missing");
+        let err = src
+            .watch()
+            .await
+            .expect_err("watch should fail when parent missing");
         let msg = format!("{:?}", err);
         assert!(
             msg.contains("父目录") || msg.contains("不存在"),
@@ -277,8 +285,7 @@ services:
     /// 这是 FileConfigSource 最核心的行为,覆盖「debounce → 重扫 → send → changed()」全链路。
     #[tokio::test]
     async fn test_watch_propagates_file_change() {
-        let dir = std::env::temp_dir()
-            .join(format!("galax-cfg-test-watch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("galax-cfg-test-watch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dynamic.yaml");

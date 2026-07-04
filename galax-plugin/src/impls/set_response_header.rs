@@ -1,7 +1,7 @@
+use crate::traits::GatewayPlugin;
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use crate::traits::GatewayPlugin;
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -38,7 +38,7 @@ impl GatewayPlugin for SetResponseHeaderPlugin {
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -49,7 +49,9 @@ pub struct SetResponseHeaderConfig {
 impl GatewayPluginWithConfig for SetResponseHeaderPlugin {
     type Config = SetResponseHeaderConfig;
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
+    fn create_with_config(
+        config: Self::Config,
+    ) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
         Ok(std::sync::Arc::new(SetResponseHeaderPlugin::new(
             config.headers,
         )))

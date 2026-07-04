@@ -1,7 +1,7 @@
+use crate::load_balancer::{LbContext, LoadBalancer};
+use galax_discovery::ServiceInstance;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use galax_discovery::ServiceInstance;
-use crate::load_balancer::{LoadBalancer, LbContext};
 
 /// 3. 平滑加权轮询负载均衡器 (Weighted Round-Robin - SWRR)
 pub struct WeightedRoundRobinBalancer {
@@ -23,7 +23,11 @@ impl Default for WeightedRoundRobinBalancer {
 }
 
 impl LoadBalancer for WeightedRoundRobinBalancer {
-    fn choose(&self, instances: &[ServiceInstance], _ctx: Option<&LbContext>) -> Option<ServiceInstance> {
+    fn choose(
+        &self,
+        instances: &[ServiceInstance],
+        _ctx: Option<&LbContext>,
+    ) -> Option<ServiceInstance> {
         if instances.is_empty() {
             return None;
         }

@@ -1,9 +1,9 @@
 use async_trait::async_trait;
+use galax_discovery::ServiceInstance;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use galax_discovery::ServiceInstance;
-use std::sync::Arc;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// 插件在 request_filter 阶段的执行决策流。
 #[derive(Debug, Clone)]
@@ -23,7 +23,7 @@ pub enum PluginAction {
 pub trait GatewayPlugin: Send + Sync {
     /// 插件的唯一名称，例如 "StripPrefix"
     fn name(&self) -> &str;
-    
+
     /// 1. 对应 Pingora 的 request_filter 阶段。在请求被转发给上游服务之前调用。
     /// 返回 `Ok(PluginAction::Continue)` 表示请求允许继续；
     /// 返回 `Ok(PluginAction::ShortCircuit { .. })` 表示该插件要求拦截并执行短路。
@@ -55,10 +55,7 @@ pub trait GatewayPlugin: Send + Sync {
     }
 
     /// 4. 对应 Pingora 的 logging 阶段。在请求彻底完成并记录 Access Log / 打点监控时调用。
-    async fn logging(
-        &self,
-        session: &mut Session,
-    ) {
+    async fn logging(&self, session: &mut Session) {
         let _ = session;
     }
 }

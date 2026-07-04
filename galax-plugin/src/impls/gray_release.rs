@@ -1,7 +1,7 @@
-use async_trait::async_trait;
-use pingora::proxy::Session;
 use crate::traits::GatewayPlugin;
+use async_trait::async_trait;
 use galax_discovery::ServiceInstance;
+use pingora::proxy::Session;
 
 /// 灰度流量分流与节点过滤插件。
 pub struct GrayReleasePlugin {
@@ -35,7 +35,7 @@ impl GatewayPlugin for GrayReleasePlugin {
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -46,7 +46,9 @@ pub struct GrayReleaseConfig {
 impl GatewayPluginWithConfig for GrayReleasePlugin {
     type Config = GrayReleaseConfig;
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
+    fn create_with_config(
+        config: Self::Config,
+    ) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
         Ok(std::sync::Arc::new(GrayReleasePlugin::new(
             config.header_name,
         )))

@@ -1,11 +1,11 @@
-use async_trait::async_trait;
-use pingora::proxy::Session;
 use crate::traits::{GatewayPlugin, PluginAction};
+use async_trait::async_trait;
+use hmac::{Hmac, Mac};
+use pingora::proxy::Session;
 use serde::Deserialize;
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::Arc;
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -42,7 +42,8 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 log::warn!("ApiSignature 插件拦截: 缺少 X-App-Key 头");
                 return Ok(PluginAction::ShortCircuit {
                     status: 401,
-                    body: "{\"error\": \"Unauthorized\", \"message\": \"缺少 X-App-Key 标识\"}".to_string(),
+                    body: "{\"error\": \"Unauthorized\", \"message\": \"缺少 X-App-Key 标识\"}"
+                        .to_string(),
                     headers: None,
                 });
             }
@@ -54,7 +55,8 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 log::warn!("ApiSignature 插件拦截: 缺少 X-Signature 头");
                 return Ok(PluginAction::ShortCircuit {
                     status: 401,
-                    body: "{\"error\": \"Unauthorized\", \"message\": \"缺少 X-Signature 签名\"}".to_string(),
+                    body: "{\"error\": \"Unauthorized\", \"message\": \"缺少 X-Signature 签名\"}"
+                        .to_string(),
                     headers: None,
                 });
             }
@@ -66,7 +68,8 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 log::warn!("ApiSignature 插件拦截: 缺少 X-Timestamp 头");
                 return Ok(PluginAction::ShortCircuit {
                     status: 401,
-                    body: "{\"error\": \"Unauthorized\", \"message\": \"缺少 X-Timestamp 时间戳\"}".to_string(),
+                    body: "{\"error\": \"Unauthorized\", \"message\": \"缺少 X-Timestamp 时间戳\"}"
+                        .to_string(),
                     headers: None,
                 });
             }
@@ -76,10 +79,14 @@ impl GatewayPlugin for ApiSignaturePlugin {
         let req_timestamp = match timestamp_str.parse::<u64>() {
             Ok(t) => t,
             Err(_) => {
-                log::warn!("ApiSignature 插件拦截: X-Timestamp 格式无效 [{}]", timestamp_str);
+                log::warn!(
+                    "ApiSignature 插件拦截: X-Timestamp 格式无效 [{}]",
+                    timestamp_str
+                );
                 return Ok(PluginAction::ShortCircuit {
                     status: 400,
-                    body: "{\"error\": \"Bad Request\", \"message\": \"X-Timestamp 格式无效\"}".to_string(),
+                    body: "{\"error\": \"Bad Request\", \"message\": \"X-Timestamp 格式无效\"}"
+                        .to_string(),
                     headers: None,
                 });
             }
@@ -93,7 +100,12 @@ impl GatewayPlugin for ApiSignaturePlugin {
         let diff = current_time.abs_diff(req_timestamp);
 
         if diff > self.clock_skew_seconds {
-            log::warn!("ApiSignature 插件拦截: 签名时间戳过期，当前时间：{}，请求时间：{}，相差：{}秒", current_time, req_timestamp, diff);
+            log::warn!(
+                "ApiSignature 插件拦截: 签名时间戳过期，当前时间：{}，请求时间：{}，相差：{}秒",
+                current_time,
+                req_timestamp,
+                diff
+            );
             return Ok(PluginAction::ShortCircuit {
                 status: 401,
                 body: "{\"error\": \"Unauthorized\", \"message\": \"请求时间戳超出时钟偏差窗口，已被视为重放攻击\"}".to_string(),
@@ -108,7 +120,8 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 log::warn!("ApiSignature 插件拦截: 未识别的 AppKey [{}]", app_key);
                 return Ok(PluginAction::ShortCircuit {
                     status: 401,
-                    body: "{\"error\": \"Unauthorized\", \"message\": \"未识别的 AppKey\"}".to_string(),
+                    body: "{\"error\": \"Unauthorized\", \"message\": \"未识别的 AppKey\"}"
+                        .to_string(),
                     headers: None,
                 });
             }
@@ -136,14 +149,23 @@ impl GatewayPlugin for ApiSignaturePlugin {
         mac.update(sign_material.as_bytes());
         let result = mac.finalize();
         // 零依赖转换 hex
-        let expected_signature: String = result.into_bytes().iter().map(|b| format!("{:02x}", b)).collect();
+        let expected_signature: String = result
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
 
         // 6. 验证签名
         if !expected_signature.eq_ignore_ascii_case(signature) {
-            log::warn!("ApiSignature 插件拦截: 签名不匹配! 期望值: {}, 实际值: {}", expected_signature, signature);
+            log::warn!(
+                "ApiSignature 插件拦截: 签名不匹配! 期望值: {}, 实际值: {}",
+                expected_signature,
+                signature
+            );
             return Ok(PluginAction::ShortCircuit {
                 status: 401,
-                body: "{\"error\": \"Unauthorized\", \"message\": \"API 签名验证不通过\"}".to_string(),
+                body: "{\"error\": \"Unauthorized\", \"message\": \"API 签名验证不通过\"}"
+                    .to_string(),
                 headers: None,
             });
         }
@@ -152,7 +174,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 
 #[derive(Deserialize)]
 pub struct ApiSignatureConfig {

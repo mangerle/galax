@@ -365,7 +365,9 @@ mod tests {
             port,
             discovery: vec![],
             dynamic_route: false,
-            dynamic_config: DynamicConfigSpec::File { path: "x.yaml".to_string() },
+            dynamic_config: DynamicConfigSpec::File {
+                path: "x.yaml".to_string(),
+            },
             pingora: None,
             log: LogConfig::default(),
         }
@@ -391,7 +393,9 @@ mod tests {
     #[test]
     fn test_validate_rejects_empty_file_path() {
         let mut cfg = cfg_with_port(8000);
-        cfg.dynamic_config = DynamicConfigSpec::File { path: "   ".to_string() };
+        cfg.dynamic_config = DynamicConfigSpec::File {
+            path: "   ".to_string(),
+        };
         let err = cfg.validate().expect_err("空 path 应校验失败");
         assert!(
             format!("{:?}", err).contains("path"),

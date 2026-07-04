@@ -1,11 +1,11 @@
+use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use crate::traits::{GatewayPlugin, PluginAction};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::str::FromStr;
+use std::sync::Arc;
 
 pub struct CorsPlugin {
     allow_origins: Vec<String>,
@@ -35,7 +35,7 @@ impl CorsPlugin {
     // 辅助函数：根据请求的 Origin 头，计算最合适的 Access-Control-Allow-Origin 值
     fn resolve_allowed_origin(&self, request_origin: Option<&str>) -> Option<String> {
         let is_wildcard = self.allow_origins.iter().any(|o| o == "*");
-        
+
         match request_origin {
             Some(origin) => {
                 if is_wildcard {
@@ -46,7 +46,11 @@ impl CorsPlugin {
                     } else {
                         Some("*".to_string())
                     }
-                } else if self.allow_origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+                } else if self
+                    .allow_origins
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(origin))
+                {
                     Some(origin.to_string())
                 } else {
                     None
@@ -66,27 +70,36 @@ impl CorsPlugin {
     // 构造跨域相关的 HTTP 响应头 Map
     fn build_cors_headers(&self, origin_val: Option<String>) -> HashMap<String, String> {
         let mut headers = HashMap::new();
-        
+
         if let Some(origin) = origin_val {
             headers.insert("Access-Control-Allow-Origin".to_string(), origin);
         }
-        
+
         if !self.allow_methods.is_empty() {
-            headers.insert("Access-Control-Allow-Methods".to_string(), self.allow_methods.join(", "));
+            headers.insert(
+                "Access-Control-Allow-Methods".to_string(),
+                self.allow_methods.join(", "),
+            );
         }
-        
+
         if !self.allow_headers.is_empty() {
-            headers.insert("Access-Control-Allow-Headers".to_string(), self.allow_headers.join(", "));
+            headers.insert(
+                "Access-Control-Allow-Headers".to_string(),
+                self.allow_headers.join(", "),
+            );
         }
-        
+
         if let Some(true) = self.allow_credentials {
-            headers.insert("Access-Control-Allow-Credentials".to_string(), "true".to_string());
+            headers.insert(
+                "Access-Control-Allow-Credentials".to_string(),
+                "true".to_string(),
+            );
         }
-        
+
         if let Some(age) = self.max_age {
             headers.insert("Access-Control-Max-Age".to_string(), age.to_string());
         }
-        
+
         headers
     }
 }
@@ -100,14 +113,20 @@ impl GatewayPlugin for CorsPlugin {
     async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
         let req_header = session.req_header();
         let method = req_header.method.as_str();
-        
+
         // 只有当请求方法是 OPTIONS 且包含请求头 Access-Control-Request-Method 时，才作为 CORS 预检请求拦截短路
-        let is_preflight = method == "OPTIONS" && req_header.headers.contains_key("Access-Control-Request-Method");
-        
+        let is_preflight = method == "OPTIONS"
+            && req_header
+                .headers
+                .contains_key("Access-Control-Request-Method");
+
         if is_preflight {
-            let request_origin = req_header.headers.get("Origin").and_then(|v| v.to_str().ok());
+            let request_origin = req_header
+                .headers
+                .get("Origin")
+                .and_then(|v| v.to_str().ok());
             let allowed_origin = self.resolve_allowed_origin(request_origin);
-            
+
             // 只有当跨域 Origin 被允许时，才下发 CORS 成功响应，否则拒绝
             if allowed_origin.is_some() {
                 let cors_headers = self.build_cors_headers(allowed_origin);
@@ -121,7 +140,8 @@ impl GatewayPlugin for CorsPlugin {
                 log::warn!("Cors 插件拦截 OPTIONS 预检请求: Origin 不在允许列表中");
                 return Ok(PluginAction::ShortCircuit {
                     status: 400,
-                    body: "{\"error\": \"Bad Request\", \"message\": \"CORS Origin 验证失败\"}".to_string(),
+                    body: "{\"error\": \"Bad Request\", \"message\": \"CORS Origin 验证失败\"}"
+                        .to_string(),
                     headers: None,
                 });
             }
@@ -135,9 +155,13 @@ impl GatewayPlugin for CorsPlugin {
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
     ) -> anyhow::Result<()> {
-        let request_origin = session.req_header().headers.get("Origin").and_then(|v| v.to_str().ok());
+        let request_origin = session
+            .req_header()
+            .headers
+            .get("Origin")
+            .and_then(|v| v.to_str().ok());
         let allowed_origin = self.resolve_allowed_origin(request_origin);
-        
+
         if let Some(origin) = allowed_origin {
             let cors_headers = self.build_cors_headers(Some(origin));
             for (k, v) in cors_headers {
@@ -147,12 +171,12 @@ impl GatewayPlugin for CorsPlugin {
                 upstream_response.headers.insert(h_name, h_val);
             }
         }
-        
+
         Ok(())
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 
 #[derive(Deserialize)]
 pub struct CorsConfig {

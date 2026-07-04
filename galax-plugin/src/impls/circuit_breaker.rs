@@ -1,11 +1,11 @@
+use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use crate::traits::{GatewayPlugin, PluginAction};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH, Instant, Duration};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BreakerState {
@@ -84,9 +84,12 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         {
             let mut rt = self.runtime.lock().unwrap();
             if rt.state == BreakerState::Open
-                && let Some(open_time) = rt.open_since {
+                && let Some(open_time) = rt.open_since
+            {
                 if now_instant.duration_since(open_time) >= self.wait_duration_in_open_state {
-                    log::info!("熔断降级插件: 熔断器冷却时间已到，状态由 [Open] 切换为 [HalfOpen]，开始探测上游服务健康度");
+                    log::info!(
+                        "熔断降级插件: 熔断器冷却时间已到，状态由 [Open] 切换为 [HalfOpen]，开始探测上游服务健康度"
+                    );
                     rt.state = BreakerState::HalfOpen;
                     rt.half_open_success_count = 0;
                 } else {
@@ -105,8 +108,10 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        
-        let _ = session.req_header_mut().insert_header("X-Gateway-Start-Time", now_ms.to_string());
+
+        let _ = session
+            .req_header_mut()
+            .insert_header("X-Gateway-Start-Time", now_ms.to_string());
 
         Ok(PluginAction::Continue)
     }
@@ -149,7 +154,10 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             let mut rt = self.runtime.lock().unwrap();
             match rt.state {
                 BreakerState::Closed => {
-                    rt.records.push_back(CallRecord { is_failure, is_slow });
+                    rt.records.push_back(CallRecord {
+                        is_failure,
+                        is_slow,
+                    });
                     if rt.records.len() > self.sliding_window_size {
                         rt.records.pop_front();
                     }
@@ -162,7 +170,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
                         let fail_rate = failures / total;
                         let slow_rate = slow_calls / total;
 
-                        if fail_rate >= self.failure_rate_threshold || slow_rate >= self.slow_call_rate_threshold {
+                        if fail_rate >= self.failure_rate_threshold
+                            || slow_rate >= self.slow_call_rate_threshold
+                        {
                             log::warn!(
                                 "熔断降级插件: 异常率超限 (当前失败率: {:.2}%, 慢调用率: {:.2}%)，熔断器变迁为 [Open] 状态",
                                 fail_rate * 100.0,
@@ -184,7 +194,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
                     } else {
                         rt.half_open_success_count += 1;
                         if rt.half_open_success_count >= 3 {
-                            log::info!("熔断降级插件: 探测成功次数达标，熔断器恢复闭合进入 [Closed] 状态");
+                            log::info!(
+                                "熔断降级插件: 探测成功次数达标，熔断器恢复闭合进入 [Closed] 状态"
+                            );
                             rt.state = BreakerState::Closed;
                             rt.records.clear();
                         }
@@ -198,7 +210,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 
 #[derive(Deserialize)]
 pub struct CircuitBreakerConfig {
@@ -221,10 +233,12 @@ impl GatewayPluginWithConfig for CircuitBreakerPlugin {
         let slow_call_duration_ms = config.slow_call_duration_ms.unwrap_or(1000);
         let sliding_window_size = config.sliding_window_size.unwrap_or(20);
         let minimum_number_of_calls = config.minimum_number_of_calls.unwrap_or(10);
-        let wait_duration_in_open_state = Duration::from_secs(config.wait_duration_in_open_state.unwrap_or(15));
+        let wait_duration_in_open_state =
+            Duration::from_secs(config.wait_duration_in_open_state.unwrap_or(15));
         let fallback_status = config.fallback_status.unwrap_or(503);
         let fallback_body = config.fallback_body.unwrap_or_else(|| {
-            "{\"error\": \"Service Unavailable\", \"message\": \"服务熔断降级中，请稍后再试\"}".to_string()
+            "{\"error\": \"Service Unavailable\", \"message\": \"服务熔断降级中，请稍后再试\"}"
+                .to_string()
         });
 
         Ok(Arc::new(CircuitBreakerPlugin::new(CircuitBreakerParams {

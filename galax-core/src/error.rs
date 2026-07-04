@@ -1,5 +1,5 @@
-use pingora::proxy::Session;
 use pingora::http::ResponseHeader;
+use pingora::proxy::Session;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -42,7 +42,7 @@ pub async fn respond_short_circuit(
 ) -> anyhow::Result<()> {
     let mut resp = ResponseHeader::build(status, None)
         .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
-    
+
     resp.insert_header("Content-Type", "application/json")
         .map_err(|e| anyhow::anyhow!("插入 Content-Type 失败: {:?}", e))?;
     resp.insert_header("Content-Length", msg.len().to_string())
@@ -59,17 +59,17 @@ pub async fn respond_short_circuit(
             }
         }
     }
-    
+
     session
         .write_response_header(Box::new(resp), false)
         .await
         .map_err(|e| anyhow::anyhow!("写入响应头失败: {:?}", e))?;
-    
+
     let body_bytes = bytes::Bytes::copy_from_slice(msg.as_bytes());
     session
         .write_response_body(Some(body_bytes), true)
         .await
         .map_err(|e| anyhow::anyhow!("写入响应体失败: {:?}", e))?;
-    
+
     Ok(())
 }

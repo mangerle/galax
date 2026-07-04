@@ -1,7 +1,7 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::hash::Hasher;
+use crate::load_balancer::{LbContext, LoadBalancer};
 use galax_discovery::ServiceInstance;
-use crate::load_balancer::{LoadBalancer, LbContext};
+use std::hash::Hasher;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// P2C (Power of Two Choices) 负载均衡器
 /// 结合了活跃连接数与权重进行两随机选优，采用数学上概率均等的无放回抽样模型，有效防止高并发下的“羊群效应”。
@@ -35,7 +35,11 @@ impl PowerOfTwoChoicesBalancer {
 }
 
 impl LoadBalancer for PowerOfTwoChoicesBalancer {
-    fn choose(&self, instances: &[ServiceInstance], _ctx: Option<&LbContext>) -> Option<ServiceInstance> {
+    fn choose(
+        &self,
+        instances: &[ServiceInstance],
+        _ctx: Option<&LbContext>,
+    ) -> Option<ServiceInstance> {
         if instances.is_empty() {
             return None;
         }

@@ -1,6 +1,6 @@
+use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
-use crate::traits::{GatewayPlugin, PluginAction};
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -27,13 +27,16 @@ impl GatewayPlugin for SetRequestHeaderPlugin {
                 .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", k, e))?;
             let header_value = http::header::HeaderValue::from_str(v)
                 .map_err(|e| anyhow::anyhow!("无效的 Header 值 [{}]: {}", v, e))?;
-            session.req_header_mut().headers.insert(header_name, header_value);
+            session
+                .req_header_mut()
+                .headers
+                .insert(header_name, header_value);
         }
         Ok(PluginAction::Continue)
     }
 }
 
-use crate::traits::{GatewayPluginWithConfig, AutoPluginCreator, PluginCreator};
+use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -44,7 +47,9 @@ pub struct SetRequestHeaderConfig {
 impl GatewayPluginWithConfig for SetRequestHeaderPlugin {
     type Config = SetRequestHeaderConfig;
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
+    fn create_with_config(
+        config: Self::Config,
+    ) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
         Ok(std::sync::Arc::new(SetRequestHeaderPlugin::new(
             config.headers,
         )))
