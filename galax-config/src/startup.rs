@@ -66,6 +66,217 @@ pub enum DynamicConfigSpec {
     },
 }
 
+/// 日志输出格式。对应 `log.format` 配置项。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// 默认完整格式:时间戳 级别 target: 消息
+    Full,
+    /// 紧凑格式:省略部分字段
+    Compact,
+    /// 多行美化格式,适合开发调试
+    Pretty,
+    /// JSON 结构化格式,适合日志采集系统
+    Json,
+}
+
+impl Default for LogFormat {
+    fn default() -> Self {
+        LogFormat::Full
+    }
+}
+
+/// 终端输出目标。对应 `log.console.target` 配置项。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConsoleTarget {
+    /// 标准输出(默认)
+    Stdout,
+    /// 标准错误
+    Stderr,
+}
+
+impl Default for ConsoleTarget {
+    fn default() -> Self {
+        ConsoleTarget::Stdout
+    }
+}
+
+/// 终端日志配置。对应 `log.console` 配置项。
+///
+/// 终端输出默认关闭;开启后日志会同时写入文件与终端(双写)。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsoleConfig {
+    /// 是否启用终端输出,默认 false。
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// 终端输出目标,默认 [`ConsoleTarget::Stdout`]。
+    #[serde(default)]
+    pub target: ConsoleTarget,
+}
+
+impl Default for ConsoleConfig {
+    fn default() -> Self {
+        ConsoleConfig {
+            enabled: false,
+            target: ConsoleTarget::default(),
+        }
+    }
+}
+
+/// ANSI 颜色模式。对应 `log.ansi` 配置项。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AnsiMode {
+    /// 终端支持时启用(默认)
+    Auto,
+    /// 总是启用
+    Always,
+    /// 总是禁用
+    Never,
+}
+
+impl Default for AnsiMode {
+    fn default() -> Self {
+        AnsiMode::Auto
+    }
+}
+
+/// 文件日志轮转策略。对应 `log.file.rotation` 配置项。
+///
+/// 注意:底层基于 tracing-appender,仅支持按**时间**轮转;
+/// 按**大小**轮转暂不支持(如需要需引入额外组件)。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogRotation {
+    /// 不轮转,所有日志写入同一文件
+    Never,
+    /// 每小时轮转
+    Hourly,
+    /// 每天轮转(默认)
+    Daily,
+}
+
+impl Default for LogRotation {
+    fn default() -> Self {
+        LogRotation::Daily
+    }
+}
+
+/// 文件日志配置。对应 `log.file` 配置项,默认启用。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileLogConfig {
+    /// 是否启用文件输出,默认 true。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// 日志文件路径,默认 `logs/galax.log`。
+    #[serde(default = "default_file_path")]
+    pub path: String,
+
+    /// 轮转策略,默认每天。详见 [`LogRotation`]。
+    #[serde(default)]
+    pub rotation: LogRotation,
+}
+
+fn default_file_path() -> String {
+    "logs/galax.log".to_string()
+}
+
+impl Default for FileLogConfig {
+    fn default() -> Self {
+        FileLogConfig {
+            enabled: true,
+            path: default_file_path(),
+            rotation: LogRotation::default(),
+        }
+    }
+}
+
+/// 时间戳配置。对应 `log.timestamp` 配置项。
+///
+/// 第一版仅控制是否输出时间戳;精度与时区(utc/local)暂未开放配置,
+/// 使用 tracing-subscriber 默认的 RFC3339 UTC。
+/// 后续如需精确控制精度或本地时区,再引入 chrono。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimestampConfig {
+    /// 是否输出时间戳,默认 true。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for TimestampConfig {
+    fn default() -> Self {
+        TimestampConfig { enabled: true }
+    }
+}
+
+/// 日志子系统配置。对应静态启动配置 `gateway.yaml` 的 `log` 段。
+///
+/// 所有字段均带默认值,不配置 `log` 段时整体回落到合理默认
+/// (文件输出 + full + info 过滤,日志写入 `logs/galax.log`,终端不输出)。
+///
+/// **级别优先级**:[`level`](Self::level) > `RUST_LOG` 环境变量 > 内置默认 `"info"`。
+///
+/// 该配置为启动期一次性读取的静态配置,不支持运行时热更新,修改后需重启生效。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogConfig {
+    /// 级别过滤器,语法同 `RUST_LOG`,支持 per-module,例如
+    /// `"info,nacos_sdk=error,tracing=warn"`。
+    ///
+    /// 为 `None` 时回落到 `RUST_LOG` 环境变量,再回落到内置默认 `"info"`。
+    #[serde(default)]
+    pub level: Option<String>,
+
+    /// 输出格式,默认 [`LogFormat::Full`]。
+    #[serde(default)]
+    pub format: LogFormat,
+
+    /// 文件日志配置,默认启用(写入 `logs/galax.log`)。
+    #[serde(default)]
+    pub file: FileLogConfig,
+
+    /// 终端日志配置,默认关闭。开启后与文件双写。
+    #[serde(default)]
+    pub console: ConsoleConfig,
+
+    /// 时间戳配置。
+    #[serde(default)]
+    pub timestamp: TimestampConfig,
+
+    /// 是否显示 module path(target),默认 true。
+    #[serde(default = "default_true")]
+    pub show_target: bool,
+
+    /// 是否显示线程名与线程 id,默认 false。
+    #[serde(default)]
+    pub show_thread: bool,
+
+    /// ANSI 颜色模式,默认 [`AnsiMode::Auto`]。
+    #[serde(default)]
+    pub ansi: AnsiMode,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        LogConfig {
+            level: None,
+            format: LogFormat::default(),
+            file: FileLogConfig::default(),
+            console: ConsoleConfig::default(),
+            timestamp: TimestampConfig::default(),
+            show_target: true,
+            show_thread: false,
+            ansi: AnsiMode::default(),
+        }
+    }
+}
+
 /// 网关启动配置。
 ///
 /// 遵循「静态-动态」分层原则:此处只保留启动必需的、变更频率极低的字段;
@@ -93,6 +304,10 @@ pub struct GatewayConfig {
 
     /// Pingora 原生服务器配置(可选),可以直接序列化并透明赋给 Pingora Server
     pub pingora: Option<pingora::server::configuration::ServerConf>,
+
+    /// 日志子系统配置。未配置时回落到 [`LogConfig::default`]。
+    #[serde(default)]
+    pub log: LogConfig,
 }
 
 impl GatewayConfig {
@@ -100,7 +315,6 @@ impl GatewayConfig {
     /// 如果 Opt 中未指定 conf 路径，则默认加载当前目录下的 "gateway.yaml" 兜底。
     pub fn load_from_opt(opt: &pingora::server::configuration::Opt) -> anyhow::Result<Self> {
         let config_path = opt.conf.as_deref().unwrap_or("gateway.yaml");
-        log::info!("正在加载网关启动配置文件: {}", config_path);
 
         let file = File::open(config_path)
             .with_context(|| format!("打开配置文件 {} 失败", config_path))?;
@@ -153,6 +367,7 @@ mod tests {
             dynamic_route: false,
             dynamic_config: DynamicConfigSpec::File { path: "x.yaml".to_string() },
             pingora: None,
+            log: LogConfig::default(),
         }
     }
 

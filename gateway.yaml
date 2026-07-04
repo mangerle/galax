@@ -20,6 +20,34 @@ pingora:
   daemon: false
   error_log: "error.log"
 
+# 日志子系统配置(启动期一次性读取,不支持热更新,修改后需重启)。
+# 所有字段均可省略,省略时回落到默认:stdout + full 格式 + info 级别。
+log:
+  # 级别过滤器,语法同 RUST_LOG,支持 per-module。
+  # 优先级:此项 > RUST_LOG 环境变量 > 内置默认 "info"。
+  # 省略时回落到 RUST_LOG,再回落到 "info"。
+  level: "info,nacos_sdk=error,tracing=warn"
+  # 输出格式:full(默认) | compact | pretty | json
+  format: full
+  # 文件输出(默认启用)
+  file:
+    enabled: true             # 默认 true,写日志文件
+    path: "logs/galax.log"
+    rotation: daily           # never | hourly | daily(默认)
+  # 终端输出(默认关闭;开启则与文件双写)
+  console:
+    enabled: true            # 默认 false
+    target: stdout            # stdout | stderr,默认 stdout
+  # 时间戳:是否输出(默认 true)
+  timestamp:
+    enabled: true
+  # 是否显示 module path(默认 true)
+  show_target: true
+  # 是否显示线程名/id(默认 false)
+  show_thread: false
+  # ANSI 颜色:auto(默认,终端才着色) | always | never
+  ansi: auto
+
 # 服务发现配置:从注册中心拉取「某个服务名下的物理实例列表」。
 # 与 dynamic_config 是两个独立概念,允许分别对接不同后端。
 discovery:

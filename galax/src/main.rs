@@ -7,6 +7,8 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+mod logging;
+
 use anyhow::Result;
 use log::info;
 use std::sync::Arc;
@@ -20,16 +22,19 @@ use galax_core::{ConfigSourceService, DynamicRouteDiscoveryService, Gateway};
 use galax_lb::LoadBalancerRegistry;
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,nacos_sdk=error,tracing=warn"))
-        .target(env_logger::Target::Stdout)
-        .format_timestamp_millis()
-        .init();
-
-    info!("正在初始化 Galax 网关引擎...");
-
-    // 1. 加载静态启动配置(port / discovery / dynamic_config / pingora ...)
+    // 1. 加载静态启动配置,并据此初始化日志子系统。
+    //    日志子系统尚未初始化(其配置正由本步加载),配置加载完成后由下方 info! 补报。
     let opt = Opt::parse_args();
     let config = GatewayConfig::load_from_opt(&opt)?;
+    //    按 config.log 构建 tracing subscriber,经 LogTracer 桥接 `log` facade
+    //    (Pingora 与现有代码的 `log::` 宏统一接入,同一套 filter)。全局 subscriber 仅可安装一次。
+    logging::init_logger(&config.log)?;
+
+    info!(
+        "已加载网关启动配置文件: {}",
+        opt.conf.as_deref().unwrap_or("gateway.yaml")
+    );
+    info!("正在初始化 Galax 网关引擎...");
 
     // 2. 构建负载均衡器注册表:初始策略为空(discovery_client 由后台服务延迟注入,
     //    策略由 ConfigSourceService 加载初始配置后经 apply_policies 热切换)。
