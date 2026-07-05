@@ -41,7 +41,7 @@ impl FileConfigSource {
         let config = DynamicConfig::parse_yaml(&content)
             .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))?;
         log::info!(
-            "已从单文件 {:?} 加载动态配置:routes={}, global_plugins={}, services={}",
+            "从配置文件 {:?} 加载动态配置:routes={}, global_plugins={}, services={}",
             path,
             config.routes.len(),
             config.global_plugins.len(),
@@ -91,7 +91,7 @@ impl ConfigSource for FileConfigSource {
             .map_err(|e| anyhow::anyhow!("监听单文件父目录 {:?} 失败: {:?}", parent, e))?;
 
         log::info!(
-            "动态配置文件监听器已启动,目标文件={:?},监听父目录={:?}",
+            "动态配置文件监听器已启动,目标文件={:?},父目录={:?}",
             path,
             parent
         );

@@ -561,14 +561,8 @@ impl GatewayConfig {
         }
 
         // 6. 明文 HTTP 与 TLS 端口不能相同(双栈模式下必须互异)
-        if self.http.enabled
-            && self.tls.enabled
-            && self.http.port == self.tls.port
-        {
-            anyhow::bail!(
-                "http.port ({}) 不能与 tls.port 相同",
-                self.http.port
-            );
+        if self.http.enabled && self.tls.enabled && self.http.port == self.tls.port {
+            anyhow::bail!("http.port ({}) 不能与 tls.port 相同", self.http.port);
         }
 
         Ok(())

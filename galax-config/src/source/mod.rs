@@ -61,7 +61,7 @@ impl DynamicConfigSpec {
     pub async fn build(&self) -> anyhow::Result<Arc<dyn ConfigSource>> {
         match self {
             DynamicConfigSpec::File { path } => {
-                log::info!("正在初始化本地文件动态配置源,单文件路径:{}", path);
+                log::info!("正在初始化本地文件动态配置源,配置文件路径:{}", path);
                 Ok(Arc::new(FileConfigSource::new(path)) as Arc<dyn ConfigSource>)
             }
             DynamicConfigSpec::Nacos {

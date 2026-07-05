@@ -223,7 +223,7 @@ impl Gateway {
         // 同步当前生效路由总数到指标
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
         log::info!(
-            "网关状态已原子热更新:合并后路由总数 {} (base 显式 {} 条,discovered 服务 {} 个,部分可能被显式 URI 抑制)",
+            "网关状态热更新:路由总数 {} (配置文件 {} 条,discovered 服务 {} 个)",
             merged_count,
             base_routes_count,
             discovered.len()
@@ -435,13 +435,19 @@ mod tests {
             .iter()
             .find(|r| r.id == "dynamic-secure-svc-route")
             .expect("secure-svc 兜底路由应存在");
-        assert_eq!(secure.uri, "lbs://secure-svc", "声明 https 的服务应生成 lbs://");
+        assert_eq!(
+            secure.uri, "lbs://secure-svc",
+            "声明 https 的服务应生成 lbs://"
+        );
 
         let plain = merged
             .iter()
             .find(|r| r.id == "dynamic-plain-svc-route")
             .expect("plain-svc 兜底路由应存在");
-        assert_eq!(plain.uri, "lb://plain-svc", "未声明的服务默认 http,生成 lb://");
+        assert_eq!(
+            plain.uri, "lb://plain-svc",
+            "未声明的服务默认 http,生成 lb://"
+        );
     }
 
     #[test]
@@ -486,9 +492,9 @@ mod tests {
         // 构造一个无服务的最小可用 LB registry
         use galax_lb::LoadBalancerRegistry;
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(
-            std::collections::HashMap::new(),
-        )) as Arc<dyn galax_discovery::DiscoveryClient>);
+        lb.set_discovery_client(Arc::new(
+            galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
+        ) as Arc<dyn galax_discovery::DiscoveryClient>);
 
         // 用正常空 config 启动 Gateway
         let empty = DynamicConfig::default();
@@ -517,9 +523,9 @@ mod tests {
         use galax_lb::LoadBalancerRegistry;
 
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(
-            std::collections::HashMap::new(),
-        )) as Arc<dyn galax_discovery::DiscoveryClient>);
+        lb.set_discovery_client(Arc::new(
+            galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
+        ) as Arc<dyn galax_discovery::DiscoveryClient>);
         let gw = Gateway::new(lb, DynamicConfig::default(), None).expect("init ok");
 
         // 先应用一份合法配置
@@ -548,9 +554,9 @@ mod tests {
         use galax_lb::LoadBalancerRegistry;
 
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        lb.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(
-            std::collections::HashMap::new(),
-        )) as Arc<dyn galax_discovery::DiscoveryClient>);
+        lb.set_discovery_client(Arc::new(
+            galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
+        ) as Arc<dyn galax_discovery::DiscoveryClient>);
         let gw = Gateway::new(lb, DynamicConfig::default(), None).expect("init ok");
 
         // 第一次:加 svc-a, svc-b

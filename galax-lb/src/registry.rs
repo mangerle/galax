@@ -194,10 +194,10 @@ impl LoadBalancerRegistry {
         self.service_policies.store(Arc::new(new_policies));
 
         if to_evict.is_empty() {
-            log::debug!("LB 策略无实质变化,跳过驱逐");
+            log::debug!("负载均衡策略无实质变化,跳过驱逐");
         } else {
             log::info!(
-                "LB 策略热更新完成,共评估 {} 个服务,实际驱逐已存在实例 {} 个",
+                "负载均衡策略热更新完成,共评估 {} 个服务,实际驱逐已存在实例 {} 个",
                 to_evict.len(),
                 evicted
             );

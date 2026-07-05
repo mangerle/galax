@@ -7,15 +7,15 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-mod observability;
 mod logging;
+mod observability;
 
 use anyhow::Result;
 use log::info;
 use std::sync::Arc;
 
 use pingora::apps::http_app::HttpServer;
-use pingora::proxy::http_proxy_service;
+use pingora::proxy::http_proxy_service_with_name;
 use pingora::server::Server;
 use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
@@ -62,7 +62,11 @@ fn main() -> Result<()> {
     // 这里 clone 的是 `Gateway`(不是 Arc<Gateway>),满足 Pingora 内部对值类型的要求。
     // 浅克隆语义详见 engine.rs 的 `impl Clone for Gateway`:
     // 所有 ArcSwap 容器共享,因此 Pingora 内的副本能即时看到后台服务对 state 的更新。
-    let mut gateway_service = http_proxy_service(&server.configuration, gateway.as_ref().clone());
+    let mut gateway_service = http_proxy_service_with_name(
+        &server.configuration,
+        gateway.as_ref().clone(),
+        "GalaxGatewayProxyService",
+    );
 
     // 业务监听端口:明文 HTTP 与下游 TLS 终止(HTTPS)相互独立,至少启用其一(已由
     // validate 校验)。二者挂载到同一个 HttpProxyService 上,共享路由树与插件链——
@@ -72,7 +76,7 @@ fn main() -> Result<()> {
     if config.http.enabled {
         let http_addr = format!("0.0.0.0:{}", config.http.port);
         gateway_service.add_tcp(&http_addr);
-        info!("HTTP 监听: {}", http_addr);
+        info!("已启用 HTTP 监听: {}", http_addr);
     }
     if config.tls.enabled {
         let tls_addr = format!("0.0.0.0:{}", config.tls.port);
@@ -80,7 +84,7 @@ fn main() -> Result<()> {
         // 已在 validate 阶段检查存在性;此处加载失败会直接返回启动错误。
         gateway_service.add_tls(&tls_addr, &config.tls.cert, &config.tls.key)?;
         info!(
-            "已启用下游 TLS 终止,HTTPS 监听: {} (cert: {})",
+            "已启用 HTTPS 监听: {} (cert: {})",
             tls_addr, config.tls.cert
         );
     }
@@ -112,24 +116,16 @@ fn main() -> Result<()> {
             &config.observability,
         ));
         let mut observability_service =
-            Service::new("Galax 管理端口".to_string(), observability_app);
+            Service::new("Observability".to_string(), observability_app);
         let observability_addr = format!("0.0.0.0:{}", config.observability.port);
         observability_service.add_tcp(&observability_addr);
         server.add_service(observability_service);
         info!(
-            "可观测性管理端口已启用: {} (/live /ready /health /metrics)",
+            "已启用可观测性管理: {} (/live /ready /health /metrics)",
             observability_addr
         );
     }
 
-    // 汇总业务监听端点,便于启动日志一目了然
-    let mut endpoints: Vec<String> = Vec::new();
-    if config.http.enabled {
-        endpoints.push(format!("http://0.0.0.0:{}", config.http.port));
-    }
-    if config.tls.enabled {
-        endpoints.push(format!("https://0.0.0.0:{}", config.tls.port));
-    }
-    info!("Galax 网关服务就绪,业务监听: {}", endpoints.join(", "));
+    info!("Galax 网关服务就绪");
     server.run_forever();
 }

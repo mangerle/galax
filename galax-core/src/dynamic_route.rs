@@ -74,9 +74,10 @@ async fn build_discovery_client(
                 password,
             } => {
                 log::info!(
-                    "正在初始化 Nacos 动态发现源: 地址={}, 监听组={:?}, 认证={}",
+                    "正在初始化 Nacos 动态发现源: server_addr={}, namespace={}, group={}, 认证={}",
                     server_addr,
-                    group,
+                    namespace.as_deref().unwrap_or("public"),
+                    group.as_deref().unwrap_or("DEFAULT_GROUP"),
                     username.is_some()
                 );
                 let nacos_client = Arc::new(
