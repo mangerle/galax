@@ -15,7 +15,7 @@ pub struct GatewayCtx {
     /// 当前请求命中的所有插件链（全局 + 局部）的堆指针拷贝，后续阶段直接读取以消除 Map 查询
     pub plugins: Option<Vec<Arc<dyn GatewayPlugin>>>,
     // ── 可观测性埋点字段 ──
-    /// 请求进入时间，在 `request_filter` 开头记录，`logging` 阶段计算端到端耗时。
+    /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。
     pub request_start: Option<std::time::Instant>,
     /// 上游响应状态码，在 `response_filter` 捕获，供 `logging` 提交 `REQUESTS` 指标。
     pub upstream_status: Option<u16>,

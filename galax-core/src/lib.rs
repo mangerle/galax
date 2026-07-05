@@ -189,10 +189,6 @@ impl ProxyHttp for Gateway {
         session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<bool> {
-        // 可观测性埋点:记录请求起始时间,递增并发请求数
-        ctx.request_start = Some(std::time::Instant::now());
-        metrics::ACTIVE_REQUESTS.inc();
-
         let state = self.state.load();
         let registry_guard = &state.route_registry;
 
@@ -320,6 +316,19 @@ impl ProxyHttp for Gateway {
         Ok(false) // 返回 Ok(false)，通知 Pingora 继续向后走，进入 upstream_peer 挑选目标主机
     }
 
+    /// 0. 请求最早期埋点阶段:在任何下游模块与业务逻辑之前记录请求起始时间、
+    /// 递增并发请求数。此阶段无法短路(返回 `Result<()>`),仅做无路由依赖的初始化。
+    async fn early_request_filter(
+        &self,
+        _session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> pingora::Result<()> {
+        // 可观测性埋点:记录请求起始时间,递增并发请求数
+        ctx.request_start = Some(std::time::Instant::now());
+        metrics::ACTIVE_REQUESTS.inc();
+        Ok(())
+    }
+
     /// 4. 响应过滤阶段：执行配置的后置插件，支持改写响应头部。
     async fn response_filter(
         &self,
@@ -356,8 +365,9 @@ impl ProxyHttp for Gateway {
             inst.active_conns
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
-        // 并发请求数指标:仅在 request_filter 执行过(已 inc)时 dec,
-        // 避免内置下游过滤器失败路径下 request_filter 未执行导致 gauge 变负
+        // 并发请求数指标:仅在 early_request_filter 执行过(已 inc)时 dec。
+        // early_request_filter 在所有路径(含内置下游模块失败)之前执行,
+        // 且 Pingora 任何错误路径都会走到 logging,故 inc/dec 必然成对,不会变负。
         if ctx.request_start.is_some() {
             metrics::ACTIVE_REQUESTS.dec();
         }
