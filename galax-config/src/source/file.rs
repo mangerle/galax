@@ -29,16 +29,20 @@ impl FileConfigSource {
         Self { path: path.into() }
     }
 
-    /// 读取并解析指定路径的动态配置(读 + [`DynamicConfig::parse_yaml`])。
+    /// 读取动态配置文件的原始内容。
     ///
-    /// 设计为关联函数(非 `&self` 方法):既服务于 async trait 实现,
-    /// 也服务于文件监听线程内的重扫描——后者在独立 OS 线程里只持有 `PathBuf`,
-    /// 不持有 `&self`。关联函数避免了「在闭包内重建一个 `FileConfigSource`」的脆弱模式
-    /// (未来给本类型新增字段时容易漏拷贝)。
-    fn load_from_path(path: &Path) -> Result<DynamicConfig> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("读取动态配置单文件 {:?} 失败", path))?;
-        let config = DynamicConfig::parse_yaml(&content)
+    /// 与 [`Self::parse_content`] 拆分,使文件监听线程能在重扫前先拿到原始内容做去重比对
+    /// (见 [`watch`](ConfigSource::watch) 实现),避免读两次文件。
+    fn read_content(path: &Path) -> Result<String> {
+        std::fs::read_to_string(path).with_context(|| format!("读取动态配置单文件 {:?} 失败", path))
+    }
+
+    /// 解析原始内容为 [`DynamicConfig`] 并记录加载日志。
+    ///
+    /// 抽出解析与日志,供 [`Self::load_from_path`] 与监听线程重扫共用,
+    /// 保证两条路径的日志格式完全一致。
+    fn parse_content(content: &str, path: &Path) -> Result<DynamicConfig> {
+        let config = DynamicConfig::parse_yaml(content)
             .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))?;
         log::info!(
             "从配置文件 {:?} 加载动态配置:routes={}, global_plugins={}, services={}",
@@ -48,6 +52,17 @@ impl FileConfigSource {
             config.services.len()
         );
         Ok(config)
+    }
+
+    /// 读取并解析指定路径的动态配置(读 + [`DynamicConfig::parse_yaml`])。
+    ///
+    /// 设计为关联函数(非 `&self` 方法):既服务于 async trait 实现,
+    /// 也服务于文件监听线程内的重扫描——后者在独立 OS 线程里只持有 `PathBuf`,
+    /// 不持有 `&self`。关联函数避免了「在闭包内重建一个 `FileConfigSource`」的脆弱模式
+    /// (未来给本类型新增字段时容易漏拷贝)。
+    fn load_from_path(path: &Path) -> Result<DynamicConfig> {
+        let content = Self::read_content(path)?;
+        Self::parse_content(&content, path)
     }
 }
 
@@ -78,10 +93,6 @@ impl ConfigSource for FileConfigSource {
             anyhow::bail!("动态配置单文件父目录 {:?} 不存在,无法挂载监听", parent);
         }
 
-        // 同步完成 debouncer 构造与 watch 注册:任一失败都直接向上返回错误,
-        // 兑现 trait 契约「启动失败必须显式报错,杜绝 watch 已注册但实际没监听的静默不一致」。
-        // 之前的实现把这两步放在 spawn 线程内,失败只 log 后 return,
-        // 而 watch() 已经返回 Ok(rx),调用方无从知晓监听其实未启动。
         let (raw_tx, raw_rx) = std::sync::mpsc::channel();
         let mut debouncer = new_debouncer(Duration::from_millis(300), raw_tx)
             .map_err(|e| anyhow::anyhow!("构造文件监听 debouncer 失败: {:?}", e))?;
@@ -96,18 +107,15 @@ impl ConfigSource for FileConfigSource {
             parent
         );
 
-        // watch channel:文件监听线程(同步上下文)→ ConfigSourceService(异步上下文)。
-        // watch 天然只保留最新一份配置,慢消费者跳过中间值;初始值 default 仅占位,
-        // 调用方已先经 load_config apply 真实初始,首次 changed() 阻塞到第一次 send。
         let (tx, rx) = watch::channel(DynamicConfig::default());
 
-        // 单独一个 OS 线程承载 notify 的同步事件循环,避免与 tokio 调度器耦合。
-        // 线程内部使用同步 I/O 重扫描,不再依赖 async 运行时。
-        // debouncer 必须 move 进线程以保持 watcher 存活,否则监听立即失效。
         std::thread::Builder::new()
             .name("galax-cfg-watcher".into())
             .spawn(move || {
                 let _debouncer = debouncer;
+
+                // 上次成功处理的文件原始内容,用于内容级去重。
+                let mut last_content: Option<String> = None;
 
                 for res in raw_rx {
                     let events = match res {
@@ -118,30 +126,27 @@ impl ConfigSource for FileConfigSource {
                         }
                     };
 
-                    // 监听器只能稳定地挂到「父目录」上(inotify 对单文件的
-                    // 某些事件如 rename 会丢),因此收到的是父目录内任何
-                    // 子项的变化事件。
-                    //
-                    // 这里**不再做精确路径过滤**,因为:
-                    // - vim/部分编辑器的"原子保存"会先写 `target.yaml.swp`
-                    //   再 rename 成 `target.yaml`,事件源是临时文件而非
-                    //   target,精确匹配会漏触发,导致"改了文件没反应"
-                    // - rename 事件可能用旧名,精确匹配仍漏
-                    // 重扫成本极低(单文件读+反序列化,< 1ms),接受
-                    // "父目录下任何变化都触发"的语义反而更稳。
                     log::debug!(
                         "检测到父目录 {:?} 下的变化,尝试重扫 (event paths: {:?})",
                         parent,
                         events.iter().map(|e| &e.path).collect::<Vec<_>>()
                     );
 
-                    // 每次事件都直接重扫,不做 mtime 短路:重扫成本 < 1ms,
-                    // 而 mtime 短路在秒级精度文件系统上存在「同 mtime 但内容已变」
-                    // 的漏推风险。防抖已由 debouncer(300ms)承担,这里把正确性放首位,
-                    // 接受极端场景下的少量重复重扫——其唯一代价是一次无副作用的
-                    // 原子 store + 重建,远好于漏推一份用户刚保存的配置。
-                    match Self::load_from_path(&path) {
+                    let content = match Self::read_content(&path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            log::error!("动态配置热重载读取失败:{:?}", e);
+                            continue;
+                        }
+                    };
+                    if last_content.as_deref() == Some(content.as_str()) {
+                        log::debug!("动态配置文件 {:?} 内容未变化,跳过本次热重载", path);
+                        continue;
+                    }
+
+                    match Self::parse_content(&content, &path) {
                         Ok(config) => {
+                            last_content = Some(content);
                             // watch::Sender::send 在所有 receiver drop 时返回 Err,
                             // 据此退出监听线程,兑现 trait 契约「接收端 drop 后主动退出」。
                             if tx.send(config).is_err() {
@@ -310,6 +315,39 @@ services:
         assert_eq!(config.routes[0].id, "x");
 
         drop(rx); // 触发监听线程退出,避免空转
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 验证内容级去重:文件内容未变化时(如编辑器原子保存产生的重复事件),
+    /// 不应重复推送配置。这是 per-path 防抖 + 不过滤路径场景下的核心正确性保障。
+    #[tokio::test]
+    async fn test_watch_skips_unchanged_content() {
+        let dir = std::env::temp_dir().join(format!("galax-cfg-test-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dynamic.yaml");
+
+        let content_a = "routes: []\nglobal_plugins: []\nservices: {}\n";
+        let content_b = "routes:\n  - id: x\n    uri: lb://x\n    predicates: []\nglobal_plugins: []\nservices: {}\n";
+
+        fs::write(&path, content_a).unwrap();
+
+        let src = FileConfigSource::new(&path);
+        let mut rx = src.watch().await.expect("watch 应成功启动");
+
+        // 第一次变更:A → B,应推送
+        fs::write(&path, content_b).unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(2), rx.changed()).await;
+        assert!(changed.is_ok(), "内容变更后应收到推送");
+        rx.borrow_and_update(); // 标记已读,清 has_changed
+
+        // 再次写入相同内容 B(模拟编辑器原子保存触发的重复事件):不应推送
+        fs::write(&path, content_b).unwrap();
+        // 等待 debounce(300ms)+ 文件系统与处理延迟,给足余量
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(!rx.has_changed().unwrap(), "内容未变化时不应重复推送配置");
+
+        drop(rx);
         let _ = fs::remove_dir_all(&dir);
     }
 
