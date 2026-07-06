@@ -21,7 +21,8 @@ use pingora::http::ResponseHeader;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use std::collections::HashMap;
-use std::net::ToSocketAddrs;
+use std::net::SocketAddr;
+use std::str::FromStr;
 use std::time::Duration;
 
 #[async_trait]
@@ -122,31 +123,32 @@ impl ProxyHttp for Gateway {
                 (instance.ip, instance.port, sni)
             }
             UpstreamTarget::Direct { host, is_tls } | UpstreamTarget::DirectWs { host, is_tls } => {
-                // 静态直连模式
-                let parts: Vec<&str> = host.split(':').collect();
-                let domain = parts[0];
-                let port = if parts.len() > 1 {
-                    parts[1]
-                        .parse::<u16>()
-                        .unwrap_or(if *is_tls { 443 } else { 80 })
-                } else if *is_tls {
-                    443
+                // 静态直连模式:支持 host:port、[IPv6]:port、纯 host(默认端口)。
+                // 解析分两路,避免阻塞 tokio worker 线程:
+                //  - IP 字面量(IPv4/IPv6):SocketAddr::from_str 直接构造,零 DNS、零阻塞;
+                //  - 域名:tokio::net::lookup_host 异步解析(spawn_blocking 兜底,不阻塞 worker)。
+                // 注:不能把域名直接交给 HttpPeer——其 new() 内部会同步 to_socket_addrs(),
+                //     仍会阻塞 worker,故必须在此预先解析为 IP。
+                let default_port: u16 = if *is_tls { 443 } else { 80 };
+
+                let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
+                    // host 本身是 IP:port 或 [IPv6]:port,零 DNS;SNI 用 IP
+                    (addr, addr.ip().to_string())
                 } else {
-                    80
+                    // 纯域名[:端口],从右侧分离端口(IPv6 已被上方 from_str 兜底,此处 rsplit 安全)
+                    let (domain, port) = match host.rsplit_once(':') {
+                        Some((d, p)) => (d.to_string(), p.parse::<u16>().unwrap_or(default_port)),
+                        None => (host.to_string(), default_port),
+                    };
+                    let resolved = tokio::net::lookup_host((domain.as_str(), port))
+                        .await
+                        .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?
+                        .next()
+                        .ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"))?;
+                    (resolved, domain)
                 };
 
-                // 解析域名为 IP 地址
-                let socket_addr = format!("{}:{}", domain, port)
-                    .to_socket_addrs()
-                    .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?
-                    .next()
-                    .ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"))?;
-
-                (
-                    socket_addr.ip().to_string(),
-                    socket_addr.port(),
-                    domain.to_string(),
-                )
+                (socket_addr.ip().to_string(), socket_addr.port(), sni)
             }
         };
 
