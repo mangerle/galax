@@ -1,8 +1,6 @@
 use galax_discovery::ServiceInstance;
-use galax_plugin::GatewayPlugin;
 use galax_router::Route;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// 请求处理上下文，用于在 Pingora 代理周期的不同阶段传递路由与负载均衡状态。
 pub struct GatewayCtx {
@@ -12,9 +10,6 @@ pub struct GatewayCtx {
     pub path_params: HashMap<String, String>,
     /// 最终挑选出的物理服务后端实例
     pub target_instance: Option<ServiceInstance>,
-    /// 当前请求命中的所有插件链（全局 + 局部）的堆指针拷贝，后续阶段直接读取以消除 Map 查询
-    pub plugins: Option<Vec<Arc<dyn GatewayPlugin>>>,
-    // ── 可观测性埋点字段 ──
     /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。
     pub request_start: Option<std::time::Instant>,
     /// 上游响应状态码，在 `response_filter` 捕获，供 `logging` 提交 `REQUESTS` 指标。

@@ -34,7 +34,6 @@ impl ProxyHttp for Gateway {
             matched_route: None,
             path_params: HashMap::new(),
             target_instance: None,
-            plugins: None,
             request_start: None,
             upstream_status: None,
             short_circuited: false,
@@ -49,6 +48,7 @@ impl ProxyHttp for Gateway {
         session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<Box<HttpPeer>> {
+        let state = self.state.load();
         let route = ctx
             .matched_route
             .as_ref()
@@ -76,7 +76,7 @@ impl ProxyHttp for Gateway {
                 let mut instances = lb.get_all_instances();
 
                 // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
-                if let Some(plugins) = &ctx.plugins {
+                if let Some(plugins) = state.plugin_cache.get(ctx.route_id()) {
                     for plugin in plugins {
                         if let Err(e) = plugin.upstream_peer_filter(session, &mut instances).await {
                             error!("负载均衡插件 [{}] 执行失败: {:?}", plugin.name(), e);
@@ -261,13 +261,9 @@ impl ProxyHttp for Gateway {
             );
         }
 
-        // 核心性能点：从当前原子快照中获取合并后的插件链并暂存在上下文里，供后续阶段直接使用
+        // 串联执行前置插件(直接从原子快照按 route_id 查询,不再暂存进 ctx,
+        // 避免 ctx 持有 trait 对象引入 galax-core → galax-plugin 的依赖)
         if let Some(plugins) = state.plugin_cache.get(&route.id) {
-            ctx.plugins = Some(plugins.clone());
-        }
-
-        // 串联执行前置插件
-        if let Some(plugins) = &ctx.plugins {
             for plugin in plugins {
                 match plugin.request_filter(session).await {
                     Ok(galax_plugin::PluginAction::Continue) => {
@@ -345,7 +341,8 @@ impl ProxyHttp for Gateway {
             metrics::WS_ACTIVE_CONNECTIONS.inc();
             ctx.ws_active_counted = true;
         }
-        if let Some(plugins) = &ctx.plugins {
+        let state = self.state.load();
+        if let Some(plugins) = state.plugin_cache.get(ctx.route_id()) {
             for plugin in plugins {
                 if let Err(e) = plugin.response_filter(session, upstream_response).await {
                     error!("后置插件 [{}] 执行失败: {:?}", plugin.name(), e);
@@ -405,7 +402,8 @@ impl ProxyHttp for Gateway {
         }
 
         let _ = e;
-        if let Some(plugins) = &ctx.plugins {
+        let state = self.state.load();
+        if let Some(plugins) = state.plugin_cache.get(ctx.route_id()) {
             for plugin in plugins {
                 plugin.logging(session).await;
             }
