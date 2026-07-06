@@ -96,9 +96,3 @@ lazy_static! {
     )
     .expect("注册 galax_ws_active_connections 指标失败");
 }
-
-// ── 进程级指标(process_*)──
-// 启用 prometheus 的 `process` feature 后,其 `DEFAULT_REGISTRY` 在 Linux 下会自动
-// 注册 `ProcessCollector`(见 prometheus 0.13 src/registry.rs 的 DEFAULT_REGISTRY 定义),
-// 经 `/metrics` 自动暴露 process_cpu_seconds_total / process_resident_memory_bytes 等。
-// 因此无需、也不可在此手动重复注册,否则 `prometheus::register` 返回 `AlreadyReg`。

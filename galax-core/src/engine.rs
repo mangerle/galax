@@ -149,7 +149,7 @@ impl Gateway {
     ///
     /// 以传入的 `initial_config` 作为初始基线构建状态。主流程中,
     /// `main.rs` 以空配置([`DynamicConfig::default`])启动网关,随后由
-    /// [`ConfigSourceService`](crate::ConfigSourceService) 在 Pingora Runtime 内
+    /// `ConfigSourceService` 在 Pingora Runtime 内
     /// 加载真实配置并经 [`apply_dynamic`](Self::apply_dynamic) 注入;空窗口期内
     /// 无路由匹配,请求在 `request_filter` 阶段 404,不会触碰负载均衡。
     pub fn new(

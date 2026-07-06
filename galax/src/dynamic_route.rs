@@ -7,12 +7,11 @@ use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 
 use galax_config::DiscoveryConfig;
+use galax_core::Gateway;
 use galax_discovery::{
     CompositeDiscoveryClient, DiscoveryClient, NacosDiscoveryClient, StaticDiscoveryClient,
 };
 use galax_lb::LoadBalancerRegistry;
-
-use crate::engine::Gateway;
 
 /// 路由动态自发现 + 服务发现客户端注入后台服务。
 ///

@@ -5,8 +5,7 @@ use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 
 use galax_config::DynamicConfigSpec;
-
-use crate::engine::Gateway;
+use galax_core::Gateway;
 
 /// 动态配置源后台服务。
 ///

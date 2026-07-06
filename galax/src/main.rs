@@ -1,12 +1,5 @@
-/// 在非 MSVC 平台启用 mimalloc 替代系统默认分配器,降低高并发下的分配器锁竞争。
-/// MSVC 工具链(Windows)下 mimalloc 与 CRT 交互存在已知注意点,回退到系统默认分配器。
-#[cfg(not(target_env = "msvc"))]
-use mimalloc::MiMalloc;
-
-#[cfg(not(target_env = "msvc"))]
-#[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
-
+mod config_source;
+mod dynamic_route;
 mod logging;
 mod observability;
 
@@ -20,9 +13,18 @@ use pingora::server::Server;
 use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
+use config_source::ConfigSourceService;
+use dynamic_route::DynamicRouteDiscoveryService;
 use galax_config::{DynamicConfig, GatewayConfig};
-use galax_core::{ConfigSourceService, DynamicRouteDiscoveryService, Gateway};
+use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
+
+#[cfg(not(target_env = "msvc"))]
+use mimalloc::MiMalloc;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> Result<()> {
     // 1. 加载静态启动配置,并据此初始化日志子系统。

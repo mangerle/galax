@@ -1,16 +1,12 @@
 //! galax-core 模块实现了 Pingora 的 `ProxyHttp` trait，是整个网关的运行时执行引擎。
 //! 它负责路由分发、过滤器链式驱动、服务实例挑选，并彻底规避了 Host/SNI 不匹配、死连接残留等工业级隐患。
 
-pub mod config_source;
 pub mod context;
-pub mod dynamic_route;
 pub mod engine;
 pub mod error;
 pub mod metrics;
 
-pub use config_source::ConfigSourceService;
 pub use context::GatewayCtx;
-pub use dynamic_route::DynamicRouteDiscoveryService;
 pub use engine::{Gateway, build_plugin_cache};
 
 use async_trait::async_trait;
