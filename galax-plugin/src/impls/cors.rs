@@ -133,23 +133,23 @@ impl GatewayPlugin for CorsPlugin {
             let allowed_origin = self.resolve_allowed_origin(request_origin);
 
             // 只有当跨域 Origin 被允许时，才下发 CORS 成功响应，否则拒绝
-            if allowed_origin.is_some() {
+            return if allowed_origin.is_some() {
                 let cors_headers = self.build_cors_headers(allowed_origin);
                 log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");
-                return Ok(PluginAction::ShortCircuit {
+                Ok(PluginAction::ShortCircuit {
                     status: 204, // 预检响应一般为 204 No Content
                     body: String::new(),
                     headers: Some(cors_headers),
-                });
+                })
             } else {
                 log::warn!("Cors 插件拦截 OPTIONS 预检请求: Origin 不在允许列表中");
-                return Ok(PluginAction::ShortCircuit {
+                Ok(PluginAction::ShortCircuit {
                     status: 400,
                     body: "{\"error\": \"Bad Request\", \"message\": \"CORS Origin 验证失败\"}"
                         .to_string(),
                     headers: None,
-                });
-            }
+                })
+            };
         }
 
         Ok(PluginAction::Continue)
