@@ -174,7 +174,11 @@ impl GatewayPlugin for CorsPlugin {
                 let h_name = http::header::HeaderName::from_str(&k)?;
                 let h_val = http::header::HeaderValue::from_str(&v)?;
                 // 使用 insert 覆盖上游响应中可能残留的跨域头部，确保网关行为一致
-                upstream_response.headers.insert(h_name, h_val);
+                // 必须用 insert_header 同步更新 header_name_map 与 HeaderMap,
+                // 直接操作 headers 会绕过 CaseMap 维护,导致序列化时断言 panic
+                upstream_response
+                    .insert_header(h_name, h_val)
+                    .map_err(|e| anyhow::anyhow!("插入跨域响应头 [{}] 失败: {:?}", k, e))?;
             }
         }
 

@@ -34,7 +34,11 @@ impl GatewayPlugin for SetResponseHeaderPlugin {
                 .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", k, e))?;
             let header_value = http::header::HeaderValue::from_str(v)
                 .map_err(|e| anyhow::anyhow!("无效的 Header 值 [{}]: {}", v, e))?;
-            upstream_response.headers.insert(header_name, header_value);
+            // 必须用 insert_header 同步更新 header_name_map 与 HeaderMap,
+            // 直接操作 headers 会绕过 CaseMap 维护,导致序列化时断言 panic
+            upstream_response
+                .insert_header(header_name, header_value)
+                .map_err(|e| anyhow::anyhow!("设置响应头 [{}] 失败: {:?}", k, e))?;
         }
         Ok(())
     }

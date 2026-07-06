@@ -30,7 +30,9 @@ impl GatewayPlugin for RemoveResponseHeaderPlugin {
     ) -> anyhow::Result<()> {
         for key in &self.keys {
             if let Ok(header_name) = http::header::HeaderName::from_str(key) {
-                upstream_response.headers.remove(header_name);
+                // 必须用 remove_header 同步更新 header_name_map 与 HeaderMap,
+                // 直接操作 headers 会绕过 CaseMap 维护,导致序列化时断言 panic
+                upstream_response.remove_header(&header_name);
             }
         }
         Ok(())
