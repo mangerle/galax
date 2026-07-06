@@ -92,18 +92,8 @@ impl ProxyHttp for Gateway {
                     return Err(pingora::Error::new_str("NoAvailableInstance"));
                 }
 
-                // 3. 构造负载均衡上下文
-                let routing_key = session
-                    .req_header()
-                    .headers
-                    .get("x-consistent-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string())
-                    .or_else(|| session.client_addr().map(|addr| addr.to_string()));
-                let lb_ctx = galax_lb::LbContext { routing_key };
-
-                // 4. 调用无状态/纯策略算法进行决策
-                let instance = lb.choose(&instances, Some(&lb_ctx)).ok_or_else(|| {
+                // 3. 调用无状态/纯策略算法进行决策
+                let instance = lb.choose(&instances).ok_or_else(|| {
                     error!("负载均衡决策器未能为服务 [{}] 挑选出可用实例", service_name);
                     pingora::Error::new_str("NoAvailableInstance")
                 })?;

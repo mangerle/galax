@@ -8,22 +8,10 @@ use crate::balancers::{
     WeightedRandomBalancer, WeightedRoundRobinBalancer,
 };
 
-/// 负载均衡算法上下文
-#[derive(Clone, Debug, Default)]
-pub struct LbContext {
-    /// 通用的路由/分发键。无论是客户端 IP、还是 Cookie，
-    /// 都是由路由层提前提取出字符串，以该字段传递给负载均衡器。
-    pub routing_key: Option<String>,
-}
-
 /// 负载均衡算法接口
 pub trait LoadBalancer: Send + Sync {
     /// 纯策略选择：从传入的可用实例切片中挑选一个
-    fn choose(
-        &self,
-        instances: &[ServiceInstance],
-        ctx: Option<&LbContext>,
-    ) -> Option<ServiceInstance>;
+    fn choose(&self, instances: &[ServiceInstance]) -> Option<ServiceInstance>;
 }
 
 /// 负载均衡策略枚举
@@ -111,11 +99,7 @@ impl ServiceLoadBalancer {
         self.instances.store(Arc::new(new_instances));
     }
 
-    pub fn choose(
-        &self,
-        candidates: &[ServiceInstance],
-        ctx: Option<&LbContext>,
-    ) -> Option<ServiceInstance> {
-        self.balancer.choose(candidates, ctx)
+    pub fn choose(&self, candidates: &[ServiceInstance]) -> Option<ServiceInstance> {
+        self.balancer.choose(candidates)
     }
 }

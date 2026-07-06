@@ -1,4 +1,4 @@
-use crate::load_balancer::{LbContext, LoadBalancer};
+use crate::load_balancer::LoadBalancer;
 use galax_discovery::ServiceInstance;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,11 +22,7 @@ impl Default for RoundRobinBalancer {
 }
 
 impl LoadBalancer for RoundRobinBalancer {
-    fn choose(
-        &self,
-        instances: &[ServiceInstance],
-        _ctx: Option<&LbContext>,
-    ) -> Option<ServiceInstance> {
+    fn choose(&self, instances: &[ServiceInstance]) -> Option<ServiceInstance> {
         if instances.is_empty() {
             return None;
         }

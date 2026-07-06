@@ -1,4 +1,4 @@
-use crate::load_balancer::{LbContext, LoadBalancer};
+use crate::load_balancer::LoadBalancer;
 use galax_discovery::ServiceInstance;
 use std::sync::atomic::Ordering;
 
@@ -6,11 +6,7 @@ use std::sync::atomic::Ordering;
 pub struct LeastConnectionsBalancer;
 
 impl LoadBalancer for LeastConnectionsBalancer {
-    fn choose(
-        &self,
-        instances: &[ServiceInstance],
-        _ctx: Option<&LbContext>,
-    ) -> Option<ServiceInstance> {
+    fn choose(&self, instances: &[ServiceInstance]) -> Option<ServiceInstance> {
         if instances.is_empty() {
             return None;
         }

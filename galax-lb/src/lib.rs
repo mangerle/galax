@@ -2,7 +2,7 @@ pub mod balancers;
 pub mod load_balancer;
 pub mod registry;
 
-pub use load_balancer::{LbContext, LbPolicy, LoadBalancer, ServiceLoadBalancer};
+pub use load_balancer::{LbPolicy, LoadBalancer, ServiceLoadBalancer};
 pub use registry::LoadBalancerRegistry;
 
 #[cfg(test)]
@@ -54,12 +54,12 @@ mod tests {
         assert!(Arc::ptr_eq(&lb1, &lb2));
 
         let mut instances = lb1.get_all_instances();
-        let choose1 = lb1.choose(&instances, None).unwrap();
-        let choose2 = lb1.choose(&instances, None).unwrap();
+        let choose1 = lb1.choose(&instances).unwrap();
+        let choose2 = lb1.choose(&instances).unwrap();
         assert_ne!(choose1.instance_id, choose2.instance_id);
 
         instances.retain(|inst| inst.tags.contains(&"v2".to_string()));
-        let choose_v2 = lb1.choose(&instances, None).unwrap();
+        let choose_v2 = lb1.choose(&instances).unwrap();
         assert_eq!(choose_v2.instance_id, "inst-2");
     }
 }
