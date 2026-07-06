@@ -1,0 +1,28 @@
+# Galax 网关压测专用的「动态配置」。
+#
+# 与正式 gateway-dynamic.yaml 的区别:
+# - 仅保留一条显式路由(user-service-route),去掉 RateLimit,避免限流干扰压测;
+# - 保留全局 AddResponseHeader 插件,贴近真实场景(每请求注入响应头);
+# - user-service 走 round_robin,配合两个 echo-server 实例验证轮询。
+#
+# 路径:/user1/{size} 经 strip_prefix=1 后到上游 /{size},echo-server 按 size 返回对应字节数。
+
+routes:
+  - id: "user-service-route"
+    uri: "lb://user-service"
+    predicates:
+      - type: "Path"
+        args: "/user1/**"
+    strip_prefix: 1
+
+global_plugins:
+  - name: "AddResponseHeader"
+    args:
+      headers:
+        X-Gateway: "Galax"
+        X-Processed-By: "Galax-Gateway"
+    order: -100
+
+services:
+  user-service:
+    lb_policy: "round_robin"
