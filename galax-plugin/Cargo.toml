@@ -15,6 +15,7 @@ anyhow = { workspace = true }
 log = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
+parking_lot = { workspace = true }
 galax-discovery = { path = "../galax-discovery" }
 inventory = { workspace = true }
 galax-router = { path = "../galax-router" }
