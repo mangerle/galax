@@ -22,7 +22,10 @@ pub struct LoadBalancerRegistry {
     /// 服务名 → 负载均衡策略名 的映射。使用 [`ArcSwap`] 使得热路径读取无锁,
     /// [`apply_policies`](Self::apply_policies) 通过整体替换完成原子更新。
     service_policies: ArcSwap<HashMap<String, String>>,
-    /// 为每个服务名分配一个 [`OnceCell`],用来做懒加载初始化
+    /// 已初始化 LB 的无锁读缓存(热路径命中即返回,绕过 [`cells`] 锁)。
+    /// A/B 优化:原实现每请求都走 `cells.lock()`,全局 TokioMutex 串行化限制 QPS。
+    lb_cache: ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>,
+    /// 为每个服务名分配一个 [`OnceCell`],用来做懒加载初始化(仅冷路径:首次访问/驱逐后)
     cells: TokioMutex<HashMap<String, Arc<OnceCell<Arc<ServiceLoadBalancer>>>>>,
 }
 
@@ -31,6 +34,7 @@ impl LoadBalancerRegistry {
         Self {
             discovery_client: OnceCell::new(),
             service_policies: ArcSwap::new(Arc::new(service_policies)),
+            lb_cache: ArcSwap::new(Arc::new(HashMap::new())),
             cells: TokioMutex::new(HashMap::new()),
         }
     }
@@ -48,6 +52,12 @@ impl LoadBalancerRegistry {
         &self,
         service_name: &str,
     ) -> Result<Arc<ServiceLoadBalancer>> {
+        // A/B 优化:热路径先走无锁读缓存,命中即返回,绕过 cells 锁的串行化。
+        // 原实现每请求都 cells.lock().await,全局 TokioMutex 限制了 QPS(~42k 天花板)。
+        if let Some(lb) = self.lb_cache.load().get(service_name) {
+            return Ok(lb.clone());
+        }
+
         // discovery_client 由后台 Service 在启动时注入;未注入时(空配置窗口期)快速失败。
         // 空配置窗口期无路由匹配,请求在 request_filter 阶段 404,不会进入此处。
         let discovery_client = self
@@ -135,7 +145,14 @@ impl LoadBalancerRegistry {
             })
             .await;
 
-        Ok(lb.clone())
+        let lb = lb.clone();
+        // 冷路径:初始化成功后写入无锁读缓存,后续请求命中缓存绕过 cells 锁
+        self.lb_cache.rcu(|cache| {
+            let mut new = (**cache).clone();
+            new.insert(service_name.to_string(), lb.clone());
+            Arc::new(new)
+        });
+        Ok(lb)
     }
 
     /// 热切换服务级 LB 策略配置。
@@ -189,6 +206,16 @@ impl LoadBalancerRegistry {
                     svc
                 );
             }
+        }
+        // 同步清无锁读缓存中被驱逐的服务,使新请求走冷路径以新策略重建
+        if evicted > 0 {
+            self.lb_cache.rcu(|cache| {
+                let mut new = (**cache).clone();
+                for svc in &to_evict {
+                    new.remove(svc);
+                }
+                Arc::new(new)
+            });
         }
         // 在 cells 锁内完成策略替换:新策略与"无旧 LB"对外同时可见
         self.service_policies.store(Arc::new(new_policies));

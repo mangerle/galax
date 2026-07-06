@@ -21,3 +21,4 @@ certs/*
 !certs/server.crt
 !certs/server.key
 !certs/README.md
+/bench/echo-server/target/
