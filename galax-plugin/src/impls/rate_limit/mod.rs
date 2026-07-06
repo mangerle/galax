@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use pingora::proxy::Session;
 use serde::Deserialize;
 
+use crate::context::GatewayCtx;
 use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
 };
@@ -175,7 +176,11 @@ impl GatewayPlugin for RateLimitPlugin {
         "RateLimit"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
         // 提取限流 key 与可读标签。key 为 None 时所有请求共用 SHARED_KEY 单桶。
         let (key, key_label) = match &self.key_spec {
             None => (SHARED_KEY.to_string(), "all"),

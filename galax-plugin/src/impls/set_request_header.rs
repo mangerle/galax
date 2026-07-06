@@ -1,3 +1,4 @@
+use crate::context::GatewayCtx;
 use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
@@ -21,7 +22,11 @@ impl GatewayPlugin for SetRequestHeaderPlugin {
         "SetRequestHeader"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
         for (k, v) in &self.headers {
             let header_name = http::header::HeaderName::from_str(k)
                 .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", k, e))?;

@@ -1,3 +1,4 @@
+use crate::context::GatewayCtx;
 use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
@@ -32,7 +33,11 @@ impl GatewayPlugin for ApiSignaturePlugin {
         "ApiSignature"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
         let headers = &session.req_header().headers;
 
         // 1. 提取必填头

@@ -1,3 +1,4 @@
+use crate::context::GatewayCtx;
 use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
@@ -22,7 +23,11 @@ impl GatewayPlugin for RedirectPlugin {
         "Redirect"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
         let _ = session;
         log::debug!(
             "Redirect 插件触发，将请求重定向至: [{}], 状态码: {}",

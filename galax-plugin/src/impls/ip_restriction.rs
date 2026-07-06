@@ -1,3 +1,4 @@
+use crate::context::GatewayCtx;
 use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
@@ -51,7 +52,11 @@ impl GatewayPlugin for IPRestrictionPlugin {
         "IPRestriction"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
         let client_ip = match session.client_addr() {
             Some(addr) => {
                 let addr_str = addr.to_string();

@@ -230,7 +230,7 @@ scrape_configs:
 ### 8.2 为什么埋点是核心引擎内建而非插件
 
 - 指标是运维基础设施,不是可选业务逻辑;用户忘挂插件就没指标不符合运维诉求。
-- 插件 `logging` 钩子签名 `async fn logging(&self, session: &mut Session)` 拿不到路由/状态码等结构化信息。
+- 插件 `logging` 钩子现已通过 `GatewayCtx` 拿到路由/状态码等结构化信息,但埋点还需在 `early_request_filter`(插件链之前)与 `fail_to_proxy`(错误路径)等插件钩子无法覆盖的切面执行,故内建于核心引擎。
 - 埋点需跨 `request_filter` → `logging` 传递状态,天然适合放在 `GatewayCtx`,而非插件。
 - 插件框架保持不动;后续若需"业务自定义指标",可单独扩展(本期不做)。
 
@@ -245,7 +245,7 @@ WebSocket 在 `logging` 阶段的 `elapsed` 是**连接时长**(可能数分钟�
 | 位置 | 职责 |
 | :--- | :--- |
 | `galax-core/src/metrics.rs` | 指标定义(`prometheus` 宏注册到全局 registry) |
-| `galax-core/src/context.rs` | `GatewayCtx` 埋点字段 |
+| `galax-plugin/src/context.rs` | `GatewayCtx` 埋点字段(亦作为插件 trait 回调入参) |
 | `galax-core/src/lib.rs` | `ProxyHttp` 四切面埋点 |
 | `galax-core/src/engine.rs` | `Gateway` 的 `ready` 标志与 `is_ready`/`route_count`/`mark_ready` |
 | `galax-config/src/startup.rs` | `ObservabilityConfig` 配置定义 |

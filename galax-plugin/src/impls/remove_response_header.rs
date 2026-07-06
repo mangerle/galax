@@ -1,3 +1,4 @@
+use crate::context::GatewayCtx;
 use crate::traits::GatewayPlugin;
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
@@ -25,6 +26,7 @@ impl GatewayPlugin for RemoveResponseHeaderPlugin {
         &self,
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
+        _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
         for key in &self.keys {
             if let Ok(header_name) = http::header::HeaderName::from_str(key) {

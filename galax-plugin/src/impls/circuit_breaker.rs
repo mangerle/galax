@@ -1,3 +1,4 @@
+use crate::context::GatewayCtx;
 use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -6,7 +7,7 @@ use pingora::proxy::Session;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BreakerState {
@@ -249,7 +250,11 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         "CircuitBreaker"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        _session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
         let allow = {
             let mut rt = self.runtime.lock();
             rt.on_request(Instant::now())
@@ -262,47 +267,23 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             });
         }
 
-        // 注入当前毫秒时间戳以计算代理耗时
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-
-        let _ = session
-            .req_header_mut()
-            .insert_header("X-Gateway-Start-Time", now_ms.to_string());
-
         Ok(PluginAction::Continue)
     }
 
     async fn response_filter(
         &self,
-        session: &mut Session,
+        _session: &mut Session,
         upstream_response: &mut ResponseHeader,
+        ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
         let status = upstream_response.status.as_u16();
 
-        // 1. 获取耗时
-        let start_time_ms = session
-            .req_header()
-            .headers
-            .get("X-Gateway-Start-Time")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u128>().ok());
-
-        let duration_ms = if let Some(start) = start_time_ms {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            if now >= start {
-                (now - start) as u64
-            } else {
-                0
-            }
-        } else {
-            0
-        };
+        // 1. 获取代理耗时:直接读取 ctx.request_start(由 early_request_filter 埋点),
+        //    无需再用请求头在阶段间传递起始时刻。
+        let duration_ms = ctx
+            .request_start
+            .map(|start| start.elapsed().as_millis() as u64)
+            .unwrap_or(0);
 
         // 2. 失败判定(5xx);慢调用判定交给 on_response 内部(用 slow_call_duration_ms)
         let is_failure = status >= 500;

@@ -17,7 +17,12 @@ pub trait GatewayPlugin: Send + Sync {
     // 1. 前置过滤 (request_filter 阶段)
     // 允许插件在请求发送至上游前进行安全认证、修改请求属性。
     // 返回 Continue 允许向下传递，返回 ShortCircuit 直接向客户端写回状态和响应体，完成拦截。
-    async fn request_filter(&self, session: &mut Session) -> Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+    ) -> Result<PluginAction> {
+        let _ = (session, ctx);
         Ok(PluginAction::Continue)
     }
 
@@ -27,7 +32,9 @@ pub trait GatewayPlugin: Send + Sync {
         &self,
         session: &mut Session,
         instances: &mut Vec<ServiceInstance>,
+        ctx: &mut GatewayCtx,
     ) -> Result<()> {
+        let _ = (session, instances, ctx);
         Ok(())
     }
 
@@ -37,15 +44,21 @@ pub trait GatewayPlugin: Send + Sync {
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
+        ctx: &mut GatewayCtx,
     ) -> Result<()> {
+        let _ = (session, upstream_response, ctx);
         Ok(())
     }
 
     // 4. 日志审计打点 (logging 阶段)
     // 在整个请求生命周期结束（包括发生错误或正常完成）时异步调用，用于统计指标和日志记录
-    async fn logging(&self, session: &mut Session) {}
+    async fn logging(&self, session: &mut Session, ctx: &mut GatewayCtx) {
+        let _ = (session, ctx);
+    }
 }
 ```
+
+所有回调均以 `&mut GatewayCtx` 入参,使插件能在阶段间共享请求级状态(如请求起始时刻 `request_start`、上游响应码 `upstream_status`),无需借助请求头等带外通道传递。`GatewayCtx` 定义在 `galax-plugin` crate,由 `galax-core` 作为 `ProxyHttp::CTX` 复用。
 
 ---
 

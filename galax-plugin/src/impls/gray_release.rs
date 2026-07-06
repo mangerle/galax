@@ -1,3 +1,4 @@
+use crate::context::GatewayCtx;
 use crate::traits::GatewayPlugin;
 use async_trait::async_trait;
 use galax_discovery::ServiceInstance;
@@ -24,6 +25,7 @@ impl GatewayPlugin for GrayReleasePlugin {
         &self,
         session: &mut Session,
         instances: &mut Vec<ServiceInstance>,
+        _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
         let headers = &session.req_header().headers;
         if let Some(tag) = headers.get(&self.header_name).and_then(|v| v.to_str().ok()) {

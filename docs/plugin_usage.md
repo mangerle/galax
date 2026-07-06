@@ -229,7 +229,7 @@
 
 **作用**:在滑动窗口内统计上游的失败率(5xx)与慢调用率,超阈值时熔断并短路返回降级响应;冷却期过后进入半开探测,探测成功则恢复。
 
-**执行阶段**:request_filter(熔断开启时短路拦截 + 注入计时头) / response_filter(统计失败与慢调用,驱动状态机)
+**执行阶段**:request_filter(熔断开启时短路拦截) / response_filter(读取 `ctx.request_start` 计算耗时,统计失败与慢调用,驱动状态机)
 
 **状态机**:Closed(正常)→ Open(熔断)→ HalfOpen(半开探测)→ Closed。
 
@@ -264,7 +264,7 @@
 ```
 
 **注意事项**
-- 慢调用耗时通过在 `request_filter` 注入 `X-Gateway-Start-Time` 头、在 `response_filter` 计算差值得出。
+- 慢调用耗时直接读取 `GatewayCtx.request_start`(由网关在 `early_request_filter` 阶段埋点),在 `response_filter` 计算 `elapsed` 得出,无需请求头带外传递。
 - 熔断为单机状态,每个网关实例独立维护状态机。
 
 ---

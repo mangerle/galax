@@ -1,13 +1,14 @@
 //! galax-core 模块实现了 Pingora 的 `ProxyHttp` trait，是整个网关的运行时执行引擎。
 //! 它负责路由分发、过滤器链式驱动、服务实例挑选，并彻底规避了 Host/SNI 不匹配、死连接残留等工业级隐患。
 
-pub mod context;
 pub mod engine;
 pub mod error;
 pub mod metrics;
 
-pub use context::GatewayCtx;
+// `GatewayCtx` 定义在 `galax-plugin` crate,使插件 trait 回调可直接以 `&mut GatewayCtx` 入参;
+// 此处 re-export 保持 `galax_core::GatewayCtx` 引用路径不变。
 pub use engine::{Gateway, build_plugin_cache};
+pub use galax_plugin::GatewayCtx;
 
 use async_trait::async_trait;
 use error::{GatewayErrorResponse, respond_short_circuit};
@@ -45,9 +46,11 @@ impl ProxyHttp for Gateway {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<Box<HttpPeer>> {
         let state = self.state.load();
+        // clone 出 owned Route,避免 `route` 不可变借用 ctx 贯穿整个函数,
+        // 阻塞下方传 `&mut ctx` 给 upstream_peer_filter 插件回调。
         let route = ctx
             .matched_route
-            .as_ref()
+            .clone()
             .ok_or_else(|| pingora::Error::new_str("RouteMissing"))?;
 
         let is_tls = route.target.is_tls();
@@ -72,9 +75,14 @@ impl ProxyHttp for Gateway {
                 let mut instances = lb.get_all_instances();
 
                 // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
-                if let Some(plugins) = state.plugin_cache.get(ctx.route_id()) {
+                //    先提取 route_id: ctx.route_id() 借用 ctx,而插件回调需 &mut ctx,二者不可并存
+                let route_id = ctx.route_id().to_string();
+                if let Some(plugins) = state.plugin_cache.get(&route_id) {
                     for plugin in plugins {
-                        if let Err(e) = plugin.upstream_peer_filter(session, &mut instances).await {
+                        if let Err(e) = plugin
+                            .upstream_peer_filter(session, &mut instances, ctx)
+                            .await
+                        {
                             error!("负载均衡插件 [{}] 执行失败: {:?}", plugin.name(), e);
                         }
                     }
@@ -169,7 +177,7 @@ impl ProxyHttp for Gateway {
         // 按三级优先级解析超时(路由级 > 全局 > 内置默认),并按协议映射到 Pingora 字段:
         // - HTTP:idle_timeout(连接池空闲清理)+ read_timeout(慢速攻击防护)
         // - WebSocket:read_timeout + write_timeout(升级后连接独占,不走连接池)
-        let timeout = resolve_idle_timeout(route, self.global_timeout);
+        let timeout = resolve_idle_timeout(&route, self.global_timeout);
         if route.target.is_ws() {
             peer.options.read_timeout = Some(timeout);
             peer.options.write_timeout = Some(timeout);
@@ -261,7 +269,7 @@ impl ProxyHttp for Gateway {
         // 避免 ctx 持有 trait 对象引入 galax-core → galax-plugin 的依赖)
         if let Some(plugins) = state.plugin_cache.get(&route.id) {
             for plugin in plugins {
-                match plugin.request_filter(session).await {
+                match plugin.request_filter(session, ctx).await {
                     Ok(galax_plugin::PluginAction::Continue) => {
                         // 插件允许继续
                     }
@@ -338,9 +346,14 @@ impl ProxyHttp for Gateway {
             ctx.ws_active_counted = true;
         }
         let state = self.state.load();
-        if let Some(plugins) = state.plugin_cache.get(ctx.route_id()) {
+        // 先提取 route_id: ctx.route_id() 借用 ctx,而插件回调需 &mut ctx,二者不可并存
+        let route_id = ctx.route_id().to_string();
+        if let Some(plugins) = state.plugin_cache.get(&route_id) {
             for plugin in plugins {
-                if let Err(e) = plugin.response_filter(session, upstream_response).await {
+                if let Err(e) = plugin
+                    .response_filter(session, upstream_response, ctx)
+                    .await
+                {
                     error!("后置插件 [{}] 执行失败: {:?}", plugin.name(), e);
                 }
             }
@@ -399,9 +412,11 @@ impl ProxyHttp for Gateway {
 
         let _ = e;
         let state = self.state.load();
-        if let Some(plugins) = state.plugin_cache.get(ctx.route_id()) {
+        // 先提取 route_id: ctx.route_id() 借用 ctx,而插件回调需 &mut ctx,二者不可并存
+        let route_id = ctx.route_id().to_string();
+        if let Some(plugins) = state.plugin_cache.get(&route_id) {
             for plugin in plugins {
-                plugin.logging(session).await;
+                plugin.logging(session, ctx).await;
             }
         }
     }

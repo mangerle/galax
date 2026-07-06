@@ -3,6 +3,11 @@ use galax_router::Route;
 use std::collections::HashMap;
 
 /// 请求处理上下文，用于在 Pingora 代理周期的不同阶段传递路由与负载均衡状态。
+///
+/// 本类型定义在 `galax-plugin` crate(而非 `galax-core`),使 [`GatewayPlugin`](crate::GatewayPlugin)
+/// trait 的回调方法可直接以 `&mut GatewayCtx` 入参,在阶段间共享请求级状态(如请求起始时刻、
+/// 上游响应码),无需借助请求头等带外通道传递。`galax-core` 通过 re-export 复用本类型
+/// 作为其 `ProxyHttp::CTX`。
 pub struct GatewayCtx {
     /// 匹配到的运行时路由定义
     pub matched_route: Option<Route>,
@@ -11,6 +16,7 @@ pub struct GatewayCtx {
     /// 最终挑选出的物理服务后端实例
     pub target_instance: Option<ServiceInstance>,
     /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。
+    /// 插件(如熔断器)亦可直接读取本字段计算代理耗时,无需再用请求头传递起始时刻。
     pub request_start: Option<std::time::Instant>,
     /// 上游响应状态码，在 `response_filter` 捕获，供 `logging` 提交 `REQUESTS` 指标。
     pub upstream_status: Option<u16>,

@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::context::GatewayCtx;
 use crate::traits::{GatewayPlugin, PluginAction};
 
 /// 支持的请求 ID 生成算法
@@ -55,7 +56,11 @@ impl GatewayPlugin for RequestIdPlugin {
         "RequestId"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
         // 1. 检查请求中是否已存在请求 ID
         let existing_id = session
             .req_header()

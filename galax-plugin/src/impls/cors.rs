@@ -1,3 +1,4 @@
+use crate::context::GatewayCtx;
 use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
@@ -110,7 +111,11 @@ impl GatewayPlugin for CorsPlugin {
         "Cors"
     }
 
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
         let req_header = session.req_header();
         let method = req_header.method.as_str();
 
@@ -154,6 +159,7 @@ impl GatewayPlugin for CorsPlugin {
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
+        _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
         let request_origin = session
             .req_header()

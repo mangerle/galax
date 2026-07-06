@@ -5,6 +5,8 @@ use pingora::proxy::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::context::GatewayCtx;
+
 /// 插件在 request_filter 阶段的执行决策流。
 #[derive(Debug, Clone)]
 pub enum PluginAction {
@@ -19,6 +21,9 @@ pub enum PluginAction {
 }
 
 /// 统一的网关插件特征，提供和 Pingora 的代理执行阶段（Phases）相匹配的回调接口，共 7 个切面。
+///
+/// 所有回调均接收 [`GatewayCtx`] 的可变引用,使插件能在阶段间共享请求级状态
+/// (如请求起始时刻、上游响应码),无需借助请求头等带外通道传递。
 #[async_trait]
 pub trait GatewayPlugin: Send + Sync {
     /// 插件的唯一名称，例如 "StripPrefix"
@@ -27,8 +32,13 @@ pub trait GatewayPlugin: Send + Sync {
     /// 1. 对应 Pingora 的 request_filter 阶段。在请求被转发给上游服务之前调用。
     /// 返回 `Ok(PluginAction::Continue)` 表示请求允许继续；
     /// 返回 `Ok(PluginAction::ShortCircuit { .. })` 表示该插件要求拦截并执行短路。
-    async fn request_filter(&self, session: &mut Session) -> anyhow::Result<PluginAction> {
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
         let _ = session;
+        let _ = ctx;
         Ok(PluginAction::Continue)
     }
 
@@ -37,9 +47,11 @@ pub trait GatewayPlugin: Send + Sync {
         &self,
         session: &mut Session,
         instances: &mut Vec<ServiceInstance>,
+        ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
         let _ = session;
         let _ = instances;
+        let _ = ctx;
         Ok(())
     }
 
@@ -48,15 +60,18 @@ pub trait GatewayPlugin: Send + Sync {
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
+        ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
         let _ = session;
         let _ = upstream_response;
+        let _ = ctx;
         Ok(())
     }
 
     /// 4. 对应 Pingora 的 logging 阶段。在请求彻底完成并记录 Access Log / 打点监控时调用。
-    async fn logging(&self, session: &mut Session) {
+    async fn logging(&self, session: &mut Session, ctx: &mut GatewayCtx) {
         let _ = session;
+        let _ = ctx;
     }
 }
 
