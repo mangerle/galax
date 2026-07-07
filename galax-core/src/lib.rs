@@ -46,7 +46,7 @@ impl ProxyHttp for Gateway {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<Box<HttpPeer>> {
         let state = self.state.load();
-        // clone 出 owned Route,避免 `route` 不可变借用 ctx 贯穿整个函数,
+        // 克隆 Arc 引用(仅原子计数自增,不深拷贝 Route),避免 `route` 不可变借用 ctx 贯穿整个函数,
         // 阻塞下方传 `&mut ctx` 给 upstream_peer_filter 插件回调。
         let route = ctx
             .matched_route

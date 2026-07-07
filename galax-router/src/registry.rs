@@ -2,10 +2,12 @@ use crate::predicates::Predicate;
 use crate::route::{Route, RouteDefinition};
 use matchit::Router as MatchitRouter;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// 路由注册中心（匹配引擎），用于高效检索匹配的路由。
 pub struct RouteRegistry {
-    routes: HashMap<String, Route>,
+    // 运行时路由为不可变配置，以 Arc 共享避免每请求深拷贝 predicates/plugins 等字段。
+    routes: HashMap<String, Arc<Route>>,
     /// 基于 matchit 的路由检索树，值存储的是路由 ID
     router: MatchitRouter<String>,
 }
@@ -47,7 +49,7 @@ impl RouteRegistry {
                 router.insert(fallback_path, route_id.clone())?;
             }
 
-            routes.insert(route_id, route);
+            routes.insert(route_id, Arc::new(route));
         }
 
         Ok(Self { routes, router })
@@ -64,7 +66,7 @@ impl RouteRegistry {
         path: &str,
         method: &str,
         mut get_header: F,
-    ) -> Option<(&Route, HashMap<String, String>)>
+    ) -> Option<(&Arc<Route>, HashMap<String, String>)>
     where
         F: FnMut(&str) -> Option<&'a str>,
     {
@@ -120,7 +122,7 @@ impl RouteRegistry {
     }
 
     /// 获取所有的路由列表。
-    pub fn get_routes(&self) -> &HashMap<String, Route> {
+    pub fn get_routes(&self) -> &HashMap<String, Arc<Route>> {
         &self.routes
     }
 }
