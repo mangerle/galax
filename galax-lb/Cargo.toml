@@ -12,6 +12,7 @@ homepage.workspace = true
 galax-discovery = { path = "../galax-discovery" }
 tokio = { workspace = true }
 arc-swap = { workspace = true }
+dashmap = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 anyhow = { workspace = true }

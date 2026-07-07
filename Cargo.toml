@@ -37,6 +37,9 @@ tracing-log = "0.2"
 tracing-appender = "0.2"
 anyhow = "1.0"
 arc-swap = "1.7"
+# 并发 HashMap:LB 注册表用 DashMap 单字段同时承担「热路径读」与「懒加载初始化」,
+# 分片锁读读并发不串行化,替代 ArcSwap 读缓存 + TokioMutex 初始化表的双字段方案。
+dashmap = "6"
 # 并发同步原语:熔断器等热路径用 parking_lot::Mutex 替代 std::sync::Mutex,
 # 无 poison 语义(单请求 panic 不污染共享状态),且低争用下性能更好。
 parking_lot = "0.12"

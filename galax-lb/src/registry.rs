@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
-use tokio::sync::{Mutex as TokioMutex, OnceCell};
+use dashmap::DashMap;
+use tokio::sync::OnceCell;
 
 use galax_discovery::DiscoveryClient;
 
@@ -22,11 +23,15 @@ pub struct LoadBalancerRegistry {
     /// 服务名 → 负载均衡策略名 的映射。使用 [`ArcSwap`] 使得热路径读取无锁,
     /// [`apply_policies`](Self::apply_policies) 通过整体替换完成原子更新。
     service_policies: ArcSwap<HashMap<String, String>>,
-    /// 已初始化 LB 的无锁读缓存(热路径命中即返回,绕过 [`cells`] 锁)。
-    /// A/B 优化:原实现每请求都走 `cells.lock()`,全局 TokioMutex 串行化限制 QPS。
-    lb_cache: ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>,
-    /// 为每个服务名分配一个 [`OnceCell`],用来做懒加载初始化(仅冷路径:首次访问/驱逐后)
-    cells: TokioMutex<HashMap<String, Arc<OnceCell<Arc<ServiceLoadBalancer>>>>>,
+    /// 服务名 → [`OnceCell`]<LB> 的并发映射,单字段同时承担「热路径读」与「懒加载初始化」职责。
+    ///
+    /// - [`DashMap`] 分片锁:热路径读读并发,不串行化(原 `TokioMutex` 全局锁方案的天花板
+    ///   约 42k QPS 即源于读写都串行);冷路径 `entry().or_insert_with()` 原子插入,无需 clone 整表。
+    /// - [`OnceCell`] SingleFlight:并发首次访问只初始化一次,避免重复拉取实例 / 重复订阅变更回调。
+    ///
+    /// 相比「无锁读缓存 + 加锁初始化表」的双字段方案,单字段省去了两份映射的一致性维护
+    /// (`get_or_create` 双写、`apply_policies` 双删),代价是热路径从纯无锁读降为分片读锁。
+    cells: DashMap<String, Arc<OnceCell<Arc<ServiceLoadBalancer>>>>,
 }
 
 impl LoadBalancerRegistry {
@@ -34,8 +39,7 @@ impl LoadBalancerRegistry {
         Self {
             discovery_client: OnceCell::new(),
             service_policies: ArcSwap::new(Arc::new(service_policies)),
-            lb_cache: ArcSwap::new(Arc::new(HashMap::new())),
-            cells: TokioMutex::new(HashMap::new()),
+            cells: DashMap::new(),
         }
     }
 
@@ -52,10 +56,14 @@ impl LoadBalancerRegistry {
         &self,
         service_name: &str,
     ) -> Result<Arc<ServiceLoadBalancer>> {
-        // A/B 优化:热路径先走无锁读缓存,命中即返回,绕过 cells 锁的串行化。
-        // 原实现每请求都 cells.lock().await,全局 TokioMutex 限制了 QPS(~42k 天花板)。
-        if let Some(lb) = self.lb_cache.load().get(service_name) {
-            return Ok(lb.clone());
+        // 热路径:DashMap 分片读 + OnceCell::get 无锁读,命中即返回。
+        // Ref 在 and_then 闭包内完成 get+clone 即 drop,不跨 await 持有分片读锁。
+        if let Some(lb) = self
+            .cells
+            .get(service_name)
+            .and_then(|entry| entry.get().cloned())
+        {
+            return Ok(lb);
         }
 
         // discovery_client 由后台 Service 在启动时注入;未注入时(空配置窗口期)快速失败。
@@ -71,88 +79,93 @@ impl LoadBalancerRegistry {
             })?
             .clone();
 
-        let mut lock = self.cells.lock().await;
-
-        let cell = lock
+        // 冷路径:取出(或首次创建)该服务的 OnceCell。
+        // 关键:只 clone 出 Arc<OnceCell> 后立即 drop Entry 写锁,避免跨 await 持有分片写锁。
+        let cell = self
+            .cells
             .entry(service_name.to_string())
             .or_insert_with(|| Arc::new(OnceCell::new()))
             .clone();
 
-        drop(lock); // 尽快释放锁
-
+        // OnceCell::get_or_init 提供 SingleFlight:并发首次访问只执行一次初始化闭包,
+        // 其余请求等待并共享结果;同时覆盖「cell 已存在但尚未初始化」的中间态。
         let lb = cell
             .get_or_init(|| async {
-                log::info!(
-                    "首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...",
-                    service_name
-                );
-
-                // 1. 物理拉取：从注册中心获取第一批实例
-                let initial_instances = match discovery_client.get_instances(service_name).await {
-                    Ok(list) => list,
-                    Err(e) => {
-                        log::error!("首次拉取服务 [{}] 实例失败: {:?}", service_name, e);
-                        vec![]
-                    }
-                };
-
-                // 读取当前生效的策略快照,unknown 服务回落到 round_robin
-                let policies = self.service_policies.load();
-                let policy_str = policies
-                    .get(service_name)
-                    .map(|s| s.as_str())
-                    .unwrap_or("round_robin");
-                let policy = match LbPolicy::from_policy_name(policy_str) {
-                    Some(p) => p,
-                    None => {
-                        // 拼错的策略名不静默生效:告警并回落 round_robin,
-                        // 让运维在首笔请求时即可从日志发现配置错误
-                        log::warn!(
-                            "服务 [{}] 配置了未知的负载均衡策略 {:?},回落到 round_robin",
-                            service_name,
-                            policy_str
-                        );
-                        LbPolicy::RoundRobin
-                    }
-                };
-
-                let lb = Arc::new(ServiceLoadBalancer::new(
-                    service_name.to_string(),
-                    initial_instances,
-                    policy,
-                ));
-
-                // 2. 注册变更监听
-                let client_clone = discovery_client.clone();
-                let lb_clone = lb.clone();
-                let svc_name_str = service_name.to_string();
-
-                let callback = Arc::new(move |new_instances| {
-                    log::info!(
-                        "接收到服务 [{}] 的实例变更推送事件，正在刷新本地负载均衡器...",
-                        svc_name_str
-                    );
-                    lb_clone.update_instances(new_instances);
-                });
-
-                if let Err(e) = client_clone.subscribe(service_name, callback).await {
-                    log::error!("为服务 [{}] 注册变更推送订阅失败: {:?}", service_name, e);
-                } else {
-                    log::info!("为服务 [{}] 成功注册事件监听器", service_name);
-                }
-
-                lb
+                self.build_load_balancer(service_name, discovery_client.clone())
+                    .await
             })
             .await;
 
-        let lb = lb.clone();
-        // 冷路径:初始化成功后写入无锁读缓存,后续请求命中缓存绕过 cells 锁
-        self.lb_cache.rcu(|cache| {
-            let mut new = (**cache).clone();
-            new.insert(service_name.to_string(), lb.clone());
-            Arc::new(new)
+        Ok(lb.clone())
+    }
+
+    /// 构建并初始化单个服务的负载均衡器,注册实例变更监听。
+    /// 由 [`OnceCell::get_or_init`] 保证对同一服务全局只执行一次。
+    async fn build_load_balancer(
+        &self,
+        service_name: &str,
+        discovery_client: Arc<dyn DiscoveryClient>,
+    ) -> Arc<ServiceLoadBalancer> {
+        log::info!(
+            "首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...",
+            service_name
+        );
+
+        // 1. 物理拉取：从注册中心获取第一批实例
+        let initial_instances = match discovery_client.get_instances(service_name).await {
+            Ok(list) => list,
+            Err(e) => {
+                log::error!("首次拉取服务 [{}] 实例失败: {:?}", service_name, e);
+                vec![]
+            }
+        };
+
+        // 读取当前生效的策略快照,unknown 服务回落到 round_robin
+        let policies = self.service_policies.load();
+        let policy_str = policies
+            .get(service_name)
+            .map(|s| s.as_str())
+            .unwrap_or("round_robin");
+        let policy = match LbPolicy::from_policy_name(policy_str) {
+            Some(p) => p,
+            None => {
+                // 拼错的策略名不静默生效:告警并回落 round_robin,
+                // 让运维在首笔请求时即可从日志发现配置错误
+                log::warn!(
+                    "服务 [{}] 配置了未知的负载均衡策略 {:?},回落到 round_robin",
+                    service_name,
+                    policy_str
+                );
+                LbPolicy::RoundRobin
+            }
+        };
+
+        let lb = Arc::new(ServiceLoadBalancer::new(
+            service_name.to_string(),
+            initial_instances,
+            policy,
+        ));
+
+        // 2. 注册变更监听
+        let client_clone = discovery_client.clone();
+        let lb_clone = lb.clone();
+        let svc_name_str = service_name.to_string();
+
+        let callback = Arc::new(move |new_instances| {
+            log::info!(
+                "接收到服务 [{}] 的实例变更推送事件，正在刷新本地负载均衡器...",
+                svc_name_str
+            );
+            lb_clone.update_instances(new_instances);
         });
-        Ok(lb)
+
+        if let Err(e) = client_clone.subscribe(service_name, callback).await {
+            log::error!("为服务 [{}] 注册变更推送订阅失败: {:?}", service_name, e);
+        } else {
+            log::info!("为服务 [{}] 成功注册事件监听器", service_name);
+        }
+
+        lb
     }
 
     /// 热切换服务级 LB 策略配置。
@@ -167,9 +180,11 @@ impl LoadBalancerRegistry {
     /// 注意:驱逐仅清除注册表中的 [`OnceCell`] 记录,已在处理中的连接不受影响;
     /// 变化影响新连接的挑选行为,与设计文档中「即时生效」的语义一致。
     ///
-    /// 实现细节:必须 **先驱逐 cells,再 store 新策略**(在同一个 cells 锁内)。
-    /// 若反过来,中间会有 "新策略对热路径可见但旧 LB 仍存活" 的窗口,
-    /// 导致新请求命中旧 LB 实例而非新策略,违反即时生效语义。
+    /// 实现细节(单字段 [`DashMap`] 方案,无全局锁):必须 **先 store 新策略,再驱逐 cells**。
+    /// 若反过来(先驱逐再 store),驱逐后到 store 前的窗口里,冷路径请求会读到旧策略并构造
+    /// 旧策略 LB 固化进 cells,导致新策略不生效直到下次驱逐。先 store 再驱逐:窗口期内
+    /// 热路径仍命中旧 LB(旧策略),驱逐完成后冷路径以新策略重建;窗口为逐 key remove 的
+    /// 微秒级,对低频策略热切换可接受。
     pub async fn apply_policies(&self, new_policies: HashMap<String, String>) {
         let old = self.service_policies.load_full();
 
@@ -193,13 +208,12 @@ impl LoadBalancerRegistry {
             }
         }
 
-        // 关键顺序:必须在 cells 锁内**先驱逐旧 LB,再 store 新策略**。
-        // 若反过来,中间会出现"新策略对热路径可见但旧 LB 仍存活"的窗口,
-        // 导致新请求命中旧 LB 实例而非新策略,违反即时生效语义。
-        let mut cells = self.cells.lock().await;
+        // 关键顺序:先 store 新策略,再驱逐 cells(理由见方法文档注释)。
+        self.service_policies.store(Arc::new(new_policies));
+
         let mut evicted = 0usize;
         for svc in &to_evict {
-            if cells.remove(svc).is_some() {
+            if self.cells.remove(svc).is_some() {
                 evicted += 1;
                 log::info!(
                     "LB 策略变更:驱逐服务 [{}] 的负载均衡器,下次请求将以新策略重建",
@@ -207,18 +221,6 @@ impl LoadBalancerRegistry {
                 );
             }
         }
-        // 同步清无锁读缓存中被驱逐的服务,使新请求走冷路径以新策略重建
-        if evicted > 0 {
-            self.lb_cache.rcu(|cache| {
-                let mut new = (**cache).clone();
-                for svc in &to_evict {
-                    new.remove(svc);
-                }
-                Arc::new(new)
-            });
-        }
-        // 在 cells 锁内完成策略替换:新策略与"无旧 LB"对外同时可见
-        self.service_policies.store(Arc::new(new_policies));
 
         if to_evict.is_empty() {
             log::debug!("负载均衡策略无实质变化,跳过驱逐");
