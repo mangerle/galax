@@ -14,5 +14,4 @@ tokio = { workspace = true }
 arc-swap = { workspace = true }
 dashmap = { workspace = true }
 log = { workspace = true }
-serde = { workspace = true }
 anyhow = { workspace = true }

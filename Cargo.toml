@@ -20,11 +20,6 @@ repository = "https://github.com/mangerle/galax"
 homepage = "https://github.com/mangerle/galax"
 
 [workspace.dependencies]
-# features.proxy 提供反向代理核心;features.openssl 启用 TLS 能力:
-#   - 下游 TLS 终止(HTTPS 监听,见 main.rs 的 add_tls)
-#   - 上游 TLS(到 https://、lbs://、wss:// 后端的加密连接)
-# 选用 openssl 而非 rustls:项目已通过 reqwest→native-tls 依赖系统 OpenSSL,
-# 复用同一套 crypto 栈,不引入额外构建/运行依赖。
 pingora = { version = "0.8", features = ["proxy", "openssl"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -37,16 +32,11 @@ tracing-log = "0.2"
 tracing-appender = "0.2"
 anyhow = "1.0"
 arc-swap = "1.7"
-# 并发 HashMap:LB 注册表用 DashMap 单字段同时承担「热路径读」与「懒加载初始化」,
-# 分片锁读读并发不串行化,替代 ArcSwap 读缓存 + TokioMutex 初始化表的双字段方案。
 dashmap = "6"
-# 并发同步原语:熔断器等热路径用 parking_lot::Mutex 替代 std::sync::Mutex,
-# 无 poison 语义(单请求 panic 不污染共享状态),且低争用下性能更好。
 parking_lot = "0.12"
 matchit = "0.7"
 bytes = "1"
 http = "1"
-reqwest = { version = "0.11", features = ["json"] }
 nacos-sdk = { version = "0.8" }
 inventory = "0.3"
 serde_json = "1.0"
@@ -61,7 +51,6 @@ mimalloc = "0.1.52"
 # process feature 启用 ProcessCollector(进程级 CPU/内存/FD 指标),仅在 Linux 生效。
 prometheus = { version = "0.13", features = ["process"] }
 lazy_static = "1.4"
-# 零分配整数转字符串,用于指标标签(状态码)格式化,避免每请求 to_string() 堆分配。
 itoa = "1"
 
 [profile.release]

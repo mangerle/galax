@@ -11,8 +11,6 @@ homepage.workspace = true
 [dependencies]
 pingora = { workspace = true }
 tokio = { workspace = true }
-serde = { workspace = true }
-serde_yaml = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
 tracing = { workspace = true }
@@ -20,7 +18,6 @@ tracing-subscriber = { workspace = true }
 tracing-log = { workspace = true }
 tracing-appender = { workspace = true }
 galax-core = { path = "../galax-core" }
-galax-router = { path = "../galax-router" }
 galax-discovery = { path = "../galax-discovery" }
 galax-config = { path = "../galax-config" }
 galax-lb = { path = "../galax-lb" }

@@ -15,6 +15,5 @@ serde = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
 arc-swap = { workspace = true }
-reqwest = { workspace = true }
 nacos-sdk = { workspace = true }
 futures = "0.3"
