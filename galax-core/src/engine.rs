@@ -9,7 +9,7 @@ use arc_swap::ArcSwap;
 use galax_config::{DynamicConfig, Scheme};
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{GatewayPlugin, create_plugin};
-use galax_router::{PluginDefinition, Predicate, RouteDefinition, RouteRegistry};
+use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry};
 
 /// 网关运行期核心状态,保证路由树与插件执行链更新的绝对原子一致性
 pub struct GatewayState {
@@ -133,7 +133,10 @@ fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<Route
         merged.push(RouteDefinition {
             id: format!("dynamic-{}-route", svc),
             uri: target_uri,
-            predicates: vec![Predicate::Path(format!("/{}/**", svc))],
+            predicates: Predicates {
+                path: Some(vec![format!("/{}/**", svc)]),
+                ..Default::default()
+            },
             plugins: vec![],
             strip_prefix: Some(1),
             strip_index: None,
@@ -356,7 +359,7 @@ mod tests {
         RouteDefinition {
             id: id.to_string(),
             uri: uri.to_string(),
-            predicates: vec![],
+            predicates: Predicates::default(),
             plugins: vec![],
             strip_prefix: None,
             strip_index: None,

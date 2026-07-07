@@ -13,6 +13,8 @@ pub use galax_plugin::GatewayCtx;
 use async_trait::async_trait;
 use error::{GatewayErrorResponse, respond_short_circuit};
 use galax_router::{Route, UpstreamTarget};
+#[cfg(test)]
+use galax_router::Predicates;
 use log::{debug, error, info, warn};
 use pingora::http::ResponseHeader;
 use pingora::proxy::{ProxyHttp, Session};
@@ -588,7 +590,7 @@ mod tests {
         Route {
             id: "test".to_string(),
             uri: "test".to_string(),
-            predicates: vec![],
+            predicates: Predicates::default(),
             plugins: vec![],
             strip_prefix: None,
             strip_index: None,

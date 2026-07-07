@@ -186,8 +186,8 @@ routes:
   - id: user-api
     uri: "lb://user-service"
     predicates:
-      - type: Path
-        args: "/user/**"
+      Path:
+        - "/user/**"
     strip_prefix: 1
 global_plugins:
   - name: AddResponseHeader
@@ -303,7 +303,7 @@ services:
         // 修改文件,触发 debounce 后应收到新配置
         fs::write(
             &path,
-            "routes:\n  - id: x\n    uri: lb://x\n    predicates: []\nglobal_plugins: []\nservices: {}\n",
+            "routes:\n  - id: x\n    uri: lb://x\n    predicates: {}\nglobal_plugins: []\nservices: {}\n",
         )
         .unwrap();
 
@@ -328,7 +328,7 @@ services:
         let path = dir.join("dynamic.yaml");
 
         let content_a = "routes: []\nglobal_plugins: []\nservices: {}\n";
-        let content_b = "routes:\n  - id: x\n    uri: lb://x\n    predicates: []\nglobal_plugins: []\nservices: {}\n";
+        let content_b = "routes:\n  - id: x\n    uri: lb://x\n    predicates: {}\nglobal_plugins: []\nservices: {}\n";
 
         fs::write(&path, content_a).unwrap();
 

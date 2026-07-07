@@ -191,8 +191,8 @@ routes:
   - id: user-api
     uri: "lb://user-service"
     predicates:
-      - type: Path
-        args: "/user/**"
+      Path:
+        - "/user/**"
 global_plugins: []
 services: {}
 "#;

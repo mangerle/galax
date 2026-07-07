@@ -14,3 +14,4 @@ matchit = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
+regex = { workspace = true }

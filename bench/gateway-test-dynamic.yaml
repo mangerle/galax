@@ -11,8 +11,8 @@ routes:
   - id: "user-service-route"
     uri: "lb://user-service"
     predicates:
-      - type: "Path"
-        args: "/user1/**"
+      Path:
+        - "/user1/**"
     strip_prefix: 1
 
 global_plugins:

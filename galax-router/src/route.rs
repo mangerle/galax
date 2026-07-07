@@ -1,4 +1,4 @@
-use crate::predicates::Predicate;
+use crate::predicates::Predicates;
 use serde::{Deserialize, Serialize};
 
 /// 插件配置定义，代表网关插件的结构化参数。
@@ -21,8 +21,10 @@ pub struct RouteDefinition {
     pub id: String,
     /// 路由目标 URI，例如 "lb://user-service" 或 "https://api.example.com"
     pub uri: String,
-    /// 路由断言列表，所有断言都满足时才匹配该路由
-    pub predicates: Vec<Predicate>,
+    /// 路由断言集合(路径/方法/请求头),各维度按各自语义匹配,详见 [`Predicates`]。
+    /// 省略时表示不约束任何维度。
+    #[serde(default)]
+    pub predicates: Predicates,
     /// 结构化插件配置列表
     #[serde(default)]
     pub plugins: Vec<PluginDefinition>,
@@ -122,7 +124,7 @@ impl UpstreamTarget {
 pub struct Route {
     pub id: String,
     pub uri: String,
-    pub predicates: Vec<Predicate>,
+    pub predicates: Predicates,
     pub plugins: Vec<PluginDefinition>,
     pub strip_prefix: Option<usize>,
     pub strip_index: Option<usize>,
@@ -133,6 +135,8 @@ pub struct Route {
 impl From<RouteDefinition> for Route {
     fn from(def: RouteDefinition) -> Self {
         let target = UpstreamTarget::parse(&def.uri);
+        // 配置态断言即运行态:正则在反序列化时已由 RegexSpec 预编译,
+        // 路由构建无需额外编译阶段,也不可失败。
         Route {
             id: def.id,
             uri: def.uri,

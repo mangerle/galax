@@ -52,6 +52,7 @@ mimalloc = "0.1.52"
 prometheus = { version = "0.13", features = ["process"] }
 lazy_static = "1.4"
 itoa = "1"
+regex = "1"
 
 [profile.release]
 # 注意:不启用 `panic = "abort"`——Pingora 依赖 catch_unwind 做请求级 panic 隔离,

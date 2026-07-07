@@ -1,4 +1,3 @@
-use crate::predicates::Predicate;
 use crate::route::{Route, RouteDefinition};
 use matchit::Router as MatchitRouter;
 use std::collections::HashMap;
@@ -22,10 +21,11 @@ impl RouteRegistry {
             let route_id = def.id.clone();
             let route: Route = def.into();
 
-            // 寻找路由中的 Path 断言并注册到 matchit 树中
+            // 寻找路由中的 Path 断言并注册到 matchit 树中。
+            // 多条 Path 之间为 OR:每条模式都注册,命中任一即匹配该路由。
             let mut path_registered = false;
-            for pred in &route.predicates {
-                if let Predicate::Path(path_pattern) = pred {
+            if let Some(paths) = &route.predicates.path {
+                for path_pattern in paths {
                     // matchit 要求的路径格式必须以 '/' 开头。
                     let formatted_pattern = format_matchit_path(path_pattern);
                     log::info!(
@@ -81,39 +81,33 @@ impl RouteRegistry {
             params.insert(k.to_string(), v.to_string());
         }
 
-        // 2. 二次过滤：匹配除 Path 之外的所有断言
-        for pred in &route.predicates {
-            match pred {
-                Predicate::Path(_) => {
-                    // 路径已在第一步通过 matchit 进行了基础校验
-                }
-                Predicate::Method(m) => {
-                    if !m.eq_ignore_ascii_case(method) {
-                        log::debug!(
-                            "路由 {} 方法断言不匹配: 期望 {}, 实际 {}",
-                            route_id,
-                            m,
-                            method
-                        );
-                        return None;
-                    }
-                }
-                Predicate::Header { name, value } => {
-                    if let Some(actual_val) = get_header(name) {
-                        if actual_val != value {
-                            log::debug!(
-                                "路由 {} 请求头断言不匹配: 键 {}, 期望值 {}, 实际值 {}",
-                                route_id,
-                                name,
-                                value,
-                                actual_val
-                            );
-                            return None;
-                        }
-                    } else {
-                        log::debug!("路由 {} 请求头断言不匹配: 缺少请求头 {}", route_id, name);
-                        return None;
-                    }
+        // 2. 二次过滤:Method(多条 OR,命中任一即通过)与 Header(多键值 AND,全部满足)。
+        //    Path 已在第一步通过 matchit 校验,此处不再检查。
+
+        // Method:多条之间 OR,大小写不敏感;未配置则不约束。
+        if let Some(methods) = &route.predicates.method {
+            if !methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
+                log::debug!(
+                    "路由 {} 方法断言不匹配: 期望任一 {:?}, 实际 {}",
+                    route_id,
+                    methods,
+                    method
+                );
+                return None;
+            }
+        }
+
+        // Header:多个键值对之间 AND,每个头按其匹配规则(exact/prefix/regex)校验。
+        if let Some(headers) = &route.predicates.header {
+            for (name, matcher) in headers {
+                if !get_header(name).is_some_and(|a| matcher.matches(a)) {
+                    log::debug!(
+                        "路由 {} 请求头断言不匹配: 键 {}, 匹配规则 {:?}",
+                        route_id,
+                        name,
+                        matcher
+                    );
+                    return None;
                 }
             }
         }

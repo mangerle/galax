@@ -13,8 +13,8 @@ routes:
   - id: "user-service-route"
     uri: "lb://user-service"
     predicates:
-      - type: "Path"
-        args: "/user1/**"
+      Path:
+        - "/user1/**"
     strip_prefix: 1
     plugins:
       - name: "RateLimit"
@@ -30,8 +30,8 @@ routes:
   - id: "httpbin-route"
     uri: "lb://message"
     predicates:
-      - type: "Path"
-        args: "/message/queryAllOnlineClients"
+      Path:
+        - "/message/queryAllOnlineClients"
 
   # WebSocket 路由示例:URI 使用 lb:ws://(负载均衡)或 ws://(直连)前缀;
   # wss:// 与 lb:wss:// 表示 TLS 加密的 WebSocket。
@@ -40,8 +40,8 @@ routes:
   - id: "chat-ws-route"
     uri: "lb:ws://message"
     predicates:
-      - type: "Path"
-        args: "/websocket"
+      Path:
+        - "/websocket"
     timeout: 120
 
 # 2. 全局插件列表(作用于所有路由)

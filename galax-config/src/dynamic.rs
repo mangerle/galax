@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use galax_router::{PluginDefinition, RouteDefinition};
+#[cfg(test)]
+use galax_router::Predicates;
 
 /// 上游协议方案。用于服务级配置 [`ServiceConfig::scheme`],
 /// 决定「服务发现衍生的兜底路由」到该服务后端时走 HTTP 还是 HTTPS。
@@ -132,7 +134,7 @@ mod tests {
         RouteDefinition {
             id: id.to_string(),
             uri: uri.to_string(),
-            predicates: vec![],
+            predicates: Predicates::default(),
             plugins: vec![],
             strip_prefix: None,
             strip_index: None,
