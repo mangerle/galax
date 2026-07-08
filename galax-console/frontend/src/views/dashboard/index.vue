@@ -480,23 +480,11 @@ function getTooltipPercentX(index: number): string {
 }
 
 // 计算单个点Y轴坐标
-function getY(index: number, key: keyof Omit<HistoryPoint, 'time'>): number {
+function getY(index: number, key: keyof Omit<HistoryPoint, 'time'>, maxVal: number): number {
   if (!historyData.value[index]) return 0;
   const height = 180;
   const padding = 10;
   const val = historyData.value[index][key] as number;
-  
-  let maxVal = 1;
-  if (key === 'cpuUsage') {
-    maxVal = Math.max(10, ...historyData.value.map(d => d.cpuUsage), 5);
-  } else if (key === 'memoryMB') {
-    maxVal = Math.max(50, ...historyData.value.map(d => d.memoryMB)) * 1.1;
-  } else if (key === 'qps') {
-    maxVal = Math.max(5, ...historyData.value.map(d => d.qps), 2);
-  } else if (key === 'wsActiveConnections') {
-    maxVal = Math.max(1, ...historyData.value.map(d => d.wsActiveConnections), 2);
-  }
-  
   return height - padding - (val / maxVal) * (height - padding * 2);
 }
 
@@ -507,8 +495,20 @@ function generatePath(key: keyof Omit<HistoryPoint, 'time'>): { line: string; ar
   const height = 180;
   const padding = 10;
   
+  let maxVal = 1;
+  const historyVals = historyData.value.map(d => d[key] as number);
+  if (key === 'cpuUsage') {
+    maxVal = Math.max(10, ...historyVals, 5);
+  } else if (key === 'memoryMB') {
+    maxVal = Math.max(50, ...historyVals) * 1.1;
+  } else if (key === 'qps') {
+    maxVal = Math.max(5, ...historyVals, 2);
+  } else if (key === 'wsActiveConnections') {
+    maxVal = Math.max(1, ...historyVals, 2);
+  }
+
   const points = historyData.value.map((_, index) => {
-    return { x: getX(index), y: getY(index, key) };
+    return { x: getX(index), y: getY(index, key, maxVal) };
   });
 
   let linePath = `M ${points[0].x} ${points[0].y}`;
@@ -532,7 +532,7 @@ async function fetchMetrics() {
   loading.value = true;
   try {
     const res = await request.get('/system/metrics');
-    const data = res as unknown as SystemMetrics;
+    const data = res as SystemMetrics;
     metrics.value = data;
     
     const now = new Date();
