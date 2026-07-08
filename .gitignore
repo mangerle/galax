@@ -22,3 +22,7 @@ certs/*
 !certs/server.key
 !certs/README.md
 /bench/echo-server/target/
+
+# Node.js 依赖与日志
+**/node_modules/
+/bench/logs/

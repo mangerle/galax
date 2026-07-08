@@ -35,14 +35,6 @@ lazy_static! {
 type ResBody = Full<Bytes>;
 
 /// 将请求路径解析为响应 body 的字节数。
-///
-/// 解析规则:
-/// - `/health` -> 2
-/// - `/{n}` 或 `/echo/{n}` -> n(n 为正整数)
-/// - `/{n}k` 或 `/echo/{n}k` -> n * 1024
-/// - `/{n}m` 或 `/echo/{n}m` -> n * 1024 * 1024
-/// - 空路径或无法解析 -> 64(安全默认)
-/// - 超过 [`MAX_SIZE`] -> 截断到 1MB
 fn parse_size(path: &str) -> usize {
     let s = path.trim_start_matches('/');
     let s = s.strip_prefix("echo/").unwrap_or(s);
@@ -66,9 +58,90 @@ fn parse_size(path: &str) -> usize {
         .unwrap_or(64)
 }
 
-async fn handle(req: Request<hyper::body::Incoming>) -> Result<Response<ResBody>, Infallible> {
+fn is_websocket_upgrade(req: &Request<hyper::body::Incoming>) -> bool {
+    let headers = req.headers();
+    headers
+        .get("upgrade")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase())
+        == Some("websocket".to_string())
+}
+
+async fn handle(mut req: Request<hyper::body::Incoming>) -> Result<Response<ResBody>, Infallible> {
+    if req.uri().path() == "/websocket" && is_websocket_upgrade(&req) {
+        let key = match req.headers().get("sec-websocket-key").and_then(|v| v.to_str().ok()) {
+            Some(k) => k.to_string(),
+            None => {
+                return Ok(Response::builder()
+                    .status(400)
+                    .body(Full::new(Bytes::from("Missing sec-websocket-key")))
+                    .unwrap());
+            }
+        };
+
+        let accept_val = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        let upgraded_future = hyper::upgrade::on(&mut req);
+
+        let response = Response::builder()
+            .status(101)
+            .header("upgrade", "websocket")
+            .header("connection", "upgrade")
+            .header("sec-websocket-accept", accept_val)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+
+        tokio::spawn(async move {
+            match upgraded_future.await {
+                Ok(upgraded) => {
+                    let io = TokioIo::new(upgraded);
+                    let mut ws_stream = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                        io,
+                        tokio_tungstenite::tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
+
+                    use futures_util::{SinkExt, StreamExt};
+                    while let Some(msg) = ws_stream.next().await {
+                        match msg {
+                            Ok(msg) => {
+                                if msg.is_text() || msg.is_binary() {
+                                    if let Ok(text) = msg.to_text() {
+                                        let echo_msg = format!("Echo: {}", text);
+                                        if let Err(e) = ws_stream
+                                            .send(tokio_tungstenite::tungstenite::Message::Text(echo_msg.into()))
+                                            .await
+                                        {
+                                            eprintln!("发送 WS 错误: {}", e);
+                                            break;
+                                        }
+                                    } else {
+                                        if let Err(e) = ws_stream.send(msg).await {
+                                            eprintln!("发送 WS 错误: {}", e);
+                                            break;
+                                        }
+                                    }
+                                } else if msg.is_close() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("WS stream 错误: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Upgrade 失败: {}", err);
+                }
+            }
+        });
+
+        return Ok(response);
+    }
+
     let size = parse_size(req.uri().path());
-    // slice 返回新的 Bytes,共享底层 buffer(arc 引用计数),零拷贝
     let body = BUFFER.slice(..size);
     Ok(Response::builder()
         .header("content-type", "text/plain")
@@ -98,6 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if let Err(e) = http1::Builder::new()
                 .keep_alive(true)
                 .serve_connection(io, service_fn(handle))
+                .with_upgrades()
                 .await
             {
                 eprintln!("连接错误: {e}");

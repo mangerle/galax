@@ -14,6 +14,8 @@ http-body-util = "0.1"
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
 lazy_static = "1.4"
+tokio-tungstenite = "0.21"
+futures-util = "0.3"
 
 [profile.release]
 opt-level = 3

@@ -15,6 +15,13 @@ routes:
         - "/user1/**"
     strip_prefix: 1
 
+  - id: "user-service-ws-route"
+    uri: "lb:ws://user-service"
+    predicates:
+      Path:
+        - "/websocket"
+    timeout: 30
+
 global_plugins:
   - name: "AddResponseHeader"
     args:

@@ -1,0 +1,8 @@
+{
+  "name": "galax-bench-tests",
+  "version": "1.0.0",
+  "description": "Integration and forwarding tests for Galax under bench environment",
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
