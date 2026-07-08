@@ -78,6 +78,11 @@
             size="small"
             bordered
           >
+            <template #bodyCell="{ column, record: pluginRecord }">
+              <template v-if="column.key === 'action'">
+                <a-button type="link" size="small" @click="handleEditPlugin(record, pluginRecord)">配置</a-button>
+              </template>
+            </template>
             <template #emptyText>
               <span style="color: rgba(0, 0, 0, 0.45)">该路由暂未开启任何插件</span>
             </template>
@@ -594,7 +599,8 @@ const columns = [
 const pluginColumns = [
   { title: '插件名称', dataIndex: 'title', key: 'title', width: 200 },
   { title: '执行优先级', dataIndex: 'priority', key: 'priority', width: 120 },
-  { title: '插件描述', dataIndex: 'description', key: 'description' }
+  { title: '插件描述', dataIndex: 'description', key: 'description' },
+  { title: '操作', key: 'action', width: 100 }
 ];
 
 const drawerState = reactive({
@@ -715,6 +721,11 @@ const handleExpand = (expanded: boolean, record: any) => {
   if (expanded) {
     fetchRoutePlugins(record.name);
   }
+};
+
+const handleEditPlugin = (routeRecord: any, pluginRecord: any) => {
+  routePluginDrawer.value.routeName = routeRecord.name;
+  showRoutePluginConfigDrawer(pluginRecord);
 };
 
 const getEnabledPlugins = (record: any) => {
