@@ -7,7 +7,7 @@ pub mod route;
 
 pub use predicates::{HeaderMatch, Predicates, RegexSpec};
 pub use registry::RouteRegistry;
-pub use route::{PluginDefinition, Route, RouteDefinition, UpstreamTarget};
+pub use route::{PluginDefinition, Route, RouteDefinition, TimeoutConfig, UpstreamTarget};
 
 #[cfg(test)]
 mod tests {

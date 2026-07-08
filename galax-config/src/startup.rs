@@ -261,12 +261,7 @@ impl Default for LogConfig {
 /// - WebSocket 路由：映射到 `read_timeout` / `write_timeout`（升级后连接独占，不走连接池）。
 ///
 /// 详见 `docs/timeout_design.md`。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TimeoutConfig {
-    /// 连接空闲超时（秒）。未配置时回落到内置默认（HTTP 30s，WS 300s）。
-    #[serde(default)]
-    pub idle: Option<u64>,
-}
+pub use galax_router::TimeoutConfig;
 
 /// 可观测性配置。对应静态启动配置 `gateway.yaml` 的 `observability` 段。
 ///

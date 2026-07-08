@@ -20,7 +20,6 @@ routes:
     predicates:
       Path:
         - "/websocket"
-    timeout: 30
 
 global_plugins:
   - name: "AddResponseHeader"

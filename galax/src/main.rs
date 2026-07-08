@@ -55,7 +55,11 @@ fn main() -> Result<()> {
     // 3. 初始化网关引擎:以空配置启动。ConfigSourceService apply 初始配置后开始接受流量。
     //    空窗口期内请求 404(无路由匹配,不碰 lb),链路成立。
     //    全局连接超时来自静态配置 timeout.idle,不支持热更新(路由级 timeout 可覆盖)。
-    let global_timeout = config.timeout.idle.map(std::time::Duration::from_secs);
+    let global_connect_timeout = config.timeout.connect.map(std::time::Duration::from_secs);
+    let global_read_timeout = config.timeout.read.map(std::time::Duration::from_secs);
+    let global_write_timeout = config.timeout.write.map(std::time::Duration::from_secs);
+    let global_idle_timeout = config.timeout.idle.map(std::time::Duration::from_secs);
+
     let default_cert_paths = if config.tls.enabled {
         Some((config.tls.cert.clone(), config.tls.key.clone()))
     } else {
@@ -65,7 +69,10 @@ fn main() -> Result<()> {
     let gateway = Arc::new(Gateway::new(
         lb_registry.clone(),
         DynamicConfig::default(),
-        global_timeout,
+        global_connect_timeout,
+        global_read_timeout,
+        global_write_timeout,
+        global_idle_timeout,
         default_cert_paths,
     )?);
 

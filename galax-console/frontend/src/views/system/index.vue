@@ -16,12 +16,17 @@
         <a-descriptions-item label="Pingora 线程数">
           {{ info?.pingoraThreads ?? '-' }}
         </a-descriptions-item>
-        <a-descriptions-item label="全局空闲超时" :span="2">
-          {{
-            info && info.idleTimeoutSecs != null
-              ? info.idleTimeoutSecs + ' 秒'
-              : '默认(HTTP 30s / WS 300s)'
-          }}
+        <a-descriptions-item label="全局建连超时">
+          {{ info?.connectTimeoutSecs != null ? info.connectTimeoutSecs + ' 秒' : '默认 5 秒' }}
+        </a-descriptions-item>
+        <a-descriptions-item label="全局读超时">
+          {{ info?.readTimeoutSecs != null ? info.readTimeoutSecs + ' 秒' : '默认 (HTTP 30s / WS 300s)' }}
+        </a-descriptions-item>
+        <a-descriptions-item label="全局写超时">
+          {{ info?.writeTimeoutSecs != null ? info.writeTimeoutSecs + ' 秒' : '默认 (HTTP 30s / WS 300s)' }}
+        </a-descriptions-item>
+        <a-descriptions-item label="全局空闲超时">
+          {{ info?.idleTimeoutSecs != null ? info.idleTimeoutSecs + ' 秒' : '默认 (HTTP 30s)' }}
         </a-descriptions-item>
       </a-descriptions>
 
@@ -86,6 +91,9 @@ interface SystemInfo {
   observability: PortInfo;
   consolePort: number;
   pingoraThreads?: number;
+  connectTimeoutSecs?: number;
+  readTimeoutSecs?: number;
+  writeTimeoutSecs?: number;
   idleTimeoutSecs?: number;
   dynamicRoute: boolean;
   dynamicConfigType: string;

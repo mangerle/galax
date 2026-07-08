@@ -15,6 +15,23 @@ pub struct PluginDefinition {
     pub order: i32,
 }
 
+/// 连接与超时细粒度配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimeoutConfig {
+    /// 建立 TCP 连接超时（秒）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect: Option<u64>,
+    /// 读响应超时（秒）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<u64>,
+    /// 写上游超时（秒）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write: Option<u64>,
+    /// 空闲连接池清理超时（秒）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle: Option<u64>,
+}
+
 /// 路由定义，对应配置文件中的静态或动态路由配置结构。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteDefinition {
@@ -35,10 +52,9 @@ pub struct RouteDefinition {
     /// 精确裁剪第 N 个路径前缀分段 (1-indexed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_index: Option<usize>,
-    /// 路由级连接空闲超时（秒），覆盖全局 `timeout.idle`。
-    /// 未配置时回落到全局配置，再回落到内置默认（HTTP 路由 30s，WebSocket 路由 300s）。
+    /// 路由级连接与超时细粒度配置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<u64>,
+    pub timeout: Option<TimeoutConfig>,
 }
 
 /// 目标后端服务类型及协议配置
@@ -131,7 +147,7 @@ pub struct Route {
     pub plugins: Vec<PluginDefinition>,
     pub strip_prefix: Option<usize>,
     pub strip_index: Option<usize>,
-    pub timeout: Option<u64>,
+    pub timeout: Option<TimeoutConfig>,
     pub target: UpstreamTarget,
 }
 

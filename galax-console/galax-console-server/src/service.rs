@@ -42,6 +42,12 @@ pub struct SystemInfo {
     pub console_port: u16,
     /// Pingora 工作线程数
     pub pingora_threads: Option<usize>,
+    /// 全局建连超时(秒)
+    pub connect_timeout_secs: Option<u64>,
+    /// 全局读超时(秒)
+    pub read_timeout_secs: Option<u64>,
+    /// 全局写超时(秒)
+    pub write_timeout_secs: Option<u64>,
     /// 全局空闲超时(秒)
     pub idle_timeout_secs: Option<u64>,
     /// 是否启用服务发现兜底路由自动同步
@@ -109,6 +115,9 @@ impl SystemInfo {
             },
             console_port: config.console.port,
             pingora_threads,
+            connect_timeout_secs: config.timeout.connect,
+            read_timeout_secs: config.timeout.read,
+            write_timeout_secs: config.timeout.write,
             idle_timeout_secs: config.timeout.idle,
             dynamic_route: config.dynamic_route,
             dynamic_config_type,

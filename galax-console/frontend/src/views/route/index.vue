@@ -516,10 +516,31 @@
           <a-input-number v-model:value="formState.stripIndex" :min="0" style="width: 100%" placeholder="请输入指定裁剪路径级数，如 2" />
         </a-form-item>
 
-        <!-- 连接超时时间 (Timeout) -->
-        <a-form-item label="连接超时时间 (秒)" tooltip="覆盖全局空闲连接超时时间。留空则使用网关默认值。">
-          <a-input-number v-model:value="formState.timeout" :min="1" style="width: 100%" placeholder="请输入路由级连接超时时间（秒），如 60" />
-        </a-form-item>
+        <!-- 连接与超时细粒度配置 (Timeout Config) -->
+        <a-row :gutter="16">
+          <a-col :span="12">
+            <a-form-item label="建连超时时间 (秒)" tooltip="建立 TCP 连接的等待超时时间。留空回落到全局静态配置，进一步回落为内置默认值 5 秒。">
+              <a-input-number v-model:value="formState.timeout.connect" :min="1" style="width: 100%" placeholder="如 5" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="12">
+            <a-form-item label="读响应超时时间 (秒)" tooltip="等待读取上游响应数据的超时时间。留空回落到全局静态配置，进一步回落为内置默认值(HTTP 30s / WS 300s)。">
+              <a-input-number v-model:value="formState.timeout.read" :min="1" style="width: 100%" placeholder="如 30" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+        <a-row :gutter="16">
+          <a-col :span="12">
+            <a-form-item label="写上游超时时间 (秒)" tooltip="向网络 socket 写入请求数据的超时时间。留空回落到全局静态配置，进一步回落为内置默认值(HTTP 30s / WS 300s)。">
+              <a-input-number v-model:value="formState.timeout.write" :min="1" style="width: 100%" placeholder="如 30" />
+            </a-form-item>
+          </a-col>
+          <a-col :span="12">
+            <a-form-item label="连接池空闲超时 (秒)" tooltip="仅对 HTTP 生效。连接池中存活 TCP 连接的空闲清理超时。留空回落到全局静态配置，进一步回落为内置默认值 30 秒。">
+              <a-input-number v-model:value="formState.timeout.idle" :min="1" style="width: 100%" placeholder="如 60" />
+            </a-form-item>
+          </a-col>
+        </a-row>
 
         <!-- 目标服务类型 -->
         <a-form-item label="目标服务类型">
@@ -632,7 +653,12 @@ const formState = reactive({
   headers: [] as { key: string; matchType: string; matchValue: string }[],
   stripPrefix: 1 as number | null,
   stripIndex: null as number | null,
-  timeout: null as number | null,
+  timeout: {
+    connect: null as number | null,
+    read: null as number | null,
+    write: null as number | null,
+    idle: null as number | null
+  },
   upstreamType: 'lb' as 'lb' | 'direct',
   serviceName: '',
   directHost: '',
@@ -1051,7 +1077,12 @@ const showCreateDrawer = () => {
   formState.headers = [];
   formState.stripPrefix = null;
   formState.stripIndex = null;
-  formState.timeout = null;
+  formState.timeout = {
+    connect: null,
+    read: null,
+    write: null,
+    idle: null
+  };
   formState.upstreamType = 'lb';
   formState.serviceName = '';
   formState.directHost = '';
@@ -1070,7 +1101,21 @@ const showEditDrawer = (record: any) => {
   formState.headers = record.headers ? JSON.parse(JSON.stringify(record.headers)) : [];
   formState.stripPrefix = record.stripPrefix !== undefined ? record.stripPrefix : null;
   formState.stripIndex = record.stripIndex !== undefined ? record.stripIndex : null;
-  formState.timeout = record.timeout !== undefined ? record.timeout : null;
+  if (record.timeout) {
+    formState.timeout = {
+      connect: record.timeout.connect ?? null,
+      read: record.timeout.read ?? null,
+      write: record.timeout.write ?? null,
+      idle: record.timeout.idle ?? null
+    };
+  } else {
+    formState.timeout = {
+      connect: null,
+      read: null,
+      write: null,
+      idle: null
+    };
+  }
   
   formState.upstreamType = record.upstreamType || 'lb';
   formState.serviceName = record.serviceName || '';
@@ -1094,8 +1139,18 @@ const handleDrawerSubmit = async () => {
       methods: [...formState.methods],
       headers: JSON.parse(JSON.stringify(formState.headers)),
       stripPrefix: formState.stripPrefix,
-      stripIndex: formState.stripIndex,
-      timeout: formState.timeout,
+      timeout: (() => {
+        const t = formState.timeout;
+        if (!t.connect && !t.read && !t.write && !t.idle) {
+          return null;
+        }
+        const res: any = {};
+        if (t.connect !== null && t.connect !== undefined) res.connect = t.connect;
+        if (t.read !== null && t.read !== undefined) res.read = t.read;
+        if (t.write !== null && t.write !== undefined) res.write = t.write;
+        if (t.idle !== null && t.idle !== undefined) res.idle = t.idle;
+        return res;
+      })(),
       upstreamType: formState.upstreamType,
       serviceName: formState.upstreamType === 'lb' ? formState.serviceName : '',
       directHost: formState.upstreamType === 'direct' ? formState.directHost : '',

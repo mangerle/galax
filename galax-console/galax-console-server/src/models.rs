@@ -1,5 +1,5 @@
 use galax_router::{
-    Predicates, RouteDefinition, UpstreamTarget,
+    Predicates, RouteDefinition, UpstreamTarget, TimeoutConfig,
     predicates::{HeaderMatch, RegexSpec},
 };
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ pub struct FrontendRoute {
     pub headers: Vec<FrontendHeader>, // 对应 predicates.header (排除 Host)
     pub strip_prefix: Option<usize>,  // 对应 strip_prefix
     pub strip_index: Option<usize>,   // 对应 strip_index
-    pub timeout: Option<u64>,         // 对应 timeout
+    pub timeout: Option<TimeoutConfig>, // 对应 timeout
     pub upstream_type: String,        // "lb" 或 "direct"
     pub service_name: Option<String>, // lb 模式下的服务名
     pub direct_host: Option<String>,  // direct 模式下的直连主机地址
@@ -118,7 +118,7 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
         headers,
         strip_prefix: def.strip_prefix,
         strip_index: def.strip_index,
-        timeout: def.timeout,
+        timeout: def.timeout.clone(),
         upstream_type,
         service_name,
         direct_host,
@@ -225,7 +225,7 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
         plugins: Vec::new(),
         strip_prefix: r.strip_prefix,
         strip_index: r.strip_index,
-        timeout: r.timeout,
+        timeout: r.timeout.clone(),
     })
 }
 

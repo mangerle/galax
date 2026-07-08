@@ -171,14 +171,11 @@ impl ProxyHttp for Gateway {
         // 按三级优先级解析超时(路由级 > 全局 > 内置默认),并按协议映射到 Pingora 字段:
         // - HTTP:idle_timeout(连接池空闲清理)+ read_timeout(慢速攻击防护)
         // - WebSocket:read_timeout + write_timeout(升级后连接独占,不走连接池)
-        let timeout = resolve_idle_timeout(&route, self.global_timeout);
-        if route.target.is_ws() {
-            peer.options.read_timeout = Some(timeout);
-            peer.options.write_timeout = Some(timeout);
-        } else {
-            peer.options.idle_timeout = Some(timeout);
-            peer.options.read_timeout = Some(timeout);
-        }
+        // 各项超时参数独立计算并赋给 HttpPeer.options
+        peer.options.connection_timeout = Some(resolve_connect_timeout(&route, self.global_connect_timeout));
+        peer.options.read_timeout = Some(resolve_read_timeout(&route, self.global_read_timeout));
+        peer.options.write_timeout = Some(resolve_write_timeout(&route, self.global_write_timeout));
+        peer.options.idle_timeout = resolve_idle_timeout(&route, self.global_idle_timeout);
 
         Ok(Box::new(peer))
     }
@@ -520,14 +517,26 @@ pub fn rewrite_path(
 
 /// 按三级优先级解析连接空闲超时:路由级 > 全局 > 内置默认。
 ///
-/// 内置默认按协议区分:HTTP 路由 30s,WebSocket 路由 300s。
-/// 该值随后在 [`Gateway::upstream_peer`] 中按协议映射到 Pingora 的不同字段。
-fn resolve_idle_timeout(route: &Route, global: Option<Duration>) -> Duration {
-    const HTTP_DEFAULT: Duration = Duration::from_secs(30);
-    const WS_DEFAULT: Duration = Duration::from_secs(300);
-
+/// 按三级优先级解析 TCP 建连超时: 路由级(timeout.connect) > 全局静态配置(connect) > 内置默认 5s。
+fn resolve_connect_timeout(route: &Route, global: Option<Duration>) -> Duration {
+    const CONNECT_DEFAULT: Duration = Duration::from_secs(5);
     route
         .timeout
+        .as_ref()
+        .and_then(|t| t.connect)
+        .map(Duration::from_secs)
+        .or(global)
+        .unwrap_or(CONNECT_DEFAULT)
+}
+
+/// 按三级优先级解析读响应超时: 路由级(timeout.read) > 全局静态配置(read) > 内置默认(HTTP 30s, WS 300s)。
+fn resolve_read_timeout(route: &Route, global: Option<Duration>) -> Duration {
+    const HTTP_DEFAULT: Duration = Duration::from_secs(30);
+    const WS_DEFAULT: Duration = Duration::from_secs(300);
+    route
+        .timeout
+        .as_ref()
+        .and_then(|t| t.read)
         .map(Duration::from_secs)
         .or(global)
         .unwrap_or_else(|| {
@@ -537,6 +546,41 @@ fn resolve_idle_timeout(route: &Route, global: Option<Duration>) -> Duration {
                 HTTP_DEFAULT
             }
         })
+}
+
+/// 按三级优先级解析写上游超时: 路由级(timeout.write) > 全局静态配置(write) > 内置默认(HTTP 30s, WS 300s)。
+fn resolve_write_timeout(route: &Route, global: Option<Duration>) -> Duration {
+    const HTTP_DEFAULT: Duration = Duration::from_secs(30);
+    const WS_DEFAULT: Duration = Duration::from_secs(300);
+    route
+        .timeout
+        .as_ref()
+        .and_then(|t| t.write)
+        .map(Duration::from_secs)
+        .or(global)
+        .unwrap_or_else(|| {
+            if route.target.is_ws() {
+                WS_DEFAULT
+            } else {
+                HTTP_DEFAULT
+            }
+        })
+}
+
+/// 按三级优先级解析连接池空闲清理超时: 路由级(timeout.idle) > 全局静态配置(idle) > 内置默认(HTTP 30s, WS None)。
+fn resolve_idle_timeout(route: &Route, global: Option<Duration>) -> Option<Duration> {
+    const HTTP_DEFAULT: Duration = Duration::from_secs(30);
+    if route.target.is_ws() {
+        return None;
+    }
+    let timeout = route
+        .timeout
+        .as_ref()
+        .and_then(|t| t.idle)
+        .map(Duration::from_secs)
+        .or(global)
+        .unwrap_or(HTTP_DEFAULT);
+    Some(timeout)
 }
 
 #[cfg(test)]
@@ -586,9 +630,11 @@ mod tests {
         assert_eq!(rewrite_path("/api/v1/user/info", None, None), None);
     }
 
-    // ====================== resolve_idle_timeout 单测 ======================
+    // ====================== resolve_timeout 单测 ======================
 
-    fn make_route(target: UpstreamTarget, timeout: Option<u64>) -> Route {
+    use galax_router::TimeoutConfig;
+
+    fn make_route(target: UpstreamTarget, timeout: Option<TimeoutConfig>) -> Route {
         Route {
             id: "test".to_string(),
             uri: "test".to_string(),
@@ -609,66 +655,72 @@ mod tests {
                 host: "x".to_string(),
                 is_tls: false,
             },
-            Some(90),
+            Some(TimeoutConfig {
+                idle: Some(90),
+                ..Default::default()
+            }),
         );
         assert_eq!(
             resolve_idle_timeout(&route, Some(Duration::from_secs(60))),
-            Duration::from_secs(90)
+            Some(Duration::from_secs(90))
         );
     }
 
     #[test]
-    fn test_resolve_idle_timeout_global_when_route_none() {
-        // 路由级缺省时回落到全局 60s
+    fn test_resolve_idle_timeout_ws_is_always_none() {
+        // WS 路由不论怎么配 idle 永远返回 None
         let route = make_route(
+            UpstreamTarget::DirectWs {
+                host: "x".to_string(),
+                is_tls: false,
+            },
+            Some(TimeoutConfig {
+                idle: Some(90),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            resolve_idle_timeout(&route, Some(Duration::from_secs(60))),
+            None
+        );
+    }
+
+    #[test]
+    fn test_resolve_connect_timeout_overrides() {
+        let route_with_timeout = make_route(
+            UpstreamTarget::Direct {
+                host: "x".to_string(),
+                is_tls: false,
+            },
+            Some(TimeoutConfig {
+                connect: Some(10),
+                ..Default::default()
+            }),
+        );
+        let route_without_timeout = make_route(
             UpstreamTarget::Direct {
                 host: "x".to_string(),
                 is_tls: false,
             },
             None,
         );
+
+        // 1. 路由级优先
         assert_eq!(
-            resolve_idle_timeout(&route, Some(Duration::from_secs(60))),
-            Duration::from_secs(60)
+            resolve_connect_timeout(&route_with_timeout, Some(Duration::from_secs(3))),
+            Duration::from_secs(10)
         );
-    }
 
-    #[test]
-    fn test_resolve_idle_timeout_http_default_when_both_none() {
-        // 全局与路由级均缺省时,HTTP 路由回落到内置 30s
-        let route = make_route(
-            UpstreamTarget::Direct {
-                host: "x".to_string(),
-                is_tls: false,
-            },
-            None,
+        // 2. 全局优先
+        assert_eq!(
+            resolve_connect_timeout(&route_without_timeout, Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
         );
-        assert_eq!(resolve_idle_timeout(&route, None), Duration::from_secs(30));
-    }
 
-    #[test]
-    fn test_resolve_idle_timeout_ws_default_when_both_none() {
-        // 全局与路由级均缺省时,WS 路由回落到内置 300s
-        let route = make_route(
-            UpstreamTarget::DirectWs {
-                host: "x".to_string(),
-                is_tls: false,
-            },
-            None,
+        // 3. 默认值兜底 (5s)
+        assert_eq!(
+            resolve_connect_timeout(&route_without_timeout, None),
+            Duration::from_secs(5)
         );
-        assert_eq!(resolve_idle_timeout(&route, None), Duration::from_secs(300));
-    }
-
-    #[test]
-    fn test_resolve_idle_timeout_ws_route_level_overrides_default() {
-        // WS 路由的路由级超时同样优先于内置默认
-        let route = make_route(
-            UpstreamTarget::DirectWs {
-                host: "x".to_string(),
-                is_tls: false,
-            },
-            Some(120),
-        );
-        assert_eq!(resolve_idle_timeout(&route, None), Duration::from_secs(120));
     }
 }

@@ -186,7 +186,7 @@ pub async fn update_route(
         route_def.plugins = existing_route.plugins.clone();
         route_def.strip_prefix = existing_route.strip_prefix;
         route_def.strip_index = existing_route.strip_index;
-        route_def.timeout = existing_route.timeout;
+        route_def.timeout = existing_route.timeout.clone();
     }
 
     config.routes[idx] = route_def;

@@ -36,13 +36,15 @@ routes:
   # WebSocket 路由示例:URI 使用 lb:ws://(负载均衡)或 ws://(直连)前缀;
   # wss:// 与 lb:wss:// 表示 TLS 加密的 WebSocket。
   # timeout 为路由级连接空闲超时(秒),覆盖全局 timeout.idle;
-  # WS 内置默认 300s,此处显式设为 120s 以适应较短的心跳间隔。
   - id: "chat-ws-route"
     uri: "lb:ws://message"
     predicates:
       Path:
         - "/websocket"
-    timeout: 120
+    timeout:
+      connect: 5
+      read: 120
+      write: 120
 
 # 2. 全局插件列表(作用于所有路由)
 global_plugins:

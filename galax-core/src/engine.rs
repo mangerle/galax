@@ -50,10 +50,17 @@ pub struct Gateway {
     /// `try_build_state` 失败会自增,外部可通过 [`rebuild_fail_count`](Self::rebuild_fail_count) 读取。
     rebuild_fail_count: Arc<AtomicU64>,
 
+    /// 全局建连超时,来自静态配置 `timeout.connect`,不可热更新。
+    pub(crate) global_connect_timeout: Option<Duration>,
+
+    /// 全局读超时,来自静态配置 `timeout.read`,不可热更新。
+    pub(crate) global_read_timeout: Option<Duration>,
+
+    /// 全局写超时,来自静态配置 `timeout.write`,不可热更新。
+    pub(crate) global_write_timeout: Option<Duration>,
+
     /// 全局连接空闲超时,来自静态配置 `timeout.idle`,不可热更新。
-    /// 路由级 `Route::timeout` 优先于此值;二者均缺省时由 `lib::resolve_idle_timeout`
-    /// 按协议回落到内置默认(HTTP 30s,WS 300s)。
-    pub(crate) global_timeout: Option<Duration>,
+    pub(crate) global_idle_timeout: Option<Duration>,
 
     /// 网关就绪标志:首次成功应用动态配置或服务发现变更后置 true,供 `/ready` 健康检查放行。
     /// 私有,外部通过 [`is_ready`](Self::is_ready) 读取。
@@ -165,7 +172,10 @@ impl Gateway {
     pub fn new(
         lb_registry: Arc<LoadBalancerRegistry>,
         initial_config: DynamicConfig,
-        global_timeout: Option<Duration>,
+        global_connect_timeout: Option<Duration>,
+        global_read_timeout: Option<Duration>,
+        global_write_timeout: Option<Duration>,
+        global_idle_timeout: Option<Duration>,
         default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {
         let default_paths = default_cert_paths
@@ -181,7 +191,10 @@ impl Gateway {
             base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
-            global_timeout,
+            global_connect_timeout,
+            global_read_timeout,
+            global_write_timeout,
+            global_idle_timeout,
             ready: Arc::new(AtomicBool::new(false)),
             config_source: Arc::new(std::sync::RwLock::new(None)),
             default_cert_paths,
@@ -386,7 +399,10 @@ impl Clone for Gateway {
             base_config: self.base_config.clone(),
             discovered_services: self.discovered_services.clone(),
             rebuild_fail_count: self.rebuild_fail_count.clone(),
-            global_timeout: self.global_timeout,
+            global_connect_timeout: self.global_connect_timeout,
+            global_read_timeout: self.global_read_timeout,
+            global_write_timeout: self.global_write_timeout,
+            global_idle_timeout: self.global_idle_timeout,
             ready: self.ready.clone(),
             config_source: self.config_source.clone(),
             default_cert_paths: self.default_cert_paths.clone(),
@@ -551,7 +567,7 @@ mod tests {
 
         // 用正常空 config 启动 Gateway
         let empty = DynamicConfig::default();
-        let gw = Gateway::new(lb, empty, None, None).expect("init ok");
+        let gw = Gateway::new(lb, empty, None, None, None, None, None).expect("init ok");
 
         assert_eq!(gw.rebuild_fail_count(), 0, "初始 fail_count 应为 0");
 
@@ -579,7 +595,7 @@ mod tests {
         lb.set_discovery_client(Arc::new(
             galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
         ) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default(), None, None).expect("init ok");
+        let gw = Gateway::new(lb, DynamicConfig::default(), None, None, None, None, None).expect("init ok");
 
         // 先应用一份合法配置
         let good = DynamicConfig {
@@ -612,7 +628,7 @@ mod tests {
         lb.set_discovery_client(Arc::new(
             galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
         ) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default(), None, None).expect("init ok");
+        let gw = Gateway::new(lb, DynamicConfig::default(), None, None, None, None, None).expect("init ok");
 
         // 第一次:加 svc-a, svc-b
         let mut s1 = HashSet::new();
