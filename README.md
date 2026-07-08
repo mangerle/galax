@@ -124,7 +124,55 @@ services:
 cargo run --package galax
 ```
 
-网关启动后，将加载 [gateway.yaml](file:///home/wsl/galax/gateway.yaml) 并在本机 `8000` 端口开启代理监听；随后根据 `dynamic_config` 拉取 [gateway-dynamic.yaml](file:///home/wsl/galax/gateway-dynamic.yaml) 完成路由/插件/LB 策略的初始装载。若开启 `dynamic_route`，后台还会自动从服务发现同步微服务列表并衍生兜底路由，全部通过 `ArcSwap` 原子热更新。
+网关启动后，将加载 [gateway.yaml](file:///home/wsl/galax/gateway.yaml) 并在本机 `8000` 端口开启代理监听；随后根据 `dynamic_config`拉取 [gateway-dynamic.yaml](file:///home/wsl/galax/gateway-dynamic.yaml) 完成路由/插件/LB 策略的初始装载。若开启 `dynamic_route`，后台还会自动从服务发现同步微服务列表并衍生兜底路由，全部通过 `ArcSwap` 原子热更新。
+
+### 4.3 控制台管理端 (Galax Console)
+
+Galax Console 提供了可视化的图形界面来管理网关的域名、路由及插件配置。它由 **前端 (Vue 3 / Vite)** 和 **后端 (Rust / Axum)** 组成。
+
+#### 4.3.1 前端开发与打包
+
+控制台前端代码位于 [galax-console/frontend](file:///home/wsl/galax/galax-console/frontend) 目录中。
+
+```bash
+# 进入前端目录
+cd galax-console/frontend
+
+# 安装依赖
+npm install
+
+# 1. 本地开发模式 (启动 Vite 开发服务器，支持热更新与代理)
+npm run dev
+
+# 2. 生产环境打包 (输出静态资源至 dist 目录，以供后端嵌入或托管)
+npm run build
+```
+
+#### 4.3.2 前后端结合与编译运行
+
+控制台后端提供了两种前端结合与托管方式，可通过 Rust 的 `features` 自由切换：
+
+1. **编译期嵌入模式 (默认启用 `embed` 特性)**
+   - **原理**：基于 `rust-embed` 库，在**编译期**直接将前端打包生成的 `dist` 目录（位于 [galax-console/frontend/dist](file:///home/wsl/galax/galax-console/frontend/dist)）下的全部静态资源嵌入到最终的 Rust 编译产物中。此模式下，整个管理端可以打包成单文件二进制部署，无需部署额外的前端静态服务。
+   - **步骤**：
+     1. 首先必须手动在前端目录下运行 `npm run build` 生成 `dist` 目录。
+     2. 运行后端编译：
+        ```bash
+        # 默认开启 embed 特性，打包并运行控制台服务
+        cargo run --package galax-console
+        ```
+   
+2. **本地文件直接托管模式 (禁用 `embed` 特性)**
+   - **原理**：控制台后端通过 `tower-http` 的 `ServeDir` 动态读取并托管磁盘上的前端打包目录，而不在编译期将其硬嵌入到二进制文件中。这有利于前端页面的动态微调，而无需每次重新编译整个 Rust 后端。
+   - **步骤**：
+     1. 同样确保前端已通过 `npm run build` 生成 `dist` 目录。
+     2. 运行后端时显式禁用默认特性：
+        ```bash
+        # 禁用默认特性，后端将动态托管本地磁盘的 dist 目录
+        cargo run --package galax-console --no-default-features
+        ```
+
+控制台服务启动后，默认在 `9001` 端口监听，您可以通过浏览器访问 `http://localhost:9001` 打开管理后台。
 
 ---
 
@@ -139,6 +187,9 @@ galax/
 ├── galax-discovery/      # 服务发现抽象与 Nacos/Static 发现源实现
 ├── galax-lb/             # 负载均衡算法集与无锁实例更新
 ├── galax-plugin/         # 编译期自动注册插件体系
+├── galax-console/        # 可视化管理控制台 (管理端)
+│   ├── frontend/         # 前端页面代码 (Vue 3 / Ant Design Vue / Vite)
+│   └── server/           # 控制台后端接口服务 (Rust / Axum)
 ├── gateway.yaml          # 默认网关配置文件
 └── docs/                 # 详细设计文档目录
 ```
