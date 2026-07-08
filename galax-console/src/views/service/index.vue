@@ -1,0 +1,308 @@
+<template>
+  <div>
+    <h3 style="margin-bottom: 24px; font-weight: bold">服务列表</h3>
+    
+    <!-- 头部搜索表单 -->
+    <a-form :model="filterState" class="search-form">
+      <a-row :gutter="24">
+        <a-col :span="8">
+          <a-form-item label="服务名称">
+            <a-input v-model:value="filterState.name" placeholder="请输入服务名称" allow-clear @pressEnter="handleSearch" />
+          </a-form-item>
+        </a-col>
+        <a-col :span="8">
+          <a-form-item label="服务发现类型">
+            <a-select
+              v-model:value="filterState.type"
+              placeholder="请选择服务发现类型"
+              allow-clear
+              :options="typeOptions"
+              @change="handleSearch"
+            />
+          </a-form-item>
+        </a-col>
+        <a-col :span="8" style="text-align: right">
+          <a-space>
+            <a-button type="primary" @click="handleSearch">查询</a-button>
+            <a-button @click="handleReset">重置</a-button>
+            <a-button @click="fetchServices">
+              <template #icon><RedoOutlined /></template>
+            </a-button>
+          </a-space>
+        </a-col>
+      </a-row>
+    </a-form>
+
+    <!-- 服务数据表格 (参考路由列表的原生前置折叠展开列布局) -->
+    <a-table
+      :loading="loading"
+      :dataSource="filteredDataSource"
+      :columns="columns"
+      :pagination="false"
+      rowKey="name"
+      bordered
+    >
+      <!-- 展开子表格：服务实例详情 -->
+      <template #expandedRowRender="{ record }">
+        <div style="padding: 8px 16px; background: #fafafa">
+          <h5 style="margin-bottom: 12px; font-weight: bold; color: rgba(0, 0, 0, 0.85)">
+            服务端点实例列表 (Service Instances)
+          </h5>
+          <a-table
+            :dataSource="record.instances || []"
+            :columns="instanceColumns"
+            :pagination="false"
+            size="small"
+            bordered
+          >
+            <template #bodyCell="{ column, record: instRecord }">
+              <template v-if="column.key === 'healthy'">
+                <a-tag v-if="instRecord.healthy" color="green">Healthy</a-tag>
+                <a-tag v-else color="red">Unhealthy</a-tag>
+              </template>
+            </template>
+          </a-table>
+        </div>
+      </template>
+
+      <!-- 服务类型 Tag 渲染与操作列 (与路由配置列表保持一致) -->
+      <template #bodyCell="{ column, record }">
+        <template v-if="column.key === 'type'">
+          <a-tag :color="record.type === 'Nacos' ? 'blue' : 'orange'">
+            {{ record.type || 'Static' }}
+          </a-tag>
+        </template>
+        <template v-else-if="column.key === 'action'">
+          <a-space>
+            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
+            <a-popconfirm
+              title="确定删除此服务吗？"
+              ok-text="确认"
+              cancel-text="取消"
+              @confirm="handleDelete(record.name)"
+            >
+              <a-button type="link" size="small" danger>删除</a-button>
+            </a-popconfirm>
+          </a-space>
+        </template>
+      </template>
+    </a-table>
+
+    <!-- 编辑服务的抽屉表单 (参考路由配置编辑抽屉) -->
+    <a-drawer
+      title="编辑服务"
+      placement="right"
+      width="480"
+      :open="drawerState.visible"
+      @close="closeDrawer"
+    >
+      <a-form :model="formState" layout="vertical" ref="formRef">
+        <!-- 服务名称 -->
+        <a-form-item label="服务名称">
+          <a-input v-model:value="formState.name" disabled />
+        </a-form-item>
+
+        <!-- 服务发现类型 -->
+        <a-form-item label="服务类型" name="type" required>
+          <a-select v-model:value="formState.type" placeholder="请选择服务类型" style="width: 100%">
+            <a-select-option value="Static">Static (静态配置)</a-select-option>
+            <a-select-option value="Nacos">Nacos (Nacos服务发现)</a-select-option>
+          </a-select>
+        </a-form-item>
+
+        <!-- 服务端口 -->
+        <a-form-item
+          label="服务端口"
+          name="port"
+          required
+          :rules="[
+            { required: true, message: '请输入服务端口' }
+          ]"
+        >
+          <a-input-number v-model:value="formState.port" style="width: 100%" :min="1" :max="65535" placeholder="请输入服务端口" />
+        </a-form-item>
+      </a-form>
+      <template #extra>
+        <a-space>
+          <a-button @click="closeDrawer">取消</a-button>
+          <a-button type="primary" @click="handleDrawerSubmit">确认</a-button>
+        </a-space>
+      </template>
+    </a-drawer>
+  </div>
+</template>
+
+<script lang="ts" setup>
+import { onMounted, reactive, ref } from 'vue';
+import { message } from 'ant-design-vue';
+import { RedoOutlined } from '@ant-design/icons-vue';
+import request from '../../utils/request';
+
+const loading = ref(false);
+const rawDataSource = ref<any[]>([]);
+const filteredDataSource = ref<any[]>([]);
+
+const filterState = reactive({
+  name: '',
+  type: undefined,
+});
+
+const typeOptions = [
+  { label: 'Static (静态配置)', value: 'Static' },
+  { label: 'Nacos (Nacos服务发现)', value: 'Nacos' },
+];
+
+const columns = [
+  {
+    title: '服务名称',
+    dataIndex: 'name',
+    key: 'name',
+  },
+  {
+    title: '服务类型',
+    dataIndex: 'type',
+    key: 'type',
+    width: 250,
+  },
+  {
+    title: '服务端口',
+    dataIndex: 'port',
+    key: 'port',
+    width: 150,
+  },
+  {
+    title: '操作',
+    key: 'action',
+    width: 150,
+    align: 'center',
+  },
+];
+
+const instanceColumns = [
+  {
+    title: '实例 IP',
+    dataIndex: 'ip',
+    key: 'ip',
+  },
+  {
+    title: '端口',
+    dataIndex: 'port',
+    key: 'port',
+    width: 100,
+  },
+  {
+    title: '权重 (Weight)',
+    dataIndex: 'weight',
+    key: 'weight',
+    width: 120,
+  },
+  {
+    title: '健康状态',
+    dataIndex: 'healthy',
+    key: 'healthy',
+    width: 150,
+  },
+  {
+    title: '协议 (Protocol)',
+    dataIndex: 'protocol',
+    key: 'protocol',
+    width: 150,
+  },
+];
+
+const drawerState = reactive({
+  visible: false,
+  isEdit: false,
+  editName: '',
+});
+
+const formRef = ref();
+const formState = reactive({
+  name: '',
+  type: 'Static',
+  port: 80,
+});
+
+const fetchServices = async () => {
+  loading.value = true;
+  try {
+    const res = await request.get('/v1/services') as any[];
+    rawDataSource.value = res || [];
+    handleSearch();
+  } catch (error) {
+    message.error('加载服务列表失败');
+  } finally {
+    loading.value = false;
+  }
+};
+
+const handleSearch = () => {
+  let list = [...rawDataSource.value];
+  if (filterState.name) {
+    list = list.filter((svc) => svc.name.toLowerCase().includes(filterState.name.toLowerCase()));
+  }
+  if (filterState.type) {
+    list = list.filter((svc) => svc.type === filterState.type);
+  }
+  filteredDataSource.value = list;
+};
+
+const handleReset = () => {
+  filterState.name = '';
+  filterState.type = undefined;
+  handleSearch();
+};
+
+const showEditDrawer = (record: any) => {
+  drawerState.visible = true;
+  drawerState.isEdit = true;
+  drawerState.editName = record.name;
+  
+  formState.name = record.name;
+  formState.type = record.type || 'Static';
+  formState.port = record.port || 80;
+};
+
+const closeDrawer = () => {
+  drawerState.visible = false;
+};
+
+const handleDrawerSubmit = async () => {
+  try {
+    await formRef.value.validate();
+    const index = rawDataSource.value.findIndex((s) => s.name === drawerState.editName);
+    if (index > -1) {
+      rawDataSource.value[index] = {
+        ...rawDataSource.value[index],
+        type: formState.type,
+        port: Number(formState.port),
+      };
+      message.success('修改服务成功');
+    }
+    closeDrawer();
+    handleSearch();
+  } catch (err) {
+    console.error(err);
+  }
+};
+
+const handleDelete = (name: string) => {
+  rawDataSource.value = rawDataSource.value.filter((s) => s.name !== name);
+  message.success('删除服务成功');
+  handleSearch();
+};
+
+onMounted(() => {
+  fetchServices();
+});
+</script>
+
+<style scoped>
+.search-form {
+  background: #fafafa;
+  padding: 24px 24px 0 24px;
+  border-radius: 8px;
+  margin-bottom: 24px;
+  border: 1px solid #f0f0f0;
+}
+</style>

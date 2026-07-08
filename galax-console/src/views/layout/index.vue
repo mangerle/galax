@@ -1,0 +1,271 @@
+<template>
+  <a-layout style="min-height: 100vh">
+    <!-- 顶部 Header 导航栏 -->
+    <a-layout-header class="header">
+      <!-- 左侧 Logo 区 (固定宽度 200px 永不折叠，显示 Galax 文本，与侧边栏对齐) -->
+      <div class="logo-area" style="width: 200px">
+        <div class="logo">
+          <img src="/favicon.svg" class="logo-img" alt="logo" />
+          <span class="logo-text">alax</span>
+        </div>
+      </div>
+      
+      <div class="right-actions">
+        <!-- 顶部右侧 Github 图标 -->
+        <a href="https://github.com/mangerle/galax" target="_blank" class="action-item">
+          <GithubOutlined style="font-size: 18px" />
+        </a>
+        
+        <!-- 用户信息下拉头像 -->
+        <a-dropdown :trigger="['click']">
+          <span class="action-item user-info">
+            <a-avatar
+              size="small"
+              :src="userStore.currentUser.avatarUrl"
+            />
+            <span class="username">{{ userStore.currentUser.displayName }}</span>
+          </span>
+          <template #overlay>
+            <a-menu @click="handleMenuClick">
+              <a-menu-item key="changePassword">
+                <template #icon><LockOutlined /></template>
+                修改密码
+              </a-menu-item>
+              <a-menu-item key="logout">
+                <template #icon><LogoutOutlined /></template>
+                安全退出
+              </a-menu-item>
+            </a-menu>
+          </template>
+        </a-dropdown>
+      </div>
+    </a-layout-header>
+
+    <a-layout>
+      <!-- 左侧 Sider 侧边栏 (只折叠菜单栏，宽度在 200px 和 56px 之间变化) -->
+      <a-layout-sider
+        v-model:collapsed="collapsed"
+        :trigger="null"
+        collapsible
+        width="200"
+        collapsedWidth="56"
+        style="background: #fff; position: relative"
+      >
+        <!-- 悬浮圆形折叠按钮 (垂直定位下移到第一个菜单项即监控面板的中心点，高还原骑缝吸附) -->
+        <div class="sider-trigger" @click="toggleCollapse">
+          <RightOutlined v-if="collapsed" />
+          <LeftOutlined v-else />
+        </div>
+
+        <a-menu
+          v-model:selectedKeys="selectedKeys"
+          mode="inline"
+          style="height: 100%; border-right: 0; padding-top: 8px"
+          @click="handleMenuSelect"
+        >
+          <a-menu-item v-for="menu in menuItems" :key="menu.path">
+            <template #icon>
+              <component :is="menu.icon" />
+            </template>
+            <span>{{ menu.title }}</span>
+          </a-menu-item>
+        </a-menu>
+      </a-layout-sider>
+
+      <!-- 右侧主体内容区域 -->
+      <a-layout style="padding: 24px">
+        <a-layout-content
+          style="background: #fff; padding: 24px; margin: 0; min-height: 280px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05)"
+        >
+          <router-view />
+        </a-layout-content>
+      </a-layout>
+    </a-layout>
+  </a-layout>
+</template>
+
+<script lang="ts" setup>
+import { computed, ref } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+import { useUserStore } from '../../stores/user';
+import { message } from 'ant-design-vue';
+import {
+  GithubOutlined,
+  LockOutlined,
+  LogoutOutlined,
+  DashboardOutlined,
+  UnorderedListOutlined,
+  DeploymentUnitOutlined,
+  GlobalOutlined,
+  SafetyCertificateOutlined,
+  WindowsOutlined,
+  SettingOutlined,
+  LeftOutlined,
+  RightOutlined
+} from '@ant-design/icons-vue';
+
+// 菜单图标映射表
+const iconMap: Record<string, any> = {
+  DashboardOutlined,
+  UnorderedListOutlined,
+  DeploymentUnitOutlined,
+  GlobalOutlined,
+  SafetyCertificateOutlined,
+  WindowsOutlined,
+  SettingOutlined
+};
+
+const route = useRoute();
+const router = useRouter();
+const userStore = useUserStore();
+
+const collapsed = ref(false);
+
+const toggleCollapse = () => {
+  collapsed.value = !collapsed.value;
+};
+
+// 使用 computed 实时关联当前路由，确保刷新与跳转时侧边栏高亮完全同步
+const selectedKeys = computed({
+  get: () => [route.path],
+  set: () => {}
+});
+
+// 提取需要在侧边栏显示的菜单项
+const menuItems = computed(() => {
+  const rootRoute = router.options.routes.find((r) => r.path === '/');
+  if (!rootRoute || !rootRoute.children) return [];
+  
+  return rootRoute.children.map((child) => ({
+    path: `/${child.path}`,
+    title: child.meta?.title as string,
+    icon: iconMap[child.meta?.icon as string] || SettingOutlined
+  }));
+});
+
+const handleMenuSelect = ({ key }: { key: string }) => {
+  router.push(key);
+};
+
+const handleMenuClick = ({ key }: { key: string }) => {
+  if (key === 'logout') {
+    localStorage.removeItem('token');
+    message.success('已安全退出登录');
+    router.push('/login');
+  } else if (key === 'changePassword') {
+    message.info('修改密码功能在本地 Mock 状态下暂未启用');
+  }
+};
+</script>
+
+<style scoped>
+.header {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  background: #fff;
+  padding: 0 24px 0 0; /* 左侧留空供 logo 占位 */
+  box-shadow: 0 1px 4px rgba(0, 21, 41, 0.08);
+  z-index: 1;
+}
+
+.logo-area {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 64px;
+  background: #fff;
+  overflow: hidden;
+}
+
+.logo {
+  display: flex;
+  align-items: center;
+  gap: 0px;
+  white-space: nowrap;
+}
+
+.logo-img {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+
+.logo-text {
+  font-size: 22px;
+  font-weight: bold;
+  color: #2c3e50;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  letter-spacing: -0.2px;
+  margin-left: 2px;
+}
+
+/* 骑缝悬浮圆形折叠按钮 (垂直定位移到第一个菜单项即监控面板文字的中心线上，默认呈现暗淡融入效果) */
+.sider-trigger {
+  position: absolute;
+  top: 16px;
+  right: -12px;
+  width: 24px;
+  height: 24px;
+  background: #fff;
+  border: 1px solid #e8e8e8;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05);
+  z-index: 101;
+  opacity: 0.6; /* 默认状态半透明，稍微暗淡，减少视觉干扰 */
+  transition: all 0.25s ease-in-out;
+}
+
+.sider-trigger :deep(svg) {
+  fill: rgba(0, 0, 0, 0.35); /* 默认箭头使用偏暗淡的灰色 */
+  transition: fill 0.25s ease-in-out;
+}
+
+.sider-trigger:hover {
+  opacity: 1; /* 悬停时恢复完全亮起 */
+  transform: scale(1.05);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
+  border-color: #1890ff;
+}
+
+.sider-trigger:hover :deep(svg) {
+  fill: #1890ff; /* 悬停时箭头变蓝 */
+}
+
+.right-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.action-item {
+  display: flex;
+  align-items: center;
+  color: rgba(0, 0, 0, 0.65);
+  cursor: pointer;
+  padding: 0 8px;
+  height: 64px;
+  transition: all 0.3s;
+}
+
+.action-item:hover {
+  background: rgba(0, 0, 0, 0.025);
+  color: #1890ff;
+}
+
+.user-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.username {
+  font-size: 14px;
+  color: rgba(0, 0, 0, 0.65);
+}
+</style>
