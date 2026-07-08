@@ -1,5 +1,5 @@
 use galax_router::{
-    Predicates, RouteDefinition, UpstreamTarget, TimeoutConfig,
+    Predicates, RouteDefinition, TimeoutConfig, UpstreamTarget,
     predicates::{HeaderMatch, RegexSpec},
 };
 use serde::{Deserialize, Serialize};
@@ -17,19 +17,19 @@ pub struct FrontendHeader {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrontendRoute {
-    pub name: String,                 // 对应 RouteDefinition.id
-    pub domains: Vec<String>,         // 对应 predicates.header["Host"]
-    pub paths: Vec<String>,           // 对应 predicates.path
-    pub status: String,               // 固定 "已生效"
-    pub methods: Vec<String>,         // 对应 predicates.method
-    pub headers: Vec<FrontendHeader>, // 对应 predicates.header (排除 Host)
-    pub strip_prefix: Option<usize>,  // 对应 strip_prefix
-    pub strip_index: Option<usize>,   // 对应 strip_index
+    pub name: String,                   // 对应 RouteDefinition.id
+    pub domains: Vec<String>,           // 对应 predicates.header["Host"]
+    pub paths: Vec<String>,             // 对应 predicates.path
+    pub status: String,                 // 固定 "已生效"
+    pub methods: Vec<String>,           // 对应 predicates.method
+    pub headers: Vec<FrontendHeader>,   // 对应 predicates.header (排除 Host)
+    pub strip_prefix: Option<usize>,    // 对应 strip_prefix
+    pub strip_index: Option<usize>,     // 对应 strip_index
     pub timeout: Option<TimeoutConfig>, // 对应 timeout
-    pub upstream_type: String,        // "lb" 或 "direct"
-    pub service_name: Option<String>, // lb 模式下的服务名
-    pub direct_host: Option<String>,  // direct 模式下的直连主机地址
-    pub is_websocket: bool,           // 是否升级 WebSocket
+    pub upstream_type: String,          // "lb" 或 "direct"
+    pub service_name: Option<String>,   // lb 模式下的服务名
+    pub direct_host: Option<String>,    // direct 模式下的直连主机地址
+    pub is_websocket: bool,             // 是否升级 WebSocket
 }
 
 // ==================== 2. 核心转换函数 ====================

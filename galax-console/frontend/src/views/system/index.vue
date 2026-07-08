@@ -6,6 +6,9 @@
       <a-descriptions title="网关基本信息" bordered :column="2">
         <a-descriptions-item label="系统版本">
           {{ info?.version ?? '-' }}
+          <a-tag v-if="info?.buildProfile" :color="info.buildProfile === 'release' ? 'green' : 'orange'" style="margin-left: 8px">
+            {{ info.buildProfile }}
+          </a-tag>
         </a-descriptions-item>
         <a-descriptions-item label="启动时间">
           {{ info ? formatTime(info.startedAtMs) : '-' }}
@@ -85,6 +88,7 @@ interface PortInfo {
 
 interface SystemInfo {
   version: string;
+  buildProfile: string;
   startedAtMs: number;
   http: PortInfo;
   tls: PortInfo;

@@ -7,9 +7,10 @@ use axum::{
 use std::sync::Arc;
 
 use crate::models::{
-    CertificatePayload, DomainPayload, FrontendRoute, PluginConfigPayload, RoutePluginPayload,
-    ServiceConfigPayload, frontend_to_route_def, route_def_to_frontend,
-    SystemMetrics, RequestMetric, UpstreamErrorMetric, PluginShortCircuitMetric, RequestDurationMetric,
+    CertificatePayload, DomainPayload, FrontendRoute, PluginConfigPayload,
+    PluginShortCircuitMetric, RequestDurationMetric, RequestMetric, RoutePluginPayload,
+    ServiceConfigPayload, SystemMetrics, UpstreamErrorMetric, frontend_to_route_def,
+    route_def_to_frontend,
 };
 use crate::service::{ApiResponse, AppState};
 
@@ -1269,7 +1270,7 @@ pub async fn delete_tls_certificate(
 
 pub async fn metrics_handler() -> impl IntoResponse {
     let metric_families = prometheus::gather();
-    
+
     let mut active_requests = 0;
     let mut ws_active_connections = 0;
     let mut routes_count = 0;
@@ -1284,7 +1285,7 @@ pub async fn metrics_handler() -> impl IntoResponse {
     let mut memory_virtual_bytes = 0;
     let mut open_fds = 0;
     let mut max_fds = 0;
-    
+
     for mf in metric_families {
         let name = mf.get_name();
         for m in mf.get_metric() {
@@ -1292,7 +1293,7 @@ pub async fn metrics_handler() -> impl IntoResponse {
             for lp in m.get_label() {
                 label_map.insert(lp.get_name(), lp.get_value());
             }
-            
+
             match name {
                 "galax_active_requests" => {
                     active_requests = m.get_gauge().get_value() as i64;
@@ -1325,9 +1326,21 @@ pub async fn metrics_handler() -> impl IntoResponse {
                     max_fds = m.get_gauge().get_value() as u64;
                 }
                 "galax_requests_total" => {
-                    let route = label_map.get("route").cloned().unwrap_or_default().to_string();
-                    let method = label_map.get("method").cloned().unwrap_or_default().to_string();
-                    let status = label_map.get("status").cloned().unwrap_or_default().to_string();
+                    let route = label_map
+                        .get("route")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
+                    let method = label_map
+                        .get("method")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
+                    let status = label_map
+                        .get("status")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
                     let value = m.get_counter().get_value() as u64;
                     requests_total.push(RequestMetric {
                         route,
@@ -1337,8 +1350,16 @@ pub async fn metrics_handler() -> impl IntoResponse {
                     });
                 }
                 "galax_upstream_errors_total" => {
-                    let route = label_map.get("route").cloned().unwrap_or_default().to_string();
-                    let error_type = label_map.get("error_type").cloned().unwrap_or_default().to_string();
+                    let route = label_map
+                        .get("route")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
+                    let error_type = label_map
+                        .get("error_type")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
                     let value = m.get_counter().get_value() as u64;
                     upstream_errors.push(UpstreamErrorMetric {
                         route,
@@ -1347,9 +1368,21 @@ pub async fn metrics_handler() -> impl IntoResponse {
                     });
                 }
                 "galax_plugin_short_circuits_total" => {
-                    let route = label_map.get("route").cloned().unwrap_or_default().to_string();
-                    let plugin = label_map.get("plugin").cloned().unwrap_or_default().to_string();
-                    let status = label_map.get("status").cloned().unwrap_or_default().to_string();
+                    let route = label_map
+                        .get("route")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
+                    let plugin = label_map
+                        .get("plugin")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
+                    let status = label_map
+                        .get("status")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
                     let value = m.get_counter().get_value() as u64;
                     plugin_short_circuits.push(PluginShortCircuitMetric {
                         route,
@@ -1359,8 +1392,16 @@ pub async fn metrics_handler() -> impl IntoResponse {
                     });
                 }
                 "galax_request_duration_seconds" => {
-                    let route = label_map.get("route").cloned().unwrap_or_default().to_string();
-                    let method = label_map.get("method").cloned().unwrap_or_default().to_string();
+                    let route = label_map
+                        .get("route")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
+                    let method = label_map
+                        .get("method")
+                        .cloned()
+                        .unwrap_or_default()
+                        .to_string();
                     let hist = m.get_histogram();
                     let count = hist.get_sample_count();
                     let sum = hist.get_sample_sum();
@@ -1381,7 +1422,7 @@ pub async fn metrics_handler() -> impl IntoResponse {
             }
         }
     }
-    
+
     let metrics = SystemMetrics {
         active_requests,
         ws_active_connections,
@@ -1398,6 +1439,6 @@ pub async fn metrics_handler() -> impl IntoResponse {
         open_fds,
         max_fds,
     };
-    
+
     Json(ApiResponse::success(metrics))
 }

@@ -166,6 +166,7 @@ fn main() -> Result<()> {
             started_at_ms,
             pingora_threads,
             env!("CARGO_PKG_VERSION").to_string(),
+            env!("BUILD_PROFILE").to_string(),
         );
         let console_service = galax_console_server::ConsoleService::new(
             gateway.clone(),

@@ -595,7 +595,8 @@ mod tests {
         lb.set_discovery_client(Arc::new(
             galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
         ) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default(), None, None, None, None, None).expect("init ok");
+        let gw = Gateway::new(lb, DynamicConfig::default(), None, None, None, None, None)
+            .expect("init ok");
 
         // 先应用一份合法配置
         let good = DynamicConfig {
@@ -628,7 +629,8 @@ mod tests {
         lb.set_discovery_client(Arc::new(
             galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
         ) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default(), None, None, None, None, None).expect("init ok");
+        let gw = Gateway::new(lb, DynamicConfig::default(), None, None, None, None, None)
+            .expect("init ok");
 
         // 第一次:加 svc-a, svc-b
         let mut s1 = HashSet::new();

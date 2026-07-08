@@ -30,6 +30,8 @@ pub struct PortInfo {
 pub struct SystemInfo {
     /// 网关版本号,取自 `galax` crate 的 `CARGO_PKG_VERSION`
     pub version: String,
+    /// 编译模式, "debug" 或 "release"
+    pub build_profile: String,
     /// 进程启动时间(Unix 毫秒时间戳)
     pub started_at_ms: i64,
     /// 明文 HTTP 监听
@@ -71,6 +73,7 @@ impl SystemInfo {
         started_at_ms: i64,
         pingora_threads: Option<usize>,
         version: String,
+        build_profile: String,
     ) -> Self {
         let (dynamic_config_type, dynamic_config_detail) = match &config.dynamic_config {
             galax_config::DynamicConfigSpec::File { path } => ("File".to_string(), path.clone()),
@@ -100,6 +103,7 @@ impl SystemInfo {
 
         Self {
             version,
+            build_profile,
             started_at_ms,
             http: PortInfo {
                 enabled: config.http.enabled,

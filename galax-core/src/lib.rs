@@ -172,7 +172,8 @@ impl ProxyHttp for Gateway {
         // - HTTP:idle_timeout(连接池空闲清理)+ read_timeout(慢速攻击防护)
         // - WebSocket:read_timeout + write_timeout(升级后连接独占,不走连接池)
         // 各项超时参数独立计算并赋给 HttpPeer.options
-        peer.options.connection_timeout = Some(resolve_connect_timeout(&route, self.global_connect_timeout));
+        peer.options.connection_timeout =
+            Some(resolve_connect_timeout(&route, self.global_connect_timeout));
         peer.options.read_timeout = Some(resolve_read_timeout(&route, self.global_read_timeout));
         peer.options.write_timeout = Some(resolve_write_timeout(&route, self.global_write_timeout));
         peer.options.idle_timeout = resolve_idle_timeout(&route, self.global_idle_timeout);
