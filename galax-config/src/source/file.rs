@@ -164,6 +164,14 @@ impl ConfigSource for FileConfigSource {
 
         Ok(rx)
     }
+
+    async fn save_config(&self, config: &DynamicConfig) -> Result<()> {
+        config.validate().context("保存配置前进行语义校验失败")?;
+        let content = serde_yaml::to_string(config).context("序列化配置内容为 YAML 失败")?;
+        std::fs::write(&self.path, content)
+            .with_context(|| format!("将动态配置写回单文件 {:?} 失败", self.path))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

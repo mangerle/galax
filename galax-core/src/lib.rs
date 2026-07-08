@@ -12,9 +12,9 @@ pub use galax_plugin::GatewayCtx;
 
 use async_trait::async_trait;
 use error::{GatewayErrorResponse, respond_short_circuit};
-use galax_router::{Route, UpstreamTarget};
 #[cfg(test)]
 use galax_router::Predicates;
+use galax_router::{Route, UpstreamTarget};
 use log::{debug, error, info, warn};
 use pingora::http::ResponseHeader;
 use pingora::proxy::{ProxyHttp, Session};

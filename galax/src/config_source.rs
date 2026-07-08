@@ -65,6 +65,7 @@ impl Service for ConfigSourceService {
             Ok(s) => s,
             Err(e) => Self::fail_fast("构造配置源", e),
         };
+        self.gateway.set_config_source(source.clone());
 
         // 2. 加载初始配置并 apply,Gateway 从空配置切换到真实配置。
         //    初始加载失败采用 fail-fast:直接退出,交由外部重启重试,

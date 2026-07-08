@@ -30,15 +30,16 @@ fn main() -> Result<()> {
     // 1. 加载静态启动配置,并据此初始化日志子系统。
     //    日志子系统尚未初始化(其配置正由本步加载),配置加载完成后由下方 info! 补报。
     let opt = Opt::parse_args();
+    let config_path = opt
+        .conf
+        .clone()
+        .unwrap_or_else(|| "gateway.yaml".to_string());
     let config = GatewayConfig::load_from_opt(&opt)?;
     //    按 config.log 构建 tracing subscriber,经 LogTracer 桥接 `log` facade
     //    (Pingora 与现有代码的 `log::` 宏统一接入,同一套 filter)。全局 subscriber 仅可安装一次。
     logging::init_logger(&config.log)?;
 
-    info!(
-        "已加载网关启动配置文件: {}",
-        opt.conf.as_deref().unwrap_or("gateway.yaml")
-    );
+    info!("已加载网关启动配置文件: {}", config_path);
     info!("正在初始化 Galax 网关引擎...");
 
     // 2. 构建负载均衡器注册表:初始策略为空(discovery_client 由后台服务延迟注入,
@@ -126,6 +127,17 @@ fn main() -> Result<()> {
             "已启用可观测性管理: {} (/live /ready /health /metrics)",
             observability_addr
         );
+    }
+
+    // 8. 嵌入式控制台管理服务(可视化页面与 API 服务)。
+    //    在 `console.enabled` 时拉起；由 `galax-console` 内部高内聚处理服务拉起与等待逻辑。
+    if config.console.enabled {
+        let console_service = galax_console::ConsoleService::new(
+            gateway.clone(),
+            std::path::PathBuf::from(config_path),
+            config.console.port,
+        );
+        server.add_service(console_service);
     }
 
     info!("Galax 网关服务就绪");

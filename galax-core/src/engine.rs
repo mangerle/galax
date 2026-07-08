@@ -57,6 +57,9 @@ pub struct Gateway {
     /// 网关就绪标志:首次成功应用动态配置或服务发现变更后置 true,供 `/ready` 健康检查放行。
     /// 私有,外部通过 [`is_ready`](Self::is_ready) 读取。
     ready: Arc<AtomicBool>,
+
+    /// 动态配置源，用于控制面读写配置
+    pub config_source: Arc<std::sync::RwLock<Option<Arc<dyn galax_config::ConfigSource>>>>,
 }
 
 /// 针对给定的路由表和全局插件列表,构建对应的插件缓存,并在此阶段执行基于 order 优先级的预合并排序。
@@ -171,6 +174,7 @@ impl Gateway {
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
             global_timeout,
             ready: Arc::new(AtomicBool::new(false)),
+            config_source: Arc::new(std::sync::RwLock::new(None)),
         })
     }
 
@@ -304,6 +308,16 @@ impl Gateway {
     pub fn route_count(&self) -> usize {
         self.state.load().route_registry.get_routes().len()
     }
+
+    /// 注册当前生效的动态配置源
+    pub fn set_config_source(&self, source: Arc<dyn galax_config::ConfigSource>) {
+        *self.config_source.write().unwrap() = Some(source);
+    }
+
+    /// 获取当前生效 of 动态配置源
+    pub fn get_config_source(&self) -> Option<Arc<dyn galax_config::ConfigSource>> {
+        self.config_source.read().unwrap().clone()
+    }
 }
 
 /// 基于给定的 base 配置与 discovered 服务名集合,合并重建 [`GatewayState`]。
@@ -344,6 +358,7 @@ impl Clone for Gateway {
             rebuild_fail_count: self.rebuild_fail_count.clone(),
             global_timeout: self.global_timeout,
             ready: self.ready.clone(),
+            config_source: self.config_source.clone(),
         }
     }
 }

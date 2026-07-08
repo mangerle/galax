@@ -19,13 +19,13 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "PascalCase")]
 pub struct Predicates {
     /// 路径模式列表,例如 `["/api/v1/**", "/api/v2/**"]`,多条 OR。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<Vec<String>>,
     /// HTTP 方法列表,例如 `["GET", "POST"]`,多条 OR,大小写不敏感。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<Vec<String>>,
     /// 请求头匹配映射,键为请求头名,值为匹配规则;多个键值对 AND。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<HashMap<String, HeaderMatch>>,
 }
 

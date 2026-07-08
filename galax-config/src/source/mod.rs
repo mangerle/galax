@@ -49,6 +49,13 @@ pub trait ConfigSource: Send + Sync {
     /// **失败语义**:监听器启动失败时(如路径不可访问、底层通知机制不可用),
     /// 必须直接返回错误,严禁出现"返回 Ok 但实际没监听"的静默不一致。
     async fn watch(&self) -> anyhow::Result<watch::Receiver<DynamicConfig>>;
+
+    /// 将更新后的完整动态配置持久化写回到配置源。
+    ///
+    /// 默认实现直接返回“不支持”错误。只有可写源（如文件、配置中心）会予以覆盖实现。
+    async fn save_config(&self, _config: &DynamicConfig) -> anyhow::Result<()> {
+        anyhow::bail!("当前配置源不支持写入操作")
+    }
 }
 
 impl DynamicConfigSpec {

@@ -17,7 +17,7 @@ pub mod startup;
 pub use dynamic::{DynamicConfig, Scheme, ServiceConfig};
 pub use source::{ConfigSource, FileConfigSource, NacosConfigSource};
 pub use startup::{
-    AnsiMode, ConsoleConfig, ConsoleTarget, DiscoveryConfig, DynamicConfigSpec, FileLogConfig,
-    GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation, ObservabilityConfig,
-    TimestampConfig, TlsConfig,
+    AdminConsoleConfig, AnsiMode, ConsoleConfig, ConsoleTarget, DiscoveryConfig, DynamicConfigSpec,
+    FileLogConfig, GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation,
+    ObservabilityConfig, TimestampConfig, TlsConfig,
 };

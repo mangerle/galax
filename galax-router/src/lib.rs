@@ -153,7 +153,10 @@ mod tests {
         let preds: Predicates = serde_json::from_str(json).unwrap();
         let headers = preds.header.unwrap();
         assert!(matches!(headers.get("x-test"), Some(HeaderMatch::Exact(_))));
-        assert!(matches!(headers.get("x-gray"), Some(HeaderMatch::Prefix(_))));
+        assert!(matches!(
+            headers.get("x-gray"),
+            Some(HeaderMatch::Prefix(_))
+        ));
         assert!(matches!(
             headers.get("x-version"),
             Some(HeaderMatch::Regex(_))

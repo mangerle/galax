@@ -305,6 +305,31 @@ pub struct ObservabilityConfig {
     pub health_path: String,
 }
 
+/// 控制台管理服务配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminConsoleConfig {
+    /// 是否启用控制台,默认 false。
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// 控制台服务监听端口,默认 9001。必须与业务端口及可观测性端口不同。监听地址固定 "0.0.0.0"。
+    #[serde(default = "default_console_port")]
+    pub port: u16,
+}
+
+impl Default for AdminConsoleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 9001,
+        }
+    }
+}
+
+fn default_console_port() -> u16 {
+    9001
+}
+
 fn default_admin_port() -> u16 {
     9000
 }
@@ -470,6 +495,10 @@ pub struct GatewayConfig {
     /// 未配置时回落到 [`ObservabilityConfig::default`](默认不启用管理端口)。
     #[serde(default)]
     pub observability: ObservabilityConfig,
+
+    /// 控制台服务配置。未配置时使用默认值（不启用，端口 9001）。
+    #[serde(default)]
+    pub console: AdminConsoleConfig,
 }
 
 impl GatewayConfig {
@@ -589,6 +618,7 @@ mod tests {
             timeout: TimeoutConfig::default(),
             log: LogConfig::default(),
             observability: ObservabilityConfig::default(),
+            console: Default::default(),
         }
     }
 

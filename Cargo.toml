@@ -7,7 +7,8 @@ members = [
     "galax-discovery",
     "galax-plugin",
     "galax-config",
-    "galax-lb"
+    "galax-lb",
+    "galax-console/server"
 ]
 
 [workspace.package]

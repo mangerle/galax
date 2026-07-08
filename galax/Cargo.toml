@@ -21,6 +21,7 @@ galax-core = { path = "../galax-core" }
 galax-discovery = { path = "../galax-discovery" }
 galax-config = { path = "../galax-config" }
 galax-lb = { path = "../galax-lb" }
+galax-console = { path = "../galax-console/server" }
 prometheus = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }

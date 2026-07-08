@@ -7,6 +7,7 @@ pub struct PluginDefinition {
     /// 插件名称，例如 "StripPrefix"
     pub name: String,
     /// 插件参数
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<serde_json::Value>,
     /// 优先级，数值越小越先执行。
     /// 全局插件可以默认为 -100，路由插件默认为 0。
@@ -26,15 +27,17 @@ pub struct RouteDefinition {
     #[serde(default)]
     pub predicates: Predicates,
     /// 结构化插件配置列表
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginDefinition>,
     /// 裁剪前 N 个路径前缀分段
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_prefix: Option<usize>,
     /// 精确裁剪第 N 个路径前缀分段 (1-indexed)
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_index: Option<usize>,
     /// 路由级连接空闲超时（秒），覆盖全局 `timeout.idle`。
     /// 未配置时回落到全局配置，再回落到内置默认（HTTP 路由 30s，WebSocket 路由 300s）。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
 }
 

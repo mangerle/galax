@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use galax_router::{PluginDefinition, RouteDefinition};
 #[cfg(test)]
 use galax_router::Predicates;
+use galax_router::{PluginDefinition, RouteDefinition};
 
 /// 上游协议方案。用于服务级配置 [`ServiceConfig::scheme`],
 /// 决定「服务发现衍生的兜底路由」到该服务后端时走 HTTP 还是 HTTPS。
@@ -70,11 +70,11 @@ fn default_lb_policy() -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynamicConfig {
     /// 路由定义列表,来源于动态配置 YAML 的 `routes` 字段
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteDefinition>,
 
     /// 全局插件列表,作用于所有路由;来源于 YAML 的 `global_plugins` 字段
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub global_plugins: Vec<PluginDefinition>,
 
     /// 服务级配置映射,键为服务名,来源于 YAML 的 `services` 字段
@@ -82,7 +82,7 @@ pub struct DynamicConfig {
     ///
     /// 使用 `BTreeMap` 而非 `HashMap`:配置加载为一次性操作,无需 O(1) 查找,
     /// 而 `BTreeMap` 提供确定的键序,便于测试断言与未来可能的配置回写。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, ServiceConfig>,
 }
 
