@@ -4,11 +4,13 @@
 pub mod engine;
 pub mod error;
 pub mod metrics;
+pub mod tls;
 
 // `GatewayCtx` 定义在 `galax-plugin` crate,使插件 trait 回调可直接以 `&mut GatewayCtx` 入参;
 // 此处 re-export 保持 `galax_core::GatewayCtx` 引用路径不变。
 pub use engine::{Gateway, build_plugin_cache};
 pub use galax_plugin::GatewayCtx;
+pub use tls::{GatewayTlsAcceptor, TlsCertificateManager};
 
 use async_trait::async_trait;
 use error::{GatewayErrorResponse, respond_short_circuit};

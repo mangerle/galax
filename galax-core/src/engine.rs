@@ -11,10 +11,11 @@ use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{GatewayPlugin, create_plugin};
 use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry};
 
-/// 网关运行期核心状态,保证路由树与插件执行链更新的绝对原子一致性
+/// 网关运行期核心状态,保证路由树与插件执行链更新 of 绝对原子一致性
 pub struct GatewayState {
     pub route_registry: Arc<RouteRegistry>,
     pub plugin_cache: Arc<HashMap<String, Vec<Arc<dyn GatewayPlugin>>>>,
+    pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
 }
 
 /// 网关运行时。
@@ -60,6 +61,9 @@ pub struct Gateway {
 
     /// 动态配置源，用于控制面读写配置
     pub config_source: Arc<std::sync::RwLock<Option<Arc<dyn galax_config::ConfigSource>>>>,
+
+    /// 静态配置的默认证书路径 (cert_path, key_path)
+    default_cert_paths: Option<(String, String)>,
 }
 
 /// 针对给定的路由表和全局插件列表,构建对应的插件缓存,并在此阶段执行基于 order 优先级的预合并排序。
@@ -162,8 +166,13 @@ impl Gateway {
         lb_registry: Arc<LoadBalancerRegistry>,
         initial_config: DynamicConfig,
         global_timeout: Option<Duration>,
+        default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {
-        let (state, route_count) = try_build_state(&initial_config, &HashSet::new())?;
+        let default_paths = default_cert_paths
+            .as_ref()
+            .map(|(c, k)| (c.as_str(), k.as_str()));
+        let (state, route_count) =
+            try_build_state(&initial_config, &HashSet::new(), default_paths)?;
         // 同步初始路由总数(空配置启动时为 0,首次 apply_dynamic 后更新)
         crate::metrics::ROUTES_COUNT.set(route_count as i64);
         Ok(Self {
@@ -175,6 +184,7 @@ impl Gateway {
             global_timeout,
             ready: Arc::new(AtomicBool::new(false)),
             config_source: Arc::new(std::sync::RwLock::new(None)),
+            default_cert_paths,
         })
     }
 
@@ -205,7 +215,11 @@ impl Gateway {
             .collect();
 
         // 1. 预重建 state:失败则 base_config / state / LB 全部不动,实现原子性
-        let (new_state, merged_count) = match try_build_state(&config, &discovered) {
+        let default_paths = self
+            .default_cert_paths
+            .as_ref()
+            .map(|(c, k)| (c.as_str(), k.as_str()));
+        let (new_state, merged_count) = match try_build_state(&config, &discovered, default_paths) {
             Ok(x) => x,
             Err(e) => {
                 let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
@@ -256,7 +270,11 @@ impl Gateway {
         let base_routes_count = base.routes.len();
         let discovered_count = services.len();
 
-        let (new_state, merged_count) = match try_build_state(&base, &services) {
+        let default_paths = self
+            .default_cert_paths
+            .as_ref()
+            .map(|(c, k)| (c.as_str(), k.as_str()));
+        let (new_state, merged_count) = match try_build_state(&base, &services, default_paths) {
             Ok(x) => x,
             Err(e) => {
                 let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
@@ -328,15 +346,25 @@ impl Gateway {
 fn try_build_state(
     base: &DynamicConfig,
     discovered: &HashSet<String>,
+    default_cert_paths: Option<(&str, &str)>,
 ) -> Result<(GatewayState, usize)> {
     let merged_routes = merge_routes(base, discovered);
     let merged_count = merged_routes.len();
     let registry = RouteRegistry::new(merged_routes)?;
     let cache = build_plugin_cache(&registry, &base.global_plugins);
+
+    // 初始化证书与域名管理器
+    let tls_cert_manager = crate::tls::TlsCertificateManager::new(
+        &base.certificates,
+        &base.domains,
+        default_cert_paths,
+    )?;
+
     Ok((
         GatewayState {
             route_registry: Arc::new(registry),
             plugin_cache: Arc::new(cache),
+            tls_cert_manager: Arc::new(tls_cert_manager),
         },
         merged_count,
     ))
@@ -359,6 +387,7 @@ impl Clone for Gateway {
             global_timeout: self.global_timeout,
             ready: self.ready.clone(),
             config_source: self.config_source.clone(),
+            default_cert_paths: self.default_cert_paths.clone(),
         }
     }
 }
@@ -388,6 +417,8 @@ mod tests {
             routes,
             global_plugins: vec![],
             services: BTreeMap::new(),
+            certificates: vec![],
+            domains: vec![],
         }
     }
 
@@ -497,6 +528,8 @@ mod tests {
             routes: vec![route("dup", "lb://a"), route("dup", "lb://b")],
             global_plugins: vec![],
             services: BTreeMap::new(),
+            certificates: vec![],
+            domains: vec![],
         }
     }
 
@@ -516,7 +549,7 @@ mod tests {
 
         // 用正常空 config 启动 Gateway
         let empty = DynamicConfig::default();
-        let gw = Gateway::new(lb, empty, None).expect("init ok");
+        let gw = Gateway::new(lb, empty, None, None).expect("init ok");
 
         assert_eq!(gw.rebuild_fail_count(), 0, "初始 fail_count 应为 0");
 
@@ -544,13 +577,15 @@ mod tests {
         lb.set_discovery_client(Arc::new(
             galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
         ) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default(), None).expect("init ok");
+        let gw = Gateway::new(lb, DynamicConfig::default(), None, None).expect("init ok");
 
         // 先应用一份合法配置
         let good = DynamicConfig {
             routes: vec![route("ok", "lb://svc")],
             global_plugins: vec![],
             services: BTreeMap::new(),
+            certificates: vec![],
+            domains: vec![],
         };
         gw.apply_dynamic(good).await;
         assert_eq!(gw.rebuild_fail_count(), 0);
@@ -575,7 +610,7 @@ mod tests {
         lb.set_discovery_client(Arc::new(
             galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
         ) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default(), None).expect("init ok");
+        let gw = Gateway::new(lb, DynamicConfig::default(), None, None).expect("init ok");
 
         // 第一次:加 svc-a, svc-b
         let mut s1 = HashSet::new();

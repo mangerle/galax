@@ -22,6 +22,7 @@ homepage = "https://github.com/mangerle/galax"
 
 [workspace.dependencies]
 pingora = { version = "0.8", features = ["proxy", "openssl"] }
+openssl = "0.10"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"

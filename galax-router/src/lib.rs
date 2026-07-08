@@ -27,6 +27,7 @@ mod tests {
                     "X-Auth".to_string(),
                     HeaderMatch::Exact("Admin".to_string()),
                 )])),
+                ..Default::default()
             },
             plugins: vec![],
             strip_prefix: None,
@@ -88,6 +89,7 @@ mod tests {
                         HeaderMatch::Regex(RegexSpec::new(r"^v\d+\.\d+$").unwrap()),
                     ),
                 ])),
+                ..Default::default()
             },
             plugins: vec![],
             strip_prefix: None,

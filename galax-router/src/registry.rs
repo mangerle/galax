@@ -112,6 +112,32 @@ impl RouteRegistry {
             }
         }
 
+        // Host: 多条之间为 OR，支持精确和通配符域名，未配置则不约束。
+        if let Some(hosts) = &route.predicates.host {
+            let actual_host = get_header("Host").map(|h| {
+                // 有时 host 包含端口，例如 api.example.com:8000，需要清洗
+                match h.split_once(':') {
+                    Some((domain, _port)) => domain,
+                    None => h,
+                }
+            });
+
+            let is_matched = match actual_host {
+                Some(actual) => hosts.iter().any(|h| match_host(h, actual)),
+                None => false,
+            };
+
+            if !is_matched {
+                log::debug!(
+                    "路由 {} 域名断言不匹配: 期望任一 {:?}, 实际 {:?}",
+                    route_id,
+                    hosts,
+                    actual_host
+                );
+                return None;
+            }
+        }
+
         Some((route, params))
     }
 
@@ -143,4 +169,17 @@ fn format_matchit_path(pattern: &str) -> String {
         p.push_str("*path");
     }
     p
+}
+
+/// 匹配域名，支持精确匹配与 *.example.com 通配符匹配
+fn match_host(pattern: &str, host: &str) -> bool {
+    if pattern == host {
+        return true;
+    }
+    if pattern.starts_with("*.") {
+        if let Some(suffix) = pattern.strip_prefix("*.") {
+            return host.ends_with(suffix) && host.len() > suffix.len();
+        }
+    }
+    false
 }

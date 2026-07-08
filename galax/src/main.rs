@@ -50,10 +50,17 @@ fn main() -> Result<()> {
     //    空窗口期内请求 404(无路由匹配,不碰 lb),链路成立。
     //    全局连接超时来自静态配置 timeout.idle,不支持热更新(路由级 timeout 可覆盖)。
     let global_timeout = config.timeout.idle.map(std::time::Duration::from_secs);
+    let default_cert_paths = if config.tls.enabled {
+        Some((config.tls.cert.clone(), config.tls.key.clone()))
+    } else {
+        None
+    };
+
     let gateway = Arc::new(Gateway::new(
         lb_registry.clone(),
         DynamicConfig::default(),
         global_timeout,
+        default_cert_paths,
     )?);
 
     // 4. 实例化并启动 Pingora 服务器,透传 pingora 段配置
@@ -62,7 +69,7 @@ fn main() -> Result<()> {
     server.bootstrap();
 
     // 构建 Pingora 的 HttpProxyService 并挂载网关引擎。
-    // 这里 clone 的是 `Gateway`(不是 Arc<Gateway>),满足 Pingora 内部对值类型的要求。
+    // 这里 clone 的上 `Gateway`(不是 Arc<Gateway>),满足 Pingora 内部对值类型的要求。
     // 浅克隆语义详见 engine.rs 的 `impl Clone for Gateway`:
     // 所有 ArcSwap 容器共享,因此 Pingora 内的副本能即时看到后台服务对 state 的更新。
     let mut gateway_service = http_proxy_service_with_name(
@@ -74,8 +81,6 @@ fn main() -> Result<()> {
     // 业务监听端口:明文 HTTP 与下游 TLS 终止(HTTPS)相互独立,至少启用其一(已由
     // validate 校验)。二者挂载到同一个 HttpProxyService 上,共享路由树与插件链——
     // 这是 Pingora Listeners 原生支持的多端点能力,无需额外接线。
-    // 证书/私钥在启动期一次性加载,变更需重启;路由级上游协议(lb:// vs lbs://)
-    // 与此处下游监听相互独立。
     if config.http.enabled {
         let http_addr = format!("0.0.0.0:{}", config.http.port);
         gateway_service.add_tcp(&http_addr);
@@ -83,11 +88,19 @@ fn main() -> Result<()> {
     }
     if config.tls.enabled {
         let tls_addr = format!("0.0.0.0:{}", config.tls.port);
-        // add_tls 采用 Mozilla Intermediate TLS 设置(TLS 1.2 + 1.3),证书/私钥路径
-        // 已在 validate 阶段检查存在性;此处加载失败会直接返回启动错误。
-        gateway_service.add_tls(&tls_addr, &config.tls.cert, &config.tls.key)?;
+
+        // 动态匹配 SNI 的握手回调
+        let tls_acceptor = galax_core::GatewayTlsAcceptor {
+            state: gateway.state.clone(),
+        };
+        let my_callbacks: pingora::listeners::TlsAcceptCallbacks = Box::new(tls_acceptor);
+        let mut tls_settings = pingora::listeners::tls::TlsSettings::with_callbacks(my_callbacks)?;
+        tls_settings.enable_h2();
+
+        // 注册到网关 TLS 端口监听中，以提供多证书动态 SNI 握手支持
+        gateway_service.add_tls_with_settings(&tls_addr, None, tls_settings);
         info!(
-            "已启用 HTTPS 监听: {} (cert: {})",
+            "已启用 HTTPS 监听: {} (以 {} 作为默认 fallback 证书)",
             tls_addr, config.tls.cert
         );
     }

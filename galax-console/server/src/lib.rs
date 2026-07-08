@@ -263,6 +263,7 @@ fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, String> {
             path,
             method,
             header,
+            ..Default::default()
         },
         plugins: Vec::new(),
         strip_prefix: r.strip_prefix,
@@ -1237,12 +1238,12 @@ async fn update_wasm_plugin(
 }
 
 async fn get_domains() -> impl IntoResponse {
-    let domains = serde_json::json!([""]);
+    let domains = serde_json::json!([]);
     Json(ApiResponse::success(domains))
 }
 
 async fn get_tls_certificates() -> impl IntoResponse {
-    let certs = serde_json::json!([""]);
+    let certs = serde_json::json!([]);
     Json(ApiResponse::success(certs))
 }
 

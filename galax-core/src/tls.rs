@@ -1,0 +1,154 @@
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
+use log::{debug, error, info};
+use openssl::ssl::{NameType, SslAcceptor, SslContext, SslMethod};
+use pingora::listeners::TlsAccept;
+use pingora::protocols::tls::TlsRef;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::engine::GatewayState;
+use galax_config::{CertificateConfig, DomainConfig};
+
+/// 证书上下文管理器，负责域名与 SSL 证书上下文的映射管理。
+pub struct TlsCertificateManager {
+    // 域名与证书 ID 映射关系，例如 "api.example.com" -> "example-com-cert"
+    domain_to_cert: HashMap<String, String>,
+    // 证书 ID 与底层已预构建的 SslContext 的映射关系，避免每次握手都重新加载证书文件
+    cert_contexts: HashMap<String, SslContext>,
+    // 默认证书的 SslContext，作为客户端未提供 SNI 或 SNI 匹配失败时的兜底证书
+    pub default_context: Option<SslContext>,
+}
+
+impl TlsCertificateManager {
+    /// 从证书与域名配置构建证书管理器，在这个阶段进行证书文件的解析与加载。
+    /// 任何证书加载错误均在此暴露，避免在运行时握手期间报错。
+    pub fn new(
+        certificates: &[CertificateConfig],
+        domains: &[DomainConfig],
+        default_cert_paths: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        let mut domain_to_cert = HashMap::new();
+        for d in domains {
+            if let Some(cert_id) = &d.certificate_id {
+                domain_to_cert.insert(d.host.clone(), cert_id.clone());
+            }
+        }
+
+        let mut cert_contexts = HashMap::new();
+        for c in certificates {
+            // 采用与 Pingora 内部对齐的 Mozilla Intermediate 安全基线标准配置 SSL 选项
+            let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
+                .context("构建 SslAcceptor 失败")?;
+
+            acceptor
+                .set_certificate_chain_file(&c.cert)
+                .with_context(|| format!("加载证书链文件 [{}] 失败", c.cert))?;
+
+            acceptor
+                .set_private_key_file(&c.key, openssl::ssl::SslFiletype::PEM)
+                .with_context(|| format!("加载私钥文件 [{}] 失败", c.key))?;
+
+            acceptor
+                .check_private_key()
+                .with_context(|| format!("证书 [{}] 的私钥与证书链不匹配", c.id))?;
+
+            cert_contexts.insert(c.id.clone(), acceptor.build().into_context());
+            info!("已成功加载并缓存证书: {}", c.id);
+        }
+
+        let mut default_context = None;
+        if let Some((cert_path, key_path)) = default_cert_paths {
+            if !cert_path.is_empty() && !key_path.is_empty() {
+                let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
+                    .context("构建默认 SslAcceptor 失败")?;
+
+                acceptor
+                    .set_certificate_chain_file(cert_path)
+                    .with_context(|| format!("加载默认证书链文件 [{}] 失败", cert_path))?;
+
+                acceptor
+                    .set_private_key_file(key_path, openssl::ssl::SslFiletype::PEM)
+                    .with_context(|| format!("加载默认私钥文件 [{}] 失败", key_path))?;
+
+                acceptor
+                    .check_private_key()
+                    .context("默认证书与私钥不匹配")?;
+
+                default_context = Some(acceptor.build().into_context());
+                info!("已成功加载并缓存默认证书");
+            }
+        }
+
+        Ok(Self {
+            domain_to_cert,
+            cert_contexts,
+            default_context,
+        })
+    }
+
+    /// 根据请求的 SNI 域名动态查找匹配的 SslContext，支持精确域名与通配符域名匹配。
+    pub fn find_context(&self, servername: &str) -> Option<&SslContext> {
+        // 1. 精确匹配
+        if let Some(cert_id) = self.domain_to_cert.get(servername) {
+            if let Some(ctx) = self.cert_contexts.get(cert_id) {
+                return Some(ctx);
+            }
+        }
+
+        // 2. 通配符域名匹配 (例如 `*.example.com` 匹配 `api.example.com`)
+        for (pattern, cert_id) in &self.domain_to_cert {
+            if pattern.starts_with("*.") {
+                if let Some(suffix) = pattern.strip_prefix("*.") {
+                    if servername.ends_with(suffix) && servername.len() > suffix.len() {
+                        if let Some(ctx) = self.cert_contexts.get(cert_id) {
+                            return Some(ctx);
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
+}
+
+/// 实现 Pingora 的 TLS 握手回调，动态为匹配到 SNI 域名的连接切换证书上下文。
+pub struct GatewayTlsAcceptor {
+    // 共享网关核心状态引用，以便每次握手时都能检索最新原子替换的证书缓存
+    pub state: Arc<ArcSwap<GatewayState>>,
+}
+
+#[async_trait]
+impl TlsAccept for GatewayTlsAcceptor {
+    async fn certificate_callback(&self, ssl: &mut TlsRef) {
+        // 1. 提取 ClientHello SNI，并转换为 owned 字符串以避免 ssl 的生命周期借用冲突
+        let servername = ssl.servername(NameType::HOST_NAME).map(|s| s.to_string());
+        debug!("TLS 握手 SNI 域名为: {:?}", servername);
+
+        let current_state = self.state.load();
+
+        let mut matched = false;
+        if let Some(name) = &servername {
+            if let Some(ctx) = current_state.tls_cert_manager.find_context(name) {
+                debug!("成功匹配域名 [{}] 并切换 TLS 证书上下文", name);
+                if let Err(e) = ssl.set_ssl_context(ctx) {
+                    error!("动态切换 TLS 证书上下文失败 [{}]: {:?}", name, e);
+                } else {
+                    matched = true;
+                }
+            }
+        }
+
+        // 2. 如果 SNI 匹配失败或者无 SNI，回落到默认的 fallback 证书
+        if !matched {
+            if let Some(default_ctx) = &current_state.tls_cert_manager.default_context {
+                debug!("使用默认证书上下文进行 TLS 握手兜底");
+                if let Err(e) = ssl.set_ssl_context(default_ctx) {
+                    error!("动态切换默认证书上下文失败: {:?}", e);
+                }
+            }
+        }
+    }
+}

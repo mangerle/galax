@@ -27,6 +27,9 @@ pub struct Predicates {
     /// 请求头匹配映射,键为请求头名,值为匹配规则;多个键值对 AND。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<HashMap<String, HeaderMatch>>,
+    /// 域名匹配列表，例如 `["api.example.com", "*.example.com"]`，多条 OR。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Vec<String>>,
 }
 
 /// 预编译的正则表达式。

@@ -61,6 +61,27 @@ fn default_lb_policy() -> String {
     "round_robin".to_string()
 }
 
+/// 动态证书配置模型。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CertificateConfig {
+    /// 证书唯一标识
+    pub id: String,
+    /// 证书 PEM 文件路径或内容
+    pub cert: String,
+    /// 私钥 PEM 文件路径或内容
+    pub key: String,
+}
+
+/// 动态域名配置模型。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DomainConfig {
+    /// 域名，例如 "api.example.com" 或 "*.example.com"
+    pub host: String,
+    /// 绑定的证书唯一标识，为空表示不绑定证书（仅明文 HTTP）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate_id: Option<String>,
+}
+
 /// 动态配置内容。
 ///
 /// 聚合所有可热更新的资源,作为网关运行期动态配置的「一份完整视图」。
@@ -84,6 +105,14 @@ pub struct DynamicConfig {
     /// 而 `BTreeMap` 提供确定的键序,便于测试断言与未来可能的配置回写。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, ServiceConfig>,
+
+    /// 证书列表，来源于 YAML 的 `certificates` 字段
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certificates: Vec<CertificateConfig>,
+
+    /// 域名列表，来源于 YAML 的 `domains` 字段
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<DomainConfig>,
 }
 
 impl DynamicConfig {
@@ -102,15 +131,18 @@ impl DynamicConfig {
     /// 校验配置语义,在反序列化后调用,实现"启动即暴露问题"。
     ///
     /// 当前校验项:
-    /// - 路由 id 非空且唯一(运行时 `RouteRegistry::new` 也会校验,
-    ///   但在加载阶段提前校验能避免热重载时静默 rebuild 失败);
-    /// - 路由 uri 非空。
+    /// - 路由 id 非空且唯一;
+    /// - 路由 uri 非空;
+    /// - 证书 id 非空且唯一;
+    /// - 证书的 cert/key 字段非空;
+    /// - 域名 host 非空且唯一;
+    /// - 域名关联的 certificate_id 必须真实存在于证书列表中。
     ///
     /// 注:`lb_policy` 的合法性校验由 galax-lb 侧负责(合法值是其领域知识),
     /// 此处不做,避免跨 crate 硬编码漂移。未知值会在懒加载时告警回落,
     /// 而非静默生效。
     pub fn validate(&self) -> Result<()> {
-        let mut seen = HashSet::with_capacity(self.routes.len());
+        let mut seen_routes = HashSet::with_capacity(self.routes.len());
         for r in &self.routes {
             if r.id.is_empty() {
                 bail!("存在空路由 id,路由 id 必须非空");
@@ -118,10 +150,42 @@ impl DynamicConfig {
             if r.uri.is_empty() {
                 bail!("路由 [{}] 的 uri 为空", r.id);
             }
-            if !seen.insert(&r.id) {
+            if !seen_routes.insert(&r.id) {
                 bail!("路由 id 重复: {}", r.id);
             }
         }
+
+        let mut seen_certs = HashSet::with_capacity(self.certificates.len());
+        for c in &self.certificates {
+            if c.id.is_empty() {
+                bail!("证书 id 不能为空");
+            }
+            if c.cert.is_empty() {
+                bail!("证书 [{}] 的 cert 路径不能为空", c.id);
+            }
+            if c.key.is_empty() {
+                bail!("证书 [{}] 的 key 路径不能为空", c.id);
+            }
+            if !seen_certs.insert(&c.id) {
+                bail!("证书 id 重复: {}", c.id);
+            }
+        }
+
+        let mut seen_domains = HashSet::with_capacity(self.domains.len());
+        for d in &self.domains {
+            if d.host.is_empty() {
+                bail!("域名 host 不能为空");
+            }
+            if !seen_domains.insert(&d.host) {
+                bail!("域名 host 重复: {}", d.host);
+            }
+            if let Some(cert_id) = &d.certificate_id {
+                if !seen_certs.contains(cert_id) {
+                    bail!("域名 [{}] 绑定的证书 id [{}] 不存在", d.host, cert_id);
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -148,6 +212,15 @@ mod tests {
             routes: vec![route("a", "lb://svc-a"), route("b", "http://x")],
             global_plugins: vec![],
             services: BTreeMap::new(),
+            certificates: vec![CertificateConfig {
+                id: "c1".to_string(),
+                cert: "cert-path".to_string(),
+                key: "key-path".to_string(),
+            }],
+            domains: vec![DomainConfig {
+                host: "api.example.com".to_string(),
+                certificate_id: Some("c1".to_string()),
+            }],
         };
         assert!(cfg.validate().is_ok(), "合法配置应通过校验");
     }
@@ -158,6 +231,8 @@ mod tests {
             routes: vec![route("dup", "lb://a"), route("dup", "lb://b")],
             global_plugins: vec![],
             services: BTreeMap::new(),
+            certificates: vec![],
+            domains: vec![],
         };
         let err = cfg.validate().expect_err("重复 id 应校验失败");
         assert!(
@@ -173,6 +248,8 @@ mod tests {
             routes: vec![route("", "lb://a")],
             global_plugins: vec![],
             services: BTreeMap::new(),
+            certificates: vec![],
+            domains: vec![],
         };
         let err = cfg.validate().expect_err("空 id 应校验失败");
         assert!(
@@ -188,11 +265,33 @@ mod tests {
             routes: vec![route("ok-id", "")],
             global_plugins: vec![],
             services: BTreeMap::new(),
+            certificates: vec![],
+            domains: vec![],
         };
         let err = cfg.validate().expect_err("空 uri 应校验失败");
         assert!(
             format!("{:?}", err).contains("uri 为空"),
             "错误信息应提示空 uri,实际:{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_certificate_binding() {
+        let cfg = DynamicConfig {
+            routes: vec![],
+            global_plugins: vec![],
+            services: BTreeMap::new(),
+            certificates: vec![],
+            domains: vec![DomainConfig {
+                host: "api.example.com".to_string(),
+                certificate_id: Some("non-existent".to_string()),
+            }],
+        };
+        let err = cfg.validate().expect_err("不存在的证书绑定应失败");
+        assert!(
+            format!("{:?}", err).contains("不存在"),
+            "错误信息应提示证书不存在,实际:{}",
             err
         );
     }

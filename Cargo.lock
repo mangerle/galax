@@ -1004,6 +1004,7 @@ dependencies = [
  "itoa",
  "lazy_static",
  "log",
+ "openssl",
  "pingora",
  "prometheus",
  "serde",
