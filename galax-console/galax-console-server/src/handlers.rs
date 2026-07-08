@@ -818,7 +818,7 @@ pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl Into
             .unwrap_or_default()
             .to_string();
         let mut enabled = false;
-        let mut priority = 100;
+        let mut priority = -100;
         let mut config_yaml = "".to_string();
 
         if let Some(ref config) = dynamic_config {

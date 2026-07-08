@@ -417,7 +417,7 @@ const configDrawerState = ref<{ visible: boolean; plugin: any | null }>({
 const configFormState = ref({
   enabled: false,
   configYaml: '',
-  priority: 100
+  priority: -100
 });
 
 const activeTabKey = ref('form');
@@ -522,7 +522,7 @@ const showConfigureDrawer = (plugin: any) => {
   configDrawerState.value.visible = true;
   configDrawerState.value.plugin = plugin;
   configFormState.value.enabled = plugin.enabled;
-  configFormState.value.priority = plugin.priority !== undefined ? plugin.priority : 100;
+  configFormState.value.priority = plugin.priority !== undefined ? plugin.priority : -100;
   
   // 载入默认配置
   let defaultYaml = '';
