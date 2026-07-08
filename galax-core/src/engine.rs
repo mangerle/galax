@@ -244,10 +244,11 @@ impl Gateway {
         // 同步当前生效路由总数到指标
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
         log::info!(
-            "网关状态热更新:路由总数 {} (配置文件 {} 条,discovered 服务 {} 个)",
+            "网关状态热更新:路由总数 {} (配置文件 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条)",
             merged_count,
             base_routes_count,
-            discovered.len()
+            discovered.len(),
+            merged_count.saturating_sub(base_routes_count)
         );
 
         // 3. LB 策略热切换(独立维度,在路由已生效后)
@@ -299,10 +300,11 @@ impl Gateway {
         // 同步当前生效路由总数到指标
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
         log::info!(
-            "网关状态已原子热更新(服务发现驱动):合并后路由总数 {} (base 显式 {} 条,discovered 服务 {} 个)",
+            "网关状态已原子热更新(服务发现驱动):合并后路由总数 {} (base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条)",
             merged_count,
             base_routes_count,
-            discovered_count
+            discovered_count,
+            merged_count.saturating_sub(base_routes_count)
         );
     }
 
