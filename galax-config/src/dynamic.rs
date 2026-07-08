@@ -184,7 +184,11 @@ impl DynamicConfig {
                 bail!("域名 host 不能为空");
             }
             if d.enable_https != "off" && d.enable_https != "on" && d.enable_https != "force" {
-                bail!("域名 [{}] 的 enable_https 值 [{}] 不合法，必须为 off、on 或 force 之一", d.host, d.enable_https);
+                bail!(
+                    "域名 [{}] 的 enable_https 值 [{}] 不合法，必须为 off、on 或 force 之一",
+                    d.host,
+                    d.enable_https
+                );
             }
             if !seen_domains.insert(&d.host) {
                 bail!("域名 host 重复: {}", d.host);

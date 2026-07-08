@@ -145,7 +145,7 @@ fn main() -> Result<()> {
     // 8. 嵌入式控制台管理服务(可视化页面与 API 服务)。
     //    在 `console.enabled` 时拉起；由 `galax-console` 内部高内聚处理服务拉起与等待逻辑。
     if config.console.enabled {
-        let console_service = galax_console::ConsoleService::new(
+        let console_service = galax_console_server::ConsoleService::new(
             gateway.clone(),
             std::path::PathBuf::from(config_path),
             config.console.port,

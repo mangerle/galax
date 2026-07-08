@@ -1,0 +1,270 @@
+use galax_router::{
+    Predicates, RouteDefinition, UpstreamTarget,
+    predicates::{HeaderMatch, RegexSpec},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+// ==================== 1. 定义与前端匹配的路由数据结构 ====================
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendHeader {
+    pub key: String,
+    pub match_type: String, // EQUAL, PRE, REGULAR
+    pub match_value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendRoute {
+    pub name: String,                 // 对应 RouteDefinition.id
+    pub domains: Vec<String>,         // 对应 predicates.header["Host"]
+    pub paths: Vec<String>,           // 对应 predicates.path
+    pub status: String,               // 固定 "已生效"
+    pub methods: Vec<String>,         // 对应 predicates.method
+    pub headers: Vec<FrontendHeader>, // 对应 predicates.header (排除 Host)
+    pub strip_prefix: Option<usize>,  // 对应 strip_prefix
+    pub strip_index: Option<usize>,   // 对应 strip_index
+    pub timeout: Option<u64>,         // 对应 timeout
+    pub upstream_type: String,        // "lb" 或 "direct"
+    pub service_name: Option<String>, // lb 模式下的服务名
+    pub direct_host: Option<String>,  // direct 模式下的直连主机地址
+    pub is_websocket: bool,           // 是否升级 WebSocket
+}
+
+// ==================== 2. 核心转换函数 ====================
+
+// 将网关路由定义转换为前端路由
+pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
+    let mut domains = Vec::new();
+    let mut headers = Vec::new();
+    let mut methods = Vec::new();
+    let mut paths = Vec::new();
+
+    let pred = &def.predicates;
+
+    // Path
+    if let Some(ref p_list) = pred.path {
+        paths = p_list.clone();
+    }
+
+    // Method
+    if let Some(ref m_list) = pred.method {
+        methods = m_list.clone();
+    }
+
+    // Header & Host
+    if let Some(ref h_map) = pred.header {
+        for (k, matcher) in h_map {
+            if k.eq_ignore_ascii_case("Host") {
+                match matcher {
+                    HeaderMatch::Exact(v) => {
+                        domains.push(v.clone());
+                    }
+                    HeaderMatch::Prefix(v) => {
+                        domains.push(v.clone());
+                    }
+                    HeaderMatch::Regex(re) => {
+                        let pattern_str = serde_json::to_string(re).unwrap_or_default();
+                        let clean_pattern = pattern_str.trim_matches('"');
+                        let inner = clean_pattern
+                            .strip_prefix('^')
+                            .unwrap_or(clean_pattern)
+                            .strip_suffix('$')
+                            .unwrap_or(clean_pattern);
+                        for d in inner.split('|') {
+                            domains.push(d.to_string());
+                        }
+                    }
+                }
+            } else {
+                let (match_type, match_value) = match matcher {
+                    HeaderMatch::Exact(v) => ("EQUAL".to_string(), v.clone()),
+                    HeaderMatch::Prefix(v) => ("PRE".to_string(), v.clone()),
+                    HeaderMatch::Regex(re) => {
+                        let pattern_str = serde_json::to_string(re).unwrap_or_default();
+                        let clean_pattern = pattern_str.trim_matches('"').to_string();
+                        ("REGULAR".to_string(), clean_pattern)
+                    }
+                };
+                headers.push(FrontendHeader {
+                    key: k.clone(),
+                    match_type,
+                    match_value,
+                });
+            }
+        }
+    }
+
+    // 处理 Upstream target 并转换类型
+    let target = UpstreamTarget::parse(&def.uri);
+    let (upstream_type, service_name, direct_host, is_websocket) = match target {
+        UpstreamTarget::LoadBalance { service_name, .. } => {
+            ("lb".to_string(), Some(service_name), None, false)
+        }
+        UpstreamTarget::LoadBalanceWs { service_name, .. } => {
+            ("lb".to_string(), Some(service_name), None, true)
+        }
+        UpstreamTarget::Direct { host, .. } => ("direct".to_string(), None, Some(host), false),
+        UpstreamTarget::DirectWs { host, .. } => ("direct".to_string(), None, Some(host), true),
+    };
+
+    FrontendRoute {
+        name: def.id.clone(),
+        domains,
+        paths,
+        status: "已生效".to_string(),
+        methods,
+        headers,
+        strip_prefix: def.strip_prefix,
+        strip_index: def.strip_index,
+        timeout: def.timeout,
+        upstream_type,
+        service_name,
+        direct_host,
+        is_websocket,
+    }
+}
+
+// 将前端提交的数据转换为网关的路由定义
+pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, String> {
+    if r.name.is_empty() {
+        return Err("路由名称不能为空".to_string());
+    }
+
+    let uri = match r.upstream_type.as_str() {
+        "lb" => {
+            let svc_name = r.service_name.as_deref().unwrap_or("");
+            if svc_name.is_empty() {
+                return Err("负载均衡模式下，目标微服务名称不能为空".to_string());
+            }
+            if r.is_websocket {
+                format!("lb:ws://{}", svc_name)
+            } else {
+                format!("lb://{}", svc_name)
+            }
+        }
+        "direct" => {
+            let host = r.direct_host.as_deref().unwrap_or("");
+            if host.is_empty() {
+                return Err("静态直连模式下，目标直连地址不能为空".to_string());
+            }
+            if r.is_websocket {
+                if host.starts_with("ws://") || host.starts_with("wss://") {
+                    host.to_string()
+                } else {
+                    format!("ws://{}", host)
+                }
+            } else {
+                if host.starts_with("http://") || host.starts_with("https://") {
+                    host.to_string()
+                } else {
+                    format!("http://{}", host)
+                }
+            }
+        }
+        _ => {
+            return Err(format!("不支持的目标服务类型: {}", r.upstream_type));
+        }
+    };
+
+    let path = if r.paths.is_empty() {
+        None
+    } else {
+        Some(r.paths.clone())
+    };
+
+    let method = if r.methods.is_empty() {
+        None
+    } else {
+        Some(r.methods.clone())
+    };
+
+    let mut header_map = HashMap::new();
+
+    for h in &r.headers {
+        let matcher = match h.match_type.as_str() {
+            "EQUAL" => HeaderMatch::Exact(h.match_value.clone()),
+            "PRE" => HeaderMatch::Prefix(h.match_value.clone()),
+            "REGULAR" => {
+                let spec = RegexSpec::new(&h.match_value)
+                    .map_err(|e| format!("请求头正则编译失败: {}", e))?;
+                HeaderMatch::Regex(spec)
+            }
+            _ => HeaderMatch::Exact(h.match_value.clone()),
+        };
+        header_map.insert(h.key.clone(), matcher);
+    }
+
+    if !r.domains.is_empty() {
+        let host_matcher = if r.domains.len() == 1 {
+            HeaderMatch::Exact(r.domains[0].clone())
+        } else {
+            let re_str = format!("^({})$", r.domains.join("|"));
+            let spec = RegexSpec::new(&re_str).map_err(|e| format!("域名正则编译失败: {}", e))?;
+            HeaderMatch::Regex(spec)
+        };
+        header_map.insert("Host".to_string(), host_matcher);
+    }
+
+    let header = if header_map.is_empty() {
+        None
+    } else {
+        Some(header_map)
+    };
+
+    Ok(RouteDefinition {
+        id: r.name.clone(),
+        uri,
+        predicates: Predicates {
+            path,
+            method,
+            header,
+            ..Default::default()
+        },
+        plugins: Vec::new(),
+        strip_prefix: r.strip_prefix,
+        strip_index: r.strip_index,
+        timeout: r.timeout,
+    })
+}
+
+/// 路由级插件更新请求体
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutePluginPayload {
+    pub enabled: bool,
+    pub config_yaml: String,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceConfigPayload {
+    pub lb_policy: String,
+    pub scheme: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginConfigPayload {
+    pub enabled: bool,
+    pub config_yaml: String,
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[allow(non_snake_case)]
+pub struct DomainPayload {
+    pub name: String,
+    pub protocol: String, // http 或 https
+    pub certIdentifier: Option<String>,
+    pub mustHttps: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CertificatePayload {
+    pub name: String,
+    pub cert: String,
+    pub key: String,
+}

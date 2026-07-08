@@ -1,280 +1,20 @@
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path as AxumPath, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{delete, get, put},
 };
-use galax_config::ConfigSource;
-use galax_core::Gateway;
-use galax_router::predicates::{HeaderMatch, RegexSpec};
-use galax_router::{Predicates, RouteDefinition, UpstreamTarget};
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
 
-#[cfg(not(feature = "embed"))]
-use tower_http::services::{ServeDir, ServeFile};
+use crate::models::{
+    CertificatePayload, DomainPayload, FrontendRoute, PluginConfigPayload, RoutePluginPayload,
+    ServiceConfigPayload, frontend_to_route_def, route_def_to_frontend,
+};
+use crate::service::{ApiResponse, AppState};
 
-// 如果启用了编译期嵌入特性，声明嵌入前端资源的结构体
-#[cfg(feature = "embed")]
-#[derive(rust_embed::RustEmbed)]
-#[folder = "../frontend/dist"]
-struct FrontendAssets;
+// ==================== API 路由处理器 ====================
 
-// 系统共享状态，保护配置读写并指向统一的配置源
-struct AppState {
-    config_source: Arc<dyn ConfigSource>,
-    static_config_path: PathBuf,
-}
-
-// 统一 API 响应包装
-#[derive(Serialize)]
-struct ApiResponse<T> {
-    code: u16,
-    data: T,
-    message: String,
-}
-
-impl<T> ApiResponse<T> {
-    fn success(data: T) -> Self {
-        Self {
-            code: 200,
-            data,
-            message: "success".to_string(),
-        }
-    }
-}
-
-// ==================== 1. 定义与前端匹配的路由数据结构 ====================
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FrontendHeader {
-    key: String,
-    match_type: String, // EQUAL, PRE, REGULAR
-    match_value: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FrontendRoute {
-    name: String,                 // 对应 RouteDefinition.id
-    domains: Vec<String>,         // 对应 predicates.header["Host"]
-    paths: Vec<String>,           // 对应 predicates.path
-    status: String,               // 固定 "已生效"
-    methods: Vec<String>,         // 对应 predicates.method
-    headers: Vec<FrontendHeader>, // 对应 predicates.header (排除 Host)
-    strip_prefix: Option<usize>,  // 对应 strip_prefix
-    strip_index: Option<usize>,   // 对应 strip_index
-    timeout: Option<u64>,         // 对应 timeout
-    upstream_type: String,        // "lb" 或 "direct"
-    service_name: Option<String>, // lb 模式下的服务名
-    direct_host: Option<String>,  // direct 模式下的直连主机地址
-    is_websocket: bool,           // 是否升级 WebSocket
-}
-
-// ==================== 2. 核心转换函数 ====================
-
-// 将网关路由定义转换为前端路由
-fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
-    let mut domains = Vec::new();
-    let mut headers = Vec::new();
-    let mut methods = Vec::new();
-    let mut paths = Vec::new();
-
-    let pred = &def.predicates;
-
-    // Path
-    if let Some(ref p_list) = pred.path {
-        paths = p_list.clone();
-    }
-
-    // Method
-    if let Some(ref m_list) = pred.method {
-        methods = m_list.clone();
-    }
-
-    // Header & Host
-    if let Some(ref h_map) = pred.header {
-        for (k, matcher) in h_map {
-            if k.eq_ignore_ascii_case("Host") {
-                match matcher {
-                    HeaderMatch::Exact(v) => {
-                        domains.push(v.clone());
-                    }
-                    HeaderMatch::Prefix(v) => {
-                        domains.push(v.clone());
-                    }
-                    HeaderMatch::Regex(re) => {
-                        let pattern_str = serde_json::to_string(re).unwrap_or_default();
-                        let clean_pattern = pattern_str.trim_matches('"');
-                        let inner = clean_pattern
-                            .strip_prefix('^')
-                            .unwrap_or(clean_pattern)
-                            .strip_suffix('$')
-                            .unwrap_or(clean_pattern);
-                        for d in inner.split('|') {
-                            domains.push(d.to_string());
-                        }
-                    }
-                }
-            } else {
-                let (match_type, match_value) = match matcher {
-                    HeaderMatch::Exact(v) => ("EQUAL".to_string(), v.clone()),
-                    HeaderMatch::Prefix(v) => ("PRE".to_string(), v.clone()),
-                    HeaderMatch::Regex(re) => {
-                        let pattern_str = serde_json::to_string(re).unwrap_or_default();
-                        let clean_pattern = pattern_str.trim_matches('"').to_string();
-                        ("REGULAR".to_string(), clean_pattern)
-                    }
-                };
-                headers.push(FrontendHeader {
-                    key: k.clone(),
-                    match_type,
-                    match_value,
-                });
-            }
-        }
-    }
-
-    // 2. 处理 Upstream target 并转换类型
-    let target = UpstreamTarget::parse(&def.uri);
-    let (upstream_type, service_name, direct_host, is_websocket) = match target {
-        UpstreamTarget::LoadBalance { service_name, .. } => {
-            ("lb".to_string(), Some(service_name), None, false)
-        }
-        UpstreamTarget::LoadBalanceWs { service_name, .. } => {
-            ("lb".to_string(), Some(service_name), None, true)
-        }
-        UpstreamTarget::Direct { host, .. } => ("direct".to_string(), None, Some(host), false),
-        UpstreamTarget::DirectWs { host, .. } => ("direct".to_string(), None, Some(host), true),
-    };
-
-    FrontendRoute {
-        name: def.id.clone(),
-        domains,
-        paths,
-        status: "已生效".to_string(),
-        methods,
-        headers,
-        strip_prefix: def.strip_prefix,
-        strip_index: def.strip_index,
-        timeout: def.timeout,
-        upstream_type,
-        service_name,
-        direct_host,
-        is_websocket,
-    }
-}
-
-// 将前端提交的数据转换为网关的路由定义
-fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, String> {
-    if r.name.is_empty() {
-        return Err("路由名称不能为空".to_string());
-    }
-
-    let uri = match r.upstream_type.as_str() {
-        "lb" => {
-            let svc_name = r.service_name.as_deref().unwrap_or("");
-            if svc_name.is_empty() {
-                return Err("负载均衡模式下，目标微服务名称不能为空".to_string());
-            }
-            if r.is_websocket {
-                format!("lb:ws://{}", svc_name)
-            } else {
-                format!("lb://{}", svc_name)
-            }
-        }
-        "direct" => {
-            let host = r.direct_host.as_deref().unwrap_or("");
-            if host.is_empty() {
-                return Err("静态直连模式下，目标直连地址不能为空".to_string());
-            }
-            if r.is_websocket {
-                if host.starts_with("ws://") || host.starts_with("wss://") {
-                    host.to_string()
-                } else {
-                    format!("ws://{}", host)
-                }
-            } else {
-                if host.starts_with("http://") || host.starts_with("https://") {
-                    host.to_string()
-                } else {
-                    format!("http://{}", host)
-                }
-            }
-        }
-        _ => {
-            return Err(format!("不支持的目标服务类型: {}", r.upstream_type));
-        }
-    };
-
-    let path = if r.paths.is_empty() {
-        None
-    } else {
-        Some(r.paths.clone())
-    };
-
-    let method = if r.methods.is_empty() {
-        None
-    } else {
-        Some(r.methods.clone())
-    };
-
-    let mut header_map = HashMap::new();
-
-    for h in &r.headers {
-        let matcher = match h.match_type.as_str() {
-            "EQUAL" => HeaderMatch::Exact(h.match_value.clone()),
-            "PRE" => HeaderMatch::Prefix(h.match_value.clone()),
-            "REGULAR" => {
-                let spec = RegexSpec::new(&h.match_value)
-                    .map_err(|e| format!("请求头正则编译失败: {}", e))?;
-                HeaderMatch::Regex(spec)
-            }
-            _ => HeaderMatch::Exact(h.match_value.clone()),
-        };
-        header_map.insert(h.key.clone(), matcher);
-    }
-
-    if !r.domains.is_empty() {
-        let host_matcher = if r.domains.len() == 1 {
-            HeaderMatch::Exact(r.domains[0].clone())
-        } else {
-            let re_str = format!("^({})$", r.domains.join("|"));
-            let spec = RegexSpec::new(&re_str).map_err(|e| format!("域名正则编译失败: {}", e))?;
-            HeaderMatch::Regex(spec)
-        };
-        header_map.insert("Host".to_string(), host_matcher);
-    }
-
-    let header = if header_map.is_empty() {
-        None
-    } else {
-        Some(header_map)
-    };
-
-    Ok(RouteDefinition {
-        id: r.name.clone(),
-        uri,
-        predicates: Predicates {
-            path,
-            method,
-            header,
-            ..Default::default()
-        },
-        plugins: Vec::new(),
-        strip_prefix: r.strip_prefix,
-        strip_index: r.strip_index,
-        timeout: r.timeout,
-    })
-}
-
-// ==================== 3. API 路由处理器 ====================
-
-async fn login_handler() -> impl IntoResponse {
+pub async fn login_handler() -> impl IntoResponse {
     let user_info = serde_json::json!({
         "username": "admin",
         "displayName": "系统管理员",
@@ -284,7 +24,7 @@ async fn login_handler() -> impl IntoResponse {
     Json(ApiResponse::success(user_info))
 }
 
-async fn user_info_handler() -> impl IntoResponse {
+pub async fn user_info_handler() -> impl IntoResponse {
     let user_info = serde_json::json!({
         "username": "admin",
         "displayName": "系统管理员",
@@ -294,7 +34,7 @@ async fn user_info_handler() -> impl IntoResponse {
     Json(ApiResponse::success(user_info))
 }
 
-async fn system_config_handler() -> impl IntoResponse {
+pub async fn system_config_handler() -> impl IntoResponse {
     let sys_config = serde_json::json!({
         "console.version": "1.0.0-real",
         "login.mock": "false"
@@ -303,7 +43,7 @@ async fn system_config_handler() -> impl IntoResponse {
 }
 
 // 获取路由列表
-async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.config_source.load_config().await {
         Ok(config) => {
             let frontend_routes: Vec<FrontendRoute> =
@@ -326,7 +66,7 @@ async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 // 新建路由
-async fn create_route(
+pub async fn create_route(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<FrontendRoute>,
 ) -> impl IntoResponse {
@@ -395,7 +135,7 @@ async fn create_route(
 }
 
 // 更新路由
-async fn update_route(
+pub async fn update_route(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
     Json(payload): Json<FrontendRoute>,
@@ -475,7 +215,7 @@ async fn update_route(
 }
 
 // 删除路由
-async fn delete_route(
+pub async fn delete_route(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
@@ -530,7 +270,7 @@ async fn delete_route(
 }
 
 /// 获取指定路由的插件列表（返回所有内置可用插件 + 该路由已启用的回显）
-async fn get_route_plugins(
+pub async fn get_route_plugins(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
@@ -676,17 +416,8 @@ async fn get_route_plugins(
     (StatusCode::OK, Json(ApiResponse::success(response_plugins))).into_response()
 }
 
-/// 路由级插件更新请求体
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RoutePluginPayload {
-    enabled: bool,
-    config_yaml: String,
-    priority: i32,
-}
-
 /// 更新指定路由的某个插件配置（启用/禁用 + 参数落盘）
-async fn update_route_plugin(
+pub async fn update_route_plugin(
     State(state): State<Arc<AppState>>,
     AxumPath((route_id, plugin_name)): AxumPath<(String, String)>,
     Json(payload): Json<RoutePluginPayload>,
@@ -764,7 +495,7 @@ async fn update_route_plugin(
 }
 
 // 获取服务列表
-async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut services_response = Vec::new();
     let dynamic_config = state.config_source.load_config().await.ok();
 
@@ -909,14 +640,7 @@ async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(ApiResponse::success(services_response))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ServiceConfigPayload {
-    lb_policy: String,
-    scheme: Option<String>,
-}
-
-async fn update_service_config(
+pub async fn update_service_config(
     State(state): State<Arc<AppState>>,
     AxumPath(service_name): AxumPath<String>,
     Json(payload): Json<ServiceConfigPayload>,
@@ -972,7 +696,7 @@ async fn update_service_config(
     }
 }
 
-async fn get_wasm_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_wasm_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let dynamic_config = state.config_source.load_config().await.ok();
 
     // 内置的可用插件模板
@@ -1156,15 +880,7 @@ async fn get_wasm_plugins(State(state): State<Arc<AppState>>) -> impl IntoRespon
     Json(ApiResponse::success(response_plugins))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PluginConfigPayload {
-    enabled: bool,
-    config_yaml: String,
-    priority: Option<i32>,
-}
-
-async fn update_wasm_plugin(
+pub async fn update_wasm_plugin(
     State(state): State<Arc<AppState>>,
     AxumPath(plugin_name): AxumPath<String>,
     Json(payload): Json<PluginConfigPayload>,
@@ -1237,23 +953,7 @@ async fn update_wasm_plugin(
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[allow(non_snake_case)]
-pub struct DomainPayload {
-    pub name: String,
-    pub protocol: String, // http 或 https
-    pub certIdentifier: Option<String>,
-    pub mustHttps: bool,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct CertificatePayload {
-    pub name: String,
-    pub cert: String,
-    pub key: String,
-}
-
-async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let config = match state.config_source.load_config().await {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -1285,7 +985,7 @@ async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(ApiResponse::success(list)).into_response()
 }
 
-async fn create_domain(
+pub async fn create_domain(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DomainPayload>,
 ) -> impl IntoResponse {
@@ -1361,7 +1061,7 @@ async fn create_domain(
     }
 }
 
-async fn delete_domain(
+pub async fn delete_domain(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> impl IntoResponse {
@@ -1402,7 +1102,7 @@ async fn delete_domain(
     }
 }
 
-async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let config = match state.config_source.load_config().await {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -1456,7 +1156,7 @@ async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoRe
     Json(ApiResponse::success(list)).into_response()
 }
 
-async fn create_tls_certificate(
+pub async fn create_tls_certificate(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CertificatePayload>,
 ) -> impl IntoResponse {
@@ -1511,7 +1211,7 @@ async fn create_tls_certificate(
     }
 }
 
-async fn delete_tls_certificate(
+pub async fn delete_tls_certificate(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
@@ -1566,172 +1266,5 @@ async fn delete_tls_certificate(
             )
                 .into_response()
         }
-    }
-}
-
-// ==================== 4. 前端网页静态托管设置 (条件编译) ====================
-
-// 编译期嵌入网页的 fallback 处理器
-#[cfg(feature = "embed")]
-async fn fallback_embed_handler(req: axum::http::Request<axum::body::Body>) -> impl IntoResponse {
-    let path = req.uri().path().trim_start_matches('/');
-    let path = if path.is_empty() { "index.html" } else { path };
-
-    match FrontendAssets::get(path) {
-        Some(content) => {
-            let mime = mime_guess::from_path(path).first_or_octet_stream();
-            (
-                [(axum::http::header::CONTENT_TYPE, mime.as_ref())],
-                content.data.into_owned(),
-            )
-                .into_response()
-        }
-        None => match FrontendAssets::get("index.html") {
-            Some(index_content) => (
-                [(axum::http::header::CONTENT_TYPE, "text/html")],
-                index_content.data.into_owned(),
-            )
-                .into_response(),
-            None => (StatusCode::NOT_FOUND, "404 - index.html 丢失").into_response(),
-        },
-    }
-}
-
-// 配置静态托管路由器
-#[cfg(feature = "embed")]
-fn setup_frontend_routing(app: Router) -> Router {
-    log::info!("已启动编译期嵌入（rust-embed）托管前端网页");
-    app.fallback(fallback_embed_handler)
-}
-
-#[cfg(not(feature = "embed"))]
-fn setup_frontend_routing(app: Router) -> Router {
-    let frontend_dist_path = if Path::new("./dist").exists() {
-        PathBuf::from("./dist")
-    } else if Path::new("./galax-console/frontend/dist").exists() {
-        PathBuf::from("./galax-console/frontend/dist")
-    } else {
-        PathBuf::from("../frontend/dist")
-    };
-
-    if frontend_dist_path.exists() {
-        log::info!(
-            "【条件编译特性】已检测到前端 dist 目录，启用运行期磁盘托管: {:?}",
-            frontend_dist_path
-        );
-        let static_service = ServeDir::new(&frontend_dist_path)
-            .fallback(ServeFile::new(frontend_dist_path.join("index.html")));
-        app.fallback_service(static_service)
-    } else {
-        log::warn!("【条件编译特性】未启用嵌入且前端 dist 目录不存在。当前控制台仅以 API 模式运行");
-        app
-    }
-}
-
-// ==================== 5. 内部静态 Axum 启动函数 ====================
-
-async fn start_console_server(
-    config_source: Arc<dyn ConfigSource>,
-    static_config_path: PathBuf,
-    port: u16,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    log::info!("正在初始化控制台后台 API 并读取配置源...");
-
-    let state = Arc::new(AppState {
-        config_source,
-        static_config_path,
-    });
-
-    let api_router = Router::new()
-        .route("/session/login", get(login_handler).post(login_handler))
-        .route("/user/info", get(user_info_handler))
-        .route("/system/config", get(system_config_handler))
-        .route("/routes", get(get_routes).post(create_route))
-        .route("/routes/:id", put(update_route).delete(delete_route))
-        .route("/routes/:id/plugins", get(get_route_plugins))
-        .route("/routes/:id/plugins/:name", put(update_route_plugin))
-        .route("/services", get(get_services))
-        .route("/services/:name", put(update_service_config))
-        .route("/plugins", get(get_wasm_plugins))
-        .route("/plugins/:name", put(update_wasm_plugin))
-        .route("/domains", get(get_domains).post(create_domain))
-        .route("/domains/:name", delete(delete_domain))
-        .route(
-            "/tls-certificates",
-            get(get_tls_certificates).post(create_tls_certificate),
-        )
-        .route("/tls-certificates/:id", delete(delete_tls_certificate))
-        .with_state(state);
-
-    let cors = CorsLayer::permissive();
-    let app = Router::new().nest("/api", api_router).layer(cors);
-
-    let app = setup_frontend_routing(app);
-
-    let addr = format!("0.0.0.0:{}", port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    log::info!("控制台服务已成功启动，正在监听地址: http://{}", addr);
-
-    axum::serve(listener, app).await?;
-    Ok(())
-}
-
-// ==================== 6. 实现 Pingora 的 Service 生命周期接口 ====================
-
-pub struct ConsoleService {
-    gateway: Arc<Gateway>,
-    static_config_path: PathBuf,
-    port: u16,
-}
-
-impl ConsoleService {
-    pub fn new(gateway: Arc<Gateway>, static_config_path: PathBuf, port: u16) -> Self {
-        Self {
-            gateway,
-            static_config_path,
-            port,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl pingora::services::Service for ConsoleService {
-    async fn start_service(
-        &mut self,
-        _fds: Option<pingora::server::ListenFds>,
-        mut shutdown: pingora::server::ShutdownWatch,
-        _listeners_per_fd: usize,
-    ) {
-        log::info!("控制台集成服务已启动，等待网关动态配置源就绪...");
-        let source = loop {
-            if let Some(src) = self.gateway.get_config_source() {
-                break src;
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        };
-
-        log::info!(
-            "网关动态配置源已就绪，正在拉起嵌入式控制台网页与API服务 (端口: {})...",
-            self.port
-        );
-
-        tokio::select! {
-            res = start_console_server(
-                source,
-                self.static_config_path.clone(),
-                self.port,
-            ) => {
-                if let Err(e) = res {
-                    log::error!("控制台后台服务异常退出: {:?}", e);
-                }
-            }
-            _ = shutdown.changed() => {
-                log::info!("控制台服务收到优雅停机信号，正在退出");
-            }
-        }
-    }
-
-    fn name(&self) -> &str {
-        "ConsoleService"
     }
 }
