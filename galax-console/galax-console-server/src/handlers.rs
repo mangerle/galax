@@ -1265,3 +1265,193 @@ pub async fn delete_tls_certificate(
         }
     }
 }
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMetrics {
+    pub active_requests: i64,
+    pub ws_active_connections: i64,
+    pub routes_count: i64,
+    pub config_rebuild_failures: u64,
+    pub route_match_failures: u64,
+    pub requests_total: Vec<RequestMetric>,
+    pub upstream_errors: Vec<UpstreamErrorMetric>,
+    pub plugin_short_circuits: Vec<PluginShortCircuitMetric>,
+    pub request_duration: Vec<RequestDurationMetric>,
+    pub cpu_seconds_total: f64,
+    pub memory_resident_bytes: u64,
+    pub memory_virtual_bytes: u64,
+    pub open_fds: u64,
+    pub max_fds: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestMetric {
+    pub route: String,
+    pub method: String,
+    pub status: String,
+    pub value: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamErrorMetric {
+    pub route: String,
+    pub error_type: String,
+    pub value: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginShortCircuitMetric {
+    pub route: String,
+    pub plugin: String,
+    pub status: String,
+    pub value: u64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestDurationMetric {
+    pub route: String,
+    pub method: String,
+    pub count: u64,
+    pub sum: f64,
+    pub avg_duration_ms: f64,
+}
+
+pub async fn metrics_handler() -> impl IntoResponse {
+    let metric_families = prometheus::gather();
+    
+    let mut active_requests = 0;
+    let mut ws_active_connections = 0;
+    let mut routes_count = 0;
+    let mut config_rebuild_failures = 0;
+    let mut route_match_failures = 0;
+    let mut requests_total = Vec::new();
+    let mut upstream_errors = Vec::new();
+    let mut plugin_short_circuits = Vec::new();
+    let mut request_duration = Vec::new();
+    let mut cpu_seconds_total = 0.0;
+    let mut memory_resident_bytes = 0;
+    let mut memory_virtual_bytes = 0;
+    let mut open_fds = 0;
+    let mut max_fds = 0;
+    
+    for mf in metric_families {
+        let name = mf.get_name();
+        for m in mf.get_metric() {
+            let mut label_map = std::collections::HashMap::new();
+            for lp in m.get_label() {
+                label_map.insert(lp.get_name(), lp.get_value());
+            }
+            
+            match name {
+                "galax_active_requests" => {
+                    active_requests = m.get_gauge().get_value() as i64;
+                }
+                "galax_ws_active_connections" => {
+                    ws_active_connections = m.get_gauge().get_value() as i64;
+                }
+                "galax_routes_count" => {
+                    routes_count = m.get_gauge().get_value() as i64;
+                }
+                "galax_config_rebuild_failures" => {
+                    config_rebuild_failures = m.get_counter().get_value() as u64;
+                }
+                "galax_route_match_failures_total" => {
+                    route_match_failures = m.get_counter().get_value() as u64;
+                }
+                "process_cpu_seconds_total" => {
+                    cpu_seconds_total = m.get_counter().get_value();
+                }
+                "process_resident_memory_bytes" => {
+                    memory_resident_bytes = m.get_gauge().get_value() as u64;
+                }
+                "process_virtual_memory_bytes" => {
+                    memory_virtual_bytes = m.get_gauge().get_value() as u64;
+                }
+                "process_open_fds" => {
+                    open_fds = m.get_gauge().get_value() as u64;
+                }
+                "process_max_fds" => {
+                    max_fds = m.get_gauge().get_value() as u64;
+                }
+                "galax_requests_total" => {
+                    let route = label_map.get("route").cloned().unwrap_or_default().to_string();
+                    let method = label_map.get("method").cloned().unwrap_or_default().to_string();
+                    let status = label_map.get("status").cloned().unwrap_or_default().to_string();
+                    let value = m.get_counter().get_value() as u64;
+                    requests_total.push(RequestMetric {
+                        route,
+                        method,
+                        status,
+                        value,
+                    });
+                }
+                "galax_upstream_errors_total" => {
+                    let route = label_map.get("route").cloned().unwrap_or_default().to_string();
+                    let error_type = label_map.get("error_type").cloned().unwrap_or_default().to_string();
+                    let value = m.get_counter().get_value() as u64;
+                    upstream_errors.push(UpstreamErrorMetric {
+                        route,
+                        error_type,
+                        value,
+                    });
+                }
+                "galax_plugin_short_circuits_total" => {
+                    let route = label_map.get("route").cloned().unwrap_or_default().to_string();
+                    let plugin = label_map.get("plugin").cloned().unwrap_or_default().to_string();
+                    let status = label_map.get("status").cloned().unwrap_or_default().to_string();
+                    let value = m.get_counter().get_value() as u64;
+                    plugin_short_circuits.push(PluginShortCircuitMetric {
+                        route,
+                        plugin,
+                        status,
+                        value,
+                    });
+                }
+                "galax_request_duration_seconds" => {
+                    let route = label_map.get("route").cloned().unwrap_or_default().to_string();
+                    let method = label_map.get("method").cloned().unwrap_or_default().to_string();
+                    let hist = m.get_histogram();
+                    let count = hist.get_sample_count();
+                    let sum = hist.get_sample_sum();
+                    let avg_duration_ms = if count > 0 {
+                        (sum / count as f64) * 1000.0
+                    } else {
+                        0.0
+                    };
+                    request_duration.push(RequestDurationMetric {
+                        route,
+                        method,
+                        count,
+                        sum,
+                        avg_duration_ms,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    
+    let metrics = SystemMetrics {
+        active_requests,
+        ws_active_connections,
+        routes_count,
+        config_rebuild_failures,
+        route_match_failures,
+        requests_total,
+        upstream_errors,
+        plugin_short_circuits,
+        request_duration,
+        cpu_seconds_total,
+        memory_resident_bytes,
+        memory_virtual_bytes,
+        open_fds,
+        max_fds,
+    };
+    
+    Json(ApiResponse::success(metrics))
+}

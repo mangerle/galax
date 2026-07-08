@@ -978,6 +978,7 @@ dependencies = [
  "mime_guess",
  "openssl",
  "pingora",
+ "prometheus",
  "rust-embed",
  "serde",
  "serde_json",

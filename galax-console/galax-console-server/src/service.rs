@@ -169,6 +169,7 @@ async fn start_console_server(
         .route("/session/login", get(login_handler).post(login_handler))
         .route("/user/info", get(user_info_handler))
         .route("/system/info", get(system_info_handler))
+        .route("/system/metrics", get(metrics_handler))
         .route("/routes", get(get_routes).post(create_route))
         .route("/routes/:id", put(update_route).delete(delete_route))
         .route("/routes/:id/plugins", get(get_route_plugins))
