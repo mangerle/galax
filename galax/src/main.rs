@@ -27,6 +27,12 @@ use mimalloc::MiMalloc;
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> Result<()> {
+    // 记录进程启动时间(Unix 毫秒),供控制台系统设置页展示运行时长。
+    let started_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
     // 1. 加载静态启动配置,并据此初始化日志子系统。
     //    日志子系统尚未初始化(其配置正由本步加载),配置加载完成后由下方 info! 补报。
     let opt = Opt::parse_args();
@@ -34,7 +40,7 @@ fn main() -> Result<()> {
         .conf
         .clone()
         .unwrap_or_else(|| "gateway.yaml".to_string());
-    let config = GatewayConfig::load_from_opt(&opt)?;
+    let mut config = GatewayConfig::load_from_opt(&opt)?;
     //    按 config.log 构建 tracing subscriber,经 LogTracer 桥接 `log` facade
     //    (Pingora 与现有代码的 `log::` 宏统一接入,同一套 filter)。全局 subscriber 仅可安装一次。
     logging::init_logger(&config.log)?;
@@ -64,7 +70,10 @@ fn main() -> Result<()> {
     )?);
 
     // 4. 实例化并启动 Pingora 服务器,透传 pingora 段配置
-    let pingora_conf = config.pingora.unwrap_or_default();
+    // 提前记录 Pingora 线程数:下一行 take().unwrap_or_default 会避免转移 config 整体所有权,
+    // 此后可以正常借用 config 供系统信息展示使用。
+    let pingora_threads = config.pingora.as_ref().map(|p| p.threads);
+    let pingora_conf = config.pingora.take().unwrap_or_default();
     let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
     server.bootstrap();
 
@@ -145,10 +154,17 @@ fn main() -> Result<()> {
     // 8. 嵌入式控制台管理服务(可视化页面与 API 服务)。
     //    在 `console.enabled` 时拉起；由 `galax-console` 内部高内聚处理服务拉起与等待逻辑。
     if config.console.enabled {
+        let system_info = galax_console_server::SystemInfo::from_config(
+            &config,
+            started_at_ms,
+            pingora_threads,
+            env!("CARGO_PKG_VERSION").to_string(),
+        );
         let console_service = galax_console_server::ConsoleService::new(
             gateway.clone(),
             std::path::PathBuf::from(config_path),
             config.console.port,
+            system_info,
         );
         server.add_service(console_service);
     }

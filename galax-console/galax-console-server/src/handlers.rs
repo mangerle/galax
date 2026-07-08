@@ -34,12 +34,9 @@ pub async fn user_info_handler() -> impl IntoResponse {
     Json(ApiResponse::success(user_info))
 }
 
-pub async fn system_config_handler() -> impl IntoResponse {
-    let sys_config = serde_json::json!({
-        "console.version": "1.0.0-real",
-        "login.mock": "false"
-    });
-    Json(ApiResponse::success(sys_config))
+// 获取网关运行时系统信息(版本、监听端口、启动时间等只读快照)
+pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(ApiResponse::success((*state.system_info).clone()))
 }
 
 // 获取路由列表

@@ -4,6 +4,7 @@ use axum::{
 };
 use galax_config::ConfigSource;
 use galax_core::Gateway;
+use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
@@ -11,10 +12,123 @@ use tower_http::cors::CorsLayer;
 use crate::handlers::*;
 use crate::static_files::setup_frontend_routing;
 
+/// 单个监听端口的启用状态与端口号,用于系统信息只读展示。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortInfo {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+/// 网关运行时系统信息快照。
+///
+/// 由 `galax` 入口在启动期一次性构造(版本号、启动时间、静态配置关键字段),
+/// 经 [`ConsoleService`] 注入 [`AppState`],供系统设置页面只读展示。
+/// 全部字段均为静态快照,运行期不变;运行时长由前端基于 `started_at_ms` 自行计算刷新。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemInfo {
+    /// 网关版本号,取自 `galax` crate 的 `CARGO_PKG_VERSION`
+    pub version: String,
+    /// 进程启动时间(Unix 毫秒时间戳)
+    pub started_at_ms: i64,
+    /// 明文 HTTP 监听
+    pub http: PortInfo,
+    /// 下游 TLS(HTTPS) 监听
+    pub tls: PortInfo,
+    /// 可观测性管理端口
+    pub observability: PortInfo,
+    /// 控制台监听端口
+    pub console_port: u16,
+    /// Pingora 工作线程数
+    pub pingora_threads: Option<usize>,
+    /// 全局空闲超时(秒)
+    pub idle_timeout_secs: Option<u64>,
+    /// 是否启用服务发现兜底路由自动同步
+    pub dynamic_route: bool,
+    /// 动态配置源类型:"File" 或 "Nacos"
+    pub dynamic_config_type: String,
+    /// 动态配置源详情:File 为文件路径,Nacos 为 server_addr + data_id
+    pub dynamic_config_detail: String,
+    /// 已配置的服务发现源类型列表
+    pub discovery_types: Vec<String>,
+    /// 日志级别过滤器(配置值,未配置时显示默认 info)
+    pub log_level: String,
+    /// 日志输出格式
+    pub log_format: String,
+}
+
+impl SystemInfo {
+    /// 从网关静态配置中提取快照并映射构建为系统信息。
+    pub fn from_config(
+        config: &galax_config::GatewayConfig,
+        started_at_ms: i64,
+        pingora_threads: Option<usize>,
+        version: String,
+    ) -> Self {
+        let (dynamic_config_type, dynamic_config_detail) = match &config.dynamic_config {
+            galax_config::DynamicConfigSpec::File { path } => ("File".to_string(), path.clone()),
+            galax_config::DynamicConfigSpec::Nacos {
+                server_addr,
+                data_id,
+                ..
+            } => (
+                "Nacos".to_string(),
+                format!("{} (data_id={})", server_addr, data_id),
+            ),
+        };
+        let discovery_types = config
+            .discovery
+            .iter()
+            .map(|d| match d {
+                galax_config::DiscoveryConfig::Static { .. } => "Static".to_string(),
+                galax_config::DiscoveryConfig::Nacos { .. } => "Nacos".to_string(),
+            })
+            .collect::<Vec<_>>();
+        let log_format = match config.log.format {
+            galax_config::LogFormat::Full => "full",
+            galax_config::LogFormat::Compact => "compact",
+            galax_config::LogFormat::Pretty => "pretty",
+            galax_config::LogFormat::Json => "json",
+        };
+
+        Self {
+            version,
+            started_at_ms,
+            http: PortInfo {
+                enabled: config.http.enabled,
+                port: config.http.port,
+            },
+            tls: PortInfo {
+                enabled: config.tls.enabled,
+                port: config.tls.port,
+            },
+            observability: PortInfo {
+                enabled: config.observability.enabled,
+                port: config.observability.port,
+            },
+            console_port: config.console.port,
+            pingora_threads,
+            idle_timeout_secs: config.timeout.idle,
+            dynamic_route: config.dynamic_route,
+            dynamic_config_type,
+            dynamic_config_detail,
+            discovery_types,
+            log_level: config
+                .log
+                .level
+                .clone()
+                .unwrap_or_else(|| "info".to_string()),
+            log_format: log_format.to_string(),
+        }
+    }
+}
+
 // 系统共享状态，保护配置读写并指向统一的配置源
 pub struct AppState {
     pub config_source: Arc<dyn ConfigSource>,
     pub static_config_path: PathBuf,
+    pub system_info: Arc<SystemInfo>,
 }
 
 // 统一 API 响应包装
@@ -41,18 +155,20 @@ async fn start_console_server(
     config_source: Arc<dyn ConfigSource>,
     static_config_path: PathBuf,
     port: u16,
+    system_info: SystemInfo,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     log::info!("正在初始化控制台后台 API 并读取配置源...");
 
     let state = Arc::new(AppState {
         config_source,
         static_config_path,
+        system_info: Arc::new(system_info),
     });
 
     let api_router = Router::new()
         .route("/session/login", get(login_handler).post(login_handler))
         .route("/user/info", get(user_info_handler))
-        .route("/system/config", get(system_config_handler))
+        .route("/system/info", get(system_info_handler))
         .route("/routes", get(get_routes).post(create_route))
         .route("/routes/:id", put(update_route).delete(delete_route))
         .route("/routes/:id/plugins", get(get_route_plugins))
@@ -89,14 +205,21 @@ pub struct ConsoleService {
     gateway: Arc<Gateway>,
     static_config_path: PathBuf,
     port: u16,
+    system_info: SystemInfo,
 }
 
 impl ConsoleService {
-    pub fn new(gateway: Arc<Gateway>, static_config_path: PathBuf, port: u16) -> Self {
+    pub fn new(
+        gateway: Arc<Gateway>,
+        static_config_path: PathBuf,
+        port: u16,
+        system_info: SystemInfo,
+    ) -> Self {
         Self {
             gateway,
             static_config_path,
             port,
+            system_info,
         }
     }
 }
@@ -127,6 +250,7 @@ impl pingora::services::Service for ConsoleService {
                 source,
                 self.static_config_path.clone(),
                 self.port,
+                self.system_info.clone(),
             ) => {
                 if let Err(e) = res {
                     log::error!("控制台后台服务异常退出: {:?}", e);
