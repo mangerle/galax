@@ -495,7 +495,7 @@ const requestSizeLimitFormState = reactive({
 const fetchPlugins = async () => {
   loading.value = true;
   try {
-    const res = await request.get('/plugins') as any[];
+    const res = await request.get('/global-plugins') as any[];
     rawPluginList.value = res || [];
     handleCategoryChange();
   } catch (error) {
@@ -787,7 +787,7 @@ const handleConfigSubmit = async () => {
       priority: configFormState.value.priority
     };
 
-    await request.put(`/plugins/${configDrawerState.value.plugin.name}`, payload);
+    await request.put(`/global-plugins/${configDrawerState.value.plugin.name}`, payload);
     message.success('全局策略配置保存成功');
 
     closeConfigDrawer();

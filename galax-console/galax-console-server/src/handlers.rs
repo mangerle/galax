@@ -696,7 +696,7 @@ pub async fn update_service_config(
     }
 }
 
-pub async fn get_wasm_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let dynamic_config = state.config_source.load_config().await.ok();
 
     // 内置的可用插件模板
@@ -880,7 +880,7 @@ pub async fn get_wasm_plugins(State(state): State<Arc<AppState>>) -> impl IntoRe
     Json(ApiResponse::success(response_plugins))
 }
 
-pub async fn update_wasm_plugin(
+pub async fn update_global_plugin(
     State(state): State<Arc<AppState>>,
     AxumPath(plugin_name): AxumPath<String>,
     Json(payload): Json<PluginConfigPayload>,

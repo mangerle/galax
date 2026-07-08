@@ -11,7 +11,7 @@ use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{GatewayPlugin, create_plugin};
 use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry};
 
-/// 网关运行期核心状态,保证路由树与插件执行链更新 of 绝对原子一致性
+/// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
 pub struct GatewayState {
     pub route_registry: Arc<RouteRegistry>,
     pub plugin_cache: Arc<HashMap<String, Vec<Arc<dyn GatewayPlugin>>>>,
@@ -334,7 +334,7 @@ impl Gateway {
         *self.config_source.write().unwrap() = Some(source);
     }
 
-    /// 获取当前生效 of 动态配置源
+    /// 获取当前生效的动态配置源
     pub fn get_config_source(&self) -> Option<Arc<dyn galax_config::ConfigSource>> {
         self.config_source.read().unwrap().clone()
     }

@@ -586,7 +586,7 @@ const loading = ref(false);
 const expandedRowKeys = ref<string[]>([]);
 const rawDataSource = ref<any[]>([]);
 const filteredDataSource = ref<any[]>([]);
-const enabledWasmPlugins = ref<any[]>([]);
+const availablePlugins = ref<any[]>([]);
 const routePluginsMap = ref<Record<string, any[]>>({});
 
 const nameOptions = ref<{ label: string; value: string }[]>([]);
@@ -676,8 +676,8 @@ const fetchRoutes = async () => {
     domainOptions.value = Array.from(domains).map((d) => ({ label: d, value: d }));
     serviceOptions.value = Array.from(services).map((s) => ({ label: s, value: s }));
 
-    const plugins = await request.get('/plugins') as any[];
-    enabledWasmPlugins.value = plugins || [];
+    const plugins = await request.get('/global-plugins') as any[];
+    availablePlugins.value = plugins || [];
 
     handleSearch();
     expandedRowKeys.value.forEach(name => {
