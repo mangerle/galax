@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-and-release:
+    name: Build and Release (x86_64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: galax-console/frontend/package-lock.json
+
+      - name: Build Frontend
+        run: |
+          cd galax-console/frontend
+          npm ci
+          npm run build
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: |
+          cargo build --release --package galax
+
+      - name: Package artifacts
+        run: |
+          mkdir -p dist
+          cp target/release/galax dist/
+          cp gateway.yaml dist/
+          cp gateway-dynamic.yaml dist/
+          cp README.md dist/
+          cp LICENSE dist/
+          
+          cd dist
+          tar -czf ../galax-v${{ github.ref_name }}-linux-amd64.tar.gz *
+          cd ..
+
+      - name: Upload artifact to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: galax-v${{ github.ref_name }}-linux-amd64.tar.gz
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
