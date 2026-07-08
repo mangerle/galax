@@ -479,12 +479,27 @@ function getTooltipPercentX(index: number): string {
   return `${percent}%`;
 }
 
+// 缓存各指标当前最大值，防止循环渲染中重复执行 .map 计算导致 O(n²) 性能退化
+const maxVals = computed(() => {
+  const history = historyData.value;
+  if (history.length === 0) {
+    return { qps: 5, wsActiveConnections: 1, cpuUsage: 10, memoryMB: 50 };
+  }
+  return {
+    qps: Math.max(5, ...history.map(d => d.qps), 2),
+    wsActiveConnections: Math.max(1, ...history.map(d => d.wsActiveConnections), 2),
+    cpuUsage: Math.max(10, ...history.map(d => d.cpuUsage), 5),
+    memoryMB: Math.max(50, ...history.map(d => d.memoryMB)) * 1.1,
+  };
+});
+
 // 计算单个点Y轴坐标
-function getY(index: number, key: keyof Omit<HistoryPoint, 'time'>, maxVal: number): number {
+function getY(index: number, key: keyof Omit<HistoryPoint, 'time'>): number {
   if (!historyData.value[index]) return 0;
   const height = 180;
   const padding = 10;
   const val = historyData.value[index][key] as number;
+  const maxVal = maxVals.value[key] || 1;
   return height - padding - (val / maxVal) * (height - padding * 2);
 }
 
@@ -494,21 +509,9 @@ function generatePath(key: keyof Omit<HistoryPoint, 'time'>): { line: string; ar
 
   const height = 180;
   const padding = 10;
-  
-  let maxVal = 1;
-  const historyVals = historyData.value.map(d => d[key] as number);
-  if (key === 'cpuUsage') {
-    maxVal = Math.max(10, ...historyVals, 5);
-  } else if (key === 'memoryMB') {
-    maxVal = Math.max(50, ...historyVals) * 1.1;
-  } else if (key === 'qps') {
-    maxVal = Math.max(5, ...historyVals, 2);
-  } else if (key === 'wsActiveConnections') {
-    maxVal = Math.max(1, ...historyVals, 2);
-  }
 
   const points = historyData.value.map((_, index) => {
-    return { x: getX(index), y: getY(index, key, maxVal) };
+    return { x: getX(index), y: getY(index, key) };
   });
 
   let linePath = `M ${points[0].x} ${points[0].y}`;
@@ -532,7 +535,7 @@ async function fetchMetrics() {
   loading.value = true;
   try {
     const res = await request.get('/system/metrics');
-    const data = res as SystemMetrics;
+    const data = res as any as SystemMetrics;
     metrics.value = data;
     
     const now = new Date();
