@@ -42,13 +42,46 @@ impl TlsCertificateManager {
             let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
                 .context("构建 SslAcceptor 失败")?;
 
-            acceptor
-                .set_certificate_chain_file(&c.cert)
-                .with_context(|| format!("加载证书链文件 [{}] 失败", c.cert))?;
+            let is_pem =
+                c.cert.trim().starts_with("-----BEGIN") || c.key.trim().starts_with("-----BEGIN");
 
-            acceptor
-                .set_private_key_file(&c.key, openssl::ssl::SslFiletype::PEM)
-                .with_context(|| format!("加载私钥文件 [{}] 失败", c.key))?;
+            if is_pem {
+                // 1. 从 PEM 内存字节解析证书链，支持包含中间证书的链式证书
+                let certs = openssl::x509::X509::stack_from_pem(c.cert.as_bytes())
+                    .with_context(|| format!("从内存解析证书链 [{}] 失败", c.id))?;
+
+                let leaf_cert = certs
+                    .first()
+                    .with_context(|| format!("证书 [{}] 的证书链为空", c.id))?;
+
+                acceptor
+                    .set_certificate(leaf_cert)
+                    .with_context(|| format!("设置证书 [{}] 失败", c.id))?;
+
+                // 将剩余的中间证书加入到 acceptor 链中
+                for extra_cert in certs.iter().skip(1) {
+                    acceptor
+                        .add_extra_chain_cert(extra_cert.clone())
+                        .with_context(|| format!("添加证书 [{}] 的中间证书失败", c.id))?;
+                }
+
+                // 2. 从 PEM 内存字节解析私钥
+                let pkey = openssl::pkey::PKey::private_key_from_pem(c.key.as_bytes())
+                    .with_context(|| format!("从内存解析私钥 [{}] 失败", c.id))?;
+
+                acceptor
+                    .set_private_key(&pkey)
+                    .with_context(|| format!("设置私钥 [{}] 失败", c.id))?;
+            } else {
+                // 3. 传统文件路径模式
+                acceptor
+                    .set_certificate_chain_file(&c.cert)
+                    .with_context(|| format!("加载证书链文件 [{}] 失败", c.cert))?;
+
+                acceptor
+                    .set_private_key_file(&c.key, openssl::ssl::SslFiletype::PEM)
+                    .with_context(|| format!("加载私钥文件 [{}] 失败", c.key))?;
+            }
 
             acceptor
                 .check_private_key()
