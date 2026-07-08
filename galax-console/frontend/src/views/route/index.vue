@@ -95,7 +95,24 @@
           <span>{{ record.domains?.join(', ') || '-' }}</span>
         </template>
         <template v-else-if="column.key === 'paths'">
-          <span>{{ record.paths?.join(', ') || '-' }}</span>
+          <template v-if="record.paths && record.paths.length">
+            <a-space size="small" wrap>
+              <a-tag v-for="path in record.paths" :key="path" color="blue">{{ path }}</a-tag>
+            </a-space>
+          </template>
+          <template v-else>
+            <span>-</span>
+          </template>
+        </template>
+        <template v-else-if="column.key === 'methods'">
+          <template v-if="record.methods && record.methods.length">
+            <a-space size="small" wrap>
+              <a-tag v-for="method in record.methods" :key="method" color="purple">{{ method }}</a-tag>
+            </a-space>
+          </template>
+          <template v-else>
+            <a-tag color="default">ALL</a-tag>
+          </template>
         </template>
         <template v-else-if="column.key === 'services'">
           <span v-if="record.upstreamType === 'lb'">
@@ -108,9 +125,6 @@
             {{ record.services?.map((s: any) => `${s.name}`).join(', ') || '-' }}
           </span>
           <a-tag v-if="record.isWebsocket" color="blue" style="margin-left: 4px">WS</a-tag>
-        </template>
-        <template v-else-if="column.key === 'status'">
-          <a-tag color="green">{{ record.status || '已生效' }}</a-tag>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space>
@@ -413,13 +427,11 @@
         >
           <a-select
             v-model:value="formState.domains"
-            mode="multiple"
-            placeholder="请选择关联域名，留空表示关联所有域名"
+            mode="tags"
+            placeholder="请选择或手动输入关联域名，留空表示关联所有域名"
             style="width: 100%"
-          >
-            <a-select-option value="galax.com">galax.com</a-select-option>
-            <a-select-option value="api.galax.com">api.galax.com</a-select-option>
-          </a-select>
+            :options="domainListOptions"
+          />
         </a-form-item>
 
         <!-- 路径匹配配置 (支持多路径，无匹配类型选择，支持动态增减) -->
@@ -579,6 +591,7 @@ const routePluginsMap = ref<Record<string, any[]>>({});
 const nameOptions = ref<{ label: string; value: string }[]>([]);
 const domainOptions = ref<{ label: string; value: string }[]>([]);
 const serviceOptions = ref<{ label: string; value: string }[]>([]);
+const domainListOptions = ref<{ label: string; value: string }[]>([]);
 const allServices = ref<any[]>([]);
 
 const filterState = reactive({
@@ -591,8 +604,8 @@ const columns = [
   { title: '路由名称', dataIndex: 'name', key: 'name', width: 180 },
   { title: '关联域名', dataIndex: 'domains', key: 'domains' },
   { title: '匹配路径', dataIndex: 'paths', key: 'paths', width: 150 },
+  { title: '请求方法', dataIndex: 'methods', key: 'methods', width: 120 },
   { title: '目标服务', dataIndex: 'services', key: 'services' },
-  { title: '路由状态', dataIndex: 'status', key: 'status', width: 100 },
   { title: '操作', key: 'action', width: 170 }
 ];
 
@@ -1108,9 +1121,22 @@ const handleDrawerSubmit = async () => {
   }
 };
 
+const fetchDomainList = async () => {
+  try {
+    const res = await request.get('/domains') as any[];
+    domainListOptions.value = (res || []).map((d: any) => ({
+      label: d.name,
+      value: d.name
+    }));
+  } catch (error) {
+    console.error('获取域名列表失败', error);
+  }
+};
+
 onMounted(() => {
   fetchRoutes();
   fetchServices();
+  fetchDomainList();
 });
 </script>
 
