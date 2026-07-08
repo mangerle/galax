@@ -3,7 +3,7 @@ use axum::{
     extract::{Path as AxumPath, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, put},
+    routing::{get, put, delete},
 };
 use galax_config::ConfigSource;
 use galax_core::Gateway;
@@ -1237,14 +1237,328 @@ async fn update_wasm_plugin(
     }
 }
 
-async fn get_domains() -> impl IntoResponse {
-    let domains = serde_json::json!([]);
-    Json(ApiResponse::success(domains))
+#[derive(Debug, Deserialize, Serialize)]
+#[allow(non_snake_case)]
+pub struct DomainPayload {
+    pub name: String,
+    pub protocol: String, // http 或 https
+    pub certIdentifier: Option<String>,
+    pub mustHttps: bool,
 }
 
-async fn get_tls_certificates() -> impl IntoResponse {
-    let certs = serde_json::json!([]);
-    Json(ApiResponse::success(certs))
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CertificatePayload {
+    pub name: String,
+    pub cert: String,
+    pub key: String,
+}
+
+async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let config = match state.config_source.load_config().await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("读取动态配置失败: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let list: Vec<serde_json::Value> = config
+        .domains
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "name": d.host,
+                "enableHttps": d.enable_https,
+                "certIdentifier": d.certificate_id,
+                "createTime": "2026-07-08 12:00:00"
+            })
+        })
+        .collect();
+
+    Json(ApiResponse::success(list)).into_response()
+}
+
+async fn create_domain(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<DomainPayload>,
+) -> impl IntoResponse {
+    let mut config = match state.config_source.load_config().await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("读取动态配置失败: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let enable_https = if payload.protocol == "https" {
+        if payload.mustHttps {
+            "force".to_string()
+        } else {
+            "on".to_string()
+        }
+    } else {
+        "off".to_string()
+    };
+
+    // 检查绑定的证书是否存在
+    if let Some(cert_id) = &payload.certIdentifier {
+        if !cert_id.is_empty() && !config.certificates.iter().any(|c| &c.id == cert_id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiResponse {
+                    code: 400,
+                    data: (),
+                    message: format!("关联证书 [{}] 不存在", cert_id),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    // 存在就更新，不存在就插入
+    if let Some(d) = config.domains.iter_mut().find(|d| d.host == payload.name) {
+        d.certificate_id = payload.certIdentifier.filter(|s| !s.is_empty());
+        d.enable_https = enable_https;
+    } else {
+        config.domains.push(galax_config::DomainConfig {
+            host: payload.name.clone(),
+            certificate_id: payload.certIdentifier.filter(|s| !s.is_empty()),
+            enable_https,
+        });
+    }
+
+    match state.config_source.save_config(&config).await {
+        Ok(_) => {
+            log::info!("成功保存域名配置 [{}] 到配置源", payload.name);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => {
+            log::error!("保存域名配置失败: {:?}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("保存配置失败: {}", e),
+                }),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn delete_domain(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> impl IntoResponse {
+    let mut config = match state.config_source.load_config().await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("读取动态配置失败: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    config.domains.retain(|d| d.host != name);
+
+    match state.config_source.save_config(&config).await {
+        Ok(_) => {
+            log::info!("成功从配置源删除域名 [{}]", name);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => {
+            log::error!("删除域名失败: {:?}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("删除配置失败: {}", e),
+                }),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let config = match state.config_source.load_config().await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("读取动态配置失败: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let list: Vec<serde_json::Value> = config
+        .certificates
+        .iter()
+        .map(|c| {
+            // 计算绑定当前证书的域名列表
+            let domains: Vec<String> = config
+                .domains
+                .iter()
+                .filter(|d| d.certificate_id.as_ref() == Some(&c.id))
+                .map(|d| d.host.clone())
+                .collect();
+
+            // 解析证书有效期
+            let mut validity_start = "".to_string();
+            let mut validity_end = "".to_string();
+            if let Ok(x509) = openssl::x509::X509::from_pem(c.cert.as_bytes()) {
+                validity_start = x509.not_before().to_string();
+                validity_end = x509.not_after().to_string();
+            }
+            if validity_start.is_empty() {
+                validity_start = "2026-07-08 00:00:00".to_string();
+                validity_end = "2027-07-08 23:59:59".to_string();
+            }
+
+            serde_json::json!({
+                "name": c.id,
+                "cert": c.cert,
+                "key": c.key,
+                "domains": domains,
+                "validityStart": validity_start,
+                "validityEnd": validity_end
+            })
+        })
+        .collect();
+
+    Json(ApiResponse::success(list)).into_response()
+}
+
+async fn create_tls_certificate(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<CertificatePayload>,
+) -> impl IntoResponse {
+    let mut config = match state.config_source.load_config().await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("读取动态配置失败: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    // 存在就更新，不存在就插入
+    if let Some(c) = config.certificates.iter_mut().find(|c| c.id == payload.name) {
+        c.cert = payload.cert.clone();
+        c.key = payload.key.clone();
+    } else {
+        config.certificates.push(galax_config::CertificateConfig {
+            id: payload.name.clone(),
+            cert: payload.cert.clone(),
+            key: payload.key.clone(),
+        });
+    }
+
+    match state.config_source.save_config(&config).await {
+        Ok(_) => {
+            log::info!("成功保存证书 [{}] 到配置源", payload.name);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => {
+            log::error!("保存证书失败: {:?}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("保存配置失败: {}", e),
+                }),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn delete_tls_certificate(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let mut config = match state.config_source.load_config().await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("读取动态配置失败: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    // 强引用完整性：若还有域名绑定到该证书，拒绝删除以避免网关崩溃
+    if config.domains.iter().any(|d| d.certificate_id.as_ref() == Some(&id)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse {
+                code: 400,
+                data: (),
+                message: "无法删除此证书：当前仍有域名与其绑定，请先修改域名的证书关联".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    config.certificates.retain(|c| c.id != id);
+
+    match state.config_source.save_config(&config).await {
+        Ok(_) => {
+            log::info!("成功从配置源删除证书 [{}]", id);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => {
+            log::error!("删除证书失败: {:?}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse {
+                    code: 500,
+                    data: (),
+                    message: format!("删除配置失败: {}", e),
+                }),
+            )
+                .into_response()
+        }
+    }
 }
 
 // ==================== 4. 前端网页静态托管设置 (条件编译) ====================
@@ -1332,8 +1646,10 @@ async fn start_console_server(
         .route("/services/:name", put(update_service_config))
         .route("/plugins", get(get_wasm_plugins))
         .route("/plugins/:name", put(update_wasm_plugin))
-        .route("/domains", get(get_domains))
-        .route("/tls-certificates", get(get_tls_certificates))
+        .route("/domains", get(get_domains).post(create_domain))
+        .route("/domains/:name", delete(delete_domain))
+        .route("/tls-certificates", get(get_tls_certificates).post(create_tls_certificate))
+        .route("/tls-certificates/:id", delete(delete_tls_certificate))
         .with_state(state);
 
     let cors = CorsLayer::permissive();

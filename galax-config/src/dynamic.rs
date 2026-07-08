@@ -80,6 +80,13 @@ pub struct DomainConfig {
     /// 绑定的证书唯一标识，为空表示不绑定证书（仅明文 HTTP）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate_id: Option<String>,
+    /// 是否启用 HTTPS 及其重定向策略 (off / on / force)
+    #[serde(default = "default_enable_https")]
+    pub enable_https: String,
+}
+
+fn default_enable_https() -> String {
+    "off".to_string()
 }
 
 /// 动态配置内容。
@@ -176,6 +183,9 @@ impl DynamicConfig {
             if d.host.is_empty() {
                 bail!("域名 host 不能为空");
             }
+            if d.enable_https != "off" && d.enable_https != "on" && d.enable_https != "force" {
+                bail!("域名 [{}] 的 enable_https 值 [{}] 不合法，必须为 off、on 或 force 之一", d.host, d.enable_https);
+            }
             if !seen_domains.insert(&d.host) {
                 bail!("域名 host 重复: {}", d.host);
             }
@@ -220,6 +230,7 @@ mod tests {
             domains: vec![DomainConfig {
                 host: "api.example.com".to_string(),
                 certificate_id: Some("c1".to_string()),
+                enable_https: "on".to_string(),
             }],
         };
         assert!(cfg.validate().is_ok(), "合法配置应通过校验");
@@ -286,6 +297,7 @@ mod tests {
             domains: vec![DomainConfig {
                 host: "api.example.com".to_string(),
                 certificate_id: Some("non-existent".to_string()),
+                enable_https: "off".to_string(),
             }],
         };
         let err = cfg.validate().expect_err("不存在的证书绑定应失败");

@@ -976,6 +976,7 @@ dependencies = [
  "galax-router",
  "log",
  "mime_guess",
+ "openssl",
  "pingora",
  "rust-embed",
  "serde",

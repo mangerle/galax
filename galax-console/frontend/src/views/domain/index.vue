@@ -214,55 +214,32 @@ const closeDrawer = () => {
   drawerState.visible = false;
 };
 
-const handleDelete = (name: string) => {
-  dataSource.value = dataSource.value.filter((d) => d.name !== name);
-  message.success('删除域名成功');
+const handleDelete = async (name: string) => {
+  try {
+    await request.delete(`/domains/${name}`);
+    message.success('删除域名成功');
+    fetchDomains();
+  } catch (error: any) {
+    message.error(error.message || '删除域名失败');
+  }
 };
 
 const handleDrawerSubmit = async () => {
   try {
     await formRef.value.validate();
     
-    let enableHttps = 'off';
-    if (formState.protocol === 'https') {
-      enableHttps = formState.mustHttps ? 'force' : 'on';
-    }
+    await request.post('/domains', {
+      name: formState.name,
+      protocol: formState.protocol,
+      certIdentifier: formState.certIdentifier,
+      mustHttps: formState.mustHttps
+    });
 
-    const now = new Date();
-    const createTime = now.getFullYear() + '-' + 
-                       String(now.getMonth() + 1).padStart(2, '0') + '-' + 
-                       String(now.getDate()).padStart(2, '0') + ' ' + 
-                       String(now.getHours()).padStart(2, '0') + ':' + 
-                       String(now.getMinutes()).padStart(2, '0') + ':' + 
-                       String(now.getSeconds()).padStart(2, '0');
-
-    if (drawerState.isEdit) {
-      const index = dataSource.value.findIndex((d) => d.name === drawerState.editName);
-      if (index > -1) {
-        dataSource.value[index] = {
-          ...dataSource.value[index],
-          enableHttps,
-          certIdentifier: formState.certIdentifier
-        };
-      }
-      message.success('更新域名配置成功');
-    } else {
-      if (dataSource.value.some((d) => d.name === formState.name)) {
-        message.error('域名已存在');
-        return;
-      }
-      dataSource.value.push({
-        name: formState.name,
-        enableHttps,
-        certIdentifier: formState.certIdentifier,
-        createTime
-      });
-      message.success('创建域名成功');
-    }
-
+    message.success(drawerState.isEdit ? '更新域名配置成功' : '创建域名成功');
     closeDrawer();
-  } catch (err) {
-    console.error(err);
+    fetchDomains();
+  } catch (err: any) {
+    message.error(err.message || '保存域名失败');
   }
 };
 

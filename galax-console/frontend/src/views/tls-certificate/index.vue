@@ -177,58 +177,31 @@ const closeDrawer = () => {
   drawerState.visible = false;
 };
 
-const handleDelete = (name: string) => {
-  dataSource.value = dataSource.value.filter((c) => c.name !== name);
-  message.success('删除证书关联成功');
+const handleDelete = async (name: string) => {
+  try {
+    await request.delete(`/tls-certificates/${name}`);
+    message.success('删除证书成功');
+    fetchCerts();
+  } catch (error: any) {
+    message.error(error.message || '删除证书失败');
+  }
 };
 
 const handleDrawerSubmit = async () => {
   try {
     await formRef.value.validate();
 
-    // 单机 Mock 状态下模拟证书解析
-    const parsedDomain = formState.cert.includes('galax.com') ? 'galax.com, *.galax.com' : 'example.com';
-    
-    const now = new Date();
-    const validityStart = now.getFullYear() + '-' + 
-                          String(now.getMonth() + 1).padStart(2, '0') + '-' + 
-                          String(now.getDate()).padStart(2, '0') + ' 00:00:00';
-    const validityEnd = (now.getFullYear() + 1) + '-' + 
-                        String(now.getMonth() + 1).padStart(2, '0') + '-' + 
-                        String(now.getDate()).padStart(2, '0') + ' 23:59:59';
+    await request.post('/tls-certificates', {
+      name: formState.name,
+      cert: formState.cert,
+      key: formState.key
+    });
 
-    if (drawerState.isEdit) {
-      const index = dataSource.value.findIndex((c) => c.name === drawerState.editName);
-      if (index > -1) {
-        dataSource.value[index] = {
-          ...dataSource.value[index],
-          cert: formState.cert,
-          key: formState.key,
-          domains: parsedDomain,
-          validityStart,
-          validityEnd
-        };
-      }
-      message.success('修改证书配置成功');
-    } else {
-      if (dataSource.value.some((c) => c.name === formState.name)) {
-        message.error('证书已存在');
-        return;
-      }
-      dataSource.value.push({
-        name: formState.name,
-        cert: formState.cert,
-        key: formState.key,
-        domains: parsedDomain,
-        validityStart,
-        validityEnd
-      });
-      message.success('证书关联成功');
-    }
-
+    message.success(drawerState.isEdit ? '修改证书配置成功' : '证书关联成功');
     closeDrawer();
-  } catch (err) {
-    console.error(err);
+    fetchCerts();
+  } catch (err: any) {
+    message.error(err.message || '保存证书失败');
   }
 };
 
