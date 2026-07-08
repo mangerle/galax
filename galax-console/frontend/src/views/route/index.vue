@@ -66,10 +66,11 @@
       row-key="name"
       v-model:expandedRowKeys="expandedRowKeys"
       bordered
+      @expand="handleExpand"
     >
       <template #expandedRowRender="{ record }">
         <div style="padding: 8px 16px; background: #fafafa">
-          <h5 style="margin-bottom: 12px; font-weight: bold">已启用策略插件：</h5>
+          <h5 style="margin-bottom: 12px; font-weight: bold">已启用插件：</h5>
           <a-table
             :dataSource="getEnabledPlugins(record)"
             :columns="pluginColumns"
@@ -78,7 +79,7 @@
             bordered
           >
             <template #emptyText>
-              <span style="color: rgba(0, 0, 0, 0.45)">该路由暂未开启任何策略插件</span>
+              <span style="color: rgba(0, 0, 0, 0.45)">该路由暂未开启任何插件</span>
             </template>
           </a-table>
         </div>
@@ -568,6 +569,7 @@ const expandedRowKeys = ref<string[]>([]);
 const rawDataSource = ref<any[]>([]);
 const filteredDataSource = ref<any[]>([]);
 const enabledWasmPlugins = ref<any[]>([]);
+const routePluginsMap = ref<Record<string, any[]>>({});
 
 const nameOptions = ref<{ label: string; value: string }[]>([]);
 const domainOptions = ref<{ label: string; value: string }[]>([]);
@@ -591,6 +593,7 @@ const columns = [
 
 const pluginColumns = [
   { title: '插件名称', dataIndex: 'title', key: 'title', width: 200 },
+  { title: '执行优先级', dataIndex: 'priority', key: 'priority', width: 120 },
   { title: '插件描述', dataIndex: 'description', key: 'description' }
 ];
 
@@ -618,6 +621,7 @@ const formState = reactive({
 
 const fetchRoutes = async () => {
   loading.value = true;
+  routePluginsMap.value = {};
   try {
     // 优先加载完服务发现中的全部微服务列表
     await fetchServices();
@@ -656,6 +660,9 @@ const fetchRoutes = async () => {
     enabledWasmPlugins.value = plugins || [];
 
     handleSearch();
+    expandedRowKeys.value.forEach(name => {
+      fetchRoutePlugins(name);
+    });
   } catch (error) {
     message.error('加载路由列表失败');
   } finally {
@@ -693,9 +700,25 @@ const handleReset = () => {
   handleSearch();
 };
 
-const getEnabledPlugins = (_record: any) => {
-  // 已通过路由插件配置抽屉单独管理，此处展开行暂保留空实现
-  return [];
+const fetchRoutePlugins = async (routeName: string) => {
+  try {
+    const plugins = await request.get(`/routes/${routeName}/plugins`) as any[];
+    routePluginsMap.value[routeName] = (plugins || [])
+      .filter((p: any) => p.enabled)
+      .sort((a: any, b: any) => (a.priority || 0) - (b.priority || 0));
+  } catch (e) {
+    message.error(`加载路由 ${routeName} 的插件列表失败`);
+  }
+};
+
+const handleExpand = (expanded: boolean, record: any) => {
+  if (expanded) {
+    fetchRoutePlugins(record.name);
+  }
+};
+
+const getEnabledPlugins = (record: any) => {
+  return routePluginsMap.value[record.name] || [];
 };
 
 // ==================== 路由级插件配置 ====================
@@ -941,6 +964,9 @@ const handleRoutePluginConfigSubmit = async () => {
     closeRoutePluginConfigDrawer();
     // 刷新插件列表
     const plugins = await request.get(`/routes/${routeName}/plugins`) as any[];
+    routePluginsMap.value[routeName] = (plugins || [])
+      .filter((p: any) => p.enabled)
+      .sort((a: any, b: any) => (a.priority || 0) - (b.priority || 0));
     routePluginDrawer.value.allPlugins = plugins || [];
     filterRoutePlugins();
   } catch (e) {
