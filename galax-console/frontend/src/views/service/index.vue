@@ -113,8 +113,12 @@
         <!-- 负载均衡策略 (lbPolicy) -->
         <a-form-item label="负载均衡算法" name="lbPolicy" required>
           <a-select v-model:value="formState.lbPolicy" placeholder="请选择负载均衡算法" style="width: 100%">
-            <a-select-option value="round_robin">round_robin (轮询算法)</a-select-option>
-            <a-select-option value="random">random (随机算法)</a-select-option>
+            <a-select-option value="round_robin">round_robin (普通轮询)</a-select-option>
+            <a-select-option value="random">random (普通随机)</a-select-option>
+            <a-select-option value="weighted_round_robin">weighted_round_robin (加权轮询)</a-select-option>
+            <a-select-option value="weighted_random">weighted_random (加权随机)</a-select-option>
+            <a-select-option value="least_connections">least_connections (最小连接数)</a-select-option>
+            <a-select-option value="p2c">p2c (二次随机选择)</a-select-option>
           </a-select>
         </a-form-item>
 
