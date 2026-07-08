@@ -108,6 +108,8 @@ impl ConfigSource for FileConfigSource {
         );
 
         let (tx, rx) = watch::channel(DynamicConfig::default());
+        // 预先读取当前文件内容，用于线程内部初始的去重判断
+        let initial_content = Self::read_content(&path).ok();
 
         std::thread::Builder::new()
             .name("galax-cfg-watcher".into())
@@ -115,7 +117,7 @@ impl ConfigSource for FileConfigSource {
                 let _debouncer = debouncer;
 
                 // 上次成功处理的文件原始内容,用于内容级去重。
-                let mut last_content: Option<String> = None;
+                let mut last_content: Option<String> = initial_content;
 
                 for res in raw_rx {
                     let events = match res {
