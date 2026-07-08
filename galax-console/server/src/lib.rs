@@ -3,7 +3,7 @@ use axum::{
     extract::{Path as AxumPath, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, put, delete},
+    routing::{delete, get, put},
 };
 use galax_config::ConfigSource;
 use galax_core::Gateway;
@@ -182,7 +182,7 @@ fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, String> {
                 return Err("负载均衡模式下，目标微服务名称不能为空".to_string());
             }
             if r.is_websocket {
-                format!("lws://{}", svc_name)
+                format!("lb:ws://{}", svc_name)
             } else {
                 format!("lb://{}", svc_name)
             }
@@ -1476,7 +1476,11 @@ async fn create_tls_certificate(
     };
 
     // 存在就更新，不存在就插入
-    if let Some(c) = config.certificates.iter_mut().find(|c| c.id == payload.name) {
+    if let Some(c) = config
+        .certificates
+        .iter_mut()
+        .find(|c| c.id == payload.name)
+    {
         c.cert = payload.cert.clone();
         c.key = payload.key.clone();
     } else {
@@ -1527,7 +1531,11 @@ async fn delete_tls_certificate(
     };
 
     // 强引用完整性：若还有域名绑定到该证书，拒绝删除以避免网关崩溃
-    if config.domains.iter().any(|d| d.certificate_id.as_ref() == Some(&id)) {
+    if config
+        .domains
+        .iter()
+        .any(|d| d.certificate_id.as_ref() == Some(&id))
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(ApiResponse {
@@ -1648,7 +1656,10 @@ async fn start_console_server(
         .route("/plugins/:name", put(update_wasm_plugin))
         .route("/domains", get(get_domains).post(create_domain))
         .route("/domains/:name", delete(delete_domain))
-        .route("/tls-certificates", get(get_tls_certificates).post(create_tls_certificate))
+        .route(
+            "/tls-certificates",
+            get(get_tls_certificates).post(create_tls_certificate),
+        )
         .route("/tls-certificates/:id", delete(delete_tls_certificate))
         .with_state(state);
 

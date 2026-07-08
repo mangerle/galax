@@ -115,6 +115,8 @@
           </template>
         </template>
         <template v-else-if="column.key === 'services'">
+          <a-tag v-if="record.isWebsocket" color="blue" style="margin-right: 4px">WS</a-tag>
+          <a-tag v-else style="margin-right: 4px">HTTP</a-tag>
           <span v-if="record.upstreamType === 'lb'">
             <a-tag color="cyan">负载均衡</a-tag> {{ record.serviceName }}
           </span>
@@ -124,7 +126,6 @@
           <span v-else>
             {{ record.services?.map((s: any) => `${s.name}`).join(', ') || '-' }}
           </span>
-          <a-tag v-if="record.isWebsocket" color="blue" style="margin-left: 4px">WS</a-tag>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space>
