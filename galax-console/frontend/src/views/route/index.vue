@@ -1,0 +1,1142 @@
+<template>
+  <div>
+    <h3 style="margin-bottom: 24px; font-weight: bold">路由配置</h3>
+    
+    <!-- 头部搜索过滤表单 (去除匹配类型搜索项，重构为 3 列 8 栅格等宽对称排版) -->
+    <a-form :model="filterState" class="search-form">
+      <a-row :gutter="24">
+        <a-col :span="8">
+          <a-form-item label="路由名称">
+            <a-select
+              v-model:value="filterState.names"
+              mode="multiple"
+              placeholder="请选择路由"
+              allow-clear
+              style="width: 100%"
+              :options="nameOptions"
+            />
+          </a-form-item>
+        </a-col>
+        <a-col :span="8">
+          <a-form-item label="关联域名">
+            <a-select
+              v-model:value="filterState.domains"
+              mode="multiple"
+              placeholder="请选择域名"
+              allow-clear
+              style="width: 100%"
+              :options="domainOptions"
+            />
+          </a-form-item>
+        </a-col>
+        <a-col :span="8">
+          <a-form-item label="目标服务">
+            <a-select
+              v-model:value="filterState.services"
+              mode="multiple"
+              placeholder="请选择服务"
+              allow-clear
+              style="width: 100%"
+              :options="serviceOptions"
+            />
+          </a-form-item>
+        </a-col>
+      </a-row>
+      
+      <a-row gutter="24">
+        <a-col :span="24" style="text-align: right; margin-bottom: 12px">
+          <a-space>
+            <a-button type="primary" @click="handleSearch">筛选</a-button>
+            <a-button @click="handleReset">重置</a-button>
+            <a-button type="primary" @click="showCreateDrawer">创建路由</a-button>
+            <a-button @click="fetchRoutes">
+              <template #icon><RedoOutlined /></template>
+            </a-button>
+          </a-space>
+        </a-col>
+      </a-row>
+    </a-form>
+
+    <!-- 路由展示表格 -->
+    <a-table
+      :loading="loading"
+      :dataSource="filteredDataSource"
+      :columns="columns"
+      :pagination="false"
+      row-key="name"
+      v-model:expandedRowKeys="expandedRowKeys"
+      bordered
+    >
+      <template #expandedRowRender="{ record }">
+        <div style="padding: 8px 16px; background: #fafafa">
+          <h5 style="margin-bottom: 12px; font-weight: bold">已启用策略插件：</h5>
+          <a-table
+            :dataSource="getEnabledPlugins(record)"
+            :columns="pluginColumns"
+            :pagination="false"
+            size="small"
+            bordered
+          >
+            <template #emptyText>
+              <span style="color: rgba(0, 0, 0, 0.45)">该路由暂未开启任何策略插件</span>
+            </template>
+          </a-table>
+        </div>
+      </template>
+      
+      <template #bodyCell="{ column, record }">
+        <template v-if="column.key === 'domains'">
+          <span>{{ record.domains?.join(', ') || '-' }}</span>
+        </template>
+        <template v-else-if="column.key === 'paths'">
+          <span>{{ record.paths?.join(', ') || '-' }}</span>
+        </template>
+        <template v-else-if="column.key === 'services'">
+          <span v-if="record.upstreamType === 'lb'">
+            <a-tag color="cyan">负载均衡</a-tag> {{ record.serviceName }}
+          </span>
+          <span v-else-if="record.upstreamType === 'direct'">
+            <a-tag color="orange">静态直连</a-tag> {{ record.directHost }}
+          </span>
+          <span v-else>
+            {{ record.services?.map((s: any) => `${s.name}`).join(', ') || '-' }}
+          </span>
+          <a-tag v-if="record.isWebsocket" color="blue" style="margin-left: 4px">WS</a-tag>
+        </template>
+        <template v-else-if="column.key === 'status'">
+          <a-tag color="green">{{ record.status || '已生效' }}</a-tag>
+        </template>
+        <template v-else-if="column.key === 'action'">
+          <a-space>
+            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
+            <a-button type="link" size="small" @click="showRoutePluginDrawer(record)">插件</a-button>
+            <a-popconfirm
+              title="确定删除此路由吗？"
+              ok-text="确认"
+              cancel-text="取消"
+              @confirm="handleDelete(record.name)"
+            >
+              <a-button type="link" size="small" danger>删除</a-button>
+            </a-popconfirm>
+          </a-space>
+        </template>
+      </template>
+    </a-table>
+
+    <!-- 路由级插件配置抽屉 -->
+    <a-drawer
+      :title="`路由插件配置：${routePluginDrawer.routeName}`"
+      placement="right"
+      width="700"
+      :open="routePluginDrawer.visible"
+      @close="closeRoutePluginDrawer"
+    >
+      <a-spin :spinning="routePluginDrawer.loading">
+        <!-- 分类过滤 -->
+        <a-radio-group v-model:value="routePluginDrawer.activeCategory" button-style="solid" style="margin-bottom: 20px" @change="filterRoutePlugins">
+          <a-radio-button value="all">全部</a-radio-button>
+          <a-radio-button value="auth">认证授权</a-radio-button>
+          <a-radio-button value="security">安全防护</a-radio-button>
+          <a-radio-button value="traffic">流量控制</a-radio-button>
+        </a-radio-group>
+
+        <a-row :gutter="[16, 16]">
+          <a-col v-for="plugin in routePluginDrawer.filteredPlugins" :key="plugin.name" :span="12">
+            <a-card hoverable size="small" style="height: 100%">
+              <a-card-meta :title="plugin.title">
+                <template #description>
+                  <div style="font-size: 12px; color: rgba(0,0,0,0.45); margin-bottom: 8px; height: 36px; overflow: hidden;">{{ plugin.description }}</div>
+                </template>
+              </a-card-meta>
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px">
+                <a-tag :color="plugin.enabled ? 'green' : 'default'">{{ plugin.enabled ? '已启用' : '未启用' }}</a-tag>
+                <a-button type="link" size="small" @click="showRoutePluginConfigDrawer(plugin)">配置</a-button>
+              </div>
+            </a-card>
+          </a-col>
+        </a-row>
+      </a-spin>
+    </a-drawer>
+
+    <!-- 路由级单个插件配置抽屉 -->
+    <a-drawer
+      :title="`配置插件：${routePluginConfigDrawer.plugin?.title || ''}`"
+      placement="right"
+      width="640"
+      :open="routePluginConfigDrawer.visible"
+      @close="closeRoutePluginConfigDrawer"
+    >
+      <div v-if="routePluginConfigDrawer.plugin" style="margin-bottom: 16px">
+        <p style="color: rgba(0,0,0,0.45)">{{ routePluginConfigDrawer.plugin.description }}</p>
+      </div>
+      <a-form layout="vertical" v-if="routePluginConfigDrawer.plugin">
+        <!-- 启用状态 -->
+        <a-form-item label="插件启用状态">
+          <div style="display: flex; justify-content: space-between; align-items: center">
+            <span>是否为该路由启用此策略插件</span>
+            <a-switch v-model:checked="routePluginConfigDrawer.enabled" />
+          </div>
+        </a-form-item>
+
+        <!-- 执行优先级 -->
+        <a-form-item label="执行优先级 (order)" tooltip="数值越小越优先执行，默认路由级插件为 0">
+          <a-input-number v-model:value="routePluginConfigDrawer.priority" style="width: 100%" />
+        </a-form-item>
+
+        <!-- 表单/YAML 双模式页签 -->
+        <a-tabs v-model:activeKey="routePluginConfigDrawer.activeTabKey" @change="handleRoutePluginTabChange" style="margin-top: 8px">
+          <!-- 表单配置页签 -->
+          <a-tab-pane key="form" tab="表单配置">
+            <div v-if="!routePluginConfigDrawer.isYamlValid" style="margin-bottom: 16px">
+              <a-alert message="检测到当前 YAML 语法存在错误，请先切回 YAML配置 页签进行格式修复以生成表单。" type="warning" show-icon />
+            </div>
+            <div v-else style="padding-top: 8px">
+              <!-- AddRequestHeader / AddResponseHeader / SetRequestHeader / SetResponseHeader -->
+              <div v-if="['AddRequestHeader','AddResponseHeader','SetRequestHeader','SetResponseHeader'].includes(routePluginConfigDrawer.plugin?.name)">
+                <div style="font-weight: bold; margin-bottom: 12px">Header 键值对映射：</div>
+                <div v-for="(item, index) in rpcHeadersFormState.items" :key="index">
+                  <a-row :gutter="12" style="align-items: center; margin-bottom: 12px">
+                    <a-col :span="10">
+                      <a-form-item label="Header 键" style="margin-bottom: 0">
+                        <a-input v-model:value="item.key" placeholder="例如: X-Custom-Header" @change="syncRpcFormToYaml" />
+                      </a-form-item>
+                    </a-col>
+                    <a-col :span="11">
+                      <a-form-item label="Header 值" style="margin-bottom: 0">
+                        <a-input v-model:value="item.value" placeholder="例如: value" @change="syncRpcFormToYaml" />
+                      </a-form-item>
+                    </a-col>
+                    <a-col :span="3" style="text-align: center; padding-top: 24px">
+                      <a-button danger type="link" @click="rpcHeadersFormState.items.splice(index, 1); syncRpcFormToYaml()">
+                        <template #icon><DeleteOutlined /></template>
+                      </a-button>
+                    </a-col>
+                  </a-row>
+                </div>
+                <a-button type="dashed" block @click="rpcHeadersFormState.items.push({ key: '', value: '' }); syncRpcFormToYaml()">
+                  <template #icon><PlusOutlined /></template>添加 Header 项
+                </a-button>
+              </div>
+
+              <!-- ApiSignature -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'ApiSignature'">
+                <a-form-item label="允许的时钟偏差 (单位: 秒)">
+                  <a-input-number v-model:value="rpcApiSigFormState.clock_skew_seconds" :min="0" style="width: 100%" @change="syncRpcFormToYaml" />
+                </a-form-item>
+                <div style="font-weight: bold; margin-bottom: 12px">App Key 与 Secret 映射：</div>
+                <div v-for="(item, index) in rpcApiSigFormState.app_secrets" :key="index">
+                  <a-row :gutter="12" style="align-items: center; margin-bottom: 12px">
+                    <a-col :span="10"><a-form-item label="App Key" style="margin-bottom: 0"><a-input v-model:value="item.key" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                    <a-col :span="11"><a-form-item label="Secret" style="margin-bottom: 0"><a-input v-model:value="item.value" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                    <a-col :span="3" style="text-align: center; padding-top: 24px"><a-button danger type="link" @click="rpcApiSigFormState.app_secrets.splice(index, 1); syncRpcFormToYaml()"><template #icon><DeleteOutlined /></template></a-button></a-col>
+                  </a-row>
+                </div>
+                <a-button type="dashed" block @click="rpcApiSigFormState.app_secrets.push({ key: '', value: '' }); syncRpcFormToYaml()"><template #icon><PlusOutlined /></template>添加秘钥项</a-button>
+              </div>
+
+              <!-- CircuitBreaker -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'CircuitBreaker'">
+                <a-row :gutter="16">
+                  <a-col :span="12"><a-form-item label="失败率触发阈值 (0~1)"><a-input-number v-model:value="rpcCbFormState.failure_rate_threshold" :min="0" :max="1" :step="0.1" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                  <a-col :span="12"><a-form-item label="慢调用率触发阈值 (0~1)"><a-input-number v-model:value="rpcCbFormState.slow_call_rate_threshold" :min="0" :max="1" :step="0.1" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                </a-row>
+                <a-row :gutter="16">
+                  <a-col :span="12"><a-form-item label="慢调用判定时间 (毫秒)"><a-input-number v-model:value="rpcCbFormState.slow_call_duration_ms" :min="0" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                  <a-col :span="12"><a-form-item label="滑动窗口记录大小"><a-input-number v-model:value="rpcCbFormState.sliding_window_size" :min="1" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                </a-row>
+                <a-row :gutter="16">
+                  <a-col :span="12"><a-form-item label="最小触发熔断调用次数"><a-input-number v-model:value="rpcCbFormState.minimum_number_of_calls" :min="1" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                  <a-col :span="12"><a-form-item label="熔断等待恢复时长 (秒)"><a-input-number v-model:value="rpcCbFormState.wait_duration_in_open_state" :min="1" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                </a-row>
+                <a-form-item label="降级 HTTP 状态码"><a-input-number v-model:value="rpcCbFormState.fallback_status" :min="100" :max="599" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item>
+                <a-form-item label="降级返回响应体 (JSON)"><a-textarea v-model:value="rpcCbFormState.fallback_body" :rows="3" @change="syncRpcFormToYaml" /></a-form-item>
+              </div>
+
+              <!-- Cors -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'Cors'">
+                <a-form-item label="允许的 Origin"><a-select v-model:value="rpcCorsFormState.allow_origins" mode="tags" style="width: 100%" placeholder="输入域名并按回车" @change="syncRpcFormToYaml" /></a-form-item>
+                <a-form-item label="允许的 HTTP 方法">
+                  <a-select v-model:value="rpcCorsFormState.allow_methods" mode="multiple" style="width: 100%" @change="syncRpcFormToYaml">
+                    <a-select-option value="GET">GET</a-select-option>
+                    <a-select-option value="POST">POST</a-select-option>
+                    <a-select-option value="PUT">PUT</a-select-option>
+                    <a-select-option value="DELETE">DELETE</a-select-option>
+                    <a-select-option value="PATCH">PATCH</a-select-option>
+                    <a-select-option value="OPTIONS">OPTIONS</a-select-option>
+                  </a-select>
+                </a-form-item>
+                <a-form-item label="允许的请求头"><a-select v-model:value="rpcCorsFormState.allow_headers" mode="tags" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item>
+                <a-form-item label="允许携带凭证">
+                  <div style="display: flex; justify-content: space-between; align-items: center">
+                    <span>Access-Control-Allow-Credentials</span>
+                    <a-switch v-model:checked="rpcCorsFormState.allow_credentials" @change="syncRpcFormToYaml" />
+                  </div>
+                </a-form-item>
+                <a-form-item label="预检缓存时间 (秒)"><a-input-number v-model:value="rpcCorsFormState.max_age" :min="0" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item>
+              </div>
+
+              <!-- GrayRelease -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'GrayRelease'">
+                <a-form-item label="匹配的灰度发布 Header 键"><a-input v-model:value="rpcGrayFormState.header_name" placeholder="例如: X-Beta-User" @change="syncRpcFormToYaml" /></a-form-item>
+              </div>
+
+              <!-- IPRestriction -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'IPRestriction'">
+                <a-form-item label="IP 白名单"><a-select v-model:value="rpcIpFormState.allow_list" mode="tags" style="width: 100%" placeholder="输入 IP 或网段并回车" @change="syncRpcFormToYaml" /></a-form-item>
+                <a-form-item label="IP 黑名单"><a-select v-model:value="rpcIpFormState.deny_list" mode="tags" style="width: 100%" placeholder="输入 IP 或网段并回车" @change="syncRpcFormToYaml" /></a-form-item>
+              </div>
+
+              <!-- RateLimit -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'RateLimit'">
+                <a-form-item label="限流算法">
+                  <a-radio-group v-model:value="rpcRateLimitFormState.algo_type" button-style="solid" style="width: 100%" @change="syncRpcFormToYaml">
+                    <a-radio-button value="TokenBucket" style="width: 50%; text-align: center">令牌桶 (TokenBucket)</a-radio-button>
+                    <a-radio-button value="SlidingWindow" style="width: 50%; text-align: center">滑动窗口 (SlidingWindow)</a-radio-button>
+                  </a-radio-group>
+                </a-form-item>
+                <a-row :gutter="16" v-if="rpcRateLimitFormState.algo_type === 'TokenBucket'">
+                  <a-col :span="12"><a-form-item label="令牌桶容量"><a-input-number v-model:value="rpcRateLimitFormState.capacity" :min="1" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                  <a-col :span="12"><a-form-item label="每秒补充速率"><a-input-number v-model:value="rpcRateLimitFormState.refill_rate" :min="1" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                </a-row>
+                <a-row :gutter="16" v-else>
+                  <a-col :span="12"><a-form-item label="时间窗口 (毫秒)"><a-input-number v-model:value="rpcRateLimitFormState.window_ms" :min="1" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                  <a-col :span="12"><a-form-item label="窗口内最大请求数"><a-input-number v-model:value="rpcRateLimitFormState.max_requests" :min="1" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item></a-col>
+                </a-row>
+                <a-form-item label="限流 Key 维度">
+                  <a-select v-model:value="rpcRateLimitFormState.key_type" style="width: 100%" @change="syncRpcFormToYaml">
+                    <a-select-option value="None">不区分请求方 (全局限流)</a-select-option>
+                    <a-select-option value="Ip">按客户端 IP 分别限流</a-select-option>
+                    <a-select-option value="Header">按特定请求头值分别限流</a-select-option>
+                  </a-select>
+                </a-form-item>
+                <a-form-item v-if="rpcRateLimitFormState.key_type === 'Header'" label="请求头名称"><a-input v-model:value="rpcRateLimitFormState.key_header_name" placeholder="例如: X-User-Id" @change="syncRpcFormToYaml" /></a-form-item>
+                <a-form-item label="限流拦截 HTTP 状态码"><a-input-number v-model:value="rpcRateLimitFormState.rejected_status" :min="100" :max="599" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item>
+                <a-form-item label="限流拦截返回响应体 (JSON)"><a-textarea v-model:value="rpcRateLimitFormState.rejected_message" :rows="3" @change="syncRpcFormToYaml" /></a-form-item>
+              </div>
+
+              <!-- Redirect -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'Redirect'">
+                <a-form-item label="重定向状态码">
+                  <a-select v-model:value="rpcRedirectFormState.status" style="width: 100%" @change="syncRpcFormToYaml">
+                    <a-select-option :value="301">301 Moved Permanently</a-select-option>
+                    <a-select-option :value="302">302 Found</a-select-option>
+                    <a-select-option :value="307">307 Temporary Redirect</a-select-option>
+                    <a-select-option :value="308">308 Permanent Redirect</a-select-option>
+                  </a-select>
+                </a-form-item>
+                <a-form-item label="重定向目标 Location"><a-input v-model:value="rpcRedirectFormState.location" placeholder="例如: https://example.com/new-path" @change="syncRpcFormToYaml" /></a-form-item>
+              </div>
+
+              <!-- RemoveRequestHeader / RemoveResponseHeader -->
+              <div v-else-if="['RemoveRequestHeader','RemoveResponseHeader'].includes(routePluginConfigDrawer.plugin?.name)">
+                <a-form-item label="要删除的 Header 键列表"><a-select v-model:value="rpcRemoveHeaderFormState.keys" mode="tags" style="width: 100%" placeholder="输入要删除的 Header 键并回车" @change="syncRpcFormToYaml" /></a-form-item>
+              </div>
+
+              <!-- RequestId -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'RequestId'">
+                <a-form-item label="注入的 Header 键名"><a-input v-model:value="rpcRequestIdFormState.header_name" placeholder="例如: X-Request-ID" @change="syncRpcFormToYaml" /></a-form-item>
+                <a-form-item label="ID 生成算法">
+                  <a-select v-model:value="rpcRequestIdFormState.algorithm" style="width: 100%" @change="syncRpcFormToYaml">
+                    <a-select-option value="uuid">标准 UUID v4 (带横杠)</a-select-option>
+                    <a-select-option value="short_uuid">短格式 UUID v4 (无横杠)</a-select-option>
+                  </a-select>
+                </a-form-item>
+              </div>
+
+              <!-- RequestSizeLimit -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'RequestSizeLimit'">
+                <a-form-item label="允许的最大请求体大小 (字节)"><a-input-number v-model:value="rpcSizeLimitFormState.max_size" :min="0" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item>
+              </div>
+
+              <!-- 通用兜底 -->
+              <div v-else>
+                <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
+              </div>
+            </div>
+          </a-tab-pane>
+
+          <!-- YAML 配置页签 -->
+          <a-tab-pane key="yaml" tab="YAML 配置">
+            <a-form-item label="YAML 参数">
+              <a-textarea
+                v-model:value="routePluginConfigDrawer.configYaml"
+                :rows="14"
+                style="font-family: monospace; font-size: 13px"
+                placeholder="# 请输入 YAML 配置"
+                @blur="handleRpcYamlBlur"
+              />
+            </a-form-item>
+          </a-tab-pane>
+        </a-tabs>
+      </a-form>
+      <template #extra>
+        <a-space>
+          <a-button @click="closeRoutePluginConfigDrawer">取消</a-button>
+          <a-button type="primary" :loading="routePluginConfigDrawer.saving" @click="handleRoutePluginConfigSubmit">保存配置</a-button>
+        </a-space>
+      </template>
+    </a-drawer>
+
+
+    <!-- 创建/编辑路由的抽屉表单 -->
+    <a-drawer
+      :title="drawerState.isEdit ? '编辑路由' : '创建路由'"
+      placement="right"
+      width="640"
+      :open="drawerState.visible"
+      @close="closeDrawer"
+    >
+      <a-form :model="formState" layout="vertical" ref="formRef">
+        <!-- 路由名称 -->
+        <a-form-item
+          name="name"
+          label="路由名称"
+          tooltip="英文、数字、中划线组成，且不能以中划线开头 or 结尾，长度在 63 个字符以内"
+          :rules="[
+            { required: true, message: '请输入路由名称' },
+            { pattern: /^[a-z0-9][a-z0-9.-]*$/, message: '仅支持小写英文、数字和中划线' }
+          ]"
+        >
+          <a-input v-model:value="formState.name" placeholder="请输入路由名称，如 custom-api" :disabled="drawerState.isEdit" />
+        </a-form-item>
+
+        <!-- 关联域名 -->
+        <a-form-item
+          name="domains"
+          label="关联域名"
+        >
+          <a-select
+            v-model:value="formState.domains"
+            mode="multiple"
+            placeholder="请选择关联域名，留空表示关联所有域名"
+            style="width: 100%"
+          >
+            <a-select-option value="galax.com">galax.com</a-select-option>
+            <a-select-option value="api.galax.com">api.galax.com</a-select-option>
+          </a-select>
+        </a-form-item>
+
+        <!-- 路径匹配配置 (支持多路径，无匹配类型选择，支持动态增减) -->
+        <a-form-item label="匹配路径 (支持多路径 OR 匹配)" required>
+          <div v-for="(_, index) in formState.paths" :key="index" style="display: flex; gap: 8px; align-items: center; margin-bottom: 8px">
+            <a-input v-model:value="formState.paths[index]" placeholder="以 / 开头，支持通配符，如 /api/** 或 /user" style="flex: 1" />
+            <a-button type="link" danger @click="removePath(index)" :disabled="formState.paths.length === 1" style="padding: 0">
+              <template #icon><DeleteOutlined /></template>
+            </a-button>
+          </div>
+          <div>
+            <span class="add-param-btn" @click="addPath">
+              <PlusOutlined style="margin-right: 4px" />路径
+            </span>
+          </div>
+        </a-form-item>
+
+        <!-- 方法 (Method) -->
+        <a-form-item name="methods" label="方法（Method）">
+          <a-select
+            v-model:value="formState.methods"
+            mode="multiple"
+            placeholder="方法匹配值，可多选，不填则匹配所有的HTTP方法"
+            style="width: 100%"
+          >
+            <a-select-option value="GET">GET</a-select-option>
+            <a-select-option value="POST">POST</a-select-option>
+            <a-select-option value="PUT">PUT</a-select-option>
+            <a-select-option value="DELETE">DELETE</a-select-option>
+            <a-select-option value="PATCH">PATCH</a-select-option>
+          </a-select>
+        </a-form-item>
+
+        <!-- 请求头 (Header) -->
+        <a-form-item label="请求头（Header）" tooltip="配置请求头匹配规则">
+          <div class="factor-table">
+            <a-row class="factor-header" :gutter="8">
+              <a-col :span="9">Key</a-col>
+              <a-col :span="6">条件</a-col>
+              <a-col :span="7">值</a-col>
+              <a-col :span="2" style="text-align: center">操作</a-col>
+            </a-row>
+            <div v-if="formState.headers.length === 0" class="factor-empty">
+              <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
+            </div>
+            <a-row v-else v-for="(item, index) in formState.headers" :key="index" class="factor-row" :gutter="8">
+              <a-col :span="9">
+                <a-input v-model:value="item.key" placeholder="请输入 Key" />
+              </a-col>
+              <a-col :span="6">
+                <a-select v-model:value="item.matchType" style="width: 100%">
+                  <a-select-option value="PRE">前缀匹配</a-select-option>
+                  <a-select-option value="EQUAL">精确匹配</a-select-option>
+                  <a-select-option value="REGULAR">正则匹配</a-select-option>
+                </a-select>
+              </a-col>
+              <a-col :span="7">
+                <a-input v-model:value="item.matchValue" placeholder="请输入值" />
+              </a-col>
+              <a-col :span="2" style="text-align: center">
+                <a-button type="link" danger @click="removeHeader(index)" style="padding: 0">
+                  <template #icon><DeleteOutlined /></template>
+                </a-button>
+              </a-col>
+            </a-row>
+          </div>
+          <div style="margin-top: 8px">
+            <span class="add-param-btn" @click="addHeader">
+              <PlusOutlined style="margin-right: 4px" />参数
+            </span>
+          </div>
+        </a-form-item>
+
+        <!-- 前缀裁剪级数 (Strip Prefix) -->
+        <a-form-item label="裁剪前缀级数 (Strip Prefix)" tooltip="从前向后裁剪掉请求路径的前 N 级。例如设置为 1 时，请求 /api/v1/user 转发到后端将变为 /v1/user。">
+          <a-input-number v-model:value="formState.stripPrefix" :min="0" style="width: 100%" placeholder="请输入裁剪前缀级数，如 1" />
+        </a-form-item>
+
+        <!-- 指定位置裁剪级数 (Strip Index) -->
+        <a-form-item label="裁剪指定级数 (Strip Index)" tooltip="裁剪掉请求路径中的第 N 级（从1开始计算）。例如设置为 2 时，请求 /api/v1/user 裁剪第2级（v1）转发到后端将变为 /api/user。">
+          <a-input-number v-model:value="formState.stripIndex" :min="0" style="width: 100%" placeholder="请输入指定裁剪路径级数，如 2" />
+        </a-form-item>
+
+        <!-- 连接超时时间 (Timeout) -->
+        <a-form-item label="连接超时时间 (秒)" tooltip="覆盖全局空闲连接超时时间。留空则使用网关默认值。">
+          <a-input-number v-model:value="formState.timeout" :min="1" style="width: 100%" placeholder="请输入路由级连接超时时间（秒），如 60" />
+        </a-form-item>
+
+        <!-- 目标服务类型 -->
+        <a-form-item label="目标服务类型">
+          <a-radio-group v-model:value="formState.upstreamType">
+            <a-radio value="lb">服务发现 (负载均衡)</a-radio>
+            <a-radio value="direct">静态直连 (物理地址/外部域名)</a-radio>
+          </a-radio-group>
+        </a-form-item>
+
+        <!-- 服务发现模式下的下拉框 -->
+        <a-form-item
+          v-if="formState.upstreamType === 'lb'"
+          label="目标微服务"
+          name="serviceName"
+          required
+          :rules="[{ required: true, message: '请选择目标微服务' }]"
+        >
+          <a-select
+            v-model:value="formState.serviceName"
+            placeholder="请选择目标微服务"
+            style="width: 100%"
+          >
+            <a-select-option v-for="svc in allServices" :key="svc.name" :value="svc.name">
+              {{ svc.name }} (端口: {{ svc.port }})
+            </a-select-option>
+          </a-select>
+        </a-form-item>
+
+        <!-- 静态直连模式下的输入框 -->
+        <a-form-item
+          v-if="formState.upstreamType === 'direct'"
+          label="目标直连地址"
+          name="directHost"
+          required
+          :rules="[{ required: true, message: '请输入直连物理地址或域名' }]"
+          tooltip="支持具体的后端节点 IP:Port（如 192.168.1.10:8080）或外部域名（如 http://api.external.com）"
+        >
+          <a-input v-model:value="formState.directHost" placeholder="例如: 127.0.0.1:8080 或 http://api.external.com" />
+        </a-form-item>
+
+        <!-- WebSocket 协议升级勾选 -->
+        <a-form-item label="协议类型">
+          <a-checkbox v-model:checked="formState.isWebsocket">WebSocket 协议升级 (Websocket 转发模式)</a-checkbox>
+        </a-form-item>
+      </a-form>
+      <template #extra>
+        <a-space>
+          <a-button @click="closeDrawer">取消</a-button>
+          <a-button type="primary" @click="handleDrawerSubmit">确认</a-button>
+        </a-space>
+      </template>
+    </a-drawer>
+  </div>
+</template>
+
+<script lang="ts" setup>
+import { onMounted, reactive, ref } from 'vue';
+import { message, Empty } from 'ant-design-vue';
+import { RedoOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons-vue';
+import request from '../../utils/request';
+import * as jsYaml from 'js-yaml';
+
+const loading = ref(false);
+const expandedRowKeys = ref<string[]>([]);
+const rawDataSource = ref<any[]>([]);
+const filteredDataSource = ref<any[]>([]);
+const enabledWasmPlugins = ref<any[]>([]);
+
+const nameOptions = ref<{ label: string; value: string }[]>([]);
+const domainOptions = ref<{ label: string; value: string }[]>([]);
+const serviceOptions = ref<{ label: string; value: string }[]>([]);
+const allServices = ref<any[]>([]);
+
+const filterState = reactive({
+  names: [] as string[],
+  domains: [] as string[],
+  services: [] as string[]
+});
+
+const columns = [
+  { title: '路由名称', dataIndex: 'name', key: 'name', width: 180 },
+  { title: '关联域名', dataIndex: 'domains', key: 'domains' },
+  { title: '匹配路径', dataIndex: 'paths', key: 'paths', width: 150 },
+  { title: '目标服务', dataIndex: 'services', key: 'services' },
+  { title: '路由状态', dataIndex: 'status', key: 'status', width: 100 },
+  { title: '操作', key: 'action', width: 170 }
+];
+
+const pluginColumns = [
+  { title: '插件名称', dataIndex: 'title', key: 'title', width: 200 },
+  { title: '插件描述', dataIndex: 'description', key: 'description' }
+];
+
+const drawerState = reactive({
+  visible: false,
+  isEdit: false,
+  editName: ''
+});
+
+const formRef = ref();
+const formState = reactive({
+  name: '',
+  domains: [] as string[],
+  paths: ['/api'] as string[],
+  methods: [] as string[],
+  headers: [] as { key: string; matchType: string; matchValue: string }[],
+  stripPrefix: 1 as number | null,
+  stripIndex: null as number | null,
+  timeout: null as number | null,
+  upstreamType: 'lb' as 'lb' | 'direct',
+  serviceName: '',
+  directHost: '',
+  isWebsocket: false
+});
+
+const fetchRoutes = async () => {
+  loading.value = true;
+  try {
+    // 优先加载完服务发现中的全部微服务列表
+    await fetchServices();
+
+    const res = await request.get('/routes') as any[];
+    rawDataSource.value = res || [];
+
+    nameOptions.value = rawDataSource.value.map((item) => ({ label: item.name, value: item.name }));
+    
+    const domains = new Set<string>();
+    const services = new Set<string>();
+    
+    // 1. 提取当前路由里已有的全部服务/直连目标
+    rawDataSource.value.forEach((item) => {
+      item.domains?.forEach((d: string) => domains.add(d));
+      if (item.upstreamType === 'lb' && item.serviceName) {
+        services.add(item.serviceName);
+      } else if (item.upstreamType === 'direct' && item.directHost) {
+        services.add(item.directHost);
+      } else if (item.services) {
+        item.services.forEach((s: any) => services.add(s.name));
+      }
+    });
+
+    // 2. 将服务发现中的所有微服务并入服务筛选选项，做去重并集
+    allServices.value.forEach((s) => {
+      if (s.name) {
+        services.add(s.name);
+      }
+    });
+
+    domainOptions.value = Array.from(domains).map((d) => ({ label: d, value: d }));
+    serviceOptions.value = Array.from(services).map((s) => ({ label: s, value: s }));
+
+    const plugins = await request.get('/plugins') as any[];
+    enabledWasmPlugins.value = plugins || [];
+
+    handleSearch();
+  } catch (error) {
+    message.error('加载路由列表失败');
+  } finally {
+    loading.value = false;
+  }
+};
+
+const handleSearch = () => {
+  let list = [...rawDataSource.value];
+  if (filterState.names.length > 0) {
+    list = list.filter((r) => filterState.names.includes(r.name));
+  }
+  if (filterState.domains.length > 0) {
+    list = list.filter((r) => r.domains?.some((d: string) => filterState.domains.includes(d)));
+  }
+  if (filterState.services.length > 0) {
+    list = list.filter((r) => {
+      if (r.upstreamType === 'lb' && r.serviceName) {
+        return filterState.services.includes(r.serviceName);
+      } else if (r.upstreamType === 'direct' && r.directHost) {
+        return filterState.services.includes(r.directHost);
+      } else if (r.services) {
+        return r.services.some((s: any) => filterState.services.includes(s.name));
+      }
+      return false;
+    });
+  }
+  filteredDataSource.value = list;
+};
+
+const handleReset = () => {
+  filterState.names = [];
+  filterState.domains = [];
+  filterState.services = [];
+  handleSearch();
+};
+
+const getEnabledPlugins = (_record: any) => {
+  // 已通过路由插件配置抽屉单独管理，此处展开行暂保留空实现
+  return [];
+};
+
+// ==================== 路由级插件配置 ====================
+const routePluginDrawer = ref({
+  visible: false,
+  loading: false,
+  routeName: '',
+  activeCategory: 'all',
+  allPlugins: [] as any[],
+  filteredPlugins: [] as any[]
+});
+
+const routePluginConfigDrawer = ref({
+  visible: false,
+  saving: false,
+  plugin: null as any,
+  enabled: false,
+  priority: 0,
+  configYaml: '',
+  activeTabKey: 'form',
+  isYamlValid: true
+});
+
+const filterRoutePlugins = () => {
+  const cat = routePluginDrawer.value.activeCategory;
+  if (cat === 'all') {
+    routePluginDrawer.value.filteredPlugins = [...routePluginDrawer.value.allPlugins];
+  } else {
+    routePluginDrawer.value.filteredPlugins = routePluginDrawer.value.allPlugins.filter(p => p.category === cat);
+  }
+};
+
+const showRoutePluginDrawer = async (record: any) => {
+  routePluginDrawer.value.visible = true;
+  routePluginDrawer.value.routeName = record.name;
+  routePluginDrawer.value.activeCategory = 'all';
+  routePluginDrawer.value.loading = true;
+  try {
+    const plugins = await request.get(`/routes/${record.name}/plugins`) as any[];
+    routePluginDrawer.value.allPlugins = plugins || [];
+    filterRoutePlugins();
+  } catch (e) {
+    message.error('加载路由插件列表失败');
+  } finally {
+    routePluginDrawer.value.loading = false;
+  }
+};
+
+const closeRoutePluginDrawer = () => {
+  routePluginDrawer.value.visible = false;
+};
+
+const showRoutePluginConfigDrawer = (plugin: any) => {
+  routePluginConfigDrawer.value.plugin = plugin;
+  routePluginConfigDrawer.value.enabled = plugin.enabled;
+  routePluginConfigDrawer.value.priority = plugin.priority !== undefined ? plugin.priority : 0;
+  routePluginConfigDrawer.value.activeTabKey = 'form';
+  routePluginConfigDrawer.value.isYamlValid = true;
+
+  // 载入默认 YAML（若已配置则回显，否则按插件类型生成默认值）
+  let defaultYaml = '';
+  if (['AddRequestHeader','AddResponseHeader','SetRequestHeader','SetResponseHeader'].includes(plugin.name)) {
+    defaultYaml = `headers:\n  X-Custom-Header: value`;
+  } else if (plugin.name === 'ApiSignature') {
+    defaultYaml = `clock_skew_seconds: 300\napp_secrets:\n  my_app_key: my_app_secret`;
+  } else if (plugin.name === 'CircuitBreaker') {
+    defaultYaml = `failure_rate_threshold: 0.5\nslow_call_rate_threshold: 0.5\nslow_call_duration_ms: 1000\nsliding_window_size: 20\nminimum_number_of_calls: 10\nwait_duration_in_open_state: 15\nfallback_status: 503\nfallback_body: ''`;
+  } else if (plugin.name === 'Cors') {
+    defaultYaml = `allow_origins:\n  - '*'\nallow_methods:\n  - GET\n  - POST\nallow_headers:\n  - Content-Type\nallow_credentials: true\nmax_age: 3600`;
+  } else if (plugin.name === 'GrayRelease') {
+    defaultYaml = `header_name: X-Beta-User`;
+  } else if (plugin.name === 'IPRestriction') {
+    defaultYaml = `allow_list:\n  - 127.0.0.1\ndeny_list: []`;
+  } else if (plugin.name === 'RateLimit') {
+    defaultYaml = `algorithm:\n  type: TokenBucket\n  capacity: 100\n  refill_rate: 10\nkey:\n  type: Ip\nrejected_status: 429\nrejected_message: '{"error": "Too Many Requests"}'`;
+  } else if (plugin.name === 'Redirect') {
+    defaultYaml = `status: 302\nlocation: https://example.com`;
+  } else if (['RemoveRequestHeader','RemoveResponseHeader'].includes(plugin.name)) {
+    defaultYaml = `keys:\n  - Authorization`;
+  } else if (plugin.name === 'RequestId') {
+    defaultYaml = `header_name: X-Request-ID\nalgorithm: uuid`;
+  } else if (plugin.name === 'RequestSizeLimit') {
+    defaultYaml = `max_size: 1048576`;
+  }
+
+  routePluginConfigDrawer.value.configYaml = plugin.configYaml || defaultYaml;
+  // 初始化表单字段
+  syncRpcYamlToForm(routePluginConfigDrawer.value.configYaml, plugin.name);
+  routePluginConfigDrawer.value.visible = true;
+};
+
+const closeRoutePluginConfigDrawer = () => {
+  routePluginConfigDrawer.value.visible = false;
+};
+
+const handleRoutePluginTabChange = (key: string) => {
+  const pluginName = routePluginConfigDrawer.value.plugin?.name;
+  if (!pluginName) return;
+  if (key === 'form') {
+    syncRpcYamlToForm(routePluginConfigDrawer.value.configYaml, pluginName);
+  } else {
+    syncRpcFormToYaml();
+  }
+};
+
+const handleRpcYamlBlur = () => {
+  const pluginName = routePluginConfigDrawer.value.plugin?.name;
+  if (pluginName) syncRpcYamlToForm(routePluginConfigDrawer.value.configYaml, pluginName);
+};
+
+// 路由插件各专属表单状态
+const rpcHeadersFormState = reactive({ items: [] as { key: string; value: string }[] });
+const rpcApiSigFormState = reactive({ clock_skew_seconds: 300, app_secrets: [] as { key: string; value: string }[] });
+const rpcCbFormState = reactive({
+  failure_rate_threshold: 0.5, slow_call_rate_threshold: 0.5,
+  slow_call_duration_ms: 1000, sliding_window_size: 20,
+  minimum_number_of_calls: 10, wait_duration_in_open_state: 15,
+  fallback_status: 503, fallback_body: ''
+});
+const rpcCorsFormState = reactive({
+  allow_origins: [] as string[], allow_methods: [] as string[],
+  allow_headers: [] as string[], allow_credentials: true, max_age: 3600
+});
+const rpcGrayFormState = reactive({ header_name: 'X-Beta-User' });
+const rpcIpFormState = reactive({ allow_list: [] as string[], deny_list: [] as string[] });
+const rpcRateLimitFormState = reactive({
+  algo_type: 'TokenBucket', capacity: 100, refill_rate: 10,
+  window_ms: 1000, max_requests: 10,
+  key_type: 'None', key_header_name: '',
+  rejected_status: 429, rejected_message: '{"error": "Too Many Requests"}'
+});
+const rpcRedirectFormState = reactive({ status: 302, location: '' });
+const rpcRemoveHeaderFormState = reactive({ keys: [] as string[] });
+const rpcRequestIdFormState = reactive({ header_name: 'X-Request-ID', algorithm: 'uuid' });
+const rpcSizeLimitFormState = reactive({ max_size: 1048576 });
+
+// 表单 → YAML 同步
+const syncRpcFormToYaml = () => {
+  const name = routePluginConfigDrawer.value.plugin?.name;
+  if (!name) return;
+  let obj: any = {};
+  if (['AddRequestHeader','AddResponseHeader','SetRequestHeader','SetResponseHeader'].includes(name)) {
+    obj = { headers: Object.fromEntries(rpcHeadersFormState.items.map(i => [i.key, i.value])) };
+  } else if (name === 'ApiSignature') {
+    obj = { clock_skew_seconds: rpcApiSigFormState.clock_skew_seconds, app_secrets: Object.fromEntries(rpcApiSigFormState.app_secrets.map(i => [i.key, i.value])) };
+  } else if (name === 'CircuitBreaker') {
+    obj = { ...rpcCbFormState };
+  } else if (name === 'Cors') {
+    obj = { ...rpcCorsFormState };
+  } else if (name === 'GrayRelease') {
+    obj = { header_name: rpcGrayFormState.header_name };
+  } else if (name === 'IPRestriction') {
+    obj = { allow_list: [...rpcIpFormState.allow_list], deny_list: [...rpcIpFormState.deny_list] };
+  } else if (name === 'RateLimit') {
+    const algoKey = rpcRateLimitFormState.algo_type === 'TokenBucket'
+      ? { type: 'TokenBucket', capacity: rpcRateLimitFormState.capacity, refill_rate: rpcRateLimitFormState.refill_rate }
+      : { type: 'SlidingWindow', window_ms: rpcRateLimitFormState.window_ms, max_requests: rpcRateLimitFormState.max_requests };
+    const keyObj: any = rpcRateLimitFormState.key_type === 'None' ? null
+      : rpcRateLimitFormState.key_type === 'Header'
+        ? { type: 'Header', name: rpcRateLimitFormState.key_header_name }
+        : { type: rpcRateLimitFormState.key_type };
+    obj = { algorithm: algoKey, ...(keyObj ? { key: keyObj } : {}), rejected_status: rpcRateLimitFormState.rejected_status, rejected_message: rpcRateLimitFormState.rejected_message };
+  } else if (name === 'Redirect') {
+    obj = { status: rpcRedirectFormState.status, location: rpcRedirectFormState.location };
+  } else if (['RemoveRequestHeader','RemoveResponseHeader'].includes(name)) {
+    obj = { keys: [...rpcRemoveHeaderFormState.keys] };
+  } else if (name === 'RequestId') {
+    obj = { header_name: rpcRequestIdFormState.header_name, algorithm: rpcRequestIdFormState.algorithm };
+  } else if (name === 'RequestSizeLimit') {
+    obj = { max_size: rpcSizeLimitFormState.max_size };
+  }
+  try {
+    routePluginConfigDrawer.value.configYaml = jsYaml.dump(obj, { indent: 2 });
+    routePluginConfigDrawer.value.isYamlValid = true;
+  } catch { /* ignore */ }
+};
+
+// YAML → 表单同步
+const syncRpcYamlToForm = (yamlStr: string, pluginName: string) => {
+  try {
+    const obj = jsYaml.load(yamlStr) as any;
+    routePluginConfigDrawer.value.isYamlValid = true;
+    if (['AddRequestHeader','AddResponseHeader','SetRequestHeader','SetResponseHeader'].includes(pluginName)) {
+      rpcHeadersFormState.items = Object.entries(obj?.headers || {}).map(([k, v]) => ({ key: k, value: String(v) }));
+    } else if (pluginName === 'ApiSignature') {
+      rpcApiSigFormState.clock_skew_seconds = obj?.clock_skew_seconds ?? 300;
+      rpcApiSigFormState.app_secrets = Object.entries(obj?.app_secrets || {}).map(([k, v]) => ({ key: k, value: String(v) }));
+    } else if (pluginName === 'CircuitBreaker') {
+      Object.assign(rpcCbFormState, { failure_rate_threshold: obj?.failure_rate_threshold ?? 0.5, slow_call_rate_threshold: obj?.slow_call_rate_threshold ?? 0.5, slow_call_duration_ms: obj?.slow_call_duration_ms ?? 1000, sliding_window_size: obj?.sliding_window_size ?? 20, minimum_number_of_calls: obj?.minimum_number_of_calls ?? 10, wait_duration_in_open_state: obj?.wait_duration_in_open_state ?? 15, fallback_status: obj?.fallback_status ?? 503, fallback_body: obj?.fallback_body ?? '' });
+    } else if (pluginName === 'Cors') {
+      Object.assign(rpcCorsFormState, { allow_origins: obj?.allow_origins ?? [], allow_methods: obj?.allow_methods ?? [], allow_headers: obj?.allow_headers ?? [], allow_credentials: obj?.allow_credentials ?? true, max_age: obj?.max_age ?? 3600 });
+    } else if (pluginName === 'GrayRelease') {
+      rpcGrayFormState.header_name = obj?.header_name ?? 'X-Beta-User';
+    } else if (pluginName === 'IPRestriction') {
+      rpcIpFormState.allow_list = obj?.allow_list ?? [];
+      rpcIpFormState.deny_list = obj?.deny_list ?? [];
+    } else if (pluginName === 'RateLimit') {
+      const algo = obj?.algorithm || {};
+      rpcRateLimitFormState.algo_type = algo.type === 'SlidingWindow' ? 'SlidingWindow' : 'TokenBucket';
+      rpcRateLimitFormState.capacity = algo.capacity ?? 100;
+      rpcRateLimitFormState.refill_rate = algo.refill_rate ?? 10;
+      rpcRateLimitFormState.window_ms = algo.window_ms ?? 1000;
+      rpcRateLimitFormState.max_requests = algo.max_requests ?? 10;
+      const key = obj?.key;
+      rpcRateLimitFormState.key_type = key ? (key.type ?? 'None') : 'None';
+      rpcRateLimitFormState.key_header_name = key?.name ?? '';
+      rpcRateLimitFormState.rejected_status = obj?.rejected_status ?? 429;
+      rpcRateLimitFormState.rejected_message = obj?.rejected_message ?? '';
+    } else if (pluginName === 'Redirect') {
+      rpcRedirectFormState.status = obj?.status ?? 302;
+      rpcRedirectFormState.location = obj?.location ?? '';
+    } else if (['RemoveRequestHeader','RemoveResponseHeader'].includes(pluginName)) {
+      rpcRemoveHeaderFormState.keys = obj?.keys ?? [];
+    } else if (pluginName === 'RequestId') {
+      rpcRequestIdFormState.header_name = obj?.header_name ?? 'X-Request-ID';
+      rpcRequestIdFormState.algorithm = obj?.algorithm ?? 'uuid';
+    } else if (pluginName === 'RequestSizeLimit') {
+      rpcSizeLimitFormState.max_size = obj?.max_size ?? 1048576;
+    }
+  } catch {
+    routePluginConfigDrawer.value.isYamlValid = false;
+  }
+};
+
+const handleRoutePluginConfigSubmit = async () => {
+  const routeName = routePluginDrawer.value.routeName;
+  const pluginName = routePluginConfigDrawer.value.plugin?.name;
+  if (!routeName || !pluginName) return;
+
+  // 若当前在表单 Tab，先同步至 YAML
+  if (routePluginConfigDrawer.value.activeTabKey === 'form') {
+    syncRpcFormToYaml();
+  }
+
+  routePluginConfigDrawer.value.saving = true;
+  try {
+    await request.put(`/routes/${routeName}/plugins/${pluginName}`, {
+      enabled: routePluginConfigDrawer.value.enabled,
+      configYaml: routePluginConfigDrawer.value.configYaml,
+      priority: routePluginConfigDrawer.value.priority
+    });
+    message.success('路由插件配置保存成功');
+    closeRoutePluginConfigDrawer();
+    // 刷新插件列表
+    const plugins = await request.get(`/routes/${routeName}/plugins`) as any[];
+    routePluginDrawer.value.allPlugins = plugins || [];
+    filterRoutePlugins();
+  } catch (e) {
+    message.error('保存路由插件配置失败');
+  } finally {
+    routePluginConfigDrawer.value.saving = false;
+  }
+};
+
+const handleDelete = async (name: string) => {
+  try {
+    await request.delete(`/routes/${name}`);
+    message.success('删除路由成功');
+    fetchRoutes();
+  } catch (error) {
+    message.error('删除路由失败');
+  }
+};
+
+const addHeader = () => {
+  formState.headers.push({ key: '', matchType: 'EQUAL', matchValue: '' });
+};
+
+const removeHeader = (index: number) => {
+  formState.headers.splice(index, 1);
+};
+
+const addPath = () => {
+  formState.paths.push('');
+};
+
+const removePath = (index: number) => {
+  if (formState.paths.length > 1) {
+    formState.paths.splice(index, 1);
+  }
+};
+
+
+
+const fetchServices = async () => {
+  try {
+    const res = await request.get('/services') as any[];
+    allServices.value = res || [];
+  } catch (error) {
+    console.error('加载服务列表失败', error);
+  }
+};
+
+const showCreateDrawer = () => {
+  drawerState.visible = true;
+  drawerState.isEdit = false;
+  
+  formState.name = '';
+  formState.domains = [];
+  formState.paths = [''];
+  formState.methods = [];
+  formState.headers = [];
+  formState.stripPrefix = null;
+  formState.stripIndex = null;
+  formState.timeout = null;
+  formState.upstreamType = 'lb';
+  formState.serviceName = '';
+  formState.directHost = '';
+  formState.isWebsocket = false;
+};
+
+const showEditDrawer = (record: any) => {
+  drawerState.visible = true;
+  drawerState.isEdit = true;
+  drawerState.editName = record.name;
+  
+  formState.name = record.name;
+  formState.domains = record.domains ? [...record.domains] : [];
+  formState.paths = record.paths && record.paths.length > 0 ? [...record.paths] : ['/'];
+  formState.methods = record.methods ? [...record.methods] : [];
+  formState.headers = record.headers ? JSON.parse(JSON.stringify(record.headers)) : [];
+  formState.stripPrefix = record.stripPrefix !== undefined ? record.stripPrefix : null;
+  formState.stripIndex = record.stripIndex !== undefined ? record.stripIndex : null;
+  formState.timeout = record.timeout !== undefined ? record.timeout : null;
+  
+  formState.upstreamType = record.upstreamType || 'lb';
+  formState.serviceName = record.serviceName || '';
+  formState.directHost = record.directHost || '';
+  formState.isWebsocket = !!record.isWebsocket;
+};
+
+const closeDrawer = () => {
+  drawerState.visible = false;
+};
+
+const handleDrawerSubmit = async () => {
+  try {
+    await formRef.value.validate();
+
+    const payload = {
+      name: formState.name,
+      domains: [...formState.domains],
+      paths: formState.paths.filter(p => p.trim() !== ''),
+      status: '已生效',
+      methods: [...formState.methods],
+      headers: JSON.parse(JSON.stringify(formState.headers)),
+      stripPrefix: formState.stripPrefix,
+      stripIndex: formState.stripIndex,
+      timeout: formState.timeout,
+      upstreamType: formState.upstreamType,
+      serviceName: formState.upstreamType === 'lb' ? formState.serviceName : '',
+      directHost: formState.upstreamType === 'direct' ? formState.directHost : '',
+      isWebsocket: formState.isWebsocket
+    };
+    
+    if (drawerState.isEdit) {
+      await request.put(`/routes/${drawerState.editName}`, payload);
+      message.success('修改路由成功');
+    } else {
+      await request.post('/routes', payload);
+      message.success('创建路由成功');
+    }
+    
+    closeDrawer();
+    fetchRoutes();
+  } catch (err: any) {
+    console.error(err);
+    if (err.response && err.response.data && err.response.data.message) {
+      message.error(err.response.data.message);
+    } else {
+      message.error(drawerState.isEdit ? '修改路由失败' : '创建路由失败');
+    }
+  }
+};
+
+onMounted(() => {
+  fetchRoutes();
+  fetchServices();
+});
+</script>
+
+<style scoped>
+.search-form {
+  background: #fafafa;
+  padding: 24px 24px 0 24px;
+  border-radius: 8px;
+  margin-bottom: 24px;
+  border: 1px solid #f0f0f0;
+}
+
+/* 完美还原 React 版 FactorGroup 的表格样式 */
+.factor-table {
+  border: 1px solid #f0f0f0;
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.factor-header {
+  background: #fafafa;
+  padding: 8px 12px;
+  font-weight: bold;
+  border-bottom: 1px solid #e8e8e8;
+  font-size: 13px;
+  color: rgba(0, 0, 0, 0.85);
+}
+
+.factor-row {
+  padding: 8px 12px;
+  border-bottom: 1px solid #f0f0f0;
+  align-items: center;
+}
+
+.factor-row:last-child {
+  border-bottom: none;
+}
+
+/* 暂无数据面板微调，保持其轻量与紧凑 */
+.factor-empty {
+  padding: 16px 0;
+  text-align: center;
+  background: #fff;
+}
+
+.factor-empty :deep(.ant-empty-image) {
+  height: 40px;
+  margin-bottom: 8px;
+}
+
+/* 还原极简蓝色 '+ 参数' 按钮布局 */
+.add-param-btn {
+  color: #1890ff;
+  cursor: pointer;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  user-select: none;
+  transition: color 0.3s;
+}
+
+.add-param-btn:hover {
+  color: #40a9ff;
+}
+</style>

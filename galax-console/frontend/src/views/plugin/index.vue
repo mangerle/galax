@@ -8,14 +8,13 @@
           <!-- 插件分类页签 -->
           <a-radio-group v-model:value="activeCategory" button-style="solid" @change="handleCategoryChange">
             <a-radio-button value="all">全部</a-radio-button>
-            <a-radio-button value="auth">认证授权 (Auth)</a-radio-button>
-            <a-radio-button value="security">安全防护 (Security)</a-radio-button>
-            <a-radio-button value="traffic">流量控制 (Traffic)</a-radio-button>
+            <a-radio-button value="auth">认证授权</a-radio-button>
+            <a-radio-button value="security">安全防护</a-radio-button>
+            <a-radio-button value="traffic">流量控制</a-radio-button>
           </a-radio-group>
         </a-col>
         <a-col :span="12" style="text-align: right">
           <a-space>
-            <a-button type="primary" @click="showCreateDrawer">添加自定义插件</a-button>
             <a-button @click="fetchPlugins">
               <template #icon><RedoOutlined /></template>
             </a-button>
@@ -57,90 +56,15 @@
             <!-- 底栏动作槽 -->
             <template #actions>
               <a-button type="link" size="small" @click="showConfigureDrawer(plugin)">配置</a-button>
-              <a-popconfirm
-                v-if="!plugin.builtIn"
-                title="确定卸载此自定义插件吗？"
-                ok-text="确认"
-                cancel-text="取消"
-                @confirm="handleDelete(plugin.name)"
-              >
-                <a-button type="link" size="small" danger>卸载</a-button>
-              </a-popconfirm>
-              <span v-else class="action-placeholder">Built-in</span>
             </template>
           </a-card>
         </a-col>
       </a-row>
     </a-spin>
 
-    <!-- 1. 添加/编辑 Wasm 插件抽屉 -->
-    <a-drawer
-      :title="pluginDrawerState.isEdit ? '编辑自定义插件' : '添加自定义插件'"
-      placement="right"
-      width="560"
-      :open="pluginDrawerState.visible"
-      @close="closePluginDrawer"
-    >
-      <a-form :model="pluginFormState" ref="pluginFormRef" layout="vertical">
-        <a-form-item
-          name="name"
-          label="插件标识 (Unique Key)"
-          :rules="[
-            { required: true, message: '请输入插件英文标识' },
-            { pattern: /^[a-z0-9][a-z0-9.-]*$/, message: '仅支持小写字母、数字和中划线' }
-          ]"
-        >
-          <a-input v-model:value="pluginFormState.name" placeholder="例如: ip-restriction" :disabled="pluginDrawerState.isEdit" />
-        </a-form-item>
-        <a-form-item
-          name="title"
-          label="插件中文名称"
-          :rules="[{ required: true, message: '请输入插件中文名称' }]"
-        >
-          <a-input v-model:value="pluginFormState.title" placeholder="例如: IP 访问控制" />
-        </a-form-item>
-        <a-form-item
-          name="category"
-          label="插件分类"
-          :rules="[{ required: true, message: '请选择插件分类' }]"
-        >
-          <a-select v-model:value="pluginFormState.category" placeholder="请选择分类">
-            <a-select-option value="auth">认证授权 (Auth)</a-select-option>
-            <a-select-option value="security">安全防护 (Security)</a-select-option>
-            <a-select-option value="traffic">流量控制 (Traffic)</a-select-option>
-          </a-select>
-        </a-form-item>
-        <a-form-item
-          name="image"
-          label="Wasm 镜像地址"
-          :rules="[{ required: true, message: '请输入 OCI 镜像地址' }]"
-        >
-          <a-input v-model:value="pluginFormState.image" placeholder="例如: registry.cn-hangzhou.aliyuncs.com/galax/ip-restriction:v1.0" />
-        </a-form-item>
-        <a-form-item
-          name="priority"
-          label="执行优先级"
-          :rules="[{ required: true, message: '请输入优先级' }]"
-        >
-          <a-input-number v-model:value="pluginFormState.priority" :min="1" :max="10000" style="width: 100%" />
-        </a-form-item>
-        <a-form-item
-          name="description"
-          label="插件功能描述"
-          :rules="[{ required: true, message: '请输入插件描述' }]"
-        >
-          <a-textarea v-model:value="pluginFormState.description" :rows="3" placeholder="简要描述插件的功能作用..." />
-        </a-form-item>
-      </a-form>
-      <template #extra>
-        <a-space>
-          <a-button @click="closePluginDrawer">取消</a-button>
-          <a-button type="primary" @click="handlePluginSubmit">确认</a-button>
-        </a-space>
-      </template>
-    </a-drawer>
 
-    <!-- 2. 策略具体规则配置抽屉 (1:1 还原表单配置与 YAML 配置双向切换与生成的 Premium 质感) -->
+
+    <!-- 2. 策略具体规则配置抽屉 -->
     <a-drawer
       title="配置策略插件"
       placement="right"
@@ -160,6 +84,11 @@
             <span>是否在网关全局激活此策略插件</span>
             <a-switch v-model:checked="configFormState.enabled" />
           </div>
+        </a-form-item>
+
+        <!-- 执行优先级 (order) -->
+        <a-form-item label="执行优先级 (order)" tooltip="控制全局策略插件的执行顺序。数值越小越优先执行。默认路由级插件的优先级为 0，若希望全局插件在路由插件之前执行，建议将其设置为负数（如 -100）。">
+          <a-input-number v-model:value="configFormState.priority" style="width: 100%" placeholder="请输入优先级数值，例如 -100" />
         </a-form-item>
 
         <!-- 页签切换：表单配置 vs YAML 配置 -->
@@ -478,21 +407,7 @@ const activeCategory = ref('all');
 const rawPluginList = ref<any[]>([]);
 const filteredPluginList = ref<any[]>([]);
 
-// 1. 添加/编辑插件表单状态
-const pluginDrawerState = ref({
-  visible: false,
-  isEdit: false,
-  editName: ''
-});
-const pluginFormRef = ref();
-const pluginFormState = ref({
-  name: '',
-  title: '',
-  category: 'auth',
-  image: '',
-  priority: 100,
-  description: ''
-});
+
 
 // 2. 策略参数配置表单状态
 const configDrawerState = ref<{ visible: boolean; plugin: any | null }>({
@@ -501,7 +416,8 @@ const configDrawerState = ref<{ visible: boolean; plugin: any | null }>({
 });
 const configFormState = ref({
   enabled: false,
-  configYaml: ''
+  configYaml: '',
+  priority: 100
 });
 
 const activeTabKey = ref('form');
@@ -579,7 +495,7 @@ const requestSizeLimitFormState = reactive({
 const fetchPlugins = async () => {
   loading.value = true;
   try {
-    const res = await request.get('/v1/wasm-plugins') as any[];
+    const res = await request.get('/plugins') as any[];
     rawPluginList.value = res || [];
     handleCategoryChange();
   } catch (error) {
@@ -599,61 +515,14 @@ const handleCategoryChange = () => {
   }
 };
 
-const handleDelete = (name: string) => {
-  rawPluginList.value = rawPluginList.value.filter((p) => p.name !== name);
-  message.success('卸载插件成功');
-  handleCategoryChange();
-};
 
-// 1. 增/改 Wasm 插件方法
-const showCreateDrawer = () => {
-  pluginDrawerState.value.visible = true;
-  pluginDrawerState.value.isEdit = false;
-  pluginFormState.value = {
-    name: '',
-    title: '',
-    category: 'auth',
-    image: '',
-    priority: 100,
-    description: ''
-  };
-};
-
-const closePluginDrawer = () => {
-  pluginDrawerState.value.visible = false;
-};
-
-const handlePluginSubmit = async () => {
-  try {
-    await pluginFormRef.value.validate();
-    
-    if (pluginDrawerState.value.isEdit) {
-      //
-    } else {
-      if (rawPluginList.value.some((p) => p.name === pluginFormState.value.name)) {
-        message.error('该插件标识已存在');
-        return;
-      }
-      rawPluginList.value.push({
-        ...pluginFormState.value,
-        enabled: false,
-        builtIn: false
-      });
-      message.success('插件注册并添加成功');
-    }
-    
-    closePluginDrawer();
-    handleCategoryChange();
-  } catch (err) {
-    console.error(err);
-  }
-};
 
 // 2. 策略参数配置与双向转换机制
 const showConfigureDrawer = (plugin: any) => {
   configDrawerState.value.visible = true;
   configDrawerState.value.plugin = plugin;
   configFormState.value.enabled = plugin.enabled;
+  configFormState.value.priority = plugin.priority !== undefined ? plugin.priority : 100;
   
   // 载入默认配置
   let defaultYaml = '';
@@ -906,19 +775,27 @@ const removeAppSecretItem = (index: number) => {
   syncFormToYaml();
 };
 
-const handleConfigSubmit = () => {
-  const target = rawPluginList.value.find((p) => p.name === configDrawerState.value.plugin?.name);
-  if (target) {
-    // 保存前同步一次表单到 YAML
+const handleConfigSubmit = async () => {
+  try {
     if (activeTabKey.value === 'form') {
       syncFormToYaml();
     }
-    target.enabled = configFormState.value.enabled;
-    target.configYaml = configFormState.value.configYaml;
-    message.success('配置策略保存成功');
+
+    const payload = {
+      enabled: configFormState.value.enabled,
+      configYaml: configFormState.value.configYaml,
+      priority: configFormState.value.priority
+    };
+
+    await request.put(`/plugins/${configDrawerState.value.plugin.name}`, payload);
+    message.success('全局策略配置保存成功');
+
+    closeConfigDrawer();
+    fetchPlugins();
+  } catch (error) {
+    console.error(error);
+    message.error('保存全局策略配置失败');
   }
-  closeConfigDrawer();
-  handleCategoryChange();
 };
 
 onMounted(() => {

@@ -46,7 +46,7 @@
       <template #expandedRowRender="{ record }">
         <div style="padding: 8px 16px; background: #fafafa">
           <h5 style="margin-bottom: 12px; font-weight: bold; color: rgba(0, 0, 0, 0.85)">
-            服务端点实例列表 (Service Instances)
+            服务实例列表
           </h5>
           <a-table
             :dataSource="record.instances || []"
@@ -72,25 +72,23 @@
             {{ record.type || 'Static' }}
           </a-tag>
         </template>
+        <template v-else-if="column.key === 'lbPolicy'">
+          <a-badge status="processing" :text="record.lbPolicy || 'round_robin'" />
+        </template>
+        <template v-else-if="column.key === 'scheme'">
+          <a-tag :color="record.scheme === 'https' ? 'purple' : 'blue'">
+            {{ record.scheme || 'http' }}
+          </a-tag>
+        </template>
         <template v-else-if="column.key === 'action'">
-          <a-space>
-            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
-            <a-popconfirm
-              title="确定删除此服务吗？"
-              ok-text="确认"
-              cancel-text="取消"
-              @confirm="handleDelete(record.name)"
-            >
-              <a-button type="link" size="small" danger>删除</a-button>
-            </a-popconfirm>
-          </a-space>
+          <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
         </template>
       </template>
     </a-table>
 
     <!-- 编辑服务的抽屉表单 (参考路由配置编辑抽屉) -->
     <a-drawer
-      title="编辑服务"
+      title="编辑服务级配置"
       placement="right"
       width="480"
       :open="drawerState.visible"
@@ -103,23 +101,29 @@
         </a-form-item>
 
         <!-- 服务发现类型 -->
-        <a-form-item label="服务类型" name="type" required>
-          <a-select v-model:value="formState.type" placeholder="请选择服务类型" style="width: 100%">
-            <a-select-option value="Static">Static (静态配置)</a-select-option>
-            <a-select-option value="Nacos">Nacos (Nacos服务发现)</a-select-option>
-          </a-select>
+        <a-form-item label="服务发现类型">
+          <a-input v-model:value="formState.type" disabled />
         </a-form-item>
 
         <!-- 服务端口 -->
-        <a-form-item
-          label="服务端口"
-          name="port"
-          required
-          :rules="[
-            { required: true, message: '请输入服务端口' }
-          ]"
-        >
-          <a-input-number v-model:value="formState.port" style="width: 100%" :min="1" :max="65535" placeholder="请输入服务端口" />
+        <a-form-item label="服务物理端口">
+          <a-input-number v-model:value="formState.port" style="width: 100%" disabled />
+        </a-form-item>
+
+        <!-- 负载均衡策略 (lbPolicy) -->
+        <a-form-item label="负载均衡算法" name="lbPolicy" required>
+          <a-select v-model:value="formState.lbPolicy" placeholder="请选择负载均衡算法" style="width: 100%">
+            <a-select-option value="round_robin">round_robin (轮询算法)</a-select-option>
+            <a-select-option value="random">random (随机算法)</a-select-option>
+          </a-select>
+        </a-form-item>
+
+        <!-- 兜底路由协议 (scheme) -->
+        <a-form-item label="兜底路由协议 (scheme)" name="scheme" tooltip="仅作用于由服务发现衍生出来的动态兜底路由。如果为显式自定义路由，协议直接由路由 URI 的前缀决定，不受此配置影响。">
+          <a-select v-model:value="formState.scheme" placeholder="请选择兜底协议" style="width: 100%">
+            <a-select-option value="http">http (HTTP 协议)</a-select-option>
+            <a-select-option value="https">https (HTTPS 协议)</a-select-option>
+          </a-select>
         </a-form-item>
       </a-form>
       <template #extra>
@@ -162,13 +166,25 @@ const columns = [
     title: '服务类型',
     dataIndex: 'type',
     key: 'type',
-    width: 250,
+    width: 150,
   },
   {
     title: '服务端口',
     dataIndex: 'port',
     key: 'port',
-    width: 150,
+    width: 100,
+  },
+  {
+    title: '负载均衡算法',
+    dataIndex: 'lbPolicy',
+    key: 'lbPolicy',
+    width: 200,
+  },
+  {
+    title: '兜底路由协议',
+    dataIndex: 'scheme',
+    key: 'scheme',
+    width: 180,
   },
   {
     title: '操作',
@@ -191,7 +207,7 @@ const instanceColumns = [
     width: 100,
   },
   {
-    title: '权重 (Weight)',
+    title: '权重',
     dataIndex: 'weight',
     key: 'weight',
     width: 120,
@@ -203,7 +219,7 @@ const instanceColumns = [
     width: 150,
   },
   {
-    title: '协议 (Protocol)',
+    title: '协议',
     dataIndex: 'protocol',
     key: 'protocol',
     width: 150,
@@ -221,12 +237,14 @@ const formState = reactive({
   name: '',
   type: 'Static',
   port: 80,
+  lbPolicy: 'round_robin',
+  scheme: 'http',
 });
 
 const fetchServices = async () => {
   loading.value = true;
   try {
-    const res = await request.get('/v1/services') as any[];
+    const res = await request.get('/services') as any[];
     rawDataSource.value = res || [];
     handleSearch();
   } catch (error) {
@@ -261,6 +279,8 @@ const showEditDrawer = (record: any) => {
   formState.name = record.name;
   formState.type = record.type || 'Static';
   formState.port = record.port || 80;
+  formState.lbPolicy = record.lbPolicy || 'round_robin';
+  formState.scheme = record.scheme || 'http';
 };
 
 const closeDrawer = () => {
@@ -270,26 +290,21 @@ const closeDrawer = () => {
 const handleDrawerSubmit = async () => {
   try {
     await formRef.value.validate();
-    const index = rawDataSource.value.findIndex((s) => s.name === drawerState.editName);
-    if (index > -1) {
-      rawDataSource.value[index] = {
-        ...rawDataSource.value[index],
-        type: formState.type,
-        port: Number(formState.port),
-      };
-      message.success('修改服务成功');
-    }
+    
+    const payload = {
+      lbPolicy: formState.lbPolicy,
+      scheme: formState.scheme,
+    };
+    
+    await request.put(`/services/${drawerState.editName}`, payload);
+    message.success('服务级配置修改成功');
+    
     closeDrawer();
-    handleSearch();
+    fetchServices();
   } catch (err) {
     console.error(err);
+    message.error('修改服务配置失败');
   }
-};
-
-const handleDelete = (name: string) => {
-  rawDataSource.value = rawDataSource.value.filter((s) => s.name !== name);
-  message.success('删除服务成功');
-  handleSearch();
 };
 
 onMounted(() => {

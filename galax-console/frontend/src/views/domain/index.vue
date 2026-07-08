@@ -1,7 +1,7 @@
 <template>
   <div>
     <h3 style="margin-bottom: 24px; font-weight: bold">域名管理</h3>
-    <!-- 头部表单与按钮 (与 React 版一致) -->
+    <!-- 头部表单与按钮-->
     <a-form class="search-form">
       <a-row gutter="24">
         <a-col :span="24" style="text-align: right">
@@ -53,7 +53,7 @@
       </template>
     </a-table>
 
-    <!-- 创建/编辑域名抽屉 (1:1 还原 React 版 DomainForm 逻辑) -->
+    <!-- 创建/编辑域名抽屉-->
     <a-drawer
       :title="drawerState.isEdit ? '编辑域名' : '创建域名'"
       placement="right"
@@ -155,7 +155,7 @@ const formState = reactive({
 const fetchDomains = async () => {
   loading.value = true;
   try {
-    const res = await request.get('/v1/domains') as any[];
+    const res = await request.get('/domains') as any[];
     // 将 enableHttps 转为协议与标志
     dataSource.value = (res || []).map((d: any) => {
       // 兼容原有格式
@@ -170,7 +170,7 @@ const fetchDomains = async () => {
     });
 
     // 动态提取已有证书供绑定
-    const certs = await request.get('/v1/tls-certificates') as any[];
+    const certs = await request.get('/tls-certificates') as any[];
     certificateOptions.value = (certs || []).map((c) => ({
       label: c.name,
       value: c.name

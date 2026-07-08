@@ -43,7 +43,7 @@
       </template>
     </a-table>
 
-    <!-- 创建/编辑证书 Drawer (1:1 还原 React 版 TlsCertificateForm 逻辑) -->
+    <!-- 创建/编辑证书 Drawer-->
     <a-drawer
       :title="drawerState.isEdit ? '编辑证书' : '创建证书'"
       placement="right"
@@ -138,15 +138,15 @@ const formState = reactive({
 const fetchCerts = async () => {
   loading.value = true;
   try {
-    const res = await request.get('/v1/tls-certificates') as any[];
+    const res = await request.get('/tls-certificates') as any[];
     dataSource.value = (res || []).map((c: any) => {
       // 兼容原字段，拼接关联域名为字符串
       const domainsStr = Array.isArray(c.domains) ? c.domains.join(', ') : c.domains;
       return {
         ...c,
         domains: domainsStr,
-        validityStart: c.validityStart || '2026-07-01 00:00:00',
-        validityEnd: c.validityEnd || c.expireTime || '2027-07-01 00:00:00'
+        validityStart: c.validityStart || '',
+        validityEnd: c.validityEnd || c.expireTime || ''
       };
     });
   } catch (error) {
