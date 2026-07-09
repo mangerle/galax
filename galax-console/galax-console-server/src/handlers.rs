@@ -686,6 +686,7 @@ pub async fn update_service_config(
         galax_config::ServiceConfig {
             lb_policy: payload.lb_policy.clone(),
             scheme: scheme_enum,
+            health_check: payload.health_check.clone(),
         },
     );
 

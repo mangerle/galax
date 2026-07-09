@@ -95,4 +95,18 @@ lazy_static! {
         "当前 WebSocket 活跃连接数(已升级)"
     )
     .expect("注册 galax_ws_active_connections 指标失败");
+
+    // ==================== 健康检查指标 ====================
+
+    /// 健康检查失败次数累计(实例变为不健康)。
+    pub static ref HC_FAILURES: IntCounter = register_int_counter!(
+        "galax_hc_failures_total",
+        "健康检查失败次数(实例标记为不健康)"
+    ).expect("注册 galax_hc_failures_total 指标失败");
+
+    /// 健康检查恢复次数累计(实例恢复健康)。
+    pub static ref HC_RECOVERIES: IntCounter = register_int_counter!(
+        "galax_hc_recoveries_total",
+        "健康检查恢复次数(实例标记为健康)"
+    ).expect("注册 galax_hc_recoveries_total 指标失败");
 }

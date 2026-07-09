@@ -243,6 +243,7 @@ pub struct RoutePluginPayload {
 pub struct ServiceConfigPayload {
     pub lb_policy: String,
     pub scheme: Option<String>,
+    pub health_check: Option<galax_config::dynamic::HealthCheckConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

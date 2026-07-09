@@ -10,6 +10,12 @@ homepage.workspace = true
 
 [dependencies]
 galax-discovery = { path = "../galax-discovery" }
+galax-config = { path = "../galax-config" }
+pingora-load-balancing = "0.8"
+pingora-core = "0.8"
+pingora-http = "0.8"
+pingora-error = "0.8"
+futures = "0.3"
 tokio = { workspace = true }
 arc-swap = { workspace = true }
 dashmap = { workspace = true }

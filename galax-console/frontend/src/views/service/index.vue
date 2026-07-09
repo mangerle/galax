@@ -129,6 +129,44 @@
             <a-select-option value="https">https (HTTPS 协议)</a-select-option>
           </a-select>
         </a-form-item>
+        <!-- 健康检查配置 -->
+        <a-divider orientation="left">健康检查配置</a-divider>
+        <a-form-item label="是否启用健康检查">
+          <a-switch v-model:checked="formState.healthEnabled" />
+        </a-form-item>
+        <template v-if="formState.healthEnabled">
+          <a-form-item label="检查类型">
+            <a-select v-model:value="formState.healthCheck.type" placeholder="请选择检查类型" style="width: 100%">
+              <a-select-option value="tcp">TCP</a-select-option>
+              <a-select-option value="http">HTTP</a-select-option>
+              <a-select-option value="https">HTTPS</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="检查路径" v-if="formState.healthCheck.type === 'http' || formState.healthCheck.type === 'https'">
+            <a-input v-model:value="formState.healthCheck.path" placeholder="/health" />
+          </a-form-item>
+          <a-form-item label="探测间隔(秒)">
+            <a-input-number v-model:value="formState.healthCheck.intervalSecs" :min="1" :max="120" style="width: 100%" />
+          </a-form-item>
+          <a-form-item label="探测超时(毫秒)">
+            <a-input-number v-model:value="formState.healthCheck.timeoutMs" :min="500" :max="30000" style="width: 100%" />
+          </a-form-item>
+          <a-row :gutter="16">
+            <a-col :span="12">
+              <a-form-item label="连续成功次数">
+                <a-input-number v-model:value="formState.healthCheck.consecutiveSuccess" :min="1" :max="10" style="width: 100%" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="12">
+              <a-form-item label="连续失败次数">
+                <a-input-number v-model:value="formState.healthCheck.consecutiveFailure" :min="1" :max="10" style="width: 100%" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-form-item label="并发探测">
+            <a-switch v-model:checked="formState.healthCheck.parallel" />
+          </a-form-item>
+        </template>
       </a-form>
       <template #extra>
         <a-space>
@@ -243,6 +281,16 @@ const formState = reactive({
   port: 80,
   lbPolicy: 'round_robin',
   scheme: 'http',
+  healthEnabled: false,
+  healthCheck: {
+    type: 'http',
+    path: '/health',
+    intervalSecs: 10,
+    timeoutMs: 2000,
+    consecutiveSuccess: 2,
+    consecutiveFailure: 3,
+    parallel: false,
+  },
 });
 
 const fetchServices = async () => {
@@ -285,6 +333,21 @@ const showEditDrawer = (record: any) => {
   formState.port = record.port || 80;
   formState.lbPolicy = record.lbPolicy || 'round_robin';
   formState.scheme = record.scheme || 'http';
+  // 健康检查配置
+  if (record.healthCheck) {
+    formState.healthEnabled = true;
+    formState.healthCheck = {
+      type: record.healthCheck.checkType || 'http',
+      path: record.healthCheck.path || '/health',
+      intervalSecs: record.healthCheck.intervalSecs || 10,
+      timeoutMs: record.healthCheck.timeoutMs || 2000,
+      consecutiveSuccess: record.healthCheck.consecutiveSuccess || 2,
+      consecutiveFailure: record.healthCheck.consecutiveFailure || 3,
+      parallel: record.healthCheck.parallel || false,
+    };
+  } else {
+    formState.healthEnabled = false;
+  }
 };
 
 const closeDrawer = () => {
@@ -298,6 +361,7 @@ const handleDrawerSubmit = async () => {
     const payload = {
       lbPolicy: formState.lbPolicy,
       scheme: formState.scheme,
+      healthCheck: formState.healthEnabled ? formState.healthCheck : null,
     };
     
     await request.put(`/services/${drawerState.editName}`, payload);

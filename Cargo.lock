@@ -1036,8 +1036,14 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "dashmap",
+ "futures",
+ "galax-config",
  "galax-discovery",
  "log",
+ "pingora-core",
+ "pingora-error",
+ "pingora-http",
+ "pingora-load-balancing",
  "tokio",
 ]
 

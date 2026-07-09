@@ -76,7 +76,7 @@ impl ProxyHttp for Gateway {
                     .map_err(|_| pingora::Error::new_str("LoadBalancerError"))?;
 
                 // 1. 获取当前所有可用的物理服务实例
-                let mut instances = lb.get_all_instances();
+                let mut instances = lb.get_healthy_instances();
 
                 // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
                 //    先提取 route_id: ctx.route_id() 借用 ctx,而插件回调需 &mut ctx,二者不可并存

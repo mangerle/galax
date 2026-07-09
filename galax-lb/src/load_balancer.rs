@@ -1,7 +1,16 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use arc_swap::ArcSwap;
 use galax_discovery::ServiceInstance;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+
+use crate::health_check::HealthState;
+use pingora_load_balancing::health_check::HealthCheck;
 
 use crate::balancers::{
     LeastConnectionsBalancer, PowerOfTwoChoicesBalancer, RandomBalancer, RoundRobinBalancer,
@@ -58,6 +67,19 @@ pub struct ServiceLoadBalancer {
     service_name: String,
     instances: ArcSwap<Vec<ServiceInstance>>,
     balancer: Arc<dyn LoadBalancer>,
+
+    /// 是否启用了健康检查(未配置的服务不走此路径)
+    health_enabled: AtomicBool,
+    /// instance_id → HealthState 的原子映射
+    health_map: ArcSwap<HashMap<String, HealthState>>,
+    /// Pingora HealthCheck trait 实现(TcpHealthCheck/HttpHealthCheck)
+    health_checker: Mutex<Option<Arc<dyn HealthCheck + Send + Sync>>>,
+    /// 健康检查间隔(秒)，从配置中读取
+    health_interval_secs: AtomicU64,
+    /// 是否并发探测
+    health_parallel: AtomicBool,
+    /// 上次健康检查时间(Unix秒)
+    last_health_check: AtomicU64,
 }
 
 impl ServiceLoadBalancer {
@@ -65,6 +87,7 @@ impl ServiceLoadBalancer {
         service_name: String,
         initial_instances: Vec<ServiceInstance>,
         policy: LbPolicy,
+        health_check_config: Option<&galax_config::dynamic::HealthCheckConfig>,
     ) -> Self {
         let balancer: Arc<dyn LoadBalancer> = match policy {
             LbPolicy::Random => Arc::new(RandomBalancer {
@@ -79,15 +102,66 @@ impl ServiceLoadBalancer {
             LbPolicy::RoundRobin => Arc::new(RoundRobinBalancer::new()),
         };
 
+        let (health_enabled, health_interval_secs, health_parallel, health_map, checker) =
+            match health_check_config {
+                Some(cfg) => {
+                    let map: HashMap<String, HealthState> = initial_instances
+                        .iter()
+                        .map(|inst| (inst.instance_id.clone(), HealthState::default()))
+                        .collect();
+                    let checker: Arc<dyn HealthCheck + Send + Sync> =
+                        build_health_checker(cfg, &service_name);
+                    (
+                        AtomicBool::new(true),
+                        AtomicU64::new(cfg.interval_secs),
+                        AtomicBool::new(cfg.parallel),
+                        Arc::new(map),
+                        Some(checker),
+                    )
+                }
+                None => (
+                    AtomicBool::new(false),
+                    AtomicU64::new(10),
+                    AtomicBool::new(false),
+                    Arc::new(HashMap::new()),
+                    None,
+                ),
+            };
+
         Self {
             service_name,
             instances: ArcSwap::new(Arc::new(initial_instances)),
             balancer,
+            health_enabled,
+            health_map: ArcSwap::new(health_map),
+            health_interval_secs,
+            health_parallel,
+            last_health_check: AtomicU64::new(0),
+            health_checker: Mutex::new(checker),
         }
     }
 
     pub fn get_all_instances(&self) -> Vec<ServiceInstance> {
         (**self.instances.load()).clone()
+    }
+
+    /// 获取健康的实例列表。
+    /// 当健康检查未配置时, 返回全部实例(行为不变)。
+    pub fn get_healthy_instances(&self) -> Vec<ServiceInstance> {
+        if !self.health_enabled.load(Ordering::Relaxed) {
+            return self.get_all_instances();
+        }
+        let instances = self.get_all_instances();
+        let health = self.health_map.load();
+        instances
+            .into_iter()
+            .filter(|inst| {
+                health
+                    .get(&inst.instance_id)
+                    .map(|h| h.ready())
+                    .unwrap_or(true)
+            })
+            .collect()
     }
 
     pub fn update_instances(&self, new_instances: Vec<ServiceInstance>) {
@@ -96,10 +170,183 @@ impl ServiceLoadBalancer {
             self.service_name,
             new_instances.len()
         );
+        if self.health_enabled.load(Ordering::Relaxed) {
+            let old_health = self.health_map.load();
+            let mut new_health = HashMap::with_capacity(new_instances.len());
+            for inst in &new_instances {
+                let state = old_health
+                    .get(&inst.instance_id)
+                    .cloned()
+                    .unwrap_or_default();
+                new_health.insert(inst.instance_id.clone(), state);
+            }
+            self.health_map.store(Arc::new(new_health));
+        }
         self.instances.store(Arc::new(new_instances));
     }
 
     pub fn choose(&self, candidates: &[ServiceInstance]) -> Option<ServiceInstance> {
         self.balancer.choose(candidates)
+    }
+
+    /// 原位热更新健康检查配置，不驱逐 LB 实例，不丢失 LB 内部状态（轮询指针、连接计数等）。
+    ///
+    /// - 传入 `Some(config)` 时：构建新的健康检查器并原子替换，同时重置所有实例的健康状态，
+    ///   使新配置从下一个检查周期生效。
+    /// - 传入 `None` 时：禁用健康检查，所有实例视为健康。
+    ///
+    /// 并发安全：`run_health_check` 在进入时已 clone 出 checker，不跨 await 持有锁；
+    /// 本方法获取锁后原子替换，已运行中的检查周期使用旧 checker 完成，下一轮自动使用新的。
+    pub fn reconfigure_health_check(
+        &self,
+        config: Option<&galax_config::dynamic::HealthCheckConfig>,
+    ) {
+        match config {
+            Some(cfg) => {
+                let new_checker = build_health_checker(cfg, &self.service_name);
+
+                // 重置所有实例的健康状态：新检查器应从「全部健康」重新评估
+                let instances = self.get_all_instances();
+                let new_map: HashMap<String, HealthState> = instances
+                    .iter()
+                    .map(|inst| (inst.instance_id.clone(), HealthState::default()))
+                    .collect();
+                self.health_map.store(Arc::new(new_map));
+
+                *self.health_checker.lock().unwrap() = Some(new_checker);
+                self.health_enabled.store(true, Ordering::Relaxed);
+                self.health_interval_secs
+                    .store(cfg.interval_secs, Ordering::Relaxed);
+                self.health_parallel.store(cfg.parallel, Ordering::Relaxed);
+
+                log::info!(
+                    "服务 [{}] 的健康检查配置已热更新（类型={}，间隔={}s）",
+                    self.service_name,
+                    cfg.check_type,
+                    cfg.interval_secs
+                );
+            }
+            None => {
+                self.health_enabled.store(false, Ordering::Relaxed);
+                *self.health_checker.lock().unwrap() = None;
+                log::info!("服务 [{}] 的健康检查已禁用", self.service_name);
+            }
+        }
+    }
+
+    /// 对当前所有实例执行一轮健康检查。
+    ///
+    /// 内部读取 health_interval_secs 和 health_parallel 配置，
+    /// 自动跳过未到间隔的服务，自动决定串行或并发执行。
+    pub async fn run_health_check(&self) {
+        use pingora_load_balancing::Backend;
+        use pingora_load_balancing::health_check::HealthCheck;
+
+        let checker_opt = self.health_checker.lock().unwrap().clone();
+        let Some(checker) = checker_opt else { return };
+
+        // 按服务级间隔控制：未到时间则跳过本轮检查
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let last = self.last_health_check.load(Ordering::Relaxed);
+        let interval = self.health_interval_secs.load(Ordering::Relaxed);
+        if last > 0 && now_secs - last < interval {
+            return;
+        }
+        let instances = self.get_all_instances();
+        let health_map = self.health_map.load_full();
+
+        async fn check_one(
+            instance: &ServiceInstance,
+            checker: &(dyn HealthCheck + Send + Sync),
+            state: Option<&HealthState>,
+        ) {
+            let addr = format!("{}:{}", instance.ip, instance.port);
+            let backend = match Backend::new(&addr) {
+                Ok(b) => b,
+                Err(e) => {
+                    log::warn!("健康检查: 实例 {} 地址格式错误: {:?}", addr, e);
+                    return;
+                }
+            };
+            let errored = checker.check(&backend).await.err();
+            if let Some(h) = state {
+                let threshold = checker.health_threshold(errored.is_none());
+                if h.observe_health(errored.is_none(), threshold) {
+                    let summary = format!(
+                        "{}:{} (instance_id={})",
+                        instance.ip, instance.port, instance.instance_id
+                    );
+                    if let Some(e) = errored {
+                        log::warn!("健康检查: {} 变为不健康: {}", summary, e);
+                    } else {
+                        log::info!("健康检查: {} 恢复健康", summary);
+                    }
+                }
+            }
+        }
+
+        if self.health_parallel.load(Ordering::Relaxed) {
+            let runtime = tokio::runtime::Handle::current();
+            let jobs = instances.into_iter().map(|inst| {
+                let state = health_map.get(&inst.instance_id).cloned();
+                let checker = checker.clone();
+                runtime.spawn(async move {
+                    check_one(&inst, &*checker, state.as_ref()).await;
+                })
+            });
+            futures::future::join_all(jobs).await;
+        } else {
+            for inst in &instances {
+                let state = health_map.get(&inst.instance_id);
+                check_one(inst, &*checker, state).await;
+            }
+        }
+        // 检查完成后更新最后检查时间戳
+        self.last_health_check.store(now_secs, Ordering::Relaxed);
+    }
+}
+
+/// 根据配置构建 Pingora 的 HealthCheck 实现。
+fn build_health_checker(
+    cfg: &galax_config::dynamic::HealthCheckConfig,
+    service_name: &str,
+) -> Arc<dyn HealthCheck + Send + Sync + 'static> {
+    use pingora_http::RequestHeader;
+    use pingora_load_balancing::health_check::{HttpHealthCheck, TcpHealthCheck};
+
+    let timeout = Duration::from_millis(cfg.timeout_ms);
+
+    match cfg.check_type.as_str() {
+        "tcp" => {
+            let mut check = TcpHealthCheck::default();
+            check.peer_template.options.connection_timeout = Some(timeout);
+            check.consecutive_success = cfg.consecutive_success;
+            check.consecutive_failure = cfg.consecutive_failure;
+            Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
+        }
+        "http" | "https" => {
+            let tls = cfg.check_type == "https";
+            let mut check = HttpHealthCheck::new(service_name, tls);
+            // 覆盖默认请求路径
+            let mut req = RequestHeader::build("GET", cfg.path.as_bytes(), None)
+                .expect("构建健康检查请求头失败");
+            req.append_header("Host", service_name).unwrap();
+            check.req = req;
+            // 覆盖阈值与超时
+            check.consecutive_success = cfg.consecutive_success;
+            check.consecutive_failure = cfg.consecutive_failure;
+            check.peer_template.options.connection_timeout = Some(timeout);
+            check.peer_template.options.read_timeout = Some(timeout);
+            Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
+        }
+        _ => {
+            log::warn!("未知健康检查类型 [{}], 回落到 TCP", cfg.check_type);
+            let mut check = TcpHealthCheck::default();
+            check.peer_template.options.connection_timeout = Some(timeout);
+            Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
+        }
     }
 }

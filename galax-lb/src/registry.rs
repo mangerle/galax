@@ -6,6 +6,7 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tokio::sync::OnceCell;
 
+use galax_config::dynamic::HealthCheckConfig;
 use galax_discovery::DiscoveryClient;
 
 use crate::load_balancer::{LbPolicy, ServiceLoadBalancer};
@@ -23,6 +24,9 @@ pub struct LoadBalancerRegistry {
     /// 服务名 → 负载均衡策略名 的映射。使用 [`ArcSwap`] 使得热路径读取无锁,
     /// [`apply_policies`](Self::apply_policies) 通过整体替换完成原子更新。
     service_policies: ArcSwap<HashMap<String, String>>,
+    /// 服务名 → 健康检查配置 的映射, 用于懒加载时构建健康检查器。
+    /// 为 `None` 表示该服务不启用健康检查。
+    health_check_configs: ArcSwap<HashMap<String, Option<HealthCheckConfig>>>,
     /// 服务名 → [`OnceCell`]<LB> 的并发映射,单字段同时承担「热路径读」与「懒加载初始化」职责。
     ///
     /// - [`DashMap`] 分片锁:热路径读读并发,不串行化(原 `TokioMutex` 全局锁方案的天花板
@@ -39,6 +43,7 @@ impl LoadBalancerRegistry {
         Self {
             discovery_client: OnceCell::new(),
             service_policies: ArcSwap::new(Arc::new(service_policies)),
+            health_check_configs: ArcSwap::new(Arc::new(HashMap::new())),
             cells: DashMap::new(),
         }
     }
@@ -140,10 +145,15 @@ impl LoadBalancerRegistry {
             }
         };
 
+        // 读取当前生效的健康检查配置
+        let hc_configs = self.health_check_configs.load();
+        let hc_cfg = hc_configs.get(service_name).and_then(|c| c.as_ref());
+
         let lb = Arc::new(ServiceLoadBalancer::new(
             service_name.to_string(),
             initial_instances,
             policy,
+            hc_cfg,
         ));
 
         // 2. 注册变更监听
@@ -185,6 +195,57 @@ impl LoadBalancerRegistry {
     /// 旧策略 LB 固化进 cells,导致新策略不生效直到下次驱逐。先 store 再驱逐:窗口期内
     /// 热路径仍命中旧 LB(旧策略),驱逐完成后冷路径以新策略重建;窗口为逐 key remove 的
     /// 微秒级,对低频策略热切换可接受。
+    /// 更新服务级的健康检查配置。
+    /// 已存在的 LB 实例通过 [`ServiceLoadBalancer::reconfigure_health_check`] 原位热更新，
+    /// 不驱逐 LB、不丢失轮询位置与连接计数等内部状态。
+    /// 尚未懒加载的服务仅更新配置快照，新 LB 构造时自动读取。
+    pub async fn apply_health_check_configs(
+        &self,
+        configs: HashMap<String, Option<HealthCheckConfig>>,
+    ) {
+        let old = self.health_check_configs.load_full();
+
+        // 先 store 新配置，保证后续懒加载读取最新值
+        self.health_check_configs.store(Arc::new(configs));
+
+        // 遍历所有已懒加载的 cells，对变更的服务原位更新健康检查器
+        let mut updated = 0usize;
+        for entry in self.cells.iter() {
+            let svc = entry.key();
+            if let Some(lb) = entry.value().get() {
+                let old_cfg = old.get(svc).and_then(|c| c.as_ref());
+                let new_cfg = self
+                    .health_check_configs
+                    .load()
+                    .get(svc)
+                    .and_then(|c| c.as_ref())
+                    .cloned();
+
+                // 浅比较：None vs Some 或 字段值变化 均触发原位更新
+                if old_cfg != new_cfg.as_ref() {
+                    lb.reconfigure_health_check(new_cfg.as_ref());
+                    updated += 1;
+                }
+            }
+        }
+
+        if updated > 0 {
+            log::info!(
+                "健康检查配置热更新完成，共原位更新 {} 个已懒加载的服务",
+                updated
+            );
+        }
+    }
+
+    /// 遍历所有已懒加载的负载均衡器, 对每个执行一轮健康检查。
+    pub async fn run_all_health_checks(&self) {
+        for entry in self.cells.iter() {
+            if let Some(lb) = entry.value().get() {
+                lb.run_health_check().await;
+            }
+        }
+    }
+
     pub async fn apply_policies(&self, new_policies: HashMap<String, String>) {
         let old = self.service_policies.load_full();
 

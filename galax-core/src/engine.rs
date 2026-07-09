@@ -250,6 +250,15 @@ impl Gateway {
         };
 
         // 2. 重建成功,原子提交:base 与 state 同步替换
+        // 提前提取健康检查配置(在 config 被 move 之前)
+        let hc_configs: std::collections::HashMap<
+            String,
+            Option<galax_config::dynamic::HealthCheckConfig>,
+        > = config
+            .services
+            .iter()
+            .map(|(k, v)| (k.clone(), v.health_check.clone()))
+            .collect();
         self.base_config.store(Arc::new(config));
         self.state.store(Arc::new(new_state));
         // 首次成功应用配置后标记就绪,供 /ready 健康检查放行(幂等)
@@ -266,6 +275,11 @@ impl Gateway {
 
         // 3. LB 策略热切换(独立维度,在路由已生效后)
         self.lb_registry.apply_policies(new_policies).await;
+
+        // 4. 健康检查配置热更新(独立维度,原位替换检查器,不驱逐 LB)
+        self.lb_registry
+            .apply_health_check_configs(hc_configs)
+            .await;
     }
 
     /// **全量替换** 服务发现衍生的服务名集合(非增量添加)。
@@ -480,6 +494,7 @@ mod tests {
             galax_config::ServiceConfig {
                 lb_policy: "round_robin".to_string(),
                 scheme: Scheme::Https,
+                health_check: None,
             },
         );
         let mut discovered = HashSet::new();
@@ -521,6 +536,7 @@ mod tests {
             galax_config::ServiceConfig {
                 lb_policy: "round_robin".to_string(),
                 scheme: Scheme::Https,
+                health_check: None,
             },
         );
         let mut discovered = HashSet::new();

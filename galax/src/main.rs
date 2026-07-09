@@ -1,5 +1,6 @@
 mod config_source;
 mod dynamic_route;
+mod health_check;
 mod logging;
 mod observability;
 
@@ -137,9 +138,14 @@ fn main() -> Result<()> {
     );
     server.add_service(route_discovery_service);
 
+    // 7. 注册健康检查后台服务: 定期对所有已懒加载的服务执行健康探测。
+    //    只有配置了 health_check 的服务才会被检查。
+    let health_check_service = health_check::HealthCheckService::new(lb_registry.clone());
+    server.add_service(health_check_service);
+
     server.add_service(gateway_service);
 
-    // 7. 可观测性管理端口(健康检查 + Prometheus 指标),独立于业务端口。
+    // 8. 可观测性管理端口(健康检查 + Prometheus 指标),独立于业务端口。
     //    仅在 observability.enabled 时启动;复用 prometheus 全局 registry,
     //    /metrics 与 Pingora 自身指标统一暴露。
     if config.observability.enabled {
@@ -158,7 +164,7 @@ fn main() -> Result<()> {
         );
     }
 
-    // 8. 嵌入式控制台管理服务(可视化页面与 API 服务)。
+    // 9. 嵌入式控制台管理服务(可视化页面与 API 服务)。
     //    在 `console.enabled` 时拉起；由 `galax-console` 内部高内聚处理服务拉起与等待逻辑。
     if config.console.enabled {
         let system_info = galax_console_server::SystemInfo::from_config(
