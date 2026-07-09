@@ -325,3 +325,51 @@ pub struct RequestDurationMetric {
     pub sum: f64,
     pub avg_duration_ms: f64,
 }
+
+// ==================== 认证相关数据结构 ====================
+
+/// 登录请求,与前端登录表单字段对齐。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginRequest {
+    /// 用户名。
+    pub username: String,
+    /// 明文密码。
+    pub password: String,
+    /// 是否记住登录(延长会话有效期)。
+    #[serde(default)]
+    pub remember: bool,
+}
+
+/// 登录成功后返回的会话凭证与用户信息。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginResponse {
+    /// 会话 token,前端存入 localStorage 并以 Bearer 形式回传。
+    pub token: String,
+    /// 当前登录用户信息。
+    pub user: UserInfo,
+}
+
+/// 控制台用户信息。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInfo {
+    pub username: String,
+    pub display_name: String,
+    /// 账户类型,当前固定 "admin"。
+    pub r#type: String,
+    pub avatar_url: String,
+}
+
+impl UserInfo {
+    /// 根据用户名构造用户信息(displayName 取用户名,头像用 dicebear 生成)。
+    pub fn from_username(username: &str) -> Self {
+        Self {
+            username: username.to_string(),
+            display_name: username.to_string(),
+            r#type: "admin".to_string(),
+            avatar_url: format!("https://api.dicebear.com/7.x/bottts/svg?seed={}", username),
+        }
+    }
+}

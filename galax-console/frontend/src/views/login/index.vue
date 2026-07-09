@@ -61,13 +61,14 @@ const formState = reactive({
 const handleFinish = async (values: any) => {
   loading.value = true;
   try {
-    const res = await request.post('/session/login', values);
-    userStore.updateCurrentUser(res);
-    localStorage.setItem('token', 'mock-token-123456');
+    const res = await request.post('/session/login', values) as any;
+    userStore.updateCurrentUser(res.user);
+    localStorage.setItem('token', res.token);
     message.success('登录成功');
     router.push('/');
-  } catch (error) {
-    message.error('登录失败，请检查账号密码');
+  } catch (error: any) {
+    const msg = error?.response?.data?.message || '登录失败，请检查账号密码';
+    message.error(msg);
   } finally {
     loading.value = false;
   }

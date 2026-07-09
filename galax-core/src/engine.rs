@@ -417,7 +417,6 @@ mod tests {
 
     // ====================== merge_routes 单测 ======================
 
-
     /// 由路由列表构造最小 DynamicConfig(空全局插件、空 services),供 merge_routes 测试。
     fn cfg_with_routes(routes: Vec<RouteDefinition>) -> DynamicConfig {
         DynamicConfig {

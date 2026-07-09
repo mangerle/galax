@@ -173,6 +173,7 @@ fn main() -> Result<()> {
             std::path::PathBuf::from(config_path),
             config.console.port,
             system_info,
+            config.console.accounts.clone(),
         );
         server.add_service(console_service);
     }

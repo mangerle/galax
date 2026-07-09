@@ -90,6 +90,11 @@ observability:
 console:
   enabled: true              # 是否启用控制台页面与API服务
   port: 9001                 # 控制台监听端口
+  # 登录账户列表(明文密码,本地单机场景)。未配置时使用内置默认账户 admin/admin123,
+  # 启动时会在日志中告警,建议尽快配置自定义账户。
+  # accounts:
+  #   - username: admin
+  #     password: your-password
 
 # 服务发现配置:从注册中心拉取「某个服务名下的物理实例列表」。
 # 与 dynamic_config 是两个独立概念,允许分别对接不同后端。

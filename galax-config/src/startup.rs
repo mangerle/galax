@@ -300,6 +300,15 @@ pub struct ObservabilityConfig {
     pub health_path: String,
 }
 
+/// 控制台登录账户。本地单机体验场景,密码以明文形式配置在静态 yaml 中。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsoleAccount {
+    /// 用户名。
+    pub username: String,
+    /// 明文密码。
+    pub password: String,
+}
+
 /// 控制台管理服务配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminConsoleConfig {
@@ -310,6 +319,10 @@ pub struct AdminConsoleConfig {
     /// 控制台服务监听端口,默认 9001。必须与业务端口及可观测性端口不同。监听地址固定 "0.0.0.0"。
     #[serde(default = "default_console_port")]
     pub port: u16,
+
+    /// 控制台登录账户列表。未配置时回落到内置默认账户 admin/admin123(启动时日志告警)。
+    #[serde(default)]
+    pub accounts: Vec<ConsoleAccount>,
 }
 
 impl Default for AdminConsoleConfig {
@@ -317,6 +330,7 @@ impl Default for AdminConsoleConfig {
         Self {
             enabled: false,
             port: 9001,
+            accounts: Vec::new(),
         }
     }
 }

@@ -14,10 +14,10 @@ const request = axios.create({
 });
 
 request.interceptors.request.use((config) => {
-  const token = localStorage.getItem('token') || 'mock-token-123456';
+  const token = localStorage.getItem('token');
   if (token) {
     config.headers = {
-      Authorization: token,
+      Authorization: `Bearer ${token}`,
       ...config.headers,
     } as any;
   }

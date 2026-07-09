@@ -1,12 +1,16 @@
 use axum::{
     Router,
-    routing::{delete, get, put},
+    middleware::from_fn_with_state,
+    routing::{delete, get, post, put},
 };
-use galax_config::ConfigSource;
+use galax_config::{ConfigSource, ConsoleAccount};
 use galax_core::Gateway;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
+use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 
 use crate::handlers::*;
@@ -137,11 +141,31 @@ impl SystemInfo {
     }
 }
 
+/// 登录会话,记录用户名与过期时间。
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// 登录用户名。
+    pub username: String,
+    /// 会话过期时间。
+    pub expires_at: SystemTime,
+}
+
+impl Session {
+    /// 是否已过期。
+    pub fn is_expired(&self) -> bool {
+        SystemTime::now() >= self.expires_at
+    }
+}
+
 // 系统共享状态，保护配置读写并指向统一的配置源
 pub struct AppState {
     pub config_source: Arc<dyn ConfigSource>,
     pub static_config_path: PathBuf,
     pub system_info: Arc<SystemInfo>,
+    /// 控制台登录账户列表(已应用默认账户回落)。
+    pub accounts: Vec<ConsoleAccount>,
+    /// 登录会话表:token -> 会话。
+    pub sessions: Arc<RwLock<HashMap<String, Session>>>,
 }
 
 // 统一 API 响应包装
@@ -169,17 +193,36 @@ async fn start_console_server(
     static_config_path: PathBuf,
     port: u16,
     system_info: SystemInfo,
+    accounts: Vec<ConsoleAccount>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     log::info!("正在初始化控制台后台 API 并读取配置源...");
+
+    // 未配置账户时回落到内置默认账户,保证开箱即用体验。
+    let accounts = if accounts.is_empty() {
+        log::warn!(
+            "控制台未配置账户,使用内置默认账户 admin/admin123,请尽快在配置文件中设置自定义账户"
+        );
+        vec![ConsoleAccount {
+            username: "admin".to_string(),
+            password: "admin123".to_string(),
+        }]
+    } else {
+        accounts
+    };
 
     let state = Arc::new(AppState {
         config_source,
         static_config_path,
         system_info: Arc::new(system_info),
+        sessions: Arc::new(RwLock::new(HashMap::new())),
+        accounts,
     });
 
-    let api_router = Router::new()
-        .route("/session/login", get(login_handler).post(login_handler))
+    // 登录接口为公开路由,不经过认证中间件;其余 API 均需携带有效会话 token。
+    let public_router = Router::new().route("/session/login", post(login_handler));
+
+    let protected_router = Router::new()
+        .route("/session/logout", post(logout_handler))
         .route("/user/info", get(user_info_handler))
         .route("/system/info", get(system_info_handler))
         .route("/system/metrics", get(metrics_handler))
@@ -198,6 +241,11 @@ async fn start_console_server(
             get(get_tls_certificates).post(create_tls_certificate),
         )
         .route("/tls-certificates/:id", delete(delete_tls_certificate))
+        .layer(from_fn_with_state(state.clone(), auth_middleware));
+
+    let api_router = Router::new()
+        .merge(public_router)
+        .merge(protected_router)
         .with_state(state);
 
     let cors = CorsLayer::permissive();
@@ -220,6 +268,7 @@ pub struct ConsoleService {
     static_config_path: PathBuf,
     port: u16,
     system_info: SystemInfo,
+    accounts: Vec<ConsoleAccount>,
 }
 
 impl ConsoleService {
@@ -228,12 +277,14 @@ impl ConsoleService {
         static_config_path: PathBuf,
         port: u16,
         system_info: SystemInfo,
+        accounts: Vec<ConsoleAccount>,
     ) -> Self {
         Self {
             gateway,
             static_config_path,
             port,
             system_info,
+            accounts,
         }
     }
 }
@@ -265,6 +316,7 @@ impl pingora::services::Service for ConsoleService {
                 self.static_config_path.clone(),
                 self.port,
                 self.system_info.clone(),
+                self.accounts.clone(),
             ) => {
                 if let Err(e) = res {
                     log::error!("控制台后台服务异常退出: {:?}", e);

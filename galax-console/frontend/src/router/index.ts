@@ -66,7 +66,7 @@ const router = createRouter({
 });
 
 router.beforeEach((to, _, next) => {
-  const token = localStorage.getItem('token') || 'mock-token-123456'; // 默认提供 mock token 实现免登录体验
+  const token = localStorage.getItem('token');
   if (!token && to.path !== '/login') {
     next('/login');
   } else if (token && to.path === '/login') {

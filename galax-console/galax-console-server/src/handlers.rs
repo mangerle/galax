@@ -1,18 +1,21 @@
 use axum::{
-    Json,
-    extract::{Path as AxumPath, State},
-    http::StatusCode,
-    response::IntoResponse,
+    Extension, Json,
+    extract::{Path as AxumPath, Request, State},
+    http::{StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
 };
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use uuid::Uuid;
 
 use crate::models::{
-    CertificatePayload, DomainPayload, FrontendRoute, PluginConfigPayload,
-    PluginShortCircuitMetric, RequestDurationMetric, RequestMetric, RoutePluginPayload,
-    ServiceConfigPayload, SystemMetrics, UpstreamErrorMetric, frontend_to_route_def,
-    route_def_to_frontend,
+    CertificatePayload, DomainPayload, FrontendRoute, LoginRequest, LoginResponse,
+    PluginConfigPayload, PluginShortCircuitMetric, RequestDurationMetric, RequestMetric,
+    RoutePluginPayload, ServiceConfigPayload, SystemMetrics, UpstreamErrorMetric, UserInfo,
+    frontend_to_route_def, route_def_to_frontend,
 };
-use crate::service::{ApiResponse, AppState};
+use crate::service::{ApiResponse, AppState, Session};
 
 // ==================== 宏与辅助工具 ====================
 
@@ -159,23 +162,137 @@ const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
     },
 ];
 
-fn mock_user_info() -> serde_json::Value {
-    serde_json::json!({
-        "username": "admin",
-        "displayName": "系统管理员",
-        "type": "admin",
-        "avatarUrl": "https://api.dicebear.com/7.x/bottts/svg?seed=Galax"
-    })
+// ==================== 认证中间件与会话处理器 ====================
+
+/// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。
+#[derive(Clone)]
+pub struct CurrentUser {
+    pub username: String,
+    pub token: String,
+}
+
+/// 会话有效期:勾选"自动登录"为 7 天,否则为 1 小时。
+fn session_ttl(remember: bool) -> Duration {
+    if remember {
+        Duration::from_secs(7 * 24 * 60 * 60)
+    } else {
+        Duration::from_secs(60 * 60)
+    }
+}
+
+/// 构造 401 未认证响应。
+fn unauthorized(message: &str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ApiResponse {
+            code: 401,
+            data: (),
+            message: message.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+/// 认证中间件:校验 Authorization: Bearer <token>,通过后注入 [`CurrentUser`]。
+pub async fn auth_middleware(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.to_string());
+
+    let token = match token {
+        Some(t) => t,
+        None => return unauthorized("未登录或缺少认证信息"),
+    };
+
+    // 读锁校验会话有效性,避免长期持锁。
+    let current = {
+        let sessions = state.sessions.read().await;
+        match sessions.get(&token) {
+            Some(session) if !session.is_expired() => Some(CurrentUser {
+                username: session.username.clone(),
+                token: token.clone(),
+            }),
+            _ => None,
+        }
+    };
+
+    match current {
+        Some(current) => {
+            let mut request = request;
+            request.extensions_mut().insert(current);
+            next.run(request).await
+        }
+        None => {
+            // 过期或无效,清理可能存在的过期 token 后拒绝。
+            state.sessions.write().await.remove(&token);
+            unauthorized("登录已过期或凭证无效,请重新登录")
+        }
+    }
 }
 
 // ==================== API 路由处理器 ====================
 
-pub async fn login_handler() -> impl IntoResponse {
-    Json(ApiResponse::success(mock_user_info()))
+/// 登录:校验账号密码,签发会话 token。
+pub async fn login_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<LoginRequest>,
+) -> Response {
+    let account = state
+        .accounts
+        .iter()
+        .find(|a| a.username == payload.username && a.password == payload.password);
+
+    match account {
+        Some(acc) => {
+            let token = Uuid::new_v4().to_string();
+            let expires_at = SystemTime::now() + session_ttl(payload.remember);
+            state.sessions.write().await.insert(
+                token.clone(),
+                Session {
+                    username: acc.username.clone(),
+                    expires_at,
+                },
+            );
+            let user = UserInfo::from_username(&acc.username);
+            (
+                StatusCode::OK,
+                Json(ApiResponse::success(LoginResponse { token, user })),
+            )
+                .into_response()
+        }
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse {
+                code: 400,
+                data: (),
+                message: "用户名或密码错误".to_string(),
+            }),
+        )
+            .into_response(),
+    }
 }
 
-pub async fn user_info_handler() -> impl IntoResponse {
-    Json(ApiResponse::success(mock_user_info()))
+/// 登出:注销当前会话 token。
+pub async fn logout_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
+) -> impl IntoResponse {
+    state.sessions.write().await.remove(&current.token);
+    Json(ApiResponse::success(()))
+}
+
+/// 获取当前登录用户信息。
+pub async fn user_info_handler(Extension(current): Extension<CurrentUser>) -> impl IntoResponse {
+    Json(ApiResponse::success(UserInfo::from_username(
+        &current.username,
+    )))
 }
 
 // 获取网关运行时系统信息(版本、监听端口、启动时间等只读快照)
