@@ -208,22 +208,13 @@ impl DynamicConfig {
 mod tests {
     use super::*;
 
-    fn route(id: &str, uri: &str) -> RouteDefinition {
-        RouteDefinition {
-            id: id.to_string(),
-            uri: uri.to_string(),
-            predicates: Predicates::default(),
-            plugins: vec![],
-            strip_prefix: None,
-            strip_index: None,
-            timeout: None,
-        }
-    }
-
     #[test]
     fn test_validate_accepts_valid_config() {
         let cfg = DynamicConfig {
-            routes: vec![route("a", "lb://svc-a"), route("b", "http://x")],
+            routes: vec![
+                RouteDefinition::new("a", "lb://svc-a"),
+                RouteDefinition::new("b", "http://x"),
+            ],
             global_plugins: vec![],
             services: BTreeMap::new(),
             certificates: vec![CertificateConfig {
@@ -243,7 +234,10 @@ mod tests {
     #[test]
     fn test_validate_rejects_duplicate_route_id() {
         let cfg = DynamicConfig {
-            routes: vec![route("dup", "lb://a"), route("dup", "lb://b")],
+            routes: vec![
+                RouteDefinition::new("dup", "lb://a"),
+                RouteDefinition::new("dup", "lb://b"),
+            ],
             global_plugins: vec![],
             services: BTreeMap::new(),
             certificates: vec![],
@@ -260,7 +254,7 @@ mod tests {
     #[test]
     fn test_validate_rejects_empty_route_id() {
         let cfg = DynamicConfig {
-            routes: vec![route("", "lb://a")],
+            routes: vec![RouteDefinition::new("", "lb://a")],
             global_plugins: vec![],
             services: BTreeMap::new(),
             certificates: vec![],
@@ -277,7 +271,7 @@ mod tests {
     #[test]
     fn test_validate_rejects_empty_uri() {
         let cfg = DynamicConfig {
-            routes: vec![route("ok-id", "")],
+            routes: vec![RouteDefinition::new("ok-id", "")],
             global_plugins: vec![],
             services: BTreeMap::new(),
             certificates: vec![],

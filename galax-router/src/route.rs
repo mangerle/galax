@@ -57,6 +57,21 @@ pub struct RouteDefinition {
     pub timeout: Option<TimeoutConfig>,
 }
 
+impl RouteDefinition {
+    /// 创建一个新的便捷路由定义，默认断言为空，插件列表为空，超时与前缀裁剪配置为空。
+    pub fn new(id: impl Into<String>, uri: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            uri: uri.into(),
+            predicates: Predicates::default(),
+            plugins: vec![],
+            strip_prefix: None,
+            strip_index: None,
+            timeout: None,
+        }
+    }
+}
+
 /// 目标后端服务类型及协议配置
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpstreamTarget {

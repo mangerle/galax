@@ -16,23 +16,16 @@ mod tests {
 
     #[test]
     fn test_route_matching() {
-        let def = RouteDefinition {
-            id: "user-service".to_string(),
-            uri: "lb://user-service".to_string(),
-            predicates: Predicates {
-                path: Some(vec!["/user/**".to_string()]),
-                // 多方法 OR:GET 与 POST 任一命中即通过
-                method: Some(vec!["GET".to_string(), "POST".to_string()]),
-                header: Some(HashMap::from([(
-                    "X-Auth".to_string(),
-                    HeaderMatch::Exact("Admin".to_string()),
-                )])),
-                ..Default::default()
-            },
-            plugins: vec![],
-            strip_prefix: None,
-            strip_index: None,
-            timeout: None,
+        let mut def = RouteDefinition::new("user-service", "lb://user-service");
+        def.predicates = Predicates {
+            path: Some(vec!["/user/**".to_string()]),
+            // 多方法 OR:GET 与 POST 任一命中即通过
+            method: Some(vec!["GET".to_string(), "POST".to_string()]),
+            header: Some(HashMap::from([(
+                "X-Auth".to_string(),
+                HeaderMatch::Exact("Admin".to_string()),
+            )])),
+            ..Default::default()
         };
 
         let registry = RouteRegistry::new(vec![def]).unwrap();
@@ -72,29 +65,22 @@ mod tests {
     #[test]
     fn test_header_match_modes() {
         // 覆盖 Header 三种匹配方式:精确 / 前缀 / 正则,多键值对之间 AND
-        let def = RouteDefinition {
-            id: "header-test".to_string(),
-            uri: "lb://svc".to_string(),
-            predicates: Predicates {
-                path: Some(vec!["/api/**".to_string()]),
-                method: None,
-                header: Some(HashMap::from([
-                    ("X-Exact".to_string(), HeaderMatch::Exact("v1".to_string())),
-                    (
-                        "X-Prefix".to_string(),
-                        HeaderMatch::Prefix("Bearer ".to_string()),
-                    ),
-                    (
-                        "X-Version".to_string(),
-                        HeaderMatch::Regex(RegexSpec::new(r"^v\d+\.\d+$").unwrap()),
-                    ),
-                ])),
-                ..Default::default()
-            },
-            plugins: vec![],
-            strip_prefix: None,
-            strip_index: None,
-            timeout: None,
+        let mut def = RouteDefinition::new("header-test", "lb://svc");
+        def.predicates = Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            method: None,
+            header: Some(HashMap::from([
+                ("X-Exact".to_string(), HeaderMatch::Exact("v1".to_string())),
+                (
+                    "X-Prefix".to_string(),
+                    HeaderMatch::Prefix("Bearer ".to_string()),
+                ),
+                (
+                    "X-Version".to_string(),
+                    HeaderMatch::Regex(RegexSpec::new(r"^v\d+\.\d+$").unwrap()),
+                ),
+            ])),
+            ..Default::default()
         };
 
         let registry = RouteRegistry::new(vec![def]).unwrap();

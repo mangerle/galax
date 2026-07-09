@@ -417,17 +417,6 @@ mod tests {
 
     // ====================== merge_routes 单测 ======================
 
-    fn route(id: &str, uri: &str) -> RouteDefinition {
-        RouteDefinition {
-            id: id.to_string(),
-            uri: uri.to_string(),
-            predicates: Predicates::default(),
-            plugins: vec![],
-            strip_prefix: None,
-            strip_index: None,
-            timeout: None,
-        }
-    }
 
     /// 由路由列表构造最小 DynamicConfig(空全局插件、空 services),供 merge_routes 测试。
     fn cfg_with_routes(routes: Vec<RouteDefinition>) -> DynamicConfig {
@@ -442,7 +431,10 @@ mod tests {
 
     #[test]
     fn test_merge_routes_empty_discovered_keeps_base() {
-        let base = cfg_with_routes(vec![route("a", "lb://svc-a"), route("b", "http://x")]);
+        let base = cfg_with_routes(vec![
+            RouteDefinition::new("a", "lb://svc-a"),
+            RouteDefinition::new("b", "http://x"),
+        ]);
         let merged = merge_routes(&base, &HashSet::new());
         assert_eq!(merged.len(), 2, "discovered 为空时,merge 长度等于 base");
         assert_eq!(merged[0].id, "a");
@@ -452,7 +444,7 @@ mod tests {
     #[test]
     fn test_merge_routes_explicit_uri_blocks_dynamic_fallback() {
         // 显式路由 lb://svc-a 应抑制 discovered 里 svc-a 的兜底
-        let base = cfg_with_routes(vec![route("explicit-a", "lb://svc-a")]);
+        let base = cfg_with_routes(vec![RouteDefinition::new("explicit-a", "lb://svc-a")]);
         let mut discovered = HashSet::new();
         discovered.insert("svc-a".to_string());
         discovered.insert("svc-b".to_string());
@@ -521,7 +513,10 @@ mod tests {
     fn test_merge_routes_https_scheme_suppressed_by_explicit_lbs_uri() {
         // 显式路由 lbs://secure-svc 应抑制 discovered 里 secure-svc 的兜底
         // (即使 scheme=https 生成同 URI,也会被 existing_uris 查重跳过)
-        let mut base = cfg_with_routes(vec![route("explicit-secure", "lbs://secure-svc")]);
+        let mut base = cfg_with_routes(vec![RouteDefinition::new(
+            "explicit-secure",
+            "lbs://secure-svc",
+        )]);
         base.services.insert(
             "secure-svc".to_string(),
             galax_config::ServiceConfig {
@@ -543,7 +538,10 @@ mod tests {
     /// 重复路径插入而失败(两条同 id 路由均走相同 fallback 通配路径)
     fn dup_id_config() -> DynamicConfig {
         DynamicConfig {
-            routes: vec![route("dup", "lb://a"), route("dup", "lb://b")],
+            routes: vec![
+                RouteDefinition::new("dup", "lb://a"),
+                RouteDefinition::new("dup", "lb://b"),
+            ],
             global_plugins: vec![],
             services: BTreeMap::new(),
             certificates: vec![],
@@ -600,7 +598,7 @@ mod tests {
 
         // 先应用一份合法配置
         let good = DynamicConfig {
-            routes: vec![route("ok", "lb://svc")],
+            routes: vec![RouteDefinition::new("ok", "lb://svc")],
             global_plugins: vec![],
             services: BTreeMap::new(),
             certificates: vec![],
