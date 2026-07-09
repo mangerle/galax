@@ -3,8 +3,6 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use galax_router::Predicates;
 use galax_router::{PluginDefinition, RouteDefinition};
 
 /// 上游协议方案。用于服务级配置 [`ServiceConfig::scheme`],

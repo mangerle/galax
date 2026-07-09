@@ -14,26 +14,168 @@ use crate::models::{
 };
 use crate::service::{ApiResponse, AppState};
 
+// ==================== 宏与辅助工具 ====================
+
+macro_rules! load_config_or_err {
+    ($state:expr, $data_fallback:expr) => {
+        match $state.config_source.load_config().await {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                log::error!("读取动态配置失败: {:?}", e);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiResponse {
+                        code: 500,
+                        data: $data_fallback,
+                        message: format!("读取动态配置失败: {}", e),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    };
+    ($state:expr) => {
+        load_config_or_err!($state, ())
+    };
+}
+
+macro_rules! save_config_or_err {
+    ($state:expr, $config:expr) => {
+        match $state.config_source.save_config($config).await {
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("保存动态配置失败: {:?}", e);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiResponse {
+                        code: 500,
+                        data: (),
+                        message: format!("保存动态配置失败: {}", e),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    };
+}
+
+struct BuiltInPluginMeta {
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    category: &'static str,
+}
+
+const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
+    BuiltInPluginMeta {
+        name: "AddRequestHeader",
+        title: "添加请求头 (AddRequestHeader)",
+        description: "在请求向下游转发前，向请求中添加指定的 HTTP 请求头。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "AddResponseHeader",
+        title: "添加响应头 (AddResponseHeader)",
+        description: "向客户端返回的响应中添加指定的 HTTP 响应头。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "SetRequestHeader",
+        title: "设置请求头 (SetRequestHeader)",
+        description: "设置请求中指定的 HTTP 请求头，若存在则直接覆盖旧值。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "SetResponseHeader",
+        title: "设置响应头 (SetResponseHeader)",
+        description: "设置返回响应中指定的 HTTP 响应头，若存在则直接覆盖旧值。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "RemoveRequestHeader",
+        title: "删除请求头 (RemoveRequestHeader)",
+        description: "转发请求到下游前，在请求中删除指定的 HTTP 请求头。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "RemoveResponseHeader",
+        title: "删除响应头 (RemoveResponseHeader)",
+        description: "向客户端返回响应前，在响应体中删除指定的 HTTP 响应头。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "ApiSignature",
+        title: "API 签名校验 (ApiSignature)",
+        description: "针对客户端请求携带的签名及时间戳进行完整性与合法性校验。",
+        category: "auth",
+    },
+    BuiltInPluginMeta {
+        name: "CircuitBreaker",
+        title: "熔断降级 (CircuitBreaker)",
+        description: "对异常或响应过慢的路由服务进行主动拦截熔断，避免级联故障雪崩。",
+        category: "security",
+    },
+    BuiltInPluginMeta {
+        name: "Cors",
+        title: "跨域配置 (Cors)",
+        description: "为特定的路由或全局服务统一配置跨域资源共享 (CORS) 头访问规则。",
+        category: "security",
+    },
+    BuiltInPluginMeta {
+        name: "GrayRelease",
+        title: "灰度发布 (GrayRelease)",
+        description: "通过特定的请求头参数将部分流量智能分流路由到灰度版本物理上游。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "IPRestriction",
+        title: "IP 访问控制 (IPRestriction)",
+        description: "配置基于单个 IP 或子网 CIDR 的白名单或黑名单访问安全规则拦截。",
+        category: "security",
+    },
+    BuiltInPluginMeta {
+        name: "RateLimit",
+        title: "限流保护 (RateLimit)",
+        description: "基于令牌桶与滑动窗口算法限流，支持客户端 IP 或请求头细粒度频次限流。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "Redirect",
+        title: "协议重定向 (Redirect)",
+        description: "对特定的 HTTP 请求执行包含指定状态码的 URI 协议重定向跳转。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "RequestId",
+        title: "链路唯一标识 (RequestId)",
+        description: "网关自动为每个传入的 HTTP 请求生成并注入链路唯一跟踪的 Request-ID 头。",
+        category: "security",
+    },
+    BuiltInPluginMeta {
+        name: "RequestSizeLimit",
+        title: "请求大小限制 (RequestSizeLimit)",
+        description: "限制客户端允许上传的单次最大请求体字节大小，阻断大文件滥用。",
+        category: "security",
+    },
+];
+
+fn mock_user_info() -> serde_json::Value {
+    serde_json::json!({
+        "username": "admin",
+        "displayName": "系统管理员",
+        "type": "admin",
+        "avatarUrl": "https://api.dicebear.com/7.x/bottts/svg?seed=Galax"
+    })
+}
+
 // ==================== API 路由处理器 ====================
 
 pub async fn login_handler() -> impl IntoResponse {
-    let user_info = serde_json::json!({
-        "username": "admin",
-        "displayName": "系统管理员",
-        "type": "admin",
-        "avatarUrl": "https://api.dicebear.com/7.x/bottts/svg?seed=Galax"
-    });
-    Json(ApiResponse::success(user_info))
+    Json(ApiResponse::success(mock_user_info()))
 }
 
 pub async fn user_info_handler() -> impl IntoResponse {
-    let user_info = serde_json::json!({
-        "username": "admin",
-        "displayName": "系统管理员",
-        "type": "admin",
-        "avatarUrl": "https://api.dicebear.com/7.x/bottts/svg?seed=Galax"
-    });
-    Json(ApiResponse::success(user_info))
+    Json(ApiResponse::success(mock_user_info()))
 }
 
 // 获取网关运行时系统信息(版本、监听端口、启动时间等只读快照)
@@ -43,25 +185,10 @@ pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl Int
 
 // 获取路由列表
 pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.config_source.load_config().await {
-        Ok(config) => {
-            let frontend_routes: Vec<FrontendRoute> =
-                config.routes.iter().map(route_def_to_frontend).collect();
-            (StatusCode::OK, Json(ApiResponse::success(frontend_routes))).into_response()
-        }
-        Err(e) => {
-            log::error!("读取动态配置失败: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: Vec::<FrontendRoute>::new(),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    let config = load_config_or_err!(state, Vec::<FrontendRoute>::new());
+    let frontend_routes: Vec<FrontendRoute> =
+        config.routes.iter().map(route_def_to_frontend).collect();
+    (StatusCode::OK, Json(ApiResponse::success(frontend_routes))).into_response()
 }
 
 // 新建路由
@@ -69,20 +196,7 @@ pub async fn create_route(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<FrontendRoute>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     if config.routes.iter().any(|r| r.id == payload.name) {
         return (
@@ -113,24 +227,9 @@ pub async fn create_route(
 
     config.routes.push(route_def);
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!("成功添加新路由 [{}]，已保存到配置源", payload.name);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("保存动态配置失败: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("保存动态配置失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!("成功添加新路由 [{}]，已保存到配置源", payload.name);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 // 更新路由
@@ -139,20 +238,7 @@ pub async fn update_route(
     AxumPath(route_id): AxumPath<String>,
     Json(payload): Json<FrontendRoute>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     let idx = match config.routes.iter().position(|r| r.id == route_id) {
         Some(i) => i,
@@ -193,24 +279,9 @@ pub async fn update_route(
 
     config.routes[idx] = route_def;
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!("成功修改路由 [{}]，已保存到配置源", route_id);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("保存动态配置失败: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("保存动态配置失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!("成功修改路由 [{}]，已保存到配置源", route_id);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 // 删除路由
@@ -218,20 +289,7 @@ pub async fn delete_route(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     let original_len = config.routes.len();
     config.routes.retain(|r| r.id != route_id);
@@ -248,24 +306,9 @@ pub async fn delete_route(
             .into_response();
     }
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!("成功删除路由 [{}]，已保存到配置源", route_id);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("保存动态配置失败: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("保存动态配置失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!("成功删除路由 [{}]，已保存到配置源", route_id);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 /// 获取指定路由的插件列表（返回所有内置可用插件 + 该路由已启用的回显）
@@ -273,20 +316,7 @@ pub async fn get_route_plugins(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: Vec::<serde_json::Value>::new(),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let config = load_config_or_err!(state, Vec::<serde_json::Value>::new());
 
     // 查找路由的已有插件配置
     let existing_plugins = config
@@ -296,102 +326,13 @@ pub async fn get_route_plugins(
         .map(|r| r.plugins.clone())
         .unwrap_or_default();
 
-    // 内置可用插件模板（同全局插件页，用于回显启用状态与参数）
-    let built_in_names = vec![
-        (
-            "AddRequestHeader",
-            "添加请求头 (AddRequestHeader)",
-            "在请求向下游转发前，向请求中添加指定的 HTTP 请求头。",
-            "traffic",
-        ),
-        (
-            "AddResponseHeader",
-            "添加响应头 (AddResponseHeader)",
-            "向客户端返回的响应中添加指定的 HTTP 响应头。",
-            "traffic",
-        ),
-        (
-            "SetRequestHeader",
-            "设置请求头 (SetRequestHeader)",
-            "设置请求中指定的 HTTP 请求头，若存在则直接覆盖旧值。",
-            "traffic",
-        ),
-        (
-            "SetResponseHeader",
-            "设置响应头 (SetResponseHeader)",
-            "设置返回响应中指定的 HTTP 响应头，若存在则直接覆盖旧值。",
-            "traffic",
-        ),
-        (
-            "RemoveRequestHeader",
-            "删除请求头 (RemoveRequestHeader)",
-            "转发请求到下游前，在请求中删除指定的 HTTP 请求头。",
-            "traffic",
-        ),
-        (
-            "RemoveResponseHeader",
-            "删除响应头 (RemoveResponseHeader)",
-            "向客户端返回响应前，在响应体中删除指定的 HTTP 响应头。",
-            "traffic",
-        ),
-        (
-            "ApiSignature",
-            "API 签名校验 (ApiSignature)",
-            "针对客户端请求携带的签名及时间戳进行完整性与合法性校验。",
-            "auth",
-        ),
-        (
-            "CircuitBreaker",
-            "熔断降级 (CircuitBreaker)",
-            "对异常或响应过慢的路由服务进行主动拦截熔断，避免级联故障雪崩。",
-            "security",
-        ),
-        (
-            "Cors",
-            "跨域配置 (Cors)",
-            "为特定的路由或全局服务统一配置跨域资源共享 (CORS) 头访问规则。",
-            "security",
-        ),
-        (
-            "GrayRelease",
-            "灰度发布 (GrayRelease)",
-            "通过特定的请求头参数将部分流量智能分流路由到灰度版本物理上游。",
-            "traffic",
-        ),
-        (
-            "IPRestriction",
-            "IP 访问控制 (IPRestriction)",
-            "配置基于单个 IP 或子网 CIDR 的白名单或黑名单访问安全规则拦截。",
-            "security",
-        ),
-        (
-            "RateLimit",
-            "限流保护 (RateLimit)",
-            "基于令牌桶与滑动窗口算法限流，支持客户端 IP 或请求头细粒度频次限流。",
-            "traffic",
-        ),
-        (
-            "Redirect",
-            "协议重定向 (Redirect)",
-            "对特定的 HTTP 请求执行包含指定状态码的 URI 协议重定向跳转。",
-            "traffic",
-        ),
-        (
-            "RequestId",
-            "链路唯一标识 (RequestId)",
-            "网关自动为每个传入的 HTTP 请求生成并注入链路唯一跟踪的 Request-ID 头。",
-            "security",
-        ),
-        (
-            "RequestSizeLimit",
-            "请求大小限制 (RequestSizeLimit)",
-            "限制客户端允许上传的单次最大请求体字节大小，阻断大文件滥用。",
-            "security",
-        ),
-    ];
-
     let mut response_plugins = Vec::new();
-    for (name, title, description, category) in built_in_names {
+    for p_meta in BUILT_IN_PLUGINS {
+        let name = p_meta.name;
+        let title = p_meta.title;
+        let description = p_meta.description;
+        let category = p_meta.category;
+
         let route_plugin = existing_plugins.iter().find(|p| p.name == name);
         let enabled = route_plugin.is_some();
         let priority = route_plugin.map(|p| p.order).unwrap_or(0);
@@ -421,20 +362,7 @@ pub async fn update_route_plugin(
     AxumPath((route_id, plugin_name)): AxumPath<(String, String)>,
     Json(payload): Json<RoutePluginPayload>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     let route = match config.routes.iter_mut().find(|r| r.id == route_id) {
         Some(r) => r,
@@ -469,28 +397,13 @@ pub async fn update_route_plugin(
         });
     }
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!(
-                "成功更新路由 [{}] 的插件 [{}] 配置，已保存到配置源",
-                route_id,
-                plugin_name
-            );
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("保存动态配置失败: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("保存动态配置失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!(
+        "成功更新路由 [{}] 的插件 [{}] 配置，已保存到配置源",
+        route_id,
+        plugin_name
+    );
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 // 获取服务列表
@@ -644,20 +557,7 @@ pub async fn update_service_config(
     AxumPath(service_name): AxumPath<String>,
     Json(payload): Json<ServiceConfigPayload>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     let scheme_enum = match payload.scheme.as_deref() {
         Some("https") => galax_config::Scheme::Https,
@@ -672,140 +572,30 @@ pub async fn update_service_config(
         },
     );
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!(
-                "成功更新服务 [{}] 的负载均衡配置，已存入配置源",
-                service_name
-            );
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("保存服务 [{}] 的配置失败: {:?}", service_name, e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("保存配置源失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!(
+        "成功更新服务 [{}] 的负载均衡配置，已存入配置源",
+        service_name
+    );
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let dynamic_config = state.config_source.load_config().await.ok();
 
-    // 内置的可用插件模板
-    let built_in_templates = vec![
-        serde_json::json!({
-          "name": "AddRequestHeader",
-          "title": "添加请求头 (AddRequestHeader)",
-          "description": "在请求向下游转发前，向请求中添加指定的 HTTP 请求头。",
-          "category": "traffic",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "AddResponseHeader",
-          "title": "添加响应头 (AddResponseHeader)",
-          "description": "向客户端返回的响应中添加指定的 HTTP 响应头。",
-          "category": "traffic",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "SetRequestHeader",
-          "title": "设置请求头 (SetRequestHeader)",
-          "description": "设置请求中指定的 HTTP 请求头，若存在则直接覆盖旧值。",
-          "category": "traffic",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "SetResponseHeader",
-          "title": "设置响应头 (SetResponseHeader)",
-          "description": "设置返回响应中指定的 HTTP 响应头，若存在则直接覆盖旧值。",
-          "category": "traffic",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "RemoveRequestHeader",
-          "title": "删除请求头 (RemoveRequestHeader)",
-          "description": "转发请求到下游前，在请求中删除指定的 HTTP 请求头。",
-          "category": "traffic",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "RemoveResponseHeader",
-          "title": "删除响应头 (RemoveResponseHeader)",
-          "description": "向客户端返回响应前，在响应体中删除指定的 HTTP 响应头。",
-          "category": "traffic",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "ApiSignature",
-          "title": "API 签名校验 (ApiSignature)",
-          "description": "针对客户端请求携带的签名及时间戳进行完整性与合法性校验。",
-          "category": "auth",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "CircuitBreaker",
-          "title": "熔断降级 (CircuitBreaker)",
-          "description": "对异常或响应过慢的路由服务进行主动拦截熔断，避免级联故障雪崩。",
-          "category": "security",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "Cors",
-          "title": "跨域配置 (Cors)",
-          "description": "为特定的路由或全局服务统一配置跨域资源共享 (CORS) 头访问规则。",
-          "category": "security",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "GrayRelease",
-          "title": "灰度发布 (GrayRelease)",
-          "description": "通过特定的请求头参数将部分流量智能分流路由到灰度版本物理上游。",
-          "category": "traffic",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "IPRestriction",
-          "title": "IP 访问控制 (IPRestriction)",
-          "description": "配置基于单个 IP 或子网 CIDR 的白名单或黑名单访问安全规则拦截。",
-          "category": "security",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "RateLimit",
-          "title": "限流保护 (RateLimit)",
-          "description": "基于令牌桶与滑动窗口算法限流，支持客户端 IP 或请求头细粒度频次限流。",
-          "category": "traffic",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "Redirect",
-          "title": "协议重定向 (Redirect)",
-          "description": "对特定的 HTTP 请求执行包含指定状态码的 URI 协议重定向跳转。",
-          "category": "traffic",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "RequestId",
-          "title": "链路唯一标识 (RequestId)",
-          "description": "网关自动为每个传入的 HTTP 请求生成并注入链路唯一跟踪的 Request-ID 头。",
-          "category": "security",
-          "builtIn": true
-        }),
-        serde_json::json!({
-          "name": "RequestSizeLimit",
-          "title": "请求大小限制 (RequestSizeLimit)",
-          "description": "限制客户端允许上传的单次最大请求体字节大小，阻断大文件滥用。",
-          "category": "security",
-          "builtIn": true
-        }),
-    ];
+    // 内置的可用插件模板，从共享元数据生成
+    let built_in_templates: Vec<serde_json::Value> = BUILT_IN_PLUGINS
+        .iter()
+        .map(|p_meta| {
+            serde_json::json!({
+                "name": p_meta.name,
+                "title": p_meta.title,
+                "description": p_meta.description,
+                "category": p_meta.category,
+                "builtIn": true
+            })
+        })
+        .collect();
 
     let mut response_plugins = Vec::new();
 
@@ -884,20 +674,7 @@ pub async fn update_global_plugin(
     AxumPath(plugin_name): AxumPath<String>,
     Json(payload): Json<PluginConfigPayload>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     config.global_plugins.retain(|p| p.name != plugin_name);
 
@@ -928,45 +705,17 @@ pub async fn update_global_plugin(
         });
     }
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!(
-                "成功更新全局插件 [{}] 状态，enabled={}",
-                plugin_name,
-                payload.enabled
-            );
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("保存全局插件 [{}] 配置失败: {:?}", plugin_name, e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("保存配置源失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!(
+        "成功更新全局插件 [{}] 状态，enabled={}",
+        plugin_name,
+        payload.enabled
+    );
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let config = load_config_or_err!(state, Vec::<serde_json::Value>::new());
 
     let list: Vec<serde_json::Value> = config
         .domains
@@ -988,20 +737,7 @@ pub async fn create_domain(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DomainPayload>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     let enable_https = if payload.protocol == "https" {
         if payload.mustHttps {
@@ -1040,82 +776,26 @@ pub async fn create_domain(
         });
     }
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!("成功保存域名配置 [{}] 到配置源", payload.name);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("保存域名配置失败: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("保存配置失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!("成功保存域名配置 [{}] 到配置源", payload.name);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 pub async fn delete_domain(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     config.domains.retain(|d| d.host != name);
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!("成功从配置源删除域名 [{}]", name);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("删除域名失败: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("删除配置失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!("成功从配置源删除域名 [{}]", name);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let config = load_config_or_err!(state, Vec::<serde_json::Value>::new());
 
     let list: Vec<serde_json::Value> = config
         .certificates
@@ -1159,20 +839,7 @@ pub async fn create_tls_certificate(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CertificatePayload>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     // 存在就更新，不存在就插入
     if let Some(c) = config
@@ -1190,44 +857,16 @@ pub async fn create_tls_certificate(
         });
     }
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!("成功保存证书 [{}] 到配置源", payload.name);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("保存证书失败: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("保存配置失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!("成功保存证书 [{}] 到配置源", payload.name);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 pub async fn delete_tls_certificate(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let mut config = match state.config_source.load_config().await {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("读取动态配置失败: {}", e),
-                }),
-            )
-                .into_response();
-        }
-    };
+    let mut config = load_config_or_err!(state);
 
     // 强引用完整性：若还有域名绑定到该证书，拒绝删除以避免网关崩溃
     if config
@@ -1248,24 +887,9 @@ pub async fn delete_tls_certificate(
 
     config.certificates.retain(|c| c.id != id);
 
-    match state.config_source.save_config(&config).await {
-        Ok(_) => {
-            log::info!("成功从配置源删除证书 [{}]", id);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
-        Err(e) => {
-            log::error!("删除证书失败: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiResponse {
-                    code: 500,
-                    data: (),
-                    message: format!("删除配置失败: {}", e),
-                }),
-            )
-                .into_response()
-        }
-    }
+    save_config_or_err!(state, &config);
+    log::info!("成功从配置源删除证书 [{}]", id);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 pub async fn metrics_handler() -> impl IntoResponse {
