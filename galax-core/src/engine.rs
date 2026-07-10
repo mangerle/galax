@@ -165,6 +165,11 @@ fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<Route
 }
 
 impl Gateway {
+    /// 获取当前网关内存中真实生效的动态配置基线快照。
+    pub fn get_current_config(&self) -> Arc<DynamicConfig> {
+        self.base_config.load_full()
+    }
+
     /// 创建一个新的网关实例。
     ///
     /// 以传入的 `initial_config` 作为初始基线构建状态。主流程中,

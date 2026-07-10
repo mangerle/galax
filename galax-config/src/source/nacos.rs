@@ -11,6 +11,7 @@ use tokio::sync::watch;
 
 use super::ConfigSource;
 use crate::dynamic::DynamicConfig;
+use crate::dynamic::DynamicConfigExt;
 
 /// 构建 Nacos 客户端属性的辅助函数
 pub fn build_nacos_client_props(

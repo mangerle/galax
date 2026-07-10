@@ -35,7 +35,7 @@ pub struct FrontendRoute {
 // ==================== 2. 核心转换函数 ====================
 
 // 将网关路由定义转换为前端路由
-pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
+pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendRoute {
     let mut domains = Vec::new();
     let mut headers = Vec::new();
     let mut methods = Vec::new();
@@ -113,7 +113,7 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
         name: def.id.clone(),
         domains,
         paths,
-        status: "已生效".to_string(),
+        status,
         methods,
         headers,
         strip_prefix: def.strip_prefix,

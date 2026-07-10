@@ -15,4 +15,3 @@ async-trait = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 regex = { workspace = true }
-serde_yaml = { workspace = true }

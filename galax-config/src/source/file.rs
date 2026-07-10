@@ -9,6 +9,7 @@ use tokio::sync::watch;
 
 use super::ConfigSource;
 use crate::dynamic::DynamicConfig;
+use crate::dynamic::DynamicConfigExt;
 
 /// 基于本地文件系统的动态配置源(单文件模式)。
 ///

@@ -322,9 +322,7 @@ pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse
             } else {
                 "未生效"
             };
-            let mut fr = route_def_to_frontend(r);
-            fr.status = status.to_string();
-            fr
+            route_def_to_frontend(r, status.to_string())
         })
         .collect();
 
@@ -568,7 +566,8 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
     // 获取内存中活跃的负载均衡器快照，用以查询真实的实例健康状态
     let active_balancers = state.gateway.lb_registry.get_active_balancers();
 
-    let dynamic_config = state.config_source.load_config().await.ok();
+    // 性能优化：直接读取网关内存中已加载的动态配置基线快照，零文件 IO 与反序列化开销
+    let dynamic_config = state.gateway.get_current_config();
 
     let mut services_response = Vec::new();
     for (svc_name, source_type) in services_with_source {
@@ -615,16 +614,12 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             })
             .collect();
 
-        let (lb_policy, scheme) = if let Some(ref config) = dynamic_config {
-            if let Some(svc_conf) = config.services.get(&svc_name) {
-                let s_str = match svc_conf.scheme {
-                    galax_config::Scheme::Https => "https",
-                    galax_config::Scheme::Http => "http",
-                };
-                (svc_conf.lb_policy.clone(), s_str.to_string())
-            } else {
-                ("round_robin".to_string(), "http".to_string())
-            }
+        let (lb_policy, scheme) = if let Some(svc_conf) = dynamic_config.services.get(&svc_name) {
+            let s_str = match svc_conf.scheme {
+                galax_config::Scheme::Https => "https",
+                galax_config::Scheme::Http => "http",
+            };
+            (svc_conf.lb_policy.clone(), s_str.to_string())
         } else {
             ("round_robin".to_string(), "http".to_string())
         };
@@ -640,6 +635,13 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             "scheme": scheme
         }));
     }
+
+    // 体验优化：按服务名升序排序，避免由于 HashMap 的无序迭代导致控制台展示顺序跳动
+    services_response.sort_by(|a, b| {
+        let name_a = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let name_b = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        name_a.cmp(name_b)
+    });
 
     Json(ApiResponse::success(services_response)).into_response()
 }
