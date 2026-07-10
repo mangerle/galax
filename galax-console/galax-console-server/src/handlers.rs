@@ -304,7 +304,7 @@ pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl Int
 pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
     let config = state.gateway.get_current_config();
-    
+
     // 获取网关内存中真实生效的路由 ID 集合
     let runtime_state = state.gateway.state.load();
     let active_route_ids: std::collections::HashSet<&str> = runtime_state
@@ -620,15 +620,20 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             })
             .collect();
 
-        let (lb_policy, scheme) = if let Some(svc_conf) = dynamic_config.services.get(&svc_name) {
-            let s_str = match svc_conf.scheme {
-                galax_config::Scheme::Https => "https",
-                galax_config::Scheme::Http => "http",
+        let (lb_policy, scheme, health_check) =
+            if let Some(svc_conf) = dynamic_config.services.get(&svc_name) {
+                let s_str = match svc_conf.scheme {
+                    galax_config::Scheme::Https => "https",
+                    galax_config::Scheme::Http => "http",
+                };
+                (
+                    svc_conf.lb_policy.clone(),
+                    s_str.to_string(),
+                    svc_conf.health_check.clone(),
+                )
+            } else {
+                ("round_robin".to_string(), "http".to_string(), None)
             };
-            (svc_conf.lb_policy.clone(), s_str.to_string())
-        } else {
-            ("round_robin".to_string(), "http".to_string())
-        };
 
         services_response.push(serde_json::json!({
             "name": svc_name,
@@ -638,7 +643,8 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             "endpoints": endpoints,
             "instances": instance_json,
             "lbPolicy": lb_policy,
-            "scheme": scheme
+            "scheme": scheme,
+            "healthCheck": health_check
         }));
     }
 
