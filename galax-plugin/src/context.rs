@@ -1,6 +1,5 @@
 use galax_discovery::ServiceInstance;
 use galax_router::Route;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// 请求处理上下文，用于在 Pingora 代理周期的不同阶段传递路由与负载均衡状态。
@@ -13,7 +12,7 @@ pub struct GatewayCtx {
     /// 匹配到的运行时路由定义。以 Arc 共享注册中心内的不可变 Route，避免每请求深拷贝。
     pub matched_route: Option<Arc<Route>>,
     /// 匹配过程中解析出的路径参数（例如路径中的通配符）
-    pub path_params: HashMap<String, String>,
+    pub path_params: Vec<(String, String)>,
     /// 最终挑选出的物理服务后端实例
     pub target_instance: Option<ServiceInstance>,
     /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。

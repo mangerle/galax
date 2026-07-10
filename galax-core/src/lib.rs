@@ -21,7 +21,6 @@ use log::{debug, error, info, warn};
 use pingora::http::ResponseHeader;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -33,7 +32,7 @@ impl ProxyHttp for Gateway {
     fn new_ctx(&self) -> Self::CTX {
         GatewayCtx {
             matched_route: None,
-            path_params: HashMap::new(),
+            path_params: Vec::new(),
             target_instance: None,
             request_start: None,
             upstream_status: None,

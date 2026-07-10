@@ -63,7 +63,7 @@ impl RouteRegistry {
         path: &str,
         method: &str,
         mut get_header: F,
-    ) -> Option<(&Arc<Route>, HashMap<String, String>)>
+    ) -> Option<(&Arc<Route>, Vec<(String, String)>)>
     where
         F: FnMut(&str) -> Option<&'a str>,
     {
@@ -72,10 +72,10 @@ impl RouteRegistry {
         let route_id = matched.value;
         let route = self.routes.get(route_id)?;
 
-        // 提取 matchit 的路径参数，存入 params
-        let mut params = HashMap::new();
+        // 提取 matchit 的路径参数，存入 params（优化为零哈希开销的紧凑 Vec 存储）
+        let mut params = Vec::with_capacity(matched.params.len());
         for (k, v) in matched.params.iter() {
-            params.insert(k.to_string(), v.to_string());
+            params.push((k.to_string(), v.to_string()));
         }
 
         // 2. 二次过滤:Method(多条 OR,命中任一即通过)与 Header(多键值 AND,全部满足)。
