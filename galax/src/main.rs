@@ -109,7 +109,6 @@ fn setup_console(
     let svc = galax_console_server::ConsoleService::new(
         gateway.clone(),
         std::path::PathBuf::from(config_path),
-        config.console.port,
         system_info,
         config.console.accounts.clone(),
     );

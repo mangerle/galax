@@ -194,11 +194,12 @@ impl<T> ApiResponse<T> {
 async fn start_console_server(
     config_source: Arc<dyn ConfigSource>,
     static_config_path: PathBuf,
-    port: u16,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
     lb_registry: Arc<LoadBalancerRegistry>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // 监听端口取自 system_info.console_port,避免与 SystemInfo 字段冗余。
+    let port = system_info.console_port;
     log::info!("正在初始化控制台后台 API 并读取配置源...");
 
     // 未配置账户时回落到内置默认账户,保证开箱即用体验。
@@ -271,7 +272,6 @@ async fn start_console_server(
 pub struct ConsoleService {
     gateway: Arc<Gateway>,
     static_config_path: PathBuf,
-    port: u16,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
 }
@@ -280,14 +280,12 @@ impl ConsoleService {
     pub fn new(
         gateway: Arc<Gateway>,
         static_config_path: PathBuf,
-        port: u16,
         system_info: SystemInfo,
         accounts: Vec<ConsoleAccount>,
     ) -> Self {
         Self {
             gateway,
             static_config_path,
-            port,
             system_info,
             accounts,
         }
@@ -312,14 +310,13 @@ impl pingora::services::Service for ConsoleService {
 
         log::info!(
             "网关动态配置源已就绪，正在拉起嵌入式控制台网页与API服务 (端口: {})...",
-            self.port
+            self.system_info.console_port
         );
 
         tokio::select! {
             res = start_console_server(
                 source,
                 self.static_config_path.clone(),
-                self.port,
                 self.system_info.clone(),
                 self.accounts.clone(),
                 self.gateway.lb_registry.clone(),
