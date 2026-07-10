@@ -549,14 +549,29 @@ mod tests {
 
     // ====================== Gateway rebuild 失败计数 单测 ======================
 
-    /// 构造一个故意带重复 id 的 routes,RouteRegistry::new 会因 matchit
-    /// 重复路径插入而失败(两条同 id 路由均走相同 fallback 通配路径)
+    /// 构造 routes,使两条路由具有相同 ID 且 path 断言冲突,
+    /// RouteRegistry::new 在 matchit 树插入时因重复路径而失败。
     fn dup_id_config() -> DynamicConfig {
+        let dup_a = RouteDefinition {
+            id: "dup".to_string(),
+            uri: "lb://a".to_string(),
+            predicates: Predicates { path: Some(vec!["/dup/**".to_string()]), ..Default::default() },
+            plugins: vec![],
+            strip_prefix: None,
+            strip_index: None,
+            timeout: None,
+        };
+        let dup_b = RouteDefinition {
+            id: "dup".to_string(),
+            uri: "lb://b".to_string(),
+            predicates: Predicates { path: Some(vec!["/dup/**".to_string()]), ..Default::default() },
+            plugins: vec![],
+            strip_prefix: None,
+            strip_index: None,
+            timeout: None,
+        };
         DynamicConfig {
-            routes: vec![
-                RouteDefinition::new("dup", "lb://a"),
-                RouteDefinition::new("dup", "lb://b"),
-            ],
+            routes: vec![dup_a, dup_b],
             global_plugins: vec![],
             services: BTreeMap::new(),
             certificates: vec![],
@@ -613,7 +628,17 @@ mod tests {
 
         // 先应用一份合法配置
         let good = DynamicConfig {
-            routes: vec![RouteDefinition::new("ok", "lb://svc")],
+            routes: vec![
+                RouteDefinition {
+                    id: "ok".to_string(),
+                    uri: "lb://svc".to_string(),
+                    predicates: Predicates { path: Some(vec!["/ok/**".to_string()]), ..Default::default() },
+                    plugins: vec![],
+                    strip_prefix: None,
+                    strip_index: None,
+                    timeout: None,
+                }
+            ],
             global_plugins: vec![],
             services: BTreeMap::new(),
             certificates: vec![],

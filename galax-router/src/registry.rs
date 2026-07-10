@@ -38,15 +38,9 @@ impl RouteRegistry {
                 }
             }
 
-            // 如果该路由没有显式配置 Path 断言，我们可以提供一个默认的通配路径 "/{*path}" 作为兜底匹配
+            // 路由必须配置 path 断言,否则构建阶段直接报错,不做静默兜底。
             if !path_registered {
-                log::warn!(
-                    "路由 {} 未定义 Path 断言，注册默认通配匹配 '/{}_default_wildcard/*path'",
-                    route_id,
-                    route_id
-                );
-                let fallback_path = format!("/{}_default_wildcard/*path", route_id);
-                router.insert(fallback_path, route_id.clone())?;
+                anyhow::bail!("路由 [{}] 未配置 path 断言——至少需要指定一条路径模式", route_id);
             }
 
             routes.insert(route_id, Arc::new(route));
