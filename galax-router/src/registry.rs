@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// 路由注册中心（匹配引擎），用于高效检索匹配的路由。
+/// 路由匹配成功的结果元组：匹配到的运行时路由引用 + 解析出的路径参数对列表
+pub type RouteMatch<'a> = (&'a Arc<Route>, Vec<(String, String)>);
+
 pub struct RouteRegistry {
     // 运行时路由为不可变配置，以 Arc 共享避免每请求深拷贝 predicates/plugins 等字段。
     routes: HashMap<String, Arc<Route>>,
@@ -63,7 +66,7 @@ impl RouteRegistry {
         path: &str,
         method: &str,
         mut get_header: F,
-    ) -> Option<(&Arc<Route>, Vec<(String, String)>)>
+    ) -> Option<RouteMatch<'_>>
     where
         F: FnMut(&str) -> Option<&'a str>,
     {
