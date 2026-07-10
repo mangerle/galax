@@ -55,7 +55,7 @@ pub struct ServiceConfig {
     pub scheme: Scheme,
 
     /// 健康检查配置。为 `None` 表示该服务不启用健康检查, 所有实例默认可用。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check: Option<HealthCheckConfig>,
 }
 
