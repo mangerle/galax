@@ -27,6 +27,96 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+/// 构建网关代理服务(包含 HTTP/HTTPS 双协议监听配置),注册到 Pingora 服务器。
+fn setup_gateway_proxy(
+    server: &mut Server,
+    gateway: &Arc<Gateway>,
+    config: &GatewayConfig,
+) -> Result<()> {
+    let mut svc = http_proxy_service_with_name(
+        &server.configuration,
+        gateway.as_ref().clone(),
+        "GalaxGatewayProxyService",
+    );
+
+    if config.http.enabled {
+        let addr = format!("0.0.0.0:{}", config.http.port);
+        svc.add_tcp(&addr);
+        info!("已启用 HTTP 监听: {}", addr);
+    }
+    if config.tls.enabled {
+        let addr = format!("0.0.0.0:{}", config.tls.port);
+        let acceptor = galax_core::GatewayTlsAcceptor {
+            state: gateway.state.clone(),
+        };
+        let callbacks: pingora::listeners::TlsAcceptCallbacks = Box::new(acceptor);
+        let mut settings = pingora::listeners::tls::TlsSettings::with_callbacks(callbacks)?;
+        settings.enable_h2();
+        svc.add_tls_with_settings(&addr, None, settings);
+        info!(
+            "已启用 HTTPS 监听: {} (以 {} 作为默认 fallback 证书)",
+            addr, config.tls.cert
+        );
+    }
+
+    server.add_service(svc);
+    Ok(())
+}
+
+/// 构建可观测性服务(health / metrics),仅在 config.observability.enabled 时生效。
+fn setup_observability(
+    server: &mut Server,
+    gateway: &Arc<Gateway>,
+    config: &GatewayConfig,
+) -> Result<()> {
+    if !config.observability.enabled {
+        return Ok(());
+    }
+    let app = HttpServer::new_app(observability::ObservabilityApp::new(
+        gateway.clone(),
+        &config.observability,
+    ));
+    let mut svc = Service::new("Observability".to_string(), app);
+    let addr = format!("0.0.0.0:{}", config.observability.port);
+    svc.add_tcp(&addr);
+    server.add_service(svc);
+    info!(
+        "已启用可观测性管理: {} (/live /ready /health /metrics)",
+        addr
+    );
+    Ok(())
+}
+
+/// 构建嵌入式控制台服务,仅在 config.console.enabled 时生效。
+fn setup_console(
+    server: &mut Server,
+    gateway: &Arc<Gateway>,
+    config: &GatewayConfig,
+    config_path: &str,
+    started_at_ms: i64,
+    pingora_threads: Option<usize>,
+) -> Result<()> {
+    if !config.console.enabled {
+        return Ok(());
+    }
+    let system_info = galax_console_server::SystemInfo::from_config(
+        config,
+        started_at_ms,
+        pingora_threads,
+        env!("CARGO_PKG_VERSION").to_string(),
+        env!("BUILD_PROFILE").to_string(),
+    );
+    let svc = galax_console_server::ConsoleService::new(
+        gateway.clone(),
+        std::path::PathBuf::from(config_path),
+        config.console.port,
+        system_info,
+        config.console.accounts.clone(),
+    );
+    server.add_service(svc);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // 记录进程启动时间(Unix 毫秒),供控制台系统设置页展示运行时长。
     let started_at_ms = std::time::SystemTime::now()
@@ -85,104 +175,30 @@ fn main() -> Result<()> {
     let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
     server.bootstrap();
 
-    // 构建 Pingora 的 HttpProxyService 并挂载网关引擎。
-    // 这里 clone 的上 `Gateway`(不是 Arc<Gateway>),满足 Pingora 内部对值类型的要求。
-    // 浅克隆语义详见 engine.rs 的 `impl Clone for Gateway`:
-    // 所有 ArcSwap 容器共享,因此 Pingora 内的副本能即时看到后台服务对 state 的更新。
-    let mut gateway_service = http_proxy_service_with_name(
-        &server.configuration,
-        gateway.as_ref().clone(),
-        "GalaxGatewayProxyService",
-    );
-
-    // 业务监听端口:明文 HTTP 与下游 TLS 终止(HTTPS)相互独立,至少启用其一(已由
-    // validate 校验)。二者挂载到同一个 HttpProxyService 上,共享路由树与插件链——
-    // 这是 Pingora Listeners 原生支持的多端点能力,无需额外接线。
-    if config.http.enabled {
-        let http_addr = format!("0.0.0.0:{}", config.http.port);
-        gateway_service.add_tcp(&http_addr);
-        info!("已启用 HTTP 监听: {}", http_addr);
-    }
-    if config.tls.enabled {
-        let tls_addr = format!("0.0.0.0:{}", config.tls.port);
-
-        // 动态匹配 SNI 的握手回调
-        let tls_acceptor = galax_core::GatewayTlsAcceptor {
-            state: gateway.state.clone(),
-        };
-        let my_callbacks: pingora::listeners::TlsAcceptCallbacks = Box::new(tls_acceptor);
-        let mut tls_settings = pingora::listeners::tls::TlsSettings::with_callbacks(my_callbacks)?;
-        tls_settings.enable_h2();
-
-        // 注册到网关 TLS 端口监听中，以提供多证书动态 SNI 握手支持
-        gateway_service.add_tls_with_settings(&tls_addr, None, tls_settings);
-        info!(
-            "已启用 HTTPS 监听: {} (以 {} 作为默认 fallback 证书)",
-            tls_addr, config.tls.cert
-        );
-    }
-
-    // 5. 注册动态配置源服务:在 Pingora Runtime 内构造 ConfigSource + 初始加载 + 监听消费。
-    //    Nacos 等客户端的长连接由 Pingora Runtime 持续驱动,避免临时 Runtime 销毁后断连。
-    let config_source_service =
-        ConfigSourceService::new(gateway.clone(), config.dynamic_config.clone());
-    server.add_service(config_source_service);
-
-    // 6. 注册服务发现客户端注入 + 路由自发现服务(总是注册以注入 discovery_client;
-    //    是否衍生兜底路由由 dynamic_route 开关控制)。
-    let route_discovery_service = DynamicRouteDiscoveryService::new(
+    setup_gateway_proxy(&mut server, &gateway, &config)?;
+    // 5. 注册动态配置源 + 路由自发现 + 健康检查后台服务
+    server.add_service(ConfigSourceService::new(
+        gateway.clone(),
+        config.dynamic_config.clone(),
+    ));
+    server.add_service(DynamicRouteDiscoveryService::new(
         gateway.clone(),
         lb_registry.clone(),
         config.discovery.clone(),
         config.dynamic_route,
-    );
-    server.add_service(route_discovery_service);
+    ));
+    server.add_service(health_check::HealthCheckService::new(lb_registry.clone()));
 
-    // 7. 注册健康检查后台服务: 定期对所有已懒加载的服务执行健康探测。
-    //    只有配置了 health_check 的服务才会被检查。
-    let health_check_service = health_check::HealthCheckService::new(lb_registry.clone());
-    server.add_service(health_check_service);
+    setup_observability(&mut server, &gateway, &config)?;
 
-    server.add_service(gateway_service);
-
-    // 8. 可观测性管理端口(健康检查 + Prometheus 指标),独立于业务端口。
-    //    仅在 observability.enabled 时启动;复用 prometheus 全局 registry,
-    //    /metrics 与 Pingora 自身指标统一暴露。
-    if config.observability.enabled {
-        let observability_app = HttpServer::new_app(observability::ObservabilityApp::new(
-            gateway.clone(),
-            &config.observability,
-        ));
-        let mut observability_service =
-            Service::new("Observability".to_string(), observability_app);
-        let observability_addr = format!("0.0.0.0:{}", config.observability.port);
-        observability_service.add_tcp(&observability_addr);
-        server.add_service(observability_service);
-        info!(
-            "已启用可观测性管理: {} (/live /ready /health /metrics)",
-            observability_addr
-        );
-    }
-
-    // 9. 嵌入式控制台管理服务(可视化页面与 API 服务)。
-    //    在 `console.enabled` 时拉起；由 `galax-console` 内部高内聚处理服务拉起与等待逻辑。
-    if config.console.enabled {
-        let system_info = galax_console_server::SystemInfo::from_config(
-            &config,
-            started_at_ms,
-            pingora_threads,
-            env!("CARGO_PKG_VERSION").to_string(),
-            env!("BUILD_PROFILE").to_string(),
-        );
-        let console_service = galax_console_server::ConsoleService::new(
-            gateway.clone(),
-            std::path::PathBuf::from(config_path),
-            config.console.port,
-            system_info,
-            config.console.accounts.clone(),
-        );
-        server.add_service(console_service);
-    }
+    setup_console(
+        &mut server,
+        &gateway,
+        &config,
+        &config_path,
+        started_at_ms,
+        pingora_threads,
+    )?;
 
     info!("Galax 网关服务就绪");
     server.run_forever();

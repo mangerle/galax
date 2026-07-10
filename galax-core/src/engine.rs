@@ -251,10 +251,7 @@ impl Gateway {
 
         // 2. 重建成功,原子提交:base 与 state 同步替换
         // 提前提取健康检查配置(在 config 被 move 之前)
-        let hc_configs: std::collections::HashMap<
-            String,
-            Option<galax_config::dynamic::HealthCheckConfig>,
-        > = config
+        let hc_configs: HashMap<String, Option<galax_config::dynamic::HealthCheckConfig>> = config
             .services
             .iter()
             .map(|(k, v)| (k.clone(), v.health_check.clone()))
@@ -555,7 +552,10 @@ mod tests {
         let dup_a = RouteDefinition {
             id: "dup".to_string(),
             uri: "lb://a".to_string(),
-            predicates: Predicates { path: Some(vec!["/dup/**".to_string()]), ..Default::default() },
+            predicates: Predicates {
+                path: Some(vec!["/dup/**".to_string()]),
+                ..Default::default()
+            },
             plugins: vec![],
             strip_prefix: None,
             strip_index: None,
@@ -564,7 +564,10 @@ mod tests {
         let dup_b = RouteDefinition {
             id: "dup".to_string(),
             uri: "lb://b".to_string(),
-            predicates: Predicates { path: Some(vec!["/dup/**".to_string()]), ..Default::default() },
+            predicates: Predicates {
+                path: Some(vec!["/dup/**".to_string()]),
+                ..Default::default()
+            },
             plugins: vec![],
             strip_prefix: None,
             strip_index: None,
@@ -628,17 +631,18 @@ mod tests {
 
         // 先应用一份合法配置
         let good = DynamicConfig {
-            routes: vec![
-                RouteDefinition {
-                    id: "ok".to_string(),
-                    uri: "lb://svc".to_string(),
-                    predicates: Predicates { path: Some(vec!["/ok/**".to_string()]), ..Default::default() },
-                    plugins: vec![],
-                    strip_prefix: None,
-                    strip_index: None,
-                    timeout: None,
-                }
-            ],
+            routes: vec![RouteDefinition {
+                id: "ok".to_string(),
+                uri: "lb://svc".to_string(),
+                predicates: Predicates {
+                    path: Some(vec!["/ok/**".to_string()]),
+                    ..Default::default()
+                },
+                plugins: vec![],
+                strip_prefix: None,
+                strip_index: None,
+                timeout: None,
+            }],
             global_plugins: vec![],
             services: BTreeMap::new(),
             certificates: vec![],

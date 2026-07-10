@@ -40,7 +40,10 @@ impl RouteRegistry {
 
             // 路由必须配置 path 断言,否则构建阶段直接报错,不做静默兜底。
             if !path_registered {
-                anyhow::bail!("路由 [{}] 未配置 path 断言——至少需要指定一条路径模式", route_id);
+                anyhow::bail!(
+                    "路由 [{}] 未配置 path 断言——至少需要指定一条路径模式",
+                    route_id
+                );
             }
 
             routes.insert(route_id, Arc::new(route));
