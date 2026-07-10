@@ -48,13 +48,13 @@ jobs:
           cp LICENSE dist/
           
           cd dist
-          tar -czf ../galax-v${{ github.ref_name }}-linux-amd64.tar.gz *
+          tar -czf ../galax-${{ github.ref_name }}-linux-amd64.tar.gz *
           cd ..
 
       - name: Upload artifact to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: galax-v${{ github.ref_name }}-linux-amd64.tar.gz
+          files: galax-${{ github.ref_name }}-linux-amd64.tar.gz
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
