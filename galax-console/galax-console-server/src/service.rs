@@ -5,6 +5,7 @@ use axum::{
 };
 use galax_config::{ConfigSource, ConsoleAccount};
 use galax_core::Gateway;
+use galax_lb::LoadBalancerRegistry;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -162,6 +163,8 @@ pub struct AppState {
     pub config_source: Arc<dyn ConfigSource>,
     pub static_config_path: PathBuf,
     pub system_info: Arc<SystemInfo>,
+    /// 负载均衡器注册表,供控制台查询运行时实时服务实例。
+    pub lb_registry: Arc<LoadBalancerRegistry>,
     /// 控制台登录账户列表(已应用默认账户回落)。
     pub accounts: Vec<ConsoleAccount>,
     /// 登录会话表:token -> 会话。
@@ -194,6 +197,7 @@ async fn start_console_server(
     port: u16,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
+    lb_registry: Arc<LoadBalancerRegistry>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     log::info!("正在初始化控制台后台 API 并读取配置源...");
 
@@ -214,6 +218,7 @@ async fn start_console_server(
         config_source,
         static_config_path,
         system_info: Arc::new(system_info),
+        lb_registry,
         sessions: Arc::new(RwLock::new(HashMap::new())),
         accounts,
     });
@@ -317,6 +322,7 @@ impl pingora::services::Service for ConsoleService {
                 self.port,
                 self.system_info.clone(),
                 self.accounts.clone(),
+                self.gateway.lb_registry.clone(),
             ) => {
                 if let Err(e) = res {
                     log::error!("控制台后台服务异常退出: {:?}", e);

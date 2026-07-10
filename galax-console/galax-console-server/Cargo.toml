@@ -19,6 +19,7 @@ tracing-subscriber = "0.3"
 galax-config = { path = "../../galax-config" }
 galax-router = { path = "../../galax-router" }
 galax-core = { path = "../../galax-core" }
+galax-lb = { path = "../../galax-lb" }
 pingora = { workspace = true }
 async-trait = { workspace = true }
 prometheus = { workspace = true }
