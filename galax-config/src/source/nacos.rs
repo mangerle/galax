@@ -148,6 +148,41 @@ impl ConfigSource for NacosConfigSource {
 
         Ok(rx)
     }
+
+    async fn save_config(&self, config: &DynamicConfig) -> Result<()> {
+        config.validate().context("保存配置前进行语义校验失败")?;
+        let content = serde_yaml::to_string(config).context("序列化配置内容为 YAML 失败")?;
+        let success = self
+            .config_service
+            .publish_config(
+                self.data_id.clone(),
+                self.group.clone(),
+                content,
+                Some("yaml".to_string()),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "发布配置到 Nacos 失败(data_id={}, group={}): {:?}",
+                    self.data_id,
+                    self.group,
+                    e
+                )
+            })?;
+        if !success {
+            anyhow::bail!(
+                "发布配置到 Nacos 失败:服务端返回 false(data_id={}, group={})",
+                self.data_id,
+                self.group
+            );
+        }
+        log::info!(
+            "已发布动态配置到 Nacos:data_id={}, group={}",
+            self.data_id,
+            self.group
+        );
+        Ok(())
+    }
 }
 
 /// Nacos 配置变更监听器。
