@@ -70,6 +70,23 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         Ok(all_services.into_iter().collect())
     }
 
+    /// 重写:遍历子客户端,以每个服务首次出现的子客户端名称标记其来源类型,
+    /// 使控制台能在多源共存时区分单服务的发现来源(Static/Nacos)。
+    async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        for client in &self.clients {
+            if let Ok(services) = client.get_services().await {
+                for svc in services {
+                    if seen.insert(svc.clone()) {
+                        result.push((svc, client.client_name().to_string()));
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
     async fn subscribe(
         &self,
         service_name: &str,

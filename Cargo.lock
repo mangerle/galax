@@ -973,6 +973,7 @@ dependencies = [
  "axum 0.7.9",
  "galax-config",
  "galax-core",
+ "galax-discovery",
  "galax-lb",
  "galax-router",
  "log",

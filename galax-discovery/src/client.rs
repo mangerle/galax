@@ -15,6 +15,16 @@ pub trait DiscoveryClient: Send + Sync {
     /// 获取注册中心上所有微服务的名称列表。
     async fn get_services(&self) -> Result<Vec<String>>;
 
+    /// 获取所有微服务名称及其来源类型(服务名 -> 来源客户端名称)。
+    ///
+    /// 单源客户端默认所有服务均来自自身;[`CompositeDiscoveryClient`] 重写为遍历子客户端,
+    /// 以每个服务首次出现的子客户端名称标记其来源,供控制台展示服务发现类型。
+    async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
+        let services = self.get_services().await?;
+        let name = self.client_name().to_string();
+        Ok(services.into_iter().map(|s| (s, name.clone())).collect())
+    }
+
     /// 订阅服务实例的变动。当发生变化时，调用 callback 将最新实例列表回传。
     async fn subscribe(
         &self,
@@ -37,6 +47,9 @@ impl<T: DiscoveryClient + ?Sized> DiscoveryClient for Arc<T> {
     }
     async fn get_services(&self) -> Result<Vec<String>> {
         (**self).get_services().await
+    }
+    async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
+        (**self).get_services_with_source().await
     }
     async fn subscribe(
         &self,

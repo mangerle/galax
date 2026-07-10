@@ -523,92 +523,81 @@ pub async fn update_route_plugin(
     (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
-// 获取服务列表
+// 获取服务列表(通过服务发现客户端查询实时实例)
 pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut services_response = Vec::new();
+    // discovery_client 由后台 Service 延迟注入,未注入窗口期返回空列表
+    let discovery_client = match state.lb_registry.get_discovery_client() {
+        Some(c) => c,
+        None => {
+            return Json(ApiResponse::success(Vec::<serde_json::Value>::new())).into_response();
+        }
+    };
+
+    // 通过 discovery client 查询实时服务列表与来源类型(服务名 -> 来源客户端名称)
+    let services_with_source = match discovery_client.get_services_with_source().await {
+        Ok(list) => list,
+        Err(e) => {
+            log::error!("查询服务列表失败: {:?}", e);
+            return Json(ApiResponse::success(Vec::<serde_json::Value>::new())).into_response();
+        }
+    };
+
     let dynamic_config = state.config_source.load_config().await.ok();
 
-    if let Ok(content) = std::fs::read_to_string(&state.static_config_path) {
-        if let Ok(gateway_config) = serde_yaml::from_str::<serde_yaml::Value>(&content) {
-            if let Some(discovery_list) = gateway_config
-                .get("discovery")
-                .and_then(|d| d.as_sequence())
-            {
-                for disc in discovery_list {
-                    if disc.get("type").and_then(|t| t.as_str()) == Some("Static") {
-                        if let Some(services_map) =
-                            disc.get("services").and_then(|s| s.as_mapping())
-                        {
-                            for (svc_name_val, instances_val) in services_map {
-                                let svc_name =
-                                    svc_name_val.as_str().unwrap_or_default().to_string();
-                                if svc_name.is_empty() {
-                                    continue;
-                                }
-
-                                let mut endpoints = Vec::new();
-                                let mut instances = Vec::new();
-
-                                if let Some(inst_list) = instances_val.as_sequence() {
-                                    for inst in inst_list {
-                                        let ip = inst
-                                            .get("ip")
-                                            .and_then(|i| i.as_str())
-                                            .unwrap_or_default()
-                                            .to_string();
-                                        let port =
-                                            inst.get("port").and_then(|p| p.as_u64()).unwrap_or(80)
-                                                as u16;
-                                        let weight = inst
-                                            .get("weight")
-                                            .and_then(|w| w.as_u64())
-                                            .unwrap_or(100)
-                                            as u32;
-
-                                        endpoints.push(format!("{}:{}", ip, port));
-                                        instances.push(serde_json::json!({
-                                            "ip": ip,
-                                            "port": port,
-                                            "weight": weight,
-                                            "healthy": true,
-                                            "protocol": "HTTP"
-                                        }));
-                                    }
-                                }
-
-                                let (lb_policy, scheme) = if let Some(ref config) = dynamic_config {
-                                    if let Some(svc_conf) = config.services.get(&svc_name) {
-                                        let s_str = match svc_conf.scheme {
-                                            galax_config::Scheme::Https => "https",
-                                            galax_config::Scheme::Http => "http",
-                                        };
-                                        (svc_conf.lb_policy.clone(), s_str.to_string())
-                                    } else {
-                                        ("round_robin".to_string(), "http".to_string())
-                                    }
-                                } else {
-                                    ("round_robin".to_string(), "http".to_string())
-                                };
-
-                                services_response.push(serde_json::json!({
-                                    "name": svc_name,
-                                    "port": instances.first().and_then(|i| i.get("port").and_then(|p| p.as_u64())).unwrap_or(80),
-                                    "namespace": "default",
-                                    "type": "Static",
-                                    "endpoints": endpoints,
-                                    "instances": instances,
-                                    "lbPolicy": lb_policy,
-                                    "scheme": scheme
-                                }));
-                            }
-                        }
-                    }
-                }
+    let mut services_response = Vec::new();
+    for (svc_name, source_type) in services_with_source {
+        let instances = match discovery_client.get_instances(&svc_name).await {
+            Ok(list) => list,
+            Err(e) => {
+                log::warn!("查询服务 [{}] 实例失败: {:?}", svc_name, e);
+                vec![]
             }
-        }
+        };
+
+        let endpoints: Vec<String> = instances
+            .iter()
+            .map(|i| format!("{}:{}", i.ip, i.port))
+            .collect();
+        let instance_json: Vec<serde_json::Value> = instances
+            .iter()
+            .map(|i| {
+                serde_json::json!({
+                    "ip": i.ip,
+                    "port": i.port,
+                    "weight": i.weight,
+                    "healthy": true,
+                    "protocol": "HTTP"
+                })
+            })
+            .collect();
+
+        let (lb_policy, scheme) = if let Some(ref config) = dynamic_config {
+            if let Some(svc_conf) = config.services.get(&svc_name) {
+                let s_str = match svc_conf.scheme {
+                    galax_config::Scheme::Https => "https",
+                    galax_config::Scheme::Http => "http",
+                };
+                (svc_conf.lb_policy.clone(), s_str.to_string())
+            } else {
+                ("round_robin".to_string(), "http".to_string())
+            }
+        } else {
+            ("round_robin".to_string(), "http".to_string())
+        };
+
+        services_response.push(serde_json::json!({
+            "name": svc_name,
+            "port": instances.first().map(|i| i.port).unwrap_or(80),
+            "namespace": "default",
+            "type": source_type,
+            "endpoints": endpoints,
+            "instances": instance_json,
+            "lbPolicy": lb_policy,
+            "scheme": scheme
+        }));
     }
 
-    Json(ApiResponse::success(services_response))
+    Json(ApiResponse::success(services_response)).into_response()
 }
 
 pub async fn update_service_config(

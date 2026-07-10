@@ -8,7 +8,6 @@ use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::sync::RwLock;
@@ -161,7 +160,6 @@ impl Session {
 // 系统共享状态，保护配置读写并指向统一的配置源
 pub struct AppState {
     pub config_source: Arc<dyn ConfigSource>,
-    pub static_config_path: PathBuf,
     pub system_info: Arc<SystemInfo>,
     /// 负载均衡器注册表,供控制台查询运行时实时服务实例。
     pub lb_registry: Arc<LoadBalancerRegistry>,
@@ -193,7 +191,6 @@ impl<T> ApiResponse<T> {
 
 async fn start_console_server(
     config_source: Arc<dyn ConfigSource>,
-    static_config_path: PathBuf,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
     lb_registry: Arc<LoadBalancerRegistry>,
@@ -217,7 +214,6 @@ async fn start_console_server(
 
     let state = Arc::new(AppState {
         config_source,
-        static_config_path,
         system_info: Arc::new(system_info),
         lb_registry,
         sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -271,7 +267,6 @@ async fn start_console_server(
 
 pub struct ConsoleService {
     gateway: Arc<Gateway>,
-    static_config_path: PathBuf,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
 }
@@ -279,13 +274,11 @@ pub struct ConsoleService {
 impl ConsoleService {
     pub fn new(
         gateway: Arc<Gateway>,
-        static_config_path: PathBuf,
         system_info: SystemInfo,
         accounts: Vec<ConsoleAccount>,
     ) -> Self {
         Self {
             gateway,
-            static_config_path,
             system_info,
             accounts,
         }
@@ -316,7 +309,6 @@ impl pingora::services::Service for ConsoleService {
         tokio::select! {
             res = start_console_server(
                 source,
-                self.static_config_path.clone(),
                 self.system_info.clone(),
                 self.accounts.clone(),
                 self.gateway.lb_registry.clone(),

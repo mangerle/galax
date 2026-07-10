@@ -92,7 +92,6 @@ fn setup_console(
     server: &mut Server,
     gateway: &Arc<Gateway>,
     config: &GatewayConfig,
-    config_path: &str,
     started_at_ms: i64,
     pingora_threads: Option<usize>,
 ) -> Result<()> {
@@ -108,7 +107,6 @@ fn setup_console(
     );
     let svc = galax_console_server::ConsoleService::new(
         gateway.clone(),
-        std::path::PathBuf::from(config_path),
         system_info,
         config.console.accounts.clone(),
     );
@@ -194,7 +192,6 @@ fn main() -> Result<()> {
         &mut server,
         &gateway,
         &config,
-        &config_path,
         started_at_ms,
         pingora_threads,
     )?;
