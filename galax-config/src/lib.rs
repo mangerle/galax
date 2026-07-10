@@ -14,7 +14,9 @@ pub mod dynamic;
 pub mod source;
 pub mod startup;
 
-pub use dynamic::{CertificateConfig, DomainConfig, DynamicConfig, Scheme, ServiceConfig, DynamicConfigExt};
+pub use dynamic::{
+    CertificateConfig, DomainConfig, DynamicConfig, DynamicConfigExt, Scheme, ServiceConfig,
+};
 pub use source::{ConfigSource, FileConfigSource, NacosConfigSource};
 pub use startup::{
     AdminConsoleConfig, AnsiMode, ConsoleAccount, ConsoleConfig, ConsoleTarget, DiscoveryConfig,

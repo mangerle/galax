@@ -39,7 +39,11 @@ mod tests {
         assert!(matched.is_some());
         let (route, params) = matched.unwrap();
         assert_eq!(route.id, "user-service");
-        let path_param = params.iter().find(|(k, _)| k == "path").map(|(_, v)| v.as_str()).unwrap();
+        let path_param = params
+            .iter()
+            .find(|(k, _)| k == "path")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
         assert_eq!(path_param, "profile/info");
 
         // Method 多方法 OR:POST 也应命中

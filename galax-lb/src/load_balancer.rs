@@ -197,10 +197,7 @@ impl ServiceLoadBalancer {
     ///
     /// 并发安全：`run_health_check` 在进入时已 clone 出 checker，不跨 await 持有锁；
     /// 本方法获取锁后原子替换，已运行中的检查周期使用旧 checker 完成，下一轮自动使用新的。
-    pub fn reconfigure_health_check(
-        &self,
-        config: Option<&galax_common::HealthCheckConfig>,
-    ) {
+    pub fn reconfigure_health_check(&self, config: Option<&galax_common::HealthCheckConfig>) {
         match config {
             Some(cfg) => {
                 let new_checker = build_health_checker(cfg, &self.service_name);

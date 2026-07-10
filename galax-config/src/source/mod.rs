@@ -4,9 +4,9 @@ pub mod nacos;
 pub use file::FileConfigSource;
 pub use nacos::NacosConfigSource;
 
-use std::sync::Arc;
-pub use galax_common::ConfigSource;
 use crate::startup::DynamicConfigSpec;
+pub use galax_common::ConfigSource;
+use std::sync::Arc;
 
 impl DynamicConfigSpec {
     /// 根据规格描述构造对应的 [`ConfigSource`] 实例。

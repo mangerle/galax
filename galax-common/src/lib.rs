@@ -1,10 +1,10 @@
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
-use regex::Regex;
-use async_trait::async_trait;
 use tokio::sync::watch;
 
 // ==========================================
@@ -379,8 +379,6 @@ pub struct DynamicConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<DomainConfig>,
 }
-
-
 
 // ==========================================
 // 4. 实例信息定义 (来自原 galax-discovery)

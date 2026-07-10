@@ -45,7 +45,10 @@ macro_rules! load_config_or_err {
 macro_rules! save_config_or_err {
     ($state:expr, $config:expr) => {
         match $state.config_source.save_config($config).await {
-            Ok(_) => {}
+            Ok(_) => {
+                // 同步更新网关内存期望配置镜像，消除写后即读的异步调度延迟
+                $state.gateway.update_base_config($config.clone());
+            }
             Err(e) => {
                 log::error!("保存动态配置失败: {:?}", e);
                 return (

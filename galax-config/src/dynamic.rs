@@ -1,11 +1,13 @@
-use std::collections::HashSet;
 use anyhow::{Context, Result, bail};
 pub use galax_common::{
     CertificateConfig, DomainConfig, DynamicConfig, HealthCheckConfig, Scheme, ServiceConfig,
 };
+use std::collections::HashSet;
 
 pub trait DynamicConfigExt {
-    fn parse_yaml(content: &str) -> Result<Self> where Self: Sized;
+    fn parse_yaml(content: &str) -> Result<Self>
+    where
+        Self: Sized;
     fn validate(&self) -> Result<()>;
 }
 
