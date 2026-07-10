@@ -302,7 +302,8 @@ pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl Int
 
 // 获取路由列表
 pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let config = load_config_or_err!(state, Vec::<FrontendRoute>::new());
+    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
+    let config = state.gateway.get_current_config();
     
     // 获取网关内存中真实生效的路由 ID 集合
     let runtime_state = state.gateway.state.load();
@@ -454,7 +455,8 @@ pub async fn get_route_plugins(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let config = load_config_or_err!(state, Vec::<serde_json::Value>::new());
+    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
+    let config = state.gateway.get_current_config();
 
     // 查找路由的已有插件配置
     let existing_plugins = config
@@ -563,6 +565,10 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
         }
     };
 
+    // 体验与性能优化：提前将服务列表转换为 Vec 并按服务名升序排序，避免无序迭代并省去循环内排序开销
+    let mut services_list: Vec<(String, String)> = services_with_source.into_iter().collect();
+    services_list.sort_by(|a, b| a.0.cmp(&b.0));
+
     // 获取内存中活跃的负载均衡器快照，用以查询真实的实例健康状态
     let active_balancers = state.gateway.lb_registry.get_active_balancers();
 
@@ -570,7 +576,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
     let dynamic_config = state.gateway.get_current_config();
 
     let mut services_response = Vec::new();
-    for (svc_name, source_type) in services_with_source {
+    for (svc_name, source_type) in services_list {
         let instances = match discovery_client.get_instances(&svc_name).await {
             Ok(list) => list,
             Err(e) => {
@@ -636,13 +642,6 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
         }));
     }
 
-    // 体验优化：按服务名升序排序，避免由于 HashMap 的无序迭代导致控制台展示顺序跳动
-    services_response.sort_by(|a, b| {
-        let name_a = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let name_b = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        name_a.cmp(name_b)
-    });
-
     Json(ApiResponse::success(services_response)).into_response()
 }
 
@@ -676,7 +675,8 @@ pub async fn update_service_config(
 }
 
 pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let dynamic_config = state.config_source.load_config().await.ok();
+    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
+    let dynamic_config = Some(state.gateway.get_current_config());
 
     // 内置的可用插件模板，从共享元数据生成
     let built_in_templates: Vec<serde_json::Value> = BUILT_IN_PLUGINS
@@ -810,7 +810,8 @@ pub async fn update_global_plugin(
 }
 
 pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let config = load_config_or_err!(state, Vec::<serde_json::Value>::new());
+    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
+    let config = state.gateway.get_current_config();
 
     let list: Vec<serde_json::Value> = config
         .domains
@@ -890,7 +891,8 @@ pub async fn delete_domain(
 }
 
 pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let config = load_config_or_err!(state, Vec::<serde_json::Value>::new());
+    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
+    let config = state.gateway.get_current_config();
 
     let list: Vec<serde_json::Value> = config
         .certificates
