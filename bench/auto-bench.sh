@@ -49,7 +49,7 @@ ECHO_BIN=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BENCH_DIR="$SCRIPT_DIR"
-DEFAULT_GALAX_BIN="$ROOT/target/release/galax"
+DEFAULT_GALAX_BIN="$ROOT/target/bench-release/galax"
 DEFAULT_ECHO_BIN="$BENCH_DIR/echo-server/target/release/echo-server"
 TS="$(date +%Y%m%d-%H%M%S)"
 RESULT_DIR="$BENCH_DIR/results/$TS"
@@ -151,7 +151,7 @@ build_if_needed() {
     log "使用指定 galax 二进制: $GALAX_BIN"
   elif [[ ! -x "$GALAX_BIN" ]]; then
     log "编译 galax release(LTO,约 1-2 分钟)..."
-    (cd "$ROOT" && cargo build --release --package galax)
+    (cd "$ROOT" && cargo build --profile bench-release --package galax)
   else
     log "galax 二进制已存在: $GALAX_BIN"
   fi
@@ -171,7 +171,7 @@ verify_binary() {
   local bin="$1" name="$2"
   if [[ ! -x "$bin" ]]; then
     err "$name 二进制不存在或不可执行: $bin"
-    err "  源码编译:cargo build --release --package galax 等(见 BENCHMARK.md)"
+    err "  源码编译:cargo build --profile bench-release --package galax 等(见 BENCHMARK.md)"
     err "  或用 --${name%%-*}-bin 指定预编译二进制路径"
     exit 1
   fi
@@ -275,7 +275,7 @@ run_cpu() {
   local wrk_pid=$!
   log "wrk 压测 ${DURATION}s,3s 爬坡后 perf 采样 ${perf_sleep}s..."
   sleep 3
-  sudo perf record -F 99 -p "$GALAX_PID" -g --call-graph=dwarf -o "$perf_data" -- sleep "$perf_sleep" 2>&1 | tail -3 || true
+  sudo perf record -e cpu-clock -F 99 -p "$GALAX_PID" -g --call-graph=dwarf -o "$perf_data" -- sleep "$perf_sleep" 2>&1 | tail -3 || true
   wait "$wrk_pid" 2>/dev/null || true
   log "生成火焰图..."
   sudo perf script -i "$perf_data" 2>/dev/null | "$BENCH_DIR/stackcollapse-perf.pl" > "$folded" 2>/dev/null || true

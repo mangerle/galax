@@ -64,3 +64,10 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+debug = false
+
+# 压测与性能诊断专用编译级别 (继承自 release 满血性能，但保留符号表与 DWARF 以生成火焰图)
+[profile.bench-release]
+inherits = "release"
+strip = false
+debug = true
