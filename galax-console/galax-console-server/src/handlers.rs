@@ -608,64 +608,6 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
         }
     }
 
-    if services_response.is_empty() {
-        let get_svc_conf = |name: &str| {
-            if let Some(ref config) = dynamic_config {
-                if let Some(svc_conf) = config.services.get(name) {
-                    let s_str = match svc_conf.scheme {
-                        galax_config::Scheme::Https => "https",
-                        galax_config::Scheme::Http => "http",
-                    };
-                    return (svc_conf.lb_policy.clone(), s_str.to_string());
-                }
-            }
-            ("round_robin".to_string(), "http".to_string())
-        };
-
-        let (p1, s1) = get_svc_conf("galax-portal-service");
-        let (p2, s2) = get_svc_conf("galax-auth-service");
-        let (p3, s3) = get_svc_conf("ai-core-service");
-
-        services_response = vec![
-            serde_json::json!({
-                "name": "galax-portal-service",
-                "port": 80,
-                "namespace": "default",
-                "type": "Static",
-                "endpoints": ["127.0.0.1:80"],
-                "instances": [
-                    { "ip": "127.0.0.1", "port": 80, "weight": 100, "healthy": true, "protocol": "HTTP" }
-                ],
-                "lbPolicy": p1,
-                "scheme": s1
-            }),
-            serde_json::json!({
-                "name": "galax-auth-service",
-                "port": 8080,
-                "namespace": "security",
-                "type": "Static",
-                "endpoints": ["127.0.0.1:8080"],
-                "instances": [
-                    { "ip": "127.0.0.1", "port": 8080, "weight": 100, "healthy": true, "protocol": "HTTP" }
-                ],
-                "lbPolicy": p2,
-                "scheme": s2
-            }),
-            serde_json::json!({
-                "name": "ai-core-service",
-                "port": 443,
-                "namespace": "ai-system",
-                "type": "Static",
-                "endpoints": ["127.0.0.1:443"],
-                "instances": [
-                    { "ip": "127.0.0.1", "port": 443, "weight": 100, "healthy": true, "protocol": "HTTPS" }
-                ],
-                "lbPolicy": p3,
-                "scheme": s3
-            }),
-        ];
-    }
-
     Json(ApiResponse::success(services_response))
 }
 
