@@ -56,6 +56,14 @@ impl LoadBalancerRegistry {
         }
     }
 
+    /// 获取已注入的服务发现客户端(尚未注入时返回 None)。
+    ///
+    /// 供控制台等外部组件查询实时服务实例列表;注入由后台 Service 在启动时完成,
+    /// 在注入完成前的窗口期返回 None,调用方需自行处理此情况。
+    pub fn get_discovery_client(&self) -> Option<&Arc<dyn DiscoveryClient>> {
+        self.discovery_client.get()
+    }
+
     /// 获取或懒加载创建指定微服务的负载均衡器。
     pub async fn get_or_create_load_balancer(
         &self,
