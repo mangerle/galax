@@ -303,8 +303,31 @@ pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl Int
 // 获取路由列表
 pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let config = load_config_or_err!(state, Vec::<FrontendRoute>::new());
-    let frontend_routes: Vec<FrontendRoute> =
-        config.routes.iter().map(route_def_to_frontend).collect();
+    
+    // 获取网关内存中真实生效的路由 ID 集合
+    let runtime_state = state.gateway.state.load();
+    let active_route_ids: std::collections::HashSet<&str> = runtime_state
+        .route_registry
+        .get_routes()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+
+    let frontend_routes: Vec<FrontendRoute> = config
+        .routes
+        .iter()
+        .map(|r| {
+            let status = if active_route_ids.contains(r.id.as_str()) {
+                "已生效"
+            } else {
+                "未生效"
+            };
+            let mut fr = route_def_to_frontend(r);
+            fr.status = status.to_string();
+            fr
+        })
+        .collect();
+
     (StatusCode::OK, Json(ApiResponse::success(frontend_routes))).into_response()
 }
 
@@ -542,6 +565,9 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
         }
     };
 
+    // 获取内存中活跃的负载均衡器快照，用以查询真实的实例健康状态
+    let active_balancers = state.gateway.lb_registry.get_active_balancers();
+
     let dynamic_config = state.config_source.load_config().await.ok();
 
     let mut services_response = Vec::new();
@@ -554,6 +580,18 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             }
         };
 
+        // 从内存中的负载均衡器中提取健康的节点
+        let healthy_instance_ids: std::collections::HashSet<String> = active_balancers
+            .get(&svc_name)
+            .map(|lb| {
+                lb.get_healthy_instances()
+                    .into_iter()
+                    .map(|i| i.instance_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_lb = active_balancers.contains_key(&svc_name);
+
         let endpoints: Vec<String> = instances
             .iter()
             .map(|i| format!("{}:{}", i.ip, i.port))
@@ -561,11 +599,17 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
         let instance_json: Vec<serde_json::Value> = instances
             .iter()
             .map(|i| {
+                // 如果已激活 LB，以 LB 内存里的健康检查结果为准；未激活则默认为 true
+                let is_healthy = if has_lb {
+                    healthy_instance_ids.contains(&i.instance_id)
+                } else {
+                    true
+                };
                 serde_json::json!({
                     "ip": i.ip,
                     "port": i.port,
                     "weight": i.weight,
-                    "healthy": true,
+                    "healthy": is_healthy,
                     "protocol": "HTTP"
                 })
             })

@@ -87,7 +87,7 @@ impl ServiceLoadBalancer {
         service_name: String,
         initial_instances: Vec<ServiceInstance>,
         policy: LbPolicy,
-        health_check_config: Option<&galax_config::dynamic::HealthCheckConfig>,
+        health_check_config: Option<&galax_common::HealthCheckConfig>,
     ) -> Self {
         let balancer: Arc<dyn LoadBalancer> = match policy {
             LbPolicy::Random => Arc::new(RandomBalancer {
@@ -199,7 +199,7 @@ impl ServiceLoadBalancer {
     /// 本方法获取锁后原子替换，已运行中的检查周期使用旧 checker 完成，下一轮自动使用新的。
     pub fn reconfigure_health_check(
         &self,
-        config: Option<&galax_config::dynamic::HealthCheckConfig>,
+        config: Option<&galax_common::HealthCheckConfig>,
     ) {
         match config {
             Some(cfg) => {
@@ -311,7 +311,7 @@ impl ServiceLoadBalancer {
 
 /// 根据配置构建 Pingora 的 HealthCheck 实现。
 fn build_health_checker(
-    cfg: &galax_config::dynamic::HealthCheckConfig,
+    cfg: &galax_common::HealthCheckConfig,
     service_name: &str,
 ) -> Arc<dyn HealthCheck + Send + Sync + 'static> {
     use pingora_http::RequestHeader;

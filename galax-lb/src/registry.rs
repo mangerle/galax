@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tokio::sync::OnceCell;
 
-use galax_config::dynamic::HealthCheckConfig;
+use galax_common::HealthCheckConfig;
 use galax_discovery::DiscoveryClient;
 
 use crate::load_balancer::{LbPolicy, ServiceLoadBalancer};
@@ -62,6 +62,17 @@ impl LoadBalancerRegistry {
     /// 在注入完成前的窗口期返回 None,调用方需自行处理此情况。
     pub fn get_discovery_client(&self) -> Option<&Arc<dyn DiscoveryClient>> {
         self.discovery_client.get()
+    }
+
+    /// 获取已加载的所有服务的负载均衡器快照，供控制台等查询运行时状态。
+    pub fn get_active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
+        let mut map = HashMap::new();
+        for entry in self.cells.iter() {
+            if let Some(lb) = entry.value().get() {
+                map.insert(entry.key().clone(), lb.clone());
+            }
+        }
+        map
     }
 
     /// 获取或懒加载创建指定微服务的负载均衡器。

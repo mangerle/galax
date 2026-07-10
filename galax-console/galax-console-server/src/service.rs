@@ -161,6 +161,8 @@ impl Session {
 pub struct AppState {
     pub config_source: Arc<dyn ConfigSource>,
     pub system_info: Arc<SystemInfo>,
+    /// 网关核心引擎
+    pub gateway: Arc<Gateway>,
     /// 负载均衡器注册表,供控制台查询运行时实时服务实例。
     pub lb_registry: Arc<LoadBalancerRegistry>,
     /// 控制台登录账户列表(已应用默认账户回落)。
@@ -193,8 +195,9 @@ async fn start_console_server(
     config_source: Arc<dyn ConfigSource>,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
-    lb_registry: Arc<LoadBalancerRegistry>,
+    gateway: Arc<Gateway>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let lb_registry = gateway.lb_registry.clone();
     // 监听端口取自 system_info.console_port,避免与 SystemInfo 字段冗余。
     let port = system_info.console_port;
     log::info!("正在初始化控制台后台 API 并读取配置源...");
@@ -215,6 +218,7 @@ async fn start_console_server(
     let state = Arc::new(AppState {
         config_source,
         system_info: Arc::new(system_info),
+        gateway,
         lb_registry,
         sessions: Arc::new(RwLock::new(HashMap::new())),
         accounts,
@@ -311,7 +315,7 @@ impl pingora::services::Service for ConsoleService {
                 source,
                 self.system_info.clone(),
                 self.accounts.clone(),
-                self.gateway.lb_registry.clone(),
+                self.gateway.clone(),
             ) => {
                 if let Err(e) = res {
                     log::error!("控制台后台服务异常退出: {:?}", e);

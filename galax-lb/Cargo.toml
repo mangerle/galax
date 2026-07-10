@@ -10,7 +10,7 @@ homepage.workspace = true
 
 [dependencies]
 galax-discovery = { path = "../galax-discovery" }
-galax-config = { path = "../galax-config" }
+galax-common = { path = "../galax-common" }
 pingora-load-balancing = "0.8"
 pingora-core = "0.8"
 pingora-http = "0.8"

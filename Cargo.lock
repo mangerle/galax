@@ -947,13 +947,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "galax-common"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tokio",
+]
+
+[[package]]
 name = "galax-config"
 version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
- "galax-discovery",
- "galax-router",
+ "galax-common",
  "log",
  "nacos-sdk",
  "notify",
@@ -1025,6 +1037,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "futures",
+ "galax-common",
  "log",
  "nacos-sdk",
  "serde",
@@ -1039,7 +1052,7 @@ dependencies = [
  "arc-swap",
  "dashmap",
  "futures",
- "galax-config",
+ "galax-common",
  "galax-discovery",
  "log",
  "pingora-core",
@@ -1074,6 +1087,7 @@ name = "galax-router"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "galax-common",
  "log",
  "matchit 0.7.3",
  "regex",

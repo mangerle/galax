@@ -3,7 +3,7 @@ use std::fs::File;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use galax_discovery::ServiceInstance;
+use galax_common::ServiceInstance;
 
 /// 服务发现多源配置枚举。支持 Static 本地发现和 Nacos 动态发现。
 ///
@@ -261,7 +261,7 @@ impl Default for LogConfig {
 /// - WebSocket 路由：映射到 `read_timeout` / `write_timeout`（升级后连接独占，不走连接池）。
 ///
 /// 详见 `docs/timeout_design.md`。
-pub use galax_router::TimeoutConfig;
+pub use galax_common::TimeoutConfig;
 
 /// 可观测性配置。对应静态启动配置 `gateway.yaml` 的 `observability` 段。
 ///

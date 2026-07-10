@@ -15,8 +15,7 @@ async-trait = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
 tokio = { workspace = true }
-galax-discovery = { path = "../galax-discovery" }
-galax-router = { path = "../galax-router" }
+galax-common = { path = "../galax-common" }
 pingora = { workspace = true }
 nacos-sdk = { workspace = true }
 notify = { workspace = true }

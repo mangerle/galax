@@ -9,6 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+galax-common = { path = "../galax-common" }
 serde = { workspace = true }
 matchit = { workspace = true }
 anyhow = { workspace = true }
