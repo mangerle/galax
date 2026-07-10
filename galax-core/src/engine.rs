@@ -69,6 +69,9 @@ pub struct Gateway {
     /// 动态配置源，用于控制面读写配置
     pub config_source: Arc<std::sync::RwLock<Option<Arc<dyn galax_config::ConfigSource>>>>,
 
+    /// 配置源就绪通知，供 ConsoleService 等外部组件等待 config_source 变为 Some
+    pub config_source_notify: Arc<tokio::sync::Notify>,
+
     /// 静态配置的默认证书路径 (cert_path, key_path)
     default_cert_paths: Option<(String, String)>,
 }
@@ -197,6 +200,7 @@ impl Gateway {
             global_idle_timeout,
             ready: Arc::new(AtomicBool::new(false)),
             config_source: Arc::new(std::sync::RwLock::new(None)),
+            config_source_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
         })
     }
@@ -356,6 +360,7 @@ impl Gateway {
     /// 注册当前生效的动态配置源
     pub fn set_config_source(&self, source: Arc<dyn galax_config::ConfigSource>) {
         *self.config_source.write().unwrap() = Some(source);
+        self.config_source_notify.notify_waiters();
     }
 
     /// 获取当前生效的动态配置源
@@ -416,6 +421,7 @@ impl Clone for Gateway {
             global_idle_timeout: self.global_idle_timeout,
             ready: self.ready.clone(),
             config_source: self.config_source.clone(),
+            config_source_notify: self.config_source_notify.clone(),
             default_cert_paths: self.default_cert_paths.clone(),
         }
     }

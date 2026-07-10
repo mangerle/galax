@@ -302,7 +302,7 @@ impl pingora::services::Service for ConsoleService {
             if let Some(src) = self.gateway.get_config_source() {
                 break src;
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            self.gateway.config_source_notify.notified().await;
         };
 
         log::info!(
