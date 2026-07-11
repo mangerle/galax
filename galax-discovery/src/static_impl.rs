@@ -1,5 +1,5 @@
+use crate::ServiceInstance;
 use crate::client::DiscoveryClient;
-use crate::instance::ServiceInstance;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;

@@ -1,5 +1,5 @@
+use crate::ServiceInstance;
 use crate::client::DiscoveryClient;
-use crate::instance::ServiceInstance;
 use anyhow::Result;
 use async_trait::async_trait;
 use nacos_sdk::api::naming::{
