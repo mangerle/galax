@@ -1,13 +1,10 @@
 //! galax-core 模块实现了 Pingora 的 `ProxyHttp` trait，是整个网关的运行时执行引擎。
-//! 它负责路由分发、过滤器链式驱动、服务实例挑选，并彻底规避了 Host/SNI 不匹配、死连接残留等工业级隐患。
 
 pub mod engine;
 pub mod error;
 pub mod metrics;
 pub mod tls;
 
-// `GatewayCtx` 定义在 `galax-plugin` crate,使插件 trait 回调可直接以 `&mut GatewayCtx` 入参;
-// 此处 re-export 保持 `galax_core::GatewayCtx` 引用路径不变。
 pub use engine::{Gateway, build_plugin_cache};
 pub use galax_plugin::GatewayCtx;
 pub use tls::{GatewayTlsAcceptor, TlsCertificateManager};
@@ -15,7 +12,7 @@ pub use tls::{GatewayTlsAcceptor, TlsCertificateManager};
 use async_trait::async_trait;
 use error::{GatewayErrorResponse, respond_short_circuit};
 
-use galax_router::{TimeoutConfig, UpstreamTarget};
+use galax_router::{Route, TimeoutConfig, UpstreamTarget};
 use log::{debug, error, info, warn};
 use pingora::http::ResponseHeader;
 use pingora::proxy::{ProxyHttp, Session};
@@ -54,17 +51,6 @@ impl ProxyHttp for Gateway {
             .ok_or_else(|| pingora::Error::new_str("RouteMissing"))?;
 
         let is_tls = route.target.is_tls();
-
-        // 提取路由关联 of Service 的配置（用于超时配置）
-        let dynamic_config = self.base_config.load();
-        let service_config = match &route.target {
-            UpstreamTarget::LoadBalance { service_name, .. } => {
-                dynamic_config.services.get(service_name)
-            }
-            _ => None,
-        };
-        let service_timeout = service_config.and_then(|s| s.timeout.as_ref());
-        let route_timeout = route.timeout.as_ref();
 
         let (ip, port, sni_domain, protocol) = match &route.target {
             UpstreamTarget::LoadBalance {
@@ -169,59 +155,13 @@ impl ProxyHttp for Gateway {
             }
         };
 
-        // 规避方案 1：强制重写 Host 头与 TLS SNI 域名对齐，避免下游 Nginx 返回 400 Mismatch
         let peer_addr = (ip.as_str(), port);
-        let host_header_value = if sni_domain.is_empty() {
-            format!("{}:{}", ip, port)
-        } else {
-            sni_domain.clone()
-        };
-        session
-            .req_header_mut()
-            .insert_header("Host", &host_header_value)
-            .map_err(|_| pingora::Error::new_str("HeaderWriteError"))?;
-
         debug!(
             "构建连接 Peer: 地址={:?}, TLS={}, SNI={:?}, 协议={:?}",
             peer_addr, is_tls, sni_domain, protocol
         );
         let mut peer = HttpPeer::new(peer_addr, is_tls, sni_domain);
-
-        if protocol == galax_config::UpstreamProtocol::Http2 {
-            peer.options.alpn = pingora::protocols::tls::ALPN::H2;
-        }
-
-        // 按四级优先级解析超时(路由级 > 服务级 > 全局 > 内置默认),并按协议映射到 Pingora 字段:
-        peer.options.connection_timeout = Some(resolve_connect_timeout(
-            route_timeout,
-            service_timeout,
-            self.global_connect_timeout,
-        ));
-        peer.options.read_timeout = Some(resolve_read_timeout(
-            route_timeout,
-            service_timeout,
-            self.global_read_timeout,
-            route.target.is_ws(),
-        ));
-        peer.options.write_timeout = Some(resolve_write_timeout(
-            route_timeout,
-            service_timeout,
-            self.global_write_timeout,
-            route.target.is_ws(),
-        ));
-        peer.options.idle_timeout = resolve_idle_timeout(
-            route_timeout,
-            service_timeout,
-            self.global_idle_timeout,
-            route.target.is_ws(),
-        );
-        peer.options.tcp_keepalive = resolve_tcp_keepalive(
-            route_timeout,
-            service_timeout,
-            self.global_tcp_keepalive_idle,
-            self.global_tcp_keepalive_interval,
-            self.global_tcp_keepalive_count,
-        );
+        self.apply_peer_options(&mut peer, protocol, route.as_ref());
 
         Ok(Box::new(peer))
     }
@@ -526,6 +466,65 @@ impl ProxyHttp for Gateway {
     }
 }
 
+impl Gateway {
+    /// 对 HttpPeer 统一应用 ALPN、超时和 TCP Keepalive 配置。
+    ///
+    /// 将 upstream_peer 中原本分散的 5 个 peer.options.* 赋值与 H2 ALPN 设置
+    /// 收敛到此处，避免调用侧重复传递 self.global_* 字段。
+    fn apply_peer_options(
+        &self,
+        peer: &mut HttpPeer,
+        protocol: galax_config::UpstreamProtocol,
+        route: &Route,
+    ) {
+        let dynamic_config = self.base_config.load();
+        let service_config = match &route.target {
+            UpstreamTarget::LoadBalance { service_name, .. } => {
+                dynamic_config.services.get(service_name)
+            }
+            _ => None,
+        };
+        let service_timeout = service_config.and_then(|s| s.timeout.as_ref());
+        let route_timeout = route.timeout.as_ref();
+        let is_ws = route.target.is_ws();
+
+        if protocol == galax_config::UpstreamProtocol::Http2 {
+            peer.options.alpn = pingora::protocols::tls::ALPN::H2;
+        }
+
+        peer.options.connection_timeout = Some(resolve_connect_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_connect_timeout,
+        ));
+        peer.options.read_timeout = Some(resolve_read_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_read_timeout,
+            is_ws,
+        ));
+        peer.options.write_timeout = Some(resolve_write_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_write_timeout,
+            is_ws,
+        ));
+        peer.options.idle_timeout = resolve_idle_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_idle_timeout,
+            is_ws,
+        );
+        peer.options.tcp_keepalive = resolve_tcp_keepalive(
+            route_timeout,
+            service_timeout,
+            self.global_tcp_keepalive_idle,
+            self.global_tcp_keepalive_interval,
+            self.global_tcp_keepalive_count,
+        );
+    }
+}
+
 /// 核心路径改写函数（根据 strip_prefix 和 strip_index 重新构造路径）
 pub fn rewrite_path(
     path: &str,
@@ -656,7 +655,7 @@ fn resolve_tcp_keepalive(
             idle: idle_val,
             interval,
             count: count as usize,
-            user_timeout: std::time::Duration::from_secs(0),
+            user_timeout: Duration::from_secs(0),
         })
     } else {
         None
