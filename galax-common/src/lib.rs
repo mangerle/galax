@@ -99,63 +99,118 @@ impl RouteDefinition {
     }
 }
 
+/// 统一上游协议类型，数据面、控制台和 YAML 配置共享
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamProtocol {
+    /// 常规 HTTP/1.1 协议 (序列化为 "http"，反序列化时通过别名支持 "http1")
+    #[default]
+    #[serde(rename = "http", alias = "http1")]
+    Http,
+    /// 高性能 HTTP/2 协议 (序列化为 "h2"，反序列化时通过别名支持 "http2")
+    #[serde(rename = "h2", alias = "http2")]
+    Http2,
+    /// WebSocket 协议 (序列化为 "websocket", 反序列化时通过别名支持 "ws")
+    #[serde(rename = "websocket", alias = "ws")]
+    Websocket,
+}
+
 /// 目标后端服务类型及协议配置
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpstreamTarget {
-    /// 负载均衡模式（HTTP），例如 `lb://user-service` 或 `lbs://user-service`
-    LoadBalance { service_name: String, is_tls: bool },
-    /// 静态主机直连模式（HTTP），例如 `http://127.0.0.1:8080` 或 `https://example.com`
-    Direct { host: String, is_tls: bool },
-    /// 负载均衡模式（WebSocket），例如 `lb:ws://chat-service` 或 `lb:wss://chat-service`
-    LoadBalanceWs { service_name: String, is_tls: bool },
-    /// 静态主机直连模式（WebSocket），例如 `ws://127.0.0.1:8081` 或 `wss://chat.example.com`
-    DirectWs { host: String, is_tls: bool },
+    /// 负载均衡模式
+    LoadBalance {
+        service_name: String,
+        is_tls: bool,
+        protocol: UpstreamProtocol,
+    },
+    /// 静态主机直连模式
+    Direct {
+        host: String,
+        is_tls: bool,
+        protocol: UpstreamProtocol,
+    },
 }
 
 impl UpstreamTarget {
-    /// 从 URI 字符串解析目标类型与 TLS 配置
+    /// 从 URI 字符串解析目标类型、TLS 配置与协议类型
     pub fn parse(uri: &str) -> Self {
+        // 1. 负载均衡模式解析 (lb://, lbs://, lb:h2c://, lb:h2://, lb:ws://, lb:wss://)
         if let Some(service_name) = uri.strip_prefix("lb:ws://") {
-            Self::LoadBalanceWs {
+            Self::LoadBalance {
                 service_name: service_name.to_string(),
                 is_tls: false,
+                protocol: UpstreamProtocol::Websocket,
             }
         } else if let Some(service_name) = uri.strip_prefix("lb:wss://") {
-            Self::LoadBalanceWs {
+            Self::LoadBalance {
                 service_name: service_name.to_string(),
                 is_tls: true,
+                protocol: UpstreamProtocol::Websocket,
+            }
+        } else if let Some(service_name) = uri.strip_prefix("lb:h2c://") {
+            Self::LoadBalance {
+                service_name: service_name.to_string(),
+                is_tls: false,
+                protocol: UpstreamProtocol::Http2,
+            }
+        } else if let Some(service_name) = uri.strip_prefix("lb:h2://") {
+            Self::LoadBalance {
+                service_name: service_name.to_string(),
+                is_tls: true,
+                protocol: UpstreamProtocol::Http2,
             }
         } else if let Some(service_name) = uri.strip_prefix("lb://") {
             Self::LoadBalance {
                 service_name: service_name.to_string(),
                 is_tls: false,
+                protocol: UpstreamProtocol::Http,
             }
         } else if let Some(service_name) = uri.strip_prefix("lbs://") {
             Self::LoadBalance {
                 service_name: service_name.to_string(),
                 is_tls: true,
+                protocol: UpstreamProtocol::Http,
             }
-        } else if let Some(host) = uri.strip_prefix("ws://") {
-            Self::DirectWs {
+        }
+        // 2. 静态主机直连模式解析 (http://, https://, h2c://, h2://, ws://, wss://)
+        else if let Some(host) = uri.strip_prefix("ws://") {
+            Self::Direct {
                 host: host.to_string(),
                 is_tls: false,
+                protocol: UpstreamProtocol::Websocket,
             }
         } else if let Some(host) = uri.strip_prefix("wss://") {
-            Self::DirectWs {
+            Self::Direct {
                 host: host.to_string(),
                 is_tls: true,
+                protocol: UpstreamProtocol::Websocket,
+            }
+        } else if let Some(host) = uri.strip_prefix("h2c://") {
+            Self::Direct {
+                host: host.to_string(),
+                is_tls: false,
+                protocol: UpstreamProtocol::Http2,
+            }
+        } else if let Some(host) = uri.strip_prefix("h2://") {
+            Self::Direct {
+                host: host.to_string(),
+                is_tls: true,
+                protocol: UpstreamProtocol::Http2,
             }
         } else if let Some(host) = uri.strip_prefix("https://") {
             Self::Direct {
                 host: host.to_string(),
                 is_tls: true,
+                protocol: UpstreamProtocol::Http,
             }
         } else {
             // 兜底为普通 http:// 直连
-            let host = uri.trim_start_matches("http://").to_string();
+            let host = uri.strip_prefix("http://").unwrap_or(uri).to_string();
             Self::Direct {
                 host,
                 is_tls: false,
+                protocol: UpstreamProtocol::Http,
             }
         }
     }
@@ -163,21 +218,22 @@ impl UpstreamTarget {
     /// 获取是否为 TLS 加密模式
     pub fn is_tls(&self) -> bool {
         match self {
-            Self::LoadBalance { is_tls, .. } => *is_tls,
-            Self::Direct { is_tls, .. } => *is_tls,
-            Self::LoadBalanceWs { is_tls, .. } => *is_tls,
-            Self::DirectWs { is_tls, .. } => *is_tls,
+            Self::LoadBalance { is_tls, .. } | Self::Direct { is_tls, .. } => *is_tls,
         }
     }
 
     /// 获取是否为负载均衡服务自发现模式
     pub fn is_lb(&self) -> bool {
-        matches!(self, Self::LoadBalance { .. } | Self::LoadBalanceWs { .. })
+        matches!(self, Self::LoadBalance { .. })
     }
 
     /// 获取是否为 WebSocket 协议模式
     pub fn is_ws(&self) -> bool {
-        matches!(self, Self::LoadBalanceWs { .. } | Self::DirectWs { .. })
+        match self {
+            Self::LoadBalance { protocol, .. } | Self::Direct { protocol, .. } => {
+                *protocol == UpstreamProtocol::Websocket
+            }
+        }
     }
 }
 
@@ -278,26 +334,18 @@ impl HeaderMatch {
 // 3. 动态配置数据模型 (来自原 galax-config)
 // ==========================================
 
-/// 上游协议方案。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Scheme {
-    /// 明文 HTTP 上游(生成 `lb://` 兜底路由)
-    #[default]
-    Http,
-    /// HTTPS 上游(生成 `lbs://` 兜底路由)
-    Https,
-}
-
 /// 服务级配置模型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceConfig {
     /// 负载均衡策略名称。
     #[serde(default = "default_lb_policy")]
     pub lb_policy: String,
-    /// 到该服务后端的协议方案,仅作用于动态兜底路由。
+    /// 协议类型 (http / h2 / websocket)，默认 http
     #[serde(default)]
-    pub scheme: Scheme,
+    pub scheme: UpstreamProtocol,
+    /// 是否启用 TLS 传输加密，默认 false
+    #[serde(default)]
+    pub tls: bool,
     /// 健康检查配置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check: Option<HealthCheckConfig>,

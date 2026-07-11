@@ -620,20 +620,28 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             })
             .collect();
 
-        let (lb_policy, scheme, health_check, timeout) =
+        let (lb_policy, scheme, tls, health_check, timeout) =
             if let Some(svc_conf) = dynamic_config.services.get(&svc_name) {
                 let s_str = match svc_conf.scheme {
-                    galax_config::Scheme::Https => "https",
-                    galax_config::Scheme::Http => "http",
+                    galax_config::UpstreamProtocol::Http => "http",
+                    galax_config::UpstreamProtocol::Http2 => "h2",
+                    galax_config::UpstreamProtocol::Websocket => "websocket",
                 };
                 (
                     svc_conf.lb_policy.clone(),
                     s_str.to_string(),
+                    svc_conf.tls,
                     svc_conf.health_check.clone(),
                     svc_conf.timeout.clone(),
                 )
             } else {
-                ("round_robin".to_string(), "http".to_string(), None, None)
+                (
+                    "round_robin".to_string(),
+                    "http".to_string(),
+                    false,
+                    None,
+                    None,
+                )
             };
 
         services_response.push(serde_json::json!({
@@ -645,6 +653,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             "instances": instance_json,
             "lbPolicy": lb_policy,
             "scheme": scheme,
+            "tls": tls,
             "healthCheck": health_check,
             "timeout": timeout
         }));
@@ -661,8 +670,9 @@ pub async fn update_service_config(
     let mut config = load_config_or_err!(state);
 
     let scheme_enum = match payload.scheme.as_deref() {
-        Some("https") => galax_config::Scheme::Https,
-        _ => galax_config::Scheme::Http,
+        Some("h2") => galax_config::UpstreamProtocol::Http2,
+        Some("websocket") => galax_config::UpstreamProtocol::Websocket,
+        _ => galax_config::UpstreamProtocol::Http,
     };
 
     config.services.insert(
@@ -670,6 +680,7 @@ pub async fn update_service_config(
         galax_config::ServiceConfig {
             lb_policy: payload.lb_policy.clone(),
             scheme: scheme_enum,
+            tls: payload.tls.unwrap_or(false),
             health_check: payload.health_check.clone(),
             timeout: payload.timeout.clone(),
         },

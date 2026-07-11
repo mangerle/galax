@@ -442,6 +442,10 @@ pub struct TlsConfig {
     /// PEM 格式私钥文件路径。启用 TLS 时必填,启动校验会检查文件存在性。
     #[serde(default)]
     pub key: String,
+
+    /// 是否启用下游 HTTP/2 支持，为了保障兼容性默认关闭，可显式开启
+    #[serde(default)]
+    pub enable_h2: bool,
 }
 
 fn default_tls_port() -> u16 {
@@ -455,6 +459,7 @@ impl Default for TlsConfig {
             port: default_tls_port(),
             cert: String::new(),
             key: String::new(),
+            enable_h2: false,
         }
     }
 }

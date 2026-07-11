@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 
-use galax_config::{DynamicConfig, Scheme};
+use galax_config::{DynamicConfig, UpstreamProtocol};
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{GatewayPlugin, create_plugin};
 use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry};
@@ -145,11 +145,16 @@ fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<Route
     let existing_uris: HashSet<&str> = base.routes.iter().map(|r| r.uri.as_str()).collect();
 
     for svc in discovered.iter() {
-        // 查服务级 scheme:默认 Http(生成 lb://),配 Https 时生成 lbs://
-        let scheme = base.services.get(svc).map(|s| s.scheme).unwrap_or_default();
-        let target_uri = match scheme {
-            Scheme::Http => format!("lb://{}", svc),
-            Scheme::Https => format!("lbs://{}", svc),
+        let service_cfg = base.services.get(svc);
+        let scheme = service_cfg.map(|s| s.scheme).unwrap_or_default();
+        let tls = service_cfg.map(|s| s.tls).unwrap_or_default();
+        let target_uri = match (scheme, tls) {
+            (UpstreamProtocol::Http, false) => format!("lb://{}", svc),
+            (UpstreamProtocol::Http, true) => format!("lbs://{}", svc),
+            (UpstreamProtocol::Http2, false) => format!("lb:h2c://{}", svc),
+            (UpstreamProtocol::Http2, true) => format!("lb:h2://{}", svc),
+            (UpstreamProtocol::Websocket, false) => format!("lb:ws://{}", svc),
+            (UpstreamProtocol::Websocket, true) => format!("lb:wss://{}", svc),
         };
         if existing_uris.contains(target_uri.as_str()) {
             // 已存在同目标的显式路由,跳过兜底
@@ -527,7 +532,8 @@ mod tests {
             "secure-svc".to_string(),
             galax_config::ServiceConfig {
                 lb_policy: "round_robin".to_string(),
-                scheme: Scheme::Https,
+                scheme: UpstreamProtocol::Http,
+                tls: true,
                 health_check: None,
                 timeout: None,
             },
@@ -570,7 +576,8 @@ mod tests {
             "secure-svc".to_string(),
             galax_config::ServiceConfig {
                 lb_policy: "round_robin".to_string(),
-                scheme: Scheme::Https,
+                scheme: UpstreamProtocol::Http,
+                tls: true,
                 health_check: None,
                 timeout: None,
             },

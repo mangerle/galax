@@ -1,3 +1,4 @@
+use galax_config::UpstreamProtocol;
 use galax_router::{
     Predicates, RouteDefinition, TimeoutConfig, UpstreamTarget,
     predicates::{HeaderMatch, RegexSpec},
@@ -30,6 +31,8 @@ pub struct FrontendRoute {
     pub service_name: Option<String>,   // lb 模式下的服务名
     pub direct_host: Option<String>,    // direct 模式下的直连主机地址
     pub is_websocket: bool,             // 是否升级 WebSocket
+    pub scheme: Option<String>,         // 路由显式指定的协议类型 (http/h2/websocket)
+    pub tls: Option<bool>,              // 路由显式指定的 TLS 状态 (true/false)
 }
 
 // ==================== 2. 核心转换函数 ====================
@@ -98,15 +101,23 @@ pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendR
 
     // 处理 Upstream target 并转换类型
     let target = UpstreamTarget::parse(&def.uri);
-    let (upstream_type, service_name, direct_host, is_websocket) = match target {
-        UpstreamTarget::LoadBalance { service_name, .. } => {
-            ("lb".to_string(), Some(service_name), None, false)
-        }
-        UpstreamTarget::LoadBalanceWs { service_name, .. } => {
-            ("lb".to_string(), Some(service_name), None, true)
-        }
-        UpstreamTarget::Direct { host, .. } => ("direct".to_string(), None, Some(host), false),
-        UpstreamTarget::DirectWs { host, .. } => ("direct".to_string(), None, Some(host), true),
+    let (upstream_type, service_name, direct_host, is_tls, protocol) = match target {
+        UpstreamTarget::LoadBalance {
+            service_name,
+            is_tls,
+            protocol,
+        } => ("lb".to_string(), Some(service_name), None, is_tls, protocol),
+        UpstreamTarget::Direct {
+            host,
+            is_tls,
+            protocol,
+        } => ("direct".to_string(), None, Some(host), is_tls, protocol),
+    };
+
+    let scheme_str = match protocol {
+        UpstreamProtocol::Http => "http".to_string(),
+        UpstreamProtocol::Http2 => "h2".to_string(),
+        UpstreamProtocol::Websocket => "websocket".to_string(),
     };
 
     FrontendRoute {
@@ -122,7 +133,9 @@ pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendR
         upstream_type,
         service_name,
         direct_host,
-        is_websocket,
+        is_websocket: protocol == UpstreamProtocol::Websocket,
+        scheme: Some(scheme_str),
+        tls: Some(is_tls),
     }
 }
 
@@ -132,16 +145,23 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
         return Err("路由名称不能为空".to_string());
     }
 
+    // 提取前端提交的协议和 TLS，若无则回退为默认 http 与 false
+    let is_tls = r.tls.unwrap_or(false);
+    let scheme = r.scheme.as_deref().unwrap_or("http");
+
     let uri = match r.upstream_type.as_str() {
         "lb" => {
             let svc_name = r.service_name.as_deref().unwrap_or("");
             if svc_name.is_empty() {
                 return Err("负载均衡模式下，目标微服务名称不能为空".to_string());
             }
-            if r.is_websocket {
-                format!("lb:ws://{}", svc_name)
-            } else {
-                format!("lb://{}", svc_name)
+            match (scheme, is_tls) {
+                ("websocket", false) => format!("lb:ws://{}", svc_name),
+                ("websocket", true) => format!("lb:wss://{}", svc_name),
+                ("h2", false) => format!("lb:h2c://{}", svc_name),
+                ("h2", true) => format!("lb:h2://{}", svc_name),
+                (_, false) => format!("lb://{}", svc_name),
+                (_, true) => format!("lbs://{}", svc_name),
             }
         }
         "direct" => {
@@ -149,18 +169,16 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
             if host.is_empty() {
                 return Err("静态直连模式下，目标直连地址不能为空".to_string());
             }
-            if r.is_websocket {
-                if host.starts_with("ws://") || host.starts_with("wss://") {
-                    host.to_string()
-                } else {
-                    format!("ws://{}", host)
-                }
+            if host.starts_with("http://")
+                || host.starts_with("https://")
+                || host.starts_with("h2://")
+                || host.starts_with("h2c://")
+                || host.starts_with("ws://")
+                || host.starts_with("wss://")
+            {
+                host.to_string()
             } else {
-                if host.starts_with("http://") || host.starts_with("https://") {
-                    host.to_string()
-                } else {
-                    format!("http://{}", host)
-                }
+                format!("http://{}", host)
             }
         }
         _ => {
@@ -243,6 +261,7 @@ pub struct RoutePluginPayload {
 pub struct ServiceConfigPayload {
     pub lb_policy: String,
     pub scheme: Option<String>,
+    pub tls: Option<bool>,
     pub health_check: Option<galax_config::dynamic::HealthCheckConfig>,
     pub timeout: Option<TimeoutConfig>,
 }

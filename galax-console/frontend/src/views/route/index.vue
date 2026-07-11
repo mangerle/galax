@@ -115,8 +115,9 @@
           </template>
         </template>
         <template v-else-if="column.key === 'services'">
-          <a-tag v-if="record.isWebsocket" color="blue" style="margin-right: 4px">WS</a-tag>
-          <a-tag v-else style="margin-right: 4px">HTTP</a-tag>
+          <a-tag :color="record.tls ? 'purple' : 'blue'" style="margin-right: 4px">
+            {{ (record.scheme || 'http').toUpperCase() }}{{ record.tls ? ' (TLS)' : ' (明文)' }}
+          </a-tag>
           <span v-if="record.upstreamType === 'lb'">
             <a-tag color="cyan">负载均衡</a-tag> {{ record.serviceName }}
           </span>
@@ -608,12 +609,32 @@
           :rules="[{ required: true, message: '请输入直连物理地址或域名' }]"
           tooltip="支持具体的后端节点 IP:Port（如 192.168.1.10:8080）或外部域名（如 http://api.external.com）"
         >
-          <a-input v-model:value="formState.directHost" placeholder="例如: 127.0.0.1:8080 或 http://api.external.com" />
+          <a-input v-model:value="formState.directHost" placeholder="例如: 127.0.0.1:8080">
+            <template #addonBefore>
+              <a-select v-model:value="formState.directProtocol" style="width: 100px">
+                <a-select-option value="http://">http://</a-select-option>
+                <a-select-option value="https://">https://</a-select-option>
+                <a-select-option value="h2c://">h2c://</a-select-option>
+                <a-select-option value="h2://">h2://</a-select-option>
+                <a-select-option value="ws://">ws://</a-select-option>
+                <a-select-option value="wss://">wss://</a-select-option>
+              </a-select>
+            </template>
+          </a-input>
         </a-form-item>
 
-        <!-- WebSocket 协议升级勾选 -->
-        <a-form-item label="协议类型">
-          <a-checkbox v-model:checked="formState.isWebsocket">WebSocket 协议升级 (Websocket 转发模式)</a-checkbox>
+        <!-- 协议类型 (scheme) -->
+        <a-form-item v-if="formState.upstreamType === 'lb'" label="协议类型" name="scheme">
+          <a-select v-model:value="formState.scheme" placeholder="请选择协议" style="width: 100%">
+            <a-select-option value="http">http (HTTP/1.1 协议)</a-select-option>
+            <a-select-option value="h2">h2 (HTTP/2 协议)</a-select-option>
+            <a-select-option value="websocket">websocket (WebSocket 协议)</a-select-option>
+          </a-select>
+        </a-form-item>
+
+        <!-- 启用 TLS 加密 (tls) -->
+        <a-form-item v-if="formState.upstreamType === 'lb'" label="启用 TLS 加密" name="tls">
+          <a-switch v-model:checked="formState.tls" />
         </a-form-item>
       </a-form>
       <template #extra>
@@ -699,7 +720,10 @@ const formState = reactive({
   upstreamType: 'lb' as 'lb' | 'direct',
   serviceName: '',
   directHost: '',
-  isWebsocket: false
+  directProtocol: 'http://',
+  isWebsocket: false,
+  scheme: 'http',
+  tls: false
 });
 
 const fetchRoutes = async () => {
@@ -1130,7 +1154,10 @@ const showCreateDrawer = () => {
   formState.upstreamType = 'lb';
   formState.serviceName = '';
   formState.directHost = '';
+  formState.directProtocol = 'http://';
   formState.isWebsocket = false;
+  formState.scheme = 'http';
+  formState.tls = false;
 };
 
 const showEditDrawer = (record: any) => {
@@ -1177,8 +1204,25 @@ const showEditDrawer = (record: any) => {
   
   formState.upstreamType = record.upstreamType || 'lb';
   formState.serviceName = record.serviceName || '';
-  formState.directHost = record.directHost || '';
+  
+  // 直连地址切割
+  const rawDirectHost = record.directHost || '';
+  let protocol = 'http://';
+  let host = rawDirectHost;
+  const prefixes = ['http://', 'https://', 'h2c://', 'h2://', 'ws://', 'wss://'];
+  for (const p of prefixes) {
+    if (rawDirectHost.toLowerCase().startsWith(p)) {
+      protocol = p;
+      host = rawDirectHost.substring(p.length);
+      break;
+    }
+  }
+  formState.directProtocol = protocol;
+  formState.directHost = host;
+  
   formState.isWebsocket = !!record.isWebsocket;
+  formState.scheme = record.scheme || 'http';
+  formState.tls = !!record.tls;
 };
 
 const closeDrawer = () => {
@@ -1188,6 +1232,21 @@ const closeDrawer = () => {
 const handleDrawerSubmit = async () => {
   try {
     await formRef.value.validate();
+
+    let directHostVal = '';
+    if (formState.upstreamType === 'direct') {
+      let hostPart = (formState.directHost || '').trim();
+      // 防呆：剥离强行输入的协议
+      const prefixes = ['http://', 'https://', 'h2c://', 'h2://', 'ws://', 'wss://'];
+      for (const p of prefixes) {
+        if (hostPart.toLowerCase().startsWith(p)) {
+          hostPart = hostPart.substring(p.length);
+          break;
+        }
+      }
+      formState.directHost = hostPart;
+      directHostVal = formState.directProtocol + hostPart;
+    }
 
     const payload = {
       name: formState.name,
@@ -1221,8 +1280,10 @@ const handleDrawerSubmit = async () => {
       })(),
       upstreamType: formState.upstreamType,
       serviceName: formState.upstreamType === 'lb' ? formState.serviceName : '',
-      directHost: formState.upstreamType === 'direct' ? formState.directHost : '',
-      isWebsocket: formState.isWebsocket
+      directHost: formState.upstreamType === 'direct' ? directHostVal : '',
+      isWebsocket: formState.scheme === 'websocket',
+      scheme: formState.scheme,
+      tls: formState.tls
     };
     
     if (drawerState.isEdit) {

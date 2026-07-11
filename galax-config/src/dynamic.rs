@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 pub use galax_common::{
-    CertificateConfig, DomainConfig, DynamicConfig, HealthCheckConfig, Scheme, ServiceConfig,
+    CertificateConfig, DomainConfig, DynamicConfig, HealthCheckConfig, ServiceConfig,
+    UpstreamProtocol,
 };
 use std::collections::HashSet;
 

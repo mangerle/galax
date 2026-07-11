@@ -55,11 +55,10 @@ impl ProxyHttp for Gateway {
 
         let is_tls = route.target.is_tls();
 
-        // 提取路由关联的 Service 的配置（如果有的话）
+        // 提取路由关联 of Service 的配置（用于超时配置）
         let dynamic_config = self.base_config.load();
         let service_config = match &route.target {
-            UpstreamTarget::LoadBalance { service_name, .. }
-            | UpstreamTarget::LoadBalanceWs { service_name, .. } => {
+            UpstreamTarget::LoadBalance { service_name, .. } => {
                 dynamic_config.services.get(service_name)
             }
             _ => None,
@@ -67,14 +66,11 @@ impl ProxyHttp for Gateway {
         let service_timeout = service_config.and_then(|s| s.timeout.as_ref());
         let route_timeout = route.timeout.as_ref();
 
-        let (ip, port, sni_domain) = match &route.target {
+        let (ip, port, sni_domain, protocol) = match &route.target {
             UpstreamTarget::LoadBalance {
                 service_name,
                 is_tls,
-            }
-            | UpstreamTarget::LoadBalanceWs {
-                service_name,
-                is_tls,
+                protocol,
             } => {
                 // 负载均衡模式：从微服务名称中解析
                 let lb = self
@@ -119,6 +115,7 @@ impl ProxyHttp for Gateway {
                     "成功挑选微服务 [{}] 后端实例: {}:{}",
                     service_name, instance.ip, instance.port
                 );
+
                 let sni = if *is_tls {
                     service_name.to_string()
                 } else {
@@ -131,9 +128,13 @@ impl ProxyHttp for Gateway {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 ctx.target_instance = Some(instance.clone()); // 仅克隆 Arc 指针
 
-                (instance.ip.clone(), instance.port, sni)
+                (instance.ip.clone(), instance.port, sni, *protocol)
             }
-            UpstreamTarget::Direct { host, is_tls } | UpstreamTarget::DirectWs { host, is_tls } => {
+            UpstreamTarget::Direct {
+                host,
+                is_tls,
+                protocol,
+            } => {
                 // 静态直连模式:支持 host:port、[IPv6]:port、纯 host(默认端口)。
                 // 解析分两路,避免阻塞 tokio worker 线程:
                 //  - IP 字面量(IPv4/IPv6):SocketAddr::from_str 直接构造,零 DNS、零阻塞;
@@ -159,7 +160,12 @@ impl ProxyHttp for Gateway {
                     (resolved, domain)
                 };
 
-                (socket_addr.ip().to_string(), socket_addr.port(), sni)
+                (
+                    socket_addr.ip().to_string(),
+                    socket_addr.port(),
+                    sni,
+                    *protocol,
+                )
             }
         };
 
@@ -176,10 +182,14 @@ impl ProxyHttp for Gateway {
             .map_err(|_| pingora::Error::new_str("HeaderWriteError"))?;
 
         debug!(
-            "构建连接 Peer: 地址={:?}, TLS={}, SNI={:?}",
-            peer_addr, is_tls, sni_domain
+            "构建连接 Peer: 地址={:?}, TLS={}, SNI={:?}, 协议={:?}",
+            peer_addr, is_tls, sni_domain, protocol
         );
         let mut peer = HttpPeer::new(peer_addr, is_tls, sni_domain);
+
+        if protocol == galax_config::UpstreamProtocol::Http2 {
+            peer.options.alpn = pingora::protocols::tls::ALPN::H2;
+        }
 
         // 按四级优先级解析超时(路由级 > 服务级 > 全局 > 内置默认),并按协议映射到 Pingora 字段:
         peer.options.connection_timeout = Some(resolve_connect_timeout(
@@ -458,11 +468,8 @@ impl ProxyHttp for Gateway {
             .matched_route
             .as_ref()
             .map(|r| match &r.target {
-                UpstreamTarget::LoadBalance { service_name, .. }
-                | UpstreamTarget::LoadBalanceWs { service_name, .. } => service_name.clone(),
-                UpstreamTarget::Direct { host, .. } | UpstreamTarget::DirectWs { host, .. } => {
-                    host.clone()
-                }
+                UpstreamTarget::LoadBalance { service_name, .. } => service_name.clone(),
+                UpstreamTarget::Direct { host, .. } => host.clone(),
             })
             .unwrap_or_else(|| "未知服务".to_string());
 

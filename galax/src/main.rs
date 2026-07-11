@@ -51,7 +51,9 @@ fn setup_gateway_proxy(
         };
         let callbacks: pingora::listeners::TlsAcceptCallbacks = Box::new(acceptor);
         let mut settings = pingora::listeners::tls::TlsSettings::with_callbacks(callbacks)?;
-        settings.enable_h2();
+        if config.tls.enable_h2 {
+            settings.enable_h2();
+        }
         svc.add_tls_with_settings(&addr, None, settings);
         info!(
             "已启用 HTTPS 监听: {} (以 {} 作为默认 fallback 证书)",
