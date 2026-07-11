@@ -1,6 +1,6 @@
-use crate::predicates::Predicates;
 pub use galax_common::{
-    PluginDefinition, RouteDefinition, TcpKeepaliveConfig, TimeoutConfig, UpstreamTarget,
+    PluginDefinition, Predicates, RouteDefinition, TcpKeepaliveConfig, TimeoutConfig,
+    UpstreamTarget,
 };
 
 /// 运行时路由实体。

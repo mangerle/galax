@@ -1,7 +1,6 @@
 use galax_config::UpstreamProtocol;
 use galax_router::{
-    Predicates, RouteDefinition, TimeoutConfig, UpstreamTarget,
-    predicates::{HeaderMatch, RegexSpec},
+    HeaderMatch, Predicates, RegexSpec, RouteDefinition, TimeoutConfig, UpstreamTarget,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
