@@ -56,6 +56,12 @@ pub struct SystemInfo {
     pub write_timeout_secs: Option<u64>,
     /// 全局空闲超时(秒)
     pub idle_timeout_secs: Option<u64>,
+    /// 全局上游 TCP Keepalive 空闲探测时间(秒)
+    pub tcp_keepalive_idle_secs: Option<u64>,
+    /// 全局上游 TCP Keepalive 探测间隔(秒)
+    pub tcp_keepalive_interval_secs: Option<u64>,
+    /// 全局上游 TCP Keepalive 最大失败次数
+    pub tcp_keepalive_count: Option<u64>,
     /// 是否启用服务发现兜底路由自动同步
     pub dynamic_route: bool,
     /// 动态配置源类型:"File" 或 "Nacos"
@@ -127,6 +133,17 @@ impl SystemInfo {
             read_timeout_secs: config.timeout.read,
             write_timeout_secs: config.timeout.write,
             idle_timeout_secs: config.timeout.idle,
+            tcp_keepalive_idle_secs: config.timeout.tcp_keepalive.as_ref().and_then(|tk| tk.idle),
+            tcp_keepalive_interval_secs: config
+                .timeout
+                .tcp_keepalive
+                .as_ref()
+                .and_then(|tk| tk.interval),
+            tcp_keepalive_count: config
+                .timeout
+                .tcp_keepalive
+                .as_ref()
+                .and_then(|tk| tk.count),
             dynamic_route: config.dynamic_route,
             dynamic_config_type,
             dynamic_config_detail,

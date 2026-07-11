@@ -31,6 +31,15 @@
         <a-descriptions-item label="全局空闲超时">
           {{ info?.idleTimeoutSecs != null ? info.idleTimeoutSecs + ' 秒' : '默认 (HTTP 30s)' }}
         </a-descriptions-item>
+        <a-descriptions-item label="全局 TCP Keepalive 空闲时间">
+          {{ info?.tcpKeepaliveIdleSecs != null ? info.tcpKeepaliveIdleSecs + ' 秒' : '未开启' }}
+        </a-descriptions-item>
+        <a-descriptions-item label="全局 TCP Keepalive 探测间隔">
+          {{ info?.tcpKeepaliveIntervalSecs != null ? info.tcpKeepaliveIntervalSecs + ' 秒' : '未开启 (缺省 10s)' }}
+        </a-descriptions-item>
+        <a-descriptions-item label="全局 TCP Keepalive 最大失败次数">
+          {{ info?.tcpKeepaliveCount != null ? info.tcpKeepaliveCount + ' 次' : '未开启 (缺省 3次)' }}
+        </a-descriptions-item>
       </a-descriptions>
 
       <a-descriptions title="监听端口" bordered :column="2" style="margin-top: 24px">
@@ -99,6 +108,9 @@ interface SystemInfo {
   readTimeoutSecs?: number;
   writeTimeoutSecs?: number;
   idleTimeoutSecs?: number;
+  tcpKeepaliveIdleSecs?: number;
+  tcpKeepaliveIntervalSecs?: number;
+  tcpKeepaliveCount?: number;
   dynamicRoute: boolean;
   dynamicConfigType: string;
   dynamicConfigDetail: string;

@@ -14,6 +14,7 @@ use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry}
 /// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
 pub struct GatewayState {
     pub route_registry: Arc<RouteRegistry>,
+    #[allow(clippy::type_complexity)]
     pub plugin_cache: Arc<HashMap<String, Arc<[Arc<dyn GatewayPlugin>]>>>,
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
 }
@@ -40,7 +41,7 @@ pub struct Gateway {
 
     /// 当前生效的动态配置基线。私有,外部不应直接读写,
     /// 一律通过 [`apply_dynamic`](Self::apply_dynamic) 进入。
-    base_config: Arc<ArcSwap<DynamicConfig>>,
+    pub(crate) base_config: Arc<ArcSwap<DynamicConfig>>,
 
     /// 服务发现衍生的服务名集合;开启 `dynamic_route` 时由后台任务维护。
     /// 私有,外部不应直接读写,一律通过 [`replace_discovered_services`](Self::replace_discovered_services) 进入。
@@ -61,6 +62,13 @@ pub struct Gateway {
 
     /// 全局连接空闲超时,来自静态配置 `timeout.idle`,不可热更新。
     pub(crate) global_idle_timeout: Option<Duration>,
+
+    /// 全局 TCP Keepalive 空闲探测时间
+    pub(crate) global_tcp_keepalive_idle: Option<Duration>,
+    /// 全局 TCP Keepalive 探测间隔
+    pub(crate) global_tcp_keepalive_interval: Option<Duration>,
+    /// 全局 TCP Keepalive 最大失败次数
+    pub(crate) global_tcp_keepalive_count: Option<u64>,
 
     /// 网关就绪标志:首次成功应用动态配置或服务发现变更后置 true,供 `/ready` 健康检查放行。
     /// 私有,外部通过 [`is_ready`](Self::is_ready) 读取。
@@ -185,6 +193,7 @@ impl Gateway {
     /// `ConfigSourceService` 在 Pingora Runtime 内
     /// 加载真实配置并经 [`apply_dynamic`](Self::apply_dynamic) 注入;空窗口期内
     /// 无路由匹配,请求在 `request_filter` 阶段 404,不会触碰负载均衡。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         lb_registry: Arc<LoadBalancerRegistry>,
         initial_config: DynamicConfig,
@@ -192,6 +201,9 @@ impl Gateway {
         global_read_timeout: Option<Duration>,
         global_write_timeout: Option<Duration>,
         global_idle_timeout: Option<Duration>,
+        global_tcp_keepalive_idle: Option<Duration>,
+        global_tcp_keepalive_interval: Option<Duration>,
+        global_tcp_keepalive_count: Option<u64>,
         default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {
         let default_paths = default_cert_paths
@@ -211,6 +223,9 @@ impl Gateway {
             global_read_timeout,
             global_write_timeout,
             global_idle_timeout,
+            global_tcp_keepalive_idle,
+            global_tcp_keepalive_interval,
+            global_tcp_keepalive_count,
             ready: Arc::new(AtomicBool::new(false)),
             config_source: Arc::new(std::sync::RwLock::new(None)),
             config_source_notify: Arc::new(tokio::sync::Notify::new()),
@@ -432,6 +447,9 @@ impl Clone for Gateway {
             global_read_timeout: self.global_read_timeout,
             global_write_timeout: self.global_write_timeout,
             global_idle_timeout: self.global_idle_timeout,
+            global_tcp_keepalive_idle: self.global_tcp_keepalive_idle,
+            global_tcp_keepalive_interval: self.global_tcp_keepalive_interval,
+            global_tcp_keepalive_count: self.global_tcp_keepalive_count,
             ready: self.ready.clone(),
             config_source: self.config_source.clone(),
             config_source_notify: self.config_source_notify.clone(),
@@ -511,6 +529,7 @@ mod tests {
                 lb_policy: "round_robin".to_string(),
                 scheme: Scheme::Https,
                 health_check: None,
+                timeout: None,
             },
         );
         let mut discovered = HashSet::new();
@@ -553,6 +572,7 @@ mod tests {
                 lb_policy: "round_robin".to_string(),
                 scheme: Scheme::Https,
                 health_check: None,
+                timeout: None,
             },
         );
         let mut discovered = HashSet::new();
@@ -617,7 +637,8 @@ mod tests {
 
         // 用正常空 config 启动 Gateway
         let empty = DynamicConfig::default();
-        let gw = Gateway::new(lb, empty, None, None, None, None, None).expect("init ok");
+        let gw = Gateway::new(lb, empty, None, None, None, None, None, None, None, None)
+            .expect("init ok");
 
         assert_eq!(gw.rebuild_fail_count(), 0, "初始 fail_count 应为 0");
 
@@ -645,8 +666,19 @@ mod tests {
         lb.set_discovery_client(Arc::new(
             galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
         ) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default(), None, None, None, None, None)
-            .expect("init ok");
+        let gw = Gateway::new(
+            lb,
+            DynamicConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("init ok");
 
         // 先应用一份合法配置
         let good = DynamicConfig {
@@ -690,8 +722,19 @@ mod tests {
         lb.set_discovery_client(Arc::new(
             galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
         ) as Arc<dyn galax_discovery::DiscoveryClient>);
-        let gw = Gateway::new(lb, DynamicConfig::default(), None, None, None, None, None)
-            .expect("init ok");
+        let gw = Gateway::new(
+            lb,
+            DynamicConfig::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("init ok");
 
         // 第一次:加 svc-a, svc-b
         let mut s1 = HashSet::new();

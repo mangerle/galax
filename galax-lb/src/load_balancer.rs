@@ -130,10 +130,8 @@ impl ServiceLoadBalancer {
                 ),
             };
 
-        let arc_instances: Vec<Arc<ServiceInstance>> = initial_instances
-            .into_iter()
-            .map(Arc::new)
-            .collect();
+        let arc_instances: Vec<Arc<ServiceInstance>> =
+            initial_instances.into_iter().map(Arc::new).collect();
         let healthy_instances = arc_instances.clone();
 
         Self {
@@ -166,10 +164,8 @@ impl ServiceLoadBalancer {
             self.service_name,
             new_instances.len()
         );
-        let new_arc_instances: Vec<Arc<ServiceInstance>> = new_instances
-            .into_iter()
-            .map(Arc::new)
-            .collect();
+        let new_arc_instances: Vec<Arc<ServiceInstance>> =
+            new_instances.into_iter().map(Arc::new).collect();
 
         if self.health_enabled.load(Ordering::Relaxed) {
             let old_health = self.health_map.load();
@@ -247,7 +243,7 @@ impl ServiceLoadBalancer {
             None => {
                 self.health_enabled.store(false, Ordering::Relaxed);
                 *self.health_checker.lock().unwrap() = None;
-                
+
                 let instances = self.get_all_instances();
                 self.healthy_instances.store(instances.clone());
                 log::info!("服务 [{}] 的健康检查已禁用", self.service_name);
@@ -319,9 +315,8 @@ impl ServiceLoadBalancer {
                 let inst_clone = inst.clone();
                 let state = health_map.get(&inst.instance_id).cloned();
                 let checker = checker.clone();
-                runtime.spawn(async move {
-                    check_one(&inst_clone, &*checker, state.as_ref()).await
-                })
+                runtime
+                    .spawn(async move { check_one(&inst_clone, &*checker, state.as_ref()).await })
             });
             let results = futures::future::join_all(jobs).await;
             for res in results {

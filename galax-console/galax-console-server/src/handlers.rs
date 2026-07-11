@@ -414,9 +414,6 @@ pub async fn update_route(
 
     if let Some(existing_route) = config.routes.get(idx) {
         route_def.plugins = existing_route.plugins.clone();
-        route_def.strip_prefix = existing_route.strip_prefix;
-        route_def.strip_index = existing_route.strip_index;
-        route_def.timeout = existing_route.timeout.clone();
     }
 
     config.routes[idx] = route_def;
@@ -623,7 +620,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             })
             .collect();
 
-        let (lb_policy, scheme, health_check) =
+        let (lb_policy, scheme, health_check, timeout) =
             if let Some(svc_conf) = dynamic_config.services.get(&svc_name) {
                 let s_str = match svc_conf.scheme {
                     galax_config::Scheme::Https => "https",
@@ -633,9 +630,10 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
                     svc_conf.lb_policy.clone(),
                     s_str.to_string(),
                     svc_conf.health_check.clone(),
+                    svc_conf.timeout.clone(),
                 )
             } else {
-                ("round_robin".to_string(), "http".to_string(), None)
+                ("round_robin".to_string(), "http".to_string(), None, None)
             };
 
         services_response.push(serde_json::json!({
@@ -647,7 +645,8 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             "instances": instance_json,
             "lbPolicy": lb_policy,
             "scheme": scheme,
-            "healthCheck": health_check
+            "healthCheck": health_check,
+            "timeout": timeout
         }));
     }
 
@@ -672,6 +671,7 @@ pub async fn update_service_config(
             lb_policy: payload.lb_policy.clone(),
             scheme: scheme_enum,
             health_check: payload.health_check.clone(),
+            timeout: payload.timeout.clone(),
         },
     );
 

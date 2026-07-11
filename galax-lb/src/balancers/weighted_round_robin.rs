@@ -1,7 +1,7 @@
 use crate::load_balancer::LoadBalancer;
 use galax_discovery::ServiceInstance;
-use std::sync::Arc;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex;
 
 /// 3. 平滑加权轮询负载均衡器 (Weighted Round-Robin - SWRR)

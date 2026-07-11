@@ -1,7 +1,7 @@
 use crate::load_balancer::LoadBalancer;
 use galax_discovery::ServiceInstance;
-use std::sync::Arc;
 use std::hash::Hasher;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 2. 随机负载均衡器 (Random)

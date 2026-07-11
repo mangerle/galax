@@ -167,6 +167,64 @@
             <a-switch v-model:checked="formState.healthCheck.parallel" />
           </a-form-item>
         </template>
+
+        <!-- 超时与保活配置 -->
+        <a-divider orientation="left">连接超时与 Keepalive 配置</a-divider>
+        
+        <a-form-item label="配置连接超时" tooltip="开启后可以针对建连、读写和空闲连接自定义超时阈值，留空将采用全局默认配置。">
+          <a-switch v-model:checked="enableTimeout" />
+        </a-form-item>
+
+        <template v-if="enableTimeout">
+          <a-row :gutter="16">
+            <a-col :span="12">
+              <a-form-item label="建连超时时间 (秒)" tooltip="建立 TCP 连接的等待超时时间。留空回落为全局静态配置，进一步回落为内置默认值 5 秒。">
+                <a-input-number v-model:value="formState.timeout.connect" :min="1" style="width: 100%" placeholder="如 5" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="12">
+              <a-form-item label="读响应超时时间 (秒)" tooltip="等待读取上游响应数据的超时时间。留空回落为全局静态配置，进一步回落为内置默认值(HTTP 30s / WS 300s)。">
+                <a-input-number v-model:value="formState.timeout.read" :min="1" style="width: 100%" placeholder="如 30" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-row :gutter="16">
+            <a-col :span="12">
+              <a-form-item label="写上游超时时间 (秒)" tooltip="向网络 socket 写入请求数据的超时时间。留空回落为全局静态配置，进一步回落为内置默认值(HTTP 30s / WS 300s)。">
+                <a-input-number v-model:value="formState.timeout.write" :min="1" style="width: 100%" placeholder="如 30" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="12">
+              <a-form-item label="连接池空闲超时 (秒)" tooltip="仅对 HTTP 生效。连接池中存活 TCP 连接的空闲清理超时。留空回落为全局静态配置，进一步回落为内置默认值 30 秒。">
+                <a-input-number v-model:value="formState.timeout.idle" :min="1" style="width: 100%" placeholder="如 60" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+        </template>
+
+        <a-form-item label="配置 Keepalive" tooltip="开启后可以自定义 TCP Keepalive 探测逻辑，用来主动清理池中的死连接，防长尾延迟。">
+          <a-switch v-model:checked="enableKeepalive" />
+        </a-form-item>
+
+        <template v-if="enableKeepalive">
+          <a-row :gutter="16">
+            <a-col :span="8">
+              <a-form-item label="Keepalive 探测时间 (秒)" tooltip="仅对 HTTP 生效。连接池中空闲连接的探测空闲阈值。留空则关闭 TCP Keepalive，或回落到全局配置。">
+                <a-input-number v-model:value="formState.timeout.tcpKeepalive.idle" :min="1" style="width: 100%" placeholder="如 60" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="Keepalive 探测间隔 (秒)" tooltip="TCP 探测包的发送时间间隔。留空则回落到全局配置，进一步回落为常规的 10 秒。">
+                <a-input-number v-model:value="formState.timeout.tcpKeepalive.interval" :min="1" style="width: 100%" placeholder="如 10" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item label="Keepalive 最大失败次数" tooltip="判定连接失效的连续探测失败上限。留空则回落到全局配置，进一步回落为常规的 3 次。">
+                <a-input-number v-model:value="formState.timeout.tcpKeepalive.count" :min="1" style="width: 100%" placeholder="如 3" />
+              </a-form-item>
+            </a-col>
+          </a-row>
+        </template>
       </a-form>
       <template #extra>
         <a-space>
@@ -274,6 +332,8 @@ const drawerState = reactive({
   editName: '',
 });
 
+const enableTimeout = ref(false);
+const enableKeepalive = ref(false);
 const formRef = ref();
 const formState = reactive({
   name: '',
@@ -290,6 +350,17 @@ const formState = reactive({
     consecutiveSuccess: 2,
     consecutiveFailure: 3,
     parallel: false,
+  },
+  timeout: {
+    connect: null as number | null,
+    read: null as number | null,
+    write: null as number | null,
+    idle: null as number | null,
+    tcpKeepalive: {
+      idle: null as number | null,
+      interval: null as number | null,
+      count: null as number | null
+    }
   },
 });
 
@@ -348,6 +419,37 @@ const showEditDrawer = (record: any) => {
   } else {
     formState.healthEnabled = false;
   }
+  
+  // 超时与保活配置加载
+  if (record.timeout) {
+    enableTimeout.value = !!(record.timeout.connect || record.timeout.read || record.timeout.write || record.timeout.idle);
+    enableKeepalive.value = !!(record.timeout.tcp_keepalive && record.timeout.tcp_keepalive.idle);
+    formState.timeout = {
+      connect: record.timeout.connect ?? null,
+      read: record.timeout.read ?? null,
+      write: record.timeout.write ?? null,
+      idle: record.timeout.idle ?? null,
+      tcpKeepalive: {
+        idle: record.timeout.tcp_keepalive?.idle ?? null,
+        interval: record.timeout.tcp_keepalive?.interval ?? null,
+        count: record.timeout.tcp_keepalive?.count ?? null
+      }
+    };
+  } else {
+    enableTimeout.value = false;
+    enableKeepalive.value = false;
+    formState.timeout = {
+      connect: null,
+      read: null,
+      write: null,
+      idle: null,
+      tcpKeepalive: {
+        idle: null,
+        interval: null,
+        count: null
+      }
+    };
+  }
 };
 
 const closeDrawer = () => {
@@ -362,6 +464,28 @@ const handleDrawerSubmit = async () => {
       lbPolicy: formState.lbPolicy,
       scheme: formState.scheme,
       healthCheck: formState.healthEnabled ? formState.healthCheck : null,
+      timeout: (() => {
+        const t = formState.timeout;
+        const hasT = enableTimeout.value && (t.connect || t.read || t.write || t.idle);
+        const hasK = enableKeepalive.value && t.tcpKeepalive.idle;
+        if (!hasT && !hasK) {
+          return null;
+        }
+        const res: any = {};
+        if (enableTimeout.value) {
+          if (t.connect !== null && t.connect !== undefined) res.connect = t.connect;
+          if (t.read !== null && t.read !== undefined) res.read = t.read;
+          if (t.write !== null && t.write !== undefined) res.write = t.write;
+          if (t.idle !== null && t.idle !== undefined) res.idle = t.idle;
+        }
+        if (enableKeepalive.value) {
+          res.tcp_keepalive = {};
+          if (t.tcpKeepalive.idle !== null && t.tcpKeepalive.idle !== undefined) res.tcp_keepalive.idle = t.tcpKeepalive.idle;
+          if (t.tcpKeepalive.interval !== null && t.tcpKeepalive.interval !== undefined) res.tcp_keepalive.interval = t.tcpKeepalive.interval;
+          if (t.tcpKeepalive.count !== null && t.tcpKeepalive.count !== undefined) res.tcp_keepalive.count = t.tcpKeepalive.count;
+        }
+        return res;
+      })(),
     };
     
     await request.put(`/services/${drawerState.editName}`, payload);

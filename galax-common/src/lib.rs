@@ -25,8 +25,22 @@ pub struct PluginDefinition {
     pub order: i32,
 }
 
-/// 连接与超时细粒度配置。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// TCP 保活探测机制配置模型。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct TcpKeepaliveConfig {
+    /// 上游 TCP Keepalive 空闲探测时间（秒）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle: Option<u64>,
+    /// 上游 TCP Keepalive 探测间隔（秒）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+    /// 上游 TCP Keepalive 最大探测失败次数
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+}
+
+/// 超时与连接池保活配置。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct TimeoutConfig {
     /// 建立 TCP 连接超时（秒）
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +54,9 @@ pub struct TimeoutConfig {
     /// 空闲连接池清理超时（秒）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle: Option<u64>,
+    /// 上游 TCP Keepalive 保活检测配置
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_keepalive: Option<TcpKeepaliveConfig>,
 }
 
 /// 路由定义，对应配置文件中的静态或动态路由配置结构。
@@ -284,6 +301,9 @@ pub struct ServiceConfig {
     /// 健康检查配置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check: Option<HealthCheckConfig>,
+    /// 服务级超时与 TCP Keepalive 保活配置
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<TimeoutConfig>,
 }
 
 fn default_lb_policy() -> String {

@@ -147,6 +147,16 @@ fn main() -> Result<()> {
     let global_read_timeout = config.timeout.read.map(std::time::Duration::from_secs);
     let global_write_timeout = config.timeout.write.map(std::time::Duration::from_secs);
     let global_idle_timeout = config.timeout.idle.map(std::time::Duration::from_secs);
+    let (global_tcp_keepalive_idle, global_tcp_keepalive_interval, global_tcp_keepalive_count) =
+        if let Some(ref tk) = config.timeout.tcp_keepalive {
+            (
+                tk.idle.map(std::time::Duration::from_secs),
+                tk.interval.map(std::time::Duration::from_secs),
+                tk.count,
+            )
+        } else {
+            (None, None, None)
+        };
 
     let default_cert_paths = if config.tls.enabled {
         Some((config.tls.cert.clone(), config.tls.key.clone()))
@@ -161,6 +171,9 @@ fn main() -> Result<()> {
         global_read_timeout,
         global_write_timeout,
         global_idle_timeout,
+        global_tcp_keepalive_idle,
+        global_tcp_keepalive_interval,
+        global_tcp_keepalive_count,
         default_cert_paths,
     )?);
 

@@ -14,9 +14,8 @@ pub use tls::{GatewayTlsAcceptor, TlsCertificateManager};
 
 use async_trait::async_trait;
 use error::{GatewayErrorResponse, respond_short_circuit};
-#[cfg(test)]
-use galax_router::Predicates;
-use galax_router::{Route, UpstreamTarget};
+
+use galax_router::{TimeoutConfig, UpstreamTarget};
 use log::{debug, error, info, warn};
 use pingora::http::ResponseHeader;
 use pingora::proxy::{ProxyHttp, Session};
@@ -49,14 +48,24 @@ impl ProxyHttp for Gateway {
         session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<Box<HttpPeer>> {
-        // 克隆 Arc 引用(仅原子计数自增,不深拷贝 Route),避免 `route` 不可变借用 ctx 贯穿整个函数,
-        // 阻塞下方传 `&mut ctx` 给 upstream_peer_filter 插件回调。
         let route = ctx
             .matched_route
             .clone()
             .ok_or_else(|| pingora::Error::new_str("RouteMissing"))?;
 
         let is_tls = route.target.is_tls();
+
+        // 提取路由关联的 Service 的配置（如果有的话）
+        let dynamic_config = self.base_config.load();
+        let service_config = match &route.target {
+            UpstreamTarget::LoadBalance { service_name, .. }
+            | UpstreamTarget::LoadBalanceWs { service_name, .. } => {
+                dynamic_config.services.get(service_name)
+            }
+            _ => None,
+        };
+        let service_timeout = service_config.and_then(|s| s.timeout.as_ref());
+        let route_timeout = route.timeout.as_ref();
 
         let (ip, port, sni_domain) = match &route.target {
             UpstreamTarget::LoadBalance {
@@ -172,15 +181,37 @@ impl ProxyHttp for Gateway {
         );
         let mut peer = HttpPeer::new(peer_addr, is_tls, sni_domain);
 
-        // 按三级优先级解析超时(路由级 > 全局 > 内置默认),并按协议映射到 Pingora 字段:
-        // - HTTP:idle_timeout(连接池空闲清理)+ read_timeout(慢速攻击防护)
-        // - WebSocket:read_timeout + write_timeout(升级后连接独占,不走连接池)
-        // 各项超时参数独立计算并赋给 HttpPeer.options
-        peer.options.connection_timeout =
-            Some(resolve_connect_timeout(&route, self.global_connect_timeout));
-        peer.options.read_timeout = Some(resolve_read_timeout(&route, self.global_read_timeout));
-        peer.options.write_timeout = Some(resolve_write_timeout(&route, self.global_write_timeout));
-        peer.options.idle_timeout = resolve_idle_timeout(&route, self.global_idle_timeout);
+        // 按四级优先级解析超时(路由级 > 服务级 > 全局 > 内置默认),并按协议映射到 Pingora 字段:
+        peer.options.connection_timeout = Some(resolve_connect_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_connect_timeout,
+        ));
+        peer.options.read_timeout = Some(resolve_read_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_read_timeout,
+            route.target.is_ws(),
+        ));
+        peer.options.write_timeout = Some(resolve_write_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_write_timeout,
+            route.target.is_ws(),
+        ));
+        peer.options.idle_timeout = resolve_idle_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_idle_timeout,
+            route.target.is_ws(),
+        );
+        peer.options.tcp_keepalive = resolve_tcp_keepalive(
+            route_timeout,
+            service_timeout,
+            self.global_tcp_keepalive_idle,
+            self.global_tcp_keepalive_interval,
+            self.global_tcp_keepalive_count,
+        );
 
         Ok(Box::new(peer))
     }
@@ -516,72 +547,113 @@ pub fn rewrite_path(
     }
 }
 
-/// 按三级优先级解析连接空闲超时:路由级 > 全局 > 内置默认。
-///
-/// 按三级优先级解析 TCP 建连超时: 路由级(timeout.connect) > 全局静态配置(connect) > 内置默认 5s。
-fn resolve_connect_timeout(route: &Route, global: Option<Duration>) -> Duration {
+/// 按四级优先级解析 TCP 建连超时: 路由级 > 服务级 > 全局静态配置 > 内置默认 5s。
+fn resolve_connect_timeout(
+    route_timeout: Option<&TimeoutConfig>,
+    service_timeout: Option<&TimeoutConfig>,
+    global: Option<Duration>,
+) -> Duration {
     const CONNECT_DEFAULT: Duration = Duration::from_secs(5);
-    route
-        .timeout
-        .as_ref()
+    route_timeout
         .and_then(|t| t.connect)
+        .or_else(|| service_timeout.and_then(|t| t.connect))
         .map(Duration::from_secs)
         .or(global)
         .unwrap_or(CONNECT_DEFAULT)
 }
 
-/// 按三级优先级解析读响应超时: 路由级(timeout.read) > 全局静态配置(read) > 内置默认(HTTP 30s, WS 300s)。
-fn resolve_read_timeout(route: &Route, global: Option<Duration>) -> Duration {
+/// 按四级优先级解析读响应超时: 路由级 > 服务级 > 全局静态配置 > 内置默认(HTTP 30s, WS 300s)。
+fn resolve_read_timeout(
+    route_timeout: Option<&TimeoutConfig>,
+    service_timeout: Option<&TimeoutConfig>,
+    global: Option<Duration>,
+    is_ws: bool,
+) -> Duration {
     const HTTP_DEFAULT: Duration = Duration::from_secs(30);
     const WS_DEFAULT: Duration = Duration::from_secs(300);
-    route
-        .timeout
-        .as_ref()
+    route_timeout
         .and_then(|t| t.read)
+        .or_else(|| service_timeout.and_then(|t| t.read))
         .map(Duration::from_secs)
         .or(global)
-        .unwrap_or_else(|| {
-            if route.target.is_ws() {
-                WS_DEFAULT
-            } else {
-                HTTP_DEFAULT
-            }
-        })
+        .unwrap_or(if is_ws { WS_DEFAULT } else { HTTP_DEFAULT })
 }
 
-/// 按三级优先级解析写上游超时: 路由级(timeout.write) > 全局静态配置(write) > 内置默认(HTTP 30s, WS 300s)。
-fn resolve_write_timeout(route: &Route, global: Option<Duration>) -> Duration {
+/// 按四级优先级解析写上游超时: 路由级 > 服务级 > 全局静态配置 > 内置默认(HTTP 30s, WS 300s)。
+fn resolve_write_timeout(
+    route_timeout: Option<&TimeoutConfig>,
+    service_timeout: Option<&TimeoutConfig>,
+    global: Option<Duration>,
+    is_ws: bool,
+) -> Duration {
     const HTTP_DEFAULT: Duration = Duration::from_secs(30);
     const WS_DEFAULT: Duration = Duration::from_secs(300);
-    route
-        .timeout
-        .as_ref()
+    route_timeout
         .and_then(|t| t.write)
+        .or_else(|| service_timeout.and_then(|t| t.write))
         .map(Duration::from_secs)
         .or(global)
-        .unwrap_or_else(|| {
-            if route.target.is_ws() {
-                WS_DEFAULT
-            } else {
-                HTTP_DEFAULT
-            }
-        })
+        .unwrap_or(if is_ws { WS_DEFAULT } else { HTTP_DEFAULT })
 }
 
-/// 按三级优先级解析连接池空闲清理超时: 路由级(timeout.idle) > 全局静态配置(idle) > 内置默认(HTTP 30s, WS None)。
-fn resolve_idle_timeout(route: &Route, global: Option<Duration>) -> Option<Duration> {
+/// 按四级优先级解析连接池空闲超时: 路由级 > 服务级 > 全局静态配置 > 内置默认(HTTP 30s, WS None)。
+fn resolve_idle_timeout(
+    route_timeout: Option<&TimeoutConfig>,
+    service_timeout: Option<&TimeoutConfig>,
+    global: Option<Duration>,
+    is_ws: bool,
+) -> Option<Duration> {
     const HTTP_DEFAULT: Duration = Duration::from_secs(30);
-    if route.target.is_ws() {
+    if is_ws {
         return None;
     }
-    let timeout = route
-        .timeout
-        .as_ref()
+    let timeout = route_timeout
         .and_then(|t| t.idle)
+        .or_else(|| service_timeout.and_then(|t| t.idle))
         .map(Duration::from_secs)
         .or(global)
         .unwrap_or(HTTP_DEFAULT);
     Some(timeout)
+}
+
+/// 按四级优先级解析上游 TCP Keepalive 保活配置: 路由级 > 服务级 > 全局静态配置 > 默认不开启。
+/// 只有当配置了 tcp_keepalive 且其内部配置了 idle，才判定为启用 TCP Keepalive。
+/// 启用后，如果 interval 或 count 缺省，将分别以默认的 10 秒 和 3 次 作为缺省值。
+fn resolve_tcp_keepalive(
+    route_timeout: Option<&TimeoutConfig>,
+    service_timeout: Option<&TimeoutConfig>,
+    global_idle: Option<Duration>,
+    global_interval: Option<Duration>,
+    global_count: Option<u64>,
+) -> Option<pingora::protocols::TcpKeepalive> {
+    let keepalive_cfg = route_timeout
+        .and_then(|t| t.tcp_keepalive.as_ref())
+        .or_else(|| service_timeout.and_then(|t| t.tcp_keepalive.as_ref()));
+
+    let idle = keepalive_cfg
+        .and_then(|c| c.idle)
+        .map(Duration::from_secs)
+        .or(global_idle);
+
+    if let Some(idle_val) = idle {
+        let interval = keepalive_cfg
+            .and_then(|c| c.interval)
+            .map(Duration::from_secs)
+            .or(global_interval)
+            .unwrap_or(Duration::from_secs(10));
+        let count = keepalive_cfg
+            .and_then(|c| c.count)
+            .or(global_count)
+            .unwrap_or(3);
+        Some(pingora::protocols::TcpKeepalive {
+            idle: idle_val,
+            interval,
+            count: count as usize,
+            user_timeout: std::time::Duration::from_secs(0),
+        })
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -633,95 +705,164 @@ mod tests {
 
     // ====================== resolve_timeout 单测 ======================
 
-    use galax_router::TimeoutConfig;
-
-    fn make_route(target: UpstreamTarget, timeout: Option<TimeoutConfig>) -> Route {
-        Route {
-            id: "test".to_string(),
-            uri: "test".to_string(),
-            predicates: Predicates::default(),
-            plugins: vec![],
-            strip_prefix: None,
-            strip_index: None,
-            timeout,
-            target,
-        }
-    }
+    use galax_router::{TcpKeepaliveConfig, TimeoutConfig};
 
     #[test]
     fn test_resolve_idle_timeout_route_level_overrides_global() {
-        // 路由级 90s 应覆盖全局 60s
-        let route = make_route(
-            UpstreamTarget::Direct {
-                host: "x".to_string(),
-                is_tls: false,
-            },
-            Some(TimeoutConfig {
-                idle: Some(90),
-                ..Default::default()
-            }),
-        );
+        let route_timeout = Some(TimeoutConfig {
+            idle: Some(90),
+            ..Default::default()
+        });
+        let service_timeout = Some(TimeoutConfig {
+            idle: Some(70),
+            ..Default::default()
+        });
+
+        // 1. 路由级 90s 应覆盖服务级 70s 和全局 60s
         assert_eq!(
-            resolve_idle_timeout(&route, Some(Duration::from_secs(60))),
+            resolve_idle_timeout(
+                route_timeout.as_ref(),
+                service_timeout.as_ref(),
+                Some(Duration::from_secs(60)),
+                false
+            ),
             Some(Duration::from_secs(90))
+        );
+
+        // 2. 路由未配置，服务级 70s 应该覆盖全局 60s
+        assert_eq!(
+            resolve_idle_timeout(
+                None,
+                service_timeout.as_ref(),
+                Some(Duration::from_secs(60)),
+                false
+            ),
+            Some(Duration::from_secs(70))
+        );
+
+        // 3. 路由与服务均未配，以全局 60s 为准
+        assert_eq!(
+            resolve_idle_timeout(None, None, Some(Duration::from_secs(60)), false),
+            Some(Duration::from_secs(60))
         );
     }
 
     #[test]
     fn test_resolve_idle_timeout_ws_is_always_none() {
         // WS 路由不论怎么配 idle 永远返回 None
-        let route = make_route(
-            UpstreamTarget::DirectWs {
-                host: "x".to_string(),
-                is_tls: false,
-            },
-            Some(TimeoutConfig {
-                idle: Some(90),
-                ..Default::default()
-            }),
-        );
+        let route_timeout = Some(TimeoutConfig {
+            idle: Some(90),
+            ..Default::default()
+        });
         assert_eq!(
-            resolve_idle_timeout(&route, Some(Duration::from_secs(60))),
+            resolve_idle_timeout(
+                route_timeout.as_ref(),
+                None,
+                Some(Duration::from_secs(60)),
+                true
+            ),
             None
         );
     }
 
     #[test]
     fn test_resolve_connect_timeout_overrides() {
-        let route_with_timeout = make_route(
-            UpstreamTarget::Direct {
-                host: "x".to_string(),
-                is_tls: false,
-            },
-            Some(TimeoutConfig {
-                connect: Some(10),
-                ..Default::default()
-            }),
-        );
-        let route_without_timeout = make_route(
-            UpstreamTarget::Direct {
-                host: "x".to_string(),
-                is_tls: false,
-            },
-            None,
-        );
+        let route_timeout = Some(TimeoutConfig {
+            connect: Some(10),
+            ..Default::default()
+        });
+        let service_timeout = Some(TimeoutConfig {
+            connect: Some(7),
+            ..Default::default()
+        });
 
         // 1. 路由级优先
         assert_eq!(
-            resolve_connect_timeout(&route_with_timeout, Some(Duration::from_secs(3))),
+            resolve_connect_timeout(
+                route_timeout.as_ref(),
+                service_timeout.as_ref(),
+                Some(Duration::from_secs(3))
+            ),
             Duration::from_secs(10)
         );
 
-        // 2. 全局优先
+        // 2. 服务级优先
         assert_eq!(
-            resolve_connect_timeout(&route_without_timeout, Some(Duration::from_secs(3))),
+            resolve_connect_timeout(None, service_timeout.as_ref(), Some(Duration::from_secs(3))),
+            Duration::from_secs(7)
+        );
+
+        // 3. 全局优先
+        assert_eq!(
+            resolve_connect_timeout(None, None, Some(Duration::from_secs(3))),
             Duration::from_secs(3)
         );
 
-        // 3. 默认值兜底 (5s)
+        // 4. 默认值兜底 (5s)
         assert_eq!(
-            resolve_connect_timeout(&route_without_timeout, None),
+            resolve_connect_timeout(None, None, None),
             Duration::from_secs(5)
         );
+    }
+
+    #[test]
+    fn test_resolve_tcp_keepalive() {
+        // 1. 路由级配置优先
+        let route_timeout = Some(TimeoutConfig {
+            tcp_keepalive: Some(TcpKeepaliveConfig {
+                idle: Some(50),
+                interval: Some(15),
+                count: Some(5),
+            }),
+            ..Default::default()
+        });
+        let service_timeout = Some(TimeoutConfig {
+            tcp_keepalive: Some(TcpKeepaliveConfig {
+                idle: Some(40),
+                interval: Some(12),
+                count: Some(4),
+            }),
+            ..Default::default()
+        });
+
+        let res = resolve_tcp_keepalive(
+            route_timeout.as_ref(),
+            service_timeout.as_ref(),
+            Some(Duration::from_secs(60)),
+            Some(Duration::from_secs(10)),
+            Some(3),
+        );
+        assert!(res.is_some());
+        let keepalive = res.unwrap();
+        assert_eq!(keepalive.idle, Duration::from_secs(50));
+        assert_eq!(keepalive.interval, Duration::from_secs(15));
+        assert_eq!(keepalive.count, 5);
+
+        // 2. 服务级配置优先
+        let res2 = resolve_tcp_keepalive(
+            None,
+            service_timeout.as_ref(),
+            Some(Duration::from_secs(60)),
+            Some(Duration::from_secs(10)),
+            Some(3),
+        );
+        assert!(res2.is_some());
+        let keepalive2 = res2.unwrap();
+        assert_eq!(keepalive2.idle, Duration::from_secs(40));
+        assert_eq!(keepalive2.interval, Duration::from_secs(12));
+        assert_eq!(keepalive2.count, 4);
+
+        // 3. 全局配置回落与缺省
+        // 全局只配了 idle=30，其他未配
+        let res3 = resolve_tcp_keepalive(None, None, Some(Duration::from_secs(30)), None, None);
+        assert!(res3.is_some());
+        let keepalive3 = res3.unwrap();
+        assert_eq!(keepalive3.idle, Duration::from_secs(30));
+        assert_eq!(keepalive3.interval, Duration::from_secs(10)); // 默认 10s
+        assert_eq!(keepalive3.count, 3); // 默认 3次
+
+        // 4. 不启用 TCP Keepalive
+        let res4 = resolve_tcp_keepalive(None, None, None, None, None);
+        assert!(res4.is_none());
     }
 }
