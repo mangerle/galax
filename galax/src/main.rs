@@ -143,23 +143,6 @@ fn main() -> Result<()> {
     let lb_registry = Arc::new(LoadBalancerRegistry::new(std::collections::HashMap::new()));
 
     // 3. 初始化网关引擎:以空配置启动。ConfigSourceService apply 初始配置后开始接受流量。
-    //    空窗口期内请求 404(无路由匹配,不碰 lb),链路成立。
-    //    全局连接超时来自静态配置 timeout.idle,不支持热更新(路由级 timeout 可覆盖)。
-    let global_connect_timeout = config.timeout.connect.map(std::time::Duration::from_secs);
-    let global_read_timeout = config.timeout.read.map(std::time::Duration::from_secs);
-    let global_write_timeout = config.timeout.write.map(std::time::Duration::from_secs);
-    let global_idle_timeout = config.timeout.idle.map(std::time::Duration::from_secs);
-    let (global_tcp_keepalive_idle, global_tcp_keepalive_interval, global_tcp_keepalive_count) =
-        if let Some(ref tk) = config.timeout.tcp_keepalive {
-            (
-                tk.idle.map(std::time::Duration::from_secs),
-                tk.interval.map(std::time::Duration::from_secs),
-                tk.count,
-            )
-        } else {
-            (None, None, None)
-        };
-
     let default_cert_paths = if config.tls.enabled {
         Some((config.tls.cert.clone(), config.tls.key.clone()))
     } else {
@@ -169,13 +152,7 @@ fn main() -> Result<()> {
     let gateway = Arc::new(Gateway::new(
         lb_registry.clone(),
         DynamicConfig::default(),
-        global_connect_timeout,
-        global_read_timeout,
-        global_write_timeout,
-        global_idle_timeout,
-        global_tcp_keepalive_idle,
-        global_tcp_keepalive_interval,
-        global_tcp_keepalive_count,
+        config.timeout.clone(),
         default_cert_paths,
     )?);
 
