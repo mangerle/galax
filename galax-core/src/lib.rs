@@ -69,31 +69,34 @@ impl ProxyHttp for Gateway {
                 let healthy_instances = lb.get_healthy_instances();
 
                 // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
-                let plugins = ctx.plugins.clone();
-                let chosen_instance = if let Some(ref plugins) = plugins {
-                    let mut instances = (*healthy_instances).clone();
-                    for plugin in plugins.iter() {
-                        if let Err(e) = plugin
-                            .upstream_peer_filter(session, &mut instances, ctx)
-                            .await
-                        {
-                            error!("负载均衡插件 [{}] 执行失败: {:?}", plugin.name(), e);
+                let plugins = ctx.plugins.clone(); // 克隆 Arc 指针以避免后续 &mut ctx 的借用冲突
+                let chosen_instance = match plugins.as_deref().filter(|p| !p.is_empty()) {
+                    Some(plugins) => {
+                        let mut instances = (*healthy_instances).clone();
+                        for plugin in plugins.iter() {
+                            if let Err(e) = plugin
+                                .upstream_peer_filter(session, &mut instances, ctx)
+                                .await
+                            {
+                                error!("插件 [{}] 执行失败: {:?}", plugin.name(), e);
+                            }
                         }
+                        if instances.is_empty() {
+                            return Err(pingora::Error::new_str("NoAvailableInstance"));
+                        }
+                        lb.choose(&instances)
                     }
-                    if instances.is_empty() {
-                        return Err(pingora::Error::new_str("NoAvailableInstance"));
+                    None => {
+                        if healthy_instances.is_empty() {
+                            return Err(pingora::Error::new_str("NoAvailableInstance"));
+                        }
+                        lb.choose(&healthy_instances)
                     }
-                    lb.choose(&instances)
-                } else {
-                    if healthy_instances.is_empty() {
-                        return Err(pingora::Error::new_str("NoAvailableInstance"));
-                    }
-                    lb.choose(&healthy_instances)
                 };
 
                 // 3. 调用无状态/纯策略算法进行决策
                 let instance = chosen_instance.ok_or_else(|| {
-                    error!("负载均衡决策器未能为服务 [{}] 挑选出可用实例", service_name);
+                    error!("服务 [{}] 无可用实例", service_name);
                     pingora::Error::new_str("NoAvailableInstance")
                 })?;
 
@@ -105,7 +108,7 @@ impl ProxyHttp for Gateway {
                 let sni = if *is_tls {
                     service_name.to_string()
                 } else {
-                    "".to_string()
+                    String::new()
                 };
 
                 // 递增活跃连接数（用于最少连接数算法）
@@ -427,10 +430,7 @@ impl ProxyHttp for Gateway {
                     (
                         503,
                         "NO_AVAILABLE_INSTANCE",
-                        format!(
-                            "微服务 [{}] 当前在注册中心没有可用的健康节点实例",
-                            target_service
-                        ),
+                        format!("服务 [{}] 当前没有可用的健康节点实例", target_service),
                     )
                 } else {
                     (
