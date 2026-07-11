@@ -35,11 +35,11 @@ impl IPRestrictionPlugin {
             let c_u32 = u32::from(*c_ip);
             let net_u32 = u32::from(net_ip);
             let shift = 32 - mask;
-            if shift == 32 {
-                return true;
+            return if shift == 32 {
+                true
             } else {
-                return (c_u32 >> shift) == (net_u32 >> shift);
-            }
+                (c_u32 >> shift) == (net_u32 >> shift)
+            };
         }
         // 本插件主要支持常见的 IPv4 CIDR 格式
         false
@@ -57,37 +57,12 @@ impl GatewayPlugin for IPRestrictionPlugin {
         session: &mut Session,
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let client_ip = match session.client_addr() {
-            Some(addr) => {
-                let addr_str = addr.to_string();
-                let ip_str = if addr_str.contains(']') {
-                    // IPv6 address, e.g. [::1]:12345
-                    addr_str
-                        .split(']')
-                        .next()
-                        .map(|s| s.trim_start_matches('['))
-                        .unwrap_or(&addr_str)
-                } else {
-                    // IPv4 address, e.g. 127.0.0.1:12345
-                    addr_str.split(':').next().unwrap_or(&addr_str)
-                };
-                match ip_str.parse::<std::net::IpAddr>() {
-                    Ok(ip) => ip,
-                    Err(e) => {
-                        log::warn!(
-                            "IPRestriction 插件解析客户端 IP 失败 [{}]: {:?}",
-                            addr_str,
-                            e
-                        );
-                        return Ok(PluginAction::ShortCircuit {
-                            status: 403,
-                            body: "{\"error\": \"Forbidden\", \"message\": \"无法验证客户端 IP\"}"
-                                .to_string(),
-                            headers: None,
-                        });
-                    }
-                }
-            }
+        let client_ip = match session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip())
+        {
+            Some(ip) => ip,
             None => {
                 log::warn!("IPRestriction 插件拦截: 无法获取客户端 IP");
                 return Ok(PluginAction::ShortCircuit {
