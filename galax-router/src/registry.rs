@@ -176,10 +176,10 @@ fn match_host(pattern: &str, host: &str) -> bool {
     if pattern == host {
         return true;
     }
-    if pattern.starts_with("*.") {
-        if let Some(suffix) = pattern.strip_prefix("*.") {
-            return host.ends_with(suffix) && host.len() > suffix.len();
-        }
+
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        return host.ends_with(suffix) && host.len() > suffix.len();
     }
+
     false
 }
