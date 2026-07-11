@@ -129,5 +129,5 @@ where
     }
 }
 
-// 声明收集器，用于在编译期自动汇聚所有通过 inventory::submit! 注册 of PluginCreator
+// 声明收集器，用于在编译期自动汇聚所有通过 inventory::submit! 注册 PluginCreator
 inventory::collect!(&'static dyn PluginCreator);

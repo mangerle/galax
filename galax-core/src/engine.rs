@@ -134,7 +134,7 @@ pub fn build_plugin_cache(
 /// - 对 discovered 中的每个服务名 `svc`,仅在 base 中**不存在同 URI** 的显式路由时
 ///   才追加一条兜底路由,避免配置文件里的精细路由被自动路由回退掉。
 /// - 兜底路由到后端的协议由 [`ServiceConfig::scheme`](galax_config::ServiceConfig)
-///   决定:默认 [`Scheme::Http`] 生成 `lb://svc`;配 [`Scheme::Https`] 时生成 `lbs://svc`,
+///   与 `tls` 决定:默认 [`UpstreamProtocol::Http`] 生成 `lb://svc`;声明 TLS 时生成 `lbs://svc`,
 ///   使自动发现的服务也能走 HTTPS 上游。未在 `services` 段声明的服务回落到 HTTP。
 ///
 /// 复杂度:O(B + D),其中 B = base.routes.len(),D = discovered.len()。
