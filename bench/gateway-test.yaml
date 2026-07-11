@@ -24,9 +24,14 @@ pingora:
   threads: 8  # 压测:16 核机器分配 8 线程给网关,余下给 echo-server 与 wrk
   daemon: false
   error_log: "error.log"
+  upstream_keepalive_pool_size: 512
 
 timeout:
   idle: 60
+  tcp_keepalive:
+    idle: 30
+    interval: 10
+    count: 3
 
 log:
   # 压测:关闭 info 日志(每请求有 2 条 info:路径改写 + 实例挑选,IO 会拖垮 QPS)
