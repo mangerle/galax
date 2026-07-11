@@ -1,5 +1,6 @@
 use crate::load_balancer::LoadBalancer;
 use galax_discovery::ServiceInstance;
+use std::sync::Arc;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,7 +10,7 @@ pub struct WeightedRandomBalancer {
 }
 
 impl LoadBalancer for WeightedRandomBalancer {
-    fn choose(&self, instances: &[ServiceInstance]) -> Option<ServiceInstance> {
+    fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
         if instances.is_empty() {
             return None;
         }

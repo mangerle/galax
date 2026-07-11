@@ -46,7 +46,7 @@ pub trait GatewayPlugin: Send + Sync {
     async fn upstream_peer_filter(
         &self,
         session: &mut Session,
-        instances: &mut Vec<ServiceInstance>,
+        instances: &mut Vec<Arc<ServiceInstance>>,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
         let _ = session;

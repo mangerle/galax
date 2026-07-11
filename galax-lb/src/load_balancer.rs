@@ -20,7 +20,7 @@ use crate::balancers::{
 /// 负载均衡算法接口
 pub trait LoadBalancer: Send + Sync {
     /// 纯策略选择：从传入的可用实例切片中挑选一个
-    fn choose(&self, instances: &[ServiceInstance]) -> Option<ServiceInstance>;
+    fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>>;
 }
 
 /// 负载均衡策略枚举
@@ -65,7 +65,7 @@ impl LbPolicy {
 /// 单个服务的负载均衡器。内部包含实例列表的原子缓存以及具体的策略算法。
 pub struct ServiceLoadBalancer {
     service_name: String,
-    instances: ArcSwap<Vec<ServiceInstance>>,
+    instances: ArcSwap<Vec<Arc<ServiceInstance>>>,
     balancer: Arc<dyn LoadBalancer>,
 
     /// 是否启用了健康检查(未配置的服务不走此路径)
@@ -80,6 +80,8 @@ pub struct ServiceLoadBalancer {
     health_parallel: AtomicBool,
     /// 上次健康检查时间(Unix秒)
     last_health_check: AtomicU64,
+    /// 健康实例列表的原子缓存
+    healthy_instances: ArcSwap<Vec<Arc<ServiceInstance>>>,
 }
 
 impl ServiceLoadBalancer {
@@ -128,40 +130,34 @@ impl ServiceLoadBalancer {
                 ),
             };
 
+        let arc_instances: Vec<Arc<ServiceInstance>> = initial_instances
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let healthy_instances = arc_instances.clone();
+
         Self {
             service_name,
-            instances: ArcSwap::new(Arc::new(initial_instances)),
+            instances: ArcSwap::new(Arc::new(arc_instances)),
             balancer,
             health_enabled,
             health_map: ArcSwap::new(health_map),
-            health_interval_secs,
-            health_parallel,
             last_health_check: AtomicU64::new(0),
             health_checker: Mutex::new(checker),
+            health_interval_secs,
+            health_parallel,
+            healthy_instances: ArcSwap::new(Arc::new(healthy_instances)),
         }
     }
 
-    pub fn get_all_instances(&self) -> Vec<ServiceInstance> {
-        (**self.instances.load()).clone()
+    pub fn get_all_instances(&self) -> Arc<Vec<Arc<ServiceInstance>>> {
+        self.instances.load_full()
     }
 
     /// 获取健康的实例列表。
     /// 当健康检查未配置时, 返回全部实例(行为不变)。
-    pub fn get_healthy_instances(&self) -> Vec<ServiceInstance> {
-        if !self.health_enabled.load(Ordering::Relaxed) {
-            return self.get_all_instances();
-        }
-        let instances = self.get_all_instances();
-        let health = self.health_map.load();
-        instances
-            .into_iter()
-            .filter(|inst| {
-                health
-                    .get(&inst.instance_id)
-                    .map(|h| h.ready())
-                    .unwrap_or(true)
-            })
-            .collect()
+    pub fn get_healthy_instances(&self) -> Arc<Vec<Arc<ServiceInstance>>> {
+        self.healthy_instances.load_full()
     }
 
     pub fn update_instances(&self, new_instances: Vec<ServiceInstance>) {
@@ -170,10 +166,15 @@ impl ServiceLoadBalancer {
             self.service_name,
             new_instances.len()
         );
+        let new_arc_instances: Vec<Arc<ServiceInstance>> = new_instances
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+
         if self.health_enabled.load(Ordering::Relaxed) {
             let old_health = self.health_map.load();
-            let mut new_health = HashMap::with_capacity(new_instances.len());
-            for inst in &new_instances {
+            let mut new_health = HashMap::with_capacity(new_arc_instances.len());
+            for inst in &new_arc_instances {
                 let state = old_health
                     .get(&inst.instance_id)
                     .cloned()
@@ -182,10 +183,28 @@ impl ServiceLoadBalancer {
             }
             self.health_map.store(Arc::new(new_health));
         }
-        self.instances.store(Arc::new(new_instances));
+
+        let healthy = if self.health_enabled.load(Ordering::Relaxed) {
+            let health_guard = self.health_map.load();
+            new_arc_instances
+                .iter()
+                .filter(|inst| {
+                    health_guard
+                        .get(&inst.instance_id)
+                        .map(|h| h.ready())
+                        .unwrap_or(true)
+                })
+                .cloned()
+                .collect()
+        } else {
+            new_arc_instances.clone()
+        };
+
+        self.instances.store(Arc::new(new_arc_instances));
+        self.healthy_instances.store(Arc::new(healthy));
     }
 
-    pub fn choose(&self, candidates: &[ServiceInstance]) -> Option<ServiceInstance> {
+    pub fn choose(&self, candidates: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
         self.balancer.choose(candidates)
     }
 
@@ -216,6 +235,8 @@ impl ServiceLoadBalancer {
                     .store(cfg.interval_secs, Ordering::Relaxed);
                 self.health_parallel.store(cfg.parallel, Ordering::Relaxed);
 
+                self.healthy_instances.store(instances.clone());
+
                 log::info!(
                     "服务 [{}] 的健康检查配置已热更新（类型={}，间隔={}s）",
                     self.service_name,
@@ -226,6 +247,9 @@ impl ServiceLoadBalancer {
             None => {
                 self.health_enabled.store(false, Ordering::Relaxed);
                 *self.health_checker.lock().unwrap() = None;
+                
+                let instances = self.get_all_instances();
+                self.healthy_instances.store(instances.clone());
                 log::info!("服务 [{}] 的健康检查已禁用", self.service_name);
             }
         }
@@ -256,16 +280,16 @@ impl ServiceLoadBalancer {
         let health_map = self.health_map.load_full();
 
         async fn check_one(
-            instance: &ServiceInstance,
+            instance: &Arc<ServiceInstance>,
             checker: &(dyn HealthCheck + Send + Sync),
             state: Option<&HealthState>,
-        ) {
+        ) -> bool {
             let addr = format!("{}:{}", instance.ip, instance.port);
             let backend = match Backend::new(&addr) {
                 Ok(b) => b,
                 Err(e) => {
                     log::warn!("健康检查: 实例 {} 地址格式错误: {:?}", addr, e);
-                    return;
+                    return false;
                 }
             };
             let errored = checker.check(&backend).await.err();
@@ -281,26 +305,54 @@ impl ServiceLoadBalancer {
                     } else {
                         log::info!("健康检查: {} 恢复健康", summary);
                     }
+                    return true;
+                }
+            }
+            false
+        }
+
+        let mut changed = false;
+
+        if self.health_parallel.load(Ordering::Relaxed) {
+            let runtime = tokio::runtime::Handle::current();
+            let jobs = instances.iter().map(|inst| {
+                let inst_clone = inst.clone();
+                let state = health_map.get(&inst.instance_id).cloned();
+                let checker = checker.clone();
+                runtime.spawn(async move {
+                    check_one(&inst_clone, &*checker, state.as_ref()).await
+                })
+            });
+            let results = futures::future::join_all(jobs).await;
+            for res in results {
+                if let Ok(true) = res {
+                    changed = true;
+                }
+            }
+        } else {
+            for inst in instances.iter() {
+                let state = health_map.get(&inst.instance_id);
+                if check_one(inst, &*checker, state).await {
+                    changed = true;
                 }
             }
         }
 
-        if self.health_parallel.load(Ordering::Relaxed) {
-            let runtime = tokio::runtime::Handle::current();
-            let jobs = instances.into_iter().map(|inst| {
-                let state = health_map.get(&inst.instance_id).cloned();
-                let checker = checker.clone();
-                runtime.spawn(async move {
-                    check_one(&inst, &*checker, state.as_ref()).await;
+        if changed {
+            let health_guard = self.health_map.load();
+            let healthy: Vec<Arc<ServiceInstance>> = instances
+                .iter()
+                .filter(|inst| {
+                    health_guard
+                        .get(&inst.instance_id)
+                        .map(|h| h.ready())
+                        .unwrap_or(true)
                 })
-            });
-            futures::future::join_all(jobs).await;
-        } else {
-            for inst in &instances {
-                let state = health_map.get(&inst.instance_id);
-                check_one(inst, &*checker, state).await;
-            }
+                .cloned()
+                .collect();
+            self.healthy_instances.store(Arc::new(healthy));
         }
+
         // 检查完成后更新最后检查时间戳
         self.last_health_check.store(now_secs, Ordering::Relaxed);
     }

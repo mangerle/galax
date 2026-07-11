@@ -593,8 +593,8 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             .get(&svc_name)
             .map(|lb| {
                 lb.get_healthy_instances()
-                    .into_iter()
-                    .map(|i| i.instance_id)
+                    .iter()
+                    .map(|i| i.instance_id.clone())
                     .collect()
             })
             .unwrap_or_default();

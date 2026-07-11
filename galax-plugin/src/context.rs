@@ -1,3 +1,4 @@
+use crate::traits::GatewayPlugin;
 use galax_discovery::ServiceInstance;
 use galax_router::Route;
 use std::sync::Arc;
@@ -14,7 +15,9 @@ pub struct GatewayCtx {
     /// 匹配过程中解析出的路径参数（例如路径中的通配符）
     pub path_params: Vec<(String, String)>,
     /// 最终挑选出的物理服务后端实例
-    pub target_instance: Option<ServiceInstance>,
+    pub target_instance: Option<Arc<ServiceInstance>>,
+    /// 缓存的插件链，零堆分配传递
+    pub plugins: Option<Arc<[Arc<dyn GatewayPlugin>]>>,
     /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。
     /// 插件(如熔断器)亦可直接读取本字段计算代理耗时,无需再用请求头传递起始时刻。
     pub request_start: Option<std::time::Instant>,

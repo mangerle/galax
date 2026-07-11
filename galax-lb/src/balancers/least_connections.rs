@@ -1,12 +1,13 @@
 use crate::load_balancer::LoadBalancer;
 use galax_discovery::ServiceInstance;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// 5. 最少连接数负载均衡器 (Least Connections)
 pub struct LeastConnectionsBalancer;
 
 impl LoadBalancer for LeastConnectionsBalancer {
-    fn choose(&self, instances: &[ServiceInstance]) -> Option<ServiceInstance> {
+    fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
         if instances.is_empty() {
             return None;
         }

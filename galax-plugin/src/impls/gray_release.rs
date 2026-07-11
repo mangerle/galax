@@ -3,6 +3,7 @@ use crate::traits::GatewayPlugin;
 use async_trait::async_trait;
 use galax_discovery::ServiceInstance;
 use pingora::proxy::Session;
+use std::sync::Arc;
 
 /// 灰度流量分流与节点过滤插件。
 pub struct GrayReleasePlugin {
@@ -24,7 +25,7 @@ impl GatewayPlugin for GrayReleasePlugin {
     async fn upstream_peer_filter(
         &self,
         session: &mut Session,
-        instances: &mut Vec<ServiceInstance>,
+        instances: &mut Vec<Arc<ServiceInstance>>,
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
         let headers = &session.req_header().headers;

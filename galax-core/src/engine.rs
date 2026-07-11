@@ -14,7 +14,7 @@ use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry}
 /// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
 pub struct GatewayState {
     pub route_registry: Arc<RouteRegistry>,
-    pub plugin_cache: Arc<HashMap<String, Vec<Arc<dyn GatewayPlugin>>>>,
+    pub plugin_cache: Arc<HashMap<String, Arc<[Arc<dyn GatewayPlugin>]>>>,
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
 }
 
@@ -80,7 +80,7 @@ pub struct Gateway {
 pub fn build_plugin_cache(
     route_registry: &RouteRegistry,
     global_plugins: &[PluginDefinition],
-) -> HashMap<String, Vec<Arc<dyn GatewayPlugin>>> {
+) -> HashMap<String, Arc<[Arc<dyn GatewayPlugin>]>> {
     // 1. 预先解析全局插件及其优先级
     let mut global_list = Vec::new();
     for def in global_plugins {
@@ -110,8 +110,8 @@ pub fn build_plugin_cache(
         // 按照 order 优先级从小到大稳定排序,order 越小越先执行
         merged_list.sort_by_key(|item| item.1);
 
-        // 提取最终有序的插件特征对象列表
-        let route_chain: Vec<Arc<dyn GatewayPlugin>> =
+        // 提取最终有序的插件特征对象列表，并收集为只读 Arc Slice (零内存拷贝)
+        let route_chain: Arc<[Arc<dyn GatewayPlugin>]> =
             merged_list.into_iter().map(|item| item.0).collect();
         plugin_map.insert(route_id.clone(), route_chain);
     }

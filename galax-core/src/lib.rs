@@ -34,6 +34,7 @@ impl ProxyHttp for Gateway {
             matched_route: None,
             path_params: Vec::new(),
             target_instance: None,
+            plugins: None,
             request_start: None,
             upstream_status: None,
             short_circuited: false,
@@ -48,7 +49,6 @@ impl ProxyHttp for Gateway {
         session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<Box<HttpPeer>> {
-        let state = self.state.load();
         // 克隆 Arc 引用(仅原子计数自增,不深拷贝 Route),避免 `route` 不可变借用 ctx 贯穿整个函数,
         // 阻塞下方传 `&mut ctx` 给 upstream_peer_filter 插件回调。
         let route = ctx
@@ -74,14 +74,14 @@ impl ProxyHttp for Gateway {
                     .await
                     .map_err(|_| pingora::Error::new_str("LoadBalancerError"))?;
 
-                // 1. 获取当前所有可用的物理服务实例
-                let mut instances = lb.get_healthy_instances();
+                // 1. 获取当前所有可用的物理服务实例 (Arc 指针，零拷贝)
+                let healthy_instances = lb.get_healthy_instances();
 
                 // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
-                //    先提取 route_id: ctx.route_id() 借用 ctx,而插件回调需 &mut ctx,二者不可并存
-                let route_id = ctx.route_id().to_string();
-                if let Some(plugins) = state.plugin_cache.get(&route_id) {
-                    for plugin in plugins {
+                let plugins = ctx.plugins.clone();
+                let chosen_instance = if let Some(ref plugins) = plugins {
+                    let mut instances = (*healthy_instances).clone();
+                    for plugin in plugins.iter() {
                         if let Err(e) = plugin
                             .upstream_peer_filter(session, &mut instances, ctx)
                             .await
@@ -89,14 +89,19 @@ impl ProxyHttp for Gateway {
                             error!("负载均衡插件 [{}] 执行失败: {:?}", plugin.name(), e);
                         }
                     }
-                }
-
-                if instances.is_empty() {
-                    return Err(pingora::Error::new_str("NoAvailableInstance"));
-                }
+                    if instances.is_empty() {
+                        return Err(pingora::Error::new_str("NoAvailableInstance"));
+                    }
+                    lb.choose(&instances)
+                } else {
+                    if healthy_instances.is_empty() {
+                        return Err(pingora::Error::new_str("NoAvailableInstance"));
+                    }
+                    lb.choose(&healthy_instances)
+                };
 
                 // 3. 调用无状态/纯策略算法进行决策
-                let instance = lb.choose(&instances).ok_or_else(|| {
+                let instance = chosen_instance.ok_or_else(|| {
                     error!("负载均衡决策器未能为服务 [{}] 挑选出可用实例", service_name);
                     pingora::Error::new_str("NoAvailableInstance")
                 })?;
@@ -115,9 +120,9 @@ impl ProxyHttp for Gateway {
                 instance
                     .active_conns
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                ctx.target_instance = Some(instance.clone());
+                ctx.target_instance = Some(instance.clone()); // 仅克隆 Arc 指针
 
-                (instance.ip, instance.port, sni)
+                (instance.ip.clone(), instance.port, sni)
             }
             UpstreamTarget::Direct { host, is_tls } | UpstreamTarget::DirectWs { host, is_tls } => {
                 // 静态直连模式:支持 host:port、[IPv6]:port、纯 host(默认端口)。
@@ -256,10 +261,10 @@ impl ProxyHttp for Gateway {
             );
         }
 
-        // 串联执行前置插件(直接从原子快照按 route_id 查询,不再暂存进 ctx,
-        // 避免 ctx 持有 trait 对象引入 galax-core → galax-plugin 的依赖)
+        // 串联执行前置插件(将查到的插件链缓存入 ctx.plugins 中以供后续阶段复用，避免重复 load)
         if let Some(plugins) = state.plugin_cache.get(&route.id) {
-            for plugin in plugins {
+            ctx.plugins = Some(plugins.clone());
+            for plugin in plugins.iter() {
                 match plugin.request_filter(session, ctx).await {
                     Ok(galax_plugin::PluginAction::Continue) => {
                         // 插件允许继续
@@ -336,11 +341,9 @@ impl ProxyHttp for Gateway {
             metrics::WS_ACTIVE_CONNECTIONS.inc();
             ctx.ws_active_counted = true;
         }
-        let state = self.state.load();
-        // 先提取 route_id: ctx.route_id() 借用 ctx,而插件回调需 &mut ctx,二者不可并存
-        let route_id = ctx.route_id().to_string();
-        if let Some(plugins) = state.plugin_cache.get(&route_id) {
-            for plugin in plugins {
+        let plugins = ctx.plugins.clone();
+        if let Some(ref plugins) = plugins {
+            for plugin in plugins.iter() {
                 if let Err(e) = plugin
                     .response_filter(session, upstream_response, ctx)
                     .await
@@ -402,11 +405,9 @@ impl ProxyHttp for Gateway {
         }
 
         let _ = e;
-        let state = self.state.load();
-        // 先提取 route_id: ctx.route_id() 借用 ctx,而插件回调需 &mut ctx,二者不可并存
-        let route_id = ctx.route_id().to_string();
-        if let Some(plugins) = state.plugin_cache.get(&route_id) {
-            for plugin in plugins {
+        let plugins = ctx.plugins.clone();
+        if let Some(ref plugins) = plugins {
+            for plugin in plugins.iter() {
                 plugin.logging(session, ctx).await;
             }
         }

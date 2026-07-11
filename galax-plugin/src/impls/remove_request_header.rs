@@ -6,12 +6,18 @@ use std::str::FromStr;
 
 /// 删除请求头的前置插件。
 pub struct RemoveRequestHeaderPlugin {
-    pub keys: Vec<String>,
+    pub keys: Vec<http::header::HeaderName>,
 }
 
 impl RemoveRequestHeaderPlugin {
-    pub fn new(keys: Vec<String>) -> Self {
-        Self { keys }
+    pub fn new(keys_str: Vec<String>) -> anyhow::Result<Self> {
+        let mut keys = Vec::with_capacity(keys_str.len());
+        for key in keys_str {
+            let header_name = http::header::HeaderName::from_str(&key)
+                .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", key, e))?;
+            keys.push(header_name);
+        }
+        Ok(Self { keys })
     }
 }
 
@@ -26,12 +32,10 @@ impl GatewayPlugin for RemoveRequestHeaderPlugin {
         session: &mut Session,
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        for key in &self.keys {
-            if let Ok(header_name) = http::header::HeaderName::from_str(key) {
-                // 必须用 remove_header 同步更新 header_name_map 与 HeaderMap,
-                // 直接操作 headers 会绕过 CaseMap 维护,导致序列化时断言 panic
-                session.req_header_mut().remove_header(&header_name);
-            }
+        for header_name in &self.keys {
+            // 必须用 remove_header 同步更新 header_name_map 与 HeaderMap,
+            // 直接操作 headers 会绕过 CaseMap 维护,导致序列化时断言 panic
+            session.req_header_mut().remove_header(header_name);
         }
         Ok(PluginAction::Continue)
     }
@@ -51,9 +55,8 @@ impl GatewayPluginWithConfig for RemoveRequestHeaderPlugin {
     fn create_with_config(
         config: Self::Config,
     ) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
-        Ok(std::sync::Arc::new(RemoveRequestHeaderPlugin::new(
-            config.keys,
-        )))
+        let plugin = RemoveRequestHeaderPlugin::new(config.keys)?;
+        Ok(std::sync::Arc::new(plugin))
     }
 }
 

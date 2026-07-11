@@ -1,5 +1,6 @@
 use crate::load_balancer::LoadBalancer;
 use galax_discovery::ServiceInstance;
+use std::sync::Arc;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -23,7 +24,7 @@ impl Default for WeightedRoundRobinBalancer {
 }
 
 impl LoadBalancer for WeightedRoundRobinBalancer {
-    fn choose(&self, instances: &[ServiceInstance]) -> Option<ServiceInstance> {
+    fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
         if instances.is_empty() {
             return None;
         }
