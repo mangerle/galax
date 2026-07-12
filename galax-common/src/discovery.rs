@@ -2,14 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-fn default_weight() -> u32 {
-    100
-}
-
-fn default_active_conns() -> Arc<AtomicUsize> {
-    Arc::new(AtomicUsize::new(0))
-}
-
 /// 服务实例信息定义。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceInstance {
@@ -25,11 +17,16 @@ pub struct ServiceInstance {
     #[serde(default)]
     pub tags: Vec<String>,
     /// 权重，默认值为 100
-    #[serde(default = "default_weight")]
+    #[serde(default = "ServiceInstance::default_weight")]
     pub weight: u32,
     /// 实例当前的活跃连接数
-    #[serde(skip, default = "default_active_conns")]
+    #[serde(skip, default = "ServiceInstance::default_active_conns")]
     pub active_conns: Arc<AtomicUsize>,
+}
+
+impl ServiceInstance {
+    fn default_weight() -> u32 { 100 }
+    fn default_active_conns() -> Arc<AtomicUsize> { Arc::new(AtomicUsize::new(0)) }
 }
 
 impl PartialEq for ServiceInstance {
