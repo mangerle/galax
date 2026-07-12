@@ -68,3 +68,63 @@ impl SlidingWindow {
         self.records.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thresholds() -> BreakerThresholds {
+        BreakerThresholds {
+            failure_rate_threshold: 0.5,
+            slow_call_rate_threshold: 0.5,
+            sliding_window_size: 4,
+            minimum_number_of_calls: 4,
+        }
+    }
+
+    #[test]
+    fn test_record_call_and_eviction() {
+        let mut window = SlidingWindow::new(BreakerThresholds {
+            sliding_window_size: 2,
+            minimum_number_of_calls: 2,
+            failure_rate_threshold: 0.5,
+            slow_call_rate_threshold: 0.5,
+        });
+        window.record_call(true, false);
+        window.record_call(false, false);
+        window.record_call(true, false); // 应该淘汰第 1 个
+        assert_eq!(window.records.len(), 2);
+        assert!(!window.records.front().unwrap().is_failure);
+        assert!(window.records.back().unwrap().is_failure);
+    }
+
+    #[test]
+    fn test_should_open_thresholds() {
+        let mut window = SlidingWindow::new(thresholds());
+        // 未达到最小调用数
+        window.record_call(true, false);
+        assert!(!window.should_open());
+
+        window.record_call(true, false);
+        window.record_call(false, false);
+        window.record_call(false, false);
+        // 达到最小调用数 (4)，失败率 50%
+        assert!(window.should_open());
+    }
+
+    #[test]
+    fn test_double_marked_counts() {
+        let mut window = SlidingWindow::new(BreakerThresholds {
+            failure_rate_threshold: 0.5,
+            slow_call_rate_threshold: 0.9,
+            sliding_window_size: 4,
+            minimum_number_of_calls: 4,
+        });
+        window.record_call(true, true);
+        window.record_call(true, true);
+        window.record_call(false, false);
+        window.record_call(false, false);
+        // 既失败又慢，应该计入 failure_rate (50% >= 50%)
+        assert!(window.should_open());
+    }
+}

@@ -72,3 +72,39 @@ impl RecoveryManager {
         self.reset_probe();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cooldown_expired() {
+        let mut manager = RecoveryManager::new(Duration::from_secs(15), Duration::from_secs(5));
+        let now = Instant::now();
+        assert!(!manager.check_cooldown(now));
+
+        manager.enter_open(now);
+        assert!(!manager.check_cooldown(now + Duration::from_secs(14)));
+        assert!(manager.check_cooldown(now + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn test_probe_timeout() {
+        let mut manager = RecoveryManager::new(Duration::from_secs(15), Duration::from_millis(1000));
+        let now = Instant::now();
+        manager.enter_half_open(now);
+        assert!(!manager.check_probe_timeout(now + Duration::from_millis(500)));
+        assert!(manager.check_probe_timeout(now + Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn test_record_success_flow() {
+        let mut manager = RecoveryManager::new(Duration::from_secs(15), Duration::from_secs(5));
+        let now = Instant::now();
+        manager.enter_half_open(now);
+        assert_eq!(manager.record_success(), 1);
+        assert_eq!(manager.record_success(), 2);
+        manager.clear();
+        assert_eq!(manager.half_open_success_count, 0);
+    }
+}
