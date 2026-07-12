@@ -65,30 +65,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
         let res = instances
             .into_iter()
             .filter(|inst| inst.enabled)
-            .map(|inst| {
-                let mut tags = Vec::new();
-                if let Some(version) = inst.metadata.get("version") {
-                    tags.push(version.clone());
-                }
-                if let Some(tag) = inst.metadata.get("tag") {
-                    tags.push(tag.clone());
-                }
-                let port = inst.port as u16;
-                let instance_id = inst
-                    .instance_id
-                    .clone()
-                    .unwrap_or_else(|| format!("{}#{:?}#{}", inst.ip, port, service_name));
-
-                ServiceInstance {
-                    instance_id,
-                    service_name: service_name.to_string(),
-                    ip: inst.ip.clone(),
-                    port,
-                    tags,
-                    weight: (inst.weight * 100.0) as u32,
-                    active_conns: Default::default(),
-                }
-            })
+            .map(|inst| map_nacos_instance(inst, service_name))
             .collect();
 
         Ok(res)
@@ -145,32 +122,38 @@ impl NamingEventListener for NacosListener {
         let instances: Vec<ServiceInstance> = nacos_insts
             .into_iter()
             .filter(|inst| inst.enabled && inst.healthy)
-            .map(|inst| {
-                let mut tags = Vec::new();
-                if let Some(version) = inst.metadata.get("version") {
-                    tags.push(version.clone());
-                }
-                if let Some(tag) = inst.metadata.get("tag") {
-                    tags.push(tag.clone());
-                }
-                let port = inst.port as u16;
-                let instance_id = inst
-                    .instance_id
-                    .clone()
-                    .unwrap_or_else(|| format!("{}#{:?}#{}", inst.ip, port, self.service_name));
-
-                ServiceInstance {
-                    instance_id,
-                    service_name: self.service_name.clone(),
-                    ip: inst.ip.clone(),
-                    port,
-                    tags,
-                    weight: (inst.weight * 100.0) as u32,
-                    active_conns: Default::default(),
-                }
-            })
+            .map(|inst| map_nacos_instance(inst, &self.service_name))
             .collect();
 
         (self.callback)(instances);
+    }
+}
+
+// 辅助函数：将 Nacos SDK 的 ServiceInstance 结构体映射为网关定义的 ServiceInstance，规避代码重复
+fn map_nacos_instance(
+    inst: nacos_sdk::api::naming::ServiceInstance,
+    service_name: &str,
+) -> ServiceInstance {
+    let mut tags = Vec::new();
+    if let Some(version) = inst.metadata.get("version") {
+        tags.push(version.clone());
+    }
+    if let Some(tag) = inst.metadata.get("tag") {
+        tags.push(tag.clone());
+    }
+    let port = inst.port as u16;
+    let instance_id = inst
+        .instance_id
+        .clone()
+        .unwrap_or_else(|| format!("{}#{:?}#{}", inst.ip, port, service_name));
+
+    ServiceInstance {
+        instance_id,
+        service_name: service_name.to_string(),
+        ip: inst.ip,
+        port,
+        tags,
+        weight: (inst.weight * 100.0) as u32,
+        active_conns: Default::default(),
     }
 }
