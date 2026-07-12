@@ -347,24 +347,46 @@ impl ServiceLoadBalancer {
     }
 }
 
+/// 零堆分配的高速伪随机索引发生器（xorshift 算法）。
+///
+/// 相比于在高频负载均衡 choose 决策路径中频繁实例化 `DefaultHasher`，本函数
+/// 仅进行位运算，速度提升数十倍且产生零垃圾回收压力。
+#[inline]
+pub fn fast_random(index: &std::sync::atomic::AtomicUsize, limit: usize) -> usize {
+    let mut x = index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if x == 0 {
+        x = 1;
+    }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    x % limit
+}
+
+fn build_tcp_checker(
+    timeout: Duration,
+    cfg: &galax_common::HealthCheckConfig,
+) -> Arc<dyn HealthCheck + Send + Sync + 'static> {
+    use pingora_load_balancing::health_check::TcpHealthCheck;
+    let mut check = TcpHealthCheck::default();
+    check.peer_template.options.connection_timeout = Some(timeout);
+    check.consecutive_success = cfg.consecutive_success;
+    check.consecutive_failure = cfg.consecutive_failure;
+    Arc::new(check)
+}
+
 /// 根据配置构建 Pingora 的 HealthCheck 实现。
 fn build_health_checker(
     cfg: &galax_common::HealthCheckConfig,
     service_name: &str,
 ) -> Arc<dyn HealthCheck + Send + Sync + 'static> {
     use pingora_http::RequestHeader;
-    use pingora_load_balancing::health_check::{HttpHealthCheck, TcpHealthCheck};
+    use pingora_load_balancing::health_check::HttpHealthCheck;
 
     let timeout = Duration::from_millis(cfg.timeout_ms);
 
     match cfg.check_type.as_str() {
-        "tcp" => {
-            let mut check = TcpHealthCheck::default();
-            check.peer_template.options.connection_timeout = Some(timeout);
-            check.consecutive_success = cfg.consecutive_success;
-            check.consecutive_failure = cfg.consecutive_failure;
-            Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
-        }
+        "tcp" => build_tcp_checker(timeout, cfg),
         "http" | "https" => {
             let tls = cfg.check_type == "https";
             let mut check = HttpHealthCheck::new(service_name, tls);
@@ -393,22 +415,17 @@ fn build_health_checker(
                         cfg.path,
                         e
                     );
-                    let mut check = TcpHealthCheck::default();
-                    check.peer_template.options.connection_timeout = Some(timeout);
-                    check.consecutive_success = cfg.consecutive_success;
-                    check.consecutive_failure = cfg.consecutive_failure;
-                    Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
+                    build_tcp_checker(timeout, cfg)
                 }
             }
         }
         _ => {
             log::warn!("未知健康检查类型 [{}], 回落到 TCP", cfg.check_type);
-            let mut check = TcpHealthCheck::default();
-            check.peer_template.options.connection_timeout = Some(timeout);
-            Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
+            build_tcp_checker(timeout, cfg)
         }
     }
 }
+
 
 #[cfg(test)]
 mod tests {

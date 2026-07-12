@@ -1,6 +1,5 @@
-use crate::load_balancer::LoadBalancer;
+use crate::load_balancer::{LoadBalancer, fast_random};
 use galax_discovery::ServiceInstance;
-use std::hash::Hasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,12 +27,10 @@ impl Default for PowerOfTwoChoicesBalancer {
 impl PowerOfTwoChoicesBalancer {
     /// 零依赖的伪随机数生成器，在 [0, limit) 之间生成索引
     fn get_random(&self, limit: usize) -> usize {
-        let idx = self.index.fetch_add(1, Ordering::Relaxed);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&idx, &mut hasher);
-        (hasher.finish() as usize) % limit
+        fast_random(&self.index, limit)
     }
 }
+
 
 impl LoadBalancer for PowerOfTwoChoicesBalancer {
     fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {

@@ -1,8 +1,8 @@
-use crate::load_balancer::LoadBalancer;
+use crate::load_balancer::{LoadBalancer, fast_random};
 use galax_discovery::ServiceInstance;
-use std::hash::Hasher;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+
 
 /// 4. 加权随机负载均衡器 (Weighted Random)
 pub struct WeightedRandomBalancer {
@@ -17,18 +17,12 @@ impl LoadBalancer for WeightedRandomBalancer {
 
         let total_weight: u32 = instances.iter().map(|inst| inst.weight).sum();
         if total_weight == 0 {
-            let idx = self.index.fetch_add(1, Ordering::Relaxed);
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hash::hash(&idx, &mut hasher);
-            let rand_idx = (hasher.finish() as usize) % instances.len();
+            let rand_idx = fast_random(&self.index, instances.len());
             return Some(instances[rand_idx].clone());
         }
 
-        let idx = self.index.fetch_add(1, Ordering::Relaxed);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&idx, &mut hasher);
-        let hash_val = hasher.finish();
-        let normalized = (hash_val as f64) / (u64::MAX as f64);
+        let rand_val = fast_random(&self.index, usize::MAX);
+        let normalized = (rand_val as f64) / (usize::MAX as f64);
         let target = normalized * (total_weight as f64);
 
         let mut current_sum = 0.0;
@@ -42,3 +36,4 @@ impl LoadBalancer for WeightedRandomBalancer {
         instances.last().cloned()
     }
 }
+

@@ -1,8 +1,8 @@
-use crate::load_balancer::LoadBalancer;
+use crate::load_balancer::{LoadBalancer, fast_random};
 use galax_discovery::ServiceInstance;
-use std::hash::Hasher;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+
 
 /// 2. 随机负载均衡器 (Random)
 pub struct RandomBalancer {
@@ -14,10 +14,8 @@ impl LoadBalancer for RandomBalancer {
         if instances.is_empty() {
             return None;
         }
-        let idx = self.index.fetch_add(1, Ordering::Relaxed);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&idx, &mut hasher);
-        let rand_idx = (hasher.finish() as usize) % instances.len();
+        let rand_idx = fast_random(&self.index, instances.len());
         Some(instances[rand_idx].clone())
     }
 }
+
