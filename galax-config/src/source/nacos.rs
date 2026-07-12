@@ -6,35 +6,13 @@ use nacos_sdk::api::config::{
     ConfigChangeListener, ConfigResponse, ConfigService, ConfigServiceBuilder,
 };
 use nacos_sdk::api::error::Error as NacosError;
-use nacos_sdk::api::props::ClientProps;
 use tokio::sync::watch;
+
 
 use super::ConfigSource;
 use crate::dynamic::DynamicConfig;
 use crate::dynamic::DynamicConfigExt;
-
-/// 构建 Nacos 客户端属性的辅助函数
-pub fn build_nacos_client_props(
-    server_addr: String,
-    namespace: Option<String>,
-    username: Option<String>,
-    password: Option<String>,
-) -> (ClientProps, bool) {
-    let clean_addr = server_addr.trim_end_matches('/').to_string();
-    let mut props = ClientProps::new().server_addr(clean_addr);
-    if let Some(ns) = namespace {
-        // Nacos 命名空间,"" 代表 public,SDK 底层已自动兼容
-        props = props.namespace(ns);
-    }
-    let has_auth = username.is_some() || password.is_some();
-    if let Some(user) = username {
-        props = props.auth_username(user);
-    }
-    if let Some(pass) = password {
-        props = props.auth_password(pass);
-    }
-    (props, has_auth)
-}
+use galax_common::nacos::build_nacos_client_props;
 
 /// 基于 Nacos 配置中心的动态配置源。
 ///

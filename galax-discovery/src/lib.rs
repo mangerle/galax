@@ -9,5 +9,6 @@ pub use client::DiscoveryClient;
 pub use composite_impl::CompositeDiscoveryClient;
 pub use galax_common::ServiceInstance;
 pub use nacos_impl::NacosDiscoveryClient;
-pub use nacos_impl::build_nacos_client_props;
+pub use galax_common::nacos::build_nacos_client_props;
 pub use static_impl::StaticDiscoveryClient;
+

@@ -7,6 +7,8 @@ pub mod service;
 pub mod source;
 pub mod timeout;
 pub mod upstream;
+pub mod nacos;
+
 
 pub use config::{CertificateConfig, DomainConfig, DynamicConfig};
 pub use discovery::ServiceInstance;
