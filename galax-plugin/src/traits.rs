@@ -20,6 +20,21 @@ pub enum PluginAction {
     },
 }
 
+impl PluginAction {
+    /// 统一生成标准格式的短路 JSON 响应体。
+    pub fn reject(status: u16, error: &str, message: &str) -> Self {
+        Self::ShortCircuit {
+            status,
+            body: serde_json::json!({
+                "error": error,
+                "message": message
+            })
+            .to_string(),
+            headers: None,
+        }
+    }
+}
+
 /// 统一的网关插件特征，提供和 Pingora 的代理执行阶段（Phases）相匹配的回调接口，共 7 个切面。
 ///
 /// 所有回调均接收 [`GatewayCtx`] 的可变引用,使插件能在阶段间共享请求级状态

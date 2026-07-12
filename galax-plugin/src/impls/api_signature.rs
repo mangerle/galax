@@ -11,6 +11,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
+fn require_header<'a>(
+    headers: &'a http::HeaderMap,
+    name: &str,
+    missing_msg: &str,
+) -> Result<&'a str, PluginAction> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            log::warn!("ApiSignature 插件拦截: 缺少 {} 头", name);
+            PluginAction::reject(401, "Unauthorized", missing_msg)
+        })
+}
+
 pub struct ApiSignaturePlugin {
     // 允许的时间偏差窗口（秒），例如 300 秒（5分钟）
     clock_skew_seconds: u64,
@@ -41,43 +55,19 @@ impl GatewayPlugin for ApiSignaturePlugin {
         let headers = &session.req_header().headers;
 
         // 1. 提取必填头
-        let app_key = match headers.get("X-App-Key").and_then(|v| v.to_str().ok()) {
-            Some(k) => k,
-            None => {
-                log::warn!("ApiSignature 插件拦截: 缺少 X-App-Key 头");
-                return Ok(PluginAction::ShortCircuit {
-                    status: 401,
-                    body: "{\"error\": \"Unauthorized\", \"message\": \"缺少 X-App-Key 标识\"}"
-                        .to_string(),
-                    headers: None,
-                });
-            }
+        let app_key = match require_header(headers, "X-App-Key", "缺少 X-App-Key 标识") {
+            Ok(v) => v,
+            Err(action) => return Ok(action),
         };
 
-        let signature = match headers.get("X-Signature").and_then(|v| v.to_str().ok()) {
-            Some(s) => s,
-            None => {
-                log::warn!("ApiSignature 插件拦截: 缺少 X-Signature 头");
-                return Ok(PluginAction::ShortCircuit {
-                    status: 401,
-                    body: "{\"error\": \"Unauthorized\", \"message\": \"缺少 X-Signature 签名\"}"
-                        .to_string(),
-                    headers: None,
-                });
-            }
+        let signature = match require_header(headers, "X-Signature", "缺少 X-Signature 签名") {
+            Ok(v) => v,
+            Err(action) => return Ok(action),
         };
 
-        let timestamp_str = match headers.get("X-Timestamp").and_then(|v| v.to_str().ok()) {
-            Some(t) => t,
-            None => {
-                log::warn!("ApiSignature 插件拦截: 缺少 X-Timestamp 头");
-                return Ok(PluginAction::ShortCircuit {
-                    status: 401,
-                    body: "{\"error\": \"Unauthorized\", \"message\": \"缺少 X-Timestamp 时间戳\"}"
-                        .to_string(),
-                    headers: None,
-                });
-            }
+        let timestamp_str = match require_header(headers, "X-Timestamp", "缺少 X-Timestamp 时间戳") {
+            Ok(v) => v,
+            Err(action) => return Ok(action),
         };
 
         // 2. 校验时间戳防重放
@@ -88,12 +78,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
                     "ApiSignature 插件拦截: X-Timestamp 格式无效 [{}]",
                     timestamp_str
                 );
-                return Ok(PluginAction::ShortCircuit {
-                    status: 400,
-                    body: "{\"error\": \"Bad Request\", \"message\": \"X-Timestamp 格式无效\"}"
-                        .to_string(),
-                    headers: None,
-                });
+                return Ok(PluginAction::reject(400, "Bad Request", "X-Timestamp 格式无效"));
             }
         };
 
@@ -111,11 +96,11 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 req_timestamp,
                 diff
             );
-            return Ok(PluginAction::ShortCircuit {
-                status: 401,
-                body: "{\"error\": \"Unauthorized\", \"message\": \"请求时间戳超出时钟偏差窗口，已被视为重放攻击\"}".to_string(),
-                headers: None,
-            });
+            return Ok(PluginAction::reject(
+                401,
+                "Unauthorized",
+                "请求时间戳超出时钟偏差窗口，已被视为重放攻击",
+            ));
         }
 
         // 3. 获取对应的 AppSecret
@@ -123,12 +108,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
             Some(s) => s,
             None => {
                 log::warn!("ApiSignature 插件拦截: 未识别的 AppKey [{}]", app_key);
-                return Ok(PluginAction::ShortCircuit {
-                    status: 401,
-                    body: "{\"error\": \"Unauthorized\", \"message\": \"未识别的 AppKey\"}"
-                        .to_string(),
-                    headers: None,
-                });
+                return Ok(PluginAction::reject(401, "Unauthorized", "未识别的 AppKey"));
             }
         };
 
@@ -144,11 +124,11 @@ impl GatewayPlugin for ApiSignaturePlugin {
             Ok(m) => m,
             Err(e) => {
                 log::error!("ApiSignature 插件内部错误: 构造 HMAC 失败 {:?}", e);
-                return Ok(PluginAction::ShortCircuit {
-                    status: 500,
-                    body: "{\"error\": \"Internal Server Error\", \"message\": \"网关签名校验初始化失败\"}".to_string(),
-                    headers: None,
-                });
+                return Ok(PluginAction::reject(
+                    500,
+                    "Internal Server Error",
+                    "网关签名校验初始化失败",
+                ));
             }
         };
         mac.update(sign_material.as_bytes());
@@ -167,12 +147,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 expected_signature,
                 signature
             );
-            return Ok(PluginAction::ShortCircuit {
-                status: 401,
-                body: "{\"error\": \"Unauthorized\", \"message\": \"API 签名验证不通过\"}"
-                    .to_string(),
-                headers: None,
-            });
+            return Ok(PluginAction::reject(401, "Unauthorized", "API 签名验证不通过"));
         }
 
         Ok(PluginAction::Continue)

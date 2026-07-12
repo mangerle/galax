@@ -65,12 +65,7 @@ impl GatewayPlugin for IPRestrictionPlugin {
             Some(ip) => ip,
             None => {
                 log::warn!("IPRestriction 插件拦截: 无法获取客户端 IP");
-                return Ok(PluginAction::ShortCircuit {
-                    status: 403,
-                    body: "{\"error\": \"Forbidden\", \"message\": \"无法验证客户端 IP\"}"
-                        .to_string(),
-                    headers: None,
-                });
+                return Ok(PluginAction::reject(403, "Forbidden", "无法验证客户端 IP"));
             }
         };
 
@@ -83,14 +78,11 @@ impl GatewayPlugin for IPRestrictionPlugin {
                         client_ip,
                         pattern
                     );
-                    return Ok(PluginAction::ShortCircuit {
-                        status: 403,
-                        body: format!(
-                            "{{\"error\": \"Forbidden\", \"message\": \"您的 IP {} 已被限制访问\"}}",
-                            client_ip
-                        ),
-                        headers: None,
-                    });
+                    return Ok(PluginAction::reject(
+                        403,
+                        "Forbidden",
+                        &format!("您的 IP {} 已被限制访问", client_ip),
+                    ));
                 }
             }
         }
@@ -109,14 +101,11 @@ impl GatewayPlugin for IPRestrictionPlugin {
                     "IPRestriction 插件拦截: 客户端 IP [{}] 未在白名单中",
                     client_ip
                 );
-                return Ok(PluginAction::ShortCircuit {
-                    status: 403,
-                    body: format!(
-                        "{{\"error\": \"Forbidden\", \"message\": \"您的 IP {} 不在允许的访问列表中\"}}",
-                        client_ip
-                    ),
-                    headers: None,
-                });
+                return Ok(PluginAction::reject(
+                    403,
+                    "Forbidden",
+                    &format!("您的 IP {} 不在允许的访问列表中", client_ip),
+                ));
             }
         }
 
