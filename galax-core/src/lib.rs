@@ -551,6 +551,19 @@ pub fn rewrite_path(
     }
 }
 
+fn resolve_timeout_base(
+    route_timeout: Option<&TimeoutConfig>,
+    service_timeout: Option<&TimeoutConfig>,
+    global: Option<Duration>,
+    pick: fn(&TimeoutConfig) -> Option<u64>,
+) -> Option<Duration> {
+    route_timeout
+        .and_then(pick)
+        .or_else(|| service_timeout.and_then(pick))
+        .map(Duration::from_secs)
+        .or(global)
+}
+
 /// 按四级优先级解析 TCP 建连超时: 路由级 > 服务级 > 全局静态配置 > 内置默认 5s。
 fn resolve_connect_timeout(
     route_timeout: Option<&TimeoutConfig>,
@@ -558,11 +571,7 @@ fn resolve_connect_timeout(
     global: Option<Duration>,
 ) -> Duration {
     const CONNECT_DEFAULT: Duration = Duration::from_secs(5);
-    route_timeout
-        .and_then(|t| t.connect)
-        .or_else(|| service_timeout.and_then(|t| t.connect))
-        .map(Duration::from_secs)
-        .or(global)
+    resolve_timeout_base(route_timeout, service_timeout, global, |t| t.connect)
         .unwrap_or(CONNECT_DEFAULT)
 }
 
@@ -575,12 +584,11 @@ fn resolve_read_timeout(
 ) -> Duration {
     const HTTP_DEFAULT: Duration = Duration::from_secs(30);
     const WS_DEFAULT: Duration = Duration::from_secs(300);
-    route_timeout
-        .and_then(|t| t.read)
-        .or_else(|| service_timeout.and_then(|t| t.read))
-        .map(Duration::from_secs)
-        .or(global)
-        .unwrap_or(if is_ws { WS_DEFAULT } else { HTTP_DEFAULT })
+    resolve_timeout_base(route_timeout, service_timeout, global, |t| t.read).unwrap_or(if is_ws {
+        WS_DEFAULT
+    } else {
+        HTTP_DEFAULT
+    })
 }
 
 /// 按四级优先级解析写上游超时: 路由级 > 服务级 > 全局静态配置 > 内置默认(HTTP 30s, WS 300s)。
@@ -592,12 +600,11 @@ fn resolve_write_timeout(
 ) -> Duration {
     const HTTP_DEFAULT: Duration = Duration::from_secs(30);
     const WS_DEFAULT: Duration = Duration::from_secs(300);
-    route_timeout
-        .and_then(|t| t.write)
-        .or_else(|| service_timeout.and_then(|t| t.write))
-        .map(Duration::from_secs)
-        .or(global)
-        .unwrap_or(if is_ws { WS_DEFAULT } else { HTTP_DEFAULT })
+    resolve_timeout_base(route_timeout, service_timeout, global, |t| t.write).unwrap_or(if is_ws {
+        WS_DEFAULT
+    } else {
+        HTTP_DEFAULT
+    })
 }
 
 /// 按四级优先级解析连接池空闲超时: 路由级 > 服务级 > 全局静态配置 > 内置默认(HTTP 30s, WS None)。
@@ -611,11 +618,7 @@ fn resolve_idle_timeout(
     if is_ws {
         return None;
     }
-    let timeout = route_timeout
-        .and_then(|t| t.idle)
-        .or_else(|| service_timeout.and_then(|t| t.idle))
-        .map(Duration::from_secs)
-        .or(global)
+    let timeout = resolve_timeout_base(route_timeout, service_timeout, global, |t| t.idle)
         .unwrap_or(HTTP_DEFAULT);
     Some(timeout)
 }
