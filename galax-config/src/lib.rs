@@ -15,7 +15,7 @@ pub mod source;
 pub mod startup;
 
 pub use dynamic::{
-    CertificateConfig, DomainConfig, DynamicConfig, DynamicConfigExt, ServiceConfig,
+    CertificateConfig, DomainConfig, DynamicConfig, DynamicConfigExt, HttpsMode, ServiceConfig,
     UpstreamProtocol,
 };
 pub use source::{ConfigSource, FileConfigSource, NacosConfigSource};

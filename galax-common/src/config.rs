@@ -4,6 +4,19 @@ use crate::service::ServiceConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// HTTPS 模式枚举，控制域名的 HTTP/HTTPS 策略。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HttpsMode {
+    /// 仅 HTTP，不启用 HTTPS（默认）
+    #[default]
+    Off,
+    /// 同时支持 HTTP 和 HTTPS
+    On,
+    /// 强制将 HTTP 请求重定向至 HTTPS
+    Force,
+}
+
 /// 动态证书配置模型。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CertificateConfig {
@@ -15,10 +28,6 @@ pub struct CertificateConfig {
     pub key: String,
 }
 
-fn default_enable_https() -> String {
-    "off".to_string()
-}
-
 /// 动态域名配置模型。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DomainConfig {
@@ -27,9 +36,9 @@ pub struct DomainConfig {
     /// 绑定的证书唯一标识，为空表示不绑定证书（仅明文 HTTP）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate_id: Option<String>,
-    /// 是否启用 HTTPS 及其重定向策略 (off / on / force)
-    #[serde(default = "default_enable_https")]
-    pub enable_https: String,
+    /// 是否启用 HTTPS 及其重定向策略
+    #[serde(default)]
+    pub enable_https: HttpsMode,
 }
 
 /// 动态配置内容视图。

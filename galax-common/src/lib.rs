@@ -9,7 +9,7 @@ pub mod source;
 pub mod timeout;
 pub mod upstream;
 
-pub use config::{CertificateConfig, DomainConfig, DynamicConfig};
+pub use config::{CertificateConfig, DomainConfig, DynamicConfig, HttpsMode};
 pub use discovery::ServiceInstance;
 pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec};

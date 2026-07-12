@@ -761,12 +761,12 @@ pub async fn create_domain(
 
     let enable_https = if payload.protocol == "https" {
         if payload.mustHttps {
-            "force".to_string()
+            galax_config::HttpsMode::Force
         } else {
-            "on".to_string()
+            galax_config::HttpsMode::On
         }
     } else {
-        "off".to_string()
+        galax_config::HttpsMode::Off
     };
 
     // 检查绑定的证书是否存在
