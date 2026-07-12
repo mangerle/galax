@@ -31,7 +31,6 @@ impl PowerOfTwoChoicesBalancer {
     }
 }
 
-
 impl LoadBalancer for PowerOfTwoChoicesBalancer {
     fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
         if instances.is_empty() {

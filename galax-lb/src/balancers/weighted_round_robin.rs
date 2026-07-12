@@ -57,5 +57,4 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
 
         Some(instances[0].clone())
     }
-
 }

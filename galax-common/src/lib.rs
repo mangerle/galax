@@ -1,5 +1,6 @@
 pub mod config;
 pub mod discovery;
+pub mod nacos;
 pub mod plugin;
 pub mod predicates;
 pub mod route;
@@ -7,8 +8,6 @@ pub mod service;
 pub mod source;
 pub mod timeout;
 pub mod upstream;
-pub mod nacos;
-
 
 pub use config::{CertificateConfig, DomainConfig, DynamicConfig};
 pub use discovery::ServiceInstance;

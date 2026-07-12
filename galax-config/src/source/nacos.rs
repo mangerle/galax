@@ -8,7 +8,6 @@ use nacos_sdk::api::config::{
 use nacos_sdk::api::error::Error as NacosError;
 use tokio::sync::watch;
 
-
 use super::ConfigSource;
 use crate::dynamic::DynamicConfig;
 use crate::dynamic::DynamicConfigExt;

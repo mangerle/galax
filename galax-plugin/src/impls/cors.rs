@@ -43,7 +43,6 @@ impl CorsPlugin {
         }
     }
 
-
     // 辅助函数：根据请求的 Origin 头，计算最合适的 Access-Control-Allow-Origin 值
     fn resolve_allowed_origin(&self, request_origin: Option<&str>) -> Option<String> {
         let is_wildcard = self.allow_origins.iter().any(|o| o == "*");
@@ -88,10 +87,7 @@ impl CorsPlugin {
         }
 
         if let Some(methods) = &self.joined_allow_methods {
-            headers.insert(
-                "Access-Control-Allow-Methods".to_string(),
-                methods.clone(),
-            );
+            headers.insert("Access-Control-Allow-Methods".to_string(), methods.clone());
         }
 
         if let Some(h_headers) = &self.joined_allow_headers {
@@ -115,7 +111,6 @@ impl CorsPlugin {
         headers
     }
 }
-
 
 #[async_trait]
 impl GatewayPlugin for CorsPlugin {

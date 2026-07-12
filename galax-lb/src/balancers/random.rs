@@ -3,7 +3,6 @@ use galax_discovery::ServiceInstance;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-
 /// 2. 随机负载均衡器 (Random)
 pub struct RandomBalancer {
     pub index: AtomicUsize,
@@ -18,4 +17,3 @@ impl LoadBalancer for RandomBalancer {
         Some(instances[rand_idx].clone())
     }
 }
-

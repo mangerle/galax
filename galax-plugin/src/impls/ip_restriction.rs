@@ -8,7 +8,10 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub enum IpPattern {
     Single(std::net::IpAddr),
-    CidrV4 { net_ip: std::net::Ipv4Addr, mask: u8 },
+    CidrV4 {
+        net_ip: std::net::Ipv4Addr,
+        mask: u8,
+    },
 }
 
 fn parse_ip_pattern(pattern: &str) -> anyhow::Result<IpPattern> {
@@ -60,7 +63,6 @@ pub struct IpRestrictionPlugin {
     raw_allow_list: Option<Vec<String>>,
     raw_deny_list: Option<Vec<String>>,
 }
-
 
 impl IpRestrictionPlugin {
     pub fn new(
@@ -191,4 +193,3 @@ impl GatewayPluginWithConfig for IpRestrictionPlugin {
 inventory::submit! {
     &AutoPluginCreator::<IpRestrictionPlugin>::new("IPRestriction") as &'static dyn PluginCreator
 }
-

@@ -352,8 +352,8 @@ impl ServiceLoadBalancer {
 /// 相比于在高频负载均衡 choose 决策路径中频繁实例化 `DefaultHasher`，本函数
 /// 仅进行位运算，速度提升数十倍且产生零垃圾回收压力。
 #[inline]
-pub fn fast_random(index: &std::sync::atomic::AtomicUsize, limit: usize) -> usize {
-    let mut x = index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+pub fn fast_random(index: &AtomicUsize, limit: usize) -> usize {
+    let mut x = index.fetch_add(1, Ordering::Relaxed);
     if x == 0 {
         x = 1;
     }
@@ -425,7 +425,6 @@ fn build_health_checker(
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
