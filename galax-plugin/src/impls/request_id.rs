@@ -36,17 +36,18 @@ impl IdAlgorithm {
 ///    供客户端从响应中读取 ID 以便关联后续日志和客服工单。
 pub struct RequestIdPlugin {
     /// 请求头名称，默认为 "X-Request-ID"
-    header_name: String,
+    header_name: http::header::HeaderName,
     /// ID 生成算法
     algorithm: IdAlgorithm,
 }
 
 impl RequestIdPlugin {
-    pub fn new(header_name: String, algorithm: IdAlgorithm) -> Self {
-        Self {
-            header_name,
+    pub fn new(header_name: String, algorithm: IdAlgorithm) -> anyhow::Result<Self> {
+        let h_name = http::header::HeaderName::from_str(&header_name)?;
+        Ok(Self {
+            header_name: h_name,
             algorithm,
-        }
+        })
     }
 }
 
@@ -61,18 +62,18 @@ impl GatewayPlugin for RequestIdPlugin {
         session: &mut Session,
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        // 1. 检查请求中是否已存在请求 ID
+        // 1. 检查请求中是否已存在请求 ID（借用 &str 比对）
         let existing_id = session
             .req_header()
             .headers
             .get(&self.header_name)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
+            .and_then(|v| v.to_str().ok());
 
         let request_id = if let Some(id) = existing_id {
             // 沿用上游或客户端传入的 ID，保障链路完整性
+            // 转换为所有权的 String，以便解开对 session 的不可变借用以注入头部
             log::debug!("RequestId 插件：检测到已有请求 ID，沿用 [{}]", id);
-            id
+            id.to_string()
         } else {
             // 按配置算法生成全局唯一新 ID
             let new_id = self.algorithm.generate();
@@ -80,18 +81,10 @@ impl GatewayPlugin for RequestIdPlugin {
             new_id
         };
 
-        // 2. 将请求 ID 注入请求头（确保上游服务始终能读取到 ID）
-        let header_name = http::header::HeaderName::from_bytes(self.header_name.as_bytes())
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "RequestId 插件：无效的请求头名称 [{}]: {:?}",
-                    self.header_name,
-                    e
-                )
-            })?;
+        // 2. 将请求 ID 注入请求头（确保上游服务始终能读取到 ID，直接使用 precompiled 的 header_name）
         session
             .req_header_mut()
-            .insert_header(header_name, request_id.as_str())
+            .insert_header(self.header_name.clone(), request_id.as_str())
             .map_err(|e| anyhow::anyhow!("RequestId 插件注入请求头失败: {:?}", e))?;
 
         Ok(PluginAction::Continue)
@@ -99,6 +92,7 @@ impl GatewayPlugin for RequestIdPlugin {
 }
 
 use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
+use std::str::FromStr;
 
 #[derive(Deserialize)]
 pub struct RequestIdConfig {
@@ -117,7 +111,7 @@ impl GatewayPluginWithConfig for RequestIdPlugin {
                 .header_name
                 .unwrap_or_else(|| "X-Request-ID".to_string()),
             config.algorithm.unwrap_or_default(),
-        )))
+        )?))
     }
 }
 
