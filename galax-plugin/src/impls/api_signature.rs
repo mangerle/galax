@@ -25,6 +25,18 @@ fn require_header<'a>(
         })
 }
 
+/// 将单个 ASCII hex 字符解码为 nibble（0–15）。
+/// 大小写均支持，非法字符返回 None。
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub struct ApiSignaturePlugin {
     // 允许的时间偏差窗口（秒），例如 300 秒（5分钟）
     clock_skew_seconds: u64,
@@ -117,12 +129,11 @@ impl GatewayPlugin for ApiSignaturePlugin {
             }
         };
 
-        // 4. 构造待签名字符串
+        // 4. 零分配材料拼接：逐段 update 代替 format! 的临时堆分配
         // 签名材料拼装规则：AppKey + "\n" + Timestamp + "\n" + Path + "\n" + QueryString(若有)
         let req_uri = &session.req_header().uri;
         let path = req_uri.path();
         let query = req_uri.query().unwrap_or("");
-        let sign_material = format!("{}\n{}\n{}\n{}", app_key, timestamp_str, path, query);
 
         // 5. 计算 HMAC-SHA256
         let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
@@ -136,22 +147,52 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 ));
             }
         };
-        mac.update(sign_material.as_bytes());
-        let result = mac.finalize();
-        // 零依赖转换 hex
-        let expected_signature: String = result
-            .into_bytes()
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect();
+        // 分段 update：无需 format! 拼接大字符串，无堆分配
+        mac.update(app_key.as_bytes());
+        mac.update(b"\n");
+        mac.update(timestamp_str.as_bytes());
+        mac.update(b"\n");
+        mac.update(path.as_bytes());
+        mac.update(b"\n");
+        mac.update(query.as_bytes());
 
-        // 6. 验证签名
-        if !expected_signature.eq_ignore_ascii_case(signature) {
+        // 6. 零分配 hex 解码客户端签名到栈上 [u8; 32]，避免任何堆分配
+        // HMAC-SHA256 输出 32 字节，hex 编码后固定 64 个字符
+        let sig_bytes = signature.as_bytes();
+        if sig_bytes.len() != 64 {
             log::warn!(
-                "ApiSignature 插件拦截: 签名不匹配! 期望值: {}, 实际值: {}",
-                expected_signature,
-                signature
+                "ApiSignature 插件拦截: X-Signature 长度无效，AppKey=[{}]",
+                app_key
             );
+            return Ok(PluginAction::reject(
+                401,
+                "Unauthorized",
+                "API 签名格式无效",
+            ));
+        }
+        let mut decoded_sig = [0u8; 32];
+        for i in 0..32 {
+            match (hex_val(sig_bytes[i * 2]), hex_val(sig_bytes[i * 2 + 1])) {
+                (Some(hi), Some(lo)) => decoded_sig[i] = (hi << 4) | lo,
+                _ => {
+                    log::warn!(
+                        "ApiSignature 插件拦截: X-Signature 包含非法 hex 字符，AppKey=[{}]",
+                        app_key
+                    );
+                    return Ok(PluginAction::reject(
+                        401,
+                        "Unauthorized",
+                        "API 签名格式无效",
+                    ));
+                }
+            }
+        }
+
+        // 7. 恒定时间（constant-time）签名比对，防御时序攻击
+        // verify_slice 内部使用 subtle crate 的 ConstantTimeEq，无论字节差异在何处耗时均相同
+        if mac.verify_slice(&decoded_sig).is_err() {
+            // 日志不记录正确签名，防止签名信息泄露给有日志访问权限的人
+            log::warn!("ApiSignature 插件拦截: 签名不匹配，AppKey=[{}]", app_key);
             return Ok(PluginAction::reject(
                 401,
                 "Unauthorized",
