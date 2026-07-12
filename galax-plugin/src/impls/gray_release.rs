@@ -7,12 +7,15 @@ use std::sync::Arc;
 
 /// 灰度流量分流与节点过滤插件。
 pub struct GrayReleasePlugin {
-    pub header_name: String,
+    pub header_name: http::header::HeaderName,
 }
 
 impl GrayReleasePlugin {
-    pub fn new(header_name: String) -> Self {
-        Self { header_name }
+    pub fn new(header_name: String) -> anyhow::Result<Self> {
+        let h_name = http::header::HeaderName::from_str(&header_name)?;
+        Ok(Self {
+            header_name: h_name,
+        })
     }
 }
 
@@ -30,9 +33,8 @@ impl GatewayPlugin for GrayReleasePlugin {
     ) -> anyhow::Result<()> {
         let headers = &session.req_header().headers;
         if let Some(tag) = headers.get(&self.header_name).and_then(|v| v.to_str().ok()) {
-            // 仅保留实例 tags 列表中包含指定灰度标签的实例
-            let tag_str = tag.to_string();
-            instances.retain(|inst| inst.tags.contains(&tag_str));
+            // 仅保留实例 tags 列表中包含指定灰度标签的实例（零分配借用比对）
+            instances.retain(|inst| inst.tags.iter().any(|t| t == tag));
         }
         Ok(())
     }
@@ -40,6 +42,7 @@ impl GatewayPlugin for GrayReleasePlugin {
 
 use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 use serde::Deserialize;
+use std::str::FromStr;
 
 #[derive(Deserialize)]
 pub struct GrayReleaseConfig {
@@ -54,7 +57,7 @@ impl GatewayPluginWithConfig for GrayReleasePlugin {
     ) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
         Ok(std::sync::Arc::new(GrayReleasePlugin::new(
             config.header_name,
-        )))
+        )?))
     }
 }
 
