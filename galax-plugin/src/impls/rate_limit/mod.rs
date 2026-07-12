@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -182,26 +183,36 @@ impl GatewayPlugin for RateLimitPlugin {
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         // 提取限流 key 与可读标签。key 为 None 时所有请求共用 SHARED_KEY 单桶。
-        let (key, key_label) = match &self.key_spec {
-            None => (SHARED_KEY.to_string(), "all"),
+        let (key, key_label): (Cow<'_, str>, &str) = match &self.key_spec {
+            None => (Cow::Borrowed(SHARED_KEY), "all"), // 零堆分配，共用静态字符串
             Some(spec) => (spec.extract(session), spec.label()),
         };
         let now = Instant::now();
 
-        // 取/建该 key 的限流器:短暂持 entries 锁完成 HashMap 操作与 last_access 更新,
-        // clone 出 Arc 后立即释放锁;实际计数决策在锁外进行,不同 key 互不阻塞。
-        // limiter 由 Arc 保持存活,evict_idle 清理 HashMap entry 不影响已取出的引用。
+        // 取/建该 key 的限流器：短暂持 entries 锁完成 HashMap 操作与 last_access 更新，
+        // clone 出 Arc 后立即释放锁；实际计数决策在锁外进行，不同 key 互不阻塞。
+        // limiter 由 Arc 保持存活，evict_idle 清理 HashMap entry 不影响已取出的引用。
         let limiter = {
             let mut entries = self.entries.lock().unwrap();
             if entries.len() > MAX_ENTRIES {
                 Self::evict_idle(&mut entries, now);
             }
-            let entry = entries.entry(key).or_insert_with(|| Entry {
-                limiter: self.template.new_instance(),
-                last_access: now,
-            });
-            entry.last_access = now;
-            entry.limiter.clone()
+            // 热路径：用 &str 借用查找，命中时零堆分配
+            if let Some(entry) = entries.get_mut(key.as_ref()) {
+                entry.last_access = now;
+                entry.limiter.clone()
+            } else {
+                // 冷路径：key 不存在，此时才调用 into_owned() 分配 String 作为 HashMap key
+                let new_limiter = self.template.new_instance();
+                entries.insert(
+                    key.into_owned(),
+                    Entry {
+                        limiter: new_limiter.clone(),
+                        last_access: now,
+                    },
+                );
+                new_limiter
+            }
         };
 
         let decision = limiter.try_acquire();

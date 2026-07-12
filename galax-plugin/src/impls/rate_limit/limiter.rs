@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use pingora::proxy::Session;
@@ -68,45 +69,50 @@ impl KeySpec {
         }
     }
 
-    /// 从当前请求中提取限流 key 字符串。
+    /// 从当前请求中提取限流 key。
     ///
-    /// 提取失败时返回固定占位值(如 `"unknown"`、`"missing"`),
-    /// 保证 key 永不空,且失败请求会被归并到同一桶内统一计数,避免空 key 击穿。
-    pub fn extract(&self, session: &Session) -> String {
+    /// 尽可能返回 `Cow::Borrowed` 直接借用请求头中的字符串，零堆分配；
+    /// 仅在必须格式化新字符串（TCP 直连地址）时返回 `Cow::Owned`。
+    ///
+    /// 提取失败时返回静态占位值（`"unknown"`、`"missing"`），
+    /// 保证 key 永不为空，失败请求归并同一桶统一计数，避免空 key 击穿。
+    pub fn extract<'s>(&self, session: &'s Session) -> Cow<'s, str> {
         match self {
             KeySpec::Ip => {
                 let headers = &session.req_header().headers;
-                // X-Forwarded-For 形如 "client, proxy1, proxy2",取第一个即真实客户端
+                // X-Forwarded-For 形如 "client, proxy1, proxy2"，取第一个即真实客户端
                 if let Some(xff) = headers.get("X-Forwarded-For").and_then(|v| v.to_str().ok())
                     && let Some(first) = xff.split(',').next()
                 {
                     let ip = first.trim();
                     if !ip.is_empty() {
-                        return ip.to_string();
+                        return Cow::Borrowed(ip); // 直接借用请求头，零堆分配
                     }
                 }
                 if let Some(real_ip) = headers.get("X-Real-IP").and_then(|v| v.to_str().ok()) {
                     let ip = real_ip.trim();
                     if !ip.is_empty() {
-                        return ip.to_string();
+                        return Cow::Borrowed(ip); // 直接借用请求头，零堆分配
                     }
                 }
                 // 回落到 TCP 直连地址的纯 IP 部分。
-                // Pingora 的 SocketAddr 是 Inet/Unix 枚举,as_inet 取出标准库 IP 套接字。
+                // Pingora 的 SocketAddr 是 Inet/Unix 枚举，as_inet 取出标准库 IP 套接字。
+                // inet.ip().to_string() 必须格式化为新字符串，此处无法避免堆分配。
                 session
                     .client_addr()
                     .and_then(|addr| addr.as_inet())
-                    .map(|inet| inet.ip().to_string())
-                    .unwrap_or_else(|| "unknown".to_string())
+                    .map(|inet| Cow::Owned(inet.ip().to_string()))
+                    .unwrap_or(Cow::Borrowed("unknown"))
             }
             KeySpec::Header { name } => session
                 .req_header()
                 .headers
                 .get(name)
                 .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
+                .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "missing".to_string()),
+                .map(Cow::Borrowed) // 直接借用请求头，零堆分配
+                .unwrap_or(Cow::Borrowed("missing")),
         }
     }
 }
