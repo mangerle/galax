@@ -90,7 +90,8 @@ mod tests {
 
     #[test]
     fn test_probe_timeout() {
-        let mut manager = RecoveryManager::new(Duration::from_secs(15), Duration::from_millis(1000));
+        let mut manager =
+            RecoveryManager::new(Duration::from_secs(15), Duration::from_millis(1000));
         let now = Instant::now();
         manager.enter_half_open(now);
         assert!(!manager.check_probe_timeout(now + Duration::from_millis(500)));

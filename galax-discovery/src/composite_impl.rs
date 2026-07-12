@@ -26,10 +26,18 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         let mut all_instances = Vec::new();
         let mut seen_ids = HashSet::new();
 
+        if self.clients.is_empty() {
+            return Ok(all_instances);
+        }
+
+        let mut errors = Vec::new();
+        let mut success_count = 0;
+
         // 依次查询各客户端，并根据 instance_id 进行去重
         for client in &self.clients {
             match client.get_instances(service_name).await {
                 Ok(instances) => {
+                    success_count += 1;
                     for inst in instances {
                         if seen_ids.insert(inst.instance_id.clone()) {
                             all_instances.push(inst);
@@ -43,9 +51,18 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                         service_name,
                         e
                     );
+                    errors.push(format!("{}: {:?}", client.client_name(), e));
                 }
             }
         }
+
+        if success_count == 0 && !self.clients.is_empty() {
+            return Err(anyhow::anyhow!(
+                "复合服务发现客户端获取服务实例全部失败: {}",
+                errors.join("; ")
+            ));
+        }
+
         Ok(all_instances)
     }
 
@@ -162,5 +179,121 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ServiceInstance;
+
+    struct MockDiscoveryClient {
+        name: String,
+        instances: Result<Vec<ServiceInstance>>,
+    }
+
+    #[async_trait]
+    impl DiscoveryClient for MockDiscoveryClient {
+        fn client_name(&self) -> &str {
+            &self.name
+        }
+
+        async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
+            match &self.instances {
+                Ok(insts) => Ok(insts.clone()),
+                Err(e) => Err(anyhow::anyhow!("{}", e)),
+            }
+        }
+
+        async fn get_services(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        async fn subscribe(
+            &self,
+            _service_name: &str,
+            _callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_composite_discovery_all_success() {
+        let client1 = Box::new(MockDiscoveryClient {
+            name: "Static".to_string(),
+            instances: Ok(vec![ServiceInstance {
+                instance_id: "1".to_string(),
+                service_name: "test".to_string(),
+                ip: "127.0.0.1".to_string(),
+                port: 8080,
+                weight: 100,
+                tags: vec![],
+                active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }]),
+        });
+
+        let client2 = Box::new(MockDiscoveryClient {
+            name: "Nacos".to_string(),
+            instances: Ok(vec![ServiceInstance {
+                instance_id: "2".to_string(),
+                service_name: "test".to_string(),
+                ip: "127.0.0.1".to_string(),
+                port: 8081,
+                weight: 100,
+                tags: vec![],
+                active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }]),
+        });
+
+        let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
+        let res = composite.get_instances("test").await.unwrap();
+        assert_eq!(res.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_composite_discovery_partial_failure() {
+        let client1 = Box::new(MockDiscoveryClient {
+            name: "Static".to_string(),
+            instances: Ok(vec![ServiceInstance {
+                instance_id: "1".to_string(),
+                service_name: "test".to_string(),
+                ip: "127.0.0.1".to_string(),
+                port: 8080,
+                weight: 100,
+                tags: vec![],
+                active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }]),
+        });
+
+        let client2 = Box::new(MockDiscoveryClient {
+            name: "Nacos".to_string(),
+            instances: Err(anyhow::anyhow!("Nacos connection failed")),
+        });
+
+        let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
+        let res = composite.get_instances("test").await.unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].instance_id, "1");
+    }
+
+    #[tokio::test]
+    async fn test_composite_discovery_all_failure() {
+        let client1 = Box::new(MockDiscoveryClient {
+            name: "Static".to_string(),
+            instances: Err(anyhow::anyhow!("Static config error")),
+        });
+
+        let client2 = Box::new(MockDiscoveryClient {
+            name: "Nacos".to_string(),
+            instances: Err(anyhow::anyhow!("Nacos timeout")),
+        });
+
+        let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
+        let res = composite.get_instances("test").await;
+        assert!(res.is_err());
+        let err_msg = format!("{:?}", res.err().unwrap());
+        assert!(err_msg.contains("Static config error"));
+        assert!(err_msg.contains("Nacos timeout"));
     }
 }
