@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use std::collections::HashMap;
-use std::str::FromStr;
 
 /// 修改/设置响应头的后置插件（若已存在同名头则进行覆盖）。
 pub struct SetResponseHeaderPlugin {
@@ -13,14 +12,7 @@ pub struct SetResponseHeaderPlugin {
 
 impl SetResponseHeaderPlugin {
     pub fn new(headers_map: HashMap<String, String>) -> anyhow::Result<Self> {
-        let mut headers = Vec::with_capacity(headers_map.len());
-        for (k, v) in headers_map {
-            let header_name = http::header::HeaderName::from_str(&k)
-                .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", k, e))?;
-            let header_value = http::header::HeaderValue::from_str(&v)
-                .map_err(|e| anyhow::anyhow!("无效的 Header 值 [{}]: {}", v, e))?;
-            headers.push((header_name, header_value));
-        }
+        let headers = crate::traits::parse_header_map(headers_map)?;
         Ok(Self { headers })
     }
 }

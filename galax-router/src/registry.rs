@@ -155,18 +155,15 @@ fn format_matchit_path(pattern: &str) -> String {
         p.insert(0, '/');
     }
     // 替换通配符为 matchit 的 *path 语法
-    if p.ends_with("/**") {
-        p.truncate(p.len() - 3);
-        if !p.ends_with('/') {
-            p.push('/');
+    for suffix in &["/**", "/*"] {
+        if p.ends_with(suffix) {
+            p.truncate(p.len() - suffix.len());
+            if !p.ends_with('/') {
+                p.push('/');
+            }
+            p.push_str("*path");
+            break;
         }
-        p.push_str("*path");
-    } else if p.ends_with("/*") {
-        p.truncate(p.len() - 2);
-        if !p.ends_with('/') {
-            p.push('/');
-        }
-        p.push_str("*path");
     }
     p
 }

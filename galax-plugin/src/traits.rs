@@ -3,6 +3,7 @@ use galax_discovery::ServiceInstance;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::context::GatewayCtx;
@@ -146,3 +147,29 @@ where
 
 // 声明收集器，用于在编译期自动汇聚所有通过 inventory::submit! 注册 PluginCreator
 inventory::collect!(&'static dyn PluginCreator);
+
+/// 辅助方法：将字符串类型的 HashMap 批量解析为強类型的 HeaderName 和 HeaderValue。
+pub fn parse_header_map(
+    headers_map: HashMap<String, String>,
+) -> anyhow::Result<Vec<(http::header::HeaderName, http::header::HeaderValue)>> {
+    let mut headers = Vec::with_capacity(headers_map.len());
+    for (k, v) in headers_map {
+        let header_name = http::header::HeaderName::from_str(&k)
+            .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", k, e))?;
+        let header_value = http::header::HeaderValue::from_str(&v)
+            .map_err(|e| anyhow::anyhow!("无效的 Header 值 [{}]: {}", v, e))?;
+        headers.push((header_name, header_value));
+    }
+    Ok(headers)
+}
+
+/// 辅助方法：将字符串类型的键列表批量解析为强类型的 HeaderName。
+pub fn parse_header_keys(keys: &[String]) -> anyhow::Result<Vec<http::header::HeaderName>> {
+    let mut headers = Vec::with_capacity(keys.len());
+    for key in keys {
+        let header_name = http::header::HeaderName::from_str(key)
+            .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", key, e))?;
+        headers.push(header_name);
+    }
+    Ok(headers)
+}

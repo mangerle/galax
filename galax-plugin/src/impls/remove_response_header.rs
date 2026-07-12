@@ -3,7 +3,6 @@ use crate::traits::GatewayPlugin;
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use std::str::FromStr;
 
 /// 删除响应头的后置插件。
 pub struct RemoveResponseHeaderPlugin {
@@ -12,12 +11,7 @@ pub struct RemoveResponseHeaderPlugin {
 
 impl RemoveResponseHeaderPlugin {
     pub fn new(keys_str: Vec<String>) -> anyhow::Result<Self> {
-        let mut keys = Vec::with_capacity(keys_str.len());
-        for key in keys_str {
-            let header_name = http::header::HeaderName::from_str(&key)
-                .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", key, e))?;
-            keys.push(header_name);
-        }
+        let keys = crate::traits::parse_header_keys(&keys_str)?;
         Ok(Self { keys })
     }
 }
