@@ -63,107 +63,17 @@ impl ProxyHttp for Gateway {
         let (ip, port, sni_domain, protocol) = match &route.target {
             UpstreamTarget::LoadBalance {
                 service_name,
-                is_tls,
-                protocol,
+                is_tls: lb_tls,
+                protocol: lb_proto,
             } => {
-                // 负载均衡模式：从微服务名称中解析
-                let lb = self
-                    .lb_registry
-                    .get_or_create_load_balancer(service_name)
-                    .await
-                    .map_err(|_| pingora::Error::new_str("LoadBalancerError"))?;
-
-                // 1. 获取当前所有可用的物理服务实例 (Arc 指针，零拷贝)
-                let healthy_instances = lb.get_healthy_instances();
-
-                // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
-                let plugins = ctx.plugins.clone(); // 克隆 Arc 指针以避免后续 &mut ctx 的借用冲突
-                let chosen_instance = match plugins.as_deref().filter(|p| !p.is_empty()) {
-                    Some(plugins) => {
-                        let mut instances = (*healthy_instances).clone();
-                        for plugin in plugins.iter() {
-                            if let Err(e) = plugin
-                                .upstream_peer_filter(session, &mut instances, ctx)
-                                .await
-                            {
-                                error!("插件 [{}] 执行失败: {:?}", plugin.name(), e);
-                            }
-                        }
-                        if instances.is_empty() {
-                            return Err(pingora::Error::new_str("NoAvailableInstance"));
-                        }
-                        lb.choose(&instances)
-                    }
-                    None => {
-                        if healthy_instances.is_empty() {
-                            return Err(pingora::Error::new_str("NoAvailableInstance"));
-                        }
-                        lb.choose(&healthy_instances)
-                    }
-                };
-
-                // 3. 调用无状态/纯策略算法进行决策
-                let instance = chosen_instance.ok_or_else(|| {
-                    error!("服务 [{}] 无可用实例", service_name);
-                    pingora::Error::new_str("NoAvailableInstance")
-                })?;
-
-                info!(
-                    "成功挑选微服务 [{}] 后端实例: {}:{}",
-                    service_name, instance.ip, instance.port
-                );
-
-                let sni = if *is_tls {
-                    service_name.to_string()
-                } else {
-                    String::new()
-                };
-
-                // 递增活跃连接数（用于最少连接数算法）
-                instance
-                    .active_conns
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                ctx.target_instance = Some(instance.clone()); // 仅克隆 Arc 指针
-
-                (instance.ip.clone(), instance.port, sni, *protocol)
+                self.select_lb_peer(session, ctx, service_name, *lb_tls, *lb_proto)
+                    .await?
             }
             UpstreamTarget::Direct {
                 host,
-                is_tls,
-                protocol,
-            } => {
-                // 静态直连模式:支持 host:port、[IPv6]:port、纯 host(默认端口)。
-                // 解析分两路,避免阻塞 tokio worker 线程:
-                //  - IP 字面量(IPv4/IPv6):SocketAddr::from_str 直接构造,零 DNS、零阻塞;
-                //  - 域名:tokio::net::lookup_host 异步解析(spawn_blocking 兜底,不阻塞 worker)。
-                // 注:不能把域名直接交给 HttpPeer——其 new() 内部会同步 to_socket_addrs(),
-                //     仍会阻塞 worker,故必须在此预先解析为 IP。
-                let default_port: u16 = if *is_tls { 443 } else { 80 };
-
-                let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
-                    // host 本身是 IP:port 或 [IPv6]:port,零 DNS;SNI 用 IP
-                    (addr, addr.ip().to_string())
-                } else {
-                    // 纯域名[:端口],从右侧分离端口(IPv6 已被上方 from_str 兜底,此处 rsplit 安全)
-                    let (domain, port) = match host.rsplit_once(':') {
-                        Some((d, p)) => (d.to_string(), p.parse::<u16>().unwrap_or(default_port)),
-                        None => (host.to_string(), default_port),
-                    };
-                    let resolved = tokio::net::lookup_host((domain.as_str(), port))
-                        .await
-                        .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?
-                        .next()
-                        .ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"))?;
-                    (resolved, domain)
-                };
-
-                (
-                    socket_addr.ip().to_string(),
-                    socket_addr.port(),
-                    sni,
-                    *protocol,
-                )
-            }
+                is_tls: dir_tls,
+                protocol: dir_proto,
+            } => self.resolve_direct_peer(host, *dir_tls, *dir_proto).await?,
         };
 
         let peer_addr = (ip.as_str(), port);
@@ -465,6 +375,114 @@ impl ProxyHttp for Gateway {
 }
 
 impl Gateway {
+    async fn select_lb_peer(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+        service_name: &str,
+        is_tls: bool,
+        protocol: galax_config::UpstreamProtocol,
+    ) -> pingora::Result<(String, u16, String, galax_config::UpstreamProtocol)> {
+        // 负载均衡模式：从微服务名称中解析
+        let lb = self
+            .lb_registry
+            .get_or_create_load_balancer(service_name)
+            .await
+            .map_err(|_| pingora::Error::new_str("LoadBalancerError"))?;
+
+        // 1. 获取当前所有可用的物理服务实例 (Arc 指针，零拷贝)
+        let healthy_instances = lb.get_healthy_instances();
+
+        // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
+        let plugins = ctx.plugins.clone(); // 克隆 Arc 指针以避免后续 &mut ctx 的借用冲突
+        let chosen_instance = match plugins.as_deref().filter(|p| !p.is_empty()) {
+            Some(plugins) => {
+                let mut instances = (*healthy_instances).clone();
+                for plugin in plugins.iter() {
+                    if let Err(e) = plugin
+                        .upstream_peer_filter(session, &mut instances, ctx)
+                        .await
+                    {
+                        error!("插件 [{}] 执行失败: {:?}", plugin.name(), e);
+                    }
+                }
+                if instances.is_empty() {
+                    return Err(pingora::Error::new_str("NoAvailableInstance"));
+                }
+                lb.choose(&instances)
+            }
+            None => {
+                if healthy_instances.is_empty() {
+                    return Err(pingora::Error::new_str("NoAvailableInstance"));
+                }
+                lb.choose(&healthy_instances)
+            }
+        };
+
+        // 3. 调用无状态/纯策略算法进行决策
+        let instance = chosen_instance.ok_or_else(|| {
+            error!("服务 [{}] 无可用实例", service_name);
+            pingora::Error::new_str("NoAvailableInstance")
+        })?;
+
+        info!(
+            "成功挑选微服务 [{}] 后端实例: {}:{}",
+            service_name, instance.ip, instance.port
+        );
+
+        let sni = if is_tls {
+            service_name.to_string()
+        } else {
+            String::new()
+        };
+
+        // 递增活跃连接数（用于最少连接数算法）
+        instance
+            .active_conns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.target_instance = Some(instance.clone()); // 仅克隆 Arc 指针
+
+        Ok((instance.ip.clone(), instance.port, sni, protocol))
+    }
+
+    async fn resolve_direct_peer(
+        &self,
+        host: &str,
+        is_tls: bool,
+        protocol: galax_config::UpstreamProtocol,
+    ) -> pingora::Result<(String, u16, String, galax_config::UpstreamProtocol)> {
+        // 静态直连模式:支持 host:port、[IPv6]:port、纯 host(默认端口)。
+        // 解析分两路,避免阻塞 tokio worker 线程:
+        //  - IP 字面量(IPv4/IPv6):SocketAddr::from_str 直接构造,零 DNS、零阻塞;
+        //  - 域名:tokio::net::lookup_host 异步解析(spawn_blocking 兜底,不阻塞 worker)。
+        // 注:不能把域名直接交给 HttpPeer——其 new() 内部会同步 to_socket_addrs(),
+        //     仍会阻塞 worker,故必须在此预先解析为 IP。
+        let default_port: u16 = if is_tls { 443 } else { 80 };
+
+        let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
+            // host 本身是 IP:port 或 [IPv6]:port,零 DNS;SNI 用 IP
+            (addr, addr.ip().to_string())
+        } else {
+            // 纯域名[:端口],从右侧分离端口(IPv6 已被上方 from_str 兜底,此处 rsplit 安全)
+            let (domain, port) = match host.rsplit_once(':') {
+                Some((d, p)) => (d.to_string(), p.parse::<u16>().unwrap_or(default_port)),
+                None => (host.to_string(), default_port),
+            };
+            let resolved = tokio::net::lookup_host((domain.as_str(), port))
+                .await
+                .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?
+                .next()
+                .ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"))?;
+            (resolved, domain)
+        };
+
+        Ok((
+            socket_addr.ip().to_string(),
+            socket_addr.port(),
+            sni,
+            protocol,
+        ))
+    }
     /// 对 HttpPeer 统一应用 ALPN、超时和 TCP Keepalive 配置。
     ///
     /// 将 upstream_peer 中原本分散的 5 个 peer.options.* 赋值与 H2 ALPN 设置
