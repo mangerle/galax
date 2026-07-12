@@ -1,8 +1,8 @@
 [package]
 name = "galax-console-server"
-version = "0.1.0"
-edition = "2024"
-authors = ["wangle"]
+version = { workspace = true }
+edition = { workspace = true }
+authors = { workspace = true }
 description = "Galax Gateway Console Backend & Frontend Host Server"
 
 [dependencies]
