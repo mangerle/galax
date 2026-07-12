@@ -181,17 +181,7 @@ impl ServiceLoadBalancer {
         }
 
         let healthy = if self.health_enabled.load(Ordering::Relaxed) {
-            let health_guard = self.health_map.load();
-            new_arc_instances
-                .iter()
-                .filter(|inst| {
-                    health_guard
-                        .get(&inst.instance_id)
-                        .map(|h| h.ready())
-                        .unwrap_or(true)
-                })
-                .cloned()
-                .collect()
+            self.filter_healthy(&new_arc_instances)
         } else {
             new_arc_instances.clone()
         };
@@ -334,22 +324,26 @@ impl ServiceLoadBalancer {
         }
 
         if changed {
-            let health_guard = self.health_map.load();
-            let healthy: Vec<Arc<ServiceInstance>> = instances
-                .iter()
-                .filter(|inst| {
-                    health_guard
-                        .get(&inst.instance_id)
-                        .map(|h| h.ready())
-                        .unwrap_or(true)
-                })
-                .cloned()
-                .collect();
+            let healthy = self.filter_healthy(&instances);
             self.healthy_instances.store(Arc::new(healthy));
         }
 
         // 检查完成后更新最后检查时间戳
         self.last_health_check.store(now_secs, Ordering::Relaxed);
+    }
+
+    fn filter_healthy(&self, instances: &[Arc<ServiceInstance>]) -> Vec<Arc<ServiceInstance>> {
+        let health_guard = self.health_map.load();
+        instances
+            .iter()
+            .filter(|inst| {
+                health_guard
+                    .get(&inst.instance_id)
+                    .map(|h| h.ready())
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect()
     }
 }
 
