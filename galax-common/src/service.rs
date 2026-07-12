@@ -29,11 +29,21 @@ pub struct HealthCheckConfig {
 }
 
 impl HealthCheckConfig {
-    fn default_path() -> String { "/health".to_string() }
-    fn default_interval_secs() -> u64 { 10 }
-    fn default_timeout_ms() -> u64 { 2000 }
-    fn default_consecutive_success() -> usize { 2 }
-    fn default_consecutive_failure() -> usize { 3 }
+    fn default_path() -> String {
+        "/health".to_string()
+    }
+    fn default_interval_secs() -> u64 {
+        10
+    }
+    fn default_timeout_ms() -> u64 {
+        2000
+    }
+    fn default_consecutive_success() -> usize {
+        2
+    }
+    fn default_consecutive_failure() -> usize {
+        3
+    }
 }
 
 /// 服务级配置模型。
@@ -57,5 +67,7 @@ pub struct ServiceConfig {
 }
 
 impl ServiceConfig {
-    fn default_lb_policy() -> String { "round_robin".to_string() }
+    fn default_lb_policy() -> String {
+        "round_robin".to_string()
+    }
 }

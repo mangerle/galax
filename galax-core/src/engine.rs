@@ -149,7 +149,11 @@ fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<Route
         let service_cfg = base.services.get(svc);
         let scheme = service_cfg.map(|s| s.scheme).unwrap_or_default();
         let tls = service_cfg.map(|s| s.tls).unwrap_or_default();
-        let target = UpstreamTarget::LoadBalance { service_name: svc.clone(), is_tls: tls, protocol: scheme };
+        let target = UpstreamTarget::LoadBalance {
+            service_name: svc.clone(),
+            is_tls: tls,
+            protocol: scheme,
+        };
         let target_uri = format!("{}{}", target.to_uri_prefix(), svc);
         if existing_uris.contains(target_uri.as_str()) {
             // 已存在同目标的显式路由,跳过兜底

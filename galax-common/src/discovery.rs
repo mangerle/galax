@@ -25,8 +25,12 @@ pub struct ServiceInstance {
 }
 
 impl ServiceInstance {
-    fn default_weight() -> u32 { 100 }
-    fn default_active_conns() -> Arc<AtomicUsize> { Arc::new(AtomicUsize::new(0)) }
+    fn default_weight() -> u32 {
+        100
+    }
+    fn default_active_conns() -> Arc<AtomicUsize> {
+        Arc::new(AtomicUsize::new(0))
+    }
 }
 
 impl PartialEq for ServiceInstance {

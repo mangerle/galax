@@ -144,8 +144,12 @@ impl UpstreamTarget {
     /// 将当前目标反向序列化为对应的 URI 前缀（例如 `"lb:ws://"`）。
     pub fn to_uri_prefix(&self) -> &'static str {
         let (is_lb, protocol, is_tls) = match self {
-            Self::LoadBalance { is_tls, protocol, .. } => (true, *protocol, *is_tls),
-            Self::Direct { is_tls, protocol, .. } => (false, *protocol, *is_tls),
+            Self::LoadBalance {
+                is_tls, protocol, ..
+            } => (true, *protocol, *is_tls),
+            Self::Direct {
+                is_tls, protocol, ..
+            } => (false, *protocol, *is_tls),
         };
         for scheme in SCHEMES {
             if scheme.is_lb == is_lb && scheme.protocol == protocol && scheme.is_tls == is_tls {
