@@ -21,6 +21,14 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::Duration;
 
+fn record_request(route: &str, method: &str, status: u16) {
+    let mut buf = itoa::Buffer::new();
+    let status_str = buf.format(status);
+    metrics::REQUESTS
+        .with_label_values(&[route, method, status_str])
+        .inc();
+}
+
 #[async_trait]
 impl ProxyHttp for Gateway {
     type CTX = GatewayCtx;
@@ -201,9 +209,7 @@ impl ProxyHttp for Gateway {
                 // 可观测性:404 计入路由未命中与请求总数,标记短路以去重 logging
                 metrics::ROUTE_MATCH_FAILURES.inc();
                 let method = session.req_header().method.as_str();
-                metrics::REQUESTS
-                    .with_label_values(&["unmatched", method, "404"])
-                    .inc();
+                record_request("unmatched", method, 404);
                 ctx.short_circuited = true;
                 let err_json = GatewayErrorResponse::new_json(
                     None,
@@ -267,9 +273,7 @@ impl ProxyHttp for Gateway {
                         metrics::PLUGIN_SHORT_CIRCUITS
                             .with_label_values(&[route_id, plugin.name(), status_str])
                             .inc();
-                        metrics::REQUESTS
-                            .with_label_values(&[route_id, method, status_str])
-                            .inc();
+                        record_request(route_id, method, status);
                         ctx.short_circuited = true;
                         let _ = respond_short_circuit(session, status, &body, headers).await;
                         return Ok(true); // 中断后续流程
@@ -279,9 +283,7 @@ impl ProxyHttp for Gateway {
                         // 可观测性:插件异常计 500
                         let route_id = ctx.route_id();
                         let method = session.req_header().method.as_str();
-                        metrics::REQUESTS
-                            .with_label_values(&[route_id, method, "500"])
-                            .inc();
+                        record_request(route_id, method, 500);
                         ctx.short_circuited = true;
                         let err_json = GatewayErrorResponse::new_json(
                             None,
@@ -370,11 +372,7 @@ impl ProxyHttp for Gateway {
             // 非短路请求在此统一计 REQUESTS(短路请求已在 request_filter 计过)
             if !ctx.short_circuited {
                 let status = ctx.upstream_status.unwrap_or(0);
-                let mut buf = itoa::Buffer::new();
-                let status_str = buf.format(status);
-                metrics::REQUESTS
-                    .with_label_values(&[route, method, status_str])
-                    .inc();
+                record_request(route, method, status);
             }
 
             // 非 WebSocket 请求记录端到端耗时(WS 的 elapsed 为连接时长,语义不符)
