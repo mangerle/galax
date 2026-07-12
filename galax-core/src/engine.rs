@@ -267,26 +267,14 @@ impl Gateway {
             .collect();
 
         // 1. 预重建 state:失败则 base_config / state / LB 全部不动,实现原子性
-        let default_paths = self
-            .default_cert_paths
-            .as_ref()
-            .map(|(c, k)| (c.as_str(), k.as_str()));
-        let (new_state, merged_count) = match try_build_state(&config, &discovered, default_paths) {
-            Ok(x) => x,
-            Err(e) => {
-                let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
-                // 用 inc() 而非 set(prev+1):两个后台 Service 可能并发失败,
-                // set 会在交错下回退;Counter 的 inc() 原子递增,保证单调。
-                crate::metrics::CONFIG_REBUILD_FAILURES.inc();
-                log::error!(
-                    "应用动态配置失败:重建 RouteRegistry 失败,保留旧配置与旧状态(累计失败 {} -> {}): {:?}",
-                    prev,
-                    prev + 1,
-                    e
-                );
-                return;
-            }
-        };
+        let (new_state, merged_count) =
+            match try_build_state(&config, &discovered, self.default_paths()) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.handle_rebuild_failure("动态配置", &e);
+                    return;
+                }
+            };
 
         // 2. 重建成功,原子提交:base 与 state 同步替换
         // 提前提取健康检查配置(在 config 被 move 之前)
@@ -297,16 +285,12 @@ impl Gateway {
             .collect();
         self.base_config.store(Arc::new(config));
         self.state.store(Arc::new(new_state));
-        // 首次成功应用配置后标记就绪,供 /ready 健康检查放行(幂等)
-        self.mark_ready();
-        // 同步当前生效路由总数到指标
-        crate::metrics::ROUTES_COUNT.set(merged_count as i64);
-        log::info!(
-            "网关状态热更新:路由总数 {} (配置文件 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条)",
+
+        self.handle_rebuild_success(
+            "动态配置驱动",
             merged_count,
             base_routes_count,
             discovered.len(),
-            merged_count.saturating_sub(base_routes_count)
         );
 
         // 3. LB 策略热切换(独立维度,在路由已生效后)
@@ -334,36 +318,57 @@ impl Gateway {
         let base_routes_count = base.routes.len();
         let discovered_count = services.len();
 
-        let default_paths = self
-            .default_cert_paths
-            .as_ref()
-            .map(|(c, k)| (c.as_str(), k.as_str()));
-        let (new_state, merged_count) = match try_build_state(&base, &services, default_paths) {
-            Ok(x) => x,
-            Err(e) => {
-                let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
-                // 用 inc() 而非 set(prev+1):两个后台 Service 可能并发失败,
-                // set 会在交错下回退;Counter 的 inc() 原子递增,保证单调。
-                crate::metrics::CONFIG_REBUILD_FAILURES.inc();
-                log::error!(
-                    "应用服务发现变更失败:重建 RouteRegistry 失败,保留旧状态(累计失败 {} -> {}): {:?}",
-                    prev,
-                    prev + 1,
-                    e
-                );
-                return;
-            }
-        };
+        let (new_state, merged_count) =
+            match try_build_state(&base, &services, self.default_paths()) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.handle_rebuild_failure("服务发现变更", &e);
+                    return;
+                }
+            };
 
         // 重建成功,原子提交:discovered 与 state 同步替换
         self.discovered_services.store(Arc::new(services));
         self.state.store(Arc::new(new_state));
-        // 首次成功应用服务发现变更后标记就绪(与 apply_dynamic 共享 ready 标志,幂等)
+
+        self.handle_rebuild_success(
+            "服务发现驱动",
+            merged_count,
+            base_routes_count,
+            discovered_count,
+        );
+    }
+
+    fn default_paths(&self) -> Option<(&str, &str)> {
+        self.default_cert_paths
+            .as_ref()
+            .map(|(c, k)| (c.as_str(), k.as_str()))
+    }
+
+    fn handle_rebuild_failure(&self, context: &str, err: &anyhow::Error) {
+        let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::CONFIG_REBUILD_FAILURES.inc();
+        log::error!(
+            "应用{}失败:重建 RouteRegistry 失败,保留旧状态(累计失败 {} -> {}): {:?}",
+            context,
+            prev,
+            prev + 1,
+            err
+        );
+    }
+
+    fn handle_rebuild_success(
+        &self,
+        context: &str,
+        merged_count: usize,
+        base_routes_count: usize,
+        discovered_count: usize,
+    ) {
         self.mark_ready();
-        // 同步当前生效路由总数到指标
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
         log::info!(
-            "网关状态已原子热更新(服务发现驱动):合并后路由总数 {} (base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条)",
+            "网关状态已原子热更新({}):合并后路由总数 {} (base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条)",
+            context,
             merged_count,
             base_routes_count,
             discovered_count,
