@@ -20,25 +20,14 @@ use crate::service::{ApiResponse, AppState, Session};
 // ==================== 宏与辅助工具 ====================
 
 macro_rules! load_config_or_err {
-    ($state:expr, $data_fallback:expr) => {
+    ($state:expr) => {
         match $state.config_source.load_config().await {
             Ok(cfg) => cfg,
             Err(e) => {
                 log::error!("读取动态配置失败: {:?}", e);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiResponse {
-                        code: 500,
-                        data: $data_fallback,
-                        message: format!("读取动态配置失败: {}", e),
-                    }),
-                )
-                    .into_response();
+                return internal_server_error(format!("读取动态配置失败: {}", e));
             }
         }
-    };
-    ($state:expr) => {
-        load_config_or_err!($state, ())
     };
 }
 
@@ -51,15 +40,7 @@ macro_rules! save_config_or_err {
             }
             Err(e) => {
                 log::error!("保存动态配置失败: {:?}", e);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiResponse {
-                        code: 500,
-                        data: (),
-                        message: format!("保存动态配置失败: {}", e),
-                    }),
-                )
-                    .into_response();
+                return internal_server_error(format!("保存动态配置失败: {}", e));
             }
         }
     };
@@ -153,17 +134,34 @@ fn session_ttl(remember: bool) -> Duration {
     }
 }
 
-/// 构造 401 未认证响应。
-fn unauthorized(message: &str) -> Response {
+// ==================== 统一的错误响应生成器 ====================
+
+fn error_response(status: StatusCode, code: u16, message: impl Into<String>) -> Response {
     (
-        StatusCode::UNAUTHORIZED,
+        status,
         Json(ApiResponse {
-            code: 401,
+            code,
             data: (),
-            message: message.to_string(),
+            message: message.into(),
         }),
     )
         .into_response()
+}
+
+fn bad_request(message: impl Into<String>) -> Response {
+    error_response(StatusCode::BAD_REQUEST, 400, message)
+}
+
+fn unauthorized(message: impl Into<String>) -> Response {
+    error_response(StatusCode::UNAUTHORIZED, 401, message)
+}
+
+fn not_found(message: impl Into<String>) -> Response {
+    error_response(StatusCode::NOT_FOUND, 404, message)
+}
+
+fn internal_server_error(message: impl Into<String>) -> Response {
+    error_response(StatusCode::INTERNAL_SERVER_ERROR, 500, message)
 }
 
 /// 认证中间件:校验 Authorization: Bearer <token>,通过后注入 [`CurrentUser`]。
@@ -240,15 +238,7 @@ pub async fn login_handler(
             )
                 .into_response()
         }
-        None => (
-            StatusCode::BAD_REQUEST,
-            Json(ApiResponse {
-                code: 400,
-                data: (),
-                message: "用户名或密码错误".to_string(),
-            }),
-        )
-            .into_response(),
+        None => bad_request("用户名或密码错误"),
     }
 }
 
@@ -311,29 +301,13 @@ pub async fn create_route(
     let mut config = load_config_or_err!(state);
 
     if config.routes.iter().any(|r| r.id == payload.name) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ApiResponse {
-                code: 400,
-                data: (),
-                message: format!("路由名称 [{}] 已存在", payload.name),
-            }),
-        )
-            .into_response();
+        return bad_request(format!("路由名称 [{}] 已存在", payload.name));
     }
 
     let route_def = match frontend_to_route_def(&payload) {
         Ok(def) => def,
         Err(err_msg) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiResponse {
-                    code: 400,
-                    data: (),
-                    message: err_msg,
-                }),
-            )
-                .into_response();
+            return bad_request(err_msg);
         }
     };
 
@@ -355,30 +329,14 @@ pub async fn update_route(
     let idx = match config.routes.iter().position(|r| r.id == route_id) {
         Some(i) => i,
         None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(ApiResponse {
-                    code: 404,
-                    data: (),
-                    message: format!("未找到要修改的路由: {}", route_id),
-                }),
-            )
-                .into_response();
+            return not_found(format!("未找到要修改的路由: {}", route_id));
         }
     };
 
     let mut route_def = match frontend_to_route_def(&payload) {
         Ok(def) => def,
         Err(err_msg) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiResponse {
-                    code: 400,
-                    data: (),
-                    message: err_msg,
-                }),
-            )
-                .into_response();
+            return bad_request(err_msg);
         }
     };
 
@@ -404,15 +362,7 @@ pub async fn delete_route(
     config.routes.retain(|r| r.id != route_id);
 
     if config.routes.len() == original_len {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(ApiResponse {
-                code: 404,
-                data: (),
-                message: format!("未找到要删除的路由: {}", route_id),
-            }),
-        )
-            .into_response();
+        return not_found(format!("未找到要删除的路由: {}", route_id));
     }
 
     save_config_or_err!(state, &config);
@@ -477,15 +427,7 @@ pub async fn update_route_plugin(
     let route = match config.routes.iter_mut().find(|r| r.id == route_id) {
         Some(r) => r,
         None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(ApiResponse {
-                    code: 404,
-                    data: (),
-                    message: format!("未找到路由: {}", route_id),
-                }),
-            )
-                .into_response();
+            return not_found(format!("未找到路由: {}", route_id));
         }
     };
 
@@ -770,15 +712,7 @@ pub async fn update_global_plugin(
             match serde_yaml::from_str::<serde_json::Value>(&payload.config_yaml) {
                 Ok(v) => Some(v),
                 Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(ApiResponse {
-                            code: 400,
-                            data: (),
-                            message: format!("YAML 格式解析失败: {}", e),
-                        }),
-                    )
-                        .into_response();
+                    return bad_request(format!("YAML 格式解析失败: {}", e));
                 }
             }
         };
@@ -838,15 +772,7 @@ pub async fn create_domain(
     // 检查绑定的证书是否存在
     if let Some(cert_id) = &payload.certIdentifier {
         if !cert_id.is_empty() && !config.certificates.iter().any(|c| &c.id == cert_id) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ApiResponse {
-                    code: 400,
-                    data: (),
-                    message: format!("关联证书 [{}] 不存在", cert_id),
-                }),
-            )
-                .into_response();
+            return bad_request(format!("关联证书 [{}] 不存在", cert_id));
         }
     }
 
@@ -961,15 +887,7 @@ pub async fn delete_tls_certificate(
         .iter()
         .any(|d| d.certificate_id.as_ref() == Some(&id))
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ApiResponse {
-                code: 400,
-                data: (),
-                message: "无法删除此证书：当前仍有域名与其绑定，请先修改域名的证书关联".to_string(),
-            }),
-        )
-            .into_response();
+        return bad_request("无法删除此证书：当前仍有域名与其绑定，请先修改域名的证书关联");
     }
 
     config.certificates.retain(|c| c.id != id);
