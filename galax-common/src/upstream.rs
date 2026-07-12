@@ -1,0 +1,171 @@
+use serde::{Deserialize, Serialize};
+
+/// 统一上游协议类型，数据面、控制台和 YAML 配置共享
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamProtocol {
+    /// 常规 HTTP/1.1 协议 (序列化为 "http"，反序列化时通过别名支持 "http1")
+    #[default]
+    #[serde(rename = "http", alias = "http1")]
+    Http,
+    /// 高性能 HTTP/2 协议 (序列化为 "h2"，反序列化时通过别名支持 "http2")
+    #[serde(rename = "h2", alias = "http2")]
+    Http2,
+    /// WebSocket 协议 (序列化为 "websocket", 反序列化时通过别名支持 "ws")
+    #[serde(rename = "websocket", alias = "ws")]
+    WebSocket,
+}
+
+/// 目标后端服务类型及协议配置
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpstreamTarget {
+    /// 负载均衡模式
+    LoadBalance {
+        service_name: String,
+        is_tls: bool,
+        protocol: UpstreamProtocol,
+    },
+    /// 静态主机直连模式
+    Direct {
+        host: String,
+        is_tls: bool,
+        protocol: UpstreamProtocol,
+    },
+}
+
+struct TargetScheme {
+    prefix: &'static str,
+    is_lb: bool,
+    is_tls: bool,
+    protocol: UpstreamProtocol,
+}
+
+const SCHEMES: &[TargetScheme] = &[
+    TargetScheme {
+        prefix: "lb:ws://",
+        is_lb: true,
+        is_tls: false,
+        protocol: UpstreamProtocol::WebSocket,
+    },
+    TargetScheme {
+        prefix: "lb:wss://",
+        is_lb: true,
+        is_tls: true,
+        protocol: UpstreamProtocol::WebSocket,
+    },
+    TargetScheme {
+        prefix: "lb:h2c://",
+        is_lb: true,
+        is_tls: false,
+        protocol: UpstreamProtocol::Http2,
+    },
+    TargetScheme {
+        prefix: "lb:h2://",
+        is_lb: true,
+        is_tls: true,
+        protocol: UpstreamProtocol::Http2,
+    },
+    TargetScheme {
+        prefix: "lb://",
+        is_lb: true,
+        is_tls: false,
+        protocol: UpstreamProtocol::Http,
+    },
+    TargetScheme {
+        prefix: "lbs://",
+        is_lb: true,
+        is_tls: true,
+        protocol: UpstreamProtocol::Http,
+    },
+    TargetScheme {
+        prefix: "ws://",
+        is_lb: false,
+        is_tls: false,
+        protocol: UpstreamProtocol::WebSocket,
+    },
+    TargetScheme {
+        prefix: "wss://",
+        is_lb: false,
+        is_tls: true,
+        protocol: UpstreamProtocol::WebSocket,
+    },
+    TargetScheme {
+        prefix: "h2c://",
+        is_lb: false,
+        is_tls: false,
+        protocol: UpstreamProtocol::Http2,
+    },
+    TargetScheme {
+        prefix: "h2://",
+        is_lb: false,
+        is_tls: true,
+        protocol: UpstreamProtocol::Http2,
+    },
+    TargetScheme {
+        prefix: "https://",
+        is_lb: false,
+        is_tls: true,
+        protocol: UpstreamProtocol::Http,
+    },
+];
+
+impl UpstreamTarget {
+    /// 从 URI 字符串解析目标类型、TLS 配置与协议类型
+    pub fn parse(uri: &str) -> Self {
+        for scheme in SCHEMES {
+            if let Some(rest) = uri.strip_prefix(scheme.prefix) {
+                if scheme.is_lb {
+                    return Self::LoadBalance {
+                        service_name: rest.to_string(),
+                        is_tls: scheme.is_tls,
+                        protocol: scheme.protocol,
+                    };
+                } else {
+                    return Self::Direct {
+                        host: rest.to_string(),
+                        is_tls: scheme.is_tls,
+                        protocol: scheme.protocol,
+                    };
+                }
+            }
+        }
+        // 兜底为普通 http:// 直连
+        let host = uri.strip_prefix("http://").unwrap_or(uri).to_string();
+        Self::Direct {
+            host,
+            is_tls: false,
+            protocol: UpstreamProtocol::Http,
+        }
+    }
+
+    /// 根据配置反向获取对应的 URI 前缀 (例如 "lb:ws://")
+    pub fn get_prefix(is_lb: bool, protocol: UpstreamProtocol, is_tls: bool) -> &'static str {
+        for scheme in SCHEMES {
+            if scheme.is_lb == is_lb && scheme.protocol == protocol && scheme.is_tls == is_tls {
+                return scheme.prefix;
+            }
+        }
+        if is_lb { "lb://" } else { "http://" }
+    }
+
+    /// 获取是否为 TLS 加密模式
+    pub fn is_tls(&self) -> bool {
+        match self {
+            Self::LoadBalance { is_tls, .. } | Self::Direct { is_tls, .. } => *is_tls,
+        }
+    }
+
+    /// 获取是否为负载均衡服务自发现模式
+    pub fn is_lb(&self) -> bool {
+        matches!(self, Self::LoadBalance { .. })
+    }
+
+    /// 获取是否为 WebSocket 协议模式
+    pub fn is_ws(&self) -> bool {
+        match self {
+            Self::LoadBalance { protocol, .. } | Self::Direct { protocol, .. } => {
+                *protocol == UpstreamProtocol::WebSocket
+            }
+        }
+    }
+}

@@ -1,0 +1,92 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// 预编译的正则表达式。
+#[derive(Debug, Clone)]
+pub struct RegexSpec {
+    /// 原始正则字符串(用于序列化回写与诊断信息)
+    pattern: String,
+    /// 已编译的正则
+    re: Regex,
+}
+
+impl RegexSpec {
+    /// 用正则字符串构造,非法时返回错误。供测试与编程式构造使用。
+    pub fn new(pattern: &str) -> anyhow::Result<Self> {
+        let re = Regex::new(pattern)
+            .map_err(|e| anyhow::anyhow!("请求头正则编译失败 [{}]: {}", pattern, e))?;
+        Ok(Self {
+            pattern: pattern.to_string(),
+            re,
+        })
+    }
+
+    /// 判断是否匹配。
+    pub fn is_match(&self, actual: &str) -> bool {
+        self.re.is_match(actual)
+    }
+}
+
+impl Serialize for RegexSpec {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.pattern)
+    }
+}
+
+impl<'de> Deserialize<'de> for RegexSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let pattern = String::deserialize(deserializer)?;
+        let re = Regex::new(&pattern).map_err(|e| {
+            serde::de::Error::custom(format!("请求头正则编译失败 [{}]: {}", pattern, e))
+        })?;
+        Ok(Self { pattern, re })
+    }
+}
+
+/// 单个请求头的值匹配规则。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "match", content = "value", rename_all = "lowercase")]
+pub enum HeaderMatch {
+    /// 精确相等
+    Exact(String),
+    /// 前缀匹配
+    Prefix(String),
+    /// 正则匹配(已预编译)
+    Regex(RegexSpec),
+}
+
+impl HeaderMatch {
+    /// 判断实际请求头值是否匹配本规则。
+    pub fn matches(&self, actual: &str) -> bool {
+        match self {
+            HeaderMatch::Exact(v) => actual == v,
+            HeaderMatch::Prefix(v) => actual.starts_with(v),
+            HeaderMatch::Regex(re) => re.is_match(actual),
+        }
+    }
+}
+
+/// 路由断言集合,对应 YAML 中 `predicates` 段。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Predicates {
+    /// 路径模式列表,例如 `["/api/v1/**", "/api/v2/**"]`,多条 OR。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<Vec<String>>,
+    /// HTTP 方法列表,例如 `["GET", "POST"]`,多条 OR,大小写不敏感。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<Vec<String>>,
+    /// 请求头匹配映射,键为请求头名,值为匹配规则;多个键值对 AND。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<HashMap<String, HeaderMatch>>,
+    /// 域名匹配列表，例如 `["api.example.com", "*.example.com"]`，多条 OR。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Vec<String>>,
+}
