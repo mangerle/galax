@@ -116,7 +116,7 @@ pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendR
     let scheme_str = match protocol {
         UpstreamProtocol::Http => "http".to_string(),
         UpstreamProtocol::Http2 => "h2".to_string(),
-        UpstreamProtocol::Websocket => "websocket".to_string(),
+        UpstreamProtocol::WebSocket => "websocket".to_string(),
     };
 
     FrontendRoute {
@@ -132,7 +132,7 @@ pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendR
         upstream_type,
         service_name,
         direct_host,
-        is_websocket: protocol == UpstreamProtocol::Websocket,
+        is_websocket: protocol == UpstreamProtocol::WebSocket,
         scheme: Some(scheme_str),
         tls: Some(is_tls),
     }

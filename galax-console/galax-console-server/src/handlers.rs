@@ -625,7 +625,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
                 let s_str = match svc_conf.scheme {
                     galax_config::UpstreamProtocol::Http => "http",
                     galax_config::UpstreamProtocol::Http2 => "h2",
-                    galax_config::UpstreamProtocol::Websocket => "websocket",
+                    galax_config::UpstreamProtocol::WebSocket => "websocket",
                 };
                 (
                     svc_conf.lb_policy.clone(),
@@ -671,7 +671,7 @@ pub async fn update_service_config(
 
     let scheme_enum = match payload.scheme.as_deref() {
         Some("h2") => galax_config::UpstreamProtocol::Http2,
-        Some("websocket") => galax_config::UpstreamProtocol::Websocket,
+        Some("websocket") => galax_config::UpstreamProtocol::WebSocket,
         _ => galax_config::UpstreamProtocol::Http,
     };
 

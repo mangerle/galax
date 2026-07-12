@@ -112,7 +112,7 @@ pub enum UpstreamProtocol {
     Http2,
     /// WebSocket 协议 (序列化为 "websocket", 反序列化时通过别名支持 "ws")
     #[serde(rename = "websocket", alias = "ws")]
-    Websocket,
+    WebSocket,
 }
 
 /// 目标后端服务类型及协议配置
@@ -144,13 +144,13 @@ const SCHEMES: &[TargetScheme] = &[
         prefix: "lb:ws://",
         is_lb: true,
         is_tls: false,
-        protocol: UpstreamProtocol::Websocket,
+        protocol: UpstreamProtocol::WebSocket,
     },
     TargetScheme {
         prefix: "lb:wss://",
         is_lb: true,
         is_tls: true,
-        protocol: UpstreamProtocol::Websocket,
+        protocol: UpstreamProtocol::WebSocket,
     },
     TargetScheme {
         prefix: "lb:h2c://",
@@ -180,13 +180,13 @@ const SCHEMES: &[TargetScheme] = &[
         prefix: "ws://",
         is_lb: false,
         is_tls: false,
-        protocol: UpstreamProtocol::Websocket,
+        protocol: UpstreamProtocol::WebSocket,
     },
     TargetScheme {
         prefix: "wss://",
         is_lb: false,
         is_tls: true,
-        protocol: UpstreamProtocol::Websocket,
+        protocol: UpstreamProtocol::WebSocket,
     },
     TargetScheme {
         prefix: "h2c://",
@@ -263,7 +263,7 @@ impl UpstreamTarget {
     pub fn is_ws(&self) -> bool {
         match self {
             Self::LoadBalance { protocol, .. } | Self::Direct { protocol, .. } => {
-                *protocol == UpstreamProtocol::Websocket
+                *protocol == UpstreamProtocol::WebSocket
             }
         }
     }
