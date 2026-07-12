@@ -957,7 +957,7 @@ const handleRpcYamlBlur = () => {
 };
 
 // 路由插件各专属表单状态
-const rpcHeadersFormState = reactive({ items: [] as { key: string; value: string }[] });
+
 const rpcHeaderRulesFormState = reactive({
   rules: [] as { action: string; target: string; name: string; value?: string }[]
 });
@@ -981,7 +981,7 @@ const rpcRateLimitFormState = reactive({
   rejected_status: 429, rejected_message: '{"error": "Too Many Requests"}'
 });
 const rpcRedirectFormState = reactive({ status: 302, location: '' });
-const rpcRemoveHeaderFormState = reactive({ keys: [] as string[] });
+
 const rpcRequestIdFormState = reactive({ header_name: 'X-Request-ID', algorithm: 'uuid' });
 const rpcSizeLimitFormState = reactive({ max_size: 1048576 });
 

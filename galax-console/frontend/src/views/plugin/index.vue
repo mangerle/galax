@@ -438,9 +438,7 @@ const activeTabKey = ref('form');
 const isYamlValid = ref(true);
 
 // 各类网关插件的表单响应式状态
-const headersFormState = reactive({
-  items: [] as { key: string; value: string }[]
-});
+
 
 const apiSignatureFormState = reactive({
   clock_skew_seconds: 300,
@@ -493,9 +491,7 @@ const redirectFormState = reactive({
   location: ''
 });
 
-const removeHeadersFormState = reactive({
-  keys: [] as string[]
-});
+
 
 const requestIdFormState = reactive({
   header_name: 'X-Request-ID',
@@ -778,15 +774,6 @@ const syncFormToYaml = () => {
   }
 };
 
-const addHeaderItem = () => {
-  headersFormState.items.push({ key: '', value: '' });
-  syncFormToYaml();
-};
-
-const removeHeaderItem = (index: number) => {
-  headersFormState.items.splice(index, 1);
-  syncFormToYaml();
-};
 
 const addHeaderRule = () => {
   headerRulesFormState.rules.push({ action: 'add', target: 'request', name: '', value: '' });
