@@ -75,12 +75,6 @@ impl RouteRegistry {
         let route_id = matched.value;
         let route = self.routes.get(route_id)?;
 
-        // 提取 matchit 的路径参数，存入 params（优化为零哈希开销的紧凑 Vec 存储）
-        let mut params = Vec::with_capacity(matched.params.len());
-        for (k, v) in matched.params.iter() {
-            params.push((k.to_string(), v.to_string()));
-        }
-
         // 2. 二次过滤:Method(多条 OR,命中任一即通过)与 Header(多键值 AND,全部满足)。
         //    Path 已在第一步通过 matchit 校验,此处不再检查。
 
@@ -138,7 +132,14 @@ impl RouteRegistry {
             }
         }
 
+        // 提取 matchit 的路径参数，存入 params（优化为零哈希开销的紧凑 Vec 存储，移至此处延迟分配）
+        let mut params = Vec::with_capacity(matched.params.len());
+        for (k, v) in matched.params.iter() {
+            params.push((k.to_string(), v.to_string()));
+        }
+
         Some((route, params))
+
     }
 
     /// 获取所有的路由列表。
