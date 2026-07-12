@@ -1009,6 +1009,80 @@ pub async fn delete_tls_certificate(
     (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
+fn get_label(label_map: &std::collections::HashMap<&str, &str>, key: &str) -> String {
+    label_map.get(key).copied().unwrap_or_default().to_string()
+}
+
+fn get_gauge_i64(m: &prometheus::proto::Metric) -> i64 {
+    m.get_gauge().get_value() as i64
+}
+
+fn get_gauge_u64(m: &prometheus::proto::Metric) -> u64 {
+    m.get_gauge().get_value() as u64
+}
+
+fn get_counter_u64(m: &prometheus::proto::Metric) -> u64 {
+    m.get_counter().get_value() as u64
+}
+
+fn parse_request_metric(
+    m: &prometheus::proto::Metric,
+    label_map: &std::collections::HashMap<&str, &str>,
+) -> RequestMetric {
+    RequestMetric {
+        route: get_label(label_map, "route"),
+        method: get_label(label_map, "method"),
+        status: get_label(label_map, "status"),
+        value: m.get_counter().get_value() as u64,
+    }
+}
+
+fn parse_upstream_error_metric(
+    m: &prometheus::proto::Metric,
+    label_map: &std::collections::HashMap<&str, &str>,
+) -> UpstreamErrorMetric {
+    UpstreamErrorMetric {
+        route: get_label(label_map, "route"),
+        error_type: get_label(label_map, "error_type"),
+        value: m.get_counter().get_value() as u64,
+    }
+}
+
+fn parse_plugin_short_circuit_metric(
+    m: &prometheus::proto::Metric,
+    label_map: &std::collections::HashMap<&str, &str>,
+) -> PluginShortCircuitMetric {
+    PluginShortCircuitMetric {
+        route: get_label(label_map, "route"),
+        plugin: get_label(label_map, "plugin"),
+        status: get_label(label_map, "status"),
+        value: m.get_counter().get_value() as u64,
+    }
+}
+
+fn parse_request_duration_metric(
+    m: &prometheus::proto::Metric,
+    label_map: &std::collections::HashMap<&str, &str>,
+) -> RequestDurationMetric {
+    let route = get_label(label_map, "route");
+    let method = get_label(label_map, "method");
+    let hist = m.get_histogram();
+    let count = hist.get_sample_count();
+    let sum = hist.get_sample_sum();
+    let avg_duration_ms = if count > 0 {
+        (sum / count as f64) * 1000.0
+    } else {
+        0.0
+    };
+    RequestDurationMetric {
+        route,
+        method,
+        count,
+        sum,
+        avg_duration_ms,
+    }
+}
+
 pub async fn metrics_handler() -> impl IntoResponse {
     let metric_families = prometheus::gather();
 
@@ -1037,127 +1111,46 @@ pub async fn metrics_handler() -> impl IntoResponse {
 
             match name {
                 "galax_active_requests" => {
-                    active_requests = m.get_gauge().get_value() as i64;
+                    active_requests = get_gauge_i64(m);
                 }
                 "galax_ws_active_connections" => {
-                    ws_active_connections = m.get_gauge().get_value() as i64;
+                    ws_active_connections = get_gauge_i64(m);
                 }
                 "galax_routes_count" => {
-                    routes_count = m.get_gauge().get_value() as i64;
+                    routes_count = get_gauge_i64(m);
                 }
                 "galax_config_rebuild_failures" => {
-                    config_rebuild_failures = m.get_counter().get_value() as u64;
+                    config_rebuild_failures = get_counter_u64(m);
                 }
                 "galax_route_match_failures_total" => {
-                    route_match_failures = m.get_counter().get_value() as u64;
+                    route_match_failures = get_counter_u64(m);
                 }
                 "process_cpu_seconds_total" => {
                     cpu_seconds_total = m.get_counter().get_value();
                 }
                 "process_resident_memory_bytes" => {
-                    memory_resident_bytes = m.get_gauge().get_value() as u64;
+                    memory_resident_bytes = get_gauge_u64(m);
                 }
                 "process_virtual_memory_bytes" => {
-                    memory_virtual_bytes = m.get_gauge().get_value() as u64;
+                    memory_virtual_bytes = get_gauge_u64(m);
                 }
                 "process_open_fds" => {
-                    open_fds = m.get_gauge().get_value() as u64;
+                    open_fds = get_gauge_u64(m);
                 }
                 "process_max_fds" => {
-                    max_fds = m.get_gauge().get_value() as u64;
+                    max_fds = get_gauge_u64(m);
                 }
                 "galax_requests_total" => {
-                    let route = label_map
-                        .get("route")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let method = label_map
-                        .get("method")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let status = label_map
-                        .get("status")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let value = m.get_counter().get_value() as u64;
-                    requests_total.push(RequestMetric {
-                        route,
-                        method,
-                        status,
-                        value,
-                    });
+                    requests_total.push(parse_request_metric(m, &label_map));
                 }
                 "galax_upstream_errors_total" => {
-                    let route = label_map
-                        .get("route")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let error_type = label_map
-                        .get("error_type")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let value = m.get_counter().get_value() as u64;
-                    upstream_errors.push(UpstreamErrorMetric {
-                        route,
-                        error_type,
-                        value,
-                    });
+                    upstream_errors.push(parse_upstream_error_metric(m, &label_map));
                 }
                 "galax_plugin_short_circuits_total" => {
-                    let route = label_map
-                        .get("route")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let plugin = label_map
-                        .get("plugin")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let status = label_map
-                        .get("status")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let value = m.get_counter().get_value() as u64;
-                    plugin_short_circuits.push(PluginShortCircuitMetric {
-                        route,
-                        plugin,
-                        status,
-                        value,
-                    });
+                    plugin_short_circuits.push(parse_plugin_short_circuit_metric(m, &label_map));
                 }
                 "galax_request_duration_seconds" => {
-                    let route = label_map
-                        .get("route")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let method = label_map
-                        .get("method")
-                        .cloned()
-                        .unwrap_or_default()
-                        .to_string();
-                    let hist = m.get_histogram();
-                    let count = hist.get_sample_count();
-                    let sum = hist.get_sample_sum();
-                    let avg_duration_ms = if count > 0 {
-                        (sum / count as f64) * 1000.0
-                    } else {
-                        0.0
-                    };
-                    request_duration.push(RequestDurationMetric {
-                        route,
-                        method,
-                        count,
-                        sum,
-                        avg_duration_ms,
-                    });
+                    request_duration.push(parse_request_duration_metric(m, &label_map));
                 }
                 _ => {}
             }
