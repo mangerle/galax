@@ -132,87 +132,119 @@ pub enum UpstreamTarget {
     },
 }
 
+struct TargetScheme {
+    prefix: &'static str,
+    is_lb: bool,
+    is_tls: bool,
+    protocol: UpstreamProtocol,
+}
+
+const SCHEMES: &[TargetScheme] = &[
+    TargetScheme {
+        prefix: "lb:ws://",
+        is_lb: true,
+        is_tls: false,
+        protocol: UpstreamProtocol::Websocket,
+    },
+    TargetScheme {
+        prefix: "lb:wss://",
+        is_lb: true,
+        is_tls: true,
+        protocol: UpstreamProtocol::Websocket,
+    },
+    TargetScheme {
+        prefix: "lb:h2c://",
+        is_lb: true,
+        is_tls: false,
+        protocol: UpstreamProtocol::Http2,
+    },
+    TargetScheme {
+        prefix: "lb:h2://",
+        is_lb: true,
+        is_tls: true,
+        protocol: UpstreamProtocol::Http2,
+    },
+    TargetScheme {
+        prefix: "lb://",
+        is_lb: true,
+        is_tls: false,
+        protocol: UpstreamProtocol::Http,
+    },
+    TargetScheme {
+        prefix: "lbs://",
+        is_lb: true,
+        is_tls: true,
+        protocol: UpstreamProtocol::Http,
+    },
+    TargetScheme {
+        prefix: "ws://",
+        is_lb: false,
+        is_tls: false,
+        protocol: UpstreamProtocol::Websocket,
+    },
+    TargetScheme {
+        prefix: "wss://",
+        is_lb: false,
+        is_tls: true,
+        protocol: UpstreamProtocol::Websocket,
+    },
+    TargetScheme {
+        prefix: "h2c://",
+        is_lb: false,
+        is_tls: false,
+        protocol: UpstreamProtocol::Http2,
+    },
+    TargetScheme {
+        prefix: "h2://",
+        is_lb: false,
+        is_tls: true,
+        protocol: UpstreamProtocol::Http2,
+    },
+    TargetScheme {
+        prefix: "https://",
+        is_lb: false,
+        is_tls: true,
+        protocol: UpstreamProtocol::Http,
+    },
+];
+
 impl UpstreamTarget {
     /// 从 URI 字符串解析目标类型、TLS 配置与协议类型
     pub fn parse(uri: &str) -> Self {
-        // 1. 负载均衡模式解析 (lb://, lbs://, lb:h2c://, lb:h2://, lb:ws://, lb:wss://)
-        if let Some(service_name) = uri.strip_prefix("lb:ws://") {
-            Self::LoadBalance {
-                service_name: service_name.to_string(),
-                is_tls: false,
-                protocol: UpstreamProtocol::Websocket,
-            }
-        } else if let Some(service_name) = uri.strip_prefix("lb:wss://") {
-            Self::LoadBalance {
-                service_name: service_name.to_string(),
-                is_tls: true,
-                protocol: UpstreamProtocol::Websocket,
-            }
-        } else if let Some(service_name) = uri.strip_prefix("lb:h2c://") {
-            Self::LoadBalance {
-                service_name: service_name.to_string(),
-                is_tls: false,
-                protocol: UpstreamProtocol::Http2,
-            }
-        } else if let Some(service_name) = uri.strip_prefix("lb:h2://") {
-            Self::LoadBalance {
-                service_name: service_name.to_string(),
-                is_tls: true,
-                protocol: UpstreamProtocol::Http2,
-            }
-        } else if let Some(service_name) = uri.strip_prefix("lb://") {
-            Self::LoadBalance {
-                service_name: service_name.to_string(),
-                is_tls: false,
-                protocol: UpstreamProtocol::Http,
-            }
-        } else if let Some(service_name) = uri.strip_prefix("lbs://") {
-            Self::LoadBalance {
-                service_name: service_name.to_string(),
-                is_tls: true,
-                protocol: UpstreamProtocol::Http,
+        for scheme in SCHEMES {
+            if let Some(rest) = uri.strip_prefix(scheme.prefix) {
+                if scheme.is_lb {
+                    return Self::LoadBalance {
+                        service_name: rest.to_string(),
+                        is_tls: scheme.is_tls,
+                        protocol: scheme.protocol,
+                    };
+                } else {
+                    return Self::Direct {
+                        host: rest.to_string(),
+                        is_tls: scheme.is_tls,
+                        protocol: scheme.protocol,
+                    };
+                }
             }
         }
-        // 2. 静态主机直连模式解析 (http://, https://, h2c://, h2://, ws://, wss://)
-        else if let Some(host) = uri.strip_prefix("ws://") {
-            Self::Direct {
-                host: host.to_string(),
-                is_tls: false,
-                protocol: UpstreamProtocol::Websocket,
-            }
-        } else if let Some(host) = uri.strip_prefix("wss://") {
-            Self::Direct {
-                host: host.to_string(),
-                is_tls: true,
-                protocol: UpstreamProtocol::Websocket,
-            }
-        } else if let Some(host) = uri.strip_prefix("h2c://") {
-            Self::Direct {
-                host: host.to_string(),
-                is_tls: false,
-                protocol: UpstreamProtocol::Http2,
-            }
-        } else if let Some(host) = uri.strip_prefix("h2://") {
-            Self::Direct {
-                host: host.to_string(),
-                is_tls: true,
-                protocol: UpstreamProtocol::Http2,
-            }
-        } else if let Some(host) = uri.strip_prefix("https://") {
-            Self::Direct {
-                host: host.to_string(),
-                is_tls: true,
-                protocol: UpstreamProtocol::Http,
-            }
-        } else {
-            // 兜底为普通 http:// 直连
-            let host = uri.strip_prefix("http://").unwrap_or(uri).to_string();
-            Self::Direct {
-                host,
-                is_tls: false,
-                protocol: UpstreamProtocol::Http,
+        // 兜底为普通 http:// 直连
+        let host = uri.strip_prefix("http://").unwrap_or(uri).to_string();
+        Self::Direct {
+            host,
+            is_tls: false,
+            protocol: UpstreamProtocol::Http,
+        }
+    }
+
+    /// 根据配置反向获取对应的 URI 前缀 (例如 "lb:ws://")
+    pub fn get_prefix(is_lb: bool, protocol: UpstreamProtocol, is_tls: bool) -> &'static str {
+        for scheme in SCHEMES {
+            if scheme.is_lb == is_lb && scheme.protocol == protocol && scheme.is_tls == is_tls {
+                return scheme.prefix;
             }
         }
+        if is_lb { "lb://" } else { "http://" }
     }
 
     /// 获取是否为 TLS 加密模式

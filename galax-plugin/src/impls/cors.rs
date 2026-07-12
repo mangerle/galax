@@ -143,7 +143,11 @@ impl GatewayPlugin for CorsPlugin {
                 })
             } else {
                 log::warn!("Cors 插件拦截 OPTIONS 预检请求: Origin 不在允许列表中");
-                Ok(PluginAction::reject(400, "Bad Request", "CORS Origin 验证失败"))
+                Ok(PluginAction::reject(
+                    400,
+                    "Bad Request",
+                    "CORS Origin 验证失败",
+                ))
             };
         }
 

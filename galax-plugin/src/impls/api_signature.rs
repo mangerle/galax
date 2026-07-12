@@ -65,7 +65,8 @@ impl GatewayPlugin for ApiSignaturePlugin {
             Err(action) => return Ok(action),
         };
 
-        let timestamp_str = match require_header(headers, "X-Timestamp", "缺少 X-Timestamp 时间戳") {
+        let timestamp_str = match require_header(headers, "X-Timestamp", "缺少 X-Timestamp 时间戳")
+        {
             Ok(v) => v,
             Err(action) => return Ok(action),
         };
@@ -78,7 +79,11 @@ impl GatewayPlugin for ApiSignaturePlugin {
                     "ApiSignature 插件拦截: X-Timestamp 格式无效 [{}]",
                     timestamp_str
                 );
-                return Ok(PluginAction::reject(400, "Bad Request", "X-Timestamp 格式无效"));
+                return Ok(PluginAction::reject(
+                    400,
+                    "Bad Request",
+                    "X-Timestamp 格式无效",
+                ));
             }
         };
 
@@ -147,7 +152,11 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 expected_signature,
                 signature
             );
-            return Ok(PluginAction::reject(401, "Unauthorized", "API 签名验证不通过"));
+            return Ok(PluginAction::reject(
+                401,
+                "Unauthorized",
+                "API 签名验证不通过",
+            ));
         }
 
         Ok(PluginAction::Continue)

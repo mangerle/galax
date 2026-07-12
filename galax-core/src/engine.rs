@@ -6,11 +6,11 @@ use std::time::Duration;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 
+use galax_config::DynamicConfig;
 use galax_config::startup::TimeoutConfig;
-use galax_config::{DynamicConfig, UpstreamProtocol};
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{GatewayPlugin, create_plugin};
-use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry};
+use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry, UpstreamTarget};
 
 /// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
 pub struct GatewayState {
@@ -149,14 +149,7 @@ fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<Route
         let service_cfg = base.services.get(svc);
         let scheme = service_cfg.map(|s| s.scheme).unwrap_or_default();
         let tls = service_cfg.map(|s| s.tls).unwrap_or_default();
-        let target_uri = match (scheme, tls) {
-            (UpstreamProtocol::Http, false) => format!("lb://{}", svc),
-            (UpstreamProtocol::Http, true) => format!("lbs://{}", svc),
-            (UpstreamProtocol::Http2, false) => format!("lb:h2c://{}", svc),
-            (UpstreamProtocol::Http2, true) => format!("lb:h2://{}", svc),
-            (UpstreamProtocol::Websocket, false) => format!("lb:ws://{}", svc),
-            (UpstreamProtocol::Websocket, true) => format!("lb:wss://{}", svc),
-        };
+        let target_uri = format!("{}{}", UpstreamTarget::get_prefix(true, scheme, tls), svc);
         if existing_uris.contains(target_uri.as_str()) {
             // 已存在同目标的显式路由,跳过兜底
             continue;
@@ -475,6 +468,7 @@ impl Clone for Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_config::UpstreamProtocol;
     use std::collections::BTreeMap;
 
     // ====================== merge_routes 单测 ======================
