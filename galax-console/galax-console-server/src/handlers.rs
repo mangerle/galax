@@ -74,39 +74,9 @@ struct BuiltInPluginMeta {
 
 const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
     BuiltInPluginMeta {
-        name: "AddRequestHeader",
-        title: "添加请求头 (AddRequestHeader)",
-        description: "在请求向下游转发前，向请求中添加指定的 HTTP 请求头。",
-        category: "traffic",
-    },
-    BuiltInPluginMeta {
-        name: "AddResponseHeader",
-        title: "添加响应头 (AddResponseHeader)",
-        description: "向客户端返回的响应中添加指定的 HTTP 响应头。",
-        category: "traffic",
-    },
-    BuiltInPluginMeta {
-        name: "SetRequestHeader",
-        title: "设置请求头 (SetRequestHeader)",
-        description: "设置请求中指定的 HTTP 请求头，若存在则直接覆盖旧值。",
-        category: "traffic",
-    },
-    BuiltInPluginMeta {
-        name: "SetResponseHeader",
-        title: "设置响应头 (SetResponseHeader)",
-        description: "设置返回响应中指定的 HTTP 响应头，若存在则直接覆盖旧值。",
-        category: "traffic",
-    },
-    BuiltInPluginMeta {
-        name: "RemoveRequestHeader",
-        title: "删除请求头 (RemoveRequestHeader)",
-        description: "转发请求到下游前，在请求中删除指定的 HTTP 请求头。",
-        category: "traffic",
-    },
-    BuiltInPluginMeta {
-        name: "RemoveResponseHeader",
-        title: "删除响应头 (RemoveResponseHeader)",
-        description: "向客户端返回响应前，在响应体中删除指定的 HTTP 响应头。",
+        name: "Header",
+        title: "Header 头修饰 (Header)",
+        description: "在请求或响应的不同阶段，进行追加、设置、覆盖或删除 HTTP 头操作。",
         category: "traffic",
     },
     BuiltInPluginMeta {

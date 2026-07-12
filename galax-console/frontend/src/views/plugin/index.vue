@@ -100,31 +100,50 @@
             </div>
             
             <div v-else style="padding-top: 8px">
-              <!-- 统一键值对映射表单 -->
-              <div v-if="['AddRequestHeader', 'AddResponseHeader', 'SetRequestHeader', 'SetResponseHeader'].includes(configDrawerState.plugin?.name)">
-                <div style="font-weight: bold; margin-bottom: 12px">Header 键值对映射：</div>
-                <div v-for="(item, index) in headersFormState.items" :key="index" class="dynamic-form-row">
-                  <a-row :gutter="12" style="align-items: center; margin-bottom: 12px">
-                    <a-col :span="10">
-                      <a-form-item label="Header 键" style="margin-bottom: 0">
-                        <a-input v-model:value="item.key" placeholder="例如: X-Custom-Header" @change="syncFormToYaml" />
-                      </a-form-item>
-                    </a-col>
-                    <a-col :span="11">
-                      <a-form-item label="Header 值" style="margin-bottom: 0">
-                        <a-input v-model:value="item.value" placeholder="例如: value" @change="syncFormToYaml" />
-                      </a-form-item>
-                    </a-col>
-                    <a-col :span="3" style="text-align: center; padding-top: 24px">
-                      <a-button danger type="link" @click="removeHeaderItem(index)">
-                        <template #icon><DeleteOutlined /></template>
-                      </a-button>
-                    </a-col>
-                  </a-row>
+              <!-- Header 统一修饰规则列表 -->
+              <div v-if="configDrawerState.plugin?.name === 'Header'">
+                <div style="font-weight: bold; margin-bottom: 12px">Header 统一修饰规则列表：</div>
+                <div v-for="(rule, index) in headerRulesFormState.rules" :key="index" class="dynamic-form-row">
+                  <a-card size="small" style="margin-bottom: 12px; background-color: #fafafa">
+                    <a-row :gutter="12" style="align-items: center">
+                      <a-col :span="6">
+                        <a-form-item label="作用对象" style="margin-bottom: 0">
+                          <a-select v-model:value="rule.target" style="width: 100%" @change="syncFormToYaml">
+                            <a-select-option value="request">请求头 (Request)</a-select-option>
+                            <a-select-option value="response">响应头 (Response)</a-select-option>
+                          </a-select>
+                        </a-form-item>
+                      </a-col>
+                      <a-col :span="6">
+                        <a-form-item label="操作类型" style="margin-bottom: 0">
+                          <a-select v-model:value="rule.action" style="width: 100%" @change="syncFormToYaml">
+                            <a-select-option value="add">追加 (Add)</a-select-option>
+                            <a-select-option value="set">设置 (Set)</a-select-option>
+                            <a-select-option value="remove">删除 (Remove)</a-select-option>
+                          </a-select>
+                        </a-form-item>
+                      </a-col>
+                      <a-col :span="5">
+                        <a-form-item label="Header 键" style="margin-bottom: 0">
+                          <a-input v-model:value="rule.name" placeholder="键名" @change="syncFormToYaml" />
+                        </a-form-item>
+                      </a-col>
+                      <a-col :span="5">
+                        <a-form-item label="Header 值" style="margin-bottom: 0">
+                          <a-input v-model:value="rule.value" placeholder="值 (Remove时无效)" :disabled="rule.action === 'remove'" @change="syncFormToYaml" />
+                        </a-form-item>
+                      </a-col>
+                      <a-col :span="2" style="text-align: center; padding-top: 24px">
+                        <a-button danger type="link" @click="removeHeaderRule(index)">
+                          <template #icon><DeleteOutlined /></template>
+                        </a-button>
+                      </a-col>
+                    </a-row>
+                  </a-card>
                 </div>
-                <a-button type="dashed" block @click="addHeaderItem" style="margin-top: 8px">
+                <a-button type="dashed" block @click="addHeaderRule" style="margin-top: 8px">
                   <template #icon><PlusOutlined /></template>
-                  添加 Header 项
+                  添加修饰规则
                 </a-button>
               </div>
 
@@ -333,12 +352,7 @@
                 </a-form-item>
               </div>
 
-              <!-- RemoveRequestHeader / RemoveResponseHeader -->
-              <div v-else-if="['RemoveRequestHeader', 'RemoveResponseHeader'].includes(configDrawerState.plugin?.name)">
-                <a-form-item label="要删除的 Header 键列表">
-                  <a-select v-model:value="removeHeadersFormState.keys" mode="tags" style="width: 100%" placeholder="输入要删除的 Header 键并回车，例如: Authorization" @change="syncFormToYaml" />
-                </a-form-item>
-              </div>
+
 
               <!-- RequestId -->
               <div v-else-if="configDrawerState.plugin?.name === 'RequestId'">
@@ -492,6 +506,10 @@ const requestSizeLimitFormState = reactive({
   max_size: 1048576
 });
 
+const headerRulesFormState = reactive({
+  rules: [] as { action: string; target: string; name: string; value?: string }[]
+});
+
 const fetchPlugins = async () => {
   loading.value = true;
   try {
@@ -526,8 +544,8 @@ const showConfigureDrawer = (plugin: any) => {
   
   // 载入默认配置
   let defaultYaml = '';
-  if (['AddRequestHeader', 'AddResponseHeader', 'SetRequestHeader', 'SetResponseHeader'].includes(plugin.name)) {
-    defaultYaml = `headers:\n  X-Custom-Header: value`;
+  if (plugin.name === 'Header') {
+    defaultYaml = `rules:\n  - action: add\n    target: request\n    name: X-Custom-Header\n    value: value`;
   } else if (plugin.name === 'ApiSignature') {
     defaultYaml = `clock_skew_seconds: 300\napp_secrets:\n  my_app_key: my_app_secret`;
   } else if (plugin.name === 'CircuitBreaker') {
@@ -542,8 +560,6 @@ const showConfigureDrawer = (plugin: any) => {
     defaultYaml = `algorithm:\n  type: TokenBucket\n  capacity: 100\n  refill_rate: 10\nkey:\n  type: Ip\nrejected_status: 429\nrejected_message: '{"error": "Too Many Requests", "message": "请求过于频繁,请稍后再试"}'`;
   } else if (plugin.name === 'Redirect') {
     defaultYaml = `status: 302\nlocation: https://example.com`;
-  } else if (['RemoveRequestHeader', 'RemoveResponseHeader'].includes(plugin.name)) {
-    defaultYaml = `keys:\n  - Authorization`;
   } else if (plugin.name === 'RequestId') {
     defaultYaml = `header_name: X-Request-ID\nalgorithm: uuid`;
   } else if (plugin.name === 'RequestSizeLimit') {
@@ -586,8 +602,13 @@ const handleYamlBlur = () => {
 const syncYamlToForm = (yamlStr: string, pluginName: string) => {
   try {
     const obj = jsYaml.load(yamlStr) as any;
-    if (['AddRequestHeader', 'AddResponseHeader', 'SetRequestHeader', 'SetResponseHeader'].includes(pluginName)) {
-      headersFormState.items = Object.entries(obj?.headers || {}).map(([k, v]) => ({ key: k, value: String(v) }));
+    if (pluginName === 'Header') {
+      headerRulesFormState.rules = Array.isArray(obj?.rules) ? obj.rules.map((r: any) => ({
+        action: r.action || 'add',
+        target: r.target || 'request',
+        name: r.name || '',
+        value: r.value !== undefined ? String(r.value) : undefined
+      })) : [];
     } else if (pluginName === 'ApiSignature') {
       apiSignatureFormState.clock_skew_seconds = obj?.clock_skew_seconds ?? 300;
       apiSignatureFormState.app_secrets = Object.entries(obj?.app_secrets || {}).map(([k, v]) => ({ key: k, value: String(v) }));
@@ -634,8 +655,7 @@ const syncYamlToForm = (yamlStr: string, pluginName: string) => {
     } else if (pluginName === 'Redirect') {
       redirectFormState.status = obj?.status ?? 302;
       redirectFormState.location = obj?.location || '';
-    } else if (['RemoveRequestHeader', 'RemoveResponseHeader'].includes(pluginName)) {
-      removeHeadersFormState.keys = Array.isArray(obj?.keys) ? obj.keys : [];
+
     } else if (pluginName === 'RequestId') {
       requestIdFormState.header_name = obj?.header_name ?? 'X-Request-ID';
       requestIdFormState.algorithm = obj?.algorithm ?? 'uuid';
@@ -654,14 +674,20 @@ const syncFormToYaml = () => {
   if (!pluginName || !isYamlValid.value) return;
 
   let obj: any = {};
-  if (['AddRequestHeader', 'AddResponseHeader', 'SetRequestHeader', 'SetResponseHeader'].includes(pluginName)) {
-    const headersMap: Record<string, string> = {};
-    headersFormState.items.forEach(item => {
-      if (item.key.trim()) {
-        headersMap[item.key.trim()] = item.value;
-      }
-    });
-    obj = { headers: headersMap };
+  if (pluginName === 'Header') {
+    obj = {
+      rules: headerRulesFormState.rules.map(rule => {
+        const item: any = {
+          action: rule.action,
+          target: rule.target,
+          name: rule.name.trim()
+        };
+        if (rule.action !== 'remove' && rule.value !== undefined) {
+          item.value = rule.value;
+        }
+        return item;
+      })
+    };
   } else if (pluginName === 'ApiSignature') {
     const secretsMap: Record<string, string> = {};
     apiSignatureFormState.app_secrets.forEach(item => {
@@ -731,10 +757,7 @@ const syncFormToYaml = () => {
       status: redirectFormState.status,
       location: redirectFormState.location
     };
-  } else if (['RemoveRequestHeader', 'RemoveResponseHeader'].includes(pluginName)) {
-    obj = {
-      keys: removeHeadersFormState.keys
-    };
+
   } else if (pluginName === 'RequestId') {
     obj = {
       header_name: requestIdFormState.header_name,
@@ -762,6 +785,16 @@ const addHeaderItem = () => {
 
 const removeHeaderItem = (index: number) => {
   headersFormState.items.splice(index, 1);
+  syncFormToYaml();
+};
+
+const addHeaderRule = () => {
+  headerRulesFormState.rules.push({ action: 'add', target: 'request', name: '', value: '' });
+  syncFormToYaml();
+};
+
+const removeHeaderRule = (index: number) => {
+  headerRulesFormState.rules.splice(index, 1);
   syncFormToYaml();
 };
 

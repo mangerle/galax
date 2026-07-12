@@ -6,7 +6,7 @@
 #
 # 注意:同名插件在全局 + 路由级同时配置时,**不会去重**,会按 order 全部执行
 # (同 order 时全局先执行,因为 build_plugin_cache 走稳定排序)。
-# 下面的示例中,AddResponseHeader 仅放在全局,路由级只放 RateLimit,避免重复。
+# 下面的示例中,Header 仅放在全局,路由级只放 RateLimit,避免重复。
 
 # 1. 路由定义列表
 routes:
@@ -48,11 +48,17 @@ routes:
 
 # 2. 全局插件列表(作用于所有路由)
 global_plugins:
-  - name: "AddResponseHeader"
+  - name: "Header"
     args:
-      headers:
-        X-Gateway: "Galax"
-        X-Processed-By: "Galax-Gateway"
+      rules:
+        - action: add
+          target: response
+          name: X-Gateway
+          value: "Galax"
+        - action: add
+          target: response
+          name: X-Processed-By
+          value: "Galax-Gateway"
     # order 越小越先跑,-100 保证跑在路由插件(默认 0)前面
     order: -100
 

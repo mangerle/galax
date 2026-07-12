@@ -213,30 +213,50 @@
               <a-alert message="检测到当前 YAML 语法存在错误，请先切回 YAML配置 页签进行格式修复以生成表单。" type="warning" show-icon />
             </div>
             <div v-else style="padding-top: 8px">
-              <!-- AddRequestHeader / AddResponseHeader / SetRequestHeader / SetResponseHeader -->
-              <div v-if="['AddRequestHeader','AddResponseHeader','SetRequestHeader','SetResponseHeader'].includes(routePluginConfigDrawer.plugin?.name)">
-                <div style="font-weight: bold; margin-bottom: 12px">Header 键值对映射：</div>
-                <div v-for="(item, index) in rpcHeadersFormState.items" :key="index">
-                  <a-row :gutter="12" style="align-items: center; margin-bottom: 12px">
-                    <a-col :span="10">
-                      <a-form-item label="Header 键" style="margin-bottom: 0">
-                        <a-input v-model:value="item.key" placeholder="例如: X-Custom-Header" @change="syncRpcFormToYaml" />
-                      </a-form-item>
-                    </a-col>
-                    <a-col :span="11">
-                      <a-form-item label="Header 值" style="margin-bottom: 0">
-                        <a-input v-model:value="item.value" placeholder="例如: value" @change="syncRpcFormToYaml" />
-                      </a-form-item>
-                    </a-col>
-                    <a-col :span="3" style="text-align: center; padding-top: 24px">
-                      <a-button danger type="link" @click="rpcHeadersFormState.items.splice(index, 1); syncRpcFormToYaml()">
-                        <template #icon><DeleteOutlined /></template>
-                      </a-button>
-                    </a-col>
-                  </a-row>
+              <!-- Header 统一修饰规则列表 -->
+              <div v-if="routePluginConfigDrawer.plugin?.name === 'Header'">
+                <div style="font-weight: bold; margin-bottom: 12px">Header 统一修饰规则列表：</div>
+                <div v-for="(rule, index) in rpcHeaderRulesFormState.rules" :key="index" class="dynamic-form-row">
+                  <a-card size="small" style="margin-bottom: 12px; background-color: #fafafa">
+                    <a-row :gutter="12" style="align-items: center">
+                      <a-col :span="6">
+                        <a-form-item label="作用对象" style="margin-bottom: 0">
+                          <a-select v-model:value="rule.target" style="width: 100%" @change="syncRpcFormToYaml">
+                            <a-select-option value="request">请求头 (Request)</a-select-option>
+                            <a-select-option value="response">响应头 (Response)</a-select-option>
+                          </a-select>
+                        </a-form-item>
+                      </a-col>
+                      <a-col :span="6">
+                        <a-form-item label="操作类型" style="margin-bottom: 0">
+                          <a-select v-model:value="rule.action" style="width: 100%" @change="syncRpcFormToYaml">
+                            <a-select-option value="add">追加 (Add)</a-select-option>
+                            <a-select-option value="set">设置 (Set)</a-select-option>
+                            <a-select-option value="remove">删除 (Remove)</a-select-option>
+                          </a-select>
+                        </a-form-item>
+                      </a-col>
+                      <a-col :span="5">
+                        <a-form-item label="Header 键" style="margin-bottom: 0">
+                          <a-input v-model:value="rule.name" placeholder="键名" @change="syncRpcFormToYaml" />
+                        </a-form-item>
+                      </a-col>
+                      <a-col :span="5">
+                        <a-form-item label="Header 值" style="margin-bottom: 0">
+                          <a-input v-model:value="rule.value" placeholder="值 (Remove时无效)" :disabled="rule.action === 'remove'" @change="syncRpcFormToYaml" />
+                        </a-form-item>
+                      </a-col>
+                      <a-col :span="2" style="text-align: center; padding-top: 24px">
+                        <a-button danger type="link" @click="removeRpcHeaderRule(index)">
+                          <template #icon><DeleteOutlined /></template>
+                        </a-button>
+                      </a-col>
+                    </a-row>
+                  </a-card>
                 </div>
-                <a-button type="dashed" block @click="rpcHeadersFormState.items.push({ key: '', value: '' }); syncRpcFormToYaml()">
-                  <template #icon><PlusOutlined /></template>添加 Header 项
+                <a-button type="dashed" block @click="addRpcHeaderRule" style="margin-top: 8px">
+                  <template #icon><PlusOutlined /></template>
+                  添加修饰规则
                 </a-button>
               </div>
 
@@ -349,10 +369,7 @@
                 <a-form-item label="重定向目标 Location"><a-input v-model:value="rpcRedirectFormState.location" placeholder="例如: https://example.com/new-path" @change="syncRpcFormToYaml" /></a-form-item>
               </div>
 
-              <!-- RemoveRequestHeader / RemoveResponseHeader -->
-              <div v-else-if="['RemoveRequestHeader','RemoveResponseHeader'].includes(routePluginConfigDrawer.plugin?.name)">
-                <a-form-item label="要删除的 Header 键列表"><a-select v-model:value="rpcRemoveHeaderFormState.keys" mode="tags" style="width: 100%" placeholder="输入要删除的 Header 键并回车" @change="syncRpcFormToYaml" /></a-form-item>
-              </div>
+
 
               <!-- RequestId -->
               <div v-else-if="routePluginConfigDrawer.plugin?.name === 'RequestId'">
@@ -892,8 +909,8 @@ const showRoutePluginConfigDrawer = (plugin: any) => {
 
   // 载入默认 YAML（若已配置则回显，否则按插件类型生成默认值）
   let defaultYaml = '';
-  if (['AddRequestHeader','AddResponseHeader','SetRequestHeader','SetResponseHeader'].includes(plugin.name)) {
-    defaultYaml = `headers:\n  X-Custom-Header: value`;
+  if (plugin.name === 'Header') {
+    defaultYaml = `rules:\n  - action: add\n    target: request\n    name: X-Custom-Header\n    value: value`;
   } else if (plugin.name === 'ApiSignature') {
     defaultYaml = `clock_skew_seconds: 300\napp_secrets:\n  my_app_key: my_app_secret`;
   } else if (plugin.name === 'CircuitBreaker') {
@@ -908,8 +925,6 @@ const showRoutePluginConfigDrawer = (plugin: any) => {
     defaultYaml = `algorithm:\n  type: TokenBucket\n  capacity: 100\n  refill_rate: 10\nkey:\n  type: Ip\nrejected_status: 429\nrejected_message: '{"error": "Too Many Requests"}'`;
   } else if (plugin.name === 'Redirect') {
     defaultYaml = `status: 302\nlocation: https://example.com`;
-  } else if (['RemoveRequestHeader','RemoveResponseHeader'].includes(plugin.name)) {
-    defaultYaml = `keys:\n  - Authorization`;
   } else if (plugin.name === 'RequestId') {
     defaultYaml = `header_name: X-Request-ID\nalgorithm: uuid`;
   } else if (plugin.name === 'RequestSizeLimit') {
@@ -943,6 +958,9 @@ const handleRpcYamlBlur = () => {
 
 // 路由插件各专属表单状态
 const rpcHeadersFormState = reactive({ items: [] as { key: string; value: string }[] });
+const rpcHeaderRulesFormState = reactive({
+  rules: [] as { action: string; target: string; name: string; value?: string }[]
+});
 const rpcApiSigFormState = reactive({ clock_skew_seconds: 300, app_secrets: [] as { key: string; value: string }[] });
 const rpcCbFormState = reactive({
   failure_rate_threshold: 0.5, slow_call_rate_threshold: 0.5,
@@ -972,8 +990,20 @@ const syncRpcFormToYaml = () => {
   const name = routePluginConfigDrawer.value.plugin?.name;
   if (!name) return;
   let obj: any = {};
-  if (['AddRequestHeader','AddResponseHeader','SetRequestHeader','SetResponseHeader'].includes(name)) {
-    obj = { headers: Object.fromEntries(rpcHeadersFormState.items.map(i => [i.key, i.value])) };
+  if (name === 'Header') {
+    obj = {
+      rules: rpcHeaderRulesFormState.rules.map(rule => {
+        const item: any = {
+          action: rule.action,
+          target: rule.target,
+          name: rule.name.trim()
+        };
+        if (rule.action !== 'remove' && rule.value !== undefined) {
+          item.value = rule.value;
+        }
+        return item;
+      })
+    };
   } else if (name === 'ApiSignature') {
     obj = { clock_skew_seconds: rpcApiSigFormState.clock_skew_seconds, app_secrets: Object.fromEntries(rpcApiSigFormState.app_secrets.map(i => [i.key, i.value])) };
   } else if (name === 'CircuitBreaker') {
@@ -995,8 +1025,7 @@ const syncRpcFormToYaml = () => {
     obj = { algorithm: algoKey, ...(keyObj ? { key: keyObj } : {}), rejected_status: rpcRateLimitFormState.rejected_status, rejected_message: rpcRateLimitFormState.rejected_message };
   } else if (name === 'Redirect') {
     obj = { status: rpcRedirectFormState.status, location: rpcRedirectFormState.location };
-  } else if (['RemoveRequestHeader','RemoveResponseHeader'].includes(name)) {
-    obj = { keys: [...rpcRemoveHeaderFormState.keys] };
+
   } else if (name === 'RequestId') {
     obj = { header_name: rpcRequestIdFormState.header_name, algorithm: rpcRequestIdFormState.algorithm };
   } else if (name === 'RequestSizeLimit') {
@@ -1013,8 +1042,13 @@ const syncRpcYamlToForm = (yamlStr: string, pluginName: string) => {
   try {
     const obj = jsYaml.load(yamlStr) as any;
     routePluginConfigDrawer.value.isYamlValid = true;
-    if (['AddRequestHeader','AddResponseHeader','SetRequestHeader','SetResponseHeader'].includes(pluginName)) {
-      rpcHeadersFormState.items = Object.entries(obj?.headers || {}).map(([k, v]) => ({ key: k, value: String(v) }));
+    if (pluginName === 'Header') {
+      rpcHeaderRulesFormState.rules = Array.isArray(obj?.rules) ? obj.rules.map((r: any) => ({
+        action: r.action || 'add',
+        target: r.target || 'request',
+        name: r.name || '',
+        value: r.value !== undefined ? String(r.value) : undefined
+      })) : [];
     } else if (pluginName === 'ApiSignature') {
       rpcApiSigFormState.clock_skew_seconds = obj?.clock_skew_seconds ?? 300;
       rpcApiSigFormState.app_secrets = Object.entries(obj?.app_secrets || {}).map(([k, v]) => ({ key: k, value: String(v) }));
@@ -1042,8 +1076,7 @@ const syncRpcYamlToForm = (yamlStr: string, pluginName: string) => {
     } else if (pluginName === 'Redirect') {
       rpcRedirectFormState.status = obj?.status ?? 302;
       rpcRedirectFormState.location = obj?.location ?? '';
-    } else if (['RemoveRequestHeader','RemoveResponseHeader'].includes(pluginName)) {
-      rpcRemoveHeaderFormState.keys = obj?.keys ?? [];
+
     } else if (pluginName === 'RequestId') {
       rpcRequestIdFormState.header_name = obj?.header_name ?? 'X-Request-ID';
       rpcRequestIdFormState.algorithm = obj?.algorithm ?? 'uuid';
@@ -1053,6 +1086,16 @@ const syncRpcYamlToForm = (yamlStr: string, pluginName: string) => {
   } catch {
     routePluginConfigDrawer.value.isYamlValid = false;
   }
+};
+
+const addRpcHeaderRule = () => {
+  rpcHeaderRulesFormState.rules.push({ action: 'add', target: 'request', name: '', value: '' });
+  syncRpcFormToYaml();
+};
+
+const removeRpcHeaderRule = (index: number) => {
+  rpcHeaderRulesFormState.rules.splice(index, 1);
+  syncRpcFormToYaml();
 };
 
 const handleRoutePluginConfigSubmit = async () => {

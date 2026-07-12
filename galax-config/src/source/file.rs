@@ -201,10 +201,13 @@ routes:
         - "/user/**"
     strip_prefix: 1
 global_plugins:
-  - name: AddResponseHeader
+  - name: Header
     args:
-      headers:
-        X-Gateway: "Galax"
+      rules:
+        - action: add
+          target: response
+          name: X-Gateway
+          value: "Galax"
     order: -100
 services:
   user-service:

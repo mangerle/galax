@@ -8,9 +8,7 @@ pub mod traits;
 pub use context::GatewayCtx;
 pub use factory::{PluginRegistry, create_plugin, get_registry};
 pub use impls::{
-    AddRequestHeaderPlugin, AddResponseHeaderPlugin, ApiSignaturePlugin, CircuitBreakerPlugin,
-    CorsPlugin, GrayReleasePlugin, IPRestrictionPlugin, RateLimitPlugin, RedirectPlugin,
-    RemoveRequestHeaderPlugin, RemoveResponseHeaderPlugin, RequestIdPlugin, RequestSizeLimitPlugin,
-    SetRequestHeaderPlugin, SetResponseHeaderPlugin,
+    ApiSignaturePlugin, CircuitBreakerPlugin, CorsPlugin, GrayReleasePlugin, HeaderPlugin,
+    IPRestrictionPlugin, RateLimitPlugin, RedirectPlugin, RequestIdPlugin, RequestSizeLimitPlugin,
 };
 pub use traits::{GatewayPlugin, PluginAction, PluginCreator};
