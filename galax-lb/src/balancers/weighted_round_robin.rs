@@ -35,7 +35,7 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
         let mut best_weight = i64::MIN;
 
         for inst in instances {
-            let key = format!("{}:{}", inst.ip, inst.port);
+            let key = inst.instance_id.clone();
             let effective_weight = inst.weight as i64;
 
             let current_weight = state.entry(key.clone()).or_insert(0);
@@ -57,4 +57,5 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
 
         Some(instances[0].clone())
     }
+
 }
