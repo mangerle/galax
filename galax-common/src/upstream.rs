@@ -40,6 +40,9 @@ struct TargetScheme {
     protocol: UpstreamProtocol,
 }
 
+// 注意：故意不将 "http://" 加入此表，它是最终的 fallback 兜底——
+// 任何不匹配已知前缀的 URI 都被视为普通 HTTP 直连，在 parse() 末尾处理。
+// 若将其加入表中，parse() 的兜底分支将永远无法触发。
 const SCHEMES: &[TargetScheme] = &[
     TargetScheme {
         prefix: "lb:ws://",
@@ -138,8 +141,12 @@ impl UpstreamTarget {
         }
     }
 
-    /// 根据配置反向获取对应的 URI 前缀 (例如 "lb:ws://")
-    pub fn get_prefix(is_lb: bool, protocol: UpstreamProtocol, is_tls: bool) -> &'static str {
+    /// 将当前目标反向序列化为对应的 URI 前缀（例如 `"lb:ws://"`）。
+    pub fn to_uri_prefix(&self) -> &'static str {
+        let (is_lb, protocol, is_tls) = match self {
+            Self::LoadBalance { is_tls, protocol, .. } => (true, *protocol, *is_tls),
+            Self::Direct { is_tls, protocol, .. } => (false, *protocol, *is_tls),
+        };
         for scheme in SCHEMES {
             if scheme.is_lb == is_lb && scheme.protocol == protocol && scheme.is_tls == is_tls {
                 return scheme.prefix;
