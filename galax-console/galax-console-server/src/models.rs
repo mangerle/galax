@@ -2,8 +2,14 @@ use galax_config::UpstreamProtocol;
 use galax_router::{
     HeaderMatch, Predicates, RegexSpec, RouteDefinition, TimeoutConfig, UpstreamTarget,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::LazyLock;
+use validator::Validate;
+
+static ROUTE_NAME_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_-]+$").unwrap());
 
 // ==================== 1. 定义与前端匹配的路由数据结构 ====================
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,24 +20,32 @@ pub struct FrontendHeader {
     pub match_value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct FrontendRoute {
-    pub name: String,                   // 对应 RouteDefinition.id
-    pub domains: Vec<String>,           // 对应 predicates.header["Host"]
-    pub paths: Vec<String>,             // 对应 predicates.path
-    pub status: String,                 // 固定 "已生效"
-    pub methods: Vec<String>,           // 对应 predicates.method
-    pub headers: Vec<FrontendHeader>,   // 对应 predicates.header (排除 Host)
-    pub strip_prefix: Option<usize>,    // 对应 strip_prefix
-    pub strip_index: Option<usize>,     // 对应 strip_index
+    #[validate(
+        length(min = 1, max = 50, message = "路由名称长度必须在 1 到 50 之间"),
+        regex(
+            path = "*ROUTE_NAME_REGEX",
+            message = "路由名称只能包含字母、数字、下划线和中划线"
+        )
+    )]
+    pub name: String, // 对应 RouteDefinition.id
+    pub domains: Vec<String>, // 对应 predicates.header["Host"]
+    #[validate(length(min = 1, message = "路由匹配路径不能为空"))]
+    pub paths: Vec<String>, // 对应 predicates.path
+    pub status: String,       // 固定 "已生效"
+    pub methods: Vec<String>, // 对应 predicates.method
+    pub headers: Vec<FrontendHeader>, // 对应 predicates.header (排除 Host)
+    pub strip_prefix: Option<usize>, // 对应 strip_prefix
+    pub strip_index: Option<usize>, // 对应 strip_index
     pub timeout: Option<TimeoutConfig>, // 对应 timeout
-    pub upstream_type: String,          // "lb" 或 "direct"
-    pub service_name: Option<String>,   // lb 模式下的服务名
-    pub direct_host: Option<String>,    // direct 模式下的直连主机地址
-    pub is_websocket: bool,             // 是否升级 WebSocket
-    pub scheme: Option<String>,         // 路由显式指定的协议类型 (http/h2/websocket)
-    pub tls: Option<bool>,              // 路由显式指定的 TLS 状态 (true/false)
+    pub upstream_type: String, // "lb" 或 "direct"
+    pub service_name: Option<String>, // lb 模式下的服务名
+    pub direct_host: Option<String>, // direct 模式下的直连主机地址
+    pub is_websocket: bool,   // 是否升级 WebSocket
+    pub scheme: Option<String>, // 路由显式指定的协议类型 (http/h2/websocket)
+    pub tls: Option<bool>,    // 路由显式指定的 TLS 状态 (true/false)
 }
 
 // ==================== 2. 核心转换函数 ====================
@@ -140,9 +154,19 @@ pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendR
 
 // 将前端提交的数据转换为网关的路由定义
 pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, String> {
-    if r.name.is_empty() {
-        return Err("路由名称不能为空".to_string());
-    }
+    r.validate().map_err(|errs| {
+        let mut msg = Vec::new();
+        for (field, errors) in errs.field_errors() {
+            for err in errors {
+                if let Some(ref m) = err.message {
+                    msg.push(format!("{}: {}", field, m));
+                } else {
+                    msg.push(format!("{}: 格式不正确", field));
+                }
+            }
+        }
+        msg.join(", ")
+    })?;
 
     // 提取前端提交的协议和 TLS，若无则回退为默认 http 与 false
     let is_tls = r.tls.unwrap_or(false);
@@ -391,5 +415,78 @@ impl UserInfo {
             r#type: "admin".to_string(),
             avatar_url: format!("https://api.dicebear.com/7.x/bottts/svg?seed={}", username),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_valid_route() -> FrontendRoute {
+        FrontendRoute {
+            name: "test_route".to_string(),
+            domains: vec![],
+            paths: vec!["/api".to_string()],
+            status: "已生效".to_string(),
+            methods: vec![],
+            headers: vec![],
+            strip_prefix: None,
+            strip_index: None,
+            timeout: None,
+            upstream_type: "lb".to_string(),
+            service_name: Some("test-service".to_string()),
+            direct_host: None,
+            is_websocket: false,
+            scheme: None,
+            tls: None,
+        }
+    }
+
+    #[test]
+    fn test_frontend_route_validation_success() {
+        let route = make_valid_route();
+        assert!(route.validate().is_ok());
+    }
+
+    #[test]
+    fn test_frontend_route_validation_empty_name() {
+        let mut route = make_valid_route();
+        route.name = "".to_string();
+        let res = route.validate();
+        assert!(res.is_err());
+        let errs = res.unwrap_err();
+        assert!(errs.field_errors().contains_key("name"));
+    }
+
+    #[test]
+    fn test_frontend_route_validation_invalid_name_chars() {
+        let mut route = make_valid_route();
+        route.name = "test@route".to_string();
+        let res = route.validate();
+        assert!(res.is_err());
+        let errs = res.unwrap_err();
+        assert!(errs.field_errors().contains_key("name"));
+    }
+
+    #[test]
+    fn test_frontend_route_validation_empty_paths() {
+        let mut route = make_valid_route();
+        route.paths = vec![];
+        let res = route.validate();
+        assert!(res.is_err());
+        let errs = res.unwrap_err();
+        assert!(errs.field_errors().contains_key("paths"));
+    }
+
+    #[test]
+    fn test_frontend_to_route_def_error_formatting() {
+        let mut route = make_valid_route();
+        route.name = "invalid name".to_string(); // 包含空格
+        route.paths = vec![];
+        let res = frontend_to_route_def(&route);
+        assert!(res.is_err());
+        let err_msg = res.err().unwrap();
+        assert!(err_msg.contains("name"));
+        assert!(err_msg.contains("paths"));
     }
 }
