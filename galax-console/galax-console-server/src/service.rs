@@ -241,7 +241,28 @@ async fn start_console_server(
         accounts,
     });
 
+    // 启动后台定时任务，每小时自动清理 sessions 中的过期会话，规避内存泄露风险
+    let sessions_cleaner = state.sessions.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            let mut guard = sessions_cleaner.write().await;
+            let before_count = guard.len();
+            guard.retain(|_, session| !session.is_expired());
+            let after_count = guard.len();
+            if before_count > after_count {
+                log::info!(
+                    "控制台会话清理器：已成功剔除 {} 个过期的会话，当前活跃会话数：{}",
+                    before_count - after_count,
+                    after_count
+                );
+            }
+        }
+    });
+
     // 登录接口为公开路由,不经过认证中间件;其余 API 均需携带有效会话 token。
+
     let public_router = Router::new().route("/session/login", post(login_handler));
 
     let protected_router = Router::new()
