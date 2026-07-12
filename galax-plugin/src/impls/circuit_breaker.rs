@@ -1,3 +1,11 @@
+pub mod recovery;
+pub mod state_machine;
+pub mod statistics;
+
+pub use recovery::RecoveryManager;
+pub use state_machine::{BreakerRuntime, BreakerState};
+pub use statistics::{BreakerThresholds, CallRecord, SlidingWindow};
+
 use crate::context::GatewayCtx;
 use crate::traits::{GatewayPlugin, PluginAction};
 use async_trait::async_trait;
@@ -5,202 +13,8 @@ use parking_lot::Mutex;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BreakerState {
-    Closed,
-    Open,
-    HalfOpen,
-}
-
-struct CallRecord {
-    is_failure: bool,
-    is_slow: bool,
-}
-
-/// 熔断器 Closed 状态下的判定阈值集合。
-struct BreakerThresholds {
-    failure_rate_threshold: f64,
-    slow_call_rate_threshold: f64,
-    sliding_window_size: usize,
-    minimum_number_of_calls: usize,
-}
-
-/// 熔断器运行时:持有状态机当前状态与其(不可变)配置参数。
-///
-/// 将配置内聚于此,使 [`on_request`](BreakerRuntime::on_request) /
-/// [`on_response`](BreakerRuntime::on_response) 的签名只剩"随请求而变"的输入
-/// (当前时刻、本次调用结果),方法不再接收配置参数,调用点更简洁。
-struct BreakerRuntime {
-    // ── 运行时状态 ──
-    state: BreakerState,
-    open_since: Option<Instant>,
-    records: VecDeque<CallRecord>,
-    half_open_success_count: usize,
-    /// HalfOpen 状态下是否已有探测请求在途。
-    ///
-    /// 进入 HalfOpen 时(由 on_request 触发)置 true,探测请求到达 on_response 时置 false。
-    /// 保证 HalfOpen 状态下同时只放行一个探测请求,避免雪崩式试探上游。
-    probe_in_flight: bool,
-    /// 在途探测的发起时刻,用于探测超时判定。
-    ///
-    /// 探测请求若未在 [`probe_timeout`](Self::probe_timeout) 内返回(上游连接失败等
-    /// 导致 response_filter 未触发),下一次 on_request 会据此判定超时并回退至 Open,
-    /// 避免熔断器永久卡死在 HalfOpen。
-    probe_started_at: Option<Instant>,
-    // ── 配置(构造时确定,不可变)──
-    thresholds: BreakerThresholds,
-    wait_duration: Duration,
-    /// 慢调用耗时阈值(毫秒)。请求返回后,耗时超过此值判为"慢调用"(失败信号)。
-    slow_call_duration_ms: u64,
-    /// HalfOpen 探测超时阈值。探测请求发出后超过此值仍未返回(response_filter 未触发),
-    /// 视为探测失败,回退 Open。与 `slow_call_duration_ms` 语义不同:后者针对"返回了但慢",
-    /// 本字段针对"没返回"。
-    probe_timeout: Duration,
-}
-
-impl BreakerRuntime {
-    fn new(
-        thresholds: BreakerThresholds,
-        wait_duration: Duration,
-        slow_call_duration_ms: u64,
-        probe_timeout: Duration,
-    ) -> Self {
-        Self {
-            state: BreakerState::Closed,
-            open_since: None,
-            records: VecDeque::new(),
-            half_open_success_count: 0,
-            probe_in_flight: false,
-            probe_started_at: None,
-            thresholds,
-            wait_duration,
-            slow_call_duration_ms,
-            probe_timeout,
-        }
-    }
-
-    /// request_filter 阶段的状态机决策。
-    ///
-    /// 返回 `true` 放行请求,`false` 触发短路拦截。日志在本方法内记录(持锁),
-    /// 因为 `parking_lot::Mutex` 是用户态快锁、log 通常为异步入队,持锁期间 I/O
-    /// 开销在微秒级,不值得为把它移到锁外而引入事件枚举增加概念负担。
-    ///
-    /// `now` 由 filter 层注入而非内部调用 `Instant::now()`,使冷却与探测超时迁移
-    /// 可确定性单测。
-    fn on_request(&mut self, now: Instant) -> bool {
-        match self.state {
-            BreakerState::Open => {
-                if let Some(open_time) = self.open_since
-                    && now.duration_since(open_time) >= self.wait_duration
-                {
-                    // 冷却到期:迁移至 HalfOpen,本次请求作为首个探测放行
-                    log::info!("熔断降级插件: 冷却到期,放行探测请求,开始探测上游服务健康度");
-                    self.state = BreakerState::HalfOpen;
-                    self.half_open_success_count = 0;
-                    self.probe_in_flight = true;
-                    self.probe_started_at = Some(now);
-                    true
-                } else {
-                    log::warn!("熔断降级插件: 熔断器正处于 [Open] 开启状态,请求触发降级短路拦截");
-                    false
-                }
-            }
-            BreakerState::HalfOpen => {
-                if self.probe_in_flight {
-                    if let Some(started) = self.probe_started_at
-                        && now.duration_since(started) >= self.probe_timeout
-                    {
-                        // 探测超时,视为失败回退至 Open,本次请求短路
-                        log::warn!(
-                            "熔断降级插件: [HalfOpen] 探测请求超时未返回,重新切回 [Open] 状态"
-                        );
-                        self.state = BreakerState::Open;
-                        self.open_since = Some(now);
-                        self.probe_in_flight = false;
-                        self.probe_started_at = None;
-                    } else {
-                        log::debug!("熔断降级插件: [HalfOpen] 探测请求进行中,后续请求暂被短路拦截");
-                    }
-                    false
-                } else {
-                    // 无在途探测,放行新探测
-                    log::info!("熔断降级插件: 放行探测请求,开始探测上游服务健康度");
-                    self.probe_in_flight = true;
-                    self.probe_started_at = Some(now);
-                    true
-                }
-            }
-            BreakerState::Closed => true,
-        }
-    }
-
-    /// response_filter 阶段的状态机迁移。
-    ///
-    /// `duration_ms` 由 filter 层依据请求耗时计算后传入,本方法内部用 `slow_call_duration_ms`
-    /// 判定 `is_slow`,使慢调用阈值配置完全收进 self;`now` 注入用于设置迁移至 Open 时的 `open_since`。
-    fn on_response(&mut self, is_failure: bool, duration_ms: u64, now: Instant) {
-        let is_slow = duration_ms >= self.slow_call_duration_ms;
-        match self.state {
-            BreakerState::Closed => {
-                self.records.push_back(CallRecord {
-                    is_failure,
-                    is_slow,
-                });
-                if self.records.len() > self.thresholds.sliding_window_size {
-                    self.records.pop_front();
-                }
-
-                if self.records.len() >= self.thresholds.minimum_number_of_calls {
-                    let total = self.records.len() as f64;
-                    let failures = self.records.iter().filter(|r| r.is_failure).count() as f64;
-                    let slow_calls = self.records.iter().filter(|r| r.is_slow).count() as f64;
-
-                    let fail_rate = failures / total;
-                    let slow_rate = slow_calls / total;
-
-                    if fail_rate >= self.thresholds.failure_rate_threshold
-                        || slow_rate >= self.thresholds.slow_call_rate_threshold
-                    {
-                        log::warn!(
-                            "熔断降级插件: 异常率超限 (当前失败率: {:.2}%, 慢调用率: {:.2}%),熔断器变迁为 [Open] 状态",
-                            fail_rate * 100.0,
-                            slow_rate * 100.0
-                        );
-                        self.state = BreakerState::Open;
-                        self.open_since = Some(now);
-                        self.records.clear();
-                    }
-                }
-            }
-            BreakerState::HalfOpen => {
-                // 探测请求已返回,释放探测槽
-                self.probe_in_flight = false;
-                self.probe_started_at = None;
-                if is_failure || is_slow {
-                    log::warn!(
-                        "熔断降级插件: [HalfOpen] 状态下的探测请求再次遭遇失败或慢调用,重新切回 [Open] 状态"
-                    );
-                    self.state = BreakerState::Open;
-                    self.open_since = Some(now);
-                } else {
-                    self.half_open_success_count += 1;
-                    if self.half_open_success_count >= 3 {
-                        log::info!(
-                            "熔断降级插件: 探测成功次数达标,熔断器恢复闭合进入 [Closed] 状态"
-                        );
-                        self.state = BreakerState::Closed;
-                        self.records.clear();
-                    }
-                }
-            }
-            BreakerState::Open => {}
-        }
-    }
-}
 
 /// 熔断器配置参数
 pub struct CircuitBreakerParams {
@@ -396,11 +210,11 @@ mod tests {
     fn test_runtime_new_starts_closed() {
         let rt = make_runtime();
         assert_eq!(rt.state, BreakerState::Closed);
-        assert!(rt.open_since.is_none());
-        assert!(rt.records.is_empty());
-        assert_eq!(rt.half_open_success_count, 0);
-        assert!(!rt.probe_in_flight);
-        assert!(rt.probe_started_at.is_none());
+        assert!(rt.recovery.open_since.is_none());
+        assert!(rt.window.records.is_empty());
+        assert_eq!(rt.recovery.half_open_success_count, 0);
+        assert!(!rt.recovery.probe_in_flight);
+        assert!(rt.recovery.probe_started_at.is_none());
     }
 
     // ====================== on_request ======================
@@ -417,7 +231,7 @@ mod tests {
         let mut rt = make_runtime();
         let open_time = Instant::now();
         rt.state = BreakerState::Open;
-        rt.open_since = Some(open_time);
+        rt.recovery.open_since = Some(open_time);
         // 冷却未到:仅过 1 秒,窗口 15 秒
         assert!(
             !rt.on_request(open_time + Duration::from_secs(1)),
@@ -431,17 +245,17 @@ mod tests {
         let mut rt = make_runtime();
         let open_time = Instant::now();
         rt.state = BreakerState::Open;
-        rt.open_since = Some(open_time);
+        rt.recovery.open_since = Some(open_time);
         // 冷却到期:过 16 秒,窗口 15 秒
         let probe_now = open_time + Duration::from_secs(16);
         assert!(rt.on_request(probe_now), "冷却到期应放行探测");
         assert_eq!(rt.state, BreakerState::HalfOpen);
         assert_eq!(
-            rt.half_open_success_count, 0,
+            rt.recovery.half_open_success_count, 0,
             "进入 HalfOpen 应重置探测成功计数"
         );
-        assert!(rt.probe_in_flight, "进入 HalfOpen 应标记探测在途");
-        assert_eq!(rt.probe_started_at, Some(probe_now));
+        assert!(rt.recovery.probe_in_flight, "进入 HalfOpen 应标记探测在途");
+        assert_eq!(rt.recovery.probe_started_at, Some(probe_now));
     }
 
     #[test]
@@ -449,7 +263,7 @@ mod tests {
         let mut rt = make_runtime();
         let open_time = Instant::now();
         rt.state = BreakerState::Open;
-        rt.open_since = Some(open_time);
+        rt.recovery.open_since = Some(open_time);
         // 边界:恰好等于冷却时长(>= 判定,应迁移)
         assert!(
             rt.on_request(open_time + Duration::from_secs(15)),
@@ -463,15 +277,15 @@ mod tests {
         let mut rt = make_runtime();
         let started = Instant::now();
         rt.state = BreakerState::HalfOpen;
-        rt.probe_in_flight = true;
-        rt.probe_started_at = Some(started);
+        rt.recovery.probe_in_flight = true;
+        rt.recovery.probe_started_at = Some(started);
         // 探测在途且未超时(仅过 100ms,超时 1000ms)
         assert!(
             !rt.on_request(started + Duration::from_millis(100)),
             "探测在途应短路"
         );
         assert_eq!(rt.state, BreakerState::HalfOpen, "未超时不应变迁状态");
-        assert!(rt.probe_in_flight, "探测仍在途");
+        assert!(rt.recovery.probe_in_flight, "探测仍在途");
     }
 
     #[test]
@@ -479,15 +293,15 @@ mod tests {
         let mut rt = make_runtime();
         let started = Instant::now();
         rt.state = BreakerState::HalfOpen;
-        rt.probe_in_flight = true;
-        rt.probe_started_at = Some(started);
+        rt.recovery.probe_in_flight = true;
+        rt.recovery.probe_started_at = Some(started);
         // 探测超时(过 2000ms,超时 1000ms)
         let now = started + Duration::from_millis(2000);
         assert!(!rt.on_request(now), "探测超时应短路本次请求");
         assert_eq!(rt.state, BreakerState::Open, "探测超时应回退 Open");
-        assert_eq!(rt.open_since, Some(now));
-        assert!(!rt.probe_in_flight, "回退 Open 应释放探测槽");
-        assert!(rt.probe_started_at.is_none());
+        assert_eq!(rt.recovery.open_since, Some(now));
+        assert!(!rt.recovery.probe_in_flight, "回退 Open 应释放探测槽");
+        assert!(rt.recovery.probe_started_at.is_none());
     }
 
     /// 验证 probe_timeout 独立于 slow_call_duration_ms:
@@ -502,8 +316,8 @@ mod tests {
         );
         let started = Instant::now();
         rt.state = BreakerState::HalfOpen;
-        rt.probe_in_flight = true;
-        rt.probe_started_at = Some(started);
+        rt.recovery.probe_in_flight = true;
+        rt.recovery.probe_started_at = Some(started);
         // 过 2000ms:超过 slow_call_duration_ms(1000)但未超 probe_timeout(5000),不应超时
         assert!(!rt.on_request(started + Duration::from_millis(2000)));
         assert_eq!(
@@ -523,8 +337,8 @@ mod tests {
         // probe_in_flight = false(前一个探测已成功返回,等待下一个探测)
         let now = Instant::now();
         assert!(rt.on_request(now), "无在途探测应放行新探测");
-        assert!(rt.probe_in_flight);
-        assert_eq!(rt.probe_started_at, Some(now));
+        assert!(rt.recovery.probe_in_flight);
+        assert_eq!(rt.recovery.probe_started_at, Some(now));
     }
 
     // ====================== on_response: Closed 分支 ======================
@@ -538,7 +352,7 @@ mod tests {
             rt.on_response(true, FAST_MS, now);
         }
         assert_eq!(rt.state, BreakerState::Closed);
-        assert_eq!(rt.records.len(), 3);
+        assert_eq!(rt.window.records.len(), 3);
     }
 
     #[test]
@@ -551,8 +365,12 @@ mod tests {
         rt.on_response(true, FAST_MS, now);
         rt.on_response(false, FAST_MS, now);
         assert_eq!(rt.state, BreakerState::Open);
-        assert_eq!(rt.open_since, Some(now), "迁移至 Open 应记录 open_since");
-        assert!(rt.records.is_empty(), "进入 Open 应清空滑动窗口");
+        assert_eq!(
+            rt.recovery.open_since,
+            Some(now),
+            "迁移至 Open 应记录 open_since"
+        );
+        assert!(rt.window.records.is_empty(), "进入 Open 应清空滑动窗口");
     }
 
     #[test]
@@ -660,7 +478,7 @@ mod tests {
         // 边界:duration_ms 恰好等于 slow_call_duration_ms(1000),应判为慢(>=)
         rt.on_response(false, 1000, now);
         assert!(
-            rt.records.back().unwrap().is_slow,
+            rt.window.records.back().unwrap().is_slow,
             "duration_ms == 阈值应判为慢"
         );
     }
@@ -683,12 +501,12 @@ mod tests {
         rt.on_response(true, FAST_MS, now); // 第 1 条:失败(将被淘汰)
         rt.on_response(false, FAST_MS, now); // 第 2 条:成功
         rt.on_response(true, FAST_MS, now); // 第 3 条:失败 -> 淘汰第 1 条
-        assert_eq!(rt.records.len(), 2, "滑动窗口应淘汰超出部分");
+        assert_eq!(rt.window.records.len(), 2, "滑动窗口应淘汰超出部分");
         assert!(
-            !rt.records.front().unwrap().is_failure,
+            !rt.window.records.front().unwrap().is_failure,
             "应淘汰最旧记录,front 为第 2 条(成功)"
         );
-        assert!(rt.records.back().unwrap().is_failure);
+        assert!(rt.window.records.back().unwrap().is_failure);
     }
 
     // ====================== on_response: HalfOpen 分支 ======================
@@ -697,20 +515,20 @@ mod tests {
     fn test_on_response_halfopen_failure_reopens() {
         let mut rt = make_runtime();
         rt.state = BreakerState::HalfOpen;
-        rt.probe_in_flight = true;
-        rt.probe_started_at = Some(Instant::now());
+        rt.recovery.probe_in_flight = true;
+        rt.recovery.probe_started_at = Some(Instant::now());
         let now = Instant::now();
         rt.on_response(true, FAST_MS, now);
         assert_eq!(rt.state, BreakerState::Open);
-        assert_eq!(rt.open_since, Some(now));
-        assert!(!rt.probe_in_flight, "探测返回应释放探测槽");
+        assert_eq!(rt.recovery.open_since, Some(now));
+        assert!(!rt.recovery.probe_in_flight, "探测返回应释放探测槽");
     }
 
     #[test]
     fn test_on_response_halfopen_slow_call_reopens() {
         let mut rt = make_runtime();
         rt.state = BreakerState::HalfOpen;
-        rt.probe_in_flight = true;
+        rt.recovery.probe_in_flight = true;
         let now = Instant::now();
         rt.on_response(false, SLOW_MS, now);
         assert_eq!(rt.state, BreakerState::Open);
@@ -720,12 +538,15 @@ mod tests {
     fn test_on_response_halfopen_success_increments_count() {
         let mut rt = make_runtime();
         rt.state = BreakerState::HalfOpen;
-        rt.probe_in_flight = true;
+        rt.recovery.probe_in_flight = true;
         let now = Instant::now();
         rt.on_response(false, FAST_MS, now);
-        assert_eq!(rt.half_open_success_count, 1);
+        assert_eq!(rt.recovery.half_open_success_count, 1);
         assert_eq!(rt.state, BreakerState::HalfOpen, "未达 3 次应保持 HalfOpen");
-        assert!(!rt.probe_in_flight, "探测返回应释放探测槽,允许下个探测");
+        assert!(
+            !rt.recovery.probe_in_flight,
+            "探测返回应释放探测槽,允许下个探测"
+        );
     }
 
     #[test]
@@ -738,7 +559,7 @@ mod tests {
         rt.on_response(false, FAST_MS, now);
         rt.on_response(false, FAST_MS, now);
         assert_eq!(rt.state, BreakerState::Closed, "3 次探测成功应恢复 Closed");
-        assert!(rt.records.is_empty(), "恢复 Closed 应清空记录");
+        assert!(rt.window.records.is_empty(), "恢复 Closed 应清空记录");
     }
 
     #[test]
@@ -753,7 +574,7 @@ mod tests {
             BreakerState::HalfOpen,
             "仅 2 次成功应保持 HalfOpen"
         );
-        assert_eq!(rt.half_open_success_count, 2);
+        assert_eq!(rt.recovery.half_open_success_count, 2);
     }
 
     // ====================== on_response: Open 分支 ======================
@@ -763,12 +584,12 @@ mod tests {
         let mut rt = make_runtime();
         rt.state = BreakerState::Open;
         let open_time = Instant::now();
-        rt.open_since = Some(open_time);
+        rt.recovery.open_since = Some(open_time);
         let now = Instant::now();
         rt.on_response(true, FAST_MS, now);
         assert_eq!(rt.state, BreakerState::Open);
         assert_eq!(
-            rt.open_since,
+            rt.recovery.open_since,
             Some(open_time),
             "Open 状态下 response 不应改动 open_since"
         );
@@ -790,14 +611,14 @@ mod tests {
         // 2. Open -> HalfOpen:冷却到期,放行首个探测
         now += Duration::from_secs(16);
         assert!(rt.on_request(now), "冷却到期应放行探测");
-        assert!(rt.probe_in_flight);
+        assert!(rt.recovery.probe_in_flight);
 
         // 3. HalfOpen 期间第二个请求应短路(单探测语义)
         assert!(!rt.on_request(now), "探测在途应短路后续请求");
 
         // 4. 首个探测成功,释放探测槽
         rt.on_response(false, FAST_MS, now);
-        assert!(!rt.probe_in_flight);
+        assert!(!rt.recovery.probe_in_flight);
 
         // 5. 串行完成剩余 2 次探测,恢复 Closed
         rt.on_request(now); // 第 2 次探测

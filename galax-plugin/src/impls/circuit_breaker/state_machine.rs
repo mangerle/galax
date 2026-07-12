@@ -1,0 +1,112 @@
+use crate::impls::circuit_breaker::recovery::RecoveryManager;
+use crate::impls::circuit_breaker::statistics::{BreakerThresholds, SlidingWindow};
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+pub struct BreakerRuntime {
+    pub(crate) state: BreakerState,
+    pub(crate) window: SlidingWindow,
+    pub(crate) recovery: RecoveryManager,
+    pub(crate) slow_call_duration_ms: u64,
+}
+
+impl BreakerRuntime {
+    pub fn new(
+        thresholds: BreakerThresholds,
+        wait_duration: std::time::Duration,
+        slow_call_duration_ms: u64,
+        probe_timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            state: BreakerState::Closed,
+            window: SlidingWindow::new(thresholds),
+            recovery: RecoveryManager::new(wait_duration, probe_timeout),
+            slow_call_duration_ms,
+        }
+    }
+
+    pub fn on_request(&mut self, now: Instant) -> bool {
+        match self.state {
+            BreakerState::Open => {
+                if self.recovery.check_cooldown(now) {
+                    // 冷却到期:迁移至 HalfOpen,本次请求作为首个探测放行
+                    log::info!("熔断降级插件: 冷却到期,放行探测请求,开始探测上游服务健康度");
+                    self.state = BreakerState::HalfOpen;
+                    self.recovery.enter_half_open(now);
+                    true
+                } else {
+                    log::warn!("熔断降级插件: 熔断器正处于 [Open] 开启状态,请求触发降级短路拦截");
+                    false
+                }
+            }
+            BreakerState::HalfOpen => {
+                if self.recovery.probe_in_flight {
+                    if self.recovery.check_probe_timeout(now) {
+                        // 探测超时,视为失败回退至 Open,本次请求短路
+                        log::warn!(
+                            "熔断降级插件: [HalfOpen] 探测请求超时未返回,重新切回 [Open] 状态"
+                        );
+                        self.state = BreakerState::Open;
+                        self.recovery.enter_open(now);
+                    } else {
+                        log::debug!("熔断降级插件: [HalfOpen] 探测请求进行中,后续请求暂被短路拦截");
+                    }
+                    false
+                } else {
+                    // 无在途探测,放行新探测
+                    log::info!("熔断降级插件: 放行探测请求,开始探测上游服务健康度");
+                    self.recovery.record_probe_start(now);
+                    true
+                }
+            }
+            BreakerState::Closed => true,
+        }
+    }
+
+    pub fn on_response(&mut self, is_failure: bool, duration_ms: u64, now: Instant) {
+        let is_slow = duration_ms >= self.slow_call_duration_ms;
+        match self.state {
+            BreakerState::Closed => {
+                self.window.record_call(is_failure, is_slow);
+                if self.window.should_open() {
+                    let (fail_rate, slow_rate) = self.window.current_rates();
+                    log::warn!(
+                        "熔断降级插件: 异常率超限 (当前失败率: {:.2}%, 慢调用率: {:.2}%),熔断器变迁为 [Open] 状态",
+                        fail_rate * 100.0,
+                        slow_rate * 100.0
+                    );
+                    self.state = BreakerState::Open;
+                    self.recovery.enter_open(now);
+                    self.window.clear();
+                }
+            }
+            BreakerState::HalfOpen => {
+                // 探测请求已返回,释放探测槽
+                self.recovery.reset_probe();
+                if is_failure || is_slow {
+                    log::warn!(
+                        "熔断降级插件: [HalfOpen] 状态下的探测请求再次遭遇失败或慢调用,重新切回 [Open] 状态"
+                    );
+                    self.state = BreakerState::Open;
+                    self.recovery.enter_open(now);
+                } else {
+                    let success_count = self.recovery.record_success();
+                    if success_count >= 3 {
+                        log::info!(
+                            "熔断降级插件: 探测成功次数达标,熔断器恢复闭合进入 [Closed] 状态"
+                        );
+                        self.state = BreakerState::Closed;
+                        self.window.clear();
+                    }
+                }
+            }
+            BreakerState::Open => {}
+        }
+    }
+}

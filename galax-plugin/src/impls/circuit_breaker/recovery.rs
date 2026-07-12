@@ -1,0 +1,74 @@
+use std::time::{Duration, Instant};
+
+pub struct RecoveryManager {
+    pub(crate) open_since: Option<Instant>,
+    pub(crate) half_open_success_count: usize,
+    /// HalfOpen 状态下是否已有探测请求在途。
+    pub(crate) probe_in_flight: bool,
+    /// 在途探测的发起时刻,用于探测超时判定。
+    pub(crate) probe_started_at: Option<Instant>,
+    pub(crate) wait_duration: Duration,
+    /// HalfOpen 探测超时阈值。
+    pub(crate) probe_timeout: Duration,
+}
+
+impl RecoveryManager {
+    pub fn new(wait_duration: Duration, probe_timeout: Duration) -> Self {
+        Self {
+            open_since: None,
+            half_open_success_count: 0,
+            probe_in_flight: false,
+            probe_started_at: None,
+            wait_duration,
+            probe_timeout,
+        }
+    }
+
+    pub fn check_cooldown(&self, now: Instant) -> bool {
+        if let Some(open_time) = self.open_since {
+            now.duration_since(open_time) >= self.wait_duration
+        } else {
+            false
+        }
+    }
+
+    pub fn check_probe_timeout(&self, now: Instant) -> bool {
+        if self.probe_in_flight {
+            if let Some(started) = self.probe_started_at {
+                return now.duration_since(started) >= self.probe_timeout;
+            }
+        }
+        false
+    }
+
+    pub fn record_probe_start(&mut self, now: Instant) {
+        self.probe_in_flight = true;
+        self.probe_started_at = Some(now);
+    }
+
+    pub fn reset_probe(&mut self) {
+        self.probe_in_flight = false;
+        self.probe_started_at = None;
+    }
+
+    pub fn enter_open(&mut self, now: Instant) {
+        self.open_since = Some(now);
+        self.reset_probe();
+    }
+
+    pub fn enter_half_open(&mut self, now: Instant) {
+        self.half_open_success_count = 0;
+        self.record_probe_start(now);
+    }
+
+    pub fn record_success(&mut self) -> usize {
+        self.half_open_success_count += 1;
+        self.half_open_success_count
+    }
+
+    pub fn clear(&mut self) {
+        self.open_since = None;
+        self.half_open_success_count = 0;
+        self.reset_probe();
+    }
+}
