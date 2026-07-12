@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 pub struct CorsPlugin {
     allow_origins: Vec<String>,
-    allow_methods: Vec<String>,
-    allow_headers: Vec<String>,
     allow_credentials: Option<bool>,
     max_age: Option<u32>,
+    joined_allow_methods: Option<String>,
+    joined_allow_headers: Option<String>,
 }
 
 impl CorsPlugin {
@@ -24,14 +24,25 @@ impl CorsPlugin {
         allow_credentials: Option<bool>,
         max_age: Option<u32>,
     ) -> Self {
+        let joined_allow_methods = if allow_methods.is_empty() {
+            None
+        } else {
+            Some(allow_methods.join(", "))
+        };
+        let joined_allow_headers = if allow_headers.is_empty() {
+            None
+        } else {
+            Some(allow_headers.join(", "))
+        };
         Self {
             allow_origins,
-            allow_methods,
-            allow_headers,
             allow_credentials,
             max_age,
+            joined_allow_methods,
+            joined_allow_headers,
         }
     }
+
 
     // 辅助函数：根据请求的 Origin 头，计算最合适的 Access-Control-Allow-Origin 值
     fn resolve_allowed_origin(&self, request_origin: Option<&str>) -> Option<String> {
@@ -76,17 +87,17 @@ impl CorsPlugin {
             headers.insert("Access-Control-Allow-Origin".to_string(), origin);
         }
 
-        if !self.allow_methods.is_empty() {
+        if let Some(methods) = &self.joined_allow_methods {
             headers.insert(
                 "Access-Control-Allow-Methods".to_string(),
-                self.allow_methods.join(", "),
+                methods.clone(),
             );
         }
 
-        if !self.allow_headers.is_empty() {
+        if let Some(h_headers) = &self.joined_allow_headers {
             headers.insert(
                 "Access-Control-Allow-Headers".to_string(),
-                self.allow_headers.join(", "),
+                h_headers.clone(),
             );
         }
 
@@ -104,6 +115,7 @@ impl CorsPlugin {
         headers
     }
 }
+
 
 #[async_trait]
 impl GatewayPlugin for CorsPlugin {

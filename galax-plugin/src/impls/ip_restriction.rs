@@ -5,49 +5,81 @@ use pingora::proxy::Session;
 use serde::Deserialize;
 use std::sync::Arc;
 
-pub struct IPRestrictionPlugin {
-    allow_list: Option<Vec<String>>,
-    deny_list: Option<Vec<String>>,
+#[derive(Clone, Debug)]
+pub enum IpPattern {
+    Single(std::net::IpAddr),
+    CidrV4 { net_ip: std::net::Ipv4Addr, mask: u8 },
 }
 
-impl IPRestrictionPlugin {
-    pub fn new(allow_list: Option<Vec<String>>, deny_list: Option<Vec<String>>) -> Self {
+fn parse_ip_pattern(pattern: &str) -> anyhow::Result<IpPattern> {
+    let trimmed = pattern.trim();
+    if let Some((ip_str, mask_str)) = trimmed.split_once('/') {
+        let mask = mask_str
+            .parse::<u8>()
+            .map_err(|e| anyhow::anyhow!("无效的 CIDR 掩码: {:?}", e))?;
+        if mask > 32 {
+            anyhow::bail!("CIDR 掩码不能大于 32");
+        }
+        let net_ip = ip_str
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|e| anyhow::anyhow!("无效的 CIDR 物理 IP: {:?}", e))?;
+        Ok(IpPattern::CidrV4 { net_ip, mask })
+    } else {
+        let ip = trimmed
+            .parse::<std::net::IpAddr>()
+            .map_err(|e| anyhow::anyhow!("无效的 IP 地址: {:?}", e))?;
+        Ok(IpPattern::Single(ip))
+    }
+}
+
+fn match_ip(client_ip: &std::net::IpAddr, pattern: &IpPattern) -> bool {
+    match pattern {
+        IpPattern::Single(ip) => client_ip == ip,
+        IpPattern::CidrV4 { net_ip, mask } => {
+            if let std::net::IpAddr::V4(c_ip) = client_ip {
+                let c_u32 = u32::from(*c_ip);
+                let net_u32 = u32::from(*net_ip);
+                let shift = 32 - *mask;
+                if shift == 32 {
+                    true
+                } else {
+                    (c_u32 >> shift) == (net_u32 >> shift)
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub struct IpRestrictionPlugin {
+    allow_list: Option<Vec<IpPattern>>,
+    deny_list: Option<Vec<IpPattern>>,
+    // 原始字符串，用于在日志中回显
+    #[allow(dead_code)]
+    raw_allow_list: Option<Vec<String>>,
+    raw_deny_list: Option<Vec<String>>,
+}
+
+
+impl IpRestrictionPlugin {
+    pub fn new(
+        allow_list: Option<Vec<IpPattern>>,
+        deny_list: Option<Vec<IpPattern>>,
+        raw_allow_list: Option<Vec<String>>,
+        raw_deny_list: Option<Vec<String>>,
+    ) -> Self {
         Self {
             allow_list,
             deny_list,
+            raw_allow_list,
+            raw_deny_list,
         }
-    }
-
-    // 辅助函数，用来判断 client_ip 是否匹配给定的 pattern（支持精确 IP 和 IPv4 CIDR）
-    fn match_ip(&self, client_ip: &std::net::IpAddr, pattern: &str) -> bool {
-        let pattern_trimmed = pattern.trim();
-        if pattern_trimmed == client_ip.to_string() {
-            return true;
-        }
-
-        // 尝试解析为 CIDR，例如 192.168.1.0/24
-        if let Some((ip_str, mask_str)) = pattern_trimmed.split_once('/')
-            && let (Ok(cidr_ip), Ok(mask)) =
-                (ip_str.parse::<std::net::IpAddr>(), mask_str.parse::<u8>())
-            && let (std::net::IpAddr::V4(c_ip), std::net::IpAddr::V4(net_ip)) = (client_ip, cidr_ip)
-            && mask <= 32
-        {
-            let c_u32 = u32::from(*c_ip);
-            let net_u32 = u32::from(net_ip);
-            let shift = 32 - mask;
-            return if shift == 32 {
-                true
-            } else {
-                (c_u32 >> shift) == (net_u32 >> shift)
-            };
-        }
-        // 本插件主要支持常见的 IPv4 CIDR 格式
-        false
     }
 }
 
 #[async_trait]
-impl GatewayPlugin for IPRestrictionPlugin {
+impl GatewayPlugin for IpRestrictionPlugin {
     fn name(&self) -> &str {
         "IPRestriction"
     }
@@ -71,12 +103,18 @@ impl GatewayPlugin for IPRestrictionPlugin {
 
         // 1. 优先检查黑名单
         if let Some(deny_list) = &self.deny_list {
-            for pattern in deny_list {
-                if self.match_ip(&client_ip, pattern) {
+            for (idx, pattern) in deny_list.iter().enumerate() {
+                if match_ip(&client_ip, pattern) {
+                    let raw_pattern = self
+                        .raw_deny_list
+                        .as_ref()
+                        .and_then(|list| list.get(idx))
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
                     log::warn!(
                         "IPRestriction 插件拦截: 客户端 IP [{}] 命中了黑名单段 [{}]",
                         client_ip,
-                        pattern
+                        raw_pattern
                     );
                     return Ok(PluginAction::reject(
                         403,
@@ -91,7 +129,7 @@ impl GatewayPlugin for IPRestrictionPlugin {
         if let Some(allow_list) = &self.allow_list {
             let mut allowed = false;
             for pattern in allow_list {
-                if self.match_ip(&client_ip, pattern) {
+                if match_ip(&client_ip, pattern) {
                     allowed = true;
                     break;
                 }
@@ -116,16 +154,34 @@ impl GatewayPlugin for IPRestrictionPlugin {
 use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 
 #[derive(Deserialize)]
-pub struct IPRestrictionConfig {
+pub struct IpRestrictionConfig {
     pub allow_list: Option<Vec<String>>,
     pub deny_list: Option<Vec<String>>,
 }
 
-impl GatewayPluginWithConfig for IPRestrictionPlugin {
-    type Config = IPRestrictionConfig;
+impl GatewayPluginWithConfig for IpRestrictionPlugin {
+    type Config = IpRestrictionConfig;
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(IPRestrictionPlugin::new(
+        let allow_list = match config.allow_list.as_ref() {
+            Some(list) => {
+                let parsed: Result<Vec<_>, _> = list.iter().map(|s| parse_ip_pattern(s)).collect();
+                Some(parsed?)
+            }
+            None => None,
+        };
+
+        let deny_list = match config.deny_list.as_ref() {
+            Some(list) => {
+                let parsed: Result<Vec<_>, _> = list.iter().map(|s| parse_ip_pattern(s)).collect();
+                Some(parsed?)
+            }
+            None => None,
+        };
+
+        Ok(Arc::new(IpRestrictionPlugin::new(
+            allow_list,
+            deny_list,
             config.allow_list,
             config.deny_list,
         )))
@@ -133,5 +189,6 @@ impl GatewayPluginWithConfig for IPRestrictionPlugin {
 }
 
 inventory::submit! {
-    &AutoPluginCreator::<IPRestrictionPlugin>::new("IPRestriction") as &'static dyn PluginCreator
+    &AutoPluginCreator::<IpRestrictionPlugin>::new("IPRestriction") as &'static dyn PluginCreator
 }
+

@@ -9,6 +9,8 @@ pub use context::GatewayCtx;
 pub use factory::{PluginRegistry, create_plugin, get_registry};
 pub use impls::{
     ApiSignaturePlugin, CircuitBreakerPlugin, CorsPlugin, GrayReleasePlugin, HeaderPlugin,
-    IPRestrictionPlugin, RateLimitPlugin, RedirectPlugin, RequestIdPlugin, RequestSizeLimitPlugin,
+    IPRestrictionPlugin, IpRestrictionPlugin, RateLimitPlugin, RedirectPlugin, RequestIdPlugin,
+    RequestSizeLimitPlugin,
 };
+
 pub use traits::{GatewayPlugin, PluginAction, PluginCreator};
