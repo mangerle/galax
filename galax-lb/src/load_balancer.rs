@@ -369,16 +369,37 @@ fn build_health_checker(
             let tls = cfg.check_type == "https";
             let mut check = HttpHealthCheck::new(service_name, tls);
             // 覆盖默认请求路径
-            let mut req = RequestHeader::build("GET", cfg.path.as_bytes(), None)
-                .expect("构建健康检查请求头失败");
-            req.append_header("Host", service_name).unwrap();
-            check.req = req;
-            // 覆盖阈值与超时
-            check.consecutive_success = cfg.consecutive_success;
-            check.consecutive_failure = cfg.consecutive_failure;
-            check.peer_template.options.connection_timeout = Some(timeout);
-            check.peer_template.options.read_timeout = Some(timeout);
-            Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
+            match RequestHeader::build("GET", cfg.path.as_bytes(), None) {
+                Ok(mut req) => {
+                    if let Err(e) = req.append_header("Host", service_name) {
+                        log::error!(
+                            "健康检查 Host 头追加失败 (服务名 '{}' 异常): {:?}. 将回落使用 'localhost'",
+                            service_name,
+                            e
+                        );
+                        let _ = req.append_header("Host", "localhost");
+                    }
+                    check.req = req;
+                    // 覆盖阈值与超时
+                    check.consecutive_success = cfg.consecutive_success;
+                    check.consecutive_failure = cfg.consecutive_failure;
+                    check.peer_template.options.connection_timeout = Some(timeout);
+                    check.peer_template.options.read_timeout = Some(timeout);
+                    Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
+                }
+                Err(e) => {
+                    log::error!(
+                        "构建健康检查请求头失败 (路径 '{}' 异常): {:?}. 将回落到 TCP 健康检查",
+                        cfg.path,
+                        e
+                    );
+                    let mut check = TcpHealthCheck::default();
+                    check.peer_template.options.connection_timeout = Some(timeout);
+                    check.consecutive_success = cfg.consecutive_success;
+                    check.consecutive_failure = cfg.consecutive_failure;
+                    Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
+                }
+            }
         }
         _ => {
             log::warn!("未知健康检查类型 [{}], 回落到 TCP", cfg.check_type);
@@ -386,5 +407,47 @@ fn build_health_checker(
             check.peer_template.options.connection_timeout = Some(timeout);
             Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_common::HealthCheckConfig;
+
+    #[test]
+    fn test_build_health_checker_invalid_service_name_fallback() {
+        let cfg = HealthCheckConfig {
+            check_type: "http".to_string(),
+            interval_secs: 5,
+            timeout_ms: 1000,
+            consecutive_success: 2,
+            consecutive_failure: 3,
+            path: "/health".to_string(),
+            parallel: false,
+        };
+
+        let invalid_service_name = "服务_invalid_名称_测试";
+
+        let checker = build_health_checker(&cfg, invalid_service_name);
+        assert_eq!(checker.health_threshold(true), 2);
+        assert_eq!(checker.health_threshold(false), 3);
+    }
+
+    #[test]
+    fn test_build_health_checker_invalid_path_fallback() {
+        let cfg = HealthCheckConfig {
+            check_type: "http".to_string(),
+            interval_secs: 5,
+            timeout_ms: 1000,
+            consecutive_success: 2,
+            consecutive_failure: 3,
+            path: "/health\r\n".to_string(),
+            parallel: false,
+        };
+
+        let checker = build_health_checker(&cfg, "my-service");
+        assert_eq!(checker.health_threshold(true), 2);
+        assert_eq!(checker.health_threshold(false), 3);
     }
 }
