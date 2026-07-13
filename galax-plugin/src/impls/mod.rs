@@ -15,7 +15,6 @@ pub use cors::CorsPlugin;
 pub use gray_release::GrayReleasePlugin;
 pub use header::HeaderPlugin;
 pub use ip_restriction::IpRestrictionPlugin;
-pub type IPRestrictionPlugin = IpRestrictionPlugin;
 
 pub use rate_limit::RateLimitPlugin;
 pub use redirect::RedirectPlugin;
