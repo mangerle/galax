@@ -1,5 +1,7 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, PluginAction};
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
 use async_trait::async_trait;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -44,8 +46,6 @@ impl GatewayPlugin for RedirectPlugin {
         })
     }
 }
-
-use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 
 #[derive(Deserialize)]
 pub struct RedirectConfig {

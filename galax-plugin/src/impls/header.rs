@@ -1,5 +1,7 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, PluginAction};
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -136,8 +138,6 @@ impl GatewayPlugin for HeaderPlugin {
         Ok(())
     }
 }
-
-use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
 
 #[derive(Deserialize)]
 pub struct HeaderRule {
