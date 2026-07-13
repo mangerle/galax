@@ -148,8 +148,7 @@ fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<Route
 
     for svc in discovered.iter() {
         let service_cfg = base.services.get(svc);
-        let protocol = service_cfg.map(|s| s.protocol).unwrap_or_default();
-        let tls = service_cfg.map(|s| s.tls).unwrap_or_default();
+        let (protocol, tls) = service_cfg.map(|s| (s.protocol, s.tls)).unwrap_or_default();
         let target = UpstreamTarget::LoadBalance {
             service_name: svc.clone(),
             is_tls: tls,
