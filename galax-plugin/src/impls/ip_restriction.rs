@@ -161,21 +161,24 @@ impl GatewayPluginWithConfig for IpRestrictionPlugin {
     type Config = IpRestrictionConfig;
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
-        let allow_list = match config.allow_list.as_ref() {
-            Some(list) => {
-                let parsed: Result<Vec<_>, _> = list.iter().map(|s| parse_ip_pattern(s)).collect();
-                Some(parsed?)
-            }
-            None => None,
-        };
-
-        let deny_list = match config.deny_list.as_ref() {
-            Some(list) => {
-                let parsed: Result<Vec<_>, _> = list.iter().map(|s| parse_ip_pattern(s)).collect();
-                Some(parsed?)
-            }
-            None => None,
-        };
+        let allow_list = config
+            .allow_list
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|s| parse_ip_pattern(s))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        let deny_list = config
+            .deny_list
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|s| parse_ip_pattern(s))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
 
         Ok(Arc::new(IpRestrictionPlugin::new(
             allow_list,
