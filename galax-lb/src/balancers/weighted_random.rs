@@ -5,7 +5,21 @@ use std::sync::atomic::AtomicUsize;
 
 /// 4. 加权随机负载均衡器 (Weighted Random)
 pub struct WeightedRandomBalancer {
-    pub index: AtomicUsize,
+    index: AtomicUsize,
+}
+
+impl WeightedRandomBalancer {
+    pub fn new() -> Self {
+        Self {
+            index: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Default for WeightedRandomBalancer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LoadBalancer for WeightedRandomBalancer {

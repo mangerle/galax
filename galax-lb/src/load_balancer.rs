@@ -92,13 +92,9 @@ impl ServiceLoadBalancer {
         health_check_config: Option<&galax_common::HealthCheckConfig>,
     ) -> Self {
         let balancer: Arc<dyn LoadBalancer> = match policy {
-            LbPolicy::Random => Arc::new(RandomBalancer {
-                index: AtomicUsize::new(0),
-            }),
+            LbPolicy::Random => Arc::new(RandomBalancer::new()),
             LbPolicy::WeightedRoundRobin => Arc::new(WeightedRoundRobinBalancer::new()),
-            LbPolicy::WeightedRandom => Arc::new(WeightedRandomBalancer {
-                index: AtomicUsize::new(0),
-            }),
+            LbPolicy::WeightedRandom => Arc::new(WeightedRandomBalancer::new()),
             LbPolicy::LeastConnections => Arc::new(LeastConnectionsBalancer),
             LbPolicy::P2c => Arc::new(PowerOfTwoChoicesBalancer::new()),
             LbPolicy::RoundRobin => Arc::new(RoundRobinBalancer::new()),
