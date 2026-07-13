@@ -9,8 +9,8 @@ pub use engine::{Gateway, build_plugin_cache};
 pub use galax_plugin::GatewayCtx;
 pub use tls::{GatewayTlsAcceptor, TlsCertificateManager};
 
+use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use async_trait::async_trait;
-use error::{GatewayErrorResponse, respond_short_circuit};
 
 use galax_router::{Route, TimeoutConfig, UpstreamTarget};
 use log::{debug, error, info, warn};
