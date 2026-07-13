@@ -298,12 +298,12 @@ pub struct PluginConfigPayload {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[allow(non_snake_case)]
+#[serde(rename_all = "camelCase")]
 pub struct DomainPayload {
     pub name: String,
     pub protocol: String, // http 或 https
-    pub certIdentifier: Option<String>,
-    pub mustHttps: bool,
+    pub cert_identifier: Option<String>,
+    pub must_https: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

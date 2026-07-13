@@ -760,7 +760,7 @@ pub async fn create_domain(
     let mut config = load_config_or_err!(state);
 
     let https_mode = if payload.protocol == "https" {
-        if payload.mustHttps {
+        if payload.must_https {
             galax_config::HttpsMode::Force
         } else {
             galax_config::HttpsMode::On
@@ -770,7 +770,7 @@ pub async fn create_domain(
     };
 
     // 检查绑定的证书是否存在
-    if let Some(cert_id) = &payload.certIdentifier {
+    if let Some(cert_id) = &payload.cert_identifier {
         if !cert_id.is_empty() && !config.certificates.iter().any(|c| &c.id == cert_id) {
             return bad_request(format!("关联证书 [{}] 不存在", cert_id));
         }
@@ -778,12 +778,12 @@ pub async fn create_domain(
 
     // 存在就更新，不存在就插入
     if let Some(d) = config.domains.iter_mut().find(|d| d.host == payload.name) {
-        d.certificate_id = payload.certIdentifier.filter(|s| !s.is_empty());
+        d.certificate_id = payload.cert_identifier.filter(|s| !s.is_empty());
         d.https_mode = https_mode;
     } else {
         config.domains.push(galax_config::DomainConfig {
             host: payload.name.clone(),
-            certificate_id: payload.certIdentifier.filter(|s| !s.is_empty()),
+            certificate_id: payload.cert_identifier.filter(|s| !s.is_empty()),
             https_mode,
         });
     }
