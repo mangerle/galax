@@ -152,20 +152,20 @@
             <a-input v-model:value="formState.healthCheck.path" placeholder="/health" />
           </a-form-item>
           <a-form-item label="探测间隔(秒)">
-            <a-input-number v-model:value="formState.healthCheck.intervalSecs" :min="1" :max="120" style="width: 100%" />
+            <a-input-number v-model:value="formState.healthCheck.interval_secs" :min="1" :max="120" style="width: 100%" />
           </a-form-item>
           <a-form-item label="探测超时(毫秒)">
-            <a-input-number v-model:value="formState.healthCheck.timeoutMs" :min="500" :max="30000" style="width: 100%" />
+            <a-input-number v-model:value="formState.healthCheck.timeout_ms" :min="500" :max="30000" style="width: 100%" />
           </a-form-item>
           <a-row :gutter="16">
             <a-col :span="12">
               <a-form-item label="连续成功次数">
-                <a-input-number v-model:value="formState.healthCheck.consecutiveSuccess" :min="1" :max="10" style="width: 100%" />
+                <a-input-number v-model:value="formState.healthCheck.consecutive_success" :min="1" :max="10" style="width: 100%" />
               </a-form-item>
             </a-col>
             <a-col :span="12">
               <a-form-item label="连续失败次数">
-                <a-input-number v-model:value="formState.healthCheck.consecutiveFailure" :min="1" :max="10" style="width: 100%" />
+                <a-input-number v-model:value="formState.healthCheck.consecutive_failure" :min="1" :max="10" style="width: 100%" />
               </a-form-item>
             </a-col>
           </a-row>
@@ -352,10 +352,10 @@ const formState = reactive({
   healthCheck: {
     type: 'http',
     path: '/health',
-    intervalSecs: 10,
-    timeoutMs: 2000,
-    consecutiveSuccess: 2,
-    consecutiveFailure: 3,
+    interval_secs: 10,
+    timeout_ms: 2000,
+    consecutive_success: 2,
+    consecutive_failure: 3,
     parallel: false,
   },
   timeout: {
@@ -416,12 +416,12 @@ const showEditDrawer = (record: any) => {
   if (record.healthCheck) {
     formState.healthEnabled = true;
     formState.healthCheck = {
-      type: record.healthCheck.checkType || 'http',
+      type: record.healthCheck.type || 'http',
       path: record.healthCheck.path || '/health',
-      intervalSecs: record.healthCheck.intervalSecs || 10,
-      timeoutMs: record.healthCheck.timeoutMs || 2000,
-      consecutiveSuccess: record.healthCheck.consecutiveSuccess || 2,
-      consecutiveFailure: record.healthCheck.consecutiveFailure || 3,
+      interval_secs: record.healthCheck.interval_secs || 10,
+      timeout_ms: record.healthCheck.timeout_ms || 2000,
+      consecutive_success: record.healthCheck.consecutive_success || 2,
+      consecutive_failure: record.healthCheck.consecutive_failure || 3,
       parallel: record.healthCheck.parallel || false,
     };
   } else {
