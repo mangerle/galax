@@ -148,7 +148,7 @@ where
 // 声明收集器，用于在编译期自动汇聚所有通过 inventory::submit! 注册 PluginCreator
 inventory::collect!(&'static dyn PluginCreator);
 
-/// 辅助方法：将字符串类型的 HashMap 批量解析为強类型的 HeaderName 和 HeaderValue。
+/// 辅助方法：将字符串类型的 HashMap 批量解析为强类型的 HeaderName 和 HeaderValue。
 pub fn parse_header_map(
     headers_map: HashMap<String, String>,
 ) -> anyhow::Result<Vec<(http::header::HeaderName, http::header::HeaderValue)>> {
