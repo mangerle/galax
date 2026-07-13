@@ -1,4 +1,5 @@
-use crate::route::{Route, RouteDefinition};
+use crate::route::Route;
+use galax_common::RouteDefinition;
 use matchit::Router as MatchitRouter;
 use std::collections::HashMap;
 use std::sync::Arc;

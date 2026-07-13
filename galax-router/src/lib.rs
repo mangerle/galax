@@ -4,11 +4,12 @@
 pub mod registry;
 pub mod route;
 
-pub use galax_common::{HeaderMatch, Predicates, RegexSpec};
-pub use registry::RouteRegistry;
-pub use route::{
-    PluginDefinition, Route, RouteDefinition, TcpKeepaliveConfig, TimeoutConfig, UpstreamTarget,
+pub use galax_common::{
+    HeaderMatch, PluginDefinition, Predicates, RegexSpec, RouteDefinition, TcpKeepaliveConfig,
+    TimeoutConfig, UpstreamTarget,
 };
+pub use registry::RouteRegistry;
+pub use route::Route;
 
 #[cfg(test)]
 mod tests {
