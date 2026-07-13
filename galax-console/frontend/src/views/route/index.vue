@@ -213,48 +213,49 @@
               <!-- Header 统一修饰规则列表 -->
               <div v-if="routePluginConfigDrawer.plugin?.name === 'Header'">
                 <div style="font-weight: bold; margin-bottom: 12px">Header 统一修饰规则列表：</div>
-                <div v-for="(rule, index) in rpcHeaderRulesFormState.rules" :key="index" class="dynamic-form-row">
-                  <a-card size="small" style="margin-bottom: 12px; background-color: #fafafa">
-                    <a-row :gutter="12" style="align-items: center">
-                      <a-col :span="6">
-                        <a-form-item label="作用对象" style="margin-bottom: 0">
-                          <a-select v-model:value="rule.target" style="width: 100%" @change="syncRpcFormToYaml">
-                            <a-select-option value="request">请求头 (Request)</a-select-option>
-                            <a-select-option value="response">响应头 (Response)</a-select-option>
-                          </a-select>
-                        </a-form-item>
-                      </a-col>
-                      <a-col :span="6">
-                        <a-form-item label="操作类型" style="margin-bottom: 0">
-                          <a-select v-model:value="rule.action" style="width: 100%" @change="syncRpcFormToYaml">
-                            <a-select-option value="add">追加 (Add)</a-select-option>
-                            <a-select-option value="set">设置 (Set)</a-select-option>
-                            <a-select-option value="remove">删除 (Remove)</a-select-option>
-                          </a-select>
-                        </a-form-item>
-                      </a-col>
-                      <a-col :span="5">
-                        <a-form-item label="Header 键" style="margin-bottom: 0">
-                          <a-input v-model:value="rule.name" placeholder="键名" @change="syncRpcFormToYaml" />
-                        </a-form-item>
-                      </a-col>
-                      <a-col :span="5">
-                        <a-form-item label="Header 值" style="margin-bottom: 0">
-                          <a-input v-model:value="rule.value" placeholder="值 (Remove时无效)" :disabled="rule.action === 'remove'" @change="syncRpcFormToYaml" />
-                        </a-form-item>
-                      </a-col>
-                      <a-col :span="2" style="text-align: center; padding-top: 24px">
-                        <a-button danger type="link" @click="removeRpcHeaderRule(index)">
-                          <template #icon><DeleteOutlined /></template>
-                        </a-button>
-                      </a-col>
-                    </a-row>
-                  </a-card>
+                <div class="factor-table">
+                  <a-row class="factor-header" :gutter="8">
+                    <a-col :span="6">作用对象</a-col>
+                    <a-col :span="6">操作类型</a-col>
+                    <a-col :span="5">Header 键</a-col>
+                    <a-col :span="5">Header 值</a-col>
+                    <a-col :span="2" style="text-align: center">操作</a-col>
+                  </a-row>
+                  <div v-if="rpcHeaderRulesFormState.rules.length === 0" class="factor-empty">
+                    <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
+                  </div>
+                  <a-row v-else v-for="(rule, index) in rpcHeaderRulesFormState.rules" :key="index" class="factor-row" :gutter="8">
+                    <a-col :span="6">
+                      <a-select v-model:value="rule.target" style="width: 100%" @change="syncRpcFormToYaml">
+                        <a-select-option value="request">请求头</a-select-option>
+                        <a-select-option value="response">响应头</a-select-option>
+                      </a-select>
+                    </a-col>
+                    <a-col :span="6">
+                      <a-select v-model:value="rule.action" style="width: 100%" @change="syncRpcFormToYaml">
+                        <a-select-option value="add">追加</a-select-option>
+                        <a-select-option value="set">设置</a-select-option>
+                        <a-select-option value="remove">删除</a-select-option>
+                      </a-select>
+                    </a-col>
+                    <a-col :span="5">
+                      <a-input v-model:value="rule.name" placeholder="键名" @change="syncRpcFormToYaml" />
+                    </a-col>
+                    <a-col :span="5">
+                      <a-input v-model:value="rule.value" placeholder="值 (Remove时无效)" :disabled="rule.action === 'remove'" @change="syncRpcFormToYaml" />
+                    </a-col>
+                    <a-col :span="2" style="text-align: center">
+                      <a-button type="link" danger @click="removeRpcHeaderRule(index)" style="padding: 0">
+                        <template #icon><DeleteOutlined /></template>
+                      </a-button>
+                    </a-col>
+                  </a-row>
                 </div>
-                <a-button type="dashed" block @click="addRpcHeaderRule" style="margin-top: 8px">
-                  <template #icon><PlusOutlined /></template>
-                  添加修饰规则
-                </a-button>
+                <div style="margin-top: 8px">
+                  <span class="add-param-btn" @click="addRpcHeaderRule">
+                    <PlusOutlined style="margin-right: 4px" />添加修饰规则
+                  </span>
+                </div>
               </div>
 
               <!-- ApiSignature -->

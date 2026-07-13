@@ -103,48 +103,49 @@
               <!-- Header 统一修饰规则列表 -->
               <div v-if="configDrawerState.plugin?.name === 'Header'">
                 <div style="font-weight: bold; margin-bottom: 12px">Header 统一修饰规则列表：</div>
-                <div v-for="(rule, index) in headerRulesFormState.rules" :key="index" class="dynamic-form-row">
-                  <a-card size="small" style="margin-bottom: 12px; background-color: #fafafa">
-                    <a-row :gutter="12" style="align-items: center">
-                      <a-col :span="6">
-                        <a-form-item label="作用对象" style="margin-bottom: 0">
-                          <a-select v-model:value="rule.target" style="width: 100%" @change="syncFormToYaml">
-                            <a-select-option value="request">请求头 (Request)</a-select-option>
-                            <a-select-option value="response">响应头 (Response)</a-select-option>
-                          </a-select>
-                        </a-form-item>
-                      </a-col>
-                      <a-col :span="6">
-                        <a-form-item label="操作类型" style="margin-bottom: 0">
-                          <a-select v-model:value="rule.action" style="width: 100%" @change="syncFormToYaml">
-                            <a-select-option value="add">追加 (Add)</a-select-option>
-                            <a-select-option value="set">设置 (Set)</a-select-option>
-                            <a-select-option value="remove">删除 (Remove)</a-select-option>
-                          </a-select>
-                        </a-form-item>
-                      </a-col>
-                      <a-col :span="5">
-                        <a-form-item label="Header 键" style="margin-bottom: 0">
-                          <a-input v-model:value="rule.name" placeholder="键名" @change="syncFormToYaml" />
-                        </a-form-item>
-                      </a-col>
-                      <a-col :span="5">
-                        <a-form-item label="Header 值" style="margin-bottom: 0">
-                          <a-input v-model:value="rule.value" placeholder="值 (Remove时无效)" :disabled="rule.action === 'remove'" @change="syncFormToYaml" />
-                        </a-form-item>
-                      </a-col>
-                      <a-col :span="2" style="text-align: center; padding-top: 24px">
-                        <a-button danger type="link" @click="removeHeaderRule(index)">
-                          <template #icon><DeleteOutlined /></template>
-                        </a-button>
-                      </a-col>
-                    </a-row>
-                  </a-card>
+                <div class="factor-table">
+                  <a-row class="factor-header" :gutter="8">
+                    <a-col :span="6">作用对象</a-col>
+                    <a-col :span="6">操作类型</a-col>
+                    <a-col :span="5">Header 键</a-col>
+                    <a-col :span="5">Header 值</a-col>
+                    <a-col :span="2" style="text-align: center">操作</a-col>
+                  </a-row>
+                  <div v-if="headerRulesFormState.rules.length === 0" class="factor-empty">
+                    <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
+                  </div>
+                  <a-row v-else v-for="(rule, index) in headerRulesFormState.rules" :key="index" class="factor-row" :gutter="8">
+                    <a-col :span="6">
+                      <a-select v-model:value="rule.target" style="width: 100%" @change="syncFormToYaml">
+                        <a-select-option value="request">请求头</a-select-option>
+                        <a-select-option value="response">响应头</a-select-option>
+                      </a-select>
+                    </a-col>
+                    <a-col :span="6">
+                      <a-select v-model:value="rule.action" style="width: 100%" @change="syncFormToYaml">
+                        <a-select-option value="add">追加</a-select-option>
+                        <a-select-option value="set">设置</a-select-option>
+                        <a-select-option value="remove">删除</a-select-option>
+                      </a-select>
+                    </a-col>
+                    <a-col :span="5">
+                      <a-input v-model:value="rule.name" placeholder="键名" @change="syncFormToYaml" />
+                    </a-col>
+                    <a-col :span="5">
+                      <a-input v-model:value="rule.value" placeholder="值 (Remove时无效)" :disabled="rule.action === 'remove'" @change="syncFormToYaml" />
+                    </a-col>
+                    <a-col :span="2" style="text-align: center">
+                      <a-button type="link" danger @click="removeHeaderRule(index)" style="padding: 0">
+                        <template #icon><DeleteOutlined /></template>
+                      </a-button>
+                    </a-col>
+                  </a-row>
                 </div>
-                <a-button type="dashed" block @click="addHeaderRule" style="margin-top: 8px">
-                  <template #icon><PlusOutlined /></template>
-                  添加修饰规则
-                </a-button>
+                <div style="margin-top: 8px">
+                  <span class="add-param-btn" @click="addHeaderRule">
+                    <PlusOutlined style="margin-right: 4px" />添加修饰规则
+                  </span>
+                </div>
               </div>
 
               <!-- ApiSignature -->
@@ -411,7 +412,7 @@
 
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
-import { message } from 'ant-design-vue';
+import { message, Empty } from 'ant-design-vue';
 import { RedoOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
 import request from '../../utils/request';
 import * as jsYaml from 'js-yaml';
@@ -898,5 +899,58 @@ onMounted(() => {
   border-radius: 6px;
   background: #fafafa;
   margin-bottom: 12px;
+}
+
+.factor-table {
+  border: 1px solid #f0f0f0;
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.factor-header {
+  background: #fafafa;
+  padding: 8px 12px;
+  font-weight: bold;
+  border-bottom: 1px solid #e8e8e8;
+  font-size: 13px;
+  color: rgba(0, 0, 0, 0.85);
+}
+
+.factor-row {
+  padding: 8px 12px;
+  border-bottom: 1px solid #f0f0f0;
+  align-items: center;
+}
+
+.factor-row:last-child {
+  border-bottom: none;
+}
+
+/* 暂无数据面板微调，保持其轻量与紧凑 */
+.factor-empty {
+  padding: 16px 0;
+  text-align: center;
+  background: #fff;
+}
+
+.factor-empty :deep(.ant-empty-image) {
+  height: 40px;
+  margin-bottom: 8px;
+}
+
+/* 极简蓝色添加按钮 */
+.add-param-btn {
+  color: #1890ff;
+  cursor: pointer;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  user-select: none;
+  transition: color 0.3s;
+}
+
+.add-param-btn:hover {
+  color: #40a9ff;
 }
 </style>
