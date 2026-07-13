@@ -3,7 +3,7 @@ use std::fs::File;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use galax_common::ServiceInstance;
+use galax_common::{ServiceInstance, TimeoutConfig};
 
 /// 服务发现多源配置枚举。支持 Static 本地发现和 Nacos 动态发现。
 ///
@@ -248,21 +248,6 @@ impl Default for LogConfig {
     }
 }
 
-/// 连接超时配置。对应静态启动配置 `gateway.yaml` 的 `timeout` 段。
-///
-/// 该配置为启动期一次性读取的静态配置，不支持运行时热更新，修改后需重启生效。
-///
-/// **优先级**：路由级 `timeout`（`RouteDefinition.timeout`） > 此处全局 `idle` >
-/// 内置默认（HTTP 路由 30s，WebSocket 路由 300s）。
-///
-/// **语义说明**：`idle` 同时作用于 HTTP 连接池清理与 WebSocket 升级后连接的空闲检测。
-/// 网关内部按协议映射到 Pingora 的不同超时字段：
-/// - HTTP 路由：映射到 `idle_timeout`（连接池空闲清理）+ `read_timeout`（慢速攻击防护）；
-/// - WebSocket 路由：映射到 `read_timeout` / `write_timeout`（升级后连接独占，不走连接池）。
-///
-/// 详见 `docs/timeout_design.md`。
-pub use galax_common::TimeoutConfig;
-
 /// 可观测性配置。对应静态启动配置 `gateway.yaml` 的 `observability` 段。
 ///
 /// 控制管理端口(健康检查 + Prometheus 指标暴露)的启用与监听地址。
@@ -497,7 +482,20 @@ pub struct GatewayConfig {
     /// Pingora 原生服务器配置(可选),可以直接序列化并透明赋给 Pingora Server
     pub pingora: Option<pingora::server::configuration::ServerConf>,
 
-    /// 连接超时配置。未配置时回落到 [`TimeoutConfig::default`]（全部使用内置默认值）。
+    /// 连接超时配置。对应静态启动配置 `gateway.yaml` 的 `timeout` 段。
+    ///
+    /// 该配置为启动期一次性读取的静态配置，不支持运行时热更新，修改后需重启生效。
+    ///
+    /// **优先级**：路由级 `timeout`（`RouteDefinition.timeout`） > 此处全局 `idle` >
+    /// 内置默认（HTTP 路由 30s，WebSocket 路由 300s）。
+    ///
+    /// **语义说明**：`idle` 同时作用于 HTTP 连接池清理与 WebSocket 升级后连接的空闲检测。
+    /// 网关内部按协议映射到 Pingora 的不同超时字段：
+    /// - HTTP 路由：映射到 `idle_timeout`（连接池空闲清理）+ `read_timeout`（慢速攻击防护）；
+    /// - WebSocket 路由：映射到 `read_timeout` / `write_timeout`（升级后连接独占，不走连接池）。
+    ///
+    /// 未配置时回落到 [`TimeoutConfig::default`]（全部使用内置默认值）。
+    /// 详见 `docs/timeout_design.md`。
     #[serde(default)]
     pub timeout: TimeoutConfig,
 

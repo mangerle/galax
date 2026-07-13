@@ -18,6 +18,7 @@ pub use dynamic::{
     CertificateConfig, DomainConfig, DynamicConfig, DynamicConfigExt, HttpsMode, ServiceConfig,
     UpstreamProtocol,
 };
+pub use galax_common::TimeoutConfig;
 pub use source::{ConfigSource, FileConfigSource, NacosConfigSource};
 pub use startup::{
     AdminConsoleConfig, AnsiMode, ConsoleAccount, ConsoleConfig, ConsoleTarget, DiscoveryConfig,

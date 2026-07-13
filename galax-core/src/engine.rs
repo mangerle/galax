@@ -7,7 +7,7 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 
 use galax_config::DynamicConfig;
-use galax_config::startup::TimeoutConfig;
+use galax_config::TimeoutConfig;
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{GatewayPlugin, create_plugin};
 use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry, UpstreamTarget};
