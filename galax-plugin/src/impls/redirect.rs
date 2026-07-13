@@ -35,8 +35,7 @@ impl GatewayPlugin for RedirectPlugin {
             self.status
         );
 
-        let mut headers = HashMap::new();
-        headers.insert("Location".to_string(), self.location.clone());
+        let headers = HashMap::from([("Location".to_string(), self.location.clone())]);
 
         Ok(PluginAction::ShortCircuit {
             status: self.status,

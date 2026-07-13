@@ -25,16 +25,12 @@ impl CorsPlugin {
         allow_credentials: Option<bool>,
         max_age: Option<u32>,
     ) -> Self {
-        let precompiled_allow_methods = if allow_methods.is_empty() {
-            None
-        } else {
-            http::HeaderValue::from_str(&allow_methods.join(", ")).ok()
-        };
-        let precompiled_allow_headers = if allow_headers.is_empty() {
-            None
-        } else {
-            http::HeaderValue::from_str(&allow_headers.join(", ")).ok()
-        };
+        let precompiled_allow_methods = (!allow_methods.is_empty())
+            .then(|| http::HeaderValue::from_str(&allow_methods.join(", ")).ok())
+            .flatten();
+        let precompiled_allow_headers = (!allow_headers.is_empty())
+            .then(|| http::HeaderValue::from_str(&allow_headers.join(", ")).ok())
+            .flatten();
         let precompiled_allow_credentials = if allow_credentials == Some(true) {
             Some(http::HeaderValue::from_static("true"))
         } else {
