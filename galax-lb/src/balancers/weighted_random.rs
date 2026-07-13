@@ -34,14 +34,13 @@ impl LoadBalancer for WeightedRandomBalancer {
             return Some(instances[rand_idx].clone());
         }
 
-        let rand_val = fast_random(&self.index, usize::MAX);
-        let normalized = (rand_val as f64) / (usize::MAX as f64);
-        let target = normalized * (total_weight as f64);
+        // 在 [0, total_weight) 区间均匀采样,线性扫描累加权重命中
+        let target = fast_random(&self.index, total_weight as usize);
 
-        let mut current_sum = 0.0;
+        let mut current_sum = 0u32;
         for inst in instances {
-            current_sum += inst.weight as f64;
-            if target < current_sum {
+            current_sum += inst.weight;
+            if target < current_sum as usize {
                 return Some(inst.clone());
             }
         }
