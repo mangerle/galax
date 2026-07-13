@@ -736,7 +736,8 @@ pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoRespons
                 "name": d.host,
                 "httpsMode": d.https_mode,
                 "certIdentifier": d.certificate_id,
-                "createTime": "2026-07-08 12:00:00"
+                // DomainConfig 暂无创建时间字段,返回空串由前端处理展示
+                "createTime": ""
             })
         })
         .collect();
