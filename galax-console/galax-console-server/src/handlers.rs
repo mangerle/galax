@@ -819,7 +819,7 @@ pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl In
             let mut validity_end = "".to_string();
             // 兼容性优化：网关配置的证书(c.cert)可能是 PEM 格式的证书文本，也可能是本地证书文件的物理路径。
             // 首先尝试直接作为 PEM 字节解析；若失败（可能配置的是文件路径），则尝试从物理磁盘读取文件内容后再进行解析，
-            // 从而自愈由于路径配置导致控制台无法解析有效期并展示假数据的问题。
+            // 从而自愈由于路径配置导致控制台无法解析有效期的问题。
             let mut x509_opt = openssl::x509::X509::from_pem(c.cert.as_bytes()).ok();
             if x509_opt.is_none() {
                 if let Ok(content) = std::fs::read_to_string(c.cert.trim()) {
@@ -829,10 +829,9 @@ pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl In
             if let Some(x509) = x509_opt {
                 validity_start = x509.not_before().to_string();
                 validity_end = x509.not_after().to_string();
-            }
-            if validity_start.is_empty() {
-                validity_start = "2026-07-08 00:00:00".to_string();
-                validity_end = "2027-07-08 23:59:59".to_string();
+            } else {
+                // 解析失败(非 PEM 文本且非可读文件路径)返回空值,前端已兼容空值展示
+                log::warn!("证书 [{}] 有效期解析失败,返回空值", c.id);
             }
 
             serde_json::json!({
