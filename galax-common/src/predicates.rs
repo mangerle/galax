@@ -15,7 +15,7 @@ impl RegexSpec {
     /// 用正则字符串构造,非法时返回错误。供测试与编程式构造使用。
     pub fn new(pattern: &str) -> anyhow::Result<Self> {
         let re = Regex::new(pattern)
-            .map_err(|e| anyhow::anyhow!("请求头正则编译失败 [{}]: {}", pattern, e))?;
+            .map_err(|e| anyhow::anyhow!("正则表达式编译失败 [{}]: {}", pattern, e))?;
         Ok(Self {
             pattern: pattern.to_string(),
             re,
@@ -44,7 +44,7 @@ impl<'de> Deserialize<'de> for RegexSpec {
     {
         let pattern = String::deserialize(deserializer)?;
         let re = Regex::new(&pattern).map_err(|e| {
-            serde::de::Error::custom(format!("请求头正则编译失败 [{}]: {}", pattern, e))
+            serde::de::Error::custom(format!("正则表达式编译失败 [{}]: {}", pattern, e))
         })?;
         Ok(Self { pattern, re })
     }
