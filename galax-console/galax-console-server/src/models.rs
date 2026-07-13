@@ -34,7 +34,6 @@ pub struct FrontendRoute {
     pub domains: Vec<String>, // 对应 predicates.header["Host"]
     #[validate(length(min = 1, message = "路由匹配路径不能为空"))]
     pub paths: Vec<String>, // 对应 predicates.path
-    pub status: String,       // 固定 "已生效"
     pub methods: Vec<String>, // 对应 predicates.method
     pub headers: Vec<FrontendHeader>, // 对应 predicates.header (排除 Host)
     pub strip_prefix: Option<usize>, // 对应 strip_prefix
@@ -60,7 +59,7 @@ pub fn protocol_to_scheme(protocol: UpstreamProtocol) -> &'static str {
 }
 
 // 将网关路由定义转换为前端路由
-pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendRoute {
+pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
     let mut domains = Vec::new();
     let mut headers = Vec::new();
     let mut methods = Vec::new();
@@ -142,7 +141,6 @@ pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendR
         name: def.id.clone(),
         domains,
         paths,
-        status,
         methods,
         headers,
         strip_prefix: def.strip_prefix,
@@ -427,7 +425,6 @@ mod tests {
             name: "test_route".to_string(),
             domains: vec![],
             paths: vec!["/api".to_string()],
-            status: "已生效".to_string(),
             methods: vec![],
             headers: vec![],
             strip_prefix: None,

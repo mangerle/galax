@@ -34,10 +34,7 @@ macro_rules! load_config_or_err {
 macro_rules! save_config_or_err {
     ($state:expr, $config:expr) => {
         match $state.config_source.save_config($config).await {
-            Ok(_) => {
-                // 同步更新网关内存期望配置镜像，消除写后即读的异步调度延迟
-                $state.gateway.update_base_config($config.clone());
-            }
+            Ok(_) => {}
             Err(e) => {
                 log::error!("保存动态配置失败: {:?}", e);
                 return internal_server_error(format!("保存动态配置失败: {}", e));
@@ -265,30 +262,10 @@ pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl Int
 
 // 获取路由列表
 pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
-    let config = state.gateway.get_current_config();
+    let config = load_config_or_err!(state);
 
-    // 获取网关内存中真实生效的路由 ID 集合
-    let runtime_state = state.gateway.state.load();
-    let active_route_ids: std::collections::HashSet<&str> = runtime_state
-        .route_registry
-        .get_routes()
-        .keys()
-        .map(|k| k.as_str())
-        .collect();
-
-    let frontend_routes: Vec<FrontendRoute> = config
-        .routes
-        .iter()
-        .map(|r| {
-            let status = if active_route_ids.contains(r.id.as_str()) {
-                "已生效"
-            } else {
-                "未生效"
-            };
-            route_def_to_frontend(r, status.to_string())
-        })
-        .collect();
+    let frontend_routes: Vec<FrontendRoute> =
+        config.routes.iter().map(route_def_to_frontend).collect();
 
     (StatusCode::OK, Json(ApiResponse::success(frontend_routes))).into_response()
 }
@@ -375,8 +352,7 @@ pub async fn get_route_plugins(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
-    let config = state.gateway.get_current_config();
+    let config = load_config_or_err!(state);
 
     // 查找路由的已有插件配置
     let existing_plugins = config
@@ -479,8 +455,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
     // 获取内存中活跃的负载均衡器快照，用以查询真实的实例健康状态
     let active_balancers = state.gateway.lb_registry.get_active_balancers();
 
-    // 性能优化：直接读取网关内存中已加载的动态配置基线快照，零文件 IO 与反序列化开销
-    let dynamic_config = state.gateway.get_current_config();
+    let dynamic_config = load_config_or_err!(state);
 
     let mut services_response = Vec::new();
     for (svc_name, source_type) in services_list {
@@ -598,8 +573,7 @@ pub async fn update_service_config(
 }
 
 pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
-    let dynamic_config = Some(state.gateway.get_current_config());
+    let dynamic_config = load_config_or_err!(state);
 
     // 内置的可用插件模板，从共享元数据生成
     let built_in_templates: Vec<serde_json::Value> = BUILT_IN_PLUGINS
@@ -628,14 +602,16 @@ pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl Into
         let mut priority = -100;
         let mut config_yaml = "".to_string();
 
-        if let Some(ref config) = dynamic_config {
-            if let Some(global_p) = config.global_plugins.iter().find(|gp| gp.name == name) {
-                enabled = true;
-                priority = global_p.order;
-                if let Some(ref args) = global_p.args {
-                    if let Ok(y_str) = serde_yaml::to_string(args) {
-                        config_yaml = y_str;
-                    }
+        if let Some(global_p) = dynamic_config
+            .global_plugins
+            .iter()
+            .find(|gp| gp.name == name)
+        {
+            enabled = true;
+            priority = global_p.order;
+            if let Some(ref args) = global_p.args {
+                if let Ok(y_str) = serde_yaml::to_string(args) {
+                    config_yaml = y_str;
                 }
             }
         }
@@ -655,36 +631,34 @@ pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl Into
     }
 
     // 2. 动态搜集并追加那些「在配置文件中配置了，但不在上述内置列表中」的自定义插件
-    if let Some(ref config) = dynamic_config {
-        for global_p in &config.global_plugins {
-            let name_exists = response_plugins
-                .iter()
-                .any(|p| p.get("name").and_then(|n| n.as_str()) == Some(&global_p.name));
+    for global_p in &dynamic_config.global_plugins {
+        let name_exists = response_plugins
+            .iter()
+            .any(|p| p.get("name").and_then(|n| n.as_str()) == Some(&global_p.name));
 
-            if !name_exists {
-                let mut config_yaml = "".to_string();
-                if let Some(ref args) = global_p.args {
-                    if let Ok(y_str) = serde_yaml::to_string(args) {
-                        config_yaml = y_str;
-                    }
+        if !name_exists {
+            let mut config_yaml = "".to_string();
+            if let Some(ref args) = global_p.args {
+                if let Ok(y_str) = serde_yaml::to_string(args) {
+                    config_yaml = y_str;
                 }
-
-                let custom_plugin = serde_json::json!({
-                    "name": global_p.name,
-                    "title": format!("{} (自定义)", global_p.name),
-                    "description": format!("从动态配置文件中加载的自定义插件，优先级 order 为 {}。", global_p.order),
-                    "category": "auth",
-                    "builtIn": false,
-                    "enabled": true,
-                    "priority": global_p.order,
-                    "configYaml": config_yaml
-                });
-                response_plugins.push(custom_plugin);
             }
+
+            let custom_plugin = serde_json::json!({
+                "name": global_p.name,
+                "title": format!("{} (自定义)", global_p.name),
+                "description": format!("从动态配置文件中加载的自定义插件，优先级 order 为 {}。", global_p.order),
+                "category": "auth",
+                "builtIn": false,
+                "enabled": true,
+                "priority": global_p.order,
+                "configYaml": config_yaml
+            });
+            response_plugins.push(custom_plugin);
         }
     }
 
-    Json(ApiResponse::success(response_plugins))
+    Json(ApiResponse::success(response_plugins)).into_response()
 }
 
 pub async fn update_global_plugin(
@@ -725,8 +699,7 @@ pub async fn update_global_plugin(
 }
 
 pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
-    let config = state.gateway.get_current_config();
+    let config = load_config_or_err!(state);
 
     let list: Vec<serde_json::Value> = config
         .domains
@@ -799,8 +772,7 @@ pub async fn delete_domain(
 }
 
 pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // 性能优化：直接从网关内存中读取动态配置，避免物理磁盘 IO 和 YAML 解析
-    let config = state.gateway.get_current_config();
+    let config = load_config_or_err!(state);
 
     let list: Vec<serde_json::Value> = config
         .certificates

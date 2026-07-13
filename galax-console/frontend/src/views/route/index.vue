@@ -1288,7 +1288,6 @@ const handleDrawerSubmit = async () => {
       name: formState.name,
       domains: [...formState.domains],
       paths: formState.paths.filter(p => p.trim() !== ''),
-      status: '已生效',
       methods: [...formState.methods],
       headers: JSON.parse(JSON.stringify(formState.headers)),
       stripPrefix: formState.stripPrefix,

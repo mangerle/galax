@@ -177,19 +177,6 @@ fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<Route
 }
 
 impl Gateway {
-    /// 获取当前网关内存中真实生效的动态配置基线快照。
-    pub fn get_current_config(&self) -> Arc<DynamicConfig> {
-        self.base_config.load_full()
-    }
-
-    /// 同步更新网关内存中的期望配置镜像。
-    ///
-    /// 供控制台写入接口使用，在物理写盘成功后，同步在内存中替换镜像。
-    /// 这保证了控制台在“写后即读”的后续 GET 请求中能立刻看到最新的期望配置，消除了文件 Watcher 的调度延迟。
-    pub fn update_base_config(&self, new_config: DynamicConfig) {
-        self.base_config.store(Arc::new(new_config));
-    }
-
     /// 创建一个新的网关实例。
     ///
     /// 以传入的 `initial_config` 作为初始基线构建状态。主流程中,
