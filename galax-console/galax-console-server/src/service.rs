@@ -111,6 +111,8 @@ impl SystemInfo {
             galax_config::LogFormat::Json => "json",
         };
 
+        let tcp_keepalive = config.timeout.tcp_keepalive.as_ref();
+
         Self {
             version,
             build_profile,
@@ -133,17 +135,9 @@ impl SystemInfo {
             read_timeout_secs: config.timeout.read,
             write_timeout_secs: config.timeout.write,
             idle_timeout_secs: config.timeout.idle,
-            tcp_keepalive_idle_secs: config.timeout.tcp_keepalive.as_ref().and_then(|tk| tk.idle),
-            tcp_keepalive_interval_secs: config
-                .timeout
-                .tcp_keepalive
-                .as_ref()
-                .and_then(|tk| tk.interval),
-            tcp_keepalive_count: config
-                .timeout
-                .tcp_keepalive
-                .as_ref()
-                .and_then(|tk| tk.count),
+            tcp_keepalive_idle_secs: tcp_keepalive.and_then(|tk| tk.idle),
+            tcp_keepalive_interval_secs: tcp_keepalive.and_then(|tk| tk.interval),
+            tcp_keepalive_count: tcp_keepalive.and_then(|tk| tk.count),
             dynamic_route: config.dynamic_route,
             dynamic_config_type,
             dynamic_config_detail,
