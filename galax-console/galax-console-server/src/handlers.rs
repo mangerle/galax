@@ -743,7 +743,7 @@ pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoRespons
         .map(|d| {
             serde_json::json!({
                 "name": d.host,
-                "enableHttps": d.enable_https,
+                "enableHttps": d.https_mode,
                 "certIdentifier": d.certificate_id,
                 "createTime": "2026-07-08 12:00:00"
             })
@@ -759,7 +759,7 @@ pub async fn create_domain(
 ) -> impl IntoResponse {
     let mut config = load_config_or_err!(state);
 
-    let enable_https = if payload.protocol == "https" {
+    let https_mode = if payload.protocol == "https" {
         if payload.mustHttps {
             galax_config::HttpsMode::Force
         } else {
@@ -779,12 +779,12 @@ pub async fn create_domain(
     // 存在就更新，不存在就插入
     if let Some(d) = config.domains.iter_mut().find(|d| d.host == payload.name) {
         d.certificate_id = payload.certIdentifier.filter(|s| !s.is_empty());
-        d.enable_https = enable_https;
+        d.https_mode = https_mode;
     } else {
         config.domains.push(galax_config::DomainConfig {
             host: payload.name.clone(),
             certificate_id: payload.certIdentifier.filter(|s| !s.is_empty()),
-            enable_https,
+            https_mode,
         });
     }
 

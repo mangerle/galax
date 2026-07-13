@@ -36,9 +36,9 @@ pub struct DomainConfig {
     /// 绑定的证书唯一标识，为空表示不绑定证书（仅明文 HTTP）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate_id: Option<String>,
-    /// 是否启用 HTTPS 及其重定向策略
+    /// HTTPS 模式：关闭 / 开启 / 强制重定向
     #[serde(default)]
-    pub enable_https: HttpsMode,
+    pub https_mode: HttpsMode,
 }
 
 /// 动态配置内容视图。
