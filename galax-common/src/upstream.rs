@@ -159,6 +159,13 @@ impl UpstreamTarget {
         if is_lb { "lb://" } else { "http://" }
     }
 
+    /// 获取上游协议类型
+    pub fn protocol(&self) -> UpstreamProtocol {
+        match self {
+            Self::LoadBalance { protocol, .. } | Self::Direct { protocol, .. } => *protocol,
+        }
+    }
+
     /// 获取是否为 TLS 加密模式
     pub fn is_tls(&self) -> bool {
         match self {
@@ -173,10 +180,6 @@ impl UpstreamTarget {
 
     /// 获取是否为 WebSocket 协议模式
     pub fn is_ws(&self) -> bool {
-        match self {
-            Self::LoadBalance { protocol, .. } | Self::Direct { protocol, .. } => {
-                *protocol == UpstreamProtocol::WebSocket
-            }
-        }
+        self.protocol() == UpstreamProtocol::WebSocket
     }
 }
