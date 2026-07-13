@@ -33,6 +33,8 @@ impl ServiceInstance {
     }
 }
 
+// 手动实现 PartialEq:排除 active_conns(Arc<AtomicUsize> 运行时状态)。
+// 实例判等只基于身份与配置字段;反序列化来的实例各自持有独立计数器,不应参与相等性比较。
 impl PartialEq for ServiceInstance {
     fn eq(&self, other: &Self) -> bool {
         self.instance_id == other.instance_id
