@@ -2,6 +2,9 @@ use crate::impls::circuit_breaker::recovery::RecoveryManager;
 use crate::impls::circuit_breaker::statistics::{BreakerThresholds, SlidingWindow};
 use std::time::Instant;
 
+/// HalfOpen 状态恢复到 Closed 所需的连续探测成功次数。
+const HALF_OPEN_SUCCESS_THRESHOLD: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakerState {
     Closed,
@@ -97,7 +100,7 @@ impl BreakerRuntime {
                     self.recovery.enter_open(now);
                 } else {
                     let success_count = self.recovery.record_success();
-                    if success_count >= 3 {
+                    if success_count >= HALF_OPEN_SUCCESS_THRESHOLD {
                         log::info!(
                             "熔断降级插件: 探测成功次数达标,熔断器恢复闭合进入 [Closed] 状态"
                         );
