@@ -145,7 +145,7 @@ fn map_nacos_instance(
     let instance_id = inst
         .instance_id
         .clone()
-        .unwrap_or_else(|| format!("{}#{:?}#{}", inst.ip, port, service_name));
+        .unwrap_or_else(|| format!("{}#{}#{}", inst.ip, port, service_name));
 
     ServiceInstance {
         instance_id,

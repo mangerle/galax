@@ -56,7 +56,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             }
         }
 
-        if success_count == 0 && !self.clients.is_empty() {
+        if success_count == 0 {
             return Err(anyhow::anyhow!(
                 "复合服务发现客户端获取服务实例全部失败: {}",
                 errors.join("; ")
@@ -71,9 +71,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         for client in &self.clients {
             match client.get_services().await {
                 Ok(services) => {
-                    for svc in services {
-                        all_services.insert(svc);
-                    }
+                    all_services.extend(services);
                 }
                 Err(e) => {
                     log::warn!(
@@ -145,12 +143,11 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         for (idx, client) in self.clients.iter().enumerate() {
             let cache_clone = cache.clone();
             let callback_clone = callback.clone();
-            let idx_val = idx;
 
             let sub_callback = Arc::new(move |new_insts: Vec<ServiceInstance>| {
                 // 使用标准同步锁，无任何 async 挂起及内存分配开销，0 协程调度延迟
                 let mut guard = cache_clone.lock().unwrap();
-                guard[idx_val] = new_insts;
+                guard[idx] = new_insts;
 
                 // 极速合并所有子客户端的实例并去重
                 let mut merged_instances = Vec::new();

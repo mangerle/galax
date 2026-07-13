@@ -68,7 +68,7 @@ impl DiscoveryClient for StaticDiscoveryClient {
     ) -> Result<()> {
         let mut subs = self.subscribers.lock().await;
         subs.entry(service_name.to_string())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(callback);
         Ok(())
     }
