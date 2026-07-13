@@ -133,7 +133,7 @@ pub fn build_plugin_cache(
 /// - 显式路由完整保留(优先);
 /// - 对 discovered 中的每个服务名 `svc`,仅在 base 中**不存在同 URI** 的显式路由时
 ///   才追加一条兜底路由,避免配置文件里的精细路由被自动路由回退掉。
-/// - 兜底路由到后端的协议由 [`ServiceConfig::scheme`](galax_config::ServiceConfig)
+/// - 兜底路由到后端的协议由 [`ServiceConfig::protocol`](galax_config::ServiceConfig)
 ///   与 `tls` 决定:默认 [`UpstreamProtocol::Http`] 生成 `lb://svc`;声明 TLS 时生成 `lbs://svc`,
 ///   使自动发现的服务也能走 HTTPS 上游。未在 `services` 段声明的服务回落到 HTTP。
 ///
@@ -147,12 +147,12 @@ fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<Route
 
     for svc in discovered.iter() {
         let service_cfg = base.services.get(svc);
-        let scheme = service_cfg.map(|s| s.scheme).unwrap_or_default();
+        let protocol = service_cfg.map(|s| s.protocol).unwrap_or_default();
         let tls = service_cfg.map(|s| s.tls).unwrap_or_default();
         let target = UpstreamTarget::LoadBalance {
             service_name: svc.clone(),
             is_tls: tls,
-            protocol: scheme,
+            protocol,
         };
         let target_uri = format!("{}{}", target.to_uri_prefix(), svc);
         if existing_uris.contains(target_uri.as_str()) {
@@ -538,14 +538,14 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_routes_https_scheme_generates_lbs_uri() {
+    fn test_merge_routes_https_protocol_generates_lbs_uri() {
         // services 段声明 secure-svc 走 HTTPS,兜底路由应生成 lbs://
         let mut base = cfg_with_routes(vec![]);
         base.services.insert(
             "secure-svc".to_string(),
             galax_config::ServiceConfig {
                 lb_policy: "round_robin".to_string(),
-                scheme: UpstreamProtocol::Http,
+                protocol: UpstreamProtocol::Http,
                 tls: true,
                 health_check: None,
                 timeout: None,
@@ -578,9 +578,9 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_routes_https_scheme_suppressed_by_explicit_lbs_uri() {
+    fn test_merge_routes_https_protocol_suppressed_by_explicit_lbs_uri() {
         // 显式路由 lbs://secure-svc 应抑制 discovered 里 secure-svc 的兜底
-        // (即使 scheme=https 生成同 URI,也会被 existing_uris 查重跳过)
+        // (即使 protocol=https 生成同 URI,也会被 existing_uris 查重跳过)
         let mut base = cfg_with_routes(vec![RouteDefinition::new(
             "explicit-secure",
             "lbs://secure-svc",
@@ -589,7 +589,7 @@ mod tests {
             "secure-svc".to_string(),
             galax_config::ServiceConfig {
                 lb_policy: "round_robin".to_string(),
-                scheme: UpstreamProtocol::Http,
+                protocol: UpstreamProtocol::Http,
                 tls: true,
                 health_check: None,
                 timeout: None,

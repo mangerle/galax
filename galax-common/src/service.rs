@@ -54,7 +54,7 @@ pub struct ServiceConfig {
     pub lb_policy: String,
     /// 协议类型 (http / h2 / websocket)，默认 http
     #[serde(default)]
-    pub scheme: UpstreamProtocol,
+    pub protocol: UpstreamProtocol,
     /// 是否启用 TLS 传输加密，默认 false
     #[serde(default)]
     pub tls: bool,

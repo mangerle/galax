@@ -532,9 +532,9 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             })
             .collect();
 
-        let (lb_policy, scheme, tls, health_check, timeout) =
+        let (lb_policy, protocol, tls, health_check, timeout) =
             if let Some(svc_conf) = dynamic_config.services.get(&svc_name) {
-                let s_str = match svc_conf.scheme {
+                let s_str = match svc_conf.protocol {
                     galax_config::UpstreamProtocol::Http => "http",
                     galax_config::UpstreamProtocol::Http2 => "h2",
                     galax_config::UpstreamProtocol::WebSocket => "websocket",
@@ -564,7 +564,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             "endpoints": endpoints,
             "instances": instance_json,
             "lbPolicy": lb_policy,
-            "scheme": scheme,
+            "scheme": protocol,
             "tls": tls,
             "healthCheck": health_check,
             "timeout": timeout
@@ -581,7 +581,7 @@ pub async fn update_service_config(
 ) -> impl IntoResponse {
     let mut config = load_config_or_err!(state);
 
-    let scheme_enum = match payload.scheme.as_deref() {
+    let protocol = match payload.scheme.as_deref() {
         Some("h2") => galax_config::UpstreamProtocol::Http2,
         Some("websocket") => galax_config::UpstreamProtocol::WebSocket,
         _ => galax_config::UpstreamProtocol::Http,
@@ -591,7 +591,7 @@ pub async fn update_service_config(
         service_name.clone(),
         galax_config::ServiceConfig {
             lb_policy: payload.lb_policy.clone(),
-            scheme: scheme_enum,
+            protocol,
             tls: payload.tls.unwrap_or(false),
             health_check: payload.health_check.clone(),
             timeout: payload.timeout.clone(),
