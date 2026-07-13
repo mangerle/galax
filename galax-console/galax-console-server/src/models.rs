@@ -197,13 +197,8 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
             if host.is_empty() {
                 return Err("静态直连模式下，目标直连地址不能为空".to_string());
             }
-            if host.starts_with("http://")
-                || host.starts_with("https://")
-                || host.starts_with("h2://")
-                || host.starts_with("h2c://")
-                || host.starts_with("ws://")
-                || host.starts_with("wss://")
-            {
+            let schemes = ["http://", "https://", "h2://", "h2c://", "ws://", "wss://"];
+            if schemes.iter().any(|s| host.starts_with(s)) {
                 host.to_string()
             } else {
                 format!("http://{}", host)
