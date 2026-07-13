@@ -43,14 +43,11 @@ impl GatewayPlugin for RequestSizeLimitPlugin {
                 size,
                 self.max_size
             );
-            return Ok(PluginAction::ShortCircuit {
-                status: 413, // 413 Payload Too Large
-                body: format!(
-                    "{{\"error\": \"Payload Too Large\", \"message\": \"请求体大小超出限额，最大允许 {} 字节\"}}",
-                    self.max_size
-                ),
-                headers: None,
-            });
+            return Ok(PluginAction::reject(
+                413,
+                "Payload Too Large",
+                &format!("请求体大小超出限额，最大允许 {} 字节", self.max_size),
+            ));
         }
 
         Ok(PluginAction::Continue)
