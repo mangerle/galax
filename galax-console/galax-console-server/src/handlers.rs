@@ -388,12 +388,7 @@ pub async fn get_route_plugins(
 
     let mut response_plugins = Vec::new();
     for p_meta in BUILT_IN_PLUGINS {
-        let name = p_meta.name;
-        let title = p_meta.title;
-        let description = p_meta.description;
-        let category = p_meta.category;
-
-        let route_plugin = existing_plugins.iter().find(|p| p.name == name);
+        let route_plugin = existing_plugins.iter().find(|p| p.name == p_meta.name);
         let enabled = route_plugin.is_some();
         let priority = route_plugin.map(|p| p.order).unwrap_or(0);
         let config_yaml = route_plugin
@@ -402,10 +397,10 @@ pub async fn get_route_plugins(
             .unwrap_or_default();
 
         response_plugins.push(serde_json::json!({
-            "name": name,
-            "title": title,
-            "description": description,
-            "category": category,
+            "name": p_meta.name,
+            "title": p_meta.title,
+            "description": p_meta.description,
+            "category": p_meta.category,
             "builtIn": true,
             "enabled": enabled,
             "priority": priority,
