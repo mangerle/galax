@@ -33,6 +33,7 @@ pub struct GatewayState {
 /// 注:所有 [`ArcSwap`] 均由 `Arc` 包裹,使 [`Gateway::clone`] 与后台服务共享同一个容器,
 /// 从而保证 [`http_proxy_service`](pingora::proxy::http_proxy_service) 内的 `Gateway`
 /// 副本能够看到后台服务对 state 的原子更新。
+#[derive(Clone)]
 pub struct Gateway {
     /// 路由匹配 + 插件缓存的原子状态实体(热路径读)
     pub state: Arc<ArcSwap<GatewayState>>,
@@ -444,35 +445,6 @@ fn try_build_state(
         },
         merged_count,
     ))
-}
-
-impl Clone for Gateway {
-    /// **浅克隆**:所有 `Arc<ArcSwap<...>>` 容器共享,内部状态对所有副本可见。
-    ///
-    /// 这是有意为之:`http_proxy_service` 拿到的副本与后台服务持有的 `Arc<Gateway>`
-    /// 共享同一份 state 容器,后台服务的 `apply_*` 更新能被热路径的 ProxyHttp
-    /// 实现即时看到。若需要真正独立的 Gateway 实例,请重新 [`Gateway::new`],
-    /// 而不是 clone。
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            lb_registry: self.lb_registry.clone(),
-            base_config: self.base_config.clone(),
-            discovered_services: self.discovered_services.clone(),
-            rebuild_fail_count: self.rebuild_fail_count.clone(),
-            global_connect_timeout: self.global_connect_timeout,
-            global_read_timeout: self.global_read_timeout,
-            global_write_timeout: self.global_write_timeout,
-            global_idle_timeout: self.global_idle_timeout,
-            global_tcp_keepalive_idle: self.global_tcp_keepalive_idle,
-            global_tcp_keepalive_interval: self.global_tcp_keepalive_interval,
-            global_tcp_keepalive_count: self.global_tcp_keepalive_count,
-            ready: self.ready.clone(),
-            config_source: self.config_source.clone(),
-            config_source_notify: self.config_source_notify.clone(),
-            default_cert_paths: self.default_cert_paths.clone(),
-        }
-    }
 }
 
 #[cfg(test)]
