@@ -143,7 +143,7 @@ pub struct FileLogConfig {
     pub enabled: bool,
 
     /// 日志文件路径,默认 `logs/galax.log`。
-    #[serde(default = "default_file_path")]
+    #[serde(default = "FileLogConfig::default_path")]
     pub path: String,
 
     /// 轮转策略,默认每天。详见 [`LogRotation`]。
@@ -151,15 +151,17 @@ pub struct FileLogConfig {
     pub rotation: LogRotation,
 }
 
-fn default_file_path() -> String {
-    "logs/galax.log".to_string()
+impl FileLogConfig {
+    fn default_path() -> String {
+        "logs/galax.log".to_string()
+    }
 }
 
 impl Default for FileLogConfig {
     fn default() -> Self {
         FileLogConfig {
             enabled: true,
-            path: default_file_path(),
+            path: Self::default_path(),
             rotation: LogRotation::default(),
         }
     }
@@ -265,23 +267,23 @@ pub struct ObservabilityConfig {
     pub enabled: bool,
 
     /// 管理端口,默认 9000。必须与业务 `port` 不同。监听地址固定 "0.0.0.0"。
-    #[serde(default = "default_admin_port")]
+    #[serde(default = "ObservabilityConfig::default_port")]
     pub port: u16,
 
     /// Prometheus 指标暴露路径,默认 "/metrics"。
-    #[serde(default = "default_metrics_path")]
+    #[serde(default = "ObservabilityConfig::default_metrics_path")]
     pub metrics_path: String,
 
     /// liveness 探针路径(进程存活),默认 "/live"。
-    #[serde(default = "default_live_path")]
+    #[serde(default = "ObservabilityConfig::default_live_path")]
     pub live_path: String,
 
     /// readiness 探针路径(是否就绪接流),默认 "/ready"。
-    #[serde(default = "default_ready_path")]
+    #[serde(default = "ObservabilityConfig::default_ready_path")]
     pub ready_path: String,
 
     /// 综合健康快照路径(返回 JSON),默认 "/health"。
-    #[serde(default = "default_health_path")]
+    #[serde(default = "ObservabilityConfig::default_health_path")]
     pub health_path: String,
 }
 
@@ -302,7 +304,7 @@ pub struct AdminConsoleConfig {
     pub enabled: bool,
 
     /// 控制台服务监听端口,默认 9001。必须与业务端口及可观测性端口不同。监听地址固定 "0.0.0.0"。
-    #[serde(default = "default_console_port")]
+    #[serde(default = "AdminConsoleConfig::default_port")]
     pub port: u16,
 
     /// 控制台登录账户列表。未配置时回落到内置默认账户 admin/admin123(启动时日志告警)。
@@ -310,49 +312,53 @@ pub struct AdminConsoleConfig {
     pub accounts: Vec<ConsoleAccount>,
 }
 
+impl AdminConsoleConfig {
+    fn default_port() -> u16 {
+        9001
+    }
+}
+
 impl Default for AdminConsoleConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            port: 9001,
+            port: Self::default_port(),
             accounts: Vec::new(),
         }
     }
 }
 
-fn default_console_port() -> u16 {
-    9001
-}
+impl ObservabilityConfig {
+    fn default_port() -> u16 {
+        9000
+    }
 
-fn default_admin_port() -> u16 {
-    9000
-}
+    fn default_metrics_path() -> String {
+        "/metrics".to_string()
+    }
 
-fn default_metrics_path() -> String {
-    "/metrics".to_string()
-}
+    fn default_live_path() -> String {
+        "/live".to_string()
+    }
 
-fn default_live_path() -> String {
-    "/live".to_string()
-}
+    fn default_ready_path() -> String {
+        "/ready".to_string()
+    }
 
-fn default_ready_path() -> String {
-    "/ready".to_string()
-}
-
-fn default_health_path() -> String {
-    "/health".to_string()
+    fn default_health_path() -> String {
+        "/health".to_string()
+    }
 }
 
 impl Default for ObservabilityConfig {
     fn default() -> Self {
         ObservabilityConfig {
             enabled: false,
-            port: default_admin_port(),
-            metrics_path: default_metrics_path(),
-            live_path: default_live_path(),
-            ready_path: default_ready_path(),
-            health_path: default_health_path(),
+            port: Self::default_port(),
+            metrics_path: Self::default_metrics_path(),
+            live_path: Self::default_live_path(),
+            ready_path: Self::default_ready_path(),
+            health_path: Self::default_health_path(),
         }
     }
 }
@@ -373,19 +379,21 @@ pub struct HttpConfig {
     pub enabled: bool,
 
     /// 明文 HTTP 监听端口,默认 8000。监听地址固定 "0.0.0.0"。
-    #[serde(default = "default_http_port")]
+    #[serde(default = "HttpConfig::default_port")]
     pub port: u16,
 }
 
-fn default_http_port() -> u16 {
-    8000
+impl HttpConfig {
+    fn default_port() -> u16 {
+        8000
+    }
 }
 
 impl Default for HttpConfig {
     fn default() -> Self {
         HttpConfig {
             enabled: true,
-            port: default_http_port(),
+            port: Self::default_port(),
         }
     }
 }
@@ -417,7 +425,7 @@ pub struct TlsConfig {
 
     /// TLS 监听端口,默认 8443。启用时必须与 `http.port` 和 `observability.port` 不同。
     /// 监听地址固定 "0.0.0.0"。
-    #[serde(default = "default_tls_port")]
+    #[serde(default = "TlsConfig::default_port")]
     pub port: u16,
 
     /// PEM 格式证书文件路径。启用 TLS 时必填,启动校验会检查文件存在性。
@@ -433,15 +441,17 @@ pub struct TlsConfig {
     pub enable_h2: bool,
 }
 
-fn default_tls_port() -> u16 {
-    8443
+impl TlsConfig {
+    fn default_port() -> u16 {
+        8443
+    }
 }
 
 impl Default for TlsConfig {
     fn default() -> Self {
         TlsConfig {
             enabled: false,
-            port: default_tls_port(),
+            port: Self::default_port(),
             cert: String::new(),
             key: String::new(),
             enable_h2: false,
