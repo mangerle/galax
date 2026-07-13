@@ -124,9 +124,6 @@
           <span v-else-if="record.upstreamType === 'direct'">
             <a-tag color="orange">静态直连</a-tag> {{ record.directHost }}
           </span>
-          <span v-else>
-            {{ record.services?.map((s: any) => `${s.name}`).join(', ') || '-' }}
-          </span>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space>
@@ -765,8 +762,6 @@ const fetchRoutes = async () => {
         services.add(item.serviceName);
       } else if (item.upstreamType === 'direct' && item.directHost) {
         services.add(item.directHost);
-      } else if (item.services) {
-        item.services.forEach((s: any) => services.add(s.name));
       }
     });
 
@@ -808,8 +803,6 @@ const handleSearch = () => {
         return filterState.services.includes(r.serviceName);
       } else if (r.upstreamType === 'direct' && r.directHost) {
         return filterState.services.includes(r.directHost);
-      } else if (r.services) {
-        return r.services.some((s: any) => filterState.services.includes(s.name));
       }
       return false;
     });
