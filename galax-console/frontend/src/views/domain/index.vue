@@ -24,13 +24,13 @@
       bordered
     >
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'enableHttps'">
-          <a-tag v-if="record.enableHttps === 'force'" color="red">强制 HTTPS</a-tag>
-          <a-tag v-else-if="record.enableHttps === 'on'" color="green">HTTPS</a-tag>
+        <template v-if="column.key === 'httpsMode'">
+          <a-tag v-if="record.httpsMode === 'force'" color="red">强制 HTTPS</a-tag>
+          <a-tag v-else-if="record.httpsMode === 'on'" color="green">HTTPS</a-tag>
           <a-tag v-else color="blue">HTTP</a-tag>
         </template>
         <template v-else-if="column.key === 'certStatus'">
-          <span v-if="record.enableHttps !== 'off'">
+          <span v-if="record.httpsMode !== 'off'">
             <a-tag color="green">已绑定: {{ record.certIdentifier || '默认证书' }}</a-tag>
           </span>
           <span v-else>
@@ -132,7 +132,7 @@ const certificateOptions = ref<{ label: string; value: string }[]>([]);
 
 const columns = [
   { title: '域名', dataIndex: 'name', key: 'name', width: 220 },
-  { title: '协议', key: 'enableHttps', width: 140 },
+  { title: '协议', key: 'httpsMode', width: 140 },
   { title: '证书绑定状态', key: 'certStatus', width: 220 },
   { title: '创建时间', dataIndex: 'createTime', key: 'createTime' },
   { title: '操作', key: 'action', width: 150 }
@@ -156,16 +156,16 @@ const fetchDomains = async () => {
   loading.value = true;
   try {
     const res = await request.get('/domains') as any[];
-    // 将 enableHttps 转为协议与标志
+    // 将 httpsMode 转为协议与标志
     dataSource.value = (res || []).map((d: any) => {
       // 兼容原有格式
-      let enableHttps = 'off';
+      let httpsMode = 'off';
       if (d.certStatus === '已配置') {
-        enableHttps = 'on';
+        httpsMode = 'on';
       }
       return {
         ...d,
-        enableHttps: d.enableHttps || enableHttps
+        httpsMode: d.httpsMode || httpsMode
       };
     });
 
@@ -205,9 +205,9 @@ const showEditDrawer = (record: any) => {
   drawerState.editName = record.name;
   
   formState.name = record.name;
-  formState.protocol = record.enableHttps === 'off' ? 'http' : 'https';
+  formState.protocol = record.httpsMode === 'off' ? 'http' : 'https';
   formState.certIdentifier = record.certIdentifier || undefined;
-  formState.mustHttps = record.enableHttps === 'force';
+  formState.mustHttps = record.httpsMode === 'force';
 };
 
 const closeDrawer = () => {

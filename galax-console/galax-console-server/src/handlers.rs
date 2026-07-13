@@ -564,7 +564,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             "endpoints": endpoints,
             "instances": instance_json,
             "lbPolicy": lb_policy,
-            "scheme": protocol,
+            "protocol": protocol,
             "tls": tls,
             "healthCheck": health_check,
             "timeout": timeout
@@ -581,7 +581,7 @@ pub async fn update_service_config(
 ) -> impl IntoResponse {
     let mut config = load_config_or_err!(state);
 
-    let protocol = match payload.scheme.as_deref() {
+    let protocol = match payload.protocol.as_deref() {
         Some("h2") => galax_config::UpstreamProtocol::Http2,
         Some("websocket") => galax_config::UpstreamProtocol::WebSocket,
         _ => galax_config::UpstreamProtocol::Http,
@@ -743,7 +743,7 @@ pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoRespons
         .map(|d| {
             serde_json::json!({
                 "name": d.host,
-                "enableHttps": d.https_mode,
+                "httpsMode": d.https_mode,
                 "certIdentifier": d.certificate_id,
                 "createTime": "2026-07-08 12:00:00"
             })

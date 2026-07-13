@@ -75,9 +75,9 @@
         <template v-else-if="column.key === 'lbPolicy'">
           <a-badge status="processing" :text="record.lbPolicy || 'round_robin'" />
         </template>
-        <template v-else-if="column.key === 'scheme'">
+        <template v-else-if="column.key === 'protocol'">
           <a-tag :color="record.tls ? 'purple' : 'blue'">
-            {{ (record.scheme || 'http').toUpperCase() }}{{ record.tls ? ' (TLS)' : ' (明文)' }}
+            {{ (record.protocol || 'http').toUpperCase() }}{{ record.tls ? ' (TLS)' : ' (明文)' }}
           </a-tag>
         </template>
         <template v-else-if="column.key === 'action'">
@@ -122,9 +122,9 @@
           </a-select>
         </a-form-item>
 
-        <!-- 兜底路由协议 (scheme) -->
-        <a-form-item label="协议类型" name="scheme" tooltip="仅作用于由服务发现衍生出来的动态兜底路由。如果为显式自定义路由，协议直接由路由 URI 的前缀决定，不受此配置影响。">
-          <a-select v-model:value="formState.scheme" placeholder="请选择协议" style="width: 100%">
+        <!-- 兜底路由协议 (protocol) -->
+        <a-form-item label="协议类型" name="protocol" tooltip="仅作用于由服务发现衍生出来的动态兜底路由。如果为显式自定义路由，协议直接由路由 URI 的前缀决定，不受此配置影响。">
+          <a-select v-model:value="formState.protocol" placeholder="请选择协议" style="width: 100%">
             <a-select-option value="http">http (HTTP/1.1 协议)</a-select-option>
             <a-select-option value="h2">h2 (HTTP/2 协议)</a-select-option>
             <a-select-option value="websocket">websocket (WebSocket 协议)</a-select-option>
@@ -288,8 +288,8 @@ const columns = [
   },
   {
     title: '兜底路由协议',
-    dataIndex: 'scheme',
-    key: 'scheme',
+    dataIndex: 'protocol',
+    key: 'protocol',
     width: 180,
   },
   {
@@ -346,7 +346,7 @@ const formState = reactive({
   type: 'Static',
   port: 80,
   lbPolicy: 'round_robin',
-  scheme: 'http',
+  protocol: 'http',
   tls: false,
   healthEnabled: false,
   healthCheck: {
@@ -410,7 +410,7 @@ const showEditDrawer = (record: any) => {
   formState.type = record.type || 'Static';
   formState.port = record.port || 80;
   formState.lbPolicy = record.lbPolicy || 'round_robin';
-  formState.scheme = record.scheme || 'http';
+  formState.protocol = record.protocol || 'http';
   formState.tls = !!record.tls;
   // 健康检查配置
   if (record.healthCheck) {
@@ -470,7 +470,7 @@ const handleDrawerSubmit = async () => {
     
     const payload = {
       lbPolicy: formState.lbPolicy,
-      scheme: formState.scheme,
+      protocol: formState.protocol,
       tls: formState.tls,
       healthCheck: formState.healthEnabled ? formState.healthCheck : null,
       timeout: (() => {

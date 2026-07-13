@@ -283,7 +283,7 @@ pub struct RoutePluginPayload {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceConfigPayload {
     pub lb_policy: String,
-    pub scheme: Option<String>,
+    pub protocol: Option<String>,
     pub tls: Option<bool>,
     pub health_check: Option<galax_config::dynamic::HealthCheckConfig>,
     pub timeout: Option<TimeoutConfig>,
