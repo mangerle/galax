@@ -59,8 +59,6 @@ pub struct IpRestrictionPlugin {
     allow_list: Option<Vec<IpPattern>>,
     deny_list: Option<Vec<IpPattern>>,
     // 原始字符串，用于在日志中回显
-    #[allow(dead_code)]
-    raw_allow_list: Option<Vec<String>>,
     raw_deny_list: Option<Vec<String>>,
 }
 
@@ -68,13 +66,11 @@ impl IpRestrictionPlugin {
     pub fn new(
         allow_list: Option<Vec<IpPattern>>,
         deny_list: Option<Vec<IpPattern>>,
-        raw_allow_list: Option<Vec<String>>,
         raw_deny_list: Option<Vec<String>>,
     ) -> Self {
         Self {
             allow_list,
             deny_list,
-            raw_allow_list,
             raw_deny_list,
         }
     }
@@ -184,7 +180,6 @@ impl GatewayPluginWithConfig for IpRestrictionPlugin {
         Ok(Arc::new(IpRestrictionPlugin::new(
             allow_list,
             deny_list,
-            config.allow_list,
             config.deny_list,
         )))
     }
