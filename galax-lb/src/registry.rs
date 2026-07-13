@@ -210,18 +210,16 @@ impl LoadBalancerRegistry {
         // 先 store 新配置，保证后续懒加载读取最新值
         self.health_check_configs.store(Arc::new(configs));
 
+        // store 后配置稳定，循环外 load 一次复用，避免每轮重复 load
+        let new_configs = self.health_check_configs.load();
+
         // 遍历所有已懒加载的 cells，对变更的服务原位更新健康检查器
         let mut updated = 0usize;
         for entry in self.cells.iter() {
             let svc = entry.key();
             if let Some(lb) = entry.value().get() {
                 let old_cfg = old.get(svc).and_then(|c| c.as_ref());
-                let new_cfg = self
-                    .health_check_configs
-                    .load()
-                    .get(svc)
-                    .and_then(|c| c.as_ref())
-                    .cloned();
+                let new_cfg = new_configs.get(svc).and_then(|c| c.as_ref()).cloned();
 
                 // 浅比较：None vs Some 或 字段值变化 均触发原位更新
                 if old_cfg != new_cfg.as_ref() {
