@@ -1,8 +1,10 @@
 use crate::context::GatewayCtx;
-use crate::traits::GatewayPlugin;
+use crate::traits::{AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginCreator};
 use async_trait::async_trait;
 use galax_discovery::ServiceInstance;
 use pingora::proxy::Session;
+use serde::Deserialize;
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// 灰度流量分流与节点过滤插件。
@@ -39,10 +41,6 @@ impl GatewayPlugin for GrayReleasePlugin {
         Ok(())
     }
 }
-
-use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
-use serde::Deserialize;
-use std::str::FromStr;
 
 #[derive(Deserialize)]
 pub struct GrayReleaseConfig {

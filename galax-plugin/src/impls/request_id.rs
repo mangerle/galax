@@ -5,7 +5,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, PluginAction};
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
+use std::str::FromStr;
 
 /// 支持的请求 ID 生成算法
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -90,9 +93,6 @@ impl GatewayPlugin for RequestIdPlugin {
         Ok(PluginAction::Continue)
     }
 }
-
-use crate::traits::{AutoPluginCreator, GatewayPluginWithConfig, PluginCreator};
-use std::str::FromStr;
 
 #[derive(Deserialize)]
 pub struct RequestIdConfig {
