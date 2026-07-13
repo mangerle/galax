@@ -13,7 +13,7 @@ use crate::models::{
     CertificatePayload, DomainPayload, FrontendRoute, LoginRequest, LoginResponse,
     PluginConfigPayload, PluginShortCircuitMetric, RequestDurationMetric, RequestMetric,
     RoutePluginPayload, ServiceConfigPayload, SystemMetrics, UpstreamErrorMetric, UserInfo,
-    frontend_to_route_def, route_def_to_frontend,
+    frontend_to_route_def, protocol_to_scheme, route_def_to_frontend,
 };
 use crate::service::{ApiResponse, AppState, Session};
 
@@ -534,11 +534,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
 
         let (lb_policy, protocol, tls, health_check, timeout) =
             if let Some(svc_conf) = dynamic_config.services.get(&svc_name) {
-                let s_str = match svc_conf.protocol {
-                    galax_config::UpstreamProtocol::Http => "http",
-                    galax_config::UpstreamProtocol::Http2 => "h2",
-                    galax_config::UpstreamProtocol::WebSocket => "websocket",
-                };
+                let s_str = protocol_to_scheme(svc_conf.protocol);
                 (
                     svc_conf.lb_policy.clone(),
                     s_str.to_string(),

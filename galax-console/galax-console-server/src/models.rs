@@ -50,6 +50,15 @@ pub struct FrontendRoute {
 
 // ==================== 2. 核心转换函数 ====================
 
+/// 将上游协议枚举映射为前端展示的 scheme 字符串(http/h2/websocket)。
+pub fn protocol_to_scheme(protocol: UpstreamProtocol) -> &'static str {
+    match protocol {
+        UpstreamProtocol::Http => "http",
+        UpstreamProtocol::Http2 => "h2",
+        UpstreamProtocol::WebSocket => "websocket",
+    }
+}
+
 // 将网关路由定义转换为前端路由
 pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendRoute {
     let mut domains = Vec::new();
@@ -127,11 +136,7 @@ pub fn route_def_to_frontend(def: &RouteDefinition, status: String) -> FrontendR
         } => ("direct".to_string(), None, Some(host), is_tls, protocol),
     };
 
-    let scheme_str = match protocol {
-        UpstreamProtocol::Http => "http".to_string(),
-        UpstreamProtocol::Http2 => "h2".to_string(),
-        UpstreamProtocol::WebSocket => "websocket".to_string(),
-    };
+    let scheme_str = protocol_to_scheme(protocol).to_string();
 
     FrontendRoute {
         name: def.id.clone(),
