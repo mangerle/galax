@@ -552,7 +552,7 @@ pub fn rewrite_path(
 
     // 1. 处理 strip_prefix (裁剪前 N 个前缀)
     if let Some(count) = strip_prefix.filter(|&c| segments.len() >= c) {
-        segments = segments[count..].to_vec();
+        segments.drain(..count);
         new_path_changed = true;
     }
 
