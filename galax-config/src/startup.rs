@@ -533,12 +533,25 @@ impl GatewayConfig {
     /// 校验静态启动配置语义。在 [`load_from_opt`](Self::load_from_opt) 反序列化后调用,
     /// 实现"启动即暴露问题",避免运行时才因非法配置失败。
     pub fn validate(&self) -> anyhow::Result<()> {
-        // 1. 至少启用一个业务监听端口(明文 HTTP 或 TLS),否则网关无入口
+        self.ensure_at_least_one_listener()?;
+        self.validate_dynamic_config()?;
+        self.validate_http_port()?;
+        self.validate_tls()?;
+        self.validate_observability()?;
+        self.ensure_no_port_conflict()?;
+        Ok(())
+    }
+
+    /// 至少启用一个业务监听端口(明文 HTTP 或 TLS),否则网关无入口。
+    fn ensure_at_least_one_listener(&self) -> anyhow::Result<()> {
         if !self.http.enabled && !self.tls.enabled {
             anyhow::bail!("至少需要启用一个业务监听端口:http.enabled 或 tls.enabled");
         }
+        Ok(())
+    }
 
-        // 2. 动态配置源校验
+    /// 动态配置源规格校验:File 的 path、Nacos 的 server_addr/data_id 非空。
+    fn validate_dynamic_config(&self) -> anyhow::Result<()> {
         match &self.dynamic_config {
             DynamicConfigSpec::File { path } => {
                 if path.trim().is_empty() {
@@ -558,54 +571,67 @@ impl GatewayConfig {
                 }
             }
         }
+        Ok(())
+    }
 
-        // 3. 明文 HTTP 监听校验:启用时端口非零
+    /// 明文 HTTP 监听校验:启用时端口非零。
+    fn validate_http_port(&self) -> anyhow::Result<()> {
         if self.http.enabled && self.http.port == 0 {
             anyhow::bail!("http.port 不能为 0");
         }
+        Ok(())
+    }
 
-        // 4. 下游 TLS 终止校验:启用时端口非零、证书/私钥路径非空且文件存在
-        if self.tls.enabled {
-            if self.tls.port == 0 {
-                anyhow::bail!("tls.port 不能为 0");
-            }
-            if self.tls.cert.trim().is_empty() {
-                anyhow::bail!("tls.cert 路径不能为空");
-            }
-            if self.tls.key.trim().is_empty() {
-                anyhow::bail!("tls.key 路径不能为空");
-            }
-            // 提前检查文件存在性,避免 Pingora 在 listener build 阶段才 panic
-            std::fs::metadata(&self.tls.cert)
-                .with_context(|| format!("tls.cert 文件不存在: {}", self.tls.cert))?;
-            std::fs::metadata(&self.tls.key)
-                .with_context(|| format!("tls.key 文件不存在: {}", self.tls.key))?;
+    /// 下游 TLS 终止校验:启用时端口非零、证书/私钥路径非空且文件存在。
+    fn validate_tls(&self) -> anyhow::Result<()> {
+        if !self.tls.enabled {
+            return Ok(());
         }
-
-        // 5. 可观测性管理端口校验:启用时端口非零且不与业务端口冲突
-        if self.observability.enabled {
-            if self.observability.port == 0 {
-                anyhow::bail!("observability.port 不能为 0");
-            }
-            if self.http.enabled && self.observability.port == self.http.port {
-                anyhow::bail!(
-                    "observability.port ({}) 不能与 http.port 相同",
-                    self.observability.port
-                );
-            }
-            if self.tls.enabled && self.observability.port == self.tls.port {
-                anyhow::bail!(
-                    "observability.port ({}) 不能与 tls.port 相同",
-                    self.observability.port
-                );
-            }
+        if self.tls.port == 0 {
+            anyhow::bail!("tls.port 不能为 0");
         }
+        if self.tls.cert.trim().is_empty() {
+            anyhow::bail!("tls.cert 路径不能为空");
+        }
+        if self.tls.key.trim().is_empty() {
+            anyhow::bail!("tls.key 路径不能为空");
+        }
+        // 提前检查文件存在性,避免 Pingora 在 listener build 阶段才 panic
+        std::fs::metadata(&self.tls.cert)
+            .with_context(|| format!("tls.cert 文件不存在: {}", self.tls.cert))?;
+        std::fs::metadata(&self.tls.key)
+            .with_context(|| format!("tls.key 文件不存在: {}", self.tls.key))?;
+        Ok(())
+    }
 
-        // 6. 明文 HTTP 与 TLS 端口不能相同(双栈模式下必须互异)
+    /// 可观测性管理端口校验:启用时端口非零且不与业务端口冲突。
+    fn validate_observability(&self) -> anyhow::Result<()> {
+        if !self.observability.enabled {
+            return Ok(());
+        }
+        if self.observability.port == 0 {
+            anyhow::bail!("observability.port 不能为 0");
+        }
+        if self.http.enabled && self.observability.port == self.http.port {
+            anyhow::bail!(
+                "observability.port ({}) 不能与 http.port 相同",
+                self.observability.port
+            );
+        }
+        if self.tls.enabled && self.observability.port == self.tls.port {
+            anyhow::bail!(
+                "observability.port ({}) 不能与 tls.port 相同",
+                self.observability.port
+            );
+        }
+        Ok(())
+    }
+
+    /// 明文 HTTP 与 TLS 端口不能相同(双栈模式下必须互异)。
+    fn ensure_no_port_conflict(&self) -> anyhow::Result<()> {
         if self.http.enabled && self.tls.enabled && self.http.port == self.tls.port {
             anyhow::bail!("http.port ({}) 不能与 tls.port 相同", self.http.port);
         }
-
         Ok(())
     }
 }
