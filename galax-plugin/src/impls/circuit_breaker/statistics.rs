@@ -38,15 +38,20 @@ impl SlidingWindow {
         }
     }
 
+    /// 统计窗口内的 (总数, 失败数, 慢调用数)。
+    fn counts(&self) -> (usize, usize, usize) {
+        let total = self.records.len();
+        let failures = self.records.iter().filter(|r| r.is_failure).count();
+        let slow_calls = self.records.iter().filter(|r| r.is_slow).count();
+        (total, failures, slow_calls)
+    }
+
     pub fn should_open(&self) -> bool {
-        if self.records.len() >= self.thresholds.minimum_number_of_calls {
-            let total = self.records.len() as f64;
-            let failures = self.records.iter().filter(|r| r.is_failure).count() as f64;
-            let slow_calls = self.records.iter().filter(|r| r.is_slow).count() as f64;
-
-            let fail_rate = failures / total;
-            let slow_rate = slow_calls / total;
-
+        let (total, failures, slow_calls) = self.counts();
+        if total >= self.thresholds.minimum_number_of_calls {
+            let total = total as f64;
+            let fail_rate = failures as f64 / total;
+            let slow_rate = slow_calls as f64 / total;
             fail_rate >= self.thresholds.failure_rate_threshold
                 || slow_rate >= self.thresholds.slow_call_rate_threshold
         } else {
@@ -55,13 +60,12 @@ impl SlidingWindow {
     }
 
     pub fn current_rates(&self) -> (f64, f64) {
-        if self.records.is_empty() {
+        let (total, failures, slow_calls) = self.counts();
+        if total == 0 {
             return (0.0, 0.0);
         }
-        let total = self.records.len() as f64;
-        let failures = self.records.iter().filter(|r| r.is_failure).count() as f64;
-        let slow_calls = self.records.iter().filter(|r| r.is_slow).count() as f64;
-        (failures / total, slow_calls / total)
+        let total = total as f64;
+        (failures as f64 / total, slow_calls as f64 / total)
     }
 
     pub fn clear(&mut self) {
