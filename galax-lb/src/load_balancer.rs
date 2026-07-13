@@ -62,6 +62,10 @@ impl LbPolicy {
 
 // ==================== 单个服务的负载均衡器容器 ====================
 
+/// 未配置健康检查时的占位检查间隔(秒)。
+/// 因 `health_enabled=false` 不会实际触发检查,仅为保持字段非零的占位值。
+const DEFAULT_HEALTH_INTERVAL_SECS: u64 = 10;
+
 /// 单个服务的负载均衡器。内部包含实例列表的原子缓存以及具体的策略算法。
 pub struct ServiceLoadBalancer {
     service_name: String,
@@ -119,7 +123,7 @@ impl ServiceLoadBalancer {
                 }
                 None => (
                     AtomicBool::new(false),
-                    AtomicU64::new(10),
+                    AtomicU64::new(DEFAULT_HEALTH_INTERVAL_SECS),
                     AtomicBool::new(false),
                     Arc::new(HashMap::new()),
                     None,
