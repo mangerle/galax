@@ -50,12 +50,15 @@ pub async fn respond_short_circuit(
 
     if let Some(h_map) = headers {
         for (k, v) in h_map {
-            if let (Ok(h_name), Ok(h_val)) = (
+            match (
                 http::header::HeaderName::from_str(&k),
                 http::header::HeaderValue::from_str(&v),
             ) {
-                resp.insert_header(h_name, h_val)
-                    .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
+                (Ok(h_name), Ok(h_val)) => {
+                    resp.insert_header(h_name, h_val)
+                        .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
+                }
+                _ => log::warn!("跳过非法的自定义响应头: [{}={}]", k, v),
             }
         }
     }
