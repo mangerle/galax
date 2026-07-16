@@ -355,6 +355,73 @@
 
 
 
+              <!-- Mock -->
+              <div v-else-if="configDrawerState.plugin?.name === 'Mock'">
+                <a-row :gutter="16">
+                  <a-col :span="12">
+                    <a-form-item label="响应状态码">
+                      <a-input-number v-model:value="mockFormState.status" :min="100" :max="599" style="width: 100%" @change="syncFormToYaml" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="Content-Type">
+                      <a-input v-model:value="mockFormState.content_type" placeholder="例如: application/json" @change="syncFormToYaml" />
+                    </a-form-item>
+                  </a-col>
+                </a-row>
+                <a-form-item label="响应体">
+                  <a-textarea v-model:value="mockFormState.body" :rows="4" placeholder='例如: {"code":0,"msg":"ok"}' @change="syncFormToYaml" />
+                </a-form-item>
+                <div style="font-weight: bold; margin-bottom: 12px">额外响应头：</div>
+                <div v-for="(item, index) in mockFormState.headers" :key="index" class="dynamic-form-row">
+                  <a-row :gutter="12" style="align-items: center; margin-bottom: 12px">
+                    <a-col :span="10">
+                      <a-form-item label="Header 键" style="margin-bottom: 0">
+                        <a-input v-model:value="item.key" placeholder="例如: X-Mock" @change="syncFormToYaml" />
+                      </a-form-item>
+                    </a-col>
+                    <a-col :span="11">
+                      <a-form-item label="Header 值" style="margin-bottom: 0">
+                        <a-input v-model:value="item.value" placeholder="例如: true" @change="syncFormToYaml" />
+                      </a-form-item>
+                    </a-col>
+                    <a-col :span="3" style="text-align: center; padding-top: 24px">
+                      <a-button danger type="link" @click="removeMockHeader(index)">
+                        <template #icon><DeleteOutlined /></template>
+                      </a-button>
+                    </a-col>
+                  </a-row>
+                </div>
+                <a-button type="dashed" block @click="addMockHeader" style="margin-top: 8px">
+                  <template #icon><PlusOutlined /></template>
+                  添加响应头
+                </a-button>
+                <a-form-item label="响应延迟" style="margin-top: 16px">
+                  <a-radio-group v-model:value="mockFormState.delay_mode" button-style="solid" @change="syncFormToYaml" style="width: 100%">
+                    <a-radio-button value="none" style="width: 33.33%; text-align: center">不延迟</a-radio-button>
+                    <a-radio-button value="fixed" style="width: 33.33%; text-align: center">固定延迟</a-radio-button>
+                    <a-radio-button value="random" style="width: 33.34%; text-align: center">随机延迟</a-radio-button>
+                  </a-radio-group>
+                </a-form-item>
+                <a-form-item v-if="mockFormState.delay_mode === 'fixed'" label="延迟时间 (毫秒)">
+                  <a-input-number v-model:value="mockFormState.delay_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
+                </a-form-item>
+                <div v-else-if="mockFormState.delay_mode === 'random'">
+                  <a-row :gutter="16">
+                    <a-col :span="12">
+                      <a-form-item label="最小延迟 (毫秒)">
+                        <a-input-number v-model:value="mockFormState.delay_min_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
+                      </a-form-item>
+                    </a-col>
+                    <a-col :span="12">
+                      <a-form-item label="最大延迟 (毫秒)">
+                        <a-input-number v-model:value="mockFormState.delay_max_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
+                      </a-form-item>
+                    </a-col>
+                  </a-row>
+                </div>
+              </div>
+
               <!-- RequestId -->
               <div v-else-if="configDrawerState.plugin?.name === 'RequestId'">
                 <a-form-item label="注入的 Header 键名">
@@ -492,6 +559,17 @@ const redirectFormState = reactive({
   location: ''
 });
 
+const mockFormState = reactive({
+  status: 200,
+  body: '',
+  content_type: 'application/json',
+  headers: [] as { key: string; value: string }[],
+  delay_mode: 'none' as 'none' | 'fixed' | 'random',
+  delay_ms: 0,
+  delay_min_ms: 0,
+  delay_max_ms: 0
+});
+
 
 
 const requestIdFormState = reactive({
@@ -557,6 +635,8 @@ const showConfigureDrawer = (plugin: any) => {
     defaultYaml = `algorithm:\n  type: TokenBucket\n  capacity: 100\n  refill_rate: 10\nkey:\n  type: Ip\nrejected_status: 429\nrejected_message: '{"error": "Too Many Requests", "message": "请求过于频繁,请稍后再试"}'`;
   } else if (plugin.name === 'Redirect') {
     defaultYaml = `status: 302\nlocation: https://example.com`;
+  } else if (plugin.name === 'Mock') {
+    defaultYaml = `status: 200\nbody: '{"code":0,"msg":"ok"}'\ncontent_type: application/json`;
   } else if (plugin.name === 'RequestId') {
     defaultYaml = `header_name: X-Request-ID\nalgorithm: uuid`;
   } else if (plugin.name === 'RequestSizeLimit') {
@@ -652,7 +732,22 @@ const syncYamlToForm = (yamlStr: string, pluginName: string) => {
     } else if (pluginName === 'Redirect') {
       redirectFormState.status = obj?.status ?? 302;
       redirectFormState.location = obj?.location || '';
-
+    } else if (pluginName === 'Mock') {
+      mockFormState.status = obj?.status ?? 200;
+      mockFormState.body = obj?.body ?? '';
+      mockFormState.content_type = obj?.content_type ?? 'application/json';
+      mockFormState.headers = Object.entries(obj?.headers || {}).map(([k, v]) => ({ key: k, value: String(v) }));
+      const delay = obj?.delay;
+      if (!delay) {
+        mockFormState.delay_mode = 'none';
+      } else if (delay.mode === 'fixed') {
+        mockFormState.delay_mode = 'fixed';
+        mockFormState.delay_ms = delay.ms ?? 0;
+      } else if (delay.mode === 'random') {
+        mockFormState.delay_mode = 'random';
+        mockFormState.delay_min_ms = delay.min_ms ?? 0;
+        mockFormState.delay_max_ms = delay.max_ms ?? 0;
+      }
     } else if (pluginName === 'RequestId') {
       requestIdFormState.header_name = obj?.header_name ?? 'X-Request-ID';
       requestIdFormState.algorithm = obj?.algorithm ?? 'uuid';
@@ -754,7 +849,26 @@ const syncFormToYaml = () => {
       status: redirectFormState.status,
       location: redirectFormState.location
     };
-
+  } else if (pluginName === 'Mock') {
+    obj = {
+      status: mockFormState.status,
+      body: mockFormState.body,
+      content_type: mockFormState.content_type
+    };
+    const headersMap: Record<string, string> = {};
+    mockFormState.headers.forEach(item => {
+      if (item.key.trim()) {
+        headersMap[item.key.trim()] = item.value;
+      }
+    });
+    if (Object.keys(headersMap).length > 0) {
+      obj.headers = headersMap;
+    }
+    if (mockFormState.delay_mode === 'fixed') {
+      obj.delay = { mode: 'fixed', ms: mockFormState.delay_ms };
+    } else if (mockFormState.delay_mode === 'random') {
+      obj.delay = { mode: 'random', min_ms: mockFormState.delay_min_ms, max_ms: mockFormState.delay_max_ms };
+    }
   } else if (pluginName === 'RequestId') {
     obj = {
       header_name: requestIdFormState.header_name,
@@ -793,6 +907,16 @@ const addAppSecretItem = () => {
 
 const removeAppSecretItem = (index: number) => {
   apiSignatureFormState.app_secrets.splice(index, 1);
+  syncFormToYaml();
+};
+
+const addMockHeader = () => {
+  mockFormState.headers.push({ key: '', value: '' });
+  syncFormToYaml();
+};
+
+const removeMockHeader = (index: number) => {
+  mockFormState.headers.splice(index, 1);
   syncFormToYaml();
 };
 
