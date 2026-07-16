@@ -1,0 +1,232 @@
+use crate::context::GatewayCtx;
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
+use async_trait::async_trait;
+use pingora::proxy::Session;
+use rand::Rng;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Mock 插件配置。
+///
+/// 命中路由即短路返回固定响应,不转发上游,用于联调占位、降级 mock 与容错测试。
+#[derive(Deserialize)]
+pub struct MockConfig {
+    /// 响应状态码,省略时默认 200
+    pub status: Option<u16>,
+
+    /// 响应体,省略时为空字符串
+    #[serde(default)]
+    pub body: String,
+
+    /// Content-Type 响应头,省略时默认 application/json。
+    /// 若 `headers` 中显式配置了 Content-Type,则以 `headers` 为准。
+    pub content_type: Option<String>,
+
+    /// 额外自定义响应头,省略时无
+    pub headers: Option<HashMap<String, String>>,
+
+    /// 响应延迟模拟,省略时不延迟
+    pub delay: Option<MockDelay>,
+}
+
+/// 响应延迟模式
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum MockDelay {
+    /// 固定延迟
+    Fixed { ms: u64 },
+    /// 随机延迟,闭区间 [min_ms, max_ms] 均匀分布
+    Random { min_ms: u64, max_ms: u64 },
+}
+
+impl MockDelay {
+    /// 采样得到本次请求的延迟毫秒数。固定模式返回常量,随机模式在闭区间内均匀采样。
+    fn sample_ms(&self) -> u64 {
+        match self {
+            MockDelay::Fixed { ms } => *ms,
+            MockDelay::Random { min_ms, max_ms } => rand::thread_rng().gen_range(*min_ms..=*max_ms),
+        }
+    }
+}
+
+pub struct MockPlugin {
+    status: u16,
+    body: String,
+    /// 已合并 content_type 的最终响应头表(content_type 作为默认,headers 中的同名键优先)
+    headers: HashMap<String, String>,
+    delay: Option<MockDelay>,
+}
+
+impl MockPlugin {
+    pub fn new(config: MockConfig) -> anyhow::Result<Self> {
+        let status = config.status.unwrap_or(200);
+        if !(100..=599).contains(&status) {
+            anyhow::bail!("无效的 HTTP 状态码: {status},必须落在 100..=599");
+        }
+
+        // 随机延迟区间校验:上界不能小于下界
+        if let Some(MockDelay::Random { min_ms, max_ms }) = config.delay {
+            if max_ms < min_ms {
+                anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
+            }
+        }
+
+        // 合并响应头:content_type 作为 Content-Type 默认值,headers 中已存在的同名键优先保留
+        let content_type = config
+            .content_type
+            .unwrap_or_else(|| "application/json".to_string());
+        let mut headers = config.headers.unwrap_or_default();
+        headers
+            .entry("Content-Type".to_string())
+            .or_insert(content_type);
+
+        Ok(Self {
+            status,
+            body: config.body,
+            headers,
+            delay: config.delay,
+        })
+    }
+}
+
+#[async_trait]
+impl GatewayPlugin for MockPlugin {
+    fn name(&self) -> &str {
+        "Mock"
+    }
+
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        let _ = session;
+
+        // 延迟模拟:固定模式直接 sleep,随机模式先采样再 sleep。async sleep 不阻塞 worker 线程。
+        if let Some(delay) = &self.delay {
+            tokio::time::sleep(Duration::from_millis(delay.sample_ms())).await;
+        }
+
+        Ok(PluginAction::ShortCircuit {
+            status: self.status,
+            body: self.body.clone(),
+            headers: Some(self.headers.clone()),
+        })
+    }
+}
+
+impl GatewayPluginWithConfig for MockPlugin {
+    type Config = MockConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(MockPlugin::new(config)?))
+    }
+}
+
+inventory::submit! {
+    &AutoPluginCreator::<MockPlugin>::new("Mock") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mock_status_and_content_type_default() {
+        // 省略 status 与 content_type 时,分别默认 200 与 application/json
+        let config: MockConfig = serde_json::from_str(r#"{"body":"hi"}"#).unwrap();
+        let plugin = MockPlugin::new(config).unwrap();
+        assert_eq!(plugin.status, 200);
+        assert_eq!(plugin.body, "hi");
+        assert_eq!(
+            plugin.headers.get("Content-Type").unwrap(),
+            "application/json"
+        );
+        assert!(plugin.delay.is_none());
+    }
+
+    #[test]
+    fn test_mock_headers_override_content_type() {
+        // headers 中显式配置 Content-Type 时,优先于 content_type 便捷字段
+        let json = r#"{"status":200,"content_type":"text/plain","headers":{"Content-Type":"application/xml","X-Mock":"true"}}"#;
+        let config: MockConfig = serde_json::from_str(json).unwrap();
+        let plugin = MockPlugin::new(config).unwrap();
+        assert_eq!(
+            plugin.headers.get("Content-Type").unwrap(),
+            "application/xml"
+        );
+        assert_eq!(plugin.headers.get("X-Mock").unwrap(), "true");
+    }
+
+    #[test]
+    fn test_mock_invalid_status() {
+        // 状态码越界:99 与 600 均应被拒绝,边界值 100 与 599 应通过
+        for invalid in [99u16, 600] {
+            let config = MockConfig {
+                status: Some(invalid),
+                body: String::new(),
+                content_type: None,
+                headers: None,
+                delay: None,
+            };
+            assert!(
+                MockPlugin::new(config).is_err(),
+                "状态码 {invalid} 应被拒绝"
+            );
+        }
+        for valid in [100u16, 599] {
+            let config = MockConfig {
+                status: Some(valid),
+                body: String::new(),
+                content_type: None,
+                headers: None,
+                delay: None,
+            };
+            assert!(MockPlugin::new(config).is_ok(), "状态码 {valid} 应通过");
+        }
+    }
+
+    #[test]
+    fn test_mock_random_delay_invalid_range() {
+        // 随机延迟上界小于下界应被拒绝
+        let json = r#"{"status":200,"delay":{"mode":"random","min_ms":500,"max_ms":100}}"#;
+        let config: MockConfig = serde_json::from_str(json).unwrap();
+        assert!(MockPlugin::new(config).is_err());
+
+        // 上界等于下界应通过(合法的退化区间)
+        let json = r#"{"status":200,"delay":{"mode":"random","min_ms":300,"max_ms":300}}"#;
+        let config: MockConfig = serde_json::from_str(json).unwrap();
+        assert!(MockPlugin::new(config).is_ok());
+    }
+
+    #[test]
+    fn test_mock_delay_fixed_parse_and_sample() {
+        let json = r#"{"status":200,"delay":{"mode":"fixed","ms":300}}"#;
+        let config: MockConfig = serde_json::from_str(json).unwrap();
+        let plugin = MockPlugin::new(config).unwrap();
+        match &plugin.delay {
+            Some(MockDelay::Fixed { ms }) => {
+                assert_eq!(*ms, 300);
+                assert_eq!(MockDelay::Fixed { ms: 250 }.sample_ms(), 250);
+            }
+            _ => panic!("预期 Fixed 延迟变体"),
+        }
+    }
+
+    #[test]
+    fn test_mock_delay_random_sample_in_range() {
+        // 随机延迟采样值必须始终落在闭区间内
+        let random = MockDelay::Random {
+            min_ms: 100,
+            max_ms: 200,
+        };
+        for _ in 0..2000 {
+            let v = random.sample_ms();
+            assert!((100..=200).contains(&v), "采样值 {v} 越出区间");
+        }
+    }
+}

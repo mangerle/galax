@@ -4,6 +4,7 @@ pub mod cors;
 pub mod gray_release;
 pub mod header;
 pub mod ip_restriction;
+pub mod mock;
 pub mod rate_limit;
 pub mod redirect;
 pub mod request_id;
@@ -15,6 +16,7 @@ pub use cors::CorsPlugin;
 pub use gray_release::GrayReleasePlugin;
 pub use header::HeaderPlugin;
 pub use ip_restriction::IpRestrictionPlugin;
+pub use mock::MockPlugin;
 
 pub use rate_limit::RateLimitPlugin;
 pub use redirect::RedirectPlugin;

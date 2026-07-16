@@ -111,6 +111,12 @@ const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "限制客户端允许上传的单次最大请求体字节大小，阻断大文件滥用。",
         category: "security",
     },
+    BuiltInPluginMeta {
+        name: "Mock",
+        title: "Mock 固定响应 (Mock)",
+        description: "命中路由即短路返回固定状态码、响应体与响应头的模拟响应，支持固定或随机延迟，用于联调占位与容错测试。",
+        category: "traffic",
+    },
 ];
 
 // ==================== 认证中间件与会话处理器 ====================
