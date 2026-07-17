@@ -264,9 +264,7 @@
 
               <!-- GrayRelease -->
               <div v-else-if="configDrawerState.plugin?.name === 'GrayRelease'">
-                <a-form-item label="匹配的灰度发布 Header 键">
-                  <a-input v-model:value="grayReleaseFormState.header_name" placeholder="例如: X-Beta-User" @change="syncFormToYaml" />
-                </a-form-item>
+                <GrayReleaseForm v-model="configFormState.configYaml" />
               </div>
 
               <!-- IPRestriction -->
@@ -345,17 +343,7 @@
 
               <!-- Redirect -->
               <div v-else-if="configDrawerState.plugin?.name === 'Redirect'">
-                <a-form-item label="重定向状态码 (HTTP Status)">
-                  <a-select v-model:value="redirectFormState.status" style="width: 100%" @change="syncFormToYaml">
-                    <a-select-option :value="301">301 Moved Permanently</a-select-option>
-                    <a-select-option :value="302">302 Found</a-select-option>
-                    <a-select-option :value="307">307 Temporary Redirect</a-select-option>
-                    <a-select-option :value="308">308 Permanent Redirect</a-select-option>
-                  </a-select>
-                </a-form-item>
-                <a-form-item label="重定向目标 Location">
-                  <a-input v-model:value="redirectFormState.location" placeholder="例如: https://example.com/new-path" @change="syncFormToYaml" />
-                </a-form-item>
+                <RedirectForm v-model="configFormState.configYaml" />
               </div>
 
 
@@ -434,25 +422,14 @@
 
               <!-- RequestId -->
               <div v-else-if="configDrawerState.plugin?.name === 'RequestId'">
-                <a-form-item label="注入的 Header 键名">
-                  <a-input v-model:value="requestIdFormState.header_name" placeholder="例如: X-Request-ID" @change="syncFormToYaml" />
-                </a-form-item>
-                <a-form-item label="ID 生成算法">
-                  <a-select v-model:value="requestIdFormState.algorithm" style="width: 100%" @change="syncFormToYaml">
-                    <a-select-option value="uuid">标准 UUID v4 (带横杠)</a-select-option>
-                    <a-select-option value="short_uuid">短格式 UUID v4 (无横杠)</a-select-option>
-                  </a-select>
-                </a-form-item>
+                <RequestIdForm v-model="configFormState.configYaml" />
               </div>
 
               <!-- RequestSizeLimit -->
               <div v-else-if="configDrawerState.plugin?.name === 'RequestSizeLimit'">
-                <a-form-item label="允许的最大请求体大小 (单位: 字节)">
-                  <a-input-number v-model:value="requestSizeLimitFormState.max_size" :min="0" style="width: 100%" @change="syncFormToYaml" />
-                </a-form-item>
+                <RequestSizeLimitForm v-model="configFormState.configYaml" />
               </div>
 
-              <!-- Jwt -->
               <!-- Jwt -->
               <div v-else-if="configDrawerState.plugin?.name === 'Jwt'">
                 <JwtForm v-model="configFormState.configYaml" />
@@ -500,6 +477,10 @@ import { RedoOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons-vu
 import request from '../../utils/request';
 import * as jsYaml from 'js-yaml';
 import JwtForm from './components/JwtForm.vue';
+import GrayReleaseForm from './components/GrayReleaseForm.vue';
+import RedirectForm from './components/RedirectForm.vue';
+import RequestIdForm from './components/RequestIdForm.vue';
+import RequestSizeLimitForm from './components/RequestSizeLimitForm.vue';
 
 const loading = ref(false);
 const activeCategory = ref('all');
@@ -550,10 +531,6 @@ const corsFormState = reactive({
   max_age: 3600
 });
 
-const grayReleaseFormState = reactive({
-  header_name: 'X-Beta'
-});
-
 const ipRestrictionFormState = reactive({
   allow_list: [] as string[],
   deny_list: [] as string[]
@@ -571,11 +548,6 @@ const rateLimitFormState = reactive({
   rejected_message: '{"error": "Too Many Requests", "message": "请求过于频繁,请稍后再试"}'
 });
 
-const redirectFormState = reactive({
-  status: 302,
-  location: ''
-});
-
 const mockFormState = reactive({
   status: 200,
   body: '',
@@ -588,15 +560,6 @@ const mockFormState = reactive({
 });
 
 
-
-const requestIdFormState = reactive({
-  header_name: 'X-Request-ID',
-  algorithm: 'uuid'
-});
-
-const requestSizeLimitFormState = reactive({
-  max_size: 1048576
-});
 
 const headerRulesFormState = reactive({
   rules: [] as { action: string; target: string; name: string; value?: string }[]
@@ -645,19 +608,19 @@ const showConfigureDrawer = (plugin: any) => {
   } else if (plugin.name === 'Cors') {
     defaultYaml = `allow_origins:\n  - '*'\nallow_methods:\n  - GET\n  - POST\nallow_headers:\n  - Content-Type\nallow_credentials: true\nmax_age: 3600`;
   } else if (plugin.name === 'GrayRelease') {
-    defaultYaml = `header_name: X-Beta-User`;
+    defaultYaml = ''; // GrayRelease 由独立组件自管默认值
   } else if (plugin.name === 'IPRestriction') {
     defaultYaml = `allow_list:\n  - 127.0.0.1\ndeny_list: []`;
   } else if (plugin.name === 'RateLimit') {
     defaultYaml = `algorithm:\n  type: TokenBucket\n  capacity: 100\n  refill_rate: 10\nkey:\n  type: Ip\nrejected_status: 429\nrejected_message: '{"error": "Too Many Requests", "message": "请求过于频繁,请稍后再试"}'`;
   } else if (plugin.name === 'Redirect') {
-    defaultYaml = `status: 302\nlocation: https://example.com`;
+    defaultYaml = ''; // Redirect 由独立组件自管默认值
   } else if (plugin.name === 'Mock') {
     defaultYaml = `status: 200\nbody: '{"code":0,"msg":"ok"}'\ncontent_type: application/json`;
   } else if (plugin.name === 'RequestId') {
-    defaultYaml = `header_name: X-Request-ID\nalgorithm: uuid`;
+    defaultYaml = ''; // RequestId 由独立组件自管默认值
   } else if (plugin.name === 'RequestSizeLimit') {
-    defaultYaml = `max_size: 1048576`;
+    defaultYaml = ''; // RequestSizeLimit 由独立组件自管默认值
   } else if (plugin.name === 'Jwt') {
     defaultYaml = ''; // Jwt 由独立的 JwtForm 组件自管默认值(空配置时 emit 默认 YAML)
   } else {
@@ -724,8 +687,6 @@ const syncYamlToForm = (yamlStr: string, pluginName: string) => {
       corsFormState.allow_headers = Array.isArray(obj?.allow_headers) ? obj.allow_headers : (obj?.allow_headers ? [obj.allow_headers] : []);
       corsFormState.allow_credentials = obj?.allow_credentials ?? true;
       corsFormState.max_age = obj?.max_age ?? 3600;
-    } else if (pluginName === 'GrayRelease') {
-      grayReleaseFormState.header_name = obj?.header_name || '';
     } else if (pluginName === 'IPRestriction') {
       ipRestrictionFormState.allow_list = Array.isArray(obj?.allow_list) ? obj.allow_list : [];
       ipRestrictionFormState.deny_list = Array.isArray(obj?.deny_list) ? obj.deny_list : [];
@@ -748,9 +709,6 @@ const syncYamlToForm = (yamlStr: string, pluginName: string) => {
       
       rateLimitFormState.rejected_status = obj?.rejected_status ?? 429;
       rateLimitFormState.rejected_message = obj?.rejected_message ?? '{"error": "Too Many Requests", "message": "请求过于频繁,请稍后再试"}';
-    } else if (pluginName === 'Redirect') {
-      redirectFormState.status = obj?.status ?? 302;
-      redirectFormState.location = obj?.location || '';
     } else if (pluginName === 'Mock') {
       mockFormState.status = obj?.status ?? 200;
       mockFormState.body = obj?.body ?? '';
@@ -767,11 +725,6 @@ const syncYamlToForm = (yamlStr: string, pluginName: string) => {
         mockFormState.delay_min_ms = delay.min_ms ?? 0;
         mockFormState.delay_max_ms = delay.max_ms ?? 0;
       }
-    } else if (pluginName === 'RequestId') {
-      requestIdFormState.header_name = obj?.header_name ?? 'X-Request-ID';
-      requestIdFormState.algorithm = obj?.algorithm ?? 'uuid';
-    } else if (pluginName === 'RequestSizeLimit') {
-      requestSizeLimitFormState.max_size = obj?.max_size ?? 1048576;
     }
     isYamlValid.value = true;
   } catch (e) {
@@ -830,10 +783,6 @@ const syncFormToYaml = () => {
       allow_credentials: corsFormState.allow_credentials,
       max_age: corsFormState.max_age
     };
-  } else if (pluginName === 'GrayRelease') {
-    obj = {
-      header_name: grayReleaseFormState.header_name
-    };
   } else if (pluginName === 'IPRestriction') {
     obj = {
       allow_list: ipRestrictionFormState.allow_list,
@@ -863,11 +812,6 @@ const syncFormToYaml = () => {
       rejected_status: rateLimitFormState.rejected_status,
       rejected_message: rateLimitFormState.rejected_message
     };
-  } else if (pluginName === 'Redirect') {
-    obj = {
-      status: redirectFormState.status,
-      location: redirectFormState.location
-    };
   } else if (pluginName === 'Mock') {
     obj = {
       status: mockFormState.status,
@@ -888,15 +832,6 @@ const syncFormToYaml = () => {
     } else if (mockFormState.delay_mode === 'random') {
       obj.delay = { mode: 'random', min_ms: mockFormState.delay_min_ms, max_ms: mockFormState.delay_max_ms };
     }
-  } else if (pluginName === 'RequestId') {
-    obj = {
-      header_name: requestIdFormState.header_name,
-      algorithm: requestIdFormState.algorithm
-    };
-  } else if (pluginName === 'RequestSizeLimit') {
-    obj = {
-      max_size: requestSizeLimitFormState.max_size
-    };
   } else {
     return;
   }
