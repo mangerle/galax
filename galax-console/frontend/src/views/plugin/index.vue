@@ -150,38 +150,7 @@
 
               <!-- ApiSignature -->
               <div v-else-if="configDrawerState.plugin?.name === 'ApiSignature'">
-                <a-form-item label="允许的时钟偏差 (单位: 秒)">
-                  <a-input-number v-model:value="apiSignatureFormState.clock_skew_seconds" :min="0" style="width: 100%" @change="syncFormToYaml" />
-                </a-form-item>
-                <div style="font-weight: bold; margin-bottom: 12px">App Key 与 Secret 映射：</div>
-                <div class="factor-table">
-                  <a-row class="factor-header" :gutter="8">
-                    <a-col :span="10">App Key</a-col>
-                    <a-col :span="11">Secret</a-col>
-                    <a-col :span="3" style="text-align: center">操作</a-col>
-                  </a-row>
-                  <div v-if="apiSignatureFormState.app_secrets.length === 0" class="factor-empty">
-                    <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
-                  </div>
-                  <a-row v-else v-for="(item, index) in apiSignatureFormState.app_secrets" :key="index" class="factor-row" :gutter="8">
-                    <a-col :span="10">
-                      <a-input v-model:value="item.key" placeholder="例如: my_app_key" @change="syncFormToYaml" />
-                    </a-col>
-                    <a-col :span="11">
-                      <a-input v-model:value="item.value" placeholder="例如: my_app_secret" @change="syncFormToYaml" />
-                    </a-col>
-                    <a-col :span="3" style="text-align: center">
-                      <a-button type="link" danger @click="removeAppSecretItem(index)" style="padding: 0">
-                        <template #icon><DeleteOutlined /></template>
-                      </a-button>
-                    </a-col>
-                  </a-row>
-                </div>
-                <div style="margin-top: 8px">
-                  <span class="add-param-btn" @click="addAppSecretItem">
-                    <PlusOutlined style="margin-right: 4px" />添加秘钥项
-                  </span>
-                </div>
+                <ApiSignatureForm v-model="configFormState.configYaml" />
               </div>
 
               <!-- CircuitBreaker -->
@@ -235,31 +204,7 @@
 
               <!-- Cors -->
               <div v-else-if="configDrawerState.plugin?.name === 'Cors'">
-                <a-form-item label="允许的 Origin (跨域源)">
-                  <a-select v-model:value="corsFormState.allow_origins" mode="tags" style="width: 100%" placeholder="输入域名并按回车，例如: https://example.com" @change="syncFormToYaml" />
-                </a-form-item>
-                <a-form-item label="允许的 HTTP 请求方法">
-                  <a-select v-model:value="corsFormState.allow_methods" mode="multiple" style="width: 100%" placeholder="请选择或输入允许的 HTTP 方法" @change="syncFormToYaml">
-                    <a-select-option value="GET">GET</a-select-option>
-                    <a-select-option value="POST">POST</a-select-option>
-                    <a-select-option value="PUT">PUT</a-select-option>
-                    <a-select-option value="DELETE">DELETE</a-select-option>
-                    <a-select-option value="PATCH">PATCH</a-select-option>
-                    <a-select-option value="OPTIONS">OPTIONS</a-select-option>
-                  </a-select>
-                </a-form-item>
-                <a-form-item label="允许的 HTTP 请求头">
-                  <a-select v-model:value="corsFormState.allow_headers" mode="tags" style="width: 100%" placeholder="输入 Header 键并按回车" @change="syncFormToYaml" />
-                </a-form-item>
-                <a-form-item label="允许携带凭证 (Credentials)">
-                  <div style="display: flex; justify-content: space-between; align-items: center">
-                    <span>Access-Control-Allow-Credentials 是否设为 true</span>
-                    <a-switch v-model:checked="corsFormState.allow_credentials" @change="syncFormToYaml" />
-                  </div>
-                </a-form-item>
-                <a-form-item label="预检缓存最大时间 (Max Age, 秒)">
-                  <a-input-number v-model:value="corsFormState.max_age" :min="0" style="width: 100%" @change="syncFormToYaml" />
-                </a-form-item>
+                <CorsForm v-model="configFormState.configYaml" />
               </div>
 
               <!-- GrayRelease -->
@@ -269,12 +214,7 @@
 
               <!-- IPRestriction -->
               <div v-else-if="configDrawerState.plugin?.name === 'IPRestriction'">
-                <a-form-item label="IP 白名单 (Allow List)">
-                  <a-select v-model:value="ipRestrictionFormState.allow_list" mode="tags" style="width: 100%" placeholder="输入 IP 或网段并按回车，例如: 192.168.1.100 或 10.0.0.0/24" @change="syncFormToYaml" />
-                </a-form-item>
-                <a-form-item label="IP 黑名单 (Deny List)">
-                  <a-select v-model:value="ipRestrictionFormState.deny_list" mode="tags" style="width: 100%" placeholder="输入 IP 或网段并按回车" @change="syncFormToYaml" />
-                </a-form-item>
+                <IPRestrictionForm v-model="configFormState.configYaml" />
               </div>
 
               <!-- RateLimit -->
@@ -481,6 +421,9 @@ import GrayReleaseForm from './components/GrayReleaseForm.vue';
 import RedirectForm from './components/RedirectForm.vue';
 import RequestIdForm from './components/RequestIdForm.vue';
 import RequestSizeLimitForm from './components/RequestSizeLimitForm.vue';
+import CorsForm from './components/CorsForm.vue';
+import IPRestrictionForm from './components/IPRestrictionForm.vue';
+import ApiSignatureForm from './components/ApiSignatureForm.vue';
 
 const loading = ref(false);
 const activeCategory = ref('all');
@@ -506,11 +449,6 @@ const isYamlValid = ref(true);
 // 各类网关插件的表单响应式状态
 
 
-const apiSignatureFormState = reactive({
-  clock_skew_seconds: 300,
-  app_secrets: [] as { key: string; value: string }[]
-});
-
 const circuitBreakerFormState = reactive({
   failure_rate_threshold: 0.5,
   slow_call_rate_threshold: 0.5,
@@ -521,19 +459,6 @@ const circuitBreakerFormState = reactive({
   probe_timeout_ms: 5000,
   fallback_status: 503,
   fallback_body: ''
-});
-
-const corsFormState = reactive({
-  allow_origins: [] as string[],
-  allow_methods: [] as string[],
-  allow_headers: [] as string[],
-  allow_credentials: true,
-  max_age: 3600
-});
-
-const ipRestrictionFormState = reactive({
-  allow_list: [] as string[],
-  deny_list: [] as string[]
 });
 
 const rateLimitFormState = reactive({
@@ -602,15 +527,15 @@ const showConfigureDrawer = (plugin: any) => {
   if (plugin.name === 'Header') {
     defaultYaml = `rules:\n  - action: add\n    target: request\n    name: X-Custom-Header\n    value: value`;
   } else if (plugin.name === 'ApiSignature') {
-    defaultYaml = `clock_skew_seconds: 300\napp_secrets:\n  my_app_key: my_app_secret`;
+    defaultYaml = ''; // ApiSignature 由独立组件自管默认值
   } else if (plugin.name === 'CircuitBreaker') {
     defaultYaml = `failure_rate_threshold: 0.5\nslow_call_rate_threshold: 0.5\nslow_call_duration_ms: 1000\nsliding_window_size: 20\nminimum_number_of_calls: 10\nwait_duration_in_open_state: 15\nprobe_timeout_ms: 5000\nfallback_status: 503\nfallback_body: '{"error": "Service Unavailable", "message": "服务熔断降级中,请稍后再试"}'`;
   } else if (plugin.name === 'Cors') {
-    defaultYaml = `allow_origins:\n  - '*'\nallow_methods:\n  - GET\n  - POST\nallow_headers:\n  - Content-Type\nallow_credentials: true\nmax_age: 3600`;
+    defaultYaml = ''; // Cors 由独立组件自管默认值
   } else if (plugin.name === 'GrayRelease') {
     defaultYaml = ''; // GrayRelease 由独立组件自管默认值
   } else if (plugin.name === 'IPRestriction') {
-    defaultYaml = `allow_list:\n  - 127.0.0.1\ndeny_list: []`;
+    defaultYaml = ''; // IPRestriction 由独立组件自管默认值
   } else if (plugin.name === 'RateLimit') {
     defaultYaml = `algorithm:\n  type: TokenBucket\n  capacity: 100\n  refill_rate: 10\nkey:\n  type: Ip\nrejected_status: 429\nrejected_message: '{"error": "Too Many Requests", "message": "请求过于频繁,请稍后再试"}'`;
   } else if (plugin.name === 'Redirect') {
@@ -668,9 +593,6 @@ const syncYamlToForm = (yamlStr: string, pluginName: string) => {
         name: r.name || '',
         value: r.value !== undefined ? String(r.value) : undefined
       })) : [];
-    } else if (pluginName === 'ApiSignature') {
-      apiSignatureFormState.clock_skew_seconds = obj?.clock_skew_seconds ?? 300;
-      apiSignatureFormState.app_secrets = Object.entries(obj?.app_secrets || {}).map(([k, v]) => ({ key: k, value: String(v) }));
     } else if (pluginName === 'CircuitBreaker') {
       circuitBreakerFormState.failure_rate_threshold = obj?.failure_rate_threshold ?? 0.5;
       circuitBreakerFormState.slow_call_rate_threshold = obj?.slow_call_rate_threshold ?? 0.5;
@@ -681,15 +603,6 @@ const syncYamlToForm = (yamlStr: string, pluginName: string) => {
       circuitBreakerFormState.probe_timeout_ms = obj?.probe_timeout_ms ?? 5000;
       circuitBreakerFormState.fallback_status = obj?.fallback_status ?? 503;
       circuitBreakerFormState.fallback_body = obj?.fallback_body ?? '{"error": "Service Unavailable", "message": "服务熔断降级中,请稍后再试"}';
-    } else if (pluginName === 'Cors') {
-      corsFormState.allow_origins = Array.isArray(obj?.allow_origins) ? obj.allow_origins : (obj?.allow_origins ? [obj.allow_origins] : []);
-      corsFormState.allow_methods = Array.isArray(obj?.allow_methods) ? obj.allow_methods : (obj?.allow_methods ? [obj.allow_methods] : []);
-      corsFormState.allow_headers = Array.isArray(obj?.allow_headers) ? obj.allow_headers : (obj?.allow_headers ? [obj.allow_headers] : []);
-      corsFormState.allow_credentials = obj?.allow_credentials ?? true;
-      corsFormState.max_age = obj?.max_age ?? 3600;
-    } else if (pluginName === 'IPRestriction') {
-      ipRestrictionFormState.allow_list = Array.isArray(obj?.allow_list) ? obj.allow_list : [];
-      ipRestrictionFormState.deny_list = Array.isArray(obj?.deny_list) ? obj.deny_list : [];
     } else if (pluginName === 'RateLimit') {
       const algo = obj?.algorithm || {};
       rateLimitFormState.algo_type = algo.type || 'TokenBucket';
@@ -752,17 +665,6 @@ const syncFormToYaml = () => {
         return item;
       })
     };
-  } else if (pluginName === 'ApiSignature') {
-    const secretsMap: Record<string, string> = {};
-    apiSignatureFormState.app_secrets.forEach(item => {
-      if (item.key.trim()) {
-        secretsMap[item.key.trim()] = item.value;
-      }
-    });
-    obj = {
-      clock_skew_seconds: apiSignatureFormState.clock_skew_seconds,
-      app_secrets: secretsMap
-    };
   } else if (pluginName === 'CircuitBreaker') {
     obj = {
       failure_rate_threshold: circuitBreakerFormState.failure_rate_threshold,
@@ -774,19 +676,6 @@ const syncFormToYaml = () => {
       probe_timeout_ms: circuitBreakerFormState.probe_timeout_ms,
       fallback_status: circuitBreakerFormState.fallback_status,
       fallback_body: circuitBreakerFormState.fallback_body
-    };
-  } else if (pluginName === 'Cors') {
-    obj = {
-      allow_origins: corsFormState.allow_origins,
-      allow_methods: corsFormState.allow_methods,
-      allow_headers: corsFormState.allow_headers,
-      allow_credentials: corsFormState.allow_credentials,
-      max_age: corsFormState.max_age
-    };
-  } else if (pluginName === 'IPRestriction') {
-    obj = {
-      allow_list: ipRestrictionFormState.allow_list,
-      deny_list: ipRestrictionFormState.deny_list
     };
   } else if (pluginName === 'RateLimit') {
     const algo: any = { type: rateLimitFormState.algo_type };
@@ -851,16 +740,6 @@ const addHeaderRule = () => {
 
 const removeHeaderRule = (index: number) => {
   headerRulesFormState.rules.splice(index, 1);
-  syncFormToYaml();
-};
-
-const addAppSecretItem = () => {
-  apiSignatureFormState.app_secrets.push({ key: '', value: '' });
-  syncFormToYaml();
-};
-
-const removeAppSecretItem = (index: number) => {
-  apiSignatureFormState.app_secrets.splice(index, 1);
   syncFormToYaml();
 };
 
