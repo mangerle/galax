@@ -1,0 +1,418 @@
+use crate::context::GatewayCtx;
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
+use async_trait::async_trait;
+use http::HeaderValue;
+use http::header::HeaderName;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, errors::ErrorKind};
+use pingora::proxy::Session;
+use serde::Deserialize;
+use serde_json::Value;
+use std::str::FromStr;
+use std::sync::Arc;
+
+/// JWT 插件配置。
+///
+/// 从请求头(默认 `Authorization: Bearer <token>`)或 query 参数提取 JWT,
+/// 校验签名与标准 claims(`exp`/`nbf` 必校验,`iss`/`aud` 配置即校验),
+/// 验证通过后可把指定 claims 注入下游请求头,供上游服务识别调用者身份。
+#[derive(Deserialize)]
+pub struct JwtConfig {
+    /// 签名算法,支持 HS256/384/512、RS256/384/512、ES256/384、PS256/384/512、EdDSA
+    pub algorithm: String,
+    /// HMAC 算法的共享密钥(HS* 系列必填)
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// RSA/ECDSA 算法的公钥 PEM 文本(RS*/ES*/PS* 系列必填)
+    #[serde(default)]
+    pub public_key: Option<String>,
+    /// 携带 token 的请求头名,默认 `Authorization`
+    #[serde(default)]
+    pub header_name: Option<String>,
+    /// token 前缀,默认 `Bearer `(含末尾空格)
+    #[serde(default)]
+    pub token_prefix: Option<String>,
+    /// 从 query 参数取 token 的参数名,配置则启用 query 取值(默认不启用)
+    #[serde(default)]
+    pub query_name: Option<String>,
+    /// 校验签发者(iss),配置则校验
+    #[serde(default)]
+    pub issuer: Option<String>,
+    /// 校验受众(aud),配置则校验
+    #[serde(default)]
+    pub audience: Option<String>,
+    /// 时钟偏差容忍秒数,用于 exp/nbf 校验,默认 60
+    #[serde(default)]
+    pub leeway_seconds: Option<u64>,
+    /// claim 到下游请求头的映射,如 `{ "sub": "X-Consumer" }`。
+    /// 注入前会先清除客户端可能伪造的同名头,防下游被欺骗。
+    #[serde(default)]
+    pub inject_claims: Option<std::collections::HashMap<String, String>>,
+}
+
+pub struct JwtPlugin {
+    decoding_key: DecodingKey,
+    validation: Validation,
+    header_name: String,
+    token_prefix: String,
+    query_name: Option<String>,
+    /// (claim 名, 下游 header 名),header 名已预解析
+    inject_claims: Vec<(String, HeaderName)>,
+}
+
+impl JwtPlugin {
+    pub fn new(config: JwtConfig) -> anyhow::Result<Self> {
+        let algorithm = parse_algorithm(&config.algorithm)?;
+        let decoding_key = build_decoding_key(algorithm, &config)?;
+
+        let mut validation = Validation::new(algorithm);
+        validation.leeway = config.leeway_seconds.unwrap_or(60);
+        validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.validate_aud = config.audience.is_some();
+        if let Some(iss) = &config.issuer {
+            validation.set_issuer(&[iss.as_str()]);
+        }
+        if let Some(aud) = &config.audience {
+            validation.set_audience(&[aud.as_str()]);
+        }
+
+        // 预解析 inject_claims 的 header 名,运行期零解析
+        let inject_claims = match config.inject_claims {
+            Some(m) => m
+                .iter()
+                .map(|(claim, header)| {
+                    let h = HeaderName::from_str(header)
+                        .map_err(|e| anyhow::anyhow!("无效的注入 header 名 [{}]: {}", header, e))?;
+                    Ok((claim.clone(), h))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+
+        Ok(Self {
+            decoding_key,
+            validation,
+            header_name: config
+                .header_name
+                .unwrap_or_else(|| "Authorization".to_string()),
+            token_prefix: config.token_prefix.unwrap_or_else(|| "Bearer ".to_string()),
+            query_name: config.query_name,
+            inject_claims,
+        })
+    }
+}
+
+#[async_trait]
+impl GatewayPlugin for JwtPlugin {
+    fn name(&self) -> &str {
+        "Jwt"
+    }
+
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        // 1. 提取 token:header 优先,header 缺失再查 query(若配置)
+        let token = match extract_token(
+            session,
+            &self.header_name,
+            &self.token_prefix,
+            &self.query_name,
+        ) {
+            Some(t) => t,
+            None => {
+                log::warn!("Jwt 插件拦截: 未提供 JWT 凭证");
+                return Ok(PluginAction::reject(401, "Unauthorized", "缺少 JWT 凭证"));
+            }
+        };
+
+        // 2. 解码并校验签名与 claims
+        let claims = match decode::<Value>(&token, &self.decoding_key, &self.validation) {
+            Ok(data) => data.claims,
+            Err(err) => {
+                let msg = jwt_error_message(err.kind());
+                log::warn!("Jwt 插件拦截: {}", msg);
+                return Ok(PluginAction::reject(401, "Unauthorized", &msg));
+            }
+        };
+
+        // 3. 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
+        if !self.inject_claims.is_empty() {
+            for (claim_name, header_name) in &self.inject_claims {
+                let Some(value) = claims.get(claim_name).and_then(claim_to_string) else {
+                    continue;
+                };
+                while session
+                    .req_header_mut()
+                    .headers
+                    .remove(header_name)
+                    .is_some()
+                {}
+                match HeaderValue::from_str(&value) {
+                    Ok(hv) => {
+                        session
+                            .req_header_mut()
+                            .headers
+                            .insert(header_name.clone(), hv);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Jwt 插件: claim [{}] 值含非法 header 字符,跳过注入: {}",
+                            claim_name,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(PluginAction::Continue)
+    }
+}
+
+impl GatewayPluginWithConfig for JwtPlugin {
+    type Config = JwtConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(JwtPlugin::new(config)?))
+    }
+}
+
+inventory::submit! {
+    &AutoPluginCreator::<JwtPlugin>::new("Jwt") as &'static dyn PluginCreator
+}
+
+/// 解析算法字符串为 jsonwebtoken 的 Algorithm 枚举。
+fn parse_algorithm(algorithm: &str) -> anyhow::Result<Algorithm> {
+    Ok(match algorithm {
+        "HS256" => Algorithm::HS256,
+        "HS384" => Algorithm::HS384,
+        "HS512" => Algorithm::HS512,
+        "RS256" => Algorithm::RS256,
+        "RS384" => Algorithm::RS384,
+        "RS512" => Algorithm::RS512,
+        "ES256" => Algorithm::ES256,
+        "ES384" => Algorithm::ES384,
+        "PS256" => Algorithm::PS256,
+        "PS384" => Algorithm::PS384,
+        "PS512" => Algorithm::PS512,
+        "EdDSA" => Algorithm::EdDSA,
+        other => anyhow::bail!("不支持的 JWT 算法: {}", other),
+    })
+}
+
+/// 根据算法族构建验签密钥:HMAC 用 secret,RSA/PS 用 RSA 公钥 PEM,ECDSA 用 EC 公钥 PEM。
+fn build_decoding_key(algorithm: Algorithm, config: &JwtConfig) -> anyhow::Result<DecodingKey> {
+    match algorithm {
+        Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
+            let secret = config
+                .secret
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("HMAC 算法需要配置 secret"))?;
+            Ok(DecodingKey::from_secret(secret.as_bytes()))
+        }
+        Algorithm::RS256
+        | Algorithm::RS384
+        | Algorithm::RS512
+        | Algorithm::PS256
+        | Algorithm::PS384
+        | Algorithm::PS512 => {
+            let pem = config
+                .public_key
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("RSA/PS 算法需要配置 public_key (PEM)"))?;
+            DecodingKey::from_rsa_pem(pem.as_bytes())
+                .map_err(|e| anyhow::anyhow!("RSA 公钥 PEM 解析失败: {}", e))
+        }
+        Algorithm::ES256 | Algorithm::ES384 => {
+            let pem = config
+                .public_key
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("ECDSA 算法需要配置 public_key (PEM)"))?;
+            DecodingKey::from_ec_pem(pem.as_bytes())
+                .map_err(|e| anyhow::anyhow!("ECDSA 公钥 PEM 解析失败: {}", e))
+        }
+        Algorithm::EdDSA => {
+            let pem = config
+                .public_key
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("EdDSA 算法需要配置 public_key (PEM)"))?;
+            DecodingKey::from_ed_pem(pem.as_bytes())
+                .map_err(|e| anyhow::anyhow!("EdDSA 公钥 PEM 解析失败: {}", e))
+        }
+    }
+}
+
+/// 从请求头(优先)或 query 参数提取 JWT。header 取值时剥离指定前缀(如 `Bearer `)。
+fn extract_token(
+    session: &Session,
+    header_name: &str,
+    token_prefix: &str,
+    query_name: &Option<String>,
+) -> Option<String> {
+    // header 优先
+    if let Some(raw) = session
+        .req_header()
+        .headers
+        .get(header_name)
+        .and_then(|v| v.to_str().ok())
+    {
+        let token = raw.strip_prefix(token_prefix).unwrap_or(raw);
+        let token = token.trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+    }
+    // query 兜底(仅当配置了 query_name)
+    query_name.as_ref().and_then(|name| {
+        session
+            .req_header()
+            .uri
+            .query()
+            .and_then(|q| parse_query_value(q, name))
+    })
+}
+
+/// 从 query string 中按名取值。JWT 的 base64url 字符集不含需 percent 编码的字符,故不做解码。
+fn parse_query_value(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 将 claim 值转为可注入 header 的字符串。数组取字符串元素逗号拼接(常用于 groups/roles),
+/// 对象序列化为 JSON 字符串,null 不注入。
+fn claim_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Null => None,
+        Value::Array(arr) => {
+            let parts: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(","))
+            }
+        }
+        Value::Object(_) => Some(v.to_string()),
+    }
+}
+
+/// 将 jsonwebtoken 的错误类型映射为面向客户端的中文提示,避免暴露内部细节。
+fn jwt_error_message(kind: &ErrorKind) -> String {
+    match kind {
+        ErrorKind::InvalidSignature => "JWT 签名验证不通过".to_string(),
+        ErrorKind::ExpiredSignature => "JWT 已过期".to_string(),
+        ErrorKind::InvalidIssuer => "JWT 签发者(iss)不匹配".to_string(),
+        ErrorKind::InvalidAudience => "JWT 受众(aud)不匹配".to_string(),
+        ErrorKind::ImmatureSignature => "JWT 尚未生效(nbf)".to_string(),
+        ErrorKind::InvalidToken => "JWT 格式无效".to_string(),
+        _ => format!("JWT 验证失败: {:?}", kind),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsonwebtoken::{EncodingKey, Header, encode};
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// 构造一个 HS256 + 注入 sub 的测试插件
+    fn make_hs256_plugin(secret: &str) -> JwtPlugin {
+        JwtPlugin::new(JwtConfig {
+            algorithm: "HS256".to_string(),
+            secret: Some(secret.to_string()),
+            public_key: None,
+            header_name: None,
+            token_prefix: None,
+            query_name: None,
+            issuer: None,
+            audience: None,
+            leeway_seconds: Some(60),
+            inject_claims: Some(
+                [("sub".to_string(), "X-Consumer".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+        })
+        .unwrap()
+    }
+
+    fn encode_hs256(secret: &str, claims: &Value) -> String {
+        encode(
+            &Header::new(Algorithm::HS256),
+            claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn valid_hs256_token_decodes() {
+        let plugin = make_hs256_plugin("s3cret");
+        let claims = json!({ "sub": "alice", "exp": now_secs() + 300 });
+        let token = encode_hs256("s3cret", &claims);
+        let data = decode::<Value>(&token, &plugin.decoding_key, &plugin.validation).unwrap();
+        assert_eq!(
+            data.claims.get("sub").and_then(|v| v.as_str()),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    fn expired_token_rejected() {
+        let plugin = make_hs256_plugin("s3cret");
+        // 5 分钟前过期,leeway 60s 不足以挽救
+        let claims = json!({ "sub": "alice", "exp": now_secs() - 300 });
+        let token = encode_hs256("s3cret", &claims);
+        let err = decode::<Value>(&token, &plugin.decoding_key, &plugin.validation).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ExpiredSignature));
+    }
+
+    #[test]
+    fn wrong_secret_rejected() {
+        let plugin = make_hs256_plugin("correct");
+        let claims = json!({ "sub": "alice", "exp": now_secs() + 300 });
+        let token = encode_hs256("wrong", &claims);
+        let err = decode::<Value>(&token, &plugin.decoding_key, &plugin.validation).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::InvalidSignature));
+    }
+
+    #[test]
+    fn claim_to_string_conversion() {
+        assert_eq!(claim_to_string(&json!("x")), Some("x".to_string()));
+        assert_eq!(claim_to_string(&json!(42)), Some("42".to_string()));
+        assert_eq!(claim_to_string(&json!(["a", "b"])), Some("a,b".to_string()));
+        assert_eq!(claim_to_string(&json!(null)), None);
+    }
+
+    #[test]
+    fn parse_query_value_extracts() {
+        assert_eq!(
+            parse_query_value("a=1&token=xyz&b=2", "token"),
+            Some("xyz".to_string())
+        );
+        assert_eq!(parse_query_value("a=1", "token"), None);
+    }
+}

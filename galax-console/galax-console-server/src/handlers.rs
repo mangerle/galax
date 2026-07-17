@@ -117,6 +117,12 @@ const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "命中路由即短路返回固定状态码、响应体与响应头的模拟响应，支持固定或随机延迟，用于联调占位与容错测试。",
         category: "traffic",
     },
+    BuiltInPluginMeta {
+        name: "Jwt",
+        title: "JWT 鉴权 (Jwt)",
+        description: "校验 JWT 签名与 exp/nbf/iss/aud 声明，支持 HMAC/RSA/ECDSA/EdDSA 全算法，并可将指定 claims 注入下游请求头。",
+        category: "auth",
+    },
 ];
 
 // ==================== 认证中间件与会话处理器 ====================

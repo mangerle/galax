@@ -25,3 +25,4 @@ hmac = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true }
 rand = "0.8"
+jsonwebtoken = { workspace = true }

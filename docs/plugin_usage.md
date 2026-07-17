@@ -49,6 +49,7 @@
 | `Cors` | request_filter / response_filter | 跨域资源共享(CORS) |
 | `RequestSizeLimit` | request_filter | 请求体大小限制 |
 | `ApiSignature` | request_filter | API 签名验签(HMAC-SHA256) |
+| `Jwt` | request_filter | JWT 鉴权(签名/声明校验 + claims 注入) |
 | `RequestId` | request_filter | 请求 ID 生成与透传 |
 
 > 四个执行阶段的含义见 [附录 A](#附录-a执行阶段说明)。
@@ -480,6 +481,76 @@ AppKey + "\n" + Timestamp + "\n" + Path + "\n" + QueryString
 
 **注意事项**
 - 缺少任一必填头返回 401;`X-Timestamp` 格式无效返回 400;时间戳超窗返回 401;AppKey 未识别返回 401;签名不匹配返回 401。
+
+---
+
+### 6.5 Jwt(JWT 鉴权)
+
+**作用**:在 `request_filter` 阶段校验 JWT 签名与标准声明(`exp`/`nbf` 必校验,`iss`/`aud` 配置即校验),验证通过后可把指定 claims 注入下游请求头,供上游服务识别调用者身份;校验失败短路返回 401。
+
+**执行阶段**:request_filter
+
+**支持的签名算法**
+
+| 算法族 | 算法 | 密钥配置 |
+| :--- | :--- | :--- |
+| HMAC(对称) | `HS256` / `HS384` / `HS512` | `secret` |
+| RSA(非对称) | `RS256` / `RS384` / `RS512` | `public_key`(PEM) |
+| ECDSA(非对称) | `ES256` / `ES384` | `public_key`(PEM) |
+| RSASSA-PSS | `PS256` / `PS384` / `PS512` | `public_key`(PEM) |
+| Ed25519 | `EdDSA` | `public_key`(PEM) |
+
+**Token 提取**
+- 默认从请求头 `Authorization: Bearer <token>` 提取,`header_name` / `token_prefix` 可配。
+- 配置 `query_name` 后,当请求头缺失时从 query 参数兜底取值(默认不启用)。
+
+**配置参数**
+
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `algorithm` | String | 是 | - | 签名算法,见上表。 |
+| `secret` | String | HMAC 必填 | - | HMAC 算法的共享密钥。 |
+| `public_key` | String | 非对称必填 | - | RSA/ECDSA/EdDSA 的公钥 PEM 文本。 |
+| `header_name` | String | 否 | `Authorization` | 携带 token 的请求头名。 |
+| `token_prefix` | String | 否 | `Bearer ` | token 前缀(含末尾空格)。 |
+| `query_name` | String | 否 | - | query 参数名,配置则启用 query 兜底取值。 |
+| `issuer` | String | 否 | - | 校验签发者(iss),配置则校验。 |
+| `audience` | String | 否 | - | 校验受众(aud),配置则校验。 |
+| `leeway_seconds` | u64 | 否 | `60` | exp/nbf 校验的时钟偏差容忍秒数。 |
+| `inject_claims` | Map<String, String> | 否 | - | claim 到下游请求头的映射,如 `{ "sub": "X-Consumer" }`。注入前会清除客户端伪造的同名头。 |
+
+**配置示例**
+
+```yaml
+# HS256 对称密钥 + 注入 sub 到下游
+- name: "Jwt"
+  args:
+    algorithm: "HS256"
+    secret: "your-shared-secret"
+    inject_claims:
+      sub: "X-Consumer"
+
+# RS256 非对称密钥 + iss/aud 校验
+- name: "Jwt"
+  args:
+    algorithm: "RS256"
+    public_key: |
+      -----BEGIN PUBLIC KEY-----
+      ...
+      -----END PUBLIC KEY-----
+    issuer: "https://idp.example.com"
+    audience: "galax"
+    leeway_seconds: 60
+    inject_claims:
+      sub: "X-Consumer"
+      groups: "X-Consumer-Groups"
+```
+
+**注意事项**
+- HMAC 算法用 `secret`,RSA/ECDSA/EdDSA 算法用 `public_key`(PEM),二者据算法族二选一。
+- `exp`/`nbf` 强制校验(若 token 携带);`iss`/`aud` 仅在配置时校验。
+- `inject_claims` 注入前会先清除请求中客户端可能伪造的同名头,防下游被欺骗;claim 为数组时(如 `groups`)取字符串元素逗号拼接。
+- 缺少 token 返回 401;签名无效/过期/iss/aud 不匹配均返回 401,响应体为中文错误提示。
 
 ---
 

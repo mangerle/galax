@@ -442,6 +442,94 @@
                 </a-form-item>
               </div>
 
+              <!-- Jwt -->
+              <div v-else-if="configDrawerState.plugin?.name === 'Jwt'">
+                <a-form-item label="签名算法">
+                  <a-select v-model:value="jwtFormState.algorithm" style="width: 100%" @change="syncFormToYaml">
+                    <a-select-option value="HS256">HS256 (HMAC + SHA256, 对称)</a-select-option>
+                    <a-select-option value="HS384">HS384 (HMAC + SHA384, 对称)</a-select-option>
+                    <a-select-option value="HS512">HS512 (HMAC + SHA512, 对称)</a-select-option>
+                    <a-select-option value="RS256">RS256 (RSA + SHA256, 非对称)</a-select-option>
+                    <a-select-option value="RS384">RS384 (RSA + SHA384, 非对称)</a-select-option>
+                    <a-select-option value="RS512">RS512 (RSA + SHA512, 非对称)</a-select-option>
+                    <a-select-option value="ES256">ES256 (ECDSA P-256, 非对称)</a-select-option>
+                    <a-select-option value="ES384">ES384 (ECDSA P-384, 非对称)</a-select-option>
+                    <a-select-option value="PS256">PS256 (RSASSA-PSS + SHA256)</a-select-option>
+                    <a-select-option value="PS384">PS384 (RSASSA-PSS + SHA384)</a-select-option>
+                    <a-select-option value="PS512">PS512 (RSASSA-PSS + SHA512)</a-select-option>
+                    <a-select-option value="EdDSA">EdDSA (Ed25519, 非对称)</a-select-option>
+                  </a-select>
+                </a-form-item>
+                <a-form-item v-if="jwtFormState.algorithm.startsWith('HS')" label="HMAC 共享密钥 (secret)">
+                  <a-input-password v-model:value="jwtFormState.secret" placeholder="例如: your-shared-secret" @change="syncFormToYaml" />
+                </a-form-item>
+                <a-form-item v-else label="公钥 (PEM 格式)" tooltip="RS*/ES*/PS*/EdDSA 系列算法需配置 PEM 格式公钥">
+                  <a-textarea v-model:value="jwtFormState.public_key" :rows="4" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----" style="font-family: monospace; font-size: 12px" @change="syncFormToYaml" />
+                </a-form-item>
+                <a-row :gutter="16">
+                  <a-col :span="12">
+                    <a-form-item label="Token 请求头名">
+                      <a-input v-model:value="jwtFormState.header_name" placeholder="例如: Authorization" @change="syncFormToYaml" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="Token 前缀">
+                      <a-input v-model:value="jwtFormState.token_prefix" placeholder="例如: Bearer " @change="syncFormToYaml" />
+                    </a-form-item>
+                  </a-col>
+                </a-row>
+                <a-form-item label="启用 Query 参数取值" tooltip="开启后,当请求头缺失时从 query 参数取 token">
+                  <a-switch v-model:checked="jwtFormState.enable_query" @change="syncFormToYaml" />
+                </a-form-item>
+                <a-form-item v-if="jwtFormState.enable_query" label="Query 参数名">
+                  <a-input v-model:value="jwtFormState.query_name" placeholder="例如: token" @change="syncFormToYaml" />
+                </a-form-item>
+                <a-row :gutter="16">
+                  <a-col :span="12">
+                    <a-form-item label="签发者 (iss)" tooltip="配置则校验 iss 声明,留空不校验">
+                      <a-input v-model:value="jwtFormState.issuer" placeholder="可选" @change="syncFormToYaml" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="受众 (aud)" tooltip="配置则校验 aud 声明,留空不校验">
+                      <a-input v-model:value="jwtFormState.audience" placeholder="可选" @change="syncFormToYaml" />
+                    </a-form-item>
+                  </a-col>
+                </a-row>
+                <a-form-item label="时钟偏差容忍 (秒)" tooltip="exp/nbf 校验的时钟偏差容忍秒数">
+                  <a-input-number v-model:value="jwtFormState.leeway_seconds" :min="0" style="width: 100%" @change="syncFormToYaml" />
+                </a-form-item>
+                <div style="font-weight: bold; margin-bottom: 12px">注入下游的 Claims：</div>
+                <div class="factor-table">
+                  <a-row class="factor-header" :gutter="8">
+                    <a-col :span="10">Claim 名</a-col>
+                    <a-col :span="11">下游 Header 名</a-col>
+                    <a-col :span="3" style="text-align: center">操作</a-col>
+                  </a-row>
+                  <div v-if="jwtFormState.inject_claims.length === 0" class="factor-empty">
+                    <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
+                  </div>
+                  <a-row v-else v-for="(item, index) in jwtFormState.inject_claims" :key="index" class="factor-row" :gutter="8">
+                    <a-col :span="10">
+                      <a-input v-model:value="item.key" placeholder="例如: sub" @change="syncFormToYaml" />
+                    </a-col>
+                    <a-col :span="11">
+                      <a-input v-model:value="item.value" placeholder="例如: X-Consumer" @change="syncFormToYaml" />
+                    </a-col>
+                    <a-col :span="3" style="text-align: center">
+                      <a-button type="link" danger @click="removeJwtClaim(index)" style="padding: 0">
+                        <template #icon><DeleteOutlined /></template>
+                      </a-button>
+                    </a-col>
+                  </a-row>
+                </div>
+                <div style="margin-top: 8px">
+                  <span class="add-param-btn" @click="addJwtClaim">
+                    <PlusOutlined style="margin-right: 4px" />添加 Claim 映射
+                  </span>
+                </div>
+              </div>
+
               <!-- 其它通用插件兜底提示 -->
               <div v-else>
                 <a-empty description="该自定义插件未定义表单 Schema，请使用“YAML配置”进行文本修改" />
@@ -585,6 +673,20 @@ const headerRulesFormState = reactive({
   rules: [] as { action: string; target: string; name: string; value?: string }[]
 });
 
+const jwtFormState = reactive({
+  algorithm: 'HS256',
+  secret: '',
+  public_key: '',
+  header_name: 'Authorization',
+  token_prefix: 'Bearer ',
+  query_name: '',
+  enable_query: false,
+  issuer: '',
+  audience: '',
+  leeway_seconds: 60,
+  inject_claims: [] as { key: string; value: string }[]
+});
+
 const fetchPlugins = async () => {
   loading.value = true;
   try {
@@ -641,6 +743,8 @@ const showConfigureDrawer = (plugin: any) => {
     defaultYaml = `header_name: X-Request-ID\nalgorithm: uuid`;
   } else if (plugin.name === 'RequestSizeLimit') {
     defaultYaml = `max_size: 1048576`;
+  } else if (plugin.name === 'Jwt') {
+    defaultYaml = `algorithm: HS256\nsecret: your-shared-secret\nheader_name: Authorization\ntoken_prefix: 'Bearer '\nleeway_seconds: 60\ninject_claims:\n  sub: X-Consumer`;
   } else {
     defaultYaml = `config:\n  key: value`;
   }
@@ -753,6 +857,18 @@ const syncYamlToForm = (yamlStr: string, pluginName: string) => {
       requestIdFormState.algorithm = obj?.algorithm ?? 'uuid';
     } else if (pluginName === 'RequestSizeLimit') {
       requestSizeLimitFormState.max_size = obj?.max_size ?? 1048576;
+    } else if (pluginName === 'Jwt') {
+      jwtFormState.algorithm = obj?.algorithm ?? 'HS256';
+      jwtFormState.secret = obj?.secret ?? '';
+      jwtFormState.public_key = obj?.public_key ?? '';
+      jwtFormState.header_name = obj?.header_name ?? 'Authorization';
+      jwtFormState.token_prefix = obj?.token_prefix ?? 'Bearer ';
+      jwtFormState.query_name = obj?.query_name ?? '';
+      jwtFormState.enable_query = !!obj?.query_name;
+      jwtFormState.issuer = obj?.issuer ?? '';
+      jwtFormState.audience = obj?.audience ?? '';
+      jwtFormState.leeway_seconds = obj?.leeway_seconds ?? 60;
+      jwtFormState.inject_claims = Object.entries(obj?.inject_claims || {}).map(([k, v]) => ({ key: k, value: String(v) }));
     }
     isYamlValid.value = true;
   } catch (e) {
@@ -878,6 +994,32 @@ const syncFormToYaml = () => {
     obj = {
       max_size: requestSizeLimitFormState.max_size
     };
+  } else if (pluginName === 'Jwt') {
+    obj = {
+      algorithm: jwtFormState.algorithm,
+      header_name: jwtFormState.header_name,
+      token_prefix: jwtFormState.token_prefix,
+      leeway_seconds: jwtFormState.leeway_seconds
+    };
+    if (jwtFormState.algorithm.startsWith('HS')) {
+      if (jwtFormState.secret) obj.secret = jwtFormState.secret;
+    } else {
+      if (jwtFormState.public_key) obj.public_key = jwtFormState.public_key;
+    }
+    if (jwtFormState.enable_query && jwtFormState.query_name) {
+      obj.query_name = jwtFormState.query_name;
+    }
+    if (jwtFormState.issuer) obj.issuer = jwtFormState.issuer;
+    if (jwtFormState.audience) obj.audience = jwtFormState.audience;
+    const claimsMap: Record<string, string> = {};
+    jwtFormState.inject_claims.forEach(item => {
+      if (item.key.trim()) {
+        claimsMap[item.key.trim()] = item.value;
+      }
+    });
+    if (Object.keys(claimsMap).length > 0) {
+      obj.inject_claims = claimsMap;
+    }
   } else {
     return;
   }
@@ -917,6 +1059,16 @@ const addMockHeader = () => {
 
 const removeMockHeader = (index: number) => {
   mockFormState.headers.splice(index, 1);
+  syncFormToYaml();
+};
+
+const addJwtClaim = () => {
+  jwtFormState.inject_claims.push({ key: '', value: '' });
+  syncFormToYaml();
+};
+
+const removeJwtClaim = (index: number) => {
+  jwtFormState.inject_claims.splice(index, 1);
   syncFormToYaml();
 };
 
