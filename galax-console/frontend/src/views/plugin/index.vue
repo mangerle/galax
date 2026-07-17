@@ -335,6 +335,12 @@ const handleYamlBlur = () => {
 
 // 解析 YAML 转换为表单字段 (解构绑定)
 const syncYamlToForm = (yamlStr: string, _pluginName?: string) => {
+  // 空配置(独立表单组件自管默认值)视为有效,跳过 jsYaml.load:
+  // js-yaml 对空字符串会抛 "expected a document, but the input is empty"
+  if (!yamlStr || !yamlStr.trim()) {
+    isYamlValid.value = true;
+    return;
+  }
   try {
     jsYaml.load(yamlStr);
     isYamlValid.value = true;
