@@ -102,50 +102,7 @@
             <div v-else style="padding-top: 8px">
               <!-- Header 统一修饰规则列表 -->
               <div v-if="configDrawerState.plugin?.name === 'Header'">
-                <div style="font-weight: bold; margin-bottom: 12px">Header 统一修饰规则列表：</div>
-                <div class="factor-table">
-                  <a-row class="factor-header" :gutter="8">
-                    <a-col :span="6">作用对象</a-col>
-                    <a-col :span="6">操作类型</a-col>
-                    <a-col :span="5">Header 键</a-col>
-                    <a-col :span="5">Header 值</a-col>
-                    <a-col :span="2" style="text-align: center">操作</a-col>
-                  </a-row>
-                  <div v-if="headerRulesFormState.rules.length === 0" class="factor-empty">
-                    <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
-                  </div>
-                  <a-row v-else v-for="(rule, index) in headerRulesFormState.rules" :key="index" class="factor-row" :gutter="8">
-                    <a-col :span="6">
-                      <a-select v-model:value="rule.target" style="width: 100%" @change="syncFormToYaml">
-                        <a-select-option value="request">请求头</a-select-option>
-                        <a-select-option value="response">响应头</a-select-option>
-                      </a-select>
-                    </a-col>
-                    <a-col :span="6">
-                      <a-select v-model:value="rule.action" style="width: 100%" @change="syncFormToYaml">
-                        <a-select-option value="add">追加</a-select-option>
-                        <a-select-option value="set">设置</a-select-option>
-                        <a-select-option value="remove">删除</a-select-option>
-                      </a-select>
-                    </a-col>
-                    <a-col :span="5">
-                      <a-input v-model:value="rule.name" placeholder="键名" @change="syncFormToYaml" />
-                    </a-col>
-                    <a-col :span="5">
-                      <a-input v-model:value="rule.value" placeholder="值 (Remove时无效)" :disabled="rule.action === 'remove'" @change="syncFormToYaml" />
-                    </a-col>
-                    <a-col :span="2" style="text-align: center">
-                      <a-button type="link" danger @click="removeHeaderRule(index)" style="padding: 0">
-                        <template #icon><DeleteOutlined /></template>
-                      </a-button>
-                    </a-col>
-                  </a-row>
-                </div>
-                <div style="margin-top: 8px">
-                  <span class="add-param-btn" @click="addHeaderRule">
-                    <PlusOutlined style="margin-right: 4px" />添加修饰规则
-                  </span>
-                </div>
+                <HeaderForm v-model="configFormState.configYaml" />
               </div>
 
               <!-- ApiSignature -->
@@ -155,51 +112,7 @@
 
               <!-- CircuitBreaker -->
               <div v-else-if="configDrawerState.plugin?.name === 'CircuitBreaker'">
-                <a-row :gutter="16">
-                  <a-col :span="12">
-                    <a-form-item label="失败率触发阈值 (0 ~ 1)">
-                      <a-input-number v-model:value="circuitBreakerFormState.failure_rate_threshold" :min="0" :max="1" :step="0.1" style="width: 100%" @change="syncFormToYaml" />
-                    </a-form-item>
-                  </a-col>
-                  <a-col :span="12">
-                    <a-form-item label="慢调用率触发阈值 (0 ~ 1)">
-                      <a-input-number v-model:value="circuitBreakerFormState.slow_call_rate_threshold" :min="0" :max="1" :step="0.1" style="width: 100%" @change="syncFormToYaml" />
-                    </a-form-item>
-                  </a-col>
-                </a-row>
-                <a-row :gutter="16">
-                  <a-col :span="12">
-                    <a-form-item label="慢调用判定时间 (毫秒)">
-                      <a-input-number v-model:value="circuitBreakerFormState.slow_call_duration_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
-                    </a-form-item>
-                  </a-col>
-                  <a-col :span="12">
-                    <a-form-item label="滑动窗口记录大小">
-                      <a-input-number v-model:value="circuitBreakerFormState.sliding_window_size" :min="1" style="width: 100%" @change="syncFormToYaml" />
-                    </a-form-item>
-                  </a-col>
-                </a-row>
-                <a-row :gutter="16">
-                  <a-col :span="12">
-                    <a-form-item label="最小触发熔断调用次数">
-                      <a-input-number v-model:value="circuitBreakerFormState.minimum_number_of_calls" :min="1" style="width: 100%" @change="syncFormToYaml" />
-                    </a-form-item>
-                  </a-col>
-                  <a-col :span="12">
-                    <a-form-item label="熔断打开等待恢复时长 (秒)">
-                      <a-input-number v-model:value="circuitBreakerFormState.wait_duration_in_open_state" :min="1" style="width: 100%" @change="syncFormToYaml" />
-                    </a-form-item>
-                  </a-col>
-                </a-row>
-                <a-form-item label="半开状态探测超时时间 (毫秒)">
-                  <a-input-number v-model:value="circuitBreakerFormState.probe_timeout_ms" :min="1" style="width: 100%" @change="syncFormToYaml" />
-                </a-form-item>
-                <a-form-item label="降级 HTTP 状态码">
-                  <a-input-number v-model:value="circuitBreakerFormState.fallback_status" :min="100" :max="599" style="width: 100%" @change="syncFormToYaml" />
-                </a-form-item>
-                <a-form-item label="降级返回响应体 (JSON 字符串)">
-                  <a-textarea v-model:value="circuitBreakerFormState.fallback_body" :rows="3" placeholder='例如: {"error": "Service Unavailable"}' @change="syncFormToYaml" />
-                </a-form-item>
+                <CircuitBreakerForm v-model="configFormState.configYaml" />
               </div>
 
               <!-- Cors -->
@@ -219,66 +132,7 @@
 
               <!-- RateLimit -->
               <div v-else-if="configDrawerState.plugin?.name === 'RateLimit'">
-                <a-form-item label="限流算法">
-                  <a-radio-group v-model:value="rateLimitFormState.algo_type" button-style="solid" @change="syncFormToYaml" style="width: 100%">
-                    <a-radio-button value="TokenBucket" style="width: 50%; text-align: center">令牌桶 (TokenBucket)</a-radio-button>
-                    <a-radio-button value="SlidingWindow" style="width: 50%; text-align: center">滑动窗口 (SlidingWindow)</a-radio-button>
-                  </a-radio-group>
-                </a-form-item>
-                
-                <div v-if="rateLimitFormState.algo_type === 'TokenBucket'" class="dynamic-form-row" style="margin-bottom: 24px">
-                  <a-row :gutter="16">
-                    <a-col :span="12">
-                      <a-form-item label="令牌桶容量">
-                        <a-input-number v-model:value="rateLimitFormState.capacity" :min="1" style="width: 100%" @change="syncFormToYaml" />
-                      </a-form-item>
-                    </a-col>
-                    <a-col :span="12">
-                      <a-form-item label="每秒补充速率">
-                        <a-input-number v-model:value="rateLimitFormState.refill_rate" :min="1" style="width: 100%" @change="syncFormToYaml" />
-                      </a-form-item>
-                    </a-col>
-                  </a-row>
-                </div>
-                
-                <div v-else class="dynamic-form-row" style="margin-bottom: 24px">
-                  <a-row :gutter="16">
-                    <a-col :span="12">
-                      <a-form-item label="时间窗口时长 (毫秒)">
-                        <a-input-number v-model:value="rateLimitFormState.window_ms" :min="1" style="width: 100%" @change="syncFormToYaml" />
-                      </a-form-item>
-                    </a-col>
-                    <a-col :span="12">
-                      <a-form-item label="窗口内最大请求数">
-                        <a-input-number v-model:value="rateLimitFormState.max_requests" :min="1" style="width: 100%" @change="syncFormToYaml" />
-                      </a-form-item>
-                    </a-col>
-                  </a-row>
-                </div>
-
-                <a-form-item label="限流 Key 维度">
-                  <a-select v-model:value="rateLimitFormState.key_type" @change="syncFormToYaml" style="width: 100%">
-                    <a-select-option value="None">不区分请求方 (全局限流)</a-select-option>
-                    <a-select-option value="Ip">按客户端 IP 分别限流</a-select-option>
-                    <a-select-option value="Header">按特定请求头值分别限流</a-select-option>
-                  </a-select>
-                </a-form-item>
-
-                <a-form-item v-if="rateLimitFormState.key_type === 'Header'" label="请求头名称" name="key_header_name" :rules="[{ required: true, message: '请输入请求头名称' }]">
-                  <a-input v-model:value="rateLimitFormState.key_header_name" placeholder="例如: X-User-Id" @change="syncFormToYaml" />
-                </a-form-item>
-
-                <a-row :gutter="16">
-                  <a-col :span="24">
-                    <a-form-item label="限流拦截 HTTP 状态码">
-                      <a-input-number v-model:value="rateLimitFormState.rejected_status" :min="100" :max="599" style="width: 100%" @change="syncFormToYaml" />
-                    </a-form-item>
-                  </a-col>
-                </a-row>
-                
-                <a-form-item label="限流拦截返回响应体 (JSON)">
-                  <a-textarea v-model:value="rateLimitFormState.rejected_message" :rows="3" @change="syncFormToYaml" />
-                </a-form-item>
+                <RateLimitForm v-model="configFormState.configYaml" />
               </div>
 
               <!-- Redirect -->
@@ -424,6 +278,9 @@ import RequestSizeLimitForm from './components/RequestSizeLimitForm.vue';
 import CorsForm from './components/CorsForm.vue';
 import IPRestrictionForm from './components/IPRestrictionForm.vue';
 import ApiSignatureForm from './components/ApiSignatureForm.vue';
+import HeaderForm from './components/HeaderForm.vue';
+import CircuitBreakerForm from './components/CircuitBreakerForm.vue';
+import RateLimitForm from './components/RateLimitForm.vue';
 
 const loading = ref(false);
 const activeCategory = ref('all');
@@ -449,30 +306,6 @@ const isYamlValid = ref(true);
 // 各类网关插件的表单响应式状态
 
 
-const circuitBreakerFormState = reactive({
-  failure_rate_threshold: 0.5,
-  slow_call_rate_threshold: 0.5,
-  slow_call_duration_ms: 1000,
-  sliding_window_size: 20,
-  minimum_number_of_calls: 10,
-  wait_duration_in_open_state: 15,
-  probe_timeout_ms: 5000,
-  fallback_status: 503,
-  fallback_body: ''
-});
-
-const rateLimitFormState = reactive({
-  algo_type: 'TokenBucket', // 'TokenBucket' | 'SlidingWindow'
-  capacity: 100,
-  refill_rate: 10,
-  window_ms: 1000,
-  max_requests: 10,
-  key_type: 'None', // 'None' | 'Ip' | 'Header'
-  key_header_name: '',
-  rejected_status: 429,
-  rejected_message: '{"error": "Too Many Requests", "message": "请求过于频繁,请稍后再试"}'
-});
-
 const mockFormState = reactive({
   status: 200,
   body: '',
@@ -485,10 +318,6 @@ const mockFormState = reactive({
 });
 
 
-
-const headerRulesFormState = reactive({
-  rules: [] as { action: string; target: string; name: string; value?: string }[]
-});
 
 const fetchPlugins = async () => {
   loading.value = true;
@@ -525,11 +354,11 @@ const showConfigureDrawer = (plugin: any) => {
   // 载入默认配置
   let defaultYaml = '';
   if (plugin.name === 'Header') {
-    defaultYaml = `rules:\n  - action: add\n    target: request\n    name: X-Custom-Header\n    value: value`;
+    defaultYaml = ''; // Header 由独立组件自管默认值
   } else if (plugin.name === 'ApiSignature') {
     defaultYaml = ''; // ApiSignature 由独立组件自管默认值
   } else if (plugin.name === 'CircuitBreaker') {
-    defaultYaml = `failure_rate_threshold: 0.5\nslow_call_rate_threshold: 0.5\nslow_call_duration_ms: 1000\nsliding_window_size: 20\nminimum_number_of_calls: 10\nwait_duration_in_open_state: 15\nprobe_timeout_ms: 5000\nfallback_status: 503\nfallback_body: '{"error": "Service Unavailable", "message": "服务熔断降级中,请稍后再试"}'`;
+    defaultYaml = ''; // CircuitBreaker 由独立组件自管默认值
   } else if (plugin.name === 'Cors') {
     defaultYaml = ''; // Cors 由独立组件自管默认值
   } else if (plugin.name === 'GrayRelease') {
@@ -537,7 +366,7 @@ const showConfigureDrawer = (plugin: any) => {
   } else if (plugin.name === 'IPRestriction') {
     defaultYaml = ''; // IPRestriction 由独立组件自管默认值
   } else if (plugin.name === 'RateLimit') {
-    defaultYaml = `algorithm:\n  type: TokenBucket\n  capacity: 100\n  refill_rate: 10\nkey:\n  type: Ip\nrejected_status: 429\nrejected_message: '{"error": "Too Many Requests", "message": "请求过于频繁,请稍后再试"}'`;
+    defaultYaml = ''; // RateLimit 由独立组件自管默认值
   } else if (plugin.name === 'Redirect') {
     defaultYaml = ''; // Redirect 由独立组件自管默认值
   } else if (plugin.name === 'Mock') {
@@ -586,43 +415,7 @@ const handleYamlBlur = () => {
 const syncYamlToForm = (yamlStr: string, pluginName: string) => {
   try {
     const obj = jsYaml.load(yamlStr) as any;
-    if (pluginName === 'Header') {
-      headerRulesFormState.rules = Array.isArray(obj?.rules) ? obj.rules.map((r: any) => ({
-        action: r.action || 'add',
-        target: r.target || 'request',
-        name: r.name || '',
-        value: r.value !== undefined ? String(r.value) : undefined
-      })) : [];
-    } else if (pluginName === 'CircuitBreaker') {
-      circuitBreakerFormState.failure_rate_threshold = obj?.failure_rate_threshold ?? 0.5;
-      circuitBreakerFormState.slow_call_rate_threshold = obj?.slow_call_rate_threshold ?? 0.5;
-      circuitBreakerFormState.slow_call_duration_ms = obj?.slow_call_duration_ms ?? 1000;
-      circuitBreakerFormState.sliding_window_size = obj?.sliding_window_size ?? 20;
-      circuitBreakerFormState.minimum_number_of_calls = obj?.minimum_number_of_calls ?? 10;
-      circuitBreakerFormState.wait_duration_in_open_state = obj?.wait_duration_in_open_state ?? 15;
-      circuitBreakerFormState.probe_timeout_ms = obj?.probe_timeout_ms ?? 5000;
-      circuitBreakerFormState.fallback_status = obj?.fallback_status ?? 503;
-      circuitBreakerFormState.fallback_body = obj?.fallback_body ?? '{"error": "Service Unavailable", "message": "服务熔断降级中,请稍后再试"}';
-    } else if (pluginName === 'RateLimit') {
-      const algo = obj?.algorithm || {};
-      rateLimitFormState.algo_type = algo.type || 'TokenBucket';
-      rateLimitFormState.capacity = algo.capacity ?? 100;
-      rateLimitFormState.refill_rate = algo.refill_rate ?? 10;
-      rateLimitFormState.window_ms = algo.window_ms ?? 1000;
-      rateLimitFormState.max_requests = algo.max_requests ?? 10;
-      
-      const keySpec = obj?.key;
-      if (!keySpec) {
-        rateLimitFormState.key_type = 'None';
-        rateLimitFormState.key_header_name = '';
-      } else {
-        rateLimitFormState.key_type = keySpec.type || 'Ip';
-        rateLimitFormState.key_header_name = keySpec.name || '';
-      }
-      
-      rateLimitFormState.rejected_status = obj?.rejected_status ?? 429;
-      rateLimitFormState.rejected_message = obj?.rejected_message ?? '{"error": "Too Many Requests", "message": "请求过于频繁,请稍后再试"}';
-    } else if (pluginName === 'Mock') {
+    if (pluginName === 'Mock') {
       mockFormState.status = obj?.status ?? 200;
       mockFormState.body = obj?.body ?? '';
       mockFormState.content_type = obj?.content_type ?? 'application/json';
@@ -651,57 +444,7 @@ const syncFormToYaml = () => {
   if (!pluginName || !isYamlValid.value) return;
 
   let obj: any = {};
-  if (pluginName === 'Header') {
-    obj = {
-      rules: headerRulesFormState.rules.map(rule => {
-        const item: any = {
-          action: rule.action,
-          target: rule.target,
-          name: rule.name.trim()
-        };
-        if (rule.action !== 'remove' && rule.value !== undefined) {
-          item.value = rule.value;
-        }
-        return item;
-      })
-    };
-  } else if (pluginName === 'CircuitBreaker') {
-    obj = {
-      failure_rate_threshold: circuitBreakerFormState.failure_rate_threshold,
-      slow_call_rate_threshold: circuitBreakerFormState.slow_call_rate_threshold,
-      slow_call_duration_ms: circuitBreakerFormState.slow_call_duration_ms,
-      sliding_window_size: circuitBreakerFormState.sliding_window_size,
-      minimum_number_of_calls: circuitBreakerFormState.minimum_number_of_calls,
-      wait_duration_in_open_state: circuitBreakerFormState.wait_duration_in_open_state,
-      probe_timeout_ms: circuitBreakerFormState.probe_timeout_ms,
-      fallback_status: circuitBreakerFormState.fallback_status,
-      fallback_body: circuitBreakerFormState.fallback_body
-    };
-  } else if (pluginName === 'RateLimit') {
-    const algo: any = { type: rateLimitFormState.algo_type };
-    if (rateLimitFormState.algo_type === 'TokenBucket') {
-      algo.capacity = rateLimitFormState.capacity;
-      algo.refill_rate = rateLimitFormState.refill_rate;
-    } else {
-      algo.window_ms = rateLimitFormState.window_ms;
-      algo.max_requests = rateLimitFormState.max_requests;
-    }
-    
-    let keySpec: any = null;
-    if (rateLimitFormState.key_type !== 'None') {
-      keySpec = { type: rateLimitFormState.key_type };
-      if (rateLimitFormState.key_type === 'Header') {
-        keySpec.name = rateLimitFormState.key_header_name;
-      }
-    }
-    
-    obj = {
-      algorithm: algo,
-      key: keySpec,
-      rejected_status: rateLimitFormState.rejected_status,
-      rejected_message: rateLimitFormState.rejected_message
-    };
-  } else if (pluginName === 'Mock') {
+  if (pluginName === 'Mock') {
     obj = {
       status: mockFormState.status,
       body: mockFormState.body,
@@ -732,16 +475,6 @@ const syncFormToYaml = () => {
   }
 };
 
-
-const addHeaderRule = () => {
-  headerRulesFormState.rules.push({ action: 'add', target: 'request', name: '', value: '' });
-  syncFormToYaml();
-};
-
-const removeHeaderRule = (index: number) => {
-  headerRulesFormState.rules.splice(index, 1);
-  syncFormToYaml();
-};
 
 const addMockHeader = () => {
   mockFormState.headers.push({ key: '', value: '' });
