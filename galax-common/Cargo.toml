@@ -16,3 +16,4 @@ anyhow = { workspace = true }
 tokio = { workspace = true }
 regex = { workspace = true }
 nacos-sdk = { workspace = true }
+galax-mcp = { path = "../galax-mcp" }

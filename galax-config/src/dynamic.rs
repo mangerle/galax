@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail};
 pub use galax_common::{
-    CertificateConfig, DomainConfig, DynamicConfig, HealthCheckConfig, HttpsMode, RouteDefinition,
-    ServiceConfig, UpstreamProtocol,
+    CertificateConfig, DomainConfig, DynamicConfig, HealthCheckConfig, HttpsMode, McpGlobalConfig,
+    McpServiceConfig, OpenapiConfig, OpenapiLocation, RouteDefinition, ServiceConfig,
+    UpstreamProtocol,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub trait DynamicConfigExt {
     fn parse_yaml(content: &str) -> Result<Self>
@@ -26,6 +27,7 @@ impl DynamicConfigExt for DynamicConfig {
         validate_routes(&self.routes)?;
         let cert_ids = validate_certificates(&self.certificates)?;
         validate_domains(&self.domains, &cert_ids)?;
+        validate_mcp(&self.mcp, &self.mcp_services, &self.services)?;
         Ok(())
     }
 }
@@ -80,6 +82,73 @@ fn validate_domains(domains: &[DomainConfig], cert_ids: &HashSet<&String>) -> Re
         if let Some(cert_id) = &d.certificate_id {
             if !cert_ids.contains(cert_id) {
                 bail!("域名 [{}] 绑定的证书 id [{}] 不存在", d.host, cert_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验 MCP 配置:保留字约束、id 唯一性与字符集、OpenAPI 来源必填、upstream 存在性。
+/// 详见设计文档 §4.5。
+fn validate_mcp(
+    global: &McpGlobalConfig,
+    mcp_services: &[McpServiceConfig],
+    services: &BTreeMap<String, ServiceConfig>,
+) -> Result<()> {
+    let prefix = global.path_prefix.as_str();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(mcp_services.len());
+    for svc in mcp_services {
+        // 保留字约束:id 不得为 sse/messages,也不得等于 path_prefix 本身
+        // (避免与聚合入口 /mcp-servers/sse、/mcp-servers/messages 在路径上同构冲突)
+        if galax_mcp::protocol::RESERVED_SERVICE_NAMES.contains(&svc.id.as_str()) {
+            bail!("MCP 服务 id [{}] 为保留字,不得使用 sse / messages", svc.id);
+        }
+        if svc.id == prefix {
+            bail!(
+                "MCP 服务 id [{}] 与全局 path_prefix [{}] 冲突",
+                svc.id,
+                prefix
+            );
+        }
+        // id 字符集:禁止下划线。聚合工具名形如 {id}_{tool},id 含下划线会使前缀分割点
+        // 不唯一(服务 a 的工具 b_c 与服务 a_b 的工具 c 聚合名同为 a_b_c),引发错误分发。
+        if svc.id.contains('_') {
+            bail!(
+                "MCP 服务 id [{}] 不得含下划线(避免聚合工具名前缀歧义)",
+                svc.id
+            );
+        }
+        // id 唯一性
+        if !seen.insert(svc.id.as_str()) {
+            bail!("MCP 服务 id 重复: {}", svc.id);
+        }
+        // OpenAPI 来源必填:本地路径或远程 URL 不得为空
+        match &svc.openapi.source {
+            OpenapiLocation::Local { path } if path.trim().is_empty() => {
+                bail!(
+                    "MCP 服务 [{}] 的 openapi.source.local.path 不能为空",
+                    svc.id
+                );
+            }
+            OpenapiLocation::Remote { url, .. } if url.trim().is_empty() => {
+                bail!(
+                    "MCP 服务 [{}] 的 openapi.source.remote.url 不能为空",
+                    svc.id
+                );
+            }
+            _ => {}
+        }
+        // upstream 存在性:剥 lb:// 前缀后必须在 services 段声明,配置笔误启动即报错,
+        // 而非推迟到运行时 tools/call 的 upstream_peer 失败(问题 10)。
+        if let Some(upstream) = &svc.upstream {
+            let svc_name = galax_mcp::strip_upstream_prefix(upstream);
+            if !services.contains_key(svc_name) {
+                bail!(
+                    "MCP 服务 [{}] 的 upstream [{}] 未在 services 段声明(剥前缀后为 [{}])",
+                    svc.id,
+                    upstream,
+                    svc_name
+                );
             }
         }
     }

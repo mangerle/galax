@@ -32,6 +32,10 @@ pub struct GatewayCtx {
     /// WS 连接是否已计入 `WS_ACTIVE_CONNECTIONS`。
     /// 在 `response_filter` 收到 `101` 后置 true,`logging` 阶段据此 dec,保证 inc/dec 精确配对。
     pub ws_active_counted: bool,
+
+    /// MCP 请求上下文,仅在命中 MCP 路由(`UpstreamTarget::Mcp`)时填充。
+    /// 承载会话状态与 tools/call 数据面转换结果,在转发链各切面间传递。详见设计文档 §6.4。
+    pub mcp: Option<galax_mcp::McpCtx>,
 }
 
 impl GatewayCtx {

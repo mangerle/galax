@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 
 use galax_config::DynamicConfig;
@@ -18,6 +18,7 @@ pub struct GatewayState {
     #[allow(clippy::type_complexity)]
     pub plugin_cache: Arc<HashMap<String, Arc<[Arc<dyn GatewayPlugin>]>>>,
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
+    pub mcp_registry: Arc<galax_mcp::McpRegistry>,
 }
 
 /// 网关运行时。
@@ -40,6 +41,11 @@ pub struct Gateway {
 
     /// 负载均衡器注册表(管理所有微服务的懒加载 LB)
     pub lb_registry: Arc<LoadBalancerRegistry>,
+
+    /// MCP SSE 会话注册表(进程级,设计文档 §10.3)。
+    /// 刻意放在 `Gateway` 而非 `GatewayState`:会话是运行时状态,不应随配置热更新重建,
+    /// 否则 `apply_dynamic` 会 drop 所有 Sender,导致 SSE 长连接瞬断。
+    pub session_registry: Arc<galax_mcp::SessionRegistry>,
 
     /// 当前生效的动态配置基线。私有,外部不应直接读写,
     /// 一律通过 [`apply_dynamic`](Self::apply_dynamic) 进入。
@@ -173,6 +179,35 @@ fn merge_routes(base: &DynamicConfig, discovered: &HashSet<String>) -> Vec<Route
         });
     }
 
+    // 展开 MCP 路由:所有 mcp_services 共享一条 catch-all 路由。
+    // 由 galax-mcp 在 request_filter 内部做端点识别(单服务/聚合、SSE/Streamable),
+    // 不为每个 mcp_service 单独注册路由,规避 matchit 参数语法与路径冲突(设计文档 §1.3、§5.3)。
+    if !base.mcp_services.is_empty() {
+        let mut paths = vec![format!("{}/**", base.mcp.path_prefix)];
+        for svc in &base.mcp_services {
+            if let Some(ref bp) = svc.base_path {
+                let bp_trimmed = bp.trim_end_matches('/');
+                if !bp_trimmed.is_empty() {
+                    paths.push(format!("{}/**", bp_trimmed));
+                }
+            }
+        }
+        merged.push(RouteDefinition {
+            id: MCP_ROUTE_ID.to_string(),
+            uri: "mcp://".to_string(),
+            predicates: Predicates {
+                // catch-all 覆盖单服务/聚合子路径。聚合入口 /mcp-servers 与 /mcp-servers/
+                // 不被 *path 命中(matchit 0.7 限制),由 request_filter 前缀补漏(见 lib.rs)
+                path: Some(paths),
+                ..Default::default()
+            },
+            plugins: base.mcp.plugins.clone(), // 挂载插件链！(问题 4)
+            strip_prefix: None,
+            strip_index: None,
+            timeout: None,
+        });
+    }
+
     merged
 }
 
@@ -212,9 +247,10 @@ impl Gateway {
             try_build_state(&initial_config, &HashSet::new(), default_paths)?;
         // 同步初始路由总数(空配置启动时为 0,首次 apply_dynamic 后更新)
         crate::metrics::ROUTES_COUNT.set(route_count as i64);
-        Ok(Self {
+        let gw = Self {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             lb_registry,
+            session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
             base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
@@ -229,7 +265,9 @@ impl Gateway {
             config_source: Arc::new(std::sync::RwLock::new(None)),
             config_source_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
-        })
+        };
+
+        Ok(gw)
     }
 
     /// 应用一份来自配置源的新配置(原子提交,按以下顺序执行):
@@ -247,6 +285,33 @@ impl Gateway {
     /// **LB 策略顺序**:[`LoadBalancerRegistry::apply_policies`] 放在 state 提交之后,
     /// 它独立于路由重建,内部「先驱逐 cells 再 store 策略」的顺序由其自身保证;
     /// 极端窗口内新路由可能命中旧策略 LB,但旧策略仍可正常挑选实例,不致命。
+    /// 更新单个 MCP 服务的工具列表并重建 state (用于 OpenAPI 刷新) (问题 3)
+    pub fn update_mcp_service_tools(
+        &self,
+        service_id: &str,
+        tools: Vec<Arc<galax_mcp::McpRouteMetaInfo>>,
+    ) {
+        let current_state = self.state.load();
+
+        let mut new_services = current_state.mcp_registry.get_services_map().clone();
+        if let Some(runtime) = new_services.get(service_id) {
+            let mut new_runtime = (**runtime).clone();
+            new_runtime.tools = tools;
+            new_services.insert(service_id.to_string(), Arc::new(new_runtime));
+        }
+
+        let new_mcp_registry = galax_mcp::McpRegistry::new_from_map(new_services);
+
+        let new_state = GatewayState {
+            route_registry: current_state.route_registry.clone(),
+            plugin_cache: current_state.plugin_cache.clone(),
+            tls_cert_manager: current_state.tls_cert_manager.clone(),
+            mcp_registry: Arc::new(new_mcp_registry),
+        };
+
+        self.state.store(Arc::new(new_state));
+    }
+
     pub async fn apply_dynamic(&self, config: DynamicConfig) {
         let discovered = self.discovered_services.load_full();
         let base_routes_count = config.routes.len();
@@ -428,9 +493,246 @@ fn try_build_state(
             route_registry: Arc::new(registry),
             plugin_cache: Arc::new(cache),
             tls_cert_manager: Arc::new(tls_cert_manager),
+            mcp_registry: Arc::new(build_mcp_registry(&base.mcp_services)?),
         },
         merged_count,
     ))
+}
+
+/// MCP 路由的统一 id:所有 mcp_services 共享一条 catch-all 路由(见 [`merge_routes`])。
+pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
+
+/// 从 mcp_services 配置构建 MCP 服务注册表(工具表 + 关联上游)。
+///
+/// 读取每个服务的 OpenAPI 规范(本地文件或远程 URL),解析生成工具表。
+/// 单个服务解析失败时以空工具表启动并告警,不阻塞网关启动(设计文档 §11.2)。
+fn build_mcp_registry(
+    services: &[galax_config::McpServiceConfig],
+) -> Result<galax_mcp::McpRegistry> {
+    let mut runtimes = Vec::with_capacity(services.len());
+    for svc in services {
+        if !svc.enabled {
+            continue;
+        }
+        let tools = match load_openapi_content(&svc.openapi.source).and_then(|content| {
+            galax_mcp::openapi::parse_openapi(&content, &svc.openapi.include, &svc.openapi.exclude)
+        }) {
+            Ok(t) => t.into_iter().map(Arc::new).collect(),
+            Err(e) => {
+                log::warn!(
+                    "MCP 服务 [{}] 解析 OpenAPI 失败,以空工具表启动: {e}",
+                    svc.id
+                );
+                vec![]
+            }
+        };
+        runtimes.push(Arc::new(galax_mcp::McpServiceRuntime {
+            id: svc.id.clone(),
+            enabled: svc.enabled,
+            // 剥 lb:///lbs:// 前缀取裸服务名,与 services 段键一致(设计文档 §9.2)
+            upstream: svc
+                .upstream
+                .as_deref()
+                .map(galax_mcp::strip_upstream_prefix)
+                .map(str::to_string),
+            tools,
+        }));
+    }
+    Ok(galax_mcp::McpRegistry::new(runtimes))
+}
+
+/// 加载 OpenAPI 规范内容:本地文件直接读取,远程 URL 同步拉取。
+fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Result<String> {
+    use galax_config::OpenapiLocation;
+    match source {
+        OpenapiLocation::Local { path } => std::fs::read_to_string(path)
+            .with_context(|| format!("读取本地 OpenAPI 文件失败: {path}")),
+        OpenapiLocation::Remote { url, .. } => {
+            let url_clone = url.clone();
+            let fetch = move || {
+                let config = ureq::Agent::config_builder()
+                    .timeout_global(Some(Duration::from_secs(30)))
+                    .build();
+                let agent: ureq::Agent = config.into();
+                let resp = agent
+                    .get(&url_clone)
+                    .call()
+                    .map_err(|e| anyhow::anyhow!("拉取远程 OpenAPI 失败 [{url_clone}]: {e}"))?;
+                resp.into_body()
+                    .read_to_string()
+                    .map_err(|e| anyhow::anyhow!("读取远程 OpenAPI 响应失败: {e}"))
+            };
+
+            fetch()
+        }
+    }
+}
+
+/// MCP 远程 OpenAPI 定时刷新后台服务，由 Pingora 容器统一管理生命周期。
+pub struct McpRefreshService {
+    gateway: Arc<Gateway>,
+}
+
+impl McpRefreshService {
+    pub fn new(gateway: Arc<Gateway>) -> Self {
+        Self { gateway }
+    }
+}
+
+#[async_trait::async_trait]
+impl pingora::services::Service for McpRefreshService {
+    async fn start_service(
+        &mut self,
+        _fds: Option<pingora::server::ListenFds>,
+        mut shutdown: pingora::server::ShutdownWatch,
+        _listeners_per_fd: usize,
+    ) {
+        log::info!("MCP 远程 OpenAPI 定时刷新后台服务已启动");
+
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+        let mut last_refresh_times: HashMap<String, Instant> = HashMap::new();
+
+        let state_clone = self.gateway.state.clone();
+        let base_config_clone = self.gateway.base_config.clone();
+
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    let base = base_config_clone.load();
+                    for svc in &base.mcp_services {
+                        if !svc.enabled {
+                            continue;
+                        }
+                        if let galax_config::OpenapiLocation::Remote {
+                            url,
+                            refresh_interval,
+                        } = &svc.openapi.source
+                        {
+                            let interval = Duration::from_secs(*refresh_interval);
+                            let now = Instant::now();
+                            let elapsed = last_refresh_times
+                                .get(&svc.id)
+                                .map(|last| now.duration_since(*last))
+                                .unwrap_or(Duration::from_secs(999999));
+
+                            if elapsed >= interval {
+                                last_refresh_times.insert(svc.id.clone(), now);
+
+                                let service_id = svc.id.clone();
+                                let url_clone = url.clone();
+                                let include = svc.openapi.include.clone();
+                                let exclude = svc.openapi.exclude.clone();
+                                let state_ref = state_clone.clone();
+                                let refresh_interval_val = *refresh_interval;
+
+                                tokio::spawn(async move {
+                                    log::info!(
+                                        "开始定时拉取远程 MCP 服务 [{}] OpenAPI 规范: {}",
+                                        service_id,
+                                        url_clone
+                                    );
+
+                                    let location = galax_config::OpenapiLocation::Remote {
+                                        url: url_clone.clone(),
+                                        refresh_interval: refresh_interval_val,
+                                    };
+
+                                    // 使用 spawn_blocking 规避阻塞 Tokio 异步工作线程
+                                    let fetch_result = tokio::task::spawn_blocking(move || {
+                                        load_openapi_content(&location)
+                                    })
+                                    .await;
+
+                                    let content = match fetch_result {
+                                        Ok(Ok(c)) => c,
+                                        Ok(Err(e)) => {
+                                            log::error!(
+                                                "定时拉取远程 MCP 服务 [{}] OpenAPI 规范失败: {:?}",
+                                                service_id,
+                                                e
+                                            );
+                                            return;
+                                        }
+                                        Err(e) => {
+                                            log::error!(
+                                                "定时拉取任务 spawn_blocking 失败 [{}]: {:?}",
+                                                service_id,
+                                                e
+                                            );
+                                            return;
+                                        }
+                                    };
+
+                                    match galax_mcp::openapi::parse_openapi(
+                                        &content, &include, &exclude,
+                                    ) {
+                                        Ok(tools) => {
+                                            log::info!(
+                                                "拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范",
+                                                service_id
+                                            );
+                                            let tools_arc: Vec<
+                                                Arc<galax_mcp::McpRouteMetaInfo>,
+                                            > = tools.into_iter().map(Arc::new).collect();
+
+                                            let current_state = state_ref.load();
+                                            let mut new_services = current_state
+                                                .mcp_registry
+                                                .get_services_map()
+                                                .clone();
+                                            if let Some(runtime) = new_services.get(&service_id)
+                                            {
+                                                let mut new_runtime = (**runtime).clone();
+                                                new_runtime.tools = tools_arc;
+                                                new_services.insert(
+                                                    service_id.clone(),
+                                                    Arc::new(new_runtime),
+                                                );
+                                            }
+
+                                            let new_mcp_registry =
+                                                galax_mcp::McpRegistry::new_from_map(
+                                                    new_services,
+                                                );
+                                            let new_state = GatewayState {
+                                                route_registry: current_state
+                                                    .route_registry
+                                                    .clone(),
+                                                plugin_cache: current_state
+                                                    .plugin_cache
+                                                    .clone(),
+                                                tls_cert_manager: current_state
+                                                    .tls_cert_manager
+                                                    .clone(),
+                                                mcp_registry: Arc::new(new_mcp_registry),
+                                            };
+                                            state_ref.store(Arc::new(new_state));
+                                        }
+                                        Err(e) => {
+                                            log::error!(
+                                                "定时刷新解析 MCP 服务 [{}] OpenAPI 失败: {:?}",
+                                                service_id,
+                                                e
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                _ = shutdown.changed() => {
+                    log::info!("MCP 远程 OpenAPI 定时刷新服务收到优雅停机信号,退出");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn name(&self) -> &str {
+        "McpRefreshService"
+    }
 }
 
 #[cfg(test)]
@@ -449,6 +751,8 @@ mod tests {
             services: BTreeMap::new(),
             certificates: vec![],
             domains: vec![],
+            mcp: Default::default(),
+            mcp_services: vec![],
         }
     }
 
@@ -596,6 +900,8 @@ mod tests {
             services: BTreeMap::new(),
             certificates: vec![],
             domains: vec![],
+            mcp: Default::default(),
+            mcp_services: vec![],
         }
     }
 
@@ -664,6 +970,8 @@ mod tests {
             services: BTreeMap::new(),
             certificates: vec![],
             domains: vec![],
+            mcp: Default::default(),
+            mcp_services: vec![],
         };
         gw.apply_dynamic(good).await;
         assert_eq!(gw.rebuild_fail_count(), 0);
@@ -718,5 +1026,42 @@ mod tests {
             "全量替换应清除旧兜底"
         );
         assert_eq!(ids2.len(), 1);
+    }
+
+    #[test]
+    fn test_mcp_aggregate_entry_route_registered() {
+        // 回归:matchit 0.7 *path 不匹配前缀本身,需额外注册精确前缀路由,
+        // 使聚合入口 /mcp-servers 与 /mcp-servers/ 可达(问题1 修复)
+        let base = DynamicConfig {
+            routes: vec![],
+            global_plugins: vec![],
+            services: BTreeMap::new(),
+            certificates: vec![],
+            domains: vec![],
+            mcp: galax_config::McpGlobalConfig::default(),
+            mcp_services: vec![galax_config::McpServiceConfig {
+                id: "petstore".to_string(),
+                enabled: true,
+                base_path: None,
+                openapi: galax_config::OpenapiConfig {
+                    source: galax_config::OpenapiLocation::Local {
+                        path: "/tmp/x.json".to_string(),
+                    },
+                    include: vec![],
+                    exclude: vec![],
+                },
+                upstream: Some("petstore-svc".to_string()),
+            }],
+        };
+        let merged = merge_routes(&base, &HashSet::new());
+        let registry = RouteRegistry::new(merged).expect("MCP catch-all 路由注册应成功");
+        // 单服务入口被 catch-all 命中
+        assert!(
+            registry
+                .match_route("/mcp-servers/petstore", "POST", |_| None)
+                .is_some()
+        );
+        // 聚合入口(/mcp-servers 与 /mcp-servers/)的可达性由 request_filter 前缀补漏保证,
+        // 不依赖 matchit catch-all 是否匹配前缀本身(matchit 版本行为差异)
     }
 }

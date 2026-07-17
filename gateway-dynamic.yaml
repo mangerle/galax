@@ -71,3 +71,22 @@ services:
   user-service:
     lb_policy: "round_robin"
     # protocol: "https" # 该服务的动态兜底路由据此生成 lbs://(HTTPS 上游);默认 http
+
+# 4. MCP 接入配置(详见 docs/mcp_design.md)
+# 将存量 HTTP/OpenAPI 服务一键暴露为 MCP 服务,供 Cursor/Inspector 等 AI 客户端调用。
+# 端点:/mcp-servers/{service_name}(Streamable HTTP) 与 /mcp-servers/{service_name}/sse(SSE)。
+mcp:
+  path_prefix: "/mcp-servers"        # MCP 端点统一前缀,默认 /mcp-servers
+  sse_endpoint_mode: "merged"        # merged(默认,GET/POST 共用 /sse) | separated(POST 走 /messages)
+
+mcp_services:
+  - id: "petstore"
+    enabled: true
+    upstream: "lb://user-service"
+    openapi:
+      source:
+        type: remote                  # local(本地文件) | remote(远程 URL)
+        url: "https://petstore.swagger.io/v2/swagger.json"
+        refresh_interval: 300      # 远程规范定期拉取(秒),首期启动时拉取一次
+      # include: ["getPetById", "listPets"]   # 白名单:只暴露指定 operationId
+      # exclude: ["deletePet"]                 # 黑名单:排除指定 operationId

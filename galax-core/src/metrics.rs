@@ -11,8 +11,8 @@
 
 use lazy_static::lazy_static;
 use prometheus::{
-    HistogramVec, IntCounter, IntCounterVec, IntGauge, register_histogram_vec,
-    register_int_counter, register_int_counter_vec, register_int_gauge,
+    HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, register_histogram_vec,
+    register_int_counter, register_int_counter_vec, register_int_gauge, register_int_gauge_vec,
 };
 
 lazy_static! {
@@ -109,4 +109,39 @@ lazy_static! {
         "galax_hc_recoveries_total",
         "健康检查恢复次数(实例标记为健康)"
     ).expect("注册 galax_hc_recoveries_total 指标失败");
+
+    // ==================== MCP 指标(设计文档 §12.1)====================
+
+    /// MCP 请求总数。标签:服务 / JSON-RPC 方法 / 传输协议(streamable|sse)。
+    pub static ref MCP_REQUESTS: IntCounterVec = register_int_counter_vec!(
+        "galax_mcp_requests_total",
+        "MCP 请求总数(按 JSON-RPC 方法与传输协议)",
+        &["service", "method", "transport"]
+    )
+    .expect("注册 galax_mcp_requests_total 指标失败");
+
+    /// MCP 工具调用次数。标签:服务 / 工具名 / 状态(success|failure)。
+    pub static ref MCP_TOOL_CALLS: IntCounterVec = register_int_counter_vec!(
+        "galax_mcp_tool_calls_total",
+        "MCP 工具调用次数(按工具名与成功/失败)",
+        &["service", "tool", "status"]
+    )
+    .expect("注册 galax_mcp_tool_calls_total 指标失败");
+
+    /// MCP 工具调用耗时分布(秒)。标签:服务 / 工具名。
+    pub static ref MCP_TOOL_CALL_DURATION: HistogramVec = register_histogram_vec!(
+        "galax_mcp_tool_call_duration_seconds",
+        "MCP 工具调用耗时分布(秒)",
+        &["service", "tool"],
+        vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+    )
+    .expect("注册 galax_mcp_tool_call_duration_seconds 指标失败");
+
+    /// 当前活跃 SSE 会话数。标签:传输协议(固定 sse)。
+    pub static ref MCP_ACTIVE_SESSIONS: IntGaugeVec = register_int_gauge_vec!(
+        "galax_mcp_active_sessions",
+        "当前活跃 SSE 会话数",
+        &["transport"]
+    )
+    .expect("注册 galax_mcp_active_sessions 指标失败");
 }

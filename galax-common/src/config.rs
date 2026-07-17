@@ -59,4 +59,83 @@ pub struct DynamicConfig {
     /// 域名列表
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<DomainConfig>,
+    /// MCP 全局配置(端点前缀、SSE 端点形态等),详见设计文档 §4.1。
+    #[serde(default)]
+    pub mcp: McpGlobalConfig,
+    /// MCP 服务列表,随动态配置热更新,详见设计文档 §4.2。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_services: Vec<McpServiceConfig>,
+}
+
+/// MCP 全局配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpGlobalConfig {
+    /// MCP 端点统一前缀,默认 `/mcp-servers`。
+    #[serde(default = "default_mcp_path_prefix")]
+    pub path_prefix: String,
+    /// SSE 端点形态:合并(默认)或分离(兼容退路,见设计文档 §5.4)。
+    #[serde(default)]
+    pub sse_endpoint_mode: galax_mcp::SseEndpointMode,
+    /// 全局 MCP 限流、熔断等治理插件。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginDefinition>,
+}
+
+fn default_mcp_path_prefix() -> String {
+    galax_mcp::protocol::DEFAULT_PATH_PREFIX.to_string()
+}
+
+/// 单个 MCP 服务的配置。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServiceConfig {
+    /// 服务唯一标识,即路径参数 `{service_name}` 的值。
+    /// 不得为保留字(`sse`/`messages`),校验见 `DynamicConfigExt::validate`。
+    pub id: String,
+    /// 是否启用。
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// MCP 端点基础路径(可选,默认 `{path_prefix}/{id}`)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    /// OpenAPI 规范来源,自动生成 MCP 工具。
+    pub openapi: OpenapiConfig,
+    /// tools/call 转发的上游(复用 Galax 服务发现 + LB,如 petstore-service。支持裸名或带 lb:// 前缀)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// OpenAPI 规范来源与工具过滤配置,详见设计文档 §4.3。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenapiConfig {
+    /// OpenAPI 规范来源(本地文件或远程 URL)。
+    pub source: OpenapiLocation,
+    /// 白名单:只暴露指定 operationId。为空时不限。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// 黑名单:排除指定 operationId。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+/// OpenAPI 规范来源。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum OpenapiLocation {
+    /// 本地文件路径。
+    Local { path: String },
+    /// 远程 URL,支持定期拉取刷新。
+    Remote {
+        url: String,
+        /// 刷新间隔(秒),默认 300。
+        #[serde(default = "default_refresh_interval")]
+        refresh_interval: u64,
+    },
+}
+
+fn default_refresh_interval() -> u64 {
+    300
 }

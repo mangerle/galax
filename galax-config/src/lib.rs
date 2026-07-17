@@ -15,8 +15,8 @@ pub mod source;
 pub mod startup;
 
 pub use dynamic::{
-    CertificateConfig, DomainConfig, DynamicConfig, DynamicConfigExt, HttpsMode, ServiceConfig,
-    UpstreamProtocol,
+    CertificateConfig, DomainConfig, DynamicConfig, DynamicConfigExt, HttpsMode, McpGlobalConfig,
+    McpServiceConfig, OpenapiConfig, OpenapiLocation, ServiceConfig, UpstreamProtocol,
 };
 pub use galax_common::TimeoutConfig;
 pub use source::{ConfigSource, FileConfigSource, NacosConfigSource};

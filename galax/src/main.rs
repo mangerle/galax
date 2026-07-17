@@ -17,7 +17,7 @@ use pingora::services::listening::Service;
 use config_source::ConfigSourceService;
 use dynamic_route::DynamicRouteDiscoveryService;
 use galax_config::{DynamicConfig, GatewayConfig};
-use galax_core::Gateway;
+use galax_core::{Gateway, McpRefreshService};
 use galax_lb::LoadBalancerRegistry;
 
 #[cfg(not(target_env = "msvc"))]
@@ -177,6 +177,7 @@ fn main() -> Result<()> {
         config.dynamic_route,
     ));
     server.add_service(health_check::HealthCheckService::new(lb_registry.clone()));
+    server.add_service(McpRefreshService::new(gateway.clone()));
 
     setup_observability(&mut server, &gateway, &config)?;
 

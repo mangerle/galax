@@ -133,6 +133,8 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
             is_tls,
             protocol,
         } => ("direct".to_string(), None, Some(host), is_tls, protocol),
+        // MCP 路由由网关自动生成,不出现在用户配置中,此处仅做穷尽匹配
+        UpstreamTarget::Mcp => ("mcp".to_string(), None, None, false, UpstreamProtocol::Http),
     };
 
     let scheme_str = protocol_to_scheme(protocol).to_string();

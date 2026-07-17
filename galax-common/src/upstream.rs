@@ -31,6 +31,11 @@ pub enum UpstreamTarget {
         is_tls: bool,
         protocol: UpstreamProtocol,
     },
+    /// MCP 协议层:请求由 galax-mcp 处理(控制面短路或数据面转发)。
+    ///
+    /// 不代表真实上游--`upstream_peer` 时从 `ctx.mcp.upstream_service` 取真实 LB 服务名。
+    /// 由 `merge_routes` 将 `mcp_services` 展开为 catch-all 路由时构造,uri 以 `mcp://` 标记。
+    Mcp,
 }
 
 struct TargetScheme {
@@ -40,7 +45,7 @@ struct TargetScheme {
     protocol: UpstreamProtocol,
 }
 
-// 注意：故意不将 "http://" 加入此表，它是最终的 fallback 兜底——
+// 注意：故意不将 "http://" 加入此表，它是最终的 fallback 兜底--
 // 任何不匹配已知前缀的 URI 都被视为普通 HTTP 直连，在 parse() 末尾处理。
 // 若将其加入表中，parse() 的兜底分支将永远无法触发。
 const SCHEMES: &[TargetScheme] = &[
@@ -115,6 +120,11 @@ const SCHEMES: &[TargetScheme] = &[
 impl UpstreamTarget {
     /// 从 URI 字符串解析目标类型、TLS 配置与协议类型
     pub fn parse(uri: &str) -> Self {
+        // MCP 协议层标记,uri 形如 `mcp://`(由 merge_routes 展开 mcp_services 时构造)。
+        // 不携带真实上游信息,service_name 在请求期从路径解析。
+        if uri.strip_prefix("mcp://").is_some() {
+            return Self::Mcp;
+        }
         for scheme in SCHEMES {
             if let Some(rest) = uri.strip_prefix(scheme.prefix) {
                 if scheme.is_lb {
@@ -141,8 +151,11 @@ impl UpstreamTarget {
         }
     }
 
-    /// 将当前目标反向序列化为对应的 URI 前缀（例如 `"lb:ws://"`）。
+    /// 将当前目标反向序列化为对应的 URI 前缀（例如 `"lb://"`）。
     pub fn to_uri_prefix(&self) -> &'static str {
+        if matches!(self, Self::Mcp) {
+            return "mcp://";
+        }
         let (is_lb, protocol, is_tls) = match self {
             Self::LoadBalance {
                 is_tls, protocol, ..
@@ -150,6 +163,7 @@ impl UpstreamTarget {
             Self::Direct {
                 is_tls, protocol, ..
             } => (false, *protocol, *is_tls),
+            Self::Mcp => unreachable!("Mcp 已在上方提前返回"),
         };
         for scheme in SCHEMES {
             if scheme.is_lb == is_lb && scheme.protocol == protocol && scheme.is_tls == is_tls {
@@ -163,6 +177,7 @@ impl UpstreamTarget {
     pub fn protocol(&self) -> UpstreamProtocol {
         match self {
             Self::LoadBalance { protocol, .. } | Self::Direct { protocol, .. } => *protocol,
+            Self::Mcp => UpstreamProtocol::Http,
         }
     }
 
@@ -170,6 +185,7 @@ impl UpstreamTarget {
     pub fn is_tls(&self) -> bool {
         match self {
             Self::LoadBalance { is_tls, .. } | Self::Direct { is_tls, .. } => *is_tls,
+            Self::Mcp => false,
         }
     }
 
