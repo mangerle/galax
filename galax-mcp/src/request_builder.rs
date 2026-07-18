@@ -25,7 +25,7 @@ impl RequestBuilder {
 
         for pm in &tool.params_mapping {
             let Some(val) = arguments.get(&pm.name) else {
-                continue; // 缺参数跳过(required 校验由上层)
+                continue; // 缺参数跳过(required 校验由 dispatcher 在调用前完成)
             };
             match pm.location {
                 ParamLocation::Path => {

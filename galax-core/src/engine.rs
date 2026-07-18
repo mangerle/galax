@@ -286,61 +286,84 @@ impl Gateway {
     /// 它独立于路由重建,内部「先驱逐 cells 再 store 策略」的顺序由其自身保证;
     /// 极端窗口内新路由可能命中旧策略 LB,但旧策略仍可正常挑选实例,不致命。
     /// 更新单个 MCP 服务的工具列表并重建 state (用于 OpenAPI 刷新) (问题 3)
+    ///
+    /// 使用 [`ArcSwap::rcu`] 做 CAS 循环:基于最新 state 只替换 `mcp_registry` 维度,
+    /// 避免与 [`apply_dynamic`](Self::apply_dynamic) 并发时用旧 `route_registry` 覆盖新配置
+    /// (lost-update 竞态,问题 1)。服务不存在(配置已移除)时返回当前快照(无变化)。
     pub fn update_mcp_service_tools(
         &self,
         service_id: &str,
         tools: Vec<Arc<galax_mcp::McpRouteMetaInfo>>,
     ) {
-        let current_state = self.state.load();
-
-        let mut new_services = current_state.mcp_registry.get_services_map().clone();
-        if let Some(runtime) = new_services.get(service_id) {
-            let mut new_runtime = (**runtime).clone();
-            new_runtime.tools = tools;
-            new_services.insert(service_id.to_string(), Arc::new(new_runtime));
-        }
-
-        let new_mcp_registry = galax_mcp::McpRegistry::new_from_map(new_services);
-
-        let new_state = GatewayState {
-            route_registry: current_state.route_registry.clone(),
-            plugin_cache: current_state.plugin_cache.clone(),
-            tls_cert_manager: current_state.tls_cert_manager.clone(),
-            mcp_registry: Arc::new(new_mcp_registry),
-        };
-
-        self.state.store(Arc::new(new_state));
+        self.state.rcu(|current| {
+            let mut new_services = current.mcp_registry.get_services_map().clone();
+            if let Some(runtime) = new_services.get(service_id) {
+                let mut new_runtime = (**runtime).clone();
+                new_runtime.tools = tools.clone();
+                new_services.insert(service_id.to_string(), Arc::new(new_runtime));
+                let new_registry = galax_mcp::McpRegistry::new_from_map(new_services);
+                Arc::new(GatewayState {
+                    route_registry: current.route_registry.clone(),
+                    plugin_cache: current.plugin_cache.clone(),
+                    tls_cert_manager: current.tls_cert_manager.clone(),
+                    mcp_registry: Arc::new(new_registry),
+                })
+            } else {
+                // 服务已不在最新配置中,无变化返回当前快照
+                current.clone()
+            }
+        });
     }
 
     pub async fn apply_dynamic(&self, config: DynamicConfig) {
         let discovered = self.discovered_services.load_full();
         let base_routes_count = config.routes.len();
+        let config_arc = Arc::new(config);
 
-        // 预提取 LB 策略,供重建成功后热切换(独立维度)
-        let new_policies: HashMap<String, String> = config
+        // 预提取 LB 策略与健康检查配置(在 config 进入重建任务前,借用 config_arc)
+        let new_policies: HashMap<String, String> = config_arc
             .services
             .iter()
             .map(|(k, v)| (k.clone(), v.lb_policy.clone()))
             .collect();
+        let hc_configs: HashMap<String, Option<galax_config::dynamic::HealthCheckConfig>> =
+            config_arc
+                .services
+                .iter()
+                .map(|(k, v)| (k.clone(), v.health_check.clone()))
+                .collect();
 
-        // 1. 预重建 state:失败则 base_config / state / LB 全部不动,实现原子性
-        let (new_state, merged_count) =
-            match try_build_state(&config, &discovered, self.default_paths()) {
-                Ok(x) => x,
-                Err(e) => {
-                    self.handle_rebuild_failure("动态配置", &e);
-                    return;
-                }
-            };
+        // 1. 预重建 state 在 spawn_blocking 中执行:try_build_state 对远程 OpenAPI 使用
+        //    同步 ureq 拉取(30s 超时),放阻塞线程池避免卡住 tokio worker(问题 4)。
+        //    config 以 Arc clone 传入,重建失败时 base_config 仍为旧值(原子性不变)。
+        let config_for_build = config_arc.clone();
+        let default_paths_owned = self.default_cert_paths.clone();
+        let discovered_for_build = discovered.clone();
+        let build_result = tokio::task::spawn_blocking(move || {
+            let default_paths = default_paths_owned
+                .as_ref()
+                .map(|(c, k)| (c.as_str(), k.as_str()));
+            try_build_state(&config_for_build, &discovered_for_build, default_paths)
+        })
+        .await;
+
+        let (new_state, merged_count) = match build_result {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) => {
+                self.handle_rebuild_failure("动态配置", &e);
+                return;
+            }
+            Err(e) => {
+                self.handle_rebuild_failure(
+                    "动态配置",
+                    &anyhow::anyhow!("重建 state 任务 join 失败: {e}"),
+                );
+                return;
+            }
+        };
 
         // 2. 重建成功,原子提交:base 与 state 同步替换
-        // 提前提取健康检查配置(在 config 被 move 之前)
-        let hc_configs: HashMap<String, Option<galax_config::dynamic::HealthCheckConfig>> = config
-            .services
-            .iter()
-            .map(|(k, v)| (k.clone(), v.health_check.clone()))
-            .collect();
-        self.base_config.store(Arc::new(config));
+        self.base_config.store(config_arc);
         self.state.store(Arc::new(new_state));
 
         self.handle_rebuild_success(
@@ -593,7 +616,7 @@ impl pingora::services::Service for McpRefreshService {
         use std::time::{Duration, Instant};
         let mut last_refresh_times: HashMap<String, Instant> = HashMap::new();
 
-        let state_clone = self.gateway.state.clone();
+        let gateway_clone = self.gateway.clone();
         let base_config_clone = self.gateway.base_config.clone();
 
         loop {
@@ -623,7 +646,7 @@ impl pingora::services::Service for McpRefreshService {
                                 let url_clone = url.clone();
                                 let include = svc.openapi.include.clone();
                                 let exclude = svc.openapi.exclude.clone();
-                                let state_ref = state_clone.clone();
+                                let gateway_ref = gateway_clone.clone();
                                 let refresh_interval_val = *refresh_interval;
 
                                 tokio::spawn(async move {
@@ -676,38 +699,12 @@ impl pingora::services::Service for McpRefreshService {
                                                 Arc<galax_mcp::McpRouteMetaInfo>,
                                             > = tools.into_iter().map(Arc::new).collect();
 
-                                            let current_state = state_ref.load();
-                                            let mut new_services = current_state
-                                                .mcp_registry
-                                                .get_services_map()
-                                                .clone();
-                                            if let Some(runtime) = new_services.get(&service_id)
-                                            {
-                                                let mut new_runtime = (**runtime).clone();
-                                                new_runtime.tools = tools_arc;
-                                                new_services.insert(
-                                                    service_id.clone(),
-                                                    Arc::new(new_runtime),
-                                                );
-                                            }
-
-                                            let new_mcp_registry =
-                                                galax_mcp::McpRegistry::new_from_map(
-                                                    new_services,
-                                                );
-                                            let new_state = GatewayState {
-                                                route_registry: current_state
-                                                    .route_registry
-                                                    .clone(),
-                                                plugin_cache: current_state
-                                                    .plugin_cache
-                                                    .clone(),
-                                                tls_cert_manager: current_state
-                                                    .tls_cert_manager
-                                                    .clone(),
-                                                mcp_registry: Arc::new(new_mcp_registry),
-                                            };
-                                            state_ref.store(Arc::new(new_state));
+                                            // 复用 rcu 封装:CAS 只替换 mcp_registry 维度,
+                                            // 避免与 apply_dynamic 并发覆盖(问题 1)
+                                            gateway_ref.update_mcp_service_tools(
+                                                &service_id,
+                                                tools_arc,
+                                            );
                                         }
                                         Err(e) => {
                                             log::error!(

@@ -57,12 +57,6 @@ impl MethodDispatcher {
                 DispatchOutcome::Response(JsonRpcResponse::new(id, json!({ "tools": tools })))
             }
             method::TOOLS_CALL => handle_tools_call(registry, mcp_ctx, request, id),
-            method::RESOURCES_LIST => {
-                DispatchOutcome::Response(JsonRpcResponse::new(id, json!({ "resources": [] })))
-            }
-            method::PROMPTS_LIST => {
-                DispatchOutcome::Response(JsonRpcResponse::new(id, json!({ "prompts": [] })))
-            }
             method::COMPLETION_COMPLETE => DispatchOutcome::Response(JsonRpcResponse::new(
                 id,
                 json!({ "completion": { "values": [], "total": 0 } }),
@@ -213,6 +207,18 @@ fn handle_tools_call(
     // 保留原始 JSON-RPC 请求(含 id),供响应转换阶段回填
     mcp_ctx.jsonrpc_request = Some(request.clone());
 
+    // 校验必填参数:required 参数缺失或为 null 时返回 INVALID_PARAMS,
+    // 避免 path 占位符 `{name}` 未替换原样发往上游(设计文档 §8.3)
+    for pm in &tool.params_mapping {
+        if pm.required && matches!(arguments.get(&pm.name), None | Some(Value::Null)) {
+            return DispatchOutcome::Error(JsonRpcError::new(
+                id,
+                error_code::INVALID_PARAMS,
+                format!("缺少必填参数: {}", pm.name),
+            ));
+        }
+    }
+
     crate::request_builder::RequestBuilder::build(mcp_ctx, tool, &arguments);
     DispatchOutcome::Forward
 }
@@ -361,6 +367,28 @@ mod tests {
                 assert_eq!(resp.result["protocolVersion"], "2024-11-05");
             }
             _ => panic!("initialize 应短路返回响应"),
+        }
+    }
+
+    #[test]
+    fn tools_call_missing_required_returns_invalid_params() {
+        // 回归问题 3:petId 为 path required 参数,缺失时应返回 INVALID_PARAMS,
+        // 而非带未替换的 {petId} 占位符原样发往上游
+        let registry = make_registry();
+        let mut ctx = McpCtx {
+            service_name: Some("petstore".to_string()),
+            ..Default::default()
+        };
+        let req = make_request(
+            "tools/call",
+            Some(json!({ "name": "getPetById", "arguments": {} })),
+        );
+        match MethodDispatcher::dispatch(&registry, &mut ctx, &req) {
+            DispatchOutcome::Error(err) => {
+                assert_eq!(err.error.code, error_code::INVALID_PARAMS);
+                assert!(err.error.message.contains("petId"));
+            }
+            _ => panic!("缺必填参数应返回 INVALID_PARAMS"),
         }
     }
 }

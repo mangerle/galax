@@ -13,6 +13,7 @@ use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use async_trait::async_trait;
 use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 
+use galax_plugin::GatewayPlugin;
 use galax_router::{Route, TimeoutConfig, UpstreamTarget};
 use log::{debug, error, info, warn};
 use pingora::http::ResponseHeader;
@@ -20,13 +21,11 @@ use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// SSE 会话空闲超时:无消息到达即关闭,清理半开连接(设计文档 §10.3,默认 30 分钟)。
 const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
-
-/// MCP 上游响应体缓冲上限:超过则截断并返回错误标注,防 OOM(设计文档 §9)。
-const MCP_RESPONSE_BUFFER_LIMIT: usize = 16 * 1024 * 1024;
 
 fn record_request(route: &str, method: &str, status: u16) {
     let mut buf = itoa::Buffer::new();
@@ -172,88 +171,27 @@ impl ProxyHttp for Gateway {
                     );
 
                 if is_mcp {
-                    if self.handle_mcp_request(session, ctx).await? {
-                        return Ok(true); // 控制面短路
+                    // 聚合/自定义入口无命中路由,关联 MCP 默认路由(catch-all)后
+                    // fall through 到下方统一的「插件链 + MCP 分流」处理(问题 5/11/12)
+                    match state.route_registry.get_routes().get(engine::MCP_ROUTE_ID) {
+                        Some(r) => (r, Vec::new()),
+                        None => return Ok(true), // 不该发生:mcp_nonempty 时 catch-all 已注册
                     }
-
-                    // 数据面: 聚合/自定义入口无 route，手动关联 MCP 默认路由并挂载执行前置插件链 (问题 4)
-                    let mcp_route = state
-                        .route_registry
-                        .get_routes()
-                        .get(crate::engine::MCP_ROUTE_ID);
-                    if let Some(route) = mcp_route {
-                        ctx.matched_route = Some(route.clone());
-                        if let Some(plugins) = state.plugin_cache.get(&route.id) {
-                            ctx.plugins = Some(plugins.clone());
-                            for plugin in plugins.iter() {
-                                match plugin.request_filter(session, ctx).await {
-                                    Ok(galax_plugin::PluginAction::Continue) => {}
-                                    Ok(galax_plugin::PluginAction::ShortCircuit {
-                                        status,
-                                        body,
-                                        headers,
-                                    }) => {
-                                        info!(
-                                            "补漏前置插件 [{}] 拦截了请求并触发了短路",
-                                            plugin.name()
-                                        );
-                                        let route_id = ctx.route_id();
-                                        let method = session.req_header().method.as_str();
-                                        let mut buf = itoa::Buffer::new();
-                                        let status_str = buf.format(status);
-                                        metrics::PLUGIN_SHORT_CIRCUITS
-                                            .with_label_values(&[
-                                                route_id,
-                                                plugin.name(),
-                                                status_str,
-                                            ])
-                                            .inc();
-                                        record_request(route_id, method, status);
-                                        ctx.short_circuited = true;
-                                        let _ =
-                                            respond_short_circuit(session, status, &body, headers)
-                                                .await;
-                                        return Ok(true);
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            "补漏前置插件 [{}] 执行异常: {:?}",
-                                            plugin.name(),
-                                            e
-                                        );
-                                        let route_id = ctx.route_id();
-                                        let method = session.req_header().method.as_str();
-                                        record_request(route_id, method, 500);
-                                        ctx.short_circuited = true;
-                                        let err_json = GatewayErrorResponse::new_json(
-                                            None,
-                                            "Internal Server Error",
-                                            &format!("插件执行异常: {:?}", e),
-                                        );
-                                        let _ =
-                                            respond_short_circuit(session, 500, &err_json, None)
-                                                .await;
-                                        return Ok(true);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return Ok(false);
+                } else {
+                    warn!("请求匹配失败 uri: {}", request_uri);
+                    // 可观测性:404 计入路由未命中与请求总数,标记短路以去重 logging
+                    metrics::ROUTE_MATCH_FAILURES.inc();
+                    let method = session.req_header().method.as_str();
+                    record_request("unmatched", method, 404);
+                    ctx.short_circuited = true;
+                    let err_json = GatewayErrorResponse::new_json(
+                        None,
+                        "Not Found",
+                        &format!("请求匹配失败 uri: {}", request_uri),
+                    );
+                    let _ = respond_short_circuit(session, 404, &err_json, None).await;
+                    return Ok(true); // 返回 Ok(true) 表示请求短路,Pingora 不再转发
                 }
-                warn!("请求匹配失败 uri: {}", request_uri);
-                // 可观测性:404 计入路由未命中与请求总数,标记短路以去重 logging
-                metrics::ROUTE_MATCH_FAILURES.inc();
-                let method = session.req_header().method.as_str();
-                record_request("unmatched", method, 404);
-                ctx.short_circuited = true;
-                let err_json = GatewayErrorResponse::new_json(
-                    None,
-                    "Not Found",
-                    &format!("请求匹配失败 uri: {}", request_uri),
-                );
-                let _ = respond_short_circuit(session, 404, &err_json, None).await;
-                return Ok(true); // 返回 Ok(true) 表示请求短路，Pingora 不再转发
             }
         };
         ctx.matched_route = Some(route.clone());
@@ -287,62 +225,31 @@ impl ProxyHttp for Gateway {
             );
         }
 
-        // == MCP 协议层分流 ==
-        // 命中 MCP 路由时委托 galax-mcp 处理:控制面(initialize/tools/list 等)短路返回,
-        // 数据面(tools/call)填充 ctx.mcp 后 fall through 到插件链与转发(设计文档 §6)。
-        if matches!(route.target, UpstreamTarget::Mcp)
-            && self.handle_mcp_request(session, ctx).await?
-        {
-            return Ok(true);
+        // == MCP 协议层统一处理 ==
+        // 先执行前置插件链(含鉴权),再 MCP 分流:控制面也受插件治理(问题 5),
+        // 且插件看到的是原始 MCP 路径而非 tools/call 改写后的上游路径(问题 12)。
+        if matches!(route.target, UpstreamTarget::Mcp) {
+            if let Some(plugins) = state.plugin_cache.get(&route.id) {
+                ctx.plugins = Some(plugins.clone());
+                if self.run_request_plugins(session, ctx, plugins).await? {
+                    return Ok(true); // 插件短路
+                }
+            }
+            if self.handle_mcp_request(session, ctx).await? {
+                return Ok(true); // 控制面短路
+            }
+            return Ok(false); // 数据面:已改写 method/uri,继续转发
         }
 
-        // 串联执行前置插件(将查到的插件链缓存入 ctx.plugins 中以供后续阶段复用，避免重复 load)
+        // 普通路由:串联执行前置插件(将查到的插件链缓存入 ctx.plugins 中以供后续阶段复用,避免重复 load)
         if let Some(plugins) = state.plugin_cache.get(&route.id) {
             ctx.plugins = Some(plugins.clone());
-            for plugin in plugins.iter() {
-                match plugin.request_filter(session, ctx).await {
-                    Ok(galax_plugin::PluginAction::Continue) => {
-                        // 插件允许继续
-                    }
-                    Ok(galax_plugin::PluginAction::ShortCircuit {
-                        status,
-                        body,
-                        headers,
-                    }) => {
-                        info!("前置插件 [{}] 拦截了请求并触发了短路", plugin.name());
-                        // 可观测性:插件短路拦截计数与请求总数
-                        let route_id = ctx.route_id();
-                        let method = session.req_header().method.as_str();
-                        let mut buf = itoa::Buffer::new();
-                        let status_str = buf.format(status);
-                        metrics::PLUGIN_SHORT_CIRCUITS
-                            .with_label_values(&[route_id, plugin.name(), status_str])
-                            .inc();
-                        record_request(route_id, method, status);
-                        ctx.short_circuited = true;
-                        let _ = respond_short_circuit(session, status, &body, headers).await;
-                        return Ok(true); // 中断后续流程
-                    }
-                    Err(e) => {
-                        error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
-                        // 可观测性:插件异常计 500
-                        let route_id = ctx.route_id();
-                        let method = session.req_header().method.as_str();
-                        record_request(route_id, method, 500);
-                        ctx.short_circuited = true;
-                        let err_json = GatewayErrorResponse::new_json(
-                            None,
-                            "Internal Server Error",
-                            &format!("网关内部插件执行失败: {}", e),
-                        );
-                        let _ = respond_short_circuit(session, 500, &err_json, None).await;
-                        return Ok(true);
-                    }
-                }
+            if self.run_request_plugins(session, ctx, plugins).await? {
+                return Ok(true); // 插件短路
             }
         }
 
-        Ok(false) // 返回 Ok(false)，通知 Pingora 继续向后走，进入 upstream_peer 挑选目标主机
+        Ok(false) // 返回 Ok(false),通知 Pingora 继续向后走,进入 upstream_peer 挑选目标主机
     }
 
     /// 0. 请求最早期埋点阶段:在任何下游模块与业务逻辑之前记录请求起始时间、
@@ -576,6 +483,10 @@ impl ProxyHttp for Gateway {
             if let Some(len) = mcp.new_body_len {
                 upstream_request.insert_header("Content-Length", len.to_string())?;
                 upstream_request.remove_header(&TRANSFER_ENCODING);
+                // 有请求体时统一声明 JSON 类型,避免上游因 Content-Type 缺失解析失败(问题 6)
+                if len > 0 {
+                    upstream_request.insert_header("Content-Type", "application/json")?;
+                }
             }
             // 设置 Header 位置参数(由 arguments 提取的动态请求头)
             if let Some(headers) = &mcp.rewritten_headers {
@@ -598,13 +509,15 @@ impl ProxyHttp for Gateway {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<Option<Duration>> {
         if ctx.mcp.is_some() {
+            // 缓冲上限来自配置(默认 16MB),可在 mcp.response_buffer_limit 调整(问题 8)
+            let buffer_limit = self.base_config.load().mcp.response_buffer_limit;
             let status = ctx.upstream_status.unwrap_or(200);
             let start = ctx.request_start;
             if let Some(mcp) = &mut ctx.mcp {
                 if let Some(b) = body {
                     let truncated = mcp.body_truncated;
                     let buf_len = mcp.upstream_body.as_ref().map_or(0, Vec::len);
-                    if !truncated && buf_len + b.len() <= MCP_RESPONSE_BUFFER_LIMIT {
+                    if !truncated && buf_len + b.len() <= buffer_limit {
                         mcp.upstream_body
                             .get_or_insert_with(Vec::new)
                             .extend_from_slice(&b[..]);
@@ -636,7 +549,7 @@ impl ProxyHttp for Gateway {
                         galax_mcp::JsonRpcResponse::new(
                             id,
                             serde_json::json!({
-                                "content": [{ "type": "text", "text": "上游响应超过缓冲上限(16MB),已截断" }],
+                                "content": [{ "type": "text", "text": format!("上游响应超过缓冲上限({buffer_limit}字节),已截断") }],
                                 "isError": true,
                             }),
                         )
@@ -653,26 +566,19 @@ impl ProxyHttp for Gateway {
                         // SSE 数据面:响应推送到对应 SSE 流,POST body 置空(设计文档 §5.3)
                         let event = galax_mcp::SseEvent::new_event(sid, "message", &resp_json);
                         if let Some(tx) = self.session_registry.get(sid) {
-                            // try_send 同步入站,forwarder 顺序转发到 SSE 流(问题 8)
+                            // try_send 同步入站,forwarder 顺序转发到 SSE 流。
+                            // 通道满时丢弃并告警:不 spawn 异步 send,否则破坏入队顺序
+                            // (spawn task 背压等待期间后续 try_send 插队导致乱序,问题 2)。
                             if let Err(e) = tx.try_send(event) {
                                 match e {
-                                    tokio::sync::mpsc::error::TrySendError::Full(event) => {
+                                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
                                         warn!(
-                                            "SSE 数据面会话 [{}] 通道积压已满，转为异步后台排队发送",
+                                            "SSE 数据面会话 [{}] 通道积压已满,响应已丢弃(客户端可能超时重试)",
                                             sid
                                         );
-                                        let sid_clone = sid.clone();
-                                        tokio::spawn(async move {
-                                            if let Err(err) = tx.send(event).await {
-                                                error!(
-                                                    "SSE 会话 [{}] 异步推送失败, 通道已关闭: {err}",
-                                                    sid_clone
-                                                );
-                                            }
-                                        });
                                     }
                                     tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                                        warn!("SSE 数据面会话 [{}] 通道已关闭，推送取消", sid);
+                                        warn!("SSE 数据面会话 [{}] 通道已关闭,推送取消", sid);
                                     }
                                 }
                             }
@@ -706,6 +612,54 @@ impl<'a> Drop for SseSessionGuard<'a> {
 }
 
 impl Gateway {
+    /// 串联执行前置插件链。任一插件短路或异常时返回 `true`(调用方应 `return Ok(true)`),
+    /// 全部 `Continue` 返回 `false`。统一聚合入口补漏与普通路由两处调用,消除重复(问题 11)。
+    async fn run_request_plugins(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+        plugins: &[Arc<dyn GatewayPlugin>],
+    ) -> pingora::Result<bool> {
+        for plugin in plugins.iter() {
+            match plugin.request_filter(session, ctx).await {
+                Ok(galax_plugin::PluginAction::Continue) => {}
+                Ok(galax_plugin::PluginAction::ShortCircuit {
+                    status,
+                    body,
+                    headers,
+                }) => {
+                    info!("前置插件 [{}] 拦截了请求并触发了短路", plugin.name());
+                    let route_id = ctx.route_id();
+                    let method = session.req_header().method.as_str();
+                    let mut buf = itoa::Buffer::new();
+                    let status_str = buf.format(status);
+                    metrics::PLUGIN_SHORT_CIRCUITS
+                        .with_label_values(&[route_id, plugin.name(), status_str])
+                        .inc();
+                    record_request(route_id, method, status);
+                    ctx.short_circuited = true;
+                    let _ = respond_short_circuit(session, status, &body, headers).await;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
+                    let route_id = ctx.route_id();
+                    let method = session.req_header().method.as_str();
+                    record_request(route_id, method, 500);
+                    ctx.short_circuited = true;
+                    let err_json = GatewayErrorResponse::new_json(
+                        None,
+                        "Internal Server Error",
+                        &format!("网关内部插件执行失败: {}", e),
+                    );
+                    let _ = respond_short_circuit(session, 500, &err_json, None).await;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// 处理 MCP 请求:控制面短路返回,数据面填充 ctx.mcp 后返回 false 继续转发。
     ///
     /// 支持 JSON-RPC over Streamable HTTP 与 SSE 会话。
@@ -840,6 +794,30 @@ impl Gateway {
         mode: galax_mcp::SseEndpointMode,
         service_name: Option<String>,
     ) -> pingora::Result<bool> {
+        // 先创建会话:可能因达上限返回 None,此时尚未写响应头,可回 503(问题 7)
+        let (session_id, mut rx) = match session_registry.create() {
+            Some(v) => v,
+            None => {
+                let err = GatewayErrorResponse::new_json(
+                    None,
+                    "Service Unavailable",
+                    "SSE 会话数已达上限,请稍后重试",
+                );
+                ctx.short_circuited = true;
+                let _ = respond_short_circuit(session, 503, &err, None).await;
+                return Ok(true);
+            }
+        };
+        metrics::MCP_ACTIVE_SESSIONS
+            .with_label_values(&["sse"])
+            .inc();
+
+        // 创建 Guard 以防止 Future 取消造成的会话泄露 (问题 9)
+        let _guard = SseSessionGuard {
+            session_id: session_id.clone(),
+            session_registry,
+        };
+
         use http::header::{CACHE_CONTROL, CONTENT_TYPE};
         // 写 SSE 响应头
         let mut resp = ResponseHeader::build(200, Some(2))
@@ -852,18 +830,6 @@ impl Gateway {
             .write_response_header(Box::new(resp), false)
             .await
             .map_err(|_| pingora::Error::new_str("SseWriteError"))?;
-
-        // 创建会话,下发 endpoint 事件
-        let (session_id, mut rx) = session_registry.create();
-        metrics::MCP_ACTIVE_SESSIONS
-            .with_label_values(&["sse"])
-            .inc();
-
-        // 创建 Guard 以防止 Future 取消造成的会话泄露 (问题 9)
-        let _guard = SseSessionGuard {
-            session_id: session_id.clone(),
-            session_registry,
-        };
 
         let endpoint_url = galax_mcp::transport::sse::build_message_endpoint(
             prefix,
@@ -1087,23 +1053,19 @@ impl Gateway {
         let data = serde_json::to_string(payload).unwrap_or_default();
         let event = galax_mcp::SseEvent::new_event(session_id, "message", &data);
         if let Some(tx) = session_registry.get(session_id) {
-            // try_send 同步入站(替代 spawn 异步 send),由 per-session forwarder 单生产者
-            // 顺序转发到 SSE 流,消除独立 task 调度导致的乱序(问题 8)。满时告警并丢弃。
+            // try_send 同步入站,由 per-session forwarder 单生产者顺序转发到 SSE 流。
+            // 通道满时丢弃并告警:不 spawn 异步 send,否则会破坏 forwarder 的入队顺序
+            // (spawn task 背压等待期间,后续 try_send 插队导致乱序,问题 2)。
             if let Err(e) = tx.try_send(event) {
                 match e {
-                    tokio::sync::mpsc::error::TrySendError::Full(event) => {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
                         warn!(
-                            "SSE 会话 [{}] 通道积压已满，转为异步后台排队发送",
+                            "SSE 会话 [{}] 通道积压已满,响应已丢弃(客户端可能超时重试)",
                             session_id
                         );
-                        tokio::spawn(async move {
-                            if let Err(err) = tx.send(event).await {
-                                error!("SSE 会话 异步推送失败, 通道已关闭: {err}");
-                            }
-                        });
                     }
                     tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                        warn!("SSE 会话 [{}] 通道已关闭，推送取消", session_id);
+                        warn!("SSE 会话 [{}] 通道已关闭,推送取消", session_id);
                     }
                 }
             }

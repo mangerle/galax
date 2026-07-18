@@ -75,6 +75,9 @@ pub struct SessionRegistry {
     sessions: Arc<DashMap<String, mpsc::Sender<SseEvent>>>,
 }
 
+/// SSE 会话数上限:防恶意建连制造内存/task 泄漏型 DoS(设计文档 §10.3)。
+const MAX_SSE_SESSIONS: usize = 10000;
+
 impl SessionRegistry {
     pub fn new() -> Self {
         Self {
@@ -86,7 +89,13 @@ impl SessionRegistry {
     ///
     /// 内部 spawn forwarder task:单消费者从入站读、单生产者写出站,保证出站顺序与入站入队
     /// 顺序一致。出站接收端用于 SSE GET 循环读取事件。需在 tokio runtime 上下文调用。
-    pub fn create(&self) -> (String, mpsc::Receiver<SseEvent>) {
+    ///
+    /// 返回 `None` 表示当前会话数已达 [`MAX_SSE_SESSIONS`] 上限,调用方应回 503。
+    pub fn create(&self) -> Option<(String, mpsc::Receiver<SseEvent>)> {
+        if self.sessions.len() >= MAX_SSE_SESSIONS {
+            log::warn!("SSE 会话数已达上限 {MAX_SSE_SESSIONS},拒绝新建会话");
+            return None;
+        }
         let session_id = uuid::Uuid::new_v4().to_string();
         let (in_tx, mut in_rx) = mpsc::channel::<SseEvent>(256);
         let (out_tx, out_rx) = mpsc::channel::<SseEvent>(256);
@@ -98,7 +107,7 @@ impl SessionRegistry {
             }
         });
         self.sessions.insert(session_id.clone(), in_tx);
-        (session_id, out_rx)
+        Some((session_id, out_rx))
     }
 
     /// 按 session_id 获取入站发送端(POST/响应推送 `try_send` 入队用)。克隆发送端。
@@ -146,7 +155,7 @@ mod tests {
     #[tokio::test]
     async fn registry_create_get_remove() {
         let reg = SessionRegistry::new();
-        let (id, _rx) = reg.create();
+        let (id, _rx) = reg.create().expect("create 应成功");
         assert!(reg.get(&id).is_some());
         reg.remove(&id);
         assert!(reg.get(&id).is_none());
@@ -156,7 +165,7 @@ mod tests {
     async fn forwarder_preserves_push_order() {
         // 回归问题 8:per-session forwarder 单生产者写出站,事件顺序与入队顺序一致
         let reg = SessionRegistry::new();
-        let (id, mut rx) = reg.create();
+        let (id, mut rx) = reg.create().expect("create 应成功");
         let tx = reg.get(&id).expect("会话应存在");
         for i in 0..5 {
             tx.try_send(SseEvent::new(&id, format!("msg-{i}")))

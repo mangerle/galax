@@ -97,6 +97,8 @@ fn validate_mcp(
 ) -> Result<()> {
     let prefix = global.path_prefix.as_str();
     let mut seen: HashSet<&str> = HashSet::with_capacity(mcp_services.len());
+    // 收集非空 base_path(去尾部斜杠),用于循环后的冲突检测
+    let mut base_paths: Vec<(&str, &str)> = Vec::new();
     for svc in mcp_services {
         // 保留字约束:id 不得为 sse/messages,也不得等于 path_prefix 本身
         // (避免与聚合入口 /mcp-servers/sse、/mcp-servers/messages 在路径上同构冲突)
@@ -148,6 +150,45 @@ fn validate_mcp(
                     svc.id,
                     upstream,
                     svc_name
+                );
+            }
+        }
+        // 收集 base_path 供循环后冲突检测
+        if let Some(bp) = &svc.base_path {
+            let bp_trimmed = bp.trim_end_matches('/');
+            if !bp_trimmed.is_empty() {
+                base_paths.push((svc.id.as_str(), bp_trimmed));
+            }
+        }
+    }
+
+    // base_path 冲突检测:不得与 path_prefix 相同,不得互相重复或互为前缀,
+    // 否则 match_endpoint_custom 的遍历匹配会产生歧义(端点识别问题 13)
+    for (i, (id_i, bp_i)) in base_paths.iter().enumerate() {
+        if *bp_i == prefix {
+            bail!(
+                "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 冲突",
+                id_i,
+                bp_i,
+                prefix
+            );
+        }
+        for (id_j, bp_j) in base_paths.iter().skip(i + 1) {
+            if bp_i == bp_j {
+                bail!(
+                    "MCP 服务 [{}] 与 [{}] 的 base_path [{}] 重复",
+                    id_i,
+                    id_j,
+                    bp_i
+                );
+            }
+            if bp_i.starts_with(&format!("{}/", bp_j)) || bp_j.starts_with(&format!("{}/", bp_i)) {
+                bail!(
+                    "MCP 服务 [{}] 的 base_path [{}] 与 [{}] 的 [{}] 互为前缀,端点识别歧义",
+                    id_i,
+                    bp_i,
+                    id_j,
+                    bp_j
                 );
             }
         }

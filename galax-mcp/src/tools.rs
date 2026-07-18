@@ -74,10 +74,3 @@ pub struct McpRouteMetaInfo {
     /// 额外附加的请求头(静态,非 arguments 来源)。
     pub headers: Vec<(String, String)>,
 }
-
-impl McpRouteMetaInfo {
-    /// 解析路径模板为 `http::Uri`,失败时回落到 `/`。
-    pub fn uri(&self) -> http::Uri {
-        self.uri.parse().unwrap_or(http::Uri::from_static("/"))
-    }
-}

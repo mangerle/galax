@@ -68,7 +68,7 @@ pub struct DynamicConfig {
 }
 
 /// MCP 全局配置。
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpGlobalConfig {
     /// MCP 端点统一前缀,默认 `/mcp-servers`。
     #[serde(default = "default_mcp_path_prefix")]
@@ -79,10 +79,28 @@ pub struct McpGlobalConfig {
     /// 全局 MCP 限流、熔断等治理插件。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginDefinition>,
+    /// MCP 上游响应体缓冲上限(字节),超过则截断并返回 isError,防 OOM。默认 16MB。
+    #[serde(default = "default_response_buffer_limit")]
+    pub response_buffer_limit: usize,
+}
+
+impl Default for McpGlobalConfig {
+    fn default() -> Self {
+        Self {
+            path_prefix: default_mcp_path_prefix(),
+            sse_endpoint_mode: Default::default(),
+            plugins: Vec::new(),
+            response_buffer_limit: default_response_buffer_limit(),
+        }
+    }
 }
 
 fn default_mcp_path_prefix() -> String {
     galax_mcp::protocol::DEFAULT_PATH_PREFIX.to_string()
+}
+
+fn default_response_buffer_limit() -> usize {
+    16 * 1024 * 1024
 }
 
 /// 单个 MCP 服务的配置。
