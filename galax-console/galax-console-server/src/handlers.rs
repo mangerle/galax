@@ -1052,11 +1052,9 @@ pub async fn metrics_handler() -> impl IntoResponse {
 // ==================== MCP 服务管理 API ====================
 
 /// 获取 MCP 服务列表及其运行期 Tool 数量和健康状况
-pub async fn get_mcp_services(
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let config = load_config_or_err!(state);
-    
+
     #[derive(serde::Serialize)]
     struct McpServiceFrontendItem {
         id: String,
@@ -1073,25 +1071,29 @@ pub async fn get_mcp_services(
     let gw_state = state.gateway.state.load();
     let runtime_services = gw_state.mcp_registry.get_services_map();
 
-    let items: Vec<McpServiceFrontendItem> = config.mcp_services.iter().map(|svc| {
-        let (tool_count, healthy, error_msg) = if let Some(rt) = runtime_services.get(&svc.id) {
-            (rt.tools.len(), rt.enabled, None)
-        } else {
-            (0, false, Some("未就绪或解析规范文件失败".to_string()))
-        };
+    let items: Vec<McpServiceFrontendItem> = config
+        .mcp_services
+        .iter()
+        .map(|svc| {
+            let (tool_count, healthy, error_msg) = if let Some(rt) = runtime_services.get(&svc.id) {
+                (rt.tools.len(), rt.enabled, None)
+            } else {
+                (0, false, Some("未就绪或解析规范文件失败".to_string()))
+            };
 
-        McpServiceFrontendItem {
-            id: svc.id.clone(),
-            enabled: svc.enabled,
-            description: svc.description.clone(),
-            base_path: svc.base_path.clone(),
-            openapi: svc.openapi.clone(),
-            upstream: svc.upstream.clone(),
-            tool_count,
-            healthy,
-            error_msg,
-        }
-    }).collect();
+            McpServiceFrontendItem {
+                id: svc.id.clone(),
+                enabled: svc.enabled,
+                description: svc.description.clone(),
+                base_path: svc.base_path.clone(),
+                openapi: svc.openapi.clone(),
+                upstream: svc.upstream.clone(),
+                tool_count,
+                healthy,
+                error_msg,
+            }
+        })
+        .collect();
 
     (StatusCode::OK, Json(ApiResponse::success(items))).into_response()
 }
@@ -1183,13 +1185,15 @@ pub async fn get_mcp_service_tools(
                 input_schema: serde_json::Value,
             }
 
-            let items: Vec<ToolFrontendItem> = rt.tools.iter().map(|tool| {
-                ToolFrontendItem {
+            let items: Vec<ToolFrontendItem> = rt
+                .tools
+                .iter()
+                .map(|tool| ToolFrontendItem {
                     name: tool.tool_name.clone(),
                     description: tool.description.clone(),
                     input_schema: serde_json::to_value(&tool.input_schema).unwrap_or_default(),
-                }
-            }).collect();
+                })
+                .collect();
             items
         }
         None => vec![],
