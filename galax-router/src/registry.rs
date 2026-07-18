@@ -149,20 +149,20 @@ impl RouteRegistry {
 }
 
 /// 格式化路径，使之与 matchit 兼容。
-/// 例如把 "/api/**" 转换为 "/api/*path"
+/// 例如把 "/api/**" 转换为 "/api/{*path}"
 fn format_matchit_path(pattern: &str) -> String {
     let mut p = pattern.to_string();
     if !p.starts_with('/') {
         p.insert(0, '/');
     }
-    // 替换通配符为 matchit 的 *path 语法
+    // 替换通配符为 matchit 的 {*path} 语法
     for suffix in &["/**", "/*"] {
         if p.ends_with(suffix) {
             p.truncate(p.len() - suffix.len());
             if !p.ends_with('/') {
                 p.push('/');
             }
-            p.push_str("*path");
+            p.push_str("{*path}");
             break;
         }
     }
