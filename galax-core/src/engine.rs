@@ -1039,6 +1039,7 @@ mod tests {
             mcp_services: vec![galax_config::McpServiceConfig {
                 id: "petstore".to_string(),
                 enabled: true,
+                description: None,
                 base_path: None,
                 openapi: galax_config::OpenapiConfig {
                     source: galax_config::OpenapiLocation::Local {
