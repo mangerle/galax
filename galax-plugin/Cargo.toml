@@ -25,5 +25,5 @@ sha2 = { workspace = true }
 hmac = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true }
-rand = "0.8"
+rand = { workspace = true }
 jsonwebtoken = { workspace = true }

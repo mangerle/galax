@@ -13,8 +13,8 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
-tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 galax-config = { path = "../../galax-config" }
 galax-router = { path = "../../galax-router" }
@@ -25,12 +25,12 @@ pingora = { workspace = true }
 async-trait = { workspace = true }
 prometheus = { workspace = true }
 
-axum = "0.7"
-tower-http = { version = "0.5", features = ["fs", "cors"] }
+axum = { workspace = true }
+tower-http = { workspace = true, features = ["fs", "cors"] }
 uuid = { workspace = true }
-mime_guess = "2.0"
-rust-embed = { version = "8.5", optional = true }
-validator = { version = "0.19", features = ["derive"] }
+mime_guess = { workspace = true }
+rust-embed = { workspace = true, optional = true }
+validator = { workspace = true }
 regex = { workspace = true }
 
 [features]
