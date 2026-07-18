@@ -51,6 +51,18 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '插件配置', icon: 'WindowsOutlined' }
       },
       {
+        path: 'mcp',
+        name: 'McpList',
+        component: () => import('../views/mcp/index.vue'),
+        meta: { title: 'MCP 管理', icon: 'ApiOutlined' }
+      },
+      {
+        path: 'mcp/detail',
+        name: 'McpDetail',
+        component: () => import('../views/mcp/detail.vue'),
+        meta: { title: 'MCP 集成详情', hidden: true }
+      },
+      {
         path: 'system',
         name: 'SystemSettings',
         component: () => import('../views/system/index.vue'),

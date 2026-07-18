@@ -279,6 +279,15 @@ async fn start_console_server(
             get(get_tls_certificates).post(create_tls_certificate),
         )
         .route("/tls-certificates/:id", delete(delete_tls_certificate))
+        .route(
+            "/mcp/services",
+            get(get_mcp_services).post(create_mcp_service),
+        )
+        .route(
+            "/mcp/services/:id",
+            put(update_mcp_service).delete(delete_mcp_service),
+        )
+        .route("/mcp/services/:id/tools", get(get_mcp_service_tools))
         .layer(from_fn_with_state(state.clone(), auth_middleware));
 
     let api_router = Router::new()

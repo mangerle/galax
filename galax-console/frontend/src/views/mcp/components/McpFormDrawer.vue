@@ -1,0 +1,257 @@
+<template>
+  <a-drawer
+    :title="mode === 'create' ? '添加 MCP 服务' : '编辑 MCP 服务'"
+    :width="600"
+    :open="visible"
+    @close="onClose"
+    destroyOnClose
+  >
+    <template #extra>
+      <a-space>
+        <a-button @click="onClose">取消</a-button>
+        <a-button type="primary" @click="handleFormSubmit">确定</a-button>
+      </a-space>
+    </template>
+    <a-form :model="formState" layout="vertical" ref="formRef" :rules="rules">
+      <!-- 1. 服务唯一 ID -->
+      <a-form-item label="服务唯一 ID" name="name">
+        <a-input
+          v-model:value="formState.name"
+          :disabled="mode === 'edit'"
+          placeholder="请输入服务唯一 ID，例：petstore"
+        />
+      </a-form-item>
+
+      <!-- 2. 启用状态 -->
+      <a-form-item label="启用" name="enabled">
+        <a-switch v-model:checked="formState.enabled" />
+      </a-form-item>
+
+      <!-- 描述 -->
+      <a-form-item label="描述" name="description">
+        <a-textarea
+          v-model:value="formState.description"
+          placeholder="请输入服务描述"
+          :rows="2"
+        />
+      </a-form-item>
+
+      <!-- 3. 上游服务（tools/call 转发目标，复用网关服务发现 + LB） -->
+      <a-form-item label="上游服务" name="upstream">
+        <a-select
+          v-model:value="formState.upstream"
+          show-search
+          placeholder="请选择网关内注册的后端微服务"
+          :options="serviceOptions"
+        />
+      </a-form-item>
+
+      <a-divider />
+
+      <!-- 4. OpenAPI 规范来源 -->
+      <div class="sub-form-box">
+        <div class="sub-form-title">OpenAPI 规范来源</div>
+        <a-form-item label="来源类型" name="sourceType">
+          <a-radio-group v-model:value="formState.sourceType">
+            <a-radio value="local">本地文件</a-radio>
+            <a-radio value="remote">远程 URL</a-radio>
+          </a-radio-group>
+        </a-form-item>
+
+        <!-- 本地文件路径 -->
+        <a-form-item v-if="formState.sourceType === 'local'" label="规范文件路径" name="localPath">
+          <a-input
+            v-model:value="formState.localPath"
+            placeholder="网关机器上的 OpenAPI 规范文件路径，例: /data/specs/petstore.json"
+          />
+        </a-form-item>
+
+        <!-- 远程 URL -->
+        <template v-else>
+          <a-form-item label="规范 URL" name="remoteUrl">
+            <a-input
+              v-model:value="formState.remoteUrl"
+              placeholder="OpenAPI 规范的远程 URL，例: https://petstore.example.com/openapi.json"
+            />
+          </a-form-item>
+          <a-form-item label="刷新间隔（秒）" name="refreshInterval">
+            <a-input-number
+              v-model:value="formState.refreshInterval"
+              :min="0"
+              style="width: 100%"
+              placeholder="默认 300 秒"
+            />
+          </a-form-item>
+        </template>
+      </div>
+
+      <div class="tip-box">
+        SSE 路径规则：/mcp-servers/{{ formState.name || '服务名' }}/sse
+      </div>
+      <div class="tip-box" style="margin-top: 8px;">
+        HTTP 路径规则：/mcp-servers/{{ formState.name || '服务名' }}
+      </div>
+    </a-form>
+  </a-drawer>
+</template>
+
+<script setup lang="ts">
+import { ref, watch, computed } from 'vue';
+import request from '../../../utils/request';
+
+const props = defineProps<{
+  visible: boolean;
+  mode: 'create' | 'edit';
+  record?: any;
+}>();
+
+const emit = defineEmits(['close', 'submit']);
+
+const formRef = ref();
+
+// 表单状态
+const formState = ref({
+  name: '',
+  enabled: true,
+  description: '',
+  upstream: undefined as string | undefined,
+  sourceType: 'local' as 'local' | 'remote',
+  localPath: '',
+  remoteUrl: '',
+  refreshInterval: 300,
+  // 编辑时保留原值，提交时原样回传（新建页不暴露编辑入口）
+  include: [] as string[],
+  exclude: [] as string[],
+  basePath: undefined as string | undefined
+});
+
+// 选项列表
+const serviceOptions = ref<{ value: string; label: string }[]>([]);
+
+// 表单规则（按来源类型动态切换必填项）
+const rules = computed(() => ({
+  name: [
+    { required: true, message: '请输入服务唯一 ID', trigger: 'blur' },
+    { pattern: /^[A-Za-z0-9.-]{1,63}$/, message: '格式不正确 (支持字母、数字、点号和中划线)', trigger: 'blur' }
+  ],
+  upstream: [{ required: true, message: '请选择上游服务', trigger: 'change' }],
+  localPath: formState.value.sourceType === 'local'
+    ? [{ required: true, message: '请输入规范文件路径', trigger: 'blur' }]
+    : [],
+  remoteUrl: formState.value.sourceType === 'remote'
+    ? [
+        { required: true, message: '请输入规范 URL', trigger: 'blur' },
+        { type: 'url', message: 'URL 格式不正确', trigger: 'blur' }
+      ]
+    : [],
+  refreshInterval: formState.value.sourceType === 'remote'
+    ? [{ required: true, message: '请输入刷新间隔', trigger: 'blur' }]
+    : []
+}));
+
+// 获取上游微服务列表
+const fetchResources = async () => {
+  try {
+    const services: any = await request.get('/services');
+    serviceOptions.value = (services || []).map((s: any) => ({ label: s.name, value: s.name }));
+  } catch (e) {
+    console.error('获取上游服务列表失败', e);
+  }
+};
+
+// 监听可见性，回填数据
+watch(() => props.visible, (newVal) => {
+  if (newVal) {
+    fetchResources();
+    if (props.mode === 'edit' && props.record) {
+      const rec = props.record;
+      const source = rec.openapi?.source || {};
+      const isLocal = source.type === 'local';
+      formState.value = {
+        name: rec.id || rec.name,
+        enabled: rec.enabled ?? true,
+        description: rec.description || '',
+        upstream: rec.upstream || undefined,
+        sourceType: isLocal ? 'local' : 'remote',
+        localPath: isLocal ? source.path || '' : '',
+        remoteUrl: !isLocal ? source.url || '' : '',
+        refreshInterval: !isLocal ? source.refresh_interval ?? 300 : 300,
+        // 保留原值，提交时原样回传
+        include: rec.openapi?.include || [],
+        exclude: rec.openapi?.exclude || [],
+        basePath: rec.base_path || undefined
+      };
+    } else {
+      formState.value = {
+        name: '',
+        enabled: true,
+        description: '',
+        upstream: undefined,
+        sourceType: 'local',
+        localPath: '',
+        remoteUrl: '',
+        refreshInterval: 300,
+        include: [],
+        exclude: [],
+        basePath: undefined
+      };
+    }
+  }
+});
+
+// 提交表单
+const handleFormSubmit = () => {
+  formRef.value.validate().then(() => {
+    const f = formState.value;
+    // 构造与后端 McpServiceConfig 严格对齐的提交结构
+    const source = f.sourceType === 'local'
+      ? { type: 'local', path: f.localPath }
+      : { type: 'remote', url: f.remoteUrl, refresh_interval: Number(f.refreshInterval) };
+
+    const submitData: any = {
+      id: f.name,
+      enabled: f.enabled,
+      description: f.description || null,
+      base_path: f.basePath || null,
+      openapi: {
+        source,
+        include: f.include,
+        exclude: f.exclude
+      },
+      upstream: f.upstream || null
+    };
+
+    emit('submit', submitData);
+  }).catch((err: any) => {
+    console.error('表单校验未通过', err);
+  });
+};
+
+const onClose = () => {
+  emit('close');
+};
+</script>
+
+<style scoped>
+.tip-box {
+  color: #bfbfbf;
+  background: #f5f5f5;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.sub-form-box {
+  background: #f5f7fa;
+  border-radius: 8px;
+  padding: 16px;
+  margin-bottom: 16px;
+  border: 1px dashed #d9d9d9;
+}
+.sub-form-title {
+  font-weight: bold;
+  margin-bottom: 12px;
+  color: #262626;
+  font-size: 14px;
+}
+</style>

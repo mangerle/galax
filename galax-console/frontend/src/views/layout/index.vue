@@ -102,7 +102,8 @@ import {
   WindowsOutlined,
   SettingOutlined,
   LeftOutlined,
-  RightOutlined
+  RightOutlined,
+  ApiOutlined
 } from '@ant-design/icons-vue';
 
 // 菜单图标映射表
@@ -113,7 +114,8 @@ const iconMap: Record<string, any> = {
   GlobalOutlined,
   SafetyCertificateOutlined,
   WindowsOutlined,
-  SettingOutlined
+  SettingOutlined,
+  ApiOutlined
 };
 
 const route = useRoute();
@@ -137,11 +139,13 @@ const menuItems = computed(() => {
   const rootRoute = router.options.routes.find((r) => r.path === '/');
   if (!rootRoute || !rootRoute.children) return [];
   
-  return rootRoute.children.map((child) => ({
-    path: `/${child.path}`,
-    title: child.meta?.title as string,
-    icon: iconMap[child.meta?.icon as string] || SettingOutlined
-  }));
+  return rootRoute.children
+    .filter((child) => !child.meta?.hidden)
+    .map((child) => ({
+      path: `/${child.path}`,
+      title: child.meta?.title as string,
+      icon: iconMap[child.meta?.icon as string] || SettingOutlined
+    }));
 });
 
 const handleMenuSelect = ({ key }: { key: string }) => {

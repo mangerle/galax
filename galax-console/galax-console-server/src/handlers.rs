@@ -1048,3 +1048,152 @@ pub async fn metrics_handler() -> impl IntoResponse {
 
     Json(ApiResponse::success(metrics))
 }
+
+// ==================== MCP 服务管理 API ====================
+
+/// 获取 MCP 服务列表及其运行期 Tool 数量和健康状况
+pub async fn get_mcp_services(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let config = load_config_or_err!(state);
+    
+    #[derive(serde::Serialize)]
+    struct McpServiceFrontendItem {
+        id: String,
+        enabled: bool,
+        description: Option<String>,
+        base_path: Option<String>,
+        openapi: galax_config::OpenapiConfig,
+        upstream: Option<String>,
+        tool_count: usize,
+        healthy: bool,
+        error_msg: Option<String>,
+    }
+
+    let gw_state = state.gateway.state.load();
+    let runtime_services = gw_state.mcp_registry.get_services_map();
+
+    let items: Vec<McpServiceFrontendItem> = config.mcp_services.iter().map(|svc| {
+        let (tool_count, healthy, error_msg) = if let Some(rt) = runtime_services.get(&svc.id) {
+            (rt.tools.len(), rt.enabled, None)
+        } else {
+            (0, false, Some("未就绪或解析规范文件失败".to_string()))
+        };
+
+        McpServiceFrontendItem {
+            id: svc.id.clone(),
+            enabled: svc.enabled,
+            description: svc.description.clone(),
+            base_path: svc.base_path.clone(),
+            openapi: svc.openapi.clone(),
+            upstream: svc.upstream.clone(),
+            tool_count,
+            healthy,
+            error_msg,
+        }
+    }).collect();
+
+    (StatusCode::OK, Json(ApiResponse::success(items))).into_response()
+}
+
+/// 新建 MCP 服务配置
+pub async fn create_mcp_service(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<galax_config::McpServiceConfig>,
+) -> impl IntoResponse {
+    let mut config = load_config_or_err!(state);
+
+    if config.mcp_services.iter().any(|s| s.id == payload.id) {
+        return bad_request(format!("MCP 服务 ID [{}] 已存在", payload.id));
+    }
+
+    if payload.id == "sse" || payload.id == "messages" {
+        return bad_request("MCP 服务 ID 不能为保留字 'sse' 或 'messages'".to_string());
+    }
+
+    config.mcp_services.push(payload.clone());
+    save_config_or_err!(state, &config);
+    log::info!("成功添加新 MCP 服务 [{}]，已保存到配置源", payload.id);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+}
+
+/// 更新已有 MCP 服务配置
+pub async fn update_mcp_service(
+    State(state): State<Arc<AppState>>,
+    AxumPath(service_id): AxumPath<String>,
+    Json(payload): Json<galax_config::McpServiceConfig>,
+) -> impl IntoResponse {
+    let mut config = load_config_or_err!(state);
+
+    let idx = match config.mcp_services.iter().position(|s| s.id == service_id) {
+        Some(i) => i,
+        None => {
+            return not_found(format!("未找到要修改的 MCP 服务: {}", service_id));
+        }
+    };
+
+    if payload.id != service_id && config.mcp_services.iter().any(|s| s.id == payload.id) {
+        return bad_request(format!("新的 MCP 服务 ID [{}] 已存在", payload.id));
+    }
+
+    if payload.id == "sse" || payload.id == "messages" {
+        return bad_request("MCP 服务 ID 不能为保留字 'sse' 或 'messages'".to_string());
+    }
+
+    config.mcp_services[idx] = payload;
+    save_config_or_err!(state, &config);
+    log::info!("成功更新 MCP 服务 [{}]", service_id);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+}
+
+/// 删除 MCP 服务配置
+pub async fn delete_mcp_service(
+    State(state): State<Arc<AppState>>,
+    AxumPath(service_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let mut config = load_config_or_err!(state);
+
+    let idx = match config.mcp_services.iter().position(|s| s.id == service_id) {
+        Some(i) => i,
+        None => {
+            return not_found(format!("未找到要删除的 MCP 服务: {}", service_id));
+        }
+    };
+
+    config.mcp_services.remove(idx);
+    save_config_or_err!(state, &config);
+    log::info!("成功删除 MCP 服务 [{}]", service_id);
+    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+}
+
+/// 获取特定 MCP 服务运行时已成功解析加载的工具明细
+pub async fn get_mcp_service_tools(
+    State(state): State<Arc<AppState>>,
+    AxumPath(service_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let gw_state = state.gateway.state.load();
+    let runtime_services = gw_state.mcp_registry.get_services_map();
+
+    let tools = match runtime_services.get(&service_id) {
+        Some(rt) => {
+            #[derive(serde::Serialize)]
+            struct ToolFrontendItem {
+                name: String,
+                description: String,
+                input_schema: serde_json::Value,
+            }
+
+            let items: Vec<ToolFrontendItem> = rt.tools.iter().map(|tool| {
+                ToolFrontendItem {
+                    name: tool.tool_name.clone(),
+                    description: tool.description.clone(),
+                    input_schema: serde_json::to_value(&tool.input_schema).unwrap_or_default(),
+                }
+            }).collect();
+            items
+        }
+        None => vec![],
+    };
+
+    (StatusCode::OK, Json(ApiResponse::success(tools))).into_response()
+}

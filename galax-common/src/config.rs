@@ -112,6 +112,9 @@ pub struct McpServiceConfig {
     /// 是否启用。
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// 描述信息。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// MCP 端点基础路径(可选,默认 `{path_prefix}/{id}`)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_path: Option<String>,

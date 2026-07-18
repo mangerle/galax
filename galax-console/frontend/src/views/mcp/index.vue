@@ -1,0 +1,279 @@
+<template>
+  <div>
+    <h3 style="margin-bottom: 24px; font-weight: bold">MCP 管理</h3>
+    <!-- 头部搜索表单 -->
+    <a-form :model="filterState" class="search-form">
+      <a-row :gutter="16" align="middle">
+        <a-col :span="5">
+          <a-input
+            v-model:value="filterState.name"
+            placeholder="服务 ID（例: petstore）"
+            allow-clear
+            @pressEnter="handleSearch"
+          />
+        </a-col>
+        <a-col :span="5">
+          <a-input
+            v-model:value="filterState.upstream"
+            placeholder="上游服务"
+            allow-clear
+            @pressEnter="handleSearch"
+          />
+        </a-col>
+        <a-col :span="4">
+          <a-select
+            v-model:value="filterState.enabled"
+            placeholder="是否启用"
+            allow-clear
+            style="width: 100%;"
+            @change="handleSearch"
+          >
+            <a-select-option :value="true">启用</a-select-option>
+            <a-select-option :value="false">禁用</a-select-option>
+          </a-select>
+        </a-col>
+        <a-col :span="10" style="text-align: right">
+          <a-space>
+            <a-button type="primary" @click="handleSearch">查询</a-button>
+            <a-button @click="handleReset">重置</a-button>
+            <a-button type="primary" @click="showAddDrawer">
+              添加 MCP 服务
+            </a-button>
+            <a-button @click="fetchMcpServices">
+              <template #icon><RedoOutlined /></template>
+            </a-button>
+          </a-space>
+        </a-col>
+      </a-row>
+    </a-form>
+
+    <!-- 列表数据表格 -->
+    <a-table
+      :loading="loading"
+      :dataSource="filteredDataSource"
+      :columns="columns"
+      rowKey="id"
+      bordered
+      :pagination="false"
+    >
+      <template #bodyCell="{ column, record }">
+        <!-- 服务 ID 超链接跳转详情 -->
+        <template v-if="column.key === 'id'">
+          <a @click="goDetail(record.id)" style="font-weight: bold;">{{ record.id }}</a>
+        </template>
+
+        <!-- 启用状态开关（可直接切换） -->
+        <template v-else-if="column.key === 'enabled'">
+          <a-switch
+            v-model:checked="record.enabled"
+            size="small"
+            @change="(checked: boolean) => handleToggleEnabled(record, checked)"
+          />
+        </template>
+
+        <!-- 上游服务 -->
+        <template v-else-if="column.key === 'upstream'">
+          <span v-if="record.upstream">{{ record.upstream }}</span>
+          <span v-else style="color: #bfbfbf;">未关联</span>
+        </template>
+
+        <!-- 规范来源 -->
+        <template v-else-if="column.key === 'source'">
+          {{ formatSource(record.openapi?.source) }}
+        </template>
+
+        <!-- 操作 -->
+        <template v-else-if="column.key === 'action'">
+          <a-space>
+            <a-button type="link" size="small" @click="goDetail(record.id)">详情</a-button>
+            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
+            <a-popconfirm
+              title="确定要删除这个 MCP 服务吗？"
+              ok-text="确定"
+              cancel-text="取消"
+              @confirm="handleDelete(record.id)"
+            >
+              <a-button type="link" danger size="small">删除</a-button>
+            </a-popconfirm>
+          </a-space>
+        </template>
+      </template>
+    </a-table>
+
+    <!-- 新建/编辑侧边栏抽屉组件 -->
+    <McpFormDrawer
+      :visible="drawerState.visible"
+      :mode="drawerState.mode"
+      :record="drawerState.record"
+      @close="closeDrawer"
+      @submit="handleDrawerSubmit"
+    />
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, onMounted, computed } from 'vue';
+import { useRouter } from 'vue-router';
+import { message } from 'ant-design-vue';
+import { RedoOutlined } from '@ant-design/icons-vue';
+import request from '../../utils/request';
+import McpFormDrawer from './components/McpFormDrawer.vue';
+
+const router = useRouter();
+const loading = ref(false);
+const dataSource = ref<any[]>([]);
+
+// 搜索过滤状态
+const filterState = ref({
+  name: '',
+  enabled: undefined as boolean | undefined,
+  upstream: ''
+});
+
+// 列表列定义
+const columns = [
+  { title: '服务 ID', dataIndex: 'id', key: 'id', width: '220px' },
+  { title: '上游服务', dataIndex: 'upstream', key: 'upstream', width: '220px' },
+  { title: '规范来源', key: 'source', ellipsis: true },
+  { title: '启用', dataIndex: 'enabled', key: 'enabled', width: '100px', align: 'center' },
+  { title: '操作', key: 'action', width: '220px', align: 'center' }
+];
+
+// 抽屉侧边栏状态
+const drawerState = ref({
+  visible: false,
+  mode: 'create' as 'create' | 'edit',
+  record: null as any
+});
+
+// 计算根据搜索条件过滤后的数据源
+const filteredDataSource = computed(() => {
+  return dataSource.value.filter(item => {
+    const matchesName = !filterState.value.name || item.id.toLowerCase().includes(filterState.value.name.toLowerCase());
+    const matchesEnabled = filterState.value.enabled === undefined || item.enabled === filterState.value.enabled;
+    const matchesUpstream = !filterState.value.upstream || (item.upstream && item.upstream.toLowerCase().includes(filterState.value.upstream.toLowerCase()));
+    return matchesName && matchesEnabled && matchesUpstream;
+  });
+});
+
+// 规范来源格式化展示
+const formatSource = (source: any) => {
+  if (!source) return '-';
+  if (source.type === 'local') return `本地: ${source.path}`;
+  if (source.type === 'remote') return `远程: ${source.url}`;
+  return '-';
+};
+
+// 获取 MCP 服务列表
+const fetchMcpServices = async () => {
+  loading.value = true;
+  try {
+    const res: any = await request.get('/mcp/services');
+    dataSource.value = res || [];
+  } catch (e: any) {
+    message.error('加载 MCP 服务列表失败: ' + (e.message || e));
+  } finally {
+    loading.value = false;
+  }
+};
+
+const handleSearch = () => {
+  // filteredDataSource 自动计算，此处无需额外动作
+};
+
+const handleReset = () => {
+  filterState.value = {
+    name: '',
+    enabled: undefined,
+    upstream: ''
+  };
+};
+
+// 切换启用状态（直接调 update 接口，复用列表 record 中的完整配置）
+const handleToggleEnabled = async (record: any, checked: boolean) => {
+  const payload = {
+    id: record.id,
+    enabled: checked,
+    base_path: record.base_path ?? null,
+    openapi: record.openapi,
+    upstream: record.upstream ?? null
+  };
+  try {
+    await request.put(`/mcp/services/${record.id}`, payload);
+    message.success(`已${checked ? '启用' : '禁用'} MCP 服务 [${record.id}]`);
+  } catch (e: any) {
+    // 失败回滚开关状态
+    record.enabled = !checked;
+    message.error('切换失败: ' + (e.message || e));
+  }
+};
+
+// 显示添加侧滑抽屉
+const showAddDrawer = () => {
+  drawerState.value = {
+    visible: true,
+    mode: 'create',
+    record: null
+  };
+};
+
+// 显示编辑侧滑抽屉
+const showEditDrawer = (record: any) => {
+  drawerState.value = {
+    visible: true,
+    mode: 'edit',
+    record
+  };
+};
+
+const closeDrawer = () => {
+  drawerState.value.visible = false;
+};
+
+// 抽屉提交处理
+const handleDrawerSubmit = async (submitData: any) => {
+  try {
+    if (drawerState.value.mode === 'edit') {
+      await request.put(`/mcp/services/${submitData.id}`, submitData);
+      message.success('更新 MCP 服务成功');
+    } else {
+      await request.post('/mcp/services', submitData);
+      message.success('添加 MCP 服务成功');
+    }
+    closeDrawer();
+    fetchMcpServices();
+  } catch (e: any) {
+    message.error('保存失败: ' + (e.message || e));
+  }
+};
+
+// 删除服务
+const handleDelete = async (id: string) => {
+  try {
+    await request.delete(`/mcp/services/${id}`);
+    message.success(`已成功删除 MCP 服务 [${id}]`);
+    fetchMcpServices();
+  } catch (e: any) {
+    message.error('删除失败: ' + (e.message || e));
+  }
+};
+
+// 跳转到集成详情页
+const goDetail = (id: string) => {
+  router.push({ path: '/mcp/detail', query: { id } });
+};
+
+onMounted(() => {
+  fetchMcpServices();
+});
+</script>
+
+<style scoped>
+.search-form {
+  background: #fafafa;
+  border: 1px solid #f0f0f0;
+  border-radius: 4px;
+  padding: 12px 16px;
+  margin-bottom: 24px;
+}
+</style>
