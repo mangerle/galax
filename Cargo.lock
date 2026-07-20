@@ -1103,6 +1103,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "galax-common",
  "galax-config",
  "galax-console-server",
  "galax-core",
@@ -1114,6 +1115,7 @@ dependencies = [
  "pingora",
  "prometheus",
  "serde_json",
+ "serde_yaml",
  "tokio",
  "tracing",
  "tracing-appender",

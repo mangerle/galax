@@ -5,7 +5,7 @@ use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 use tokio::sync::broadcast;
 
-use galax_config::DynamicConfigSpec;
+use galax_config::{ConfigEvent, DynamicConfigSpec};
 use galax_core::Gateway;
 
 /// 动态配置仓库后台服务。
@@ -18,7 +18,7 @@ use galax_core::Gateway;
 /// (空窗口期内请求 404,无路由匹配不碰 lb,链路成立)。
 ///
 /// **订阅顺序:先 subscribe() 后 load_config()**——先订阅保证区间内发生的变更
-/// 事件一定进入 broadcast 通道;第一阶段全量重建是幂等的,重复事件无害。
+/// 事件一定进入 broadcast 通道;全量重建是幂等的,重复事件无害。
 /// 反序会永久丢失区间内的变更(设计文档 §3.3/§5.1)。
 ///
 /// **启动失败语义(fail-fast)**:构造配置仓库、订阅事件、加载初始配置任一步失败,
@@ -27,9 +27,10 @@ use galax_core::Gateway;
 /// 单纯 `return` 会导致网关以空配置静默对外吐 404,正是本设计要避免的
 /// 「比启动失败更危险」的状态。
 ///
-/// **运行期语义(最终一致)**:收到事件(或 Lagged)→ load_config → apply_dynamic 全量重建
-/// (第一阶段,行为等价于原 watch 全量推送);加载失败仅 log 不退出,
-/// 网关保留旧配置继续服务流量,下一次事件/Lagged 仍可触发重试。
+/// **运行期语义(最终一致)**:收到事件 -> load_config -> apply_config_events
+/// 按事件类型增量重建(未涉及维度复用旧 state);Lagged -> load_config -> apply_dynamic
+/// 全量恢复(事件丢失时无法判断变化维度)。加载失败仅 log 不退出,网关保留旧配置
+/// 继续服务流量,下一次事件/Lagged 仍可触发重试。
 pub struct ConfigStoreService {
     gateway: Arc<Gateway>,
     spec: DynamicConfigSpec,
@@ -95,23 +96,23 @@ impl Service for ConfigStoreService {
         self.gateway.apply_dynamic(initial).await;
 
         // 4. 持续消费变更事件。
-        //    第一阶段:不关心具体哪条变了,收到任何事件(或 Lagged)统一 load_config + 全量重建,
-        //    行为与原 watch 全量推送等价。第二阶段(可选)按事件类型增量重建。
+        //    第二阶段:按 ConfigEvent 细粒度增量重建--未涉及维度复用旧 state(零拷贝),
+        //    仅重建变化部分;Lagged(事件丢失)走 apply_dynamic 全量恢复。
         loop {
             tokio::select! {
                 result = rx.recv() => {
                     match result {
-                        Ok(_events) => {
+                        Ok(events) => {
+                            // 第二阶段:按 ConfigEvent 细粒度增量重建,未涉及维度复用旧 state。
                             // 运行期加载失败仅 log:保留旧配置继续服务,下一次事件仍可触发重试
                             match store.load_config().await {
                                 Ok(config) => {
                                     log::info!(
-                                        "收到动态配置变更事件:routes={}, global_plugins={}, services={},全量重建",
-                                        config.routes.len(),
-                                        config.global_plugins.len(),
-                                        config.services.len()
+                                        "收到配置变更事件 {} 个:{},增量应用",
+                                        events.len(),
+                                        summarize_events(&events)
                                     );
-                                    self.gateway.apply_dynamic(config).await;
+                                    self.gateway.apply_config_events(config, &events).await;
                                 }
                                 Err(e) => log::error!("加载配置失败,保留旧配置继续服务: {:?}", e),
                             }
@@ -142,4 +143,31 @@ impl Service for ConfigStoreService {
     fn name(&self) -> &str {
         "ConfigStoreService"
     }
+}
+
+/// 将一批事件汇总为简短类型名列表,供变更日志输出「更新了什么」而非全量统计。
+///
+/// 如 `"DomainUpserted"` / `"RouteCreated, GlobalPluginUpserted"`。
+/// 增量重建日志应反映具体变化维度,而非 `routes=N` 这种与本次变更无关的全量计数。
+fn summarize_events(events: &[ConfigEvent]) -> String {
+    let names: Vec<&str> = events
+        .iter()
+        .map(|e| match e {
+            ConfigEvent::RouteCreated(_) => "RouteCreated",
+            ConfigEvent::RouteUpdated(_) => "RouteUpdated",
+            ConfigEvent::RouteDeleted(_) => "RouteDeleted",
+            ConfigEvent::GlobalPluginUpserted(_) => "GlobalPluginUpserted",
+            ConfigEvent::GlobalPluginDeleted(_) => "GlobalPluginDeleted",
+            ConfigEvent::ServiceUpserted(_, _) => "ServiceUpserted",
+            ConfigEvent::ServiceDeleted(_) => "ServiceDeleted",
+            ConfigEvent::CertificateUpserted(_) => "CertificateUpserted",
+            ConfigEvent::CertificateDeleted(_) => "CertificateDeleted",
+            ConfigEvent::DomainUpserted(_) => "DomainUpserted",
+            ConfigEvent::DomainDeleted(_) => "DomainDeleted",
+            ConfigEvent::McpServiceUpserted(_) => "McpServiceUpserted",
+            ConfigEvent::McpServiceDeleted(_) => "McpServiceDeleted",
+            ConfigEvent::FullReload(_) => "FullReload",
+        })
+        .collect();
+    names.join(", ")
 }

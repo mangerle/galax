@@ -31,3 +31,14 @@ http = { workspace = true }
 # MSVC 工具链下 mimalloc 与 Windows CRT 交互存在已知注意点,回退到系统默认分配器。
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 mimalloc = { workspace = true }
+
+[dev-dependencies]
+# 集成测试(tests/)需要独立访问配置仓库抽象与配置模型,galax 本身是纯 bin(无 lib),
+# 故通过 dev-dependencies 引入 galax-config / galax-common,在测试侧持同一 FileConfigStore
+# 对动态配置文件做 CRUD,驱动网关子进程的文件 watcher 热更新。
+galax-config = { path = "../galax-config" }
+galax-common = { path = "../galax-common" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+anyhow = { workspace = true }

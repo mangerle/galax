@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 
 use galax_config::DynamicConfig;
+use galax_config::ConfigEvent;
 use galax_config::TimeoutConfig;
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{GatewayPlugin, create_plugin};
@@ -382,6 +383,169 @@ impl Gateway {
             .await;
     }
 
+    /// 按 [`ConfigEvent`] 细粒度增量应用配置变更(第二阶段增量重建)。
+    ///
+    /// 与 [`apply_dynamic`](Self::apply_dynamic) 的全量重建不同,本方法按事件类型
+    /// 判断哪些维度需要重建,未涉及维度复用旧 state 的 `Arc`(零拷贝),仅重建变化部分:
+    /// - `route_registry` + `plugin_cache`:Route\* / GlobalPlugin\* / McpService\* / FullReload;
+    /// - `tls_cert_manager`:Certificate\* / Domain\* / FullReload;
+    /// - `mcp_registry`:McpService\* / FullReload;
+    /// - LB 策略 + health_check:Service\* / FullReload。
+    ///
+    /// 路由树仍为「全量构建 + `ArcSwap` 原子替换」(Radix Tree 不做原位增删),
+    /// 但仅在路由相关事件时才重建,Service 配置变更不再触发路由树重建。
+    ///
+    /// 并发语义与 [`apply_dynamic`] 一致:基于最新 `base_config` + `discovered_services`
+    /// 重建,与 [`replace_discovered_services`](Self::replace_discovered_services) 最终一致。
+    /// `Lagged` 仍走 [`apply_dynamic`] 全量恢复(事件丢失时无法判断变化维度)。
+    pub async fn apply_config_events(&self, config: DynamicConfig, events: &[ConfigEvent]) {
+        let discovered = self.discovered_services.load_full();
+        let base_routes_count = config.routes.len();
+        let config_arc = Arc::new(config);
+
+        let need_route = events.iter().any(|e| {
+            matches!(
+                e,
+                ConfigEvent::RouteCreated(_)
+                    | ConfigEvent::RouteUpdated(_)
+                    | ConfigEvent::RouteDeleted(_)
+                    | ConfigEvent::GlobalPluginUpserted(_)
+                    | ConfigEvent::GlobalPluginDeleted(_)
+                    | ConfigEvent::McpServiceUpserted(_)
+                    | ConfigEvent::McpServiceDeleted(_)
+                    | ConfigEvent::FullReload(_)
+            )
+        });
+        let need_tls = events.iter().any(|e| {
+            matches!(
+                e,
+                ConfigEvent::CertificateUpserted(_)
+                    | ConfigEvent::CertificateDeleted(_)
+                    | ConfigEvent::DomainUpserted(_)
+                    | ConfigEvent::DomainDeleted(_)
+                    | ConfigEvent::FullReload(_)
+            )
+        });
+        let need_mcp = events.iter().any(|e| {
+            matches!(
+                e,
+                ConfigEvent::McpServiceUpserted(_)
+                    | ConfigEvent::McpServiceDeleted(_)
+                    | ConfigEvent::FullReload(_)
+            )
+        });
+        let need_lb = events.iter().any(|e| {
+            matches!(
+                e,
+                ConfigEvent::ServiceUpserted(_, _)
+                    | ConfigEvent::ServiceDeleted(_)
+                    | ConfigEvent::FullReload(_)
+            )
+        });
+
+        // 预提取 LB 策略与健康检查配置(在 config_arc 进入重建任务前借用)
+        let new_policies: Option<HashMap<String, String>> = if need_lb {
+            Some(
+                config_arc
+                    .services
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.lb_policy.clone()))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let hc_configs: Option<HashMap<String, Option<galax_config::dynamic::HealthCheckConfig>>> =
+            if need_lb {
+                Some(
+                    config_arc
+                        .services
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.health_check.clone()))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
+        // 选择性重建 state(在 spawn_blocking 中:build_mcp_registry 可能同步 ureq 拉取远程 OpenAPI)
+        let prev = self.state.load_full();
+        let config_for_build = config_arc.clone();
+        let discovered_for_build = discovered.clone();
+        let default_paths_owned = self.default_cert_paths.clone();
+        let build_result = tokio::task::spawn_blocking(move || {
+            let default_paths = default_paths_owned
+                .as_ref()
+                .map(|(c, k)| (c.as_str(), k.as_str()));
+            try_rebuild_state_selective(
+                &config_for_build,
+                &discovered_for_build,
+                default_paths,
+                &prev,
+                need_route,
+                need_tls,
+                need_mcp,
+            )
+        })
+        .await;
+
+        let new_state = match build_result {
+            Ok(Ok(state)) => Arc::new(state),
+            Ok(Err(e)) => {
+                self.handle_rebuild_failure("动态配置(增量)", &e);
+                return;
+            }
+            Err(e) => {
+                self.handle_rebuild_failure(
+                    "动态配置(增量)",
+                    &anyhow::anyhow!("重建 state 任务 join 失败: {e}"),
+                );
+                return;
+            }
+        };
+
+        let merged_count = new_state.route_registry.get_routes().len();
+
+        // 原子提交:base 与 state 同步替换
+        self.base_config.store(config_arc);
+        self.state.store(new_state);
+
+        self.mark_ready();
+        crate::metrics::ROUTES_COUNT.set(merged_count as i64);
+
+        // 增量日志:只输出本次实际重建的维度,而非与本次变更无关的全量统计
+        let mut dims: Vec<&str> = Vec::new();
+        if need_route {
+            dims.push("路由树+插件缓存");
+        }
+        if need_tls {
+            dims.push("TLS证书管理器");
+        }
+        if need_mcp {
+            dims.push("MCP注册表");
+        }
+        if need_lb {
+            dims.push("LB策略+健康检查");
+        }
+        log::info!(
+            "网关状态已增量热更新:重建维度[{}],合并后路由总数 {} (base 显式 {} 条, 自动发现服务 {} 个)",
+            dims.join(","),
+            merged_count,
+            base_routes_count,
+            discovered.len(),
+        );
+
+        // LB 策略与健康检查热切换(仅在服务配置变更时)
+        if need_lb {
+            if let Some(policies) = new_policies {
+                self.lb_registry.apply_policies(policies).await;
+            }
+            if let Some(hc) = hc_configs {
+                self.lb_registry.apply_health_check_configs(hc).await;
+            }
+        }
+    }
+
     /// **全量替换** 服务发现衍生的服务名集合(非增量添加)。
     ///
     /// 命名刻意为 `replace_*`,以与"添加 / 追加"概念区分:
@@ -499,9 +663,8 @@ fn try_build_state(
     discovered: &HashSet<String>,
     default_cert_paths: Option<(&str, &str)>,
 ) -> Result<(GatewayState, usize)> {
-    let merged_routes = merge_routes(base, discovered);
-    let merged_count = merged_routes.len();
-    let registry = RouteRegistry::new(merged_routes)?;
+    let registry = build_route_registry(base, discovered)?;
+    let merged_count = registry.get_routes().len();
     let cache = build_plugin_cache(&registry, &base.global_plugins);
 
     // 初始化证书与域名管理器
@@ -520,6 +683,66 @@ fn try_build_state(
         },
         merged_count,
     ))
+}
+
+/// 构建 [`RouteRegistry`]:合并显式路由与服务发现兜底路由后注册到 matchit 树。
+///
+/// 抽出供 [`try_build_state`] 全量构建与 [`try_rebuild_state_selective`] 增量构建复用。
+fn build_route_registry(
+    base: &DynamicConfig,
+    discovered: &HashSet<String>,
+) -> Result<RouteRegistry> {
+    let merged_routes = merge_routes(base, discovered);
+    RouteRegistry::new(merged_routes)
+}
+
+/// 按 [`ConfigEvent`] 细粒度选择性重建 state(第二阶段增量重建核心)。
+///
+/// 未涉及的维度直接复用 `prev` 的 `Arc`(指针 clone,零拷贝),仅重建变化维度。
+/// 路由树仍为「全量构建 + 原子替换」--Radix Tree 不做原位增删,但只在路由相关
+/// 事件(Route*/GlobalPlugin*/McpService*)时才重建,Service 配置变更不再触发路由树重建。
+///
+/// 维度依赖:
+/// - `route_registry` + `plugin_cache`(耦合,plugin_cache 依赖路由插件):need_route;
+/// - `tls_cert_manager`:need_tls;
+/// - `mcp_registry`:need_mcp。
+fn try_rebuild_state_selective(
+    base: &DynamicConfig,
+    discovered: &HashSet<String>,
+    default_cert_paths: Option<(&str, &str)>,
+    prev: &GatewayState,
+    need_route: bool,
+    need_tls: bool,
+    need_mcp: bool,
+) -> Result<GatewayState> {
+    // route_registry 与 plugin_cache 耦合(plugin_cache 依赖路由插件),一同重建
+    let (route_registry, plugin_cache) = if need_route {
+        let registry = Arc::new(build_route_registry(base, discovered)?);
+        let cache = Arc::new(build_plugin_cache(&registry, &base.global_plugins));
+        (registry, cache)
+    } else {
+        (prev.route_registry.clone(), prev.plugin_cache.clone())
+    };
+    let tls_cert_manager = if need_tls {
+        Arc::new(crate::tls::TlsCertificateManager::new(
+            &base.certificates,
+            &base.domains,
+            default_cert_paths,
+        )?)
+    } else {
+        prev.tls_cert_manager.clone()
+    };
+    let mcp_registry = if need_mcp {
+        Arc::new(build_mcp_registry(&base.mcp_services)?)
+    } else {
+        prev.mcp_registry.clone()
+    };
+    Ok(GatewayState {
+        route_registry,
+        plugin_cache,
+        tls_cert_manager,
+        mcp_registry,
+    })
 }
 
 /// MCP 路由的统一 id:所有 mcp_services 共享一条 catch-all 路由(见 [`merge_routes`])。
@@ -900,6 +1123,68 @@ mod tests {
             mcp: Default::default(),
             mcp_services: vec![],
         }
+    }
+
+    /// 验证 [`try_rebuild_state_selective`] 的核心契约:
+    /// 未涉及维度的 `Arc` 原样复用(指针相等),涉及维度被重建(指针不同)。
+    /// 这是第二阶段增量重建「跳过未变维度」的直接证据。
+    #[test]
+    fn test_try_rebuild_state_selective_reuses_unchanged_dimensions() {
+        let route = RouteDefinition {
+            id: "r1".to_string(),
+            uri: "lb://svc".to_string(),
+            predicates: Predicates {
+                path: Some(vec!["/r/**".to_string()]),
+                ..Default::default()
+            },
+            plugins: vec![],
+            strip_prefix: None,
+            strip_index: None,
+            timeout: None,
+        };
+        let base = DynamicConfig {
+            routes: vec![route],
+            global_plugins: vec![],
+            services: BTreeMap::new(),
+            certificates: vec![],
+            domains: vec![],
+            mcp: Default::default(),
+            mcp_services: vec![],
+        };
+        let discovered = HashSet::new();
+        let (prev, _) = try_build_state(&base, &discovered, None).unwrap();
+        let prev_route = prev.route_registry.clone();
+        let prev_plugin = prev.plugin_cache.clone();
+        let prev_tls = prev.tls_cert_manager.clone();
+        let prev_mcp = prev.mcp_registry.clone();
+
+        // 仅重建 tls(need_tls=true):route/plugin/mcp 复用,tls 重建
+        let new = try_rebuild_state_selective(&base, &discovered, None, &prev, false, true, false)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&new.route_registry, &prev_route),
+            "未涉及路由维度应复用旧 Arc"
+        );
+        assert!(
+            Arc::ptr_eq(&new.plugin_cache, &prev_plugin),
+            "未涉及插件维度应复用旧 Arc"
+        );
+        assert!(
+            !Arc::ptr_eq(&new.tls_cert_manager, &prev_tls),
+            "涉及 TLS 维度应重建新 Arc"
+        );
+        assert!(
+            Arc::ptr_eq(&new.mcp_registry, &prev_mcp),
+            "未涉及 MCP 维度应复用旧 Arc"
+        );
+
+        // 重建路由(need_route=true):route/plugin 重建,tls/mcp 复用
+        let new2 = try_rebuild_state_selective(&base, &discovered, None, &prev, true, false, false)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&new2.route_registry, &prev_route));
+        assert!(!Arc::ptr_eq(&new2.plugin_cache, &prev_plugin));
+        assert!(Arc::ptr_eq(&new2.tls_cert_manager, &prev_tls));
+        assert!(Arc::ptr_eq(&new2.mcp_registry, &prev_mcp));
     }
 
     #[tokio::test]
