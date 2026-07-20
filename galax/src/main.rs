@@ -1,4 +1,4 @@
-mod config_source;
+mod config_store;
 mod dynamic_route;
 mod health_check;
 mod logging;
@@ -14,7 +14,7 @@ use pingora::server::Server;
 use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
-use config_source::ConfigSourceService;
+use config_store::ConfigStoreService;
 use dynamic_route::DynamicRouteDiscoveryService;
 use galax_config::{DynamicConfig, GatewayConfig};
 use galax_core::{Gateway, McpRefreshService};
@@ -139,10 +139,10 @@ fn main() -> Result<()> {
     info!("正在初始化 Galax 网关引擎...");
 
     // 2. 构建负载均衡器注册表:初始策略为空(discovery_client 由后台服务延迟注入,
-    //    策略由 ConfigSourceService 加载初始配置后经 apply_policies 热切换)。
+    //    策略由 ConfigStoreService 加载初始配置后经 apply_policies 热切换)。
     let lb_registry = Arc::new(LoadBalancerRegistry::new(std::collections::HashMap::new()));
 
-    // 3. 初始化网关引擎:以空配置启动。ConfigSourceService apply 初始配置后开始接受流量。
+    // 3. 初始化网关引擎:以空配置启动。ConfigStoreService apply 初始配置后开始接受流量。
     let default_cert_paths = if config.tls.enabled {
         Some((config.tls.cert.clone(), config.tls.key.clone()))
     } else {
@@ -165,8 +165,8 @@ fn main() -> Result<()> {
     server.bootstrap();
 
     setup_gateway_proxy(&mut server, &gateway, &config)?;
-    // 5. 注册动态配置源 + 路由自发现 + 健康检查后台服务
-    server.add_service(ConfigSourceService::new(
+    // 5. 注册动态配置仓库 + 路由自发现 + 健康检查后台服务
+    server.add_service(ConfigStoreService::new(
         gateway.clone(),
         config.dynamic_config.clone(),
     ));

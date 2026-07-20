@@ -11,6 +11,16 @@ pub struct RegexSpec {
     re: Regex,
 }
 
+// 编译后的 Regex 本身没有 PartialEq,相等性以原始 pattern 字符串为准
+// (pattern 相同 ⟺ 编译产物语义相同)。这是 RouteDefinition 等上层类型
+// derive(PartialEq) 的前提,也是配置 diff(见 crate::store::diff_configs)
+// 判断路由是否变更的依据。
+impl PartialEq for RegexSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
+}
+
 impl RegexSpec {
     /// 用正则字符串构造,非法时返回错误。供测试与编程式构造使用。
     pub fn new(pattern: &str) -> anyhow::Result<Self> {
@@ -51,7 +61,7 @@ impl<'de> Deserialize<'de> for RegexSpec {
 }
 
 /// 单个请求头的值匹配规则。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "match", content = "value", rename_all = "lowercase")]
 pub enum HeaderMatch {
     /// 精确相等
@@ -74,7 +84,7 @@ impl HeaderMatch {
 }
 
 /// 路由断言集合,对应 YAML 中 `predicates` 段。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Predicates {
     /// 路径模式列表,例如 `["/api/v1/**", "/api/v2/**"]`,多条 OR。

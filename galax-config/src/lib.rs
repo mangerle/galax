@@ -1,7 +1,7 @@
 //! galax-config:网关配置语义层。
 //!
 //! 统一承载启动配置([`startup`])、动态配置模型([`dynamic`])、
-//! 配置源抽象与实现([`source`])。数据面(gateway)与未来的控制面(console)
+//! 配置仓库抽象与实现([`store`])。数据面(gateway)与未来的控制面(console)
 //! 都通过此处的抽象访问配置,屏蔽底层是文件还是配置中心的差异。
 //!
 //! ## 命名说明
@@ -11,17 +11,20 @@
 //! snapshot,以免与监控系统中的「状态快照」概念混淆。
 
 pub mod dynamic;
-pub mod source;
 pub mod startup;
+pub mod store;
 
 pub use dynamic::{
     CertificateConfig, DomainConfig, DynamicConfig, DynamicConfigExt, HttpsMode, McpGlobalConfig,
     McpServiceConfig, OpenapiConfig, OpenapiLocation, ServiceConfig, UpstreamProtocol,
 };
 pub use galax_common::TimeoutConfig;
-pub use source::{ConfigSource, FileConfigSource, NacosConfigSource};
 pub use startup::{
     AdminConsoleConfig, AnsiMode, ConsoleAccount, ConsoleConfig, ConsoleTarget, DiscoveryConfig,
     DynamicConfigSpec, FileLogConfig, GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation,
     ObservabilityConfig, TimestampConfig, TlsConfig,
+};
+pub use store::{
+    ConfigEvent, ConfigModify, ConfigStore, FileConfigStore, NacosConfigStore, RouteModify,
+    diff_configs,
 };

@@ -1,8 +1,21 @@
 # ConfigStore 配置仓库重构设计
 
-> 状态：草案 v8（validate 下沉 galax-common、代码示例修正、MySQL 事务/校验补齐、MCP 全局配置说明）
+> 状态：草案 v9（评审修订：写路径收敛为 modify_all 原子入口并删除 save_config、新增 update_route_with；数据面示例对齐现有 fail-fast 语义与「先 subscribe 后 load」顺序；MySQL 全量写/行级写竞态与事件顺序修复；文件原子写；broadcast 语义与 PartialEq 等表述修正；各节与现有代码对齐）
 > 日期：2026-07-20
 > 关联模块：galax-common、galax-config、galax-console、galax（数据面）
+
+### v9 修订摘要（相对 v8）
+
+| # | 修订点 | 章节 |
+|---|--------|------|
+| 1 | 写路径收敛：删除 trait 的 `save_config()`，新增原子入口 `modify_all(Box<dyn FnOnce(&mut DynamicConfig) -> Result<()>>)`。理由：load→save 两阶段接口无法表达跨后端的 read-modify-write 原子性（File 要锁、DB 要事务），闭包入口天然是 object-safe，且默认 CRUD 实现委托 modify_all 后各后端无需再逐个覆盖 CRUD 即自动获得并发安全；闭包可返回 Err 使「先检查后写入」（严格 create）在所有后端上原子化 | §3.1 / §3.3 / §3.4 |
+| 2 | 新增 `update_route_with(id, 闭包)`：路由嵌套修改（如单插件启停）在后端保护域内原子完成，消除 handler 层「锁外读 → upsert」的丢失更新窗口 | §3.3 / §6.2 / §6.3 |
+| 3 | 数据面示例修正：`Service::start_service` 返回 `()` 不能用 `?`；启动阶段失败保留现有 `exit(1)` fail-fast（单纯 return 会让网关以空配置静默 404）；Lagged 恢复失败只 log 不退出循环；通道关闭补日志 | §5.1 |
+| 4 | 订阅顺序修正：**先 subscribe() 后 load_config()**（v8 trait 文档写反，按那个顺序会丢区间事件） | §3.3 / §5.1 |
+| 5 | MySQL 竞态修复：`modify_all` 在事务内持 `config_meta` 行锁（`SELECT ... FOR UPDATE`）做**事务内 read-modify-write**，与行级 CRUD（UPDATE config_meta 隐式行锁）互相串行，跨进程（多实例 Console）也安全；新增 `event_order` 本地锁保证「广播顺序 == 提交顺序」（第二阶段增量重建前置条件）；version 列如实定位为审计/未来乐观锁，不再宣称已实现乐观锁 | §7.2 / §7.3 |
+| 6 | File 原子写：同目录临时文件 + rename，修复 watcher 读半截文件问题（原为遗留问题，本次顺带修复） | §4.2 / §10 |
+| 7 | 表述修正：broadcast 不保证单个消费方不丢（正确性靠 Lagged→全量恢复兜底）；RouteDefinition 不能直接 derive(PartialEq)（RegexSpec 含无 PartialEq 的编译后 Regex）；问题 3 措辞（数据面现状是全量重建而非"自行 diff"）；删除不存在的 "watch_tx: OnceLock" 描述；P7 改为 mysql.rs；watcher 生命周期契约变更显式声明；Nacos 外部写者风险；MCP 行级校验分层 | §1.2 / §4.1 / §4.5 / §9 / §10 |
+| 8 | `domains.certificate_id` 外键由 `ON DELETE SET NULL` 改为 `ON DELETE RESTRICT`，与 File 后端全量校验语义统一（有域名引用时拒删证书） | §7.1 / §7.2 |
 
 ---
 
@@ -16,10 +29,10 @@ ConfigSource trait (galax-common/src/source.rs)：
 - save_config()  -> 全量覆盖写回
 
 实现：
-- FileConfigSource：单文件 YAML，notify 监听 + 300ms 防抖，整份读写。
-- NacosConfigSource：整份 data_id 推拉。
-- Console handlers：每个写操作都是 load_config -> 修改一条 -> save_config（全量 read-modify-write）。
-- 数据面 ConfigSourceService：收到 watch 推送后调用 gateway.apply_dynamic(整份配置) 全量重建。
+- FileConfigSource：结构体仅含 `path: PathBuf`；watcher 线程与 watch 通道在 `watch()` 内部创建，notify 监听父目录 + 300ms 防抖，内容级去重后整份推送；接收端全部 drop 后线程退出。
+- NacosConfigSource：整份 data_id 推拉；watch 通道由 SDK 回调驱动，接收端 drop 后注销 listener。
+- Console handlers：每个写操作都是 load_config -> 修改一条 -> save_config（全量 read-modify-write，无并发保护）。
+- 数据面 ConfigSourceService：启动阶段失败 fail-fast（exit(1)）；运行期收到 watch 推送后调用 gateway.apply_dynamic(整份配置) 全量重建，推送解析/加载失败仅 log 并保留旧配置。
 
 ### 1.2 核心问题
 
@@ -27,7 +40,7 @@ ConfigSource trait (galax-common/src/source.rs)：
 |---|------|------|
 | 1 | 读写粒度为整份文档 | 改一条路由要序列化/反序列化全部配置 |
 | 2 | 并发写无保护 | 两个 Console 请求同时 load->modify->save，后写覆盖先写（丢失更新） |
-| 3 | 变更通知无差异 | 数据面收到全量配置后需自行 diff 才知道哪条变了 |
+| 3 | 变更通知无差异 | 数据面收到通知只能全量重建，无差异事件可供增量重建使用 |
 | 4 | 扩展性不足 | 新增数据库后端（MySQL/Redis）时，整份文档接口无法发挥行级 CRUD 优势 |
 | 5 | 配置模型无版本 | 新增字段靠 serde(default) 兜底，无迁移机制 |
 
@@ -36,7 +49,7 @@ ConfigSource trait (galax-common/src/source.rs)：
 ## 2. 设计目标
 
 1. 单条 CRUD：Console 及未来控制面可以按实体粒度增删改查，无需全量读写。
-2. 并发安全：写操作串行化（File 后端用 Mutex，DB 后端用行锁/事务）。
+2. 并发安全：所有写操作统一走 `modify_all` 原子入口或细粒度 CRUD——File 后端全程 Mutex，Nacos 后端本地锁横跨 get→publish，DB 后端事务 + `config_meta` 全局行锁——read-modify-write 全程无竞态，跨进程（多实例 Console + MySQL）同样安全。
 3. 细粒度事件：数据面订阅 ConfigEvent，可按需增量重建。
 4. 单一 trait：用一个 ConfigStore 替代现有 ConfigSource，不保留两个 trait。
 5. 单一通知通道：只保留 subscribe()，去掉 watch()，消除语义重复。
@@ -44,18 +57,26 @@ ConfigSource trait (galax-common/src/source.rs)：
 
 ---
 
-## 3. 核心设计：单 trait + 单通知通道
+## 3. 核心设计：单 trait + 单通知通道 + 原子写入口
 
 ### 3.1 设计决策
 
 1. 不保留 ConfigSource + ConfigStore 两个 trait，直接演进为唯一的 ConfigStore。
 2. 不保留 watch() + subscribe() 两个通知方法，只保留 subscribe()。
+3. 不保留 load→save 两阶段写接口，写操作统一走原子闭包入口 `modify_all`（删除 trait 上的 `save_config`）。
 
 去掉 watch() 的理由：
 - subscribe() 是 watch() 的严格超集：FullReload(DynamicConfig) 事件等价于 watch() 的全量推送。
 - 保留两个通知方法意味着后端要维护两条通道、两份推送逻辑，无实际收益。
 - 数据面第一阶段收到任何事件后 load_config + 全量重建，行为与原 watch() 完全一致。
 - 第二阶段做增量重建时，按事件类型分发即可，接口不用改。
+
+用 modify_all 替代 save_config 的理由：
+- **并发正确性**：save_config 只是「写」一半，调用方在锁外 load→改→save，任何后端都无法阻止两个调用方的 read-modify-write 交错（v8 的默认 CRUD 实现即此问题；MySQL 全量写与行级 CRUD 之间同样会丢更新）。闭包入口把「读-改-校验-写」整体交给后端在其保护域（File 写锁 / Nacos 本地锁 / MySQL 事务+行锁）内执行，原子性由后端保证。
+- **闭包可失败**：`FnOnce(&mut DynamicConfig) -> Result<()>`，闭包返回 Err 则整体不落盘——「严格 create（拒绝重复 id）」等先检查后写入的场景在所有后端上都是原子的，无需各后端额外加方法。
+- **默认实现天然安全**：CRUD 默认实现委托 modify_all，后端只要实现 `load_config / modify_all / subscribe` 三个方法就自动获得并发安全的 CRUD；DB 后端可按需覆盖细粒度方法走行级路径。v8 要求「File/Nacos 必须覆盖全部 CRUD 方法」的负担随之消失。
+- **object-safe**：ConfigStore 要以 `Arc<dyn ConfigStore>` 使用，泛型方法（`F: FnOnce`）不是 object-safe 的，因此闭包统一装箱为 `Box<dyn FnOnce(...) + Send>`。
+- 全量覆盖写（导入/恢复）用 `modify_all(|c| { *c = imported; Ok(()) })` 表达，无需独立方法。
 
 ### 3.2 ConfigEvent（细粒度变更事件）
 
@@ -96,49 +117,69 @@ pub enum ConfigEvent {
     /// MCP 服务删除
     McpServiceDeleted(String),
 
-    /// 全量重载兜底（首次启动、diff 失败、MCP 全局配置变更等）
+    /// 全量重载兜底（MCP 全局配置变更、modify_all 全量写入、diff 基线不可用等）
     FullReload(DynamicConfig),
 }
 ```
 
-### 3.3 ConfigStore trait（唯一 trait，唯一通知通道）
+### 3.3 ConfigStore trait（唯一 trait，唯一通知通道，唯一写入口）
 
 位置：galax-common/src/store.rs
 
 ```rust
 use tokio::sync::broadcast;
 
+/// 对象安全的配置修改闭包。
+/// ConfigStore 需支持 `Arc<dyn ConfigStore>` 对象分发，泛型方法不是 object-safe 的，
+/// 因此修改闭包统一装箱。闭包返回 Err -> 本次写入整体放弃（任何后端都不落盘）。
+pub type ConfigModify<'a> = Box<dyn FnOnce(&mut DynamicConfig) -> Result<()> + Send + 'a>;
+
+/// 对象安全的单路由原位修改闭包（路由级嵌套修改，如插件启停）。
+pub type RouteModify<'a> = Box<dyn FnOnce(&mut RouteDefinition) -> Result<()> + Send + 'a>;
+
 #[async_trait]
 pub trait ConfigStore: Send + Sync {
-    // ==================== 全量读写 ====================
+    // ==================== 全量读 ====================
 
     /// 拉取最新的完整动态配置内容。
     async fn load_config(&self) -> Result<DynamicConfig>;
 
-    /// 【内部方法】将更新后的完整动态配置持久化写回到配置源。
-    /// 仅供 CRUD 默认实现内部调用，Console / 数据面禁止直接使用。
-    /// 外部写操作一律通过 CRUD 方法进行。
-    /// 实现方必须在写入前调用 config.validate() 做语义校验。
-    async fn save_config(&self, config: &DynamicConfig) -> Result<()> {
+    // ==================== 原子写（唯一入口） ====================
+
+    /// 在后端并发保护下执行原子的「读-改-校验-写」。
+    ///
+    /// 后端保证闭包在其保护域内执行：
+    /// - File：全程持有写锁，load -> 闭包 -> validate -> 原子落盘；
+    /// - Nacos：本地写锁横跨 get_config -> 闭包 -> validate -> publish_config；
+    /// - MySQL：单事务 + config_meta 行锁（SELECT ... FOR UPDATE），事务内读全量 ->
+    ///   闭包 -> 全量 validate（含交叉校验）-> 事务内全量写回 -> 版本自增 -> 提交。
+    ///
+    /// 闭包返回 Ok 且 config.validate() 通过才持久化；闭包返回 Err 则整体放弃，
+    /// 什么都不写（可据此实现「存在即报错」的严格 create 等先检查后写入语义）。
+    /// 校验只在后端实现内发生一次（闭包之后、落盘之前），默认 CRUD 不再重复校验。
+    ///
+    /// 这是唯一的全量写入口，所有默认 CRUD 实现均委托此方法。
+    /// 只读后端可保留默认实现（直接 bail）。
+    async fn modify_all(&self, _modify: ConfigModify<'_>) -> Result<()> {
         anyhow::bail!("当前配置源不支持写入操作")
     }
 
     // ==================== 变更通知（唯一通道） ====================
 
-    /// 订阅配置变更事件流。
+    /// 订阅配置变更事件流。必填方法，每个后端必须实现。本方法不推送当前状态。
     ///
-    /// 使用 broadcast 通道，保证每条事件都被所有消费方收到，不会因慢消费而丢失。
-    /// 消费方落后过多时会收到 RecvError::Lagged(n)，此时应 load_config 全量恢复。
+    /// broadcast 通道：事件会投递给所有消费方；但通道缓冲有限（建议 64 批），
+    /// 消费方落后过多时其未消费的早期事件会被覆盖，收到 RecvError::Lagged(n)——
+    /// broadcast 并不保证单个消费方不丢事件，正确性由消费方契约
+    /// 「Lagged -> load_config 全量恢复」兜底。
     ///
-    /// 数据面第一阶段：收到任何事件 -> load_config -> apply_dynamic（全量重建）。
-    /// 数据面第二阶段：按事件类型分发，增量重建。
-    ///
-    /// 必填方法，每个后端必须实现。本方法不推送当前状态，
-    /// 消费方必须先调 load_config() 获取初始配置，再调 subscribe() 监听后续变更。
+    /// **使用顺序：先调 subscribe() 持有接收端，再调 load_config() 获取初始配置。**
+    /// 先订阅可保证区间内发生的变更事件一定进入通道（不丢）；第一阶段全量重建是幂等的，
+    /// 重复收到事件无害。反序（先 load 后 subscribe）会永久丢失区间内的变更。
     ///
     /// File 后端：内部 watcher 线程 diff 新旧配置，产出精确事件。
     /// Nacos 后端：收到 Nacos 推送后 diff 新旧配置，产出精确事件。
-    /// DB 后端：CRUD 写入时即时推送事件。
+    /// DB 后端：CRUD 写入提交后即时推送事件（广播顺序 == 提交顺序，见 §7.2）。
     async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>>;
 
     // ==================== 路由 CRUD ====================
@@ -146,140 +187,173 @@ pub trait ConfigStore: Send + Sync {
     /// 新增或更新一条路由（按 route.id 去重）。
     /// 返回 Ok(true) 表示新增，Ok(false) 表示更新。
     async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
-        let mut config = self.load_config().await?;
-        let is_new = if let Some(existing) = config.routes.iter_mut().find(|r| r.id == route.id) {
-            *existing = route;
-            false
-        } else {
-            config.routes.push(route);
-            true
-        };
-        config.validate()?;
-        self.save_config(&config).await?;
+        let mut is_new = false;
+        self.modify_all(Box::new(|config| {
+            if let Some(existing) = config.routes.iter_mut().find(|r| r.id == route.id) {
+                *existing = route;
+            } else {
+                config.routes.push(route);
+                is_new = true;
+            }
+            Ok(())
+        }))
+        .await?;
         Ok(is_new)
     }
 
     /// 删除指定 id 的路由。不存在时静默成功。
     async fn delete_route(&self, id: &str) -> Result<()> {
-        let mut config = self.load_config().await?;
-        config.routes.retain(|r| r.id != id);
-        config.validate()?;
-        self.save_config(&config).await
+        self.modify_all(Box::new(|config| {
+            config.routes.retain(|r| r.id != id);
+            Ok(())
+        }))
+        .await
+    }
+
+    /// 原位修改单条路由（路由插件启停等嵌套修改场景）。
+    ///
+    /// 闭包在后端保护域内执行（File：全程写锁；MySQL：行级 SELECT ... FOR UPDATE），
+    /// 「读出路由 -> 修改 -> 校验 -> 落盘」全程原子，杜绝 handler 在锁外读再 upsert
+    /// 引入的丢失更新。路由不存在时不写入，返回 Ok(false)。
+    /// 默认实现委托 modify_all（全量锁）；MySQL 后端覆盖为行级实现。
+    async fn update_route_with(&self, id: &str, modify: RouteModify<'_>) -> Result<bool> {
+        let mut found = false;
+        self.modify_all(Box::new(|config| {
+            if let Some(route) = config.routes.iter_mut().find(|r| r.id == id) {
+                modify(route)?;
+                found = true;
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(found)
     }
 
     // ==================== 全局插件 CRUD ====================
 
     /// 返回 Ok(true) 表示新增，Ok(false) 表示更新。
     async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> Result<bool> {
-        let mut config = self.load_config().await?;
-        let is_new = if let Some(existing) = config.global_plugins.iter_mut().find(|p| p.name == plugin.name) {
-            *existing = plugin;
-            false
-        } else {
-            config.global_plugins.push(plugin);
-            true
-        };
-        config.validate()?;
-        self.save_config(&config).await?;
+        let mut is_new = false;
+        self.modify_all(Box::new(|config| {
+            if let Some(existing) = config.global_plugins.iter_mut().find(|p| p.name == plugin.name)
+            {
+                *existing = plugin;
+            } else {
+                config.global_plugins.push(plugin);
+                is_new = true;
+            }
+            Ok(())
+        }))
+        .await?;
         Ok(is_new)
     }
 
     async fn delete_global_plugin(&self, name: &str) -> Result<()> {
-        let mut config = self.load_config().await?;
-        config.global_plugins.retain(|p| p.name != name);
-        config.validate()?;
-        self.save_config(&config).await
+        self.modify_all(Box::new(|config| {
+            config.global_plugins.retain(|p| p.name != name);
+            Ok(())
+        }))
+        .await
     }
 
     // ==================== 服务配置 CRUD ====================
 
     /// 返回 Ok(true) 表示新增，Ok(false) 表示更新。
     async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool> {
-        let mut config = self.load_config().await?;
-        let is_new = !config.services.contains_key(&name);
-        config.services.insert(name, service);
-        config.validate()?;
-        self.save_config(&config).await?;
+        let mut is_new = false;
+        self.modify_all(Box::new(|config| {
+            is_new = !config.services.contains_key(&name);
+            config.services.insert(name, service);
+            Ok(())
+        }))
+        .await?;
         Ok(is_new)
     }
 
     async fn delete_service(&self, name: &str) -> Result<()> {
-        let mut config = self.load_config().await?;
-        config.services.remove(name);
-        config.validate()?;
-        self.save_config(&config).await
+        self.modify_all(Box::new(|config| {
+            config.services.remove(name);
+            Ok(())
+        }))
+        .await
     }
 
     // ==================== 证书 CRUD ====================
 
     /// 返回 Ok(true) 表示新增，Ok(false) 表示更新。
     async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool> {
-        let mut config = self.load_config().await?;
-        let is_new = if let Some(existing) = config.certificates.iter_mut().find(|c| c.id == cert.id) {
-            *existing = cert;
-            false
-        } else {
-            config.certificates.push(cert);
-            true
-        };
-        config.validate()?;
-        self.save_config(&config).await?;
+        let mut is_new = false;
+        self.modify_all(Box::new(|config| {
+            if let Some(existing) = config.certificates.iter_mut().find(|c| c.id == cert.id) {
+                *existing = cert;
+            } else {
+                config.certificates.push(cert);
+                is_new = true;
+            }
+            Ok(())
+        }))
+        .await?;
         Ok(is_new)
     }
 
     async fn delete_certificate(&self, id: &str) -> Result<()> {
-        let mut config = self.load_config().await?;
-        config.certificates.retain(|c| c.id != id);
-        config.validate()?;
-        self.save_config(&config).await
+        self.modify_all(Box::new(|config| {
+            config.certificates.retain(|c| c.id != id);
+            Ok(())
+        }))
+        .await
     }
 
     // ==================== 域名 CRUD ====================
 
     /// 返回 Ok(true) 表示新增，Ok(false) 表示更新。
     async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool> {
-        let mut config = self.load_config().await?;
-        let is_new = if let Some(existing) = config.domains.iter_mut().find(|d| d.host == domain.host) {
-            *existing = domain;
-            false
-        } else {
-            config.domains.push(domain);
-            true
-        };
-        config.validate()?;
-        self.save_config(&config).await?;
+        let mut is_new = false;
+        self.modify_all(Box::new(|config| {
+            if let Some(existing) = config.domains.iter_mut().find(|d| d.host == domain.host) {
+                *existing = domain;
+            } else {
+                config.domains.push(domain);
+                is_new = true;
+            }
+            Ok(())
+        }))
+        .await?;
         Ok(is_new)
     }
 
     async fn delete_domain(&self, host: &str) -> Result<()> {
-        let mut config = self.load_config().await?;
-        config.domains.retain(|d| d.host != host);
-        config.validate()?;
-        self.save_config(&config).await
+        self.modify_all(Box::new(|config| {
+            config.domains.retain(|d| d.host != host);
+            Ok(())
+        }))
+        .await
     }
 
     // ==================== MCP 服务 CRUD ====================
 
     /// 返回 Ok(true) 表示新增，Ok(false) 表示更新。
     async fn upsert_mcp_service(&self, service: McpServiceConfig) -> Result<bool> {
-        let mut config = self.load_config().await?;
-        let is_new = if let Some(existing) = config.mcp_services.iter_mut().find(|s| s.id == service.id) {
-            *existing = service;
-            false
-        } else {
-            config.mcp_services.push(service);
-            true
-        };
-        config.validate()?;
-        self.save_config(&config).await?;
+        let mut is_new = false;
+        self.modify_all(Box::new(|config| {
+            if let Some(existing) = config.mcp_services.iter_mut().find(|s| s.id == service.id) {
+                *existing = service;
+            } else {
+                config.mcp_services.push(service);
+                is_new = true;
+            }
+            Ok(())
+        }))
+        .await?;
         Ok(is_new)
     }
 
     async fn delete_mcp_service(&self, id: &str) -> Result<()> {
-        let mut config = self.load_config().await?;
-        config.mcp_services.retain(|s| s.id != id);
-        config.validate()?;
-        self.save_config(&config).await
+        self.modify_all(Box::new(|config| {
+            config.mcp_services.retain(|s| s.id != id);
+            Ok(())
+        }))
+        .await
     }
 }
 ```
@@ -287,12 +361,14 @@ pub trait ConfigStore: Send + Sync {
 设计要点：
 - 唯一 trait，不再有 ConfigSource。
 - 唯一通知通道 subscribe()，不再有 watch()。
-- 全量接口只保留 load_config / save_config（读/写）。
-- 所有 CRUD 方法提供默认实现（load -> modify -> validate -> save）。注意：默认实现的 load 与 save 之间无锁保护，仅适用于无并发写场景；File / Nacos 后端必须覆盖全部 CRUD 方法，通过 locked_modify 全程持锁保证 read-modify-write 原子性。
-- validate() 须下沉为 galax-common 中 DynamicConfig 的 inherent method（原在 galax-config 的 DynamicConfigExt trait 中），否则 trait 默认实现跨 crate 不可达、编译不过。
-- subscribe() 使用 broadcast 通道，事件不丢失。必填方法，不推送当前状态。
+- 唯一写入口 modify_all()，不再有 save_config()。全量接口只剩 load_config（读）。
+- 所有 CRUD 方法提供默认实现（委托 modify_all），**默认实现即并发安全**：后端只要实现 load_config / modify_all / subscribe 即可；DB 后端可覆盖细粒度方法走行级路径提升效率。
+- update_route_with() 为路由嵌套修改提供原子入口，默认委托 modify_all，MySQL 覆盖为行锁实现。
+- 校验单层化：validate() 只在各后端 modify_all / 细粒度覆盖实现内部调用一次（闭包之后、落盘之前），默认 CRUD 不重复校验。
+- validate() 须下沉为 galax-common 中 DynamicConfig 的 inherent method（原在 galax-config 的 DynamicConfigExt trait 中），否则 trait 默认实现跨 crate 不可达、编译不过。galax-common 已依赖 anyhow / tokio / galax-mcp，modify_all 与 broadcast 无需新增依赖；parse_yaml 依赖 serde_yaml，保留在 galax-config。
+- 实体级校验子集（id/uri 非空、MCP 保留字/下划线/OpenAPI 来源非空等不需要全量配置的规则）随 validate() 一并下沉并拆为独立函数（如 `validate_route_entity` / `validate_mcp_entity`），供 MySQL 行级 CRUD 在 store 层调用；交叉校验（域名引用证书、base_path 冲突、upstream 存在性）只在 modify_all 全量路径执行（见 §7.2）。
+- subscribe() 必填，不推送当前状态；消费方**先 subscribe 后 load_config**。
 - upsert_route 返回 bool 区分新增/更新。
-- save_config 约定实现方必须 validate()。
 
 ---
 
@@ -300,25 +376,26 @@ pub trait ConfigStore: Send + Sync {
 
 
 ```
-ConfigStore: Send + Sync
-├── load_config()          // 全量读
-├── save_config()          // 【内部】全量写（必须 validate，外部禁止直接调用）
+ConfigStore: Send + Sync（object-safe，可作为 Arc<dyn ConfigStore>）
+├── load_config()          // 全量读（必填）
+├── modify_all(闭包)        // 全量原子 read-modify-write（唯一写入口；只读后端默认 bail）
 ├── subscribe()            // 唯一通知通道（broadcast<Vec<ConfigEvent>>，必填）
-├── upsert_route()         // 路由 CRUD（返回 is_new）
+├── upsert_route()         // 路由 CRUD（默认委托 modify_all；DB 后端可覆盖为行级）
 ├── delete_route()
-├── upsert_global_plugin() // 全局插件 CRUD（返回 is_new）
+├── update_route_with()    // 单路由原位修改（插件嵌套修改；默认委托 modify_all，MySQL 覆盖为行锁）
+├── upsert_global_plugin() // 全局插件 CRUD
 ├── delete_global_plugin()
-├── upsert_service()       // 服务配置 CRUD（返回 is_new）
+├── upsert_service()       // 服务配置 CRUD
 ├── delete_service()
-├── upsert_certificate()   // 证书 CRUD（返回 is_new）
+├── upsert_certificate()   // 证书 CRUD
 ├── delete_certificate()
-├── upsert_domain()        // 域名 CRUD（返回 is_new）
+├── upsert_domain()        // 域名 CRUD
 ├── delete_domain()
-├── upsert_mcp_service()   // MCP 服务 CRUD（返回 is_new）
+├── upsert_mcp_service()   // MCP 服务 CRUD
 └── delete_mcp_service()
 ```
 
-> **MCP 全局配置说明**：当前 trait 未提供 MCP 全局配置（`McpGlobalConfig`：path_prefix / sse_endpoint_mode / response_buffer_limit）和 MCP 全局插件（`mcp.plugins`）的 CRUD 方法。Console 目前也无此 API，该配置仅通过 YAML 文件设置。MySQL 已预留 `mcp_global` 和 `mcp_global_plugins` 表，待未来 Console 需要时再增加对应 CRUD 方法（P8 阶段）。
+> **MCP 全局配置说明**：当前 trait 未提供 MCP 全局配置（`McpGlobalConfig`：path_prefix / sse_endpoint_mode / response_buffer_limit）和 MCP 全局插件（`mcp.plugins`）的 CRUD 方法。Console 目前也无此 API，该配置仅通过 YAML 文件设置。MySQL 已预留 `mcp_global` 和 `mcp_global_plugins` 表，待未来 Console 需要时再增加对应 CRUD 方法（P8 阶段为候选）。
 
 ---
 
@@ -329,37 +406,40 @@ ConfigStore: Send + Sync
 ```rust
 pub struct FileConfigStore {
     path: PathBuf,
-    /// 写操作互斥锁，保证 read-modify-write 原子性
+    /// 写操作互斥锁，保证 read-modify-write 原子性（tokio::sync::Mutex）
     write_lock: Mutex<()>,
-    /// 事件广播通道（subscribe 复用，只初始化一次）
+    /// 事件广播通道（构造时 broadcast::channel(64) 创建一次，subscribe 复用）
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
 }
 ```
 
-注：结构体从 FileConfigSource 重命名为 FileConfigStore。
-去掉了 watch_tx: OnceLock 字段——不再需要 watch 通道。
+注：结构体从 FileConfigSource 重命名为 FileConfigStore。现有 FileConfigSource 仅有 `path` 一个字段，watcher 线程与 watch 通道都在 `watch()` 内部创建；新设计中 watcher 在构造时启动一次（见 §4.4），通道改为 broadcast。
 
-### 4.2 核心辅助方法
+### 4.2 核心辅助方法：原子写
 
 ```rust
 impl FileConfigStore {
-    /// 在写锁保护下执行 read-modify-write 原子操作（内部辅助方法）。
-    /// 锁横跨整个 load -> modify -> validate -> write 周期，杜绝并发丢失更新。
-    /// 所有 CRUD 覆盖方法均通过此方法串行化。
-    async fn locked_modify<F>(&self, modify: F) -> Result<()>
-    where
-        F: FnOnce(&mut DynamicConfig),
-    {
-        let _guard = self.write_lock.lock().await;
-        let mut config = Self::load_from_path(&self.path)?;
-        modify(&mut config);
-        config.validate().context("修改后配置语义校验失败")?;
-        let content = serde_yaml::to_string(&config)?;
-        std::fs::write(&self.path, content)?;
+    /// 原子写回配置：先写同目录临时文件，再 rename 覆盖目标。
+    /// rename(2) 在 Linux 上是原子的，杜绝 watcher 线程读到半截文件
+    /// （v8 及之前直接用 std::fs::write，大文件写入期间 watcher 可能读到不完整 YAML）。
+    /// 临时文件与目标同目录，保证 rename 不跨文件系统；watcher 监听父目录，
+    /// rename 事件同样会被捕获。
+    fn write_atomic(path: &Path, content: &str) -> Result<()> {
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("配置文件路径 {:?} 无文件名", path))?
+            .to_string_lossy();
+        let tmp = path.with_file_name(format!(".{}.tmp", file_name));
+        std::fs::write(&tmp, content)
+            .with_context(|| format!("写入临时配置文件 {:?} 失败", tmp))?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("原子替换配置文件 {:?} 失败", path))?;
         Ok(())
     }
 }
 ```
+
+v8 的 `locked_modify` 私有辅助方法不再需要——其语义（全程持锁的 read-modify-write）已提升为 trait 方法 `modify_all`，见 §4.3。
 
 ### 4.3 ConfigStore 实现
 
@@ -370,11 +450,14 @@ impl ConfigStore for FileConfigStore {
         Self::load_from_path(&self.path)
     }
 
-    async fn save_config(&self, config: &DynamicConfig) -> Result<()> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+        // 锁横跨整个 load -> 闭包 -> validate -> write 周期，杜绝并发丢失更新
         let _guard = self.write_lock.lock().await;
-        config.validate().context("保存配置前进行语义校验失败")?;
-        let content = serde_yaml::to_string(config)?;
-        std::fs::write(&self.path, content)?;
+        let mut config = Self::load_from_path(&self.path)?;
+        modify(&mut config).context("修改配置失败")?;
+        config.validate().context("修改后配置语义校验失败")?;
+        let content = serde_yaml::to_string(&config)?;
+        Self::write_atomic(&self.path, &content)?;
         Ok(())
     }
 
@@ -382,31 +465,8 @@ impl ConfigStore for FileConfigStore {
         Ok(self.event_tx.subscribe())
     }
 
-    // CRUD 方法全部覆盖，通过 locked_modify 保证锁横跨整个 read-modify-write 周期。
-    // 不使用 trait 默认实现（默认实现的 load 和 save 之间无锁，并发会丢失更新）。
-
-    async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
-        let mut is_new = false;
-        self.locked_modify(|config| {
-            if let Some(existing) = config.routes.iter_mut().find(|r| r.id == route.id) {
-                *existing = route;
-            } else {
-                config.routes.push(route);
-                is_new = true;
-            }
-        }).await?;
-        Ok(is_new)
-    }
-
-    async fn delete_route(&self, id: &str) -> Result<()> {
-        self.locked_modify(|config| {
-            config.routes.retain(|r| r.id != id);
-        }).await
-    }
-
-    // upsert_global_plugin / delete_global_plugin / upsert_service / delete_service
-    // upsert_certificate / delete_certificate / upsert_domain / delete_domain
-    // upsert_mcp_service / delete_mcp_service 同理，均通过 locked_modify 串行化。
+    // CRUD 方法无需覆盖：默认实现全部委托 modify_all，
+    // 在写锁保护下天然具备 read-modify-write 原子性。
 }
 ```
 
@@ -422,18 +482,21 @@ impl FileConfigStore {
         std::thread::Builder::new()
             .name("galax-cfg-watcher".into())
             .spawn(move || {
-                // notify + 300ms 防抖（保持原有逻辑）
+                // notify 监听父目录 + 300ms 防抖（保持原有逻辑）
                 let mut prev: DynamicConfig = Self::load_from_path(&path).unwrap_or_default();
 
                 loop {
                     // 等待文件变更事件（debounce 后）...
                     let new = match Self::load_from_path(&path) {
                         Ok(c) => c,
+                        // 解析失败（如外部写入非法 YAML）：仅 log，prev 不更新，
+                        // 数据面保留旧配置；下次成功加载时 diff 的是累积变更，事件仍正确
                         Err(e) => { log::error!("热重载失败: {:?}", e); continue; }
                     };
                     let events = diff_configs(&prev, &new);
                     prev = new;
                     if !events.is_empty() {
+                        // send 返回 Err 仅表示当前没有接收方，线程不退出（见 §10 生命周期说明）
                         let _ = event_tx.send(events);
                     }
                 }
@@ -443,13 +506,15 @@ impl FileConfigStore {
 }
 ```
 
+**生命周期契约变更**：现有实现在所有接收端 drop 后退出 watcher 线程（File）/注销 listener（Nacos），新设计改为 watcher 随构造启动、随进程存活——broadcast::Sender::send 失败只表示当前无接收方，之后仍可能有新订阅者，线程不能退出。现有 file.rs 中依赖 `drop(rx)` 收尾的测试需要相应迁移（容忍线程留存或改为进程内统一清理）。Nacos 后端同理：listener 随 store 生命周期注册，不再随接收端 drop 注销。
+
 ### 4.5 diff_configs 逻辑
 
 逐实体类型对比（按 key 匹配）：
 
 | 实体 | Key | 相等判断 |
 |------|-----|----------|
-| Route | id | 手动比较各字段（未 derive PartialEq） |
+| Route | id | 手动比较各字段（RegexSpec 比较原始 pattern 字符串；编译后的 Regex 无 PartialEq） |
 | PluginDefinition | name | 已 derive PartialEq |
 | ServiceConfig | BTreeMap key | serde_json 序列化比较 |
 | CertificateConfig | id | 已 derive PartialEq |
@@ -461,13 +526,17 @@ Route 事件区分新增/更新：
 - 新旧都有但内容不同 -> RouteUpdated
 - 旧配置中有、新配置中无 -> RouteDeleted
 
-退化规则：mcp 全局配置（McpGlobalConfig）变更时，清空细粒度事件，退化为 FullReload。
+退化规则：mcp 全局配置（McpGlobalConfig，含 mcp.plugins）变更时，清空细粒度事件，退化为 FullReload；初次加载即解析失败（prev 为默认空配置）后的首次成功加载同样退化为 FullReload，避免把整份配置误报为「全部新增」。
+
+后续如需 derive(PartialEq)：RouteDefinition 无法直接 derive——`Predicates → HeaderMatch::Regex(RegexSpec)` 含编译后的 `regex::Regex`（无 PartialEq 实现），须先为 RegexSpec 手写 PartialEq（比较 pattern 字符串）再逐层 derive；ServiceConfig 各字段均已有 PartialEq，可直接 derive。
 
 事件延迟语义：
-- CRUD 方法返回 Ok 后，数据面不会立即收到事件。
+- CRUD / modify_all 返回 Ok 后，数据面不会立即收到事件。
 - 事件由 watcher 线程在 debounce 周期（300ms）结束后 diff 并广播。
 - 300ms 内的多次写入会合并为一次事件批次（只 diff 最终状态）。
-- 这是最终一致模型，非强一致。Console 写入成功不代表数据面已生效。
+- 语义等价但格式不同的变更（如纯排版调整）diff 结果为空，不广播。
+- 这是最终一致模型，非强一致：Console 写入成功不代表数据面已生效；
+  但 Console 自身的后续读取直接读文件，read-your-writes 对 Console 成立。
 
 ---
 
@@ -477,11 +546,24 @@ Route 事件区分新增/更新：
 
 ```rust
 // ConfigStoreService::start_service
-let mut rx = store.subscribe().await?;
+//
+// 注意：Pingora 的 Service::start_service 返回 ()，函数体内不能用 `?`。
+// 启动阶段（构造 store / subscribe / 初始 load）失败必须沿用现有 fail_fast：
+// log::error! + std::process::exit(1)，交由 supervisor 重启。
+// 单纯 return 只结束 Service 自身，网关会以空配置静默对外吐 404——
+// 比启动失败更危险，正是现有 ConfigSourceService 明确规避的状态。
 
-// 初始加载
-let initial = store.load_config().await?;
-gateway.apply_dynamic(initial).await;
+// 先 subscribe 后 load：先订阅保证区间变更不丢；全量重建幂等，重复事件无害。
+let mut rx = match store.subscribe().await {
+    Ok(rx) => rx,
+    Err(e) => Self::fail_fast("订阅配置事件", e),
+};
+
+let initial = match store.load_config().await {
+    Ok(config) => config,
+    Err(e) => Self::fail_fast("加载初始配置", e),
+};
+self.gateway.apply_dynamic(initial).await;
 
 // 持续消费变更
 loop {
@@ -489,18 +571,26 @@ loop {
         result = rx.recv() => {
             match result {
                 Ok(_events) => {
-                    // 第一阶段：不关心具体哪条变了，统一全量重建
+                    // 第一阶段：不关心具体哪条变了，统一全量重建。
+                    // 运行期加载失败只 log、保留旧配置继续服务（与现有语义一致）。
                     match store.load_config().await {
-                        Ok(config) => gateway.apply_dynamic(config).await,
+                        Ok(config) => self.gateway.apply_dynamic(config).await,
                         Err(e) => log::error!("加载配置失败，保留旧配置继续服务: {:?}", e),
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     log::warn!("配置事件落后 {} 批，全量恢复", n);
-                    let config = store.load_config().await?;
-                    gateway.apply_dynamic(config).await;
+                    // 恢复失败也只 log 不退出循环：下一次事件/Lagged 仍可触发重试。
+                    // 若在此处退出循环，配置变更将永远不再被应用且无告警。
+                    match store.load_config().await {
+                        Ok(config) => self.gateway.apply_dynamic(config).await,
+                        Err(e) => log::error!("Lagged 恢复时加载配置失败，保留旧配置继续服务: {:?}", e),
+                    }
                 }
-                Err(_) => break, // 通道关闭
+                Err(broadcast::error::RecvError::Closed) => {
+                    log::warn!("配置事件通道已关闭，监听服务退出");
+                    break;
+                }
             }
         }
         _ = shutdown.changed() => {
@@ -527,6 +617,11 @@ Ok(events) => {
 }
 ```
 
+第二阶段前置条件——**事件顺序必须与写入提交顺序一致**，否则同一实体的两次更新可能以旧覆新（A 先提交、B 后提交，但 B 先广播、A 后广播，数据面最终停留在 A 的旧内容）。保证手段：
+- 进程内：MySQL 后端用 `event_order` 本地锁（持锁范围覆盖「事务提交 → 事件广播」，见 §7.2/§7.3），File/Nacos 后端的 watcher 单线程 diff 天然有序。
+- 多写者（多实例 Console 共享 MySQL）：进程间广播顺序无法协调，需要事件携带 version、消费方丢弃旧版本，或部署上约定单写者。
+- 批次内：File 后端的退化规则已保证细粒度事件与 FullReload 不会同批出现；消费方按批次顺序应用即可。
+
 ---
 
 ## 6. Console 迁移
@@ -537,10 +632,14 @@ Ok(events) => {
 pub struct AppState {
     pub config_store: Arc<dyn ConfigStore>,
     pub gateway: Arc<Gateway>,
+    pub lb_registry: Arc<LoadBalancerRegistry>,
+    pub system_info: Arc<SystemInfo>,
+    pub accounts: Vec<ConsoleAccount>,
     pub sessions: Arc<RwLock<HashMap<String, Session>>>,
-    pub system_info: SystemInfo,
 }
 ```
+
+（即现有 AppState 将 `config_source: Arc<dyn ConfigSource>` 替换为 `config_store: Arc<dyn ConfigStore>`，其余字段不变。）
 
 ### 6.2 Handler 迁移示例
 
@@ -564,17 +663,44 @@ pub async fn create_or_update_route(State(state): State<Arc<AppState>>, Json(pay
     state.config_store.upsert_route(new_route).await?;
 }
 
-// 如果业务上必须拒绝重复创建（严格 create 语义），前置检查：
+// 业务上必须拒绝重复创建（严格 create 语义）：闭包返回 Err -> modify_all 整体不落盘，
+// 「检查存在性 + 写入」在任何后端上都是原子的，无竞态窗口。
 pub async fn create_route_strict(State(state): State<Arc<AppState>>, Json(payload): Json<...>) {
-    let config = state.config_store.load_config().await?;
-    if config.routes.iter().any(|r| r.id == payload.id) {
-        return bad_request("路由 ID 已存在");
-    }
-    state.config_store.upsert_route(new_route).await?;
+    let new_route = frontend_to_route_def(&payload)?;
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if config.routes.iter().any(|r| r.id == new_route.id) {
+                anyhow::bail!("路由 ID [{}] 已存在", new_route.id);
+            }
+            config.routes.push(new_route);
+            Ok(())
+        }))
+        .await;
+    // 错误区分：业务冲突（"已存在"，可按消息或自定义错误类型判别）-> bad_request；
+    // 其余（校验失败/IO 失败）-> 对应错误码。
+    ...
 }
-// 注：严格模式有极小概率竞态（两个请求同时通过检查），
-// 但 Console 为低频人工操作，实际不会发生。
-// 若需严格原子，File 后端可覆盖 create_route 在锁内判断。
+
+// 路由插件启停（嵌套修改）：闭包在后端保护域内执行（File 全程写锁 / MySQL 行级
+// SELECT ... FOR UPDATE），读-改-写全程原子。不再需要 handler 在锁外 load 路由
+// 再 upsert 整条路由——那个模式与并发 update_route 之间仍会丢失更新。
+pub async fn update_route_plugin(State(state): State<Arc<AppState>>, Json(payload): Json<...>) {
+    let found = state
+        .config_store
+        .update_route_with(&route_id, Box::new(move |route| {
+            route.plugins.retain(|p| p.name != plugin_name);
+            if payload.enabled {
+                route.plugins.push(PluginDefinition { name: plugin_name, args, order: payload.priority });
+            }
+            Ok(())
+        }))
+        .await?;
+    if !found {
+        return not_found(format!("未找到路由: {}", route_id));
+    }
+    ...
+}
 ```
 
 ### 6.3 迁移清单
@@ -583,13 +709,14 @@ pub async fn create_route_strict(State(state): State<Arc<AppState>>, Json(payloa
 |---------|--------|--------|
 | create_route / update_route | load + push/replace + save | upsert_route()（返回 is_new） |
 | delete_route | load + retain + save | delete_route(id) |
-| update_route_plugin | load + 嵌套修改 + save | upsert_route(整条路由) |
+| update_route_plugin | load + 嵌套修改 + save | update_route_with(id, 闭包)（读-改-写全程原子） |
 | update_service_config | load + insert + save | upsert_service(name, cfg) |
 | update_global_plugin | load + replace + save | upsert_global_plugin(plugin) |
 | create_domain / delete_domain | load + push/retain + save | upsert_domain() / delete_domain() |
 | create/delete_tls_certificate | 同上 | upsert_certificate() / delete_certificate() |
 | create/update/delete_mcp_service | 同上 | upsert_mcp_service() / delete_mcp_service() |
-| 多实体联合修改 | 多次 load + save | load_config + 手动修改 + save_config（极低频场景） |
+| 多实体联合修改 | 多次 load + save | modify_all(闭包)（全量原子 read-modify-write，闭包 Err -> 整体不落盘） |
+| 严格拒绝重复创建 | load + 检查 + save（有竞态窗口） | modify_all(闭包内检查，重复则 Err)（检查与写入同原子域） |
 
 ---
 
@@ -602,7 +729,7 @@ JSON 嵌套结构统一用 TEXT 列存储，应用层序列化/反序列化。
 
 ```sql
 -- ============================================================
--- 配置元信息（全局版本号，用于乐观锁）
+-- 配置元信息（全局版本号 + 全量写串行化行锁）
 -- ============================================================
 CREATE TABLE config_meta (
     meta_key    VARCHAR(64)  NOT NULL PRIMARY KEY,
@@ -675,7 +802,7 @@ CREATE TABLE domains (
     created_at     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     KEY idx_cert_id (certificate_id),
-    CONSTRAINT fk_domains_cert FOREIGN KEY (certificate_id) REFERENCES certificates(id) ON DELETE SET NULL
+    CONSTRAINT fk_domains_cert FOREIGN KEY (certificate_id) REFERENCES certificates(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- ============================================================
@@ -729,16 +856,17 @@ CREATE TABLE mcp_services (
 | 路由插件内联 routes.plugins 列 | 插件总是随路由整体读写，拆表增加 JOIN 无收益 |
 | global_plugins 独立建表 | 全局插件数量少，总是整体读写，无需内联到某张表 |
 | mcp_global 单行表 | 全局只有一份配置，单行表比 key-value 表更直观 |
-| 每张表带 version | 支持 UPDATE ... WHERE version = ? 乐观锁 |
-| config_meta 全局版本 | load_config 组装时可校验一致性 |
-| ON DELETE SET NULL (domains.certificate_id) | 删证书时域名回退到无证书状态 |
+| 写串行化模型 | 全量写（modify_all）先 `SELECT ... FROM config_meta FOR UPDATE` 取全局行锁，再在**同一事务内读全量 → 闭包 → validate → 写回 → 版本自增 → 提交**，读到的一定是加锁后的最新状态，杜绝 v8「写入锁外旧快照」的丢失更新。行级 CRUD 依赖行自身排他锁，且其 `UPDATE config_meta` 同样隐式取该行排他锁，因此与 modify_all 天然互斥。**跨进程（多实例 Console 共享 MySQL）同样安全**——行锁由 MySQL 跨连接仲裁 |
+| version 列定位 | 写相关表（routes/services/mcp_services）及 config_meta 的 version 用于审计追踪，并为未来多实例乐观锁预留；**当前写入正确性不依赖 version 比对**（依赖上述行锁串行化），不要误读为已实现乐观锁 |
+| ON DELETE RESTRICT (domains.certificate_id) | 与 File 后端全量校验语义统一：有域名引用证书时拒绝删除（File 后端 validate 即此行为）。若用 SET NULL，删证书会把域名静默降级为无证书，两个后端语义分叉。Console 需先解绑域名再删证书；store 层将 FK 违例映射为友好错误 |
+| MySQL 行级 CRUD 的校验分层 | 实体级校验（id/uri 非空、MCP 保留字/下划线、OpenAPI 来源非空等无需全量配置的规则）由下沉到 galax-common 的校验子集函数（validate_route_entity / validate_mcp_entity）在 store 层调用；交叉校验（base_path 前缀冲突、upstream 须在 services 声明）行级无法完成，依赖 Console handler 前置检查，modify_all 全量路径有 validate() 兜底。残留风险见 §10 |
+| 事件广播顺序 | 持 `event_order` 本地锁（Mutex<()>）覆盖「事务提交 → 事件广播」全程，保证进程内广播顺序 == 提交顺序（第二阶段增量重建的前置条件，见 §5.2）。多写者进程间无法协调，需事件携带 version 丢弃旧版本或约定单写者 |
+| rows_affected() 语义 | MySQL 连接不得启用 CLIENT_FOUND_ROWS 标志，否则 INSERT ... ON DUPLICATE KEY UPDATE 无实际变更时返回 1 而非 0，导致 is_new 误判。sqlx 默认不启用此标志，实现时确认连接参数。注：因 ON DUPLICATE KEY UPDATE 子句含 version = version + 1，更新分支总有字段变化，实际返回 1（INSERT）或 2（UPDATE） |
 | TINYINT(1) 代替 BOOLEAN | MySQL 5.7 的 BOOLEAN 是 TINYINT(1) 的别名，显式写更清晰 |
 | DATETIME 代替 TIMESTAMP | TIMESTAMP 有 2038 年上限且受时区影响，DATETIME 更稳定 |
 | AUTO_INCREMENT 代替 GENERATED ALWAYS AS IDENTITY | 后者是 MySQL 8.0.13+ / PG 10+ 语法 |
 | 避免 CHECK 约束 | MySQL 5.7 解析但忽略 CHECK，用应用层校验替代 |
 | 避免窗口函数 / CTE | MySQL 8.0+ 才支持 |
-| MySQL CRUD 不调用全量 validate() | 行级 CRUD 无法加载全量配置做交叉校验（如域名引用证书）。实体级校验（id 非空、uri 非空等）由 Console handler 前置完成；交叉校验依赖数据库约束（外键、NOT NULL）兑底。全量 validate() 仅在 save_config 内调用 |
-| rows_affected() 语义 | MySQL 连接不得启用 CLIENT_FOUND_ROWS 标志，否则 INSERT ... ON DUPLICATE KEY UPDATE 无实际变更时返回 1 而非 0，导致 is_new 误判。sqlx 默认不启用此标志，实现时确认连接参数 |
 
 ### 7.3 Rust 代码示例（sqlx + MySQL）
 
@@ -746,6 +874,9 @@ CREATE TABLE mcp_services (
 pub struct MysqlConfigStore {
     pool: MySqlPool,
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    /// 本地广播顺序锁：覆盖「事务提交 -> 事件发送」全程，
+    /// 保证进程内事件广播顺序 == 事务提交顺序（第二阶段增量重建前置条件）。
+    event_order: tokio::sync::Mutex<()>,
 }
 
 #[async_trait]
@@ -753,32 +884,39 @@ impl ConfigStore for MysqlConfigStore {
     async fn load_config(&self) -> Result<DynamicConfig> {
         // 单事务内读取所有表，保证一致性快照（MySQL 默认 REPEATABLE READ）
         let mut tx = self.pool.begin().await?;
-        let routes = sqlx::query_as::<_, RouteRow>("SELECT * FROM routes")
-            .fetch_all(&mut *tx).await?;
-        // ... 组装 plugins、services、certificates、domains、mcp 等
+        let config = self.load_config_inner(&mut tx).await?;
         tx.commit().await?;
-        todo!()
+        Ok(config)
     }
 
-    // save_config 内部开事务 + SELECT FOR UPDATE 串行化并发写
-    async fn save_config(&self, config: &DynamicConfig) -> Result<()> {
-        config.validate()?;
+    // 全量原子写：事务 + config_meta 行锁 + 事务内 read-modify-write。
+    // 与行级 CRUD 通过 config_meta 行锁互相串行化；跨进程同样安全。
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await?;
+        // 全局行锁：串行化所有全量写（含其他 Console 实例）
         sqlx::query("SELECT version FROM config_meta WHERE meta_key = 'global' FOR UPDATE")
-            .fetch_one(&mut *tx).await?;
-        // 事务内全量写入各表
-        self.save_config_inner(config, &mut tx).await?;
+            .fetch_one(&mut *tx)
+            .await?;
+        // 加锁后在同一事务内读全量——读到的一定是最新状态，不会写回旧快照
+        let mut config = self.load_config_inner(&mut tx).await?;
+        modify(&mut config).context("修改配置失败")?; // 闭包 Err -> 回滚，什么都不写
+        config.validate()?; // 全量语义校验（含交叉校验），仅此处一次
+        self.save_config_inner(&config, &mut tx).await?; // 事务内全量写回各表
         sqlx::query("UPDATE config_meta SET version = version + 1 WHERE meta_key = 'global'")
-            .execute(&mut *tx).await?;
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
-        // 全量写入后广播 FullReload，确保数据面感知变更
-        let _ = self.event_tx.send(vec![ConfigEvent::FullReload(config.clone())]);
+        // 全量写入后广播 FullReload（仍在 _order 锁内，顺序与提交一致）
+        let _ = self.event_tx.send(vec![ConfigEvent::FullReload(config)]);
         Ok(())
     }
 
-    // ===== 行级 CRUD =====
+    // ===== 行级 CRUD（覆盖默认实现，发挥行级优势）=====
 
     async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
+        validate_route_entity(&route)?; // 实体级校验子集（id/uri 非空等）
+        let _order = self.event_order.lock().await; // 广播顺序 == 提交顺序
         let mut tx = self.pool.begin().await?;
 
         // MySQL 5.7 兼容的 upsert：INSERT ... ON DUPLICATE KEY UPDATE
@@ -798,16 +936,16 @@ impl ConfigStore for MysqlConfigStore {
         .bind(&route.uri)
         .bind(serde_json::to_string(&route.predicates)?)
         .bind(serde_json::to_string(&route.plugins)?)
-        .bind(route.strip_prefix)
-        .bind(route.strip_index)
-        .bind(route.timeout.as_ref().map(|t| serde_json::to_string(t).ok()).flatten())
+        .bind(route.strip_prefix.map(|n| n as i32))
+        .bind(route.strip_index.map(|n| n as i32))
+        .bind(route.timeout.as_ref().and_then(|t| serde_json::to_string(t).ok()))
         .execute(&mut *tx).await?;
 
         // MySQL: affected_rows = 1 表示 INSERT，= 2 表示 UPDATE
         let is_new = result.rows_affected() == 1;
 
-
-        // 全局版本自增
+        // 全局版本自增（UPDATE 隐式取 config_meta 行排他锁，
+        // 与他事务的 modify_all FOR UPDATE 互相串行化）
         sqlx::query("UPDATE config_meta SET version = version + 1 WHERE meta_key = 'global'")
             .execute(&mut *tx).await?;
 
@@ -823,6 +961,7 @@ impl ConfigStore for MysqlConfigStore {
     }
 
     async fn delete_route(&self, id: &str) -> Result<()> {
+        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM routes WHERE id = ?")
             .bind(id).execute(&mut *tx).await?;
@@ -837,7 +976,29 @@ impl ConfigStore for MysqlConfigStore {
         Ok(())
     }
 
-    // ... 其余 CRUD 同理
+    // 单路由原位修改：行级 SELECT ... FOR UPDATE，读-改-写全程在事务内。
+    async fn update_route_with(&self, id: &str, modify: RouteModify<'_>) -> Result<bool> {
+        let _order = self.event_order.lock().await;
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query_as::<_, RouteRow>(
+            "SELECT * FROM routes WHERE id = ? FOR UPDATE")
+            .bind(id).fetch_optional(&mut *tx).await?
+        else {
+            return Ok(false); // 路由不存在，不写入
+        };
+        let mut route: RouteDefinition = row.into_def()?; // 反序列化（示意）
+        modify(&mut route)?;                              // 闭包 Err -> 回滚
+        validate_route_entity(&route)?;
+        // UPDATE routes SET ... WHERE id = ?（行锁已持有）
+        // ...（绑定写回，version = version + 1）
+        sqlx::query("UPDATE config_meta SET version = version + 1 WHERE meta_key = 'global'")
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        let _ = self.event_tx.send(vec![ConfigEvent::RouteUpdated(route)]);
+        Ok(true)
+    }
+
+    // ... 其余行级 CRUD 同理（实体级校验 + event_order 锁 + 事务 + 提交后广播）
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>> {
         Ok(self.event_tx.subscribe())
@@ -867,25 +1028,28 @@ impl ConfigStore for MysqlConfigStore {
 | 旧名称 | 新名称 | 位置 |
 |--------|--------|------|
 | ConfigSource (trait) | ConfigStore | galax-common/src/source.rs -> store.rs |
-| FileConfigSource | FileConfigStore | galax-config/src/source/file.rs |
-| NacosConfigSource | NacosConfigStore | galax-config/src/source/nacos.rs |
+| FileConfigSource | FileConfigStore | galax-config/src/source/file.rs -> store/file.rs |
+| NacosConfigSource | NacosConfigStore | galax-config/src/source/nacos.rs -> store/nacos.rs |
 | config_source (字段) | config_store | AppState、Gateway、ConfigSourceService 等 |
-| ConfigSourceService | ConfigStoreService | galax/src/config_source.rs |
+| ConfigSourceService | ConfigStoreService | galax/src/config_source.rs -> config_store.rs |
 | source.rs (模块文件) | store.rs | galax-common/src/ |
+| source/ (模块目录) | store/ | galax-config/src/ |
 | watch() 方法 | 删除（由 subscribe() 替代） | trait 定义及所有调用处 |
-| DynamicConfigExt::validate() | DynamicConfig::validate()（inherent method） | galax-config/src/dynamic.rs -> galax-common/src/config.rs |
+| save_config() 方法 | 删除（写操作统一走 modify_all + CRUD，见 §3.1） | trait 定义及所有调用处 |
+| （新增）modify_all() / update_route_with() | 原子写入口 / 单路由原位修改 | galax-common/src/store.rs |
+| DynamicConfigExt::validate() | DynamicConfig::validate()（inherent method），并拆出 validate_route_entity / validate_mcp_entity 等实体级校验子集函数供行级 CRUD 复用 | galax-config/src/dynamic.rs -> galax-common/src/config.rs |
 
 ### 8.2 迁移步骤
 
-1. 将 DynamicConfigExt::validate() 下沉为 galax-common 中 DynamicConfig 的 inherent method，galax-config 保留 re-export
-2. 新建 galax-common/src/store.rs，定义 ConfigEvent + ConfigStore trait（无 watch）
+1. 将 DynamicConfigExt::validate() 下沉为 galax-common 中 DynamicConfig 的 inherent method，并拆出实体级校验子集函数；galax-config 保留 trait 委托与 re-export
+2. 新建 galax-common/src/store.rs，定义 ConfigEvent + ConfigModify/RouteModify 类型别名 + ConfigStore trait（load_config / modify_all / subscribe + CRUD 默认实现 + update_route_with，无 watch、无 save_config）
 3. 删除 galax-common/src/source.rs，更新 lib.rs 导出
-4. FileConfigSource -> FileConfigStore，实现 ConfigStore（覆盖全部 CRUD 通过 locked_modify 全程持锁 + subscribe + 内部 watcher）
-5. NacosConfigSource -> NacosConfigStore，实现 ConfigStore（覆盖全部 CRUD 通过 locked_modify + subscribe）
-6. 全局替换引用：ConfigSource -> ConfigStore，config_source -> config_store
-7. 数据面 ConfigSourceService 改为消费 subscribe()（第一阶段：收到事件 -> load_config -> apply_dynamic）
-8. Console AppState 改用 Arc<dyn ConfigStore>，handlers 迁移到 CRUD
-9. 编译验证 + 测试
+4. FileConfigSource -> FileConfigStore，实现 ConfigStore：load_config + modify_all（Mutex 全程持锁 + write_atomic 原子落盘）+ subscribe + 构造时启动 watcher；CRUD 直接用 trait 默认实现
+5. NacosConfigSource -> NacosConfigStore，实现 ConfigStore：modify_all（本地写锁横跨 get→publish，Nacos 操作加 5s timeout）+ subscribe（收到推送后 diff 产事件）；CRUD 用默认实现
+6. 全局替换引用：ConfigSource -> ConfigStore，config_source -> config_store；删除所有 watch() / save_config() 调用
+7. 数据面 ConfigSourceService 改为消费 subscribe()：先 subscribe 后 load_config；启动阶段失败保留 fail_fast（exit(1)）；第一阶段收到事件 -> load_config -> apply_dynamic；Lagged 恢复失败只 log 不退出循环
+8. Console AppState 改用 Arc<dyn ConfigStore>；handlers 迁移到 CRUD / update_route_with / modify_all（严格 create、多实体联合修改）
+9. 编译验证 + 测试（含 watcher 生命周期变更对现有 watch 测试的影响，见 §4.4）
 
 ---
 
@@ -893,32 +1057,35 @@ impl ConfigStore for MysqlConfigStore {
 
 | 阶段 | 内容 | 改动范围 |
 |------|------|----------|
-| P0 | validate() 下沉 + 定义 ConfigEvent + ConfigStore trait（单 trait，单通知通道） | galax-common/src/config.rs + store.rs（新增，替代 source.rs） |
-| P1 | File 后端实现（Mutex + 覆盖全部 CRUD 全程持锁 + diff + subscribe） | galax-config/src/source/file.rs |
-| P2 | Nacos 后端重命名 + 适配（覆盖全部 CRUD 全程持锁 + subscribe） | galax-config/src/source/nacos.rs |
-| P3 | 全局重命名 ConfigSource -> ConfigStore，删除 watch() | 所有引用处 |
-| P4 | 数据面改为消费 subscribe()（第一阶段全量重建） | galax/src/config_source.rs |
-| P5 | Console 迁移到 CRUD 接口 | galax-console-server/src/handlers.rs、service.rs |
-| P6（可选） | 数据面增量重建 | galax-core/src/engine.rs |
-| P7（可选） | 数据库后端（PostgreSQL/MySQL） | 新增 galax-config/src/source/postgres.rs |
-| P8（可选） | DynamicConfig 加 version 字段 + 乐观锁 | galax-common/src/config.rs |
+| P0 | validate() 下沉（含实体级校验子集拆分）+ 定义 ConfigEvent + ConfigStore trait（单 trait、单通知通道、modify_all 原子写入口） | galax-common/src/config.rs + store.rs（新增，替代 source.rs） |
+| P1 | File 后端实现（Mutex + modify_all + 临时文件原子写 + watcher diff + subscribe） | galax-config/src/store/file.rs |
+| P2 | Nacos 后端重命名 + 适配（modify_all 全程持锁 + 5s timeout + subscribe） | galax-config/src/store/nacos.rs |
+| P3 | 全局重命名 ConfigSource -> ConfigStore，删除 watch() 与 save_config() | 所有引用处 |
+| P4 | 数据面改为消费 subscribe()（第一阶段全量重建，保留 fail-fast，先 subscribe 后 load） | galax/src/config_store.rs |
+| P5 | Console 迁移到 CRUD / update_route_with / modify_all | galax-console-server/src/handlers.rs、service.rs |
+| P6（可选） | 数据面增量重建（前置：事件顺序/版本机制，见 §5.2） | galax-core/src/engine.rs |
+| P7（可选） | MySQL 后端（行级 CRUD + config_meta 行锁 + event_order 顺序锁） | 新增 galax-config/src/source/mysql.rs |
+| P8（可选） | 基于 version 的多实例乐观锁、其他后端（PostgreSQL/etcd）、MCP 全局配置 CRUD | galax-common/src/config.rs、galax-config |
 
 ---
 
 ## 10. 兼容性与风险
 
 - 单 trait + 单通道：不保留 ConfigSource 和 watch()，一步到位。
-- File 后端语义不变：CRUD 内部仍是全量读写 YAML，加了 Mutex 保护 + 对外暴露细粒度接口。
-- Nacos 后端：与 File 后端相同模式，覆盖全部 CRUD 方法通过内部 locked_modify 全程持锁。
-- Nacos subscribe() 实现：与 File 后端相同模式——收到 Nacos 推送的整份配置后，与内存中缓存的上一份 diff，产出细粒度事件广播。需维护 prev: DynamicConfig 缓存和 event_tx: broadcast::Sender。
-- Nacos 持锁跨网络：locked_modify 持锁期间包含 Nacos 网络调用（拉取 + 发布），若 Nacos 服务端响应慢会阻塞并发 CRUD。实现时应给 Nacos 操作加 timeout（建议 5s），避免 Console 请求无限排队。
-- 数据面行为不变（第一阶段）：收到事件 -> load_config -> apply_dynamic，等价于原 watch 全量重建。
-- 风险点：RouteDefinition 和 ServiceConfig 均未 derive PartialEq，diff 需手动比较或 serde_json 序列化比较；后续建议补上 derive。
+- 写入口收敛：删除 trait 的 save_config()，外部写操作一律走 CRUD / modify_all；modify_all 闭包返回 Err 则整体不落盘。Console「多实体联合修改」与「严格 create」均通过 modify_all 闭包表达，不再直接触碰全量写。
+- File 后端语义不变 + 原子写修复：CRUD 内部仍是全量读写 YAML（Mutex 全程保护，默认实现委托 modify_all 天然原子）；落盘改为同目录临时文件 + rename（Linux rename 原子），修复 watcher 读半截文件的遗留问题。
+- Nacos 后端：与 File 同模式（modify_all + subscribe + diff 产事件）。持锁跨网络：modify_all 持锁期间包含 Nacos 网络调用（get + publish），服务端响应慢会阻塞并发写，实现时给 Nacos 操作加 timeout（建议 5s）。
+- Nacos 外部写者风险（新增）：本地写锁只串行化本进程的写。另一进程或人工在 Nacos 控制台直接发布同一 data_id 时，modify_all 的「get→改→publish」可能覆盖外部写入。部署要求上约定单写者；如需严格防护，未来可引入 Nacos CAS 发布（cas_md5 乐观校验），本期不展开。
+- watcher 生命周期契约变更：现有「所有接收端 drop 后退出 watcher 线程 / 注销 Nacos listener」的契约不再适用——watcher/listener 随 store 构造启动、随进程存活（broadcast send 失败只表示当前无接收方，之后仍可能有订阅者）。依赖 drop(rx) 收尾的现有测试需迁移。
+- broadcast 语义（表述修正）：通道不保证单个消费方不丢事件，缓冲（建议 64 批，每批 Vec<ConfigEvent>）溢出时慢消费方收到 Lagged，必须 load_config 全量恢复；正确性由消费方契约兜底，而非通道。
+- 数据面 fail-fast：启动阶段（subscribe / 初始 load）失败沿用 exit(1) 交由 supervisor 重启；运行期加载失败与 Lagged 恢复失败仅 log、保留旧配置继续服务，不退出监听循环。
+- 第二阶段事件顺序：进程内由 event_order 锁（MySQL）/ watcher 单线程（File/Nacos）保证广播顺序 == 提交顺序；多写者进程需事件携带 version 丢弃旧版本或约定单写者（见 §5.2）。
+- MySQL 多实例安全：行锁由 MySQL 跨连接仲裁，modify_all 的事务内 read-modify-write + config_meta FOR UPDATE 使多实例 Console 共享同一 MySQL 时全量写与行级写互不丢更新；version 列当前仅用于审计与未来乐观锁预留，不参与正确性。
+- PartialEq 风险（修正）：RouteDefinition 无法直接 derive(PartialEq)——Predicates → HeaderMatch::Regex(RegexSpec) 含编译后的 Regex（无 PartialEq），须先为 RegexSpec 手写 PartialEq（比较 pattern）再逐层 derive；diff 实现先按 §4.5 表格手动比较。ServiceConfig 各字段均已有 PartialEq，可直接 derive。
+- MCP 行级校验残留风险：MySQL 行级 CRUD 只跑实体级校验子集；交叉校验（base_path 冲突、upstream 须在 services 声明）依赖 Console handler 前置检查，modify_all 全量路径有 validate() 兜底。直连 DB 的写入可绕过这些约束，非法 MCP 配置将推迟到运行期暴露——部署上禁止绕过 store 直改配置库。
+- 后端删证书语义统一：domains.certificate_id 外键改为 ON DELETE RESTRICT，与 File 后端 validate「有域名引用则拒删」一致；Console 删证书返回 FK 违例时提示先解绑域名。
 - 重命名风险：全局替换涉及多处引用，需一次性完成避免编译中断。
-- broadcast 通道容量：默认 64 条缓冲，极端情况下消费方可能 Lagged，需回退全量恢复。
-- 文件写入非原子：std::fs::write 在 Linux 上对大文件非原子，watcher 线程可能读到半截文件。可选修复：写临时文件后 rename（Linux 上 rename 是原子的）。此为现有代码遗留问题，非本次设计引入。
-- validate() 下沉：需将 galax-config 中 DynamicConfigExt::validate() 迁移为 galax-common 中 DynamicConfig 的 inherent method。该方法依赖的类型（RouteDefinition、CertificateConfig、McpGlobalConfig 等）均在 galax-common + galax-mcp 中，依赖已满足。galax-config 中保留 DynamicConfigExt trait 作为重导出（re-export），避免现有调用处中断。
+- validate() 下沉：galax-common 已依赖 anyhow / tokio / galax-mcp（McpGlobalConfig 已使用 galax_mcp 类型），无循环依赖；parse_yaml 依赖 serde_yaml，保留在 galax-config。galax-config 中 DynamicConfigExt trait 保留为委托 + re-export，避免现有调用处中断。
 - MySQL delete 幂等：delete 操作对不存在的记录返回 Ok 但不发事件（检查 rows_affected），与 File 后端 diff 行为一致。
 
 ---
-

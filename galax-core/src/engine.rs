@@ -24,7 +24,7 @@ pub struct GatewayState {
 /// 网关运行时。
 ///
 /// 数据面运行状态由两条输入源合并得到:
-/// 1. `base_config` —— 来自 [`ConfigSource`](galax_config::ConfigSource) 的动态配置基线,
+/// 1. `base_config` —— 来自 [`ConfigStore`](galax_config::ConfigStore) 的动态配置基线,
 ///    包含显式路由 / 全局插件 / 服务级策略;
 /// 2. `discovered_services` —— 来自服务发现的服务名集合,用于自动生成 `/<service>/**` 兜底路由。
 ///
@@ -82,11 +82,11 @@ pub struct Gateway {
     /// 私有,外部通过 [`is_ready`](Self::is_ready) 读取。
     ready: Arc<AtomicBool>,
 
-    /// 动态配置源，用于控制面读写配置
-    pub config_source: Arc<std::sync::RwLock<Option<Arc<dyn galax_config::ConfigSource>>>>,
+    /// 动态配置仓库，用于控制面读写配置
+    pub config_store: Arc<std::sync::RwLock<Option<Arc<dyn galax_config::ConfigStore>>>>,
 
-    /// 配置源就绪通知，供 ConsoleService 等外部组件等待 config_source 变为 Some
-    pub config_source_notify: Arc<tokio::sync::Notify>,
+    /// 配置仓库就绪通知，供 ConsoleService 等外部组件等待 config_store 变为 Some
+    pub config_store_notify: Arc<tokio::sync::Notify>,
 
     /// 静态配置的默认证书路径 (cert_path, key_path)
     default_cert_paths: Option<(String, String)>,
@@ -216,7 +216,7 @@ impl Gateway {
     ///
     /// 以传入的 `initial_config` 作为初始基线构建状态。主流程中,
     /// `main.rs` 以空配置([`DynamicConfig::default`])启动网关,随后由
-    /// `ConfigSourceService` 在 Pingora Runtime 内
+    /// `ConfigStoreService` 在 Pingora Runtime 内
     /// 加载真实配置并经 [`apply_dynamic`](Self::apply_dynamic) 注入;空窗口期内
     /// 无路由匹配,请求在 `request_filter` 阶段 404,不会触碰负载均衡。
     pub fn new(
@@ -262,8 +262,8 @@ impl Gateway {
             global_tcp_keepalive_interval,
             global_tcp_keepalive_count,
             ready: Arc::new(AtomicBool::new(false)),
-            config_source: Arc::new(std::sync::RwLock::new(None)),
-            config_source_notify: Arc::new(tokio::sync::Notify::new()),
+            config_store: Arc::new(std::sync::RwLock::new(None)),
+            config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
         };
 
@@ -477,15 +477,15 @@ impl Gateway {
         self.state.load().route_registry.get_routes().len()
     }
 
-    /// 注册当前生效的动态配置源
-    pub fn set_config_source(&self, source: Arc<dyn galax_config::ConfigSource>) {
-        *self.config_source.write().unwrap() = Some(source);
-        self.config_source_notify.notify_waiters();
+    /// 注册当前生效的动态配置仓库
+    pub fn set_config_store(&self, store: Arc<dyn galax_config::ConfigStore>) {
+        *self.config_store.write().unwrap() = Some(store);
+        self.config_store_notify.notify_waiters();
     }
 
-    /// 获取当前生效的动态配置源
-    pub fn get_config_source(&self) -> Option<Arc<dyn galax_config::ConfigSource>> {
-        self.config_source.read().unwrap().clone()
+    /// 获取当前生效的动态配置仓库
+    pub fn get_config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
+        self.config_store.read().unwrap().clone()
     }
 }
 

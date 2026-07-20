@@ -21,7 +21,7 @@ use crate::service::{ApiResponse, AppState, Session};
 
 macro_rules! load_config_or_err {
     ($state:expr) => {
-        match $state.config_source.load_config().await {
+        match $state.config_store.load_config().await {
             Ok(cfg) => cfg,
             Err(e) => {
                 log::error!("读取动态配置失败: {:?}", e);
@@ -31,16 +31,43 @@ macro_rules! load_config_or_err {
     };
 }
 
-macro_rules! save_config_or_err {
-    ($state:expr, $config:expr) => {
-        match $state.config_source.save_config($config).await {
-            Ok(_) => {}
-            Err(e) => {
-                log::error!("保存动态配置失败: {:?}", e);
-                return internal_server_error(format!("保存动态配置失败: {}", e));
-            }
-        }
-    };
+/// 业务冲突标记错误(重复创建、引用约束等)。
+/// 在 modify_all 闭包内以 `anyhow::bail!(ConflictErr(..))` 抛出,
+/// 由 [`map_store_err`] 精确 downcast 后映射为 400。
+#[derive(Debug)]
+struct ConflictErr(String);
+
+impl std::fmt::Display for ConflictErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConflictErr {}
+
+/// 目标不存在标记错误,由 [`map_store_err`] 映射为 404。
+#[derive(Debug)]
+struct NotFoundErr(String);
+
+impl std::fmt::Display for NotFoundErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFoundErr {}
+
+/// 统一映射配置仓库写入错误:业务冲突 -> 400,目标不存在 -> 404,
+/// 其余(语义校验失败 / IO 失败等) -> 500。
+fn map_store_err(e: anyhow::Error) -> Response {
+    if let Some(c) = e.downcast_ref::<ConflictErr>() {
+        return bad_request(c.0.clone());
+    }
+    if let Some(n) = e.downcast_ref::<NotFoundErr>() {
+        return not_found(n.0.clone());
+    }
+    log::error!("写入动态配置失败: {:?}", e);
+    internal_server_error(format!("保存动态配置失败: {}", e))
 }
 
 struct BuiltInPluginMeta {
@@ -282,17 +309,11 @@ pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse
     (StatusCode::OK, Json(ApiResponse::success(frontend_routes))).into_response()
 }
 
-// 新建路由
+// 新建路由(严格 create 语义:拒绝重复)
 pub async fn create_route(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<FrontendRoute>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
-
-    if config.routes.iter().any(|r| r.id == payload.name) {
-        return bad_request(format!("路由名称 [{}] 已存在", payload.name));
-    }
-
     let route_def = match frontend_to_route_def(&payload) {
         Ok(def) => def,
         Err(err_msg) => {
@@ -300,11 +321,26 @@ pub async fn create_route(
         }
     };
 
-    config.routes.push(route_def);
+    // 「检查存在 + 写入」在 modify_all 闭包内原子完成(后端全程持锁),
+    // 杜绝旧「先 load 检查再 save」的 TOCTOU 竞态
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if config.routes.iter().any(|r| r.id == route_def.id) {
+                anyhow::bail!(ConflictErr(format!("路由名称 [{}] 已存在", route_def.id)));
+            }
+            config.routes.push(route_def);
+            Ok(())
+        }))
+        .await;
 
-    save_config_or_err!(state, &config);
-    log::info!("成功添加新路由 [{}]，已保存到配置源", payload.name);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+    match result {
+        Ok(()) => {
+            log::info!("成功添加新路由 [{}]，已保存到配置仓库", payload.name);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
 }
 
 // 更新路由
@@ -313,15 +349,6 @@ pub async fn update_route(
     AxumPath(route_id): AxumPath<String>,
     Json(payload): Json<FrontendRoute>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
-
-    let idx = match config.routes.iter().position(|r| r.id == route_id) {
-        Some(i) => i,
-        None => {
-            return not_found(format!("未找到要修改的路由: {}", route_id));
-        }
-    };
-
     let mut route_def = match frontend_to_route_def(&payload) {
         Ok(def) => def,
         Err(err_msg) => {
@@ -329,15 +356,38 @@ pub async fn update_route(
         }
     };
 
-    if let Some(existing_route) = config.routes.get(idx) {
-        route_def.plugins = existing_route.plugins.clone();
+    // 前端路由表单不含插件:先取现有路由的插件配置,覆盖时保留
+    // (此处 load 在锁外,仅用于插件回显;写入本身由 update_route_with 全程持锁原子完成)
+    let config = load_config_or_err!(state);
+    let Some(plugins) = config
+        .routes
+        .iter()
+        .find(|r| r.id == route_id)
+        .map(|r| r.plugins.clone())
+    else {
+        return not_found(format!("未找到要修改的路由: {}", route_id));
+    };
+    route_def.plugins = plugins;
+
+    let result = state
+        .config_store
+        .update_route_with(
+            &route_id,
+            Box::new(move |route| {
+                *route = route_def;
+                Ok(())
+            }),
+        )
+        .await;
+
+    match result {
+        Ok(true) => {
+            log::info!("成功修改路由 [{}]，已保存到配置仓库", route_id);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Ok(false) => not_found(format!("未找到要修改的路由: {}", route_id)),
+        Err(e) => map_store_err(e),
     }
-
-    config.routes[idx] = route_def;
-
-    save_config_or_err!(state, &config);
-    log::info!("成功修改路由 [{}]，已保存到配置源", route_id);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 // 删除路由
@@ -345,18 +395,27 @@ pub async fn delete_route(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
+    // 「检查存在 + 删除」在闭包内原子完成;不存在时抛 NotFound 标记 -> 404
+    let route_id_for_log = route_id.clone();
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            let before = config.routes.len();
+            config.routes.retain(|r| r.id != route_id);
+            if config.routes.len() == before {
+                anyhow::bail!(NotFoundErr(format!("未找到要删除的路由: {}", route_id)));
+            }
+            Ok(())
+        }))
+        .await;
 
-    let original_len = config.routes.len();
-    config.routes.retain(|r| r.id != route_id);
-
-    if config.routes.len() == original_len {
-        return not_found(format!("未找到要删除的路由: {}", route_id));
+    match result {
+        Ok(()) => {
+            log::info!("成功删除路由 [{}]，已保存到配置仓库", route_id_for_log);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
     }
-
-    save_config_or_err!(state, &config);
-    log::info!("成功删除路由 [{}]，已保存到配置源", route_id);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 /// 获取指定路由的插件列表（返回所有内置可用插件 + 该路由已启用的回显）
@@ -405,40 +464,46 @@ pub async fn update_route_plugin(
     AxumPath((route_id, plugin_name)): AxumPath<(String, String)>,
     Json(payload): Json<RoutePluginPayload>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
-
-    let route = match config.routes.iter_mut().find(|r| r.id == route_id) {
-        Some(r) => r,
-        None => {
-            return not_found(format!("未找到路由: {}", route_id));
-        }
+    // 插件参数 YAML 先行解析(400 提前失败,不进入写路径)
+    let args: Option<serde_json::Value> = if payload.config_yaml.trim().is_empty() {
+        None
+    } else {
+        serde_yaml::from_str::<serde_json::Value>(&payload.config_yaml).ok()
     };
+    let enabled = payload.enabled;
+    let priority = payload.priority;
 
-    // 先移除同名插件（无论启用还是禁用都重置）
-    route.plugins.retain(|p| p.name != plugin_name);
+    // 嵌套修改走 update_route_with:闭包在后端保护域内执行(File 全程写锁),
+    // 「读出路由 -> 改插件 -> 校验 -> 落盘」全程原子,
+    // 不再像旧实现那样在锁外 load 再整条 save(与并发写之间存在丢失更新)
+    let result = state
+        .config_store
+        .update_route_with(
+            &route_id,
+            Box::new(move |route| {
+                // 先移除同名插件（无论启用还是禁用都重置）
+                route.plugins.retain(|p| p.name != plugin_name);
+                // 仅在启用时重新插入
+                if enabled {
+                    route.plugins.push(galax_router::PluginDefinition {
+                        name: plugin_name,
+                        args,
+                        order: priority,
+                    });
+                }
+                Ok(())
+            }),
+        )
+        .await;
 
-    // 仅在启用时重新插入
-    if payload.enabled {
-        let args: Option<serde_json::Value> = if payload.config_yaml.trim().is_empty() {
-            None
-        } else {
-            serde_yaml::from_str::<serde_json::Value>(&payload.config_yaml).ok()
-        };
-
-        route.plugins.push(galax_router::PluginDefinition {
-            name: plugin_name.clone(),
-            args,
-            order: payload.priority,
-        });
+    match result {
+        Ok(true) => {
+            log::info!("成功更新路由 [{}] 的插件配置，已保存到配置仓库", route_id);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Ok(false) => not_found(format!("未找到路由: {}", route_id)),
+        Err(e) => map_store_err(e),
     }
-
-    save_config_or_err!(state, &config);
-    log::info!(
-        "成功更新路由 [{}] 的插件 [{}] 配置，已保存到配置源",
-        route_id,
-        plugin_name
-    );
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 // 获取服务列表(通过服务发现客户端查询实时实例)
@@ -557,31 +622,34 @@ pub async fn update_service_config(
     AxumPath(service_name): AxumPath<String>,
     Json(payload): Json<ServiceConfigPayload>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
-
     let protocol = match payload.protocol.as_deref() {
         Some("h2") => galax_config::UpstreamProtocol::Http2,
         Some("websocket") => galax_config::UpstreamProtocol::WebSocket,
         _ => galax_config::UpstreamProtocol::Http,
     };
 
-    config.services.insert(
-        service_name.clone(),
-        galax_config::ServiceConfig {
-            lb_policy: payload.lb_policy.clone(),
-            protocol,
-            tls: payload.tls.unwrap_or(false),
-            health_check: payload.health_check.clone(),
-            timeout: payload.timeout.clone(),
-        },
-    );
+    let service = galax_config::ServiceConfig {
+        lb_policy: payload.lb_policy.clone(),
+        protocol,
+        tls: payload.tls.unwrap_or(false),
+        health_check: payload.health_check.clone(),
+        timeout: payload.timeout.clone(),
+    };
 
-    save_config_or_err!(state, &config);
-    log::info!(
-        "成功更新服务 [{}] 的负载均衡配置，已存入配置源",
-        service_name
-    );
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+    match state
+        .config_store
+        .upsert_service(service_name.clone(), service)
+        .await
+    {
+        Ok(_) => {
+            log::info!(
+                "成功更新服务 [{}] 的负载均衡配置，已存入配置仓库",
+                service_name
+            );
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
 }
 
 pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -678,11 +746,8 @@ pub async fn update_global_plugin(
     AxumPath(plugin_name): AxumPath<String>,
     Json(payload): Json<PluginConfigPayload>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
-
-    config.global_plugins.retain(|p| p.name != plugin_name);
-
-    if payload.enabled {
+    // enabled=true -> upsert(新增或整体替换);enabled=false -> 删除(幂等)
+    let result = if payload.enabled {
         let args = if payload.config_yaml.trim().is_empty() {
             None
         } else {
@@ -694,20 +759,30 @@ pub async fn update_global_plugin(
             }
         };
 
-        config.global_plugins.push(galax_router::PluginDefinition {
-            name: plugin_name.clone(),
-            args,
-            order: payload.priority.unwrap_or(0),
-        });
-    }
+        state
+            .config_store
+            .upsert_global_plugin(galax_router::PluginDefinition {
+                name: plugin_name.clone(),
+                args,
+                order: payload.priority.unwrap_or(0),
+            })
+            .await
+            .map(|_| ())
+    } else {
+        state.config_store.delete_global_plugin(&plugin_name).await
+    };
 
-    save_config_or_err!(state, &config);
-    log::info!(
-        "成功更新全局插件 [{}] 状态，enabled={}",
-        plugin_name,
-        payload.enabled
-    );
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+    match result {
+        Ok(()) => {
+            log::info!(
+                "成功更新全局插件 [{}] 状态，enabled={}",
+                plugin_name,
+                payload.enabled
+            );
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
 }
 
 pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -734,8 +809,6 @@ pub async fn create_domain(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DomainPayload>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
-
     let https_mode = if payload.protocol == "https" {
         if payload.must_https {
             galax_config::HttpsMode::Force
@@ -746,41 +819,43 @@ pub async fn create_domain(
         galax_config::HttpsMode::Off
     };
 
-    // 检查绑定的证书是否存在
+    // 前置检查绑定的证书是否存在(友好 400;后端 modify_all 的全量 validate 会再兜底)
     if let Some(cert_id) = &payload.cert_identifier {
-        if !cert_id.is_empty() && !config.certificates.iter().any(|c| &c.id == cert_id) {
-            return bad_request(format!("关联证书 [{}] 不存在", cert_id));
+        if !cert_id.is_empty() {
+            let config = load_config_or_err!(state);
+            if !config.certificates.iter().any(|c| &c.id == cert_id) {
+                return bad_request(format!("关联证书 [{}] 不存在", cert_id));
+            }
         }
     }
 
-    // 存在就更新，不存在就插入
-    if let Some(d) = config.domains.iter_mut().find(|d| d.host == payload.name) {
-        d.certificate_id = payload.cert_identifier.filter(|s| !s.is_empty());
-        d.https_mode = https_mode;
-    } else {
-        config.domains.push(galax_config::DomainConfig {
-            host: payload.name.clone(),
-            certificate_id: payload.cert_identifier.filter(|s| !s.is_empty()),
-            https_mode,
-        });
-    }
+    let domain = galax_config::DomainConfig {
+        host: payload.name.clone(),
+        certificate_id: payload.cert_identifier.filter(|s| !s.is_empty()),
+        https_mode,
+    };
 
-    save_config_or_err!(state, &config);
-    log::info!("成功保存域名配置 [{}] 到配置源", payload.name);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+    // 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)
+    match state.config_store.upsert_domain(domain).await {
+        Ok(_) => {
+            log::info!("成功保存域名配置 [{}] 到配置仓库", payload.name);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
 }
 
 pub async fn delete_domain(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
-
-    config.domains.retain(|d| d.host != name);
-
-    save_config_or_err!(state, &config);
-    log::info!("成功从配置源删除域名 [{}]", name);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+    match state.config_store.delete_domain(&name).await {
+        Ok(()) => {
+            log::info!("成功从配置仓库删除域名 [{}]", name);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
 }
 
 pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -836,49 +911,53 @@ pub async fn create_tls_certificate(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CertificatePayload>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
+    let cert = galax_config::CertificateConfig {
+        id: payload.name.clone(),
+        cert: payload.cert.clone(),
+        key: payload.key.clone(),
+    };
 
-    // 存在就更新，不存在就插入
-    if let Some(c) = config
-        .certificates
-        .iter_mut()
-        .find(|c| c.id == payload.name)
-    {
-        c.cert = payload.cert.clone();
-        c.key = payload.key.clone();
-    } else {
-        config.certificates.push(galax_config::CertificateConfig {
-            id: payload.name.clone(),
-            cert: payload.cert.clone(),
-            key: payload.key.clone(),
-        });
+    // 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)
+    match state.config_store.upsert_certificate(cert).await {
+        Ok(_) => {
+            log::info!("成功保存证书 [{}] 到配置仓库", payload.name);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
     }
-
-    save_config_or_err!(state, &config);
-    log::info!("成功保存证书 [{}] 到配置源", payload.name);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 pub async fn delete_tls_certificate(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
+    // 强引用完整性:「检查域名引用 + 删除」在 modify_all 闭包内原子完成,
+    // 若还有域名绑定到该证书,拒绝删除以避免网关崩溃
+    let id_for_log = id.clone();
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if config
+                .domains
+                .iter()
+                .any(|d| d.certificate_id.as_ref() == Some(&id))
+            {
+                anyhow::bail!(ConflictErr(
+                    "无法删除此证书：当前仍有域名与其绑定，请先修改域名的证书关联".to_string()
+                ));
+            }
+            config.certificates.retain(|c| c.id != id);
+            Ok(())
+        }))
+        .await;
 
-    // 强引用完整性：若还有域名绑定到该证书，拒绝删除以避免网关崩溃
-    if config
-        .domains
-        .iter()
-        .any(|d| d.certificate_id.as_ref() == Some(&id))
-    {
-        return bad_request("无法删除此证书：当前仍有域名与其绑定，请先修改域名的证书关联");
+    match result {
+        Ok(()) => {
+            log::info!("成功从配置仓库删除证书 [{}]", id_for_log);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
     }
-
-    config.certificates.retain(|c| c.id != id);
-
-    save_config_or_err!(state, &config);
-    log::info!("成功从配置源删除证书 [{}]", id);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 fn get_label(label_map: &std::collections::HashMap<&str, &str>, key: &str) -> String {
@@ -1098,25 +1177,37 @@ pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoRe
     (StatusCode::OK, Json(ApiResponse::success(items))).into_response()
 }
 
-/// 新建 MCP 服务配置
+/// 新建 MCP 服务配置(严格 create 语义:拒绝重复与保留字)
 pub async fn create_mcp_service(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<galax_config::McpServiceConfig>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
+    let svc_id = payload.id.clone();
 
-    if config.mcp_services.iter().any(|s| s.id == payload.id) {
-        return bad_request(format!("MCP 服务 ID [{}] 已存在", payload.id));
+    // 「存在性/保留字检查 + 写入」在 modify_all 闭包内原子完成
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if config.mcp_services.iter().any(|s| s.id == payload.id) {
+                anyhow::bail!(ConflictErr(format!("MCP 服务 ID [{}] 已存在", payload.id)));
+            }
+            if payload.id == "sse" || payload.id == "messages" {
+                anyhow::bail!(ConflictErr(
+                    "MCP 服务 ID 不能为保留字 'sse' 或 'messages'".to_string()
+                ));
+            }
+            config.mcp_services.push(payload);
+            Ok(())
+        }))
+        .await;
+
+    match result {
+        Ok(()) => {
+            log::info!("成功添加新 MCP 服务 [{}]，已保存到配置仓库", svc_id);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
     }
-
-    if payload.id == "sse" || payload.id == "messages" {
-        return bad_request("MCP 服务 ID 不能为保留字 'sse' 或 'messages'".to_string());
-    }
-
-    config.mcp_services.push(payload.clone());
-    save_config_or_err!(state, &config);
-    log::info!("成功添加新 MCP 服务 [{}]，已保存到配置源", payload.id);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 /// 更新已有 MCP 服务配置
@@ -1125,27 +1216,43 @@ pub async fn update_mcp_service(
     AxumPath(service_id): AxumPath<String>,
     Json(payload): Json<galax_config::McpServiceConfig>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
+    // 「定位目标 + 新 id 冲突/保留字检查 + 替换」在闭包内原子完成(允许通过 payload.id 改名)
+    let service_id_for_log = service_id.clone();
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            let idx = match config.mcp_services.iter().position(|s| s.id == service_id) {
+                Some(i) => i,
+                None => {
+                    anyhow::bail!(NotFoundErr(format!(
+                        "未找到要修改的 MCP 服务: {}",
+                        service_id
+                    )));
+                }
+            };
+            if payload.id != service_id && config.mcp_services.iter().any(|s| s.id == payload.id) {
+                anyhow::bail!(ConflictErr(format!(
+                    "新的 MCP 服务 ID [{}] 已存在",
+                    payload.id
+                )));
+            }
+            if payload.id == "sse" || payload.id == "messages" {
+                anyhow::bail!(ConflictErr(
+                    "MCP 服务 ID 不能为保留字 'sse' 或 'messages'".to_string()
+                ));
+            }
+            config.mcp_services[idx] = payload;
+            Ok(())
+        }))
+        .await;
 
-    let idx = match config.mcp_services.iter().position(|s| s.id == service_id) {
-        Some(i) => i,
-        None => {
-            return not_found(format!("未找到要修改的 MCP 服务: {}", service_id));
+    match result {
+        Ok(()) => {
+            log::info!("成功更新 MCP 服务 [{}]", service_id_for_log);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
-    };
-
-    if payload.id != service_id && config.mcp_services.iter().any(|s| s.id == payload.id) {
-        return bad_request(format!("新的 MCP 服务 ID [{}] 已存在", payload.id));
+        Err(e) => map_store_err(e),
     }
-
-    if payload.id == "sse" || payload.id == "messages" {
-        return bad_request("MCP 服务 ID 不能为保留字 'sse' 或 'messages'".to_string());
-    }
-
-    config.mcp_services[idx] = payload;
-    save_config_or_err!(state, &config);
-    log::info!("成功更新 MCP 服务 [{}]", service_id);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
 }
 
 /// 删除 MCP 服务配置
@@ -1153,19 +1260,30 @@ pub async fn delete_mcp_service(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let mut config = load_config_or_err!(state);
+    // 「检查存在 + 删除」在闭包内原子完成;不存在时抛 NotFound 标记 -> 404
+    let service_id_for_log = service_id.clone();
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            let before = config.mcp_services.len();
+            config.mcp_services.retain(|s| s.id != service_id);
+            if config.mcp_services.len() == before {
+                anyhow::bail!(NotFoundErr(format!(
+                    "未找到要删除的 MCP 服务: {}",
+                    service_id
+                )));
+            }
+            Ok(())
+        }))
+        .await;
 
-    let idx = match config.mcp_services.iter().position(|s| s.id == service_id) {
-        Some(i) => i,
-        None => {
-            return not_found(format!("未找到要删除的 MCP 服务: {}", service_id));
+    match result {
+        Ok(()) => {
+            log::info!("成功删除 MCP 服务 [{}]", service_id_for_log);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
-    };
-
-    config.mcp_services.remove(idx);
-    save_config_or_err!(state, &config);
-    log::info!("成功删除 MCP 服务 [{}]", service_id);
-    (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        Err(e) => map_store_err(e),
+    }
 }
 
 /// 获取特定 MCP 服务运行时已成功解析加载的工具明细

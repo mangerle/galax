@@ -4,7 +4,7 @@ use crate::timeout::TimeoutConfig;
 use serde::{Deserialize, Serialize};
 
 /// 路由定义，对应配置文件中的静态或动态路由配置结构。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteDefinition {
     /// 路由唯一标识
     pub id: String,

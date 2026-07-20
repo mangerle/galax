@@ -3,7 +3,7 @@ use axum::{
     middleware::from_fn_with_state,
     routing::{delete, get, post, put},
 };
-use galax_config::{ConfigSource, ConsoleAccount};
+use galax_config::{ConfigStore, ConsoleAccount};
 use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
 use serde::Serialize;
@@ -168,9 +168,9 @@ impl Session {
     }
 }
 
-// 系统共享状态，保护配置读写并指向统一的配置源
+// 系统共享状态，保护配置读写并指向统一的配置仓库
 pub struct AppState {
-    pub config_source: Arc<dyn ConfigSource>,
+    pub config_store: Arc<dyn ConfigStore>,
     pub system_info: Arc<SystemInfo>,
     /// 网关核心引擎
     pub gateway: Arc<Gateway>,
@@ -203,7 +203,7 @@ impl<T> ApiResponse<T> {
 // ==================== 5. 内部静态 Axum 启动函数 ====================
 
 async fn start_console_server(
-    config_source: Arc<dyn ConfigSource>,
+    config_store: Arc<dyn ConfigStore>,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
     gateway: Arc<Gateway>,
@@ -227,7 +227,7 @@ async fn start_console_server(
     };
 
     let state = Arc::new(AppState {
-        config_source,
+        config_store,
         system_info: Arc::new(system_info),
         gateway,
         lb_registry,
@@ -338,22 +338,22 @@ impl pingora::services::Service for ConsoleService {
         mut shutdown: pingora::server::ShutdownWatch,
         _listeners_per_fd: usize,
     ) {
-        log::info!("控制台集成服务已启动，等待网关动态配置源就绪...");
-        let source = loop {
-            if let Some(src) = self.gateway.get_config_source() {
-                break src;
+        log::info!("控制台集成服务已启动，等待网关动态配置仓库就绪...");
+        let store = loop {
+            if let Some(s) = self.gateway.get_config_store() {
+                break s;
             }
-            self.gateway.config_source_notify.notified().await;
+            self.gateway.config_store_notify.notified().await;
         };
 
         log::info!(
-            "网关动态配置源已就绪，正在拉起嵌入式控制台网页与API服务 (端口: {})...",
+            "网关动态配置仓库已就绪，正在拉起嵌入式控制台网页与API服务 (端口: {})...",
             self.system_info.console_port
         );
 
         tokio::select! {
             res = start_console_server(
-                source,
+                store,
                 self.system_info.clone(),
                 self.accounts.clone(),
                 self.gateway.clone(),

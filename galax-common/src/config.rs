@@ -1,8 +1,9 @@
 use crate::plugin::PluginDefinition;
 use crate::route::RouteDefinition;
 use crate::service::ServiceConfig;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// HTTPS 模式枚举，控制域名的 HTTP/HTTPS 策略。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,7 +108,7 @@ fn default_response_buffer_limit() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpServiceConfig {
     /// 服务唯一标识,即路径参数 `{service_name}` 的值。
-    /// 不得为保留字(`sse`/`messages`),校验见 `DynamicConfigExt::validate`。
+    /// 不得为保留字(`sse`/`messages`),校验见 [`DynamicConfig::validate`]。
     pub id: String,
     /// 是否启用。
     #[serde(default = "default_enabled")]
@@ -159,4 +160,218 @@ pub enum OpenapiLocation {
 
 fn default_refresh_interval() -> u64 {
     300
+}
+
+// ==================== 语义校验 ====================
+//
+// validate() 原为 galax-config 中 DynamicConfigExt trait 的扩展方法,现下沉为本 crate 的
+// inherent method:ConfigStore(crate::store)的写路径需要在落盘前校验,galax-common
+// 不能反向依赖 galax-config。galax-config 中 DynamicConfigExt::validate 保留为委托。
+//
+// 校验按「实体级 / 跨实体」两层拆分:实体级子集(如 [`validate_route_entity`])不依赖
+// 全量配置,可供未来的行级 CRUD(数据库后端)复用;跨实体规则(唯一性、引用存在性、
+// base_path 冲突)只在 [`DynamicConfig::validate`] 全量路径执行。
+
+impl DynamicConfig {
+    /// 校验配置语义(实体级规则 + 跨实体规则),全量校验唯一入口。
+    ///
+    /// 由各配置后端的 `ConfigStore::modify_all` 实现在闭包执行后、持久化前调用一次。
+    pub fn validate(&self) -> Result<()> {
+        validate_routes(&self.routes)?;
+        let cert_ids = validate_certificates(&self.certificates)?;
+        validate_domains(&self.domains, &cert_ids)?;
+        validate_mcp(&self.mcp, &self.mcp_services, &self.services)?;
+        Ok(())
+    }
+}
+
+/// 实体级校验子集:路由 id、uri 非空。
+pub fn validate_route_entity(route: &RouteDefinition) -> Result<()> {
+    if route.id.is_empty() {
+        bail!("存在空路由 id,路由 id 必须非空");
+    }
+    if route.uri.is_empty() {
+        bail!("路由 [{}] 的 uri 为空", route.id);
+    }
+    Ok(())
+}
+
+/// 跨实体:实体级校验 + 路由 id 唯一性。
+fn validate_routes(routes: &[RouteDefinition]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(routes.len());
+    for r in routes {
+        validate_route_entity(r)?;
+        if !seen.insert(&r.id) {
+            bail!("路由 id 重复: {}", r.id);
+        }
+    }
+    Ok(())
+}
+
+/// 实体级校验子集:证书 id/cert/key 非空。
+pub fn validate_certificate_entity(cert: &CertificateConfig) -> Result<()> {
+    if cert.id.is_empty() {
+        bail!("证书 id 不能为空");
+    }
+    if cert.cert.is_empty() {
+        bail!("证书 [{}] 的 cert 路径不能为空", cert.id);
+    }
+    if cert.key.is_empty() {
+        bail!("证书 [{}] 的 key 路径不能为空", cert.id);
+    }
+    Ok(())
+}
+
+/// 跨实体:实体级校验 + 证书 id 唯一性,返回已校验的证书 id 集合供域名校验引用。
+fn validate_certificates(certs: &[CertificateConfig]) -> Result<HashSet<&String>> {
+    let mut seen = HashSet::with_capacity(certs.len());
+    for c in certs {
+        validate_certificate_entity(c)?;
+        if !seen.insert(&c.id) {
+            bail!("证书 id 重复: {}", c.id);
+        }
+    }
+    Ok(seen)
+}
+
+/// 实体级校验子集:域名 host 非空。
+pub fn validate_domain_entity(domain: &DomainConfig) -> Result<()> {
+    if domain.host.is_empty() {
+        bail!("域名 host 不能为空");
+    }
+    Ok(())
+}
+
+/// 跨实体:实体级校验 + host 唯一性 + 绑定证书 id 存在性。
+fn validate_domains(domains: &[DomainConfig], cert_ids: &HashSet<&String>) -> Result<()> {
+    let mut seen = HashSet::with_capacity(domains.len());
+    for d in domains {
+        validate_domain_entity(d)?;
+        if !seen.insert(&d.host) {
+            bail!("域名 host 重复: {}", d.host);
+        }
+        if let Some(cert_id) = &d.certificate_id {
+            if !cert_ids.contains(cert_id) {
+                bail!("域名 [{}] 绑定的证书 id [{}] 不存在", d.host, cert_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 实体级校验子集:MCP 服务保留字约束、与 path_prefix 冲突、id 字符集(禁下划线)、
+/// OpenAPI 来源必填。不依赖全量配置中的其他实体,可供行级 CRUD 复用。
+///
+/// 跨实体规则(id 唯一性、base_path 冲突、upstream 存在性)只在 [`DynamicConfig::validate`] 全量路径执行。
+pub fn validate_mcp_entity(svc: &McpServiceConfig, path_prefix: &str) -> Result<()> {
+    // 保留字约束:id 不得为 sse/messages,也不得等于 path_prefix 本身
+    // (避免与聚合入口 /mcp-servers/sse、/mcp-servers/messages 在路径上同构冲突)
+    if galax_mcp::protocol::RESERVED_SERVICE_NAMES.contains(&svc.id.as_str()) {
+        bail!("MCP 服务 id [{}] 为保留字,不得使用 sse / messages", svc.id);
+    }
+    if svc.id == path_prefix {
+        bail!(
+            "MCP 服务 id [{}] 与全局 path_prefix [{}] 冲突",
+            svc.id,
+            path_prefix
+        );
+    }
+    // id 字符集:禁止下划线。聚合工具名形如 {id}_{tool},id 含下划线会使前缀分割点
+    // 不唯一(服务 a 的工具 b_c 与服务 a_b 的工具 c 聚合名同为 a_b_c),引发错误分发。
+    if svc.id.contains('_') {
+        bail!(
+            "MCP 服务 id [{}] 不得含下划线(避免聚合工具名前缀歧义)",
+            svc.id
+        );
+    }
+    // OpenAPI 来源必填:本地路径或远程 URL 不得为空
+    match &svc.openapi.source {
+        OpenapiLocation::Local { path } if path.trim().is_empty() => {
+            bail!(
+                "MCP 服务 [{}] 的 openapi.source.local.path 不能为空",
+                svc.id
+            );
+        }
+        OpenapiLocation::Remote { url, .. } if url.trim().is_empty() => {
+            bail!(
+                "MCP 服务 [{}] 的 openapi.source.remote.url 不能为空",
+                svc.id
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 跨实体 MCP 校验:实体级规则 + id 唯一性 + upstream 存在性 + base_path 冲突。
+/// 详见设计文档 §4.5。
+fn validate_mcp(
+    global: &McpGlobalConfig,
+    mcp_services: &[McpServiceConfig],
+    services: &BTreeMap<String, ServiceConfig>,
+) -> Result<()> {
+    let prefix = global.path_prefix.as_str();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(mcp_services.len());
+    // 收集非空 base_path(去尾部斜杠),用于循环后的冲突检测
+    let mut base_paths: Vec<(&str, &str)> = Vec::new();
+    for svc in mcp_services {
+        validate_mcp_entity(svc, prefix)?;
+        // id 唯一性
+        if !seen.insert(svc.id.as_str()) {
+            bail!("MCP 服务 id 重复: {}", svc.id);
+        }
+        // upstream 存在性:剥 lb:// 前缀后必须在 services 段声明,配置笔误启动即报错,
+        // 而非推迟到运行时 tools/call 的 upstream_peer 失败(问题 10)。
+        if let Some(upstream) = &svc.upstream {
+            let svc_name = galax_mcp::strip_upstream_prefix(upstream);
+            if !services.contains_key(svc_name) {
+                bail!(
+                    "MCP 服务 [{}] 的 upstream [{}] 未在 services 段声明(剥前缀后为 [{}])",
+                    svc.id,
+                    upstream,
+                    svc_name
+                );
+            }
+        }
+        // 收集 base_path 供循环后冲突检测
+        if let Some(bp) = &svc.base_path {
+            let bp_trimmed = bp.trim_end_matches('/');
+            if !bp_trimmed.is_empty() {
+                base_paths.push((svc.id.as_str(), bp_trimmed));
+            }
+        }
+    }
+
+    // base_path 冲突检测:不得与 path_prefix 相同,不得互相重复或互为前缀,
+    // 否则 match_endpoint_custom 的遍历匹配会产生歧义(端点识别问题 13)
+    for (i, (id_i, bp_i)) in base_paths.iter().enumerate() {
+        if *bp_i == prefix {
+            bail!(
+                "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 冲突",
+                id_i,
+                bp_i,
+                prefix
+            );
+        }
+        for (id_j, bp_j) in base_paths.iter().skip(i + 1) {
+            if bp_i == bp_j {
+                bail!(
+                    "MCP 服务 [{}] 与 [{}] 的 base_path [{}] 重复",
+                    id_i,
+                    id_j,
+                    bp_i
+                );
+            }
+            if bp_i.starts_with(&format!("{}/", bp_j)) || bp_j.starts_with(&format!("{}/", bp_i)) {
+                bail!(
+                    "MCP 服务 [{}] 的 base_path [{}] 与 [{}] 的 [{}] 互为前缀,端点识别歧义",
+                    id_i,
+                    bp_i,
+                    id_j,
+                    bp_j
+                );
+            }
+        }
+    }
+    Ok(())
 }

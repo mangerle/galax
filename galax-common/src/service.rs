@@ -47,7 +47,7 @@ impl HealthCheckConfig {
 }
 
 /// 服务级配置模型。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceConfig {
     /// 负载均衡策略名称。
     #[serde(default = "ServiceConfig::default_lb_policy")]

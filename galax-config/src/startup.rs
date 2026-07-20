@@ -35,9 +35,9 @@ pub enum DiscoveryConfig {
 
 /// 动态配置源的静态描述:告诉网关「去哪里拉动态配置」。
 ///
-/// 网关启动时根据此字段选择并构造对应的 [`ConfigSource`](crate::source::ConfigSource) 实现。
+/// 网关启动时根据此字段选择并构造对应的 [`ConfigStore`](crate::store::ConfigStore) 实现。
 /// 支持本地文件(`File`)与 Nacos 配置中心(`Nacos`)两种分支,
-/// 由 `DynamicConfigSpec::build`(实现见 [`source`](crate::source) 模块)内部转译为具体实现;
+/// 由 `DynamicConfigSpec::build`(实现见 [`store`](crate::store) 模块)内部转译为具体实现;
 /// 后续可平滑扩展 `Etcd` 等。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -49,7 +49,8 @@ pub enum DynamicConfigSpec {
         path: String,
     },
     /// 基于 Nacos 配置中心的动态配置源。一个 `data_id` 对应一份完整
-    /// [`DynamicConfig`] YAML 字符串,在 Nacos 控制台修改后经长连接实时推送热重载。
+    /// [`DynamicConfig`](crate::dynamic::DynamicConfig) YAML 字符串,
+    /// 在 Nacos 控制台修改后经长连接实时推送热重载。
     Nacos {
         /// Nacos 服务器地址,例如 "127.0.0.1:8848"
         server_addr: String,
