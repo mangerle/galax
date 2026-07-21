@@ -5,7 +5,7 @@ use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 use tokio::sync::broadcast;
 
-use galax_config::{ConfigEvent, DynamicConfigSpec};
+use galax_config::{ConfigEvent, DiscoveryConfig, DynamicConfigSpec};
 use galax_core::Gateway;
 
 /// 动态配置仓库后台服务。
@@ -34,11 +34,22 @@ use galax_core::Gateway;
 pub struct ConfigStoreService {
     gateway: Arc<Gateway>,
     spec: DynamicConfigSpec,
+    /// 启动配置的 discovery 源,首次启动时作为 ConfigStore 种子写入(若 ConfigStore 为空),
+    /// 之后统一由 ConfigStore(控制台)管理。消除"启动配置源 vs ConfigStore 源共存"。
+    startup_discovery: Vec<DiscoveryConfig>,
 }
 
 impl ConfigStoreService {
-    pub fn new(gateway: Arc<Gateway>, spec: DynamicConfigSpec) -> Self {
-        Self { gateway, spec }
+    pub fn new(
+        gateway: Arc<Gateway>,
+        spec: DynamicConfigSpec,
+        startup_discovery: Vec<DiscoveryConfig>,
+    ) -> Self {
+        Self {
+            gateway,
+            spec,
+            startup_discovery,
+        }
     }
 
     /// 启动阶段失败时立即退出进程,交由外部重启重试。
@@ -83,10 +94,37 @@ impl Service for ConfigStoreService {
         // 3. 加载初始配置并 apply,Gateway 从空配置切换到真实配置。
         //    初始加载失败采用 fail-fast:直接退出,交由外部重启重试,
         //    避免网关以空配置静默运行(所有请求 404,比启动失败更危险)。
-        let initial = match store.load_config().await {
+        let mut initial = match store.load_config().await {
             Ok(config) => config,
             Err(e) => Self::fail_fast("加载初始配置", e),
         };
+
+        // 种子:ConfigStore 无 discovery 源时,把启动配置的 discovery 作为种子写入,
+        // 之后统一由 ConfigStore(控制台)管理,消除"启动配置源 vs ConfigStore 源共存"。
+        if initial.discovery_sources.is_empty() && !self.startup_discovery.is_empty() {
+            let mut seed = self.startup_discovery.clone();
+            for src in &mut seed {
+                src.ensure_id();
+            }
+            log::info!(
+                "ConfigStore 无发现源,将启动配置的 {} 个 discovery 源作为种子写入",
+                seed.len()
+            );
+            if let Err(e) = store
+                .modify_all(Box::new(move |config| {
+                    config.discovery_sources = seed;
+                    Ok(())
+                }))
+                .await
+            {
+                Self::fail_fast("写入 discovery 种子", e);
+            }
+            initial = match store.load_config().await {
+                Ok(config) => config,
+                Err(e) => Self::fail_fast("重新加载配置", e),
+            };
+        }
+
         log::info!(
             "初始动态配置已就绪:routes={}, global_plugins={}, services={}",
             initial.routes.len(),

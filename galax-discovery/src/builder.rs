@@ -17,15 +17,12 @@ use std::sync::Arc;
 pub async fn build_discovery_client_from_config(
     config: &DiscoveryConfig,
 ) -> Result<Arc<dyn DiscoveryClient>> {
-    match config {
-        DiscoveryConfig::Static { id, services } => {
-            let client_id = if id.is_empty() {
-                let mut names: Vec<&str> = services.keys().map(|s| s.as_str()).collect();
-                names.sort();
-                format!("static-{}", names.join(","))
-            } else {
-                id.clone()
-            };
+    // id 为空时兜底生成(与 ConfigStore 种子写入的 ensure_id 对齐,保证两端 id 一致)
+    let mut config = config.clone();
+    config.ensure_id();
+    let client_id = config.id().to_string();
+    match &config {
+        DiscoveryConfig::Static { services, .. } => {
             log::info!(
                 "构造静态发现客户端(id={}, 服务数={})",
                 client_id,
@@ -35,18 +32,13 @@ pub async fn build_discovery_client_from_config(
                 as Arc<dyn DiscoveryClient>)
         }
         DiscoveryConfig::Nacos {
-            id,
             server_addr,
             namespace,
             group,
             username,
             password,
+            ..
         } => {
-            let client_id = if id.is_empty() {
-                format!("nacos-{}", server_addr)
-            } else {
-                id.clone()
-            };
             log::info!(
                 "构造 Nacos 发现客户端(id={}, server_addr={}, namespace={}, group={}, 认证={})",
                 client_id,

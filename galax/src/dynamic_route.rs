@@ -6,27 +6,25 @@ use async_trait::async_trait;
 use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 
-use galax_config::DiscoveryConfig;
 use galax_core::Gateway;
-use galax_discovery::{
-    CompositeDiscoveryClient, DiscoveryClient, build_discovery_client_from_config,
-};
+use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::LoadBalancerRegistry;
 
-/// 路由动态自发现 + 服务发现客户端注入后台服务。
+/// 路由自发现后台服务。
 ///
 /// 职责:
-/// 1. 在 Pingora Runtime 内构造 [`CompositeDiscoveryClient`] 并注入 [`LoadBalancerRegistry`]
-///    (Nacos NamingService 长连接依赖 Runtime,必须在 Pingora Runtime 构造);
+/// 1. 在 Pingora Runtime 内构造**空** [`CompositeDiscoveryClient`] 并注入
+///    [`LoadBalancerRegistry`](lb 懒加载依赖它);实际 discovery 源由 ConfigStore
+///    统一管理,经 [`Gateway::sync_discovery_sources`] 全量同步加入 Composite。
+///    启动配置(gateway.yaml 的 discovery 段)作为 ConfigStore 种子首次写入,
+///    之后统一由控制台增删改,消除"启动配置源 vs ConfigStore 源共存"。
 /// 2. 若开启 `dynamic_route`,定时轮询服务发现,把「微服务名集合」全量替换给
 ///    [`Gateway`],由其与配置源路由合并、原子重建,生成 `/<service>/**` 兜底路由。
 ///
-/// 无论 `dynamic_route` 是否开启,职责 1 都会执行——`lb_registry` 的懒加载依赖它。
-/// `dynamic_route=false` 时仅注入客户端、不衍生兜底路由。
+/// 无论 `dynamic_route` 是否开启,职责 1 都会执行。
 pub struct DynamicRouteDiscoveryService {
     gateway: Arc<Gateway>,
     lb_registry: Arc<LoadBalancerRegistry>,
-    discovery_configs: Vec<DiscoveryConfig>,
     /// 是否开启服务发现衍生的兜底路由自动同步
     dynamic_route: bool,
 }
@@ -35,30 +33,14 @@ impl DynamicRouteDiscoveryService {
     pub fn new(
         gateway: Arc<Gateway>,
         lb_registry: Arc<LoadBalancerRegistry>,
-        discovery_configs: Vec<DiscoveryConfig>,
         dynamic_route: bool,
     ) -> Self {
         Self {
             gateway,
             lb_registry,
-            discovery_configs,
             dynamic_route,
         }
     }
-}
-
-/// 从配置列表构建服务发现融合客户端。
-/// 由 [`DynamicRouteDiscoveryService`] 在 Pingora Runtime 内调用,
-/// 确保底层 Nacos NamingService 长连接由 Pingora Runtime 持续驱动。
-async fn build_discovery_client(
-    configs: &[DiscoveryConfig],
-) -> anyhow::Result<Arc<CompositeDiscoveryClient>> {
-    let mut clients: Vec<Arc<dyn DiscoveryClient>> = vec![];
-    for disc_cfg in configs {
-        clients.push(build_discovery_client_from_config(disc_cfg).await?);
-    }
-
-    Ok(Arc::new(CompositeDiscoveryClient::new(clients)))
 }
 
 #[async_trait]
@@ -71,19 +53,18 @@ impl Service for DynamicRouteDiscoveryService {
     ) {
         log::info!("动态路由同步服务已启动");
 
-        // 1. 构造 discovery_client 并注入 lb_registry(总是执行,lb 懒加载依赖它)
-        let discovery_client = match build_discovery_client(&self.discovery_configs).await {
-            Ok(c) => c,
-            Err(e) => {
-                log::error!("构造服务发现客户端失败,服务退出: {:?}", e);
-                return;
-            }
-        };
+        // 1. 注入空 Composite(discovery 源由 ConfigStore 管理经 sync_discovery_sources 加入)
+        let discovery_client = Arc::new(CompositeDiscoveryClient::new(vec![]));
         self.lb_registry
             .set_discovery_client(discovery_client.clone());
-        log::info!("已注入 discovery_client 到 LoadBalancerRegistry");
+        log::info!("已注入空 discovery_client 到 LoadBalancerRegistry");
 
-        // 2. 未开启衍生兜底路由:仅完成注入,等待停机
+        // 2. 触发一次同步:把 ConfigStore 已加载的 discovery 源加入 Composite。
+        //    ConfigStoreService 可能尚未 apply(base_config 为空,同步无源);
+        //    其 apply_dynamic 时会再次同步,二者幂等。
+        self.gateway.sync_discovery_sources().await;
+
+        // 3. 未开启衍生兜底路由:仅完成注入,等待停机
         if !self.dynamic_route {
             log::info!("dynamic_route 未开启,跳过兜底路由衍生,仅保留 discovery_client 注入");
             let _ = shutdown.changed().await;

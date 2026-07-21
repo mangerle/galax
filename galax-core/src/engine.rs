@@ -383,24 +383,36 @@ impl Gateway {
             .apply_health_check_configs(hc_configs)
             .await;
 
-        // 5. 服务发现源同步(只增不删):把 config 里有但 Composite 没有的源加入。
-        //    不移除多余的--保留启动配置(gateway.yaml 的 discovery 段)注入的源;
-        //    运行期删除走 apply_config_events 的 DiscoverySourceDeleted 事件。
-        //    Lagged 全量恢复时可能残留,但不影响路由(Composite 按实例去重),不崩溃。
+        // 5. 服务发现源全量同步:以 config 为准增删 Composite 子客户端
+        //    (discovery 源统一由 ConfigStore 管理,启动配置作为种子首次写入)。
         self.sync_discovery_sources().await;
     }
 
-    /// 把 `base_config` 里有但 Composite 没有的发现源加入(只增不删)。
+    /// 把 `base_config` 的发现源全量同步到 Composite(增删以 config 为准)。
     ///
-    /// 用于 [`apply_dynamic`](Self::apply_dynamic) 的初始加载与 Lagged 全量恢复。
-    /// 不移除多余的源,以保留启动配置注入的源;运行期删除走
-    /// [`apply_config_events`](Self::apply_config_events) 的 `DiscoverySourceDeleted` 事件。
-    async fn sync_discovery_sources(&self) {
+    /// 用于 [`apply_dynamic`](Self::apply_dynamic) 的初始加载与 Lagged 全量恢复,
+    /// 以及 [`DynamicRouteDiscoveryService`] 注入空 Composite 后的首次同步。
+    /// discovery 源统一由 ConfigStore 管理(启动配置作为种子首次写入),故全量同步
+    /// 以 config 为准:移除 Composite 里 config 没有的源,添加 config 有但 Composite 没有的源。
+    pub async fn sync_discovery_sources(&self) {
         let Some(composite) = self.lb_registry.get_discovery_client() else {
             return;
         };
         let config = self.base_config.load_full();
+        let target_ids: HashSet<String> = config
+            .discovery_sources
+            .iter()
+            .map(|s| s.id().to_string())
+            .collect();
         let current_ids: HashSet<String> = composite.client_ids().into_iter().collect();
+        // 移除 Composite 里 config 没有的源(统一来源:以 ConfigStore 为准)
+        for id in current_ids.iter() {
+            if !target_ids.contains(id.as_str()) {
+                log::info!("发现源同步移除(id={})", id);
+                composite.remove_client(id).await;
+            }
+        }
+        // 添加 config 有但 Composite 没有的源
         for src in &config.discovery_sources {
             if current_ids.contains(src.id()) {
                 continue;

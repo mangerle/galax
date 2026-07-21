@@ -49,7 +49,7 @@
     <a-drawer
       :open="drawerVisible"
       :title="drawerMode === 'add' ? '新增服务来源' : '编辑服务来源'"
-      width="560"
+      width="640"
       @close="closeDrawer"
     >
       <a-form layout="vertical">
@@ -82,16 +82,41 @@
         </template>
 
         <template v-else>
-          <a-form-item label="静态服务实例(JSON)" required>
-            <a-textarea
-              v-model:value="formState.servicesJson"
-              :rows="10"
-              placeholder='{"user-service":[{"ip":"10.0.0.1","port":8080,"weight":100,"tags":["v1"]}]}'
-            />
-            <div style="color: #999; font-size: 12px; margin-top: 4px">
-              键为服务名,值为实例列表;instance_id 可省略(自动生成)
+          <div
+            v-for="(svc, sIdx) in formState.services"
+            :key="sIdx"
+            style="border: 1px solid #f0f0f0; padding: 12px; margin-bottom: 12px; border-radius: 4px;"
+          >
+            <a-row :gutter="8" align="middle">
+              <a-col :span="10">
+                <a-input v-model:value="svc.name" placeholder="服务名,如 user-service" addon-before="服务名" />
+              </a-col>
+              <a-col :span="14" style="text-align: right">
+                <a-button type="link" danger size="small" @click="removeService(sIdx)">删除服务</a-button>
+              </a-col>
+            </a-row>
+            <div v-for="(inst, iIdx) in svc.instances" :key="iIdx" style="margin-top: 8px;">
+              <a-row :gutter="8" align="middle">
+                <a-col :span="7">
+                  <a-input v-model:value="inst.ip" placeholder="IP" />
+                </a-col>
+                <a-col :span="4">
+                  <a-input-number v-model:value="inst.port" placeholder="端口" :min="1" :max="65535" style="width: 100%" />
+                </a-col>
+                <a-col :span="4">
+                  <a-input-number v-model:value="inst.weight" placeholder="权重" :min="0" :max="1000" style="width: 100%" />
+                </a-col>
+                <a-col :span="7">
+                  <a-input v-model:value="inst.tags" placeholder="标签(逗号分隔,如 v1,gray)" />
+                </a-col>
+                <a-col :span="2" style="text-align: right">
+                  <a-button type="link" danger size="small" @click="removeInstance(sIdx, iIdx)">删除</a-button>
+                </a-col>
+              </a-row>
             </div>
-          </a-form-item>
+            <a-button type="dashed" size="small" block style="margin-top: 8px" @click="addInstance(sIdx)">+ 添加实例</a-button>
+          </div>
+          <a-button type="dashed" block @click="addService">+ 添加服务</a-button>
         </template>
       </a-form>
 
@@ -126,6 +151,16 @@ const columns = [
   { title: '操作', key: 'action', width: 140 },
 ];
 
+interface Instance {
+  ip: string;
+  port: number | undefined;
+  weight: number;
+  tags: string;
+}
+interface Service {
+  name: string;
+  instances: Instance[];
+}
 interface FormState {
   type: 'Static' | 'Nacos';
   id: string;
@@ -134,9 +169,15 @@ interface FormState {
   group: string;
   username: string;
   password: string;
-  servicesJson: string;
+  services: Service[];
 }
 
+function emptyInstance(): Instance {
+  return { ip: '', port: undefined, weight: 100, tags: '' };
+}
+function emptyService(): Service {
+  return { name: '', instances: [emptyInstance()] };
+}
 function emptyForm(): FormState {
   return {
     type: 'Static',
@@ -146,12 +187,24 @@ function emptyForm(): FormState {
     group: '',
     username: '',
     password: '',
-    servicesJson:
-      '{\n  "user-service": [\n    {"ip": "127.0.0.1", "port": 8080, "weight": 100, "tags": []}\n  ]\n}',
+    services: [emptyService()],
   };
 }
 
 const formState = ref<FormState>(emptyForm());
+
+function addService() {
+  formState.value.services.push(emptyService());
+}
+function removeService(idx: number) {
+  formState.value.services.splice(idx, 1);
+}
+function addInstance(sIdx: number) {
+  formState.value.services[sIdx].instances.push(emptyInstance());
+}
+function removeInstance(sIdx: number, iIdx: number) {
+  formState.value.services[sIdx].instances.splice(iIdx, 1);
+}
 
 async function fetchSources() {
   loading.value = true;
@@ -175,6 +228,17 @@ function showEditDrawer(record: any) {
   drawerMode.value = 'edit';
   editingId.value = record.id;
   const c = record.config || {};
+  const services: Service[] = c.services
+    ? Object.entries(c.services).map(([name, insts]: [string, any]) => ({
+        name,
+        instances: (insts || []).map((inst: any) => ({
+          ip: inst.ip || '',
+          port: inst.port,
+          weight: inst.weight ?? 100,
+          tags: (inst.tags || []).join(','),
+        })),
+      }))
+    : [];
   formState.value = {
     type: record.type,
     id: record.id,
@@ -183,7 +247,7 @@ function showEditDrawer(record: any) {
     group: c.group || '',
     username: c.username || '',
     password: c.password || '',
-    servicesJson: c.services ? JSON.stringify(c.services, null, 2) : '{}',
+    services: services.length ? services : [emptyService()],
   };
   drawerVisible.value = true;
 }
@@ -194,12 +258,24 @@ function closeDrawer() {
 
 function buildPayload(): any | null {
   if (formState.value.type === 'Static') {
-    let services: unknown;
-    try {
-      services = JSON.parse(formState.value.servicesJson || '{}');
-    } catch {
-      message.error('静态服务实例 JSON 格式错误');
-      return null;
+    const services: Record<string, any[]> = {};
+    for (const svc of formState.value.services) {
+      if (!svc.name) {
+        message.warning('请填写服务名');
+        return null;
+      }
+      for (const inst of svc.instances) {
+        if (!inst.ip || !inst.port) {
+          message.warning(`服务 [${svc.name}] 的实例 IP 和端口不能为空`);
+          return null;
+        }
+      }
+      services[svc.name] = svc.instances.map(inst => ({
+        ip: inst.ip,
+        port: Number(inst.port),
+        weight: inst.weight,
+        tags: inst.tags ? inst.tags.split(',').map(t => t.trim()).filter(Boolean) : [],
+      }));
     }
     return { type: 'Static', id: formState.value.id, services };
   }

@@ -100,4 +100,23 @@ impl DiscoveryConfig {
             DiscoveryConfig::Nacos { .. } => "Nacos",
         }
     }
+
+    /// 若 id 为空,按类型兜底生成(Static 用服务名、Nacos 用 server_addr),
+    /// 保证 ConfigStore 持久化与运行期增删可定位。生产环境建议显式提供 id。
+    pub fn ensure_id(&mut self) {
+        match self {
+            DiscoveryConfig::Static { id, services } => {
+                if id.is_empty() {
+                    let mut names: Vec<&str> = services.keys().map(|s| s.as_str()).collect();
+                    names.sort();
+                    *id = format!("static-{}", names.join(","));
+                }
+            }
+            DiscoveryConfig::Nacos { id, server_addr, .. } => {
+                if id.is_empty() {
+                    *id = format!("nacos-{}", server_addr);
+                }
+            }
+        }
+    }
 }

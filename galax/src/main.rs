@@ -169,11 +169,11 @@ fn main() -> Result<()> {
     server.add_service(ConfigStoreService::new(
         gateway.clone(),
         config.dynamic_config.clone(),
+        config.discovery.clone(),
     ));
     server.add_service(DynamicRouteDiscoveryService::new(
         gateway.clone(),
         lb_registry.clone(),
-        config.discovery.clone(),
         config.dynamic_route,
     ));
     server.add_service(health_check::HealthCheckService::new(lb_registry.clone()));
