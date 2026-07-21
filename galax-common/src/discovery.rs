@@ -6,8 +6,14 @@ use std::sync::atomic::AtomicUsize;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceInstance {
     /// 实例唯一标识，用于多源去重
+    /// 运行期派生字段:配置层不参与序列化(Static 由 [`DiscoveryConfig::ensure_instances`] 按 `ip#port#service` 生成,
+    /// Nacos 在实例映射时填充),确保多源同实例可去重
+    #[serde(skip)]
     pub instance_id: String,
     /// 所属微服务名称
+    /// 运行期派生字段:配置层不参与序列化(Static 由 [`DiscoveryConfig::ensure_instances`] 用所在服务名 HashMap key 填充,
+    /// Nacos 在实例映射时填充)
+    #[serde(skip)]
     pub service_name: String,
     /// 物理 IP 地址
     pub ip: String,
@@ -112,11 +118,122 @@ impl DiscoveryConfig {
                     *id = format!("static-{}", names.join(","));
                 }
             }
-            DiscoveryConfig::Nacos { id, server_addr, .. } => {
+            DiscoveryConfig::Nacos {
+                id, server_addr, ..
+            } => {
                 if id.is_empty() {
                     *id = format!("nacos-{}", server_addr);
                 }
             }
         }
+    }
+
+    /// 补全 Static 源实例的缺省字段:
+    /// - `service_name` 为空时用所在服务名(HashMap key)填充
+    /// - `instance_id` 为空时按 `ip#port#service` 兜底,规则与 Nacos 客户端构建对齐,确保多源同实例可去重
+    /// 仅 Static 源需要处理(Nacos 在实例映射时已填充)。
+    pub fn ensure_instances(&mut self) {
+        if let DiscoveryConfig::Static { services, .. } = self {
+            for (svc_name, list) in services.iter_mut() {
+                for inst in list.iter_mut() {
+                    if inst.service_name.is_empty() {
+                        inst.service_name = svc_name.clone();
+                    }
+                    if inst.instance_id.is_empty() {
+                        inst.instance_id = format!("{}#{}#{}", inst.ip, inst.port, svc_name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn make_instance(id: &str, svc: &str, ip: &str, port: u16) -> ServiceInstance {
+        ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: svc.to_string(),
+            ip: ip.to_string(),
+            port,
+            tags: vec![],
+            weight: 100,
+            active_conns: Default::default(),
+        }
+    }
+
+    fn static_with(id: &str, svc: &str, insts: Vec<ServiceInstance>) -> DiscoveryConfig {
+        let mut services = HashMap::new();
+        services.insert(svc.to_string(), insts);
+        DiscoveryConfig::Static {
+            id: id.to_string(),
+            services,
+        }
+    }
+
+    #[test]
+    fn ensure_instances_fills_empty_and_keeps_existing() {
+        let mut src = static_with(
+            "s1",
+            "user-service",
+            vec![
+                make_instance("", "", "10.0.0.1", 8080),
+                make_instance("custom-id", "kept-svc", "10.0.0.2", 8081),
+            ],
+        );
+        src.ensure_instances();
+        match src {
+            DiscoveryConfig::Static { services, .. } => {
+                let list = services.get("user-service").unwrap();
+                // service_name 为空时用 HashMap key 填充
+                assert_eq!(list[0].service_name, "user-service");
+                // instance_id 为空时按 ip#port#service 兜底,规则与 nacos_impl.rs 对齐
+                assert_eq!(list[0].instance_id, "10.0.0.1#8080#user-service");
+                // 非空字段保留原值
+                assert_eq!(list[1].service_name, "kept-svc");
+                assert_eq!(list[1].instance_id, "custom-id");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn ensure_instances_noop_for_nacos() {
+        let mut src = DiscoveryConfig::Nacos {
+            id: "n1".to_string(),
+            server_addr: "http://127.0.0.1:8848".to_string(),
+            namespace: None,
+            group: None,
+            username: None,
+            password: None,
+        };
+        // Nacos 源不处理实例,不应 panic
+        src.ensure_instances();
+    }
+
+    #[test]
+    fn static_instance_skips_derived_fields_in_json() {
+        // instance_id / service_name 为运行期派生字段,配置层序列化不应输出
+        let src = static_with(
+            "s1",
+            "user-service",
+            vec![make_instance("ignored-id", "ignored-svc", "10.0.0.1", 8080)],
+        );
+        let json = serde_json::to_string(&src).unwrap();
+        assert!(
+            !json.contains("instance_id"),
+            "序列化不应包含 instance_id: {}",
+            json
+        );
+        assert!(
+            !json.contains("service_name"),
+            "序列化不应包含 service_name: {}",
+            json
+        );
+        // 配置字段仍正常输出
+        assert!(json.contains("\"ip\":\"10.0.0.1\""));
     }
 }

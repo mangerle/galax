@@ -20,6 +20,8 @@ pub async fn build_discovery_client_from_config(
     // id 为空时兜底生成(与 ConfigStore 种子写入的 ensure_id 对齐,保证两端 id 一致)
     let mut config = config.clone();
     config.ensure_id();
+    // 实例 service_name/instance_id 为空时兜底(静态配置可不填,运行期保证非空)
+    config.ensure_instances();
     let client_id = config.id().to_string();
     match &config {
         DiscoveryConfig::Static { services, .. } => {
@@ -28,8 +30,10 @@ pub async fn build_discovery_client_from_config(
                 client_id,
                 services.len()
             );
-            Ok(Arc::new(StaticDiscoveryClient::new(client_id, services.clone()))
-                as Arc<dyn DiscoveryClient>)
+            Ok(
+                Arc::new(StaticDiscoveryClient::new(client_id, services.clone()))
+                    as Arc<dyn DiscoveryClient>,
+            )
         }
         DiscoveryConfig::Nacos {
             server_addr,

@@ -95,6 +95,13 @@
                 <a-button type="link" danger size="small" @click="removeService(sIdx)">删除服务</a-button>
               </a-col>
             </a-row>
+            <a-row v-if="svc.instances.length > 0" :gutter="8" class="instance-header">
+              <a-col :span="7">IP</a-col>
+              <a-col :span="4">端口</a-col>
+              <a-col :span="4">权重</a-col>
+              <a-col :span="7">标签</a-col>
+              <a-col :span="2" style="text-align: right">操作</a-col>
+            </a-row>
             <div v-for="(inst, iIdx) in svc.instances" :key="iIdx" style="margin-top: 8px;">
               <a-row :gutter="8" align="middle">
                 <a-col :span="7">
@@ -329,3 +336,13 @@ onMounted(() => {
   fetchSources();
 });
 </script>
+
+<style scoped>
+.instance-header {
+  margin-top: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(0, 0, 0, 0.45);
+}
+</style>
