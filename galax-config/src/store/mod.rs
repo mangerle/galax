@@ -1,7 +1,9 @@
 pub mod file;
+pub mod mysql;
 pub mod nacos;
 
 pub use file::FileConfigStore;
+pub use mysql::MysqlConfigStore;
 pub use nacos::NacosConfigStore;
 
 use crate::startup::DynamicConfigSpec;
@@ -46,6 +48,14 @@ impl DynamicConfigSpec {
                     password.clone(),
                 )
                 .await?;
+                Ok(Arc::new(store) as Arc<dyn ConfigStore>)
+            }
+            DynamicConfigSpec::Mysql { url } => {
+                log::info!(
+                    "正在初始化 MySQL 动态配置仓库:连接={}",
+                    mysql::mask_mysql_url(url)
+                );
+                let store = MysqlConfigStore::new(url).await?;
                 Ok(Arc::new(store) as Arc<dyn ConfigStore>)
             }
         }

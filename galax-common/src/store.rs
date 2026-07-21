@@ -88,7 +88,8 @@ pub trait ConfigStore: Send + Sync {
     /// 后端保证闭包在其保护域内执行:
     /// - File:全程持有写锁,load -> 闭包 -> validate -> 原子落盘;
     /// - Nacos:本地写锁横跨 get_config -> 闭包 -> validate -> publish_config;
-    /// - DB(未来):单事务 + 全局行锁,事务内读全量 -> 闭包 -> 全量校验 -> 写回。
+    /// - MySQL:单事务 + config_meta 行锁(SELECT ... FOR UPDATE),事务内读全量 ->
+    ///   闭包 -> 全量校验 -> 事务内写回 -> 版本自增 -> 提交。
     ///
     /// 闭包返回 `Ok` 且 `config.validate()` 通过才持久化;闭包返回 `Err` 则整体放弃,
     /// 什么都不写。校验只在后端实现内发生一次(闭包之后、落盘之前)。
@@ -143,7 +144,7 @@ pub trait ConfigStore: Send + Sync {
 
     /// 原位修改单条路由(路由插件启停等嵌套修改场景)。
     ///
-    /// 闭包在后端保护域内执行(File:全程写锁;DB:行级锁),
+    /// 闭包在后端保护域内执行(File:全程写锁;MySQL:行级 SELECT ... FOR UPDATE),
     /// 「读出路由 -> 修改 -> 校验 -> 落盘」全程原子,杜绝调用方在锁外读再 upsert
     /// 引入的丢失更新。路由不存在时不写入,返回 `Ok(false)`。
     /// 默认实现委托 `modify_all`(全量锁);数据库后端可覆盖为行级实现。

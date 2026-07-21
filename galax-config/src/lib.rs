@@ -25,6 +25,6 @@ pub use startup::{
     ObservabilityConfig, TimestampConfig, TlsConfig,
 };
 pub use store::{
-    ConfigEvent, ConfigModify, ConfigStore, FileConfigStore, NacosConfigStore, RouteModify,
-    diff_configs,
+    ConfigEvent, ConfigModify, ConfigStore, FileConfigStore, MysqlConfigStore, NacosConfigStore,
+    RouteModify, diff_configs,
 };

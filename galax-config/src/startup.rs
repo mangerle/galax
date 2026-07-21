@@ -48,6 +48,15 @@ pub enum DynamicConfigSpec {
         /// 完整配置 YAML 的物理路径
         path: String,
     },
+    /// 基于 MySQL 数据库的动态配置源(兼容 MySQL 5.7,见设计文档 §7)。
+    ///
+    /// 每个配置实体(路由/插件/服务/证书/域名/MCP 服务)独占一行,行级 CRUD 写入,
+    /// 事务提交后即时广播细粒度变更事件。表结构需手动执行 `docs/sql/mysql.sql`
+    /// 初始化,网关启动时校验种子行,缺失即 fail-fast。
+    Mysql {
+        /// sqlx 连接串,例如 "mysql://root:secret@127.0.0.1:3306/galax"
+        url: String,
+    },
     /// 基于 Nacos 配置中心的动态配置源。一个 `data_id` 对应一份完整
     /// [`DynamicConfig`](crate::dynamic::DynamicConfig) YAML 字符串,
     /// 在 Nacos 控制台修改后经长连接实时推送热重载。
@@ -579,6 +588,11 @@ impl GatewayConfig {
                 }
                 if data_id.trim().is_empty() {
                     anyhow::bail!("动态配置源 Nacos 的 data_id 不能为空");
+                }
+            }
+            DynamicConfigSpec::Mysql { url } => {
+                if url.trim().is_empty() {
+                    anyhow::bail!("动态配置源 Mysql 的 url 不能为空");
                 }
             }
         }
