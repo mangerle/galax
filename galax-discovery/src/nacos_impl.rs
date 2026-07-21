@@ -185,13 +185,6 @@ fn map_nacos_instance(
     inst: nacos_sdk::api::naming::ServiceInstance,
     service_name: &str,
 ) -> ServiceInstance {
-    let mut tags = Vec::new();
-    if let Some(version) = inst.metadata.get("version") {
-        tags.push(version.clone());
-    }
-    if let Some(tag) = inst.metadata.get("tag") {
-        tags.push(tag.clone());
-    }
     let port = inst.port as u16;
     let instance_id = inst
         .instance_id
@@ -203,7 +196,7 @@ fn map_nacos_instance(
         service_name: service_name.to_string(),
         ip: inst.ip,
         port,
-        tags,
+        metadata: inst.metadata,
         weight: (inst.weight * 100.0) as u32,
         active_conns: Default::default(),
     }

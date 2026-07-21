@@ -96,15 +96,14 @@
               </a-col>
             </a-row>
             <a-row v-if="svc.instances.length > 0" :gutter="8" class="instance-header">
-              <a-col :span="7">IP</a-col>
+              <a-col :span="8">IP</a-col>
               <a-col :span="4">端口</a-col>
               <a-col :span="4">权重</a-col>
-              <a-col :span="7">标签</a-col>
-              <a-col :span="2" style="text-align: right">操作</a-col>
+              <a-col :span="8" style="text-align: right">操作</a-col>
             </a-row>
             <div v-for="(inst, iIdx) in svc.instances" :key="iIdx" style="margin-top: 8px;">
               <a-row :gutter="8" align="middle">
-                <a-col :span="7">
+                <a-col :span="8">
                   <a-input v-model:value="inst.ip" placeholder="IP" />
                 </a-col>
                 <a-col :span="4">
@@ -113,13 +112,25 @@
                 <a-col :span="4">
                   <a-input-number v-model:value="inst.weight" placeholder="权重" :min="0" :max="1000" style="width: 100%" />
                 </a-col>
-                <a-col :span="7">
-                  <a-input v-model:value="inst.tags" placeholder="标签(逗号分隔,如 v1,gray)" />
-                </a-col>
-                <a-col :span="2" style="text-align: right">
-                  <a-button type="link" danger size="small" @click="removeInstance(sIdx, iIdx)">删除</a-button>
+                <a-col :span="8" style="text-align: right">
+                  <a-button type="link" danger size="small" @click="removeInstance(sIdx, iIdx)">删除实例</a-button>
                 </a-col>
               </a-row>
+              <div class="metadata-block">
+                <div class="meta-label">元数据</div>
+                <a-row v-for="(m, mIdx) in inst.metadata" :key="mIdx" :gutter="8" align="middle" style="margin-top: 4px;">
+                  <a-col :span="8">
+                    <a-input v-model:value="m.key" placeholder="键,如 version" />
+                  </a-col>
+                  <a-col :span="8">
+                    <a-input v-model:value="m.value" placeholder="值,如 v1" />
+                  </a-col>
+                  <a-col :span="8" style="text-align: right">
+                    <a-button type="link" danger size="small" @click="removeMeta(sIdx, iIdx, mIdx)">删除</a-button>
+                  </a-col>
+                </a-row>
+                <a-button type="dashed" size="small" style="margin-top: 4px" @click="addMeta(sIdx, iIdx)">+ 添加元数据</a-button>
+              </div>
             </div>
             <a-button type="dashed" size="small" block style="margin-top: 8px" @click="addInstance(sIdx)">+ 添加实例</a-button>
           </div>
@@ -162,7 +173,7 @@ interface Instance {
   ip: string;
   port: number | undefined;
   weight: number;
-  tags: string;
+  metadata: { key: string; value: string }[];
 }
 interface Service {
   name: string;
@@ -180,7 +191,7 @@ interface FormState {
 }
 
 function emptyInstance(): Instance {
-  return { ip: '', port: undefined, weight: 100, tags: '' };
+  return { ip: '', port: undefined, weight: 100, metadata: [] };
 }
 function emptyService(): Service {
   return { name: '', instances: [emptyInstance()] };
@@ -212,6 +223,12 @@ function addInstance(sIdx: number) {
 function removeInstance(sIdx: number, iIdx: number) {
   formState.value.services[sIdx].instances.splice(iIdx, 1);
 }
+function addMeta(sIdx: number, iIdx: number) {
+  formState.value.services[sIdx].instances[iIdx].metadata.push({ key: '', value: '' });
+}
+function removeMeta(sIdx: number, iIdx: number, mIdx: number) {
+  formState.value.services[sIdx].instances[iIdx].metadata.splice(mIdx, 1);
+}
 
 async function fetchSources() {
   loading.value = true;
@@ -242,7 +259,7 @@ function showEditDrawer(record: any) {
           ip: inst.ip || '',
           port: inst.port,
           weight: inst.weight ?? 100,
-          tags: (inst.tags || []).join(','),
+          metadata: Object.entries(inst.metadata || {}).map(([k, v]: [string, any]) => ({ key: k, value: String(v ?? '') })),
         })),
       }))
     : [];
@@ -277,12 +294,13 @@ function buildPayload(): any | null {
           return null;
         }
       }
-      services[svc.name] = svc.instances.map(inst => ({
-        ip: inst.ip,
-        port: Number(inst.port),
-        weight: inst.weight,
-        tags: inst.tags ? inst.tags.split(',').map(t => t.trim()).filter(Boolean) : [],
-      }));
+      services[svc.name] = svc.instances.map(inst => {
+        const metadata: Record<string, string> = {};
+        for (const m of inst.metadata) {
+          if (m.key) metadata[m.key] = m.value;
+        }
+        return { ip: inst.ip, port: Number(inst.port), weight: inst.weight, metadata };
+      });
     }
     return { type: 'Static', id: formState.value.id, services };
   }
@@ -344,5 +362,15 @@ onMounted(() => {
   font-size: 12px;
   font-weight: 500;
   color: rgba(0, 0, 0, 0.45);
+}
+.metadata-block {
+  margin-top: 8px;
+  padding-left: 12px;
+  border-left: 2px solid #f0f0f0;
+}
+.meta-label {
+  font-size: 12px;
+  color: rgba(0, 0, 0, 0.45);
+  margin-bottom: 2px;
 }
 </style>

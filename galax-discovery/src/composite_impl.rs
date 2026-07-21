@@ -255,7 +255,11 @@ mod tests {
     }
 
     impl MockDiscoveryClient {
-        fn new_arc(id: &str, name: &str, instances: Vec<ServiceInstance>) -> Arc<dyn DiscoveryClient> {
+        fn new_arc(
+            id: &str,
+            name: &str,
+            instances: Vec<ServiceInstance>,
+        ) -> Arc<dyn DiscoveryClient> {
             Arc::new(Self {
                 id: id.to_string(),
                 name: name.to_string(),
@@ -301,7 +305,7 @@ mod tests {
             ip: "127.0.0.1".to_string(),
             port,
             weight: 100,
-            tags: vec![],
+            metadata: std::collections::HashMap::new(),
             active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
@@ -361,14 +365,21 @@ mod tests {
         // 新增 s2
         let client2 = MockDiscoveryClient::new_arc("s2", "Static", vec![inst("2", "test", 8081)]);
         composite.add_client(client2);
-        assert_eq!(composite.client_ids(), vec!["s1".to_string(), "s2".to_string()]);
+        assert_eq!(
+            composite.client_ids(),
+            vec!["s1".to_string(), "s2".to_string()]
+        );
         let res = composite.get_instances("test").await.unwrap();
         assert_eq!(res.len(), 2);
 
         // 同 id 视为更新:s2 内容替换
-        let client2_update = MockDiscoveryClient::new_arc("s2", "Static", vec![inst("3", "test", 8082)]);
+        let client2_update =
+            MockDiscoveryClient::new_arc("s2", "Static", vec![inst("3", "test", 8082)]);
         composite.add_client(client2_update);
-        assert_eq!(composite.client_ids(), vec!["s1".to_string(), "s2".to_string()]);
+        assert_eq!(
+            composite.client_ids(),
+            vec!["s1".to_string(), "s2".to_string()]
+        );
         let res = composite.get_instances("test").await.unwrap();
         assert!(res.iter().any(|i| i.instance_id == "3"));
         assert!(!res.iter().any(|i| i.instance_id == "2"));

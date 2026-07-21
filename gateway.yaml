@@ -95,37 +95,6 @@ console:
   # accounts:
   #   - username: admin
   #     password: your-password
-
-# 服务发现配置:从注册中心拉取「某个服务名下的物理实例列表」。
-# 与 dynamic_config 是两个独立概念,允许分别对接不同后端。
-#discovery:
-#  - type: "Static"
-#    server_addr: "127.0.0.1:8848"
-#    namespace: "TE---DEV"
-#    group: "DEV"
-#    username: "nacos"
-#    password: "nacos"
-discovery:
-  - type: "Static"
-    services:
-      user-service:
-        - instance_id: "10.0.0.1:8080#user-service"
-          service_name: "user-service"
-          ip: "10.0.0.1"
-          port: 8080
-          weight: 100
-          tags: ["version=v1"]
-        - instance_id: "10.0.0.2:8080#user-service"
-          service_name: "user-service"
-          ip: "10.0.0.2"
-          port: 8080
-          weight: 100
-      order-service:
-        - instance_id: "10.0.0.3:8081#order-service"
-          service_name: "order-service"
-          ip: "10.0.0.3"
-          port: 8081
-
 # 动态配置源规格:支持本地文件(File)与 Nacos 配置中心(Nacos)。
 # 后续可平滑扩展 Etcd 等实现,网关零代码改动。
 dynamic_config:

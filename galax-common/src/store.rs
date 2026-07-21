@@ -439,11 +439,7 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
 
     // 服务发现源:按 id 匹配
     for s in &new.discovery_sources {
-        match prev
-            .discovery_sources
-            .iter()
-            .find(|x| x.id() == s.id())
-        {
+        match prev.discovery_sources.iter().find(|x| x.id() == s.id()) {
             Some(old) if old == s => {}
             _ => events.push(ConfigEvent::DiscoverySourceUpserted(s.clone())),
         }
@@ -503,7 +499,7 @@ mod tests {
                     service_name: svc.to_string(),
                     ip: "127.0.0.1".to_string(),
                     port: 8080,
-                    tags: vec![],
+                    metadata: std::collections::HashMap::new(),
                     weight: 100,
                     active_conns: Default::default(),
                 }],

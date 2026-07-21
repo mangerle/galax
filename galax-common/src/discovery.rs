@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -19,9 +20,9 @@ pub struct ServiceInstance {
     pub ip: String,
     /// 物理端口
     pub port: u16,
-    /// 标签列表，用于灰度路由等场景
+    /// 元数据(KV),用于灰度路由等场景;灰度插件按指定 key 的 value 匹配请求头
     #[serde(default)]
-    pub tags: Vec<String>,
+    pub metadata: HashMap<String, String>,
     /// 权重，默认值为 100
     #[serde(default = "ServiceInstance::default_weight")]
     pub weight: u32,
@@ -47,7 +48,7 @@ impl PartialEq for ServiceInstance {
             && self.service_name == other.service_name
             && self.ip == other.ip
             && self.port == other.port
-            && self.tags == other.tags
+            && self.metadata == other.metadata
             && self.weight == other.weight
     }
 }
@@ -159,7 +160,7 @@ mod tests {
             service_name: svc.to_string(),
             ip: ip.to_string(),
             port,
-            tags: vec![],
+            metadata: HashMap::new(),
             weight: 100,
             active_conns: Default::default(),
         }

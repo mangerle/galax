@@ -26,7 +26,7 @@ mod tests {
                     service_name: "user-service".to_string(),
                     ip: "127.0.0.1".to_string(),
                     port: 8081,
-                    tags: vec!["v1".to_string()],
+                    metadata: HashMap::from([("version".to_string(), "v1".to_string())]),
                     weight: 100,
                     active_conns: Default::default(),
                 },
@@ -35,7 +35,7 @@ mod tests {
                     service_name: "user-service".to_string(),
                     ip: "127.0.0.1".to_string(),
                     port: 8082,
-                    tags: vec!["v2".to_string()],
+                    metadata: HashMap::from([("version".to_string(), "v2".to_string())]),
                     weight: 100,
                     active_conns: Default::default(),
                 },
@@ -44,9 +44,10 @@ mod tests {
 
         let static_client = StaticDiscoveryClient::new("test-static".to_string(), static_config);
         let registry = LoadBalancerRegistry::new(HashMap::new());
-        registry.set_discovery_client(Arc::new(CompositeDiscoveryClient::new(vec![
-            Arc::new(static_client) as Arc<dyn DiscoveryClient>,
-        ])));
+        registry.set_discovery_client(Arc::new(CompositeDiscoveryClient::new(vec![Arc::new(
+            static_client,
+        )
+            as Arc<dyn DiscoveryClient>])));
 
         let (lb1, lb2) = tokio::join!(
             registry.get_or_create_load_balancer("user-service"),
@@ -63,7 +64,12 @@ mod tests {
         let choose2 = lb1.choose(&instances).unwrap();
         assert_ne!(choose1.instance_id, choose2.instance_id);
 
-        instances.retain(|inst| inst.tags.contains(&"v2".to_string()));
+        instances.retain(|inst| {
+            inst.metadata
+                .get("version")
+                .map(|v| v.as_str() == "v2")
+                .unwrap_or(false)
+        });
         let choose_v2 = lb1.choose(&instances).unwrap();
         assert_eq!(choose_v2.instance_id, "inst-2");
     }
