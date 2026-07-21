@@ -9,7 +9,7 @@ use pingora::services::Service;
 use galax_config::DiscoveryConfig;
 use galax_core::Gateway;
 use galax_discovery::{
-    CompositeDiscoveryClient, DiscoveryClient, NacosDiscoveryClient, StaticDiscoveryClient,
+    CompositeDiscoveryClient, DiscoveryClient, build_discovery_client_from_config,
 };
 use galax_lb::LoadBalancerRegistry;
 
@@ -53,45 +53,9 @@ impl DynamicRouteDiscoveryService {
 async fn build_discovery_client(
     configs: &[DiscoveryConfig],
 ) -> anyhow::Result<Arc<CompositeDiscoveryClient>> {
-    let mut clients: Vec<Box<dyn DiscoveryClient>> = vec![];
-
+    let mut clients: Vec<Arc<dyn DiscoveryClient>> = vec![];
     for disc_cfg in configs {
-        match disc_cfg {
-            DiscoveryConfig::Static { services } => {
-                log::info!(
-                    "正在从配置加载本地静态发现源，已载入静态服务数：{}",
-                    services.len()
-                );
-                let static_client = Arc::new(StaticDiscoveryClient::new(services.clone()));
-                clients.push(Box::new(static_client) as Box<dyn DiscoveryClient>);
-            }
-            DiscoveryConfig::Nacos {
-                server_addr,
-                namespace,
-                group,
-                username,
-                password,
-            } => {
-                log::info!(
-                    "正在初始化 Nacos 动态发现源: server_addr={}, namespace={}, group={}, 认证={}",
-                    server_addr,
-                    namespace.as_deref().unwrap_or("public"),
-                    group.as_deref().unwrap_or("DEFAULT_GROUP"),
-                    username.is_some()
-                );
-                let nacos_client = Arc::new(
-                    NacosDiscoveryClient::new(
-                        server_addr.clone(),
-                        namespace.clone(),
-                        group.clone(),
-                        username.clone(),
-                        password.clone(),
-                    )
-                    .await?,
-                );
-                clients.push(Box::new(nacos_client) as Box<dyn DiscoveryClient>);
-            }
-        }
+        clients.push(build_discovery_client_from_config(disc_cfg).await?);
     }
 
     Ok(Arc::new(CompositeDiscoveryClient::new(clients)))

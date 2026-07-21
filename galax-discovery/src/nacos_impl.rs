@@ -5,19 +5,26 @@ use async_trait::async_trait;
 use nacos_sdk::api::naming::{
     NamingChangeEvent, NamingEventListener, NamingService, NamingServiceBuilder,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use galax_common::nacos::build_nacos_client_props;
 
 /// Nacos 服务发现客户端。
 pub struct NacosDiscoveryClient {
+    /// 源唯一标识，对应 DiscoveryConfig 的 id
+    id: String,
     naming_service: NamingService,
     group_name: String,
+    /// 已注册的订阅:service_name -> listener,dispose 时逐一 unsubscribe。
+    /// 用 std Mutex(锁不跨 await,仅保护 HashMap 短暂读写)。
+    subscribed: std::sync::Mutex<HashMap<String, Arc<NacosListener>>>,
 }
 
 impl NacosDiscoveryClient {
     /// 异步初始化官方 Nacos Naming 客户端，支持用户名密码认证
     pub async fn new(
+        id: String,
         server_addr: String,
         namespace: Option<String>,
         group_name: Option<String>,
@@ -36,8 +43,10 @@ impl NacosDiscoveryClient {
             .await
             .map_err(|e| anyhow::anyhow!("初始化 Nacos 失败: {:?}", e))?;
         Ok(Self {
+            id,
             naming_service,
             group_name: group_name.unwrap_or_else(|| "DEFAULT_GROUP".to_string()),
+            subscribed: std::sync::Mutex::new(HashMap::new()),
         })
     }
 }
@@ -46,6 +55,10 @@ impl NacosDiscoveryClient {
 impl DiscoveryClient for NacosDiscoveryClient {
     fn client_name(&self) -> &str {
         "Nacos"
+    }
+
+    fn client_id(&self) -> &str {
+        &self.id
     }
 
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
@@ -97,11 +110,49 @@ impl DiscoveryClient for NacosDiscoveryClient {
                 service_name.to_string(),
                 Some(self.group_name.clone()),
                 Vec::new(),
-                listener,
+                listener.clone(),
             )
             .await
             .map_err(|e| anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e))?;
 
+        // 保存 listener,供 dispose 时 unsubscribe
+        self.subscribed
+            .lock()
+            .unwrap()
+            .insert(service_name.to_string(), listener);
+        Ok(())
+    }
+
+    /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
+    async fn dispose(&self) -> Result<()> {
+        let subscribed = std::mem::take(&mut *self.subscribed.lock().unwrap());
+        if subscribed.is_empty() {
+            return Ok(());
+        }
+        log::info!(
+            "Nacos 源 [{}] dispose:取消 {} 个订阅",
+            self.id,
+            subscribed.len()
+        );
+        for (service_name, listener) in subscribed {
+            if let Err(e) = self
+                .naming_service
+                .unsubscribe(
+                    service_name.clone(),
+                    Some(self.group_name.clone()),
+                    Vec::new(),
+                    listener,
+                )
+                .await
+            {
+                log::warn!(
+                    "Nacos 源 [{}] 取消订阅 [{}] 失败: {:?}",
+                    self.id,
+                    service_name,
+                    e
+                );
+            }
+        }
         Ok(())
     }
 }

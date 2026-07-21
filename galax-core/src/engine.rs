@@ -9,6 +9,7 @@ use arc_swap::ArcSwap;
 use galax_config::DynamicConfig;
 use galax_config::ConfigEvent;
 use galax_config::TimeoutConfig;
+use galax_discovery::build_discovery_client_from_config;
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::{GatewayPlugin, create_plugin};
 use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry, UpstreamTarget};
@@ -381,6 +382,37 @@ impl Gateway {
         self.lb_registry
             .apply_health_check_configs(hc_configs)
             .await;
+
+        // 5. 服务发现源同步(只增不删):把 config 里有但 Composite 没有的源加入。
+        //    不移除多余的--保留启动配置(gateway.yaml 的 discovery 段)注入的源;
+        //    运行期删除走 apply_config_events 的 DiscoverySourceDeleted 事件。
+        //    Lagged 全量恢复时可能残留,但不影响路由(Composite 按实例去重),不崩溃。
+        self.sync_discovery_sources().await;
+    }
+
+    /// 把 `base_config` 里有但 Composite 没有的发现源加入(只增不删)。
+    ///
+    /// 用于 [`apply_dynamic`](Self::apply_dynamic) 的初始加载与 Lagged 全量恢复。
+    /// 不移除多余的源,以保留启动配置注入的源;运行期删除走
+    /// [`apply_config_events`](Self::apply_config_events) 的 `DiscoverySourceDeleted` 事件。
+    async fn sync_discovery_sources(&self) {
+        let Some(composite) = self.lb_registry.get_discovery_client() else {
+            return;
+        };
+        let config = self.base_config.load_full();
+        let current_ids: HashSet<String> = composite.client_ids().into_iter().collect();
+        for src in &config.discovery_sources {
+            if current_ids.contains(src.id()) {
+                continue;
+            }
+            match build_discovery_client_from_config(src).await {
+                Ok(client) => {
+                    log::info!("发现源同步加入(id={})", src.id());
+                    composite.add_client(client);
+                }
+                Err(e) => log::error!("构造发现客户端失败(id={:?}): {:?}", src.id(), e),
+            }
+        }
     }
 
     /// 按 [`ConfigEvent`] 细粒度增量应用配置变更(第二阶段增量重建)。
@@ -542,6 +574,34 @@ impl Gateway {
             }
             if let Some(hc) = hc_configs {
                 self.lb_registry.apply_health_check_configs(hc).await;
+            }
+        }
+
+        // 服务发现源变更:独立维度,不触发 state 重建,直接增删 Composite 子客户端。
+        for event in events {
+            match event {
+                ConfigEvent::DiscoverySourceUpserted(src) => {
+                    if let Some(composite) = self.lb_registry.get_discovery_client() {
+                        match build_discovery_client_from_config(src).await {
+                            Ok(client) => {
+                                log::info!("发现源新增/更新(id={}),已加入 Composite", src.id());
+                                composite.add_client(client);
+                            }
+                            Err(e) => log::error!(
+                                "构造发现客户端失败(id={:?}): {:?}",
+                                src.id(),
+                                e
+                            ),
+                        }
+                    }
+                }
+                ConfigEvent::DiscoverySourceDeleted(id) => {
+                    if let Some(composite) = self.lb_registry.get_discovery_client() {
+                        let removed = composite.remove_client(id).await;
+                        log::info!("发现源删除(id={}, 实际移除={})", id, removed);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -973,6 +1033,7 @@ mod tests {
             domains: vec![],
             mcp: Default::default(),
             mcp_services: vec![],
+            discovery_sources: vec![],
         }
     }
 
@@ -1122,6 +1183,7 @@ mod tests {
             domains: vec![],
             mcp: Default::default(),
             mcp_services: vec![],
+            discovery_sources: vec![],
         }
     }
 
@@ -1150,6 +1212,7 @@ mod tests {
             domains: vec![],
             mcp: Default::default(),
             mcp_services: vec![],
+            discovery_sources: vec![],
         };
         let discovered = HashSet::new();
         let (prev, _) = try_build_state(&base, &discovered, None).unwrap();
@@ -1198,8 +1261,10 @@ mod tests {
         use galax_lb::LoadBalancerRegistry;
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
         lb.set_discovery_client(Arc::new(
-            galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
-        ) as Arc<dyn galax_discovery::DiscoveryClient>);
+            galax_discovery::CompositeDiscoveryClient::new(vec![Arc::new(
+                galax_discovery::StaticDiscoveryClient::new("test-static".to_string(), HashMap::new()),
+            ) as Arc<dyn galax_discovery::DiscoveryClient>]),
+        ));
 
         // 用正常空 config 启动 Gateway
         let empty = DynamicConfig::default();
@@ -1229,8 +1294,10 @@ mod tests {
 
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
         lb.set_discovery_client(Arc::new(
-            galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
-        ) as Arc<dyn galax_discovery::DiscoveryClient>);
+            galax_discovery::CompositeDiscoveryClient::new(vec![Arc::new(
+                galax_discovery::StaticDiscoveryClient::new("test-static".to_string(), HashMap::new()),
+            ) as Arc<dyn galax_discovery::DiscoveryClient>]),
+        ));
         let gw = Gateway::new(lb, DynamicConfig::default(), TimeoutConfig::default(), None)
             .expect("init ok");
 
@@ -1254,6 +1321,7 @@ mod tests {
             domains: vec![],
             mcp: Default::default(),
             mcp_services: vec![],
+            discovery_sources: vec![],
         };
         gw.apply_dynamic(good).await;
         assert_eq!(gw.rebuild_fail_count(), 0);
@@ -1276,8 +1344,10 @@ mod tests {
 
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
         lb.set_discovery_client(Arc::new(
-            galax_discovery::StaticDiscoveryClient::new(HashMap::new()),
-        ) as Arc<dyn galax_discovery::DiscoveryClient>);
+            galax_discovery::CompositeDiscoveryClient::new(vec![Arc::new(
+                galax_discovery::StaticDiscoveryClient::new("test-static".to_string(), HashMap::new()),
+            ) as Arc<dyn galax_discovery::DiscoveryClient>]),
+        ));
         let gw = Gateway::new(lb, DynamicConfig::default(), TimeoutConfig::default(), None)
             .expect("init ok");
 
@@ -1335,6 +1405,7 @@ mod tests {
                 },
                 upstream: Some("petstore-svc".to_string()),
             }],
+            discovery_sources: vec![],
         };
         let merged = merge_routes(&base, &HashSet::new());
         let registry = RouteRegistry::new(merged).expect("MCP catch-all 路由注册应成功");

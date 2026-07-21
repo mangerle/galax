@@ -9,7 +9,9 @@ pub use registry::LoadBalancerRegistry;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use galax_discovery::{ServiceInstance, StaticDiscoveryClient};
+    use galax_discovery::{
+        CompositeDiscoveryClient, DiscoveryClient, ServiceInstance, StaticDiscoveryClient,
+    };
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -40,9 +42,11 @@ mod tests {
             ],
         );
 
-        let static_client = StaticDiscoveryClient::new(static_config);
+        let static_client = StaticDiscoveryClient::new("test-static".to_string(), static_config);
         let registry = LoadBalancerRegistry::new(HashMap::new());
-        registry.set_discovery_client(Arc::new(static_client));
+        registry.set_discovery_client(Arc::new(CompositeDiscoveryClient::new(vec![
+            Arc::new(static_client) as Arc<dyn DiscoveryClient>,
+        ])));
 
         let (lb1, lb2) = tokio::join!(
             registry.get_or_create_load_balancer("user-service"),

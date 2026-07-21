@@ -103,7 +103,8 @@ import {
   SettingOutlined,
   LeftOutlined,
   RightOutlined,
-  ApiOutlined
+  ApiOutlined,
+  CloudServerOutlined
 } from '@ant-design/icons-vue';
 
 // 菜单图标映射表
@@ -115,7 +116,8 @@ const iconMap: Record<string, any> = {
   SafetyCertificateOutlined,
   WindowsOutlined,
   SettingOutlined,
-  ApiOutlined
+  ApiOutlined,
+  CloudServerOutlined
 };
 
 const route = useRoute();

@@ -11,14 +11,17 @@ type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'stati
 
 /// 本地静态服务发现客户端。从静态配置中获取实例。
 pub struct StaticDiscoveryClient {
+    /// 源唯一标识，对应 DiscoveryConfig 的 id
+    id: String,
     instances: ArcSwap<HashMap<String, Vec<ServiceInstance>>>,
     /// 保存静态配置变更的订阅者回调列表
     subscribers: TokioMutex<HashMap<String, Vec<DiscoveryCallback>>>,
 }
 
 impl StaticDiscoveryClient {
-    pub fn new(static_config: HashMap<String, Vec<ServiceInstance>>) -> Self {
+    pub fn new(id: String, static_config: HashMap<String, Vec<ServiceInstance>>) -> Self {
         Self {
+            id,
             instances: ArcSwap::new(Arc::new(static_config)),
             subscribers: TokioMutex::new(HashMap::new()),
         }
@@ -45,6 +48,10 @@ impl StaticDiscoveryClient {
 impl DiscoveryClient for StaticDiscoveryClient {
     fn client_name(&self) -> &str {
         "Static"
+    }
+
+    fn client_id(&self) -> &str {
+        &self.id
     }
 
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {

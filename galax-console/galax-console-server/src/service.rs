@@ -275,6 +275,14 @@ async fn start_console_server(
         .route("/routes/:id/plugins/:name", put(update_route_plugin))
         .route("/services", get(get_services))
         .route("/services/:name", put(update_service_config))
+        .route(
+            "/discovery-sources",
+            get(list_discovery_sources).post(create_discovery_source),
+        )
+        .route(
+            "/discovery-sources/:id",
+            put(update_discovery_source).delete(delete_discovery_source),
+        )
         .route("/global-plugins", get(get_global_plugins))
         .route("/global-plugins/:name", put(update_global_plugin))
         .route("/domains", get(get_domains).post(create_domain))

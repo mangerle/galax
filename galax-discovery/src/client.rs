@@ -9,6 +9,15 @@ pub trait DiscoveryClient: Send + Sync {
     /// 客户端名称，例如 "Static"、"Nacos"
     fn client_name(&self) -> &str;
 
+    /// 客户端唯一标识，对应 `DiscoveryConfig` 的 `id`，用于运行期增删定位。
+    fn client_id(&self) -> &str;
+
+    /// 优雅释放资源(断开长连接、注销订阅等)，运行期从 Composite 移除时调用。
+    /// 默认空实现;Static 无需关心，Nacos 等带长连接的客户端应覆盖。
+    async fn dispose(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// 获取指定服务的可用物理实例列表。
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>>;
 
@@ -41,6 +50,12 @@ pub trait DiscoveryClient: Send + Sync {
 impl<T: DiscoveryClient + ?Sized> DiscoveryClient for Arc<T> {
     fn client_name(&self) -> &str {
         (**self).client_name()
+    }
+    fn client_id(&self) -> &str {
+        (**self).client_id()
+    }
+    async fn dispose(&self) -> Result<()> {
+        (**self).dispose().await
     }
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
         (**self).get_instances(service_name).await

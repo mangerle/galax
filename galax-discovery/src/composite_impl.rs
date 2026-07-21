@@ -1,18 +1,74 @@
 use crate::ServiceInstance;
 use crate::client::DiscoveryClient;
 use anyhow::Result;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// 复合服务发现客户端，支持本地配置与动态注册中心的多源共存。
+/// 复合服务发现客户端,支持本地配置与动态注册中心的多源共存。
+///
+/// 子客户端列表以 `ArcSwap<Vec<Arc<dyn DiscoveryClient>>>` 持有,支持运行期通过
+/// [`add_client`](Self::add_client) / [`remove_client`](Self::remove_client) 动态增删,
+/// 配合 ConfigStore 的 `DiscoverySource*` 事件实现服务发现源的热更新。
 pub struct CompositeDiscoveryClient {
-    clients: Vec<Box<dyn DiscoveryClient>>,
+    clients: ArcSwap<Vec<Arc<dyn DiscoveryClient>>>,
 }
 
 impl CompositeDiscoveryClient {
-    pub fn new(clients: Vec<Box<dyn DiscoveryClient>>) -> Self {
-        Self { clients }
+    pub fn new(clients: Vec<Arc<dyn DiscoveryClient>>) -> Self {
+        Self {
+            clients: ArcSwap::new(Arc::new(clients)),
+        }
+    }
+
+    /// 运行期新增子客户端;若 id 已存在则视为更新(先移除旧的再压入新的)。
+    pub fn add_client(&self, client: Arc<dyn DiscoveryClient>) {
+        self.clients.rcu(|existing| {
+            let mut next: Vec<Arc<dyn DiscoveryClient>> = (**existing).clone();
+            next.retain(|c| c.client_id() != client.client_id());
+            next.push(client.clone());
+            Arc::new(next)
+        });
+    }
+
+    /// 运行期按 id 移除子客户端,并对其执行 [`DiscoveryClient::dispose`]。
+    /// 返回是否找到并移除。
+    pub async fn remove_client(&self, id: &str) -> bool {
+        // 1. 先取出目标 client 的 Arc clone(用于后续 dispose)
+        let target = {
+            let current = self.clients.load_full();
+            current.iter().find(|c| c.client_id() == id).cloned()
+        };
+        let target = match target {
+            Some(c) => c,
+            None => return false,
+        };
+
+        // 2. 从列表移除
+        self.clients.rcu(|existing| {
+            let next: Vec<Arc<dyn DiscoveryClient>> = (*existing)
+                .iter()
+                .filter(|c| c.client_id() != id)
+                .cloned()
+                .collect();
+            Arc::new(next)
+        });
+
+        // 3. 优雅释放(断连/注销订阅)
+        if let Err(e) = target.dispose().await {
+            log::warn!("服务发现客户端 {} dispose 失败: {:?}", id, e);
+        }
+        true
+    }
+
+    /// 返回当前所有子客户端的 id 列表。
+    pub fn client_ids(&self) -> Vec<String> {
+        self.clients
+            .load_full()
+            .iter()
+            .map(|c| c.client_id().to_string())
+            .collect()
     }
 }
 
@@ -22,11 +78,16 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         "Composite"
     }
 
+    fn client_id(&self) -> &str {
+        "composite"
+    }
+
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
+        let clients = self.clients.load_full();
         let mut all_instances = Vec::new();
         let mut seen_ids = HashSet::new();
 
-        if self.clients.is_empty() {
+        if clients.is_empty() {
             return Ok(all_instances);
         }
 
@@ -34,7 +95,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         let mut success_count = 0;
 
         // 依次查询各客户端，并根据 instance_id 进行去重
-        for client in &self.clients {
+        for client in clients.iter() {
             match client.get_instances(service_name).await {
                 Ok(instances) => {
                     success_count += 1;
@@ -67,8 +128,9 @@ impl DiscoveryClient for CompositeDiscoveryClient {
     }
 
     async fn get_services(&self) -> Result<Vec<String>> {
+        let clients = self.clients.load_full();
         let mut all_services = HashSet::new();
-        for client in &self.clients {
+        for client in clients.iter() {
             match client.get_services().await {
                 Ok(services) => {
                     all_services.extend(services);
@@ -88,9 +150,10 @@ impl DiscoveryClient for CompositeDiscoveryClient {
     /// 重写:遍历子客户端,以每个服务首次出现的子客户端名称标记其来源类型,
     /// 使控制台能在多源共存时区分单服务的发现来源(Static/Nacos)。
     async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
+        let clients = self.clients.load_full();
         let mut seen = HashSet::new();
         let mut result = Vec::new();
-        for client in &self.clients {
+        for client in clients.iter() {
             if let Ok(services) = client.get_services().await {
                 for svc in services {
                     if seen.insert(svc.clone()) {
@@ -111,13 +174,14 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         use std::sync::Mutex as StdMutex;
         use tokio::time::{Duration, timeout};
 
-        let clients_len = self.clients.len();
+        let clients = self.clients.load_full();
+        let clients_len = clients.len();
         let cache = Arc::new(StdMutex::new(vec![Vec::new(); clients_len]));
 
         // 1. 并发并行拉取所有子客户端的初始实例列表，并增加 1 秒超时防阻塞保护
-        let futures: Vec<_> = self
-            .clients
+        let futures: Vec<_> = clients
             .iter()
+            .cloned()
             .map(|client| {
                 let svc = service_name.to_string();
                 async move {
@@ -140,7 +204,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         }
 
         // 3. 循环注册订阅变动通知
-        for (idx, client) in self.clients.iter().enumerate() {
+        for (idx, client) in clients.iter().enumerate() {
             let cache_clone = cache.clone();
             let callback_clone = callback.clone();
 
@@ -185,14 +249,29 @@ mod tests {
     use crate::ServiceInstance;
 
     struct MockDiscoveryClient {
+        id: String,
         name: String,
         instances: Result<Vec<ServiceInstance>>,
+    }
+
+    impl MockDiscoveryClient {
+        fn new_arc(id: &str, name: &str, instances: Vec<ServiceInstance>) -> Arc<dyn DiscoveryClient> {
+            Arc::new(Self {
+                id: id.to_string(),
+                name: name.to_string(),
+                instances: Ok(instances),
+            })
+        }
     }
 
     #[async_trait]
     impl DiscoveryClient for MockDiscoveryClient {
         fn client_name(&self) -> &str {
             &self.name
+        }
+
+        fn client_id(&self) -> &str {
+            &self.id
         }
 
         async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
@@ -215,33 +294,22 @@ mod tests {
         }
     }
 
+    fn inst(id: &str, svc: &str, port: u16) -> ServiceInstance {
+        ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: svc.to_string(),
+            ip: "127.0.0.1".to_string(),
+            port,
+            weight: 100,
+            tags: vec![],
+            active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
     #[tokio::test]
     async fn test_composite_discovery_all_success() {
-        let client1 = Box::new(MockDiscoveryClient {
-            name: "Static".to_string(),
-            instances: Ok(vec![ServiceInstance {
-                instance_id: "1".to_string(),
-                service_name: "test".to_string(),
-                ip: "127.0.0.1".to_string(),
-                port: 8080,
-                weight: 100,
-                tags: vec![],
-                active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }]),
-        });
-
-        let client2 = Box::new(MockDiscoveryClient {
-            name: "Nacos".to_string(),
-            instances: Ok(vec![ServiceInstance {
-                instance_id: "2".to_string(),
-                service_name: "test".to_string(),
-                ip: "127.0.0.1".to_string(),
-                port: 8081,
-                weight: 100,
-                tags: vec![],
-                active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }]),
-        });
+        let client1 = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
+        let client2 = MockDiscoveryClient::new_arc("n1", "Nacos", vec![inst("2", "test", 8081)]);
 
         let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
         let res = composite.get_instances("test").await.unwrap();
@@ -250,23 +318,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_composite_discovery_partial_failure() {
-        let client1 = Box::new(MockDiscoveryClient {
-            name: "Static".to_string(),
-            instances: Ok(vec![ServiceInstance {
-                instance_id: "1".to_string(),
-                service_name: "test".to_string(),
-                ip: "127.0.0.1".to_string(),
-                port: 8080,
-                weight: 100,
-                tags: vec![],
-                active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }]),
-        });
-
-        let client2 = Box::new(MockDiscoveryClient {
+        let client1 = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
+        let client2 = Arc::new(MockDiscoveryClient {
+            id: "n1".to_string(),
             name: "Nacos".to_string(),
             instances: Err(anyhow::anyhow!("Nacos connection failed")),
-        });
+        }) as Arc<dyn DiscoveryClient>;
 
         let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
         let res = composite.get_instances("test").await.unwrap();
@@ -276,15 +333,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_composite_discovery_all_failure() {
-        let client1 = Box::new(MockDiscoveryClient {
+        let client1 = Arc::new(MockDiscoveryClient {
+            id: "s1".to_string(),
             name: "Static".to_string(),
             instances: Err(anyhow::anyhow!("Static config error")),
-        });
-
-        let client2 = Box::new(MockDiscoveryClient {
+        }) as Arc<dyn DiscoveryClient>;
+        let client2 = Arc::new(MockDiscoveryClient {
+            id: "n1".to_string(),
             name: "Nacos".to_string(),
             instances: Err(anyhow::anyhow!("Nacos timeout")),
-        });
+        }) as Arc<dyn DiscoveryClient>;
 
         let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
         let res = composite.get_instances("test").await;
@@ -292,5 +350,37 @@ mod tests {
         let err_msg = format!("{:?}", res.err().unwrap());
         assert!(err_msg.contains("Static config error"));
         assert!(err_msg.contains("Nacos timeout"));
+    }
+
+    #[tokio::test]
+    async fn test_composite_add_remove_client() {
+        let client1 = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
+        let composite = CompositeDiscoveryClient::new(vec![client1]);
+        assert_eq!(composite.client_ids(), vec!["s1".to_string()]);
+
+        // 新增 s2
+        let client2 = MockDiscoveryClient::new_arc("s2", "Static", vec![inst("2", "test", 8081)]);
+        composite.add_client(client2);
+        assert_eq!(composite.client_ids(), vec!["s1".to_string(), "s2".to_string()]);
+        let res = composite.get_instances("test").await.unwrap();
+        assert_eq!(res.len(), 2);
+
+        // 同 id 视为更新:s2 内容替换
+        let client2_update = MockDiscoveryClient::new_arc("s2", "Static", vec![inst("3", "test", 8082)]);
+        composite.add_client(client2_update);
+        assert_eq!(composite.client_ids(), vec!["s1".to_string(), "s2".to_string()]);
+        let res = composite.get_instances("test").await.unwrap();
+        assert!(res.iter().any(|i| i.instance_id == "3"));
+        assert!(!res.iter().any(|i| i.instance_id == "2"));
+
+        // 移除 s1
+        assert!(composite.remove_client("s1").await);
+        assert_eq!(composite.client_ids(), vec!["s2".to_string()]);
+        let res = composite.get_instances("test").await.unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].instance_id, "3");
+
+        // 移除不存在的 id
+        assert!(!composite.remove_client("nope").await);
     }
 }

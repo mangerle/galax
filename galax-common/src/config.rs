@@ -1,3 +1,4 @@
+use crate::discovery::DiscoveryConfig;
 use crate::plugin::PluginDefinition;
 use crate::route::RouteDefinition;
 use crate::service::ServiceConfig;
@@ -66,6 +67,9 @@ pub struct DynamicConfig {
     /// MCP 服务列表,随动态配置热更新,详见设计文档 §4.2。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_services: Vec<McpServiceConfig>,
+    /// 服务发现源列表(静态/Nacos),随动态配置热更新,详见 docs/discovery_design.md。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovery_sources: Vec<DiscoveryConfig>,
 }
 
 /// MCP 全局配置。

@@ -16,6 +16,7 @@ use crate::models::{
     frontend_to_route_def, protocol_to_scheme, route_def_to_frontend,
 };
 use crate::service::{ApiResponse, AppState, Session};
+use galax_discovery::DiscoveryClient;
 
 // ==================== 宏与辅助工具 ====================
 
@@ -1318,4 +1319,124 @@ pub async fn get_mcp_service_tools(
     };
 
     (StatusCode::OK, Json(ApiResponse::success(tools))).into_response()
+}
+
+// ==================== 服务发现源(discovery_sources)====================
+
+/// 获取服务发现源列表,附带运行期是否已在 Composite 生效的状态。
+pub async fn list_discovery_sources(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let config = load_config_or_err!(state);
+    let active_ids: std::collections::HashSet<String> = state
+        .lb_registry
+        .get_discovery_client()
+        .map(|c| c.client_ids().into_iter().collect())
+        .unwrap_or_default();
+
+    let items: Vec<serde_json::Value> = config
+        .discovery_sources
+        .iter()
+        .map(|src| {
+            serde_json::json!({
+                "id": src.id(),
+                "type": src.type_name(),
+                "active": active_ids.contains(src.id()),
+                "config": src,
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(ApiResponse::success(items))).into_response()
+}
+
+/// 新建服务发现源(严格 create:拒绝空 id 与重复 id)。
+pub async fn create_discovery_source(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<galax_config::DiscoveryConfig>,
+) -> impl IntoResponse {
+    let id = payload.id().to_string();
+    if id.is_empty() {
+        return bad_request("发现源 id 不能为空".to_string());
+    }
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if config.discovery_sources.iter().any(|s| s.id() == payload.id()) {
+                anyhow::bail!(ConflictErr(format!("发现源 ID [{}] 已存在", payload.id())));
+            }
+            config.discovery_sources.push(payload);
+            Ok(())
+        }))
+        .await;
+    match result {
+        Ok(()) => {
+            log::info!("成功添加发现源 [{}]", id);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
+
+/// 更新服务发现源(允许通过 payload.id 改名,改名时检查新 id 不冲突)。
+pub async fn update_discovery_source(
+    State(state): State<Arc<AppState>>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(payload): Json<galax_config::DiscoveryConfig>,
+) -> impl IntoResponse {
+    let source_id_for_log = source_id.clone();
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            let idx = match config
+                .discovery_sources
+                .iter()
+                .position(|s| s.id() == source_id.as_str())
+            {
+                Some(i) => i,
+                None => {
+                    anyhow::bail!(NotFoundErr(format!("未找到要修改的发现源: {}", source_id)));
+                }
+            };
+            if payload.id() != source_id.as_str()
+                && config.discovery_sources.iter().any(|s| s.id() == payload.id())
+            {
+                anyhow::bail!(ConflictErr(format!("发现源 ID [{}] 已存在", payload.id())));
+            }
+            config.discovery_sources[idx] = payload;
+            Ok(())
+        }))
+        .await;
+    match result {
+        Ok(()) => {
+            log::info!("成功更新发现源 [{}]", source_id_for_log);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
+
+/// 删除服务发现源。
+pub async fn delete_discovery_source(
+    State(state): State<Arc<AppState>>,
+    AxumPath(source_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let source_id_for_log = source_id.clone();
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            let before = config.discovery_sources.len();
+            config.discovery_sources.retain(|s| s.id() != source_id.as_str());
+            if config.discovery_sources.len() == before {
+                anyhow::bail!(NotFoundErr(format!("未找到要删除的发现源: {}", source_id)));
+            }
+            Ok(())
+        }))
+        .await;
+    match result {
+        Ok(()) => {
+            log::info!("成功删除发现源 [{}]", source_id_for_log);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
 }

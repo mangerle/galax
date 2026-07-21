@@ -47,3 +47,57 @@ impl PartialEq for ServiceInstance {
 }
 
 impl Eq for ServiceInstance {}
+
+/// 服务发现多源配置枚举。支持 Static 本地发现和 Nacos 动态发现。
+///
+/// 此处的「服务发现」指从注册中心拉取「某个服务名下的物理实例列表」,
+/// 与动态配置源(路由/插件/服务策略)是两回事,二者可独立配置、分别对接不同后端。
+///
+/// 每个源携带稳定 `id`,作为 ConfigStore CRUD 定位键与运行期增删子客户端的标识;
+/// 配置未显式提供时为空串,由消费方(启动构建/数据面事件处理)兜底生成。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum DiscoveryConfig {
+    /// 静态服务实例发现
+    Static {
+        /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
+        #[serde(default)]
+        id: String,
+        /// 静态服务注册映射,键为服务名,值为该服务下的物理节点实例列表
+        services: std::collections::HashMap<String, Vec<ServiceInstance>>,
+    },
+    /// Nacos 服务发现
+    Nacos {
+        /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
+        #[serde(default)]
+        id: String,
+        /// Nacos 服务器地址,例如 "http://127.0.0.1:8848"
+        server_addr: String,
+        /// 命名空间 ID,可选
+        namespace: Option<String>,
+        /// 监听组名称,可选,默认 DEFAULT_GROUP
+        group: Option<String>,
+        /// 认证用户名,可选
+        username: Option<String>,
+        /// 认证密码,可选
+        password: Option<String>,
+    },
+}
+
+impl DiscoveryConfig {
+    /// 返回源唯一标识(可能为空串,由消费方兜底)。
+    pub fn id(&self) -> &str {
+        match self {
+            DiscoveryConfig::Static { id, .. } => id,
+            DiscoveryConfig::Nacos { id, .. } => id,
+        }
+    }
+
+    /// 返回源类型名称("Static" / "Nacos"),供控制台展示与日志。
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            DiscoveryConfig::Static { .. } => "Static",
+            DiscoveryConfig::Nacos { .. } => "Nacos",
+        }
+    }
+}

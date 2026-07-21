@@ -14,7 +14,7 @@ pub use config::{
     OpenapiConfig, OpenapiLocation, validate_certificate_entity, validate_domain_entity,
     validate_mcp_entity, validate_route_entity,
 };
-pub use discovery::ServiceInstance;
+pub use discovery::{DiscoveryConfig, ServiceInstance};
 pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec};
 pub use route::RouteDefinition;

@@ -38,11 +38,11 @@ use sqlx::mysql::{MySql, MySqlPool, MySqlPoolOptions};
 use sqlx::{FromRow, Transaction};
 use tokio::sync::{Mutex, broadcast};
 
-use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify};
+use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify, diff_configs};
 use galax_common::{
-    CertificateConfig, DomainConfig, DynamicConfig, McpGlobalConfig, McpServiceConfig,
-    OpenapiConfig, OpenapiLocation, PluginDefinition, RouteDefinition, ServiceConfig,
-    validate_certificate_entity, validate_domain_entity, validate_mcp_entity,
+    CertificateConfig, DiscoveryConfig, DomainConfig, DynamicConfig, McpGlobalConfig,
+    McpServiceConfig, OpenapiConfig, OpenapiLocation, PluginDefinition, RouteDefinition,
+    ServiceConfig, validate_certificate_entity, validate_domain_entity, validate_mcp_entity,
     validate_route_entity,
 };
 
@@ -236,6 +236,16 @@ impl MysqlConfigStore {
         .map(McpServiceRow::into_def)
         .collect::<Result<Vec<_>>>()?;
 
+        let discovery_sources = sqlx::query_as::<_, DiscoverySourceRow>(
+            "SELECT id, config FROM discovery_sources ORDER BY id",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 discovery_sources 表失败")?
+        .into_iter()
+        .map(DiscoverySourceRow::into_def)
+        .collect::<Result<Vec<_>>>()?;
+
         Ok(DynamicConfig {
             routes,
             global_plugins,
@@ -244,6 +254,7 @@ impl MysqlConfigStore {
             domains,
             mcp,
             mcp_services,
+            discovery_sources,
         })
     }
 
@@ -355,6 +366,24 @@ impl MysqlConfigStore {
             .filter(|id| !new_mcp_ids.contains(id.as_str()))
         {
             Self::delete_mcp_service_inner(id, tx).await?;
+        }
+
+        // ---- 服务发现源 ----
+        let old_disc_ids: Vec<String> =
+            sqlx::query_scalar::<_, String>("SELECT id FROM discovery_sources")
+                .fetch_all(&mut **tx)
+                .await
+                .context("查询 discovery_sources 现有主键失败")?;
+        let new_disc_ids: HashSet<&str> =
+            config.discovery_sources.iter().map(|s| s.id()).collect();
+        for src in &config.discovery_sources {
+            Self::upsert_discovery_source_inner(src, tx).await?;
+        }
+        for id in old_disc_ids
+            .iter()
+            .filter(|id| !new_disc_ids.contains(id.as_str()))
+        {
+            Self::delete_discovery_source_inner(id, tx).await?;
         }
 
         Ok(())
@@ -727,6 +756,45 @@ impl MysqlConfigStore {
         Ok(result.rows_affected() > 0)
     }
 
+    /// 行级服务发现源写入(upsert)。config 列存完整 DiscoveryConfig 序列化(JSON)。
+    async fn upsert_discovery_source_inner(
+        source: &DiscoveryConfig,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let id = source.id().to_string();
+        let type_name = source.type_name();
+        let config = serde_json::to_string(source)
+            .with_context(|| format!("序列化发现源 [{}] 失败", id))?;
+        let result = sqlx::query(
+            "INSERT INTO discovery_sources (id, type, config, version)
+             VALUES (?, ?, ?, 1)
+             ON DUPLICATE KEY UPDATE
+                 type = VALUES(type),
+                 config = VALUES(config),
+                 version = version + 1",
+        )
+        .bind(&id)
+        .bind(type_name)
+        .bind(&config)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("写入发现源 [{}] 失败", id))?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// 行级服务发现源删除。
+    async fn delete_discovery_source_inner(
+        id: &str,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM discovery_sources WHERE id = ?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("删除发现源 [{}] 失败", id))?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// 全局版本自增(写侧事务内、提交前执行)。
     ///
     /// 行级 CRUD 与 modify_all 均在事务内自增:UPDATE 隐式取 config_meta 行排他锁,
@@ -763,13 +831,15 @@ impl ConfigStore for MysqlConfigStore {
         .context("获取 config_meta 全局行锁失败(请确认已执行初始化脚本 docs/sql/mysql.sql)")?;
         // 加锁后在同一事务内读全量——读到的一定是最新状态,不会写回旧快照
         let mut config = Self::load_config_inner(&mut tx).await?;
+        let prev = config.clone(); // 保留改前快照,供 diff 产出细粒度事件
         modify(&mut config).context("修改配置失败")?; // 闭包 Err -> 回滚,什么都不写
         config.validate().context("修改后配置语义校验失败")?;
         Self::save_config_inner(&config, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        // 全量写入后广播 FullReload(仍在 event_order 锁内,顺序与提交一致)
-        let _ = self.event_tx.send(vec![ConfigEvent::FullReload(config)]);
+        // 全量写入后广播 diff 事件(mcp 全局变更仍为 FullReload,由 diff_configs 判定),
+        // 与 File/Nacos 后端的 watcher diff 对齐;仍在 event_order 锁内,广播顺序 == 提交顺序
+        let _ = self.event_tx.send(diff_configs(&prev, &config));
         Ok(())
     }
 
@@ -981,6 +1051,33 @@ impl ConfigStore for MysqlConfigStore {
         let _ = self
             .event_tx
             .send(vec![ConfigEvent::McpServiceDeleted(id.to_string())]);
+        Ok(())
+    }
+
+    async fn upsert_discovery_source(&self, source: DiscoveryConfig) -> Result<bool> {
+        let _order = self.event_order.lock().await;
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let is_new = Self::upsert_discovery_source_inner(&source, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        let _ = self
+            .event_tx
+            .send(vec![ConfigEvent::DiscoverySourceUpserted(source)]);
+        Ok(is_new)
+    }
+
+    async fn delete_discovery_source(&self, id: &str) -> Result<()> {
+        let _order = self.event_order.lock().await;
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let deleted = Self::delete_discovery_source_inner(id, &mut tx).await?;
+        if !deleted {
+            return Ok(());
+        }
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        let _ = self
+            .event_tx
+            .send(vec![ConfigEvent::DiscoverySourceDeleted(id.to_string())]);
         Ok(())
     }
 }
@@ -1228,6 +1325,21 @@ impl McpServiceRow {
             },
             upstream: self.upstream,
         })
+    }
+}
+
+/// discovery_sources 表行映射:id + config(完整 JSON,含 type tag)。
+/// type 列在表中冗余存储供外部查询展示,本映射不读取。
+#[derive(FromRow)]
+struct DiscoverySourceRow {
+    id: String,
+    config: String,
+}
+
+impl DiscoverySourceRow {
+    fn into_def(self) -> Result<DiscoveryConfig> {
+        serde_json::from_str::<DiscoveryConfig>(&self.config)
+            .with_context(|| format!("反序列化发现源 [{}] 的 config 失败", self.id))
     }
 }
 

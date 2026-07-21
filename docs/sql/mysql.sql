@@ -135,3 +135,14 @@ CREATE TABLE IF NOT EXISTS mcp_services (
     created_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 服务发现源(静态/Nacos),运行期可从控制台增删改,热生效。
+-- config 列存完整 DiscoveryConfig 序列化(含 type tag),type 列冗余便于查询展示。
+CREATE TABLE IF NOT EXISTS discovery_sources (
+    id          VARCHAR(128) NOT NULL PRIMARY KEY,
+    type        VARCHAR(16)  NOT NULL COMMENT 'Static / Nacos',
+    config      JSON         NOT NULL COMMENT '完整 DiscoveryConfig 序列化(含 id/type/services 或 server_addr 等)',
+    version     BIGINT       NOT NULL DEFAULT 0,
+    created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

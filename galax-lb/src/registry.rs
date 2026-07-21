@@ -7,7 +7,7 @@ use dashmap::DashMap;
 use tokio::sync::OnceCell;
 
 use galax_common::HealthCheckConfig;
-use galax_discovery::DiscoveryClient;
+use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 
 use crate::load_balancer::{LbPolicy, ServiceLoadBalancer};
 
@@ -20,7 +20,7 @@ pub struct LoadBalancerRegistry {
     /// 服务发现客户端,启动时由后台 Service 注入(OnceCell 延迟)。
     /// 延迟注入是为了让 Nacos 等依赖 Runtime 的客户端能在 Pingora Runtime 内构造,
     /// 避免在临时 Runtime 构造后因 Runtime 销毁导致长连接断开。
-    discovery_client: OnceCell<Arc<dyn DiscoveryClient>>,
+    discovery_client: OnceCell<Arc<CompositeDiscoveryClient>>,
     /// 服务名 → 负载均衡策略名 的映射。使用 [`ArcSwap`] 使得热路径读取无锁,
     /// [`apply_policies`](Self::apply_policies) 通过整体替换完成原子更新。
     service_policies: ArcSwap<HashMap<String, String>>,
@@ -50,7 +50,7 @@ impl LoadBalancerRegistry {
 
     /// 注入服务发现客户端。由 `DynamicRouteDiscoveryService` 在 Pingora Runtime
     /// 内构造客户端后调用一次。重复注入会被忽略并告警。
-    pub fn set_discovery_client(&self, client: Arc<dyn DiscoveryClient>) {
+    pub fn set_discovery_client(&self, client: Arc<CompositeDiscoveryClient>) {
         if self.discovery_client.set(client).is_err() {
             log::warn!("discovery_client 已注入,重复注入被忽略");
         }
@@ -60,7 +60,7 @@ impl LoadBalancerRegistry {
     ///
     /// 供控制台等外部组件查询实时服务实例列表;注入由后台 Service 在启动时完成,
     /// 在注入完成前的窗口期返回 None,调用方需自行处理此情况。
-    pub fn get_discovery_client(&self) -> Option<&Arc<dyn DiscoveryClient>> {
+    pub fn get_discovery_client(&self) -> Option<&Arc<CompositeDiscoveryClient>> {
         self.discovery_client.get()
     }
 
@@ -317,11 +317,14 @@ mod tests {
     use super::*;
     use std::collections::HashMap as StdHashMap;
 
-    /// 构造一个空服务的最小 StaticDiscoveryClient,用于测试 apply_policies 顺序
-    fn empty_discovery() -> Arc<dyn DiscoveryClient> {
-        Arc::new(galax_discovery::StaticDiscoveryClient::new(
-            StdHashMap::new(),
-        ))
+    /// 构造一个空服务的最小 CompositeDiscoveryClient,用于测试 apply_policies 顺序
+    fn empty_discovery() -> Arc<galax_discovery::CompositeDiscoveryClient> {
+        Arc::new(galax_discovery::CompositeDiscoveryClient::new(vec![
+            Arc::new(galax_discovery::StaticDiscoveryClient::new(
+                "test-static".to_string(),
+                StdHashMap::new(),
+            )) as Arc<dyn galax_discovery::DiscoveryClient>,
+        ]))
     }
 
     #[tokio::test]

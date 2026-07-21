@@ -1,10 +1,12 @@
 //! galax-discovery 模块提供服务发现抽象、多源组合实现。
 
+pub mod builder;
 pub mod client;
 pub mod composite_impl;
 pub mod nacos_impl;
 pub mod static_impl;
 
+pub use builder::build_discovery_client_from_config;
 pub use client::DiscoveryClient;
 pub use composite_impl::CompositeDiscoveryClient;
 pub use galax_common::ServiceInstance;

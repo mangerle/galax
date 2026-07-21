@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::config::{CertificateConfig, DomainConfig, DynamicConfig, McpServiceConfig};
+use crate::discovery::DiscoveryConfig;
 use crate::plugin::PluginDefinition;
 use crate::route::RouteDefinition;
 use crate::service::ServiceConfig;
@@ -62,6 +63,11 @@ pub enum ConfigEvent {
     McpServiceUpserted(McpServiceConfig),
     /// MCP 服务删除
     McpServiceDeleted(String),
+
+    /// 服务发现源新增或更新(静态/Nacos)
+    DiscoverySourceUpserted(DiscoveryConfig),
+    /// 服务发现源删除(携带被删源 id)
+    DiscoverySourceDeleted(String),
 
     /// 全量重载兜底(MCP 全局配置变更、全量写入、diff 基线不可用等)
     FullReload(DynamicConfig),
@@ -301,6 +307,39 @@ pub trait ConfigStore: Send + Sync {
         }))
         .await
     }
+
+    // ==================== 服务发现源 CRUD ====================
+
+    /// 新增或更新一个服务发现源(按 `id` 去重)。
+    /// 返回 `Ok(true)` 表示新增,`Ok(false)` 表示更新。
+    async fn upsert_discovery_source(&self, source: DiscoveryConfig) -> Result<bool> {
+        let mut is_new = false;
+        let new_id = source.id().to_string();
+        self.modify_all(Box::new(|config| {
+            if let Some(existing) = config
+                .discovery_sources
+                .iter_mut()
+                .find(|s| s.id() == new_id.as_str())
+            {
+                *existing = source;
+            } else {
+                config.discovery_sources.push(source);
+                is_new = true;
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(is_new)
+    }
+
+    /// 删除指定 id 的服务发现源。不存在时静默成功。
+    async fn delete_discovery_source(&self, id: &str) -> Result<()> {
+        self.modify_all(Box::new(|config| {
+            config.discovery_sources.retain(|s| s.id() != id);
+            Ok(())
+        }))
+        .await
+    }
 }
 
 /// 逐实体对比两份全量配置,产出细粒度变更事件。
@@ -398,6 +437,23 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
         }
     }
 
+    // 服务发现源:按 id 匹配
+    for s in &new.discovery_sources {
+        match prev
+            .discovery_sources
+            .iter()
+            .find(|x| x.id() == s.id())
+        {
+            Some(old) if old == s => {}
+            _ => events.push(ConfigEvent::DiscoverySourceUpserted(s.clone())),
+        }
+    }
+    for old in &prev.discovery_sources {
+        if !new.discovery_sources.iter().any(|x| x.id() == old.id()) {
+            events.push(ConfigEvent::DiscoverySourceDeleted(old.id().to_string()));
+        }
+    }
+
     events
 }
 
@@ -434,6 +490,35 @@ mod tests {
                 exclude: vec![],
             },
             upstream: None,
+        }
+    }
+
+    fn disc_static(id: &str, svc: &str) -> DiscoveryConfig {
+        DiscoveryConfig::Static {
+            id: id.to_string(),
+            services: std::collections::HashMap::from([(
+                svc.to_string(),
+                vec![crate::ServiceInstance {
+                    instance_id: format!("{}#{}", svc, id),
+                    service_name: svc.to_string(),
+                    ip: "127.0.0.1".to_string(),
+                    port: 8080,
+                    tags: vec![],
+                    weight: 100,
+                    active_conns: Default::default(),
+                }],
+            )]),
+        }
+    }
+
+    fn disc_nacos(id: &str, addr: &str) -> DiscoveryConfig {
+        DiscoveryConfig::Nacos {
+            id: id.to_string(),
+            server_addr: addr.to_string(),
+            namespace: None,
+            group: None,
+            username: None,
+            password: None,
         }
     }
 
@@ -538,5 +623,32 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ConfigEvent::McpServiceDeleted(id) if id == "m1"))
         );
+    }
+
+    #[test]
+    fn test_diff_discovery_sources() {
+        let prev = DynamicConfig {
+            discovery_sources: vec![disc_static("s1", "a"), disc_nacos("n1", "x")],
+            ..Default::default()
+        };
+        // s1 内容变更(更新)、n1 删除、n2 新增
+        let new = DynamicConfig {
+            discovery_sources: vec![disc_static("s1", "b"), disc_nacos("n2", "y")],
+            ..Default::default()
+        };
+        let events = diff_configs(&prev, &new);
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ConfigEvent::DiscoverySourceUpserted(d) if d.id() == "s1"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ConfigEvent::DiscoverySourceUpserted(d) if d.id() == "n2"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ConfigEvent::DiscoverySourceDeleted(id) if id == "n1"
+        )));
     }
 }

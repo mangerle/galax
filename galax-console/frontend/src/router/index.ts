@@ -27,6 +27,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '服务列表', icon: 'UnorderedListOutlined' }
       },
       {
+        path: 'discovery',
+        name: 'DiscoverySources',
+        component: () => import('../views/discovery/index.vue'),
+        meta: { title: '服务来源', icon: 'CloudServerOutlined' }
+      },
+      {
         path: 'route',
         name: 'RouteConfig',
         component: () => import('../views/route/index.vue'),

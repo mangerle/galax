@@ -3,35 +3,7 @@ use std::fs::File;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use galax_common::{ServiceInstance, TimeoutConfig};
-
-/// 服务发现多源配置枚举。支持 Static 本地发现和 Nacos 动态发现。
-///
-/// 注意:此处的「服务发现」指的是从注册中心拉取「某个服务名下的物理实例列表」,
-/// 与 [`DynamicConfigSpec`] 所描述的「动态配置源(路由/插件/服务策略)」是两回事,
-/// 二者可以独立配置、分别对接不同的后端。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum DiscoveryConfig {
-    /// 静态服务实例发现
-    Static {
-        /// 静态服务注册映射，键为服务名，值为该服务下的物理节点实例列表
-        services: std::collections::HashMap<String, Vec<ServiceInstance>>,
-    },
-    /// Nacos 服务发现
-    Nacos {
-        /// Nacos 服务器地址，例如 "http://127.0.0.1:8848"
-        server_addr: String,
-        /// 命名空间 ID，可选
-        namespace: Option<String>,
-        /// 监听组名称，可选，默认 DEFAULT_GROUP
-        group: Option<String>,
-        /// 认证用户名，可选
-        username: Option<String>,
-        /// 认证密码，可选
-        password: Option<String>,
-    },
-}
+use galax_common::{DiscoveryConfig, TimeoutConfig};
 
 /// 动态配置源的静态描述:告诉网关「去哪里拉动态配置」。
 ///
