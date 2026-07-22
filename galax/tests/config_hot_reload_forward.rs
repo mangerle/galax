@@ -30,7 +30,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use galax_common::{
     CertificateConfig, DomainConfig, HealthCheckConfig, HttpsMode, McpServiceConfig, OpenapiConfig,
-    OpenapiLocation, PluginDefinition, Predicates, RouteDefinition, ServiceConfig, UpstreamProtocol,
+    OpenapiLocation, PluginDefinition, Predicates, RouteDefinition, ServiceConfig,
+    UpstreamProtocol,
 };
 use galax_config::{ConfigStore, FileConfigStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -211,9 +212,12 @@ struct Resp {
 
 async fn http_get(url: &str) -> Result<Resp> {
     let (host, port, path) = parse_url(url)?;
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect((host, port)))
-        .await
-        .context("连接网关超时")??;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .context("连接网关超时")??;
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
         path, host, port
@@ -237,11 +241,11 @@ async fn http_get(url: &str) -> Result<Resp> {
 }
 
 fn parse_url(url: &str) -> Result<(&str, u16, String)> {
-    let rest = url.strip_prefix("http://").context("url 需以 http:// 开头")?;
+    let rest = url
+        .strip_prefix("http://")
+        .context("url 需以 http:// 开头")?;
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (host, port) = authority
-        .rsplit_once(':')
-        .context("url 需含 host:port")?;
+    let (host, port) = authority.rsplit_once(':').context("url 需含 host:port")?;
     Ok((host, port.parse()?, format!("/{}", path)))
 }
 
@@ -350,7 +354,13 @@ async fn wait_route_count(env: &TestEnv, expected: i64, desc: &str) -> Result<()
 }
 
 /// 等待指定路径的转发状态码等于预期。
-async fn wait_status(env: &TestEnv, path: &str, expected: u16, timeout: Duration, desc: &str) -> Result<()> {
+async fn wait_status(
+    env: &TestEnv,
+    path: &str,
+    expected: u16,
+    timeout: Duration,
+    desc: &str,
+) -> Result<()> {
     let base = env.gateway_base.clone();
     let path = path.to_string();
     wait_for(desc, timeout, move || {
@@ -374,9 +384,7 @@ async fn wait_header(env: &TestEnv, path: &str, name: &str, value: &str, desc: &
         let value = value.clone();
         async move {
             let r = http_get(&format!("{}{}", base, path)).await?;
-            Ok(r.headers
-                .iter()
-                .any(|(k, v)| *k == name && *v == value))
+            Ok(r.headers.iter().any(|(k, v)| *k == name && *v == value))
         }
     })
     .await
@@ -406,9 +414,7 @@ async fn wait_log_contains(env: &TestEnv, keyword: &str, desc: &str) -> Result<(
         let path = env.tmp_dir.join("galax.log");
         let keyword = keyword.clone();
         async move {
-            let log = tokio::fs::read_to_string(&path)
-                .await
-                .unwrap_or_default();
+            let log = tokio::fs::read_to_string(&path).await.unwrap_or_default();
             Ok(log.contains(&keyword))
         }
     })
@@ -425,7 +431,14 @@ async fn ensure_echo_route(env: &TestEnv) -> Result<()> {
     route.strip_prefix = Some(1);
     env.store.upsert_route(route).await?;
     wait_route_count(env, 1, "基线路由 route_count==1").await?;
-    wait_status(env, "/echo/1", 200, Duration::from_secs(10), "基线路由转发 200").await?;
+    wait_status(
+        env,
+        "/echo/1",
+        200,
+        Duration::from_secs(10),
+        "基线路由转发 200",
+    )
+    .await?;
     Ok(())
 }
 
@@ -451,7 +464,10 @@ async fn setup() -> Result<TestEnv> {
 
     // 动态配置文件(空起步)
     let dynamic_path = tmp_dir.join("dynamic.yaml");
-    std::fs::write(&dynamic_path, "routes: []\nglobal_plugins: []\nservices: {}\n")?;
+    std::fs::write(
+        &dynamic_path,
+        "routes: []\nglobal_plugins: []\nservices: {}\n",
+    )?;
 
     // 静态启动配置
     let gateway_yaml_path = tmp_dir.join("gateway.yaml");
@@ -496,7 +512,12 @@ async fn setup() -> Result<TestEnv> {
     let health_url = env.health_url.clone();
     let ready = wait_for("galax 启动就绪", Duration::from_secs(30), || {
         let url = health_url.clone();
-        async move { Ok(http_get(&url).await.map(|r| r.status == 200).unwrap_or(false)) }
+        async move {
+            Ok(http_get(&url)
+                .await
+                .map(|r| r.status == 200)
+                .unwrap_or(false))
+        }
     })
     .await;
     if let Err(e) = ready {
@@ -529,9 +550,21 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
         assert!(env.store.upsert_route(route).await?, "路由新增应返回 true");
     }
     wait_route_count(&env, 1, "路由新增后 route_count==1").await?;
-    wait_status(&env, "/echo/1", 200, Duration::from_secs(10), "路由新增后 /echo/1 -> 200").await?;
+    wait_status(
+        &env,
+        "/echo/1",
+        200,
+        Duration::from_secs(10),
+        "路由新增后 /echo/1 -> 200",
+    )
+    .await?;
     // 验证增量日志格式:输出「重建维度」与「增量应用」,而非全量统计
-    wait_log_contains(&env, "重建维度[路由树+插件缓存]", "路由新增后日志含重建维度").await?;
+    wait_log_contains(
+        &env,
+        "重建维度[路由树+插件缓存]",
+        "路由新增后日志含重建维度",
+    )
+    .await?;
     wait_log_contains(&env, "增量应用", "路由新增后日志含增量应用").await?;
 
     // 修改:断言路径改为 /echo2/**,/echo/1 -> 404,/echo2/1 -> 200
@@ -542,15 +575,39 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             ..Default::default()
         };
         route.strip_prefix = Some(1);
-        assert!(!env.store.upsert_route(route).await?, "路由修改应返回 false");
+        assert!(
+            !env.store.upsert_route(route).await?,
+            "路由修改应返回 false"
+        );
     }
-    wait_status(&env, "/echo/1", 404, Duration::from_secs(10), "路由修改后 /echo/1 -> 404").await?;
-    wait_status(&env, "/echo2/1", 200, Duration::from_secs(10), "路由修改后 /echo2/1 -> 200").await?;
+    wait_status(
+        &env,
+        "/echo/1",
+        404,
+        Duration::from_secs(10),
+        "路由修改后 /echo/1 -> 404",
+    )
+    .await?;
+    wait_status(
+        &env,
+        "/echo2/1",
+        200,
+        Duration::from_secs(10),
+        "路由修改后 /echo2/1 -> 200",
+    )
+    .await?;
 
     // 删除:所有路由 404,route_count -> 0
     env.store.delete_route("echo-route").await?;
     wait_route_count(&env, 0, "路由删除后 route_count==0").await?;
-    wait_status(&env, "/echo2/1", 404, Duration::from_secs(10), "路由删除后 /echo2/1 -> 404").await?;
+    wait_status(
+        &env,
+        "/echo2/1",
+        404,
+        Duration::from_secs(10),
+        "路由删除后 /echo2/1 -> 404",
+    )
+    .await?;
 
     // ============================================================
     // 2. 全局插件 CRUD:Header 插件 add response header
@@ -568,7 +625,14 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             order: -100,
         })
         .await?;
-    wait_header(&env, "/echo/1", "X-Test", "on", "全局插件新增后响应含 X-Test: on").await?;
+    wait_header(
+        &env,
+        "/echo/1",
+        "X-Test",
+        "on",
+        "全局插件新增后响应含 X-Test: on",
+    )
+    .await?;
 
     // 修改:value 改为 off
     env.store
@@ -580,7 +644,14 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             order: -100,
         })
         .await?;
-    wait_header(&env, "/echo/1", "X-Test", "off", "全局插件修改后响应含 X-Test: off").await?;
+    wait_header(
+        &env,
+        "/echo/1",
+        "X-Test",
+        "off",
+        "全局插件修改后响应含 X-Test: off",
+    )
+    .await?;
 
     // 删除:响应不再含 X-Test
     env.store.delete_global_plugin("Header").await?;
@@ -680,7 +751,9 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
     // load_config 反映变更 + apply_dynamic 重建成功(rebuild_failures 不增,即
     // TlsCertificateManager 成功加载证书)+ 核心 HTTP 转发链路不受影响。
     println!("== [4/6] 证书 CRUD ==");
-    let certs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("certs");
+    let certs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("certs");
     let cert_file = certs_dir.join("server.crt");
     let key_file = certs_dir.join("server.key");
 
@@ -693,23 +766,35 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             key: key_file.to_string_lossy().to_string(),
         })
         .await?;
-    wait_for("证书新增后重建不失败 + 持久化", Duration::from_secs(10), || {
-        let env_health = env.health_url.clone();
-        async move {
-            let r = http_get(&env_health).await?;
-            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
-            Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
-        }
-    })
+    wait_for(
+        "证书新增后重建不失败 + 持久化",
+        Duration::from_secs(10),
+        || {
+            let env_health = env.health_url.clone();
+            async move {
+                let r = http_get(&env_health).await?;
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
+            }
+        },
+    )
     .await?;
-    assert!(env
-        .store
-        .load_config()
-        .await?
-        .certificates
-        .iter()
-        .any(|c| c.id == "cert-1"));
-    wait_status(&env, "/echo/1", 200, Duration::from_secs(10), "证书新增后转发仍 200").await?;
+    assert!(
+        env.store
+            .load_config()
+            .await?
+            .certificates
+            .iter()
+            .any(|c| c.id == "cert-1")
+    );
+    wait_status(
+        &env,
+        "/echo/1",
+        200,
+        Duration::from_secs(10),
+        "证书新增后转发仍 200",
+    )
+    .await?;
 
     // 修改:改用 PEM 内容形式(读文件内容),触发 diff 事件,仍为有效证书
     let cert_pem = std::fs::read_to_string(&cert_file)?;
@@ -721,40 +806,63 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             key: key_pem,
         })
         .await?;
-    wait_for("证书修改后重建不失败", Duration::from_secs(10), || {
-        let env_health = env.health_url.clone();
-        async move {
-            let r = http_get(&env_health).await?;
-            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
-            Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
-        }
-    })
+    wait_for(
+        "证书修改后重建不失败",
+        Duration::from_secs(10),
+        || {
+            let env_health = env.health_url.clone();
+            async move {
+                let r = http_get(&env_health).await?;
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
+            }
+        },
+    )
     .await?;
     // 证书 cert 字段应为 PEM 内容(以 -----BEGIN 开头)
-    assert!(env
-        .store
-        .load_config()
-        .await?
-        .certificates
-        .iter()
-        .find(|c| c.id == "cert-1")
-        .map(|c| c.cert.starts_with("-----BEGIN"))
-        .unwrap_or(false));
-    wait_status(&env, "/echo/1", 200, Duration::from_secs(10), "证书修改后转发仍 200").await?;
+    assert!(
+        env.store
+            .load_config()
+            .await?
+            .certificates
+            .iter()
+            .find(|c| c.id == "cert-1")
+            .map(|c| c.cert.starts_with("-----BEGIN"))
+            .unwrap_or(false)
+    );
+    wait_status(
+        &env,
+        "/echo/1",
+        200,
+        Duration::from_secs(10),
+        "证书修改后转发仍 200",
+    )
+    .await?;
 
     // 删除
     env.store.delete_certificate("cert-1").await?;
-    wait_for("证书删除后重建不失败", Duration::from_secs(10), || {
-        let env_health = env.health_url.clone();
-        async move {
-            let r = http_get(&env_health).await?;
-            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
-            Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
-        }
-    })
+    wait_for(
+        "证书删除后重建不失败",
+        Duration::from_secs(10),
+        || {
+            let env_health = env.health_url.clone();
+            async move {
+                let r = http_get(&env_health).await?;
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
+            }
+        },
+    )
     .await?;
     assert!(env.store.load_config().await?.certificates.is_empty());
-    wait_status(&env, "/echo/1", 200, Duration::from_secs(10), "证书删除后转发仍 200").await?;
+    wait_status(
+        &env,
+        "/echo/1",
+        200,
+        Duration::from_secs(10),
+        "证书删除后转发仍 200",
+    )
+    .await?;
 
     // ============================================================
     // 5. 域名 CRUD:同证书,验证持久化 + 重建不失败 + 转发维持
@@ -770,23 +878,35 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             https_mode: HttpsMode::Off,
         })
         .await?;
-    wait_for("域名新增后重建不失败", Duration::from_secs(10), || {
-        let env_health = env.health_url.clone();
-        async move {
-            let r = http_get(&env_health).await?;
-            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
-            Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
-        }
-    })
+    wait_for(
+        "域名新增后重建不失败",
+        Duration::from_secs(10),
+        || {
+            let env_health = env.health_url.clone();
+            async move {
+                let r = http_get(&env_health).await?;
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
+            }
+        },
+    )
     .await?;
-    assert!(env
-        .store
-        .load_config()
-        .await?
-        .domains
-        .iter()
-        .any(|d| d.host == "api.test"));
-    wait_status(&env, "/echo/1", 200, Duration::from_secs(10), "域名新增后转发仍 200").await?;
+    assert!(
+        env.store
+            .load_config()
+            .await?
+            .domains
+            .iter()
+            .any(|d| d.host == "api.test")
+    );
+    wait_status(
+        &env,
+        "/echo/1",
+        200,
+        Duration::from_secs(10),
+        "域名新增后转发仍 200",
+    )
+    .await?;
 
     // 修改:https_mode 改为 On
     env.store
@@ -796,14 +916,18 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             https_mode: HttpsMode::On,
         })
         .await?;
-    wait_for("域名修改后重建不失败", Duration::from_secs(10), || {
-        let env_health = env.health_url.clone();
-        async move {
-            let r = http_get(&env_health).await?;
-            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
-            Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
-        }
-    })
+    wait_for(
+        "域名修改后重建不失败",
+        Duration::from_secs(10),
+        || {
+            let env_health = env.health_url.clone();
+            async move {
+                let r = http_get(&env_health).await?;
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
+            }
+        },
+    )
     .await?;
     assert_eq!(
         env.store
@@ -816,21 +940,39 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             .unwrap_or(HttpsMode::Off),
         HttpsMode::On
     );
-    wait_status(&env, "/echo/1", 200, Duration::from_secs(10), "域名修改后转发仍 200").await?;
+    wait_status(
+        &env,
+        "/echo/1",
+        200,
+        Duration::from_secs(10),
+        "域名修改后转发仍 200",
+    )
+    .await?;
 
     // 删除
     env.store.delete_domain("api.test").await?;
-    wait_for("域名删除后重建不失败", Duration::from_secs(10), || {
-        let env_health = env.health_url.clone();
-        async move {
-            let r = http_get(&env_health).await?;
-            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
-            Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
-        }
-    })
+    wait_for(
+        "域名删除后重建不失败",
+        Duration::from_secs(10),
+        || {
+            let env_health = env.health_url.clone();
+            async move {
+                let r = http_get(&env_health).await?;
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
+            }
+        },
+    )
     .await?;
     assert!(env.store.load_config().await?.domains.is_empty());
-    wait_status(&env, "/echo/1", 200, Duration::from_secs(10), "域名删除后转发仍 200").await?;
+    wait_status(
+        &env,
+        "/echo/1",
+        200,
+        Duration::from_secs(10),
+        "域名删除后转发仍 200",
+    )
+    .await?;
 
     // ============================================================
     // 6. MCP 服务 CRUD:验证持久化 + catch-all 路由展开(route_count 增减)+ 重建不失败
@@ -873,23 +1015,28 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
         upstream: Some("lb://echo-svc".into()),
     };
     env.store.upsert_mcp_service(mcp_svc.clone()).await?;
-    wait_for("MCP 新增后 route_count+1 + 重建不失败", Duration::from_secs(10), || {
-        let env_health = env.health_url.clone();
-        async move {
-            let r = http_get(&env_health).await?;
-            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
-            Ok(v["route_count"].as_i64() == Some(mcp_base_count + 1)
-                && v["rebuild_failures"].as_i64() == Some(rebuild_before))
-        }
-    })
+    wait_for(
+        "MCP 新增后 route_count+1 + 重建不失败",
+        Duration::from_secs(10),
+        || {
+            let env_health = env.health_url.clone();
+            async move {
+                let r = http_get(&env_health).await?;
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                Ok(v["route_count"].as_i64() == Some(mcp_base_count + 1)
+                    && v["rebuild_failures"].as_i64() == Some(rebuild_before))
+            }
+        },
+    )
     .await?;
-    assert!(env
-        .store
-        .load_config()
-        .await?
-        .mcp_services
-        .iter()
-        .any(|s| s.id == "echo"));
+    assert!(
+        env.store
+            .load_config()
+            .await?
+            .mcp_services
+            .iter()
+            .any(|s| s.id == "echo")
+    );
 
     // 修改:description 变更,route_count 不变(仍非空),验证持久化 + 重建不失败
     let mut mcp_svc2 = mcp_svc.clone();
@@ -897,32 +1044,41 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
     env.store.upsert_mcp_service(mcp_svc2).await?;
     // 持久化:load_config 读文件,upsert 已原子落盘,直接断言
     let cfg = env.store.load_config().await?;
-    assert!(cfg
-        .mcp_services
-        .iter()
-        .any(|s| s.id == "echo" && s.description.as_deref() == Some("updated")));
+    assert!(
+        cfg.mcp_services
+            .iter()
+            .any(|s| s.id == "echo" && s.description.as_deref() == Some("updated"))
+    );
     // 网关热更新:rebuild_failures 不增(apply_dynamic 成功重建 state)
-    wait_for("MCP 修改后 rebuild_failures 不增", Duration::from_secs(10), || {
-        let env_health = env.health_url.clone();
-        async move {
-            let r = http_get(&env_health).await?;
-            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
-            Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
-        }
-    })
+    wait_for(
+        "MCP 修改后 rebuild_failures 不增",
+        Duration::from_secs(10),
+        || {
+            let env_health = env.health_url.clone();
+            async move {
+                let r = http_get(&env_health).await?;
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                Ok(v["rebuild_failures"].as_i64() == Some(rebuild_before))
+            }
+        },
+    )
     .await?;
 
     // 删除:route_count -1(catch-all 收回)
     env.store.delete_mcp_service("echo").await?;
-    wait_for("MCP 删除后 route_count-1 + 重建不失败", Duration::from_secs(10), || {
-        let env_health = env.health_url.clone();
-        async move {
-            let r = http_get(&env_health).await?;
-            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
-            Ok(v["route_count"].as_i64() == Some(mcp_base_count)
-                && v["rebuild_failures"].as_i64() == Some(rebuild_before))
-        }
-    })
+    wait_for(
+        "MCP 删除后 route_count-1 + 重建不失败",
+        Duration::from_secs(10),
+        || {
+            let env_health = env.health_url.clone();
+            async move {
+                let r = http_get(&env_health).await?;
+                let v: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                Ok(v["route_count"].as_i64() == Some(mcp_base_count)
+                    && v["rebuild_failures"].as_i64() == Some(rebuild_before))
+            }
+        },
+    )
     .await?;
     assert!(env.store.load_config().await?.mcp_services.is_empty());
 

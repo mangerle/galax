@@ -1,15 +1,16 @@
 use super::common::*;
 use axum::{
-    Json, extract::{Path as AxumPath, State}, http::StatusCode, response::IntoResponse,
+    Json,
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    response::IntoResponse,
 };
 use std::sync::Arc;
 
 use crate::service::{ApiResponse, AppState};
 
 /// 获取服务发现源列表,附带运行期是否已在 Composite 生效的状态。
-pub async fn list_discovery_sources(
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+pub async fn list_discovery_sources(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let config = load_config_or_err!(state);
     let active_ids: std::collections::HashSet<String> = state
         .lb_registry
@@ -44,7 +45,11 @@ pub async fn create_discovery_source(
     let result = state
         .config_store
         .modify_all(Box::new(move |config| {
-            if config.discovery_sources.iter().any(|s| s.id() == payload.id()) {
+            if config
+                .discovery_sources
+                .iter()
+                .any(|s| s.id() == payload.id())
+            {
                 anyhow::bail!(ConflictErr(format!("发现源 ID [{}] 已存在", payload.id())));
             }
             config.discovery_sources.push(payload);
@@ -81,7 +86,10 @@ pub async fn update_discovery_source(
                 }
             };
             if payload.id() != source_id.as_str()
-                && config.discovery_sources.iter().any(|s| s.id() == payload.id())
+                && config
+                    .discovery_sources
+                    .iter()
+                    .any(|s| s.id() == payload.id())
             {
                 anyhow::bail!(ConflictErr(format!("发现源 ID [{}] 已存在", payload.id())));
             }
@@ -108,7 +116,9 @@ pub async fn delete_discovery_source(
         .config_store
         .modify_all(Box::new(move |config| {
             let before = config.discovery_sources.len();
-            config.discovery_sources.retain(|s| s.id() != source_id.as_str());
+            config
+                .discovery_sources
+                .retain(|s| s.id() != source_id.as_str());
             if config.discovery_sources.len() == before {
                 anyhow::bail!(NotFoundErr(format!("未找到要删除的发现源: {}", source_id)));
             }

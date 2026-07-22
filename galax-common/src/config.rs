@@ -271,7 +271,10 @@ pub fn validate_mcp_entity(mcp_service: &McpServiceConfig, path_prefix: &str) ->
     // 保留字约束:id 不得为 sse/messages,也不得等于 path_prefix 本身
     // (避免与聚合入口 /mcp-servers/sse、/mcp-servers/messages 在路径上同构冲突)
     if crate::mcp::RESERVED_SERVICE_NAMES.contains(&mcp_service.id.as_str()) {
-        bail!("MCP 服务 id [{}] 为保留字,不得使用 sse / messages", mcp_service.id);
+        bail!(
+            "MCP 服务 id [{}] 为保留字,不得使用 sse / messages",
+            mcp_service.id
+        );
     }
     if mcp_service.id == path_prefix {
         bail!(

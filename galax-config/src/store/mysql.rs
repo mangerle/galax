@@ -374,8 +374,7 @@ impl MysqlConfigStore {
                 .fetch_all(&mut **tx)
                 .await
                 .context("查询 discovery_sources 现有主键失败")?;
-        let new_disc_ids: HashSet<&str> =
-            config.discovery_sources.iter().map(|s| s.id()).collect();
+        let new_disc_ids: HashSet<&str> = config.discovery_sources.iter().map(|s| s.id()).collect();
         for src in &config.discovery_sources {
             Self::upsert_discovery_source_inner(src, tx).await?;
         }
@@ -763,8 +762,8 @@ impl MysqlConfigStore {
     ) -> Result<bool> {
         let id = source.id().to_string();
         let type_name = source.type_name();
-        let config = serde_json::to_string(source)
-            .with_context(|| format!("序列化发现源 [{}] 失败", id))?;
+        let config =
+            serde_json::to_string(source).with_context(|| format!("序列化发现源 [{}] 失败", id))?;
         let result = sqlx::query(
             "INSERT INTO discovery_sources (id, type, config, version)
              VALUES (?, ?, ?, 1)

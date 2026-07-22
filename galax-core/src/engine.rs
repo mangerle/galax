@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 
-use galax_config::DynamicConfig;
 use galax_config::ConfigEvent;
+use galax_config::DynamicConfig;
 use galax_config::TimeoutConfig;
 use galax_discovery::build_discovery_client_from_config;
 use galax_lb::LoadBalancerRegistry;
@@ -644,17 +644,12 @@ impl Gateway {
                                             "发现源(id={})build 期间已被更新到新版本,丢弃旧 build",
                                             id
                                         ),
-                                        None => log::info!(
-                                            "发现源(id={})build 期间已被移除,丢弃",
-                                            id
-                                        ),
+                                        None => {
+                                            log::info!("发现源(id={})build 期间已被移除,丢弃", id)
+                                        }
                                     }
                                 }
-                                Err(e) => log::error!(
-                                    "构造发现客户端失败(id={:?}): {:?}",
-                                    id,
-                                    e
-                                ),
+                                Err(e) => log::error!("构造发现客户端失败(id={:?}): {:?}", id, e),
                             }
                         });
                     }
@@ -773,7 +768,10 @@ impl Gateway {
 
     /// 获取当前生效的动态配置仓库
     pub fn config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
-        self.config_store.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.config_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -1324,11 +1322,12 @@ mod tests {
         // 构造一个无服务的最小可用 LB registry
         use galax_lb::LoadBalancerRegistry;
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        lb.set_discovery_client(Arc::new(
-            galax_discovery::CompositeDiscoveryClient::new(vec![Arc::new(
-                galax_discovery::StaticDiscoveryClient::new("test-static".to_string(), HashMap::new()),
-            ) as Arc<dyn galax_discovery::DiscoveryClient>]),
-        ));
+        lb.set_discovery_client(Arc::new(galax_discovery::CompositeDiscoveryClient::new(
+            vec![Arc::new(galax_discovery::StaticDiscoveryClient::new(
+                "test-static".to_string(),
+                HashMap::new(),
+            )) as Arc<dyn galax_discovery::DiscoveryClient>],
+        )));
 
         // 用正常空 config 启动 Gateway
         let empty = DynamicConfig::default();
@@ -1357,11 +1356,12 @@ mod tests {
         use galax_lb::LoadBalancerRegistry;
 
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        lb.set_discovery_client(Arc::new(
-            galax_discovery::CompositeDiscoveryClient::new(vec![Arc::new(
-                galax_discovery::StaticDiscoveryClient::new("test-static".to_string(), HashMap::new()),
-            ) as Arc<dyn galax_discovery::DiscoveryClient>]),
-        ));
+        lb.set_discovery_client(Arc::new(galax_discovery::CompositeDiscoveryClient::new(
+            vec![Arc::new(galax_discovery::StaticDiscoveryClient::new(
+                "test-static".to_string(),
+                HashMap::new(),
+            )) as Arc<dyn galax_discovery::DiscoveryClient>],
+        )));
         let gw = Gateway::new(lb, DynamicConfig::default(), TimeoutConfig::default(), None)
             .expect("init ok");
 
@@ -1407,11 +1407,12 @@ mod tests {
         use galax_lb::LoadBalancerRegistry;
 
         let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        lb.set_discovery_client(Arc::new(
-            galax_discovery::CompositeDiscoveryClient::new(vec![Arc::new(
-                galax_discovery::StaticDiscoveryClient::new("test-static".to_string(), HashMap::new()),
-            ) as Arc<dyn galax_discovery::DiscoveryClient>]),
-        ));
+        lb.set_discovery_client(Arc::new(galax_discovery::CompositeDiscoveryClient::new(
+            vec![Arc::new(galax_discovery::StaticDiscoveryClient::new(
+                "test-static".to_string(),
+                HashMap::new(),
+            )) as Arc<dyn galax_discovery::DiscoveryClient>],
+        )));
         let gw = Gateway::new(lb, DynamicConfig::default(), TimeoutConfig::default(), None)
             .expect("init ok");
 

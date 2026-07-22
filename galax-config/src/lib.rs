@@ -20,8 +20,8 @@ pub use dynamic::{
 };
 pub use galax_common::{DiscoveryConfig, TimeoutConfig};
 pub use startup::{
-    AdminConsoleConfig, AnsiMode, ConsoleAccount, ConsoleConfig, ConsoleTarget,
-    DynamicConfigSpec, FileLogConfig, GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation,
+    AdminConsoleConfig, AnsiMode, ConsoleAccount, ConsoleConfig, ConsoleTarget, DynamicConfigSpec,
+    FileLogConfig, GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation,
     ObservabilityConfig, TimestampConfig, TlsConfig,
 };
 pub use store::{

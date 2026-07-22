@@ -1,6 +1,9 @@
 use super::common::*;
 use axum::{
-    Extension, Json, extract::{Request, State}, http::{StatusCode, header}, middleware::Next,
+    Extension, Json,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use std::sync::Arc;

@@ -4,7 +4,11 @@
 //! `load_config_or_err!` 宏定义在 [`crate::handlers`] 根,展开处依赖此处的
 //! `internal_server_error`,故使用该宏的子模块需 `use super::common::*`。
 
-use axum::{Json, http::StatusCode, response::{IntoResponse, Response}};
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use std::time::Duration;
 
 use crate::service::ApiResponse;
@@ -146,7 +150,11 @@ pub(crate) fn session_ttl(remember: bool) -> Duration {
     }
 }
 
-pub(crate) fn error_response(status: StatusCode, code: u16, message: impl Into<String>) -> Response {
+pub(crate) fn error_response(
+    status: StatusCode,
+    code: u16,
+    message: impl Into<String>,
+) -> Response {
     (
         status,
         Json(ApiResponse {

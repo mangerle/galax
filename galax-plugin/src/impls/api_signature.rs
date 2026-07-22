@@ -52,7 +52,10 @@ fn extract_signature_headers(
 /// 校验时间戳:格式合法且在时钟偏差窗口内,防重放。非法或过期则返回拦截动作。
 fn validate_timestamp(timestamp_str: &str, clock_skew_seconds: u64) -> Result<(), PluginAction> {
     let req_timestamp = timestamp_str.parse::<u64>().map_err(|_| {
-        log::warn!("ApiSignature 插件拦截: X-Timestamp 格式无效 [{}]", timestamp_str);
+        log::warn!(
+            "ApiSignature 插件拦截: X-Timestamp 格式无效 [{}]",
+            timestamp_str
+        );
         PluginAction::reject(400, "Bad Request", "X-Timestamp 格式无效")
     })?;
     let current_time = SystemTime::now()
@@ -81,8 +84,15 @@ fn validate_timestamp(timestamp_str: &str, clock_skew_seconds: u64) -> Result<()
 fn decode_signature(signature: &str, app_key: &str) -> Result<[u8; 32], PluginAction> {
     let sig_bytes = signature.as_bytes();
     if sig_bytes.len() != 64 {
-        log::warn!("ApiSignature 插件拦截: X-Signature 长度无效，AppKey=[{}]", app_key);
-        return Err(PluginAction::reject(401, "Unauthorized", "API 签名格式无效"));
+        log::warn!(
+            "ApiSignature 插件拦截: X-Signature 长度无效，AppKey=[{}]",
+            app_key
+        );
+        return Err(PluginAction::reject(
+            401,
+            "Unauthorized",
+            "API 签名格式无效",
+        ));
     }
     let mut decoded_sig = [0u8; 32];
     for i in 0..32 {
@@ -93,7 +103,11 @@ fn decode_signature(signature: &str, app_key: &str) -> Result<[u8; 32], PluginAc
                     "ApiSignature 插件拦截: X-Signature 包含非法 hex 字符，AppKey=[{}]",
                     app_key
                 );
-                return Err(PluginAction::reject(401, "Unauthorized", "API 签名格式无效"));
+                return Err(PluginAction::reject(
+                    401,
+                    "Unauthorized",
+                    "API 签名格式无效",
+                ));
             }
         }
     }

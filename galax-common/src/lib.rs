@@ -16,7 +16,9 @@ pub use config::{
     validate_mcp_entity, validate_route_entity,
 };
 pub use discovery::{DiscoveryConfig, ServiceInstance};
-pub use mcp::{DEFAULT_PATH_PREFIX, RESERVED_SERVICE_NAMES, SseEndpointMode, strip_upstream_prefix};
+pub use mcp::{
+    DEFAULT_PATH_PREFIX, RESERVED_SERVICE_NAMES, SseEndpointMode, strip_upstream_prefix,
+};
 pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec};
 pub use route::RouteDefinition;

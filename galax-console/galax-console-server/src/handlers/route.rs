@@ -1,6 +1,9 @@
 use super::common::*;
 use axum::{
-    Json, extract::{Path as AxumPath, State}, http::StatusCode, response::IntoResponse,
+    Json,
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    response::IntoResponse,
 };
 use std::sync::Arc;
 
