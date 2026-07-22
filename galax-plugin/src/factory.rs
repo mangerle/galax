@@ -68,3 +68,97 @@ pub fn registry() -> &'static PluginRegistry {
 pub fn create_plugin(def: &galax_router::PluginDefinition) -> Option<Arc<dyn GatewayPlugin>> {
     registry().create(def)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::{GatewayPlugin, PluginCreator};
+    use async_trait::async_trait;
+    use galax_router::PluginDefinition;
+    use std::sync::Arc;
+
+    /// 始终放行的最小插件,供工厂测试复用(仅实现 name,其余走 trait 默认实现)。
+    struct DummyPlugin(&'static str);
+
+    #[async_trait]
+    impl GatewayPlugin for DummyPlugin {
+        fn name(&self) -> &str {
+            self.0
+        }
+    }
+
+    /// 正常创建器:生产 DummyPlugin。
+    struct DummyCreator;
+    impl PluginCreator for DummyCreator {
+        fn plugin_name(&self) -> &'static str {
+            "Dummy"
+        }
+        fn create(
+            &self,
+            _args: Option<&serde_json::Value>,
+        ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+            Ok(Arc::new(DummyPlugin("Dummy")) as Arc<dyn GatewayPlugin>)
+        }
+    }
+
+    /// 总是失败的创建器,用于验证错误传播为 None。
+    struct FailingCreator;
+    impl PluginCreator for FailingCreator {
+        fn plugin_name(&self) -> &'static str {
+            "Failing"
+        }
+        fn create(
+            &self,
+            _args: Option<&serde_json::Value>,
+        ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+            anyhow::bail!("故意失败")
+        }
+    }
+
+    static DUMMY_CREATOR: DummyCreator = DummyCreator;
+    static FAILING_CREATOR: FailingCreator = FailingCreator;
+
+    fn def(name: &str) -> PluginDefinition {
+        PluginDefinition {
+            name: name.to_string(),
+            args: None,
+            order: 0,
+        }
+    }
+
+    #[test]
+    fn create_returns_none_for_unregistered_plugin() {
+        let reg = PluginRegistry::new();
+        assert!(reg.create(&def("NonExistentPlugin")).is_none());
+    }
+
+    #[test]
+    fn register_then_create_returns_plugin() {
+        let mut reg = PluginRegistry::new();
+        reg.register(&DUMMY_CREATOR);
+        let plugin = reg.create(&def("Dummy")).expect("已注册应创建成功");
+        assert_eq!(plugin.name(), "Dummy");
+    }
+
+    #[test]
+    fn create_returns_none_when_creator_fails() {
+        let mut reg = PluginRegistry::new();
+        reg.register(&FAILING_CREATOR);
+        assert!(reg.create(&def("Failing")).is_none());
+    }
+
+    #[test]
+    fn register_overwrites_same_name() {
+        let mut reg = PluginRegistry::new();
+        reg.register(&DUMMY_CREATOR);
+        // 同名重复注册视为覆盖,仍能正常创建
+        reg.register(&DUMMY_CREATOR);
+        assert!(reg.create(&def("Dummy")).is_some());
+    }
+
+    #[test]
+    fn create_plugin_uses_global_registry() {
+        // create_plugin 走全局单例;未注册名返回 None,不 panic
+        assert!(create_plugin(&def("NonExistentPlugin")).is_none());
+    }
+}

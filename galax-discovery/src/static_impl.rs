@@ -80,3 +80,85 @@ impl DiscoveryClient for StaticDiscoveryClient {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::DiscoveryClient;
+    use std::sync::Mutex as StdMutex;
+
+    fn inst(id: &str, ip: &str, port: u16) -> ServiceInstance {
+        ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "order".to_string(),
+            ip: ip.to_string(),
+            port,
+            weight: 100,
+            metadata: HashMap::new(),
+            active_conns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn sample_config() -> HashMap<String, Vec<ServiceInstance>> {
+        let mut m = HashMap::new();
+        m.insert(
+            "order".to_string(),
+            vec![inst("1", "10.0.0.1", 8080), inst("2", "10.0.0.2", 8080)],
+        );
+        m
+    }
+
+    #[tokio::test]
+    async fn get_instances_returns_known_service() {
+        let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
+        let insts = client.get_instances("order").await.unwrap();
+        assert_eq!(insts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn get_instances_empty_for_unknown_service() {
+        let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
+        let insts = client.get_instances("missing").await.unwrap();
+        assert!(insts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_services_lists_keys() {
+        let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
+        let mut svcs = client.get_services().await.unwrap();
+        svcs.sort();
+        assert_eq!(svcs, vec!["order".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn client_id_and_name() {
+        let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
+        assert_eq!(client.client_id(), "s1");
+        assert_eq!(client.client_name(), "Static");
+    }
+
+    #[tokio::test]
+    async fn update_config_notifies_subscribers() {
+        let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
+        let received: Arc<StdMutex<Vec<Vec<ServiceInstance>>>> = Arc::new(StdMutex::new(vec![]));
+        let received_clone = received.clone();
+        client
+            .subscribe(
+                "order",
+                Arc::new(move |insts| {
+                    received_clone.lock().unwrap().push(insts);
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut new_cfg = sample_config();
+        new_cfg.insert("order".to_string(), vec![inst("9", "10.0.0.9", 9090)]);
+        client.update_config(new_cfg).await;
+
+        let got = received.lock().unwrap();
+        assert_eq!(got.len(), 1, "订阅回调应被触发一次");
+        assert_eq!(got[0].len(), 1);
+        assert_eq!(got[0][0].instance_id, "9");
+    }
+}

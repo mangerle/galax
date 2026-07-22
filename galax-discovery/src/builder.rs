@@ -64,3 +64,49 @@ pub async fn build_discovery_client_from_config(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::DiscoveryClient;
+    use galax_common::{DiscoveryConfig, ServiceInstance};
+    use std::collections::HashMap;
+
+    fn inst(id: &str, ip: &str, port: u16) -> ServiceInstance {
+        ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "order".to_string(),
+            ip: ip.to_string(),
+            port,
+            weight: 100,
+            metadata: HashMap::new(),
+            active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    #[tokio::test]
+    async fn build_static_client() {
+        let mut services = HashMap::new();
+        services.insert("order".to_string(), vec![inst("1", "10.0.0.1", 8080)]);
+        let config = DiscoveryConfig::Static {
+            id: "s1".to_string(),
+            services,
+        };
+        let client = build_discovery_client_from_config(&config).await.unwrap();
+        assert_eq!(client.client_id(), "s1");
+        assert_eq!(client.client_name(), "Static");
+        let insts = client.get_instances("order").await.unwrap();
+        assert_eq!(insts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn build_static_ensures_id_when_empty() {
+        // id 为空时 ensure_id 兜底生成(空 services -> "static-")
+        let config = DiscoveryConfig::Static {
+            id: String::new(),
+            services: HashMap::new(),
+        };
+        let client = build_discovery_client_from_config(&config).await.unwrap();
+        assert_eq!(client.client_id(), "static-");
+    }
+}
