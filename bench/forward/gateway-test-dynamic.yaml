@@ -1,0 +1,47 @@
+routes:
+- id: user-service-route
+  uri: lb://user-service
+  predicates:
+    Path:
+    - /user1/**
+  strip_prefix: 1
+- id: user-service-ws-route
+  uri: lb:ws://user-service
+  predicates:
+    Path:
+    - /websocket
+global_plugins:
+- name: Header
+  args:
+    rules:
+    - action: add
+      name: X-Gateway
+      target: response
+      value: Galax
+    - action: add
+      name: X-Processed-By
+      target: response
+      value: Galax-Gateway
+  order: -100
+services:
+  user-service:
+    lb_policy: round_robin
+    protocol: http
+    tls: false
+mcp:
+  path_prefix: /mcp-servers
+  sse_endpoint_mode: merged
+  response_buffer_limit: 16777216
+discovery_sources:
+- type: Static
+  id: static-user-service
+  services:
+    user-service:
+    - ip: 127.0.0.1
+      port: 18080
+      metadata: {}
+      weight: 100
+    - ip: 127.0.0.1
+      port: 18081
+      metadata: {}
+      weight: 100

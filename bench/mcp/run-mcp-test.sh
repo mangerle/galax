@@ -12,8 +12,9 @@ BUILD_TYPE="debug"
 
 # ===== 路径常量 =====
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-BENCH_DIR="$SCRIPT_DIR"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+BENCH_DIR="$ROOT/bench"
+MCP_DIR="$SCRIPT_DIR"
 
 # ===== 解析命令行参数 =====
 while [[ $# -gt 0 ]]; do
@@ -82,26 +83,26 @@ echo "2. 启动被测服务"
 echo "=========================================="
 
 # 启动双 echo-server 实例（模拟负载均衡后端）
-mkdir -p "$BENCH_DIR/logs"
+mkdir -p "$MCP_DIR/logs"
 echo "启动第一个 echo-server 实例 (端口 18080)..."
-nohup "$ECHO_BIN" 18080 > "$BENCH_DIR/logs/echo-18080.log" 2>&1 &
+nohup "$ECHO_BIN" 18080 > "$MCP_DIR/logs/echo-18080.log" 2>&1 &
 ECHO_PIDS+=($!)
 
 echo "启动第二个 echo-server 实例 (端口 18081)..."
-nohup "$ECHO_BIN" 18081 > "$BENCH_DIR/logs/echo-18081.log" 2>&1 &
+nohup "$ECHO_BIN" 18081 > "$MCP_DIR/logs/echo-18081.log" 2>&1 &
 ECHO_PIDS+=($!)
 
 sleep 1
 
 # 启动 Galax 网关 (使用 MCP 测试配置)
 echo "启动 Galax 网关 (监听 8000)..."
-(cd "$BENCH_DIR" && nohup "$GALAX_BIN" -c gateway-mcp-test.yaml > "$BENCH_DIR/logs/galax-mcp.log" 2>&1 &)
+(cd "$MCP_DIR" && nohup "$GALAX_BIN" -c gateway-mcp-test.yaml > "$MCP_DIR/logs/galax-mcp.log" 2>&1 &)
 sleep 2
 
 GALAX_PID=$(pgrep -f "$GALAX_BIN -c gateway-mcp-test.yaml" | head -1 || true)
 if [ -z "$GALAX_PID" ]; then
   echo "ERROR: Galax 网关启动失败，请检查配置或日志" >&2
-  cat "$BENCH_DIR/logs/galax-mcp.log" || true
+  cat "$MCP_DIR/logs/galax-mcp.log" || true
   exit 1
 fi
 
@@ -132,12 +133,12 @@ trap cleanup EXIT
 echo "=========================================="
 echo "3. 执行 MCP 协议集成测试"
 echo "=========================================="
-if ! node "$BENCH_DIR/mcp-client.js"; then
+if ! node "$MCP_DIR/mcp-client.js"; then
   echo "❌ MCP 测试执行失败！输出后台日志以供排查："
   echo "=== Galax MCP 日志 ==="
-  cat "$BENCH_DIR/logs/galax-mcp.log" || true
+  cat "$MCP_DIR/logs/galax-mcp.log" || true
   echo "=== Echo-Server 18080 日志 ==="
-  cat "$BENCH_DIR/logs/echo-18080.log" || true
+  cat "$MCP_DIR/logs/echo-18080.log" || true
   exit 1
 fi
 

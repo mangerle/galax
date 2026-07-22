@@ -13,8 +13,9 @@ BUILD_TYPE="debug"
 
 # ===== 路径常量 =====
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-BENCH_DIR="$SCRIPT_DIR"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+BENCH_DIR="$ROOT/bench"
+FORWARD_DIR="$SCRIPT_DIR"
 
 # ===== 解析命令行参数 =====
 while [[ $# -gt 0 ]]; do
@@ -87,20 +88,20 @@ echo "2. 启动被测服务"
 echo "=========================================="
 
 # 启动双 echo-server 实例（模拟负载均衡后端）
-mkdir -p "$BENCH_DIR/logs"
+mkdir -p "$FORWARD_DIR/logs"
 echo "启动第一个 echo-server 实例 (端口 18080)..."
-nohup "$ECHO_BIN" 18080 > "$BENCH_DIR/logs/echo-18080.log" 2>&1 &
+nohup "$ECHO_BIN" 18080 > "$FORWARD_DIR/logs/echo-18080.log" 2>&1 &
 ECHO_PIDS+=($!)
 
 echo "启动第二个 echo-server 实例 (端口 18081)..."
-nohup "$ECHO_BIN" 18081 > "$BENCH_DIR/logs/echo-18081.log" 2>&1 &
+nohup "$ECHO_BIN" 18081 > "$FORWARD_DIR/logs/echo-18081.log" 2>&1 &
 ECHO_PIDS+=($!)
 
 sleep 1
 
-# 启动 Galax 网关（必须在 bench 目录启动，因为其配置文件中使用相对路径）
+# 启动 Galax 网关（必须在 forward 目录启动，因为其配置文件中使用相对路径）
 echo "启动 Galax 网关 (监听 8000)..."
-(cd "$BENCH_DIR" && nohup "$GALAX_BIN" -c gateway-test.yaml > "$BENCH_DIR/logs/galax.log" 2>&1 &)
+(cd "$FORWARD_DIR" && nohup "$GALAX_BIN" -c gateway-test.yaml > "$FORWARD_DIR/logs/galax.log" 2>&1 &)
 sleep 2
 
 GALAX_PID=$(pgrep -f "$GALAX_BIN -c gateway-test.yaml" | head -1 || true)
@@ -133,14 +134,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! node "$BENCH_DIR/forward-client.js"; then
+if ! node "$FORWARD_DIR/forward-client.js"; then
   echo "❌ 测试执行失败！输出后台日志以供排查："
   echo "=== Galax 日志 ==="
-  cat "$BENCH_DIR/logs/galax.log" || true
+  cat "$FORWARD_DIR/logs/galax.log" || true
   echo "=== Echo-Server 18080 日志 ==="
-  cat "$BENCH_DIR/logs/echo-18080.log" || true
+  cat "$FORWARD_DIR/logs/echo-18080.log" || true
   echo "=== Echo-Server 18081 日志 ==="
-  cat "$BENCH_DIR/logs/echo-18081.log" || true
+  cat "$FORWARD_DIR/logs/echo-18081.log" || true
   exit 1
 fi
 

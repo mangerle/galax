@@ -35,6 +35,10 @@ observability:
   enabled: true
   port: 9000
 
+console:
+  enabled: true
+  port: 9001
+
 discovery:
   - type: "Static"
     services:
