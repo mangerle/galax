@@ -215,7 +215,10 @@ impl ServiceLoadBalancer {
                     .collect();
                 self.health_map.store(Arc::new(new_map));
 
-                *self.health_checker.lock().unwrap_or_else(|e| e.into_inner()) = Some(new_checker);
+                *self
+                    .health_checker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(new_checker);
                 self.health_enabled.store(true, Ordering::Relaxed);
                 self.health_interval_secs
                     .store(cfg.interval_secs, Ordering::Relaxed);
@@ -232,7 +235,10 @@ impl ServiceLoadBalancer {
             }
             None => {
                 self.health_enabled.store(false, Ordering::Relaxed);
-                *self.health_checker.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self
+                    .health_checker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
 
                 let instances = self.all_instances();
                 self.healthy_instances.store(instances.clone());
@@ -249,7 +255,11 @@ impl ServiceLoadBalancer {
         use pingora_load_balancing::Backend;
         use pingora_load_balancing::health_check::HealthCheck;
 
-        let checker_opt = self.health_checker.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let checker_opt = self
+            .health_checker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let Some(checker) = checker_opt else { return };
 
         // 按服务级间隔控制：未到时间则跳过本轮检查

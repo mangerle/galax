@@ -445,21 +445,27 @@ mod tests {
     #[test]
     fn empty_id_rejected() {
         let sources = vec![static_src("")];
-        let err = validate_discovery_sources(&sources).unwrap_err().to_string();
+        let err = validate_discovery_sources(&sources)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("不能为空"), "实际: {}", err);
     }
 
     #[test]
     fn duplicate_id_rejected() {
         let sources = vec![static_src("dup"), nacos_src("dup", "127.0.0.1:8848")];
-        let err = validate_discovery_sources(&sources).unwrap_err().to_string();
+        let err = validate_discovery_sources(&sources)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("重复"), "实际: {}", err);
     }
 
     #[test]
     fn empty_nacos_server_addr_rejected() {
         let sources = vec![nacos_src("n1", "  ")];
-        let err = validate_discovery_sources(&sources).unwrap_err().to_string();
+        let err = validate_discovery_sources(&sources)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("server_addr"), "实际: {}", err);
     }
 }
