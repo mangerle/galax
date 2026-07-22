@@ -341,8 +341,11 @@ fn build_tool_pair(
         );
     }
 
-    let protocol_tool =
-        rmcp::model::Tool::new(tool_name, description, std::sync::Arc::new(full_input_schema));
+    let protocol_tool = rmcp::model::Tool::new(
+        tool_name,
+        description,
+        std::sync::Arc::new(full_input_schema),
+    );
 
     ParsedToolPair {
         protocol_tool,
