@@ -169,15 +169,54 @@ fn format_matchit_path(pattern: &str) -> String {
     p
 }
 
-/// 匹配域名，支持精确匹配与 *.example.com 通配符匹配
+/// 匹配域名，支持精确匹配与 *.example.com 通配符匹配。
+///
+/// 大小写不敏感(DNS 域名规范);通配符 `*.example.com` 仅匹配 `<sub>.example.com`
+/// (点号边界,防 `notexample.com` 误命中),不匹配 apex `example.com` 本身。
 fn match_host(pattern: &str, host: &str) -> bool {
-    if pattern == host {
+    if pattern.eq_ignore_ascii_case(host) {
         return true;
     }
 
     if let Some(suffix) = pattern.strip_prefix("*.") {
-        return host.ends_with(suffix) && host.len() > suffix.len();
+        let n = suffix.len();
+        // host.len() > n:排除 apex(长度相等);点号边界:防 notexample.com 误命中
+        return host.len() > n
+            && host.as_bytes()[host.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
+            && host.as_bytes()[host.len() - n - 1] == b'.';
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_host;
+
+    #[test]
+    fn exact_match_case_insensitive() {
+        assert!(match_host("api.example.com", "api.example.com"));
+        assert!(match_host("api.example.com", "API.Example.COM"));
+        assert!(!match_host("api.example.com", "api.other.com"));
+    }
+
+    #[test]
+    fn wildcard_matches_subdomain() {
+        assert!(match_host("*.example.com", "a.example.com"));
+        assert!(match_host("*.example.com", "sub.a.example.com"));
+        assert!(match_host("*.example.com", "A.Example.com"));
+    }
+
+    #[test]
+    fn wildcard_rejects_lookalike_without_dot_boundary() {
+        // 点号边界:notexample.com 不是 example.com 的子域
+        assert!(!match_host("*.example.com", "notexample.com"));
+        assert!(!match_host("*.example.com", "evilexample.com"));
+    }
+
+    #[test]
+    fn wildcard_rejects_apex() {
+        // *.example.com 不匹配 example.com 本身
+        assert!(!match_host("*.example.com", "example.com"));
+    }
 }

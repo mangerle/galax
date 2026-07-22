@@ -131,9 +131,15 @@ impl TlsCertificateManager {
         }
 
         // 2. 通配符域名匹配 (例如 `*.example.com` 匹配 `api.example.com`)
+        // 大小写不敏感(DNS 规范) + 点号边界(防 notexample.com 误命中 *.example.com)
         for (pattern, cert_id) in &self.domain_to_cert {
             if let Some(suffix) = pattern.strip_prefix("*.") {
-                if servername.ends_with(suffix) && servername.len() > suffix.len() {
+                let n = suffix.len();
+                if servername.len() > n
+                    && servername.as_bytes()[servername.len() - n..]
+                        .eq_ignore_ascii_case(suffix.as_bytes())
+                    && servername.as_bytes()[servername.len() - n - 1] == b'.'
+                {
                     if let Some(ctx) = self.cert_contexts.get(cert_id) {
                         return Some(ctx);
                     }
