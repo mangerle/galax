@@ -132,6 +132,7 @@ impl DiscoveryConfig {
     /// 补全 Static 源实例的缺省字段:
     /// - `service_name` 为空时用所在服务名(HashMap key)填充
     /// - `instance_id` 为空时按 `ip#port#service` 兜底,规则与 Nacos 客户端构建对齐,确保多源同实例可去重
+    ///
     /// 仅 Static 源需要处理(Nacos 在实例映射时已填充)。
     pub fn ensure_instances(&mut self) {
         if let DiscoveryConfig::Static { services, .. } = self {
