@@ -329,8 +329,20 @@ fn build_tool_pair(
         headers: Vec::new(),
     };
 
+    let mut full_input_schema = Map::new();
+    full_input_schema.insert("type".to_string(), Value::String("object".to_string()));
+    if !properties.is_empty() {
+        full_input_schema.insert("properties".to_string(), Value::Object(properties.clone()));
+    }
+    if !required.is_empty() {
+        full_input_schema.insert(
+            "required".to_string(),
+            Value::Array(required.iter().cloned().map(Value::String).collect()),
+        );
+    }
+
     let protocol_tool =
-        rmcp::model::Tool::new(tool_name, description, std::sync::Arc::new(properties));
+        rmcp::model::Tool::new(tool_name, description, std::sync::Arc::new(full_input_schema));
 
     ParsedToolPair {
         protocol_tool,
