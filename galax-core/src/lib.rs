@@ -51,6 +51,8 @@ impl ProxyHttp for Gateway {
             is_websocket: false,
             ws_active_counted: false,
             mcp: None,
+            request_body_bytes: 0,
+            response_body_bytes: 0,
         }
     }
 
@@ -460,11 +462,39 @@ impl ProxyHttp for Gateway {
     /// 普通流量(`ctx.mcp` 为 `None`)透传,不影响现有行为。
     async fn request_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<bytes::Bytes>,
-        _end_of_stream: bool,
+        end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
+        // 普通流量:插件链流式累计请求体;MCP 的请求体在 request_filter 已读全并改写,此处不介入
+        if ctx.mcp.is_none() {
+            let plugins = ctx.plugins.clone();
+            if let Some(plugins) = plugins {
+                for plugin in plugins.iter() {
+                    match plugin
+                        .request_body_filter(session, body, end_of_stream, ctx)
+                        .await
+                    {
+                        Ok(galax_plugin::PluginAction::Continue) => {}
+                        Ok(galax_plugin::PluginAction::ShortCircuit {
+                            status,
+                            body: sc_body,
+                            headers,
+                        }) => {
+                            ctx.short_circuited = true;
+                            let _ = respond_short_circuit(session, status, &sc_body, headers).await;
+                            *body = None;
+                            log::warn!("请求体超过大小限制,终止请求转发");
+                            return Err(pingora::Error::new(pingora::ErrorType::ReadError));
+                        }
+                        Err(e) => {
+                            log::warn!("插件 {} request_body_filter 失败: {:?}", plugin.name(), e)
+                        }
+                    }
+                }
+            }
+        }
         if let Some(mcp) = &mut ctx.mcp {
             // take():首次调用发出转换后的 body,后续块丢弃,避免重复发送
             *body = mcp.rewritten_body.take();
@@ -503,11 +533,32 @@ impl ProxyHttp for Gateway {
     /// 普通流量透传。MCP 转换期间(`end_of_stream` 未到)暂不下发,累积完整后再一次性返回。
     fn response_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<Option<Duration>> {
+        // 普通流量:插件链流式累计响应体;MCP 有自己的 buffer_limit,此处不介入
+        if ctx.mcp.is_none() {
+            let plugins = ctx.plugins.clone();
+            if let Some(plugins) = plugins {
+                for plugin in plugins.iter() {
+                    match plugin.response_body_filter(session, body, end_of_stream, ctx) {
+                        Ok(galax_plugin::PluginAction::Continue) => {}
+                        Ok(galax_plugin::PluginAction::ShortCircuit { .. }) => {
+                            // 响应头已发出,无法改状态码,只能截断后续块并终止连接
+                            *body = None;
+                            ctx.short_circuited = true;
+                            log::warn!("响应体超过大小限制,截断响应");
+                            return Err(pingora::Error::new(pingora::ErrorType::ReadError));
+                        }
+                        Err(e) => {
+                            log::warn!("插件 {} response_body_filter 失败: {:?}", plugin.name(), e)
+                        }
+                    }
+                }
+            }
+        }
         if ctx.mcp.is_some() {
             // 缓冲上限来自配置(默认 16MB),可在 mcp.response_buffer_limit 调整(问题 8)
             let buffer_limit = self.base_config.load().mcp.response_buffer_limit;

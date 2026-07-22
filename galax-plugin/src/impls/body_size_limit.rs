@@ -1,0 +1,177 @@
+use crate::context::GatewayCtx;
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
+use async_trait::async_trait;
+use bytes::Bytes;
+use pingora::proxy::Session;
+use serde::Deserialize;
+use std::sync::Arc;
+
+/// Body 大小限制插件:流式累计请求体与响应体字节数,超限即截断。
+///
+/// - **请求体**:有 `Content-Length` 时在 `request_filter` 预判早拦(413);
+///   chunked 或伪造头时在 `request_body_filter` 流式累计,超限终止转发。
+/// - **响应体**:在 `response_body_filter` 流式累计,超限截断
+///   (响应头已发,无法改状态码,仅能终止连接)。
+///
+/// `max_request_size` / `max_response_size` 均可选,`None` 表示不限该方向。
+pub struct BodySizeLimitPlugin {
+    max_request_size: Option<u64>,
+    max_response_size: Option<u64>,
+}
+
+impl BodySizeLimitPlugin {
+    pub fn new(max_request_size: Option<u64>, max_response_size: Option<u64>) -> Self {
+        Self {
+            max_request_size,
+            max_response_size,
+        }
+    }
+}
+
+#[async_trait]
+impl GatewayPlugin for BodySizeLimitPlugin {
+    fn name(&self) -> &str {
+        "BodySizeLimit"
+    }
+
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        // 有 Content-Length 时预判早拦(413);chunked 在 request_body_filter 流式累计
+        if let Some(max) = self.max_request_size {
+            let content_length = session
+                .req_header()
+                .headers
+                .get("Content-Length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            if let Some(size) = content_length
+                && size > max
+            {
+                log::warn!(
+                    "BodySizeLimit 插件拦截: 请求体 Content-Length [{}] 超出最大限制 [{}] 字节",
+                    size,
+                    max
+                );
+                return Ok(PluginAction::reject(
+                    413,
+                    "Payload Too Large",
+                    &format!("请求体大小超出限额，最大允许 {} 字节", max),
+                ));
+            }
+        }
+        Ok(PluginAction::Continue)
+    }
+
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        if let Some(max) = self.max_request_size {
+            if let Some(b) = body {
+                ctx.request_body_bytes = ctx.request_body_bytes.saturating_add(b.len() as u64);
+            }
+            if ctx.request_body_bytes > max {
+                log::warn!(
+                    "BodySizeLimit 插件拦截: 请求体累计 [{}] 字节超出限制 [{}] 字节(chunked 或伪造 Content-Length)",
+                    ctx.request_body_bytes,
+                    max
+                );
+                return Ok(PluginAction::reject(
+                    413,
+                    "Payload Too Large",
+                    &format!("请求体大小超出限额，最大允许 {} 字节", max),
+                ));
+            }
+        }
+        Ok(PluginAction::Continue)
+    }
+
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        if let Some(max) = self.max_response_size {
+            if let Some(b) = body {
+                ctx.response_body_bytes = ctx.response_body_bytes.saturating_add(b.len() as u64);
+            }
+            if ctx.response_body_bytes > max {
+                log::warn!(
+                    "BodySizeLimit 插件拦截: 响应体累计 [{}] 字节超出限制 [{}] 字节,截断",
+                    ctx.response_body_bytes,
+                    max
+                );
+                // 响应头已发出,无法改状态码;返回 ShortCircuit 让网关截断后续块并终止连接
+                return Ok(PluginAction::ShortCircuit {
+                    status: 502,
+                    body: String::new(),
+                    headers: None,
+                });
+            }
+        }
+        Ok(PluginAction::Continue)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BodySizeLimitConfig {
+    /// 请求体最大字节数,可选(None 表示不限)。
+    #[serde(default)]
+    pub max_request_size: Option<u64>,
+    /// 响应体最大字节数,可选(None 表示不限)。
+    #[serde(default)]
+    pub max_response_size: Option<u64>,
+}
+
+impl GatewayPluginWithConfig for BodySizeLimitPlugin {
+    type Config = BodySizeLimitConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(BodySizeLimitPlugin::new(
+            config.max_request_size,
+            config.max_response_size,
+        )))
+    }
+}
+
+inventory::submit! {
+    &AutoPluginCreator::<BodySizeLimitPlugin>::new("BodySizeLimit") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_deserialize_both_fields() {
+        let cfg: BodySizeLimitConfig =
+            serde_json::from_str(r#"{"max_request_size":1024,"max_response_size":2048}"#).unwrap();
+        assert_eq!(cfg.max_request_size, Some(1024));
+        assert_eq!(cfg.max_response_size, Some(2048));
+    }
+
+    #[test]
+    fn config_deserialize_all_optional() {
+        // 两字段均缺省 -> None(不限该方向)
+        let cfg: BodySizeLimitConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.max_request_size, None);
+        assert_eq!(cfg.max_response_size, None);
+    }
+
+    #[test]
+    fn config_deserialize_request_only() {
+        let cfg: BodySizeLimitConfig = serde_json::from_str(r#"{"max_request_size":512}"#).unwrap();
+        assert_eq!(cfg.max_request_size, Some(512));
+        assert_eq!(cfg.max_response_size, None);
+    }
+}

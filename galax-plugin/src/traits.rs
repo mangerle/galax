@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use bytes::Bytes;
 use galax_discovery::ServiceInstance;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -88,6 +89,32 @@ pub trait GatewayPlugin: Send + Sync {
     async fn logging(&self, session: &mut Session, ctx: &mut GatewayCtx) {
         let _ = session;
         let _ = ctx;
+    }
+
+    /// 5. 请求体过滤:对应 Pingora request_body_filter,逐块处理下游请求体。
+    /// 默认空实现(透传)。插件可累计 `ctx.request_body_bytes` 实现流式大小限制。
+    /// 返回 [`PluginAction::ShortCircuit`] 表示超限:网关丢弃后续块并终止请求。
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        _body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        Ok(PluginAction::Continue)
+    }
+
+    /// 6. 响应体过滤:对应 Pingora response_body_filter,逐块处理上游响应体。
+    /// 同步方法(字节计数无 await)。默认空实现(透传)。
+    /// 返回 [`PluginAction::ShortCircuit`] 表示超限:网关截断后续块并终止响应。
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        _body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        Ok(PluginAction::Continue)
     }
 }
 

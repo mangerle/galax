@@ -47,7 +47,7 @@
 | `Redirect` | request_filter | 静态重定向(3xx) |
 | `IPRestriction` | request_filter | IP 黑白名单(支持 CIDR) |
 | `Cors` | request_filter / response_filter | 跨域资源共享(CORS) |
-| `RequestSizeLimit` | request_filter | 请求体大小限制 |
+| `BodySizeLimit` | request_filter / request_body_filter / response_body_filter | 请求体与响应体大小限制(支持 chunked 流式累计) |
 | `ApiSignature` | request_filter | API 签名验签(HMAC-SHA256) |
 | `Jwt` | request_filter | JWT 鉴权(签名/声明校验 + claims 注入) |
 | `RequestId` | request_filter | 请求 ID 生成与透传 |
@@ -410,28 +410,35 @@
 
 ---
 
-### 6.3 RequestSizeLimit(请求体大小限制)
+### 6.3 BodySizeLimit(Body 大小限制)
 
-**作用**:在 `request_filter` 阶段读取 `Content-Length` 头,若请求体超出限额则短路返回 `413 Payload Too Large`。
+**作用**:流式累计请求体与响应体字节数,超出限额即截断,防大 body 滥用与 OOM。
+请求体有 `Content-Length` 时在 `request_filter` 预判早拦(413);chunked 或伪造头时在
+`request_body_filter` 流式累计,超限终止转发。响应体在 `response_body_filter` 流式累计,
+超限截断(响应头已发,仅能终止连接)。
 
-**执行阶段**:request_filter
+**执行阶段**:request_filter / request_body_filter / response_body_filter
 
 **配置参数**
 
 | 参数 | 类型 | 是否必填 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `max_size` | u64 | 是 | 允许的最大请求体字节数。 |
+| `max_request_size` | u64 | 否 | 允许的最大请求体字节数。留空表示不限。 |
+| `max_response_size` | u64 | 否 | 允许的最大响应体字节数。留空表示不限。 |
 
 **配置示例**
 
 ```yaml
-- name: "RequestSizeLimit"
+- name: "BodySizeLimit"
   args:
-    max_size: 1048576      # 1 MiB
+    max_request_size: 1048576      # 请求体 1 MiB
+    max_response_size: 10485760    # 响应体 10 MiB
 ```
 
 **注意事项**
-- 仅校验 `Content-Length` 头,不实际读取请求体;对使用分块传输(无 `Content-Length`)的请求不生效。
+- 请求体:有 `Content-Length` 时预判返回 413;无 `Content-Length`(chunked)时流式累计,超限终止连接。
+- 响应体:超限时响应头已发出,无法改状态码,仅能截断后续块并终止连接。
+- `max_request_size` / `max_response_size` 均可选,留空表示不限该方向。
 
 ---
 
@@ -612,7 +619,7 @@ Galax 插件链与 Pingora 的执行阶段对齐,共 4 个切面:
 | 场景 | 推荐组合(按 order 升序) |
 | :--- | :--- |
 | 全链路追踪 | 全局 `RequestId`(-100) → 路由业务插件 |
-| 安全网关 | 全局 `IPRestriction` → `RequestSizeLimit` → `ApiSignature` → 路由业务插件 |
+| 安全网关 | 全局 `IPRestriction` → `BodySizeLimit` → `ApiSignature` → 路由业务插件 |
 | 对外 API | 全局 `Cors` → `RequestId` → 路由 `RateLimit` → 路由 `ApiSignature` |
 | 高可用下游 | 路由 `CircuitBreaker` → 路由 `RateLimit` |
 | 灰度发布 | 路由 `GrayRelease`(依赖实例 tags 配置) |

@@ -115,9 +115,9 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         category: "security",
     },
     BuiltInPluginMeta {
-        name: "RequestSizeLimit",
-        title: "请求大小限制 (RequestSizeLimit)",
-        description: "限制客户端允许上传的单次最大请求体字节大小，阻断大文件滥用。",
+        name: "BodySizeLimit",
+        title: "Body 大小限制 (BodySizeLimit)",
+        description: "流式累计请求体与响应体字节数，超出限额即截断。支持 chunked 请求体，防大 body 滥用与 OOM。",
         category: "security",
     },
     BuiltInPluginMeta {

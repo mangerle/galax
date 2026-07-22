@@ -113,7 +113,7 @@ graph TD
 | **`GrayRelease`** | `upstream_peer_filter` | 灰度发布/灰度路由。根据请求头中携带的灰度特征（如 `X-Beta = true`），自动从可用物理节点列表中过滤出匹配 `tags`（如 `beta`）的实例；若不满足则路由到普通节点。 |
 | **`IPRestriction`** | `request_filter` | 安全访问控制插件。支持 IP 精确匹配和 IPv4 的网段（CIDR）过滤（支持 `allow_list` 和 `deny_list`），若不满足访问控制则短路拦截返回 403。 |
 | **`Cors`** | `request_filter`<br>`response_filter` | 跨域资源共享插件。在 `request_filter` 中拦截并响应 `OPTIONS` 预检请求（204），在 `response_filter` 中向非预检跨域请求动态注入合规的 CORS 头部。 |
-| **`RequestSizeLimit`** | `request_filter` | 流量安全防御插件。限制请求体的大小，读取 `Content-Length` 头，一旦超出预设的最大字节限制，直接短路返回 413 Payload Too Large。 |
+| **`BodySizeLimit`** | `request_filter`<br>`request_body_filter`<br>`response_body_filter` | 流量安全防御插件。流式累计请求体与响应体字节数，请求体有 Content-Length 时预判返回 413，chunked 时流式累计超限终止；响应体超限截断。防大 body 滥用与 OOM。 |
 | **`ApiSignature`** | `request_filter` | API 签名验签插件。提取 `X-App-Key`、`X-Signature` 和 `X-Timestamp` 请求头，在时钟偏差窗口内根据 AppSecret 通过 HMAC-SHA256 校验请求合法性，防重放和篡改，未通过时返回 401。 |
 | **`Redirect`** | `request_filter` | 静态重定向插件。根据配置直接拦截请求返回 301/302 状态码以及重定向 Location 响应头，阻断其向后传递。 |
 | **`CircuitBreaker`** | `request_filter`<br>`response_filter` | 熔断降级插件。在 `response_filter` 中计算请求耗时并捕获 5xx 异常，在滑动窗口内计算失败率与慢调用率。若超标则状态置为 Open，并在 `request_filter` 快速拦截并短路返回配置的降级响应（如 503 及友好提示包体）。熔断期过自动转为 HalfOpen 并探测上游。 |
@@ -144,7 +144,7 @@ Galax 基于 Pingora 原生透传能力支持 WebSocket 代理:网关只负责�
 | `GrayRelease` | ✅ 安全 | — |
 | `IPRestriction` | ✅ 安全 | — |
 | `Cors` | ✅ 安全 | 仅短路 `OPTIONS` 预检;WS 握手是 `GET`,不受预检逻辑影响。 |
-| `RequestSizeLimit` | ✅ 安全 | WS 握手无请求体,自动放行。 |
+| `BodySizeLimit` | ✅ 安全 | WS 握手无请求体,自动放行。 |
 | `ApiSignature` | ⚠️ 误配风险 | WS 握手请求通常不带签名参数,会触发 401 短路。**WS 路由不应挂载此插件**。 |
 | `Redirect` | ⚠️ 误配风险 | 无条件短路,挂载到 WS 路由会拦截所有握手。**WS 路由不应挂载此插件**。 |
 | `CircuitBreaker` | ✅ 安全 | 101 响应记为成功;WS 连接异常断开由 `logging` 阶段处理。 |

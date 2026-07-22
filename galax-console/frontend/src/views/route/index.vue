@@ -380,9 +380,10 @@
                 </a-form-item>
               </div>
 
-              <!-- RequestSizeLimit -->
-              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'RequestSizeLimit'">
-                <a-form-item label="允许的最大请求体大小 (字节)"><a-input-number v-model:value="rpcSizeLimitFormState.max_size" :min="0" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item>
+              <!-- BodySizeLimit -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'BodySizeLimit'">
+                <a-form-item label="请求体最大大小 (字节)"><a-input-number v-model:value="rpcSizeLimitFormState.max_request_size" :min="0" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item>
+                <a-form-item label="响应体最大大小 (字节)"><a-input-number v-model:value="rpcSizeLimitFormState.max_response_size" :min="0" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item>
               </div>
 
               <!-- 通用兜底 -->
@@ -921,8 +922,8 @@ const showRoutePluginConfigDrawer = (plugin: any) => {
     defaultYaml = `status: 302\nlocation: https://example.com`;
   } else if (plugin.name === 'RequestId') {
     defaultYaml = `header_name: X-Request-ID\nalgorithm: uuid`;
-  } else if (plugin.name === 'RequestSizeLimit') {
-    defaultYaml = `max_size: 1048576`;
+  } else if (plugin.name === 'BodySizeLimit') {
+    defaultYaml = `max_request_size: 1048576\nmax_response_size: 10485760`;
   }
 
   routePluginConfigDrawer.value.configYaml = plugin.configYaml || defaultYaml;
@@ -977,7 +978,10 @@ const rpcRateLimitFormState = reactive({
 const rpcRedirectFormState = reactive({ status: 302, location: '' });
 
 const rpcRequestIdFormState = reactive({ header_name: 'X-Request-ID', algorithm: 'uuid' });
-const rpcSizeLimitFormState = reactive({ max_size: 1048576 });
+const rpcSizeLimitFormState = reactive({
+  max_request_size: 1048576,
+  max_response_size: 10485760,
+});
 
 // 表单 → YAML 同步
 const syncRpcFormToYaml = () => {
@@ -1022,8 +1026,11 @@ const syncRpcFormToYaml = () => {
 
   } else if (name === 'RequestId') {
     obj = { header_name: rpcRequestIdFormState.header_name, algorithm: rpcRequestIdFormState.algorithm };
-  } else if (name === 'RequestSizeLimit') {
-    obj = { max_size: rpcSizeLimitFormState.max_size };
+  } else if (name === 'BodySizeLimit') {
+    obj = {
+      max_request_size: rpcSizeLimitFormState.max_request_size,
+      max_response_size: rpcSizeLimitFormState.max_response_size,
+    };
   }
   try {
     routePluginConfigDrawer.value.configYaml = jsYaml.dump(obj, { indent: 2 });
@@ -1074,8 +1081,9 @@ const syncRpcYamlToForm = (yamlStr: string, pluginName: string) => {
     } else if (pluginName === 'RequestId') {
       rpcRequestIdFormState.header_name = obj?.header_name ?? 'X-Request-ID';
       rpcRequestIdFormState.algorithm = obj?.algorithm ?? 'uuid';
-    } else if (pluginName === 'RequestSizeLimit') {
-      rpcSizeLimitFormState.max_size = obj?.max_size ?? 1048576;
+    } else if (pluginName === 'BodySizeLimit') {
+      rpcSizeLimitFormState.max_request_size = obj?.max_request_size ?? 1048576;
+      rpcSizeLimitFormState.max_response_size = obj?.max_response_size ?? 10485760;
     }
   } catch {
     routePluginConfigDrawer.value.isYamlValid = false;

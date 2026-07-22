@@ -152,9 +152,9 @@
                 <RequestIdForm v-model="configFormState.configYaml" />
               </div>
 
-              <!-- RequestSizeLimit -->
-              <div v-else-if="configDrawerState.plugin?.name === 'RequestSizeLimit'">
-                <RequestSizeLimitForm v-model="configFormState.configYaml" />
+              <!-- BodySizeLimit -->
+              <div v-else-if="configDrawerState.plugin?.name === 'BodySizeLimit'">
+                <BodySizeLimitForm v-model="configFormState.configYaml" />
               </div>
 
               <!-- Jwt -->
@@ -207,7 +207,7 @@ import JwtForm from './components/JwtForm.vue';
 import GrayReleaseForm from './components/GrayReleaseForm.vue';
 import RedirectForm from './components/RedirectForm.vue';
 import RequestIdForm from './components/RequestIdForm.vue';
-import RequestSizeLimitForm from './components/RequestSizeLimitForm.vue';
+import BodySizeLimitForm from './components/BodySizeLimitForm.vue';
 import CorsForm from './components/CorsForm.vue';
 import IPRestrictionForm from './components/IPRestrictionForm.vue';
 import ApiSignatureForm from './components/ApiSignatureForm.vue';
@@ -295,8 +295,8 @@ const showConfigureDrawer = (plugin: any) => {
     defaultYaml = ''; // Mock 由独立组件自管默认值
   } else if (plugin.name === 'RequestId') {
     defaultYaml = ''; // RequestId 由独立组件自管默认值
-  } else if (plugin.name === 'RequestSizeLimit') {
-    defaultYaml = ''; // RequestSizeLimit 由独立组件自管默认值
+  } else if (plugin.name === 'BodySizeLimit') {
+    defaultYaml = ''; // BodySizeLimit 由独立组件自管默认值
   } else if (plugin.name === 'Jwt') {
     defaultYaml = ''; // Jwt 由独立的 JwtForm 组件自管默认值(空配置时 emit 默认 YAML)
   } else {
