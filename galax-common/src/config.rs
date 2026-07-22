@@ -213,15 +213,15 @@ fn validate_routes(routes: &[RouteDefinition]) -> Result<()> {
 }
 
 /// 实体级校验子集:证书 id/cert/key 非空。
-pub fn validate_certificate_entity(cert: &CertificateConfig) -> Result<()> {
-    if cert.id.is_empty() {
+pub fn validate_certificate_entity(certificate: &CertificateConfig) -> Result<()> {
+    if certificate.id.is_empty() {
         bail!("证书 id 不能为空");
     }
-    if cert.cert.is_empty() {
-        bail!("证书 [{}] 的 cert 路径不能为空", cert.id);
+    if certificate.cert.is_empty() {
+        bail!("证书 [{}] 的 cert 路径不能为空", certificate.id);
     }
-    if cert.key.is_empty() {
-        bail!("证书 [{}] 的 key 路径不能为空", cert.id);
+    if certificate.key.is_empty() {
+        bail!("证书 [{}] 的 key 路径不能为空", certificate.id);
     }
     Ok(())
 }
@@ -267,39 +267,39 @@ fn validate_domains(domains: &[DomainConfig], cert_ids: &HashSet<&String>) -> Re
 /// OpenAPI 来源必填。不依赖全量配置中的其他实体,可供行级 CRUD 复用。
 ///
 /// 跨实体规则(id 唯一性、base_path 冲突、upstream 存在性)只在 [`DynamicConfig::validate`] 全量路径执行。
-pub fn validate_mcp_entity(svc: &McpServiceConfig, path_prefix: &str) -> Result<()> {
+pub fn validate_mcp_entity(mcp_service: &McpServiceConfig, path_prefix: &str) -> Result<()> {
     // 保留字约束:id 不得为 sse/messages,也不得等于 path_prefix 本身
     // (避免与聚合入口 /mcp-servers/sse、/mcp-servers/messages 在路径上同构冲突)
-    if crate::mcp::RESERVED_SERVICE_NAMES.contains(&svc.id.as_str()) {
-        bail!("MCP 服务 id [{}] 为保留字,不得使用 sse / messages", svc.id);
+    if crate::mcp::RESERVED_SERVICE_NAMES.contains(&mcp_service.id.as_str()) {
+        bail!("MCP 服务 id [{}] 为保留字,不得使用 sse / messages", mcp_service.id);
     }
-    if svc.id == path_prefix {
+    if mcp_service.id == path_prefix {
         bail!(
             "MCP 服务 id [{}] 与全局 path_prefix [{}] 冲突",
-            svc.id,
+            mcp_service.id,
             path_prefix
         );
     }
     // id 字符集:禁止下划线。聚合工具名形如 {id}_{tool},id 含下划线会使前缀分割点
     // 不唯一(服务 a 的工具 b_c 与服务 a_b 的工具 c 聚合名同为 a_b_c),引发错误分发。
-    if svc.id.contains('_') {
+    if mcp_service.id.contains('_') {
         bail!(
             "MCP 服务 id [{}] 不得含下划线(避免聚合工具名前缀歧义)",
-            svc.id
+            mcp_service.id
         );
     }
     // OpenAPI 来源必填:本地路径或远程 URL 不得为空
-    match &svc.openapi.source {
+    match &mcp_service.openapi.source {
         OpenapiLocation::Local { path } if path.trim().is_empty() => {
             bail!(
                 "MCP 服务 [{}] 的 openapi.source.local.path 不能为空",
-                svc.id
+                mcp_service.id
             );
         }
         OpenapiLocation::Remote { url, .. } if url.trim().is_empty() => {
             bail!(
                 "MCP 服务 [{}] 的 openapi.source.remote.url 不能为空",
-                svc.id
+                mcp_service.id
             );
         }
         _ => {}
