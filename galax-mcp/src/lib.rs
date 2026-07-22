@@ -32,16 +32,11 @@ use bytes::Bytes;
 use http::Method;
 
 /// MCP 传输模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransportMode {
+    #[default]
     Streamable,
     Sse,
-}
-
-impl Default for TransportMode {
-    fn default() -> Self {
-        Self::Streamable
-    }
 }
 
 /// 单次 MCP 请求的上下文,承载会话状态与数据面转换结果。
