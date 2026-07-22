@@ -80,7 +80,7 @@ pub struct McpGlobalConfig {
     pub path_prefix: String,
     /// SSE 端点形态:合并(默认)或分离(兼容退路,见设计文档 §5.4)。
     #[serde(default)]
-    pub sse_endpoint_mode: galax_mcp::SseEndpointMode,
+    pub sse_endpoint_mode: crate::mcp::SseEndpointMode,
     /// 全局 MCP 限流、熔断等治理插件。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginDefinition>,
@@ -101,7 +101,7 @@ impl Default for McpGlobalConfig {
 }
 
 fn default_mcp_path_prefix() -> String {
-    galax_mcp::protocol::DEFAULT_PATH_PREFIX.to_string()
+    crate::mcp::DEFAULT_PATH_PREFIX.to_string()
 }
 
 fn default_response_buffer_limit() -> usize {
@@ -270,7 +270,7 @@ fn validate_domains(domains: &[DomainConfig], cert_ids: &HashSet<&String>) -> Re
 pub fn validate_mcp_entity(svc: &McpServiceConfig, path_prefix: &str) -> Result<()> {
     // 保留字约束:id 不得为 sse/messages,也不得等于 path_prefix 本身
     // (避免与聚合入口 /mcp-servers/sse、/mcp-servers/messages 在路径上同构冲突)
-    if galax_mcp::protocol::RESERVED_SERVICE_NAMES.contains(&svc.id.as_str()) {
+    if crate::mcp::RESERVED_SERVICE_NAMES.contains(&svc.id.as_str()) {
         bail!("MCP 服务 id [{}] 为保留字,不得使用 sse / messages", svc.id);
     }
     if svc.id == path_prefix {
@@ -327,7 +327,7 @@ fn validate_mcp(
         // upstream 存在性:剥 lb:// 前缀后必须在 services 段声明,配置笔误启动即报错,
         // 而非推迟到运行时 tools/call 的 upstream_peer 失败(问题 10)。
         if let Some(upstream) = &svc.upstream {
-            let svc_name = galax_mcp::strip_upstream_prefix(upstream);
+            let svc_name = crate::mcp::strip_upstream_prefix(upstream);
             if !services.contains_key(svc_name) {
                 bail!(
                     "MCP 服务 [{}] 的 upstream [{}] 未在 services 段声明(剥前缀后为 [{}])",

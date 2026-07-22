@@ -70,9 +70,4 @@ pub struct McpCtx {
 /// 设计文档 §9.2 约定 `mcp_service.upstream` 使用 `lb://service` 形式(与普通路由一致),
 /// 实际调 LB 时需剥前缀取服务名查 `services` 段。裸名(无前缀)也兼容,便于与
 /// `services` 段键直配。
-pub fn strip_upstream_prefix(upstream: &str) -> &str {
-    upstream
-        .strip_prefix("lb://")
-        .or_else(|| upstream.strip_prefix("lbs://"))
-        .unwrap_or(upstream)
-}
+pub use galax_common::mcp::strip_upstream_prefix;
