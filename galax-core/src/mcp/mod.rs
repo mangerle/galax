@@ -74,6 +74,7 @@ impl McpProtocolAdapter {
             let _ = response_header.set_status(202);
         } else {
             let _ = response_header.set_status(200);
+            let _ = response_header.insert_header("Content-Type", "application/json");
         }
         let _ = response_header.remove_header("Content-Length");
         let _ = response_header.insert_header("Transfer-Encoding", "chunked");
