@@ -148,13 +148,13 @@ impl ServiceLoadBalancer {
         }
     }
 
-    pub fn get_all_instances(&self) -> Arc<Vec<Arc<ServiceInstance>>> {
+    pub fn all_instances(&self) -> Arc<Vec<Arc<ServiceInstance>>> {
         self.instances.load_full()
     }
 
     /// 获取健康的实例列表。
     /// 当健康检查未配置时, 返回全部实例(行为不变)。
-    pub fn get_healthy_instances(&self) -> Arc<Vec<Arc<ServiceInstance>>> {
+    pub fn healthy_instances(&self) -> Arc<Vec<Arc<ServiceInstance>>> {
         self.healthy_instances.load_full()
     }
 
@@ -208,7 +208,7 @@ impl ServiceLoadBalancer {
                 let new_checker = build_health_checker(cfg, &self.service_name);
 
                 // 重置所有实例的健康状态：新检查器应从「全部健康」重新评估
-                let instances = self.get_all_instances();
+                let instances = self.all_instances();
                 let new_map: HashMap<String, HealthState> = instances
                     .iter()
                     .map(|inst| (inst.instance_id.clone(), HealthState::default()))
@@ -234,7 +234,7 @@ impl ServiceLoadBalancer {
                 self.health_enabled.store(false, Ordering::Relaxed);
                 *self.health_checker.lock().unwrap() = None;
 
-                let instances = self.get_all_instances();
+                let instances = self.all_instances();
                 self.healthy_instances.store(instances.clone());
                 log::info!("服务 [{}] 的健康检查已禁用", self.service_name);
             }
@@ -262,7 +262,7 @@ impl ServiceLoadBalancer {
         if last > 0 && now_secs - last < interval {
             return;
         }
-        let instances = self.get_all_instances();
+        let instances = self.all_instances();
         let health_map = self.health_map.load_full();
 
         async fn check_one(

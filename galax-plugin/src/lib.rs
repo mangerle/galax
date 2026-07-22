@@ -6,7 +6,7 @@ pub mod impls;
 pub mod traits;
 
 pub use context::GatewayCtx;
-pub use factory::{PluginRegistry, create_plugin, get_registry};
+pub use factory::{PluginRegistry, create_plugin, registry};
 pub use impls::{
     ApiSignaturePlugin, CircuitBreakerPlugin, CorsPlugin, GrayReleasePlugin, HeaderPlugin,
     IpRestrictionPlugin, JwtPlugin, RateLimitPlugin, RedirectPlugin, RequestIdPlugin,

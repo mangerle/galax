@@ -111,7 +111,7 @@ pub fn build_plugin_cache(
     let mut plugin_map = HashMap::new();
 
     // 2. 遍历路由并进行混合稳定排序
-    for (route_id, route) in route_registry.get_routes() {
+    for (route_id, route) in route_registry.routes() {
         let mut merged_list = global_list.clone(); // 拷贝 Arc 指针和对应的 order
 
         for def in &route.plugins {
@@ -298,7 +298,7 @@ impl Gateway {
         tools: Vec<Arc<galax_mcp::McpRouteMetaInfo>>,
     ) {
         self.state.rcu(|current| {
-            let mut new_services = current.mcp_registry.get_services_map().clone();
+            let mut new_services = current.mcp_registry.services_map().clone();
             if let Some(runtime) = new_services.get(service_id) {
                 let mut new_runtime = (**runtime).clone();
                 new_runtime.tools = tools.clone();
@@ -395,7 +395,7 @@ impl Gateway {
     /// discovery 源统一由 ConfigStore 管理(启动配置作为种子首次写入),故全量同步
     /// 以 config 为准:移除 Composite 里 config 没有的源,添加 config 有但 Composite 没有的源。
     pub async fn sync_discovery_sources(&self) {
-        let Some(composite) = self.lb_registry.get_discovery_client() else {
+        let Some(composite) = self.lb_registry.discovery_client() else {
             return;
         };
         let config = self.base_config.load_full();
@@ -568,7 +568,7 @@ impl Gateway {
             }
         };
 
-        let merged_count = new_state.route_registry.get_routes().len();
+        let merged_count = new_state.route_registry.routes().len();
 
         // 原子提交:base 与 state 同步替换
         self.base_config.store(config_arc);
@@ -617,7 +617,7 @@ impl Gateway {
         for event in events {
             match event {
                 ConfigEvent::DiscoverySourceUpserted(src) => {
-                    if let Some(composite) = self.lb_registry.get_discovery_client() {
+                    if let Some(composite) = self.lb_registry.discovery_client() {
                         let composite = composite.clone();
                         let src = src.clone();
                         let id = src.id().to_string();
@@ -660,7 +660,7 @@ impl Gateway {
                     }
                 }
                 ConfigEvent::DiscoverySourceDeleted(id) => {
-                    if let Some(composite) = self.lb_registry.get_discovery_client() {
+                    if let Some(composite) = self.lb_registry.discovery_client() {
                         let removed = composite.remove_client(id).await;
                         log::info!("发现源删除(id={}, 实际移除={})", id, removed);
                     }
@@ -762,7 +762,7 @@ impl Gateway {
 
     /// 当前生效路由总数。供 `/health` 综合快照暴露。
     pub fn route_count(&self) -> usize {
-        self.state.load().route_registry.get_routes().len()
+        self.state.load().route_registry.routes().len()
     }
 
     /// 注册当前生效的动态配置仓库
@@ -772,7 +772,7 @@ impl Gateway {
     }
 
     /// 获取当前生效的动态配置仓库
-    pub fn get_config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
+    pub fn config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
         self.config_store.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
@@ -788,7 +788,7 @@ fn try_build_state(
     default_cert_paths: Option<(&str, &str)>,
 ) -> Result<(GatewayState, usize)> {
     let registry = build_route_registry(base, discovered)?;
-    let merged_count = registry.get_routes().len();
+    let merged_count = registry.routes().len();
     let cache = build_plugin_cache(&registry, &base.global_plugins);
 
     // 初始化证书与域名管理器
@@ -1346,7 +1346,7 @@ mod tests {
 
         // 此时 state 应保持初始的空状态
         let state = gw.state.load();
-        assert_eq!(state.route_registry.get_routes().len(), 0);
+        assert_eq!(state.route_registry.routes().len(), 0);
     }
 
     #[tokio::test]
@@ -1389,13 +1389,13 @@ mod tests {
         };
         gw.apply_dynamic(good).await;
         assert_eq!(gw.rebuild_fail_count(), 0);
-        assert_eq!(gw.state.load().route_registry.get_routes().len(), 1);
+        assert_eq!(gw.state.load().route_registry.routes().len(), 1);
 
         // 再应用一份坏配置,base_config 应保留 good,而非被坏配置污染
         gw.apply_dynamic(dup_id_config()).await;
         assert_eq!(gw.rebuild_fail_count(), 1, "坏配置应导致 rebuild 失败");
         assert_eq!(
-            gw.state.load().route_registry.get_routes().len(),
+            gw.state.load().route_registry.routes().len(),
             1,
             "state 应保留上一份好配置,而非回退到空"
         );
@@ -1421,7 +1421,7 @@ mod tests {
         s1.insert("svc-b".to_string());
         gw.replace_discovered_services(s1);
         let state1 = gw.state.load();
-        let ids1: HashSet<String> = state1.route_registry.get_routes().keys().cloned().collect();
+        let ids1: HashSet<String> = state1.route_registry.routes().keys().cloned().collect();
         assert!(ids1.contains("dynamic-svc-a-route"));
         assert!(ids1.contains("dynamic-svc-b-route"));
         assert_eq!(ids1.len(), 2);
@@ -1431,7 +1431,7 @@ mod tests {
         s2.insert("svc-c".to_string());
         gw.replace_discovered_services(s2);
         let state2 = gw.state.load();
-        let ids2: HashSet<String> = state2.route_registry.get_routes().keys().cloned().collect();
+        let ids2: HashSet<String> = state2.route_registry.routes().keys().cloned().collect();
         assert!(ids2.contains("dynamic-svc-c-route"));
         assert!(
             !ids2.contains("dynamic-svc-a-route"),

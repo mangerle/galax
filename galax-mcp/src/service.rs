@@ -51,7 +51,7 @@ impl McpRegistry {
         Self { services }
     }
 
-    pub fn get_services_map(&self) -> &HashMap<String, Arc<McpServiceRuntime>> {
+    pub fn services_map(&self) -> &HashMap<String, Arc<McpServiceRuntime>> {
         &self.services
     }
 

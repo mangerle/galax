@@ -353,7 +353,7 @@ impl pingora::services::Service for ConsoleService {
     ) {
         log::info!("控制台集成服务已启动，等待网关动态配置仓库就绪...");
         let store = loop {
-            if let Some(s) = self.gateway.get_config_store() {
+            if let Some(s) = self.gateway.config_store() {
                 break s;
             }
             self.gateway.config_store_notify.notified().await;

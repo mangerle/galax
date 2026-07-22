@@ -173,7 +173,7 @@ impl ProxyHttp for Gateway {
                 if is_mcp {
                     // 聚合/自定义入口无命中路由,关联 MCP 默认路由(catch-all)后
                     // fall through 到下方统一的「插件链 + MCP 分流」处理(问题 5/11/12)
-                    match state.route_registry.get_routes().get(engine::MCP_ROUTE_ID) {
+                    match state.route_registry.routes().get(engine::MCP_ROUTE_ID) {
                         Some(r) => (r, Vec::new()),
                         None => return Ok(true), // 不该发生:mcp_nonempty 时 catch-all 已注册
                     }
@@ -1088,7 +1088,7 @@ impl Gateway {
             .map_err(|_| pingora::Error::new_str("LoadBalancerError"))?;
 
         // 1. 获取当前所有可用的物理服务实例 (Arc 指针，零拷贝)
-        let healthy_instances = lb.get_healthy_instances();
+        let healthy_instances = lb.healthy_instances();
 
         // 2. 驱动负载均衡器实例过滤器，允许插件在此阶段筛选/排序实例
         let plugins = ctx.plugins.clone(); // 克隆 Arc 指针以避免后续 &mut ctx 的借用冲突

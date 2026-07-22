@@ -60,12 +60,12 @@ impl LoadBalancerRegistry {
     ///
     /// 供控制台等外部组件查询实时服务实例列表;注入由后台 Service 在启动时完成,
     /// 在注入完成前的窗口期返回 None,调用方需自行处理此情况。
-    pub fn get_discovery_client(&self) -> Option<&Arc<CompositeDiscoveryClient>> {
+    pub fn discovery_client(&self) -> Option<&Arc<CompositeDiscoveryClient>> {
         self.discovery_client.get()
     }
 
     /// 获取已加载的所有服务的负载均衡器快照，供控制台等查询运行时状态。
-    pub fn get_active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
+    pub fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
         let mut map = HashMap::new();
         for entry in self.cells.iter() {
             if let Some(lb) = entry.value().get() {

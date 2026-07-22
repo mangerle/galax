@@ -59,7 +59,7 @@ mod tests {
 
         assert!(Arc::ptr_eq(&lb1, &lb2));
 
-        let mut instances = (*lb1.get_all_instances()).clone();
+        let mut instances = (*lb1.all_instances()).clone();
         let choose1 = lb1.choose(&instances).unwrap();
         let choose2 = lb1.choose(&instances).unwrap();
         assert_ne!(choose1.instance_id, choose2.instance_id);

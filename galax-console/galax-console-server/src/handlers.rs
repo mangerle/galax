@@ -510,7 +510,7 @@ pub async fn update_route_plugin(
 // 获取服务列表(通过服务发现客户端查询实时实例)
 pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // discovery_client 由后台 Service 延迟注入,未注入窗口期返回空列表
-    let discovery_client = match state.lb_registry.get_discovery_client() {
+    let discovery_client = match state.lb_registry.discovery_client() {
         Some(c) => c,
         None => {
             return Json(ApiResponse::success(Vec::<serde_json::Value>::new())).into_response();
@@ -531,7 +531,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
     services_list.sort_by(|a, b| a.0.cmp(&b.0));
 
     // 获取内存中活跃的负载均衡器快照，用以查询真实的实例健康状态
-    let active_balancers = state.gateway.lb_registry.get_active_balancers();
+    let active_balancers = state.gateway.lb_registry.active_balancers();
 
     let dynamic_config = load_config_or_err!(state);
 
@@ -549,7 +549,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
         let healthy_instance_ids: std::collections::HashSet<String> = active_balancers
             .get(&svc_name)
             .map(|lb| {
-                lb.get_healthy_instances()
+                lb.healthy_instances()
                     .iter()
                     .map(|i| i.instance_id.clone())
                     .collect()
@@ -1149,7 +1149,7 @@ pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoRe
     }
 
     let gw_state = state.gateway.state.load();
-    let runtime_services = gw_state.mcp_registry.get_services_map();
+    let runtime_services = gw_state.mcp_registry.services_map();
 
     let items: Vec<McpServiceFrontendItem> = config
         .mcp_services
@@ -1293,7 +1293,7 @@ pub async fn get_mcp_service_tools(
     AxumPath(service_id): AxumPath<String>,
 ) -> impl IntoResponse {
     let gw_state = state.gateway.state.load();
-    let runtime_services = gw_state.mcp_registry.get_services_map();
+    let runtime_services = gw_state.mcp_registry.services_map();
 
     let tools = match runtime_services.get(&service_id) {
         Some(rt) => {
@@ -1330,7 +1330,7 @@ pub async fn list_discovery_sources(
     let config = load_config_or_err!(state);
     let active_ids: std::collections::HashSet<String> = state
         .lb_registry
-        .get_discovery_client()
+        .discovery_client()
         .map(|c| c.client_ids().into_iter().collect())
         .unwrap_or_default();
 

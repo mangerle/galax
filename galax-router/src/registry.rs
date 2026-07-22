@@ -143,7 +143,7 @@ impl RouteRegistry {
     }
 
     /// 获取所有的路由列表。
-    pub fn get_routes(&self) -> &HashMap<String, Arc<Route>> {
+    pub fn routes(&self) -> &HashMap<String, Arc<Route>> {
         &self.routes
     }
 }

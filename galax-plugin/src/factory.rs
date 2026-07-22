@@ -60,11 +60,11 @@ impl PluginRegistry {
 static REGISTRY: OnceLock<PluginRegistry> = OnceLock::new();
 
 /// 获取全局注册表引用的公有函数。允许外部在运行时注册自定义 Creator 插件。
-pub fn get_registry() -> &'static PluginRegistry {
+pub fn registry() -> &'static PluginRegistry {
     REGISTRY.get_or_init(PluginRegistry::new)
 }
 
 /// 插件工厂统一入口。外部通过该入口无感实现动态插件创建。
 pub fn create_plugin(def: &galax_router::PluginDefinition) -> Option<Arc<dyn GatewayPlugin>> {
-    get_registry().create(def)
+    registry().create(def)
 }
