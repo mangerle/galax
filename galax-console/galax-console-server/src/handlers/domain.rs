@@ -1,0 +1,81 @@
+use super::common::*;
+use axum::{
+    Json, extract::{Path as AxumPath, State}, http::StatusCode, response::IntoResponse,
+};
+use std::sync::Arc;
+
+use crate::models::DomainPayload;
+use crate::service::{ApiResponse, AppState};
+
+pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let config = load_config_or_err!(state);
+
+    let list: Vec<serde_json::Value> = config
+        .domains
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "name": d.host,
+                "httpsMode": d.https_mode,
+                "certIdentifier": d.certificate_id,
+                // DomainConfig 暂无创建时间字段,返回空串由前端处理展示
+                "createTime": ""
+            })
+        })
+        .collect();
+
+    Json(ApiResponse::success(list)).into_response()
+}
+
+pub async fn create_domain(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<DomainPayload>,
+) -> impl IntoResponse {
+    let https_mode = if payload.protocol == "https" {
+        if payload.must_https {
+            galax_config::HttpsMode::Force
+        } else {
+            galax_config::HttpsMode::On
+        }
+    } else {
+        galax_config::HttpsMode::Off
+    };
+
+    // 前置检查绑定的证书是否存在(友好 400;后端 modify_all 的全量 validate 会再兜底)
+    if let Some(cert_id) = &payload.cert_identifier {
+        if !cert_id.is_empty() {
+            let config = load_config_or_err!(state);
+            if !config.certificates.iter().any(|c| &c.id == cert_id) {
+                return bad_request(format!("关联证书 [{}] 不存在", cert_id));
+            }
+        }
+    }
+
+    let domain = galax_config::DomainConfig {
+        host: payload.name.clone(),
+        certificate_id: payload.cert_identifier.filter(|s| !s.is_empty()),
+        https_mode,
+    };
+
+    // 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)
+    match state.config_store.upsert_domain(domain).await {
+        Ok(_) => {
+            log::info!("成功保存域名配置 [{}] 到配置仓库", payload.name);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
+
+pub async fn delete_domain(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+) -> impl IntoResponse {
+    match state.config_store.delete_domain(&name).await {
+        Ok(()) => {
+            log::info!("成功从配置仓库删除域名 [{}]", name);
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}

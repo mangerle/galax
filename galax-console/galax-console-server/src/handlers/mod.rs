@@ -1,0 +1,44 @@
+//! 控制台 API handler 集合,按资源拆分为子模块,统一经此 re-export。
+//!
+//! `service.rs` 通过 `use crate::handlers::*;` 引用各 handler,故本模块对子模块
+//! 公共 handler 做 glob re-export。共享项(错误响应、内置插件元数据等)在 [`common`],
+//! `load_config_or_err!` 宏定义在此处供子模块使用。
+
+/// 读取动态配置,失败则记录日志并返回 500 响应。
+///
+/// 供各资源 handler 在入口处使用:`let config = load_config_or_err!(state);`
+/// 展开处引用 [`common::internal_server_error`],故使用本宏的子模块需 `use super::common::*`。
+/// 定义须先于各子模块声明(textual scoping:宏对其后声明的子模块可见)。
+macro_rules! load_config_or_err {
+    ($state:expr) => {
+        match $state.config_store.load_config().await {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                log::error!("读取动态配置失败: {:?}", e);
+                return internal_server_error(format!("读取动态配置失败: {}", e));
+            }
+        }
+    };
+}
+
+mod auth;
+mod certificate;
+mod common;
+mod discovery;
+mod domain;
+mod metrics;
+mod mcp;
+mod plugin;
+mod route;
+mod service;
+
+pub use auth::*;
+pub use certificate::*;
+pub use common::CurrentUser;
+pub use discovery::*;
+pub use domain::*;
+pub use metrics::*;
+pub use mcp::*;
+pub use plugin::*;
+pub use route::*;
+pub use service::*;

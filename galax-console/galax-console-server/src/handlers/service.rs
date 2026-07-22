@@ -1,0 +1,155 @@
+use super::common::*;
+use axum::{
+    Json, extract::{Path as AxumPath, State}, http::StatusCode, response::IntoResponse,
+};
+use std::sync::Arc;
+
+use crate::models::{ServiceConfigPayload, protocol_to_scheme};
+use crate::service::{ApiResponse, AppState};
+use galax_discovery::DiscoveryClient;
+
+// 获取服务列表(通过服务发现客户端查询实时实例)
+pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // discovery_client 由后台 Service 延迟注入,未注入窗口期返回空列表
+    let discovery_client = match state.lb_registry.discovery_client() {
+        Some(c) => c,
+        None => {
+            return Json(ApiResponse::success(Vec::<serde_json::Value>::new())).into_response();
+        }
+    };
+
+    // 通过 discovery client 查询实时服务列表与来源类型(服务名 -> 来源客户端名称)
+    let services_with_source = match discovery_client.get_services_with_source().await {
+        Ok(list) => list,
+        Err(e) => {
+            log::error!("查询服务列表失败: {:?}", e);
+            return Json(ApiResponse::success(Vec::<serde_json::Value>::new())).into_response();
+        }
+    };
+
+    // 体验与性能优化：提前将服务列表转换为 Vec 并按服务名升序排序，避免无序迭代并省去循环内排序开销
+    let mut services_list: Vec<(String, String)> = services_with_source.into_iter().collect();
+    services_list.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // 获取内存中活跃的负载均衡器快照，用以查询真实的实例健康状态
+    let active_balancers = state.gateway.lb_registry.active_balancers();
+
+    let dynamic_config = load_config_or_err!(state);
+
+    let mut services_response = Vec::new();
+    for (svc_name, source_type) in services_list {
+        let instances = match discovery_client.get_instances(&svc_name).await {
+            Ok(list) => list,
+            Err(e) => {
+                log::warn!("查询服务 [{}] 实例失败: {:?}", svc_name, e);
+                vec![]
+            }
+        };
+
+        // 从内存中的负载均衡器中提取健康的节点
+        let healthy_instance_ids: std::collections::HashSet<String> = active_balancers
+            .get(&svc_name)
+            .map(|lb| {
+                lb.healthy_instances()
+                    .iter()
+                    .map(|i| i.instance_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_lb = active_balancers.contains_key(&svc_name);
+
+        let endpoints: Vec<String> = instances
+            .iter()
+            .map(|i| format!("{}:{}", i.ip, i.port))
+            .collect();
+        let instance_json: Vec<serde_json::Value> = instances
+            .iter()
+            .map(|i| {
+                // 如果已激活 LB，以 LB 内存里的健康检查结果为准；未激活则默认为 true
+                let is_healthy = if has_lb {
+                    healthy_instance_ids.contains(&i.instance_id)
+                } else {
+                    true
+                };
+                serde_json::json!({
+                    "ip": i.ip,
+                    "port": i.port,
+                    "weight": i.weight,
+                    "healthy": is_healthy,
+                    "protocol": "HTTP"
+                })
+            })
+            .collect();
+
+        let (lb_policy, protocol, tls, health_check, timeout) =
+            if let Some(svc_conf) = dynamic_config.services.get(&svc_name) {
+                let s_str = protocol_to_scheme(svc_conf.protocol);
+                (
+                    svc_conf.lb_policy.clone(),
+                    s_str.to_string(),
+                    svc_conf.tls,
+                    svc_conf.health_check.clone(),
+                    svc_conf.timeout.clone(),
+                )
+            } else {
+                (
+                    "round_robin".to_string(),
+                    "http".to_string(),
+                    false,
+                    None,
+                    None,
+                )
+            };
+
+        services_response.push(serde_json::json!({
+            "name": svc_name,
+            "port": instances.first().map(|i| i.port).unwrap_or(80),
+            "namespace": "default",
+            "type": source_type,
+            "endpoints": endpoints,
+            "instances": instance_json,
+            "lbPolicy": lb_policy,
+            "protocol": protocol,
+            "tls": tls,
+            "healthCheck": health_check,
+            "timeout": timeout
+        }));
+    }
+
+    Json(ApiResponse::success(services_response)).into_response()
+}
+
+pub async fn update_service_config(
+    State(state): State<Arc<AppState>>,
+    AxumPath(service_name): AxumPath<String>,
+    Json(payload): Json<ServiceConfigPayload>,
+) -> impl IntoResponse {
+    let protocol = match payload.protocol.as_deref() {
+        Some("h2") => galax_config::UpstreamProtocol::Http2,
+        Some("websocket") => galax_config::UpstreamProtocol::WebSocket,
+        _ => galax_config::UpstreamProtocol::Http,
+    };
+
+    let service = galax_config::ServiceConfig {
+        lb_policy: payload.lb_policy.clone(),
+        protocol,
+        tls: payload.tls.unwrap_or(false),
+        health_check: payload.health_check.clone(),
+        timeout: payload.timeout.clone(),
+    };
+
+    match state
+        .config_store
+        .upsert_service(service_name.clone(), service)
+        .await
+    {
+        Ok(_) => {
+            log::info!(
+                "成功更新服务 [{}] 的负载均衡配置，已存入配置仓库",
+                service_name
+            );
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
