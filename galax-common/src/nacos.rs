@@ -9,7 +9,13 @@ pub fn build_nacos_client_props(
     username: Option<String>,
     password: Option<String>,
 ) -> (ClientProps, bool) {
-    let clean_addr = server_addr.trim_end_matches('/').to_string();
+    // 剥离 http:// / https:// scheme 与末尾斜杠:Nacos SDK 把 server_addr 整体当作
+    // "host:port" 解析,带 scheme 会导致 DNS 查找 "http://host" 失败(表现为 dns error)。
+    let clean_addr = server_addr
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
     let mut props = ClientProps::new().server_addr(clean_addr);
     if let Some(ns) = namespace {
         props = props.namespace(ns);

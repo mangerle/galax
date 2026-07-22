@@ -38,10 +38,19 @@ impl NacosDiscoveryClient {
             // 启用 Nacos HTTP 认证插件(官方 SDK 要求显式开启,否则用户名密码不生效)
             builder = builder.enable_auth_plugin_http();
         }
-        let naming_service = builder
-            .build()
-            .await
-            .map_err(|e| anyhow::anyhow!("初始化 Nacos 失败: {:?}", e))?;
+        // Nacos 服务端不可达时,SDK 内部 gRPC 连接重试(指数退避、无超时上限)会使
+        // build() 长时间挂起,阻塞 ConfigStoreService 事件循环,导致后续删除等变更事件
+        // 无法被消费(表现为:删除源后后台仍持续重试)。此处加 5s 超时,超时即视为不可达
+        // 返回 Err,避免阻塞数据面事件循环。
+        let naming_service = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            builder.build(),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("初始化 Nacos 超时(5s),Nacos 服务端不可达,请检查地址与网络")
+        })?
+        .map_err(|e| anyhow::anyhow!("初始化 Nacos 失败: {:?}", e))?;
         Ok(Self {
             id,
             naming_service,
