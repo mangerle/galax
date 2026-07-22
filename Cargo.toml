@@ -74,6 +74,8 @@ pingora-core = "0.8"
 pingora-http = "0.8"
 pingora-error = "0.8"
 rand = "0.8"
+rmcp = "2.2.0"
+url = "2.5"
 
 [profile.release]
 # 注意:不启用 `panic = "abort"`——Pingora 依赖 catch_unwind 做请求级 panic 隔离,

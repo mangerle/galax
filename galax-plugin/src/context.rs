@@ -33,9 +33,8 @@ pub struct GatewayCtx {
     /// 在 `response_filter` 收到 `101` 后置 true,`logging` 阶段据此 dec,保证 inc/dec 精确配对。
     pub ws_active_counted: bool,
 
-    /// MCP 请求上下文,仅在命中 MCP 路由(`UpstreamTarget::Mcp`)时填充。
-    /// 承载会话状态与 tools/call 数据面转换结果,在转发链各切面间传递。详见设计文档 §6.4。
-    pub mcp: Option<galax_mcp::McpCtx>,
+    /// 通用协议扩展状态(如 MCP 传输状态)。在网关转发链各切面间解耦传递。
+    pub protocol_state: Option<Box<dyn std::any::Any + Send + Sync>>,
     /// 已读取的下游请求体字节数(请求级),供 body 大小限制插件在
     /// [`request_body_filter`](crate::GatewayPlugin::request_body_filter) 流式累计。
     pub request_body_bytes: u64,

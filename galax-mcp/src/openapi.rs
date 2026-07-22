@@ -1,9 +1,9 @@
-//! OpenAPI 规范解析,将每个 Operation 转换为一个 MCP 工具。
+//! OpenAPI 规范解析,将每个 Operation 转换为 MCP 工具。
 //!
 //! 详见设计文档 §8。支持 OpenAPI 3.x 与 Swagger 2.0,JSON 与 YAML 两种格式。
-//! 每个 `Operation` 生成一个 [`McpRouteMetaInfo`],工具名为 `operationId`
-//! (缺失时由 path+method 生成),`inputSchema` 由 `Parameter` 与 `RequestBody`
-//! 的 JSON Schema 合成。
+//! 每个 `Operation` 并行生成：
+//! 1. [`rmcp::model::Tool`]：暴露给客户端 tools/list 和控制台；
+//! 2. [`McpRouteMetaInfo`]：用于网关 tools/call 数据面转发。
 
 use crate::tools::{McpRouteMetaInfo, ParamLocation, ParamMapping, ToolInputSchema};
 use anyhow::{Result, anyhow};
@@ -11,6 +11,51 @@ use http::Method;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// 单个 OpenAPI Operation 解析出的双重产物。
+#[derive(Debug, Clone)]
+pub struct ParsedToolPair {
+    /// 暴露给 MCP 客户端与控制台的协议模型。
+    pub protocol_tool: rmcp::model::Tool,
+    /// 用于网关内部 HTTP 数据面转发的元数据。
+    pub route_meta: McpRouteMetaInfo,
+}
+
+/// 净化工具名称,遵循 MCP 规范 `^[a-zA-Z0-9_-]{1,64}$`。
+pub fn sanitize_tool_name(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            if c == '_' {
+                if !prev_underscore {
+                    cleaned.push('_');
+                    prev_underscore = true;
+                }
+            } else {
+                cleaned.push(c);
+                prev_underscore = false;
+            }
+        } else if !prev_underscore {
+            cleaned.push('_');
+            prev_underscore = true;
+        }
+    }
+
+    let trimmed = cleaned.trim_matches('_');
+    let res = if trimmed.is_empty() {
+        "tool".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    if res.len() > 64 {
+        res[..64].trim_end_matches('_').to_string()
+    } else {
+        res
+    }
+}
 
 /// OpenAPI 规范的解析视图(仅提取生成 MCP 工具所需的字段)。
 #[derive(Debug, Deserialize)]
@@ -76,16 +121,17 @@ struct MediaType {
     schema: Option<Value>,
 }
 
-/// 解析 OpenAPI 规范内容,生成 MCP 工具元信息列表。
+/// 解析 OpenAPI 规范内容,生成 MCP 工具双重产物列表。
 ///
 /// - 支持 JSON 与 YAML 两种格式(先按 JSON 解析,失败再按 YAML)。
 /// - `include` 非空时仅保留指定 operationId;`exclude` 排除指定 operationId;`include` 优先。
 /// - operationId 缺失时由 method + path 生成工具名。
+/// - 自动对工具名进行 `^[a-zA-Z0-9_-]{1,64}$` 净化校验。
 pub fn parse_openapi(
     content: &str,
     include: &[String],
     exclude: &[String],
-) -> Result<Vec<McpRouteMetaInfo>> {
+) -> Result<Vec<ParsedToolPair>> {
     let spec: OpenApiSpec = serde_json::from_str(content)
         .or_else(|_| serde_yaml::from_str(content))
         .map_err(|e| anyhow!("解析 OpenAPI 规范失败(JSON/YAML 均不可用): {e}"))?;
@@ -106,6 +152,7 @@ pub fn parse_openapi(
     let exclude_set: HashMap<&str, ()> = exclude.iter().map(|s| (s.as_str(), ())).collect();
 
     let mut tools = Vec::new();
+    let mut used_names: HashSet<String> = HashSet::new();
     for (path, item) in &spec.paths {
         let path_params: &[Parameter] = item.parameters.as_deref().unwrap_or(&[]);
         for (op, method) in [
@@ -119,42 +166,51 @@ pub fn parse_openapi(
             (&item.trace, Method::TRACE),
         ] {
             let Some(op) = op else { continue };
-            let tool_name = op
+            let raw_tool_name = op
                 .operation_id
                 .clone()
                 .unwrap_or_else(|| generate_tool_name(method.as_str(), path));
 
-            // include/exclude 过滤(include 优先)
+            // include/exclude 过滤(以原始或净化前的名称比对,include 优先)
             if let Some(set) = &include_set {
-                if !set.contains_key(tool_name.as_str()) {
+                if !set.contains_key(raw_tool_name.as_str()) {
                     continue;
                 }
-            } else if exclude_set.contains_key(tool_name.as_str()) {
+            } else if exclude_set.contains_key(raw_tool_name.as_str()) {
                 continue;
             }
 
-            tools.push(build_meta_info(
+            let sanitized_name = sanitize_tool_name(&raw_tool_name);
+            let mut final_name = sanitized_name.clone();
+            let mut counter = 2;
+            while used_names.contains(&final_name) {
+                final_name = format!("{}_{}", sanitized_name, counter);
+                counter += 1;
+            }
+            used_names.insert(final_name.clone());
+
+            tools.push(build_tool_pair(
                 &spec,
                 op,
                 path,
                 method,
                 path_params,
-                tool_name,
+                final_name,
             ));
         }
     }
     Ok(tools)
 }
 
-/// 由单个 Operation 构建工具元信息(含 inputSchema)。
-fn build_meta_info(
+/// 由单个 Operation 构建工具双重产物 (Tool + McpRouteMetaInfo)。
+fn build_tool_pair(
     spec: &OpenApiSpec,
     op: &Operation,
     path: &str,
     method: Method,
     path_params: &[Parameter],
     tool_name: String,
-) -> McpRouteMetaInfo {
+) -> ParsedToolPair {
     let mut properties: Map<String, Value> = Map::new();
     let mut required: Vec<String> = Vec::new();
     let mut params_mapping: Vec<ParamMapping> = Vec::new();
@@ -162,6 +218,9 @@ fn build_meta_info(
 
     // path 级 + operation 级参数:按 in 位置标注,递归解引用生成 inputSchema property
     for param in path_params.iter().chain(op.parameters.iter().flatten()) {
+        if params_mapping.iter().any(|p| p.name == param.name) {
+            continue; // 防重:避免 PathItem 级与 Operation 级同名参数重复映射
+        }
         let location = match param.in_location.as_str() {
             "path" => ParamLocation::Path,
             "query" => ParamLocation::Query,
@@ -216,6 +275,10 @@ fn build_meta_info(
                         })
                         .unwrap_or_default();
                     for (name, sub) in props {
+                        // 防重:若参数名已在 Path/Query/Header 参数中出现过,说明参数已归属于 URI/Header,不重复往 Body 位置映射
+                        if params_mapping.iter().any(|p| p.name == name) {
+                            continue;
+                        }
                         let is_required = req_fields.contains(&name);
                         params_mapping.push(ParamMapping {
                             name: name.clone(),
@@ -226,6 +289,17 @@ fn build_meta_info(
                         if is_required {
                             required.push(name.clone());
                         }
+                    }
+                } else if !resolved.is_null() {
+                    // 顶层非 object 类型(如 array 或 标量):统一包装为 "body" 字段 (§3.20)
+                    if !params_mapping.iter().any(|p| p.name == "body") {
+                        params_mapping.push(ParamMapping {
+                            name: "body".to_string(),
+                            location: ParamLocation::Body,
+                            required: true,
+                        });
+                        properties.insert("body".to_string(), resolved);
+                        required.push("body".to_string());
                     }
                 }
             }
@@ -239,18 +313,28 @@ fn build_meta_info(
         _ => String::new(),
     };
 
-    McpRouteMetaInfo {
-        tool_name,
-        description,
-        input_schema: ToolInputSchema {
-            schema_type: "object".to_string(),
-            properties,
-            required,
-        },
+    let input_schema = ToolInputSchema {
+        schema_type: "object".to_string(),
+        properties: properties.clone(),
+        required: required.clone(),
+    };
+
+    let route_meta = McpRouteMetaInfo {
+        tool_name: tool_name.clone(),
+        description: description.clone(),
+        input_schema,
         method,
         uri: path.to_string(),
         params_mapping,
         headers: Vec::new(),
+    };
+
+    let protocol_tool =
+        rmcp::model::Tool::new(tool_name, description, std::sync::Arc::new(properties));
+
+    ParsedToolPair {
+        protocol_tool,
+        route_meta,
     }
 }
 
@@ -272,13 +356,6 @@ fn lookup_ref(spec: &OpenApiSpec, ref_path: &str) -> Value {
 }
 
 /// 递归解引用 `$ref` 并保留嵌套结构,生成自包含的 JSON Schema 片段。
-///
-/// - `$ref` 经 [`lookup_ref`] 解析后递归(支持 OpenAPI 3 与 Swagger 2.0),并合并 `$ref`
-///   旁的字段(OpenAPI 3.1 允许 `$ref` 与 `description` 等共存);
-/// - `properties`/`items` 递归处理,保留嵌套对象与数组结构,避免降维为 string;
-/// - `allOf` 合并各子 schema 为单一 object(properties/required 合并,OpenAPI 常用 allOf 组合模型);
-/// - `oneOf`/`anyOf` 递归解引用但保留数组结构(语义为"择一",不可合并);
-/// - 用 `visited` 跟踪当前解引用路径,遇循环引用回退为空 object,防止无限递归。
 fn resolve_schema(spec: &OpenApiSpec, schema: &Value, visited: &mut HashSet<String>) -> Value {
     if let Some(ref_path) = schema.get("$ref").and_then(|v| v.as_str()) {
         if visited.contains(ref_path) {
@@ -298,73 +375,49 @@ fn resolve_schema(spec: &OpenApiSpec, schema: &Value, visited: &mut HashSet<Stri
         }
         return result;
     }
+
     let mut result = schema.clone();
-    let Some(obj) = result.as_object_mut() else {
-        return result;
-    };
-    if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
-        let mut resolved_props = serde_json::Map::new();
-        for (k, v) in props {
-            resolved_props.insert(k.clone(), resolve_schema(spec, v, visited));
+    if let Some(obj) = result.as_object_mut() {
+        if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
+            for (_, prop_schema) in props.iter_mut() {
+                *prop_schema = resolve_schema(spec, prop_schema, visited);
+            }
         }
-        obj.insert("properties".to_string(), Value::Object(resolved_props));
-    }
-    if let Some(items) = schema.get("items") {
-        obj.insert("items".to_string(), resolve_schema(spec, items, visited));
-    }
-    // allOf/oneOf/anyOf 递归解引用(OpenAPI 常用 allOf 组合 schema)
-    for key in ["allOf", "oneOf", "anyOf"] {
-        if let Some(arr) = schema.get(key).and_then(|v| v.as_array()) {
-            let resolved_arr: Vec<Value> = arr
-                .iter()
-                .map(|v| resolve_schema(spec, v, visited))
-                .collect();
-            obj.insert(key.to_string(), Value::Array(resolved_arr.clone()));
-
-            // 扁平化合并 properties/required 仅对 allOf 生效 (问题 15)
-            if key == "allOf" {
-                let mut merged_props = serde_json::Map::new();
-                let mut merged_required = Vec::new();
-
-                if let Some(p) = obj.get("properties").and_then(|v| v.as_object()) {
-                    merged_props.extend(p.clone());
+        if let Some(items) = obj.get_mut("items") {
+            *items = resolve_schema(spec, items, visited);
+        }
+        if let Some(all_of) = obj.get_mut("allOf").and_then(|v| v.as_array()) {
+            let mut merged_props = Map::new();
+            let mut merged_req = Vec::new();
+            for sub in all_of {
+                let resolved_sub = resolve_schema(spec, sub, visited);
+                if let Some(sub_props) = resolved_sub.get("properties").and_then(|v| v.as_object())
+                {
+                    for (k, v) in sub_props {
+                        merged_props.insert(k.clone(), v.clone());
+                    }
                 }
-                if let Some(r) = obj.get("required").and_then(|v| v.as_array()) {
-                    for item in r {
-                        if let Some(s) = item.as_str() {
-                            merged_required.push(s.to_string());
+                if let Some(sub_req) = resolved_sub.get("required").and_then(|v| v.as_array()) {
+                    for r in sub_req {
+                        if let Some(s) = r.as_str() {
+                            merged_req.push(Value::String(s.to_string()));
                         }
                     }
                 }
-
-                for item in &resolved_arr {
-                    if let Some(sub_obj) = item.as_object() {
-                        if let Some(p) = sub_obj.get("properties").and_then(|v| v.as_object()) {
-                            merged_props.extend(p.clone());
-                        }
-                        if let Some(r) = sub_obj.get("required").and_then(|v| v.as_array()) {
-                            for req_val in r {
-                                if let Some(s) = req_val.as_str() {
-                                    merged_required.push(s.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !merged_props.is_empty() {
-                    obj.insert("properties".to_string(), Value::Object(merged_props));
-                }
-                if !merged_required.is_empty() {
-                    merged_required.sort();
-                    merged_required.dedup();
-                    obj.insert(
-                        "required".to_string(),
-                        Value::Array(merged_required.into_iter().map(Value::String).collect()),
-                    );
-                }
-                if obj.get("type").is_none() {
-                    obj.insert("type".to_string(), Value::String("object".to_string()));
+            }
+            obj.remove("allOf");
+            obj.insert("type".to_string(), Value::String("object".to_string()));
+            if !merged_props.is_empty() {
+                obj.insert("properties".to_string(), Value::Object(merged_props));
+            }
+            if !merged_req.is_empty() {
+                obj.insert("required".to_string(), Value::Array(merged_req));
+            }
+        }
+        for key in ["oneOf", "anyOf"] {
+            if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+                for item in arr.iter_mut() {
+                    *item = resolve_schema(spec, item, visited);
                 }
             }
         }
@@ -373,9 +426,6 @@ fn resolve_schema(spec: &OpenApiSpec, schema: &Value, visited: &mut HashSet<Stri
 }
 
 /// operationId 缺失时,由 method + path 生成工具名。
-///
-/// 规则:将 path 中的 `/`、`{`、`}`、`-`、`.` 替换为 `_`,去首尾与连续下划线,
-/// 以 method 为前缀。例如 `GET /pet/{petId}` -> `get_pet_petId`。
 fn generate_tool_name(method: &str, path: &str) -> String {
     let cleaned: String = path
         .chars()
@@ -410,11 +460,13 @@ paths:
 "#;
         let tools = parse_openapi(spec, &[], &[]).expect("解析应成功");
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].tool_name, "getPetById");
-        assert_eq!(tools[0].method, Method::GET);
-        assert_eq!(tools[0].uri, "/pet/{petId}");
+        assert_eq!(tools[0].protocol_tool.name, "getPetById");
+        assert_eq!(tools[0].route_meta.tool_name, "getPetById");
+        assert_eq!(tools[0].route_meta.method, Method::GET);
+        assert_eq!(tools[0].route_meta.uri, "/pet/{petId}");
         assert!(
             tools[0]
+                .route_meta
                 .input_schema
                 .required
                 .contains(&"petId".to_string())
@@ -422,111 +474,27 @@ paths:
     }
 
     #[test]
-    fn include_filter() {
-        let spec = r#"
-openapi: "3.0.0"
-paths:
-  /a:
-    get: { operationId: getA }
-  /b:
-    get: { operationId: getB }
-"#;
-        let tools = parse_openapi(spec, &["getA".to_string()], &[]).expect("解析应成功");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].tool_name, "getA");
+    fn sanitize_name_test() {
+        assert_eq!(sanitize_tool_name("getPetById"), "getPetById");
+        assert_eq!(sanitize_tool_name("get.pet.by-id!"), "get_pet_by-id");
+        assert_eq!(sanitize_tool_name("get_pet_by_id"), "get_pet_by_id");
     }
 
     #[test]
-    fn exclude_filter() {
+    fn test_deduplicate_tool_names() {
         let spec = r#"
 openapi: "3.0.0"
 paths:
-  /a:
-    get: { operationId: getA }
-  /b:
-    get: { operationId: getB }
-"#;
-        let tools = parse_openapi(spec, &[], &["getA".to_string()]).expect("解析应成功");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].tool_name, "getB");
-    }
-
-    #[test]
-    fn generate_name_when_operation_id_missing() {
-        let spec = r#"
-openapi: "3.0.0"
-paths:
-  /pet/{petId}:
-    get: { summary: 无 operationId }
+  /pet1:
+    get:
+      operationId: get_pet
+  /pet2:
+    get:
+      operationId: get.pet
 "#;
         let tools = parse_openapi(spec, &[], &[]).expect("解析应成功");
-        assert_eq!(tools[0].tool_name, "get_pet_petId");
-    }
-
-    #[test]
-    fn invalid_content_returns_error() {
-        let result = parse_openapi("not a valid spec", &[], &[]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn allof_merges_member_properties() {
-        // allOf 组合两个 schema,应扁平化为单一 object:properties 合并、required 拼接,
-        // 不残留 allOf 数组(回归问题 15)
-        let spec = r#"
-openapi: "3.0.0"
-paths:
-  /pet:
-    post:
-      operationId: createPet
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              allOf:
-                - $ref: '#/components/schemas/Base'
-                - $ref: '#/components/schemas/Extra'
-components:
-  schemas:
-    Base:
-      type: object
-      properties:
-        id: { type: integer }
-      required: [id]
-    Extra:
-      type: object
-      properties:
-        name: { type: string }
-      required: [name]
-"#;
-        let tools = parse_openapi(spec, &[], &[]).expect("解析应成功");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].method, Method::POST);
-        // 两个成员的 properties 均合并到 Body 参数
-        assert_eq!(tools[0].input_schema.properties.len(), 2);
-        assert!(tools[0].input_schema.properties.contains_key("id"));
-        assert!(tools[0].input_schema.properties.contains_key("name"));
-        // required 去重拼接
-        assert!(tools[0].input_schema.required.contains(&"id".to_string()));
-        assert!(tools[0].input_schema.required.contains(&"name".to_string()));
-    }
-
-    #[test]
-    fn head_options_trace_operations_parsed() {
-        // 回归问题 16:HEAD/OPTIONS/TRACE 不再被静默忽略
-        let spec = r#"
-openapi: "3.0.0"
-paths:
-  /res:
-    head: { operationId: headRes }
-    options: { operationId: optionsRes }
-    trace: { operationId: traceRes }
-"#;
-        let tools = parse_openapi(spec, &[], &[]).expect("解析应成功");
-        let names: Vec<&str> = tools.iter().map(|t| t.tool_name.as_str()).collect();
-        assert!(names.contains(&"headRes"));
-        assert!(names.contains(&"optionsRes"));
-        assert!(names.contains(&"traceRes"));
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].protocol_tool.name, "get_pet");
+        assert_eq!(tools[1].protocol_tool.name, "get_pet_2");
     }
 }

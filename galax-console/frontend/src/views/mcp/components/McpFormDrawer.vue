@@ -55,6 +55,7 @@
           <a-radio-group v-model:value="formState.sourceType">
             <a-radio value="local">本地文件</a-radio>
             <a-radio value="remote">远程 URL</a-radio>
+            <a-radio value="inline">内联文本</a-radio>
           </a-radio-group>
         </a-form-item>
 
@@ -63,6 +64,15 @@
           <a-input
             v-model:value="formState.localPath"
             placeholder="网关机器上的 OpenAPI 规范文件路径，例: /data/specs/petstore.json"
+          />
+        </a-form-item>
+
+        <!-- 内联文本 -->
+        <a-form-item v-else-if="formState.sourceType === 'inline'" label="OpenAPI 规范内容 (JSON/YAML)" name="inlineContent">
+          <a-textarea
+            v-model:value="formState.inlineContent"
+            :rows="6"
+            placeholder="直接贴入 OpenAPI JSON 或 YAML 文本"
           />
         </a-form-item>
 
@@ -115,9 +125,10 @@ const formState = ref({
   enabled: true,
   description: '',
   upstream: undefined as string | undefined,
-  sourceType: 'local' as 'local' | 'remote',
+  sourceType: 'local' as 'local' | 'remote' | 'inline',
   localPath: '',
   remoteUrl: '',
+  inlineContent: '',
   refreshInterval: 300,
   // 编辑时保留原值，提交时原样回传（新建页不暴露编辑入口）
   include: [] as string[],
@@ -137,6 +148,9 @@ const rules = computed(() => ({
   upstream: [{ required: true, message: '请选择上游服务', trigger: 'change' }],
   localPath: formState.value.sourceType === 'local'
     ? [{ required: true, message: '请输入规范文件路径', trigger: 'blur' }]
+    : [],
+  inlineContent: formState.value.sourceType === 'inline'
+    ? [{ required: true, message: '请输入 OpenAPI 规范文本内容', trigger: 'blur' }]
     : [],
   remoteUrl: formState.value.sourceType === 'remote'
     ? [
@@ -166,16 +180,17 @@ watch(() => props.visible, (newVal) => {
     if (props.mode === 'edit' && props.record) {
       const rec = props.record;
       const source = rec.openapi?.source || {};
-      const isLocal = source.type === 'local';
+      const sourceType = source.type || 'local';
       formState.value = {
         name: rec.id || rec.name,
         enabled: rec.enabled ?? true,
         description: rec.description || '',
         upstream: rec.upstream || undefined,
-        sourceType: isLocal ? 'local' : 'remote',
-        localPath: isLocal ? source.path || '' : '',
-        remoteUrl: !isLocal ? source.url || '' : '',
-        refreshInterval: !isLocal ? source.refresh_interval ?? 300 : 300,
+        sourceType,
+        localPath: sourceType === 'local' ? source.path || '' : '',
+        remoteUrl: sourceType === 'remote' ? source.url || '' : '',
+        inlineContent: sourceType === 'inline' ? source.content || '' : '',
+        refreshInterval: sourceType === 'remote' ? source.refresh_interval ?? 300 : 300,
         // 保留原值，提交时原样回传
         include: rec.openapi?.include || [],
         exclude: rec.openapi?.exclude || [],
@@ -190,6 +205,7 @@ watch(() => props.visible, (newVal) => {
         sourceType: 'local',
         localPath: '',
         remoteUrl: '',
+        inlineContent: '',
         refreshInterval: 300,
         include: [],
         exclude: [],
@@ -204,9 +220,15 @@ const handleFormSubmit = () => {
   formRef.value.validate().then(() => {
     const f = formState.value;
     // 构造与后端 McpServiceConfig 严格对齐的提交结构
-    const source = f.sourceType === 'local'
-      ? { type: 'local', path: f.localPath }
-      : { type: 'remote', url: f.remoteUrl, refresh_interval: Number(f.refreshInterval) };
+    let source: any = { type: f.sourceType };
+    if (f.sourceType === 'local') {
+      source.path = f.localPath;
+    } else if (f.sourceType === 'remote') {
+      source.url = f.remoteUrl;
+      source.refresh_interval = Number(f.refreshInterval);
+    } else if (f.sourceType === 'inline') {
+      source.content = f.inlineContent;
+    }
 
     const submitData: any = {
       id: f.name,

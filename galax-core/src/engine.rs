@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 
 use galax_config::ConfigEvent;
@@ -295,13 +295,13 @@ impl Gateway {
     pub fn update_mcp_service_tools(
         &self,
         service_id: &str,
-        tools: Vec<Arc<galax_mcp::McpRouteMetaInfo>>,
+        pairs: Vec<galax_mcp::openapi::ParsedToolPair>,
     ) {
         self.state.rcu(|current| {
             let mut new_services = current.mcp_registry.services_map().clone();
             if let Some(runtime) = new_services.get(service_id) {
                 let mut new_runtime = (**runtime).clone();
-                new_runtime.tools = tools.clone();
+                new_runtime.update_tools(pairs.clone());
                 new_services.insert(service_id.to_string(), Arc::new(new_runtime));
                 let new_registry = galax_mcp::McpRegistry::new_from_map(new_services);
                 Arc::new(GatewayState {
@@ -882,10 +882,10 @@ fn build_mcp_registry(
         if !svc.enabled {
             continue;
         }
-        let tools = match load_openapi_content(&svc.openapi.source).and_then(|content| {
+        let pairs = match load_openapi_content(&svc.openapi.source).and_then(|content| {
             galax_mcp::openapi::parse_openapi(&content, &svc.openapi.include, &svc.openapi.exclude)
         }) {
-            Ok(t) => t.into_iter().map(Arc::new).collect(),
+            Ok(p) => p,
             Err(e) => {
                 log::warn!(
                     "MCP 服务 [{}] 解析 OpenAPI 失败,以空工具表启动: {e}",
@@ -894,28 +894,31 @@ fn build_mcp_registry(
                 vec![]
             }
         };
-        runtimes.push(Arc::new(galax_mcp::McpServiceRuntime {
-            id: svc.id.clone(),
-            enabled: svc.enabled,
-            // 剥 lb:///lbs:// 前缀取裸服务名,与 services 段键一致(设计文档 §9.2)
-            upstream: svc
-                .upstream
-                .as_deref()
-                .map(galax_mcp::strip_upstream_prefix)
-                .map(str::to_string),
-            tools,
-        }));
+        let upstream = svc
+            .upstream
+            .as_deref()
+            .map(galax_mcp::strip_upstream_prefix)
+            .map(str::to_string);
+        runtimes.push(Arc::new(galax_mcp::McpServiceRuntime::new(
+            svc.id.clone(),
+            svc.enabled,
+            upstream,
+            pairs,
+        )));
     }
     Ok(galax_mcp::McpRegistry::new(runtimes))
 }
 
-/// 加载 OpenAPI 规范内容:本地文件直接读取,远程 URL 同步拉取。
+/// 加载 OpenAPI 规范内容:本地文件直接读取,远程 URL 同步拉取,或内联文本。
 fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Result<String> {
     use galax_config::OpenapiLocation;
     match source {
         OpenapiLocation::Local { path } => std::fs::read_to_string(path)
             .with_context(|| format!("读取本地 OpenAPI 文件失败: {path}")),
+        OpenapiLocation::Inline { content } => Ok(content.clone()),
         OpenapiLocation::Remote { url, .. } => {
+            // SSRF 安全防护 (§3.18):阻断私有网段/环回/链路本地 IP 与域名绕过
+            validate_remote_url_ssrf(url)?;
             let url_clone = url.clone();
             let fetch = move || {
                 let config = ureq::Agent::config_builder()
@@ -926,12 +929,98 @@ fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Result<String
                     .get(&url_clone)
                     .call()
                     .map_err(|e| anyhow::anyhow!("拉取远程 OpenAPI 失败 [{url_clone}]: {e}"))?;
-                resp.into_body()
-                    .read_to_string()
-                    .map_err(|e| anyhow::anyhow!("读取远程 OpenAPI 响应失败: {e}"))
+                use std::io::Read;
+                let mut reader = resp.into_body().into_reader().take(8 * 1024 * 1024 + 1);
+                let mut content = String::new();
+                reader
+                    .read_to_string(&mut content)
+                    .map_err(|e| anyhow::anyhow!("读取远程 OpenAPI 响应失败: {e}"))?;
+                if content.len() > 8 * 1024 * 1024 {
+                    bail!("远程 OpenAPI 规范大小超出 8MB 上限 [{url_clone}]");
+                }
+                Ok(content)
             };
 
             fetch()
+        }
+    }
+}
+
+/// SSRF 安全防护:校验远程 OpenAPI URL，阻断环回、私有网段、链路本地及元数据 IP (§3.18)。
+fn validate_remote_url_ssrf(url_str: &str) -> Result<()> {
+    use std::net::{IpAddr, ToSocketAddrs};
+    use url::Url;
+
+    let parsed =
+        Url::parse(url_str).with_context(|| format!("无效的远程 OpenAPI URL: {url_str}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        bail!("远程 OpenAPI URL Scheme [{scheme}] 不合法,仅支持 http/https");
+    }
+
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("远程 OpenAPI URL 缺少 Host: {url_str}"))?;
+
+    // 显式拒绝 localhost
+    if host_str.eq_ignore_ascii_case("localhost") {
+        bail!("远程 OpenAPI URL [{url_str}] 包含被禁止的主机名 localhost");
+    }
+
+    // 若 Host 能直接解析为 IpAddr (Url crate 已自动对 0x7f000001、2130706433、[::ffff:127.0.0.1] 等变形规格化)
+    if let Ok(ip) = host_str.parse::<IpAddr>() {
+        if is_private_or_restricted_ip(ip) {
+            bail!("远程 OpenAPI URL [{url_str}] 包含被禁止的私有/环回/元数据 IP [{ip}]");
+        }
+        return Ok(());
+    }
+
+    // 域名场景:通过 DNS 解析域名对应的 IP 列表并逐一查验
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let socket_addr_str = format!("{host_str}:{port}");
+    if let Ok(addrs) = socket_addr_str.to_socket_addrs() {
+        for addr in addrs {
+            let ip = addr.ip();
+            if is_private_or_restricted_ip(ip) {
+                bail!(
+                    "远程 OpenAPI URL [{url_str}] 域名 [{host_str}] 解析到的 IP [{ip}] 属于私有/环回/元数据网段"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn is_private_or_restricted_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ipv4) => {
+            let octets = ipv4.octets();
+            // 127.0.0.0/8 (Loopback)
+            // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 (Private)
+            // 169.254.0.0/16 (Link Local / Cloud Metadata 169.254.169.254)
+            // 100.64.0.0/10 (CGNAT / Shared Address Space)
+            // 0.0.0.0/8, 255.255.255.255 (Unspecified / Broadcast)
+            ipv4.is_loopback()
+                || ipv4.is_private()
+                || ipv4.is_link_local()
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                || octets[0] == 0
+                || ipv4.is_broadcast()
+        }
+        std::net::IpAddr::V6(ipv6) => {
+            let octets = ipv6.octets();
+            // IPv4-mapped IPv6 (::ffff:w.x.y.z)
+            if let Some(ipv4) = ipv6.to_ipv4_mapped() {
+                return is_private_or_restricted_ip(std::net::IpAddr::V4(ipv4));
+            }
+            // ::1 (Loopback), :: (Unspecified)
+            // fc00::/7 (Unique Local)
+            // fe80::/10 (Link Local)
+            ipv6.is_loopback()
+                || ipv6.is_unspecified()
+                || (octets[0] & 0xfe) == 0xfc
+                || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
         }
     }
 }
@@ -1040,15 +1129,9 @@ impl pingora::services::Service for McpRefreshService {
                                                 "拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范",
                                                 service_id
                                             );
-                                            let tools_arc: Vec<
-                                                Arc<galax_mcp::McpRouteMetaInfo>,
-                                            > = tools.into_iter().map(Arc::new).collect();
-
-                                            // 复用 rcu 封装:CAS 只替换 mcp_registry 维度,
-                                            // 避免与 apply_dynamic 并发覆盖(问题 1)
                                             gateway_ref.update_mcp_service_tools(
                                                 &service_id,
-                                                tools_arc,
+                                                tools,
                                             );
                                         }
                                         Err(e) => {
@@ -1482,5 +1565,25 @@ mod tests {
         );
         // 聚合入口(/mcp-servers 与 /mcp-servers/)的可达性由 request_filter 前缀补漏保证,
         // 不依赖 matchit catch-all 是否匹配前缀本身(matchit 版本行为差异)
+    }
+
+    #[test]
+    fn test_validate_remote_url_ssrf() {
+        // 应该被拦截的恶意/私有 URL
+        assert!(validate_remote_url_ssrf("http://127.0.0.1/openapi.json").is_err());
+        assert!(validate_remote_url_ssrf("http://localhost/openapi.json").is_err());
+        assert!(validate_remote_url_ssrf("http://10.0.1.5/openapi.json").is_err());
+        assert!(validate_remote_url_ssrf("http://172.16.0.1/openapi.json").is_err());
+        assert!(validate_remote_url_ssrf("http://192.168.1.1/openapi.json").is_err());
+        assert!(validate_remote_url_ssrf("http://169.254.169.254/latest/meta-data").is_err());
+        // 进制/格式变种绕过拦截
+        assert!(validate_remote_url_ssrf("http://2130706433/openapi.json").is_err()); // 127.0.0.1 十进制
+        assert!(validate_remote_url_ssrf("http://[::ffff:127.0.0.1]/openapi.json").is_err()); // IPv4-mapped
+
+        // 非 http/https 协议
+        assert!(validate_remote_url_ssrf("ftp://example.com/openapi.json").is_err());
+
+        // 合法公网 URL (注意:若无网络连通性,to_socket_addrs 无法解析不会拦截合规公网 IP 声明)
+        assert!(validate_remote_url_ssrf("https://8.8.8.8/openapi.json").is_ok());
     }
 }

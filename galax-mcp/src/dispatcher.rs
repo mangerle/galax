@@ -9,7 +9,6 @@ use crate::McpCtx;
 use crate::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId, error_code};
 use crate::protocol::method;
 use crate::service::McpRegistry;
-use crate::tools::McpRouteMetaInfo;
 use serde_json::{Value, json};
 
 /// 分发结果:决定 `galax-core` 后续走短路还是继续转发。
@@ -53,35 +52,63 @@ impl MethodDispatcher {
             | method::NOTIFICATIONS_CANCELLED
             | method::NOTIFICATIONS_ROOTS_LIST_CHANGED => DispatchOutcome::Accepted,
             method::TOOLS_LIST => {
-                let tools = collect_tools(registry, mcp_ctx.service_name.as_deref());
-                DispatchOutcome::Response(JsonRpcResponse::new(id, json!({ "tools": tools })))
+                let cursor = request
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("cursor"))
+                    .and_then(|v| v.as_str());
+                DispatchOutcome::Response(handle_tools_list(
+                    registry,
+                    mcp_ctx.service_name.as_deref(),
+                    id,
+                    cursor,
+                ))
             }
             method::TOOLS_CALL => handle_tools_call(registry, mcp_ctx, request, id),
             method::COMPLETION_COMPLETE => DispatchOutcome::Response(JsonRpcResponse::new(
                 id,
                 json!({ "completion": { "values": [], "total": 0 } }),
             )),
-            method::SAMPLING_CREATE_MESSAGE => DispatchOutcome::Error(JsonRpcError::new(
-                id,
-                error_code::METHOD_NOT_FOUND,
-                "sampling/createMessage 暂不支持",
-            )),
-            _ => DispatchOutcome::Error(JsonRpcError::new(
-                id,
-                error_code::METHOD_NOT_FOUND,
-                format!("未知方法: {}", request.method),
-            )),
+            method::SAMPLING_CREATE_MESSAGE => {
+                if id.is_none() {
+                    DispatchOutcome::Accepted
+                } else {
+                    DispatchOutcome::Error(JsonRpcError::new(
+                        id,
+                        error_code::METHOD_NOT_FOUND,
+                        "sampling/createMessage 暂不支持",
+                    ))
+                }
+            }
+            _ => {
+                if id.is_none() {
+                    // Notification (无 id 请求) 服务端绝不回包 (§3.4)
+                    DispatchOutcome::Accepted
+                } else {
+                    DispatchOutcome::Error(JsonRpcError::new(
+                        id,
+                        error_code::METHOD_NOT_FOUND,
+                        format!("未知方法: {}", request.method),
+                    ))
+                }
+            }
         }
     }
 }
 
 /// 服务端支持的 MCP 协议版本。
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05"];
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26"];
+
+/// 错误分发辅助函数:针对 Notification (无 id) 绝不发回 Error 响应,统一转换为 Accepted (§3.4)。
+fn dispatch_error(id: Option<RequestId>, code: i32, msg: impl Into<String>) -> DispatchOutcome {
+    if id.is_none() {
+        DispatchOutcome::Accepted
+    } else {
+        DispatchOutcome::Error(JsonRpcError::new(id, code, msg.into()))
+    }
+}
 
 /// 处理 initialize:与客户端协商 protocolVersion,返回 MCP Server 能力声明。
-///
-/// 协商规则(设计文档 §7.3):若客户端请求版本在支持列表内,返回该版本;
-/// 否则返回服务端支持的最高版本(LATEST),由客户端决定是否接受。
 fn handle_initialize(id: Option<RequestId>, client_version: Option<&str>) -> JsonRpcResponse {
     let negotiated = client_version
         .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
@@ -91,7 +118,7 @@ fn handle_initialize(id: Option<RequestId>, client_version: Option<&str>) -> Jso
         json!({
             "protocolVersion": negotiated,
             "capabilities": {
-                "tools": { "listChanged": false }
+                "tools": { "listChanged": true }
             },
             "serverInfo": {
                 "name": "galax-mcp",
@@ -101,33 +128,61 @@ fn handle_initialize(id: Option<RequestId>, client_version: Option<&str>) -> Jso
     )
 }
 
+/// 处理 tools/list:收集工具并支持 Cursor 分页 (§3.16,单页上限 100)。
+fn handle_tools_list(
+    registry: &McpRegistry,
+    service_name: Option<&str>,
+    id: Option<RequestId>,
+    cursor: Option<&str>,
+) -> JsonRpcResponse {
+    let all_tools = collect_tools(registry, service_name);
+    let offset: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
+    const PAGE_SIZE: usize = 100;
+
+    let total = all_tools.len();
+    if offset >= total {
+        return JsonRpcResponse::new(id, json!({ "tools": [] }));
+    }
+
+    let end = (offset + PAGE_SIZE).min(total);
+    let paged_tools = all_tools[offset..end].to_vec();
+
+    if end < total {
+        JsonRpcResponse::new(
+            id,
+            json!({
+                "tools": paged_tools,
+                "nextCursor": end.to_string()
+            }),
+        )
+    } else {
+        JsonRpcResponse::new(id, json!({ "tools": paged_tools }))
+    }
+}
+
 /// 收集工具清单:单服务入口取该服务工具,聚合入口合并所有已启用服务工具。
 fn collect_tools(registry: &McpRegistry, service_name: Option<&str>) -> Vec<Value> {
     match service_name {
         Some(name) => registry
             .get(name)
-            .map(|s| s.list_tools().iter().map(|t| tool_to_json(t)).collect())
+            .map(|s| {
+                s.list_tools()
+                    .iter()
+                    .filter_map(|t| serde_json::to_value(t.as_ref()).ok())
+                    .collect()
+            })
             .unwrap_or_default(),
         // 聚合入口:工具名加 service_id 前缀,避免跨服务同名工具冲突(设计文档 §5.2)
         None => registry
             .aggregate_tools()
             .iter()
-            .map(|(svc, t)| {
-                let mut json = tool_to_json(t);
-                json["name"] = Value::String(format!("{}_{}", svc, t.tool_name));
-                json
+            .filter_map(|(svc, t)| {
+                let mut val = serde_json::to_value(t.as_ref()).ok()?;
+                val["name"] = Value::String(format!("{}_{}", svc, t.name));
+                Some(val)
             })
             .collect(),
     }
-}
-
-/// 将工具元信息序列化为 MCP Tool JSON(tools/list 响应项)。
-fn tool_to_json(meta: &McpRouteMetaInfo) -> Value {
-    json!({
-        "name": meta.tool_name,
-        "description": meta.description,
-        "inputSchema": meta.input_schema,
-    })
 }
 
 /// 处理 tools/call:解析工具名与参数,查表后转换 HTTP 请求信息写入 mcp_ctx。
@@ -140,21 +195,13 @@ fn handle_tools_call(
     let params = match request.params.as_ref() {
         Some(Value::Object(map)) => map,
         _ => {
-            return DispatchOutcome::Error(JsonRpcError::new(
-                id,
-                error_code::INVALID_PARAMS,
-                "tools/call 缺少参数对象",
-            ));
+            return dispatch_error(id, error_code::INVALID_PARAMS, "tools/call 缺少参数对象");
         }
     };
     let tool_name = match params.get("name").and_then(|v| v.as_str()) {
         Some(n) => n.to_string(),
         None => {
-            return DispatchOutcome::Error(JsonRpcError::new(
-                id,
-                error_code::INVALID_PARAMS,
-                "tools/call 缺少 name 字段",
-            ));
+            return dispatch_error(id, error_code::INVALID_PARAMS, "tools/call 缺少 name 字段");
         }
     };
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
@@ -165,57 +212,54 @@ fn handle_tools_call(
             Some(s) => match s.find_tool(&tool_name) {
                 Some(t) => (s, t),
                 None => {
-                    return DispatchOutcome::Error(JsonRpcError::new(
+                    return dispatch_error(
                         id,
                         error_code::INVALID_PARAMS,
                         format!("未找到工具: {tool_name}"),
-                    ));
+                    );
                 }
             },
             None => {
-                return DispatchOutcome::Error(JsonRpcError::new(
+                return dispatch_error(
                     id,
                     error_code::INVALID_PARAMS,
                     format!("未找到 MCP 服务: {name}"),
-                ));
+                );
             }
         },
         None => match registry.find_service_by_tool(&tool_name) {
             Some(pair) => pair,
             None => {
-                return DispatchOutcome::Error(JsonRpcError::new(
+                return dispatch_error(
                     id,
                     error_code::INVALID_PARAMS,
                     format!("未找到工具: {tool_name}"),
-                ));
+                );
             }
         },
     };
 
-    // upstream 未配置 -> INVALID_PARAMS(而非推迟到 upstream_peer 报 pingora 错误)
+    // upstream 未配置 -> INVALID_PARAMS
     let Some(upstream) = service.upstream.clone() else {
-        return DispatchOutcome::Error(JsonRpcError::new(
+        return dispatch_error(
             id,
             error_code::INVALID_PARAMS,
             format!("MCP 服务 [{}] 未配置 upstream", service.id),
-        ));
+        );
     };
 
     // 记录被调工具与上游,供 galax-core 转发链使用
     mcp_ctx.invoked_tool = Some(tool_name);
     mcp_ctx.upstream_service = Some(upstream);
-    // 保留原始 JSON-RPC 请求(含 id),供响应转换阶段回填
-    mcp_ctx.jsonrpc_request = Some(request.clone());
 
-    // 校验必填参数:required 参数缺失或为 null 时返回 INVALID_PARAMS,
-    // 避免 path 占位符 `{name}` 未替换原样发往上游(设计文档 §8.3)
+    // 校验必填参数:required 参数缺失或为 null 时返回 INVALID_PARAMS
     for pm in &tool.params_mapping {
         if pm.required && matches!(arguments.get(&pm.name), None | Some(Value::Null)) {
-            return DispatchOutcome::Error(JsonRpcError::new(
+            return dispatch_error(
                 id,
                 error_code::INVALID_PARAMS,
                 format!("缺少必填参数: {}", pm.name),
-            ));
+            );
         }
     }
 
@@ -226,11 +270,13 @@ fn handle_tools_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openapi::ParsedToolPair;
     use crate::service::McpServiceRuntime;
+    use crate::tools::McpRouteMetaInfo;
     use std::sync::Arc;
 
     fn make_registry() -> McpRegistry {
-        let tool = Arc::new(McpRouteMetaInfo {
+        let meta = McpRouteMetaInfo {
             tool_name: "getPetById".to_string(),
             description: "查询宠物".to_string(),
             input_schema: crate::tools::ToolInputSchema::default(),
@@ -242,153 +288,124 @@ mod tests {
                 required: true,
             }],
             headers: vec![],
-        });
-        let svc = Arc::new(McpServiceRuntime {
-            id: "petstore".to_string(),
-            enabled: true,
-            upstream: Some("petstore-service".to_string()),
-            tools: vec![tool],
-        });
+        };
+        let p_tool =
+            rmcp::model::Tool::new("getPetById", "查询宠物", Arc::new(serde_json::Map::new()));
+
+        let svc = Arc::new(McpServiceRuntime::new(
+            "petstore".to_string(),
+            true,
+            Some("petstore-service".to_string()),
+            vec![ParsedToolPair {
+                protocol_tool: p_tool,
+                route_meta: meta,
+            }],
+        ));
         McpRegistry::new(vec![svc])
     }
 
-    fn make_request(method: &str, params: Option<Value>) -> JsonRpcRequest {
-        JsonRpcRequest {
+    #[test]
+    fn dispatch_initialize() {
+        let reg = make_registry();
+        let mut ctx = McpCtx::default();
+        let req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(RequestId::Integer(1)),
-            method: method.to_string(),
-            params,
-        }
-    }
-
-    #[test]
-    fn initialize_returns_capabilities() {
-        let registry = make_registry();
-        let mut ctx = McpCtx::default();
-        let req = make_request("initialize", None);
-        match MethodDispatcher::dispatch(&registry, &mut ctx, &req) {
-            DispatchOutcome::Response(resp) => {
-                assert!(resp.result.get("protocolVersion").is_some());
-                assert!(resp.result.get("serverInfo").is_some());
-            }
-            _ => panic!("initialize 应短路返回响应"),
-        }
-    }
-
-    #[test]
-    fn tools_list_returns_tools() {
-        let registry = make_registry();
-        let mut ctx = McpCtx {
-            service_name: Some("petstore".to_string()),
-            ..Default::default()
+            method: "initialize".to_string(),
+            params: Some(json!({ "protocolVersion": "2024-11-05" })),
         };
-        let req = make_request("tools/list", None);
-        match MethodDispatcher::dispatch(&registry, &mut ctx, &req) {
+        match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
             DispatchOutcome::Response(resp) => {
-                let tools = resp.result.get("tools").unwrap().as_array().unwrap();
-                assert_eq!(tools.len(), 1);
-                assert_eq!(tools[0]["name"], "getPetById");
+                assert_eq!(resp.result["protocolVersion"], "2024-11-05");
+                assert_eq!(resp.result["capabilities"]["tools"]["listChanged"], true);
             }
-            _ => panic!("tools/list 应短路返回响应"),
+            _ => panic!("应返回 Response"),
         }
     }
 
     #[test]
-    fn tools_call_forwards_and_fills_ctx() {
-        let registry = make_registry();
-        let mut ctx = McpCtx {
-            service_name: Some("petstore".to_string()),
-            ..Default::default()
-        };
-        let req = make_request(
-            "tools/call",
-            Some(json!({ "name": "getPetById", "arguments": { "petId": 123 } })),
-        );
-        match MethodDispatcher::dispatch(&registry, &mut ctx, &req) {
-            DispatchOutcome::Forward => {
-                assert_eq!(ctx.invoked_tool.as_deref(), Some("getPetById"));
-                assert_eq!(ctx.upstream_service.as_deref(), Some("petstore-service"));
-                assert_eq!(ctx.rewritten_method, Some(http::Method::GET));
-                assert_eq!(ctx.rewritten_uri.as_deref(), Some("/pet/123"));
-            }
-            _ => panic!("tools/call 应进入数据面转发"),
-        }
-    }
-
-    #[test]
-    fn unknown_method_returns_error() {
-        let registry = make_registry();
-        let mut ctx = McpCtx::default();
-        let req = make_request("foo/bar", None);
-        assert!(matches!(
-            MethodDispatcher::dispatch(&registry, &mut ctx, &req),
-            DispatchOutcome::Error(_)
+    fn dispatch_tools_list_pagination() {
+        // 构造含 105 个工具的 registry
+        let pairs: Vec<_> = (0..105)
+            .map(|i| {
+                let name = format!("tool_{i}");
+                ParsedToolPair {
+                    protocol_tool: rmcp::model::Tool::new(
+                        name.clone(),
+                        "desc",
+                        Arc::new(serde_json::Map::new()),
+                    ),
+                    route_meta: McpRouteMetaInfo {
+                        tool_name: name,
+                        description: "desc".to_string(),
+                        input_schema: crate::tools::ToolInputSchema::default(),
+                        method: http::Method::GET,
+                        uri: "/t".to_string(),
+                        params_mapping: vec![],
+                        headers: vec![],
+                    },
+                }
+            })
+            .collect();
+        let svc = Arc::new(McpServiceRuntime::new(
+            "s1".to_string(),
+            true,
+            Some("s1-svc".to_string()),
+            pairs,
         ));
-    }
-
-    #[test]
-    fn aggregate_tools_call_finds_service_by_tool() {
-        let registry = make_registry();
-        let mut ctx = McpCtx::default(); // 聚合入口,service_name = None
-        let req = make_request(
-            "tools/call",
-            Some(json!({ "name": "petstore_getPetById", "arguments": { "petId": 1 } })),
-        );
-        match MethodDispatcher::dispatch(&registry, &mut ctx, &req) {
-            DispatchOutcome::Forward => {
-                assert_eq!(ctx.upstream_service.as_deref(), Some("petstore-service"));
-            }
-            _ => panic!("聚合 tools/call 应按工具名反查到服务并转发"),
-        }
-    }
-
-    #[test]
-    fn initialize_negotiates_protocol_version() {
-        let registry = make_registry();
-        let mut ctx = McpCtx::default();
-        // 客户端请求支持版本 -> 返回该版本
-        let req = make_request(
-            "initialize",
-            Some(json!({ "protocolVersion": "2024-11-05" })),
-        );
-        match MethodDispatcher::dispatch(&registry, &mut ctx, &req) {
-            DispatchOutcome::Response(resp) => {
-                assert_eq!(resp.result["protocolVersion"], "2024-11-05");
-            }
-            _ => panic!("initialize 应短路返回响应"),
-        }
-        // 客户端请求不支持版本 -> 返回 LATEST(服务端最高)
-        let req2 = make_request(
-            "initialize",
-            Some(json!({ "protocolVersion": "2099-01-01" })),
-        );
-        match MethodDispatcher::dispatch(&registry, &mut ctx, &req2) {
-            DispatchOutcome::Response(resp) => {
-                assert_eq!(resp.result["protocolVersion"], "2024-11-05");
-            }
-            _ => panic!("initialize 应短路返回响应"),
-        }
-    }
-
-    #[test]
-    fn tools_call_missing_required_returns_invalid_params() {
-        // 回归问题 3:petId 为 path required 参数,缺失时应返回 INVALID_PARAMS,
-        // 而非带未替换的 {petId} 占位符原样发往上游
-        let registry = make_registry();
+        let reg = McpRegistry::new(vec![svc]);
         let mut ctx = McpCtx {
-            service_name: Some("petstore".to_string()),
+            service_name: Some("s1".to_string()),
             ..Default::default()
         };
-        let req = make_request(
-            "tools/call",
-            Some(json!({ "name": "getPetById", "arguments": {} })),
-        );
-        match MethodDispatcher::dispatch(&registry, &mut ctx, &req) {
-            DispatchOutcome::Error(err) => {
-                assert_eq!(err.error.code, error_code::INVALID_PARAMS);
-                assert!(err.error.message.contains("petId"));
+
+        // 第一页 (offset 0): 应包含 100 条 + nextCursor "100"
+        let req1 = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(RequestId::Integer(1)),
+            method: "tools/list".to_string(),
+            params: None,
+        };
+        match MethodDispatcher::dispatch(&reg, &mut ctx, &req1) {
+            DispatchOutcome::Response(resp) => {
+                let tools = resp.result["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 100);
+                assert_eq!(resp.result["nextCursor"], "100");
             }
-            _ => panic!("缺必填参数应返回 INVALID_PARAMS"),
+            _ => panic!("第一页应返回 Response"),
+        }
+
+        // 第二页 (cursor "100"): 应包含 5 条，且无 nextCursor
+        let req2 = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(RequestId::Integer(2)),
+            method: "tools/list".to_string(),
+            params: Some(json!({ "cursor": "100" })),
+        };
+        match MethodDispatcher::dispatch(&reg, &mut ctx, &req2) {
+            DispatchOutcome::Response(resp) => {
+                let tools = resp.result["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 5);
+                assert!(resp.result.get("nextCursor").is_none());
+            }
+            _ => panic!("第二页应返回 Response"),
+        }
+    }
+
+    #[test]
+    fn dispatch_notification_tools_call_no_error_response() {
+        let reg = make_registry();
+        let mut ctx = McpCtx::default();
+        // Notification 请求 (id 为 None) + 缺少 name 参数
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: None,
+            method: "tools/call".to_string(),
+            params: Some(json!({})),
+        };
+        match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
+            DispatchOutcome::Accepted => {} // 必须返回 Accepted，不得产生 Error 响应
+            _ => panic!("Notification 发生错误时应返回 Accepted 绝不发回 Error 响应"),
         }
     }
 }

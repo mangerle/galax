@@ -34,7 +34,7 @@ pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoRe
         .iter()
         .map(|svc| {
             let (tool_count, healthy, error_msg) = if let Some(rt) = runtime_services.get(&svc.id) {
-                (rt.tools.len(), rt.enabled, None)
+                (rt.tools_count(), rt.enabled, None)
             } else {
                 (0, false, Some("未就绪或解析规范文件失败".to_string()))
             };
@@ -183,8 +183,8 @@ pub async fn get_mcp_service_tools(
             }
 
             let items: Vec<ToolFrontendItem> = rt
-                .tools
-                .iter()
+                .meta_map()
+                .values()
                 .map(|tool| ToolFrontendItem {
                     name: tool.tool_name.clone(),
                     description: tool.description.clone(),

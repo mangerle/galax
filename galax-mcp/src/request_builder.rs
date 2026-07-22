@@ -64,6 +64,42 @@ impl RequestBuilder {
             }
         }
 
+        // 请求体:POST/PUT/PATCH/DELETE 携带 Body 参数组装的 JSON,其余方法置空
+        const METHODS_WITH_BODY: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
+        if METHODS_WITH_BODY.contains(&tool.method.as_str()) {
+            if body_map.is_empty() {
+                mcp_ctx.rewritten_body = Some(Bytes::new());
+                mcp_ctx.new_body_len = Some(0);
+            } else {
+                let body_value = if body_map.len() == 1 && body_map.contains_key("body") {
+                    body_map.remove("body").unwrap_or_default()
+                } else {
+                    Value::Object(body_map)
+                };
+                match serde_json::to_vec(&body_value) {
+                    Ok(body_bytes) => {
+                        let bytes = Bytes::from(body_bytes);
+                        mcp_ctx.new_body_len = Some(bytes.len());
+                        mcp_ctx.rewritten_body = Some(bytes);
+                        // 自动注入 Content-Type: application/json (若无) (§4.1)
+                        if !headers
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                        {
+                            headers
+                                .push(("Content-Type".to_string(), "application/json".to_string()));
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("序列化 MCP 请求体失败 [工具: {}]: {e}", tool.tool_name);
+                    }
+                }
+            }
+        } else {
+            mcp_ctx.rewritten_body = Some(Bytes::new());
+            mcp_ctx.new_body_len = Some(0);
+        }
+
         let uri = if query.is_empty() {
             path
         } else {
@@ -73,22 +109,6 @@ impl RequestBuilder {
         mcp_ctx.rewritten_uri = Some(uri);
         if !headers.is_empty() {
             mcp_ctx.rewritten_headers = Some(headers);
-        }
-
-        // 请求体:POST/PUT/PATCH/DELETE 携带 Body 参数组装的 JSON,其余方法置空
-        const METHODS_WITH_BODY: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
-        if METHODS_WITH_BODY.contains(&tool.method.as_str()) {
-            if body_map.is_empty() {
-                mcp_ctx.rewritten_body = Some(Bytes::new());
-                mcp_ctx.new_body_len = Some(0);
-            } else if let Ok(body_bytes) = serde_json::to_vec(&Value::Object(body_map)) {
-                let bytes = Bytes::from(body_bytes);
-                mcp_ctx.new_body_len = Some(bytes.len());
-                mcp_ctx.rewritten_body = Some(bytes);
-            }
-        } else {
-            mcp_ctx.rewritten_body = Some(Bytes::new());
-            mcp_ctx.new_body_len = Some(0);
         }
     }
 }
@@ -200,6 +220,17 @@ mod tests {
         assert!(uri.starts_with("/pets?"));
         assert!(uri.contains("status=available"));
         assert!(uri.contains("limit=10"));
+    }
+
+    #[test]
+    fn raw_array_body_unwrapped() {
+        let mut ctx = McpCtx::default();
+        let tool = meta(Method::POST, "/tags", vec![pm("body", ParamLocation::Body)]);
+        let args = serde_json::json!({ "body": ["tag1", "tag2"] });
+        RequestBuilder::build(&mut ctx, &tool, &args);
+        let body_bytes = ctx.rewritten_body.as_ref().unwrap();
+        let body_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+        assert_eq!(body_json, serde_json::json!(["tag1", "tag2"]));
     }
 
     #[test]

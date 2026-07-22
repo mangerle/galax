@@ -3,11 +3,12 @@
 //! 由 `galax-core` 在构建 `GatewayState` 时,从 `McpServiceConfig` + OpenAPI 解析结果
 //! 装配,随 `ArcSwap` 热更新。分发器与 `galax-core` 转发链通过本类型查询工具与上游。
 
+use crate::openapi::ParsedToolPair;
 use crate::tools::McpRouteMetaInfo;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// 单个 MCP 服务的运行时实体:工具表 + 关联上游服务名。
+/// 单个 MCP 服务的运行时实体:协议模型工具表 + 数据面元数据 HashMap 索引 + 关联上游服务名。
 #[derive(Debug, Clone)]
 pub struct McpServiceRuntime {
     /// 服务唯一标识(= `mcp_service.id`)。
@@ -16,26 +17,77 @@ pub struct McpServiceRuntime {
     pub enabled: bool,
     /// tools/call 转发的上游服务名(对应 Galax 服务发现/LB 注册的服务名)。
     pub upstream: Option<String>,
-    /// 从 OpenAPI 生成的工具表。
-    pub tools: Vec<Arc<McpRouteMetaInfo>>,
+    /// 暴露给 MCP tools/list 和控制台的协议模型列表。
+    pub protocol_tools: Vec<Arc<rmcp::model::Tool>>,
+    /// 内部 tools/call 转发使用的元数据索引表 (以净化后的 tool_name 为 key)。
+    pub meta_map: HashMap<String, Arc<McpRouteMetaInfo>>,
 }
 
 impl McpServiceRuntime {
-    /// 按工具名查找工具元信息。
-    pub fn find_tool(&self, name: &str) -> Option<&Arc<McpRouteMetaInfo>> {
-        self.tools.iter().find(|t| t.tool_name == name)
+    /// 从解析得到的双重产物列表构造运行时实体。
+    pub fn new(
+        id: String,
+        enabled: bool,
+        upstream: Option<String>,
+        pairs: Vec<ParsedToolPair>,
+    ) -> Self {
+        let mut protocol_tools = Vec::with_capacity(pairs.len());
+        let mut meta_map = HashMap::with_capacity(pairs.len());
+
+        for pair in pairs {
+            let p_tool = Arc::new(pair.protocol_tool);
+            let r_meta = Arc::new(pair.route_meta);
+            protocol_tools.push(p_tool);
+            meta_map.insert(r_meta.tool_name.clone(), r_meta);
+        }
+
+        Self {
+            id,
+            enabled,
+            upstream,
+            protocol_tools,
+            meta_map,
+        }
     }
 
-    /// 返回工具列表(用于 tools/list 响应)。
-    pub fn list_tools(&self) -> &[Arc<McpRouteMetaInfo>] {
-        &self.tools
+    /// 更新/替换服务持有的工具集合。
+    pub fn update_tools(&mut self, pairs: Vec<ParsedToolPair>) {
+        let mut protocol_tools = Vec::with_capacity(pairs.len());
+        let mut meta_map = HashMap::with_capacity(pairs.len());
+
+        for pair in pairs {
+            let p_tool = Arc::new(pair.protocol_tool);
+            let r_meta = Arc::new(pair.route_meta);
+            protocol_tools.push(p_tool);
+            meta_map.insert(r_meta.tool_name.clone(), r_meta);
+        }
+
+        self.protocol_tools = protocol_tools;
+        self.meta_map = meta_map;
+    }
+
+    /// 按工具名查找工具转发元信息 (O(1) 检索)。
+    pub fn find_tool(&self, name: &str) -> Option<&Arc<McpRouteMetaInfo>> {
+        self.meta_map.get(name)
+    }
+
+    /// 返回协议工具列表(用于 tools/list 响应)。
+    pub fn list_tools(&self) -> &[Arc<rmcp::model::Tool>] {
+        &self.protocol_tools
+    }
+
+    /// 返回服务持有的工具数量。
+    pub fn tools_count(&self) -> usize {
+        self.protocol_tools.len()
+    }
+
+    /// 返回工具元信息映射。
+    pub fn meta_map(&self) -> &HashMap<String, Arc<McpRouteMetaInfo>> {
+        &self.meta_map
     }
 }
 
 /// MCP 服务注册表:按服务名索引的运行时实体集合,支持聚合查询。
-///
-/// 聚合入口(`/mcp-servers`)将所有已启用服务的工具合并暴露,tools/call 时
-/// 按工具名反查所属服务,自动分发到对应后端(详见设计文档 §5.2)。
 #[derive(Debug, Default, Clone)]
 pub struct McpRegistry {
     services: HashMap<String, Arc<McpServiceRuntime>>,
@@ -62,19 +114,16 @@ impl McpRegistry {
 
     /// 聚合所有已启用服务的工具(用于聚合入口 tools/list)。
     ///
-    /// 返回 `(service_id, tool)` 序列,供调用方在 tools/call 时反查所属服务。
-    pub fn aggregate_tools(&self) -> Vec<(&str, &Arc<McpRouteMetaInfo>)> {
+    /// 返回 `(service_id, tool)` 序列。
+    pub fn aggregate_tools(&self) -> Vec<(&str, &Arc<rmcp::model::Tool>)> {
         self.services
             .values()
             .filter(|s| s.enabled)
-            .flat_map(|s| s.tools.iter().map(move |t| (s.id.as_str(), t)))
+            .flat_map(|s| s.protocol_tools.iter().map(move |t| (s.id.as_str(), t)))
             .collect()
     }
 
-    /// 聚合查找:按聚合工具名(形如 `{service_id}_{tool}`)反查所属服务与工具。
-    ///
-    /// 用于聚合入口 tools/call 分发:聚合 tools/list 的工具名带 service_id 前缀,
-    /// 此处按前缀解析到对应服务,再定位工具,避免跨服务同名工具冲突。详见设计文档 §5.2。
+    /// 聚合查找:按聚合工具名(形如 `{service_id}_{tool}`)反查所属服务与工具元信息。
     pub fn find_service_by_tool(
         &self,
         full_name: &str,

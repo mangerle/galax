@@ -16,8 +16,10 @@ pub struct SseEvent {
     pub session_id: String,
     /// 事件类型(如 "endpoint"、"message"),为 `None` 时为默认事件。
     pub event: Option<&'static str>,
-    /// 事件数据(JSON-RPC payload 或端点 URL)。
+    /// 事件数据(JSON-RPC payload 或端点 URL 或注释文本)。
     pub data: String,
+    /// 是否为注释帧 (以 `:` 开头,用于 SSE 心跳保活)。
+    pub is_comment: bool,
 }
 
 impl SseEvent {
@@ -31,6 +33,7 @@ impl SseEvent {
             session_id: session_id.into(),
             event: Some(event),
             data: data.into(),
+            is_comment: false,
         }
     }
 
@@ -40,12 +43,34 @@ impl SseEvent {
             session_id: session_id.into(),
             event: None,
             data: data.into(),
+            is_comment: false,
+        }
+    }
+
+    /// 构造注释帧 (如 `: ping\r\n\r\n`),用于 SSE 连接保活。
+    pub fn new_comment(session_id: impl Into<String>, comment: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            event: None,
+            data: comment.into(),
+            is_comment: true,
         }
     }
 
     /// 序列化为 SSE 帧字节，支持多行 data（按 W3C SSE 规范每一行都需要有 `data:` 前缀）。
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
+        if self.is_comment {
+            if self.data.is_empty() {
+                buf.extend_from_slice(b":\r\n\r\n");
+            } else {
+                for line in self.data.lines() {
+                    buf.extend_from_slice(format!(": {line}\r\n").as_bytes());
+                }
+                buf.extend_from_slice(b"\r\n");
+            }
+            return buf;
+        }
         if let Some(ty) = self.event {
             buf.extend_from_slice(format!("event: {ty}\r\n").as_bytes());
         }

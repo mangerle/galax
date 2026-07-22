@@ -2,6 +2,7 @@
 
 pub mod engine;
 pub mod error;
+pub mod mcp;
 pub mod metrics;
 pub mod tls;
 
@@ -11,7 +12,6 @@ pub use tls::{GatewayTlsAcceptor, TlsCertificateManager};
 
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use async_trait::async_trait;
-use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 
 use galax_plugin::GatewayPlugin;
 use galax_router::{Route, TimeoutConfig, UpstreamTarget};
@@ -23,9 +23,6 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// SSE 会话空闲超时:无消息到达即关闭,清理半开连接(设计文档 §10.3,默认 30 分钟)。
-const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 fn record_request(route: &str, method: &str, status: u16) {
     let mut buf = itoa::Buffer::new();
@@ -50,7 +47,7 @@ impl ProxyHttp for Gateway {
             short_circuited: false,
             is_websocket: false,
             ws_active_counted: false,
-            mcp: None,
+            protocol_state: None,
             request_body_bytes: 0,
             response_body_bytes: 0,
         }
@@ -63,8 +60,8 @@ impl ProxyHttp for Gateway {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<Box<HttpPeer>> {
         // MCP 数据面:从 ctx.mcp 取上游,不依赖 matched_route(聚合入口无 route 命中)
-        if let Some(mcp) = &ctx.mcp {
-            let raw_service_name = mcp
+        if let Some(state) = mcp::get_mcp_state(ctx) {
+            let raw_service_name = state
                 .upstream_service
                 .clone()
                 .ok_or_else(|| pingora::Error::new_str("McpUpstreamMissing"))?;
@@ -228,8 +225,6 @@ impl ProxyHttp for Gateway {
         }
 
         // == MCP 协议层统一处理 ==
-        // 先执行前置插件链(含鉴权),再 MCP 分流:控制面也受插件治理(问题 5),
-        // 且插件看到的是原始 MCP 路径而非 tools/call 改写后的上游路径(问题 12)。
         if matches!(route.target, UpstreamTarget::Mcp) {
             if let Some(plugins) = state.plugin_cache.get(&route.id) {
                 ctx.plugins = Some(plugins.clone());
@@ -237,10 +232,10 @@ impl ProxyHttp for Gateway {
                     return Ok(true); // 插件短路
                 }
             }
-            if self.handle_mcp_request(session, ctx).await? {
-                return Ok(true); // 控制面短路
+            if mcp::McpProtocolAdapter::handle_mcp_request(self, session, ctx).await? {
+                return Ok(true); // 控制面/短路响应
             }
-            return Ok(false); // 数据面:已改写 method/uri,继续转发
+            return Ok(false); // 数据面:继续转发向 upstream
         }
 
         // 普通路由:串联执行前置插件(将查到的插件链缓存入 ctx.plugins 中以供后续阶段复用,避免重复 load)
@@ -279,21 +274,15 @@ impl ProxyHttp for Gateway {
         // MCP 数据面:响应体会被 response_body_filter 转换为 JSON-RPC,长度变化,
         // 移除上游 Content-Length 改用 chunked 编码,避免长度不匹配(设计文档 §6.3 第 7 步)。
         // SSE 数据面另将状态码改为 202(POST 回 202,响应经 SSE 流下发,设计文档 §5.3)。
-        if let Some(mcp) = ctx.mcp.as_mut() {
+        if let Some(state) = mcp::get_mcp_state(ctx) {
             if let Some(ct) = upstream_response
                 .headers
                 .get("Content-Type")
                 .and_then(|v| v.to_str().ok())
             {
-                mcp.upstream_content_type = Some(ct.to_string());
+                state.upstream_content_type = Some(ct.to_string());
             }
-            if mcp.session_id.is_some() {
-                let _ = upstream_response.set_status(202);
-            } else {
-                let _ = upstream_response.set_status(200);
-            }
-            upstream_response.remove_header(&CONTENT_LENGTH);
-            let _ = upstream_response.insert_header(TRANSFER_ENCODING, "chunked");
+            mcp::McpProtocolAdapter::handle_response_filter(state, upstream_response);
         }
         // WebSocket 升级成功(101)时计入 WS 活跃连接,logging 阶段据此 dec
         if ctx.is_websocket && ctx.upstream_status == Some(101) && !ctx.ws_active_counted {
@@ -378,8 +367,9 @@ impl ProxyHttp for Gateway {
     where
         Self::CTX: Send + Sync,
     {
-        let target_service = if let Some(mcp) = ctx.mcp.as_ref() {
-            mcp.upstream_service
+        let target_service = if let Some(state) = mcp::get_mcp_state(ctx) {
+            state
+                .upstream_service
                 .clone()
                 .unwrap_or_else(|| "mcp".to_string())
         } else {
@@ -431,15 +421,21 @@ impl ProxyHttp for Gateway {
             .inc();
         ctx.upstream_status = Some(status_code);
 
-        if let Some(mcp) = &ctx.mcp {
-            let id = mcp.jsonrpc_request.as_ref().and_then(|r| r.id.clone());
+        if let Some(state) = mcp::get_mcp_state(ctx) {
+            let id = state.request_id.clone();
             let err = galax_mcp::JsonRpcError::new(
                 id,
                 galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
                 err_msg.clone(),
             );
-            if let Some(ref sid) = mcp.session_id {
-                self.sse_push(&self.session_registry, sid, &err);
+            if state.transport_mode == mcp::TransportMode::Sse {
+                if let Some(ref sid) = state.session_id {
+                    let data = serde_json::to_string(&err).unwrap_or_default();
+                    let event = galax_mcp::SseEvent::new_event(sid, "message", &data);
+                    if let Some(tx) = self.session_registry.get(sid) {
+                        let _ = tx.try_send(event);
+                    }
+                }
                 let _ = respond_short_circuit(session, 202, "", None).await;
             } else {
                 let err_body = serde_json::to_string(&err).unwrap_or_default();
@@ -458,8 +454,6 @@ impl ProxyHttp for Gateway {
     }
 
     /// 请求体过滤:MCP 数据面用 tools/call 转换出的请求体替换下游原始 body(设计文档 §6.3 第 4 步)。
-    ///
-    /// 普通流量(`ctx.mcp` 为 `None`)透传,不影响现有行为。
     async fn request_body_filter(
         &self,
         session: &mut Session,
@@ -467,8 +461,7 @@ impl ProxyHttp for Gateway {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
-        // 普通流量:插件链流式累计请求体;MCP 的请求体在 request_filter 已读全并改写,此处不介入
-        if ctx.mcp.is_none() {
+        if !mcp::McpProtocolAdapter::is_mcp(ctx) {
             let plugins = ctx.plugins.clone();
             if let Some(plugins) = plugins {
                 for plugin in plugins.iter() {
@@ -495,42 +488,26 @@ impl ProxyHttp for Gateway {
                 }
             }
         }
-        if let Some(mcp) = &mut ctx.mcp {
-            // take():首次调用发出转换后的 body,后续块丢弃,避免重复发送
-            *body = mcp.rewritten_body.take();
+        if let Some(state) = mcp::get_mcp_state(ctx) {
+            mcp::McpProtocolAdapter::handle_request_body_filter(state, body);
         }
         Ok(())
     }
 
-    /// 上游请求过滤:MCP 数据面按改写后请求体长度设置 Content-Length(设计文档 §6.3 第 6 步)。
+    /// 上游请求过滤:MCP 数据面按改写后请求体长度设置 Content-Length。
     async fn upstream_request_filter(
         &self,
         _session: &mut Session,
         upstream_request: &mut pingora::http::RequestHeader,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
-        if let Some(mcp) = &ctx.mcp {
-            if let Some(len) = mcp.new_body_len {
-                upstream_request.insert_header("Content-Length", len.to_string())?;
-                upstream_request.remove_header(&TRANSFER_ENCODING);
-                // 有请求体时统一声明 JSON 类型,避免上游因 Content-Type 缺失解析失败(问题 6)
-                if len > 0 {
-                    upstream_request.insert_header("Content-Type", "application/json")?;
-                }
-            }
-            // 设置 Header 位置参数(由 arguments 提取的动态请求头)
-            if let Some(headers) = &mcp.rewritten_headers {
-                for (k, v) in headers {
-                    upstream_request.insert_header(k.clone(), v.clone())?;
-                }
-            }
+        if let Some(state) = mcp::get_mcp_state(ctx) {
+            mcp::McpProtocolAdapter::handle_upstream_request_filter(state, upstream_request);
         }
         Ok(())
     }
 
-    /// 响应体过滤:MCP 数据面逐块缓冲上游响应体,end_of_stream 时转为 JSON-RPC(设计文档 §6.3 第 7 步)。
-    ///
-    /// 普通流量透传。MCP 转换期间(`end_of_stream` 未到)暂不下发,累积完整后再一次性返回。
+    /// 响应体过滤:MCP 数据面逐块缓冲上游响应体,end_of_stream 时转为 JSON-RPC 结果。
     fn response_body_filter(
         &self,
         session: &mut Session,
@@ -538,15 +515,13 @@ impl ProxyHttp for Gateway {
         end_of_stream: bool,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<Option<Duration>> {
-        // 普通流量:插件链流式累计响应体;MCP 有自己的 buffer_limit,此处不介入
-        if ctx.mcp.is_none() {
+        if !mcp::McpProtocolAdapter::is_mcp(ctx) {
             let plugins = ctx.plugins.clone();
             if let Some(plugins) = plugins {
                 for plugin in plugins.iter() {
                     match plugin.response_body_filter(session, body, end_of_stream, ctx) {
                         Ok(galax_plugin::PluginAction::Continue) => {}
                         Ok(galax_plugin::PluginAction::ShortCircuit { .. }) => {
-                            // 响应头已发出,无法改状态码,只能截断后续块并终止连接
                             *body = None;
                             ctx.short_circuited = true;
                             log::warn!("响应体超过大小限制,截断响应");
@@ -558,107 +533,64 @@ impl ProxyHttp for Gateway {
                     }
                 }
             }
+            return Ok(None);
         }
-        if ctx.mcp.is_some() {
-            // 缓冲上限来自配置(默认 16MB),可在 mcp.response_buffer_limit 调整(问题 8)
-            let buffer_limit = self.base_config.load().mcp.response_buffer_limit;
-            let status = ctx.upstream_status.unwrap_or(200);
-            let start = ctx.request_start;
-            if let Some(mcp) = &mut ctx.mcp {
-                if let Some(b) = body {
-                    let truncated = mcp.body_truncated;
-                    let buf_len = mcp.upstream_body.as_ref().map_or(0, Vec::len);
-                    if !truncated && buf_len + b.len() <= buffer_limit {
-                        mcp.upstream_body
-                            .get_or_insert_with(Vec::new)
-                            .extend_from_slice(&b[..]);
-                    } else {
-                        // 超过缓冲上限,标记截断并丢弃后续,防 OOM(设计文档 §9)
-                        mcp.body_truncated = true;
-                    }
+
+        let limit = self.base_config.load().mcp.response_buffer_limit;
+        let status = ctx.upstream_status.unwrap_or(200);
+        let start = ctx.request_start;
+
+        if let Some(state) = mcp::get_mcp_state(ctx) {
+            mcp::McpProtocolAdapter::handle_response_body_filter(state, body, limit);
+            if end_of_stream {
+                let svc = state.service_name.as_deref().unwrap_or("aggregate");
+                let tool = state.invoked_tool.as_deref().unwrap_or("unknown");
+                let status_label = if (200..300).contains(&status) {
+                    "success"
+                } else {
+                    "failure"
+                };
+                metrics::MCP_TOOL_CALLS
+                    .with_label_values(&[svc, tool, status_label])
+                    .inc();
+                if let Some(start) = start {
+                    metrics::MCP_TOOL_CALL_DURATION
+                        .with_label_values(&[svc, tool])
+                        .observe(start.elapsed().as_secs_f64());
                 }
-                if end_of_stream {
-                    let body_bytes = mcp.upstream_body.take().unwrap_or_default();
-                    // 打点工具调用计数与耗时(设计文档 §12.1)
-                    let svc = mcp.service_name.as_deref().unwrap_or("aggregate");
-                    let tool = mcp.invoked_tool.as_deref().unwrap_or("unknown");
-                    let status_label = if (200..300).contains(&status) {
-                        "success"
-                    } else {
-                        "failure"
-                    };
-                    metrics::MCP_TOOL_CALLS
-                        .with_label_values(&[svc, tool, status_label])
-                        .inc();
-                    if let Some(start) = start {
-                        metrics::MCP_TOOL_CALL_DURATION
-                            .with_label_values(&[svc, tool])
-                            .observe(start.elapsed().as_secs_f64());
-                    }
-                    let id = mcp.jsonrpc_request.as_ref().and_then(|r| r.id.clone());
-                    let resp = if mcp.body_truncated {
-                        galax_mcp::JsonRpcResponse::new(
-                            id,
-                            serde_json::json!({
-                                "content": [{ "type": "text", "text": format!("上游响应超过缓冲上限({buffer_limit}字节),已截断") }],
-                                "isError": true,
-                            }),
-                        )
-                    } else {
-                        galax_mcp::ResponseBuilder::build_tool_call_response(
-                            id,
-                            status,
-                            &body_bytes,
-                            mcp.upstream_content_type.as_deref(),
-                        )
-                    };
-                    let resp_json = serde_json::to_string(&resp).unwrap_or_default();
-                    if let Some(sid) = mcp.session_id.as_ref() {
-                        // SSE 数据面:响应推送到对应 SSE 流,POST body 置空(设计文档 §5.3)
-                        let event = galax_mcp::SseEvent::new_event(sid, "message", &resp_json);
+
+                let resp = mcp::data::McpDataPlane::build_upstream_response(state, status, limit);
+                if state.transport_mode == mcp::TransportMode::Sse {
+                    if let Some(ref sid) = state.session_id {
+                        let data = serde_json::to_string(&resp).unwrap_or_default();
+                        let event = galax_mcp::SseEvent::new_event(sid, "message", &data);
                         if let Some(tx) = self.session_registry.get(sid) {
-                            // try_send 同步入站,forwarder 顺序转发到 SSE 流。
-                            // 通道满时丢弃并告警:不 spawn 异步 send,否则破坏入队顺序
-                            // (spawn task 背压等待期间后续 try_send 插队导致乱序,问题 2)。
                             if let Err(e) = tx.try_send(event) {
                                 match e {
                                     tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                                        warn!(
-                                            "SSE 数据面会话 [{}] 通道积压已满,响应已丢弃(客户端可能超时重试)",
-                                            sid
+                                        log::warn!(
+                                            "SSE 会话 [{sid}] 通道积压已满,数据面响应已丢弃"
                                         );
                                     }
                                     tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                                        warn!("SSE 数据面会话 [{}] 通道已关闭,推送取消", sid);
+                                        log::warn!(
+                                            "SSE 会话 [{sid}] 通道已关闭,数据面响应推送取消"
+                                        );
                                     }
                                 }
                             }
                         }
-                        *body = None;
-                    } else {
-                        // Streamable 数据面:响应写回 POST body
-                        *body = Some(bytes::Bytes::from(resp_json));
                     }
-                } else {
                     *body = None;
+                } else {
+                    let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                    *body = Some(bytes::Bytes::from(resp_bytes));
                 }
+            } else {
+                *body = None;
             }
         }
         Ok(None)
-    }
-}
-
-struct SseSessionGuard<'a> {
-    session_id: String,
-    session_registry: &'a galax_mcp::SessionRegistry,
-}
-
-impl<'a> Drop for SseSessionGuard<'a> {
-    fn drop(&mut self) {
-        metrics::MCP_ACTIVE_SESSIONS
-            .with_label_values(&["sse"])
-            .dec();
-        self.session_registry.remove(&self.session_id);
     }
 }
 
@@ -709,418 +641,6 @@ impl Gateway {
             }
         }
         Ok(false)
-    }
-
-    /// 处理 MCP 请求:控制面短路返回,数据面填充 ctx.mcp 后返回 false 继续转发。
-    ///
-    /// 支持 JSON-RPC over Streamable HTTP 与 SSE 会话。
-    async fn handle_mcp_request(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> pingora::Result<bool> {
-        let mcp_registry = self.state.load().mcp_registry.clone();
-        let session_registry = self.session_registry.clone();
-        let base = self.base_config.load();
-        let prefix = base.mcp.path_prefix.clone();
-        let mode = base.mcp.sse_endpoint_mode;
-
-        let path = session.req_header().uri.path().to_string();
-        let method = session.req_header().method.clone();
-
-        let custom_paths: Vec<(String, Option<String>)> = base
-            .mcp_services
-            .iter()
-            .map(|s| (s.id.clone(), s.base_path.clone()))
-            .collect();
-        drop(base);
-
-        let endpoint = galax_mcp::match_endpoint_custom(&path, &prefix, &custom_paths);
-
-        let service_name = match &endpoint {
-            galax_mcp::EndpointMatch::StreamableHttp { service_name }
-            | galax_mcp::EndpointMatch::Sse { service_name }
-            | galax_mcp::EndpointMatch::Messages { service_name } => service_name.clone(),
-            galax_mcp::EndpointMatch::NoMatch => {
-                let err = GatewayErrorResponse::new_json(None, "Not Found", "MCP 端点不匹配");
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 404, &err, None).await;
-                return Ok(true);
-            }
-        };
-
-        match (method, &endpoint) {
-            (http::Method::POST, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
-                self.handle_streamable_post(session, ctx, &mcp_registry, service_name)
-                    .await
-            }
-            (http::Method::GET, galax_mcp::EndpointMatch::Sse { .. }) => {
-                self.handle_sse_get(session, ctx, &session_registry, &prefix, mode, service_name)
-                    .await
-            }
-            (http::Method::POST, galax_mcp::EndpointMatch::Sse { .. })
-            | (http::Method::POST, galax_mcp::EndpointMatch::Messages { .. }) => {
-                self.handle_sse_post(session, ctx, &mcp_registry, &session_registry, service_name)
-                    .await
-            }
-            (http::Method::GET, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
-                // Streamable HTTP GET: 同样建立 SSE 长连接以接收服务端推送 (问题 4)
-                self.handle_sse_get(session, ctx, &session_registry, &prefix, mode, service_name)
-                    .await
-            }
-            _ => {
-                let err = GatewayErrorResponse::new_json(
-                    None,
-                    "Method Not Allowed",
-                    "该 MCP 端点不支持此 HTTP 方法",
-                );
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 405, &err, None).await;
-                Ok(true)
-            }
-        }
-    }
-
-    /// Streamable HTTP POST:同步 dispatch,控制面短路返回,数据面转发(设计文档 §5.1、§6.2)。
-    async fn handle_streamable_post(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-        mcp_registry: &galax_mcp::McpRegistry,
-        service_name: Option<String>,
-    ) -> pingora::Result<bool> {
-        let (request, mut mcp_ctx) =
-            match self.read_jsonrpc(session, ctx, service_name, None).await? {
-                Some(v) => v,
-                None => return Ok(true),
-            };
-        let outcome = galax_mcp::MethodDispatcher::dispatch(mcp_registry, &mut mcp_ctx, &request);
-        metrics::MCP_REQUESTS
-            .with_label_values(&[
-                mcp_ctx.service_name.as_deref().unwrap_or("aggregate"),
-                &request.method,
-                "streamable",
-            ])
-            .inc();
-        match outcome {
-            galax_mcp::DispatchOutcome::Response(resp) => {
-                let body = serde_json::to_string(&resp).unwrap_or_default();
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 200, &body, None).await;
-                Ok(true)
-            }
-            galax_mcp::DispatchOutcome::Error(err) => {
-                let body = serde_json::to_string(&err).unwrap_or_default();
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 200, &body, None).await;
-                Ok(true)
-            }
-            galax_mcp::DispatchOutcome::Accepted => {
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 202, "", None).await;
-                Ok(true)
-            }
-            galax_mcp::DispatchOutcome::Forward => {
-                if let Some(m) = &mcp_ctx.rewritten_method {
-                    session.req_header_mut().set_method(m.clone());
-                }
-                if let Some(u) = &mcp_ctx.rewritten_uri {
-                    if let Ok(uri) = u.parse::<http::Uri>() {
-                        session.req_header_mut().set_uri(uri);
-                    }
-                }
-                ctx.mcp = Some(mcp_ctx);
-                Ok(false)
-            }
-        }
-    }
-
-    /// SSE GET:建立 SSE 长连接,下发 endpoint 事件后循环推送(设计文档 §5.4、§10.1)。
-    async fn handle_sse_get(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-        session_registry: &galax_mcp::SessionRegistry,
-        prefix: &str,
-        mode: galax_mcp::SseEndpointMode,
-        service_name: Option<String>,
-    ) -> pingora::Result<bool> {
-        // 先创建会话:可能因达上限返回 None,此时尚未写响应头,可回 503(问题 7)
-        let (session_id, mut rx) = match session_registry.create() {
-            Some(v) => v,
-            None => {
-                let err = GatewayErrorResponse::new_json(
-                    None,
-                    "Service Unavailable",
-                    "SSE 会话数已达上限,请稍后重试",
-                );
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 503, &err, None).await;
-                return Ok(true);
-            }
-        };
-        metrics::MCP_ACTIVE_SESSIONS
-            .with_label_values(&["sse"])
-            .inc();
-
-        // 创建 Guard 以防止 Future 取消造成的会话泄露 (问题 9)
-        let _guard = SseSessionGuard {
-            session_id: session_id.clone(),
-            session_registry,
-        };
-
-        use http::header::{CACHE_CONTROL, CONTENT_TYPE};
-        // 写 SSE 响应头
-        let mut resp = ResponseHeader::build(200, Some(2))
-            .map_err(|_| pingora::Error::new_str("SseHeaderBuildError"))?;
-        resp.insert_header(CONTENT_TYPE, "text/event-stream")
-            .map_err(|_| pingora::Error::new_str("SseHeaderError"))?;
-        resp.insert_header(CACHE_CONTROL, "no-cache")
-            .map_err(|_| pingora::Error::new_str("SseHeaderError"))?;
-        session
-            .write_response_header(Box::new(resp), false)
-            .await
-            .map_err(|_| pingora::Error::new_str("SseWriteError"))?;
-
-        let endpoint_url = galax_mcp::transport::sse::build_message_endpoint(
-            prefix,
-            service_name.as_deref(),
-            &session_id,
-            mode,
-        );
-        let endpoint_event = galax_mcp::SseEvent::new_event(&session_id, "endpoint", &endpoint_url);
-        if session
-            .write_response_body(Some(bytes::Bytes::from(endpoint_event.to_bytes())), false)
-            .await
-            .is_err()
-        {
-            return Ok(true);
-        }
-        ctx.short_circuited = true;
-
-        // 循环读取会话事件并推送,定时下发心跳注释帧维持连接,并保持 30 分钟空闲超时检测 (问题 2)
-        const SSE_PING_INTERVAL: Duration = Duration::from_secs(15);
-        let mut last_active = std::time::Instant::now();
-
-        loop {
-            match tokio::time::timeout(SSE_PING_INTERVAL, rx.recv()).await {
-                Ok(Some(event)) => {
-                    last_active = std::time::Instant::now();
-                    if session
-                        .write_response_body(Some(bytes::Bytes::from(event.to_bytes())), false)
-                        .await
-                        .is_err()
-                    {
-                        break; // 客户端断开
-                    }
-                }
-                Ok(None) => {
-                    break; // 通道关闭，正常退出
-                }
-                Err(_) => {
-                    // 15 秒超时未收到事件，发送 SSE 注释心跳包保活
-                    if session
-                        .write_response_body(Some(bytes::Bytes::from(":\r\n\r\n")), false)
-                        .await
-                        .is_err()
-                    {
-                        break; // 客户端断开
-                    }
-                    // 检查 30 分钟无数据空闲超时
-                    if last_active.elapsed() > SSE_IDLE_TIMEOUT {
-                        info!(
-                            "SSE 会话 [{}] 超过 30 分钟无数据交互，自动关闭清理",
-                            session_id
-                        );
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    /// SSE 消息 POST:回 202,响应经 SSE 流异步下发(设计文档 §5.3、§5.4)。
-    ///
-    /// 控制面(initialize/tools/list 等)立即推 SSE + 回 202;数据面(tools/call)
-    /// 填充 ctx.mcp(含 session_id)后继续转发,上游响应经 response_body_filter 推 SSE。
-    async fn handle_sse_post(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-        mcp_registry: &galax_mcp::McpRegistry,
-        session_registry: &galax_mcp::SessionRegistry,
-        service_name: Option<String>,
-    ) -> pingora::Result<bool> {
-        // 提取并校验 session_id
-        let session_id = session.req_header().uri.query().and_then(|q| {
-            q.split('&')
-                .find_map(|p| p.strip_prefix("session_id=").map(|s| s.to_string()))
-        });
-        let session_id = match session_id {
-            Some(id) => id,
-            None => {
-                let err = GatewayErrorResponse::new_json(
-                    None,
-                    "Bad Request",
-                    "SSE 消息端点缺少 session_id",
-                );
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 400, &err, None).await;
-                return Ok(true);
-            }
-        };
-        if session_registry.get(&session_id).is_none() {
-            let err = GatewayErrorResponse::new_json(None, "Not Found", "SSE 会话不存在或已过期");
-            ctx.short_circuited = true;
-            let _ = respond_short_circuit(session, 404, &err, None).await;
-            return Ok(true);
-        }
-
-        let (request, mut mcp_ctx) = match self
-            .read_jsonrpc(session, ctx, service_name, Some(&session_id))
-            .await?
-        {
-            Some(v) => v,
-            None => return Ok(true),
-        };
-        let outcome = galax_mcp::MethodDispatcher::dispatch(mcp_registry, &mut mcp_ctx, &request);
-        metrics::MCP_REQUESTS
-            .with_label_values(&[
-                mcp_ctx.service_name.as_deref().unwrap_or("aggregate"),
-                &request.method,
-                "sse",
-            ])
-            .inc();
-
-        match outcome {
-            galax_mcp::DispatchOutcome::Response(resp) => {
-                self.sse_push(session_registry, &session_id, &resp);
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 202, "", None).await;
-                Ok(true)
-            }
-            galax_mcp::DispatchOutcome::Error(err) => {
-                self.sse_push(session_registry, &session_id, &err);
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 202, "", None).await;
-                Ok(true)
-            }
-            galax_mcp::DispatchOutcome::Accepted => {
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 202, "", None).await;
-                Ok(true)
-            }
-            galax_mcp::DispatchOutcome::Forward => {
-                // tools/call 数据面:改写 method/uri,带 session_id 继续转发,
-                // 上游响应由 response_body_filter 转 JSON-RPC 后推 SSE 流
-                if let Some(m) = &mcp_ctx.rewritten_method {
-                    session.req_header_mut().set_method(m.clone());
-                }
-                if let Some(u) = &mcp_ctx.rewritten_uri {
-                    if let Ok(uri) = u.parse::<http::Uri>() {
-                        session.req_header_mut().set_uri(uri);
-                    }
-                }
-                ctx.mcp = Some(mcp_ctx);
-                Ok(false)
-            }
-        }
-    }
-
-    /// 读取并解析 JSON-RPC 请求体,构造 McpCtx。错误时短路返回,返回 `None`。
-    async fn read_jsonrpc(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-        service_name: Option<String>,
-        session_id: Option<&str>,
-    ) -> pingora::Result<Option<(galax_mcp::JsonRpcRequest, galax_mcp::McpCtx)>> {
-        session.downstream_session.enable_retry_buffering();
-        let mut body_bytes = bytes::BytesMut::new();
-        loop {
-            let chunk = session
-                .downstream_session
-                .read_request_body()
-                .await
-                .map_err(|e| {
-                    pingora::Error::because(pingora::ErrorType::ReadError, "读取 MCP 请求体失败", e)
-                })?;
-            match chunk {
-                Some(b) => {
-                    if !b.is_empty() {
-                        body_bytes.extend_from_slice(&b);
-                    }
-                }
-                None => break,
-            }
-        }
-
-        if body_bytes.is_empty() {
-            let err = GatewayErrorResponse::new_json(None, "Bad Request", "MCP 请求体为空");
-            ctx.short_circuited = true;
-            let _ = respond_short_circuit(session, 400, &err, None).await;
-            return Ok(None);
-        }
-
-        let request: galax_mcp::JsonRpcRequest = match serde_json::from_slice(&body_bytes) {
-            Ok(r) => r,
-            Err(e) => {
-                let is_batch =
-                    body_bytes.iter().find(|&&c| !c.is_ascii_whitespace()) == Some(&b'[');
-                let (code, msg) = if is_batch {
-                    (
-                        galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
-                        "暂不支持 JSON-RPC 批量(Batch)请求".to_string(),
-                    )
-                } else {
-                    (
-                        galax_mcp::jsonrpc::error_code::PARSE_ERROR,
-                        format!("JSON-RPC 解析失败: {e}"),
-                    )
-                };
-                let err_resp = galax_mcp::JsonRpcError::new(None, code, msg);
-                let body = serde_json::to_string(&err_resp).unwrap_or_default();
-                ctx.short_circuited = true;
-                let _ = respond_short_circuit(session, 200, &body, None).await;
-                return Ok(None);
-            }
-        };
-        let mcp_ctx = galax_mcp::McpCtx {
-            service_name,
-            session_id: session_id.map(|s| s.to_string()),
-            ..Default::default()
-        };
-        Ok(Some((request, mcp_ctx)))
-    }
-
-    /// 将 JSON-RPC 响应/错误推送到指定 SSE 会话的事件流。
-    fn sse_push<T: serde::Serialize>(
-        &self,
-        session_registry: &galax_mcp::SessionRegistry,
-        session_id: &str,
-        payload: &T,
-    ) {
-        let data = serde_json::to_string(payload).unwrap_or_default();
-        let event = galax_mcp::SseEvent::new_event(session_id, "message", &data);
-        if let Some(tx) = session_registry.get(session_id) {
-            // try_send 同步入站,由 per-session forwarder 单生产者顺序转发到 SSE 流。
-            // 通道满时丢弃并告警:不 spawn 异步 send,否则会破坏 forwarder 的入队顺序
-            // (spawn task 背压等待期间,后续 try_send 插队导致乱序,问题 2)。
-            if let Err(e) = tx.try_send(event) {
-                match e {
-                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                        warn!(
-                            "SSE 会话 [{}] 通道积压已满,响应已丢弃(客户端可能超时重试)",
-                            session_id
-                        );
-                    }
-                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                        warn!("SSE 会话 [{}] 通道已关闭,推送取消", session_id);
-                    }
-                }
-            }
-        }
     }
 
     async fn select_lb_peer(

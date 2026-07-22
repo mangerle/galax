@@ -226,7 +226,7 @@ impl MysqlConfigStore {
 
         let mcp_services = sqlx::query_as::<_, McpServiceRow>(
             "SELECT id, enabled, description, base_path, upstream, openapi_type, openapi_path,
-                    openapi_url, openapi_refresh, openapi_include, openapi_exclude
+                    openapi_url, openapi_content, openapi_refresh, openapi_include, openapi_exclude
              FROM mcp_services ORDER BY id",
         )
         .fetch_all(&mut **tx)
@@ -687,11 +687,12 @@ impl MysqlConfigStore {
         service: &McpServiceConfig,
         tx: &mut Transaction<'_, MySql>,
     ) -> Result<bool> {
-        let (openapi_type, openapi_path, openapi_url, openapi_refresh) =
+        let (openapi_type, openapi_path, openapi_url, openapi_content, openapi_refresh) =
             match &service.openapi.source {
                 OpenapiLocation::Local { path } => (
                     "local",
                     Some(path.clone()),
+                    None,
                     None,
                     DEFAULT_OPENAPI_REFRESH_SECS,
                 ),
@@ -702,6 +703,7 @@ impl MysqlConfigStore {
                     "remote",
                     None,
                     Some(url.clone()),
+                    None,
                     i32::try_from(*refresh_interval).map_err(|_| {
                         anyhow::anyhow!(
                             "MCP 服务 [{}] 的 openapi_refresh 过大,超出 INT 范围",
@@ -709,12 +711,19 @@ impl MysqlConfigStore {
                         )
                     })?,
                 ),
+                OpenapiLocation::Inline { content } => (
+                    "inline",
+                    None,
+                    None,
+                    Some(content.clone()),
+                    DEFAULT_OPENAPI_REFRESH_SECS,
+                ),
             };
         let result = sqlx::query(
             "INSERT INTO mcp_services
                  (id, enabled, description, base_path, upstream, openapi_type, openapi_path, openapi_url,
-                  openapi_refresh, openapi_include, openapi_exclude, version)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                  openapi_content, openapi_refresh, openapi_include, openapi_exclude, version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
              ON DUPLICATE KEY UPDATE
                  enabled = VALUES(enabled),
                  description = VALUES(description),
@@ -723,6 +732,7 @@ impl MysqlConfigStore {
                  openapi_type = VALUES(openapi_type),
                  openapi_path = VALUES(openapi_path),
                  openapi_url = VALUES(openapi_url),
+                 openapi_content = VALUES(openapi_content),
                  openapi_refresh = VALUES(openapi_refresh),
                  openapi_include = VALUES(openapi_include),
                  openapi_exclude = VALUES(openapi_exclude),
@@ -736,6 +746,7 @@ impl MysqlConfigStore {
         .bind(openapi_type)
         .bind(openapi_path)
         .bind(openapi_url)
+        .bind(openapi_content)
         .bind(openapi_refresh)
         .bind(to_json_text(&service.openapi.include, "mcp_services.openapi_include")?)
         .bind(to_json_text(&service.openapi.exclude, "mcp_services.openapi_exclude")?)
@@ -1292,6 +1303,7 @@ struct McpServiceRow {
     openapi_type: String,
     openapi_path: Option<String>,
     openapi_url: Option<String>,
+    openapi_content: Option<String>,
     openapi_refresh: i32,
     openapi_include: String,
     openapi_exclude: String,
@@ -1299,7 +1311,7 @@ struct McpServiceRow {
 
 impl McpServiceRow {
     fn into_def(self) -> Result<McpServiceConfig> {
-        // 列拆分存储还原为 OpenapiLocation(openapi_type 对应 serde 标签 local/remote)
+        // 列拆分存储还原为 OpenapiLocation(openapi_type 对应 serde 标签 local/remote/inline)
         let source = match self.openapi_type.as_str() {
             "local" => OpenapiLocation::Local {
                 path: self.openapi_path.unwrap_or_default(),
@@ -1309,6 +1321,9 @@ impl McpServiceRow {
                 refresh_interval: u64::try_from(self.openapi_refresh).map_err(|_| {
                     anyhow::anyhow!("MCP 服务 [{}] 的 openapi_refresh 字段非法(负数)", self.id)
                 })?,
+            },
+            "inline" => OpenapiLocation::Inline {
+                content: self.openapi_content.unwrap_or_default(),
             },
             other => bail!("MCP 服务 [{}] 的 openapi_type 未知: {other}", self.id),
         };
@@ -2014,6 +2029,51 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ConfigEvent::McpServiceDeleted(id) if id == "petstore"))
         );
+    }
+
+    #[tokio::test]
+    async fn test_mysql_mcp_service_inline_content_roundtrip() {
+        let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = setup().await else { return };
+
+        let inline_svc = McpServiceConfig {
+            id: "inline-petstore".to_string(),
+            enabled: true,
+            description: Some("内联 OpenAPI 测试服务".to_string()),
+            base_path: None,
+            openapi: OpenapiConfig {
+                source: OpenapiLocation::Inline {
+                    content: "openapi: 3.0.0\ninfo:\n  title: Petstore\n  version: 1.0.0"
+                        .to_string(),
+                },
+                include: vec![],
+                exclude: vec![],
+            },
+            upstream: None,
+        };
+
+        store
+            .upsert_mcp_service(inline_svc.clone())
+            .await
+            .expect("写入 Inline MCP 服务应成功");
+
+        let loaded = store.load_config().await.expect("读取配置应成功");
+        let found = loaded
+            .mcp_services
+            .iter()
+            .find(|s| s.id == "inline-petstore")
+            .expect("应能读到写入的 Inline MCP 服务");
+
+        if let OpenapiLocation::Inline { content } = &found.openapi.source {
+            assert_eq!(
+                content,
+                "openapi: 3.0.0\ninfo:\n  title: Petstore\n  version: 1.0.0"
+            );
+        } else {
+            panic!("期望 OpenapiLocation::Inline 模式");
+        }
+
+        store.delete_mcp_service("inline-petstore").await.unwrap();
     }
 
     #[tokio::test]

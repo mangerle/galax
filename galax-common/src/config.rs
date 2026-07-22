@@ -160,6 +160,8 @@ pub enum OpenapiLocation {
         #[serde(default = "default_refresh_interval")]
         refresh_interval: u64,
     },
+    /// 内联 OpenAPI 规范内容 (JSON 或 YAML 文本)。
+    Inline { content: String },
 }
 
 fn default_refresh_interval() -> u64 {
@@ -303,6 +305,18 @@ pub fn validate_mcp_entity(mcp_service: &McpServiceConfig, path_prefix: &str) ->
         OpenapiLocation::Remote { url, .. } if url.trim().is_empty() => {
             bail!(
                 "MCP 服务 [{}] 的 openapi.source.remote.url 不能为空",
+                mcp_service.id
+            );
+        }
+        OpenapiLocation::Inline { content } if content.trim().is_empty() => {
+            bail!(
+                "MCP 服务 [{}] 的 openapi.source.inline.content 不能为空",
+                mcp_service.id
+            );
+        }
+        OpenapiLocation::Inline { content } if content.len() > 8 * 1024 * 1024 => {
+            bail!(
+                "MCP 服务 [{}] 的 openapi.source.inline.content 超过 8MB 大小限制",
                 mcp_service.id
             );
         }

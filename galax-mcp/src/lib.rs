@@ -21,6 +21,7 @@ pub use dispatcher::{DispatchOutcome, MethodDispatcher};
 pub use jsonrpc::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, LATEST_PROTOCOL_VERSION, RequestId,
 };
+pub use openapi::{ParsedToolPair, parse_openapi};
 pub use protocol::{EndpointMatch, SseEndpointMode, match_endpoint, match_endpoint_custom};
 pub use response_builder::ResponseBuilder;
 pub use service::{McpRegistry, McpServiceRuntime};
@@ -30,19 +31,32 @@ pub use tools::{McpRouteMetaInfo, ParamLocation, ParamMapping, ToolInputSchema};
 use bytes::Bytes;
 use http::Method;
 
+/// MCP 传输模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportMode {
+    Streamable,
+    Sse,
+}
+
+impl Default for TransportMode {
+    fn default() -> Self {
+        Self::Streamable
+    }
+}
+
 /// 单次 MCP 请求的上下文,承载会话状态与数据面转换结果。
 ///
-/// 由 `galax-core` 在 `request_filter` 阶段创建并填充 `service_name`,经分发器
-/// 写入数据面转发信息后,在转发链各切面(`request_body_filter`/`upstream_peer`/
-/// `upstream_request_filter`/`upstream_response_body_filter`)间传递。
-#[derive(Debug, Default)]
+/// 由 `galax-core` 在 `request_filter` 阶段创建并挂载于 `GatewayCtx.protocol_state`,
+/// 经分发器写回数据面转发信息后,在代理链各切面(`request_body_filter`/`upstream_peer`/
+/// `upstream_request_filter`/`response_body_filter`)间传递。
+#[derive(Debug)]
 pub struct McpCtx {
     /// 命中的 MCP 服务名(从请求路径解析,聚合入口时为 `None`)。
     pub service_name: Option<String>,
     /// SSE 会话标识(Streamable HTTP 无状态时为 `None`)。
     pub session_id: Option<String>,
-    /// 解析后的 JSON-RPC 请求(数据面转发时用于提取 id 供响应回填)。
-    pub jsonrpc_request: Option<JsonRpcRequest>,
+    /// 原始 JSON-RPC Request ID (用于控制面短路/转发回填)。
+    pub request_id: Option<RequestId>,
     /// 被调用的工具名(供工具级治理:限流、审计)。
     pub invoked_tool: Option<String>,
     /// tools/call 转发的上游服务名(供 `upstream_peer` 调 LB 选实例)。
@@ -57,12 +71,35 @@ pub struct McpCtx {
     pub rewritten_headers: Option<Vec<(String, String)>>,
     /// 改写后请求体长度(供 `upstream_request_filter` 设置 Content-Length)。
     pub new_body_len: Option<usize>,
-    /// 上游响应体缓冲(供 `upstream_response_body_filter` 逐块累积,end_of_stream 时转换)。
-    pub upstream_body: Option<Vec<u8>>,
+    /// 逐块累积的上游响应体缓冲(供 `response_body_filter` 累积,end_of_stream 时转换)。
+    pub upstream_body: Vec<u8>,
     /// 上游响应是否超过缓冲上限被截断(截断时返回错误标注,防 OOM)。
     pub body_truncated: bool,
     /// 上游响应的 Content-Type 报头。
     pub upstream_content_type: Option<String>,
+    /// 传输协议模式 (Streamable | Sse)。
+    pub transport_mode: TransportMode,
+}
+
+impl Default for McpCtx {
+    fn default() -> Self {
+        Self {
+            service_name: None,
+            session_id: None,
+            request_id: None,
+            invoked_tool: None,
+            upstream_service: None,
+            rewritten_method: None,
+            rewritten_uri: None,
+            rewritten_body: None,
+            rewritten_headers: None,
+            new_body_len: None,
+            upstream_body: Vec::new(),
+            body_truncated: false,
+            upstream_content_type: None,
+            transport_mode: TransportMode::Streamable,
+        }
+    }
 }
 
 /// 从 MCP 服务 upstream 配置提取裸服务名(剥 `lb://`/`lbs://` 前缀,兼容裸名)。
