@@ -1,0 +1,55 @@
+# Galax 网关 MCP 集成测试专用的「静态启动」配置。
+
+http:
+  enabled: true
+  port: 8000
+
+tls:
+  enabled: false
+
+dynamic_route: false
+
+pingora:
+  threads: 4
+  daemon: false
+  error_log: "error.log"
+  upstream_keepalive_pool_size: 512
+
+timeout:
+  idle: 60
+  tcp_keepalive:
+    idle: 30
+    interval: 10
+    count: 3
+
+log:
+  level: "warn,nacos_sdk=error,tracing=warn"
+  format: full
+  console:
+    enabled: true
+    target: stdout
+  file:
+    enabled: false
+
+observability:
+  enabled: true
+  port: 9000
+
+discovery:
+  - type: "Static"
+    services:
+      user-service:
+        - instance_id: "127.0.0.1:18080#user-service"
+          service_name: "user-service"
+          ip: "127.0.0.1"
+          port: 18080
+          weight: 100
+        - instance_id: "127.0.0.1:18081#user-service"
+          service_name: "user-service"
+          ip: "127.0.0.1"
+          port: 18081
+          weight: 100
+
+dynamic_config:
+  type: "File"
+  path: "./gateway-mcp-test-dynamic.yaml"

@@ -1,0 +1,46 @@
+services:
+  user-service:
+    lb_policy: round_robin
+    protocol: http
+    tls: false
+mcp:
+  path_prefix: /mcp-servers
+  sse_endpoint_mode: merged
+  response_buffer_limit: 16777216
+mcp_services:
+- id: petstore
+  enabled: true
+  description: Petstore Service
+  openapi:
+    source:
+      type: inline
+      content: |
+        openapi: "3.0.0"
+        info:
+          title: Petstore API
+          version: "1.0.0"
+        paths:
+          /echo/{size}:
+            get:
+              operationId: get_pet_by_id
+              summary: "Get pet by size"
+              parameters:
+                - name: size
+                  in: path
+                  required: true
+                  schema:
+                    type: integer
+  upstream: lb://user-service
+discovery_sources:
+- type: Static
+  id: static-user-service
+  services:
+    user-service:
+    - ip: 127.0.0.1
+      port: 18080
+      metadata: {}
+      weight: 100
+    - ip: 127.0.0.1
+      port: 18081
+      metadata: {}
+      weight: 100
