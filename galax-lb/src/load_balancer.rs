@@ -253,13 +253,14 @@ impl ServiceLoadBalancer {
         let Some(checker) = checker_opt else { return };
 
         // 按服务级间隔控制：未到时间则跳过本轮检查
+        // saturating_sub 防时钟回退(NTP 调整)导致 now_secs < last 时 u64 减法 underflow
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let last = self.last_health_check.load(Ordering::Relaxed);
         let interval = self.health_interval_secs.load(Ordering::Relaxed);
-        if last > 0 && now_secs - last < interval {
+        if last > 0 && now_secs.saturating_sub(last) < interval {
             return;
         }
         let instances = self.all_instances();
