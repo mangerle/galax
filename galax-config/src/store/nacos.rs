@@ -245,7 +245,7 @@ impl ConfigChangeListener for NacosConfigListener {
         );
         match DynamicConfig::parse_yaml(config_resp.content()) {
             Ok(new) => {
-                let mut guard = self.prev.lock().unwrap();
+                let mut guard = self.prev.lock().unwrap_or_else(|e| e.into_inner());
                 let events = match guard.as_ref() {
                     Some(prev) => diff_configs(prev, &new),
                     None => vec![ConfigEvent::FullReload(new.clone())],

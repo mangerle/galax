@@ -412,17 +412,37 @@ impl Gateway {
                 composite.remove_client(id).await;
             }
         }
-        // 添加 config 有但 Composite 没有的源
-        for src in &config.discovery_sources {
-            if current_ids.contains(src.id()) {
-                continue;
+        // 添加 config 有但 Composite 没有的源。
+        // 并发 build:多源场景下避免串行累积 N×5s 超时(Nacos 不可达时单源 build 可达 5s),
+        // 改为并发后总耗时降至单源上限。add_client 按 id 去重,完成顺序无关。
+        let to_add: Vec<_> = config
+            .discovery_sources
+            .iter()
+            .filter(|src| !current_ids.contains(src.id()))
+            .cloned()
+            .collect();
+        if !to_add.is_empty() {
+            let mut set = tokio::task::JoinSet::new();
+            for src in to_add {
+                set.spawn(async move {
+                    let id = src.id().to_string();
+                    match build_discovery_client_from_config(&src).await {
+                        Ok(client) => (id, Ok(client)),
+                        Err(e) => (id, Err(e)),
+                    }
+                });
             }
-            match build_discovery_client_from_config(src).await {
-                Ok(client) => {
-                    log::info!("发现源同步加入(id={})", src.id());
-                    composite.add_client(client);
+            while let Some(res) = set.join_next().await {
+                match res {
+                    Ok((id, Ok(client))) => {
+                        log::info!("发现源同步加入(id={})", id);
+                        composite.add_client(client);
+                    }
+                    Ok((id, Err(e))) => {
+                        log::error!("构造发现客户端失败(id={:?}): {:?}", id, e);
+                    }
+                    Err(e) => log::error!("发现源 build 任务 join 失败: {:?}", e),
                 }
-                Err(e) => log::error!("构造发现客户端失败(id={:?}): {:?}", src.id(), e),
             }
         }
     }
@@ -590,21 +610,53 @@ impl Gateway {
         }
 
         // 服务发现源变更:独立维度,不触发 state 重建,直接增删 Composite 子客户端。
+        // Upserted 的客户端构造(build)在 Nacos 不可达时可达 5s,若在事件循环上同步 await
+        // 会阻塞后续配置变更事件消费。故将 build 投递到独立 task,事件循环仅派发;
+        // build 完成后以最新配置校验该源「仍存在且版本未变」再加入,覆盖「build 期间被
+        // 删除/被更新」两类竞态。Deleted 的 remove 很快(连不上的源 dispose 为空操作),保持同步。
         for event in events {
             match event {
                 ConfigEvent::DiscoverySourceUpserted(src) => {
                     if let Some(composite) = self.lb_registry.get_discovery_client() {
-                        match build_discovery_client_from_config(src).await {
-                            Ok(client) => {
-                                log::info!("发现源新增/更新(id={}),已加入 Composite", src.id());
-                                composite.add_client(client);
+                        let composite = composite.clone();
+                        let src = src.clone();
+                        let id = src.id().to_string();
+                        let base_config = self.base_config.clone();
+                        tokio::spawn(async move {
+                            match build_discovery_client_from_config(&src).await {
+                                Ok(client) => {
+                                    // build 耗时较长,期间该源可能已被删除或更新到新版本;
+                                    // 以最新配置校验:仅当仍存在且内容与本次 build 一致才加入
+                                    match base_config
+                                        .load_full()
+                                        .discovery_sources
+                                        .iter()
+                                        .find(|s| s.id() == id)
+                                    {
+                                        Some(current) if current == &src => {
+                                            log::info!(
+                                                "发现源新增/更新(id={}),已加入 Composite",
+                                                id
+                                            );
+                                            composite.add_client(client);
+                                        }
+                                        Some(_) => log::info!(
+                                            "发现源(id={})build 期间已被更新到新版本,丢弃旧 build",
+                                            id
+                                        ),
+                                        None => log::info!(
+                                            "发现源(id={})build 期间已被移除,丢弃",
+                                            id
+                                        ),
+                                    }
+                                }
+                                Err(e) => log::error!(
+                                    "构造发现客户端失败(id={:?}): {:?}",
+                                    id,
+                                    e
+                                ),
                             }
-                            Err(e) => log::error!(
-                                "构造发现客户端失败(id={:?}): {:?}",
-                                src.id(),
-                                e
-                            ),
-                        }
+                        });
                     }
                 }
                 ConfigEvent::DiscoverySourceDeleted(id) => {
@@ -715,13 +767,13 @@ impl Gateway {
 
     /// 注册当前生效的动态配置仓库
     pub fn set_config_store(&self, store: Arc<dyn galax_config::ConfigStore>) {
-        *self.config_store.write().unwrap() = Some(store);
+        *self.config_store.write().unwrap_or_else(|e| e.into_inner()) = Some(store);
         self.config_store_notify.notify_waiters();
     }
 
     /// 获取当前生效的动态配置仓库
     pub fn get_config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
-        self.config_store.read().unwrap().clone()
+        self.config_store.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
