@@ -193,7 +193,7 @@ impl GatewayPlugin for RateLimitPlugin {
         // clone 出 Arc 后立即释放锁；实际计数决策在锁外进行，不同 key 互不阻塞。
         // limiter 由 Arc 保持存活，evict_idle 清理 HashMap entry 不影响已取出的引用。
         let limiter = {
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if entries.len() > MAX_ENTRIES {
                 Self::evict_idle(&mut entries, now);
             }

@@ -29,7 +29,7 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
             return None;
         }
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut total_weight = 0;
         let mut best = None;
         let mut best_weight = i64::MIN;

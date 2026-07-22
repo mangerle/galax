@@ -42,7 +42,7 @@ impl SlidingWindowLimiter {
 
 impl RateLimiter for SlidingWindowLimiter {
     fn try_acquire(&self) -> RateLimitDecision {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let cutoff = now - self.window;
 

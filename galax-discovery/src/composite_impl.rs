@@ -197,7 +197,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
         // 2. 极速写入同步 cache
         {
-            let mut guard = cache.lock().unwrap();
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             for (idx, list) in initial_lists.into_iter().enumerate() {
                 guard[idx] = list;
             }
@@ -210,7 +210,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
             let sub_callback = Arc::new(move |new_insts: Vec<ServiceInstance>| {
                 // 使用标准同步锁，无任何 async 挂起及内存分配开销，0 协程调度延迟
-                let mut guard = cache_clone.lock().unwrap();
+                let mut guard = cache_clone.lock().unwrap_or_else(|e| e.into_inner());
                 guard[idx] = new_insts;
 
                 // 极速合并所有子客户端的实例并去重

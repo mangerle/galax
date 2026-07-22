@@ -44,7 +44,7 @@ impl TokenBucketLimiter {
 
 impl RateLimiter for TokenBucketLimiter {
     fn try_acquire(&self) -> RateLimitDecision {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
 
         // 1. 懒补充:按距上次补充的流逝时间,线性补充令牌,上限不超过容量
