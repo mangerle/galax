@@ -185,6 +185,7 @@ impl DynamicConfig {
         let cert_ids = validate_certificates(&self.certificates)?;
         validate_domains(&self.domains, &cert_ids)?;
         validate_mcp(&self.mcp, &self.mcp_services, &self.services)?;
+        validate_discovery_sources(&self.discovery_sources)?;
         Ok(())
     }
 }
@@ -381,4 +382,84 @@ fn validate_mcp(
         }
     }
     Ok(())
+}
+
+/// 跨实体服务发现源校验:id 非空 + id 唯一 + Nacos server_addr 非空。
+///
+/// 配置文件直接编辑的 discovery 源此前绕过校验,推迟到运行期 build 才报错;
+/// 纳入 validate 使配置笔误在落盘/启动期即暴露。
+fn validate_discovery_sources(sources: &[DiscoveryConfig]) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(sources.len());
+    for src in sources {
+        let id = src.id();
+        if id.is_empty() {
+            bail!("发现源 id 不能为空");
+        }
+        if !seen.insert(id) {
+            bail!("发现源 id 重复: {}", id);
+        }
+        if let DiscoveryConfig::Nacos { server_addr, .. } = src {
+            if server_addr.trim().is_empty() {
+                bail!("发现源 [{}] 的 Nacos server_addr 不能为空", id);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::DiscoveryConfig;
+    use std::collections::HashMap;
+
+    fn static_src(id: &str) -> DiscoveryConfig {
+        DiscoveryConfig::Static {
+            id: id.to_string(),
+            services: HashMap::new(),
+        }
+    }
+
+    fn nacos_src(id: &str, server_addr: &str) -> DiscoveryConfig {
+        DiscoveryConfig::Nacos {
+            id: id.to_string(),
+            server_addr: server_addr.to_string(),
+            namespace: None,
+            group: None,
+            username: None,
+            password: None,
+        }
+    }
+
+    #[test]
+    fn empty_sources_ok() {
+        assert!(validate_discovery_sources(&[]).is_ok());
+    }
+
+    #[test]
+    fn valid_mixed_sources_ok() {
+        let sources = vec![static_src("s1"), nacos_src("n1", "127.0.0.1:8848")];
+        assert!(validate_discovery_sources(&sources).is_ok());
+    }
+
+    #[test]
+    fn empty_id_rejected() {
+        let sources = vec![static_src("")];
+        let err = validate_discovery_sources(&sources).unwrap_err().to_string();
+        assert!(err.contains("不能为空"), "实际: {}", err);
+    }
+
+    #[test]
+    fn duplicate_id_rejected() {
+        let sources = vec![static_src("dup"), nacos_src("dup", "127.0.0.1:8848")];
+        let err = validate_discovery_sources(&sources).unwrap_err().to_string();
+        assert!(err.contains("重复"), "实际: {}", err);
+    }
+
+    #[test]
+    fn empty_nacos_server_addr_rejected() {
+        let sources = vec![nacos_src("n1", "  ")];
+        let err = validate_discovery_sources(&sources).unwrap_err().to_string();
+        assert!(err.contains("server_addr"), "实际: {}", err);
+    }
 }
