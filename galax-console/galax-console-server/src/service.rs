@@ -1,8 +1,3 @@
-use axum::{
-    Router,
-    middleware::from_fn_with_state,
-    routing::{delete, get, post, put},
-};
 use galax_config::{ConfigStore, ConsoleAccount};
 use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
@@ -11,10 +6,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::sync::RwLock;
-use tower_http::cors::CorsLayer;
 
-use crate::handlers::*;
-use crate::static_files::setup_frontend_routing;
+use crate::router::build_app_router;
 
 /// 单个监听端口的启用状态与端口号,用于系统信息只读展示。
 #[derive(Debug, Clone, Serialize)]
@@ -214,11 +207,9 @@ async fn start_console_server(
     gateway: Arc<Gateway>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let lb_registry = gateway.lb_registry.clone();
-    // 监听端口取自 system_info.console_port,避免与 SystemInfo 字段冗余。
     let port = system_info.console_port;
     log::info!("正在初始化控制台后台 API 并读取配置源...");
 
-    // 未配置账户时回落到内置默认账户,保证开箱即用体验。
     let accounts = if accounts.is_empty() {
         log::warn!(
             "控制台未配置账户,使用内置默认账户 admin/admin123,请尽快在配置文件中设置自定义账户"
@@ -240,7 +231,6 @@ async fn start_console_server(
         accounts,
     });
 
-    // 启动后台定时任务，每小时自动清理 sessions 中的过期会话，规避内存泄露风险
     let sessions_cleaner = state.sessions.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3600));
@@ -260,58 +250,7 @@ async fn start_console_server(
         }
     });
 
-    // 登录接口为公开路由,不经过认证中间件;其余 API 均需携带有效会话 token。
-
-    let public_router = Router::new().route("/session/login", post(login_handler));
-
-    let protected_router = Router::new()
-        .route("/session/logout", post(logout_handler))
-        .route("/user/info", get(user_info_handler))
-        .route("/system/info", get(system_info_handler))
-        .route("/system/metrics", get(metrics_handler))
-        .route("/routes", get(get_routes).post(create_route))
-        .route("/routes/:id", put(update_route).delete(delete_route))
-        .route("/routes/:id/plugins", get(get_route_plugins))
-        .route("/routes/:id/plugins/:name", put(update_route_plugin))
-        .route("/services", get(get_services))
-        .route("/services/:name", put(update_service_config))
-        .route(
-            "/discovery-sources",
-            get(list_discovery_sources).post(create_discovery_source),
-        )
-        .route(
-            "/discovery-sources/:id",
-            put(update_discovery_source).delete(delete_discovery_source),
-        )
-        .route("/global-plugins", get(get_global_plugins))
-        .route("/global-plugins/:name", put(update_global_plugin))
-        .route("/domains", get(get_domains).post(create_domain))
-        .route("/domains/:name", delete(delete_domain))
-        .route(
-            "/tls-certificates",
-            get(get_tls_certificates).post(create_tls_certificate),
-        )
-        .route("/tls-certificates/:id", delete(delete_tls_certificate))
-        .route(
-            "/mcp/services",
-            get(get_mcp_services).post(create_mcp_service),
-        )
-        .route(
-            "/mcp/services/:id",
-            put(update_mcp_service).delete(delete_mcp_service),
-        )
-        .route("/mcp/services/:id/tools", get(get_mcp_service_tools))
-        .layer(from_fn_with_state(state.clone(), auth_middleware));
-
-    let api_router = Router::new()
-        .merge(public_router)
-        .merge(protected_router)
-        .with_state(state);
-
-    let cors = CorsLayer::permissive();
-    let app = Router::new().nest("/api", api_router).layer(cors);
-
-    let app = setup_frontend_routing(app);
+    let app = build_app_router(state);
 
     let addr = format!("0.0.0.0:{}", port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;

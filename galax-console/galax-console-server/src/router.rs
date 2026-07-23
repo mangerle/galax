@@ -1,0 +1,71 @@
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    middleware::from_fn_with_state,
+    routing::{delete, get, post, put},
+};
+use tower_http::cors::CorsLayer;
+
+use crate::handlers::*;
+use crate::service::AppState;
+use crate::static_files::setup_frontend_routing;
+
+/// 构建控制台后台 API 路由及前端静态资源服务。
+///
+/// 将公开路由（登录）与受保护路由（需 JWT/Session 鉴权）分组，
+/// 注入全局 AppState 并套用 CORS 跨域层与嵌入式前端 SPA 路由。
+pub fn build_app_router(state: Arc<AppState>) -> Router {
+    // 登录接口为公开路由，不经过认证中间件
+    let public_router = Router::new().route("/session/login", post(login_handler));
+
+    // 数据面与控制面 CRUD 接口需经过认证中间件拦截
+    let protected_router = Router::new()
+        .route("/session/logout", post(logout_handler))
+        .route("/user/info", get(user_info_handler))
+        .route("/system/info", get(system_info_handler))
+        .route("/system/metrics", get(metrics_handler))
+        .route("/routes", get(get_routes).post(create_route))
+        .route("/routes/:id", put(update_route).delete(delete_route))
+        .route("/routes/:id/plugins", get(get_route_plugins))
+        .route("/routes/:id/plugins/:name", put(update_route_plugin))
+        .route("/services", get(get_services))
+        .route("/services/:name", put(update_service_config))
+        .route(
+            "/discovery-sources",
+            get(list_discovery_sources).post(create_discovery_source),
+        )
+        .route(
+            "/discovery-sources/:id",
+            put(update_discovery_source).delete(delete_discovery_source),
+        )
+        .route("/global-plugins", get(get_global_plugins))
+        .route("/global-plugins/:name", put(update_global_plugin))
+        .route("/domains", get(get_domains).post(create_domain))
+        .route("/domains/:name", delete(delete_domain))
+        .route(
+            "/tls-certificates",
+            get(get_tls_certificates).post(create_tls_certificate),
+        )
+        .route("/tls-certificates/:id", delete(delete_tls_certificate))
+        .route(
+            "/mcp/services",
+            get(get_mcp_services).post(create_mcp_service),
+        )
+        .route(
+            "/mcp/services/:id",
+            put(update_mcp_service).delete(delete_mcp_service),
+        )
+        .route("/mcp/services/:id/tools", get(get_mcp_service_tools))
+        .layer(from_fn_with_state(state.clone(), auth_middleware));
+
+    let api_router = Router::new()
+        .merge(public_router)
+        .merge(protected_router)
+        .with_state(state);
+
+    let cors = CorsLayer::permissive();
+    let app = Router::new().nest("/api", api_router).layer(cors);
+
+    setup_frontend_routing(app)
+}
