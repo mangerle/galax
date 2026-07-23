@@ -100,12 +100,18 @@ impl Default for McpGlobalConfig {
     }
 }
 
+/// MCP 上游响应体默认缓冲上限 (16MB)
+pub const DEFAULT_MCP_RESPONSE_BUFFER_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Inline OpenAPI 规范文本最大限制 (8MB)
+pub const MAX_OPENAPI_INLINE_CONTENT_SIZE: usize = 8 * 1024 * 1024;
+
 fn default_mcp_path_prefix() -> String {
     crate::mcp::DEFAULT_PATH_PREFIX.to_string()
 }
 
 fn default_response_buffer_limit() -> usize {
-    16 * 1024 * 1024
+    DEFAULT_MCP_RESPONSE_BUFFER_LIMIT
 }
 
 /// 单个 MCP 服务的配置。
@@ -314,7 +320,7 @@ pub fn validate_mcp_entity(mcp_service: &McpServiceConfig, path_prefix: &str) ->
                 mcp_service.id
             );
         }
-        OpenapiLocation::Inline { content } if content.len() > 8 * 1024 * 1024 => {
+        OpenapiLocation::Inline { content } if content.len() > MAX_OPENAPI_INLINE_CONTENT_SIZE => {
             bail!(
                 "MCP 服务 [{}] 的 openapi.source.inline.content 超过 8MB 大小限制",
                 mcp_service.id
