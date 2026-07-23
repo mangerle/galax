@@ -1,0 +1,238 @@
+use std::net::SocketAddr;
+use std::str::FromStr;
+
+use log::{debug, error, info};
+use pingora::proxy::Session;
+use pingora::upstreams::peer::HttpPeer;
+
+use galax_plugin::GatewayCtx;
+use galax_router::{Route, UpstreamTarget};
+
+use super::timeout::{
+    resolve_connect_timeout, resolve_idle_timeout, resolve_read_timeout, resolve_tcp_keepalive,
+    resolve_write_timeout,
+};
+use crate::engine::Gateway;
+use crate::mcp;
+
+impl Gateway {
+    /// 目标主机 IP 挑选与 HttpPeer 构建阶段。
+    pub(crate) async fn handle_upstream_peer(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+    ) -> pingora::Result<Box<HttpPeer>> {
+        // MCP 数据面:从 ctx.mcp 取上游,不依赖 matched_route(聚合入口无 route 命中)
+        if let Some(state) = mcp::get_mcp_state(ctx) {
+            let raw_service_name = state
+                .upstream_service
+                .clone()
+                .ok_or_else(|| pingora::Error::new_str("McpUpstreamMissing"))?;
+            let service_name = galax_mcp::strip_upstream_prefix(&raw_service_name).to_string();
+            let (is_tls, protocol) = self
+                .base_config
+                .load()
+                .services
+                .get(&service_name)
+                .map(|s| (s.tls, s.protocol))
+                .unwrap_or((false, galax_config::UpstreamProtocol::Http));
+            let (ip, port, sni_domain, _) = self
+                .select_lb_peer(session, ctx, &service_name, is_tls, protocol)
+                .await?;
+            let mut peer = HttpPeer::new((ip.as_str(), port), is_tls, sni_domain);
+            if protocol == galax_config::UpstreamProtocol::Http2 {
+                peer.options.alpn = pingora::protocols::tls::ALPN::H2;
+            }
+            peer.options.connection_timeout = self.global_connect_timeout;
+            peer.options.read_timeout = self.global_read_timeout;
+            peer.options.write_timeout = self.global_write_timeout;
+            peer.options.idle_timeout = self.global_idle_timeout;
+            return Ok(Box::new(peer));
+        }
+
+        let route = ctx
+            .matched_route
+            .clone()
+            .ok_or_else(|| pingora::Error::new_str("RouteMissing"))?;
+
+        let is_tls = route.target.is_tls();
+
+        let (ip, port, sni_domain, protocol) = match &route.target {
+            UpstreamTarget::LoadBalance {
+                service_name,
+                is_tls: lb_tls,
+                protocol: lb_proto,
+            } => {
+                self.select_lb_peer(session, ctx, service_name, *lb_tls, *lb_proto)
+                    .await?
+            }
+            UpstreamTarget::Direct {
+                host,
+                is_tls: dir_tls,
+                protocol: dir_proto,
+            } => self.resolve_direct_peer(host, *dir_tls, *dir_proto).await?,
+            UpstreamTarget::Mcp => {
+                unreachable!("MCP 已在上方 ctx.mcp 分支提前返回")
+            }
+        };
+
+        let peer_addr = (ip.as_str(), port);
+        debug!(
+            "构建连接 Peer: 地址={:?}, TLS={}, SNI={:?}, 协议={:?}",
+            peer_addr, is_tls, sni_domain, protocol
+        );
+        let mut peer = HttpPeer::new(peer_addr, is_tls, sni_domain);
+        self.apply_peer_options(&mut peer, protocol, route.as_ref());
+
+        Ok(Box::new(peer))
+    }
+
+    pub(crate) async fn select_lb_peer(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+        service_name: &str,
+        is_tls: bool,
+        protocol: galax_config::UpstreamProtocol,
+    ) -> pingora::Result<(String, u16, String, galax_config::UpstreamProtocol)> {
+        let lb = self
+            .lb_registry
+            .get_or_create_load_balancer(service_name)
+            .await
+            .map_err(|_| pingora::Error::new_str("LoadBalancerError"))?;
+
+        let healthy_instances = lb.healthy_instances();
+
+        let plugins = ctx.plugins.clone();
+        let chosen_instance = match plugins.as_deref().filter(|p| !p.is_empty()) {
+            Some(plugins) => {
+                let mut instances = (*healthy_instances).clone();
+                for plugin in plugins.iter() {
+                    if let Err(e) = plugin
+                        .upstream_peer_filter(session, &mut instances, ctx)
+                        .await
+                    {
+                        error!("插件 [{}] 执行失败: {:?}", plugin.name(), e);
+                    }
+                }
+                if instances.is_empty() {
+                    return Err(pingora::Error::new_str("NoAvailableInstance"));
+                }
+                lb.choose(&instances)
+            }
+            None => {
+                if healthy_instances.is_empty() {
+                    return Err(pingora::Error::new_str("NoAvailableInstance"));
+                }
+                lb.choose(&healthy_instances)
+            }
+        };
+
+        let instance = chosen_instance.ok_or_else(|| {
+            error!("服务 [{}] 无可用实例", service_name);
+            pingora::Error::new_str("NoAvailableInstance")
+        })?;
+
+        info!(
+            "成功挑选微服务 [{}] 后端实例: {}:{}",
+            service_name, instance.ip, instance.port
+        );
+
+        let sni = if is_tls {
+            service_name.to_string()
+        } else {
+            String::new()
+        };
+
+        instance
+            .active_conns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.target_instance = Some(instance.clone());
+
+        Ok((instance.ip.clone(), instance.port, sni, protocol))
+    }
+
+    pub(crate) async fn resolve_direct_peer(
+        &self,
+        host: &str,
+        is_tls: bool,
+        protocol: galax_config::UpstreamProtocol,
+    ) -> pingora::Result<(String, u16, String, galax_config::UpstreamProtocol)> {
+        let default_port: u16 = if is_tls { 443 } else { 80 };
+
+        let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
+            (addr, addr.ip().to_string())
+        } else {
+            let (domain, port) = match host.rsplit_once(':') {
+                Some((d, p)) => (d.to_string(), p.parse::<u16>().unwrap_or(default_port)),
+                None => (host.to_string(), default_port),
+            };
+            let resolved = tokio::net::lookup_host((domain.as_str(), port))
+                .await
+                .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?
+                .next()
+                .ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"))?;
+            (resolved, domain)
+        };
+
+        Ok((
+            socket_addr.ip().to_string(),
+            socket_addr.port(),
+            sni,
+            protocol,
+        ))
+    }
+
+    pub(crate) fn apply_peer_options(
+        &self,
+        peer: &mut HttpPeer,
+        protocol: galax_config::UpstreamProtocol,
+        route: &Route,
+    ) {
+        let dynamic_config = self.base_config.load();
+        let service_config = match &route.target {
+            UpstreamTarget::LoadBalance { service_name, .. } => {
+                dynamic_config.services.get(service_name)
+            }
+            _ => None,
+        };
+        let service_timeout = service_config.and_then(|s| s.timeout.as_ref());
+        let route_timeout = route.timeout.as_ref();
+        let is_ws = route.target.is_ws();
+
+        if protocol == galax_config::UpstreamProtocol::Http2 {
+            peer.options.alpn = pingora::protocols::tls::ALPN::H2;
+        }
+
+        peer.options.connection_timeout = Some(resolve_connect_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_connect_timeout,
+        ));
+        peer.options.read_timeout = Some(resolve_read_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_read_timeout,
+            is_ws,
+        ));
+        peer.options.write_timeout = Some(resolve_write_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_write_timeout,
+            is_ws,
+        ));
+        peer.options.idle_timeout = resolve_idle_timeout(
+            route_timeout,
+            service_timeout,
+            self.global_idle_timeout,
+            is_ws,
+        );
+        peer.options.tcp_keepalive = resolve_tcp_keepalive(
+            route_timeout,
+            service_timeout,
+            self.global_tcp_keepalive_idle,
+            self.global_tcp_keepalive_interval,
+            self.global_tcp_keepalive_count,
+        );
+    }
+}
