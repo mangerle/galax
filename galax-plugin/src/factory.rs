@@ -32,8 +32,10 @@ impl PluginRegistry {
 
     /// 注册一个自定义插件创建器。
     pub fn register(&mut self, creator: &'static dyn PluginCreator) {
-        self.creators
-            .insert(creator.plugin_name().to_string(), creator);
+        let name = creator.plugin_name();
+        if self.creators.insert(name.to_string(), creator).is_some() {
+            log::warn!("插件创建器 [{}] 存在同名重复注册，旧创建器已被覆盖", name);
+        }
     }
 
     /// 根据结构化的 PluginDefinition 配置，动态多态创建插件实例。
