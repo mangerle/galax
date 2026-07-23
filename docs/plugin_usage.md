@@ -50,6 +50,8 @@
 | `BodySizeLimit` | request_filter / request_body_filter / response_body_filter | 请求体与响应体大小限制(支持 chunked 流式累计) |
 | `ApiSignature` | request_filter | API 签名验签(HMAC-SHA256) |
 | `Jwt` | request_filter | JWT 鉴权(签名/声明校验 + claims 注入) |
+| `ApiKey` | request_filter | API Key 鉴权(支持多 Header/Query 提取与 Client ID 注入) |
+| `BasicAuth` | request_filter | Basic Auth 账密鉴权(支持 WWW-Authenticate 401 提示与用户名注入) |
 | `RequestId` | request_filter | 请求 ID 生成与透传 |
 
 > 四个执行阶段的含义见 [附录 A](#附录-a执行阶段说明)。
@@ -558,6 +560,70 @@ AppKey + "\n" + Timestamp + "\n" + Path + "\n" + QueryString
 - `exp`/`nbf` 强制校验(若 token 携带);`iss`/`aud` 仅在配置时校验。
 - `inject_claims` 注入前会先清除请求中客户端可能伪造的同名头,防下游被欺骗;claim 为数组时(如 `groups`)取字符串元素逗号拼接。
 - 缺少 token 返回 401;签名无效/过期/iss/aud 不匹配均返回 401,响应体为中文错误提示。
+
+---
+
+### 6.6 ApiKey(API Key 鉴权)
+
+**作用**:在 `request_filter` 阶段提取请求中携带的 API Key 凭证，通过无锁高散列 `HashMap` 进行 $O(1)$ 常数时间校验，验证通过后可将对应的 Client ID 注入下游请求头；校验失败短路返回 401。
+
+**执行阶段**:request_filter
+
+**配置参数**
+
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `keys` | Array<Object> | 是 | - | 允许的 API Key 列表，每项包含 `key` 和 `client_id`。 |
+| `header_names` | Array<String> | 否 | `["X-API-Key", "api-key"]` | 从请求头提取 API Key 的 Header 键列表。 |
+| `query_names` | Array<String> | 否 | `["api_key", "apikey"]` | 从 URL Query 提取 API Key 的参数名列表（支持 Percent-Decoding URL 解码）。 |
+| `inject_client_header` | String | 否 | - | 验证通过后向下游注入 Client ID 的 Header 键名（如 `"X-Consumer-Id"`）。注入前清除同名伪造头。 |
+| `hide_credentials` | Boolean | 否 | `true` | 转发给上游前是否剥离 Header 中的 API Key 凭证（防止凭证泄露给后端）。 |
+
+**配置示例**
+
+```yaml
+- name: "ApiKey"
+  args:
+    keys:
+      - key: "sk-live-9876543210"
+        client_id: "partner-app-01"
+      - key: "sk-test-1234567890"
+        client_id: "dev-app-02"
+    header_names: ["X-API-Key"]
+    inject_client_header: "X-Consumer-Id"
+    hide_credentials: true
+```
+
+---
+
+### 6.7 BasicAuth(Basic Auth 账密鉴权)
+
+**作用**:在 `request_filter` 阶段解析标准 `Authorization: Basic <base64>` 请求头并校验账密，验证通过后可将用户名注入下游请求头；校验失败短路返回 401 并附带 `WWW-Authenticate: Basic realm="..."` 响应头，触发浏览器原生的弹窗登录提示框。
+
+**执行阶段**:request_filter
+
+**配置参数**
+
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `users` | Array<Object> | 是 | - | 允许的用户列表，每项包含 `username`、`password` 及可选 `client_id`。 |
+| `realm` | String | 否 | `"Galax Realm"` | 鉴权失败时 `WWW-Authenticate` 响应头中的 Realm 名称。 |
+| `inject_user_header` | String | 否 | - | 验证通过后向下游注入用户名的 Header 键名（如 `"X-Consumer-Username"`）。注入前清除同名伪造头。 |
+| `hide_credentials` | Boolean | 否 | `true` | 转发给上游前是否剥离 `Authorization` 请求头。 |
+
+**配置示例**
+
+```yaml
+- name: "BasicAuth"
+  args:
+    users:
+      - username: "admin"
+        password: "securepassword123"
+        client_id: "admin-user"
+    realm: "Internal Admin Area"
+    inject_user_header: "X-Consumer-Username"
+    hide_credentials: true
+```
 
 ---
 

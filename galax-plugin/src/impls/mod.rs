@@ -1,4 +1,6 @@
+pub mod api_key;
 pub mod api_signature;
+pub mod basic_auth;
 pub mod body_size_limit;
 pub mod circuit_breaker;
 pub mod cors;
@@ -11,7 +13,9 @@ pub mod rate_limit;
 pub mod redirect;
 pub mod request_id;
 
+pub use api_key::ApiKeyPlugin;
 pub use api_signature::ApiSignaturePlugin;
+pub use basic_auth::BasicAuthPlugin;
 pub use circuit_breaker::CircuitBreakerPlugin;
 pub use cors::CorsPlugin;
 pub use gray_release::GrayReleasePlugin;

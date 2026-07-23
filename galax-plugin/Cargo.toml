@@ -29,3 +29,5 @@ tokio = { workspace = true }
 rand = { workspace = true }
 jsonwebtoken = { workspace = true }
 dashmap = { workspace = true }
+base64 = { workspace = true }
+url = { workspace = true }

@@ -1,0 +1,247 @@
+use crate::context::GatewayCtx;
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
+use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use http::HeaderValue;
+use http::header::{AUTHORIZATION, HeaderName, WWW_AUTHENTICATE};
+use pingora::proxy::Session;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::Arc;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_realm() -> String {
+    "Galax Realm".to_string()
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct BasicAuthUser {
+    pub username: String,
+    pub password: String,
+    pub client_id: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct BasicAuthConfig {
+    /// 允许的账号密码用户列表
+    pub users: Vec<BasicAuthUser>,
+    /// 鉴权失败时 `WWW-Authenticate` 头返回的 Realm 名称（默认 `"Galax Realm"`）
+    #[serde(default = "default_realm")]
+    pub realm: String,
+    /// 验证通过后向下游注入用户名的 Header 键名（如 `"X-Consumer-Username"`，可选）
+    #[serde(default)]
+    pub inject_user_header: Option<String>,
+    /// 验证通过后向下游注入 Client ID 的 Header 键名（如 `"X-Consumer-Id"`，可选）
+    #[serde(default)]
+    pub inject_client_header: Option<String>,
+    /// 转发给上游前是否剥离 Authorization 请求头（默认 `true`）
+    #[serde(default = "default_true")]
+    pub hide_credentials: bool,
+}
+
+pub struct BasicAuthPlugin {
+    /// Map of username -> (password, client_id)
+    user_map: HashMap<String, (String, Option<String>)>,
+    www_authenticate_value: String,
+    inject_user_header: Option<(HeaderName, String)>,
+    inject_client_header: Option<(HeaderName, String)>,
+    hide_credentials: bool,
+}
+
+impl BasicAuthPlugin {
+    pub fn new(config: BasicAuthConfig) -> anyhow::Result<Self> {
+        if config.users.is_empty() {
+            anyhow::bail!("BasicAuth 插件必须包含至少一个用户账号配置");
+        }
+
+        let mut user_map = HashMap::with_capacity(config.users.len());
+        for user in config.users {
+            if user.username.trim().is_empty() {
+                anyhow::bail!("BasicAuth 用户账号的 username 不能为空");
+            }
+            user_map.insert(user.username, (user.password, user.client_id));
+        }
+
+        let www_authenticate_value = format!("Basic realm=\"{}\"", config.realm);
+
+        let inject_user_header = if let Some(ref h_name) = config.inject_user_header {
+            let hn = HeaderName::from_str(h_name)
+                .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
+            Some((hn, h_name.clone()))
+        } else {
+            None
+        };
+
+        let inject_client_header = if let Some(ref h_name) = config.inject_client_header {
+            let hn = HeaderName::from_str(h_name)
+                .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
+            Some((hn, h_name.clone()))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            user_map,
+            www_authenticate_value,
+            inject_user_header,
+            inject_client_header,
+            hide_credentials: config.hide_credentials,
+        })
+    }
+
+    /// 从 Session 提取并校验 Base64 账密，返回 (username, client_id)
+    fn authenticate<'a>(&'a self, session: &Session) -> Option<(String, Option<&'a str>)> {
+        let auth_val = session
+            .req_header()
+            .headers
+            .get(AUTHORIZATION)?
+            .to_str()
+            .ok()?;
+
+        let b64_payload = if auth_val.len() >= 6 && auth_val[..6].eq_ignore_ascii_case("Basic ") {
+            auth_val[6..].trim()
+        } else {
+            return None;
+        };
+
+        let decoded_bytes = BASE64_STANDARD.decode(b64_payload).ok()?;
+        let decoded_str = std::str::from_utf8(&decoded_bytes).ok()?;
+
+        let (username, password) = decoded_str.split_once(':')?;
+
+        if let Some((expected_pass, client_id)) = self.user_map.get(username) {
+            if constant_time_eq(expected_pass, password) {
+                return Some((username.to_string(), client_id.as_deref()));
+            }
+        }
+
+        None
+    }
+
+    /// 构建带 WWW-Authenticate 头部的 401 短路响应
+    fn reject_unauthorized(&self) -> PluginAction {
+        let mut headers = HashMap::new();
+        headers.insert(
+            WWW_AUTHENTICATE.as_str().to_string(),
+            self.www_authenticate_value.clone(),
+        );
+
+        PluginAction::ShortCircuit {
+            status: 401,
+            body: serde_json::json!({
+                "error": "UNAUTHORIZED",
+                "message": "Basic Authentication Required"
+            })
+            .to_string(),
+            headers: Some(headers),
+        }
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    if a_bytes.len() != b_bytes.len() {
+        return false;
+    }
+    a_bytes
+        .iter()
+        .zip(b_bytes.iter())
+        .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
+        == 0
+}
+
+#[async_trait]
+impl GatewayPlugin for BasicAuthPlugin {
+    fn name(&self) -> &str {
+        "BasicAuth"
+    }
+
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        let (username, client_id) = match self.authenticate(session) {
+            Some(res) => res,
+            None => {
+                ctx.short_circuited = true;
+                return Ok(self.reject_unauthorized());
+            }
+        };
+
+        // 若配置了剥离 Authorization 头
+        if self.hide_credentials {
+            session.req_header_mut().headers.remove(AUTHORIZATION);
+        }
+
+        // 若配置了注入用户名 Header，清除客户端可能伪造的同名头，并注入 username
+        if let Some((ref hn, _)) = self.inject_user_header {
+            let req_headers = &mut session.req_header_mut().headers;
+            req_headers.remove(hn);
+            if let Ok(hv) = HeaderValue::from_str(&username) {
+                req_headers.insert(hn.clone(), hv);
+            }
+        }
+
+        // 若配置了注入 Client ID Header，清除客户端可能伪造的同名头，并注入 client_id（若无 client_id 则回落使用 username）
+        if let Some((ref hn, _)) = self.inject_client_header {
+            let req_headers = &mut session.req_header_mut().headers;
+            req_headers.remove(hn);
+            let id_str = client_id.unwrap_or(&username);
+            if let Ok(hv) = HeaderValue::from_str(id_str) {
+                req_headers.insert(hn.clone(), hv);
+            }
+        }
+
+        Ok(PluginAction::Continue)
+    }
+}
+
+impl GatewayPluginWithConfig for BasicAuthPlugin {
+    type Config = BasicAuthConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::new(config)?))
+    }
+}
+
+inventory::submit! {
+    &AutoPluginCreator::<BasicAuthPlugin>::new("BasicAuth") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_basic_auth_plugin_creation() {
+        let config = BasicAuthConfig {
+            users: vec![BasicAuthUser {
+                username: "admin".to_string(),
+                password: "password123".to_string(),
+                client_id: Some("user-1".to_string()),
+            }],
+            realm: "Protected Area".to_string(),
+            inject_user_header: Some("X-Consumer-Username".to_string()),
+            inject_client_header: Some("X-Consumer-Id".to_string()),
+            hide_credentials: true,
+        };
+
+        let plugin = BasicAuthPlugin::new(config).unwrap();
+        assert_eq!(
+            plugin.www_authenticate_value,
+            "Basic realm=\"Protected Area\""
+        );
+        let user = plugin.user_map.get("admin").unwrap();
+        assert!(constant_time_eq(&user.0, "password123"));
+        assert!(!constant_time_eq(&user.0, "wrongpass"));
+    }
+}
