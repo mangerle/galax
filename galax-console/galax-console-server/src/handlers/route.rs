@@ -170,7 +170,12 @@ pub async fn update_route_plugin(
     let args: Option<serde_json::Value> = if payload.config_yaml.trim().is_empty() {
         None
     } else {
-        serde_yaml::from_str::<serde_json::Value>(&payload.config_yaml).ok()
+        match serde_yaml::from_str::<serde_json::Value>(&payload.config_yaml) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                return bad_request(format!("插件配置 YAML 语法解析失败: {}", e));
+            }
+        }
     };
     let enabled = payload.enabled;
     let priority = payload.priority;
