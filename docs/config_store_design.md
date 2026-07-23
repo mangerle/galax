@@ -898,7 +898,7 @@ CREATE TABLE mcp_services (
 | version 列定位 | 写相关表（routes/services/mcp_services）及 config_meta 的 version 用于审计追踪，并为未来多实例乐观锁预留；**当前写入正确性不依赖 version 比对**（依赖上述行锁串行化），不要误读为已实现乐观锁 |
 | ON DELETE RESTRICT (domains.certificate_id) | 与 File 后端全量校验语义统一：有域名引用证书时拒绝删除（File 后端 validate 即此行为）。若用 SET NULL，删证书会把域名静默降级为无证书，两个后端语义分叉。Console 需先解绑域名再删证书；store 层将 FK 违例映射为友好错误 |
 | MySQL 行级 CRUD 的校验分层 | 实体级校验（id/uri 非空、MCP 保留字/下划线、OpenAPI 来源非空等无需全量配置的规则）由下沉到 galax-common 的校验子集函数（validate_route_entity / validate_mcp_entity）在 store 层调用；交叉校验（base_path 前缀冲突、upstream 须在 services 声明）行级无法完成，依赖 Console handler 前置检查，modify_all 全量路径有 validate() 兜底。残留风险见 §10 |
-| 事件广播顺序 | 持 `event_order` 本地锁（Mutex<()>）覆盖「事务提交 → 事件广播」全程，保证进程内广播顺序 == 提交顺序（增量重建的前置条件，见 §5.2）。多写者进程间无法协调，需事件携带 version 丢弃旧版本或约定单写者 |
+| 事件广播机制 | 由 `subscribe()` 延迟启动后台 Poller 定时任务（支持随机 Jitter 抖动与超时保护），轮询 `config_meta.version`。检测到 `db_version != local_version` 时读取最新配置并广播 `ConfigEvent::FullReload`。写路径只负责写库与 `bump_version`，彻底解耦写与广播 |
 | rows_affected() 语义 | MySQL 连接不得启用 CLIENT_FOUND_ROWS 标志，否则 INSERT ... ON DUPLICATE KEY UPDATE 无实际变更时返回 1 而非 0，导致 is_new 误判。sqlx 默认不启用此标志，实现时确认连接参数。注：因 ON DUPLICATE KEY UPDATE 子句含 version = version + 1，更新分支总有字段变化，实际返回 1（INSERT）或 2（UPDATE） |
 | TINYINT(1) 代替 BOOLEAN | MySQL 5.7 的 BOOLEAN 是 TINYINT(1) 的别名，显式写更清晰 |
 | DATETIME 代替 TIMESTAMP | TIMESTAMP 有 2038 年上限且受时区影响，DATETIME 更稳定 |
@@ -912,9 +912,8 @@ CREATE TABLE mcp_services (
 pub struct MysqlConfigStore {
     pool: MySqlPool,
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
-    /// 本地广播顺序锁：覆盖「事务提交 -> 事件发送」全程，
-    /// 保证进程内事件广播顺序 == 事务提交顺序（增量重建前置条件）。
-    event_order: tokio::sync::Mutex<()>,
+    /// Poller 轮询任务启动标记，防止多次调用 subscribe() 重复启动多个 Poller 协程
+    poller_started: AtomicBool,
 }
 
 #[async_trait]

@@ -28,6 +28,7 @@
 //! (ON DELETE RESTRICT)在数据库层强制,外键违例映射为与 File 后端一致的友好错误。
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -36,9 +37,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::mysql::{MySql, MySqlPool, MySqlPoolOptions};
 use sqlx::{FromRow, Transaction};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::broadcast;
 
-use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify, diff_configs};
+use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify};
 use galax_common::{
     CertificateConfig, DiscoveryConfig, DomainConfig, DynamicConfig, McpGlobalConfig,
     McpServiceConfig, OpenapiConfig, OpenapiLocation, PluginDefinition, RouteDefinition,
@@ -57,15 +58,14 @@ const DEFAULT_OPENAPI_REFRESH_SECS: i32 = 300;
 ///
 /// 每个配置实体(路由/插件/服务/证书/域名/MCP 服务)独占一行,
 /// 写操作走行级 CRUD(覆盖 trait 默认实现)或全量原子入口 [`modify_all`](ConfigStore::modify_all);
-/// 写入事务提交后即时向 [`broadcast`](broadcast) 通道广播细粒度 [`ConfigEvent`]。
+/// 写入事务提交后自增全局版本号,由后台定时轮询任务(Poller)感知版本变更并广播更新事件。
 #[derive(Debug)]
 pub struct MysqlConfigStore {
     pool: MySqlPool,
     /// 事件广播通道(构造时创建一次,subscribe 复用)
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
-    /// 本地广播顺序锁:覆盖「事务提交 → 事件发送」全程,
-    /// 保证进程内事件广播顺序 == 事务提交顺序(增量重建前置条件,见设计文档 §7.2)。
-    event_order: Mutex<()>,
+    /// Poller 轮询任务启动标记,防止多次调用 subscribe() 重复启动多个 Poller 协程
+    poller_started: AtomicBool,
 }
 
 /// 脱敏 mysql:// 连接串中的用户信息段(用户名:密码),用于日志与系统信息展示,
@@ -131,8 +131,16 @@ impl MysqlConfigStore {
         Ok(Self {
             pool,
             event_tx,
-            event_order: Mutex::new(()),
+            poller_started: AtomicBool::new(false),
         })
+    }
+
+    /// 通过连接池开启读事务全量加载最新配置快照。
+    pub(crate) async fn fetch_config_by_pool(pool: &MySqlPool) -> Result<DynamicConfig> {
+        let mut tx = pool.begin().await.context("开启配置读事务失败")?;
+        let config = Self::load_config_inner(&mut tx).await?;
+        tx.commit().await.context("提交配置读事务失败")?;
+        Ok(config)
     }
 
     // ==================== 事务内全量读写 ====================
@@ -821,15 +829,10 @@ impl MysqlConfigStore {
 #[async_trait]
 impl ConfigStore for MysqlConfigStore {
     async fn load_config(&self) -> Result<DynamicConfig> {
-        let mut tx = self.pool.begin().await.context("开启配置读事务失败")?;
-        let config = Self::load_config_inner(&mut tx).await?;
-        tx.commit().await.context("提交配置读事务失败")?;
-        Ok(config)
+        Self::fetch_config_by_pool(&self.pool).await
     }
 
     async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
-        // event_order 锁覆盖「事务 → 提交 → 广播」全程,保证广播顺序 == 提交顺序
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         // 全局行锁:串行化所有全量写(含其他 Console 实例,行锁由 MySQL 跨连接仲裁)。
         // fetch_one 强制要求种子行存在,缺失即报错而非静默跳过加锁。
@@ -841,19 +844,96 @@ impl ConfigStore for MysqlConfigStore {
         .context("获取 config_meta 全局行锁失败(请确认已执行初始化脚本 docs/sql/mysql.sql)")?;
         // 加锁后在同一事务内读全量——读到的一定是最新状态,不会写回旧快照
         let mut config = Self::load_config_inner(&mut tx).await?;
-        let prev = config.clone(); // 保留改前快照,供 diff 产出细粒度事件
         modify(&mut config).context("修改配置失败")?; // 闭包 Err -> 回滚,什么都不写
         config.validate().context("修改后配置语义校验失败")?;
         Self::save_config_inner(&config, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        // 全量写入后广播 diff 事件(mcp 全局变更仍为 FullReload,由 diff_configs 判定),
-        // 与 File/Nacos 后端的 watcher diff 对齐;仍在 event_order 锁内,广播顺序 == 提交顺序
-        let _ = self.event_tx.send(diff_configs(&prev, &config));
         Ok(())
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>> {
+        if self
+            .poller_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let pool = self.pool.clone();
+            let event_tx = self.event_tx.clone();
+
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                // 启动时优先读取当前版本作为基准，避免启动期触发不必要的重复全量加载
+                let mut local_version: i64 = sqlx::query_scalar::<_, i64>(
+                    "SELECT version FROM config_meta WHERE meta_key = 'global'",
+                )
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(-1);
+
+                loop {
+                    interval.tick().await;
+
+                    // 0 ~ 199ms 的随机 Jitter 抖动打散多节点请求
+                    let jitter_ms = (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_nanos() % 200)
+                        .unwrap_or(0)) as u64;
+                    if jitter_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                    }
+
+                    // 1 秒严格超时查询，防止连接池死锁
+                    let query_fut = sqlx::query_scalar::<_, i64>(
+                        "SELECT version FROM config_meta WHERE meta_key = 'global'",
+                    )
+                    .fetch_optional(&pool);
+
+                    match tokio::time::timeout(Duration::from_secs(1), query_fut).await {
+                        Ok(Ok(Some(db_version))) => {
+                            if db_version != local_version {
+                                // 尝试开启读事务拉取最新配置，只有拉取成功后才更新 local_version，
+                                // 保证若拉取中途失败（如网络抖动），下一次轮询仍能自动重试。
+                                match Self::fetch_config_by_pool(&pool).await {
+                                    Ok(config) => {
+                                        log::info!(
+                                            "MySQL 配置 Poller 检测到全局版本变更: {} -> {}",
+                                            local_version,
+                                            db_version
+                                        );
+                                        local_version = db_version;
+                                        let _ =
+                                            event_tx.send(vec![ConfigEvent::FullReload(config)]);
+                                    }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "MySQL 配置 Poller 检测到版本变更({})但加载最新配置失败(将在下次轮询重试): {:?}",
+                                            db_version,
+                                            e
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Ok(None)) => {
+                            log::warn!(
+                                "MySQL 配置 Poller 查询失败: config_meta 缺失 global 种子行"
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            log::warn!("MySQL 配置 Poller 查询版本失败(自动重试): {:?}", e);
+                        }
+                        Err(_) => {
+                            log::warn!("MySQL 配置 Poller 查询版本超时(自动重试)");
+                        }
+                    }
+                }
+            });
+            log::info!("MySQL 动态配置仓库 Poller 定时轮询任务已成功启动");
+        }
+
         Ok(self.event_tx.subscribe())
     }
 
@@ -861,37 +941,25 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
         validate_route_entity(&route)?; // 实体级校验子集(id/uri 非空)
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let is_new = Self::upsert_route_inner(&route, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let event = if is_new {
-            ConfigEvent::RouteCreated(route)
-        } else {
-            ConfigEvent::RouteUpdated(route)
-        };
-        let _ = self.event_tx.send(vec![event]);
         Ok(is_new)
     }
 
     async fn delete_route(&self, id: &str) -> Result<()> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let deleted = Self::delete_route_inner(id, &mut tx).await?;
         if !deleted {
-            return Ok(()); // 路由不存在,幂等返回,不发事件(与 File 后端 diff 行为一致)
+            return Ok(()); // 路由不存在,幂等返回
         }
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::RouteDeleted(id.to_string())]);
         Ok(())
     }
 
     async fn update_route_with(&self, id: &str, modify: RouteModify<'_>) -> Result<bool> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         // 行级 SELECT ... FOR UPDATE:读-改-写全程在事务内,杜绝锁外读再 upsert 的丢失更新
         let Some(row) = sqlx::query_as::<_, RouteRow>(
@@ -911,24 +979,18 @@ impl ConfigStore for MysqlConfigStore {
         Self::upsert_route_inner(&route, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self.event_tx.send(vec![ConfigEvent::RouteUpdated(route)]);
         Ok(true)
     }
 
     async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> Result<bool> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let is_new = Self::upsert_plugin_inner("global_plugins", &plugin, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::GlobalPluginUpserted(plugin)]);
         Ok(is_new)
     }
 
     async fn delete_global_plugin(&self, name: &str) -> Result<()> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let deleted = Self::delete_plugin_inner("global_plugins", name, &mut tx).await?;
         if !deleted {
@@ -936,26 +998,18 @@ impl ConfigStore for MysqlConfigStore {
         }
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::GlobalPluginDeleted(name.to_string())]);
         Ok(())
     }
 
     async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let is_new = Self::upsert_service_inner(&name, &service, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::ServiceUpserted(name, service)]);
         Ok(is_new)
     }
 
     async fn delete_service(&self, name: &str) -> Result<()> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let deleted = Self::delete_service_inner(name, &mut tx).await?;
         if !deleted {
@@ -963,27 +1017,19 @@ impl ConfigStore for MysqlConfigStore {
         }
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::ServiceDeleted(name.to_string())]);
         Ok(())
     }
 
     async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool> {
         validate_certificate_entity(&cert)?; // 实体级校验子集(id/cert/key 非空)
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let is_new = Self::upsert_certificate_inner(&cert, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::CertificateUpserted(cert)]);
         Ok(is_new)
     }
 
     async fn delete_certificate(&self, id: &str) -> Result<()> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let deleted = Self::delete_certificate_inner(id, &mut tx).await?;
         if !deleted {
@@ -991,27 +1037,19 @@ impl ConfigStore for MysqlConfigStore {
         }
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::CertificateDeleted(id.to_string())]);
         Ok(())
     }
 
     async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool> {
         validate_domain_entity(&domain)?; // 实体级校验子集(host 非空)
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let is_new = Self::upsert_domain_inner(&domain, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::DomainUpserted(domain)]);
         Ok(is_new)
     }
 
     async fn delete_domain(&self, host: &str) -> Result<()> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let deleted = Self::delete_domain_inner(host, &mut tx).await?;
         if !deleted {
@@ -1019,14 +1057,10 @@ impl ConfigStore for MysqlConfigStore {
         }
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::DomainDeleted(host.to_string())]);
         Ok(())
     }
 
     async fn upsert_mcp_service(&self, service: McpServiceConfig) -> Result<bool> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         // 实体级校验需要全局 path_prefix(保留字/冲突判定),事务内读取保证与写入一致
         let path_prefix: String =
@@ -1043,14 +1077,10 @@ impl ConfigStore for MysqlConfigStore {
         let is_new = Self::upsert_mcp_service_inner(&service, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::McpServiceUpserted(service)]);
         Ok(is_new)
     }
 
     async fn delete_mcp_service(&self, id: &str) -> Result<()> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let deleted = Self::delete_mcp_service_inner(id, &mut tx).await?;
         if !deleted {
@@ -1058,26 +1088,18 @@ impl ConfigStore for MysqlConfigStore {
         }
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::McpServiceDeleted(id.to_string())]);
         Ok(())
     }
 
     async fn upsert_discovery_source(&self, source: DiscoveryConfig) -> Result<bool> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let is_new = Self::upsert_discovery_source_inner(&source, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::DiscoverySourceUpserted(source)]);
         Ok(is_new)
     }
 
     async fn delete_discovery_source(&self, id: &str) -> Result<()> {
-        let _order = self.event_order.lock().await;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         let deleted = Self::delete_discovery_source_inner(id, &mut tx).await?;
         if !deleted {
@@ -1085,9 +1107,6 @@ impl ConfigStore for MysqlConfigStore {
         }
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
-        let _ = self
-            .event_tx
-            .send(vec![ConfigEvent::DiscoverySourceDeleted(id.to_string())]);
         Ok(())
     }
 }
@@ -1628,7 +1647,7 @@ mod tests {
         let Some(store) = setup().await else { return };
         let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
-        // 新增 -> RouteCreated
+        // 新增 -> Poller 广播 FullReload
         let is_new = store
             .upsert_route(route("a", "lb://a"))
             .await
@@ -1638,35 +1657,37 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, ConfigEvent::RouteCreated(r) if r.id == "a"))
+                .any(|e| matches!(e, ConfigEvent::FullReload(_)))
         );
 
-        // 同 id 更新 -> RouteUpdated
+        // 同 id 更新 -> Poller 广播 FullReload
         let is_new = store
             .upsert_route(route("a", "lb://a-v2"))
             .await
             .expect("upsert 应成功");
         assert!(!is_new);
         let events = recv_events(&mut rx).await;
-        assert!(events.iter().any(
-            |e| matches!(e, ConfigEvent::RouteUpdated(r) if r.id == "a" && r.uri == "lb://a-v2")
-        ));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+        );
 
-        // 删除 -> RouteDeleted
+        // 删除 -> Poller 广播 FullReload
         store.delete_route("a").await.expect("delete 应成功");
         let events = recv_events(&mut rx).await;
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, ConfigEvent::RouteDeleted(id) if id == "a"))
+                .any(|e| matches!(e, ConfigEvent::FullReload(_)))
         );
 
-        // 删除不存在的路由 -> 静默成功,不发事件
+        // 删除不存在的路由 -> 静默成功,version 不变,Poller 不发事件
         store
             .delete_route("not-exist")
             .await
             .expect("幂等删除应成功");
-        let no_event = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+        let no_event = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
         assert!(no_event.is_err(), "删除不存在的实体不应广播事件");
     }
 
@@ -1700,7 +1721,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, ConfigEvent::RouteUpdated(r) if r.id == "a"))
+                .any(|e| matches!(e, ConfigEvent::FullReload(_)))
         );
 
         // 不存在:不写入,返回 false
@@ -2020,14 +2041,14 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, ConfigEvent::McpServiceUpserted(s) if s.id == "petstore"))
+                .any(|e| matches!(e, ConfigEvent::FullReload(_)))
         );
         store.delete_mcp_service("petstore").await.unwrap();
         let events = recv_events(&mut rx).await;
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, ConfigEvent::McpServiceDeleted(id) if id == "petstore"))
+                .any(|e| matches!(e, ConfigEvent::FullReload(_)))
         );
     }
 
