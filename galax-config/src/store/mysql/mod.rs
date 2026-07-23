@@ -1,0 +1,400 @@
+//! MySQL 动态配置仓库(兼容 MySQL 5.7,见设计文档 §7)。
+//!
+//! 表结构见初始化脚本 `docs/sql/mysql.sql`,由用户手动执行建表;
+//! 本后端构造时仅校验种子行(`config_meta` 全局版本行 + `mcp_global` 单行)存在性,
+//! 缺失即 fail-fast 并提示执行初始化脚本,不自动建表。
+//!
+//! ## 并发模型与集群扩展
+//!
+//! - 全量写 [`modify_all`](ConfigStore::modify_all):单事务内先 `SELECT ... FROM config_meta FOR UPDATE`
+//!   取全局行锁,再「事务内读全量 → 闭包 → validate → 全量写回 → 版本自增 → 提交」;
+//! - 行级 CRUD:依赖行自身排他锁,且其 `UPDATE config_meta` 同样隐式取该行排他锁,
+//!   与 modify_all 天然互斥。行锁由 MySQL 跨连接仲裁,跨进程(多实例 Console)同样安全;
+//! - 事件广播机制:由 `subscribe()` 延迟启动后台 Poller 定时任务(支持随机 Jitter 抖动与 1s 超时保护),
+//!   定时轮询 `config_meta.version`。检测到 `db_version != local_version` 时读取最新配置并广播 `ConfigEvent::FullReload`。
+//!   写路径只负责写库与 `bump_version`,彻底解耦写与广播,天然支持多节点网关集群无缝扩展。
+
+mod operations;
+mod rows;
+#[cfg(test)]
+mod tests;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use tokio::sync::broadcast;
+
+use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify};
+use galax_common::{
+    CertificateConfig, DiscoveryConfig, DomainConfig, DynamicConfig, McpServiceConfig,
+    PluginDefinition, RouteDefinition, ServiceConfig, validate_certificate_entity,
+    validate_domain_entity, validate_mcp_entity, validate_route_entity,
+};
+
+/// 连接池获取连接超时:启动期拿不到连接即 fail-fast。
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 基于 MySQL 的动态配置仓库。
+///
+/// 每个配置实体(路由/插件/服务/证书/域名/MCP 服务)独占一行,
+/// 写操作走行级 CRUD(覆盖 trait 默认实现)或全量原子入口 [`modify_all`](ConfigStore::modify_all);
+/// 写入事务提交后自增全局版本号,由后台定时轮询任务(Poller)感知版本变更并广播更新事件。
+#[derive(Debug)]
+pub struct MysqlConfigStore {
+    pool: MySqlPool,
+    /// 事件广播通道(构造时创建一次,subscribe 复用)
+    event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    /// Poller 轮询任务启动标记,防止多次调用 subscribe() 重复启动多个 Poller 协程
+    poller_started: AtomicBool,
+}
+
+/// 脱敏 mysql:// 连接串中的用户信息段(用户名:密码),用于日志与系统信息展示,
+/// 防止凭证明文泄漏。用户信息以最后一个 '@' 为界(密码中可能含 '@')。
+pub fn mask_mysql_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_, after)) => format!("{scheme}://******@{after}"),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
+impl MysqlConfigStore {
+    /// 连接 MySQL 配置库并校验 schema 已初始化。
+    pub async fn new(url: &str) -> Result<Self> {
+        let masked = mask_mysql_url(url);
+        let pool = MySqlPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(ACQUIRE_TIMEOUT)
+            .connect(url)
+            .await
+            .with_context(|| format!("连接 MySQL 配置库失败({masked})"))?;
+
+        let version: i64 = sqlx::query_scalar::<_, i64>(
+            "SELECT version FROM config_meta WHERE meta_key = 'global'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "MySQL 配置库 schema 校验失败(config_meta 表可能不存在),请先执行初始化脚本 docs/sql/mysql.sql: {e:?}"
+            )
+        })?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "MySQL 配置库缺少 config_meta 全局版本种子行(meta_key='global'),请重新执行初始化脚本 docs/sql/mysql.sql"
+            )
+        })?;
+
+        sqlx::query_scalar::<_, String>("SELECT path_prefix FROM mcp_global WHERE id = 1")
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "MySQL 配置库 schema 校验失败(mcp_global 表可能不存在),请先执行初始化脚本 docs/sql/mysql.sql: {e:?}"
+                )
+            })?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MySQL 配置库缺少 mcp_global 单行种子数据(id=1),请重新执行初始化脚本 docs/sql/mysql.sql"
+                )
+            })?;
+
+        log::info!("MySQL 动态配置仓库已就绪:连接={masked},当前全局版本={version}");
+
+        let (event_tx, _rx) = broadcast::channel(64);
+        Ok(Self {
+            pool,
+            event_tx,
+            poller_started: AtomicBool::new(false),
+        })
+    }
+
+    /// 通过连接池开启读事务全量加载最新配置快照。
+    pub(crate) async fn fetch_config_by_pool(pool: &MySqlPool) -> Result<DynamicConfig> {
+        let mut tx = pool.begin().await.context("开启配置读事务失败")?;
+        let config = Self::load_config_inner(&mut tx).await?;
+        tx.commit().await.context("提交配置读事务失败")?;
+        Ok(config)
+    }
+}
+
+#[async_trait]
+impl ConfigStore for MysqlConfigStore {
+    async fn load_config(&self) -> Result<DynamicConfig> {
+        Self::fetch_config_by_pool(&self.pool).await
+    }
+
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        sqlx::query_scalar::<_, i64>(
+            "SELECT version FROM config_meta WHERE meta_key = 'global' FOR UPDATE",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("获取 config_meta 全局行锁失败(请确认已执行初始化脚本 docs/sql/mysql.sql)")?;
+
+        let mut config = Self::load_config_inner(&mut tx).await?;
+        modify(&mut config).context("修改配置失败")?;
+        config.validate().context("修改后配置语义校验失败")?;
+        Self::save_config_inner(&config, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(())
+    }
+
+    async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>> {
+        if self
+            .poller_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let pool = self.pool.clone();
+            let event_tx = self.event_tx.clone();
+
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                let mut local_version: i64 = sqlx::query_scalar::<_, i64>(
+                    "SELECT version FROM config_meta WHERE meta_key = 'global'",
+                )
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(-1);
+
+                loop {
+                    interval.tick().await;
+
+                    let jitter_ms = (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_nanos() % 200)
+                        .unwrap_or(0)) as u64;
+                    if jitter_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                    }
+
+                    let query_fut = sqlx::query_scalar::<_, i64>(
+                        "SELECT version FROM config_meta WHERE meta_key = 'global'",
+                    )
+                    .fetch_optional(&pool);
+
+                    match tokio::time::timeout(Duration::from_secs(1), query_fut).await {
+                        Ok(Ok(Some(db_version))) => {
+                            if db_version != local_version {
+                                match Self::fetch_config_by_pool(&pool).await {
+                                    Ok(config) => {
+                                        log::info!(
+                                            "MySQL 配置 Poller 检测到全局版本变更: {} -> {}",
+                                            local_version,
+                                            db_version
+                                        );
+                                        local_version = db_version;
+                                        let _ =
+                                            event_tx.send(vec![ConfigEvent::FullReload(config)]);
+                                    }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "MySQL 配置 Poller 检测到版本变更({})但加载最新配置失败(将在下次轮询重试): {:?}",
+                                            db_version,
+                                            e
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Ok(None)) => {
+                            log::warn!(
+                                "MySQL 配置 Poller 查询失败: config_meta 缺失 global 种子行"
+                            );
+                        }
+                        Ok(Err(e)) => {
+                            log::warn!("MySQL 配置 Poller 查询版本失败(自动重试): {:?}", e);
+                        }
+                        Err(_) => {
+                            log::warn!("MySQL 配置 Poller 查询版本超时(自动重试)");
+                        }
+                    }
+                }
+            });
+            log::info!("MySQL 动态配置仓库 Poller 定时轮询任务已成功启动");
+        }
+
+        Ok(self.event_tx.subscribe())
+    }
+
+    // ==================== 行级 CRUD(无发事件依赖) ====================
+
+    async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
+        validate_route_entity(&route)?;
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let is_new = Self::upsert_route_inner(&route, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(is_new)
+    }
+
+    async fn delete_route(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let deleted = Self::delete_route_inner(id, &mut tx).await?;
+        if !deleted {
+            return Ok(());
+        }
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(())
+    }
+
+    async fn update_route_with(&self, id: &str, modify: RouteModify<'_>) -> Result<bool> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let Some(row) = sqlx::query_as::<_, rows::RouteRow>(
+            "SELECT id, uri, predicates, plugins, strip_prefix, strip_index, timeout
+             FROM routes WHERE id = ? FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("锁定路由 [{}] 失败", id))?
+        else {
+            return Ok(false);
+        };
+        let mut route = row.into_def()?;
+        modify(&mut route).context("修改路由失败")?;
+        validate_route_entity(&route)?;
+        Self::upsert_route_inner(&route, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(true)
+    }
+
+    async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> Result<bool> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let is_new = Self::upsert_plugin_inner("global_plugins", &plugin, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(is_new)
+    }
+
+    async fn delete_global_plugin(&self, name: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let deleted = Self::delete_plugin_inner("global_plugins", name, &mut tx).await?;
+        if !deleted {
+            return Ok(());
+        }
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(())
+    }
+
+    async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let is_new = Self::upsert_service_inner(&name, &service, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(is_new)
+    }
+
+    async fn delete_service(&self, name: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let deleted = Self::delete_service_inner(name, &mut tx).await?;
+        if !deleted {
+            return Ok(());
+        }
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(())
+    }
+
+    async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool> {
+        validate_certificate_entity(&cert)?;
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let is_new = Self::upsert_certificate_inner(&cert, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(is_new)
+    }
+
+    async fn delete_certificate(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let deleted = Self::delete_certificate_inner(id, &mut tx).await?;
+        if !deleted {
+            return Ok(());
+        }
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(())
+    }
+
+    async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool> {
+        validate_domain_entity(&domain)?;
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let is_new = Self::upsert_domain_inner(&domain, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(is_new)
+    }
+
+    async fn delete_domain(&self, host: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let deleted = Self::delete_domain_inner(host, &mut tx).await?;
+        if !deleted {
+            return Ok(());
+        }
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(())
+    }
+
+    async fn upsert_mcp_service(&self, service: McpServiceConfig) -> Result<bool> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let path_prefix: String =
+            sqlx::query_scalar::<_, String>("SELECT path_prefix FROM mcp_global WHERE id = 1")
+                .fetch_optional(&mut *tx)
+                .await
+                .context("查询 mcp_global 失败")?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "mcp_global 单行记录(id=1)不存在,请执行初始化脚本 docs/sql/mysql.sql"
+                    )
+                })?;
+        validate_mcp_entity(&service, &path_prefix)?;
+        let is_new = Self::upsert_mcp_service_inner(&service, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(is_new)
+    }
+
+    async fn delete_mcp_service(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let deleted = Self::delete_mcp_service_inner(id, &mut tx).await?;
+        if !deleted {
+            return Ok(());
+        }
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(())
+    }
+
+    async fn upsert_discovery_source(&self, source: DiscoveryConfig) -> Result<bool> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let is_new = Self::upsert_discovery_source_inner(&source, &mut tx).await?;
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(is_new)
+    }
+
+    async fn delete_discovery_source(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        let deleted = Self::delete_discovery_source_inner(id, &mut tx).await?;
+        if !deleted {
+            return Ok(());
+        }
+        Self::bump_version(&mut tx).await?;
+        tx.commit().await.context("提交配置写事务失败")?;
+        Ok(())
+    }
+}

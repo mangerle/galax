@@ -1,0 +1,606 @@
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result};
+use sqlx::Transaction;
+use sqlx::mysql::MySql;
+
+use super::MysqlConfigStore;
+use super::rows::*;
+use galax_common::{
+    CertificateConfig, DiscoveryConfig, DomainConfig, DynamicConfig, McpGlobalConfig,
+    McpServiceConfig, OpenapiLocation, PluginDefinition, RouteDefinition, ServiceConfig,
+};
+
+/// MCP 远程 OpenAPI 默认刷新间隔(秒)。
+const DEFAULT_OPENAPI_REFRESH_SECS: i32 = 300;
+
+impl MysqlConfigStore {
+    // ==================== 事务内全量读写 ====================
+
+    /// 事务内全量读:同一事务(REPEATABLE READ)读取所有表,保证一致性快照。
+    pub(super) async fn load_config_inner(
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<DynamicConfig> {
+        let routes = sqlx::query_as::<_, RouteRow>(
+            "SELECT id, uri, predicates, plugins, strip_prefix, strip_index, timeout
+             FROM routes ORDER BY created_at, id",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 routes 表失败")?
+        .into_iter()
+        .map(RouteRow::into_def)
+        .collect::<Result<Vec<_>>>()?;
+
+        let global_plugins = sqlx::query_as::<_, GlobalPluginRow>(
+            "SELECT name, args, `order` FROM global_plugins ORDER BY name",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 global_plugins 表失败")?
+        .into_iter()
+        .map(GlobalPluginRow::into_def)
+        .collect::<Result<Vec<_>>>()?;
+
+        let services = sqlx::query_as::<_, ServiceRow>(
+            "SELECT name, lb_policy, protocol, tls, health_check, timeout FROM services ORDER BY name",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 services 表失败")?
+        .into_iter()
+        .map(ServiceRow::into_pair)
+        .collect::<Result<BTreeMap<_, _>>>()?;
+
+        let certificates = sqlx::query_as::<_, CertificateRow>(
+            "SELECT id, cert, `key` FROM certificates ORDER BY id",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 certificates 表失败")?
+        .into_iter()
+        .map(CertificateRow::into_def)
+        .collect::<Result<Vec<_>>>()?;
+
+        let domains = sqlx::query_as::<_, DomainRow>(
+            "SELECT host, certificate_id, https_mode FROM domains ORDER BY host",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 domains 表失败")?
+        .into_iter()
+        .map(DomainRow::into_def)
+        .collect::<Result<Vec<_>>>()?;
+
+        let mcp_row = sqlx::query_as::<_, McpGlobalRow>(
+            "SELECT path_prefix, sse_endpoint_mode, response_buffer_limit FROM mcp_global WHERE id = 1",
+        )
+        .fetch_optional(&mut **tx)
+        .await
+        .context("查询 mcp_global 表失败")?;
+
+        let mcp_global_plugins = sqlx::query_as::<_, GlobalPluginRow>(
+            "SELECT name, args, `order` FROM mcp_global_plugins ORDER BY name",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 mcp_global_plugins 表失败")?
+        .into_iter()
+        .map(GlobalPluginRow::into_def)
+        .collect::<Result<Vec<_>>>()?;
+
+        let mcp = match mcp_row {
+            Some(row) => McpGlobalConfig {
+                path_prefix: row.path_prefix,
+                plugins: mcp_global_plugins,
+                sse_endpoint_mode: varchar_to_enum(
+                    &row.sse_endpoint_mode,
+                    "mcp.sse_endpoint_mode",
+                )?,
+                response_buffer_limit: usize::try_from(row.response_buffer_limit)
+                    .map_err(|_| anyhow::anyhow!("mcp.response_buffer_limit 字段非法(负数)"))?,
+            },
+            None => McpGlobalConfig::default(),
+        };
+
+        let mcp_services = sqlx::query_as::<_, McpServiceRow>(
+            "SELECT id, enabled, description, base_path, upstream,
+                    openapi_type, openapi_path, openapi_url, openapi_content, openapi_refresh,
+                    openapi_include, openapi_exclude
+             FROM mcp_services ORDER BY id",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 mcp_services 表失败")?
+        .into_iter()
+        .map(McpServiceRow::into_def)
+        .collect::<Result<Vec<_>>>()?;
+
+        let discovery_sources = sqlx::query_as::<_, DiscoverySourceRow>(
+            "SELECT id, config FROM discovery_sources ORDER BY id",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 discovery_sources 表失败")?
+        .into_iter()
+        .map(DiscoverySourceRow::into_def)
+        .collect::<Result<Vec<_>>>()?;
+
+        Ok(DynamicConfig {
+            routes,
+            global_plugins,
+            services,
+            certificates,
+            domains,
+            mcp,
+            mcp_services,
+            discovery_sources,
+        })
+    }
+
+    /// 事务内全量写:全量替换各表内容。
+    pub(super) async fn save_config_inner(
+        config: &DynamicConfig,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<()> {
+        sqlx::query("DELETE FROM routes")
+            .execute(&mut **tx)
+            .await
+            .context("清空 routes 表失败")?;
+        for route in &config.routes {
+            Self::upsert_route_inner(route, tx).await?;
+        }
+
+        sqlx::query("DELETE FROM global_plugins")
+            .execute(&mut **tx)
+            .await
+            .context("清空 global_plugins 表失败")?;
+        for plugin in &config.global_plugins {
+            Self::upsert_plugin_inner("global_plugins", plugin, tx).await?;
+        }
+
+        sqlx::query("DELETE FROM services")
+            .execute(&mut **tx)
+            .await
+            .context("清空 services 表失败")?;
+        for (name, service) in &config.services {
+            Self::upsert_service_inner(name, service, tx).await?;
+        }
+
+        sqlx::query("DELETE FROM certificates")
+            .execute(&mut **tx)
+            .await
+            .context("清空 certificates 表失败")?;
+        for cert in &config.certificates {
+            Self::upsert_certificate_inner(cert, tx).await?;
+        }
+
+        sqlx::query("DELETE FROM domains")
+            .execute(&mut **tx)
+            .await
+            .context("清空 domains 表失败")?;
+        for domain in &config.domains {
+            Self::upsert_domain_inner(domain, tx).await?;
+        }
+
+        let sse_mode_str = enum_to_varchar(&config.mcp.sse_endpoint_mode, "mcp.sse_endpoint_mode")?;
+        let limit_i64 = i64::try_from(config.mcp.response_buffer_limit)
+            .map_err(|_| anyhow::anyhow!("mcp.response_buffer_limit 超出 i64 范围"))?;
+        sqlx::query(
+            "INSERT INTO mcp_global (id, path_prefix, sse_endpoint_mode, response_buffer_limit)
+             VALUES (1, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 path_prefix = VALUES(path_prefix),
+                 sse_endpoint_mode = VALUES(sse_endpoint_mode),
+                 response_buffer_limit = VALUES(response_buffer_limit)",
+        )
+        .bind(&config.mcp.path_prefix)
+        .bind(sse_mode_str)
+        .bind(limit_i64)
+        .execute(&mut **tx)
+        .await
+        .context("写回 mcp_global 表失败")?;
+
+        sqlx::query("DELETE FROM mcp_global_plugins")
+            .execute(&mut **tx)
+            .await
+            .context("清空 mcp_global_plugins 表失败")?;
+        for plugin in &config.mcp.plugins {
+            Self::upsert_plugin_inner("mcp_global_plugins", plugin, tx).await?;
+        }
+
+        sqlx::query("DELETE FROM mcp_services")
+            .execute(&mut **tx)
+            .await
+            .context("清空 mcp_services 表失败")?;
+        for service in &config.mcp_services {
+            Self::upsert_mcp_service_inner(service, tx).await?;
+        }
+
+        sqlx::query("DELETE FROM discovery_sources")
+            .execute(&mut **tx)
+            .await
+            .context("清空 discovery_sources 表失败")?;
+        for source in &config.discovery_sources {
+            Self::upsert_discovery_source_inner(source, tx).await?;
+        }
+
+        Ok(())
+    }
+
+    /// 递增全局配置版本号。必须在写事务提交前调用。
+    pub(super) async fn bump_version(tx: &mut Transaction<'_, MySql>) -> Result<()> {
+        sqlx::query("UPDATE config_meta SET version = version + 1 WHERE meta_key = 'global'")
+            .execute(&mut **tx)
+            .await
+            .context("更新全局版本号失败")?;
+        Ok(())
+    }
+
+    // ==================== 行级写逻辑(内部 SQL 实现) ====================
+
+    pub(super) async fn upsert_route_inner(
+        route: &RouteDefinition,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let predicates_str = to_json_text(&route.predicates, "predicates")?;
+        let plugins_str = to_json_text(&route.plugins, "plugins")?;
+        let strip_prefix_i32 = route
+            .strip_prefix
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("路由 [{}] 的 strip_prefix 超出 i32 范围", route.id))?;
+        let strip_index_i32 = route
+            .strip_index
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("路由 [{}] 的 strip_index 超出 i32 范围", route.id))?;
+        let timeout_str = match &route.timeout {
+            Some(t) => Some(to_json_text(t, "timeout")?),
+            None => None,
+        };
+
+        let result = sqlx::query(
+            "INSERT INTO routes (id, uri, predicates, plugins, strip_prefix, strip_index, timeout)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 uri = VALUES(uri),
+                 predicates = VALUES(predicates),
+                 plugins = VALUES(plugins),
+                 strip_prefix = VALUES(strip_prefix),
+                 strip_index = VALUES(strip_index),
+                 timeout = VALUES(timeout)",
+        )
+        .bind(&route.id)
+        .bind(&route.uri)
+        .bind(predicates_str)
+        .bind(plugins_str)
+        .bind(strip_prefix_i32)
+        .bind(strip_index_i32)
+        .bind(timeout_str)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("写入路由 [{}] 失败", route.id))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn delete_route_inner(
+        id: &str,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM routes WHERE id = ?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("删除路由 [{}] 失败", id))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub(super) async fn upsert_plugin_inner(
+        table: &str,
+        plugin: &PluginDefinition,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let args_str = match &plugin.args {
+            Some(v) => Some(to_json_text(v, "plugin.args")?),
+            None => None,
+        };
+
+        let sql = format!(
+            "INSERT INTO {table} (name, args, `order`)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 args = VALUES(args),
+                 `order` = VALUES(`order`)"
+        );
+
+        let result = sqlx::query(&sql)
+            .bind(&plugin.name)
+            .bind(args_str)
+            .bind(plugin.order)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("写入插件 [{}] 到表 [{table}] 失败", plugin.name))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn delete_plugin_inner(
+        table: &str,
+        name: &str,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let sql = format!("DELETE FROM {table} WHERE name = ?");
+        let result = sqlx::query(&sql)
+            .bind(name)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("从表 [{table}] 删除插件 [{name}] 失败"))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub(super) async fn upsert_service_inner(
+        name: &str,
+        service: &ServiceConfig,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let protocol_str =
+            enum_to_varchar(&service.protocol, &format!("services[{name}].protocol"))?;
+        let health_check_str = match &service.health_check {
+            Some(hc) => Some(to_json_text(hc, "service.health_check")?),
+            None => None,
+        };
+        let timeout_str = match &service.timeout {
+            Some(t) => Some(to_json_text(t, "service.timeout")?),
+            None => None,
+        };
+
+        let result = sqlx::query(
+            "INSERT INTO services (name, lb_policy, protocol, tls, health_check, timeout)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 lb_policy = VALUES(lb_policy),
+                 protocol = VALUES(protocol),
+                 tls = VALUES(tls),
+                 health_check = VALUES(health_check),
+                 timeout = VALUES(timeout)",
+        )
+        .bind(name)
+        .bind(&service.lb_policy)
+        .bind(protocol_str)
+        .bind(service.tls)
+        .bind(health_check_str)
+        .bind(timeout_str)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("写入服务 [{name}] 失败"))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn delete_service_inner(
+        name: &str,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM services WHERE name = ?")
+            .bind(name)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("删除服务 [{name}] 失败"))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub(super) async fn upsert_certificate_inner(
+        cert: &CertificateConfig,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO certificates (id, cert, `key`)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 cert = VALUES(cert),
+                 `key` = VALUES(`key`)",
+        )
+        .bind(&cert.id)
+        .bind(&cert.cert)
+        .bind(&cert.key)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("写入证书 [{}] 失败", cert.id))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn delete_certificate_inner(
+        id: &str,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM certificates WHERE id = ?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| {
+                if is_fk_violation(&e) {
+                    anyhow::anyhow!("删除证书 [{id}] 失败: 仍有域名绑定此证书,请先解绑域名再试")
+                } else {
+                    anyhow::anyhow!("删除证书 [{id}] 失败: {e:?}")
+                }
+            })?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub(super) async fn upsert_domain_inner(
+        domain: &DomainConfig,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let https_mode_str = enum_to_varchar(
+            &domain.https_mode,
+            &format!("domains[{}].https_mode", domain.host),
+        )?;
+
+        let result = sqlx::query(
+            "INSERT INTO domains (host, certificate_id, https_mode)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 certificate_id = VALUES(certificate_id),
+                 https_mode = VALUES(https_mode)",
+        )
+        .bind(&domain.host)
+        .bind(&domain.certificate_id)
+        .bind(https_mode_str)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| {
+            if is_fk_violation(&e) {
+                let cert_id = domain.certificate_id.as_deref().unwrap_or("<unknown>");
+                anyhow::anyhow!(
+                    "写入域名 [{}] 失败: 引用的证书 [{cert_id}] 不存在",
+                    domain.host
+                )
+            } else {
+                anyhow::anyhow!("写入域名 [{}] 失败: {e:?}", domain.host)
+            }
+        })?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn delete_domain_inner(
+        host: &str,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM domains WHERE host = ?")
+            .bind(host)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("删除域名 [{host}] 失败"))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub(super) async fn upsert_mcp_service_inner(
+        service: &McpServiceConfig,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let (type_str, path_val, url_val, content_val, refresh_val) = match &service.openapi.source
+        {
+            OpenapiLocation::Local { path } => (
+                "local",
+                Some(path.clone()),
+                None,
+                None,
+                DEFAULT_OPENAPI_REFRESH_SECS,
+            ),
+            OpenapiLocation::Remote {
+                url,
+                refresh_interval,
+            } => (
+                "remote",
+                None,
+                Some(url.clone()),
+                None,
+                i32::try_from(*refresh_interval).map_err(|_| {
+                    anyhow::anyhow!(
+                        "MCP 服务 [{}] 的 refresh_interval 超出 i32 范围",
+                        service.id
+                    )
+                })?,
+            ),
+            OpenapiLocation::Inline { content } => (
+                "inline",
+                None,
+                None,
+                Some(content.clone()),
+                DEFAULT_OPENAPI_REFRESH_SECS,
+            ),
+        };
+
+        let include_str = to_json_text(&service.openapi.include, "mcp_services.openapi_include")?;
+        let exclude_str = to_json_text(&service.openapi.exclude, "mcp_services.openapi_exclude")?;
+
+        let result = sqlx::query(
+            "INSERT INTO mcp_services
+                (id, enabled, description, base_path, upstream,
+                 openapi_type, openapi_path, openapi_url, openapi_content, openapi_refresh,
+                 openapi_include, openapi_exclude)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 enabled = VALUES(enabled),
+                 description = VALUES(description),
+                 base_path = VALUES(base_path),
+                 upstream = VALUES(upstream),
+                 openapi_type = VALUES(openapi_type),
+                 openapi_path = VALUES(openapi_path),
+                 openapi_url = VALUES(openapi_url),
+                 openapi_content = VALUES(openapi_content),
+                 openapi_refresh = VALUES(openapi_refresh),
+                 openapi_include = VALUES(openapi_include),
+                 openapi_exclude = VALUES(openapi_exclude)",
+        )
+        .bind(&service.id)
+        .bind(service.enabled)
+        .bind(&service.description)
+        .bind(&service.base_path)
+        .bind(&service.upstream)
+        .bind(type_str)
+        .bind(path_val)
+        .bind(url_val)
+        .bind(content_val)
+        .bind(refresh_val)
+        .bind(include_str)
+        .bind(exclude_str)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("写入 MCP 服务 [{}] 失败", service.id))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn delete_mcp_service_inner(
+        id: &str,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM mcp_services WHERE id = ?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("删除 MCP 服务 [{id}] 失败"))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub(super) async fn upsert_discovery_source_inner(
+        source: &DiscoveryConfig,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let type_str = source.type_name();
+        let config_str = to_json_text(source, "discovery_source")?;
+
+        let result = sqlx::query(
+            "INSERT INTO discovery_sources (id, type, config)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 type = VALUES(type),
+                 config = VALUES(config)",
+        )
+        .bind(source.id())
+        .bind(type_str)
+        .bind(config_str)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("写入发现源 [{}] 失败", source.id()))?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(super) async fn delete_discovery_source_inner(
+        id: &str,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM discovery_sources WHERE id = ?")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("删除发现源 [{id}] 失败"))?;
+        Ok(result.rows_affected() > 0)
+    }
+}

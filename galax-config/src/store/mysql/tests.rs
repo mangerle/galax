@@ -1,0 +1,548 @@
+#![allow(clippy::await_holding_lock)]
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use super::*;
+use galax_common::{
+    CertificateConfig, DomainConfig, HttpsMode, McpServiceConfig, OpenapiConfig, OpenapiLocation,
+    PluginDefinition, Predicates, RouteDefinition, ServiceConfig, UpstreamProtocol,
+};
+
+/// 格式化为合法 mysql:// 带有可解析的主机/端口与简单密码。
+fn mysql_url(user: &str, pass: &str, host: &str, port: u16, db: &str) -> String {
+    format!("mysql://{user}:{pass}@{host}:{port}/{db}")
+}
+
+// 集成测试有意持有 std::sync::Mutex 闸(DB_LOCK)跨越 await 以串行化全部真库用例——
+// 各用例在独立线程的运行时中执行,等锁方只是阻塞线程,不存在同运行时内自死锁。
+#[allow(clippy::await_holding_lock)]
+static DB_LOCK: Mutex<()> = Mutex::new(());
+
+/// 尝试从环境变量 `TEST_MYSQL_URL` 读取连接串;未设置时回退到默认本地配置库。
+async fn setup() -> Option<MysqlConfigStore> {
+    let url = std::env::var("TEST_MYSQL_URL")
+        .unwrap_or_else(|_| "mysql://root:123456@127.0.0.1:3306/galax_test".to_string());
+    let store = MysqlConfigStore::new(&url).await.ok()?;
+
+    // 每次测试前清空非种子表,还原为干净环境
+    let mut tx = store.pool.begin().await.ok()?;
+    sqlx::query("DELETE FROM routes")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    sqlx::query("DELETE FROM global_plugins")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    sqlx::query("DELETE FROM services")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    sqlx::query("DELETE FROM domains")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    sqlx::query("DELETE FROM certificates")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    sqlx::query("DELETE FROM mcp_global_plugins")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    sqlx::query("DELETE FROM mcp_services")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    sqlx::query("DELETE FROM discovery_sources")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    sqlx::query(
+        "UPDATE mcp_global SET path_prefix = '/mcp', sse_endpoint_mode = 'separate', response_buffer_limit = 1048576 WHERE id = 1",
+    )
+    .execute(&mut *tx)
+    .await
+    .ok()?;
+    sqlx::query("UPDATE config_meta SET version = 1 WHERE meta_key = 'global'")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    tx.commit().await.ok()?;
+
+    Some(store)
+}
+
+fn route(id: &str, uri: &str) -> RouteDefinition {
+    RouteDefinition {
+        id: id.to_string(),
+        uri: uri.to_string(),
+        predicates: Predicates::default(),
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    }
+}
+
+fn plugin(name: &str) -> PluginDefinition {
+    PluginDefinition {
+        name: name.to_string(),
+        args: None,
+        order: 0,
+    }
+}
+
+fn service() -> ServiceConfig {
+    ServiceConfig {
+        lb_policy: "round_robin".to_string(),
+        protocol: UpstreamProtocol::Http,
+        tls: false,
+        health_check: None,
+        timeout: None,
+    }
+}
+
+fn cert(id: &str) -> CertificateConfig {
+    CertificateConfig {
+        id: id.to_string(),
+        cert: "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----".to_string(),
+        key: "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----".to_string(),
+    }
+}
+
+fn domain(host: &str, cert_id: Option<&str>) -> DomainConfig {
+    DomainConfig {
+        host: host.to_string(),
+        certificate_id: cert_id.map(str::to_string),
+        https_mode: HttpsMode::Off,
+    }
+}
+
+fn mcp_service(id: &str) -> McpServiceConfig {
+    McpServiceConfig {
+        id: id.to_string(),
+        enabled: true,
+        description: None,
+        base_path: None,
+        openapi: OpenapiConfig {
+            source: OpenapiLocation::Local {
+                path: "openapi.yaml".to_string(),
+            },
+            include: vec![],
+            exclude: vec![],
+        },
+        upstream: None,
+    }
+}
+
+async fn recv_events(rx: &mut broadcast::Receiver<Vec<ConfigEvent>>) -> Vec<ConfigEvent> {
+    tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("期待在 3s 内收到配置事件")
+        .expect("接收事件通道应正常")
+}
+
+#[test]
+fn test_mask_mysql_url() {
+    assert_eq!(
+        mask_mysql_url("mysql://root:123456@127.0.0.1:3306/galax"),
+        "mysql://******@127.0.0.1:3306/galax"
+    );
+    assert_eq!(
+        mask_mysql_url("mysql://user:p%40ss@w%40ord@db.example.com:3306/galax"),
+        "mysql://******@db.example.com:3306/galax"
+    );
+    assert_eq!(
+        mask_mysql_url("mysql://localhost:3306/galax"),
+        "mysql://localhost:3306/galax"
+    );
+    assert_eq!(mask_mysql_url("invalid_url"), "invalid_url");
+}
+
+#[tokio::test]
+async fn test_mysql_load_config_empty_store() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+
+    let config = store.load_config().await.expect("读取配置应成功");
+    assert!(config.routes.is_empty());
+    assert!(config.global_plugins.is_empty());
+    assert!(config.services.is_empty());
+    assert!(config.certificates.is_empty());
+    assert!(config.domains.is_empty());
+    assert_eq!(config.mcp.path_prefix, "/mcp");
+    assert!(config.mcp_services.is_empty());
+    assert!(config.discovery_sources.is_empty());
+}
+
+#[tokio::test]
+async fn test_mysql_modify_all_roundtrip() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+
+    store
+        .modify_all(Box::new(|config| {
+            config.routes.push(route("r1", "lb://service1"));
+            config.global_plugins.push(plugin("prometheus"));
+            config.services.insert("service1".to_string(), service());
+            config.certificates.push(cert("cert1"));
+            config
+                .domains
+                .push(domain("api.example.com", Some("cert1")));
+            config.mcp.path_prefix = "/mcp-v2".to_string();
+            config.mcp_services.push(mcp_service("petstore"));
+            Ok(())
+        }))
+        .await
+        .expect("modify_all 应成功");
+
+    let loaded = store.load_config().await.expect("读取配置应成功");
+    assert_eq!(loaded.routes.len(), 1);
+    assert_eq!(loaded.routes[0].id, "r1");
+    assert_eq!(loaded.global_plugins.len(), 1);
+    assert_eq!(loaded.global_plugins[0].name, "prometheus");
+    assert_eq!(loaded.services.len(), 1);
+    assert!(loaded.services.contains_key("service1"));
+    assert_eq!(loaded.certificates.len(), 1);
+    assert_eq!(loaded.certificates[0].id, "cert1");
+    assert_eq!(loaded.domains.len(), 1);
+    assert_eq!(loaded.domains[0].host, "api.example.com");
+    assert_eq!(loaded.mcp.path_prefix, "/mcp-v2");
+    assert_eq!(loaded.mcp_services.len(), 1);
+    assert_eq!(loaded.mcp_services[0].id, "petstore");
+
+    let version: i64 =
+        sqlx::query_scalar("SELECT version FROM config_meta WHERE meta_key = 'global'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(version, 2, "全量写入后全局版本自增");
+}
+
+#[tokio::test]
+async fn test_mysql_upsert_identical_content_is_not_new() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+
+    let route = route("same", "lb://same");
+    let is_new_1 = store
+        .upsert_route(route.clone())
+        .await
+        .expect("首次 upsert 应成功");
+    assert!(is_new_1, "首次写入应为新增");
+
+    let is_new_2 = store
+        .upsert_route(route.clone())
+        .await
+        .expect("二次 upsert 应成功");
+    assert!(!is_new_2);
+
+    for _ in 0..3 {
+        let is_new = store.upsert_route(route.clone()).await.unwrap();
+        assert!(!is_new);
+    }
+}
+
+#[tokio::test]
+async fn test_mysql_route_crud_and_events() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+    let mut rx = store.subscribe().await.expect("subscribe 应成功");
+
+    let is_new = store
+        .upsert_route(route("a", "lb://a"))
+        .await
+        .expect("upsert 应成功");
+    assert!(is_new);
+    let events = recv_events(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+    );
+
+    let is_new = store
+        .upsert_route(route("a", "lb://a-v2"))
+        .await
+        .expect("upsert 应成功");
+    assert!(!is_new);
+    let events = recv_events(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+    );
+
+    store.delete_route("a").await.expect("delete 应成功");
+    let events = recv_events(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+    );
+
+    store
+        .delete_route("not-exist")
+        .await
+        .expect("幂等删除应成功");
+    let no_event = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
+    assert!(no_event.is_err());
+}
+
+#[tokio::test]
+async fn test_mysql_update_route_with() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+    store.upsert_route(route("a", "lb://a")).await.unwrap();
+    let mut rx = store.subscribe().await.expect("subscribe 应成功");
+
+    let found = store
+        .update_route_with(
+            "a",
+            Box::new(|r| {
+                r.plugins.push(PluginDefinition {
+                    name: "RequestId".to_string(),
+                    args: None,
+                    order: 0,
+                });
+                Ok(())
+            }),
+        )
+        .await
+        .expect("update_route_with 应成功");
+    assert!(found);
+    let config = store.load_config().await.unwrap();
+    assert_eq!(config.routes[0].plugins.len(), 1);
+    assert_eq!(config.routes[0].plugins[0].name, "RequestId");
+    let events = recv_events(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+    );
+
+    let found = store
+        .update_route_with(
+            "not-exist",
+            Box::new(|r| {
+                r.uri = "lb://never".to_string();
+                Ok(())
+            }),
+        )
+        .await
+        .expect("不存在的路由返回 false");
+    assert!(!found);
+}
+
+#[tokio::test]
+async fn test_mysql_global_plugin_crud() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+
+    let p = plugin("cors");
+    assert!(store.upsert_global_plugin(p.clone()).await.unwrap());
+    assert!(!store.upsert_global_plugin(p.clone()).await.unwrap());
+
+    let config = store.load_config().await.unwrap();
+    assert_eq!(config.global_plugins.len(), 1);
+    assert_eq!(config.global_plugins[0].name, "cors");
+
+    store.delete_global_plugin("cors").await.unwrap();
+    let config = store.load_config().await.unwrap();
+    assert!(config.global_plugins.is_empty());
+}
+
+#[tokio::test]
+async fn test_mysql_service_crud() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+
+    let s = service();
+    assert!(
+        store
+            .upsert_service("user-svc".to_string(), s.clone())
+            .await
+            .unwrap()
+    );
+
+    let config = store.load_config().await.unwrap();
+    assert_eq!(config.services.len(), 1);
+    assert!(config.services.contains_key("user-svc"));
+
+    store.delete_service("user-svc").await.unwrap();
+    let config = store.load_config().await.unwrap();
+    assert!(config.services.is_empty());
+}
+
+#[tokio::test]
+async fn test_mysql_certificate_and_domain_crud() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+
+    let c = cert("c1");
+    assert!(store.upsert_certificate(c).await.unwrap());
+
+    let d = domain("example.com", Some("c1"));
+    assert!(store.upsert_domain(d).await.unwrap());
+
+    let config = store.load_config().await.unwrap();
+    assert_eq!(config.certificates.len(), 1);
+    assert_eq!(config.domains.len(), 1);
+    assert_eq!(config.domains[0].certificate_id.as_deref(), Some("c1"));
+
+    let err = store.delete_certificate("c1").await.unwrap_err();
+    assert!(format!("{:?}", err).contains("解绑"));
+
+    store.delete_domain("example.com").await.unwrap();
+    store.delete_certificate("c1").await.unwrap();
+
+    let config = store.load_config().await.unwrap();
+    assert!(config.certificates.is_empty());
+    assert!(config.domains.is_empty());
+}
+
+#[tokio::test]
+async fn test_mysql_mcp_service_crud() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+
+    let mut svc = mcp_service("_invalid_id");
+    let err = store
+        .upsert_mcp_service(svc)
+        .await
+        .expect_err("下划线 id 应拒绝");
+    assert!(format!("{:?}", err).contains("下划线"));
+
+    let mut rx = store.subscribe().await.expect("subscribe 应成功");
+    svc = mcp_service("petstore");
+    let is_new = store.upsert_mcp_service(svc).await.expect("upsert 应成功");
+    assert!(is_new);
+    let events = recv_events(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+    );
+    store.delete_mcp_service("petstore").await.unwrap();
+    let events = recv_events(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+    );
+}
+
+#[tokio::test]
+async fn test_mysql_mcp_service_inline_content_roundtrip() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+
+    let inline_svc = McpServiceConfig {
+        id: "inline-petstore".to_string(),
+        enabled: true,
+        description: Some("内联 OpenAPI 测试服务".to_string()),
+        base_path: None,
+        openapi: OpenapiConfig {
+            source: OpenapiLocation::Inline {
+                content: "openapi: 3.0.0\ninfo:\n  title: Petstore\n  version: 1.0.0".to_string(),
+            },
+            include: vec![],
+            exclude: vec![],
+        },
+        upstream: None,
+    };
+
+    store
+        .upsert_mcp_service(inline_svc.clone())
+        .await
+        .expect("写入 Inline MCP 服务应成功");
+
+    let loaded = store.load_config().await.expect("读取配置应成功");
+    let found = loaded
+        .mcp_services
+        .iter()
+        .find(|s| s.id == "inline-petstore")
+        .expect("应能读到写入的 Inline MCP 服务");
+
+    if let OpenapiLocation::Inline { content } = &found.openapi.source {
+        assert_eq!(
+            content,
+            "openapi: 3.0.0\ninfo:\n  title: Petstore\n  version: 1.0.0"
+        );
+    } else {
+        panic!("期望 OpenapiLocation::Inline 模式");
+    }
+
+    store.delete_mcp_service("inline-petstore").await.unwrap();
+}
+
+#[tokio::test]
+async fn test_mysql_modify_all_full_reload_and_abort() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+    let mut rx = store.subscribe().await.expect("subscribe 应成功");
+
+    let version_before: i64 =
+        sqlx::query_scalar("SELECT version FROM config_meta WHERE meta_key = 'global'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    store
+        .modify_all(Box::new(|config| {
+            config.mcp.path_prefix = "/custom-prefix".to_string();
+            Ok(())
+        }))
+        .await
+        .expect("modify_all 应成功");
+    let events = recv_events(&mut rx).await;
+    assert_eq!(events.len(), 1, "全量写应只产出一个 FullReload");
+    assert!(
+        matches!(&events[0], ConfigEvent::FullReload(c) if c.mcp.path_prefix == "/custom-prefix")
+    );
+
+    let version_after: i64 =
+        sqlx::query_scalar("SELECT version FROM config_meta WHERE meta_key = 'global'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(version_after, version_before + 1);
+
+    let abort_res = store
+        .modify_all(Box::new(|_| anyhow::bail!("模拟底层异常放弃提交")))
+        .await;
+    assert!(abort_res.is_err(), "闭包 bail 应导致整单中途放弃");
+
+    let version_aborted: i64 =
+        sqlx::query_scalar("SELECT version FROM config_meta WHERE meta_key = 'global'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(version_aborted, version_after, "中途放弃时不应自增版本号");
+}
+
+#[tokio::test]
+async fn test_mysql_invalid_domain_refers_nonexist_cert() {
+    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = setup().await else { return };
+
+    let d = domain("invalid.example.com", Some("cert-not-exist"));
+    let err = store
+        .upsert_domain(d)
+        .await
+        .expect_err("引用不存在的证书应拒绝");
+    assert!(format!("{:?}", err).contains("不存在"));
+}
+
+#[tokio::test]
+async fn test_mysql_new_invalid_url_fails() {
+    let empty_url = mysql_url("root", "", "127.0.0.1", 3306, "nonexist_db");
+    let err = MysqlConfigStore::new(&empty_url)
+        .await
+        .expect_err("非法/不可达数据库连接应 fail-fast");
+    assert!(
+        format!("{:?}", err).contains("连接 MySQL 配置库失败"),
+        "期望含脱敏后的连接提示,实际为: {err:?}"
+    );
+}
