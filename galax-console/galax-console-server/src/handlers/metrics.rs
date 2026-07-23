@@ -6,8 +6,12 @@ use crate::models::{
 };
 use crate::service::ApiResponse;
 
-fn get_label(label_map: &std::collections::HashMap<&str, &str>, key: &str) -> String {
-    label_map.get(key).copied().unwrap_or_default().to_string()
+fn get_label(m: &prometheus::proto::Metric, key: &str) -> String {
+    m.get_label()
+        .iter()
+        .find(|l| l.get_name() == key)
+        .map(|l| l.get_value().to_string())
+        .unwrap_or_default()
 }
 
 fn get_gauge_i64(m: &prometheus::proto::Metric) -> i64 {
@@ -22,47 +26,35 @@ fn get_counter_u64(m: &prometheus::proto::Metric) -> u64 {
     m.get_counter().get_value() as u64
 }
 
-fn parse_request_metric(
-    m: &prometheus::proto::Metric,
-    label_map: &std::collections::HashMap<&str, &str>,
-) -> RequestMetric {
+fn parse_request_metric(m: &prometheus::proto::Metric) -> RequestMetric {
     RequestMetric {
-        route: get_label(label_map, "route"),
-        method: get_label(label_map, "method"),
-        status: get_label(label_map, "status"),
+        route: get_label(m, "route"),
+        method: get_label(m, "method"),
+        status: get_label(m, "status"),
         value: m.get_counter().get_value() as u64,
     }
 }
 
-fn parse_upstream_error_metric(
-    m: &prometheus::proto::Metric,
-    label_map: &std::collections::HashMap<&str, &str>,
-) -> UpstreamErrorMetric {
+fn parse_upstream_error_metric(m: &prometheus::proto::Metric) -> UpstreamErrorMetric {
     UpstreamErrorMetric {
-        route: get_label(label_map, "route"),
-        error_type: get_label(label_map, "error_type"),
+        route: get_label(m, "route"),
+        error_type: get_label(m, "error_type"),
         value: m.get_counter().get_value() as u64,
     }
 }
 
-fn parse_plugin_short_circuit_metric(
-    m: &prometheus::proto::Metric,
-    label_map: &std::collections::HashMap<&str, &str>,
-) -> PluginShortCircuitMetric {
+fn parse_plugin_short_circuit_metric(m: &prometheus::proto::Metric) -> PluginShortCircuitMetric {
     PluginShortCircuitMetric {
-        route: get_label(label_map, "route"),
-        plugin: get_label(label_map, "plugin"),
-        status: get_label(label_map, "status"),
+        route: get_label(m, "route"),
+        plugin: get_label(m, "plugin"),
+        status: get_label(m, "status"),
         value: m.get_counter().get_value() as u64,
     }
 }
 
-fn parse_request_duration_metric(
-    m: &prometheus::proto::Metric,
-    label_map: &std::collections::HashMap<&str, &str>,
-) -> RequestDurationMetric {
-    let route = get_label(label_map, "route");
-    let method = get_label(label_map, "method");
+fn parse_request_duration_metric(m: &prometheus::proto::Metric) -> RequestDurationMetric {
+    let route = get_label(m, "route");
+    let method = get_label(m, "method");
     let hist = m.get_histogram();
     let count = hist.get_sample_count();
     let sum = hist.get_sample_sum();
@@ -101,11 +93,6 @@ pub async fn metrics_handler() -> impl IntoResponse {
     for mf in metric_families {
         let name = mf.get_name();
         for m in mf.get_metric() {
-            let mut label_map = std::collections::HashMap::new();
-            for lp in m.get_label() {
-                label_map.insert(lp.get_name(), lp.get_value());
-            }
-
             match name {
                 "galax_active_requests" => {
                     active_requests = get_gauge_i64(m);
@@ -138,16 +125,16 @@ pub async fn metrics_handler() -> impl IntoResponse {
                     max_fds = get_gauge_u64(m);
                 }
                 "galax_requests_total" => {
-                    requests_total.push(parse_request_metric(m, &label_map));
+                    requests_total.push(parse_request_metric(m));
                 }
                 "galax_upstream_errors_total" => {
-                    upstream_errors.push(parse_upstream_error_metric(m, &label_map));
+                    upstream_errors.push(parse_upstream_error_metric(m));
                 }
                 "galax_plugin_short_circuits_total" => {
-                    plugin_short_circuits.push(parse_plugin_short_circuit_metric(m, &label_map));
+                    plugin_short_circuits.push(parse_plugin_short_circuit_metric(m));
                 }
                 "galax_request_duration_seconds" => {
-                    request_duration.push(parse_request_duration_metric(m, &label_map));
+                    request_duration.push(parse_request_duration_metric(m));
                 }
                 _ => {}
             }
