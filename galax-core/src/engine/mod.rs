@@ -1,0 +1,571 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::Result;
+use arc_swap::ArcSwap;
+
+use galax_config::{ConfigEvent, DynamicConfig, TimeoutConfig};
+use galax_discovery::build_discovery_client_from_config;
+use galax_lb::LoadBalancerRegistry;
+use galax_plugin::GatewayPlugin;
+use galax_router::RouteRegistry;
+
+mod builder;
+mod mcp;
+
+#[cfg(test)]
+mod tests;
+
+pub use builder::build_plugin_cache;
+pub use mcp::McpRefreshService;
+
+pub(crate) use builder::try_build_state;
+pub(crate) use builder::try_rebuild_state_selective;
+
+/// MCP 路由的统一 id:所有 mcp_services 共享一条 catch-all 路由。
+pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
+
+/// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
+pub struct GatewayState {
+    pub route_registry: Arc<RouteRegistry>,
+    #[allow(clippy::type_complexity)]
+    pub plugin_cache: Arc<HashMap<String, Arc<[Arc<dyn GatewayPlugin>]>>>,
+    pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
+    pub mcp_registry: Arc<galax_mcp::McpRegistry>,
+}
+
+/// 网关运行时。
+#[derive(Clone)]
+pub struct Gateway {
+    /// 路由匹配 + 插件缓存的原子状态实体(热路径读)
+    pub state: Arc<ArcSwap<GatewayState>>,
+
+    /// 负载均衡器注册表(管理所有微服务的懒加载 LB)
+    pub lb_registry: Arc<LoadBalancerRegistry>,
+
+    /// MCP SSE 会话注册表
+    pub session_registry: Arc<galax_mcp::SessionRegistry>,
+
+    /// 当前生效的动态配置基线
+    pub(crate) base_config: Arc<ArcSwap<DynamicConfig>>,
+
+    /// 服务发现衍生的服务名集合
+    discovered_services: Arc<ArcSwap<HashSet<String>>>,
+
+    /// 重建失败的累计次数
+    rebuild_fail_count: Arc<AtomicU64>,
+
+    /// 全局建连超时
+    pub(crate) global_connect_timeout: Option<Duration>,
+
+    /// 全局读超时
+    pub(crate) global_read_timeout: Option<Duration>,
+
+    /// 全局写超时
+    pub(crate) global_write_timeout: Option<Duration>,
+
+    /// 全局连接空闲超时
+    pub(crate) global_idle_timeout: Option<Duration>,
+
+    /// 全局 TCP Keepalive 空闲探测时间
+    pub(crate) global_tcp_keepalive_idle: Option<Duration>,
+    /// 全局 TCP Keepalive 探测间隔
+    pub(crate) global_tcp_keepalive_interval: Option<Duration>,
+    /// 全局 TCP Keepalive 最大失败次数
+    pub(crate) global_tcp_keepalive_count: Option<u64>,
+
+    /// 网关就绪标志
+    ready: Arc<AtomicBool>,
+
+    /// 动态配置仓库
+    pub config_store: Arc<RwLock<Option<Arc<dyn galax_config::ConfigStore>>>>,
+
+    /// 配置仓库就绪通知
+    pub config_store_notify: Arc<tokio::sync::Notify>,
+
+    /// 静态配置的默认证书路径 (cert_path, key_path)
+    default_cert_paths: Option<(String, String)>,
+}
+
+impl Gateway {
+    /// 创建一个新的网关实例。
+    pub fn new(
+        lb_registry: Arc<LoadBalancerRegistry>,
+        initial_config: DynamicConfig,
+        timeout_config: TimeoutConfig,
+        default_cert_paths: Option<(String, String)>,
+    ) -> Result<Self> {
+        let global_connect_timeout = timeout_config.connect.map(Duration::from_secs);
+        let global_read_timeout = timeout_config.read.map(Duration::from_secs);
+        let global_write_timeout = timeout_config.write.map(Duration::from_secs);
+        let global_idle_timeout = timeout_config.idle.map(Duration::from_secs);
+        let (global_tcp_keepalive_idle, global_tcp_keepalive_interval, global_tcp_keepalive_count) =
+            if let Some(ref tk) = timeout_config.tcp_keepalive {
+                (
+                    tk.idle.map(Duration::from_secs),
+                    tk.interval.map(Duration::from_secs),
+                    tk.count,
+                )
+            } else {
+                (None, None, None)
+            };
+
+        let default_paths = default_cert_paths
+            .as_ref()
+            .map(|(c, k)| (c.as_str(), k.as_str()));
+        let (state, route_count) =
+            try_build_state(&initial_config, &HashSet::new(), default_paths)?;
+
+        crate::metrics::ROUTES_COUNT.set(route_count as i64);
+        let gw = Self {
+            state: Arc::new(ArcSwap::new(Arc::new(state))),
+            lb_registry,
+            session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
+            base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
+            discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
+            rebuild_fail_count: Arc::new(AtomicU64::new(0)),
+            global_connect_timeout,
+            global_read_timeout,
+            global_write_timeout,
+            global_idle_timeout,
+            global_tcp_keepalive_idle,
+            global_tcp_keepalive_interval,
+            global_tcp_keepalive_count,
+            ready: Arc::new(AtomicBool::new(false)),
+            config_store: Arc::new(RwLock::new(None)),
+            config_store_notify: Arc::new(tokio::sync::Notify::new()),
+            default_cert_paths,
+        };
+
+        Ok(gw)
+    }
+
+    /// 更新单个 MCP 服务的工具列表并重建 state
+    pub fn update_mcp_service_tools(
+        &self,
+        service_id: &str,
+        pairs: Vec<galax_mcp::openapi::ParsedToolPair>,
+    ) {
+        self.state.rcu(|current| {
+            let mut new_services = current.mcp_registry.services_map().clone();
+            if let Some(runtime) = new_services.get(service_id) {
+                let mut new_runtime = (**runtime).clone();
+                new_runtime.update_tools(pairs.clone());
+                new_services.insert(service_id.to_string(), Arc::new(new_runtime));
+                let new_registry = galax_mcp::McpRegistry::new_from_map(new_services);
+                Arc::new(GatewayState {
+                    route_registry: current.route_registry.clone(),
+                    plugin_cache: current.plugin_cache.clone(),
+                    tls_cert_manager: current.tls_cert_manager.clone(),
+                    mcp_registry: Arc::new(new_registry),
+                })
+            } else {
+                current.clone()
+            }
+        });
+    }
+
+    /// 应用动态配置 (全量重构)
+    pub async fn apply_dynamic(&self, config: DynamicConfig) {
+        let discovered = self.discovered_services.load_full();
+        let base_routes_count = config.routes.len();
+        let config_arc = Arc::new(config);
+
+        let new_policies: HashMap<String, String> = config_arc
+            .services
+            .iter()
+            .map(|(k, v)| (k.clone(), v.lb_policy.clone()))
+            .collect();
+        let hc_configs: HashMap<String, Option<galax_config::dynamic::HealthCheckConfig>> =
+            config_arc
+                .services
+                .iter()
+                .map(|(k, v)| (k.clone(), v.health_check.clone()))
+                .collect();
+
+        let config_for_build = config_arc.clone();
+        let default_paths_owned = self.default_cert_paths.clone();
+        let discovered_for_build = discovered.clone();
+        let build_result = tokio::task::spawn_blocking(move || {
+            let default_paths = default_paths_owned
+                .as_ref()
+                .map(|(c, k)| (c.as_str(), k.as_str()));
+            try_build_state(&config_for_build, &discovered_for_build, default_paths)
+        })
+        .await;
+
+        let (new_state, merged_count) = match build_result {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) => {
+                self.handle_rebuild_failure("动态配置", &e);
+                return;
+            }
+            Err(e) => {
+                self.handle_rebuild_failure(
+                    "动态配置",
+                    &anyhow::anyhow!("重建 state 任务 join 失败: {e}"),
+                );
+                return;
+            }
+        };
+
+        self.base_config.store(config_arc);
+        self.state.store(Arc::new(new_state));
+
+        self.handle_rebuild_success(
+            "动态配置驱动",
+            merged_count,
+            base_routes_count,
+            discovered.len(),
+        );
+
+        self.lb_registry.apply_policies(new_policies).await;
+        self.lb_registry
+            .apply_health_check_configs(hc_configs)
+            .await;
+        self.sync_discovery_sources().await;
+    }
+
+    /// 把 `base_config` 的发现源全量同步到 Composite
+    pub async fn sync_discovery_sources(&self) {
+        let Some(composite) = self.lb_registry.discovery_client() else {
+            return;
+        };
+        let config = self.base_config.load_full();
+        let target_ids: HashSet<String> = config
+            .discovery_sources
+            .iter()
+            .map(|s| s.id().to_string())
+            .collect();
+        let current_ids: HashSet<String> = composite.client_ids().into_iter().collect();
+
+        for id in current_ids.iter() {
+            if !target_ids.contains(id.as_str()) {
+                log::info!("发现源同步移除(id={})", id);
+                composite.remove_client(id).await;
+            }
+        }
+
+        let to_add: Vec<_> = config
+            .discovery_sources
+            .iter()
+            .filter(|src| !current_ids.contains(src.id()))
+            .cloned()
+            .collect();
+        if !to_add.is_empty() {
+            let mut set = tokio::task::JoinSet::new();
+            for src in to_add {
+                set.spawn(async move {
+                    let id = src.id().to_string();
+                    match build_discovery_client_from_config(&src).await {
+                        Ok(client) => (id, Ok(client)),
+                        Err(e) => (id, Err(e)),
+                    }
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                match res {
+                    Ok((id, Ok(client))) => {
+                        log::info!("发现源同步加入(id={})", id);
+                        composite.add_client(client);
+                    }
+                    Ok((id, Err(e))) => {
+                        log::error!("构造发现客户端失败(id={:?}): {:?}", id, e);
+                    }
+                    Err(e) => log::error!("发现源 build 任务 join 失败: {:?}", e),
+                }
+            }
+        }
+    }
+
+    /// 按 [`ConfigEvent`] 细粒度增量应用配置变更
+    pub async fn apply_config_events(&self, config: DynamicConfig, events: &[ConfigEvent]) {
+        let discovered = self.discovered_services.load_full();
+        let base_routes_count = config.routes.len();
+        let config_arc = Arc::new(config);
+
+        let need_route = events.iter().any(|e| {
+            matches!(
+                e,
+                ConfigEvent::RouteCreated(_)
+                    | ConfigEvent::RouteUpdated(_)
+                    | ConfigEvent::RouteDeleted(_)
+                    | ConfigEvent::GlobalPluginUpserted(_)
+                    | ConfigEvent::GlobalPluginDeleted(_)
+                    | ConfigEvent::McpServiceUpserted(_)
+                    | ConfigEvent::McpServiceDeleted(_)
+                    | ConfigEvent::FullReload(_)
+            )
+        });
+        let need_tls = events.iter().any(|e| {
+            matches!(
+                e,
+                ConfigEvent::CertificateUpserted(_)
+                    | ConfigEvent::CertificateDeleted(_)
+                    | ConfigEvent::DomainUpserted(_)
+                    | ConfigEvent::DomainDeleted(_)
+                    | ConfigEvent::FullReload(_)
+            )
+        });
+        let need_mcp = events.iter().any(|e| {
+            matches!(
+                e,
+                ConfigEvent::McpServiceUpserted(_)
+                    | ConfigEvent::McpServiceDeleted(_)
+                    | ConfigEvent::FullReload(_)
+            )
+        });
+        let need_lb = events.iter().any(|e| {
+            matches!(
+                e,
+                ConfigEvent::ServiceUpserted(_, _)
+                    | ConfigEvent::ServiceDeleted(_)
+                    | ConfigEvent::FullReload(_)
+            )
+        });
+
+        let new_policies: Option<HashMap<String, String>> = if need_lb {
+            Some(
+                config_arc
+                    .services
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.lb_policy.clone()))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let hc_configs: Option<HashMap<String, Option<galax_config::dynamic::HealthCheckConfig>>> =
+            if need_lb {
+                Some(
+                    config_arc
+                        .services
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.health_check.clone()))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
+        let prev = self.state.load_full();
+        let config_for_build = config_arc.clone();
+        let discovered_for_build = discovered.clone();
+        let default_paths_owned = self.default_cert_paths.clone();
+        let build_result = tokio::task::spawn_blocking(move || {
+            let default_paths = default_paths_owned
+                .as_ref()
+                .map(|(c, k)| (c.as_str(), k.as_str()));
+            try_rebuild_state_selective(
+                &config_for_build,
+                &discovered_for_build,
+                default_paths,
+                &prev,
+                need_route,
+                need_tls,
+                need_mcp,
+            )
+        })
+        .await;
+
+        let new_state = match build_result {
+            Ok(Ok(state)) => Arc::new(state),
+            Ok(Err(e)) => {
+                self.handle_rebuild_failure("动态配置(增量)", &e);
+                return;
+            }
+            Err(e) => {
+                self.handle_rebuild_failure(
+                    "动态配置(增量)",
+                    &anyhow::anyhow!("重建 state 任务 join 失败: {e}"),
+                );
+                return;
+            }
+        };
+
+        let merged_count = new_state.route_registry.routes().len();
+
+        self.base_config.store(config_arc);
+        self.state.store(new_state);
+
+        self.mark_ready();
+        crate::metrics::ROUTES_COUNT.set(merged_count as i64);
+
+        let mut dims: Vec<&str> = Vec::new();
+        if need_route {
+            dims.push("路由树+插件缓存");
+        }
+        if need_tls {
+            dims.push("TLS证书管理器");
+        }
+        if need_mcp {
+            dims.push("MCP注册表");
+        }
+        if need_lb {
+            dims.push("LB策略+健康检查");
+        }
+        log::info!(
+            "网关状态已增量热更新:重建维度[{}],合并后路由总数 {} (base 显式 {} 条, 自动发现服务 {} 个)",
+            dims.join(","),
+            merged_count,
+            base_routes_count,
+            discovered.len(),
+        );
+
+        if need_lb {
+            if let Some(policies) = new_policies {
+                self.lb_registry.apply_policies(policies).await;
+            }
+            if let Some(hc) = hc_configs {
+                self.lb_registry.apply_health_check_configs(hc).await;
+            }
+        }
+
+        for event in events {
+            match event {
+                ConfigEvent::DiscoverySourceUpserted(src) => {
+                    if let Some(composite) = self.lb_registry.discovery_client() {
+                        let composite = composite.clone();
+                        let src = src.clone();
+                        let id = src.id().to_string();
+                        let base_config = self.base_config.clone();
+                        tokio::spawn(async move {
+                            match build_discovery_client_from_config(&src).await {
+                                Ok(client) => {
+                                    match base_config
+                                        .load_full()
+                                        .discovery_sources
+                                        .iter()
+                                        .find(|s| s.id() == id)
+                                    {
+                                        Some(current) if current == &src => {
+                                            log::info!(
+                                                "发现源新增/更新(id={}),已加入 Composite",
+                                                id
+                                            );
+                                            composite.add_client(client);
+                                        }
+                                        Some(_) => log::info!(
+                                            "发现源(id={})build 期间已被更新到新版本,丢弃旧 build",
+                                            id
+                                        ),
+                                        None => {
+                                            log::info!("发现源(id={})build 期间已被移除,丢弃", id)
+                                        }
+                                    }
+                                }
+                                Err(e) => log::error!("构造发现客户端失败(id={:?}): {:?}", id, e),
+                            }
+                        });
+                    }
+                }
+                ConfigEvent::DiscoverySourceDeleted(id) => {
+                    if let Some(composite) = self.lb_registry.discovery_client() {
+                        let removed = composite.remove_client(id).await;
+                        log::info!("发现源删除(id={}, 实际移除={})", id, removed);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 全量替换服务发现衍生的服务名集合
+    pub fn replace_discovered_services(&self, services: HashSet<String>) {
+        let base = self.base_config.load_full();
+        let base_routes_count = base.routes.len();
+        let discovered_count = services.len();
+
+        let (new_state, merged_count) =
+            match try_build_state(&base, &services, self.default_paths()) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.handle_rebuild_failure("服务发现变更", &e);
+                    return;
+                }
+            };
+
+        self.discovered_services.store(Arc::new(services));
+        self.state.store(Arc::new(new_state));
+
+        self.handle_rebuild_success(
+            "服务发现驱动",
+            merged_count,
+            base_routes_count,
+            discovered_count,
+        );
+    }
+
+    fn default_paths(&self) -> Option<(&str, &str)> {
+        self.default_cert_paths
+            .as_ref()
+            .map(|(c, k)| (c.as_str(), k.as_str()))
+    }
+
+    fn handle_rebuild_failure(&self, context: &str, err: &anyhow::Error) {
+        let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::CONFIG_REBUILD_FAILURES.inc();
+        log::error!(
+            "应用{}失败:重建 RouteRegistry 失败,保留旧状态(累计失败 {} -> {}): {:?}",
+            context,
+            prev,
+            prev + 1,
+            err
+        );
+    }
+
+    fn handle_rebuild_success(
+        &self,
+        context: &str,
+        merged_count: usize,
+        base_routes_count: usize,
+        discovered_count: usize,
+    ) {
+        self.mark_ready();
+        crate::metrics::ROUTES_COUNT.set(merged_count as i64);
+        log::info!(
+            "网关状态已原子热更新({}):合并后路由总数 {} (base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条)",
+            context,
+            merged_count,
+            base_routes_count,
+            discovered_count,
+            merged_count.saturating_sub(base_routes_count)
+        );
+    }
+
+    /// 读取 [`try_build_state`] 失败累计次数
+    pub fn rebuild_fail_count(&self) -> u64 {
+        self.rebuild_fail_count.load(Ordering::Relaxed)
+    }
+
+    /// 标记网关已就绪
+    pub fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Relaxed);
+    }
+
+    /// 网关是否就绪
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    /// 当前生效路由总数
+    pub fn route_count(&self) -> usize {
+        self.state.load().route_registry.routes().len()
+    }
+
+    /// 注册当前生效的动态配置仓库
+    pub fn set_config_store(&self, store: Arc<dyn galax_config::ConfigStore>) {
+        *self.config_store.write().unwrap_or_else(|e| e.into_inner()) = Some(store);
+        self.config_store_notify.notify_waiters();
+    }
+
+    /// 获取当前生效的动态配置仓库
+    pub fn config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
+        self.config_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}

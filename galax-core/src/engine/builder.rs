@@ -1,0 +1,194 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::Result;
+
+use galax_config::DynamicConfig;
+use galax_plugin::{GatewayPlugin, create_plugin};
+use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry, UpstreamTarget};
+
+use super::mcp::build_mcp_registry;
+use super::{GatewayState, MCP_ROUTE_ID};
+
+/// 针对给定的路由表和全局插件列表,构建对应的插件缓存,并在此阶段执行基于 order 优先级的预合并排序。
+pub fn build_plugin_cache(
+    route_registry: &RouteRegistry,
+    global_plugins: &[PluginDefinition],
+) -> HashMap<String, Arc<[Arc<dyn GatewayPlugin>]>> {
+    // 1. 预先解析全局插件及其优先级
+    let mut global_list = Vec::new();
+    for def in global_plugins {
+        match create_plugin(def) {
+            Some(plugin) => global_list.push((plugin, def.order)),
+            None => log::warn!("未知全局插件 [{}],已跳过(请检查插件名拼写)", def.name),
+        }
+    }
+
+    let mut plugin_map = HashMap::new();
+
+    // 2. 遍历路由并进行混合稳定排序
+    for (route_id, route) in route_registry.routes() {
+        let mut merged_list = global_list.clone(); // 拷贝 Arc 指针和对应的 order
+
+        for def in &route.plugins {
+            match create_plugin(def) {
+                Some(plugin) => merged_list.push((plugin, def.order)),
+                None => log::warn!(
+                    "路由 [{}] 引用未知插件 [{}],已跳过(请检查插件名拼写)",
+                    route.id,
+                    def.name
+                ),
+            }
+        }
+
+        // 按照 order 优先级从小到大稳定排序,order 越小越先执行
+        merged_list.sort_by_key(|item| item.1);
+
+        // 提取最终有序的插件特征对象列表，并收集为只读 Arc Slice (零内存拷贝)
+        let route_chain: Arc<[Arc<dyn GatewayPlugin>]> =
+            merged_list.into_iter().map(|item| item.0).collect();
+        plugin_map.insert(route_id.clone(), route_chain);
+    }
+    plugin_map
+}
+
+/// 合并「显式路由(base.routes)」与「服务发现衍生兜底路由」。
+pub(crate) fn merge_routes(
+    base: &DynamicConfig,
+    discovered: &HashSet<String>,
+) -> Vec<RouteDefinition> {
+    let mut merged = base.routes.to_vec();
+
+    // 把 base 路由的 URI 收集到 HashSet,O(B) 构建,O(1) 查询
+    let existing_uris: HashSet<&str> = base.routes.iter().map(|r| r.uri.as_str()).collect();
+
+    for svc in discovered.iter() {
+        let service_cfg = base.services.get(svc);
+        let (protocol, tls) = service_cfg.map(|s| (s.protocol, s.tls)).unwrap_or_default();
+        let target = UpstreamTarget::LoadBalance {
+            service_name: svc.clone(),
+            is_tls: tls,
+            protocol,
+        };
+        let target_uri = format!("{}{}", target.to_uri_prefix(), svc);
+        if existing_uris.contains(target_uri.as_str()) {
+            // 已存在同目标的显式路由,跳过兜底
+            continue;
+        }
+        merged.push(RouteDefinition {
+            id: format!("dynamic-{}-route", svc),
+            uri: target_uri,
+            predicates: Predicates {
+                path: Some(vec![format!("/{}/**", svc)]),
+                ..Default::default()
+            },
+            plugins: vec![],
+            strip_prefix: Some(1),
+            strip_index: None,
+            timeout: None,
+        });
+    }
+
+    // 展开 MCP 路由:所有 mcp_services 共享一条 catch-all 路由。
+    if !base.mcp_services.is_empty() {
+        let mut paths = vec![format!("{}/**", base.mcp.path_prefix)];
+        for svc in &base.mcp_services {
+            if let Some(ref bp) = svc.base_path {
+                let bp_trimmed = bp.trim_end_matches('/');
+                if !bp_trimmed.is_empty() {
+                    paths.push(format!("{}/**", bp_trimmed));
+                }
+            }
+        }
+        merged.push(RouteDefinition {
+            id: MCP_ROUTE_ID.to_string(),
+            uri: "mcp://".to_string(),
+            predicates: Predicates {
+                path: Some(paths),
+                ..Default::default()
+            },
+            plugins: base.mcp.plugins.clone(),
+            strip_prefix: None,
+            strip_index: None,
+            timeout: None,
+        });
+    }
+
+    merged
+}
+
+/// 基于给定的 base 配置与 discovered 服务名集合,合并重建 [`GatewayState`]。
+pub(crate) fn try_build_state(
+    base: &DynamicConfig,
+    discovered: &HashSet<String>,
+    default_cert_paths: Option<(&str, &str)>,
+) -> Result<(GatewayState, usize)> {
+    let registry = build_route_registry(base, discovered)?;
+    let merged_count = registry.routes().len();
+    let cache = build_plugin_cache(&registry, &base.global_plugins);
+
+    // 初始化证书与域名管理器
+    let tls_cert_manager = crate::tls::TlsCertificateManager::new(
+        &base.certificates,
+        &base.domains,
+        default_cert_paths,
+    )?;
+
+    Ok((
+        GatewayState {
+            route_registry: Arc::new(registry),
+            plugin_cache: Arc::new(cache),
+            tls_cert_manager: Arc::new(tls_cert_manager),
+            mcp_registry: Arc::new(build_mcp_registry(&base.mcp_services)?),
+        },
+        merged_count,
+    ))
+}
+
+/// 构建 [`RouteRegistry`]:合并显式路由与服务发现兜底路由后注册到 matchit 树。
+pub(crate) fn build_route_registry(
+    base: &DynamicConfig,
+    discovered: &HashSet<String>,
+) -> Result<RouteRegistry> {
+    let merged_routes = merge_routes(base, discovered);
+    RouteRegistry::new(merged_routes)
+}
+
+/// 按 [`ConfigEvent`](galax_config::ConfigEvent) 细粒度选择性重建 state。
+pub(crate) fn try_rebuild_state_selective(
+    base: &DynamicConfig,
+    discovered: &HashSet<String>,
+    default_cert_paths: Option<(&str, &str)>,
+    prev: &GatewayState,
+    need_route: bool,
+    need_tls: bool,
+    need_mcp: bool,
+) -> Result<GatewayState> {
+    let (route_registry, plugin_cache) = if need_route {
+        let registry = Arc::new(build_route_registry(base, discovered)?);
+        let cache = Arc::new(build_plugin_cache(&registry, &base.global_plugins));
+        (registry, cache)
+    } else {
+        (prev.route_registry.clone(), prev.plugin_cache.clone())
+    };
+    let tls_cert_manager = if need_tls {
+        Arc::new(crate::tls::TlsCertificateManager::new(
+            &base.certificates,
+            &base.domains,
+            default_cert_paths,
+        )?)
+    } else {
+        prev.tls_cert_manager.clone()
+    };
+    let mcp_registry = if need_mcp {
+        Arc::new(build_mcp_registry(&base.mcp_services)?)
+    } else {
+        prev.mcp_registry.clone()
+    };
+    Ok(GatewayState {
+        route_registry,
+        plugin_cache,
+        tls_cert_manager,
+        mcp_registry,
+    })
+}
