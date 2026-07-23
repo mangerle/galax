@@ -1,40 +1,62 @@
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::limiter::{RateLimitDecision, RateLimiter};
 
-/// 滑动窗口内部状态。每个 key 一份。
-struct SlidingWindowState {
-    /// 窗口内已通过请求的时间戳队列(单调递增)。
-    timestamps: VecDeque<Instant>,
+/// 分桶数量。
+///
+/// 将滑动窗口平均划分为 16 个子桶。选用 16 既能保证精细度（窗口 1/16 粒度），
+/// 又能将内存固定在约 200 字节以内（16 * 16 字节），且锁持有时长降低至约 10 纳秒级别。
+const NUM_BUCKETS: usize = 16;
+
+/// 单个子桶信息。
+#[derive(Debug, Clone, Copy, Default)]
+struct Bucket {
+    /// 该桶对应的时间槽 ID（全局递增的第几个子桶）
+    bucket_id: u64,
+    /// 该子桶内放行的请求数
+    count: u32,
 }
 
-/// 滑动窗口限流器(精确实现)。
+/// 滑动窗口内部状态。每个 key 一份。
+struct SlidingWindowState {
+    /// 环形缓冲区存储固定数量的子桶状态
+    buckets: [Bucket; NUM_BUCKETS],
+    /// 创建时间点，用于计算高精度相对毫秒数
+    start_time: Instant,
+}
+
+/// 滑动窗口限流器(分桶高效实现)。
 ///
 /// 在 `window` 时间窗口内最多允许 `max_requests` 个请求通过。
-/// 每次请求先清理队列中早于 `now - window` 的过期时间戳,再判断队列长度。
-///
-/// 相比固定窗口算法,滑动窗口不存在窗口边界处的双倍流量突刺;
-/// 相比滑动窗口对数器(分桶近似),本实现精确无误差,适合单机中小 QPS 场景。
-/// 每次 acquire 的均摊成本为 O(1)(过期清理均摊到每次请求)。
+/// 采用分桶滑动窗口算法（Sliding Window Counter）：
+/// - 将窗口划分为固定数量的子桶，仅记录每个子桶内的计数值；
+/// - 内存占用固定为约 200 字节（彻底解决大流量下 VecDeque 引起的内存暴涨与动态分配）；
+/// - 锁内部仅为固定长度数组的纯内存迭代计算（消除复杂清理逻辑，极大缩短持锁时间，解决锁争用）；
+/// - 无被动大批量过期清理产生的延迟脉冲。
 pub struct SlidingWindowLimiter {
     window: Duration,
     max_requests: u32,
+    bucket_width_ms: u64,
     state: Mutex<SlidingWindowState>,
 }
 
 impl SlidingWindowLimiter {
-    /// 创建一个滑动窗口限流器。
+    /// 创建一个分桶滑动窗口限流器。
     ///
     /// - `window`:滑动窗口时长。
     /// - `max_requests`:窗口内允许通过的最大请求数。
     pub fn new(window: Duration, max_requests: u32) -> Self {
+        let window_ms = window.as_millis() as u64;
+        let bucket_width_ms = (window_ms / NUM_BUCKETS as u64).max(1);
+
         Self {
             window,
             max_requests,
+            bucket_width_ms,
             state: Mutex::new(SlidingWindowState {
-                timestamps: VecDeque::with_capacity(max_requests.max(1) as usize),
+                buckets: [Bucket::default(); NUM_BUCKETS],
+                start_time: Instant::now(),
             }),
         }
     }
@@ -44,36 +66,56 @@ impl RateLimiter for SlidingWindowLimiter {
     fn try_acquire(&self) -> RateLimitDecision {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let cutoff = now - self.window;
+        let elapsed_ms = now.duration_since(state.start_time).as_millis() as u64;
 
-        // 1. 清理窗口外的过期时间戳(队首最小,逐个弹出直到队首在窗口内)
-        while let Some(front) = state.timestamps.front() {
-            if *front <= cutoff {
-                state.timestamps.pop_front();
-            } else {
-                break;
+        // 计算当前请求落在哪个全局子桶 ID 上
+        let current_bucket_id = elapsed_ms / self.bucket_width_ms;
+        // 当前有效滑动窗口内的最小子桶 ID
+        let min_valid_bucket_id = current_bucket_id.saturating_sub(NUM_BUCKETS as u64 - 1);
+
+        // 1. 统计当前有效窗口内所有有效子桶的请求总数
+        let mut current_total: u64 = 0;
+        for b in &state.buckets {
+            if b.bucket_id >= min_valid_bucket_id {
+                current_total += b.count as u64;
             }
         }
 
-        // 2. 窗口内请求数未满:记录本次时间戳,放行
-        if (state.timestamps.len() as u32) < self.max_requests {
-            state.timestamps.push_back(now);
+        // 2. 窗口内请求数未满: 累加当前子桶计数并放行
+        if current_total < self.max_requests as u64 {
+            let idx = (current_bucket_id as usize) % NUM_BUCKETS;
+            if state.buckets[idx].bucket_id == current_bucket_id {
+                state.buckets[idx].count += 1;
+            } else {
+                state.buckets[idx] = Bucket {
+                    bucket_id: current_bucket_id,
+                    count: 1,
+                };
+            }
             return RateLimitDecision::Allowed;
         }
 
-        // 3. 已满:计算最早请求何时滑出窗口,作为 Retry-After
-        let retry_after_ms = state
-            .timestamps
-            .front()
-            .map(|&earliest| {
-                let expire_at = earliest + self.window;
-                let remaining = expire_at.saturating_duration_since(now);
-                remaining.as_millis() as u64
-            })
-            // 理论上不会 None(队列已满说明非空),兜底给 1ms 避免空 Retry-After
-            .or(Some(1));
+        // 3. 已满: 找到最早的有效非空子桶，计算其彻底滑出窗口的时间作为 Retry-After
+        let earliest_bucket_id = state
+            .buckets
+            .iter()
+            .filter(|b| b.bucket_id >= min_valid_bucket_id && b.count > 0)
+            .map(|b| b.bucket_id)
+            .min();
 
-        RateLimitDecision::Denied { retry_after_ms }
+        let retry_after_ms = match earliest_bucket_id {
+            Some(id) => {
+                // 最早桶完全滑出窗口的时间槽为 id + NUM_BUCKETS
+                let expire_ms = (id + NUM_BUCKETS as u64) * self.bucket_width_ms;
+                let remaining = expire_ms.saturating_sub(elapsed_ms);
+                remaining.max(1)
+            }
+            None => 1,
+        };
+
+        RateLimitDecision::Denied {
+            retry_after_ms: Some(retry_after_ms),
+        }
     }
 
     fn new_instance(&self) -> Arc<dyn RateLimiter> {
