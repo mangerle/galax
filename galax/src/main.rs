@@ -112,7 +112,7 @@ fn setup_console(
         gateway.clone(),
         system_info,
         config.console.accounts.clone(),
-        config.console.jwt_secret.clone(),
+        config.console.effective_jwt_secret(),
     );
     server.add_service(svc);
     Ok(())

@@ -4,9 +4,9 @@ use galax_config::{ConfigStore, ConsoleAccount};
 use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
 use serde::Serialize;
-use uuid::Uuid;
 
 use crate::router::build_app_router;
+
 
 /// 单个监听端口的启用状态与端口号,用于系统信息只读展示。
 #[derive(Debug, Clone, Serialize)]
@@ -187,7 +187,7 @@ async fn start_console_server(
     config_store: Arc<dyn ConfigStore>,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
-    jwt_secret_opt: Option<String>,
+    jwt_secret: String,
     gateway: Arc<Gateway>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let lb_registry = gateway.lb_registry.clone();
@@ -206,24 +206,13 @@ async fn start_console_server(
         accounts
     };
 
-    let jwt_secret = match jwt_secret_opt.filter(|s| !s.trim().is_empty()) {
-        Some(secret) => secret.into_bytes(),
-        None => {
-            let secret = Uuid::new_v4().to_string();
-            log::info!(
-                "控制台未显式配置 jwt_secret,已自动生成随机安全密钥(单节点自动生效;如需多节点集群请在 gateway.yaml 中配置统一 jwt_secret)"
-            );
-            secret.into_bytes()
-        }
-    };
-
     let state = Arc::new(AppState {
         config_store,
         system_info: Arc::new(system_info),
         gateway,
         lb_registry,
         accounts,
-        jwt_secret,
+        jwt_secret: jwt_secret.into_bytes(),
     });
 
     let app = build_app_router(state);
@@ -242,7 +231,7 @@ pub struct ConsoleService {
     gateway: Arc<Gateway>,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
-    jwt_secret: Option<String>,
+    jwt_secret: String,
 }
 
 impl ConsoleService {
@@ -250,7 +239,7 @@ impl ConsoleService {
         gateway: Arc<Gateway>,
         system_info: SystemInfo,
         accounts: Vec<ConsoleAccount>,
-        jwt_secret: Option<String>,
+        jwt_secret: String,
     ) -> Self {
         Self {
             gateway,

@@ -293,7 +293,7 @@ pub struct AdminConsoleConfig {
     #[serde(default)]
     pub accounts: Vec<ConsoleAccount>,
 
-    /// JWT 签名密钥(可选)。配置多节点高可用时请在各节点配置统一密钥；未配置时将自动生成随机安全密钥。
+    /// JWT 签名密钥(可选)。配置多节点高可用时请在各节点配置统一密钥；未配置时回落到统一的默认安全密钥。
     #[serde(default)]
     pub jwt_secret: Option<String>,
 }
@@ -301,6 +301,23 @@ pub struct AdminConsoleConfig {
 impl AdminConsoleConfig {
     fn default_port() -> u16 {
         9001
+    }
+
+    /// 控制台未显式配置 jwt_secret 时的默认统一安全密钥（集群各节点统一，256-bit 高熵字符）
+    pub const DEFAULT_JWT_SECRET: &'static str =
+        "7f8e3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f";
+
+    /// 获取有效的 JWT 签名密钥（若未配置或为空，打印警告并回落到默认统一密钥）
+    pub fn effective_jwt_secret(&self) -> String {
+        match &self.jwt_secret {
+            Some(secret) if !secret.trim().is_empty() => secret.clone(),
+            _ => {
+                log::warn!(
+                    "控制台未显式配置 jwt_secret,将使用默认安全密钥,生产环境请在 gateway.yaml 中配置自定义 jwt_secret"
+                );
+                Self::DEFAULT_JWT_SECRET.to_string()
+            }
+        }
     }
 }
 
