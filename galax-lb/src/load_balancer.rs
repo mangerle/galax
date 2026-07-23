@@ -82,8 +82,8 @@ pub struct ServiceLoadBalancer {
     health_interval_secs: AtomicU64,
     /// 是否并发探测
     health_parallel: AtomicBool,
-    /// 上次健康检查时间(Unix秒)
-    last_health_check: AtomicU64,
+    /// 上次健康检查的单调时间（使用 Instant 预防 NTP 调时影响）
+    last_health_check_at: Mutex<Option<std::time::Instant>>,
     /// 健康实例列表的原子缓存
     healthy_instances: ArcSwap<Vec<Arc<ServiceInstance>>>,
 }
@@ -140,7 +140,7 @@ impl ServiceLoadBalancer {
             balancer,
             health_enabled,
             health_map: ArcSwap::new(health_map),
-            last_health_check: AtomicU64::new(0),
+            last_health_check_at: Mutex::new(None),
             health_checker: Mutex::new(checker),
             health_interval_secs,
             health_parallel,
@@ -262,16 +262,20 @@ impl ServiceLoadBalancer {
             .clone();
         let Some(checker) = checker_opt else { return };
 
-        // 按服务级间隔控制：未到时间则跳过本轮检查
-        // saturating_sub 防时钟回退(NTP 调整)导致 now_secs < last 时 u64 减法 underflow
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let last = self.last_health_check.load(Ordering::Relaxed);
-        let interval = self.health_interval_secs.load(Ordering::Relaxed);
-        if last > 0 && now_secs.saturating_sub(last) < interval {
-            return;
+        // 按服务级间隔控制：未到时间则跳过本轮检查（单调时钟 Instant 防 NTP 调时影响）
+        let now = std::time::Instant::now();
+        let interval = Duration::from_secs(self.health_interval_secs.load(Ordering::Relaxed));
+        {
+            let mut last_guard = self
+                .last_health_check_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = *last_guard {
+                if now.duration_since(last) < interval {
+                    return;
+                }
+            }
+            *last_guard = Some(now);
         }
         let instances = self.all_instances();
         let health_map = self.health_map.load_full();
@@ -338,9 +342,6 @@ impl ServiceLoadBalancer {
             let healthy = self.filter_healthy(&instances);
             self.healthy_instances.store(Arc::new(healthy));
         }
-
-        // 检查完成后更新最后检查时间戳
-        self.last_health_check.store(now_secs, Ordering::Relaxed);
     }
 
     fn filter_healthy(&self, instances: &[Arc<ServiceInstance>]) -> Vec<Arc<ServiceInstance>> {
