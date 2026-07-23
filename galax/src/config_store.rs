@@ -77,19 +77,19 @@ impl Service for ConfigStoreService {
         mut shutdown: ShutdownWatch,
         _listeners_per_fd: usize,
     ) {
-        log::info!("动态配置仓库服务已启动");
+        log::info!("动态配置服务已启动");
 
         // 1. 构造 ConfigStore(在 Pingora Runtime,长连接持续)
         let store = match self.spec.build().await {
             Ok(s) => s,
-            Err(e) => Self::fail_fast("构造配置仓库", e),
+            Err(e) => Self::fail_fast("构造配置失败", e),
         };
         self.gateway.set_config_store(store.clone());
 
         // 2. 先订阅事件通道,再加载初始配置(顺序不可反,见头部注释)
         let mut rx = match store.subscribe().await {
             Ok(rx) => rx,
-            Err(e) => Self::fail_fast("订阅配置事件", e),
+            Err(e) => Self::fail_fast("订阅配置事件失败", e),
         };
 
         // 3. 加载初始配置并 apply,Gateway 从空配置切换到真实配置。
@@ -97,7 +97,7 @@ impl Service for ConfigStoreService {
         //    避免网关以空配置静默运行(所有请求 404,比启动失败更危险)。
         let mut initial = match store.load_config().await {
             Ok(config) => config,
-            Err(e) => Self::fail_fast("加载初始配置", e),
+            Err(e) => Self::fail_fast("加载初始配置失败", e),
         };
 
         // 种子:ConfigStore 无 discovery 源时,把启动配置的 discovery 作为种子写入,
@@ -118,11 +118,11 @@ impl Service for ConfigStoreService {
                 }))
                 .await
             {
-                Self::fail_fast("写入 discovery 种子", e);
+                Self::fail_fast("写入 discovery 种子失败", e);
             }
             initial = match store.load_config().await {
                 Ok(config) => config,
-                Err(e) => Self::fail_fast("重新加载配置", e),
+                Err(e) => Self::fail_fast("重新加载配置失败", e),
             };
         }
 

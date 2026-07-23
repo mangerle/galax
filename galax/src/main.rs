@@ -56,10 +56,7 @@ fn setup_gateway_proxy(
             settings.enable_h2();
         }
         svc.add_tls_with_settings(&addr, None, settings);
-        info!(
-            "已启用 HTTPS 监听: {} (以 {} 作为默认 fallback 证书)",
-            addr, config.tls.cert
-        );
+        info!("已启用 HTTPS 监听: {}", addr);
     }
 
     server.add_service(svc);
@@ -137,7 +134,7 @@ fn main() -> Result<()> {
     //    (Pingora 与现有代码的 `log::` 宏统一接入,同一套 filter)。全局 subscriber 仅可安装一次。
     logging::init_logger(&config.log)?;
 
-    info!("已加载网关启动配置文件: {}", config_path);
+    info!("已加载启动配置文件: {}", config_path);
     info!("正在初始化 Galax 网关引擎...");
 
     // 2. 构建负载均衡器注册表:初始策略为空(discovery_client 由后台服务延迟注入,
