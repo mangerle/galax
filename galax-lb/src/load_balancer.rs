@@ -365,14 +365,14 @@ impl ServiceLoadBalancer {
 /// 仅进行位运算，速度提升数十倍且产生零垃圾回收压力。
 #[inline]
 pub fn fast_random(index: &AtomicUsize, limit: usize) -> usize {
-    let mut x = index.fetch_add(1, Ordering::Relaxed);
-    if x == 0 {
-        x = 1;
+    if limit <= 1 {
+        return 0;
     }
+    let mut x = (index.fetch_add(1, Ordering::Relaxed) as u32).wrapping_add(1);
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
-    x % limit
+    (x as usize) % limit
 }
 
 fn build_tcp_checker(
