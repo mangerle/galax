@@ -162,6 +162,16 @@
                 <JwtForm v-model="configFormState.configYaml" />
               </div>
 
+              <!-- ApiKey -->
+              <div v-else-if="configDrawerState.plugin?.name === 'ApiKey'">
+                <ApiKeyForm v-model="configFormState.configYaml" />
+              </div>
+
+              <!-- BasicAuth -->
+              <div v-else-if="configDrawerState.plugin?.name === 'BasicAuth'">
+                <BasicAuthForm v-model="configFormState.configYaml" />
+              </div>
+
               <!-- 其它通用插件兜底提示 -->
               <div v-else>
                 <a-empty description="该自定义插件未定义表单 Schema，请使用“YAML配置”进行文本修改" />
@@ -215,6 +225,8 @@ import HeaderForm from './components/HeaderForm.vue';
 import CircuitBreakerForm from './components/CircuitBreakerForm.vue';
 import RateLimitForm from './components/RateLimitForm.vue';
 import MockForm from './components/MockForm.vue';
+import ApiKeyForm from './components/ApiKeyForm.vue';
+import BasicAuthForm from './components/BasicAuthForm.vue';
 
 const loading = ref(false);
 const activeCategory = ref('all');
@@ -299,6 +311,10 @@ const showConfigureDrawer = (plugin: any) => {
     defaultYaml = ''; // BodySizeLimit 由独立组件自管默认值
   } else if (plugin.name === 'Jwt') {
     defaultYaml = ''; // Jwt 由独立的 JwtForm 组件自管默认值(空配置时 emit 默认 YAML)
+  } else if (plugin.name === 'ApiKey') {
+    defaultYaml = ''; // ApiKey 由独立的 ApiKeyForm 组件自管默认值
+  } else if (plugin.name === 'BasicAuth') {
+    defaultYaml = ''; // BasicAuth 由独立的 BasicAuthForm 组件自管默认值
   } else {
     defaultYaml = `config:\n  key: value`;
   }

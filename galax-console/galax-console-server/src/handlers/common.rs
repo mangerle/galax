@@ -132,6 +132,18 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "校验 JWT 签名与 exp/nbf/iss/aud 声明，支持 HMAC/RSA/ECDSA/EdDSA 全算法，并可将指定 claims 注入下游请求头。",
         category: "auth",
     },
+    BuiltInPluginMeta {
+        name: "ApiKey",
+        title: "API Key 鉴权 (ApiKey)",
+        description: "校验请求头或 Query 参数中的 API Key 凭证，通过 $O(1)$ 常数时间哈希比对，支持 Client ID 注入与凭证自动剥离。",
+        category: "auth",
+    },
+    BuiltInPluginMeta {
+        name: "BasicAuth",
+        title: "Basic Auth 账密鉴权 (BasicAuth)",
+        description: "解析 HTTP 标准 Basic Base64 账密凭证，验证失败返回 401 提示框 Header，支持用户名注入与凭证自动剥离。",
+        category: "auth",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。
