@@ -130,7 +130,20 @@ impl GatewayPlugin for JwtPlugin {
             }
         };
 
-        // 2. 解码并校验签名与 claims
+        // 2. 解码并校验签名与 claims:
+        // 快路径: 若无 inject_claims 提取注入要求, 使用 IgnoredAny 进行零 JSON AST 堆内存分配验证
+        if self.inject_claims.is_empty() {
+            if let Err(err) =
+                decode::<serde::de::IgnoredAny>(&token, &self.decoding_key, &self.validation)
+            {
+                let msg = jwt_error_message(err.kind());
+                log::warn!("Jwt 插件拦截: {}", msg);
+                return Ok(PluginAction::reject(401, "Unauthorized", &msg));
+            }
+            return Ok(PluginAction::Continue);
+        }
+
+        // 慢路径: 存在 inject_claims 提取要求时才反序列化 Payload
         let claims = match decode::<Value>(&token, &self.decoding_key, &self.validation) {
             Ok(data) => data.claims,
             Err(err) => {
@@ -141,31 +154,29 @@ impl GatewayPlugin for JwtPlugin {
         };
 
         // 3. 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
-        if !self.inject_claims.is_empty() {
-            for (claim_name, header_name) in &self.inject_claims {
-                let Some(value) = claims.get(claim_name).and_then(claim_to_string) else {
-                    continue;
-                };
-                while session
-                    .req_header_mut()
-                    .headers
-                    .remove(header_name)
-                    .is_some()
-                {}
-                match HeaderValue::from_str(&value) {
-                    Ok(hv) => {
-                        session
-                            .req_header_mut()
-                            .headers
-                            .insert(header_name.clone(), hv);
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Jwt 插件: claim [{}] 值含非法 header 字符,跳过注入: {}",
-                            claim_name,
-                            e
-                        );
-                    }
+        for (claim_name, header_name) in &self.inject_claims {
+            let Some(value) = claims.get(claim_name).and_then(claim_to_string) else {
+                continue;
+            };
+            while session
+                .req_header_mut()
+                .headers
+                .remove(header_name)
+                .is_some()
+            {}
+            match HeaderValue::from_str(&value) {
+                Ok(hv) => {
+                    session
+                        .req_header_mut()
+                        .headers
+                        .insert(header_name.clone(), hv);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Jwt 插件: claim [{}] 值含非法 header 字符,跳过注入: {}",
+                        claim_name,
+                        e
+                    );
                 }
             }
         }
@@ -378,6 +389,29 @@ mod tests {
         assert_eq!(
             data.claims.get("sub").and_then(|v| v.as_str()),
             Some("alice")
+        );
+    }
+
+    #[test]
+    fn fast_path_ignored_any_decodes() {
+        let plugin = JwtPlugin::new(JwtConfig {
+            algorithm: "HS256".to_string(),
+            secret: Some("s3cret".to_string()),
+            public_key: None,
+            header_name: None,
+            token_prefix: None,
+            query_name: None,
+            issuer: None,
+            audience: None,
+            leeway_seconds: Some(60),
+            inject_claims: None,
+        })
+        .unwrap();
+        let claims = json!({ "sub": "bob", "exp": now_secs() + 300 });
+        let token = encode_hs256("s3cret", &claims);
+        assert!(
+            decode::<serde::de::IgnoredAny>(&token, &plugin.decoding_key, &plugin.validation)
+                .is_ok()
         );
     }
 

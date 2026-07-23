@@ -1390,6 +1390,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
+ "dashmap",
  "galax-discovery",
  "galax-mcp",
  "galax-router",
