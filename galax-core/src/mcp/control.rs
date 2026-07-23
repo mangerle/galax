@@ -4,6 +4,7 @@ use crate::GatewayCtx;
 use galax_mcp::{DispatchOutcome, MethodDispatcher};
 use pingora::Result;
 use pingora::proxy::Session;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct McpControlPlane;
@@ -74,7 +75,7 @@ impl McpControlPlane {
                     "Method Not Allowed",
                     "Streamable HTTP 主端点仅支持 POST。建立 SSE 长连接请访问 /mcp-servers/{service}/sse",
                 );
-                let mut headers = std::collections::HashMap::new();
+                let mut headers = HashMap::new();
                 headers.insert("Allow".to_string(), "POST, OPTIONS".to_string());
                 let _ = crate::respond_short_circuit(session, 405, &err, Some(headers)).await;
                 Ok(true)

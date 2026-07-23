@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -85,7 +85,7 @@ pub struct Gateway {
     ready: Arc<AtomicBool>,
 
     /// 动态配置仓库，用于控制面读写配置
-    pub config_store: Arc<std::sync::RwLock<Option<Arc<dyn galax_config::ConfigStore>>>>,
+    pub config_store: Arc<RwLock<Option<Arc<dyn galax_config::ConfigStore>>>>,
 
     /// 配置仓库就绪通知，供 ConsoleService 等外部组件等待 config_store 变为 Some
     pub config_store_notify: Arc<tokio::sync::Notify>,
@@ -264,7 +264,7 @@ impl Gateway {
             global_tcp_keepalive_interval,
             global_tcp_keepalive_count,
             ready: Arc::new(AtomicBool::new(false)),
-            config_store: Arc::new(std::sync::RwLock::new(None)),
+            config_store: Arc::new(RwLock::new(None)),
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
         };

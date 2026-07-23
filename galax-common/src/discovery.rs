@@ -71,7 +71,7 @@ pub enum DiscoveryConfig {
         #[serde(default)]
         id: String,
         /// 静态服务注册映射,键为服务名,值为该服务下的物理节点实例列表
-        services: std::collections::HashMap<String, Vec<ServiceInstance>>,
+        services: HashMap<String, Vec<ServiceInstance>>,
     },
     /// Nacos 服务发现
     Nacos {

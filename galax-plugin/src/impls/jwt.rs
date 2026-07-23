@@ -9,6 +9,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, errors::ErrorKind
 use pingora::proxy::Session;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -48,7 +49,7 @@ pub struct JwtConfig {
     /// claim 到下游请求头的映射,如 `{ "sub": "X-Consumer" }`。
     /// 注入前会先清除客户端可能伪造的同名头,防下游被欺骗。
     #[serde(default)]
-    pub inject_claims: Option<std::collections::HashMap<String, String>>,
+    pub inject_claims: Option<HashMap<String, String>>,
 }
 
 pub struct JwtPlugin {
