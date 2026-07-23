@@ -292,6 +292,10 @@ pub struct AdminConsoleConfig {
     /// 控制台登录账户列表。未配置时回落到内置默认账户 admin/admin123(启动时日志告警)。
     #[serde(default)]
     pub accounts: Vec<ConsoleAccount>,
+
+    /// JWT 签名密钥(可选)。配置多节点高可用时请在各节点配置统一密钥；未配置时将自动生成随机安全密钥。
+    #[serde(default)]
+    pub jwt_secret: Option<String>,
 }
 
 impl AdminConsoleConfig {
@@ -306,6 +310,7 @@ impl Default for AdminConsoleConfig {
             enabled: false,
             port: Self::default_port(),
             accounts: Vec::new(),
+            jwt_secret: None,
         }
     }
 }

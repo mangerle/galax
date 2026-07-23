@@ -1282,6 +1282,7 @@ dependencies = [
  "galax-discovery",
  "galax-lb",
  "galax-router",
+ "jsonwebtoken",
  "log",
  "mime_guess",
  "openssl",

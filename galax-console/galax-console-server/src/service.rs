@@ -1,11 +1,10 @@
+use std::sync::Arc;
+
 use galax_config::{ConfigStore, ConsoleAccount};
 use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
 use serde::Serialize;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::SystemTime;
-use tokio::sync::RwLock;
+use uuid::Uuid;
 
 use crate::router::build_app_router;
 
@@ -150,23 +149,7 @@ impl SystemInfo {
     }
 }
 
-/// 登录会话,记录用户名与过期时间。
-#[derive(Debug, Clone)]
-pub struct Session {
-    /// 登录用户名。
-    pub username: String,
-    /// 会话过期时间。
-    pub expires_at: SystemTime,
-}
-
-impl Session {
-    /// 是否已过期。
-    pub fn is_expired(&self) -> bool {
-        SystemTime::now() >= self.expires_at
-    }
-}
-
-// 系统共享状态，保护配置读写并指向统一的配置仓库
+/// 控制台全局状态（无状态 JWT 验签）
 pub struct AppState {
     pub config_store: Arc<dyn ConfigStore>,
     pub system_info: Arc<SystemInfo>,
@@ -176,8 +159,8 @@ pub struct AppState {
     pub lb_registry: Arc<LoadBalancerRegistry>,
     /// 控制台登录账户列表(已应用默认账户回落)。
     pub accounts: Vec<ConsoleAccount>,
-    /// 登录会话表:token -> 会话。
-    pub sessions: Arc<RwLock<HashMap<String, Session>>>,
+    /// JWT 签名安全密钥字节序列
+    pub jwt_secret: Vec<u8>,
 }
 
 // 统一 API 响应包装
@@ -204,6 +187,7 @@ async fn start_console_server(
     config_store: Arc<dyn ConfigStore>,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
+    jwt_secret_opt: Option<String>,
     gateway: Arc<Gateway>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let lb_registry = gateway.lb_registry.clone();
@@ -222,32 +206,24 @@ async fn start_console_server(
         accounts
     };
 
+    let jwt_secret = match jwt_secret_opt.filter(|s| !s.trim().is_empty()) {
+        Some(secret) => secret.into_bytes(),
+        None => {
+            let secret = Uuid::new_v4().to_string();
+            log::info!(
+                "控制台未显式配置 jwt_secret,已自动生成随机安全密钥(单节点自动生效;如需多节点集群请在 gateway.yaml 中配置统一 jwt_secret)"
+            );
+            secret.into_bytes()
+        }
+    };
+
     let state = Arc::new(AppState {
         config_store,
         system_info: Arc::new(system_info),
         gateway,
         lb_registry,
-        sessions: Arc::new(RwLock::new(HashMap::new())),
         accounts,
-    });
-
-    let sessions_cleaner = state.sessions.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3600));
-        loop {
-            interval.tick().await;
-            let mut guard = sessions_cleaner.write().await;
-            let before_count = guard.len();
-            guard.retain(|_, session| !session.is_expired());
-            let after_count = guard.len();
-            if before_count > after_count {
-                log::info!(
-                    "控制台会话清理器：已成功剔除 {} 个过期的会话，当前活跃会话数：{}",
-                    before_count - after_count,
-                    after_count
-                );
-            }
-        }
+        jwt_secret,
     });
 
     let app = build_app_router(state);
@@ -266,6 +242,7 @@ pub struct ConsoleService {
     gateway: Arc<Gateway>,
     system_info: SystemInfo,
     accounts: Vec<ConsoleAccount>,
+    jwt_secret: Option<String>,
 }
 
 impl ConsoleService {
@@ -273,11 +250,13 @@ impl ConsoleService {
         gateway: Arc<Gateway>,
         system_info: SystemInfo,
         accounts: Vec<ConsoleAccount>,
+        jwt_secret: Option<String>,
     ) -> Self {
         Self {
             gateway,
             system_info,
             accounts,
+            jwt_secret,
         }
     }
 }
@@ -308,6 +287,7 @@ impl pingora::services::Service for ConsoleService {
                 store,
                 self.system_info.clone(),
                 self.accounts.clone(),
+                self.jwt_secret.clone(),
                 self.gateway.clone(),
             ) => {
                 if let Err(e) = res {
