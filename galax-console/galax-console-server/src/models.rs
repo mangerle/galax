@@ -307,6 +307,7 @@ pub struct DomainPayload {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CertificatePayload {
     pub name: String,
     pub cert: String,
