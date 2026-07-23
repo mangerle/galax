@@ -244,7 +244,7 @@ impl Gateway {
 
         for id in current_ids.iter() {
             if !target_ids.contains(id.as_str()) {
-                log::info!("发现源同步移除(id={})", id);
+                log::info!("发现源已移除 [id={}]", id);
                 composite.remove_client(id).await;
             }
         }
@@ -269,13 +269,13 @@ impl Gateway {
             while let Some(res) = set.join_next().await {
                 match res {
                     Ok((id, Ok(client))) => {
-                        log::info!("发现源同步加入(id={})", id);
+                        log::info!("发现源已加入 [id={}]", id);
                         composite.add_client(client);
                     }
                     Ok((id, Err(e))) => {
-                        log::error!("构造发现客户端失败(id={:?}): {:?}", id, e);
+                        log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, e);
                     }
-                    Err(e) => log::error!("发现源 build 任务 join 失败: {:?}", e),
+                    Err(e) => log::error!("发现源构建任务异步 join 失败: {:?}", e),
                 }
             }
         }
@@ -442,22 +442,22 @@ impl Gateway {
                                         .find(|s| s.id() == id)
                                     {
                                         Some(current) if current == &src => {
-                                            log::info!(
-                                                "发现源新增/更新(id={}),已加入 Composite",
-                                                id
-                                            );
+                                            log::info!("发现源已新增/更新 [id={}]", id);
                                             composite.add_client(client);
                                         }
                                         Some(_) => log::info!(
-                                            "发现源(id={})build 期间已被更新到新版本,丢弃旧 build",
+                                            "发现源 [id={}] 在构建期间已被更新，已忽略旧版本构建",
                                             id
                                         ),
                                         None => {
-                                            log::info!("发现源(id={})build 期间已被移除,丢弃", id)
+                                            log::info!(
+                                                "发现源 [id={}] 在构建期间已被移除，已忽略该变更",
+                                                id
+                                            )
                                         }
                                     }
                                 }
-                                Err(e) => log::error!("构造发现客户端失败(id={:?}): {:?}", id, e),
+                                Err(e) => log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, e),
                             }
                         });
                     }
@@ -465,7 +465,7 @@ impl Gateway {
                 ConfigEvent::DiscoverySourceDeleted(id) => {
                     if let Some(composite) = self.lb_registry.discovery_client() {
                         let removed = composite.remove_client(id).await;
-                        log::info!("发现源删除(id={}, 实际移除={})", id, removed);
+                        log::info!("发现源已删除 [id={}, removed={}]", id, removed);
                     }
                 }
                 _ => {}

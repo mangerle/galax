@@ -313,7 +313,7 @@ impl AdminConsoleConfig {
             Some(secret) if !secret.trim().is_empty() => secret.clone(),
             _ => {
                 log::warn!(
-                    "控制台未显式配置 jwt_secret,将使用默认安全密钥,生产环境请在 gateway.yaml 中配置自定义 jwt_secret"
+                    "控制台未显式配置 jwt_secret，将使用默认安全密钥，生产环境请在配置文件中配置自定义 jwt_secret"
                 );
                 Self::DEFAULT_JWT_SECRET.to_string()
             }

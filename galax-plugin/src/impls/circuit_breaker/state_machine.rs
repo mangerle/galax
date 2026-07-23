@@ -39,12 +39,12 @@ impl BreakerRuntime {
             BreakerState::Open => {
                 if self.recovery.check_cooldown(now) {
                     // 冷却到期:迁移至 HalfOpen,本次请求作为首个探测放行
-                    log::info!("熔断降级插件: 冷却到期,放行探测请求,开始探测上游服务健康度");
+                    log::info!("熔断降级插件: 冷却到期，放行探测请求，开始探测上游服务健康度");
                     self.state = BreakerState::HalfOpen;
                     self.recovery.enter_half_open(now);
                     true
                 } else {
-                    log::warn!("熔断降级插件: 熔断器正处于 [Open] 开启状态,请求触发降级短路拦截");
+                    log::warn!("熔断降级插件: 熔断器处于开启 (Open) 状态，请求已被降级短路拦截");
                     false
                 }
             }
@@ -53,17 +53,19 @@ impl BreakerRuntime {
                     if self.recovery.check_probe_timeout(now) {
                         // 探测超时,视为失败回退至 Open,本次请求短路
                         log::warn!(
-                            "熔断降级插件: [HalfOpen] 探测请求超时未返回,重新切回 [Open] 状态"
+                            "熔断降级插件: 半开 (HalfOpen) 状态下探测请求超时未返回，重新切回开启 (Open) 状态"
                         );
                         self.state = BreakerState::Open;
                         self.recovery.enter_open(now);
                     } else {
-                        log::debug!("熔断降级插件: [HalfOpen] 探测请求进行中,后续请求暂被短路拦截");
+                        log::debug!(
+                            "熔断降级插件: 半开 (HalfOpen) 状态下探测请求进行中，后续请求暂被短路拦截"
+                        );
                     }
                     false
                 } else {
                     // 无在途探测,放行新探测
-                    log::info!("熔断降级插件: 放行探测请求,开始探测上游服务健康度");
+                    log::info!("熔断降级插件: 放行探测请求，开始探测上游服务健康度");
                     self.recovery.record_probe_start(now);
                     true
                 }
@@ -80,7 +82,7 @@ impl BreakerRuntime {
                 if self.window.should_open() {
                     let (fail_rate, slow_rate) = self.window.current_rates();
                     log::warn!(
-                        "熔断降级插件: 异常率超限 (当前失败率: {:.2}%, 慢调用率: {:.2}%),熔断器变迁为 [Open] 状态",
+                        "熔断降级插件: 异常率超限 (当前失败率: {:.2}%, 慢调用率: {:.2}%)，熔断器变迁为开启 (Open) 状态",
                         fail_rate * 100.0,
                         slow_rate * 100.0
                     );
@@ -94,7 +96,7 @@ impl BreakerRuntime {
                 self.recovery.reset_probe();
                 if is_failure || is_slow {
                     log::warn!(
-                        "熔断降级插件: [HalfOpen] 状态下的探测请求再次遭遇失败或慢调用,重新切回 [Open] 状态"
+                        "熔断降级插件: 半开 (HalfOpen) 状态下的探测请求再次遭遇失败或慢调用，重新切回开启 (Open) 状态"
                     );
                     self.state = BreakerState::Open;
                     self.recovery.enter_open(now);
@@ -102,7 +104,7 @@ impl BreakerRuntime {
                     let success_count = self.recovery.record_success();
                     if success_count >= HALF_OPEN_SUCCESS_THRESHOLD {
                         log::info!(
-                            "熔断降级插件: 探测成功次数达标,熔断器恢复闭合进入 [Closed] 状态"
+                            "熔断降级插件: 探测成功次数达标，熔断器恢复闭合进入关闭 (Closed) 状态"
                         );
                         self.state = BreakerState::Closed;
                         self.window.clear();

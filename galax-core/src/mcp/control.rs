@@ -192,7 +192,7 @@ impl McpControlPlane {
         let (session_id, mut rx) = match session_registry.create() {
             Some(v) => v,
             None => {
-                log::warn!("SSE 会话数已达上限 10000,回应 503");
+                log::warn!("SSE 会话数已达上限 10000，拒绝新建连接并返回 503");
                 let err = crate::GatewayErrorResponse::new_json(
                     None,
                     "Service Unavailable",
@@ -251,7 +251,7 @@ impl McpControlPlane {
                 }
                 _ = tokio::time::sleep(ping_interval) => {
                     if last_active.elapsed() >= idle_timeout {
-                        log::info!("SSE 会话 [{}] 超过 30 分钟无业务数据交互,物理清理断开", session_id);
+                        log::info!("SSE 会话 [id={}] 超过 30 分钟无业务数据交互，已自动关闭连接并清理资源", session_id);
                         break;
                     }
                     // 关键修复:保活使用 SSE 标准注释帧 (: ping\r\n\r\n),避免触发客户端 onmessage 造成 JSON 解析报错
@@ -456,10 +456,10 @@ impl McpControlPlane {
             if let Err(e) = tx.try_send(event) {
                 match e {
                     tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                        log::warn!("SSE 会话 [{session_id}] 通道积压已满,响应已丢弃");
+                        log::warn!("SSE 会话 [id={session_id}] 通道积压已满，响应已丢弃");
                     }
                     tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                        log::warn!("SSE 会话 [{session_id}] 通道已关闭,推送取消");
+                        log::warn!("SSE 会话 [id={session_id}] 通道已关闭，推送取消");
                     }
                 }
             }

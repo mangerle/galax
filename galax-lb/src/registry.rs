@@ -52,7 +52,7 @@ impl LoadBalancerRegistry {
     /// 内构造客户端后调用一次。重复注入会被忽略并告警。
     pub fn set_discovery_client(&self, client: Arc<CompositeDiscoveryClient>) {
         if self.discovery_client.set(client).is_err() {
-            log::warn!("discovery_client 已注入,重复注入被忽略");
+            log::warn!("服务发现客户端已注入，重复注入请求已被忽略");
         }
     }
 
@@ -139,7 +139,7 @@ impl LoadBalancerRegistry {
         let initial_instances = match discovery_client.get_instances(service_name).await {
             Ok(list) => list,
             Err(e) => {
-                log::error!("首次拉取服务 [{}] 实例失败: {:?}", service_name, e);
+                log::error!("首次拉取服务 [service={}] 实例失败: {:?}", service_name, e);
                 vec![]
             }
         };
@@ -156,7 +156,7 @@ impl LoadBalancerRegistry {
                 // 拼错的策略名不静默生效:告警并回落 round_robin,
                 // 让运维在首笔请求时即可从日志发现配置错误
                 log::warn!(
-                    "服务 [{}] 配置了未知的负载均衡策略 {:?},回落到 round_robin",
+                    "服务 [service={}] 配置了未知的负载均衡策略 [policy={:?}]，已回落到 round_robin",
                     service_name,
                     policy_str
                 );
@@ -182,16 +182,20 @@ impl LoadBalancerRegistry {
 
         let callback = Arc::new(move |new_instances| {
             log::info!(
-                "接收到服务 [{}] 的实例变更推送事件，正在刷新本地负载均衡器...",
+                "接收到服务 [service={}] 的实例变更推送事件，正在刷新本地负载均衡器...",
                 svc_name_str
             );
             lb_clone.update_instances(new_instances);
         });
 
         if let Err(e) = client_clone.subscribe(service_name, callback).await {
-            log::error!("为服务 [{}] 注册变更推送订阅失败: {:?}", service_name, e);
+            log::error!(
+                "为服务 [service={}] 注册变更订阅失败: {:?}",
+                service_name,
+                e
+            );
         } else {
-            log::info!("为服务 [{}] 成功注册事件监听器", service_name);
+            log::info!("已成功为服务 [service={}] 注册事件监听器", service_name);
         }
 
         lb

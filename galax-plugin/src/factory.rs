@@ -34,7 +34,10 @@ impl PluginRegistry {
     pub fn register(&mut self, creator: &'static dyn PluginCreator) {
         let name = creator.plugin_name();
         if self.creators.insert(name.to_string(), creator).is_some() {
-            log::warn!("插件创建器 [{}] 存在同名重复注册，旧创建器已被覆盖", name);
+            log::warn!(
+                "插件创建器 [name={}] 存在同名重复注册，旧创建器已被覆盖",
+                name
+            );
         }
     }
 
@@ -47,12 +50,12 @@ impl PluginRegistry {
             match creator.create(args) {
                 Ok(plugin) => Some(plugin),
                 Err(e) => {
-                    log::error!("构建插件 [{}] 失败: {:?}", name, e);
+                    log::error!("构建插件 [name={}] 失败: {:?}", name, e);
                     None
                 }
             }
         } else {
-            log::warn!("未注册的插件类型: {}", name);
+            log::warn!("未注册的插件类型 [name={}]", name);
             None
         }
     }

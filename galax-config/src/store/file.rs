@@ -73,7 +73,7 @@ impl FileConfigStore {
         let config = DynamicConfig::parse_yaml(content)
             .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))?;
         log::info!(
-            "从配置文件 {:?} 加载动态配置:routes={}, global_plugins={}, services={}",
+            "从配置文件 [path={:?}] 加载动态配置 [routes={}, global_plugins={}, services={}]",
             path,
             config.routes.len(),
             config.global_plugins.len(),
@@ -139,7 +139,7 @@ impl FileConfigStore {
             .map_err(|e| anyhow::anyhow!("监听单文件父目录 {:?} 失败: {:?}", parent, e))?;
 
         log::info!(
-            "动态配置文件监听器已启动,目标文件={:?},父目录={:?}",
+            "动态配置文件监听器已启动 [path={:?}, parent={:?}]",
             path,
             parent
         );
@@ -159,13 +159,13 @@ impl FileConfigStore {
                     let events = match res {
                         Ok(ev) => ev,
                         Err(errs) => {
-                            log::error!("动态配置文件监听事件异常:{:?}", errs);
+                            log::error!("动态配置文件监听事件异常: {:?}", errs);
                             continue;
                         }
                     };
 
                     log::debug!(
-                        "检测到父目录 {:?} 下的变化,尝试重扫 (event paths: {:?})",
+                        "检测到父目录 [parent={:?}] 发生变更，尝试重新扫描 (event paths: {:?})",
                         parent,
                         events.iter().map(|e| &e.path).collect::<Vec<_>>()
                     );
@@ -173,12 +173,12 @@ impl FileConfigStore {
                     let content = match Self::read_content(&path) {
                         Ok(c) => c,
                         Err(e) => {
-                            log::error!("动态配置热重载读取失败:{:?}", e);
+                            log::error!("动态配置热重载读取失败: {:?}", e);
                             continue;
                         }
                     };
                     if last_content.as_deref() == Some(content.as_str()) {
-                        log::debug!("动态配置文件 {:?} 内容未变化,跳过本次热重载", path);
+                        log::debug!("动态配置文件 [path={:?}] 内容未变化，跳过本次热重载", path);
                         continue;
                     }
 
@@ -200,11 +200,11 @@ impl FileConfigStore {
                         }
                         // 解析失败(如外部写入非法 YAML):仅 log,基线不更新,
                         // 数据面保留旧配置;下次成功加载时 diff 的是累积变更,事件仍正确
-                        Err(e) => log::error!("动态配置热重载扫描失败:{:?}", e),
+                        Err(e) => log::error!("动态配置热重载扫描失败: {:?}", e),
                     }
                 }
 
-                log::info!("动态配置监听线程退出");
+                log::info!("动态配置监听线程已退出");
             })
             .context("启动配置文件监听线程失败")?;
 

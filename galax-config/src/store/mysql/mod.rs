@@ -104,7 +104,7 @@ impl MysqlConfigStore {
                 )
             })?;
 
-        log::info!("MySQL 动态配置仓库已就绪:连接={masked},当前全局版本={version}");
+        log::info!("MySQL 动态配置仓库已就绪 [connection={masked}, version={version}]");
 
         let (event_tx, _rx) = broadcast::channel(64);
         Ok(Self {
@@ -189,7 +189,7 @@ impl ConfigStore for MysqlConfigStore {
                                 match Self::fetch_config_by_pool(&pool).await {
                                     Ok(config) => {
                                         log::info!(
-                                            "MySQL 配置 Poller 检测到全局版本变更: {} -> {}",
+                                            "MySQL 动态配置仓库轮询检测到全局版本变更: {} -> {}",
                                             local_version,
                                             db_version
                                         );
@@ -199,7 +199,7 @@ impl ConfigStore for MysqlConfigStore {
                                     }
                                     Err(e) => {
                                         log::warn!(
-                                            "MySQL 配置 Poller 检测到版本变更({})但加载最新配置失败(将在下次轮询重试): {:?}",
+                                            "MySQL 动态配置仓库轮询检测到版本变更 [version={}] 但加载最新配置失败 (将在下次轮询时重试): {:?}",
                                             db_version,
                                             e
                                         );
@@ -209,19 +209,19 @@ impl ConfigStore for MysqlConfigStore {
                         }
                         Ok(Ok(None)) => {
                             log::warn!(
-                                "MySQL 配置 Poller 查询失败: config_meta 缺失 global 种子行"
+                                "MySQL 动态配置仓库轮询查询失败: config_meta 缺失 global 种子行"
                             );
                         }
                         Ok(Err(e)) => {
-                            log::warn!("MySQL 配置 Poller 查询版本失败(自动重试): {:?}", e);
+                            log::warn!("MySQL 动态配置仓库轮询查询版本失败 (自动重试): {:?}", e);
                         }
                         Err(_) => {
-                            log::warn!("MySQL 配置 Poller 查询版本超时(自动重试)");
+                            log::warn!("MySQL 动态配置仓库轮询查询版本超时 (自动重试)");
                         }
                     }
                 }
             });
-            log::info!("MySQL 动态配置仓库 Poller 定时轮询任务已成功启动");
+            log::info!("MySQL 动态配置仓库轮询任务已成功启动");
         }
 
         Ok(self.event_tx.subscribe())

@@ -289,7 +289,7 @@ impl ServiceLoadBalancer {
             let backend = match Backend::new(&addr) {
                 Ok(b) => b,
                 Err(e) => {
-                    log::warn!("健康检查: 实例 {} 地址格式错误: {:?}", addr, e);
+                    log::warn!("健康检查: 实例 [addr={}] 地址格式错误: {:?}", addr, e);
                     return false;
                 }
             };
@@ -302,9 +302,9 @@ impl ServiceLoadBalancer {
                         instance.ip, instance.port, instance.instance_id
                     );
                     if let Some(e) = errored {
-                        log::warn!("健康检查: {} 变为不健康: {}", summary, e);
+                        log::warn!("健康检查: 实例 [{}] 变更状态为不健康: {}", summary, e);
                     } else {
-                        log::info!("健康检查: {} 恢复健康", summary);
+                        log::info!("健康检查: 实例 [{}] 恢复健康", summary);
                     }
                     return true;
                 }
@@ -407,7 +407,7 @@ fn build_health_checker(
                 Ok(mut req) => {
                     if let Err(e) = req.append_header("Host", service_name) {
                         log::error!(
-                            "健康检查 Host 头追加失败 (服务名 '{}' 异常): {:?}. 将回落使用 'localhost'",
+                            "健康检查 Host 请求头追加失败 [service='{}']: {:?}，回落使用 'localhost'",
                             service_name,
                             e
                         );
@@ -423,7 +423,7 @@ fn build_health_checker(
                 }
                 Err(e) => {
                     log::error!(
-                        "构建健康检查请求头失败 (路径 '{}' 异常): {:?}. 将回落到 TCP 健康检查",
+                        "构建健康检查请求头失败 [path='{}']: {:?}，回落使用 TCP 健康检查",
                         cfg.path,
                         e
                     );
@@ -432,7 +432,10 @@ fn build_health_checker(
             }
         }
         _ => {
-            log::warn!("未知健康检查类型 [{}], 回落到 TCP", cfg.check_type);
+            log::warn!(
+                "未知健康检查类型 [type={}]，已回落到 TCP 健康检查",
+                cfg.check_type
+            );
             build_tcp_checker(timeout, cfg)
         }
     }

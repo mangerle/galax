@@ -144,10 +144,10 @@ pub fn parse_openapi(
 
     if let Some(v) = &spec.openapi {
         if !v.starts_with("3.") {
-            log::warn!("OpenAPI 版本非 3.x: {v},部分特性可能不兼容");
+            log::warn!("OpenAPI 版本非 3.x [version={v}]，部分特性可能不兼容");
         }
     } else if let Some(v) = &spec.swagger {
-        log::info!("检测到 Swagger {v} 规范,部分特性可能不兼容");
+        log::info!("检测到 Swagger [version={v}] 规范，部分特性可能不兼容");
     }
 
     let include_set: Option<HashMap<&str, ()>> = if include.is_empty() {

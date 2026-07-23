@@ -22,7 +22,7 @@ fn require_header<'a>(
         .get(name)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| {
-            log::warn!("ApiSignature 插件拦截: 缺少 {} 头", name);
+            log::warn!("ApiSignature 插件拦截: 缺少 [{}] 请求头", name);
             PluginAction::reject(401, "Unauthorized", missing_msg)
         })
 }
@@ -158,7 +158,10 @@ impl GatewayPlugin for ApiSignaturePlugin {
         let secret = match self.app_secrets.get(app_key) {
             Some(s) => s,
             None => {
-                log::warn!("ApiSignature 插件拦截: 未识别的 AppKey [{}]", app_key);
+                log::warn!(
+                    "ApiSignature 插件拦截: 未识别的 AppKey [app_key={}]",
+                    app_key
+                );
                 return Ok(PluginAction::reject(401, "Unauthorized", "未识别的 AppKey"));
             }
         };
@@ -169,7 +172,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
         let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
             Ok(m) => m,
             Err(e) => {
-                log::error!("ApiSignature 插件内部错误: 构造 HMAC 失败 {:?}", e);
+                log::error!("ApiSignature 插件内部错误: 构造 HMAC 失败: {:?}", e);
                 return Ok(PluginAction::reject(
                     500,
                     "Internal Server Error",
@@ -195,7 +198,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
         // verify_slice 内部使用 subtle crate 的 ConstantTimeEq，无论字节差异在何处耗时均相同
         if mac.verify_slice(&decoded_sig).is_err() {
             // 日志不记录正确签名，防止签名信息泄露给有日志访问权限的人
-            log::warn!("ApiSignature 插件拦截: 签名不匹配，AppKey=[{}]", app_key);
+            log::warn!("ApiSignature 插件拦截: 签名不匹配 [app_key={}]", app_key);
             return Ok(PluginAction::reject(
                 401,
                 "Unauthorized",

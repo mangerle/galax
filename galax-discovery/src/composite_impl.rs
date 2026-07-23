@@ -57,7 +57,7 @@ impl CompositeDiscoveryClient {
 
         // 3. 优雅释放(断连/注销订阅)
         if let Err(e) = target.dispose().await {
-            log::warn!("服务发现客户端 {} dispose 失败: {:?}", id, e);
+            log::warn!("服务发现客户端 [id={}] 销毁失败: {:?}", id, e);
         }
         true
     }
@@ -107,8 +107,8 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                 }
                 Err(e) => {
                     log::warn!(
-                        "服务发现客户端 {} 获取服务 {} 失败: {:?}",
-                        client.client_name(),
+                        "服务发现客户端 [id={}] 获取服务 [service={}] 实例失败: {:?}",
+                        client.client_id(),
                         service_name,
                         e
                     );
@@ -137,8 +137,8 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                 }
                 Err(e) => {
                     log::warn!(
-                        "服务发现客户端 {} 获取服务列表失败: {:?}",
-                        client.client_name(),
+                        "服务发现客户端 [id={}] 获取服务列表失败: {:?}",
+                        client.client_id(),
                         e
                     );
                 }

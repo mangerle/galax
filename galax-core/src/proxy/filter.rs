@@ -244,11 +244,15 @@ impl Gateway {
                             ctx.short_circuited = true;
                             let _ = respond_short_circuit(session, status, &sc_body, headers).await;
                             *body = None;
-                            log::warn!("请求体超过大小限制,终止请求转发");
+                            log::warn!("请求体超过大小限制，已终止请求转发");
                             return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }
                         Err(e) => {
-                            log::warn!("插件 {} request_body_filter 失败: {:?}", plugin.name(), e)
+                            log::warn!(
+                                "插件 [name={}] 执行 request_body_filter 失败: {:?}",
+                                plugin.name(),
+                                e
+                            )
                         }
                     }
                 }
@@ -288,11 +292,15 @@ impl Gateway {
                         Ok(galax_plugin::PluginAction::ShortCircuit { .. }) => {
                             *body = None;
                             ctx.short_circuited = true;
-                            log::warn!("响应体超过大小限制,截断响应");
+                            log::warn!("响应体超过大小限制，已截断响应");
                             return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }
                         Err(e) => {
-                            log::warn!("插件 {} response_body_filter 失败: {:?}", plugin.name(), e)
+                            log::warn!(
+                                "插件 [name={}] 执行 response_body_filter 失败: {:?}",
+                                plugin.name(),
+                                e
+                            )
                         }
                     }
                 }

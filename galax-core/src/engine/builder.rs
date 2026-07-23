@@ -20,7 +20,10 @@ pub fn build_plugin_cache(
     for def in global_plugins {
         match create_plugin(def) {
             Some(plugin) => global_list.push((plugin, def.order)),
-            None => log::warn!("未知全局插件 [{}],已跳过(请检查插件名拼写)", def.name),
+            None => log::warn!(
+                "未知全局插件 [name={}]，已跳过（请检查插件名拼写）",
+                def.name
+            ),
         }
     }
 
@@ -34,7 +37,7 @@ pub fn build_plugin_cache(
             match create_plugin(def) {
                 Some(plugin) => merged_list.push((plugin, def.order)),
                 None => log::warn!(
-                    "路由 [{}] 引用未知插件 [{}],已跳过(请检查插件名拼写)",
+                    "路由 [id={}] 引用未知插件 [name={}]，已跳过（请检查插件名拼写）",
                     route.id,
                     def.name
                 ),

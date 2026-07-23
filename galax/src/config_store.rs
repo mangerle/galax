@@ -61,7 +61,7 @@ impl ConfigStoreService {
     /// 立即退出由 supervisor 重启是最直接的 fail-fast。
     fn fail_fast(stage: &str, e: anyhow::Error) -> ! {
         log::error!(
-            "动态配置仓库启动失败(fail-fast,交由外部重启重试) [{}]: {:?}",
+            "动态配置仓库启动失败 (fail-fast，交由外部重启重试) [stage={}]: {:?}",
             stage,
             e
         );
@@ -108,7 +108,7 @@ impl Service for ConfigStoreService {
                 src.ensure_id();
             }
             log::info!(
-                "ConfigStore 无发现源,将启动配置的 {} 个 discovery 源作为种子写入",
+                "ConfigStore 无发现源，将启动配置的 {} 个 discovery 源作为种子写入",
                 seed.len()
             );
             if let Err(e) = store
@@ -127,7 +127,7 @@ impl Service for ConfigStoreService {
         }
 
         log::info!(
-            "初始动态配置已就绪:routes={}, global_plugins={}, services={}",
+            "初始动态配置已就绪 [routes={}, global_plugins={}, services={}]",
             initial.routes.len(),
             initial.global_plugins.len(),
             initial.services.len()
@@ -147,32 +147,32 @@ impl Service for ConfigStoreService {
                             match store.load_config().await {
                                 Ok(config) => {
                                     log::info!(
-                                        "收到配置变更事件 {} 个:{},增量应用",
+                                        "收到配置变更事件 [count={}, summary={}]，开始增量应用",
                                         events.len(),
                                         summarize_events(&events)
                                     );
                                     self.gateway.apply_config_events(config, &events).await;
                                 }
-                                Err(e) => log::error!("加载配置失败,保留旧配置继续服务: {:?}", e),
+                                Err(e) => log::error!("加载配置失败，保留旧配置继续提供服务: {:?}", e),
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             // broadcast 缓冲溢出:早期事件已被覆盖,全量恢复即可。
                             // 恢复失败也只 log 不退出循环——退出会导致配置变更永远不再被应用且无告警。
-                            log::warn!("配置事件落后 {} 批,全量恢复", n);
+                            log::warn!("配置事件落后 {} 批，尝试全量恢复", n);
                             match store.load_config().await {
                                 Ok(config) => self.gateway.apply_dynamic(config).await,
-                                Err(e) => log::error!("Lagged 恢复时加载配置失败,保留旧配置继续服务: {:?}", e),
+                                Err(e) => log::error!("订阅落后恢复时加载配置失败，保留旧配置继续提供服务: {:?}", e),
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => {
-                            log::warn!("配置事件通道已关闭,监听服务退出");
+                            log::warn!("配置事件通道已关闭，监听服务已退出");
                             break;
                         }
                     }
                 }
                 _ = shutdown.changed() => {
-                    log::info!("配置监听服务收到优雅停机信号,退出");
+                    log::info!("配置监听服务收到优雅停机信号，正在退出");
                     break;
                 }
             }

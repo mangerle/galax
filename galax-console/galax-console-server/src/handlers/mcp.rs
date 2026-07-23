@@ -82,7 +82,7 @@ pub async fn create_mcp_service(
 
     match result {
         Ok(()) => {
-            log::info!("成功添加新 MCP 服务 [{}]，已保存到配置仓库", svc_id);
+            log::info!("成功添加 MCP 服务 [id={}]", svc_id);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),
@@ -127,7 +127,7 @@ pub async fn update_mcp_service(
 
     match result {
         Ok(()) => {
-            log::info!("成功更新 MCP 服务 [{}]", service_id_for_log);
+            log::info!("成功更新 MCP 服务 [id={}]", service_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),
@@ -158,7 +158,7 @@ pub async fn delete_mcp_service(
 
     match result {
         Ok(()) => {
-            log::info!("成功删除 MCP 服务 [{}]", service_id_for_log);
+            log::info!("成功删除 MCP 服务 [id={}]", service_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),

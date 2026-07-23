@@ -62,7 +62,7 @@ pub fn setup_frontend_routing(app: Router) -> Router {
             .fallback(ServeFile::new(frontend_dist_path.join("index.html")));
         app.fallback_service(static_service)
     } else {
-        log::warn!("【条件编译特性】未启用嵌入且前端 dist 目录不存在。当前控制台仅以 API 模式运行");
+        log::warn!("未启用嵌入且前端 dist 目录不存在，当前控制台仅以 API 模式运行");
         app
     }
 }

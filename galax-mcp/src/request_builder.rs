@@ -46,7 +46,10 @@ impl RequestBuilder {
                     let v = value_to_str(val);
                     // 校验无 CR/LF,防 HTTP 请求头注入
                     if v.contains('\r') || v.contains('\n') {
-                        log::warn!("MCP header 参数 [{}] 含 CR/LF,已拒绝注入", pm.name);
+                        log::warn!(
+                            "MCP header 参数 [name={}] 包含非法回车换行符 (CR/LF)，已拒绝注入",
+                            pm.name
+                        );
                         continue;
                     }
                     if let Some(pos) = headers
@@ -91,7 +94,7 @@ impl RequestBuilder {
                         }
                     }
                     Err(e) => {
-                        log::error!("序列化 MCP 请求体失败 [工具: {}]: {e}", tool.tool_name);
+                        log::error!("序列化 MCP 请求体失败 [tool={}]: {e}", tool.tool_name);
                     }
                 }
             }

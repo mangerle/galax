@@ -58,7 +58,7 @@ pub async fn auth_middleware(
             next.run(request).await
         }
         Err(e) => {
-            log::warn!("JWT 验签失败: {:?}", e);
+            log::warn!("JWT 签名验证失败: {:?}", e);
             unauthorized("登录已过期或凭证无效,请重新登录")
         }
     }

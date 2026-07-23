@@ -58,7 +58,7 @@ pub async fn respond_short_circuit(
                     resp.insert_header(h_name, h_val)
                         .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
                 }
-                _ => log::warn!("跳过非法的自定义响应头: [{}={}]", k, v),
+                _ => log::warn!("跳过非法的自定义响应头 [{}={}]", k, v),
             }
         }
     }

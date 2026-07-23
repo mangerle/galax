@@ -49,7 +49,7 @@ pub async fn create_route(
 
     match result {
         Ok(()) => {
-            log::info!("成功添加新路由 [{}]，已保存到配置仓库", payload.name);
+            log::info!("成功添加路由 [name={}]", payload.name);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),
@@ -84,7 +84,7 @@ pub async fn update_route(
 
     match result {
         Ok(true) => {
-            log::info!("成功修改路由 [{}]，已保存到配置仓库", route_id);
+            log::info!("成功更新路由 [id={}]", route_id);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Ok(false) => not_found(format!("未找到要修改的路由: {}", route_id)),
@@ -113,7 +113,7 @@ pub async fn delete_route(
 
     match result {
         Ok(()) => {
-            log::info!("成功删除路由 [{}]，已保存到配置仓库", route_id_for_log);
+            log::info!("成功删除路由 [id={}]", route_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),
@@ -205,7 +205,7 @@ pub async fn update_route_plugin(
 
     match result {
         Ok(true) => {
-            log::info!("成功更新路由 [{}] 的插件配置，已保存到配置仓库", route_id);
+            log::info!("成功更新路由 [id={}] 的插件配置", route_id);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Ok(false) => not_found(format!("未找到路由: {}", route_id)),

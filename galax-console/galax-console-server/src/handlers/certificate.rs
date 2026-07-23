@@ -42,7 +42,7 @@ pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl In
                 validity_end = x509.not_after().to_string();
             } else {
                 // 解析失败(非 PEM 文本且非可读文件路径)返回空值,前端已兼容空值展示
-                log::warn!("证书 [{}] 有效期解析失败,返回空值", c.id);
+                log::warn!("证书 [id={}] 有效期解析失败，返回空值", c.id);
             }
 
             serde_json::json!({
@@ -72,7 +72,7 @@ pub async fn create_tls_certificate(
     // 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)
     match state.config_store.upsert_certificate(cert).await {
         Ok(_) => {
-            log::info!("成功保存证书 [{}] 到配置仓库", payload.name);
+            log::info!("成功保存证书 [id={}] 到配置仓库", payload.name);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),
@@ -105,7 +105,7 @@ pub async fn delete_tls_certificate(
 
     match result {
         Ok(()) => {
-            log::info!("成功从配置仓库删除证书 [{}]", id_for_log);
+            log::info!("成功删除证书 [id={}]", id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),

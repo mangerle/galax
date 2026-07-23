@@ -91,7 +91,7 @@ impl NacosConfigStore {
             })?;
 
         log::info!(
-            "Nacos 动态配置监听已启动:data_id={}, group={}",
+            "Nacos 动态配置监听已启动 [data_id={}, group={}]",
             data_id,
             group
         );
@@ -135,7 +135,7 @@ impl NacosConfigStore {
             ),
         })?;
         log::info!(
-            "已从 Nacos 加载动态配置:data_id={}, group={}, 内容长度={}",
+            "已从 Nacos 加载动态配置 [data_id={}, group={}, len={}]",
             self.data_id,
             self.group,
             resp.content().len()
@@ -204,7 +204,7 @@ impl ConfigStore for NacosConfigStore {
             );
         }
         log::info!(
-            "已发布动态配置到 Nacos:data_id={}, group={}",
+            "已发布动态配置到 Nacos [data_id={}, group={}]",
             self.data_id,
             self.group
         );
@@ -238,7 +238,7 @@ struct NacosConfigListener {
 impl ConfigChangeListener for NacosConfigListener {
     fn notify(&self, config_resp: ConfigResponse) {
         log::info!(
-            "收到 Nacos 配置变更推送:data_id={}, group={}, md5={}",
+            "收到 Nacos 配置变更推送 [data_id={}, group={}, md5={}]",
             config_resp.data_id(),
             config_resp.group(),
             config_resp.md5()

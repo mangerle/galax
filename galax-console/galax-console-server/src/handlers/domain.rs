@@ -63,7 +63,7 @@ pub async fn create_domain(
     // 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)
     match state.config_store.upsert_domain(domain).await {
         Ok(_) => {
-            log::info!("成功保存域名配置 [{}] 到配置仓库", payload.name);
+            log::info!("成功保存域名配置 [name={}] 到配置仓库", payload.name);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),
@@ -76,7 +76,7 @@ pub async fn delete_domain(
 ) -> impl IntoResponse {
     match state.config_store.delete_domain(&name).await {
         Ok(()) => {
-            log::info!("成功从配置仓库删除域名 [{}]", name);
+            log::info!("成功删除域名 [name={}]", name);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),
