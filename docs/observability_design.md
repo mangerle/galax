@@ -84,7 +84,7 @@ Histogram 桶(定制,适配网关延迟分布):
 | 指标 | 类型 | 标签 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `galax_active_requests` | Gauge | 无 | 当前并发处理的请求数(in-flight)。`request_filter` +1,`logging` -1(有 `request_start` 守卫,防 gauge 变负) |
-| `galax_ws_active_connections` | Gauge | 无 | 已升级的 WS 连接数。`response_filter` 收到 101 后 +1,`logging` -1(有 `ws_active_counted` 守卫) |
+| `galax_ws_active_connections` | Gauge | 无 | 已升级的 WS 连接数。`response_filter` 收到 101 后 +1,`logging` -1(有 `has_incremented_ws_active` 守卫) |
 | `galax_config_rebuild_failures` | Counter | 无 | 配置热更新重建失败累计次数(失败分支 `inc()`,与 `rebuild_fail_count` 并行原子递增) |
 | `galax_routes_count` | Gauge | 无 | 当前生效路由总数,配置热更新成功后同步 |
 
@@ -143,7 +143,7 @@ graph TD
 | `upstream_status: Option<u16>` | `response_filter` / `fail_to_proxy` | `logging` 提交 `REQUESTS` 的 status 标签 |
 | `short_circuited: bool` | `request_filter` 短路分支 | `logging` 去重:短路请求已计过 `REQUESTS` |
 | `is_websocket: bool` | `request_filter` 路由匹配后 | `logging` 决定是否记 `REQUEST_DURATION` |
-| `ws_active_counted: bool` | `response_filter` 收到 101 后 | `logging` 据此 dec `WS_ACTIVE_CONNECTIONS`,保证 inc/dec 精确配对 |
+| `has_incremented_ws_active: bool` | `response_filter` 收到 101 后 | `logging` 据此 dec `WS_ACTIVE_CONNECTIONS`,保证 inc/dec 精确配对 |
 
 ### 4.2 去重语义
 
@@ -151,7 +151,7 @@ graph TD
 
 - **短路请求**(404 / 插件短路 / 插件异常 500):在 `request_filter` 已计 `REQUESTS` 并置 `short_circuited=true`,`logging` 跳过 `REQUESTS` 计数,避免重复。
 - **非短路请求**(正常代理 / `fail_to_proxy`):`logging` 统一计 `REQUESTS`,status 来自 `upstream_status`(无上游响应时记 `0`)。
-- **Gauge 守卫**:`ACTIVE_REQUESTS.dec()` 与 `WS_ACTIVE_CONNECTIONS.dec()` 均有守卫(`request_start.is_some()` / `ws_active_counted`),即使 Pingora 内置下游过滤器失败导致 `request_filter` 未执行但 `logging` 被调,gauge 也不会变负。
+- **Gauge 守卫**:`ACTIVE_REQUESTS.dec()` 与 `WS_ACTIVE_CONNECTIONS.dec()` 均有守卫(`request_start.is_some()` / `has_incremented_ws_active`),即使 Pingora 内置下游过滤器失败导致 `request_filter` 未执行但 `logging` 被调,gauge 也不会变负。
 - **热路径零侵入**:`CONFIG_REBUILD_FAILURES` 在 `engine` 失败分支更新(非每请求);`status` 标签用 `itoa` 栈格式化(零堆分配)。
 
 ---

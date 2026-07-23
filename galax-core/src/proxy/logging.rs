@@ -23,7 +23,7 @@ impl Gateway {
         if ctx.request_start.is_some() {
             metrics::ACTIVE_REQUESTS.dec();
         }
-        if ctx.ws_active_counted {
+        if ctx.has_incremented_ws_active {
             metrics::WS_ACTIVE_CONNECTIONS.dec();
         }
 

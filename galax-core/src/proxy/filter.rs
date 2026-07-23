@@ -202,9 +202,9 @@ impl Gateway {
             }
             mcp::McpProtocolAdapter::handle_response_filter(state, upstream_response);
         }
-        if ctx.is_websocket && ctx.upstream_status == Some(101) && !ctx.ws_active_counted {
+        if ctx.is_websocket && ctx.upstream_status == Some(101) && !ctx.has_incremented_ws_active {
             metrics::WS_ACTIVE_CONNECTIONS.inc();
-            ctx.ws_active_counted = true;
+            ctx.has_incremented_ws_active = true;
         }
         let plugins = ctx.plugins.clone();
         if let Some(ref plugins) = plugins {
