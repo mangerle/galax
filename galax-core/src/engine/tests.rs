@@ -3,9 +3,10 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use galax_common::TimeoutConfig;
 use galax_config::{
     ConfigEvent, DynamicConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation, ServiceConfig,
-    TimeoutConfig, UpstreamProtocol,
+    UpstreamProtocol,
 };
 use galax_lb::LoadBalancerRegistry;
 use galax_router::{PluginDefinition, Predicates, RouteDefinition};

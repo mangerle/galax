@@ -17,6 +17,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 galax-config = { path = "../../galax-config" }
+galax-common = { path = "../../galax-common" }
 galax-router = { path = "../../galax-router" }
 galax-core = { path = "../../galax-core" }
 galax-lb = { path = "../../galax-lb" }

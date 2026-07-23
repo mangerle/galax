@@ -98,8 +98,8 @@ impl SystemInfo {
             .discovery
             .iter()
             .map(|d| match d {
-                galax_config::DiscoveryConfig::Static { .. } => "Static".to_string(),
-                galax_config::DiscoveryConfig::Nacos { .. } => "Nacos".to_string(),
+                galax_common::DiscoveryConfig::Static { .. } => "Static".to_string(),
+                galax_common::DiscoveryConfig::Nacos { .. } => "Nacos".to_string(),
             })
             .collect::<Vec<_>>();
         let log_format = match config.log.format {

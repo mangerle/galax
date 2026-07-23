@@ -17,6 +17,7 @@ anyhow = { workspace = true }
 log = { workspace = true }
 arc-swap = { workspace = true }
 galax-router = { path = "../galax-router" }
+galax-common = { path = "../galax-common" }
 galax-plugin = { path = "../galax-plugin" }
 galax-discovery = { path = "../galax-discovery" }
 galax-lb = { path = "../galax-lb" }

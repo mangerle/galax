@@ -18,7 +18,7 @@ pub use dynamic::{
     CertificateConfig, DomainConfig, DynamicConfig, DynamicConfigExt, HttpsMode, McpGlobalConfig,
     McpServiceConfig, OpenapiConfig, OpenapiLocation, ServiceConfig, UpstreamProtocol,
 };
-pub use galax_common::{DiscoveryConfig, TimeoutConfig};
+
 pub use startup::{
     AdminConsoleConfig, AnsiMode, ConsoleAccount, ConsoleConfig, ConsoleTarget, DynamicConfigSpec,
     FileLogConfig, GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation,

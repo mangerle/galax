@@ -20,6 +20,7 @@ tracing-appender = { workspace = true }
 galax-core = { path = "../galax-core" }
 galax-discovery = { path = "../galax-discovery" }
 galax-config = { path = "../galax-config" }
+galax-common = { path = "../galax-common" }
 galax-lb = { path = "../galax-lb" }
 galax-console-server = { path = "../galax-console/galax-console-server" }
 prometheus = { workspace = true }

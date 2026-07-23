@@ -36,7 +36,7 @@ pub async fn list_discovery_sources(State(state): State<Arc<AppState>>) -> impl 
 /// 新建服务发现源(严格 create:拒绝空 id 与重复 id)。
 pub async fn create_discovery_source(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<galax_config::DiscoveryConfig>,
+    Json(payload): Json<galax_common::DiscoveryConfig>,
 ) -> impl IntoResponse {
     let id = payload.id().to_string();
     if id.is_empty() {
@@ -69,7 +69,7 @@ pub async fn create_discovery_source(
 pub async fn update_discovery_source(
     State(state): State<Arc<AppState>>,
     AxumPath(source_id): AxumPath<String>,
-    Json(payload): Json<galax_config::DiscoveryConfig>,
+    Json(payload): Json<galax_common::DiscoveryConfig>,
 ) -> impl IntoResponse {
     let source_id_for_log = source_id.clone();
     let result = state

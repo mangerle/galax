@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use galax_router::TimeoutConfig;
+use galax_common::TimeoutConfig;
 
 pub(crate) fn record_request(route: &str, method: &str, status: u16) {
     let mut buf = itoa::Buffer::new();

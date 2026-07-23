@@ -5,7 +5,8 @@ use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 use tokio::sync::broadcast;
 
-use galax_config::{ConfigEvent, DiscoveryConfig, DynamicConfigSpec};
+use galax_common::DiscoveryConfig;
+use galax_config::{ConfigEvent, DynamicConfigSpec};
 use galax_core::Gateway;
 
 /// 动态配置仓库后台服务。

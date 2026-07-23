@@ -6,7 +6,8 @@ use std::time::Duration;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 
-use galax_config::{ConfigEvent, DynamicConfig, TimeoutConfig};
+use galax_common::TimeoutConfig;
+use galax_config::{ConfigEvent, DynamicConfig};
 use galax_discovery::build_discovery_client_from_config;
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::GatewayPlugin;
