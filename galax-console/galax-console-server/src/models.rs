@@ -113,8 +113,7 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
                         domains.push(v.clone());
                     }
                     HeaderMatch::Regex(re) => {
-                        let pattern_str = serde_json::to_string(re).unwrap_or_default();
-                        for d in parse_domains_from_regex(&pattern_str) {
+                        for d in parse_domains_from_regex(re.pattern()) {
                             domains.push(d);
                         }
                     }
@@ -123,11 +122,7 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
                 let (match_type, match_value) = match matcher {
                     HeaderMatch::Exact(v) => ("EQUAL".to_string(), v.clone()),
                     HeaderMatch::Prefix(v) => ("PRE".to_string(), v.clone()),
-                    HeaderMatch::Regex(re) => {
-                        let pattern_str = serde_json::to_string(re).unwrap_or_default();
-                        let clean_pattern = pattern_str.trim_matches('"').to_string();
-                        ("REGULAR".to_string(), clean_pattern)
-                    }
+                    HeaderMatch::Regex(re) => ("REGULAR".to_string(), re.pattern().to_string()),
                 };
                 headers.push(FrontendHeader {
                     key: k.clone(),

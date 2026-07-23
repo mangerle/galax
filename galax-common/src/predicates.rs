@@ -36,6 +36,11 @@ impl RegexSpec {
     pub fn is_match(&self, actual: &str) -> bool {
         self.re.is_match(actual)
     }
+
+    /// 返回原始正则表达式模式字符串。
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
 }
 
 impl Serialize for RegexSpec {
