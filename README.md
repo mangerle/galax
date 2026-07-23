@@ -88,7 +88,7 @@ routes:
   - id: "user-service-route"
     uri: "lb://user-service" # 转发给服务发现的 user-service，并执行负载均衡挑选实例
     predicates:
-      Path:
+      path:
         - "/user/**"
     strip_prefix: 1
     plugins:

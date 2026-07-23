@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn test_header_match_deserialize() {
         // 验证 internally tagged 形态:match 标签 + value 内容,三者写法对齐
-        let json = r#"{"Header":{
+        let json = r#"{"header":{
             "x-test":{"match":"exact","value":"ss"},
             "x-gray":{"match":"prefix","value":"ssss"},
             "x-version":{"match":"regex","value":"^v\\d+$"}
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn test_invalid_regex_rejected_at_deserialize() {
         // 非法正则在反序列化时即被拒绝,不会延迟到路由构建或请求期
-        let json = r#"{"Header":{"X-Bad":{"match":"regex","value":"[invalid"}}}"#;
+        let json = r#"{"header":{"X-Bad":{"match":"regex","value":"[invalid"}}}"#;
         let result: Result<Predicates, _> = serde_json::from_str(json);
         assert!(result.is_err(), "非法正则应在反序列化时被拒绝");
     }

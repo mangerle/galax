@@ -98,7 +98,7 @@ routes:
   - id: "chat-ws-route"
     uri: "lb:ws://chat-service"   # lb:ws:// 负载均衡;wss:// 与 lb:wss:// 为 TLS 加密
     predicates:
-      Path:
+      path:
         - "/chat/**"
     strip_prefix: 1
     timeout: 120                   # 路由级超时 120 秒,覆盖全局配置(仅本路由生效)
@@ -106,7 +106,7 @@ routes:
   - id: "long-poll-route"
     uri: "lb://notice-service"
     predicates:
-      Path:
+      path:
         - "/notice/**"
     timeout: 90                    # 普通 HTTP 路由也可单独调大超时
 ```
@@ -163,7 +163,7 @@ routes:
   - id: "sse-route"
     uri: "lb://sse-service"
     predicates:
-      Path:
+      path:
         - "/events/**"
     timeout: 300  # 适配 SSE 心跳间隔(确保 > 上游两次数据间的最大间隔)
 ```

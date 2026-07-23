@@ -2,13 +2,13 @@ routes:
 - id: user-service-route
   uri: lb://user-service
   predicates:
-    Path:
+    path:
     - /user1/**
   strip_prefix: 1
 - id: user-service-ws-route
   uri: lb:ws://user-service
   predicates:
-    Path:
+    path:
     - /websocket
 global_plugins:
 - name: Header

@@ -13,7 +13,7 @@ routes:
   - id: "user-service-route"
     uri: "lb://user-service"
     predicates:
-      Path:
+      path:
         - "/user1/**"
     strip_prefix: 1
     plugins:
@@ -30,7 +30,7 @@ routes:
   - id: "httpbin-route"
     uri: "lb://message"
     predicates:
-      Path:
+      path:
         - "/message/queryAllOnlineClients"
 
   # WebSocket 路由示例:URI 使用 lb:ws://(负载均衡)或 ws://(直连)前缀;
@@ -39,7 +39,7 @@ routes:
   - id: "chat-ws-route"
     uri: "lb:ws://message"
     predicates:
-      Path:
+      path:
         - "/websocket"
     timeout:
       connect: 5

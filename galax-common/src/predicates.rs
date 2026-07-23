@@ -90,7 +90,7 @@ impl HeaderMatch {
 
 /// 路由断言集合,对应 YAML 中 `predicates` 段。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "snake_case")]
 pub struct Predicates {
     /// 路径模式列表,例如 `["/api/v1/**", "/api/v2/**"]`,多条 OR。
     #[serde(default, skip_serializing_if = "Option::is_none")]
