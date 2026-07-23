@@ -274,7 +274,7 @@ impl Gateway {
 
     pub(crate) fn handle_response_body_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
@@ -283,7 +283,7 @@ impl Gateway {
             let plugins = ctx.plugins.clone();
             if let Some(plugins) = plugins {
                 for plugin in plugins.iter() {
-                    match plugin.response_body_filter(_session, body, end_of_stream, ctx) {
+                    match plugin.response_body_filter(session, body, end_of_stream, ctx) {
                         Ok(galax_plugin::PluginAction::Continue) => {}
                         Ok(galax_plugin::PluginAction::ShortCircuit { .. }) => {
                             *body = None;
