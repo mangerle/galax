@@ -69,24 +69,13 @@ pub async fn update_route(
         }
     };
 
-    // 前端路由表单不含插件:先取现有路由的插件配置,覆盖时保留
-    // (此处 load 在锁外,仅用于插件回显;写入本身由 update_route_with 全程持锁原子完成)
-    let config = load_config_or_err!(state);
-    let Some(plugins) = config
-        .routes
-        .iter()
-        .find(|r| r.id == route_id)
-        .map(|r| r.plugins.clone())
-    else {
-        return not_found(format!("未找到要修改的路由: {}", route_id));
-    };
-    route_def.plugins = plugins;
-
+    // 前端路由表单不含插件:在 update_route_with 持锁闭包内部继承现有路由的最新插件配置，防止 TOCTOU 竞态覆盖
     let result = state
         .config_store
         .update_route_with(
             &route_id,
             Box::new(move |route| {
+                route_def.plugins = route.plugins.clone();
                 *route = route_def;
                 Ok(())
             }),
