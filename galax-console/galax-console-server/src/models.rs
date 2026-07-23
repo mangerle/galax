@@ -58,6 +58,30 @@ pub fn protocol_to_scheme(protocol: UpstreamProtocol) -> &'static str {
     }
 }
 
+/// 从 Host 正则表达式中反向提取还原干净的域名列表。
+/// 处理锚点(^,$)、最外层捕获组括号((...))以及转义字符(\.)。
+pub fn parse_domains_from_regex(pattern: &str) -> Vec<String> {
+    let mut clean = pattern.trim_matches('"').trim();
+    if let Some(stripped) = clean.strip_prefix('^') {
+        clean = stripped;
+    }
+    if let Some(stripped) = clean.strip_suffix('$') {
+        clean = stripped;
+    }
+    if clean.starts_with('(') && clean.ends_with(')') && clean.len() >= 2 {
+        clean = &clean[1..clean.len() - 1];
+    }
+
+    clean
+        .split('|')
+        .map(|item| {
+            let s = item.trim().trim_matches(|c| c == '(' || c == ')');
+            s.replace("\\.", ".")
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 // 将网关路由定义转换为前端路由
 pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
     let mut domains = Vec::new();
@@ -90,14 +114,8 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
                     }
                     HeaderMatch::Regex(re) => {
                         let pattern_str = serde_json::to_string(re).unwrap_or_default();
-                        let clean_pattern = pattern_str.trim_matches('"');
-                        let inner = clean_pattern
-                            .strip_prefix('^')
-                            .unwrap_or(clean_pattern)
-                            .strip_suffix('$')
-                            .unwrap_or(clean_pattern);
-                        for d in inner.split('|') {
-                            domains.push(d.to_string());
+                        for d in parse_domains_from_regex(&pattern_str) {
+                            domains.push(d);
                         }
                     }
                 }
@@ -488,5 +506,29 @@ mod tests {
         let err_msg = res.err().unwrap();
         assert!(err_msg.contains("name"));
         assert!(err_msg.contains("paths"));
+    }
+
+    #[test]
+    fn test_parse_domains_from_regex() {
+        // 1. 标准带括号与锚点的多域名正则
+        assert_eq!(
+            parse_domains_from_regex("^(example.com|api.example.com)$"),
+            vec!["example.com", "api.example.com"]
+        );
+
+        // 2. 带转义符的正则表达式
+        assert_eq!(
+            parse_domains_from_regex("^(a\\.com|b\\.com)$"),
+            vec!["a.com", "b.com"]
+        );
+
+        // 3. 单域名无括号正则
+        assert_eq!(parse_domains_from_regex("^a\\.com$"), vec!["a.com"]);
+
+        // 4. serde json 序列化的引号包装串
+        assert_eq!(
+            parse_domains_from_regex("\"^(a.com|b.com)$\""),
+            vec!["a.com", "b.com"]
+        );
     }
 }
