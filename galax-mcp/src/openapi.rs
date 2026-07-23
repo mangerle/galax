@@ -51,7 +51,13 @@ pub fn sanitize_tool_name(raw: &str) -> String {
     };
 
     if res.len() > 64 {
-        res[..64].trim_end_matches('_').to_string()
+        let truncate_pos = res
+            .char_indices()
+            .take_while(|&(idx, _)| idx < 64)
+            .last()
+            .map(|(idx, ch)| idx + ch.len_utf8())
+            .unwrap_or(0);
+        res[..truncate_pos].trim_end_matches('_').to_string()
     } else {
         res
     }
