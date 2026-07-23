@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use dashmap::DashMap;
 use pingora::proxy::Session;
 use serde::Deserialize;
 
@@ -116,8 +117,8 @@ pub struct RateLimitPlugin {
     rejected_status: u16,
     /// 被限流时返回的响应体。
     rejected_message: String,
-    /// key → 限流条目映射。Mutex 粒度仅限「取/建 limiter」,计数决策在锁外。
-    entries: Mutex<HashMap<String, Entry>>,
+    /// key → 限流条目并发分片映射 (DashMap)。实现零全局写锁的高并发查找与分片隔离。
+    entries: DashMap<String, Entry>,
 }
 
 impl RateLimitPlugin {
@@ -159,14 +160,14 @@ impl RateLimitPlugin {
 
     /// 懒清理:移除超过 `IDLE_TTL` 未活动的 entry。
     /// 仅在 entry 数量超过 `MAX_ENTRIES` 时触发,平时零开销。
-    fn evict_idle(entries: &mut HashMap<String, Entry>, now: Instant) {
+    fn evict_idle(&self, now: Instant) {
         let cutoff = now - IDLE_TTL;
-        let before = entries.len();
-        entries.retain(|_, entry| entry.last_access > cutoff);
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| entry.last_access > cutoff);
         log::info!(
-            "限流插件触发空闲清理:清理前 {} 个,清理后 {} 个",
+            "限流插件 DashMap 触发空闲清理:清理前 {} 个,清理后 {} 个",
             before,
-            entries.len()
+            self.entries.len()
         );
     }
 }
@@ -189,30 +190,24 @@ impl GatewayPlugin for RateLimitPlugin {
         };
         let now = Instant::now();
 
-        // 取/建该 key 的限流器：短暂持 entries 锁完成 HashMap 操作与 last_access 更新，
-        // clone 出 Arc 后立即释放锁；实际计数决策在锁外进行，不同 key 互不阻塞。
-        // limiter 由 Arc 保持存活，evict_idle 清理 HashMap entry 不影响已取出的引用。
-        let limiter = {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if entries.len() > MAX_ENTRIES {
-                Self::evict_idle(&mut entries, now);
-            }
-            // 热路径：用 &str 借用查找，命中时零堆分配
-            if let Some(entry) = entries.get_mut(key.as_ref()) {
-                entry.last_access = now;
-                entry.limiter.clone()
-            } else {
-                // 冷路径：key 不存在，此时才调用 into_owned() 分配 String 作为 HashMap key
-                let new_limiter = self.template.new_instance();
-                entries.insert(
-                    key.into_owned(),
-                    Entry {
-                        limiter: new_limiter.clone(),
-                        last_access: now,
-                    },
-                );
-                new_limiter
-            }
+        if self.entries.len() > MAX_ENTRIES {
+            self.evict_idle(now);
+        }
+
+        // 使用 DashMap 分片互斥读写锁获取/插入 Entry，不同 Shard 互不阻塞
+        let limiter = if let Some(mut entry) = self.entries.get_mut(key.as_ref()) {
+            entry.last_access = now;
+            entry.limiter.clone()
+        } else {
+            let new_limiter = self.template.new_instance();
+            self.entries.insert(
+                key.into_owned(),
+                Entry {
+                    limiter: new_limiter.clone(),
+                    last_access: now,
+                },
+            );
+            new_limiter
         };
 
         let decision = limiter.try_acquire();
@@ -259,7 +254,7 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
             key_spec: config.key,
             rejected_status: config.rejected_status,
             rejected_message: config.rejected_message,
-            entries: Mutex::new(HashMap::new()),
+            entries: DashMap::new(),
         }))
     }
 }
