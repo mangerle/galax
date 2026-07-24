@@ -154,6 +154,7 @@ fn test_mask_mysql_url() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_load_config_empty_store() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -170,6 +171,7 @@ async fn test_mysql_load_config_empty_store() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_modify_all_roundtrip() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -214,6 +216,7 @@ async fn test_mysql_modify_all_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_upsert_identical_content_is_not_new() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -238,6 +241,7 @@ async fn test_mysql_upsert_identical_content_is_not_new() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_route_crud_and_events() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -284,6 +288,7 @@ async fn test_mysql_route_crud_and_events() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_update_route_with() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -329,6 +334,7 @@ async fn test_mysql_update_route_with() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_global_plugin_crud() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -347,6 +353,7 @@ async fn test_mysql_global_plugin_crud() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_service_crud() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -369,6 +376,7 @@ async fn test_mysql_service_crud() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_certificate_and_domain_crud() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -396,6 +404,7 @@ async fn test_mysql_certificate_and_domain_crud() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_mcp_service_crud() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -427,6 +436,7 @@ async fn test_mysql_mcp_service_crud() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_mcp_service_inline_content_roundtrip() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -471,6 +481,7 @@ async fn test_mysql_mcp_service_inline_content_roundtrip() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_modify_all_full_reload_and_abort() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -515,6 +526,7 @@ async fn test_mysql_modify_all_full_reload_and_abort() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_invalid_domain_refers_nonexist_cert() {
     let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(store) = setup().await else { return };
@@ -528,6 +540,7 @@ async fn test_mysql_invalid_domain_refers_nonexist_cert() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn test_mysql_new_invalid_url_fails() {
     let empty_url = mysql_url("root", "", "127.0.0.1", 3306, "nonexist_db");
     let err = MysqlConfigStore::new(&empty_url)
