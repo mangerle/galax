@@ -104,4 +104,7 @@ pub struct Predicates {
     /// 域名匹配列表，例如 `["api.example.com", "*.example.com"]`，多条 OR。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<Vec<String>>,
+    /// 查询参数匹配映射，键为参数名，值为匹配规则；多个键值对 AND。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<HashMap<String, HeaderMatch>>,
 }

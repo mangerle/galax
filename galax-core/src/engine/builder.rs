@@ -81,6 +81,7 @@ pub(crate) fn merge_routes(
         merged.push(RouteDefinition {
             id: format!("dynamic-{}-route", svc),
             uri: target_uri,
+            order: 0,
             predicates: Predicates {
                 path: Some(vec![format!("/{}/**", svc)]),
                 ..Default::default()
@@ -106,6 +107,7 @@ pub(crate) fn merge_routes(
         merged.push(RouteDefinition {
             id: MCP_ROUTE_ID.to_string(),
             uri: "mcp://".to_string(),
+            order: 0,
             predicates: Predicates {
                 path: Some(paths),
                 ..Default::default()

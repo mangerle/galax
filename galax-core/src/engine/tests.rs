@@ -16,6 +16,7 @@ fn test_build_plugin_cache_sorts_by_order() {
     let routes = vec![RouteDefinition {
         id: "r1".to_string(),
         uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
         predicates: Predicates {
             path: Some(vec!["/r1/**".to_string()]),
             ..Default::default()
@@ -64,6 +65,7 @@ fn test_build_plugin_cache_skips_unknown_plugin() {
     let routes = vec![RouteDefinition {
         id: "r1".to_string(),
         uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
         predicates: Predicates {
             path: Some(vec!["/r1/**".to_string()]),
             ..Default::default()
@@ -90,6 +92,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
     base.routes.push(RouteDefinition {
         id: "explicit-user".to_string(),
         uri: "lb://user-service".to_string(),
+        order: 0,
         predicates: Predicates {
             path: Some(vec!["/user/custom/**".to_string()]),
             ..Default::default()
@@ -160,6 +163,7 @@ async fn test_gateway_new_and_atomic_apply() {
     config.routes.push(RouteDefinition {
         id: "r1".to_string(),
         uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
         predicates: Predicates {
             path: Some(vec!["/r1/**".to_string()]),
             ..Default::default()
@@ -178,6 +182,7 @@ async fn test_gateway_new_and_atomic_apply() {
     new_config.routes.push(RouteDefinition {
         id: "r2".to_string(),
         uri: "http://127.0.0.1:8081".to_string(),
+        order: 0,
         predicates: Predicates {
             path: Some(vec!["/r2/**".to_string()]),
             ..Default::default()
@@ -196,8 +201,9 @@ async fn test_gateway_new_and_atomic_apply() {
     invalid_config.routes.push(RouteDefinition {
         id: "r3".to_string(),
         uri: "http://127.0.0.1:8082".to_string(),
+        order: 0,
         predicates: Predicates {
-            path: Some(vec!["/r1/**".to_string()]),
+            path: None, // 未配置 path 触发构建失败
             ..Default::default()
         },
         plugins: vec![],
@@ -218,6 +224,7 @@ async fn test_apply_config_events_selective_rebuild() {
     config.routes.push(RouteDefinition {
         id: "r1".to_string(),
         uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
         predicates: Predicates {
             path: Some(vec!["/r1/**".to_string()]),
             ..Default::default()

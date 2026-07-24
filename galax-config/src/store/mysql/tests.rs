@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::*;
 use galax_common::{
     CertificateConfig, DomainConfig, HttpsMode, McpServiceConfig, OpenapiConfig, OpenapiLocation,
-    PluginDefinition, Predicates, RouteDefinition, ServiceConfig, UpstreamProtocol,
+    PluginDefinition, RouteDefinition, ServiceConfig, UpstreamProtocol,
 };
 
 /// 格式化为合法 mysql:// 带有可解析的主机/端口与简单密码。
@@ -75,15 +75,7 @@ async fn setup() -> Option<MysqlConfigStore> {
 }
 
 fn route(id: &str, uri: &str) -> RouteDefinition {
-    RouteDefinition {
-        id: id.to_string(),
-        uri: uri.to_string(),
-        predicates: Predicates::default(),
-        plugins: vec![],
-        strip_prefix: None,
-        strip_index: None,
-        timeout: None,
-    }
+    RouteDefinition::new(id, uri)
 }
 
 fn plugin(name: &str) -> PluginDefinition {

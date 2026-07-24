@@ -35,7 +35,7 @@ mod tests {
         headers.insert("X-Auth".to_string(), "Admin".to_string());
 
         // 匹配成功(GET 命中 Method 列表)
-        let matched = registry.match_route("/user/profile/info", "GET", |n| {
+        let matched = registry.match_route("/user/profile/info", "GET", None, |n| {
             headers.get(n).map(|s| s.as_str())
         });
         assert!(matched.is_some());
@@ -49,13 +49,13 @@ mod tests {
         assert_eq!(path_param, "profile/info");
 
         // Method 多方法 OR:POST 也应命中
-        let matched_post = registry.match_route("/user/profile/info", "POST", |n| {
+        let matched_post = registry.match_route("/user/profile/info", "POST", None, |n| {
             headers.get(n).map(|s| s.as_str())
         });
         assert!(matched_post.is_some());
 
         // 方法不匹配(PUT 不在列表)
-        let matched_wrong_method = registry.match_route("/user/profile/info", "PUT", |n| {
+        let matched_wrong_method = registry.match_route("/user/profile/info", "PUT", None, |n| {
             headers.get(n).map(|s| s.as_str())
         });
         assert!(matched_wrong_method.is_none());
@@ -63,7 +63,7 @@ mod tests {
         // 请求头不匹配
         let mut bad_headers = HashMap::new();
         bad_headers.insert("X-Auth".to_string(), "User".to_string());
-        let matched_wrong_header = registry.match_route("/user/profile/info", "GET", |n| {
+        let matched_wrong_header = registry.match_route("/user/profile/info", "GET", None, |n| {
             bad_headers.get(n).map(|s| s.as_str())
         });
         assert!(matched_wrong_header.is_none());
@@ -101,7 +101,7 @@ mod tests {
                 _ => None,
             }
         };
-        assert!(registry.match_route("/api/x", "GET", ok).is_some());
+        assert!(registry.match_route("/api/x", "GET", None, ok).is_some());
 
         // 前缀不满足 → 不命中
         let bad_prefix = |n: &str| -> Option<&'static str> {
@@ -112,7 +112,11 @@ mod tests {
                 _ => None,
             }
         };
-        assert!(registry.match_route("/api/x", "GET", bad_prefix).is_none());
+        assert!(
+            registry
+                .match_route("/api/x", "GET", None, bad_prefix)
+                .is_none()
+        );
 
         // 正则不满足 → 不命中
         let bad_regex = |n: &str| -> Option<&'static str> {
@@ -123,7 +127,11 @@ mod tests {
                 _ => None,
             }
         };
-        assert!(registry.match_route("/api/x", "GET", bad_regex).is_none());
+        assert!(
+            registry
+                .match_route("/api/x", "GET", None, bad_regex)
+                .is_none()
+        );
 
         // 精确不满足 → 不命中
         let bad_exact = |n: &str| -> Option<&'static str> {
@@ -134,7 +142,11 @@ mod tests {
                 _ => None,
             }
         };
-        assert!(registry.match_route("/api/x", "GET", bad_exact).is_none());
+        assert!(
+            registry
+                .match_route("/api/x", "GET", None, bad_exact)
+                .is_none()
+        );
     }
 
     #[test]

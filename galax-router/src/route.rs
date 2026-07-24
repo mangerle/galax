@@ -5,6 +5,7 @@ use galax_common::{PluginDefinition, Predicates, RouteDefinition, TimeoutConfig,
 pub struct Route {
     pub id: String,
     pub uri: String,
+    pub order: i32,
     pub predicates: Predicates,
     pub plugins: Vec<PluginDefinition>,
     pub strip_prefix: Option<usize>,
@@ -21,6 +22,7 @@ impl From<RouteDefinition> for Route {
         Route {
             id: def.id,
             uri: def.uri,
+            order: def.order,
             predicates: def.predicates,
             plugins: def.plugins,
             strip_prefix: def.strip_prefix,
@@ -28,5 +30,122 @@ impl From<RouteDefinition> for Route {
             timeout: def.timeout,
             target,
         }
+    }
+}
+
+impl Route {
+    /// 评估当前路由的所有断言谓词是否全部匹配 (AND 关系)
+    pub fn matches_predicates<'a, FH, FQ>(
+        &self,
+        method: &str,
+        mut get_header: FH,
+        mut get_query_param: FQ,
+    ) -> bool
+    where
+        FH: FnMut(&str) -> Option<&'a str>,
+        FQ: FnMut(&str) -> Option<&'a str>,
+    {
+        // 1. Method 断言校验 (多条 OR，大小写不敏感)
+        if let Some(methods) = &self.predicates.method {
+            if !methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
+                return false;
+            }
+        }
+
+        // 2. Header 断言校验 (多键值对 AND)
+        if let Some(headers) = &self.predicates.header {
+            for (name, matcher) in headers {
+                if !get_header(name).is_some_and(|a| matcher.matches(a)) {
+                    return false;
+                }
+            }
+        }
+
+        // 3. Host 断言校验 (多条 OR)
+        if let Some(hosts) = &self.predicates.host {
+            let actual_host = get_header("Host").map(clean_host_port);
+
+            let is_matched = match actual_host {
+                Some(actual) => hosts.iter().any(|h| match_host(h, actual)),
+                None => false,
+            };
+
+            if !is_matched {
+                return false;
+            }
+        }
+
+        // 4. Query 断言校验 (多键值对 AND)
+        if let Some(queries) = &self.predicates.query {
+            for (name, matcher) in queries {
+                if !get_query_param(name).is_some_and(|a| matcher.matches(a)) {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+}
+
+/// 清洗 Host 头部，剥离可能存在的端口号，支持 IPv4、IPv6 及标准域名。
+pub fn clean_host_port(host: &str) -> &str {
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') {
+        // IPv6 地址如 "[::1]:8080" 或 "[2001:db8::1]"
+        if let Some(end_bracket) = trimmed.rfind(']') {
+            return &trimmed[..=end_bracket];
+        }
+    }
+    // 域名或 IPv4 如 "api.example.com:8080" 或 "127.0.0.1:8080"
+    match trimmed.split_once(':') {
+        Some((domain, _port)) => domain,
+        None => trimmed,
+    }
+}
+
+/// 匹配域名，支持全局通配 `*`、精确匹配与 `*.example.com` 前缀通配符匹配。
+pub fn match_host(pattern: &str, host: &str) -> bool {
+    // 1. 全局通配符 '*' 匹配任意 Host
+    if pattern == "*" {
+        return true;
+    }
+
+    // 2. 精确匹配 (大小写不敏感)
+    if pattern.eq_ignore_ascii_case(host) {
+        return true;
+    }
+
+    // 3. '*.example.com' 前缀通配符匹配
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        let n = suffix.len();
+        return host.len() > n
+            && host.as_bytes()[host.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
+            && host.as_bytes()[host.len() - n - 1] == b'.';
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clean_host_port() {
+        assert_eq!(clean_host_port("api.example.com:8080"), "api.example.com");
+        assert_eq!(clean_host_port("api.example.com"), "api.example.com");
+        assert_eq!(clean_host_port("[::1]:8080"), "[::1]");
+        assert_eq!(clean_host_port("[2001:db8::1]"), "[2001:db8::1]");
+    }
+
+    #[test]
+    fn test_match_host_wildcards() {
+        assert!(match_host("*", "api.example.com"));
+        assert!(match_host("*", "anything"));
+        assert!(match_host("api.example.com", "API.EXAMPLE.COM"));
+        assert!(match_host("*.example.com", "sub.example.com"));
+        assert!(!match_host("*.example.com", "notexample.com"));
+        assert!(!match_host("*.example.com", "example.com"));
     }
 }

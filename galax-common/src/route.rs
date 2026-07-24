@@ -10,6 +10,9 @@ pub struct RouteDefinition {
     pub id: String,
     /// 路由目标 URI，例如 "lb://user-service" 或 "https://api.example.com"
     pub uri: String,
+    /// 路由匹配优先级，数值越小越优先，默认为 0
+    #[serde(default)]
+    pub order: i32,
     /// 路由断言集合(路径/方法/请求头),各维度按各自语义匹配,详见 [`Predicates`]。
     /// 省略时表示不约束任何维度。
     #[serde(default)]
@@ -34,6 +37,7 @@ impl RouteDefinition {
         Self {
             id: id.into(),
             uri: uri.into(),
+            order: 0,
             predicates: Predicates::default(),
             plugins: vec![],
             strip_prefix: None,

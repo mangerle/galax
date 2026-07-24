@@ -38,7 +38,7 @@ impl Gateway {
             let path = req_header.uri.path();
             let method = req_header.method.as_str();
 
-            let res = registry_guard.match_route(path, method, |name| {
+            let res = registry_guard.match_route(path, method, req_header.uri.query(), |name| {
                 req_header
                     .headers
                     .get(name)

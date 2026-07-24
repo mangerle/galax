@@ -47,6 +47,8 @@ pub(crate) fn is_fk_violation(err: &sqlx::Error) -> bool {
 pub(crate) struct RouteRow {
     pub(crate) id: String,
     pub(crate) uri: String,
+    #[sqlx(default)]
+    pub(crate) order: Option<i32>,
     pub(crate) predicates: String,
     pub(crate) plugins: String,
     pub(crate) strip_prefix: Option<i32>,
@@ -80,6 +82,7 @@ impl RouteRow {
         Ok(RouteDefinition {
             id: self.id,
             uri: self.uri,
+            order: self.order.unwrap_or(0),
             predicates,
             plugins,
             strip_prefix,

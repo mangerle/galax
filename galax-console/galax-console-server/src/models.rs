@@ -31,11 +31,14 @@ pub struct FrontendRoute {
         )
     )]
     pub name: String, // 对应 RouteDefinition.id
+    pub order: Option<i32>,   // 对应 RouteDefinition.order (数值越小越优先)
     pub domains: Vec<String>, // 对应 predicates.header["Host"]
     #[validate(length(min = 1, message = "路由匹配路径不能为空"))]
     pub paths: Vec<String>, // 对应 predicates.path
     pub methods: Vec<String>, // 对应 predicates.method
     pub headers: Vec<FrontendHeader>, // 对应 predicates.header (排除 Host)
+    #[serde(default)]
+    pub queries: Vec<FrontendHeader>, // 对应 predicates.query
     pub strip_prefix: Option<usize>, // 对应 strip_prefix
     pub strip_index: Option<usize>, // 对应 strip_index
     pub timeout: Option<TimeoutConfig>, // 对应 timeout
@@ -86,6 +89,7 @@ pub fn parse_domains_from_regex(pattern: &str) -> Vec<String> {
 pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
     let mut domains = Vec::new();
     let mut headers = Vec::new();
+    let mut queries = Vec::new();
     let mut methods = Vec::new();
     let mut paths = Vec::new();
 
@@ -133,6 +137,22 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
         }
     }
 
+    // Query
+    if let Some(ref q_map) = pred.query {
+        for (k, matcher) in q_map {
+            let (match_type, match_value) = match matcher {
+                HeaderMatch::Exact(v) => ("EQUAL".to_string(), v.clone()),
+                HeaderMatch::Prefix(v) => ("PRE".to_string(), v.clone()),
+                HeaderMatch::Regex(re) => ("REGULAR".to_string(), re.pattern().to_string()),
+            };
+            queries.push(FrontendHeader {
+                key: k.clone(),
+                match_type,
+                match_value,
+            });
+        }
+    }
+
     // 处理 Upstream target 并转换类型
     let target = UpstreamTarget::parse(&def.uri);
     let (upstream_type, service_name, direct_host, is_tls, protocol) = match target {
@@ -154,10 +174,12 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
 
     FrontendRoute {
         name: def.id.clone(),
+        order: Some(def.order),
         domains,
         paths,
         methods,
         headers,
+        queries,
         strip_prefix: def.strip_prefix,
         strip_index: def.strip_index,
         timeout: def.timeout.clone(),
@@ -267,13 +289,36 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
         Some(header_map)
     };
 
+    let mut query_map = HashMap::new();
+    for q in &r.queries {
+        let matcher = match q.match_type.as_str() {
+            "EQUAL" => HeaderMatch::Exact(q.match_value.clone()),
+            "PRE" => HeaderMatch::Prefix(q.match_value.clone()),
+            "REGULAR" => {
+                let spec = RegexSpec::new(&q.match_value)
+                    .map_err(|e| format!("URL 参数正则编译失败: {}", e))?;
+                HeaderMatch::Regex(spec)
+            }
+            _ => HeaderMatch::Exact(q.match_value.clone()),
+        };
+        query_map.insert(q.key.clone(), matcher);
+    }
+
+    let query = if query_map.is_empty() {
+        None
+    } else {
+        Some(query_map)
+    };
+
     Ok(RouteDefinition {
         id: r.name.clone(),
         uri,
+        order: r.order.unwrap_or(0),
         predicates: Predicates {
             path,
             method,
             header,
+            query,
             ..Default::default()
         },
         plugins: Vec::new(),
@@ -439,10 +484,12 @@ mod tests {
     fn make_valid_route() -> FrontendRoute {
         FrontendRoute {
             name: "test_route".to_string(),
+            order: Some(0),
             domains: vec![],
             paths: vec!["/api".to_string()],
             methods: vec![],
             headers: vec![],
+            queries: vec![],
             strip_prefix: None,
             strip_index: None,
             timeout: None,

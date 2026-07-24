@@ -91,7 +91,10 @@
       </template>
       
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'domains'">
+        <template v-if="column.key === 'order'">
+          <a-tag color="orange">{{ record.order ?? 0 }}</a-tag>
+        </template>
+        <template v-else-if="column.key === 'domains'">
           <span>{{ record.domains?.join(', ') || '-' }}</span>
         </template>
         <template v-else-if="column.key === 'paths'">
@@ -112,6 +115,18 @@
           </template>
           <template v-else>
             <a-tag color="default">ALL</a-tag>
+          </template>
+        </template>
+        <template v-else-if="column.key === 'queries'">
+          <template v-if="record.queries && record.queries.length">
+            <a-space size="small" wrap>
+              <a-tag v-for="(q, idx) in record.queries" :key="idx" color="cyan">
+                {{ q.key }} ({{ q.matchType }}): {{ q.matchValue }}
+              </a-tag>
+            </a-space>
+          </template>
+          <template v-else>
+            <span>-</span>
           </template>
         </template>
         <template v-else-if="column.key === 'services'">
@@ -221,10 +236,7 @@
                     <a-col :span="5">Header 值</a-col>
                     <a-col :span="2" style="text-align: center">操作</a-col>
                   </a-row>
-                  <div v-if="rpcHeaderRulesFormState.rules.length === 0" class="factor-empty">
-                    <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
-                  </div>
-                  <a-row v-else v-for="(rule, index) in rpcHeaderRulesFormState.rules" :key="index" class="factor-row" :gutter="8">
+                  <a-row v-for="(rule, index) in rpcHeaderRulesFormState.rules" :key="index" class="factor-row" :gutter="8">
                     <a-col :span="6">
                       <a-select v-model:value="rule.target" style="width: 100%" @change="syncRpcFormToYaml">
                         <a-select-option value="request">请求头</a-select-option>
@@ -438,6 +450,15 @@
           <a-input v-model:value="formState.name" placeholder="请输入路由名称，如 custom-api" :disabled="drawerState.isEdit" />
         </a-form-item>
 
+        <!-- 匹配优先级 (Order) -->
+        <a-form-item
+          name="order"
+          label="匹配优先级 (Order)"
+          tooltip="数值越小越优先匹配。默认值为 0，可配置负数或正数（如 -10 优先于 0 优先于 10）"
+        >
+          <a-input-number v-model:value="formState.order" style="width: 100%" placeholder="请输入优先级数值，默认 0，数值越小越优先" />
+        </a-form-item>
+
         <!-- 关联域名 -->
         <a-form-item
           name="domains"
@@ -492,10 +513,7 @@
               <a-col :span="7">值</a-col>
               <a-col :span="2" style="text-align: center">操作</a-col>
             </a-row>
-            <div v-if="formState.headers.length === 0" class="factor-empty">
-              <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
-            </div>
-            <a-row v-else v-for="(item, index) in formState.headers" :key="index" class="factor-row" :gutter="8">
+            <a-row v-for="(item, index) in formState.headers" :key="index" class="factor-row" :gutter="8">
               <a-col :span="9">
                 <a-input v-model:value="item.key" placeholder="请输入 Key" />
               </a-col>
@@ -518,6 +536,43 @@
           </div>
           <div style="margin-top: 8px">
             <span class="add-param-btn" @click="addHeader">
+              <PlusOutlined style="margin-right: 4px" />参数
+            </span>
+          </div>
+        </a-form-item>
+
+        <!-- URL 参数 (Query) -->
+        <a-form-item label="URL 参数（Query）" tooltip="配置 URL 查询参数匹配规则">
+          <div class="factor-table">
+            <a-row class="factor-header" :gutter="8">
+              <a-col :span="9">Query Key</a-col>
+              <a-col :span="6">条件</a-col>
+              <a-col :span="7">值</a-col>
+              <a-col :span="2" style="text-align: center">操作</a-col>
+            </a-row>
+            <a-row v-for="(item, index) in formState.queries" :key="index" class="factor-row" :gutter="8">
+              <a-col :span="9">
+                <a-input v-model:value="item.key" placeholder="请输入 Query Key" />
+              </a-col>
+              <a-col :span="6">
+                <a-select v-model:value="item.matchType" style="width: 100%">
+                  <a-select-option value="PRE">前缀匹配</a-select-option>
+                  <a-select-option value="EQUAL">精确匹配</a-select-option>
+                  <a-select-option value="REGULAR">正则匹配</a-select-option>
+                </a-select>
+              </a-col>
+              <a-col :span="7">
+                <a-input v-model:value="item.matchValue" placeholder="请输入值" />
+              </a-col>
+              <a-col :span="2" style="text-align: center">
+                <a-button type="link" danger @click="removeQuery(index)" style="padding: 0">
+                  <template #icon><DeleteOutlined /></template>
+                </a-button>
+              </a-col>
+            </a-row>
+          </div>
+          <div style="margin-top: 8px">
+            <span class="add-param-btn" @click="addQuery">
               <PlusOutlined style="margin-right: 4px" />参数
             </span>
           </div>
@@ -665,7 +720,7 @@
 
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
-import { message, Empty } from 'ant-design-vue';
+import { message } from 'ant-design-vue';
 import { RedoOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons-vue';
 import request from '../../utils/request';
 import * as jsYaml from 'js-yaml';
@@ -690,12 +745,14 @@ const filterState = reactive({
 });
 
 const columns = [
-  { title: '路由名称', dataIndex: 'name', key: 'name', width: 180 },
+  { title: '路由名称', dataIndex: 'name', key: 'name', width: 160 },
+  { title: '优先级', dataIndex: 'order', key: 'order', width: 85 },
   { title: '关联域名', dataIndex: 'domains', key: 'domains' },
-  { title: '匹配路径', dataIndex: 'paths', key: 'paths', width: 150 },
-  { title: '请求方法', dataIndex: 'methods', key: 'methods', width: 120 },
+  { title: '匹配路径', dataIndex: 'paths', key: 'paths', width: 140 },
+  { title: '请求方法', dataIndex: 'methods', key: 'methods', width: 110 },
+  { title: 'Query断言', dataIndex: 'queries', key: 'queries', width: 140 },
   { title: '目标服务', dataIndex: 'services', key: 'services' },
-  { title: '操作', key: 'action', width: 170 }
+  { title: '操作', key: 'action', width: 160 }
 ];
 
 const pluginColumns = [
@@ -716,10 +773,12 @@ const enableKeepalive = ref(false);
 const formRef = ref();
 const formState = reactive({
   name: '',
+  order: 0 as number,
   domains: [] as string[],
   paths: ['/api'] as string[],
   methods: [] as string[],
   headers: [] as { key: string; matchType: string; matchValue: string }[],
+  queries: [] as { key: string; matchType: string; matchValue: string }[],
   stripPrefix: 1 as number | null,
   stripIndex: null as number | null,
   timeout: {
@@ -1097,6 +1156,9 @@ const addRpcHeaderRule = () => {
 
 const removeRpcHeaderRule = (index: number) => {
   rpcHeaderRulesFormState.rules.splice(index, 1);
+  if (rpcHeaderRulesFormState.rules.length === 0) {
+    rpcHeaderRulesFormState.rules.push({ action: 'add', target: 'request', name: '', value: '' });
+  }
   syncRpcFormToYaml();
 };
 
@@ -1149,6 +1211,20 @@ const addHeader = () => {
 
 const removeHeader = (index: number) => {
   formState.headers.splice(index, 1);
+  if (formState.headers.length === 0) {
+    formState.headers.push({ key: '', matchType: 'EQUAL', matchValue: '' });
+  }
+};
+
+const addQuery = () => {
+  formState.queries.push({ key: '', matchType: 'EQUAL', matchValue: '' });
+};
+
+const removeQuery = (index: number) => {
+  formState.queries.splice(index, 1);
+  if (formState.queries.length === 0) {
+    formState.queries.push({ key: '', matchType: 'EQUAL', matchValue: '' });
+  }
 };
 
 const addPath = () => {
@@ -1179,10 +1255,12 @@ const showCreateDrawer = () => {
   enableKeepalive.value = false;
   
   formState.name = '';
+  formState.order = 0;
   formState.domains = [];
   formState.paths = [''];
   formState.methods = [];
-  formState.headers = [];
+  formState.headers = [{ key: '', matchType: 'EQUAL', matchValue: '' }];
+  formState.queries = [{ key: '', matchType: 'EQUAL', matchValue: '' }];
   formState.stripPrefix = null;
   formState.stripIndex = null;
   formState.timeout = {
@@ -1211,10 +1289,12 @@ const showEditDrawer = (record: any) => {
   drawerState.editName = record.name;
   
   formState.name = record.name;
+  formState.order = record.order !== undefined && record.order !== null ? record.order : 0;
   formState.domains = record.domains ? [...record.domains] : [];
   formState.paths = record.paths && record.paths.length > 0 ? [...record.paths] : ['/'];
   formState.methods = record.methods ? [...record.methods] : [];
-  formState.headers = record.headers ? JSON.parse(JSON.stringify(record.headers)) : [];
+  formState.headers = record.headers && record.headers.length > 0 ? JSON.parse(JSON.stringify(record.headers)) : [{ key: '', matchType: 'EQUAL', matchValue: '' }];
+  formState.queries = record.queries && record.queries.length > 0 ? JSON.parse(JSON.stringify(record.queries)) : [{ key: '', matchType: 'EQUAL', matchValue: '' }];
   formState.stripPrefix = record.stripPrefix !== undefined ? record.stripPrefix : null;
   formState.stripIndex = record.stripIndex !== undefined ? record.stripIndex : null;
   if (record.timeout) {
@@ -1295,10 +1375,12 @@ const handleDrawerSubmit = async () => {
 
     const payload = {
       name: formState.name,
+      order: formState.order,
       domains: [...formState.domains],
       paths: formState.paths.filter(p => p.trim() !== ''),
       methods: [...formState.methods],
-      headers: JSON.parse(JSON.stringify(formState.headers)),
+      headers: formState.headers.filter(h => h.key && h.key.trim() !== ''),
+      queries: formState.queries.filter(q => q.key && q.key.trim() !== ''),
       stripPrefix: formState.stripPrefix,
       timeout: (() => {
         const t = formState.timeout;
