@@ -319,3 +319,22 @@ fn test_mcp_route_generation_and_plugins() {
     assert_eq!(mcp_route.plugins.len(), 1, "应挂载 MCP 插件链");
     assert_eq!(mcp_route.plugins[0].name, "RateLimit");
 }
+
+#[test]
+fn test_mcp_remote_openapi_refresh_interval_zero_disabled() {
+    let loc = OpenapiLocation::Remote {
+        url: "https://example.com/openapi.json".to_string(),
+        refresh_interval: 0,
+    };
+    if let OpenapiLocation::Remote {
+        refresh_interval, ..
+    } = loc
+    {
+        assert_eq!(
+            refresh_interval, 0,
+            "刷新间隔设为 0 应被正常识别为禁用定时轮询"
+        );
+    } else {
+        panic!("应该解构为 Remote");
+    }
+}

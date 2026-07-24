@@ -87,6 +87,6 @@ mcp_services:
       source:
         type: remote                  # local(本地文件) | remote(远程 URL)
         url: "https://petstore.swagger.io/v2/swagger.json"
-        refresh_interval: 300      # 远程规范定期拉取(秒),首期启动时拉取一次
+        refresh_interval: 0      # 远程规范定期拉取(秒),首期启动时拉取一次
       # include: ["getPetById", "listPets"]   # 白名单:只暴露指定 operationId
       # exclude: ["deletePet"]                 # 黑名单:排除指定 operationId

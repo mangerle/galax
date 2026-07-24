@@ -162,7 +162,7 @@ pub enum OpenapiLocation {
     /// 远程 URL,支持定期拉取刷新。
     Remote {
         url: String,
-        /// 刷新间隔(秒),默认 300。
+        /// 刷新间隔(秒),默认 0(禁用定时后台刷新);设置为 >0 时表示按间隔定时刷新。
         #[serde(default = "default_refresh_interval")]
         refresh_interval: u64,
     },
@@ -171,7 +171,7 @@ pub enum OpenapiLocation {
 }
 
 fn default_refresh_interval() -> u64 {
-    300
+    0
 }
 
 // ==================== 语义校验 ====================

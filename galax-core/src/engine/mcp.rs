@@ -188,6 +188,9 @@ impl pingora::services::Service for McpRefreshService {
                             refresh_interval,
                         } = &svc.openapi.source
                         {
+                            if *refresh_interval == 0 {
+                                continue;
+                            }
                             let interval = Duration::from_secs(*refresh_interval);
                             let now = Instant::now();
                             let elapsed = last_refresh_times
