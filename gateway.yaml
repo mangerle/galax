@@ -63,6 +63,7 @@ log:
     enabled: true             # 默认 true,写日志文件
     path: "logs/galax.log"
     rotation: daily           # never | hourly | daily(默认)
+    max_files: 10             # 最多保留最新的 10 个轮转日志文件(默认 10, 0 表示不限制)
   # 终端输出(默认关闭;开启则与文件双写)
   console:
     enabled: true            # 默认 false

@@ -44,6 +44,7 @@ Galax 日志基于 **tracing 生态** 实现,并通过兼容层让现有代码�
 | `enabled` | bool | `true` | 是否启用文件输出。 |
 | `path` | String | `logs/galax.log` | 日志文件路径。 |
 | `rotation` | enum | `daily` | 轮转策略:`never` / `hourly` / `daily`。 |
+| `max_files` | usize | `10` | 最多保留的轮转日志文件数量。`0` 表示不限制留存。 |
 
 **文件命名**:tracing-appender 将路径拆分为 `prefix` + `date` + `suffix`,以 `.` 连接。例如 `logs/galax.log`(`prefix=galax`、`suffix=log`)按天轮转生成 `logs/galax.2026-07-04.log`。
 
@@ -175,7 +176,7 @@ log:
 | 限制 | 说明 |
 | :--- | :--- |
 | **不支持按大小轮转** | tracing-appender 仅支持按时间(`never` / `hourly` / `daily`)轮转。 |
-| **不清理历史日志** | 暂无 `keep` 配置,旧日志文件不会被自动删除,需运维定期清理。 |
+| **已支持历史日志自动清理** | 通过 `file.max_files` 配置(默认 10)，轮转或启动时自动剔除最旧日志，防止磁盘满。 |
 | **时间戳精度/时区不可配** | 固定 RFC3339 UTC 纳秒;本地时区与精度控制暂未开放。 |
 | **双写时颜色统一关闭** | `file` 启用时 `ansi` 强制 `false`(避免文件颜色码)。 |
 | **静态配置,不热更新** | `log` 段为启动期一次性读取,修改后需重启网关生效。 |

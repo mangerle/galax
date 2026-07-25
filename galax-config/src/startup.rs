@@ -131,11 +131,19 @@ pub struct FileLogConfig {
     /// 轮转策略,默认每天。详见 [`LogRotation`]。
     #[serde(default)]
     pub rotation: LogRotation,
+
+    /// 最多保留的轮转日志文件数量, 默认 10 (0 表示不自动清理)。
+    #[serde(default = "FileLogConfig::default_max_files")]
+    pub max_files: usize,
 }
 
 impl FileLogConfig {
     fn default_path() -> String {
         "logs/galax.log".to_string()
+    }
+
+    fn default_max_files() -> usize {
+        10
     }
 }
 
@@ -145,6 +153,7 @@ impl Default for FileLogConfig {
             enabled: true,
             path: Self::default_path(),
             rotation: LogRotation::default(),
+            max_files: Self::default_max_files(),
         }
     }
 }
@@ -816,5 +825,15 @@ mod tests {
             "错误信息应提示 data_id,实际:{}",
             err
         );
+    }
+
+    #[test]
+    fn test_log_file_config_default_max_files() {
+        let yaml = r#"
+        enabled: true
+        path: "logs/test.log"
+        "#;
+        let cfg: FileLogConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.max_files, 10);
     }
 }

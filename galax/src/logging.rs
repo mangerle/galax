@@ -213,10 +213,16 @@ fn build_file_writer(
         .extension()
         .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let appender = tracing_appender::rolling::Builder::new()
+    let mut builder = tracing_appender::rolling::Builder::new()
         .rotation(rotation)
         .filename_prefix(prefix)
-        .filename_suffix(suffix)
+        .filename_suffix(suffix);
+
+    if file.max_files > 0 {
+        builder = builder.max_log_files(file.max_files);
+    }
+
+    let appender = builder
         .build(directory)
         .with_context(|| format!("创建日志文件 appender 失败: {}", file.path))?;
     Ok(appender)
