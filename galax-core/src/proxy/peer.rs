@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::str::FromStr;
 
-use log::{debug, error, info};
+use log::{debug, error};
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
@@ -133,7 +133,7 @@ impl Gateway {
             pingora::Error::new_str("NoAvailableInstance")
         })?;
 
-        info!(
+        debug!(
             "成功挑选微服务 [{}] 后端实例: {}:{}",
             service_name, instance.ip, instance.port
         );

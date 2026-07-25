@@ -109,7 +109,7 @@ impl Gateway {
                 pingora::Error::new_str("UriParseError")
             })?;
             session.req_header_mut().set_uri(new_uri);
-            info!(
+            debug!(
                 "路由 [{}] 内置改写请求 URI 路径成功，当前路径为: {}",
                 route.id,
                 session.req_header().uri.path()
