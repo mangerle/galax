@@ -403,7 +403,7 @@ impl Gateway {
             dims.push("LB策略+健康检查");
         }
         log::info!(
-            "网关状态已增量热更新:重建维度[{}],合并后路由总数 {} (base 显式 {} 条, 自动发现服务 {} 个)",
+            "网关增量热更新:重建维度[{}],合并后路由总数 {} (base 显式 {} 条, 自动发现服务 {} 个)",
             dims.join(","),
             merged_count,
             base_routes_count,

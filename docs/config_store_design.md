@@ -650,7 +650,7 @@ pub async fn apply_config_events(&self, config: DynamicConfig, events: &[ConfigE
 
 ```
 收到配置变更事件 1 个:DomainUpserted,增量应用
-网关状态已增量热更新:重建维度[TLS证书管理器],合并后路由总数 5 (base 显式 3 条, 自动发现服务 2 个)
+网关增量热更新:重建维度[TLS证书管理器],合并后路由总数 5 (base 显式 3 条, 自动发现服务 2 个)
 ```
 
 **Lagged 兜底**：broadcast 通道缓冲有限，消费方落后过多会收到 `Lagged(n)`（早期事件被覆盖）。此时无法判断变化维度，走 `apply_dynamic` 全量恢复（行为等价于原 watch 全量推送）。正确性靠「Lagged -> 全量恢复」兜底，不丢配置；重建幂等，重复事件无害。
