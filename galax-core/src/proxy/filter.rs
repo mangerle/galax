@@ -59,7 +59,10 @@ impl Gateway {
                     .collect();
                 drop(base);
 
-                let mcp_nonempty = !self.state.load().mcp_registry.is_empty();
+                // 复用函数入口加载的 state 快照,避免重复 atomic load;
+                // 同时保证 mcp_registry 与上方 route_registry 取自同一快照,
+                // 消除热更新窗口期内的快照不一致。
+                let mcp_nonempty = !state.mcp_registry.is_empty();
                 let req_path = request_uri.path();
                 let is_mcp = mcp_nonempty
                     && !matches!(
