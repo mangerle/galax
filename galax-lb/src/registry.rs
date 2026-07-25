@@ -322,13 +322,14 @@ mod tests {
     use std::collections::HashMap as StdHashMap;
 
     /// 构造一个空服务的最小 CompositeDiscoveryClient,用于测试 apply_policies 顺序
-    fn empty_discovery() -> Arc<galax_discovery::CompositeDiscoveryClient> {
-        Arc::new(galax_discovery::CompositeDiscoveryClient::new(vec![
-            Arc::new(galax_discovery::StaticDiscoveryClient::new(
+    fn empty_discovery() -> Arc<CompositeDiscoveryClient> {
+        Arc::new(CompositeDiscoveryClient::new(vec![Arc::new(
+            galax_discovery::StaticDiscoveryClient::new(
                 "test-static".to_string(),
                 StdHashMap::new(),
-            )) as Arc<dyn galax_discovery::DiscoveryClient>,
-        ]))
+            ),
+        )
+            as Arc<dyn DiscoveryClient>]))
     }
 
     #[tokio::test]
