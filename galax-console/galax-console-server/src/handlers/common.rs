@@ -150,6 +150,12 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "为微服务容错性测试与混沌工程提供按概率注入响应延迟 (Delay) 与 HTTP 错误码短路 (Abort) 的能力。",
         category: "traffic",
     },
+    BuiltInPluginMeta {
+        name: "TrafficColoration",
+        title: "全链路流量染色 (TrafficColoration)",
+        description: "基于请求特征或 Header 提取染色标签，进行微服务物理节点软匹配、全链路 Header 透传与无匹配自动降级回退。",
+        category: "traffic",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。

@@ -28,5 +28,7 @@ pub use rate_limit::RateLimitPlugin;
 pub use redirect::RedirectPlugin;
 pub use request_id::RequestIdPlugin;
 pub mod fault_injection;
+pub mod traffic_coloration;
 
 pub use fault_injection::FaultInjectionPlugin;
+pub use traffic_coloration::TrafficColorationPlugin;
