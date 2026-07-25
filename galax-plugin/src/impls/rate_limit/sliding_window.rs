@@ -1,5 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use super::limiter::{RateLimitDecision, RateLimiter};
 
@@ -64,7 +66,7 @@ impl SlidingWindowLimiter {
 
 impl RateLimiter for SlidingWindowLimiter {
     fn try_acquire(&self) -> RateLimitDecision {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock();
         let now = Instant::now();
         let elapsed_ms = now.duration_since(state.start_time).as_millis() as u64;
 
