@@ -33,6 +33,11 @@ pub struct FileConfigStore {
     write_lock: Mutex<()>,
     /// 事件广播通道(构造时创建一次,subscribe 复用)
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    /// 一次性缓存:new 阶段 watcher 初始解析的结果,供首次 `load_config` 复用,
+    /// 消除启动期第二次 YAML 解析(1M 路由省 ~4s)。仅在初始解析成功(`prev_reliable`)时填充;
+    /// `take()` 后为 None,后续 `load_config`(事件驱动全量恢复)走文件。
+    /// 用 `std::sync::Mutex` 因仅做 `take()` 不跨 await,比 tokio Mutex 轻。
+    initial_cache: std::sync::Mutex<Option<DynamicConfig>>,
 }
 
 impl FileConfigStore {
@@ -48,12 +53,13 @@ impl FileConfigStore {
         }
 
         let (event_tx, _rx) = broadcast::channel(64);
-        Self::spawn_watcher(path.clone(), event_tx.clone())?;
+        let initial_cache = Self::spawn_watcher(path.clone(), event_tx.clone())?;
 
         Ok(Self {
             path,
             write_lock: Mutex::new(()),
             event_tx,
+            initial_cache: std::sync::Mutex::new(initial_cache),
         })
     }
 
@@ -118,16 +124,33 @@ impl FileConfigStore {
     ///
     /// **diff 基线在线程启动前同步读取**:确保基线快照与构造后发生的写入无竞态
     /// (构造返回后的任何写入都发生在基线之后,一定能被 diff 捕获)。
-    fn spawn_watcher(path: PathBuf, event_tx: broadcast::Sender<Vec<ConfigEvent>>) -> Result<()> {
+    fn spawn_watcher(
+        path: PathBuf,
+        event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    ) -> Result<Option<DynamicConfig>> {
         let parent = effective_parent(&path);
 
-        // 同步读取初始状态(线程启动前),作为 diff 基线与内容去重基准
+        // 同步读取初始状态(线程启动前):读一次 + 解析一次(原先 read_content + load_from_path
+        // 读了两次文件,此处复用 read_content 的结果给 parse_content,消除冗余读)。
+        // 原始串给 watcher 的内容去重(last_content),解析结果给 diff 基线(prev)。
         let initial_content = Self::read_content(&path).ok();
-        let (initial_prev, prev_reliable) = match Self::load_from_path(&path) {
-            Ok(c) => (c, true),
-            // 初始解析失败(文件缺失或非法):基线不可靠,首次成功加载退化为 FullReload,
-            // 避免把整份配置误报为「全部新增」
-            Err(_) => (DynamicConfig::default(), false),
+        let (initial_prev, prev_reliable) = match initial_content.as_deref() {
+            Some(content) => match Self::parse_content(content, &path) {
+                Ok(c) => (c, true),
+                // 初始解析失败(文件缺失或非法):基线不可靠,首次成功加载退化为 FullReload,
+                // 避免把整份配置误报为「全部新增」
+                Err(_) => (DynamicConfig::default(), false),
+            },
+            None => (DynamicConfig::default(), false),
+        };
+
+        // 缓存一份供首次 load_config 复用(仅基线可靠时),消除启动期第二次 YAML 解析。
+        // clone 替代原先 load_config 的重复解析(1M 路由 ~200-500ms clone vs ~4s 解析,净赚)。
+        // initial_prev 随后 move 进 watcher 线程,此处先 clone 出缓存。
+        let initial_cache = if prev_reliable {
+            Some(initial_prev.clone())
+        } else {
+            None
         };
 
         let (raw_tx, raw_rx) = std::sync::mpsc::channel();
@@ -208,7 +231,7 @@ impl FileConfigStore {
             })
             .context("启动配置文件监听线程失败")?;
 
-        Ok(())
+        Ok(initial_cache)
     }
 }
 
@@ -228,6 +251,16 @@ fn effective_parent(path: &Path) -> PathBuf {
 #[async_trait]
 impl ConfigStore for FileConfigStore {
     async fn load_config(&self) -> Result<DynamicConfig> {
+        // 首次调用复用 new 阶段 watcher 已解析的结果(一次性缓存),消除启动期第二次 YAML 解析。
+        // take() 后缓存清空,后续调用(事件驱动的全量恢复 / 控制台查询)照常读文件。
+        if let Some(cached) = self
+            .initial_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Ok(cached);
+        }
         // 同步 I/O 直接调用即可,数量级极小(单进程本地文件),无需 spawn_blocking
         Self::load_from_path(&self.path)
     }
@@ -239,6 +272,10 @@ impl ConfigStore for FileConfigStore {
         modify(&mut config).context("修改配置失败")?;
         config.validate().context("修改后配置语义校验失败")?;
         let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
+        // 写入前清空初始缓存:缓存仅在 new -> 首次 load_config(无写操作)间有效。
+        // 任何写操作使文件内容变化,下次 load_config 必须重读权威内容,不能用旧缓存。
+        // 放在 write_atomic 之前,确保并发 load_config 不会拿到"文件已写、缓存仍旧"的裂隙。
+        *self.initial_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Self::write_atomic(&self.path, &content)?;
         Ok(())
     }
