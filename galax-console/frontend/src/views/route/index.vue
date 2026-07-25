@@ -398,6 +398,11 @@
                 <a-form-item label="响应体最大大小 (字节)"><a-input-number v-model:value="rpcSizeLimitFormState.max_response_size" :min="0" style="width: 100%" @change="syncRpcFormToYaml" /></a-form-item>
               </div>
 
+              <!-- FaultInjection -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'FaultInjection'">
+                <FaultInjectionForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
@@ -724,6 +729,7 @@ import { message } from 'ant-design-vue';
 import { RedoOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons-vue';
 import request from '../../utils/request';
 import * as jsYaml from 'js-yaml';
+import FaultInjectionForm from '../plugin/components/FaultInjectionForm.vue';
 
 const loading = ref(false);
 const expandedRowKeys = ref<string[]>([]);

@@ -16,6 +16,7 @@ pub mod request_id;
 pub use api_key::ApiKeyPlugin;
 pub use api_signature::ApiSignaturePlugin;
 pub use basic_auth::BasicAuthPlugin;
+pub use body_size_limit::BodySizeLimitPlugin;
 pub use circuit_breaker::CircuitBreakerPlugin;
 pub use cors::CorsPlugin;
 pub use gray_release::GrayReleasePlugin;
@@ -23,8 +24,9 @@ pub use header::HeaderPlugin;
 pub use ip_restriction::IpRestrictionPlugin;
 pub use jwt::JwtPlugin;
 pub use mock::MockPlugin;
-
-pub use body_size_limit::BodySizeLimitPlugin;
 pub use rate_limit::RateLimitPlugin;
 pub use redirect::RedirectPlugin;
 pub use request_id::RequestIdPlugin;
+pub mod fault_injection;
+
+pub use fault_injection::FaultInjectionPlugin;

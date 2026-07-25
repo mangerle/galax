@@ -1,0 +1,302 @@
+use crate::context::GatewayCtx;
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
+use async_trait::async_trait;
+use pingora::proxy::Session;
+use rand::Rng;
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// 故障注入插件配置。
+#[derive(Debug, Clone, Deserialize)]
+pub struct FaultInjectionConfig {
+    /// 延迟注入配置 (可选)
+    pub delay: Option<DelayFaultConfig>,
+
+    /// 错误中断配置 (可选)
+    pub abort: Option<AbortFaultConfig>,
+
+    /// 测试 Header 条件匹配规则 (可选)。
+    /// 若配置，则仅在请求头满足该规则时才触发故障抽样；未配置时对所有请求生效。
+    pub match_header: Option<HeaderMatchRule>,
+}
+
+/// 延迟注入配置细节
+#[derive(Debug, Clone, Deserialize)]
+pub struct DelayFaultConfig {
+    /// 触发概率 (0.0 ~ 100.0)，例如 10.0 表示 10% 的请求注入延迟
+    pub percentage: f64,
+
+    /// 延迟规格 (固定 ms 或 随机区间)
+    #[serde(flatten)]
+    pub spec: FaultDelaySpec,
+}
+
+/// 延迟规格
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum FaultDelaySpec {
+    /// 固定延迟毫秒数
+    Fixed { ms: u64 },
+    /// 随机延迟闭区间 [min_ms, max_ms] 均匀采样
+    Random { min_ms: u64, max_ms: u64 },
+}
+
+impl FaultDelaySpec {
+    /// 采样计算本次请求的延迟毫秒数
+    fn sample_ms(&self) -> u64 {
+        match self {
+            FaultDelaySpec::Fixed { ms } => *ms,
+            FaultDelaySpec::Random { min_ms, max_ms } => {
+                rand::thread_rng().gen_range(*min_ms..=*max_ms)
+            }
+        }
+    }
+}
+
+/// 错误中断配置细节
+#[derive(Debug, Clone, Deserialize)]
+pub struct AbortFaultConfig {
+    /// 触发概率 (0.0 ~ 100.0)
+    pub percentage: f64,
+
+    /// 注入的 HTTP 状态码 (100 ~ 599)，例如 500 / 503
+    pub status: u16,
+
+    /// 自定义响应体 (可选)
+    pub body: Option<String>,
+}
+
+/// Header 条件匹配规则
+#[derive(Debug, Clone, Deserialize)]
+pub struct HeaderMatchRule {
+    /// 请求头 Key (不区分大小写，如 "X-Chaos-Test")
+    pub name: String,
+
+    /// 期待匹配的 Value (可选；若省略，只要包含该请求头即视为匹配)
+    pub value: Option<String>,
+}
+
+pub struct FaultInjectionPlugin {
+    delay: Option<DelayFaultConfig>,
+    abort: Option<AbortFaultConfig>,
+    match_header: Option<HeaderMatchRule>,
+}
+
+impl FaultInjectionPlugin {
+    pub fn new(config: FaultInjectionConfig) -> anyhow::Result<Self> {
+        if config.delay.is_none() && config.abort.is_none() {
+            anyhow::bail!("FaultInjection 插件必须配置 delay 或 abort 至少一项");
+        }
+
+        if let Some(delay) = &config.delay {
+            if !(0.0..=100.0).contains(&delay.percentage) {
+                anyhow::bail!(
+                    "delay.percentage 必须落在 [0.0, 100.0] 区间内, 当前: {}",
+                    delay.percentage
+                );
+            }
+            if let FaultDelaySpec::Random { min_ms, max_ms } = &delay.spec {
+                if max_ms < min_ms {
+                    anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
+                }
+            }
+        }
+
+        if let Some(abort) = &config.abort {
+            if !(0.0..=100.0).contains(&abort.percentage) {
+                anyhow::bail!(
+                    "abort.percentage 必须落在 [0.0, 100.0] 区间内, 当前: {}",
+                    abort.percentage
+                );
+            }
+            if !(100..=599).contains(&abort.status) {
+                anyhow::bail!("无效的 HTTP 状态码: {}, 必须落在 100..=599", abort.status);
+            }
+        }
+
+        Ok(Self {
+            delay: config.delay,
+            abort: config.abort,
+            match_header: config.match_header,
+        })
+    }
+
+    /// 检查请求是否满足 Header 匹配条件
+    fn matches_header(&self, session: &Session) -> bool {
+        let Some(rule) = &self.match_header else {
+            return true; // 未设置匹配条件，对所有请求生效
+        };
+
+        let req_headers = &session.req_header().headers;
+        if let Some(val) = req_headers.get(&rule.name) {
+            if let Ok(val_str) = val.to_str() {
+                if let Some(expected_val) = &rule.value {
+                    return val_str == expected_val;
+                }
+                return true; // 仅检查 Key 存在
+            }
+        }
+        false
+    }
+}
+
+#[async_trait]
+impl GatewayPlugin for FaultInjectionPlugin {
+    fn name(&self) -> &str {
+        "FaultInjection"
+    }
+
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        // 1. 条件匹配过滤
+        if !self.matches_header(session) {
+            return Ok(PluginAction::Continue);
+        }
+
+        // 2. 延迟注入判断
+        if let Some(delay) = &self.delay {
+            let hit = delay.percentage >= 100.0
+                || (delay.percentage > 0.0
+                    && rand::thread_rng().gen_range(0.0..100.0) < delay.percentage);
+            if hit {
+                let delay_ms = delay.spec.sample_ms();
+                if delay_ms > 0 {
+                    log::info!(
+                        "FaultInjection: 命中延迟注入, 注入休眠 {} ms, path={}",
+                        delay_ms,
+                        session.req_header().uri.path()
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+
+        // 3. 错误中断判断 (先延迟，再中断)
+        if let Some(abort) = &self.abort {
+            let hit = abort.percentage >= 100.0
+                || (abort.percentage > 0.0
+                    && rand::thread_rng().gen_range(0.0..100.0) < abort.percentage);
+            if hit {
+                log::warn!(
+                    "FaultInjection: 命中错误中断短路, 状态码={}, path={}",
+                    abort.status,
+                    session.req_header().uri.path()
+                );
+                let message = abort
+                    .body
+                    .clone()
+                    .unwrap_or_else(|| "Fault Injected by Gateway".to_string());
+
+                let mut headers = std::collections::HashMap::new();
+                headers.insert("X-Fault-Injected".to_string(), "abort".to_string());
+
+                return Ok(PluginAction::ShortCircuit {
+                    status: abort.status,
+                    body: serde_json::json!({
+                        "error": "FAULT_INJECTED",
+                        "message": message
+                    })
+                    .to_string(),
+                    headers: Some(headers),
+                });
+            }
+        }
+
+        Ok(PluginAction::Continue)
+    }
+}
+
+impl GatewayPluginWithConfig for FaultInjectionPlugin {
+    type Config = FaultInjectionConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::new(config)?))
+    }
+}
+
+inventory::submit! {
+    &AutoPluginCreator::<FaultInjectionPlugin>::new("FaultInjection") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_validation_empty() {
+        let json = serde_json::json!({});
+        let cfg: Result<FaultInjectionConfig, _> = serde_json::from_value(json);
+        assert!(cfg.is_ok());
+        let err = FaultInjectionPlugin::new(cfg.unwrap());
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_config_validation_invalid_percentage() {
+        let json = serde_json::json!({
+            "delay": {
+                "percentage": 105.0,
+                "mode": "fixed",
+                "ms": 100
+            }
+        });
+        let cfg: FaultInjectionConfig = serde_json::from_value(json).unwrap();
+        assert!(FaultInjectionPlugin::new(cfg).is_err());
+    }
+
+    #[test]
+    fn test_config_validation_invalid_status() {
+        let json = serde_json::json!({
+            "abort": {
+                "percentage": 50.0,
+                "status": 99
+            }
+        });
+        let cfg: FaultInjectionConfig = serde_json::from_value(json).unwrap();
+        assert!(FaultInjectionPlugin::new(cfg).is_err());
+    }
+
+    #[test]
+    fn test_config_validation_invalid_random_range() {
+        let json = serde_json::json!({
+            "delay": {
+                "percentage": 50.0,
+                "mode": "random",
+                "min_ms": 1000,
+                "max_ms": 500
+            }
+        });
+        let cfg: FaultInjectionConfig = serde_json::from_value(json).unwrap();
+        assert!(FaultInjectionPlugin::new(cfg).is_err());
+    }
+
+    #[test]
+    fn test_valid_config_parse() {
+        let json = serde_json::json!({
+            "delay": {
+                "percentage": 10.0,
+                "mode": "fixed",
+                "ms": 200
+            },
+            "abort": {
+                "percentage": 5.0,
+                "status": 503,
+                "body": "Service Unavailable"
+            },
+            "match_header": {
+                "name": "X-Chaos-Test",
+                "value": "true"
+            }
+        });
+        let cfg: FaultInjectionConfig = serde_json::from_value(json).unwrap();
+        let plugin = FaultInjectionPlugin::new(cfg);
+        assert!(plugin.is_ok());
+        assert_eq!(plugin.unwrap().name(), "FaultInjection");
+    }
+}
