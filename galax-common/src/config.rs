@@ -62,7 +62,7 @@ pub struct DynamicConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<DomainConfig>,
     /// MCP 全局配置(端点前缀、SSE 端点形态等),详见设计文档 §4.1。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_mcp_config")]
     pub mcp: McpGlobalConfig,
     /// MCP 服务列表,随动态配置热更新,详见设计文档 §4.2。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -87,6 +87,16 @@ pub struct McpGlobalConfig {
     /// MCP 上游响应体缓冲上限(字节),超过则截断并返回 isError,防 OOM。默认 16MB。
     #[serde(default = "default_response_buffer_limit")]
     pub response_buffer_limit: usize,
+}
+
+impl McpGlobalConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+fn is_default_mcp_config(config: &McpGlobalConfig) -> bool {
+    config.is_default()
 }
 
 impl Default for McpGlobalConfig {
@@ -487,5 +497,34 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("server_addr"), "实际: {}", err);
+    }
+
+    #[test]
+    fn default_mcp_config_skipped_in_serialization() {
+        let config = DynamicConfig::default();
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(
+            !json.contains("\"mcp\":"),
+            "默认 MCP 配置不应出现在 JSON 中: {}",
+            json
+        );
+
+        let parsed: DynamicConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.mcp, McpGlobalConfig::default());
+    }
+
+    #[test]
+    fn modified_mcp_config_serialized() {
+        let mut config = DynamicConfig::default();
+        config.mcp.path_prefix = "/custom-mcp".to_string();
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(
+            json.contains("\"mcp\":"),
+            "修改后的 MCP 配置必须包含在 JSON 中"
+        );
+        assert!(json.contains("\"path_prefix\":\"/custom-mcp\""));
+
+        let parsed: DynamicConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.mcp.path_prefix, "/custom-mcp");
     }
 }
