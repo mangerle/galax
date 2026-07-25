@@ -257,7 +257,7 @@ impl pingora::services::Service for ConsoleService {
         mut shutdown: pingora::server::ShutdownWatch,
         _listeners_per_fd: usize,
     ) {
-        log::info!("控制台集成服务已启动，等待网关动态配置仓库就绪...");
+        log::info!("控制台集成服务已启动，等待网关动态配置就绪...");
         let store = loop {
             if let Some(s) = self.gateway.config_store() {
                 break s;
@@ -266,7 +266,7 @@ impl pingora::services::Service for ConsoleService {
         };
 
         log::info!(
-            "网关动态配置仓库已就绪，正在拉起嵌入式控制台网页与API服务 (端口: {})...",
+            "网关动态配置已就绪，正在拉起嵌入式控制台网页与API服务 (端口: {})...",
             self.system_info.console_port
         );
 

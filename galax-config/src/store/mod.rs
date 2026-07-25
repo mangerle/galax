@@ -22,7 +22,7 @@ impl DynamicConfigSpec {
     pub async fn build(&self) -> anyhow::Result<Arc<dyn ConfigStore>> {
         match self {
             DynamicConfigSpec::File { path } => {
-                log::info!("正在初始化本地文件动态配置仓库 [path={}]", path);
+                log::info!("正在初始化本地文件动态配置 [path={}]", path);
                 Ok(Arc::new(FileConfigStore::new(path)?) as Arc<dyn ConfigStore>)
             }
             DynamicConfigSpec::Nacos {
@@ -34,7 +34,7 @@ impl DynamicConfigSpec {
                 password,
             } => {
                 log::info!(
-                    "正在初始化 Nacos 动态配置仓库 [server_addr={}, data_id={}, group={:?}]",
+                    "正在初始化 Nacos 动态配置 [server_addr={}, data_id={}, group={:?}]",
                     server_addr,
                     data_id,
                     group
@@ -52,7 +52,7 @@ impl DynamicConfigSpec {
             }
             DynamicConfigSpec::Mysql { url } => {
                 log::info!(
-                    "正在初始化 MySQL 动态配置仓库 [connection={}]",
+                    "正在初始化 MySQL 动态配置 [connection={}]",
                     mysql::mask_mysql_url(url)
                 );
                 let store = MysqlConfigStore::new(url).await?;

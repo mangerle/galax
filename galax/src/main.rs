@@ -164,7 +164,7 @@ fn main() -> Result<()> {
     server.bootstrap();
 
     setup_gateway_proxy(&mut server, &gateway, &config)?;
-    // 5. 注册动态配置仓库 + 路由自发现 + 健康检查后台服务
+    // 5. 注册动态配置 + 路由自发现 + 健康检查后台服务
     server.add_service(ConfigStoreService::new(
         gateway.clone(),
         config.dynamic_config.clone(),

@@ -72,7 +72,7 @@ pub async fn create_tls_certificate(
     // 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)
     match state.config_store.upsert_certificate(cert).await {
         Ok(_) => {
-            log::info!("成功保存证书 [id={}] 到配置仓库", payload.name);
+            log::info!("成功保存证书 [id={}] 到配置", payload.name);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),

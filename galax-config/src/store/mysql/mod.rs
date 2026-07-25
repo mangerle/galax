@@ -1,4 +1,4 @@
-//! MySQL 动态配置仓库(兼容 MySQL 5.7,见设计文档 §7)。
+//! MySQL 动态配置(兼容 MySQL 5.7,见设计文档 §7)。
 //!
 //! 表结构见初始化脚本 `docs/sql/mysql.sql`,由用户手动执行建表;
 //! 本后端构造时仅校验种子行(`config_meta` 全局版本行 + `mcp_global` 单行)存在性,
@@ -37,7 +37,7 @@ use galax_common::{
 /// 连接池获取连接超时:启动期拿不到连接即 fail-fast。
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 基于 MySQL 的动态配置仓库。
+/// 基于 MySQL 的动态配置。
 ///
 /// 每个配置实体(路由/插件/服务/证书/域名/MCP 服务)独占一行,
 /// 写操作走行级 CRUD(覆盖 trait 默认实现)或全量原子入口 [`modify_all`](ConfigStore::modify_all);
@@ -104,7 +104,7 @@ impl MysqlConfigStore {
                 )
             })?;
 
-        log::info!("MySQL 动态配置仓库已就绪 [connection={masked}, version={version}]");
+        log::info!("MySQL 动态配置已就绪 [connection={masked}, version={version}]");
 
         let (event_tx, _rx) = broadcast::channel(64);
         Ok(Self {
@@ -170,10 +170,10 @@ impl ConfigStore for MysqlConfigStore {
                 loop {
                     interval.tick().await;
 
-                    let jitter_ms = (std::time::SystemTime::now()
+                    let jitter_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.subsec_nanos() % 200)
-                        .unwrap_or(0)) as u64;
+                        .unwrap_or(0) as u64;
                     if jitter_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
                     }
@@ -189,7 +189,7 @@ impl ConfigStore for MysqlConfigStore {
                                 match Self::fetch_config_by_pool(&pool).await {
                                     Ok(config) => {
                                         log::info!(
-                                            "MySQL 动态配置仓库轮询检测到全局版本变更: {} -> {}",
+                                            "MySQL 动态配置轮询检测到全局版本变更: {} -> {}",
                                             local_version,
                                             db_version
                                         );
@@ -199,7 +199,7 @@ impl ConfigStore for MysqlConfigStore {
                                     }
                                     Err(e) => {
                                         log::warn!(
-                                            "MySQL 动态配置仓库轮询检测到版本变更 [version={}] 但加载最新配置失败 (将在下次轮询时重试): {:?}",
+                                            "MySQL 动态配置轮询检测到版本变更 [version={}] 但加载最新配置失败 (将在下次轮询时重试): {:?}",
                                             db_version,
                                             e
                                         );
@@ -209,19 +209,19 @@ impl ConfigStore for MysqlConfigStore {
                         }
                         Ok(Ok(None)) => {
                             log::warn!(
-                                "MySQL 动态配置仓库轮询查询失败: config_meta 缺失 global 种子行"
+                                "MySQL 动态配置轮询查询失败: config_meta 缺失 global 种子行"
                             );
                         }
                         Ok(Err(e)) => {
-                            log::warn!("MySQL 动态配置仓库轮询查询版本失败 (自动重试): {:?}", e);
+                            log::warn!("MySQL 动态配置轮询查询版本失败 (自动重试): {:?}", e);
                         }
                         Err(_) => {
-                            log::warn!("MySQL 动态配置仓库轮询查询版本超时 (自动重试)");
+                            log::warn!("MySQL 动态配置轮询查询版本超时 (自动重试)");
                         }
                     }
                 }
             });
-            log::info!("MySQL 动态配置仓库轮询任务已成功启动");
+            log::info!("MySQL 动态配置轮询任务已成功启动");
         }
 
         Ok(self.event_tx.subscribe())

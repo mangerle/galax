@@ -12,7 +12,7 @@ use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, diff_configs};
 use crate::dynamic::DynamicConfig;
 use crate::dynamic::DynamicConfigExt;
 
-/// 基于本地文件系统的动态配置仓库(单文件模式)。
+/// 基于本地文件系统的动态配置(单文件模式)。
 ///
 /// 网关启动时把整份 YAML 直接反序列化为 [`DynamicConfig`],
 /// 写操作经 [`ConfigStore::modify_all`] 在写锁保护下原子落盘(同目录临时文件 + rename),

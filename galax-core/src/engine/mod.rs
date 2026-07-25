@@ -80,7 +80,7 @@ pub struct Gateway {
     /// 网关就绪标志
     ready: Arc<AtomicBool>,
 
-    /// 动态配置仓库
+    /// 动态配置
     pub config_store: Arc<RwLock<Option<Arc<dyn galax_config::ConfigStore>>>>,
 
     /// 配置仓库就绪通知
@@ -215,12 +215,7 @@ impl Gateway {
         self.base_config.store(config_arc);
         self.state.store(Arc::new(new_state));
 
-        self.handle_rebuild_success(
-            "动态配置驱动",
-            merged_count,
-            base_routes_count,
-            discovered.len(),
-        );
+        self.handle_rebuild_success(merged_count, base_routes_count, discovered.len());
 
         self.lb_registry.apply_policies(new_policies).await;
         self.lb_registry
@@ -491,12 +486,7 @@ impl Gateway {
         self.discovered_services.store(Arc::new(services));
         self.state.store(Arc::new(new_state));
 
-        self.handle_rebuild_success(
-            "服务发现驱动",
-            merged_count,
-            base_routes_count,
-            discovered_count,
-        );
+        self.handle_rebuild_success(merged_count, base_routes_count, discovered_count);
     }
 
     fn default_paths(&self) -> Option<(&str, &str)> {
@@ -519,7 +509,6 @@ impl Gateway {
 
     fn handle_rebuild_success(
         &self,
-        context: &str,
         merged_count: usize,
         base_routes_count: usize,
         discovered_count: usize,
@@ -527,8 +516,7 @@ impl Gateway {
         self.mark_ready();
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
         log::info!(
-            "网关状态已原子热更新({}):合并后路由总数 {} (base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条)",
-            context,
+            "配置热更新成功:路由总数 {}，base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条",
             merged_count,
             base_routes_count,
             discovered_count,
@@ -556,13 +544,13 @@ impl Gateway {
         self.state.load().route_registry.routes().len()
     }
 
-    /// 注册当前生效的动态配置仓库
+    /// 注册当前生效的动态配置
     pub fn set_config_store(&self, store: Arc<dyn galax_config::ConfigStore>) {
         *self.config_store.write().unwrap_or_else(|e| e.into_inner()) = Some(store);
         self.config_store_notify.notify_waiters();
     }
 
-    /// 获取当前生效的动态配置仓库
+    /// 获取当前生效的动态配置
     pub fn config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
         self.config_store
             .read()

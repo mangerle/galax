@@ -9,7 +9,7 @@ use galax_common::DiscoveryConfig;
 use galax_config::{ConfigEvent, DynamicConfigSpec};
 use galax_core::Gateway;
 
-/// 动态配置仓库后台服务。
+/// 动态配置后台服务。
 ///
 /// 在 Pingora Runtime 内完成 [`DynamicConfigSpec`] → [`ConfigStore`](galax_config::ConfigStore)
 /// 的构造、事件订阅、初始配置加载与变更消费。客户端(Nacos 等)的长连接由 Pingora Runtime
@@ -61,7 +61,7 @@ impl ConfigStoreService {
     /// 立即退出由 supervisor 重启是最直接的 fail-fast。
     fn fail_fast(stage: &str, e: anyhow::Error) -> ! {
         log::error!(
-            "动态配置仓库启动失败 (fail-fast，交由外部重启重试) [stage={}]: {:?}",
+            "动态配置启动失败 (fail-fast，交由外部重启重试) [stage={}]: {:?}",
             stage,
             e
         );

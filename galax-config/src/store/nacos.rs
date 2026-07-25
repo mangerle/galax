@@ -19,7 +19,7 @@ use galax_common::nacos::build_nacos_client_props;
 /// 服务端响应慢会阻塞并发写入,统一加 5s 超时(设计文档 §10)。
 const NACOS_OP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 基于 Nacos 配置中心的动态配置仓库。
+/// 基于 Nacos 配置中心的动态配置。
 ///
 /// 一个 `dataId` 对应一份完整的 [`DynamicConfig`] YAML 字符串。
 /// 构造时通过 [`ConfigService::add_listener`] 注册监听(随 store 生命周期存活);
