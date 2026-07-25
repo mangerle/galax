@@ -177,6 +177,11 @@
                 <FaultInjectionForm v-model="configFormState.configYaml" />
               </div>
 
+              <!-- TrafficColoration -->
+              <div v-else-if="configDrawerState.plugin?.name === 'TrafficColoration'">
+                <TrafficColorationForm v-model="configFormState.configYaml" />
+              </div>
+
               <!-- 其它通用插件兜底提示 -->
               <div v-else>
                 <a-empty description="该自定义插件未定义表单 Schema，请使用“YAML配置”进行文本修改" />
@@ -233,6 +238,7 @@ import MockForm from './components/MockForm.vue';
 import ApiKeyForm from './components/ApiKeyForm.vue';
 import BasicAuthForm from './components/BasicAuthForm.vue';
 import FaultInjectionForm from './components/FaultInjectionForm.vue';
+import TrafficColorationForm from './components/TrafficColorationForm.vue';
 
 const loading = ref(false);
 const activeCategory = ref('all');

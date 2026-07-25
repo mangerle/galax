@@ -403,6 +403,11 @@
                 <FaultInjectionForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- TrafficColoration -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'TrafficColoration'">
+                <TrafficColorationForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
@@ -730,6 +735,7 @@ import { RedoOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons-vu
 import request from '../../utils/request';
 import * as jsYaml from 'js-yaml';
 import FaultInjectionForm from '../plugin/components/FaultInjectionForm.vue';
+import TrafficColorationForm from '../plugin/components/TrafficColorationForm.vue';
 
 const loading = ref(false);
 const expandedRowKeys = ref<string[]>([]);
