@@ -89,7 +89,7 @@ impl Route {
 }
 
 /// 清洗 Host 头部，剥离可能存在的端口号，支持 IPv4、IPv6 及标准域名。
-pub fn clean_host_port(host: &str) -> &str {
+fn clean_host_port(host: &str) -> &str {
     let trimmed = host.trim();
     if trimmed.starts_with('[') {
         // IPv6 地址如 "[::1]:8080" 或 "[2001:db8::1]"
@@ -105,7 +105,7 @@ pub fn clean_host_port(host: &str) -> &str {
 }
 
 /// 匹配域名，支持全局通配 `*`、精确匹配与 `*.example.com` 前缀通配符匹配。
-pub fn match_host(pattern: &str, host: &str) -> bool {
+fn match_host(pattern: &str, host: &str) -> bool {
     // 1. 全局通配符 '*' 匹配任意 Host
     if pattern == "*" {
         return true;
