@@ -1322,6 +1322,7 @@ dependencies = [
  "lazy_static",
  "log",
  "openssl",
+ "parking_lot",
  "pingora",
  "prometheus",
  "rmcp",

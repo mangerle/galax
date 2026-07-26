@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
+use parking_lot::RwLock;
 
 use galax_common::TimeoutConfig;
 use galax_config::{ConfigEvent, DynamicConfig};
@@ -512,15 +513,12 @@ impl Gateway {
 
     /// 注册当前生效的动态配置
     pub fn set_config_store(&self, store: Arc<dyn galax_config::ConfigStore>) {
-        *self.config_store.write().unwrap_or_else(|e| e.into_inner()) = Some(store);
+        *self.config_store.write() = Some(store);
         self.config_store_notify.notify_waiters();
     }
 
     /// 获取当前生效的动态配置
     pub fn config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
-        self.config_store
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.config_store.read().clone()
     }
 }
