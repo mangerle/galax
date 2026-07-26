@@ -61,23 +61,52 @@ impl Gateway {
         e: &pingora::Error,
         ctx: &mut GatewayCtx,
     ) -> pingora::proxy::FailToProxy {
-        let target_service = if let Some(state) = mcp::get_mcp_state(ctx) {
-            state
+        let target_service = Self::resolve_target_service(ctx);
+        let (status_code, err_code, err_msg) = Self::classify_proxy_error(e, &target_service);
+
+        let error_type = match status_code {
+            502 => "connect_upstream_failed",
+            503 => "no_available_instance",
+            _ => "internal_error",
+        };
+        metrics::UPSTREAM_ERRORS
+            .with_label_values(&[ctx.route_id(), error_type])
+            .inc();
+        ctx.upstream_status = Some(status_code);
+
+        self.respond_proxy_error(session, ctx, status_code, err_code, &err_msg)
+            .await;
+
+        pingora::proxy::FailToProxy {
+            error_code: status_code,
+            can_reuse_downstream: false,
+        }
+    }
+
+    /// 从 ctx 提取目标服务名,供错误响应与日志标注。
+    fn resolve_target_service(ctx: &mut GatewayCtx) -> String {
+        if let Some(state) = mcp::get_mcp_state(ctx) {
+            return state
                 .upstream_service
                 .clone()
-                .unwrap_or_else(|| "mcp".to_string())
-        } else {
-            ctx.matched_route
-                .as_ref()
-                .map(|r| match &r.target {
-                    UpstreamTarget::LoadBalance { service_name, .. } => service_name.clone(),
-                    UpstreamTarget::Direct { host, .. } => host.clone(),
-                    UpstreamTarget::Mcp => "mcp".to_string(),
-                })
-                .unwrap_or_else(|| "未知服务".to_string())
-        };
+                .unwrap_or_else(|| "mcp".to_string());
+        }
+        ctx.matched_route
+            .as_ref()
+            .map(|r| match &r.target {
+                UpstreamTarget::LoadBalance { service_name, .. } => service_name.clone(),
+                UpstreamTarget::Direct { host, .. } => host.clone(),
+                UpstreamTarget::Mcp => "mcp".to_string(),
+            })
+            .unwrap_or_else(|| "未知服务".to_string())
+    }
 
-        let (status_code, err_code, err_msg) = match e.esource() {
+    /// 将 Pingora 代理错误分类为 (HTTP 状态码, 错误码, 中文消息)。
+    fn classify_proxy_error(
+        e: &pingora::Error,
+        target_service: &str,
+    ) -> (u16, &'static str, String) {
+        match e.esource() {
             pingora::ErrorSource::Upstream => (
                 502,
                 "CONNECT_UPSTREAM_FAILED",
@@ -86,40 +115,33 @@ impl Gateway {
                     target_service
                 ),
             ),
-            _ => {
-                if e.to_string().contains("NoAvailableInstance") {
-                    (
-                        503,
-                        "NO_AVAILABLE_INSTANCE",
-                        format!("服务 [{}] 当前没有可用的健康节点实例", target_service),
-                    )
-                } else {
-                    (
-                        500,
-                        "GATEWAY_INTERNAL_ERROR",
-                        format!("网关代理服务 [{}] 过程中遭遇内部异常", target_service),
-                    )
-                }
-            }
-        };
+            _ if e.to_string().contains("NoAvailableInstance") => (
+                503,
+                "NO_AVAILABLE_INSTANCE",
+                format!("服务 [{}] 当前没有可用的健康节点实例", target_service),
+            ),
+            _ => (
+                500,
+                "GATEWAY_INTERNAL_ERROR",
+                format!("网关代理服务 [{}] 过程中遭遇内部异常", target_service),
+            ),
+        }
+    }
 
-        let route_id = ctx.route_id();
-        let error_type = match status_code {
-            502 => "connect_upstream_failed",
-            503 => "no_available_instance",
-            _ => "internal_error",
-        };
-        metrics::UPSTREAM_ERRORS
-            .with_label_values(&[route_id, error_type])
-            .inc();
-        ctx.upstream_status = Some(status_code);
-
+    /// 按上下文(MCP vs 普通)构造并写回错误响应。
+    async fn respond_proxy_error(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+        status_code: u16,
+        err_code: &str,
+        err_msg: &str,
+    ) {
         if let Some(state) = mcp::get_mcp_state(ctx) {
-            let id = state.request_id.clone();
             let err = galax_mcp::JsonRpcError::new(
-                id,
+                state.request_id.clone(),
                 galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
-                err_msg.clone(),
+                err_msg.to_string(),
             );
             if state.transport_mode == mcp::TransportMode::Sse {
                 if let Some(ref sid) = state.session_id {
@@ -132,13 +154,8 @@ impl Gateway {
             }
         } else {
             let err_body =
-                GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", &err_msg);
+                GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", err_msg);
             let _ = respond_short_circuit(session, status_code, &err_body, None).await;
-        };
-
-        pingora::proxy::FailToProxy {
-            error_code: status_code,
-            can_reuse_downstream: false,
         }
     }
 }
