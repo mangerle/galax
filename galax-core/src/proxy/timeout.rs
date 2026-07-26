@@ -2,6 +2,46 @@ use std::time::Duration;
 
 use galax_common::TimeoutConfig;
 
+/// 全局上游超时基线,由启动配置的 [`TimeoutConfig`] 解析而来(秒 -> Duration)。
+///
+/// 收敛 [`Gateway`](crate::engine::Gateway) 此前散落的 7 个 `global_*` 字段,
+/// `apply_peer_options` 与 MCP upstream 路径统一从此结构读取。
+#[derive(Clone, Default)]
+pub(crate) struct GlobalTimeouts {
+    pub connect: Option<Duration>,
+    pub read: Option<Duration>,
+    pub write: Option<Duration>,
+    pub idle: Option<Duration>,
+    pub tcp_keepalive_idle: Option<Duration>,
+    pub tcp_keepalive_interval: Option<Duration>,
+    pub tcp_keepalive_count: Option<u64>,
+}
+
+impl GlobalTimeouts {
+    pub(crate) fn from_config(tc: &TimeoutConfig) -> Self {
+        let (tcp_keepalive_idle, tcp_keepalive_interval, tcp_keepalive_count) = tc
+            .tcp_keepalive
+            .as_ref()
+            .map(|tk| {
+                (
+                    tk.idle.map(Duration::from_secs),
+                    tk.interval.map(Duration::from_secs),
+                    tk.count,
+                )
+            })
+            .unwrap_or((None, None, None));
+        Self {
+            connect: tc.connect.map(Duration::from_secs),
+            read: tc.read.map(Duration::from_secs),
+            write: tc.write.map(Duration::from_secs),
+            idle: tc.idle.map(Duration::from_secs),
+            tcp_keepalive_idle,
+            tcp_keepalive_interval,
+            tcp_keepalive_count,
+        }
+    }
+}
+
 pub(crate) fn record_request(route: &str, method: &str, status: u16) {
     let mut buf = itoa::Buffer::new();
     let status_str = buf.format(status);

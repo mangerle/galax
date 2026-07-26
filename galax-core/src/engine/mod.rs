@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
@@ -12,6 +11,8 @@ use galax_discovery::build_discovery_client_from_config;
 use galax_lb::LoadBalancerRegistry;
 use galax_plugin::GatewayPlugin;
 use galax_router::RouteRegistry;
+
+use crate::proxy::timeout::GlobalTimeouts;
 
 mod builder;
 mod mcp;
@@ -58,24 +59,8 @@ pub struct Gateway {
     /// 重建失败的累计次数
     rebuild_fail_count: Arc<AtomicU64>,
 
-    /// 全局建连超时
-    pub(crate) global_connect_timeout: Option<Duration>,
-
-    /// 全局读超时
-    pub(crate) global_read_timeout: Option<Duration>,
-
-    /// 全局写超时
-    pub(crate) global_write_timeout: Option<Duration>,
-
-    /// 全局连接空闲超时
-    pub(crate) global_idle_timeout: Option<Duration>,
-
-    /// 全局 TCP Keepalive 空闲探测时间
-    pub(crate) global_tcp_keepalive_idle: Option<Duration>,
-    /// 全局 TCP Keepalive 探测间隔
-    pub(crate) global_tcp_keepalive_interval: Option<Duration>,
-    /// 全局 TCP Keepalive 最大失败次数
-    pub(crate) global_tcp_keepalive_count: Option<u64>,
+    /// 全局上游超时基线(connect/read/write/idle + TCP keepalive)
+    pub(crate) global_timeouts: GlobalTimeouts,
 
     /// 网关就绪标志
     ready: Arc<AtomicBool>,
@@ -98,20 +83,7 @@ impl Gateway {
         timeout_config: TimeoutConfig,
         default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {
-        let global_connect_timeout = timeout_config.connect.map(Duration::from_secs);
-        let global_read_timeout = timeout_config.read.map(Duration::from_secs);
-        let global_write_timeout = timeout_config.write.map(Duration::from_secs);
-        let global_idle_timeout = timeout_config.idle.map(Duration::from_secs);
-        let (global_tcp_keepalive_idle, global_tcp_keepalive_interval, global_tcp_keepalive_count) =
-            if let Some(ref tk) = timeout_config.tcp_keepalive {
-                (
-                    tk.idle.map(Duration::from_secs),
-                    tk.interval.map(Duration::from_secs),
-                    tk.count,
-                )
-            } else {
-                (None, None, None)
-            };
+        let global_timeouts = GlobalTimeouts::from_config(&timeout_config);
 
         let default_paths = default_cert_paths
             .as_ref()
@@ -127,13 +99,7 @@ impl Gateway {
             base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
-            global_connect_timeout,
-            global_read_timeout,
-            global_write_timeout,
-            global_idle_timeout,
-            global_tcp_keepalive_idle,
-            global_tcp_keepalive_interval,
-            global_tcp_keepalive_count,
+            global_timeouts,
             ready: Arc::new(AtomicBool::new(false)),
             config_store: Arc::new(RwLock::new(None)),
             config_store_notify: Arc::new(tokio::sync::Notify::new()),

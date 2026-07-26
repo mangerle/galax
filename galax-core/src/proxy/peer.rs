@@ -43,10 +43,10 @@ impl Gateway {
             if protocol == galax_config::UpstreamProtocol::Http2 {
                 peer.options.alpn = pingora::protocols::tls::ALPN::H2;
             }
-            peer.options.connection_timeout = self.global_connect_timeout;
-            peer.options.read_timeout = self.global_read_timeout;
-            peer.options.write_timeout = self.global_write_timeout;
-            peer.options.idle_timeout = self.global_idle_timeout;
+            peer.options.connection_timeout = self.global_timeouts.connect;
+            peer.options.read_timeout = self.global_timeouts.read;
+            peer.options.write_timeout = self.global_timeouts.write;
+            peer.options.idle_timeout = self.global_timeouts.idle;
             return Ok(Box::new(peer));
         }
 
@@ -207,32 +207,32 @@ impl Gateway {
         peer.options.connection_timeout = Some(resolve_connect_timeout(
             route_timeout,
             service_timeout,
-            self.global_connect_timeout,
+            self.global_timeouts.connect,
         ));
         peer.options.read_timeout = Some(resolve_read_timeout(
             route_timeout,
             service_timeout,
-            self.global_read_timeout,
+            self.global_timeouts.read,
             is_ws,
         ));
         peer.options.write_timeout = Some(resolve_write_timeout(
             route_timeout,
             service_timeout,
-            self.global_write_timeout,
+            self.global_timeouts.write,
             is_ws,
         ));
         peer.options.idle_timeout = resolve_idle_timeout(
             route_timeout,
             service_timeout,
-            self.global_idle_timeout,
+            self.global_timeouts.idle,
             is_ws,
         );
         peer.options.tcp_keepalive = resolve_tcp_keepalive(
             route_timeout,
             service_timeout,
-            self.global_tcp_keepalive_idle,
-            self.global_tcp_keepalive_interval,
-            self.global_tcp_keepalive_count,
+            self.global_timeouts.tcp_keepalive_idle,
+            self.global_timeouts.tcp_keepalive_interval,
+            self.global_timeouts.tcp_keepalive_count,
         );
     }
 }
