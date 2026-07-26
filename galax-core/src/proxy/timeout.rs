@@ -6,15 +6,15 @@ use galax_common::TimeoutConfig;
 ///
 /// 收敛 [`Gateway`](crate::engine::Gateway) 此前散落的 7 个 `global_*` 字段,
 /// `apply_peer_options` 与 MCP upstream 路径统一从此结构读取。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct GlobalTimeouts {
-    pub connect: Option<Duration>,
-    pub read: Option<Duration>,
-    pub write: Option<Duration>,
-    pub idle: Option<Duration>,
-    pub tcp_keepalive_idle: Option<Duration>,
-    pub tcp_keepalive_interval: Option<Duration>,
-    pub tcp_keepalive_count: Option<u64>,
+    pub(crate) connect: Option<Duration>,
+    pub(crate) read: Option<Duration>,
+    pub(crate) write: Option<Duration>,
+    pub(crate) idle: Option<Duration>,
+    pub(crate) tcp_keepalive_idle: Option<Duration>,
+    pub(crate) tcp_keepalive_interval: Option<Duration>,
+    pub(crate) tcp_keepalive_count: Option<u64>,
 }
 
 impl GlobalTimeouts {
