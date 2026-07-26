@@ -302,8 +302,10 @@ impl ServiceLoadBalancer {
                         instance.ip, instance.port, instance.instance_id
                     );
                     if let Some(e) = errored {
+                        crate::metrics::HC_FAILURES.inc();
                         log::warn!("健康检查: 实例 [{}] 变更状态为不健康: {}", summary, e);
                     } else {
+                        crate::metrics::HC_RECOVERIES.inc();
                         log::info!("健康检查: 实例 [{}] 恢复健康", summary);
                     }
                     return true;

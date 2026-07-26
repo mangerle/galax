@@ -1,5 +1,6 @@
 mod balancers;
 mod health_check;
+mod metrics;
 pub mod load_balancer;
 pub mod registry;
 

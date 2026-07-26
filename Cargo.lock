@@ -1356,11 +1356,13 @@ dependencies = [
  "futures",
  "galax-common",
  "galax-discovery",
+ "lazy_static",
  "log",
  "pingora-core",
  "pingora-error",
  "pingora-http",
  "pingora-load-balancing",
+ "prometheus",
  "tokio",
 ]
 
