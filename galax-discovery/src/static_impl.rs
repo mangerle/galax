@@ -85,7 +85,7 @@ impl DiscoveryClient for StaticDiscoveryClient {
 mod tests {
     use super::*;
     use crate::client::DiscoveryClient;
-    use std::sync::Mutex as StdMutex;
+    use parking_lot::Mutex;
 
     fn inst(id: &str, ip: &str, port: u16) -> ServiceInstance {
         ServiceInstance {
@@ -140,13 +140,13 @@ mod tests {
     #[tokio::test]
     async fn update_config_notifies_subscribers() {
         let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
-        let received: Arc<StdMutex<Vec<Vec<ServiceInstance>>>> = Arc::new(StdMutex::new(vec![]));
+        let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
         let received_clone = received.clone();
         client
             .subscribe(
                 "order",
                 Arc::new(move |insts| {
-                    received_clone.lock().unwrap().push(insts);
+                    received_clone.lock().push(insts);
                 }),
             )
             .await
@@ -156,7 +156,7 @@ mod tests {
         new_cfg.insert("order".to_string(), vec![inst("9", "10.0.0.9", 9090)]);
         client.update_config(new_cfg).await;
 
-        let got = received.lock().unwrap();
+        let got = received.lock();
         assert_eq!(got.len(), 1, "订阅回调应被触发一次");
         assert_eq!(got[0].len(), 1);
         assert_eq!(got[0][0].instance_id, "9");

@@ -1,6 +1,6 @@
 #![allow(clippy::await_holding_lock)]
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::time::Duration;
 
 use super::*;
@@ -14,7 +14,7 @@ fn mysql_url(user: &str, pass: &str, host: &str, port: u16, db: &str) -> String 
     format!("mysql://{user}:{pass}@{host}:{port}/{db}")
 }
 
-// 集成测试有意持有 std::sync::Mutex 闸(DB_LOCK)跨越 await 以串行化全部真库用例——
+// 集成测试有意持有 parking_lot Mutex 闸(DB_LOCK)跨越 await 以串行化全部真库用例——
 // 各用例在独立线程的运行时中执行,等锁方只是阻塞线程,不存在同运行时内自死锁。
 #[allow(clippy::await_holding_lock)]
 static DB_LOCK: Mutex<()> = Mutex::new(());
@@ -156,7 +156,7 @@ fn test_mask_mysql_url() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_load_config_empty_store() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
 
     let config = store.load_config().await.expect("读取配置应成功");
@@ -173,7 +173,7 @@ async fn test_mysql_load_config_empty_store() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_modify_all_roundtrip() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
 
     store
@@ -218,7 +218,7 @@ async fn test_mysql_modify_all_roundtrip() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_upsert_identical_content_is_not_new() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
 
     let route = route("same", "lb://same");
@@ -243,7 +243,7 @@ async fn test_mysql_upsert_identical_content_is_not_new() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_route_crud_and_events() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
@@ -290,7 +290,7 @@ async fn test_mysql_route_crud_and_events() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_update_route_with() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
     store.upsert_route(route("a", "lb://a")).await.unwrap();
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
@@ -336,7 +336,7 @@ async fn test_mysql_update_route_with() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_global_plugin_crud() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
 
     let p = plugin("cors");
@@ -355,7 +355,7 @@ async fn test_mysql_global_plugin_crud() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_service_crud() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
 
     let s = service();
@@ -378,7 +378,7 @@ async fn test_mysql_service_crud() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_certificate_and_domain_crud() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
 
     let c = cert("c1");
@@ -406,7 +406,7 @@ async fn test_mysql_certificate_and_domain_crud() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_mcp_service_crud() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
 
     let mut svc = mcp_service("_invalid_id");
@@ -438,7 +438,7 @@ async fn test_mysql_mcp_service_crud() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_mcp_service_inline_content_roundtrip() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
 
     let inline_svc = McpServiceConfig {
@@ -483,7 +483,7 @@ async fn test_mysql_mcp_service_inline_content_roundtrip() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_modify_all_full_reload_and_abort() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
@@ -528,7 +528,7 @@ async fn test_mysql_modify_all_full_reload_and_abort() {
 #[tokio::test]
 #[ignore]
 async fn test_mysql_invalid_domain_refers_nonexist_cert() {
-    let _guard = DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
 
     let d = domain("invalid.example.com", Some("cert-not-exist"));

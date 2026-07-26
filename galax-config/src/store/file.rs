@@ -36,8 +36,8 @@ pub struct FileConfigStore {
     /// 一次性缓存:new 阶段 watcher 初始解析的结果,供首次 `load_config` 复用,
     /// 消除启动期第二次 YAML 解析(1M 路由省 ~4s)。仅在初始解析成功(`prev_reliable`)时填充;
     /// `take()` 后为 None,后续 `load_config`(事件驱动全量恢复)走文件。
-    /// 用 `std::sync::Mutex` 因仅做 `take()` 不跨 await,比 tokio Mutex 轻。
-    initial_cache: std::sync::Mutex<Option<DynamicConfig>>,
+    /// 用 `parking_lot::Mutex` 因仅做 `take()` 不跨 await,比 tokio Mutex 轻。
+    initial_cache: parking_lot::Mutex<Option<DynamicConfig>>,
 }
 
 impl FileConfigStore {
@@ -59,7 +59,7 @@ impl FileConfigStore {
             path,
             write_lock: Mutex::new(()),
             event_tx,
-            initial_cache: std::sync::Mutex::new(initial_cache),
+            initial_cache: parking_lot::Mutex::new(initial_cache),
         })
     }
 
@@ -256,7 +256,6 @@ impl ConfigStore for FileConfigStore {
         if let Some(cached) = self
             .initial_cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .take()
         {
             return Ok(cached);
@@ -275,7 +274,7 @@ impl ConfigStore for FileConfigStore {
         // 写入前清空初始缓存:缓存仅在 new -> 首次 load_config(无写操作)间有效。
         // 任何写操作使文件内容变化,下次 load_config 必须重读权威内容,不能用旧缓存。
         // 放在 write_atomic 之前,确保并发 load_config 不会拿到"文件已写、缓存仍旧"的裂隙。
-        *self.initial_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.initial_cache.lock() = None;
         Self::write_atomic(&self.path, &content)?;
         Ok(())
     }

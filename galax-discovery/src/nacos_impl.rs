@@ -17,8 +17,8 @@ pub struct NacosDiscoveryClient {
     naming_service: NamingService,
     group_name: String,
     /// 已注册的订阅:service_name -> listener,dispose 时逐一 unsubscribe。
-    /// 用 std Mutex(锁不跨 await,仅保护 HashMap 短暂读写)。
-    subscribed: std::sync::Mutex<HashMap<String, Arc<NacosListener>>>,
+    /// 用 parking_lot Mutex(锁不跨 await,仅保护 HashMap 短暂读写)。
+    subscribed: parking_lot::Mutex<HashMap<String, Arc<NacosListener>>>,
 }
 
 impl NacosDiscoveryClient {
@@ -53,7 +53,7 @@ impl NacosDiscoveryClient {
             id,
             naming_service,
             group_name: group_name.unwrap_or_else(|| "DEFAULT_GROUP".to_string()),
-            subscribed: std::sync::Mutex::new(HashMap::new()),
+            subscribed: parking_lot::Mutex::new(HashMap::new()),
         })
     }
 }
@@ -125,7 +125,6 @@ impl DiscoveryClient for NacosDiscoveryClient {
         // 保存 listener,供 dispose 时 unsubscribe
         self.subscribed
             .lock()
-            .unwrap()
             .insert(service_name.to_string(), listener);
         Ok(())
     }
@@ -133,7 +132,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
     /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
     async fn dispose(&self) -> Result<()> {
         let subscribed =
-            std::mem::take(&mut *self.subscribed.lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *self.subscribed.lock());
         if subscribed.is_empty() {
             return Ok(());
         }

@@ -1,8 +1,8 @@
 use crate::load_balancer::LoadBalancer;
 use galax_discovery::ServiceInstance;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 /// 3. 平滑加权轮询负载均衡器 (Weighted Round-Robin - SWRR)
 pub struct WeightedRoundRobinBalancer {
@@ -29,7 +29,7 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
             return None;
         }
 
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock();
         let mut total_weight = 0;
         let mut best = None;
         let mut best_weight = i64::MIN;

@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use galax_discovery::ServiceInstance;
 
 use crate::health_check::HealthState;
@@ -217,8 +217,7 @@ impl ServiceLoadBalancer {
 
                 *self
                     .health_checker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(new_checker);
+                    .lock() = Some(new_checker);
                 self.health_enabled.store(true, Ordering::Relaxed);
                 self.health_interval_secs
                     .store(cfg.interval_secs, Ordering::Relaxed);
@@ -237,8 +236,7 @@ impl ServiceLoadBalancer {
                 self.health_enabled.store(false, Ordering::Relaxed);
                 *self
                     .health_checker
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                    .lock() = None;
 
                 let instances = self.all_instances();
                 self.healthy_instances.store(instances.clone());
@@ -258,7 +256,6 @@ impl ServiceLoadBalancer {
         let checker_opt = self
             .health_checker
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(checker) = checker_opt else { return };
 
@@ -268,8 +265,7 @@ impl ServiceLoadBalancer {
         {
             let mut last_guard = self
                 .last_health_check_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock();
             if let Some(last) = *last_guard {
                 if now.duration_since(last) < interval {
                     return;

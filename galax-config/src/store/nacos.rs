@@ -76,7 +76,7 @@ impl NacosConfigStore {
         // 监听器随 store 生命周期注册(设计文档 §4.4 契约变更:不再随接收端 drop 注销)
         let listener = Arc::new(NacosConfigListener {
             event_tx: event_tx.clone(),
-            prev: Arc::new(std::sync::Mutex::new(None)),
+            prev: Arc::new(parking_lot::Mutex::new(None)),
         });
         config_service
             .add_listener(data_id.clone(), group.clone(), listener)
@@ -231,8 +231,8 @@ struct NacosConfigListener {
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
     /// 上一份成功处理的配置(diff 基线)。None 表示基线未建立,
     /// 首次推送退化为 FullReload,避免把整份配置误报为「全部新增」。
-    /// SDK 回调为同步上下文,用 std Mutex(临界区内无 await,仅内存 diff)。
-    prev: Arc<std::sync::Mutex<Option<DynamicConfig>>>,
+    /// SDK 回调为同步上下文,用 parking_lot Mutex(临界区内无 await,仅内存 diff)。
+    prev: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
 }
 
 impl ConfigChangeListener for NacosConfigListener {
@@ -245,7 +245,7 @@ impl ConfigChangeListener for NacosConfigListener {
         );
         match DynamicConfig::parse_yaml(config_resp.content()) {
             Ok(new) => {
-                let mut guard = self.prev.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.prev.lock();
                 let events = match guard.as_ref() {
                     Some(prev) => diff_configs(prev, &new),
                     None => vec![ConfigEvent::FullReload(new.clone())],

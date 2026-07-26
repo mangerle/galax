@@ -25,3 +25,4 @@ anyhow = { workspace = true }
 # 健康检查指标无法被管理端点 gather() 收集。
 prometheus = { workspace = true }
 lazy_static = { workspace = true }
+parking_lot = { workspace = true }

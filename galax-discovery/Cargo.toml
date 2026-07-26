@@ -18,3 +18,4 @@ log = { workspace = true }
 arc-swap = { workspace = true }
 nacos-sdk = { workspace = true }
 futures = { workspace = true }
+parking_lot = { workspace = true }
