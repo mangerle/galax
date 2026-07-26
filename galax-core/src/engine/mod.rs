@@ -386,6 +386,15 @@ impl Gateway {
             }
         }
 
+        self.apply_discovery_source_events(events).await;
+    }
+
+    /// 应用 `DiscoverySource*` 事件:异步构建新增/更新的发现客户端并注入 Composite,
+    /// 同步移除已删除的发现源。
+    ///
+    /// 构建在独立 task 中进行,完成后校验 base_config 版本,防止"构建期间配置已变"
+    /// 导致过期客户端被注入。删除走 `remove_client` 的 await 路径(含 dispose)。
+    async fn apply_discovery_source_events(&self, events: &[ConfigEvent]) {
         for event in events {
             match event {
                 ConfigEvent::DiscoverySourceUpserted(src) => {
