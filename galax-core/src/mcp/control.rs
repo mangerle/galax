@@ -165,18 +165,7 @@ impl McpControlPlane {
                 let _ = crate::respond_short_circuit(session, 202, "", None).await;
                 Ok(true)
             }
-            DispatchOutcome::Forward => {
-                if let Some(m) = &state.rewritten_method {
-                    session.req_header_mut().set_method(m.clone());
-                }
-                if let Some(u) = &state.rewritten_uri {
-                    if let Ok(uri) = u.parse::<http::Uri>() {
-                        session.req_header_mut().set_uri(uri);
-                    }
-                }
-                ctx.protocol_state = Some(Box::new(state));
-                Ok(false)
-            }
+            DispatchOutcome::Forward => Self::apply_forward_rewrite(session, ctx, state),
         }
     }
 
@@ -354,19 +343,29 @@ impl McpControlPlane {
                 let _ = crate::respond_short_circuit(session, 202, "", None).await;
                 Ok(true)
             }
-            DispatchOutcome::Forward => {
-                if let Some(m) = &state.rewritten_method {
-                    session.req_header_mut().set_method(m.clone());
-                }
-                if let Some(u) = &state.rewritten_uri {
-                    if let Ok(uri) = u.parse::<http::Uri>() {
-                        session.req_header_mut().set_uri(uri);
-                    }
-                }
-                ctx.protocol_state = Some(Box::new(state));
-                Ok(false)
+            DispatchOutcome::Forward => Self::apply_forward_rewrite(session, ctx, state),
+        }
+    }
+
+    /// 将 tools/call 分发产出的改写结果写回请求行并挂载协议状态,返回 Forward(不短路)。
+    ///
+    /// Streamable POST 与 SSE POST 的 Forward 分支共用:把 dispatcher 产出的
+    /// method/URI 改写回请求头,再把 McpCtx 挂到 `protocol_state` 供后续代理切面读取。
+    fn apply_forward_rewrite(
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+        state: galax_mcp::McpCtx,
+    ) -> Result<bool> {
+        if let Some(m) = &state.rewritten_method {
+            session.req_header_mut().set_method(m.clone());
+        }
+        if let Some(u) = &state.rewritten_uri {
+            if let Ok(uri) = u.parse::<http::Uri>() {
+                session.req_header_mut().set_uri(uri);
             }
         }
+        ctx.protocol_state = Some(Box::new(state));
+        Ok(false)
     }
 
     /// 读取并解析 JSON-RPC 请求体 (带 10MB 请求尺寸防护上限与 Batch 显式拒绝)
