@@ -5,6 +5,7 @@ use log::{debug, error};
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
+use galax_common::TimeoutConfig;
 use galax_plugin::GatewayCtx;
 use galax_router::{Route, UpstreamTarget};
 
@@ -29,18 +30,20 @@ impl Gateway {
                 .clone()
                 .ok_or_else(|| pingora::Error::new_str("McpUpstreamMissing"))?;
             let service_name = galax_mcp::strip_upstream_prefix(&raw_service_name).to_string();
-            let (is_tls, protocol) = self
+            // clone 出 service_timeout(owned):避免跨下方 select_lb_peer 的 await 持有
+            // base_config 的 ArcSwap guard(guard 非 Send,跨 await 会破坏 future 的 Send 性)。
+            let (is_tls, protocol, service_timeout) = self
                 .base_config
                 .load()
                 .services
                 .get(&service_name)
-                .map(|s| (s.tls, s.protocol))
-                .unwrap_or((false, galax_config::UpstreamProtocol::Http));
+                .map(|s| (s.tls, s.protocol, s.timeout.clone()))
+                .unwrap_or((false, galax_config::UpstreamProtocol::Http, None));
             let (ip, port, sni_domain, _) = self
                 .select_lb_peer(session, ctx, &service_name, is_tls, protocol)
                 .await?;
             let mut peer = HttpPeer::new((ip.as_str(), port), is_tls, sni_domain);
-            self.apply_mcp_peer_options(&mut peer, protocol);
+            self.apply_mcp_peer_options(&mut peer, protocol, service_timeout.as_ref());
             return Ok(Box::new(peer));
         }
 
@@ -230,25 +233,51 @@ impl Gateway {
         );
     }
 
-    /// MCP upstream 路径的简化 peer 配置。
+    /// MCP upstream 路径的 peer 配置。
     ///
     /// 与 [`apply_peer_options`] 的差异(MCP 无 matched_route 所致):
-    /// - 仅套用全局超时基线,不走「路由级 > 服务级 > 全局 > 默认」四级优先级解析;
-    /// - 不设 tcp_keepalive;
+    /// - 走「服务级 > 全局 > 默认」三级优先级解析(无路由级,MCP 无 matched_route);
+    /// - `is_ws` 固定 `false`:MCP `tools/call` 转发的是 OpenAPI 定义的 REST HTTP 请求,
+    ///   不会是 WebSocket,套用 HTTP 默认超时语义;
     /// - H2 ALPN 仍按协议设置(与正常路径一致)。
-    ///
-    /// 后续若要补齐 keepalive 与服务级覆盖,需在此接入 services 段。
     fn apply_mcp_peer_options(
         &self,
         peer: &mut HttpPeer,
         protocol: galax_config::UpstreamProtocol,
+        service_timeout: Option<&TimeoutConfig>,
     ) {
         if protocol == galax_config::UpstreamProtocol::Http2 {
             peer.options.alpn = pingora::protocols::tls::ALPN::H2;
         }
-        peer.options.connection_timeout = self.global_timeouts.connect;
-        peer.options.read_timeout = self.global_timeouts.read;
-        peer.options.write_timeout = self.global_timeouts.write;
-        peer.options.idle_timeout = self.global_timeouts.idle;
+        peer.options.connection_timeout = Some(resolve_connect_timeout(
+            None,
+            service_timeout,
+            self.global_timeouts.connect,
+        ));
+        peer.options.read_timeout = Some(resolve_read_timeout(
+            None,
+            service_timeout,
+            self.global_timeouts.read,
+            false,
+        ));
+        peer.options.write_timeout = Some(resolve_write_timeout(
+            None,
+            service_timeout,
+            self.global_timeouts.write,
+            false,
+        ));
+        peer.options.idle_timeout = resolve_idle_timeout(
+            None,
+            service_timeout,
+            self.global_timeouts.idle,
+            false,
+        );
+        peer.options.tcp_keepalive = resolve_tcp_keepalive(
+            None,
+            service_timeout,
+            self.global_timeouts.tcp_keepalive_idle,
+            self.global_timeouts.tcp_keepalive_interval,
+            self.global_timeouts.tcp_keepalive_count,
+        );
     }
 }
