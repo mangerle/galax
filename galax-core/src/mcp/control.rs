@@ -149,22 +149,10 @@ impl McpControlPlane {
 
         match outcome {
             DispatchOutcome::Response(resp) => {
-                let body = serde_json::to_string(&resp).unwrap_or_default();
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 200, &body, None).await;
-                Ok(true)
+                Self::respond_jsonrpc(session, ctx, &resp, 200).await
             }
-            DispatchOutcome::Error(err) => {
-                let body = serde_json::to_string(&err).unwrap_or_default();
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 200, &body, None).await;
-                Ok(true)
-            }
-            DispatchOutcome::Accepted => {
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 202, "", None).await;
-                Ok(true)
-            }
+            DispatchOutcome::Error(err) => Self::respond_jsonrpc(session, ctx, &err, 200).await,
+            DispatchOutcome::Accepted => Self::respond_accepted(session, ctx).await,
             DispatchOutcome::Forward => Self::apply_forward_rewrite(session, ctx, state),
         }
     }
@@ -327,24 +315,48 @@ impl McpControlPlane {
 
         match outcome {
             DispatchOutcome::Response(resp) => {
-                session_registry.push_message(&sid, &resp);
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 202, "", None).await;
-                Ok(true)
+                Self::respond_sse(session, ctx, session_registry, &sid, &resp).await
             }
             DispatchOutcome::Error(err) => {
-                session_registry.push_message(&sid, &err);
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 202, "", None).await;
-                Ok(true)
+                Self::respond_sse(session, ctx, session_registry, &sid, &err).await
             }
-            DispatchOutcome::Accepted => {
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 202, "", None).await;
-                Ok(true)
-            }
+            DispatchOutcome::Accepted => Self::respond_accepted(session, ctx).await,
             DispatchOutcome::Forward => Self::apply_forward_rewrite(session, ctx, state),
         }
+    }
+
+    /// 序列化 JSON-RPC payload 为 body 并短路(Streamable 用)。
+    async fn respond_jsonrpc<T: serde::Serialize>(
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+        payload: &T,
+        status: u16,
+    ) -> Result<bool> {
+        let body = serde_json::to_string(payload).unwrap_or_default();
+        ctx.short_circuited = true;
+        let _ = crate::respond_short_circuit(session, status, &body, None).await;
+        Ok(true)
+    }
+
+    /// 经 SSE 通道推送 payload 并短路 202(SSE 用)。
+    async fn respond_sse<T: serde::Serialize>(
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+        session_registry: &galax_mcp::SessionRegistry,
+        sid: &str,
+        payload: &T,
+    ) -> Result<bool> {
+        session_registry.push_message(sid, payload);
+        ctx.short_circuited = true;
+        let _ = crate::respond_short_circuit(session, 202, "", None).await;
+        Ok(true)
+    }
+
+    /// 通知类请求短路 202(两种传输共用)。
+    async fn respond_accepted(session: &mut Session, ctx: &mut GatewayCtx) -> Result<bool> {
+        ctx.short_circuited = true;
+        let _ = crate::respond_short_circuit(session, 202, "", None).await;
+        Ok(true)
     }
 
     /// 将 tools/call 分发产出的改写结果写回请求行并挂载协议状态,返回 Forward(不短路)。
