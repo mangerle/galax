@@ -108,3 +108,18 @@ pub struct Predicates {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<HashMap<String, HeaderMatch>>,
 }
+
+/// 通配符域名后缀匹配:`*.example.com` 匹配 `api.example.com`,不匹配 `example.com`。
+///
+/// 点号边界(防 `notexample.com` 误命中 `*.example.com`)+ 大小写不敏感(DNS 规范)。
+/// 供路由 Host 断言与 TLS SNI 证书查找共用,杜绝两处通配符逻辑分叉。
+/// 不含全局通配 `*` 与精确匹配,由调用方各自处理。
+pub fn matches_wildcard_suffix(pattern: &str, host: &str) -> bool {
+    let Some(suffix) = pattern.strip_prefix("*.") else {
+        return false;
+    };
+    let n = suffix.len();
+    host.len() > n
+        && host.as_bytes()[host.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
+        && host.as_bytes()[host.len() - n - 1] == b'.'
+}

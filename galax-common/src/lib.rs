@@ -20,7 +20,7 @@ pub use mcp::{
     DEFAULT_PATH_PREFIX, RESERVED_SERVICE_NAMES, SseEndpointMode, strip_upstream_prefix,
 };
 pub use plugin::PluginDefinition;
-pub use predicates::{HeaderMatch, Predicates, RegexSpec};
+pub use predicates::{HeaderMatch, Predicates, RegexSpec, matches_wildcard_suffix};
 pub use route::RouteDefinition;
 pub use service::{HealthCheckConfig, ServiceConfig};
 pub use store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify, diff_configs};

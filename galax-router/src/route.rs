@@ -117,14 +117,7 @@ pub fn match_host(pattern: &str, host: &str) -> bool {
     }
 
     // 3. '*.example.com' 前缀通配符匹配
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        let n = suffix.len();
-        return host.len() > n
-            && host.as_bytes()[host.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
-            && host.as_bytes()[host.len() - n - 1] == b'.';
-    }
-
-    false
+    galax_common::matches_wildcard_suffix(pattern, host)
 }
 
 #[cfg(test)]
