@@ -109,21 +109,27 @@ fn setup_console(
 /// 组装 Pingora 服务器:消费 `pingora` 段配置创建并 bootstrap 服务器,随后挂载代理、
 /// 后台、可观测性与控制台四类服务。
 ///
-/// 将 `config.pingora.take()` 与所有依赖被 take 削弱的 config 的 setup 收敛于此,
-/// 使 `main` 主体不接触半残的 config--读代码时无需推理"take 之后哪些字段仍可用"。
+/// 接收 `config` 的所有权,在其内部完成系统信息快照构造、`pingora` 段 take 与各 setup
+/// 对其余字段的只读借用。`take` 削弱 config 的范围与"from_config 须先于 take"的时序
+/// 约束均收敛于此,`main` 主体不再接触半残 config、也不再推理调用顺序。
 fn assemble_server(
     opt: Opt,
-    config: &mut GatewayConfig,
+    mut config: GatewayConfig,
     gateway: &Arc<Gateway>,
     lb_registry: &Arc<LoadBalancerRegistry>,
-    system_info: galax_console_server::SystemInfo,
 ) -> Result<Server> {
+    // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
+    let system_info = galax_console_server::SystemInfo::from_config(
+        &config,
+        env!("CARGO_PKG_VERSION").to_string(),
+        env!("BUILD_PROFILE").to_string(),
+    );
     // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
     let pingora_conf = config.pingora.take().unwrap_or_default();
     let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
     server.bootstrap();
 
-    setup_gateway_proxy(&mut server, gateway, config)?;
+    setup_gateway_proxy(&mut server, gateway, &config)?;
     // 注册动态配置 + 路由自发现 + 健康检查后台服务
     server.add_service(ConfigStoreService::new(
         gateway.clone(),
@@ -138,8 +144,8 @@ fn assemble_server(
     server.add_service(health_check::HealthCheckService::new(lb_registry.clone()));
     server.add_service(McpRefreshService::new(gateway.clone()));
 
-    setup_observability(&mut server, gateway, config)?;
-    setup_console(&mut server, gateway, config, system_info)?;
+    setup_observability(&mut server, gateway, &config)?;
+    setup_console(&mut server, gateway, &config, system_info)?;
     Ok(server)
 }
 
@@ -151,7 +157,7 @@ fn main() -> Result<()> {
         .conf
         .clone()
         .unwrap_or_else(|| "gateway.yaml".to_string());
-    let mut config = GatewayConfig::load_from_opt(&opt)?;
+    let config = GatewayConfig::load_from_opt(&opt)?;
     //    按 config.log 构建 tracing subscriber,经 LogTracer 桥接 `log` facade
     //    (Pingora 与现有代码的 `log::` 宏统一接入,同一套 filter)。全局 subscriber 仅可安装一次。
     logging::init_logger(&config.log)?;
@@ -177,17 +183,9 @@ fn main() -> Result<()> {
         default_cert_paths,
     )?);
 
-    // 构造控制台系统信息快照:须在下方 `config.pingora.take()` 之前调用,以读取 Pingora
-    // 工作线程数。启动时间与线程数均由 from_config 内部获取,不再向 main 泄漏收集职责。
-    let system_info = galax_console_server::SystemInfo::from_config(
-        &config,
-        env!("CARGO_PKG_VERSION").to_string(),
-        env!("BUILD_PROFILE").to_string(),
-    );
-
-    // 4. 组装 Pingora 服务器:内部消费 pingora 段配置并挂载全部服务,
-    //    config 经 take 削弱的范围收敛于 assemble_server 内,不外泄至 main。
-    let server = assemble_server(opt, &mut config, &gateway, &lb_registry, system_info)?;
+    // 4. 组装 Pingora 服务器:移交 config 所有权,内部完成系统信息构造、pingora 段消费
+    //    与全部服务挂载;take 削弱与时序约束均收敛于 assemble_server 内,不外泄至 main。
+    let server = assemble_server(opt, config, &gateway, &lb_registry)?;
 
     info!("Galax 网关服务就绪");
     server.run_forever();
