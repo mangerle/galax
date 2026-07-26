@@ -147,6 +147,61 @@ pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// 定时拉取并解析单个 MCP 服务的远程 OpenAPI 规范,成功则热更新工具表。
+///
+/// 拉取在 `spawn_blocking` 中进行(ureq 是同步客户端),解析与更新回到 async 上下文。
+/// 任一步失败仅记录日志,不影响其他服务或下一轮刷新。
+async fn refresh_one_service(
+    gateway: Arc<Gateway>,
+    service_id: String,
+    url: String,
+    include: Vec<String>,
+    exclude: Vec<String>,
+    refresh_interval: u64,
+) {
+    log::info!("开始定时拉取远程 MCP 服务 [{}] OpenAPI 规范: {}", service_id, url);
+    let location = galax_config::OpenapiLocation::Remote {
+        url: url.clone(),
+        refresh_interval,
+    };
+    let fetch_result = tokio::task::spawn_blocking(move || load_openapi_content(&location)).await;
+    let content = match fetch_result {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            log::error!(
+                "定时拉取远程 MCP 服务 [{}] OpenAPI 规范失败: {:?}",
+                service_id,
+                e
+            );
+            return;
+        }
+        Err(e) => {
+            log::error!(
+                "定时拉取任务 spawn_blocking 失败 [{}]: {:?}",
+                service_id,
+                e
+            );
+            return;
+        }
+    };
+    match galax_mcp::openapi::parse_openapi(&content, &include, &exclude) {
+        Ok(tools) => {
+            log::info!(
+                "拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范",
+                service_id
+            );
+            gateway.update_mcp_service_tools(&service_id, tools);
+        }
+        Err(e) => {
+            log::error!(
+                "定时刷新解析 MCP 服务 [{}] OpenAPI 失败: {:?}",
+                service_id,
+                e
+            );
+        }
+    }
+}
+
 /// MCP 远程 OpenAPI 定时刷新后台服务，由 Pingora 容器统一管理生命周期。
 pub struct McpRefreshService {
     gateway: Arc<Gateway>,
@@ -201,72 +256,14 @@ impl pingora::services::Service for McpRefreshService {
                             if elapsed >= interval {
                                 last_refresh_times.insert(svc.id.clone(), now);
 
-                                let service_id = svc.id.clone();
-                                let url_clone = url.clone();
-                                let include = svc.openapi.include.clone();
-                                let exclude = svc.openapi.exclude.clone();
-                                let gateway_ref = gateway_clone.clone();
-                                let refresh_interval_val = *refresh_interval;
-
-                                tokio::spawn(async move {
-                                    log::info!(
-                                        "开始定时拉取远程 MCP 服务 [{}] OpenAPI 规范: {}",
-                                        service_id,
-                                        url_clone
-                                    );
-
-                                    let location = galax_config::OpenapiLocation::Remote {
-                                        url: url_clone.clone(),
-                                        refresh_interval: refresh_interval_val,
-                                    };
-
-                                    let fetch_result = tokio::task::spawn_blocking(move || {
-                                        load_openapi_content(&location)
-                                    })
-                                    .await;
-
-                                    let content = match fetch_result {
-                                        Ok(Ok(c)) => c,
-                                        Ok(Err(e)) => {
-                                            log::error!(
-                                                "定时拉取远程 MCP 服务 [{}] OpenAPI 规范失败: {:?}",
-                                                service_id,
-                                                e
-                                            );
-                                            return;
-                                        }
-                                        Err(e) => {
-                                            log::error!(
-                                                "定时拉取任务 spawn_blocking 失败 [{}]: {:?}",
-                                                service_id,
-                                                e
-                                            );
-                                            return;
-                                        }
-                                    };
-
-                                    match galax_mcp::openapi::parse_openapi(
-                                        &content, &include, &exclude,
-                                    ) {
-                                        Ok(tools) => {
-                                            log::info!(
-                                                "拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范",
-                                                service_id
-                                            );
-                                            gateway_ref.update_mcp_service_tools(
-                                                &service_id,
-                                                tools,
-                                            );
-                                        }
-                                        Err(e) => {
-                                            log::error!(
-                                                "定时刷新解析 MCP 服务 [{}] OpenAPI 失败: {:?}",
-                                                service_id,
-                                                e
-                                            );
-                                        }
-                                    }
-                                });
+                                tokio::spawn(refresh_one_service(
+                                    gateway_clone.clone(),
+                                    svc.id.clone(),
+                                    url.clone(),
+                                    svc.openapi.include.clone(),
+                                    svc.openapi.exclude.clone(),
+                                    *refresh_interval,
+                                ));
                             }
                         }
                     }
