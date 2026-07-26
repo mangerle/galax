@@ -311,6 +311,18 @@ impl Gateway {
             return Ok(None);
         }
 
+        self.assemble_mcp_response(body, end_of_stream, ctx);
+        Ok(None)
+    }
+
+    /// MCP 响应组装:缓冲上游体,end_of_stream 时构建 JSON-RPC 响应,
+    /// SSE 模式经 session_registry 推送,Streamable 模式写回 body。
+    fn assemble_mcp_response(
+        &self,
+        body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+        ctx: &mut GatewayCtx,
+    ) {
         let limit = self.base_config.load().mcp.response_buffer_limit;
         let status = ctx.upstream_status.unwrap_or(200);
         let start = ctx.request_start;
@@ -365,6 +377,5 @@ impl Gateway {
                 *body = None;
             }
         }
-        Ok(None)
     }
 }
