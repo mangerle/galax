@@ -140,6 +140,27 @@ impl SessionRegistry {
         self.sessions.get(session_id).map(|s| s.value().clone())
     }
 
+    /// 向指定会话推送 `message` 事件:序列化 payload 为 JSON-RPC 文本并入站通道。
+    ///
+    /// 通道积压满或已关闭时记录 warn 并返回,不阻塞调用方。统一控制面/数据面/错误
+    /// 三处 SSE 推送的错误处理策略,杜绝各处行为分叉。
+    pub fn push_message<T: serde::Serialize>(&self, session_id: &str, payload: &T) {
+        let data = serde_json::to_string(payload).unwrap_or_default();
+        let event = SseEvent::new_event(session_id, "message", data);
+        if let Some(tx) = self.sessions.get(session_id) {
+            if let Err(e) = tx.try_send(event) {
+                match e {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                        log::warn!("SSE 会话 [{session_id}] 通道积压已满,事件已丢弃");
+                    }
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                        log::warn!("SSE 会话 [{session_id}] 通道已关闭,推送取消");
+                    }
+                }
+            }
+        }
+    }
+
     /// 移除会话(SSE 连接断开时调用,使入站发送端关闭、forwarder 退出)。
     pub fn remove(&self, session_id: &str) {
         self.sessions.remove(session_id);

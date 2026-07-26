@@ -349,24 +349,7 @@ impl Gateway {
                 let resp = mcp::data::McpDataPlane::build_upstream_response(state, status, limit);
                 if state.transport_mode == mcp::TransportMode::Sse {
                     if let Some(ref sid) = state.session_id {
-                        let data = serde_json::to_string(&resp).unwrap_or_default();
-                        let event = galax_mcp::SseEvent::new_event(sid, "message", &data);
-                        if let Some(tx) = self.session_registry.get(sid) {
-                            if let Err(e) = tx.try_send(event) {
-                                match e {
-                                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                                        log::warn!(
-                                            "SSE 会话 [{sid}] 通道积压已满,数据面响应已丢弃"
-                                        );
-                                    }
-                                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                                        log::warn!(
-                                            "SSE 会话 [{sid}] 通道已关闭,数据面响应推送取消"
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                        self.session_registry.push_message(sid, &resp);
                     }
                     *body = None;
                 } else {

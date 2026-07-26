@@ -327,13 +327,13 @@ impl McpControlPlane {
 
         match outcome {
             DispatchOutcome::Response(resp) => {
-                Self::sse_push(session_registry, &sid, &resp);
+                session_registry.push_message(&sid, &resp);
                 ctx.short_circuited = true;
                 let _ = crate::respond_short_circuit(session, 202, "", None).await;
                 Ok(true)
             }
             DispatchOutcome::Error(err) => {
-                Self::sse_push(session_registry, &sid, &err);
+                session_registry.push_message(&sid, &err);
                 ctx.short_circuited = true;
                 let _ = crate::respond_short_circuit(session, 202, "", None).await;
                 Ok(true)
@@ -444,24 +444,4 @@ impl McpControlPlane {
         Ok(Some((request, state)))
     }
 
-    fn sse_push<T: serde::Serialize>(
-        session_registry: &galax_mcp::SessionRegistry,
-        session_id: &str,
-        payload: &T,
-    ) {
-        let data = serde_json::to_string(payload).unwrap_or_default();
-        let event = galax_mcp::SseEvent::new_event(session_id, "message", &data);
-        if let Some(tx) = session_registry.get(session_id) {
-            if let Err(e) = tx.try_send(event) {
-                match e {
-                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                        log::warn!("SSE 会话 [id={session_id}] 通道积压已满，响应已丢弃");
-                    }
-                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                        log::warn!("SSE 会话 [id={session_id}] 通道已关闭，推送取消");
-                    }
-                }
-            }
-        }
-    }
 }

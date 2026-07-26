@@ -123,11 +123,7 @@ impl Gateway {
             );
             if state.transport_mode == mcp::TransportMode::Sse {
                 if let Some(ref sid) = state.session_id {
-                    let data = serde_json::to_string(&err).unwrap_or_default();
-                    let event = galax_mcp::SseEvent::new_event(sid, "message", &data);
-                    if let Some(tx) = self.session_registry.get(sid) {
-                        let _ = tx.try_send(event);
-                    }
+                    self.session_registry.push_message(sid, &err);
                 }
                 let _ = respond_short_circuit(session, 202, "", None).await;
             } else {
