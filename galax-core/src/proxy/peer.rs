@@ -40,17 +40,7 @@ impl Gateway {
                 .select_lb_peer(session, ctx, &service_name, is_tls, protocol)
                 .await?;
             let mut peer = HttpPeer::new((ip.as_str(), port), is_tls, sni_domain);
-            if protocol == galax_config::UpstreamProtocol::Http2 {
-                peer.options.alpn = pingora::protocols::tls::ALPN::H2;
-            }
-            // 已知差异:MCP upstream 路径仅应用全局超时基线,不复用 apply_peer_options
-            // 的完整逻辑--未设 tcp_keepalive,也不按 路由级 > 服务级 > 全局 的 4 级优先级
-            // 解析服务级超时覆盖。MCP 的 upstream 虽复用 LB 选实例,但无 matched_route,
-            // 故走此简化分支。后续若要补齐 keepalive 与服务级覆盖,需在此接入 services 段。
-            peer.options.connection_timeout = self.global_timeouts.connect;
-            peer.options.read_timeout = self.global_timeouts.read;
-            peer.options.write_timeout = self.global_timeouts.write;
-            peer.options.idle_timeout = self.global_timeouts.idle;
+            self.apply_mcp_peer_options(&mut peer, protocol);
             return Ok(Box::new(peer));
         }
 
@@ -238,5 +228,27 @@ impl Gateway {
             self.global_timeouts.tcp_keepalive_interval,
             self.global_timeouts.tcp_keepalive_count,
         );
+    }
+
+    /// MCP upstream 路径的简化 peer 配置。
+    ///
+    /// 与 [`apply_peer_options`] 的差异(MCP 无 matched_route 所致):
+    /// - 仅套用全局超时基线,不走「路由级 > 服务级 > 全局 > 默认」四级优先级解析;
+    /// - 不设 tcp_keepalive;
+    /// - H2 ALPN 仍按协议设置(与正常路径一致)。
+    ///
+    /// 后续若要补齐 keepalive 与服务级覆盖,需在此接入 services 段。
+    fn apply_mcp_peer_options(
+        &self,
+        peer: &mut HttpPeer,
+        protocol: galax_config::UpstreamProtocol,
+    ) {
+        if protocol == galax_config::UpstreamProtocol::Http2 {
+            peer.options.alpn = pingora::protocols::tls::ALPN::H2;
+        }
+        peer.options.connection_timeout = self.global_timeouts.connect;
+        peer.options.read_timeout = self.global_timeouts.read;
+        peer.options.write_timeout = self.global_timeouts.write;
+        peer.options.idle_timeout = self.global_timeouts.idle;
     }
 }
