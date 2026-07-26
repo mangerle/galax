@@ -107,6 +107,43 @@ fn setup_console(
     Ok(())
 }
 
+/// 组装 Pingora 服务器:消费 `pingora` 段配置创建并 bootstrap 服务器,随后挂载代理、
+/// 后台、可观测性与控制台四类服务。
+///
+/// 将 `config.pingora.take()` 与所有依赖被 take 削弱的 config 的 setup 收敛于此,
+/// 使 `main` 主体不接触半残的 config--读代码时无需推理"take 之后哪些字段仍可用"。
+fn assemble_server(
+    opt: Opt,
+    config: &mut GatewayConfig,
+    gateway: &Arc<Gateway>,
+    lb_registry: &Arc<LoadBalancerRegistry>,
+    system_info: galax_console_server::SystemInfo,
+) -> Result<Server> {
+    // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
+    let pingora_conf = config.pingora.take().unwrap_or_default();
+    let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
+    server.bootstrap();
+
+    setup_gateway_proxy(&mut server, gateway, config)?;
+    // 注册动态配置 + 路由自发现 + 健康检查后台服务
+    server.add_service(ConfigStoreService::new(
+        gateway.clone(),
+        config.dynamic_config.clone(),
+        config.discovery.clone(),
+    ));
+    server.add_service(DynamicRouteDiscoveryService::new(
+        gateway.clone(),
+        lb_registry.clone(),
+        config.dynamic_route,
+    ));
+    server.add_service(health_check::HealthCheckService::new(lb_registry.clone()));
+    server.add_service(McpRefreshService::new(gateway.clone()));
+
+    setup_observability(&mut server, gateway, config)?;
+    setup_console(&mut server, gateway, config, system_info)?;
+    Ok(server)
+}
+
 fn main() -> Result<()> {
     // 1. 加载静态启动配置,并据此初始化日志子系统。
     //    日志子系统尚未初始化(其配置正由本步加载),配置加载完成后由下方 info! 补报。
@@ -149,29 +186,9 @@ fn main() -> Result<()> {
         env!("BUILD_PROFILE").to_string(),
     );
 
-    // 4. 实例化并启动 Pingora 服务器,透传 pingora 段配置
-    let pingora_conf = config.pingora.take().unwrap_or_default();
-    let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
-    server.bootstrap();
-
-    setup_gateway_proxy(&mut server, &gateway, &config)?;
-    // 5. 注册动态配置 + 路由自发现 + 健康检查后台服务
-    server.add_service(ConfigStoreService::new(
-        gateway.clone(),
-        config.dynamic_config.clone(),
-        config.discovery.clone(),
-    ));
-    server.add_service(DynamicRouteDiscoveryService::new(
-        gateway.clone(),
-        lb_registry.clone(),
-        config.dynamic_route,
-    ));
-    server.add_service(health_check::HealthCheckService::new(lb_registry.clone()));
-    server.add_service(McpRefreshService::new(gateway.clone()));
-
-    setup_observability(&mut server, &gateway, &config)?;
-
-    setup_console(&mut server, &gateway, &config, system_info)?;
+    // 4. 组装 Pingora 服务器:内部消费 pingora 段配置并挂载全部服务,
+    //    config 经 take 削弱的范围收敛于 assemble_server 内,不外泄至 main。
+    let server = assemble_server(opt, &mut config, &gateway, &lb_registry, system_info)?;
 
     info!("Galax 网关服务就绪");
     server.run_forever();
