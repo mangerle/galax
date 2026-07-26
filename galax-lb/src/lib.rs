@@ -43,7 +43,7 @@ mod tests {
         );
 
         let static_client = StaticDiscoveryClient::new("test-static".to_string(), static_config);
-        let registry = LoadBalancerRegistry::new(HashMap::new());
+        let registry = LoadBalancerRegistry::default();
         registry.set_discovery_client(Arc::new(CompositeDiscoveryClient::new(vec![Arc::new(
             static_client,
         )

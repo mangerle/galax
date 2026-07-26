@@ -6,7 +6,6 @@ mod observability;
 
 use anyhow::Result;
 use log::info;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use pingora::apps::http_app::HttpServer;
@@ -162,7 +161,7 @@ fn main() -> Result<()> {
 
     // 2. 构建负载均衡器注册表:初始策略为空(discovery_client 由后台服务延迟注入,
     //    策略由 ConfigStoreService 加载初始配置后经 apply_policies 热切换)。
-    let lb_registry = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let lb_registry = Arc::new(LoadBalancerRegistry::default());
 
     // 3. 初始化网关引擎:以空配置启动。ConfigStoreService apply 初始配置后开始接受流量。
     let default_cert_paths = if config.tls.enabled {

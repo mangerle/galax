@@ -38,6 +38,13 @@ pub struct LoadBalancerRegistry {
     cells: DashMap<String, Arc<OnceCell<Arc<ServiceLoadBalancer>>>>,
 }
 
+impl Default for LoadBalancerRegistry {
+    /// 空策略注册表:无初始服务策略、无服务发现客户端(后者由后台 Service 延迟注入)。
+    fn default() -> Self {
+        Self::new(HashMap::new())
+    }
+}
+
 impl LoadBalancerRegistry {
     pub fn new(service_policies: HashMap<String, String>) -> Self {
         Self {
