@@ -92,19 +92,11 @@ fn setup_console(
     server: &mut Server,
     gateway: &Arc<Gateway>,
     config: &GatewayConfig,
-    started_at_ms: i64,
-    pingora_threads: Option<usize>,
+    system_info: galax_console_server::SystemInfo,
 ) -> Result<()> {
     if !config.console.enabled {
         return Ok(());
     }
-    let system_info = galax_console_server::SystemInfo::from_config(
-        config,
-        started_at_ms,
-        pingora_threads,
-        env!("CARGO_PKG_VERSION").to_string(),
-        env!("BUILD_PROFILE").to_string(),
-    );
     let svc = galax_console_server::ConsoleService::new(
         gateway.clone(),
         system_info,
@@ -116,12 +108,6 @@ fn setup_console(
 }
 
 fn main() -> Result<()> {
-    // 记录进程启动时间(Unix 毫秒),供控制台系统设置页展示运行时长。
-    let started_at_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-
     // 1. 加载静态启动配置,并据此初始化日志子系统。
     //    日志子系统尚未初始化(其配置正由本步加载),配置加载完成后由下方 info! 补报。
     let opt = Opt::parse_args();
@@ -155,10 +141,15 @@ fn main() -> Result<()> {
         default_cert_paths,
     )?);
 
+    // 构造控制台系统信息快照:须在下方 `config.pingora.take()` 之前调用,以读取 Pingora
+    // 工作线程数。启动时间与线程数均由 from_config 内部获取,不再向 main 泄漏收集职责。
+    let system_info = galax_console_server::SystemInfo::from_config(
+        &config,
+        env!("CARGO_PKG_VERSION").to_string(),
+        env!("BUILD_PROFILE").to_string(),
+    );
+
     // 4. 实例化并启动 Pingora 服务器,透传 pingora 段配置
-    // 提前记录 Pingora 线程数:下一行 take().unwrap_or_default 会避免转移 config 整体所有权,
-    // 此后可以正常借用 config 供系统信息展示使用。
-    let pingora_threads = config.pingora.as_ref().map(|p| p.threads);
     let pingora_conf = config.pingora.take().unwrap_or_default();
     let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
     server.bootstrap();
@@ -180,13 +171,7 @@ fn main() -> Result<()> {
 
     setup_observability(&mut server, &gateway, &config)?;
 
-    setup_console(
-        &mut server,
-        &gateway,
-        &config,
-        started_at_ms,
-        pingora_threads,
-    )?;
+    setup_console(&mut server, &gateway, &config, system_info)?;
 
     info!("Galax 网关服务就绪");
     server.run_forever();

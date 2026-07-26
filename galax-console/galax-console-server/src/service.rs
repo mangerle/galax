@@ -69,13 +69,23 @@ pub struct SystemInfo {
 
 impl SystemInfo {
     /// 从网关静态配置中提取快照并映射构建为系统信息。
+    ///
+    /// `started_at_ms`(进程启动时间)与 `pingora_threads`(Pingora 工作线程数)均在函数内部
+    /// 直接获取,调用方无需提前收集,避免向入口 `main` 泄漏系统信息的组装细节。
+    ///
+    /// 须在 `config.pingora` 被 `take` 消费之前调用,否则工作线程数将读为 `None`。
     pub fn from_config(
         config: &galax_config::GatewayConfig,
-        started_at_ms: i64,
-        pingora_threads: Option<usize>,
         version: String,
         build_profile: String,
     ) -> Self {
+        // 进程启动时间:以本快照构造时刻近似。配置加载与引擎初始化耗时尚不足秒级,
+        // 对前端"运行时长"展示无意义;以此换取 main 无需前向收集并穿透传参。
+        let started_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let pingora_threads = config.pingora.as_ref().map(|p| p.threads);
         let (dynamic_config_type, dynamic_config_detail) = match &config.dynamic_config {
             galax_config::DynamicConfigSpec::File { path } => ("File".to_string(), path.clone()),
             galax_config::DynamicConfigSpec::Nacos {
