@@ -5,29 +5,15 @@ pub use galax_common::{
     UpstreamProtocol,
 };
 
-/// [`DynamicConfig`] 的解析扩展。
+/// 从 YAML 字符串反序列化 [`DynamicConfig`] 并做语义校验。
 ///
-/// 语义校验逻辑([`DynamicConfig::validate`])已下沉为 galax-common 中的 inherent method
-/// (供 [`galax_common::ConfigStore`] 的写路径复用),本 trait 保留为委托 + re-export,
-/// 避免现有 `DynamicConfig::parse_yaml` / `config.validate()` 调用处中断。
-pub trait DynamicConfigExt {
-    fn parse_yaml(content: &str) -> Result<Self>
-    where
-        Self: Sized;
-    fn validate(&self) -> Result<()>;
-}
-
-impl DynamicConfigExt for DynamicConfig {
-    /// 从 YAML 字符串反序列化并做语义校验。
-    fn parse_yaml(content: &str) -> Result<Self> {
-        let config: DynamicConfig =
-            serde_yaml::from_str(content).context("解析动态配置内容失败")?;
-        config.validate().context("动态配置语义校验失败")?;
-        Ok(config)
-    }
-
-    /// 委托给 galax-common 中的 inherent method(校验规则的唯一实现)。
-    fn validate(&self) -> Result<()> {
-        DynamicConfig::validate(self)
-    }
+/// 校验规则([`DynamicConfig::validate`])是 `galax-common` 中 `DynamicConfig` 的 inherent
+/// method,供各 [`ConfigStore`](galax_common::ConfigStore) 后端的写路径复用。
+/// 本函数因依赖 `serde_yaml` 反序列化,留在 `galax-config`(配置语义层),不下沉到
+/// `galax-common`--避免基础类型 crate 引入 `serde_yaml` 依赖。
+pub fn parse_dynamic_config(content: &str) -> Result<DynamicConfig> {
+    let config: DynamicConfig =
+        serde_yaml::from_str(content).context("解析动态配置内容失败")?;
+    config.validate().context("动态配置语义校验失败")?;
+    Ok(config)
 }

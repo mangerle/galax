@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, broadcast};
 use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, diff_configs};
 
 use crate::dynamic::DynamicConfig;
-use crate::dynamic::DynamicConfigExt;
+use crate::dynamic::parse_dynamic_config;
 use galax_common::nacos::build_nacos_client_props;
 
 /// Nacos 网络操作超时。modify_all 持锁横跨网络(get + publish),
@@ -148,7 +148,7 @@ impl NacosConfigStore {
 impl ConfigStore for NacosConfigStore {
     async fn load_config(&self) -> Result<DynamicConfig> {
         let content = self.fetch_content().await?;
-        DynamicConfig::parse_yaml(&content).with_context(|| {
+        parse_dynamic_config(&content).with_context(|| {
             format!(
                 "从 Nacos 加载配置失败(data_id={}, group={})",
                 self.data_id, self.group
@@ -160,7 +160,7 @@ impl ConfigStore for NacosConfigStore {
         // 本地写锁:串行化进程内的 read-modify-publish
         let _guard = self.write_lock.lock().await;
         let content = self.fetch_content().await?;
-        let mut config = DynamicConfig::parse_yaml(&content).with_context(|| {
+        let mut config = parse_dynamic_config(&content).with_context(|| {
             format!(
                 "从 Nacos 加载配置失败(data_id={}, group={})",
                 self.data_id, self.group
@@ -243,7 +243,7 @@ impl ConfigChangeListener for NacosConfigListener {
             config_resp.group(),
             config_resp.md5()
         );
-        match DynamicConfig::parse_yaml(config_resp.content()) {
+        match parse_dynamic_config(config_resp.content()) {
             Ok(new) => {
                 let mut guard = self.prev.lock();
                 let events = match guard.as_ref() {
@@ -267,7 +267,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_yaml_valid() {
+    fn test_parse_dynamic_config_valid() {
         let content = r#"
 routes:
   - id: user-api
@@ -278,16 +278,16 @@ routes:
 global_plugins: []
 services: {}
 "#;
-        let cfg = DynamicConfig::parse_yaml(content).expect("合法 YAML 应解析成功");
+        let cfg = parse_dynamic_config(content).expect("合法 YAML 应解析成功");
         assert_eq!(cfg.routes.len(), 1);
         assert_eq!(cfg.routes[0].id, "user-api");
     }
 
     #[test]
-    fn test_parse_yaml_rejects_invalid() {
+    fn test_parse_dynamic_config_rejects_invalid() {
         let content = "routes: \"not-a-list\"\n";
         assert!(
-            DynamicConfig::parse_yaml(content).is_err(),
+            parse_dynamic_config(content).is_err(),
             "非法 YAML 应解析失败"
         );
     }

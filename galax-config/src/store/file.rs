@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, broadcast};
 use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, diff_configs};
 
 use crate::dynamic::DynamicConfig;
-use crate::dynamic::DynamicConfigExt;
+use crate::dynamic::parse_dynamic_config;
 
 /// 基于本地文件系统的动态配置(单文件模式)。
 ///
@@ -76,7 +76,7 @@ impl FileConfigStore {
     /// 抽出解析与日志,供 [`Self::load_from_path`] 与监听线程重扫共用,
     /// 保证两条路径的日志格式完全一致。
     fn parse_content(content: &str, path: &Path) -> Result<DynamicConfig> {
-        let config = DynamicConfig::parse_yaml(content)
+        let config = parse_dynamic_config(content)
             .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))?;
         log::info!(
             "从配置文件 [path={:?}] 加载动态配置 [routes={}, global_plugins={}, services={}]",
@@ -88,7 +88,7 @@ impl FileConfigStore {
         Ok(config)
     }
 
-    /// 读取并解析指定路径的动态配置(读 + [`DynamicConfig::parse_yaml`])。
+    /// 读取并解析指定路径的动态配置(读 + [`parse_dynamic_config`])。
     ///
     /// 设计为关联函数(非 `&self` 方法):既服务于 async trait 实现,
     /// 也服务于文件监听线程内的重扫描——后者在独立 OS 线程里只持有 `PathBuf`,

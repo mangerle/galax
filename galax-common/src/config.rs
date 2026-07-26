@@ -188,7 +188,8 @@ fn default_refresh_interval() -> u64 {
 //
 // validate() 原为 galax-config 中 DynamicConfigExt trait 的扩展方法,现下沉为本 crate 的
 // inherent method:ConfigStore(crate::store)的写路径需要在落盘前校验,galax-common
-// 不能反向依赖 galax-config。galax-config 中 DynamicConfigExt::validate 保留为委托。
+// 不能反向依赖 galax-config。DynamicConfigExt trait 已移除,YAML 解析入口改为
+// galax-config 中的自由函数 parse_dynamic_config(依赖 serde_yaml,不下沉到本 crate)。
 //
 // 校验按「实体级 / 跨实体」两层拆分:实体级子集(如 [`validate_route_entity`])不依赖
 // 全量配置,可供未来的行级 CRUD(数据库后端)复用;跨实体规则(唯一性、引用存在性、
