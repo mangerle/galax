@@ -5,6 +5,11 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// 单源实例拉取超时:防止慢/挂死的子客户端阻塞 [`CompositeDiscoveryClient::get_instances`]
+/// 与 `subscribe` 初始拉取。取值 1s,可用性优先--单源超时不影响其他源并发返回。
+const INSTANCE_FETCH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// 复合服务发现客户端,支持本地配置与动态注册中心的多源共存。
 ///
@@ -84,19 +89,44 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
         let clients = self.clients.load_full();
-        let mut all_instances = Vec::new();
-        let mut seen_ids = HashSet::new();
-
         if clients.is_empty() {
-            return Ok(all_instances);
+            return Ok(Vec::new());
         }
 
+        // 并发拉取各子客户端(与 subscribe 初始拉取一致),单源 INSTANCE_FETCH_TIMEOUT 超时
+        // 防阻塞:慢/挂死的源不拖累其他源。超时与错误均计为该源失败,全部失败时聚合返回。
+        let futures: Vec<_> = clients
+            .iter()
+            .cloned()
+            .map(|client| {
+                let svc = service_name.to_string();
+                async move {
+                    let id = client.client_id().to_string();
+                    let name = client.client_name().to_string();
+                    let res =
+                        tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(&svc))
+                            .await;
+                    let outcome = match res {
+                        Ok(Ok(instances)) => Ok(instances),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(anyhow::anyhow!(
+                            "拉取超时({:?})",
+                            INSTANCE_FETCH_TIMEOUT
+                        )),
+                    };
+                    (id, name, outcome)
+                }
+            })
+            .collect();
+        let results = futures::future::join_all(futures).await;
+
+        let mut all_instances = Vec::new();
+        let mut seen_ids = HashSet::new();
         let mut errors = Vec::new();
         let mut success_count = 0;
 
-        // 依次查询各客户端，并根据 instance_id 进行去重
-        for client in clients.iter() {
-            match client.get_instances(service_name).await {
+        for (id, name, outcome) in results {
+            match outcome {
                 Ok(instances) => {
                     success_count += 1;
                     for inst in instances {
@@ -108,11 +138,11 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                 Err(e) => {
                     log::warn!(
                         "服务发现客户端 [id={}] 获取服务 [service={}] 实例失败: {:?}",
-                        client.client_id(),
+                        id,
                         service_name,
                         e
                     );
-                    errors.push(format!("{}: {:?}", client.client_name(), e));
+                    errors.push(format!("{}: {:?}", name, e));
                 }
             }
         }
@@ -172,7 +202,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
     ) -> Result<()> {
         use futures::future::join_all;
         use parking_lot::Mutex;
-        use tokio::time::{Duration, timeout};
+        use tokio::time::timeout;
 
         let clients = self.clients.load_full();
         let clients_len = clients.len();
@@ -185,7 +215,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             .map(|client| {
                 let svc = service_name.to_string();
                 async move {
-                    match timeout(Duration::from_secs(1), client.get_instances(&svc)).await {
+                    match timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(&svc)).await {
                         Ok(Ok(insts)) => insts,
                         _ => vec![],
                     }
