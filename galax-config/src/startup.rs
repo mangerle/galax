@@ -562,6 +562,7 @@ impl GatewayConfig {
         self.validate_tls()?;
         self.validate_observability()?;
         self.ensure_no_port_conflict()?;
+        self.validate_console()?;
         Ok(())
     }
 
@@ -659,6 +660,38 @@ impl GatewayConfig {
     fn ensure_no_port_conflict(&self) -> anyhow::Result<()> {
         if self.http.enabled && self.tls.enabled && self.http.port == self.tls.port {
             anyhow::bail!("http.port ({}) 不能与 tls.port 相同", self.http.port);
+        }
+        Ok(())
+    }
+
+    /// 控制台端口校验:启用时端口非零且不与业务/可观测性端口冲突。
+    ///
+    /// console 服务延迟绑定端口(须等 config_store 就绪后 `TcpListener::bind`),
+    /// 冲突不会在启动期立即暴露,而是运行期 `AddrInUse`;此处提前校验,把问题前置到启动期。
+    fn validate_console(&self) -> anyhow::Result<()> {
+        if !self.console.enabled {
+            return Ok(());
+        }
+        if self.console.port == 0 {
+            anyhow::bail!("console.port 不能为 0");
+        }
+        if self.http.enabled && self.console.port == self.http.port {
+            anyhow::bail!(
+                "console.port ({}) 不能与 http.port 相同",
+                self.console.port
+            );
+        }
+        if self.tls.enabled && self.console.port == self.tls.port {
+            anyhow::bail!(
+                "console.port ({}) 不能与 tls.port 相同",
+                self.console.port
+            );
+        }
+        if self.observability.enabled && self.console.port == self.observability.port {
+            anyhow::bail!(
+                "console.port ({}) 不能与 observability.port 相同",
+                self.console.port
+            );
         }
         Ok(())
     }
@@ -835,5 +868,39 @@ mod tests {
         "#;
         let cfg: FileLogConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(cfg.max_files, 10);
+    }
+
+    #[test]
+    fn test_validate_rejects_console_zero_port() {
+        let mut cfg = cfg_with_port(8000);
+        cfg.console.enabled = true;
+        cfg.console.port = 0;
+        let err = cfg.validate().expect_err("console.port=0 应校验失败");
+        assert!(
+            format!("{:?}", err).contains("console.port"),
+            "错误信息应提示 console.port,实际:{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_console_http_port_conflict() {
+        let mut cfg = cfg_with_port(8000);
+        cfg.console.enabled = true;
+        cfg.console.port = 8000;
+        let err = cfg.validate().expect_err("console.port 与 http.port 冲突应校验失败");
+        assert!(
+            format!("{:?}", err).contains("console.port"),
+            "错误信息应提示 console.port,实际:{}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_accepts_console_distinct_port() {
+        let mut cfg = cfg_with_port(8000);
+        cfg.console.enabled = true;
+        cfg.console.port = 9001;
+        assert!(cfg.validate().is_ok(), "console 独立端口应通过校验");
     }
 }
