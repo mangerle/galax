@@ -69,29 +69,16 @@ impl MethodDispatcher {
                 id,
                 json!({ "completion": { "values": [], "total": 0 } }),
             )),
-            method::SAMPLING_CREATE_MESSAGE => {
-                if id.is_none() {
-                    DispatchOutcome::Accepted
-                } else {
-                    DispatchOutcome::Error(JsonRpcError::new(
-                        id,
-                        error_code::METHOD_NOT_FOUND,
-                        "sampling/createMessage 暂不支持",
-                    ))
-                }
-            }
-            _ => {
-                if id.is_none() {
-                    // Notification (无 id 请求) 服务端绝不回包 (§3.4)
-                    DispatchOutcome::Accepted
-                } else {
-                    DispatchOutcome::Error(JsonRpcError::new(
-                        id,
-                        error_code::METHOD_NOT_FOUND,
-                        format!("未知方法: {}", request.method),
-                    ))
-                }
-            }
+            method::SAMPLING_CREATE_MESSAGE => dispatch_error(
+                id,
+                error_code::METHOD_NOT_FOUND,
+                "sampling/createMessage 暂不支持",
+            ),
+            _ => dispatch_error(
+                id,
+                error_code::METHOD_NOT_FOUND,
+                format!("未知方法: {}", request.method),
+            ),
         }
     }
 }
