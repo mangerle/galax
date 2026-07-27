@@ -99,8 +99,7 @@ fn setup_console(
     let svc = galax_console_server::ConsoleService::new(
         gateway.clone(),
         system_info,
-        config.console.accounts.clone(),
-        config.console.effective_jwt_secret(),
+        config.console.jwt_secret.clone(),
     );
     server.add_service(svc);
     Ok(())

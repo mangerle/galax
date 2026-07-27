@@ -397,4 +397,9 @@ impl ConfigStore for MysqlConfigStore {
         tx.commit().await.context("提交配置写事务失败")?;
         Ok(())
     }
+
+    // upsert_user / delete_user 不覆写:用户管理为低频操作,统一走 trait 默认实现
+    // (委托 modify_all),由 modify_all 内的 config.validate() 保证"至少一个 admin"
+    // 等跨实体约束在 File/Nacos/MySQL 三后端一致生效。行级 inner 方法仍由
+    // save_config_inner 全量写回时复用。
 }

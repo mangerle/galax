@@ -1,5 +1,6 @@
 use galax_common::{
     HeaderMatch, Predicates, RegexSpec, RouteDefinition, TimeoutConfig, UpstreamTarget,
+    UserDefinition, UserRole,
 };
 use galax_config::UpstreamProtocol;
 use regex::Regex;
@@ -460,19 +461,71 @@ pub struct LoginResponse {
 pub struct UserInfo {
     pub username: String,
     pub display_name: String,
-    /// 账户类型,当前固定 "admin"。
+    /// 账户类型:"admin" 或 "user"。
     pub r#type: String,
     pub avatar_url: String,
 }
 
 impl UserInfo {
-    /// 根据用户名构造用户信息(displayName 取用户名,头像用 dicebear 生成)。
-    pub fn from_username(username: &str) -> Self {
+    /// 根据用户名与角色构造用户信息(displayName 取用户名,头像用 dicebear 生成)。
+    pub fn from_username_and_role(username: &str, role: UserRole) -> Self {
         Self {
             username: username.to_string(),
             display_name: username.to_string(),
-            r#type: "admin".to_string(),
+            r#type: match role {
+                UserRole::Admin => "admin",
+                UserRole::User => "user",
+            }
+            .to_string(),
             avatar_url: format!("https://api.dicebear.com/7.x/bottts/svg?seed={}", username),
+        }
+    }
+}
+
+// ==================== 用户管理 DTO ====================
+
+/// 首次初始化请求:设置首个管理员用户名与密码。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupRequest {
+    pub username: String,
+    pub password: String,
+}
+
+/// 创建用户请求。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateUserRequest {
+    pub username: String,
+    pub password: String,
+    pub role: UserRole,
+}
+
+/// 更新用户请求(密码与角色均可选,至少填一项)。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateUserRequest {
+    pub password: Option<String>,
+    pub role: Option<UserRole>,
+}
+
+/// 用户列表展示视图(不含 password_hash)。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserView {
+    pub username: String,
+    pub role: UserRole,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl UserView {
+    pub fn from_def(u: &UserDefinition) -> Self {
+        Self {
+            username: u.username.clone(),
+            role: u.role,
+            created_at: u.created_at,
+            updated_at: u.updated_at,
         }
     }
 }

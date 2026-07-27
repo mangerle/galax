@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
-use galax_config::{ConfigStore, ConsoleAccount};
+use crate::handlers::common::LoginRateLimiter;
+use galax_config::ConfigStore;
 use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
 use crate::router::build_app_router;
 
@@ -166,10 +168,12 @@ pub struct AppState {
     pub gateway: Arc<Gateway>,
     /// 负载均衡器注册表,供控制台查询运行时实时服务实例。
     pub lb_registry: Arc<LoadBalancerRegistry>,
-    /// 控制台登录账户列表(已应用默认账户回落)。
-    pub accounts: Vec<ConsoleAccount>,
     /// JWT 签名安全密钥字节序列
     pub jwt_secret: Vec<u8>,
+    /// 登录失败限流器(按用户名,防暴力破解)
+    pub(crate) login_limiter: LoginRateLimiter,
+    /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
+    pub(crate) setup_semaphore: Arc<Semaphore>,
 }
 
 // 统一 API 响应包装
@@ -195,7 +199,6 @@ impl<T> ApiResponse<T> {
 async fn start_console_server(
     config_store: Arc<dyn ConfigStore>,
     system_info: SystemInfo,
-    accounts: Vec<ConsoleAccount>,
     jwt_secret: String,
     gateway: Arc<Gateway>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -203,25 +206,21 @@ async fn start_console_server(
     let port = system_info.console_port;
     log::info!("正在初始化控制台后台 API 并读取配置源...");
 
-    let accounts = if accounts.is_empty() {
-        log::warn!(
-            "控制台未配置账户,使用内置默认账户 admin/admin123,请尽快在配置文件中设置自定义账户"
-        );
-        vec![ConsoleAccount {
-            username: "admin".to_string(),
-            password: "admin123".to_string(),
-        }]
-    } else {
-        accounts
-    };
+    // jwt_secret 为 base64 编码,解码后用作 JWT HMAC 签名密钥字节。
+    // 合法性已在启动期 validate_console 校验,此处解码失败属防御性处理。
+    use base64::Engine;
+    let jwt_secret_bytes = base64::engine::general_purpose::STANDARD
+        .decode(jwt_secret.trim())
+        .map_err(|e| format!("console.jwt_secret base64 解码失败: {e}"))?;
 
     let state = Arc::new(AppState {
         config_store,
         system_info: Arc::new(system_info),
         gateway,
         lb_registry,
-        accounts,
-        jwt_secret: jwt_secret.into_bytes(),
+        jwt_secret: jwt_secret_bytes,
+        login_limiter: LoginRateLimiter::new(),
+        setup_semaphore: Arc::new(Semaphore::new(1)),
     });
 
     let app = build_app_router(state);
@@ -239,21 +238,14 @@ async fn start_console_server(
 pub struct ConsoleService {
     gateway: Arc<Gateway>,
     system_info: SystemInfo,
-    accounts: Vec<ConsoleAccount>,
     jwt_secret: String,
 }
 
 impl ConsoleService {
-    pub fn new(
-        gateway: Arc<Gateway>,
-        system_info: SystemInfo,
-        accounts: Vec<ConsoleAccount>,
-        jwt_secret: String,
-    ) -> Self {
+    pub fn new(gateway: Arc<Gateway>, system_info: SystemInfo, jwt_secret: String) -> Self {
         Self {
             gateway,
             system_info,
-            accounts,
             jwt_secret,
         }
     }
@@ -284,7 +276,6 @@ impl pingora::services::Service for ConsoleService {
             res = start_console_server(
                 store,
                 self.system_info.clone(),
-                self.accounts.clone(),
                 self.jwt_secret.clone(),
                 self.gateway.clone(),
             ) => {

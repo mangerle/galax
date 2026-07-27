@@ -9,13 +9,21 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::bail;
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
+};
 
 use crate::service::ApiResponse;
 
 /// 业务冲突标记错误(重复创建、引用约束等)。
 /// 在 modify_all 闭包内以 `anyhow::bail!(ConflictErr(..))` 抛出,
-/// 由 [`map_store_err`] 精确 downcast 后映射为 400。
+/// 由 [`map_store_err`] 精确 downcast 后映射为 409 Conflict。
 #[derive(Debug)]
 pub(crate) struct ConflictErr(pub(crate) String);
 
@@ -43,7 +51,7 @@ impl std::error::Error for NotFoundErr {}
 /// 其余(语义校验失败 / IO 失败等) -> 500。
 pub(crate) fn map_store_err(e: anyhow::Error) -> Response {
     if let Some(c) = e.downcast_ref::<ConflictErr>() {
-        return bad_request(c.0.clone());
+        return error_response(StatusCode::CONFLICT, 409, c.0.clone());
     }
     if let Some(n) = e.downcast_ref::<NotFoundErr>() {
         return not_found(n.0.clone());
@@ -168,7 +176,7 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
 #[derive(Clone)]
 pub struct CurrentUser {
     pub username: String,
-    pub token: String,
+    pub role: galax_common::UserRole,
 }
 
 /// 会话有效期:勾选"自动登录"为 7 天,否则为 1 小时。
@@ -210,4 +218,122 @@ pub(crate) fn not_found(message: impl Into<String>) -> Response {
 
 pub(crate) fn internal_server_error(message: impl Into<String>) -> Response {
     error_response(StatusCode::INTERNAL_SERVER_ERROR, 500, message)
+}
+
+// ==================== 密码哈希与校验工具 ====================
+//
+// 以下工具供 auth.rs(登录/初始化)与 users.rs(用户 CRUD)共用,
+// 集中在此避免 argon2 逻辑分散。
+
+/// 用 argon2id 哈希密码,返回 PHC 编码字符串(含 per-user salt)。
+pub(crate) fn hash_password(password: &str) -> anyhow::Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!("密码哈希失败: {e:?}"))?;
+    Ok(hash.to_string())
+}
+
+/// 用 argon2id 验证密码与 PHC 哈希是否匹配。
+pub(crate) fn verify_password(password: &str, phc: &str) -> bool {
+    let parsed = match PasswordHash::new(phc) {
+        Ok(h) => h,
+        Err(_) => return false,
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+/// 密码强度校验:≥8 位且同时含字母与数字。
+pub(crate) fn validate_password_strength(password: &str) -> anyhow::Result<()> {
+    if password.len() < 8 {
+        bail!("密码长度至少 8 位");
+    }
+    if !password.chars().any(|c| c.is_alphabetic()) || !password.chars().any(|c| c.is_numeric()) {
+        bail!("密码必须同时包含字母和数字");
+    }
+    Ok(())
+}
+
+/// 用户名格式校验:3-32 位,仅含 a-zA-Z0-9_-。
+pub(crate) fn validate_username_format(username: &str) -> anyhow::Result<()> {
+    if !(3..=32).contains(&username.len()) {
+        bail!("用户名长度须为 3-32 位");
+    }
+    if !username
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        bail!("用户名只能包含字母、数字、下划线和中划线");
+    }
+    Ok(())
+}
+
+/// 当前 Unix 秒时间戳。
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+// ==================== 登录限流 ====================
+
+/// 登录失败限流器:按用户名限制滑动窗口内连续失败次数,防暴力破解。
+/// 成功登录后清除记录。阈值 30 次/5 分钟。
+pub(crate) struct LoginRateLimiter {
+    attempts: Mutex<HashMap<String, Vec<Instant>>>,
+    max_attempts: usize,
+    window: Duration,
+}
+
+/// 最多追踪的用户名数,超限即清理过期条目,防止攻击者用大量一次性随机用户名
+/// 轰炸登录接口导致 HashMap 无限膨胀。
+const MAX_TRACKED_USERS: usize = 8192;
+
+impl LoginRateLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            attempts: Mutex::new(HashMap::new()),
+            max_attempts: 30,
+            window: Duration::from_secs(300),
+        }
+    }
+
+    /// 检查该用户名是否已被限流(不记录本次尝试)。
+    pub(crate) fn is_limited(&self, username: &str) -> bool {
+        let mut map = self.attempts.lock().unwrap();
+        let now = Instant::now();
+        let entries = map.entry(username.to_string()).or_default();
+        entries.retain(|t| now.duration_since(*t) < self.window);
+        entries.len() >= self.max_attempts
+    }
+
+    /// 记录一次失败尝试。
+    pub(crate) fn record_failure(&self, username: &str) {
+        let mut map = self.attempts.lock().unwrap();
+        let now = Instant::now();
+        // 防内存膨胀:追踪用户名超阈值时清理过期条目;若仍超限(近期条目过多)则整表重置。
+        // 按用户名限流对"大量不同用户名"攻击本就无效,整表重置不影响正常用户的
+        // 单账户限流,仅用以封顶内存占用。
+        if map.len() > MAX_TRACKED_USERS {
+            map.retain(|_, entries| {
+                entries.retain(|t| now.duration_since(*t) < self.window);
+                !entries.is_empty()
+            });
+            if map.len() > MAX_TRACKED_USERS {
+                map.clear();
+            }
+        }
+        let entries = map.entry(username.to_string()).or_default();
+        entries.retain(|t| now.duration_since(*t) < self.window);
+        entries.push(now);
+    }
+
+    /// 成功登录后清除该用户名的失败记录。
+    pub(crate) fn clear(&self, username: &str) {
+        let mut map = self.attempts.lock().unwrap();
+        map.remove(username);
+    }
 }

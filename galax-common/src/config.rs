@@ -43,6 +43,45 @@ pub struct DomainConfig {
     pub https_mode: HttpsMode,
 }
 
+/// 用户角色
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserRole {
+    /// 管理员:可管理用户 + 全部业务配置
+    Admin,
+    /// 普通用户:仅业务配置,不能 CRUD 用户
+    User,
+}
+
+/// 控制台用户定义
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserDefinition {
+    /// 用户名(唯一键,匹配 ^[a-zA-Z0-9_-]{3,32}$)
+    pub username: String,
+    /// 角色
+    pub role: UserRole,
+    /// argon2id PHC 编码字符串(含 per-user salt + 代价参数)。
+    /// 示例:$argon2id$v=19$m=19456,t=2,p=1$<base64-salt>$<base64-hash>
+    pub password_hash: String,
+    /// 创建时间(Unix 秒)
+    pub created_at: i64,
+    /// 最后修改密码时间(Unix 秒)
+    pub updated_at: i64,
+}
+
+/// 手写 Debug:password_hash 输出 `******`,避免哈希值进日志(最小披露原则)。
+impl std::fmt::Debug for UserDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserDefinition")
+            .field("username", &self.username)
+            .field("role", &self.role)
+            .field("password_hash", &"******")
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 /// 动态配置内容视图。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DynamicConfig {
@@ -70,6 +109,10 @@ pub struct DynamicConfig {
     /// 服务发现源列表(静态/Nacos),随动态配置热更新,详见 docs/discovery_design.md。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovery_sources: Vec<DiscoveryConfig>,
+    /// 控制台用户列表(随动态配置热更新)。
+    /// 为空表示未初始化,控制台进入首次引导流程(见 docs/console_auth_design.md)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<UserDefinition>,
 }
 
 /// MCP 全局配置。
@@ -205,6 +248,7 @@ impl DynamicConfig {
         validate_domains(&self.domains, &cert_ids)?;
         validate_mcp(&self.mcp, &self.mcp_services, &self.services)?;
         validate_discovery_sources(&self.discovery_sources)?;
+        validate_users(&self.users)?;
         Ok(())
     }
 }
@@ -438,6 +482,57 @@ fn validate_discovery_sources(sources: &[DiscoveryConfig]) -> Result<()> {
     Ok(())
 }
 
+/// 用户名格式校验:3-32 位,仅含 a-zA-Z0-9_-。
+fn is_valid_username(username: &str) -> bool {
+    let len = username.len();
+    if !(3..=32).contains(&len) {
+        return false;
+    }
+    username
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// argon2 PHC 格式轻量校验:以 `$argon2` 开头且至少含算法段与一段后续内容。
+/// 不引入 argon2 依赖;真正的 PHC 解析由控制台 `verify_password` 兜底,
+/// 此处仅拦截空串与明显非 argon2 哈希(如误填的明文密码)。
+fn is_valid_phc(phc: &str) -> bool {
+    phc.starts_with("$argon2") && phc.matches('$').count() >= 2
+}
+
+/// 跨实体用户校验:username 格式 + 唯一性 + 至少一个 admin + password_hash 非空。
+fn validate_users(users: &[UserDefinition]) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(users.len());
+    let mut has_admin = false;
+    for u in users {
+        if !is_valid_username(&u.username) {
+            bail!(
+                "用户名 [{}] 非法:须为 3-32 位字母、数字、下划线或中划线",
+                u.username
+            );
+        }
+        if u.password_hash.is_empty() {
+            bail!("用户 [{}] 的 password_hash 不能为空", u.username);
+        }
+        if !is_valid_phc(&u.password_hash) {
+            bail!(
+                "用户 [{}] 的 password_hash 不是合法的 argon2 PHC 格式(应以 $argon2 开头)",
+                u.username
+            );
+        }
+        if !seen.insert(u.username.as_str()) {
+            bail!("用户名重复: {}", u.username);
+        }
+        if u.role == UserRole::Admin {
+            has_admin = true;
+        }
+    }
+    if !users.is_empty() && !has_admin {
+        bail!("用户列表非空时至少需要一个 admin 角色用户");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,5 +622,59 @@ mod tests {
 
         let parsed: DynamicConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.mcp.path_prefix, "/custom-mcp");
+    }
+
+    /// 构造测试用 UserDefinition。
+    fn user(name: &str, role: UserRole, phc: &str) -> UserDefinition {
+        UserDefinition {
+            username: name.to_string(),
+            role,
+            password_hash: phc.to_string(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn is_valid_phc_accepts_argon2_prefix() {
+        // 合法 PHC
+        assert!(is_valid_phc("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$hGFhZG"));
+        // 宽松:算法段 + 至少一段后续(测试占位值也能通过)
+        assert!(is_valid_phc("$argon2id$test"));
+        // 非法:空、明文、仅算法段
+        assert!(!is_valid_phc(""));
+        assert!(!is_valid_phc("plaintext-password"));
+        assert!(!is_valid_phc("$argon2id"));
+    }
+
+    #[test]
+    fn validate_users_requires_at_least_one_admin() {
+        // 空列表合法(未初始化状态)
+        assert!(validate_users(&[]).is_ok());
+        // 单 admin 合法
+        assert!(validate_users(&[user("admin", UserRole::Admin, "$argon2id$v=19$x$s")]).is_ok());
+        // 非空但无 admin -> 拒绝
+        let err = validate_users(&[user("user1", UserRole::User, "$argon2id$v=19$x$s")])
+            .expect_err("非空用户列表无 admin 应拒绝");
+        assert!(format!("{err:?}").contains("admin"), "实际: {err:?}");
+        // 重复 username -> 拒绝
+        let err = validate_users(&[
+            user("admin", UserRole::Admin, "$argon2id$v=19$x$s"),
+            user("admin", UserRole::User, "$argon2id$v=19$y$s"),
+        ])
+        .expect_err("重复用户名应拒绝");
+        assert!(format!("{err:?}").contains("重复"), "实际: {err:?}");
+    }
+
+    #[test]
+    fn validate_users_rejects_bad_password_hash() {
+        // 空 password_hash -> 拒绝
+        let err = validate_users(&[user("admin", UserRole::Admin, "")])
+            .expect_err("空 password_hash 应拒绝");
+        assert!(format!("{err:?}").contains("password_hash"), "实际: {err:?}");
+        // 非 argon2 前缀(如误填明文) -> 拒绝
+        let err = validate_users(&[user("admin", UserRole::Admin, "plaintext123")])
+            .expect_err("非 argon2 的 password_hash 应拒绝");
+        assert!(format!("{err:?}").contains("argon2"), "实际: {err:?}");
     }
 }

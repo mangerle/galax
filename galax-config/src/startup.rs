@@ -278,15 +278,6 @@ pub struct ObservabilityConfig {
     pub health_path: String,
 }
 
-/// 控制台登录账户。本地单机体验场景,密码以明文形式配置在静态 yaml 中。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConsoleAccount {
-    /// 用户名。
-    pub username: String,
-    /// 明文密码。
-    pub password: String,
-}
-
 /// 控制台管理服务配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminConsoleConfig {
@@ -298,35 +289,15 @@ pub struct AdminConsoleConfig {
     #[serde(default = "AdminConsoleConfig::default_port")]
     pub port: u16,
 
-    /// 控制台登录账户列表。未配置时回落到内置默认账户 admin/admin123(启动时日志告警)。
+    /// JWT 签名密钥。启用控制台时必填,长度须 ≥32 字节(HS256 安全强度)。
+    /// 多节点高可用时各节点必须配置同一值。由用户自行生成随机密钥并填入。
     #[serde(default)]
-    pub accounts: Vec<ConsoleAccount>,
-
-    /// JWT 签名密钥(可选)。配置多节点高可用时请在各节点配置统一密钥；未配置时回落到统一的默认安全密钥。
-    #[serde(default)]
-    pub jwt_secret: Option<String>,
+    pub jwt_secret: String,
 }
 
 impl AdminConsoleConfig {
     fn default_port() -> u16 {
         9001
-    }
-
-    /// 控制台未显式配置 jwt_secret 时的默认统一安全密钥（集群各节点统一，256-bit 高熵字符）
-    pub const DEFAULT_JWT_SECRET: &'static str =
-        "7f8e3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f";
-
-    /// 获取有效的 JWT 签名密钥（若未配置或为空，打印警告并回落到默认统一密钥）
-    pub fn effective_jwt_secret(&self) -> String {
-        match &self.jwt_secret {
-            Some(secret) if !secret.trim().is_empty() => secret.clone(),
-            _ => {
-                log::warn!(
-                    "控制台未显式配置 jwt_secret，将使用默认安全密钥，生产环境请在配置文件中配置自定义 jwt_secret"
-                );
-                Self::DEFAULT_JWT_SECRET.to_string()
-            }
-        }
     }
 }
 
@@ -335,8 +306,7 @@ impl Default for AdminConsoleConfig {
         Self {
             enabled: false,
             port: Self::default_port(),
-            accounts: Vec::new(),
-            jwt_secret: None,
+            jwt_secret: String::new(),
         }
     }
 }
@@ -675,17 +645,28 @@ impl GatewayConfig {
         if self.console.port == 0 {
             anyhow::bail!("console.port 不能为 0");
         }
-        if self.http.enabled && self.console.port == self.http.port {
+        // jwt_secret 必填:base64 编码,解码后须 ≥32 字节(HS256 安全强度)。
+        // 多节点部署各节点必须配置同一值。由用户自行生成随机密钥并填入,
+        // 如 `openssl rand -base64 32`(生成 32 字节随机数的 base64 编码)。
+        let jwt_secret = self.console.jwt_secret.trim();
+        if jwt_secret.is_empty() {
+            anyhow::bail!("console.jwt_secret 不能为空,请配置一个 base64 编码的 ≥32 字节随机密钥");
+        }
+        use base64::Engine;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(jwt_secret)
+            .map_err(|e| anyhow::anyhow!("console.jwt_secret 不是合法的 base64: {e}"))?;
+        if decoded.len() < 32 {
             anyhow::bail!(
-                "console.port ({}) 不能与 http.port 相同",
-                self.console.port
+                "console.jwt_secret 解码后长度不足:须 ≥32 字节(当前 {}),请配置一个更长的随机密钥",
+                decoded.len()
             );
         }
+        if self.http.enabled && self.console.port == self.http.port {
+            anyhow::bail!("console.port ({}) 不能与 http.port 相同", self.console.port);
+        }
         if self.tls.enabled && self.console.port == self.tls.port {
-            anyhow::bail!(
-                "console.port ({}) 不能与 tls.port 相同",
-                self.console.port
-            );
+            anyhow::bail!("console.port ({}) 不能与 tls.port 相同", self.console.port);
         }
         if self.observability.enabled && self.console.port == self.observability.port {
             anyhow::bail!(
@@ -717,7 +698,11 @@ mod tests {
             timeout: TimeoutConfig::default(),
             log: LogConfig::default(),
             observability: ObservabilityConfig::default(),
-            console: Default::default(),
+            console: AdminConsoleConfig {
+                jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_string(),
+                ..Default::default()
+            },
         }
     }
 
@@ -888,7 +873,9 @@ mod tests {
         let mut cfg = cfg_with_port(8000);
         cfg.console.enabled = true;
         cfg.console.port = 8000;
-        let err = cfg.validate().expect_err("console.port 与 http.port 冲突应校验失败");
+        let err = cfg
+            .validate()
+            .expect_err("console.port 与 http.port 冲突应校验失败");
         assert!(
             format!("{:?}", err).contains("console.port"),
             "错误信息应提示 console.port,实际:{}",
@@ -902,5 +889,46 @@ mod tests {
         cfg.console.enabled = true;
         cfg.console.port = 9001;
         assert!(cfg.validate().is_ok(), "console 独立端口应通过校验");
+    }
+
+    #[test]
+    fn test_validate_rejects_empty_jwt_secret_when_enabled() {
+        let mut cfg = cfg_with_port(8000);
+        cfg.console.enabled = true;
+        cfg.console.port = 9001;
+        cfg.console.jwt_secret = String::new();
+        let err = cfg.validate().expect_err("空 jwt_secret 应校验失败");
+        assert!(
+            format!("{err:?}").contains("jwt_secret"),
+            "期望错误信息提示 jwt_secret,实际: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_base64_jwt_secret() {
+        let mut cfg = cfg_with_port(8000);
+        cfg.console.enabled = true;
+        cfg.console.port = 9001;
+        // 含空格与非法字符,非合法 base64
+        cfg.console.jwt_secret = "not valid base64 !!!".to_string();
+        let err = cfg.validate().expect_err("非法 base64 的 jwt_secret 应校验失败");
+        assert!(
+            format!("{err:?}").contains("base64"),
+            "期望错误信息提示 base64,实际: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_short_jwt_secret() {
+        let mut cfg = cfg_with_port(8000);
+        cfg.console.enabled = true;
+        cfg.console.port = 9001;
+        // 合法 base64 但解码后仅 9 字节(<32)
+        cfg.console.jwt_secret = "0123456789ab".to_string();
+        let err = cfg.validate().expect_err("解码后 <32 字节的 jwt_secret 应校验失败");
+        assert!(
+            format!("{err:?}").contains("32"),
+            "期望错误信息提示长度不足,实际: {err:?}"
+        );
     }
 }

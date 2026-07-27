@@ -23,7 +23,7 @@ macro_rules! load_config_or_err {
 
 mod auth;
 mod certificate;
-mod common;
+pub(crate) mod common;
 mod discovery;
 mod domain;
 mod mcp;
@@ -31,6 +31,7 @@ mod metrics;
 mod plugin;
 mod route;
 mod service;
+mod users;
 
 pub use auth::*;
 pub use certificate::*;
@@ -42,3 +43,4 @@ pub use metrics::*;
 pub use plugin::*;
 pub use route::*;
 pub use service::*;
+pub use users::*;

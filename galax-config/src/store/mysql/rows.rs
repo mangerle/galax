@@ -5,7 +5,7 @@ use sqlx::FromRow;
 
 use galax_common::{
     CertificateConfig, DiscoveryConfig, DomainConfig, McpServiceConfig, OpenapiConfig,
-    OpenapiLocation, PluginDefinition, RouteDefinition, ServiceConfig,
+    OpenapiLocation, PluginDefinition, RouteDefinition, ServiceConfig, UserDefinition,
 };
 
 /// 结构体序列化为 JSON 字符串,存入 TEXT 列。
@@ -264,5 +264,27 @@ impl DiscoverySourceRow {
     pub(crate) fn into_def(self) -> Result<DiscoveryConfig> {
         serde_json::from_str::<DiscoveryConfig>(&self.config)
             .with_context(|| format!("反序列化发现源 [{}] 的 config 失败", self.id))
+    }
+}
+
+/// 用户行 ↔ [`UserDefinition`] 映射。
+#[derive(FromRow)]
+pub(crate) struct UserRow {
+    pub(crate) username: String,
+    pub(crate) role: String,
+    pub(crate) password_hash: String,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+impl UserRow {
+    pub(crate) fn into_def(self) -> Result<UserDefinition> {
+        Ok(UserDefinition {
+            username: self.username,
+            role: varchar_to_enum(&self.role, "users.role")?,
+            password_hash: self.password_hash,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
     }
 }

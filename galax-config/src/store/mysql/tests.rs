@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::*;
 use galax_common::{
     CertificateConfig, DomainConfig, HttpsMode, McpServiceConfig, OpenapiConfig, OpenapiLocation,
-    PluginDefinition, RouteDefinition, ServiceConfig, UpstreamProtocol,
+    PluginDefinition, RouteDefinition, ServiceConfig, UpstreamProtocol, UserDefinition, UserRole,
 };
 
 /// 格式化为合法 mysql:// 带有可解析的主机/端口与简单密码。
@@ -56,6 +56,10 @@ async fn setup() -> Option<MysqlConfigStore> {
         .await
         .ok()?;
     sqlx::query("DELETE FROM discovery_sources")
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    sqlx::query("DELETE FROM users")
         .execute(&mut *tx)
         .await
         .ok()?;
@@ -168,6 +172,7 @@ async fn test_mysql_load_config_empty_store() {
     assert_eq!(config.mcp.path_prefix, "/mcp");
     assert!(config.mcp_services.is_empty());
     assert!(config.discovery_sources.is_empty());
+    assert!(config.users.is_empty());
 }
 
 #[tokio::test]
@@ -187,6 +192,13 @@ async fn test_mysql_modify_all_roundtrip() {
                 .push(domain("api.example.com", Some("cert1")));
             config.mcp.path_prefix = "/mcp-v2".to_string();
             config.mcp_services.push(mcp_service("petstore"));
+            config.users.push(UserDefinition {
+                username: "admin".to_string(),
+                role: UserRole::Admin,
+                password_hash: "$argon2id$test".to_string(),
+                created_at: 1000,
+                updated_at: 1000,
+            });
             Ok(())
         }))
         .await
@@ -206,6 +218,9 @@ async fn test_mysql_modify_all_roundtrip() {
     assert_eq!(loaded.mcp.path_prefix, "/mcp-v2");
     assert_eq!(loaded.mcp_services.len(), 1);
     assert_eq!(loaded.mcp_services[0].id, "petstore");
+    assert_eq!(loaded.users.len(), 1);
+    assert_eq!(loaded.users[0].username, "admin");
+    assert_eq!(loaded.users[0].role, UserRole::Admin);
 
     let version: i64 =
         sqlx::query_scalar("SELECT version FROM config_meta WHERE meta_key = 'global'")
@@ -550,4 +565,114 @@ async fn test_mysql_new_invalid_url_fails() {
         format!("{:?}", err).contains("连接 MySQL 配置库失败"),
         "期望含脱敏后的连接提示,实际为: {err:?}"
     );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mysql_user_crud() {
+    let _guard = DB_LOCK.lock();
+    let Some(store) = setup().await else { return };
+
+    // 新增用户
+    let is_new = store
+        .upsert_user(UserDefinition {
+            username: "admin".to_string(),
+            role: UserRole::Admin,
+            password_hash: "$argon2id$v=19$test".to_string(),
+            created_at: 1000,
+            updated_at: 1000,
+        })
+        .await
+        .expect("upsert_user 应成功");
+    assert!(is_new, "首次 upsert 应为新增");
+
+    let loaded = store.load_config().await.expect("读取配置应成功");
+    assert_eq!(loaded.users.len(), 1);
+    assert_eq!(loaded.users[0].username, "admin");
+    assert_eq!(loaded.users[0].role, UserRole::Admin);
+
+    // 更新用户(改密码,保持 admin 角色)
+    let is_new_2 = store
+        .upsert_user(UserDefinition {
+            username: "admin".to_string(),
+            role: UserRole::Admin,
+            password_hash: "$argon2id$v=19$new".to_string(),
+            created_at: 1000,
+            updated_at: 2000,
+        })
+        .await
+        .expect("二次 upsert 应成功");
+    assert!(!is_new_2, "二次 upsert 应为更新");
+
+    let loaded = store.load_config().await.expect("读取配置应成功");
+    assert_eq!(loaded.users.len(), 1);
+    assert_eq!(loaded.users[0].role, UserRole::Admin);
+    assert_eq!(loaded.users[0].password_hash, "$argon2id$v=19$new");
+    assert_eq!(loaded.users[0].updated_at, 2000);
+
+    // 把唯一 admin 降级为 user 应被 validate 拒绝(users 非空时至少一个 admin)
+    let err = store
+        .upsert_user(UserDefinition {
+            username: "admin".to_string(),
+            role: UserRole::User,
+            password_hash: "$argon2id$v=19$new".to_string(),
+            created_at: 1000,
+            updated_at: 2000,
+        })
+        .await
+        .expect_err("降级唯一 admin 应被校验拒绝");
+    assert!(
+        format!("{err:?}").contains("admin"),
+        "期望错误信息提示至少一个 admin,实际: {err:?}"
+    );
+
+    // 新增第二个用户(普通 user)
+    store
+        .upsert_user(UserDefinition {
+            username: "viewer".to_string(),
+            role: UserRole::User,
+            password_hash: "$argon2id$v=19$viewer".to_string(),
+            created_at: 3000,
+            updated_at: 3000,
+        })
+        .await
+        .unwrap();
+
+    let loaded = store.load_config().await.expect("读取配置应成功");
+    assert_eq!(loaded.users.len(), 2);
+
+    // 删除非最后一个 admin 的用户(viewer)应成功
+    store.delete_user("viewer").await.expect("删除应成功");
+    let loaded = store.load_config().await.expect("读取配置应成功");
+    assert_eq!(loaded.users.len(), 1);
+    assert_eq!(loaded.users[0].username, "admin");
+
+    // 删除最后一个 admin 应被 validate 拒绝(users 非空时至少一个 admin)
+    let err = store
+        .delete_user("admin")
+        .await
+        .expect_err("删除最后一个 admin 应被校验拒绝");
+    assert!(
+        format!("{err:?}").contains("admin"),
+        "期望错误信息提示至少一个 admin,实际: {err:?}"
+    );
+
+    // 新增第二个 admin 后,删除原 admin 应成功(仍保留 admin)
+    store
+        .upsert_user(UserDefinition {
+            username: "temp".to_string(),
+            role: UserRole::Admin,
+            password_hash: "$argon2id$v=19$temp".to_string(),
+            created_at: 4000,
+            updated_at: 4000,
+        })
+        .await
+        .unwrap();
+    store
+        .delete_user("admin")
+        .await
+        .expect("删除 admin 应成功(仍有 temp admin)");
+    let loaded = store.load_config().await.expect("读取配置应成功");
+    assert_eq!(loaded.users.len(), 1);
+    assert_eq!(loaded.users[0].username, "temp");
 }

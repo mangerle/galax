@@ -12,8 +12,8 @@ pub mod upstream;
 
 pub use config::{
     CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig, McpServiceConfig,
-    OpenapiConfig, OpenapiLocation, validate_certificate_entity, validate_domain_entity,
-    validate_mcp_entity, validate_route_entity,
+    OpenapiConfig, OpenapiLocation, UserDefinition, UserRole, validate_certificate_entity,
+    validate_domain_entity, validate_mcp_entity, validate_route_entity,
 };
 pub use discovery::{DiscoveryConfig, ServiceInstance};
 pub use mcp::{

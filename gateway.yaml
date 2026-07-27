@@ -91,11 +91,10 @@ observability:
 console:
   enabled: true              # 是否启用控制台页面与API服务
   port: 9001                 # 控制台监听端口
-  # 登录账户列表(明文密码,本地单机场景)。未配置时使用内置默认账户 admin/admin123,
-  # 启动时会在日志中告警,建议尽快配置自定义账户。
-  # accounts:
-  #   - username: admin
-  #     password: your-password
+  # JWT 签名密钥(必填):base64 编码,解码后须 ≥32 字节。多节点部署各节点须配同一值。
+  # 请自行生成随机密钥,如 `openssl rand -base64 32`,将输出填入下方。
+  # 留空或非法将导致网关启动失败。首次启动前请务必配置。
+  jwt_secret: ""
 # 动态配置源规格:支持本地文件(File)与 Nacos 配置中心(Nacos)。
 # 后续可平滑扩展 Etcd 等实现,网关零代码改动。
 dynamic_config:

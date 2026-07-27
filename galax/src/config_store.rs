@@ -207,6 +207,8 @@ fn summarize_events(events: &[ConfigEvent]) -> String {
             ConfigEvent::McpServiceDeleted(_) => "McpServiceDeleted",
             ConfigEvent::DiscoverySourceUpserted(_) => "DiscoverySourceUpserted",
             ConfigEvent::DiscoverySourceDeleted(_) => "DiscoverySourceDeleted",
+            ConfigEvent::UserUpserted(_) => "UserUpserted",
+            ConfigEvent::UserDeleted(_) => "UserDeleted",
             ConfigEvent::FullReload(_) => "FullReload",
         })
         .collect();

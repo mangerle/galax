@@ -9,6 +9,7 @@ use super::rows::*;
 use galax_common::{
     CertificateConfig, DiscoveryConfig, DomainConfig, DynamicConfig, McpGlobalConfig,
     McpServiceConfig, OpenapiLocation, PluginDefinition, RouteDefinition, ServiceConfig,
+    UserDefinition,
 };
 
 /// MCP 远程 OpenAPI 默认刷新间隔(秒)。
@@ -126,6 +127,17 @@ impl MysqlConfigStore {
         .map(DiscoverySourceRow::into_def)
         .collect::<Result<Vec<_>>>()?;
 
+        let users = sqlx::query_as::<_, UserRow>(
+            "SELECT username, role, password_hash, created_at, updated_at
+             FROM users ORDER BY created_at, username",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .context("查询 users 表失败")?
+        .into_iter()
+        .map(UserRow::into_def)
+        .collect::<Result<Vec<_>>>()?;
+
         Ok(DynamicConfig {
             routes,
             global_plugins,
@@ -135,6 +147,7 @@ impl MysqlConfigStore {
             mcp,
             mcp_services,
             discovery_sources,
+            users,
         })
     }
 
@@ -223,6 +236,14 @@ impl MysqlConfigStore {
             .context("清空 discovery_sources 表失败")?;
         for source in &config.discovery_sources {
             Self::upsert_discovery_source_inner(source, tx).await?;
+        }
+
+        sqlx::query("DELETE FROM users")
+            .execute(&mut **tx)
+            .await
+            .context("清空 users 表失败")?;
+        for user in &config.users {
+            Self::upsert_user_inner(user, tx).await?;
         }
 
         Ok(())
@@ -602,5 +623,29 @@ impl MysqlConfigStore {
             .await
             .with_context(|| format!("删除发现源 [{id}] 失败"))?;
         Ok(result.rows_affected() > 0)
+    }
+
+    pub(super) async fn upsert_user_inner(
+        user: &UserDefinition,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
+        let role_str = enum_to_varchar(&user.role, "users.role")?;
+        let result = sqlx::query(
+            "INSERT INTO users (username, role, password_hash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                 role = VALUES(role),
+                 password_hash = VALUES(password_hash),
+                 updated_at = VALUES(updated_at)",
+        )
+        .bind(&user.username)
+        .bind(role_str)
+        .bind(&user.password_hash)
+        .bind(user.created_at)
+        .bind(user.updated_at)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("写入用户 [{}] 失败", user.username))?;
+        Ok(result.rows_affected() == 1)
     }
 }

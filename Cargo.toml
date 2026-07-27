@@ -63,6 +63,7 @@ regex = "1"
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 ureq = "3"
 base64 = "0.22"
+argon2 = { version = "0.5", features = ["rand"] }
 futures = "0.3"
 axum = "0.7"
 tower-http = "0.5"

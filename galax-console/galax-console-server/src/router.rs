@@ -13,11 +13,21 @@ use crate::static_files::setup_frontend_routing;
 
 /// 构建控制台后台 API 路由及前端静态资源服务。
 ///
-/// 将公开路由（登录）与受保护路由（需 JWT/Session 鉴权）分组，
-/// 注入全局 AppState 并套用 CORS 跨域层与嵌入式前端 SPA 路由。
+/// 将公开路由（登录、首次初始化）与受保护路由（需 JWT 鉴权）分组，
+/// 用户管理路由额外要求 admin 角色。注入全局 AppState 并套用 CORS 跨域层
+/// 与嵌入式前端 SPA 路由。
 pub fn build_app_router(state: Arc<AppState>) -> Router {
-    // 登录接口为公开路由，不经过认证中间件
-    let public_router = Router::new().route("/session/login", post(login_handler));
+    // 登录与首次初始化为公开路由，不经过认证中间件
+    let public_router = Router::new()
+        .route("/setup/status", get(setup_status_handler))
+        .route("/setup/init", post(setup_init_handler))
+        .route("/session/login", post(login_handler));
+
+    // 用户管理路由:需 admin 角色
+    let admin_router = Router::new()
+        .route("/users", get(list_users).post(create_user))
+        .route("/users/:username", put(update_user).delete(delete_user))
+        .layer(from_fn_with_state(state.clone(), require_admin));
 
     // 数据面与控制面 CRUD 接口需经过认证中间件拦截
     let protected_router = Router::new()
@@ -57,6 +67,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             put(update_mcp_service).delete(delete_mcp_service),
         )
         .route("/mcp/services/:id/tools", get(get_mcp_service_tools))
+        .merge(admin_router)
         .layer(from_fn_with_state(state.clone(), auth_middleware));
 
     let api_router = Router::new()

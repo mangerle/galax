@@ -1,6 +1,8 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import type { RouteRecordRaw } from 'vue-router';
 import Layout from '../views/layout/index.vue';
+import { useUserStore } from '../stores/user';
+import request from '../utils/request';
 
 const routes: RouteRecordRaw[] = [
   {
@@ -73,6 +75,12 @@ const routes: RouteRecordRaw[] = [
         name: 'SystemSettings',
         component: () => import('../views/system/index.vue'),
         meta: { title: '系统设置', icon: 'SettingOutlined' }
+      },
+      {
+        path: 'user',
+        name: 'UserManagement',
+        component: () => import('../views/user/index.vue'),
+        meta: { title: '用户管理', icon: 'TeamOutlined', requireAdmin: true }
       }
     ]
   }
@@ -83,15 +91,41 @@ const router = createRouter({
   routes
 });
 
-router.beforeEach((to, _, next) => {
+router.beforeEach(async (to, _, next) => {
   const token = localStorage.getItem('token');
-  if (!token && to.path !== '/login') {
-    next('/login');
-  } else if (token && to.path === '/login') {
-    next('/');
-  } else {
-    next();
+  if (!token) {
+    useUserStore().reset();
+    if (to.path === '/login') {
+      next();
+    } else {
+      next('/login');
+    }
+    return;
   }
+  if (to.path === '/login') {
+    next('/');
+    return;
+  }
+  // 刷新后恢复当前用户信息(路由守卫先于组件 mount,确保 isAdmin 判断可靠)
+  const userStore = useUserStore();
+  if (!userStore.initialized) {
+    try {
+      const info = await request.get('/user/info');
+      if (info) {
+        userStore.updateCurrentUser(info);
+      }
+      userStore.initialized = true;
+    } catch {
+      // 401 已由响应拦截器处理跳转登录页;其他错误保守放行,后续请求兜底
+      userStore.initialized = true;
+    }
+  }
+  // 管理员权限校验:普通用户访问 admin 路由重定向回首页
+  if (to.meta?.requireAdmin && !userStore.isAdmin()) {
+    next('/');
+    return;
+  }
+  next();
 });
 
 export default router;

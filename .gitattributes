@@ -1,0 +1,2 @@
+# 统一文本文件换行符为 LF,避免跨平台 CRLF 问题(如 Cargo.lock 警告)
+* text=auto eol=lf

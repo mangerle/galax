@@ -10,7 +10,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
-use crate::config::{CertificateConfig, DomainConfig, DynamicConfig, McpServiceConfig};
+use crate::config::{
+    CertificateConfig, DomainConfig, DynamicConfig, McpServiceConfig, UserDefinition,
+};
 use crate::discovery::DiscoveryConfig;
 use crate::plugin::PluginDefinition;
 use crate::route::RouteDefinition;
@@ -68,6 +70,11 @@ pub enum ConfigEvent {
     DiscoverySourceUpserted(DiscoveryConfig),
     /// 服务发现源删除(携带被删源 id)
     DiscoverySourceDeleted(String),
+
+    /// 用户新增或更新
+    UserUpserted(UserDefinition),
+    /// 用户删除(携带被删用户名)
+    UserDeleted(String),
 
     /// 全量重载兜底(MCP 全局配置变更、全量写入、diff 基线不可用等)
     FullReload(DynamicConfig),
@@ -340,6 +347,38 @@ pub trait ConfigStore: Send + Sync {
         }))
         .await
     }
+
+    // ==================== 用户 CRUD ====================
+
+    /// 新增或更新一个用户(按 `username` 去重)。
+    /// 返回 `Ok(true)` 表示新增,`Ok(false)` 表示更新。
+    async fn upsert_user(&self, user: UserDefinition) -> Result<bool> {
+        let mut is_new = false;
+        self.modify_all(Box::new(|config| {
+            if let Some(existing) = config
+                .users
+                .iter_mut()
+                .find(|u| u.username == user.username)
+            {
+                *existing = user;
+            } else {
+                config.users.push(user);
+                is_new = true;
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(is_new)
+    }
+
+    /// 删除指定用户名的用户。不存在时静默成功。
+    async fn delete_user(&self, username: &str) -> Result<()> {
+        self.modify_all(Box::new(|config| {
+            config.users.retain(|u| u.username != username);
+            Ok(())
+        }))
+        .await
+    }
 }
 
 /// 逐实体对比两份全量配置,产出细粒度变更事件。
@@ -447,6 +486,19 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
     for old in &prev.discovery_sources {
         if !new.discovery_sources.iter().any(|x| x.id() == old.id()) {
             events.push(ConfigEvent::DiscoverySourceDeleted(old.id().to_string()));
+        }
+    }
+
+    // 用户:按 username 匹配
+    for u in &new.users {
+        match prev.users.iter().find(|x| x.username == u.username) {
+            Some(old) if old == u => {}
+            _ => events.push(ConfigEvent::UserUpserted(u.clone())),
+        }
+    }
+    for old in &prev.users {
+        if !new.users.iter().any(|x| x.username == old.username) {
+            events.push(ConfigEvent::UserDeleted(old.username.clone()));
         }
     }
 

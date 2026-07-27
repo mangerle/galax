@@ -146,3 +146,17 @@ CREATE TABLE IF NOT EXISTS discovery_sources (
     created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ------------------------------------------------------------
+-- 控制台用户
+-- password_hash 存 argon2id PHC 编码字符串(含 per-user salt),非明文。
+-- users 表为空表示控制台未初始化,首次通过 /api/setup/init 设置管理员密码。
+-- 详见 docs/console_auth_design.md。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS users (
+    username      VARCHAR(32)  NOT NULL PRIMARY KEY COLLATE utf8mb4_bin,
+    role          VARCHAR(16)  NOT NULL COMMENT 'admin / user',
+    password_hash VARCHAR(255) NOT NULL COMMENT 'argon2id PHC 编码字符串(含 salt)',
+    created_at    BIGINT       NOT NULL,
+    updated_at    BIGINT       NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -85,7 +85,7 @@
 </template>
 
 <script lang="ts" setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useUserStore } from '../../stores/user';
 import { message } from 'ant-design-vue';
@@ -104,7 +104,8 @@ import {
   LeftOutlined,
   RightOutlined,
   ApiOutlined,
-  CloudServerOutlined
+  CloudServerOutlined,
+  TeamOutlined
 } from '@ant-design/icons-vue';
 
 // 菜单图标映射表
@@ -117,7 +118,8 @@ const iconMap: Record<string, any> = {
   WindowsOutlined,
   SettingOutlined,
   ApiOutlined,
-  CloudServerOutlined
+  CloudServerOutlined,
+  TeamOutlined
 };
 
 const route = useRoute();
@@ -143,6 +145,7 @@ const menuItems = computed(() => {
   
   return rootRoute.children
     .filter((child) => !child.meta?.hidden)
+    .filter((child) => !child.meta?.requireAdmin || userStore.isAdmin())
     .map((child) => ({
       path: `/${child.path}`,
       title: child.meta?.title as string,
@@ -162,25 +165,19 @@ const handleMenuClick = async ({ key }: { key: string }) => {
       // 登出接口失败不阻塞前端退出流程
     }
     localStorage.removeItem('token');
+    userStore.reset();
     message.success('已安全退出登录');
     router.push('/login');
   } else if (key === 'changePassword') {
-    message.info('修改密码功能暂未启用');
+    if (userStore.isAdmin()) {
+      router.push('/user');
+    } else {
+      message.info('请联系管理员修改密码');
+    }
   }
 };
 
-// 挂载时拉取当前登录用户信息,保证刷新后用户名与头像正确显示。
-onMounted(async () => {
-  try {
-    const info = await request.get('/user/info');
-    // 401 时响应拦截器返回 undefined 并已触发跳转登录页,此处需防空导致模板渲染崩溃。
-    if (info) {
-      userStore.updateCurrentUser(info);
-    }
-  } catch {
-    // 获取用户信息失败时忽略,后续受保护请求会触发 401 跳转登录页
-  }
-});
+// 当前用户信息由路由守卫在导航前加载(见 router/index.ts),此处不再重复请求。
 </script>
 
 <style scoped>

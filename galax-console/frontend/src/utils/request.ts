@@ -41,8 +41,11 @@ request.interceptors.response.use(
       const { status } = error.response;
       if (status === 401) {
         localStorage.removeItem('token');
-        window.location.href = '/login';
-        return;
+        // 登录页的 401 是密码错误,不跳转,让 error 传递给调用方显示提示
+        if (!window.location.pathname.includes('/login')) {
+          window.location.href = '/login';
+          return;
+        }
       }
     }
     return Promise.reject(error);
