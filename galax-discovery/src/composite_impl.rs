@@ -3,7 +3,8 @@ use crate::client::DiscoveryClient;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use std::collections::HashSet;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,23 +19,86 @@ const INSTANCE_FETCH_TIMEOUT: Duration = Duration::from_secs(1);
 /// 配合 ConfigStore 的 `DiscoverySource*` 事件实现服务发现源的热更新。
 pub struct CompositeDiscoveryClient {
     clients: ArcSwap<Vec<Arc<dyn DiscoveryClient>>>,
+    /// 已建立订阅的服务:service_name -> 订阅上下文(子源 cache + 合并回调)。
+    /// 源替换/移除时据此维护 cache 并重放订阅,保证已懒加载的 LB 持续收到实例变更。
+    subscriptions: Mutex<HashMap<String, Arc<ServiceSubscription>>>,
+}
+
+/// 单服务的订阅上下文:各子源最新实例 cache + 合并回调。
+struct ServiceSubscription {
+    /// client_id -> 最新实例列表
+    cache: Mutex<HashMap<String, Vec<ServiceInstance>>>,
+    /// 合并回调(LB 实例刷新)
+    callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+}
+
+impl ServiceSubscription {
+    /// 合并所有子源实例并去重。
+    fn merge_cache(&self) -> Vec<ServiceInstance> {
+        let guard = self.cache.lock();
+        let mut merged_instances = Vec::new();
+        let mut merged_seen_ids = HashSet::new();
+        for list in guard.values() {
+            for inst in list {
+                if merged_seen_ids.insert(inst.instance_id.clone()) {
+                    merged_instances.push(inst.clone());
+                }
+            }
+        }
+        merged_instances
+    }
 }
 
 impl CompositeDiscoveryClient {
     pub fn new(clients: Vec<Arc<dyn DiscoveryClient>>) -> Self {
         Self {
             clients: ArcSwap::new(Arc::new(clients)),
+            subscriptions: Mutex::new(HashMap::new()),
         }
     }
 
     /// 运行期新增子客户端;若 id 已存在则视为更新(先移除旧的再压入新的)。
-    pub fn add_client(&self, client: Arc<dyn DiscoveryClient>) {
+    ///
+    /// 替换时对旧客户端执行 [`DiscoveryClient::dispose`](注销订阅/断连),
+    /// 并**为新客户端重放所有已订阅服务的变更推送**——否则旧订阅随 dispose 消失后,
+    /// 已懒加载的 LB 收不到实例变更(仅剩首次拉取快照),直到策略变更驱逐 LB 才会恢复。
+    pub async fn add_client(&self, client: Arc<dyn DiscoveryClient>) {
+        let replaced = {
+            let current = self.clients.load_full();
+            current
+                .iter()
+                .find(|c| c.client_id() == client.client_id())
+                .cloned()
+        };
         self.clients.rcu(|existing| {
             let mut next: Vec<Arc<dyn DiscoveryClient>> = (**existing).clone();
             next.retain(|c| c.client_id() != client.client_id());
             next.push(client.clone());
             Arc::new(next)
         });
+
+        if let Some(old) = replaced {
+            // 优雅释放旧客户端(注销订阅/断连),防止订阅与连接随更新循环累积泄漏
+            if let Err(e) = old.dispose().await {
+                log::warn!(
+                    "服务发现客户端 [id={}] 销毁失败: {:?}",
+                    client.client_id(),
+                    e
+                );
+            }
+            // 为新客户端重放已订阅服务的推送
+            let subscriptions: Vec<(String, Arc<ServiceSubscription>)> = self
+                .subscriptions
+                .lock()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (svc, sub) in subscriptions {
+                Self::register_one_source(&client, &svc, &sub).await;
+                // 新源实例并入后下发一次合并快照
+                (sub.callback)(sub.merge_cache());
+            }
+        }
     }
 
     /// 运行期按 id 移除子客户端,并对其执行 [`DiscoveryClient::dispose`]。
@@ -60,7 +124,15 @@ impl CompositeDiscoveryClient {
             Arc::new(next)
         });
 
-        // 3. 优雅释放(断连/注销订阅)
+        // 3. 清理该源在订阅 cache 中的条目并触发合并:
+        //    已删除源的实例必须即时从合并结果中消失,而不是残留在 cache 直到下次推送。
+        for sub in self.subscriptions.lock().values() {
+            if sub.cache.lock().remove(id).is_some() {
+                (sub.callback)(sub.merge_cache());
+            }
+        }
+
+        // 4. 优雅释放(断连/注销订阅)
         if let Err(e) = target.dispose().await {
             log::warn!("服务发现客户端 [id={}] 销毁失败: {:?}", id, e);
         }
@@ -74,6 +146,42 @@ impl CompositeDiscoveryClient {
             .iter()
             .map(|c| c.client_id().to_string())
             .collect()
+    }
+
+    /// 为单个子源建立订阅:拉取初始实例写入订阅 cache(1s 超时防阻塞),
+    /// 并注册变更回调(写 cache 后合并触发上层回调)。
+    async fn register_one_source(
+        client: &Arc<dyn DiscoveryClient>,
+        service_name: &str,
+        sub: &Arc<ServiceSubscription>,
+    ) {
+        use tokio::time::timeout;
+
+        let initial =
+            match timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(service_name)).await {
+                Ok(Ok(insts)) => insts,
+                _ => vec![],
+            };
+        let client_id = client.client_id().to_string();
+        sub.cache.lock().insert(client_id.clone(), initial);
+
+        // 使用 parking_lot 同步锁，无任何 async 挂起及内存分配开销，0 协程调度延迟
+        let sub_clone = sub.clone();
+        let cid = client_id.clone();
+        let sub_callback = Arc::new(move |new_insts: Vec<ServiceInstance>| {
+            sub_clone.cache.lock().insert(cid.clone(), new_insts);
+            // 在当前执行线程内直接触发回调更新负载均衡器缓存
+            (sub_clone.callback)(sub_clone.merge_cache());
+        });
+
+        if let Err(e) = client.subscribe(service_name, sub_callback).await {
+            log::warn!(
+                "子服务发现客户端 {} 订阅服务 [{}] 失败: {:?}",
+                client.client_name(),
+                service_name,
+                e
+            );
+        }
     }
 }
 
@@ -197,79 +305,30 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         service_name: &str,
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
     ) -> Result<()> {
-        use futures::future::join_all;
-        use parking_lot::Mutex;
-        use tokio::time::timeout;
-
-        let clients = self.clients.load_full();
-        let clients_len = clients.len();
-        let cache = Arc::new(Mutex::new(vec![Vec::new(); clients_len]));
-
-        // 1. 并发并行拉取所有子客户端的初始实例列表，并增加 1 秒超时防阻塞保护
-        let futures: Vec<_> = clients
-            .iter()
-            .cloned()
-            .map(|client| {
-                let svc = service_name.to_string();
-                async move {
-                    match timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(&svc)).await {
-                        Ok(Ok(insts)) => insts,
-                        _ => vec![],
-                    }
-                }
-            })
-            .collect();
-
-        let initial_lists = join_all(futures).await;
-
-        // 2. 极速写入同步 cache
+        let subscription = Arc::new(ServiceSubscription {
+            cache: Mutex::new(HashMap::new()),
+            callback,
+        });
         {
-            let mut guard = cache.lock();
-            for (idx, list) in initial_lists.into_iter().enumerate() {
-                guard[idx] = list;
-            }
-        }
-
-        // 合并所有子客户端 cache 并去重(与推送回调共用,保证行为一致)。
-        let merge_cache = |guard: &Mutex<Vec<Vec<ServiceInstance>>>| -> Vec<ServiceInstance> {
-            let guard = guard.lock();
-            let mut merged_instances = Vec::new();
-            let mut merged_seen_ids = HashSet::new();
-            for list in guard.iter() {
-                for inst in list {
-                    if merged_seen_ids.insert(inst.instance_id.clone()) {
-                        merged_instances.push(inst.clone());
-                    }
-                }
-            }
-            merged_instances
-        };
-
-        // 3. 循环注册订阅变动通知
-        for (idx, client) in clients.iter().enumerate() {
-            let cache_clone = cache.clone();
-            let callback_clone = callback.clone();
-
-            let sub_callback = Arc::new(move |new_insts: Vec<ServiceInstance>| {
-                // 使用 parking_lot 同步锁，无任何 async 挂起及内存分配开销，0 协程调度延迟
-                cache_clone.lock()[idx] = new_insts;
-                // 在当前执行线程内直接触发回调更新负载均衡器缓存
-                callback_clone(merge_cache(&cache_clone));
-            });
-
-            if let Err(e) = client.subscribe(service_name, sub_callback).await {
-                log::warn!(
-                    "子服务发现客户端 {} 订阅服务 [{}] 失败: {:?}",
-                    client.client_name(),
-                    service_name,
-                    e
+            let mut subs = self.subscriptions.lock();
+            if subs.contains_key(service_name) {
+                anyhow::bail!(
+                    "服务 [{}] 已建立订阅,禁止重复订阅(应为单次懒加载触发)",
+                    service_name
                 );
             }
+            subs.insert(service_name.to_string(), subscription.clone());
         }
 
-        // 4. 下发初始合并快照:子源(尤其 Static)subscribe 后不会主动回推当前状态,
+        // 1. 对全部子客户端:拉取初始实例写 cache + 注册变更回调
+        let clients = self.clients.load_full();
+        for client in clients.iter() {
+            Self::register_one_source(client, service_name, &subscription).await;
+        }
+
+        // 2. 下发初始合并快照:子源(尤其 Static)subscribe 后不会主动回推当前状态,
         //    若不主动下发,「初始拉取 → 订阅注册」窗口期内的实例变更将永久丢失。
-        callback(merge_cache(&cache));
+        (subscription.callback)(subscription.merge_cache());
 
         Ok(())
     }
@@ -396,7 +455,7 @@ mod tests {
 
         // 新增 s2
         let client2 = MockDiscoveryClient::new_arc("s2", "Static", vec![inst("2", "test", 8081)]);
-        composite.add_client(client2);
+        composite.add_client(client2).await;
         assert_eq!(
             composite.client_ids(),
             vec!["s1".to_string(), "s2".to_string()]
@@ -407,7 +466,7 @@ mod tests {
         // 同 id 视为更新:s2 内容替换
         let client2_update =
             MockDiscoveryClient::new_arc("s2", "Static", vec![inst("3", "test", 8082)]);
-        composite.add_client(client2_update);
+        composite.add_client(client2_update).await;
         assert_eq!(
             composite.client_ids(),
             vec!["s1".to_string(), "s2".to_string()]

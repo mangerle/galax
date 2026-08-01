@@ -255,7 +255,7 @@ impl Gateway {
                 match res {
                     Ok((id, Ok(client))) => {
                         log::info!("发现源已加入 [id={}]", id);
-                        composite.add_client(client);
+                        composite.add_client(client).await;
                     }
                     Ok((id, Err(e))) => {
                         log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, e);
@@ -443,7 +443,7 @@ impl Gateway {
                                     {
                                         Some(current) if current == &src => {
                                             log::info!("发现源已新增/更新 [id={}]", id);
-                                            composite.add_client(client);
+                                            composite.add_client(client).await;
                                         }
                                         Some(_) => log::info!(
                                             "发现源 [id={}] 在构建期间已被更新，已忽略旧版本构建",
