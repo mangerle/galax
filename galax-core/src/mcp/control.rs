@@ -25,10 +25,10 @@ const KNOWN_JSONRPC_METHODS: &[&str] = &[
     "logging/setLevel",
 ];
 
-/// MCP 指标 service 标签降基数:仅注册表中的服务 id 保留原名,
-/// 未注册(客户端伪造路径段)统一归并为 "unknown"。
+/// MCP 指标 service 标签降基数:注册表中的服务 id 与聚合入口的固定标签
+/// ("aggregate")保留原名,其余(客户端伪造路径段)统一归并为 "unknown"。
 fn metric_service_label(registry: &McpRegistry, name: &str) -> String {
-    if registry.get(name).is_some() {
+    if name == "aggregate" || registry.get(name).is_some() {
         name.to_string()
     } else {
         "unknown".to_string()
