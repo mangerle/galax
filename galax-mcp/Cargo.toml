@@ -19,6 +19,7 @@ http = { workspace = true }
 log = { workspace = true }
 tokio = { workspace = true }
 dashmap = { workspace = true }
+parking_lot = { workspace = true }
 uuid = { workspace = true }
 base64 = { workspace = true }
 rmcp = { workspace = true }

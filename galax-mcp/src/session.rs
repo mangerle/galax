@@ -98,6 +98,9 @@ impl SseEvent {
 #[derive(Clone, Default)]
 pub struct SessionRegistry {
     sessions: Arc<DashMap<String, mpsc::Sender<SseEvent>>>,
+    /// 会话创建互斥:上限检查与插入原子化(check-then-act),
+    /// 消除并发建连时 `len() >= MAX` 检查与 `insert` 之间的窗口。
+    create_lock: Arc<parking_lot::Mutex<()>>,
 }
 
 /// SSE 会话数上限:防恶意建连制造内存/task 泄漏型 DoS(设计文档 §10.3)。
@@ -107,6 +110,7 @@ impl SessionRegistry {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(DashMap::new()),
+            create_lock: Arc::new(parking_lot::Mutex::new(())),
         }
     }
 
@@ -117,6 +121,9 @@ impl SessionRegistry {
     ///
     /// 返回 `None` 表示当前会话数已达 [`MAX_SSE_SESSIONS`] 上限,调用方应回 503。
     pub fn create(&self) -> Option<(String, mpsc::Receiver<SseEvent>)> {
+        // 上限检查与 insert 必须原子:并发建连时 `len() >= MAX` 通过后另一个请求
+        // 抢先 insert,此处再 insert 会突破上限(每个会话还各带一个 forwarder task)。
+        let _guard = self.create_lock.lock();
         if self.sessions.len() >= MAX_SSE_SESSIONS {
             log::warn!("SSE 会话数已达上限 {MAX_SSE_SESSIONS},拒绝新建会话");
             return None;
