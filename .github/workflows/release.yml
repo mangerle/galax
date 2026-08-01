@@ -30,13 +30,26 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
+      # 发布门禁:带 bug 的 tag 不得变成发布包
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test (workspace)
+        run: cargo test --workspace
+
+      - name: Build release binary (locked)
         run: |
-          cargo build --release --package galax
+          # --locked:依赖版本漂移(Cargo.lock 被改)时构建失败,保证产物可复现
+          cargo build --release --locked --package galax
 
       - name: Package artifacts
         run: |
