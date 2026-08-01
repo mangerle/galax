@@ -92,36 +92,49 @@ pub fn match_endpoint(path: &str, prefix: &str) -> EndpointMatch {
     }
 }
 
+/// 预计算的 MCP 服务自定义路径表项:base_path 及其派生端点路径在构建期
+/// 一次算好,请求匹配时零分配(旧实现逐请求对每个 base_path format! 拼接
+/// `/sse`、`/messages` 派生路径)。由 `galax-core` 构建 [`GatewayState`] 时
+/// 填充,本模块保持纯协议层,不依赖配置模型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCustomPath {
+    /// 服务 id(命中时回填到 [`EndpointMatch`] 的 service_name)。
+    pub id: String,
+    /// 服务自定义 base_path(已 trim 尾斜杠,非空)。
+    pub base_path: String,
+    /// 派生 SSE 端点路径 `{base_path}/sse`。
+    pub sse_path: String,
+    /// 派生 messages 端点路径 `{base_path}/messages`。
+    pub messages_path: String,
+}
+
 /// 支持服务配置的自定义 base_path 匹配规则，匹配失败则降级到默认前缀规则 (问题 13)
+///
+/// `custom_paths` 为构建期预计算表(见 [`McpCustomPath`]),匹配过程只做
+/// 字符串比较,无任何派生路径分配。
 pub fn match_endpoint_custom(
     path: &str,
     prefix: &str,
-    custom_paths: &[(String, Option<String>)],
+    custom_paths: &[McpCustomPath],
 ) -> EndpointMatch {
     // 去除 query 部分
     let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
 
-    for (id, base_path) in custom_paths {
-        if let Some(bp) = base_path {
-            let bp_trimmed = bp.trim_end_matches('/');
-            if bp_trimmed.is_empty() {
-                continue;
-            }
-            if path == bp_trimmed {
-                return EndpointMatch::StreamableHttp {
-                    service_name: Some(id.clone()),
-                };
-            }
-            if path == format!("{bp_trimmed}/sse") {
-                return EndpointMatch::Sse {
-                    service_name: Some(id.clone()),
-                };
-            }
-            if path == format!("{bp_trimmed}/messages") {
-                return EndpointMatch::Messages {
-                    service_name: Some(id.clone()),
-                };
-            }
+    for p in custom_paths {
+        if path == p.base_path {
+            return EndpointMatch::StreamableHttp {
+                service_name: Some(p.id.clone()),
+            };
+        }
+        if path == p.sse_path {
+            return EndpointMatch::Sse {
+                service_name: Some(p.id.clone()),
+            };
+        }
+        if path == p.messages_path {
+            return EndpointMatch::Messages {
+                service_name: Some(p.id.clone()),
+            };
         }
     }
 
@@ -236,10 +249,13 @@ mod tests {
 
     #[test]
     fn custom_base_path_matching() {
-        let custom_paths = vec![
-            ("petstore".to_string(), Some("/my-petstore".to_string())),
-            ("weather".to_string(), None),
-        ];
+        // weather 无自定义 base_path:不进预计算表,走默认前缀匹配降级
+        let custom_paths = vec![McpCustomPath {
+            id: "petstore".to_string(),
+            base_path: "/my-petstore".to_string(),
+            sse_path: "/my-petstore/sse".to_string(),
+            messages_path: "/my-petstore/messages".to_string(),
+        }];
 
         assert_eq!(
             match_endpoint_custom("/my-petstore", PREFIX, &custom_paths),

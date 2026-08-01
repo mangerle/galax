@@ -172,6 +172,31 @@ pub(crate) fn merge_routes(
     merged
 }
 
+/// 构建 MCP 自定义路径表:base_path 及其派生端点路径(`/sse`、`/messages`)
+/// 构建期一次算好,请求匹配零分配。与 `build_mcp_registry` 一致仅收录
+/// enabled 服务,且仅收录 base_path 非空的服务——无自定义路径的服务走
+/// 默认前缀匹配降级,无需进表。
+fn build_mcp_custom_paths(
+    services: &[galax_config::McpServiceConfig],
+) -> Vec<galax_mcp::McpCustomPath> {
+    services
+        .iter()
+        .filter(|s| s.enabled)
+        .filter_map(|s| {
+            let bp = s.base_path.as_deref()?.trim_end_matches('/');
+            if bp.is_empty() {
+                return None;
+            }
+            Some(galax_mcp::McpCustomPath {
+                id: s.id.clone(),
+                base_path: bp.to_string(),
+                sse_path: format!("{bp}/sse"),
+                messages_path: format!("{bp}/messages"),
+            })
+        })
+        .collect()
+}
+
 /// 基于给定的 base 配置与 discovered 服务名集合,合并重建 [`GatewayState`]。
 pub(crate) fn try_build_state(
     base: &DynamicConfig,
@@ -195,16 +220,9 @@ pub(crate) fn try_build_state(
             plugin_cache: Arc::new(cache),
             tls_cert_manager: Arc::new(tls_cert_manager),
             mcp_registry: Arc::new(build_mcp_registry(&base.mcp_services)?),
-            // 端点匹配用的自定义路径表随 state 一次算好,避免每请求克隆;
-            // 与 build_mcp_registry 一致仅收录 enabled 服务,禁用服务的
-            // base_path/默认端点不可达(否则禁用后仍可访问,返回空工具列表而非 404)
-            mcp_custom_paths: Arc::new(
-                base.mcp_services
-                    .iter()
-                    .filter(|s| s.enabled)
-                    .map(|s| (s.id.clone(), s.base_path.clone()))
-                    .collect(),
-            ),
+            // 端点匹配用的自定义路径表随 state 一次算好,派生端点路径
+            // 预计算,请求匹配零分配(见 build_mcp_custom_paths)
+            mcp_custom_paths: Arc::new(build_mcp_custom_paths(&base.mcp_services)),
         },
         merged_count,
     ))
@@ -253,13 +271,7 @@ pub(crate) fn try_rebuild_state_selective(
     // 自定义路径表与 mcp_registry 同维重建/复用:仅在 MCP 维度变更时重算,
     // 否则沿用旧快照,保证二者出自同一版本
     let mcp_custom_paths = if need_mcp {
-        Arc::new(
-            base.mcp_services
-                .iter()
-                .filter(|s| s.enabled)
-                .map(|s| (s.id.clone(), s.base_path.clone()))
-                .collect(),
-        )
+        Arc::new(build_mcp_custom_paths(&base.mcp_services))
     } else {
         prev.mcp_custom_paths.clone()
     };
