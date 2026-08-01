@@ -14,8 +14,9 @@ macro_rules! load_config_or_err {
         match $state.config_store.load_config().await {
             Ok(cfg) => cfg,
             Err(e) => {
+                // 错误详情只进日志,不回显(可能包含 DB 驱动错误/文件路径等内部细节)
                 log::error!("读取动态配置失败: {:?}", e);
-                return internal_server_error(format!("读取动态配置失败: {}", e));
+                return internal_server_error("读取动态配置失败");
             }
         }
     };

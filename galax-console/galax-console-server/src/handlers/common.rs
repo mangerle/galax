@@ -56,8 +56,9 @@ pub(crate) fn map_store_err(e: anyhow::Error) -> Response {
     if let Some(n) = e.downcast_ref::<NotFoundErr>() {
         return not_found(n.0.clone());
     }
+    // 错误详情只进日志,不回显给客户端(可能包含 MySQL 驱动错误/文件路径等内部细节)
     log::error!("写入动态配置失败: {:?}", e);
-    internal_server_error(format!("保存动态配置失败: {}", e))
+    internal_server_error("保存动态配置失败")
 }
 
 pub(crate) struct BuiltInPluginMeta {
