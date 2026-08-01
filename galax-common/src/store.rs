@@ -476,7 +476,17 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
         }
     }
 
-    // 服务发现源:按 id 匹配
+    // 服务发现源:按 id 匹配。
+    // 注意:直接编辑的配置文件里 id 可缺失(ensure_id 仅 CRUD 路径调用),
+    // 空 id 源全部折叠为同一 key,按 id 的增删事件归属歧义。任一侧存在空 id
+    // 且列表有变化时,整段退化为 FullReload,由消费方全量重读(数据面本就
+    // 按事件重读全量,此退化只影响重建粒度,不影响正确性)。
+    if prev.discovery_sources != new.discovery_sources
+        && (prev.discovery_sources.iter().any(|s| s.id().is_empty())
+            || new.discovery_sources.iter().any(|s| s.id().is_empty()))
+    {
+        return vec![ConfigEvent::FullReload(new.clone())];
+    }
     for s in &new.discovery_sources {
         match prev.discovery_sources.iter().find(|x| x.id() == s.id()) {
             Some(old) if old == s => {}

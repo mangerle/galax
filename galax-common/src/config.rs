@@ -478,7 +478,8 @@ pub fn validate_mcp_base_path_against_prefix(
             prefix
         );
     }
-    if base_path.starts_with(&format!("{prefix}/")) || prefix.starts_with(&format!("{base_path}/"))
+    // 前缀比较用字节级「后续字符必须是 /」判定,避免 O(n²) 循环内重复 format! 分配
+    if is_path_prefix_with_slash(base_path, prefix) || is_path_prefix_with_slash(prefix, base_path)
     {
         bail!(
             "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 互为前缀,会遮蔽默认端点",
@@ -500,7 +501,7 @@ pub fn validate_mcp_base_path_pair(id_i: &str, bp_i: &str, id_j: &str, bp_j: &st
             bp_i
         );
     }
-    if bp_i.starts_with(&format!("{bp_j}/")) || bp_j.starts_with(&format!("{bp_i}/")) {
+    if is_path_prefix_with_slash(bp_i, bp_j) || is_path_prefix_with_slash(bp_j, bp_i) {
         bail!(
             "MCP 服务 [{}] 的 base_path [{}] 与 [{}] 的 [{}] 互为前缀,端点识别歧义",
             id_i,
@@ -510,6 +511,12 @@ pub fn validate_mcp_base_path_pair(id_i: &str, bp_i: &str, id_j: &str, bp_j: &st
         );
     }
     Ok(())
+}
+
+/// `a` 是否以 `b` 为路径段前缀(即 `b` 后必须紧跟 `/`)。
+/// 无分配实现:`format!("{b}/")` 的前缀关系等价于「a 以 b 开头且 b.len() 处字符是 /」。
+fn is_path_prefix_with_slash(a: &str, b: &str) -> bool {
+    a.starts_with(b) && a.as_bytes().get(b.len()) == Some(&b'/')
 }
 
 /// 跨实体服务发现源校验:id 非空 + id 唯一 + Nacos server_addr 非空。
@@ -527,7 +534,7 @@ fn validate_discovery_sources(sources: &[DiscoveryConfig]) -> Result<()> {
     Ok(())
 }
 
-/// 单条发现源的实体级校验:id 非空 + Nacos server_addr 非空。
+/// 单条发现源的实体级校验:id 非空 + Nacos server_addr 非空 + Static 服务表非空。
 /// 抽出供 MySQL 行级 CRUD 复用——行级写入不得制造 File 后端存不进去的非法配置。
 pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> Result<()> {
     let id = src.id();
@@ -537,6 +544,15 @@ pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> Result<()> {
     if let DiscoveryConfig::Nacos { server_addr, .. } = src {
         if server_addr.trim().is_empty() {
             bail!("发现源 [{}] 的 Nacos server_addr 不能为空", id);
+        }
+    }
+    if let DiscoveryConfig::Static { services, .. } = src {
+        if services.is_empty() {
+            bail!(
+                "发现源 [{}] 的 Static 服务表为空(空源贡献零实例,且 ensure_id 生成的 id 会与
+                其他空源碰撞为 \"static-\",请删除该源或补充服务)",
+                id
+            );
         }
     }
     Ok(())
@@ -599,12 +615,11 @@ fn validate_users(users: &[UserDefinition]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::discovery::DiscoveryConfig;
-    use std::collections::HashMap;
 
     fn static_src(id: &str) -> DiscoveryConfig {
         DiscoveryConfig::Static {
             id: id.to_string(),
-            services: HashMap::new(),
+            services: [("svc".to_string(), Vec::new())].into_iter().collect(),
         }
     }
 
