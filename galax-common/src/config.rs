@@ -406,6 +406,19 @@ fn validate_mcp(
     services: &BTreeMap<String, ServiceConfig>,
 ) -> Result<()> {
     let prefix = global.path_prefix.as_str();
+    // path_prefix 形态校验:它是 match_endpoint 前缀匹配的基础。
+    // 无前导斜杠 → 所有 /mcp-servers/... 请求 NoMatch(MCP 全量 404);
+    // 空串 → strip_prefix("") 恒成功,任意单段路径都被当作 MCP 端点,
+    // 遮蔽网关自身路由(全部请求进 MCP 分支)。
+    if prefix.is_empty() {
+        bail!("mcp.path_prefix 不能为空");
+    }
+    if !prefix.starts_with('/') {
+        bail!("mcp.path_prefix [{}] 必须以 / 开头", prefix);
+    }
+    if prefix.len() > 1 && prefix.ends_with('/') {
+        bail!("mcp.path_prefix [{}] 不能以 / 结尾", prefix);
+    }
     let mut seen: HashSet<&str> = HashSet::with_capacity(mcp_services.len());
     // 收集非空 base_path(去尾部斜杠),用于循环后的冲突检测
     let mut base_paths: Vec<(&str, &str)> = Vec::new();
@@ -703,5 +716,34 @@ mod tests {
         let err = validate_users(&[user("admin", UserRole::Admin, "plaintext123")])
             .expect_err("非 argon2 的 password_hash 应拒绝");
         assert!(format!("{err:?}").contains("argon2"), "实际: {err:?}");
+    }
+
+    /// 构造测试用 MCP 配置:path_prefix 可任意指定。
+    fn mcp_with_prefix(prefix: &str) -> DynamicConfig {
+        let mut config = DynamicConfig::default();
+        config.mcp.path_prefix = prefix.to_string();
+        config
+    }
+
+    #[test]
+    fn validate_rejects_bad_mcp_path_prefix() {
+        // 空串:strip_prefix("") 恒成功,任意单段路径都被当作 MCP 端点,遮蔽自身路由
+        let err = mcp_with_prefix("")
+            .validate()
+            .expect_err("空 path_prefix 应拒绝");
+        assert!(format!("{err:?}").contains("不能为空"), "实际: {err:?}");
+        // 无前导斜杠:所有 /mcp-servers/... 请求 NoMatch,MCP 全量 404
+        let err = mcp_with_prefix("mcp-servers")
+            .validate()
+            .expect_err("无前导斜杠的 path_prefix 应拒绝");
+        assert!(format!("{err:?}").contains("/ 开头"), "实际: {err:?}");
+        // 结尾斜杠(非根):前缀拼接产生双斜杠
+        let err = mcp_with_prefix("/mcp/")
+            .validate()
+            .expect_err("结尾斜杠应拒绝");
+        assert!(format!("{err:?}").contains("/ 结尾"), "实际: {err:?}");
+        // 合法前缀(含根 "/")通过
+        assert!(mcp_with_prefix("/").validate().is_ok());
+        assert!(mcp_with_prefix("/mcp").validate().is_ok());
     }
 }
