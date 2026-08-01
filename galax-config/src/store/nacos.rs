@@ -79,13 +79,24 @@ impl NacosConfigStore {
         let (event_tx, _rx) = broadcast::channel(64);
 
         // 监听器随 store 生命周期注册(设计文档 §4.4 契约变更:不再随接收端 drop 注销)
+        // 事件串行化:notify 只向 mpsc 入队,唯一消费任务按入队顺序处理
+        // 解析 → diff → 广播。乱序处理会让 diff 基线回退到更旧的配置,
+        // 后续增量事件漏报维度(数据面停留在旧路由/旧插件状态)。
+        let (event_tx_inner, mut event_rx) = tokio::sync::mpsc::channel::<String>(16);
         let listener = Arc::new(NacosConfigListener {
-            event_tx: event_tx.clone(),
-            // SDK 回调运行在 SDK 自身线程(非 tokio runtime),捕获当前 Handle 用于
-            // 把解析/diff 等重活移到 async 上下文执行,避免阻塞 SDK 回调线程。
-            handle: tokio::runtime::Handle::current(),
             prev: Arc::new(parking_lot::Mutex::new(None)),
+            content_tx: event_tx_inner,
         });
+        {
+            let handle = tokio::runtime::Handle::current();
+            let prev = listener.prev.clone();
+            let event_tx_clone = event_tx.clone();
+            handle.spawn(async move {
+                while let Some(content) = event_rx.recv().await {
+                    NacosConfigListener::process_content(&event_tx_clone, &prev, content);
+                }
+            });
+        }
         tokio::time::timeout(
             NACOS_OP_TIMEOUT,
             config_service.add_listener(data_id.clone(), group.clone(), listener),
@@ -245,13 +256,12 @@ impl ConfigStore for NacosConfigStore {
 /// 解析失败时仅记录日志(回调签名不返回 Result,无法向上传播),基线不更新,
 /// 下次成功推送时 diff 的是累积变更,事件仍正确。
 struct NacosConfigListener {
-    event_tx: broadcast::Sender<Vec<ConfigEvent>>,
-    /// 回调所在 SDK 线程捕获的 tokio Handle,用于把解析/diff 移到 async 上下文。
-    handle: tokio::runtime::Handle,
     /// 上一份成功处理的配置(diff 基线)。None 表示基线未建立,
     /// 首次推送退化为 FullReload,避免把整份配置误报为「全部新增」。
-    /// 仅被 async 任务内的临界区访问(临界区内无 await,仅内存 diff)。
+    /// 仅被串行消费任务访问(见 [`Self::process_content`])。
     prev: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
+    /// notify(SDK 同步线程) → 串行消费任务的入站通道。
+    content_tx: tokio::sync::mpsc::Sender<String>,
 }
 
 impl ConfigChangeListener for NacosConfigListener {
@@ -262,30 +272,43 @@ impl ConfigChangeListener for NacosConfigListener {
             config_resp.group(),
             config_resp.md5()
         );
-        // 回调运行在 SDK 同步线程:只克隆内容并 spawn,解析 + diff + 广播在
-        // tokio 任务中执行,避免大配置的 YAML 解析与 O(n²) base_path 校验
-        // 阻塞 SDK 回调线程、拖慢后续推送处理。
+        // 回调运行在 SDK 同步线程:只克隆内容并入队,解析 + diff + 广播由
+        // 唯一消费任务按入队顺序串行处理——既避免大配置的 YAML 解析阻塞
+        // SDK 回调线程,又保证两次推送的处理顺序与到达顺序一致。
         let content = config_resp.content().to_string();
-        let tx = self.event_tx.clone();
-        let prev = self.prev.clone();
-        self.handle.spawn(async move {
-            match parse_dynamic_config(&content) {
-                Ok(new) => {
-                    let mut guard = prev.lock();
-                    let events = match guard.as_ref() {
-                        Some(p) => diff_configs(p, &new),
-                        None => vec![ConfigEvent::FullReload(new.clone())],
-                    };
-                    *guard = Some(new);
-                    if !events.is_empty() {
-                        // send 返回 Err 仅表示当前没有接收方,丢弃本批即可
-                        // (消费方 subscribe 后会 load_config 全量恢复)
-                        let _ = tx.send(events);
-                    }
+        if let Err(e) = self.content_tx.try_send(content) {
+            log::warn!("Nacos 推送入队失败(消费积压,通道上限 16): {:?}", e);
+        }
+    }
+}
+
+impl NacosConfigListener {
+    /// 串行消费一次推送:解析 → 与基线 diff → 更新基线 → 广播事件。
+    ///
+    /// 注意必须保持调用顺序与推送到达顺序一致(由 mpsc 单消费者保证):
+    /// 若两个推送并发处理,后到者可能先取得 prev 锁,把 diff 基线回退到
+    /// 更旧的配置,此后增量事件漏报两次推送间变化的维度。
+    fn process_content(
+        event_tx: &broadcast::Sender<Vec<ConfigEvent>>,
+        prev: &Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
+        content: String,
+    ) {
+        match parse_dynamic_config(&content) {
+            Ok(new) => {
+                let mut guard = prev.lock();
+                let events = match guard.as_ref() {
+                    Some(p) => diff_configs(p, &new),
+                    None => vec![ConfigEvent::FullReload(new.clone())],
+                };
+                *guard = Some(new);
+                if !events.is_empty() {
+                    // send 返回 Err 仅表示当前没有接收方,丢弃本批即可
+                    // (消费方 subscribe 后会 load_config 全量恢复)
+                    let _ = event_tx.send(events);
                 }
-                Err(e) => log::error!("Nacos 动态配置热重载解析失败: {:?}", e),
             }
-        });
+            Err(e) => log::error!("Nacos 动态配置热重载解析失败: {:?}", e),
+        }
     }
 }
 
