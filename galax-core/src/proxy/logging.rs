@@ -86,9 +86,18 @@ impl Gateway {
         self.respond_proxy_error(session, ctx, status_code, err_code, &err_msg)
             .await;
 
+        // peer 选择期错误(路由缺失/无可用实例/LB 构建失败)发生在连接建立之前,
+        // 下游连接未受影响,可安全复用;其余(上游连接失败/超时等)才需要断连。
+        // 否则 503 风暴时每个请求都断连重连,进一步放大失败面。
+        let can_reuse_downstream = matches!(
+            e.etype(),
+            pingora::ErrorType::Custom("NoAvailableInstance")
+                | pingora::ErrorType::Custom("LoadBalancerError")
+                | pingora::ErrorType::Custom("RouteMissing")
+        );
         pingora::proxy::FailToProxy {
             error_code: status_code,
-            can_reuse_downstream: false,
+            can_reuse_downstream,
         }
     }
 
@@ -143,7 +152,11 @@ impl Gateway {
                     target_service
                 ),
             ),
-            _ if e.to_string().contains("NoAvailableInstance") => (
+            // 结构化的类型匹配,替代旧的 e.to_string().contains()——字符串匹配
+            // 依赖 pingora Display 格式,升级改格式即静默把 503 变成 500。
+            // peer.rs 用 Error::new_str("NoAvailableInstance") 构造,
+            // 即 ErrorType::Custom("NoAvailableInstance")。
+            _ if matches!(e.etype(), pingora::ErrorType::Custom("NoAvailableInstance")) => (
                 503,
                 "NO_AVAILABLE_INSTANCE",
                 format!("服务 [{}] 当前没有可用的健康节点实例", target_service),
