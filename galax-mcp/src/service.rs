@@ -115,12 +115,14 @@ impl McpRegistry {
     /// 聚合所有已启用服务的工具(用于聚合入口 tools/list)。
     ///
     /// 返回 `(service_id, tool)` 序列。MCP 工具名全局唯一:多个服务因 id 前缀
-    /// 冲突产生重名聚合工具时,保留先出现的(按服务 id 排序,结果确定)。
+    /// 冲突产生重名聚合工具时,保留**最长 id 前缀**服务的定义(id 降序、先出现者胜),
+    /// 与 [`find_service_by_tool`] 的分发规则一致——否则客户端按 tools/list 展示的
+    /// schema 传参,实际执行的是另一个工具。
     pub fn aggregate_tools(&self) -> Vec<(&str, &Arc<rmcp::model::Tool>)> {
         let mut seen = HashSet::new();
         let mut services: Vec<&Arc<McpServiceRuntime>> =
             self.services.values().filter(|s| s.enabled).collect();
-        services.sort_by_key(|s| &s.id);
+        services.sort_by(|a, b| b.id.cmp(&a.id));
         services
             .into_iter()
             .flat_map(|s| s.protocol_tools.iter().map(move |t| (s.id.as_str(), t)))
