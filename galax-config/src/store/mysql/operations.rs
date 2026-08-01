@@ -23,7 +23,7 @@ impl MysqlConfigStore {
         tx: &mut Transaction<'_, MySql>,
     ) -> Result<DynamicConfig> {
         let routes = sqlx::query_as::<_, RouteRow>(
-            "SELECT id, uri, predicates, plugins, strip_prefix, strip_index, timeout
+            "SELECT id, uri, `order`, predicates, plugins, strip_prefix, strip_index, timeout
              FROM routes ORDER BY created_at, id",
         )
         .fetch_all(&mut **tx)
@@ -284,10 +284,11 @@ impl MysqlConfigStore {
         };
 
         let result = sqlx::query(
-            "INSERT INTO routes (id, uri, predicates, plugins, strip_prefix, strip_index, timeout)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO routes (id, uri, `order`, predicates, plugins, strip_prefix, strip_index, timeout)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                  uri = VALUES(uri),
+                 `order` = VALUES(`order`),
                  predicates = VALUES(predicates),
                  plugins = VALUES(plugins),
                  strip_prefix = VALUES(strip_prefix),
@@ -296,6 +297,7 @@ impl MysqlConfigStore {
         )
         .bind(&route.id)
         .bind(&route.uri)
+        .bind(route.order)
         .bind(predicates_str)
         .bind(plugins_str)
         .bind(strip_prefix_i32)

@@ -30,6 +30,7 @@ INSERT IGNORE INTO config_meta (meta_key, version) VALUES ('global', 0);
 CREATE TABLE IF NOT EXISTS routes (
     id           VARCHAR(255) NOT NULL PRIMARY KEY COMMENT '路由业务 id',
     uri          TEXT         NOT NULL,
+    `order`      INT          NOT NULL DEFAULT 0 COMMENT '匹配优先级: 数值越小越优先',
     predicates   TEXT         NOT NULL COMMENT 'JSON: Path/Header/Method 等断言',
     plugins      TEXT         NOT NULL COMMENT 'JSON 数组: 路由级插件列表',
     strip_prefix INT                   DEFAULT NULL,
@@ -125,9 +126,10 @@ CREATE TABLE IF NOT EXISTS mcp_services (
     description     TEXT                  DEFAULT NULL,
     base_path       VARCHAR(255)          DEFAULT NULL,
     upstream        VARCHAR(255)          DEFAULT NULL,
-    openapi_type    VARCHAR(16)  NOT NULL COMMENT 'local / remote',
+    openapi_type    VARCHAR(16)  NOT NULL COMMENT 'local / remote / inline',
     openapi_path    TEXT                  DEFAULT NULL COMMENT 'type=local 时的文件路径',
     openapi_url     TEXT                  DEFAULT NULL COMMENT 'type=remote 时的 URL',
+    openapi_content TEXT                  DEFAULT NULL COMMENT 'type=inline 时的 OpenAPI JSON 内容',
     openapi_refresh INT          NOT NULL DEFAULT 300 COMMENT '远程拉取间隔(秒)',
     openapi_include TEXT         NOT NULL COMMENT 'JSON 数组: 白名单 operationId',
     openapi_exclude TEXT         NOT NULL COMMENT 'JSON 数组: 黑名单 operationId',
@@ -154,7 +156,7 @@ CREATE TABLE IF NOT EXISTS discovery_sources (
 -- 详见 docs/console_auth_design.md。
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS users (
-    username      VARCHAR(32)  NOT NULL PRIMARY KEY COLLATE utf8mb4_bin,
+    username      VARCHAR(32)  NOT NULL PRIMARY KEY COLLATE utf8mb4_general_ci,
     role          VARCHAR(16)  NOT NULL COMMENT 'admin / user',
     password_hash VARCHAR(255) NOT NULL COMMENT 'argon2id PHC 编码字符串(含 salt)',
     created_at    BIGINT       NOT NULL,
