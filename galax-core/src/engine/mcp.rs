@@ -57,6 +57,9 @@ pub(crate) fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Re
             let fetch = move || {
                 let config = ureq::Agent::config_builder()
                     .timeout_global(Some(Duration::from_secs(30)))
+                    // 禁止跟随重定向:validate_remote_url_ssrf 只校验初始 URL 的 IP,
+                    // 若放行重定向,响应可被引到任意内网/元数据地址,绕过 SSRF 防护。
+                    .max_redirects(0)
                     .build();
                 let agent: ureq::Agent = config.into();
                 let resp = agent
