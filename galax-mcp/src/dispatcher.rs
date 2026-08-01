@@ -37,6 +37,19 @@ impl MethodDispatcher {
         mcp_ctx: &mut McpCtx,
         request: &JsonRpcRequest,
     ) -> DispatchOutcome {
+        // JSON-RPC 2.0 信封校验:jsonrpc 字段必须是 "2.0",其他任何值
+        // ("1.0"、空串等)都构成 Invalid Request(-32600)。若不校验,
+        // 协议版本不符的请求会被当作 2.0 正常处理,行为不可预期。
+        if request.jsonrpc != crate::jsonrpc::JSONRPC_VERSION {
+            return dispatch_error(
+                request.id.clone(),
+                error_code::INVALID_REQUEST,
+                format!(
+                    "jsonrpc 版本不合法: 期望 \"2.0\",实际 \"{}\"",
+                    request.jsonrpc
+                ),
+            );
+        }
         let id = request.id.clone();
         match request.method.as_str() {
             method::INITIALIZE => {
@@ -379,6 +392,26 @@ mod tests {
                 assert!(resp.result.get("nextCursor").is_none());
             }
             _ => panic!("第二页应返回 Response"),
+        }
+    }
+
+    #[test]
+    fn dispatch_rejects_non_2_0_envelope() {
+        let reg = make_registry();
+        let mut ctx = McpCtx::default();
+        // jsonrpc 字段为 "1.0":必须返回 INVALID_REQUEST(-32600),不得正常处理
+        let req = JsonRpcRequest {
+            jsonrpc: "1.0".to_string(),
+            id: Some(RequestId::Integer(1)),
+            method: "tools/list".to_string(),
+            params: None,
+        };
+        match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
+            DispatchOutcome::Error(err) => {
+                assert_eq!(err.error.code, error_code::INVALID_REQUEST);
+                assert_eq!(err.id, Some(RequestId::Integer(1)), "错误响应必须回显 id");
+            }
+            _ => panic!("非 2.0 信封应返回 Invalid Request"),
         }
     }
 
