@@ -83,6 +83,12 @@ impl DiscoveryClient for StaticDiscoveryClient {
             .push(callback);
         Ok(())
     }
+
+    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
+        let mut subs = self.subscribers.lock().await;
+        subs.remove(service_name);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -44,6 +44,13 @@ pub trait DiscoveryClient: Send + Sync {
         let _ = callback;
         Ok(())
     }
+
+    /// 取消指定服务的订阅(LB 被策略驱逐重建时调用,注销回调防泄漏)。
+    /// 默认空实现;Nacos 应注销注册中心推送,Static 应移除回调。
+    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
+        let _ = service_name;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -72,5 +79,8 @@ impl<T: DiscoveryClient + ?Sized> DiscoveryClient for Arc<T> {
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
     ) -> Result<()> {
         (**self).subscribe(service_name, callback).await
+    }
+    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
+        (**self).unsubscribe(service_name).await
     }
 }

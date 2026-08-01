@@ -141,6 +141,29 @@ impl DiscoveryClient for NacosDiscoveryClient {
         Ok(())
     }
 
+    /// 取消单个服务的订阅(LB 策略驱逐重建时调用,防止旧回调被保活泄漏)。
+    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
+        let listener = self.subscribed.lock().remove(service_name);
+        let Some(listener) = listener else {
+            return Ok(()); // 未订阅过,幂等返回
+        };
+        self.naming_service
+            .unsubscribe(
+                service_name.to_string(),
+                Some(self.group_name.clone()),
+                Vec::new(),
+                listener,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("Nacos 取消订阅 [{}] 失败: {:?}", service_name, e))?;
+        log::info!(
+            "Nacos 源 [{}] 已取消服务 [{}] 的订阅",
+            self.id,
+            service_name
+        );
+        Ok(())
+    }
+
     /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
     async fn dispose(&self) -> Result<()> {
         let subscribed = std::mem::take(&mut *self.subscribed.lock());

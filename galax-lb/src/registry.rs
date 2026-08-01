@@ -325,6 +325,13 @@ impl LoadBalancerRegistry {
                     "LB 策略变更:驱逐服务 [{}] 的负载均衡器,下次请求将以新策略重建",
                     svc
                 );
+                // 注销该服务的实例变更订阅:旧回调持有被驱逐 LB 的 Arc,
+                // 不注销会被保活并在每次推送时重复 update_instances(泄漏 + 日志刷屏)。
+                if let Some(composite) = self.discovery_client.get() {
+                    if let Err(e) = composite.unsubscribe(svc).await {
+                        log::warn!("驱逐服务 [{}] 时注销订阅失败: {:?}", svc, e);
+                    }
+                }
             }
         }
 

@@ -328,6 +328,24 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
         Ok(())
     }
+
+    /// 取消指定服务的订阅:转发所有子客户端注销 + 移除订阅注册表。
+    /// 由 LB 策略驱逐重建时调用,防止旧回调(持有被驱逐 LB 的 Arc)被保活泄漏。
+    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
+        self.subscriptions.lock().remove(service_name);
+        let clients = self.clients.load_full();
+        for client in clients.iter() {
+            if let Err(e) = client.unsubscribe(service_name).await {
+                log::warn!(
+                    "子服务发现客户端 {} 取消订阅服务 [{}] 失败: {:?}",
+                    client.client_name(),
+                    service_name,
+                    e
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
