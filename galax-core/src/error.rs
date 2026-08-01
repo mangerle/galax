@@ -43,13 +43,18 @@ pub async fn respond_short_circuit(
     let mut resp = ResponseHeader::build(status, None)
         .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
 
-    resp.insert_header("Content-Type", "application/json")
-        .map_err(|e| anyhow::anyhow!("插入 Content-Type 失败: {:?}", e))?;
-    resp.insert_header("Content-Length", msg.len().to_string())
-        .map_err(|e| anyhow::anyhow!("插入 Content-Length 失败: {:?}", e))?;
-
+    // 先插自定义头,后插 Content-Length/Content-Type:后者是 body 真实长度与
+    // 类型的唯一权威,自定义头不得覆盖(否则插件传错头时产生畸形响应)。
+    // 保留字段(Content-Length/Transfer-Encoding/Content-Type)在自定义头中直接拒绝。
     if let Some(h_map) = headers {
         for (k, v) in h_map {
+            if matches!(
+                k.to_ascii_lowercase().as_str(),
+                "content-length" | "transfer-encoding" | "content-type"
+            ) {
+                log::warn!("跳过保留字段自定义响应头 [{}={}](由短路响应统一生成)", k, v);
+                continue;
+            }
             match (
                 http::header::HeaderName::from_str(&k),
                 http::header::HeaderValue::from_str(&v),
@@ -62,6 +67,11 @@ pub async fn respond_short_circuit(
             }
         }
     }
+
+    resp.insert_header("Content-Type", "application/json")
+        .map_err(|e| anyhow::anyhow!("插入 Content-Type 失败: {:?}", e))?;
+    resp.insert_header("Content-Length", msg.len().to_string())
+        .map_err(|e| anyhow::anyhow!("插入 Content-Length 失败: {:?}", e))?;
 
     session
         .write_response_header(Box::new(resp), false)

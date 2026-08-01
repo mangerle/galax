@@ -251,7 +251,19 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
             if schemes.iter().any(|s| host.starts_with(s)) {
                 host.to_string()
             } else {
-                format!("http://{}", host)
+                // 与 lb 分支的 6 组合映射对齐:前端提交的 scheme/tls 不再被
+                // 静默丢弃(旧实现直接补 http://,用户选 https/h2/ws 保存即降级,
+                // 加载时 UI 显示回 http,属「保存即丢失」的静默数据丢弃)。
+                let scheme = r.scheme.as_deref().unwrap_or("http");
+                let is_tls = r.tls.unwrap_or(false);
+                match (scheme, is_tls) {
+                    ("websocket", false) => format!("ws://{host}"),
+                    ("websocket", true) => format!("wss://{host}"),
+                    ("h2", false) => format!("h2c://{host}"),
+                    ("h2", true) => format!("h2://{host}"),
+                    (_, false) => format!("http://{host}"),
+                    (_, true) => format!("https://{host}"),
+                }
             }
         }
         _ => {
