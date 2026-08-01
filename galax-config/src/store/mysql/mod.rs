@@ -79,7 +79,16 @@ impl std::fmt::Debug for MysqlConfigStore {
 /// 用户信息以最后一个 '@' 为界(密码中可能含 '@'),交由 url crate 解析处理。
 pub fn mask_mysql_url(url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(url) else {
-        return url.to_string();
+        // 解析失败(如密码含未编码的 /、# 等特殊字符):绝不能原样返回——该串会
+        // 出现在连接失败日志与控制台系统信息里,原样返回等于明文泄露密码。
+        // 兜底按最后一个 '@' 切分遮盖 userinfo 段(旧实现语义)。
+        return match url.split_once("://") {
+            Some((scheme, rest)) => match rest.rsplit_once('@') {
+                Some((_, after)) => format!("{scheme}://******@{after}"),
+                None => url.to_string(),
+            },
+            None => url.to_string(),
+        };
     };
     if !parsed.username().is_empty() || parsed.password().is_some() {
         // 统一输出 `******@`:用户名与密码一并遮盖,不泄露是否存在密码

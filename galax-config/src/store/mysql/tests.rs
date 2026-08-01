@@ -167,6 +167,15 @@ fn test_mask_mysql_url() {
         mask_mysql_url("mysql://127.0.0.1:3306/galax?password=leak&charset=utf8"),
         "mysql://127.0.0.1:3306/galax?password=******&charset=utf8"
     );
+    // url crate 解析失败(密码含未编码 /):兜底按最后一个 @ 脱敏,不得原样返回
+    assert_eq!(
+        mask_mysql_url("mysql://root:pass/word@db.example.com:3306/galax"),
+        "mysql://******@db.example.com:3306/galax"
+    );
+    assert_eq!(
+        mask_mysql_url("mysql://root:pa#ss@h:3306/db"),
+        "mysql://******@h:3306/db"
+    );
 }
 
 #[tokio::test]
