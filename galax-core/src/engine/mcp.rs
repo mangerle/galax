@@ -293,6 +293,15 @@ impl pingora::services::Service for McpRefreshService {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {
                     let base = base_config_clone.load();
+                    // 清理已删除服务的刷新时间:长期运行 + 服务频繁增删时
+                    // 防止 last_refresh_times 无界增长。
+                    let live: HashSet<&str> = base
+                        .mcp_services
+                        .iter()
+                        .filter(|s| s.enabled)
+                        .map(|s| s.id.as_str())
+                        .collect();
+                    last_refresh_times.retain(|k, _| live.contains(k.as_str()));
                     for svc in &base.mcp_services {
                         if !svc.enabled {
                             continue;
@@ -307,12 +316,13 @@ impl pingora::services::Service for McpRefreshService {
                             }
                             let interval = Duration::from_secs(*refresh_interval);
                             let now = Instant::now();
+                            // None(首次见到)视为到期,直接表达"需要拉取",
+                            // 替代旧的 999999s 哨兵魔法数字
                             let elapsed = last_refresh_times
                                 .get(&svc.id)
-                                .map(|last| now.duration_since(*last))
-                                .unwrap_or(Duration::from_secs(999999));
+                                .map(|last| now.duration_since(*last));
 
-                            if elapsed >= interval
+                            if elapsed.is_none_or(|d| d >= interval)
                                 && inflight.lock().insert(svc.id.clone())
                             {
                                 last_refresh_times.insert(svc.id.clone(), now);
