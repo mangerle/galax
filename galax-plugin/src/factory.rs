@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 /// 插件注册表，管理所有已注册的插件创建器。
+///
+/// 插件集由**编译期 inventory 收集**决定(各插件文件中的 `inventory::submit!`
+/// 在构建时自动汇聚),`new()` 时一次性装入,运行期不支持增删注册。
 pub struct PluginRegistry {
     // 采用静态引用的 HashMap，避免任何运行期内存管理开销
     creators: HashMap<String, &'static dyn PluginCreator>,
@@ -31,8 +34,11 @@ impl PluginRegistry {
         reg
     }
 
-    /// 注册一个自定义插件创建器。
-    pub fn register(&mut self, creator: &'static dyn PluginCreator) {
+    /// 注册一个插件创建器。
+    ///
+    /// 仅 [`PluginRegistry::new`] 内部使用:插件集由编译期 inventory 决定,
+    /// 运行期注册是死 API,故不对外暴露。
+    fn register(&mut self, creator: &'static dyn PluginCreator) {
         let name = creator.plugin_name();
         if self.creators.insert(name.to_string(), creator).is_some() {
             log::warn!(
@@ -82,8 +88,11 @@ impl PluginRegistry {
 /// 全局的惰性初始化插件注册表单例。
 static REGISTRY: OnceLock<PluginRegistry> = OnceLock::new();
 
-/// 获取全局注册表引用的公有函数。允许外部在运行时注册自定义 Creator 插件。
-pub fn registry() -> &'static PluginRegistry {
+/// 获取全局注册表引用(crate 内使用)。
+///
+/// 插件集由编译期 inventory 决定,不对外暴露注册能力;仅
+/// [`create_plugin`] / [`validate_plugin`] 两个入口对外。
+pub(crate) fn registry() -> &'static PluginRegistry {
     REGISTRY.get_or_init(PluginRegistry::new)
 }
 
