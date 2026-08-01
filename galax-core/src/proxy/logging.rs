@@ -75,6 +75,7 @@ impl Gateway {
         let error_type = match status_code {
             502 => "connect_upstream_failed",
             503 => "no_available_instance",
+            504 => "upstream_timeout",
             _ => "internal_error",
         };
         metrics::UPSTREAM_ERRORS
@@ -115,6 +116,25 @@ impl Gateway {
         target_service: &str,
     ) -> (u16, &'static str, String) {
         match e.esource() {
+            // 上游读/写超时:上游存活但响应慢,语义是 504 而非 502("连接失败"误导排查)
+            pingora::ErrorSource::Upstream
+                if matches!(
+                    e.etype(),
+                    pingora::ErrorType::ReadTimedout
+                        | pingora::ErrorType::WriteTimedout
+                        | pingora::ErrorType::ConnectTimedout
+                        | pingora::ErrorType::TLSHandshakeTimedout
+                ) =>
+            {
+                (
+                    504,
+                    "UPSTREAM_TIMEOUT",
+                    format!(
+                        "访问上游服务 [{}] 超时,服务可能负载过高或网络异常",
+                        target_service
+                    ),
+                )
+            }
             pingora::ErrorSource::Upstream => (
                 502,
                 "CONNECT_UPSTREAM_FAILED",
