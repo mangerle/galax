@@ -122,6 +122,9 @@ impl GatewayPlugin for CorsPlugin {
                     "Access-Control-Allow-Origin".to_string(),
                     origin.to_str().unwrap_or("").to_string(),
                 );
+                // Vary: Origin 让浏览器/CDN 按 Origin 区分预检响应缓存,
+                // 防止 origin A 的预检结果被复用给 origin B(缓存毒化)
+                cors_headers.insert("Vary".to_string(), "Origin".to_string());
 
                 if let Some(ref methods) = self.precompiled_allow_methods {
                     cors_headers.insert(
@@ -182,6 +185,13 @@ impl GatewayPlugin for CorsPlugin {
             upstream_response
                 .insert_header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val)
                 .map_err(|e| anyhow::anyhow!("插入 Access-Control-Allow-Origin 失败: {:?}", e))?;
+
+            // Vary: Origin 防止代理/浏览器把 origin A 的响应缓存复用给 origin B。
+            // 用 append 而非 insert:上游可能已有 Vary(如 Accept-Encoding),
+            // insert 会整体覆盖丢失,append 多行 Vary 按 RFC 7231 等价于逗号合并
+            upstream_response
+                .append_header(http::header::VARY, http::HeaderValue::from_static("Origin"))
+                .map_err(|e| anyhow::anyhow!("追加 Vary: Origin 失败: {:?}", e))?;
 
             if let Some(ref methods) = self.precompiled_allow_methods {
                 upstream_response
