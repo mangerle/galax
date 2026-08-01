@@ -69,6 +69,12 @@ impl BasicAuthPlugin {
             user_map.insert(user.username, (user.password, user.client_id));
         }
 
+        // realm 会拼入 WWW-Authenticate 头:双引号会破坏头结构,CR/LF 构成头注入,
+        // 均会导致 HeaderValue 构造失败后 401 静默丢失挑战头。创建期显式拒绝。
+        if config.realm.contains('"') || config.realm.contains('\r') || config.realm.contains('\n')
+        {
+            anyhow::bail!("BasicAuth realm 不能包含双引号或 CR/LF 字符");
+        }
         let www_authenticate_value = format!("Basic realm=\"{}\"", config.realm);
 
         let inject_user_header = if let Some(ref h_name) = config.inject_user_header {
