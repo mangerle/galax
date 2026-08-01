@@ -2,14 +2,31 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    middleware::from_fn_with_state,
+    middleware::{from_fn, from_fn_with_state},
     routing::{delete, get, post, put},
 };
-use tower_http::cors::CorsLayer;
 
 use crate::handlers::*;
 use crate::service::AppState;
 use crate::static_files::setup_frontend_routing;
+
+/// 安全响应头中间件:防点击劫持(X-Frame-Options)与 MIME 嗅探(X-Content-Type-Options)。
+async fn security_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::X_FRAME_OPTIONS,
+        http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        http::header::X_CONTENT_TYPE_OPTIONS,
+        http::HeaderValue::from_static("nosniff"),
+    );
+    response
+}
 
 /// 构建控制台后台 API 路由及前端静态资源服务。
 ///
@@ -77,8 +94,12 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .merge(protected_router)
         .with_state(state);
 
-    let cors = CorsLayer::permissive();
-    let app = Router::new().nest("/api", api_router).layer(cors);
+    // 前端与 API 同源部署(baseURL /api,生产由本服务 embed,开发经 Vite 同源代理),
+    // 不需要 CORS;permissive 反射任意 Origin 会消除浏览器对 API 的跨域隔离,
+    // 一旦 token 落入其他源即变成完整 CSRF + 响应读取通道,属纯防御减分项。
+    let app = Router::new()
+        .nest("/api", api_router)
+        .layer(from_fn(security_headers));
 
     setup_frontend_routing(app)
 }

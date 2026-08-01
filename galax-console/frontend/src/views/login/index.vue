@@ -91,7 +91,9 @@ onMounted(async () => {
 const loginForm = reactive({
   username: '',
   password: '',
-  remember: true,
+  // 默认不勾选"自动登录":勾选后 token 有效期长达 7 天,放大 localStorage 泄露
+  // 与中间人嗅探的暴露窗口;未勾选仅 1 小时会话。
+  remember: false,
 });
 
 const setupForm = reactive({
