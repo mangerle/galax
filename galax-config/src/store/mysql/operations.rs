@@ -127,8 +127,13 @@ impl MysqlConfigStore {
         .map(DiscoverySourceRow::into_def)
         .collect::<Result<Vec<_>>>()?;
 
+        // username 列有意使用 utf8mb4_bin 排序规则(与 File 后端一致,大小写敏感精确匹配,
+        // 见 docs/sql/mysql.sql 与 mysql-migration.sql);MySQL 会为 _bin 列置 BINARY 标志,
+        // sqlx 将其上报为 VARBINARY 而非 VARCHAR,String 解码直接不兼容。
+        // CONVERT 转回连接字符集的文本形态(非二进制排序规则),仅影响读取形态,不改变列定义。
         let users = sqlx::query_as::<_, UserRow>(
-            "SELECT username, role, password_hash, created_at, updated_at
+            "SELECT CONVERT(username USING utf8mb4) AS username,
+                    role, password_hash, created_at, updated_at
              FROM users ORDER BY created_at, username",
         )
         .fetch_all(&mut **tx)
@@ -180,22 +185,24 @@ impl MysqlConfigStore {
             Self::upsert_service_inner(name, service, tx).await?;
         }
 
-        // 先清 domains(certificate_id 外键 ON DELETE RESTRICT 引用 certificates),
-        // 再清 certificates,否则存在域名→证书绑定时 DELETE 报 1451 外键违例。
+        // 清空顺序:先 domains 再 certificates(certificate_id 外键 ON DELETE
+        // RESTRICT 引用 certificates,反向清空 DELETE 报 1451 外键违例)。
         sqlx::query("DELETE FROM domains")
             .execute(&mut **tx)
             .await
             .context("清空 domains 表失败")?;
-        for domain in &config.domains {
-            Self::upsert_domain_inner(domain, tx).await?;
-        }
-
         sqlx::query("DELETE FROM certificates")
             .execute(&mut **tx)
             .await
             .context("清空 certificates 表失败")?;
+
+        // 写回顺序与清空相反:先 certificates 再 domains,否则新域名引用
+        // 同一事务中新建的证书时外键检查失败(引用的证书不存在)。
         for cert in &config.certificates {
             Self::upsert_certificate_inner(cert, tx).await?;
+        }
+        for domain in &config.domains {
+            Self::upsert_domain_inner(domain, tx).await?;
         }
 
         let sse_mode_str = enum_to_varchar(&config.mcp.sse_endpoint_mode, "mcp.sse_endpoint_mode")?;
@@ -262,6 +269,27 @@ impl MysqlConfigStore {
 
     // ==================== 行级写逻辑(内部 SQL 实现) ====================
 
+    /// 主键存在性检查,配合 config_meta 行锁使用(全部写路径先取该行锁,
+    /// 串行化后「查 → 写」无竞态)。
+    ///
+    /// 为什么需要:sqlx 连接开启 CLIENT_FOUND_ROWS 能力位,`INSERT ... ON DUPLICATE
+    /// KEY UPDATE` 的 `rows_affected()` 恒为「匹配行数」(新增 1、命中更新也 1),
+    /// 无法据此区分新增/更新;须先查主键存在性,返回 `!exists` 作 is_new。
+    async fn entity_exists_inner(
+        tx: &mut Transaction<'_, MySql>,
+        table: &str,
+        pk_col: &str,
+        pk: &str,
+    ) -> Result<bool> {
+        let sql = format!("SELECT 1 FROM {table} WHERE {pk_col} = ? LIMIT 1");
+        let found = sqlx::query_scalar::<_, i64>(&sql)
+            .bind(pk)
+            .fetch_optional(&mut **tx)
+            .await
+            .with_context(|| format!("查询 {table} 主键 [{pk}] 存在性失败"))?;
+        Ok(found.is_some())
+    }
+
     pub(super) async fn upsert_route_inner(
         route: &RouteDefinition,
         tx: &mut Transaction<'_, MySql>,
@@ -283,7 +311,8 @@ impl MysqlConfigStore {
             None => None,
         };
 
-        let result = sqlx::query(
+        let is_new = !Self::entity_exists_inner(tx, "routes", "id", &route.id).await?;
+        sqlx::query(
             "INSERT INTO routes (id, uri, `order`, predicates, plugins, strip_prefix, strip_index, timeout)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
@@ -307,7 +336,7 @@ impl MysqlConfigStore {
         .await
         .with_context(|| format!("写入路由 [{}] 失败", route.id))?;
 
-        Ok(result.rows_affected() == 1)
+        Ok(is_new)
     }
 
     pub(super) async fn delete_route_inner(
@@ -332,6 +361,7 @@ impl MysqlConfigStore {
             None => None,
         };
 
+        let is_new = !Self::entity_exists_inner(tx, table, "name", &plugin.name).await?;
         let sql = format!(
             "INSERT INTO {table} (name, args, `order`)
              VALUES (?, ?, ?)
@@ -340,7 +370,7 @@ impl MysqlConfigStore {
                  `order` = VALUES(`order`)"
         );
 
-        let result = sqlx::query(&sql)
+        sqlx::query(&sql)
             .bind(&plugin.name)
             .bind(args_str)
             .bind(plugin.order)
@@ -348,7 +378,7 @@ impl MysqlConfigStore {
             .await
             .with_context(|| format!("写入插件 [{}] 到表 [{table}] 失败", plugin.name))?;
 
-        Ok(result.rows_affected() == 1)
+        Ok(is_new)
     }
 
     pub(super) async fn delete_plugin_inner(
@@ -381,7 +411,8 @@ impl MysqlConfigStore {
             None => None,
         };
 
-        let result = sqlx::query(
+        let is_new = !Self::entity_exists_inner(tx, "services", "name", name).await?;
+        sqlx::query(
             "INSERT INTO services (name, lb_policy, protocol, tls, health_check, timeout)
              VALUES (?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
@@ -401,7 +432,7 @@ impl MysqlConfigStore {
         .await
         .with_context(|| format!("写入服务 [{name}] 失败"))?;
 
-        Ok(result.rows_affected() == 1)
+        Ok(is_new)
     }
 
     pub(super) async fn delete_service_inner(
@@ -420,7 +451,8 @@ impl MysqlConfigStore {
         cert: &CertificateConfig,
         tx: &mut Transaction<'_, MySql>,
     ) -> Result<bool> {
-        let result = sqlx::query(
+        let is_new = !Self::entity_exists_inner(tx, "certificates", "id", &cert.id).await?;
+        sqlx::query(
             "INSERT INTO certificates (id, cert, `key`)
              VALUES (?, ?, ?)
              ON DUPLICATE KEY UPDATE
@@ -434,7 +466,7 @@ impl MysqlConfigStore {
         .await
         .with_context(|| format!("写入证书 [{}] 失败", cert.id))?;
 
-        Ok(result.rows_affected() == 1)
+        Ok(is_new)
     }
 
     pub(super) async fn delete_certificate_inner(
@@ -464,7 +496,8 @@ impl MysqlConfigStore {
             &format!("domains[{}].https_mode", domain.host),
         )?;
 
-        let result = sqlx::query(
+        let is_new = !Self::entity_exists_inner(tx, "domains", "host", &domain.host).await?;
+        sqlx::query(
             "INSERT INTO domains (host, certificate_id, https_mode)
              VALUES (?, ?, ?)
              ON DUPLICATE KEY UPDATE
@@ -488,7 +521,7 @@ impl MysqlConfigStore {
             }
         })?;
 
-        Ok(result.rows_affected() == 1)
+        Ok(is_new)
     }
 
     pub(super) async fn delete_domain_inner(
@@ -543,7 +576,8 @@ impl MysqlConfigStore {
         let include_str = to_json_text(&service.openapi.include, "mcp_services.openapi_include")?;
         let exclude_str = to_json_text(&service.openapi.exclude, "mcp_services.openapi_exclude")?;
 
-        let result = sqlx::query(
+        let is_new = !Self::entity_exists_inner(tx, "mcp_services", "id", &service.id).await?;
+        sqlx::query(
             "INSERT INTO mcp_services
                 (id, enabled, description, base_path, upstream,
                  openapi_type, openapi_path, openapi_url, openapi_content, openapi_refresh,
@@ -578,7 +612,7 @@ impl MysqlConfigStore {
         .await
         .with_context(|| format!("写入 MCP 服务 [{}] 失败", service.id))?;
 
-        Ok(result.rows_affected() == 1)
+        Ok(is_new)
     }
 
     pub(super) async fn delete_mcp_service_inner(
@@ -600,7 +634,8 @@ impl MysqlConfigStore {
         let type_str = source.type_name();
         let config_str = to_json_text(source, "discovery_source")?;
 
-        let result = sqlx::query(
+        let is_new = !Self::entity_exists_inner(tx, "discovery_sources", "id", source.id()).await?;
+        sqlx::query(
             "INSERT INTO discovery_sources (id, type, config)
              VALUES (?, ?, ?)
              ON DUPLICATE KEY UPDATE
@@ -614,7 +649,7 @@ impl MysqlConfigStore {
         .await
         .with_context(|| format!("写入发现源 [{}] 失败", source.id()))?;
 
-        Ok(result.rows_affected() == 1)
+        Ok(is_new)
     }
 
     pub(super) async fn delete_discovery_source_inner(
@@ -634,7 +669,8 @@ impl MysqlConfigStore {
         tx: &mut Transaction<'_, MySql>,
     ) -> Result<bool> {
         let role_str = enum_to_varchar(&user.role, "users.role")?;
-        let result = sqlx::query(
+        let is_new = !Self::entity_exists_inner(tx, "users", "username", &user.username).await?;
+        sqlx::query(
             "INSERT INTO users (username, role, password_hash, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
@@ -650,6 +686,6 @@ impl MysqlConfigStore {
         .execute(&mut **tx)
         .await
         .with_context(|| format!("写入用户 [{}] 失败", user.username))?;
-        Ok(result.rows_affected() == 1)
+        Ok(is_new)
     }
 }

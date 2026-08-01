@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::FromRow;
+use sqlx::types::Json;
 
 use galax_common::{
     CertificateConfig, DiscoveryConfig, DomainConfig, McpServiceConfig, OpenapiConfig,
@@ -254,15 +255,19 @@ impl McpServiceRow {
 }
 
 /// discovery_sources 表行映射:id + config(完整 JSON,含 type tag)。
+///
+/// config 列是 MySQL 原生 JSON 类型,sqlx 的 String 解码不接受 JSON 列类型
+/// (mismatched types),须用 `Json<T>` 包装解码;空表时零行不触发解码,首次
+/// 写入数据后才会暴露,见 test_mysql_modify_all_roundtrip 回归用例。
 #[derive(FromRow)]
 pub(crate) struct DiscoverySourceRow {
     pub(crate) id: String,
-    pub(crate) config: String,
+    pub(crate) config: Json<serde_json::Value>,
 }
 
 impl DiscoverySourceRow {
     pub(crate) fn into_def(self) -> Result<DiscoveryConfig> {
-        serde_json::from_str::<DiscoveryConfig>(&self.config)
+        serde_json::from_value(self.config.0)
             .with_context(|| format!("反序列化发现源 [{}] 的 config 失败", self.id))
     }
 }

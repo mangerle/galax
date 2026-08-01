@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use super::*;
 use galax_common::{
-    CertificateConfig, DomainConfig, HttpsMode, McpServiceConfig, OpenapiConfig, OpenapiLocation,
-    PluginDefinition, RouteDefinition, ServiceConfig, UpstreamProtocol, UserDefinition, UserRole,
+    CertificateConfig, DiscoveryConfig, DomainConfig, HttpsMode, McpServiceConfig, OpenapiConfig,
+    OpenapiLocation, PluginDefinition, RouteDefinition, ServiceConfig, ServiceInstance,
+    UpstreamProtocol, UserDefinition, UserRole,
 };
 
 /// 格式化为合法 mysql:// 带有可解析的主机/端口与简单密码。
@@ -64,7 +65,7 @@ async fn setup() -> Option<MysqlConfigStore> {
         .await
         .ok()?;
     sqlx::query(
-        "UPDATE mcp_global SET path_prefix = '/mcp', sse_endpoint_mode = 'separate', response_buffer_limit = 1048576 WHERE id = 1",
+        "UPDATE mcp_global SET path_prefix = '/mcp', sse_endpoint_mode = 'separated', response_buffer_limit = 1048576 WHERE id = 1",
     )
     .execute(&mut *tx)
     .await
@@ -213,6 +214,25 @@ async fn test_mysql_modify_all_roundtrip() {
                 .push(domain("api.example.com", Some("cert1")));
             config.mcp.path_prefix = "/mcp-v2".to_string();
             config.mcp_services.push(mcp_service("petstore"));
+            // 发现源 config 列是原生 JSON 类型,必须覆盖"非空表读回"路径
+            // (空表零行不触发列解码,JSON→String 类型不兼容的回归会被漏掉)
+            config.discovery_sources.push(DiscoveryConfig::Static {
+                id: "static-1".to_string(),
+                services: [(
+                    "agree".to_string(),
+                    vec![ServiceInstance {
+                        instance_id: String::new(),
+                        service_name: String::new(),
+                        ip: "127.0.0.1".to_string(),
+                        port: 8031,
+                        metadata: Default::default(),
+                        weight: 100,
+                        active_conns: Default::default(),
+                    }],
+                )]
+                .into_iter()
+                .collect(),
+            });
             config.users.push(UserDefinition {
                 username: "admin".to_string(),
                 role: UserRole::Admin,
@@ -239,6 +259,15 @@ async fn test_mysql_modify_all_roundtrip() {
     assert_eq!(loaded.mcp.path_prefix, "/mcp-v2");
     assert_eq!(loaded.mcp_services.len(), 1);
     assert_eq!(loaded.mcp_services[0].id, "petstore");
+    assert_eq!(loaded.discovery_sources.len(), 1);
+    match &loaded.discovery_sources[0] {
+        DiscoveryConfig::Static { id, services } => {
+            assert_eq!(id, "static-1");
+            assert_eq!(services["agree"][0].ip, "127.0.0.1");
+            assert_eq!(services["agree"][0].port, 8031);
+        }
+        _ => panic!("读回应为 Static 发现源"),
+    }
     assert_eq!(loaded.users.len(), 1);
     assert_eq!(loaded.users[0].username, "admin");
     assert_eq!(loaded.users[0].role, UserRole::Admin);
@@ -668,17 +697,17 @@ async fn test_mysql_user_crud() {
     assert_eq!(loaded.users.len(), 1);
     assert_eq!(loaded.users[0].username, "admin");
 
-    // 删除最后一个 admin 应被 validate 拒绝(users 非空时至少一个 admin)
-    let err = store
+    // 删除最后一个 admin 后 users 为空,进入「未初始化」状态——这是设计语义
+    // (users 为空时可调 /api/setup/init 重建管理员,见 docs/console_auth_design.md),
+    // validate 的「至少一个 admin」约束只作用于非空 users。
+    store
         .delete_user("admin")
         .await
-        .expect_err("删除最后一个 admin 应被校验拒绝");
-    assert!(
-        format!("{err:?}").contains("admin"),
-        "期望错误信息提示至少一个 admin,实际: {err:?}"
-    );
+        .expect("删除最后一个 admin 应成功(users 为空即未初始化状态)");
+    let loaded = store.load_config().await.expect("读取配置应成功");
+    assert!(loaded.users.is_empty(), "删除后应回到未初始化(users 为空)");
 
-    // 新增第二个 admin 后,删除原 admin 应成功(仍保留 admin)
+    // 未初始化状态下重建两个 admin,再删其一:仍有另一 admin 在场,应成功
     store
         .upsert_user(UserDefinition {
             username: "temp".to_string(),
@@ -686,6 +715,16 @@ async fn test_mysql_user_crud() {
             password_hash: "$argon2id$v=19$temp".to_string(),
             created_at: 4000,
             updated_at: 4000,
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_user(UserDefinition {
+            username: "admin".to_string(),
+            role: UserRole::Admin,
+            password_hash: "$argon2id$v=19$admin".to_string(),
+            created_at: 4001,
+            updated_at: 4001,
         })
         .await
         .unwrap();
