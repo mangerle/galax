@@ -140,5 +140,8 @@ mod tests {
         assert!(match_host("*.example.com", "sub.example.com"));
         assert!(!match_host("*.example.com", "notexample.com"));
         assert!(!match_host("*.example.com", "example.com"));
+        // 单 label 语义:*.example.com 不匹配多级子域
+        assert!(!match_host("*.example.com", "a.b.example.com"));
+        assert!(match_host("*.sub.example.com", "api.sub.example.com"));
     }
 }

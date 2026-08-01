@@ -131,12 +131,21 @@ impl TlsCertificateManager {
         }
 
         // 2. 通配符域名匹配 (例如 `*.example.com` 匹配 `api.example.com`)
-        // 大小写不敏感(DNS 规范) + 点号边界(防 notexample.com 误命中 *.example.com)
+        // 大小写不敏感(DNS 规范) + 点号边界(防 notexample.com 误命中 *.example.com)。
+        // 多个通配符同时命中时取后缀最长(最具体)者,消除 HashMap 迭代顺序不确定性
+        // (如 *.example.com 与 *.sub.example.com 并存时,api.sub.example.com 应稳定选后者)。
+        let mut best: Option<(usize, &String)> = None;
         for (pattern, cert_id) in &self.domain_to_cert {
             if galax_common::matches_wildcard_suffix(pattern, servername) {
-                if let Some(ctx) = self.cert_contexts.get(cert_id) {
-                    return Some(ctx);
+                let specificity = pattern.len();
+                if best.map(|(s, _)| specificity > s).unwrap_or(true) {
+                    best = Some((specificity, cert_id));
                 }
+            }
+        }
+        if let Some((_, cert_id)) = best {
+            if let Some(ctx) = self.cert_contexts.get(cert_id) {
+                return Some(ctx);
             }
         }
 

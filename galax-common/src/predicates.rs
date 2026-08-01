@@ -118,8 +118,15 @@ pub fn matches_wildcard_suffix(pattern: &str, host: &str) -> bool {
     let Some(suffix) = pattern.strip_prefix("*.") else {
         return false;
     };
+    // 通配符仅匹配单个 label(RFC 6125): *.example.com 匹配 a.example.com,
+    // 不匹配 a.b.example.com(多级)与 example.com(空 label)。
     let n = suffix.len();
-    host.len() > n
-        && host.as_bytes()[host.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
-        && host.as_bytes()[host.len() - n - 1] == b'.'
+    if host.len() <= n
+        || !host.as_bytes()[host.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
+        || host.as_bytes()[host.len() - n - 1] != b'.'
+    {
+        return false;
+    }
+    // label(后缀之前的段)内不得再含 '.',拒绝多级后缀匹配
+    !host.as_bytes()[..host.len() - n - 1].contains(&b'.')
 }
