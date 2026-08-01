@@ -271,6 +271,17 @@ impl Gateway {
                             headers,
                         }) => {
                             ctx.short_circuited = true;
+                            // 与 request_filter 阶段短路一致:手动计数指标(handle_logging
+                            // 对 short_circuited 请求跳过 REQUESTS 计数,短路点不补记则
+                            // 请求体超限类拦截在监控中完全不可见)。
+                            let route_id = ctx.route_id();
+                            let method = session.req_header().method.as_str();
+                            let mut buf = itoa::Buffer::new();
+                            let status_str = buf.format(status);
+                            metrics::PLUGIN_SHORT_CIRCUITS
+                                .with_label_values(&[route_id, plugin.name(), status_str])
+                                .inc();
+                            record_request(route_id, method, status);
                             let _ = respond_short_circuit(session, status, &sc_body, headers).await;
                             *body = None;
                             log::warn!("请求体超过大小限制，已终止请求转发");
@@ -330,6 +341,16 @@ impl Gateway {
                         Ok(galax_plugin::PluginAction::ShortCircuit { .. }) => {
                             *body = None;
                             ctx.short_circuited = true;
+                            // 响应体超限截断同样补记短路指标与请求计数(见 request_body_filter)
+                            let route_id = ctx.route_id();
+                            let method = session.req_header().method.as_str();
+                            let status = ctx.upstream_status.unwrap_or(502);
+                            let mut buf = itoa::Buffer::new();
+                            let status_str = buf.format(status);
+                            metrics::PLUGIN_SHORT_CIRCUITS
+                                .with_label_values(&[route_id, plugin.name(), status_str])
+                                .inc();
+                            record_request(route_id, method, status);
                             log::warn!("响应体超过大小限制，已截断响应");
                             return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }
