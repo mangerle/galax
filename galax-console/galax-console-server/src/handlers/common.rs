@@ -47,14 +47,33 @@ impl std::fmt::Display for NotFoundErr {
 
 impl std::error::Error for NotFoundErr {}
 
-/// 统一映射配置仓库写入错误:业务冲突 -> 400,目标不存在 -> 404,
-/// 其余(语义校验失败 / IO 失败等) -> 500。
+/// 语义校验失败标记错误(客户端输入不合法:如 MCP 服务 id 字符集非法、
+/// OpenAPI 来源为空、关联证书不存在等)。
+/// 在 modify_all 闭包内以 `anyhow::bail!(ValidationErr(..))` 抛出,
+/// 由 [`map_store_err`] 精确 downcast 后映射为 400 Bad Request,
+/// 使前端能拿到具体校验原因而非笼统的 500。
+#[derive(Debug)]
+pub(crate) struct ValidationErr(pub(crate) String);
+
+impl std::fmt::Display for ValidationErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ValidationErr {}
+
+/// 统一映射配置仓库写入错误:业务冲突 -> 409,目标不存在 -> 404,
+/// 语义校验失败 -> 400,其余(IO 失败等) -> 500。
 pub(crate) fn map_store_err(e: anyhow::Error) -> Response {
     if let Some(c) = e.downcast_ref::<ConflictErr>() {
         return error_response(StatusCode::CONFLICT, 409, c.0.clone());
     }
     if let Some(n) = e.downcast_ref::<NotFoundErr>() {
         return not_found(n.0.clone());
+    }
+    if let Some(v) = e.downcast_ref::<ValidationErr>() {
+        return bad_request(v.0.clone());
     }
     // 错误详情只进日志,不回显给客户端(可能包含 MySQL 驱动错误/文件路径等内部细节)
     log::error!("写入动态配置失败: {:?}", e);

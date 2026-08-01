@@ -63,17 +63,26 @@ pub async fn create_mcp_service(
 ) -> impl IntoResponse {
     let svc_id = payload.id.clone();
 
-    // 「存在性/保留字检查 + 写入」在 modify_all 闭包内原子完成
+    // 语义校验预检:modify_all 内全量 validate 的错误统一映射 500,前端拿不到
+    // 具体原因;此处按实体级规则预检(id 字符集/OpenAPI 来源/保留字等),
+    // 失败直接回 400 携带具体原因。锁内闭包仍按同规则复核(以锁内快照的
+    // path_prefix 为准),预检只是快速失败路径,正确性由锁内校验兜底。
+    let default_prefix = load_config_or_err!(state).mcp.path_prefix.clone();
+    if let Err(e) = galax_common::validate_mcp_entity(&payload, &default_prefix) {
+        return bad_request(e.to_string());
+    }
+
+    // 「存在性检查 + 写入」在 modify_all 闭包内原子完成
     let result = state
         .config_store
         .modify_all(Box::new(move |config| {
+            // 语义校验以锁内快照的 path_prefix 为准,消除预检与写入之间
+            // path_prefix 热更新导致的校验漂移;失败包装为 ValidationErr -> 400。
+            // 保留字(sse/messages)与 id 字符集等规则已含在 validate_mcp_entity 中。
+            galax_common::validate_mcp_entity(&payload, &config.mcp.path_prefix)
+                .map_err(|e| ValidationErr(e.to_string()))?;
             if config.mcp_services.iter().any(|s| s.id == payload.id) {
                 anyhow::bail!(ConflictErr(format!("MCP 服务 ID [{}] 已存在", payload.id)));
-            }
-            if payload.id == "sse" || payload.id == "messages" {
-                anyhow::bail!(ConflictErr(
-                    "MCP 服务 ID 不能为保留字 'sse' 或 'messages'".to_string()
-                ));
             }
             config.mcp_services.push(payload);
             Ok(())
@@ -97,7 +106,14 @@ pub async fn update_mcp_service(
     AxumPath(service_id): AxumPath<String>,
     Json(payload): Json<galax_config::McpServiceConfig>,
 ) -> impl IntoResponse {
-    // 「定位目标 + 新 id 冲突/保留字检查 + 替换」在闭包内原子完成(允许通过 payload.id 改名)
+    // 语义校验预检(同 create):失败直接回 400 携带具体原因,
+    // 避免落入 modify_all 全量 validate 的 500 笼统响应
+    let default_prefix = load_config_or_err!(state).mcp.path_prefix.clone();
+    if let Err(e) = galax_common::validate_mcp_entity(&payload, &default_prefix) {
+        return bad_request(e.to_string());
+    }
+
+    // 「定位目标 + 新 id 冲突检查 + 替换」在闭包内原子完成(允许通过 payload.id 改名)
     let service_id_for_log = service_id.clone();
     let result = state
         .config_store
@@ -117,11 +133,10 @@ pub async fn update_mcp_service(
                     payload.id
                 )));
             }
-            if payload.id == "sse" || payload.id == "messages" {
-                anyhow::bail!(ConflictErr(
-                    "MCP 服务 ID 不能为保留字 'sse' 或 'messages'".to_string()
-                ));
-            }
+            // 语义校验以锁内快照的 path_prefix 为准(同 create);
+            // 保留字(sse/messages)与 id 字符集等规则已含在 validate_mcp_entity 中。
+            galax_common::validate_mcp_entity(&payload, &config.mcp.path_prefix)
+                .map_err(|e| ValidationErr(e.to_string()))?;
             config.mcp_services[idx] = payload;
             Ok(())
         }))

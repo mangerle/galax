@@ -44,24 +44,35 @@ pub async fn create_domain(
         galax_config::HttpsMode::Off
     };
 
-    // 前置检查绑定的证书是否存在(友好 400;后端 modify_all 的全量 validate 会再兜底)
-    if let Some(cert_id) = &payload.cert_identifier {
-        if !cert_id.is_empty() {
-            let config = load_config_or_err!(state);
-            if !config.certificates.iter().any(|c| &c.id == cert_id) {
-                return bad_request(format!("关联证书 [{}] 不存在", cert_id));
-            }
-        }
-    }
-
     let domain = galax_config::DomainConfig {
         host: payload.name.clone(),
         certificate_id: payload.cert_identifier.filter(|s| !s.is_empty()),
         https_mode,
     };
 
-    // 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)
-    match state.config_store.upsert_domain(domain).await {
+    // 「证书存在性检查 + upsert」整体移入 modify_all 闭包,与全量 validate
+    // 同域(写锁/事务内)执行:消除锁外「先读配置检查、后锁内写入」的 TOCTOU
+    // (检查通过后、写入前证书被并发删除,仍会写入悬空引用)。
+    // 校验失败包装为 ValidationErr -> 400,前端能拿到具体原因。
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if let Some(cert_id) = &domain.certificate_id {
+                if !config.certificates.iter().any(|c| &c.id == cert_id) {
+                    anyhow::bail!(ValidationErr(format!("关联证书 [{}] 不存在", cert_id)));
+                }
+            }
+            // 存在就更新，不存在就插入(upsert 语义)
+            if let Some(existing) = config.domains.iter_mut().find(|d| d.host == domain.host) {
+                *existing = domain;
+            } else {
+                config.domains.push(domain);
+            }
+            Ok(())
+        }))
+        .await;
+
+    match result {
         Ok(_) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
             state.invalidate_config_cache();
