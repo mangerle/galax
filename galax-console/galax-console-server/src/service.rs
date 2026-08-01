@@ -160,7 +160,7 @@ impl SystemInfo {
     }
 }
 
-/// 控制台全局状态（无状态 JWT 验签）
+/// 控制台全局状态
 pub struct AppState {
     pub config_store: Arc<dyn ConfigStore>,
     pub system_info: Arc<SystemInfo>,
@@ -170,10 +170,14 @@ pub struct AppState {
     pub lb_registry: Arc<LoadBalancerRegistry>,
     /// JWT 签名安全密钥字节序列
     pub jwt_secret: Vec<u8>,
-    /// 登录失败限流器(按用户名,防暴力破解)
+    /// 登录失败限流器(按用户名 + IP,防暴力破解)
     pub(crate) login_limiter: LoginRateLimiter,
     /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
     pub(crate) setup_semaphore: Arc<Semaphore>,
+    /// 鉴权回查的用户快照缓存:(快照时刻, 用户列表)。
+    /// 避免每个 API 请求都触发一次全量配置加载(File=读文件解析/Nacos=HTTP/MySQL=查询)。
+    pub(crate) user_cache:
+        parking_lot::Mutex<Option<(std::time::Instant, Vec<galax_common::UserDefinition>)>>,
 }
 
 // 统一 API 响应包装
@@ -223,6 +227,7 @@ async fn start_console_server(
         jwt_secret: jwt_secret_bytes,
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),
+        user_cache: parking_lot::Mutex::new(None),
     });
 
     let app = build_app_router(state);

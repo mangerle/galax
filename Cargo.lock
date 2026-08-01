@@ -1372,6 +1372,7 @@ dependencies = [
  "log",
  "mime_guess",
  "openssl",
+ "parking_lot",
  "pingora",
  "prometheus",
  "regex",

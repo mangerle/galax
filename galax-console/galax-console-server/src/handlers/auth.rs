@@ -104,22 +104,10 @@ pub async fn auth_middleware(
     match decode::<Claims>(&token, &decoding_key, &validation) {
         Ok(token_data) => {
             // 撤销语义:被删除的用户、被降级的管理员,其旧 token 在有效期内不得继续
-            // 生效。无状态 JWT 无法主动吊销,这里每次请求回查当前配置中的用户存在性
-            // 与角色(控制台为低频管理面,每次查一次配置快照可接受)。
+            // 生效。无状态 JWT 无法主动吊销,这里回查当前配置中的用户存在性与角色。
             let username = token_data.claims.sub;
             let role = token_data.claims.role;
-            let still_valid = match state.config_store.load_config().await {
-                Ok(cfg) => cfg
-                    .users
-                    .iter()
-                    .find(|u| u.username == username)
-                    .map(|u| u.role == role)
-                    .unwrap_or(false),
-                Err(e) => {
-                    log::error!("鉴权回查用户 [{}] 时读取配置失败: {:?}", username, e);
-                    false
-                }
-            };
+            let still_valid = check_user_valid(&state, &username, role).await;
             if !still_valid {
                 return unauthorized("账号不存在或已被停用,请重新登录");
             }
@@ -132,6 +120,55 @@ pub async fn auth_middleware(
             log::warn!("JWT 签名验证失败: {:?}", e);
             unauthorized("登录已过期或凭证无效,请重新登录")
         }
+    }
+}
+
+/// 鉴权回查:用户存在且角色未变则通过。
+///
+/// - 用户快照带 5s TTL 缓存,避免每个 API 请求都触发一次全量配置加载
+///   (File=读文件解析 / Nacos=HTTP / MySQL=查询,前端并发请求会放大为持续存储负载);
+/// - 配置源瞬时故障时**放行**本次请求(撤销检查暂时失效,验签本身已通过):
+///   否则一次可恢复的存储抖动会把所有在线会话打成 401,前端清 token 全员登出,
+///   且登录接口同样因读配置失败而 500,控制台整体不可用。
+async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole) -> bool {
+    use std::time::{Duration, Instant};
+    const CACHE_TTL: Duration = Duration::from_secs(5);
+
+    // 1. 尝试命中 TTL 缓存
+    let snapshot: Option<Vec<galax_common::UserDefinition>> = {
+        let cache = state.user_cache.lock();
+        cache
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
+            .map(|(_, users)| users.clone())
+    };
+    let users: Option<Vec<galax_common::UserDefinition>> = match snapshot {
+        Some(users) => Some(users),
+        None => match state.config_store.load_config().await {
+            Ok(cfg) => {
+                let users = cfg.users;
+                let snapshot = users.clone();
+                *state.user_cache.lock() = Some((Instant::now(), snapshot));
+                Some(users)
+            }
+            Err(e) => {
+                log::warn!("鉴权回查读取配置失败,本次请求放行(存储瞬时故障): {:?}", e);
+                // 有过期快照用之;无快照则放行
+                state
+                    .user_cache
+                    .lock()
+                    .as_ref()
+                    .map(|(_, users)| users.clone())
+            }
+        },
+    };
+    match users {
+        Some(users) => users
+            .iter()
+            .find(|u| u.username == username)
+            .map(|u| u.role == role)
+            .unwrap_or(false),
+        None => true, // 存储故障且无任何快照:放行
     }
 }
 
