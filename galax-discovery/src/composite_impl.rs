@@ -309,16 +309,12 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             cache: Mutex::new(HashMap::new()),
             callback,
         });
-        {
-            let mut subs = self.subscriptions.lock();
-            if subs.contains_key(service_name) {
-                anyhow::bail!(
-                    "服务 [{}] 已建立订阅,禁止重复订阅(应为单次懒加载触发)",
-                    service_name
-                );
-            }
-            subs.insert(service_name.to_string(), subscription.clone());
-        }
+        // 允许重复订阅:LB 策略变更驱逐后重建会再次 subscribe 同一服务。
+        // 旧订阅替换为新订阅(旧的 sub_callback 仍被子客户端持有,其回调写入已被
+        // 替换的旧 cache,仅无效工作,无泄漏)。
+        self.subscriptions
+            .lock()
+            .insert(service_name.to_string(), subscription.clone());
 
         // 1. 对全部子客户端:拉取初始实例写 cache + 注册变更回调
         let clients = self.clients.load_full();

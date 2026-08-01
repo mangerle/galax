@@ -35,7 +35,9 @@ pub struct LoadBalancerRegistry {
     ///
     /// 相比「无锁读缓存 + 加锁初始化表」的双字段方案,单字段省去了两份映射的一致性维护
     /// (`get_or_create` 双写、`apply_policies` 双删),代价是热路径从纯无锁读降为分片读锁。
-    cells: DashMap<String, Arc<OnceCell<Arc<ServiceLoadBalancer>>>>,
+    /// cell 存 `Result`:构建失败(首次拉取/订阅失败)时调用方移除 cell 使下次请求重试,
+    /// 避免「失败后永久 503 直到策略变更驱逐」。
+    cells: DashMap<String, Arc<OnceCell<Result<Arc<ServiceLoadBalancer>>>>>,
 }
 
 impl Default for LoadBalancerRegistry {
@@ -75,7 +77,7 @@ impl LoadBalancerRegistry {
     pub fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
         let mut map = HashMap::new();
         for entry in self.cells.iter() {
-            if let Some(lb) = entry.value().get() {
+            if let Some(Ok(lb)) = entry.value().get() {
                 map.insert(entry.key().clone(), lb.clone());
             }
         }
@@ -92,7 +94,7 @@ impl LoadBalancerRegistry {
         if let Some(lb) = self
             .cells
             .get(service_name)
-            .and_then(|entry| entry.get().cloned())
+            .and_then(|entry| entry.get().and_then(|r| r.as_ref().ok().cloned()))
         {
             return Ok(lb);
         }
@@ -120,14 +122,23 @@ impl LoadBalancerRegistry {
 
         // OnceCell::get_or_init 提供 SingleFlight:并发首次访问只执行一次初始化闭包,
         // 其余请求等待并共享结果;同时覆盖「cell 已存在但尚未初始化」的中间态。
-        let lb = cell
+        let result = cell
             .get_or_init(|| async {
                 self.build_load_balancer(service_name, discovery_client.clone())
                     .await
             })
             .await;
-
-        Ok(lb.clone())
+        match result {
+            Ok(lb) => Ok(lb.clone()),
+            Err(e) => {
+                // 构建失败(首次拉取/订阅失败,无实例变更推送通道):移除 cell,
+                // 下次请求重新走懒加载直到成功,修复「失败后永久 503」问题。
+                self.cells.remove(service_name);
+                Err(anyhow::anyhow!(
+                    "服务 [{service_name}] 负载均衡器懒加载失败: {e}"
+                ))
+            }
+        }
     }
 
     /// 构建并初始化单个服务的负载均衡器,注册实例变更监听。
@@ -136,7 +147,7 @@ impl LoadBalancerRegistry {
         &self,
         service_name: &str,
         discovery_client: Arc<dyn DiscoveryClient>,
-    ) -> Arc<ServiceLoadBalancer> {
+    ) -> Result<Arc<ServiceLoadBalancer>> {
         log::info!(
             "首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...",
             service_name
@@ -196,16 +207,22 @@ impl LoadBalancerRegistry {
         });
 
         if let Err(e) = client_clone.subscribe(service_name, callback).await {
+            // 订阅失败意味着没有实例变更推送通道:实例列表将停留在首次快照,
+            // 注册中心恢复后实例变更也无法到达 LB,流量持续打向已下线节点。
+            // 返回 Err 使 OnceCell 保持未初始化,下次请求重新走懒加载直到成功;
+            // 该请求本身在 select_lb_peer 处得到 503,而非「空列表静默转发」。
             log::error!(
-                "为服务 [service={}] 注册变更订阅失败: {:?}",
+                "为服务 [service={}] 注册变更订阅失败,本次不缓存 LB,下次请求将重试: {:?}",
                 service_name,
                 e
             );
-        } else {
-            log::info!("已成功为服务 [service={}] 注册事件监听器", service_name);
+            return Err(anyhow::anyhow!(
+                "为服务 [{service_name}] 注册实例变更订阅失败: {e}"
+            ));
         }
+        log::info!("已成功为服务 [service={}] 注册事件监听器", service_name);
 
-        lb
+        Ok(lb)
     }
 
     /// 更新服务级的健康检查配置。
@@ -228,7 +245,7 @@ impl LoadBalancerRegistry {
         let mut updated = 0usize;
         for entry in self.cells.iter() {
             let svc = entry.key();
-            if let Some(lb) = entry.value().get() {
+            if let Some(Ok(lb)) = entry.value().get() {
                 let old_cfg = old.get(svc).and_then(|c| c.as_ref());
                 let new_cfg = new_configs.get(svc).and_then(|c| c.as_ref()).cloned();
 
@@ -251,7 +268,7 @@ impl LoadBalancerRegistry {
     /// 遍历所有已懒加载的负载均衡器, 对每个执行一轮健康检查。
     pub async fn run_all_health_checks(&self) {
         for entry in self.cells.iter() {
-            if let Some(lb) = entry.value().get() {
+            if let Some(Ok(lb)) = entry.value().get() {
                 lb.run_health_check().await;
             }
         }

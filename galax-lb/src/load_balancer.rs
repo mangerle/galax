@@ -169,8 +169,24 @@ impl ServiceLoadBalancer {
             self.service_name,
             new_instances.len()
         );
-        let new_arc_instances: Vec<Arc<ServiceInstance>> =
+        let mut new_arc_instances: Vec<Arc<ServiceInstance>> =
             new_instances.into_iter().map(Arc::new).collect();
+
+        // 迁移在途连接计数:发现源推送会新建实例对象(active_conns 归零),整体替换后
+        // least_connections/P2C 会在刷新瞬间把所有实例视为零连接,流量集中打到新实例。
+        // 按 instance_id 让新实例共享旧实例的计数器 Arc。
+        {
+            let old_insts = self.all_instances();
+            let old_conns: HashMap<&str, &Arc<std::sync::atomic::AtomicUsize>> = old_insts
+                .iter()
+                .map(|i| (i.instance_id.as_str(), &i.active_conns))
+                .collect();
+            for inst in &mut new_arc_instances {
+                if let Some(old) = old_conns.get(inst.instance_id.as_str()) {
+                    Arc::make_mut(inst).active_conns = (*old).clone();
+                }
+            }
+        }
 
         if self.health_enabled.load(Ordering::Relaxed) {
             let old_health = self.health_map.load();
