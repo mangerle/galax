@@ -81,11 +81,12 @@ pub fn mask_mysql_url(url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(url) else {
         // 解析失败(如密码含未编码的 /、# 等特殊字符):绝不能原样返回——该串会
         // 出现在连接失败日志与控制台系统信息里,原样返回等于明文泄露密码。
-        // 兜底按最后一个 '@' 切分遮盖 userinfo 段(旧实现语义)。
+        // 兜底按最后一个 '@' 切分遮盖 userinfo 段;无 '@' 时无法可靠切分
+        // userinfo,整体遮盖 host 之后的全部内容(牺牲排障信息,杜绝泄露)。
         return match url.split_once("://") {
             Some((scheme, rest)) => match rest.rsplit_once('@') {
                 Some((_, after)) => format!("{scheme}://******@{after}"),
-                None => url.to_string(),
+                None => format!("{scheme}://******"),
             },
             None => url.to_string(),
         };
@@ -394,6 +395,22 @@ impl ConfigStore for MysqlConfigStore {
     async fn delete_service(&self, name: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         Self::lock_config_meta(&mut tx).await?;
+        // 悬空引用检查:行级删除不走全量 validate,若被 mcp_services 的 upstream
+        // 引用(裸名或 lb:// 前缀)却删除,该 MCP 服务 tools/call 将全部运行时失败。
+        let referenced: Vec<String> = sqlx::query_scalar::<_, String>(
+            "SELECT upstream FROM mcp_services WHERE upstream IS NOT NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .context("查询 mcp_services 的 upstream 引用失败")?;
+        if referenced
+            .iter()
+            .any(|u| galax_common::mcp::strip_upstream_prefix(u) == name)
+        {
+            return Err(anyhow::anyhow!(
+                "服务 [{name}] 仍被 MCP 服务的 upstream 引用,请先解除引用再删除"
+            ));
+        }
         let deleted = Self::delete_service_inner(name, &mut tx).await?;
         if !deleted {
             return Ok(());
