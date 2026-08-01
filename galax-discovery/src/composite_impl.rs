@@ -168,15 +168,19 @@ impl CompositeDiscoveryClient {
         let client_id = client.client_id().to_string();
         sub.cache.lock().insert(client_id, initial);
 
-        Self::register_callback(client, service_name, sub).await;
+        // 重放路径单源失败只告警,不阻断其他源(与 subscribe 的「全部失败才整体失败」不同)
+        if let Err(e) = Self::register_callback(client, service_name, sub).await {
+            log::warn!("{}", e);
+        }
     }
 
     /// 为单个子源注册变更回调(写 cache 后合并触发上层回调)。初始实例由调用方预填。
+    /// 返回 Err 表示该子源订阅注册失败,由调用方负责告警与失败统计。
     async fn register_callback(
         client: &Arc<dyn DiscoveryClient>,
         service_name: &str,
         sub: &Arc<ServiceSubscription>,
-    ) {
+    ) -> Result<()> {
         // 使用 parking_lot 同步锁，无任何 async 挂起及内存分配开销，0 协程调度延迟
         let sub_clone = sub.clone();
         let cid = client.client_id().to_string();
@@ -186,14 +190,17 @@ impl CompositeDiscoveryClient {
             (sub_clone.callback)(sub_clone.merge_cache());
         });
 
-        if let Err(e) = client.subscribe(service_name, sub_callback).await {
-            log::warn!(
-                "子服务发现客户端 {} 订阅服务 [{}] 失败: {:?}",
-                client.client_name(),
-                service_name,
-                e
-            );
-        }
+        client
+            .subscribe(service_name, sub_callback)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "子服务发现客户端 {} 订阅服务 [{}] 失败: {:?}",
+                    client.client_name(),
+                    service_name,
+                    e
+                )
+            })
     }
 }
 
@@ -329,8 +336,9 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             .insert(service_name.to_string(), subscription.clone());
 
         // 1. 并发拉取所有子源初始实例(单源 1s 超时):串行拉取会使多源懒加载
-        //    首请求延迟退化为 N×1s。
+        //    首请求延迟退化为 N×1s。统计各源拉取成败,供末尾的失败判定使用。
         let clients = self.clients.load_full();
+        let mut failed_fetch: Vec<String> = Vec::new();
         {
             use futures::future::join_all;
             use tokio::time::timeout;
@@ -341,27 +349,58 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     let svc = service_name.to_string();
                     async move {
                         let id = client.client_id().to_string();
-                        let insts =
-                            match timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(&svc)).await
-                            {
-                                Ok(Ok(i)) => i,
-                                _ => vec![],
-                            };
-                        (id, insts)
+                        let name = client.client_name().to_string();
+                        let res = timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(&svc)).await;
+                        let (insts, ok) = match res {
+                            Ok(Ok(i)) => (i, true),
+                            _ => (vec![], false),
+                        };
+                        (id, name, insts, ok)
                     }
                 })
                 .collect();
-            for (id, insts) in join_all(futures).await {
+            for (id, name, insts, ok) in join_all(futures).await {
+                if !ok {
+                    failed_fetch.push(name);
+                }
                 subscription.cache.lock().insert(id, insts);
             }
         }
 
-        // 2. 逐个注册变更回调(SDK 注册调用,串行)
+        // 2. 逐个注册变更回调(SDK 注册调用,串行),统计订阅注册成败。
+        let mut failed_subscribe: Vec<String> = Vec::new();
         for client in clients.iter() {
-            Self::register_callback(client, service_name, &subscription).await;
+            if let Err(e) = Self::register_callback(client, service_name, &subscription).await {
+                log::warn!(
+                    "子服务发现客户端 {} 订阅服务 [{}] 失败: {:?}",
+                    client.client_name(),
+                    service_name,
+                    e
+                );
+                failed_subscribe.push(client.client_name().to_string());
+            }
         }
 
-        // 3. 下发初始合并快照:子源(尤其 Static)subscribe 后不会主动回推当前状态,
+        // 3. 失败判定:初始拉取与订阅注册对**全部**子源都失败时,本次订阅整体失败。
+        //    此时返回 Err 让 LB 层不缓存空实例列表(OnceCell 保持未初始化,下个请求
+        //    重试),否则「首请求空实例 → 缓存进 OnceCell → 恢复后无变更事件」会
+        //    造成该服务永久 503。部分成功(任一源拉取或订阅成功)保持原行为不变。
+        if !clients.is_empty()
+            && failed_fetch.len() == clients.len()
+            && failed_subscribe.len() == clients.len()
+        {
+            // 撤下刚插入的订阅:全部子源均未注册成功,不残留空转条目
+            self.subscriptions.lock().remove(service_name);
+            return Err(anyhow::anyhow!(
+                "复合服务发现客户端订阅服务 [{}] 失败:全部 {} 个子源初始拉取与订阅注册均失败(拉取失败源: {},订阅失败源: {})",
+                service_name,
+                clients.len(),
+                failed_fetch.join(", "),
+                failed_subscribe.join(", ")
+            ));
+        }
+
+        // 4. 下发初始合并快照:子源(尤其 Static)subscribe 后不会主动回推当前状态,
         //    若不主动下发,「初始拉取 → 订阅注册」窗口期内的实例变更将永久丢失。
         (subscription.callback)(subscription.merge_cache());
 

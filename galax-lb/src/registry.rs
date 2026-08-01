@@ -157,8 +157,17 @@ impl LoadBalancerRegistry {
         let initial_instances = match discovery_client.get_instances(service_name).await {
             Ok(list) => list,
             Err(e) => {
-                log::error!("首次拉取服务 [service={}] 实例失败: {:?}", service_name, e);
-                vec![]
+                // 首次拉取失败(如全部发现源不可达):绝不能吞成空列表缓存进 OnceCell——
+                // 恢复后若无实例变更事件(如 Nacos 静默不推送),该服务将永久 503。
+                // 返回 Err 使 OnceCell 保持未初始化,下次请求重新走懒加载直到成功。
+                log::error!(
+                    "首次拉取服务 [service={}] 实例失败,本次不缓存 LB,下次请求将重试: {:?}",
+                    service_name,
+                    e
+                );
+                return Err(anyhow::anyhow!(
+                    "首次拉取服务 [{service_name}] 实例失败: {e}"
+                ));
             }
         };
 
