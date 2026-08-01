@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
+use parking_lot::Mutex;
 
 use galax_config::DynamicConfig;
 use galax_plugin::{GatewayPlugin, create_plugin};
@@ -9,6 +10,51 @@ use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry,
 
 use super::mcp::build_mcp_registry;
 use super::{GatewayState, MCP_ROUTE_ID};
+
+/// 插件实例缓存:按 (挂载范围, 插件名, args) 键复用实例。
+///
+/// 热更新(配置变更重建插件链)时,配置未变的插件复用旧实例,保留运行期状态
+/// (限流桶余量、熔断器 Open/Closed 状态等);否则每次热更新都会把状态归零,
+/// 例如熔断器 Open 态可能在热更新后立即恢复 Closed 放流。
+///
+/// 键含挂载范围(global / route_id):全局插件与路由插件即使配置相同也不共享实例,
+/// 避免「全局限流桶与路由限流桶意外合并」。
+static PLUGIN_INSTANCE_CACHE: std::sync::OnceLock<Mutex<HashMap<String, Arc<dyn GatewayPlugin>>>> =
+    std::sync::OnceLock::new();
+
+/// 缓存上限:配置频繁变更时防止实例无限累积。超出后清空(记录告警),
+/// 下一次构建重新创建实例(状态重置可接受,属极端情况)。
+const PLUGIN_CACHE_MAX_ENTRIES: usize = 4096;
+
+fn cached_create_plugin(scope: &str, def: &PluginDefinition) -> Option<Arc<dyn GatewayPlugin>> {
+    let key = format!(
+        "{scope}:{}:{}",
+        def.name,
+        def.args
+            .as_ref()
+            .map(serde_json::Value::to_string)
+            .unwrap_or_default()
+    );
+    let cache = PLUGIN_INSTANCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let mut guard = cache.lock();
+        if let Some(existing) = guard.get(&key) {
+            return Some(existing.clone());
+        }
+        if guard.len() >= PLUGIN_CACHE_MAX_ENTRIES {
+            log::warn!(
+                "插件实例缓存达到上限({}),已清空重建(插件状态将重置)",
+                PLUGIN_CACHE_MAX_ENTRIES
+            );
+            guard.clear();
+        }
+    }
+    // create_plugin 在锁外执行(可能较重),随后双检插入,并发构建时先创建者胜
+    let plugin = create_plugin(def)?;
+    let mut guard = cache.lock();
+    let entry = guard.entry(key).or_insert_with(|| plugin.clone());
+    Some(entry.clone())
+}
 
 /// 针对给定的路由表和全局插件列表,构建对应的插件缓存,并在此阶段执行基于 order 优先级的预合并排序。
 pub fn build_plugin_cache(
@@ -18,7 +64,7 @@ pub fn build_plugin_cache(
     // 1. 预先解析全局插件及其优先级
     let mut global_list = Vec::new();
     for def in global_plugins {
-        match create_plugin(def) {
+        match cached_create_plugin("global", def) {
             Some(plugin) => global_list.push((plugin, def.order)),
             None => log::warn!(
                 "未知全局插件 [name={}]，已跳过（请检查插件名拼写）",
@@ -34,7 +80,7 @@ pub fn build_plugin_cache(
         let mut merged_list = global_list.clone(); // 拷贝 Arc 指针和对应的 order
 
         for def in &route.plugins {
-            match create_plugin(def) {
+            match cached_create_plugin(route_id, def) {
                 Some(plugin) => merged_list.push((plugin, def.order)),
                 None => log::warn!(
                     "路由 [id={}] 引用未知插件 [name={}]，已跳过（请检查插件名拼写）",
