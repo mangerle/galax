@@ -125,23 +125,28 @@ impl Gateway {
             route.id, route.uri
         );
 
-        let uri = session.req_header().uri.clone();
-        if let Some(new_path) = rewrite_path(uri.path(), route.strip_prefix, route.strip_index) {
-            let new_uri_str = if let Some(query) = uri.query() {
-                format!("{}?{}", new_path, query)
-            } else {
-                new_path
-            };
-            let new_uri: http::Uri = new_uri_str.parse().map_err(|e| {
-                error!("解析内置改写后的 URI 失败: {:?}", e);
-                pingora::Error::new_str("UriParseError")
-            })?;
-            session.req_header_mut().set_uri(new_uri);
-            debug!(
-                "路由 [{}] 内置改写请求 URI 路径成功，当前路径为: {}",
-                route.id,
-                session.req_header().uri.path()
-            );
+        // 仅当路由声明了 strip_prefix/strip_index 时才克隆 URI 做改写;
+        // 未声明的纯转发路由(绝大多数)零克隆。
+        if route.strip_prefix.is_some() || route.strip_index.is_some() {
+            let uri = session.req_header().uri.clone();
+            if let Some(new_path) = rewrite_path(uri.path(), route.strip_prefix, route.strip_index)
+            {
+                let new_uri_str = if let Some(query) = uri.query() {
+                    format!("{}?{}", new_path, query)
+                } else {
+                    new_path
+                };
+                let new_uri: http::Uri = new_uri_str.parse().map_err(|e| {
+                    error!("解析内置改写后的 URI 失败: {:?}", e);
+                    pingora::Error::new_str("UriParseError")
+                })?;
+                session.req_header_mut().set_uri(new_uri);
+                debug!(
+                    "路由 [{}] 内置改写请求 URI 路径成功，当前路径为: {}",
+                    route.id,
+                    session.req_header().uri.path()
+                );
+            }
         }
 
         if matches!(route.target, UpstreamTarget::Mcp) {

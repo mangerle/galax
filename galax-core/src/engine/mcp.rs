@@ -166,6 +166,10 @@ pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
                 || ipv6.is_unspecified()
                 || (octets[0] & 0xfe) == 0xfc
                 || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
+                // 2002::/16:6to4 隧道,可封装任意 IPv4 到达内网
+                || (octets[0] == 0x20 && octets[1] == 0x02)
+                // 2001::/32:Teredo 隧道,同样可绕过网段限制
+                || (octets[0] == 0x20 && octets[1] == 0x01)
         }
     }
 }
@@ -181,13 +185,24 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// 刷新服务的共享状态:在途集合 + 完成时间戳。
+/// 循环 tick 与拉取任务共享(Arc clone),时间戳在拉取**完成时**置位。
+#[derive(Clone)]
+struct RefreshSharedState {
+    inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
+    last_refresh_times:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+}
+
 /// 定时拉取并解析单个 MCP 服务的远程 OpenAPI 规范,成功则热更新工具表。
 ///
 /// 拉取在 `spawn_blocking` 中进行(ureq 是同步客户端),解析与更新回到 async 上下文。
 /// 任一步失败仅记录日志,不影响其他服务或下一轮刷新。
+/// 刷新时间戳在**完成时**置位(成功)或移除(失败):失败后下一轮 tick 立即重试,
+/// 而非等满整个 refresh_interval(启动风暴与故障恢复兼顾)。
 async fn refresh_one_service(
     gateway: Arc<Gateway>,
-    inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
+    shared: RefreshSharedState,
     service_id: String,
     url: String,
     include: Vec<String>,
@@ -200,7 +215,7 @@ async fn refresh_one_service(
         url
     );
     // 在途标记:所有退出路径(成功/失败/配置已变)经 guard 自动移除
-    let _inflight_guard = InflightGuard(&inflight, &service_id);
+    let _inflight_guard = InflightGuard(&shared.inflight, &service_id);
     let location = galax_config::OpenapiLocation::Remote {
         url: url.clone(),
         refresh_interval,
@@ -214,10 +229,13 @@ async fn refresh_one_service(
                 service_id,
                 e
             );
+            // 失败:移除时间戳,下轮 tick 视为到期立即重试
+            shared.last_refresh_times.lock().remove(&service_id);
             return;
         }
         Err(e) => {
             log::error!("定时拉取任务 spawn_blocking 失败 [{}]: {:?}", service_id, e);
+            shared.last_refresh_times.lock().remove(&service_id);
             return;
         }
     };
@@ -247,10 +265,17 @@ async fn refresh_one_service(
                     "MCP 服务 [{}] 的 OpenAPI 配置在刷新期间已变更,丢弃旧内容解析结果",
                     service_id
                 );
+                // 配置已变:移除时间戳,让新配置按自身节奏重新调度
+                shared.last_refresh_times.lock().remove(&service_id);
                 return;
             }
             log::info!("拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范", service_id);
             gateway.update_mcp_service_tools(&service_id, tools);
+            // 成功:记录完成时刻,下一轮按 refresh_interval 到期后再拉
+            shared
+                .last_refresh_times
+                .lock()
+                .insert(service_id.clone(), std::time::Instant::now());
         }
         Err(e) => {
             log::error!(
@@ -258,6 +283,8 @@ async fn refresh_one_service(
                 service_id,
                 e
             );
+            // 解析失败同视为失败:移除时间戳,下轮立即重试
+            shared.last_refresh_times.lock().remove(&service_id);
         }
     }
     // 在途标记由 InflightGuard drop 自动移除,允许下轮(interval 到期后)再次拉取
@@ -286,28 +313,34 @@ impl pingora::services::Service for McpRefreshService {
 
         use std::collections::HashMap;
         use std::time::{Duration, Instant};
-        let mut last_refresh_times: HashMap<String, Instant> = HashMap::new();
+        // 时间戳改为 Arc 共享:refresh_one_service 在**拉取完成时**置位
+        // (成功)或移除(失败)。拉取期间靠 inflight guard 防重入,语义等价;
+        // 若在拉取前置位,上游故障 30s 超时失败后下一轮要等满 refresh_interval
+        // 才重试,恢复慢一拍;失败即移除让下轮 tick 立即重试。
+        let shared = RefreshSharedState {
+            inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            last_refresh_times: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        };
 
         let gateway_clone = self.gateway.clone();
         let base_config_clone = self.gateway.base_config.clone();
-        // 在途拉取集合:refresh_interval 小于拉取耗时(ureq 最长 30s)时,
-        // 防止同一服务并发多轮重复拉取与重复全量克隆 registry。
-        let inflight: Arc<parking_lot::Mutex<HashSet<String>>> =
-            Arc::new(parking_lot::Mutex::new(HashSet::new()));
 
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {
                     let base = base_config_clone.load();
-                    // 清理已删除服务的刷新时间:长期运行 + 服务频繁增删时
-                    // 防止 last_refresh_times 无界增长。
-                    let live: HashSet<&str> = base
-                        .mcp_services
-                        .iter()
-                        .filter(|s| s.enabled)
-                        .map(|s| s.id.as_str())
-                        .collect();
-                    last_refresh_times.retain(|k, _| live.contains(k.as_str()));
+                    {
+                        let mut times = shared.last_refresh_times.lock();
+                        // 清理已删除服务的刷新时间:长期运行 + 服务频繁增删时
+                        // 防止 last_refresh_times 无界增长。
+                        let live: HashSet<&str> = base
+                            .mcp_services
+                            .iter()
+                            .filter(|s| s.enabled)
+                            .map(|s| s.id.as_str())
+                            .collect();
+                        times.retain(|k, _| live.contains(k.as_str()));
+                    }
                     for svc in &base.mcp_services {
                         if !svc.enabled {
                             continue;
@@ -322,20 +355,20 @@ impl pingora::services::Service for McpRefreshService {
                             }
                             let interval = Duration::from_secs(*refresh_interval);
                             let now = Instant::now();
-                            // None(首次见到)视为到期,直接表达"需要拉取",
-                            // 替代旧的 999999s 哨兵魔法数字
-                            let elapsed = last_refresh_times
+                            // None(首次见到/上次失败已移除)视为到期,直接表达
+                            // "需要拉取",替代旧的 999999s 哨兵魔法数字
+                            let elapsed = shared
+                                .last_refresh_times
+                                .lock()
                                 .get(&svc.id)
                                 .map(|last| now.duration_since(*last));
 
                             if elapsed.is_none_or(|d| d >= interval)
-                                && inflight.lock().insert(svc.id.clone())
+                                && shared.inflight.lock().insert(svc.id.clone())
                             {
-                                last_refresh_times.insert(svc.id.clone(), now);
-
                                 tokio::spawn(refresh_one_service(
                                     gateway_clone.clone(),
-                                    inflight.clone(),
+                                    shared.clone(),
                                     svc.id.clone(),
                                     url.clone(),
                                     svc.openapi.include.clone(),
