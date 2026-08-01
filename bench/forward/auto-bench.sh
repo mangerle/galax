@@ -12,7 +12,8 @@
 #   bash bench/auto-bench.sh --mode all            # 全流程
 #
 # 被测二进制(两种方式,详见 BENCHMARK.md「被测二进制」):
-#   - 源码编译:默认路径 target/release/galax 与 bench/echo-server/target/release/echo-server
+#   - 源码编译:默认路径 target/bench-release/galax(压测专用 profile,保留
+#     符号表供火焰图)与 bench/echo-server/target/release/echo-server
 #   - 预编译二进制:用 --galax-bin / --echo-bin 指定,脚本跳过编译
 #
 # 可选参数:
@@ -53,6 +54,8 @@ DEFAULT_GALAX_BIN="$ROOT/target/bench-release/galax"
 DEFAULT_ECHO_BIN="$BENCH_DIR/echo-server/target/release/echo-server"
 TS="$(date +%Y%m%d-%H%M%S)"
 RESULT_DIR="$BENCH_DIR/results/$TS"
+# PID 文件目录:固定路径(每次运行 RESULT_DIR 都是新的),供下次运行的残留清理使用
+PID_DIR="$BENCH_DIR/logs"
 
 # 运行时 PID(本脚本启动的服务,清理时只动这些)
 GALAX_PID=""
@@ -150,7 +153,7 @@ build_if_needed() {
     verify_binary "$GALAX_BIN" "galax"
     log "使用指定 galax 二进制: $GALAX_BIN"
   elif [[ ! -x "$GALAX_BIN" ]]; then
-    log "编译 galax release(LTO,约 1-2 分钟)..."
+    log "编译 galax bench-release(LTO,约 1-2 分钟)..."
     (cd "$ROOT" && cargo build --profile bench-release --package galax)
   else
     log "galax 二进制已存在: $GALAX_BIN"
@@ -178,27 +181,60 @@ verify_binary() {
 }
 
 # ===== 进程管理 =====
+# 按 PID 文件精确终止:TERM 后轮询 1s,仍存活再 KILL(等价于旧 pkill 的
+# "强制清理"意图),但只作用于本脚本启动的进程——PID 文件 + /proc cmdline
+# 双重校验,避免 pkill -f 按完整路径正则匹配误杀同路径二进制的其他实例
+# (并行压测、手工启动的同二进制进程),并防 PID 复用误杀。
+kill_pidfile() {
+  local pidfile="$1" bin="$2"
+  [[ -f "$pidfile" ]] || return 0
+  local pid
+  pid="$(cat "$pidfile" 2>/dev/null || true)"
+  [[ -n "$pid" ]] || { rm -f "$pidfile"; return 0; }
+  if [[ -d "/proc/$pid" ]] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$bin"; then
+    kill "$pid" 2>/dev/null || true
+    local i
+    for ((i = 0; i < 10; i++)); do
+      [[ -d "/proc/$pid" ]] || break
+      sleep 0.1
+    done
+    if [[ -d "/proc/$pid" ]]; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$pidfile"
+}
+
 cleanup_residual() {
   log "清理残留被测进程..."
-  pkill -f "$ECHO_BIN" 2>/dev/null || true
-  pkill -f "$GALAX_BIN -c" 2>/dev/null || true
+  mkdir -p "$PID_DIR"
+  kill_pidfile "$PID_DIR/galax.pid" "$GALAX_BIN"
+  kill_pidfile "$PID_DIR/echo-18080.pid" "$ECHO_BIN"
+  kill_pidfile "$PID_DIR/echo-18081.pid" "$ECHO_BIN"
   sleep 1
 }
 
 start_services() {
   step "启动被测服务"
   mkdir -p "$RESULT_DIR"
+  mkdir -p "$PID_DIR"
   # echo-server 双实例(轮询负载均衡的两个上游)
   nohup "$ECHO_BIN" 18080 >"$RESULT_DIR/echo-18080.log" 2>&1 &
+  echo $! > "$PID_DIR/echo-18080.pid"
   ECHO_PIDS+=($!)
   nohup "$ECHO_BIN" 18081 >"$RESULT_DIR/echo-18081.log" 2>&1 &
+  echo $! > "$PID_DIR/echo-18081.pid"
   ECHO_PIDS+=($!)
   sleep 1
   # galax 必须从 bench 目录启动:dynamic_config.path 为相对路径,以工作目录为基准
-  (cd "$BENCH_DIR" && nohup "$GALAX_BIN" -c gateway-test.yaml >"$RESULT_DIR/galax.log" 2>&1 &)
+  # exec 使子 shell 进程直接变为 galax,后台任务 PID 即 galax 进程 PID,
+  # 写入 PID 文件供后续精确按 PID 清理(不用 pkill 全路径匹配)
+  (cd "$BENCH_DIR" && exec nohup "$GALAX_BIN" -c gateway-test.yaml >"$RESULT_DIR/galax.log" 2>&1) &
+  echo $! > "$PID_DIR/galax.pid"
   sleep 2
-  GALAX_PID=$(pgrep -f "$GALAX_BIN -c gateway-test.yaml" | head -1 || true)
-  if [[ -z "$GALAX_PID" ]]; then
+  # 从 PID 文件读取(启动时已写入),不再用 pgrep 全路径匹配
+  GALAX_PID="$(cat "$PID_DIR/galax.pid" 2>/dev/null || true)"
+  if [[ -z "$GALAX_PID" ]] || ! kill -0 "$GALAX_PID" 2>/dev/null; then
     err "galax 启动失败,日志末尾:"
     tail -20 "$RESULT_DIR/galax.log" >&2 || true
     exit 1
@@ -227,9 +263,10 @@ stop_services() {
     kill "$pid" 2>/dev/null || true
   done
   sleep 1
-  # graceful shutdown 可能拖延,强制清理本脚本启动的进程
-  pkill -f "$GALAX_BIN -c gateway-test.yaml" 2>/dev/null || true
-  pkill -f "$ECHO_BIN" 2>/dev/null || true
+  # graceful shutdown 可能拖延,按 PID 文件精确强制清理(见 kill_pidfile)
+  kill_pidfile "$PID_DIR/galax.pid" "$GALAX_BIN"
+  kill_pidfile "$PID_DIR/echo-18080.pid" "$ECHO_BIN"
+  kill_pidfile "$PID_DIR/echo-18081.pid" "$ECHO_BIN"
 }
 
 # ===== QPS 压测 =====

@@ -75,10 +75,26 @@ else
   fi
 fi
 
-# ===== 清理残留进程 =====
+# ===== 进程精确清理(基于 PID 文件,不用 pkill 全路径匹配) =====
+# pkill -f 按完整路径正则匹配会误杀同路径二进制的其他进程(并行压测实例、
+# 手工启动的同二进制进程);改为 PID 文件 + /proc cmdline 双重校验,
+# 只清理本脚本自己启动的进程,防 PID 复用误杀。
+kill_pidfile() {
+  local pidfile="$1" bin="$2"
+  [[ -f "$pidfile" ]] || return 0
+  local pid
+  pid="$(cat "$pidfile" 2>/dev/null || true)"
+  [[ -n "$pid" ]] || { rm -f "$pidfile"; return 0; }
+  if [[ -d "/proc/$pid" ]] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$bin"; then
+    kill "$pid" 2>/dev/null || true
+  fi
+  rm -f "$pidfile"
+}
+
 cleanup_residual() {
-  pkill -f "$ECHO_BIN" 2>/dev/null || true
-  pkill -f "$GALAX_BIN -c" 2>/dev/null || true
+  kill_pidfile "$FORWARD_DIR/logs/galax.pid" "$GALAX_BIN"
+  kill_pidfile "$FORWARD_DIR/logs/echo-18080.pid" "$ECHO_BIN"
+  kill_pidfile "$FORWARD_DIR/logs/echo-18081.pid" "$ECHO_BIN"
   sleep 0.5
 }
 cleanup_residual
@@ -91,21 +107,27 @@ echo "=========================================="
 mkdir -p "$FORWARD_DIR/logs"
 echo "启动第一个 echo-server 实例 (端口 18080)..."
 nohup "$ECHO_BIN" 18080 > "$FORWARD_DIR/logs/echo-18080.log" 2>&1 &
+echo $! > "$FORWARD_DIR/logs/echo-18080.pid"
 ECHO_PIDS+=($!)
 
 echo "启动第二个 echo-server 实例 (端口 18081)..."
 nohup "$ECHO_BIN" 18081 > "$FORWARD_DIR/logs/echo-18081.log" 2>&1 &
+echo $! > "$FORWARD_DIR/logs/echo-18081.pid"
 ECHO_PIDS+=($!)
 
 sleep 1
 
 # 启动 Galax 网关（必须在 forward 目录启动，因为其配置文件中使用相对路径）
 echo "启动 Galax 网关 (监听 8000)..."
-(cd "$FORWARD_DIR" && nohup "$GALAX_BIN" -c gateway-test.yaml > "$FORWARD_DIR/logs/galax.log" 2>&1 &)
+# exec 使子 shell 进程直接变为 galax,后台任务 PID 即 galax 进程 PID,
+# 写入 PID 文件供后续精确按 PID 清理(不用 pkill 全路径匹配)
+(cd "$FORWARD_DIR" && exec nohup "$GALAX_BIN" -c gateway-test.yaml > "$FORWARD_DIR/logs/galax.log" 2>&1) &
+echo $! > "$FORWARD_DIR/logs/galax.pid"
 sleep 2
 
-GALAX_PID=$(pgrep -f "$GALAX_BIN -c gateway-test.yaml" | head -1 || true)
-if [ -z "$GALAX_PID" ]; then
+# 从 PID 文件读取(启动时已写入),不再用 pgrep 全路径匹配
+GALAX_PID="$(cat "$FORWARD_DIR/logs/galax.pid" 2>/dev/null || true)"
+if [ -z "$GALAX_PID" ] || ! kill -0 "$GALAX_PID" 2>/dev/null; then
   echo "ERROR: Galax 网关启动失败，请检查配置或日志" >&2
   exit 1
 fi
