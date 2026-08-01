@@ -43,7 +43,8 @@ impl Route {
     ) -> bool
     where
         FH: FnMut(&str) -> Option<&'a str>,
-        FQ: FnMut(&str) -> Option<&'a str>,
+        // Query 值需要 URL 解码(+ -> 空格, %xx -> 字节),返回 owned String
+        FQ: FnMut(&str) -> Option<String>,
     {
         // 1. Method 断言校验 (多条 OR，大小写不敏感)
         if let Some(methods) = &self.predicates.method {
@@ -78,7 +79,7 @@ impl Route {
         // 4. Query 断言校验 (多键值对 AND)
         if let Some(queries) = &self.predicates.query {
             for (name, matcher) in queries {
-                if !get_query_param(name).is_some_and(|a| matcher.matches(a)) {
+                if !get_query_param(name).is_some_and(|a| matcher.matches(&a)) {
                     return false;
                 }
             }

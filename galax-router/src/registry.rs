@@ -244,8 +244,12 @@ fn format_matchit_path(pattern: &str) -> String {
     p
 }
 
-/// 从 query 字符串 (例如 "foo=bar&env=gray") 中延迟零分配匹配单个 key 的 value
-fn parse_query_param<'q>(query_str: &'q str, target_name: &str) -> Option<&'q str> {
+/// 从 query 字符串 (例如 "foo=bar&env=gray") 中延迟匹配单个 key 的 value。
+///
+/// 仅在路由配置了 Query 断言时被调用,返回的 value 做 URL 解码
+/// (`+` -> 空格, `%xx` -> 字节),使 `Exact("a b")` 能匹配 `?x=a+b`,
+/// `Exact("你好")` 能匹配 `?x=%E4%BD%A0%E5%A5%BD`。
+fn parse_query_param(query_str: &str, target_name: &str) -> Option<String> {
     for pair in query_str.split('&') {
         if pair.is_empty() {
             continue;
@@ -255,10 +259,49 @@ fn parse_query_param<'q>(query_str: &'q str, target_name: &str) -> Option<&'q st
             None => (pair, ""),
         };
         if k == target_name {
-            return Some(v);
+            return Some(percent_decode_query(v));
         }
     }
     None
+}
+
+/// URL 解码 query 值:`+` 转空格、`%xx` 转字节(UTF-8 合法时按字符串处理,
+/// 非法编码回退为按字节 lossy 解码)。延迟到 Query 断言真正触发时才调用。
+fn percent_decode_query(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push(h << 4 | l);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -378,6 +421,38 @@ mod tests {
             .expect("多段应回退到 catch-all 链");
         assert_eq!(route.id, "catch-route");
         assert_eq!(params, vec![("path".to_string(), "a/b".to_string())]);
+    }
+
+    #[test]
+    fn test_query_param_url_decoding() {
+        let mut def = RouteDefinition::new("query-decode", "lb://svc");
+        def.predicates = Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            method: None,
+            query: Some(HashMap::from([
+                ("env".to_string(), HeaderMatch::Exact("a b".to_string())),
+                ("q".to_string(), HeaderMatch::Exact("你好".to_string())),
+            ])),
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![def]).unwrap();
+
+        // + 解码为空格;%xx 解码为 UTF-8 字符
+        let matched = registry.match_route(
+            "/api/x",
+            "GET",
+            Some("env=a+b&q=%E4%BD%A0%E5%A5%BD"),
+            |_| None,
+        );
+        assert!(matched.is_some(), "URL 编码的 query 值应正确解码后匹配");
+
+        // 未编码值仍按原样匹配
+        let matched = registry.match_route("/api/x", "GET", Some("env=a b&q=你好"), |_| None);
+        assert!(matched.is_some());
+
+        // 解码后不匹配
+        let matched = registry.match_route("/api/x", "GET", Some("env=a%2Bb"), |_| None);
+        assert!(matched.is_none());
     }
 
     #[test]
