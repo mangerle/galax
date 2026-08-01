@@ -357,6 +357,9 @@ impl ConfigStore for MysqlConfigStore {
         .await
         .with_context(|| format!("锁定路由 [{}] 失败", id))?
         else {
+            // 未命中也显式提交(只读事务):与 delete 族 7 处「未命中也显式提交」
+            // 约定一致,不依赖 Drop 隐式回滚
+            tx.commit().await.context("提交配置写事务失败")?;
             return Ok(false);
         };
         let mut route = row.into_def()?;
