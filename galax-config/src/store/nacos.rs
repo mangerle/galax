@@ -65,9 +65,14 @@ impl NacosConfigStore {
             // 启用 Nacos HTTP 认证插件(官方 SDK 要求显式开启,否则用户名密码不生效)
             builder = builder.enable_auth_plugin_http();
         }
-        let config_service = builder
-            .build()
+        // Nacos 服务端不可达时,SDK 内部连接重试(指数退避、无超时上限)会使 build()
+        // 长时间挂起,阻塞启动流程 fail-fast。此处加 5s 超时,超时即视为不可达返回 Err,
+        // 与 galax-discovery 侧 Naming 客户端防护一致。
+        let config_service = tokio::time::timeout(NACOS_OP_TIMEOUT, builder.build())
             .await
+            .map_err(|_| {
+                anyhow::anyhow!("初始化 Nacos 配置中心客户端超时(5s),服务端不可达,请检查地址与网络")
+            })?
             .map_err(|e| anyhow::anyhow!("初始化 Nacos 配置中心客户端失败: {:?}", e))?;
 
         let group = group.unwrap_or_else(|| "DEFAULT_GROUP".to_string());
@@ -78,17 +83,26 @@ impl NacosConfigStore {
             event_tx: event_tx.clone(),
             prev: Arc::new(parking_lot::Mutex::new(None)),
         });
-        config_service
-            .add_listener(data_id.clone(), group.clone(), listener)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "注册 Nacos 配置监听失败(data_id={}, group={}): {:?}",
-                    data_id,
-                    group,
-                    e
-                )
-            })?;
+        tokio::time::timeout(
+            NACOS_OP_TIMEOUT,
+            config_service.add_listener(data_id.clone(), group.clone(), listener),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "注册 Nacos 配置监听超时(5s,data_id={}, group={}),服务端不可达",
+                data_id,
+                group
+            )
+        })?
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "注册 Nacos 配置监听失败(data_id={}, group={}): {:?}",
+                data_id,
+                group,
+                e
+            )
+        })?;
 
         log::info!(
             "Nacos 动态配置监听已启动 [data_id={}, group={}]",
