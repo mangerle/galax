@@ -333,7 +333,9 @@ impl ServiceLoadBalancer {
         }
 
         if changed {
-            let healthy = self.filter_healthy(&instances);
+            // 基于当前实例列表(而非轮次开始时的快照)过滤写回:检查期间若实例列表
+            // 已被 update_instances 刷新,旧快照写回会把已下线实例重新纳入流量。
+            let healthy = self.filter_healthy(&self.all_instances());
             self.healthy_instances.store(Arc::new(healthy));
         }
     }
