@@ -113,6 +113,20 @@ impl GatewayPlugin for CircuitBreakerPlugin {
 
         Ok(())
     }
+
+    /// fail_to_proxy 阶段:连接拒绝/超时等未产生响应的错误同样计入失败。
+    /// 否则上游整体宕机(连接层故障)时熔断器统计不到失败,无法 Open,
+    /// 每次请求都直连死上游;HalfOpen 探测连接失败也只能靠超时回退。
+    async fn on_proxy_error(&self, ctx: &mut GatewayCtx) -> anyhow::Result<()> {
+        let duration_ms = ctx
+            .upstream_start
+            .or(ctx.request_start)
+            .map(|start| start.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let mut rt = self.runtime.lock();
+        rt.on_response(true, duration_ms, Instant::now());
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]

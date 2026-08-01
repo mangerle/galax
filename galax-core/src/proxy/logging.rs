@@ -86,6 +86,18 @@ impl Gateway {
         self.respond_proxy_error(session, ctx, status_code, err_code, &err_msg)
             .await;
 
+        // fail_to_proxy 回调:熔断器等插件把连接失败计入失败统计。
+        // response_filter 阶段收不到此类错误,不回调则熔断器对
+        // 上游宕机(连接层故障)永远统计不到失败。
+        let plugins = ctx.plugins.clone();
+        if let Some(ref plugins) = plugins {
+            for plugin in plugins.iter() {
+                if let Err(e) = plugin.on_proxy_error(ctx).await {
+                    log::warn!("插件 [{}] on_proxy_error 执行失败: {:?}", plugin.name(), e);
+                }
+            }
+        }
+
         // peer 选择期错误(路由缺失/无可用实例/LB 构建失败)发生在连接建立之前,
         // 下游连接未受影响,可安全复用;其余(上游连接失败/超时等)才需要断连。
         // 否则 503 风暴时每个请求都断连重连,进一步放大失败面。

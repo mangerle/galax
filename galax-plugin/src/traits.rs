@@ -80,6 +80,15 @@ pub trait GatewayPlugin: Send + Sync {
         false
     }
 
+    /// 上游代理失败回调(fail_to_proxy 阶段):连接拒绝/超时等未产生响应的错误。
+    ///
+    /// 默认空实现。熔断器等需要把"连不上上游"也计入失败统计的插件实现此切面——
+    /// 否则上游整体宕机(连接层故障)时熔断器在 Closed 态永远统计不到失败,
+    /// 无法 Open,每次请求都直连死上游。
+    async fn on_proxy_error(&self, _ctx: &mut GatewayCtx) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// 3. 对应 Pingora 的 response_filter 阶段。在上游返回响应、准备写回给客户端之前调用。
     async fn response_filter(
         &self,
