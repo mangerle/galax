@@ -56,9 +56,15 @@ pub fn match_endpoint(path: &str, prefix: &str) -> EndpointMatch {
     let tail = if path == prefix {
         ""
     } else if let Some(rest) = path.strip_prefix(prefix) {
-        match rest.strip_prefix('/') {
-            Some(t) => t,
-            None => return EndpointMatch::NoMatch, // 前缀后非 '/',如 /mcp-servers-foo
+        if prefix.ends_with('/') {
+            // 前缀以 "/" 结尾(如 prefix="/")时,剥前缀后 rest 已无前导斜杠,
+            // 直接作为剩余段解析,否则 /petstore 等路径全部退化返回 NoMatch
+            rest
+        } else {
+            match rest.strip_prefix('/') {
+                Some(t) => t,
+                None => return EndpointMatch::NoMatch, // 前缀后非 '/',如 /mcp-servers-foo
+            }
         }
     } else {
         return EndpointMatch::NoMatch;
@@ -189,6 +195,32 @@ mod tests {
         assert_eq!(
             match_endpoint("/other/path", PREFIX),
             EndpointMatch::NoMatch
+        );
+    }
+
+    #[test]
+    fn root_prefix_behaves_as_aggregate_entry() {
+        // 回归:prefix="/" 时剥前缀后 rest 无前导斜杠,旧实现全部返回
+        // NoMatch;现在 "/petstore" 应识别为单服务入口,而非退化失效
+        assert_eq!(
+            match_endpoint("/", "/"),
+            EndpointMatch::StreamableHttp { service_name: None }
+        );
+        assert_eq!(
+            match_endpoint("/petstore", "/"),
+            EndpointMatch::StreamableHttp {
+                service_name: Some("petstore".into()),
+            }
+        );
+        assert_eq!(
+            match_endpoint("/petstore/sse", "/"),
+            EndpointMatch::Sse {
+                service_name: Some("petstore".into()),
+            }
+        );
+        assert_eq!(
+            match_endpoint("/sse", "/"),
+            EndpointMatch::Sse { service_name: None }
         );
     }
 
