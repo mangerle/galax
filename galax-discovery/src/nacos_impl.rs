@@ -85,7 +85,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
         let res = instances
             .into_iter()
             .filter(|inst| inst.enabled)
-            .map(|inst| map_nacos_instance(inst, service_name))
+            .filter_map(|inst| map_nacos_instance(inst, service_name))
             .collect();
 
         Ok(res)
@@ -234,25 +234,30 @@ impl NamingEventListener for NacosListener {
         let instances: Vec<ServiceInstance> = nacos_insts
             .into_iter()
             .filter(|inst| inst.enabled && inst.healthy)
-            .map(|inst| map_nacos_instance(inst, &self.service_name))
+            .filter_map(|inst| map_nacos_instance(inst, &self.service_name))
             .collect();
 
         (self.callback)(instances);
     }
 }
 
-// 辅助函数：将 Nacos SDK 的 ServiceInstance 结构体映射为网关定义的 ServiceInstance，规避代码重复
+// 辅助函数：将 Nacos SDK 的 ServiceInstance 结构体映射为网关定义的 ServiceInstance，规避代码重复。
+//
+// 返回 Option:port 非法(超出 u16 范围或为 0)时返回 None,由调用方 filter_map 跳过。
+// nacos-sdk 的 port 类型为 i32,负值(如 -1 是 Nacos "未设置"惯例)或超 65535 的值
+// 经 `as u16` 截断会产生错误端口号,导致连接到错误服务或不可达地址。
 fn map_nacos_instance(
     inst: nacos_sdk::api::naming::ServiceInstance,
     service_name: &str,
-) -> ServiceInstance {
-    let port = inst.port as u16;
+) -> Option<ServiceInstance> {
+    // try_from 拒绝负值与超范围值;filter 拒绝 0(未分配端口)
+    let port = u16::try_from(inst.port).ok().filter(|&p| p != 0)?;
     let instance_id = inst
         .instance_id
         .clone()
         .unwrap_or_else(|| format!("{}#{}#{}", inst.ip, port, service_name));
 
-    ServiceInstance {
+    Some(ServiceInstance {
         instance_id,
         service_name: service_name.to_string(),
         ip: inst.ip,
@@ -260,5 +265,5 @@ fn map_nacos_instance(
         metadata: inst.metadata,
         weight: (inst.weight * 100.0) as u32,
         active_conns: Default::default(),
-    }
+    })
 }
