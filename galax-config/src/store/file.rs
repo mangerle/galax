@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -37,7 +38,10 @@ pub struct FileConfigStore {
     /// 消除启动期第二次 YAML 解析(1M 路由省 ~4s)。仅在初始解析成功(`prev_reliable`)时填充;
     /// `take()` 后为 None,后续 `load_config`(事件驱动全量恢复)走文件。
     /// 用 `parking_lot::Mutex` 因仅做 `take()` 不跨 await,比 tokio Mutex 轻。
-    initial_cache: parking_lot::Mutex<Option<DynamicConfig>>,
+    /// Arc 共享给 watcher 线程:watcher 检测到文件内容变化时同步失效缓存——
+    /// 否则「new() 后、首次 load_config 前」的外部写入(事件无接收方被丢弃、
+    /// 去重生效不重发)会让首个 load_config 返回陈旧配置,网关带着旧配置启动且不收敛。
+    initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
 }
 
 impl FileConfigStore {
@@ -53,13 +57,17 @@ impl FileConfigStore {
         }
 
         let (event_tx, _rx) = broadcast::channel(64);
-        let initial_cache = Self::spawn_watcher(path.clone(), event_tx.clone())?;
+        // 先建空 Arc 再填充:watcher 线程需要同一 Arc 以便失效缓存
+        let initial_cache = Arc::new(parking_lot::Mutex::new(None));
+        let cache_for_watcher = initial_cache.clone();
+        let initial = Self::spawn_watcher(path.clone(), event_tx.clone(), cache_for_watcher)?;
+        *initial_cache.lock() = initial;
 
         Ok(Self {
             path,
             write_lock: Mutex::new(()),
             event_tx,
-            initial_cache: parking_lot::Mutex::new(initial_cache),
+            initial_cache,
         })
     }
 
@@ -127,6 +135,7 @@ impl FileConfigStore {
     fn spawn_watcher(
         path: PathBuf,
         event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+        initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
     ) -> Result<Option<DynamicConfig>> {
         let parent = effective_parent(&path);
 
@@ -147,7 +156,8 @@ impl FileConfigStore {
         // 缓存一份供首次 load_config 复用(仅基线可靠时),消除启动期第二次 YAML 解析。
         // clone 替代原先 load_config 的重复解析(1M 路由 ~200-500ms clone vs ~4s 解析,净赚)。
         // initial_prev 随后 move 进 watcher 线程,此处先 clone 出缓存。
-        let initial_cache = if prev_reliable {
+        // 注意命名:参数 initial_cache 是 Arc(供线程失效缓存用),这里用 cache_to_return 避免遮蔽。
+        let cache_to_return = if prev_reliable {
             Some(initial_prev.clone())
         } else {
             None
@@ -205,6 +215,11 @@ impl FileConfigStore {
                         continue;
                     }
 
+                    // 文件内容已变化:new() 阶段填充的一次性缓存失效。
+                    // 订阅者尚未建立时事件被丢弃(去重生效不重发),
+                    // 首个 load_config 必须重读文件,不能返回陈旧缓存。
+                    *initial_cache.lock() = None;
+
                     match Self::parse_content(&content, &path) {
                         Ok(new) => {
                             last_content = Some(content);
@@ -231,7 +246,7 @@ impl FileConfigStore {
             })
             .context("启动配置文件监听线程失败")?;
 
-        Ok(initial_cache)
+        Ok(cache_to_return)
     }
 }
 
@@ -559,6 +574,32 @@ services:
 
         let config = store.load_config().await.expect("load ok");
         assert_eq!(config.routes.len(), 20, "并发写入不应丢失更新");
+    }
+
+    /// 回归:new() 后、首次 load_config 前外部改写文件,首个 load_config 必须
+    /// 读到新内容,不能返回陈旧缓存——此时事件无接收方被丢弃(去重生效不重发),
+    /// 若缓存不失效,网关带着旧配置启动且永远不收敛。
+    #[tokio::test]
+    async fn test_initial_cache_invalidated_by_external_change() {
+        let (path, store) = setup(
+            "cache-desync",
+            "routes:\n  - id: a\n    uri: lb://a\n    predicates: {}\nglobal_plugins: []\nservices: {}\n",
+        );
+
+        // 首次 load_config 之前外部改写文件(watcher 未建立订阅,事件会被丢弃)
+        std::fs::write(
+            &path,
+            "routes:\n  - id: b\n    uri: lb://b\n    predicates: {}\nglobal_plugins: []\nservices: {}\n",
+        )
+        .unwrap();
+        // 等 watcher 防抖(300ms)+ 处理完成,缓存已失效
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let config = store.load_config().await.unwrap();
+        assert_eq!(
+            config.routes[0].id, "b",
+            "首个 load_config 必须读到新内容,不能返回陈旧缓存"
+        );
     }
 
     /// update_route_with:存在 -> 原位修改并返回 true;不存在 -> 不写入返回 false。
