@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use sqlx::Transaction;
 use sqlx::mysql::{MySql, MySqlPool, MySqlPoolOptions};
 use tokio::sync::broadcast;
@@ -43,13 +44,32 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 每个配置实体(路由/插件/服务/证书/域名/MCP 服务)独占一行,
 /// 写操作走行级 CRUD(覆盖 trait 默认实现)或全量原子入口 [`modify_all`](ConfigStore::modify_all);
 /// 写入事务提交后自增全局版本号,由后台定时轮询任务(Poller)感知版本变更并广播更新事件。
-#[derive(Debug)]
 pub struct MysqlConfigStore {
     pool: MySqlPool,
     /// 事件广播通道(构造时创建一次,subscribe 复用)
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
     /// Poller 轮询任务启动标记,防止多次调用 subscribe() 重复启动多个 Poller 协程
     poller_started: AtomicBool,
+    /// Poller 任务句柄:store 被 Drop(优雅停机)时 abort,避免分离任务在关闭期继续查库
+    poller_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for MysqlConfigStore {
+    fn drop(&mut self) {
+        if let Some(handle) = self.poller_task.lock().take() {
+            handle.abort();
+        }
+    }
+}
+
+// JoinHandle 不实现 Debug,手动实现以保留测试/日志中的调试格式化能力。
+impl std::fmt::Debug for MysqlConfigStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MysqlConfigStore")
+            .field("pool", &self.pool)
+            .field("poller_started", &self.poller_started)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 脱敏 mysql:// 连接串中的用户信息段(用户名:密码),用于日志与系统信息展示,
@@ -112,6 +132,7 @@ impl MysqlConfigStore {
             pool,
             event_tx,
             poller_started: AtomicBool::new(false),
+            poller_task: Mutex::new(None),
         })
     }
 
@@ -166,7 +187,11 @@ impl ConfigStore for MysqlConfigStore {
             let pool = self.pool.clone();
             let event_tx = self.event_tx.clone();
 
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
+                // 查询失败/超时时的退避间隔:1s -> 2s -> 4s -> ... 上限 30s,
+                // 成功恢复后复位。避免数据库故障期间按 1s 间隔无限刷警告日志。
+                let mut backoff_secs: u64 = 1;
+                let max_backoff_secs: u64 = 30;
                 let mut interval = tokio::time::interval(Duration::from_secs(1));
                 let mut local_version: i64 = sqlx::query_scalar::<_, i64>(
                     "SELECT version FROM config_meta WHERE meta_key = 'global'",
@@ -193,7 +218,8 @@ impl ConfigStore for MysqlConfigStore {
                     )
                     .fetch_optional(&pool);
 
-                    match tokio::time::timeout(Duration::from_secs(1), query_fut).await {
+                    let result = match tokio::time::timeout(Duration::from_secs(1), query_fut).await
+                    {
                         Ok(Ok(Some(db_version))) => {
                             if db_version != local_version {
                                 match Self::fetch_config_by_pool(&pool).await {
@@ -216,21 +242,32 @@ impl ConfigStore for MysqlConfigStore {
                                     }
                                 }
                             }
+                            Ok(())
                         }
                         Ok(Ok(None)) => {
                             log::warn!(
                                 "MySQL 动态配置轮询查询失败: config_meta 缺失 global 种子行"
                             );
+                            Err(())
                         }
                         Ok(Err(e)) => {
                             log::warn!("MySQL 动态配置轮询查询版本失败 (自动重试): {:?}", e);
+                            Err(())
                         }
                         Err(_) => {
                             log::warn!("MySQL 动态配置轮询查询版本超时 (自动重试)");
+                            Err(())
                         }
-                    }
+                    };
+                    // 失败指数退避,成功复位
+                    backoff_secs = match result {
+                        Ok(()) => 1,
+                        Err(()) => (backoff_secs * 2).min(max_backoff_secs),
+                    };
+                    interval = tokio::time::interval(Duration::from_secs(backoff_secs));
                 }
             });
+            *self.poller_task.lock() = Some(handle);
             log::info!("MySQL 动态配置轮询任务已成功启动");
         }
 
