@@ -198,6 +198,18 @@ impl<T> ApiResponse<T> {
     }
 }
 
+impl SystemInfo {
+    /// 网关数据面监听协议与端口:HTTP 启用优先,否则 TLS(HTTPS)。
+    /// 供前端拼接 MCP 接入地址等外部端点,避免硬编码端口与配置漂移。
+    pub fn gateway_listen_info(&self) -> (&str, u16) {
+        if self.http.enabled {
+            ("http", self.http.port)
+        } else {
+            ("https", self.tls.port)
+        }
+    }
+}
+
 // ==================== 5. 内部静态 Axum 启动函数 ====================
 
 async fn start_console_server(

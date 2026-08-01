@@ -49,6 +49,8 @@ fn issue_login_response(
     role: UserRole,
     remember: bool,
     jwt_secret: &[u8],
+    gateway_protocol: &str,
+    gateway_port: u16,
 ) -> Response {
     let now = now_secs();
     let ttl_secs = session_ttl(remember).as_secs();
@@ -61,7 +63,8 @@ fn issue_login_response(
     let encoding_key = EncodingKey::from_secret(jwt_secret);
     match encode(&Header::default(), &claims, &encoding_key) {
         Ok(token) => {
-            let user_info = UserInfo::from_username_and_role(username, role);
+            let user_info =
+                UserInfo::from_username_and_role(username, role, gateway_protocol, gateway_port);
             (
                 StatusCode::OK,
                 Json(ApiResponse::success(LoginResponse {
@@ -260,7 +263,15 @@ pub async fn setup_init_handler(
         .await;
     match result {
         Ok(()) => {
-            issue_login_response(&payload.username, UserRole::Admin, false, &state.jwt_secret)
+            let (proto, port) = state.system_info.gateway_listen_info();
+            issue_login_response(
+                &payload.username,
+                UserRole::Admin,
+                false,
+                &state.jwt_secret,
+                proto,
+                port,
+            )
         }
         Err(e) if e.downcast_ref::<AlreadyInitialized>().is_some() => {
             error_response(StatusCode::CONFLICT, 409, "控制台已初始化,请使用登录接口")
@@ -306,7 +317,17 @@ pub async fn login_handler(
             if let Some(ip) = &client_ip {
                 state.login_limiter.clear_ip(ip);
             }
-            issue_login_response(&u.username, u.role, payload.remember, &state.jwt_secret)
+            {
+                let (proto, port) = state.system_info.gateway_listen_info();
+                issue_login_response(
+                    &u.username,
+                    u.role,
+                    payload.remember,
+                    &state.jwt_secret,
+                    proto,
+                    port,
+                )
+            }
         }
         // 用户不存在与密码错误返回相同消息,防止用户名枚举;
         // 用户不存在时同样执行一次 argon2 验证(固定盐),抹平响应时延差异,
@@ -327,10 +348,16 @@ pub async fn logout_handler() -> impl IntoResponse {
 }
 
 /// 获取当前登录用户信息。
-pub async fn user_info_handler(Extension(current): Extension<CurrentUser>) -> impl IntoResponse {
+pub async fn user_info_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
+) -> impl IntoResponse {
+    let (proto, port) = state.system_info.gateway_listen_info();
     Json(ApiResponse::success(UserInfo::from_username_and_role(
         &current.username,
         current.role,
+        proto,
+        port,
     )))
 }
 

@@ -7,6 +7,9 @@ export const useUserStore = defineStore('user', () => {
     displayName: '',
     avatarUrl: '',
     type: '',
+    // 网关数据面监听协议/端口(供 MCP 接入地址等外部端点拼接)
+    gatewayProtocol: 'http',
+    gatewayPort: 8000,
   });
   // 当前用户信息是否已从后端加载(刷新后由路由守卫恢复,避免 isAdmin 误判)
   const initialized = ref(false);
@@ -17,6 +20,8 @@ export const useUserStore = defineStore('user', () => {
       displayName: user.displayName || user.username || '',
       avatarUrl: user.avatarUrl || '',
       type: user.type || '',
+      gatewayProtocol: user.gatewayProtocol || 'http',
+      gatewayPort: user.gatewayPort || 8000,
     };
   };
 
@@ -27,6 +32,8 @@ export const useUserStore = defineStore('user', () => {
       displayName: '',
       avatarUrl: '',
       type: '',
+      gatewayProtocol: 'http',
+      gatewayPort: 8000,
     };
     initialized.value = false;
   };

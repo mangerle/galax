@@ -214,8 +214,9 @@
 import { ref, onMounted, computed } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { message } from 'ant-design-vue';
-import { 
-  ArrowLeftOutlined, 
+import { useUserStore } from '../../stores/user';
+import {
+ArrowLeftOutlined, 
   EditOutlined, 
   DeleteOutlined 
 } from '@ant-design/icons-vue';
@@ -267,11 +268,14 @@ const drawerState = ref({
   visible: false
 });
 
-// 计算当前网关 HTTP 暴露的端点
+// 计算当前网关数据面暴露的端点:协议与端口来自后端 user/info(不再硬编码 8000)
 const gatewayUrl = computed(() => {
   const hostname = window.location.hostname;
   const id = serviceId.value;
-  return `http://${hostname}:8000/mcp-servers/${id}`;
+  const user = useUserStore().currentUser;
+  const proto = user.gatewayProtocol || 'http';
+  const port = user.gatewayPort || 8000;
+  return `${proto}://${hostname}:${port}/mcp-servers/${id}`;
 });
 
 // 解析 Tool 入参 Schema
