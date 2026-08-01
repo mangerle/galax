@@ -48,8 +48,21 @@ pub(crate) fn build_mcp_registry(
 pub(crate) fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Result<String> {
     use galax_config::OpenapiLocation;
     match source {
-        OpenapiLocation::Local { path } => std::fs::read_to_string(path)
-            .with_context(|| format!("读取本地 OpenAPI 文件失败: {path}")),
+        OpenapiLocation::Local { path } => {
+            // 与远程源一致的大小上限:防止误配超大文件直接 OOM
+            const MAX_LOCAL_OPENAPI_BYTES: u64 = 8 * 1024 * 1024;
+            let metadata = std::fs::metadata(path)
+                .with_context(|| format!("读取本地 OpenAPI 文件元数据失败: {path}"))?;
+            if metadata.len() > MAX_LOCAL_OPENAPI_BYTES {
+                bail!(
+                    "本地 OpenAPI 文件大小 {} 字节超出 {} 字节上限 [{path}]",
+                    metadata.len(),
+                    MAX_LOCAL_OPENAPI_BYTES
+                );
+            }
+            std::fs::read_to_string(path)
+                .with_context(|| format!("读取本地 OpenAPI 文件失败: {path}"))
+        }
         OpenapiLocation::Inline { content } => Ok(content.clone()),
         OpenapiLocation::Remote { url, .. } => {
             // SSRF 安全防护 (§3.18):阻断私有网段/环回/链路本地 IP 与域名绕过
