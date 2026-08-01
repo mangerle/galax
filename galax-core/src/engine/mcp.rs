@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,6 +157,7 @@ pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
 /// 任一步失败仅记录日志,不影响其他服务或下一轮刷新。
 async fn refresh_one_service(
     gateway: Arc<Gateway>,
+    inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
     service_id: String,
     url: String,
     include: Vec<String>,
@@ -226,6 +228,8 @@ async fn refresh_one_service(
             );
         }
     }
+    // 移除在途标记,允许下轮(interval 到期后)再次拉取
+    inflight.lock().remove(&service_id);
 }
 
 /// MCP 远程 OpenAPI 定时刷新后台服务，由 Pingora 容器统一管理生命周期。
@@ -255,6 +259,10 @@ impl pingora::services::Service for McpRefreshService {
 
         let gateway_clone = self.gateway.clone();
         let base_config_clone = self.gateway.base_config.clone();
+        // 在途拉取集合:refresh_interval 小于拉取耗时(ureq 最长 30s)时,
+        // 防止同一服务并发多轮重复拉取与重复全量克隆 registry。
+        let inflight: Arc<parking_lot::Mutex<HashSet<String>>> =
+            Arc::new(parking_lot::Mutex::new(HashSet::new()));
 
         loop {
             tokio::select! {
@@ -279,11 +287,14 @@ impl pingora::services::Service for McpRefreshService {
                                 .map(|last| now.duration_since(*last))
                                 .unwrap_or(Duration::from_secs(999999));
 
-                            if elapsed >= interval {
+                            if elapsed >= interval
+                                && inflight.lock().insert(svc.id.clone())
+                            {
                                 last_refresh_times.insert(svc.id.clone(), now);
 
                                 tokio::spawn(refresh_one_service(
                                     gateway_clone.clone(),
+                                    inflight.clone(),
                                     svc.id.clone(),
                                     url.clone(),
                                     svc.openapi.include.clone(),
