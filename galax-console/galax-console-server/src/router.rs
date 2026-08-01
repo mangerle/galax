@@ -1,14 +1,32 @@
 use std::sync::Arc;
 
 use axum::{
-    Router,
+    Json, Router,
+    http::StatusCode,
     middleware::{from_fn, from_fn_with_state},
+    response::IntoResponse,
     routing::{delete, get, post, put},
 };
 
 use crate::handlers::*;
-use crate::service::AppState;
+use crate::service::{ApiResponse, AppState};
 use crate::static_files::setup_frontend_routing;
+
+/// /api 前缀下未匹配任何路由的 fallback:返回 404 JSON。
+///
+/// 与 SPA fallback 分离:未匹配的 /api/** 若落入 SPA fallback 会返回
+/// index.html(200),前端拿到 HTML 当 JSON 解析失败,且掩盖 API 拼写错误;
+/// 嵌套路由的 fallback 只作用于 /api 前缀之下的请求,不影响前端页面路由。
+async fn api_not_found() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiResponse {
+            code: 404,
+            data: (),
+            message: "接口不存在".to_string(),
+        }),
+    )
+}
 
 /// 安全响应头中间件:防点击劫持(X-Frame-Options)与 MIME 嗅探(X-Content-Type-Options)。
 async fn security_headers(
@@ -92,6 +110,10 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
     let api_router = Router::new()
         .merge(public_router)
         .merge(protected_router)
+        // 未匹配的 /api/** 请求由本 fallback 返回 404 JSON(而非被外层
+        // SPA fallback 吞成 index.html);nest 语义下本 fallback 仅覆盖
+        // /api 前缀内的请求,不影响前端页面路由
+        .fallback(api_not_found)
         .with_state(state);
 
     // 前端与 API 同源部署(baseURL /api,生产由本服务 embed,开发经 Vite 同源代理),
