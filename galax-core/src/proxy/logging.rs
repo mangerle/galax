@@ -197,7 +197,9 @@ impl Gateway {
             );
             if state.transport_mode == mcp::TransportMode::Sse {
                 if let Some(ref sid) = state.session_id {
-                    self.session_registry.push_message(sid, &err);
+                    if !self.session_registry.push_message(sid, &err) {
+                        crate::metrics::MCP_SSE_DROPPED.inc();
+                    }
                 }
                 let _ = respond_short_circuit(session, 202, "", None).await;
             } else {

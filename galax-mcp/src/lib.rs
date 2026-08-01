@@ -25,7 +25,7 @@ pub use openapi::{ParsedToolPair, parse_openapi};
 pub use protocol::{EndpointMatch, SseEndpointMode, match_endpoint, match_endpoint_custom};
 pub use response_builder::ResponseBuilder;
 pub use service::{McpRegistry, McpServiceRuntime};
-pub use session::{SessionRegistry, SseEvent};
+pub use session::{MAX_SSE_SESSIONS, SessionRegistry, SseEvent};
 pub use tools::{McpRouteMetaInfo, ParamLocation, ParamMapping, ToolInputSchema};
 
 use bytes::Bytes;

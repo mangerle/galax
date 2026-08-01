@@ -393,7 +393,9 @@ impl Gateway {
                 let resp = mcp::data::McpDataPlane::build_upstream_response(state, status, limit);
                 if state.transport_mode == mcp::TransportMode::Sse {
                     if let Some(ref sid) = state.session_id {
-                        self.session_registry.push_message(sid, &resp);
+                        if !self.session_registry.push_message(sid, &resp) {
+                            crate::metrics::MCP_SSE_DROPPED.inc();
+                        }
                     }
                     *body = None;
                 } else {

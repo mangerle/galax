@@ -130,4 +130,13 @@ lazy_static! {
         &["transport"]
     )
     .expect("注册 galax_mcp_active_sessions 指标失败");
+
+    /// SSE 通道背压满/已关闭导致事件被丢弃的累计数。
+    /// tools/call 响应被丢弃 = 调用方客户端收到 202 后永久等不到结果,
+    /// 此指标用于告警"慢读客户端导致响应丢失"。
+    pub static ref MCP_SSE_DROPPED: IntCounter = register_int_counter!(
+        "galax_mcp_sse_dropped_total",
+        "SSE 通道积压/关闭导致被丢弃的事件累计数"
+    )
+    .expect("注册 galax_mcp_sse_dropped_total 指标失败");
 }

@@ -104,7 +104,8 @@ pub struct SessionRegistry {
 }
 
 /// SSE 会话数上限:防恶意建连制造内存/task 泄漏型 DoS(设计文档 §10.3)。
-const MAX_SSE_SESSIONS: usize = 10000;
+/// 导出供 galax-core 复用(503 文案与告警日志不得另写死一份)。
+pub const MAX_SSE_SESSIONS: usize = 10000;
 
 impl SessionRegistry {
     pub fn new() -> Self {
@@ -149,22 +150,30 @@ impl SessionRegistry {
 
     /// 向指定会话推送 `message` 事件:序列化 payload 为 JSON-RPC 文本并入站通道。
     ///
-    /// 通道积压满或已关闭时记录 warn 并返回,不阻塞调用方。统一控制面/数据面/错误
-    /// 三处 SSE 推送的错误处理策略,杜绝各处行为分叉。
-    pub fn push_message<T: serde::Serialize>(&self, session_id: &str, payload: &T) {
+    /// 返回 `true` 表示已入队;`false` 表示通道积压满/已关闭/会话不存在,
+    /// 事件被丢弃。不阻塞调用方,统一控制面/数据面/错误三处 SSE 推送的
+    /// 错误处理策略。**调用方必须对 `false` 累计丢弃指标**——对 AI 工具网关
+    /// 而言,丢弃的正是 tools/call 的调用结果,客户端收到 202 后永久等不到
+    /// 响应,只能靠指标发现"慢读客户端导致响应丢失"。
+    pub fn push_message<T: serde::Serialize>(&self, session_id: &str, payload: &T) -> bool {
         let data = serde_json::to_string(payload).unwrap_or_default();
         let event = SseEvent::new_event(session_id, "message", data);
         if let Some(tx) = self.sessions.get(session_id) {
             if let Err(e) = tx.try_send(event) {
                 match e {
                     tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                        log::warn!("SSE 会话 [{session_id}] 通道积压已满,事件已丢弃");
+                        // debug 而非 warn:积压期间每个事件都刷一条 warn 会日志风暴
+                        log::debug!("SSE 会话 [{session_id}] 通道积压已满,事件已丢弃");
                     }
                     tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                        log::warn!("SSE 会话 [{session_id}] 通道已关闭,推送取消");
+                        log::debug!("SSE 会话 [{session_id}] 通道已关闭,推送取消");
                     }
                 }
+                return false;
             }
+            true
+        } else {
+            false
         }
     }
 

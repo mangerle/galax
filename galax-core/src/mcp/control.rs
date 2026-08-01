@@ -253,12 +253,16 @@ impl McpControlPlane {
         let (session_id, mut rx) = match session_registry.create() {
             Some(v) => v,
             None => {
-                log::warn!("SSE 会话数已达上限 10000，拒绝新建连接并返回 503");
-                let err = crate::GatewayErrorResponse::new_json(
-                    None,
-                    "Service Unavailable",
-                    "SSE 会话数达到上限 (10000),请稍后重试",
+                // 上限常量由 galax-mcp 导出,文案不得另写死一份(改上限会漏改)
+                log::warn!(
+                    "SSE 会话数已达上限 {},拒绝新建连接并返回 503",
+                    galax_mcp::MAX_SSE_SESSIONS
                 );
+                let msg = format!(
+                    "SSE 会话数达到上限 ({}),请稍后重试",
+                    galax_mcp::MAX_SSE_SESSIONS
+                );
+                let err = crate::GatewayErrorResponse::new_json(None, "Service Unavailable", &msg);
                 ctx.short_circuited = true;
                 let _ = crate::respond_short_circuit(session, 503, &err, None).await;
                 return Ok(true);
@@ -312,7 +316,8 @@ impl McpControlPlane {
                 }
                 _ = tokio::time::sleep(ping_interval) => {
                     if last_active.elapsed() >= idle_timeout {
-                        log::info!("SSE 会话 [id={}] 超过 30 分钟无业务数据交互，已自动关闭连接并清理资源", session_id);
+                        // debug 而非 info:高并发 SSE 场景下断连日志会刷屏
+                        log::debug!("SSE 会话 [id={session_id}] 超过 30 分钟无业务数据交互，已自动关闭连接并清理资源");
                         break;
                     }
                     // 关键修复:保活使用 SSE 标准注释帧 (: ping\r\n\r\n),避免触发客户端 onmessage 造成 JSON 解析报错
@@ -432,7 +437,11 @@ impl McpControlPlane {
         sid: &str,
         payload: &T,
     ) -> Result<bool> {
-        session_registry.push_message(sid, payload);
+        if !session_registry.push_message(sid, payload) {
+            // 慢读客户端背压导致 tools/call 响应被丢弃:客户端将永久等不到结果,
+            // 必须累计指标供告警,不能只靠日志。
+            crate::metrics::MCP_SSE_DROPPED.inc();
+        }
         ctx.short_circuited = true;
         let _ = crate::respond_short_circuit(session, 202, "", None).await;
         Ok(true)

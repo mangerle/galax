@@ -34,7 +34,8 @@ impl Drop for SseSessionGuard {
         crate::metrics::MCP_ACTIVE_SESSIONS
             .with_label_values(&["sse"])
             .dec();
-        log::info!(
+        // debug 而非 info:高并发 SSE 场景下每会话断连一条 info 会刷屏
+        log::debug!(
             "SSE 会话 [id={}] 已通过 RAII 机制自动销毁并释放资源",
             self.session_id
         );
