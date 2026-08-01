@@ -37,9 +37,10 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
 
         // 状态表随实例增删可能残留已下线实例的 current_weight:一方面无界增长
         // (实例 churn 时内存泄漏),另一方面实例短暂下线后恢复时残留正余额会
-        // 连续多轮被选中,造成流量尖峰。仅在表显著膨胀(>2× 当前实例数)时
-        // 做一次修剪,避免热路径每轮构建 seen 集合。
-        if state.len() > instances.len().saturating_mul(2) {
+        // 连续多轮被选中,造成流量尖峰。表大于当前实例数即修剪(实例数就是
+        // 表的上界;含插件过滤子集场景——10 取 9 时若仍按 2× 阈值,被过滤
+        // 实例的余额会冻结,重新入池后连续霸榜)。
+        if state.len() > instances.len() {
             let live: std::collections::HashSet<&str> =
                 instances.iter().map(|i| i.instance_id.as_str()).collect();
             state.retain(|k, _| live.contains(k.as_str()));
@@ -109,8 +110,8 @@ mod tests {
         }
         assert_eq!(lb.state.lock().len(), 2);
 
-        // 实例换成 c:首次 choose 插入 c(表膨胀到 3),第二次 choose 时
-        // 3 > 1×2 触发修剪,只剩 c
+        // 实例换成 c:首次 choose 时表(2)大于当前实例数(1)即触发修剪,
+        // a/b 被清掉后插入 c
         let c = vec![instance("c")];
         lb.choose(&c);
         lb.choose(&c);

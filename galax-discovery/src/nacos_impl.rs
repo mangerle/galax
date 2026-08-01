@@ -89,7 +89,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
         let res = instances
             .into_iter()
             .filter(|inst| inst.enabled)
-            .filter_map(|inst| map_nacos_instance(inst, service_name))
+            .filter_map(|inst| map_nacos_instance(inst, service_name, &self.group_name))
             .collect();
 
         Ok(res)
@@ -126,6 +126,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
         let token = SubscriptionToken::new();
         let listener = Arc::new(NacosListener {
             service_name: service_name.to_string(),
+            group_name: self.group_name.clone(),
             callback,
         });
 
@@ -245,6 +246,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
 
 struct NacosListener {
     service_name: String,
+    group_name: String,
     callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
 }
 
@@ -263,7 +265,7 @@ impl NamingEventListener for NacosListener {
         let instances: Vec<ServiceInstance> = nacos_insts
             .into_iter()
             .filter(|inst| inst.enabled && inst.healthy)
-            .filter_map(|inst| map_nacos_instance(inst, &self.service_name))
+            .filter_map(|inst| map_nacos_instance(inst, &self.service_name, &self.group_name))
             .collect();
 
         (self.callback)(instances);
@@ -278,13 +280,17 @@ impl NamingEventListener for NacosListener {
 fn map_nacos_instance(
     inst: nacos_sdk::api::naming::ServiceInstance,
     service_name: &str,
+    group_name: &str,
 ) -> Option<ServiceInstance> {
     // try_from 拒绝负值与超范围值;filter 拒绝 0(未分配端口)
     let port = u16::try_from(inst.port).ok().filter(|&p| p != 0)?;
+    // 兜底 id 含 group:多命名空间/多 group 下同名服务的同 ip:port 实例
+    // 是不同实体,若按 ip#port#service 折叠,composite 合并会当成同一实例
+    // 互相覆盖(health_map/SWRR 状态/active_conns 迁移串扰)。
     let instance_id = inst
         .instance_id
         .clone()
-        .unwrap_or_else(|| format!("{}#{}#{}", inst.ip, port, service_name));
+        .unwrap_or_else(|| format!("{}#{}#{}#{}", group_name, inst.ip, port, service_name));
 
     Some(ServiceInstance {
         instance_id,
