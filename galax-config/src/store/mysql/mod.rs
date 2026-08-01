@@ -8,8 +8,8 @@
 //!
 //! - 全量写 [`modify_all`](ConfigStore::modify_all):单事务内先 `SELECT ... FROM config_meta FOR UPDATE`
 //!   取全局行锁,再「事务内读全量 → 闭包 → validate → 全量写回 → 版本自增 → 提交」;
-//! - 行级 CRUD:依赖行自身排他锁,且其 `UPDATE config_meta` 同样隐式取该行排他锁,
-//!   与 modify_all 天然互斥。行锁由 MySQL 跨连接仲裁,跨进程(多实例 Console)同样安全;
+//! - 行级 CRUD:统一先取同一把 `config_meta` 全局行锁再操作实体行(锁序与 modify_all 一致),
+//!   避免锁序反转死锁,并使行级写与全量写天然互斥。行锁由 MySQL 跨连接仲裁,跨进程(多实例 Console)同样安全;
 //! - 事件广播机制:由 `subscribe()` 延迟启动后台 Poller 定时任务(支持随机 Jitter 抖动与 1s 超时保护),
 //!   定时轮询 `config_meta.version`。检测到 `db_version != local_version` 时读取最新配置并广播 `ConfigEvent::FullReload`。
 //!   写路径只负责写库与 `bump_version`,彻底解耦写与广播,天然支持多节点网关集群无缝扩展。
@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use sqlx::Transaction;
+use sqlx::mysql::{MySql, MySqlPool, MySqlPoolOptions};
 use tokio::sync::broadcast;
 
 use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify};
@@ -121,6 +122,20 @@ impl MysqlConfigStore {
         tx.commit().await.context("提交配置读事务失败")?;
         Ok(config)
     }
+
+    /// 获取 config_meta 全局行锁。
+    ///
+    /// 行级 CRUD 与 modify_all 统一走「先 config_meta 行锁、后实体行」的锁序,
+    /// 消除锁序反转(InnoDB 死锁随机中止一方)窗口,并让行级写与全量写天然互斥。
+    async fn lock_config_meta(tx: &mut Transaction<'_, MySql>) -> Result<()> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT version FROM config_meta WHERE meta_key = 'global' FOR UPDATE",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .context("获取 config_meta 全局行锁失败(请确认已执行初始化脚本 docs/sql/mysql.sql)")?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -131,12 +146,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        sqlx::query_scalar::<_, i64>(
-            "SELECT version FROM config_meta WHERE meta_key = 'global' FOR UPDATE",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .context("获取 config_meta 全局行锁失败(请确认已执行初始化脚本 docs/sql/mysql.sql)")?;
+        Self::lock_config_meta(&mut tx).await?;
 
         let mut config = Self::load_config_inner(&mut tx).await?;
         modify(&mut config).context("修改配置失败")?;
@@ -232,6 +242,7 @@ impl ConfigStore for MysqlConfigStore {
     async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
         validate_route_entity(&route)?;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let is_new = Self::upsert_route_inner(&route, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
@@ -240,6 +251,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn delete_route(&self, id: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_route_inner(id, &mut tx).await?;
         if !deleted {
             return Ok(());
@@ -251,8 +263,9 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn update_route_with(&self, id: &str, modify: RouteModify<'_>) -> Result<bool> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let Some(row) = sqlx::query_as::<_, rows::RouteRow>(
-            "SELECT id, uri, predicates, plugins, strip_prefix, strip_index, timeout
+            "SELECT id, uri, `order`, predicates, plugins, strip_prefix, strip_index, timeout
              FROM routes WHERE id = ? FOR UPDATE",
         )
         .bind(id)
@@ -273,6 +286,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> Result<bool> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let is_new = Self::upsert_plugin_inner("global_plugins", &plugin, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
@@ -281,6 +295,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn delete_global_plugin(&self, name: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_plugin_inner("global_plugins", name, &mut tx).await?;
         if !deleted {
             return Ok(());
@@ -292,6 +307,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let is_new = Self::upsert_service_inner(&name, &service, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
@@ -300,6 +316,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn delete_service(&self, name: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_service_inner(name, &mut tx).await?;
         if !deleted {
             return Ok(());
@@ -312,6 +329,7 @@ impl ConfigStore for MysqlConfigStore {
     async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool> {
         validate_certificate_entity(&cert)?;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let is_new = Self::upsert_certificate_inner(&cert, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
@@ -320,6 +338,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn delete_certificate(&self, id: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_certificate_inner(id, &mut tx).await?;
         if !deleted {
             return Ok(());
@@ -332,6 +351,7 @@ impl ConfigStore for MysqlConfigStore {
     async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool> {
         validate_domain_entity(&domain)?;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let is_new = Self::upsert_domain_inner(&domain, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
@@ -340,6 +360,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn delete_domain(&self, host: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_domain_inner(host, &mut tx).await?;
         if !deleted {
             return Ok(());
@@ -351,6 +372,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn upsert_mcp_service(&self, service: McpServiceConfig) -> Result<bool> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let path_prefix: String =
             sqlx::query_scalar::<_, String>("SELECT path_prefix FROM mcp_global WHERE id = 1")
                 .fetch_optional(&mut *tx)
@@ -370,6 +392,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn delete_mcp_service(&self, id: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_mcp_service_inner(id, &mut tx).await?;
         if !deleted {
             return Ok(());
@@ -381,6 +404,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn upsert_discovery_source(&self, source: DiscoveryConfig) -> Result<bool> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let is_new = Self::upsert_discovery_source_inner(&source, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
@@ -389,6 +413,7 @@ impl ConfigStore for MysqlConfigStore {
 
     async fn delete_discovery_source(&self, id: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+        Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_discovery_source_inner(id, &mut tx).await?;
         if !deleted {
             return Ok(());
