@@ -147,6 +147,8 @@ pub async fn update_service_config(
         .await
     {
         Ok(_) => {
+            // 配置快照缓存失效:写入成功,下一次读立即可见
+            state.invalidate_config_cache();
             log::info!(
                 "成功更新服务 [{}] 的负载均衡配置，已存入配置仓库",
                 service_name

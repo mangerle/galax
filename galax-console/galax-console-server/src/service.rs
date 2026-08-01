@@ -178,6 +178,42 @@ pub struct AppState {
     /// 避免每个 API 请求都触发一次全量配置加载(File=读文件解析/Nacos=HTTP/MySQL=查询)。
     pub(crate) user_cache:
         parking_lot::Mutex<Option<(std::time::Instant, Vec<galax_common::UserDefinition>)>>,
+    /// 配置快照短 TTL 缓存:(快照时刻, 配置快照)。
+    /// 避免每个 API 请求都全量解析配置(File 后端大配置下解析可达秒级阻塞);
+    /// 写路径成功后立即失效,读路径最多滞后 TTL 后可见新配置。
+    pub(crate) config_cache:
+        parking_lot::Mutex<Option<(std::time::Instant, Arc<galax_common::DynamicConfig>)>>,
+}
+
+impl AppState {
+    /// 短 TTL 配置快照读取:命中缓存直接返回 Arc 快照,未命中则全量加载并
+    /// 刷新缓存(加载失败不更新缓存,下次请求重试)。
+    pub(crate) async fn load_config_cached(
+        &self,
+    ) -> anyhow::Result<Arc<galax_common::DynamicConfig>> {
+        use std::time::{Duration, Instant};
+        // 短 TTL:写路径成功后会显式失效缓存,TTL 仅为存储瞬时故障/外部直改的兜底
+        const CACHE_TTL: Duration = Duration::from_millis(500);
+
+        let cached: Option<Arc<galax_common::DynamicConfig>> = {
+            let cache = self.config_cache.lock();
+            cache
+                .as_ref()
+                .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
+                .map(|(_, cfg)| cfg.clone())
+        };
+        if let Some(cfg) = cached {
+            return Ok(cfg);
+        }
+        let cfg = Arc::new(self.config_store.load_config().await?);
+        *self.config_cache.lock() = Some((Instant::now(), cfg.clone()));
+        Ok(cfg)
+    }
+
+    /// 写路径成功后失效配置快照缓存,保证下一次读立即看到最新配置。
+    pub(crate) fn invalidate_config_cache(&self) {
+        *self.config_cache.lock() = None;
+    }
 }
 
 // 统一 API 响应包装
@@ -240,6 +276,7 @@ async fn start_console_server(
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),
         user_cache: parking_lot::Mutex::new(None),
+        config_cache: parking_lot::Mutex::new(None),
     });
 
     let app = build_app_router(state);

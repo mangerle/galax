@@ -67,6 +67,8 @@ pub async fn create_discovery_source(
         .await;
     match result {
         Ok(()) => {
+            // 配置快照缓存失效:写入成功,下一次读立即可见
+            state.invalidate_config_cache();
             log::info!("成功添加发现源 [id={}]", id);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
@@ -121,6 +123,8 @@ pub async fn update_discovery_source(
         .await;
     match result {
         Ok(()) => {
+            // 配置快照缓存失效:写入成功,下一次读立即可见
+            state.invalidate_config_cache();
             log::info!("成功更新发现源 [id={}]", source_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
@@ -149,6 +153,8 @@ pub async fn delete_discovery_source(
         .await;
     match result {
         Ok(()) => {
+            // 配置快照缓存失效:写入成功,下一次读立即可见
+            state.invalidate_config_cache();
             log::info!("成功删除发现源 [id={}]", source_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }

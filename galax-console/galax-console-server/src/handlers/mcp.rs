@@ -82,6 +82,8 @@ pub async fn create_mcp_service(
 
     match result {
         Ok(()) => {
+            // 配置快照缓存失效:写入成功,下一次读立即可见
+            state.invalidate_config_cache();
             log::info!("成功添加 MCP 服务 [id={}]", svc_id);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
@@ -127,6 +129,8 @@ pub async fn update_mcp_service(
 
     match result {
         Ok(()) => {
+            // 配置快照缓存失效:写入成功,下一次读立即可见
+            state.invalidate_config_cache();
             log::info!("成功更新 MCP 服务 [id={}]", service_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
@@ -158,6 +162,8 @@ pub async fn delete_mcp_service(
 
     match result {
         Ok(()) => {
+            // 配置快照缓存失效:写入成功,下一次读立即可见
+            state.invalidate_config_cache();
             log::info!("成功删除 MCP 服务 [id={}]", service_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
