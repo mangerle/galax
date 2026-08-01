@@ -74,6 +74,9 @@ pub struct McpCtx {
     pub upstream_content_type: Option<String>,
     /// 传输协议模式 (Streamable | Sse)。
     pub transport_mode: TransportMode,
+    /// 是否 JSON-RPC 通知(请求无 id):转发照常发生,但不得向客户端回发响应
+    /// (2025-03-26 规范:通知不得有响应)。
+    pub is_notification: bool,
 }
 
 impl Default for McpCtx {
@@ -93,6 +96,7 @@ impl Default for McpCtx {
             body_truncated: false,
             upstream_content_type: None,
             transport_mode: TransportMode::Streamable,
+            is_notification: false,
         }
     }
 }

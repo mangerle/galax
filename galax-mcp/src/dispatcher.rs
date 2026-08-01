@@ -238,6 +238,8 @@ fn handle_tools_call(
     // 记录被调工具与上游,供 galax-core 转发链使用
     mcp_ctx.invoked_tool = Some(tool_name);
     mcp_ctx.upstream_service = Some(upstream);
+    // 通知(请求无 id)不得回发响应:标记后数据面照常转发,但响应不再包装回写
+    mcp_ctx.is_notification = id.is_none();
 
     // 校验必填参数:required 参数缺失或为 null 时返回 INVALID_PARAMS
     for pm in &tool.params_mapping {

@@ -353,6 +353,12 @@ impl Gateway {
                         .observe(start.elapsed().as_secs_f64());
                 }
 
+                // 通知类 tools/call(无 id):转发已完成,但按 JSON-RPC 规范不得回发响应,
+                // 直接清空响应体结束(SSE 侧同样不推送)。
+                if state.is_notification {
+                    *body = None;
+                    return;
+                }
                 let resp = mcp::data::McpDataPlane::build_upstream_response(state, status, limit);
                 if state.transport_mode == mcp::TransportMode::Sse {
                     if let Some(ref sid) = state.session_id {
