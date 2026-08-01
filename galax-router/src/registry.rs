@@ -29,10 +29,8 @@ pub struct RouteRegistry {
 /// 树外的冲突路由没有 matchit 路径校验,评估时必须用 [`matches_fallback_path`]
 /// 对每条模式做路径约束,否则任意路径的请求都可能命中回退路由并被错误转发。
 struct FallbackEntry {
-    /// catch-all 模式的静态前缀(如 `/api`),用于从请求路径截取 `{*path}` 参数;参数段路由为 None
-    prefix: Option<String>,
     /// 该条目的路径模式列表(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`),
-    /// 评估时按 OR 语义做路径约束。
+    /// 评估时按 OR 语义做路径约束;路径参数由 [`matches_fallback_path`] 同步收集。
     paths: Vec<String>,
     chain: RouteChain,
 }
@@ -114,7 +112,6 @@ impl RouteRegistry {
                                 // 与已有精确路由冲突:转入回退链,按 order 竞争。
                                 // 路径约束沿用原 catch-all 模式(/api/{*path} 覆盖 /api 与 /api/)。
                                 fallbacks.push(FallbackEntry {
-                                    prefix: Some(bare.clone()),
                                     paths: vec![path.clone()],
                                     chain: chain.clone(),
                                 });
@@ -129,13 +126,7 @@ impl RouteRegistry {
                         "路径 [{}] 与已注册路由冲突,转入回退匹配链(order 竞争)",
                         path
                     );
-                    let prefix = if path.ends_with("{*path}") {
-                        catch_all_bare_prefix(&path)
-                    } else {
-                        None
-                    };
                     fallbacks.push(FallbackEntry {
-                        prefix,
                         paths: vec![path.clone()],
                         chain,
                     });
@@ -199,25 +190,21 @@ impl RouteRegistry {
         //    matches_predicates 只校验 method/header/host/query,不做路径约束,
         //    否则任意路径的请求都会命中回退路由,被静默转发到错误上游。
         for entry in &self.fallbacks {
-            if !entry.paths.iter().any(|p| matches_fallback_path(path, p)) {
+            // 路径模式约束 + 参数收集:命中即得到该模式的路径参数
+            // (参数段值与 {*path} 值),多模式 OR 语义取首个命中的模式。
+            let Some(params) = entry
+                .paths
+                .iter()
+                .find_map(|p| matches_fallback_path(path, p))
+            else {
                 continue;
-            }
+            };
             for route in &entry.chain.routes {
                 let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
                     query_str.and_then(|qs| parse_query_param(qs, q_name))
                 });
 
                 if is_matched {
-                    let params = match &entry.prefix {
-                        Some(prefix) => vec![(
-                            "path".to_string(),
-                            path.strip_prefix(prefix.as_str())
-                                .unwrap_or("")
-                                .trim_start_matches('/')
-                                .to_string(),
-                        )],
-                        None => Vec::new(),
-                    };
                     return Some((route, params));
                 }
             }
@@ -232,40 +219,63 @@ impl RouteRegistry {
     }
 }
 
-/// 回退链路径模式匹配:判断请求路径是否落在某条 matchit 风格模式的范围内。
+/// 回退链路径模式匹配:判断请求路径是否落在某条 matchit 风格模式的范围内,
+/// 命中时同步收集路径参数(参数段的值与 catch-all 的 `{*path}` 值)。
 ///
-/// 树外的冲突路由没有 matchit 校验,此为回退链的路径约束:
+/// 返回 `None` 表示不匹配;`Some(params)` 表示命中,params 为 `(参数名, 值)` 列表
+/// (无参数模式为空列表)。树外的冲突路由没有 matchit 校验,此函数同时承担
+/// 路径约束与参数提取,否则命中回退链的参数路由会丢失 `{id}` 等参数值:
 /// - `{*path}` 结尾 → catch-all:前缀(可能含参数段,如 `/orgs/{org}/{*path}`)段级匹配,
-///   前缀匹配通过后剩余路径任意
-/// - 含 `{param}` → 参数模式:段数一致且静态段逐一相等
-/// - 其余 → 静态精确匹配
-fn matches_fallback_path(path: &str, pattern: &str) -> bool {
+///   参数段值写入结果,剩余路径以 `/` 拼接为 `path` 参数
+/// - 含 `{param}` → 参数模式:段数一致且静态段逐一相等,参数段值写入结果
+/// - 其余 → 静态精确匹配,无参数
+fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(String, String)>> {
     if let Some(rest) = pattern.strip_suffix("{*path}") {
         let rest = rest.trim_end_matches('/');
         if rest.is_empty() {
-            return true; // 根级 catch-all
+            // 根级 catch-all:整个路径(去前导 /)即为 {*path} 参数
+            return Some(vec![(
+                "path".to_string(),
+                path.trim_start_matches('/').to_string(),
+            )]);
         }
         // rest 可能含参数段(如 /orgs/{org}/{*path}):按段匹配,静态段字面比较、
-        // 参数段通配;前缀匹配通过后剩余路径任意(catch-all 语义)。
+        // 参数段通配并收集值;前缀匹配通过后剩余路径任意(catch-all 语义),
+        // 剩余段以 '/' 拼接为 {*path} 参数。
         let rest_segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        path_segs.len() >= rest_segs.len()
-            && rest_segs
-                .iter()
-                .zip(path_segs.iter())
-                .all(|(p, a)| (p.starts_with('{') && p.ends_with('}')) || p == a)
+        if path_segs.len() < rest_segs.len() {
+            return None;
+        }
+        let mut params = Vec::with_capacity(rest_segs.len() + 1);
+        for (p, a) in rest_segs.iter().zip(path_segs.iter()) {
+            if p.starts_with('{') && p.ends_with('}') {
+                params.push((p[1..p.len() - 1].to_string(), a.to_string()));
+            } else if p != a {
+                return None;
+            }
+        }
+        params.push(("path".to_string(), path_segs[rest_segs.len()..].join("/")));
+        Some(params)
     } else if pattern.contains('{') {
         let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
         let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         if pat_segs.len() != path_segs.len() {
-            return false;
+            return None;
         }
-        pat_segs
-            .iter()
-            .zip(path_segs.iter())
-            .all(|(p, a)| (p.starts_with('{') && p.ends_with('}')) || p == a)
+        let mut params = Vec::new();
+        for (p, a) in pat_segs.iter().zip(path_segs.iter()) {
+            if p.starts_with('{') && p.ends_with('}') {
+                params.push((p[1..p.len() - 1].to_string(), a.to_string()));
+            } else if p != a {
+                return None;
+            }
+        }
+        Some(params)
+    } else if path == pattern {
+        Some(Vec::new())
     } else {
-        path == pattern
+        None
     }
 }
 
@@ -536,10 +546,11 @@ mod tests {
         let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
 
         // /user/123 POST:树命中 {id} 链(GET 谓词失败) -> 回退到 /user/** POST 链 ✅
-        let (route, _) = registry
+        let (route, params) = registry
             .match_route("/user/123", "POST", None, |_| None)
             .expect("谓词失败应回落到 catch-all 链");
         assert_eq!(route.id, "catch-post");
+        assert_eq!(params, vec![("path".to_string(), "123".to_string())]);
 
         // /other/x POST:不满足任何回退条目的路径模式,必须 404(不得命中 /user/**)
         assert!(
@@ -581,16 +592,29 @@ mod tests {
             .expect("树应命中参数路由");
         assert_eq!(route.id, "repos");
 
-        // 树未命中,回退链必须命中带参数段的 catch-all
-        let (route, _) = registry
+        // 树未命中,回退链必须命中带参数段的 catch-all,且参数段值不得丢失
+        let (route, params) = registry
             .match_route("/orgs/42/teams", "GET", None, |_| None)
             .expect("回退链应命中参数段 catch-all");
         assert_eq!(route.id, "teams");
-        // 更深层级同样命中
-        assert!(
-            registry
-                .match_route("/orgs/42/teams/x/y", "GET", None, |_| None)
-                .is_some()
+        assert_eq!(
+            params,
+            vec![
+                ("org".to_string(), "42".to_string()),
+                ("path".to_string(), "teams".to_string()),
+            ],
+            "回退链 catch-all 必须收集参数段值与 {{*path}} 值,而非空串"
+        );
+        // 更深层级同样命中,{*path} 值拼接全部剩余段
+        let (_, params) = registry
+            .match_route("/orgs/42/teams/x/y", "GET", None, |_| None)
+            .expect("更深层级应命中参数段 catch-all");
+        assert_eq!(
+            params,
+            vec![
+                ("org".to_string(), "42".to_string()),
+                ("path".to_string(), "teams/x/y".to_string()),
+            ]
         );
         // 参数段外的不匹配(org 前缀不同)
         assert!(
@@ -662,22 +686,70 @@ mod tests {
         };
         let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
 
-        // POST /user/123:命中 {id} 链但 GET 谓词失败 -> 回溯到 catch-all POST 链
-        let (route, _) = registry
+        // POST /user/123:命中 {id} 链但 GET 谓词失败 -> 回溯到 catch-all POST 链,
+        // 回退链必须提取 {*path} 参数(旧实现返回空参数列表)
+        let (route, params) = registry
             .match_route("/user/123", "POST", None, |_| None)
             .expect("谓词失败应回落到 catch-all 链");
         assert_eq!(route.id, "catch-post");
+        assert_eq!(params, vec![("path".to_string(), "123".to_string())]);
 
         // GET /user/123:命中参数路由
-        let (route, _) = registry
+        let (route, params) = registry
             .match_route("/user/123", "GET", None, |_| None)
             .expect("GET 应命中参数路由");
         assert_eq!(route.id, "param-get");
+        assert_eq!(params, vec![("id".to_string(), "123".to_string())]);
 
         // DELETE:两链谓词都失败 -> None
         assert!(
             registry
                 .match_route("/user/123", "DELETE", None, |_| None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_fallback_param_pattern_extracts_params() {
+        // 回归:参数模式互相冲突(/user/{id} vs /user/{name})时,冲突方入回退链,
+        // 命中后必须提取 {name} 参数值,而不是返回空参数列表。
+        let mut id_def = RouteDefinition::new("param-id", "lb://a");
+        id_def.predicates = Predicates {
+            path: Some(vec!["/user/{id}".to_string()]),
+            method: Some(vec!["GET".to_string()]),
+            ..Default::default()
+        };
+        let mut name_def = RouteDefinition::new("param-name", "lb://b");
+        name_def.predicates = Predicates {
+            path: Some(vec!["/user/{name}".to_string()]),
+            method: Some(vec!["POST".to_string()]),
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![id_def, name_def]).unwrap();
+
+        // POST /user/abc:无论哪个模式在树中(冲突必有一个入回退链),
+        // 最终命中 name 路由,且参数值必须为 {name}=abc
+        let (route, params) = registry
+            .match_route("/user/abc", "POST", None, |_| None)
+            .expect("POST 应命中 name 参数路由");
+        assert_eq!(route.id, "param-name");
+        assert_eq!(
+            params,
+            vec![("name".to_string(), "abc".to_string())],
+            "回退链参数路由必须提取 {{name}} 参数值"
+        );
+
+        // GET /user/abc:命中 id 路由,参数值必须为 {id}=abc
+        let (route, params) = registry
+            .match_route("/user/abc", "GET", None, |_| None)
+            .expect("GET 应命中 id 参数路由");
+        assert_eq!(route.id, "param-id");
+        assert_eq!(params, vec![("id".to_string(), "abc".to_string())]);
+
+        // 多段:两链路径模式都不满足 -> None
+        assert!(
+            registry
+                .match_route("/user/abc/def", "GET", None, |_| None)
                 .is_none()
         );
     }
