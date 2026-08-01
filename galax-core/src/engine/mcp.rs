@@ -185,6 +185,28 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// 拉取/解析失败后的重试调度:记录时间戳使下次重试发生在
+/// `min(refresh_interval, 60s)` 之后。
+///
+/// 不移除时间戳:移除会让永久不可达源每 5s tick 拉一次(每 5s 一条 error
+/// 日志 + 每 5s 一次最长 30s 的超时拉取),与配置的刷新间隔语义完全背离;
+/// 也不等满整个 refresh_interval:大间隔(如 3600s)下瞬时故障恢复要等 1 小时。
+fn record_failure_retry(
+    shared: &RefreshSharedState,
+    service_id: &str,
+    interval: std::time::Duration,
+) {
+    let retry_delay = interval.min(std::time::Duration::from_secs(60));
+    let now = std::time::Instant::now();
+    // checked_sub 防进程刚启动(uptime < interval)时 Instant 下溢 panic;
+    // interval >= retry_delay 由 min() 保证,差值不会下溢。
+    let ts = now.checked_sub(interval - retry_delay).unwrap_or(now);
+    shared
+        .last_refresh_times
+        .lock()
+        .insert(service_id.to_string(), ts);
+}
+
 /// 刷新服务的共享状态:在途集合 + 完成时间戳。
 /// 循环 tick 与拉取任务共享(Arc clone),时间戳在拉取**完成时**置位。
 #[derive(Clone)]
@@ -216,6 +238,7 @@ async fn refresh_one_service(
     );
     // 在途标记:所有退出路径(成功/失败/配置已变)经 guard 自动移除
     let _inflight_guard = InflightGuard(&shared.inflight, &service_id);
+    let interval = Duration::from_secs(refresh_interval);
     let location = galax_config::OpenapiLocation::Remote {
         url: url.clone(),
         refresh_interval,
@@ -229,13 +252,12 @@ async fn refresh_one_service(
                 service_id,
                 e
             );
-            // 失败:移除时间戳,下轮 tick 视为到期立即重试
-            shared.last_refresh_times.lock().remove(&service_id);
+            record_failure_retry(&shared, &service_id, interval);
             return;
         }
         Err(e) => {
             log::error!("定时拉取任务 spawn_blocking 失败 [{}]: {:?}", service_id, e);
-            shared.last_refresh_times.lock().remove(&service_id);
+            record_failure_retry(&shared, &service_id, interval);
             return;
         }
     };
@@ -270,12 +292,15 @@ async fn refresh_one_service(
                 return;
             }
             log::info!("拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范", service_id);
-            gateway.update_mcp_service_tools(&service_id, tools);
-            // 成功:记录完成时刻,下一轮按 refresh_interval 到期后再拉
-            shared
-                .last_refresh_times
-                .lock()
-                .insert(service_id.clone(), std::time::Instant::now());
+            if gateway.update_mcp_service_tools(&service_id, tools) {
+                // 成功:记录完成时刻,下一轮按 refresh_interval 到期后再拉
+                shared
+                    .last_refresh_times
+                    .lock()
+                    .insert(service_id.clone(), std::time::Instant::now());
+            }
+            // 更新被跳过(拿不到 state_mutex/服务已删除):不记录时间戳,
+            // 下轮 tick 视为到期立即重试,避免热更新窗口内的刷新丢失。
         }
         Err(e) => {
             log::error!(
@@ -283,8 +308,8 @@ async fn refresh_one_service(
                 service_id,
                 e
             );
-            // 解析失败同视为失败:移除时间戳,下轮立即重试
-            shared.last_refresh_times.lock().remove(&service_id);
+            // 解析失败同视为失败
+            record_failure_retry(&shared, &service_id, interval);
         }
     }
     // 在途标记由 InflightGuard drop 自动移除,允许下轮(interval 到期后)再次拉取

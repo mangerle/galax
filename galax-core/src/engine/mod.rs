@@ -121,11 +121,16 @@ impl Gateway {
     }
 
     /// 更新单个 MCP 服务的工具列表并重建 state
+    /// 更新 MCP 服务的工具表,返回是否真正生效。
+    ///
+    /// 返回 `false` 表示本轮被跳过(拿不到 state_mutex)或服务已不存在——
+    /// 调用方(MCP 刷新任务)据此**不记录完成时间戳**,让下轮 tick 立即重试;
+    /// 若调用方无条件记录,被跳过的更新要等满整个 refresh_interval 才重试。
     pub fn update_mcp_service_tools(
         &self,
         service_id: &str,
         pairs: Vec<galax_mcp::openapi::ParsedToolPair>,
-    ) {
+    ) -> bool {
         // 同步上下文无法 await state_mutex:拿不到锁(配置热更新/发现变更进行中)时
         // 跳过本轮更新,由 MCP 刷新任务下轮(5s)重试,避免 rcu 与 store 互相覆盖。
         let Ok(_guard) = self.state_mutex.try_lock() else {
@@ -133,8 +138,9 @@ impl Gateway {
                 "MCP 服务 [{}] 工具表更新被跳过:网关状态更新进行中",
                 service_id
             );
-            return;
+            return false;
         };
+        let mut updated = false;
         self.state.rcu(|current| {
             let mut new_services = current.mcp_registry.services_map().clone();
             if let Some(runtime) = new_services.get(service_id) {
@@ -142,6 +148,7 @@ impl Gateway {
                 new_runtime.update_tools(pairs.clone());
                 new_services.insert(service_id.to_string(), Arc::new(new_runtime));
                 let new_registry = galax_mcp::McpRegistry::new_from_map(new_services);
+                updated = true;
                 Arc::new(GatewayState {
                     route_registry: current.route_registry.clone(),
                     plugin_cache: current.plugin_cache.clone(),
@@ -153,6 +160,7 @@ impl Gateway {
                 current.clone()
             }
         });
+        updated
     }
 
     /// 应用动态配置 (全量重构)
