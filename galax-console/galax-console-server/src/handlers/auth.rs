@@ -103,10 +103,27 @@ pub async fn auth_middleware(
 
     match decode::<Claims>(&token, &decoding_key, &validation) {
         Ok(token_data) => {
-            let current = CurrentUser {
-                username: token_data.claims.sub,
-                role: token_data.claims.role,
+            // 撤销语义:被删除的用户、被降级的管理员,其旧 token 在有效期内不得继续
+            // 生效。无状态 JWT 无法主动吊销,这里每次请求回查当前配置中的用户存在性
+            // 与角色(控制台为低频管理面,每次查一次配置快照可接受)。
+            let username = token_data.claims.sub;
+            let role = token_data.claims.role;
+            let still_valid = match state.config_store.load_config().await {
+                Ok(cfg) => cfg
+                    .users
+                    .iter()
+                    .find(|u| u.username == username)
+                    .map(|u| u.role == role)
+                    .unwrap_or(false),
+                Err(e) => {
+                    log::error!("鉴权回查用户 [{}] 时读取配置失败: {:?}", username, e);
+                    false
+                }
             };
+            if !still_valid {
+                return unauthorized("账号不存在或已被停用,请重新登录");
+            }
+            let current = CurrentUser { username, role };
             let mut request = request;
             request.extensions_mut().insert(current);
             next.run(request).await
