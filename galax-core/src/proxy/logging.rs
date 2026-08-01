@@ -61,6 +61,14 @@ impl Gateway {
         e: &pingora::Error,
         ctx: &mut GatewayCtx,
     ) -> pingora::proxy::FailToProxy {
+        if ctx.short_circuited {
+            // 插件已在 body 过滤阶段完整写完短路响应(如请求体大小限制),这里的
+            // Err 只用于终止转发:不再重复计数 UPSTREAM_ERRORS,也不二次写错误响应。
+            return pingora::proxy::FailToProxy {
+                error_code: 0,
+                can_reuse_downstream: false,
+            };
+        }
         let target_service = Self::resolve_target_service(ctx);
         let (status_code, err_code, err_msg) = Self::classify_proxy_error(e, &target_service);
 
