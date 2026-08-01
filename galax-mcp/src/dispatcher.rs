@@ -6,6 +6,7 @@
 //!   填充 `McpCtx` 后交回 `galax-core` 继续走转发链。
 
 use crate::McpCtx;
+use crate::TransportMode;
 use crate::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId, error_code};
 use crate::protocol::method;
 use crate::service::McpRegistry;
@@ -58,7 +59,11 @@ impl MethodDispatcher {
                     .as_ref()
                     .and_then(|p| p.get("protocolVersion"))
                     .and_then(|v| v.as_str());
-                DispatchOutcome::Response(handle_initialize(id, client_version))
+                DispatchOutcome::Response(handle_initialize(
+                    id,
+                    client_version,
+                    mcp_ctx.transport_mode,
+                ))
             }
             method::PING => DispatchOutcome::Response(JsonRpcResponse::new(id, json!({}))),
             method::NOTIFICATIONS_INITIALIZED
@@ -109,10 +114,22 @@ fn dispatch_error(id: Option<RequestId>, code: i32, msg: impl Into<String>) -> D
 }
 
 /// 处理 initialize:与客户端协商 protocolVersion,返回 MCP Server 能力声明。
-fn handle_initialize(id: Option<RequestId>, client_version: Option<&str>) -> JsonRpcResponse {
+///
+/// 客户端未携带版本或携带未知版本时,按传输模式回默认版本:
+/// Streamable HTTP 传输遵循 2025-03-26 规范,要求 protocolVersion >= 2025-03-26
+/// (旧版 2024-11-05 无流式语义,客户端会按错误规范解析响应);SSE 传输回
+/// 2024-11-05 默认版本。客户端携带受支持版本时原样回显。
+fn handle_initialize(
+    id: Option<RequestId>,
+    client_version: Option<&str>,
+    transport: TransportMode,
+) -> JsonRpcResponse {
     let negotiated = client_version
         .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
-        .unwrap_or(crate::jsonrpc::LATEST_PROTOCOL_VERSION);
+        .unwrap_or(match transport {
+            TransportMode::Streamable => "2025-03-26",
+            TransportMode::Sse => crate::jsonrpc::LATEST_PROTOCOL_VERSION,
+        });
     JsonRpcResponse::new(
         id,
         json!({
@@ -323,6 +340,50 @@ mod tests {
                 assert_eq!(resp.result["capabilities"]["tools"]["listChanged"], true);
             }
             _ => panic!("应返回 Response"),
+        }
+    }
+
+    #[test]
+    fn dispatch_initialize_defaults_by_transport_mode() {
+        // 回归:Streamable 传输无/未知版本时须回 2025-03-26(旧实现一律回
+        // 2024-11-05,不符合 2025-03-26 规范对协议版本 >= 2025-03-26 的要求);
+        // SSE 传输无/未知版本时回 2024-11-05。
+        let reg = make_registry();
+
+        let mut ctx = McpCtx {
+            transport_mode: crate::TransportMode::Streamable,
+            ..Default::default()
+        };
+        for params in [None, Some(json!({ "protocolVersion": "1999-01-01" }))] {
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(RequestId::Integer(1)),
+                method: "initialize".to_string(),
+                params,
+            };
+            match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
+                DispatchOutcome::Response(resp) => {
+                    assert_eq!(resp.result["protocolVersion"], "2025-03-26");
+                }
+                _ => panic!("initialize 应返回 Response"),
+            }
+        }
+
+        let mut ctx = McpCtx {
+            transport_mode: crate::TransportMode::Sse,
+            ..Default::default()
+        };
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(RequestId::Integer(1)),
+            method: "initialize".to_string(),
+            params: None,
+        };
+        match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
+            DispatchOutcome::Response(resp) => {
+                assert_eq!(resp.result["protocolVersion"], "2024-11-05");
+            }
+            _ => panic!("initialize 应返回 Response"),
         }
     }
 
