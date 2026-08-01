@@ -164,6 +164,17 @@ pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// 在途标记守卫:进入即持有,任务结束(含所有提前 return 路径)自动移除。
+/// 若提前退出不移除,刷新循环对该服务 id 的 insert 永远返回 false,
+/// 该服务的定时刷新将永久停摆。
+struct InflightGuard<'a>(&'a parking_lot::Mutex<HashSet<String>>, &'a str);
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().remove(self.1);
+    }
+}
+
 /// 定时拉取并解析单个 MCP 服务的远程 OpenAPI 规范,成功则热更新工具表。
 ///
 /// 拉取在 `spawn_blocking` 中进行(ureq 是同步客户端),解析与更新回到 async 上下文。
@@ -182,6 +193,8 @@ async fn refresh_one_service(
         service_id,
         url
     );
+    // 在途标记:所有退出路径(成功/失败/配置已变)经 guard 自动移除
+    let _inflight_guard = InflightGuard(&inflight, &service_id);
     let location = galax_config::OpenapiLocation::Remote {
         url: url.clone(),
         refresh_interval,
@@ -241,8 +254,7 @@ async fn refresh_one_service(
             );
         }
     }
-    // 移除在途标记,允许下轮(interval 到期后)再次拉取
-    inflight.lock().remove(&service_id);
+    // 在途标记由 InflightGuard drop 自动移除,允许下轮(interval 到期后)再次拉取
 }
 
 /// MCP 远程 OpenAPI 定时刷新后台服务，由 Pingora 容器统一管理生命周期。
