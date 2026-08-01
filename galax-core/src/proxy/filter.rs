@@ -349,7 +349,10 @@ impl Gateway {
     ) {
         let limit = self.base_config.load().mcp.response_buffer_limit;
         let status = ctx.upstream_status.unwrap_or(200);
-        let start = ctx.request_start;
+        // 计时以 upstream_start 为准(请求体全部读完、即将发往上游的时刻):
+        // 与熔断器"慢调用"语义一致,剔除慢客户端大 body 上传耗时,
+        // 否则上传耗时被计为"工具调用耗时"。
+        let start = ctx.upstream_start.or(ctx.request_start);
 
         if let Some(state) = mcp::get_mcp_state(ctx) {
             mcp::McpProtocolAdapter::handle_response_body_filter(state, body, limit);
