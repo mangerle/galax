@@ -197,19 +197,21 @@ impl Gateway {
             }
         };
 
+        // 先更新 base_config 基线并完成 LB/发现源副作用收敛,最后再切换 state:
+        // 若先切换 state,新路由会在一段窗口内打到实例尚未注入的 LB(503)。
+        // 副作用在锁内执行,低频热更新场景下可接受。
         self.base_config.store(config_arc);
-        self.state.store(Arc::new(new_state));
-
-        // 三件套(读-建-写)完成,释放串行锁;后续副作用收敛不需要一致性保证
-        drop(_guard);
-
-        self.handle_rebuild_success(merged_count, base_routes_count, discovered.len());
-
         self.lb_registry.apply_policies(new_policies).await;
         self.lb_registry
             .apply_health_check_configs(hc_configs)
             .await;
         self.sync_discovery_sources().await;
+        self.state.store(Arc::new(new_state));
+
+        // 读-建-写与副作用收敛完成,释放串行锁
+        drop(_guard);
+
+        self.handle_rebuild_success(merged_count, base_routes_count, discovered.len());
     }
 
     /// 把 `base_config` 的发现源全量同步到 Composite
@@ -373,10 +375,20 @@ impl Gateway {
 
         let merged_count = new_state.route_registry.routes().len();
 
+        // 先更新 base_config 基线并完成 LB/发现源副作用收敛,最后再切换 state,
+        // 避免新路由短暂打到实例尚未注入的 LB(503)。
         self.base_config.store(config_arc);
+        if need_lb {
+            if let Some(policies) = new_policies {
+                self.lb_registry.apply_policies(policies).await;
+            }
+            if let Some(hc) = hc_configs {
+                self.lb_registry.apply_health_check_configs(hc).await;
+            }
+        }
         self.state.store(new_state);
 
-        // 三件套(读-建-写)完成,释放串行锁;后续副作用收敛不需要一致性保证
+        // 读-建-写与副作用收敛完成,释放串行锁
         drop(_guard);
 
         self.mark_ready();
@@ -402,15 +414,6 @@ impl Gateway {
             base_routes_count,
             discovered.len(),
         );
-
-        if need_lb {
-            if let Some(policies) = new_policies {
-                self.lb_registry.apply_policies(policies).await;
-            }
-            if let Some(hc) = hc_configs {
-                self.lb_registry.apply_health_check_configs(hc).await;
-            }
-        }
 
         self.apply_discovery_source_events(events).await;
     }
