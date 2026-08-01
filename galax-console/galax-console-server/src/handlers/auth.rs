@@ -263,6 +263,9 @@ pub async fn setup_init_handler(
         .await;
     match result {
         Ok(()) => {
+            // 用户快照缓存失效:初始化成功立即生效,避免新管理员最长 5s 内
+            // 登录成功但 API 请求仍 401(缓存的用户列表不含新用户)
+            *state.user_cache.lock() = None;
             let (proto, port) = state.system_info.gateway_listen_info();
             issue_login_response(
                 &payload.username,

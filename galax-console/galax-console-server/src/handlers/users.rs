@@ -74,7 +74,12 @@ pub async fn create_user(
         }))
         .await;
     match result {
-        Ok(()) => StatusCode::CREATED.into_response(),
+        Ok(()) => {
+            // 用户快照缓存失效:新用户立即可登录并访问 API,
+            // 不再受最长 5s 的鉴权回查缓存滞后影响(否则 5s 内 API 请求 401)
+            *state.user_cache.lock() = None;
+            StatusCode::CREATED.into_response()
+        }
         Err(e) => {
             log::warn!("创建用户 [{}] 失败: {:?}", payload.username, e);
             map_store_err(e)
@@ -145,7 +150,11 @@ pub async fn update_user(
         }))
         .await;
     match result {
-        Ok(()) => Json(ApiResponse::success(())).into_response(),
+        Ok(()) => {
+            // 用户快照缓存失效:角色/密码变更立即生效(被降级的管理员旧 token 不再放行)
+            *state.user_cache.lock() = None;
+            Json(ApiResponse::success(())).into_response()
+        }
         Err(e) => {
             log::warn!("更新用户 [{}] 失败: {:?}", username, e);
             map_store_err(e)

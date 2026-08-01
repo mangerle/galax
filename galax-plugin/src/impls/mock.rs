@@ -64,8 +64,9 @@ pub struct MockPlugin {
 impl MockPlugin {
     pub fn new(config: MockConfig) -> anyhow::Result<Self> {
         let status = config.status.unwrap_or(200);
-        if !(100..=599).contains(&status) {
-            anyhow::bail!("无效的 HTTP 状态码: {status},必须落在 100..=599");
+        // 1xx 是信息性响应,无 body 语义,不能作为最终响应下发(客户端会解析错乱)
+        if !(200..=599).contains(&status) {
+            anyhow::bail!("无效的 HTTP 状态码: {status},必须落在 200..=599");
         }
 
         // 随机延迟区间校验:上界不能小于下界
@@ -164,8 +165,8 @@ mod tests {
 
     #[test]
     fn test_mock_invalid_status() {
-        // 状态码越界:99 与 600 均应被拒绝,边界值 100 与 599 应通过
-        for invalid in [99u16, 600] {
+        // 状态码越界:99、600 与 1xx(100,无 body 语义)均应被拒绝,边界值 200 与 599 应通过
+        for invalid in [99u16, 100, 600] {
             let config = MockConfig {
                 status: Some(invalid),
                 body: String::new(),
@@ -178,7 +179,7 @@ mod tests {
                 "状态码 {invalid} 应被拒绝"
             );
         }
-        for valid in [100u16, 599] {
+        for valid in [200u16, 599] {
             let config = MockConfig {
                 status: Some(valid),
                 body: String::new(),

@@ -62,7 +62,7 @@ pub struct AbortFaultConfig {
     /// 触发概率 (0.0 ~ 100.0)
     pub percentage: f64,
 
-    /// 注入的 HTTP 状态码 (100 ~ 599)，例如 500 / 503
+    /// 注入的 HTTP 状态码 (200 ~ 599)，例如 500 / 503
     pub status: u16,
 
     /// 自定义响应体 (可选)
@@ -126,8 +126,9 @@ impl FaultInjectionPlugin {
                     abort.percentage
                 );
             }
-            if !(100..=599).contains(&abort.status) {
-                anyhow::bail!("无效的 HTTP 状态码: {}, 必须落在 100..=599", abort.status);
+            // 1xx 是信息性响应,无 body 语义,不能作为最终响应下发(客户端会解析错乱)
+            if !(200..=599).contains(&abort.status) {
+                anyhow::bail!("无效的 HTTP 状态码: {}, 必须落在 200..=599", abort.status);
             }
         }
 
@@ -266,14 +267,17 @@ mod tests {
 
     #[test]
     fn test_config_validation_invalid_status() {
-        let json = serde_json::json!({
-            "abort": {
-                "percentage": 50.0,
-                "status": 99
-            }
-        });
-        let cfg: FaultInjectionConfig = serde_json::from_value(json).unwrap();
-        assert!(FaultInjectionPlugin::new(cfg).is_err());
+        // 99 越界与 100(1xx 无 body 语义)均应被拒绝
+        for status in [99u16, 100] {
+            let json = serde_json::json!({
+                "abort": {
+                    "percentage": 50.0,
+                    "status": status
+                }
+            });
+            let cfg: FaultInjectionConfig = serde_json::from_value(json).unwrap();
+            assert!(FaultInjectionPlugin::new(cfg).is_err());
+        }
     }
 
     #[test]

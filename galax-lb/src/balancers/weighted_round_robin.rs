@@ -34,6 +34,17 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
         }
 
         let mut state = self.state.lock();
+
+        // 状态表随实例增删可能残留已下线实例的 current_weight:一方面无界增长
+        // (实例 churn 时内存泄漏),另一方面实例短暂下线后恢复时残留正余额会
+        // 连续多轮被选中,造成流量尖峰。仅在表显著膨胀(>2× 当前实例数)时
+        // 做一次修剪,避免热路径每轮构建 seen 集合。
+        if state.len() > instances.len().saturating_mul(2) {
+            let live: std::collections::HashSet<&str> =
+                instances.iter().map(|i| i.instance_id.as_str()).collect();
+            state.retain(|k, _| live.contains(k.as_str()));
+        }
+
         let mut total_weight = 0i64;
         let mut best = None;
         let mut best_weight = i64::MIN;
@@ -67,5 +78,42 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
         }
 
         Some(instances[0].clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_discovery::ServiceInstance;
+
+    fn instance(id: &str) -> Arc<ServiceInstance> {
+        Arc::new(ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "test".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 8080,
+            metadata: Default::default(),
+            weight: 100,
+            active_conns: Default::default(),
+        })
+    }
+
+    #[test]
+    fn test_state_prunes_stale_instances() {
+        // 回归:状态表从不清理,实例 churn 时无界增长;且残留正余额的实例
+        // 短暂下线后恢复会连续霸榜。修剪后旧 key 应被移除。
+        let lb = WeightedRoundRobinBalancer::new();
+        let ab = vec![instance("a"), instance("b")];
+        for _ in 0..20 {
+            lb.choose(&ab);
+        }
+        assert_eq!(lb.state.lock().len(), 2);
+
+        // 实例换成 c:表膨胀(3 > 1×2)触发修剪,只剩 c
+        let c = vec![instance("c")];
+        lb.choose(&c);
+        let state = lb.state.lock();
+        assert_eq!(state.len(), 1, "已下线实例 a/b 的残留状态应被修剪");
+        assert!(state.contains_key("c"));
     }
 }
