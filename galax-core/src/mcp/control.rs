@@ -1,11 +1,48 @@
 //! MCP 控制面处理模块:控制面短路响应、Accept/Batch/405/尺寸校验与 SSE GET 握手。
 
 use crate::GatewayCtx;
-use galax_mcp::{DispatchOutcome, MethodDispatcher};
+use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher};
 use pingora::Result;
 use pingora::proxy::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// JSON-RPC 方法白名单:仅这些方法按原样作为 Prometheus 标签,未知方法归并为 "other",
+/// 防止客户端在请求体中构造任意 method 字符串导致指标基数无限膨胀。
+const KNOWN_JSONRPC_METHODS: &[&str] = &[
+    "initialize",
+    "notifications/initialized",
+    "ping",
+    "tools/list",
+    "tools/call",
+    "resources/list",
+    "resources/read",
+    "resources/subscribe",
+    "resources/unsubscribe",
+    "prompts/list",
+    "prompts/get",
+    "completions/complete",
+    "logging/setLevel",
+];
+
+/// MCP 指标 service 标签降基数:仅注册表中的服务 id 保留原名,
+/// 未注册(客户端伪造路径段)统一归并为 "unknown"。
+fn metric_service_label(registry: &McpRegistry, name: &str) -> String {
+    if registry.get(name).is_some() {
+        name.to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+/// MCP 指标 method 标签降基数:白名单内保留原名,未知方法归并为 "other"。
+fn metric_method_label(method: &str) -> String {
+    if KNOWN_JSONRPC_METHODS.contains(&method) {
+        method.to_string()
+    } else {
+        "other".to_string()
+    }
+}
 
 pub struct McpControlPlane;
 
@@ -139,12 +176,14 @@ impl McpControlPlane {
         state.transport_mode = galax_mcp::TransportMode::Streamable;
 
         let outcome = MethodDispatcher::dispatch(mcp_registry, &mut state, &request);
+        // service/method 标签经白名单降基数,详见 metric_service_label/metric_method_label
+        let svc_label = metric_service_label(
+            mcp_registry,
+            state.service_name.as_deref().unwrap_or("aggregate"),
+        );
+        let method_label = metric_method_label(&request.method);
         crate::metrics::MCP_REQUESTS
-            .with_label_values(&[
-                state.service_name.as_deref().unwrap_or("aggregate"),
-                &request.method,
-                "streamable",
-            ])
+            .with_label_values(&[&svc_label, &method_label, "streamable"])
             .inc();
 
         match outcome {
@@ -305,12 +344,14 @@ impl McpControlPlane {
         state.transport_mode = galax_mcp::TransportMode::Sse;
 
         let outcome = MethodDispatcher::dispatch(mcp_registry, &mut state, &request);
+        // service/method 标签经白名单降基数,详见 metric_service_label/metric_method_label
+        let svc_label = metric_service_label(
+            mcp_registry,
+            state.service_name.as_deref().unwrap_or("aggregate"),
+        );
+        let method_label = metric_method_label(&request.method);
         crate::metrics::MCP_REQUESTS
-            .with_label_values(&[
-                state.service_name.as_deref().unwrap_or("aggregate"),
-                &request.method,
-                "sse",
-            ])
+            .with_label_values(&[&svc_label, &method_label, "sse"])
             .inc();
 
         match outcome {
