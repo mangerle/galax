@@ -286,6 +286,12 @@ fn test_ssrf_validate_remote_url() {
     assert!(validate_remote_url_ssrf("http://10.0.0.1/api.json").is_err());
     assert!(validate_remote_url_ssrf("http://192.168.1.1/api.json").is_err());
     assert!(validate_remote_url_ssrf("http://169.254.169.254/latest/meta-data").is_err());
+    // 补齐的网段:基准测试段 198.18/15、IETF 保留 192.0.0.0/24、保留段 240/4
+    assert!(validate_remote_url_ssrf("http://198.18.0.1/api.json").is_err());
+    assert!(validate_remote_url_ssrf("http://198.19.255.255/api.json").is_err());
+    assert!(validate_remote_url_ssrf("http://192.0.0.8/api.json").is_err());
+    assert!(validate_remote_url_ssrf("http://240.0.0.1/api.json").is_err());
+    assert!(validate_remote_url_ssrf("http://255.255.255.254/api.json").is_err());
 }
 
 #[test]

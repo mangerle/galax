@@ -150,6 +150,12 @@ pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
                 || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
                 || octets[0] == 0
                 || ipv4.is_broadcast()
+                // 198.18.0.0/15:基准测试网段(可被内网使用,常被 SSRF 防护遗漏)
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+                // 192.0.0.0/24:IETF 协议保留段
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                // 240.0.0.0/4:保留段(未来使用)
+                || (octets[0] & 0xf0) == 0xf0
         }
         IpAddr::V6(ipv6) => {
             let octets = ipv6.octets();
