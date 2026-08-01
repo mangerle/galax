@@ -35,6 +35,11 @@ pub struct GatewayState {
     pub plugin_cache: Arc<PluginCache>,
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
     pub mcp_registry: Arc<galax_mcp::McpRegistry>,
+    /// 预计算的 MCP 自定义路径表 `(id, base_path)`，供端点匹配复用：
+    /// 构建期一次算好，避免每请求克隆全部 MCP 服务的 id+base_path。
+    /// 热更新时仅 `need_mcp` 重建，否则与 `mcp_registry` 一并复用旧快照，
+    /// 保证 custom_paths 与 mcp_registry 永远取自同一状态快照。
+    pub mcp_custom_paths: Arc<Vec<(String, Option<String>)>>,
 }
 
 /// 网关运行时。
@@ -142,6 +147,7 @@ impl Gateway {
                     plugin_cache: current.plugin_cache.clone(),
                     tls_cert_manager: current.tls_cert_manager.clone(),
                     mcp_registry: Arc::new(new_registry),
+                    mcp_custom_paths: current.mcp_custom_paths.clone(),
                 })
             } else {
                 current.clone()

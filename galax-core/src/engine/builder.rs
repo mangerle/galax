@@ -195,6 +195,13 @@ pub(crate) fn try_build_state(
             plugin_cache: Arc::new(cache),
             tls_cert_manager: Arc::new(tls_cert_manager),
             mcp_registry: Arc::new(build_mcp_registry(&base.mcp_services)?),
+            // 端点匹配用的自定义路径表随 state 一次算好,避免每请求克隆
+            mcp_custom_paths: Arc::new(
+                base.mcp_services
+                    .iter()
+                    .map(|s| (s.id.clone(), s.base_path.clone()))
+                    .collect(),
+            ),
         },
         merged_count,
     ))
@@ -240,10 +247,23 @@ pub(crate) fn try_rebuild_state_selective(
     } else {
         prev.mcp_registry.clone()
     };
+    // 自定义路径表与 mcp_registry 同维重建/复用:仅在 MCP 维度变更时重算,
+    // 否则沿用旧快照,保证二者出自同一版本
+    let mcp_custom_paths = if need_mcp {
+        Arc::new(
+            base.mcp_services
+                .iter()
+                .map(|s| (s.id.clone(), s.base_path.clone()))
+                .collect(),
+        )
+    } else {
+        prev.mcp_custom_paths.clone()
+    };
     Ok(GatewayState {
         route_registry,
         plugin_cache,
         tls_cert_manager,
         mcp_registry,
+        mcp_custom_paths,
     })
 }

@@ -79,21 +79,21 @@ impl McpControlPlane {
         session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> Result<bool> {
-        let mcp_registry = gateway.state.load().mcp_registry.clone();
+        // 单次快照:custom_paths 与 mcp_registry 取自同一 state,
+        // 消除热更新窗口期内「新 custom_paths + 旧 registry」错配;
+        // custom_paths 为构建期预计算(见 GatewayState),免去每请求克隆。
+        let state = gateway.state.load();
+        let mcp_registry = state.mcp_registry.clone();
+        let custom_paths = state.mcp_custom_paths.clone();
         let session_registry = gateway.session_registry.clone();
+        // path_prefix / sse_endpoint_mode 仍读 base_config(未入 state)
         let base = gateway.base_config.load();
         let prefix = base.mcp.path_prefix.clone();
         let mode = base.mcp.sse_endpoint_mode;
+        drop(base);
 
         let path = session.req_header().uri.path().to_string();
         let method = session.req_header().method.clone();
-
-        let custom_paths: Vec<(String, Option<String>)> = base
-            .mcp_services
-            .iter()
-            .map(|s| (s.id.clone(), s.base_path.clone()))
-            .collect();
-        drop(base);
 
         let endpoint = galax_mcp::match_endpoint_custom(&path, &prefix, &custom_paths);
 

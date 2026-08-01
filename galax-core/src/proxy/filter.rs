@@ -62,21 +62,21 @@ impl Gateway {
             None => {
                 let base = self.base_config.load();
                 let prefix = base.mcp.path_prefix.clone();
-                let custom_paths: Vec<(String, Option<String>)> = base
-                    .mcp_services
-                    .iter()
-                    .map(|s| (s.id.clone(), s.base_path.clone()))
-                    .collect();
                 drop(base);
 
                 // 复用函数入口加载的 state 快照,避免重复 atomic load;
-                // 同时保证 mcp_registry 与上方 route_registry 取自同一快照,
-                // 消除热更新窗口期内的快照不一致。
+                // 同时保证 mcp_registry、route_registry 与端点匹配用的
+                // custom_paths 全部取自同一快照,消除热更新窗口期内的
+                // 快照不一致(custom_paths 为构建期预计算,见 GatewayState)。
                 let mcp_nonempty = !state.mcp_registry.is_empty();
                 let req_path = session.req_header().uri.path();
                 let is_mcp = mcp_nonempty
                     && !matches!(
-                        galax_mcp::match_endpoint_custom(req_path, &prefix, &custom_paths),
+                        galax_mcp::match_endpoint_custom(
+                            req_path,
+                            &prefix,
+                            &state.mcp_custom_paths
+                        ),
                         galax_mcp::EndpointMatch::NoMatch
                     );
 
