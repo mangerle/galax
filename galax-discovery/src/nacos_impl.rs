@@ -1,5 +1,5 @@
 use crate::ServiceInstance;
-use crate::client::DiscoveryClient;
+use crate::client::{DiscoveryClient, SubscriptionToken};
 use anyhow::Result;
 use async_trait::async_trait;
 use nacos_sdk::api::naming::{
@@ -10,15 +10,19 @@ use std::sync::Arc;
 
 use galax_common::nacos::build_nacos_client_props;
 
+/// 单服务的已注册订阅条目:身份句柄 + listener。
+type SubscribedListener = (SubscriptionToken, Arc<NacosListener>);
+
 /// Nacos 服务发现客户端。
 pub struct NacosDiscoveryClient {
     /// 源唯一标识，对应 DiscoveryConfig 的 id
     id: String,
     naming_service: NamingService,
     group_name: String,
-    /// 已注册的订阅:service_name -> listener,dispose 时逐一 unsubscribe。
+    /// 已注册的订阅:service_name -> [(订阅句柄, listener)],dispose 时逐一 unsubscribe。
+    /// 回调按句柄身份存储:退订只注销匹配句柄的 listener,并发新订阅不受影响。
     /// 用 parking_lot Mutex(锁不跨 await,仅保护 HashMap 短暂读写)。
-    subscribed: parking_lot::Mutex<HashMap<String, Arc<NacosListener>>>,
+    subscribed: parking_lot::Mutex<HashMap<String, Vec<SubscribedListener>>>,
 }
 
 impl NacosDiscoveryClient {
@@ -118,7 +122,8 @@ impl DiscoveryClient for NacosDiscoveryClient {
         &self,
         service_name: &str,
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
-    ) -> Result<()> {
+    ) -> Result<SubscriptionToken> {
+        let token = SubscriptionToken::new();
         let listener = Arc::new(NacosListener {
             service_name: service_name.to_string(),
             callback,
@@ -134,18 +139,35 @@ impl DiscoveryClient for NacosDiscoveryClient {
             .await
             .map_err(|e| anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e))?;
 
-        // 保存 listener,供 dispose 时 unsubscribe
+        // 保存 listener 与句柄,供 dispose / unsubscribe 按身份注销
         self.subscribed
             .lock()
-            .insert(service_name.to_string(), listener);
-        Ok(())
+            .entry(service_name.to_string())
+            .or_default()
+            .push((token, listener));
+        Ok(token)
     }
 
     /// 取消单个服务的订阅(LB 策略驱逐重建时调用,防止旧回调被保活泄漏)。
-    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
-        let listener = self.subscribed.lock().remove(service_name);
+    /// 只注销与句柄匹配的 listener:并发新订阅(新句柄)在 SDK 侧不受影响。
+    async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
+        let listener = {
+            let mut map = self.subscribed.lock();
+            let mut removed = None;
+            let mut empty = false;
+            if let Some(list) = map.get_mut(service_name) {
+                if let Some(idx) = list.iter().position(|(t, _)| t == token) {
+                    removed = Some(list.swap_remove(idx).1);
+                }
+                empty = list.is_empty();
+            }
+            if empty {
+                map.remove(service_name);
+            }
+            removed
+        };
         let Some(listener) = listener else {
-            return Ok(()); // 未订阅过,幂等返回
+            return Ok(()); // 句柄不存在,幂等返回
         };
         match self
             .naming_service
@@ -166,13 +188,14 @@ impl DiscoveryClient for NacosDiscoveryClient {
                 Ok(())
             }
             Err(e) => {
-                // 注销失败:仅当该服务尚未被新的 subscribe 占用时,把旧 listener
-                // 放回 map(dispose 时仍会再尝试一次);若直接丢弃,SDK 侧监听永久
-                // 留存,被驱逐 LB 的回调被永久保活。无条件 insert 会覆盖并发
-                // 新订阅的 listener,导致新订阅在 SDK 侧永久留存无法注销。
+                // 注销失败:仅当订阅表中还没有同句柄条目时,把旧 listener 放回
+                // (dispose 时仍会再尝试一次);若直接丢弃,SDK 侧监听永久留存,
+                // 被驱逐 LB 的回调被永久保活。按句柄判定而非按服务名覆盖,并发
+                // 新订阅的条目不受影响。
                 let mut map = self.subscribed.lock();
-                if !map.contains_key(service_name) {
-                    map.insert(service_name.to_string(), listener);
+                let list = map.entry(service_name.to_string()).or_default();
+                if !list.iter().any(|(t, _)| t == token) {
+                    list.push((*token, listener));
                 }
                 drop(map);
                 Err(anyhow::anyhow!(
@@ -195,23 +218,25 @@ impl DiscoveryClient for NacosDiscoveryClient {
             self.id,
             subscribed.len()
         );
-        for (service_name, listener) in subscribed {
-            if let Err(e) = self
-                .naming_service
-                .unsubscribe(
-                    service_name.clone(),
-                    Some(self.group_name.clone()),
-                    Vec::new(),
-                    listener,
-                )
-                .await
-            {
-                log::warn!(
-                    "Nacos 源 [{}] 取消订阅 [{}] 失败: {:?}",
-                    self.id,
-                    service_name,
-                    e
-                );
+        for (service_name, listeners) in subscribed {
+            for (_, listener) in listeners {
+                if let Err(e) = self
+                    .naming_service
+                    .unsubscribe(
+                        service_name.clone(),
+                        Some(self.group_name.clone()),
+                        Vec::new(),
+                        listener,
+                    )
+                    .await
+                {
+                    log::warn!(
+                        "Nacos 源 [{}] 取消订阅 [{}] 失败: {:?}",
+                        self.id,
+                        service_name,
+                        e
+                    );
+                }
             }
         }
         Ok(())

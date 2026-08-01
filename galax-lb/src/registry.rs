@@ -7,9 +7,13 @@ use dashmap::DashMap;
 use tokio::sync::OnceCell;
 
 use galax_common::HealthCheckConfig;
-use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
+use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient, SubscriptionToken};
 
 use crate::load_balancer::{LbPolicy, ServiceLoadBalancer};
+
+/// 单服务的懒加载 cell:OnceCell 内保存 `Result<LB + 订阅句柄>`,
+/// 构建失败时调用方移除 cell 使下次请求重试。
+type LoadBalancerCell = Arc<OnceCell<Result<(Arc<ServiceLoadBalancer>, SubscriptionToken)>>>;
 
 /// 负载均衡器注册表，负责管理所有微服务的 [`ServiceLoadBalancer`] 实例。
 ///
@@ -37,7 +41,9 @@ pub struct LoadBalancerRegistry {
     /// (`get_or_create` 双写、`apply_policies` 双删),代价是热路径从纯无锁读降为分片读锁。
     /// cell 存 `Result`:构建失败(首次拉取/订阅失败)时调用方移除 cell 使下次请求重试,
     /// 避免「失败后永久 503 直到策略变更驱逐」。
-    cells: DashMap<String, Arc<OnceCell<Result<Arc<ServiceLoadBalancer>>>>>,
+    /// 值附带订阅句柄:驱逐时按句柄精确注销该 cell 自己注册的订阅,并发懒加载的
+    /// 新 cell 持有新句柄,不会被误删(修复驱逐异步退订与懒加载新订阅的竞态)。
+    cells: DashMap<String, LoadBalancerCell>,
 }
 
 impl Default for LoadBalancerRegistry {
@@ -77,7 +83,7 @@ impl LoadBalancerRegistry {
     pub fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
         let mut map = HashMap::new();
         for entry in self.cells.iter() {
-            if let Some(Ok(lb)) = entry.value().get() {
+            if let Some(Ok((lb, _))) = entry.value().get() {
                 map.insert(entry.key().clone(), lb.clone());
             }
         }
@@ -95,6 +101,7 @@ impl LoadBalancerRegistry {
             .cells
             .get(service_name)
             .and_then(|entry| entry.get().and_then(|r| r.as_ref().ok().cloned()))
+            .map(|(lb, _)| lb)
         {
             return Ok(lb);
         }
@@ -129,7 +136,7 @@ impl LoadBalancerRegistry {
             })
             .await;
         match result {
-            Ok(lb) => Ok(lb.clone()),
+            Ok((lb, _)) => Ok(lb.clone()),
             Err(e) => {
                 // 构建失败(首次拉取/订阅失败,无实例变更推送通道):移除 cell,
                 // 下次请求重新走懒加载直到成功,修复「失败后永久 503」问题。
@@ -143,11 +150,12 @@ impl LoadBalancerRegistry {
 
     /// 构建并初始化单个服务的负载均衡器,注册实例变更监听。
     /// 由 [`OnceCell::get_or_init`] 保证对同一服务全局只执行一次。
+    /// 返回 (LB, 订阅句柄):句柄随 cell 一并保存,驱逐时按句柄精确注销。
     async fn build_load_balancer(
         &self,
         service_name: &str,
         discovery_client: Arc<dyn DiscoveryClient>,
-    ) -> Result<Arc<ServiceLoadBalancer>> {
+    ) -> Result<(Arc<ServiceLoadBalancer>, SubscriptionToken)> {
         log::info!(
             "首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...",
             service_name
@@ -215,33 +223,36 @@ impl LoadBalancerRegistry {
             lb_clone.update_instances(new_instances);
         });
 
-        if let Err(e) = client_clone.subscribe(service_name, callback).await {
-            // 订阅失败意味着没有实例变更推送通道:实例列表将停留在首次快照,
-            // 注册中心恢复后实例变更也无法到达 LB,流量持续打向已下线节点。
-            // 返回 Err 使 OnceCell 保持未初始化,下次请求重新走懒加载直到成功;
-            // 该请求本身在 select_lb_peer 处得到 503,而非「空列表静默转发」。
-            log::error!(
-                "为服务 [service={}] 注册变更订阅失败,本次不缓存 LB,下次请求将重试: {:?}",
-                service_name,
-                e
-            );
-            return Err(anyhow::anyhow!(
-                "为服务 [{service_name}] 注册实例变更订阅失败: {e}"
-            ));
-        }
+        let token = match client_clone.subscribe(service_name, callback).await {
+            Ok(token) => token,
+            Err(e) => {
+                // 订阅失败意味着没有实例变更推送通道:实例列表将停留在首次快照,
+                // 注册中心恢复后实例变更也无法到达 LB,流量持续打向已下线节点。
+                // 返回 Err 使 OnceCell 保持未初始化,下次请求重新走懒加载直到成功;
+                // 该请求本身在 select_lb_peer 处得到 503,而非「空列表静默转发」。
+                log::error!(
+                    "为服务 [service={}] 注册变更订阅失败,本次不缓存 LB,下次请求将重试: {:?}",
+                    service_name,
+                    e
+                );
+                return Err(anyhow::anyhow!(
+                    "为服务 [{service_name}] 注册实例变更订阅失败: {e}"
+                ));
+            }
+        };
         log::info!("已成功为服务 [service={}] 注册事件监听器", service_name);
 
         // 订阅完成后复核:初始化期间若该服务已被策略驱逐(cells 移除),本 LB 是
         // 按旧策略构建的孤儿——其订阅回调持有本 LB 的 Arc 被保活,每次推送都做
         // 无意义刷新;Nacos 侧 unsubscribe 先于 subscribe 完成时幂等返回,
-        // 不会注销这条刚注册的监听(无法自愈)。此处注销刚注册的订阅并返回 Err,
+        // 不会注销这条刚注册的监听(无法自愈)。此处按句柄注销刚注册的订阅并返回 Err,
         // 使 get_or_init 结果不进入热路径,下次请求按新策略重新懒加载。
         if !self.cells.contains_key(service_name) {
             log::warn!(
                 "服务 [{}] 在初始化期间已被策略驱逐,注销刚注册的订阅并放弃本次构建",
                 service_name
             );
-            if let Err(e) = client_clone.unsubscribe(service_name).await {
+            if let Err(e) = client_clone.unsubscribe(service_name, &token).await {
                 log::warn!("注销被驱逐服务 [{}] 的订阅失败: {:?}", service_name, e);
             }
             return Err(anyhow::anyhow!(
@@ -249,7 +260,7 @@ impl LoadBalancerRegistry {
             ));
         }
 
-        Ok(lb)
+        Ok((lb, token))
     }
 
     /// 更新服务级的健康检查配置。
@@ -272,7 +283,7 @@ impl LoadBalancerRegistry {
         let mut updated = 0usize;
         for entry in self.cells.iter() {
             let svc = entry.key();
-            if let Some(Ok(lb)) = entry.value().get() {
+            if let Some(Ok((lb, _))) = entry.value().get() {
                 let old_cfg = old.get(svc).and_then(|c| c.as_ref());
                 let new_cfg = new_configs.get(svc).and_then(|c| c.as_ref()).cloned();
 
@@ -295,7 +306,7 @@ impl LoadBalancerRegistry {
     /// 遍历所有已懒加载的负载均衡器, 对每个执行一轮健康检查。
     pub async fn run_all_health_checks(&self) {
         for entry in self.cells.iter() {
-            if let Some(Ok(lb)) = entry.value().get() {
+            if let Some(Ok((lb, _))) = entry.value().get() {
                 lb.run_health_check().await;
             }
         }
@@ -346,7 +357,7 @@ impl LoadBalancerRegistry {
 
         let mut evicted = 0usize;
         for svc in &to_evict {
-            if self.cells.remove(svc).is_some() {
+            if let Some(cell) = self.cells.remove(svc) {
                 evicted += 1;
                 log::info!(
                     "LB 策略变更:驱逐服务 [{}] 的负载均衡器,下次请求将以新策略重建",
@@ -354,8 +365,12 @@ impl LoadBalancerRegistry {
                 );
                 // 注销该服务的实例变更订阅:旧回调持有被驱逐 LB 的 Arc,
                 // 不注销会被保活并在每次推送时重复 update_instances(泄漏 + 日志刷屏)。
-                if let Some(composite) = self.discovery_client.get() {
-                    if let Err(e) = composite.unsubscribe(svc).await {
+                // 按被驱逐 cell 自身携带的订阅句柄注销:若驱逐期间有请求并发懒加载
+                // 出新 cell(新句柄),不会被误删(修复驱逐异步退订与懒加载新订阅竞态)。
+                if let (Some(composite), Some(Ok((_, token)))) =
+                    (self.discovery_client.get(), cell.1.get())
+                {
+                    if let Err(e) = composite.unsubscribe(svc, token).await {
                         log::warn!("驱逐服务 [{}] 时注销订阅失败: {:?}", svc, e);
                     }
                 }

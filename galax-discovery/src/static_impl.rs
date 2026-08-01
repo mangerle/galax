@@ -1,5 +1,5 @@
 use crate::ServiceInstance;
-use crate::client::DiscoveryClient;
+use crate::client::{DiscoveryClient, SubscriptionToken};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -14,8 +14,10 @@ pub struct StaticDiscoveryClient {
     /// 源唯一标识，对应 DiscoveryConfig 的 id
     id: String,
     instances: ArcSwap<HashMap<String, Vec<ServiceInstance>>>,
-    /// 保存静态配置变更的订阅者回调列表
-    subscribers: TokioMutex<HashMap<String, Vec<DiscoveryCallback>>>,
+    /// 保存静态配置变更的订阅者回调列表:service -> [(订阅句柄, 回调)]。
+    /// 回调按句柄身份存储,unsubscribe 只删匹配句柄的条目——否则驱逐的异步
+    /// 退订会按服务名删除全部回调,误删并发懒加载的新订阅(新 LB 收不到实例变更)。
+    subscribers: TokioMutex<HashMap<String, Vec<(SubscriptionToken, DiscoveryCallback)>>>,
 }
 
 impl StaticDiscoveryClient {
@@ -37,7 +39,10 @@ impl StaticDiscoveryClient {
         //    避免持锁执行回调阻塞并发 subscribe,或回调反向调用 subscribe 自死锁。
         let subs: HashMap<String, Vec<DiscoveryCallback>> = {
             let guard = self.subscribers.lock().await;
-            guard.clone()
+            guard
+                .iter()
+                .map(|(svc, list)| (svc.clone(), list.iter().map(|(_, cb)| cb.clone()).collect()))
+                .collect()
         };
         for (svc_name, list) in subs.iter() {
             let current_instances = new_config_arc.get(svc_name).cloned().unwrap_or_default();
@@ -76,17 +81,24 @@ impl DiscoveryClient for StaticDiscoveryClient {
         &self,
         service_name: &str,
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
-    ) -> Result<()> {
+    ) -> Result<SubscriptionToken> {
+        let token = SubscriptionToken::new();
         let mut subs = self.subscribers.lock().await;
         subs.entry(service_name.to_string())
             .or_default()
-            .push(callback);
-        Ok(())
+            .push((token, callback));
+        Ok(token)
     }
 
-    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
+    async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
         let mut subs = self.subscribers.lock().await;
-        subs.remove(service_name);
+        if let Some(list) = subs.get_mut(service_name) {
+            // 只删与句柄匹配的条目:并发注册的其他订阅(新句柄)不受影响
+            list.retain(|(t, _)| t != token);
+            if list.is_empty() {
+                subs.remove(service_name);
+            }
+        }
         Ok(())
     }
 }
@@ -145,6 +157,45 @@ mod tests {
         let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
         assert_eq!(client.client_id(), "s1");
         assert_eq!(client.client_name(), "Static");
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_only_removes_matching_identity() {
+        // 回归:驱逐的异步退订与懒加载新订阅并发时,退订旧句柄不得误删新订阅回调
+        let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+
+        let r1 = received.clone();
+        let token1 = client
+            .subscribe(
+                "order",
+                Arc::new(move |_| {
+                    r1.lock().push("old".to_string());
+                }),
+            )
+            .await
+            .unwrap();
+        let r2 = received.clone();
+        let _token2 = client
+            .subscribe(
+                "order",
+                Arc::new(move |_| {
+                    r2.lock().push("new".to_string());
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 按旧句柄退订:只删旧回调,新订阅必须保留
+        client.unsubscribe("order", &token1).await.unwrap();
+
+        let mut new_cfg = sample_config();
+        new_cfg.insert("order".to_string(), vec![inst("9", "10.0.0.9", 9090)]);
+        client.update_config(new_cfg).await;
+
+        let got = received.lock();
+        assert_eq!(got.len(), 1, "旧订阅注销后不应再收到推送,新订阅必须保留");
+        assert_eq!(got[0], "new");
     }
 
     #[tokio::test]

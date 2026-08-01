@@ -1,5 +1,5 @@
 use crate::ServiceInstance;
-use crate::client::DiscoveryClient;
+use crate::client::{DiscoveryClient, SubscriptionToken};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -22,10 +22,16 @@ pub struct CompositeDiscoveryClient {
     /// 已建立订阅的服务:service_name -> 订阅上下文(子源 cache + 合并回调)。
     /// 源替换/移除时据此维护 cache 并重放订阅,保证已懒加载的 LB 持续收到实例变更。
     subscriptions: Mutex<HashMap<String, Arc<ServiceSubscription>>>,
+    /// 已被新订阅替换、但尚未被 unsubscribe 的旧订阅:service_name -> 旧订阅列表。
+    /// 订阅替换后旧子源回调仍存活在子客户端中,须保留其句柄——驱逐的异步
+    /// unsubscribe 到达时,按句柄在退役列表里精确注销旧回调,不误删新订阅。
+    retired: Mutex<HashMap<String, Vec<Arc<ServiceSubscription>>>>,
 }
 
 /// 单服务的订阅上下文:各子源最新实例 cache + 合并回调。
 struct ServiceSubscription {
+    /// 本次订阅的身份句柄:subscribe 返回给调用方,unsubscribe 按此精确注销。
+    token: SubscriptionToken,
     /// client_id -> 最新实例列表
     cache: Mutex<BTreeMap<String, Vec<ServiceInstance>>>,
     /// 子源 client_id 的配置列表序快照:merge_cache 按此顺序去重,
@@ -33,6 +39,9 @@ struct ServiceSubscription {
     /// 「配置列表序首现胜出」完全一致。subscribe 时快照,add_client/remove_client
     /// 时同步维护,缓存写入方(初始拉取/推送/重放)的 key 恒在快照内。
     order: Mutex<Vec<String>>,
+    /// 子源订阅句柄列表:(client_id, 句柄)。unsubscribe 时按句柄精确注销
+    /// 各子源回调,不碰并发新订阅注册的回调。
+    child_tokens: Mutex<Vec<(String, SubscriptionToken)>>,
     /// 合并回调(LB 实例刷新)
     callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
 }
@@ -66,6 +75,7 @@ impl CompositeDiscoveryClient {
         Self {
             clients: ArcSwap::new(Arc::new(clients)),
             subscriptions: Mutex::new(HashMap::new()),
+            retired: Mutex::new(HashMap::new()),
         }
     }
 
@@ -143,9 +153,11 @@ impl CompositeDiscoveryClient {
 
         // 3. 清理该源在订阅 cache 中的条目并触发合并:
         //    已删除源的实例必须即时从合并结果中消失,而不是残留在 cache 直到下次推送。
-        //    顺序快照同步移除该 id,避免残留条目继续参与去重顺序。
+        //    顺序快照同步移除该 id,避免残留条目继续参与去重顺序;
+        //    子源句柄同步移除,该源 dispose 已注销全部订阅,句柄不再有效。
         for sub in self.subscriptions.lock().values() {
             sub.order.lock().retain(|x| x != id);
+            sub.child_tokens.lock().retain(|(cid, _)| cid != id);
             if sub.cache.lock().remove(id).is_some() {
                 (sub.callback)(sub.merge_cache());
             }
@@ -194,19 +206,25 @@ impl CompositeDiscoveryClient {
         let client_id = client.client_id().to_string();
         sub.cache.lock().insert(client_id, initial);
 
-        // 重放路径单源失败只告警,不阻断其他源(与 subscribe 的「全部失败才整体失败」不同)
-        if let Err(e) = Self::register_callback(client, service_name, sub).await {
-            log::warn!("{}", e);
+        // 重放路径单源失败只告警,不阻断其他源(与 subscribe 的「全部失败才整体失败」不同);
+        // 成功时记录子源句柄,保证后续 unsubscribe 能精确注销重放注册的回调。
+        match Self::register_callback(client, service_name, sub).await {
+            Ok(token) => {
+                sub.child_tokens
+                    .lock()
+                    .push((client.client_id().to_string(), token));
+            }
+            Err(e) => log::warn!("{}", e),
         }
     }
 
     /// 为单个子源注册变更回调(写 cache 后合并触发上层回调)。初始实例由调用方预填。
-    /// 返回 Err 表示该子源订阅注册失败,由调用方负责告警与失败统计。
+    /// 返回子源订阅句柄,或 Err(该子源订阅注册失败,由调用方负责告警与失败统计)。
     async fn register_callback(
         client: &Arc<dyn DiscoveryClient>,
         service_name: &str,
         sub: &Arc<ServiceSubscription>,
-    ) -> Result<()> {
+    ) -> Result<SubscriptionToken> {
         // 使用 parking_lot 同步锁，无任何 async 挂起及内存分配开销，0 协程调度延迟
         let sub_clone = sub.clone();
         let cid = client.client_id().to_string();
@@ -349,20 +367,29 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         &self,
         service_name: &str,
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
-    ) -> Result<()> {
+    ) -> Result<SubscriptionToken> {
         // 0. 快照当前子源列表,并按配置列表序固化顺序(merge_cache 去重依据)。
         let clients = self.clients.load_full();
         let subscription = Arc::new(ServiceSubscription {
+            token: SubscriptionToken::new(),
             cache: Mutex::new(BTreeMap::new()),
             order: Mutex::new(clients.iter().map(|c| c.client_id().to_string()).collect()),
+            child_tokens: Mutex::new(Vec::new()),
             callback,
         });
         // 允许重复订阅:LB 策略变更驱逐后重建会再次 subscribe 同一服务。
-        // 旧订阅替换为新订阅(旧的 sub_callback 仍被子客户端持有,其回调写入已被
-        // 替换的旧 cache,仅无效工作,无泄漏)。
-        self.subscriptions
-            .lock()
-            .insert(service_name.to_string(), subscription.clone());
+        // 旧订阅移入 retired 列表并保留其子源句柄:驱逐的异步 unsubscribe 到达时
+        // 按句柄精确注销旧子源回调,不误删本次注册的新回调。
+        {
+            let mut map = self.subscriptions.lock();
+            if let Some(old) = map.insert(service_name.to_string(), subscription.clone()) {
+                self.retired
+                    .lock()
+                    .entry(service_name.to_string())
+                    .or_default()
+                    .push(old);
+            }
+        }
 
         // 1. 并发拉取所有子源初始实例(单源 1s 超时):串行拉取会使多源懒加载
         //    首请求延迟退化为 N×1s。统计各源拉取成败,供末尾的失败判定使用。
@@ -395,17 +422,24 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             }
         }
 
-        // 2. 逐个注册变更回调(SDK 注册调用,串行),统计订阅注册成败。
+        // 2. 逐个注册变更回调(SDK 注册调用,串行),统计订阅注册成败,
+        //    记录各子源返回的订阅句柄(供 unsubscribe 精确注销)。
         let mut failed_subscribe: Vec<String> = Vec::new();
         for client in clients.iter() {
-            if let Err(e) = Self::register_callback(client, service_name, &subscription).await {
-                log::warn!(
-                    "子服务发现客户端 {} 订阅服务 [{}] 失败: {:?}",
-                    client.client_name(),
-                    service_name,
-                    e
-                );
-                failed_subscribe.push(client.client_name().to_string());
+            match Self::register_callback(client, service_name, &subscription).await {
+                Ok(token) => subscription
+                    .child_tokens
+                    .lock()
+                    .push((client.client_id().to_string(), token)),
+                Err(e) => {
+                    log::warn!(
+                        "子服务发现客户端 {} 订阅服务 [{}] 失败: {:?}",
+                        client.client_name(),
+                        service_name,
+                        e
+                    );
+                    failed_subscribe.push(client.client_name().to_string());
+                }
             }
         }
 
@@ -417,8 +451,25 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             && failed_fetch.len() == clients.len()
             && failed_subscribe.len() == clients.len()
         {
-            // 撤下刚插入的订阅:全部子源均未注册成功,不残留空转条目
-            self.subscriptions.lock().remove(service_name);
+            // 撤下刚插入的订阅:全部子源均未注册成功,不残留空转条目;
+            // 若它替换过旧订阅,把旧订阅恢复为当前订阅(等价于本次订阅从未发生)。
+            let mut map = self.subscriptions.lock();
+            let is_current = map
+                .get(service_name)
+                .map(|s| Arc::ptr_eq(s, &subscription))
+                .unwrap_or(false);
+            if is_current {
+                map.remove(service_name);
+                if let Some(old) = self
+                    .retired
+                    .lock()
+                    .get_mut(service_name)
+                    .and_then(|v| v.pop())
+                {
+                    map.insert(service_name.to_string(), old);
+                }
+            }
+            drop(map);
             return Err(anyhow::anyhow!(
                 "复合服务发现客户端订阅服务 [{}] 失败:全部 {} 个子源初始拉取与订阅注册均失败(拉取失败源: {},订阅失败源: {})",
                 service_name,
@@ -432,16 +483,59 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         //    若不主动下发,「初始拉取 → 订阅注册」窗口期内的实例变更将永久丢失。
         (subscription.callback)(subscription.merge_cache());
 
-        Ok(())
+        Ok(subscription.token)
     }
 
-    /// 取消指定服务的订阅:转发所有子客户端注销 + 移除订阅注册表。
+    /// 取消指定服务的订阅:按身份句柄精确注销,并移除订阅注册表。
     /// 由 LB 策略驱逐重建时调用,防止旧回调(持有被驱逐 LB 的 Arc)被保活泄漏。
-    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
-        self.subscriptions.lock().remove(service_name);
+    ///
+    /// 驱逐的异步退订与懒加载新订阅并发时,旧句柄命中「退役订阅」列表,只注销
+    /// 旧订阅注册的子源回调;新订阅(新句柄)的回调不受影响。
+    async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
+        // 1. 在「当前订阅」与「退役订阅」中定位该句柄对应的订阅并移除。
+        let removed = {
+            let mut map = self.subscriptions.lock();
+            let from_current = map.get(service_name).filter(|s| s.token == *token).cloned();
+            match from_current {
+                Some(s) => {
+                    map.remove(service_name);
+                    Some(s)
+                }
+                None => {
+                    let mut retired = self.retired.lock();
+                    let mut removed = None;
+                    if let Some(list) = retired.get_mut(service_name) {
+                        if let Some(idx) = list.iter().position(|s| s.token == *token) {
+                            removed = Some(list.remove(idx));
+                        }
+                    }
+                    if removed.is_some()
+                        && retired
+                            .get(service_name)
+                            .map(|list| list.is_empty())
+                            .unwrap_or(false)
+                    {
+                        retired.remove(service_name);
+                    }
+                    removed
+                }
+            }
+        };
+        let Some(subscription) = removed else {
+            return Ok(()); // 句柄不存在,幂等返回
+        };
+
+        // 2. 按子源句柄精确注销回调:只注销本订阅注册的,不碰并发新订阅的。
+        let child_tokens: Vec<(String, SubscriptionToken)> =
+            subscription.child_tokens.lock().clone();
         let clients = self.clients.load_full();
-        for client in clients.iter() {
-            if let Err(e) = client.unsubscribe(service_name).await {
+        for (cid, token) in child_tokens {
+            // 按 client_id 定位子客户端:源可能已被 remove_client 移除
+            // (其 dispose 已注销全部订阅),跳过即可。
+            let Some(client) = clients.iter().find(|c| c.client_id() == cid) else {
+                continue;
+            };
+            if let Err(e) = client.unsubscribe(service_name, &token).await {
                 log::warn!(
                     "子服务发现客户端 {} 取消订阅服务 [{}] 失败: {:?}",
                     client.client_name(),
@@ -506,8 +600,8 @@ mod tests {
             &self,
             _service_name: &str,
             _callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
-        ) -> Result<()> {
-            Ok(())
+        ) -> Result<SubscriptionToken> {
+            Ok(SubscriptionToken::new())
         }
     }
 
@@ -645,9 +739,9 @@ mod tests {
             &self,
             _service_name: &str,
             callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
-        ) -> Result<()> {
+        ) -> Result<SubscriptionToken> {
             *self.callback.lock() = Some(callback);
-            Ok(())
+            Ok(SubscriptionToken::new())
         }
 
         async fn dispose(&self) -> Result<()> {

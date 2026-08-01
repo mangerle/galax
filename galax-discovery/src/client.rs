@@ -3,6 +3,22 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 
+/// 订阅身份句柄:由 [`DiscoveryClient::subscribe`] 生成并返回的唯一标识。
+///
+/// 回调按句柄身份存储后,[`DiscoveryClient::unsubscribe`] 只注销与句柄匹配的
+/// 订阅——驱逐的异步退订与懒加载的新订阅并发时,不会误删新订阅的回调。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SubscriptionToken(u64);
+
+impl SubscriptionToken {
+    /// 生成全局唯一的新句柄(单调递增计数器,Relaxed 即可:仅要求互不相同)。
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_TOKEN.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// 服务发现客户端特征。
 #[async_trait]
 pub trait DiscoveryClient: Send + Sync {
@@ -35,20 +51,26 @@ pub trait DiscoveryClient: Send + Sync {
     }
 
     /// 订阅服务实例的变动。当发生变化时，调用 callback 将最新实例列表回传。
+    ///
+    /// 返回本次订阅的[身份句柄](SubscriptionToken):调用方须保存该句柄,
+    /// 退订时传给 [`unsubscribe`](Self::unsubscribe) 精确注销自己的订阅,
+    /// 避免按服务名整体删除误伤并发注册的新订阅。
     async fn subscribe(
         &self,
         service_name: &str,
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
-    ) -> Result<()> {
+    ) -> Result<SubscriptionToken> {
         let _ = service_name;
         let _ = callback;
-        Ok(())
+        Ok(SubscriptionToken::new())
     }
 
     /// 取消指定服务的订阅(LB 被策略驱逐重建时调用,注销回调防泄漏)。
-    /// 默认空实现;Nacos 应注销注册中心推送,Static 应移除回调。
-    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
+    /// 仅注销与 `token` 身份匹配的订阅;句柄不存在时幂等返回。
+    /// 默认空实现;Nacos 应注销注册中心推送,Static 应移除对应回调。
+    async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
         let _ = service_name;
+        let _ = token;
         Ok(())
     }
 }
@@ -77,10 +99,10 @@ impl<T: DiscoveryClient + ?Sized> DiscoveryClient for Arc<T> {
         &self,
         service_name: &str,
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
-    ) -> Result<()> {
+    ) -> Result<SubscriptionToken> {
         (**self).subscribe(service_name, callback).await
     }
-    async fn unsubscribe(&self, service_name: &str) -> Result<()> {
-        (**self).unsubscribe(service_name).await
+    async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
+        (**self).unsubscribe(service_name, token).await
     }
 }

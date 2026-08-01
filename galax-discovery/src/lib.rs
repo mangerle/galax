@@ -7,7 +7,7 @@ pub mod nacos_impl;
 pub mod static_impl;
 
 pub use builder::build_discovery_client_from_config;
-pub use client::DiscoveryClient;
+pub use client::{DiscoveryClient, SubscriptionToken};
 pub use composite_impl::CompositeDiscoveryClient;
 pub use galax_common::ServiceInstance;
 pub use galax_common::nacos::build_nacos_client_props;
