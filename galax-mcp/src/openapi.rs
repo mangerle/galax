@@ -224,15 +224,21 @@ fn build_tool_pair(
 
     // path 级 + operation 级参数:按 in 位置标注,递归解引用生成 inputSchema property
     for param in path_params.iter().chain(op.parameters.iter().flatten()) {
-        if params_mapping.iter().any(|p| p.name == param.name) {
-            continue; // 防重:避免 PathItem 级与 Operation 级同名参数重复映射
-        }
         let location = match param.in_location.as_str() {
             "path" => ParamLocation::Path,
             "query" => ParamLocation::Query,
             "header" => ParamLocation::Header,
             _ => continue, // cookie 等不支持,跳过
         };
+        // 防重按 (名, 位置) 判定:PathItem 级与 Operation 级同位置同名参数重复时才跳过;
+        // 同名 path 与 query 参数并存是合法 OpenAPI(如 /pet/{status}?status=xxx),
+        // 此前按名去重会把后出现的 query 参数静默丢弃,其值无法传递。
+        if params_mapping
+            .iter()
+            .any(|p| p.name == param.name && p.location == location)
+        {
+            continue;
+        }
         let is_required = param.required == Some(true) || param.in_location == "path";
         params_mapping.push(ParamMapping {
             name: param.name.clone(),
