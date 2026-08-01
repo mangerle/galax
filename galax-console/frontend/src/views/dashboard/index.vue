@@ -352,6 +352,7 @@
 <script lang="ts" setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import request from '../../utils/request';
+import { useUserStore } from '../../stores/user';
 
 // 数据结构定义
 interface RequestMetric {
@@ -597,6 +598,10 @@ async function fetchMetrics() {
 // 自动刷新逻辑
 function startTimer() {
   stopTimer();
+  // 指标接口为 admin-only:user 角色不轮询,避免每 2 秒一次 403 与无效后端负载
+  if (!useUserStore().isAdmin()) {
+    return;
+  }
   if (refreshInterval.value > 0) {
     timer = setInterval(fetchMetrics, refreshInterval.value);
   }
