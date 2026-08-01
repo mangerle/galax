@@ -189,6 +189,32 @@ async fn refresh_one_service(
     };
     match galax_mcp::openapi::parse_openapi(&content, &include, &exclude) {
         Ok(tools) => {
+            // 版本校验:拉取期间配置可能已更新(URL/include/exclude 变更),
+            // 旧 URL 解析出的工具表不得覆盖新配置(对照 apply_discovery_source_events 的
+            // 「构建期间配置已变则丢弃」模式)。
+            let current = gateway.base_config.load();
+            let still_current = current
+                .mcp_services
+                .iter()
+                .find(|s| s.id == service_id)
+                .map(|s| {
+                    matches!(
+                        &s.openapi.source,
+                        galax_config::OpenapiLocation::Remote {
+                            url: cur_url, ..
+                        } if cur_url == &url
+                    ) && s.openapi.include == include
+                        && s.openapi.exclude == exclude
+                })
+                .unwrap_or(false);
+            drop(current);
+            if !still_current {
+                log::info!(
+                    "MCP 服务 [{}] 的 OpenAPI 配置在刷新期间已变更,丢弃旧内容解析结果",
+                    service_id
+                );
+                return;
+            }
             log::info!("拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范", service_id);
             gateway.update_mcp_service_tools(&service_id, tools);
         }
