@@ -21,8 +21,8 @@
           <span class="action-item user-info">
             <a-avatar
               size="small"
-              :src="userStore.currentUser.avatarUrl"
-            />
+              :src="userStore.currentUser.avatarUrl || undefined"
+            >{{ userStore.currentUser.displayName.charAt(0) }}</a-avatar>
             <span class="username">{{ userStore.currentUser.displayName }}</span>
           </span>
           <template #overlay>

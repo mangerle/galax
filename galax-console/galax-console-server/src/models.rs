@@ -467,7 +467,11 @@ pub struct UserInfo {
 }
 
 impl UserInfo {
-    /// 根据用户名与角色构造用户信息(displayName 取用户名,头像用 dicebear 生成)。
+    /// 根据用户名与角色构造用户信息。
+    ///
+    /// 头像不再走外部 dicebear CDN:内网控制台每次页面加载向第三方请求会把
+    /// 用户名与客户端 IP 暴露给外部,且引入对外部网络的运行时依赖。
+    /// 前端在 `avatar_url` 为空时渲染首字母头像,零外部请求。
     pub fn from_username_and_role(username: &str, role: UserRole) -> Self {
         Self {
             username: username.to_string(),
@@ -477,7 +481,7 @@ impl UserInfo {
                 UserRole::User => "user",
             }
             .to_string(),
-            avatar_url: format!("https://api.dicebear.com/7.x/bottts/svg?seed={}", username),
+            avatar_url: String::new(),
         }
     }
 }
