@@ -22,11 +22,20 @@ pub async fn list_discovery_sources(State(state): State<Arc<AppState>>) -> impl 
         .discovery_sources
         .iter()
         .map(|src| {
+            // 配置整段序列化后对 Nacos 源脱敏 password:普通 user 角色也可访问本接口,
+            // 注册中心口令一旦泄露即可直连配置中心读写全部配置(放大攻击面)。
+            let mut cfg_json = serde_json::to_value(src).unwrap_or(serde_json::json!(null));
+            if let Some(obj) = cfg_json.as_object_mut()
+                && src.type_name() == "Nacos"
+                && obj.get("password").is_some()
+            {
+                obj.insert("password".to_string(), serde_json::json!("******"));
+            }
             serde_json::json!({
                 "id": src.id(),
                 "type": src.type_name(),
                 "active": active_ids.contains(src.id()),
-                "config": src,
+                "config": cfg_json,
             })
         })
         .collect();
