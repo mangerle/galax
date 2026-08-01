@@ -123,8 +123,13 @@ impl TlsCertificateManager {
 
     /// 根据请求的 SNI 域名动态查找匹配的 SslContext，支持精确域名与通配符域名匹配。
     pub fn find_context(&self, servername: &str) -> Option<&SslContext> {
-        // 1. 精确匹配
-        if let Some(cert_id) = self.domain_to_cert.get(servername) {
+        // 1. 精确匹配(DNS 域名大小写不敏感:配置 Example.com、客户端 SNI example.com
+        //    必须命中同一证书,与下方通配符分支的 eq_ignore_ascii_case 一致)
+        if let Some((_, cert_id)) = self
+            .domain_to_cert
+            .iter()
+            .find(|(domain, _)| domain.eq_ignore_ascii_case(servername))
+        {
             if let Some(ctx) = self.cert_contexts.get(cert_id) {
                 return Some(ctx);
             }
