@@ -30,12 +30,13 @@
           <a-card hoverable class="plugin-card">
             <a-card-meta :title="plugin.title || plugin.name">
               <template #avatar>
+                <!-- 不使用第三方 CDN 图片:内网控制台向外部请求会泄露客户端 IP,
+                     且引入对外部网络的运行时依赖(与头像去 dicebear 同因) -->
                 <a-avatar
                   shape="square"
                   size="large"
-                  src="https://img.alicdn.com/tfs/TB1L1t1QXXXXXaXaXXXXXXXXXXX-400-400.png"
-                  style="padding: 4px; background: #fafafa; border: 1px solid #f0f0f0"
-                />
+                  style="padding: 4px; background: #fafafa; border: 1px solid #f0f0f0; color: #1890ff; font-weight: 600"
+                >{{ plugin.name.charAt(0).toUpperCase() }}</a-avatar>
               </template>
               <template #description>
                 <div class="plugin-desc" :title="plugin.description">
