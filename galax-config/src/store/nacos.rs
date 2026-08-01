@@ -81,6 +81,9 @@ impl NacosConfigStore {
         // 监听器随 store 生命周期注册(设计文档 §4.4 契约变更:不再随接收端 drop 注销)
         let listener = Arc::new(NacosConfigListener {
             event_tx: event_tx.clone(),
+            // SDK 回调运行在 SDK 自身线程(非 tokio runtime),捕获当前 Handle 用于
+            // 把解析/diff 等重活移到 async 上下文执行,避免阻塞 SDK 回调线程。
+            handle: tokio::runtime::Handle::current(),
             prev: Arc::new(parking_lot::Mutex::new(None)),
         });
         tokio::time::timeout(
@@ -243,9 +246,11 @@ impl ConfigStore for NacosConfigStore {
 /// 下次成功推送时 diff 的是累积变更,事件仍正确。
 struct NacosConfigListener {
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    /// 回调所在 SDK 线程捕获的 tokio Handle,用于把解析/diff 移到 async 上下文。
+    handle: tokio::runtime::Handle,
     /// 上一份成功处理的配置(diff 基线)。None 表示基线未建立,
     /// 首次推送退化为 FullReload,避免把整份配置误报为「全部新增」。
-    /// SDK 回调为同步上下文,用 parking_lot Mutex(临界区内无 await,仅内存 diff)。
+    /// 仅被 async 任务内的临界区访问(临界区内无 await,仅内存 diff)。
     prev: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
 }
 
@@ -257,22 +262,30 @@ impl ConfigChangeListener for NacosConfigListener {
             config_resp.group(),
             config_resp.md5()
         );
-        match parse_dynamic_config(config_resp.content()) {
-            Ok(new) => {
-                let mut guard = self.prev.lock();
-                let events = match guard.as_ref() {
-                    Some(prev) => diff_configs(prev, &new),
-                    None => vec![ConfigEvent::FullReload(new.clone())],
-                };
-                *guard = Some(new);
-                if !events.is_empty() {
-                    // send 返回 Err 仅表示当前没有接收方,丢弃本批即可
-                    // (消费方 subscribe 后会 load_config 全量恢复)
-                    let _ = self.event_tx.send(events);
+        // 回调运行在 SDK 同步线程:只克隆内容并 spawn,解析 + diff + 广播在
+        // tokio 任务中执行,避免大配置的 YAML 解析与 O(n²) base_path 校验
+        // 阻塞 SDK 回调线程、拖慢后续推送处理。
+        let content = config_resp.content().to_string();
+        let tx = self.event_tx.clone();
+        let prev = self.prev.clone();
+        self.handle.spawn(async move {
+            match parse_dynamic_config(&content) {
+                Ok(new) => {
+                    let mut guard = prev.lock();
+                    let events = match guard.as_ref() {
+                        Some(p) => diff_configs(p, &new),
+                        None => vec![ConfigEvent::FullReload(new.clone())],
+                    };
+                    *guard = Some(new);
+                    if !events.is_empty() {
+                        // send 返回 Err 仅表示当前没有接收方,丢弃本批即可
+                        // (消费方 subscribe 后会 load_config 全量恢复)
+                        let _ = tx.send(events);
+                    }
                 }
+                Err(e) => log::error!("Nacos 动态配置热重载解析失败: {:?}", e),
             }
-            Err(e) => log::error!("Nacos 动态配置热重载解析失败: {:?}", e),
-        }
+        });
     }
 }
 
