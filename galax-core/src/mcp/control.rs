@@ -45,6 +45,31 @@ fn metric_method_label(method: &str) -> String {
     }
 }
 
+/// MCP 控制面短路统一入口:附加 CORS 头后走共享短路路径。
+///
+/// 浏览器跨域 MCP 客户端(Streamable HTTP over fetch/SSE)要求响应携带
+/// `Access-Control-Allow-Origin`,否则整个响应(包括错误体)被浏览器拦截。
+/// 短路路径不经 response_filter,CorsPlugin 的响应逻辑执行不到,必须在
+/// 控制面直接附加。无凭证场景用 `*` + `Vary: Origin` 即可。
+async fn respond_mcp_short_circuit(
+    session: &mut Session,
+    ctx: &mut GatewayCtx,
+    status: u16,
+    body: &str,
+    headers: Option<HashMap<String, String>>,
+) -> Result<bool> {
+    let mut headers = headers.unwrap_or_default();
+    headers
+        .entry("Access-Control-Allow-Origin".to_string())
+        .or_insert_with(|| "*".to_string());
+    headers
+        .entry("Vary".to_string())
+        .or_insert_with(|| "Origin".to_string());
+    ctx.short_circuited = true;
+    let _ = crate::respond_short_circuit(session, status, body, Some(headers)).await;
+    Ok(true)
+}
+
 pub struct McpControlPlane;
 
 impl McpControlPlane {
@@ -79,9 +104,7 @@ impl McpControlPlane {
             galax_mcp::EndpointMatch::NoMatch => {
                 let err =
                     crate::GatewayErrorResponse::new_json(None, "Not Found", "MCP 端点不匹配");
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 404, &err, None).await;
-                return Ok(true);
+                return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
             }
         };
 
@@ -122,9 +145,7 @@ impl McpControlPlane {
                     "mcp-session-id, accept, content-type".to_string(),
                 );
                 headers.insert("Access-Control-Max-Age".to_string(), "86400".to_string());
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 200, "", Some(headers)).await;
-                Ok(true)
+                respond_mcp_short_circuit(session, ctx, 200, "", Some(headers)).await
             }
             (http::Method::GET, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
                 // 按设计文档 §3.13: Streamable HTTP GET 端点返回 405 Method Not Allowed
@@ -137,9 +158,7 @@ impl McpControlPlane {
                 headers.insert("Allow".to_string(), "POST, OPTIONS".to_string());
                 // 与其他短路分支一致:标记 short_circuited,使 handle_logging 不再按
                 // 上游状态记录该请求(否则指标中该 405 请求状态记为 0)。
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 405, &err, Some(headers)).await;
-                Ok(true)
+                respond_mcp_short_circuit(session, ctx, 405, &err, Some(headers)).await
             }
             _ => {
                 let err = crate::GatewayErrorResponse::new_json(
@@ -147,9 +166,7 @@ impl McpControlPlane {
                     "Method Not Allowed",
                     "该 MCP 端点不支持此 HTTP 方法",
                 );
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 405, &err, None).await;
-                Ok(true)
+                respond_mcp_short_circuit(session, ctx, 405, &err, None).await
             }
         }
     }
@@ -185,9 +202,7 @@ impl McpControlPlane {
                     "Not Acceptable",
                     "Accept 头必须包含 application/json 或 text/event-stream",
                 );
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 406, &err, None).await;
-                return Ok(true);
+                return respond_mcp_short_circuit(session, ctx, 406, &err, None).await;
             }
         }
 
@@ -254,9 +269,7 @@ impl McpControlPlane {
                     galax_mcp::MAX_SSE_SESSIONS
                 );
                 let err = crate::GatewayErrorResponse::new_json(None, "Service Unavailable", &msg);
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 503, &err, None).await;
-                return Ok(true);
+                return respond_mcp_short_circuit(session, ctx, 503, &err, None).await;
             }
         };
         // 关键修复:create 成功后立即创建 RAII Guard,若后续 write 失败 ? 退出也能自动清理 DashMap 与 forwarder
@@ -282,6 +295,9 @@ impl McpControlPlane {
         header.insert_header("Cache-Control", "no-cache")?;
         header.insert_header("Connection", "keep-alive")?;
         header.insert_header("X-Accel-Buffering", "no")?;
+        // 跨域 SSE 客户端要求响应带 ACAO,否则浏览器拦截事件流
+        header.insert_header("Access-Control-Allow-Origin", "*")?;
+        header.insert_header("Vary", "Origin")?;
         session
             .write_response_header(Box::new(header), false)
             .await?;
@@ -368,9 +384,7 @@ impl McpControlPlane {
                     "Bad Request",
                     "SSE POST 请求缺少 ?session_id= 参数",
                 );
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 400, &err, None).await;
-                return Ok(true);
+                return respond_mcp_short_circuit(session, ctx, 400, &err, None).await;
             }
         };
 
@@ -380,9 +394,7 @@ impl McpControlPlane {
                 "NotFound",
                 &format!("SSE 会话不存在或已断开: {sid}"),
             );
-            ctx.short_circuited = true;
-            let _ = crate::respond_short_circuit(session, 404, &err, None).await;
-            return Ok(true);
+            return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
         }
 
         let (request, mut state) =
@@ -423,9 +435,7 @@ impl McpControlPlane {
         status: u16,
     ) -> Result<bool> {
         let body = serde_json::to_string(payload).unwrap_or_default();
-        ctx.short_circuited = true;
-        let _ = crate::respond_short_circuit(session, status, &body, None).await;
-        Ok(true)
+        respond_mcp_short_circuit(session, ctx, status, &body, None).await
     }
 
     /// 经 SSE 通道推送 payload 并短路 202(SSE 用)。
@@ -441,16 +451,12 @@ impl McpControlPlane {
             // 必须累计指标供告警,不能只靠日志。
             crate::metrics::MCP_SSE_DROPPED.inc();
         }
-        ctx.short_circuited = true;
-        let _ = crate::respond_short_circuit(session, 202, "", None).await;
-        Ok(true)
+        respond_mcp_short_circuit(session, ctx, 202, "", None).await
     }
 
     /// 通知类请求短路 202(两种传输共用)。
     async fn respond_accepted(session: &mut Session, ctx: &mut GatewayCtx) -> Result<bool> {
-        ctx.short_circuited = true;
-        let _ = crate::respond_short_circuit(session, 202, "", None).await;
-        Ok(true)
+        respond_mcp_short_circuit(session, ctx, 202, "", None).await
     }
 
     /// 将 tools/call 分发产出的改写结果写回请求行并挂载协议状态,返回 Forward(不短路)。
@@ -493,10 +499,9 @@ impl McpControlPlane {
                     "MCP 请求体超过 10MB 大小上限,触发防 DoS 熔断",
                 );
                 let body = serde_json::to_string(&err_resp).unwrap_or_default();
-                ctx.short_circuited = true;
                 // 负载过大是 413 Payload Too Large 而非 400:HTTP 语义与 MCP
                 // 客户端识别都更准确(400 会让客户端误以为格式错误而重试)。
-                let _ = crate::respond_short_circuit(session, 413, &body, None).await;
+                respond_mcp_short_circuit(session, ctx, 413, &body, None).await?;
                 return Ok(None);
             }
         }
@@ -508,8 +513,7 @@ impl McpControlPlane {
                 "MCP 请求体不能为空",
             );
             let body = serde_json::to_string(&err_resp).unwrap_or_default();
-            ctx.short_circuited = true;
-            let _ = crate::respond_short_circuit(session, 400, &body, None).await;
+            respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
             return Ok(None);
         }
 
@@ -522,8 +526,7 @@ impl McpControlPlane {
                 "暂不支持批量 JSON-RPC 请求",
             );
             let body = serde_json::to_string(&err_resp).unwrap_or_default();
-            ctx.short_circuited = true;
-            let _ = crate::respond_short_circuit(session, 400, &body, None).await;
+            respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
             return Ok(None);
         }
 
@@ -536,8 +539,7 @@ impl McpControlPlane {
                     format!("JSON-RPC 解析失败: {e}"),
                 );
                 let body = serde_json::to_string(&err_resp).unwrap_or_default();
-                ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 400, &body, None).await;
+                respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
                 return Ok(None);
             }
         };
