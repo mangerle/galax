@@ -35,8 +35,10 @@ observability:
   enabled: true
   port: 9000
 
+# 压测场景禁用控制台:启用控制台需要配置 jwt_secret(validate_console 校验),
+# 且压测不需要管理面,避免端口/资源开销。
 console:
-  enabled: true
+  enabled: false
   port: 9001
 
 discovery:
