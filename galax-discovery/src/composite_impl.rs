@@ -230,6 +230,21 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             }
         }
 
+        // 合并所有子客户端 cache 并去重(与推送回调共用,保证行为一致)。
+        let merge_cache = |guard: &Mutex<Vec<Vec<ServiceInstance>>>| -> Vec<ServiceInstance> {
+            let guard = guard.lock();
+            let mut merged_instances = Vec::new();
+            let mut merged_seen_ids = HashSet::new();
+            for list in guard.iter() {
+                for inst in list {
+                    if merged_seen_ids.insert(inst.instance_id.clone()) {
+                        merged_instances.push(inst.clone());
+                    }
+                }
+            }
+            merged_instances
+        };
+
         // 3. 循环注册订阅变动通知
         for (idx, client) in clients.iter().enumerate() {
             let cache_clone = cache.clone();
@@ -237,23 +252,9 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
             let sub_callback = Arc::new(move |new_insts: Vec<ServiceInstance>| {
                 // 使用 parking_lot 同步锁，无任何 async 挂起及内存分配开销，0 协程调度延迟
-                let mut guard = cache_clone.lock();
-                guard[idx] = new_insts;
-
-                // 极速合并所有子客户端的实例并去重
-                let mut merged_instances = Vec::new();
-                let mut merged_seen_ids = HashSet::new();
-                for list in guard.iter() {
-                    for inst in list {
-                        if merged_seen_ids.insert(inst.instance_id.clone()) {
-                            merged_instances.push(inst.clone());
-                        }
-                    }
-                }
-                drop(guard);
-
+                cache_clone.lock()[idx] = new_insts;
                 // 在当前执行线程内直接触发回调更新负载均衡器缓存
-                callback_clone(merged_instances);
+                callback_clone(merge_cache(&cache_clone));
             });
 
             if let Err(e) = client.subscribe(service_name, sub_callback).await {
@@ -265,6 +266,10 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                 );
             }
         }
+
+        // 4. 下发初始合并快照:子源(尤其 Static)subscribe 后不会主动回推当前状态,
+        //    若不主动下发,「初始拉取 → 订阅注册」窗口期内的实例变更将永久丢失。
+        callback(merge_cache(&cache));
 
         Ok(())
     }
