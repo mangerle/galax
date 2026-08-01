@@ -112,6 +112,11 @@ pub struct AdminConsoleConfig {
     /// JWT 签名密钥(base64 编码,解码后 ≥32 字节)。必填(enabled=true 时)。
     /// 多节点高可用时各节点必须配置同一值。由用户自行生成随机密钥并填入。
     pub jwt_secret: String,
+
+    /// 可选 TLS 证书 PEM 路径。配置后控制台以 HTTPS 监听(登录密码与会话 token
+    /// 不再明文传输);未配置保持 HTTP,生产建议经反代终结 TLS。须与 tls_key 成对。
+    pub tls_cert: Option<String>,
+    pub tls_key: Option<String>,
 }
 ```
 
@@ -244,16 +249,14 @@ for old in &prev.users {
 新增 users 表(`docs/sql/mysql.sql`):
 
 ```sql
-CREATE TABLE users (
-    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-    config_version BIGINT NOT NULL,
-    username VARCHAR(32) NOT NULL,
-    role VARCHAR(16) NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,  -- argon2id PHC 字符串
-    created_at BIGINT NOT NULL,
-    updated_at BIGINT NOT NULL,
-    UNIQUE KEY uk_username (username),
-    KEY idx_config_version (config_version)
+-- 与 docs/sql/mysql.sql 保持一致:username 为主键,utf8mb4_bin 精确匹配;
+-- 大小写不敏感的重名拒绝在应用层(create_user)完成,避免账号语义歧义。
+CREATE TABLE IF NOT EXISTS users (
+    username      VARCHAR(32)  NOT NULL PRIMARY KEY COLLATE utf8mb4_bin,
+    role          VARCHAR(16)  NOT NULL COMMENT 'admin / user',
+    password_hash VARCHAR(255) NOT NULL COMMENT 'argon2id PHC 编码字符串(含 salt)',
+    created_at    BIGINT       NOT NULL,
+    updated_at    BIGINT       NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 ```
 
@@ -278,14 +281,15 @@ CREATE TABLE users (
 | 方法 | 路径 | 角色 | 说明 |
 |---|---|---|---|
 | POST | `/api/session/logout` | any | 无状态登出(客户端清除 token) |
-| GET | `/api/user/info` | any | 当前用户信息 |
-| GET | `/api/system/info` | any | 网关运行时系统信息(只读快照) |
-| GET | `/api/system/metrics` | any | Prometheus 指标 |
+| GET | `/api/user/info` | any | 当前用户信息(含网关数据面协议/端口) |
+| GET | `/api/system/info` | **admin** | 网关运行时系统信息(含配置源路径/内网地址,故限 admin) |
+| GET | `/api/system/metrics` | **admin** | Prometheus 指标 |
 | GET | `/api/users` | **admin** | 用户列表(**不返回 password_hash**) |
 | POST | `/api/users` | **admin** | 创建用户 `{username, password, role}` |
 | PUT | `/api/users/:username` | **admin** | 改密码/角色 `{password?, role?}` |
 | DELETE | `/api/users/:username` | **admin** | 删除用户 |
-| ... | 现有业务 CRUD(路由/插件/服务/证书/域名/MCP/发现源) | any | |
+| GET/POST | `/api/tls-certificates` | **admin** | 证书管理(含 TLS 私钥,故限 admin;私钥不回显) |
+| ... | 现有业务 CRUD(路由/插件/服务/域名/MCP/发现源) | any | |
 
 ### 4.3 JWT Claims
 
@@ -303,8 +307,12 @@ pub struct Claims {
 }
 ```
 
-- `auth_middleware`:解码 JWT,注入 `CurrentUser { username, role }` 到请求扩展
-- `require_admin` 中间件:校验 `role == Admin`,否则 403。挂在 `/api/users` 路由组上
+- `auth_middleware`:解码 JWT 后**回查当前配置中的用户存在性与角色**(删除/降级的用户其旧
+  token 立即失效,即"伪无状态"撤销语义)。用户快照带 5s TTL 缓存,避免每个请求触发
+  一次全量配置加载;配置源瞬时故障时放行本次请求(验签已通过),防止全员登出。
+  通过后注入 `CurrentUser { username, role }` 到请求扩展
+- `require_admin` 中间件:校验 `role == Admin`,否则 403。挂在用户管理、证书管理、
+  系统信息/指标路由组上
 
 ### 4.4 响应中的用户 DTO(不含 password_hash)
 
@@ -345,7 +353,9 @@ pub struct UserView {
 2. 后端从 ConfigStore 快照读 users,按 username 查找
 3. `argon2::verify_password(输入密码, user.password_hash)` 比对
 4. 通过 -> 签发 JWT(sub, role, exp, iat);失败 -> 401
-5. **防爆破**:对 `/api/session/login` 加 IP 级速率限制(简单 AtomicUsize 滑窗或复用限流插件能力),例如同 IP 每分钟最多 10 次失败
+5. **防爆破**:对 `/api/session/login` 加 **用户名 + IP 双维度**速率限制
+   (用户名 30 次/5 分钟,IP 20 次/5 分钟;成功登录同时清除两个维度的失败计数)。
+   不存在用户的请求也执行一次固定盐 argon2 验证,抹平时延差防用户名时序枚举
 
 ### 5.3 用户管理(admin)
 
