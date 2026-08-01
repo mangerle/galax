@@ -197,7 +197,11 @@ pub async fn delete_user(
         }))
         .await;
     match result {
-        Ok(()) => Json(ApiResponse::success(())).into_response(),
+        Ok(()) => {
+            // 用户快照缓存失效:被删用户的 token 立即失效(不再最长 5s 内仍可访问 API)
+            *state.user_cache.lock() = None;
+            Json(ApiResponse::success(())).into_response()
+        }
         Err(e) => {
             log::warn!("删除用户 [{}] 失败: {:?}", username, e);
             map_store_err(e)
