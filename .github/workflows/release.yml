@@ -55,11 +55,12 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/galax dist/
-          cp gateway.yaml dist/
-          cp gateway-dynamic.yaml dist/
+          # 不打包 gateway.yaml / gateway-dynamic.yaml:配置文件含 JWT 密钥、数据库口令等
+          # 部署私密信息,发布包携带等于公开泄露;部署方应基于仓库示例自行配置。
+          cp gateway-dynamic.yaml.example dist/ 2>/dev/null || true
           cp README.md dist/
           cp LICENSE dist/
-          
+
           cd dist
           tar -czf ../galax-${{ github.ref_name }}-linux-amd64.tar.gz *
           cd ..

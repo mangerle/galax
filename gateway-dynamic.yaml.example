@@ -1,0 +1,92 @@
+# Galax 网关的「动态配置」单文件。
+#
+# 直接对应 galax_config_source::DynamicConfig 的三个字段。
+# 修改本文件并保存后,网关会在 300ms 内自动重读并热更新路由/插件/LB 策略,
+# 无需重启进程。
+#
+# 注意:同名插件在全局 + 路由级同时配置时,**不会去重**,会按 order 全部执行
+# (同 order 时全局先执行,因为 build_plugin_cache 走稳定排序)。
+# 下面的示例中,Header 仅放在全局,路由级只放 RateLimit,避免重复。
+
+# 1. 路由定义列表
+routes:
+  - id: "user-service-route"
+    uri: "lb://user-service"
+    predicates:
+      path:
+        - "/user1/**"
+    strip_prefix: 1
+    plugins:
+      - name: "RateLimit"
+        args:
+          algorithm:
+            type: "TokenBucket"
+            capacity: 100      # 桶容量:允许 100 个请求的瞬时突发
+            refill_rate: 10    # 每秒补充 10 个令牌(长期平均 10 QPS)
+          # key 省略表示「本路由总量限流」(所有命中本路由的请求共用一个桶);
+          # 配 key: { type: "Ip" } 则按客户端 IP 分别计数,
+          # 配 key: { type: "Header", name: "X-User-Id" } 则按指定请求头分别计数。
+
+  - id: "httpbin-route"
+    uri: "lb://message"
+    predicates:
+      path:
+        - "/message/queryAllOnlineClients"
+
+  # WebSocket 路由示例:URI 使用 lb:ws://(负载均衡)或 ws://(直连)前缀;
+  # wss:// 与 lb:wss:// 表示 TLS 加密的 WebSocket。
+  # timeout 为路由级连接空闲超时(秒),覆盖全局 timeout.idle;
+  - id: "chat-ws-route"
+    uri: "lb:ws://message"
+    predicates:
+      path:
+        - "/websocket"
+    timeout:
+      connect: 5
+      read: 120
+      write: 120
+
+# 2. 全局插件列表(作用于所有路由)
+global_plugins:
+  - name: "Header"
+    args:
+      rules:
+        - action: add
+          target: response
+          name: X-Gateway
+          value: "Galax"
+        - action: add
+          target: response
+          name: X-Processed-By
+          value: "Galax-Gateway"
+    # order 越小越先跑,-100 保证跑在路由插件(默认 0)前面
+    order: -100
+
+# 3. 服务级配置
+# 键为服务名,值为该服务的负载均衡策略与上游协议。
+# - lb_policy: 修改后由 LoadBalancerRegistry::apply_policies 即时热切换(强制驱逐旧 LB)
+# - protocol: 仅作用于「服务发现衍生的兜底路由」,决定到该服务后端走 http(默认)还是 https;
+#             显式路由的协议由路由 uri 的 scheme(lb:// vs lbs://)决定,不受此字段影响。
+services:
+  user-service:
+    lb_policy: "round_robin"
+    # protocol: "https" # 该服务的动态兜底路由据此生成 lbs://(HTTPS 上游);默认 http
+
+# 4. MCP 接入配置(详见 docs/mcp_design.md)
+# 将存量 HTTP/OpenAPI 服务一键暴露为 MCP 服务,供 Cursor/Inspector 等 AI 客户端调用。
+# 端点:/mcp-servers/{service_name}(Streamable HTTP) 与 /mcp-servers/{service_name}/sse(SSE)。
+mcp:
+  path_prefix: "/mcp-servers"        # MCP 端点统一前缀,默认 /mcp-servers
+  sse_endpoint_mode: "merged"        # merged(默认,GET/POST 共用 /sse) | separated(POST 走 /messages)
+
+mcp_services:
+  - id: "petstore"
+    enabled: true
+    upstream: "lb://user-service"
+    openapi:
+      source:
+        type: remote                  # local(本地文件) | remote(远程 URL)
+        url: "https://petstore.swagger.io/v2/swagger.json"
+        refresh_interval: 0      # 远程规范定期拉取(秒),首期启动时拉取一次
+      # include: ["getPetById", "listPets"]   # 白名单:只暴露指定 operationId
+      # exclude: ["deletePet"]                 # 黑名单:排除指定 operationId

@@ -95,8 +95,8 @@
             :rules="[
               {
                 validator: (_: any, value: any) => {
-                  if (formState.protocol === 'https' && certificateOptions.length === 0) {
-                    // 当前角色看不到证书列表(证书管理为 admin 功能):无法选择证书
+                  if (formState.protocol === 'https' && certificateOptions.length === 0 && !value) {
+                    // 当前角色看不到证书列表(证书管理为 admin 功能)且未绑定证书:无法选择
                     return Promise.reject('证书列表为空,请由管理员先在「证书管理」中配置证书');
                   }
                   if (formState.protocol === 'https' && !value) {

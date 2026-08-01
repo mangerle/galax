@@ -90,10 +90,11 @@
               <a-col :span="12">
                 <a-form-item label="密码">
                   <!-- 密码不回显(列表接口已脱敏):编辑时以哨兵 ****** 回填,
-                       不输入新值保存即保持不变;输入新值则更换密码 -->
+                       「不修改」(保留 ******)保存则保持不变;
+                       注意:清空输入框提交会把密码删除(提交 null) -->
                   <a-input-password
                     v-model:value="formState.password"
-                    :placeholder="drawerMode === 'edit' ? '留空/不修改则保持不变' : '可选'"
+                    :placeholder="drawerMode === 'edit' ? '不修改则保持不变(清空会删除密码)' : '可选'"
                   />
                 </a-form-item>
               </a-col>
