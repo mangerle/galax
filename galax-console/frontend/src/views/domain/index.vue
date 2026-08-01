@@ -92,7 +92,20 @@
           <a-form-item
             name="certIdentifier"
             label="关联证书"
-            :rules="[{ required: true, message: '请选择关联证书' }]"
+            :rules="[
+              {
+                validator: (_: any, value: any) => {
+                  if (formState.protocol === 'https' && certificateOptions.length === 0) {
+                    // 当前角色看不到证书列表(证书管理为 admin 功能):无法选择证书
+                    return Promise.reject('证书列表为空,请由管理员先在「证书管理」中配置证书');
+                  }
+                  if (formState.protocol === 'https' && !value) {
+                    return Promise.reject('请选择关联证书');
+                  }
+                  return Promise.resolve();
+                },
+              },
+            ]"
           >
             <a-select v-model:value="formState.certIdentifier" placeholder="请选择要绑定的 SSL 证书">
               <a-select-option v-for="cert in certificateOptions" :key="cert.value" :value="cert.value">
@@ -169,12 +182,18 @@ const fetchDomains = async () => {
       };
     });
 
-    // 动态提取已有证书供绑定
-    const certs = await request.get('/tls-certificates') as any[];
-    certificateOptions.value = (certs || []).map((c) => ({
-      label: c.name,
-      value: c.name
-    }));
+    // 动态提取已有证书供绑定:证书接口为 admin-only,user 角色访问会 403。
+    // 独立 try 容错——证书列表拉取失败不应拖垮域名列表加载(否则 HTTPS 域名的
+    // 创建/切换表单还会因 certificateOptions 为空而卡死)。
+    try {
+      const certs = await request.get('/tls-certificates') as any[];
+      certificateOptions.value = (certs || []).map((c) => ({
+        label: c.name,
+        value: c.name
+      }));
+    } catch (error) {
+      certificateOptions.value = [];
+    }
   } catch (error) {
     message.error('加载域名列表失败');
   } finally {
