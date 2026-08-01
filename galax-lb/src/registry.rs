@@ -323,12 +323,32 @@ impl LoadBalancerRegistry {
     }
 
     /// 遍历所有已懒加载的负载均衡器, 对每个执行一轮健康检查。
+    ///
+    /// 服务间并发执行(上限 32):服务数多时串行遍历会使单轮耗时远超健康检查
+    /// tick(如 5s),检查积压、状态机翻转延迟;服务内部仍按各自 LB 的
+    /// health_parallel 配置决定串行或并发探测(语义不变)。
     pub async fn run_all_health_checks(&self) {
-        for entry in self.cells.iter() {
-            if let Some(Ok((lb, _))) = entry.value().get() {
-                lb.run_health_check().await;
+        const MAX_CONCURRENT: usize = 32;
+        // 先快照所有已就绪 LB(Arc clone 仅增引用计数),避免遍历期间跨 await
+        // 持有 DashMap 分片读锁。
+        let lbs: Vec<Arc<ServiceLoadBalancer>> = self
+            .cells
+            .iter()
+            .filter_map(|entry| match entry.value().get() {
+                Some(Ok((lb, _))) => Some(lb.clone()),
+                _ => None,
+            })
+            .collect();
+
+        let mut set = tokio::task::JoinSet::new();
+        for lb in lbs {
+            if set.len() >= MAX_CONCURRENT {
+                // 满员:先回收一个已完成的任务再派发,保持并发上限
+                let _ = set.join_next().await;
             }
+            set.spawn(async move { lb.run_health_check().await });
         }
+        while set.join_next().await.is_some() {}
     }
 
     /// 热切换服务级 LB 策略配置。
