@@ -114,10 +114,15 @@ impl McpRegistry {
 
     /// 聚合所有已启用服务的工具(用于聚合入口 tools/list)。
     ///
-    /// 返回 `(service_id, tool)` 序列。MCP 工具名全局唯一:多个服务因 id 前缀
-    /// 冲突产生重名聚合工具时,保留**最长 id 前缀**服务的定义(id 降序、先出现者胜),
-    /// 与 [`find_service_by_tool`] 的分发规则一致——否则客户端按 tools/list 展示的
-    /// schema 传参,实际执行的是另一个工具。
+    /// 返回 `(service_id, tool)` 序列。聚合入口的工具名是 `{service_id}_{tool}`
+    /// (见 dispatcher),因此去重必须按**聚合全名**而非裸工具名:两个服务都含
+    /// 同名工具(如 `a_get`/`b_get`)时,两者都要展示,否则客户端无法发现
+    /// 实际可调用的工具(分发 [`find_service_by_tool`] 按全名前缀匹配)。
+    ///
+    /// 仅在 id 互为前缀、聚合名真正冲突时(服务 `a` 的工具 `b_c` 与服务 `a_b`
+    /// 的工具 `c` 都折叠为 `a_b_c`),保留**最长 id 前缀**服务的定义——服务按
+    /// id 降序排列、先出现者胜,恰好与 [`find_service_by_tool`] 的最长前缀
+    /// 分发规则一致,客户端按 tools/list 展示的 schema 传参不会执行到别的工具。
     pub fn aggregate_tools(&self) -> Vec<(&str, &Arc<rmcp::model::Tool>)> {
         let mut seen = HashSet::new();
         let mut services: Vec<&Arc<McpServiceRuntime>> =
@@ -126,7 +131,7 @@ impl McpRegistry {
         services
             .into_iter()
             .flat_map(|s| s.protocol_tools.iter().map(move |t| (s.id.as_str(), t)))
-            .filter(|(_, t)| seen.insert(t.name.clone()))
+            .filter(|(svc, t)| seen.insert(format!("{svc}_{}", t.name)))
             .collect()
     }
 
@@ -157,5 +162,71 @@ impl McpRegistry {
     /// 是否没有任何 MCP 服务。
     pub fn is_empty(&self) -> bool {
         self.services.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openapi::ParsedToolPair;
+    use crate::tools::McpRouteMetaInfo;
+
+    fn service(id: &str, tool_names: &[&str]) -> Arc<McpServiceRuntime> {
+        let pairs: Vec<ParsedToolPair> = tool_names
+            .iter()
+            .map(|name| ParsedToolPair {
+                protocol_tool: rmcp::model::Tool::new(
+                    (*name).to_string(),
+                    "desc",
+                    Arc::new(serde_json::Map::new()),
+                ),
+                route_meta: McpRouteMetaInfo {
+                    tool_name: (*name).to_string(),
+                    description: "desc".to_string(),
+                    input_schema: Default::default(),
+                    method: http::Method::GET,
+                    uri: "/t".to_string(),
+                    params_mapping: vec![],
+                    headers: vec![],
+                },
+            })
+            .collect();
+        Arc::new(McpServiceRuntime::new(
+            id.to_string(),
+            true,
+            Some(format!("{id}-svc")),
+            pairs,
+        ))
+    }
+
+    #[test]
+    fn aggregate_tools_keeps_same_named_tools_of_different_services() {
+        // 回归:旧实现对重名工具按裸名去重,服务 a/b 都含工具 get 时,
+        // tools/list 只出现 b_get,a_get 消失;但 a_get 实际可被 tools/call
+        // 分发(按全名前缀匹配),客户端因此无法发现它。
+        let reg = McpRegistry::new(vec![service("a", &["get"]), service("b", &["get"])]);
+        let names: Vec<String> = reg
+            .aggregate_tools()
+            .into_iter()
+            .map(|(svc, t)| format!("{svc}_{}", t.name))
+            .collect();
+        assert_eq!(names, vec!["b_get", "a_get"], "两个聚合工具都应展示");
+    }
+
+    #[test]
+    fn aggregate_tools_prefix_collision_keeps_longest_id() {
+        // 服务 a 的工具 b_c 与服务 a_b 的工具 c 聚合名同为 a_b_c:
+        // tools/list 与 tools/call 分发(find_service_by_tool)都必须选中 a_b
+        // 的定义(id 最长前缀优先),否则客户端按展示的 schema 调用会打到别的工具。
+        let reg = McpRegistry::new(vec![service("a", &["b_c"]), service("a_b", &["c"])]);
+        let aggregated = reg.aggregate_tools();
+        assert_eq!(aggregated.len(), 1, "聚合名冲突时应只保留一个定义");
+        let (svc, t) = aggregated[0];
+        assert_eq!(svc, "a_b", "应保留最长 id 前缀服务的定义");
+        assert_eq!(t.name, "c");
+
+        // 与分发规则核对:find_service_by_tool("a_b_c") 也必须选中 a_b
+        let (found_svc, _) = reg.find_service_by_tool("a_b_c").expect("应能反查");
+        assert_eq!(found_svc.id, "a_b", "分发与 tools/list 展示必须一致");
     }
 }
