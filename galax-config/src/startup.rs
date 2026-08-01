@@ -293,6 +293,15 @@ pub struct AdminConsoleConfig {
     /// 多节点高可用时各节点必须配置同一值。由用户自行生成随机密钥并填入。
     #[serde(default)]
     pub jwt_secret: String,
+
+    /// 可选 TLS 证书 PEM 文件路径。配置后控制台以 HTTPS 监听(登录密码与
+    /// 会话 token 不再明文传输);未配置则保持 HTTP(生产建议经反代终结 TLS)。
+    #[serde(default)]
+    pub tls_cert: Option<String>,
+
+    /// 可选 TLS 私钥 PEM 文件路径。须与 `tls_cert` 成对配置。
+    #[serde(default)]
+    pub tls_key: Option<String>,
 }
 
 impl AdminConsoleConfig {
@@ -307,6 +316,8 @@ impl Default for AdminConsoleConfig {
             enabled: false,
             port: Self::default_port(),
             jwt_secret: String::new(),
+            tls_cert: None,
+            tls_key: None,
         }
     }
 }
@@ -661,6 +672,21 @@ impl GatewayConfig {
                 "console.jwt_secret 解码后长度不足:须 ≥32 字节(当前 {}),请配置一个更长的随机密钥",
                 decoded.len()
             );
+        }
+        // TLS 证书/私钥须成对配置;配置了 TLS 时文件须存在(启动期 fail-fast,
+        // 避免运行期 HTTPS 监听静默失败回退 HTTP)。
+        match (&self.console.tls_cert, &self.console.tls_key) {
+            (Some(c), Some(k)) => {
+                if !std::path::Path::new(c).is_file() {
+                    anyhow::bail!("console.tls_cert 文件不存在: {c}");
+                }
+                if !std::path::Path::new(k).is_file() {
+                    anyhow::bail!("console.tls_key 文件不存在: {k}");
+                }
+            }
+            (None, None) => {}
+            (Some(_), None) => anyhow::bail!("console.tls_cert 已配置但 tls_key 缺失,须成对配置"),
+            (None, Some(_)) => anyhow::bail!("console.tls_key 已配置但 tls_cert 缺失,须成对配置"),
         }
         if self.http.enabled && self.console.port == self.http.port {
             anyhow::bail!("console.port ({}) 不能与 http.port 相同", self.console.port);

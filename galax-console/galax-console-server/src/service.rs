@@ -201,6 +201,8 @@ async fn start_console_server(
     system_info: SystemInfo,
     jwt_secret: String,
     gateway: Arc<Gateway>,
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let lb_registry = gateway.lb_registry.clone();
     let port = system_info.console_port;
@@ -226,15 +228,26 @@ async fn start_console_server(
     let app = build_app_router(state);
 
     let addr = format!("0.0.0.0:{}", port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    log::info!("控制台服务已成功启动，正在监听地址: http://{}", addr);
-
     // into_make_service_with_connect_info:登录限流按客户端 IP 维度计数需要真实源地址
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await?;
+    let make_svc = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+
+    // 可选 TLS:配置证书/私钥后以 HTTPS 监听(登录密码与会话 token 不再明文传输)
+    match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => {
+            let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+                .await
+                .map_err(|e| format!("加载控制台 TLS 证书失败(cert={cert}): {e}"))?;
+            log::info!("控制台服务已成功启动，正在监听地址: https://{}", addr);
+            axum_server::bind_rustls(addr.parse()?, tls_config)
+                .serve(make_svc)
+                .await?;
+        }
+        _ => {
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            log::info!("控制台服务已成功启动，正在监听地址: http://{}", addr);
+            axum::serve(listener, make_svc).await?;
+        }
+    }
     Ok(())
 }
 
@@ -244,14 +257,25 @@ pub struct ConsoleService {
     gateway: Arc<Gateway>,
     system_info: SystemInfo,
     jwt_secret: String,
+    /// 可选 TLS 证书/私钥 PEM 路径:配置后控制台以 HTTPS 监听
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
 }
 
 impl ConsoleService {
-    pub fn new(gateway: Arc<Gateway>, system_info: SystemInfo, jwt_secret: String) -> Self {
+    pub fn new(
+        gateway: Arc<Gateway>,
+        system_info: SystemInfo,
+        jwt_secret: String,
+        tls_cert: Option<String>,
+        tls_key: Option<String>,
+    ) -> Self {
         Self {
             gateway,
             system_info,
             jwt_secret,
+            tls_cert,
+            tls_key,
         }
     }
 }
@@ -283,6 +307,8 @@ impl pingora::services::Service for ConsoleService {
                 self.system_info.clone(),
                 self.jwt_secret.clone(),
                 self.gateway.clone(),
+                self.tls_cert.clone(),
+                self.tls_key.clone(),
             ) => {
                 if let Err(e) = res {
                     log::error!("控制台后台服务异常退出: {:?}", e);

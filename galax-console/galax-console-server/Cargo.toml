@@ -27,6 +27,7 @@ async-trait = { workspace = true }
 prometheus = { workspace = true }
 
 axum = { workspace = true }
+axum-server = { workspace = true }
 tower-http = { workspace = true, features = ["fs", "cors"] }
 uuid = { workspace = true }
 mime_guess = { workspace = true }

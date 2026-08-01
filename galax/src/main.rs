@@ -100,6 +100,8 @@ fn setup_console(
         gateway.clone(),
         system_info,
         config.console.jwt_secret.clone(),
+        config.console.tls_cert.clone(),
+        config.console.tls_key.clone(),
     );
     server.add_service(svc);
     Ok(())
