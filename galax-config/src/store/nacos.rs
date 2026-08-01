@@ -315,6 +315,102 @@ impl NacosConfigListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_common::{Predicates, RouteDefinition};
+
+    /// 纯单元测试(不连网):模拟 modify_all 的序列化路径
+    /// (闭包修改 → validate → serde_yaml::to_string → parse_dynamic_config),
+    /// 与 file.rs 的序列化路径对齐,验证序列化产物能被无损还原。
+    #[test]
+    fn test_modify_all_serialize_roundtrip() {
+        let mut config = DynamicConfig {
+            routes: vec![RouteDefinition::new("user-api", "lb://user-service")],
+            ..Default::default()
+        };
+        // 模拟 modify_all 的修改闭包
+        config
+            .routes
+            .push(RouteDefinition::new("order-api", "lb://order-service"));
+        config.validate().expect("修改后配置应通过语义校验");
+
+        let content = serde_yaml::to_string(&config).expect("序列化配置内容为 YAML 应成功");
+        let restored = parse_dynamic_config(&content).expect("解析回读应成功");
+        // DynamicConfig 未实现 PartialEq,用 Debug 全量对比(BTreeMap 按键序迭代,
+        // 输出确定):任何字段的序列化/反序列化偏差都会在此暴露
+        assert_eq!(
+            format!("{restored:?}"),
+            format!("{config:?}"),
+            "序列化往返必须无损还原"
+        );
+    }
+
+    /// 直接构造 DynamicConfig → 序列化 → 解析的纯单元测试(不连网)。
+    #[test]
+    fn test_construct_serialize_parse_roundtrip() {
+        let config = DynamicConfig {
+            routes: vec![RouteDefinition {
+                id: "user-api".to_string(),
+                uri: "lb://user-service".to_string(),
+                order: 0,
+                predicates: Predicates {
+                    path: Some(vec!["/user/**".to_string()]),
+                    host: Some(vec!["api.example.com".to_string()]),
+                    ..Default::default()
+                },
+                plugins: vec![],
+                strip_prefix: None,
+                strip_index: None,
+                timeout: None,
+            }],
+            ..Default::default()
+        };
+        let yaml = serde_yaml::to_string(&config).expect("序列化应成功");
+        let restored = parse_dynamic_config(&yaml).expect("解析应成功");
+        // 同上:DynamicConfig 未实现 PartialEq,用 Debug 全量对比
+        assert_eq!(
+            format!("{restored:?}"),
+            format!("{config:?}"),
+            "构造 → 序列化 → 解析 往返必须无损"
+        );
+    }
+
+    /// diff_configs 行为:新增/更新/删除路由产生对应细粒度事件;内容不变不产生事件。
+    #[test]
+    fn test_diff_configs_events() {
+        let prev = DynamicConfig {
+            routes: vec![
+                RouteDefinition::new("a", "lb://a"),
+                RouteDefinition::new("b", "lb://b"),
+            ],
+            ..Default::default()
+        };
+        let mut new = prev.clone();
+        new.routes[0].uri = "lb://a-v2".to_string(); // 更新 a
+        new.routes.push(RouteDefinition::new("c", "lb://c")); // 新增 c
+        new.routes.retain(|r| r.id != "b"); // 删除 b
+
+        let events = diff_configs(&prev, &new);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ConfigEvent::RouteUpdated(r) if r.id == "a")),
+            "应产出 RouteUpdated(a),实际: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ConfigEvent::RouteCreated(r) if r.id == "c")),
+            "应产出 RouteCreated(c),实际: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ConfigEvent::RouteDeleted(id) if id == "b")),
+            "应产出 RouteDeleted(b),实际: {events:?}"
+        );
+
+        // 内容完全一致 → 无事件
+        assert!(diff_configs(&prev, &prev).is_empty());
+    }
 
     #[test]
     fn test_parse_dynamic_config_valid() {
