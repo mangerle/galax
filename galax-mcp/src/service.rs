@@ -13,6 +13,9 @@ use std::sync::Arc;
 pub struct McpServiceRuntime {
     /// 服务唯一标识(= `mcp_service.id`)。
     pub id: String,
+    /// 构建期预生成的 `{id}_` 前缀:聚合分发([`McpRegistry::find_service_by_tool`])
+    /// 按全名前缀匹配用,避免每次调用 format! 的堆分配。
+    id_prefix: String,
     /// 是否启用。
     pub enabled: bool,
     /// tools/call 转发的上游服务名(对应 Galax 服务发现/LB 注册的服务名)。
@@ -41,8 +44,10 @@ impl McpServiceRuntime {
             meta_map.insert(r_meta.tool_name.clone(), r_meta);
         }
 
+        let id_prefix = format!("{id}_");
         Self {
             id,
+            id_prefix,
             enabled,
             upstream,
             protocol_tools,
@@ -146,8 +151,8 @@ impl McpRegistry {
     ) -> Option<(&Arc<McpServiceRuntime>, &Arc<McpRouteMetaInfo>)> {
         let mut best: Option<(usize, &Arc<McpServiceRuntime>, &Arc<McpRouteMetaInfo>)> = None;
         for s in self.services.values().filter(|s| s.enabled) {
-            let prefix = format!("{}_", s.id);
-            if let Some(tool_name) = full_name.strip_prefix(&prefix) {
+            // 使用构建期预生成的 id_prefix,避免热路径(tools/call)每次调用 format!
+            if let Some(tool_name) = full_name.strip_prefix(&s.id_prefix) {
                 if let Some(tool) = s.find_tool(tool_name) {
                     let id_len = s.id.len();
                     if best.as_ref().map(|(l, _, _)| id_len > *l).unwrap_or(true) {
