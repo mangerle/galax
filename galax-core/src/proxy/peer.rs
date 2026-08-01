@@ -179,8 +179,15 @@ impl Gateway {
         let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
             (addr, addr.ip().to_string())
         } else {
+            // 显式端口非法时直接报错,避免静默回退默认端口把请求发往错误目标;
+            // 裸 IPv6 字面量(无方括号)不可能是合法域名,同样拒绝。
             let (domain, port) = match host.rsplit_once(':') {
-                Some((d, p)) => (d.to_string(), p.parse::<u16>().unwrap_or(default_port)),
+                Some((d, p)) => {
+                    let port = p
+                        .parse::<u16>()
+                        .map_err(|_| pingora::Error::new_str("InvalidPort"))?;
+                    (d.to_string(), port)
+                }
                 None => (host.to_string(), default_port),
             };
             let resolved = tokio::net::lookup_host((domain.as_str(), port))
