@@ -86,6 +86,8 @@ pub struct ServiceLoadBalancer {
     health_parallel: AtomicBool,
     /// 上次健康检查的单调时间（使用 Instant 预防 NTP 调时影响）
     last_health_check_at: Mutex<Option<std::time::Instant>>,
+    /// 一轮检查是否仍在进行(耗时超过间隔时防止下一轮并发重叠)
+    check_in_progress: AtomicBool,
     /// 健康实例列表的原子缓存
     healthy_instances: ArcSwap<Vec<Arc<ServiceInstance>>>,
 }
@@ -146,6 +148,7 @@ impl ServiceLoadBalancer {
             health_checker: Mutex::new(checker),
             health_interval_secs,
             health_parallel,
+            check_in_progress: AtomicBool::new(false),
             healthy_instances: ArcSwap::new(Arc::new(healthy_instances)),
         }
     }
@@ -254,6 +257,18 @@ impl ServiceLoadBalancer {
 
         let checker_opt = self.health_checker.lock().clone();
         let Some(checker) = checker_opt else { return };
+        // 上一轮未完成(实例多/上游慢/并行 false)时跳过本轮,防止并发轮次对同一实例
+        // 的 observe_health 读-改-写互相覆盖。guard 保证 panic 路径也能复位。
+        if self.check_in_progress.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        struct CheckGuard<'a>(&'a AtomicBool);
+        impl Drop for CheckGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = CheckGuard(&self.check_in_progress);
 
         // 按服务级间隔控制：未到时间则跳过本轮检查（单调时钟 Instant 防 NTP 调时影响）
         let now = std::time::Instant::now();
