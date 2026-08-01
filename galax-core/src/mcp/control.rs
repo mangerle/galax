@@ -132,6 +132,21 @@ impl McpControlPlane {
             }
         };
 
+        // 校验 MCP 服务存在性:路径命中但服务不存在/已禁用时直接 404,与
+        // NoMatch 分支语义一致(否则 GET /mcp-servers/nonexistent/sse 会
+        // 成功创建 SSE 会话,空转等待事件)。必须在建会话与读请求体之前拦截,
+        // 不存在的服务不会产生会话/资源泄漏。
+        if let Some(name) = &service_name {
+            if mcp_registry.get(name).is_none() {
+                let err = crate::GatewayErrorResponse::new_json(
+                    None,
+                    "Not Found",
+                    &format!("MCP 服务不存在或已禁用: {name}"),
+                );
+                return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
+            }
+        }
+
         match (method, &endpoint) {
             (http::Method::POST, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
                 Self::handle_streamable_post(gateway, session, ctx, &mcp_registry, service_name)
