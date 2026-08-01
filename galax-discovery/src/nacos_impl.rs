@@ -250,7 +250,11 @@ struct NacosListener {
 
 impl NamingEventListener for NacosListener {
     fn event(&self, event: Arc<NamingChangeEvent>) {
-        log::info!(
+        // 注意:本回调在 SDK 事件线程同步执行,且会触发完整回调链
+        // (全量 clone 实例 + LB 整表重建),属高频热路径——
+        // 逐事件 info 日志会放大每笔变更的日志开销,降为 debug 级。
+        // 如需按服务合并/限流日志,应在 SDK 外层聚合,而非在此处。
+        log::debug!(
             "接收到 Nacos 实例变更 Push 事件，服务: {:?}",
             event.service_name
         );
