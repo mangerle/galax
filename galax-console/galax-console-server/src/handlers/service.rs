@@ -39,16 +39,44 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
 
     let dynamic_config = load_config_or_err!(state);
 
-    let mut services_response = Vec::new();
+    // 并发查询各服务实例:原实现逐个 await(N+1 串行),服务多时总时延线性放大;
+    // JoinSet 限并发窗口(满窗先回收一个已完成任务),同时进行中的查询不超过上限,
+    // 结果按服务名排序恢复原顺序(与上方 services_list 升序一致)。
+    const MAX_CONCURRENT_INSTANCE_QUERIES: usize = 16;
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut query_results: Vec<(String, String, Vec<galax_discovery::ServiceInstance>)> =
+        Vec::new();
     for (svc_name, source_type) in services_list {
-        let instances = match discovery_client.get_instances(&svc_name).await {
-            Ok(list) => list,
-            Err(e) => {
-                log::warn!("查询服务 [{}] 实例失败: {:?}", svc_name, e);
-                vec![]
+        while tasks.len() >= MAX_CONCURRENT_INSTANCE_QUERIES {
+            if let Some(res) = tasks.join_next().await
+                && let Ok(item) = res
+            {
+                query_results.push(item);
             }
-        };
+        }
+        let client = discovery_client.clone();
+        tasks.spawn(async move {
+            let instances = match client.get_instances(&svc_name).await {
+                Ok(list) => list,
+                Err(e) => {
+                    log::warn!("查询服务 [{}] 实例失败: {:?}", svc_name, e);
+                    vec![]
+                }
+            };
+            (svc_name, source_type, instances)
+        });
+    }
+    // 收尾:回收剩余任务
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(item) = res {
+            query_results.push(item);
+        }
+    }
+    // JoinSet 按完成顺序产出,按服务名重排恢复原顺序
+    query_results.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut services_response = Vec::new();
+    for (svc_name, source_type, instances) in query_results {
         // 从内存中的负载均衡器中提取健康的节点
         let healthy_instance_ids: std::collections::HashSet<String> = active_balancers
             .get(&svc_name)
