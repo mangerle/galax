@@ -42,7 +42,7 @@ pub async fn create_user(
         return bad_request(e.to_string());
     }
     let now = now_secs() as i64;
-    let password_hash = match hash_password(&payload.password) {
+    let password_hash = match hash_password(payload.password.clone()).await {
         Ok(h) => h,
         Err(e) => {
             log::error!("哈希用户 [{}] 密码失败: {:?}", payload.username, e);
@@ -102,7 +102,7 @@ pub async fn update_user(
             if let Err(e) = validate_password_strength(p) {
                 return bad_request(e.to_string());
             }
-            match hash_password(p) {
+            match hash_password(p.clone()).await {
                 Ok(h) => Some(h),
                 Err(e) => {
                     log::error!("哈希用户 [{}] 密码失败: {:?}", username, e);

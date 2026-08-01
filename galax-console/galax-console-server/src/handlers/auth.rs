@@ -235,7 +235,7 @@ pub async fn setup_init_handler(
         Err(_) => return internal_server_error("初始化服务暂不可用"),
     };
     let now = now_secs() as i64;
-    let password_hash = match hash_password(&payload.password) {
+    let password_hash = match hash_password(payload.password.clone()).await {
         Ok(h) => h,
         Err(e) => {
             log::error!("哈希初始管理员密码失败: {:?}", e);
@@ -294,6 +294,11 @@ pub async fn login_handler(
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Json(payload): Json<LoginRequest>,
 ) -> Response {
+    // argon2 输入长度上限 72 字节:超长密码直接 400,不进入哈希/限流流程,
+    // 拒绝攻击者用超大 payload 消耗哈希开销
+    if payload.password.len() > 72 {
+        return bad_request("密码长度不能超过 72 字节");
+    }
     // 登录限流:用户名 + IP 双维度,任一维度连续失败超过阈值即拒绝
     let client_ip = Some(addr.ip().to_string());
     if state
@@ -315,7 +320,7 @@ pub async fn login_handler(
     };
     let user = config.users.iter().find(|u| u.username == payload.username);
     match user {
-        Some(u) if verify_password(&payload.password, &u.password_hash) => {
+        Some(u) if verify_password(payload.password.clone(), u.password_hash.clone()).await => {
             state.login_limiter.clear(&payload.username);
             if let Some(ip) = &client_ip {
                 state.login_limiter.clear_ip(ip);
@@ -336,7 +341,7 @@ pub async fn login_handler(
         // 用户不存在时同样执行一次 argon2 验证(固定盐),抹平响应时延差异,
         // 消除"已存在用户慢 / 不存在用户快"的时序枚举。
         _ => {
-            let _ = dummy_argon2_verify(&payload.password);
+            let _ = dummy_argon2_verify(payload.password.clone()).await;
             state
                 .login_limiter
                 .record_failure(&payload.username, client_ip.as_deref());
