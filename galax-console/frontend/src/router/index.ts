@@ -62,7 +62,8 @@ const routes: RouteRecordRaw[] = [
         path: 'tls-certificate',
         name: 'CertManagement',
         component: () => import('../views/tls-certificate/index.vue'),
-        meta: { title: '证书管理', icon: 'SafetyCertificateOutlined' }
+        // 证书含 TLS 私钥,后端接口已 admin-only:路由与菜单同步收敛,user 角色不可见
+        meta: { title: '证书管理', icon: 'SafetyCertificateOutlined', requireAdmin: true }
       },
       {
         path: 'plugin',
@@ -74,7 +75,8 @@ const routes: RouteRecordRaw[] = [
         path: 'system',
         name: 'SystemSettings',
         component: () => import('../views/system/index.vue'),
-        meta: { title: '系统设置', icon: 'SettingOutlined' }
+        // 系统信息/指标接口已 admin-only
+        meta: { title: '系统设置', icon: 'SettingOutlined', requireAdmin: true }
       },
       {
         path: 'user',
