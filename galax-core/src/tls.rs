@@ -15,6 +15,10 @@ use galax_config::{CertificateConfig, DomainConfig};
 pub struct TlsCertificateManager {
     // 域名与证书 ID 映射关系，例如 "api.example.com" -> "example-com-cert"
     domain_to_cert: HashMap<String, String>,
+    // 小写化 key 的精确匹配索引:domain.to_ascii_lowercase() -> cert_id。
+    // 精确匹配 O(1) 直查(旧实现每握手全表 O(D) 迭代 eq_ignore_ascii_case);
+    // 通配符条目(含 *)不进本表,仍走全表迭代(通常个位数)。
+    exact_cert_by_lower_domain: HashMap<String, String>,
     // 证书 ID 与底层已预构建的 SslContext 的映射关系，避免每次握手都重新加载证书文件
     cert_contexts: HashMap<String, SslContext>,
     // 默认证书的 SslContext，作为客户端未提供 SNI 或 SNI 匹配失败时的兜底证书
@@ -30,9 +34,14 @@ impl TlsCertificateManager {
         default_cert_paths: Option<(&str, &str)>,
     ) -> Result<Self> {
         let mut domain_to_cert = HashMap::new();
+        let mut exact_cert_by_lower_domain = HashMap::new();
         for d in domains {
             if let Some(cert_id) = &d.certificate_id {
                 domain_to_cert.insert(d.host.clone(), cert_id.clone());
+                if !d.host.contains('*') {
+                    // 精确域名走小写化索引;通配符条目仍留在 domain_to_cert 全表迭代
+                    exact_cert_by_lower_domain.insert(d.host.to_ascii_lowercase(), cert_id.clone());
+                }
             }
         }
 
@@ -116,6 +125,7 @@ impl TlsCertificateManager {
 
         Ok(Self {
             domain_to_cert,
+            exact_cert_by_lower_domain,
             cert_contexts,
             default_context,
         })
@@ -123,12 +133,11 @@ impl TlsCertificateManager {
 
     /// 根据请求的 SNI 域名动态查找匹配的 SslContext，支持精确域名与通配符域名匹配。
     pub fn find_context(&self, servername: &str) -> Option<&SslContext> {
-        // 1. 精确匹配(DNS 域名大小写不敏感:配置 Example.com、客户端 SNI example.com
-        //    必须命中同一证书,与下方通配符分支的 eq_ignore_ascii_case 一致)
-        if let Some((_, cert_id)) = self
-            .domain_to_cert
-            .iter()
-            .find(|(domain, _)| domain.eq_ignore_ascii_case(servername))
+        // 1. 精确匹配:小写化 key 直查 O(1)(DNS 域名大小写不敏感:配置
+        //    Example.com、客户端 SNI example.com 必须命中同一证书)。
+        if let Some(cert_id) = self
+            .exact_cert_by_lower_domain
+            .get(&servername.to_ascii_lowercase())
         {
             if let Some(ctx) = self.cert_contexts.get(cert_id) {
                 return Some(ctx);
