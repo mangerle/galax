@@ -375,4 +375,11 @@ impl LoginRateLimiter {
         let mut map = self.attempts.lock().unwrap();
         map.remove(username);
     }
+
+    /// 成功登录后清除该 IP 的失败记录:IP 桶只增不减时,共享出口 IP 下任一用户
+    /// 累计 20 次失败(如改密期反复输错)会把整个网段锁登录 5 分钟(可用性 DoS 面)。
+    pub(crate) fn clear_ip(&self, ip: &str) {
+        let mut map = self.ip_attempts.lock().unwrap();
+        map.remove(ip);
+    }
 }

@@ -303,6 +303,9 @@ pub async fn login_handler(
     match user {
         Some(u) if verify_password(&payload.password, &u.password_hash) => {
             state.login_limiter.clear(&payload.username);
+            if let Some(ip) = &client_ip {
+                state.login_limiter.clear_ip(ip);
+            }
             issue_login_response(&u.username, u.role, payload.remember, &state.jwt_secret)
         }
         // 用户不存在与密码错误返回相同消息,防止用户名枚举;
