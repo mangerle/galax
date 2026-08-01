@@ -166,6 +166,17 @@ impl Gateway {
         err_msg: &str,
     ) {
         if let Some(state) = mcp::get_mcp_state(ctx) {
+            // JSON-RPC 2.0 规定:对通知(无 id 的请求)不得回发任何响应。
+            // 成功路径(filter.rs)已按 is_notification 跳过包装,失败路径同样必须
+            // 遵守——回发 id:null 的错误对象会被规范客户端当协议错误处理。
+            if state.is_notification {
+                log::warn!(
+                    "MCP 通知类请求 [{:?}] 转发上游失败,按规范不回发错误响应: {err_msg}",
+                    state.request_id
+                );
+                let _ = respond_short_circuit(session, 202, "", None).await;
+                return;
+            }
             let err = galax_mcp::JsonRpcError::new(
                 state.request_id.clone(),
                 galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
