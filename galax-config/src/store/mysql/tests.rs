@@ -155,6 +155,18 @@ fn test_mask_mysql_url() {
         "mysql://localhost:3306/galax"
     );
     assert_eq!(mask_mysql_url("invalid_url"), "invalid_url");
+    // 查询串中的敏感参数值也必须遮盖
+    assert_eq!(
+        mask_mysql_url(
+            "mysql://root:123456@127.0.0.1:3306/galax?ssl-ca=/certs/ca.pem&password=leak"
+        ),
+        "mysql://******@127.0.0.1:3306/galax?ssl-ca=/certs/ca.pem&password=******"
+    );
+    // 无 userinfo 但查询串带凭据
+    assert_eq!(
+        mask_mysql_url("mysql://127.0.0.1:3306/galax?password=leak&charset=utf8"),
+        "mysql://127.0.0.1:3306/galax?password=******&charset=utf8"
+    );
 }
 
 #[tokio::test]

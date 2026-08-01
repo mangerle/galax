@@ -72,16 +72,47 @@ impl std::fmt::Debug for MysqlConfigStore {
     }
 }
 
-/// 脱敏 mysql:// 连接串中的用户信息段(用户名:密码),用于日志与系统信息展示,
-/// 防止凭证明文泄漏。用户信息以最后一个 '@' 为界(密码中可能含 '@')。
+/// 脱敏 mysql:// 连接串,用于日志与系统信息展示。
+///
+/// 遮盖 userinfo 段(用户名:密码)与查询串中的敏感键(password/passwd/pwd/secret/
+/// token/ssl-key 等)值;解析失败时原样返回(无法脱敏也比假装脱敏安全)。
+/// 用户信息以最后一个 '@' 为界(密码中可能含 '@'),交由 url crate 解析处理。
 pub fn mask_mysql_url(url: &str) -> String {
-    match url.split_once("://") {
-        Some((scheme, rest)) => match rest.rsplit_once('@') {
-            Some((_, after)) => format!("{scheme}://******@{after}"),
-            None => url.to_string(),
-        },
-        None => url.to_string(),
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        // 统一输出 `******@`:用户名与密码一并遮盖,不泄露是否存在密码
+        let _ = parsed.set_username("******");
+        let _ = parsed.set_password(None);
     }
+    // 遮盖查询串中的敏感键值(保留键名与其余参数,便于排障)
+    const SENSITIVE_KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "ssl-key",
+        "ssl_password",
+        "ssl-password",
+    ];
+    let masked_query: Vec<String> = parsed
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) if SENSITIVE_KEYS.contains(&key.to_ascii_lowercase().as_str()) => {
+                format!("{key}=******")
+            }
+            _ => pair.to_string(),
+        })
+        .collect();
+    if !masked_query.is_empty() {
+        parsed.set_query(Some(&masked_query.join("&")));
+    }
+    parsed.to_string()
 }
 
 impl MysqlConfigStore {
