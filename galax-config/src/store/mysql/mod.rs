@@ -182,6 +182,10 @@ impl MysqlConfigStore {
         let mut tx = pool.begin().await.context("开启配置读事务失败")?;
         let config = Self::load_config_inner(&mut tx).await?;
         tx.commit().await.context("提交配置读事务失败")?;
+        // 读取路径同样执行语义校验:File/Nacos 在 parse 后 fail-fast,MySQL 若跳过,
+        // 被手工 SQL/越权写入的非法配置(如 mcp upstream 悬空)会被直接交给数据面。
+        // 校验失败时上层(Poller/控制台)走既有错误路径,数据面保留旧配置。
+        config.validate().context("MySQL 配置语义校验失败")?;
         Ok(config)
     }
 
@@ -332,6 +336,8 @@ impl ConfigStore for MysqlConfigStore {
         Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_route_inner(id, &mut tx).await?;
         if !deleted {
+            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
+            tx.commit().await.context("提交配置写事务失败")?;
             return Ok(());
         }
         Self::bump_version(&mut tx).await?;
@@ -382,6 +388,8 @@ impl ConfigStore for MysqlConfigStore {
         Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_plugin_inner("global_plugins", name, &mut tx).await?;
         if !deleted {
+            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
+            tx.commit().await.context("提交配置写事务失败")?;
             return Ok(());
         }
         Self::bump_version(&mut tx).await?;
@@ -419,6 +427,8 @@ impl ConfigStore for MysqlConfigStore {
         }
         let deleted = Self::delete_service_inner(name, &mut tx).await?;
         if !deleted {
+            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
+            tx.commit().await.context("提交配置写事务失败")?;
             return Ok(());
         }
         Self::bump_version(&mut tx).await?;
@@ -441,6 +451,8 @@ impl ConfigStore for MysqlConfigStore {
         Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_certificate_inner(id, &mut tx).await?;
         if !deleted {
+            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
+            tx.commit().await.context("提交配置写事务失败")?;
             return Ok(());
         }
         Self::bump_version(&mut tx).await?;
@@ -463,6 +475,8 @@ impl ConfigStore for MysqlConfigStore {
         Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_domain_inner(host, &mut tx).await?;
         if !deleted {
+            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
+            tx.commit().await.context("提交配置写事务失败")?;
             return Ok(());
         }
         Self::bump_version(&mut tx).await?;
@@ -484,6 +498,56 @@ impl ConfigStore for MysqlConfigStore {
                     )
                 })?;
         validate_mcp_entity(&service, &path_prefix)?;
+        // 跨实体校验(全量路径由 validate_mcp 执行,行级路径补齐,防止制造
+        // File/Nacos 后端根本存不进去的非法配置):
+        // 1. upstream 剥前缀后必须在 services 表存在
+        if let Some(upstream) = &service.upstream {
+            let svc_name = galax_common::mcp::strip_upstream_prefix(upstream);
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM services WHERE name = ?)")
+                    .bind(svc_name)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .context("查询 services 存在性失败")?;
+            if !exists {
+                anyhow::bail!(
+                    "MCP 服务 [{}] 的 upstream [{}] 未在 services 段声明(剥前缀后为 [{}])",
+                    service.id,
+                    upstream,
+                    svc_name
+                );
+            }
+        }
+        // 2. base_path 与 path_prefix、表中其他行冲突检测
+        if let Some(bp) = &service.base_path {
+            let bp_trimmed = bp.trim_end_matches('/');
+            if !bp_trimmed.is_empty() {
+                galax_common::config::validate_mcp_base_path_against_prefix(
+                    &service.id,
+                    bp_trimmed,
+                    &path_prefix,
+                )?;
+                let others: Vec<(String, Option<String>)> =
+                    sqlx::query_as("SELECT id, base_path FROM mcp_services WHERE id <> ?")
+                        .bind(&service.id)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .context("查询既有 mcp_services 的 base_path 失败")?;
+                for (id_j, bp_j) in others {
+                    if let Some(bp_j) = bp_j {
+                        let bp_j_trimmed = bp_j.trim_end_matches('/');
+                        if !bp_j_trimmed.is_empty() {
+                            galax_common::config::validate_mcp_base_path_pair(
+                                &service.id,
+                                bp_trimmed,
+                                &id_j,
+                                bp_j_trimmed,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
         let is_new = Self::upsert_mcp_service_inner(&service, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;
@@ -495,6 +559,8 @@ impl ConfigStore for MysqlConfigStore {
         Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_mcp_service_inner(id, &mut tx).await?;
         if !deleted {
+            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
+            tx.commit().await.context("提交配置写事务失败")?;
             return Ok(());
         }
         Self::bump_version(&mut tx).await?;
@@ -503,6 +569,9 @@ impl ConfigStore for MysqlConfigStore {
     }
 
     async fn upsert_discovery_source(&self, source: DiscoveryConfig) -> Result<bool> {
+        // 实体级校验:旧实现零校验,空 id 源可经行级 API 持久化(空串 PK 第二次
+        // 写入走 ON DUPLICATE KEY UPDATE 静默覆盖首行),违反全量路径不变量。
+        galax_common::config::validate_discovery_source_entity(&source)?;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         Self::lock_config_meta(&mut tx).await?;
         let is_new = Self::upsert_discovery_source_inner(&source, &mut tx).await?;
@@ -516,6 +585,8 @@ impl ConfigStore for MysqlConfigStore {
         Self::lock_config_meta(&mut tx).await?;
         let deleted = Self::delete_discovery_source_inner(id, &mut tx).await?;
         if !deleted {
+            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
+            tx.commit().await.context("提交配置写事务失败")?;
             return Ok(());
         }
         Self::bump_version(&mut tx).await?;

@@ -454,42 +454,60 @@ fn validate_mcp(
     // 不得互相重复或互为前缀——否则 match_endpoint_custom 先遍历自定义 base_path
     // 再降级默认规则,位于 prefix 之下的 base_path 会遮蔽其他服务的默认端点
     // (如 base_path=/mcp-servers/foo 抢先匹配服务 foo 的 /mcp-servers/foo)。
+    // 具体规则抽为下方两个 pub 函数,与 MySQL 行级 CRUD 共用,避免逻辑漂移。
     for (i, (id_i, bp_i)) in base_paths.iter().enumerate() {
-        if *bp_i == prefix {
-            bail!(
-                "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 冲突",
-                id_i,
-                bp_i,
-                prefix
-            );
-        }
-        if bp_i.starts_with(&format!("{}/", prefix)) || prefix.starts_with(&format!("{}/", bp_i)) {
-            bail!(
-                "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 互为前缀,会遮蔽默认端点",
-                id_i,
-                bp_i,
-                prefix
-            );
-        }
+        validate_mcp_base_path_against_prefix(id_i, bp_i, prefix)?;
         for (id_j, bp_j) in base_paths.iter().skip(i + 1) {
-            if bp_i == bp_j {
-                bail!(
-                    "MCP 服务 [{}] 与 [{}] 的 base_path [{}] 重复",
-                    id_i,
-                    id_j,
-                    bp_i
-                );
-            }
-            if bp_i.starts_with(&format!("{}/", bp_j)) || bp_j.starts_with(&format!("{}/", bp_i)) {
-                bail!(
-                    "MCP 服务 [{}] 的 base_path [{}] 与 [{}] 的 [{}] 互为前缀,端点识别歧义",
-                    id_i,
-                    bp_i,
-                    id_j,
-                    bp_j
-                );
-            }
+            validate_mcp_base_path_pair(id_i, bp_i, id_j, bp_j)?;
         }
+    }
+    Ok(())
+}
+
+/// base_path 与全局 path_prefix 的冲突检测(全量 validate 与 MySQL 行级 CRUD 共用)。
+pub fn validate_mcp_base_path_against_prefix(
+    id: &str,
+    base_path: &str,
+    prefix: &str,
+) -> Result<()> {
+    if base_path == prefix {
+        bail!(
+            "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 冲突",
+            id,
+            base_path,
+            prefix
+        );
+    }
+    if base_path.starts_with(&format!("{prefix}/")) || prefix.starts_with(&format!("{base_path}/"))
+    {
+        bail!(
+            "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 互为前缀,会遮蔽默认端点",
+            id,
+            base_path,
+            prefix
+        );
+    }
+    Ok(())
+}
+
+/// 两个 MCP 服务 base_path 之间的冲突检测(全量 validate 与 MySQL 行级 CRUD 共用)。
+pub fn validate_mcp_base_path_pair(id_i: &str, bp_i: &str, id_j: &str, bp_j: &str) -> Result<()> {
+    if bp_i == bp_j {
+        bail!(
+            "MCP 服务 [{}] 与 [{}] 的 base_path [{}] 重复",
+            id_i,
+            id_j,
+            bp_i
+        );
+    }
+    if bp_i.starts_with(&format!("{bp_j}/")) || bp_j.starts_with(&format!("{bp_i}/")) {
+        bail!(
+            "MCP 服务 [{}] 的 base_path [{}] 与 [{}] 的 [{}] 互为前缀,端点识别歧义",
+            id_i,
+            bp_i,
+            id_j,
+            bp_j
+        );
     }
     Ok(())
 }
@@ -501,17 +519,24 @@ fn validate_mcp(
 fn validate_discovery_sources(sources: &[DiscoveryConfig]) -> Result<()> {
     let mut seen: HashSet<&str> = HashSet::with_capacity(sources.len());
     for src in sources {
-        let id = src.id();
-        if id.is_empty() {
-            bail!("发现源 id 不能为空");
+        validate_discovery_source_entity(src)?;
+        if !seen.insert(src.id()) {
+            bail!("发现源 id 重复: {}", src.id());
         }
-        if !seen.insert(id) {
-            bail!("发现源 id 重复: {}", id);
-        }
-        if let DiscoveryConfig::Nacos { server_addr, .. } = src {
-            if server_addr.trim().is_empty() {
-                bail!("发现源 [{}] 的 Nacos server_addr 不能为空", id);
-            }
+    }
+    Ok(())
+}
+
+/// 单条发现源的实体级校验:id 非空 + Nacos server_addr 非空。
+/// 抽出供 MySQL 行级 CRUD 复用——行级写入不得制造 File 后端存不进去的非法配置。
+pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> Result<()> {
+    let id = src.id();
+    if id.is_empty() {
+        bail!("发现源 id 不能为空");
+    }
+    if let DiscoveryConfig::Nacos { server_addr, .. } = src {
+        if server_addr.trim().is_empty() {
+            bail!("发现源 [{}] 的 Nacos server_addr 不能为空", id);
         }
     }
     Ok(())
