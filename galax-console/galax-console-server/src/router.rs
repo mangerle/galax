@@ -31,8 +31,8 @@ async fn security_headers(
 /// 构建控制台后台 API 路由及前端静态资源服务。
 ///
 /// 将公开路由（登录、首次初始化）与受保护路由（需 JWT 鉴权）分组，
-/// 用户管理路由额外要求 admin 角色。注入全局 AppState 并套用 CORS 跨域层
-/// 与嵌入式前端 SPA 路由。
+/// 用户管理/证书管理/系统信息路由额外要求 admin 角色。前端与 API 同源部署,
+/// 无需 CORS;安全响应头 layer 施加于全部端点(含 SPA fallback)。
 pub fn build_app_router(state: Arc<AppState>) -> Router {
     // 登录与首次初始化为公开路由，不经过认证中间件
     let public_router = Router::new()
