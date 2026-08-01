@@ -173,6 +173,7 @@ impl Gateway {
                     return Ok(true);
                 }
                 Err(e) => {
+                    // 错误详情只进日志,不回显给客户端(可能泄露内部实现细节)
                     error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
                     let route_id = ctx.route_id();
                     let method = session.req_header().method.as_str();
@@ -181,7 +182,7 @@ impl Gateway {
                     let err_json = GatewayErrorResponse::new_json(
                         None,
                         "Internal Server Error",
-                        &format!("网关内部插件执行失败: {}", e),
+                        "网关内部插件执行失败",
                     );
                     let _ = respond_short_circuit(session, 500, &err_json, None).await;
                     return Ok(true);
