@@ -24,10 +24,16 @@ pub struct RouteRegistry {
     fallbacks: Vec<FallbackEntry>,
 }
 
-/// 回退链条目。仅 catch-all 模式带 `prefix`,用于从请求路径截取 `{*path}` 参数。
+/// 回退链条目。
+///
+/// 树外的冲突路由没有 matchit 路径校验,评估时必须用 [`matches_fallback_path`]
+/// 对每条模式做路径约束,否则任意路径的请求都可能命中回退路由并被错误转发。
 struct FallbackEntry {
-    /// catch-all 模式的静态前缀(如 `/api`),用于提取 `{*path}` 参数;参数段路由为 None
+    /// catch-all 模式的静态前缀(如 `/api`),用于从请求路径截取 `{*path}` 参数;参数段路由为 None
     prefix: Option<String>,
+    /// 该条目的路径模式列表(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`),
+    /// 评估时按 OR 语义做路径约束。
+    paths: Vec<String>,
     chain: RouteChain,
 }
 
@@ -105,9 +111,11 @@ impl RouteRegistry {
                         };
                         for bare_path in candidates {
                             if router.insert(&bare_path, chain.clone()).is_err() {
-                                // 与已有精确路由冲突:转入回退链,按 order 竞争
+                                // 与已有精确路由冲突:转入回退链,按 order 竞争。
+                                // 路径约束沿用原 catch-all 模式(/api/{*path} 覆盖 /api 与 /api/)。
                                 fallbacks.push(FallbackEntry {
                                     prefix: Some(bare.clone()),
+                                    paths: vec![path.clone()],
                                     chain: chain.clone(),
                                 });
                             }
@@ -126,7 +134,11 @@ impl RouteRegistry {
                     } else {
                         None
                     };
-                    fallbacks.push(FallbackEntry { prefix, chain });
+                    fallbacks.push(FallbackEntry {
+                        prefix,
+                        paths: vec![path.clone()],
+                        chain,
+                    });
                 }
             }
         }
@@ -182,7 +194,14 @@ impl RouteRegistry {
         //    全部失败(如 GET 路由与 POST 路由分属不同路径模式)时,回溯评估回退链,
         //    按最小 order 升序,首个断言命中的路由胜出。避免谓词不匹配直接 404 不回
         //    落到 catch-all 链。
+        //
+        //    树外的冲突路由没有 matchit 路径校验,这里必须先做路径模式约束:
+        //    matches_predicates 只校验 method/header/host/query,不做路径约束,
+        //    否则任意路径的请求都会命中回退路由,被静默转发到错误上游。
         for entry in &self.fallbacks {
+            if !entry.paths.iter().any(|p| matches_fallback_path(path, p)) {
+                continue;
+            }
             for route in &entry.chain.routes {
                 let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
                     query_str.and_then(|qs| parse_query_param(qs, q_name))
@@ -210,6 +229,34 @@ impl RouteRegistry {
     /// 获取所有的路由列表。
     pub fn routes(&self) -> &HashMap<String, Arc<Route>> {
         &self.routes
+    }
+}
+
+/// 回退链路径模式匹配:判断请求路径是否落在某条 matchit 风格模式的范围内。
+///
+/// 树外的冲突路由没有 matchit 校验,此为回退链的路径约束:
+/// - `{*path}` 结尾 → catch-all:路径等于前缀或以前缀 + `/` 开头(覆盖裸前缀本身)
+/// - 含 `{param}` → 参数模式:段数一致且静态段逐一相等
+/// - 其余 → 静态精确匹配
+fn matches_fallback_path(path: &str, pattern: &str) -> bool {
+    if let Some(rest) = pattern.strip_suffix("{*path}") {
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            return true; // 根级 catch-all
+        }
+        path == rest || path.starts_with(&format!("{rest}/"))
+    } else if pattern.contains('{') {
+        let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+        let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if pat_segs.len() != path_segs.len() {
+            return false;
+        }
+        pat_segs
+            .iter()
+            .zip(path_segs.iter())
+            .all(|(p, a)| (p.starts_with('{') && p.ends_with('}')) || p == a)
+    } else {
+        path == pattern
     }
 }
 
@@ -459,6 +506,46 @@ mod tests {
         // 解码后不匹配
         let matched = registry.match_route("/api/x", "GET", Some("env=a%2Bb"), |_| None);
         assert!(matched.is_none());
+    }
+
+    #[test]
+    fn test_fallback_path_constraint_prevents_cross_route_matching() {
+        // 回归:回退链条目必须受路径模式约束——树外的冲突路由没有 matchit 校验,
+        // 若不加约束,任意路径(如 /other/x)的请求都会命中回退路由被错误转发。
+        let mut param_def = RouteDefinition::new("param-get", "lb://a");
+        param_def.predicates = Predicates {
+            path: Some(vec!["/user/{id}".to_string()]),
+            method: Some(vec!["GET".to_string()]),
+            ..Default::default()
+        };
+        let mut catch_def = RouteDefinition::new("catch-post", "lb://b");
+        catch_def.predicates = Predicates {
+            path: Some(vec!["/user/**".to_string()]),
+            method: Some(vec!["POST".to_string()]),
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
+
+        // /user/123 POST:树命中 {id} 链(GET 谓词失败) -> 回退到 /user/** POST 链 ✅
+        let (route, _) = registry
+            .match_route("/user/123", "POST", None, |_| None)
+            .expect("谓词失败应回落到 catch-all 链");
+        assert_eq!(route.id, "catch-post");
+
+        // /other/x POST:不满足任何回退条目的路径模式,必须 404(不得命中 /user/**)
+        assert!(
+            registry
+                .match_route("/other/x", "POST", None, |_| None)
+                .is_none(),
+            "回退链不得对路径模式外的请求放行"
+        );
+        // /user/a/b DELETE:路径符合但两链谓词都失败 -> None
+        assert!(
+            registry
+                .match_route("/user/a/b", "DELETE", None, |_| None)
+                .is_none(),
+            "路径符合但谓词失败应 404"
+        );
     }
 
     #[test]
