@@ -63,10 +63,39 @@ impl GatewayPluginWithConfig for RedirectPlugin {
                 "重定向状态码必须为 3xx 范围，例如 301, 302, 307, 308"
             ));
         }
+        // 构建期校验 Location 为合法 Header 值:含 CR/LF 等控制字符的配置
+        // 若留到运行期,响应头会被静默丢弃,重定向直接失效
+        http::HeaderValue::from_str(&config.location)
+            .map_err(|e| anyhow::anyhow!("Location 头值非法(不能包含 CR/LF 等控制字符): {e}"))?;
         Ok(Arc::new(RedirectPlugin::new(status, config.location)))
     }
 }
 
 inventory::submit! {
     &AutoPluginCreator::<RedirectPlugin>::new("Redirect") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_crlf_in_location() {
+        // 含 CR/LF 的 Location 运行期会被静默丢弃,构建期必须拒绝
+        let config = RedirectConfig {
+            status: Some(302),
+            location: "http://example.com/\r\nX-Evil: 1".to_string(),
+        };
+        assert!(RedirectPlugin::create_with_config(config).is_err());
+    }
+
+    #[test]
+    fn accepts_normal_location() {
+        let config = RedirectConfig {
+            status: None,
+            location: "https://example.com/path?from=gw".to_string(),
+        };
+        let plugin = RedirectPlugin::create_with_config(config).expect("合法 Location 应通过");
+        assert_eq!(plugin.name(), "Redirect");
+    }
 }
