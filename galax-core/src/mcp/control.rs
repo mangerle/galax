@@ -135,7 +135,7 @@ impl McpControlPlane {
 
     /// Streamable HTTP POST 处理
     async fn handle_streamable_post(
-        _gateway: &crate::Gateway,
+        gateway: &crate::Gateway,
         session: &mut Session,
         ctx: &mut GatewayCtx,
         mcp_registry: &galax_mcp::McpRegistry,
@@ -170,6 +170,21 @@ impl McpControlPlane {
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .map(String::from);
+
+        // 提供了 mcp-session-id 时校验会话存在性(2025-03-26 规范:未知会话应 404),
+        // 与 SSE POST 路径行为一致;未提供视为新会话,允许建立。
+        if let Some(sid) = &session_id
+            && gateway.session_registry.get(sid).is_none()
+        {
+            let err = crate::GatewayErrorResponse::new_json(
+                None,
+                "NotFound",
+                &format!("MCP 会话不存在或已断开: {sid}"),
+            );
+            ctx.short_circuited = true;
+            let _ = crate::respond_short_circuit(session, 404, &err, None).await;
+            return Ok(true);
+        }
 
         let (request, mut state) =
             match Self::read_jsonrpc(session, ctx, service_name, session_id).await? {
