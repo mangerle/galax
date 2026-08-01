@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use pingora::proxy::Session;
 use serde::Deserialize;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -139,7 +139,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
     async fn request_filter(
         &self,
         session: &mut Session,
-        _ctx: &mut GatewayCtx,
+        ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         let headers = &session.req_header().headers;
 
@@ -167,8 +167,18 @@ impl GatewayPlugin for ApiSignaturePlugin {
         };
 
         // 4. 零分配材料拼接：逐段 update 代替 format! 的临时堆分配
-        // 签名材料拼装规则：AppKey + "\n" + Timestamp + "\n" + Path + "\n" + QueryString(若有)
-        let req_uri = &session.req_header().uri;
+        // 签名材料拼装规则(v2,见 docs/plugin_usage.md):
+        //   AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n"
+        //   + Path + "\n" + QueryString(若有) + [ "\n" + X-Body-Sha256(若有) ]
+        // 覆盖 HTTP 方法 / Host / 请求体摘要,防止换方法重放、跨域重放与篡改 body。
+        let req_header = session.req_header();
+        let req_uri = &req_header.uri;
+        let body_sha256 = req_header
+            .headers
+            .get("X-Body-Sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
             Ok(m) => m,
             Err(e) => {
@@ -184,9 +194,24 @@ impl GatewayPlugin for ApiSignaturePlugin {
         mac.update(b"\n");
         mac.update(timestamp_str.as_bytes());
         mac.update(b"\n");
+        mac.update(req_header.method.as_str().as_bytes());
+        mac.update(b"\n");
+        mac.update(
+            req_header
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        mac.update(b"\n");
         mac.update(req_uri.path().as_bytes());
         mac.update(b"\n");
         mac.update(req_uri.query().unwrap_or("").as_bytes());
+        if let Some(h) = body_sha256 {
+            mac.update(b"\n");
+            mac.update(h.as_bytes());
+        }
 
         // 5. hex 解码客户端签名到栈上 [u8; 32]
         let decoded_sig = match decode_signature(signature, app_key) {
@@ -206,6 +231,56 @@ impl GatewayPlugin for ApiSignaturePlugin {
             ));
         }
 
+        // 7. 客户端声明了 X-Body-Sha256:初始化流式哈希器,
+        //    在 request_body_filter 结束块时校验实际请求体摘要一致。
+        if body_sha256.is_some() {
+            ctx.request_body_hasher = Some(sha2::Sha256::new());
+        }
+
+        Ok(PluginAction::Continue)
+    }
+
+    async fn request_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        use sha2::Digest;
+
+        let Some(hasher) = ctx.request_body_hasher.as_mut() else {
+            return Ok(PluginAction::Continue);
+        };
+        if let Some(b) = body.as_ref() {
+            hasher.update(b.as_ref());
+        }
+        if end_of_stream {
+            let hasher = ctx
+                .request_body_hasher
+                .take()
+                .expect("end 时 hasher 必存在");
+            let digest = hasher.finalize();
+            let actual = digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let declared = session
+                .req_header()
+                .headers
+                .get("X-Body-Sha256")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or("");
+            if !actual.eq_ignore_ascii_case(declared) {
+                log::warn!("ApiSignature 插件拦截: 请求体摘要不匹配 [app_key 已验签通过]");
+                return Ok(PluginAction::reject(
+                    401,
+                    "Unauthorized",
+                    "请求体摘要与 X-Body-Sha256 不一致,请求体被篡改",
+                ));
+            }
+        }
         Ok(PluginAction::Continue)
     }
 }

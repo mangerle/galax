@@ -33,6 +33,7 @@ impl ProxyHttp for Gateway {
             protocol_state: None,
             request_body_bytes: 0,
             response_body_bytes: 0,
+            request_body_hasher: None,
         }
     }
 

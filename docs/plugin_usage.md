@@ -457,6 +457,25 @@
 | `X-App-Key` | 应用标识,用于在 `app_secrets` 中查找对应密钥。 |
 | `X-Signature` | 客户端计算出的签名(十六进制小写)。 |
 | `X-Timestamp` | 请求时间戳(Unix 秒)。 |
+| `X-Body-Sha256`(可选) | 请求体 SHA-256 摘要(hex 小写)。提供时纳入签名材料,网关在请求体读取完成后校验实际摘要,防请求体篡改。 |
+
+**签名材料拼装规则**
+
+客户端须按以下顺序拼接字符串,使用 `HMAC-SHA256` 以 AppSecret 为密钥计算,输出**十六进制小写**:
+
+```
+AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + QueryString
+```
+
+- `Method`:HTTP 方法(如 `GET`、`POST`),大写原样。
+- `Host`:请求头 `Host` 值(缺失为空串)。
+- `Path`:请求路径(不含 query)。
+- `QueryString`:查询字符串,无则空串。
+- 若携带 `X-Body-Sha256`,在 QueryString 后追加 `"\n" + <X-Body-Sha256 值>`。
+- 签名比较时大小写不敏感。
+
+> ⚠️ 协议 v2 破坏性变更:签名材料从 `AppKey + Timestamp + Path + QueryString`
+> 扩展为含 Method/Host(及可选 Body 摘要),旧客户端需同步升级,否则签名校验将 401。
 
 **配置参数**
 
@@ -470,11 +489,14 @@
 客户端须按以下顺序拼接字符串,使用 `HMAC-SHA256` 以 AppSecret 为密钥计算,输出**十六进制小写**:
 
 ```
-AppKey + "\n" + Timestamp + "\n" + Path + "\n" + QueryString
+AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + QueryString
 ```
 
+- `Method`:HTTP 方法(如 `GET`、`POST`),大写原样。
+- `Host`:请求头 `Host` 值(缺失为空串)。
 - `Path`:请求路径(不含 query)。
 - `QueryString`:查询字符串,无则空串。
+- 若携带 `X-Body-Sha256`,在 QueryString 后追加 `"\n" + <X-Body-Sha256 值>`。
 - 签名比较时大小写不敏感。
 
 **配置示例**

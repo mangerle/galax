@@ -41,6 +41,9 @@ pub struct GatewayCtx {
     /// 已读取的下游请求体字节数(请求级),供 body 大小限制插件在
     /// [`request_body_filter`](crate::GatewayPlugin::request_body_filter) 流式累计。
     pub request_body_bytes: u64,
+    /// ApiSignature 等插件的流式请求体哈希器:声明了 `X-Body-Sha256` 时在
+    /// `request_filter` 初始化,`request_body_filter` 逐块更新,结束块时校验摘要。
+    pub request_body_hasher: Option<sha2::Sha256>,
     /// 已读取的上游响应体字节数(请求级),供 body 大小限制插件在
     /// [`response_body_filter`](crate::GatewayPlugin::response_body_filter) 流式累计。
     pub response_body_bytes: u64,
