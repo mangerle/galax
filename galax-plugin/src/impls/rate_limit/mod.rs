@@ -196,20 +196,22 @@ impl GatewayPlugin for RateLimitPlugin {
             self.evict_idle(now);
         }
 
-        // 使用 DashMap 分片互斥读写锁获取/插入 Entry，不同 Shard 互不阻塞
+        // 使用 DashMap 分片互斥读写锁获取/插入 Entry，不同 Shard 互不阻塞。
+        // entry() + or_insert_with 原子插入:同一新 key 的并发首请求不会各自创建
+        // 满桶互相覆盖(旧实现 get_mut 失败后 insert,后写覆盖先写,超放行容量×2)。
         let limiter = if let Some(mut entry) = self.entries.get_mut(key.as_ref()) {
             entry.last_access = now;
             entry.limiter.clone()
         } else {
-            let new_limiter = self.template.new_instance();
-            self.entries.insert(
-                key.into_owned(),
-                Entry {
-                    limiter: new_limiter.clone(),
+            let mut entry = self
+                .entries
+                .entry(key.into_owned())
+                .or_insert_with(|| Entry {
+                    limiter: self.template.new_instance(),
                     last_access: now,
-                },
-            );
-            new_limiter
+                });
+            entry.last_access = now;
+            entry.limiter.clone()
         };
 
         let decision = limiter.try_acquire();
