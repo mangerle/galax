@@ -38,11 +38,17 @@ impl Gateway {
                         is_tls,
                         protocol,
                     } => (service_name, Some(is_tls), Some(protocol)),
-                    _ => (
-                        galax_mcp::strip_upstream_prefix(&raw_service_name).to_string(),
-                        None,
-                        None,
-                    ),
+                    // 无 scheme 的裸服务名:回退 services 段配置
+                    _ if !raw_service_name.contains("://") => {
+                        (raw_service_name.to_string(), None, None)
+                    }
+                    // Direct(http://backend:8080 等):MCP upstream 只支持
+                    // lb:// 前缀或裸服务名。若静默按服务名继续,select_lb_peer
+                    // 会对不存在的服务建空 LB → 503,错误难排查。
+                    UpstreamTarget::Direct { .. } => {
+                        return Err(pingora::Error::new_str("McpUpstreamMustBeLbService"));
+                    }
+                    UpstreamTarget::Mcp => unreachable!("MCP upstream 不会是 mcp://"),
                 };
             // clone 出 service_timeout(owned):避免跨下方 select_lb_peer 的 await 持有
             // base_config 的 ArcSwap guard(guard 非 Send,跨 await 会破坏 future 的 Send 性)。
