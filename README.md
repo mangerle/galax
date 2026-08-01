@@ -23,7 +23,8 @@
 - 🤖 **原生 MCP 网关与 OpenAPI 自动生成**：内置 Model Context Protocol（MCP）原生网关支持，自动解析 Swagger 2.0 / OpenAPI 3.0 规范并动态转换为 MCP Tools 工具集；支持远程 OpenAPI 规范定时自动刷新与开关控制（`refresh_interval: 0` 即可关闭轮询）。
 - 🔗 **WebSocket 代理**：基于 Pingora 原生透传能力，支持 `lb:ws://`、`ws://`、`wss://`、`lb:wss://` 四种上游协议；握手前插件链（鉴权、限流、灰度）完整生效，升级后连接自动进入双向字节流桥接，并提供协议感知的三级超时管理。
 - 📊 **运维可观测性**：内置独立管理端口，提供 `/live` `/ready` `/health` 健康检查端点与 `/metrics` Prometheus 指标暴露；核心引擎在请求生命周期四切面埋点，采集请求计数、耗时分布、上游错误及活跃连接等运行时指标。
-- 💻 **可视化控制台 (Galax Console)**：内置开箱即用的 Vue 3 + Ant Design Vue 控制台，支持路由、插件、服务发现与证书的可视化配置；支持二进制编译期嵌入（`embed`）与本地磁盘托管两种模式。
+- 💻 **可视化控制台 (Galax Console)**：内置开箱即用的 Vue 3 + Ant Design Vue 控制台，支持路由、插件、服务发现与证书的可视化配置；基于 JWT 认证与角色权限（admin/user 分离）；支持二进制编译期嵌入（`embed`）与本地磁盘托管两种模式，可选 TLS 监听。
+- 🔐 **传输安全**：下游 HTTPS（含 SNI 动态证书）、上游 `lbs://`/`wss://`/`h2://` TLS 语义、控制台可选 HTTPS，以及远程 OpenAPI 拉取的 SSRF 防护。
 
 ---
 
@@ -176,12 +177,16 @@ npm run build
 
 ### 4.3.2 控制台服务启动
 
+控制台作为网关的内嵌服务随网关一起运行(在 `gateway.yaml` 中配置 `console.enabled: true`
+并设置 `console.jwt_secret` 后,网关启动即监听 `9001` 端口):
+
 ```bash
-# 打包并运行控制台服务 (默认在 9001 端口监听)
-cargo run --package galax-console
+cargo run --package galax
 ```
 
-通过浏览器访问 `http://localhost:9001` 即可打开控制台图形界面。
+通过浏览器访问 `http://localhost:9001` 即可打开控制台图形界面。首次访问会引导设置管理员
+账号(基于 JWT 认证);生产部署建议在 `gateway.yaml` 的 `console` 段配置 `tls_cert` /
+`tls_key` 启用 HTTPS,或经反向代理终结 TLS。
 
 ---
 
