@@ -1,7 +1,7 @@
 mod balancers;
 mod health_check;
-mod metrics;
 pub mod load_balancer;
+mod metrics;
 pub mod registry;
 
 pub use load_balancer::{LbPolicy, LoadBalancer, ServiceLoadBalancer};

@@ -153,8 +153,7 @@ impl Gateway {
                 let _ = respond_short_circuit(session, 200, &err_body, None).await;
             }
         } else {
-            let err_body =
-                GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", err_msg);
+            let err_body = GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", err_msg);
             let _ = respond_short_circuit(session, status_code, &err_body, None).await;
         }
     }

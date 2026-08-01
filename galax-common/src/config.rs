@@ -671,7 +671,10 @@ mod tests {
         // 空 password_hash -> 拒绝
         let err = validate_users(&[user("admin", UserRole::Admin, "")])
             .expect_err("空 password_hash 应拒绝");
-        assert!(format!("{err:?}").contains("password_hash"), "实际: {err:?}");
+        assert!(
+            format!("{err:?}").contains("password_hash"),
+            "实际: {err:?}"
+        );
         // 非 argon2 前缀(如误填明文) -> 拒绝
         let err = validate_users(&[user("admin", UserRole::Admin, "plaintext123")])
             .expect_err("非 argon2 的 password_hash 应拒绝");

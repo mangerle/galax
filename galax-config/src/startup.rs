@@ -911,7 +911,9 @@ mod tests {
         cfg.console.port = 9001;
         // 含空格与非法字符,非合法 base64
         cfg.console.jwt_secret = "not valid base64 !!!".to_string();
-        let err = cfg.validate().expect_err("非法 base64 的 jwt_secret 应校验失败");
+        let err = cfg
+            .validate()
+            .expect_err("非法 base64 的 jwt_secret 应校验失败");
         assert!(
             format!("{err:?}").contains("base64"),
             "期望错误信息提示 base64,实际: {err:?}"
@@ -925,7 +927,9 @@ mod tests {
         cfg.console.port = 9001;
         // 合法 base64 但解码后仅 9 字节(<32)
         cfg.console.jwt_secret = "0123456789ab".to_string();
-        let err = cfg.validate().expect_err("解码后 <32 字节的 jwt_secret 应校验失败");
+        let err = cfg
+            .validate()
+            .expect_err("解码后 <32 字节的 jwt_secret 应校验失败");
         assert!(
             format!("{err:?}").contains("32"),
             "期望错误信息提示长度不足,实际: {err:?}"

@@ -266,12 +266,8 @@ impl Gateway {
             self.global_timeouts.write,
             false,
         ));
-        peer.options.idle_timeout = resolve_idle_timeout(
-            None,
-            service_timeout,
-            self.global_timeouts.idle,
-            false,
-        );
+        peer.options.idle_timeout =
+            resolve_idle_timeout(None, service_timeout, self.global_timeouts.idle, false);
         peer.options.tcp_keepalive = resolve_tcp_keepalive(
             None,
             service_timeout,

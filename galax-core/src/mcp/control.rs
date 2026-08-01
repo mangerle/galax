@@ -455,5 +455,4 @@ impl McpControlPlane {
 
         Ok(Some((request, state)))
     }
-
 }

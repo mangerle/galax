@@ -131,8 +131,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
 
     /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
     async fn dispose(&self) -> Result<()> {
-        let subscribed =
-            std::mem::take(&mut *self.subscribed.lock());
+        let subscribed = std::mem::take(&mut *self.subscribed.lock());
         if subscribed.is_empty() {
             return Ok(());
         }

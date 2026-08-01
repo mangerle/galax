@@ -253,11 +253,7 @@ impl ConfigStore for FileConfigStore {
     async fn load_config(&self) -> Result<DynamicConfig> {
         // 首次调用复用 new 阶段 watcher 已解析的结果(一次性缓存),消除启动期第二次 YAML 解析。
         // take() 后缓存清空,后续调用(事件驱动的全量恢复 / 控制台查询)照常读文件。
-        if let Some(cached) = self
-            .initial_cache
-            .lock()
-            .take()
-        {
+        if let Some(cached) = self.initial_cache.lock().take() {
             return Ok(cached);
         }
         // 同步 I/O 直接调用即可,数量级极小(单进程本地文件),无需 spawn_blocking

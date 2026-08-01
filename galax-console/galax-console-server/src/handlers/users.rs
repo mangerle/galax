@@ -118,7 +118,11 @@ pub async fn update_user(
                 .ok_or_else(|| NotFoundErr(format!("用户 [{}] 不存在", target)))?;
             // 若将最后一个 admin 降级为 user,拒绝(至少保留一个 admin)。
             if role == Some(UserRole::User) && cfg.users[idx].role == UserRole::Admin {
-                let admin_count = cfg.users.iter().filter(|u| u.role == UserRole::Admin).count();
+                let admin_count = cfg
+                    .users
+                    .iter()
+                    .filter(|u| u.role == UserRole::Admin)
+                    .count();
                 if admin_count <= 1 {
                     return Err(ConflictErr("至少保留一个 admin 角色用户".to_string()).into());
                 }
@@ -165,7 +169,11 @@ pub async fn delete_user(
                 .ok_or_else(|| NotFoundErr(format!("用户 [{}] 不存在", target)))?;
             // 若被删用户是最后一个 admin,拒绝(至少保留一个 admin)。
             if cfg.users[idx].role == UserRole::Admin {
-                let admin_count = cfg.users.iter().filter(|u| u.role == UserRole::Admin).count();
+                let admin_count = cfg
+                    .users
+                    .iter()
+                    .filter(|u| u.role == UserRole::Admin)
+                    .count();
                 if admin_count <= 1 {
                     return Err(ConflictErr("至少保留一个 admin 角色用户".to_string()).into());
                 }

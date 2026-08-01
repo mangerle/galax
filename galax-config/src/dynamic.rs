@@ -12,8 +12,7 @@ pub use galax_common::{
 /// 本函数因依赖 `serde_yaml` 反序列化,留在 `galax-config`(配置语义层),不下沉到
 /// `galax-common`--避免基础类型 crate 引入 `serde_yaml` 依赖。
 pub fn parse_dynamic_config(content: &str) -> Result<DynamicConfig> {
-    let config: DynamicConfig =
-        serde_yaml::from_str(content).context("解析动态配置内容失败")?;
+    let config: DynamicConfig = serde_yaml::from_str(content).context("解析动态配置内容失败")?;
     config.validate().context("动态配置语义校验失败")?;
     Ok(config)
 }

@@ -159,7 +159,11 @@ async fn refresh_one_service(
     exclude: Vec<String>,
     refresh_interval: u64,
 ) {
-    log::info!("开始定时拉取远程 MCP 服务 [{}] OpenAPI 规范: {}", service_id, url);
+    log::info!(
+        "开始定时拉取远程 MCP 服务 [{}] OpenAPI 规范: {}",
+        service_id,
+        url
+    );
     let location = galax_config::OpenapiLocation::Remote {
         url: url.clone(),
         refresh_interval,
@@ -176,20 +180,13 @@ async fn refresh_one_service(
             return;
         }
         Err(e) => {
-            log::error!(
-                "定时拉取任务 spawn_blocking 失败 [{}]: {:?}",
-                service_id,
-                e
-            );
+            log::error!("定时拉取任务 spawn_blocking 失败 [{}]: {:?}", service_id, e);
             return;
         }
     };
     match galax_mcp::openapi::parse_openapi(&content, &include, &exclude) {
         Ok(tools) => {
-            log::info!(
-                "拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范",
-                service_id
-            );
+            log::info!("拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范", service_id);
             gateway.update_mcp_service_tools(&service_id, tools);
         }
         Err(e) => {

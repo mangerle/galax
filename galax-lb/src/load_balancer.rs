@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
 use galax_discovery::ServiceInstance;
+use parking_lot::Mutex;
 
 use crate::health_check::HealthState;
 use pingora_load_balancing::health_check::HealthCheck;
@@ -215,9 +215,7 @@ impl ServiceLoadBalancer {
                     .collect();
                 self.health_map.store(Arc::new(new_map));
 
-                *self
-                    .health_checker
-                    .lock() = Some(new_checker);
+                *self.health_checker.lock() = Some(new_checker);
                 self.health_enabled.store(true, Ordering::Relaxed);
                 self.health_interval_secs
                     .store(cfg.interval_secs, Ordering::Relaxed);
@@ -234,9 +232,7 @@ impl ServiceLoadBalancer {
             }
             None => {
                 self.health_enabled.store(false, Ordering::Relaxed);
-                *self
-                    .health_checker
-                    .lock() = None;
+                *self.health_checker.lock() = None;
 
                 let instances = self.all_instances();
                 self.healthy_instances.store(instances.clone());
@@ -253,19 +249,14 @@ impl ServiceLoadBalancer {
         use pingora_load_balancing::Backend;
         use pingora_load_balancing::health_check::HealthCheck;
 
-        let checker_opt = self
-            .health_checker
-            .lock()
-            .clone();
+        let checker_opt = self.health_checker.lock().clone();
         let Some(checker) = checker_opt else { return };
 
         // 按服务级间隔控制：未到时间则跳过本轮检查（单调时钟 Instant 防 NTP 调时影响）
         let now = std::time::Instant::now();
         let interval = Duration::from_secs(self.health_interval_secs.load(Ordering::Relaxed));
         {
-            let mut last_guard = self
-                .last_health_check_at
-                .lock();
+            let mut last_guard = self.last_health_check_at.lock();
             if let Some(last) = *last_guard {
                 if now.duration_since(last) < interval {
                     return;

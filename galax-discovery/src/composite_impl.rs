@@ -109,10 +109,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     let outcome = match res {
                         Ok(Ok(instances)) => Ok(instances),
                         Ok(Err(e)) => Err(e),
-                        Err(_) => Err(anyhow::anyhow!(
-                            "拉取超时({:?})",
-                            INSTANCE_FETCH_TIMEOUT
-                        )),
+                        Err(_) => Err(anyhow::anyhow!("拉取超时({:?})", INSTANCE_FETCH_TIMEOUT)),
                     };
                     (id, name, outcome)
                 }
