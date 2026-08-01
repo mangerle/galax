@@ -222,6 +222,24 @@ impl LoadBalancerRegistry {
         }
         log::info!("已成功为服务 [service={}] 注册事件监听器", service_name);
 
+        // 订阅完成后复核:初始化期间若该服务已被策略驱逐(cells 移除),本 LB 是
+        // 按旧策略构建的孤儿——其订阅回调持有本 LB 的 Arc 被保活,每次推送都做
+        // 无意义刷新;Nacos 侧 unsubscribe 先于 subscribe 完成时幂等返回,
+        // 不会注销这条刚注册的监听(无法自愈)。此处注销刚注册的订阅并返回 Err,
+        // 使 get_or_init 结果不进入热路径,下次请求按新策略重新懒加载。
+        if !self.cells.contains_key(service_name) {
+            log::warn!(
+                "服务 [{}] 在初始化期间已被策略驱逐,注销刚注册的订阅并放弃本次构建",
+                service_name
+            );
+            if let Err(e) = client_clone.unsubscribe(service_name).await {
+                log::warn!("注销被驱逐服务 [{}] 的订阅失败: {:?}", service_name, e);
+            }
+            return Err(anyhow::anyhow!(
+                "服务 [{service_name}] 在初始化期间已被策略驱逐"
+            ));
+        }
+
         Ok(lb)
     }
 
