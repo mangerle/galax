@@ -334,7 +334,10 @@ const showConfigureDrawer = (plugin: any) => {
     defaultYaml = ''; // ApiKey 由独立的 ApiKeyForm 组件自管默认值
   } else if (plugin.name === 'BasicAuth') {
     defaultYaml = ''; // BasicAuth 由独立的 BasicAuthForm 组件自管默认值
+  } else if (plugin.name === 'CanarySplit' || plugin.name === 'TrafficColoration' || plugin.name === 'FaultInjection') {
+    defaultYaml = ''; // 由独立 Form 组件自管默认值(空配置时 emit 默认 YAML)
   } else {
+    // 仅未定义表单的「自定义插件」才给占位提示配置
     defaultYaml = `config:\n  key: value`;
   }
 
@@ -422,7 +425,9 @@ const handleConfigSubmit = async () => {
     fetchPlugins();
   } catch (error) {
     console.error(error);
-    message.error('保存全局策略配置失败');
+    // 后端保存前预检会返回 400 + 具体原因(如插件配置缺必填字段),透传给用户
+    const detail = (error as any)?.response?.data?.message;
+    message.error(detail ? `保存全局策略配置失败: ${detail}` : '保存全局策略配置失败');
   }
 };
 

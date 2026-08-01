@@ -413,6 +413,26 @@
                 <CanarySplitForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- Mock -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'Mock'">
+                <MockForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
+              <!-- Jwt -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'Jwt'">
+                <JwtForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
+              <!-- ApiKey -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'ApiKey'">
+                <ApiKeyForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
+              <!-- BasicAuth -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'BasicAuth'">
+                <BasicAuthForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
@@ -742,6 +762,10 @@ import * as jsYaml from 'js-yaml';
 import FaultInjectionForm from '../plugin/components/FaultInjectionForm.vue';
 import TrafficColorationForm from '../plugin/components/TrafficColorationForm.vue';
 import CanarySplitForm from '../plugin/components/CanarySplitForm.vue';
+import MockForm from '../plugin/components/MockForm.vue';
+import JwtForm from '../plugin/components/JwtForm.vue';
+import ApiKeyForm from '../plugin/components/ApiKeyForm.vue';
+import BasicAuthForm from '../plugin/components/BasicAuthForm.vue';
 
 const loading = ref(false);
 const expandedRowKeys = ref<string[]>([]);
@@ -1001,6 +1025,8 @@ const showRoutePluginConfigDrawer = (plugin: any) => {
     defaultYaml = `header_name: X-Request-ID\nalgorithm: uuid`;
   } else if (plugin.name === 'BodySizeLimit') {
     defaultYaml = `max_request_size: 1048576\nmax_response_size: 10485760`;
+  } else if (plugin.name === 'CanarySplit') {
+    defaultYaml = `meta_key: version\nmeta_value: 2.0.0\nweight: 5.0\nauto_fallback: true`;
   }
 
   routePluginConfigDrawer.value.configYaml = plugin.configYaml || defaultYaml;
@@ -1108,6 +1134,11 @@ const syncRpcFormToYaml = () => {
       max_request_size: rpcSizeLimitFormState.max_request_size,
       max_response_size: rpcSizeLimitFormState.max_response_size,
     };
+  } else {
+    // 不在内建表单状态列表内的插件(CanarySplit/TrafficColoration/
+    // FaultInjection/Jwt 等)由各自 Form 组件通过 v-model 直接维护 configYaml:
+    // 直接返回,严禁用空对象覆盖用户已填写的配置(否则保存时配置被重置为 {} 提交)。
+    return;
   }
   try {
     routePluginConfigDrawer.value.configYaml = jsYaml.dump(obj, { indent: 2 });
@@ -1117,6 +1148,13 @@ const syncRpcFormToYaml = () => {
 
 // YAML → 表单同步
 const syncRpcYamlToForm = (yamlStr: string, pluginName: string) => {
+  // 空配置(未配置过的插件)视为有效,跳过 jsYaml.load:js-yaml 对空字符串
+  // 会抛 "expected a document, but the input is empty",误报语法错误。
+  // 各独立 Form 组件(v-model)在空配置时会自行 emit 默认 YAML。
+  if (!yamlStr || !yamlStr.trim()) {
+    routePluginConfigDrawer.value.isYamlValid = true;
+    return;
+  }
   try {
     const obj = jsYaml.load(yamlStr) as any;
     routePluginConfigDrawer.value.isYamlValid = true;
@@ -1207,7 +1245,9 @@ const handleRoutePluginConfigSubmit = async () => {
     routePluginDrawer.value.allPlugins = plugins || [];
     filterRoutePlugins();
   } catch (e) {
-    message.error('保存路由插件配置失败');
+    // 后端保存前预检会返回 400 + 具体原因(如插件配置缺必填字段),透传给用户
+    const detail = (e as any)?.response?.data?.message;
+    message.error(detail ? `保存路由插件配置失败: ${detail}` : '保存路由插件配置失败');
   } finally {
     routePluginConfigDrawer.value.saving = false;
   }
