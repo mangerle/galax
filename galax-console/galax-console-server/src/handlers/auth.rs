@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -240,10 +240,15 @@ pub async fn setup_init_handler(
 /// 登录:校验账号密码(argon2id 验签),无状态签发 JWT token。
 pub async fn login_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Json(payload): Json<LoginRequest>,
 ) -> Response {
-    // 登录限流:连续失败超过阈值则拒绝
-    if state.login_limiter.is_limited(&payload.username) {
+    // 登录限流:用户名 + IP 双维度,任一维度连续失败超过阈值即拒绝
+    let client_ip = Some(addr.ip().to_string());
+    if state
+        .login_limiter
+        .is_limited(&payload.username, client_ip.as_deref())
+    {
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
             429,
@@ -263,9 +268,14 @@ pub async fn login_handler(
             state.login_limiter.clear(&payload.username);
             issue_login_response(&u.username, u.role, payload.remember, &state.jwt_secret)
         }
-        // 用户不存在与密码错误返回相同消息,防止用户名枚举
+        // 用户不存在与密码错误返回相同消息,防止用户名枚举;
+        // 用户不存在时同样执行一次 argon2 验证(固定盐),抹平响应时延差异,
+        // 消除"已存在用户慢 / 不存在用户快"的时序枚举。
         _ => {
-            state.login_limiter.record_failure(&payload.username);
+            let _ = dummy_argon2_verify(&payload.password);
+            state
+                .login_limiter
+                .record_failure(&payload.username, client_ip.as_deref());
             unauthorized("用户名或密码错误")
         }
     }

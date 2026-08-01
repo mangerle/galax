@@ -245,6 +245,14 @@ pub(crate) fn verify_password(password: &str, phc: &str) -> bool {
         .is_ok()
 }
 
+/// 不存在用户时执行一次固定盐 argon2 验证(结果必为 false),与真实用户的验证
+/// 等开销,抹平"已存在用户慢 / 不存在用户快"的响应时延差,防用户名时序枚举。
+/// 固定盐 PHC 仅作开销占位,不参与任何校验逻辑。
+pub(crate) fn dummy_argon2_verify(password: &str) -> bool {
+    let dummy_phc = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    verify_password(password, dummy_phc)
+}
+
 /// 密码强度校验:≥8 位且同时含字母与数字。
 pub(crate) fn validate_password_strength(password: &str) -> anyhow::Result<()> {
     if password.len() < 8 {
@@ -280,15 +288,17 @@ pub(crate) fn now_secs() -> u64 {
 
 // ==================== 登录限流 ====================
 
-/// 登录失败限流器:按用户名限制滑动窗口内连续失败次数,防暴力破解。
-/// 成功登录后清除记录。阈值 30 次/5 分钟。
+/// 登录失败限流器:按用户名 + 客户端 IP 双维度限制滑动窗口内连续失败次数,防暴力破解。
+/// 成功登录后清除记录。阈值 30 次/5 分钟(用户名)、20 次/5 分钟(IP)。
 pub(crate) struct LoginRateLimiter {
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
+    ip_attempts: Mutex<HashMap<String, Vec<Instant>>>,
     max_attempts: usize,
+    ip_max_attempts: usize,
     window: Duration,
 }
 
-/// 最多追踪的用户名数,超限即清理过期条目,防止攻击者用大量一次性随机用户名
+/// 最多追踪的用户名/IP 数,超限即清理,防止攻击者用大量一次性随机用户名
 /// 轰炸登录接口导致 HashMap 无限膨胀。
 const MAX_TRACKED_USERS: usize = 8192;
 
@@ -296,37 +306,65 @@ impl LoginRateLimiter {
     pub(crate) fn new() -> Self {
         Self {
             attempts: Mutex::new(HashMap::new()),
+            ip_attempts: Mutex::new(HashMap::new()),
             max_attempts: 30,
+            ip_max_attempts: 20,
             window: Duration::from_secs(300),
         }
     }
 
-    /// 检查该用户名是否已被限流(不记录本次尝试)。
-    pub(crate) fn is_limited(&self, username: &str) -> bool {
-        let mut map = self.attempts.lock().unwrap();
+    /// 检查该用户名或 IP 是否已被限流(不记录本次尝试)。
+    pub(crate) fn is_limited(&self, username: &str, ip: Option<&str>) -> bool {
         let now = Instant::now();
+        if let Some(ip) = ip {
+            let mut map = self.ip_attempts.lock().unwrap();
+            if let Some(entries) = map.get_mut(ip) {
+                entries.retain(|t| now.duration_since(*t) < self.window);
+                if entries.len() >= self.ip_max_attempts {
+                    return true;
+                }
+            }
+        }
+        let mut map = self.attempts.lock().unwrap();
         let entries = map.entry(username.to_string()).or_default();
         entries.retain(|t| now.duration_since(*t) < self.window);
         entries.len() >= self.max_attempts
     }
 
-    /// 记录一次失败尝试。
-    pub(crate) fn record_failure(&self, username: &str) {
-        let mut map = self.attempts.lock().unwrap();
+    /// 记录一次失败尝试(用户名 + IP 双维度)。
+    pub(crate) fn record_failure(&self, username: &str, ip: Option<&str>) {
         let now = Instant::now();
-        // 防内存膨胀:追踪用户名超阈值时清理过期条目;若仍超限(近期条目过多)则整表重置。
-        // 按用户名限流对"大量不同用户名"攻击本就无效,整表重置不影响正常用户的
-        // 单账户限流,仅用以封顶内存占用。
+        if let Some(ip) = ip {
+            self.record_one(&self.ip_attempts, ip, now, self.ip_max_attempts);
+        }
+        self.record_one(&self.attempts, username, now, self.max_attempts);
+    }
+
+    /// 单个维度表:清理过期条目;超跟踪上限时截断各 key 的条目到保留上限(保留最新),
+    /// 封顶内存。**绝不整表 clear**——那会把受害账号/受害 IP 已累计的失败计数清零,
+    /// 攻击者刷一批不存在的用户名即可无限重置限流继续爆破。
+    fn record_one(
+        &self,
+        table: &Mutex<HashMap<String, Vec<Instant>>>,
+        key: &str,
+        now: Instant,
+        keep: usize,
+    ) {
+        let mut map = table.lock().unwrap();
         if map.len() > MAX_TRACKED_USERS {
             map.retain(|_, entries| {
                 entries.retain(|t| now.duration_since(*t) < self.window);
                 !entries.is_empty()
             });
             if map.len() > MAX_TRACKED_USERS {
-                map.clear();
+                for entries in map.values_mut() {
+                    if entries.len() > keep {
+                        entries.drain(..entries.len() - keep);
+                    }
+                }
             }
         }
-        let entries = map.entry(username.to_string()).or_default();
+        let entries = map.entry(key.to_string()).or_default();
         entries.retain(|t| now.duration_since(*t) < self.window);
         entries.push(now);
     }

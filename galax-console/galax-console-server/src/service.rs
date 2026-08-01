@@ -229,7 +229,12 @@ async fn start_console_server(
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     log::info!("控制台服务已成功启动，正在监听地址: http://{}", addr);
 
-    axum::serve(listener, app).await?;
+    // into_make_service_with_connect_info:登录限流按客户端 IP 维度计数需要真实源地址
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
