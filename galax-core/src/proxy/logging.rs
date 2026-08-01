@@ -175,6 +175,41 @@ impl Gateway {
                 "NO_AVAILABLE_INSTANCE",
                 format!("服务 [{}] 当前没有可用的健康节点实例", target_service),
             ),
+            // peer.rs 用 Error::new_str 构造的地址解析/端口校验错误:域名
+            // 解析失败/超时、端口非法都属于「上游不可达或配置非法」,语义是
+            // 502 Bad Gateway 而非网关内部故障 500。
+            _ if matches!(
+                e.etype(),
+                pingora::ErrorType::Custom("DNSResolveFailed")
+                    | pingora::ErrorType::Custom("DNSResolveTimedOut")
+                    | pingora::ErrorType::Custom("InvalidPort")
+            ) =>
+            {
+                (
+                    502,
+                    "UPSTREAM_RESOLVE_FAILED",
+                    format!(
+                        "解析上游服务 [{}] 地址失败,请检查服务配置与 DNS 状态",
+                        target_service
+                    ),
+                )
+            }
+            // MCP 服务 upstream 必须配置为 lb:// 负载均衡服务(peer.rs 校验),
+            // 属配置错误而非网关故障,回 503。
+            _ if matches!(
+                e.etype(),
+                pingora::ErrorType::Custom("McpUpstreamMustBeLbService")
+            ) =>
+            {
+                (
+                    503,
+                    "MCP_UPSTREAM_NOT_LB",
+                    format!(
+                        "MCP 服务 [{}] 的 upstream 必须配置为 lb:// 负载均衡服务",
+                        target_service
+                    ),
+                )
+            }
             _ => (
                 500,
                 "GATEWAY_INTERNAL_ERROR",
