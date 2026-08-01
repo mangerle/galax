@@ -244,7 +244,7 @@ fn build_tool_pair(
             .schema
             .clone()
             .unwrap_or_else(|| serde_json::json!({ "type": "string" }));
-        let mut resolved = resolve_schema(spec, &schema_val, &mut visited);
+        let mut resolved = resolve_schema(spec, &schema_val, &mut visited, 0);
         if let Some(desc) = &param.description {
             if let Some(obj) = resolved.as_object_mut() {
                 obj.insert("description".to_string(), Value::String(desc.clone()));
@@ -265,7 +265,7 @@ fn build_tool_pair(
         if let Some(media) = media {
             if let Some(schema) = &media.schema {
                 let schema_val = schema.clone();
-                let resolved = resolve_schema(spec, &schema_val, &mut visited);
+                let resolved = resolve_schema(spec, &schema_val, &mut visited, 0);
                 if let Some(props) = resolved
                     .get("properties")
                     .and_then(|v| v.as_object())
@@ -376,15 +376,31 @@ fn lookup_ref(spec: &OpenApiSpec, ref_path: &str) -> Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
+/// $ref 解引用的最大嵌套深度:超过即截断(防深嵌套/恶意规范递归击穿栈)。
+/// visited 集合只能防循环引用,无法防数万层非循环深链的栈溢出。
+const MAX_REF_DEPTH: usize = 32;
+
 /// 递归解引用 `$ref` 并保留嵌套结构,生成自包含的 JSON Schema 片段。
-fn resolve_schema(spec: &OpenApiSpec, schema: &Value, visited: &mut HashSet<String>) -> Value {
+fn resolve_schema(
+    spec: &OpenApiSpec,
+    schema: &Value,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> Value {
+    if depth > MAX_REF_DEPTH {
+        log::warn!(
+            "OpenAPI $ref 嵌套深度超过 {} 层,已截断为 object(防深嵌套规范栈溢出)",
+            MAX_REF_DEPTH
+        );
+        return serde_json::json!({ "type": "object" });
+    }
     if let Some(ref_path) = schema.get("$ref").and_then(|v| v.as_str()) {
         if visited.contains(ref_path) {
             return serde_json::json!({ "type": "object" });
         }
         visited.insert(ref_path.to_string());
         let resolved = lookup_ref(spec, ref_path);
-        let mut result = resolve_schema(spec, &resolved, visited);
+        let mut result = resolve_schema(spec, &resolved, visited, depth + 1);
         visited.remove(ref_path);
         // 合并 $ref 旁的字段(OpenAPI 3.1 允许 $ref 与 description 等共存)
         if let (Some(result_obj), Some(schema_obj)) = (result.as_object_mut(), schema.as_object()) {
@@ -401,17 +417,17 @@ fn resolve_schema(spec: &OpenApiSpec, schema: &Value, visited: &mut HashSet<Stri
     if let Some(obj) = result.as_object_mut() {
         if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
             for (_, prop_schema) in props.iter_mut() {
-                *prop_schema = resolve_schema(spec, prop_schema, visited);
+                *prop_schema = resolve_schema(spec, prop_schema, visited, depth + 1);
             }
         }
         if let Some(items) = obj.get_mut("items") {
-            *items = resolve_schema(spec, items, visited);
+            *items = resolve_schema(spec, items, visited, depth + 1);
         }
         if let Some(all_of) = obj.get_mut("allOf").and_then(|v| v.as_array()) {
             let mut merged_props = Map::new();
             let mut merged_req = Vec::new();
             for sub in all_of {
-                let resolved_sub = resolve_schema(spec, sub, visited);
+                let resolved_sub = resolve_schema(spec, sub, visited, depth + 1);
                 if let Some(sub_props) = resolved_sub.get("properties").and_then(|v| v.as_object())
                 {
                     for (k, v) in sub_props {
@@ -438,7 +454,7 @@ fn resolve_schema(spec: &OpenApiSpec, schema: &Value, visited: &mut HashSet<Stri
         for key in ["oneOf", "anyOf"] {
             if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
                 for item in arr.iter_mut() {
-                    *item = resolve_schema(spec, item, visited);
+                    *item = resolve_schema(spec, item, visited, depth + 1);
                 }
             }
         }
