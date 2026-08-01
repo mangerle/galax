@@ -4,7 +4,7 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,13 +27,16 @@ pub struct CompositeDiscoveryClient {
 /// 单服务的订阅上下文:各子源最新实例 cache + 合并回调。
 struct ServiceSubscription {
     /// client_id -> 最新实例列表
-    cache: Mutex<HashMap<String, Vec<ServiceInstance>>>,
+    cache: Mutex<BTreeMap<String, Vec<ServiceInstance>>>,
     /// 合并回调(LB 实例刷新)
     callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
 }
 
 impl ServiceSubscription {
     /// 合并所有子源实例并去重。
+    ///
+    /// cache 用 BTreeMap 按 client_id 有序遍历:多源提供相同 instance_id 时,
+    /// 胜者确定(id 字典序最小者),不再随 HashMap 迭代序/重哈希在两次推送间翻转。
     fn merge_cache(&self) -> Vec<ServiceInstance> {
         let guard = self.cache.lock();
         let mut merged_instances = Vec::new();
@@ -306,7 +309,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
     ) -> Result<()> {
         let subscription = Arc::new(ServiceSubscription {
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(BTreeMap::new()),
             callback,
         });
         // 允许重复订阅:LB 策略变更驱逐后重建会再次 subscribe 同一服务。
