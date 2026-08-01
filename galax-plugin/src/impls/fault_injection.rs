@@ -98,10 +98,24 @@ impl FaultInjectionPlugin {
                     delay.percentage
                 );
             }
-            if let FaultDelaySpec::Random { min_ms, max_ms } = &delay.spec {
-                if max_ms < min_ms {
-                    anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
+            let max_delay_ms = match &delay.spec {
+                FaultDelaySpec::Fixed { ms } => *ms,
+                FaultDelaySpec::Random { min_ms, max_ms } => {
+                    if max_ms < min_ms {
+                        anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
+                    }
+                    *max_ms
                 }
+            };
+            // 延迟上限:注入的 sleep 占用 Pingora worker 请求槽,过大配置等于
+            // 配置型 DoS(worker 数量有限,每个请求阻塞期间占用一个并发槽)。
+            const MAX_DELAY_MS: u64 = 60_000;
+            if max_delay_ms > MAX_DELAY_MS {
+                anyhow::bail!(
+                    "延迟注入上限为 {}ms, 当前配置最大 {}ms",
+                    MAX_DELAY_MS,
+                    max_delay_ms
+                );
             }
         }
 
