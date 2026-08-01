@@ -29,16 +29,35 @@ impl Gateway {
                 .upstream_service
                 .clone()
                 .ok_or_else(|| pingora::Error::new_str("McpUpstreamMissing"))?;
-            let service_name = galax_mcp::strip_upstream_prefix(&raw_service_name).to_string();
+            // 复用与普通路由一致的 scheme 解析:lbs:// 显式声明 TLS、lb:h2:// 声明 HTTP2 等;
+            // 仅"裸服务名"(无前缀)回退到 services 段配置,避免 lbs:// 被静默降级为明文。
+            let (service_name, prefix_tls, prefix_protocol) =
+                match UpstreamTarget::parse(&raw_service_name) {
+                    UpstreamTarget::LoadBalance {
+                        service_name,
+                        is_tls,
+                        protocol,
+                    } => (service_name, Some(is_tls), Some(protocol)),
+                    _ => (
+                        galax_mcp::strip_upstream_prefix(&raw_service_name).to_string(),
+                        None,
+                        None,
+                    ),
+                };
             // clone 出 service_timeout(owned):避免跨下方 select_lb_peer 的 await 持有
             // base_config 的 ArcSwap guard(guard 非 Send,跨 await 会破坏 future 的 Send 性)。
-            let (is_tls, protocol, service_timeout) = self
+            let (svc_tls, svc_protocol, service_timeout) = self
                 .base_config
                 .load()
                 .services
                 .get(&service_name)
                 .map(|s| (s.tls, s.protocol, s.timeout.clone()))
                 .unwrap_or((false, galax_config::UpstreamProtocol::Http, None));
+            // scheme 前缀优先于 services 段配置
+            let (is_tls, protocol) = match (prefix_tls, prefix_protocol) {
+                (Some(t), Some(p)) => (t, p),
+                _ => (svc_tls, svc_protocol),
+            };
             let (ip, port, sni_domain, _) = self
                 .select_lb_peer(session, ctx, &service_name, is_tls, protocol)
                 .await?;
