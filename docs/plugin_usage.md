@@ -484,21 +484,6 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `app_secrets` | Map<String, String> | 是 | — | AppKey → AppSecret 映射表。 |
 | `clock_skew_seconds` | u64 | 否 | `300` | 允许的时间偏差窗口(秒),超出视为重放攻击。 |
 
-**签名材料拼装规则**
-
-客户端须按以下顺序拼接字符串,使用 `HMAC-SHA256` 以 AppSecret 为密钥计算,输出**十六进制小写**:
-
-```
-AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + QueryString
-```
-
-- `Method`:HTTP 方法(如 `GET`、`POST`),大写原样。
-- `Host`:请求头 `Host` 值(缺失为空串)。
-- `Path`:请求路径(不含 query)。
-- `QueryString`:查询字符串,无则空串。
-- 若携带 `X-Body-Sha256`,在 QueryString 后追加 `"\n" + <X-Body-Sha256 值>`。
-- 签名比较时大小写不敏感。
-
 **配置示例**
 
 ```yaml
