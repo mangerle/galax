@@ -277,7 +277,11 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
         let host_matcher = if r.domains.len() == 1 {
             HeaderMatch::Exact(r.domains[0].clone())
         } else {
-            let re_str = format!("^({})$", r.domains.join("|"));
+            // 域名中的 '.' 等正则元字符必须转义:Host 是攻击者可控输入,
+            // 不转义时 api.example.com 也能匹配 apiXexampleXcom 等任意字符,
+            // 导致 Host 限制形同虚设(安全边界被无声扩大)
+            let escaped_domains: Vec<String> = r.domains.iter().map(|d| regex::escape(d)).collect();
+            let re_str = format!("^({})$", escaped_domains.join("|"));
             let spec = RegexSpec::new(&re_str).map_err(|e| format!("域名正则编译失败: {}", e))?;
             HeaderMatch::Regex(spec)
         };
@@ -616,6 +620,32 @@ mod tests {
         let err_msg = res.err().unwrap();
         assert!(err_msg.contains("name"));
         assert!(err_msg.contains("paths"));
+    }
+
+    #[test]
+    fn test_frontend_to_route_def_escapes_domain_dots() {
+        let mut route = make_valid_route();
+        route.domains = vec![
+            "api.example.com".to_string(),
+            "api2.example.com".to_string(),
+        ];
+        let def = frontend_to_route_def(&route).unwrap();
+        let host = def
+            .predicates
+            .header
+            .as_ref()
+            .and_then(|h| h.get("Host"))
+            .unwrap();
+        match host {
+            HeaderMatch::Regex(spec) => {
+                assert!(spec.is_match("api.example.com"));
+                assert!(spec.is_match("api2.example.com"));
+                // 域名中的 '.' 未转义时 'apiXexampleXcom' 也会命中(任意字符),
+                // 本用例锁定修复后的安全边界:Host 为攻击者可控输入,必须精确匹配
+                assert!(!spec.is_match("apiXexampleXcom"));
+            }
+            _ => panic!("多域名应生成 Regex 匹配"),
+        }
     }
 
     #[test]
