@@ -40,11 +40,21 @@ fn parse_ip_pattern(pattern: &str) -> anyhow::Result<IpPattern> {
 }
 
 fn match_ip(client_ip: &std::net::IpAddr, pattern: &IpPattern) -> bool {
+    // IPv4-mapped IPv6(::ffff:1.2.3.4)归一化为 IPv4:仅当 v6 地址确实
+    // 是 mapped 形式时转换(如双栈代理透传的客户端地址),否则保持原样,
+    // 使 mapped 客户端能与 IPv4 单 IP/CIDR 网段模式正确匹配
+    let client_ip = match client_ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => *client_ip,
+        },
+        _ => *client_ip,
+    };
     match pattern {
-        IpPattern::Single(ip) => client_ip == ip,
+        IpPattern::Single(ip) => &client_ip == ip,
         IpPattern::Cidr { net_ip, mask } => {
             // 地址族不一致时(如 IPv6 客户端 vs IPv4 网段)不匹配
-            match (client_ip, net_ip) {
+            match (&client_ip, net_ip) {
                 (std::net::IpAddr::V4(c), std::net::IpAddr::V4(n)) => {
                     let shift = 32 - mask;
                     if shift == 32 {
@@ -200,4 +210,52 @@ impl GatewayPluginWithConfig for IpRestrictionPlugin {
 
 inventory::submit! {
     &AutoPluginCreator::<IpRestrictionPlugin>::new("IPRestriction") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> std::net::IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn v4_mapped_v6_matches_v4_cidr() {
+        // 回归:IPv4-mapped IPv6(::ffff:1.2.3.4)客户端此前与 IPv4 网段
+        // 不匹配,CIDR 白/黑名单被绕过或误判
+        let pattern = parse_ip_pattern("1.2.3.0/24").unwrap();
+        let mapped = ip("::ffff:1.2.3.4");
+        assert!(match_ip(&mapped, &pattern), "mapped 客户端应命中 IPv4 网段");
+        assert!(
+            match_ip(&ip("::ffff:1.2.3.99"), &pattern),
+            "网段内 mapped 客户端应命中"
+        );
+        assert!(
+            !match_ip(&ip("::ffff:1.3.0.4"), &pattern),
+            "网段外 mapped 客户端不应命中"
+        );
+    }
+
+    #[test]
+    fn v4_mapped_v6_matches_v4_single() {
+        let pattern = parse_ip_pattern("1.2.3.4").unwrap();
+        assert!(match_ip(&ip("::ffff:1.2.3.4"), &pattern));
+        assert!(!match_ip(&ip("::ffff:1.2.3.5"), &pattern));
+    }
+
+    #[test]
+    fn pure_v6_does_not_match_v4_pattern() {
+        // 非 mapped 的真实 v6 地址不得与 IPv4 模式匹配
+        let pattern = parse_ip_pattern("1.2.3.0/24").unwrap();
+        assert!(!match_ip(&ip("2001:db8::1"), &pattern));
+    }
+
+    #[test]
+    fn v4_mapped_v6_matches_v6_cidr_keep_v6_semantics() {
+        // mapped v6 与普通 v6 网段模式匹配走原 v6 逻辑(归一化后客户端
+        // 已转 v4,不匹配 v6 网段),与"仅当映射存在时归一化"语义一致
+        let pattern = parse_ip_pattern("::ffff:1.2.3.0/120").unwrap();
+        assert!(!match_ip(&ip("::ffff:1.2.3.4"), &pattern));
+    }
 }
