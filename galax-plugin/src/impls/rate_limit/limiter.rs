@@ -49,10 +49,15 @@ pub trait RateLimiter: Send + Sync {
 pub enum KeySpec {
     /// 按客户端 IP 限流。
     ///
-    /// 生产实践中网关通常位于反向代理之后,直连地址是代理而非真实客户端,
-    /// 因此优先读取 `X-Forwarded-For` 首个 IP,其次 `X-Real-IP`,
-    /// 最后回落到 TCP 直连地址的纯 IP。
-    Ip,
+    /// 默认使用 TCP 直连地址(不可伪造);仅当网关明确部署在可信反向代理之后,
+    /// 且 `trust_x_forwarded_for: true` 时,才优先读取 `X-Forwarded-For` 首个 IP
+    /// 与 `X-Real-IP`——否则客户端可伪造这些头直接绕过限流,并对每个伪 IP 各取
+    /// 一个满桶,限流形同虚设。
+    Ip {
+        /// 是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头(默认 false)。
+        #[serde(default)]
+        trust_x_forwarded_for: bool,
+    },
     /// 按指定请求头的值限流(如 `X-User-Id`)。
     Header {
         /// 请求头名称
@@ -64,7 +69,7 @@ impl KeySpec {
     /// 返回 key 维度的可读标签,用于日志。
     pub fn label(&self) -> &'static str {
         match self {
-            KeySpec::Ip => "ip",
+            KeySpec::Ip { .. } => "ip",
             KeySpec::Header { .. } => "header",
         }
     }
@@ -78,21 +83,26 @@ impl KeySpec {
     /// 保证 key 永不为空，失败请求归并同一桶统一计数，避免空 key 击穿。
     pub fn extract<'s>(&self, session: &'s Session) -> Cow<'s, str> {
         match self {
-            KeySpec::Ip => {
-                let headers = &session.req_header().headers;
-                // X-Forwarded-For 形如 "client, proxy1, proxy2"，取第一个即真实客户端
-                if let Some(xff) = headers.get("X-Forwarded-For").and_then(|v| v.to_str().ok())
-                    && let Some(first) = xff.split(',').next()
-                {
-                    let ip = first.trim();
-                    if !ip.is_empty() {
-                        return Cow::Borrowed(ip); // 直接借用请求头，零堆分配
+            KeySpec::Ip {
+                trust_x_forwarded_for,
+            } => {
+                // 仅在显式开启信任时才读取代理头(见枚举文档:默认不信任,防伪造绕过)。
+                if *trust_x_forwarded_for {
+                    let headers = &session.req_header().headers;
+                    // X-Forwarded-For 形如 "client, proxy1, proxy2"，取第一个即真实客户端
+                    if let Some(xff) = headers.get("X-Forwarded-For").and_then(|v| v.to_str().ok())
+                        && let Some(first) = xff.split(',').next()
+                    {
+                        let ip = first.trim();
+                        if !ip.is_empty() {
+                            return Cow::Borrowed(ip); // 直接借用请求头，零堆分配
+                        }
                     }
-                }
-                if let Some(real_ip) = headers.get("X-Real-IP").and_then(|v| v.to_str().ok()) {
-                    let ip = real_ip.trim();
-                    if !ip.is_empty() {
-                        return Cow::Borrowed(ip); // 直接借用请求头，零堆分配
+                    if let Some(real_ip) = headers.get("X-Real-IP").and_then(|v| v.to_str().ok()) {
+                        let ip = real_ip.trim();
+                        if !ip.is_empty() {
+                            return Cow::Borrowed(ip); // 直接借用请求头，零堆分配
+                        }
                     }
                 }
                 // 回落到 TCP 直连地址的纯 IP 部分。

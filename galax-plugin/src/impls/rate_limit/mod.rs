@@ -285,7 +285,28 @@ mod tests {
             "key": { "type": "Ip" }
         });
         let cfg: RateLimitConfig = serde_json::from_value(args).unwrap();
-        assert_eq!(cfg.key, Some(KeySpec::Ip));
+        // 默认不信任代理头:直连场景客户端伪造 X-Forwarded-For 无法绕过限流
+        assert_eq!(
+            cfg.key,
+            Some(KeySpec::Ip {
+                trust_x_forwarded_for: false
+            })
+        );
+    }
+
+    #[test]
+    fn test_config_key_parses_ip_with_trust_flag() {
+        let args = serde_json::json!({
+            "algorithm": { "type": "SlidingWindow", "window_ms": 1000, "max_requests": 100 },
+            "key": { "type": "Ip", "trust_x_forwarded_for": true }
+        });
+        let cfg: RateLimitConfig = serde_json::from_value(args).unwrap();
+        assert_eq!(
+            cfg.key,
+            Some(KeySpec::Ip {
+                trust_x_forwarded_for: true
+            })
+        );
     }
 
     #[test]
