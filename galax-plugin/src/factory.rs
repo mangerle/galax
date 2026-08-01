@@ -66,9 +66,11 @@ impl PluginRegistry {
     /// 提前为「保存即报错」,用户当场看到缺失字段等具体原因。
     pub fn validate(&self, def: &galax_router::PluginDefinition) -> anyhow::Result<()> {
         let name = &def.name;
-        let creator = self.creators.get(name).copied().ok_or_else(|| {
-            anyhow::anyhow!("未知插件 [name={}],请检查插件名拼写", name)
-        })?;
+        let creator = self
+            .creators
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("未知插件 [name={}],请检查插件名拼写", name))?;
         creator.create(def.args.as_ref()).map(|_| ())
     }
 }
