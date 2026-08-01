@@ -33,8 +33,12 @@ impl StaticDiscoveryClient {
         // 1. 原子替换本地实例缓存，克隆 new_config_arc 仅增加引用计数，规避大 HashMap 深拷贝
         self.instances.store(new_config_arc.clone());
 
-        // 2. 遍历触发所有已注册该服务的回调函数
-        let subs = self.subscribers.lock().await;
+        // 2. 快照订阅者列表(Arc clone 仅增引用计数)后释放锁再调回调:
+        //    避免持锁执行回调阻塞并发 subscribe,或回调反向调用 subscribe 自死锁。
+        let subs: HashMap<String, Vec<DiscoveryCallback>> = {
+            let guard = self.subscribers.lock().await;
+            guard.clone()
+        };
         for (svc_name, list) in subs.iter() {
             let current_instances = new_config_arc.get(svc_name).cloned().unwrap_or_default();
             for callback in list {
