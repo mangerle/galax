@@ -195,10 +195,13 @@ pub(crate) fn try_build_state(
             plugin_cache: Arc::new(cache),
             tls_cert_manager: Arc::new(tls_cert_manager),
             mcp_registry: Arc::new(build_mcp_registry(&base.mcp_services)?),
-            // 端点匹配用的自定义路径表随 state 一次算好,避免每请求克隆
+            // 端点匹配用的自定义路径表随 state 一次算好,避免每请求克隆;
+            // 与 build_mcp_registry 一致仅收录 enabled 服务,禁用服务的
+            // base_path/默认端点不可达(否则禁用后仍可访问,返回空工具列表而非 404)
             mcp_custom_paths: Arc::new(
                 base.mcp_services
                     .iter()
+                    .filter(|s| s.enabled)
                     .map(|s| (s.id.clone(), s.base_path.clone()))
                     .collect(),
             ),
@@ -253,6 +256,7 @@ pub(crate) fn try_rebuild_state_selective(
         Arc::new(
             base.mcp_services
                 .iter()
+                .filter(|s| s.enabled)
                 .map(|s| (s.id.clone(), s.base_path.clone()))
                 .collect(),
         )
