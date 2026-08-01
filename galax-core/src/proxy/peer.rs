@@ -199,11 +199,26 @@ impl Gateway {
                 }
                 None => (host.to_string(), default_port),
             };
-            let resolved = tokio::net::lookup_host((domain.as_str(), port))
-                .await
-                .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?
-                .next()
-                .ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"))?;
+            // 显式超时:慢 DNS 不再无限挂起请求槽(系统 resolver 最坏阻塞
+            // 到 OS 超时,数秒到数十秒不等)。
+            let lookup = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::net::lookup_host((domain.as_str(), port)),
+            )
+            .await
+            .map_err(|_| pingora::Error::new_str("DNSResolveTimedOut"))?
+            .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?;
+            let addrs: Vec<SocketAddr> = lookup.collect();
+            let resolved = if addrs.is_empty() {
+                return Err(pingora::Error::new_str("DNSResolveFailed"));
+            } else {
+                // 多 A 记录轮换:旧实现固定取第一个 IP,某个 IP 挂掉后该路由
+                // 持续失败直到 DNS 记录变化。原子游标取模轮换,失败可迁移。
+                static DNS_CURSOR: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let idx = DNS_CURSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                addrs[idx % addrs.len()]
+            };
             (resolved, domain)
         };
 
