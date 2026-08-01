@@ -114,6 +114,9 @@ impl McpControlPlane {
                 );
                 let mut headers = HashMap::new();
                 headers.insert("Allow".to_string(), "POST, OPTIONS".to_string());
+                // 与其他短路分支一致:标记 short_circuited,使 handle_logging 不再按
+                // 上游状态记录该请求(否则指标中该 405 请求状态记为 0)。
+                ctx.short_circuited = true;
                 let _ = crate::respond_short_circuit(session, 405, &err, Some(headers)).await;
                 Ok(true)
             }
