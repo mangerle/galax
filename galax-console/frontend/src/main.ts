@@ -21,6 +21,7 @@ import {
   Empty,
   Form,
   Input,
+  InputNumber,
   Layout,
   Menu,
   Modal,
@@ -63,7 +64,7 @@ const components: Record<string, any> = {
   Form,
   FormItem: Form.Item,
   Input,
-  InputNumber: Input.Number,
+  InputNumber,
   InputPassword: Input.Password,
   Layout,
   LayoutContent: Layout.Content,
@@ -90,8 +91,11 @@ const components: Record<string, any> = {
   Textarea: Input.TextArea,
   TypographyText: Typography.Text,
 };
+// 注册名带 A 前缀:模板统一使用 kebab-case(<a-button>),Vue 解析时依次尝试
+// name / camelize(name) / capitalize(camelize(name)) —— <a-button> 解析为 "AButton",
+// 不带前缀注册会全部解析失败,页面渲染为原始标签(布局全乱)。
 for (const [name, comp] of Object.entries(components)) {
-  app.component(name, comp);
+  app.component(`A${name}`, comp);
 }
 
 app.mount('#app');
