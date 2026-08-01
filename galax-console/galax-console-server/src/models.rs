@@ -33,7 +33,7 @@ pub struct FrontendRoute {
     )]
     pub name: String, // 对应 RouteDefinition.id
     pub order: Option<i32>,   // 对应 RouteDefinition.order (数值越小越优先)
-    pub domains: Vec<String>, // 对应 predicates.header["Host"]
+    pub domains: Vec<String>, // 对应 predicates.host(与 header["Host"] 互为同一断言的两处表达)
     #[validate(length(min = 1, message = "路由匹配路径不能为空"))]
     pub paths: Vec<String>, // 对应 predicates.path
     pub methods: Vec<String>, // 对应 predicates.method
@@ -107,19 +107,33 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
     }
 
     // Header & Host
+    // predicates.host 是独立的域名断言字段(YAML 手写路由常用,支持 *.example.com
+    // 通配语义),与 header["Host"] 表达同一断言;两者并集去重还原到 domains,
+    // 保证任意写法在控制台编辑保存后都不丢 Host 限制(避免安全边界被无声扩大)。
+    if let Some(ref host_list) = pred.host {
+        for h in host_list {
+            domains.push(h.clone());
+        }
+    }
     if let Some(ref h_map) = pred.header {
         for (k, matcher) in h_map {
             if k.eq_ignore_ascii_case("Host") {
                 match matcher {
                     HeaderMatch::Exact(v) => {
-                        domains.push(v.clone());
+                        if !domains.contains(v) {
+                            domains.push(v.clone());
+                        }
                     }
                     HeaderMatch::Prefix(v) => {
-                        domains.push(v.clone());
+                        if !domains.contains(v) {
+                            domains.push(v.clone());
+                        }
                     }
                     HeaderMatch::Regex(re) => {
                         for d in parse_domains_from_regex(re.pattern()) {
-                            domains.push(d);
+                            if !domains.contains(&d) {
+                                domains.push(d);
+                            }
                         }
                     }
                 }
@@ -273,20 +287,34 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
         header_map.insert(h.key.clone(), matcher);
     }
 
-    if !r.domains.is_empty() {
-        let host_matcher = if r.domains.len() == 1 {
-            HeaderMatch::Exact(r.domains[0].clone())
-        } else {
-            // 域名中的 '.' 等正则元字符必须转义:Host 是攻击者可控输入,
-            // 不转义时 api.example.com 也能匹配 apiXexampleXcom 等任意字符,
-            // 导致 Host 限制形同虚设(安全边界被无声扩大)
-            let escaped_domains: Vec<String> = r.domains.iter().map(|d| regex::escape(d)).collect();
-            let re_str = format!("^({})$", escaped_domains.join("|"));
-            let spec = RegexSpec::new(&re_str).map_err(|e| format!("域名正则编译失败: {}", e))?;
-            HeaderMatch::Regex(spec)
-        };
-        header_map.insert("Host".to_string(), host_matcher);
-    }
+    // Host 断言:domains 同时写入 predicates.host 与 header["Host"],任一消费方
+    // 都能看到,往返不丢断言。两者内容一致时路由匹配(header 断言 AND host 断言)
+    // 语义不变,不会造成重复匹配:
+    // - predicates.host 是权威字段(支持 *.example.com 通配、端口剥离、大小写不敏感);
+    // - header["Host"] 是历史兼容形态(旧控制台只写这里)。
+    // 含通配符(*)的域名无法用正则/精确匹配表达(转义后 '*' 成字面量,精确匹配
+    // 永不命中),此时只写 predicates.host,避免生成必不命中的死断言。
+    let host = if r.domains.is_empty() {
+        None
+    } else {
+        if r.domains.iter().all(|d| !d.contains('*')) {
+            let host_matcher = if r.domains.len() == 1 {
+                HeaderMatch::Exact(r.domains[0].clone())
+            } else {
+                // 域名中的 '.' 等正则元字符必须转义:Host 是攻击者可控输入,
+                // 不转义时 api.example.com 也能匹配 apiXexampleXcom 等任意字符,
+                // 导致 Host 限制形同虚设(安全边界被无声扩大)
+                let escaped_domains: Vec<String> =
+                    r.domains.iter().map(|d| regex::escape(d)).collect();
+                let re_str = format!("^({})$", escaped_domains.join("|"));
+                let spec =
+                    RegexSpec::new(&re_str).map_err(|e| format!("域名正则编译失败: {}", e))?;
+                HeaderMatch::Regex(spec)
+            };
+            header_map.insert("Host".to_string(), host_matcher);
+        }
+        Some(r.domains.clone())
+    };
 
     let header = if header_map.is_empty() {
         None
@@ -323,8 +351,8 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
             path,
             method,
             header,
+            host,
             query,
-            ..Default::default()
         },
         plugins: Vec::new(),
         strip_prefix: r.strip_prefix,
@@ -646,6 +674,64 @@ mod tests {
             }
             _ => panic!("多域名应生成 Regex 匹配"),
         }
+    }
+
+    #[test]
+    fn test_route_def_host_roundtrip_wildcard() {
+        // YAML 手写路由常用 predicates.host(含 *.example.com 通配语义):
+        // 控制台编辑保存后 Host 限制不得被静默删除
+        let mut route = make_valid_route();
+        route.domains = vec!["*.example.com".to_string()];
+        let def = frontend_to_route_def(&route).unwrap();
+        assert_eq!(def.predicates.host, Some(vec!["*.example.com".to_string()]));
+        // 含通配符时不写 header["Host"]:正则/精确匹配无法表达通配语义,
+        // 写入会生成必不命中的死断言
+        assert!(
+            def.predicates
+                .header
+                .as_ref()
+                .and_then(|h| h.get("Host"))
+                .is_none()
+        );
+
+        // 反向:predicates.host 还原到前端 domains
+        let frontend = route_def_to_frontend(&def);
+        assert_eq!(frontend.domains, vec!["*.example.com".to_string()]);
+    }
+
+    #[test]
+    fn test_route_def_host_roundtrip_plain_domains() {
+        // 普通域名:header["Host"] 与 predicates.host 双写,往返不丢断言也不重复
+        let mut route = make_valid_route();
+        route.domains = vec![
+            "api.example.com".to_string(),
+            "api2.example.com".to_string(),
+        ];
+        let def = frontend_to_route_def(&route).unwrap();
+        assert_eq!(
+            def.predicates.host,
+            Some(vec![
+                "api.example.com".to_string(),
+                "api2.example.com".to_string()
+            ])
+        );
+        assert!(
+            def.predicates
+                .header
+                .as_ref()
+                .and_then(|h| h.get("Host"))
+                .is_some()
+        );
+
+        // 往返:predicates.host 与 header["Host"] 并集去重,domains 保持一致
+        let frontend = route_def_to_frontend(&def);
+        assert_eq!(
+            frontend.domains,
+            vec![
+                "api.example.com".to_string(),
+                "api2.example.com".to_string()
+            ]
+        );
     }
 
     #[test]
