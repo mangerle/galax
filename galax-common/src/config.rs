@@ -355,6 +355,18 @@ pub fn validate_mcp_entity(mcp_service: &McpServiceConfig, path_prefix: &str) ->
             mcp_service.id
         );
     }
+    // id 将作为 URL 路径段出现在 /mcp-servers/{id} 聚合端点与工具名前缀中,
+    // 禁止 / ? # 等会破坏路径语义或查询解析的危险字符。
+    if let Some(bad) = mcp_service
+        .id
+        .chars()
+        .find(|c| matches!(c, '/' | '?' | '#' | ' ' | '\\' | '%' | '.'))
+    {
+        bail!(
+            "MCP 服务 id [{}] 含非法字符 [{bad}],不得包含 / ? # 空格 \\ % . 等路径危险字符",
+            mcp_service.id
+        );
+    }
     // OpenAPI 来源必填:本地路径或远程 URL 不得为空
     match &mcp_service.openapi.source {
         OpenapiLocation::Local { path } if path.trim().is_empty() => {
