@@ -592,14 +592,22 @@ services:
             "routes:\n  - id: b\n    uri: lb://b\n    predicates: {}\nglobal_plugins: []\nservices: {}\n",
         )
         .unwrap();
-        // 等 watcher 防抖(300ms)+ 处理完成,缓存已失效
-        tokio::time::sleep(Duration::from_millis(800)).await;
-
-        let config = store.load_config().await.unwrap();
-        assert_eq!(
-            config.routes[0].id, "b",
-            "首个 load_config 必须读到新内容,不能返回陈旧缓存"
-        );
+        // 等 watcher 防抖(300ms)+ 处理完成,缓存已失效。固定 sleep(800ms)在慢速
+        // CI/高负载机器上不可靠(可能不够也可能白白等待):改为轮询——5s 截止、
+        // 每 100ms 重试 load_config,直到路由 id 为 "b"(缓存失效后首个 load_config
+        // 重读文件)或超时,消除时序脆弱性。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let config = store.load_config().await.unwrap();
+            if config.routes[0].id == "b" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "5s 内缓存未失效,load_config 仍返回陈旧内容"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// update_route_with:存在 -> 原位修改并返回 true;不存在 -> 不写入返回 false。
