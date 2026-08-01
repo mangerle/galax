@@ -112,6 +112,8 @@ impl ServiceLoadBalancer {
         let (health_enabled, health_interval_secs, health_parallel, health_map, checker) =
             match health_check_config {
                 Some(cfg) => {
+                    // 初始状态置 Unknown:首轮探测结果直接定状态(阈值视为 1),
+                    // 死实例 1 轮探测即剔除,不再需要攒满失败次数
                     let map: HashMap<String, Arc<HealthState>> = initial_instances
                         .iter()
                         .map(|inst| (inst.instance_id.clone(), Arc::new(HealthState::default())))
@@ -193,7 +195,8 @@ impl ServiceLoadBalancer {
             let old_health = self.health_map.load();
             let mut new_health = HashMap::with_capacity(new_arc_instances.len());
             for inst in &new_arc_instances {
-                // Arc clone 共享同一 HealthState:实例刷新后连续计数与健康状态不丢失
+                // Arc clone 共享同一 HealthState:实例刷新后连续计数与健康状态不丢失;
+                // 新出现的实例走 unwrap_or_default 置 Unknown,首轮探测即定状态
                 let state = old_health
                     .get(&inst.instance_id)
                     .cloned()
@@ -230,7 +233,9 @@ impl ServiceLoadBalancer {
             Some(cfg) => {
                 let new_checker = build_health_checker(cfg, &self.service_name);
 
-                // 重置所有实例的健康状态：新检查器应从「全部健康」重新评估
+                // 重置所有实例的健康状态为 Unknown:新检查器从「未知」重新评估,
+                // 已探明不健康的死实例不再被重置为 healthy 继续接流量,
+                // 而是首轮探测即剔除(Unknown 态阈值视为 1)
                 let instances = self.all_instances();
                 let new_map: HashMap<String, Arc<HealthState>> = instances
                     .iter()
