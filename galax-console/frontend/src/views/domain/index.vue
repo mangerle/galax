@@ -92,20 +92,7 @@
           <a-form-item
             name="certIdentifier"
             label="关联证书"
-            :rules="[
-              {
-                validator: (_: any, value: any) => {
-                  if (formState.protocol === 'https' && certificateOptions.length === 0 && !value) {
-                    // 当前角色看不到证书列表(证书管理为 admin 功能)且未绑定证书:无法选择
-                    return Promise.reject('证书列表为空,请由管理员先在「证书管理」中配置证书');
-                  }
-                  if (formState.protocol === 'https' && !value) {
-                    return Promise.reject('请选择关联证书');
-                  }
-                  return Promise.resolve();
-                },
-              },
-            ]"
+            :rules="[{ validator: validateCertIdentifier }]"
           >
             <a-select v-model:value="formState.certIdentifier" placeholder="请选择要绑定的 SSL 证书">
               <a-select-option v-for="cert in certificateOptions" :key="cert.value" :value="cert.value">
@@ -142,6 +129,19 @@ import request from '../../utils/request';
 const loading = ref(false);
 const dataSource = ref<any[]>([]);
 const certificateOptions = ref<{ label: string; value: string }[]>([]);
+
+// 证书必选校验:模板内联函数不支持 TS 类型注解与 Promise 全局解析(vue-tsc 报错),
+// 定义在 script setup 中供模板引用。
+const validateCertIdentifier = (_: any, value: any): Promise<void> => {
+  if (formState.protocol === 'https' && certificateOptions.value.length === 0 && !value) {
+    // 当前角色看不到证书列表(证书管理为 admin 功能)且未绑定证书:无法选择
+    return Promise.reject('证书列表为空,请由管理员先在「证书管理」中配置证书');
+  }
+  if (formState.protocol === 'https' && !value) {
+    return Promise.reject('请选择关联证书');
+  }
+  return Promise.resolve();
+};
 
 const columns = [
   { title: '域名', dataIndex: 'name', key: 'name', width: 220 },

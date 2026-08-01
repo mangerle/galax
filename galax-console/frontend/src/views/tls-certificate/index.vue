@@ -86,20 +86,7 @@
         <a-form-item
           name="key"
           label="私钥内容 (Private Key PEM)"
-          :rules="[
-            {
-              validator: (_: any, value: any) => {
-                // 编辑模式私钥不回显:留空表示保持不变(后端保留原值)
-                if (drawerState.isEdit && !value) {
-                  return Promise.resolve();
-                }
-                if (!value) {
-                  return Promise.reject('请输入证书私钥内容');
-                }
-                return Promise.resolve();
-              },
-            },
-          ]"
+          :rules="[{ validator: validateKey }]"
         >
           <a-textarea
             v-model:value="formState.key"
@@ -147,6 +134,18 @@ const formState = reactive({
   cert: '',
   key: ''
 });
+
+// 私钥校验:编辑模式私钥不回显,留空表示保持不变(后端保留原值)。
+// 模板内联函数不支持 TS 类型注解与 Promise 全局解析(vue-tsc 报错),定义在 script 中。
+const validateKey = (_: any, value: any): Promise<void> => {
+  if (drawerState.isEdit && !value) {
+    return Promise.resolve();
+  }
+  if (!value) {
+    return Promise.reject('请输入证书私钥内容');
+  }
+  return Promise.resolve();
+};
 
 const fetchCerts = async () => {
   loading.value = true;
