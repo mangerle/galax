@@ -223,7 +223,6 @@ impl ConfigStore for MysqlConfigStore {
                 // 成功恢复后复位。避免数据库故障期间按 1s 间隔无限刷警告日志。
                 let mut backoff_secs: u64 = 1;
                 let max_backoff_secs: u64 = 30;
-                let mut interval = tokio::time::interval(Duration::from_secs(1));
                 let mut local_version: i64 = sqlx::query_scalar::<_, i64>(
                     "SELECT version FROM config_meta WHERE meta_key = 'global'",
                 )
@@ -234,7 +233,9 @@ impl ConfigStore for MysqlConfigStore {
                 .unwrap_or(-1);
 
                 loop {
-                    interval.tick().await;
+                    // 用 sleep 而非 interval:interval 重建后首次 tick 立即返回,
+                    // 会使退避失效并退化为 ~100ms 热循环。
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
 
                     let jitter_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -290,12 +291,11 @@ impl ConfigStore for MysqlConfigStore {
                             Err(())
                         }
                     };
-                    // 失败指数退避,成功复位
+                    // 失败指数退避,成功复位(下一轮 sleep 按新间隔等待)
                     backoff_secs = match result {
                         Ok(()) => 1,
                         Err(()) => (backoff_secs * 2).min(max_backoff_secs),
                     };
-                    interval = tokio::time::interval(Duration::from_secs(backoff_secs));
                 }
             });
             *self.poller_task.lock() = Some(handle);
