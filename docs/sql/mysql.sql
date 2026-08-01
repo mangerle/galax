@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS discovery_sources (
 -- 详见 docs/console_auth_design.md。
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS users (
-    username      VARCHAR(32)  NOT NULL PRIMARY KEY COLLATE utf8mb4_general_ci,
+    username      VARCHAR(32)  NOT NULL PRIMARY KEY COLLATE utf8mb4_bin COMMENT '与 File 后端一致,精确匹配;重名拒绝在应用层做大小写不敏感预检',
     role          VARCHAR(16)  NOT NULL COMMENT 'admin / user',
     password_hash VARCHAR(255) NOT NULL COMMENT 'argon2id PHC 编码字符串(含 salt)',
     created_at    BIGINT       NOT NULL,

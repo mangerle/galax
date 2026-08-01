@@ -94,13 +94,17 @@ console:
   # JWT 签名密钥(必填):base64 编码,解码后须 ≥32 字节。多节点部署各节点须配同一值。
   # 请自行生成随机密钥,如 `openssl rand -base64 32`,将输出填入下方。
   # 留空或非法将导致网关启动失败。首次启动前请务必配置。
-  jwt_secret: ""
-# 动态配置源规格:支持本地文件(File)与 Nacos 配置中心(Nacos)。
+  jwt_secret: "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY="
+# 动态配置源规格:支持本地文件(File)、MySQL 数据库(Mysql)与 Nacos 配置中心(Nacos)。
 # 后续可平滑扩展 Etcd 等实现,网关零代码改动。
 dynamic_config:
-  type: "File"
-  path: "./gateway-dynamic.yaml"
-  # Nacos 配置中心示例(替换上方 File 配置即可):
+  # MySQL 数据库配置源:表结构需先执行 docs/sql/mysql.sql 初始化。
+  type: "Mysql"
+  url: "mysql://root:123456@127.0.0.1:3306/galax"
+  # 本地文件配置源(切换回时替换上方 Mysql 配置即可):
+  # type: "File"
+  # path: "./gateway-dynamic.yaml"
+  # Nacos 配置中心示例:
   # type: "Nacos"
   # server_addr: "127.0.0.1:8848"
   # namespace: "public"

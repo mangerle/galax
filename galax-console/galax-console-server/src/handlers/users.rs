@@ -61,7 +61,12 @@ pub async fn create_user(
     let result = state
         .config_store
         .modify_all(Box::new(move |cfg| -> anyhow::Result<()> {
-            if cfg.users.iter().any(|u| u.username == target) {
+            // 大小写不敏感去重:防止 "Admin"/"admin" 并存造成账号歧义(登录/权限混淆)。
+            if cfg
+                .users
+                .iter()
+                .any(|u| u.username.eq_ignore_ascii_case(&target))
+            {
                 return Err(ConflictErr(format!("用户 [{}] 已存在", target)).into());
             }
             cfg.users.push(new_user);
