@@ -386,20 +386,30 @@ impl ServiceLoadBalancer {
     }
 }
 
-/// 零堆分配的高速伪随机索引发生器（xorshift 算法）。
+/// 零堆分配的高速伪随机索引发生器（64 位 xorshift 算法）。
 ///
 /// 相比于在高频负载均衡 choose 决策路径中频繁实例化 `DefaultHasher`，本函数
 /// 仅进行位运算，速度提升数十倍且产生零垃圾回收压力。
+///
+/// 注意:状态空间必须是 64 位——32 位 xorshift 的取值域只有 [0, 2^32),
+/// 当加权随机(WeightedRandom)的总权重超过 2^32 时,落在 2^32 之后的
+/// 累积区间永远无法被采样到,对应实例会被饿死。
+/// 64 位 xorshift 状态转移。单独拆出以便测试覆盖取值域(见 `tests::test_xorshift64_reaches_high_range`)。
+#[inline]
+fn xorshift64(mut x: u64) -> u64 {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    x
+}
+
 #[inline]
 pub fn fast_random(index: &AtomicUsize, limit: usize) -> usize {
     if limit <= 1 {
         return 0;
     }
-    let mut x = (index.fetch_add(1, Ordering::Relaxed) as u32).wrapping_add(1);
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    (x as usize) % limit
+    let x = xorshift64((index.fetch_add(1, Ordering::Relaxed) as u64).wrapping_add(1));
+    (x % limit as u64) as usize
 }
 
 fn build_tcp_checker(
@@ -507,5 +517,39 @@ mod tests {
         let checker = build_health_checker(&cfg, "my-service");
         assert_eq!(checker.health_threshold(true), 2);
         assert_eq!(checker.health_threshold(false), 3);
+    }
+
+    #[test]
+    fn test_fast_random_covers_weights_above_u32_max() {
+        // 回归:旧实现是 32 位 xorshift,取值域 [0, 2^32),total_weight 超过
+        // 2^32 时采样永远落不进尾部累积区间,对应实例被饿死。
+        // 用加权随机同款公式(limit = total_weight)验证结果可超过 u32::MAX。
+        let index = AtomicUsize::new(0);
+        let limit = u32::MAX as usize + 1000;
+        let mut saw_high = false;
+        for _ in 0..2_000_000 {
+            if fast_random(&index, limit) >= u32::MAX as usize {
+                saw_high = true;
+                break;
+            }
+        }
+        assert!(
+            saw_high,
+            "fast_random 从未采样到 >= 2^32 的值:PRNG 状态空间被截断在 32 位"
+        );
+    }
+
+    #[test]
+    fn test_xorshift64_reaches_high_range() {
+        // 直接验证 xorshift64 的输出覆盖 64 位空间的高半区(仅当状态空间
+        // 确实是 64 位时才会出现 > u32::MAX 的输出)。
+        let mut max_seen = 0u64;
+        for i in 1..=1_000_000u64 {
+            max_seen = max_seen.max(xorshift64(i));
+        }
+        assert!(
+            max_seen > u32::MAX as u64,
+            "xorshift64 输出最大仅 {max_seen},未覆盖 u64 高半区"
+        );
     }
 }

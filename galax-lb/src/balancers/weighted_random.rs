@@ -29,7 +29,8 @@ impl LoadBalancer for WeightedRandomBalancer {
         }
 
         // u64 求和/累加:u32 权重累加会溢出回绕(3 个 30 亿权重 => 回绕后 target
-        // 永远命中第一个实例,流量 100% 倾斜)。64 位平台上 usize 即 u64,无回绕风险。
+        // 永远命中第一个实例,流量 100% 倾斜)。采样同样依赖 64 位 fast_random:
+        // 32 位 PRNG 取值域只有 [0, 2^32),总权重超过 2^32 时尾部实例会被饿死。
         let total_weight: u64 = instances.iter().map(|inst| inst.weight as u64).sum();
         if total_weight == 0 {
             let rand_idx = fast_random(&self.index, instances.len());
@@ -48,5 +49,46 @@ impl LoadBalancer for WeightedRandomBalancer {
         }
 
         instances.last().cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_discovery::ServiceInstance;
+
+    fn instance(id: &str, weight: u32) -> Arc<ServiceInstance> {
+        Arc::new(ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "test".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 8080,
+            metadata: Default::default(),
+            weight,
+            active_conns: Default::default(),
+        })
+    }
+
+    #[test]
+    fn test_huge_weights_do_not_starve_tail_instances() {
+        // 回归:总权重 3×30 亿 = 90 亿 > 2^32。旧实现 PRNG 取值域 [0, 2^32),
+        // target 永远 < 2^32,落在第二个实例累积区间之后的所有实例(此处是
+        // 第三个)永远不会被选中,流量分布退化为 70%/30%/0%。
+        let lb = WeightedRandomBalancer::new();
+        let instances = vec![
+            instance("a", 3_000_000_000),
+            instance("b", 3_000_000_000),
+            instance("c", 3_000_000_000),
+        ];
+
+        let mut selected = std::collections::HashSet::new();
+        for _ in 0..200_000 {
+            let chosen = lb.choose(&instances).expect("实例非空必能选出");
+            selected.insert(chosen.instance_id.clone());
+        }
+        assert!(
+            selected.len() == 3,
+            "尾部实例被饿死:仅选出 {selected:?}(预期 a/b/c 全部出现)"
+        );
     }
 }
