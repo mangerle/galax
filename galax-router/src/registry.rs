@@ -235,7 +235,8 @@ impl RouteRegistry {
 /// 回退链路径模式匹配:判断请求路径是否落在某条 matchit 风格模式的范围内。
 ///
 /// 树外的冲突路由没有 matchit 校验,此为回退链的路径约束:
-/// - `{*path}` 结尾 → catch-all:路径等于前缀或以前缀 + `/` 开头(覆盖裸前缀本身)
+/// - `{*path}` 结尾 → catch-all:前缀(可能含参数段,如 `/orgs/{org}/{*path}`)段级匹配,
+///   前缀匹配通过后剩余路径任意
 /// - 含 `{param}` → 参数模式:段数一致且静态段逐一相等
 /// - 其余 → 静态精确匹配
 fn matches_fallback_path(path: &str, pattern: &str) -> bool {
@@ -244,7 +245,15 @@ fn matches_fallback_path(path: &str, pattern: &str) -> bool {
         if rest.is_empty() {
             return true; // 根级 catch-all
         }
-        path == rest || path.starts_with(&format!("{rest}/"))
+        // rest 可能含参数段(如 /orgs/{org}/{*path}):按段匹配,静态段字面比较、
+        // 参数段通配;前缀匹配通过后剩余路径任意(catch-all 语义)。
+        let rest_segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        path_segs.len() >= rest_segs.len()
+            && rest_segs
+                .iter()
+                .zip(path_segs.iter())
+                .all(|(p, a)| (p.starts_with('{') && p.ends_with('}')) || p == a)
     } else if pattern.contains('{') {
         let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
         let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -545,6 +554,49 @@ mod tests {
                 .match_route("/user/a/b", "DELETE", None, |_| None)
                 .is_none(),
             "路径符合但谓词失败应 404"
+        );
+    }
+
+    #[test]
+    fn test_fallback_path_with_param_segment_catchall() {
+        // 回归:参数段紧邻 {*path} 的模式(如 /orgs/{org}/**)入回退链后必须可匹配,
+        // 否则该回退条目被永久跳过,请求从"可路由"退化为 404。
+        let mut param_def = RouteDefinition::new("repos", "lb://a");
+        param_def.predicates = Predicates {
+            path: Some(vec!["/orgs/{org}/repos".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let mut catch_def = RouteDefinition::new("teams", "lb://b");
+        catch_def.predicates = Predicates {
+            path: Some(vec!["/orgs/{org}/**".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
+
+        // 树命中参数路由
+        let (route, _) = registry
+            .match_route("/orgs/42/repos", "GET", None, |_| None)
+            .expect("树应命中参数路由");
+        assert_eq!(route.id, "repos");
+
+        // 树未命中,回退链必须命中带参数段的 catch-all
+        let (route, _) = registry
+            .match_route("/orgs/42/teams", "GET", None, |_| None)
+            .expect("回退链应命中参数段 catch-all");
+        assert_eq!(route.id, "teams");
+        // 更深层级同样命中
+        assert!(
+            registry
+                .match_route("/orgs/42/teams/x/y", "GET", None, |_| None)
+                .is_some()
+        );
+        // 参数段外的不匹配(org 前缀不同)
+        assert!(
+            registry
+                .match_route("/other/42/teams", "GET", None, |_| None)
+                .is_none()
         );
     }
 
