@@ -167,8 +167,10 @@ impl RouteRegistry {
             }
         }
 
-        // 3. 树未命中(裸前缀/与参数段冲突的 catch-all)时评估回退链,
-        //    按最小 order 升序,首个断言命中的路由胜出。
+        // 3. 树未命中(裸前缀/与参数段冲突的 catch-all),或树命中但候选链断言
+        //    全部失败(如 GET 路由与 POST 路由分属不同路径模式)时,回溯评估回退链,
+        //    按最小 order 升序,首个断言命中的路由胜出。避免谓词不匹配直接 404 不回
+        //    落到 catch-all 链。
         for entry in &self.fallbacks {
             for route in &entry.chain.routes {
                 let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
@@ -366,6 +368,43 @@ mod tests {
             .expect("多段应回退到 catch-all 链");
         assert_eq!(route.id, "catch-route");
         assert_eq!(params, vec![("path".to_string(), "a/b".to_string())]);
+    }
+
+    #[test]
+    fn test_predicate_failure_falls_back_to_catchall() {
+        // M19: 树命中的参数路由谓词失败时,应回落到 catch-all 链而非直接 404
+        let mut param_def = RouteDefinition::new("param-get", "lb://a");
+        param_def.predicates = Predicates {
+            path: Some(vec!["/user/{id}".to_string()]),
+            method: Some(vec!["GET".to_string()]),
+            ..Default::default()
+        };
+        let mut catch_def = RouteDefinition::new("catch-post", "lb://b");
+        catch_def.predicates = Predicates {
+            path: Some(vec!["/user/**".to_string()]),
+            method: Some(vec!["POST".to_string()]),
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
+
+        // POST /user/123:命中 {id} 链但 GET 谓词失败 -> 回溯到 catch-all POST 链
+        let (route, _) = registry
+            .match_route("/user/123", "POST", None, |_| None)
+            .expect("谓词失败应回落到 catch-all 链");
+        assert_eq!(route.id, "catch-post");
+
+        // GET /user/123:命中参数路由
+        let (route, _) = registry
+            .match_route("/user/123", "GET", None, |_| None)
+            .expect("GET 应命中参数路由");
+        assert_eq!(route.id, "param-get");
+
+        // DELETE:两链谓词都失败 -> None
+        assert!(
+            registry
+                .match_route("/user/123", "DELETE", None, |_| None)
+                .is_none()
+        );
     }
 
     #[test]
