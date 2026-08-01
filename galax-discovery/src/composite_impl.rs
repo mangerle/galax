@@ -28,6 +28,11 @@ pub struct CompositeDiscoveryClient {
 struct ServiceSubscription {
     /// client_id -> 最新实例列表
     cache: Mutex<BTreeMap<String, Vec<ServiceInstance>>>,
+    /// 子源 client_id 的配置列表序快照:merge_cache 按此顺序去重,
+    /// 保证与 [`get_instances`](CompositeDiscoveryClient::get_instances) 的
+    /// 「配置列表序首现胜出」完全一致。subscribe 时快照,add_client/remove_client
+    /// 时同步维护,缓存写入方(初始拉取/推送/重放)的 key 恒在快照内。
+    order: Mutex<Vec<String>>,
     /// 合并回调(LB 实例刷新)
     callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
 }
@@ -35,16 +40,20 @@ struct ServiceSubscription {
 impl ServiceSubscription {
     /// 合并所有子源实例并去重。
     ///
-    /// cache 用 BTreeMap 按 client_id 有序遍历:多源提供相同 instance_id 时,
-    /// 胜者确定(id 字典序最小者),不再随 HashMap 迭代序/重哈希在两次推送间翻转。
+    /// 按配置列表序遍历(与 get_instances 一致):多源提供相同 instance_id 时,
+    /// 配置列表中靠前的源胜出。若仍按 client_id 字典序(BTreeMap)遍历,首拉
+    /// 与推送数据的胜者会互相翻转,weight/metadata 静默突变。
     fn merge_cache(&self) -> Vec<ServiceInstance> {
         let guard = self.cache.lock();
+        let order = self.order.lock();
         let mut merged_instances = Vec::new();
         let mut merged_seen_ids = HashSet::new();
-        for list in guard.values() {
-            for inst in list {
-                if merged_seen_ids.insert(inst.instance_id.clone()) {
-                    merged_instances.push(inst.clone());
+        for id in order.iter() {
+            if let Some(list) = guard.get(id) {
+                for inst in list {
+                    if merged_seen_ids.insert(inst.instance_id.clone()) {
+                        merged_instances.push(inst.clone());
+                    }
                 }
             }
         }
@@ -98,6 +107,11 @@ impl CompositeDiscoveryClient {
                 .collect();
             for (svc, sub) in subscriptions {
                 Self::register_one_source(&client, &svc, &sub).await;
+                // 新源并入订阅的顺序快照:与 clients 列表一致地 append 到末尾
+                // (同 id 更新先移除旧位置),保持 merge_cache 与 get_instances 同序。
+                let cid = client.client_id().to_string();
+                sub.order.lock().retain(|x| x != &cid);
+                sub.order.lock().push(cid);
                 // 新源实例并入后下发一次合并快照
                 (sub.callback)(sub.merge_cache());
             }
@@ -129,7 +143,9 @@ impl CompositeDiscoveryClient {
 
         // 3. 清理该源在订阅 cache 中的条目并触发合并:
         //    已删除源的实例必须即时从合并结果中消失,而不是残留在 cache 直到下次推送。
+        //    顺序快照同步移除该 id,避免残留条目继续参与去重顺序。
         for sub in self.subscriptions.lock().values() {
+            sub.order.lock().retain(|x| x != id);
             if sub.cache.lock().remove(id).is_some() {
                 (sub.callback)(sub.merge_cache());
             }
@@ -324,8 +340,11 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         service_name: &str,
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
     ) -> Result<()> {
+        // 0. 快照当前子源列表,并按配置列表序固化顺序(merge_cache 去重依据)。
+        let clients = self.clients.load_full();
         let subscription = Arc::new(ServiceSubscription {
             cache: Mutex::new(BTreeMap::new()),
+            order: Mutex::new(clients.iter().map(|c| c.client_id().to_string()).collect()),
             callback,
         });
         // 允许重复订阅:LB 策略变更驱逐后重建会再次 subscribe 同一服务。
@@ -337,7 +356,6 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
         // 1. 并发拉取所有子源初始实例(单源 1s 超时):串行拉取会使多源懒加载
         //    首请求延迟退化为 N×1s。统计各源拉取成败,供末尾的失败判定使用。
-        let clients = self.clients.load_full();
         let mut failed_fetch: Vec<String> = Vec::new();
         {
             use futures::future::join_all;
@@ -537,6 +555,49 @@ mod tests {
         let err_msg = format!("{:?}", res.err().unwrap());
         assert!(err_msg.contains("Static config error"));
         assert!(err_msg.contains("Nacos timeout"));
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_dedup_wins_by_config_order() {
+        // 回归:多源提供相同 instance_id 时,去重胜者必须与 get_instances 一致
+        // (配置列表序首现胜出),不能按 client_id 字典序(BTreeMap)翻转,否则
+        // weight/metadata 在首拉与推送之间静默突变。
+        // 配置序 s1 在前、n1 在后;若按字典序则是 n1 在前,可验证不再按字典序。
+        let mut inst_s1 = inst("dup", "test", 8080);
+        inst_s1.metadata.insert("src".to_string(), "s1".to_string());
+        let mut inst_n1 = inst("dup", "test", 8081);
+        inst_n1.metadata.insert("src".to_string(), "n1".to_string());
+        let client1 = MockDiscoveryClient::new_arc("s1", "Static", vec![inst_s1]);
+        let client2 = MockDiscoveryClient::new_arc("n1", "Nacos", vec![inst_n1]);
+        let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
+
+        // 首拉(get_instances)与订阅推送(merge_cache)的胜者必须同为配置序靠前的 s1
+        let pulled = composite.get_instances("test").await.unwrap();
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(
+            pulled[0].metadata.get("src").map(|s| s.as_str()),
+            Some("s1")
+        );
+
+        let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
+        let received_clone = received.clone();
+        composite
+            .subscribe(
+                "test",
+                Arc::new(move |insts| {
+                    received_clone.lock().push(insts);
+                }),
+            )
+            .await
+            .unwrap();
+        let got = received.lock();
+        assert_eq!(got.len(), 1, "subscribe 应下发一次初始合并快照");
+        assert_eq!(got[0].len(), 1);
+        assert_eq!(
+            got[0][0].metadata.get("src").map(|s| s.as_str()),
+            Some("s1"),
+            "订阅去重胜者必须与 get_instances 一致(配置列表序),而非 client_id 字典序"
+        );
     }
 
     #[tokio::test]
