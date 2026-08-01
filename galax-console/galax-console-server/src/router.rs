@@ -97,9 +97,11 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
     // 前端与 API 同源部署(baseURL /api,生产由本服务 embed,开发经 Vite 同源代理),
     // 不需要 CORS;permissive 反射任意 Origin 会消除浏览器对 API 的跨域隔离,
     // 一旦 token 落入其他源即变成完整 CSRF + 响应读取通道,属纯防御减分项。
-    let app = Router::new()
-        .nest("/api", api_router)
-        .layer(from_fn(security_headers));
+    let app = Router::new().nest("/api", api_router);
 
-    setup_frontend_routing(app)
+    // 安全头 layer 必须加在 setup_frontend_routing 的 fallback **之后**:
+    // axum 的 fallback 端点注册会替换已被 layer 包裹的旧端点,若先 layer 再注册
+    // fallback,index.html 与全部静态资源(前端 UI 本身)将不带安全头,
+    // 点击劫持防护对主要攻击面失效。
+    setup_frontend_routing(app).layer(from_fn(security_headers))
 }
