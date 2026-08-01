@@ -70,6 +70,15 @@ impl McpProtocolAdapter {
         state: &McpCtx,
         response_header: &mut pingora::http::ResponseHeader,
     ) {
+        if state.is_notification {
+            // 通知类请求(无 id):JSON-RPC 规范规定服务端不得回任何响应。
+            // assemble_mcp_response 已清空 body,这里把状态改写为 202 Accepted
+            // 而非 200 + application/json——客户端收到"200 空 JSON"会当作
+            // 正常响应,与规范语义不符。
+            let _ = response_header.set_status(202);
+            let _ = response_header.remove_header("Content-Length");
+            return;
+        }
         if state.transport_mode == TransportMode::Sse {
             let _ = response_header.set_status(202);
         } else {
