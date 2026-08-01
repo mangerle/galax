@@ -256,10 +256,12 @@ impl GatewayPlugin for ApiSignaturePlugin {
             hasher.update(b.as_ref());
         }
         if end_of_stream {
-            let hasher = ctx
-                .request_body_hasher
-                .take()
-                .expect("end 时 hasher 必存在");
+            // 正常情况下 hasher 在签名校验通过且声明了 X-Body-Sha256 时初始化,
+            // 此处若缺失(如未来重构改变了初始化点)不 panic,记录 warn 后跳过校验
+            let Some(hasher) = ctx.request_body_hasher.take() else {
+                log::warn!("ApiSignature 插件: 请求结束时请求体哈希器缺失,跳过摘要校验");
+                return Ok(PluginAction::Continue);
+            };
             let digest = hasher.finalize();
             let actual = digest
                 .iter()
