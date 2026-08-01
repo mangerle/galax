@@ -76,7 +76,12 @@ impl RouteRegistry {
 
         let mut router = MatchitRouter::new();
         let mut fallbacks: Vec<FallbackEntry> = Vec::new();
-        for (path, mut chain_routes) in path_to_routes {
+        // catch-all 模式最后插入:matchit 同层互斥(先注册者获胜),参数段/静态路由
+        // 更具体,应优先注册进树;冲突的 catch-all 转入回退链。同时消除 HashMap
+        // 迭代序不确定性导致的注册顺序漂移。
+        let mut path_entries: Vec<(String, Vec<Arc<Route>>)> = path_to_routes.into_iter().collect();
+        path_entries.sort_by_key(|(path, _)| path.ends_with("{*path}"));
+        for (path, mut chain_routes) in path_entries {
             // order 越小越优先匹配
             chain_routes.sort_by_key(|r| r.order);
             let chain = RouteChain {
@@ -214,22 +219,27 @@ fn catch_all_bare_prefix(pattern: &str) -> Option<String> {
 }
 
 /// 格式化路径，使之与 matchit 兼容。
-/// 例如把 "/api/**" 转换为 "/api/{*path}"
+/// - `"/api/**"` 转换为多段 catch-all `"/api/{*path}"`(匹配任意层级)
+/// - `"/api/*"` 转换为单段参数 `"/api/{seg}"`(仅匹配单段,与 Spring 语义一致,
+///   不再与 `/**` 折叠为同一 catch-all)
 fn format_matchit_path(pattern: &str) -> String {
     let mut p = pattern.to_string();
     if !p.starts_with('/') {
         p.insert(0, '/');
     }
-    // 替换通配符为 matchit 的 {*path} 语法
-    for suffix in &["/**", "/*"] {
-        if p.ends_with(suffix) {
-            p.truncate(p.len() - suffix.len());
-            if !p.ends_with('/') {
-                p.push('/');
-            }
-            p.push_str("{*path}");
-            break;
+    let base = |rest: &str| -> String {
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            "/".to_string()
+        } else {
+            rest.to_string()
         }
+    };
+    if let Some(rest) = p.strip_suffix("/**") {
+        return format!("{}/{{*path}}", base(rest));
+    }
+    if let Some(rest) = p.strip_suffix("/*") {
+        return format!("{}/{{seg}}", base(rest));
     }
     p
 }
@@ -368,6 +378,51 @@ mod tests {
             .expect("多段应回退到 catch-all 链");
         assert_eq!(route.id, "catch-route");
         assert_eq!(params, vec![("path".to_string(), "a/b".to_string())]);
+    }
+
+    #[test]
+    fn test_single_segment_wildcard() {
+        // /* 只匹配单段,不再与 /** 折叠为同一 catch-all
+        let mut def = RouteDefinition::new("single-seg", "lb://svc");
+        def.predicates = Predicates {
+            path: Some(vec!["/user/*".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![def.clone()]).unwrap();
+
+        assert!(
+            registry
+                .match_route("/user/123", "GET", None, |_| None)
+                .is_some()
+        );
+        assert!(
+            registry
+                .match_route("/user/a/b", "GET", None, |_| None)
+                .is_none(),
+            "/* 不应匹配多段路径"
+        );
+
+        // 与 /user/** 并存:单段与多段各司其职
+        let mut def2 = RouteDefinition::new("multi-seg", "lb://svc2");
+        def2.predicates = Predicates {
+            path: Some(vec!["/user/**".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![def.clone(), def2]).unwrap();
+        let (route, _) = registry
+            .match_route("/user/a/b", "GET", None, |_| None)
+            .expect("多段应命中 /** 路由");
+        assert_eq!(route.id, "multi-seg");
+        let (route, _) = registry
+            .match_route("/user/123", "GET", None, |_| None)
+            .expect("单段应命中 /* 路由");
+        assert_eq!(route.id, "single-seg");
+        let (route, _) = registry
+            .match_route("/user/", "GET", None, |_| None)
+            .expect("空段应命中 /** 路由");
+        assert_eq!(route.id, "multi-seg");
     }
 
     #[test]
