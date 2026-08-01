@@ -201,7 +201,10 @@ impl Gateway {
                     "MCP 通知类请求 [{:?}] 转发上游失败,按规范不回发错误响应: {err_msg}",
                     state.request_id
                 );
-                let _ = respond_short_circuit(session, 202, "", None).await;
+                // 数据面错误响应同样附加 CORS 头:浏览器 MCP 客户端(fetch)
+                // 读不到带 CORS 的错误响应时,只能看到网络错误而非协议错误。
+                let headers = mcp::control::mcp_cors_headers(None);
+                let _ = respond_short_circuit(session, 202, "", Some(headers)).await;
                 return;
             }
             let err = galax_mcp::JsonRpcError::new(
@@ -215,10 +218,12 @@ impl Gateway {
                         crate::metrics::MCP_SSE_DROPPED.inc();
                     }
                 }
-                let _ = respond_short_circuit(session, 202, "", None).await;
+                let headers = mcp::control::mcp_cors_headers(None);
+                let _ = respond_short_circuit(session, 202, "", Some(headers)).await;
             } else {
                 let err_body = serde_json::to_string(&err).unwrap_or_default();
-                let _ = respond_short_circuit(session, 200, &err_body, None).await;
+                let headers = mcp::control::mcp_cors_headers(None);
+                let _ = respond_short_circuit(session, 200, &err_body, Some(headers)).await;
             }
         } else {
             let err_body = GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", err_msg);

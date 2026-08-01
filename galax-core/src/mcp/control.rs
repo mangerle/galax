@@ -45,12 +45,26 @@ fn metric_method_label(method: &str) -> String {
     }
 }
 
-/// MCP 控制面短路统一入口:附加 CORS 头后走共享短路路径。
+/// MCP 响应的 CORS 头(合并进既有自定义头)。
 ///
 /// 浏览器跨域 MCP 客户端(Streamable HTTP over fetch/SSE)要求响应携带
 /// `Access-Control-Allow-Origin`,否则整个响应(包括错误体)被浏览器拦截。
 /// 短路路径不经 response_filter,CorsPlugin 的响应逻辑执行不到,必须在
-/// 控制面直接附加。无凭证场景用 `*` + `Vary: Origin` 即可。
+/// MCP 相关路径直接附加。无凭证场景用 `*` + `Vary: Origin` 即可。
+pub(crate) fn mcp_cors_headers(
+    existing: Option<HashMap<String, String>>,
+) -> HashMap<String, String> {
+    let mut headers = existing.unwrap_or_default();
+    headers
+        .entry("Access-Control-Allow-Origin".to_string())
+        .or_insert_with(|| "*".to_string());
+    headers
+        .entry("Vary".to_string())
+        .or_insert_with(|| "Origin".to_string());
+    headers
+}
+
+/// MCP 控制面短路统一入口:附加 CORS 头后走共享短路路径。
 async fn respond_mcp_short_circuit(
     session: &mut Session,
     ctx: &mut GatewayCtx,
@@ -58,13 +72,7 @@ async fn respond_mcp_short_circuit(
     body: &str,
     headers: Option<HashMap<String, String>>,
 ) -> Result<bool> {
-    let mut headers = headers.unwrap_or_default();
-    headers
-        .entry("Access-Control-Allow-Origin".to_string())
-        .or_insert_with(|| "*".to_string());
-    headers
-        .entry("Vary".to_string())
-        .or_insert_with(|| "Origin".to_string());
+    let headers = mcp_cors_headers(headers);
     ctx.short_circuited = true;
     let _ = crate::respond_short_circuit(session, status, body, Some(headers)).await;
     Ok(true)

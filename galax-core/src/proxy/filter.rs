@@ -196,6 +196,18 @@ impl Gateway {
                         .inc();
                     record_request(route_id, method, status);
                     ctx.short_circuited = true;
+                    // MCP 路由上的插件短路(如鉴权 401)同样附加 CORS 头:
+                    // 短路路径不经 response_filter,CorsPlugin 执行不到,
+                    // 浏览器 MCP 客户端读不到被拦响应(网络错误替代协议错误)。
+                    let headers = if ctx
+                        .matched_route
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.target, UpstreamTarget::Mcp))
+                    {
+                        Some(mcp::control::mcp_cors_headers(headers))
+                    } else {
+                        headers
+                    };
                     let _ = respond_short_circuit(session, status, &body, headers).await;
                     return Ok(true);
                 }
