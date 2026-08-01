@@ -356,6 +356,12 @@ impl ConfigStore for MysqlConfigStore {
         let mut route = row.into_def()?;
         modify(&mut route).context("修改路由失败")?;
         validate_route_entity(&route)?;
+        // 路由 id(= 路由名称)是主键,不可变更:修改闭包若改了 id,下面的 upsert 会
+        // 按新 id INSERT 出一条新行(重命名变复制),或静默覆盖另一条同名路由,
+        // 旧行原样残留——与 File 后端原位替换语义分叉。存储层硬性拒绝。
+        if route.id != id {
+            anyhow::bail!("路由 id 不可修改(禁止重命名): {} -> {}", id, route.id);
+        }
         Self::upsert_route_inner(&route, &mut tx).await?;
         Self::bump_version(&mut tx).await?;
         tx.commit().await.context("提交配置写事务失败")?;

@@ -400,6 +400,54 @@ async fn test_mysql_update_route_with() {
 
 #[tokio::test]
 #[ignore]
+async fn test_mysql_update_route_rejects_rename() {
+    let _guard = DB_LOCK.lock();
+    let Some(store) = setup().await else { return };
+    store.upsert_route(route("a", "lb://a")).await.unwrap();
+    store.upsert_route(route("b", "lb://b")).await.unwrap();
+
+    // 回归:路由 id 是主键,修改闭包改 id 时存储层必须拒绝——
+    // 否则 upsert 按新 id INSERT 出复制行(重命名变复制),或覆盖另一条路由。
+    let err = store
+        .update_route_with(
+            "a",
+            Box::new(|r| {
+                r.id = "a2".to_string();
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("不可修改"),
+        "应明确提示禁止重命名,实际: {err:?}"
+    );
+
+    // 重命名为已存在路由的 id:同样必须拒绝,不能静默覆盖 b 的内容
+    let err = store
+        .update_route_with(
+            "a",
+            Box::new(|r| {
+                r.id = "b".to_string();
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("不可修改"),
+        "重命名到已存在路由也必须被拒绝,实际: {err:?}"
+    );
+
+    // 数据完好:a、b 两条原样保留,无复制行、无覆盖
+    let config = store.load_config().await.unwrap();
+    let mut ids: Vec<&str> = config.routes.iter().map(|r| r.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["a", "b"], "重命名被拒绝后数据不得有任何变化");
+}
+
+#[tokio::test]
+#[ignore]
 async fn test_mysql_global_plugin_crud() {
     let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };

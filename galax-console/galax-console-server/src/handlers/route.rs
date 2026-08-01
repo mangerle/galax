@@ -62,6 +62,15 @@ pub async fn update_route(
     AxumPath(route_id): AxumPath<String>,
     Json(payload): Json<FrontendRoute>,
 ) -> impl IntoResponse {
+    // 路由名称(id)不可修改:frontend_to_route_def 用 name 作 id,若允许改名,
+    // 后端 upsert 会按新 id 插入新行(重命名变复制),或覆盖另一条同名路由。
+    // 与用户管理的「username 不可变」语义对齐,改名请删除后重建。
+    if payload.name != route_id {
+        return bad_request(format!(
+            "路由名称不可修改:路径 [{}] 与请求体 name [{}] 不一致,改名请删除后重建",
+            route_id, payload.name
+        ));
+    }
     let mut route_def = match frontend_to_route_def(&payload) {
         Ok(def) => def,
         Err(err_msg) => {
