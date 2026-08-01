@@ -437,12 +437,22 @@ fn validate_mcp(
         }
     }
 
-    // base_path 冲突检测:不得与 path_prefix 相同,不得互相重复或互为前缀,
-    // 否则 match_endpoint_custom 的遍历匹配会产生歧义(端点识别问题 13)
+    // base_path 冲突检测:不得与 path_prefix 相同,不得**位于 path_prefix 之下**,
+    // 不得互相重复或互为前缀——否则 match_endpoint_custom 先遍历自定义 base_path
+    // 再降级默认规则,位于 prefix 之下的 base_path 会遮蔽其他服务的默认端点
+    // (如 base_path=/mcp-servers/foo 抢先匹配服务 foo 的 /mcp-servers/foo)。
     for (i, (id_i, bp_i)) in base_paths.iter().enumerate() {
         if *bp_i == prefix {
             bail!(
                 "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 冲突",
+                id_i,
+                bp_i,
+                prefix
+            );
+        }
+        if bp_i.starts_with(&format!("{}/", prefix)) || prefix.starts_with(&format!("{}/", bp_i)) {
+            bail!(
+                "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 互为前缀,会遮蔽默认端点",
                 id_i,
                 bp_i,
                 prefix
@@ -514,7 +524,7 @@ fn is_valid_phc(phc: &str) -> bool {
 
 /// 跨实体用户校验:username 格式 + 唯一性 + 至少一个 admin + password_hash 非空。
 fn validate_users(users: &[UserDefinition]) -> Result<()> {
-    let mut seen: HashSet<&str> = HashSet::with_capacity(users.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(users.len());
     let mut has_admin = false;
     for u in users {
         if !is_valid_username(&u.username) {
@@ -532,7 +542,9 @@ fn validate_users(users: &[UserDefinition]) -> Result<()> {
                 u.username
             );
         }
-        if !seen.insert(u.username.as_str()) {
+        // 重名检测大小写不敏感:与控制台 create_user 的 eq_ignore_ascii_case 一致,
+        // 防止 File/MySQL 全量写路径允许 Admin 与 admin 并存导致三后端行为分叉。
+        if !seen.insert(u.username.to_ascii_lowercase()) {
             bail!("用户名重复: {}", u.username);
         }
         if u.role == UserRole::Admin {
