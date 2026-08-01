@@ -57,6 +57,12 @@ pub struct Gateway {
     /// 服务发现衍生的服务名集合
     discovered_services: Arc<ArcSwap<HashSet<String>>>,
 
+    /// 串行化 (base_config, discovered_services, state) 的「读-建-写」临界区:
+    /// 配置热更新(apply_dynamic / apply_config_events)与服务发现变更
+    /// (replace_discovered_services) 必须互斥,否则交错执行会产生丢失更新,
+    /// state 永久停留在旧配置与旧发现的组合上且无任何告警。
+    pub(crate) state_mutex: Arc<tokio::sync::Mutex<()>>,
+
     /// 重建失败的累计次数
     rebuild_fail_count: Arc<AtomicU64>,
 
@@ -99,6 +105,7 @@ impl Gateway {
             session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
             base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
+            state_mutex: Arc::new(tokio::sync::Mutex::new(())),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
             global_timeouts,
             ready: Arc::new(AtomicBool::new(false)),
@@ -116,6 +123,15 @@ impl Gateway {
         service_id: &str,
         pairs: Vec<galax_mcp::openapi::ParsedToolPair>,
     ) {
+        // 同步上下文无法 await state_mutex:拿不到锁(配置热更新/发现变更进行中)时
+        // 跳过本轮更新,由 MCP 刷新任务下轮(5s)重试,避免 rcu 与 store 互相覆盖。
+        let Ok(_guard) = self.state_mutex.try_lock() else {
+            log::warn!(
+                "MCP 服务 [{}] 工具表更新被跳过:网关状态更新进行中",
+                service_id
+            );
+            return;
+        };
         self.state.rcu(|current| {
             let mut new_services = current.mcp_registry.services_map().clone();
             if let Some(runtime) = new_services.get(service_id) {
@@ -137,6 +153,8 @@ impl Gateway {
 
     /// 应用动态配置 (全量重构)
     pub async fn apply_dynamic(&self, config: DynamicConfig) {
+        // 与 replace_discovered_services / apply_config_events 串行,防丢失更新竞态
+        let _guard = self.state_mutex.lock().await;
         let discovered = self.discovered_services.load_full();
         let base_routes_count = config.routes.len();
         let config_arc = Arc::new(config);
@@ -181,6 +199,9 @@ impl Gateway {
 
         self.base_config.store(config_arc);
         self.state.store(Arc::new(new_state));
+
+        // 三件套(读-建-写)完成,释放串行锁;后续副作用收敛不需要一致性保证
+        drop(_guard);
 
         self.handle_rebuild_success(merged_count, base_routes_count, discovered.len());
 
@@ -245,6 +266,8 @@ impl Gateway {
 
     /// 按 [`ConfigEvent`] 细粒度增量应用配置变更
     pub async fn apply_config_events(&self, config: DynamicConfig, events: &[ConfigEvent]) {
+        // 与 replace_discovered_services / apply_dynamic 串行,防丢失更新竞态
+        let _guard = self.state_mutex.lock().await;
         let discovered = self.discovered_services.load_full();
         let base_routes_count = config.routes.len();
         let config_arc = Arc::new(config);
@@ -353,6 +376,9 @@ impl Gateway {
         self.base_config.store(config_arc);
         self.state.store(new_state);
 
+        // 三件套(读-建-写)完成,释放串行锁;后续副作用收敛不需要一致性保证
+        drop(_guard);
+
         self.mark_ready();
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
 
@@ -444,31 +470,51 @@ impl Gateway {
         }
     }
 
-    /// 全量替换服务发现衍生的服务名集合
-    pub fn replace_discovered_services(&self, services: HashSet<String>) {
+    /// 全量替换服务发现衍生的服务名集合。
+    ///
+    /// 与 apply_dynamic / apply_config_events 通过 [`Self::state_mutex`] 串行,
+    /// 保证 (base_config, discovered_services, state) 三者始终出自同一份快照;
+    /// 路由树构建在 `spawn_blocking` 中执行,避免阻塞 Pingora runtime worker 线程。
+    pub async fn replace_discovered_services(&self, services: HashSet<String>) {
+        let _guard = self.state_mutex.lock().await;
         let base = self.base_config.load_full();
         let base_routes_count = base.routes.len();
         let discovered_count = services.len();
 
-        let (new_state, merged_count) =
-            match try_build_state(&base, &services, self.default_paths()) {
-                Ok(x) => x,
-                Err(e) => {
-                    self.handle_rebuild_failure("服务发现变更", &e);
-                    return;
-                }
-            };
+        let config_for_build = base;
+        let services_for_build = services;
+        let services_clone = services_for_build.clone();
+        let default_paths_owned = self.default_cert_paths.clone();
+        let build_result = tokio::task::spawn_blocking(move || {
+            let default_paths = default_paths_owned
+                .as_ref()
+                .map(|(c, k)| (c.as_str(), k.as_str()));
+            try_build_state(&config_for_build, &services_clone, default_paths)
+        })
+        .await;
 
-        self.discovered_services.store(Arc::new(services));
+        let (new_state, merged_count) = match build_result {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) => {
+                self.handle_rebuild_failure("服务发现变更", &e);
+                return;
+            }
+            Err(e) => {
+                self.handle_rebuild_failure(
+                    "服务发现变更",
+                    &anyhow::anyhow!("重建 state 任务 join 失败: {e}"),
+                );
+                return;
+            }
+        };
+
+        self.discovered_services.store(Arc::new(services_for_build));
         self.state.store(Arc::new(new_state));
 
-        self.handle_rebuild_success(merged_count, base_routes_count, discovered_count);
-    }
+        // 三件套(读-建-写)完成,释放串行锁
+        drop(_guard);
 
-    fn default_paths(&self) -> Option<(&str, &str)> {
-        self.default_cert_paths
-            .as_ref()
-            .map(|(c, k)| (c.as_str(), k.as_str()))
+        self.handle_rebuild_success(merged_count, base_routes_count, discovered_count);
     }
 
     fn handle_rebuild_failure(&self, context: &str, err: &anyhow::Error) {

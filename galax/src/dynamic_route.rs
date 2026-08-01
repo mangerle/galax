@@ -105,7 +105,9 @@ impl Service for DynamicRouteDiscoveryService {
 
                     // 委托给 Gateway 完成「与配置源路由合并 + 原子重建」
                     // replace_* 表明这是「全量替换」,而非增量添加
-                    self.gateway.replace_discovered_services(current_services.clone());
+                    self.gateway
+                        .replace_discovered_services(current_services.clone())
+                        .await;
 
                     last_services = current_services;
                 }
