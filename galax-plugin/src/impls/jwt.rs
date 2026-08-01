@@ -224,6 +224,10 @@ fn build_decoding_key(algorithm: Algorithm, config: &JwtConfig) -> anyhow::Resul
                 .secret
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("HMAC 算法需要配置 secret"))?;
+            // 最小密钥长度:HMAC 弱密钥可被离线爆破(HS256 需 ≥ 256bit 熵,保守下限 128bit)
+            if secret.len() < 16 {
+                anyhow::bail!("HMAC 算法 secret 长度不足 16 字节,弱密钥可被离线爆破");
+            }
             Ok(DecodingKey::from_secret(secret.as_bytes()))
         }
         Algorithm::RS256
@@ -272,7 +276,12 @@ fn extract_token(
         .get(header_name)
         .and_then(|v| v.to_str().ok())
     {
-        let token = raw.strip_prefix(token_prefix).unwrap_or(raw);
+        // 前缀剥离大小写不敏感(默认 "Bearer "):"bearer xxx" 也接受,标准客户端
+        // 可能使用任意大小写组合。
+        let token = raw
+            .strip_prefix(token_prefix)
+            .or_else(|| strip_prefix_ignore_case(raw, token_prefix))
+            .unwrap_or(raw);
         let token = token.trim();
         if !token.is_empty() {
             return Some(token.to_string());
@@ -288,19 +297,68 @@ fn extract_token(
     })
 }
 
-/// 从 query string 中按名取值。JWT 的 base64url 字符集不含需 percent 编码的字符,故不做解码。
+/// 从 query string 中按名取值,并对值做 URL 解码(`+` -> 空格, `%xx` -> 字节)。
+/// JWT 的 base64url 字符集本身不含需编码的字符,但客户端按标准仍可能
+/// percent 编码整个 query 值,不解码会导致「签名明明合法却校验必失败」。
 fn parse_query_value(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == name {
-                let v = v.trim();
+                let v = percent_decode(v.trim());
                 if !v.is_empty() {
-                    return Some(v.to_string());
+                    return Some(v);
                 }
             }
         }
     }
     None
+}
+
+/// URL 解码:`+` 转空格、`%xx` 转字节(UTF-8 非法时按字节 lossy 解码)。
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push(h << 4 | l);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 忽略大小写的前缀剥离(prefix 为 ASCII 场景,按字节切分安全)。
+fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
 }
 
 /// 将 claim 值转为可注入 header 的字符串。数组取字符串元素逗号拼接(常用于 groups/roles),
@@ -332,7 +390,8 @@ fn jwt_error_message(kind: &ErrorKind) -> String {
         ErrorKind::InvalidAudience => "JWT 受众(aud)不匹配".to_string(),
         ErrorKind::ImmatureSignature => "JWT 尚未生效(nbf)".to_string(),
         ErrorKind::InvalidToken => "JWT 格式无效".to_string(),
-        _ => format!("JWT 验证失败: {:?}", kind),
+        // 其余错误类型不向客户端回显 Debug 串(可能泄露内部细节,如缺失的 claim 名)
+        _ => "JWT 验证失败".to_string(),
     }
 }
 
@@ -382,9 +441,9 @@ mod tests {
 
     #[test]
     fn valid_hs256_token_decodes() {
-        let plugin = make_hs256_plugin("s3cret");
+        let plugin = make_hs256_plugin("s3cret-s3cret-s3cret");
         let claims = json!({ "sub": "alice", "exp": now_secs() + 300 });
-        let token = encode_hs256("s3cret", &claims);
+        let token = encode_hs256("s3cret-s3cret-s3cret", &claims);
         let data = decode::<Value>(&token, &plugin.decoding_key, &plugin.validation).unwrap();
         assert_eq!(
             data.claims.get("sub").and_then(|v| v.as_str()),
@@ -396,7 +455,7 @@ mod tests {
     fn fast_path_ignored_any_decodes() {
         let plugin = JwtPlugin::new(JwtConfig {
             algorithm: "HS256".to_string(),
-            secret: Some("s3cret".to_string()),
+            secret: Some("s3cret-s3cret-s3cret".to_string()),
             public_key: None,
             header_name: None,
             token_prefix: None,
@@ -408,7 +467,7 @@ mod tests {
         })
         .unwrap();
         let claims = json!({ "sub": "bob", "exp": now_secs() + 300 });
-        let token = encode_hs256("s3cret", &claims);
+        let token = encode_hs256("s3cret-s3cret-s3cret", &claims);
         assert!(
             decode::<serde::de::IgnoredAny>(&token, &plugin.decoding_key, &plugin.validation)
                 .is_ok()
@@ -417,17 +476,17 @@ mod tests {
 
     #[test]
     fn expired_token_rejected() {
-        let plugin = make_hs256_plugin("s3cret");
+        let plugin = make_hs256_plugin("s3cret-s3cret-s3cret");
         // 5 分钟前过期,leeway 60s 不足以挽救
         let claims = json!({ "sub": "alice", "exp": now_secs() - 300 });
-        let token = encode_hs256("s3cret", &claims);
+        let token = encode_hs256("s3cret-s3cret-s3cret", &claims);
         let err = decode::<Value>(&token, &plugin.decoding_key, &plugin.validation).unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::ExpiredSignature));
     }
 
     #[test]
     fn wrong_secret_rejected() {
-        let plugin = make_hs256_plugin("correct");
+        let plugin = make_hs256_plugin("correct-correct-correct");
         let claims = json!({ "sub": "alice", "exp": now_secs() + 300 });
         let token = encode_hs256("wrong", &claims);
         let err = decode::<Value>(&token, &plugin.decoding_key, &plugin.validation).unwrap_err();
