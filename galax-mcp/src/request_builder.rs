@@ -127,15 +127,24 @@ fn value_to_str(val: &Value) -> String {
     }
 }
 
+/// 百分号编码的 hex 大写字符表,按字节值索引(高 4 位 / 低 4 位各查一次)。
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
 /// RFC 3986 unreserved 字符集之外的字符做百分号编码。
 fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    // 预分配上界:最坏情况下每个字节都需编码为 3 字符(%XX),
+    // 避免逐字节 format! 的重复堆分配
+    let mut out = String::with_capacity(input.len() * 3);
     for b in input.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char);
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX_UPPER[(b >> 4) as usize] as char);
+                out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+            }
         }
     }
     out
