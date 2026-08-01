@@ -33,12 +33,12 @@ impl Gateway {
         let state = self.state.load();
         let registry_guard = &state.route_registry;
 
-        let (match_result, request_uri) = {
+        let match_result = {
             let req_header = session.req_header();
             let path = req_header.uri.path();
             let method = req_header.method.as_str();
 
-            let res = registry_guard.match_route(path, method, req_header.uri.query(), |name| {
+            registry_guard.match_route(path, method, req_header.uri.query(), |name| {
                 if name == "Host" {
                     // HTTP/2 客户端不发送 host 头:规范将 :authority 伪头解析进
                     // uri 的 authority,HeaderMap 中无 "Host" 键。若不兜底,
@@ -54,8 +54,7 @@ impl Gateway {
                         .get(name)
                         .and_then(|val| val.to_str().ok())
                 }
-            });
-            (res, req_header.uri.clone())
+            })
         };
 
         let (route, path_params) = match match_result {
@@ -74,7 +73,7 @@ impl Gateway {
                 // 同时保证 mcp_registry 与上方 route_registry 取自同一快照,
                 // 消除热更新窗口期内的快照不一致。
                 let mcp_nonempty = !state.mcp_registry.is_empty();
-                let req_path = request_uri.path();
+                let req_path = session.req_header().uri.path();
                 let is_mcp = mcp_nonempty
                     && !matches!(
                         galax_mcp::match_endpoint_custom(req_path, &prefix, &custom_paths),
@@ -84,12 +83,24 @@ impl Gateway {
                 if is_mcp {
                     match state.route_registry.routes().get(engine::MCP_ROUTE_ID) {
                         Some(r) => (r, Vec::new()),
-                        None => return Ok(true),
+                        // 防御性分支(正常不可达:try_build_state 失败会整体回滚,
+                        // 注册表必然含 MCP catch-all 路由):直接 return Ok(true)
+                        // 等于"响应已完成"却什么都没写,客户端无响应挂死。
+                        None => {
+                            let err = crate::GatewayErrorResponse::new_json(
+                                None,
+                                "Not Found",
+                                "MCP 聚合路由未注册",
+                            );
+                            ctx.short_circuited = true;
+                            let _ = respond_short_circuit(session, 404, &err, None).await;
+                            return Ok(true);
+                        }
                     }
                 } else {
                     // 仅记录路径,不回显 query 串:query 中可能携带 token 等敏感参数,
                     // 回显会同时进日志文件与 404 响应体。
-                    let path = request_uri.path();
+                    let path = session.req_header().uri.path();
                     warn!("请求匹配失败 path: {}", path);
                     metrics::ROUTE_MATCH_FAILURES.inc();
                     let method = session.req_header().method.as_str();
