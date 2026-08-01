@@ -166,11 +166,15 @@ impl DiscoveryClient for NacosDiscoveryClient {
                 Ok(())
             }
             Err(e) => {
-                // 注销失败:listener 放回 map,dispose 时仍会再尝试一次;
-                // 若直接丢弃,SDK 侧监听永久留存,被驱逐 LB 的回调被永久保活。
-                self.subscribed
-                    .lock()
-                    .insert(service_name.to_string(), listener);
+                // 注销失败:仅当该服务尚未被新的 subscribe 占用时,把旧 listener
+                // 放回 map(dispose 时仍会再尝试一次);若直接丢弃,SDK 侧监听永久
+                // 留存,被驱逐 LB 的回调被永久保活。无条件 insert 会覆盖并发
+                // 新订阅的 listener,导致新订阅在 SDK 侧永久留存无法注销。
+                let mut map = self.subscribed.lock();
+                if !map.contains_key(service_name) {
+                    map.insert(service_name.to_string(), listener);
+                }
+                drop(map);
                 Err(anyhow::anyhow!(
                     "Nacos 取消订阅 [{}] 失败: {:?}",
                     service_name,

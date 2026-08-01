@@ -154,34 +154,37 @@ cat leaf.crt intermediate.crt > server.crt
 | 路由来源 | 上游协议决定方式 |
 | :--- | :--- |
 | **显式路由**(`gateway-dynamic.yaml` 的 `routes`) | 路由 `uri` 的 scheme(`lb://` vs `lbs://`)直接决定 |
-| **动态兜底路由**(服务发现衍生,`merge_routes` 生成) | 服务级配置 `services.<name>.scheme` 决定,默认 `http` |
+| **动态兜底路由**(服务发现衍生,`merge_routes` 生成) | 服务级配置 `services.<name>` 的 `protocol` + `tls` 字段决定,默认 `http` |
 
-### 4.2 动态兜底路由的 `scheme` 字段
+### 4.2 动态兜底路由的 TLS 字段
 
-动态兜底路由由 `merge_routes` 自动生成,此前硬编码 `lb://`(HTTP),使自动发现的服务无法走 HTTPS 上游。现已扩展 `ServiceConfig.scheme` 字段:
+动态兜底路由由 `merge_routes` 自动生成,此前硬编码 `lb://`(HTTP),使自动发现的服务无法走 HTTPS 上游。现在由 `ServiceConfig` 的 `protocol` + `tls` 两个字段决定:
 
 ```yaml
 # gateway-dynamic.yaml 的 services 段
 services:
   user-service:
     lb_policy: "round_robin"
-    scheme: "https"      # 该服务的动态兜底路由据此生成 lbs://;默认 http
+    protocol: "http"   # http / http2 / websocket
+    tls: true          # true 时兜底路由生成 lbs://(HTTPS);默认 false
 ```
 
-`merge_routes` 生成兜底路由时,按服务名查 `base.services` 取 `scheme`:
+> ⚠️ 注意:早期文档曾记载 `services.<name>.scheme` 字段,该字段**并不存在**;
+> serde 对未知键静默忽略,按旧文档配置 `scheme: https` 的 HTTPS 上游声明会被
+> 静默丢弃、流量明文上行且无任何报错。请使用 `protocol` + `tls` 字段。
+
+`merge_routes` 生成兜底路由时,按服务名查 `base.services` 取 `protocol`/`tls`:
 
 ```rust
-// galax-core/src/engine.rs
-let scheme = base.services.get(svc).map(|s| s.scheme).unwrap_or_default();
-let target_uri = match scheme {
-    Scheme::Http => format!("lb://{}", svc),
-    Scheme::Https => format!("lbs://{}", svc),
-};
+// galax-core/src/engine/builder.rs (merge_routes)
+let service_cfg = base.services.get(svc);
+let (protocol, tls) = service_cfg.map(|s| (s.protocol, s.tls)).unwrap_or_default();
+let target = UpstreamTarget::LoadBalance { service_name: svc, is_tls: tls, protocol };
 ```
 
-**作用范围**:`scheme` 字段**仅作用于动态兜底路由**。显式路由的协议始终由其 `uri` scheme 决定,不受此字段影响——避免一份配置两个入口互相覆盖。
+**作用范围**:`protocol`/`tls` **仅作用于动态兜底路由**。显式路由的协议始终由其 `uri` scheme 决定,不受此字段影响——避免一份配置两个入口互相覆盖。
 
-**热更新**:`scheme` 随 `services` 段热重载,与 `lb_policy` 同路径:修改 `gateway-dynamic.yaml` 保存后,300ms 内 `ConfigStoreService` 推送新配置,`apply_dynamic` 重建路由树并原子替换,`lbs://` 兜底路由即时生效。
+**热更新**:随 `services` 段热重载,与 `lb_policy` 同路径:修改 `gateway-dynamic.yaml` 保存后,300ms 内 `ConfigStoreService` 推送新配置,`apply_dynamic` 重建路由树并原子替换,`lbs://` 兜底路由即时生效。
 
 **抑制规则不变**:若显式路由已存在同 URI 的 `lbs://svc`,则 discovered 中 `svc` 的兜底路由被抑制(避免重复),与 `scheme` 取值无关。
 
