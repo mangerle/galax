@@ -102,7 +102,20 @@ pub async fn update_discovery_source(
             {
                 anyhow::bail!(ConflictErr(format!("发现源 ID [{}] 已存在", payload.id())));
             }
+            // 密码哨兵:列表接口对 Nacos 源脱敏返回 "******",前端编辑时密码框不回填
+            // 真实值,保存仍提交哨兵——此处识别哨兵并保留原密码,防止真实口令被
+            // 覆盖为字面量 ******(认证中断且不可恢复)。
+            let original_password = match &config.discovery_sources[idx] {
+                galax_common::DiscoveryConfig::Nacos { password, .. } => password.clone(),
+                _ => None,
+            };
             config.discovery_sources[idx] = payload;
+            if let galax_common::DiscoveryConfig::Nacos { password, .. } =
+                &mut config.discovery_sources[idx]
+                && password.as_deref() == Some("******")
+            {
+                *password = original_password;
+            }
             Ok(())
         }))
         .await;

@@ -89,7 +89,12 @@
               </a-col>
               <a-col :span="12">
                 <a-form-item label="密码">
-                  <a-input-password v-model:value="formState.password" placeholder="可选" />
+                  <!-- 密码不回显(列表接口已脱敏):编辑时以哨兵 ****** 回填,
+                       不输入新值保存即保持不变;输入新值则更换密码 -->
+                  <a-input-password
+                    v-model:value="formState.password"
+                    :placeholder="drawerMode === 'edit' ? '留空/不修改则保持不变' : '可选'"
+                  />
                 </a-form-item>
               </a-col>
             </a-row>
@@ -321,7 +326,8 @@ function showEditDrawer(record: any) {
     namespace: c.namespace || '',
     group: c.group || '',
     username: c.username || '',
-    password: c.password || '',
+    // 编辑时以哨兵回填:后端识别 ****** 时保留原密码(防止字面量覆盖真实口令)
+    password: drawerMode.value === 'edit' ? '******' : c.password || '',
     services: services.length ? services : [emptyService()],
   };
   drawerVisible.value = true;
