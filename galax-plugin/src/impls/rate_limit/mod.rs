@@ -161,7 +161,9 @@ impl RateLimitPlugin {
     /// 懒清理:移除超过 `IDLE_TTL` 未活动的 entry。
     /// 仅在 entry 数量超过 `MAX_ENTRIES` 时触发,平时零开销。
     fn evict_idle(&self, now: Instant) {
-        let cutoff = now - IDLE_TTL;
+        // checked_sub:进程启动不足 IDLE_TTL 时 `now - IDLE_TTL` 会 panic(Instant 无符号),
+        // 此时尚无 entry 能超过 TTL,直接以 now 为界(等价于不过滤)。
+        let cutoff = now.checked_sub(IDLE_TTL).unwrap_or(now);
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.last_access > cutoff);
         log::info!(
