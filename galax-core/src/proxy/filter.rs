@@ -76,7 +76,10 @@ impl Gateway {
                         None => return Ok(true),
                     }
                 } else {
-                    warn!("请求匹配失败 uri: {}", request_uri);
+                    // 仅记录路径,不回显 query 串:query 中可能携带 token 等敏感参数,
+                    // 回显会同时进日志文件与 404 响应体。
+                    let path = request_uri.path();
+                    warn!("请求匹配失败 path: {}", path);
                     metrics::ROUTE_MATCH_FAILURES.inc();
                     let method = session.req_header().method.as_str();
                     record_request("unmatched", method, 404);
@@ -84,7 +87,7 @@ impl Gateway {
                     let err_json = GatewayErrorResponse::new_json(
                         None,
                         "Not Found",
-                        &format!("请求匹配失败 uri: {}", request_uri),
+                        &format!("请求匹配失败 path: {}", path),
                     );
                     let _ = respond_short_circuit(session, 404, &err_json, None).await;
                     return Ok(true);
