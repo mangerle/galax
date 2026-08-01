@@ -105,6 +105,26 @@ impl McpControlPlane {
                 )
                 .await
             }
+            (http::Method::OPTIONS, _) => {
+                // CORS 预检:405 分支广告的 Allow 头含 OPTIONS,若 OPTIONS 本身
+                // 返回 405,浏览器端 MCP 客户端(fetch/SSE)的预检必然失败,
+                // 网关对浏览器生态不可用。返回 200 + CORS 头(与共享短路路径
+                // 一致;规范的 204 需绕过 respond_short_circuit 的 body 写入)。
+                let mut headers = HashMap::new();
+                headers.insert("Allow".to_string(), "POST, OPTIONS".to_string());
+                headers.insert(
+                    "Access-Control-Allow-Methods".to_string(),
+                    "POST, OPTIONS".to_string(),
+                );
+                headers.insert(
+                    "Access-Control-Allow-Headers".to_string(),
+                    "mcp-session-id, accept, content-type".to_string(),
+                );
+                headers.insert("Access-Control-Max-Age".to_string(), "86400".to_string());
+                ctx.short_circuited = true;
+                let _ = crate::respond_short_circuit(session, 200, "", Some(headers)).await;
+                Ok(true)
+            }
             (http::Method::GET, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
                 // 按设计文档 §3.13: Streamable HTTP GET 端点返回 405 Method Not Allowed
                 let err = crate::GatewayErrorResponse::new_json(
@@ -148,10 +168,17 @@ impl McpControlPlane {
             .get("accept")
             .and_then(|v| v.to_str().ok())
         {
-            if !accept.contains("application/json")
-                && !accept.contains("text/event-stream")
-                && accept != "*/*"
-            {
+            // 按逗号拆分为媒体范围,逐个取主类型(去参数)做精确匹配:
+            // 旧的子串 contains 会把 application/json-patch+json 误判为可接受
+            // (它不含 JSON 响应),也会漏掉 application/* 这类合法通配。
+            let acceptable = accept.split(',').any(|range| {
+                let media_type = range.split(';').next().unwrap_or_default().trim();
+                matches!(
+                    media_type,
+                    "*/*" | "application/*" | "text/*" | "application/json" | "text/event-stream"
+                )
+            });
+            if !acceptable {
                 let err = crate::GatewayErrorResponse::new_json(
                     None,
                     "Not Acceptable",
