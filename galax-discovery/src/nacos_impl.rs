@@ -147,21 +147,37 @@ impl DiscoveryClient for NacosDiscoveryClient {
         let Some(listener) = listener else {
             return Ok(()); // 未订阅过,幂等返回
         };
-        self.naming_service
+        match self
+            .naming_service
             .unsubscribe(
                 service_name.to_string(),
                 Some(self.group_name.clone()),
                 Vec::new(),
-                listener,
+                listener.clone(),
             )
             .await
-            .map_err(|e| anyhow::anyhow!("Nacos 取消订阅 [{}] 失败: {:?}", service_name, e))?;
-        log::info!(
-            "Nacos 源 [{}] 已取消服务 [{}] 的订阅",
-            self.id,
-            service_name
-        );
-        Ok(())
+        {
+            Ok(()) => {
+                log::info!(
+                    "Nacos 源 [{}] 已取消服务 [{}] 的订阅",
+                    self.id,
+                    service_name
+                );
+                Ok(())
+            }
+            Err(e) => {
+                // 注销失败:listener 放回 map,dispose 时仍会再尝试一次;
+                // 若直接丢弃,SDK 侧监听永久留存,被驱逐 LB 的回调被永久保活。
+                self.subscribed
+                    .lock()
+                    .insert(service_name.to_string(), listener);
+                Err(anyhow::anyhow!(
+                    "Nacos 取消订阅 [{}] 失败: {:?}",
+                    service_name,
+                    e
+                ))
+            }
+        }
     }
 
     /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
