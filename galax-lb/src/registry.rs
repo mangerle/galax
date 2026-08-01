@@ -131,7 +131,7 @@ impl LoadBalancerRegistry {
         // 其余请求等待并共享结果;同时覆盖「cell 已存在但尚未初始化」的中间态。
         let result = cell
             .get_or_init(|| async {
-                self.build_load_balancer(service_name, discovery_client.clone())
+                self.build_load_balancer(service_name, discovery_client.clone(), &cell)
                     .await
             })
             .await;
@@ -140,7 +140,17 @@ impl LoadBalancerRegistry {
             Err(e) => {
                 // 构建失败(首次拉取/订阅失败,无实例变更推送通道):移除 cell,
                 // 下次请求重新走懒加载直到成功,修复「失败后永久 503」问题。
-                self.cells.remove(service_name);
+                // 移除前校验 Arc 指针身份:构建期间其他请求可能已重建出新 cell
+                // (如驱逐后并发懒加载),无条件 remove 会误删新 cell、使并发
+                // 构建成果丢失并退化回重复失败。
+                let is_current = self
+                    .cells
+                    .get(service_name)
+                    .map(|entry| Arc::ptr_eq(entry.value(), &cell))
+                    .unwrap_or(false);
+                if is_current {
+                    self.cells.remove(service_name);
+                }
                 Err(anyhow::anyhow!(
                     "服务 [{service_name}] 负载均衡器懒加载失败: {e}"
                 ))
@@ -151,10 +161,12 @@ impl LoadBalancerRegistry {
     /// 构建并初始化单个服务的负载均衡器,注册实例变更监听。
     /// 由 [`OnceCell::get_or_init`] 保证对同一服务全局只执行一次。
     /// 返回 (LB, 订阅句柄):句柄随 cell 一并保存,驱逐时按句柄精确注销。
+    /// `cell` 为本次构建所属的 cell:孤儿判定按 Arc 指针身份进行。
     async fn build_load_balancer(
         &self,
         service_name: &str,
         discovery_client: Arc<dyn DiscoveryClient>,
+        cell: &LoadBalancerCell,
     ) -> Result<(Arc<ServiceLoadBalancer>, SubscriptionToken)> {
         log::info!(
             "首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...",
@@ -247,7 +259,14 @@ impl LoadBalancerRegistry {
         // 无意义刷新;Nacos 侧 unsubscribe 先于 subscribe 完成时幂等返回,
         // 不会注销这条刚注册的监听(无法自愈)。此处按句柄注销刚注册的订阅并返回 Err,
         // 使 get_or_init 结果不进入热路径,下次请求按新策略重新懒加载。
-        if !self.cells.contains_key(service_name) {
+        // 按 Arc 指针身份判定孤儿:若 map 中已是并发懒加载重建的新 cell,
+        // 本 cell 同样视为孤儿,避免把新 cell 误认作本次构建的 cell。
+        let is_orphan = self
+            .cells
+            .get(service_name)
+            .map(|entry| !Arc::ptr_eq(entry.value(), cell))
+            .unwrap_or(true);
+        if is_orphan {
             log::warn!(
                 "服务 [{}] 在初始化期间已被策略驱逐,注销刚注册的订阅并放弃本次构建",
                 service_name
@@ -393,6 +412,100 @@ impl LoadBalancerRegistry {
 mod tests {
     use super::*;
     use std::collections::HashMap as StdHashMap;
+
+    fn svc_inst(id: &str) -> galax_discovery::ServiceInstance {
+        galax_discovery::ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "X".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 8080,
+            weight: 100,
+            metadata: StdHashMap::new(),
+            active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    /// 首次 get_instances 失败、之后成功的 mock:模拟发现源瞬时不可达后恢复。
+    /// 手动展开 #[async_trait] 的盒装 Future 签名(galax-lb 未依赖 async-trait 宏)。
+    struct FlakyDiscoveryClient {
+        attempts: std::sync::atomic::AtomicUsize,
+        instances: Vec<galax_discovery::ServiceInstance>,
+    }
+
+    impl DiscoveryClient for FlakyDiscoveryClient {
+        fn client_name(&self) -> &str {
+            "Flaky"
+        }
+
+        fn client_id(&self) -> &str {
+            "flaky"
+        }
+
+        fn get_instances<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _service_name: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<galax_discovery::ServiceInstance>>>
+                    + std::marker::Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if self
+                    .attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    == 0
+                {
+                    return Err(anyhow::anyhow!("Nacos 暂不可达"));
+                }
+                Ok(self.instances.clone())
+            })
+        }
+
+        fn get_services<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<String>>>
+                    + std::marker::Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(vec![]) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lazy_load_failure_not_cached_then_recovers() {
+        // 回归:首次构建失败(首拉全源失败)必须返回 Err 且不缓存,
+        // 下次请求重新走懒加载直到成功,不得把失败结果固化进 OnceCell。
+        let flaky = Arc::new(FlakyDiscoveryClient {
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+            instances: vec![svc_inst("1")],
+        }) as Arc<dyn DiscoveryClient>;
+        let composite = Arc::new(CompositeDiscoveryClient::new(vec![flaky]));
+        let reg = LoadBalancerRegistry::new(StdHashMap::new());
+        reg.set_discovery_client(composite);
+
+        let first = reg.get_or_create_load_balancer("X").await;
+        assert!(
+            first.is_err(),
+            "全部源首拉失败时必须返回 Err,不得缓存空列表"
+        );
+
+        let second = reg.get_or_create_load_balancer("X").await;
+        assert!(second.is_ok(), "失败不缓存,下个请求必须重试成功");
+    }
 
     /// 构造一个空服务的最小 CompositeDiscoveryClient,用于测试 apply_policies 顺序
     fn empty_discovery() -> Arc<CompositeDiscoveryClient> {
