@@ -180,20 +180,22 @@ impl MysqlConfigStore {
             Self::upsert_service_inner(name, service, tx).await?;
         }
 
-        sqlx::query("DELETE FROM certificates")
-            .execute(&mut **tx)
-            .await
-            .context("清空 certificates 表失败")?;
-        for cert in &config.certificates {
-            Self::upsert_certificate_inner(cert, tx).await?;
-        }
-
+        // 先清 domains(certificate_id 外键 ON DELETE RESTRICT 引用 certificates),
+        // 再清 certificates,否则存在域名→证书绑定时 DELETE 报 1451 外键违例。
         sqlx::query("DELETE FROM domains")
             .execute(&mut **tx)
             .await
             .context("清空 domains 表失败")?;
         for domain in &config.domains {
             Self::upsert_domain_inner(domain, tx).await?;
+        }
+
+        sqlx::query("DELETE FROM certificates")
+            .execute(&mut **tx)
+            .await
+            .context("清空 certificates 表失败")?;
+        for cert in &config.certificates {
+            Self::upsert_certificate_inner(cert, tx).await?;
         }
 
         let sse_mode_str = enum_to_varchar(&config.mcp.sse_endpoint_mode, "mcp.sse_endpoint_mode")?;
