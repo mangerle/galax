@@ -352,9 +352,16 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// 忽略大小写的前缀剥离(prefix 为 ASCII 场景,按字节切分安全)。
+/// 忽略大小写的前缀剥离。
+///
+/// prefix 通常为 ASCII("Bearer "),但 header 值可能以多字节 UTF-8 字符紧跟其后
+/// (如 "Beareré",é 占 2 字节可能横跨 prefix.len() 边界)——直接按字节切片会 panic,
+/// 必须先校验 `is_char_boundary`。非边界时返回 None,由调用方回退原值(验签失败 401)。
 fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
         Some(&s[prefix.len()..])
     } else {
         None
