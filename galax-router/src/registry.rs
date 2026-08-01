@@ -40,6 +40,12 @@ impl RouteRegistry {
 
         for def in definitions {
             let route_id = def.id.clone();
+            // 重复 id:拒绝静默覆盖(否则插件缓存/指标按 map 归并,树中却两条并存,
+            // 行为与配置不符)。配置层校验遗漏时这里显式告警并跳过重复项。
+            if routes.contains_key(&route_id) {
+                log::warn!("路由 id [{}] 重复定义,已忽略后出现的定义", route_id);
+                continue;
+            }
             let route = Arc::new(Route::from(def));
 
             // 寻找路由中的 Path 断言并注册到 matchit 树中。
