@@ -42,7 +42,9 @@ pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl In
             serde_json::json!({
                 "name": c.id,
                 "cert": c.cert,
-                "key": c.key,
+                // 私钥不回显给浏览器:私钥全文进 DOM 放大 XSS/截屏泄露面;
+                // 前端编辑时 key 为空表示保持不变,由后端保留原值。
+                "key": "",
                 "domains": domains,
                 "validityStart": validity_start,
                 "validityEnd": validity_end
@@ -57,16 +59,38 @@ pub async fn create_tls_certificate(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CertificatePayload>,
 ) -> impl IntoResponse {
-    let cert = galax_config::CertificateConfig {
-        id: payload.name.clone(),
-        cert: payload.cert.clone(),
-        key: payload.key.clone(),
-    };
-
-    // 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)
-    match state.config_store.upsert_certificate(cert).await {
+    // 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)。
+    // 私钥为空字符串表示「保持不变」(列表接口不回显私钥,前端编辑时 key 为空):
+    // 若直接覆盖,保存一次不带 key 的表单会把真实私钥清空,证书体系失效。
+    let cert_id_for_log = payload.name.clone();
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            let existing_key = config
+                .certificates
+                .iter()
+                .find(|c| c.id.as_str() == payload.name.as_str())
+                .map(|c| c.key.clone());
+            let key = if payload.key.trim().is_empty() {
+                existing_key.unwrap_or_default()
+            } else {
+                payload.key.clone()
+            };
+            let cert = galax_config::CertificateConfig {
+                id: payload.name.clone(),
+                cert: payload.cert.clone(),
+                key,
+            };
+            config
+                .certificates
+                .retain(|c| c.id.as_str() != payload.name.as_str());
+            config.certificates.push(cert);
+            Ok(())
+        }))
+        .await;
+    match result {
         Ok(_) => {
-            log::info!("成功保存证书 [id={}] 到配置", payload.name);
+            log::info!("成功保存证书 [id={}] 到配置", cert_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),

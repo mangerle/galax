@@ -86,7 +86,20 @@
         <a-form-item
           name="key"
           label="私钥内容 (Private Key PEM)"
-          :rules="[{ required: true, message: '请输入证书私钥内容' }]"
+          :rules="[
+            {
+              validator: (_: any, value: any) => {
+                // 编辑模式私钥不回显:留空表示保持不变(后端保留原值)
+                if (drawerState.isEdit && !value) {
+                  return Promise.resolve();
+                }
+                if (!value) {
+                  return Promise.reject('请输入证书私钥内容');
+                }
+                return Promise.resolve();
+              },
+            },
+          ]"
         >
           <a-textarea
             v-model:value="formState.key"
@@ -169,8 +182,10 @@ const showEditDrawer = (record: any) => {
   drawerState.isEdit = true;
   drawerState.editName = record.name;
   formState.name = record.name;
-  formState.cert = record.cert || '-----BEGIN CERTIFICATE-----\nMOCK CERTIFICATE CONTENT\n-----END CERTIFICATE-----';
-  formState.key = record.key || '-----BEGIN PRIVATE KEY-----\nMOCK PRIVATE KEY CONTENT\n-----END PRIVATE KEY-----';
+  // 编辑时 key 保持为空:列表接口不回显私钥,空 key 提交由后端保留原值。
+  // 不再用 Mock PEM 兜底——保存 Mock 数据会把网关 TLS 污染成假证书。
+  formState.cert = record.cert || '';
+  formState.key = '';
 };
 
 const closeDrawer = () => {
