@@ -86,7 +86,7 @@ impl SseEvent {
     }
 }
 
-/// 会话注册表:session_id -> 入站事件通道发送端。
+/// 会话注册表:session_id -> 会话通道。
 ///
 /// GET 建连时 [`create`](Self::create) 分配 session_id,内部 spawn 一个 forwarder task,
 /// 将入站通道(POST/响应推送 `try_send` 入队)的事件按入队顺序转发到出站通道(SSE GET 读取)。
@@ -95,12 +95,29 @@ impl SseEvent {
 ///
 /// 通道采用 `tokio::sync::mpsc`:入站多生产者 `try_send`(同步入队,背压满时返回错误告警),
 /// forwarder 单消费者 `send` 到出站(背压等待,不丢帧)。MCP 响应低频,入站容量 256 足以避免积压。
+///
+/// 重连复用(2024-11-05 SSE 规范):客户端断线重连可携带原 `?session_id=` 复用会话,
+/// [`take_out_rx`](Self::take_out_rx) 换出新的出站通道交给新连接,forwarder 每轮从
+/// 注册表读取当前出站发送端,事件自然流向新连接;代数(generation)机制保证旧连接
+/// (已断)的清理不会误删被重连接管的会话。
 #[derive(Clone, Default)]
 pub struct SessionRegistry {
-    sessions: Arc<DashMap<String, mpsc::Sender<SseEvent>>>,
+    sessions: Arc<DashMap<String, SessionChannels>>,
     /// 会话创建互斥:上限检查与插入原子化(check-then-act),
     /// 消除并发建连时 `len() >= MAX` 检查与 `insert` 之间的窗口。
     create_lock: Arc<parking_lot::Mutex<()>>,
+}
+
+/// 单个会话的通道对:入站发送端(POST/响应推送) + 出站发送端(SSE GET 持有其接收端)。
+///
+/// `out_tx` 存于注册表而非由 forwarder 独占捕获:重连接管时
+/// [`take_out_rx`](SessionRegistry::take_out_rx) 换出新出站通道,forwarder
+/// 下一轮转发自动流向新连接。`generation` 为出站通道代数,每次被接管 +1,
+/// 会话清理仅当代数匹配才真正删除(见 [`SessionRegistry::remove_if_generation`])。
+struct SessionChannels {
+    in_tx: mpsc::Sender<SseEvent>,
+    out_tx: mpsc::Sender<SseEvent>,
+    generation: u64,
 }
 
 /// SSE 会话数上限:防恶意建连制造内存/task 泄漏型 DoS(设计文档 §10.3)。
@@ -132,20 +149,51 @@ impl SessionRegistry {
         let session_id = uuid::Uuid::new_v4().to_string();
         let (in_tx, mut in_rx) = mpsc::channel::<SseEvent>(256);
         let (out_tx, out_rx) = mpsc::channel::<SseEvent>(256);
+        let sessions = self.sessions.clone();
+        let forwarder_id = session_id.clone();
         tokio::spawn(async move {
+            // forwarder 每轮从注册表读取当前出站发送端:重连接管(take_out_rx
+            // 换出出站通道)后事件立即流向新连接;注册表条目已删除则结束。
             while let Some(event) = in_rx.recv().await {
-                if out_tx.send(event).await.is_err() {
-                    break; // 出站关闭(SSE GET 断开),forwarder 退出
+                let Some((generation, out_tx)) = sessions
+                    .get(&forwarder_id)
+                    .map(|e| (e.value().generation, e.value().out_tx.clone()))
+                else {
+                    break; // 会话已清理
+                };
+                if out_tx.send(event.clone()).await.is_ok() {
+                    continue;
                 }
+                // 出站接收端已关闭:可能恰逢重连接管(旧接收端随旧连接断开)。
+                // 若代数已推进,把该事件改投到新出站通道重试一次;否则会话已死,退出。
+                let Some((new_generation, new_out_tx)) = sessions
+                    .get(&forwarder_id)
+                    .map(|e| (e.value().generation, e.value().out_tx.clone()))
+                else {
+                    break;
+                };
+                if new_generation > generation && new_out_tx.send(event).await.is_ok() {
+                    continue;
+                }
+                break;
             }
         });
-        self.sessions.insert(session_id.clone(), in_tx);
+        self.sessions.insert(
+            session_id.clone(),
+            SessionChannels {
+                in_tx,
+                out_tx,
+                generation: 0,
+            },
+        );
         Some((session_id, out_rx))
     }
 
     /// 按 session_id 获取入站发送端(POST/响应推送 `try_send` 入队用)。克隆发送端。
     pub fn get(&self, session_id: &str) -> Option<mpsc::Sender<SseEvent>> {
-        self.sessions.get(session_id).map(|s| s.value().clone())
+        self.sessions
+            .get(session_id)
+            .map(|s| s.value().in_tx.clone())
     }
 
     /// 向指定会话推送 `message` 事件:序列化 payload 为 JSON-RPC 文本并入站通道。
@@ -159,7 +207,7 @@ impl SessionRegistry {
         let data = serde_json::to_string(payload).unwrap_or_default();
         let event = SseEvent::new_event(session_id, "message", data);
         if let Some(tx) = self.sessions.get(session_id) {
-            if let Err(e) = tx.try_send(event) {
+            if let Err(e) = tx.value().in_tx.try_send(event) {
                 match e {
                     tokio::sync::mpsc::error::TrySendError::Full(_) => {
                         // debug 而非 warn:积压期间每个事件都刷一条 warn 会日志风暴
@@ -177,9 +225,35 @@ impl SessionRegistry {
         }
     }
 
-    /// 移除会话(SSE 连接断开时调用,使入站发送端关闭、forwarder 退出)。
-    pub fn remove(&self, session_id: &str) {
-        self.sessions.remove(session_id);
+    /// 重连接管:若会话仍存在,换出新的出站接收端供重连的 SSE GET 读取,
+    /// 并推进出站通道代数(旧连接的 RAII Guard 此后不得再删除本会话)。
+    ///
+    /// 返回 `(接收端, 新代数)`;会话不存在(从未创建或已断开清理)时返回
+    /// `None`,调用方应回退按新建会话处理。
+    pub fn take_out_rx(&self, session_id: &str) -> Option<(mpsc::Receiver<SseEvent>, u64)> {
+        let mut entry = self.sessions.get_mut(session_id)?;
+        let (out_tx, out_rx) = mpsc::channel::<SseEvent>(256);
+        entry.value_mut().out_tx = out_tx;
+        entry.value_mut().generation += 1;
+        let generation = entry.value().generation;
+        Some((out_rx, generation))
+    }
+
+    /// 按 (session_id, 代数) 移除会话:仅当代数与当前一致才真正删除
+    /// (入站发送端随之关闭、forwarder 退出),返回是否真正删除。
+    ///
+    /// 被重连接管的会话(代数已推进)不在此删除——其生命周期由新连接接管,
+    /// 旧连接断开时只应退出自身,不得清掉还在服务的会话。
+    pub fn remove_if_generation(&self, session_id: &str, generation: u64) -> bool {
+        let matches = self
+            .sessions
+            .get(session_id)
+            .map(|e| e.value().generation == generation)
+            .unwrap_or(false);
+        if matches {
+            self.sessions.remove(session_id);
+        }
+        matches
     }
 }
 
@@ -219,7 +293,7 @@ mod tests {
         let reg = SessionRegistry::new();
         let (id, _rx) = reg.create().expect("create 应成功");
         assert!(reg.get(&id).is_some());
-        reg.remove(&id);
+        assert!(reg.remove_if_generation(&id, 0));
         assert!(reg.get(&id).is_none());
     }
 
@@ -237,6 +311,31 @@ mod tests {
             let ev = rx.recv().await.expect("应收到事件");
             assert_eq!(ev.data, format!("msg-{i}"));
         }
-        reg.remove(&id);
+        assert!(reg.remove_if_generation(&id, 0));
+    }
+
+    #[tokio::test]
+    async fn take_out_rx_swaps_outbound_channel() {
+        // 回归:客户端断线重连(2024-11-05 SSE)携带原 session_id 时,
+        // 应复用会话并接管其出站通道,而非新建会话
+        let reg = SessionRegistry::new();
+        let (id, mut rx1) = reg.create().expect("create 应成功");
+        // 重连接管:换出新接收端并推进代数
+        let (mut rx2, generation) = reg.take_out_rx(&id).expect("会话存在应可接管");
+        assert_eq!(generation, 1);
+        let tx = reg.get(&id).expect("会话应存在");
+        tx.try_send(SseEvent::new(&id, "msg-after-reconnect"))
+            .expect("try_send 应成功");
+        // 事件流向新接收端,旧接收端不再收到(出站通道已被换出)
+        let ev2 = rx2.recv().await.expect("新接收端应收到事件");
+        assert_eq!(ev2.data, "msg-after-reconnect");
+        assert!(rx1.try_recv().is_err());
+        // 旧代数清理不生效(会话被接管),新代数清理生效
+        assert!(!reg.remove_if_generation(&id, 0));
+        assert!(reg.get(&id).is_some());
+        assert!(reg.remove_if_generation(&id, 1));
+        assert!(reg.get(&id).is_none());
+        // 会话不存在时接管失败
+        assert!(reg.take_out_rx(&id).is_none());
     }
 }

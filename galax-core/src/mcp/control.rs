@@ -70,6 +70,22 @@ async fn respond_mcp_short_circuit(
     Ok(true)
 }
 
+/// SSE 会话数达上限时的 503 短路(新建会话失败路径共用)。
+///
+/// 上限常量由 galax-mcp 导出,文案不得另写死一份(改上限会漏改)。
+async fn respond_session_limit(session: &mut Session, ctx: &mut GatewayCtx) -> Result<bool> {
+    log::warn!(
+        "SSE 会话数已达上限 {},拒绝新建连接并返回 503",
+        galax_mcp::MAX_SSE_SESSIONS
+    );
+    let msg = format!(
+        "SSE 会话数达到上限 ({}),请稍后重试",
+        galax_mcp::MAX_SSE_SESSIONS
+    );
+    let err = crate::GatewayErrorResponse::new_json(None, "Service Unavailable", &msg);
+    respond_mcp_short_circuit(session, ctx, 503, &err, None).await
+}
+
 pub struct McpControlPlane;
 
 impl McpControlPlane {
@@ -256,38 +272,48 @@ impl McpControlPlane {
         mode: galax_mcp::SseEndpointMode,
         service_name: Option<String>,
     ) -> Result<bool> {
-        let (session_id, mut rx) = match session_registry.create() {
-            Some(v) => v,
-            None => {
-                // 上限常量由 galax-mcp 导出,文案不得另写死一份(改上限会漏改)
-                log::warn!(
-                    "SSE 会话数已达上限 {},拒绝新建连接并返回 503",
-                    galax_mcp::MAX_SSE_SESSIONS
-                );
-                let msg = format!(
-                    "SSE 会话数达到上限 ({}),请稍后重试",
-                    galax_mcp::MAX_SSE_SESSIONS
-                );
-                let err = crate::GatewayErrorResponse::new_json(None, "Service Unavailable", &msg);
-                return respond_mcp_short_circuit(session, ctx, 503, &err, None).await;
-            }
+        // 2024-11-05 SSE 规范:客户端断线重连时携带 ?session_id= 复用既有会话,
+        // 服务端应复用其事件通道而非重新分配(否则重连后已推送事件与后续
+        // POST 的会话关联全部断裂)。解析模式与 handle_sse_post 一致。
+        let reconnect_sid = session.req_header().uri.query().and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let mut parts = pair.splitn(2, '=');
+                if parts.next() == Some("session_id") {
+                    parts.next().map(String::from)
+                } else {
+                    None
+                }
+            })
+        });
+
+        // 复用成功:会话仍存在,接管其出站通道(不 create、不重复计数、
+        // 不再下发 endpoint 事件);复用失败(会话不存在/已断开清理)按原逻辑新建。
+        let (session_id, mut rx, generation, reused) = match reconnect_sid {
+            Some(sid) => match session_registry.take_out_rx(&sid) {
+                Some((rx, generation)) => (sid, rx, generation, true),
+                None => match session_registry.create() {
+                    Some((sid, rx)) => (sid, rx, 0, false),
+                    None => return respond_session_limit(session, ctx).await,
+                },
+            },
+            None => match session_registry.create() {
+                Some((sid, rx)) => (sid, rx, 0, false),
+                None => return respond_session_limit(session, ctx).await,
+            },
         };
-        // 关键修复:create 成功后立即创建 RAII Guard,若后续 write 失败 ? 退出也能自动清理 DashMap 与 forwarder
-        let _guard =
-            super::session::SseSessionGuard::new(session_registry.clone(), session_id.clone());
+        // 关键修复:会话确立后立即创建 RAII Guard,若后续 write 失败 ? 退出也能
+        // 自动清理 DashMap 与 forwarder;重连接管时旧连接的 Guard 因代数不匹配
+        // 无法误删本会话(见 SseSessionGuard::drop)。
+        let _guard = super::session::SseSessionGuard::new(
+            session_registry.clone(),
+            session_id.clone(),
+            generation,
+            reused,
+        );
 
         // 长连接标记:SSE GET 生命周期最长 30 分钟,logging 阶段据此跳过
         // REQUEST_DURATION 直方图(连接时长会全部落进 +Inf 桶,扭曲统计)。
         ctx.is_long_connection = true;
-
-        let message_endpoint = galax_mcp::transport::sse::build_message_endpoint(
-            prefix,
-            service_name.as_deref(),
-            &session_id,
-            mode,
-        );
-        let endpoint_event =
-            galax_mcp::SseEvent::new_event(&session_id, "endpoint", &message_endpoint);
 
         let mut header = pingora::http::ResponseHeader::build(200, Some(16))
             .map_err(|_| pingora::Error::new_str("HeaderBuildError"))?;
@@ -302,15 +328,30 @@ impl McpControlPlane {
             .write_response_header(Box::new(header), false)
             .await?;
 
-        session
-            .write_response_body(Some(bytes::Bytes::from(endpoint_event.to_bytes())), false)
-            .await?;
+        // 仅首次建连下发 endpoint 事件:重连复用会话时客户端已持有该会话的
+        // endpoint(含 session_id),重复下发会使客户端误以为会话被重置。
+        if !reused {
+            let message_endpoint = galax_mcp::transport::sse::build_message_endpoint(
+                prefix,
+                service_name.as_deref(),
+                &session_id,
+                mode,
+            );
+            let endpoint_event =
+                galax_mcp::SseEvent::new_event(&session_id, "endpoint", &message_endpoint);
+            session
+                .write_response_body(Some(bytes::Bytes::from(endpoint_event.to_bytes())), false)
+                .await?;
+        }
 
         ctx.short_circuited = true;
 
         // SSE 长连接建立成功,手动计入请求指标(short_circuited 使 logging 跳过
         // REQUESTS 计数,不补记则连接建立完全不可见——监控双重盲区)。
-        record_request(ctx.route_id(), "GET", 200);
+        // 重连复用不重复计数:同一会话断线重连不应被计为两笔新连接。
+        if !reused {
+            record_request(ctx.route_id(), "GET", 200);
+        }
 
         let ping_interval = std::time::Duration::from_secs(15);
         let idle_timeout = std::time::Duration::from_secs(1800);
