@@ -152,7 +152,7 @@ impl CompositeDiscoveryClient {
     }
 
     /// 为单个子源建立订阅:拉取初始实例写入订阅 cache(1s 超时防阻塞),
-    /// 并注册变更回调(写 cache 后合并触发上层回调)。
+    /// 并注册变更回调。add_client 源替换重放时使用(单源,无需并行)。
     async fn register_one_source(
         client: &Arc<dyn DiscoveryClient>,
         service_name: &str,
@@ -166,11 +166,20 @@ impl CompositeDiscoveryClient {
                 _ => vec![],
             };
         let client_id = client.client_id().to_string();
-        sub.cache.lock().insert(client_id.clone(), initial);
+        sub.cache.lock().insert(client_id, initial);
 
+        Self::register_callback(client, service_name, sub).await;
+    }
+
+    /// 为单个子源注册变更回调(写 cache 后合并触发上层回调)。初始实例由调用方预填。
+    async fn register_callback(
+        client: &Arc<dyn DiscoveryClient>,
+        service_name: &str,
+        sub: &Arc<ServiceSubscription>,
+    ) {
         // 使用 parking_lot 同步锁，无任何 async 挂起及内存分配开销，0 协程调度延迟
         let sub_clone = sub.clone();
-        let cid = client_id.clone();
+        let cid = client.client_id().to_string();
         let sub_callback = Arc::new(move |new_insts: Vec<ServiceInstance>| {
             sub_clone.cache.lock().insert(cid.clone(), new_insts);
             // 在当前执行线程内直接触发回调更新负载均衡器缓存
@@ -319,13 +328,40 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             .lock()
             .insert(service_name.to_string(), subscription.clone());
 
-        // 1. 对全部子客户端:拉取初始实例写 cache + 注册变更回调
+        // 1. 并发拉取所有子源初始实例(单源 1s 超时):串行拉取会使多源懒加载
+        //    首请求延迟退化为 N×1s。
         let clients = self.clients.load_full();
-        for client in clients.iter() {
-            Self::register_one_source(client, service_name, &subscription).await;
+        {
+            use futures::future::join_all;
+            use tokio::time::timeout;
+            let futures: Vec<_> = clients
+                .iter()
+                .cloned()
+                .map(|client| {
+                    let svc = service_name.to_string();
+                    async move {
+                        let id = client.client_id().to_string();
+                        let insts =
+                            match timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(&svc)).await
+                            {
+                                Ok(Ok(i)) => i,
+                                _ => vec![],
+                            };
+                        (id, insts)
+                    }
+                })
+                .collect();
+            for (id, insts) in join_all(futures).await {
+                subscription.cache.lock().insert(id, insts);
+            }
         }
 
-        // 2. 下发初始合并快照:子源(尤其 Static)subscribe 后不会主动回推当前状态,
+        // 2. 逐个注册变更回调(SDK 注册调用,串行)
+        for client in clients.iter() {
+            Self::register_callback(client, service_name, &subscription).await;
+        }
+
+        // 3. 下发初始合并快照:子源(尤其 Static)subscribe 后不会主动回推当前状态,
         //    若不主动下发,「初始拉取 → 订阅注册」窗口期内的实例变更将永久丢失。
         (subscription.callback)(subscription.merge_cache());
 
