@@ -94,10 +94,12 @@ impl GatewayPlugin for CircuitBreakerPlugin {
     ) -> anyhow::Result<()> {
         let status = upstream_response.status.as_u16();
 
-        // 1. 获取代理耗时:直接读取 ctx.request_start(由 early_request_filter 埋点),
-        //    无需再用请求头在阶段间传递起始时刻。
+        // 1. 获取代理耗时:以 upstream_start(请求体读完、发往上游的时刻)为起点,
+        //    不混入客户端上传请求体的时间——慢客户端大 body 上传不再误判为慢调用。
+        //    upstream_request_filter 未触发(短路等路径)时回退到 request_start。
         let duration_ms = ctx
-            .request_start
+            .upstream_start
+            .or(ctx.request_start)
             .map(|start| start.elapsed().as_millis() as u64)
             .unwrap_or(0);
 

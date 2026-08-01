@@ -25,6 +25,7 @@ impl ProxyHttp for Gateway {
             target_instance: None,
             plugins: None,
             request_start: None,
+            upstream_start: None,
             upstream_status: None,
             short_circuited: false,
             is_websocket: false,

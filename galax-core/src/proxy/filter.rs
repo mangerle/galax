@@ -279,6 +279,9 @@ impl Gateway {
         if let Some(state) = mcp::get_mcp_state(ctx) {
             mcp::McpProtocolAdapter::handle_upstream_request_filter(state, upstream_request);
         }
+        // 记录「请求已全部读取、即将发往上游」的时刻:熔断器等插件的"慢调用"耗时
+        // 以此为准,不再混入客户端上传请求体的时间。
+        ctx.upstream_start = Some(std::time::Instant::now());
         Ok(())
     }
 
