@@ -53,9 +53,12 @@ impl SlidingWindowLimiter {
     /// - `max_requests`:窗口内允许通过的最大请求数。
     pub fn new(window: Duration, max_requests: u32) -> Self {
         let window_ms = window.as_millis() as u64;
-        // 桶宽向上取整到至少 1ms;窗口不足 16ms 时有效桶数 = 窗口毫秒数
-        let bucket_width_ms = 1u64.max(window_ms / NUM_BUCKETS as u64);
-        let effective_buckets = (window_ms / bucket_width_ms).min(NUM_BUCKETS as u64) as usize;
+        // 桶宽与桶数都用 ceil 除法:窗口不足 16ms 时按 1ms 粒度分桶(有效桶数=毫秒数),
+        // 16-31ms 区间桶宽 2ms(ceil(31/16)=2),实际窗口 = effective*bucket ≥ 配置值,
+        // 不再被静默缩短为 16ms(旧实现 floor 除法在 16-31ms 区间偏差最高 ~48%)。
+        let bucket_width_ms = 1u64.max(window_ms.div_ceil(NUM_BUCKETS as u64));
+        let effective_buckets =
+            (window_ms.div_ceil(bucket_width_ms)).min(NUM_BUCKETS as u64) as usize;
 
         Self {
             window,
@@ -163,9 +166,16 @@ mod tests {
         lb.try_acquire();
         match lb.try_acquire() {
             RateLimitDecision::Denied { retry_after_ms } => {
-                // 最早请求将在 ~200ms 后滑出,容忍调度抖动
+                // 最早请求将在窗口后滑出,容忍调度抖动;
+                // ceil 分桶下实际窗口 = effective_buckets × bucket_width(可能略大于配置)
                 let ms = retry_after_ms.expect("拒绝时应给出 retry_after_ms");
-                assert!(ms <= 200, "retry_after_ms 不应超过窗口长度,实际 {}", ms);
+                let actual_window = lb.effective_buckets as u64 * lb.bucket_width_ms;
+                assert!(
+                    ms <= actual_window,
+                    "retry_after_ms 不应超过实际窗口 {},实际 {}",
+                    actual_window,
+                    ms
+                );
             }
             other => panic!("超过 max 应拒绝,实际 {:?}", other),
         }
