@@ -19,6 +19,16 @@ pub struct RouteRegistry {
     routes: HashMap<String, Arc<Route>>,
     /// 基于 matchit 的路由检索树，值存储的是候选路由链 RouteChain
     router: MatchitRouter<RouteChain>,
+    /// 回退匹配链:与树注册冲突(参数段 vs catch-all)或裸前缀注册冲突的路由链转入,
+    /// 树未命中时按最小 order 升序评估,避免单条冲突导致整表构建失败。
+    fallbacks: Vec<FallbackEntry>,
+}
+
+/// 回退链条目。仅 catch-all 模式带 `prefix`,用于从请求路径截取 `{*path}` 参数。
+struct FallbackEntry {
+    /// catch-all 模式的静态前缀(如 `/api`),用于提取 `{*path}` 参数;参数段路由为 None
+    prefix: Option<String>,
+    chain: RouteChain,
 }
 
 impl RouteRegistry {
@@ -65,18 +75,58 @@ impl RouteRegistry {
         }
 
         let mut router = MatchitRouter::new();
+        let mut fallbacks: Vec<FallbackEntry> = Vec::new();
         for (path, mut chain_routes) in path_to_routes {
             // order 越小越优先匹配
             chain_routes.sort_by_key(|r| r.order);
-            router.insert(
-                path,
-                RouteChain {
-                    routes: chain_routes,
-                },
-            )?;
+            let chain = RouteChain {
+                routes: chain_routes,
+            };
+            match router.insert(&path, chain.clone()) {
+                Ok(()) => {
+                    // catch-all 模式补注册裸前缀路径:matchit 的 {*path} 不匹配空段,
+                    // /api/** 必须同时匹配 /api 与 /api/(含服务发现兜底路由 /{svc}/**)。
+                    if let Some(bare) = catch_all_bare_prefix(&path) {
+                        let candidates = if bare == "/" {
+                            vec![bare.clone()]
+                        } else {
+                            vec![bare.clone(), format!("{bare}/")]
+                        };
+                        for bare_path in candidates {
+                            if router.insert(&bare_path, chain.clone()).is_err() {
+                                // 与已有精确路由冲突:转入回退链,按 order 竞争
+                                fallbacks.push(FallbackEntry {
+                                    prefix: Some(bare.clone()),
+                                    chain: chain.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // 参数段与 catch-all 冲突(matchit 同层互斥,先注册者获胜):
+                    // 冲突方转入回退链而非令整表构建失败,保证配置热更新不被整体拒绝。
+                    log::warn!(
+                        "路径 [{}] 与已注册路由冲突,转入回退匹配链(order 竞争)",
+                        path
+                    );
+                    let prefix = if path.ends_with("{*path}") {
+                        catch_all_bare_prefix(&path)
+                    } else {
+                        None
+                    };
+                    fallbacks.push(FallbackEntry { prefix, chain });
+                }
+            }
         }
+        // 回退链按最小 order 升序:数值越小越优先
+        fallbacks.sort_by_key(|f| f.chain.routes.iter().map(|r| r.order).min().unwrap_or(0));
 
-        Ok(Self { routes, router })
+        Ok(Self {
+            routes,
+            router,
+            fallbacks,
+        })
     }
 
     /// 匹配请求。
@@ -97,22 +147,47 @@ impl RouteRegistry {
         F: FnMut(&str) -> Option<&'a str>,
     {
         // 1. 首选在 matchit 树中进行路径检索，获取候选路由链
-        let matched = self.router.at(path).ok()?;
-        let chain = matched.value;
+        let matched = self.router.at(path).ok();
 
         // 2. 按 order 顺序遍历候选路由链，短路校验断言
-        for route in &chain.routes {
-            let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
-                query_str.and_then(|qs| parse_query_param(qs, q_name))
-            });
+        if let Some(matched) = matched {
+            for route in &matched.value.routes {
+                let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
+                    query_str.and_then(|qs| parse_query_param(qs, q_name))
+                });
 
-            if is_matched {
-                // 提取 matchit 的路径参数
-                let mut params = Vec::with_capacity(matched.params.len());
-                for (k, v) in matched.params.iter() {
-                    params.push((k.to_string(), v.to_string()));
+                if is_matched {
+                    // 提取 matchit 的路径参数
+                    let mut params = Vec::with_capacity(matched.params.len());
+                    for (k, v) in matched.params.iter() {
+                        params.push((k.to_string(), v.to_string()));
+                    }
+                    return Some((route, params));
                 }
-                return Some((route, params));
+            }
+        }
+
+        // 3. 树未命中(裸前缀/与参数段冲突的 catch-all)时评估回退链,
+        //    按最小 order 升序,首个断言命中的路由胜出。
+        for entry in &self.fallbacks {
+            for route in &entry.chain.routes {
+                let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
+                    query_str.and_then(|qs| parse_query_param(qs, q_name))
+                });
+
+                if is_matched {
+                    let params = match &entry.prefix {
+                        Some(prefix) => vec![(
+                            "path".to_string(),
+                            path.strip_prefix(prefix.as_str())
+                                .unwrap_or("")
+                                .trim_start_matches('/')
+                                .to_string(),
+                        )],
+                        None => Vec::new(),
+                    };
+                    return Some((route, params));
+                }
             }
         }
 
@@ -122,6 +197,17 @@ impl RouteRegistry {
     /// 获取所有的路由列表。
     pub fn routes(&self) -> &HashMap<String, Arc<Route>> {
         &self.routes
+    }
+}
+
+/// 提取 catch-all 模式的裸前缀:如 `/api/{*path}` -> `/api`,根级 `/{*path}` -> `/`。
+fn catch_all_bare_prefix(pattern: &str) -> Option<String> {
+    let p = pattern.strip_suffix("{*path}")?;
+    let p = p.trim_end_matches('/');
+    if p.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(p.to_string())
     }
 }
 
@@ -248,5 +334,54 @@ mod tests {
 
         let matched = registry.match_route("/api/test", "GET", None, ok);
         assert!(matched.is_some());
+    }
+
+    #[test]
+    fn test_param_and_catchall_coexist() {
+        // M18: 参数路由与 catch-all 冲突不再使整表构建失败
+        let mut param_def = RouteDefinition::new("param-route", "lb://a");
+        param_def.predicates = Predicates {
+            path: Some(vec!["/user/{id}".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let mut catch_def = RouteDefinition::new("catch-route", "lb://b");
+        catch_def.predicates = Predicates {
+            path: Some(vec!["/user/**".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![param_def, catch_def]).expect("冲突不应使构建失败");
+
+        // 单段命中参数路由
+        let (route, params) = registry
+            .match_route("/user/123", "GET", None, |_| None)
+            .expect("单段应命中参数路由");
+        assert_eq!(route.id, "param-route");
+        assert_eq!(params, vec![("id".to_string(), "123".to_string())]);
+
+        // 多段未命中树,回退到 catch-all 链
+        let (route, params) = registry
+            .match_route("/user/a/b", "GET", None, |_| None)
+            .expect("多段应回退到 catch-all 链");
+        assert_eq!(route.id, "catch-route");
+        assert_eq!(params, vec![("path".to_string(), "a/b".to_string())]);
+    }
+
+    #[test]
+    fn test_catchall_matches_bare_prefix() {
+        // M20: /api/** 必须匹配 /api 与 /api/ 裸前缀
+        let mut def = RouteDefinition::new("api-route", "lb://svc");
+        def.predicates = Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![def]).unwrap();
+
+        for path in ["/api", "/api/", "/api/x", "/api/x/y"] {
+            let matched = registry.match_route(path, "GET", None, |_| None);
+            assert!(matched.is_some(), "路径 [{}] 应命中 catch-all", path);
+        }
     }
 }
