@@ -268,6 +268,12 @@ impl Gateway {
         if let Some(state) = mcp::get_mcp_state(ctx) {
             mcp::McpProtocolAdapter::handle_request_body_filter(state, body);
         }
+        // 请求体全部读完(含 GET 等无 body 请求的 end_of_stream 回调)时记录
+        // 「即将发往上游」的时刻:熔断器等插件的"慢调用"耗时以此为准,剔除
+        // 客户端上传请求体(慢客户端大 body 上传不再误判为慢调用)。
+        if end_of_stream {
+            ctx.upstream_start = Some(std::time::Instant::now());
+        }
         Ok(())
     }
 
@@ -280,9 +286,9 @@ impl Gateway {
         if let Some(state) = mcp::get_mcp_state(ctx) {
             mcp::McpProtocolAdapter::handle_upstream_request_filter(state, upstream_request);
         }
-        // 记录「请求已全部读取、即将发往上游」的时刻:熔断器等插件的"慢调用"耗时
-        // 以此为准,不再混入客户端上传请求体的时间。
-        ctx.upstream_start = Some(std::time::Instant::now());
+        // 注:upstream_start 不在本钩子打点——pingora 在客户端 body 读取**之前**
+        // 调用本钩子,此刻打点仍会混入上传耗时;改在 request_body_filter 的
+        // end_of_stream(请求体全部读完)时刻记录,见 handle_request_body_filter。
         Ok(())
     }
 
