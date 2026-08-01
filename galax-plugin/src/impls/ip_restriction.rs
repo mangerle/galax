@@ -10,10 +10,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub enum IpPattern {
     Single(std::net::IpAddr),
-    CidrV4 {
-        net_ip: std::net::Ipv4Addr,
-        mask: u8,
-    },
+    Cidr { net_ip: std::net::IpAddr, mask: u8 },
 }
 
 fn parse_ip_pattern(pattern: &str) -> anyhow::Result<IpPattern> {
@@ -22,13 +19,18 @@ fn parse_ip_pattern(pattern: &str) -> anyhow::Result<IpPattern> {
         let mask = mask_str
             .parse::<u8>()
             .map_err(|e| anyhow::anyhow!("无效的 CIDR 掩码: {:?}", e))?;
-        if mask > 32 {
-            anyhow::bail!("CIDR 掩码不能大于 32");
-        }
         let net_ip = ip_str
-            .parse::<std::net::Ipv4Addr>()
-            .map_err(|e| anyhow::anyhow!("无效的 CIDR 物理 IP: {:?}", e))?;
-        Ok(IpPattern::CidrV4 { net_ip, mask })
+            .parse::<std::net::IpAddr>()
+            .map_err(|e| anyhow::anyhow!("无效的 CIDR 网络地址: {:?}", e))?;
+        // 掩码上限按地址族校验:IPv4 最多 /32,IPv6 最多 /128
+        let max_mask = match net_ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if mask > max_mask {
+            anyhow::bail!("CIDR 掩码不能大于 {max_mask}(按地址族)");
+        }
+        Ok(IpPattern::Cidr { net_ip, mask })
     } else {
         let ip = trimmed
             .parse::<std::net::IpAddr>()
@@ -40,18 +42,26 @@ fn parse_ip_pattern(pattern: &str) -> anyhow::Result<IpPattern> {
 fn match_ip(client_ip: &std::net::IpAddr, pattern: &IpPattern) -> bool {
     match pattern {
         IpPattern::Single(ip) => client_ip == ip,
-        IpPattern::CidrV4 { net_ip, mask } => {
-            if let std::net::IpAddr::V4(c_ip) = client_ip {
-                let c_u32 = u32::from(*c_ip);
-                let net_u32 = u32::from(*net_ip);
-                let shift = 32 - *mask;
-                if shift == 32 {
-                    true
-                } else {
-                    (c_u32 >> shift) == (net_u32 >> shift)
+        IpPattern::Cidr { net_ip, mask } => {
+            // 地址族不一致时(如 IPv6 客户端 vs IPv4 网段)不匹配
+            match (client_ip, net_ip) {
+                (std::net::IpAddr::V4(c), std::net::IpAddr::V4(n)) => {
+                    let shift = 32 - mask;
+                    if shift == 32 {
+                        true
+                    } else {
+                        (u32::from(*c) >> shift) == (u32::from(*n) >> shift)
+                    }
                 }
-            } else {
-                false
+                (std::net::IpAddr::V6(c), std::net::IpAddr::V6(n)) => {
+                    let shift = 128 - mask;
+                    if shift == 128 {
+                        true
+                    } else {
+                        (u128::from(*c) >> shift) == (u128::from(*n) >> shift)
+                    }
+                }
+                _ => false,
             }
         }
     }
