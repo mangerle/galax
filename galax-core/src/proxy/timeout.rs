@@ -60,9 +60,14 @@ pub fn rewrite_path(
     let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
     // 1. 处理 strip_prefix (裁剪前 N 个前缀)
-    if let Some(count) = strip_prefix.filter(|&c| segments.len() >= c) {
-        segments.drain(..count);
-        new_path_changed = true;
+    //    段数不足时按可用段裁剪(与 Spring StripPrefix 裁空行为一致,不静默跳过);
+    //    strip_prefix=0 视为未配置,不触发改写。
+    if let Some(count) = strip_prefix.filter(|&c| c > 0) {
+        let n = count.min(segments.len());
+        if n > 0 {
+            segments.drain(..n);
+            new_path_changed = true;
+        }
     }
 
     // 2. 处理 strip_index (裁剪第 N 个前缀，1-indexed)
