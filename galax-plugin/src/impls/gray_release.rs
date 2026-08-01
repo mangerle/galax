@@ -29,6 +29,10 @@ impl GatewayPlugin for GrayReleasePlugin {
         "GrayRelease"
     }
 
+    fn has_upstream_peer_filter(&self) -> bool {
+        true
+    }
+
     async fn upstream_peer_filter(
         &self,
         session: &mut Session,

@@ -72,6 +72,15 @@ pub trait GatewayPlugin: Send + Sync {
         Ok(())
     }
 
+    /// 是否实现了 [`upstream_peer_filter`]。
+    ///
+    /// 默认 `false`;实现该切面的插件必须覆写为 `true`。数据面据此决定是否
+    /// 复制实例列表调用过滤链——链上没有任何实例过滤插件时走零克隆直选路径,
+    /// 避免纯转发插件链每请求做一次 O(N) 整表克隆。
+    fn has_upstream_peer_filter(&self) -> bool {
+        false
+    }
+
     /// 3. 对应 Pingora 的 response_filter 阶段。在上游返回响应、准备写回给客户端之前调用。
     async fn response_filter(
         &self,

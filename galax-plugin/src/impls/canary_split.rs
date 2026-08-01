@@ -69,6 +69,10 @@ impl GatewayPlugin for CanarySplitPlugin {
         "CanarySplit"
     }
 
+    fn has_upstream_peer_filter(&self) -> bool {
+        true
+    }
+
     async fn upstream_peer_filter(
         &self,
         _session: &mut Session,
