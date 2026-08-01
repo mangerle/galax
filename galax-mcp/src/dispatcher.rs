@@ -273,6 +273,7 @@ mod tests {
                 name: "petId".to_string(),
                 location: crate::tools::ParamLocation::Path,
                 required: true,
+                raw_body: false,
             }],
             headers: vec![],
         };

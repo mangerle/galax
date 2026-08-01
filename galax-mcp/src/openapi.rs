@@ -238,6 +238,7 @@ fn build_tool_pair(
             name: param.name.clone(),
             location,
             required: is_required,
+            raw_body: false,
         });
 
         let schema_val = param
@@ -286,10 +287,14 @@ fn build_tool_pair(
                             continue;
                         }
                         let is_required = req_fields.contains(&name);
+                        // x-gateway-raw-body 扩展:该字段值整体作为请求体(不包一层对象)
+                        let raw_body =
+                            matches!(sub.get("x-gateway-raw-body"), Some(Value::Bool(true)));
                         params_mapping.push(ParamMapping {
                             name: name.clone(),
                             location: ParamLocation::Body,
                             required: is_required,
+                            raw_body,
                         });
                         properties.insert(name.clone(), sub);
                         if is_required {
@@ -297,12 +302,14 @@ fn build_tool_pair(
                         }
                     }
                 } else if !resolved.is_null() {
-                    // 顶层非 object 类型(如 array 或 标量):统一包装为 "body" 字段 (§3.20)
+                    // 顶层非 object 类型(如 array 或 标量):统一包装为 "body" 字段 (§3.20),
+                    // raw_body=true 使该字段值整体作为请求体(数组/原始 JSON 不再包一层)
                     if !params_mapping.iter().any(|p| p.name == "body") {
                         params_mapping.push(ParamMapping {
                             name: "body".to_string(),
                             location: ParamLocation::Body,
                             required: true,
+                            raw_body: true,
                         });
                         properties.insert("body".to_string(), resolved);
                         required.push("body".to_string());

@@ -49,6 +49,10 @@ pub struct ParamMapping {
     pub name: String,
     pub location: ParamLocation,
     pub required: bool,
+    /// 是否为「原始请求体」参数(OpenAPI 参数声明 `x-gateway-raw-body: true`)。
+    /// 为 true 时该参数的值整体作为请求体(数组/对象/原始 JSON),
+    /// 不再包一层 `{"body": ...}`;普通名为 "body" 的字段不受影响。
+    pub raw_body: bool,
 }
 
 /// MCP 工具元信息,驱动 tools/call 的 HTTP 转换。

@@ -67,40 +67,40 @@ impl RequestBuilder {
             }
         }
 
-        // 请求体:POST/PUT/PATCH/DELETE 携带 Body 参数组装的 JSON,其余方法置空
-        const METHODS_WITH_BODY: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
-        if METHODS_WITH_BODY.contains(&tool.method.as_str()) {
-            if body_map.is_empty() {
-                mcp_ctx.rewritten_body = Some(Bytes::new());
-                mcp_ctx.new_body_len = Some(0);
-            } else {
-                let body_value = if body_map.len() == 1 && body_map.contains_key("body") {
-                    body_map.remove("body").unwrap_or_default()
-                } else {
-                    Value::Object(body_map)
-                };
-                match serde_json::to_vec(&body_value) {
-                    Ok(body_bytes) => {
-                        let bytes = Bytes::from(body_bytes);
-                        mcp_ctx.new_body_len = Some(bytes.len());
-                        mcp_ctx.rewritten_body = Some(bytes);
-                        // 自动注入 Content-Type: application/json (若无) (§4.1)
-                        if !headers
-                            .iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                        {
-                            headers
-                                .push(("Content-Type".to_string(), "application/json".to_string()));
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("序列化 MCP 请求体失败 [tool={}]: {e}", tool.tool_name);
-                    }
-                }
-            }
-        } else {
+        // 请求体:存在 Body 位参数即组装 JSON 请求体(不限方法——真实世界的 OpenAPI
+        // 如 Elasticsearch 风格存在 GET 带 body 的场景,静默丢弃会导致上游收到残缺请求);
+        // 无 Body 位参数时置空。
+        if body_map.is_empty() {
             mcp_ctx.rewritten_body = Some(Bytes::new());
             mcp_ctx.new_body_len = Some(0);
+        } else {
+            // 原始请求体解包:仅当参数显式声明 x-gateway-raw-body 时才把其值整体作为
+            // 请求体;普通名为 "body" 的真实字段仍按 {"body": ...} 组装,不再误解包。
+            let raw_body = tool
+                .params_mapping
+                .iter()
+                .find(|pm| pm.location == ParamLocation::Body && pm.raw_body);
+            let body_value = match raw_body {
+                Some(pm) => body_map.remove(&pm.name).unwrap_or(Value::Object(body_map)),
+                None => Value::Object(body_map),
+            };
+            match serde_json::to_vec(&body_value) {
+                Ok(body_bytes) => {
+                    let bytes = Bytes::from(body_bytes);
+                    mcp_ctx.new_body_len = Some(bytes.len());
+                    mcp_ctx.rewritten_body = Some(bytes);
+                    // 自动注入 Content-Type: application/json (若无) (§4.1)
+                    if !headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers.push(("Content-Type".to_string(), "application/json".to_string()));
+                    }
+                }
+                Err(e) => {
+                    log::error!("序列化 MCP 请求体失败 [tool={}]: {e}", tool.tool_name);
+                }
+            }
         }
 
         let uri = if query.is_empty() {
@@ -164,6 +164,7 @@ mod tests {
             name: name.to_string(),
             location: loc,
             required: false,
+            raw_body: false,
         }
     }
 
@@ -227,13 +228,44 @@ mod tests {
 
     #[test]
     fn raw_array_body_unwrapped() {
+        // 顶层 array requestBody:raw_body=true 时整体作为请求体(§3.20 解包)
         let mut ctx = McpCtx::default();
-        let tool = meta(Method::POST, "/tags", vec![pm("body", ParamLocation::Body)]);
+        let mut m = pm("body", ParamLocation::Body);
+        m.raw_body = true;
+        let tool = meta(Method::POST, "/tags", vec![m]);
         let args = serde_json::json!({ "body": ["tag1", "tag2"] });
         RequestBuilder::build(&mut ctx, &tool, &args);
         let body_bytes = ctx.rewritten_body.as_ref().unwrap();
         let body_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
         assert_eq!(body_json, serde_json::json!(["tag1", "tag2"]));
+    }
+
+    #[test]
+    fn field_named_body_not_unwrapped() {
+        // 真实字段名就叫 "body"(非 raw_body):必须按 {"body": ...} 组装,不再误解包
+        let mut ctx = McpCtx::default();
+        let tool = meta(
+            Method::POST,
+            "/widgets",
+            vec![pm("body", ParamLocation::Body)],
+        );
+        let args = serde_json::json!({ "body": { "size": 10 } });
+        RequestBuilder::build(&mut ctx, &tool, &args);
+        let body_bytes = ctx.rewritten_body.as_ref().unwrap();
+        let body_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+        assert_eq!(body_json, serde_json::json!({ "body": { "size": 10 } }));
+    }
+
+    #[test]
+    fn get_with_body_params_keeps_body() {
+        // GET 带 Body 位参数(Elasticsearch 风格):不再静默丢弃请求体
+        let mut ctx = McpCtx::default();
+        let tool = meta(Method::GET, "/search", vec![pm("q", ParamLocation::Body)]);
+        let args = serde_json::json!({ "q": "elastic" });
+        RequestBuilder::build(&mut ctx, &tool, &args);
+        let body_bytes = ctx.rewritten_body.as_ref().unwrap();
+        let body_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+        assert_eq!(body_json, serde_json::json!({ "q": "elastic" }));
     }
 
     #[test]
