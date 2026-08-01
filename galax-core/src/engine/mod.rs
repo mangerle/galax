@@ -10,7 +10,6 @@ use galax_common::TimeoutConfig;
 use galax_config::{ConfigEvent, DynamicConfig};
 use galax_discovery::build_discovery_client_from_config;
 use galax_lb::LoadBalancerRegistry;
-use galax_plugin::GatewayPlugin;
 use galax_router::RouteRegistry;
 
 use crate::proxy::timeout::GlobalTimeouts;
@@ -21,7 +20,7 @@ mod mcp;
 #[cfg(test)]
 mod tests;
 
-pub use builder::build_plugin_cache;
+pub use builder::{PluginCache, PluginChain, build_plugin_cache};
 pub use mcp::McpRefreshService;
 
 pub(crate) use builder::try_build_state;
@@ -33,8 +32,7 @@ pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
 /// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
 pub struct GatewayState {
     pub route_registry: Arc<RouteRegistry>,
-    #[allow(clippy::type_complexity)]
-    pub plugin_cache: Arc<HashMap<String, Arc<[Arc<dyn GatewayPlugin>]>>>,
+    pub plugin_cache: Arc<PluginCache>,
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
     pub mcp_registry: Arc<galax_mcp::McpRegistry>,
 }

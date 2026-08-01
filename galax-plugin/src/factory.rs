@@ -1,4 +1,5 @@
 use crate::traits::{GatewayPlugin, PluginCreator};
+use anyhow::Context;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -42,22 +43,25 @@ impl PluginRegistry {
     }
 
     /// 根据结构化的 PluginDefinition 配置，动态多态创建插件实例。
-    pub fn create(&self, def: &galax_router::PluginDefinition) -> Option<Arc<dyn GatewayPlugin>> {
+    ///
+    /// 返回 `Result` 而非 `Option`:调用方必须显式决定「构建失败是跳过
+    /// (fail-open)还是整体失败(fail-closed)」。网关数据面采用 fail-closed——
+    /// 安全插件(鉴权/限流)构建失败时宁可保留旧状态,也不能静默剔除后放行。
+    pub fn create(
+        &self,
+        def: &galax_router::PluginDefinition,
+    ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         let name = &def.name;
         let args = def.args.as_ref();
 
-        if let Some(creator) = self.creators.get(name) {
-            match creator.create(args) {
-                Ok(plugin) => Some(plugin),
-                Err(e) => {
-                    log::error!("构建插件 [name={}] 失败: {:?}", name, e);
-                    None
-                }
-            }
-        } else {
-            log::warn!("未注册的插件类型 [name={}]", name);
-            None
-        }
+        let creator = self
+            .creators
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("未知插件 [name={}],请检查插件名拼写", name))?;
+        creator
+            .create(args)
+            .with_context(|| format!("构建插件 [name={}] 失败", name))
     }
 
     /// 校验插件配置能否成功构建,返回可读错误(未知插件名/配置解析失败)。
@@ -84,7 +88,9 @@ pub fn registry() -> &'static PluginRegistry {
 }
 
 /// 插件工厂统一入口。外部通过该入口无感实现动态插件创建。
-pub fn create_plugin(def: &galax_router::PluginDefinition) -> Option<Arc<dyn GatewayPlugin>> {
+pub fn create_plugin(
+    def: &galax_router::PluginDefinition,
+) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
     registry().create(def)
 }
 
@@ -151,9 +157,17 @@ mod tests {
     }
 
     #[test]
-    fn create_returns_none_for_unregistered_plugin() {
+    fn create_returns_error_for_unregistered_plugin() {
         let reg = PluginRegistry::new();
-        assert!(reg.create(&def("NonExistentPlugin")).is_none());
+        // Arc<dyn GatewayPlugin> 无 Debug,不能用 unwrap_err
+        let err = match reg.create(&def("NonExistentPlugin")) {
+            Err(e) => e,
+            Ok(_) => panic!("未知插件应构建失败"),
+        };
+        assert!(
+            format!("{err:?}").contains("未知插件"),
+            "期望提示未知插件,实际: {err:?}"
+        );
     }
 
     #[test]
@@ -165,10 +179,17 @@ mod tests {
     }
 
     #[test]
-    fn create_returns_none_when_creator_fails() {
+    fn create_returns_error_when_creator_fails() {
         let mut reg = PluginRegistry::new();
         reg.register(&FAILING_CREATOR);
-        assert!(reg.create(&def("Failing")).is_none());
+        let err = match reg.create(&def("Failing")) {
+            Err(e) => e,
+            Ok(_) => panic!("创建器失败应返回 Err"),
+        };
+        assert!(
+            format!("{err:?}").contains("故意失败"),
+            "期望返回创建失败的具体原因,实际: {err:?}"
+        );
     }
 
     #[test]
@@ -177,13 +198,13 @@ mod tests {
         reg.register(&DUMMY_CREATOR);
         // 同名重复注册视为覆盖,仍能正常创建
         reg.register(&DUMMY_CREATOR);
-        assert!(reg.create(&def("Dummy")).is_some());
+        assert!(reg.create(&def("Dummy")).is_ok());
     }
 
     #[test]
     fn create_plugin_uses_global_registry() {
-        // create_plugin 走全局单例;未注册名返回 None,不 panic
-        assert!(create_plugin(&def("NonExistentPlugin")).is_none());
+        // create_plugin 走全局单例;未注册名返回错误,不 panic
+        assert!(create_plugin(&def("NonExistentPlugin")).is_err());
     }
 
     #[test]

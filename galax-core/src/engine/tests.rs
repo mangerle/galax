@@ -52,7 +52,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         })),
     }];
 
-    let cache = build_plugin_cache(&registry, &global_plugins);
+    let cache = build_plugin_cache(&registry, &global_plugins).unwrap();
     let chain = cache.get("r1").expect("应存在 r1 插件链");
     assert_eq!(chain.len(), 3, "应有 2 个路由插件 + 1 个全局插件");
     assert_eq!(chain[0].name(), "Header", "order=50 最优先");
@@ -61,7 +61,7 @@ fn test_build_plugin_cache_sorts_by_order() {
 }
 
 #[test]
-fn test_build_plugin_cache_skips_unknown_plugin() {
+fn test_build_plugin_cache_fails_on_unknown_plugin() {
     let routes = vec![RouteDefinition {
         id: "r1".to_string(),
         uri: "http://127.0.0.1:8080".to_string(),
@@ -81,9 +81,18 @@ fn test_build_plugin_cache_skips_unknown_plugin() {
     }];
 
     let registry = galax_router::RouteRegistry::new(routes).unwrap();
-    let cache = build_plugin_cache(&registry, &[]);
-    let chain = cache.get("r1").unwrap();
-    assert_eq!(chain.len(), 0, "未知插件应被忽略");
+    // fail-closed:未知插件必须让整体构建失败,由调用方保留旧 state。
+    // 若静默跳过,安全插件(鉴权等)构建失败会变成无鉴权放行。
+    // Arc<dyn GatewayPlugin> 无 Debug,不能用 unwrap_err
+    let err = match build_plugin_cache(&registry, &[]) {
+        Err(e) => e,
+        Ok(_) => panic!("未知插件应让构建失败"),
+    };
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("NonExistentPluginName") && msg.contains("r1"),
+        "错误应指明失败的路由与插件名,实际: {msg}"
+    );
 }
 
 #[test]
