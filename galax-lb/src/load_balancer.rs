@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -306,11 +307,32 @@ impl ServiceLoadBalancer {
             checker: &(dyn HealthCheck + Send + Sync),
             state: Option<&HealthState>,
         ) -> bool {
-            let addr = format!("{}:{}", instance.ip, instance.port);
+            // IPv6 字面量必须带方括号才能被 SocketAddr 解析:
+            // "::1:8080" 无法解析(会当作地址格式错误),导致 IPv6 实例
+            // 每轮探测失败却永远不被标记下线。用 IpAddr 解析后统一构造规范格式。
+            let addr = match instance.ip.parse::<std::net::IpAddr>() {
+                Ok(ip) => SocketAddr::new(ip, instance.port).to_string(),
+                // 非 IP(如误配主机名)保持旧行为,交给 Backend 解析报错
+                Err(_) => format!("{}:{}", instance.ip, instance.port),
+            };
             let backend = match Backend::new(&addr) {
                 Ok(b) => b,
                 Err(e) => {
                     log::warn!("健康检查: 实例 [addr={}] 地址格式错误: {:?}", addr, e);
+                    // 地址非法也要作为一次失败喂给状态机:否则该实例在
+                    // filter_healthy 中因"未知状态默认放行"永远留在健康列表
+                    // 接流量,并持续每轮刷一条日志,永不收敛。
+                    if let Some(h) = state {
+                        if h.observe_health(false, checker.health_threshold(false)) {
+                            crate::metrics::HC_FAILURES.inc();
+                            log::warn!(
+                                "健康检查: 实例 [{}:{}] 地址格式错误,已标记不健康",
+                                instance.ip,
+                                instance.port
+                            );
+                            return true;
+                        }
+                    }
                     return false;
                 }
             };
