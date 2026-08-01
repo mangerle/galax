@@ -23,10 +23,17 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/setup/init", post(setup_init_handler))
         .route("/session/login", post(login_handler));
 
-    // 用户管理路由:需 admin 角色
+    // 用户管理与证书管理路由:需 admin 角色。
+    // 证书含 TLS 私钥,属最敏感资源,即使普通 user 角色也不得读取;
+    // 且 cert 字段若被当作文件路径读取会构成任意文件存在性 oracle。
     let admin_router = Router::new()
         .route("/users", get(list_users).post(create_user))
         .route("/users/:username", put(update_user).delete(delete_user))
+        .route(
+            "/tls-certificates",
+            get(get_tls_certificates).post(create_tls_certificate),
+        )
+        .route("/tls-certificates/:id", delete(delete_tls_certificate))
         .layer(from_fn_with_state(state.clone(), require_admin));
 
     // 数据面与控制面 CRUD 接口需经过认证中间件拦截
@@ -53,11 +60,6 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/global-plugins/:name", put(update_global_plugin))
         .route("/domains", get(get_domains).post(create_domain))
         .route("/domains/:name", delete(delete_domain))
-        .route(
-            "/tls-certificates",
-            get(get_tls_certificates).post(create_tls_certificate),
-        )
-        .route("/tls-certificates/:id", delete(delete_tls_certificate))
         .route(
             "/mcp/services",
             get(get_mcp_services).post(create_mcp_service),

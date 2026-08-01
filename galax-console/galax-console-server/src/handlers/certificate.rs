@@ -25,23 +25,17 @@ pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl In
                 .map(|d| d.host.clone())
                 .collect();
 
-            // 解析证书有效期
+            // 解析证书有效期:仅接受 PEM 文本直接解析。
+            // 不再把 cert 内容当作本地文件路径读盘——那会把任意路径变成
+            // 文件存在性/内容 oracle(安全风险),证书文件路径场景由网关静态配置
+            // (cert_path/key_path)承载,控制台展示为空值即可。
             let mut validity_start = "".to_string();
             let mut validity_end = "".to_string();
-            // 兼容性优化：网关配置的证书(c.cert)可能是 PEM 格式的证书文本，也可能是本地证书文件的物理路径。
-            // 首先尝试直接作为 PEM 字节解析；若失败（可能配置的是文件路径），则尝试从物理磁盘读取文件内容后再进行解析，
-            // 从而自愈由于路径配置导致控制台无法解析有效期的问题。
-            let mut x509_opt = openssl::x509::X509::from_pem(c.cert.as_bytes()).ok();
-            if x509_opt.is_none() {
-                if let Ok(content) = std::fs::read_to_string(c.cert.trim()) {
-                    x509_opt = openssl::x509::X509::from_pem(content.as_bytes()).ok();
-                }
-            }
-            if let Some(x509) = x509_opt {
+            if let Ok(x509) = openssl::x509::X509::from_pem(c.cert.as_bytes()) {
                 validity_start = x509.not_before().to_string();
                 validity_end = x509.not_after().to_string();
             } else {
-                // 解析失败(非 PEM 文本且非可读文件路径)返回空值,前端已兼容空值展示
+                // 解析失败(非 PEM 文本)返回空值,前端已兼容空值展示
                 log::warn!("证书 [id={}] 有效期解析失败，返回空值", c.id);
             }
 
