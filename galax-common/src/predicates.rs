@@ -89,8 +89,12 @@ impl HeaderMatch {
 }
 
 /// 路由断言集合,对应 YAML 中 `predicates` 段。
+///
+/// `deny_unknown_fields`:字段拼错(如 `Path` 大写、`hosts` 复数)不再被
+/// serde 静默忽略——host 约束笔误会让路由退化成全 Host 匹配(安全边界扩大),
+/// 多余字段直接反序列化报错,把静默失效升级为显式失败。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct Predicates {
     /// 路径模式列表,例如 `["/api/v1/**", "/api/v2/**"]`,多条 OR。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,4 +133,27 @@ pub fn matches_wildcard_suffix(pattern: &str, host: &str) -> bool {
     }
     // label(后缀之前的段)内不得再含 '.',拒绝多级后缀匹配
     !host.as_bytes()[..host.len() - n - 1].contains(&b'.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 谓词字段笔误(如 `Path` 大写、`hosts` 复数)在加 `deny_unknown_fields` 前
+    /// 会被 serde 静默忽略:host 约束笔误会让路由退化成全 Host 匹配(安全边界扩大)。
+    /// 现在多余字段直接反序列化报错,把静默失效升级为显式失败。
+    #[test]
+    fn test_predicates_reject_unknown_fields() {
+        // 用 serde_json 测试(galax-common 不引入 serde_yaml 依赖,见 dynamic.rs 说明)
+        let err = serde_json::from_str::<Predicates>(r#"{"Path": ["/user/**"]}"#)
+            .expect_err("未知字段 Path(大写)必须报错,不能静默忽略");
+        assert!(
+            format!("{err}").contains("unknown field"),
+            "错误信息应指明未知字段,实际: {err}"
+        );
+
+        let err = serde_json::from_str::<Predicates>(r#"{"hosts": ["api.example.com"]}"#)
+            .expect_err("拼错的 hosts(复数)字段必须报错,不能静默忽略");
+        assert!(format!("{err}").contains("unknown field"));
+    }
 }

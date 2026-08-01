@@ -323,7 +323,7 @@ routes:
   - id: user-api
     uri: "lb://user-service"
     predicates:
-      Path:
+      path:
         - "/user/**"
 global_plugins: []
 services: {}
