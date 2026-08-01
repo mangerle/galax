@@ -109,8 +109,10 @@ mod tests {
         }
         assert_eq!(lb.state.lock().len(), 2);
 
-        // 实例换成 c:表膨胀(3 > 1×2)触发修剪,只剩 c
+        // 实例换成 c:首次 choose 插入 c(表膨胀到 3),第二次 choose 时
+        // 3 > 1×2 触发修剪,只剩 c
         let c = vec![instance("c")];
+        lb.choose(&c);
         lb.choose(&c);
         let state = lb.state.lock();
         assert_eq!(state.len(), 1, "已下线实例 a/b 的残留状态应被修剪");
