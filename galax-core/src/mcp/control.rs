@@ -155,7 +155,7 @@ impl McpControlPlane {
 
     /// Streamable HTTP POST 处理
     async fn handle_streamable_post(
-        gateway: &crate::Gateway,
+        _gateway: &crate::Gateway,
         session: &mut Session,
         ctx: &mut GatewayCtx,
         mcp_registry: &galax_mcp::McpRegistry,
@@ -191,27 +191,17 @@ impl McpControlPlane {
         }
 
         // 解析 Session-Id Header / Query
+        //
+        // 注意:Streamable 路径是**无状态**实现——本网关从不在此路径创建会话,
+        // 响应也从不返回 Mcp-Session-Id 头(会话注册表只服务于 SSE GET/POST)。
+        // 客户端按 2025-03-26 规范携带 session-id 复用会话时,校验存在性必然
+        // 404(死代码),因此直接忽略请求携带的 session_id,按无状态处理。
         let session_id = session
             .req_header()
             .headers
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .map(String::from);
-
-        // 提供了 mcp-session-id 时校验会话存在性(2025-03-26 规范:未知会话应 404),
-        // 与 SSE POST 路径行为一致;未提供视为新会话,允许建立。
-        if let Some(sid) = &session_id
-            && gateway.session_registry.get(sid).is_none()
-        {
-            let err = crate::GatewayErrorResponse::new_json(
-                None,
-                "NotFound",
-                &format!("MCP 会话不存在或已断开: {sid}"),
-            );
-            ctx.short_circuited = true;
-            let _ = crate::respond_short_circuit(session, 404, &err, None).await;
-            return Ok(true);
-        }
 
         let (request, mut state) =
             match Self::read_jsonrpc(session, ctx, service_name, session_id).await? {
@@ -495,7 +485,9 @@ impl McpControlPlane {
                 );
                 let body = serde_json::to_string(&err_resp).unwrap_or_default();
                 ctx.short_circuited = true;
-                let _ = crate::respond_short_circuit(session, 400, &body, None).await;
+                // 负载过大是 413 Payload Too Large 而非 400:HTTP 语义与 MCP
+                // 客户端识别都更准确(400 会让客户端误以为格式错误而重试)。
+                let _ = crate::respond_short_circuit(session, 413, &body, None).await;
                 return Ok(None);
             }
         }
