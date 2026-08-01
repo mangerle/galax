@@ -180,6 +180,19 @@ pub async fn update_route_plugin(
     let enabled = payload.enabled;
     let priority = payload.priority;
 
+    // 保存前预检(仅启用时):配置无法构建(未知插件名/缺失必填字段等)当场 400,
+    // 避免「保存成功但运行期构建失败静默跳过」的隐蔽失败。
+    if enabled {
+        let def = galax_router::PluginDefinition {
+            name: plugin_name.clone(),
+            args: args.clone(),
+            order: priority,
+        };
+        if let Err(e) = galax_plugin::factory::validate_plugin(&def) {
+            return bad_request(format!("插件配置无效: {e:#}"));
+        }
+    }
+
     // 嵌套修改走 update_route_with:闭包在后端保护域内执行(File 全程写锁),
     // 「读出路由 -> 改插件 -> 校验 -> 落盘」全程原子,
     // 不再像旧实现那样在锁外 load 再整条 save(与并发写之间存在丢失更新)

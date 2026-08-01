@@ -59,6 +59,18 @@ impl PluginRegistry {
             None
         }
     }
+
+    /// 校验插件配置能否成功构建,返回可读错误(未知插件名/配置解析失败)。
+    ///
+    /// 供控制台在保存前预检:把「保存成功但运行期构建失败静默跳过」的隐蔽失败
+    /// 提前为「保存即报错」,用户当场看到缺失字段等具体原因。
+    pub fn validate(&self, def: &galax_router::PluginDefinition) -> anyhow::Result<()> {
+        let name = &def.name;
+        let creator = self.creators.get(name).copied().ok_or_else(|| {
+            anyhow::anyhow!("未知插件 [name={}],请检查插件名拼写", name)
+        })?;
+        creator.create(def.args.as_ref()).map(|_| ())
+    }
 }
 
 /// 全局的惰性初始化插件注册表单例。
@@ -72,6 +84,11 @@ pub fn registry() -> &'static PluginRegistry {
 /// 插件工厂统一入口。外部通过该入口无感实现动态插件创建。
 pub fn create_plugin(def: &galax_router::PluginDefinition) -> Option<Arc<dyn GatewayPlugin>> {
     registry().create(def)
+}
+
+/// 插件配置保存前预检入口(见 [`PluginRegistry::validate`])。
+pub fn validate_plugin(def: &galax_router::PluginDefinition) -> anyhow::Result<()> {
+    registry().validate(def)
 }
 
 #[cfg(test)]
@@ -165,5 +182,33 @@ mod tests {
     fn create_plugin_uses_global_registry() {
         // create_plugin 走全局单例;未注册名返回 None,不 panic
         assert!(create_plugin(&def("NonExistentPlugin")).is_none());
+    }
+
+    #[test]
+    fn validate_rejects_unknown_plugin() {
+        let reg = PluginRegistry::new();
+        let err = reg.validate(&def("NonExistentPlugin")).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("未知插件"),
+            "期望提示未知插件,实际: {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_broken_config_with_concrete_error() {
+        let mut reg = PluginRegistry::new();
+        reg.register(&FAILING_CREATOR);
+        let err = reg.validate(&def("Failing")).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("故意失败"),
+            "期望返回配置解析的具体错误,实际: {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_valid_config() {
+        let mut reg = PluginRegistry::new();
+        reg.register(&DUMMY_CREATOR);
+        assert!(reg.validate(&def("Dummy")).is_ok());
     }
 }

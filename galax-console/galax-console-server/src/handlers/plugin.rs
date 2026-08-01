@@ -117,13 +117,19 @@ pub async fn update_global_plugin(
             }
         };
 
+        let plugin_def = galax_router::PluginDefinition {
+            name: plugin_name.clone(),
+            args,
+            order: payload.priority.unwrap_or(0),
+        };
+        // 保存前预检:配置无法构建(未知插件名/缺失必填字段等)当场 400 报具体原因,
+        // 避免「保存成功但运行期构建失败静默跳过」的隐蔽失败(如 CanarySplit 缺 meta_value)。
+        if let Err(e) = galax_plugin::factory::validate_plugin(&plugin_def) {
+            return bad_request(format!("插件配置无效: {e:#}"));
+        }
         state
             .config_store
-            .upsert_global_plugin(galax_router::PluginDefinition {
-                name: plugin_name.clone(),
-                args,
-                order: payload.priority.unwrap_or(0),
-            })
+            .upsert_global_plugin(plugin_def)
             .await
             .map(|_| ())
     } else {

@@ -1366,6 +1366,7 @@ dependencies = [
  "galax-core",
  "galax-discovery",
  "galax-lb",
+ "galax-plugin",
  "galax-router",
  "http",
  "jsonwebtoken",
