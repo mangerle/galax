@@ -320,7 +320,12 @@ pub async fn login_handler(
             return internal_server_error("读取配置失败");
         }
     };
-    let user = config.users.iter().find(|u| u.username == payload.username);
+    // 登录匹配与创建时的大小写不敏感去重语义一致:注册 \"Admin\" 后
+    // \"admin\" 也应能登录(用户名本身不区分大小写,DNS/邮箱惯例)
+    let user = config
+        .users
+        .iter()
+        .find(|u| u.username.eq_ignore_ascii_case(&payload.username));
     match user {
         Some(u) if verify_password(payload.password.clone(), u.password_hash.clone()).await => {
             state.login_limiter.clear(&payload.username);
