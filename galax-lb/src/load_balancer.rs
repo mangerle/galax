@@ -74,8 +74,10 @@ pub struct ServiceLoadBalancer {
 
     /// 是否启用了健康检查(未配置的服务不走此路径)
     health_enabled: AtomicBool,
-    /// instance_id → HealthState 的原子映射
-    health_map: ArcSwap<HashMap<String, HealthState>>,
+    /// instance_id → Arc<HealthState> 的原子映射。
+    /// 值用 Arc 共享:HealthState::clone 会复制出独立 ArcSwap,并行检查若取克隆副本,
+    /// observe_health 的 store 只写副本、从不写回 map,状态翻转将全部丢失。
+    health_map: ArcSwap<HashMap<String, Arc<HealthState>>>,
     /// Pingora HealthCheck trait 实现(TcpHealthCheck/HttpHealthCheck)
     health_checker: Mutex<Option<Arc<dyn HealthCheck + Send + Sync>>>,
     /// 健康检查间隔(秒)，从配置中读取
@@ -107,9 +109,9 @@ impl ServiceLoadBalancer {
         let (health_enabled, health_interval_secs, health_parallel, health_map, checker) =
             match health_check_config {
                 Some(cfg) => {
-                    let map: HashMap<String, HealthState> = initial_instances
+                    let map: HashMap<String, Arc<HealthState>> = initial_instances
                         .iter()
-                        .map(|inst| (inst.instance_id.clone(), HealthState::default()))
+                        .map(|inst| (inst.instance_id.clone(), Arc::new(HealthState::default())))
                         .collect();
                     let checker: Arc<dyn HealthCheck + Send + Sync> =
                         build_health_checker(cfg, &service_name);
@@ -171,6 +173,7 @@ impl ServiceLoadBalancer {
             let old_health = self.health_map.load();
             let mut new_health = HashMap::with_capacity(new_arc_instances.len());
             for inst in &new_arc_instances {
+                // Arc clone 共享同一 HealthState:实例刷新后连续计数与健康状态不丢失
                 let state = old_health
                     .get(&inst.instance_id)
                     .cloned()
@@ -209,9 +212,9 @@ impl ServiceLoadBalancer {
 
                 // 重置所有实例的健康状态：新检查器应从「全部健康」重新评估
                 let instances = self.all_instances();
-                let new_map: HashMap<String, HealthState> = instances
+                let new_map: HashMap<String, Arc<HealthState>> = instances
                     .iter()
-                    .map(|inst| (inst.instance_id.clone(), HealthState::default()))
+                    .map(|inst| (inst.instance_id.clone(), Arc::new(HealthState::default())))
                     .collect();
                 self.health_map.store(Arc::new(new_map));
 
@@ -307,10 +310,12 @@ impl ServiceLoadBalancer {
             let runtime = tokio::runtime::Handle::current();
             let jobs = instances.iter().map(|inst| {
                 let inst_clone = inst.clone();
+                // Arc clone 共享 map 中的同一 HealthState:并行分支的状态翻转
+                // 写回原对象,不再因 HealthState::clone 的独立 ArcSwap 而全部丢失
                 let state = health_map.get(&inst.instance_id).cloned();
                 let checker = checker.clone();
                 runtime
-                    .spawn(async move { check_one(&inst_clone, &*checker, state.as_ref()).await })
+                    .spawn(async move { check_one(&inst_clone, &*checker, state.as_deref()).await })
             });
             let results = futures::future::join_all(jobs).await;
             for res in results {
@@ -320,7 +325,7 @@ impl ServiceLoadBalancer {
             }
         } else {
             for inst in instances.iter() {
-                let state = health_map.get(&inst.instance_id);
+                let state = health_map.get(&inst.instance_id).map(Arc::as_ref);
                 if check_one(inst, &*checker, state).await {
                     changed = true;
                 }
