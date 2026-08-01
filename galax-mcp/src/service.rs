@@ -5,7 +5,7 @@
 
 use crate::openapi::ParsedToolPair;
 use crate::tools::McpRouteMetaInfo;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// 单个 MCP 服务的运行时实体:协议模型工具表 + 数据面元数据 HashMap 索引 + 关联上游服务名。
@@ -114,29 +114,42 @@ impl McpRegistry {
 
     /// 聚合所有已启用服务的工具(用于聚合入口 tools/list)。
     ///
-    /// 返回 `(service_id, tool)` 序列。
+    /// 返回 `(service_id, tool)` 序列。MCP 工具名全局唯一:多个服务因 id 前缀
+    /// 冲突产生重名聚合工具时,保留先出现的(按服务 id 排序,结果确定)。
     pub fn aggregate_tools(&self) -> Vec<(&str, &Arc<rmcp::model::Tool>)> {
-        self.services
-            .values()
-            .filter(|s| s.enabled)
+        let mut seen = HashSet::new();
+        let mut services: Vec<&Arc<McpServiceRuntime>> =
+            self.services.values().filter(|s| s.enabled).collect();
+        services.sort_by_key(|s| &s.id);
+        services
+            .into_iter()
             .flat_map(|s| s.protocol_tools.iter().map(move |t| (s.id.as_str(), t)))
+            .filter(|(_, t)| seen.insert(t.name.clone()))
             .collect()
     }
 
     /// 聚合查找:按聚合工具名(形如 `{service_id}_{tool}`)反查所属服务与工具元信息。
+    ///
+    /// 多个服务 id 互为前缀时(服务 `a` 的工具 `b_c` 与服务 `a_b` 的工具 `c`
+    /// 聚合名同为 `a_b_c`),**最长 id 前缀优先**,结果确定,消除 HashMap
+    /// 迭代顺序导致的随机分发。
     pub fn find_service_by_tool(
         &self,
         full_name: &str,
     ) -> Option<(&Arc<McpServiceRuntime>, &Arc<McpRouteMetaInfo>)> {
+        let mut best: Option<(usize, &Arc<McpServiceRuntime>, &Arc<McpRouteMetaInfo>)> = None;
         for s in self.services.values().filter(|s| s.enabled) {
             let prefix = format!("{}_", s.id);
             if let Some(tool_name) = full_name.strip_prefix(&prefix) {
                 if let Some(tool) = s.find_tool(tool_name) {
-                    return Some((s, tool));
+                    let id_len = s.id.len();
+                    if best.as_ref().map(|(l, _, _)| id_len > *l).unwrap_or(true) {
+                        best = Some((id_len, s, tool));
+                    }
                 }
             }
         }
-        None
+        best.map(|(_, s, t)| (s, t))
     }
 
     /// 是否没有任何 MCP 服务。
