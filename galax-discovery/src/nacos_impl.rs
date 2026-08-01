@@ -92,14 +92,26 @@ impl DiscoveryClient for NacosDiscoveryClient {
     }
 
     async fn get_services(&self) -> Result<Vec<String>> {
-        // 调用官方 SDK 的 get_service_list 拉取当前组的所有微服务列表
-        let list = self
-            .naming_service
-            .get_service_list(1, 1000, Some(self.group_name.clone()))
-            .await
-            .map_err(|e| anyhow::anyhow!("Nacos 拉取服务列表失败: {:?}", e))?;
-
-        Ok(list.0)
+        // 调用官方 SDK 的 get_service_list 分页拉取当前组的所有微服务列表:
+        // 每页最多 1000 条,返回条数不足一页即视为已拉完(总数恰为 1000 的整数倍时
+        // 会多拉一页空页,以此保证不漏服务)。
+        const PAGE_SIZE: i32 = 1000;
+        let mut all = Vec::new();
+        let mut page = 1;
+        loop {
+            let list = self
+                .naming_service
+                .get_service_list(page, PAGE_SIZE, Some(self.group_name.clone()))
+                .await
+                .map_err(|e| anyhow::anyhow!("Nacos 拉取服务列表失败: {:?}", e))?;
+            let names = list.0;
+            all.extend(names.iter().cloned());
+            if names.len() < PAGE_SIZE as usize {
+                break;
+            }
+            page += 1;
+        }
+        Ok(all)
     }
 
     async fn subscribe(
