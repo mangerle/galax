@@ -1,6 +1,7 @@
 //! MCP 控制面处理模块:控制面短路响应、Accept/Batch/405/尺寸校验与 SSE GET 握手。
 
 use crate::GatewayCtx;
+use crate::proxy::timeout::record_request;
 use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher};
 use pingora::Result;
 use pingora::proxy::Session;
@@ -262,6 +263,10 @@ impl McpControlPlane {
         let _guard =
             super::session::SseSessionGuard::new(session_registry.clone(), session_id.clone());
 
+        // 长连接标记:SSE GET 生命周期最长 30 分钟,logging 阶段据此跳过
+        // REQUEST_DURATION 直方图(连接时长会全部落进 +Inf 桶,扭曲统计)。
+        ctx.is_long_connection = true;
+
         let message_endpoint = galax_mcp::transport::sse::build_message_endpoint(
             prefix,
             service_name.as_deref(),
@@ -286,6 +291,10 @@ impl McpControlPlane {
             .await?;
 
         ctx.short_circuited = true;
+
+        // SSE 长连接建立成功,手动计入请求指标(short_circuited 使 logging 跳过
+        // REQUESTS 计数,不补记则连接建立完全不可见——监控双重盲区)。
+        record_request(ctx.route_id(), "GET", 200);
 
         let ping_interval = std::time::Duration::from_secs(15);
         let idle_timeout = std::time::Duration::from_secs(1800);

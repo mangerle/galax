@@ -36,7 +36,9 @@ impl Gateway {
                 record_request(route, method, status);
             }
 
-            if !ctx.is_websocket {
+            // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
+            // 最坏 30 分钟全部落进上限 10s 直方图的 +Inf 桶,扭曲请求耗时统计。
+            if !ctx.is_websocket && !ctx.is_long_connection {
                 if let Some(start) = ctx.request_start {
                     let elapsed = start.elapsed().as_secs_f64();
                     metrics::REQUEST_DURATION

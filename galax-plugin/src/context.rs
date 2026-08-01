@@ -31,6 +31,10 @@ pub struct GatewayCtx {
     pub short_circuited: bool,
     /// 是否为 WebSocket 请求。WS 不记 `REQUEST_DURATION`(连接时长语义不符)，仅记 `REQUESTS`。
     pub is_websocket: bool,
+    /// 是否为长连接请求(如 SSE GET,生命周期可达 30 分钟)。
+    /// 与 WS 同理不记 `REQUEST_DURATION`:连接时长(最坏 1800s)会全部落进
+    /// 上限仅 10s 的直方图 +Inf 桶,完全扭曲请求耗时统计。
+    pub is_long_connection: bool,
 
     /// WS 连接是否已计入 `WS_ACTIVE_CONNECTIONS`。
     /// 在 `response_filter` 收到 `101` 后置 true,`logging` 阶段据此 dec,保证 inc/dec 精确配对。

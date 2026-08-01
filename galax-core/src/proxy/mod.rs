@@ -29,6 +29,7 @@ impl ProxyHttp for Gateway {
             upstream_status: None,
             short_circuited: false,
             is_websocket: false,
+            is_long_connection: false,
             has_incremented_ws_active: false,
             protocol_state: None,
             request_body_bytes: 0,
