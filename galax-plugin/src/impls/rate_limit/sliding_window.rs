@@ -40,6 +40,9 @@ pub struct SlidingWindowLimiter {
     window: Duration,
     max_requests: u32,
     bucket_width_ms: u64,
+    /// 实际生效的子桶数:窗口不足 `NUM_BUCKETS` ms 时按 1ms 粒度缩小桶数,
+    /// 避免 5ms 窗口被 16 个 1ms 桶放大成 16ms(3 倍以上偏差)。
+    effective_buckets: usize,
     state: Mutex<SlidingWindowState>,
 }
 
@@ -50,12 +53,15 @@ impl SlidingWindowLimiter {
     /// - `max_requests`:窗口内允许通过的最大请求数。
     pub fn new(window: Duration, max_requests: u32) -> Self {
         let window_ms = window.as_millis() as u64;
-        let bucket_width_ms = (window_ms / NUM_BUCKETS as u64).max(1);
+        // 桶宽向上取整到至少 1ms;窗口不足 16ms 时有效桶数 = 窗口毫秒数
+        let bucket_width_ms = 1u64.max(window_ms / NUM_BUCKETS as u64);
+        let effective_buckets = (window_ms / bucket_width_ms).min(NUM_BUCKETS as u64) as usize;
 
         Self {
             window,
             max_requests,
             bucket_width_ms,
+            effective_buckets,
             state: Mutex::new(SlidingWindowState {
                 buckets: [Bucket::default(); NUM_BUCKETS],
                 start_time: Instant::now(),
@@ -72,8 +78,9 @@ impl RateLimiter for SlidingWindowLimiter {
 
         // 计算当前请求落在哪个全局子桶 ID 上
         let current_bucket_id = elapsed_ms / self.bucket_width_ms;
-        // 当前有效滑动窗口内的最小子桶 ID
-        let min_valid_bucket_id = current_bucket_id.saturating_sub(NUM_BUCKETS as u64 - 1);
+        // 当前有效滑动窗口内的最小子桶 ID(按实际生效桶数计算)
+        let min_valid_bucket_id =
+            current_bucket_id.saturating_sub(self.effective_buckets as u64 - 1);
 
         // 1. 统计当前有效窗口内所有有效子桶的请求总数
         let mut current_total: u64 = 0;
@@ -85,7 +92,7 @@ impl RateLimiter for SlidingWindowLimiter {
 
         // 2. 窗口内请求数未满: 累加当前子桶计数并放行
         if current_total < self.max_requests as u64 {
-            let idx = (current_bucket_id as usize) % NUM_BUCKETS;
+            let idx = (current_bucket_id as usize) % self.effective_buckets;
             if state.buckets[idx].bucket_id == current_bucket_id {
                 state.buckets[idx].count += 1;
             } else {
@@ -107,8 +114,8 @@ impl RateLimiter for SlidingWindowLimiter {
 
         let retry_after_ms = match earliest_bucket_id {
             Some(id) => {
-                // 最早桶完全滑出窗口的时间槽为 id + NUM_BUCKETS
-                let expire_ms = (id + NUM_BUCKETS as u64) * self.bucket_width_ms;
+                // 最早桶完全滑出窗口的时间槽为 id + 有效桶数
+                let expire_ms = (id + self.effective_buckets as u64) * self.bucket_width_ms;
                 let remaining = expire_ms.saturating_sub(elapsed_ms);
                 remaining.max(1)
             }
