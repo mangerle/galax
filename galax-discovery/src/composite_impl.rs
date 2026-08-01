@@ -155,6 +155,16 @@ impl CompositeDiscoveryClient {
         if let Err(e) = target.dispose().await {
             log::warn!("服务发现客户端 [id={}] 销毁失败: {:?}", id, e);
         }
+
+        // 5. dispose 完成后复查并清理:dispose 等待期间在途推送可能把已删除源的
+        //    实例重新插回 cache,而源已移除、此后不再有推送,不复查将永久残留。
+        //    再次 remove 幂等:正常情况(无在途推送)为 no-op,不触发合并回调。
+        for sub in self.subscriptions.lock().values() {
+            if sub.cache.lock().remove(id).is_some() {
+                (sub.callback)(sub.merge_cache());
+            }
+        }
+
         true
     }
 
@@ -449,6 +459,8 @@ mod tests {
     use super::*;
     use crate::ServiceInstance;
 
+    type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
+
     struct MockDiscoveryClient {
         id: String,
         name: String,
@@ -597,6 +609,87 @@ mod tests {
             got[0][0].metadata.get("src").map(|s| s.as_str()),
             Some("s1"),
             "订阅去重胜者必须与 get_instances 一致(配置列表序),而非 client_id 字典序"
+        );
+    }
+
+    /// dispose 时回推一次实例的 mock:模拟 remove_client 等待 dispose 期间,
+    /// 已删源的在途推送把实例重新插回订阅 cache 的竞态。
+    struct PushOnDisposeClient {
+        id: String,
+        instances: Result<Vec<ServiceInstance>>,
+        callback: Mutex<Option<DiscoveryCallback>>,
+    }
+
+    #[async_trait]
+    impl DiscoveryClient for PushOnDisposeClient {
+        fn client_name(&self) -> &str {
+            "Static"
+        }
+
+        fn client_id(&self) -> &str {
+            &self.id
+        }
+
+        async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
+            match &self.instances {
+                Ok(insts) => Ok(insts.clone()),
+                Err(e) => Err(anyhow::anyhow!("{}", e)),
+            }
+        }
+
+        async fn get_services(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        async fn subscribe(
+            &self,
+            _service_name: &str,
+            callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        ) -> Result<()> {
+            *self.callback.lock() = Some(callback);
+            Ok(())
+        }
+
+        async fn dispose(&self) -> Result<()> {
+            // 模拟 dispose 等待期间的在途推送:把实例重新推回订阅 cache
+            if let Some(cb) = self.callback.lock().take() {
+                cb(self.instances.as_ref().cloned().unwrap_or_default());
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remove_client_cleans_inflight_push_during_dispose() {
+        // 回归:remove_client 先删 cache 再 await dispose,dispose 完成前在途推送
+        // 会把已删源的实例重新插回 cache,且之后不再有推送 → 永久残留。
+        // dispose 完成后必须复查清理,最终合并结果不得残留已删源实例。
+        let client = Arc::new(PushOnDisposeClient {
+            id: "s1".to_string(),
+            instances: Ok(vec![inst("1", "test", 8080)]),
+            callback: Mutex::new(None),
+        }) as Arc<dyn DiscoveryClient>;
+        let composite = CompositeDiscoveryClient::new(vec![client]);
+
+        let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
+        let received_clone = received.clone();
+        composite
+            .subscribe(
+                "test",
+                Arc::new(move |insts| {
+                    received_clone.lock().push(insts);
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(composite.remove_client("s1").await);
+
+        let got = received.lock();
+        let last = got.last().expect("dispose 后应触发最终合并回调");
+        assert!(
+            last.is_empty(),
+            "dispose 期间在途推送重新插回的实例必须被复查清理,不得永久残留"
         );
     }
 
