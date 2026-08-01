@@ -115,8 +115,9 @@ pub struct RateLimitPlugin {
     key_spec: Option<KeySpec>,
     /// 被限流时返回的状态码。
     rejected_status: u16,
-    /// 被限流时返回的响应体。
-    rejected_message: String,
+    /// 被限流时返回的响应体(构建期预构建为 Arc<str>,拒绝路径共享只读
+    /// 配置,仅按需 to_string,不再持有整份 String 字段)。
+    rejected_message: Arc<str>,
     /// key → 限流条目并发分片映射 (DashMap)。实现零全局写锁的高并发查找与分片隔离。
     entries: DashMap<String, Entry>,
 }
@@ -240,7 +241,7 @@ impl GatewayPlugin for RateLimitPlugin {
                 }
                 Ok(PluginAction::ShortCircuit {
                     status: self.rejected_status,
-                    body: self.rejected_message.clone(),
+                    body: self.rejected_message.to_string(),
                     headers: if headers.is_empty() {
                         None
                     } else {
@@ -261,7 +262,7 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
             template,
             key_spec: config.key,
             rejected_status: config.rejected_status,
-            rejected_message: config.rejected_message,
+            rejected_message: Arc::from(config.rejected_message),
             entries: DashMap::new(),
         }))
     }
