@@ -29,11 +29,11 @@ pub(crate) fn build_mcp_registry(
                 vec![]
             }
         };
-        let upstream = svc
-            .upstream
-            .as_deref()
-            .map(galax_mcp::strip_upstream_prefix)
-            .map(str::to_string);
+        // 保留原始 upstream 字符串(含 lbs:// / lb:h2:// 等 scheme 前缀):
+        // 数据面 peer.rs 用 UpstreamTarget::parse 解析前缀决定 TLS/协议,且
+        // scheme 前缀优先于 services 段配置。构建期剥前缀会使 lbs:// 的显式
+        // TLS 声明永远无法到达解析逻辑(peer.rs 前缀分支成死代码),静默降级明文。
+        let upstream = svc.upstream.clone();
         runtimes.push(Arc::new(galax_mcp::McpServiceRuntime::new(
             svc.id.clone(),
             svc.enabled,
