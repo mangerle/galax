@@ -356,11 +356,15 @@ fn extract_token(
 ///
 /// **按原始字节剔除,不整体重编码**(同 ApiKey 插件):Serializer 重建会改变
 /// 其余参数的字节,与同路由签名类插件的验签材料不一致。
+///
+/// key 比较与认证侧(percent_decode)同口径:percent-encoded 参数名
+/// (如 `?to%6Ben=xxx`)能通过认证,剥离侧也必须命中,否则凭证转发上游。
 fn strip_query_param(query: &str, name: &str) -> Option<String> {
     let mut kept: Vec<&str> = Vec::new();
     let mut removed_any = false;
     for pair in query.split('&') {
         let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        let key = percent_decode(key);
         if key == name {
             removed_any = true;
         } else if !pair.is_empty() {

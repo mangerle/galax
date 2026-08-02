@@ -23,8 +23,10 @@ const INITIAL_FETCH_MAX_RETRIES: usize = 4;
 /// 该服务持续 503(与「失败即 Err 不缓存」的处理不同:此处订阅已建立,
 /// 不能整体失败,只能自愈补齐)。重试成功写回订阅 cache 并重新触发合并回调;
 /// 重试期间源被移除时(order 快照不再含该 id)丢弃结果,不残留已删源实例。
+#[allow(clippy::too_many_arguments)]
 fn spawn_initial_fetch_retry(
     client: Arc<dyn DiscoveryClient>,
+    clients_ref: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
     service_name: String,
     sub: Arc<ServiceSubscription>,
 ) {
@@ -37,13 +39,23 @@ fn spawn_initial_fetch_retry(
                 .await
             {
                 Ok(Ok(insts)) => {
-                    // 源可能已被 remove_client 移除:order 快照已剔除该 id。
-                    // 先校验再写回,避免重试结果把已删源实例残留进合并结果
-                    // (remove_client 的 dispose 后复查无法覆盖此晚到的写入)。
                     {
                         let mut cache = sub.cache.lock();
                         let order = sub.order.lock();
+                        // 源可能已被 remove_client 移除:order 快照已剔除该 id。
+                        // 先校验再写回,避免重试结果把已删源实例残留进合并结果
+                        // (remove_client 的 dispose 后复查无法覆盖此晚到的写入)。
                         if !order.contains(&cid) {
+                            return;
+                        }
+                        // 同 id 源更新(add_client 替换)后,旧源的重试结果不得
+                        // 覆盖新源刚写入的实例:校验当前注册的仍是发起重试的
+                        // 客户端(Arc 身份),否则丢弃旧结果(新源自有其首拉)。
+                        let still_current = clients_ref
+                            .load_full()
+                            .iter()
+                            .any(|c| c.client_id() == cid && Arc::ptr_eq(c, &client));
+                        if !still_current {
                             return;
                         }
                         cache.insert(cid.clone(), insts);
@@ -77,7 +89,7 @@ fn spawn_initial_fetch_retry(
 /// [`add_client`](Self::add_client) / [`remove_client`](Self::remove_client) 动态增删,
 /// 配合 ConfigStore 的 `DiscoverySource*` 事件实现服务发现源的热更新。
 pub struct CompositeDiscoveryClient {
-    clients: ArcSwap<Vec<Arc<dyn DiscoveryClient>>>,
+    clients: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
     /// 已建立订阅的服务:service_name -> 订阅上下文(子源 cache + 合并回调)。
     /// 源替换/移除时据此维护 cache 并重放订阅,保证已懒加载的 LB 持续收到实例变更。
     subscriptions: Mutex<HashMap<String, Arc<ServiceSubscription>>>,
@@ -132,7 +144,7 @@ impl ServiceSubscription {
 impl CompositeDiscoveryClient {
     pub fn new(clients: Vec<Arc<dyn DiscoveryClient>>) -> Self {
         Self {
-            clients: ArcSwap::new(Arc::new(clients)),
+            clients: Arc::new(ArcSwap::new(Arc::new(clients))),
             subscriptions: Mutex::new(HashMap::new()),
             retired: Mutex::new(HashMap::new()),
         }
@@ -175,7 +187,7 @@ impl CompositeDiscoveryClient {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             for (svc, sub) in subscriptions {
-                Self::register_one_source(&client, &svc, &sub).await;
+                Self::register_one_source(&client, &self.clients, &svc, &sub).await;
                 // 新源并入订阅的顺序快照:与 clients 列表一致地 append 到末尾
                 // (同 id 更新先移除旧位置),保持 merge_cache 与 get_instances 同序。
                 let cid = client.client_id().to_string();
@@ -252,22 +264,27 @@ impl CompositeDiscoveryClient {
     /// 并注册变更回调。add_client 源替换重放时使用(单源,无需并行)。
     async fn register_one_source(
         client: &Arc<dyn DiscoveryClient>,
+        clients_ref: &Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
         service_name: &str,
         sub: &Arc<ServiceSubscription>,
     ) {
         use tokio::time::timeout;
 
-        let initial = match timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(service_name))
-            .await
-        {
-            Ok(Ok(insts)) => insts,
-            _ => {
-                // 首拉失败/超时:后台有界重试补齐,防止该源实例在无变更事件
-                // 的情况下永久缺席(见 spawn_initial_fetch_retry)。
-                spawn_initial_fetch_retry(client.clone(), service_name.to_string(), sub.clone());
-                vec![]
-            }
-        };
+        let initial =
+            match timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(service_name)).await {
+                Ok(Ok(insts)) => insts,
+                _ => {
+                    // 首拉失败/超时:后台有界重试补齐,防止该源实例在无变更事件
+                    // 的情况下永久缺席(见 spawn_initial_fetch_retry)。
+                    spawn_initial_fetch_retry(
+                        client.clone(),
+                        clients_ref.clone(),
+                        service_name.to_string(),
+                        sub.clone(),
+                    );
+                    vec![]
+                }
+            };
         let client_id = client.client_id().to_string();
         sub.cache.lock().insert(client_id, initial);
 
@@ -487,6 +504,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     if let Some(client) = clients.iter().find(|c| c.client_id() == id) {
                         spawn_initial_fetch_retry(
                             client.clone(),
+                            self.clients.clone(),
                             service_name.to_string(),
                             subscription.clone(),
                         );
@@ -825,6 +843,55 @@ mod tests {
         assert_eq!(last.len(), 2, "重试成功后合并结果应含两个源的实例");
         let ids: Vec<&str> = last.iter().map(|i| i.instance_id.as_str()).collect();
         assert!(ids.contains(&"1") && ids.contains(&"2"));
+    }
+
+    /// 回归:同 id 源更新(add_client 替换)后,旧源的后台重试结果必须丢弃
+    /// (Arc 身份校验),不得覆盖新源刚写入的实例——否则实例表停留在旧源
+    /// 数据,自愈依赖新源下一次推送。
+    #[tokio::test]
+    async fn test_retry_result_discarded_after_same_id_replacement() {
+        let old = Arc::new(FlakyFetchClient {
+            id: "n1".to_string(),
+            fail_first: std::sync::atomic::AtomicUsize::new(0), // 首拉失败,触发重试
+            instances: vec![inst("old", "test", 8080)],
+        }) as Arc<dyn DiscoveryClient>;
+        let composite = CompositeDiscoveryClient::new(vec![old]);
+
+        let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
+        let received_clone = received.clone();
+        composite
+            .subscribe(
+                "test",
+                Arc::new(move |insts| {
+                    received_clone.lock().push(insts);
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 订阅建立后立即同 id 替换:新源首拉成功并写入新实例
+        let new = MockDiscoveryClient::new_arc("n1", "Nacos", vec![inst("new", "test", 8081)]);
+        composite.add_client(new).await;
+
+        // 旧源重试(0.5s 后)成功:结果必须被 Arc 身份校验丢弃,merged 保持新源实例。
+        // 等待超过旧源首次重试间隔,断言最终合并结果不含旧实例。
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let got = received.lock();
+        let last = got.last().expect("应有合并回调");
+        assert!(
+            last.iter().any(|i| i.instance_id == "new"),
+            "合并结果应含新源实例,实际: {:?}",
+            last.iter()
+                .map(|i| i.instance_id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !last.iter().any(|i| i.instance_id == "old"),
+            "同 id 替换后旧源的重试结果必须被丢弃,实际: {:?}",
+            last.iter()
+                .map(|i| i.instance_id.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

@@ -181,12 +181,22 @@ fn parse_query_value<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
 /// 会改变其余参数的字节(空格→+、编码往返),与同路由签名类插件的验签
 /// 材料(客户端原始 query)不一致。仅按 '&' 切分、删除匹配 key 的 pair,
 /// 其余字节原样保留。
+///
+/// key 比较与认证侧同口径(percent-decode 后比较):认证用 form_urlencoded
+/// 解码,若剥离侧按原始字节比较,`?api%5Fkey=secret` 能通过认证但剥离
+/// 不命中,凭证原样转发上游(安全边界分裂)。
 fn strip_query_params(query: &str, names: &[String]) -> Option<String> {
     let mut kept: Vec<&str> = Vec::new();
     let mut removed_any = false;
     for pair in query.split('&') {
-        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-        if names.iter().any(|n| n.as_str() == key) {
+        // 单 pair 经 form_urlencoded 解码 key(与认证侧一致)
+        let decoded_key = url::form_urlencoded::parse(pair.as_bytes())
+            .next()
+            .map(|(k, _)| k.into_owned());
+        let matched = decoded_key
+            .as_deref()
+            .is_some_and(|k| names.iter().any(|n| n.as_str() == k));
+        if matched {
             removed_any = true;
         } else if !pair.is_empty() {
             kept.push(pair);

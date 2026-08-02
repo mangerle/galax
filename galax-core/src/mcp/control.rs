@@ -590,7 +590,9 @@ impl McpControlPlane {
         );
         match sse_channel {
             Some((registry, sid)) => {
-                if !registry.push_message(sid, &err_resp) {
+                // 通知(请求缺席 id)超限无法转发:按 JSON-RPC 规范不得回任何
+                // 响应,静默 202,不推送错误事件(推送会让客户端当协议错误)。
+                if !state.is_notification && !registry.push_message(sid, &err_resp) {
                     // 慢读客户端背压导致响应被丢弃:客户端将永久等不到结果,
                     // 必须累计指标供告警(与 respond_sse 同口径)。
                     crate::metrics::MCP_SSE_DROPPED.inc();
