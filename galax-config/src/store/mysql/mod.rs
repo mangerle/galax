@@ -248,14 +248,30 @@ impl ConfigStore for MysqlConfigStore {
                 // 成功恢复后复位。避免数据库故障期间按 1s 间隔无限刷警告日志。
                 let mut backoff_secs: u64 = 1;
                 let max_backoff_secs: u64 = 30;
-                let mut local_version: i64 = sqlx::query_scalar::<_, i64>(
+                // 初始版本读取:失败不再静默吞掉——以 -1 起步会让首次成功轮询
+                // 误判「版本变更」触发一次全量重载(重复但无害),真正的隐患是
+                // 失败原因无日志可查;显式记录,便于启动期 DB 抖动排障。
+                let mut local_version: i64 = match sqlx::query_scalar::<_, i64>(
                     "SELECT version FROM config_meta WHERE meta_key = 'global'",
                 )
                 .fetch_optional(&pool)
                 .await
-                .ok()
-                .flatten()
-                .unwrap_or(-1);
+                {
+                    Ok(Some(v)) => v,
+                    Ok(None) => {
+                        log::warn!(
+                            "MySQL 动态配置轮询初始版本读取: config_meta 缺失 global 种子行,以 -1 起步(首次成功轮询将触发一次全量重载)"
+                        );
+                        -1
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "MySQL 动态配置轮询初始版本读取失败,以 -1 起步(首次成功轮询将触发一次全量重载): {:?}",
+                            e
+                        );
+                        -1
+                    }
+                };
 
                 loop {
                     // 用 sleep 而非 interval:interval 重建后首次 tick 立即返回,
@@ -289,17 +305,23 @@ impl ConfigStore for MysqlConfigStore {
                                         local_version = db_version;
                                         let _ =
                                             event_tx.send(vec![ConfigEvent::FullReload(config)]);
+                                        Ok(())
                                     }
                                     Err(e) => {
                                         log::warn!(
-                                            "MySQL 动态配置轮询检测到版本变更 [version={}] 但加载最新配置失败 (将在下次轮询时重试): {:?}",
+                                            "MySQL 动态配置轮询检测到版本变更 [version={}] 但加载最新配置失败 (指数退避重试): {:?}",
                                             db_version,
                                             e
                                         );
+                                        // 加载失败必须向上传播 Err 使退避生效:
+                                        // 旧实现吞掉错误返回 Ok,backoff 每轮复位 1s,
+                                        // 持久损坏的配置行会以 1s 间隔无限刷警告日志。
+                                        Err(())
                                     }
                                 }
+                            } else {
+                                Ok(())
                             }
-                            Ok(())
                         }
                         Ok(Ok(None)) => {
                             log::warn!(

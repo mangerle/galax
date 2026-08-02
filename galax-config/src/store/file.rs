@@ -192,8 +192,15 @@ impl FileConfigStore {
                     let events = match res {
                         Ok(ev) => ev,
                         Err(errs) => {
-                            log::error!("动态配置文件监听事件异常: {:?}", errs);
-                            continue;
+                            // inotify 队列溢出(IN_Q_OVERFLOW):事件已丢失,不能
+                            // 只记日志跳过——丢失的变更可能永远不会再有事件触发,
+                            // 数据面停留在旧配置且无任何收敛信号。以空事件列表
+                            // 落入下方统一重扫路径(内容级去重仍生效,无变化不误报)。
+                            log::error!(
+                                "动态配置文件监听事件异常(疑似 inotify 队列溢出,强制重扫): {:?}",
+                                errs
+                            );
+                            Vec::new()
                         }
                     };
 

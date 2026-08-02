@@ -410,6 +410,26 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
             events.push(ConfigEvent::RouteDeleted(old.id.clone()));
         }
     }
+    // 路由**列表序**变更(纯重排,内容不变):等 order 路由的匹配优先级以配置
+    // 列表序为 tie-breaker(registry 稳定排序),重排静默改变匹配结果——旧实现
+    // 按 id 匹配,重排不产生事件,数据面不重建。内容变更已触发重建时无需重复
+    // 标记;纯重排补一条 RouteUpdated(事件载荷仅用于维度判定,消费方按变体
+    // 重建路由树)。
+    {
+        let prev_order: Vec<&str> = prev.routes.iter().map(|r| r.id.as_str()).collect();
+        let new_order: Vec<&str> = new.routes.iter().map(|r| r.id.as_str()).collect();
+        if prev_order != new_order
+            && !events.iter().any(|e| {
+                matches!(
+                    e,
+                    ConfigEvent::RouteUpdated(_) | ConfigEvent::RouteCreated(_)
+                )
+            })
+            && let Some(first) = new.routes.first()
+        {
+            events.push(ConfigEvent::RouteUpdated(first.clone()));
+        }
+    }
 
     // 全局插件:按 name 匹配
     for p in &new.global_plugins {

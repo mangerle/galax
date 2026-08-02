@@ -450,6 +450,43 @@ mod tests {
         assert!(diff_configs(&prev, &prev).is_empty());
     }
 
+    /// 回归:纯路由重排(内容不变)必须产生事件驱动路由树重建——等 order 路由
+    /// 的匹配优先级以配置列表序为 tie-breaker,重排静默改变匹配结果。
+    #[test]
+    fn test_diff_configs_route_reorder_emits_event() {
+        let prev = DynamicConfig {
+            routes: vec![
+                RouteDefinition::new("a", "lb://a"),
+                RouteDefinition::new("b", "lb://b"),
+            ],
+            ..Default::default()
+        };
+        let mut new = prev.clone();
+        // 纯重排:内容不变,仅交换列表序
+        new.routes.swap(0, 1);
+        let events = diff_configs(&prev, &new);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ConfigEvent::RouteUpdated(_))),
+            "纯重排必须产出 RouteUpdated 驱动重建,实际: {events:?}"
+        );
+
+        // 内容变更 + 重排并存:既有 RouteUpdated 时不再重复标记
+        let mut new2 = prev.clone();
+        new2.routes[0].uri = "lb://a-v2".to_string();
+        new2.routes.swap(0, 1);
+        let events = diff_configs(&prev, &new2);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, ConfigEvent::RouteUpdated(_)))
+                .count(),
+            1,
+            "内容变更已触发重建时不得重复标记重排,实际: {events:?}"
+        );
+    }
+
     #[test]
     fn test_parse_dynamic_config_valid() {
         let content = r#"
