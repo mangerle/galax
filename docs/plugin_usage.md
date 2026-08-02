@@ -534,6 +534,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `audience` | String | 否 | - | 校验受众(aud),配置则校验。 |
 | `leeway_seconds` | u64 | 否 | `60` | exp/nbf 校验的时钟偏差容忍秒数。 |
 | `inject_claims` | Map<String, String> | 否 | - | claim 到下游请求头的映射,如 `{ "sub": "X-Consumer" }`。注入前会清除客户端伪造的同名头。 |
+| `hide_credentials` | Boolean | 否 | `true` | 验证通过后是否从请求中剥离凭证(Header 移除凭证头,Query 剔除 token 参数),防止凭证转发进上游访问日志或被上游误用。与 ApiKey/BasicAuth 同口径。 |
 
 **配置示例**
 

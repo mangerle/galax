@@ -103,9 +103,17 @@ impl<'de> Deserialize<'de> for JsonRpcRequest {
                     }
                 }
                 let id = match id {
-                    Some(v) => serde_json::from_value(v).ok(),
-                    // 缺席或显式 null:id 均为 None(has_id 区分两者)
-                    _ => None,
+                    // 显式 null 是合法 id(规范 §4.2.3:id 可为 null),回落 None,
+                    // has_id 已标记其出现
+                    Some(Value::Null) => None,
+                    Some(v) => Some(serde_json::from_value(v).map_err(|e| {
+                        // 非法 id 类型(对象/数组/bool 等)构成 Invalid Request:
+                        // 规范 §4.2.3 要求返回 -32600 错误(id 为 null),不能
+                        // 静默回落 null 后按正常请求处理。
+                        serde::de::Error::custom(format!("id 类型不合法: {e}"))
+                    })?),
+                    // 缺席:id 为 None(has_id=false 区分)
+                    None => None,
                 };
                 Ok(JsonRpcRequest {
                     jsonrpc: jsonrpc.ok_or_else(|| serde::de::Error::missing_field("jsonrpc"))?,
@@ -222,13 +230,16 @@ mod tests {
         assert_eq!(req.id, Some(RequestId::String("abc".to_string())));
     }
 
-    /// 非法类型的 id(对象等):解析不失败,id 回落 null 且 has_id=true
-    /// (规范:无法识别 id 时错误响应的 id 必须为 null)。
+    /// 回归:非法类型的 id(对象/数组/bool)构成 Invalid Request,
+    /// 反序列化必须失败(而非静默回落 null 后按正常请求处理)。
     #[test]
-    fn test_invalid_id_type_falls_back_to_null() {
-        let req: JsonRpcRequest =
-            serde_json::from_str(r#"{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}"#).unwrap();
-        assert!(req.has_id);
-        assert_eq!(req.id, None);
+    fn test_invalid_id_type_rejected() {
+        for bad in [r#"{"a":1}"#, "[1,2]", "true"] {
+            let json = format!(r#"{{"jsonrpc":"2.0","id":{bad},"method":"ping"}}"#);
+            assert!(
+                serde_json::from_str::<JsonRpcRequest>(&json).is_err(),
+                "非法 id 类型 {bad} 必须使请求解析失败(Invalid Request)"
+            );
+        }
     }
 }

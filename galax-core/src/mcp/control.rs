@@ -307,7 +307,9 @@ impl McpControlPlane {
             }
             DispatchOutcome::Error(err) => Self::respond_jsonrpc(session, ctx, &err, 200).await,
             DispatchOutcome::Accepted => Self::respond_accepted(session, ctx).await,
-            DispatchOutcome::Forward => Self::forward_with_body_guard(session, ctx, state).await,
+            DispatchOutcome::Forward => {
+                Self::forward_with_body_guard(session, ctx, state, None).await
+            }
         }
     }
 
@@ -492,7 +494,17 @@ impl McpControlPlane {
                 Self::respond_sse(session, ctx, session_registry, &sid, &err).await
             }
             DispatchOutcome::Accepted => Self::respond_accepted(session, ctx).await,
-            DispatchOutcome::Forward => Self::forward_with_body_guard(session, ctx, state).await,
+            DispatchOutcome::Forward => {
+                // SSE 传输:超限错误经会话通道推送(见 forward_with_body_guard 的
+                // sse_channel 参数),与 SSE 下其他 Forward 错误同语义
+                Self::forward_with_body_guard(
+                    session,
+                    ctx,
+                    state,
+                    Some((session_registry, sid.as_str())),
+                )
+                .await
+            }
         }
     }
 
@@ -549,7 +561,7 @@ impl McpControlPlane {
         Ok(false)
     }
 
-    /// Forward 前的请求体守卫:请求体超出 pingora 重试缓冲上限时显式 413。
+    /// Forward 前的请求体守卫:请求体超出 pingora 重试缓冲上限时显式拒绝。
     ///
     /// 请求体已在 [`Self::read_jsonrpc`] 中全量读取(JSON-RPC 解析必需),pingora
     /// 转发阶段只能通过 retry buffer 把已读 body 重新注入请求体管道
@@ -557,21 +569,39 @@ impl McpControlPlane {
     /// (64KB)。超出后缓冲截断,改写请求体永远无法送达上游——上游收到
     /// `Content-Length: N` 却 0 字节 body,必现 504 挂起。此处显式拒绝,
     /// 让客户端立刻得到明确错误,而不是等上游读超时。
+    ///
+    /// `sse_channel` 非 None(SSE POST)时,错误经会话通道推送 + HTTP 202,
+    /// 与 SSE 传输下所有 Forward 错误(上游失败等,见 respond_proxy_error 的
+    /// SSE 分支)同语义——直接回 413 会让规范 SSE 客户端把工具结果当传输
+    /// 错误丢失。
     async fn forward_with_body_guard(
         session: &mut Session,
         ctx: &mut GatewayCtx,
         state: galax_mcp::McpCtx,
+        sse_channel: Option<(&galax_mcp::SessionRegistry, &str)>,
     ) -> Result<bool> {
-        if session.retry_buffer_truncated() {
-            let err_resp = galax_mcp::JsonRpcError::new(
-                state.request_id.clone(),
-                galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
-                "请求体超过 64KB 转发缓冲上限,tools/call 转发暂不支持(控制面方法不受影响)",
-            );
-            let body = serde_json::to_string(&err_resp).unwrap_or_default();
-            return respond_mcp_short_circuit(session, ctx, 413, &body, None).await;
+        if !session.retry_buffer_truncated() {
+            return Self::apply_forward_rewrite(session, ctx, state);
         }
-        Self::apply_forward_rewrite(session, ctx, state)
+        let err_resp = galax_mcp::JsonRpcError::new(
+            state.request_id.clone(),
+            galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
+            "请求体超过 64KB 转发缓冲上限,tools/call 转发暂不支持(控制面方法不受影响)",
+        );
+        match sse_channel {
+            Some((registry, sid)) => {
+                if !registry.push_message(sid, &err_resp) {
+                    // 慢读客户端背压导致响应被丢弃:客户端将永久等不到结果,
+                    // 必须累计指标供告警(与 respond_sse 同口径)。
+                    crate::metrics::MCP_SSE_DROPPED.inc();
+                }
+                respond_mcp_short_circuit(session, ctx, 202, "", None).await
+            }
+            None => {
+                let body = serde_json::to_string(&err_resp).unwrap_or_default();
+                respond_mcp_short_circuit(session, ctx, 413, &body, None).await
+            }
+        }
     }
 
     /// 读取并解析 JSON-RPC 请求体 (带 10MB 请求尺寸防护上限与 Batch 显式拒绝)
