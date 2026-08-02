@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use log::{debug, error, info, warn};
+use log::{debug, error, info};
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 
@@ -100,8 +100,10 @@ impl Gateway {
                 } else {
                     // 仅记录路径,不回显 query 串:query 中可能携带 token 等敏感参数,
                     // 回显会同时进日志文件与 404 响应体。
+                    // debug 而非 warn:404 扫描/路径探测会按请求频率刷屏 warn 日志,
+                    // 指标(ROUTE_MATCH_FAILURES)已记录失配,日志仅用于按需排查。
                     let path = session.req_header().uri.path();
-                    warn!("请求匹配失败 path: {}", path);
+                    debug!("请求匹配失败 path: {}", path);
                     metrics::ROUTE_MATCH_FAILURES.inc();
                     let method = session.req_header().method.as_str();
                     record_request("unmatched", method, 404);
@@ -226,7 +228,18 @@ impl Gateway {
                         "Internal Server Error",
                         "网关内部插件执行失败",
                     );
-                    let _ = respond_short_circuit(session, 500, &err_json, None).await;
+                    // 与 ShortCircuit 分支一致:MCP 路由上的插件错误响应同样附加
+                    // CORS 头,否则浏览器 MCP 客户端看到的是网络错误而非 500。
+                    let headers = if ctx
+                        .matched_route
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.target, UpstreamTarget::Mcp))
+                    {
+                        Some(mcp::control::mcp_cors_headers(None))
+                    } else {
+                        None
+                    };
+                    let _ = respond_short_circuit(session, 500, &err_json, headers).await;
                     return Ok(true);
                 }
             }

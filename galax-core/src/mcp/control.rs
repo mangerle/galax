@@ -45,6 +45,23 @@ fn metric_method_label(method: &str) -> String {
     }
 }
 
+/// 从 query 串解析 `?session_id=` 参数。
+///
+/// SSE GET 断线重连(2024-11-05 规范)与 SSE POST 会话定位共用,
+/// 防两处复制粘贴的实现漂移。
+fn session_id_from_query(session: &Session) -> Option<String> {
+    session.req_header().uri.query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let mut parts = pair.splitn(2, '=');
+            if parts.next() == Some("session_id") {
+                parts.next().map(String::from)
+            } else {
+                None
+            }
+        })
+    })
+}
+
 /// MCP 响应的 CORS 头(合并进既有自定义头)。
 ///
 /// 浏览器跨域 MCP 客户端(Streamable HTTP over fetch/SSE)要求响应携带
@@ -65,6 +82,11 @@ pub(crate) fn mcp_cors_headers(
 }
 
 /// MCP 控制面短路统一入口:附加 CORS 头后走共享短路路径。
+///
+/// 顺带补记 REQUESTS 指标:short_circuited 使 handle_logging 跳过计数,
+/// 短路点不自记则 MCP 控制面流量(404/406/413/405/503/控制面响应)在
+/// REQUESTS 中完全不可见——监控盲区(SSE GET 长连接在其自身路径手动
+/// 计数且跳过本入口,不重复)。
 async fn respond_mcp_short_circuit(
     session: &mut Session,
     ctx: &mut GatewayCtx,
@@ -74,6 +96,9 @@ async fn respond_mcp_short_circuit(
 ) -> Result<bool> {
     let headers = mcp_cors_headers(headers);
     ctx.short_circuited = true;
+    // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
+    let method = session.req_header().method.as_str();
+    record_request(ctx.route_id(), method, status);
     let _ = crate::respond_short_circuit(session, status, body, Some(headers)).await;
     Ok(true)
 }
@@ -297,17 +322,8 @@ impl McpControlPlane {
     ) -> Result<bool> {
         // 2024-11-05 SSE 规范:客户端断线重连时携带 ?session_id= 复用既有会话,
         // 服务端应复用其事件通道而非重新分配(否则重连后已推送事件与后续
-        // POST 的会话关联全部断裂)。解析模式与 handle_sse_post 一致。
-        let reconnect_sid = session.req_header().uri.query().and_then(|q| {
-            q.split('&').find_map(|pair| {
-                let mut parts = pair.splitn(2, '=');
-                if parts.next() == Some("session_id") {
-                    parts.next().map(String::from)
-                } else {
-                    None
-                }
-            })
-        });
+        // POST 的会话关联全部断裂)。解析与 handle_sse_post 共用同一 helper。
+        let reconnect_sid = session_id_from_query(session);
 
         // 复用成功:会话仍存在,接管其出站通道(不 create、不重复计数、
         // 不再下发 endpoint 事件);复用失败(会话不存在/已断开清理)按原逻辑新建。
@@ -427,18 +443,7 @@ impl McpControlPlane {
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .map(String::from)
-            .or_else(|| {
-                session.req_header().uri.query().and_then(|q| {
-                    q.split('&').find_map(|pair| {
-                        let mut parts = pair.splitn(2, '=');
-                        if parts.next() == Some("session_id") {
-                            parts.next().map(String::from)
-                        } else {
-                            None
-                        }
-                    })
-                })
-            });
+            .or_else(|| session_id_from_query(session));
 
         let sid = match session_id {
             Some(id) => id,
