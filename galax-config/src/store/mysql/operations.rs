@@ -161,10 +161,27 @@ impl MysqlConfigStore {
         config: &DynamicConfig,
         tx: &mut Transaction<'_, MySql>,
     ) -> Result<()> {
-        sqlx::query("DELETE FROM routes")
-            .execute(&mut **tx)
+        // 路由全量写采用「增量 upsert + 只删已移除」而非 DELETE+重插:
+        // 重插会把所有行的 created_at 重置为同一秒(DATETIME 秒级精度),
+        // load 按 (created_at, id) 排序后路由顺序退化为按 id——配置列表序
+        // (等 order 路由的 tie-break)在一次无关的全量写(如改密码)后被
+        // 静默改写。ON DUPLICATE KEY UPDATE 不触碰 created_at,既有行的
+        // 创建顺序得以保留;已移除的路由在此精确删除。
+        let keep: std::collections::HashSet<&str> =
+            config.routes.iter().map(|r| r.id.as_str()).collect();
+        let existing_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM routes")
+            .fetch_all(&mut **tx)
             .await
-            .context("清空 routes 表失败")?;
+            .context("查询既有路由 id 失败")?;
+        for id in existing_ids {
+            if !keep.contains(id.as_str()) {
+                sqlx::query("DELETE FROM routes WHERE id = ?")
+                    .bind(&id)
+                    .execute(&mut **tx)
+                    .await
+                    .context("删除已移除的路由失败")?;
+            }
+        }
         for route in &config.routes {
             Self::upsert_route_inner(route, tx).await?;
         }
