@@ -317,19 +317,30 @@ fn format_matchit_path(pattern: &str) -> String {
     if !p.starts_with('/') {
         p.insert(0, '/');
     }
-    let base = |rest: &str| -> String {
+    // 前缀分段裁剪:rest 为空(裸 /** 或 /*)时返回 None,调用方直接产出
+    // 根级 catch-all;否则 trim 尾斜杠后拼上通配段。
+    let prefix = |rest: &str| -> Option<String> {
         let rest = rest.trim_end_matches('/');
         if rest.is_empty() {
-            "/".to_string()
+            None
         } else {
-            rest.to_string()
+            Some(rest.to_string())
         }
     };
     if let Some(rest) = p.strip_suffix("/**") {
-        return format!("{}/{{*path}}", base(rest));
+        return match prefix(rest) {
+            // 裸 "/**":旧实现 base("") 返回 "/" 再拼出 "//{*path}"(双斜杠),
+            // 仅匹配以 "//" 开头的路径,正常路径全部 404——根级 catch-all 直接
+            // 产出 "/{*path}"。
+            None => "/{*path}".to_string(),
+            Some(prefix) => format!("{prefix}/{{*path}}"),
+        };
     }
     if let Some(rest) = p.strip_suffix("/*") {
-        return format!("{}/{{seg}}", base(rest));
+        return match prefix(rest) {
+            None => "/{seg}".to_string(),
+            Some(prefix) => format!("{prefix}/{{seg}}"),
+        };
     }
     p
 }
@@ -849,6 +860,37 @@ mod tests {
         for path in ["/api", "/api/", "/api/x", "/api/x/y"] {
             let matched = registry.match_route(path, "GET", None, |_| None);
             assert!(matched.is_some(), "路径 [{}] 应命中 catch-all", path);
+        }
+    }
+
+    #[test]
+    fn test_format_matchit_path_bare_catchall() {
+        // 回归:裸 "/**" 旧实现产出 "//{*path}"(双斜杠),仅匹配 "//" 开头的
+        // 路径,正常路径全部 404。根级 catch-all 必须产出单斜杠 "/{*path}"。
+        assert_eq!(format_matchit_path("/**"), "/{*path}");
+        assert_eq!(format_matchit_path("/*"), "/{seg}");
+        // 带前缀的 catch-all 行为不变
+        assert_eq!(format_matchit_path("/api/**"), "/api/{*path}");
+        assert_eq!(format_matchit_path("/api/*"), "/api/{seg}");
+        assert_eq!(format_matchit_path("/api/v1/**"), "/api/v1/{*path}");
+        // 无前导斜杠补全、非通配路径原样返回
+        assert_eq!(format_matchit_path("no-slash/**"), "/no-slash/{*path}");
+        assert_eq!(format_matchit_path("/user/{id}"), "/user/{id}");
+    }
+
+    #[test]
+    fn test_bare_catchall_route_matches_normal_paths() {
+        // 端到端:裸 "/**" 路由必须命中普通路径(而非仅 "//" 双斜杠)
+        let mut def = RouteDefinition::new("catchall-route", "lb://svc");
+        def.predicates = Predicates {
+            path: Some(vec!["/**".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![def]).unwrap();
+        for path in ["/", "/x", "/x/y", "/a/b/c"] {
+            let matched = registry.match_route(path, "GET", None, |_| None);
+            assert!(matched.is_some(), "路径 [{}] 应命中根级 catch-all", path);
         }
     }
 }
