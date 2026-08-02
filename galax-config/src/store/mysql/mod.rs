@@ -72,31 +72,8 @@ impl std::fmt::Debug for MysqlConfigStore {
     }
 }
 
-/// 脱敏 mysql:// 连接串,用于日志与系统信息展示。
-///
-/// 遮盖 userinfo 段(用户名:密码)与查询串中的敏感键(password/passwd/pwd/secret/
-/// token/ssl-key 等)值;解析失败时原样返回(无法脱敏也比假装脱敏安全)。
-/// 用户信息以最后一个 '@' 为界(密码中可能含 '@'),交由 url crate 解析处理。
-pub fn mask_mysql_url(url: &str) -> String {
-    let Ok(mut parsed) = url::Url::parse(url) else {
-        // 解析失败(如密码含未编码的 /、# 等特殊字符):绝不能原样返回——该串会
-        // 出现在连接失败日志与控制台系统信息里,原样返回等于明文泄露密码。
-        // 兜底按最后一个 '@' 切分遮盖 userinfo 段;无 '@' 时无法可靠切分
-        // userinfo,整体遮盖 host 之后的全部内容(牺牲排障信息,杜绝泄露)。
-        return match url.split_once("://") {
-            Some((scheme, rest)) => match rest.rsplit_once('@') {
-                Some((_, after)) => format!("{scheme}://******@{after}"),
-                None => format!("{scheme}://******"),
-            },
-            None => url.to_string(),
-        };
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        // 统一输出 `******@`:用户名与密码一并遮盖,不泄露是否存在密码
-        let _ = parsed.set_username("******");
-        let _ = parsed.set_password(None);
-    }
-    // 遮盖查询串中的敏感键值(保留键名与其余参数,便于排障)
+/// 遮盖查询串中的敏感键值(保留键名与其余参数,便于排障)。
+fn mask_query_string(query: &str) -> String {
     const SENSITIVE_KEYS: &[&str] = &[
         "password",
         "passwd",
@@ -107,9 +84,7 @@ pub fn mask_mysql_url(url: &str) -> String {
         "ssl_password",
         "ssl-password",
     ];
-    let masked_query: Vec<String> = parsed
-        .query()
-        .unwrap_or("")
+    query
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| match pair.split_once('=') {
@@ -118,9 +93,45 @@ pub fn mask_mysql_url(url: &str) -> String {
             }
             _ => pair.to_string(),
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// 脱敏 mysql:// 连接串,用于日志与系统信息展示。
+///
+/// 遮盖 userinfo 段(用户名:密码)与查询串中的敏感键(password/passwd/pwd/secret/
+/// token/ssl-key 等)值;解析失败时按 '@' 兜底切分(无法脱敏也比假装脱敏安全)。
+/// 用户信息以最后一个 '@' 为界(密码中可能含 '@'),交由 url crate 解析处理。
+pub fn mask_mysql_url(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        // 解析失败(如密码含未编码的 /、# 等特殊字符):绝不能原样返回——该串会
+        // 出现在连接失败日志与控制台系统信息里,原样返回等于明文泄露密码。
+        // 兜底按最后一个 '@' 切分遮盖 userinfo 段;无 '@' 时无法可靠切分
+        // userinfo,整体遮盖 host 之后的全部内容(牺牲排障信息,杜绝泄露)。
+        // query 串同样必须遮盖敏感键:解析失败场景(密码含 '#' 等)下
+        // ?password=... 可能完整保留在 after 段,原样输出等于泄露。
+        return match url.split_once("://") {
+            Some((scheme, rest)) => match rest.rsplit_once('@') {
+                Some((_, after)) => match after.split_once('?') {
+                    Some((host_part, query_part)) => format!(
+                        "{scheme}://******@{host_part}?{}",
+                        mask_query_string(query_part)
+                    ),
+                    None => format!("{scheme}://******@{after}"),
+                },
+                None => format!("{scheme}://******"),
+            },
+            None => url.to_string(),
+        };
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        // 统一输出 `******@`:用户名与密码一并遮盖,不泄露是否存在密码
+        let _ = parsed.set_username("******");
+        let _ = parsed.set_password(None);
+    }
+    let masked_query = mask_query_string(parsed.query().unwrap_or(""));
     if !masked_query.is_empty() {
-        parsed.set_query(Some(&masked_query.join("&")));
+        parsed.set_query(Some(&masked_query));
     }
     parsed.to_string()
 }

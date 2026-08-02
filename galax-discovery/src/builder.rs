@@ -48,7 +48,9 @@ pub async fn build_discovery_client_from_config(
                 client_id,
                 server_addr,
                 namespace.as_deref().unwrap_or("public"),
-                group.as_deref().unwrap_or("DEFAULT_GROUP"),
+                group
+                    .as_deref()
+                    .unwrap_or(galax_common::nacos::DEFAULT_GROUP),
                 username.is_some()
             );
             let client = NacosDiscoveryClient::new(

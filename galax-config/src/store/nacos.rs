@@ -75,7 +75,7 @@ impl NacosConfigStore {
             })?
             .map_err(|e| anyhow::anyhow!("初始化 Nacos 配置中心客户端失败: {:?}", e))?;
 
-        let group = group.unwrap_or_else(|| "DEFAULT_GROUP".to_string());
+        let group = group.unwrap_or_else(|| galax_common::nacos::DEFAULT_GROUP.to_string());
         let (event_tx, _rx) = broadcast::channel(64);
 
         // 监听器随 store 生命周期注册(设计文档 §4.4 契约变更:不再随接收端 drop 注销)。

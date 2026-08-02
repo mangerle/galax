@@ -177,6 +177,12 @@ fn test_mask_mysql_url() {
         mask_mysql_url("mysql://root:pa#ss@h:3306/db"),
         "mysql://******@h:3306/db"
     );
+    // 回归:url crate 解析失败(密码含未编码 #)的兜底分支同样必须遮盖
+    // query 中的敏感键——旧实现只脱敏 userinfo,?password=leak 原样进日志
+    assert_eq!(
+        mask_mysql_url("mysql://root:pa#ss@h:3306/db?password=leak&charset=utf8"),
+        "mysql://******@h:3306/db?password=******&charset=utf8"
+    );
 }
 
 #[tokio::test]

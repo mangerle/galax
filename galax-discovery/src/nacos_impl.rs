@@ -56,7 +56,8 @@ impl NacosDiscoveryClient {
         Ok(Self {
             id,
             naming_service,
-            group_name: group_name.unwrap_or_else(|| "DEFAULT_GROUP".to_string()),
+            group_name: group_name
+                .unwrap_or_else(|| galax_common::nacos::DEFAULT_GROUP.to_string()),
             subscribed: parking_lot::Mutex::new(HashMap::new()),
         })
     }

@@ -1,5 +1,9 @@
 use nacos_sdk::api::props::ClientProps;
 
+/// Nacos 默认分组:配置中心与命名服务两侧的 group 缺省值必须一致,
+/// 统一在此定义,避免两 crate 各自硬编码字面量后漂移。
+pub const DEFAULT_GROUP: &str = "DEFAULT_GROUP";
+
 /// 构造 Nacos 客户端公共属性（`ClientProps`）并返回是否需要启用 HTTP 认证插件。
 ///
 /// 统一服务发现与配置中心的 Nacos 属性构造逻辑，避免地址清洗、命名空间、认证参数处理不一致。
