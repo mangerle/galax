@@ -35,6 +35,7 @@ impl ProxyHttp for Gateway {
             request_body_bytes: 0,
             response_body_bytes: 0,
             request_body_hasher: None,
+            original_path: None,
         }
     }
 

@@ -128,6 +128,9 @@ impl Gateway {
         // 仅当路由声明了 strip_prefix/strip_index 时才克隆 URI 做改写;
         // 未声明的纯转发路由(绝大多数)零克隆。
         if route.strip_prefix.is_some() || route.strip_index.is_some() {
+            // 改写前快照原始路径:签名类插件须基于客户端实际发送的路径验签,
+            // 否则 strip 路由上签名必验失败(见 GatewayCtx::original_path)。
+            ctx.original_path = Some(session.req_header().uri.path().to_string());
             let uri = session.req_header().uri.clone();
             if let Some(new_path) = rewrite_path(uri.path(), route.strip_prefix, route.strip_index)
             {

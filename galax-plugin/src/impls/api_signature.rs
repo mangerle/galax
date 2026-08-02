@@ -171,8 +171,14 @@ impl GatewayPlugin for ApiSignaturePlugin {
         //   AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n"
         //   + Path + "\n" + QueryString(若有) + [ "\n" + X-Body-Sha256(若有) ]
         // 覆盖 HTTP 方法 / Host / 请求体摘要,防止换方法重放、跨域重放与篡改 body。
+        //
+        // 路径必须用客户端**实际发送**的原始路径:路由内置 strip_prefix/strip_index
+        // 改写发生在插件链之前,此时 session URI 已是改写后的路径,直接用它验签
+        // 会使 strip 路由上的所有签名请求 401。ctx.original_path 在改写前由
+        // 网关快照(见 GatewayCtx::original_path),无改写时保持 None 回落当前路径。
         let req_header = session.req_header();
         let req_uri = &req_header.uri;
+        let sign_path = ctx.original_path.as_deref().unwrap_or(req_uri.path());
         let body_sha256 = req_header
             .headers
             .get("X-Body-Sha256")
@@ -205,7 +211,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 .as_bytes(),
         );
         mac.update(b"\n");
-        mac.update(req_uri.path().as_bytes());
+        mac.update(sign_path.as_bytes());
         mac.update(b"\n");
         mac.update(req_uri.query().unwrap_or("").as_bytes());
         if let Some(h) = body_sha256 {

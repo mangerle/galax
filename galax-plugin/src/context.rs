@@ -51,6 +51,13 @@ pub struct GatewayCtx {
     /// 已读取的上游响应体字节数(请求级),供 body 大小限制插件在
     /// [`response_body_filter`](crate::GatewayPlugin::response_body_filter) 流式累计。
     pub response_body_bytes: u64,
+
+    /// 路由内置 URI 改写(strip_prefix/strip_index)前的原始路径。
+    /// 客户端签名/摘要类插件必须基于**客户端实际发送的路径**验签——网关内部
+    /// 改写发生在插件链之前,若不快照,签名校验将基于改写后的路径,strip 路由
+    /// 上签名必验失败(见 ApiSignature 插件)。仅当路由声明了改写时填充,其余
+    /// 请求保持 None(零额外分配),插件侧回落到当前路径。
+    pub original_path: Option<String>,
 }
 
 impl GatewayCtx {
