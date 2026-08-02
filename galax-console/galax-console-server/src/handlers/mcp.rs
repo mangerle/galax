@@ -1,13 +1,36 @@
 use super::common::*;
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::{Extension, Path as AxumPath, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use std::sync::Arc;
 
 use crate::service::{ApiResponse, AppState};
+
+/// Local OpenAPI 源等价于「服务器任意文件读取」:网关重建时对该路径
+/// `read_to_string` + 解析(JSON/YAML),解析产物(路径/描述)经
+/// `/mcp/services/:id/tools` 暴露——user 角色可借此读取并外泄服务器上任意
+/// 可解析的 JSON/YAML 文件,并构成文件存在性/可解析性 oracle。
+/// 因此 Local 源仅限 admin 角色配置;user 角色只能使用 Remote(SSRF 已防护)
+/// 与 Inline 源。返回 Some(403 响应)时调用方应直接返回。
+fn reject_local_source_for_user(
+    current: &CurrentUser,
+    source: &galax_config::OpenapiLocation,
+) -> Option<Response> {
+    if current.role == galax_common::UserRole::Admin {
+        return None;
+    }
+    if matches!(source, galax_config::OpenapiLocation::Local { .. }) {
+        return Some(error_response(
+            StatusCode::FORBIDDEN,
+            403,
+            "OpenAPI 本地文件源仅管理员可配置(可读取服务器本地文件)",
+        ));
+    }
+    None
+}
 
 /// 获取 MCP 服务列表及其运行期 Tool 数量和健康状况
 pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -59,9 +82,15 @@ pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoRe
 /// 新建 MCP 服务配置(严格 create 语义:拒绝重复与保留字)
 pub async fn create_mcp_service(
     State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
     Json(payload): Json<galax_config::McpServiceConfig>,
 ) -> impl IntoResponse {
     let svc_id = payload.id.clone();
+
+    // 越权拦截:Local OpenAPI 源 = 服务器任意文件读取,仅 admin 可配
+    if let Some(resp) = reject_local_source_for_user(&current, &payload.openapi.source) {
+        return resp;
+    }
 
     // 语义校验预检:modify_all 内全量 validate 的错误统一映射 500,前端拿不到
     // 具体原因;此处按实体级规则预检(id 字符集/OpenAPI 来源/保留字等),
@@ -103,9 +132,15 @@ pub async fn create_mcp_service(
 /// 更新已有 MCP 服务配置
 pub async fn update_mcp_service(
     State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
     AxumPath(service_id): AxumPath<String>,
     Json(payload): Json<galax_config::McpServiceConfig>,
 ) -> impl IntoResponse {
+    // 越权拦截:Local OpenAPI 源 = 服务器任意文件读取,仅 admin 可配
+    if let Some(resp) = reject_local_source_for_user(&current, &payload.openapi.source) {
+        return resp;
+    }
+
     // 语义校验预检(同 create):失败直接回 400 携带具体原因,
     // 避免落入 modify_all 全量 validate 的 500 笼统响应
     let default_prefix = load_config_or_err!(state).mcp.path_prefix.clone();
