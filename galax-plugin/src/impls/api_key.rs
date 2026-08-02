@@ -42,7 +42,7 @@ pub struct ApiKeyConfig {
 
 pub struct ApiKeyPlugin {
     key_map: HashMap<String, String>,
-    header_names: Vec<(HeaderName, String)>,
+    header_names: Vec<HeaderName>,
     query_names: Vec<String>,
     inject_client_header: Option<(HeaderName, String)>,
     hide_credentials: bool,
@@ -83,7 +83,9 @@ impl ApiKeyPlugin {
         for h in raw_headers {
             let hn = HeaderName::from_str(&h)
                 .map_err(|e| anyhow::anyhow!("无效的 Header 名称 [{}]: {}", h, e))?;
-            header_names.push((hn, h));
+            // 仅保留解析后的 HeaderName:原始字符串除构造期报错外不再使用
+            // (旧实现把 (HeaderName, String) 成对存储,循环里 _raw_name 永不消费)
+            header_names.push(hn);
         }
 
         let query_names = config
@@ -117,7 +119,7 @@ impl ApiKeyPlugin {
         let mut saw_non_matching = false;
 
         // 1. 优先从 Header 检索匹配（使用 get_all 兼容多 Header 值场景）
-        for (hn, _raw_name) in &self.header_names {
+        for hn in &self.header_names {
             for h_val in headers.get_all(hn) {
                 if let Ok(val_str) = h_val.to_str() {
                     let val = val_str.trim();

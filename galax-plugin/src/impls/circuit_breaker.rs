@@ -171,6 +171,24 @@ impl GatewayPluginWithConfig for CircuitBreakerPlugin {
                  会导致 Closed→Open 永不触发"
             );
         }
+        // 失败率/慢调用率阈值必须是 0.0..=1.0 的有限数:>1.0、负值或 NaN
+        // 会使熔断判定恒不触发(熔断器形同虚设)或恒触发(全量降级),
+        // 配置错误必须在构建期暴露而非运行时静默失效。
+        for (name, v) in [
+            ("failure_rate_threshold", failure_rate_threshold),
+            ("slow_call_rate_threshold", slow_call_rate_threshold),
+        ] {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                anyhow::bail!("熔断器配置无效: {name}({v}) 必须在 0.0..=1.0 范围内");
+            }
+        }
+        // fallback_status 是熔断降级对外呈现的状态码:2xx 会把降级响应包装成
+        // 成功,客户端与监控均无感知,熔断语义被完全掩盖,拒绝此类取值。
+        if (200..300).contains(&fallback_status) {
+            anyhow::bail!(
+                "熔断器配置无效: fallback_status({fallback_status}) 为 2xx,降级响应会被客户端当作成功"
+            );
+        }
 
         Ok(Arc::new(CircuitBreakerPlugin::new(CircuitBreakerParams {
             failure_rate_threshold,
@@ -694,6 +712,62 @@ mod tests {
             format!("{err}").contains("minimum_number_of_calls"),
             "错误信息应指明冲突字段"
         );
+    }
+
+    /// 回归:失败率/慢调用率阈值越界(>1.0/负值/NaN)与 2xx fallback_status
+    /// 必须在构建期拒绝,运行时静默失效最隐蔽。
+    #[test]
+    fn test_create_with_config_rejects_invalid_thresholds_and_fallback() {
+        // 阈值 > 1.0
+        let config = CircuitBreakerConfig {
+            failure_rate_threshold: Some(1.5),
+            slow_call_rate_threshold: None,
+            slow_call_duration_ms: None,
+            sliding_window_size: None,
+            minimum_number_of_calls: None,
+            wait_duration_in_open_state: None,
+            probe_timeout_ms: None,
+            fallback_status: None,
+            fallback_body: None,
+        };
+        let err = CircuitBreakerPlugin::create_with_config(config)
+            .err()
+            .expect("阈值越界应拒绝");
+        assert!(format!("{err}").contains("failure_rate_threshold"));
+
+        // NaN 阈值
+        let config = CircuitBreakerConfig {
+            failure_rate_threshold: Some(f64::NAN),
+            slow_call_rate_threshold: None,
+            slow_call_duration_ms: None,
+            sliding_window_size: None,
+            minimum_number_of_calls: None,
+            wait_duration_in_open_state: None,
+            probe_timeout_ms: None,
+            fallback_status: None,
+            fallback_body: None,
+        };
+        assert!(
+            CircuitBreakerPlugin::create_with_config(config).is_err(),
+            "NaN 阈值必须拒绝"
+        );
+
+        // 2xx fallback_status:降级响应被当作成功,熔断语义被掩盖
+        let config = CircuitBreakerConfig {
+            failure_rate_threshold: None,
+            slow_call_rate_threshold: None,
+            slow_call_duration_ms: None,
+            sliding_window_size: None,
+            minimum_number_of_calls: None,
+            wait_duration_in_open_state: None,
+            probe_timeout_ms: None,
+            fallback_status: Some(200),
+            fallback_body: None,
+        };
+        let err = CircuitBreakerPlugin::create_with_config(config)
+            .err()
+            .expect("2xx fallback_status 应拒绝");
+        assert!(format!("{err}").contains("fallback_status"));
     }
 
     #[test]

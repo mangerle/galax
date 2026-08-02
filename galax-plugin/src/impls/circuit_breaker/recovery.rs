@@ -65,12 +65,6 @@ impl RecoveryManager {
         self.half_open_success_count += 1;
         self.half_open_success_count
     }
-
-    pub fn clear(&mut self) {
-        self.open_since = None;
-        self.half_open_success_count = 0;
-        self.reset_probe();
-    }
 }
 
 #[cfg(test)]
@@ -105,7 +99,9 @@ mod tests {
         manager.enter_half_open(now);
         assert_eq!(manager.record_success(), 1);
         assert_eq!(manager.record_success(), 2);
-        manager.clear();
+        // 回归:再次进入 HalfOpen 必须重置成功计数(clear 已随死代码移除,
+        // 生产路径的重置语义由 enter_half_open 承担)
+        manager.enter_half_open(now + Duration::from_secs(20));
         assert_eq!(manager.half_open_success_count, 0);
     }
 }

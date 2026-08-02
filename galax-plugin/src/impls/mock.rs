@@ -76,6 +76,23 @@ impl MockPlugin {
             }
         }
 
+        // 延迟上限(与 FaultInjection 同口径):注入的 sleep 占用 Pingora worker
+        // 请求槽,过大配置等于配置型 DoS(worker 数量有限,每请求阻塞占一个并发槽)。
+        const MAX_DELAY_MS: u64 = 60_000;
+        if let Some(delay) = &config.delay {
+            let max_delay_ms = match delay {
+                MockDelay::Fixed { ms } => *ms,
+                MockDelay::Random { max_ms, .. } => *max_ms,
+            };
+            if max_delay_ms > MAX_DELAY_MS {
+                anyhow::bail!(
+                    "Mock 延迟上限为 {}ms, 当前配置最大 {}ms",
+                    MAX_DELAY_MS,
+                    max_delay_ms
+                );
+            }
+        }
+
         // 合并响应头:content_type 作为 Content-Type 默认值,headers 中已存在的同名键优先保留
         let content_type = config
             .content_type
@@ -202,6 +219,15 @@ mod tests {
         let json = r#"{"status":200,"delay":{"mode":"random","min_ms":300,"max_ms":300}}"#;
         let config: MockConfig = serde_json::from_str(json).unwrap();
         assert!(MockPlugin::new(config).is_ok());
+
+        // 回归:延迟超过 60s 上限应拒绝(sleep 占用 worker 请求槽,过大配置
+        // 等于配置型 DoS;与 FaultInjection 同口径)
+        let json = r#"{"status":200,"delay":{"mode":"fixed","ms":120000}}"#;
+        let config: MockConfig = serde_json::from_str(json).unwrap();
+        assert!(MockPlugin::new(config).is_err(), "超过上限的延迟必须拒绝");
+        let json = r#"{"status":200,"delay":{"mode":"random","min_ms":0,"max_ms":70000}}"#;
+        let config: MockConfig = serde_json::from_str(json).unwrap();
+        assert!(MockPlugin::new(config).is_err());
     }
 
     #[test]
