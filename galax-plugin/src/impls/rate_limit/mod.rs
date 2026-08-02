@@ -86,6 +86,10 @@ struct Entry {
 const MAX_ENTRIES: usize = 100_000;
 /// 空闲 key 的存活时长。超过该时长未活动的 key 在清理时被移除。
 const IDLE_TTL: Duration = Duration::from_secs(300);
+/// 空闲清理的最小触发间隔:超限状态下每请求全表 retain 是二次 DoS
+/// (攻击者保持 >MAX_ENTRIES 活跃 key 时,retain 遍历全部分片且无清理收益),
+/// 降频到 1 次/秒将开销收敛为常数级。
+const EVICT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 单机限流插件。
 ///
@@ -120,6 +124,8 @@ pub struct RateLimitPlugin {
     rejected_message: Arc<str>,
     /// key → 限流条目并发分片映射 (DashMap)。实现零全局写锁的高并发查找与分片隔离。
     entries: DashMap<String, Entry>,
+    /// 上次空闲清理的时刻(驱逐降频用,见 [`Self::evict_idle`])。
+    last_evict: parking_lot::Mutex<Option<Instant>>,
 }
 
 impl RateLimitPlugin {
@@ -160,8 +166,21 @@ impl RateLimitPlugin {
     }
 
     /// 懒清理:移除超过 `IDLE_TTL` 未活动的 entry。
-    /// 仅在 entry 数量超过 `MAX_ENTRIES` 时触发,平时零开销。
+    ///
+    /// 仅在 entry 数量超过 `MAX_ENTRIES` 时触发,平时零开销;超限状态下
+    /// 降频到 [`EVICT_MIN_INTERVAL`] 一次——若每请求都执行,攻击者只需保持
+    /// 超过 `MAX_ENTRIES` 的活跃 key,就能让每个请求触发全表 retain(遍历全部
+    /// 分片且无清理收益)与日志刷屏,在被限流保护的路径上叠加第二次 DoS。
     fn evict_idle(&self, now: Instant) {
+        {
+            // 降频闸门:未到最小间隔直接跳过。last_evict 仅存 Instant 且单调
+            // 递增(每次写入均为当前时刻),duration_since 不会下溢。
+            let mut last = self.last_evict.lock();
+            if last.is_some_and(|t| now.duration_since(t) < EVICT_MIN_INTERVAL) {
+                return;
+            }
+            *last = Some(now);
+        }
         // checked_sub:Instant 无符号,启动不足 IDLE_TTL 时 `now - IDLE_TTL` 会 panic。
         // 此时尚无 entry 能超过 TTL,直接跳过本次清理(等价于不过滤)。
         // 注意不能用 now 作 cutoff:last_access > now 恒为 false,会把全部限流桶
@@ -171,11 +190,21 @@ impl RateLimitPlugin {
         };
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.last_access > cutoff);
-        log::info!(
-            "限流插件 DashMap 触发空闲清理:清理前 {} 个,清理后 {} 个",
-            before,
-            self.entries.len()
-        );
+        let after = self.entries.len();
+        if before != after {
+            log::info!(
+                "限流插件 DashMap 触发空闲清理:清理前 {} 个,清理后 {} 个",
+                before,
+                after
+            );
+        } else {
+            // 无过期条目(攻击者保持活跃 key 的常态):info 会按请求频率刷屏,降为 debug
+            log::debug!(
+                "限流插件 DashMap 空闲清理无过期条目(当前 {} 个,超过上限 {}),保持现状",
+                after,
+                MAX_ENTRIES
+            );
+        }
     }
 }
 
@@ -264,6 +293,7 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
             rejected_status: config.rejected_status,
             rejected_message: Arc::from(config.rejected_message),
             entries: DashMap::new(),
+            last_evict: parking_lot::Mutex::new(None),
         }))
     }
 }
@@ -358,6 +388,47 @@ mod tests {
             max_requests: 10,
         };
         assert!(RateLimitPlugin::build_template(&spec).is_err());
+    }
+
+    /// 回归:超限状态下的空闲清理必须降频——若每请求全表 retain,
+    /// 攻击者保持活跃 key 即可让每次请求触发全表遍历与日志刷屏(二次 DoS)。
+    #[test]
+    fn test_evict_idle_rate_limited() {
+        let plugin = RateLimitPlugin {
+            template: Arc::new(TokenBucketLimiter::new(10, 1.0)),
+            key_spec: None,
+            rejected_status: 429,
+            rejected_message: Arc::from("x"),
+            entries: DashMap::new(),
+            last_evict: parking_lot::Mutex::new(None),
+        };
+        let now = Instant::now();
+        let idle_ts = now - Duration::from_secs(600); // 超过 IDLE_TTL 的旧条目
+
+        // 第一次触发:移除超时条目
+        plugin.entries.insert(
+            "a".to_string(),
+            Entry {
+                limiter: plugin.template.new_instance(),
+                last_access: idle_ts,
+            },
+        );
+        plugin.evict_idle(now);
+        assert!(plugin.entries.is_empty(), "首次清理应移除超时条目");
+
+        // 间隔不足 EVICT_MIN_INTERVAL 的第二次触发:闸门跳过,条目保留
+        plugin.entries.insert(
+            "b".to_string(),
+            Entry {
+                limiter: plugin.template.new_instance(),
+                last_access: idle_ts,
+            },
+        );
+        plugin.evict_idle(now + Duration::from_millis(100));
+        assert!(
+            plugin.entries.contains_key("b"),
+            "未到最小间隔的清理应被闸门跳过,不得全表 retain"
+        );
     }
 
     #[test]
