@@ -98,6 +98,12 @@ fn clean_host_port(host: &str) -> &str {
             return &trimmed[..=end_bracket];
         }
     }
+    // 未括 IPv6 字面量(如 "2001:db8::1" 或 "2001:db8::1:8080"——末段 8080
+    // 是合法 16 位组):先按完整地址解析,成功则整体返回。旧实现冒号切分
+    // 会把 IPv6 截断成首段("2001"),与 host 谓词静默失配。
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return trimmed;
+    }
     // 域名或 IPv4 如 "api.example.com:8080" 或 "127.0.0.1:8080"
     match trimmed.split_once(':') {
         Some((domain, _port)) => domain,
@@ -131,6 +137,17 @@ mod tests {
         assert_eq!(clean_host_port("api.example.com"), "api.example.com");
         assert_eq!(clean_host_port("[::1]:8080"), "[::1]");
         assert_eq!(clean_host_port("[2001:db8::1]"), "[2001:db8::1]");
+    }
+
+    /// 回归:未括 IPv6 字面量不得被冒号切分截断成首段
+    /// (旧实现把 "2001:db8::1:8080" 切成 "2001",与 host 谓词静默失配)。
+    #[test]
+    fn test_clean_host_port_unbracketed_ipv6() {
+        assert_eq!(clean_host_port("2001:db8::1"), "2001:db8::1");
+        assert_eq!(clean_host_port("2001:db8::1:8080"), "2001:db8::1:8080");
+        // 域名/带端口域名不受影响
+        assert_eq!(clean_host_port("api.example.com:8080"), "api.example.com");
+        assert_eq!(clean_host_port("127.0.0.1:8080"), "127.0.0.1");
     }
 
     #[test]

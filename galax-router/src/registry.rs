@@ -59,6 +59,16 @@ impl RouteRegistry {
                 for path_pattern in paths {
                     // matchit 要求的路径格式必须以 '/' 开头。
                     let formatted_pattern = format_matchit_path(path_pattern);
+                    // 非末尾通配校验:模式中间的 * / **(如 /a/**/b、/user/**/)
+                    // 会被 matchit 按字面量注册,路由永不匹配——静默死路由,
+                    // 与 id 冲突/缺路径同级,必须显式告警而非无声吞掉。
+                    if !validate_wildcard_placement(path_pattern) {
+                        log::warn!(
+                            "路由 [{}] 的路径模式 [{}] 含非末尾通配符,将按字面量注册,不会匹配任何请求",
+                            route_id,
+                            path_pattern
+                        );
+                    }
                     log::info!(
                         "正在向路由匹配树注册路径: {} -> 路由 ID: {}, Order: {}",
                         formatted_pattern,
@@ -90,7 +100,15 @@ impl RouteRegistry {
         // 更具体,应优先注册进树;冲突的 catch-all 转入回退链。同时消除 HashMap
         // 迭代序不确定性导致的注册顺序漂移。
         let mut path_entries: Vec<(String, Vec<Arc<Route>>)> = path_to_routes.into_iter().collect();
-        path_entries.sort_by_key(|(path, _)| path.ends_with("{*path}"));
+        // 主键:catch-all 最后(catch-all 更宽泛,后注册入树使更具体的参数/静态
+        // 路由优先);次键:模式串字典序——旧实现仅按 catch-all 布尔排序,稳定
+        // 排序保留 HashMap 迭代序,冲突参数路由(如 /user/{id} vs /user/{name})
+        // 的树/回退分配跨重启漂移,运行行为难以复现与推理。
+        path_entries.sort_by(|(a, _), (b, _)| {
+            a.ends_with("{*path}")
+                .cmp(&b.ends_with("{*path}"))
+                .then_with(|| a.cmp(b))
+        });
         for (path, mut chain_routes) in path_entries {
             // order 越小越优先匹配
             chain_routes.sort_by_key(|r| r.order);
@@ -316,6 +334,26 @@ fn format_matchit_path(pattern: &str) -> String {
     p
 }
 
+/// 校验路径模式中的裸通配符(花括号外)只能出现在末尾段(/** 或 /*)。
+///
+/// matchit 只识别 `{param}`/`{*param}` 与末尾段的 `*` 语义;模式中间的
+/// `*`/`**`(如 `/a/**/b`、`/user/**/`)会被按字面量注册,路由永不匹配。
+/// 返回 false 时调用方应显式告警,避免静默死路由。
+fn validate_wildcard_placement(pattern: &str) -> bool {
+    let mut in_param = false;
+    let bytes = pattern.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => in_param = true,
+            b'}' => in_param = false,
+            // 裸 * 合法仅当其后缀全为 *(即位于末尾 /** 或 /* 段)
+            b'*' if !in_param && bytes[i..].iter().any(|&x| x != b'*') => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 /// 从 query 字符串 (例如 "foo=bar&env=gray") 中延迟匹配单个 key 的 value。
 ///
 /// 仅在路由配置了 Query 断言时被调用,返回的 value 做 URL 解码
@@ -493,6 +531,49 @@ mod tests {
             .expect("多段应回退到 catch-all 链");
         assert_eq!(route.id, "catch-route");
         assert_eq!(params, vec![("path".to_string(), "a/b".to_string())]);
+    }
+
+    /// 回归:冲突参数路由(/user/{id} vs /user/{name})的树/回退分配必须确定。
+    /// 旧实现仅按 catch-all 布尔稳定排序,保留 HashMap 迭代序(std HashMap
+    /// 每次实例随机种子),树槽位归属跨重启漂移,匹配结果难以复现。
+    #[test]
+    fn test_conflicting_param_routes_deterministic() {
+        let build_and_match = || {
+            let mut a = RouteDefinition::new("route-a", "lb://a");
+            a.predicates = Predicates {
+                path: Some(vec!["/user/{id}".to_string()]),
+                ..Default::default()
+            };
+            let mut b = RouteDefinition::new("route-b", "lb://b");
+            b.predicates = Predicates {
+                path: Some(vec!["/user/{name}".to_string()]),
+                ..Default::default()
+            };
+            let registry = RouteRegistry::new(vec![a, b]).expect("冲突不应使构建失败");
+            registry
+                .match_route("/user/123", "GET", None, |_| None)
+                .map(|(r, _)| r.id.clone())
+        };
+        let first = build_and_match();
+        let second = build_and_match();
+        assert_eq!(
+            first, second,
+            "两次构建的匹配结果必须一致,不得随 HashMap 迭代序漂移"
+        );
+        // 契约:字典序更小的模式获得树槽位(确定性归属)
+        assert_eq!(first.as_deref(), Some("route-a"));
+    }
+
+    /// 回归:模式中间的 ** / *(如 /a/**/b、/user/**/)不得被静默按字面量注册。
+    #[test]
+    fn test_validate_wildcard_placement() {
+        assert!(validate_wildcard_placement("/api/**"));
+        assert!(validate_wildcard_placement("/api/*"));
+        assert!(validate_wildcard_placement("/api/{id}"));
+        assert!(validate_wildcard_placement("/api/{*path}"));
+        assert!(!validate_wildcard_placement("/a/**/b"));
+        assert!(!validate_wildcard_placement("/user/**/"));
+        assert!(!validate_wildcard_placement("/a/*/b"));
     }
 
     #[test]
