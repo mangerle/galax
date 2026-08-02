@@ -6,7 +6,7 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 
-use galax_common::TimeoutConfig;
+use galax_common::{DiscoveryConfig, TimeoutConfig};
 use galax_config::{ConfigEvent, DynamicConfig};
 use galax_discovery::build_discovery_client_from_config;
 use galax_lb::LoadBalancerRegistry;
@@ -61,6 +61,12 @@ pub struct Gateway {
     /// 服务发现衍生的服务名集合
     discovered_services: Arc<ArcSwap<HashSet<String>>>,
 
+    /// 上次全量同步发现源时的配置快照(内容级 diff 用)。
+    /// 同 id 发现源的实例/元数据变更必须触发重建;但配置快照未变化时
+    /// (如 MySQL 源下仅改路由触发的 FullReload)应跳过,避免频繁重建
+    /// Nacos 等重客户端。Arc 包裹以维持 Gateway 的 Clone derive。
+    last_synced_discovery: Arc<parking_lot::Mutex<Option<Vec<DiscoveryConfig>>>>,
+
     /// 串行化 (base_config, discovered_services, state) 的「读-建-写」临界区:
     /// 配置热更新(apply_dynamic / apply_config_events)与服务发现变更
     /// (replace_discovered_services) 必须互斥,否则交错执行会产生丢失更新,
@@ -114,6 +120,7 @@ impl Gateway {
             session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
             base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
+            last_synced_discovery: Arc::new(parking_lot::Mutex::new(None)),
             state_mutex: Arc::new(tokio::sync::Mutex::new(())),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
             global_timeouts,
@@ -246,6 +253,18 @@ impl Gateway {
             return;
         };
         let config = self.base_config.load_full();
+        // 内容级快照 diff:发现源未变化(新增/删除/同 id 内容更新均视为变化)时
+        // 直接跳过——MySQL 源对任意配置变更都广播 FullReload,若每次都重建
+        // 全部发现客户端,仅改路由也会触发 Nacos 等重客户端频繁重连。
+        {
+            let last = self.last_synced_discovery.lock();
+            if last
+                .as_ref()
+                .is_some_and(|prev| *prev == config.discovery_sources)
+            {
+                return;
+            }
+        }
         let target_ids: HashSet<String> = config
             .discovery_sources
             .iter()
@@ -260,12 +279,10 @@ impl Gateway {
             }
         }
 
-        let to_add: Vec<_> = config
-            .discovery_sources
-            .iter()
-            .filter(|src| !current_ids.contains(src.id()))
-            .cloned()
-            .collect();
+        // 对 target 全量 upsert 而非按 id 去重:add_client 对同 id 视为更新
+        // (dispose 旧客户端并重放订阅推送),同 id 源的实例/元数据变更必须
+        // 重建才能生效——旧实现按 id 过滤掉已存在的源,同 id 更新永久丢失。
+        let to_add: Vec<_> = config.discovery_sources.clone();
         if !to_add.is_empty() {
             let mut set = tokio::task::JoinSet::new();
             for src in to_add {
@@ -290,6 +307,7 @@ impl Gateway {
                 }
             }
         }
+        *self.last_synced_discovery.lock() = Some(config.discovery_sources.clone());
     }
 
     /// 按 [`ConfigEvent`] 细粒度增量应用配置变更
@@ -421,6 +439,17 @@ impl Gateway {
             }
         }
         self.state.store(new_state);
+
+        // MySQL 源对任何配置变更只广播 FullReload(无粒度 DiscoverySource* 事件),
+        // 发现源维度必须在此全量同步——否则运行期新增/更新/删除发现源永不生效,
+        // 仅重启时经 apply_dynamic 全量路径生效。File 源发粒度事件,由
+        // apply_discovery_source_events 处理,两条路径互补互斥。
+        if events
+            .iter()
+            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+        {
+            self.sync_discovery_sources().await;
+        }
 
         // 读-建-写与副作用收敛完成,释放串行锁
         drop(_guard);

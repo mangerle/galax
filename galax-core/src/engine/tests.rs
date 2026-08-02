@@ -353,3 +353,76 @@ fn test_mcp_remote_openapi_refresh_interval_zero_disabled() {
         panic!("应该解构为 Remote");
     }
 }
+
+#[tokio::test]
+async fn test_full_reload_syncs_discovery_sources() {
+    use galax_common::discovery::ServiceInstance;
+
+    fn inst(port: u16) -> ServiceInstance {
+        ServiceInstance {
+            instance_id: format!("127.0.0.1#{port}#svc"),
+            service_name: "svc".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port,
+            metadata: HashMap::new(),
+            weight: 100,
+            active_conns: Default::default(),
+        }
+    }
+
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let composite = Arc::new(galax_discovery::CompositeDiscoveryClient::new(vec![]));
+    lb.set_discovery_client(composite.clone());
+
+    let mut config = DynamicConfig::default();
+    config.discovery_sources = vec![galax_common::DiscoveryConfig::Static {
+        id: "s1".to_string(),
+        services: HashMap::from([("svc-a".to_string(), vec![inst(18081)])]),
+    }];
+
+    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    gw.apply_dynamic(config.clone()).await;
+    assert!(
+        composite.client_ids().contains(&"s1".to_string()),
+        "apply_dynamic 应注入发现客户端 s1"
+    );
+
+    // MySQL 源语义:任何变更广播 FullReload,发现源应随之全量同步
+    // (回归:旧实现增量路径不调用 sync_discovery_sources,运行期发现源变更永不生效)
+    let mut config_v2 = config.clone();
+    config_v2.discovery_sources = vec![galax_common::DiscoveryConfig::Static {
+        id: "s2".to_string(),
+        services: HashMap::from([("svc-b".to_string(), vec![inst(18082)])]),
+    }];
+    let events = vec![ConfigEvent::FullReload(config_v2.clone())];
+    gw.apply_config_events(config_v2.clone(), &events).await;
+
+    assert!(
+        composite.client_ids().contains(&"s2".to_string()),
+        "FullReload 后新发现源 s2 应生效"
+    );
+    assert!(
+        !composite.client_ids().contains(&"s1".to_string()),
+        "FullReload 后旧发现源 s1 应被移除"
+    );
+
+    // 补充回归:同 id 发现源的内容更新(实例变更)也必须触发重建——
+    // 旧实现按 id 去重跳过已存在源,同 id 更新永久丢失。add_client 对
+    // 同 id 视为 upsert(移除旧位后压入末尾),client_ids 插入序随之变化,
+    // 以此断言重建确实发生。
+    let mut config_v3 = config_v2.clone();
+    config_v3.discovery_sources = vec![galax_common::DiscoveryConfig::Static {
+        id: "s2".to_string(),
+        services: HashMap::from([("svc-b".to_string(), vec![inst(18099)])]),
+    }];
+    let before = composite.client_ids();
+    let events3 = vec![ConfigEvent::FullReload(config_v3.clone())];
+    gw.apply_config_events(config_v3, &events3).await;
+    let after = composite.client_ids();
+    assert_eq!(before, after, "同 id 更新后客户端集合不应变化");
+    assert_eq!(
+        after.last().map(String::as_str),
+        Some("s2"),
+        "同 id 更新应重建客户端(add_client upsert 后移至末尾)"
+    );
+}
