@@ -341,6 +341,9 @@ pub(crate) struct LoginRateLimiter {
 /// 最多追踪的用户名/IP 数,超限即清理,防止攻击者用大量一次性随机用户名
 /// 轰炸登录接口导致 HashMap 无限膨胀。
 const MAX_TRACKED_USERS: usize = 8192;
+/// 超限时单次批量淘汰的 key 数(约 1/8 上限):单次 O(n) 扫描排序的代价
+/// 摊还到批量新增的 key 上,持续洪泛下开销收敛为常数。
+const EVICT_BATCH: usize = MAX_TRACKED_USERS / 8;
 
 impl LoginRateLimiter {
     pub(crate) fn new() -> Self {
@@ -354,6 +357,10 @@ impl LoginRateLimiter {
     }
 
     /// 检查该用户名或 IP 是否已被限流(不记录本次尝试)。
+    ///
+    /// 注意用 get 而非 entry().or_default():is_limited 是纯查询,插入空条目
+    /// 会让每个被探测的用户名在表里留下垃圾 key(直到某次超限清理才移除),
+    /// 攻击者探测用户名的流量即可撑满跟踪表。
     pub(crate) fn is_limited(&self, username: &str, ip: Option<&str>) -> bool {
         let now = Instant::now();
         if let Some(ip) = ip {
@@ -366,9 +373,12 @@ impl LoginRateLimiter {
             }
         }
         let mut map = self.attempts.lock().unwrap();
-        let entries = map.entry(username.to_string()).or_default();
-        entries.retain(|t| now.duration_since(*t) < self.window);
-        entries.len() >= self.max_attempts
+        if let Some(entries) = map.get_mut(username) {
+            entries.retain(|t| now.duration_since(*t) < self.window);
+            entries.len() >= self.max_attempts
+        } else {
+            false
+        }
     }
 
     /// 记录一次失败尝试(用户名 + IP 双维度)。
@@ -380,9 +390,13 @@ impl LoginRateLimiter {
         self.record_one(&self.attempts, username, now, self.max_attempts);
     }
 
-    /// 单个维度表:清理过期条目;超跟踪上限时截断各 key 的条目到保留上限(保留最新),
-    /// 封顶内存。**绝不整表 clear**——那会把受害账号/受害 IP 已累计的失败计数清零,
-    /// 攻击者刷一批不存在的用户名即可无限重置限流继续爆破。
+    /// 单个维度表:清理过期条目;超跟踪上限时按 LRU 批量淘汰最久未活动的 key,
+    /// 保证 key 数恒 ≤ `MAX_TRACKED_USERS`(硬上限)。
+    ///
+    /// **绝不整表 clear,也不淘汰任意 key**:攻击者刷随机用户名时,若受害账号
+    /// 恰在被淘汰者中,其失败计数清零后可被继续爆破。LRU 只淘汰最久未活动的
+    /// key——被攻击的账号/受害 IP 持续产生新失败记录、last_access 保持新鲜,
+    /// 不会成为淘汰目标;被淘汰的 key 本就长期闲置,其计数过期与否影响可忽略。
     fn record_one(
         &self,
         table: &Mutex<HashMap<String, Vec<Instant>>>,
@@ -391,22 +405,41 @@ impl LoginRateLimiter {
         keep: usize,
     ) {
         let mut map = table.lock().unwrap();
+        // 先清理过期条目(尽力而为,洪泛下可能无果)
         if map.len() > MAX_TRACKED_USERS {
             map.retain(|_, entries| {
                 entries.retain(|t| now.duration_since(*t) < self.window);
                 !entries.is_empty()
             });
-            if map.len() > MAX_TRACKED_USERS {
-                for entries in map.values_mut() {
-                    if entries.len() > keep {
-                        entries.drain(..entries.len() - keep);
-                    }
-                }
+        }
+        // 仍超限:批量淘汰最久未活动的 EVICT_BATCH 个 key。
+        // 单次 O(n) 扫描 + 排序,摊还到该批次新增的 key 上,持续洪泛下
+        // 每请求均摊开销为常数;entries 截断(keep)不再需要——key 数被
+        // 硬上限约束后,单 key 条目上限(max_attempts)本身已封顶内存。
+        if map.len() > MAX_TRACKED_USERS {
+            // 先收集待淘汰 key(owned,批次上限 EVICT_BATCH),释放对 map 的
+            // 借用后再移除,避免迭代器与 remove 的可变借用冲突。
+            let mut candidates: Vec<(String, Instant)> = map
+                .iter()
+                .filter_map(|(k, entries)| entries.last().map(|t| (k.clone(), *t)))
+                .collect();
+            candidates.sort_unstable_by_key(|(_, t)| *t);
+            let to_evict: Vec<String> = candidates
+                .into_iter()
+                .take(EVICT_BATCH)
+                .map(|(k, _)| k)
+                .collect();
+            for k in to_evict {
+                map.remove(&k);
             }
         }
         let entries = map.entry(key.to_string()).or_default();
         entries.retain(|t| now.duration_since(*t) < self.window);
         entries.push(now);
+        // 单 key 条目保留上限:防止极端情况下单 key 无限增长
+        if entries.len() > keep {
+            entries.drain(..entries.len() - keep);
+        }
     }
 
     /// 成功登录后清除该用户名的失败记录。
@@ -420,5 +453,44 @@ impl LoginRateLimiter {
     pub(crate) fn clear_ip(&self, ip: &str) {
         let mut map = self.ip_attempts.lock().unwrap();
         map.remove(ip);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归:随机用户名洪泛不得让跟踪表无界增长(原清理只移除过期条目,
+    /// 洪泛下所有条目都在窗口内,key 数持续膨胀直至 OOM)。
+    #[test]
+    fn test_login_limiter_key_count_bounded_under_flood() {
+        let limiter = LoginRateLimiter::new();
+        // 洪泛 MAX_TRACKED_USERS * 3 个一次性用户名(未达限流阈值,不触发短路)
+        for i in 0..MAX_TRACKED_USERS * 3 {
+            limiter.record_failure(&format!("flood-user-{}", i), Some("1.2.3.4"));
+        }
+        let map = limiter.attempts.lock().unwrap();
+        assert!(
+            map.len() <= MAX_TRACKED_USERS + 1,
+            "洪泛后跟踪表必须收敛于上限附近,实际 {} 个(上限 {})",
+            map.len(),
+            MAX_TRACKED_USERS
+        );
+        // 单 key 条目数也被截断到 max_attempts
+        assert!(
+            map.values()
+                .all(|entries| entries.len() <= limiter.max_attempts),
+            "单 key 条目不得超过 max_attempts"
+        );
+    }
+
+    /// 回归:is_limited 是纯查询,不得在表中插入空条目(探测用户名的流量
+    /// 不得撑满跟踪表)。
+    #[test]
+    fn test_is_limited_does_not_insert() {
+        let limiter = LoginRateLimiter::new();
+        assert!(!limiter.is_limited("probe-user", Some("5.6.7.8")));
+        let map = limiter.attempts.lock().unwrap();
+        assert!(!map.contains_key("probe-user"), "is_limited 不得插入新 key");
     }
 }
