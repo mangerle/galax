@@ -14,7 +14,7 @@ pub struct PowerOfTwoChoicesBalancer {
 impl PowerOfTwoChoicesBalancer {
     pub fn new() -> Self {
         Self {
-            index: AtomicUsize::new(0),
+            index: crate::load_balancer::new_random_state(),
         }
     }
 }

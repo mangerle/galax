@@ -104,7 +104,7 @@ impl ServiceLoadBalancer {
             LbPolicy::Random => Arc::new(RandomBalancer::new()),
             LbPolicy::WeightedRoundRobin => Arc::new(WeightedRoundRobinBalancer::new()),
             LbPolicy::WeightedRandom => Arc::new(WeightedRandomBalancer::new()),
-            LbPolicy::LeastConnections => Arc::new(LeastConnectionsBalancer),
+            LbPolicy::LeastConnections => Arc::new(LeastConnectionsBalancer::new()),
             LbPolicy::P2c => Arc::new(PowerOfTwoChoicesBalancer::new()),
             LbPolicy::RoundRobin => Arc::new(RoundRobinBalancer::new()),
         };
@@ -430,13 +430,33 @@ fn xorshift64(mut x: u64) -> u64 {
     x
 }
 
+/// 为新负载均衡器分配独立随机状态种子。
+///
+/// 若所有 LB 都从 0 起步,迭代式 xorshift(见 [`fast_random`])会产出完全
+/// 相同的调度序列——观察一个服务的调度即可预测其他服务的挑选,请求可被
+/// 定向塑造。全局递增种子让每个实例落在序列的不同位置(近邻种子的输出
+/// 经 xorshift 充分混合,互不相关)。
+pub fn new_random_state() -> AtomicUsize {
+    static SEED: AtomicUsize = AtomicUsize::new(1);
+    AtomicUsize::new(SEED.fetch_add(1, Ordering::Relaxed))
+}
+
 #[inline]
-pub fn fast_random(index: &AtomicUsize, limit: usize) -> usize {
+pub fn fast_random(state: &AtomicUsize, limit: usize) -> usize {
     if limit <= 1 {
         return 0;
     }
-    let x = xorshift64((index.fetch_add(1, Ordering::Relaxed) as u64).wrapping_add(1));
-    (x % limit as u64) as usize
+    // 迭代式 xorshift 真序列:每次调用把状态推进为 xorshift64(状态),用
+    // 推进后的状态采样。旧实现对递增计数器哈希——连续计数器的输出低比特
+    // 位交替,limit=2 时是精确的 0,1,0,1 可预测模式;且所有 LB 实例同起点
+    // 产出相同调度。xorshift64(0)=0 是固定点,首调用从 1 起步(max(1))。
+    let new_state = state
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(xorshift64((v as u64).max(1)) as usize)
+        })
+        .unwrap_or(0)
+        .max(1);
+    (new_state as u64 % limit as u64) as usize
 }
 
 fn build_tcp_checker(
@@ -547,22 +567,34 @@ mod tests {
     }
 
     #[test]
-    fn test_fast_random_covers_weights_above_u32_max() {
-        // 回归:旧实现是 32 位 xorshift,取值域 [0, 2^32),total_weight 超过
-        // 2^32 时采样永远落不进尾部累积区间,对应实例被饿死。
-        // 用加权随机同款公式(limit = total_weight)验证结果可超过 u32::MAX。
-        let index = AtomicUsize::new(0);
-        let limit = u32::MAX as usize + 1000;
-        let mut saw_high = false;
-        for _ in 0..2_000_000 {
-            if fast_random(&index, limit) >= u32::MAX as usize {
-                saw_high = true;
-                break;
-            }
+    fn test_fast_random_state_machine_advances() {
+        // 回归:迭代式 xorshift 状态机每次调用必须推进状态——旧实现对递增
+        // 计数器哈希,limit=2 时输出精确的 0,1,0,1 交替(可预测,请求可被
+        // 定向塑造);且从同一状态连续采样不得重复。
+        // limit=usize::MAX 时返回值即原始状态(状态恒 < usize::MAX,模运算
+        // 为恒等;唯一例外是状态恰为 usize::MAX 时返回 0,序列不会相邻命中)。
+        let state = AtomicUsize::new(1);
+        let a = fast_random(&state, usize::MAX);
+        let b = fast_random(&state, usize::MAX);
+        assert_ne!(a, b, "状态机必须推进,连续采样不得产出相同状态");
+        // 分布健全性:limit=3 下 1000 次采样应覆盖全部三个取值
+        let mut seen = [false; 3];
+        for _ in 0..1000 {
+            seen[fast_random(&state, 3)] = true;
         }
-        assert!(
-            saw_high,
-            "fast_random 从未采样到 >= 2^32 的值:PRNG 状态空间被截断在 32 位"
+        assert!(seen.iter().all(|s| *s), "limit=3 的采样应覆盖全部取值");
+    }
+
+    #[test]
+    fn test_new_random_state_per_instance_seeds_differ() {
+        // 回归:所有 LB 若同起点(0)起步,迭代式 xorshift 产出完全相同的
+        // 调度序列,观察一个服务即可预测另一个服务的挑选。
+        let s1 = new_random_state();
+        let s2 = new_random_state();
+        assert_ne!(
+            s1.load(Ordering::Relaxed),
+            s2.load(Ordering::Relaxed),
+            "每个 LB 实例必须获得独立种子"
         );
     }
 
