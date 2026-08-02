@@ -110,6 +110,11 @@ impl ApiKeyPlugin {
     /// 提取并验证 API Key（支持多值 Header 与 URL Query Percent-Decoding）
     fn authenticate<'a>(&'a self, session: &Session) -> AuthResult<'a> {
         let headers = &session.req_header().headers;
+        // 记录是否出现过「非空但未匹配」的凭证值:全部来源扫描完成后,
+        // 有非匹配值 → InvalidKey,否则 → MissingKey。不能遇首个非匹配值
+        // 即中止——多 Header 名/多值/Header+Query 并存时,合法客户端可能
+        // 携带一个过期 key 与一个有效 key,中止会把合法请求误判 401。
+        let mut saw_non_matching = false;
 
         // 1. 优先从 Header 检索匹配（使用 get_all 兼容多 Header 值场景）
         for (hn, _raw_name) in &self.header_names {
@@ -117,13 +122,13 @@ impl ApiKeyPlugin {
                 if let Ok(val_str) = h_val.to_str() {
                     let val = val_str.trim();
                     if !val.is_empty() {
-                        return match self.key_map.get(val) {
-                            Some(client_id) => AuthResult::Success {
+                        if let Some(client_id) = self.key_map.get(val) {
+                            return AuthResult::Success {
                                 client_id: client_id.as_str(),
                                 source: ApiKeySource::Header(hn.clone()),
-                            },
-                            None => AuthResult::InvalidKey,
-                        };
+                            };
+                        }
+                        saw_non_matching = true;
                     }
                 }
             }
@@ -133,32 +138,74 @@ impl ApiKeyPlugin {
         if let Some(query) = session.req_header().uri.query() {
             for q_name in &self.query_names {
                 if let Some(val) = parse_query_value(query, q_name) {
-                    return match self.key_map.get(val.as_ref()) {
-                        Some(client_id) => AuthResult::Success {
+                    if let Some(client_id) = self.key_map.get(val.as_ref()) {
+                        return AuthResult::Success {
                             client_id: client_id.as_str(),
                             source: ApiKeySource::Query,
-                        },
-                        None => AuthResult::InvalidKey,
-                    };
+                        };
+                    }
+                    saw_non_matching = true;
                 }
             }
         }
 
-        AuthResult::MissingKey
+        if saw_non_matching {
+            AuthResult::InvalidKey
+        } else {
+            AuthResult::MissingKey
+        }
     }
 }
 
-/// 解析 URL Query 参数并执行 Percent-Decoding (URL 解码)
+/// 解析 URL Query 参数并执行 Percent-Decoding (URL 解码)。
+/// 返回 trim 后的值:旧实现返回未 trim 的原始值,`api_key= key ` 永远
+/// 无法匹配配置中的 `key`(合法客户端带空白被误判 401)。
 fn parse_query_value<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
     for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
         if k == name {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
-                return Some(v);
+                return Some(Cow::Owned(trimmed.to_string()));
             }
         }
     }
     None
+}
+
+/// 从 query 串中剔除指定参数(凭证剥离用),返回剔除后的 query 串;
+/// 无匹配参数时返回 None(调用方保持原 URI 零改动)。
+fn strip_query_params(query: &str, names: &[String]) -> Option<String> {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    let mut removed_any = false;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if names.iter().any(|n| n.as_str() == k.as_ref()) {
+            removed_any = true;
+        } else {
+            serializer.append_pair(&k, &v);
+        }
+    }
+    if removed_any {
+        Some(serializer.finish())
+    } else {
+        None
+    }
+}
+
+/// 用新的 query 串重建 URI(保留原 scheme/authority/path;query 为空时去掉 '?')。
+/// 重建失败(理论不可达:原 URI 合法)返回 None,调用方保持原 URI。
+fn rebuild_uri_with_query(uri: &http::Uri, new_query: &str) -> Option<http::Uri> {
+    let mut parts = uri.clone().into_parts();
+    if let Some(pq) = parts.path_and_query {
+        let path = pq.path().to_string();
+        let pq_str = if new_query.is_empty() {
+            path
+        } else {
+            format!("{}?{}", path, new_query)
+        };
+        let pq: http::uri::PathAndQuery = pq_str.parse().ok()?;
+        parts.path_and_query = Some(pq);
+    }
+    http::Uri::from_parts(parts).ok()
 }
 
 #[async_trait]
@@ -184,10 +231,24 @@ impl GatewayPlugin for ApiKeyPlugin {
             }
         };
 
-        // 若配置了剥离凭证，将凭证从 Header 中移除
+        // 若配置了剥离凭证,按来源剥离:Header 移除凭证头,Query 从 URI 中
+        // 剔除凭证参数——query 凭证不剥离会原样转发上游并进入上游访问日志,
+        // 与 header 剥离语义不一致(凭证泄露面)。
         if self.hide_credentials {
-            if let ApiKeySource::Header(ref hn) = source {
-                session.req_header_mut().headers.remove(hn);
+            match source {
+                ApiKeySource::Header(hn) => {
+                    session.req_header_mut().headers.remove(hn);
+                }
+                ApiKeySource::Query => {
+                    let uri = session.req_header().uri.clone();
+                    if let Some(query) = uri.query() {
+                        if let Some(filtered) = strip_query_params(query, &self.query_names) {
+                            if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
+                                session.req_header_mut().set_uri(new_uri);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -242,5 +303,45 @@ mod tests {
         let query = "api_key=hello%20world&foo=bar";
         let val = parse_query_value(query, "api_key").unwrap();
         assert_eq!(val.as_ref(), "hello world");
+    }
+
+    /// 回归:query 值带空白时返回 trim 后的值(旧实现返回未 trim 原始值,
+    /// `api_key= key ` 永远无法匹配配置中的 `key`)。
+    #[test]
+    fn test_parse_query_value_trims_whitespace() {
+        let query = "api_key=%20key%20&foo=bar";
+        let val = parse_query_value(query, "api_key").unwrap();
+        assert_eq!(val.as_ref(), "key");
+    }
+
+    /// 回归:query 凭证剥离只剔除配置的凭证参数,保留其余参数,
+    /// 且编码/解码往返无损。
+    #[test]
+    fn test_strip_query_params() {
+        let names = vec!["api_key".to_string(), "apikey".to_string()];
+        assert_eq!(
+            strip_query_params("api_key=secret&foo=bar%20baz", &names).as_deref(),
+            Some("foo=bar+baz")
+        );
+        // 无凭证参数:返回 None(调用方保持原 URI 零改动)
+        assert_eq!(strip_query_params("foo=bar", &names), None);
+        // 全部被剔除:返回空串(调用方重建 URI 时去掉 '?')
+        assert_eq!(
+            strip_query_params("api_key=secret", &names).as_deref(),
+            Some("")
+        );
+    }
+
+    /// 回归:query 凭证剥离后的 URI 重建保留 scheme/authority/path。
+    #[test]
+    fn test_rebuild_uri_with_query_keeps_authority() {
+        let uri: http::Uri = "http://gw.example.com/pets?api_key=secret&status=ok"
+            .parse()
+            .unwrap();
+        let rebuilt = rebuild_uri_with_query(&uri, "status=ok").unwrap();
+        assert_eq!(rebuilt.to_string(), "http://gw.example.com/pets?status=ok");
+        // 空 query:去掉 '?'
+        let rebuilt = rebuild_uri_with_query(&uri, "").unwrap();
+        assert_eq!(rebuilt.to_string(), "http://gw.example.com/pets");
     }
 }
