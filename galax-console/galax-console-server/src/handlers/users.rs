@@ -126,7 +126,7 @@ pub async fn update_user(
             let idx = cfg
                 .users
                 .iter()
-                .position(|u| u.username == target)
+                .position(|u| u.username.eq_ignore_ascii_case(&target))
                 .ok_or_else(|| NotFoundErr(format!("用户 [{}] 不存在", target)))?;
             // 若将最后一个 admin 降级为 user,拒绝(至少保留一个 admin)。
             if role == Some(UserRole::User) && cfg.users[idx].role == UserRole::Admin {
@@ -172,7 +172,9 @@ pub async fn delete_user(
     Extension(current): Extension<CurrentUser>,
     Path(username): Path<String>,
 ) -> Response {
-    if current.username == username {
+    // 大小写不敏感(与 create_user 的去重口径一致):否则 Admin 用户无法
+    // 通过路径 admin 删除自己,而 admin 又因大小写不敏感去重无法被创建。
+    if current.username.eq_ignore_ascii_case(&username) {
         return error_response(StatusCode::CONFLICT, 409, "不能删除当前登录的用户");
     }
     let target = username.clone();
@@ -183,7 +185,7 @@ pub async fn delete_user(
             let idx = cfg
                 .users
                 .iter()
-                .position(|u| u.username == target)
+                .position(|u| u.username.eq_ignore_ascii_case(&target))
                 .ok_or_else(|| NotFoundErr(format!("用户 [{}] 不存在", target)))?;
             // 若被删用户是最后一个 admin,拒绝(至少保留一个 admin)。
             if cfg.users[idx].role == UserRole::Admin {

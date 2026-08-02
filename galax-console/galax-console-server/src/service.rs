@@ -248,6 +248,23 @@ impl SystemInfo {
 
 // ==================== 5. 内部静态 Axum 启动函数 ====================
 
+/// 进程级指标采集器(CPU/内存/FD):metrics 页面依赖 process_* 指标,
+/// 不注册则永远为 0。默认 registry 注册一次(重复注册会报错)。
+fn register_process_collector() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        // prometheus 0.13 无 for_self,按本进程 pid 构造;空命名空间使
+        // 指标名保持 process_cpu_seconds_total 等(metrics 页面按此名解析)。
+        let collector = prometheus::process_collector::ProcessCollector::new(
+            std::process::id() as i32,
+            String::new(),
+        );
+        if let Err(e) = prometheus::default_registry().register(Box::new(collector)) {
+            log::warn!("进程级指标采集器注册失败: {:?}", e);
+        }
+    });
+}
+
 async fn start_console_server(
     config_store: Arc<dyn ConfigStore>,
     system_info: SystemInfo,
@@ -256,6 +273,7 @@ async fn start_console_server(
     tls_cert: Option<String>,
     tls_key: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    register_process_collector();
     let lb_registry = gateway.lb_registry.clone();
     let port = system_info.console_port;
     log::info!("正在初始化控制台后台 API 并读取配置源...");
@@ -347,7 +365,15 @@ impl pingora::services::Service for ConsoleService {
             if let Some(s) = self.gateway.config_store() {
                 break s;
             }
-            self.gateway.config_store_notify.notified().await;
+            // 预配置窗口期同样响应优雅停机:仅监听 notified() 会让停机信号
+            // 被忽略,进程挂起直到配置仓库就绪(可能永不就绪)。
+            tokio::select! {
+                _ = self.gateway.config_store_notify.notified() => {}
+                _ = shutdown.changed() => {
+                    log::info!("控制台服务在等待配置期间收到优雅停机信号，退出");
+                    return;
+                }
+            }
         };
 
         log::info!(

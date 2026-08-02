@@ -48,8 +48,11 @@ pub async fn create_discovery_source(
     Json(payload): Json<galax_common::DiscoveryConfig>,
 ) -> impl IntoResponse {
     let id = payload.id().to_string();
-    if id.is_empty() {
-        return bad_request("发现源 id 不能为空".to_string());
+    // 语义校验预检(与 mcp/domain handler 对齐):Nacos 空 server_addr、
+    // Static 空实例表等配置错误在写入前即回 400 携带具体原因,
+    // 而非落入 modify_all 全量 validate 的笼统 500。
+    if let Err(e) = galax_common::validate_discovery_source_entity(&payload) {
+        return bad_request(e.to_string());
     }
     let result = state
         .config_store
@@ -83,6 +86,10 @@ pub async fn update_discovery_source(
     Json(payload): Json<galax_common::DiscoveryConfig>,
 ) -> impl IntoResponse {
     let source_id_for_log = source_id.clone();
+    // 语义校验预检(同 create):配置错误回 400 而非 500
+    if let Err(e) = galax_common::validate_discovery_source_entity(&payload) {
+        return bad_request(e.to_string());
+    }
     let result = state
         .config_store
         .modify_all(Box::new(move |config| {

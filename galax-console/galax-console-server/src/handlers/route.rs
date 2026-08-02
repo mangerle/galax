@@ -52,7 +52,9 @@ pub async fn create_route(
             // 配置快照缓存失效:写入成功,下一次读立即可见
             state.invalidate_config_cache();
             log::info!("成功添加路由 [name={}]", payload.name);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+            // 资源创建语义:201 Created(与 create_user 一致),200 OK 会让
+            // 前端无法区分创建成功与幂等更新成功。
+            (StatusCode::CREATED, Json(ApiResponse::success(()))).into_response()
         }
         Err(e) => map_store_err(e),
     }
@@ -151,6 +153,10 @@ pub async fn get_route_plugins(
         .unwrap_or_default();
 
     let mut response_plugins = Vec::new();
+    // 已配置但不在内置清单中的插件(如 YAML 手写路由挂载的自定义/未知插件名):
+    // 以 custom 条目返回,前端可见且可编辑——否则 UI 显示「未配置」,保存时
+    // 因 update_route_plugin 按名替换而静默丢弃该插件(配置消失)。
+    let mut covered: Vec<&str> = Vec::new();
     for p_meta in BUILT_IN_PLUGINS {
         let route_plugin = existing_plugins.iter().find(|p| p.name == p_meta.name);
         let enabled = route_plugin.is_some();
@@ -159,6 +165,9 @@ pub async fn get_route_plugins(
             .and_then(|p| p.args.as_ref())
             .and_then(|args| serde_yaml::to_string(args).ok())
             .unwrap_or_default();
+        if enabled {
+            covered.push(p_meta.name);
+        }
 
         response_plugins.push(serde_json::json!({
             "name": p_meta.name,
@@ -169,6 +178,24 @@ pub async fn get_route_plugins(
             "enabled": enabled,
             "priority": priority,
             "configYaml": config_yaml
+        }));
+    }
+    // 兜底:内置清单外的已配置插件(与 get_global_plugins 的自定义条目处理一致)
+    for p in existing_plugins
+        .iter()
+        .filter(|p| !covered.contains(&p.name.as_str()))
+    {
+        response_plugins.push(serde_json::json!({
+            "name": p.name,
+            "title": p.name,
+            "description": "自定义插件(不在内置清单中)",
+            "category": "custom",
+            "builtIn": false,
+            "enabled": true,
+            "priority": p.order,
+            "configYaml": p.args.as_ref()
+                .and_then(|args| serde_yaml::to_string(args).ok())
+                .unwrap_or_default()
         }));
     }
 

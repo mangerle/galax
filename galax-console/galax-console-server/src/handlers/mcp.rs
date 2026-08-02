@@ -56,8 +56,13 @@ pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoRe
         .mcp_services
         .iter()
         .map(|svc| {
+            // 注册表只收录 enabled 服务(build_mcp_registry 跳过禁用项):
+            // 运行时缺失对「已禁用」是正常状态而非解析失败,状态文案必须区分,
+            // 否则禁用服务误报「未就绪或解析规范文件失败」误导排障。
             let (tool_count, healthy, error_msg) = if let Some(rt) = runtime_services.get(&svc.id) {
                 (rt.tools_count(), rt.enabled, None)
+            } else if !svc.enabled {
+                (0, false, Some("服务已禁用".to_string()))
             } else {
                 (0, false, Some("未就绪或解析规范文件失败".to_string()))
             };
