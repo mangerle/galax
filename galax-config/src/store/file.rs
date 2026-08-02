@@ -271,8 +271,13 @@ impl ConfigStore for FileConfigStore {
         if let Some(cached) = self.initial_cache.lock().take() {
             return Ok(cached);
         }
-        // 同步 I/O 直接调用即可,数量级极小(单进程本地文件),无需 spawn_blocking
-        Self::load_from_path(&self.path)
+        // 大配置的 YAML 反序列化是 CPU 密集工作(1M 路由 ≈ 4s),事件批次驱动
+        // 的全量恢复在 async worker 上执行——同步解析会占死整个 runtime worker。
+        // 移到 spawn_blocking:worker 挂起等待而非阻塞,数据面其他请求不受影响。
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || Self::load_from_path(&path))
+            .await
+            .context("加载动态配置任务 join 失败")?
     }
 
     async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {

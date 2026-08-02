@@ -78,28 +78,18 @@ impl NacosConfigStore {
         let group = group.unwrap_or_else(|| "DEFAULT_GROUP".to_string());
         let (event_tx, _rx) = broadcast::channel(64);
 
-        // 监听器随 store 生命周期注册(设计文档 §4.4 契约变更:不再随接收端 drop 注销)
-        // 事件串行化:notify 只向 mpsc 入队,唯一消费任务按入队顺序处理
+        // 监听器随 store 生命周期注册(设计文档 §4.4 契约变更:不再随接收端 drop 注销)。
+        // 事件串行化:notify 只写入合并邮箱,唯一消费任务串行处理
         // 解析 → diff → 广播。乱序处理会让 diff 基线回退到更旧的配置,
         // 后续增量事件漏报维度(数据面停留在旧路由/旧插件状态)。
-        let (event_tx_inner, mut event_rx) = tokio::sync::mpsc::channel::<String>(16);
         let listener = Arc::new(NacosConfigListener {
             prev: Arc::new(parking_lot::Mutex::new(None)),
-            content_tx: event_tx_inner,
+            pending: Arc::new(parking_lot::Mutex::new(None)),
+            wake: Arc::new(tokio::sync::Notify::new()),
         });
-        {
-            let handle = tokio::runtime::Handle::current();
-            let prev = listener.prev.clone();
-            let event_tx_clone = event_tx.clone();
-            handle.spawn(async move {
-                while let Some(content) = event_rx.recv().await {
-                    NacosConfigListener::process_content(&event_tx_clone, &prev, content);
-                }
-            });
-        }
         tokio::time::timeout(
             NACOS_OP_TIMEOUT,
-            config_service.add_listener(data_id.clone(), group.clone(), listener),
+            config_service.add_listener(data_id.clone(), group.clone(), listener.clone()),
         )
         .await
         .map_err(|_| {
@@ -117,6 +107,48 @@ impl NacosConfigStore {
                 e
             )
         })?;
+
+        // 消费任务在 add_listener **成功之后**再启动:add_listener 失败时
+        // 不会残留阻塞在邮箱上的孤儿任务与通道(此前先 spawn 后注册,失败路径泄漏)。
+        {
+            let handle = tokio::runtime::Handle::current();
+            let prev = listener.prev.clone();
+            let pending = listener.pending.clone();
+            let wake = listener.wake.clone();
+            let event_tx_clone = event_tx.clone();
+            handle.spawn(async move {
+                loop {
+                    // 标准 Notify 防漏唤醒模式:先创建 notified future 再检查邮箱,
+                    // 避免「检查后、await 前」notify_one 到达导致永久挂起
+                    // (permit 已存入 Notify,await 立即返回)。
+                    let notified = wake.notified();
+                    // 先 let 绑定再 match:match 的 scrutinee 临时值存活到整个
+                    // match 结束,直接 match pending.lock() 会让守卫跨 await 存活
+                    // (parking_lot 守卫非 Send,跨 await 使任务失去 Send 性);
+                    // let 绑定在语句结束即释放守卫。
+                    let content = pending.lock().take();
+                    let content = match content {
+                        Some(c) => c,
+                        None => {
+                            notified.await;
+                            continue;
+                        }
+                    };
+                    // 解析 + diff 是 CPU 密集工作(大配置可达数秒),移到
+                    // spawn_blocking,不在 runtime worker 上同步执行(阻塞整个 worker)。
+                    let event_tx_clone = event_tx_clone.clone();
+                    let prev_clone = prev.clone();
+                    if let Err(e) = tokio::task::spawn_blocking(move || {
+                        NacosConfigListener::process_content(&event_tx_clone, &prev_clone, content);
+                    })
+                    .await
+                    {
+                        // 解析任务 panic/取消:基线不更新,下次推送按累积变更 diff
+                        log::error!("Nacos 配置解析任务执行失败: {e}");
+                    }
+                }
+            });
+        }
 
         log::info!(
             "Nacos 动态配置监听已启动 [data_id={}, group={}]",
@@ -260,8 +292,14 @@ struct NacosConfigListener {
     /// 首次推送退化为 FullReload,避免把整份配置误报为「全部新增」。
     /// 仅被串行消费任务访问(见 [`Self::process_content`])。
     prev: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
-    /// notify(SDK 同步线程) → 串行消费任务的入站通道。
-    content_tx: tokio::sync::mpsc::Sender<String>,
+    /// 合并邮箱:未消费的最新推送(notify 持锁写,消费任务持锁取)。
+    /// 配置推送是「整份配置」语义,最新内容即最终状态,中间态可安全合并;
+    /// 相比有界通道满则丢弃,邮箱保证最新推送**必然**被消费——
+    /// 否则「最新推送被丢、旧推送被处理」,数据面停留在过期配置且此后
+    /// 无任何事件驱动收敛(永久陈旧)。
+    pending: Arc<parking_lot::Mutex<Option<String>>>,
+    /// 唤醒消费任务(notify_one 带 permit 语义,与邮箱配套防漏唤醒)。
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl ConfigChangeListener for NacosConfigListener {
@@ -272,13 +310,13 @@ impl ConfigChangeListener for NacosConfigListener {
             config_resp.group(),
             config_resp.md5()
         );
-        // 回调运行在 SDK 同步线程:只克隆内容并入队,解析 + diff + 广播由
-        // 唯一消费任务按入队顺序串行处理——既避免大配置的 YAML 解析阻塞
-        // SDK 回调线程,又保证两次推送的处理顺序与到达顺序一致。
+        // 回调运行在 SDK 同步线程:仅覆盖邮箱 + 唤醒,不做任何解析。
+        // 解析 + diff + 广播由唯一消费任务串行处理(spawn_blocking),
+        // 既避免大配置的 YAML 解析阻塞 SDK 回调线程,又保证两次推送的
+        // 处理顺序与到达顺序一致(覆盖只影响未消费的最新条目)。
         let content = config_resp.content().to_string();
-        if let Err(e) = self.content_tx.try_send(content) {
-            log::warn!("Nacos 推送入队失败(消费积压,通道上限 16): {:?}", e);
-        }
+        *self.pending.lock() = Some(content);
+        self.wake.notify_one();
     }
 }
 
