@@ -527,21 +527,37 @@ impl Gateway {
         // id 不在预取表,构建会走锁内现场拉取(让「持锁 N×30s」在竞态窗口
         // 回归)。剔除配置已变的 id,构建回退现场拉取(罕见窗口,正确性
         // 优先;apply_dynamic/apply_config_events 预取与构建用同一 config
-        // 对象,无此窗口)。
+        // 对象,无此窗口)。预建 id→openapi 索引,避免每次发现变更(频繁)
+        // 在锁内做 O(N²) 线性查找。
+        let prefetch_snapshot: std::collections::HashMap<&str, &galax_config::OpenapiConfig> =
+            base_for_prefetch
+                .mcp_services
+                .iter()
+                .map(|s| (s.id.as_str(), &s.openapi))
+                .collect();
         for svc in &base.mcp_services {
             if !svc.enabled {
                 continue;
             }
-            let unchanged = base_for_prefetch
-                .mcp_services
-                .iter()
-                .find(|s| s.id == svc.id)
-                .is_some_and(|s| s.openapi == svc.openapi);
-            if !unchanged && prefetched.remove(&svc.id).is_some() {
-                log::warn!(
-                    "MCP 服务 [{}] 的 OpenAPI 配置在预取期间已变更,丢弃过期预取结果,锁内现场拉取",
-                    svc.id
-                );
+            match prefetch_snapshot.get(svc.id.as_str()) {
+                Some(prev) if *prev == &svc.openapi => {}
+                Some(_) => {
+                    // 配置已变:剔除过期预取结果,构建回退锁内现场拉取
+                    if prefetched.remove(&svc.id).is_some() {
+                        log::warn!(
+                            "MCP 服务 [{}] 的 OpenAPI 配置在预取期间已变更,丢弃过期预取结果,锁内现场拉取",
+                            svc.id
+                        );
+                    }
+                }
+                None => {
+                    // 预取快照中不存在(新增服务):预取表里本就没有该 id,
+                    // 构建将锁内现场拉取——显式告警便于排查持锁窗口
+                    log::warn!(
+                        "MCP 服务 [{}] 为预取后新增,锁内现场拉取其 OpenAPI 规范",
+                        svc.id
+                    );
+                }
             }
         }
         drop(base_for_prefetch);
