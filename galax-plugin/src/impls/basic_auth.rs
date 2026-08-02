@@ -185,25 +185,28 @@ impl GatewayPlugin for BasicAuthPlugin {
 
         // 若配置了剥离 Authorization 头
         if self.hide_credentials {
-            session.req_header_mut().headers.remove(AUTHORIZATION);
+            // 必须走 pingora 的 remove_header wrapper:直接操作底层 http::HeaderMap
+            // 会绕过 header_name_map(CaseMap)同步,序列化上游请求时触发
+            // "header iter mismatch" 断言 panic(详见 e2e 回归)。
+            let _ = session.req_header_mut().remove_header(&AUTHORIZATION);
         }
 
         // 若配置了注入用户名 Header，清除客户端可能伪造的同名头，并注入 username
         if let Some((ref hn, _)) = self.inject_user_header {
-            let req_headers = &mut session.req_header_mut().headers;
-            req_headers.remove(hn);
+            let req = session.req_header_mut();
+            let _ = req.remove_header(hn);
             if let Ok(hv) = HeaderValue::from_str(&username) {
-                req_headers.insert(hn.clone(), hv);
+                let _ = req.insert_header(hn.clone(), hv);
             }
         }
 
         // 若配置了注入 Client ID Header，清除客户端可能伪造的同名头，并注入 client_id（若无 client_id 则回落使用 username）
         if let Some((ref hn, _)) = self.inject_client_header {
-            let req_headers = &mut session.req_header_mut().headers;
-            req_headers.remove(hn);
+            let req = session.req_header_mut();
+            let _ = req.remove_header(hn);
             let id_str = client_id.unwrap_or(&username);
             if let Ok(hv) = HeaderValue::from_str(id_str) {
-                req_headers.insert(hn.clone(), hv);
+                let _ = req.insert_header(hn.clone(), hv);
             }
         }
 

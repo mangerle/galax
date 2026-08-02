@@ -129,10 +129,8 @@ impl JwtPlugin {
         }
         match source {
             TokenSource::Header => {
-                session
-                    .req_header_mut()
-                    .headers
-                    .remove(self.header_name.as_str());
+                // 走 pingora wrapper 同步 CaseMap,避免序列化断言 panic
+                let _ = session.req_header_mut().remove_header(&self.header_name);
             }
             TokenSource::Query => {
                 let Some(name) = &self.query_name else {
@@ -212,16 +210,14 @@ impl GatewayPlugin for JwtPlugin {
             };
             while session
                 .req_header_mut()
-                .headers
-                .remove(header_name)
+                .remove_header(header_name)
                 .is_some()
             {}
             match HeaderValue::from_str(&value) {
                 Ok(hv) => {
-                    session
+                    let _ = session
                         .req_header_mut()
-                        .headers
-                        .insert(header_name.clone(), hv);
+                        .insert_header(header_name.clone(), hv);
                 }
                 Err(e) => {
                     log::warn!(

@@ -255,7 +255,8 @@ impl GatewayPlugin for ApiKeyPlugin {
         if self.hide_credentials {
             match source {
                 ApiKeySource::Header(hn) => {
-                    session.req_header_mut().headers.remove(hn);
+                    // 走 pingora wrapper 同步 CaseMap,避免序列化断言 panic
+                    let _ = session.req_header_mut().remove_header(&hn);
                 }
                 ApiKeySource::Query => {
                     let uri = session.req_header().uri.clone();
@@ -276,10 +277,10 @@ impl GatewayPlugin for ApiKeyPlugin {
 
         // 若配置了注入下游 Header，清除客户端可能伪造的同名头，并注入 client_id
         if let Some((ref hn, _)) = self.inject_client_header {
-            let req_headers = &mut session.req_header_mut().headers;
-            req_headers.remove(hn);
+            let req = session.req_header_mut();
+            let _ = req.remove_header(hn);
             if let Ok(hv) = HeaderValue::from_str(client_id) {
-                req_headers.insert(hn.clone(), hv);
+                let _ = req.insert_header(hn.clone(), hv);
             }
         }
 
