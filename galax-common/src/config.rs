@@ -261,6 +261,20 @@ pub fn validate_route_entity(route: &RouteDefinition) -> Result<()> {
     if route.uri.is_empty() {
         bail!("路由 [{}] 的 uri 为空", route.id);
     }
+    // lb:// / lbs:// / lb:ws:// 等负载均衡前缀后必须跟服务名:
+    // 空服务名只有到请求期 select_lb_peer 才会失败(且无明确报错),
+    // 配置期拒绝让错误在保存时即暴露。
+    if let crate::upstream::UpstreamTarget::LoadBalance { service_name, .. } =
+        crate::upstream::UpstreamTarget::parse(&route.uri)
+    {
+        if service_name.is_empty() {
+            bail!(
+                "路由 [{}] 的 uri [{}] 负载均衡前缀后缺少服务名",
+                route.id,
+                route.uri
+            );
+        }
+    }
     Ok(())
 }
 
