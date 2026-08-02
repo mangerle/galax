@@ -41,8 +41,9 @@ impl Gateway {
             if !ctx.is_websocket && !ctx.is_long_connection {
                 if let Some(start) = ctx.request_start {
                     let elapsed = start.elapsed().as_secs_f64();
+                    // method 标签同样降基数:扩展方法归并为 "other"(见 metric_method_label)
                     metrics::REQUEST_DURATION
-                        .with_label_values(&[route, method])
+                        .with_label_values(&[route, super::timeout::metric_method_label(method)])
                         .observe(elapsed);
                 }
             }

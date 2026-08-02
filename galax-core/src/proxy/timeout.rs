@@ -42,11 +42,30 @@ impl GlobalTimeouts {
     }
 }
 
+/// Prometheus method 标签降基数:HTTP/1.1 允许任意扩展方法,客户端可直接用
+/// 随机 token 构造 method;若原样作为标签,REQUESTS/REQUEST_DURATION 的基数
+/// 将随流量无限膨胀(对比 MCP 侧 JSON-RPC 方法白名单 metric_method_label)。
+/// 标准方法集合内保留原名,其余统一归并为 "other"。返回 &'static str 零分配。
+pub(crate) fn metric_method_label(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "PATCH" => "PATCH",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "CONNECT" => "CONNECT",
+        _ => "other",
+    }
+}
+
 pub(crate) fn record_request(route: &str, method: &str, status: u16) {
     let mut buf = itoa::Buffer::new();
     let status_str = buf.format(status);
     crate::metrics::REQUESTS
-        .with_label_values(&[route, method, status_str])
+        .with_label_values(&[route, metric_method_label(method), status_str])
         .inc();
 }
 
@@ -190,5 +209,21 @@ pub(crate) fn resolve_tcp_keepalive(
         })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_metric_method_label_standard_kept_other_bucketed() {
+        // 回归:扩展方法(如扫描器随机 token)不得进入 Prometheus 标签
+        assert_eq!(metric_method_label("GET"), "GET");
+        assert_eq!(metric_method_label("POST"), "POST");
+        assert_eq!(metric_method_label("CONNECT"), "CONNECT");
+        assert_eq!(metric_method_label("FOOBAR"), "other");
+        assert_eq!(metric_method_label("get"), "other");
+        assert_eq!(metric_method_label(""), "other");
     }
 }
