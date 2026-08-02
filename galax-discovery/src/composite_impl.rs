@@ -10,7 +10,66 @@ use std::time::Duration;
 
 /// 单源实例拉取超时:防止慢/挂死的子客户端阻塞 [`CompositeDiscoveryClient::get_instances`]
 /// 与 `subscribe` 初始拉取。取值 1s,可用性优先--单源超时不影响其他源并发返回。
+/// 超时/失败后的实例缺口由 [`spawn_initial_fetch_retry`] 后台有界重试补齐。
 const INSTANCE_FETCH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// 首拉失败/超时后的后台重试上限:任务至多存活数秒,不随源持续不可用而无限重试。
+const INITIAL_FETCH_MAX_RETRIES: usize = 4;
+
+/// 首次拉取失败/超时的源:后台有界重试,直到成功或达到重试上限。
+///
+/// 订阅建立后实例列表只能由变更推送更新;「慢但存活」的源(如 Nacos 冷启动
+/// 响应 >1s)若首拉超时且此后无变更事件,其实例将永久缺席于合并结果,
+/// 该服务持续 503(与「失败即 Err 不缓存」的处理不同:此处订阅已建立,
+/// 不能整体失败,只能自愈补齐)。重试成功写回订阅 cache 并重新触发合并回调;
+/// 重试期间源被移除时(order 快照不再含该 id)丢弃结果,不残留已删源实例。
+fn spawn_initial_fetch_retry(
+    client: Arc<dyn DiscoveryClient>,
+    service_name: String,
+    sub: Arc<ServiceSubscription>,
+) {
+    tokio::spawn(async move {
+        let cid = client.client_id().to_string();
+        let mut delay = Duration::from_millis(500);
+        for attempt in 1..=INITIAL_FETCH_MAX_RETRIES {
+            tokio::time::sleep(delay).await;
+            match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(&service_name))
+                .await
+            {
+                Ok(Ok(insts)) => {
+                    // 源可能已被 remove_client 移除:order 快照已剔除该 id。
+                    // 先校验再写回,避免重试结果把已删源实例残留进合并结果
+                    // (remove_client 的 dispose 后复查无法覆盖此晚到的写入)。
+                    {
+                        let mut cache = sub.cache.lock();
+                        let order = sub.order.lock();
+                        if !order.contains(&cid) {
+                            return;
+                        }
+                        cache.insert(cid.clone(), insts);
+                    }
+                    log::info!(
+                        "服务发现客户端 [id={}] 首次拉取重试成功(第 {} 次),服务 [{}] 实例已补齐",
+                        cid,
+                        attempt,
+                        service_name
+                    );
+                    (sub.callback)(sub.merge_cache());
+                    return;
+                }
+                _ => {
+                    log::warn!(
+                        "服务发现客户端 [id={}] 首次拉取第 {} 次重试仍失败,{:?} 后再次重试",
+                        cid,
+                        attempt,
+                        delay
+                    );
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                }
+            }
+        }
+    });
+}
 
 /// 复合服务发现客户端,支持本地配置与动态注册中心的多源共存。
 ///
@@ -198,11 +257,17 @@ impl CompositeDiscoveryClient {
     ) {
         use tokio::time::timeout;
 
-        let initial =
-            match timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(service_name)).await {
-                Ok(Ok(insts)) => insts,
-                _ => vec![],
-            };
+        let initial = match timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(service_name))
+            .await
+        {
+            Ok(Ok(insts)) => insts,
+            _ => {
+                // 首拉失败/超时:后台有界重试补齐,防止该源实例在无变更事件
+                // 的情况下永久缺席(见 spawn_initial_fetch_retry)。
+                spawn_initial_fetch_retry(client.clone(), service_name.to_string(), sub.clone());
+                vec![]
+            }
+        };
         let client_id = client.client_id().to_string();
         sub.cache.lock().insert(client_id, initial);
 
@@ -417,6 +482,15 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             for (id, name, insts, ok) in join_all(futures).await {
                 if !ok {
                     failed_fetch.push(name);
+                    // 首拉失败/超时的源:后台有界重试补齐实例(见 spawn_initial_fetch_retry),
+                    // 防止「慢但存活」的源在订阅建立后因无变更事件而永久缺席。
+                    if let Some(client) = clients.iter().find(|c| c.client_id() == id) {
+                        spawn_initial_fetch_retry(
+                            client.clone(),
+                            service_name.to_string(),
+                            subscription.clone(),
+                        );
+                    }
                 }
                 subscription.cache.lock().insert(id, insts);
             }
@@ -661,6 +735,96 @@ mod tests {
         let err_msg = format!("{:?}", res.err().unwrap());
         assert!(err_msg.contains("Static config error"));
         assert!(err_msg.contains("Nacos timeout"));
+    }
+
+    /// 首次 get_instances 失败、之后成功的 mock:模拟「慢但存活」的源首拉超时后恢复。
+    struct FlakyFetchClient {
+        id: String,
+        fail_first: std::sync::atomic::AtomicUsize,
+        instances: Vec<ServiceInstance>,
+    }
+
+    #[async_trait]
+    impl DiscoveryClient for FlakyFetchClient {
+        fn client_name(&self) -> &str {
+            "Nacos"
+        }
+
+        fn client_id(&self) -> &str {
+            &self.id
+        }
+
+        async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
+            if self
+                .fail_first
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                return Err(anyhow::anyhow!("Nacos 暂不可达"));
+            }
+            Ok(self.instances.clone())
+        }
+
+        async fn get_services(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        async fn subscribe(
+            &self,
+            _service_name: &str,
+            _callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        ) -> Result<SubscriptionToken> {
+            Ok(SubscriptionToken::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_initial_fetch_failure_is_backfilled_by_retry() {
+        // 回归:某源首拉失败/超时,但订阅整体因其余源成功而建立——此后实例只能
+        // 由变更推送更新,失败源若无变更事件将永久缺席,服务持续 503。
+        // 首拉失败源必须由后台有界重试补齐并重新触发合并回调。
+        let fast = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
+        let flaky = Arc::new(FlakyFetchClient {
+            id: "n1".to_string(),
+            fail_first: std::sync::atomic::AtomicUsize::new(0),
+            instances: vec![inst("2", "test", 8081)],
+        }) as Arc<dyn DiscoveryClient>;
+        let composite = CompositeDiscoveryClient::new(vec![fast, flaky]);
+
+        let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
+        let received_clone = received.clone();
+        composite
+            .subscribe(
+                "test",
+                Arc::new(move |insts| {
+                    received_clone.lock().push(insts);
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 初始快照不含失败源实例(仅 s1);重试成功后合并结果补齐 n1 实例
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let last = {
+                let got = received.lock();
+                got.last().map(|v| v.len()).unwrap_or(0)
+            };
+            if last >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "重试应在 10s 内补齐失败源的实例,当前合并结果: {:?}",
+                received.lock().iter().map(|v| v.len()).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let got = received.lock();
+        let last = got.last().expect("应有合并回调");
+        assert_eq!(last.len(), 2, "重试成功后合并结果应含两个源的实例");
+        let ids: Vec<&str> = last.iter().map(|i| i.instance_id.as_str()).collect();
+        assert!(ids.contains(&"1") && ids.contains(&"2"));
     }
 
     #[tokio::test]
