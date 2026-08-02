@@ -123,9 +123,10 @@ pub fn matches_wildcard_suffix(pattern: &str, host: &str) -> bool {
         return false;
     };
     // 通配符仅匹配单个 label(RFC 6125): *.example.com 匹配 a.example.com,
-    // 不匹配 a.b.example.com(多级)与 example.com(空 label)。
+    // 不匹配 a.b.example.com(多级)、example.com(空 label)与 .example.com
+    // (空 label 前导点,host[0]=='.' 时旧的 len>n 检查无法拦截)。
     let n = suffix.len();
-    if host.len() <= n
+    if host.len() <= n + 1 // 至少一个 label 字符
         || !host.as_bytes()[host.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
         || host.as_bytes()[host.len() - n - 1] != b'.'
     {
@@ -155,5 +156,19 @@ mod tests {
         let err = serde_json::from_str::<Predicates>(r#"{"hosts": ["api.example.com"]}"#)
             .expect_err("拼错的 hosts(复数)字段必须报错,不能静默忽略");
         assert!(format!("{err}").contains("unknown field"));
+    }
+
+    /// 回归:通配后缀不得匹配空 label 主机(.example.com)。
+    #[test]
+    fn test_wildcard_suffix_rejects_empty_label() {
+        assert!(matches_wildcard_suffix("*.example.com", "a.example.com"));
+        assert!(!matches_wildcard_suffix("*.example.com", "example.com"));
+        // 旧实现 host[0]=='.' 时漏检,此处锁定修复
+        assert!(
+            !matches_wildcard_suffix("*.example.com", ".example.com"),
+            "空 label 前导点主机不得命中通配后缀"
+        );
+        assert!(!matches_wildcard_suffix("*.example.com", "a.b.example.com"));
+        assert!(!matches_wildcard_suffix("*.example.com", "notexample.com"));
     }
 }
