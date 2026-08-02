@@ -43,7 +43,7 @@ impl MethodDispatcher {
         // 协议版本不符的请求会被当作 2.0 正常处理,行为不可预期。
         if request.jsonrpc != crate::jsonrpc::JSONRPC_VERSION {
             return dispatch_error(
-                request.id.clone(),
+                request,
                 error_code::INVALID_REQUEST,
                 format!(
                     "jsonrpc 版本不合法: 期望 \"2.0\",实际 \"{}\"",
@@ -82,18 +82,18 @@ impl MethodDispatcher {
                     cursor,
                 ))
             }
-            method::TOOLS_CALL => handle_tools_call(registry, mcp_ctx, request, id),
+            method::TOOLS_CALL => handle_tools_call(registry, mcp_ctx, request),
             method::COMPLETION_COMPLETE => DispatchOutcome::Response(JsonRpcResponse::new(
                 id,
                 json!({ "completion": { "values": [], "total": 0 } }),
             )),
             method::SAMPLING_CREATE_MESSAGE => dispatch_error(
-                id,
+                request,
                 error_code::METHOD_NOT_FOUND,
                 "sampling/createMessage 暂不支持",
             ),
             _ => dispatch_error(
-                id,
+                request,
                 error_code::METHOD_NOT_FOUND,
                 format!("未知方法: {}", request.method),
             ),
@@ -104,12 +104,15 @@ impl MethodDispatcher {
 /// 服务端支持的 MCP 协议版本。
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26"];
 
-/// 错误分发辅助函数:针对 Notification (无 id) 绝不发回 Error 响应,统一转换为 Accepted (§3.4)。
-fn dispatch_error(id: Option<RequestId>, code: i32, msg: impl Into<String>) -> DispatchOutcome {
-    if id.is_none() {
+/// 错误分发辅助函数:针对 Notification (id 字段**缺席**)绝不发回 Error 响应,
+/// 统一转换为 Accepted (§3.4)。判定依据是 `has_id` 而非 `id.is_none()`——
+/// 显式 `"id": null` 是合法 id 的请求,出错时必须回显 `id: null` 的错误
+/// (用 id.is_none() 判定会把 null-id 请求的错误静默吞成 Accepted)。
+fn dispatch_error(request: &JsonRpcRequest, code: i32, msg: impl Into<String>) -> DispatchOutcome {
+    if !request.has_id {
         DispatchOutcome::Accepted
     } else {
-        DispatchOutcome::Error(JsonRpcError::new(id, code, msg.into()))
+        DispatchOutcome::Error(JsonRpcError::new(request.id.clone(), code, msg.into()))
     }
 }
 
@@ -207,18 +210,25 @@ fn handle_tools_call(
     registry: &McpRegistry,
     mcp_ctx: &mut McpCtx,
     request: &JsonRpcRequest,
-    id: Option<RequestId>,
 ) -> DispatchOutcome {
     let params = match request.params.as_ref() {
         Some(Value::Object(map)) => map,
         _ => {
-            return dispatch_error(id, error_code::INVALID_PARAMS, "tools/call 缺少参数对象");
+            return dispatch_error(
+                request,
+                error_code::INVALID_PARAMS,
+                "tools/call 缺少参数对象",
+            );
         }
     };
     let tool_name = match params.get("name").and_then(|v| v.as_str()) {
         Some(n) => n.to_string(),
         None => {
-            return dispatch_error(id, error_code::INVALID_PARAMS, "tools/call 缺少 name 字段");
+            return dispatch_error(
+                request,
+                error_code::INVALID_PARAMS,
+                "tools/call 缺少 name 字段",
+            );
         }
     };
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
@@ -230,7 +240,7 @@ fn handle_tools_call(
                 Some(t) => (s, t),
                 None => {
                     return dispatch_error(
-                        id,
+                        request,
                         error_code::INVALID_PARAMS,
                         format!("未找到工具: {tool_name}"),
                     );
@@ -238,7 +248,7 @@ fn handle_tools_call(
             },
             None => {
                 return dispatch_error(
-                    id,
+                    request,
                     error_code::INVALID_PARAMS,
                     format!("未找到 MCP 服务: {name}"),
                 );
@@ -248,7 +258,7 @@ fn handle_tools_call(
             Some(pair) => pair,
             None => {
                 return dispatch_error(
-                    id,
+                    request,
                     error_code::INVALID_PARAMS,
                     format!("未找到工具: {tool_name}"),
                 );
@@ -259,7 +269,7 @@ fn handle_tools_call(
     // upstream 未配置 -> INVALID_PARAMS
     let Some(upstream) = service.upstream.clone() else {
         return dispatch_error(
-            id,
+            request,
             error_code::INVALID_PARAMS,
             format!("MCP 服务 [{}] 未配置 upstream", service.id),
         );
@@ -277,7 +287,7 @@ fn handle_tools_call(
     for pm in &tool.params_mapping {
         if pm.required && matches!(arguments.get(&pm.name), None | Some(Value::Null)) {
             return dispatch_error(
-                id,
+                request,
                 error_code::INVALID_PARAMS,
                 format!("缺少必填参数: {}", pm.name),
             );
@@ -499,6 +509,28 @@ mod tests {
         match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
             DispatchOutcome::Accepted => {} // 必须返回 Accepted，不得产生 Error 响应
             _ => panic!("Notification 发生错误时应返回 Accepted 绝不发回 Error 响应"),
+        }
+    }
+
+    /// 回归:显式 "id": null 的请求出错时必须回显 id:null 的错误响应,
+    /// 不得被误判为通知吞成 Accepted(dispatch_error 判定依据是 has_id)。
+    #[test]
+    fn dispatch_null_id_request_error_echoes_null_id() {
+        let reg = make_registry();
+        let mut ctx = McpCtx::default();
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: None, // 显式 "id": null
+            method: "tools/call".to_string(),
+            params: Some(json!({})), // 缺少 name -> INVALID_PARAMS
+            has_id: true,
+        };
+        match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
+            DispatchOutcome::Error(err) => {
+                assert_eq!(err.id, None, "错误响应必须回显 id:null");
+                assert_eq!(err.error.code, error_code::INVALID_PARAMS);
+            }
+            _ => panic!("null-id 请求出错时必须回 Error 响应,不得被当通知吞掉"),
         }
     }
 }
