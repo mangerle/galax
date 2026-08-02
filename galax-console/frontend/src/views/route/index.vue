@@ -506,6 +506,15 @@
             style="width: 100%"
             :options="domainListOptions"
           />
+          <!-- 非平凡 Host 正则/前缀(YAML 手写路由):无法在 domains 中编辑,
+               作为不透明字段往返保留——丢弃会让路由的 Host 限制被静默删除 -->
+          <a-alert
+            v-if="formState.hostMatcher"
+            type="warning"
+            show-icon
+            style="margin-top: 8px"
+            :message="hostMatcherDescription"
+          />
         </a-form-item>
 
         <!-- 路径匹配配置 (支持多路径，无匹配类型选择，支持动态增减) -->
@@ -754,7 +763,7 @@
 </template>
 
 <script lang="ts" setup>
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { RedoOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons-vue';
 import request from '../../utils/request';
@@ -817,6 +826,8 @@ const formState = reactive({
   name: '',
   order: 0 as number,
   domains: [] as string[],
+  // 无法无损转为普通域名的原始 Host 匹配器(非平凡正则/前缀),原样往返
+  hostMatcher: null as { type: string; pattern?: string; value?: string } | null,
   paths: ['/api'] as string[],
   methods: [] as string[],
   headers: [] as { key: string; matchType: string; matchValue: string }[],
@@ -1315,6 +1326,7 @@ const showCreateDrawer = () => {
   formState.name = '';
   formState.order = 0;
   formState.domains = [];
+  formState.hostMatcher = null;
   formState.paths = [''];
   formState.methods = [];
   formState.headers = [{ key: '', matchType: 'EQUAL', matchValue: '' }];
@@ -1341,6 +1353,19 @@ const showCreateDrawer = () => {
   formState.tls = false;
 };
 
+// 原始 Host 匹配器的只读展示文案(非平凡正则/前缀无法在 domains 中编辑)
+const hostMatcherDescription = computed(() => {
+  const m = formState.hostMatcher;
+  if (!m) return '';
+  if (m.type === 'Regex' && m.pattern) {
+    return `该路由含原始 Host 正则 ${m.pattern},保存时原样保留(无法在域名列表中编辑)`;
+  }
+  if (m.type === 'Prefix' && m.value) {
+    return `该路由含 Host 前缀匹配 ${m.value}*,保存时原样保留(无法在域名列表中编辑)`;
+  }
+  return '该路由含原始 Host 匹配器,保存时原样保留';
+});
+
 const showEditDrawer = (record: any) => {
   drawerState.visible = true;
   drawerState.isEdit = true;
@@ -1349,6 +1374,8 @@ const showEditDrawer = (record: any) => {
   formState.name = record.name;
   formState.order = record.order !== undefined && record.order !== null ? record.order : 0;
   formState.domains = record.domains ? [...record.domains] : [];
+  // 原始 Host 匹配器原样透传:不传则保存时 Host 限制被静默删除(fail-open)
+  formState.hostMatcher = record.hostMatcher ? JSON.parse(JSON.stringify(record.hostMatcher)) : null;
   formState.paths = record.paths && record.paths.length > 0 ? [...record.paths] : ['/'];
   formState.methods = record.methods ? [...record.methods] : [];
   formState.headers = record.headers && record.headers.length > 0 ? JSON.parse(JSON.stringify(record.headers)) : [{ key: '', matchType: 'EQUAL', matchValue: '' }];
@@ -1435,6 +1462,7 @@ const handleDrawerSubmit = async () => {
       name: formState.name,
       order: formState.order,
       domains: [...formState.domains],
+      hostMatcher: formState.hostMatcher,
       paths: formState.paths.filter(p => p.trim() !== ''),
       methods: [...formState.methods],
       headers: formState.headers.filter(h => h.key && h.key.trim() !== ''),
