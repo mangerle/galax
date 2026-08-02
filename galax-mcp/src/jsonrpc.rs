@@ -45,7 +45,7 @@ impl std::fmt::Display for RequestId {
 }
 
 /// JSON-RPC 2.0 请求。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,13 +53,80 @@ pub struct JsonRpcRequest {
     pub method: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
+    /// id 字段是否**显式出现**(含 null)。通知的判定依据是字段缺席,
+    /// 而 `"id": null` 是合法的请求 id,必须收到回显 `"id": null` 的响应
+    /// (JSON-RPC 2.0 §4.2/§5);旧的 `id.is_none()` 判定把两者混为一谈。
+    #[serde(skip)]
+    pub has_id: bool,
+}
+
+impl<'de> Deserialize<'de> for JsonRpcRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // 手写 Map visitor 精确感知 id 字段是否**出现**:serde 的 Option<Value>
+        // 会把显式 null 与字段缺席都解析成 None,任何嵌套 Option 组合都无法
+        // 区分两者(已实证);而通知与 null-id 请求的判定恰恰依赖这一区别。
+        struct RequestVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RequestVisitor {
+            type Value = JsonRpcRequest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("一个 JSON-RPC 2.0 请求对象")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut jsonrpc: Option<String> = None;
+                let mut id: Option<Value> = None;
+                let mut id_present = false;
+                let mut method: Option<String> = None;
+                let mut params: Option<Value> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "jsonrpc" => jsonrpc = Some(map.next_value()?),
+                        "id" => {
+                            id_present = true;
+                            // Value 对 null 原样保留,不经过 Option 的 null 折叠
+                            id = Some(map.next_value()?);
+                        }
+                        "method" => method = Some(map.next_value()?),
+                        "params" => params = Some(map.next_value()?),
+                        _ => {
+                            // 未知扩展字段透传忽略(与 derive 行为一致,不 deny)
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                let id = match id {
+                    Some(v) => serde_json::from_value(v).ok(),
+                    // 缺席或显式 null:id 均为 None(has_id 区分两者)
+                    _ => None,
+                };
+                Ok(JsonRpcRequest {
+                    jsonrpc: jsonrpc.ok_or_else(|| serde::de::Error::missing_field("jsonrpc"))?,
+                    id,
+                    method: method.ok_or_else(|| serde::de::Error::missing_field("method"))?,
+                    params,
+                    has_id: id_present,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RequestVisitor)
+    }
 }
 
 /// JSON-RPC 2.0 成功响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// 恒序列化(含 null):响应只产生于非通知请求,`"id": null` 请求的
+    /// 响应必须回显 `"id": null`;错误响应在 id 无法识别时同样必须为 null。
     pub id: Option<RequestId>,
     pub result: Value,
 }
@@ -78,7 +145,7 @@ impl JsonRpcResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcError {
     pub jsonrpc: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// 恒序列化(含 null):语义同 [`JsonRpcResponse::id`]。
     pub id: Option<RequestId>,
     pub error: JsonRpcErrorDetail,
 }
@@ -103,5 +170,65 @@ impl JsonRpcError {
                 data: None,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归:显式 "id": null 是合法的请求 id(非通知),必须能解析且 has_id=true;
+    /// 通知的判定依据是 id 字段**缺席**。
+    #[test]
+    fn test_explicit_null_id_is_not_notification() {
+        let req: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).unwrap();
+        assert!(req.has_id, "显式 id:null 必须标记 has_id(不是通知)");
+        assert_eq!(req.id, None);
+
+        let req: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","method":"ping"}"#).unwrap();
+        assert!(!req.has_id, "缺席 id 字段才是通知");
+    }
+
+    /// 回归:null-id 请求的响应必须回显 "id": null(不能省略该字段)。
+    #[test]
+    fn test_null_id_response_serializes_id_null() {
+        let resp = JsonRpcResponse::new(None, serde_json::json!({}));
+        let s = serde_json::to_string(&resp).unwrap();
+        assert!(
+            s.contains("\"id\":null"),
+            "null-id 请求的响应必须回显 id:null,实际: {s}"
+        );
+
+        let err = JsonRpcError::new(None, error_code::INVALID_REQUEST, "bad");
+        let s = serde_json::to_string(&err).unwrap();
+        assert!(
+            s.contains("\"id\":null"),
+            "错误响应同样必须回显 id:null,实际: {s}"
+        );
+    }
+
+    /// 普通请求 id 正常解析与回显。
+    #[test]
+    fn test_integer_and_string_ids() {
+        let req: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":42,"method":"ping"}"#).unwrap();
+        assert_eq!(req.id, Some(RequestId::Integer(42)));
+        assert!(req.has_id);
+
+        let req: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":"abc","method":"ping"}"#).unwrap();
+        assert_eq!(req.id, Some(RequestId::String("abc".to_string())));
+    }
+
+    /// 非法类型的 id(对象等):解析不失败,id 回落 null 且 has_id=true
+    /// (规范:无法识别 id 时错误响应的 id 必须为 null)。
+    #[test]
+    fn test_invalid_id_type_falls_back_to_null() {
+        let req: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}"#).unwrap();
+        assert!(req.has_id);
+        assert_eq!(req.id, None);
     }
 }

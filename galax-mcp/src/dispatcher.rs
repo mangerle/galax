@@ -268,8 +268,10 @@ fn handle_tools_call(
     // 记录被调工具与上游,供 galax-core 转发链使用
     mcp_ctx.invoked_tool = Some(tool_name);
     mcp_ctx.upstream_service = Some(upstream);
-    // 通知(请求无 id)不得回发响应:标记后数据面照常转发,但响应不再包装回写
-    mcp_ctx.is_notification = id.is_none();
+    // 通知(请求**缺席** id 字段)不得回发响应:标记后数据面照常转发,
+    // 但响应不再包装回写。显式 "id": null 不是通知(见 JsonRpcRequest::has_id),
+    // 其响应必须回显 "id": null。
+    mcp_ctx.is_notification = !request.has_id;
 
     // 校验必填参数:required 参数缺失或为 null 时返回 INVALID_PARAMS
     for pm in &tool.params_mapping {
@@ -333,6 +335,7 @@ mod tests {
             id: Some(RequestId::Integer(1)),
             method: "initialize".to_string(),
             params: Some(json!({ "protocolVersion": "2024-11-05" })),
+            has_id: true,
         };
         match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
             DispatchOutcome::Response(resp) => {
@@ -360,6 +363,7 @@ mod tests {
                 id: Some(RequestId::Integer(1)),
                 method: "initialize".to_string(),
                 params,
+                has_id: true,
             };
             match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
                 DispatchOutcome::Response(resp) => {
@@ -378,6 +382,7 @@ mod tests {
             id: Some(RequestId::Integer(1)),
             method: "initialize".to_string(),
             params: None,
+            has_id: true,
         };
         match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
             DispatchOutcome::Response(resp) => {
@@ -429,6 +434,7 @@ mod tests {
             id: Some(RequestId::Integer(1)),
             method: "tools/list".to_string(),
             params: None,
+            has_id: true,
         };
         match MethodDispatcher::dispatch(&reg, &mut ctx, &req1) {
             DispatchOutcome::Response(resp) => {
@@ -445,6 +451,7 @@ mod tests {
             id: Some(RequestId::Integer(2)),
             method: "tools/list".to_string(),
             params: Some(json!({ "cursor": "100" })),
+            has_id: true,
         };
         match MethodDispatcher::dispatch(&reg, &mut ctx, &req2) {
             DispatchOutcome::Response(resp) => {
@@ -466,6 +473,7 @@ mod tests {
             id: Some(RequestId::Integer(1)),
             method: "tools/list".to_string(),
             params: None,
+            has_id: true,
         };
         match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
             DispatchOutcome::Error(err) => {
@@ -486,6 +494,7 @@ mod tests {
             id: None,
             method: "tools/call".to_string(),
             params: Some(json!({})),
+            has_id: false,
         };
         match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
             DispatchOutcome::Accepted => {} // 必须返回 Accepted，不得产生 Error 响应

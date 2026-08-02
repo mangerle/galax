@@ -627,11 +627,21 @@ impl McpControlPlane {
         let request: galax_mcp::JsonRpcRequest = match serde_json::from_slice(&raw_body) {
             Ok(req) => req,
             Err(e) => {
-                let err_resp = galax_mcp::JsonRpcError::new(
-                    None,
-                    galax_mcp::jsonrpc::error_code::PARSE_ERROR,
-                    format!("JSON-RPC 解析失败: {e}"),
-                );
+                // JSON-RPC 2.0 错误码语义:-32700 PARSE_ERROR 仅用于「JSON 本身
+                // 无法解析」;能解析成 JSON 但不是合法请求对象(缺 method/jsonrpc、
+                // 类型错误)属 -32600 INVALID_REQUEST。误标 -32700 会让按错误码
+                // 区分重试语义的客户端对格式错误无谓重试。
+                let (code, desc) = match e.classify() {
+                    serde_json::error::Category::Syntax => (
+                        galax_mcp::jsonrpc::error_code::PARSE_ERROR,
+                        "JSON-RPC 解析失败",
+                    ),
+                    _ => (
+                        galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
+                        "JSON-RPC 请求格式不合法",
+                    ),
+                };
+                let err_resp = galax_mcp::JsonRpcError::new(None, code, format!("{desc}: {e}"));
                 let body = serde_json::to_string(&err_resp).unwrap_or_default();
                 respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
                 return Ok(None);
