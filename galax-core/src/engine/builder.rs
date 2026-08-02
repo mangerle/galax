@@ -11,6 +11,11 @@ use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry,
 use super::mcp::build_mcp_registry;
 use super::{GatewayState, MCP_ROUTE_ID};
 
+/// 锁外预取的远程 OpenAPI 解析结果:service_id -> 解析结果。
+/// 构建函数持锁执行,期间不得发起网络请求(见 [`super::mcp::prefetch_mcp_openapi`])。
+pub(crate) type PrefetchedOpenapi =
+    HashMap<String, anyhow::Result<Vec<galax_mcp::openapi::ParsedToolPair>>>;
+
 /// 单条路由的插件执行链:按 order 排序后固化的只读共享切片。
 pub type PluginChain = Arc<[Arc<dyn GatewayPlugin>]>;
 
@@ -198,10 +203,14 @@ fn build_mcp_custom_paths(
 }
 
 /// 基于给定的 base 配置与 discovered 服务名集合,合并重建 [`GatewayState`]。
+///
+/// `prefetched` 为锁外预取的远程 OpenAPI 解析结果(见 [`super::mcp::prefetch_mcp_openapi`]),
+/// 持锁构建期间不再发起网络请求。
 pub(crate) fn try_build_state(
     base: &DynamicConfig,
     discovered: &HashSet<String>,
     default_cert_paths: Option<(&str, &str)>,
+    prefetched: &PrefetchedOpenapi,
 ) -> Result<(GatewayState, usize)> {
     let registry = build_route_registry(base, discovered)?;
     let merged_count = registry.routes().len();
@@ -219,7 +228,7 @@ pub(crate) fn try_build_state(
             route_registry: Arc::new(registry),
             plugin_cache: Arc::new(cache),
             tls_cert_manager: Arc::new(tls_cert_manager),
-            mcp_registry: Arc::new(build_mcp_registry(&base.mcp_services)?),
+            mcp_registry: Arc::new(build_mcp_registry(&base.mcp_services, prefetched)?),
             // 端点匹配用的自定义路径表随 state 一次算好,派生端点路径
             // 预计算,请求匹配零分配(见 build_mcp_custom_paths)
             mcp_custom_paths: Arc::new(build_mcp_custom_paths(&base.mcp_services)),
@@ -238,6 +247,10 @@ pub(crate) fn build_route_registry(
 }
 
 /// 按 [`ConfigEvent`](galax_config::ConfigEvent) 细粒度选择性重建 state。
+///
+/// `prefetched` 为锁外预取的远程 OpenAPI 解析结果(仅 need_mcp 时消费)。
+/// 参数多为显式布尔维度标记,并入结构体会降低调用点可读性,故允许超参 lint。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_rebuild_state_selective(
     base: &DynamicConfig,
     discovered: &HashSet<String>,
@@ -246,6 +259,7 @@ pub(crate) fn try_rebuild_state_selective(
     need_route: bool,
     need_tls: bool,
     need_mcp: bool,
+    prefetched: &PrefetchedOpenapi,
 ) -> Result<GatewayState> {
     let (route_registry, plugin_cache) = if need_route {
         let registry = Arc::new(build_route_registry(base, discovered)?);
@@ -264,7 +278,7 @@ pub(crate) fn try_rebuild_state_selective(
         prev.tls_cert_manager.clone()
     };
     let mcp_registry = if need_mcp {
-        Arc::new(build_mcp_registry(&base.mcp_services)?)
+        Arc::new(build_mcp_registry(&base.mcp_services, prefetched)?)
     } else {
         prev.mcp_registry.clone()
     };

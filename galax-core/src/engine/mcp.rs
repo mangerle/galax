@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,18 +8,100 @@ use url::Url;
 
 use super::Gateway;
 
+/// 锁外预取所有 MCP 服务的远程 OpenAPI 规范(拉取 + 解析),供持锁构建消费。
+///
+/// 若不预取,`build_mcp_registry` 会在网关状态重建(持 state_mutex)期间同步
+/// 拉取远程规范——单源超时最长 30s,多源串行 N×30s,期间全部配置事件与
+/// 服务发现更新在锁上排队。预取在持锁前并发执行(spawn_blocking 中完成
+/// 拉取与解析,不阻塞 async worker),锁内构建直接消费结果,零网络等待。
+/// 返回 service_id -> 结果;拉取/解析失败保留 Err,构建侧按原语义降级为
+/// 空工具表并告警(与未预取路径一致)。
+pub(crate) async fn prefetch_mcp_openapi(
+    config: &galax_config::DynamicConfig,
+) -> HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>>> {
+    let mut result = HashMap::new();
+    let mut set = tokio::task::JoinSet::new();
+    for svc in &config.mcp_services {
+        if !svc.enabled {
+            continue;
+        }
+        if let galax_config::OpenapiLocation::Remote {
+            url,
+            refresh_interval,
+        } = &svc.openapi.source
+        {
+            let id = svc.id.clone();
+            let url = url.clone();
+            let refresh_interval = *refresh_interval;
+            let include = svc.openapi.include.clone();
+            let exclude = svc.openapi.exclude.clone();
+            set.spawn(async move {
+                let location = galax_config::OpenapiLocation::Remote {
+                    url,
+                    refresh_interval,
+                };
+                let outcome = tokio::task::spawn_blocking(move || {
+                    load_openapi_content(&location).and_then(|content| {
+                        galax_mcp::openapi::parse_openapi(&content, &include, &exclude)
+                    })
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("预取任务 join 失败: {e}")));
+                (id, outcome)
+            });
+        }
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok((id, outcome)) = res {
+            result.insert(id, outcome);
+        }
+    }
+    result
+}
+
 /// 从 mcp_services 配置构建 MCP 服务注册表(工具表 + 关联上游)。
+///
+/// `prefetched` 为锁外预取的远程规范解析结果(service_id -> 结果):
+/// Remote 源优先消费预取结果(未预取时现场拉取,如初始构建);
+/// Local/Inline 源始终现场加载(本地读,开销可忽略)。
 pub(crate) fn build_mcp_registry(
     services: &[galax_config::McpServiceConfig],
+    prefetched: &HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>>>,
 ) -> Result<galax_mcp::McpRegistry> {
     let mut runtimes = Vec::with_capacity(services.len());
     for svc in services {
         if !svc.enabled {
             continue;
         }
-        let pairs = match load_openapi_content(&svc.openapi.source).and_then(|content| {
-            galax_mcp::openapi::parse_openapi(&content, &svc.openapi.include, &svc.openapi.exclude)
-        }) {
+        let is_remote = matches!(
+            svc.openapi.source,
+            galax_config::OpenapiLocation::Remote { .. }
+        );
+        let pairs = if is_remote {
+            match prefetched.get(&svc.id) {
+                Some(entry) => match entry {
+                    Ok(p) => Ok(p.clone()),
+                    Err(e) => Err(anyhow::anyhow!("预取失败: {e}")),
+                },
+                // 未预取(如初始构建):按原路径现场拉取 + 解析
+                None => load_openapi_content(&svc.openapi.source).and_then(|content| {
+                    galax_mcp::openapi::parse_openapi(
+                        &content,
+                        &svc.openapi.include,
+                        &svc.openapi.exclude,
+                    )
+                }),
+            }
+        } else {
+            load_openapi_content(&svc.openapi.source).and_then(|content| {
+                galax_mcp::openapi::parse_openapi(
+                    &content,
+                    &svc.openapi.include,
+                    &svc.openapi.exclude,
+                )
+            })
+        };
+        let pairs = match pairs {
             Ok(p) => p,
             Err(e) => {
                 log::warn!(

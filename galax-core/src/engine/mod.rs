@@ -23,8 +23,8 @@ mod tests;
 pub use builder::{PluginCache, PluginChain, build_plugin_cache};
 pub use mcp::McpRefreshService;
 
-pub(crate) use builder::try_build_state;
-pub(crate) use builder::try_rebuild_state_selective;
+pub(crate) use builder::{PrefetchedOpenapi, try_build_state, try_rebuild_state_selective};
+pub(crate) use mcp::prefetch_mcp_openapi;
 
 /// MCP 路由的统一 id:所有 mcp_services 共享一条 catch-all 路由。
 pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
@@ -99,8 +99,13 @@ impl Gateway {
         let default_paths = default_cert_paths
             .as_ref()
             .map(|(c, k)| (c.as_str(), k.as_str()));
-        let (state, route_count) =
-            try_build_state(&initial_config, &HashSet::new(), default_paths)?;
+        // 初始构建无锁外预取(启动阶段,无并发更新),空表走现场拉取路径
+        let (state, route_count) = try_build_state(
+            &initial_config,
+            &HashSet::new(),
+            default_paths,
+            &PrefetchedOpenapi::new(),
+        )?;
 
         crate::metrics::ROUTES_COUNT.set(route_count as i64);
         let gw = Self {
@@ -166,6 +171,9 @@ impl Gateway {
 
     /// 应用动态配置 (全量重构)
     pub async fn apply_dynamic(&self, config: DynamicConfig) {
+        // 远程 OpenAPI 预取必须在持锁前完成:持锁期间的网络拉取(单源最长 30s)
+        // 会让全部配置事件与发现更新在锁上排队(见 prefetch_mcp_openapi)。
+        let prefetched = prefetch_mcp_openapi(&config).await;
         // 与 replace_discovered_services / apply_config_events 串行,防丢失更新竞态
         let _guard = self.state_mutex.lock().await;
         let discovered = self.discovered_services.load_full();
@@ -191,7 +199,12 @@ impl Gateway {
             let default_paths = default_paths_owned
                 .as_ref()
                 .map(|(c, k)| (c.as_str(), k.as_str()));
-            try_build_state(&config_for_build, &discovered_for_build, default_paths)
+            try_build_state(
+                &config_for_build,
+                &discovered_for_build,
+                default_paths,
+                &prefetched,
+            )
         })
         .await;
 
@@ -281,6 +294,21 @@ impl Gateway {
 
     /// 按 [`ConfigEvent`] 细粒度增量应用配置变更
     pub async fn apply_config_events(&self, config: DynamicConfig, events: &[ConfigEvent]) {
+        let need_mcp = events.iter().any(|e| {
+            matches!(
+                e,
+                ConfigEvent::McpServiceUpserted(_)
+                    | ConfigEvent::McpServiceDeleted(_)
+                    | ConfigEvent::FullReload(_)
+            )
+        });
+        // 需要重建 MCP 维度时才预取远程 OpenAPI,且必须在持锁前完成
+        // (持锁拉取会让全部配置事件在锁上排队,见 prefetch_mcp_openapi)。
+        let prefetched = if need_mcp {
+            prefetch_mcp_openapi(&config).await
+        } else {
+            PrefetchedOpenapi::new()
+        };
         // 与 replace_discovered_services / apply_dynamic 串行,防丢失更新竞态
         let _guard = self.state_mutex.lock().await;
         let discovered = self.discovered_services.load_full();
@@ -307,14 +335,6 @@ impl Gateway {
                     | ConfigEvent::CertificateDeleted(_)
                     | ConfigEvent::DomainUpserted(_)
                     | ConfigEvent::DomainDeleted(_)
-                    | ConfigEvent::FullReload(_)
-            )
-        });
-        let need_mcp = events.iter().any(|e| {
-            matches!(
-                e,
-                ConfigEvent::McpServiceUpserted(_)
-                    | ConfigEvent::McpServiceDeleted(_)
                     | ConfigEvent::FullReload(_)
             )
         });
@@ -367,6 +387,7 @@ impl Gateway {
                 need_route,
                 need_tls,
                 need_mcp,
+                &prefetched,
             )
         })
         .await;
@@ -492,6 +513,12 @@ impl Gateway {
     /// 保证 (base_config, discovered_services, state) 三者始终出自同一份快照;
     /// 路由树构建在 `spawn_blocking` 中执行,避免阻塞 Pingora runtime worker 线程。
     pub async fn replace_discovered_services(&self, services: HashSet<String>) {
+        // 远程 OpenAPI 预取须在持锁前完成:发现变更频繁(每次实例推送),
+        // 持锁拉取会让配置事件与后续发现更新全部排队(见 prefetch_mcp_openapi)。
+        let base_for_prefetch = self.base_config.load_full();
+        let prefetched = prefetch_mcp_openapi(&base_for_prefetch).await;
+        drop(base_for_prefetch);
+
         let _guard = self.state_mutex.lock().await;
         let base = self.base_config.load_full();
         let base_routes_count = base.routes.len();
@@ -505,7 +532,12 @@ impl Gateway {
             let default_paths = default_paths_owned
                 .as_ref()
                 .map(|(c, k)| (c.as_str(), k.as_str()));
-            try_build_state(&config_for_build, &services_clone, default_paths)
+            try_build_state(
+                &config_for_build,
+                &services_clone,
+                default_paths,
+                &prefetched,
+            )
         })
         .await;
 
