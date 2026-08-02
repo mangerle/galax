@@ -21,6 +21,20 @@ pub struct ParsedToolPair {
     pub route_meta: McpRouteMetaInfo,
 }
 
+/// 按最大字符数截断(字符边界安全,不破坏多字节 UTF-8)。
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    if s.len() <= max_chars {
+        return s;
+    }
+    let pos = s
+        .char_indices()
+        .take_while(|&(idx, _)| idx < max_chars)
+        .last()
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(0);
+    &s[..pos]
+}
+
 /// 净化工具名称,遵循 MCP 规范 `^[a-zA-Z0-9_-]{1,64}$`。
 pub fn sanitize_tool_name(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
@@ -51,13 +65,7 @@ pub fn sanitize_tool_name(raw: &str) -> String {
     };
 
     if res.len() > 64 {
-        let truncate_pos = res
-            .char_indices()
-            .take_while(|&(idx, _)| idx < 64)
-            .last()
-            .map(|(idx, ch)| idx + ch.len_utf8())
-            .unwrap_or(0);
-        res[..truncate_pos].trim_end_matches('_').to_string()
+        truncate_chars(&res, 64).trim_end_matches('_').to_string()
     } else {
         res
     }
@@ -204,7 +212,12 @@ pub fn parse_openapi(
             let mut final_name = sanitized_name.clone();
             let mut counter = 2;
             while used_names.contains(&final_name) {
-                final_name = format!("{}_{}", sanitized_name, counter);
+                // 去重后缀同样受 64 字符上限约束:64 字符基名直接追加 _N 会超限,
+                // 严格 MCP 校验器会拒绝 tools/list 载荷。按后缀长度预留基名余量
+                // (直接截断到 64 会把后缀截掉、回到原基名,造成死循环)。
+                let suffix = format!("_{counter}");
+                let base = truncate_chars(&sanitized_name, 64usize.saturating_sub(suffix.len()));
+                final_name = format!("{base}{suffix}");
                 counter += 1;
             }
             used_names.insert(final_name.clone());
@@ -411,6 +424,14 @@ fn ingest_body_schema(
             let is_required = req_fields.contains(&name);
             // x-gateway-raw-body 扩展:该字段值整体作为请求体(不包一层对象)
             let raw_body = matches!(sub.get("x-gateway-raw-body"), Some(Value::Bool(true)));
+            // 内部路由元数据扩展键不得泄漏进客户端可见的 inputSchema:
+            // 它是网关数据面指令,客户端无需感知(泄漏会让客户端看到非规范字段)。
+            let mut sub = sub;
+            if raw_body {
+                if let Some(obj) = sub.as_object_mut() {
+                    obj.remove("x-gateway-raw-body");
+                }
+            }
             params_mapping.push(ParamMapping {
                 name: name.clone(),
                 location: ParamLocation::Body,
@@ -732,5 +753,83 @@ paths:
         assert_eq!(tools.len(), 2);
         assert_eq!(tools[0].protocol_tool.name, "get_pet");
         assert_eq!(tools[1].protocol_tool.name, "get_pet_2");
+    }
+
+    /// 回归:去重后缀不得使工具名超过 64 字符 MCP 上限
+    /// (64 字符基名直接追加 _N 会超限,严格校验器拒绝 tools/list 载荷)。
+    #[test]
+    fn test_deduplicate_suffix_respects_64_char_limit() {
+        // 两个净化后同为 64 字符的 operationId(仅大小写差异)
+        let base = "a".repeat(64);
+        let spec = format!(
+            r#"
+openapi: "3.0.0"
+paths:
+  /p1:
+    get:
+      operationId: "{base}"
+  /p2:
+    get:
+      operationId: "{}"
+"#,
+            "A".repeat(64)
+        );
+        let tools = parse_openapi(&spec, &[], &[]).expect("解析应成功");
+        assert_eq!(tools.len(), 2);
+        for t in &tools {
+            let name = t.protocol_tool.name.as_ref();
+            assert!(
+                name.len() <= 64 && !name.is_empty(),
+                "工具名 [{}] 超过 64 字符上限",
+                name
+            );
+        }
+        // 两个名字必须不同(去重生效)
+        assert_ne!(tools[0].protocol_tool.name, tools[1].protocol_tool.name);
+    }
+
+    /// 回归:内部扩展键 x-gateway-raw-body 不得泄漏进客户端可见的 inputSchema。
+    #[test]
+    fn test_raw_body_extension_not_leaked_into_input_schema() {
+        let spec = r#"
+openapi: "3.0.0"
+paths:
+  /tags:
+    post:
+      operationId: createTags
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                body:
+                  type: array
+                  items:
+                    type: string
+                  x-gateway-raw-body: true
+      responses:
+        '200':
+          description: ok
+"#;
+        let tools = parse_openapi(spec, &[], &[]).expect("解析应成功");
+        let schema = &tools[0].route_meta.input_schema;
+        assert!(
+            schema
+                .properties
+                .get("body")
+                .and_then(|v| v.get("x-gateway-raw-body"))
+                .is_none(),
+            "inputSchema 不得包含内部扩展键 x-gateway-raw-body"
+        );
+        // 路由元数据仍保留 raw_body 语义(数据面转发依赖)
+        assert!(
+            tools[0]
+                .route_meta
+                .params_mapping
+                .iter()
+                .any(|p| p.name == "body" && p.raw_body)
+        );
     }
 }
