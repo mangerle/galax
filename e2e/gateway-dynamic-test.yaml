@@ -1,0 +1,33 @@
+# e2e 测试:File 动态配置(干净基线)
+# 热更新测试方法:修改本文件后 mv 原子替换(项目 watcher 建议),网关 ~300ms 内生效。
+routes:
+  - id: "file-route"
+    uri: "lb://svc-file"
+    predicates:
+      path:
+        - "/file/**"
+    strip_prefix: 1
+
+global_plugins:
+  - name: "Header"
+    args:
+      rules:
+        - action: add
+          target: response
+          name: X-Gateway
+          value: "Galax-File"
+    order: -100
+
+services:
+  svc-file:
+    lb_policy: "round_robin"
+
+discovery_sources:
+  - type: "Static"
+    id: "static-file"
+    services:
+      svc-file:
+        - ip: "127.0.0.1"
+          port: 18082
+        - ip: "127.0.0.1"
+          port: 18083
