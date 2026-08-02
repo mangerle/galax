@@ -252,6 +252,22 @@ fn build_tool_pair(
             log::warn!("参数条目缺少 name 字段,已跳过该参数: tool={}", tool_name);
             continue;
         };
+        // Swagger 2.0 的 in: body 参数:整个 schema 即请求体(不包一层 name),
+        // 语义等价 OAS3 requestBody。必须在 location 匹配前处理——否则落入
+        // _ => continue 被静默丢弃,POST 工具向上游转发空请求体(残缺请求)。
+        if param.in_location.as_deref() == Some("body") {
+            if let Some(schema) = &param.schema {
+                ingest_body_schema(
+                    spec,
+                    schema,
+                    &mut visited,
+                    &mut properties,
+                    &mut required,
+                    &mut params_mapping,
+                );
+            }
+            continue;
+        }
         let location = match param.in_location.as_deref() {
             Some("path") => ParamLocation::Path,
             Some("query") => ParamLocation::Query,
@@ -300,56 +316,14 @@ fn build_tool_pair(
             .and_then(|c| c.get("application/json").or_else(|| c.values().next()));
         if let Some(media) = media {
             if let Some(schema) = &media.schema {
-                let schema_val = schema.clone();
-                let resolved = resolve_schema(spec, &schema_val, &mut visited, 0);
-                if let Some(props) = resolved
-                    .get("properties")
-                    .and_then(|v| v.as_object())
-                    .cloned()
-                {
-                    let req_fields: HashSet<String> = resolved
-                        .get("required")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for (name, sub) in props {
-                        // 防重:若参数名已在 Path/Query/Header 参数中出现过,说明参数已归属于 URI/Header,不重复往 Body 位置映射
-                        if params_mapping.iter().any(|p| p.name == name) {
-                            continue;
-                        }
-                        let is_required = req_fields.contains(&name);
-                        // x-gateway-raw-body 扩展:该字段值整体作为请求体(不包一层对象)
-                        let raw_body =
-                            matches!(sub.get("x-gateway-raw-body"), Some(Value::Bool(true)));
-                        params_mapping.push(ParamMapping {
-                            name: name.clone(),
-                            location: ParamLocation::Body,
-                            required: is_required,
-                            raw_body,
-                        });
-                        properties.insert(name.clone(), sub);
-                        if is_required {
-                            required.push(name.clone());
-                        }
-                    }
-                } else if !resolved.is_null() {
-                    // 顶层非 object 类型(如 array 或 标量):统一包装为 "body" 字段 (§3.20),
-                    // raw_body=true 使该字段值整体作为请求体(数组/原始 JSON 不再包一层)
-                    if !params_mapping.iter().any(|p| p.name == "body") {
-                        params_mapping.push(ParamMapping {
-                            name: "body".to_string(),
-                            location: ParamLocation::Body,
-                            required: true,
-                            raw_body: true,
-                        });
-                        properties.insert("body".to_string(), resolved);
-                        required.push("body".to_string());
-                    }
-                }
+                ingest_body_schema(
+                    spec,
+                    schema,
+                    &mut visited,
+                    &mut properties,
+                    &mut required,
+                    &mut params_mapping,
+                );
             }
         }
     }
@@ -398,6 +372,69 @@ fn build_tool_pair(
     ParsedToolPair {
         protocol_tool,
         route_meta,
+    }
+}
+
+/// 把 body schema 装载为 Body 位参数:顶层 `properties` 逐个铺开为独立参数,
+/// 非对象类型(数组/标量)整体包装为 raw_body 的 `body` 字段(§3.20)。
+///
+/// OAS3 `requestBody` 与 Swagger 2.0 `in: body` 参数共用同一装载语义,
+/// 保证两种规范的 tools/call 转发行为一致。
+fn ingest_body_schema(
+    spec: &OpenApiSpec,
+    schema: &Value,
+    visited: &mut HashSet<String>,
+    properties: &mut Map<String, Value>,
+    required: &mut Vec<String>,
+    params_mapping: &mut Vec<ParamMapping>,
+) {
+    let resolved = resolve_schema(spec, schema, visited, 0);
+    if let Some(props) = resolved
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .cloned()
+    {
+        let req_fields: HashSet<String> = resolved
+            .get("required")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (name, sub) in props {
+            // 防重:若参数名已在 Path/Query/Header 参数中出现过,说明参数已归属于 URI/Header,不重复往 Body 位置映射
+            if params_mapping.iter().any(|p| p.name == name) {
+                continue;
+            }
+            let is_required = req_fields.contains(&name);
+            // x-gateway-raw-body 扩展:该字段值整体作为请求体(不包一层对象)
+            let raw_body = matches!(sub.get("x-gateway-raw-body"), Some(Value::Bool(true)));
+            params_mapping.push(ParamMapping {
+                name: name.clone(),
+                location: ParamLocation::Body,
+                required: is_required,
+                raw_body,
+            });
+            properties.insert(name.clone(), sub);
+            if is_required {
+                required.push(name.clone());
+            }
+        }
+    } else if !resolved.is_null() {
+        // 顶层非 object 类型(如 array 或 标量):统一包装为 "body" 字段 (§3.20),
+        // raw_body=true 使该字段值整体作为请求体(数组/原始 JSON 不再包一层)
+        if !params_mapping.iter().any(|p| p.name == "body") {
+            params_mapping.push(ParamMapping {
+                name: "body".to_string(),
+                location: ParamLocation::Body,
+                required: true,
+                raw_body: true,
+            });
+            properties.insert("body".to_string(), resolved);
+            required.push("body".to_string());
+        }
     }
 }
 
@@ -606,6 +643,54 @@ components:
         assert_eq!(meta.params_mapping[0].name, "petId");
         assert_eq!(meta.params_mapping[0].location, ParamLocation::Path);
         assert!(meta.params_mapping[0].required);
+    }
+
+    #[test]
+    fn swagger2_in_body_parameter_maps_to_body_location() {
+        // 回归:Swagger 2.0 的 in: body 参数曾落入 _ => continue 被静默丢弃,
+        // POST 工具向上游转发空请求体(残缺请求)。
+        let spec = r##"
+swagger: "2.0"
+info:
+  title: petstore
+  version: "1.0"
+paths:
+  /pet:
+    post:
+      operationId: addPet
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/Pet"
+definitions:
+  Pet:
+    type: object
+    required:
+      - name
+    properties:
+      name:
+        type: string
+      status:
+        type: string
+"##;
+        let tools = parse_openapi(spec, &[], &[]).expect("Swagger 2.0 规范应解析成功");
+        assert_eq!(tools.len(), 1);
+        let meta = &tools[0].route_meta;
+        assert_eq!(meta.method, Method::POST);
+        let body_params: Vec<_> = meta
+            .params_mapping
+            .iter()
+            .filter(|p| p.location == ParamLocation::Body)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(body_params, vec!["name", "status"]);
+        assert!(
+            meta.params_mapping
+                .iter()
+                .any(|p| p.name == "name" && p.required)
+        );
     }
 
     #[test]
