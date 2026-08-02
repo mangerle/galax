@@ -87,9 +87,13 @@ impl DiscoveryClient for NacosDiscoveryClient {
             .await
             .map_err(|e| anyhow::anyhow!("Nacos 拉取实例失败: {:?}", e))?;
 
+        // 与推送回调(NacosListener::event)同一过滤口径:enabled + healthy。
+        // select_instances 的 healthy_only 参数依赖 SDK 侧语义,显式过滤保证
+        // 拉取与推送两条路径的实例集合一致——口径不一致时 update_instances
+        // 会在两条路径间来回翻转(抖动)。
         let res = instances
             .into_iter()
-            .filter(|inst| inst.enabled)
+            .filter(|inst| inst.enabled && inst.healthy)
             .filter_map(|inst| map_nacos_instance(inst, service_name, &self.group_name))
             .collect();
 
@@ -299,7 +303,12 @@ fn map_nacos_instance(
         ip: inst.ip,
         port,
         metadata: inst.metadata,
-        weight: (inst.weight * 100.0) as u32,
+        // 权重比例:Nacos 权重为 f64 0..100(默认 1.0),网关权重为 u32
+        // (Static 默认 100)。×100 使两源默认值对齐(Nacos 1.0 ↔ Static 100),
+        // 混合源加权时默认配置下的流量比例即符合直觉;round 而非截断,
+        // 消除 f64 乘法的小数截断误差。Nacos 权重上限 100.0 映射为 10000,
+        // 与 Static 显式配置 10000 等价(权重本质是相对比例,两源均可达到)。
+        weight: (inst.weight * 100.0).round() as u32,
         active_conns: Default::default(),
     })
 }
