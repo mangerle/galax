@@ -58,9 +58,12 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/setup/init", post(setup_init_handler))
         .route("/session/login", post(login_handler));
 
-    // 用户管理与证书管理路由:需 admin 角色。
+    // 用户管理、证书管理与服务发现源路由:需 admin 角色。
     // 证书含 TLS 私钥,属最敏感资源,即使普通 user 角色也不得读取;
     // 且 cert 字段若被当作文件路径读取会构成任意文件存在性 oracle。
+    // 发现源定义「实例数据从哪里来」:user 角色可改写 server_addr/username/
+    // password 即构成实例投毒(Nacos 指向攻击者控制端,流量被劫持)或凭据
+    // 破坏(注册中心故障),与证书同级的基础设施敏感配置,必须收归 admin。
     let admin_router = Router::new()
         .route("/users", get(list_users).post(create_user))
         .route("/users/:username", put(update_user).delete(delete_user))
@@ -69,6 +72,14 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             get(get_tls_certificates).post(create_tls_certificate),
         )
         .route("/tls-certificates/:id", delete(delete_tls_certificate))
+        .route(
+            "/discovery-sources",
+            get(list_discovery_sources).post(create_discovery_source),
+        )
+        .route(
+            "/discovery-sources/:id",
+            put(update_discovery_source).delete(delete_discovery_source),
+        )
         .route("/system/info", get(system_info_handler))
         .route("/system/metrics", get(metrics_handler))
         .layer(from_fn_with_state(state.clone(), require_admin));
@@ -83,14 +94,6 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/routes/:id/plugins/:name", put(update_route_plugin))
         .route("/services", get(get_services))
         .route("/services/:name", put(update_service_config))
-        .route(
-            "/discovery-sources",
-            get(list_discovery_sources).post(create_discovery_source),
-        )
-        .route(
-            "/discovery-sources/:id",
-            put(update_discovery_source).delete(delete_discovery_source),
-        )
         .route("/global-plugins", get(get_global_plugins))
         .route("/global-plugins/:name", put(update_global_plugin))
         .route("/domains", get(get_domains).post(create_domain))
