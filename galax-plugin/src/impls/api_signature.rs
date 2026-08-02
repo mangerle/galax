@@ -213,7 +213,15 @@ impl GatewayPlugin for ApiSignaturePlugin {
         mac.update(b"\n");
         mac.update(sign_path.as_bytes());
         mac.update(b"\n");
-        mac.update(req_uri.query().unwrap_or("").as_bytes());
+        // query 同样以客户端实际发送的原始值为准:ApiKey/Jwt 的凭证剥离
+        // (hide_credentials)会移除 query 中的凭证参数,若本插件排在其后,
+        // 当前 query 已与客户端签名时的材料不一致,必现 401。剥离插件在
+        // 动手前快照原始 query 到 ctx.original_query(见 GatewayCtx)。
+        let sign_query = ctx
+            .original_query
+            .as_deref()
+            .unwrap_or(req_uri.query().unwrap_or(""));
+        mac.update(sign_query.as_bytes());
         if let Some(h) = body_sha256 {
             mac.update(b"\n");
             mac.update(h.as_bytes());

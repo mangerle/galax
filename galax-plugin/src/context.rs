@@ -58,6 +58,13 @@ pub struct GatewayCtx {
     /// 上签名必验失败(见 ApiSignature 插件)。仅当路由声明了改写时填充,其余
     /// 请求保持 None(零额外分配),插件侧回落到当前路径。
     pub original_path: Option<String>,
+
+    /// query 凭证剥离(ApiKey/Jwt 的 hide_credentials)发生前的原始 query 串。
+    /// 签名类插件(ApiSignature)的验签材料必须基于**客户端实际发送的 query**——
+    /// 剥离发生在插件链内部且顺序不定,ApiSignature 排在剥离插件之后时,
+    /// 当前 query 已缺失凭证参数,验签必失败。剥离插件在动手前快照一次,
+    /// 签名插件优先使用快照。仅剥离发生时填充,其余请求保持 None。
+    pub original_query: Option<String>,
 }
 
 impl GatewayCtx {

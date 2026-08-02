@@ -176,18 +176,24 @@ fn parse_query_value<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
 
 /// 从 query 串中剔除指定参数(凭证剥离用),返回剔除后的 query 串;
 /// 无匹配参数时返回 None(调用方保持原 URI 零改动)。
+///
+/// **按原始字节剔除,不整体重编码**:form_urlencoded 解析+Serializer 重建
+/// 会改变其余参数的字节(空格→+、编码往返),与同路由签名类插件的验签
+/// 材料(客户端原始 query)不一致。仅按 '&' 切分、删除匹配 key 的 pair,
+/// 其余字节原样保留。
 fn strip_query_params(query: &str, names: &[String]) -> Option<String> {
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    let mut kept: Vec<&str> = Vec::new();
     let mut removed_any = false;
-    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-        if names.iter().any(|n| n.as_str() == k.as_ref()) {
+    for pair in query.split('&') {
+        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        if names.iter().any(|n| n.as_str() == key) {
             removed_any = true;
-        } else {
-            serializer.append_pair(&k, &v);
+        } else if !pair.is_empty() {
+            kept.push(pair);
         }
     }
     if removed_any {
-        Some(serializer.finish())
+        Some(kept.join("&"))
     } else {
         None
     }
@@ -244,6 +250,10 @@ impl GatewayPlugin for ApiKeyPlugin {
                 ApiKeySource::Query => {
                     let uri = session.req_header().uri.clone();
                     if let Some(query) = uri.query() {
+                        // 快照剥离前的原始 query:同路由签名类插件(ApiSignature)
+                        // 的验签材料是客户端实际发送的 query,剥离后当前值已
+                        // 缺失凭证参数(见 GatewayCtx::original_query)。
+                        ctx.original_query.get_or_insert_with(|| query.to_string());
                         if let Some(filtered) = strip_query_params(query, &self.query_names) {
                             if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
                                 session.req_header_mut().set_uri(new_uri);
@@ -321,9 +331,11 @@ mod tests {
     #[test]
     fn test_strip_query_params() {
         let names = vec!["api_key".to_string(), "apikey".to_string()];
+        // 其余参数必须保留原始字节(不整体重编码——重编码会改变签名类
+        // 插件的验签材料)
         assert_eq!(
             strip_query_params("api_key=secret&foo=bar%20baz", &names).as_deref(),
-            Some("foo=bar+baz")
+            Some("foo=bar%20baz")
         );
         // 无凭证参数:返回 None(调用方保持原 URI 零改动)
         assert_eq!(strip_query_params("foo=bar", &names), None);
@@ -331,6 +343,11 @@ mod tests {
         assert_eq!(
             strip_query_params("api_key=secret", &names).as_deref(),
             Some("")
+        );
+        // 仅 key 匹配才剔除(值含 '=' 不误伤)
+        assert_eq!(
+            strip_query_params("api_key=a=b&keep=1", &names).as_deref(),
+            Some("keep=1")
         );
     }
 

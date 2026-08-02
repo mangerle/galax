@@ -516,11 +516,35 @@ impl Gateway {
         // 远程 OpenAPI 预取须在持锁前完成:发现变更频繁(每次实例推送),
         // 持锁拉取会让配置事件与后续发现更新全部排队(见 prefetch_mcp_openapi)。
         let base_for_prefetch = self.base_config.load_full();
-        let prefetched = prefetch_mcp_openapi(&base_for_prefetch).await;
-        drop(base_for_prefetch);
+        let mut prefetched = prefetch_mcp_openapi(&base_for_prefetch).await;
 
         let _guard = self.state_mutex.lock().await;
         let base = self.base_config.load_full();
+        // 预取快照与锁内 base 的一致性校验:预取在锁外耗时(最长 30s),
+        // 期间 apply_dynamic/apply_config_events 可能完成一次配置更新——
+        // 同 id 远程服务的 URL/include/exclude 已变时,消费旧快照的解析
+        // 结果会让工具表使用过期数据(自愈要等一轮刷新);新增的远程服务
+        // id 不在预取表,构建会走锁内现场拉取(让「持锁 N×30s」在竞态窗口
+        // 回归)。剔除配置已变的 id,构建回退现场拉取(罕见窗口,正确性
+        // 优先;apply_dynamic/apply_config_events 预取与构建用同一 config
+        // 对象,无此窗口)。
+        for svc in &base.mcp_services {
+            if !svc.enabled {
+                continue;
+            }
+            let unchanged = base_for_prefetch
+                .mcp_services
+                .iter()
+                .find(|s| s.id == svc.id)
+                .is_some_and(|s| s.openapi == svc.openapi);
+            if !unchanged && prefetched.remove(&svc.id).is_some() {
+                log::warn!(
+                    "MCP 服务 [{}] 的 OpenAPI 配置在预取期间已变更,丢弃过期预取结果,锁内现场拉取",
+                    svc.id
+                );
+            }
+        }
+        drop(base_for_prefetch);
         let base_routes_count = base.routes.len();
         let discovered_count = services.len();
 

@@ -123,7 +123,7 @@ impl JwtPlugin {
 
     /// 验证通过后按配置剥离凭证(默认剥离):Header 来源移除凭证头,
     /// Query 来源从 URI 剔除 token 参数。剥离只发生在验签通过之后。
-    fn strip_credentials(&self, session: &mut Session, source: &TokenSource) {
+    fn strip_credentials(&self, session: &mut Session, ctx: &mut GatewayCtx, source: &TokenSource) {
         if !self.hide_credentials {
             return;
         }
@@ -140,6 +140,9 @@ impl JwtPlugin {
                 };
                 let uri = session.req_header().uri.clone();
                 if let Some(query) = uri.query() {
+                    // 快照剥离前的原始 query:同路由签名类插件(ApiSignature)
+                    // 的验签材料是客户端实际发送的 query(见 GatewayCtx::original_query)。
+                    ctx.original_query.get_or_insert_with(|| query.to_string());
                     if let Some(filtered) = strip_query_param(query, name) {
                         if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
                             session.req_header_mut().set_uri(new_uri);
@@ -160,7 +163,7 @@ impl GatewayPlugin for JwtPlugin {
     async fn request_filter(
         &self,
         session: &mut Session,
-        _ctx: &mut GatewayCtx,
+        ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         // 1. 提取 token:header 优先,header 缺失再查 query(若配置)
         let (token, source) = match extract_token(
@@ -186,7 +189,7 @@ impl GatewayPlugin for JwtPlugin {
                 log::warn!("Jwt 插件拦截: {}", msg);
                 return Ok(PluginAction::reject(401, "Unauthorized", &msg));
             }
-            self.strip_credentials(session, &source);
+            self.strip_credentials(session, ctx, &source);
             return Ok(PluginAction::Continue);
         }
 
@@ -200,7 +203,7 @@ impl GatewayPlugin for JwtPlugin {
             }
         };
 
-        self.strip_credentials(session, &source);
+        self.strip_credentials(session, ctx, &source);
 
         // 3. 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
         for (claim_name, header_name) in &self.inject_claims {
@@ -350,18 +353,22 @@ fn extract_token(
 
 /// 从 query 串中剔除指定参数(凭证剥离用),返回剔除后的 query 串;
 /// 无匹配参数时返回 None(调用方保持原 URI 零改动)。
+///
+/// **按原始字节剔除,不整体重编码**(同 ApiKey 插件):Serializer 重建会改变
+/// 其余参数的字节,与同路由签名类插件的验签材料不一致。
 fn strip_query_param(query: &str, name: &str) -> Option<String> {
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    let mut kept: Vec<&str> = Vec::new();
     let mut removed_any = false;
-    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-        if k == name {
+    for pair in query.split('&') {
+        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+        if key == name {
             removed_any = true;
-        } else {
-            serializer.append_pair(&k, &v);
+        } else if !pair.is_empty() {
+            kept.push(pair);
         }
     }
     if removed_any {
-        Some(serializer.finish())
+        Some(kept.join("&"))
     } else {
         None
     }
@@ -606,12 +613,14 @@ mod tests {
         assert_eq!(parse_query_value("a=1", "token"), None);
     }
 
-    /// 回归:query 凭证剥离只剔除 token 参数,保留其余参数,编码往返无损。
+    /// 回归:query 凭证剥离只剔除 token 参数,其余参数**按原始字节保留**
+    /// (不整体重编码——重编码会改变签名类插件的验签材料)。
     #[test]
     fn test_strip_query_param() {
         assert_eq!(
             strip_query_param("token=abc&foo=bar%20baz", "token").as_deref(),
-            Some("foo=bar+baz")
+            Some("foo=bar%20baz"),
+            "其余参数必须保留原始字节(不重编码)"
         );
         assert_eq!(strip_query_param("foo=bar", "token"), None);
         assert_eq!(strip_query_param("token=abc", "token").as_deref(), Some(""));
