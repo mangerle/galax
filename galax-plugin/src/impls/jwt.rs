@@ -50,6 +50,15 @@ pub struct JwtConfig {
     /// 注入前会先清除客户端可能伪造的同名头,防下游被欺骗。
     #[serde(default)]
     pub inject_claims: Option<HashMap<String, String>>,
+    /// 验证通过后是否从请求中剥离凭证(默认 `true`,与 ApiKey/BasicAuth 对齐):
+    /// `Authorization: Bearer <token>` 或 query 中的 token 原样转发上游会进入
+    /// 上游访问日志,且上游可能误用网关侧凭证。
+    #[serde(default = "default_true")]
+    pub hide_credentials: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub struct JwtPlugin {
@@ -60,6 +69,13 @@ pub struct JwtPlugin {
     query_name: Option<String>,
     /// (claim 名, 下游 header 名),header 名已预解析
     inject_claims: Vec<(String, HeaderName)>,
+    hide_credentials: bool,
+}
+
+/// token 提取来源,凭证剥离按来源执行(Header 移除头,Query 剔除参数)。
+enum TokenSource {
+    Header,
+    Query,
 }
 
 impl JwtPlugin {
@@ -101,7 +117,37 @@ impl JwtPlugin {
             token_prefix: config.token_prefix.unwrap_or_else(|| "Bearer ".to_string()),
             query_name: config.query_name,
             inject_claims,
+            hide_credentials: config.hide_credentials,
         })
+    }
+
+    /// 验证通过后按配置剥离凭证(默认剥离):Header 来源移除凭证头,
+    /// Query 来源从 URI 剔除 token 参数。剥离只发生在验签通过之后。
+    fn strip_credentials(&self, session: &mut Session, source: &TokenSource) {
+        if !self.hide_credentials {
+            return;
+        }
+        match source {
+            TokenSource::Header => {
+                session
+                    .req_header_mut()
+                    .headers
+                    .remove(self.header_name.as_str());
+            }
+            TokenSource::Query => {
+                let Some(name) = &self.query_name else {
+                    return;
+                };
+                let uri = session.req_header().uri.clone();
+                if let Some(query) = uri.query() {
+                    if let Some(filtered) = strip_query_param(query, name) {
+                        if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
+                            session.req_header_mut().set_uri(new_uri);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -117,13 +163,13 @@ impl GatewayPlugin for JwtPlugin {
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         // 1. 提取 token:header 优先,header 缺失再查 query(若配置)
-        let token = match extract_token(
+        let (token, source) = match extract_token(
             session,
             &self.header_name,
             &self.token_prefix,
             &self.query_name,
         ) {
-            Some(t) => t,
+            Some(v) => v,
             None => {
                 log::warn!("Jwt 插件拦截: 未提供 JWT 凭证");
                 return Ok(PluginAction::reject(401, "Unauthorized", "缺少 JWT 凭证"));
@@ -140,6 +186,7 @@ impl GatewayPlugin for JwtPlugin {
                 log::warn!("Jwt 插件拦截: {}", msg);
                 return Ok(PluginAction::reject(401, "Unauthorized", &msg));
             }
+            self.strip_credentials(session, &source);
             return Ok(PluginAction::Continue);
         }
 
@@ -152,6 +199,8 @@ impl GatewayPlugin for JwtPlugin {
                 return Ok(PluginAction::reject(401, "Unauthorized", &msg));
             }
         };
+
+        self.strip_credentials(session, &source);
 
         // 3. 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
         for (claim_name, header_name) in &self.inject_claims {
@@ -263,12 +312,13 @@ fn build_decoding_key(algorithm: Algorithm, config: &JwtConfig) -> anyhow::Resul
 }
 
 /// 从请求头(优先)或 query 参数提取 JWT。header 取值时剥离指定前缀(如 `Bearer `)。
+/// 返回 (token, 来源),供验签通过后的按来源凭证剥离使用。
 fn extract_token(
     session: &Session,
     header_name: &str,
     token_prefix: &str,
     query_name: &Option<String>,
-) -> Option<String> {
+) -> Option<(String, TokenSource)> {
     // header 优先
     if let Some(raw) = session
         .req_header()
@@ -284,7 +334,7 @@ fn extract_token(
             .unwrap_or(raw);
         let token = token.trim();
         if !token.is_empty() {
-            return Some(token.to_string());
+            return Some((token.to_string(), TokenSource::Header));
         }
     }
     // query 兜底(仅当配置了 query_name)
@@ -294,7 +344,44 @@ fn extract_token(
             .uri
             .query()
             .and_then(|q| parse_query_value(q, name))
+            .map(|v| (v, TokenSource::Query))
     })
+}
+
+/// 从 query 串中剔除指定参数(凭证剥离用),返回剔除后的 query 串;
+/// 无匹配参数时返回 None(调用方保持原 URI 零改动)。
+fn strip_query_param(query: &str, name: &str) -> Option<String> {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    let mut removed_any = false;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        if k == name {
+            removed_any = true;
+        } else {
+            serializer.append_pair(&k, &v);
+        }
+    }
+    if removed_any {
+        Some(serializer.finish())
+    } else {
+        None
+    }
+}
+
+/// 用新的 query 串重建 URI(保留原 scheme/authority/path;query 为空时去掉 '?')。
+/// 重建失败(理论不可达:原 URI 合法)返回 None,调用方保持原 URI。
+fn rebuild_uri_with_query(uri: &http::Uri, new_query: &str) -> Option<http::Uri> {
+    let mut parts = uri.clone().into_parts();
+    if let Some(pq) = parts.path_and_query {
+        let path = pq.path().to_string();
+        let pq_str = if new_query.is_empty() {
+            path
+        } else {
+            format!("{}?{}", path, new_query)
+        };
+        let pq: http::uri::PathAndQuery = pq_str.parse().ok()?;
+        parts.path_and_query = Some(pq);
+    }
+    http::Uri::from_parts(parts).ok()
 }
 
 /// 从 query string 中按名取值,并对值做 URL 解码(`+` -> 空格, `%xx` -> 字节)。
@@ -433,6 +520,7 @@ mod tests {
                     .into_iter()
                     .collect(),
             ),
+            hide_credentials: true,
         })
         .unwrap()
     }
@@ -471,6 +559,7 @@ mod tests {
             audience: None,
             leeway_seconds: Some(60),
             inject_claims: None,
+            hide_credentials: true,
         })
         .unwrap();
         let claims = json!({ "sub": "bob", "exp": now_secs() + 300 });
@@ -515,5 +604,28 @@ mod tests {
             Some("xyz".to_string())
         );
         assert_eq!(parse_query_value("a=1", "token"), None);
+    }
+
+    /// 回归:query 凭证剥离只剔除 token 参数,保留其余参数,编码往返无损。
+    #[test]
+    fn test_strip_query_param() {
+        assert_eq!(
+            strip_query_param("token=abc&foo=bar%20baz", "token").as_deref(),
+            Some("foo=bar+baz")
+        );
+        assert_eq!(strip_query_param("foo=bar", "token"), None);
+        assert_eq!(strip_query_param("token=abc", "token").as_deref(), Some(""));
+    }
+
+    /// 回归:token 剥离后的 URI 重建保留 scheme/authority/path。
+    #[test]
+    fn test_rebuild_uri_with_query_keeps_authority() {
+        let uri: http::Uri = "http://gw.example.com/pets?token=abc&status=ok"
+            .parse()
+            .unwrap();
+        let rebuilt = rebuild_uri_with_query(&uri, "status=ok").unwrap();
+        assert_eq!(rebuilt.to_string(), "http://gw.example.com/pets?status=ok");
+        let rebuilt = rebuild_uri_with_query(&uri, "").unwrap();
+        assert_eq!(rebuilt.to_string(), "http://gw.example.com/pets");
     }
 }
