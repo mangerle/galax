@@ -77,7 +77,11 @@ struct OpenApiSpec {
 
 #[derive(Debug, Deserialize)]
 struct Components {
+    #[serde(default)]
     schemas: HashMap<String, Value>,
+    /// OpenAPI 3 可复用的参数定义(`#/components/parameters/` 引用目标)。
+    #[serde(default)]
+    parameters: HashMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,13 +110,23 @@ struct Operation {
     request_body: Option<RequestBody>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 struct Parameter {
-    name: String,
-    #[serde(rename = "in")]
-    in_location: String,
+    /// 宽容解析:OpenAPI 3 允许参数条目为 `{"$ref": "#/components/parameters/X"}` 引用,
+    /// 若 name/in 为必填,单个引用条目会使整份规范反序列化失败,整个 MCP 服务
+    /// 退化为空工具表。此处放宽为 Option,引用条目在 [`resolve_parameter`] 解引用,
+    /// 缺失字段的条目跳过并告警,不阻塞其余工具生成。
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "in", default)]
+    in_location: Option<String>,
+    #[serde(rename = "$ref")]
+    ref_path: Option<String>,
+    #[serde(default)]
     required: Option<bool>,
+    #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
     schema: Option<Value>,
 }
 
@@ -224,10 +238,24 @@ fn build_tool_pair(
 
     // path 级 + operation 级参数:按 in 位置标注,递归解引用生成 inputSchema property
     for param in path_params.iter().chain(op.parameters.iter().flatten()) {
-        let location = match param.in_location.as_str() {
-            "path" => ParamLocation::Path,
-            "query" => ParamLocation::Query,
-            "header" => ParamLocation::Header,
+        // $ref 参数条目(OpenAPI 3 `#/components/parameters/`)解引用;
+        // 解引用失败仅跳过该参数并告警,不阻塞其余工具生成。
+        let Some(param) = resolve_parameter(spec, param) else {
+            log::warn!(
+                "参数 $ref 无法解析,已跳过该参数(不阻塞工具生成): tool={}",
+                tool_name
+            );
+            continue;
+        };
+        // 缺少 name / in 的畸形条目:跳过并告警(此前直接使整份规范解析失败)
+        let Some(param_name) = param.name.as_deref() else {
+            log::warn!("参数条目缺少 name 字段,已跳过该参数: tool={}", tool_name);
+            continue;
+        };
+        let location = match param.in_location.as_deref() {
+            Some("path") => ParamLocation::Path,
+            Some("query") => ParamLocation::Query,
+            Some("header") => ParamLocation::Header,
             _ => continue, // cookie 等不支持,跳过
         };
         // 防重按 (名, 位置) 判定:PathItem 级与 Operation 级同位置同名参数重复时才跳过;
@@ -235,13 +263,14 @@ fn build_tool_pair(
         // 此前按名去重会把后出现的 query 参数静默丢弃,其值无法传递。
         if params_mapping
             .iter()
-            .any(|p| p.name == param.name && p.location == location)
+            .any(|p| p.name == param_name && p.location == location)
         {
             continue;
         }
-        let is_required = param.required == Some(true) || param.in_location == "path";
+        let is_required =
+            param.required == Some(true) || param.in_location.as_deref() == Some("path");
         params_mapping.push(ParamMapping {
-            name: param.name.clone(),
+            name: param_name.to_string(),
             location,
             required: is_required,
             raw_body: false,
@@ -257,9 +286,9 @@ fn build_tool_pair(
                 obj.insert("description".to_string(), Value::String(desc.clone()));
             }
         }
-        properties.insert(param.name.clone(), resolved);
+        properties.insert(param_name.to_string(), resolved);
         if is_required {
-            required.push(param.name.clone());
+            required.push(param_name.to_string());
         }
     }
 
@@ -370,6 +399,24 @@ fn build_tool_pair(
         protocol_tool,
         route_meta,
     }
+}
+
+/// 解引用 `$ref` 参数条目(OpenAPI 3 `#/components/parameters/`)。
+///
+/// 非引用条目原样克隆返回;引用条目在 components.parameters 中查找并解析;
+/// 引用缺失或解析失败返回 `None`(调用方跳过该参数,不阻塞整份规范)。
+fn resolve_parameter(spec: &OpenApiSpec, param: &Parameter) -> Option<Parameter> {
+    let Some(ref_path) = param.ref_path.as_deref() else {
+        return Some(param.clone());
+    };
+    let name = ref_path
+        .strip_prefix("#/components/parameters/")
+        .unwrap_or(ref_path);
+    let raw = spec
+        .components
+        .as_ref()
+        .and_then(|c| c.parameters.get(name))?;
+    serde_json::from_value(raw.clone()).ok()
 }
 
 /// 按 `$ref` 路径查找原始 Schema Value。
@@ -528,6 +575,60 @@ paths:
         assert_eq!(sanitize_tool_name("getPetById"), "getPetById");
         assert_eq!(sanitize_tool_name("get.pet.by-id!"), "get_pet_by-id");
         assert_eq!(sanitize_tool_name("get_pet_by_id"), "get_pet_by_id");
+    }
+
+    #[test]
+    fn parse_with_ref_parameter_succeeds() {
+        // 回归:OpenAPI 3 的 $ref 参数条目曾使整份规范反序列化失败,
+        // MCP 服务以空工具表静默启动(见 Parameter 宽容解析注释)。
+        let spec = r##"
+openapi: "3.0.0"
+paths:
+  /pet/{petId}:
+    get:
+      operationId: getPetById
+      parameters:
+        - $ref: "#/components/parameters/PetId"
+components:
+  parameters:
+    PetId:
+      name: petId
+      in: path
+      required: true
+      schema:
+        type: integer
+"##;
+        let tools = parse_openapi(spec, &[], &[]).expect("含 $ref 参数的规范应解析成功");
+        assert_eq!(tools.len(), 1);
+        let meta = &tools[0].route_meta;
+        assert_eq!(meta.tool_name, "getPetById");
+        assert_eq!(meta.params_mapping.len(), 1);
+        assert_eq!(meta.params_mapping[0].name, "petId");
+        assert_eq!(meta.params_mapping[0].location, ParamLocation::Path);
+        assert!(meta.params_mapping[0].required);
+    }
+
+    #[test]
+    fn parse_with_unresolvable_ref_parameter_skips_only_that_param() {
+        // 引用缺失:跳过该参数并告警,其余工具/参数不受影响
+        let spec = r##"
+openapi: "3.0.0"
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      parameters:
+        - $ref: "#/components/parameters/Missing"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+"##;
+        let tools = parse_openapi(spec, &[], &[]).expect("不可解析的 $ref 不应使整体解析失败");
+        assert_eq!(tools.len(), 1);
+        let meta = &tools[0].route_meta;
+        assert_eq!(meta.params_mapping.len(), 1);
+        assert_eq!(meta.params_mapping[0].name, "limit");
     }
 
     #[test]
