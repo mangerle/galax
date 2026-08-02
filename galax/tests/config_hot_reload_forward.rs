@@ -88,6 +88,7 @@ dynamic_config:
 ";
 
 /// MCP 服务使用的极简 OpenAPI 规范(本地文件),供 `build_mcp_registry` 解析生成工具表。
+/// 含 GET(基线)与带 body 参数的 POST(tools/call 转发回归验证)。
 const MINIMAL_OPENAPI: &str = "\
 openapi: 3.0.0
 info:
@@ -97,6 +98,20 @@ paths:
   /echo:
     get:
       operationId: echoGet
+      responses:
+        '200':
+          description: ok
+    post:
+      operationId: echoPost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                msg:
+                  type: string
       responses:
         '200':
           description: ok
@@ -163,26 +178,30 @@ fn spawn_echo(listener: TcpListener, tag: &'static str) {
 }
 
 async fn handle_echo(sock: &mut tokio::net::TcpStream, tag: &str) -> Result<()> {
-    // 只读到请求头结束(\r\n\r\n),丢弃 body
+    // 读到请求头结束(\r\n\r\n),随后按 Content-Length 读完请求体;
+    // MCP tools/call 转发回归测试断言上游收到改写后的 body。
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
-    loop {
+    let header_end = loop {
         let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut tmp))
             .await
             .unwrap_or(Ok(0))?;
         if n == 0 {
-            break;
+            break None;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(pos + 4);
         }
         if buf.len() > 65536 {
-            break;
+            break None;
         }
-    }
-    let req = String::from_utf8_lossy(&buf);
-    let path = req
+    };
+    let Some(header_end) = header_end else {
+        return Ok(());
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let path = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
@@ -192,7 +211,37 @@ async fn handle_echo(sock: &mut tokio::net::TcpStream, tag: &str) -> Result<()> 
         // 比返回 503 更可靠:不依赖 pingora HttpHealthCheck 的状态码判定口径。
         return Ok(());
     }
-    let body = format!("echo-{}", tag);
+    // 按 Content-Length 读完请求体(请求头可能已携带部分 body 字节)
+    let content_length = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    while buf.len().saturating_sub(header_end) < content_length {
+        let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut tmp))
+            .await
+            .unwrap_or(Ok(0))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > 65536 + content_length {
+            break;
+        }
+    }
+    let req_body = String::from_utf8_lossy(
+        &buf[header_end..header_end + content_length.min(buf.len() - header_end)],
+    )
+    .to_string();
+    // body 非空时回显(供 MCP 转发断言),空 body 保持历史格式不变
+    let body = if req_body.is_empty() {
+        format!("echo-{}", tag)
+    } else {
+        format!("echo-{}|{}", tag, req_body)
+    };
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -221,6 +270,40 @@ async fn http_get(url: &str) -> Result<Resp> {
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
         path, host, port
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp))
+            .await
+            .unwrap_or(Ok(0))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > 1024 * 1024 {
+            break;
+        }
+    }
+    parse_resp(&buf)
+}
+
+async fn http_post(url: &str, body: &str) -> Result<Resp> {
+    let (host, port, path) = parse_url(url)?;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .context("连接网关超时")??;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
+        host,
+        port,
+        body.len(),
+        body
     );
     stream.write_all(req.as_bytes()).await?;
     let mut buf = Vec::new();
@@ -1063,6 +1146,52 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
         },
     )
     .await?;
+
+    // MCP 数据面回归:tools/call 转发(改写后的请求体必须到达上游)。
+    // 回归背景:请求体在 request_filter 阶段被全量读取(JSON-RPC 解析),
+    // 若未开启 retry buffering,pingora 转发管道拿不到 body,上游收到
+    // Content-Length: N 却 0 字节 body,必现 504(历史 bug)。
+    println!("== [6.5/6] MCP tools/call 转发回归 ==");
+    {
+        // 小 body:Forward 成功,上游回显的 body 经 JSON-RPC envelope 返回
+        let mcp_base = env.gateway_base.clone();
+        let r = http_post(
+            &format!("{}/mcp-servers/echo", mcp_base),
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echoPost","arguments":{"msg":"hi"}}}"#,
+        )
+        .await?;
+        assert_eq!(
+            r.status, 200,
+            "tools/call 小 body 转发应返回 200,实际: {}\nbody={}",
+            r.status, r.body
+        );
+        assert!(
+            r.body.contains("echo-") && r.body.contains("|") && r.body.contains("msg"),
+            "JSON-RPC 响应应包含上游回显的改写请求体,实际 body: {}",
+            r.body
+        );
+    }
+    {
+        // >64KB body:pingora retry buffer(BODY_BUF_LIMIT=64KB)截断,
+        // 转发管道无法送达请求体,必须显式 413 而非挂到上游读超时(504)
+        let mcp_base = env.gateway_base.clone();
+        let big_msg = "x".repeat(70 * 1024);
+        let payload = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"echoPost","arguments":{{"msg":"{}"}}}}}}"#,
+            big_msg
+        );
+        let r = http_post(&format!("{}/mcp-servers/echo", mcp_base), &payload).await?;
+        assert_eq!(
+            r.status, 413,
+            ">64KB tools/call 应返回 413,实际: {}\nbody={}",
+            r.status, r.body
+        );
+        assert!(
+            r.body.contains("\"error\""),
+            "413 响应应为 JSON-RPC 错误体,实际 body: {}",
+            r.body
+        );
+    }
 
     // 删除:route_count -1(catch-all 收回)
     env.store.delete_mcp_service("echo").await?;

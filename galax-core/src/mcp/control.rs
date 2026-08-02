@@ -282,7 +282,7 @@ impl McpControlPlane {
             }
             DispatchOutcome::Error(err) => Self::respond_jsonrpc(session, ctx, &err, 200).await,
             DispatchOutcome::Accepted => Self::respond_accepted(session, ctx).await,
-            DispatchOutcome::Forward => Self::apply_forward_rewrite(session, ctx, state),
+            DispatchOutcome::Forward => Self::forward_with_body_guard(session, ctx, state).await,
         }
     }
 
@@ -487,7 +487,7 @@ impl McpControlPlane {
                 Self::respond_sse(session, ctx, session_registry, &sid, &err).await
             }
             DispatchOutcome::Accepted => Self::respond_accepted(session, ctx).await,
-            DispatchOutcome::Forward => Self::apply_forward_rewrite(session, ctx, state),
+            DispatchOutcome::Forward => Self::forward_with_body_guard(session, ctx, state).await,
         }
     }
 
@@ -544,6 +544,31 @@ impl McpControlPlane {
         Ok(false)
     }
 
+    /// Forward 前的请求体守卫:请求体超出 pingora 重试缓冲上限时显式 413。
+    ///
+    /// 请求体已在 [`Self::read_jsonrpc`] 中全量读取(JSON-RPC 解析必需),pingora
+    /// 转发阶段只能通过 retry buffer 把已读 body 重新注入请求体管道
+    /// (`request_body_filter`),该缓冲上限为 pingora-core 的 `BODY_BUF_LIMIT`
+    /// (64KB)。超出后缓冲截断,改写请求体永远无法送达上游——上游收到
+    /// `Content-Length: N` 却 0 字节 body,必现 504 挂起。此处显式拒绝,
+    /// 让客户端立刻得到明确错误,而不是等上游读超时。
+    async fn forward_with_body_guard(
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+        state: galax_mcp::McpCtx,
+    ) -> Result<bool> {
+        if session.retry_buffer_truncated() {
+            let err_resp = galax_mcp::JsonRpcError::new(
+                state.request_id.clone(),
+                galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
+                "请求体超过 64KB 转发缓冲上限,tools/call 转发暂不支持(控制面方法不受影响)",
+            );
+            let body = serde_json::to_string(&err_resp).unwrap_or_default();
+            return respond_mcp_short_circuit(session, ctx, 413, &body, None).await;
+        }
+        Self::apply_forward_rewrite(session, ctx, state)
+    }
+
     /// 读取并解析 JSON-RPC 请求体 (带 10MB 请求尺寸防护上限与 Batch 显式拒绝)
     async fn read_jsonrpc(
         session: &mut Session,
@@ -551,6 +576,11 @@ impl McpControlPlane {
         service_name: Option<String>,
         session_id: Option<String>,
     ) -> Result<Option<(galax_mcp::JsonRpcRequest, galax_mcp::McpCtx)>> {
+        // 必须在读取前开启 retry buffer:JSON-RPC 解析需要在 request_filter 阶段
+        // 全量读取请求体,而 pingora 转发阶段的 request_body_filter(改写体注入点)
+        // 只能拿到 retry buffer 捕获的 body。不开则 Forward 路径上游收到
+        // Content-Length: N 却 0 字节请求体,必现 504(见 forward_with_body_guard)。
+        session.enable_retry_buffering();
         let mut raw_body = Vec::new();
         let max_body_size = 10 * 1024 * 1024; // 10MB 请求体防 DoS 熔断 (§3.12)
 
