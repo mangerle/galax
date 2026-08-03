@@ -1,4 +1,6 @@
 use async_trait::async_trait;
+use http::HeaderValue;
+use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -91,6 +93,27 @@ impl GatewayPlugin for RequestIdPlugin {
             .map_err(|e| anyhow::anyhow!("RequestId 插件注入请求头失败: {:?}", e))?;
 
         Ok(PluginAction::Continue)
+    }
+
+    async fn response_filter(
+        &self,
+        session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<()> {
+        // 从请求头中读取 Request-ID(已由 request_filter 注入或沿用),
+        // 注入到响应头供客户端关联日志与客服工单。
+        if let Some(id) = session
+            .req_header()
+            .headers
+            .get(&self.header_name)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Ok(hv) = HeaderValue::from_str(id) {
+                upstream_response.insert_header(self.header_name.clone(), hv)?;
+            }
+        }
+        Ok(())
     }
 }
 
