@@ -374,11 +374,13 @@ async fn test_full_reload_syncs_discovery_sources() {
     let composite = Arc::new(galax_discovery::CompositeDiscoveryClient::new(vec![]));
     lb.set_discovery_client(composite.clone());
 
-    let mut config = DynamicConfig::default();
-    config.discovery_sources = vec![galax_common::DiscoveryConfig::Static {
-        id: "s1".to_string(),
-        services: HashMap::from([("svc-a".to_string(), vec![inst(18081)])]),
-    }];
+    let config = DynamicConfig {
+        discovery_sources: vec![galax_common::DiscoveryConfig::Static {
+            id: "s1".to_string(),
+            services: HashMap::from([("svc-a".to_string(), vec![inst(18081)])]),
+        }],
+        ..Default::default()
+    };
 
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
     gw.apply_dynamic(config.clone()).await;
