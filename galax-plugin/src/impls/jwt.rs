@@ -356,8 +356,8 @@ fn extract_token(
 /// **按原始字节剔除,不整体重编码**(同 ApiKey 插件):Serializer 重建会改变
 /// 其余参数的字节,与同路由签名类插件的验签材料不一致。
 ///
-/// key 比较与认证侧(percent_decode)同口径:percent-encoded 参数名
-/// (如 `?to%6Ben=xxx`)能通过认证,剥离侧也必须命中,否则凭证转发上游。
+/// key 比较与认证侧同口径:两侧均对 key 做 percent_decode 后再比较,
+/// percent-encoded 参数名(如 `?to%6Ben=xxx`)在认证与剥离两侧行为一致。
 fn strip_query_param(query: &str, name: &str) -> Option<String> {
     let mut kept: Vec<&str> = Vec::new();
     let mut removed_any = false;
@@ -380,10 +380,13 @@ fn strip_query_param(query: &str, name: &str) -> Option<String> {
 /// 从 query string 中按名取值,并对值做 URL 解码(`+` -> 空格, `%xx` -> 字节)。
 /// JWT 的 base64url 字符集本身不含需编码的字符,但客户端按标准仍可能
 /// percent 编码整个 query 值,不解码会导致「签名明明合法却校验必失败」。
+///
+/// key 同样做 percent-decode 后比较:与 `strip_query_param` 保持一致,
+/// 使 percent-encoded 参数名(如 `?to%6Ben=xxx`)在认证与剥离两侧行为统一。
 fn parse_query_value(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            if k == name {
+            if percent_decode(k) == name {
                 let v = percent_decode(v.trim());
                 if !v.is_empty() {
                     return Some(v);
