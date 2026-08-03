@@ -111,9 +111,11 @@ impl GatewayPlugin for BodySizeLimitPlugin {
                     ctx.response_body_bytes,
                     max
                 );
-                // 响应头已发出,无法改状态码;返回 ShortCircuit 让网关截断后续块并终止连接
+                // 响应头已发出,无法改状态码;返回 ShortCircuit 让网关截断后续块并终止连接。
+                // status/body/headers 字段被 handle_response_body_filter 忽略(实际使用
+                // ctx.upstream_status 记录指标),此处填 0 表示占位无意义。
                 return Ok(PluginAction::ShortCircuit {
-                    status: 502,
+                    status: 0,
                     body: String::new(),
                     headers: None,
                 });
