@@ -9,6 +9,7 @@ pub mod service;
 pub mod store;
 pub mod timeout;
 pub mod upstream;
+pub mod url_util;
 
 pub use config::{
     CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig, McpServiceConfig,

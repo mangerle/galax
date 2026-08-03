@@ -3,6 +3,7 @@ use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
 };
 use async_trait::async_trait;
+use galax_common::url_util::percent_decode;
 use http::HeaderValue;
 use http::header::HeaderName;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, errors::ErrorKind};
@@ -12,6 +13,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
+
+use super::rebuild_uri_with_query;
 
 /// JWT 插件配置。
 ///
@@ -374,23 +377,6 @@ fn strip_query_param(query: &str, name: &str) -> Option<String> {
     }
 }
 
-/// 用新的 query 串重建 URI(保留原 scheme/authority/path;query 为空时去掉 '?')。
-/// 重建失败(理论不可达:原 URI 合法)返回 None,调用方保持原 URI。
-fn rebuild_uri_with_query(uri: &http::Uri, new_query: &str) -> Option<http::Uri> {
-    let mut parts = uri.clone().into_parts();
-    if let Some(pq) = parts.path_and_query {
-        let path = pq.path().to_string();
-        let pq_str = if new_query.is_empty() {
-            path
-        } else {
-            format!("{}?{}", path, new_query)
-        };
-        let pq: http::uri::PathAndQuery = pq_str.parse().ok()?;
-        parts.path_and_query = Some(pq);
-    }
-    http::Uri::from_parts(parts).ok()
-}
-
 /// 从 query string 中按名取值,并对值做 URL 解码(`+` -> 空格, `%xx` -> 字节)。
 /// JWT 的 base64url 字符集本身不含需编码的字符,但客户端按标准仍可能
 /// percent 编码整个 query 值,不解码会导致「签名明明合法却校验必失败」。
@@ -406,44 +392,6 @@ fn parse_query_value(query: &str, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// URL 解码:`+` 转空格、`%xx` 转字节(UTF-8 非法时按字节 lossy 解码)。
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push(h << 4 | l);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// 忽略大小写的前缀剥离。

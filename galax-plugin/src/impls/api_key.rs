@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use super::rebuild_uri_with_query;
+
 fn default_true() -> bool {
     true
 }
@@ -207,23 +209,6 @@ fn strip_query_params(query: &str, names: &[String]) -> Option<String> {
     } else {
         None
     }
-}
-
-/// 用新的 query 串重建 URI(保留原 scheme/authority/path;query 为空时去掉 '?')。
-/// 重建失败(理论不可达:原 URI 合法)返回 None,调用方保持原 URI。
-fn rebuild_uri_with_query(uri: &http::Uri, new_query: &str) -> Option<http::Uri> {
-    let mut parts = uri.clone().into_parts();
-    if let Some(pq) = parts.path_and_query {
-        let path = pq.path().to_string();
-        let pq_str = if new_query.is_empty() {
-            path
-        } else {
-            format!("{}?{}", path, new_query)
-        };
-        let pq: http::uri::PathAndQuery = pq_str.parse().ok()?;
-        parts.path_and_query = Some(pq);
-    }
-    http::Uri::from_parts(parts).ok()
 }
 
 #[async_trait]

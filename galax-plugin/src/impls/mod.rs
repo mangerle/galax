@@ -33,3 +33,23 @@ pub use rate_limit::RateLimitPlugin;
 pub use redirect::RedirectPlugin;
 pub use request_id::RequestIdPlugin;
 pub use traffic_coloration::TrafficColorationPlugin;
+
+/// 用新的 query 串重建 URI(保留原 scheme/authority/path;query 为空时去掉 '?')。
+/// 重建失败(理论不可达:原 URI 合法)返回 None,调用方保持原 URI。
+///
+/// 提取到此处供 Jwt / ApiKey 等需要做 query 凭证剥离的插件共用,
+/// 消除此前在 `jwt.rs` 与 `api_key.rs` 各一份的重复实现。
+pub(super) fn rebuild_uri_with_query(uri: &http::Uri, new_query: &str) -> Option<http::Uri> {
+    let mut parts = uri.clone().into_parts();
+    if let Some(pq) = parts.path_and_query {
+        let path = pq.path().to_string();
+        let pq_str = if new_query.is_empty() {
+            path
+        } else {
+            format!("{}?{}", path, new_query)
+        };
+        let pq: http::uri::PathAndQuery = pq_str.parse().ok()?;
+        parts.path_and_query = Some(pq);
+    }
+    http::Uri::from_parts(parts).ok()
+}

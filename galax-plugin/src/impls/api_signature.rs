@@ -3,6 +3,7 @@ use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
 };
 use async_trait::async_trait;
+use galax_common::url_util::hex_val;
 use hmac::{Hmac, Mac};
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -25,18 +26,6 @@ fn require_header<'a>(
             log::warn!("ApiSignature 插件拦截: 缺少 [{}] 请求头", name);
             PluginAction::reject(401, "Unauthorized", missing_msg)
         })
-}
-
-/// 将单个 ASCII hex 字符解码为 nibble（0–15）。
-/// 大小写均支持，非法字符返回 None。
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// 提取并校验三个必填签名头:AppKey、签名、时间戳。缺失则返回 401 拦截动作。

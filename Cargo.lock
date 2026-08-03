@@ -1486,6 +1486,7 @@ dependencies = [
  "base64",
  "bytes",
  "dashmap",
+ "galax-common",
  "galax-discovery",
  "galax-mcp",
  "galax-router",

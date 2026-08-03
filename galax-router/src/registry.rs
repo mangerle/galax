@@ -380,49 +380,10 @@ fn parse_query_param(query_str: &str, target_name: &str) -> Option<String> {
             None => (pair, ""),
         };
         if k == target_name {
-            return Some(percent_decode_query(v));
+            return Some(galax_common::url_util::percent_decode(v));
         }
     }
     None
-}
-
-/// URL 解码 query 值:`+` 转空格、`%xx` 转字节(UTF-8 合法时按字符串处理,
-/// 非法编码回退为按字节 lossy 解码)。延迟到 Query 断言真正触发时才调用。
-fn percent_decode_query(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push(h << 4 | l);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
