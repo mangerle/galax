@@ -158,9 +158,11 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
                             if domains.iter().any(|d| d.contains('*')) {
                                 // 通配与精确并存:predicates.host 是 OR 语义,把精确值
                                 // 并入 domains 会丢失 AND 约束(任何子域都放行,安全边界
-                                // 无声扩大)。精确值转为 Regex 原样保留 AND 语义。
+                                // 无声扩大)。精确值转为 Regex 原样保留 AND 语义;
+                                // (?i)+可选端口与 host 谓词(剥端口、大小写不敏感)对齐,
+                                // 避免约束被收窄(见下方派生正则的同类注释)。
                                 host_matcher = Some(HostMatcherRaw::Regex {
-                                    pattern: format!("^{}$", regex::escape(v)),
+                                    pattern: format!("(?i)^{}(?::\\d{{1,5}})?$", regex::escape(v)),
                                 });
                             } else {
                                 domains.push(v.clone());
@@ -396,26 +398,27 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
     // 路由匹配(header 断言 AND host 断言)语义不变,不会造成重复匹配。
     // 含通配符(*)的域名无法用正则/精确匹配表达(转义后 '*' 成字面量,精确匹配
     // 永不命中),此时只写 predicates.host,避免生成必不命中的死断言。
+    //
+    // 派生正则必须与 host 谓词语义对齐:host 谓词匹配剥端口、大小写不敏感
+    // (galax-router clean_host_port + eq_ignore_ascii_case)。若派生为大小写
+    // 敏感、含端口的 Exact/Regex,路由经控制台一次编辑保存即静默失效——
+    // 大写/混合大小写域名(host 谓词命中)与带显式端口客户端(host 谓词剥端口
+    // 通过)全部 404。统一生成 (?i) 大小写不敏感、端口可选的正则。
     let host = if domains.is_empty() {
         None
     } else {
         // 存在 host_matcher 时 header["Host"] 由其原样表达,domains 不再派生,
         // 否则派生条目会覆盖原匹配器语义(非平凡正则/前缀被降级)
         if domains.iter().all(|d| !d.contains('*')) && host_matcher.is_none() {
-            let derived = if domains.len() == 1 {
-                HeaderMatch::Exact(domains[0].clone())
-            } else {
-                // 域名中的 '.' 等正则元字符必须转义:Host 是攻击者可控输入,
-                // 不转义时 api.example.com 也能匹配 apiXexampleXcom 等任意字符,
-                // 导致 Host 限制形同虚设(安全边界被无声扩大)
-                let escaped_domains: Vec<String> =
-                    domains.iter().map(|d| regex::escape(d)).collect();
-                let re_str = format!("^({})$", escaped_domains.join("|"));
-                let spec =
-                    RegexSpec::new(&re_str).map_err(|e| format!("域名正则编译失败: {}", e))?;
-                HeaderMatch::Regex(spec)
-            };
-            header_map.insert("Host".to_string(), derived);
+            // 域名中的 '.' 等正则元字符必须转义:Host 是攻击者可控输入,
+            // 不转义时 api.example.com 也能匹配 apiXexampleXcom 等任意字符,
+            // 导致 Host 限制形同虚设(安全边界被无声扩大)
+            let escaped_domains: Vec<String> = domains.iter().map(|d| regex::escape(d)).collect();
+            // (?i):与 host 谓词的大小写不敏感语义一致;
+            // (?::\d{1,5})?:显式端口(≤65535)对 host 谓词无害(剥端口),派生断言必须兼容
+            let re_str = format!("(?i)^({})(?::\\d{{1,5}})?$", escaped_domains.join("|"));
+            let spec = RegexSpec::new(&re_str).map_err(|e| format!("域名正则编译失败: {}", e))?;
+            header_map.insert("Host".to_string(), HeaderMatch::Regex(spec));
         }
         Some(domains.clone())
     };
@@ -996,7 +999,7 @@ mod tests {
         let HostMatcherRaw::Regex { pattern } = frontend.host_matcher.clone().unwrap() else {
             panic!("通配+精确并存时应生成 Regex host_matcher");
         };
-        assert_eq!(pattern, r"^api\.example\.com$");
+        assert_eq!(pattern, r"(?i)^api\.example\.com(?::\d{1,5})?$");
 
         // 保存后数据面语义:host 谓词(通配)+ header 断言(精确)均保留
         let def2 = frontend_to_route_def(&frontend).unwrap();
@@ -1007,10 +1010,39 @@ mod tests {
         match def2.predicates.header.as_ref().and_then(|h| h.get("Host")) {
             Some(HeaderMatch::Regex(spec)) => {
                 assert!(spec.is_match("api.example.com"));
+                assert!(spec.is_match("API.Example.Com"));
+                assert!(spec.is_match("api.example.com:8080"));
                 assert!(!spec.is_match("evil.example.com"));
                 assert!(!spec.is_match("notapi.example.com"));
             }
             other => panic!("应保留精确约束为 Regex,实际: {:?}", other),
+        }
+    }
+
+    /// 回归:纯 host 谓词路由经控制台往返后派生 header["Host"] 断言必须与
+    /// host 谓词语义一致(剥端口、大小写不敏感)——否则大写/带端口客户端
+    /// 全部 404,路由经一次编辑即静默失效。
+    #[test]
+    fn test_derived_host_header_matches_host_predicate_semantics() {
+        let mut route = make_valid_route();
+        route.domains = vec!["Api.Example.com".to_string()]; // 混合大小写
+        let def = frontend_to_route_def(&route).unwrap();
+
+        // host 谓词保留原值(数据面大小写不敏感)
+        assert_eq!(
+            def.predicates.host,
+            Some(vec!["Api.Example.com".to_string()])
+        );
+        // 派生断言:小写命中、带端口命中、大小写不敏感,与 host 谓词一致
+        match def.predicates.header.as_ref().and_then(|h| h.get("Host")) {
+            Some(HeaderMatch::Regex(spec)) => {
+                assert!(spec.is_match("api.example.com"));
+                assert!(spec.is_match("API.EXAMPLE.COM"));
+                assert!(spec.is_match("api.example.com:8080"));
+                assert!(!spec.is_match("apiXexampleXcom"));
+                assert!(!spec.is_match("evil.example.com"));
+            }
+            other => panic!("派生断言应为 Regex,实际: {:?}", other),
         }
     }
 
@@ -1034,9 +1066,15 @@ mod tests {
                 == 1,
             "header_map 中只能有一个 Host 条目(大小写不敏感)"
         );
-        assert!(
-            matches!(header.get("Host"), Some(HeaderMatch::Exact(v)) if v == "api.example.com")
-        );
+        // 派生断言为 (?i) 正则(与 host 谓词剥端口、大小写不敏感语义一致)
+        match header.get("Host") {
+            Some(HeaderMatch::Regex(spec)) => {
+                assert!(spec.is_match("api.example.com"));
+                assert!(spec.is_match("API.EXAMPLE.COM"));
+                assert!(spec.is_match("api.example.com:8080"));
+            }
+            other => panic!("派生断言应为 Regex,实际: {:?}", other),
+        }
     }
 
     #[test]
