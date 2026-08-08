@@ -457,9 +457,18 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         Ok(all_instances)
     }
 
+    /// 获取全部子客户端的服务名并集。
+    ///
+    /// 任一子客户端失败时整体返回 `Err`(而非返回部分集合):本方法唯一的运行期
+    /// 调用方是动态路由轮询(dynamic_route.rs),部分集合会被当作权威服务集
+    /// 全量替换,瞬时故障(如 Nacos 抖动)会让该源贡献的服务兜底路由被误删
+    /// (5 秒内该服务全部 404),源恢复后再重建——路由抖动。调用方(轮询循环)
+    /// 对 `Err` 直接 `continue` 保留旧基线,由下一轮重试。控制台展示用
+    /// [`Self::get_services_with_source`],其对失败容忍、不共享本语义。
     async fn get_services(&self) -> Result<Vec<String>> {
         let clients = self.clients.load_full();
         let mut all_services = HashSet::new();
+        let mut errors: Vec<String> = Vec::new();
         for client in clients.iter() {
             match client.get_services().await {
                 Ok(services) => {
@@ -471,8 +480,15 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                         client.client_id(),
                         e
                     );
+                    errors.push(format!("{}: {:?}", client.client_id(), e));
                 }
             }
+        }
+        if !errors.is_empty() {
+            return Err(anyhow::anyhow!(
+                "复合服务发现客户端获取服务列表部分失败,不返回不完整集合: {}",
+                errors.join("; ")
+            ));
         }
         Ok(all_services.into_iter().collect())
     }
@@ -783,6 +799,68 @@ mod tests {
         let res = composite.get_instances("test").await.unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].instance_id, "1");
+    }
+
+    /// get_services 专用的失败 mock:验证「任一子源失败 → 整体 Err」语义。
+    /// (MockDiscoveryClient 的 get_services 恒 Ok(空),无法覆盖失败分支。)
+    struct MockServicesFailureClient {
+        id: String,
+        fail_services: bool,
+    }
+
+    #[async_trait]
+    impl DiscoveryClient for MockServicesFailureClient {
+        fn client_name(&self) -> &str {
+            "Static"
+        }
+
+        fn client_id(&self) -> &str {
+            &self.id
+        }
+
+        async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
+            Ok(vec![])
+        }
+
+        async fn get_services(&self) -> Result<Vec<String>> {
+            if self.fail_services {
+                Err(anyhow::anyhow!("nacos down"))
+            } else {
+                Ok(vec!["svc-a".to_string(), "svc-b".to_string()])
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_services_any_client_failure_returns_err() {
+        // 全部成功:并集返回
+        let ok1 = Arc::new(MockServicesFailureClient {
+            id: "s1".to_string(),
+            fail_services: false,
+        }) as Arc<dyn DiscoveryClient>;
+        let ok2 = Arc::new(MockServicesFailureClient {
+            id: "s2".to_string(),
+            fail_services: false,
+        }) as Arc<dyn DiscoveryClient>;
+        let composite = CompositeDiscoveryClient::new(vec![ok1.clone(), ok2]);
+        let mut svcs = composite.get_services().await.expect("全部成功应返回并集");
+        svcs.sort();
+        assert_eq!(svcs, vec!["svc-a".to_string(), "svc-b".to_string()]);
+
+        // 任一子源失败:整体 Err,不得返回部分集合(动态路由轮询依赖此语义防路由抖动)
+        let bad = Arc::new(MockServicesFailureClient {
+            id: "n1".to_string(),
+            fail_services: true,
+        }) as Arc<dyn DiscoveryClient>;
+        let composite = CompositeDiscoveryClient::new(vec![ok1.clone(), bad]);
+        let err = composite
+            .get_services()
+            .await
+            .expect_err("任一子源失败应整体返回 Err");
+        assert!(
+            format!("{err}").contains("n1"),
+            "错误信息应指明失败的源 id,实际: {err}"
+        );
     }
 
     #[tokio::test]
