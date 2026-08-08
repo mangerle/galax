@@ -374,10 +374,16 @@ impl LoadBalancerRegistry {
         // 汇总所有需要驱逐的服务名(去重)
         let mut to_evict: HashSet<String> = HashSet::new();
 
-        // 1. 老配置里策略变化 / 被删除的服务
+        // 1. 老配置里策略变化 / 被删除的服务。
+        //    比较前先经 LbPolicy::from_policy_name 归一化:旧实现直接按原始字符串
+        //    比较,配置从 wrr 改为 weighted_round_robin(或 RoundRobin → round_robin)
+        //    时策略语义未变却被驱逐重建——RR 游标、连接计数、健康状态全部丢失,
+        //    纯属抖动。无法归一化的未知策略名按「变化」处理(驱逐回落默认策略,
+        //    与构建期对未知策略名的告警语义一致)。
+        let normalize = |p: &str| LbPolicy::from_policy_name(p);
         for (svc, old_policy) in old.iter() {
             match new_policies.get(svc) {
-                Some(new_policy) if new_policy == old_policy => {}
+                Some(new_policy) if normalize(new_policy) == normalize(old_policy) => {}
                 _ => {
                     to_evict.insert(svc.clone());
                 }
