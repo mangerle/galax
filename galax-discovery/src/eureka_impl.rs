@@ -109,20 +109,8 @@ struct EurekaPortSpec {
 /// 利用 `apps_hashcode` 做 1ns 极速短路比对，结合 `ArcSwap` 实现无锁数据流更新。
 pub struct EurekaDiscoveryClient {
     id: String,
-    #[allow(dead_code)]
-    service_urls: Vec<String>,
-    #[allow(dead_code)]
-    username: Option<String>,
-    #[allow(dead_code)]
-    password: Option<String>,
-    /// 当前可用的健康节点游标，故障时自动原子漂移
-    #[allow(dead_code)]
-    active_url_index: Arc<AtomicUsize>,
     /// 全量微服务实例快照:service_name -> Vec<ServiceInstance>
     instances_cache: Arc<ArcSwap<HashMap<String, Vec<ServiceInstance>>>>,
-    /// 上一次的 apps_hashcode 指纹
-    #[allow(dead_code)]
-    last_hash_code: Arc<ArcSwap<Option<String>>>,
     /// 订阅者映射列表
     subscribers: Arc<TokioMutex<HashMap<String, SubscriberList>>>,
     /// 后台周期拉取任务句柄
@@ -137,6 +125,9 @@ impl EurekaDiscoveryClient {
         username: Option<String>,
         password: Option<String>,
     ) -> Self {
+        // service_urls/username/password 仅在构造期使用(预格式化 URL、构造
+        // Agent 与后台任务),active_url_index/last_hash_code 随任务 move,
+        // 均不需作为结构体字段留存(旧实现用 #[allow(dead_code)] 掩盖冗余存储)。
         let instances_cache = Arc::new(ArcSwap::from_pointee(HashMap::new()));
         let last_hash_code = Arc::new(ArcSwap::from_pointee(None));
         let subscribers = Arc::new(TokioMutex::new(HashMap::new()));
@@ -268,12 +259,7 @@ impl EurekaDiscoveryClient {
 
         Self {
             id,
-            service_urls,
-            username,
-            password,
-            active_url_index,
             instances_cache,
-            last_hash_code,
             subscribers,
             task_handle: TokioMutex::new(Some(handle)),
         }
