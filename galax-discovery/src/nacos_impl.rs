@@ -80,18 +80,24 @@ impl DiscoveryClient for NacosDiscoveryClient {
     }
 
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
-        // 调用官方 SDK 的 select_instances 查询 healthy_only = true 的节点
-        let instances = self
-            .naming_service
-            .select_instances(
+        // 调用官方 SDK 的 select_instances 查询 healthy_only = true 的节点。
+        // 与其他全部 SDK 调用一致包 NACOS_OP_TIMEOUT:SDK 内部 gRPC 连接重试
+        // 无超时上限(见文件头注释),旧实现此处遗漏——作为独立客户端 API
+        // 存在无限挂起风险,与自身防御策略不一致(现仅被 composite 的 1s
+        // 超时掩盖)。
+        let instances = tokio::time::timeout(
+            NACOS_OP_TIMEOUT,
+            self.naming_service.select_instances(
                 service_name.to_string(),
                 Some(self.group_name.clone()),
                 Vec::new(),
                 true,
                 true,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("Nacos 拉取实例失败: {:?}", e))?;
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Nacos 拉取实例超时(5s)"))?
+        .map_err(|e| anyhow::anyhow!("Nacos 拉取实例失败: {:?}", e))?;
 
         // 与推送回调(NacosListener::event)同一过滤口径:enabled + healthy。
         // select_instances 的 healthy_only 参数依赖 SDK 侧语义,显式过滤保证
