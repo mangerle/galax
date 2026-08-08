@@ -79,45 +79,66 @@ impl GatewayPlugin for CanarySplitPlugin {
         instances: &mut Vec<Arc<ServiceInstance>>,
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
+        self.split(instances);
+        Ok(())
+    }
+}
+
+impl CanarySplitPlugin {
+    /// 切流筛选核心(与 Session 解耦,便于单测)。
+    ///
+    /// 零克隆实现:旧实现入口无条件 clone 整张实例表(O(N) Arc 克隆 ×2,
+    /// 与 core 因 has_upstream_peer_filter 的克隆叠加),0%/100% 短路路径
+    /// 也一样克隆。先无分配扫描目标/基线节点计数,按计数决定是否 retain:
+    /// retain 是原地操作,回退路径(原列表未被修改时)直接返回,无需备份。
+    fn split(&self, instances: &mut Vec<Arc<ServiceInstance>>) {
         if instances.is_empty() {
-            return Ok(());
+            return;
         }
 
-        // 备份全量可用物理节点
-        let backup_instances = instances.clone();
-
-        // 隐患 3 修复：边界极值零开销短路
-        if self.weight <= 0.0 {
-            // 0% 概率：直接保留主干老节点 (不包含 target meta_value)
-            instances.retain(|inst| {
-                inst.metadata
-                    .get(&self.meta_key)
-                    .map(|v| v.as_str() != self.meta_value)
-                    .unwrap_or(true)
-            });
-            if instances.is_empty() {
-                *instances = backup_instances;
+        let mut target_count = 0usize;
+        let mut baseline_count = 0usize;
+        for inst in instances.iter() {
+            match inst.metadata.get(&self.meta_key) {
+                Some(v) if v.as_str() == self.meta_value => target_count += 1,
+                _ => baseline_count += 1,
             }
-            return Ok(());
+        }
+
+        // 边界极值短路(0% / 100%):零 retain、零克隆
+        if self.weight <= 0.0 {
+            // 0% 概率:保留主干老节点;全为目标节点时原列表不动(等价回退)
+            if baseline_count > 0 {
+                instances.retain(|inst| {
+                    inst.metadata
+                        .get(&self.meta_key)
+                        .map(|v| v.as_str() != self.meta_value)
+                        .unwrap_or(true)
+                });
+            }
+            return;
         }
 
         if self.weight >= 100.0 {
-            // 100% 概率：直接保留目标新节点
-            instances.retain(|inst| {
-                inst.metadata
-                    .get(&self.meta_key)
-                    .map(|v| v.as_str() == self.meta_value)
-                    .unwrap_or(false)
-            });
-            if instances.is_empty() && self.auto_fallback {
+            // 100% 概率:保留目标新节点;无目标节点时按 auto_fallback 处理
+            if target_count > 0 {
+                instances.retain(|inst| {
+                    inst.metadata
+                        .get(&self.meta_key)
+                        .map(|v| v.as_str() == self.meta_value)
+                        .unwrap_or(false)
+                });
+            } else if self.auto_fallback {
                 log::warn!(
                     "CanarySplit: 100% 切流模式下未找到 [{}={}] 的目标节点，触发自动降级",
                     self.meta_key,
                     self.meta_value
                 );
-                *instances = backup_instances;
+                // 原列表未修改,直接保留(等价回退到全量)
+            } else {
+                instances.clear();
             }
-            return Ok(());
+            return;
         }
 
         // 概率抽样判定 (0.0 .. 100.0)
@@ -125,63 +146,50 @@ impl GatewayPlugin for CanarySplitPlugin {
 
         if rolled < self.weight {
             // 命中权重概率：尝试分流给目标灰度新节点
-            instances.retain(|inst| {
-                inst.metadata
-                    .get(&self.meta_key)
-                    .map(|v| v.as_str() == self.meta_value)
-                    .unwrap_or(false)
-            });
-
-            // 隐患 1 修复：目标灰度节点全灭 (0 实例) 时自动降级回退
-            if instances.is_empty() {
-                if self.auto_fallback {
-                    log::warn!(
-                        "CanarySplit: 命中 [{:.1}%] 切流但未找到 [{}={}] 的健康节点，优先降级回退到基线主干节点",
-                        self.weight,
-                        self.meta_key,
-                        self.meta_value
-                    );
-
-                    // 优先降级回退到不带目标标签的基线主干节点
-                    let baseline_instances: Vec<_> = backup_instances
-                        .iter()
-                        .filter(|inst| {
-                            inst.metadata
-                                .get(&self.meta_key)
-                                .map(|v| v.as_str() != self.meta_value)
-                                .unwrap_or(true)
-                        })
-                        .cloned()
-                        .collect();
-
-                    if !baseline_instances.is_empty() {
-                        *instances = baseline_instances;
-                    } else {
-                        *instances = backup_instances;
-                    }
-                } else {
-                    log::warn!(
-                        "CanarySplit: 未找到 [{}={}] 的目标节点且已禁用自动降级，请求将拒绝",
-                        self.meta_key,
-                        self.meta_value
-                    );
+            if target_count > 0 {
+                instances.retain(|inst| {
+                    inst.metadata
+                        .get(&self.meta_key)
+                        .map(|v| v.as_str() == self.meta_value)
+                        .unwrap_or(false)
+                });
+            } else if self.auto_fallback {
+                // 目标灰度节点全灭:优先降级回退到不带目标标签的基线主干节点
+                log::warn!(
+                    "CanarySplit: 命中 [{:.1}%] 切流但未找到 [{}={}] 的健康节点，优先降级回退到基线主干节点",
+                    self.weight,
+                    self.meta_key,
+                    self.meta_value
+                );
+                if baseline_count > 0 {
+                    instances.retain(|inst| {
+                        inst.metadata
+                            .get(&self.meta_key)
+                            .map(|v| v.as_str() != self.meta_value)
+                            .unwrap_or(true)
+                    });
                 }
+                // baseline_count == 0(全为目标标签):原列表未修改,等价回退全量
+            } else {
+                log::warn!(
+                    "CanarySplit: 未找到 [{}={}] 的目标节点且已禁用自动降级，请求将拒绝",
+                    self.meta_key,
+                    self.meta_value
+                );
+                instances.clear();
             }
         } else {
             // 未命中权重概率：分配给普通主干老节点
-            instances.retain(|inst| {
-                inst.metadata
-                    .get(&self.meta_key)
-                    .map(|v| v.as_str() != self.meta_value)
-                    .unwrap_or(true)
-            });
-
-            if instances.is_empty() {
-                *instances = backup_instances;
+            if baseline_count > 0 {
+                instances.retain(|inst| {
+                    inst.metadata
+                        .get(&self.meta_key)
+                        .map(|v| v.as_str() != self.meta_value)
+                        .unwrap_or(true)
+                });
             }
+            // baseline_count == 0(全为目标标签):原列表未修改,等价回退全量
         }
-
-        Ok(())
     }
 }
 
@@ -278,6 +286,80 @@ mod tests {
         // 0% 概率短路保留 1.0.0 老节点
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].ip, "192.168.1.10");
+    }
+
+    /// 回归:零克隆重构后各分支语义与原实现等价——0% 保留基线、100% 无目标
+    /// 降级回退、命中切流无目标降级基线、未命中保留基线。
+    #[test]
+    fn test_canary_split_split_semantics() {
+        fn inst(id: &str, version: Option<&str>) -> Arc<ServiceInstance> {
+            let metadata = match version {
+                Some(v) => HashMap::from([("version".to_string(), v.to_string())]),
+                None => HashMap::new(),
+            };
+            Arc::new(ServiceInstance {
+                instance_id: id.to_string(),
+                service_name: "s".to_string(),
+                ip: format!("10.0.0.{}", id),
+                port: 8080,
+                weight: 100,
+                metadata,
+                active_conns: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+        let plugin = |weight: f64| {
+            CanarySplitPlugin::new(CanarySplitConfig {
+                meta_key: "version".to_string(),
+                meta_value: "2.0.0".to_string(),
+                weight,
+                auto_fallback: true,
+            })
+            .unwrap()
+        };
+
+        // 0%:保留基线节点(1.0.0 与无标签)
+        let mut pool = vec![inst("1", Some("1.0.0")), inst("2", Some("2.0.0"))];
+        plugin(0.0).split(&mut pool);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].instance_id, "1");
+
+        // 0% 且全为目标标签:回退全量
+        let mut pool = vec![inst("2", Some("2.0.0"))];
+        plugin(0.0).split(&mut pool);
+        assert_eq!(pool.len(), 1, "全目标标签时 0% 应回退全量");
+
+        // 100% 且无目标节点:降级回退全量
+        let mut pool = vec![inst("1", Some("1.0.0"))];
+        plugin(100.0).split(&mut pool);
+        assert_eq!(pool.len(), 1, "100% 无目标应降级回退");
+
+        // 100% 且存在目标:保留目标
+        let mut pool = vec![inst("1", Some("1.0.0")), inst("2", Some("2.0.0"))];
+        plugin(100.0).split(&mut pool);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].instance_id, "2");
+
+        // 100% 无目标且禁用自动降级:拒绝(清空)
+        let no_fallback = CanarySplitPlugin::new(CanarySplitConfig {
+            meta_key: "version".to_string(),
+            meta_value: "2.0.0".to_string(),
+            weight: 100.0,
+            auto_fallback: false,
+        })
+        .unwrap();
+        let mut pool = vec![inst("1", Some("1.0.0"))];
+        no_fallback.split(&mut pool);
+        assert!(pool.is_empty(), "100% 无目标且禁用降级应清空");
+
+        // 50%:无论命中与否,结果非空且只来自原池
+        let mut pool = vec![inst("1", Some("1.0.0")), inst("2", Some("2.0.0"))];
+        plugin(50.0).split(&mut pool);
+        assert!(!pool.is_empty(), "50% 切流结果不得为空");
+        assert!(
+            pool.iter()
+                .all(|i| i.instance_id == "1" || i.instance_id == "2"),
+            "结果只应来自原池"
+        );
     }
 
     #[test]
