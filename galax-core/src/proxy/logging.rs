@@ -78,6 +78,11 @@ impl Gateway {
         let target_service = Self::resolve_target_service(ctx);
         let (status_code, err_code, err_msg) = Self::classify_proxy_error(e, &target_service);
 
+        // 在覆盖 upstream_status 之前捕获「响应头是否已到达」:
+        // response_filter 已执行意味着该请求的调用结果已被插件记账(熔断器等),
+        // 此后到达的 fail_to_proxy 属响应体阶段失败,on_proxy_error 不得重复记账。
+        let responded = ctx.upstream_status.is_some();
+
         let error_type = match status_code {
             502 => "connect_upstream_failed",
             503 => "no_available_instance",
@@ -95,11 +100,19 @@ impl Gateway {
         // fail_to_proxy 回调:熔断器等插件把连接失败计入失败统计。
         // response_filter 阶段收不到此类错误,不回调则熔断器对
         // 上游宕机(连接层故障)永远统计不到失败。
+        //
+        // 回调语义收紧为「上游从未响应且错误源在上游侧」:
+        // - responded=true(响应头已到达):response_filter 已记账,再回调会让
+        //   同一请求在熔断器滑动窗口占两条记录,失败率被系统性双倍计;
+        // - 下游侧错误(客户端上传/下载中断):不是上游失败,计入会把
+        //   攻击者/慢客户端的断开行为转化为对合法流量的连带熔断。
         let plugins = ctx.plugins.clone();
         if let Some(ref plugins) = plugins {
-            for plugin in plugins.iter() {
-                if let Err(e) = plugin.on_proxy_error(ctx).await {
-                    log::warn!("插件 [{}] on_proxy_error 执行失败: {:?}", plugin.name(), e);
+            if !responded && !matches!(e.esource(), pingora::ErrorSource::Downstream) {
+                for plugin in plugins.iter() {
+                    if let Err(e) = plugin.on_proxy_error(ctx).await {
+                        log::warn!("插件 [{}] on_proxy_error 执行失败: {:?}", plugin.name(), e);
+                    }
                 }
             }
         }
