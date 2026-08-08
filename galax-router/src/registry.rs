@@ -129,10 +129,19 @@ impl RouteRegistry {
                             if router.insert(&bare_path, chain.clone()).is_err() {
                                 // 与已有精确路由冲突:转入回退链,按 order 竞争。
                                 // 路径约束沿用原 catch-all 模式(/api/{*path} 覆盖 /api 与 /api/)。
-                                fallbacks.push(FallbackEntry {
-                                    paths: vec![path.clone()],
-                                    chain: chain.clone(),
+                                // 两个裸前缀候选(/api 与 /api/)都冲突时,同一条链会
+                                // 被推两次 paths 完全相同的条目,请求每次落到回退链
+                                // 都把同一链重复评估一遍——按路径去重。
+                                let duplicate = fallbacks.iter().any(|f| {
+                                    f.paths.len() == 1
+                                        && f.paths.first().is_some_and(|p| p == &path)
                                 });
+                                if !duplicate {
+                                    fallbacks.push(FallbackEntry {
+                                        paths: vec![path.clone()],
+                                        chain: chain.clone(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -848,6 +857,57 @@ mod tests {
         // 无前导斜杠补全、非通配路径原样返回
         assert_eq!(format_matchit_path("no-slash/**"), "/no-slash/{*path}");
         assert_eq!(format_matchit_path("/user/{id}"), "/user/{id}");
+    }
+
+    /// 回归:catch-all 裸前缀的两个候选(/api 与 /api/)都冲突时,回退链只应
+    /// 保留一条该 catch-all 的条目——旧实现推两条 paths 完全相同的重复条目,
+    /// 请求每次落到回退链都把同一链重复评估一遍。
+    #[test]
+    fn test_bare_prefix_double_conflict_creates_single_fallback_entry() {
+        let mut catch_def = RouteDefinition::new("catch", "lb://b");
+        catch_def.predicates = Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            method: Some(vec!["POST".to_string()]),
+            ..Default::default()
+        };
+        // 精确路由 /api 与 /api/ 同时存在:裸前缀两个候选都冲突
+        let mut exact_def1 = RouteDefinition::new("exact1", "lb://a");
+        exact_def1.predicates = Predicates {
+            path: Some(vec!["/api".to_string()]),
+            method: Some(vec!["GET".to_string()]),
+            ..Default::default()
+        };
+        let mut exact_def2 = RouteDefinition::new("exact2", "lb://c");
+        exact_def2.predicates = Predicates {
+            path: Some(vec!["/api/".to_string()]),
+            method: Some(vec!["GET".to_string()]),
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![catch_def, exact_def1, exact_def2])
+            .expect("冲突不应使构建失败");
+
+        let catch_entries = registry
+            .fallbacks
+            .iter()
+            .filter(|f| f.paths.iter().any(|p| p.ends_with("{*path}")))
+            .count();
+        assert_eq!(
+            catch_entries, 1,
+            "双裸前缀冲突只应产生一条 catch-all 回退条目,实际 {} 条",
+            catch_entries
+        );
+
+        // POST /api 与 POST /api/x 仍能命中 catch-all(去重不改变匹配行为)
+        assert!(
+            registry
+                .match_route("/api", "POST", None, |_| None)
+                .is_some()
+        );
+        assert!(
+            registry
+                .match_route("/api/x", "POST", None, |_| None)
+                .is_some()
+        );
     }
 
     #[test]
