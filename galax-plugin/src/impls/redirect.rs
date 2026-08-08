@@ -10,12 +10,18 @@ use std::sync::Arc;
 
 pub struct RedirectPlugin {
     status: u16,
-    location: String,
+    /// 预编译的 Location 响应头表,避免每请求分配 HashMap + String。
+    precompiled_headers: HashMap<String, String>,
 }
 
 impl RedirectPlugin {
     pub fn new(status: u16, location: String) -> Self {
-        Self { status, location }
+        let precompiled_headers =
+            HashMap::from([("Location".to_string(), location)]);
+        Self {
+            status,
+            precompiled_headers,
+        }
     }
 }
 
@@ -32,17 +38,14 @@ impl GatewayPlugin for RedirectPlugin {
     ) -> anyhow::Result<PluginAction> {
         let _ = session;
         log::debug!(
-            "Redirect 插件触发，将请求重定向至: [{}], 状态码: {}",
-            self.location,
-            self.status
+            "Redirect 插件触发，状态码: {}",
+            self.status,
         );
-
-        let headers = HashMap::from([("Location".to_string(), self.location.clone())]);
 
         Ok(PluginAction::ShortCircuit {
             status: self.status,
             body: String::new(),
-            headers: Some(headers),
+            headers: Some(self.precompiled_headers.clone()),
         })
     }
 }
