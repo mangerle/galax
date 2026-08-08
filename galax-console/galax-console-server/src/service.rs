@@ -180,6 +180,10 @@ pub struct AppState {
     /// 写路径成功后立即失效,读路径最多滞后 TTL 后可见新配置。
     pub(crate) config_cache:
         parking_lot::Mutex<Option<(std::time::Instant, Arc<galax_common::DynamicConfig>)>>,
+    /// 配置加载 single-flight 锁:缓存过期后 N 个并发请求只放行一个全量加载,
+    /// 其余在锁上等待后双检读缓存(旧实现 N 个请求各自 load_config,
+    /// N 次磁盘读 + N 次全量 YAML 解析)。
+    pub(crate) config_load_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -192,6 +196,20 @@ impl AppState {
         // 短 TTL:写路径成功后会显式失效缓存,TTL 仅为存储瞬时故障/外部直改的兜底
         const CACHE_TTL: Duration = Duration::from_millis(500);
 
+        let cached: Option<Arc<galax_common::DynamicConfig>> = {
+            let cache = self.config_cache.lock();
+            cache
+                .as_ref()
+                .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
+                .map(|(_, cfg)| cfg.clone())
+        };
+        if let Some(cfg) = cached {
+            return Ok(cfg);
+        }
+        // single-flight:并发未命中时只放行一个全量加载(tokio Mutex 异步感知,
+        // 锁上等待不阻塞 worker;加载失败会释放锁,后续请求各自重试)。
+        let _guard = self.config_load_lock.lock().await;
+        // 双检:等待期间其他请求可能已完成加载并写回缓存
         let cached: Option<Arc<galax_common::DynamicConfig>> = {
             let cache = self.config_cache.lock();
             cache
@@ -292,6 +310,7 @@ async fn start_console_server(
         setup_semaphore: Arc::new(Semaphore::new(1)),
         user_cache: parking_lot::Mutex::new(None),
         config_cache: parking_lot::Mutex::new(None),
+        config_load_lock: tokio::sync::Mutex::new(()),
     });
 
     let app = build_app_router(state);
