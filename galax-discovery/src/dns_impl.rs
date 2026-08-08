@@ -142,9 +142,8 @@ impl DnsDiscoveryClient {
                                 task_domain,
                                 e
                             );
-                            if one_shot {
-                                continue; // 一次性重试模式:继续重试直到成功
-                            }
+                            // 两种模式都靠循环底部自然进入下一轮重试:
+                            // 一次性模式(初始解析失败触发)持续重试直到成功,周期模式按间隔轮询。
                         }
                     }
                 }
