@@ -374,6 +374,7 @@ fn test_mcp_remote_openapi_refresh_interval_zero_disabled() {
 #[tokio::test]
 async fn test_full_reload_syncs_discovery_sources() {
     use galax_common::discovery::ServiceInstance;
+    use galax_discovery::DiscoveryClient;
 
     fn inst(port: u16) -> ServiceInstance {
         ServiceInstance {
@@ -426,23 +427,37 @@ async fn test_full_reload_syncs_discovery_sources() {
     );
 
     // 补充回归:同 id 发现源的内容更新(实例变更)也必须触发重建——
-    // 旧实现按 id 去重跳过已存在源,同 id 更新永久丢失。add_client 对
-    // 同 id 视为 upsert(移除旧位后压入末尾),client_ids 插入序随之变化,
-    // 以此断言重建确实发生。
+    // 旧实现按 id 去重跳过已存在源,同 id 更新永久丢失。旧断言依据
+    // client_ids 插入序变化,但列表只有一个客户端 s2 时 before == after
+    // 恒成立、断言恒真,无法探测回归——改用**实例内容**观察点:同 id
+    // 更新后新客户端必须生效(旧 bug 跳过更新时,Static 源仍返回旧实例)。
     let mut config_v3 = config_v2.clone();
-    config_v3.discovery_sources = vec![galax_common::DiscoveryConfig::Static {
-        id: "s2".to_string(),
-        services: HashMap::from([("svc-b".to_string(), vec![inst(18099)])]),
-    }];
-    let before = composite.client_ids();
+    config_v3.discovery_sources = vec![
+        galax_common::DiscoveryConfig::Static {
+            id: "s2".to_string(),
+            services: HashMap::from([("svc-b".to_string(), vec![inst(18099)])]),
+        },
+        galax_common::DiscoveryConfig::Static {
+            id: "s3".to_string(),
+            services: HashMap::from([("svc-c".to_string(), vec![inst(18083)])]),
+        },
+    ];
     let events3 = vec![ConfigEvent::FullReload(config_v3.clone())];
     gw.apply_config_events(config_v3, &events3).await;
-    let after = composite.client_ids();
-    assert_eq!(before, after, "同 id 更新后客户端集合不应变化");
-    assert_eq!(
-        after.last().map(String::as_str),
-        Some("s2"),
-        "同 id 更新应重建客户端(add_client upsert 后移至末尾)"
+    assert!(
+        composite.client_ids().contains(&"s3".to_string()),
+        "FullReload 后新增发现源 s3 应生效"
+    );
+    // 同 id 更新必须重建:svc-b 应看到新端口实例,旧端口不得残留
+    let insts_b = composite.get_instances("svc-b").await.unwrap();
+    assert!(
+        insts_b.iter().any(|i| i.port == 18099),
+        "同 id 更新必须重建客户端,新实例(18099)应生效,实际: {:?}",
+        insts_b.iter().map(|i| i.port).collect::<Vec<_>>()
+    );
+    assert!(
+        !insts_b.iter().any(|i| i.port == 18082),
+        "同 id 更新后旧实例(18082)不得残留"
     );
 }
 
