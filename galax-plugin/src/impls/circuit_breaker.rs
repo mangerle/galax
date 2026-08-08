@@ -136,6 +136,25 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         rt.on_response(true, duration_ms, Instant::now(), ctx.breaker_probe);
         Ok(())
     }
+
+    /// logging 阶段:回收「探测请求被后续插件短路」的悬挂探测槽。
+    ///
+    /// 探测请求在 request_filter 被放行(probe_in_flight=true)后,若插件链上
+    /// 排在熔断器之后的插件(限流/鉴权等)短路了该请求,core 直接写短路响应
+    /// 返回,response_filter 与 on_proxy_error 都不会执行——探测槽只能等
+    /// check_probe_timeout(默认 5s)超时才释放,期间整条路由拒绝全部流量,
+    /// 即使上游已经完全恢复。短路不反映上游健康度:释放槽位但不计成功/失败,
+    /// 保持 HalfOpen,下一个请求成为新探测。logging 阶段对每个请求都会执行
+    /// (含短路路径),而正常路径(有响应/有上游错误)已在此前释放探测槽,
+    /// 此处对 probe_in_flight=false 是无操作。
+    async fn logging(&self, _session: &mut Session, ctx: &mut GatewayCtx) {
+        if ctx.breaker_probe && ctx.short_circuited {
+            log::warn!(
+                "熔断降级插件: 探测请求被后续插件短路(未到达上游),放弃本次探测结果,下个请求重新探测"
+            );
+            self.runtime.lock().abandon_probe();
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -619,6 +638,50 @@ mod tests {
         let now = Instant::now();
         rt.on_response(false, SLOW_MS, now, true);
         assert_eq!(rt.state, BreakerState::Open);
+    }
+
+    /// 回归:探测请求被后续插件短路(未到达上游)时,logging 阶段必须释放
+    /// 探测槽——否则槽位悬挂,后续请求被短路 5 秒直到 check_probe_timeout。
+    #[test]
+    fn test_abandon_probe_releases_slot_keeps_halfopen() {
+        let mut rt = make_runtime();
+        rt.state = BreakerState::HalfOpen;
+        rt.recovery.probe_in_flight = true;
+        rt.recovery.probe_started_at = Some(Instant::now());
+        let now = Instant::now();
+
+        // 短路前:探测在途,所有请求被拒
+        assert!(!rt.on_request(now), "探测在途应短路");
+
+        // 短路发生后放弃探测:释放槽位
+        rt.abandon_probe();
+        assert!(!rt.recovery.probe_in_flight, "放弃探测应释放探测槽");
+        assert_eq!(
+            rt.state,
+            BreakerState::HalfOpen,
+            "放弃探测不计成功/失败,保持 HalfOpen,下个请求成为新探测"
+        );
+
+        // 下个请求可正常放行为新探测
+        assert!(rt.on_request(now), "槽位释放后应放行新探测");
+        assert!(rt.recovery.probe_in_flight);
+    }
+
+    #[test]
+    fn test_abandon_probe_noop_outside_halfopen() {
+        // 非 HalfOpen 或槽位已释放时必须是无操作:不得触碰已恢复的状态机
+        let mut rt = make_runtime();
+        rt.abandon_probe(); // Closed
+        assert_eq!(rt.state, BreakerState::Closed);
+
+        rt.state = BreakerState::Open;
+        rt.recovery.probe_in_flight = true;
+        rt.abandon_probe(); // Open(状态机不应被改动)
+        assert_eq!(rt.state, BreakerState::Open);
+        assert!(
+            rt.recovery.probe_in_flight,
+            "非 HalfOpen 状态不得触碰探测槽(保持原值)"
+        );
     }
 
     #[test]

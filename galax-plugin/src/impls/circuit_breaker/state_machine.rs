@@ -34,6 +34,19 @@ impl BreakerRuntime {
         }
     }
 
+    /// 放弃在途探测:释放探测槽但不记录结果,保持 HalfOpen。
+    ///
+    /// 适用场景:探测请求被后续插件短路(如限流拒绝/鉴权 401),既未到达上游
+    /// 也未产生响应——`response_filter`/`on_proxy_error` 都不会被调用,探测槽
+    /// 只能靠 `check_probe_timeout`(默认 5s)超时释放,期间整条路由拒绝全部
+    /// 流量(见 on_request 的 HalfOpen 分支)。短路的探测请求不反映上游健康度,
+    /// 释放槽位让下一个请求成为新探测,避免"5 秒全拒"循环。
+    pub fn abandon_probe(&mut self) {
+        if self.state == BreakerState::HalfOpen && self.recovery.probe_in_flight {
+            self.recovery.reset_probe();
+        }
+    }
+
     pub fn on_request(&mut self, now: Instant) -> bool {
         match self.state {
             BreakerState::Open => {
