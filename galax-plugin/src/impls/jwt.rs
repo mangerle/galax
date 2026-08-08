@@ -387,9 +387,13 @@ fn parse_query_value(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if percent_decode(k) == name {
-                let v = percent_decode(v.trim());
+                // 先解码后 trim(与 api_key 的 form_urlencoded 实现同口径):
+                // 旧实现 trim 在解码前,客户端发送 `?token=%20abc%20`(percent
+                // 编码的空格)时解码结果是前后带空格的 " abc ",验签必失败。
+                let v = percent_decode(v);
+                let v = v.trim();
                 if !v.is_empty() {
-                    return Some(v);
+                    return Some(v.to_string());
                 }
             }
         }
@@ -575,6 +579,29 @@ mod tests {
         );
         assert_eq!(strip_query_param("foo=bar", "token"), None);
         assert_eq!(strip_query_param("token=abc", "token").as_deref(), Some(""));
+    }
+
+    /// 回归:query 凭证值须「先解码后 trim」(与 api_key 同口径)。
+    /// 旧实现 trim 在解码前,`?token=%20abc%20`(percent 编码的空格)解码出
+    /// " abc ",验签必失败;解码后 trim 应得到 "abc"。
+    #[test]
+    fn test_parse_query_value_decodes_then_trims() {
+        assert_eq!(
+            parse_query_value("token=%20abc%20&x=1", "token").as_deref(),
+            Some("abc")
+        );
+        // 未编码空白同样 trim
+        assert_eq!(
+            parse_query_value("token=  abc  ", "token").as_deref(),
+            Some("abc")
+        );
+        // 解码后为空(纯空白)不返回
+        assert!(parse_query_value("token=%20%20", "token").is_none());
+        // 正常值不受影响
+        assert_eq!(
+            parse_query_value("token=eyJhbGciOiJIUzI1NiJ9&x=1", "token").as_deref(),
+            Some("eyJhbGciOiJIUzI1NiJ9")
+        );
     }
 
     /// 回归:token 剥离后的 URI 重建保留 scheme/authority/path。
