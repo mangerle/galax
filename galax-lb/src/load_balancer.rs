@@ -435,21 +435,43 @@ impl ServiceLoadBalancer {
         let default_port = self.health_default_port.load(Ordering::Relaxed);
 
         if self.health_parallel.load(Ordering::Relaxed) {
-            let runtime = tokio::runtime::Handle::current();
-            let jobs = instances.iter().map(|inst| {
-                let inst_clone = inst.clone();
-                // Arc clone 共享 map 中的同一 HealthState:并行分支的状态翻转
-                // 写回原对象,不再因 HealthState::clone 的独立 ArcSwap 而全部丢失
-                let state = health_map.get(&inst.instance_id).cloned();
-                let checker = checker.clone();
-                runtime.spawn(async move {
-                    check_one(&inst_clone, &*checker, state.as_deref(), default_port).await
-                })
-            });
-            let results = futures::future::join_all(jobs).await;
-            for res in results {
-                if let Ok(true) = res {
-                    changed = true;
+            // try_current 而非 current:无 tokio runtime 的上下文(单元测试
+            // 直接调用等)current() 会 panic,回落串行探测。
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    // 并发上限:实例成百上千时每轮每实例 spawn 一个任务,
+                    // 一轮产生数百任务的调度开销与抖动;信号量把并发探测
+                    // 收敛到固定水位,探测总耗时基本不变(网络 IO 为主)。
+                    let sem = Arc::new(tokio::sync::Semaphore::new(64));
+                    let jobs = instances.iter().map(|inst| {
+                        let inst_clone = inst.clone();
+                        // Arc clone 共享 map 中的同一 HealthState:并行分支的状态翻转
+                        // 写回原对象,不再因 HealthState::clone 的独立 ArcSwap 而全部丢失
+                        let state = health_map.get(&inst.instance_id).cloned();
+                        let checker = checker.clone();
+                        let permit = sem.clone();
+                        runtime.spawn(async move {
+                            let _permit = permit
+                                .acquire_owned()
+                                .await
+                                .expect("信号量仅在本轮探测期间存活,不会被关闭");
+                            check_one(&inst_clone, &*checker, state.as_deref(), default_port).await
+                        })
+                    });
+                    let results = futures::future::join_all(jobs).await;
+                    for res in results {
+                        if let Ok(true) = res {
+                            changed = true;
+                        }
+                    }
+                }
+                Err(_) => {
+                    for inst in instances.iter() {
+                        let state = health_map.get(&inst.instance_id).map(Arc::as_ref);
+                        if check_one(inst, &*checker, state, default_port).await {
+                            changed = true;
+                        }
+                    }
                 }
             }
         } else {
