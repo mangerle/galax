@@ -46,7 +46,7 @@ pub struct ApiKeyPlugin {
     key_map: HashMap<String, String>,
     header_names: Vec<HeaderName>,
     query_names: Vec<String>,
-    inject_client_header: Option<(HeaderName, String)>,
+    inject_client_header: Option<HeaderName>,
     hide_credentials: bool,
 }
 
@@ -97,7 +97,7 @@ impl ApiKeyPlugin {
         let inject_client_header = if let Some(ref h_name) = config.inject_client_header {
             let hn = HeaderName::from_str(h_name)
                 .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
-            Some((hn, h_name.clone()))
+            Some(hn)
         } else {
             None
         };
@@ -261,7 +261,7 @@ impl GatewayPlugin for ApiKeyPlugin {
         }
 
         // 若配置了注入下游 Header，清除客户端可能伪造的同名头，并注入 client_id
-        if let Some((ref hn, _)) = self.inject_client_header {
+        if let Some(ref hn) = self.inject_client_header {
             let req = session.req_header_mut();
             let _ = req.remove_header(hn);
             if let Ok(hv) = HeaderValue::from_str(client_id) {

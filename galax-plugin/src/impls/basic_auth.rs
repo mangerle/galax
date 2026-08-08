@@ -50,8 +50,8 @@ pub struct BasicAuthPlugin {
     /// Map of username -> (password, client_id)
     user_map: HashMap<String, (String, Option<String>)>,
     www_authenticate_value: String,
-    inject_user_header: Option<(HeaderName, String)>,
-    inject_client_header: Option<(HeaderName, String)>,
+    inject_user_header: Option<HeaderName>,
+    inject_client_header: Option<HeaderName>,
     hide_credentials: bool,
 }
 
@@ -80,7 +80,7 @@ impl BasicAuthPlugin {
         let inject_user_header = if let Some(ref h_name) = config.inject_user_header {
             let hn = HeaderName::from_str(h_name)
                 .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
-            Some((hn, h_name.clone()))
+            Some(hn)
         } else {
             None
         };
@@ -88,7 +88,7 @@ impl BasicAuthPlugin {
         let inject_client_header = if let Some(ref h_name) = config.inject_client_header {
             let hn = HeaderName::from_str(h_name)
                 .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
-            Some((hn, h_name.clone()))
+            Some(hn)
         } else {
             None
         };
@@ -192,7 +192,7 @@ impl GatewayPlugin for BasicAuthPlugin {
         }
 
         // 若配置了注入用户名 Header，清除客户端可能伪造的同名头，并注入 username
-        if let Some((ref hn, _)) = self.inject_user_header {
+        if let Some(ref hn) = self.inject_user_header {
             let req = session.req_header_mut();
             let _ = req.remove_header(hn);
             if let Ok(hv) = HeaderValue::from_str(&username) {
@@ -201,7 +201,7 @@ impl GatewayPlugin for BasicAuthPlugin {
         }
 
         // 若配置了注入 Client ID Header，清除客户端可能伪造的同名头，并注入 client_id（若无 client_id 则回落使用 username）
-        if let Some((ref hn, _)) = self.inject_client_header {
+        if let Some(ref hn) = self.inject_client_header {
             let req = session.req_header_mut();
             let _ = req.remove_header(hn);
             let id_str = client_id.unwrap_or(&username);
