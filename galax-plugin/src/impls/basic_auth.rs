@@ -156,14 +156,16 @@ impl BasicAuthPlugin {
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    if a_bytes.len() != b_bytes.len() {
-        return false;
-    }
-    a_bytes
+    // 先 SHA-256 摘要再恒定时间比较:旧实现长度不等立即返回 false,配合
+    // user_map 的存在性分支,攻击者可先枚举用户名、再用时序探测密码长度
+    // (低熵密码显著缩小爆破空间)。摘要长度恒定(32 字节),长度信息在
+    // 比较前被抹平,比较本身对全部 32 字节恒定时间执行。
+    use sha2::Digest;
+    let a_hash = sha2::Sha256::digest(a.as_bytes());
+    let b_hash = sha2::Sha256::digest(b.as_bytes());
+    a_hash
         .iter()
-        .zip(b_bytes.iter())
+        .zip(b_hash.iter())
         .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
         == 0
 }
