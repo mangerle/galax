@@ -49,20 +49,32 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
         }
 
         let mut total_weight = 0i64;
-        let mut best = None;
+        let mut best: Option<usize> = None;
         let mut best_weight = i64::MIN;
 
-        for inst in instances {
-            let key = inst.instance_id.clone();
+        // 零克隆热路径:SWRR 状态表键为 instance_id,entry API 需要 owned key,
+        // 每实例每请求 clone 一次 String(实例上千时是热路径显著开销)。
+        // 先 get_mut 命中(稳定实例集下绝大多数请求全命中)零分配;
+        // 仅 miss(新实例首轮)时才 insert 克隆。
+        for (idx, inst) in instances.iter().enumerate() {
+            let key = inst.instance_id.as_str();
             let effective_weight = inst.weight as i64;
 
-            let current_weight = state.entry(key.clone()).or_insert(0);
-            *current_weight += effective_weight;
+            let current_weight = match state.get_mut(key) {
+                Some(w) => {
+                    *w += effective_weight;
+                    *w
+                }
+                None => {
+                    state.insert(inst.instance_id.clone(), effective_weight);
+                    effective_weight
+                }
+            };
             total_weight += effective_weight;
 
-            if *current_weight > best_weight {
-                best_weight = *current_weight;
-                best = Some((key, inst));
+            if current_weight > best_weight {
+                best_weight = current_weight;
+                best = Some(idx);
             }
         }
 
@@ -73,11 +85,12 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
             return Some(instances[rand_idx].clone());
         }
 
-        if let Some((best_key, best_inst)) = best {
-            if let Some(w) = state.get_mut(&best_key) {
+        if let Some(idx) = best {
+            let key = instances[idx].instance_id.as_str();
+            if let Some(w) = state.get_mut(key) {
                 *w -= total_weight;
             }
-            return Some(best_inst.clone());
+            return Some(instances[idx].clone());
         }
 
         Some(instances[0].clone())
