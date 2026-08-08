@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -91,6 +89,11 @@ pub struct ServiceLoadBalancer {
     check_in_progress: AtomicBool,
     /// 健康实例列表的原子缓存
     healthy_instances: ArcSwap<Vec<Arc<ServiceInstance>>>,
+    /// DNS 发现源 port 缺省(port=0 哨兵)时健康检查的兜底端口:
+    /// https 检查回退 443,其余(tcp/http)回退 80——与转发路径
+    /// select_lb_peer 的 80/443 回退口径一致,避免 https 检查探测 80 端口
+    /// 永久误判(旧实现固定 80,https 检查必然失败)。
+    health_default_port: AtomicU16,
 }
 
 impl ServiceLoadBalancer {
@@ -136,6 +139,13 @@ impl ServiceLoadBalancer {
                     None,
                 ),
             };
+        // 初始兜底端口:与检查类型对齐(https → 443,其余 → 80)。
+        // 无健康检查时默认 80(字段仅在有检查时被读取)。
+        let default_port = if health_check_config.is_some_and(|c| c.check_type == "https") {
+            443
+        } else {
+            80
+        };
 
         let arc_instances: Vec<Arc<ServiceInstance>> =
             initial_instances.into_iter().map(Arc::new).collect();
@@ -153,6 +163,7 @@ impl ServiceLoadBalancer {
             health_parallel,
             check_in_progress: AtomicBool::new(false),
             healthy_instances: ArcSwap::new(Arc::new(healthy_instances)),
+            health_default_port: AtomicU16::new(default_port),
         }
     }
 
@@ -248,6 +259,11 @@ impl ServiceLoadBalancer {
                 self.health_interval_secs
                     .store(cfg.interval_secs, Ordering::Relaxed);
                 self.health_parallel.store(cfg.parallel, Ordering::Relaxed);
+                // 兜底端口随检查类型联动:https → 443,其余 → 80(见字段注释)
+                self.health_default_port.store(
+                    if cfg.check_type == "https" { 443 } else { 80 },
+                    Ordering::Relaxed,
+                );
 
                 self.healthy_instances.store(instances.clone());
 
@@ -311,11 +327,13 @@ impl ServiceLoadBalancer {
             instance: &Arc<ServiceInstance>,
             checker: &(dyn HealthCheck + Send + Sync),
             state: Option<&HealthState>,
+            default_port: u16,
         ) -> bool {
-            // port=0 是 DNS 发现源 port 缺省时的哨兵值,健康检查按 80 兜底。
-            // HTTPS 健康检查场景建议在 DNS 源显式指定 port。
+            // port=0 是 DNS 发现源 port 缺省时的哨兵值,按检查类型兜底
+            // (https → 443,其余 → 80),与转发路径 select_lb_peer 的
+            // 80/443 回退口径一致——旧实现固定 80,https 检查永久误判失败。
             let port = if instance.port == 0 {
-                80
+                default_port
             } else {
                 instance.port
             };
@@ -376,6 +394,7 @@ impl ServiceLoadBalancer {
         }
 
         let mut changed = false;
+        let default_port = self.health_default_port.load(Ordering::Relaxed);
 
         if self.health_parallel.load(Ordering::Relaxed) {
             let runtime = tokio::runtime::Handle::current();
@@ -385,8 +404,9 @@ impl ServiceLoadBalancer {
                 // 写回原对象,不再因 HealthState::clone 的独立 ArcSwap 而全部丢失
                 let state = health_map.get(&inst.instance_id).cloned();
                 let checker = checker.clone();
-                runtime
-                    .spawn(async move { check_one(&inst_clone, &*checker, state.as_deref()).await })
+                runtime.spawn(async move {
+                    check_one(&inst_clone, &*checker, state.as_deref(), default_port).await
+                })
             });
             let results = futures::future::join_all(jobs).await;
             for res in results {
@@ -397,7 +417,7 @@ impl ServiceLoadBalancer {
         } else {
             for inst in instances.iter() {
                 let state = health_map.get(&inst.instance_id).map(Arc::as_ref);
-                if check_one(inst, &*checker, state).await {
+                if check_one(inst, &*checker, state, default_port).await {
                     changed = true;
                 }
             }
