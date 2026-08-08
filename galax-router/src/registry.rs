@@ -240,12 +240,15 @@ impl RouteRegistry {
         //    matches_predicates 只校验 method/header/host/query,不做路径约束,
         //    否则任意路径的请求都会命中回退路由,被静默转发到错误上游。
         for entry in &self.fallbacks {
-            // 路径模式约束 + 参数收集:命中即得到该模式的路径参数
-            // (参数段值与 {*path} 值),多模式 OR 语义取首个命中的模式。
-            let Some(params) = entry
+            // 路径模式约束先做**无分配**预检(仅判定命中,不收集参数):
+            // 谓词全部失败的回退条目不再白白分配路径参数 Vec 与模式段
+            // (旧实现先 matches_fallback_path 收集参数,谓词失败即丢弃)。
+            // 多模式 OR 语义取首个命中的模式,参数收集延后到路由命中时
+            // 用同一模式执行,结果与预检一致。
+            let Some(pattern) = entry
                 .paths
                 .iter()
-                .find_map(|p| matches_fallback_path(path, p))
+                .find(|p| matches_fallback_path_constrained(path, p))
             else {
                 continue;
             };
@@ -259,6 +262,9 @@ impl RouteRegistry {
                 });
 
                 if is_matched {
+                    // 命中才收集路径参数(参数段值与 {*path} 值);预检已确认
+                    // 命中,unwrap_or_default 仅为防御(不可达分支)。
+                    let params = matches_fallback_path(path, pattern).unwrap_or_default();
                     return Some((route, params));
                 }
             }
@@ -283,6 +289,9 @@ impl RouteRegistry {
 ///   参数段值写入结果,剩余路径以 `/` 拼接为 `path` 参数
 /// - 含 `{param}` → 参数模式:段数一致且静态段逐一相等,参数段值写入结果
 /// - 其余 → 静态精确匹配,无参数
+///
+/// 谓词预检用无分配的 [`matches_fallback_path_constrained`] 先判定命中,
+/// 仅当路由谓词实际命中时才调用本函数收集参数。
 fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(String, String)>> {
     if let Some(rest) = pattern.strip_suffix("{*path}") {
         let rest = rest.trim_end_matches('/');
@@ -330,6 +339,49 @@ fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(String, Strin
         Some(Vec::new())
     } else {
         None
+    }
+}
+
+/// 回退链路径模式约束的**无分配**判定版:仅返回是否命中,不收集路径参数。
+///
+/// 与 [`matches_fallback_path`] 的判定逻辑严格一致(同一套模式语义),
+/// 但全程使用迭代器,不分配参数 Vec 与模式段 Vec——谓词预检路径上
+/// 命中即提前返回,未命中零堆分配。判定语义:
+/// - `{*path}` 结尾 → 前缀(可能含参数段)段级匹配,剩余路径任意
+/// - 含 `{param}` → 段数一致且静态段逐一相等
+/// - 其余 → 静态精确匹配
+fn matches_fallback_path_constrained(path: &str, pattern: &str) -> bool {
+    let mut path_segs = path.split('/').filter(|s| !s.is_empty());
+    if let Some(rest) = pattern.strip_suffix("{*path}") {
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            // 根级 catch-all:匹配任意路径
+            return true;
+        }
+        for p in rest.split('/').filter(|s| !s.is_empty()) {
+            let Some(seg) = path_segs.next() else {
+                return false; // 路径段数不足前缀长度
+            };
+            let wildcard = p.starts_with('{') && p.ends_with('}');
+            if !wildcard && p != seg {
+                return false;
+            }
+        }
+        true // 前缀通过后剩余路径任意(catch-all 语义)
+    } else if pattern.contains('{') {
+        for p in pattern.split('/').filter(|s| !s.is_empty()) {
+            let Some(seg) = path_segs.next() else {
+                return false;
+            };
+            let wildcard = p.starts_with('{') && p.ends_with('}');
+            if !wildcard && p != seg {
+                return false;
+            }
+        }
+        // 段数必须完全一致:路径还有剩余段则不命中
+        path_segs.next().is_none()
+    } else {
+        path == pattern
     }
 }
 
