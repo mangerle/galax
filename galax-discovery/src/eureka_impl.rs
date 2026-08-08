@@ -369,13 +369,21 @@ fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
                 continue;
             }
 
-            let is_port_enabled = inst.port.enabled.as_deref().unwrap_or("true") != "false";
+            // 同一份 @enabled 属性的解析规则在 HTTP 端口与 securePort 上必须一致:
+            // 旧实现 is_port_enabled 用 != "false"(大小写不敏感,"FALSE" 视为启用)
+            // 而 is_secure_enabled 用 == "true"(大小写敏感,"TRUE" 视为禁用),
+            // 遇到大小写变体时行为分裂。统一为 eq_ignore_ascii_case,
+            // 未知值("yes"/"" 等)一律视为禁用(显式拒绝未知值)。
+            let is_port_enabled = inst
+                .port
+                .enabled
+                .as_deref()
+                .is_none_or(|v| v.eq_ignore_ascii_case("true"));
             let is_secure_enabled = inst
                 .secure_port
                 .as_ref()
                 .and_then(|s| s.enabled.as_deref())
-                .unwrap_or("false")
-                == "true";
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
             // 优先提取 HTTP 端口；若 HTTP 端口禁用但开启了 securePort，自动提取 HTTPS 端口
             let port = if is_port_enabled {
