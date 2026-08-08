@@ -302,7 +302,7 @@ impl CompositeDiscoveryClient {
 
         // 重放路径单源失败只告警,不阻断其他源(与 subscribe 的「全部失败才整体失败」不同);
         // 成功时记录子源句柄,保证后续 unsubscribe 能精确注销重放注册的回调。
-        match Self::register_callback(client, service_name, sub).await {
+        match Self::register_callback(client, clients_ref, service_name, sub).await {
             Ok(token) => {
                 sub.child_tokens
                     .lock()
@@ -316,19 +316,24 @@ impl CompositeDiscoveryClient {
     /// 返回子源订阅句柄,或 Err(该子源订阅注册失败,由调用方负责告警与失败统计)。
     async fn register_callback(
         client: &Arc<dyn DiscoveryClient>,
+        clients_ref: &Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
         service_name: &str,
         sub: &Arc<ServiceSubscription>,
     ) -> Result<SubscriptionToken> {
         // 使用 parking_lot 同步锁，无任何 async 挂起及内存分配开销，0 协程调度延迟
         let sub_clone = sub.clone();
         let cid = client.client_id().to_string();
+        let cid_for_callback = cid.clone();
         let sub_callback = Arc::new(move |new_insts: Vec<ServiceInstance>| {
-            sub_clone.cache.lock().insert(cid.clone(), new_insts);
+            sub_clone
+                .cache
+                .lock()
+                .insert(cid_for_callback.clone(), new_insts);
             // 在当前执行线程内直接触发回调更新负载均衡器缓存
             (sub_clone.callback)(sub_clone.merge_cache());
         });
 
-        client
+        let token = client
             .subscribe(service_name, sub_callback)
             .await
             .map_err(|e| {
@@ -338,7 +343,32 @@ impl CompositeDiscoveryClient {
                     service_name,
                     e
                 )
-            })
+            })?;
+
+        // 注册期间源可能已被并发 remove_client 移除并 dispose:此时 SDK 侧回调
+        // 已注册,而 remove_client 的 dispose 先于本注册完成、无法注销它——
+        // 回调链被永久保活(sub 持有 LB 回调的 Arc)。立即按句柄注销并返回 Err,
+        // 使本次订阅结果不进入热路径;unsubscribe 按 client_id 定位不到已删源
+        // 时的跳过逻辑(见 unsubscribe 步骤 2)无法覆盖此晚到的注册,必须在此自愈。
+        let still_current = clients_ref
+            .load_full()
+            .iter()
+            .any(|c| c.client_id() == cid && Arc::ptr_eq(c, client));
+        if !still_current {
+            if let Err(e) = client.unsubscribe(service_name, &token).await {
+                log::warn!(
+                    "子服务发现客户端 {} 在注册期间已被移除,注销晚到的订阅失败: {:?}",
+                    client.client_name(),
+                    e
+                );
+            }
+            return Err(anyhow::anyhow!(
+                "子服务发现客户端 {} 订阅服务 [{}] 在注册期间已被移除,已注销晚到的订阅",
+                client.client_name(),
+                service_name
+            ));
+        }
+        Ok(token)
     }
 }
 
@@ -530,7 +560,8 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         //    记录各子源返回的订阅句柄(供 unsubscribe 精确注销)。
         let mut failed_subscribe: Vec<String> = Vec::new();
         for client in clients.iter() {
-            match Self::register_callback(client, service_name, &subscription).await {
+            match Self::register_callback(client, &self.clients, service_name, &subscription).await
+            {
                 Ok(token) => subscription
                     .child_tokens
                     .lock()
