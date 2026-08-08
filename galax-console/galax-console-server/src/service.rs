@@ -397,22 +397,43 @@ impl pingora::services::Service for ConsoleService {
             self.system_info.console_port
         );
 
-        tokio::select! {
-            res = start_console_server(
-                store,
-                self.system_info.clone(),
-                self.jwt_secret.clone(),
-                self.gateway.clone(),
-                self.tls_cert.clone(),
-                self.tls_key.clone(),
-            ) => {
-                if let Err(e) = res {
-                    log::error!("控制台后台服务异常退出: {:?}", e);
+        // 运行期异常退出后循环重启(带退避):控制台是管理面,一次 bind/serve
+        // 失败(如端口被占用后释放、serve 瞬时错误)就永久下线会让运维失去
+        // 全部管理入口,直至进程重启。启动失败的根源配置错误由前置校验拦截,
+        // 这里兜底的是运行期瞬态故障。
+        let mut retry_delay = std::time::Duration::from_secs(1);
+        loop {
+            let next = tokio::select! {
+                res = start_console_server(
+                    store.clone(),
+                    self.system_info.clone(),
+                    self.jwt_secret.clone(),
+                    self.gateway.clone(),
+                    self.tls_cert.clone(),
+                    self.tls_key.clone(),
+                ) => {
+                    match res {
+                        Ok(()) => {
+                            log::info!("控制台服务正常退出");
+                            break;
+                        }
+                        Err(e) => {
+                            log::error!("控制台服务异常退出,{} 秒后重启: {:?}", retry_delay.as_secs(), e);
+                            Some(retry_delay)
+                        }
+                    }
                 }
+                _ = shutdown.changed() => {
+                    log::info!("控制台服务收到优雅停机信号，正在退出");
+                    break;
+                }
+            };
+            if next.is_none() {
+                break;
             }
-            _ = shutdown.changed() => {
-                log::info!("控制台服务收到优雅停机信号，正在退出");
-            }
+            tokio::time::sleep(retry_delay).await;
+            // 退避封顶 30s:持续失败的场景下日志/重试频率收敛
+            retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
         }
     }
 
