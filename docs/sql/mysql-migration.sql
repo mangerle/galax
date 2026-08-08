@@ -50,6 +50,32 @@ SET @ddl := IF(@coll_exists > 0,
 PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 -- ------------------------------------------------------------
--- 4. 存量数据修正:MySQL 模式下旧数据中路由 order 恒为 0,
+-- 4. routes.position:配置列表序(等 order 路由的匹配优先级 tie-break)。
+--    旧版本按 (created_at, id) 排序,新插入行获得新 created_at,重载后
+--    列表顺序与配置列表序不一致,等 order 路由优先级被静默改写。
+--    新增列后按既有 created_at 回填,保持存量顺序;此后全量写按配置列表
+--    序写入 position,行级新增路由追加到末尾(MAX(position)+1)。
+-- ------------------------------------------------------------
+SET @col_exists := (
+    SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'routes' AND COLUMN_NAME = 'position'
+);
+SET @ddl := IF(@col_exists = 0,
+    'ALTER TABLE routes ADD COLUMN position INT NOT NULL DEFAULT 0 COMMENT ''配置列表序: 等 order 路由匹配优先级 tie-break'' AFTER timeout',
+    'SELECT 1');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+-- 存量回填按 (created_at, id) 顺序编号(5.7 无窗口函数,用会话变量;
+-- ORDER BY 在 UPDATE 中仅作用于变量递增顺序,不影响行的选择)
+SET @backfill := IF(@col_exists = 0,
+    'SET @pos := -1',
+    'SELECT 1');
+PREPARE stmt FROM @backfill; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+SET @backfill := IF(@col_exists = 0,
+    'UPDATE routes SET position = (@pos := @pos + 1) ORDER BY created_at, id',
+    'SELECT 1');
+PREPARE stmt FROM @backfill; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+-- ------------------------------------------------------------
+-- 5. 存量数据修正:MySQL 模式下旧数据中路由 order 恒为 0,
 --    如需保留 File 后端原有的优先级,请在迁移前手动导出比对。
 -- ------------------------------------------------------------

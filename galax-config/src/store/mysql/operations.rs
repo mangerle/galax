@@ -24,7 +24,7 @@ impl MysqlConfigStore {
     ) -> Result<DynamicConfig> {
         let routes = sqlx::query_as::<_, RouteRow>(
             "SELECT id, uri, `order`, predicates, plugins, strip_prefix, strip_index, timeout
-             FROM routes ORDER BY created_at, id",
+             FROM routes ORDER BY position, id",
         )
         .fetch_all(&mut **tx)
         .await
@@ -163,10 +163,11 @@ impl MysqlConfigStore {
     ) -> Result<()> {
         // 路由全量写采用「增量 upsert + 只删已移除」而非 DELETE+重插:
         // 重插会把所有行的 created_at 重置为同一秒(DATETIME 秒级精度),
-        // load 按 (created_at, id) 排序后路由顺序退化为按 id——配置列表序
+        // load 按 (position, id) 排序后路由顺序退化为按 id——配置列表序
         // (等 order 路由的 tie-break)在一次无关的全量写(如改密码)后被
         // 静默改写。ON DUPLICATE KEY UPDATE 不触碰 created_at,既有行的
         // 创建顺序得以保留;已移除的路由在此精确删除。
+        // position 列显式按配置列表序写入,保证重载后列表顺序与配置一致。
         let keep: std::collections::HashSet<&str> =
             config.routes.iter().map(|r| r.id.as_str()).collect();
         let existing_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM routes")
@@ -182,8 +183,10 @@ impl MysqlConfigStore {
                     .context("删除已移除的路由失败")?;
             }
         }
-        for route in &config.routes {
-            Self::upsert_route_inner(route, tx).await?;
+        for (idx, route) in config.routes.iter().enumerate() {
+            let position = i32::try_from(idx)
+                .map_err(|_| anyhow::anyhow!("路由数量超出 i32 范围,无法写入 position 列"))?;
+            Self::upsert_route_inner_with_position(route, Some(position), tx).await?;
         }
 
         sqlx::query("DELETE FROM global_plugins")
@@ -311,6 +314,26 @@ impl MysqlConfigStore {
         route: &RouteDefinition,
         tx: &mut Transaction<'_, MySql>,
     ) -> Result<bool> {
+        // 行级 CRUD 语义:新行追加到列表末尾,旧行保持既有 position
+        // (内容更新不改变列表序,与 File 后端行为一致)。
+        Self::upsert_route_inner_with_position(route, None, tx).await
+    }
+
+    /// 路由 upsert 的底层实现。
+    ///
+    /// `position` 语义:
+    /// - `Some(p)`:全量写路径显式指定配置列表序(见 [`MysqlConfigStore::save_config_inner`]);
+    /// - `None`:行级 CRUD 路径——新行取 `MAX(position)+1` 追加到末尾,
+    ///   既有行保持原 position(更新不改列表序)。
+    ///
+    /// 更新路径用 `-1` 哨兵值绑定:INSERT 分支不会执行(行已存在),
+    /// ON DUPLICATE UPDATE 分支经 `IF(VALUES(position) = -1, position, ...)`
+    /// 保留既有值,避免 `VALUES(position)` 的 0 默认值覆盖真实位置。
+    pub(super) async fn upsert_route_inner_with_position(
+        route: &RouteDefinition,
+        position: Option<i32>,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<bool> {
         let predicates_str = to_json_text(&route.predicates, "predicates")?;
         let plugins_str = to_json_text(&route.plugins, "plugins")?;
         let strip_prefix_i32 = route
@@ -329,9 +352,20 @@ impl MysqlConfigStore {
         };
 
         let is_new = !Self::entity_exists_inner(tx, "routes", "id", &route.id).await?;
+        let position_val = match position {
+            Some(p) => p,
+            None if is_new => {
+                let max: Option<i32> = sqlx::query_scalar("SELECT MAX(position) FROM routes")
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .context("查询路由最大 position 失败")?;
+                max.unwrap_or(-1) + 1
+            }
+            None => -1, // 哨兵:更新路径保持既有 position
+        };
         sqlx::query(
-            "INSERT INTO routes (id, uri, `order`, predicates, plugins, strip_prefix, strip_index, timeout)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO routes (id, uri, `order`, predicates, plugins, strip_prefix, strip_index, timeout, position)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                  uri = VALUES(uri),
                  `order` = VALUES(`order`),
@@ -339,7 +373,8 @@ impl MysqlConfigStore {
                  plugins = VALUES(plugins),
                  strip_prefix = VALUES(strip_prefix),
                  strip_index = VALUES(strip_index),
-                 timeout = VALUES(timeout)",
+                 timeout = VALUES(timeout),
+                 position = IF(VALUES(position) = -1, position, VALUES(position))",
         )
         .bind(&route.id)
         .bind(&route.uri)
@@ -349,6 +384,7 @@ impl MysqlConfigStore {
         .bind(strip_prefix_i32)
         .bind(strip_index_i32)
         .bind(timeout_str)
+        .bind(position_val)
         .execute(&mut **tx)
         .await
         .with_context(|| format!("写入路由 [{}] 失败", route.id))?;

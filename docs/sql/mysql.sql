@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS routes (
     strip_prefix INT                   DEFAULT NULL,
     strip_index  INT                   DEFAULT NULL,
     timeout      TEXT                  DEFAULT NULL COMMENT 'JSON: {connect, read, write, idle}',
+    position     INT          NOT NULL DEFAULT 0 COMMENT '配置列表序(全量写按此写入,读取按此排序):等 order 路由的匹配优先级 tie-break 与 File 后端保序一致',
     version      BIGINT       NOT NULL DEFAULT 0,
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
