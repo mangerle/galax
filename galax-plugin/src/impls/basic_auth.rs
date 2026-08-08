@@ -13,10 +13,6 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_realm() -> String {
     "Galax Realm".to_string()
 }
@@ -42,7 +38,7 @@ pub struct BasicAuthConfig {
     #[serde(default)]
     pub inject_client_header: Option<String>,
     /// 转发给上游前是否剥离 Authorization 请求头（默认 `true`）
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::impls::default_true")]
     pub hide_credentials: bool,
 }
 

@@ -52,7 +52,7 @@ pub struct JwtConfig {
     /// 是否强制要求 `exp` claim(默认 true,JSON Web Token 规范必填)。
     /// 内部系统间签发的无 exp token(如长期有效的内部凭证)可置 false 放宽;
     /// 对外暴露的 token 不建议关闭。
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::impls::default_true")]
     pub require_exp: bool,
     /// claim 到下游请求头的映射,如 `{ "sub": "X-Consumer" }`。
     /// 注入前会先清除客户端可能伪造的同名头,防下游被欺骗。
@@ -61,12 +61,8 @@ pub struct JwtConfig {
     /// 验证通过后是否从请求中剥离凭证(默认 `true`,与 ApiKey/BasicAuth 对齐):
     /// `Authorization: Bearer <token>` 或 query 中的 token 原样转发上游会进入
     /// 上游访问日志,且上游可能误用网关侧凭证。
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::impls::default_true")]
     pub hide_credentials: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 pub struct JwtPlugin {

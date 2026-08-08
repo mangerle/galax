@@ -19,12 +19,8 @@ pub struct TrafficColorationConfig {
     pub meta_key: String,
 
     /// 当没有找到与染色标签匹配的节点时，是否自动降级回退到无染色标签的基线主干节点 (默认 true)
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::impls::default_true")]
     pub auto_fallback: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl TrafficColorationConfig {

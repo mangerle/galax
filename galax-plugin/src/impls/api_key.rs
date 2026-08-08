@@ -14,10 +14,6 @@ use std::sync::Arc;
 
 use super::rebuild_uri_with_query;
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Deserialize, Clone, Debug)]
 pub struct ApiKeyItem {
     pub key: String,
@@ -38,7 +34,7 @@ pub struct ApiKeyConfig {
     #[serde(default)]
     pub inject_client_header: Option<String>,
     /// 转发给上游前是否从 Header 中剥离 API Key（默认 `true`）
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::impls::default_true")]
     pub hide_credentials: bool,
 }
 

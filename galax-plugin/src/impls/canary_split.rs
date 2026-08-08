@@ -21,12 +21,8 @@ pub struct CanarySplitConfig {
     pub weight: f64,
 
     /// 当目标灰度节点全灭 (0 实例) 时，是否自动降级回退到老节点 (默认 true)
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::impls::default_true")]
     pub auto_fallback: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl CanarySplitConfig {

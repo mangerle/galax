@@ -85,12 +85,8 @@ pub struct GrayReleaseConfig {
     pub header_name: String,
     pub meta_key: String,
     /// 未找到匹配节点时回退基线节点(默认 true);false 时清空实例列表(503)
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::impls::default_true")]
     pub auto_fallback: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl GatewayPluginWithConfig for GrayReleasePlugin {
