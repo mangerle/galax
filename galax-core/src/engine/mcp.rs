@@ -267,35 +267,35 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// 拉取/解析失败后的重试调度:记录时间戳使下次重试发生在
-/// `min(refresh_interval, 60s)` 之后。
+/// 拉取/解析失败后的重试调度:把下次到期时刻设为 `now + min(refresh_interval, 60s)`。
 ///
-/// 不移除时间戳:移除会让永久不可达源每 5s tick 拉一次(每 5s 一条 error
+/// 不移除到期时刻:移除会让永久不可达源每 5s tick 拉一次(每 5s 一条 error
 /// 日志 + 每 5s 一次最长 30s 的超时拉取),与配置的刷新间隔语义完全背离;
 /// 也不等满整个 refresh_interval:大间隔(如 3600s)下瞬时故障恢复要等 1 小时。
+///
+/// 直接记录「下次到期时刻」而非反推「上次刷新时刻」:旧实现用
+/// `now - (interval - retry_delay)` 反推,进程刚启动(uptime < 该差值)时
+/// checked_sub 下溢回退 `now`,重试被推迟到等满整个 interval——
+/// 启动窗口内瞬时故障恢复慢一拍,与「故障恢复快一拍」的设计意图相悖。
 fn record_failure_retry(
     shared: &RefreshSharedState,
     service_id: &str,
     interval: std::time::Duration,
 ) {
     let retry_delay = interval.min(std::time::Duration::from_secs(60));
-    let now = std::time::Instant::now();
-    // checked_sub 防进程刚启动(uptime < interval)时 Instant 下溢 panic;
-    // interval >= retry_delay 由 min() 保证,差值不会下溢。
-    let ts = now.checked_sub(interval - retry_delay).unwrap_or(now);
+    let due = std::time::Instant::now() + retry_delay;
     shared
-        .last_refresh_times
+        .next_due_times
         .lock()
-        .insert(service_id.to_string(), ts);
+        .insert(service_id.to_string(), due);
 }
 
-/// 刷新服务的共享状态:在途集合 + 完成时间戳。
-/// 循环 tick 与拉取任务共享(Arc clone),时间戳在拉取**完成时**置位。
+/// 刷新服务的共享状态:在途集合 + 下次到期时刻。
+/// 循环 tick 与拉取任务共享(Arc clone),到期时刻在拉取**完成时**置位。
 #[derive(Clone)]
 struct RefreshSharedState {
     inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
-    last_refresh_times:
-        Arc<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    next_due_times: Arc<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
 }
 
 /// 定时拉取并解析单个 MCP 服务的远程 OpenAPI 规范,成功则热更新工具表。
@@ -369,19 +369,19 @@ async fn refresh_one_service(
                     "MCP 服务 [{}] 的 OpenAPI 配置在刷新期间已变更,丢弃旧内容解析结果",
                     service_id
                 );
-                // 配置已变:移除时间戳,让新配置按自身节奏重新调度
-                shared.last_refresh_times.lock().remove(&service_id);
+                // 配置已变:移除到期时刻,让新配置按自身节奏重新调度
+                shared.next_due_times.lock().remove(&service_id);
                 return;
             }
             log::info!("拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范", service_id);
             if gateway.update_mcp_service_tools(&service_id, tools) {
-                // 成功:记录完成时刻,下一轮按 refresh_interval 到期后再拉
+                // 成功:下次到期时刻 = now + interval,到期后再拉
                 shared
-                    .last_refresh_times
+                    .next_due_times
                     .lock()
-                    .insert(service_id.clone(), std::time::Instant::now());
+                    .insert(service_id.clone(), std::time::Instant::now() + interval);
             }
-            // 更新被跳过(拿不到 state_mutex/服务已删除):不记录时间戳,
+            // 更新被跳过(拿不到 state_mutex/服务已删除):不记录到期时刻,
             // 下轮 tick 视为到期立即重试,避免热更新窗口内的刷新丢失。
         }
         Err(e) => {
@@ -420,13 +420,14 @@ impl pingora::services::Service for McpRefreshService {
 
         use std::collections::HashMap;
         use std::time::{Duration, Instant};
-        // 时间戳改为 Arc 共享:refresh_one_service 在**拉取完成时**置位
-        // (成功)或移除(失败)。拉取期间靠 inflight guard 防重入,语义等价;
+        // 到期时刻改为 Arc 共享:refresh_one_service 在**拉取完成时**置位
+        // (成功 → now + interval;失败 → now + min(interval, 60s))。
+        // 拉取期间靠 inflight guard 防重入,语义等价;
         // 若在拉取前置位,上游故障 30s 超时失败后下一轮要等满 refresh_interval
-        // 才重试,恢复慢一拍;失败即移除让下轮 tick 立即重试。
+        // 才重试,恢复慢一拍;失败后 60s 内重试一次,既不全弃也不刷屏。
         let shared = RefreshSharedState {
             inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
-            last_refresh_times: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            next_due_times: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         };
 
         let gateway_clone = self.gateway.clone();
@@ -437,9 +438,9 @@ impl pingora::services::Service for McpRefreshService {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {
                     let base = base_config_clone.load();
                     {
-                        let mut times = shared.last_refresh_times.lock();
-                        // 清理已删除服务的刷新时间:长期运行 + 服务频繁增删时
-                        // 防止 last_refresh_times 无界增长。
+                        let mut times = shared.next_due_times.lock();
+                        // 清理已删除服务的到期时刻:长期运行 + 服务频繁增删时
+                        // 防止 next_due_times 无界增长。
                         let live: HashSet<&str> = base
                             .mcp_services
                             .iter()
@@ -460,18 +461,18 @@ impl pingora::services::Service for McpRefreshService {
                             if *refresh_interval == 0 {
                                 continue;
                             }
-                            let interval = Duration::from_secs(*refresh_interval);
                             let now = Instant::now();
-                            // None(首次见到/上次失败已移除)视为到期,直接表达
-                            // "需要拉取",替代旧的 999999s 哨兵魔法数字
-                            let elapsed = shared
-                                .last_refresh_times
+                            // None(首次见到)视为到期,直接表达"需要拉取",
+                            // 替代旧的 999999s 哨兵魔法数字。
+                            // 到期时刻语义:成功置 now+interval,失败置
+                            // now+min(interval,60s)(见 record_failure_retry)。
+                            let is_due = shared
+                                .next_due_times
                                 .lock()
                                 .get(&svc.id)
-                                .map(|last| now.duration_since(*last));
+                                .is_none_or(|due| now >= *due);
 
-                            if elapsed.is_none_or(|d| d >= interval)
-                                && shared.inflight.lock().insert(svc.id.clone())
+                            if is_due && shared.inflight.lock().insert(svc.id.clone())
                             {
                                 tokio::spawn(refresh_one_service(
                                     gateway_clone.clone(),
