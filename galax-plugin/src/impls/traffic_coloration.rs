@@ -75,50 +75,52 @@ impl GatewayPlugin for TrafficColorationPlugin {
             .get(&self.color_header_name)
             .and_then(|v| v.to_str().ok())
         {
-            let backup_instances = instances.clone();
-
-            // 软匹配筛选：保留 metadata[meta_key] == tag 的节点
-            instances.retain(|inst| {
-                inst.metadata
-                    .get(&self.meta_key)
-                    .map(|v| v.as_str() == tag)
-                    .unwrap_or(false)
-            });
-
-            // 匹配不到时，若启用了 auto_fallback，优先降级回退到“无染色标签”的基线主干节点
-            if instances.is_empty() {
-                if self.auto_fallback {
-                    log::warn!(
-                        "TrafficColoration: 泳道中未找到 [{}={}] 的节点，优先降级回退到无染色标签的基线主干节点",
-                        self.meta_key,
-                        tag
-                    );
-
-                    // 第二次精准降级：仅选择没有染色 Key 或 Key 值为空的基线生产实例
-                    let baseline_instances: Vec<_> = backup_instances
-                        .iter()
-                        .filter(|inst| {
-                            inst.metadata
-                                .get(&self.meta_key)
-                                .map(|v| v.trim().is_empty())
-                                .unwrap_or(true)
-                        })
-                        .cloned()
-                        .collect();
-
-                    if !baseline_instances.is_empty() {
-                        *instances = baseline_instances;
-                    } else {
-                        // 若连无标签的主干节点都没有，最后兜底使用全量节点
-                        *instances = backup_instances;
-                    }
-                } else {
-                    log::warn!(
-                        "TrafficColoration: 未找到 [{}={}] 的节点且禁用自动回退，请求拒绝",
-                        self.meta_key,
-                        tag
-                    );
+            // 零克隆:旧实现入口无条件 clone 整张实例表(携带染色头的请求每次都
+            // O(N) 克隆)。先无分配扫描匹配/基线节点计数,按计数决定是否 retain;
+            // 回退路径(原列表未被修改时)直接返回,无需备份。
+            let mut matched = 0usize;
+            let mut baseline = 0usize;
+            for inst in instances.iter() {
+                match inst.metadata.get(&self.meta_key) {
+                    Some(v) if v == tag => matched += 1,
+                    Some(v) if v.trim().is_empty() => baseline += 1,
+                    None => baseline += 1,
+                    Some(_) => {}
                 }
+            }
+
+            if matched > 0 {
+                // 软匹配筛选：保留 metadata[meta_key] == tag 的节点
+                instances.retain(|inst| {
+                    inst.metadata
+                        .get(&self.meta_key)
+                        .map(|v| v.as_str() == tag)
+                        .unwrap_or(false)
+                });
+            } else if self.auto_fallback {
+                // 泳道中未找到匹配节点:降级回退到“无染色标签”的基线主干节点
+                log::warn!(
+                    "TrafficColoration: 泳道中未找到 [{}={}] 的节点，优先降级回退到无染色标签的基线主干节点",
+                    self.meta_key,
+                    tag
+                );
+                if baseline > 0 {
+                    // 仅选择没有染色 Key 或 Key 值为空的基线生产实例
+                    instances.retain(|inst| {
+                        inst.metadata
+                            .get(&self.meta_key)
+                            .map(|v| v.trim().is_empty())
+                            .unwrap_or(true)
+                    });
+                }
+                // baseline == 0(全部是其他标签):原列表未修改,等价兜底全量节点
+            } else {
+                log::warn!(
+                    "TrafficColoration: 未找到 [{}={}] 的节点且禁用自动回退，请求拒绝",
+                    self.meta_key,
+                    tag
+                );
+                instances.clear();
             }
         }
         Ok(())
