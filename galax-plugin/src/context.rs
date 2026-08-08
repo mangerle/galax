@@ -49,6 +49,12 @@ pub struct GatewayCtx {
     /// ApiSignature 等插件的流式请求体哈希器:声明了 `X-Body-Sha256` 时在
     /// `request_filter` 初始化,`request_body_filter` 逐块更新,结束块时校验摘要。
     pub request_body_hasher: Option<sha2::Sha256>,
+    /// ApiSignature 摘要校验的请求体缓冲:声明 `X-Body-Sha256` 时初始化,
+    /// 校验通过前扣住全部请求块(不转发),结束块校验通过后一次性注入完整
+    /// 缓冲体——流式转发边读边发,摘要校验只赶得上最后一帧,篡改内容在
+    /// 验签前已到达上游,「防篡改」承诺不成立。仅声明摘要时填充,其余请求
+    /// 保持 None(零额外分配)。
+    pub request_body_buffer: Option<Vec<u8>>,
     /// 已读取的上游响应体字节数(请求级),供 body 大小限制插件在
     /// [`response_body_filter`](crate::GatewayPlugin::response_body_filter) 流式累计。
     pub response_body_bytes: u64,

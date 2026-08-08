@@ -14,6 +14,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// 声明 `X-Body-Sha256` 时请求体的缓冲上限:摘要校验通过前不转发任何块,
+/// 请求体需整体驻留内存,必须设上限防 OOM(超限直接 413 拒绝;路由侧
+/// BodySizeLimit 插件可在本插件之前按需限制更小的总大小)。
+const BODY_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
+
 fn require_header<'a>(
     headers: &'a http::HeaderMap,
     name: &str,
@@ -257,6 +262,23 @@ impl GatewayPlugin for ApiSignaturePlugin {
         };
         if let Some(b) = body.as_ref() {
             hasher.update(b.as_ref());
+            // 缓冲模式:校验通过前扣住全部请求块,不向转发管道放行——
+            // pingora 边读边发,若逐块转发,摘要校验只在最后一帧才来得及,
+            // 篡改内容已到达上游并可能已被执行(如 POST /transfer),「防篡改」
+            // 承诺不成立。校验通过后由结束块一次性注入完整缓冲体。
+            let buf = ctx.request_body_buffer.get_or_insert_with(Vec::new);
+            buf.extend_from_slice(b.as_ref());
+            if buf.len() > BODY_BUFFER_LIMIT {
+                log::warn!(
+                    "ApiSignature 插件拦截: 请求体超过摘要校验缓冲上限({})",
+                    BODY_BUFFER_LIMIT
+                );
+                return Ok(PluginAction::reject(
+                    413,
+                    "Payload Too Large",
+                    "请求体超过 X-Body-Sha256 校验的缓冲上限",
+                ));
+            }
         }
         if end_of_stream {
             // 正常情况下 hasher 在签名校验通过且声明了 X-Body-Sha256 时初始化,
@@ -285,6 +307,13 @@ impl GatewayPlugin for ApiSignaturePlugin {
                     "请求体摘要与 X-Body-Sha256 不一致,请求体被篡改",
                 ));
             }
+            // 校验通过:一次性注入完整缓冲体(此前所有块均未转发),
+            // 上游只收到这一个完整的、经摘要验证的请求体。
+            let buffered = ctx.request_body_buffer.take().unwrap_or_default();
+            *body = Some(bytes::Bytes::from(buffered));
+        } else {
+            // 中间块:扣住不转发,等待结束块校验
+            *body = None;
         }
         Ok(PluginAction::Continue)
     }
