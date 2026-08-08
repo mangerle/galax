@@ -286,6 +286,16 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
     type Config = RateLimitConfig;
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        // 被限流的响应若以 2xx 下发,客户端与监控层会把它当成功处理,限流语义
+        // 被完全掩盖(circuit_breaker 的 fallback_status 已拒绝 2xx,此处对齐)。
+        // 1xx 同理:信息性响应无 body 语义。仅允许 3xx-5xx。
+        if !(300..600).contains(&config.rejected_status) {
+            anyhow::bail!(
+                "限流插件配置无效: rejected_status({}) 必须在 300..=599 范围内,\
+                 2xx 会被客户端当作成功、1xx 无响应体语义",
+                config.rejected_status
+            );
+        }
         let template = Self::build_template(&config.algorithm)?;
         Ok(Arc::new(RateLimitPlugin {
             template,
@@ -429,6 +439,49 @@ mod tests {
             plugin.entries.contains_key("b"),
             "未到最小间隔的清理应被闸门跳过,不得全表 retain"
         );
+    }
+
+    #[test]
+    fn test_create_with_config_rejects_2xx_rejected_status() {
+        // 2xx 被限流的响应会被客户端当成功,限流语义被掩盖
+        let config = RateLimitConfig {
+            algorithm: AlgorithmSpec::SlidingWindow {
+                window_ms: 1000,
+                max_requests: 10,
+            },
+            key: None,
+            rejected_status: 200,
+            rejected_message: default_rejected_message(),
+        };
+        let err = RateLimitPlugin::create_with_config(config)
+            .err()
+            .expect("2xx rejected_status 应拒绝");
+        assert!(format!("{err}").contains("rejected_status"));
+
+        // 1xx 无 body 语义,同样拒绝;3xx-5xx 通过
+        let config = RateLimitConfig {
+            algorithm: AlgorithmSpec::SlidingWindow {
+                window_ms: 1000,
+                max_requests: 10,
+            },
+            key: None,
+            rejected_status: 100,
+            rejected_message: default_rejected_message(),
+        };
+        assert!(
+            RateLimitPlugin::create_with_config(config).is_err(),
+            "1xx rejected_status 应拒绝"
+        );
+        let config = RateLimitConfig {
+            algorithm: AlgorithmSpec::SlidingWindow {
+                window_ms: 1000,
+                max_requests: 10,
+            },
+            key: None,
+            rejected_status: 429,
+            rejected_message: default_rejected_message(),
+        };
+        assert!(RateLimitPlugin::create_with_config(config).is_ok());
     }
 
     #[test]
