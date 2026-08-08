@@ -116,14 +116,20 @@ impl Gateway {
             }
         }
 
-        // peer 选择期错误(路由缺失/无可用实例/LB 构建失败)发生在连接建立之前,
+        // peer 选择期错误(路由缺失/无可用实例/LB 构建失败/DNS 解析失败/
+        // 端口非法/MCP upstream 配置缺失或非法)全部发生在连接建立之前,
         // 下游连接未受影响,可安全复用;其余(上游连接失败/超时等)才需要断连。
-        // 否则 503 风暴时每个请求都断连重连,进一步放大失败面。
+        // 否则 502/503 风暴时每个请求都断连重连,进一步放大失败面。
         let can_reuse_downstream = matches!(
             e.etype(),
             pingora::ErrorType::Custom("NoAvailableInstance")
                 | pingora::ErrorType::Custom("LoadBalancerError")
                 | pingora::ErrorType::Custom("RouteMissing")
+                | pingora::ErrorType::Custom("DNSResolveFailed")
+                | pingora::ErrorType::Custom("DNSResolveTimedOut")
+                | pingora::ErrorType::Custom("InvalidPort")
+                | pingora::ErrorType::Custom("McpUpstreamMissing")
+                | pingora::ErrorType::Custom("McpUpstreamMustBeLbService")
         );
         pingora::proxy::FailToProxy {
             error_code: status_code,
