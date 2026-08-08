@@ -13,7 +13,7 @@ impl Gateway {
     pub(crate) async fn handle_logging(
         &self,
         session: &mut Session,
-        e: Option<&pingora::Error>,
+        _e: Option<&pingora::Error>,
         ctx: &mut GatewayCtx,
     ) {
         if let Some(ref inst) = ctx.target_instance {
@@ -52,7 +52,6 @@ impl Gateway {
             }
         }
 
-        let _ = e;
         let plugins = ctx.plugins.clone();
         if let Some(ref plugins) = plugins {
             for plugin in plugins.iter() {
