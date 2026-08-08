@@ -202,7 +202,9 @@ async fn test_gateway_new_and_atomic_apply() {
         timeout: None,
     });
 
-    gw.apply_dynamic(new_config).await;
+    gw.apply_dynamic(new_config)
+        .await
+        .expect("合法配置应构建成功");
     assert_eq!(gw.route_count(), 2);
     assert!(gw.is_ready(), "首期 apply 后置就绪");
 
@@ -221,7 +223,10 @@ async fn test_gateway_new_and_atomic_apply() {
         timeout: None,
     });
 
-    gw.apply_dynamic(invalid_config).await;
+    assert!(
+        gw.apply_dynamic(invalid_config).await.is_err(),
+        "构建失败应返回 Err,供启动期调用方 fail-fast 处置"
+    );
     assert_eq!(gw.route_count(), 2, "构建失败应回滚保留 2 条路由");
     assert_eq!(gw.rebuild_fail_count(), 1, "自增失败计数");
 }
@@ -401,7 +406,9 @@ async fn test_full_reload_syncs_discovery_sources() {
     };
 
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
-    gw.apply_dynamic(config.clone()).await;
+    gw.apply_dynamic(config.clone())
+        .await
+        .expect("配置应构建成功");
     assert!(
         composite.client_ids().contains(&"s1".to_string()),
         "apply_dynamic 应注入发现客户端 s1"

@@ -176,8 +176,12 @@ impl Gateway {
         updated
     }
 
-    /// 应用动态配置 (全量重构)
-    pub async fn apply_dynamic(&self, config: DynamicConfig) {
+    /// 应用动态配置 (全量重构)。
+    ///
+    /// 返回 `Ok(())` 表示 state 已切换;`Err` 表示构建失败、旧 state 保留
+    /// (错误已由 `handle_rebuild_failure` 记录)。调用方须区分场景处置:
+    /// 启动期初始 apply 失败应 fail-fast 退出进程,运行期失败仅告警保留旧配置。
+    pub async fn apply_dynamic(&self, config: DynamicConfig) -> Result<()> {
         // 远程 OpenAPI 预取必须在持锁前完成:持锁期间的网络拉取(单源最长 30s)
         // 会让全部配置事件与发现更新在锁上排队(见 prefetch_mcp_openapi)。
         let prefetched = prefetch_mcp_openapi(&config).await;
@@ -219,14 +223,12 @@ impl Gateway {
             Ok(Ok(x)) => x,
             Ok(Err(e)) => {
                 self.handle_rebuild_failure("动态配置", &e);
-                return;
+                return Err(e);
             }
             Err(e) => {
-                self.handle_rebuild_failure(
-                    "动态配置",
-                    &anyhow::anyhow!("重建 state 任务 join 失败: {e}"),
-                );
-                return;
+                let err = anyhow::anyhow!("重建 state 任务 join 失败: {e}");
+                self.handle_rebuild_failure("动态配置", &err);
+                return Err(err);
             }
         };
 
@@ -245,6 +247,7 @@ impl Gateway {
         drop(_guard);
 
         self.handle_rebuild_success(merged_count, base_routes_count, discovered.len());
+        Ok(())
     }
 
     /// 把 `base_config` 的发现源全量同步到 Composite

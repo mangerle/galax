@@ -147,7 +147,12 @@ impl Service for ConfigStoreService {
             initial.global_plugins.len(),
             initial.services.len()
         );
-        self.gateway.apply_dynamic(initial).await;
+        // 初始 apply 同样 fail-fast:load_config 通过但构建失败(路由缺 path 断言、
+        // 证书路径不存在、插件参数非法等)时,旧实现静默保留空 state,网关以空配置
+        // 吐 404 且进程不退、supervisor 不重启——比启动失败更危险。
+        if let Err(e) = self.gateway.apply_dynamic(initial).await {
+            Self::fail_fast("应用初始配置", e);
+        }
 
         // 4. 持续消费变更事件。
         //    第二阶段:按 ConfigEvent 细粒度增量重建--未涉及维度复用旧 state(零拷贝),
@@ -176,7 +181,15 @@ impl Service for ConfigStoreService {
                             // 恢复失败也只 log 不退出循环——退出会导致配置变更永远不再被应用且无告警。
                             log::warn!("配置事件落后 {} 批，尝试全量恢复", n);
                             match store.load_config().await {
-                                Ok(config) => self.gateway.apply_dynamic(config).await,
+                                Ok(config) => {
+                                    // 运行期全量恢复失败仅 log:保留旧配置,等待下一次事件重试
+                                    if let Err(e) = self.gateway.apply_dynamic(config).await {
+                                        log::error!(
+                                            "订阅落后全量恢复失败，保留旧配置继续提供服务: {:?}",
+                                            e
+                                        );
+                                    }
+                                }
                                 Err(e) => log::error!("订阅落后恢复时加载配置失败，保留旧配置继续提供服务: {:?}", e),
                             }
                         }
