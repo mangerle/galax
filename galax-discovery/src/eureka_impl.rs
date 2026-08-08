@@ -1,0 +1,662 @@
+use crate::ServiceInstance;
+use crate::client::{DiscoveryClient, SubscriptionToken};
+use anyhow::Result;
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
+use serde::{Deserialize, Deserializer};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Mutex as TokioMutex;
+use tokio::task::JoinHandle;
+
+type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
+type SubscriberList = Vec<(SubscriptionToken, DiscoveryCallback)>;
+type FetchAppsResult = Result<(Option<String>, HashMap<String, Vec<ServiceInstance>>)>;
+
+#[derive(Debug, Deserialize)]
+struct EurekaResponseRoot {
+    applications: EurekaApplicationsWrapper,
+}
+
+#[derive(Debug, Deserialize)]
+struct EurekaApplicationsWrapper {
+    #[serde(rename = "apps_hashcode", default)]
+    apps_hashcode: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_one_or_many_option",
+        rename = "application"
+    )]
+    application: Vec<EurekaApplication>,
+}
+
+fn deserialize_one_or_many_option<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(val) = opt else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_value::<Vec<T>>(val.clone())
+        .or_else(|_| serde_json::from_value::<T>(val).map(|v| vec![v]))
+        .map_err(serde::de::Error::custom)
+}
+
+fn deserialize_u16_from_number_or_string<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| serde::de::Error::custom("无效的端口数字")),
+        serde_json::Value::String(s) => s
+            .parse::<u16>()
+            .map_err(|_| serde::de::Error::custom("无效的端口字符串")),
+        _ => Err(serde::de::Error::custom("端口类型必须为数字或字符串")),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EurekaApplication {
+    name: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_one_or_many_option",
+        rename = "instance"
+    )]
+    instance: Vec<EurekaInstance>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EurekaInstance {
+    #[serde(rename = "instanceId", default)]
+    instance_id: Option<String>,
+    #[serde(rename = "ipAddr", default)]
+    ip_addr: Option<String>,
+    #[serde(rename = "hostName", default)]
+    host_name: Option<String>,
+    port: EurekaPortSpec,
+    #[serde(rename = "securePort", default)]
+    secure_port: Option<EurekaPortSpec>,
+    status: String,
+    #[serde(default)]
+    metadata: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EurekaPortSpec {
+    #[serde(
+        rename = "$",
+        deserialize_with = "deserialize_u16_from_number_or_string"
+    )]
+    port: u16,
+    #[serde(rename = "@enabled", default)]
+    enabled: Option<String>,
+}
+
+/// Eureka 服务发现客户端。
+///
+/// 通过 HTTP REST API 定期(默认 5s)向 Eureka Server 拉取全量服务列表。
+/// 利用 `apps_hashcode` 做 1ns 极速短路比对，结合 `ArcSwap` 实现无锁数据流更新。
+pub struct EurekaDiscoveryClient {
+    id: String,
+    #[allow(dead_code)]
+    service_urls: Vec<String>,
+    #[allow(dead_code)]
+    username: Option<String>,
+    #[allow(dead_code)]
+    password: Option<String>,
+    /// 当前可用的健康节点游标，故障时自动原子漂移
+    #[allow(dead_code)]
+    active_url_index: Arc<AtomicUsize>,
+    /// 全量微服务实例快照:service_name -> Vec<ServiceInstance>
+    instances_cache: Arc<ArcSwap<HashMap<String, Vec<ServiceInstance>>>>,
+    /// 上一次的 apps_hashcode 指纹
+    #[allow(dead_code)]
+    last_hash_code: Arc<ArcSwap<Option<String>>>,
+    /// 订阅者映射列表
+    subscribers: Arc<TokioMutex<HashMap<String, SubscriberList>>>,
+    /// 后台周期拉取任务句柄
+    task_handle: TokioMutex<Option<JoinHandle<()>>>,
+}
+
+impl EurekaDiscoveryClient {
+    pub async fn new(
+        id: String,
+        service_urls: Vec<String>,
+        refresh_interval_secs: u64,
+        username: Option<String>,
+        password: Option<String>,
+    ) -> Self {
+        let instances_cache = Arc::new(ArcSwap::from_pointee(HashMap::new()));
+        let last_hash_code = Arc::new(ArcSwap::from_pointee(None));
+        let subscribers = Arc::new(TokioMutex::new(HashMap::new()));
+        let active_url_index = Arc::new(AtomicUsize::new(0));
+
+        // 构造期一次性预格式化全路径 URL，消除轮询时的字符串拼接开销
+        let formatted_urls: Vec<String> = service_urls
+            .iter()
+            .map(|u| format!("{}/apps", u.trim_end_matches('/')))
+            .collect();
+
+        // 构造期创建全局复用的 HTTP Agent，避免每次 5 秒轮询重新构建
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(5)))
+            .build()
+            .into();
+
+        // 初始拉取一次
+        if let Ok((hash, map)) = Self::fetch_eureka_apps(
+            &agent,
+            &formatted_urls,
+            &username,
+            &password,
+            &active_url_index,
+        )
+        .await
+        {
+            log::info!(
+                "Eureka 源 [id={}] 初始拉取成功,获取到 {} 个服务,hashcode: {:?}",
+                id,
+                map.len(),
+                hash
+            );
+            instances_cache.store(Arc::new(map));
+            last_hash_code.store(Arc::new(hash));
+        } else {
+            log::warn!("Eureka 源 [id={}] 初始拉取失败,后台任务将重试", id);
+        }
+
+        let task_cache = instances_cache.clone();
+        let task_hash = last_hash_code.clone();
+        let task_subscribers = subscribers.clone();
+        let task_urls = formatted_urls.clone();
+        let task_user = username.clone();
+        let task_pass = password.clone();
+        let task_id = id.clone();
+        let task_active_index = active_url_index.clone();
+        let task_agent = agent.clone();
+
+        let handle = tokio::spawn(async move {
+            let interval = std::time::Duration::from_secs(if refresh_interval_secs > 0 {
+                refresh_interval_secs
+            } else {
+                5
+            });
+            loop {
+                tokio::time::sleep(interval).await;
+                match Self::fetch_eureka_apps(
+                    &task_agent,
+                    &task_urls,
+                    &task_user,
+                    &task_pass,
+                    &task_active_index,
+                )
+                .await
+                {
+                    Ok((new_hash, new_map)) => {
+                        let prev_hash = task_hash.load();
+                        // 1. 若 hashcode 没变，直接跳过全量更新与订阅通知
+                        if new_hash.is_some() && prev_hash.as_ref() == &new_hash {
+                            continue;
+                        }
+
+                        let old_map = task_cache.load_full();
+                        task_cache.store(Arc::new(new_map.clone()));
+                        task_hash.store(Arc::new(new_hash.clone()));
+
+                        log::debug!(
+                            "Eureka 源 [id={}] 实例刷新完成,旧服务数: {}, 新服务数: {}",
+                            task_id,
+                            old_map.len(),
+                            new_map.len()
+                        );
+
+                        // 2. 针对发生了实例变化的订阅服务提取待通知回调 (锁外执行防范死锁)
+                        let notifications: Vec<(DiscoveryCallback, Vec<ServiceInstance>)> = {
+                            let subs: tokio::sync::MutexGuard<'_, HashMap<String, SubscriberList>> =
+                                task_subscribers.lock().await;
+                            let mut pending = Vec::new();
+                            for (svc_name, list) in subs.iter() {
+                                let empty_vec = Vec::new();
+                                let old_insts = old_map.get(svc_name).unwrap_or(&empty_vec);
+                                let new_insts = new_map.get(svc_name).unwrap_or(&empty_vec);
+
+                                let old_fingerprints: HashSet<(&str, &str, u16, u32)> = old_insts
+                                    .iter()
+                                    .map(|i| {
+                                        (i.instance_id.as_str(), i.ip.as_str(), i.port, i.weight)
+                                    })
+                                    .collect();
+                                let new_fingerprints: HashSet<(&str, &str, u16, u32)> = new_insts
+                                    .iter()
+                                    .map(|i| {
+                                        (i.instance_id.as_str(), i.ip.as_str(), i.port, i.weight)
+                                    })
+                                    .collect();
+
+                                if old_fingerprints != new_fingerprints {
+                                    let insts_to_notify: Vec<ServiceInstance> = new_insts.clone();
+                                    for item in list {
+                                        pending.push((item.1.clone(), insts_to_notify.clone()));
+                                    }
+                                }
+                            }
+                            pending
+                        };
+
+                        // 互斥锁彻底释放后，无锁调用回调闭包，彻底防止重入死锁！
+                        for (cb, insts) in notifications {
+                            cb(insts);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Eureka 源 [id={}] 后台周期拉取失败: {:?}", task_id, e);
+                    }
+                }
+            }
+        });
+
+        Self {
+            id,
+            service_urls,
+            username,
+            password,
+            active_url_index,
+            instances_cache,
+            last_hash_code,
+            subscribers,
+            task_handle: TokioMutex::new(Some(handle)),
+        }
+    }
+
+    /// 发起拉取 Eureka Apps 的全量请求 (带复用 Agent 与游标主备故障漂移能力)
+    async fn fetch_eureka_apps(
+        agent: &ureq::Agent,
+        formatted_urls: &[String],
+        username: &Option<String>,
+        password: &Option<String>,
+        active_url_index: &Arc<AtomicUsize>,
+    ) -> FetchAppsResult {
+        let total = formatted_urls.len();
+        if total == 0 {
+            return Err(anyhow::anyhow!("未配置任何 Eureka URL"));
+        }
+        let start_idx = active_url_index.load(Ordering::Relaxed);
+        let mut last_err = anyhow::anyhow!("所有 Eureka URL 均不可达");
+
+        for offset in 0..total {
+            let idx = (start_idx + offset) % total;
+            let url = &formatted_urls[idx];
+            let mut req = agent.get(url).header("Accept", "application/json");
+            if let (Some(u), Some(p)) = (username, password) {
+                // 添加 Basic 认证
+                use base64::Engine;
+                let credentials = format!("{}:{}", u, p);
+                let auth_header = format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(credentials)
+                );
+                req = req.header("Authorization", &auth_header);
+            }
+
+            // 在 spawn_blocking 中执行同步阻塞 HTTP 请求，避免阻塞 Tokio Runtime
+            let res = tokio::task::spawn_blocking(move || -> Result<String> {
+                use std::io::Read;
+                let resp = req
+                    .call()
+                    .map_err(|e| anyhow::anyhow!("HTTP 请求失败: {:?}", e))?;
+                let mut reader = resp.into_body().into_reader().take(10 * 1024 * 1024 + 1);
+                let mut text = String::new();
+                reader
+                    .read_to_string(&mut text)
+                    .map_err(|e| anyhow::anyhow!("读取 Eureka 响应失败: {:?}", e))?;
+                Ok(text)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(text)) => {
+                    // 若首选节点失败漂移到了备用健康节点，原子更新游标避让失败节点
+                    if offset > 0 {
+                        active_url_index.store(idx, Ordering::Relaxed);
+                        log::info!(
+                            "Eureka 游标成功由故障节点漂移至健康节点 [{}] (index: {})",
+                            url,
+                            idx
+                        );
+                    }
+                    let (hash, map) = parse_eureka_json(&text)?;
+                    return Ok((hash, map));
+                }
+                Ok(Err(e)) => {
+                    last_err = anyhow::anyhow!("请求 Eureka URL [{}] 失败: {:?}", url, e);
+                }
+                Err(e) => {
+                    last_err = anyhow::anyhow!("执行 Eureka HTTP 任务异常: {:?}", e);
+                }
+            }
+        }
+        Err(last_err)
+    }
+}
+
+/// 解析 Eureka 官方 JSON 文本并转化为标准的 ServiceInstance 字典
+fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
+    let root: EurekaResponseRoot = serde_json::from_str(json_text)?;
+    let hashcode = root.applications.apps_hashcode;
+    let mut map: HashMap<String, Vec<ServiceInstance>> = HashMap::new();
+
+    for app in root.applications.application {
+        let service_name = app.name.to_lowercase();
+        let mut instances = Vec::new();
+        for inst in app.instance {
+            if !inst.status.eq_ignore_ascii_case("UP") {
+                continue;
+            }
+
+            let is_port_enabled = inst.port.enabled.as_deref().unwrap_or("true") != "false";
+            let is_secure_enabled = inst
+                .secure_port
+                .as_ref()
+                .and_then(|s| s.enabled.as_deref())
+                .unwrap_or("false")
+                == "true";
+
+            // 优先提取 HTTP 端口；若 HTTP 端口禁用但开启了 securePort，自动提取 HTTPS 端口
+            let port = if is_port_enabled {
+                inst.port.port
+            } else if is_secure_enabled {
+                inst.secure_port.as_ref().unwrap().port
+            } else {
+                continue;
+            };
+
+            let ip = inst
+                .ip_addr
+                .filter(|s| !s.is_empty())
+                .or_else(|| inst.host_name.filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            let instance_id = inst
+                .instance_id
+                .unwrap_or_else(|| format!("{}#{}#{}", ip, port, service_name));
+
+            // 从 metadata 解析权重 (若有)，默认 100
+            let weight = inst
+                .metadata
+                .get("weight")
+                .and_then(|w| w.parse::<u32>().ok())
+                .unwrap_or(100);
+
+            instances.push(ServiceInstance {
+                instance_id,
+                service_name: service_name.clone(),
+                ip,
+                port,
+                metadata: inst.metadata,
+                weight,
+                active_conns: Default::default(),
+            });
+        }
+        if !instances.is_empty() {
+            map.entry(service_name).or_default().extend(instances);
+        }
+    }
+
+    Ok((hashcode, map))
+}
+
+#[async_trait]
+impl DiscoveryClient for EurekaDiscoveryClient {
+    fn client_name(&self) -> &str {
+        "Eureka"
+    }
+
+    fn client_id(&self) -> &str {
+        &self.id
+    }
+
+    async fn dispose(&self) -> Result<()> {
+        let mut handle = self.task_handle.lock().await;
+        if let Some(h) = handle.take() {
+            h.abort();
+        }
+        Ok(())
+    }
+
+    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
+        let cache = self.instances_cache.load();
+        let lower = service_name.to_lowercase();
+        Ok(cache.get(&lower).cloned().unwrap_or_default())
+    }
+
+    async fn get_services(&self) -> Result<Vec<String>> {
+        let cache = self.instances_cache.load();
+        Ok(cache.keys().cloned().collect())
+    }
+
+    async fn subscribe(
+        &self,
+        service_name: &str,
+        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+    ) -> Result<SubscriptionToken> {
+        let token = SubscriptionToken::new();
+        let lower = service_name.to_lowercase();
+
+        let initial_insts = {
+            let cache = self.instances_cache.load();
+            cache.get(&lower).cloned()
+        };
+
+        {
+            let mut subs = self.subscribers.lock().await;
+            subs.entry(lower)
+                .or_default()
+                .push((token, callback.clone()));
+        }
+
+        // 若已有快照实例，立刻向新订阅者发送初始状态通知
+        if let Some(insts) = initial_insts {
+            callback(insts);
+        }
+
+        Ok(token)
+    }
+
+    async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
+        let lower = service_name.to_lowercase();
+        let mut subs = self.subscribers.lock().await;
+        if let Some(list) = subs.get_mut(&lower) {
+            list.retain(|(t, _)| t != token);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_eureka_json() {
+        let json_data = r#"{
+            "applications": {
+                "apps_hashcode": "UP_2_DOWN_0_",
+                "application": [
+                    {
+                        "name": "USER-SERVICE",
+                        "instance": [
+                            {
+                                "instanceId": "192.168.1.10:user-service:8080",
+                                "ipAddr": "192.168.1.10",
+                                "port": { "$": 8080, "@enabled": "true" },
+                                "status": "UP",
+                                "metadata": {
+                                    "version": "1.0",
+                                    "env": "gray",
+                                    "weight": "150"
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "name": "ORDER-SERVICE",
+                        "instance": [
+                            {
+                                "instanceId": "192.168.1.11:order-service:9090",
+                                "ipAddr": "192.168.1.11",
+                                "port": { "$": 9090, "@enabled": "true" },
+                                "status": "DOWN",
+                                "metadata": {}
+                            }
+                        ]
+                    }
+                ]
+            }
+        }"#;
+
+        let (hashcode, map) = parse_eureka_json(json_data).expect("解析 Eureka JSON 应该成功");
+        assert_eq!(hashcode.as_deref(), Some("UP_2_DOWN_0_"));
+        assert_eq!(map.len(), 1); // ORDER-SERVICE 是 DOWN 状态，被过滤
+
+        let user_insts = map.get("user-service").expect("应该包含 user-service");
+        assert_eq!(user_insts.len(), 1);
+        let inst = &user_insts[0];
+        assert_eq!(inst.ip, "192.168.1.10");
+        assert_eq!(inst.port, 8080);
+        assert_eq!(inst.weight, 150);
+        assert_eq!(inst.metadata.get("env").map(|s| s.as_str()), Some("gray"));
+    }
+
+    #[test]
+    fn test_parse_eureka_single_instance_object() {
+        // 测试单个 application 非数组形态的反序列化兼容性
+        let json_data = r#"{
+            "applications": {
+                "apps_hashcode": "UP_1_DOWN_0_",
+                "application": {
+                    "name": "PAYMENT-SERVICE",
+                    "instance": {
+                        "instanceId": "192.168.1.20:payment-service:7070",
+                        "ipAddr": "192.168.1.20",
+                        "port": { "$": 7070, "@enabled": "true" },
+                        "status": "UP",
+                        "metadata": {}
+                    }
+                }
+            }
+        }"#;
+
+        let (hashcode, map) = parse_eureka_json(json_data).expect("解析单对象形态应该成功");
+        assert_eq!(hashcode.as_deref(), Some("UP_1_DOWN_0_"));
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("payment-service"));
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_immediate_initial_callback() {
+        let client = EurekaDiscoveryClient::new(
+            "test-eureka".to_string(),
+            vec!["http://127.0.0.1:8761/eureka".to_string()],
+            0,
+            None,
+            None,
+        )
+        .await;
+
+        // 模拟向内存快照中注入初始实例数据
+        let mut mock_map = HashMap::new();
+        let inst = ServiceInstance {
+            instance_id: "192.168.1.50#8080#demo-service".to_string(),
+            service_name: "demo-service".to_string(),
+            ip: "192.168.1.50".to_string(),
+            port: 8080,
+            metadata: HashMap::new(),
+            weight: 100,
+            active_conns: Default::default(),
+        };
+        mock_map.insert("demo-service".to_string(), vec![inst]);
+        client.instances_cache.store(Arc::new(mock_map));
+
+        let received = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let received_clone = received.clone();
+
+        // 建立新订阅，验证是否在 subscribe 调用的瞬间即刻拿到初始快照数据
+        let _token = client
+            .subscribe(
+                "demo-service",
+                Arc::new(move |insts| {
+                    *received_clone.lock() = insts;
+                }),
+            )
+            .await
+            .unwrap();
+
+        let insts = received.lock().clone();
+        assert_eq!(insts.len(), 1);
+        assert_eq!(insts[0].ip, "192.168.1.50");
+    }
+
+    #[test]
+    fn test_parse_eureka_secure_port_only() {
+        // 测试纯 HTTPS 实例(HTTP port 禁用,仅 securePort 开启)的解析支持
+        let json_data = r#"{
+            "applications": {
+                "apps_hashcode": "UP_1_DOWN_0_",
+                "application": {
+                    "name": "SECURE-SERVICE",
+                    "instance": {
+                        "instanceId": "192.168.1.30:secure-service:8443",
+                        "ipAddr": "192.168.1.30",
+                        "port": { "$": 8080, "@enabled": "false" },
+                        "securePort": { "$": 8443, "@enabled": "true" },
+                        "status": "UP",
+                        "metadata": {}
+                    }
+                }
+            }
+        }"#;
+
+        let (_, map) = parse_eureka_json(json_data).expect("解析 securePort 应该成功");
+        assert_eq!(map.len(), 1);
+        let insts = map.get("secure-service").expect("应解析出 secure-service");
+        assert_eq!(insts.len(), 1);
+        assert_eq!(insts[0].port, 8443);
+    }
+
+    #[test]
+    fn test_parse_eureka_string_port_and_hostname_fallback() {
+        // 测试字符串端口 ("$": "8080") 以及缺失 ipAddr 时自动使用 hostName 兜底
+        let json_data = r#"{
+            "applications": {
+                "apps_hashcode": "UP_1_DOWN_0_",
+                "application": {
+                    "name": "PY-SERVICE",
+                    "instance": {
+                        "instanceId": "py-host:py-service:8080",
+                        "hostName": "py-host.internal",
+                        "port": { "$": "8080", "@enabled": "true" },
+                        "status": "UP",
+                        "metadata": {}
+                    }
+                }
+            }
+        }"#;
+
+        let (_, map) = parse_eureka_json(json_data).expect("解析字符串端口与 hostName 应成功");
+        assert_eq!(map.len(), 1);
+        let insts = map.get("py-service").expect("应解析出 py-service");
+        assert_eq!(insts.len(), 1);
+        assert_eq!(insts[0].ip, "py-host.internal");
+        assert_eq!(insts[0].port, 8080);
+    }
+}

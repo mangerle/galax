@@ -107,11 +107,7 @@ impl SystemInfo {
         let discovery_types = config
             .discovery
             .iter()
-            .map(|d| match d {
-                galax_common::DiscoveryConfig::Static { .. } => "Static".to_string(),
-                galax_common::DiscoveryConfig::Nacos { .. } => "Nacos".to_string(),
-                galax_common::DiscoveryConfig::Dns { .. } => "Dns".to_string(),
-            })
+            .map(|d| d.type_name().to_string())
             .collect::<Vec<_>>();
         let log_format = match config.log.format {
             galax_config::LogFormat::Full => "full",

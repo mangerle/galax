@@ -68,7 +68,7 @@
       <!-- 服务类型 Tag 渲染与操作列 (与路由配置列表保持一致) -->
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'type'">
-          <a-tag :color="record.type === 'Nacos' ? 'blue' : record.type === 'Dns' ? 'purple' : 'orange'">
+          <a-tag :color="record.type === 'Nacos' ? 'blue' : record.type === 'Dns' ? 'purple' : record.type === 'Eureka' ? 'green' : 'orange'">
             {{ record.type || 'Static' }}
           </a-tag>
         </template>
@@ -260,6 +260,7 @@ const filterState = reactive({
 const typeOptions = [
   { label: 'Static (静态配置)', value: 'Static' },
   { label: 'Nacos (Nacos服务发现)', value: 'Nacos' },
+  { label: 'Eureka (Eureka服务发现)', value: 'Eureka' },
   { label: 'Dns (DNS域名发现)', value: 'Dns' },
 ];
 

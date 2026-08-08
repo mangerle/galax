@@ -1,7 +1,9 @@
 //! 服务发现客户端构造:从 [`DiscoveryConfig`] 构造对应的 [`DiscoveryClient`] 实现。
 
 use crate::client::DiscoveryClient;
-use crate::{DnsDiscoveryClient, NacosDiscoveryClient, StaticDiscoveryClient};
+use crate::{
+    DnsDiscoveryClient, EurekaDiscoveryClient, NacosDiscoveryClient, StaticDiscoveryClient,
+};
 use anyhow::Result;
 use galax_common::DiscoveryConfig;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use std::sync::Arc;
 /// - 启动期批量构造(见 `galax::dynamic_route::build_discovery_client`);
 /// - 运行期 `DiscoverySourceUpserted` 事件处理(数据面 `add_client`)。
 ///
-/// `id` 为空时按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name),
+/// `id` 为空时按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name、Eureka 用首个 service_url),
 /// 保证运行期可定位;兜底 id 在多源场景下可能冲突,生产环境应显式提供 id。
 pub async fn build_discovery_client_from_config(
     config: &DiscoveryConfig,
@@ -92,6 +94,30 @@ pub async fn build_discovery_client_from_config(
             .await;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
         }
+        DiscoveryConfig::Eureka {
+            service_urls,
+            refresh_interval_secs,
+            username,
+            password,
+            ..
+        } => {
+            log::info!(
+                "构造 Eureka 发现客户端(id={}, service_urls={:?}, refresh_interval={}s, 认证={})",
+                client_id,
+                service_urls,
+                refresh_interval_secs,
+                username.is_some()
+            );
+            let client = EurekaDiscoveryClient::new(
+                client_id,
+                service_urls.clone(),
+                *refresh_interval_secs,
+                username.clone(),
+                password.clone(),
+            )
+            .await;
+            Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
+        }
     }
 }
 
@@ -139,5 +165,19 @@ mod tests {
         };
         let client = build_discovery_client_from_config(&config).await.unwrap();
         assert_eq!(client.client_id(), "static-");
+    }
+
+    #[tokio::test]
+    async fn build_eureka_client() {
+        let config = DiscoveryConfig::Eureka {
+            id: "e1".to_string(),
+            service_urls: vec!["http://127.0.0.1:8761/eureka".to_string()],
+            refresh_interval_secs: 5,
+            username: None,
+            password: None,
+        };
+        let client = build_discovery_client_from_config(&config).await.unwrap();
+        assert_eq!(client.client_id(), "e1");
+        assert_eq!(client.client_name(), "Eureka");
     }
 }

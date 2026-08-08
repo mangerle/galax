@@ -112,6 +112,21 @@ pub enum DiscoveryConfig {
         #[serde(default = "DiscoveryConfig::default_dns_ip_version")]
         ip_version: String,
     },
+    /// Eureka 服务发现:定期从 Eureka Server 全量拉取服务列表与实例。
+    Eureka {
+        /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
+        #[serde(default)]
+        id: String,
+        /// Eureka 服务器地址列表(支持节点故障切换),例如 ["http://127.0.0.1:8761/eureka"]
+        service_urls: Vec<String>,
+        /// 重新拉取与解析间隔(秒),默认 5
+        #[serde(default = "DiscoveryConfig::default_eureka_refresh_interval")]
+        refresh_interval_secs: u64,
+        /// 认证用户名,可选
+        username: Option<String>,
+        /// 认证密码,可选
+        password: Option<String>,
+    },
 }
 
 impl DiscoveryConfig {
@@ -125,25 +140,32 @@ impl DiscoveryConfig {
         "ipv4".to_string()
     }
 
+    /// Eureka 重新拉取与解析间隔默认值(秒)
+    fn default_eureka_refresh_interval() -> u64 {
+        5
+    }
+
     /// 返回源唯一标识(可能为空串,由消费方兜底)。
     pub fn id(&self) -> &str {
         match self {
             DiscoveryConfig::Static { id, .. } => id,
             DiscoveryConfig::Nacos { id, .. } => id,
             DiscoveryConfig::Dns { id, .. } => id,
+            DiscoveryConfig::Eureka { id, .. } => id,
         }
     }
 
-    /// 返回源类型名称("Static" / "Nacos" / "Dns"),供控制台展示与日志。
+    /// 返回源类型名称("Static" / "Nacos" / "Dns" / "Eureka"),供控制台展示与日志。
     pub fn type_name(&self) -> &'static str {
         match self {
             DiscoveryConfig::Static { .. } => "Static",
             DiscoveryConfig::Nacos { .. } => "Nacos",
             DiscoveryConfig::Dns { .. } => "Dns",
+            DiscoveryConfig::Eureka { .. } => "Eureka",
         }
     }
 
-    /// 若 id 为空,按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name),
+    /// 若 id 为空,按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name、Eureka 用首个 service_url),
     /// 保证 ConfigStore 持久化与运行期增删可定位。生产环境建议显式提供 id。
     pub fn ensure_id(&mut self) {
         match self {
@@ -166,6 +188,17 @@ impl DiscoveryConfig {
             } => {
                 if id.is_empty() {
                     *id = format!("dns-{}", service_name);
+                }
+            }
+            DiscoveryConfig::Eureka {
+                id, service_urls, ..
+            } => {
+                if id.is_empty() {
+                    let first = service_urls
+                        .first()
+                        .map(|s| s.as_str())
+                        .unwrap_or("localhost");
+                    *id = format!("eureka-{}", first);
                 }
             }
         }

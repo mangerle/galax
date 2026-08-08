@@ -1427,13 +1427,16 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
+ "base64",
  "futures",
  "galax-common",
  "log",
  "nacos-sdk",
  "parking_lot",
  "serde",
+ "serde_json",
  "tokio",
+ "ureq",
 ]
 
 [[package]]

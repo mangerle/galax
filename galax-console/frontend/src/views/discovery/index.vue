@@ -25,6 +25,7 @@
         <template v-else-if="column.key === 'detail'">
           <span v-if="record.type === 'Nacos'">{{ record.config.server_addr }}</span>
           <span v-else-if="record.type === 'Dns'">{{ record.config.domain }}:{{ record.config.port ?? '80/443' }}</span>
+          <span v-else-if="record.type === 'Eureka'">{{ (record.config.service_urls || []).join(', ') }}</span>
           <span v-else>服务数: {{ Object.keys(record.config.services || {}).length }}</span>
         </template>
         <template v-else-if="column.key === 'active'">
@@ -64,6 +65,9 @@
             <a-radio-button value="Nacos">
               <CloudServerOutlined style="margin-right: 6px" />Nacos
             </a-radio-button>
+            <a-radio-button value="Eureka">
+              <CompassOutlined style="margin-right: 6px" />Eureka
+            </a-radio-button>
             <a-radio-button value="Dns">
               <GlobalOutlined style="margin-right: 6px" />DNS
             </a-radio-button>
@@ -71,7 +75,7 @@
         </a-form-item>
 
         <a-form-item label="来源 ID" required>
-          <a-input v-model:value="formState.id" placeholder="唯一标识，如 prod-nacos / static-gateway / dns-baidu" />
+          <a-input v-model:value="formState.id" placeholder="唯一标识，如 prod-nacos / static-gateway / eureka-center" />
         </a-form-item>
 
         <template v-if="formState.type === 'Nacos'">
@@ -88,7 +92,7 @@
             <a-row :gutter="16">
               <a-col :span="12">
                 <a-form-item label="用户名">
-                  <a-input v-model:value="formState.username" placeholder="可选" />
+                  <a-input v-model:value="formState.username" placeholder="可选" autocomplete="off" />
                 </a-form-item>
               </a-col>
               <a-col :span="12">
@@ -99,6 +103,63 @@
                   <a-input-password
                     v-model:value="formState.password"
                     :placeholder="drawerMode === 'edit' ? '不修改则保持不变(清空会删除密码)' : '可选'"
+                    autocomplete="new-password"
+                  />
+                </a-form-item>
+              </a-col>
+            </a-row>
+          </div>
+        </template>
+
+        <template v-else-if="formState.type === 'Eureka'">
+          <div class="nacos-config-card">
+            <a-form-item label="服务器 URL" required>
+              <div
+                v-for="(item, idx) in formState.eureka_service_urls"
+                :key="idx"
+                style="display: flex; gap: 8px; margin-bottom: 8px"
+              >
+                <a-input
+                  v-model:value="item.url"
+                  placeholder="如 http://127.0.0.1:8761/eureka"
+                  style="flex: 1"
+                />
+                <a-button
+                  type="text"
+                  danger
+                  :disabled="formState.eureka_service_urls.length <= 1"
+                  @click="removeEurekaUrl(idx)"
+                >
+                  <template #icon><DeleteOutlined /></template>
+                </a-button>
+              </div>
+              <a-button type="dashed" block @click="addEurekaUrl">
+                <template #icon><PlusOutlined /></template> 添加服务器 URL
+              </a-button>
+            </a-form-item>
+            <a-row :gutter="16">
+              <a-col :span="8">
+                <a-form-item label="刷新周期 (秒)">
+                  <a-input-number
+                    v-model:value="formState.eureka_refresh_interval_secs"
+                    :min="1"
+                    :max="3600"
+                    style="width: 100%"
+                  />
+                  <span class="form-hint">默认 5 秒</span>
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="用户名">
+                  <a-input v-model:value="formState.eureka_username" placeholder="可选" autocomplete="off" />
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="密码">
+                  <a-input-password
+                    v-model:value="formState.eureka_password"
+                    :placeholder="drawerMode === 'edit' ? '不修改则保持不变' : '可选'"
+                    autocomplete="new-password"
                   />
                 </a-form-item>
               </a-col>
@@ -256,6 +317,7 @@ import {
   ClusterOutlined,
   CloudServerOutlined,
   GlobalOutlined,
+  CompassOutlined,
   ApiOutlined,
 } from '@ant-design/icons-vue';
 import request from '../../utils/request';
@@ -279,6 +341,7 @@ function typeColor(type: string): string {
   switch (type) {
     case 'Nacos': return 'blue';
     case 'Dns': return 'purple';
+    case 'Eureka': return 'green';
     default: return 'orange';
   }
 }
@@ -294,7 +357,7 @@ interface Service {
   instances: Instance[];
 }
 interface FormState {
-  type: 'Static' | 'Nacos' | 'Dns';
+  type: 'Static' | 'Nacos' | 'Dns' | 'Eureka';
   id: string;
   // Nacos
   server_addr: string;
@@ -310,6 +373,11 @@ interface FormState {
   dns_port: number | undefined;
   dns_resolve_interval_secs: number;
   dns_ip_version: string;
+  // Eureka
+  eureka_service_urls: { url: string }[];
+  eureka_refresh_interval_secs: number;
+  eureka_username: string;
+  eureka_password: string;
 }
 
 function emptyInstance(): Instance {
@@ -333,10 +401,21 @@ function emptyForm(): FormState {
     dns_port: undefined,
     dns_resolve_interval_secs: 30,
     dns_ip_version: 'ipv4',
+    eureka_service_urls: [{ url: '' }],
+    eureka_refresh_interval_secs: 5,
+    eureka_username: '',
+    eureka_password: '',
   };
 }
 
 const formState = ref<FormState>(emptyForm());
+
+function addEurekaUrl() {
+  formState.value.eureka_service_urls.push({ url: '' });
+}
+function removeEurekaUrl(idx: number) {
+  formState.value.eureka_service_urls.splice(idx, 1);
+}
 
 function addService() {
   formState.value.services.push(emptyService());
@@ -390,6 +469,7 @@ function showEditDrawer(record: any) {
         })),
       }))
     : [];
+  const eurekaUrls = (c.service_urls || []).map((u: string) => ({ url: u }));
   formState.value = {
     type: record.type,
     id: record.id,
@@ -398,13 +478,17 @@ function showEditDrawer(record: any) {
     group: c.group || '',
     username: c.username || '',
     // 编辑时以哨兵回填:后端识别 ****** 时保留原密码(防止字面量覆盖真实口令)
-    password: drawerMode.value === 'edit' ? '******' : c.password || '',
+    password: drawerMode.value === 'edit' && record.type === 'Nacos' ? '******' : c.password || '',
     services: services.length ? services : [emptyService()],
     dns_service_name: c.service_name || '',
     dns_domain: c.domain || '',
     dns_port: c.port ?? undefined,
     dns_resolve_interval_secs: c.resolve_interval_secs ?? 30,
     dns_ip_version: c.ip_version || 'ipv4',
+    eureka_service_urls: eurekaUrls.length ? eurekaUrls : [{ url: '' }],
+    eureka_refresh_interval_secs: c.refresh_interval_secs ?? 5,
+    eureka_username: c.username || '',
+    eureka_password: drawerMode.value === 'edit' && record.type === 'Eureka' ? '******' : c.password || '',
   };
   drawerVisible.value = true;
 }
@@ -454,6 +538,23 @@ function buildPayload(): any | null {
       port: formState.value.dns_port ?? null,
       resolve_interval_secs: formState.value.dns_resolve_interval_secs,
       ip_version: formState.value.dns_ip_version,
+    };
+  }
+  if (formState.value.type === 'Eureka') {
+    const urls = formState.value.eureka_service_urls
+      .map(item => item.url.trim())
+      .filter(Boolean);
+    if (urls.length === 0) {
+      message.warning('请至少填写一个 Eureka 服务器 URL');
+      return null;
+    }
+    return {
+      type: 'Eureka',
+      id: formState.value.id,
+      service_urls: urls,
+      refresh_interval_secs: formState.value.eureka_refresh_interval_secs || 5,
+      username: formState.value.eureka_username || null,
+      password: formState.value.eureka_password || null,
     };
   }
   return {
