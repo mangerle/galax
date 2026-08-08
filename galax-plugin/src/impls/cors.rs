@@ -11,8 +11,6 @@ use std::sync::Arc;
 
 pub struct CorsPlugin {
     allow_origins: Vec<String>,
-    allow_credentials: Option<bool>,
-    max_age: Option<u32>,
     precompiled_allow_methods: Option<http::HeaderValue>,
     precompiled_allow_headers: Option<http::HeaderValue>,
     precompiled_allow_credentials: Option<http::HeaderValue>,
@@ -43,8 +41,6 @@ impl CorsPlugin {
 
         Self {
             allow_origins,
-            allow_credentials,
-            max_age,
             precompiled_allow_methods,
             precompiled_allow_headers,
             precompiled_allow_credentials,
@@ -52,14 +48,14 @@ impl CorsPlugin {
         }
     }
 
-    // 辅助函数：根据请求的 Origin 头，计算最合适的 Access-Control-Allow-Origin 值
     fn resolve_allowed_origin(&self, request_origin: Option<&str>) -> Option<http::HeaderValue> {
         let is_wildcard = self.allow_origins.iter().any(|o| o == "*");
+        let credentials_enabled = self.precompiled_allow_credentials.is_some();
 
         match request_origin {
             Some(origin) => {
                 if is_wildcard {
-                    if self.allow_credentials == Some(true) {
+                    if credentials_enabled {
                         // 规范合规要求：当 allow_credentials 为 true 时，Access-Control-Allow-Origin 不能是通配符 *
                         // 必须返回当前请求的具体 origin
                         http::HeaderValue::from_str(origin).ok()
@@ -78,7 +74,7 @@ impl CorsPlugin {
             }
             None => {
                 // 如果请求本身无 Origin 头，但在配置中有通配符，可以下发 *
-                if is_wildcard && self.allow_credentials != Some(true) {
+                if is_wildcard && !credentials_enabled {
                     Some(http::HeaderValue::from_static("*"))
                 } else {
                     None
@@ -138,14 +134,14 @@ impl GatewayPlugin for CorsPlugin {
                         headers.to_str().unwrap_or("").to_string(),
                     );
                 }
-                if self.allow_credentials == Some(true) {
+                if self.precompiled_allow_credentials.is_some() {
                     cors_headers.insert(
                         "Access-Control-Allow-Credentials".to_string(),
                         "true".to_string(),
                     );
                 }
-                if let Some(age) = self.max_age {
-                    cors_headers.insert("Access-Control-Max-Age".to_string(), age.to_string());
+                if let Some(ref max_age) = self.precompiled_max_age {
+                    cors_headers.insert("Access-Control-Max-Age".to_string(), max_age.to_str().unwrap_or("").to_string());
                 }
 
                 log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");
