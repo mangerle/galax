@@ -13,11 +13,13 @@ use galax_config::{CertificateConfig, DomainConfig};
 
 /// 证书上下文管理器，负责域名与 SSL 证书上下文的映射管理。
 pub struct TlsCertificateManager {
-    // 域名与证书 ID 映射关系，例如 "api.example.com" -> "example-com-cert"
-    domain_to_cert: HashMap<String, String>,
+    // 通配符条目(含 *)→ 证书 ID 映射。精确域名**不**进本表:精确匹配走
+    // exact_cert_by_lower_domain 的 O(1) 直查,握手路径的全表迭代只遍历
+    // 通配符条目(通常个位数)——旧实现把全部域名(含精确)都放进迭代表,
+    // 域名上千时每次 TLS 握手 O(D) 扫描。
+    wildcard_cert_by_pattern: HashMap<String, String>,
     // 小写化 key 的精确匹配索引:domain.to_ascii_lowercase() -> cert_id。
-    // 精确匹配 O(1) 直查(旧实现每握手全表 O(D) 迭代 eq_ignore_ascii_case);
-    // 通配符条目(含 *)不进本表,仍走全表迭代(通常个位数)。
+    // 精确匹配 O(1) 直查(旧实现每握手全表 O(D) 迭代 eq_ignore_ascii_case)。
     exact_cert_by_lower_domain: HashMap<String, String>,
     // 证书 ID 与底层已预构建的 SslContext 的映射关系，避免每次握手都重新加载证书文件
     cert_contexts: HashMap<String, SslContext>,
@@ -33,13 +35,15 @@ impl TlsCertificateManager {
         domains: &[DomainConfig],
         default_cert_paths: Option<(&str, &str)>,
     ) -> Result<Self> {
-        let mut domain_to_cert = HashMap::new();
+        let mut wildcard_cert_by_pattern = HashMap::new();
         let mut exact_cert_by_lower_domain = HashMap::new();
         for d in domains {
             if let Some(cert_id) = &d.certificate_id {
-                domain_to_cert.insert(d.host.clone(), cert_id.clone());
-                if !d.host.contains('*') {
-                    // 精确域名走小写化索引;通配符条目仍留在 domain_to_cert 全表迭代
+                if d.host.contains('*') {
+                    // 通配符条目进独立表:握手路径的全表迭代只遍历它(通常个位数)
+                    wildcard_cert_by_pattern.insert(d.host.clone(), cert_id.clone());
+                } else {
+                    // 精确域名走小写化索引 O(1) 直查,不进迭代表
                     exact_cert_by_lower_domain.insert(d.host.to_ascii_lowercase(), cert_id.clone());
                 }
             }
@@ -124,7 +128,7 @@ impl TlsCertificateManager {
         }
 
         Ok(Self {
-            domain_to_cert,
+            wildcard_cert_by_pattern,
             exact_cert_by_lower_domain,
             cert_contexts,
             default_context,
@@ -148,8 +152,9 @@ impl TlsCertificateManager {
         // 大小写不敏感(DNS 规范) + 点号边界(防 notexample.com 误命中 *.example.com)。
         // 多个通配符同时命中时取后缀最长(最具体)者,消除 HashMap 迭代顺序不确定性
         // (如 *.example.com 与 *.sub.example.com 并存时,api.sub.example.com 应稳定选后者)。
+        // 只遍历通配符条目表:精确域名已在步骤 1 的 O(1) 直查中覆盖。
         let mut best: Option<(usize, &String)> = None;
-        for (pattern, cert_id) in &self.domain_to_cert {
+        for (pattern, cert_id) in &self.wildcard_cert_by_pattern {
             if galax_common::matches_wildcard_suffix(pattern, servername) {
                 let specificity = pattern.len();
                 if best.map(|(s, _)| specificity > s).unwrap_or(true) {
