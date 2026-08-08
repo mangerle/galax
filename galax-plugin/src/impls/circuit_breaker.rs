@@ -35,7 +35,7 @@ pub struct CircuitBreakerParams {
 
 pub struct CircuitBreakerPlugin {
     fallback_status: u16,
-    fallback_body: String,
+    fallback_body: Arc<str>,
     runtime: Mutex<BreakerRuntime>,
 }
 
@@ -49,7 +49,7 @@ impl CircuitBreakerPlugin {
         };
         Self {
             fallback_status: params.fallback_status,
-            fallback_body: params.fallback_body,
+            fallback_body: Arc::from(params.fallback_body),
             runtime: Mutex::new(BreakerRuntime::new(
                 thresholds,
                 params.wait_duration_in_open_state,
@@ -78,7 +78,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         if !allow {
             return Ok(PluginAction::ShortCircuit {
                 status: self.fallback_status,
-                body: self.fallback_body.clone(),
+                body: self.fallback_body.to_string(),
                 headers: None,
             });
         }
