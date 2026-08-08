@@ -191,7 +191,10 @@ pub async fn require_admin(
 
 /// 查询控制台初始化状态。前端据此判断显示引导页或登录页。
 pub async fn setup_status_handler(State(state): State<Arc<AppState>>) -> Response {
-    let initialized = match state.config_store.load_config().await {
+    // 走短 TTL 配置快照缓存:本端点为公开无鉴权端点(无任何限流),旧实现每次
+    // 请求全量加载配置(File 后端大配置解析可达秒级),洪泛可占满 spawn_blocking
+    // 池并放大存储负载。写路径成功后会显式失效缓存,初始化状态最多滞后 500ms。
+    let initialized = match state.load_config_cached().await {
         Ok(config) => !config.users.is_empty(),
         Err(e) => {
             log::error!("查询初始化状态时读取动态配置失败: {:?}", e);
@@ -320,7 +323,10 @@ pub async fn login_handler(
             "登录尝试过于频繁,请稍后再试",
         );
     }
-    let config = match state.config_store.load_config().await {
+    // 走短 TTL 配置快照缓存:登录为公开可洪泛端点,旧实现每次请求全量加载
+    // 配置(File 大配置解析可达秒级),攻击流量可占满 spawn_blocking 池。
+    // 用户写路径成功后会显式失效缓存,新建/停用用户最多滞后 500ms 可见。
+    let config = match state.load_config_cached().await {
         Ok(c) => c,
         Err(e) => {
             log::error!("读取动态配置失败: {:?}", e);
