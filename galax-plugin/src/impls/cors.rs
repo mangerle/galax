@@ -141,7 +141,10 @@ impl GatewayPlugin for CorsPlugin {
                     );
                 }
                 if let Some(ref max_age) = self.precompiled_max_age {
-                    cors_headers.insert("Access-Control-Max-Age".to_string(), max_age.to_str().unwrap_or("").to_string());
+                    cors_headers.insert(
+                        "Access-Control-Max-Age".to_string(),
+                        max_age.to_str().unwrap_or("").to_string(),
+                    );
                 }
 
                 log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");

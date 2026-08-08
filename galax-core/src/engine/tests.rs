@@ -428,3 +428,90 @@ async fn test_full_reload_syncs_discovery_sources() {
         "同 id 更新应重建客户端(add_client upsert 后移至末尾)"
     );
 }
+
+#[tokio::test]
+async fn test_active_conns_saturating_and_reselect_cleanup() {
+    use galax_discovery::ServiceInstance;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let inst1 = Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst1".to_string(),
+        ip: "127.0.0.1".to_string(),
+        port: 8080,
+        weight: 1,
+        metadata: HashMap::new(),
+        active_conns: Default::default(),
+    });
+
+    let inst2 = Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst2".to_string(),
+        ip: "127.0.0.2".to_string(),
+        port: 8080,
+        weight: 1,
+        metadata: HashMap::new(),
+        active_conns: Default::default(),
+    });
+
+    let mut ctx = galax_plugin::GatewayCtx::default();
+
+    // 1. 模拟 select_lb_peer 挑选 inst1
+    if let Some(old_inst) = ctx.target_instance.take() {
+        let _ = old_inst
+            .active_conns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+                Some(x.saturating_sub(1))
+            });
+    }
+    inst1.active_conns.fetch_add(1, Ordering::Relaxed);
+    ctx.target_instance = Some(inst1.clone());
+    assert_eq!(inst1.active_conns.load(Ordering::Relaxed), 1);
+
+    // 2. 模拟重试重新挑选 inst2，验证旧实例 inst1 计数归还
+    if let Some(old_inst) = ctx.target_instance.take() {
+        let _ = old_inst
+            .active_conns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+                Some(x.saturating_sub(1))
+            });
+    }
+    inst2.active_conns.fetch_add(1, Ordering::Relaxed);
+    ctx.target_instance = Some(inst2.clone());
+
+    assert_eq!(
+        inst1.active_conns.load(Ordering::Relaxed),
+        0,
+        "旧实例计数应被正确归还"
+    );
+    assert_eq!(
+        inst2.active_conns.load(Ordering::Relaxed),
+        1,
+        "新实例计数应增加"
+    );
+
+    // 3. 模拟正常 handle_logging 扣减
+    if let Some(ref inst) = ctx.target_instance {
+        let _ = inst
+            .active_conns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+                Some(x.saturating_sub(1))
+            });
+    }
+    assert_eq!(inst2.active_conns.load(Ordering::Relaxed), 0);
+
+    // 4. 模拟二次/过度扣减，验证 saturating_sub 防护不下溢
+    if let Some(ref inst) = ctx.target_instance {
+        let _ = inst
+            .active_conns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+                Some(x.saturating_sub(1))
+            });
+    }
+    assert_eq!(
+        inst2.active_conns.load(Ordering::Relaxed),
+        0,
+        "过度减扣应饱和为 0 避免下溢"
+    );
+}

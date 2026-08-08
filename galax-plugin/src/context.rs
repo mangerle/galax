@@ -9,6 +9,7 @@ use std::sync::Arc;
 /// trait 的回调方法可直接以 `&mut GatewayCtx` 入参,在阶段间共享请求级状态(如请求起始时刻、
 /// 上游响应码),无需借助请求头等带外通道传递。`galax-core` 通过 re-export 复用本类型
 /// 作为其 `ProxyHttp::CTX`。
+#[derive(Default)]
 pub struct GatewayCtx {
     /// 匹配到的运行时路由定义。以 Arc 共享注册中心内的不可变 Route，避免每请求深拷贝。
     pub matched_route: Option<Arc<Route>>,

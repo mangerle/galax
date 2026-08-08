@@ -17,8 +17,11 @@ impl Gateway {
         ctx: &mut GatewayCtx,
     ) {
         if let Some(ref inst) = ctx.target_instance {
-            inst.active_conns
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = inst.active_conns.fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |x| Some(x.saturating_sub(1)),
+            );
         }
         if ctx.request_start.is_some() {
             metrics::ACTIVE_REQUESTS.dec();

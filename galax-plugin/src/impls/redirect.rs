@@ -16,8 +16,7 @@ pub struct RedirectPlugin {
 
 impl RedirectPlugin {
     pub fn new(status: u16, location: String) -> Self {
-        let precompiled_headers =
-            HashMap::from([("Location".to_string(), location)]);
+        let precompiled_headers = HashMap::from([("Location".to_string(), location)]);
         Self {
             status,
             precompiled_headers,
@@ -37,10 +36,7 @@ impl GatewayPlugin for RedirectPlugin {
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         let _ = session;
-        log::debug!(
-            "Redirect 插件触发，状态码: {}",
-            self.status,
-        );
+        log::debug!("Redirect 插件触发，状态码: {}", self.status,);
 
         Ok(PluginAction::ShortCircuit {
             status: self.status,

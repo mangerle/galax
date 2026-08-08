@@ -182,6 +182,13 @@ impl Gateway {
             instance.port
         };
 
+        if let Some(old_inst) = ctx.target_instance.take() {
+            let _ = old_inst.active_conns.fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |x| Some(x.saturating_sub(1)),
+            );
+        }
         instance
             .active_conns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
