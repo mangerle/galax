@@ -219,10 +219,11 @@ impl DnsDiscoveryClient {
             });
         }
 
-        if instances.is_empty() {
-            return Err(anyhow::anyhow!("DNS 解析返回空结果"));
-        }
-
+        // 解析成功但无记录(服务下线/Nacos 化迁移)时返回空列表而非 Err:
+        // 空结果是合法状态,周期模式下必须传播给订阅者,把已删除的实例从
+        // LB 池中移除;若在此返回 Err,后台任务保留旧实例列表并仅打 warn,
+        // 网关会无限期把流量打向已删除的 IP。真正的解析失败(超时/NXDOMAIN
+        // 等 lookup_host 错误)仍走 Err,后台任务保留旧列表继续重试。
         Ok(instances)
     }
 }
