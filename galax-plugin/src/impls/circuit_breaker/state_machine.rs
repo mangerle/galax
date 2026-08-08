@@ -74,7 +74,21 @@ impl BreakerRuntime {
         }
     }
 
-    pub fn on_response(&mut self, is_failure: bool, duration_ms: u64, now: Instant) {
+    /// 记录一次调用结果。
+    ///
+    /// `is_probe`:本次响应是否属于 HalfOpen 探测请求(由 request_filter 放行
+    /// 探测时在 ctx.breaker_probe 置位)。响应不携带请求身份,Closed 时期遗留的
+    /// 慢请求(慢上游正是熔断器最需要应对的场景)其响应可能在 Open→冷却→
+    /// HalfOpen 期间到达——若误当探测结果:释放真实探测的槽位、把遗留请求的
+    /// 耗时计入探测成功数、或由遗留失败重新打开熔断器(上游已恢复却额外中断)。
+    /// 非探测请求的响应在 HalfOpen 分支必须忽略,不得触碰探测状态机。
+    pub fn on_response(
+        &mut self,
+        is_failure: bool,
+        duration_ms: u64,
+        now: Instant,
+        is_probe: bool,
+    ) {
         let is_slow = duration_ms >= self.slow_call_duration_ms;
         match self.state {
             BreakerState::Closed => {
@@ -92,6 +106,12 @@ impl BreakerRuntime {
                 }
             }
             BreakerState::HalfOpen => {
+                // 非探测请求的遗留响应(Closed 时期放行、响应晚到):忽略,
+                // 不得释放探测槽、不得计入探测成功数、不得触发重开。
+                if !is_probe {
+                    log::debug!("熔断降级插件: 半开 (HalfOpen) 状态收到非探测请求的遗留响应,忽略");
+                    return;
+                }
                 // 探测请求已返回,释放探测槽
                 self.recovery.reset_probe();
                 if is_failure || is_slow {

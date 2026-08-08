@@ -66,6 +66,15 @@ pub struct GatewayCtx {
     /// 当前 query 已缺失凭证参数,验签必失败。剥离插件在动手前快照一次,
     /// 签名插件优先使用快照。仅剥离发生时填充,其余请求保持 None。
     pub original_query: Option<String>,
+
+    /// 本请求是否被熔断器作为 HalfOpen 探测请求放行(CircuitBreaker 插件使用)。
+    ///
+    /// 响应不携带请求身份,探测请求与 Closed 时期遗留的慢请求无法从响应侧
+    /// 区分——遗留请求的响应在 HalfOpen 期间到达时,若被误当作探测结果记账,
+    /// 会错误释放探测槽/计入探测成功/重新打开熔断器。request_filter 放行探测
+    /// 时置位,response_filter / on_proxy_error 据此判定响应归属,非探测请求
+    /// 的响应在 HalfOpen 分支直接忽略。仅熔断器启用时置位,其余请求保持 false。
+    pub breaker_probe: bool,
 }
 
 impl GatewayCtx {

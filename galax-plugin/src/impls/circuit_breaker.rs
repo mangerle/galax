@@ -69,11 +69,12 @@ impl GatewayPlugin for CircuitBreakerPlugin {
     async fn request_filter(
         &self,
         _session: &mut Session,
-        _ctx: &mut GatewayCtx,
+        ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let allow = {
+        let (allow, is_probe) = {
             let mut rt = self.runtime.lock();
-            rt.on_request(Instant::now())
+            let allow = rt.on_request(Instant::now());
+            (allow, rt.state == BreakerState::HalfOpen)
         };
         if !allow {
             return Ok(PluginAction::ShortCircuit {
@@ -82,6 +83,10 @@ impl GatewayPlugin for CircuitBreakerPlugin {
                 headers: None,
             });
         }
+        // 标记本请求是否作为 HalfOpen 探测被放行:响应侧据此判定响应归属,
+        // 避免 Closed 时期遗留的慢请求响应在 HalfOpen 期间被误当作探测结果
+        // (见 ctx.breaker_probe 与 on_response 的 is_probe 参数)。
+        ctx.breaker_probe = is_probe;
 
         Ok(PluginAction::Continue)
     }
@@ -105,10 +110,11 @@ impl GatewayPlugin for CircuitBreakerPlugin {
 
         // 2. 失败判定(5xx);慢调用判定交给 on_response 内部(用 slow_call_duration_ms)
         let is_failure = status >= 500;
+        let is_probe = ctx.breaker_probe;
 
         {
             let mut rt = self.runtime.lock();
-            rt.on_response(is_failure, duration_ms, Instant::now());
+            rt.on_response(is_failure, duration_ms, Instant::now(), is_probe);
         }
 
         Ok(())
@@ -117,6 +123,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
     /// fail_to_proxy 阶段:连接拒绝/超时等未产生响应的错误同样计入失败。
     /// 否则上游整体宕机(连接层故障)时熔断器统计不到失败,无法 Open,
     /// 每次请求都直连死上游;HalfOpen 探测连接失败也只能靠超时回退。
+    ///
+    /// 调用侧(core)已保证本回调只在「上游从未响应且错误源在上游侧」时触发
+    /// (见 handle_fail_to_proxy),此处仅需区分探测与非探测请求的响应归属。
     async fn on_proxy_error(&self, ctx: &mut GatewayCtx) -> anyhow::Result<()> {
         let duration_ms = ctx
             .upstream_start
@@ -124,7 +133,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             .map(|start| start.elapsed().as_millis() as u64)
             .unwrap_or(0);
         let mut rt = self.runtime.lock();
-        rt.on_response(true, duration_ms, Instant::now());
+        rt.on_response(true, duration_ms, Instant::now(), ctx.breaker_probe);
         Ok(())
     }
 }
@@ -383,7 +392,7 @@ mod tests {
         let now = Instant::now();
         // 最小调用数 4,仅记录 3 次失败,不应迁移
         for _ in 0..3 {
-            rt.on_response(true, FAST_MS, now);
+            rt.on_response(true, FAST_MS, now, false);
         }
         assert_eq!(rt.state, BreakerState::Closed);
         assert_eq!(rt.window.records.len(), 3);
@@ -394,10 +403,10 @@ mod tests {
         let mut rt = make_runtime();
         let now = Instant::now();
         // 4 次调用,3 次失败(75% > 50%),均不慢
-        rt.on_response(true, FAST_MS, now);
-        rt.on_response(true, FAST_MS, now);
-        rt.on_response(true, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(true, FAST_MS, now, false);
+        rt.on_response(true, FAST_MS, now, false);
+        rt.on_response(true, FAST_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
         assert_eq!(rt.state, BreakerState::Open);
         assert_eq!(
             rt.recovery.open_since,
@@ -412,10 +421,10 @@ mod tests {
         let mut rt = make_runtime();
         let now = Instant::now();
         // 4 次调用,2 次慢调用(50% >= 50%),均非失败
-        rt.on_response(false, SLOW_MS, now);
-        rt.on_response(false, SLOW_MS, now);
-        rt.on_response(false, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(false, SLOW_MS, now, false);
+        rt.on_response(false, SLOW_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
         assert_eq!(rt.state, BreakerState::Open);
     }
 
@@ -424,10 +433,10 @@ mod tests {
         let mut rt = make_runtime();
         let now = Instant::now();
         // 4 次调用,1 次失败 1 次慢(各 25% < 50%),不迁移
-        rt.on_response(true, FAST_MS, now);
-        rt.on_response(false, SLOW_MS, now);
-        rt.on_response(false, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(true, FAST_MS, now, false);
+        rt.on_response(false, SLOW_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
         assert_eq!(rt.state, BreakerState::Closed);
     }
 
@@ -436,10 +445,10 @@ mod tests {
         let mut rt = make_runtime();
         let now = Instant::now();
         // 边界:4 次调用,2 次失败(50% >= 50%)应迁移
-        rt.on_response(true, FAST_MS, now);
-        rt.on_response(true, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(true, FAST_MS, now, false);
+        rt.on_response(true, FAST_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
         assert_eq!(
             rt.state,
             BreakerState::Open,
@@ -466,10 +475,10 @@ mod tests {
         let now = Instant::now();
         // 2 条"既失败又慢" + 2 条正常:
         // 双标记计入 fail_rate → fail_rate=0.5(达 0.5),slow_rate=0.5(未达 0.9) → 迁移
-        rt.on_response(true, SLOW_MS, now);
-        rt.on_response(true, SLOW_MS, now);
-        rt.on_response(false, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(true, SLOW_MS, now, false);
+        rt.on_response(true, SLOW_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
         assert_eq!(
             rt.state,
             BreakerState::Open,
@@ -494,10 +503,10 @@ mod tests {
         let now = Instant::now();
         // 2 条"既失败又慢" + 2 条正常:
         // 双标记计入 slow_rate → slow_rate=0.5(达 0.5),fail_rate=0.5(未达 0.9) → 迁移
-        rt.on_response(true, SLOW_MS, now);
-        rt.on_response(true, SLOW_MS, now);
-        rt.on_response(false, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(true, SLOW_MS, now, false);
+        rt.on_response(true, SLOW_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
+        rt.on_response(false, FAST_MS, now, false);
         assert_eq!(
             rt.state,
             BreakerState::Open,
@@ -510,7 +519,7 @@ mod tests {
         let mut rt = make_runtime();
         let now = Instant::now();
         // 边界:duration_ms 恰好等于 slow_call_duration_ms(1000),应判为慢(>=)
-        rt.on_response(false, 1000, now);
+        rt.on_response(false, 1000, now, false);
         assert!(
             rt.window.records.back().unwrap().is_slow,
             "duration_ms == 阈值应判为慢"
@@ -532,9 +541,9 @@ mod tests {
             Duration::from_millis(1000),
         );
         let now = Instant::now();
-        rt.on_response(true, FAST_MS, now); // 第 1 条:失败(将被淘汰)
-        rt.on_response(false, FAST_MS, now); // 第 2 条:成功
-        rt.on_response(true, FAST_MS, now); // 第 3 条:失败 -> 淘汰第 1 条
+        rt.on_response(true, FAST_MS, now, false); // 第 1 条:失败(将被淘汰)
+        rt.on_response(false, FAST_MS, now, false); // 第 2 条:成功
+        rt.on_response(true, FAST_MS, now, false); // 第 3 条:失败 -> 淘汰第 1 条
         assert_eq!(rt.window.records.len(), 2, "滑动窗口应淘汰超出部分");
         assert!(
             !rt.window.records.front().unwrap().is_failure,
@@ -552,10 +561,54 @@ mod tests {
         rt.recovery.probe_in_flight = true;
         rt.recovery.probe_started_at = Some(Instant::now());
         let now = Instant::now();
-        rt.on_response(true, FAST_MS, now);
+        rt.on_response(true, FAST_MS, now, true);
         assert_eq!(rt.state, BreakerState::Open);
         assert_eq!(rt.recovery.open_since, Some(now));
         assert!(!rt.recovery.probe_in_flight, "探测返回应释放探测槽");
+    }
+
+    /// 回归:Closed 时期遗留请求(非探测)的响应在 HalfOpen 期间到达时,
+    /// 不得触碰探测状态机——旧实现无条件走探测分支:释放真实探测的槽位、
+    /// 把遗留请求的耗时/结果计入探测,上游已恢复却可能被遗留失败重新打开。
+    #[test]
+    fn test_on_response_halfopen_legacy_response_ignored() {
+        let mut rt = make_runtime();
+        rt.state = BreakerState::HalfOpen;
+        rt.recovery.probe_in_flight = true;
+        rt.recovery.probe_started_at = Some(Instant::now());
+        rt.recovery.half_open_success_count = 0;
+        let now = Instant::now();
+
+        // 遗留请求的失败响应:不得重开熔断器
+        rt.on_response(true, FAST_MS, now, false);
+        assert_eq!(rt.state, BreakerState::HalfOpen, "遗留失败不得重开熔断器");
+        assert!(
+            rt.recovery.probe_in_flight,
+            "遗留响应不得释放真实探测的槽位"
+        );
+        assert_eq!(rt.recovery.half_open_success_count, 0);
+
+        // 遗留请求的慢响应:同样不得重开
+        rt.on_response(false, SLOW_MS, now, false);
+        assert_eq!(rt.state, BreakerState::HalfOpen, "遗留慢调用不得重开熔断器");
+        assert!(rt.recovery.probe_in_flight, "遗留响应不得释放探测槽");
+
+        // 遗留请求的成功响应:不得计入探测成功数
+        rt.on_response(false, FAST_MS, now, false);
+        assert_eq!(
+            rt.recovery.half_open_success_count, 0,
+            "遗留成功不得计入探测成功数"
+        );
+        assert_eq!(rt.state, BreakerState::HalfOpen);
+
+        // 真实探测随后返回:状态机保持正常运转(成功计 1,释放探测槽)
+        rt.on_response(false, FAST_MS, now, true);
+        assert_eq!(
+            rt.recovery.half_open_success_count, 1,
+            "真实探测成功应正常计数"
+        );
+        assert!(!rt.recovery.probe_in_flight, "真实探测返回应释放探测槽");
+        assert_eq!(rt.state, BreakerState::HalfOpen);
     }
 
     #[test]
@@ -564,7 +617,7 @@ mod tests {
         rt.state = BreakerState::HalfOpen;
         rt.recovery.probe_in_flight = true;
         let now = Instant::now();
-        rt.on_response(false, SLOW_MS, now);
+        rt.on_response(false, SLOW_MS, now, true);
         assert_eq!(rt.state, BreakerState::Open);
     }
 
@@ -574,7 +627,7 @@ mod tests {
         rt.state = BreakerState::HalfOpen;
         rt.recovery.probe_in_flight = true;
         let now = Instant::now();
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(false, FAST_MS, now, true);
         assert_eq!(rt.recovery.half_open_success_count, 1);
         assert_eq!(rt.state, BreakerState::HalfOpen, "未达 3 次应保持 HalfOpen");
         assert!(
@@ -589,9 +642,9 @@ mod tests {
         rt.state = BreakerState::HalfOpen;
         let now = Instant::now();
         // 探测需串行:每次 on_response 释放探测槽,下一次 on_request 才能放行新探测
-        rt.on_response(false, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(false, FAST_MS, now, true);
+        rt.on_response(false, FAST_MS, now, true);
+        rt.on_response(false, FAST_MS, now, true);
         assert_eq!(rt.state, BreakerState::Closed, "3 次探测成功应恢复 Closed");
         assert!(rt.window.records.is_empty(), "恢复 Closed 应清空记录");
     }
@@ -601,8 +654,8 @@ mod tests {
         let mut rt = make_runtime();
         rt.state = BreakerState::HalfOpen;
         let now = Instant::now();
-        rt.on_response(false, FAST_MS, now);
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(false, FAST_MS, now, true);
+        rt.on_response(false, FAST_MS, now, true);
         assert_eq!(
             rt.state,
             BreakerState::HalfOpen,
@@ -620,7 +673,7 @@ mod tests {
         let open_time = Instant::now();
         rt.recovery.open_since = Some(open_time);
         let now = Instant::now();
-        rt.on_response(true, FAST_MS, now);
+        rt.on_response(true, FAST_MS, now, false);
         assert_eq!(rt.state, BreakerState::Open);
         assert_eq!(
             rt.recovery.open_since,
@@ -638,7 +691,7 @@ mod tests {
 
         // 1. Closed -> Open:4 次全失败(100%)
         for _ in 0..4 {
-            rt.on_response(true, FAST_MS, now);
+            rt.on_response(true, FAST_MS, now, true);
         }
         assert_eq!(rt.state, BreakerState::Open);
 
@@ -651,14 +704,14 @@ mod tests {
         assert!(!rt.on_request(now), "探测在途应短路后续请求");
 
         // 4. 首个探测成功,释放探测槽
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(false, FAST_MS, now, true);
         assert!(!rt.recovery.probe_in_flight);
 
         // 5. 串行完成剩余 2 次探测,恢复 Closed
         rt.on_request(now); // 第 2 次探测
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(false, FAST_MS, now, true);
         rt.on_request(now); // 第 3 次探测
-        rt.on_response(false, FAST_MS, now);
+        rt.on_response(false, FAST_MS, now, true);
         assert_eq!(rt.state, BreakerState::Closed);
     }
 
@@ -669,7 +722,7 @@ mod tests {
 
         // 进入 Open
         for _ in 0..4 {
-            rt.on_response(true, FAST_MS, now);
+            rt.on_response(true, FAST_MS, now, true);
         }
         assert_eq!(rt.state, BreakerState::Open);
 
