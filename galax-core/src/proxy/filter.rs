@@ -93,6 +93,10 @@ impl Gateway {
                                 "MCP 聚合路由未注册",
                             );
                             ctx.short_circuited = true;
+                            // 与其余所有短路点一致:handle_logging 对 short_circuited
+                            // 请求跳过 REQUESTS 计数,此处必须手动补记,否则这些请求
+                            // 在 galax_requests_total 中完全不可见。
+                            record_request(engine::MCP_ROUTE_ID, "MCP", 404);
                             let _ = respond_short_circuit(session, 404, &err, None).await;
                             return Ok(true);
                         }
