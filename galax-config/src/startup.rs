@@ -664,6 +664,32 @@ impl GatewayConfig {
                 self.observability.port
             );
         }
+        // 四个管理端点路径必须互异且以 / 开头:路径相同(如 live 与 metrics
+        // 都配 /live)时响应 if-else 链让先匹配者恒胜出,另一端点静默失效;
+        // 不以 / 开头则与内部比较逻辑不匹配,配置期静默失配。
+        let paths = [
+            ("live_path", self.observability.live_path.as_str()),
+            ("ready_path", self.observability.ready_path.as_str()),
+            ("health_path", self.observability.health_path.as_str()),
+            ("metrics_path", self.observability.metrics_path.as_str()),
+        ];
+        for (name, path) in paths {
+            if !path.starts_with('/') {
+                anyhow::bail!("observability.{name} ({path}) 必须以 / 开头");
+            }
+        }
+        for i in 0..paths.len() {
+            for j in (i + 1)..paths.len() {
+                if paths[i].1 == paths[j].1 {
+                    anyhow::bail!(
+                        "observability.{} ({}) 与 observability.{} 路径相同,管理端点必须互异",
+                        paths[i].0,
+                        paths[i].1,
+                        paths[j].0
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
