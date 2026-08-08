@@ -198,6 +198,14 @@ impl RouteRegistry {
     where
         F: FnMut(&str) -> Option<&'a str>,
     {
+        // query 惰性解析缓存:首个 query 谓词求值时把 query_str 解析为一次
+        // HashMap,树链与回退链内全部路由复用同一份解析结果。旧实现每个
+        // query 谓词都从零 split('&') 全表扫描 + percent_decode 分配,
+        // N 条候选路由 × M 个 query 键 = N×M 次解析与堆分配;有 query 断言
+        // 的路由只是少数,大多数请求根本不触发解析(缓存保持 None)。
+        let query_cache: std::cell::RefCell<Option<HashMap<String, String>>> =
+            std::cell::RefCell::new(None);
+
         // 1. 首选在 matchit 树中进行路径检索，获取候选路由链
         let matched = self.router.at(path).ok();
 
@@ -205,7 +213,11 @@ impl RouteRegistry {
         if let Some(matched) = matched {
             for route in &matched.value.routes {
                 let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
-                    query_str.and_then(|qs| parse_query_param(qs, q_name))
+                    let mut cache = query_cache.borrow_mut();
+                    if cache.is_none() {
+                        *cache = query_str.map(parse_query_params);
+                    }
+                    cache.as_ref().and_then(|m| m.get(q_name).cloned())
                 });
 
                 if is_matched {
@@ -239,7 +251,11 @@ impl RouteRegistry {
             };
             for route in &entry.chain.routes {
                 let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
-                    query_str.and_then(|qs| parse_query_param(qs, q_name))
+                    let mut cache = query_cache.borrow_mut();
+                    if cache.is_none() {
+                        *cache = query_str.map(parse_query_params);
+                    }
+                    cache.as_ref().and_then(|m| m.get(q_name).cloned())
                 });
 
                 if is_matched {
@@ -385,12 +401,16 @@ fn validate_wildcard_placement(pattern: &str) -> bool {
     true
 }
 
-/// 从 query 字符串 (例如 "foo=bar&env=gray") 中延迟匹配单个 key 的 value。
+/// 把 query 字符串 (例如 "foo=bar&env=gray") 解析为 key → value 映射,
+/// 供单个请求内的全部 query 谓词复用(见 `match_route` 的惰性缓存)。
 ///
-/// 仅在路由配置了 Query 断言时被调用,返回的 value 做 URL 解码
-/// (`+` -> 空格, `%xx` -> 字节),使 `Exact("a b")` 能匹配 `?x=a+b`,
-/// `Exact("你好")` 能匹配 `?x=%E4%BD%A0%E5%A5%BD`。
-fn parse_query_param(query_str: &str, target_name: &str) -> Option<String> {
+/// 语义与旧 `parse_query_param` 逐谓词扫描完全一致:
+/// - key 保持原始字节与配置 key 比较(不做解码),重复 key 取首个值;
+/// - value 做 URL 解码 (`+` -> 空格, `%xx` -> 字节),使 `Exact("a b")`
+///   能匹配 `?x=a+b`, `Exact("你好")` 能匹配 `?x=%E4%BD%A0%E5%A5%BD`;
+/// - 无 `=` 的裸对 (如 `?flag`) 值为空串。
+fn parse_query_params(query_str: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
     for pair in query_str.split('&') {
         if pair.is_empty() {
             continue;
@@ -399,11 +419,11 @@ fn parse_query_param(query_str: &str, target_name: &str) -> Option<String> {
             Some((k, v)) => (k, v),
             None => (pair, ""),
         };
-        if k == target_name {
-            return Some(galax_common::url_util::percent_decode(v));
-        }
+        // or_insert_with 保留首个值(与旧实现「返回第一个匹配对」一致)
+        map.entry(k.to_string())
+            .or_insert_with(|| galax_common::url_util::percent_decode(v));
     }
-    None
+    map
 }
 
 #[cfg(test)]
