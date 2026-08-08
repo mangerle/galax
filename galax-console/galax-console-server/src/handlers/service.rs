@@ -107,7 +107,8 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
                     "port": i.port,
                     "weight": i.weight,
                     "healthy": is_healthy,
-                    "protocol": "HTTP"
+                    "protocol": "HTTP",
+                    "metadata": i.metadata
                 })
             })
             .collect();

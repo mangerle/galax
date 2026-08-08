@@ -60,6 +60,14 @@
                 <a-tag v-if="instRecord.healthy" color="green">Healthy</a-tag>
                 <a-tag v-else color="red">Unhealthy</a-tag>
               </template>
+              <template v-else-if="column.key === 'metadata'">
+                <a-space wrap v-if="instRecord.metadata && Object.keys(instRecord.metadata).length">
+                  <a-tag v-for="(v, k) in instRecord.metadata" :key="k" color="cyan">
+                    {{ k }}: {{ v }}
+                  </a-tag>
+                </a-space>
+                <span v-else style="color: rgba(0, 0, 0, 0.25)">-</span>
+              </template>
             </template>
           </a-table>
         </div>
@@ -312,25 +320,30 @@ const instanceColumns = [
     title: '端口',
     dataIndex: 'port',
     key: 'port',
-    width: 100,
+    width: 90,
   },
   {
     title: '权重',
     dataIndex: 'weight',
     key: 'weight',
-    width: 120,
+    width: 90,
   },
   {
     title: '健康状态',
     dataIndex: 'healthy',
     key: 'healthy',
-    width: 150,
+    width: 110,
   },
   {
     title: '协议',
     dataIndex: 'protocol',
     key: 'protocol',
-    width: 150,
+    width: 100,
+  },
+  {
+    title: '元数据',
+    dataIndex: 'metadata',
+    key: 'metadata',
   },
 ];
 
@@ -518,7 +531,7 @@ onMounted(() => {
 <style scoped>
 .search-form {
   background: #fafafa;
-  padding: 24px 24px 0 24px;
+  padding: 16px 24px 0 24px;
   border-radius: 8px;
   margin-bottom: 24px;
   border: 1px solid #f0f0f0;
