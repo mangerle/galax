@@ -59,58 +59,64 @@ pub async fn create_tls_certificate(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CertificatePayload>,
 ) -> impl IntoResponse {
-    // 1. 证书必须可解析为 X509 PEM,否则 400:坏证书落盘会导致网关 TLS 构建失败
-    let x509 = match openssl::x509::X509::from_pem(payload.cert.as_bytes()) {
-        Ok(c) => c,
-        Err(_) => return bad_request("证书内容不是合法的 PEM 格式,无法解析"),
-    };
-    // 2. 确定最终私钥:表单 key 为空表示「保持不变」(列表接口不回显私钥,
-    //    前端编辑时 key 为空);新建证书时无旧私钥可沿用 -> 400 明确提示
-    let existing_key = load_config_or_err!(state)
-        .certificates
-        .iter()
-        .find(|c| c.id == payload.name)
-        .map(|c| c.key.clone());
-    let key = if payload.key.trim().is_empty() {
-        match existing_key {
-            Some(k) if !k.trim().is_empty() => k,
-            _ => return bad_request("私钥不能为空:新建证书必须提供与证书配对的私钥"),
-        }
-    } else {
-        payload.key.clone()
-    };
-    // 3. 私钥必须可解析为 PEM,且与证书公钥配对:统一比较 SubjectPublicKeyInfo
-    //    DER,兼容 RSA/EC 等任意算法,杜绝「证书与私钥不是同一对」的静默错配
-    let pkey = match openssl::pkey::PKey::private_key_from_pem(key.as_bytes()) {
-        Ok(p) => p,
-        Err(_) => return bad_request("私钥不是合法的 PEM 格式,无法解析"),
-    };
-    let cert_public_der = match x509.public_key().and_then(|p| p.public_key_to_der()) {
-        Ok(der) => der,
-        Err(_) => return bad_request("无法读取证书公钥"),
-    };
-    let key_public_der = match pkey.public_key_to_der() {
-        Ok(der) => der,
-        Err(_) => return internal_server_error("无法从私钥派生公钥"),
-    };
-    if cert_public_der != key_public_der {
-        return bad_request("证书与私钥不匹配:请确保证书与私钥来自同一对密钥");
-    }
-    // 4. 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)。
-    //    私钥为空字符串表示「保持不变」(列表接口不回显私钥,前端编辑时 key 为空):
-    //    若直接覆盖,保存一次不带 key 的表单会把真实私钥清空,证书体系失效。
-    let cert_id_for_log = payload.name.clone();
+    // 全部校验与「保持不变」的旧私钥读取都移入 modify_all 闭包(后端锁内
+    // 权威读取):旧实现在锁外用带缓存的 load_config_or_err! 读 existing_key,
+    // 两管理员并发编辑同一证书时,后保存者以空 key 表单把已被对方更新的
+    // 旧私钥写回(与旧证书配对校验可通过),落盘后证书/私钥失配,网关 TLS
+    // 重建失败且配置与运行态不一致。锁内读取消除该 TOCTOU。
+    let payload_name = payload.name.clone();
+    let payload_cert = payload.cert.clone();
+    let payload_key = payload.key.clone();
+    let cert_id_for_log = payload_name.clone();
     let result = state
         .config_store
-        .modify_all(Box::new(move |config| {
+        .modify_all(Box::new(move |config| -> anyhow::Result<()> {
+            // 1. 证书必须可解析为 X509 PEM,否则 400:坏证书落盘会导致网关 TLS 构建失败
+            let x509 = openssl::x509::X509::from_pem(payload_cert.as_bytes())
+                .map_err(|_| ValidationErr("证书内容不是合法的 PEM 格式,无法解析".to_string()))?;
+            // 2. 确定最终私钥:表单 key 为空表示「保持不变」(列表接口不回显私钥,
+            //    前端编辑时 key 为空);新建证书时无旧私钥可沿用 -> 400 明确提示
+            let key = if payload_key.trim().is_empty() {
+                config
+                    .certificates
+                    .iter()
+                    .find(|c| c.id == payload_name)
+                    .map(|c| c.key.clone())
+                    .filter(|k| !k.trim().is_empty())
+                    .ok_or_else(|| {
+                        ValidationErr("私钥不能为空:新建证书必须提供与证书配对的私钥".to_string())
+                    })?
+            } else {
+                payload_key.clone()
+            };
+            // 3. 私钥必须可解析为 PEM,且与证书公钥配对:统一比较 SubjectPublicKeyInfo
+            //    DER,兼容 RSA/EC 等任意算法,杜绝「证书与私钥不是同一对」的静默错配
+            let pkey = openssl::pkey::PKey::private_key_from_pem(key.as_bytes())
+                .map_err(|_| ValidationErr("私钥不是合法的 PEM 格式,无法解析".to_string()))?;
+            let cert_public_der = x509
+                .public_key()
+                .and_then(|p| p.public_key_to_der())
+                .map_err(|_| ValidationErr("无法读取证书公钥".to_string()))?;
+            let key_public_der = pkey
+                .public_key_to_der()
+                .map_err(|_| ValidationErr("无法从私钥派生公钥".to_string()))?;
+            if cert_public_der != key_public_der {
+                return Err(ValidationErr(
+                    "证书与私钥不匹配:请确保证书与私钥来自同一对密钥".to_string(),
+                )
+                .into());
+            }
+            // 4. 存在就更新，不存在就插入(upsert 语义,后端锁内原子完成)。
+            //    私钥为空字符串表示「保持不变」(列表接口不回显私钥,前端编辑时 key 为空):
+            //    若直接覆盖,保存一次不带 key 的表单会把真实私钥清空,证书体系失效。
             let cert = galax_config::CertificateConfig {
-                id: payload.name.clone(),
-                cert: payload.cert.clone(),
+                id: payload_name,
+                cert: payload_cert,
                 key,
             };
             config
                 .certificates
-                .retain(|c| c.id.as_str() != payload.name.as_str());
+                .retain(|c| c.id.as_str() != cert.id.as_str());
             config.certificates.push(cert);
             Ok(())
         }))
