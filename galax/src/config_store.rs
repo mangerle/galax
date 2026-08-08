@@ -168,9 +168,9 @@ impl Service for ConfigStoreService {
                             // 无新事件,旧实现停留在旧配置直到下一次变更;重试后仍失败
                             // 才放弃,保留旧配置等待后续事件。
                             let mut attempts = 0u32;
-                            let config = loop {
+                            let config: Option<galax_common::DynamicConfig> = loop {
                                 match store.load_config().await {
-                                    Ok(config) => break config,
+                                    Ok(config) => break Some(config),
                                     Err(e) => {
                                         attempts += 1;
                                         if attempts >= 3 {
