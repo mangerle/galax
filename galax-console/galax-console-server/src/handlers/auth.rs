@@ -301,6 +301,13 @@ pub async fn login_handler(
     if payload.password.len() > 72 {
         return bad_request("密码长度不能超过 72 字节");
     }
+    // 用户名长度上限:LoginRateLimiter 以用户名原文为 HashMap key,数量上限
+    // (8192)只约束 key 数不约束 key 大小——axum body 上限 2MB,攻击者可用
+    // 一次性超长用户名刷失败记录,把跟踪表稳态撑到 GB 级(内存耗尽 DoS)。
+    // 配置层强制用户名 3-32 位(validate_users),64 上限覆盖全部合法用户。
+    if payload.username.len() > 64 {
+        return bad_request("用户名格式非法");
+    }
     // 登录限流:用户名 + IP 双维度,任一维度连续失败超过阈值即拒绝
     let client_ip = Some(addr.ip().to_string());
     if state
