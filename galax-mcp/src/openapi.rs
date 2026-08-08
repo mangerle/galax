@@ -23,16 +23,14 @@ pub struct ParsedToolPair {
 
 /// 按最大字符数截断(字符边界安全,不破坏多字节 UTF-8)。
 fn truncate_chars(s: &str, max_chars: usize) -> &str {
-    if s.len() <= max_chars {
-        return s;
+    // nth(max_chars) 返回第 (max_chars+1) 个字符的字节起始位置。
+    // 若不存在,说明字符数 <= max_chars,返回完整字符串。
+    // 旧实现用 take_while(|(idx, _)| idx < max_chars) 把字节索引当字符序号比较,
+    // 多字节 UTF-8 下截断点偏前(如 "你好" max_chars=2 时只取到第 1 个字符)。
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
     }
-    let pos = s
-        .char_indices()
-        .take_while(|&(idx, _)| idx < max_chars)
-        .last()
-        .map(|(idx, ch)| idx + ch.len_utf8())
-        .unwrap_or(0);
-    &s[..pos]
 }
 
 /// 净化工具名称,遵循 MCP 规范 `^[a-zA-Z0-9_-]{1,64}$`。
@@ -596,6 +594,26 @@ fn generate_tool_name(method: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_chars_ascii() {
+        assert_eq!(truncate_chars("abcdef", 3), "abc");
+        assert_eq!(truncate_chars("ab", 3), "ab");
+        assert_eq!(truncate_chars("", 3), "");
+    }
+
+    #[test]
+    fn truncate_chars_multibyte() {
+        // 多字节 UTF-8 必须按字符数而非字节数截断:
+        // "你好世界" = 4 个字符 12 字节,截断到 2 个字符应得 "你好"
+        assert_eq!(truncate_chars("你好世界", 2), "你好");
+        // 字符数恰好等于 max_chars:返回完整字符串
+        assert_eq!(truncate_chars("你好", 2), "你好");
+        // 字符数少于 max_chars:返回完整字符串
+        assert_eq!(truncate_chars("你", 2), "你");
+        // 混合 ASCII 与多字节:按字符数截断
+        assert_eq!(truncate_chars("a你b世c", 3), "a你b");
+    }
 
     #[test]
     fn parse_minimal_openapi() {
