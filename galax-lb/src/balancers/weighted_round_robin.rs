@@ -1,4 +1,4 @@
-use crate::load_balancer::{LoadBalancer, fast_random};
+use crate::load_balancer::{LoadBalancer, fast_random, new_random_state};
 use galax_discovery::ServiceInstance;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -8,7 +8,9 @@ use std::sync::atomic::AtomicUsize;
 /// 3. 平滑加权轮询负载均衡器 (Weighted Round-Robin - SWRR)
 pub struct WeightedRoundRobinBalancer {
     state: Mutex<HashMap<String, i64>>,
-    /// 全零权重回退用的伪随机索引(与 RoundRobin / WeightedRandom 保持一致)。
+    /// 全零权重回退用的伪随机索引:须用 [`new_random_state`] 独立种子,
+    /// 否则所有 WRR 实例从 0 起步会产出完全相同的回退调度序列
+    /// (见 [`new_random_state`] 文档:从 0 起步的可预测性问题)。
     index: AtomicUsize,
 }
 
@@ -16,7 +18,7 @@ impl WeightedRoundRobinBalancer {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(HashMap::new()),
-            index: AtomicUsize::new(0),
+            index: new_random_state(),
         }
     }
 }
