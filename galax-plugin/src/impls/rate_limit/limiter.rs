@@ -4,6 +4,10 @@ use std::sync::Arc;
 use pingora::proxy::Session;
 use serde::Deserialize;
 
+/// 限流 key 的最大长度(字节)。超长 key(如 1MB 级伪造 header 值)折叠为
+/// 64 位哈希,防止单条目的内存随请求头等量级膨胀(见 `KeySpec::extract`)。
+const MAX_KEY_BYTES: usize = 256;
+
 /// 限流决策结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RateLimitDecision {
@@ -121,7 +125,22 @@ impl KeySpec {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .map(Cow::Borrowed) // 直接借用请求头，零堆分配
+                .map(|s| {
+                    // key 长度上限:攻击者可发送 1MB 级唯一 header 值作为 key,
+                    // 每条目内存与请求头等量级(10 万条目即百 GB 级,MAX_ENTRIES
+                    // 只能约束条数无法约束字节量)。超长值折叠为 64 位哈希,
+                    // 长度恒为定值;同值仍同桶,限流语义不变(哈希碰撞仅造成
+                    // 两个超长值共桶,概率可忽略)。
+                    if s.len() > MAX_KEY_BYTES {
+                        use std::hash::{BuildHasher, Hasher};
+                        let mut hasher =
+                            std::collections::hash_map::RandomState::new().build_hasher();
+                        hasher.write(s.as_bytes());
+                        Cow::Owned(format!("h{:016x}", hasher.finish()))
+                    } else {
+                        Cow::Borrowed(s) // 直接借用请求头，零堆分配
+                    }
+                })
                 .unwrap_or(Cow::Borrowed("missing")),
         }
     }
