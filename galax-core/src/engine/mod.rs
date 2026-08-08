@@ -250,7 +250,24 @@ impl Gateway {
         Ok(())
     }
 
-    /// 把 `base_config` 的发现源全量同步到 Composite
+    /// 锁外调用方(启动期)使用的同步入口:先拿 `state_mutex` 再执行
+    /// [`Self::sync_discovery_sources`]。
+    ///
+    /// 后者会被 `apply_dynamic`/`apply_config_events` 在持锁临界区内调用,
+    /// 若锁外调用方直接调它,「读 base_config + 早退检查 + add/remove_client」
+    /// 整段与配置热更新交错:外部调用读旧配置通过早退检查后,热更新已把源
+    /// 移除,外部调用随后把已删除的源加回 composite——状态残留。统一走锁后
+    /// 与临界区互斥,消除 check-then-act 竞态。
+    pub async fn sync_discovery_sources_safe(&self) {
+        let _guard = self.state_mutex.lock().await;
+        self.sync_discovery_sources().await;
+    }
+
+    /// 把 `base_config` 的发现源全量同步到 Composite。
+    ///
+    /// 注意:本方法**不**获取 `state_mutex`,调用方必须是已持锁的临界区
+    /// (`apply_dynamic`/`apply_config_events`)或经 [`Self::sync_discovery_sources_safe`]
+    /// 的锁外入口,否则与配置热更新存在 check-then-act 竞态(见上)。
     pub async fn sync_discovery_sources(&self) {
         let Some(composite) = self.lb_registry.discovery_client() else {
             return;

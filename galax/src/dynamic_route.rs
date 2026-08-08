@@ -62,7 +62,9 @@ impl Service for DynamicRouteDiscoveryService {
         // 2. 触发一次同步:把 ConfigStore 已加载的 discovery 源加入 Composite。
         //    ConfigStoreService 可能尚未 apply(base_config 为空,同步无源);
         //    其 apply_dynamic 时会再次同步,二者幂等。
-        self.gateway.sync_discovery_sources().await;
+        //    走加锁入口:sync_discovery_sources 本身不持 state_mutex,锁外调用
+        //    会与 apply_dynamic 的临界区交错(check-then-act 竞态,见 engine 注释)。
+        self.gateway.sync_discovery_sources_safe().await;
 
         // 3. 未开启衍生兜底路由:仅完成注入,等待停机
         if !self.dynamic_route {
