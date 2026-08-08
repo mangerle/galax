@@ -49,6 +49,11 @@ pub struct JwtConfig {
     /// 时钟偏差容忍秒数,用于 exp/nbf 校验,默认 60
     #[serde(default)]
     pub leeway_seconds: Option<u64>,
+    /// 是否强制要求 `exp` claim(默认 true,JSON Web Token 规范必填)。
+    /// 内部系统间签发的无 exp token(如长期有效的内部凭证)可置 false 放宽;
+    /// 对外暴露的 token 不建议关闭。
+    #[serde(default = "default_true")]
+    pub require_exp: bool,
     /// claim 到下游请求头的映射,如 `{ "sub": "X-Consumer" }`。
     /// 注入前会先清除客户端可能伪造的同名头,防下游被欺骗。
     #[serde(default)]
@@ -88,8 +93,14 @@ impl JwtPlugin {
 
         let mut validation = Validation::new(algorithm);
         validation.leeway = config.leeway_seconds.unwrap_or(60);
-        validation.validate_exp = true;
+        // require_exp=false 时同时放宽 validate_exp 与 required_spec_claims:
+        // 二者任一保留都会拒绝无 exp 的 token(validate_exp 校验 exp 数值,
+        // required_spec_claims 校验 exp 存在性)。
+        validation.validate_exp = config.require_exp;
         validation.validate_nbf = true;
+        if !config.require_exp {
+            validation.set_required_spec_claims(&[] as &[&str]);
+        }
         validation.validate_aud = config.audience.is_some();
         if let Some(iss) = &config.issuer {
             validation.set_issuer(&[iss.as_str()]);
@@ -477,6 +488,7 @@ mod tests {
             issuer: None,
             audience: None,
             leeway_seconds: Some(60),
+            require_exp: true,
             inject_claims: Some(
                 [("sub".to_string(), "X-Consumer".to_string())]
                     .into_iter()
@@ -520,6 +532,7 @@ mod tests {
             issuer: None,
             audience: None,
             leeway_seconds: Some(60),
+            require_exp: true,
             inject_claims: None,
             hide_credentials: true,
         })
