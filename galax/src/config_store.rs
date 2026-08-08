@@ -163,17 +163,42 @@ impl Service for ConfigStoreService {
                     match result {
                         Ok(events) => {
                             // 第二阶段:按 ConfigEvent 细粒度增量重建,未涉及维度复用旧 state。
-                            // 运行期加载失败仅 log:保留旧配置继续服务,下一次事件仍可触发重试
-                            match store.load_config().await {
-                                Ok(config) => {
-                                    log::info!(
-                                        "收到配置变更事件 [count={}, summary={}]，开始增量应用",
-                                        events.len(),
-                                        summarize_events(&events)
-                                    );
-                                    self.gateway.apply_config_events(config, &events).await;
+                            // 运行期加载失败带退避重试(最多 3 次):事件已被消费,
+                            // 若失败是瞬时的(MySQL 查询超时/Nacos 拉取抖动)且之后
+                            // 无新事件,旧实现停留在旧配置直到下一次变更;重试后仍失败
+                            // 才放弃,保留旧配置等待后续事件。
+                            let mut attempts = 0u32;
+                            let config = loop {
+                                match store.load_config().await {
+                                    Ok(config) => break config,
+                                    Err(e) => {
+                                        attempts += 1;
+                                        if attempts >= 3 {
+                                            log::error!(
+                                                "加载配置失败(已重试 {attempts} 次)，保留旧配置继续提供服务: {:?}",
+                                                e
+                                            );
+                                            break None;
+                                        }
+                                        log::warn!(
+                                            "加载配置失败(第 {attempts} 次)，{} 秒后重试: {:?}",
+                                            1 << attempts,
+                                            e
+                                        );
+                                        tokio::time::sleep(std::time::Duration::from_secs(
+                                            1 << attempts,
+                                        ))
+                                        .await;
+                                    }
                                 }
-                                Err(e) => log::error!("加载配置失败，保留旧配置继续提供服务: {:?}", e),
+                            };
+                            if let Some(config) = config {
+                                log::info!(
+                                    "收到配置变更事件 [count={}, summary={}]，开始增量应用",
+                                    events.len(),
+                                    summarize_events(&events)
+                                );
+                                self.gateway.apply_config_events(config, &events).await;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
