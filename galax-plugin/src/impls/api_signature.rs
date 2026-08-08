@@ -267,8 +267,9 @@ impl GatewayPlugin for ApiSignaturePlugin {
             // 篡改内容已到达上游并可能已被执行(如 POST /transfer),「防篡改」
             // 承诺不成立。校验通过后由结束块一次性注入完整缓冲体。
             let buf = ctx.request_body_buffer.get_or_insert_with(Vec::new);
-            buf.extend_from_slice(b.as_ref());
-            if buf.len() > BODY_BUFFER_LIMIT {
+            // 先检查再扩展:旧实现先 extend 后检查,单个超大块(如 100MB)
+            // 会先完整落内存再被拒绝,瞬时内存超限一个块大小。
+            if buf.len() + b.len() > BODY_BUFFER_LIMIT {
                 log::warn!(
                     "ApiSignature 插件拦截: 请求体超过摘要校验缓冲上限({})",
                     BODY_BUFFER_LIMIT
@@ -279,6 +280,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
                     "请求体超过 X-Body-Sha256 校验的缓冲上限",
                 ));
             }
+            buf.extend_from_slice(b.as_ref());
         }
         if end_of_stream {
             // 正常情况下 hasher 在签名校验通过且声明了 X-Body-Sha256 时初始化,
@@ -310,7 +312,12 @@ impl GatewayPlugin for ApiSignaturePlugin {
             // 校验通过:一次性注入完整缓冲体(此前所有块均未转发),
             // 上游只收到这一个完整的、经摘要验证的请求体。
             let buffered = ctx.request_body_buffer.take().unwrap_or_default();
-            *body = Some(bytes::Bytes::from(buffered));
+            // 无 body 请求(GET 等,end_of_stream 即到)不得注入空 body 块:
+            // 把「无 body」改写成「空 body 块」对 chunked 请求会多发终止块,
+            // 属于无必要的语义改动;仅当确实缓冲了内容才注入。
+            if !buffered.is_empty() {
+                *body = Some(bytes::Bytes::from(buffered));
+            }
         } else {
             // 中间块:扣住不转发,等待结束块校验
             *body = None;
