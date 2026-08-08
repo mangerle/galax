@@ -1,5 +1,9 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use log::{debug, error};
 use pingora::proxy::Session;
@@ -15,6 +19,34 @@ use super::timeout::{
 };
 use crate::engine::Gateway;
 use crate::mcp;
+
+/// Direct 域名解析缓存条目。
+#[derive(Clone)]
+pub(crate) struct DnsCacheEntry {
+    pub addrs: Vec<SocketAddr>,
+    /// 缓存到期时刻(单调时钟)
+    pub expires_at: std::time::Instant,
+}
+
+/// 多 A 记录轮换:固定取第一个 IP 时,某个 IP 挂掉后该路由持续失败直到
+/// DNS 记录变化;原子游标取模轮换,失败可迁移。空列表(负缓存)返回 None。
+fn pick_resolved_addr(addrs: &[SocketAddr]) -> Option<SocketAddr> {
+    static DNS_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if addrs.is_empty() {
+        return None;
+    }
+    let idx = DNS_CURSOR.fetch_add(1, Ordering::Relaxed);
+    Some(addrs[idx % addrs.len()])
+}
+
+/// 正缓存 TTL:30s 内复用解析结果,到期后重新解析。
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+/// 失败负缓存 TTL:5s 内解析失败的域名直接失败返回(快速失败),避免 DNS
+/// 故障期间每个请求都挂满 5s 解析超时——请求风暴放大为长连接堆积。
+const DNS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+/// 缓存容量上限:防恶意配置大量 Direct 域名撑爆内存,超限整体清空
+/// (域名为配置态静态集合,清空只损失缓存不损失正确性)。
+const DNS_CACHE_MAX_ENTRIES: usize = 1024;
 
 impl Gateway {
     /// 目标主机 IP 挑选与 HttpPeer 构建阶段。
@@ -208,8 +240,14 @@ impl Gateway {
         let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
             (addr, addr.ip().to_string())
         } else {
-            // 显式端口非法时直接报错,避免静默回退默认端口把请求发往错误目标;
-            // 裸 IPv6 字面量(无方括号)不可能是合法域名,同样拒绝。
+            // 裸 IPv6 字面量(无方括号,如 2001:db8::1):不是合法域名、也无法
+            // 解析端口——旧实现会被 rsplit_once(':') 截断成 ("2001:db8:", "1")
+            // 后对 "2001:db8:" 做 DNS 查询,报出误导性的 DNSResolveFailed。
+            // 显式识别为配置错误。
+            if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                return Err(pingora::Error::new_str("InvalidIpv6Literal"));
+            }
+            // 显式端口非法时直接报错,避免静默回退默认端口把请求发往错误目标。
             let (domain, port) = match host.rsplit_once(':') {
                 Some((d, p)) => {
                     let port = p
@@ -219,6 +257,24 @@ impl Gateway {
                 }
                 None => (host.to_string(), default_port),
             };
+
+            // TTL 缓存(host:port 为 key):旧实现每请求一次完整 lookup_host,
+            // 高 QPS 直连路由 + 慢 DNS(100ms 级)时每请求白付解析延迟,
+            // DNS 故障时全部请求挂 5s 解析超时。
+            let cache_key = format!("{domain}:{port}");
+            let now = std::time::Instant::now();
+            let cached = self.dns_cache.load();
+            if let Some(entry) = cached.get(&cache_key) {
+                if entry.expires_at > now {
+                    if let Some(resolved) = pick_resolved_addr(&entry.addrs) {
+                        return Ok((resolved.ip().to_string(), resolved.port(), domain, protocol));
+                    }
+                    // 负缓存命中(上次解析失败):快速失败,不再挂满解析超时
+                    return Err(pingora::Error::new_str("DNSResolveFailed"));
+                }
+            }
+            drop(cached);
+
             // 显式超时:慢 DNS 不再无限挂起请求槽(系统 resolver 最坏阻塞
             // 到 OS 超时,数秒到数十秒不等)。
             let lookup = tokio::time::timeout(
@@ -229,15 +285,40 @@ impl Gateway {
             .map_err(|_| pingora::Error::new_str("DNSResolveTimedOut"))?
             .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?;
             let addrs: Vec<SocketAddr> = lookup.collect();
+
+            // 写回缓存:解析成功但为空(域名存在无 A 记录)按失败负缓存处理,
+            // 避免每请求重复空解析。超限时整体清空(静态配置集合,见常量注释)。
+            let mut cache = self.dns_cache.load_full();
+            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                cache = Arc::new(HashMap::new());
+            }
+            let entry = if addrs.is_empty() {
+                Arc::new(HashMap::from([(
+                    cache_key,
+                    DnsCacheEntry {
+                        addrs: Vec::new(),
+                        expires_at: now + DNS_NEGATIVE_TTL,
+                    },
+                )]))
+            } else {
+                Arc::new(HashMap::from([(
+                    cache_key,
+                    DnsCacheEntry {
+                        addrs: addrs.clone(),
+                        expires_at: now + DNS_CACHE_TTL,
+                    },
+                )]))
+            };
+            // 与既有条目合并而非整体替换:并发解析同一/不同域名时互不覆盖。
+            let mut merged: HashMap<String, DnsCacheEntry> = (*cache).clone();
+            merged.extend((*entry).clone());
+            drop(cache);
+            self.dns_cache.store(Arc::new(merged));
+
             let resolved = if addrs.is_empty() {
                 return Err(pingora::Error::new_str("DNSResolveFailed"));
             } else {
-                // 多 A 记录轮换:旧实现固定取第一个 IP,某个 IP 挂掉后该路由
-                // 持续失败直到 DNS 记录变化。原子游标取模轮换,失败可迁移。
-                static DNS_CURSOR: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                let idx = DNS_CURSOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                addrs[idx % addrs.len()]
+                pick_resolved_addr(&addrs).expect("非空地址列表必能取到轮换地址")
             };
             (resolved, domain)
         };

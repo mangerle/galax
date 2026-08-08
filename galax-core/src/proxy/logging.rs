@@ -128,6 +128,7 @@ impl Gateway {
                 | pingora::ErrorType::Custom("DNSResolveFailed")
                 | pingora::ErrorType::Custom("DNSResolveTimedOut")
                 | pingora::ErrorType::Custom("InvalidPort")
+                | pingora::ErrorType::Custom("InvalidIpv6Literal")
                 | pingora::ErrorType::Custom("McpUpstreamMissing")
                 | pingora::ErrorType::Custom("McpUpstreamMustBeLbService")
         );
@@ -198,13 +199,14 @@ impl Gateway {
                 format!("服务 [{}] 当前没有可用的健康节点实例", target_service),
             ),
             // peer.rs 用 Error::new_str 构造的地址解析/端口校验错误:域名
-            // 解析失败/超时、端口非法都属于「上游不可达或配置非法」,语义是
-            // 502 Bad Gateway 而非网关内部故障 500。
+            // 解析失败/超时、端口非法、裸 IPv6 字面量都属于「上游不可达或
+            // 配置非法」,语义是 502 Bad Gateway 而非网关内部故障 500。
             _ if matches!(
                 e.etype(),
                 pingora::ErrorType::Custom("DNSResolveFailed")
                     | pingora::ErrorType::Custom("DNSResolveTimedOut")
                     | pingora::ErrorType::Custom("InvalidPort")
+                    | pingora::ErrorType::Custom("InvalidIpv6Literal")
             ) =>
             {
                 (
