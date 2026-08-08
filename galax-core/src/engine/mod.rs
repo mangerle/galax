@@ -341,6 +341,12 @@ impl Gateway {
                     | ConfigEvent::RouteDeleted(_)
                     | ConfigEvent::GlobalPluginUpserted(_)
                     | ConfigEvent::GlobalPluginDeleted(_)
+                    // 服务协议/TLS 变更会改变动态兜底路由的目标 uri(merge_routes
+                    // 按 base.services 的 protocol/tls 生成 lb:// / lb:ws:// / lbs://),
+                    // 若不重建,base_config 已更新而路由树停留在旧协议,运行期
+                    // 行为与配置长期不一致(保存成功但转发不变)。
+                    | ConfigEvent::ServiceUpserted(_, _)
+                    | ConfigEvent::ServiceDeleted(_)
                     | ConfigEvent::McpServiceUpserted(_)
                     | ConfigEvent::McpServiceDeleted(_)
                     | ConfigEvent::FullReload(_)

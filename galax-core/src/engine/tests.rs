@@ -227,7 +227,7 @@ async fn test_gateway_new_and_atomic_apply() {
 }
 
 #[tokio::test]
-async fn test_apply_config_events_selective_rebuild() {
+async fn test_apply_config_events_service_change_rebuilds_routes() {
     let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let mut config = DynamicConfig::default();
     config.routes.push(RouteDefinition {
@@ -243,12 +243,7 @@ async fn test_apply_config_events_selective_rebuild() {
         strip_index: None,
         timeout: None,
     });
-
-    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
-    let state_v1 = gw.state.load_full();
-
-    let mut config_v2 = config.clone();
-    config_v2.services.insert(
+    config.services.insert(
         "svc1".to_string(),
         ServiceConfig {
             lb_policy: "random".to_string(),
@@ -258,6 +253,23 @@ async fn test_apply_config_events_selective_rebuild() {
             timeout: None,
         },
     );
+
+    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    // 注入发现服务集:动态兜底路由 /svc1/** 参与构建
+    gw.replace_discovered_services(HashSet::from(["svc1".to_string()]))
+        .await;
+    let state_v1 = gw.state.load_full();
+    let route1 = state_v1
+        .route_registry
+        .routes()
+        .get("dynamic-svc1-route")
+        .expect("发现服务应生成动态兜底路由");
+    assert_eq!(route1.uri, "lb://svc1", "初始服务配置 http 对应 lb:// 目标");
+
+    // 服务协议改为 WebSocket + TLS:动态兜底路由目标必须随之重建
+    let mut config_v2 = config.clone();
+    config_v2.services.get_mut("svc1").unwrap().protocol = UpstreamProtocol::WebSocket;
+    config_v2.services.get_mut("svc1").unwrap().tls = true;
     let events = vec![ConfigEvent::ServiceUpserted(
         "svc1".to_string(),
         config_v2.services["svc1"].clone(),
@@ -267,12 +279,17 @@ async fn test_apply_config_events_selective_rebuild() {
 
     let state_v2 = gw.state.load_full();
     assert!(
-        Arc::ptr_eq(&state_v1.route_registry, &state_v2.route_registry),
-        "仅 Service 变更时应复用旧 route_registry (Arc 指针相同)"
+        !Arc::ptr_eq(&state_v1.route_registry, &state_v2.route_registry),
+        "Service 协议/TLS 变更影响动态兜底路由目标,必须重建 route_registry"
     );
-    assert!(
-        Arc::ptr_eq(&state_v1.plugin_cache, &state_v2.plugin_cache),
-        "仅 Service 变更时应复用旧 plugin_cache (Arc 指针相同)"
+    let route2 = state_v2
+        .route_registry
+        .routes()
+        .get("dynamic-svc1-route")
+        .expect("重建后兜底路由仍存在");
+    assert_eq!(
+        route2.uri, "lb:wss://svc1",
+        "兜底路由目标必须反映最新服务协议,否则配置与运行态长期不一致"
     );
 }
 
