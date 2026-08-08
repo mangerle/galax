@@ -151,8 +151,19 @@ impl RouteRegistry {
                 }
             }
         }
-        // 回退链按最小 order 升序:数值越小越优先
-        fallbacks.sort_by_key(|f| f.chain.routes.iter().map(|r| r.order).min().unwrap_or(0));
+        // 回退链按最小 order 升序:数值越小越优先。
+        // RouteChain.routes 恒非空(链仅由至少注册了一条路径的路由构建,
+        // 见上方 path_to_routes 的构建路径),expect 仅表达该不变量——
+        // 空链在此 panic 说明构建逻辑被破坏,属不可恢复的编程错误,
+        // 不应以 unwrap_or(0) 的静默兜底掩盖。
+        fallbacks.sort_by_key(|f| {
+            f.chain
+                .routes
+                .iter()
+                .map(|r| r.order)
+                .min()
+                .expect("RouteChain.routes 恒非空:链仅由注册了路径的路由构建")
+        });
 
         Ok(Self {
             routes,
