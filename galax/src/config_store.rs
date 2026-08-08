@@ -102,24 +102,39 @@ impl Service for ConfigStoreService {
 
         // 种子:ConfigStore 无 discovery 源时,把启动配置的 discovery 作为种子写入,
         // 之后统一由 ConfigStore(控制台)管理,消除"启动配置源 vs ConfigStore 源共存"。
-        if initial.discovery_sources.is_empty() && !self.startup_discovery.is_empty() {
+        // 空源检查与写入都在 modify_all 闭包内原子完成(后端锁内权威判定):
+        // 旧实现先锁外检查再写入,多节点网关(MySQL 后端)或外部工具在窗口内
+        // 并发新增的发现源会被种子整体覆盖而丢失。
+        if !self.startup_discovery.is_empty() {
             let mut seed = self.startup_discovery.clone();
             for src in &mut seed {
                 src.ensure_id();
             }
-            log::info!(
-                "ConfigStore 无发现源，将启动配置的 {} 个 discovery 源作为种子写入",
-                seed.len()
-            );
+            let seed_count = seed.len();
+            // 闭包内共享的写入标志:FnOnce 闭包捕获 moved 的 seed,标志用 Arc 共享
+            let seeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seeded_flag = seeded.clone();
             if let Err(e) = store
                 .modify_all(Box::new(move |config| {
-                    config.discovery_sources = seed;
+                    if config.discovery_sources.is_empty() {
+                        config.discovery_sources = seed;
+                        seeded_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     Ok(())
                 }))
                 .await
             {
                 Self::fail_fast("写入 discovery 种子失败", e);
             }
+            if seeded.load(std::sync::atomic::Ordering::Relaxed) {
+                log::info!(
+                    "ConfigStore 无发现源，已将启动配置的 {} 个 discovery 源作为种子写入",
+                    seed_count
+                );
+            } else {
+                log::info!("ConfigStore 已有发现源(并发写入),跳过启动配置的 discovery 种子");
+            }
+            // 无论是否写入种子都重新加载:已存在源时本次加载拿到的是最新权威配置
             initial = match store.load_config().await {
                 Ok(config) => config,
                 Err(e) => Self::fail_fast("重新加载配置失败", e),
