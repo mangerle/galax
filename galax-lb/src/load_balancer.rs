@@ -244,13 +244,22 @@ impl ServiceLoadBalancer {
             Some(cfg) => {
                 let new_checker = build_health_checker(cfg, &self.service_name);
 
-                // 重置所有实例的健康状态为 Unknown:新检查器从「未知」重新评估,
-                // 已探明不健康的死实例不再被重置为 healthy 继续接流量,
-                // 而是首轮探测即剔除(Unknown 态阈值视为 1)
+                // 保留旧健康状态(按 instance_id 复用),而非全量重置为 Unknown:
+                // Unknown 被 ready() 视为可服务,全量重置会让已探明不健康的死实例
+                // 在首个检查周期内继续接流量,与下方注释「首轮探测即剔除」自相矛盾。
+                // 保留后死实例经 filter_healthy 立即剔除;新实例仍置 Unknown,
+                // 首轮探测即定状态。语义与 update_instances 的迁移逻辑一致。
                 let instances = self.all_instances();
+                let old_health = self.health_map.load();
                 let new_map: HashMap<String, Arc<HealthState>> = instances
                     .iter()
-                    .map(|inst| (inst.instance_id.clone(), Arc::new(HealthState::default())))
+                    .map(|inst| {
+                        let state = old_health
+                            .get(&inst.instance_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        (inst.instance_id.clone(), state)
+                    })
                     .collect();
                 self.health_map.store(Arc::new(new_map));
 
@@ -265,7 +274,9 @@ impl ServiceLoadBalancer {
                     Ordering::Relaxed,
                 );
 
-                self.healthy_instances.store(instances.clone());
+                // 健康列表按保留后的状态过滤:死实例立即剔除,不进入流量
+                self.healthy_instances
+                    .store(Arc::new(self.filter_healthy(&instances)));
 
                 log::info!(
                     "服务 [{}] 的健康检查配置已热更新（类型={}，间隔={}s）",
