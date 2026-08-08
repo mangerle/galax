@@ -335,8 +335,17 @@ impl EurekaDiscoveryClient {
                             idx
                         );
                     }
-                    let (hash, map) = parse_eureka_json(&text)?;
-                    return Ok((hash, map));
+                    match parse_eureka_json(&text) {
+                        Ok((hash, map)) => return Ok((hash, map)),
+                        Err(e) => {
+                            // HTTP 成功但响应不可解析(反代/负载均衡器返回 HTML 错误页
+                            // 或半截 JSON):必须降级为 last_err 并继续尝试下一个 URL——
+                            // 否则主节点恢复前整个轮询失败且永不 failover 到备用节点,
+                            // 实例列表持续使用旧缓存。
+                            last_err =
+                                anyhow::anyhow!("解析 Eureka URL [{}] 响应失败: {:?}", url, e);
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     last_err = anyhow::anyhow!("请求 Eureka URL [{}] 失败: {:?}", url, e);
