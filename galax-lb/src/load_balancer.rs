@@ -350,6 +350,10 @@ impl ServiceLoadBalancer {
             };
             let errored = checker.check(&backend).await.err();
             if let Some(h) = state {
+                // 探测前是否已探明不健康:首次探明健康(Unknown 态首探成功)不是
+                // 「恢复」,HC_RECOVERIES 与「恢复健康」日志只对已知不健康后的
+                // 翻转计数,否则指标系统性高估真实恢复量。
+                let was_known_unhealthy = h.known_unhealthy();
                 let threshold = checker.health_threshold(errored.is_none());
                 if h.observe_health(errored.is_none(), threshold) {
                     let summary = format!(
@@ -359,9 +363,11 @@ impl ServiceLoadBalancer {
                     if let Some(e) = errored {
                         crate::metrics::HC_FAILURES.inc();
                         log::warn!("健康检查: 实例 [{}] 变更状态为不健康: {}", summary, e);
-                    } else {
+                    } else if was_known_unhealthy {
                         crate::metrics::HC_RECOVERIES.inc();
                         log::info!("健康检查: 实例 [{}] 恢复健康", summary);
+                    } else {
+                        log::info!("健康检查: 实例 [{}] 首次探明健康", summary);
                     }
                     return true;
                 }

@@ -42,6 +42,15 @@ impl HealthState {
         self.0.load().healthy.unwrap_or(true)
     }
 
+    /// 是否已探明为不健康(健康状态已知且为 false)。
+    ///
+    /// 供探测方区分「从不健康恢复」与「首次探明健康」:Unknown 态首探成功
+    /// 也触发状态翻转(observe_health 返回 true),但那是首次定状态而非恢复,
+    /// HC_RECOVERIES 指标与「恢复健康」日志只应在已知不健康之后翻转时记录。
+    pub fn known_unhealthy(&self) -> bool {
+        matches!(self.0.load().healthy, Some(false))
+    }
+
     /// 喂入一次探测结果。
     ///
     /// - `success`: `true` 表示探测成功, `false` 表示失败
