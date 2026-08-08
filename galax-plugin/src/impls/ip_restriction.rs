@@ -82,6 +82,10 @@ pub struct IpRestrictionPlugin {
     deny_list: Option<Vec<IpPattern>>,
     // 原始字符串，用于在日志中回显
     raw_deny_list: Option<Vec<String>>,
+    /// 是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头(默认 false)。
+    /// 仅当网关明确部署在可信反向代理之后才可开启——否则客户端可直接伪造
+    /// 这些头,白/黑名单被绕过(与 rate_limit 的 KeySpec::Ip 同一语义)。
+    trust_x_forwarded_for: bool,
 }
 
 impl IpRestrictionPlugin {
@@ -89,11 +93,13 @@ impl IpRestrictionPlugin {
         allow_list: Option<Vec<IpPattern>>,
         deny_list: Option<Vec<IpPattern>>,
         raw_deny_list: Option<Vec<String>>,
+        trust_x_forwarded_for: bool,
     ) -> Self {
         Self {
             allow_list,
             deny_list,
             raw_deny_list,
+            trust_x_forwarded_for,
         }
     }
 }
@@ -109,11 +115,34 @@ impl GatewayPlugin for IpRestrictionPlugin {
         session: &mut Session,
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let client_ip = match session
-            .client_addr()
-            .and_then(|a| a.as_inet())
-            .map(|a| a.ip())
-        {
+        let client_ip = if self.trust_x_forwarded_for {
+            // 仅显式开启信任时读取代理头:X-Forwarded-For 形如
+            // "client, proxy1, proxy2",取第一个即真实客户端。
+            // 未开启信任时(默认)取 TCP 直连地址,客户端无法伪造绕过。
+            let headers = &session.req_header().headers;
+            let forwarded = headers
+                .get("X-Forwarded-For")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+            let real_ip = headers
+                .get("X-Real-IP")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok());
+            forwarded.or(real_ip).or_else(|| {
+                session
+                    .client_addr()
+                    .and_then(|a| a.as_inet())
+                    .map(|a| a.ip())
+            })
+        } else {
+            session
+                .client_addr()
+                .and_then(|a| a.as_inet())
+                .map(|a| a.ip())
+        };
+        let client_ip = match client_ip {
             Some(ip) => ip,
             None => {
                 log::warn!("IPRestriction 插件拦截: 无法获取客户端 IP");
@@ -175,6 +204,11 @@ impl GatewayPlugin for IpRestrictionPlugin {
 pub struct IpRestrictionConfig {
     pub allow_list: Option<Vec<String>>,
     pub deny_list: Option<Vec<String>>,
+    /// 是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头(默认 false)。
+    /// 仅当网关明确部署在可信反向代理之后才可开启——否则客户端可直接伪造
+    /// 这些头,白/黑名单被绕过(与 rate_limit 的 KeySpec::Ip 同一语义)。
+    #[serde(default)]
+    pub trust_x_forwarded_for: bool,
 }
 
 impl GatewayPluginWithConfig for IpRestrictionPlugin {
@@ -204,6 +238,7 @@ impl GatewayPluginWithConfig for IpRestrictionPlugin {
             allow_list,
             deny_list,
             config.deny_list,
+            config.trust_x_forwarded_for,
         )))
     }
 }
