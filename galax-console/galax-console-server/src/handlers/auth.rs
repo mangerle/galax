@@ -345,9 +345,18 @@ pub async fn login_handler(
             }
         }
         // 用户不存在与密码错误返回相同消息,防止用户名枚举;
-        // 用户不存在时同样执行一次 argon2 验证(固定盐),抹平响应时延差异,
-        // 消除"已存在用户慢 / 不存在用户快"的时序枚举。
-        _ => {
+        // 两条失败路径都必须**恰好一次** argon2 验证:用户不存在时执行一次
+        // 固定盐 dummy 验证;密码错误分支直接复用真实验证的失败结果,不再
+        // 叠加 dummy——否则真实用户输错密码 = 验证 + dummy = 双倍开销,
+        // 攻击者按响应时延即可区分「存在用户(约 2x)」与「不存在用户(1x)」,
+        // dummy 抹平时延的设计被自己的实现破坏。
+        Some(_) => {
+            state
+                .login_limiter
+                .record_failure(&payload.username, client_ip.as_deref());
+            unauthorized("用户名或密码错误")
+        }
+        None => {
             let _ = dummy_argon2_verify(payload.password.clone()).await;
             state
                 .login_limiter
