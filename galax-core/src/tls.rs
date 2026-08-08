@@ -139,10 +139,11 @@ impl TlsCertificateManager {
     pub fn find_context(&self, servername: &str) -> Option<&SslContext> {
         // 1. 精确匹配:小写化 key 直查 O(1)(DNS 域名大小写不敏感:配置
         //    Example.com、客户端 SNI example.com 必须命中同一证书)。
-        if let Some(cert_id) = self
-            .exact_cert_by_lower_domain
-            .get(&servername.to_ascii_lowercase())
-        {
+        //    小写化在 255 字节栈缓冲上完成(SNI 域名上限 253 字节),零堆分配;
+        //    旧实现 to_ascii_lowercase 每次握手分配一次 String。
+        let mut lower_buf = [0u8; 255];
+        let lower = ascii_lowercase_stack(servername, &mut lower_buf);
+        if let Some(cert_id) = self.exact_cert_by_lower_domain.get(lower.as_ref()) {
             if let Some(ctx) = self.cert_contexts.get(cert_id) {
                 return Some(ctx);
             }
@@ -172,6 +173,25 @@ impl TlsCertificateManager {
     }
 }
 
+/// 在栈缓冲上执行 ASCII 小写化,零堆分配。
+///
+/// SNI 域名(及 DNS 名称)仅含 ASCII 字符,`to_ascii_lowercase` 对非 ASCII
+/// 字节原样透传,UTF-8 有效性保持不变。输入超过栈缓冲(255 字节,SNI 域名
+/// 上限 253 字节,此分支正常不可达)时回退 `to_ascii_lowercase` 的堆分配。
+fn ascii_lowercase_stack<'a>(s: &str, buf: &'a mut [u8; 255]) -> std::borrow::Cow<'a, str> {
+    if s.len() > buf.len() {
+        return std::borrow::Cow::Owned(s.to_ascii_lowercase());
+    }
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i] = b.to_ascii_lowercase();
+    }
+    // to_ascii_lowercase 仅变换 ASCII 字节,非 ASCII 字节透传,UTF-8 有效性不变
+    std::borrow::Cow::Borrowed(
+        std::str::from_utf8(&buf[..bytes.len()]).expect("ASCII 小写化保持 UTF-8 有效"),
+    )
+}
+
 /// 实现 Pingora 的 TLS 握手回调，动态为匹配到 SNI 域名的连接切换证书上下文。
 pub struct GatewayTlsAcceptor {
     // 共享网关核心状态引用，以便每次握手时都能检索最新原子替换的证书缓存
@@ -181,21 +201,28 @@ pub struct GatewayTlsAcceptor {
 #[async_trait]
 impl TlsAccept for GatewayTlsAcceptor {
     async fn certificate_callback(&self, ssl: &mut TlsRef) {
-        // 1. 提取 ClientHello SNI，并转换为 owned 字符串以避免 ssl 的生命周期借用冲突
-        let servername = ssl.servername(NameType::HOST_NAME).map(|s| s.to_string());
-        debug!("TLS 握手 SNI 域名为: {:?}", servername);
+        // 1. 提取 ClientHello SNI:保持借用零拷贝(回调内不跨 await,无需 owned
+        //    字符串)。与 set_ssl_context 的 &mut 借用冲突通过 NLL 化解——
+        //    先只读借用 ssl 完成上下文查找,最后一次使用 name 后再可变借用。
+        let name = ssl.servername(NameType::HOST_NAME);
+        debug!("TLS 握手 SNI 域名为: {:?}", name);
 
         let current_state = self.state.load();
 
+        // ctx 提取完成后,name 的不可变借用仍存活(域名字符串指向 ssl 内部),
+        // 不能再跨 set_ssl_context 的 &mut 借用引用它——成功日志在可变借用前
+        // 打完;set_ssl_context 失败是罕见路径(上下文不匹配),失败日志省略
+        // 域名(前一行 debug 已记录,可关联排查)。
+        let ctx = name.and_then(|n| current_state.tls_cert_manager.find_context(n));
         let mut matched = false;
-        if let Some(name) = &servername {
-            if let Some(ctx) = current_state.tls_cert_manager.find_context(name) {
-                debug!("成功匹配域名 [{}] 并切换 TLS 证书上下文", name);
-                if let Err(e) = ssl.set_ssl_context(ctx) {
-                    error!("动态切换 TLS 证书上下文失败 [{}]: {:?}", name, e);
-                } else {
-                    matched = true;
-                }
+        if let Some(ctx) = ctx {
+            if let Some(n) = name {
+                debug!("成功匹配域名 [{}] 并切换 TLS 证书上下文", n);
+            }
+            if let Err(e) = ssl.set_ssl_context(ctx) {
+                error!("动态切换 TLS 证书上下文失败: {:?}", e);
+            } else {
+                matched = true;
             }
         }
 
