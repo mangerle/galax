@@ -22,8 +22,12 @@ pub struct GatewayCtx {
     /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。
     /// 插件(如熔断器)亦可直接读取本字段计算代理耗时,无需再用请求头传递起始时刻。
     pub request_start: Option<std::time::Instant>,
-    /// 请求体已全部读取、即将发往上游的时刻,在 `upstream_request_filter` 记录。
-    /// 插件(如熔断器)计算"慢调用"耗时以此为准,不混入客户端上传请求体的时间。
+    /// 请求体已全部读取、即将发往上游的时刻。
+    ///
+    /// 在 `request_body_filter` 的 `end_of_stream` 记录——`upstream_request_filter`
+    /// 在 pingora 读取客户端 body **之前**调用,在那打点会混入上传耗时,
+    /// 慢客户端大 body 上传会被误判为"慢调用"(见 filter.rs 对应注释)。
+    /// 插件(如熔断器)计算"慢调用"耗时以此为准。
     pub upstream_start: Option<std::time::Instant>,
     /// 上游响应状态码，在 `response_filter` 捕获，供 `logging` 提交 `REQUESTS` 指标。
     pub upstream_status: Option<u16>,

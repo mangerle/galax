@@ -321,7 +321,14 @@ impl Gateway {
                             record_request(route_id, method, status);
                             let _ = respond_short_circuit(session, status, &sc_body, headers).await;
                             *body = None;
-                            log::warn!("请求体超过大小限制，已终止请求转发");
+                            // body 阶段短路是通用插件机制(任何插件都可在此短路),
+                            // 日志带插件名与状态码,不再硬编码"请求体超过大小限制"
+                            // 误导排查(该文案仅适用于 body 大小类插件)。
+                            log::warn!(
+                                "插件 [{}] 在请求体阶段短路(status={}),已终止请求转发",
+                                plugin.name(),
+                                status
+                            );
                             return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }
                         Err(e) => {
