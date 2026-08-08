@@ -106,7 +106,9 @@ struct EurekaPortSpec {
 /// Eureka 服务发现客户端。
 ///
 /// 通过 HTTP REST API 定期(默认 5s)向 Eureka Server 拉取全量服务列表。
-/// 利用 `apps_hashcode` 做 1ns 极速短路比对，结合 `ArcSwap` 实现无锁数据流更新。
+/// 变更判定以内容级指纹 diff 为准(`apps_hashcode` 只覆盖实例 id/status,
+/// metadata/weight 变更不体现其中,不能作为跳过信号),结合 `ArcSwap`
+/// 实现无锁数据流更新。
 pub struct EurekaDiscoveryClient {
     id: String,
     /// 全量微服务实例快照:service_name -> Vec<ServiceInstance>
@@ -126,10 +128,9 @@ impl EurekaDiscoveryClient {
         password: Option<String>,
     ) -> Self {
         // service_urls/username/password 仅在构造期使用(预格式化 URL、构造
-        // Agent 与后台任务),active_url_index/last_hash_code 随任务 move,
+        // Agent 与后台任务),active_url_index 随任务 move,
         // 均不需作为结构体字段留存(旧实现用 #[allow(dead_code)] 掩盖冗余存储)。
         let instances_cache = Arc::new(ArcSwap::from_pointee(HashMap::new()));
-        let last_hash_code = Arc::new(ArcSwap::from_pointee(None));
         let subscribers = Arc::new(TokioMutex::new(HashMap::new()));
         let active_url_index = Arc::new(AtomicUsize::new(0));
 
@@ -162,13 +163,11 @@ impl EurekaDiscoveryClient {
                 hash
             );
             instances_cache.store(Arc::new(map));
-            last_hash_code.store(Arc::new(hash));
         } else {
             log::warn!("Eureka 源 [id={}] 初始拉取失败,后台任务将重试", id);
         }
 
         let task_cache = instances_cache.clone();
-        let task_hash = last_hash_code.clone();
         let task_subscribers = subscribers.clone();
         let task_urls = formatted_urls.clone();
         let task_user = username.clone();
@@ -194,29 +193,24 @@ impl EurekaDiscoveryClient {
                 )
                 .await
                 {
-                    Ok((new_hash, new_map)) => {
-                        let prev_hash = task_hash.load();
-                        // 1. 若 hashcode 没变，直接跳过全量更新与订阅通知
-                        if new_hash.is_some() && prev_hash.as_ref() == &new_hash {
-                            continue;
-                        }
-
+                    Ok((_new_hash, new_map)) => {
                         let old_map = task_cache.load_full();
-                        task_cache.store(Arc::new(new_map.clone()));
-                        task_hash.store(Arc::new(new_hash.clone()));
 
-                        log::debug!(
-                            "Eureka 源 [id={}] 实例刷新完成,旧服务数: {}, 新服务数: {}",
-                            task_id,
-                            old_map.len(),
-                            new_map.len()
-                        );
-
-                        // 2. 针对发生了实例变化的订阅服务提取待通知回调 (锁外执行防范死锁)
-                        let notifications: Vec<(DiscoveryCallback, Vec<ServiceInstance>)> = {
+                        // 对订阅服务做内容级指纹 diff:instance_id/ip/port/weight 是否变化。
+                        // Eureka 服务端的 apps_hashcode 只由实例 id/status 计算,实例通过
+                        // metadata 改权重(解析进 weight)或改灰度版本时 hashcode 不变——
+                        // 仅靠 hashcode 短路会永久遗漏这类变更,LB 缓存停留在旧权重。
+                        // 因此 hashcode 不再作为跳过信号(旧实现 `hash 相同 → continue`
+                        // 正是该缺陷),改为每轮对已订阅服务做指纹 diff 确认无变化才跳过;
+                        // 未订阅服务的变更对 LB 无影响,不参与 diff。
+                        let (notifications, changed): (
+                            Vec<(DiscoveryCallback, Vec<ServiceInstance>)>,
+                            bool,
+                        ) = {
                             let subs: tokio::sync::MutexGuard<'_, HashMap<String, SubscriberList>> =
                                 task_subscribers.lock().await;
                             let mut pending = Vec::new();
+                            let mut any_changed = false;
                             for (svc_name, list) in subs.iter() {
                                 let empty_vec = Vec::new();
                                 let old_insts = old_map.get(svc_name).unwrap_or(&empty_vec);
@@ -236,14 +230,30 @@ impl EurekaDiscoveryClient {
                                     .collect();
 
                                 if old_fingerprints != new_fingerprints {
+                                    any_changed = true;
                                     let insts_to_notify: Vec<ServiceInstance> = new_insts.clone();
                                     for item in list {
                                         pending.push((item.1.clone(), insts_to_notify.clone()));
                                     }
                                 }
                             }
-                            pending
+                            (pending, any_changed)
                         };
+
+                        // 始终刷新缓存(即使无订阅服务受影响):hashcode 变化而订阅指纹
+                        // 未变的场景下,旧缓存若不更新,下次轮询会与过期内容反复比对。
+                        task_cache.store(Arc::new(new_map.clone()));
+
+                        if !changed {
+                            continue;
+                        }
+
+                        log::debug!(
+                            "Eureka 源 [id={}] 实例刷新完成,旧服务数: {}, 新服务数: {}",
+                            task_id,
+                            old_map.len(),
+                            new_map.len()
+                        );
 
                         // 互斥锁彻底释放后，无锁调用回调闭包，彻底防止重入死锁！
                         for (cb, insts) in notifications {
