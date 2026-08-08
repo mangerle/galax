@@ -155,7 +155,16 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
                 match matcher {
                     HeaderMatch::Exact(v) => {
                         if !domains.contains(v) {
-                            domains.push(v.clone());
+                            if domains.iter().any(|d| d.contains('*')) {
+                                // 通配与精确并存:predicates.host 是 OR 语义,把精确值
+                                // 并入 domains 会丢失 AND 约束(任何子域都放行,安全边界
+                                // 无声扩大)。精确值转为 Regex 原样保留 AND 语义。
+                                host_matcher = Some(HostMatcherRaw::Regex {
+                                    pattern: format!("^{}$", regex::escape(v)),
+                                });
+                            } else {
+                                domains.push(v.clone());
+                            }
                         }
                     }
                     HeaderMatch::Prefix(v) => {
@@ -957,6 +966,52 @@ mod tests {
         let frontend = route_def_to_frontend(&route_with_host_header(HeaderMatch::Regex(re)));
         assert_eq!(frontend.domains, vec!["a.com", "b.com"]);
         assert!(frontend.host_matcher.is_none());
+    }
+
+    /// 回归:predicates.host 通配与 header["Host"] 精确并存时,精确约束不得并入
+    /// domains 而丢失(host 谓词 OR 语义会把安全边界无声扩大为任意子域)。
+    #[test]
+    fn test_wildcard_host_with_exact_header_preserved() {
+        // YAML 手写路由:host 通配 + header Exact——数据面 AND,只放行 api.example.com
+        let route = make_valid_route();
+        let mut def = frontend_to_route_def(&route).unwrap();
+        let mut pred = def.predicates;
+        pred.host = Some(vec!["*.example.com".to_string()]);
+        let mut header = pred.header.unwrap_or_default();
+        header.insert(
+            "Host".to_string(),
+            HeaderMatch::Exact("api.example.com".to_string()),
+        );
+        pred.header = Some(header);
+        def.predicates = pred;
+
+        // 往返:精确值不得并入 domains(那会把 AND 降级为 OR)
+        let frontend = route_def_to_frontend(&def);
+        assert_eq!(
+            frontend.domains,
+            vec!["*.example.com".to_string()],
+            "精确值不得并入 domains,否则任意子域被放行"
+        );
+        // 精确约束以 Regex 原样保留(AND 语义不变)
+        let HostMatcherRaw::Regex { pattern } = frontend.host_matcher.clone().unwrap() else {
+            panic!("通配+精确并存时应生成 Regex host_matcher");
+        };
+        assert_eq!(pattern, r"^api\.example\.com$");
+
+        // 保存后数据面语义:host 谓词(通配)+ header 断言(精确)均保留
+        let def2 = frontend_to_route_def(&frontend).unwrap();
+        assert_eq!(
+            def2.predicates.host,
+            Some(vec!["*.example.com".to_string()])
+        );
+        match def2.predicates.header.as_ref().and_then(|h| h.get("Host")) {
+            Some(HeaderMatch::Regex(spec)) => {
+                assert!(spec.is_match("api.example.com"));
+                assert!(!spec.is_match("evil.example.com"));
+                assert!(!spec.is_match("notapi.example.com"));
+            }
+            other => panic!("应保留精确约束为 Regex,实际: {:?}", other),
+        }
     }
 
     /// 回归:通用 headers 里的小写 host 规则并入权威派生,
