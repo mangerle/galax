@@ -2,9 +2,6 @@ use crate::impls::circuit_breaker::recovery::RecoveryManager;
 use crate::impls::circuit_breaker::statistics::{BreakerThresholds, SlidingWindow};
 use std::time::Instant;
 
-/// HalfOpen 状态恢复到 Closed 所需的连续探测成功次数。
-const HALF_OPEN_SUCCESS_THRESHOLD: usize = 3;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakerState {
     Closed,
@@ -17,20 +14,25 @@ pub struct BreakerRuntime {
     pub(crate) window: SlidingWindow,
     pub(crate) recovery: RecoveryManager,
     pub(crate) slow_call_duration_ms: u64,
+    /// HalfOpen 状态恢复到 Closed 所需的连续探测成功次数(可配置,默认 3)。
+    half_open_success_threshold: usize,
 }
 
 impl BreakerRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         thresholds: BreakerThresholds,
         wait_duration: std::time::Duration,
         slow_call_duration_ms: u64,
         probe_timeout: std::time::Duration,
+        half_open_success_threshold: usize,
     ) -> Self {
         Self {
             state: BreakerState::Closed,
             window: SlidingWindow::new(thresholds),
             recovery: RecoveryManager::new(wait_duration, probe_timeout),
             slow_call_duration_ms,
+            half_open_success_threshold,
         }
     }
 
@@ -135,7 +137,7 @@ impl BreakerRuntime {
                     self.recovery.enter_open(now);
                 } else {
                     let success_count = self.recovery.record_success();
-                    if success_count >= HALF_OPEN_SUCCESS_THRESHOLD {
+                    if success_count >= self.half_open_success_threshold {
                         log::info!(
                             "熔断降级插件: 探测成功次数达标，熔断器恢复闭合进入关闭 (Closed) 状态"
                         );

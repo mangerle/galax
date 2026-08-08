@@ -29,6 +29,8 @@ pub struct CircuitBreakerParams {
     /// HalfOpen 探测超时阈值。与 `slow_call_duration_ms` 语义不同:
     /// 后者判定"请求返回了但慢",本字段判定"探测请求未返回"。
     pub probe_timeout: Duration,
+    /// HalfOpen 状态恢复到 Closed 所需的连续探测成功次数(默认 3)。
+    pub half_open_success_threshold: usize,
     pub fallback_status: u16,
     pub fallback_body: String,
 }
@@ -55,6 +57,7 @@ impl CircuitBreakerPlugin {
                 params.wait_duration_in_open_state,
                 params.slow_call_duration_ms,
                 params.probe_timeout,
+                params.half_open_success_threshold,
             )),
         }
     }
@@ -167,6 +170,9 @@ pub struct CircuitBreakerConfig {
     pub wait_duration_in_open_state: Option<u64>, // 秒
     /// HalfOpen 探测超时(毫秒)。未配置时默认 5000ms。
     pub probe_timeout_ms: Option<u64>,
+    /// HalfOpen 状态恢复到 Closed 所需的连续探测成功次数,默认 3。
+    /// 大流量服务可调小(1 次成功即恢复),小流量服务可调大(更多样本)。
+    pub half_open_success_threshold: Option<usize>,
     pub fallback_status: Option<u16>,
     pub fallback_body: Option<String>,
 }
@@ -184,6 +190,14 @@ impl GatewayPluginWithConfig for CircuitBreakerPlugin {
             Duration::from_secs(config.wait_duration_in_open_state.unwrap_or(15));
         // 探测超时默认 5 秒:上游 5 秒未响应基本可判定未恢复,又不至于让 HalfOpen 卡死太久
         let probe_timeout = Duration::from_millis(config.probe_timeout_ms.unwrap_or(5000));
+        // HalfOpen 恢复阈值默认 3 次连续探测成功;0 会使恢复判定永不达标
+        // (record_success 恒 < 阈值,熔断器卡死在 HalfOpen),构建期拒绝。
+        let half_open_success_threshold = config.half_open_success_threshold.unwrap_or(3);
+        if half_open_success_threshold == 0 {
+            anyhow::bail!(
+                "熔断器配置无效: half_open_success_threshold(0) 必须大于 0,为 0 时 HalfOpen 永不恢复"
+            );
+        }
         let fallback_status = config.fallback_status.unwrap_or(503);
         let fallback_body = config.fallback_body.unwrap_or_else(|| {
             "{\"error\": \"Service Unavailable\", \"message\": \"服务熔断降级中,请稍后再试\"}"
@@ -242,6 +256,7 @@ impl GatewayPluginWithConfig for CircuitBreakerPlugin {
             minimum_number_of_calls,
             wait_duration_in_open_state,
             probe_timeout,
+            half_open_success_threshold,
             fallback_status,
             fallback_body,
         })))
@@ -274,6 +289,7 @@ mod tests {
             Duration::from_secs(15),
             1000,
             Duration::from_millis(1000),
+            3,
         )
     }
 
@@ -391,6 +407,7 @@ mod tests {
             Duration::from_secs(15),
             1000,                        // slow_call_duration_ms
             Duration::from_millis(5000), // probe_timeout
+            3,
         );
         let started = Instant::now();
         rt.state = BreakerState::HalfOpen;
@@ -506,6 +523,7 @@ mod tests {
             Duration::from_secs(15),
             1000,
             Duration::from_millis(1000),
+            3,
         );
         let now = Instant::now();
         // 2 条"既失败又慢" + 2 条正常:
@@ -534,6 +552,7 @@ mod tests {
             Duration::from_secs(15),
             1000,
             Duration::from_millis(1000),
+            3,
         );
         let now = Instant::now();
         // 2 条"既失败又慢" + 2 条正常:
@@ -574,6 +593,7 @@ mod tests {
             Duration::from_secs(15),
             1000,
             Duration::from_millis(1000),
+            3,
         );
         let now = Instant::now();
         rt.on_response(true, FAST_MS, now, false); // 第 1 条:失败(将被淘汰)
@@ -835,6 +855,7 @@ mod tests {
             minimum_number_of_calls: Some(20), // 大于 size
             wait_duration_in_open_state: None,
             probe_timeout_ms: None,
+            half_open_success_threshold: None,
             fallback_status: None,
             fallback_body: None,
         };
@@ -859,6 +880,7 @@ mod tests {
             minimum_number_of_calls: None,
             wait_duration_in_open_state: None,
             probe_timeout_ms: None,
+            half_open_success_threshold: None,
             fallback_status: None,
             fallback_body: None,
         };
@@ -876,6 +898,7 @@ mod tests {
             minimum_number_of_calls: None,
             wait_duration_in_open_state: None,
             probe_timeout_ms: None,
+            half_open_success_threshold: None,
             fallback_status: None,
             fallback_body: None,
         };
@@ -893,6 +916,7 @@ mod tests {
             minimum_number_of_calls: None,
             wait_duration_in_open_state: None,
             probe_timeout_ms: None,
+            half_open_success_threshold: None,
             fallback_status: Some(200),
             fallback_body: None,
         };
@@ -910,6 +934,7 @@ mod tests {
             minimum_number_of_calls: None,
             wait_duration_in_open_state: None,
             probe_timeout_ms: None,
+            half_open_success_threshold: None,
             fallback_status: Some(100),
             fallback_body: None,
         };
@@ -927,6 +952,7 @@ mod tests {
             minimum_number_of_calls: None,
             wait_duration_in_open_state: None,
             probe_timeout_ms: None,
+            half_open_success_threshold: None,
             fallback_status: None,
             fallback_body: None,
         };
@@ -943,6 +969,7 @@ mod tests {
             minimum_number_of_calls: Some(0),
             wait_duration_in_open_state: None,
             probe_timeout_ms: None,
+            half_open_success_threshold: None,
             fallback_status: None,
             fallback_body: None,
         };
@@ -962,6 +989,7 @@ mod tests {
             minimum_number_of_calls: Some(10), // 等于 size,允许
             wait_duration_in_open_state: None,
             probe_timeout_ms: None,
+            half_open_success_threshold: None,
             fallback_status: None,
             fallback_body: None,
         };
