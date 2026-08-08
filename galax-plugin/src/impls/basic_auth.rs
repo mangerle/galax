@@ -66,7 +66,19 @@ impl BasicAuthPlugin {
             if user.username.trim().is_empty() {
                 anyhow::bail!("BasicAuth 用户账号的 username 不能为空");
             }
-            user_map.insert(user.username, (user.password, user.client_id));
+            // 空密码:客户端携带 `user:`(空密码)即可通过认证,认证形同虚设,构建期拒绝。
+            // username 存储前 trim:配置 "admin " 与实际输入 admin 不匹配属于配置期
+            // 静默失配,trim 后按规范化后的名字建 map。
+            if user.password.is_empty() {
+                anyhow::bail!(
+                    "BasicAuth 用户账号 [{}] 的 password 不能为空,空密码会让认证形同虚设",
+                    user.username
+                );
+            }
+            user_map.insert(
+                user.username.trim().to_string(),
+                (user.password, user.client_id),
+            );
         }
 
         // realm 会拼入 WWW-Authenticate 头:双引号会破坏头结构,CR/LF 构成头注入,
@@ -258,5 +270,41 @@ mod tests {
         let user = plugin.user_map.get("admin").unwrap();
         assert!(constant_time_eq(&user.0, "password123"));
         assert!(!constant_time_eq(&user.0, "wrongpass"));
+    }
+
+    /// 回归:空密码(携带 `user:` 即可通过认证)必须构建期拒绝;
+    /// username 带首尾空白时按 trim 后的名字建 map。
+    #[test]
+    fn test_creation_rejects_empty_password_and_trims_username() {
+        let config = |users: Vec<BasicAuthUser>| BasicAuthConfig {
+            users,
+            realm: "r".to_string(),
+            inject_user_header: None,
+            inject_client_header: None,
+            hide_credentials: false,
+        };
+
+        let err = BasicAuthPlugin::new(config(vec![BasicAuthUser {
+            username: "admin".to_string(),
+            password: String::new(),
+            client_id: None,
+        }]))
+        .err()
+        .expect("空密码应拒绝");
+        assert!(
+            format!("{err}").contains("password"),
+            "错误信息应指明 password"
+        );
+
+        let plugin = BasicAuthPlugin::new(config(vec![BasicAuthUser {
+            username: "  admin  ".to_string(),
+            password: "secret".to_string(),
+            client_id: None,
+        }]))
+        .unwrap();
+        assert!(
+            plugin.user_map.contains_key("admin"),
+            "username 应 trim 后建 map"
+        );
     }
 }
