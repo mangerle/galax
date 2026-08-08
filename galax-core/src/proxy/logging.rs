@@ -216,18 +216,20 @@ impl Gateway {
                     ),
                 )
             }
-            // MCP 服务 upstream 必须配置为 lb:// 负载均衡服务(peer.rs 校验),
-            // 属配置错误而非网关故障,回 503。
+            // MCP 服务 upstream 未配置(peer.rs 构造 McpUpstreamMissing)或必须为
+            // lb:// 负载均衡服务(构造 McpUpstreamMustBeLbService)——均属配置错误
+            // 而非网关内部故障,回 503 而非 500,避免误导运维排查方向。
             _ if matches!(
                 e.etype(),
-                pingora::ErrorType::Custom("McpUpstreamMustBeLbService")
+                pingora::ErrorType::Custom("McpUpstreamMissing")
+                    | pingora::ErrorType::Custom("McpUpstreamMustBeLbService")
             ) =>
             {
                 (
                     503,
-                    "MCP_UPSTREAM_NOT_LB",
+                    "MCP_UPSTREAM_MISSING",
                     format!(
-                        "MCP 服务 [{}] 的 upstream 必须配置为 lb:// 负载均衡服务",
+                        "MCP 服务 [{}] 的 upstream 未配置或必须为 lb:// 负载均衡服务",
                         target_service
                     ),
                 )
