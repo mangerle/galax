@@ -35,6 +35,11 @@ impl Service for HealthCheckService {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         // 跳过首次瞬间 tick, 给其他服务时间完成初始化
         interval.tick().await;
+        // 轮次耗时超过 5s 时,默认 MissedTickBehavior::Burst 会让下次 tick 立即
+        // 返回(补偿被跳过的 tick):若每轮都超时,循环退化为背靠背连续执行、
+        // 无任何休眠——CPU 持续满载(每轮 spawn/join 全部服务任务)且探测紧贴
+        // 背靠背打向上游。Skip 跳过错过的 tick,保持 5s 节拍。
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
