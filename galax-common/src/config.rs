@@ -275,6 +275,22 @@ pub fn validate_route_entity(route: &RouteDefinition) -> Result<()> {
             );
         }
     }
+    // 未识别的 scheme(如 ftp://x):parse 会把它静默当作 http 直连且 scheme
+    // 残留在 host 字段中,请求期产生难排查的连接错误(且 validate 层无法拦截)。
+    // 解析后 Direct 的 host 仍含 "://" 即未识别 scheme,配置期显式拒绝。
+    if let crate::upstream::UpstreamTarget::Direct { host, .. } =
+        crate::upstream::UpstreamTarget::parse(&route.uri)
+    {
+        if host.contains("://") {
+            bail!(
+                "路由 [{}] 的 uri [{}] 使用了未识别的 scheme,仅支持 lb:// lbs:// \
+                 lb:ws:// lb:wss:// lb:h2:// lb:h2c:// http:// https:// ws:// wss:// \
+                 h2:// h2c:// 前缀或裸主机地址",
+                route.id,
+                route.uri
+            );
+        }
+    }
     Ok(())
 }
 
@@ -865,5 +881,43 @@ mod tests {
         // 合法前缀(含根 "/")通过
         assert!(mcp_with_prefix("/").validate().is_ok());
         assert!(mcp_with_prefix("/mcp").validate().is_ok());
+    }
+
+    /// 回归:未识别的 uri scheme(如 ftp://x)必须在配置期拒绝——
+    /// parse 会把它静默当作 http 直连且 scheme 残留在 host 中,
+    /// 请求期产生难排查的连接错误。
+    #[test]
+    fn validate_route_entity_rejects_unknown_scheme() {
+        use crate::route::RouteDefinition;
+
+        // 已知 scheme 全部通过
+        for uri in [
+            "lb://user-service",
+            "lbs://secure-svc",
+            "http://127.0.0.1:8080",
+            "https://api.example.com",
+            "ws://backend:8080",
+            "127.0.0.1:8080", // 裸地址
+        ] {
+            let mut def = RouteDefinition::new("r", uri);
+            def.predicates.path = Some(vec!["/x/**".to_string()]);
+            assert!(
+                validate_route_entity(&def).is_ok(),
+                "合法 uri [{}] 应通过",
+                uri
+            );
+        }
+
+        // 未识别 scheme 拒绝
+        for uri in ["ftp://x", "grpc://svc", "file:///tmp/a"] {
+            let mut def = RouteDefinition::new("r", uri);
+            def.predicates.path = Some(vec!["/x/**".to_string()]);
+            let err =
+                validate_route_entity(&def).expect_err(&format!("未识别 scheme [{}] 应拒绝", uri));
+            assert!(
+                format!("{err:?}").contains("未识别的 scheme"),
+                "错误信息应指明 scheme 问题,实际: {err:?}"
+            );
+        }
     }
 }
