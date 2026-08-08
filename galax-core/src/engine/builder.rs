@@ -33,8 +33,9 @@ pub type PluginCache = HashMap<String, PluginChain>;
 static PLUGIN_INSTANCE_CACHE: std::sync::OnceLock<Mutex<HashMap<String, Arc<dyn GatewayPlugin>>>> =
     std::sync::OnceLock::new();
 
-/// 缓存上限:配置频繁变更时防止实例无限累积。超出后清空(记录告警),
-/// 下一次构建重新创建实例(状态重置可接受,属极端情况)。
+/// 缓存上限:配置频繁变更时防止实例无限累积。超出后逐出一条任意条目
+/// (记录告警),下一次构建重新创建该实例——仅一条实例的状态(限流桶、
+/// 熔断器计数)被重置,而不是全量清空把**所有**路由的插件状态归零。
 const PLUGIN_CACHE_MAX_ENTRIES: usize = 4096;
 
 fn cached_create_plugin(
@@ -56,11 +57,19 @@ fn cached_create_plugin(
             return Ok(existing.clone());
         }
         if guard.len() >= PLUGIN_CACHE_MAX_ENTRIES {
-            log::warn!(
-                "插件实例缓存达到上限({}),已清空重建(插件状态将重置)",
-                PLUGIN_CACHE_MAX_ENTRIES
-            );
-            guard.clear();
+            // 逐出任意一条(缓存是纯优化,逐出哪条不影响正确性):
+            // 全量清空会把所有路由的限流桶/熔断器状态归零——大型配置 +
+            // 频繁热更新下是真实风险(旧实现注释自认「极端情况可接受」,
+            // 但只需腾一个槽位,不必牺牲全部)。
+            let evicted_key = guard.keys().next().cloned();
+            if let Some(k) = evicted_key {
+                guard.remove(&k);
+                log::warn!(
+                    "插件实例缓存达到上限({}),已逐出条目 [{}] 重建(仅该插件状态重置)",
+                    PLUGIN_CACHE_MAX_ENTRIES,
+                    k
+                );
+            }
         }
     }
     // create_plugin 在锁外执行(可能较重),随后双检插入,并发构建时先创建者胜
