@@ -187,12 +187,15 @@ impl CompositeDiscoveryClient {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             for (svc, sub) in subscriptions {
-                Self::register_one_source(&client, &self.clients, &svc, &sub).await;
-                // 新源并入订阅的顺序快照:与 clients 列表一致地 append 到末尾
-                // (同 id 更新先移除旧位置),保持 merge_cache 与 get_instances 同序。
+                // 顺序快照**先**并入再注册:register_one_source 在首拉失败时会
+                // spawn 后台重试任务(500ms 起),重试按 order 快照判定「源是否仍
+                // 有效」。若顺序并入发生在慢 subscribe(网络调用)完成之后,重试
+                // 会在 500ms 唤醒时误判「源已被移除」而放弃,该源实例在无变更
+                // 推送的情况下永久缺失(Static/DNS 源尤其不可自愈)。
                 let cid = client.client_id().to_string();
                 sub.order.lock().retain(|x| x != &cid);
                 sub.order.lock().push(cid);
+                Self::register_one_source(&client, &self.clients, &svc, &sub).await;
                 // 新源实例并入后下发一次合并快照
                 (sub.callback)(sub.merge_cache());
             }
