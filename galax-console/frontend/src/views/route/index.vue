@@ -2,60 +2,51 @@
   <div>
     <h3 style="margin-bottom: 24px; font-weight: bold">路由配置</h3>
     
-    <!-- 头部搜索过滤表单 (去除匹配类型搜索项，重构为 3 列 8 栅格等宽对称排版) -->
-    <a-form :model="filterState" class="search-form">
-      <a-row :gutter="24">
-        <a-col :span="8">
-          <a-form-item label="路由名称">
-            <a-select
-              v-model:value="filterState.names"
-              mode="multiple"
-              placeholder="请选择路由"
-              allow-clear
-              style="width: 100%"
-              :options="nameOptions"
-            />
-          </a-form-item>
-        </a-col>
-        <a-col :span="8">
-          <a-form-item label="关联域名">
-            <a-select
-              v-model:value="filterState.domains"
-              mode="multiple"
-              placeholder="请选择域名"
-              allow-clear
-              style="width: 100%"
-              :options="domainOptions"
-            />
-          </a-form-item>
-        </a-col>
-        <a-col :span="8">
-          <a-form-item label="目标服务">
-            <a-select
-              v-model:value="filterState.services"
-              mode="multiple"
-              placeholder="请选择服务"
-              allow-clear
-              style="width: 100%"
-              :options="serviceOptions"
-            />
-          </a-form-item>
-        </a-col>
-      </a-row>
-      
-      <a-row gutter="24">
-        <a-col :span="24" style="text-align: right; margin-bottom: 12px">
-          <a-space>
-            <a-button type="primary" @click="handleSearch">筛选</a-button>
-            <a-button @click="handleReset">重置</a-button>
-            <a-button type="primary" @click="showCreateDrawer">创建路由</a-button>
-            <a-button @click="fetchRoutes">
-              <template #icon><RedoOutlined /></template>
-            </a-button>
-          </a-space>
-        </a-col>
-      </a-row>
-    </a-form>
+    <!-- 头部搜索过滤表单 (两端对齐对称卡片布局) -->
+    <div class="search-form-container">
+      <a-form :model="filterState" layout="inline" style="flex: 1">
+        <a-form-item label="路由名称">
+          <a-select
+            v-model:value="filterState.names"
+            mode="multiple"
+            placeholder="请选择路由"
+            allow-clear
+            style="width: 200px"
+            :options="nameOptions"
+          />
+        </a-form-item>
+        <a-form-item label="关联域名">
+          <a-select
+            v-model:value="filterState.domains"
+            mode="multiple"
+            placeholder="请选择域名"
+            allow-clear
+            style="width: 200px"
+            :options="domainOptions"
+          />
+        </a-form-item>
+        <a-form-item label="目标服务">
+          <a-select
+            v-model:value="filterState.services"
+            mode="multiple"
+            placeholder="请选择服务"
+            allow-clear
+            style="width: 200px"
+            :options="serviceOptions"
+          />
+        </a-form-item>
+      </a-form>
+      <div class="search-actions">
+        <a-space>
+          <a-button type="primary" @click="handleSearch">筛选</a-button>
+          <a-button @click="handleReset">重置</a-button>
+          <a-button type="primary" @click="showCreateDrawer">创建路由</a-button>
+          <a-button @click="fetchRoutes">
+            <template #icon><RedoOutlined /></template>
+          </a-button>
+        </a-space>
+      </div>
+    </div>
 
     <!-- 路由展示表格 -->
     <a-table
@@ -1594,6 +1585,19 @@ onMounted(() => {
   align-items: center;
   user-select: none;
   transition: color 0.3s;
+}
+
+.search-form-container {
+  background: #fafafa;
+  border: 1px solid #f0f0f0;
+  border-radius: 8px;
+  padding: 16px 24px;
+  margin-bottom: 24px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 24px;
 }
 
 .add-param-btn:hover {
