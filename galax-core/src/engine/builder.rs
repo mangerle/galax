@@ -13,8 +13,14 @@ use super::{GatewayState, MCP_ROUTE_ID};
 
 /// 锁外预取的远程 OpenAPI 解析结果:service_id -> 解析结果。
 /// 构建函数持锁执行,期间不得发起网络请求(见 [`super::mcp::prefetch_mcp_openapi`])。
+/// 错误用 `String` 而非 `anyhow::Error`:预取结果需整体 Clone(发现变更高频
+/// 触发时复用缓存),anyhow::Error 不可 Clone。
 pub(crate) type PrefetchedOpenapi =
-    HashMap<String, anyhow::Result<Vec<galax_mcp::openapi::ParsedToolPair>>>;
+    HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>, String>>;
+
+/// MCP 预取缓存条目:(mcp_services 配置指纹, 预取结果),供
+/// [`super::Gateway::mcp_prefetch_cache`] 复用——配置指纹不变时跳过网络拉取。
+pub(crate) type McpPrefetchEntry = (Vec<galax_config::McpServiceConfig>, PrefetchedOpenapi);
 
 /// 单条路由的插件执行链:按 order 排序后固化的只读共享切片。
 pub type PluginChain = Arc<[Arc<dyn GatewayPlugin>]>;

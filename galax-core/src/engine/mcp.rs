@@ -18,7 +18,7 @@ use super::Gateway;
 /// 空工具表并告警(与未预取路径一致)。
 pub(crate) async fn prefetch_mcp_openapi(
     config: &galax_config::DynamicConfig,
-) -> HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>>> {
+) -> HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>, String>> {
     let mut result = HashMap::new();
     let mut set = tokio::task::JoinSet::new();
     for svc in &config.mcp_services {
@@ -40,6 +40,8 @@ pub(crate) async fn prefetch_mcp_openapi(
                     url,
                     refresh_interval,
                 };
+                // 错误统一转 String:预取结果需整体 Clone 供缓存复用
+                // (anyhow::Error 不可 Clone,见 PrefetchedOpenapi 别名注释)。
                 let outcome = tokio::task::spawn_blocking(move || {
                     load_openapi_content(&location).and_then(|content| {
                         galax_mcp::openapi::parse_openapi(&content, &include, &exclude)
@@ -47,6 +49,7 @@ pub(crate) async fn prefetch_mcp_openapi(
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("预取任务 join 失败: {e}")));
+                let outcome = outcome.map_err(|e| format!("{e:?}"));
                 (id, outcome)
             });
         }
@@ -66,7 +69,7 @@ pub(crate) async fn prefetch_mcp_openapi(
 /// Local/Inline 源始终现场加载(本地读,开销可忽略)。
 pub(crate) fn build_mcp_registry(
     services: &[galax_config::McpServiceConfig],
-    prefetched: &HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>>>,
+    prefetched: &HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>, String>>,
 ) -> Result<galax_mcp::McpRegistry> {
     let mut runtimes = Vec::with_capacity(services.len());
     for svc in services {

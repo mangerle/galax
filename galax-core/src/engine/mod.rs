@@ -96,6 +96,14 @@ pub struct Gateway {
     /// 时每请求白付解析延迟,DNS 故障时全部请求挂 5s;缓存后命中零等待,
     /// 失败负缓存让故障期请求快速失败而非反复挂满超时。见 peer.rs。
     pub(crate) dns_cache: Arc<ArcSwap<HashMap<String, crate::proxy::peer::DnsCacheEntry>>>,
+
+    /// MCP 远程 OpenAPI 预取缓存:(mcp_services 配置指纹 → 预取结果)。
+    /// `replace_discovered_services` 随发现变更(5s 轮询)高频触发,旧实现
+    /// 每次都并发重拉全部远程规范(单源 30s 超时,反复打被拉取方 spec 服务
+    /// 器);MCP 配置未变时复用上次预取结果,变化才重新拉取。
+    /// Arc 包裹以维持 Gateway 的 Clone derive(与 last_synced_discovery 一致);
+    /// guard 不得跨 await(parking_lot guard 非 Send,见调用处)。
+    pub(crate) mcp_prefetch_cache: Arc<parking_lot::Mutex<Option<builder::McpPrefetchEntry>>>,
 }
 
 impl Gateway {
@@ -135,6 +143,7 @@ impl Gateway {
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
             dns_cache: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            mcp_prefetch_cache: Arc::new(parking_lot::Mutex::new(None)),
         };
 
         Ok(gw)
@@ -582,8 +591,29 @@ impl Gateway {
     pub async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
         // 远程 OpenAPI 预取须在持锁前完成:发现变更频繁(每次实例推送),
         // 持锁拉取会让配置事件与后续发现更新全部排队(见 prefetch_mcp_openapi)。
+        // mcp_services 配置指纹不变时复用上次预取结果:旧实现随每次发现变更
+        // (5s 轮询)并发重拉全部远程规范,反复打被拉取方 spec 服务器。
+        // 缓存读写与 await 分开:parking_lot guard 非 Send,跨 await 会破坏
+        // 本 future 的 Send 性(见 start_service 的编译错误)。
         let base_for_prefetch = self.base_config.load_full();
-        let mut prefetched = prefetch_mcp_openapi(&base_for_prefetch).await;
+        let mcp_fingerprint = base_for_prefetch.mcp_services.clone();
+        let cached = {
+            let cache = self.mcp_prefetch_cache.lock();
+            match &*cache {
+                Some((prev_fp, prev)) if *prev_fp == mcp_fingerprint => Some(prev.clone()),
+                _ => None,
+            }
+        };
+        let mut prefetched = match cached {
+            Some(p) => p,
+            None => {
+                let fresh = prefetch_mcp_openapi(&base_for_prefetch).await;
+                self.mcp_prefetch_cache
+                    .lock()
+                    .replace((mcp_fingerprint, fresh.clone()));
+                fresh
+            }
+        };
 
         let _guard = self.state_mutex.lock().await;
         let base = self.base_config.load_full();
