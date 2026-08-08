@@ -111,10 +111,14 @@ impl BasicAuthPlugin {
             .to_str()
             .ok()?;
 
-        let b64_payload = if auth_val.len() >= 6 && auth_val[..6].eq_ignore_ascii_case("Basic ") {
-            auth_val[6..].trim()
-        } else {
-            return None;
+        // "Basic " 前缀大小写不敏感剥离。用 get 做字节切片而非直接索引 auth_val[..6]:
+        // 虽经 to_str() 过滤后值为可见 ASCII(单字节,字节切片恒安全),但 get 在
+        // 不满足边界时返回 None 而非 panic,避免隐式依赖「值必为 ASCII」的前置条件。
+        let b64_payload = match auth_val.get(..6) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("Basic ") => {
+                auth_val.get(6..).map(str::trim).unwrap_or("")
+            }
+            _ => return None,
         };
 
         let decoded_bytes = BASE64_STANDARD.decode(b64_payload).ok()?;
