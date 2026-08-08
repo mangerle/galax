@@ -544,6 +544,36 @@ impl GatewayConfig {
         self.validate_observability()?;
         self.ensure_no_port_conflict()?;
         self.validate_console()?;
+        self.validate_discovery()?;
+        Ok(())
+    }
+
+    /// 静态启动配置的 discovery 段校验:空 server_addr/domain、重复 id、
+    /// Static 空服务表等配置笔误必须在启动期 fail-fast,而非推迟到运行期
+    /// build 才失败(与 load_from_opt 的「启动即暴露问题」承诺一致)。
+    ///
+    /// 启动配置允许省略 id(由 [`DiscoveryConfig::ensure_id`] 兜底生成,种子写入
+    /// ConfigStore 时生效),故先按生成结果再校验唯一性——直接校验会误拒
+    /// 合法的省略 id 配置,与运行期实际使用的 id 集合一致。
+    fn validate_discovery(&self) -> anyhow::Result<()> {
+        if self.discovery.is_empty() {
+            return Ok(());
+        }
+        let mut sources = self.discovery.clone();
+        for s in sources.iter_mut() {
+            s.ensure_id();
+        }
+        for s in &sources {
+            galax_common::validate_discovery_source_entity(s)
+                .with_context(|| format!("discovery 段发现源 [id={}] 校验失败", s.id()))?;
+        }
+        let mut seen: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(sources.len());
+        for s in &sources {
+            if !seen.insert(s.id()) {
+                anyhow::bail!("discovery 段发现源 id 重复: {}", s.id());
+            }
+        }
         Ok(())
     }
 
@@ -960,5 +990,58 @@ mod tests {
             format!("{err:?}").contains("32"),
             "期望错误信息提示长度不足,实际: {err:?}"
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_empty_nacos_discovery_server_addr() {
+        // 启动配置 discovery 段:空 server_addr 必须启动期 fail-fast,
+        // 不得推迟到运行期 build 才报错
+        let mut cfg = cfg_with_port(8000);
+        cfg.discovery = vec![DiscoveryConfig::Nacos {
+            id: "n1".to_string(),
+            server_addr: "  ".to_string(),
+            namespace: None,
+            group: None,
+            username: None,
+            password: None,
+        }];
+        let err = cfg.validate().expect_err("空 server_addr 应校验失败");
+        assert!(
+            format!("{err:?}").contains("server_addr"),
+            "期望错误信息提示 server_addr,实际: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_duplicate_discovery_ids() {
+        // 省略 id 的源经 ensure_id 兜底后若碰撞(两个同服务的 Static 空源
+        // 都会生成 "static-"),必须拒绝而非运行期互相覆盖
+        let mut cfg = cfg_with_port(8000);
+        cfg.discovery = vec![
+            DiscoveryConfig::Static {
+                id: "".to_string(),
+                services: std::collections::HashMap::from([("svc".to_string(), vec![])]),
+            },
+            DiscoveryConfig::Static {
+                id: "".to_string(),
+                services: std::collections::HashMap::from([("svc".to_string(), vec![])]),
+            },
+        ];
+        let err = cfg.validate().expect_err("重复发现源 id 应校验失败");
+        assert!(
+            format!("{err:?}").contains("重复"),
+            "期望错误信息提示重复,实际: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_accepts_valid_discovery() {
+        // 合法 discovery 段(省略 id,由 ensure_id 兜底)应通过校验
+        let mut cfg = cfg_with_port(8000);
+        cfg.discovery = vec![DiscoveryConfig::Static {
+            id: "".to_string(),
+            services: std::collections::HashMap::from([("svc".to_string(), vec![])]),
+        }];
+        assert!(cfg.validate().is_ok(), "合法 discovery 段应通过校验");
     }
 }
