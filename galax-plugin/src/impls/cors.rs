@@ -9,6 +9,26 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// 响应侧需要统一收口的 CORS 头(Origin 不被允许时逐一剥离)。
+/// 覆盖全部浏览器会读的 CORS 相关响应头,漏剥离任一个都可能构成绕过面。
+const CORS_RESPONSE_HEADERS: &[&str] = &[
+    "Access-Control-Allow-Origin",
+    "Access-Control-Allow-Credentials",
+    "Access-Control-Allow-Methods",
+    "Access-Control-Allow-Headers",
+    "Access-Control-Expose-Headers",
+    "Access-Control-Max-Age",
+    "Access-Control-Allow-Private-Network",
+];
+
+/// 剥离上游响应中的全部 CORS 头(Origin 不被允许时调用)。
+/// 独立成函数以便单测覆盖剥离面(构造 Session 成本高,response_filter 不易直接测)。
+fn strip_cors_headers(headers: &mut pingora::http::ResponseHeader) {
+    for name in CORS_RESPONSE_HEADERS {
+        headers.remove_header(*name);
+    }
+}
+
 pub struct CorsPlugin {
     allow_origins: Vec<String>,
     precompiled_allow_methods: Option<http::HeaderValue>,
@@ -179,6 +199,16 @@ impl GatewayPlugin for CorsPlugin {
             .and_then(|v| v.to_str().ok());
         let allowed_origin = self.resolve_allowed_origin(request_origin);
 
+        // Origin 不被允许(或未命中允许列表)时,必须剥离上游自带的全部 CORS
+        // 响应头:上游可能自行返回 Access-Control-Allow-Origin: *(或回显任意
+        // Origin),不剥离则恶意站点发一个简单请求(无需预检)即可被浏览器判定
+        // 跨域放行,网关配置的 CORS 限制被完全绕过(预检路径在 request_filter
+        // 已拦截,但非预检请求是常态)。allowed_origin 命中时下方会 insert 网关
+        // 自身的头(覆盖上游值),无需剥离。
+        if allowed_origin.is_none() {
+            strip_cors_headers(upstream_response);
+        }
+
         if let Some(origin_val) = allowed_origin {
             // 使用 insert_header 写入响应头，避免绕过 CaseMap 导致 panic
             upstream_response
@@ -255,4 +285,42 @@ impl GatewayPluginWithConfig for CorsPlugin {
 
 inventory::submit! {
     &AutoPluginCreator::<CorsPlugin>::new("Cors") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归:Origin 不被允许时,上游自带的 CORS 响应头必须全部剥离——
+    /// 否则上游回显的 Access-Control-Allow-Origin: * 会绕过网关的 CORS 限制。
+    #[test]
+    fn test_strip_cors_headers_removes_all_cors_headers() {
+        let mut headers = pingora::http::ResponseHeader::build(200, None).unwrap();
+        for name in CORS_RESPONSE_HEADERS {
+            headers.insert_header(*name, "any").unwrap();
+        }
+        // 非 CORS 头不受影响
+        headers
+            .insert_header("Content-Type", "application/json")
+            .unwrap();
+        headers.insert_header("X-Upstream", "v1").unwrap();
+
+        strip_cors_headers(&mut headers);
+
+        for name in CORS_RESPONSE_HEADERS {
+            assert!(
+                headers.headers.get(*name).is_none(),
+                "CORS 头 [{}] 必须被剥离",
+                name
+            );
+        }
+        assert!(
+            headers.headers.get("Content-Type").is_some(),
+            "非 CORS 头不得被误删"
+        );
+        assert!(
+            headers.headers.get("X-Upstream").is_some(),
+            "非 CORS 头不得被误删"
+        );
+    }
 }
