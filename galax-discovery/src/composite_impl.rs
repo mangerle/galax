@@ -226,7 +226,13 @@ impl CompositeDiscoveryClient {
         //    已删除源的实例必须即时从合并结果中消失,而不是残留在 cache 直到下次推送。
         //    顺序快照同步移除该 id,避免残留条目继续参与去重顺序;
         //    子源句柄同步移除,该源 dispose 已注销全部订阅,句柄不再有效。
-        for sub in self.subscriptions.lock().values() {
+        //    先快照 subscriptions 的 Arc 再释放锁:回调是 LB 层传入的任意闭包,
+        //    持锁执行会在回调反向调用 subscribe/unsubscribe 时自死锁(parking_lot
+        //    不可重入),慢回调也会阻塞所有并发订阅操作(与 add_client 的
+        //    「先 collect 再调用」约定一致,见 static_impl.rs 的同类注释)。
+        let subscriptions: Vec<Arc<ServiceSubscription>> =
+            self.subscriptions.lock().values().cloned().collect();
+        for sub in subscriptions {
             sub.order.lock().retain(|x| x != id);
             sub.child_tokens.lock().retain(|(cid, _)| cid != id);
             if sub.cache.lock().remove(id).is_some() {
@@ -242,7 +248,10 @@ impl CompositeDiscoveryClient {
         // 5. dispose 完成后复查并清理:dispose 等待期间在途推送可能把已删除源的
         //    实例重新插回 cache,而源已移除、此后不再有推送,不复查将永久残留。
         //    再次 remove 幂等:正常情况(无在途推送)为 no-op,不触发合并回调。
-        for sub in self.subscriptions.lock().values() {
+        //    同样先快照再调用回调,避免持 subscriptions 锁执行任意回调(见步骤 3)。
+        let subscriptions: Vec<Arc<ServiceSubscription>> =
+            self.subscriptions.lock().values().cloned().collect();
+        for sub in subscriptions {
             if sub.cache.lock().remove(id).is_some() {
                 (sub.callback)(sub.merge_cache());
             }
