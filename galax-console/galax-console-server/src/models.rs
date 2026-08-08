@@ -289,6 +289,11 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
             if svc_name.is_empty() {
                 return Err("负载均衡模式下，目标微服务名称不能为空".to_string());
             }
+            // 未知 scheme 显式拒绝:旧实现静默落到 lb://,前端传参错误
+            // (拼写/新协议枚举)保存后断言语义被改写且无任何提示。
+            if !matches!(scheme, "http" | "https" | "websocket" | "h2") {
+                return Err(format!("未知的协议类型: {scheme}"));
+            }
             match (scheme, is_tls) {
                 ("websocket", false) => format!("lb:ws://{}", svc_name),
                 ("websocket", true) => format!("lb:wss://{}", svc_name),
@@ -312,6 +317,10 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
                 // 加载时 UI 显示回 http,属「保存即丢失」的静默数据丢弃)。
                 let scheme = r.scheme.as_deref().unwrap_or("http");
                 let is_tls = r.tls.unwrap_or(false);
+                // 未知 scheme 显式拒绝(与 lb 分支同口径,见上)
+                if !matches!(scheme, "http" | "https" | "websocket" | "h2") {
+                    return Err(format!("未知的协议类型: {scheme}"));
+                }
                 match (scheme, is_tls) {
                     ("websocket", false) => format!("ws://{host}"),
                     ("websocket", true) => format!("wss://{host}"),
@@ -359,7 +368,9 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
                     .map_err(|e| format!("请求头正则编译失败: {}", e))?;
                 HeaderMatch::Regex(spec)
             }
-            _ => HeaderMatch::Exact(h.match_value.clone()),
+            // 未知 match_type 显式报错:旧实现静默降级为 Exact,前端/API
+            // 传参错误(如 "Exact" 大小写、拼写)保存后断言语义被改写。
+            other => return Err(format!("请求头规则未知的匹配方式: {other}")),
         };
         header_map.insert(h.key.clone(), matcher);
     }
@@ -449,7 +460,8 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
                     .map_err(|e| format!("URL 参数正则编译失败: {}", e))?;
                 HeaderMatch::Regex(spec)
             }
-            _ => HeaderMatch::Exact(q.match_value.clone()),
+            // 未知 match_type 显式报错(与请求头规则同口径,见上)
+            other => return Err(format!("URL 参数规则未知的匹配方式: {other}")),
         };
         query_map.insert(q.key.clone(), matcher);
     }
