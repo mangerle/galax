@@ -547,7 +547,12 @@ impl Gateway {
     /// 与 apply_dynamic / apply_config_events 通过 [`Self::state_mutex`] 串行,
     /// 保证 (base_config, discovered_services, state) 三者始终出自同一份快照;
     /// 路由树构建在 `spawn_blocking` 中执行,避免阻塞 Pingora runtime worker 线程。
-    pub async fn replace_discovered_services(&self, services: HashSet<String>) {
+    ///
+    /// 返回是否成功替换:构建失败(配置态证书/插件错误、发现服务名含 matchit
+    /// 非法字符等)时保留旧 state 并返回 `false`,调用方(动态路由轮询)据此
+    /// **不更新**其去重基线——服务集不变也能在下轮重试自愈;无条件更新基线
+    /// 会让失败条件在服务集不变的情况下永远不再重试。
+    pub async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
         // 远程 OpenAPI 预取须在持锁前完成:发现变更频繁(每次实例推送),
         // 持锁拉取会让配置事件与后续发现更新全部排队(见 prefetch_mcp_openapi)。
         let base_for_prefetch = self.base_config.load_full();
@@ -620,14 +625,14 @@ impl Gateway {
             Ok(Ok(x)) => x,
             Ok(Err(e)) => {
                 self.handle_rebuild_failure("服务发现变更", &e);
-                return;
+                return false;
             }
             Err(e) => {
                 self.handle_rebuild_failure(
                     "服务发现变更",
                     &anyhow::anyhow!("重建 state 任务 join 失败: {e}"),
                 );
-                return;
+                return false;
             }
         };
 
@@ -638,6 +643,7 @@ impl Gateway {
         drop(_guard);
 
         self.handle_rebuild_success(merged_count, base_routes_count, discovered_count);
+        true
     }
 
     fn handle_rebuild_failure(&self, context: &str, err: &anyhow::Error) {

@@ -104,12 +104,23 @@ impl Service for DynamicRouteDiscoveryService {
                     );
 
                     // 委托给 Gateway 完成「与配置源路由合并 + 原子重建」
-                    // replace_* 表明这是「全量替换」,而非增量添加
-                    self.gateway
+                    // replace_* 表明这是「全量替换」,而非增量添加。
+                    // 仅当重建成功时才更新去重基线:失败(配置态证书/插件错误、
+                    // 服务名含 matchit 非法字符等)时保留旧基线,下轮 5s 轮询
+                    // 服务集未变也会重试自愈——无条件更新会让失败条件永远
+                    // 不再触发重建,直到服务集变化或配置事件。
+                    let ok = self
+                        .gateway
                         .replace_discovered_services(current_services.clone())
                         .await;
-
-                    last_services = current_services;
+                    if ok {
+                        last_services = current_services;
+                    } else {
+                        log::warn!(
+                            "动态路由重建失败,保留去重基线,下轮轮询将重试 (服务数: {})",
+                            current_services.len()
+                        );
+                    }
                 }
                 _ = shutdown.changed() => {
                     log::info!("动态路由接收到优雅停机信号,动态路由同步服务优雅退出");
