@@ -7,11 +7,17 @@ use nacos_sdk::api::naming::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use galax_common::nacos::build_nacos_client_props;
 
 /// 单服务的已注册订阅条目:身份句柄 + listener。
 type SubscribedListener = (SubscriptionToken, Arc<NacosListener>);
+
+/// 网络操作超时:SDK 内部 gRPC 连接重试(指数退避、无超时上限,见 [`NacosDiscoveryClient::new`]
+/// 注释)同样作用于 subscribe/unsubscribe/get_service_list 等操作——服务端不可达时这些
+/// 调用会无限挂起,阻塞数据面懒加载与控制面事件循环(表现为删除源后后台仍持续重试)。
+const NACOS_OP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Nacos 服务发现客户端。
 pub struct NacosDiscoveryClient {
@@ -108,11 +114,22 @@ impl DiscoveryClient for NacosDiscoveryClient {
         let mut all = Vec::new();
         let mut page = 1;
         loop {
-            let list = self
-                .naming_service
-                .get_service_list(page, PAGE_SIZE, Some(self.group_name.clone()))
-                .await
-                .map_err(|e| anyhow::anyhow!("Nacos 拉取服务列表失败: {:?}", e))?;
+            let list = tokio::time::timeout(
+                NACOS_OP_TIMEOUT,
+                self.naming_service.get_service_list(
+                    page,
+                    PAGE_SIZE,
+                    Some(self.group_name.clone()),
+                ),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Nacos 拉取服务列表超时({:?}),服务端不可达",
+                    NACOS_OP_TIMEOUT
+                )
+            })?
+            .map_err(|e| anyhow::anyhow!("Nacos 拉取服务列表失败: {:?}", e))?;
             let names = list.0;
             all.extend(names.iter().cloned());
             if names.len() < PAGE_SIZE as usize {
@@ -135,15 +152,24 @@ impl DiscoveryClient for NacosDiscoveryClient {
             callback,
         });
 
-        self.naming_service
-            .subscribe(
+        tokio::time::timeout(
+            NACOS_OP_TIMEOUT,
+            self.naming_service.subscribe(
                 service_name.to_string(),
                 Some(self.group_name.clone()),
                 Vec::new(),
                 listener.clone(),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Nacos 订阅服务 [{}] 超时({:?}),服务端不可达",
+                service_name,
+                NACOS_OP_TIMEOUT
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e))?;
+        })?
+        .map_err(|e| anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e))?;
 
         // 保存 listener 与句柄,供 dispose / unsubscribe 按身份注销
         self.subscribed
@@ -175,41 +201,65 @@ impl DiscoveryClient for NacosDiscoveryClient {
         let Some(listener) = listener else {
             return Ok(()); // 句柄不存在,幂等返回
         };
-        match self
-            .naming_service
-            .unsubscribe(
+        match tokio::time::timeout(
+            NACOS_OP_TIMEOUT,
+            self.naming_service.unsubscribe(
                 service_name.to_string(),
                 Some(self.group_name.clone()),
                 Vec::new(),
                 listener.clone(),
-            )
-            .await
+            ),
+        )
+        .await
         {
-            Ok(()) => {
-                log::info!(
-                    "Nacos 源 [{}] 已取消服务 [{}] 的订阅",
+            Err(_) => {
+                log::warn!(
+                    "Nacos 源 [{}] 取消服务 [{}] 的订阅超时({:?}),服务端不可达",
                     self.id,
-                    service_name
+                    service_name,
+                    NACOS_OP_TIMEOUT
                 );
-                Ok(())
-            }
-            Err(e) => {
-                // 注销失败:仅当订阅表中还没有同句柄条目时,把旧 listener 放回
-                // (dispose 时仍会再尝试一次);若直接丢弃,SDK 侧监听永久留存,
-                // 被驱逐 LB 的回调被永久保活。按句柄判定而非按服务名覆盖,并发
-                // 新订阅的条目不受影响。
+                // 超时视为注销失败:按下方 Err 分支的约定把 listener 放回订阅表,
+                // dispose 时仍会再尝试一次,防止 SDK 侧监听永久留存。
                 let mut map = self.subscribed.lock();
                 let list = map.entry(service_name.to_string()).or_default();
                 if !list.iter().any(|(t, _)| t == token) {
                     list.push((*token, listener));
                 }
                 drop(map);
-                Err(anyhow::anyhow!(
-                    "Nacos 取消订阅 [{}] 失败: {:?}",
+                return Err(anyhow::anyhow!(
+                    "Nacos 取消订阅 [{}] 超时({:?}),服务端不可达",
                     service_name,
-                    e
-                ))
+                    NACOS_OP_TIMEOUT
+                ));
             }
+            Ok(result) => match result {
+                Ok(()) => {
+                    log::info!(
+                        "Nacos 源 [{}] 已取消服务 [{}] 的订阅",
+                        self.id,
+                        service_name
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    // 注销失败:仅当订阅表中还没有同句柄条目时,把旧 listener 放回
+                    // (dispose 时仍会再尝试一次);若直接丢弃,SDK 侧监听永久留存,
+                    // 被驱逐 LB 的回调被永久保活。按句柄判定而非按服务名覆盖,并发
+                    // 新订阅的条目不受影响。
+                    let mut map = self.subscribed.lock();
+                    let list = map.entry(service_name.to_string()).or_default();
+                    if !list.iter().any(|(t, _)| t == token) {
+                        list.push((*token, listener));
+                    }
+                    drop(map);
+                    Err(anyhow::anyhow!(
+                        "Nacos 取消订阅 [{}] 失败: {:?}",
+                        service_name,
+                        e
+                    ))
+                }
+            },
         }
     }
 
@@ -226,20 +276,22 @@ impl DiscoveryClient for NacosDiscoveryClient {
         );
         for (service_name, listeners) in subscribed {
             for (_, listener) in listeners {
-                if let Err(e) = self
-                    .naming_service
-                    .unsubscribe(
+                if let Err(e) = tokio::time::timeout(
+                    NACOS_OP_TIMEOUT,
+                    self.naming_service.unsubscribe(
                         service_name.clone(),
                         Some(self.group_name.clone()),
                         Vec::new(),
                         listener,
-                    )
-                    .await
+                    ),
+                )
+                .await
                 {
                     log::warn!(
-                        "Nacos 源 [{}] 取消订阅 [{}] 失败: {:?}",
+                        "Nacos 源 [{}] 取消订阅 [{}] 超时({:?}),服务端不可达: {:?}",
                         self.id,
                         service_name,
+                        NACOS_OP_TIMEOUT,
                         e
                     );
                 }
