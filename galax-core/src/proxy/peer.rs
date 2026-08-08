@@ -164,9 +164,22 @@ impl Gateway {
         );
 
         let sni = if is_tls {
-            service_name.to_string()
+            // DNS 发现源:实例 metadata 中的 _dns_domain 是真实域名,用作 SNI
+            instance
+                .metadata
+                .get("_dns_domain")
+                .cloned()
+                .unwrap_or_else(|| service_name.to_string())
         } else {
             String::new()
+        };
+
+        // port=0 是 DNS 发现源 port 缺省时的哨兵值:按路由 TLS 设置取默认端口。
+        // 与 resolve_direct_peer 的 default_port 逻辑一致。
+        let port = if instance.port == 0 {
+            if is_tls { 443 } else { 80 }
+        } else {
+            instance.port
         };
 
         instance
@@ -174,7 +187,7 @@ impl Gateway {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ctx.target_instance = Some(instance.clone());
 
-        Ok((instance.ip.clone(), instance.port, sni, protocol))
+        Ok((instance.ip.clone(), port, sni, protocol))
     }
 
     pub(crate) async fn resolve_direct_peer(

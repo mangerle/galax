@@ -180,7 +180,7 @@ impl ServiceLoadBalancer {
         // 按 instance_id 让新实例共享旧实例的计数器 Arc。
         {
             let old_insts = self.all_instances();
-            let old_conns: HashMap<&str, &Arc<std::sync::atomic::AtomicUsize>> = old_insts
+            let old_conns: HashMap<&str, &Arc<AtomicUsize>> = old_insts
                 .iter()
                 .map(|i| (i.instance_id.as_str(), &i.active_conns))
                 .collect();
@@ -312,13 +312,20 @@ impl ServiceLoadBalancer {
             checker: &(dyn HealthCheck + Send + Sync),
             state: Option<&HealthState>,
         ) -> bool {
+            // port=0 是 DNS 发现源 port 缺省时的哨兵值,健康检查按 80 兜底。
+            // HTTPS 健康检查场景建议在 DNS 源显式指定 port。
+            let port = if instance.port == 0 {
+                80
+            } else {
+                instance.port
+            };
             // IPv6 字面量必须带方括号才能被 SocketAddr 解析:
             // "::1:8080" 无法解析(会当作地址格式错误),导致 IPv6 实例
             // 每轮探测失败却永远不被标记下线。用 IpAddr 解析后统一构造规范格式。
             let addr = match instance.ip.parse::<std::net::IpAddr>() {
-                Ok(ip) => SocketAddr::new(ip, instance.port).to_string(),
+                Ok(ip) => SocketAddr::new(ip, port).to_string(),
                 // 非 IP(如误配主机名)保持旧行为,交给 Backend 解析报错
-                Err(_) => format!("{}:{}", instance.ip, instance.port),
+                Err(_) => format!("{}:{}", instance.ip, port),
             };
             let backend = match Backend::new(&addr) {
                 Ok(b) => b,
@@ -333,7 +340,7 @@ impl ServiceLoadBalancer {
                             log::warn!(
                                 "健康检查: 实例 [{}:{}] 地址格式错误,已标记不健康",
                                 instance.ip,
-                                instance.port
+                                port
                             );
                             return true;
                         }
@@ -347,7 +354,7 @@ impl ServiceLoadBalancer {
                 if h.observe_health(errored.is_none(), threshold) {
                     let summary = format!(
                         "{}:{} (instance_id={})",
-                        instance.ip, instance.port, instance.instance_id
+                        instance.ip, port, instance.instance_id
                     );
                     if let Some(e) = errored {
                         crate::metrics::HC_FAILURES.inc();

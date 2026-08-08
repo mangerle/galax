@@ -349,6 +349,13 @@ impl Gateway {
         upstream_request: &mut pingora::http::RequestHeader,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
+        // DNS 发现源:用实例 metadata 中的真实域名重写 Host 头,
+        // 否则上游收到的 Host 是网关入口地址(如 127.0.0.1:8000),外部服务会拒绝。
+        if let Some(inst) = &ctx.target_instance {
+            if let Some(domain) = inst.metadata.get("_dns_domain") {
+                let _ = upstream_request.insert_header("Host", domain);
+            }
+        }
         if let Some(state) = mcp::get_mcp_state(ctx) {
             mcp::McpProtocolAdapter::handle_upstream_request_filter(state, upstream_request);
         }

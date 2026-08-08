@@ -1,7 +1,7 @@
 //! 服务发现客户端构造:从 [`DiscoveryConfig`] 构造对应的 [`DiscoveryClient`] 实现。
 
 use crate::client::DiscoveryClient;
-use crate::{NacosDiscoveryClient, StaticDiscoveryClient};
+use crate::{DnsDiscoveryClient, NacosDiscoveryClient, StaticDiscoveryClient};
 use anyhow::Result;
 use galax_common::DiscoveryConfig;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// - 启动期批量构造(见 `galax::dynamic_route::build_discovery_client`);
 /// - 运行期 `DiscoverySourceUpserted` 事件处理(数据面 `add_client`)。
 ///
-/// `id` 为空时按类型兜底生成(Static 用服务名、Nacos 用 server_addr),
+/// `id` 为空时按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name),
 /// 保证运行期可定位;兜底 id 在多源场景下可能冲突,生产环境应显式提供 id。
 pub async fn build_discovery_client_from_config(
     config: &DiscoveryConfig,
@@ -64,6 +64,34 @@ pub async fn build_discovery_client_from_config(
             .await?;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
         }
+        DiscoveryConfig::Dns {
+            service_name,
+            domain,
+            port,
+            resolve_interval_secs,
+            ip_version,
+            ..
+        } => {
+            log::info!(
+                "构造 DNS 发现客户端(id={}, service={}, domain={}, port={:?}, resolve_interval={}s, ip_version={})",
+                client_id,
+                service_name,
+                domain,
+                port,
+                resolve_interval_secs,
+                ip_version
+            );
+            let client = DnsDiscoveryClient::new(
+                client_id,
+                service_name.clone(),
+                domain.clone(),
+                *port,
+                *resolve_interval_secs,
+                ip_version.clone(),
+            )
+            .await;
+            Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
+        }
     }
 }
 
@@ -73,6 +101,7 @@ mod tests {
     use crate::client::DiscoveryClient;
     use galax_common::{DiscoveryConfig, ServiceInstance};
     use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
 
     fn inst(id: &str, ip: &str, port: u16) -> ServiceInstance {
         ServiceInstance {
@@ -82,7 +111,7 @@ mod tests {
             port,
             weight: 100,
             metadata: HashMap::new(),
-            active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            active_conns: Arc::new(AtomicUsize::new(0)),
         }
     }
 

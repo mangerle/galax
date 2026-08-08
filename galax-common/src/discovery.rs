@@ -55,7 +55,7 @@ impl PartialEq for ServiceInstance {
 
 impl Eq for ServiceInstance {}
 
-/// 服务发现多源配置枚举。支持 Static 本地发现和 Nacos 动态发现。
+/// 服务发现多源配置枚举。支持 Static 本地发现、Nacos 动态发现和 DNS 域名发现。
 ///
 /// 此处的「服务发现」指从注册中心拉取「某个服务名下的物理实例列表」,
 /// 与动态配置源(路由/插件/服务策略)是两回事,二者可独立配置、分别对接不同后端。
@@ -89,26 +89,61 @@ pub enum DiscoveryConfig {
         /// 认证密码,可选
         password: Option<String>,
     },
+    /// DNS 域名服务发现:定期解析域名,将 A 记录 IP 作为服务实例。
+    ///
+    /// `service_name` 是路由 `lb://` 引用的服务名,`domain` 是 DNS 解析目标,二者解耦。
+    /// 适用于后端无注册中心、仅通过 DNS 暴露多 IP 的场景(如云厂商负载均衡器域名)。
+    Dns {
+        /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
+        #[serde(default)]
+        id: String,
+        /// 服务名,路由 uri 用 `lb://<service_name>` 引用此源。
+        service_name: String,
+        /// 待解析的域名,例如 "api.example.com"
+        domain: String,
+        /// 解析后的 IP 对应端口。省略时按路由 TLS 设置取默认值(80/443)。
+        #[serde(default)]
+        port: Option<u16>,
+        /// DNS 重新解析间隔(秒),默认 30;设为 0 表示仅启动时解析一次,不周期轮询。
+        #[serde(default = "DiscoveryConfig::default_dns_resolve_interval")]
+        resolve_interval_secs: u64,
+        /// IP 版本过滤:"ipv4" 仅保留 IPv4 地址,"ipv6" 仅保留 IPv6,"both" 全部保留。
+        /// 默认 "ipv4":多数网关部署环境无 IPv6 公网连通性,保留 IPv6 会导致轮询到不可达实例。
+        #[serde(default = "DiscoveryConfig::default_dns_ip_version")]
+        ip_version: String,
+    },
 }
 
 impl DiscoveryConfig {
+    /// DNS 重新解析间隔默认值(秒)
+    fn default_dns_resolve_interval() -> u64 {
+        30
+    }
+
+    /// DNS IP 版本过滤默认值
+    fn default_dns_ip_version() -> String {
+        "ipv4".to_string()
+    }
+
     /// 返回源唯一标识(可能为空串,由消费方兜底)。
     pub fn id(&self) -> &str {
         match self {
             DiscoveryConfig::Static { id, .. } => id,
             DiscoveryConfig::Nacos { id, .. } => id,
+            DiscoveryConfig::Dns { id, .. } => id,
         }
     }
 
-    /// 返回源类型名称("Static" / "Nacos"),供控制台展示与日志。
+    /// 返回源类型名称("Static" / "Nacos" / "Dns"),供控制台展示与日志。
     pub fn type_name(&self) -> &'static str {
         match self {
             DiscoveryConfig::Static { .. } => "Static",
             DiscoveryConfig::Nacos { .. } => "Nacos",
+            DiscoveryConfig::Dns { .. } => "Dns",
         }
     }
 
-    /// 若 id 为空,按类型兜底生成(Static 用服务名、Nacos 用 server_addr),
+    /// 若 id 为空,按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name),
     /// 保证 ConfigStore 持久化与运行期增删可定位。生产环境建议显式提供 id。
     pub fn ensure_id(&mut self) {
         match self {
@@ -126,6 +161,13 @@ impl DiscoveryConfig {
                     *id = format!("nacos-{}", server_addr);
                 }
             }
+            DiscoveryConfig::Dns {
+                id, service_name, ..
+            } => {
+                if id.is_empty() {
+                    *id = format!("dns-{}", service_name);
+                }
+            }
         }
     }
 
@@ -133,7 +175,7 @@ impl DiscoveryConfig {
     /// - `service_name` 为空时用所在服务名(HashMap key)填充
     /// - `instance_id` 为空时按 `ip#port#service` 兜底,规则与 Nacos 客户端构建对齐,确保多源同实例可去重
     ///
-    /// 仅 Static 源需要处理(Nacos 在实例映射时已填充)。
+    /// 仅 Static 源需要处理(Nacos 在实例映射时已填充,Dns 在解析时由客户端构造)。
     pub fn ensure_instances(&mut self) {
         if let DiscoveryConfig::Static { services, .. } = self {
             for (svc_name, list) in services.iter_mut() {
@@ -214,6 +256,76 @@ mod tests {
         };
         // Nacos 源不处理实例,不应 panic
         src.ensure_instances();
+    }
+
+    #[test]
+    fn ensure_instances_noop_for_dns() {
+        let mut src = DiscoveryConfig::Dns {
+            id: "d1".to_string(),
+            service_name: "my-api".to_string(),
+            domain: "api.example.com".to_string(),
+            port: Some(8080),
+            resolve_interval_secs: 30,
+            ip_version: "ipv4".to_string(),
+        };
+        // Dns 源不处理实例(实例由客户端运行期 DNS 解析生成),不应 panic
+        src.ensure_instances();
+    }
+
+    #[test]
+    fn ensure_id_for_dns_uses_service_name() {
+        let mut src = DiscoveryConfig::Dns {
+            id: String::new(),
+            service_name: "my-api".to_string(),
+            domain: "api.example.com".to_string(),
+            port: Some(8080),
+            resolve_interval_secs: 30,
+            ip_version: "ipv4".to_string(),
+        };
+        src.ensure_id();
+        assert_eq!(src.id(), "dns-my-api");
+    }
+
+    #[test]
+    fn dns_type_name() {
+        let src = DiscoveryConfig::Dns {
+            id: "d1".to_string(),
+            service_name: "my-api".to_string(),
+            domain: "api.example.com".to_string(),
+            port: Some(8080),
+            resolve_interval_secs: 30,
+            ip_version: "ipv4".to_string(),
+        };
+        assert_eq!(src.type_name(), "Dns");
+    }
+
+    #[test]
+    fn dns_default_resolve_interval() {
+        // 反序列化时 resolve_interval_secs 缺省应取默认值 30
+        let json = r#"{"type":"Dns","id":"d1","service_name":"my-api","domain":"api.example.com","port":8080}"#;
+        let src: DiscoveryConfig = serde_json::from_str(json).unwrap();
+        match src {
+            DiscoveryConfig::Dns {
+                resolve_interval_secs,
+                ..
+            } => {
+                assert_eq!(resolve_interval_secs, 30);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn dns_port_defaults_to_none() {
+        // port 省略时应反序列化为 None
+        let json = r#"{"type":"Dns","id":"d1","service_name":"my-api","domain":"api.example.com"}"#;
+        let src: DiscoveryConfig = serde_json::from_str(json).unwrap();
+        match src {
+            DiscoveryConfig::Dns { port, .. } => {
+                assert_eq!(port, None);
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]

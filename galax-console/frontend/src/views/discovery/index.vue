@@ -20,10 +20,11 @@
     >
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'type'">
-          <a-tag :color="record.type === 'Nacos' ? 'blue' : 'orange'">{{ record.type }}</a-tag>
+          <a-tag :color="typeColor(record.type)">{{ record.type }}</a-tag>
         </template>
         <template v-else-if="column.key === 'detail'">
           <span v-if="record.type === 'Nacos'">{{ record.config.server_addr }}</span>
+          <span v-else-if="record.type === 'Dns'">{{ record.config.domain }}:{{ record.config.port ?? '80/443' }}</span>
           <span v-else>服务数: {{ Object.keys(record.config.services || {}).length }}</span>
         </template>
         <template v-else-if="column.key === 'active'">
@@ -63,11 +64,14 @@
             <a-radio-button value="Nacos">
               <CloudServerOutlined style="margin-right: 6px" />Nacos
             </a-radio-button>
+            <a-radio-button value="Dns">
+              <GlobalOutlined style="margin-right: 6px" />DNS
+            </a-radio-button>
           </a-radio-group>
         </a-form-item>
 
         <a-form-item label="来源 ID" required>
-          <a-input v-model:value="formState.id" placeholder="唯一标识，如 prod-nacos / static-gateway" />
+          <a-input v-model:value="formState.id" placeholder="唯一标识，如 prod-nacos / static-gateway / dns-baidu" />
         </a-form-item>
 
         <template v-if="formState.type === 'Nacos'">
@@ -96,6 +100,50 @@
                     v-model:value="formState.password"
                     :placeholder="drawerMode === 'edit' ? '不修改则保持不变(清空会删除密码)' : '可选'"
                   />
+                </a-form-item>
+              </a-col>
+            </a-row>
+          </div>
+        </template>
+
+        <template v-else-if="formState.type === 'Dns'">
+          <div class="nacos-config-card">
+            <a-form-item label="服务名" required>
+              <a-input v-model:value="formState.dns_service_name" placeholder="路由 lb:// 引用的服务名, 如 my-api" />
+            </a-form-item>
+            <a-form-item label="域名" required>
+              <a-input v-model:value="formState.dns_domain" placeholder="待解析的域名, 如 api.example.com" />
+            </a-form-item>
+            <a-row :gutter="16">
+              <a-col :span="8">
+                <a-form-item label="端口">
+                  <a-input-number
+                    v-model:value="formState.dns_port"
+                    placeholder="留空自动 80/443"
+                    :min="1"
+                    :max="65535"
+                    style="width: 100%"
+                  />
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="解析间隔 (秒)">
+                  <a-input-number
+                    v-model:value="formState.dns_resolve_interval_secs"
+                    :min="0"
+                    :max="86400"
+                    style="width: 100%"
+                  />
+                  <span class="form-hint">0 = 仅解析一次, 默认 30</span>
+                </a-form-item>
+              </a-col>
+              <a-col :span="8">
+                <a-form-item label="IP 版本">
+                  <a-select v-model:value="formState.dns_ip_version" style="width: 100%">
+                    <a-select-option value="ipv4">仅 IPv4</a-select-option>
+                    <a-select-option value="ipv6">仅 IPv6</a-select-option>
+                    <a-select-option value="both">IPv4 + IPv6</a-select-option>
+                  </a-select>
                 </a-form-item>
               </a-col>
             </a-row>
@@ -207,6 +255,7 @@ import {
   CloseOutlined,
   ClusterOutlined,
   CloudServerOutlined,
+  GlobalOutlined,
   ApiOutlined,
 } from '@ant-design/icons-vue';
 import request from '../../utils/request';
@@ -226,6 +275,14 @@ const columns = [
   { title: '操作', key: 'action', width: 140 },
 ];
 
+function typeColor(type: string): string {
+  switch (type) {
+    case 'Nacos': return 'blue';
+    case 'Dns': return 'purple';
+    default: return 'orange';
+  }
+}
+
 interface Instance {
   ip: string;
   port: number | undefined;
@@ -237,14 +294,22 @@ interface Service {
   instances: Instance[];
 }
 interface FormState {
-  type: 'Static' | 'Nacos';
+  type: 'Static' | 'Nacos' | 'Dns';
   id: string;
+  // Nacos
   server_addr: string;
   namespace: string;
   group: string;
   username: string;
   password: string;
+  // Static
   services: Service[];
+  // Dns
+  dns_service_name: string;
+  dns_domain: string;
+  dns_port: number | undefined;
+  dns_resolve_interval_secs: number;
+  dns_ip_version: string;
 }
 
 function emptyInstance(): Instance {
@@ -263,6 +328,11 @@ function emptyForm(): FormState {
     username: '',
     password: '',
     services: [emptyService()],
+    dns_service_name: '',
+    dns_domain: '',
+    dns_port: undefined,
+    dns_resolve_interval_secs: 30,
+    dns_ip_version: 'ipv4',
   };
 }
 
@@ -330,6 +400,11 @@ function showEditDrawer(record: any) {
     // 编辑时以哨兵回填:后端识别 ****** 时保留原密码(防止字面量覆盖真实口令)
     password: drawerMode.value === 'edit' ? '******' : c.password || '',
     services: services.length ? services : [emptyService()],
+    dns_service_name: c.service_name || '',
+    dns_domain: c.domain || '',
+    dns_port: c.port ?? undefined,
+    dns_resolve_interval_secs: c.resolve_interval_secs ?? 30,
+    dns_ip_version: c.ip_version || 'ipv4',
   };
   drawerVisible.value = true;
 }
@@ -361,6 +436,25 @@ function buildPayload(): any | null {
       });
     }
     return { type: 'Static', id: formState.value.id, services };
+  }
+  if (formState.value.type === 'Dns') {
+    if (!formState.value.dns_service_name) {
+      message.warning('请填写服务名');
+      return null;
+    }
+    if (!formState.value.dns_domain) {
+      message.warning('请填写域名');
+      return null;
+    }
+    return {
+      type: 'Dns',
+      id: formState.value.id,
+      service_name: formState.value.dns_service_name,
+      domain: formState.value.dns_domain,
+      port: formState.value.dns_port ?? null,
+      resolve_interval_secs: formState.value.dns_resolve_interval_secs,
+      ip_version: formState.value.dns_ip_version,
+    };
   }
   return {
     type: 'Nacos',
@@ -424,6 +518,11 @@ onMounted(() => {
   border-radius: 8px;
   padding: 16px;
   margin-top: 8px;
+}
+
+.form-hint {
+  font-size: 12px;
+  color: #94a3b8;
 }
 
 .section-title {

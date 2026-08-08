@@ -548,7 +548,7 @@ fn validate_discovery_sources(sources: &[DiscoveryConfig]) -> Result<()> {
     Ok(())
 }
 
-/// 单条发现源的实体级校验:id 非空 + Nacos server_addr 非空 + Static 服务表非空。
+/// 单条发现源的实体级校验:id 非空 + Nacos server_addr 非空 + Static 服务表非空 + Dns domain/service_name 非空。
 /// 抽出供 MySQL 行级 CRUD 复用——行级写入不得制造 File 后端存不进去的非法配置。
 pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> Result<()> {
     let id = src.id();
@@ -566,6 +566,27 @@ pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> Result<()> {
                 "发现源 [{}] 的 Static 服务表为空(空源贡献零实例,且 ensure_id 生成的 id 会与
                 其他空源碰撞为 \"static-\",请删除该源或补充服务)",
                 id
+            );
+        }
+    }
+    if let DiscoveryConfig::Dns {
+        domain,
+        service_name,
+        ip_version,
+        ..
+    } = src
+    {
+        if domain.trim().is_empty() {
+            bail!("发现源 [{}] 的 Dns domain 不能为空", id);
+        }
+        if service_name.trim().is_empty() {
+            bail!("发现源 [{}] 的 Dns service_name 不能为空", id);
+        }
+        if !matches!(ip_version.as_str(), "ipv4" | "ipv6" | "both") {
+            bail!(
+                "发现源 [{}] 的 Dns ip_version [{}] 非法, 须为 ipv4 / ipv6 / both",
+                id,
+                ip_version
             );
         }
     }
@@ -684,6 +705,51 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("server_addr"), "实际: {}", err);
+    }
+
+    fn dns_src(id: &str, service_name: &str, domain: &str) -> DiscoveryConfig {
+        DiscoveryConfig::Dns {
+            id: id.to_string(),
+            service_name: service_name.to_string(),
+            domain: domain.to_string(),
+            port: Some(8080),
+            resolve_interval_secs: 30,
+            ip_version: "ipv4".to_string(),
+        }
+    }
+
+    #[test]
+    fn valid_dns_source_ok() {
+        let sources = vec![dns_src("d1", "my-api", "api.example.com")];
+        assert!(validate_discovery_sources(&sources).is_ok());
+    }
+
+    #[test]
+    fn empty_dns_domain_rejected() {
+        let sources = vec![dns_src("d1", "my-api", "  ")];
+        let err = validate_discovery_sources(&sources)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("domain"), "实际: {}", err);
+    }
+
+    #[test]
+    fn empty_dns_service_name_rejected() {
+        let sources = vec![dns_src("d1", "  ", "api.example.com")];
+        let err = validate_discovery_sources(&sources)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("service_name"), "实际: {}", err);
+    }
+
+    #[test]
+    fn invalid_dns_ip_version_rejected() {
+        let mut src = dns_src("d1", "my-api", "api.example.com");
+        if let DiscoveryConfig::Dns { ip_version, .. } = &mut src {
+            *ip_version = "ipv5".to_string();
+        }
+        let err = validate_discovery_sources(&[src]).unwrap_err().to_string();
+        assert!(err.contains("ip_version"), "实际: {}", err);
     }
 
     #[test]
