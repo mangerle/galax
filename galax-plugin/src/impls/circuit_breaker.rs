@@ -190,7 +190,20 @@ impl GatewayPluginWithConfig for CircuitBreakerPlugin {
                 .to_string()
         });
 
-        // 配置校验:minimum_number_of_calls 大于 sliding_window_size 时,
+        // 配置校验:窗口或最小调用数为 0 时熔断器静默失效——窗口 0 使
+        // record_call 立即淘汰全部记录,should_open 恒 false;最小调用数 0
+        // 使首次失败即熔断。构建期拒绝,与 mock/fault_injection 的 1xx 校验同级。
+        if sliding_window_size == 0 {
+            anyhow::bail!(
+                "熔断器配置无效: sliding_window_size(0) 必须大于 0,窗口为 0 时熔断判定恒不触发"
+            );
+        }
+        if minimum_number_of_calls == 0 {
+            anyhow::bail!(
+                "熔断器配置无效: minimum_number_of_calls(0) 必须大于 0,为 0 时首次失败即熔断"
+            );
+        }
+        // minimum_number_of_calls 大于 sliding_window_size 时,
         // 滑动窗口永不可达最小调用数,Closed→Open 永不触发,熔断器形同虚设。
         if minimum_number_of_calls > sliding_window_size {
             anyhow::bail!(
@@ -211,10 +224,13 @@ impl GatewayPluginWithConfig for CircuitBreakerPlugin {
             }
         }
         // fallback_status 是熔断降级对外呈现的状态码:2xx 会把降级响应包装成
-        // 成功,客户端与监控均无感知,熔断语义被完全掩盖,拒绝此类取值。
-        if (200..300).contains(&fallback_status) {
+        // 成功,客户端与监控均无感知,熔断语义被完全掩盖;1xx 是信息性响应、
+        // 无 body 语义,作为最终响应下发会让客户端解析错乱(mock/fault_injection
+        // 已拒绝 1xx,此处对齐)。仅允许 3xx-5xx。
+        if !(300..600).contains(&fallback_status) {
             anyhow::bail!(
-                "熔断器配置无效: fallback_status({fallback_status}) 为 2xx,降级响应会被客户端当作成功"
+                "熔断器配置无效: fallback_status({fallback_status}) 必须在 300..=599 范围内,\
+                 2xx 会让降级被当作成功、1xx 无响应体语义"
             );
         }
 
@@ -884,6 +900,56 @@ mod tests {
             .err()
             .expect("2xx fallback_status 应拒绝");
         assert!(format!("{err}").contains("fallback_status"));
+
+        // 1xx fallback_status:信息性响应无 body 语义,与 mock/fault_injection 对齐拒绝
+        let config = CircuitBreakerConfig {
+            failure_rate_threshold: None,
+            slow_call_rate_threshold: None,
+            slow_call_duration_ms: None,
+            sliding_window_size: None,
+            minimum_number_of_calls: None,
+            wait_duration_in_open_state: None,
+            probe_timeout_ms: None,
+            fallback_status: Some(100),
+            fallback_body: None,
+        };
+        let err = CircuitBreakerPlugin::create_with_config(config)
+            .err()
+            .expect("1xx fallback_status 应拒绝");
+        assert!(format!("{err}").contains("fallback_status"));
+
+        // 退化配置:窗口/最小调用数为 0 时熔断器静默失效,必须构建期拒绝
+        let config = CircuitBreakerConfig {
+            failure_rate_threshold: None,
+            slow_call_rate_threshold: None,
+            slow_call_duration_ms: None,
+            sliding_window_size: Some(0),
+            minimum_number_of_calls: None,
+            wait_duration_in_open_state: None,
+            probe_timeout_ms: None,
+            fallback_status: None,
+            fallback_body: None,
+        };
+        let err = CircuitBreakerPlugin::create_with_config(config)
+            .err()
+            .expect("sliding_window_size=0 应拒绝");
+        assert!(format!("{err}").contains("sliding_window_size"));
+
+        let config = CircuitBreakerConfig {
+            failure_rate_threshold: None,
+            slow_call_rate_threshold: None,
+            slow_call_duration_ms: None,
+            sliding_window_size: Some(10),
+            minimum_number_of_calls: Some(0),
+            wait_duration_in_open_state: None,
+            probe_timeout_ms: None,
+            fallback_status: None,
+            fallback_body: None,
+        };
+        let err = CircuitBreakerPlugin::create_with_config(config)
+            .err()
+            .expect("minimum_number_of_calls=0 应拒绝");
+        assert!(format!("{err}").contains("minimum_number_of_calls"));
     }
 
     #[test]
