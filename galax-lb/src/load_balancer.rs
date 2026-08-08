@@ -178,6 +178,33 @@ impl ServiceLoadBalancer {
     }
 
     pub fn update_instances(&self, new_instances: Vec<ServiceInstance>) {
+        // 内容级 diff:推送与当前列表在「身份/ip/port/权重/metadata」上全等
+        // (仅顺序或 active_conns 计数器不同)时直接跳过——Nacos 等源的重复
+        // 推送与顺序抖动不再触发整表重建(新 Vec + health_map 全量重建 +
+        // 计数器迁移 + filter_healthy + 两次 ArcSwap store,大实例表下是
+        // 显著开销),也避免推送日志刷屏。ServiceInstance 的 PartialEq 已
+        // 排除 active_conns 运行期状态,可直接用于内容比较。
+        let old_insts = self.all_instances();
+        if new_instances.len() == old_insts.len() {
+            let old_by_id: HashMap<&str, &ServiceInstance> = old_insts
+                .iter()
+                .map(|i| (i.instance_id.as_str(), i.as_ref()))
+                .collect();
+            let unchanged = new_instances.iter().all(|n| {
+                old_by_id
+                    .get(n.instance_id.as_str())
+                    .is_some_and(|o| **o == *n)
+            });
+            if unchanged {
+                log::debug!(
+                    "服务 {} 的实例推送内容与当前一致,跳过整表重建 ({} 个实例)",
+                    self.service_name,
+                    new_instances.len()
+                );
+                return;
+            }
+        }
+
         log::info!(
             "服务 {} 的实例列表已刷新，数量: {}",
             self.service_name,
