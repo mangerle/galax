@@ -415,6 +415,11 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
     // 按 id 匹配,重排不产生事件,数据面不重建。内容变更已触发重建时无需重复
     // 标记;纯重排补一条 RouteUpdated(事件载荷仅用于维度判定,消费方按变体
     // 重建路由树)。
+    //
+    // 排除条件必须同时覆盖 RouteDeleted:仅删除路由时 prev_order != new_order
+    // (移除改变 id 列表)恒成立,若只排除 Updated/Created,纯删除会误报一条
+    // 多余的 RouteUpdated——删除场景已被 RouteDeleted 覆盖,重建语义不变,
+    // 事件流与日志出现与本意不符的「路由已更新」噪声。
     {
         let prev_order: Vec<&str> = prev.routes.iter().map(|r| r.id.as_str()).collect();
         let new_order: Vec<&str> = new.routes.iter().map(|r| r.id.as_str()).collect();
@@ -422,7 +427,9 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
             && !events.iter().any(|e| {
                 matches!(
                     e,
-                    ConfigEvent::RouteUpdated(_) | ConfigEvent::RouteCreated(_)
+                    ConfigEvent::RouteUpdated(_)
+                        | ConfigEvent::RouteCreated(_)
+                        | ConfigEvent::RouteDeleted(_)
                 )
             })
             && let Some(first) = new.routes.first()
@@ -637,6 +644,46 @@ mod tests {
             ..Default::default()
         };
         assert!(diff_configs(&cfg, &cfg.clone()).is_empty());
+    }
+
+    /// 回归:仅删除路由时不得误报 RouteUpdated(prev_order != new_order 由移除
+    /// 引起,重排检测的排除条件必须覆盖 RouteDeleted)。
+    #[test]
+    fn test_diff_pure_deletion_no_spurious_route_updated() {
+        let prev = DynamicConfig {
+            routes: vec![route("a", "lb://a"), route("b", "lb://b")],
+            ..Default::default()
+        };
+        let mut new = prev.clone();
+        new.routes.remove(0); // 仅删除 a,无任何新增/更新/重排
+
+        let events = diff_configs(&prev, &new);
+        assert_eq!(events.len(), 1, "纯删除应只产出 RouteDeleted");
+        assert!(
+            matches!(&events[0], ConfigEvent::RouteDeleted(id) if id == "a"),
+            "事件应为 RouteDeleted(a),实际: {:?}",
+            events
+        );
+    }
+
+    /// 纯重排(内容不变、仅交换顺序)仍必须产出 RouteUpdated,该分支语义不变。
+    #[test]
+    fn test_diff_pure_reorder_still_emits_route_updated() {
+        let prev = DynamicConfig {
+            routes: vec![route("a", "lb://a"), route("b", "lb://b")],
+            ..Default::default()
+        };
+        let mut new = prev.clone();
+        new.routes.reverse(); // 仅交换顺序
+
+        let events = diff_configs(&prev, &new);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ConfigEvent::RouteUpdated(_))),
+            "纯重排必须产出 RouteUpdated,实际: {:?}",
+            events
+        );
     }
 
     #[test]
