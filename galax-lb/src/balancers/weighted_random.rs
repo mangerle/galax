@@ -1,11 +1,11 @@
 use crate::load_balancer::{LoadBalancer, fast_random};
 use galax_discovery::ServiceInstance;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::AtomicU64;
 
 /// 4. 加权随机负载均衡器 (Weighted Random)
 pub struct WeightedRandomBalancer {
-    index: AtomicUsize,
+    index: AtomicU64,
 }
 
 impl WeightedRandomBalancer {
@@ -33,12 +33,14 @@ impl LoadBalancer for WeightedRandomBalancer {
         // 32 位 PRNG 取值域只有 [0, 2^32),总权重超过 2^32 时尾部实例会被饿死。
         let total_weight: u64 = instances.iter().map(|inst| inst.weight as u64).sum();
         if total_weight == 0 {
-            let rand_idx = fast_random(&self.index, instances.len());
+            let rand_idx = fast_random(&self.index, instances.len() as u64);
             return Some(instances[rand_idx].clone());
         }
 
-        // 在 [0, total_weight) 区间均匀采样,线性扫描累加权重命中
-        let target = fast_random(&self.index, total_weight as usize) as u64;
+        // 在 [0, total_weight) 区间均匀采样,线性扫描累加权重命中。
+        // 保持 u64 与累加和比较:32 位平台上转 usize 会截断,总权重超 2^32 时
+        // 尾部实例被饿死(见上方注释)。
+        let target = fast_random(&self.index, total_weight) as u64;
 
         let mut current_sum = 0u64;
         for inst in instances {

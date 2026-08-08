@@ -1,12 +1,12 @@
 use crate::load_balancer::{LoadBalancer, fast_random, new_random_state};
 use galax_discovery::ServiceInstance;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 5. 最少连接数负载均衡器 (Least Connections)
 pub struct LeastConnectionsBalancer {
     /// 平局随机采样状态(见 choose 的蓄水池平局处理)
-    index: AtomicUsize,
+    index: AtomicU64,
 }
 
 impl LeastConnectionsBalancer {
@@ -45,7 +45,7 @@ impl LoadBalancer for LeastConnectionsBalancer {
                 // 检查门控的子集、发现刷新后的迁移)流量 100% 打向 instances[0],
                 // 恰在最少连接数最被需要的场景失去负载均衡意义。
                 tie_count += 1;
-                if fast_random(&self.index, tie_count) == 0 {
+                if fast_random(&self.index, tie_count as u64) == 0 {
                     best = Some(inst);
                 }
             }

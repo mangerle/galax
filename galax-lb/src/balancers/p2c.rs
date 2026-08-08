@@ -1,14 +1,14 @@
 use crate::load_balancer::{LoadBalancer, fast_random};
 use galax_discovery::ServiceInstance;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 6. P2C (Power of Two Choices) 负载均衡器
 ///
 /// 结合了活跃连接数与权重进行两随机选优，采用数学上概率均等的无放回抽样模型，有效防止高并发下的”羊群效应”。
 /// 决策策略（路径一）：最少连接数优先，连接数相同时对比权重，均相同时随机选择。
 pub struct PowerOfTwoChoicesBalancer {
-    index: AtomicUsize,
+    index: AtomicU64,
 }
 
 impl PowerOfTwoChoicesBalancer {
@@ -28,7 +28,7 @@ impl Default for PowerOfTwoChoicesBalancer {
 impl PowerOfTwoChoicesBalancer {
     /// 零依赖的伪随机数生成器，在 [0, limit) 之间生成索引
     fn get_random(&self, limit: usize) -> usize {
-        fast_random(&self.index, limit)
+        fast_random(&self.index, limit as u64)
     }
 }
 

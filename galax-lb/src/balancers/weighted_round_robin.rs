@@ -3,7 +3,7 @@ use galax_discovery::ServiceInstance;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::AtomicU64;
 
 /// 3. 平滑加权轮询负载均衡器 (Weighted Round-Robin - SWRR)
 pub struct WeightedRoundRobinBalancer {
@@ -11,7 +11,7 @@ pub struct WeightedRoundRobinBalancer {
     /// 全零权重回退用的伪随机索引:须用 [`new_random_state`] 独立种子,
     /// 否则所有 WRR 实例从 0 起步会产出完全相同的回退调度序列
     /// (见 [`new_random_state`] 文档:从 0 起步的可预测性问题)。
-    index: AtomicUsize,
+    index: AtomicU64,
 }
 
 impl WeightedRoundRobinBalancer {
@@ -81,7 +81,7 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
         // 全零权重:所有实例 weight 均为 0 时 SWRR 退化为"永远选最后一个"。
         // 回退到均匀随机,与 WeightedRandomBalancer 的全零权重处理保持一致。
         if total_weight == 0 {
-            let rand_idx = fast_random(&self.index, instances.len());
+            let rand_idx = fast_random(&self.index, instances.len() as u64);
             return Some(instances[rand_idx].clone());
         }
 

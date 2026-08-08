@@ -449,13 +449,18 @@ fn xorshift64(mut x: u64) -> u64 {
 /// 相同的调度序列——观察一个服务的调度即可预测其他服务的挑选,请求可被
 /// 定向塑造。全局递增种子让每个实例落在序列的不同位置(近邻种子的输出
 /// 经 xorshift 充分混合,互不相关)。
-pub fn new_random_state() -> AtomicUsize {
-    static SEED: AtomicUsize = AtomicUsize::new(1);
-    AtomicUsize::new(SEED.fetch_add(1, Ordering::Relaxed))
+///
+/// 状态用 `AtomicU64` 而非 `AtomicUsize`:xorshift64 需要完整的 64 位状态
+/// 空间(32 位截断会让取值域退化为 [0, 2^32),总权重超过 2^32 时尾部实例
+/// 被饿死,见 [`xorshift64`] 注释)。`usize` 在 32 位平台上只有 32 位,
+/// 用 `AtomicU64` 使「64 位状态空间」的声明在全部平台成立。
+pub fn new_random_state() -> AtomicU64 {
+    static SEED: AtomicU64 = AtomicU64::new(1);
+    AtomicU64::new(SEED.fetch_add(1, Ordering::Relaxed))
 }
 
 #[inline]
-pub fn fast_random(state: &AtomicUsize, limit: usize) -> usize {
+pub fn fast_random(state: &AtomicU64, limit: u64) -> usize {
     if limit <= 1 {
         return 0;
     }
@@ -463,13 +468,15 @@ pub fn fast_random(state: &AtomicUsize, limit: usize) -> usize {
     // 推进后的状态采样。旧实现对递增计数器哈希——连续计数器的输出低比特
     // 位交替,limit=2 时是精确的 0,1,0,1 可预测模式;且所有 LB 实例同起点
     // 产出相同调度。xorshift64(0)=0 是固定点,首调用从 1 起步(max(1))。
+    // limit 用 u64 接收:32 位平台上 usize 只有 32 位,调用方传 u64 总权重
+    // 不会截断(见 weighted_random 的 total_weight 调用点)。
     let new_state = state
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(xorshift64((v as u64).max(1)) as usize)
+            Some(xorshift64(v.max(1)))
         })
         .unwrap_or(0)
         .max(1);
-    (new_state as u64 % limit as u64) as usize
+    (new_state % limit) as usize
 }
 
 fn build_tcp_checker(
@@ -586,9 +593,9 @@ mod tests {
         // 定向塑造);且从同一状态连续采样不得重复。
         // limit=usize::MAX 时返回值即原始状态(状态恒 < usize::MAX,模运算
         // 为恒等;唯一例外是状态恰为 usize::MAX 时返回 0,序列不会相邻命中)。
-        let state = AtomicUsize::new(1);
-        let a = fast_random(&state, usize::MAX);
-        let b = fast_random(&state, usize::MAX);
+        let state = AtomicU64::new(1);
+        let a = fast_random(&state, u64::MAX);
+        let b = fast_random(&state, u64::MAX);
         assert_ne!(a, b, "状态机必须推进,连续采样不得产出相同状态");
         // 分布健全性:limit=3 下 1000 次采样应覆盖全部三个取值
         let mut seen = [false; 3];
