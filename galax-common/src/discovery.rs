@@ -62,7 +62,7 @@ impl Eq for ServiceInstance {}
 ///
 /// 每个源携带稳定 `id`,作为 ConfigStore CRUD 定位键与运行期增删子客户端的标识;
 /// 配置未显式提供时为空串,由消费方(启动构建/数据面事件处理)兜底生成。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DiscoveryConfig {
     /// 静态服务实例发现
@@ -127,6 +127,67 @@ pub enum DiscoveryConfig {
         /// 认证密码,可选
         password: Option<String>,
     },
+}
+
+/// 手写 Debug:Nacos/Eureka 源的 `password` 输出 `******`,避免注册中心凭据进
+/// 日志/错误上下文(最小披露原则,与 UserDefinition 一致)。`GatewayConfig` 与
+/// `DynamicConfig` 的 derive(Debug) 经字段级委托自动继承此脱敏,无需各自手写。
+impl std::fmt::Debug for DiscoveryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static { id, services } => f
+                .debug_struct("Static")
+                .field("id", id)
+                .field("services", services)
+                .finish(),
+            Self::Nacos {
+                id,
+                server_addr,
+                namespace,
+                group,
+                username,
+                password: _,
+            } => f
+                .debug_struct("Nacos")
+                .field("id", id)
+                .field("server_addr", server_addr)
+                .field("namespace", namespace)
+                .field("group", group)
+                .field("username", username)
+                .field("password", &"******")
+                .finish(),
+            Self::Dns {
+                id,
+                service_name,
+                domain,
+                port,
+                resolve_interval_secs,
+                ip_version,
+            } => f
+                .debug_struct("Dns")
+                .field("id", id)
+                .field("service_name", service_name)
+                .field("domain", domain)
+                .field("port", port)
+                .field("resolve_interval_secs", resolve_interval_secs)
+                .field("ip_version", ip_version)
+                .finish(),
+            Self::Eureka {
+                id,
+                service_urls,
+                refresh_interval_secs,
+                username,
+                password: _,
+            } => f
+                .debug_struct("Eureka")
+                .field("id", id)
+                .field("service_urls", service_urls)
+                .field("refresh_interval_secs", refresh_interval_secs)
+                .field("username", username)
+                .field("password", &"******")
+                .finish(),
+        }
+    }
 }
 
 impl DiscoveryConfig {

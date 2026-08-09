@@ -11,7 +11,7 @@ use galax_common::{DiscoveryConfig, TimeoutConfig};
 /// 支持本地文件(`File`)与 Nacos 配置中心(`Nacos`)两种分支,
 /// 由 `DynamicConfigSpec::build`(实现见 [`store`](crate::store) 模块)内部转译为具体实现;
 /// 后续可平滑扩展 `Etcd` 等。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DynamicConfigSpec {
     /// 基于本地单文件的配置源。整份 YAML 直接对应 [`crate::dynamic::DynamicConfig`],
@@ -46,6 +46,37 @@ pub enum DynamicConfigSpec {
         /// 认证密码,可选
         password: Option<String>,
     },
+}
+
+/// 手写 Debug:Mysql 分支的 `url`(连接串含密码)经 [`mask_mysql_url`] 遮盖、
+/// Nacos 分支的 `password` 输出 `******`,避免配置源凭据进日志(最小披露原则)。
+/// `GatewayConfig` 的 derive(Debug) 经字段级委托自动继承此脱敏。
+impl std::fmt::Debug for DynamicConfigSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File { path } => f.debug_struct("File").field("path", path).finish(),
+            Self::Mysql { url } => f
+                .debug_struct("Mysql")
+                .field("url", &crate::store::mysql::mask_mysql_url(url))
+                .finish(),
+            Self::Nacos {
+                server_addr,
+                namespace,
+                group,
+                data_id,
+                username,
+                password: _,
+            } => f
+                .debug_struct("Nacos")
+                .field("server_addr", server_addr)
+                .field("namespace", namespace)
+                .field("group", group)
+                .field("data_id", data_id)
+                .field("username", username)
+                .field("password", &"******")
+                .finish(),
+        }
+    }
 }
 
 /// 日志输出格式。对应 `log.format` 配置项。
