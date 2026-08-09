@@ -168,16 +168,14 @@ async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole)
             }
             Err(e) => {
                 log::warn!("鉴权回查读取配置失败,本次请求放行(存储瞬时故障): {:?}", e);
-                // 有过期快照用之;无快照则放行
-                let expired = state
+                // 有过期快照用之;无快照则放行。fail-open 计数统一由下方 None
+                // 分支递增——此处不再重复 inc,否则「存储故障且无任何快照」的
+                // 同一事件会被计两次(指标翻倍,告警失真)。
+                state
                     .user_cache
                     .lock()
                     .as_ref()
-                    .map(|(_, users)| users.clone());
-                if expired.is_none() {
-                    AUTH_FAIL_OPEN_TOTAL.inc();
-                }
-                expired
+                    .map(|(_, users)| users.clone())
             }
         },
     };
