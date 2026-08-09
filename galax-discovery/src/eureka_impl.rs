@@ -501,11 +501,21 @@ fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
                 continue;
             };
 
-            let ip = inst
+            // ipAddr/hostName 均缺失或为空:实例不可寻址,直接跳过。旧实现回落
+            // 到 "127.0.0.1" 会把畸形/半注册实例当作「网关自身」转发——打到本机
+            // 无关监听端口或 502,且外观与健康实例无异,难以排查。
+            let Some(ip) = inst
                 .ip_addr
                 .filter(|s| !s.is_empty())
                 .or_else(|| inst.host_name.filter(|s| !s.is_empty()))
-                .unwrap_or_else(|| "127.0.0.1".to_string());
+            else {
+                log::warn!(
+                    "Eureka 源: 实例 [service={} instance_id={:?}] 缺少 ipAddr/hostName,已跳过",
+                    service_name,
+                    inst.instance_id
+                );
+                continue;
+            };
             let instance_id = inst
                 .instance_id
                 .unwrap_or_else(|| format!("{}#{}#{}", ip, port, service_name));
