@@ -281,6 +281,12 @@ pub fn validate_route_entity(route: &RouteDefinition) -> Result<()> {
     if let crate::upstream::UpstreamTarget::Direct { host, .. } =
         crate::upstream::UpstreamTarget::parse(&route.uri)
     {
+        // 空/纯空白 host:http:// 等已知 scheme 前缀会被 parse 剥掉且不落入
+        // 下方未识别 scheme 分支,空 host 直到请求期连接才失败(且报错难懂),
+        // 配置期拒绝,与上方 lb:// 空服务名的 fail-fast 一致。
+        if host.trim().is_empty() {
+            bail!("路由 [{}] 的 uri [{}] 直连主机为空", route.id, route.uri);
+        }
         if host.contains("://") {
             bail!(
                 "路由 [{}] 的 uri [{}] 使用了未识别的 scheme,仅支持 lb:// lbs:// \
