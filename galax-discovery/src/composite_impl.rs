@@ -208,8 +208,15 @@ impl CompositeDiscoveryClient {
                 // 会在 500ms 唤醒时误判「源已被移除」而放弃,该源实例在无变更
                 // 推送的情况下永久缺失(Static/DNS 源尤其不可自愈)。
                 let cid = client.client_id().to_string();
-                sub.order.lock().retain(|x| x != &cid);
-                sub.order.lock().push(cid);
+                // retain+push 必须同一把锁内完成:分开加锁与并发 remove_client
+                // 的 retain 交错时,可能「先 retain 后 push」落在 remove 之后,
+                // order 残留已删源的 cid(单独无害,但与晚到推送组合时会让
+                // 已删源实例重新进入合并结果)。
+                {
+                    let mut order = sub.order.lock();
+                    order.retain(|x| x != &cid);
+                    order.push(cid);
+                }
                 Self::register_one_source(&client, &self.clients, &svc, &sub).await;
                 // 新源实例并入后下发一次合并快照
                 (sub.callback)(sub.merge_cache());
