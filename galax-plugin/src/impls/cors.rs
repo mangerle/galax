@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// 响应侧需要统一收口的 CORS 头(Origin 不被允许时逐一剥离)。
@@ -30,7 +30,10 @@ fn strip_cors_headers(headers: &mut pingora::http::ResponseHeader) {
 }
 
 pub struct CorsPlugin {
-    allow_origins: Vec<String>,
+    /// 配置的允许来源列表,构建期预处理为 HashSet 以支持 O(1) 查找。
+    /// 旧实现用 Vec + 线性扫描,配 N 个 origin 时每请求 O(N) 字符串比较。
+    allow_origins_set: HashSet<String>,
+    is_wildcard: bool,
     precompiled_allow_methods: Option<http::HeaderValue>,
     precompiled_allow_headers: Option<http::HeaderValue>,
     precompiled_allow_credentials: Option<http::HeaderValue>,
@@ -59,8 +62,15 @@ impl CorsPlugin {
         let precompiled_max_age =
             max_age.and_then(|age| http::HeaderValue::from_str(&age.to_string()).ok());
 
+        let is_wildcard = allow_origins.iter().any(|o| o == "*");
+        let allow_origins_set: HashSet<String> = allow_origins
+            .iter()
+            .map(|o| o.to_ascii_lowercase())
+            .collect();
+
         Self {
-            allow_origins,
+            allow_origins_set,
+            is_wildcard,
             precompiled_allow_methods,
             precompiled_allow_headers,
             precompiled_allow_credentials,
@@ -69,7 +79,7 @@ impl CorsPlugin {
     }
 
     fn resolve_allowed_origin(&self, request_origin: Option<&str>) -> Option<http::HeaderValue> {
-        let is_wildcard = self.allow_origins.iter().any(|o| o == "*");
+        let is_wildcard = self.is_wildcard;
         let credentials_enabled = self.precompiled_allow_credentials.is_some();
 
         match request_origin {
@@ -83,9 +93,8 @@ impl CorsPlugin {
                         Some(http::HeaderValue::from_static("*"))
                     }
                 } else if self
-                    .allow_origins
-                    .iter()
-                    .any(|o| o.eq_ignore_ascii_case(origin))
+                    .allow_origins_set
+                    .contains(&origin.to_ascii_lowercase())
                 {
                     http::HeaderValue::from_str(origin).ok()
                 } else {
