@@ -158,24 +158,21 @@ impl Gateway {
             }
         }
 
-        if matches!(route.target, UpstreamTarget::Mcp) {
-            if let Some(plugins) = state.plugin_cache.get(&route.id) {
-                ctx.plugins = Some(plugins.clone());
-                if self.run_request_plugins(session, ctx, plugins).await? {
-                    return Ok(true);
-                }
-            }
-            if mcp::McpProtocolAdapter::handle_mcp_request(self, session, ctx).await? {
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-
+        // 插件链执行对 MCP 与普通路由完全一致(MCP 分支的差异仅在链路末尾的
+        // 协议适配),旧实现两分支各写一份相同代码,收敛为单一执行点。
         if let Some(plugins) = state.plugin_cache.get(&route.id) {
             ctx.plugins = Some(plugins.clone());
             if self.run_request_plugins(session, ctx, plugins).await? {
                 return Ok(true);
             }
+        }
+
+        // MCP 路由:插件链之后进入协议适配(聚合入口/JSON-RPC 解析等)。
+        // 普通路由到此结束。
+        if matches!(route.target, UpstreamTarget::Mcp)
+            && mcp::McpProtocolAdapter::handle_mcp_request(self, session, ctx).await?
+        {
+            return Ok(true);
         }
 
         Ok(false)
