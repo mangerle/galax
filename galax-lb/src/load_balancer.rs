@@ -455,11 +455,7 @@ impl ServiceLoadBalancer {
                     // 旧实现实例成百上千时每轮 spawn 上千个 tokio 任务(栈与
                     // 调度开销),信号量只限制同时探测数不限制任务数;流式
                     // 驱动下任务在调用方协程内惰性执行,无每实例任务开销。
-                    // buffer_unordered(64) 替代「每实例 spawn + 信号量」:并发
-                    // 探测收敛到固定水位 64,且**任务数**也收敛到并发水位——
-                    // 旧实现实例成百上千时每轮 spawn 上千个 tokio 任务(栈与
-                    // 调度开销),信号量只限制同时探测数不限制任务数。先收集
-                    // owned futures 再流式执行:map 闭包若直接喂给 stream,
+                    // 先收集 owned futures 再流式执行:map 闭包若直接喂给 stream,
                     // 借用链会触发 HRTB 编译错误。
                     use futures::stream::{StreamExt, iter};
                     let futures: Vec<_> = instances
