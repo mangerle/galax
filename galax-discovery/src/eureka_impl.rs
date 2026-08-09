@@ -25,13 +25,13 @@ struct EurekaApplicationsWrapper {
     apps_hashcode: Option<String>,
     #[serde(
         default,
-        deserialize_with = "deserialize_one_or_many_option",
+        deserialize_with = "deserialize_one_or_many_lenient",
         rename = "application"
     )]
     application: Vec<EurekaApplication>,
 }
 
-fn deserialize_one_or_many_option<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+fn deserialize_one_or_many_lenient<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: serde::de::DeserializeOwned,
@@ -43,9 +43,18 @@ where
     if val.is_null() {
         return Ok(Vec::new());
     }
-    serde_json::from_value::<Vec<T>>(val.clone())
-        .or_else(|_| serde_json::from_value::<T>(val).map(|v| vec![v]))
-        .map_err(serde::de::Error::custom)
+    let items: Vec<serde_json::Value> = match serde_json::from_value(val.clone()) {
+        Ok(arr) => arr,
+        Err(_) => vec![val.clone()], // 单对象形式
+    };
+    // one-or-many 之上叠加逐条解析:单条失败(缺 status / port 为 null / 端口
+    // 对象缺 `$` 等)仅跳过该条,不再让一个坏实例/坏应用拖垮整份响应——旧实现
+    // 任一元素解析失败即整体 Err,该轮拉取失败、实例表停留旧值,已下线实例
+    // 继续被转发(与 deserialize_lenient_metadata 的同类问题同源)。
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<T>(item).ok())
+        .collect())
 }
 
 fn deserialize_u16_from_number_or_string<'de, D>(deserializer: D) -> Result<u16, D::Error>
@@ -89,12 +98,36 @@ where
         .collect())
 }
 
+/// 宽松的 `@enabled` 反序列化:官方规范为字符串 "true"/"false",部分 Eureka
+/// 兼容实现发布布尔值(true/false)。两者统一转 `Option<bool>`;未知值(空串等)
+/// 转 None(端口启用判定回落到默认规则,等同旧 eq_ignore_ascii_case 的拒绝语义)。
+fn deserialize_lenient_enabled<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    match val {
+        serde_json::Value::Bool(b) => Ok(Some(b)),
+        serde_json::Value::String(s) => match s.to_ascii_lowercase().as_str() {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            // 未知值显式视为禁用:与旧实现「非 true 即禁用」的拒绝语义一致
+            _ => Ok(Some(false)),
+        },
+        // 数字/对象等异常类型同样视为禁用(显式拒绝未知值)
+        _ => Ok(Some(false)),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct EurekaApplication {
     name: String,
     #[serde(
         default,
-        deserialize_with = "deserialize_one_or_many_option",
+        deserialize_with = "deserialize_one_or_many_lenient",
         rename = "instance"
     )]
     instance: Vec<EurekaInstance>,
@@ -123,8 +156,12 @@ struct EurekaPortSpec {
         deserialize_with = "deserialize_u16_from_number_or_string"
     )]
     port: u16,
-    #[serde(rename = "@enabled", default)]
-    enabled: Option<String>,
+    #[serde(
+        rename = "@enabled",
+        default,
+        deserialize_with = "deserialize_lenient_enabled"
+    )]
+    enabled: Option<bool>,
 }
 
 /// Eureka 服务发现客户端。
@@ -442,21 +479,18 @@ fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
                 continue;
             }
 
-            // 同一份 @enabled 属性的解析规则在 HTTP 端口与 securePort 上必须一致:
-            // 旧实现 is_port_enabled 用 != "false"(大小写不敏感,"FALSE" 视为启用)
-            // 而 is_secure_enabled 用 == "true"(大小写敏感,"TRUE" 视为禁用),
-            // 遇到大小写变体时行为分裂。统一为 eq_ignore_ascii_case,
-            // 未知值("yes"/"" 等)一律视为禁用(显式拒绝未知值)。
-            let is_port_enabled = inst
-                .port
-                .enabled
-                .as_deref()
-                .is_none_or(|v| v.eq_ignore_ascii_case("true"));
+            // 同一份 @enabled 属性在 HTTP 端口与 securePort 上必须一致:
+            // 缺失(Option::None)视为启用、显式 false/未知值视为禁用。
+            // 反序列化层已将 bool/字符串/未知值统一为 Option<bool>
+            // (deserialize_lenient_enabled),此处按语义取用即可:
+            // - 端口:None 或 true → 启用(默认开启)
+            // - securePort:仅 Some(true) → 启用
+            let is_port_enabled = inst.port.enabled.unwrap_or(true);
             let is_secure_enabled = inst
                 .secure_port
                 .as_ref()
-                .and_then(|s| s.enabled.as_deref())
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                .and_then(|s| s.enabled)
+                .unwrap_or(false);
 
             // 优先提取 HTTP 端口；若 HTTP 端口禁用但开启了 securePort，自动提取 HTTPS 端口
             let port = if is_port_enabled {
