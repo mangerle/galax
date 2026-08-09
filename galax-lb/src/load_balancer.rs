@@ -449,32 +449,35 @@ impl ServiceLoadBalancer {
             // try_current 而非 current:无 tokio runtime 的上下文(单元测试
             // 直接调用等)current() 会 panic,回落串行探测。
             match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => {
-                    // 并发上限:实例成百上千时每轮每实例 spawn 一个任务,
-                    // 一轮产生数百任务的调度开销与抖动;信号量把并发探测
-                    // 收敛到固定水位,探测总耗时基本不变(网络 IO 为主)。
-                    let sem = Arc::new(tokio::sync::Semaphore::new(64));
-                    let jobs = instances.iter().map(|inst| {
-                        let inst_clone = inst.clone();
-                        // Arc clone 共享 map 中的同一 HealthState:并行分支的状态翻转
-                        // 写回原对象,不再因 HealthState::clone 的独立 ArcSwap 而全部丢失
-                        let state = health_map.get(&inst.instance_id).cloned();
-                        let checker = checker.clone();
-                        let permit = sem.clone();
-                        runtime.spawn(async move {
-                            let _permit = permit
-                                .acquire_owned()
-                                .await
-                                .expect("信号量仅在本轮探测期间存活,不会被关闭");
-                            check_one(&inst_clone, &*checker, state.as_deref(), default_port).await
+                Ok(_runtime) => {
+                    // buffer_unordered(64) 替代「每实例 spawn + 信号量」:并发
+                    // 探测收敛到固定水位 64,且**任务数**也收敛到并发水位——
+                    // 旧实现实例成百上千时每轮 spawn 上千个 tokio 任务(栈与
+                    // 调度开销),信号量只限制同时探测数不限制任务数;流式
+                    // 驱动下任务在调用方协程内惰性执行,无每实例任务开销。
+                    // buffer_unordered(64) 替代「每实例 spawn + 信号量」:并发
+                    // 探测收敛到固定水位 64,且**任务数**也收敛到并发水位——
+                    // 旧实现实例成百上千时每轮 spawn 上千个 tokio 任务(栈与
+                    // 调度开销),信号量只限制同时探测数不限制任务数。先收集
+                    // owned futures 再流式执行:map 闭包若直接喂给 stream,
+                    // 借用链会触发 HRTB 编译错误。
+                    use futures::stream::{StreamExt, iter};
+                    let futures: Vec<_> = instances
+                        .iter()
+                        .map(|inst| {
+                            let inst_clone = inst.clone();
+                            // Arc clone 共享 map 中的同一 HealthState:并行分支的状态翻转
+                            // 写回原对象,不再因 HealthState::clone 的独立 ArcSwap 而全部丢失
+                            let state = health_map.get(&inst.instance_id).cloned();
+                            let checker = checker.clone();
+                            async move {
+                                check_one(&inst_clone, &*checker, state.as_deref(), default_port)
+                                    .await
+                            }
                         })
-                    });
-                    let results = futures::future::join_all(jobs).await;
-                    for res in results {
-                        if let Ok(true) = res {
-                            changed = true;
-                        }
-                    }
+                        .collect();
+                    let results: Vec<bool> = iter(futures).buffer_unordered(64).collect().await;
+                    changed = results.iter().any(|r| *r);
                 }
                 Err(_) => {
                     for inst in instances.iter() {
