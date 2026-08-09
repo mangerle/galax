@@ -290,28 +290,24 @@ impl Gateway {
             // 避免每请求重复空解析。超限时整体清空(静态配置集合,见常量注释)。
             let mut cache = self.dns_cache.load_full();
             if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                // 超限整体清空:本地快照替换为空表,后续合并以空表为基底
                 cache = Arc::new(HashMap::new());
             }
-            let entry = if addrs.is_empty() {
-                Arc::new(HashMap::from([(
-                    cache_key,
-                    DnsCacheEntry {
-                        addrs: Vec::new(),
-                        expires_at: now + DNS_NEGATIVE_TTL,
-                    },
-                )]))
-            } else {
-                Arc::new(HashMap::from([(
-                    cache_key,
-                    DnsCacheEntry {
-                        addrs: addrs.clone(),
-                        expires_at: now + DNS_CACHE_TTL,
-                    },
-                )]))
+            // 基于快照做增量更新而非整体替换:同域名的并发 miss 各写各的条目
+            // (相同 key 相互覆盖,值等价,无害);不同域名的并发 miss 存在
+            // 「读-改-写」丢失更新竞态——后 store 者覆盖先 store 者的新条目。
+            // 丢失的条目在下次请求重新解析(30s TTL 内仅一次重复解析,自愈),
+            // 只损失缓存效率不损失正确性,故不引入写锁。
+            let entry = DnsCacheEntry {
+                addrs: addrs.clone(),
+                expires_at: if addrs.is_empty() {
+                    now + DNS_NEGATIVE_TTL
+                } else {
+                    now + DNS_CACHE_TTL
+                },
             };
-            // 与既有条目合并而非整体替换:并发解析同一/不同域名时互不覆盖。
             let mut merged: HashMap<String, DnsCacheEntry> = (*cache).clone();
-            merged.extend((*entry).clone());
+            merged.insert(cache_key, entry);
             drop(cache);
             self.dns_cache.store(Arc::new(merged));
 
