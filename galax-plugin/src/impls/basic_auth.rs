@@ -134,10 +134,17 @@ impl BasicAuthPlugin {
 
         let (username, password) = decoded_str.split_once(':')?;
 
-        if let Some((expected_pass, client_id)) = self.user_map.get(username) {
-            if constant_time_eq(expected_pass, password) {
-                return Some((username.to_string(), client_id.as_deref()));
-            }
+        let Some((expected_pass, client_id)) = self.user_map.get(username) else {
+            // 未知用户名:也执行一次恒等代价的哈希比较(与哑元密码)。
+            // 旧实现直接跳过比较——已知用户做 2 次 SHA-256、未知用户 0 次,
+            // 响应时间差可被用于精确枚举有效用户名;补齐后两条路径耗时一致,
+            // 存在性时序通道关闭。
+            let _ = constant_time_eq(DUMMY_PASSWORD, password);
+            return None;
+        };
+
+        if constant_time_eq(expected_pass, password) {
+            return Some((username.to_string(), client_id.as_deref()));
         }
 
         None
@@ -164,11 +171,16 @@ impl BasicAuthPlugin {
     }
 }
 
+/// 未知用户名路径的哑元密码:与该密码做哈希比较,使「用户名不存在」与
+/// 「密码错误」两条路径的哈希工作量一致,关闭用户名存在性时序通道。
+const DUMMY_PASSWORD: &str = "galax-basic-auth-dummy-4f7a9c2e8b1d";
+
 fn constant_time_eq(a: &str, b: &str) -> bool {
     // 先 SHA-256 摘要再恒定时间比较:旧实现长度不等立即返回 false,配合
     // user_map 的存在性分支,攻击者可先枚举用户名、再用时序探测密码长度
-    // (低熵密码显著缩小爆破空间)。摘要长度恒定(32 字节),长度信息在
-    // 比较前被抹平,比较本身对全部 32 字节恒定时间执行。
+    // (低熵密码显著缩小爆破空间)。摘要长度恒定(32 字节),比较本身对全部
+    // 32 字节恒定时间执行;SHA-256 耗时随输入(攻击者可控的密码)长度变化,
+    // 仅泄露密码长度(非秘密),比较结果不随长度提前短路。
     use sha2::Digest;
     let a_hash = sha2::Sha256::digest(a.as_bytes());
     let b_hash = sha2::Sha256::digest(b.as_bytes());
