@@ -54,8 +54,10 @@ pub fn setup_frontend_routing(app: Router) -> Router {
     };
 
     if frontend_dist_path.exists() {
+        // 本分支即运行期磁盘托管(由未启用 embed 特性决定),与「条件编译
+        // 特性」无关——旧文案会误导排障者认为行为由编译特性控制。
         log::info!(
-            "【条件编译特性】已检测到前端 dist 目录，启用运行期磁盘托管: {:?}",
+            "已检测到前端 dist 目录，启用运行期磁盘托管: {:?}",
             frontend_dist_path
         );
         let static_service = ServeDir::new(&frontend_dist_path)
