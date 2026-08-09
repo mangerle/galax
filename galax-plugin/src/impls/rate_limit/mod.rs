@@ -253,7 +253,11 @@ impl GatewayPlugin for RateLimitPlugin {
         match decision {
             RateLimitDecision::Allowed => Ok(PluginAction::Continue),
             RateLimitDecision::Denied { retry_after_ms } => {
-                log::warn!(
+                // 拒绝路径按请求频率打 warn 会刷屏(限流正是攻击/峰值期,
+                // 每请求一条 warn 构成日志 DoS,与 404 路径降级 debug 同口径);
+                // 拦截总量由 PLUGIN_SHORT_CIRCUITS 指标与 429 响应承载,
+                // 日志仅用于按需排查,降为 debug。
+                log::debug!(
                     "RateLimit 插件拦截: key 维度={} 算法={} 触发限流,建议 {} 毫秒后重试",
                     key_label,
                     self.template.algorithm(),

@@ -59,7 +59,10 @@ impl BreakerRuntime {
                     self.recovery.enter_half_open(now);
                     true
                 } else {
-                    log::warn!("熔断降级插件: 熔断器处于开启 (Open) 状态，请求已被降级短路拦截");
+                    // Open 态每请求打 warn 会刷屏(熔断期间请求速率即日志速率,
+                    // 与 rate_limit 拒绝路径降级 debug 同口径;降级量由
+                    // PLUGIN_SHORT_CIRCUITS 指标与 503 响应承载)。
+                    log::debug!("熔断降级插件: 熔断器处于开启 (Open) 状态，请求已被降级短路拦截");
                     false
                 }
             }
