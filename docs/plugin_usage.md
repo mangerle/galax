@@ -385,8 +385,9 @@
 **工作机制**
 - **预检判定**:仅当请求方法为 `OPTIONS` **且**携带 `Access-Control-Request-Method` 头时,才视为预检请求。
 - 预检请求的 `Origin` 在允许列表中 → 短路返回 204 + CORS 头;不在允许列表中 → 短路返回 400。
-- 非预检请求正常转发,在 `response_filter` 中按 `Origin` 动态注入 CORS 头(覆盖上游可能残留的同名头)。
+- 非预检请求正常转发,在 `response_filter` 中按 `Origin` 动态注入 CORS 头(覆盖上游可能残留的同名头)。网关是 CORS 响应头的唯一权威:无论 Origin 是否命中,都会先剥离上游自带的全部 CORS 头再写入本插件的配置,避免上游返回的 `Access-Control-Allow-Credentials: true` 等未配置头透传。
 - **规范合规**:当 `allow_credentials: true` 时,`Access-Control-Allow-Origin` 不会返回通配符 `*`,而是返回具体的请求 Origin。
+- ⚠️ **构建期校验**:`allow_origins` 含通配符 `*` 时不允许同时开启 `allow_credentials`。该组合等于任何站点都能带凭据读取网关响应(cookie/JWT 类跨域 API 直接暴露),请显式枚举来源域名。
 
 **配置示例**
 
@@ -484,6 +485,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `app_secrets` | Map<String, String> | 是 | — | AppKey → AppSecret 映射表。 |
 | `clock_skew_seconds` | u64 | 否 | `300` | 允许的时间偏差窗口(秒),超出视为重放攻击。 |
 | `require_body_sha256` | bool | 否 | `false` | 开启后,POST/PUT/PATCH/DELETE 请求必须携带 `X-Body-Sha256`,否则 401 拒绝。 |
+| `max_body_buffer_bytes` | u64 | 否 | `67108864`(64MiB) | 声明 `X-Body-Sha256` 时请求体的缓冲上限。摘要校验通过前请求体整体驻留内存,按部署内存预算调小可收紧占用面。 |
 
 **配置示例**
 
@@ -492,6 +494,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
   args:
     clock_skew_seconds: 300
     require_body_sha256: true   # 对写接口建议开启,强制请求体纳入签名覆盖
+    max_body_buffer_bytes: 16777216  # 按内存预算收紧到 16MiB
     app_secrets:
       "app-001": "my-secret-key-001"
       "app-002": "my-secret-key-002"
@@ -500,6 +503,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 **注意事项**
 - 缺少任一必填头返回 401;`X-Timestamp` 格式无效返回 400;时间戳超窗返回 401;AppKey 未识别返回 401;签名不匹配返回 401。
 - ⚠️ 默认情况下 `X-Body-Sha256` 为**可选**签名材料:客户端不声明时,请求体不在签名覆盖范围内,可被篡改后重放且签名仍通过。**对写接口务必开启 `require_body_sha256`**,使请求体纳入完整性保护。
+- 防重放:同一 `(AppKey, Timestamp, X-Signature)` 在时钟偏差窗口内只放行一次,窗口内重放返回 401。客户端重试须重新生成时间戳与签名。
 
 ---
 
