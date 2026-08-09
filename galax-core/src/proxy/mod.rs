@@ -19,28 +19,7 @@ impl ProxyHttp for Gateway {
     type CTX = GatewayCtx;
 
     fn new_ctx(&self) -> Self::CTX {
-        GatewayCtx {
-            matched_route: None,
-            path_params: Vec::new(),
-            target_instance: None,
-            plugins: None,
-            request_start: None,
-            upstream_start: None,
-            upstream_status: None,
-            short_circuited: false,
-            is_websocket: false,
-            is_long_connection: false,
-            has_incremented_ws_active: false,
-            protocol_state: None,
-            request_body_bytes: 0,
-            response_body_bytes: 0,
-            request_body_hasher: None,
-            request_body_buffer: None,
-            original_path: None,
-            original_query: None,
-            breaker_probe: false,
-            breaker_probe_started_at: None,
-        }
+        GatewayCtx::default()
     }
 
     /// 0. 请求最早期埋点阶段
