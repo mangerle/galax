@@ -76,7 +76,11 @@ impl McpProtocolAdapter {
             // 而非 200 + application/json——客户端收到"200 空 JSON"会当作
             // 正常响应,与规范语义不符。
             let _ = response_header.set_status(202);
+            // 显式 Content-Length: 0 自定帧:只移除 CL 又不加任何传输帧时,空 body
+            // 响应被 H1 层判为 close-delimited——POST 连接每处理一条通知就关闭、
+            // 不复用(部分严格客户端还会挂起等 EOF)。
             let _ = response_header.remove_header("Content-Length");
+            let _ = response_header.insert_header("Content-Length", "0");
             return;
         }
         if state.transport_mode == TransportMode::Sse {
