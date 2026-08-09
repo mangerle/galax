@@ -1050,7 +1050,9 @@ mod tests {
     fn test_validate_accepts_console_distinct_port() {
         let mut cfg = cfg_with_port(8000);
         cfg.console.enabled = true;
-        cfg.console.port = 9001;
+        // 测试专属端口:validate_console 会做真实 bind 探测,
+        // 不能用 9001(与本机运行中的网关冲突)
+        cfg.console.port = 39001;
         assert!(cfg.validate().is_ok(), "console 独立端口应通过校验");
     }
 
@@ -1058,7 +1060,7 @@ mod tests {
     fn test_validate_rejects_empty_jwt_secret_when_enabled() {
         let mut cfg = cfg_with_port(8000);
         cfg.console.enabled = true;
-        cfg.console.port = 9001;
+        cfg.console.port = 39002;
         cfg.console.jwt_secret = String::new();
         let err = cfg.validate().expect_err("空 jwt_secret 应校验失败");
         assert!(
@@ -1071,7 +1073,7 @@ mod tests {
     fn test_validate_rejects_invalid_base64_jwt_secret() {
         let mut cfg = cfg_with_port(8000);
         cfg.console.enabled = true;
-        cfg.console.port = 9001;
+        cfg.console.port = 39003;
         // 含空格与非法字符,非合法 base64
         cfg.console.jwt_secret = "not valid base64 !!!".to_string();
         let err = cfg
@@ -1087,7 +1089,7 @@ mod tests {
     fn test_validate_rejects_short_jwt_secret() {
         let mut cfg = cfg_with_port(8000);
         cfg.console.enabled = true;
-        cfg.console.port = 9001;
+        cfg.console.port = 39004;
         // 合法 base64 但解码后仅 9 字节(<32)
         cfg.console.jwt_secret = "0123456789ab".to_string();
         let err = cfg
