@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -299,6 +300,19 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
                  2xx 会被客户端当作成功、1xx 无响应体语义",
                 config.rejected_status
             );
+        }
+        // KeySpec::Header 的头名构建期校验:非法头名(空格等)在运行期经
+        // http crate 隐式转换后 `headers.get` 恒返回 None,所有请求落入
+        // "missing" 共享桶——按用户限流静默退化为全网关共享配额,配置错误
+        // 不报错、语义大变(与 FaultInjection 的 match_header 校验同口径)。
+        if let Some(KeySpec::Header { name }) = &config.key {
+            http::header::HeaderName::from_str(name).map_err(|e| {
+                anyhow::anyhow!(
+                    "限流 key.header.name [{}] 不是合法的 HTTP 头名: {}",
+                    name,
+                    e
+                )
+            })?;
         }
         let template = Self::build_template(&config.algorithm)?;
         Ok(Arc::new(RateLimitPlugin {
