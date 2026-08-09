@@ -142,11 +142,13 @@ impl ServiceSubscription {
         let guard = self.cache.lock();
         let order = self.order.lock();
         let mut merged_instances = Vec::new();
-        let mut merged_seen_ids = HashSet::new();
+        // 借用 instance_id 去重:推送/重试路径的调用频率随实例变更走,
+        // 大实例表下旧实现每实例一次 String 克隆,借用零分配。
+        let mut merged_seen_ids: HashSet<&str> = HashSet::new();
         for id in order.iter() {
             if let Some(list) = guard.get(id) {
                 for inst in list {
-                    if merged_seen_ids.insert(inst.instance_id.clone()) {
+                    if merged_seen_ids.insert(inst.instance_id.as_str()) {
                         merged_instances.push(inst.clone());
                     }
                 }
@@ -461,6 +463,9 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         let results = futures::future::join_all(futures).await;
 
         let mut all_instances = Vec::new();
+        // 去重:inst 为循环内 owned 值,借用引用不能存入跨迭代存活的集合,
+        // 先 contains 借用判定、仅对**新实例**克隆一次——重复实例(多源提供
+        // 相同 instance_id 的常见形态)跳过克隆,旧实现每实例无条件克隆。
         let mut seen_ids = HashSet::new();
         let mut errors = Vec::new();
         let mut success_count = 0;
@@ -470,7 +475,8 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                 Ok(instances) => {
                     success_count += 1;
                     for inst in instances {
-                        if seen_ids.insert(inst.instance_id.clone()) {
+                        if !seen_ids.contains(inst.instance_id.as_str()) {
+                            seen_ids.insert(inst.instance_id.clone());
                             all_instances.push(inst);
                         }
                     }
