@@ -9,8 +9,14 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 use validator::Validate;
 
+/// 路由名称(id)校验:与存储层 [`RouteDefinition::validate`](galax_common::validate_route_entity)
+/// 的「非空」规则对齐——存储层不限制字符集与长度,YAML/MySQL 中完全合法的 id
+/// (如 `user.api`、含点的灰度路由名、超 50 字符的内部长 id)若被前端正则拒绝,
+/// 既有路由经控制台**编辑任意字段后保存必然失败**(往返死锁,只能手改配置源)。
+/// 仍拒绝控制字符:路由 id 会进入日志、指标标签与插件缓存键,控制字符会造成
+/// 日志/监控污染。长度上限放宽到 256(存储层无上限,仅防御性约束)。
 static ROUTE_NAME_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9_-]+$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[^[:cntrl:]]+$").unwrap());
 
 // ==================== 1. 定义与前端匹配的路由数据结构 ====================
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,10 +45,10 @@ pub enum HostMatcherRaw {
 #[serde(rename_all = "camelCase")]
 pub struct FrontendRoute {
     #[validate(
-        length(min = 1, max = 50, message = "路由名称长度必须在 1 到 50 之间"),
+        length(min = 1, max = 256, message = "路由名称长度必须在 1 到 256 之间"),
         regex(
             path = "*ROUTE_NAME_REGEX",
-            message = "路由名称只能包含字母、数字、下划线和中划线"
+            message = "路由名称不能为空且不能包含控制字符"
         )
     )]
     pub name: String, // 对应 RouteDefinition.id
@@ -750,12 +756,37 @@ mod tests {
 
     #[test]
     fn test_frontend_route_validation_invalid_name_chars() {
+        // 控制字符(如 \u{1})会污染日志/指标标签/插件缓存键,必须拒绝
         let mut route = make_valid_route();
-        route.name = "test@route".to_string();
+        route.name = "test\u{1}route".to_string();
         let res = route.validate();
         assert!(res.is_err());
         let errs = res.unwrap_err();
         assert!(errs.field_errors().contains_key("name"));
+    }
+
+    /// 回归:路由名校验与存储层 id 规则对齐——含 '.' 与超 50 字符的合法 id
+    /// (YAML/MySQL 可存在)必须能保存,否则既有路由编辑任意字段即保存失败
+    /// (往返死锁,只能手改配置源)。
+    #[test]
+    fn test_frontend_route_validation_accepts_storage_valid_ids() {
+        let mut route = make_valid_route();
+        // 含点 id(如多级服务名)
+        route.name = "user.api.v2".to_string();
+        assert!(
+            route.validate().is_ok(),
+            "含点 id 必须通过校验(存储层仅要求非空)"
+        );
+        // 超 50 字符长 id
+        route.name = "v1_internal_gateway_route_with_a_very_long_name_over_fifty_chars_1234567890"
+            .to_string();
+        assert!(
+            route.validate().is_ok(),
+            "超 50 字符的存储层合法 id 必须通过校验"
+        );
+        // 非 ASCII(中文 id)同样通过(存储层不限制)
+        route.name = "用户服务-路由".to_string();
+        assert!(route.validate().is_ok());
     }
 
     #[test]
@@ -771,7 +802,7 @@ mod tests {
     #[test]
     fn test_frontend_to_route_def_error_formatting() {
         let mut route = make_valid_route();
-        route.name = "invalid name".to_string(); // 包含空格
+        route.name = "invalid\u{1}name".to_string(); // 控制字符
         route.paths = vec![];
         let res = frontend_to_route_def(&route);
         assert!(res.is_err());
