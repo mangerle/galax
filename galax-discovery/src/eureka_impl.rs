@@ -230,13 +230,17 @@ impl EurekaDiscoveryClient {
                         Ok((_new_hash, new_map)) => {
                             let old_map = task_cache.load_full();
 
-                            // 对订阅服务做内容级指纹 diff:instance_id/ip/port/weight 是否变化。
-                            // Eureka 服务端的 apps_hashcode 只由实例 id/status 计算,实例通过
-                            // metadata 改权重(解析进 weight)或改灰度版本时 hashcode 不变——
-                            // 仅靠 hashcode 短路会永久遗漏这类变更,LB 缓存停留在旧权重。
-                            // 因此 hashcode 不再作为跳过信号(旧实现 `hash 相同 → continue`
-                            // 正是该缺陷),改为每轮对已订阅服务做指纹 diff 确认无变化才跳过;
-                            // 未订阅服务的变更对 LB 无影响,不参与 diff。
+                            // 对订阅服务做内容级指纹 diff:instance_id/ip/port/weight/metadata
+                            // 是否变化。Eureka 服务端的 apps_hashcode 只由实例 id/status 计算,
+                            // 实例通过 metadata 改权重(解析进 weight)或改灰度版本时 hashcode
+                            // 不变——仅靠 hashcode 短路会永久遗漏这类变更,LB 缓存停留在
+                            // 旧权重。因此 hashcode 不再作为跳过信号(旧实现 `hash 相同 →
+                            // continue` 正是该缺陷),改为每轮对已订阅服务做指纹 diff 确认
+                            // 无变化才跳过;未订阅服务的变更对 LB 无影响,不参与 diff。
+                            // 指纹必须含 metadata:灰度插件按 metadata(如 version)匹配,
+                            // 实例仅改灰度标签(不改 id/ip/port/weight)时旧指纹判无变化,
+                            // 灰度流量分流失效且无日志——metadata 全表参与比较(HashMap
+                            // 的 Hash/Eq 与键序无关,指纹相等性不受 map 内部顺序影响)。
                             let (notifications, changed): (
                                 Vec<(DiscoveryCallback, Vec<ServiceInstance>)>,
                                 bool,
@@ -252,30 +256,30 @@ impl EurekaDiscoveryClient {
                                     let old_insts = old_map.get(svc_name).unwrap_or(&empty_vec);
                                     let new_insts = new_map.get(svc_name).unwrap_or(&empty_vec);
 
-                                    let old_fingerprints: HashSet<(&str, &str, u16, u32)> =
-                                        old_insts
-                                            .iter()
-                                            .map(|i| {
-                                                (
-                                                    i.instance_id.as_str(),
-                                                    i.ip.as_str(),
-                                                    i.port,
-                                                    i.weight,
-                                                )
-                                            })
-                                            .collect();
-                                    let new_fingerprints: HashSet<(&str, &str, u16, u32)> =
-                                        new_insts
-                                            .iter()
-                                            .map(|i| {
-                                                (
-                                                    i.instance_id.as_str(),
-                                                    i.ip.as_str(),
-                                                    i.port,
-                                                    i.weight,
-                                                )
-                                            })
-                                            .collect();
+                                    let old_fingerprints: HashSet<InstanceFingerprint> = old_insts
+                                        .iter()
+                                        .map(|i| {
+                                            (
+                                                i.instance_id.as_str(),
+                                                i.ip.as_str(),
+                                                i.port,
+                                                i.weight,
+                                                metadata_signature(&i.metadata),
+                                            )
+                                        })
+                                        .collect();
+                                    let new_fingerprints: HashSet<InstanceFingerprint> = new_insts
+                                        .iter()
+                                        .map(|i| {
+                                            (
+                                                i.instance_id.as_str(),
+                                                i.ip.as_str(),
+                                                i.port,
+                                                i.weight,
+                                                metadata_signature(&i.metadata),
+                                            )
+                                        })
+                                        .collect();
 
                                     if old_fingerprints != new_fingerprints {
                                         any_changed = true;
@@ -406,6 +410,19 @@ impl EurekaDiscoveryClient {
         }
         Err(last_err)
     }
+}
+
+/// 实例内容指纹:instance_id/ip/port/weight + metadata 签名。
+/// 用于订阅变更 diff,任意维度变化(含仅 metadata 的灰度标签变更)都判为变化。
+type InstanceFingerprint<'a> = (&'a str, &'a str, u16, u32, Vec<(&'a str, &'a str)>);
+
+/// metadata 指纹签名:std HashMap 不实现 Hash(哈希无序性未定义),按排序后的
+/// (k,v) 键值对序列做签名,相等性不受 map 内部顺序影响。轮询为冷路径,
+/// 每实例每轮的排序分配可接受。
+fn metadata_signature(m: &HashMap<String, String>) -> Vec<(&str, &str)> {
+    let mut pairs: Vec<(&str, &str)> = m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    pairs.sort_unstable();
+    pairs
 }
 
 /// 解析 Eureka 官方 JSON 文本并转化为标准的 ServiceInstance 字典
