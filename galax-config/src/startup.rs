@@ -750,6 +750,18 @@ impl GatewayConfig {
         if self.console.port == 0 {
             anyhow::bail!("console.port 不能为 0");
         }
+        // console 服务延迟到 config_store 就绪后才绑定端口(service.rs),持久性
+        // 端口占用(AddrInUse)在运行期只会无限重试、不 fail-fast。此处启动期
+        // 预绑定探测:立即 bind-and-drop,端口已被占用即显式报错。
+        {
+            let addr = format!("0.0.0.0:{}", self.console.port);
+            std::net::TcpListener::bind(&addr).map_err(|e| {
+                anyhow::anyhow!(
+                    "console.port {} 绑定失败: {e};请确认端口未被占用后重试",
+                    self.console.port
+                )
+            })?;
+        }
         // jwt_secret 必填:base64 编码,解码后须 ≥32 字节(HS256 安全强度)。
         // 多节点部署各节点必须配置同一值。由用户自行生成随机密钥并填入,
         // 如 `openssl rand -base64 32`(生成 32 字节随机数的 base64 编码)。
