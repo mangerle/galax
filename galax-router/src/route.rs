@@ -139,6 +139,17 @@ fn trim_trailing_dot(s: &str) -> &str {
     }
 }
 
+/// IPv6 文本规范化:可解析为 IPv6 地址时返回规范化后的字符串形式
+/// (`::1` 与 `0:0:0:0:0:0:0:1` 是同一地址、文本不同,归一为同一形式后比较),
+/// 否则原样借用返回。仅当两侧都可解析为 IPv6 时才可能触发规范化比较,
+/// 对非 IPv6 输入零行为变化(纯增匹配)。
+fn canonicalize_ipv6<'a>(s: &'a str) -> std::borrow::Cow<'a, str> {
+    match s.parse::<std::net::Ipv6Addr>() {
+        Ok(addr) => std::borrow::Cow::Owned(addr.to_string()),
+        Err(_) => std::borrow::Cow::Borrowed(s),
+    }
+}
+
 /// 匹配域名，支持全局通配 `*`、精确匹配与 `*.example.com` 前缀通配符匹配。
 fn match_host(pattern: &str, host: &str) -> bool {
     // 方括号归一化:clean_host_port 返回的 IPv6 authority 形式带括号(`[::1]`),
@@ -152,18 +163,23 @@ fn match_host(pattern: &str, host: &str) -> bool {
     let pattern = trim_trailing_dot(pattern);
     let host = trim_trailing_dot(host);
 
+    // IPv6 规范化:相等性按「解析后的地址」而非文本形式判断——`::1` 与
+    // `0:0:0:0:0:0:0:1` 是同一地址、文本不同,文本比较会静默失配(纯增匹配)。
+    let pattern = canonicalize_ipv6(pattern);
+    let host = canonicalize_ipv6(host);
+
     // 1. 全局通配符 '*' 匹配任意 Host
     if pattern == "*" {
         return true;
     }
 
     // 2. 精确匹配 (大小写不敏感)
-    if pattern.eq_ignore_ascii_case(host) {
+    if pattern.eq_ignore_ascii_case(&host) {
         return true;
     }
 
     // 3. '*.example.com' 前缀通配符匹配
-    galax_common::matches_wildcard_suffix(pattern, host)
+    galax_common::matches_wildcard_suffix(&pattern, &host)
 }
 
 #[cfg(test)]
