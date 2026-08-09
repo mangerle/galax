@@ -760,6 +760,16 @@ impl GatewayConfig {
                 decoded.len()
             );
         }
+        // 仓库内置默认密钥(gateway.yaml 随仓库分发,见 gateway.yaml 示例):该值公开
+        // 可知,使用它意味着任何看过仓库的人都能伪造 console 的 admin JWT。合法但
+        // 强烈不建议——此处警告而非拒绝,本地开发/演示仍可直接运行,生产必须更换。
+        const SHIPPED_DEFAULT_SECRET: &str = "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY=";
+        if jwt_secret == SHIPPED_DEFAULT_SECRET {
+            log::warn!(
+                "console.jwt_secret 使用的是仓库内置默认密钥,该值公开可知,任何看过仓库的人 \
+                 都能伪造管理员令牌。生产环境必须更换:`openssl rand -base64 32` 生成随机密钥"
+            );
+        }
         // TLS 证书/私钥须成对配置;配置了 TLS 时文件须存在(启动期 fail-fast,
         // 避免运行期 HTTPS 监听静默失败回退 HTTP)。
         match (&self.console.tls_cert, &self.console.tls_key) {
