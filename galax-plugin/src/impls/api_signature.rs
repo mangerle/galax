@@ -296,10 +296,8 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 return Ok(PluginAction::Continue);
             };
             let digest = hasher.finalize();
-            let actual = digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
+            // 单次预分配缓冲编码,替代逐字节 format! 的 32 次独立堆分配
+            let actual = galax_common::url_util::bytes_to_hex(&digest);
             let declared = session
                 .req_header()
                 .headers
