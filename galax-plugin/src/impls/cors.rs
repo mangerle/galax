@@ -170,7 +170,7 @@ impl GatewayPlugin for CorsPlugin {
                 log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");
                 Ok(PluginAction::ShortCircuit {
                     status: 204, // 预检响应一般为 204 No Content
-                    body: String::new(),
+                    body: std::sync::Arc::from(""),
                     headers: Some(cors_headers),
                 })
             } else {

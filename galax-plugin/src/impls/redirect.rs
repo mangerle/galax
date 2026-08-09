@@ -40,7 +40,7 @@ impl GatewayPlugin for RedirectPlugin {
 
         Ok(PluginAction::ShortCircuit {
             status: self.status,
-            body: String::new(),
+            body: std::sync::Arc::from(""),
             headers: Some(self.precompiled_headers.clone()),
         })
     }

@@ -157,7 +157,8 @@ impl BasicAuthPlugin {
                 "error": "UNAUTHORIZED",
                 "message": "Basic Authentication Required"
             })
-            .to_string(),
+            .to_string()
+            .into(),
             headers: Some(headers),
         }
     }

@@ -82,7 +82,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         if !allow {
             return Ok(PluginAction::ShortCircuit {
                 status: self.fallback_status,
-                body: self.fallback_body.to_string(),
+                body: self.fallback_body.clone(),
                 headers: None,
             });
         }

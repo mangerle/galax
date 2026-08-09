@@ -217,7 +217,8 @@ impl GatewayPlugin for FaultInjectionPlugin {
                         "error": "FAULT_INJECTED",
                         "message": message
                     })
-                    .to_string(),
+                    .to_string()
+                    .into(),
                     headers: Some(headers),
                 });
             }

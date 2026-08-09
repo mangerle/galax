@@ -270,7 +270,7 @@ impl GatewayPlugin for RateLimitPlugin {
                 }
                 Ok(PluginAction::ShortCircuit {
                     status: self.rejected_status,
-                    body: self.rejected_message.to_string(),
+                    body: self.rejected_message.clone(),
                     headers: if headers.is_empty() {
                         None
                     } else {
