@@ -245,15 +245,13 @@ impl SessionRegistry {
     /// 被重连接管的会话(代数已推进)不在此删除——其生命周期由新连接接管,
     /// 旧连接断开时只应退出自身,不得清掉还在服务的会话。
     pub fn remove_if_generation(&self, session_id: &str, generation: u64) -> bool {
-        let matches = self
-            .sessions
-            .get(session_id)
-            .map(|e| e.value().generation == generation)
-            .unwrap_or(false);
-        if matches {
-            self.sessions.remove(session_id);
-        }
-        matches
+        // 原子「读 + 判 + 删」:旧实现先 get 读代数、再 remove,两步之间存在竞态
+        // ——并发重连(take_out_rx 推进代数)恰好落在两步之间时,旧连接的 RAII
+        // guard 会误删刚被新连接接管的会话,代数机制形同虚设。remove_if 在持锁
+        // 内部完成谓词判断与删除,与 take_out_rx 的 get_mut 互斥,不再有窗口。
+        self.sessions
+            .remove_if(session_id, |_, v| v.generation == generation)
+            .is_some()
     }
 }
 
