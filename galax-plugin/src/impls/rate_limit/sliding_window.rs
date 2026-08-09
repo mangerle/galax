@@ -16,8 +16,10 @@ const NUM_BUCKETS: usize = 16;
 struct Bucket {
     /// 该桶对应的时间槽 ID（全局递增的第几个子桶）
     bucket_id: u64,
-    /// 该子桶内放行的请求数
-    count: u32,
+    /// 该子桶内放行的请求数。u64:u32 在大窗口(天级)+ 高 QPS 单 key 下可溢出
+    /// ——debug 构建 panic 请求线程,release 构建回绕为 0,桶计数清零导致限流
+    /// 短暂超放行(绕过)。
+    count: u64,
 }
 
 /// 滑动窗口内部状态。每个 key 一份。
@@ -89,7 +91,7 @@ impl RateLimiter for SlidingWindowLimiter {
         let mut current_total: u64 = 0;
         for b in &state.buckets {
             if b.bucket_id >= min_valid_bucket_id {
-                current_total += b.count as u64;
+                current_total += b.count;
             }
         }
 
