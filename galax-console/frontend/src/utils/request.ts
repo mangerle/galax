@@ -44,7 +44,9 @@ request.interceptors.response.use(
         // 登录页的 401 是密码错误,不跳转,让 error 传递给调用方显示提示
         if (!window.location.pathname.includes('/login')) {
           window.location.href = '/login';
-          return;
+          // 跳转后仍须 reject:旧实现裸 return 让 await 调用方拿到 undefined,
+          // 后续代码可能把 401 当作请求成功继续执行(如路由守卫误判已初始化)
+          return Promise.reject(error);
         }
       }
     }
