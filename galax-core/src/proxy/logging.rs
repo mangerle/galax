@@ -35,7 +35,11 @@ impl Gateway {
             let route = ctx.route_id();
 
             if !ctx.short_circuited {
-                let status = ctx.upstream_status.unwrap_or(0);
+                // fail_to_proxy 已在 logging 前设置 upstream_status;
+                // 但若 fail_to_proxy 自身写响应失败,upstream_status 可能仍为 None。
+                // 回退 502 而非 0:status=0 是无意义标签,污染监控面板,
+                // 502(Bad Gateway)是「上游无响应」最接近的语义。
+                let status = ctx.upstream_status.unwrap_or(502);
                 record_request(route, method, status);
             }
 
