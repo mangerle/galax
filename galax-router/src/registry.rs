@@ -327,8 +327,14 @@ fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(String, Strin
         ));
         Some(params)
     } else if pattern.contains('{') {
-        let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-        let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        // 参数段模式按「原始段」(含空段)严格对齐段数,与 matchit 树语义一致:
+        // `/user/{id}` 只匹配 `/user/123`,不匹配 `/user/123/`(尾空段)或
+        // `/user//123`(中空段)。旧实现两侧滤空段后比段数,`/user/{id}` 会误
+        // 匹配 `/user/123/` 等;一条冲突路由把本路由挤进回退链后,同一请求的
+        // 命中结果与树内分叉(树内 404、回退链却命中),添加无关路由改变既有
+        // 行为。此处与 tree 对齐,不做滤空段放宽。
+        let pat_segs: Vec<&str> = pattern.split('/').collect();
+        let path_segs: Vec<&str> = path.split('/').collect();
         if pat_segs.len() != path_segs.len() {
             return None;
         }
@@ -409,17 +415,21 @@ fn matches_fallback_path_constrained(path: &str, pattern: &str) -> bool {
         }
         true // 前缀通过后剩余路径任意(catch-all 语义)
     } else if pattern.contains('{') {
-        for p in pattern.split('/').filter(|s| !s.is_empty()) {
-            let Some(seg) = path_segs.next() else {
-                return false;
+        // 参数段模式:与 matches_fallback_path 严格对齐(见其注释),按原始段
+        // (含空段)对齐段数,`/user/123/` 不命中 `/user/{id}`——path 用独立的
+        // 原始 split,不占用上方 catch-all 分支的滤空段迭代器。
+        let mut pat_segs = pattern.split('/');
+        for seg in path.split('/') {
+            let Some(p) = pat_segs.next() else {
+                return false; // 路径段多于模式段
             };
             let wildcard = p.starts_with('{') && p.ends_with('}');
             if !wildcard && p != seg {
                 return false;
             }
         }
-        // 段数必须完全一致:路径还有剩余段则不命中
-        path_segs.next().is_none()
+        // 段数必须完全一致:模式还有剩余段则不命中
+        pat_segs.next().is_none()
     } else {
         path == pattern
     }
