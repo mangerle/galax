@@ -71,6 +71,17 @@ impl BasicAuthPlugin {
                     user.username
                 );
             }
+            // 密码长度上限(≤55 字节,单 SHA-256 块):constant_time_eq 对「请求密码」
+            // 与「配置密码/DUMMY」分别做 SHA-256,DUMMY 固定 23 字节(单块);若配置
+            // 密码 ≥56 字节(双块),未知用户名路径(哈希 DUMMY)与已知用户名路径
+            // (哈希长密码)耗时产生可测差异,用户名存在性时序通道被部分重新打开。
+            // ≤55 字节保证两条路径的密码侧块数一致。
+            if user.password.len() > 55 {
+                anyhow::bail!(
+                    "BasicAuth 用户账号 [{}] 的 password 超过 55 字节上限(防时序侧信道)",
+                    user.username
+                );
+            }
             user_map.insert(
                 user.username.trim().to_string(),
                 (user.password, user.client_id),
