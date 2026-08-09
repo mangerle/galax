@@ -295,7 +295,10 @@ impl EurekaDiscoveryClient {
 
                             // 始终刷新缓存(即使无订阅服务受影响):hashcode 变化而订阅指纹
                             // 未变的场景下,旧缓存若不更新,下次轮询会与过期内容反复比对。
-                            task_cache.store(Arc::new(new_map.clone()));
+                            // new_map 在 diff 块后不再使用,直接 move 进 Arc——
+                            // 旧实现 clone 在实例上千时每轮(默认 5s)做一次全量深拷贝。
+                            let new_services_count = new_map.len();
+                            task_cache.store(Arc::new(new_map));
 
                             if !changed {
                                 continue;
@@ -305,7 +308,7 @@ impl EurekaDiscoveryClient {
                                 "Eureka 源 [id={}] 实例刷新完成,旧服务数: {}, 新服务数: {}",
                                 task_id,
                                 old_map.len(),
-                                new_map.len()
+                                new_services_count
                             );
 
                             // 互斥锁彻底释放后，无锁调用回调闭包，彻底防止重入死锁！
