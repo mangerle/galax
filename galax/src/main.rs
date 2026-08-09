@@ -113,6 +113,33 @@ fn setup_console(
 /// 接收 `config` 的所有权,在其内部完成系统信息快照构造、`pingora` 段 take 与各 setup
 /// 对其余字段的只读借用。`take` 削弱 config 的范围与"from_config 须先于 take"的时序
 /// 约束均收敛于此,`main` 主体不再接触半残 config、也不再推理调用顺序。
+/// 预绑定检查:pingora 的监听绑定失败发生在 listener 服务 `start_service` 内部
+/// (未被 await 的 tokio task 中 `expect` panic,被运行时吞掉),网关会继续
+/// `run_forever`,表现为「/ready 200 但数据面零连接」。此处对每个将被 pingora
+/// 绑定的端口先 bind-and-drop 探测一次,AddrInUse 等绑定错误在启动期即 fail-fast。
+/// 检查与实际绑定之间的竞态窗口(端口恰在探测后被占用)属固有残余,不影响
+/// 「启动时端口已占用」这一主要场景的拦截。
+fn preflight_bind_check(config: &GatewayConfig) -> Result<()> {
+    let mut listeners: Vec<(&str, u16)> = Vec::new();
+    if config.http.enabled {
+        listeners.push(("HTTP", config.http.port));
+    }
+    if config.tls.enabled {
+        listeners.push(("TLS", config.tls.port));
+    }
+    if config.observability.enabled {
+        listeners.push(("可观测性", config.observability.port));
+    }
+    for (label, port) in listeners {
+        let addr = format!("0.0.0.0:{port}");
+        // bind 成功即 drop:仅作可用性探测,实际监听由 pingora 接管
+        std::net::TcpListener::bind(&addr).map_err(|e| {
+            anyhow::anyhow!("{label} 监听端口 {port} 绑定失败: {e};请确认端口未被占用后重试")
+        })?;
+    }
+    Ok(())
+}
+
 fn assemble_server(
     opt: Opt,
     mut config: GatewayConfig,
@@ -128,6 +155,8 @@ fn assemble_server(
     // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
     let pingora_conf = config.pingora.take().unwrap_or_default();
     let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
+    // 先于 bootstrap 预绑定探测:端口被占用时在此 fail-fast,而非被 pingora 静默吞掉。
+    preflight_bind_check(&config)?;
     server.bootstrap();
 
     setup_gateway_proxy(&mut server, gateway, &config)?;
