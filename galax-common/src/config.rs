@@ -612,6 +612,16 @@ pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> Result<()> {
             );
         }
     }
+    // 与其他源类型一致:Eureka 空 service_urls 会贡献零实例且无可寻址地址,
+    // 配置期拒绝(旧实现仅 Dns/Static/Nacos 有分支,Eureka 空表静默通过)。
+    if let DiscoveryConfig::Eureka { service_urls, .. } = src {
+        if service_urls.is_empty() {
+            bail!(
+                "发现源 [{}] 的 Eureka service_urls 为空(空源贡献零实例,请删除该源或补充服务地址)",
+                id
+            );
+        }
+    }
     Ok(())
 }
 
