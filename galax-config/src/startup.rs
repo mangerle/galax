@@ -396,7 +396,8 @@ impl Default for ObservabilityConfig {
 /// 与 [`TlsConfig`] 相互独立:可单独启用、同时启用(双栈)或仅启用其一;
 /// 但至少需要启用一个,否则 [`GatewayConfig::validate`] 校验失败。
 ///
-/// 未配置 `http` 段时回落到 [`Default`](默认启用、端口 8000),保持向后兼容。
+/// 未配置 `http` 段时回落到 [`Default`](默认关闭;仅配 tls 时为纯 HTTPS,
+/// 与 tls 同时缺席则启动校验显式报错「至少需要启用一个」)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpConfig {
     /// 是否启用明文 HTTP 监听,默认 true。
@@ -415,9 +416,14 @@ impl HttpConfig {
 }
 
 impl Default for HttpConfig {
+    /// 整个 `http` 段缺席时的回落值。**默认关闭**:仅配置 `tls:` 段(HTTPS-only
+    /// 意图)却省略 http 段时,不应默默多监听一个明文 8000 端口把流量暴露在明文下。
+    /// 写了 http 段但省略 `enabled` 时仍走字段级 `default_true`(向后兼容部分配置);
+    /// 此处只影响「http 段整体缺席」——此时与 tls 同时缺席会触发启动校验
+    /// 「至少需要启用一个监听端口」的显式报错,而非静默无监听。
     fn default() -> Self {
         HttpConfig {
-            enabled: true,
+            enabled: false,
             port: Self::default_port(),
         }
     }
@@ -491,7 +497,8 @@ impl Default for TlsConfig {
 /// (参见 [`crate::dynamic::DynamicConfig`]),支持运行期热更新。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GatewayConfig {
-    /// 明文 HTTP 监听配置。未配置时回落到 [`HttpConfig::default`](默认启用、端口 8000)。
+    /// 明文 HTTP 监听配置。未配置时回落到 [`HttpConfig::default`](默认关闭,
+    /// 防止「只配 TLS」时默默多监听明文 8000)。
     #[serde(default)]
     pub http: HttpConfig,
 
