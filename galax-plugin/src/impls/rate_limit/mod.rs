@@ -206,6 +206,51 @@ impl RateLimitPlugin {
                 MAX_ENTRIES
             );
         }
+
+        // 空闲清理未把表压回上限(持续轮换 key 时每条都"新鲜",retain 无收益):
+        // 硬性 LRU 淘汰超出部分,让 MAX_ENTRIES 成为真正的内存硬上限。见
+        // [`Self::evict_lru`]。
+        if self.entries.len() > MAX_ENTRIES {
+            self.evict_lru();
+        }
+    }
+
+    /// 超出硬上限时按最近访问时间淘汰最旧的 key(不论是否空闲),把表压回
+    /// `MAX_ENTRIES`。仅当空闲清理无效时触发;调用点已由 `evict_idle` 的
+    /// 闸门降频到 1 次/秒,且每轮淘汰掉「超出部分」,稳态恒 ≤ MAX_ENTRIES +
+    /// 周期内新增 key(与轮换速率无关,不再涨到 IDLE_TTL × key 轮换率)。
+    ///
+    /// 不淘汰「最近活跃」的 key:合法客户端/被攻击账号持续产生新访问,
+    /// last_access 保持新鲜,不会成为淘汰目标;被淘汰的是轮换攻击者留下的
+    /// 最久闲置 key(与 console 登录限流器的 LRU 淘汰原则一致)。
+    fn evict_lru(&self) {
+        let excess = self.entries.len().saturating_sub(MAX_ENTRIES);
+        if excess == 0 {
+            return;
+        }
+        // 收集 (key, last_access) 候选并按 last_access 升序取最旧的 excess 个淘汰。
+        // 需 owned key:DashMap 移除须在释放只读借用之后。1 次/秒的频率下
+        // 全量收集 + 排序的开销可接受。
+        let mut candidates: Vec<(String, Instant)> = self
+            .entries
+            .iter()
+            .map(|e| (e.key().clone(), e.value().last_access))
+            .collect();
+        candidates.sort_unstable_by_key(|(_, t)| *t);
+        let to_evict: Vec<String> = candidates
+            .into_iter()
+            .take(excess)
+            .map(|(k, _)| k)
+            .collect();
+        for k in &to_evict {
+            self.entries.remove(k);
+        }
+        log::info!(
+            "限流插件 DashMap 触发 LRU 硬淘汰:淘汰 {} 个 key(超上限 {} 个),当前 {} 个",
+            to_evict.len(),
+            excess,
+            self.entries.len()
+        );
     }
 }
 
