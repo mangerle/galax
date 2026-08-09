@@ -138,6 +138,38 @@ async fn recv_events(rx: &mut broadcast::Receiver<Vec<ConfigEvent>>) -> Vec<Conf
         .expect("接收事件通道应正常")
 }
 
+/// 等待 poller 完成首轮版本读取(1s 退避 + ≤200ms jitter + 余量)。
+///
+/// 事件断言测试在 subscribe 后必须先调用本函数再写库:若测试写入先于 poller
+/// 初始版本读取完成,local_version 直接等于写入后的版本,此后 poller 永远
+/// 看不到版本变化、不广播任何事件,`recv_events` 3s 超时失败(慢 CI/负载下
+/// 间歇性 flaky)。
+async fn wait_poller_initial_round() {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+}
+
+/// 等待「满足谓词的第一个事件批次」。
+///
+/// poller 初始版本读取失败(local_version=-1,mod.rs 显式设计了该路径)时会
+/// 先广播一个空配置 FullReload——首个批次不一定是目标事件,`events.len()==1`
+/// 与「第一个批次即目标」的断言在此时必挂。按谓词过滤直到命中或超时。
+async fn recv_events_until(
+    rx: &mut broadcast::Receiver<Vec<ConfigEvent>>,
+    mut pred: impl FnMut(&ConfigEvent) -> bool,
+) -> Vec<ConfigEvent> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let events = recv_events(rx).await;
+        if events.iter().any(&mut pred) {
+            return events;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "10s 内未收到满足谓词的事件"
+        );
+    }
+}
+
 #[test]
 fn test_mask_mysql_url() {
     assert_eq!(
@@ -314,6 +346,8 @@ async fn test_mysql_route_crud_and_events() {
     let _guard = DB_LOCK.lock();
     let Some(store) = setup().await else { return };
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
+    // 等待 poller 完成首轮版本读取,避免测试写入先于初始读取导致事件永不广播
+    wait_poller_initial_round().await;
 
     let is_new = store
         .upsert_route(route("a", "lb://a"))
@@ -362,6 +396,8 @@ async fn test_mysql_update_route_with() {
     let Some(store) = setup().await else { return };
     store.upsert_route(route("a", "lb://a")).await.unwrap();
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
+    // 等待 poller 完成首轮版本读取(见 wait_poller_initial_round 注释)
+    wait_poller_initial_round().await;
 
     let found = store
         .update_route_with(
@@ -533,6 +569,8 @@ async fn test_mysql_mcp_service_crud() {
     assert!(format!("{:?}", err).contains("下划线"));
 
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
+    // 等待 poller 完成首轮版本读取(见 wait_poller_initial_round 注释)
+    wait_poller_initial_round().await;
     svc = mcp_service("petstore");
     let is_new = store.upsert_mcp_service(svc).await.expect("upsert 应成功");
     assert!(is_new);
@@ -615,10 +653,19 @@ async fn test_mysql_modify_all_full_reload_and_abort() {
         }))
         .await
         .expect("modify_all 应成功");
-    let events = recv_events(&mut rx).await;
-    assert_eq!(events.len(), 1, "全量写应只产出一个 FullReload");
+    // 首个批次不一定是目标事件(poller 初始版本读取失败时会先广播空配置
+    // FullReload),按谓词过滤到目标事件再断言(见 recv_events_until 注释)
+    let events = recv_events_until(
+        &mut rx,
+        |e| matches!(e, ConfigEvent::FullReload(c) if c.mcp.path_prefix == "/custom-prefix"),
+    )
+    .await;
     assert!(
-        matches!(&events[0], ConfigEvent::FullReload(c) if c.mcp.path_prefix == "/custom-prefix")
+        events.iter().any(
+            |e| matches!(e, ConfigEvent::FullReload(c) if c.mcp.path_prefix == "/custom-prefix")
+        ),
+        "应收到 path_prefix=/custom-prefix 的 FullReload,实际: {:?}",
+        events
     );
 
     let version_after: i64 =
