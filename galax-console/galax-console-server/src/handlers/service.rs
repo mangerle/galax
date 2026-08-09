@@ -156,10 +156,14 @@ pub async fn update_service_config(
     AxumPath(service_name): AxumPath<String>,
     Json(payload): Json<ServiceConfigPayload>,
 ) -> impl IntoResponse {
+    // 未知协议串显式拒绝(与路由 handler 的 frontend_to_route_def 同口径):
+    // 旧实现把所有未知串静默映射为 Http,前端/API 传参错误(拼写/新枚举)
+    // 保存后协议被静默降级为 HTTP,运行行为与配置不符且无任何提示。
     let protocol = match payload.protocol.as_deref() {
+        None | Some("http") => galax_config::UpstreamProtocol::Http,
         Some("h2") => galax_config::UpstreamProtocol::Http2,
         Some("websocket") => galax_config::UpstreamProtocol::WebSocket,
-        _ => galax_config::UpstreamProtocol::Http,
+        Some(other) => return bad_request(format!("未知的协议类型: {other}")),
     };
 
     let service = galax_config::ServiceConfig {
