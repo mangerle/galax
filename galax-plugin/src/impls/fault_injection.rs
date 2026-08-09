@@ -218,22 +218,26 @@ impl GatewayPlugin for FaultInjectionPlugin {
                     abort.status,
                     session.req_header().uri.path()
                 );
-                let message = abort
-                    .body
-                    .clone()
-                    .unwrap_or_else(|| "Fault Injected by Gateway".to_string());
+                let message = abort.body.as_deref().unwrap_or("Fault Injected by Gateway");
 
                 let mut headers = std::collections::HashMap::new();
                 headers.insert("X-Fault-Injected".to_string(), "abort".to_string());
 
+                // 直接序列化替代 json! 宏:跳过中间 Value 对象分配
+                #[derive(serde::Serialize)]
+                struct FaultBody<'a> {
+                    error: &'a str,
+                    message: &'a str,
+                }
+                let body = serde_json::to_string(&FaultBody {
+                    error: "FAULT_INJECTED",
+                    message,
+                })
+                .unwrap_or_else(|_| r#"{"error":"FAULT_INJECTED","message":""}"#.to_string());
+
                 return Ok(PluginAction::ShortCircuit {
                     status: abort.status,
-                    body: serde_json::json!({
-                        "error": "FAULT_INJECTED",
-                        "message": message
-                    })
-                    .to_string()
-                    .into(),
+                    body: body.into(),
                     headers: Some(headers),
                 });
             }
