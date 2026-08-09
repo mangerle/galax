@@ -221,11 +221,11 @@ impl GatewayPlugin for ApiKeyPlugin {
         let (client_id, source) = match self.authenticate(session) {
             AuthResult::Success { client_id, source } => (client_id, source),
             AuthResult::InvalidKey => {
-                ctx.short_circuited = true;
+                // short_circuited 由 core 的 run_request_plugins 统一置位
                 return Ok(PluginAction::reject(401, "UNAUTHORIZED", "API Key 无效"));
             }
             AuthResult::MissingKey => {
-                ctx.short_circuited = true;
+                // short_circuited 由 core 的 run_request_plugins 统一置位
                 return Ok(PluginAction::reject(401, "UNAUTHORIZED", "API Key 缺失"));
             }
         };
