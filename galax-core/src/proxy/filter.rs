@@ -84,25 +84,29 @@ impl Gateway {
         let (route, path_params) = match match_result {
             Some(val) => val,
             None => {
-                let base = self.base_config.load();
-                let prefix = base.mcp.path_prefix.clone();
-                drop(base);
-
                 // 复用函数入口加载的 state 快照,避免重复 atomic load;
                 // 同时保证 mcp_registry、route_registry 与端点匹配用的
                 // custom_paths 全部取自同一快照,消除热更新窗口期内的
                 // 快照不一致(custom_paths 为构建期预计算,见 GatewayState)。
+                // 先判 mcp_registry 非空再加载 base_config 取 path_prefix:
+                // 未配置 MCP 的网关是常见形态,404 扫描/路径探测按请求频率
+                // 触发本分支——旧实现每个未匹配请求都无条件 clone 一次
+                // prefix String,短路后 MCP 为空时零分配。
                 let mcp_nonempty = !state.mcp_registry.is_empty();
                 let req_path = session.req_header().uri.path();
-                let is_mcp = mcp_nonempty
-                    && !matches!(
+                let is_mcp = if mcp_nonempty {
+                    let prefix = self.base_config.load().mcp.path_prefix.clone();
+                    !matches!(
                         galax_mcp::match_endpoint_custom(
                             req_path,
                             &prefix,
                             &state.mcp_custom_paths
                         ),
                         galax_mcp::EndpointMatch::NoMatch
-                    );
+                    )
+                } else {
+                    false
+                };
 
                 if is_mcp {
                     match state.route_registry.routes().get(engine::MCP_ROUTE_ID) {
