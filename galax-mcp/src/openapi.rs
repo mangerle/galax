@@ -539,9 +539,19 @@ fn resolve_schema(
         if let Some(items) = obj.get_mut("items") {
             *items = resolve_schema(spec, items, visited, depth + 1);
         }
+        // 先取出对象自身的 properties/required 作为 allOf 合并的基(借用约束:
+        // all_of 的 get_mut 持有 obj 的可变借用,基值须在此前克隆)。
+        // JSON Schema 中 allOf 与同层字段是「合取」关系,两者都生效;旧实现从空
+        // Map 开始并入 allOf 成员,自身 properties(上方已解析)被整体覆盖丢弃,
+        // 合法契约字段静默丢失(客户端 schema 不展示,转发请求也被剥掉)。
+        let own_props = obj
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .cloned();
+        let own_req = obj.get("required").and_then(|v| v.as_array()).cloned();
         if let Some(all_of) = obj.get_mut("allOf").and_then(|v| v.as_array()) {
-            let mut merged_props = Map::new();
-            let mut merged_req = Vec::new();
+            let mut merged_props = own_props.unwrap_or_default();
+            let mut merged_req = own_req.unwrap_or_default();
             for sub in all_of {
                 let resolved_sub = resolve_schema(spec, sub, visited, depth + 1);
                 if let Some(sub_props) = resolved_sub.get("properties").and_then(|v| v.as_object())
