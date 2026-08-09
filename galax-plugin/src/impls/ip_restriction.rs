@@ -215,6 +215,18 @@ impl GatewayPluginWithConfig for IpRestrictionPlugin {
     type Config = IpRestrictionConfig;
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        // 空白名单 = 拒绝所有请求(Some(空) 与 None「不设白名单」语义截然不同),
+        // 多为配置事故(模板占位/误清空),运行期静默全量 403 极难排查,构建期拒绝。
+        if config
+            .allow_list
+            .as_ref()
+            .is_some_and(|list| list.is_empty())
+        {
+            anyhow::bail!(
+                "IPRestriction 配置无效: allow_list 为空列表会拒绝所有请求,\
+                 请移除该字段(不设白名单)或补充至少一条 IP/CIDR"
+            );
+        }
         let allow_list = config
             .allow_list
             .as_ref()
