@@ -43,7 +43,12 @@ fn extract_signature_headers(
     Ok((app_key, signature, timestamp_str))
 }
 
-/// 校验时间戳:格式合法且在时钟偏差窗口内,防重放。非法或过期则返回拦截动作。
+/// 校验时间戳:格式合法且在时钟偏差窗口内,防止**窗口外**的重放。
+///
+/// 注意:单靠时间戳无法阻止窗口内(默认 300s)的任意重放——完整签名随
+/// 请求一起被捕获后,在时间戳窗口内重复发送仍会通过校验。真正的防重放
+/// 需要服务端 nonce/一次性使用记录(短期去重缓存须有界)。本插件只承诺
+/// 新鲜度校验,不宣称防重放。非法或过期则返回拦截动作。
 fn validate_timestamp(timestamp_str: &str, clock_skew_seconds: u64) -> Result<(), PluginAction> {
     let req_timestamp = timestamp_str.parse::<u64>().map_err(|_| {
         log::warn!(
@@ -143,7 +148,8 @@ impl GatewayPlugin for ApiSignaturePlugin {
             Err(action) => return Ok(action),
         };
 
-        // 2. 校验时间戳防重放
+        // 2. 校验时间戳新鲜度(防窗口外重放;窗口内重放需 nonce,见
+        //    validate_timestamp 注释)
         if let Err(action) = validate_timestamp(timestamp_str, self.clock_skew_seconds) {
             return Ok(action);
         }
