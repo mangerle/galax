@@ -303,8 +303,7 @@ fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(String, Strin
             )]);
         }
         // rest 可能含参数段(如 /orgs/{org}/{*path}):按段匹配,静态段字面比较、
-        // 参数段通配并收集值;前缀匹配通过后剩余路径任意(catch-all 语义),
-        // 剩余段以 '/' 拼接为 {*path} 参数。
+        // 参数段通配并收集值;前缀匹配通过后剩余路径任意(catch-all 语义)。
         let rest_segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
         let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         if path_segs.len() < rest_segs.len() {
@@ -318,7 +317,14 @@ fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(String, Strin
                 return None;
             }
         }
-        params.push(("path".to_string(), path_segs[rest_segs.len()..].join("/")));
+        // {*path} 值取已匹配前缀之后的**原始剩余字节**(保留空段与尾斜杠):
+        // 旧实现按滤空段后 join,`/user/123/` 得 "123"、`/user/a//b/` 得 "a/b",
+        // 而 matchit 树内同名 catch-all 得 "123/" 与 "a//b/"——同一条路由在
+        // 树内与回退链命中的参数值分叉,下游按 path 重建路径时行为不一致。
+        params.push((
+            "path".to_string(),
+            catch_all_raw_remainder(path, rest_segs.len()),
+        ));
         Some(params)
     } else if pattern.contains('{') {
         let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
@@ -340,6 +346,40 @@ fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(String, Strin
     } else {
         None
     }
+}
+
+/// 提取 catch-all 前缀匹配后的原始剩余字节作为 `{*path}` 值。
+///
+/// `consumed_segments` 为前缀中已消费的非空段数(含参数段);从原始路径的
+/// 第 `consumed_segments` 个非空段结束位置(含其后的 '/')起,剩余字节原样
+/// 返回——空段(`/a//b/`)与尾斜杠(`/123/`)均保留,与 matchit 树内 catch-all
+/// 的参数取值语义一致(见 [`matches_fallback_path`])。偏移量按字节计算,
+/// '/' 为单字节 ASCII,切分点恒为字符边界。
+fn catch_all_raw_remainder(path: &str, consumed_segments: usize) -> String {
+    let bytes = path.as_bytes();
+    let mut nonempty = 0usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let seg_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'/')
+            .map(|p| pos + p)
+            .unwrap_or(bytes.len());
+        if seg_end > pos {
+            nonempty += 1;
+            if nonempty == consumed_segments {
+                let after = if seg_end < bytes.len() {
+                    seg_end + 1 // 跳过该段尾随的 '/'
+                } else {
+                    seg_end
+                };
+                return path[after..].to_string();
+            }
+        }
+        pos = seg_end + 1;
+    }
+    // 防御分支:非空段不足 consumed_segments(调用方已校验段数,理论不可达)
+    String::new()
 }
 
 /// 回退链路径模式约束的**无分配**判定版:仅返回是否命中,不收集路径参数。
@@ -897,6 +937,52 @@ mod tests {
                 .match_route("/user/abc/def", "GET", None, |_| None)
                 .is_none()
         );
+    }
+
+    /// 回归:回退链 catch-all 的 `{*path}` 值必须保留原始剩余字节(尾斜杠与
+    /// 空段),与 matchit 树内语义一致——旧实现滤空段后 join,`/user/123/`
+    /// 得 "123"(树内 "123/"),`/user/a//b/` 得 "a/b"(树内 "a//b/"),同一条
+    /// 路由在树内与回退链命中的参数值分叉。
+    #[test]
+    fn test_fallback_catchall_preserves_raw_remainder() {
+        // 参数路由占树槽位,catch-all 入回退链
+        let mut param_def = RouteDefinition::new("param", "lb://a");
+        param_def.predicates = Predicates {
+            path: Some(vec!["/user/{id}".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let mut catch_def = RouteDefinition::new("catch", "lb://b");
+        catch_def.predicates = Predicates {
+            path: Some(vec!["/user/**".to_string()]),
+            method: None,
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
+
+        let (_, params) = registry
+            .match_route("/user/123/", "GET", None, |_| None)
+            .expect("回退链应命中 catch-all");
+        assert_eq!(
+            params,
+            vec![("path".to_string(), "123/".to_string())],
+            "尾斜杠必须保留(与 matchit 树内一致)"
+        );
+
+        let (_, params) = registry
+            .match_route("/user/a//b/", "GET", None, |_| None)
+            .expect("回退链应命中 catch-all");
+        assert_eq!(
+            params,
+            vec![("path".to_string(), "a//b/".to_string())],
+            "空段必须保留(与 matchit 树内一致)"
+        );
+
+        // 无尾斜杠的多段路径不受影响(单段会命中树内参数路由,选多段验证回退链)
+        let (_, params) = registry
+            .match_route("/user/a/b", "GET", None, |_| None)
+            .expect("回退链应命中 catch-all");
+        assert_eq!(params, vec![("path".to_string(), "a/b".to_string())]);
     }
 
     #[test]
