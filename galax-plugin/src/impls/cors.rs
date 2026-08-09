@@ -208,15 +208,15 @@ impl GatewayPlugin for CorsPlugin {
             .and_then(|v| v.to_str().ok());
         let allowed_origin = self.resolve_allowed_origin(request_origin);
 
-        // Origin 不被允许(或未命中允许列表)时,必须剥离上游自带的全部 CORS
-        // 响应头:上游可能自行返回 Access-Control-Allow-Origin: *(或回显任意
-        // Origin),不剥离则恶意站点发一个简单请求(无需预检)即可被浏览器判定
-        // 跨域放行,网关配置的 CORS 限制被完全绕过(预检路径在 request_filter
-        // 已拦截,但非预检请求是常态)。allowed_origin 命中时下方会 insert 网关
-        // 自身的头(覆盖上游值),无需剥离。
-        if allowed_origin.is_none() {
-            strip_cors_headers(upstream_response);
-        }
+        // 无论 Origin 是否命中,网关都必须是 CORS 响应头的唯一权威,先统一剥离
+        // 上游自带的全部 CORS 头再插入本插件的头:
+        // - Origin 不命中:上游可能自行返回 Access-Control-Allow-Origin: *(或
+        //   回显任意 Origin),不剥离则恶意站点发一个简单请求(无需预检)即可被
+        //   浏览器判定跨域放行,网关配置的 CORS 限制被完全绕过;
+        // - Origin 命中:insert_header 只覆盖同名头,上游未被我方配置覆盖的
+        //   Access-Control-Allow-Credentials: true / Expose-Headers / Max-Age
+        //   等会原样透传,浏览器按上游口径放行凭据跨域——与网关配置冲突。
+        strip_cors_headers(upstream_response);
 
         if let Some(origin_val) = allowed_origin {
             // 使用 insert_header 写入响应头，避免绕过 CaseMap 导致 panic
