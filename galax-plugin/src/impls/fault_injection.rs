@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use pingora::proxy::Session;
 use rand::Rng;
 use serde::Deserialize;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -130,6 +131,20 @@ impl FaultInjectionPlugin {
             if !(200..=599).contains(&abort.status) {
                 anyhow::bail!("无效的 HTTP 状态码: {}, 必须落在 200..=599", abort.status);
             }
+        }
+
+        // match_header.name 构建期校验:非法头名(空格/非 ASCII 等)在运行期
+        // 经 http crate 隐式转换后 `headers.get` 恒返回 None,规则永不匹配,
+        // 故障注入整体静默关闭(fail-open,混沌测试放行)——与 GrayRelease/
+        // RequestId/TrafficColoration 的构建期校验口径对齐,配错当场报错。
+        if let Some(rule) = &config.match_header {
+            http::header::HeaderName::from_str(&rule.name).map_err(|e| {
+                anyhow::anyhow!(
+                    "match_header.name [{}] 不是合法的 HTTP 头名: {}",
+                    rule.name,
+                    e
+                )
+            })?;
         }
 
         Ok(Self {
@@ -293,6 +308,26 @@ mod tests {
         });
         let cfg: FaultInjectionConfig = serde_json::from_value(json).unwrap();
         assert!(FaultInjectionPlugin::new(cfg).is_err());
+    }
+
+    /// 回归:非法 match_header.name(含空格/非 ASCII)必须构建期拒绝,
+    /// 否则运行期恒不匹配、故障注入静默失效(fail-open)。
+    #[test]
+    fn test_config_validation_invalid_header_name() {
+        for bad_name in ["X Chaos Test", "非法头名"] {
+            let json = serde_json::json!({
+                "abort": { "percentage": 50.0, "status": 503 },
+                "match_header": { "name": bad_name }
+            });
+            let cfg: FaultInjectionConfig = serde_json::from_value(json).unwrap();
+            let err = FaultInjectionPlugin::new(cfg)
+                .err()
+                .expect("非法头名应在构建期拒绝");
+            assert!(
+                format!("{err}").contains("match_header.name"),
+                "错误应指明 match_header.name,实际: {err}"
+            );
+        }
     }
 
     #[test]
