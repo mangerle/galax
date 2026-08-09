@@ -118,13 +118,20 @@ pub struct ApiSignaturePlugin {
     clock_skew_seconds: u64,
     // AppKey 到 AppSecret 的映射表
     app_secrets: HashMap<String, String>,
+    // 是否强制带 body 的方法必须声明 X-Body-Sha256(默认 false,见配置注释)
+    require_body_sha256: bool,
 }
 
 impl ApiSignaturePlugin {
-    pub fn new(clock_skew_seconds: u64, app_secrets: HashMap<String, String>) -> Self {
+    pub fn new(
+        clock_skew_seconds: u64,
+        app_secrets: HashMap<String, String>,
+        require_body_sha256: bool,
+    ) -> Self {
         Self {
             clock_skew_seconds,
             app_secrets,
+            require_body_sha256,
         }
     }
 }
@@ -245,7 +252,26 @@ impl GatewayPlugin for ApiSignaturePlugin {
             ));
         }
 
-        // 7. 客户端声明了 X-Body-Sha256:初始化流式哈希器,
+        // 7. require_body_sha256 开启时:带 body 的方法必须声明 X-Body-Sha256。
+        //    默认关闭(兼容既有客户端——body 摘要本就是可选的签名材料);开启后
+        //    POST/PUT/PATCH/DELETE 未声明摘要即拒绝,保证请求体落在签名覆盖内,
+        //    否则 body 可被篡改后重放而签名仍通过(校验在 8 步的 body 过滤器完成)。
+        if self.require_body_sha256 && body_sha256.is_none() {
+            let method = req_header.method.as_str();
+            if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
+                log::warn!(
+                    "ApiSignature 插件拦截: require_body_sha256 开启但请求缺少 X-Body-Sha256 [app_key={}]",
+                    app_key
+                );
+                return Ok(PluginAction::reject(
+                    401,
+                    "Unauthorized",
+                    "require_body_sha256 开启时,带请求体的方法必须携带 X-Body-Sha256",
+                ));
+            }
+        }
+
+        // 8. 客户端声明了 X-Body-Sha256:初始化流式哈希器,
         //    在 request_body_filter 结束块时校验实际请求体摘要一致。
         if body_sha256.is_some() {
             ctx.request_body_hasher = Some(sha2::Sha256::new());
@@ -334,6 +360,10 @@ impl GatewayPlugin for ApiSignaturePlugin {
 pub struct ApiSignatureConfig {
     pub clock_skew_seconds: Option<u64>,
     pub app_secrets: HashMap<String, String>,
+    /// 是否强制带 body 的方法(POST/PUT/PATCH/DELETE)必须携带 `X-Body-Sha256`。
+    /// 默认 `false`:请求体摘要是可选的签名材料,客户端不声明时 body 不在签名覆盖
+    /// 范围内,可被篡改后重放。对写接口建议开启,使请求体纳入完整性保护。
+    pub require_body_sha256: Option<bool>,
 }
 
 impl GatewayPluginWithConfig for ApiSignaturePlugin {
@@ -343,6 +373,7 @@ impl GatewayPluginWithConfig for ApiSignaturePlugin {
         Ok(Arc::new(ApiSignaturePlugin::new(
             config.clock_skew_seconds.unwrap_or(300),
             config.app_secrets,
+            config.require_body_sha256.unwrap_or(false),
         )))
     }
 }

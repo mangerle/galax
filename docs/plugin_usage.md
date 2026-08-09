@@ -483,6 +483,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | :--- | :--- | :--- | :--- | :--- |
 | `app_secrets` | Map<String, String> | 是 | — | AppKey → AppSecret 映射表。 |
 | `clock_skew_seconds` | u64 | 否 | `300` | 允许的时间偏差窗口(秒),超出视为重放攻击。 |
+| `require_body_sha256` | bool | 否 | `false` | 开启后,POST/PUT/PATCH/DELETE 请求必须携带 `X-Body-Sha256`,否则 401 拒绝。 |
 
 **配置示例**
 
@@ -490,6 +491,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 - name: "ApiSignature"
   args:
     clock_skew_seconds: 300
+    require_body_sha256: true   # 对写接口建议开启,强制请求体纳入签名覆盖
     app_secrets:
       "app-001": "my-secret-key-001"
       "app-002": "my-secret-key-002"
@@ -497,6 +499,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 
 **注意事项**
 - 缺少任一必填头返回 401;`X-Timestamp` 格式无效返回 400;时间戳超窗返回 401;AppKey 未识别返回 401;签名不匹配返回 401。
+- ⚠️ 默认情况下 `X-Body-Sha256` 为**可选**签名材料:客户端不声明时,请求体不在签名覆盖范围内,可被篡改后重放且签名仍通过。**对写接口务必开启 `require_body_sha256`**,使请求体纳入完整性保护。
 
 ---
 
