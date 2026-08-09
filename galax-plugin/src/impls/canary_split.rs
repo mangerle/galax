@@ -265,19 +265,11 @@ mod tests {
             active_conns: Arc::new(AtomicUsize::new(0)),
         });
 
+        // 陈旧测试修复:旧实现在此复制了一份 retain+backup 逻辑(而非调用
+        // 被测的 split()),复制版缺少实现中「baseline_count>0 才 retain」
+        // 的分支,被测代码与断言脱节。直接调用 split() 与被测实现对齐。
         let mut instances = vec![inst1, inst2];
-        let backup = instances.clone();
-
-        // 直接测试 0% 极值筛选逻辑
-        instances.retain(|inst| {
-            inst.metadata
-                .get(&plugin.meta_key)
-                .map(|v| v.as_str() != plugin.meta_value)
-                .unwrap_or(true)
-        });
-        if instances.is_empty() {
-            instances = backup;
-        }
+        plugin.split(&mut instances);
 
         // 0% 概率短路保留 1.0.0 老节点
         assert_eq!(instances.len(), 1);
