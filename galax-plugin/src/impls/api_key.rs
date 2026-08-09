@@ -245,14 +245,9 @@ impl GatewayPlugin for ApiKeyPlugin {
                         // 的验签材料是客户端实际发送的 query,剥离后当前值已
                         // 缺失凭证参数(见 GatewayCtx::original_query)。
                         ctx.original_query.get_or_insert_with(|| query.to_string());
-                        if let Some(filtered) = super::strip_query_keys(
-                            query,
-                            &self
-                                .query_names
-                                .iter()
-                                .map(|n| n.as_str())
-                                .collect::<Vec<_>>(),
-                        ) {
+                        // 直接传 &self.query_names(String 切片),零堆分配——
+                        // 旧实现每请求 collect 临时 Vec<&str>(见 strip_query_keys 注释)
+                        if let Some(filtered) = super::strip_query_keys(query, &self.query_names) {
                             if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
                                 session.req_header_mut().set_uri(new_uri);
                             }
@@ -337,30 +332,33 @@ mod tests {
         // 其余参数必须保留原始字节(不整体重编码——重编码会改变签名类
         // 插件的验签材料)
         assert_eq!(
-            strip_query_keys("api_key=secret&foo=bar%20baz", &["api_key"]).as_deref(),
+            strip_query_keys("api_key=secret&foo=bar%20baz", &["api_key".to_string()]).as_deref(),
             Some("foo=bar%20baz")
         );
         // 无凭证参数:返回 None(调用方保持原 URI 零改动)
-        assert_eq!(strip_query_keys("foo=bar", &["api_key"]), None);
+        assert_eq!(strip_query_keys("foo=bar", &["api_key".to_string()]), None);
         // 全部被剔除:返回空串(调用方重建 URI 时去掉 '?')
         assert_eq!(
-            strip_query_keys("api_key=secret", &["api_key"]).as_deref(),
+            strip_query_keys("api_key=secret", &["api_key".to_string()]).as_deref(),
             Some("")
         );
         // 仅 key 匹配才剔除(值含 '=' 不误伤)
         assert_eq!(
-            strip_query_keys("api_key=a=b&keep=1", &["api_key"]).as_deref(),
+            strip_query_keys("api_key=a=b&keep=1", &["api_key".to_string()]).as_deref(),
             Some("keep=1")
         );
         // 多凭证名:任一命中即剔除(ApiKey 支持多个 query 参数名)
         assert_eq!(
-            strip_query_keys("api_key=secret&apikey=also&keep=1", &["api_key", "apikey"])
-                .as_deref(),
+            strip_query_keys(
+                "api_key=secret&apikey=also&keep=1",
+                &["api_key".to_string(), "apikey".to_string()]
+            )
+            .as_deref(),
             Some("keep=1")
         );
         // percent-encoded 参数名与认证侧同口径解码后比较
         assert_eq!(
-            strip_query_keys("to%6Ben=xxx&keep=1", &["token"]).as_deref(),
+            strip_query_keys("to%6Ben=xxx&keep=1", &["token".to_string()]).as_deref(),
             Some("keep=1")
         );
     }

@@ -68,15 +68,19 @@ pub(super) fn rebuild_uri_with_query(uri: &http::Uri, new_query: &str) -> Option
 /// 如 `?to%6Ben=xxx` 在认证与剥离两侧行为统一);其余 pair **按原始字节保留**
 /// (不整体重编码——重编码会改变签名类插件的验签材料)。
 ///
+/// `names` 取 `&[String]` 而非 `&[&str]`:ApiKey 剥离路径此前每请求把
+/// query_names 的 String 列表 collect 成临时 `Vec<&str>`(一次堆分配),
+/// 改传 `&self.query_names` 零分配;Jwt 侧 `std::slice::from_ref` 同样零分配。
+///
 /// 提取到此处供 Jwt / ApiKey 共用,消除此前两套实现的分叉
 /// (jwt 用自定义 percent_decode,api_key 用 form_urlencoded,行为已对齐)。
-pub(super) fn strip_query_keys(query: &str, names: &[&str]) -> Option<String> {
+pub(super) fn strip_query_keys(query: &str, names: &[String]) -> Option<String> {
     let mut kept: Vec<&str> = Vec::new();
     let mut removed_any = false;
     for pair in query.split('&') {
         let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
         let decoded = galax_common::url_util::percent_decode(key);
-        if names.iter().any(|n| *n == decoded) {
+        if names.contains(&decoded) {
             removed_any = true;
         } else if !pair.is_empty() {
             kept.push(pair);

@@ -151,7 +151,10 @@ impl JwtPlugin {
                     // 快照剥离前的原始 query:同路由签名类插件(ApiSignature)
                     // 的验签材料是客户端实际发送的 query(见 GatewayCtx::original_query)。
                     ctx.original_query.get_or_insert_with(|| query.to_string());
-                    if let Some(filtered) = super::strip_query_keys(query, &[name.as_str()]) {
+                    // std::slice::from_ref:单个 &String 直接转 &[String] 切片,零堆分配
+                    if let Some(filtered) =
+                        super::strip_query_keys(query, std::slice::from_ref(name))
+                    {
                         if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
                             session.req_header_mut().set_uri(new_uri);
                         }
@@ -564,13 +567,13 @@ mod tests {
     #[test]
     fn test_strip_query_param() {
         assert_eq!(
-            strip_query_keys("token=abc&foo=bar%20baz", &["token"]).as_deref(),
+            strip_query_keys("token=abc&foo=bar%20baz", &["token".to_string()]).as_deref(),
             Some("foo=bar%20baz"),
             "其余参数必须保留原始字节(不重编码)"
         );
-        assert_eq!(strip_query_keys("foo=bar", &["token"]), None);
+        assert_eq!(strip_query_keys("foo=bar", &["token".to_string()]), None);
         assert_eq!(
-            strip_query_keys("token=abc", &["token"]).as_deref(),
+            strip_query_keys("token=abc", &["token".to_string()]).as_deref(),
             Some("")
         );
     }
