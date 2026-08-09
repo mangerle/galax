@@ -332,7 +332,31 @@ impl CompositeDiscoveryClient {
         let sub_clone = sub.clone();
         let cid = client.client_id().to_string();
         let cid_for_callback = cid.clone();
+        // 捕获发起订阅的客户端 Arc:推送回调据此做身份校验——同 id 源被替换
+        // (add_client)或移除(remove_client)后,旧客户端的晚到推送不得覆盖
+        // 新客户端刚写入的 cache 条目(与 spawn_initial_fetch_retry 的
+        // Arc::ptr_eq 校验同口径,见其注释;Nacos dispose 超时后 SDK 侧
+        // listener 存活,晚到推送同样被本校验拦截)。
+        let client_for_callback = client.clone();
+        // 回调闭包须为 'static:clients_ref 借用参数 clone 为 owned Arc 后捕获
+        let clients_ref_owned = clients_ref.clone();
+        // 闭包按 move 捕获 cid_for_callback(外层 register_callback 仍需用 cid 做
+        // 注册后的 still_current 复查,不能把 cid 本体移入闭包)
+        let cid_for_identity = cid_for_callback.clone();
         let sub_callback = Arc::new(move |new_insts: Vec<ServiceInstance>| {
+            // 源可能已被移除/替换:校验当前注册的仍是发起订阅的客户端
+            // (Arc 身份),否则丢弃晚到推送(新源自有其首拉与后续推送)。
+            let still_current = clients_ref_owned
+                .load_full()
+                .iter()
+                .any(|c| c.client_id() == cid_for_identity && Arc::ptr_eq(c, &client_for_callback));
+            if !still_current {
+                log::debug!(
+                    "服务发现客户端 [id={}] 的晚到推送已被丢弃(源已被移除或替换)",
+                    cid_for_identity
+                );
+                return;
+            }
             sub_clone
                 .cache
                 .lock()
@@ -1144,6 +1168,98 @@ mod tests {
         assert!(
             last.is_empty(),
             "dispose 期间在途推送重新插回的实例必须被复查清理,不得永久残留"
+        );
+    }
+
+    /// 可捕获回调并手动触发推送的 mock,用于验证替换后旧客户端的晚到推送被丢弃。
+    struct ManualPushClient {
+        id: String,
+        instances: Vec<ServiceInstance>,
+        callback: Mutex<Option<DiscoveryCallback>>,
+    }
+
+    #[async_trait]
+    impl DiscoveryClient for ManualPushClient {
+        fn client_name(&self) -> &str {
+            "Static"
+        }
+
+        fn client_id(&self) -> &str {
+            &self.id
+        }
+
+        async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
+            Ok(self.instances.clone())
+        }
+
+        async fn get_services(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        async fn subscribe(
+            &self,
+            _service_name: &str,
+            callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        ) -> Result<SubscriptionToken> {
+            *self.callback.lock() = Some(callback);
+            Ok(SubscriptionToken::new())
+        }
+    }
+
+    /// 回归:同 id 源替换(add_client)后,旧客户端(如 Nacos dispose 超时后
+    /// 仍存活的 listener)的晚到推送必须被丢弃——身份校验缺失时,旧推送会
+    /// 覆盖新客户端刚写入的 cache 条目,实例稳定无新推送时数据永久停留在
+    /// 旧实例(流量打到已下线节点)。
+    #[tokio::test]
+    async fn test_late_push_from_replaced_client_discarded() {
+        let old_concrete = Arc::new(ManualPushClient {
+            id: "n1".to_string(),
+            instances: vec![inst("old", "test", 8080)],
+            callback: Mutex::new(None),
+        });
+        let old: Arc<dyn DiscoveryClient> = old_concrete.clone();
+        let composite = CompositeDiscoveryClient::new(vec![old]);
+
+        let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
+        let received_clone = received.clone();
+        composite
+            .subscribe(
+                "test",
+                Arc::new(move |insts| {
+                    received_clone.lock().push(insts);
+                }),
+            )
+            .await
+            .unwrap();
+
+        // 同 id 替换:新客户端首拉写入新实例
+        let new = ManualPushClient {
+            id: "n1".to_string(),
+            instances: vec![inst("new", "test", 8081)],
+            callback: Mutex::new(None),
+        };
+        composite.add_client(Arc::new(new)).await;
+
+        // 旧客户端手动推送旧实例:身份校验必须丢弃,合并结果保持新实例
+        let old_cb = old_concrete.callback.lock().clone();
+        old_cb.expect("旧客户端应已注册回调")(vec![inst("old", "test", 8080)]);
+        tokio::task::yield_now().await;
+
+        let got = received.lock();
+        let last = got.last().expect("应有合并回调");
+        assert!(
+            last.iter().any(|i| i.instance_id == "new"),
+            "合并结果应含新客户端实例,实际: {:?}",
+            last.iter()
+                .map(|i| i.instance_id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !last.iter().any(|i| i.instance_id == "old"),
+            "旧客户端的晚到推送必须被丢弃,实际: {:?}",
+            last.iter()
+                .map(|i| i.instance_id.as_str())
+                .collect::<Vec<_>>()
         );
     }
 
