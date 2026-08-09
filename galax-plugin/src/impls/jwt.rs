@@ -151,7 +151,7 @@ impl JwtPlugin {
                     // 快照剥离前的原始 query:同路由签名类插件(ApiSignature)
                     // 的验签材料是客户端实际发送的 query(见 GatewayCtx::original_query)。
                     ctx.original_query.get_or_insert_with(|| query.to_string());
-                    if let Some(filtered) = strip_query_param(query, name) {
+                    if let Some(filtered) = super::strip_query_keys(query, &[name.as_str()]) {
                         if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
                             session.req_header_mut().set_uri(new_uri);
                         }
@@ -365,25 +365,6 @@ fn extract_token(
 ///
 /// key 比较与认证侧同口径:两侧均对 key 做 percent_decode 后再比较,
 /// percent-encoded 参数名(如 `?to%6Ben=xxx`)在认证与剥离两侧行为一致。
-fn strip_query_param(query: &str, name: &str) -> Option<String> {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut removed_any = false;
-    for pair in query.split('&') {
-        let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-        let key = percent_decode(key);
-        if key == name {
-            removed_any = true;
-        } else if !pair.is_empty() {
-            kept.push(pair);
-        }
-    }
-    if removed_any {
-        Some(kept.join("&"))
-    } else {
-        None
-    }
-}
-
 /// 从 query string 中按名取值,并对值做 URL 解码(`+` -> 空格, `%xx` -> 字节)。
 /// JWT 的 base64url 字符集本身不含需编码的字符,但客户端按标准仍可能
 /// percent 编码整个 query 值,不解码会导致「签名明明合法却校验必失败」。
@@ -461,6 +442,7 @@ fn jwt_error_message(kind: &ErrorKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::impls::strip_query_keys;
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -582,12 +564,15 @@ mod tests {
     #[test]
     fn test_strip_query_param() {
         assert_eq!(
-            strip_query_param("token=abc&foo=bar%20baz", "token").as_deref(),
+            strip_query_keys("token=abc&foo=bar%20baz", &["token"]).as_deref(),
             Some("foo=bar%20baz"),
             "其余参数必须保留原始字节(不重编码)"
         );
-        assert_eq!(strip_query_param("foo=bar", "token"), None);
-        assert_eq!(strip_query_param("token=abc", "token").as_deref(), Some(""));
+        assert_eq!(strip_query_keys("foo=bar", &["token"]), None);
+        assert_eq!(
+            strip_query_keys("token=abc", &["token"]).as_deref(),
+            Some("")
+        );
     }
 
     /// 回归:query 凭证值须「先解码后 trim」(与 api_key 同口径)。

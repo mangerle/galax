@@ -183,30 +183,6 @@ fn parse_query_value<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
 /// key 比较与认证侧同口径(percent-decode 后比较):认证用 form_urlencoded
 /// 解码,若剥离侧按原始字节比较,`?api%5Fkey=secret` 能通过认证但剥离
 /// 不命中,凭证原样转发上游(安全边界分裂)。
-fn strip_query_params(query: &str, names: &[String]) -> Option<String> {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut removed_any = false;
-    for pair in query.split('&') {
-        // 单 pair 经 form_urlencoded 解码 key(与认证侧一致)
-        let decoded_key = url::form_urlencoded::parse(pair.as_bytes())
-            .next()
-            .map(|(k, _)| k.into_owned());
-        let matched = decoded_key
-            .as_deref()
-            .is_some_and(|k| names.iter().any(|n| n.as_str() == k));
-        if matched {
-            removed_any = true;
-        } else if !pair.is_empty() {
-            kept.push(pair);
-        }
-    }
-    if removed_any {
-        Some(kept.join("&"))
-    } else {
-        None
-    }
-}
-
 #[async_trait]
 impl GatewayPlugin for ApiKeyPlugin {
     fn name(&self) -> &str {
@@ -246,7 +222,14 @@ impl GatewayPlugin for ApiKeyPlugin {
                         // 的验签材料是客户端实际发送的 query,剥离后当前值已
                         // 缺失凭证参数(见 GatewayCtx::original_query)。
                         ctx.original_query.get_or_insert_with(|| query.to_string());
-                        if let Some(filtered) = strip_query_params(query, &self.query_names) {
+                        if let Some(filtered) = super::strip_query_keys(
+                            query,
+                            &self
+                                .query_names
+                                .iter()
+                                .map(|n| n.as_str())
+                                .collect::<Vec<_>>(),
+                        ) {
                             if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
                                 session.req_header_mut().set_uri(new_uri);
                             }
@@ -284,6 +267,7 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::impls::strip_query_keys;
 
     #[test]
     fn test_api_key_plugin_creation() {
@@ -322,23 +306,33 @@ mod tests {
     /// 且编码/解码往返无损。
     #[test]
     fn test_strip_query_params() {
-        let names = vec!["api_key".to_string(), "apikey".to_string()];
         // 其余参数必须保留原始字节(不整体重编码——重编码会改变签名类
         // 插件的验签材料)
         assert_eq!(
-            strip_query_params("api_key=secret&foo=bar%20baz", &names).as_deref(),
+            strip_query_keys("api_key=secret&foo=bar%20baz", &["api_key"]).as_deref(),
             Some("foo=bar%20baz")
         );
         // 无凭证参数:返回 None(调用方保持原 URI 零改动)
-        assert_eq!(strip_query_params("foo=bar", &names), None);
+        assert_eq!(strip_query_keys("foo=bar", &["api_key"]), None);
         // 全部被剔除:返回空串(调用方重建 URI 时去掉 '?')
         assert_eq!(
-            strip_query_params("api_key=secret", &names).as_deref(),
+            strip_query_keys("api_key=secret", &["api_key"]).as_deref(),
             Some("")
         );
         // 仅 key 匹配才剔除(值含 '=' 不误伤)
         assert_eq!(
-            strip_query_params("api_key=a=b&keep=1", &names).as_deref(),
+            strip_query_keys("api_key=a=b&keep=1", &["api_key"]).as_deref(),
+            Some("keep=1")
+        );
+        // 多凭证名:任一命中即剔除(ApiKey 支持多个 query 参数名)
+        assert_eq!(
+            strip_query_keys("api_key=secret&apikey=also&keep=1", &["api_key", "apikey"])
+                .as_deref(),
+            Some("keep=1")
+        );
+        // percent-encoded 参数名与认证侧同口径解码后比较
+        assert_eq!(
+            strip_query_keys("to%6Ben=xxx&keep=1", &["token"]).as_deref(),
             Some("keep=1")
         );
     }
