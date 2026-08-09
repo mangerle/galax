@@ -71,7 +71,10 @@ impl ApiKeyPlugin {
             if item.key.trim().is_empty() {
                 anyhow::bail!("ApiKey 配置中的 key 不能为空");
             }
-            key_map.insert(item.key, item.client_id);
+            // 配置 key 构建期 trim:认证侧对凭证值做 trim,配置侧带首尾空白
+            // (如从 YAML 粘贴)会与所有请求凭证静默失配(fail-closed 401),
+            // trim 后按规范化后的 key 建 map(与 BasicAuth username 同口径)。
+            key_map.insert(item.key.trim().to_string(), item.client_id);
         }
 
         let raw_headers = config
