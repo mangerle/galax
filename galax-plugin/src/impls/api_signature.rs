@@ -3,6 +3,7 @@ use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
 };
 use async_trait::async_trait;
+use dashmap::DashMap;
 use galax_common::url_util::hex_val;
 use hmac::{Hmac, Mac};
 use pingora::proxy::Session;
@@ -10,7 +11,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -18,6 +19,16 @@ type HmacSha256 = Hmac<Sha256>;
 /// 请求体需整体驻留内存,必须设上限防 OOM(超限直接 413 拒绝;路由侧
 /// BodySizeLimit 插件可在本插件之前按需限制更小的总大小)。
 const BODY_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
+
+/// 防重放缓存条目上限:超限触发清理(过期条目 + 最旧条目),保证缓存有界。
+/// 缓存只被「已验签通过的请求」填充,正常流量远达不到此上限;上限用于约束
+/// 持有密钥的异常客户端批量生成签名请求填充缓存的内存面。
+const REPLAY_CACHE_LIMIT: usize = 100_000;
+
+/// 防重放缓存条目:记录首次验签通过的时刻,用于窗口内重复检测。
+struct ReplayEntry {
+    first_seen: Instant,
+}
 
 fn require_header<'a>(
     headers: &'a http::HeaderMap,
@@ -120,6 +131,11 @@ pub struct ApiSignaturePlugin {
     app_secrets: HashMap<String, String>,
     // 是否强制带 body 的方法必须声明 X-Body-Sha256(默认 false,见配置注释)
     require_body_sha256: bool,
+    // 防重放缓存:(app_key|timestamp|signature) -> 首次验签时刻。
+    // 仅已验签通过的请求会入缓存;窗口内(clock_skew)重复发送即拒绝。
+    replay_cache: DashMap<String, ReplayEntry>,
+    // 防重放窗口,与 clock_skew_seconds 一致
+    replay_ttl: Duration,
 }
 
 impl ApiSignaturePlugin {
@@ -132,7 +148,66 @@ impl ApiSignaturePlugin {
             clock_skew_seconds,
             app_secrets,
             require_body_sha256,
+            replay_cache: DashMap::new(),
+            replay_ttl: Duration::from_secs(clock_skew_seconds),
         }
+    }
+
+    /// 防重放检查 + 记录(单次调用内完成「查重 → 拒绝或记录」)。
+    /// 返回 `true` 表示命中窗口内重放,调用方应拒绝。
+    ///
+    /// 缓存键含完整签名,只有验签通过的请求才会到达此处,攻击者无法用伪造
+    /// 请求预填缓存。查-插之间存在极窄并发窗口(两个完全相同的并发请求可能
+    /// 同时通过),属可接受的尽力而为——重放防护的威胁模型是「捕获后重放」,
+    /// 而非「同毫秒并发重复」。
+    fn check_and_record_replay(&self, key: &str, now: Instant) -> bool {
+        if let Some(seen) = self.replay_cache.get(key) {
+            if now.duration_since(seen.value().first_seen) < self.replay_ttl {
+                return true;
+            }
+        }
+        if self.replay_cache.len() >= REPLAY_CACHE_LIMIT {
+            // 超限先清理过期条目
+            self.replay_cache
+                .retain(|_, e| now.duration_since(e.first_seen) < self.replay_ttl);
+            if self.replay_cache.len() >= REPLAY_CACHE_LIMIT {
+                // 仍满:按首见时间淘汰最旧的一批(有界保护)
+                self.evict_oldest_replay();
+            }
+        }
+        self.replay_cache.insert(
+            key.to_string(),
+            ReplayEntry {
+                first_seen: now,
+            },
+        );
+        false
+    }
+
+    /// 淘汰防重放缓存中最旧的若干条目(超限保护):收集全量候选按首见时间
+    /// 排序,淘汰最旧的一批。仅在缓存被异常大量合法签名请求填满时触发,
+    /// 频率极低,全量排序开销可接受。
+    fn evict_oldest_replay(&self) {
+        let mut candidates: Vec<(String, Instant)> = self
+            .replay_cache
+            .iter()
+            .map(|e| (e.key().clone(), e.value().first_seen))
+            .collect();
+        candidates.sort_unstable_by_key(|(_, t)| *t);
+        let excess = self.replay_cache.len().saturating_sub(REPLAY_CACHE_LIMIT);
+        let to_evict: Vec<String> = candidates
+            .into_iter()
+            .take(excess.max(1))
+            .map(|(k, _)| k)
+            .collect();
+        for k in &to_evict {
+            self.replay_cache.remove(k);
+        }
+        log::warn!(
+            "ApiSignature 防重放缓存超限,淘汰 {} 条最旧记录(当前 {} 条)",
+            to_evict.len(),
+            self.replay_cache.len()
+        );
     }
 }
 
@@ -249,6 +324,21 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 401,
                 "Unauthorized",
                 "API 签名验证不通过",
+            ));
+        }
+
+        // 6.5 防重放:同一 (app_key, timestamp, signature) 在时钟偏差窗口内只放行
+        // 一次。旧实现只做时间戳新鲜度校验,捕获一次有效签名请求即可在窗口内
+        // 任意重放(对写接口等于重复执行同一笔操作)。缓存键含完整签名——只有
+        // 验签通过的请求才入缓存,攻击者无法用伪造请求预填;客户端重试须换新
+        // 时间戳重新签名(与常见云厂商签名协议一致)。
+        let replay_key = format!("{app_key}\n{timestamp_str}\n{signature}");
+        if self.check_and_record_replay(&replay_key, Instant::now()) {
+            log::warn!("ApiSignature 插件拦截: 检测到窗口内重放请求 [app_key={}]", app_key);
+            return Ok(PluginAction::reject(
+                401,
+                "Unauthorized",
+                "检测到请求重放,请重新计算时间戳与签名后重试",
             ));
         }
 
