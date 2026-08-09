@@ -65,6 +65,30 @@ where
     }
 }
 
+/// 宽松的 metadata 反序列化:非字符串标量(数字/布尔,部分注册实例会发布)
+/// 转为其字符串表示,复杂值(嵌套对象/数组)丢弃。
+///
+/// 旧实现直接 `HashMap<String, String>`:任一实例的 metadata 含数字/布尔值
+/// 即导致整个响应解析失败——该轮全量拉取失败、实例表停留旧值、多 URL 时
+/// 无谓 failover 到备用节点,一个实例拖垮整个注册表视图。
+fn deserialize_lenient_metadata<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let map = HashMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(map
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            serde_json::Value::String(s) => Some((k, s)),
+            serde_json::Value::Number(n) => Some((k, n.to_string())),
+            serde_json::Value::Bool(b) => Some((k, b.to_string())),
+            _ => None,
+        })
+        .collect())
+}
+
 #[derive(Debug, Deserialize)]
 struct EurekaApplication {
     name: String,
@@ -88,7 +112,7 @@ struct EurekaInstance {
     #[serde(rename = "securePort", default)]
     secure_port: Option<EurekaPortSpec>,
     status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_metadata")]
     metadata: HashMap<String, String>,
 }
 
@@ -673,6 +697,45 @@ mod tests {
         let insts = map.get("secure-service").expect("应解析出 secure-service");
         assert_eq!(insts.len(), 1);
         assert_eq!(insts[0].port, 8443);
+    }
+
+    /// 回归:实例 metadata 含非字符串值(数字/布尔)时,整轮解析不得失败——
+    /// 旧实现 `HashMap<String, String>` 严格反序列化,一个实例拖垮整个注册表视图。
+    #[test]
+    fn test_parse_eureka_lenient_metadata() {
+        let json_data = r#"{
+            "applications": {
+                "apps_hashcode": "UP_1_DOWN_0_",
+                "application": {
+                    "name": "MIXED-SERVICE",
+                    "instance": {
+                        "instanceId": "192.168.1.40:mixed-service:7070",
+                        "ipAddr": "192.168.1.40",
+                        "port": { "$": 7070, "@enabled": "true" },
+                        "status": "UP",
+                        "metadata": {
+                            "version": "1.0",
+                            "weight": 150,
+                            "canary": true,
+                            "nested": { "k": "v" },
+                            "list": [1, 2]
+                        }
+                    }
+                }
+            }
+        }"#;
+
+        let (_, map) = parse_eureka_json(json_data).expect("含非字符串 metadata 也应解析成功");
+        let insts = map.get("mixed-service").expect("应解析出 mixed-service");
+        assert_eq!(insts.len(), 1);
+        let metadata = &insts[0].metadata;
+        assert_eq!(metadata.get("version").map(|s| s.as_str()), Some("1.0"));
+        assert_eq!(metadata.get("weight").map(|s| s.as_str()), Some("150"));
+        assert_eq!(metadata.get("canary").map(|s| s.as_str()), Some("true"));
+        assert!(
+            !metadata.contains_key("nested") && !metadata.contains_key("list"),
+            "嵌套对象/数组应被丢弃"
+        );
     }
 
     #[test]
