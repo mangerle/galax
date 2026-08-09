@@ -282,6 +282,17 @@ impl GatewayPluginWithConfig for CorsPlugin {
     type Config = CorsConfig;
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        // `*` 与 allow_credentials 是危险组合:resolve_allowed_origin 会把任意 Origin
+        // 原样回显并携带 Access-Control-Allow-Credentials: true(规范禁止通配符+凭据,
+        // 只能回显具体 origin),等于任何站点都能带凭据读取网关响应——cookie/JWT 类
+        // 跨域 API 直接暴露。构建期拒绝,要求运维显式枚举来源域名。
+        if config.allow_credentials == Some(true)
+            && config.allow_origins.iter().any(|o| o == "*")
+        {
+            anyhow::bail!(
+                "Cors 插件配置非法:allow_origins 含通配符 * 时不允许同时开启 allow_credentials,请显式枚举来源域名"
+            );
+        }
         Ok(Arc::new(CorsPlugin::new(
             config.allow_origins,
             config.allow_methods,
