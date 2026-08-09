@@ -270,6 +270,20 @@ impl DiscoveryClient for DnsDiscoveryClient {
         service_name: &str,
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
     ) -> Result<SubscriptionToken> {
+        // 本源只服务一个 service_name(DNS 域名与服务名一一对应,get_instances/
+        // get_services 均按此守卫):其他服务名的订阅必须拒绝,否则后台任务
+        // 通知路径会把这些订阅者的回调也广播上本域名的实例(跨服务实例污染,
+        // 见后台任务的通知收集逻辑)——composite 对每个子客户端都注册每个
+        // 被引用服务的订阅,不设防会把「order」的订阅注册到「my-api」的
+        // DNS 源上,域名 IP 变更时 order 的 LB 池混入 my-api 的实例。
+        if service_name != self.service_name {
+            return Err(anyhow::anyhow!(
+                "DNS 源 [id={}] 仅服务 [service={}],拒绝服务名 [{}] 的订阅",
+                self.id,
+                self.service_name,
+                service_name
+            ));
+        }
         let token = SubscriptionToken::new();
         let mut subs = self.subscribers.lock().await;
         subs.entry(service_name.to_string())
@@ -393,6 +407,30 @@ mod tests {
         .await;
         let svcs = client.get_services().await.unwrap();
         assert_eq!(svcs, vec!["my-api".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn subscribe_rejects_foreign_service_name() {
+        // 回归:跨服务实例污染——本源只服务自身 service_name,composite 对每个
+        // 子客户端注册每个被引用服务的订阅;不设防时「order」的订阅会登记在
+        // 「my-api」的 DNS 源上,域名 IP 变更会把 my-api 实例广播给 order 的 LB。
+        let client = DnsDiscoveryClient::new(
+            "d1".to_string(),
+            "my-api".to_string(),
+            "localhost".to_string(),
+            Some(8080),
+            0,
+            "ipv4".to_string(),
+        )
+        .await;
+        let err = client
+            .subscribe("order", Arc::new(|_| {}))
+            .await
+            .expect_err("非本源服务的订阅必须拒绝");
+        assert!(
+            format!("{err}").contains("my-api"),
+            "错误应指明本源服务名,实际: {err}"
+        );
     }
 
     #[tokio::test]
