@@ -34,6 +34,18 @@ pub async fn create_domain(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DomainPayload>,
 ) -> impl IntoResponse {
+    // 未知协议串显式拒绝,不再静默降级为 HTTP(与 update_service_config 的修复
+    // 一致):"HTTPS"/"Http "/笔误等都会让域名意外失去 TLS 强制,且保存时不报错、
+    // 线上 HTTPS 悄然变明文。仅接受 http/https 两个精确值。
+    match payload.protocol.as_str() {
+        "http" | "https" => {}
+        other => {
+            return bad_request(format!(
+                "未知的 protocol 值 [{}],仅支持 http/https",
+                other
+            ));
+        }
+    }
     let https_mode = if payload.protocol == "https" {
         if payload.must_https {
             galax_config::HttpsMode::Force
