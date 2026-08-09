@@ -412,15 +412,25 @@ impl McpControlPlane {
                     }
                 }
                 _ = tokio::time::sleep(ping_interval) => {
-                    if last_active.elapsed() >= idle_timeout {
+                    let elapsed = last_active.elapsed();
+                    if elapsed >= idle_timeout {
                         // debug 而非 info:高并发 SSE 场景下断连日志会刷屏
                         log::debug!("SSE 会话 [id={session_id}] 超过 30 分钟无业务数据交互，已自动关闭连接并清理资源");
                         break;
                     }
-                    // 关键修复:保活使用 SSE 标准注释帧 (: ping\r\n\r\n),避免触发客户端 onmessage 造成 JSON 解析报错
-                    let ping = galax_mcp::SseEvent::new_comment(&session_id, "ping");
-                    if session.write_response_body(Some(bytes::Bytes::from(ping.to_bytes())), false).await.is_err() {
-                        break;
+                    // 仅当确实空闲(15s 内无业务事件)才发保活帧:事件频繁流动时连接
+                    // 本就活跃,空刷 :ping 是浪费(旧实现无脑每 15s 写一帧)。
+                    if elapsed >= ping_interval {
+                        // 保活使用 SSE 标准注释帧 (: ping\r\n\r\n),避免触发客户端
+                        // onmessage 造成 JSON 解析报错
+                        let ping = galax_mcp::SseEvent::new_comment(&session_id, "ping");
+                        if session
+                            .write_response_body(Some(bytes::Bytes::from(ping.to_bytes())), false)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
