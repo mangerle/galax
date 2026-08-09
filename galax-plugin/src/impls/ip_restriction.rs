@@ -115,40 +115,17 @@ impl GatewayPlugin for IpRestrictionPlugin {
         session: &mut Session,
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let client_ip = if self.trust_x_forwarded_for {
-            // 仅显式开启信任时读取代理头:X-Forwarded-For 形如
-            // "client, proxy1, proxy2",取第一个即真实客户端。
-            // 未开启信任时(默认)取 TCP 直连地址,客户端无法伪造绕过。
-            let headers = &session.req_header().headers;
-            let forwarded = headers
-                .get("X-Forwarded-For")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .map(str::trim)
-                .and_then(|s| s.parse::<std::net::IpAddr>().ok());
-            let real_ip = headers
-                .get("X-Real-IP")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok());
-            forwarded.or(real_ip).or_else(|| {
-                session
-                    .client_addr()
-                    .and_then(|a| a.as_inet())
-                    .map(|a| a.ip())
-            })
-        } else {
-            session
-                .client_addr()
-                .and_then(|a| a.as_inet())
-                .map(|a| a.ip())
-        };
-        let client_ip = match client_ip {
-            Some(ip) => ip,
-            None => {
-                log::warn!("IPRestriction 插件拦截: 无法获取客户端 IP");
-                return Ok(PluginAction::reject(403, "Forbidden", "无法验证客户端 IP"));
-            }
-        };
+        // 共享实现(与 rate_limit 的 KeySpec::Ip 同口径,见 impls/client_ip.rs):
+        // 仅显式开启信任时读取代理头(X-Forwarded-For 首个 IP / X-Real-IP),
+        // 否则取 TCP 直连地址,客户端无法伪造绕过。
+        let client_ip =
+            match crate::impls::client_ip::resolve_client_ip(session, self.trust_x_forwarded_for) {
+                Some(ip) => ip,
+                None => {
+                    log::warn!("IPRestriction 插件拦截: 无法获取客户端 IP");
+                    return Ok(PluginAction::reject(403, "Forbidden", "无法验证客户端 IP"));
+                }
+            };
 
         // 1. 优先检查黑名单
         if let Some(deny_list) = &self.deny_list {

@@ -10,6 +10,7 @@ pub mod basic_auth;
 pub mod body_size_limit;
 pub mod canary_split;
 pub mod circuit_breaker;
+pub(crate) mod client_ip;
 pub mod cors;
 pub mod fault_injection;
 pub mod gray_release;

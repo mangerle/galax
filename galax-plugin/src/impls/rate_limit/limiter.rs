@@ -91,32 +91,19 @@ impl KeySpec {
                 trust_x_forwarded_for,
             } => {
                 // 仅在显式开启信任时才读取代理头(见枚举文档:默认不信任,防伪造绕过)。
-                if *trust_x_forwarded_for {
-                    let headers = &session.req_header().headers;
-                    // X-Forwarded-For 形如 "client, proxy1, proxy2"，取第一个即真实客户端
-                    if let Some(xff) = headers.get("X-Forwarded-For").and_then(|v| v.to_str().ok())
-                        && let Some(first) = xff.split(',').next()
-                    {
-                        let ip = first.trim();
-                        if !ip.is_empty() {
-                            return Cow::Borrowed(ip); // 直接借用请求头，零堆分配
-                        }
-                    }
-                    if let Some(real_ip) = headers.get("X-Real-IP").and_then(|v| v.to_str().ok()) {
-                        let ip = real_ip.trim();
-                        if !ip.is_empty() {
-                            return Cow::Borrowed(ip); // 直接借用请求头，零堆分配
-                        }
-                    }
+                // 共享实现校验代理头为合法 IP:垃圾 XFF 值(攻击者随机字符串)
+                // 此前直接作为限流 key,轮换值即可绕过单桶配额;校验后回落
+                // 真实 IP 桶,配额按真实客户端生效。IP 需格式化为字符串作为
+                // key(直连路径原本即需 to_string,代理头路径由零分配借用
+                // 变为一次分配,换取与 ip_restriction 的口径一致)。
+                if let Some(ip) =
+                    crate::impls::client_ip::resolve_client_ip(session, *trust_x_forwarded_for)
+                {
+                    return Cow::Owned(ip.to_string());
                 }
-                // 回落到 TCP 直连地址的纯 IP 部分。
-                // Pingora 的 SocketAddr 是 Inet/Unix 枚举，as_inet 取出标准库 IP 套接字。
-                // inet.ip().to_string() 必须格式化为新字符串，此处无法避免堆分配。
-                session
-                    .client_addr()
-                    .and_then(|addr| addr.as_inet())
-                    .map(|inet| Cow::Owned(inet.ip().to_string()))
-                    .unwrap_or(Cow::Borrowed("unknown"))
+                // 直连地址不可用(非 IP 套接字)且无有效代理头:静态占位值,
+                // 失败请求归并同一桶统一计数,避免空 key 击穿。
+                Cow::Borrowed("unknown")
             }
             KeySpec::Header { name } => session
                 .req_header()
