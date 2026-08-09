@@ -33,7 +33,14 @@ impl ResponseBuilder {
 
         let ct_lower = content_type.unwrap_or("").to_lowercase();
         let block = if ct_lower.starts_with("image/") {
-            let mime = if ct_lower.contains("png") {
+            // SVG 是文本/XML 而非栅格位图:走文本分支,让 LLM 直接读 XML。
+            // 旧实现落入下方 "image/png" 兜底,base64 标错 MIME,LLM 拿到无法
+            // 渲染的损坏图片(图表类 API 常见返回 image/svg+xml)。
+            if ct_lower.contains("svg") {
+                let text = String::from_utf8_lossy(body).into_owned();
+                ContentBlock::text(text)
+            } else {
+                let mime = if ct_lower.contains("png") {
                 "image/png"
             } else if ct_lower.contains("jpeg") || ct_lower.contains("jpg") {
                 "image/jpeg"
@@ -44,8 +51,9 @@ impl ResponseBuilder {
             } else {
                 "image/png"
             };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(body);
-            ContentBlock::image(b64, mime)
+                let b64 = base64::engine::general_purpose::STANDARD.encode(body);
+                ContentBlock::image(b64, mime)
+            }
         } else {
             let is_text = if !ct_lower.is_empty() {
                 ct_lower.contains("text/")
