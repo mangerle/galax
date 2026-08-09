@@ -194,8 +194,7 @@ impl GatewayPlugin for JwtPlugin {
         let mut last_msg: Option<String> = None;
         for (token, source) in &candidates {
             if self.inject_claims.is_empty() {
-                match decode::<serde::de::IgnoredAny>(token, &self.decoding_key, &self.validation)
-                {
+                match decode::<serde::de::IgnoredAny>(token, &self.decoding_key, &self.validation) {
                     Ok(_) => {
                         self.strip_credentials(session, ctx, source);
                         return Ok(PluginAction::Continue);
@@ -210,8 +209,7 @@ impl GatewayPlugin for JwtPlugin {
 
                         // 3. 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
                         for (claim_name, header_name) in &self.inject_claims {
-                            let Some(value) =
-                                claims.get(claim_name).and_then(claim_to_string)
+                            let Some(value) = claims.get(claim_name).and_then(claim_to_string)
                             else {
                                 continue;
                             };

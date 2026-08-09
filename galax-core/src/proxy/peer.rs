@@ -215,15 +215,13 @@ impl Gateway {
         };
 
         if let Some(old_inst) = ctx.target_instance.take() {
-            let _ = old_inst.active_conns.fetch_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |x| Some(x.saturating_sub(1)),
-            );
+            let _ = old_inst
+                .active_conns
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+                    Some(x.saturating_sub(1))
+                });
         }
-        instance
-            .active_conns
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        instance.active_conns.fetch_add(1, Ordering::Relaxed);
         ctx.target_instance = Some(instance.clone());
 
         Ok((instance.ip.clone(), port, sni, protocol))
@@ -278,7 +276,7 @@ impl Gateway {
             // 显式超时:慢 DNS 不再无限挂起请求槽(系统 resolver 最坏阻塞
             // 到 OS 超时,数秒到数十秒不等)。
             let lookup = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                Duration::from_secs(5),
                 tokio::net::lookup_host((domain.as_str(), port)),
             )
             .await

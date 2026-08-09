@@ -13,7 +13,7 @@ struct FrontendAssets;
 
 // 编译期嵌入网页的 fallback 处理器
 #[cfg(feature = "embed")]
-async fn fallback_embed_handler(req: axum::http::Request<axum::body::Body>) -> impl IntoResponse {
+async fn fallback_embed_handler(req: http::Request<axum::body::Body>) -> impl IntoResponse {
     let path = req.uri().path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
 
@@ -21,14 +21,14 @@ async fn fallback_embed_handler(req: axum::http::Request<axum::body::Body>) -> i
         Some(content) => {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
             (
-                [(axum::http::header::CONTENT_TYPE, mime.as_ref())],
+                [(http::header::CONTENT_TYPE, mime.as_ref())],
                 content.data.into_owned(),
             )
                 .into_response()
         }
         None => match FrontendAssets::get("index.html") {
             Some(index_content) => (
-                [(axum::http::header::CONTENT_TYPE, "text/html")],
+                [(http::header::CONTENT_TYPE, "text/html")],
                 index_content.data.into_owned(),
             )
                 .into_response(),

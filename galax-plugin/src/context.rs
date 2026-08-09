@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 /// 请求处理上下文，用于在 Pingora 代理周期的不同阶段传递路由与负载均衡状态。
 ///
-/// 本类型定义在 `galax-plugin` crate(而非 `galax-core`),使 [`GatewayPlugin`](crate::GatewayPlugin)
+/// 本类型定义在 `galax-plugin` crate(而非 `galax-core`),使 [`GatewayPlugin`](GatewayPlugin)
 /// trait 的回调方法可直接以 `&mut GatewayCtx` 入参,在阶段间共享请求级状态(如请求起始时刻、
 /// 上游响应码),无需借助请求头等带外通道传递。`galax-core` 通过 re-export 复用本类型
 /// 作为其 `ProxyHttp::CTX`。
@@ -48,7 +48,7 @@ pub struct GatewayCtx {
     /// 通用协议扩展状态(如 MCP 传输状态)。在网关转发链各切面间解耦传递。
     pub protocol_state: Option<Box<dyn std::any::Any + Send + Sync>>,
     /// 已读取的下游请求体字节数(请求级),供 body 大小限制插件在
-    /// [`request_body_filter`](crate::GatewayPlugin::request_body_filter) 流式累计。
+    /// [`request_body_filter`](GatewayPlugin::request_body_filter) 流式累计。
     pub request_body_bytes: u64,
     /// ApiSignature 等插件的流式请求体哈希器:声明了 `X-Body-Sha256` 时在
     /// `request_filter` 初始化,`request_body_filter` 逐块更新,结束块时校验摘要。
@@ -60,7 +60,7 @@ pub struct GatewayCtx {
     /// 保持 None(零额外分配)。
     pub request_body_buffer: Option<Vec<u8>>,
     /// 已读取的上游响应体字节数(请求级),供 body 大小限制插件在
-    /// [`response_body_filter`](crate::GatewayPlugin::response_body_filter) 流式累计。
+    /// [`response_body_filter`](GatewayPlugin::response_body_filter) 流式累计。
     pub response_body_bytes: u64,
 
     /// 路由内置 URI 改写(strip_prefix/strip_index)前的原始路径。

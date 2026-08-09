@@ -179,12 +179,8 @@ impl ApiSignaturePlugin {
                 self.evict_oldest_replay();
             }
         }
-        self.replay_cache.insert(
-            key.to_string(),
-            ReplayEntry {
-                first_seen: now,
-            },
-        );
+        self.replay_cache
+            .insert(key.to_string(), ReplayEntry { first_seen: now });
         false
     }
 
@@ -338,7 +334,10 @@ impl GatewayPlugin for ApiSignaturePlugin {
         // 时间戳重新签名(与常见云厂商签名协议一致)。
         let replay_key = format!("{app_key}\n{timestamp_str}\n{signature}");
         if self.check_and_record_replay(&replay_key, Instant::now()) {
-            log::warn!("ApiSignature 插件拦截: 检测到窗口内重放请求 [app_key={}]", app_key);
+            log::warn!(
+                "ApiSignature 插件拦截: 检测到窗口内重放请求 [app_key={}]",
+                app_key
+            );
             return Ok(PluginAction::reject(
                 401,
                 "Unauthorized",
@@ -368,7 +367,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
         // 8. 客户端声明了 X-Body-Sha256:初始化流式哈希器,
         //    在 request_body_filter 结束块时校验实际请求体摘要一致。
         if body_sha256.is_some() {
-            ctx.request_body_hasher = Some(sha2::Sha256::new());
+            ctx.request_body_hasher = Some(Sha256::new());
         }
 
         Ok(PluginAction::Continue)

@@ -116,7 +116,7 @@ impl GatewayPlugin for BodySizeLimitPlugin {
                 // ctx.upstream_status 记录指标),此处填 0 表示占位无意义。
                 return Ok(PluginAction::ShortCircuit {
                     status: 0,
-                    body: std::sync::Arc::from(""),
+                    body: Arc::from(""),
                     headers: None,
                 });
             }

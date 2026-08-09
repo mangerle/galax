@@ -41,16 +41,16 @@ impl ResponseBuilder {
                 ContentBlock::text(text)
             } else {
                 let mime = if ct_lower.contains("png") {
-                "image/png"
-            } else if ct_lower.contains("jpeg") || ct_lower.contains("jpg") {
-                "image/jpeg"
-            } else if ct_lower.contains("gif") {
-                "image/gif"
-            } else if ct_lower.contains("webp") {
-                "image/webp"
-            } else {
-                "image/png"
-            };
+                    "image/png"
+                } else if ct_lower.contains("jpeg") || ct_lower.contains("jpg") {
+                    "image/jpeg"
+                } else if ct_lower.contains("gif") {
+                    "image/gif"
+                } else if ct_lower.contains("webp") {
+                    "image/webp"
+                } else {
+                    "image/png"
+                };
                 let b64 = base64::engine::general_purpose::STANDARD.encode(body);
                 ContentBlock::image(b64, mime)
             }

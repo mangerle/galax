@@ -195,20 +195,17 @@ impl FileConfigStore {
                 let mut last_content: Option<String> = initial_content;
 
                 for res in raw_rx {
-                    let events = match res {
-                        Ok(ev) => ev,
-                        Err(errs) => {
-                            // inotify 队列溢出(IN_Q_OVERFLOW):事件已丢失,不能
-                            // 只记日志跳过——丢失的变更可能永远不会再有事件触发,
-                            // 数据面停留在旧配置且无任何收敛信号。以空事件列表
-                            // 落入下方统一重扫路径(内容级去重仍生效,无变化不误报)。
-                            log::error!(
-                                "动态配置文件监听事件异常(疑似 inotify 队列溢出,强制重扫): {:?}",
-                                errs
-                            );
-                            Vec::new()
-                        }
-                    };
+                    let events = res.unwrap_or_else(|errs| {
+                        // inotify 队列溢出(IN_Q_OVERFLOW):事件已丢失,不能
+                        // 只记日志跳过——丢失的变更可能永远不会再有事件触发,
+                        // 数据面停留在旧配置且无任何收敛信号。以空事件列表
+                        // 落入下方统一重扫路径(内容级去重仍生效,无变化不误报)。
+                        log::error!(
+                            "动态配置文件监听事件异常(疑似 inotify 队列溢出,强制重扫): {:?}",
+                            errs
+                        );
+                        Vec::new()
+                    });
 
                     log::debug!(
                         "检测到父目录 [parent={:?}] 发生变更，尝试重新扫描 (event paths: {:?})",
@@ -311,7 +308,7 @@ impl ConfigStore for FileConfigStore {
         config.validate().context("修改后配置语义校验失败")?;
         let path = self.path.clone();
         let cache = self.initial_cache.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        tokio::task::spawn_blocking(move || -> Result<()> {
             let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
             // 写入前清空初始缓存:缓存仅在 new -> 首次 load_config(无写操作)间有效。
             // 任何写操作使文件内容变化,下次 load_config 必须重读权威内容,不能用旧缓存。
@@ -589,7 +586,7 @@ services:
             "concurrent",
             "routes: []\nglobal_plugins: []\nservices: {}\n",
         );
-        let store = std::sync::Arc::new(store);
+        let store = Arc::new(store);
 
         let mut handles = Vec::new();
         for i in 0..20 {
@@ -622,7 +619,7 @@ services:
         );
 
         // 首次 load_config 之前外部改写文件(watcher 未建立订阅,事件会被丢弃)
-        std::fs::write(
+        fs::write(
             &path,
             "routes:\n  - id: b\n    uri: lb://b\n    predicates: {}\nglobal_plugins: []\nservices: {}\n",
         )

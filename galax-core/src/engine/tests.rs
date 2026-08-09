@@ -42,7 +42,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         timeout: None,
     }];
 
-    let registry = galax_router::RouteRegistry::new(routes).unwrap();
+    let registry = RouteRegistry::new(routes).unwrap();
     let global_plugins = vec![PluginDefinition {
         name: "RateLimit".to_string(),
         order: 100,
@@ -80,7 +80,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
         timeout: None,
     }];
 
-    let registry = galax_router::RouteRegistry::new(routes).unwrap();
+    let registry = RouteRegistry::new(routes).unwrap();
     // fail-closed:未知插件必须让整体构建失败,由调用方保留旧 state。
     // 若静默跳过,安全插件(鉴权等)构建失败会变成无鉴权放行。
     // Arc<dyn GatewayPlugin> 无 Debug,不能用 unwrap_err
@@ -112,7 +112,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
         timeout: None,
     });
 
-    let mut discovered = std::collections::HashSet::new();
+    let mut discovered = HashSet::new();
     discovered.insert("user-service".to_string());
     discovered.insert("order-service".to_string());
 
@@ -150,7 +150,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
         },
     );
 
-    let mut discovered = std::collections::HashSet::new();
+    let mut discovered = HashSet::new();
     discovered.insert("secure-svc".to_string());
 
     let merged = merge_routes(&base, &discovered);
@@ -343,7 +343,7 @@ fn test_mcp_route_generation_and_plugins() {
         },
     });
 
-    let merged = merge_routes(&base, &std::collections::HashSet::new());
+    let merged = merge_routes(&base, &HashSet::new());
     let mcp_route = merged
         .iter()
         .find(|r| r.id == MCP_ROUTE_ID)
@@ -398,7 +398,7 @@ async fn test_full_reload_syncs_discovery_sources() {
     lb.set_discovery_client(composite.clone());
 
     let config = DynamicConfig {
-        discovery_sources: vec![galax_common::DiscoveryConfig::Static {
+        discovery_sources: vec![DiscoveryConfig::Static {
             id: "s1".to_string(),
             services: HashMap::from([("svc-a".to_string(), vec![inst(18081)])]),
         }],
@@ -417,7 +417,7 @@ async fn test_full_reload_syncs_discovery_sources() {
     // MySQL 源语义:任何变更广播 FullReload,发现源应随之全量同步
     // (回归:旧实现增量路径不调用 sync_discovery_sources,运行期发现源变更永不生效)
     let mut config_v2 = config.clone();
-    config_v2.discovery_sources = vec![galax_common::DiscoveryConfig::Static {
+    config_v2.discovery_sources = vec![DiscoveryConfig::Static {
         id: "s2".to_string(),
         services: HashMap::from([("svc-b".to_string(), vec![inst(18082)])]),
     }];
@@ -440,11 +440,11 @@ async fn test_full_reload_syncs_discovery_sources() {
     // 更新后新客户端必须生效(旧 bug 跳过更新时,Static 源仍返回旧实例)。
     let mut config_v3 = config_v2.clone();
     config_v3.discovery_sources = vec![
-        galax_common::DiscoveryConfig::Static {
+        DiscoveryConfig::Static {
             id: "s2".to_string(),
             services: HashMap::from([("svc-b".to_string(), vec![inst(18099)])]),
         },
-        galax_common::DiscoveryConfig::Static {
+        DiscoveryConfig::Static {
             id: "s3".to_string(),
             services: HashMap::from([("svc-c".to_string(), vec![inst(18083)])]),
         },

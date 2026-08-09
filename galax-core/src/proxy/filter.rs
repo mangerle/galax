@@ -115,7 +115,7 @@ impl Gateway {
                         // 注册表必然含 MCP catch-all 路由):直接 return Ok(true)
                         // 等于"响应已完成"却什么都没写,客户端无响应挂死。
                         None => {
-                            let err = crate::GatewayErrorResponse::new_json(
+                            let err = GatewayErrorResponse::new_json(
                                 None,
                                 "Not Found",
                                 "MCP 聚合路由未注册",

@@ -218,11 +218,11 @@ impl SessionRegistry {
         if let Some(tx) = self.sessions.get(session_id) {
             if let Err(e) = tx.value().in_tx.try_send(event) {
                 match e {
-                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    mpsc::error::TrySendError::Full(_) => {
                         // debug 而非 warn:积压期间每个事件都刷一条 warn 会日志风暴
                         log::debug!("SSE 会话 [{session_id}] 通道积压已满,事件已丢弃");
                     }
-                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    mpsc::error::TrySendError::Closed(_) => {
                         log::debug!("SSE 会话 [{session_id}] 通道已关闭,推送取消");
                     }
                 }

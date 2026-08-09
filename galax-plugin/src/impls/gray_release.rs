@@ -34,10 +34,6 @@ impl GatewayPlugin for GrayReleasePlugin {
         "GrayRelease"
     }
 
-    fn has_upstream_peer_filter(&self) -> bool {
-        true
-    }
-
     async fn upstream_peer_filter(
         &self,
         session: &mut Session,
@@ -78,6 +74,10 @@ impl GatewayPlugin for GrayReleasePlugin {
         }
         Ok(())
     }
+
+    fn has_upstream_peer_filter(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Deserialize)]
@@ -92,10 +92,8 @@ pub struct GrayReleaseConfig {
 impl GatewayPluginWithConfig for GrayReleasePlugin {
     type Config = GrayReleaseConfig;
 
-    fn create_with_config(
-        config: Self::Config,
-    ) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
-        Ok(std::sync::Arc::new(GrayReleasePlugin::new(
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(GrayReleasePlugin::new(
             config.header_name,
             config.meta_key,
             config.auto_fallback,

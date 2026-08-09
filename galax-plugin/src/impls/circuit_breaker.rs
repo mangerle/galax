@@ -102,6 +102,28 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         Ok(PluginAction::Continue)
     }
 
+    /// fail_to_proxy 阶段:连接拒绝/超时等未产生响应的错误同样计入失败。
+    /// 否则上游整体宕机(连接层故障)时熔断器统计不到失败,无法 Open,
+    /// 每次请求都直连死上游;HalfOpen 探测连接失败也只能靠超时回退。
+    ///
+    /// 调用侧(core)已保证本回调只在「上游从未响应且错误源在上游侧」时触发
+    /// (见 handle_fail_to_proxy),此处仅需区分探测与非探测请求的响应归属。
+    async fn on_proxy_error(&self, ctx: &mut GatewayCtx) -> anyhow::Result<()> {
+        let duration_ms = ctx
+            .upstream_start
+            .or(ctx.request_start)
+            .map(|start| start.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let mut rt = self.runtime.lock();
+        rt.on_response(
+            true,
+            duration_ms,
+            Instant::now(),
+            ctx.breaker_probe_started_at,
+        );
+        Ok(())
+    }
+
     async fn response_filter(
         &self,
         _session: &mut Session,
@@ -132,28 +154,6 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             );
         }
 
-        Ok(())
-    }
-
-    /// fail_to_proxy 阶段:连接拒绝/超时等未产生响应的错误同样计入失败。
-    /// 否则上游整体宕机(连接层故障)时熔断器统计不到失败,无法 Open,
-    /// 每次请求都直连死上游;HalfOpen 探测连接失败也只能靠超时回退。
-    ///
-    /// 调用侧(core)已保证本回调只在「上游从未响应且错误源在上游侧」时触发
-    /// (见 handle_fail_to_proxy),此处仅需区分探测与非探测请求的响应归属。
-    async fn on_proxy_error(&self, ctx: &mut GatewayCtx) -> anyhow::Result<()> {
-        let duration_ms = ctx
-            .upstream_start
-            .or(ctx.request_start)
-            .map(|start| start.elapsed().as_millis() as u64)
-            .unwrap_or(0);
-        let mut rt = self.runtime.lock();
-        rt.on_response(
-            true,
-            duration_ms,
-            Instant::now(),
-            ctx.breaker_probe_started_at,
-        );
         Ok(())
     }
 

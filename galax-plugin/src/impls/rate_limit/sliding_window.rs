@@ -60,7 +60,7 @@ impl SlidingWindowLimiter {
         // 不再被静默缩短为 16ms(旧实现 floor 除法在 16-31ms 区间偏差最高 ~48%)。
         let bucket_width_ms = 1u64.max(window_ms.div_ceil(NUM_BUCKETS as u64));
         let effective_buckets =
-            (window_ms.div_ceil(bucket_width_ms)).min(NUM_BUCKETS as u64) as usize;
+            window_ms.div_ceil(bucket_width_ms).min(NUM_BUCKETS as u64) as usize;
 
         Self {
             window,

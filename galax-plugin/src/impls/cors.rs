@@ -23,7 +23,7 @@ const CORS_RESPONSE_HEADERS: &[&str] = &[
 
 /// 剥离上游响应中的全部 CORS 头(Origin 不被允许时调用)。
 /// 独立成函数以便单测覆盖剥离面(构造 Session 成本高,response_filter 不易直接测)。
-fn strip_cors_headers(headers: &mut pingora::http::ResponseHeader) {
+fn strip_cors_headers(headers: &mut ResponseHeader) {
     for name in CORS_RESPONSE_HEADERS {
         headers.remove_header(*name);
     }
@@ -179,7 +179,7 @@ impl GatewayPlugin for CorsPlugin {
                 log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");
                 Ok(PluginAction::ShortCircuit {
                     status: 204, // 预检响应一般为 204 No Content
-                    body: std::sync::Arc::from(""),
+                    body: Arc::from(""),
                     headers: Some(cors_headers),
                 })
             } else {
@@ -286,9 +286,7 @@ impl GatewayPluginWithConfig for CorsPlugin {
         // 原样回显并携带 Access-Control-Allow-Credentials: true(规范禁止通配符+凭据,
         // 只能回显具体 origin),等于任何站点都能带凭据读取网关响应——cookie/JWT 类
         // 跨域 API 直接暴露。构建期拒绝,要求运维显式枚举来源域名。
-        if config.allow_credentials == Some(true)
-            && config.allow_origins.iter().any(|o| o == "*")
-        {
+        if config.allow_credentials == Some(true) && config.allow_origins.iter().any(|o| o == "*") {
             anyhow::bail!(
                 "Cors 插件配置非法:allow_origins 含通配符 * 时不允许同时开启 allow_credentials,请显式枚举来源域名"
             );
@@ -315,7 +313,7 @@ mod tests {
     /// 否则上游回显的 Access-Control-Allow-Origin: * 会绕过网关的 CORS 限制。
     #[test]
     fn test_strip_cors_headers_removes_all_cors_headers() {
-        let mut headers = pingora::http::ResponseHeader::build(200, None).unwrap();
+        let mut headers = ResponseHeader::build(200, None).unwrap();
         for name in CORS_RESPONSE_HEADERS {
             headers.insert_header(*name, "any").unwrap();
         }

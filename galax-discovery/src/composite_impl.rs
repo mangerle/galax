@@ -824,8 +824,8 @@ mod tests {
             ip: "127.0.0.1".to_string(),
             port,
             weight: 100,
-            metadata: std::collections::HashMap::new(),
-            active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            metadata: HashMap::new(),
+            active_conns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -1137,6 +1137,14 @@ mod tests {
             &self.id
         }
 
+        async fn dispose(&self) -> Result<()> {
+            // 模拟 dispose 等待期间的在途推送:把实例重新推回订阅 cache
+            if let Some(cb) = self.callback.lock().take() {
+                cb(self.instances.as_ref().cloned().unwrap_or_default());
+            }
+            Ok(())
+        }
+
         async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
             match &self.instances {
                 Ok(insts) => Ok(insts.clone()),
@@ -1155,14 +1163,6 @@ mod tests {
         ) -> Result<SubscriptionToken> {
             *self.callback.lock() = Some(callback);
             Ok(SubscriptionToken::new())
-        }
-
-        async fn dispose(&self) -> Result<()> {
-            // 模拟 dispose 等待期间的在途推送:把实例重新推回订阅 cache
-            if let Some(cb) = self.callback.lock().take() {
-                cb(self.instances.as_ref().cloned().unwrap_or_default());
-            }
-            Ok(())
         }
     }
 

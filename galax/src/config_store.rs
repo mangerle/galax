@@ -116,7 +116,7 @@ impl Service for ConfigStoreService {
             }
             let seed_count = seed.len();
             // 闭包内共享的写入标志:FnOnce 闭包捕获 moved 的 seed,标志用 Arc 共享
-            let seeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let seeded_flag = seeded.clone();
             if let Err(e) = store
                 .modify_all(Box::new(move |config| {

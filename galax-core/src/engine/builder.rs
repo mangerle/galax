@@ -44,10 +44,7 @@ static PLUGIN_INSTANCE_CACHE: std::sync::OnceLock<Mutex<HashMap<String, Arc<dyn 
 /// 熔断器计数)被重置,而不是全量清空把**所有**路由的插件状态归零。
 const PLUGIN_CACHE_MAX_ENTRIES: usize = 4096;
 
-fn cached_create_plugin(
-    scope: &str,
-    def: &PluginDefinition,
-) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+fn cached_create_plugin(scope: &str, def: &PluginDefinition) -> Result<Arc<dyn GatewayPlugin>> {
     let key = format!(
         "{scope}:{}:{}",
         def.name,
@@ -93,7 +90,7 @@ fn cached_create_plugin(
 pub fn build_plugin_cache(
     route_registry: &RouteRegistry,
     global_plugins: &[PluginDefinition],
-) -> anyhow::Result<PluginCache> {
+) -> Result<PluginCache> {
     // 1. 预先解析全局插件及其优先级
     let mut global_list = Vec::new();
     for def in global_plugins {

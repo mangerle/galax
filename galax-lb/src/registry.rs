@@ -472,7 +472,7 @@ mod tests {
             port: 8080,
             weight: 100,
             metadata: StdHashMap::new(),
-            active_conns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            active_conns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -497,8 +497,8 @@ mod tests {
             _service_name: &'life1 str,
         ) -> std::pin::Pin<
             Box<
-                dyn std::future::Future<Output = Result<Vec<galax_discovery::ServiceInstance>>>
-                    + std::marker::Send
+                dyn Future<Output = Result<Vec<galax_discovery::ServiceInstance>>>
+                    + Send
                     + 'async_trait,
             >,
         >
@@ -521,13 +521,7 @@ mod tests {
 
         fn get_services<'life0, 'async_trait>(
             &'life0 self,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<Vec<String>>>
-                    + std::marker::Send
-                    + 'async_trait,
-            >,
-        >
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + 'async_trait>>
         where
             'life0: 'async_trait,
             Self: 'async_trait,

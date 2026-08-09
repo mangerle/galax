@@ -245,7 +245,7 @@ mod tests {
         let args = serde_json::json!({ "body": ["tag1", "tag2"] });
         RequestBuilder::build(&mut ctx, &tool, &args);
         let body_bytes = ctx.rewritten_body.as_ref().unwrap();
-        let body_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+        let body_json: Value = serde_json::from_slice(body_bytes).unwrap();
         assert_eq!(body_json, serde_json::json!(["tag1", "tag2"]));
     }
 
@@ -261,7 +261,7 @@ mod tests {
         let args = serde_json::json!({ "body": { "size": 10 } });
         RequestBuilder::build(&mut ctx, &tool, &args);
         let body_bytes = ctx.rewritten_body.as_ref().unwrap();
-        let body_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+        let body_json: Value = serde_json::from_slice(body_bytes).unwrap();
         assert_eq!(body_json, serde_json::json!({ "body": { "size": 10 } }));
     }
 
@@ -273,7 +273,7 @@ mod tests {
         let args = serde_json::json!({ "q": "elastic" });
         RequestBuilder::build(&mut ctx, &tool, &args);
         let body_bytes = ctx.rewritten_body.as_ref().unwrap();
-        let body_json: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+        let body_json: Value = serde_json::from_slice(body_bytes).unwrap();
         assert_eq!(body_json, serde_json::json!({ "q": "elastic" }));
     }
 

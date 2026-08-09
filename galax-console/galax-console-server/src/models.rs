@@ -1178,12 +1178,12 @@ mod tests {
         });
         let def = frontend_to_route_def(&route).unwrap();
         let header = def.predicates.header.unwrap();
-        assert!(
+        assert_eq!(
             header
                 .keys()
                 .filter(|k| k.eq_ignore_ascii_case("host"))
-                .count()
-                == 1,
+                .count(),
+            1,
             "header_map 中只能有一个 Host 条目(大小写不敏感)"
         );
         // 派生断言为 (?i) 正则(与 host 谓词剥端口、大小写不敏感语义一致)

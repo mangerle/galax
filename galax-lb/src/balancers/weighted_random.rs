@@ -88,8 +88,9 @@ mod tests {
             let chosen = lb.choose(&instances).expect("实例非空必能选出");
             selected.insert(chosen.instance_id.clone());
         }
-        assert!(
-            selected.len() == 3,
+        assert_eq!(
+            selected.len(),
+            3,
             "尾部实例被饿死:仅选出 {selected:?}(预期 a/b/c 全部出现)"
         );
     }

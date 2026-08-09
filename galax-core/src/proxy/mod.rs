@@ -22,13 +22,13 @@ impl ProxyHttp for Gateway {
         GatewayCtx::default()
     }
 
-    /// 0. 请求最早期埋点阶段
-    async fn early_request_filter(
+    /// 2. 目标主机 IP 挑选与 HttpPeer 构建阶段
+    async fn upstream_peer(
         &self,
         session: &mut Session,
         ctx: &mut Self::CTX,
-    ) -> pingora::Result<()> {
-        self.handle_early_request_filter(session, ctx).await
+    ) -> pingora::Result<Box<HttpPeer>> {
+        self.handle_upstream_peer(session, ctx).await
     }
 
     /// 1. 路由检索与过滤器链驱动阶段
@@ -40,13 +40,13 @@ impl ProxyHttp for Gateway {
         self.handle_request_filter(session, ctx).await
     }
 
-    /// 2. 目标主机 IP 挑选与 HttpPeer 构建阶段
-    async fn upstream_peer(
+    /// 0. 请求最早期埋点阶段
+    async fn early_request_filter(
         &self,
         session: &mut Session,
         ctx: &mut Self::CTX,
-    ) -> pingora::Result<Box<HttpPeer>> {
-        self.handle_upstream_peer(session, ctx).await
+    ) -> pingora::Result<()> {
+        self.handle_early_request_filter(session, ctx).await
     }
 
     /// 3. 请求体过滤阶段
@@ -104,6 +104,12 @@ impl ProxyHttp for Gateway {
         self.handle_logging(session, e, ctx).await;
     }
 
+    /// 插件在 body 过滤阶段已写完短路响应(如请求体超限)时,错误仅用于终止转发流程,
+    /// 不是真实代理故障:吞掉 "Fail to proxy" 伪错误日志。
+    fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, _e: &pingora::Error) -> bool {
+        ctx.short_circuited
+    }
+
     /// 6. 统一错误代理阶段
     async fn fail_to_proxy(
         &self,
@@ -115,11 +121,5 @@ impl ProxyHttp for Gateway {
         Self::CTX: Send + Sync,
     {
         self.handle_fail_to_proxy(session, e, ctx).await
-    }
-
-    /// 插件在 body 过滤阶段已写完短路响应(如请求体超限)时,错误仅用于终止转发流程,
-    /// 不是真实代理故障:吞掉 "Fail to proxy" 伪错误日志。
-    fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, _e: &pingora::Error) -> bool {
-        ctx.short_circuited
     }
 }

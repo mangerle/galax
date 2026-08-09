@@ -40,10 +40,7 @@ pub async fn create_domain(
     match payload.protocol.as_str() {
         "http" | "https" => {}
         other => {
-            return bad_request(format!(
-                "未知的 protocol 值 [{}],仅支持 http/https",
-                other
-            ));
+            return bad_request(format!("未知的 protocol 值 [{}],仅支持 http/https", other));
         }
     }
     let https_mode = if payload.protocol == "https" {

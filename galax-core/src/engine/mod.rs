@@ -626,12 +626,11 @@ impl Gateway {
         // 优先;apply_dynamic/apply_config_events 预取与构建用同一 config
         // 对象,无此窗口)。预建 id→openapi 索引,避免每次发现变更(频繁)
         // 在锁内做 O(N²) 线性查找。
-        let prefetch_snapshot: std::collections::HashMap<&str, &galax_config::OpenapiConfig> =
-            base_for_prefetch
-                .mcp_services
-                .iter()
-                .map(|s| (s.id.as_str(), &s.openapi))
-                .collect();
+        let prefetch_snapshot: HashMap<&str, &galax_config::OpenapiConfig> = base_for_prefetch
+            .mcp_services
+            .iter()
+            .map(|s| (s.id.as_str(), &s.openapi))
+            .collect();
         for svc in &base.mcp_services {
             if !svc.enabled {
                 continue;

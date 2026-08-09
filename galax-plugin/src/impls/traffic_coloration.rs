@@ -56,10 +56,6 @@ impl GatewayPlugin for TrafficColorationPlugin {
         "TrafficColoration"
     }
 
-    fn has_upstream_peer_filter(&self) -> bool {
-        true
-    }
-
     async fn upstream_peer_filter(
         &self,
         session: &mut Session,
@@ -120,6 +116,10 @@ impl GatewayPlugin for TrafficColorationPlugin {
             }
         }
         Ok(())
+    }
+
+    fn has_upstream_peer_filter(&self) -> bool {
+        true
     }
 }
 

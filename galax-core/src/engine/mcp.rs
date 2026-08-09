@@ -280,12 +280,8 @@ impl Drop for InflightGuard<'_> {
 /// `now - (interval - retry_delay)` 反推,进程刚启动(uptime < 该差值)时
 /// checked_sub 下溢回退 `now`,重试被推迟到等满整个 interval——
 /// 启动窗口内瞬时故障恢复慢一拍,与「故障恢复快一拍」的设计意图相悖。
-fn record_failure_retry(
-    shared: &RefreshSharedState,
-    service_id: &str,
-    interval: std::time::Duration,
-) {
-    let retry_delay = interval.min(std::time::Duration::from_secs(60));
+fn record_failure_retry(shared: &RefreshSharedState, service_id: &str, interval: Duration) {
+    let retry_delay = interval.min(Duration::from_secs(60));
     let due = std::time::Instant::now() + retry_delay;
     shared
         .next_due_times
@@ -298,7 +294,7 @@ fn record_failure_retry(
 #[derive(Clone)]
 struct RefreshSharedState {
     inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
-    next_due_times: Arc<parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    next_due_times: Arc<parking_lot::Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 /// 定时拉取并解析单个 MCP 服务的远程 OpenAPI 规范,成功则热更新工具表。

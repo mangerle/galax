@@ -57,7 +57,7 @@ pub struct MockPlugin {
     status: u16,
     /// Arc<str>:配置期静态 body(可能达 MB 级),短路路径 Arc clone 零拷贝;
     /// 旧实现每请求 to_string/clone 整份字符串。
-    body: std::sync::Arc<str>,
+    body: Arc<str>,
     /// 已合并 content_type 的最终响应头表(content_type 作为默认,headers 中的同名键优先)
     headers: HashMap<String, String>,
     delay: Option<MockDelay>,
@@ -106,7 +106,7 @@ impl MockPlugin {
 
         Ok(Self {
             status,
-            body: std::sync::Arc::from(config.body),
+            body: Arc::from(config.body),
             headers,
             delay: config.delay,
         })

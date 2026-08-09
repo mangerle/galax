@@ -52,13 +52,12 @@ impl NacosDiscoveryClient {
         // build() 长时间挂起,阻塞 ConfigStoreService 事件循环,导致后续删除等变更事件
         // 无法被消费(表现为:删除源后后台仍持续重试)。此处加 5s 超时,超时即视为不可达
         // 返回 Err,避免阻塞数据面事件循环。
-        let naming_service =
-            tokio::time::timeout(std::time::Duration::from_secs(5), builder.build())
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!("初始化 Nacos 超时(5s),Nacos 服务端不可达,请检查地址与网络")
-                })?
-                .map_err(|e| anyhow::anyhow!("初始化 Nacos 失败: {:?}", e))?;
+        let naming_service = tokio::time::timeout(Duration::from_secs(5), builder.build())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("初始化 Nacos 超时(5s),Nacos 服务端不可达,请检查地址与网络")
+            })?
+            .map_err(|e| anyhow::anyhow!("初始化 Nacos 失败: {:?}", e))?;
         Ok(Self {
             id,
             naming_service,
@@ -77,6 +76,43 @@ impl DiscoveryClient for NacosDiscoveryClient {
 
     fn client_id(&self) -> &str {
         &self.id
+    }
+
+    /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
+    async fn dispose(&self) -> Result<()> {
+        let subscribed = std::mem::take(&mut *self.subscribed.lock());
+        if subscribed.is_empty() {
+            return Ok(());
+        }
+        log::info!(
+            "Nacos 源 [{}] dispose:取消 {} 个订阅",
+            self.id,
+            subscribed.len()
+        );
+        for (service_name, listeners) in subscribed {
+            for (_, listener) in listeners {
+                if let Err(e) = tokio::time::timeout(
+                    NACOS_OP_TIMEOUT,
+                    self.naming_service.unsubscribe(
+                        service_name.clone(),
+                        Some(self.group_name.clone()),
+                        Vec::new(),
+                        listener,
+                    ),
+                )
+                .await
+                {
+                    log::warn!(
+                        "Nacos 源 [{}] 取消订阅 [{}] 超时({:?}),服务端不可达: {:?}",
+                        self.id,
+                        service_name,
+                        NACOS_OP_TIMEOUT,
+                        e
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
@@ -233,11 +269,11 @@ impl DiscoveryClient for NacosDiscoveryClient {
                     list.push((*token, listener));
                 }
                 drop(map);
-                return Err(anyhow::anyhow!(
+                Err(anyhow::anyhow!(
                     "Nacos 取消订阅 [{}] 超时({:?}),服务端不可达",
                     service_name,
                     NACOS_OP_TIMEOUT
-                ));
+                ))
             }
             Ok(result) => match result {
                 Ok(()) => {
@@ -267,43 +303,6 @@ impl DiscoveryClient for NacosDiscoveryClient {
                 }
             },
         }
-    }
-
-    /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
-    async fn dispose(&self) -> Result<()> {
-        let subscribed = std::mem::take(&mut *self.subscribed.lock());
-        if subscribed.is_empty() {
-            return Ok(());
-        }
-        log::info!(
-            "Nacos 源 [{}] dispose:取消 {} 个订阅",
-            self.id,
-            subscribed.len()
-        );
-        for (service_name, listeners) in subscribed {
-            for (_, listener) in listeners {
-                if let Err(e) = tokio::time::timeout(
-                    NACOS_OP_TIMEOUT,
-                    self.naming_service.unsubscribe(
-                        service_name.clone(),
-                        Some(self.group_name.clone()),
-                        Vec::new(),
-                        listener,
-                    ),
-                )
-                .await
-                {
-                    log::warn!(
-                        "Nacos 源 [{}] 取消订阅 [{}] 超时({:?}),服务端不可达: {:?}",
-                        self.id,
-                        service_name,
-                        NACOS_OP_TIMEOUT,
-                        e
-                    );
-                }
-            }
-        }
-        Ok(())
     }
 }
 

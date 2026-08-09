@@ -127,19 +127,19 @@ impl UpstreamTarget {
         }
         for scheme in SCHEMES {
             if let Some(rest) = uri.strip_prefix(scheme.prefix) {
-                if scheme.is_lb {
-                    return Self::LoadBalance {
+                return if scheme.is_lb {
+                    Self::LoadBalance {
                         service_name: rest.to_string(),
                         is_tls: scheme.is_tls,
                         protocol: scheme.protocol,
-                    };
+                    }
                 } else {
-                    return Self::Direct {
+                    Self::Direct {
                         host: rest.to_string(),
                         is_tls: scheme.is_tls,
                         protocol: scheme.protocol,
-                    };
-                }
+                    }
+                };
             }
         }
         // 兜底为普通 http:// 直连
