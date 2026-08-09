@@ -20,61 +20,58 @@ fn mysql_url(user: &str, pass: &str, host: &str, port: u16, db: &str) -> String 
 #[allow(clippy::await_holding_lock)]
 static DB_LOCK: Mutex<()> = Mutex::new(());
 
-/// 尝试从环境变量 `TEST_MYSQL_URL` 读取连接串;未设置时回退到默认本地配置库。
+/// 集成测试专用 setup。
+///
+/// - `TEST_MYSQL_URL` 未设置:返回 None,各用例静默跳过(集成测试为显式
+///   启用的可选套件,`#[ignore]` 标记);
+/// - 已设置但连接/清理失败:**panic 使测试真实失败**。旧实现任何失败都
+///   返回 None,连接串指错、schema 未初始化、数据库故障时全部用例"通过"
+///   (实际被跳过),CI 无法发现配置库回归——运行 `--ignored` 套件的人
+///   会拿到全绿的假象。
 async fn setup() -> Option<MysqlConfigStore> {
-    let url = std::env::var("TEST_MYSQL_URL")
-        .unwrap_or_else(|_| "mysql://root:123456@127.0.0.1:3306/galax_test".to_string());
-    let store = MysqlConfigStore::new(&url).await.ok()?;
+    let Ok(url) = std::env::var("TEST_MYSQL_URL") else {
+        eprintln!("TEST_MYSQL_URL 未设置,跳过 MySQL 集成测试");
+        return None;
+    };
+    let store = MysqlConfigStore::new(&url)
+        .await
+        .unwrap_or_else(|e| panic!("MySQL 集成测试 setup 失败(连接 {url}): {e:?}"));
 
     // 每次测试前清空非种子表,还原为干净环境
-    let mut tx = store.pool.begin().await.ok()?;
-    sqlx::query("DELETE FROM routes")
-        .execute(&mut *tx)
+    let mut tx = store
+        .pool
+        .begin()
         .await
-        .ok()?;
-    sqlx::query("DELETE FROM global_plugins")
-        .execute(&mut *tx)
-        .await
-        .ok()?;
-    sqlx::query("DELETE FROM services")
-        .execute(&mut *tx)
-        .await
-        .ok()?;
-    sqlx::query("DELETE FROM domains")
-        .execute(&mut *tx)
-        .await
-        .ok()?;
-    sqlx::query("DELETE FROM certificates")
-        .execute(&mut *tx)
-        .await
-        .ok()?;
-    sqlx::query("DELETE FROM mcp_global_plugins")
-        .execute(&mut *tx)
-        .await
-        .ok()?;
-    sqlx::query("DELETE FROM mcp_services")
-        .execute(&mut *tx)
-        .await
-        .ok()?;
-    sqlx::query("DELETE FROM discovery_sources")
-        .execute(&mut *tx)
-        .await
-        .ok()?;
-    sqlx::query("DELETE FROM users")
-        .execute(&mut *tx)
-        .await
-        .ok()?;
+        .expect("MySQL 集成测试 setup: 开启清理事务失败");
+    for table in [
+        "routes",
+        "global_plugins",
+        "services",
+        "domains",
+        "certificates",
+        "mcp_global_plugins",
+        "mcp_services",
+        "discovery_sources",
+        "users",
+    ] {
+        sqlx::query(&format!("DELETE FROM {table}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("MySQL 集成测试 setup: 清理表 {table} 失败: {e:?}"));
+    }
     sqlx::query(
         "UPDATE mcp_global SET path_prefix = '/mcp', sse_endpoint_mode = 'separated', response_buffer_limit = 1048576 WHERE id = 1",
     )
     .execute(&mut *tx)
     .await
-    .ok()?;
+    .expect("MySQL 集成测试 setup: 重置 mcp_global 失败");
     sqlx::query("UPDATE config_meta SET version = 1 WHERE meta_key = 'global'")
         .execute(&mut *tx)
         .await
-        .ok()?;
-    tx.commit().await.ok()?;
+        .expect("MySQL 集成测试 setup: 重置 config_meta 失败");
+    tx.commit()
+        .await
+        .expect("MySQL 集成测试 setup: 提交清理事务失败");
 
     Some(store)
 }
