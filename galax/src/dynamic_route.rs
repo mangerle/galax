@@ -75,6 +75,11 @@ impl Service for DynamicRouteDiscoveryService {
         }
 
         let mut interval = tokio::time::interval(Duration::from_secs(5));
+        // 轮次耗时超过 5s(发现客户端拉取慢/重建耗时)时,默认 Burst 行为会让
+        // 下次 tick 立即返回(补偿被跳过的 tick):若每轮都超时,循环退化为
+        // 背靠背连续执行、无任何休眠——重建风暴 + CPU 满载。Skip 跳过错过的
+        // tick,保持 5s 节拍(与 HealthCheckService 同口径,见其注释)。
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // 第一次 tick 瞬间完成
         interval.tick().await;
 
