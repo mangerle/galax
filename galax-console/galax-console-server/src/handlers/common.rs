@@ -361,6 +361,13 @@ impl LoginRateLimiter {
     /// 注意用 get 而非 entry().or_default():is_limited 是纯查询,插入空条目
     /// 会让每个被探测的用户名在表里留下垃圾 key(直到某次超限清理才移除),
     /// 攻击者探测用户名的流量即可撑满跟踪表。
+    /// 用户名 key 统一归一化为小写:登录匹配用 `eq_ignore_ascii_case`(auth.rs),
+    /// 限流 key 若不归一化,"Admin"/"admin"/"ADMIN" 会落入不同桶,攻击者可对同一
+    /// 账号按大小写变体各刷满 30 次阈值,绕过按用户名限流。归一化后与匹配语义一致。
+    fn normalized_username(username: &str) -> String {
+        username.to_ascii_lowercase()
+    }
+
     pub(crate) fn is_limited(&self, username: &str, ip: Option<&str>) -> bool {
         let now = Instant::now();
         if let Some(ip) = ip {
@@ -372,8 +379,9 @@ impl LoginRateLimiter {
                 }
             }
         }
+        let username = Self::normalized_username(username);
         let mut map = self.attempts.lock().unwrap();
-        if let Some(entries) = map.get_mut(username) {
+        if let Some(entries) = map.get_mut(&username) {
             entries.retain(|t| now.duration_since(*t) < self.window);
             entries.len() >= self.max_attempts
         } else {
@@ -387,7 +395,12 @@ impl LoginRateLimiter {
         if let Some(ip) = ip {
             self.record_one(&self.ip_attempts, ip, now, self.ip_max_attempts);
         }
-        self.record_one(&self.attempts, username, now, self.max_attempts);
+        self.record_one(
+            &self.attempts,
+            &Self::normalized_username(username),
+            now,
+            self.max_attempts,
+        );
     }
 
     /// 单个维度表:清理过期条目;超跟踪上限时按 LRU 批量淘汰最久未活动的 key,
@@ -445,7 +458,7 @@ impl LoginRateLimiter {
     /// 成功登录后清除该用户名的失败记录。
     pub(crate) fn clear(&self, username: &str) {
         let mut map = self.attempts.lock().unwrap();
-        map.remove(username);
+        map.remove(&Self::normalized_username(username));
     }
 
     /// 成功登录后清除该 IP 的失败记录:IP 桶只增不减时,共享出口 IP 下任一用户
@@ -492,5 +505,32 @@ mod tests {
         assert!(!limiter.is_limited("probe-user", Some("5.6.7.8")));
         let map = limiter.attempts.lock().unwrap();
         assert!(!map.contains_key("probe-user"), "is_limited 不得插入新 key");
+    }
+
+    /// 回归:用户名大小写变体必须共享同一限流桶(登录匹配用 eq_ignore_ascii_case,
+    /// 限流 key 若不归一化,"admin"/"Admin"/"ADMIN" 各刷满阈值即可绕过按账号限流)。
+    #[test]
+    fn test_login_limiter_case_insensitive_key() {
+        let limiter = LoginRateLimiter::new();
+        // 小写刷满阈值
+        for _ in 0..limiter.max_attempts {
+            limiter.record_failure("admin", Some("1.2.3.4"));
+        }
+        // 不同大小写变体必须命中同一桶被限流(IP 换掉以排除 IP 维度干扰)
+        assert!(limiter.is_limited("Admin", Some("5.6.7.8")));
+        assert!(limiter.is_limited("ADMIN", Some("5.6.7.8")));
+        // 跟踪表只应存在归一化后的小写 key(清空前)
+        {
+            let map = limiter.attempts.lock().unwrap();
+            assert!(map.contains_key("admin"));
+            assert!(!map.contains_key("Admin") && !map.contains_key("ADMIN"));
+        }
+        // 成功登录清除同样按归一化 key:任意大小写都能清掉桶
+        limiter.clear("ADMIN");
+        assert!(!limiter.is_limited("admin", Some("5.6.7.8")));
+        {
+            let map = limiter.attempts.lock().unwrap();
+            assert!(!map.contains_key("admin"), "clear 后桶应被移除");
+        }
     }
 }
