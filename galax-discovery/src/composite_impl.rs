@@ -29,12 +29,19 @@ fn spawn_initial_fetch_retry(
     clients_ref: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
     service_name: String,
     sub: Arc<ServiceSubscription>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 ) {
     tokio::spawn(async move {
         let cid = client.client_id().to_string();
         let mut delay = Duration::from_millis(500);
         for attempt in 1..=INITIAL_FETCH_MAX_RETRIES {
             tokio::time::sleep(delay).await;
+            // 订阅已整体回滚(subscribe 全部子源失败):本重试服务的订阅已撤下,
+            // 结果不再有消费方,继续执行只产生对已丢弃 LB 回调的无效推送
+            // (违背「Err → 不缓存」契约)与日志噪声,直接放弃。
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(&service_name))
                 .await
             {
@@ -296,11 +303,13 @@ impl CompositeDiscoveryClient {
                 _ => {
                     // 首拉失败/超时:后台有界重试补齐,防止该源实例在无变更事件
                     // 的情况下永久缺席(见 spawn_initial_fetch_retry)。
+                    // 重放路径无「整体回滚」语义,取消标志恒为 false。
                     spawn_initial_fetch_retry(
                         client.clone(),
                         clients_ref.clone(),
                         service_name.to_string(),
                         sub.clone(),
+                        Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     );
                     vec![]
                 }
@@ -565,6 +574,9 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
         // 1. 并发拉取所有子源初始实例(单源 1s 超时):串行拉取会使多源懒加载
         //    首请求延迟退化为 N×1s。统计各源拉取成败,供末尾的失败判定使用。
+        //    取消标志:全部子源失败触发整体回滚时置位,中止已 spawn 的首拉
+        //    重试任务(见步骤 3 与 spawn_initial_fetch_retry)。
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut failed_fetch: Vec<String> = Vec::new();
         {
             use futures::future::join_all;
@@ -597,6 +609,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                             self.clients.clone(),
                             service_name.to_string(),
                             subscription.clone(),
+                            cancelled.clone(),
                         );
                     }
                 }
@@ -653,6 +666,9 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                 }
             }
             drop(map);
+            // 取消已 spawn 的首拉重试:订阅已撤下,重试结果不再有消费方,
+            // 继续执行会对已丢弃的 LB 回调做无效推送(违背「Err → 不缓存」契约)。
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(anyhow::anyhow!(
                 "复合服务发现客户端订阅服务 [{}] 失败:全部 {} 个子源初始拉取与订阅注册均失败(拉取失败源: {},订阅失败源: {})",
                 service_name,
