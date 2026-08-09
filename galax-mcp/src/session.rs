@@ -204,7 +204,16 @@ impl SessionRegistry {
     /// 而言,丢弃的正是 tools/call 的调用结果,客户端收到 202 后永久等不到
     /// 响应,只能靠指标发现"慢读客户端导致响应丢失"。
     pub fn push_message<T: serde::Serialize>(&self, session_id: &str, payload: &T) -> bool {
-        let data = serde_json::to_string(payload).unwrap_or_default();
+        // 先查会话存在性再序列化:旧实现先 to_string 后 get,客户端断开后的每次
+        // 推送(SSE 响应常态)都白费一次序列化开销。
+        if !self.sessions.contains_key(session_id) {
+            return false;
+        }
+        // 序列化失败视作事件丢弃,返回 false 由调用方累计 MCP_SSE_DROPPED,而非
+        // 发出空的 data: 帧(客户端收到非 JSON-RPC 畸形帧,协议错误)。
+        let Ok(data) = serde_json::to_string(payload) else {
+            return false;
+        };
         let event = SseEvent::new_event(session_id, "message", data);
         if let Some(tx) = self.sessions.get(session_id) {
             if let Err(e) = tx.value().in_tx.try_send(event) {
