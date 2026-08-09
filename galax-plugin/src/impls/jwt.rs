@@ -176,73 +176,75 @@ impl GatewayPlugin for JwtPlugin {
         session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        // 1. 提取 token:header 优先,header 缺失再查 query(若配置)
-        let (token, source) = match extract_token(
+        // 1. 提取 token 候选(header 优先,叠加 query 全部同名取值)
+        let candidates = extract_token(
             session,
             &self.header_name,
             &self.token_prefix,
             &self.query_name,
-        ) {
-            Some(v) => v,
-            None => {
-                log::warn!("Jwt 插件拦截: 未提供 JWT 凭证");
-                return Ok(PluginAction::reject(401, "Unauthorized", "缺少 JWT 凭证"));
-            }
-        };
-
-        // 2. 解码并校验签名与 claims:
-        // 快路径: 若无 inject_claims 提取注入要求, 使用 IgnoredAny 进行零 JSON AST 堆内存分配验证
-        if self.inject_claims.is_empty() {
-            if let Err(err) =
-                decode::<serde::de::IgnoredAny>(&token, &self.decoding_key, &self.validation)
-            {
-                let msg = jwt_error_message(err.kind());
-                log::warn!("Jwt 插件拦截: {}", msg);
-                return Ok(PluginAction::reject(401, "Unauthorized", &msg));
-            }
-            self.strip_credentials(session, ctx, &source);
-            return Ok(PluginAction::Continue);
+        );
+        if candidates.is_empty() {
+            log::warn!("Jwt 插件拦截: 未提供 JWT 凭证");
+            return Ok(PluginAction::reject(401, "Unauthorized", "缺少 JWT 凭证"));
         }
 
-        // 慢路径: 存在 inject_claims 提取要求时才反序列化 Payload
-        let claims = match decode::<Value>(&token, &self.decoding_key, &self.validation) {
-            Ok(data) => data.claims,
-            Err(err) => {
-                let msg = jwt_error_message(err.kind());
-                log::warn!("Jwt 插件拦截: {}", msg);
-                return Ok(PluginAction::reject(401, "Unauthorized", &msg));
-            }
-        };
-
-        self.strip_credentials(session, ctx, &source);
-
-        // 3. 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
-        for (claim_name, header_name) in &self.inject_claims {
-            let Some(value) = claims.get(claim_name).and_then(claim_to_string) else {
-                continue;
-            };
-            while session
-                .req_header_mut()
-                .remove_header(header_name)
-                .is_some()
-            {}
-            match HeaderValue::from_str(&value) {
-                Ok(hv) => {
-                    let _ = session
-                        .req_header_mut()
-                        .insert_header(header_name.clone(), hv);
+        // 2. 逐个候选解码:任一通过即放行(重复参数/多来源下首个失效不再误拒)。
+        //    快路径: 无 inject_claims 时用 IgnoredAny 零 JSON AST 堆内存分配验证;
+        //    慢路径: 有 inject_claims 才反序列化 Payload。全部失败取最后一次错误。
+        let mut last_msg: Option<String> = None;
+        for (token, source) in &candidates {
+            if self.inject_claims.is_empty() {
+                match decode::<serde::de::IgnoredAny>(token, &self.decoding_key, &self.validation)
+                {
+                    Ok(_) => {
+                        self.strip_credentials(session, ctx, source);
+                        return Ok(PluginAction::Continue);
+                    }
+                    Err(err) => last_msg = Some(jwt_error_message(err.kind())),
                 }
-                Err(e) => {
-                    log::warn!(
-                        "Jwt 插件: claim [{}] 值含非法 header 字符,跳过注入: {}",
-                        claim_name,
-                        e
-                    );
+            } else {
+                match decode::<Value>(token, &self.decoding_key, &self.validation) {
+                    Ok(data) => {
+                        let claims = data.claims;
+                        self.strip_credentials(session, ctx, source);
+
+                        // 3. 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
+                        for (claim_name, header_name) in &self.inject_claims {
+                            let Some(value) =
+                                claims.get(claim_name).and_then(claim_to_string)
+                            else {
+                                continue;
+                            };
+                            while session
+                                .req_header_mut()
+                                .remove_header(header_name)
+                                .is_some()
+                            {}
+                            match HeaderValue::from_str(&value) {
+                                Ok(hv) => {
+                                    let _ = session
+                                        .req_header_mut()
+                                        .insert_header(header_name.clone(), hv);
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Jwt 插件: claim [{}] 值含非法 header 字符,跳过注入: {}",
+                                        claim_name,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        return Ok(PluginAction::Continue);
+                    }
+                    Err(err) => last_msg = Some(jwt_error_message(err.kind())),
                 }
             }
         }
 
-        Ok(PluginAction::Continue)
+        let msg = last_msg.unwrap_or_else(|| "JWT 验证失败".to_string());
+        log::warn!("Jwt 插件拦截: {}", msg);
+        Ok(PluginAction::reject(401, "Unauthorized", &msg))
     }
 }
 
@@ -324,13 +326,16 @@ fn build_decoding_key(algorithm: Algorithm, config: &JwtConfig) -> anyhow::Resul
 }
 
 /// 从请求头(优先)或 query 参数提取 JWT。header 取值时剥离指定前缀(如 `Bearer `)。
-/// 返回 (token, 来源),供验签通过后的按来源凭证剥离使用。
+/// 返回全部候选 (token, 来源):header 至多一个 + query 的**所有同名取值**,
+/// 供验签阶段逐个尝试——旧实现只取第一个 query 值,重复参数(?token=stale&
+/// token=valid)时首个失效即误判 401,合法客户端或被复写 query 的代理被拒绝。
 fn extract_token(
     session: &Session,
     header_name: &str,
     token_prefix: &str,
     query_name: &Option<String>,
-) -> Option<(String, TokenSource)> {
+) -> Vec<(String, TokenSource)> {
+    let mut candidates = Vec::new();
     // header 优先
     if let Some(raw) = session
         .req_header()
@@ -342,21 +347,43 @@ fn extract_token(
         // 可能使用任意大小写组合。
         let token = raw
             .strip_prefix(token_prefix)
-            .or_else(|| strip_prefix_ignore_case(raw, token_prefix))
-            .unwrap_or(raw);
-        let token = token.trim();
-        if !token.is_empty() {
-            return Some((token.to_string(), TokenSource::Header));
+            .or_else(|| strip_prefix_ignore_case(raw, token_prefix));
+        // 配置了前缀(默认 "Bearer ")但请求头不以该前缀开头:不加候选,不把整个
+        // raw 值当 token。旧实现 unwrap_or(raw) 使前缀仅具「提示性」——依赖
+        // 「只接受 Bearer 令牌」的运维假设得不到保证,裸 JWT 也会通过验签。
+        // 前缀为空串时 strip_prefix("") 恒成功,不影响「未配置前缀」的兼容路径。
+        if let Some(token) = token {
+            let token = token.trim();
+            if !token.is_empty() {
+                candidates.push((token.to_string(), TokenSource::Header));
+            }
         }
     }
-    // query 兜底(仅当配置了 query_name)
-    query_name.as_ref().and_then(|name| {
-        session
-            .req_header()
-            .uri
-            .query()
-            .and_then(|q| parse_query_value(q, name))
-            .map(|v| (v, TokenSource::Query))
+    // query 兜底(仅当配置了 query_name):扫描全部同名取值
+    if let Some(name) = query_name {
+        if let Some(q) = session.req_header().uri.query() {
+            for v in query_values(q, name) {
+                candidates.push((v, TokenSource::Query));
+            }
+        }
+    }
+    candidates
+}
+
+/// 返回 query 串中指定参数名的**全部**非空取值(percent-decode + trim 后)。
+fn query_values<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = String> + 'a {
+    query.split('&').filter_map(move |pair| {
+        let (k, v) = pair.split_once('=')?;
+        if percent_decode(k) != name {
+            return None;
+        }
+        let v = percent_decode(v);
+        let v = v.trim();
+        if v.is_empty() {
+            None
+        } else {
+            Some(v.to_string())
+        }
     })
 }
 
@@ -374,6 +401,10 @@ fn extract_token(
 ///
 /// key 同样做 percent-decode 后比较:与 `strip_query_param` 保持一致,
 /// 使 percent-encoded 参数名(如 `?to%6Ben=xxx`)在认证与剥离两侧行为统一。
+///
+/// 认证侧已改用 [`query_values`] 扫描全部同名取值;本函数仅保留供单测验证
+/// 取值口径。
+#[cfg(test)]
 fn parse_query_value(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
