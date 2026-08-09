@@ -39,6 +39,32 @@ use galax_common::{
 /// 连接池获取连接超时:启动期拿不到连接即 fail-fast。
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 语句级查询超时。连接建立(`acquire_timeout`)后的查询本身可无限挂起——
+/// DB 半死/网络分区后连接不报错、服务端卡死时,await 永不返回:
+/// - poller 挂死 → 版本变更事件不再广播,数据面永久陈旧且退避逻辑(只对
+///   Err 生效)无法触发;
+/// - 启动期种子查询挂死 → 网关启动无限阻塞,违背 fail-fast 承诺;
+/// - 控制台读写挂死 → 保存请求永久悬挂。
+///
+/// 全部 MySQL 路径统一包此超时,超时按失败处理(退避重试/报错)。
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 把事务化查询整体包入 [`QUERY_TIMEOUT`]:超时即视为失败(返回 Err),
+/// 由调用方按失败路径处置(退避重试)。超时后 future 被 drop,进行中的
+/// 事务随之回滚,无残留状态。
+///
+/// 错误类型泛化:sqlx 查询为 `sqlx::Error`,全量加载为 `anyhow::Error`,
+/// 统一映射为 anyhow::Error(超时与查询失败都带可读上下文)。
+async fn tx_timeout<T, E>(fut: impl std::future::Future<Output = Result<T, E>>) -> anyhow::Result<T>
+where
+    E: std::fmt::Debug,
+{
+    tokio::time::timeout(QUERY_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow::anyhow!("MySQL 配置查询超时({:?}),数据库可能无响应", QUERY_TIMEOUT))?
+        .map_err(|e| anyhow::anyhow!("MySQL 配置查询失败: {e:?}"))
+}
+
 /// 基于 MySQL 的动态配置。
 ///
 /// 每个配置实体(路由/插件/服务/证书/域名/MCP 服务)独占一行,
@@ -147,10 +173,13 @@ impl MysqlConfigStore {
             .await
             .with_context(|| format!("连接 MySQL 配置库失败({masked})"))?;
 
-        let version: i64 = sqlx::query_scalar::<_, i64>(
+        // 种子查询带 QUERY_TIMEOUT:DB 半死(接受连接后卡死)时查询本身可无限
+        // 挂起,无超时则启动流程无限阻塞,违背 fail-fast 承诺(与 Nacos 侧
+        // 5s 超时防护一致)。
+        let version: i64 = tx_timeout(sqlx::query_scalar::<_, i64>(
             "SELECT version FROM config_meta WHERE meta_key = 'global'",
         )
-        .fetch_optional(&pool)
+        .fetch_optional(&pool))
         .await
         .map_err(|e| {
             anyhow::anyhow!(
@@ -163,19 +192,21 @@ impl MysqlConfigStore {
             )
         })?;
 
-        sqlx::query_scalar::<_, String>("SELECT path_prefix FROM mcp_global WHERE id = 1")
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "MySQL 配置库 schema 校验失败(mcp_global 表可能不存在),请先执行初始化脚本 docs/sql/mysql.sql: {e:?}"
-                )
-            })?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "MySQL 配置库缺少 mcp_global 单行种子数据(id=1),请重新执行初始化脚本 docs/sql/mysql.sql"
-                )
-            })?;
+        tx_timeout(
+            sqlx::query_scalar::<_, String>("SELECT path_prefix FROM mcp_global WHERE id = 1")
+                .fetch_optional(&pool),
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "MySQL 配置库 schema 校验失败(mcp_global 表可能不存在),请先执行初始化脚本 docs/sql/mysql.sql: {e:?}"
+            )
+        })?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "MySQL 配置库缺少 mcp_global 单行种子数据(id=1),请重新执行初始化脚本 docs/sql/mysql.sql"
+            )
+        })?;
 
         log::info!("MySQL 动态配置已就绪 [connection={masked}, version={version}]");
 
@@ -218,20 +249,25 @@ impl MysqlConfigStore {
 #[async_trait]
 impl ConfigStore for MysqlConfigStore {
     async fn load_config(&self) -> Result<DynamicConfig> {
-        Self::fetch_config_by_pool(&self.pool).await
+        // 带 QUERY_TIMEOUT:配置事件循环在 DB 挂起时必须拿到 Err 走重试,
+        // 而非 await 永不返回(事件循环单次重试挂死,数据面停留旧配置)。
+        tx_timeout(Self::fetch_config_by_pool(&self.pool)).await
     }
 
     async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
+        tx_timeout::<(), anyhow::Error>(async {
+            let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
+            Self::lock_config_meta(&mut tx).await?;
 
-        let mut config = Self::load_config_inner(&mut tx).await?;
-        modify(&mut config).context("修改配置失败")?;
-        config.validate().context("修改后配置语义校验失败")?;
-        Self::save_config_inner(&config, &mut tx).await?;
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(())
+            let mut config = Self::load_config_inner(&mut tx).await?;
+            modify(&mut config).context("修改配置失败")?;
+            config.validate().context("修改后配置语义校验失败")?;
+            Self::save_config_inner(&config, &mut tx).await?;
+            Self::bump_version(&mut tx).await?;
+            tx.commit().await.context("提交配置写事务失败")?;
+            Ok(())
+        })
+        .await
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>> {
@@ -295,7 +331,10 @@ impl ConfigStore for MysqlConfigStore {
                     {
                         Ok(Ok(Some(db_version))) => {
                             if db_version != local_version {
-                                match Self::fetch_config_by_pool(&pool).await {
+                                // 全量加载同样带 QUERY_TIMEOUT:加载查询挂起时
+                                // 返回 Err 使退避生效,否则 poller 永久卡死、
+                                // 数据面停留旧配置且无任何收敛信号。
+                                match tx_timeout(Self::fetch_config_by_pool(&pool)).await {
                                     Ok(config) => {
                                         log::info!(
                                             "MySQL 动态配置轮询检测到全局版本变更: {} -> {}",
