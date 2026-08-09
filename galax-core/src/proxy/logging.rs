@@ -71,11 +71,15 @@ impl Gateway {
         ctx: &mut GatewayCtx,
     ) -> pingora::proxy::FailToProxy {
         if ctx.short_circuited {
-            // 插件已在 body 过滤阶段完整写完短路响应(如请求体大小限制),这里的
-            // Err 只用于终止转发:不再重复计数 UPSTREAM_ERRORS,也不二次写错误响应。
+            // 插件已在 body 过滤阶段完整写完短路响应(如请求体大小限制/认证 401/
+            // 限流 429/CORS 预检),这里的 Err 只用于终止转发:不再重复计数
+            // UPSTREAM_ERRORS,也不二次写错误响应。短路响应由 respond_short_circuit
+            // 统一写出完整 Content-Length + end_of_stream,连接处于可复用状态——
+            // 旧实现恒 can_reuse_downstream: false,被拒绝流量风暴下每个请求都付
+            // 一次 TCP 重连,放大下游握手负载。
             return pingora::proxy::FailToProxy {
                 error_code: 0,
-                can_reuse_downstream: false,
+                can_reuse_downstream: true,
             };
         }
         let target_service = Self::resolve_target_service(ctx);
