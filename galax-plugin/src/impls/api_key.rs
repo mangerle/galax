@@ -266,8 +266,13 @@ impl GatewayPlugin for ApiKeyPlugin {
         if let Some(ref hn) = self.inject_client_header {
             let req = session.req_header_mut();
             let _ = req.remove_header(hn);
-            if let Ok(hv) = HeaderValue::from_str(client_id) {
-                let _ = req.insert_header(hn.clone(), hv);
+            match HeaderValue::from_str(client_id) {
+                Ok(hv) => {
+                    let _ = req.insert_header(hn.clone(), hv);
+                }
+                // 注入失败(client_id 含非法字符):上游拿不到消费者标识,
+                // 记 warn 而非静默跳过,否则排障时误以为上游未收转发数据。
+                Err(e) => log::warn!("ApiKey 注入 Client 头 [{}] 失败(值含非法字符): {:?}", hn, e),
             }
         }
 

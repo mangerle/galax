@@ -223,8 +223,17 @@ impl GatewayPlugin for BasicAuthPlugin {
         if let Some(ref hn) = self.inject_user_header {
             let req = session.req_header_mut();
             let _ = req.remove_header(hn);
-            if let Ok(hv) = HeaderValue::from_str(&username) {
-                let _ = req.insert_header(hn.clone(), hv);
+            match HeaderValue::from_str(&username) {
+                Ok(hv) => {
+                    let _ = req.insert_header(hn.clone(), hv);
+                }
+                // 注入失败(客户端用户名含非法字符):上游拿不到消费者标识,
+                // 记 warn 而非静默跳过,否则排障时误以为上游未收转发数据。
+                Err(e) => log::warn!(
+                    "BasicAuth 注入用户头 [{}] 失败(用户名含非法字符): {:?}",
+                    hn,
+                    e
+                ),
             }
         }
 
@@ -233,8 +242,15 @@ impl GatewayPlugin for BasicAuthPlugin {
             let req = session.req_header_mut();
             let _ = req.remove_header(hn);
             let id_str = client_id.unwrap_or(&username);
-            if let Ok(hv) = HeaderValue::from_str(id_str) {
-                let _ = req.insert_header(hn.clone(), hv);
+            match HeaderValue::from_str(id_str) {
+                Ok(hv) => {
+                    let _ = req.insert_header(hn.clone(), hv);
+                }
+                Err(e) => log::warn!(
+                    "BasicAuth 注入 Client 头 [{}] 失败(值含非法字符): {:?}",
+                    hn,
+                    e
+                ),
             }
         }
 
