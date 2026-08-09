@@ -158,14 +158,21 @@ impl BasicAuthPlugin {
             self.www_authenticate_value.clone(),
         );
 
+        // 直接序列化替代 json! 宏:跳过中间 Value 对象分配
+        #[derive(serde::Serialize)]
+        struct UnauthorizedBody {
+            error: &'static str,
+            message: &'static str,
+        }
+        let body = serde_json::to_string(&UnauthorizedBody {
+            error: "UNAUTHORIZED",
+            message: "Basic Authentication Required",
+        })
+        .unwrap_or_else(|_| r#"{"error":"UNAUTHORIZED","message":""}"#.to_string());
+
         PluginAction::ShortCircuit {
             status: 401,
-            body: serde_json::json!({
-                "error": "UNAUTHORIZED",
-                "message": "Basic Authentication Required"
-            })
-            .to_string()
-            .into(),
+            body: body.into(),
             headers: Some(headers),
         }
     }
