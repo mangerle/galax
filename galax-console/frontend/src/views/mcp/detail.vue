@@ -227,7 +227,13 @@ import McpFormDrawer from './components/McpFormDrawer.vue';
 const route = useRoute();
 const router = useRouter();
 
-const serviceId = ref(route.query.id as string);
+// 校验并规范化路径参数:重复查询参数(?id=a&id=b)会被 vue-router 解析成数组,
+// 直接 as string 会得到非预期值;含 / ? 等非法字符的 id 会破坏 API 路径段
+// (/mcp/services/${id})或生成错误的可复制端点 URL。限定为字母数字与 ._-、长度
+// ≤63,非法即置空,由 onMounted 的空值兜底统一引导回列表页。
+const serviceId = ref<string>(
+  String(route.query.id ?? '').match(/^[A-Za-z0-9._-]{1,63}$/)?.[0] ?? ''
+);
 const loading = ref(false);
 const mcpConfig = ref<any>(null);
 const activeTab = ref('config');
