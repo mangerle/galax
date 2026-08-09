@@ -111,8 +111,32 @@ fn clean_host_port(host: &str) -> &str {
     }
 }
 
+/// 剥离 IPv6 地址的方括号(如有)。Host 头的 authority 形式恒带方括号
+/// (`[::1]:8080`),配置则可能写成 `::1` 或 `[::1]`——两侧统一剥离后比较,
+/// 两种写法等价。
+///
+/// 仅当括号内是**合法 IPv6 地址**时才剥离:非 IPv6 的方括号输入(如配置笔误
+/// `[example.com]`)保持原样,避免把「原本永不匹配」的无效配置静默变为
+/// 「匹配 example.com」的语义变化(纯增匹配原则:只放宽 `::1` ↔ `[::1]`
+/// 两种 IPv6 写法,不改变任何既有匹配行为)。
+fn strip_ipv6_brackets(s: &str) -> &str {
+    if let Some(inner) = s.strip_prefix('[') {
+        if let Some(inner) = inner.strip_suffix(']') {
+            if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+                return inner;
+            }
+        }
+    }
+    s
+}
+
 /// 匹配域名，支持全局通配 `*`、精确匹配与 `*.example.com` 前缀通配符匹配。
 fn match_host(pattern: &str, host: &str) -> bool {
+    // 方括号归一化:clean_host_port 返回的 IPv6 authority 形式带括号(`[::1]`),
+    // 配置写 `::1` 或 `[::1]` 都应命中(纯增匹配,不会移除既有 `[::1]` 配置的匹配)。
+    let pattern = strip_ipv6_brackets(pattern);
+    let host = strip_ipv6_brackets(host);
+
     // 1. 全局通配符 '*' 匹配任意 Host
     if pattern == "*" {
         return true;
@@ -161,5 +185,27 @@ mod tests {
         // 单 label 语义:*.example.com 不匹配多级子域
         assert!(!match_host("*.example.com", "a.b.example.com"));
         assert!(match_host("*.sub.example.com", "api.sub.example.com"));
+    }
+
+    /// 回归:IPv6 host 谓词两种写法(带/不带方括号)必须等价。
+    /// clean_host_port 返回带括号的 authority 形式(`[::1]`),配置写 `::1` 时
+    /// 旧实现两侧字符串不等、恒不匹配,IPv6 服务 host 谓词静默失效。
+    #[test]
+    fn test_match_host_ipv6_bracket_normalization() {
+        // 配置带括号、实际带括号(clean_host_port 产出形态)
+        assert!(match_host("[::1]", "[::1]"));
+        // 配置不带括号、实际带括号(旧实现不匹配)
+        assert!(match_host("::1", "[::1]"));
+        // 配置带括号、实际不带括号
+        assert!(match_host("[::1]", "::1"));
+        // 两端都不带括号
+        assert!(match_host("::1", "::1"));
+        // IPv6 带端口经 clean_host_port 剥端口后仍为 [::1],命中
+        assert!(match_host("::1", clean_host_port("[::1]:8080")));
+        // 大小写不敏感仍生效
+        assert!(match_host("[2001:DB8::1]", "[2001:db8::1]"));
+        // 方括号不作为普通域名的字面量:非括号形态的 [] 不得被误剥
+        assert!(!match_host("[example.com]", "example.com"));
+        assert!(match_host("example.com", "example.com"));
     }
 }
