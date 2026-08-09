@@ -220,15 +220,25 @@ impl ConfigStore for NacosConfigStore {
         // 本地写锁:串行化进程内的 read-modify-publish
         let _guard = self.write_lock.lock().await;
         let content = self.fetch_content().await?;
-        let mut config = parse_dynamic_config(&content).with_context(|| {
-            format!(
-                "从 Nacos 加载配置失败(data_id={}, group={})",
-                self.data_id, self.group
-            )
-        })?;
+        // 大配置的「YAML 反序列化」与「YAML 序列化」是同步 CPU 密集工作,
+        // 移入 spawn_blocking 不阻塞 async worker(与 File 后端同口径);
+        // 修改闭包是轻量用户代码且可能借用调用方栈(ConfigModify<'_>),
+        // 留在 worker 上执行;网络拉取与发布仍走 async。
+        let data_id = self.data_id.clone();
+        let group = self.group.clone();
+        let mut config = tokio::task::spawn_blocking(move || {
+            parse_dynamic_config(&content)
+                .with_context(|| format!("从 Nacos 加载配置失败(data_id={data_id}, group={group})"))
+        })
+        .await
+        .context("读取配置任务 join 失败")??;
         modify(&mut config).context("修改配置失败")?;
         config.validate().context("修改后配置语义校验失败")?;
-        let new_content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
+        let new_content = tokio::task::spawn_blocking(move || {
+            serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")
+        })
+        .await
+        .context("序列化配置任务 join 失败")??;
 
         let success = tokio::time::timeout(
             NACOS_OP_TIMEOUT,

@@ -288,17 +288,34 @@ impl ConfigStore for FileConfigStore {
     }
 
     async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
-        // 锁横跨整个 load -> 闭包 -> validate -> write 周期,杜绝并发丢失更新
+        // 锁横跨整个 load -> 闭包 -> validate -> write 周期,杜绝并发丢失更新。
+        // tokio Mutex 守卫 Send,可跨 spawn_blocking 的 await 持有。
         let _guard = self.write_lock.lock().await;
-        let mut config = Self::load_from_path(&self.path)?;
+        // 大配置的「读文件 + YAML 反序列化」与「YAML 序列化 + 原子落盘」是同步
+        // CPU 密集工作(1M 路由各 ≈4s),与 load_config 同口径移入 spawn_blocking,
+        // 不阻塞 async worker——旧实现整段在 worker 上同步执行,控制台每次保存
+        // 阻塞 worker,拖慢配置事件循环/健康检查/MySQL poller 等依赖该 runtime
+        // 的任务。修改闭包是轻量用户代码(通常 O(1) 的增删改)且可能借用调用方
+        // 栈(ConfigModify<'_>),留在 worker 上执行。
+        let path = self.path.clone();
+        let mut config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
+            .await
+            .context("读取配置任务 join 失败")??;
         modify(&mut config).context("修改配置失败")?;
         config.validate().context("修改后配置语义校验失败")?;
-        let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
-        // 写入前清空初始缓存:缓存仅在 new -> 首次 load_config(无写操作)间有效。
-        // 任何写操作使文件内容变化,下次 load_config 必须重读权威内容,不能用旧缓存。
-        // 放在 write_atomic 之前,确保并发 load_config 不会拿到"文件已写、缓存仍旧"的裂隙。
-        *self.initial_cache.lock() = None;
-        Self::write_atomic(&self.path, &content)?;
+        let path = self.path.clone();
+        let cache = self.initial_cache.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
+            // 写入前清空初始缓存:缓存仅在 new -> 首次 load_config(无写操作)间有效。
+            // 任何写操作使文件内容变化,下次 load_config 必须重读权威内容,不能用旧缓存。
+            // 放在 write_atomic 之前,确保并发 load_config 不会拿到"文件已写、缓存仍旧"的裂隙。
+            *cache.lock() = None;
+            Self::write_atomic(&path, &content)?;
+            Ok(())
+        })
+        .await
+        .context("写回配置任务 join 失败")??;
         Ok(())
     }
 
