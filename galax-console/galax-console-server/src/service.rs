@@ -378,13 +378,18 @@ impl pingora::services::Service for ConsoleService {
     ) {
         log::info!("控制台集成服务已启动，等待网关动态配置就绪...");
         let store = loop {
+            // 先创建 notified() future 再检查配置:tokio Notify 的 notify_waiters()
+            // 只唤醒「调用之后创建」的等待 future。若先检查再创建 future,set_config_store
+            // 恰好在检查返回 None 与 future 创建之间触发时,唤醒会丢失,console 在此
+            // 永久挂起直至停机(Nacos 监听器 nacos.rs 已用同样的"先建 future 再检查"模式)。
+            let notified = self.gateway.config_store_notify.notified();
             if let Some(s) = self.gateway.config_store() {
                 break s;
             }
             // 预配置窗口期同样响应优雅停机:仅监听 notified() 会让停机信号
             // 被忽略,进程挂起直到配置仓库就绪(可能永不就绪)。
             tokio::select! {
-                _ = self.gateway.config_store_notify.notified() => {}
+                _ = notified => {}
                 _ = shutdown.changed() => {
                     log::info!("控制台服务在等待配置期间收到优雅停机信号，退出");
                     return;
