@@ -41,6 +41,10 @@ pingora:
   threads: 4
   daemon: false
   error_log: "error.log"
+  # 优雅停机宽限期(秒):pingora 默认 300s,远超 k8s 默认 terminationGracePeriodSeconds=30
+  # 或 systemd TimeoutStopSec=90,进程会被编排器 SIGKILL 截断排空、在途连接被强断。
+  # 与部署编排的终止宽限期对齐,缺省即用此值。
+  grace_period_seconds: 30
 
 # 连接超时配置(启动期一次性读取,不支持热更新,修改后需重启)。
 # 作用于所有未配路由级 timeout 的路由;路由级 timeout 可覆盖此值。
