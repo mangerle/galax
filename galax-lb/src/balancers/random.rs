@@ -27,7 +27,7 @@ impl LoadBalancer for RandomBalancer {
         if instances.is_empty() {
             return None;
         }
-        let rand_idx = fast_random(&self.index, instances.len() as u64);
+        let rand_idx = fast_random(&self.index, instances.len() as u64) as usize;
         Some(instances[rand_idx].clone())
     }
 }

@@ -540,7 +540,7 @@ pub fn new_random_state() -> AtomicU64 {
 }
 
 #[inline]
-pub fn fast_random(state: &AtomicU64, limit: u64) -> usize {
+pub fn fast_random(state: &AtomicU64, limit: u64) -> u64 {
     if limit <= 1 {
         return 0;
     }
@@ -548,15 +548,19 @@ pub fn fast_random(state: &AtomicU64, limit: u64) -> usize {
     // 推进后的状态采样。旧实现对递增计数器哈希——连续计数器的输出低比特
     // 位交替,limit=2 时是精确的 0,1,0,1 可预测模式;且所有 LB 实例同起点
     // 产出相同调度。xorshift64(0)=0 是固定点,首调用从 1 起步(max(1))。
-    // limit 用 u64 接收:32 位平台上 usize 只有 32 位,调用方传 u64 总权重
-    // 不会截断(见 weighted_random 的 total_weight 调用点)。
+    // 返回 u64 而非 usize:32 位平台上 usize 只有 32 位,`(采样 % limit) as
+    // usize` 会把 ≥2^32 的采样值截断回绕——总权重超过 2^32 时,落在 2^32
+    // 之后的累积区间永远无法被采样到,对应实例被饿死(见 weighted_random
+    // 的 total_weight 调用点);u64 返回值使「64 位状态空间」声明在全部
+    // 平台成立。需要索引的调用点在自身站点按 usize 转换(索引受实例数
+    // 约束,必然 < 2^32)。
     let new_state = state
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
             Some(xorshift64(v.max(1)))
         })
         .unwrap_or(0)
         .max(1);
-    (new_state % limit) as usize
+    new_state % limit
 }
 
 fn build_tcp_checker(
@@ -680,7 +684,7 @@ mod tests {
         // 分布健全性:limit=3 下 1000 次采样应覆盖全部三个取值
         let mut seen = [false; 3];
         for _ in 0..1000 {
-            seen[fast_random(&state, 3)] = true;
+            seen[fast_random(&state, 3) as usize] = true;
         }
         assert!(seen.iter().all(|s| *s), "limit=3 的采样应覆盖全部取值");
     }

@@ -96,7 +96,7 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
         // 全零权重:所有实例 weight 均为 0 时 SWRR 退化为"永远选最后一个"。
         // 回退到均匀随机,与 WeightedRandomBalancer 的全零权重处理保持一致。
         if total_weight == 0 {
-            let rand_idx = fast_random(&self.index, instances.len() as u64);
+            let rand_idx = fast_random(&self.index, instances.len() as u64) as usize;
             return Some(instances[rand_idx].clone());
         }
 

@@ -28,7 +28,7 @@ impl Default for PowerOfTwoChoicesBalancer {
 impl PowerOfTwoChoicesBalancer {
     /// 零依赖的伪随机数生成器，在 [0, limit) 之间生成索引
     fn get_random(&self, limit: usize) -> usize {
-        fast_random(&self.index, limit as u64)
+        fast_random(&self.index, limit as u64) as usize
     }
 }
 
