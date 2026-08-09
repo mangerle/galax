@@ -94,18 +94,24 @@ impl BreakerRuntime {
 
     /// 记录一次调用结果。
     ///
-    /// `is_probe`:本次响应是否属于 HalfOpen 探测请求(由 request_filter 放行
-    /// 探测时在 ctx.breaker_probe 置位)。响应不携带请求身份,Closed 时期遗留的
-    /// 慢请求(慢上游正是熔断器最需要应对的场景)其响应可能在 Open→冷却→
-    /// HalfOpen 期间到达——若误当探测结果:释放真实探测的槽位、把遗留请求的
-    /// 耗时计入探测成功数、或由遗留失败重新打开熔断器(上游已恢复却额外中断)。
-    /// 非探测请求的响应在 HalfOpen 分支必须忽略,不得触碰探测状态机。
+    /// `probe_started_at`:本次响应若属于 HalfOpen 探测请求,为放行时快照的
+    /// 在途探测发起时刻(由 request_filter 放行探测时从
+    /// `recovery.current_probe_started_at()` 快照进 ctx.breaker_probe_started_at);
+    /// 非探测请求为 None。响应不携带请求身份,两类非当前探测的响应必须忽略:
+    /// 1. **Closed 时期遗留的慢请求**(慢上游正是熔断器最需要应对的场景)其响应
+    ///    可能在 Open→冷却→HalfOpen 期间到达——若误当探测结果:释放真实探测的
+    ///    槽位、把遗留请求的耗时计入探测成功数、或由遗留失败重新打开熔断器;
+    /// 2. **上一轮已超时探测的迟到响应**:探测 A 超时回退 Open(enter_open 清空
+    ///    探测槽)后冷却到期、新探测 B 已放行,此刻 A 的响应才到达——其快照是
+    ///    A 的发起时刻,与当前在途探测 B 不一致。旧实现仅凭布尔 is_probe 无法
+    ///    区分,迟到响应会释放 B 的槽位(单探测不变量破坏)、按过期信息记账
+    ///    (上游已恢复却被重新打开)。快照比对不一致即忽略。
     pub fn on_response(
         &mut self,
         is_failure: bool,
         duration_ms: u64,
         now: Instant,
-        is_probe: bool,
+        probe_started_at: Option<Instant>,
     ) {
         let is_slow = duration_ms >= self.slow_call_duration_ms;
         match self.state {
@@ -124,10 +130,15 @@ impl BreakerRuntime {
                 }
             }
             BreakerState::HalfOpen => {
-                // 非探测请求的遗留响应(Closed 时期放行、响应晚到):忽略,
+                // 归属校验:非探测请求(None)或快照与当前在途探测不一致的
+                // 迟到响应(遗留请求 / 已超时探测的迟到响应),一律忽略,
                 // 不得释放探测槽、不得计入探测成功数、不得触发重开。
-                if !is_probe {
-                    log::debug!("熔断降级插件: 半开 (HalfOpen) 状态收到非探测请求的遗留响应,忽略");
+                if probe_started_at.is_none()
+                    || probe_started_at != self.recovery.current_probe_started_at()
+                {
+                    log::debug!(
+                        "熔断降级插件: 半开 (HalfOpen) 状态收到非当前探测的响应(遗留请求或过期探测迟到),忽略"
+                    );
                     return;
                 }
                 // 探测请求已返回,释放探测槽

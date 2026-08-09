@@ -46,6 +46,14 @@ impl RecoveryManager {
         self.probe_started_at = Some(now);
     }
 
+    /// 当前在途探测的发起时刻(无在途探测时为 None)。
+    ///
+    /// 供插件层在放行探测时快照到请求上下文,响应侧据此区分「本轮在途探测
+    /// 的响应」与「已超时探测的迟到响应」(见 ctx.breaker_probe_started_at)。
+    pub fn current_probe_started_at(&self) -> Option<Instant> {
+        self.probe_started_at
+    }
+
     pub fn reset_probe(&mut self) {
         self.probe_in_flight = false;
         self.probe_started_at = None;

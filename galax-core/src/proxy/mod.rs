@@ -39,6 +39,7 @@ impl ProxyHttp for Gateway {
             original_path: None,
             original_query: None,
             breaker_probe: false,
+            breaker_probe_started_at: None,
         }
     }
 

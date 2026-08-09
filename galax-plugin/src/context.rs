@@ -85,6 +85,17 @@ pub struct GatewayCtx {
     /// 时置位,response_filter / on_proxy_error 据此判定响应归属,非探测请求
     /// 的响应在 HalfOpen 分支直接忽略。仅熔断器启用时置位,其余请求保持 false。
     pub breaker_probe: bool,
+
+    /// 本请求作为探测放行时,熔断器在途探测的发起时刻快照(CircuitBreaker 插件使用)。
+    ///
+    /// `breaker_probe` 只标记「放行时处于 HalfOpen」,无法区分**本轮在途探测**
+    /// 与**上一轮已超时探测的迟到响应**——探测 A 超时回退 Open、冷却后新探测 B
+    /// 放行,若 A 的响应此刻到达,`breaker_probe=true` 会让 A 的结果被当成 B 的
+    /// 探测结果记账(释放 B 的槽位、按过期信息重开熔断器)。request_filter 放行
+    /// 探测时在同一把锁内快照 `probe_started_at`,response_filter / on_proxy_error
+    /// 先与熔断器当前在途探测的发起时刻比对,一致才记账。仅探测请求填充,
+    /// 其余请求保持 None。
+    pub breaker_probe_started_at: Option<std::time::Instant>,
 }
 
 impl GatewayCtx {
