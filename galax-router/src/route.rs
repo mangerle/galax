@@ -130,12 +130,27 @@ fn strip_ipv6_brackets(s: &str) -> &str {
     s
 }
 
+/// 剥离 DNS FQDN 结尾点(若存在且剥离后非空),用于匹配前的归一化比较。
+/// 裸 `.` 或空串保持原样,避免把无效输入变成匹配空主机。
+fn trim_trailing_dot(s: &str) -> &str {
+    match s.strip_suffix('.') {
+        Some(stripped) if !stripped.is_empty() => stripped,
+        _ => s,
+    }
+}
+
 /// 匹配域名，支持全局通配 `*`、精确匹配与 `*.example.com` 前缀通配符匹配。
 fn match_host(pattern: &str, host: &str) -> bool {
     // 方括号归一化:clean_host_port 返回的 IPv6 authority 形式带括号(`[::1]`),
     // 配置写 `::1` 或 `[::1]` 都应命中(纯增匹配,不会移除既有 `[::1]` 配置的匹配)。
     let pattern = strip_ipv6_brackets(pattern);
     let host = strip_ipv6_brackets(host);
+
+    // FQDN 尾点归一化:DNS 权威形式域名可带结尾点(`api.example.com.` 与
+    // `api.example.com` 等价,常见于 DNS LB / absolute-form URI 的 Host 头)。
+    // 两侧同时剥尾点后比较(纯增匹配:只放宽两种等价写法,不改既有匹配)。
+    let pattern = trim_trailing_dot(pattern);
+    let host = trim_trailing_dot(host);
 
     // 1. 全局通配符 '*' 匹配任意 Host
     if pattern == "*" {
