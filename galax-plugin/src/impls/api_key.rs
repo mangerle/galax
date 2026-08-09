@@ -160,13 +160,33 @@ impl ApiKeyPlugin {
 /// 解析 URL Query 参数并执行 Percent-Decoding (URL 解码)。
 /// 返回 trim 后的值:旧实现返回未 trim 的原始值,`api_key= key ` 永远
 /// 无法匹配配置中的 `key`(合法客户端带空白被误判 401)。
+///
+/// 认证在热路径上,按值形态避免不必要的分配:
+/// - 未编码值(form_urlencoded 产出 `Cow::Borrowed`)零分配借用;
+/// - 已解码值(`Cow::Owned`)在无需 trim 时原样返回,需要 trim 时才重建。
 fn parse_query_value<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
     for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
         if k == name {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(Cow::Owned(trimmed.to_string()));
-            }
+            return match v {
+                Cow::Borrowed(b) => {
+                    let t = b.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(Cow::Borrowed(t))
+                    }
+                }
+                Cow::Owned(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else if t.len() == s.len() {
+                        Some(Cow::Owned(s))
+                    } else {
+                        Some(Cow::Owned(t.to_string()))
+                    }
+                }
+            };
         }
     }
     None
