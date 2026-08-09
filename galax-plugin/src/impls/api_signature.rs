@@ -136,6 +136,8 @@ pub struct ApiSignaturePlugin {
     replay_cache: DashMap<String, ReplayEntry>,
     // 防重放窗口,与 clock_skew_seconds 一致
     replay_ttl: Duration,
+    // 声明 X-Body-Sha256 时请求体的缓冲上限(见配置 max_body_buffer_bytes)
+    body_buffer_limit: usize,
 }
 
 impl ApiSignaturePlugin {
@@ -143,6 +145,7 @@ impl ApiSignaturePlugin {
         clock_skew_seconds: u64,
         app_secrets: HashMap<String, String>,
         require_body_sha256: bool,
+        body_buffer_limit: usize,
     ) -> Self {
         Self {
             clock_skew_seconds,
@@ -150,6 +153,7 @@ impl ApiSignaturePlugin {
             require_body_sha256,
             replay_cache: DashMap::new(),
             replay_ttl: Duration::from_secs(clock_skew_seconds),
+            body_buffer_limit,
         }
     }
 
@@ -391,10 +395,10 @@ impl GatewayPlugin for ApiSignaturePlugin {
             let buf = ctx.request_body_buffer.get_or_insert_with(Vec::new);
             // 先检查再扩展:旧实现先 extend 后检查,单个超大块(如 100MB)
             // 会先完整落内存再被拒绝,瞬时内存超限一个块大小。
-            if buf.len() + b.len() > BODY_BUFFER_LIMIT {
+            if buf.len() + b.len() > self.body_buffer_limit {
                 log::warn!(
                     "ApiSignature 插件拦截: 请求体超过摘要校验缓冲上限({})",
-                    BODY_BUFFER_LIMIT
+                    self.body_buffer_limit
                 );
                 return Ok(PluginAction::reject(
                     413,
@@ -454,6 +458,9 @@ pub struct ApiSignatureConfig {
     /// 默认 `false`:请求体摘要是可选的签名材料,客户端不声明时 body 不在签名覆盖
     /// 范围内,可被篡改后重放。对写接口建议开启,使请求体纳入完整性保护。
     pub require_body_sha256: Option<bool>,
+    /// 声明 `X-Body-Sha256` 时请求体的缓冲上限(字节),默认 64MiB。摘要校验
+    /// 通过前请求体需整体驻留内存,按部署内存预算调小可收紧该占用面。
+    pub max_body_buffer_bytes: Option<u64>,
 }
 
 impl GatewayPluginWithConfig for ApiSignaturePlugin {
@@ -464,6 +471,10 @@ impl GatewayPluginWithConfig for ApiSignaturePlugin {
             config.clock_skew_seconds.unwrap_or(300),
             config.app_secrets,
             config.require_body_sha256.unwrap_or(false),
+            config
+                .max_body_buffer_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(BODY_BUFFER_LIMIT),
         )))
     }
 }
