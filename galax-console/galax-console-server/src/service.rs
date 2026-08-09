@@ -445,4 +445,10 @@ impl pingora::services::Service for ConsoleService {
     fn name(&self) -> &str {
         "ConsoleService"
     }
+
+    /// 管理面 Web 服务,低并发 + 全异步,1 个 tokio worker 足够:覆盖全局
+    /// pingora.threads(4),否则每个服务都占 4 线程,线程数被服务数成倍放大。
+    fn threads(&self) -> Option<usize> {
+        Some(1)
+    }
 }

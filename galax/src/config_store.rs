@@ -235,6 +235,12 @@ impl Service for ConfigStoreService {
     fn name(&self) -> &str {
         "ConfigStoreService"
     }
+
+    /// 单循环后台服务,1 个 tokio worker 足够:覆盖全局 pingora.threads(4),
+    /// 否则每个服务都占 4 线程,线程数被服务数成倍放大。
+    fn threads(&self) -> Option<usize> {
+        Some(1)
+    }
 }
 
 /// 将一批事件汇总为简短类型名列表,供变更日志输出「更新了什么」而非全量统计。

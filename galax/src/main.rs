@@ -76,6 +76,8 @@ fn setup_observability(
         &config.observability,
     ));
     let mut svc = Service::new("Observability".to_string(), app);
+    // 健康/指标接口低并发,1 个 worker 足够(避免全局 pingora.threads=4 放大)
+    svc.threads = Some(1);
     let addr = format!("0.0.0.0:{}", config.observability.port);
     svc.add_tcp(&addr);
     server.add_service(svc);
