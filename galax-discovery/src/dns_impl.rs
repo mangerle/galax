@@ -49,6 +49,11 @@ impl DnsDiscoveryClient {
         let subscribers = Arc::new(TokioMutex::new(HashMap::new()));
 
         // 初始解析(port None 时 resolve_domain 内部用 0 做 lookup 端口)
+        // 解析结果按成败记录:初始解析失败(resolve_interval_secs=0 时)触发
+        // 一次性后台重试;解析成功但无记录(域名无 A 记录)是合法空结果,
+        // 不视为失败——旧实现用「实例列表为空」判定,把空结果误当失败,
+        // 启动无谓的一次性后台任务(多解析一次即退出,行为无害但语义不符)。
+        let mut initial_failed = false;
         match Self::resolve_domain(&domain, &service_name, port, &ip_version).await {
             Ok(insts) => {
                 log::info!(
@@ -61,6 +66,7 @@ impl DnsDiscoveryClient {
                 instances.store(Arc::new(insts));
             }
             Err(e) => {
+                initial_failed = true;
                 log::warn!(
                     "DNS 源 [id={}, service={}, domain={}] 初始解析失败:{:?},后台任务将持续重试",
                     id,
@@ -73,8 +79,8 @@ impl DnsDiscoveryClient {
 
         // 启动后台周期解析任务。
         // resolve_interval_secs=0 时:仅在初始解析失败的情况下启动一次性重试任务,
-        // 避免域名暂时不可达导致实例永久为空;初始解析成功则不启动任何后台任务。
-        let initial_failed = instances.load().is_empty();
+        // 避免域名暂时不可达导致实例永久为空;初始解析成功(含成功但无记录)
+        // 则不启动任何后台任务。
         let need_background = resolve_interval_secs > 0 || initial_failed;
         let task_handle = if need_background {
             let task_instances = instances.clone();
