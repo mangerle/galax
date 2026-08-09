@@ -38,6 +38,8 @@ pub struct ConfigStoreService {
     /// 启动配置的 discovery 源,首次启动时作为 ConfigStore 种子写入(若 ConfigStore 为空),
     /// 之后统一由 ConfigStore(控制台)管理。消除"启动配置源 vs ConfigStore 源共存"。
     startup_discovery: Vec<DiscoveryConfig>,
+    /// 本服务使用的 tokio worker 数(来自 gateway.yaml 的 background_threads)
+    background_threads: usize,
 }
 
 impl ConfigStoreService {
@@ -45,11 +47,13 @@ impl ConfigStoreService {
         gateway: Arc<Gateway>,
         spec: DynamicConfigSpec,
         startup_discovery: Vec<DiscoveryConfig>,
+        background_threads: usize,
     ) -> Self {
         Self {
             gateway,
             spec,
             startup_discovery,
+            background_threads,
         }
     }
 
@@ -236,10 +240,10 @@ impl Service for ConfigStoreService {
         "ConfigStoreService"
     }
 
-    /// 单循环后台服务,1 个 tokio worker 足够:覆盖全局 pingora.threads(4),
-    /// 否则每个服务都占 4 线程,线程数被服务数成倍放大。
+    /// 控制面服务线程数取自 gateway.yaml 的 `background_threads`:覆盖全局
+    /// pingora.threads(4),否则每个服务都占 4 线程,线程数被服务数成倍放大。
     fn threads(&self) -> Option<usize> {
-        Some(1)
+        Some(self.background_threads)
     }
 }
 

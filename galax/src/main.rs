@@ -76,8 +76,8 @@ fn setup_observability(
         &config.observability,
     ));
     let mut svc = Service::new("Observability".to_string(), app);
-    // 健康/指标接口低并发,1 个 worker 足够(避免全局 pingora.threads=4 放大)
-    svc.threads = Some(1);
+    // 健康/指标接口低并发,用 background_threads(避免全局 pingora.threads=4 放大)
+    svc.threads = Some(config.background_threads);
     let addr = format!("0.0.0.0:{}", config.observability.port);
     svc.add_tcp(&addr);
     server.add_service(svc);
@@ -104,6 +104,7 @@ fn setup_console(
         config.console.jwt_secret.clone(),
         config.console.tls_cert.clone(),
         config.console.tls_key.clone(),
+        config.background_threads,
     );
     server.add_service(svc);
     Ok(())
@@ -167,14 +168,22 @@ fn assemble_server(
         gateway.clone(),
         config.dynamic_config.clone(),
         config.discovery.clone(),
+        config.background_threads,
     ));
     server.add_service(DynamicRouteDiscoveryService::new(
         gateway.clone(),
         lb_registry.clone(),
         config.dynamic_route,
+        config.background_threads,
     ));
-    server.add_service(health_check::HealthCheckService::new(lb_registry.clone()));
-    server.add_service(McpRefreshService::new(gateway.clone()));
+    server.add_service(health_check::HealthCheckService::new(
+        lb_registry.clone(),
+        config.background_threads,
+    ));
+    server.add_service(McpRefreshService::new(
+        gateway.clone(),
+        config.background_threads,
+    ));
 
     setup_observability(&mut server, gateway, &config)?;
     setup_console(&mut server, gateway, &config, system_info)?;

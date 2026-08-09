@@ -403,11 +403,16 @@ async fn refresh_one_service(
 /// MCP 远程 OpenAPI 定时刷新后台服务，由 Pingora 容器统一管理生命周期。
 pub struct McpRefreshService {
     gateway: Arc<Gateway>,
+    /// 本服务使用的 tokio worker 数(来自 gateway.yaml 的 background_threads)
+    background_threads: usize,
 }
 
 impl McpRefreshService {
-    pub fn new(gateway: Arc<Gateway>) -> Self {
-        Self { gateway }
+    pub fn new(gateway: Arc<Gateway>, background_threads: usize) -> Self {
+        Self {
+            gateway,
+            background_threads,
+        }
     }
 }
 
@@ -502,9 +507,9 @@ impl pingora::services::Service for McpRefreshService {
         "McpRefreshService"
     }
 
-    /// 定时刷新后台服务,1 个 tokio worker 足够:覆盖全局 pingora.threads(4),
-    /// 否则每个服务都占 4 线程,线程数被服务数成倍放大。
+    /// 控制面服务线程数取自 gateway.yaml 的 `background_threads`:覆盖全局
+    /// pingora.threads(4),否则每个服务都占 4 线程,线程数被服务数成倍放大。
     fn threads(&self) -> Option<usize> {
-        Some(1)
+        Some(self.background_threads)
     }
 }

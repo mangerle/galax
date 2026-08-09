@@ -27,6 +27,8 @@ pub struct DynamicRouteDiscoveryService {
     lb_registry: Arc<LoadBalancerRegistry>,
     /// 是否开启服务发现衍生的兜底路由自动同步
     dynamic_route: bool,
+    /// 本服务使用的 tokio worker 数(来自 gateway.yaml 的 background_threads)
+    background_threads: usize,
 }
 
 impl DynamicRouteDiscoveryService {
@@ -34,11 +36,13 @@ impl DynamicRouteDiscoveryService {
         gateway: Arc<Gateway>,
         lb_registry: Arc<LoadBalancerRegistry>,
         dynamic_route: bool,
+        background_threads: usize,
     ) -> Self {
         Self {
             gateway,
             lb_registry,
             dynamic_route,
+            background_threads,
         }
     }
 }
@@ -141,9 +145,9 @@ impl Service for DynamicRouteDiscoveryService {
         "DynamicRouteDiscoveryService"
     }
 
-    /// 单循环后台服务,1 个 tokio worker 足够:覆盖全局 pingora.threads(4),
-    /// 否则每个服务都占 4 线程,线程数被服务数成倍放大。
+    /// 控制面服务线程数取自 gateway.yaml 的 `background_threads`:覆盖全局
+    /// pingora.threads(4),否则每个服务都占 4 线程,线程数被服务数成倍放大。
     fn threads(&self) -> Option<usize> {
-        Some(1)
+        Some(self.background_threads)
     }
 }

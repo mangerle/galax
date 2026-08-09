@@ -348,6 +348,8 @@ pub struct ConsoleService {
     /// 可选 TLS 证书/私钥 PEM 路径:配置后控制台以 HTTPS 监听
     tls_cert: Option<String>,
     tls_key: Option<String>,
+    /// 本服务使用的 tokio worker 数(来自 gateway.yaml 的 background_threads)
+    background_threads: usize,
 }
 
 impl ConsoleService {
@@ -357,6 +359,7 @@ impl ConsoleService {
         jwt_secret: String,
         tls_cert: Option<String>,
         tls_key: Option<String>,
+        background_threads: usize,
     ) -> Self {
         Self {
             gateway,
@@ -364,6 +367,7 @@ impl ConsoleService {
             jwt_secret,
             tls_cert,
             tls_key,
+            background_threads,
         }
     }
 }
@@ -446,9 +450,9 @@ impl pingora::services::Service for ConsoleService {
         "ConsoleService"
     }
 
-    /// 管理面 Web 服务,低并发 + 全异步,1 个 tokio worker 足够:覆盖全局
+    /// 控制面服务线程数取自 gateway.yaml 的 `background_threads`:覆盖全局
     /// pingora.threads(4),否则每个服务都占 4 线程,线程数被服务数成倍放大。
     fn threads(&self) -> Option<usize> {
-        Some(1)
+        Some(self.background_threads)
     }
 }

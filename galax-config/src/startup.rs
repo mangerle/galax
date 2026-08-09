@@ -518,6 +518,16 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub dynamic_route: bool,
 
+    /// 控制面(后台)服务线程数:ConfigStore / 动态路由同步 / 健康检查 / MCP 刷新 /
+    /// 控制台 / 可观测性等非数据面服务的 tokio worker 数,默认 1。
+    ///
+    /// 这些服务都是单循环或低并发负载,1 个 worker 足够;数据面代理的线程数由
+    /// `pingora.threads` 控制。调大仅在你观察到某个控制面服务成为瓶颈时才有意义。
+    /// pingora 的 `threads()` 默认回落到全局 `pingora.threads`,不加此开关会令
+    /// 每个后台服务都占满数据面线程数(线程数被服务数成倍放大)。
+    #[serde(default = "GatewayConfig::default_background_threads")]
+    pub background_threads: usize,
+
     /// 动态配置源规格
     pub dynamic_config: DynamicConfigSpec,
 
@@ -556,6 +566,11 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// `background_threads` 默认值:控制面服务 1 个 tokio worker 即可。
+    fn default_background_threads() -> usize {
+        1
+    }
+
     /// 配合 Pingora 命令行参数 Opt，尝试从其指定的路径加载配置文件。
     /// 如果 Opt 中未指定 conf 路径，则默认加载当前目录下的 "gateway.yaml" 兜底。
     pub fn load_from_opt(opt: &pingora::server::configuration::Opt) -> anyhow::Result<Self> {
@@ -583,6 +598,11 @@ impl GatewayConfig {
         self.ensure_no_port_conflict()?;
         self.validate_console()?;
         self.validate_discovery()?;
+        // background_threads=0 会让 tokio worker_threads(0) 在运行时 panic,
+        // 配置期显式拒绝。
+        if self.background_threads == 0 {
+            anyhow::bail!("background_threads 必须大于 0");
+        }
         Ok(())
     }
 
@@ -833,6 +853,7 @@ mod tests {
             tls: TlsConfig::default(),
             discovery: vec![],
             dynamic_route: false,
+            background_threads: 1,
             dynamic_config: DynamicConfigSpec::File {
                 path: "x.yaml".to_string(),
             },
