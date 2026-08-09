@@ -26,7 +26,8 @@ const routes: RouteRecordRaw[] = [
         path: 'discovery',
         name: 'DiscoverySources',
         component: () => import('../views/discovery/index.vue'),
-        meta: { title: '服务来源', icon: 'CloudServerOutlined' }
+        // 发现源接口已 admin-only(server/router.rs):菜单与路由同步收敛,user 不可见
+        meta: { title: '服务来源', icon: 'CloudServerOutlined', requireAdmin: true }
       },
       {
         path: 'service',
