@@ -1,3 +1,4 @@
+use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -327,6 +328,14 @@ impl LoadBalancerRegistry {
     /// 服务间并发执行(上限 32):服务数多时串行遍历会使单轮耗时远超健康检查
     /// tick(如 5s),检查积压、状态机翻转延迟;服务内部仍按各自 LB 的
     /// health_parallel 配置决定串行或并发探测(语义不变)。
+    ///
+    /// 每服务一轮检查独立 spawn、**不等待全部完成**:旧实现 JoinSet 等全部
+    /// 轮次结束才返回,单个慢服务(串行探测下大实例表一轮可达数分钟)会把
+    /// 整个健康检查系统拖成批量积压——其余服务的检查被整体推迟到慢服务
+    /// 轮次结束,死实例的剔除与恢复检测延迟数分钟。各服务自身的 interval
+    /// 门控(last_health_check_at)与 check_in_progress 保证轮次不重叠、不
+    /// 超频,无需在调用侧等待;并发上限由共享信号量收敛(服务数多时防止
+    /// 同时打向上游的探测洪峰)。
     pub async fn run_all_health_checks(&self) {
         const MAX_CONCURRENT: usize = 32;
         // 先快照所有已就绪 LB(Arc clone 仅增引用计数),避免遍历期间跨 await
@@ -340,15 +349,31 @@ impl LoadBalancerRegistry {
             })
             .collect();
 
-        let mut set = tokio::task::JoinSet::new();
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
         for lb in lbs {
-            if set.len() >= MAX_CONCURRENT {
-                // 满员:先回收一个已完成的任务再派发,保持并发上限
-                let _ = set.join_next().await;
-            }
-            set.spawn(async move { lb.run_health_check().await });
+            let sem = sem.clone();
+            tokio::spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                // 任务级 panic 用 catch_unwind 捕获:记日志暴露而非静默吞掉
+                // (状态机翻转丢失会表现为健康列表停滞,无日志难排查)。
+                // 每轮检查自愈:panic 只死本轮,下个 tick 重新执行。
+                // AssertUnwindSafe:ServiceLoadBalancer 内部为 Mutex/ArcSwap,
+                // 非 RefUnwindSafe——此处仅记录 panic 不触碰状态,单写者
+                // (check_in_progress)已保证并发一致性,标注安全。
+                if let Err(panic) = std::panic::AssertUnwindSafe(lb.run_health_check())
+                    .catch_unwind()
+                    .await
+                {
+                    log::error!(
+                        "健康检查任务 panic [service={}]: {:?}",
+                        lb.service_name(),
+                        panic
+                    );
+                }
+            });
         }
-        while set.join_next().await.is_some() {}
     }
 
     /// 热切换服务级 LB 策略配置。

@@ -171,6 +171,11 @@ impl ServiceLoadBalancer {
         self.instances.load_full()
     }
 
+    /// 服务名(日志与诊断用)。
+    pub fn service_name(&self) -> &str {
+        &self.service_name
+    }
+
     /// 获取健康的实例列表。
     /// 当健康检查未配置时, 返回全部实例(行为不变)。
     pub fn healthy_instances(&self) -> Arc<Vec<Arc<ServiceInstance>>> {
