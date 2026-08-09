@@ -140,7 +140,10 @@ impl ApiKeyPlugin {
         // 2. 其次从 Query 参数检索匹配（包含 Percent-Decoding 还原）
         if let Some(query) = session.req_header().uri.query() {
             for q_name in &self.query_names {
-                if let Some(val) = parse_query_value(query, q_name) {
+                // 扫描该参数名的**全部**取值:旧实现只取第一个匹配值,重复参数
+                // (?api_key=stale&api_key=valid)时首个失效即误判 401,合法客户端
+                // 或复写 query 参数的代理被拒绝(DoS,非绕过)。
+                for val in query_values(query, q_name) {
                     if let Some(client_id) = self.key_map.get(val.as_ref()) {
                         return AuthResult::Success {
                             client_id: client_id.as_str(),
@@ -167,6 +170,10 @@ impl ApiKeyPlugin {
 /// 认证在热路径上,按值形态避免不必要的分配:
 /// - 未编码值(form_urlencoded 产出 `Cow::Borrowed`)零分配借用;
 /// - 已解码值(`Cow::Owned`)在无需 trim 时原样返回,需要 trim 时才重建。
+///
+/// 认证侧已改用 [`query_values`] 扫描全部同名取值;本函数仅保留供单测验证
+/// 取值口径。
+#[cfg(test)]
 fn parse_query_value<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
     for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
         if k == name {
@@ -193,6 +200,40 @@ fn parse_query_value<'a>(query: &'a str, name: &str) -> Option<Cow<'a, str>> {
         }
     }
     None
+}
+
+/// 返回 query 串中指定参数名的**全部**非空取值(percent-decode + trim 后)。
+/// 与 [`parse_query_value`] 的取值口径一致,但遍历所有同名参数而非只取首个:
+/// 重复参数(`?api_key=stale&api_key=valid`)下,任一取值命中密钥即应放行。
+fn query_values<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = Cow<'a, str>> + 'a {
+    url::form_urlencoded::parse(query.as_bytes())
+        .filter(move |(k, _)| k == name)
+        .filter_map(|(_, v)| {
+            // 先 match 再 trim:借用 Cow 内层(&'a str 或 owned),trim 结果的生命
+            // 周期与迭代数据一致(与 parse_query_value 同结构;若先 trim 本地 v
+            // 再 match,返回的借用会指向闭包内的临时值,编译不过)。
+            match v {
+                Cow::Borrowed(b) => {
+                    let t = b.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(Cow::Borrowed(t))
+                    }
+                }
+                Cow::Owned(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else if t.len() == s.len() {
+                        // 无需 trim:原样返回 owned,避免重建
+                        Some(Cow::Owned(s))
+                    } else {
+                        Some(Cow::Owned(t.to_string()))
+                    }
+                }
+            }
+        })
 }
 
 /// 从 query 串中剔除指定参数(凭证剥离用),返回剔除后的 query 串;
