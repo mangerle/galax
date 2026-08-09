@@ -14,6 +14,30 @@ use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::mcp;
 use crate::metrics;
 
+/// 插件短路统一记账:补记 `PLUGIN_SHORT_CIRCUITS` 指标与 `REQUESTS` 计数。
+///
+/// 请求在 request_filter / 请求体 / 响应体阶段被插件短路时,`handle_logging`
+/// 对 `short_circuited` 请求跳过 `REQUESTS` 计数,故每个短路点必须手动补记,
+/// 否则这些拦截在监控中完全不可见。短路点共 3 处(run_request_plugins /
+/// handle_request_body_filter / handle_response_body_filter),旧实现各写一份
+/// 相同样板(route_id + method + itoa 状态码 + 两处指标递增),收敛于此单一实现,
+/// 避免后续新增短路点时漏记或口径分叉。
+fn record_plugin_short_circuit(
+    ctx: &GatewayCtx,
+    session: &Session,
+    plugin: &dyn GatewayPlugin,
+    status: u16,
+) {
+    let route_id = ctx.route_id();
+    let method = session.req_header().method.as_str();
+    let mut buf = itoa::Buffer::new();
+    let status_str = buf.format(status);
+    metrics::PLUGIN_SHORT_CIRCUITS
+        .with_label_values(&[route_id, plugin.name(), status_str])
+        .inc();
+    record_request(route_id, method, status);
+}
+
 impl Gateway {
     pub(crate) async fn handle_early_request_filter(
         &self,
@@ -193,14 +217,7 @@ impl Gateway {
                     headers,
                 }) => {
                     info!("前置插件 [{}] 拦截了请求并触发了短路", plugin.name());
-                    let route_id = ctx.route_id();
-                    let method = session.req_header().method.as_str();
-                    let mut buf = itoa::Buffer::new();
-                    let status_str = buf.format(status);
-                    metrics::PLUGIN_SHORT_CIRCUITS
-                        .with_label_values(&[route_id, plugin.name(), status_str])
-                        .inc();
-                    record_request(route_id, method, status);
+                    record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
                     ctx.short_circuited = true;
                     // MCP 路由上的插件短路(如鉴权 401)同样附加 CORS 头:
                     // 短路路径不经 response_filter,CorsPlugin 执行不到,
@@ -305,17 +322,9 @@ impl Gateway {
                             headers,
                         }) => {
                             ctx.short_circuited = true;
-                            // 与 request_filter 阶段短路一致:手动计数指标(handle_logging
-                            // 对 short_circuited 请求跳过 REQUESTS 计数,短路点不补记则
-                            // 请求体超限类拦截在监控中完全不可见)。
-                            let route_id = ctx.route_id();
-                            let method = session.req_header().method.as_str();
-                            let mut buf = itoa::Buffer::new();
-                            let status_str = buf.format(status);
-                            metrics::PLUGIN_SHORT_CIRCUITS
-                                .with_label_values(&[route_id, plugin.name(), status_str])
-                                .inc();
-                            record_request(route_id, method, status);
+                            // 与 request_filter 阶段短路一致:手动补记指标与请求计数
+                            // (见 record_plugin_short_circuit 注释)。
+                            record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
                             let _ = respond_short_circuit(session, status, &sc_body, headers).await;
                             *body = None;
                             // body 阶段短路是通用插件机制(任何插件都可在此短路),
@@ -389,16 +398,9 @@ impl Gateway {
                         Ok(galax_plugin::PluginAction::ShortCircuit { .. }) => {
                             *body = None;
                             ctx.short_circuited = true;
-                            // 响应体超限截断同样补记短路指标与请求计数(见 request_body_filter)
-                            let route_id = ctx.route_id();
-                            let method = session.req_header().method.as_str();
+                            // 响应体超限截断同样补记短路指标与请求计数(见 record_plugin_short_circuit)
                             let status = ctx.upstream_status.unwrap_or(502);
-                            let mut buf = itoa::Buffer::new();
-                            let status_str = buf.format(status);
-                            metrics::PLUGIN_SHORT_CIRCUITS
-                                .with_label_values(&[route_id, plugin.name(), status_str])
-                                .inc();
-                            record_request(route_id, method, status);
+                            record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
                             // body 阶段短路是通用插件机制(任何插件都可在此短路),
                             // 日志带插件名与状态码,不再硬编码"响应体超过大小限制"
                             // 误导排查(该文案仅适用于 body 大小类插件,与
