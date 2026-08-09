@@ -494,7 +494,9 @@ fn lookup_ref(spec: &OpenApiSpec, ref_path: &str) -> Value {
 
 /// $ref 解引用的最大嵌套深度:超过即截断(防深嵌套/恶意规范递归击穿栈)。
 /// visited 集合只能防循环引用,无法防数万层非循环深链的栈溢出。
-const MAX_REF_DEPTH: usize = 32;
+/// 64 层对应约 32 段 $ref 链(每跳 2 层),对合法深规范更宽容,同时仍远低于
+/// 默认栈能承载的递归层数;恶意规范的最坏 CPU 受输入大小上限约束。
+const MAX_REF_DEPTH: usize = 64;
 
 /// 递归解引用 `$ref` 并保留嵌套结构,生成自包含的 JSON Schema 片段。
 fn resolve_schema(
@@ -505,8 +507,10 @@ fn resolve_schema(
 ) -> Value {
     if depth > MAX_REF_DEPTH {
         log::warn!(
-            "OpenAPI $ref 嵌套深度超过 {} 层,已截断为 object(防深嵌套规范栈溢出)",
-            MAX_REF_DEPTH
+            "OpenAPI schema 嵌套深度超过 {} 层(触发于第 {} 层),已截断为 object——\
+             合法深规范请拆分 $ref,否则客户端将拿不到深层参数定义",
+            MAX_REF_DEPTH,
+            depth
         );
         return serde_json::json!({ "type": "object" });
     }
