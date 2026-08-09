@@ -300,6 +300,12 @@ impl ServiceLoadBalancer {
                     if cfg.check_type == "https" { 443 } else { 80 },
                     Ordering::Relaxed,
                 );
+                // 重置上次检查时刻:间隔从长改短(如 300s → 5s)时,旧时刻仍
+                // 满足「距上次检查不足新间隔」,每轮 tick 都被跳过,新配置最长
+                // 延迟一个旧间隔(如 5 分钟)才生效——期间死实例继续接流量。
+                // 清零后下一个 tick 立即按新配置执行(检查自身有 check_in_progress
+                // 防重叠,无并发风险)。
+                *self.last_health_check_at.lock() = None;
 
                 // 健康列表按保留后的状态过滤:死实例立即剔除,不进入流量
                 self.healthy_instances
