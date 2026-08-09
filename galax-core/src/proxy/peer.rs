@@ -338,16 +338,46 @@ impl Gateway {
         route: &Route,
     ) {
         let dynamic_config = self.base_config.load();
-        let service_config = match &route.target {
-            UpstreamTarget::LoadBalance { service_name, .. } => {
-                dynamic_config.services.get(service_name)
-            }
+        let service_timeout = match &route.target {
+            UpstreamTarget::LoadBalance { service_name, .. } => dynamic_config
+                .services
+                .get(service_name)
+                .and_then(|s| s.timeout.as_ref()),
             _ => None,
         };
-        let service_timeout = service_config.and_then(|s| s.timeout.as_ref());
         let route_timeout = route.timeout.as_ref();
         let is_ws = route.target.is_ws();
+        self.apply_peer_timeouts(peer, protocol, route_timeout, service_timeout, is_ws);
+    }
 
+    /// MCP upstream 路径的 peer 配置。
+    ///
+    /// 与正常路径的差异(MCP 无 matched_route 所致):
+    /// - 走「服务级 > 全局 > 默认」三级优先级解析(无路由级,MCP 无 matched_route);
+    /// - `is_ws` 固定 `false`:MCP `tools/call` 转发的是 OpenAPI 定义的 REST HTTP 请求,
+    ///   不会是 WebSocket,套用 HTTP 默认超时语义;
+    /// - H2 ALPN 仍按协议设置(与正常路径一致)。
+    fn apply_mcp_peer_options(
+        &self,
+        peer: &mut HttpPeer,
+        protocol: galax_config::UpstreamProtocol,
+        service_timeout: Option<&TimeoutConfig>,
+    ) {
+        self.apply_peer_timeouts(peer, protocol, None, service_timeout, false);
+    }
+
+    /// 统一的上游 peer 超时/ALPN 配置核心:按「路由级 > 服务级 > 全局 > 内置默认」
+    /// 四级优先级解析全部超时项并写入 peer。两条调用路径(普通路由 / MCP)仅
+    /// 在 `route_timeout` 与 `is_ws` 两个入参上不同,旧实现各写一份完整配置
+    /// (40+ 行重复),超时语义演进时极易分叉,收敛到此单一实现。
+    fn apply_peer_timeouts(
+        &self,
+        peer: &mut HttpPeer,
+        protocol: galax_config::UpstreamProtocol,
+        route_timeout: Option<&TimeoutConfig>,
+        service_timeout: Option<&TimeoutConfig>,
+        is_ws: bool,
+    ) {
         if protocol == galax_config::UpstreamProtocol::Http2 {
             peer.options.alpn = pingora::protocols::tls::ALPN::H2;
         }
@@ -377,50 +407,6 @@ impl Gateway {
         );
         peer.options.tcp_keepalive = resolve_tcp_keepalive(
             route_timeout,
-            service_timeout,
-            self.global_timeouts.tcp_keepalive_idle,
-            self.global_timeouts.tcp_keepalive_interval,
-            self.global_timeouts.tcp_keepalive_count,
-        );
-    }
-
-    /// MCP upstream 路径的 peer 配置。
-    ///
-    /// 与 [`apply_peer_options`] 的差异(MCP 无 matched_route 所致):
-    /// - 走「服务级 > 全局 > 默认」三级优先级解析(无路由级,MCP 无 matched_route);
-    /// - `is_ws` 固定 `false`:MCP `tools/call` 转发的是 OpenAPI 定义的 REST HTTP 请求,
-    ///   不会是 WebSocket,套用 HTTP 默认超时语义;
-    /// - H2 ALPN 仍按协议设置(与正常路径一致)。
-    fn apply_mcp_peer_options(
-        &self,
-        peer: &mut HttpPeer,
-        protocol: galax_config::UpstreamProtocol,
-        service_timeout: Option<&TimeoutConfig>,
-    ) {
-        if protocol == galax_config::UpstreamProtocol::Http2 {
-            peer.options.alpn = pingora::protocols::tls::ALPN::H2;
-        }
-        peer.options.connection_timeout = Some(resolve_connect_timeout(
-            None,
-            service_timeout,
-            self.global_timeouts.connect,
-        ));
-        peer.options.read_timeout = Some(resolve_read_timeout(
-            None,
-            service_timeout,
-            self.global_timeouts.read,
-            false,
-        ));
-        peer.options.write_timeout = Some(resolve_write_timeout(
-            None,
-            service_timeout,
-            self.global_timeouts.write,
-            false,
-        ));
-        peer.options.idle_timeout =
-            resolve_idle_timeout(None, service_timeout, self.global_timeouts.idle, false);
-        peer.options.tcp_keepalive = resolve_tcp_keepalive(
-            None,
             service_timeout,
             self.global_timeouts.tcp_keepalive_idle,
             self.global_timeouts.tcp_keepalive_interval,
