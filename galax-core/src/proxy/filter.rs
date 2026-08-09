@@ -399,7 +399,15 @@ impl Gateway {
                                 .with_label_values(&[route_id, plugin.name(), status_str])
                                 .inc();
                             record_request(route_id, method, status);
-                            log::warn!("响应体超过大小限制，已截断响应");
+                            // body 阶段短路是通用插件机制(任何插件都可在此短路),
+                            // 日志带插件名与状态码,不再硬编码"响应体超过大小限制"
+                            // 误导排查(该文案仅适用于 body 大小类插件,与
+                            // request_body_filter 短路日志口径一致)。
+                            log::warn!(
+                                "插件 [{}] 在响应体阶段短路(status={}),已截断响应",
+                                plugin.name(),
+                                status
+                            );
                             return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }
                         Err(e) => {
