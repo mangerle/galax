@@ -109,6 +109,25 @@ pub fn parse_domains_from_regex(pattern: &str) -> Vec<String> {
         .collect()
 }
 
+/// 模式中是否存在括号深度 0 的 `|`(顶层交替)。
+///
+/// `^(api|web)$` 的 `|` 在括号内(深度 1),锚点作用于整体,可无损拆解为
+/// 普通域名;`^api|web$` 的 `|` 在顶层——锚点只作用于单个分支(「以 api
+/// 开头或 web 结尾」),拆解为精确域名会收窄语义。转义括号(`\(`)会被误计
+/// 深度,方向是保守拒绝(保持原始正则往返),不改变语义。
+fn has_top_level_alternation(pattern: &str) -> bool {
+    let mut depth = 0i32;
+    for c in pattern.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '|' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 域名是否可在 `domains` 与 `header["Host"]` 正则之间**无损**双向转换。
 ///
 /// 含正则元字符(括号/管道/反斜杠/星号/锚点/字符类/量词)的解析产物无法由
@@ -181,8 +200,22 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
                         host_matcher = Some(HostMatcherRaw::Prefix { value: v.clone() });
                     }
                     HeaderMatch::Regex(re) => {
-                        let parsed = parse_domains_from_regex(re.pattern());
-                        if parsed.iter().all(|d| is_plain_domain(d)) {
+                        let pattern = re.pattern();
+                        // 仅「^...$ 完整锚定且交替符都在括号内」的正则可无损拆解:
+                        // - 未锚定正则(如 "api|web",匹配任意含该子串的 host)拆解
+                        //   为精确域名会从「包含匹配」收窄为「精确相等」,路由
+                        //   静默失效/放宽(roundtrip 语义被改写);
+                        // - 顶层交替(如 "^api|web$",锚点只作用于单个分支)同理。
+                        // 两者都作为原始正则原样往返,Host 限制语义不变。
+                        let convertible = pattern.starts_with('^')
+                            && pattern.ends_with('$')
+                            && !has_top_level_alternation(pattern);
+                        let parsed = if convertible {
+                            parse_domains_from_regex(pattern)
+                        } else {
+                            Vec::new()
+                        };
+                        if !parsed.is_empty() && parsed.iter().all(|d| is_plain_domain(d)) {
                             // 可无损解析(^(a|b)$ 家族):转为普通域名(旧行为)
                             for d in parsed {
                                 if !domains.contains(&d) {
@@ -190,10 +223,11 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
                                 }
                             }
                         } else {
-                            // 非平凡正则(^(api|web)\.example\.com$ / ^.*\.example\.com$):
-                            // 拆分出的假域名会让路由静默失效,原样往返
+                            // 非平凡正则(未锚定 / 顶层交替 / ^(api|web)\.example\.com$ /
+                            // ^.*\.example\.com$):拆分出的假域名会让路由静默失效,
+                            // 原样往返
                             host_matcher = Some(HostMatcherRaw::Regex {
-                                pattern: re.pattern().to_string(),
+                                pattern: pattern.to_string(),
                             });
                         }
                     }
@@ -1012,6 +1046,49 @@ mod tests {
         let frontend = route_def_to_frontend(&route_with_host_header(HeaderMatch::Regex(re)));
         assert_eq!(frontend.domains, vec!["a.com", "b.com"]);
         assert!(frontend.host_matcher.is_none());
+    }
+
+    /// 回归:未锚定的 Host 正则(如 "api|web",匹配任意含该子串的 host)不得
+    /// 拆解为精确域名——保存后从「包含匹配」收窄为「精确相等」,路由静默
+    /// 失效/放宽。必须作为原始正则原样往返。
+    #[test]
+    fn test_host_regex_unanchored_preserved_raw() {
+        let re = RegexSpec::new(r"api|web").unwrap();
+        let frontend = route_def_to_frontend(&route_with_host_header(HeaderMatch::Regex(re)));
+        assert!(
+            frontend.domains.is_empty(),
+            "未锚定正则不得拆解为域名,实际: {:?}",
+            frontend.domains
+        );
+        assert!(
+            matches!(
+                frontend.host_matcher,
+                Some(HostMatcherRaw::Regex { ref pattern }) if pattern == "api|web"
+            ),
+            "未锚定正则必须原样往返,实际: {:?}",
+            frontend.host_matcher
+        );
+    }
+
+    /// 回归:部分锚定(顶层交替,锚点只作用于单个分支)同样不得拆解——
+    /// "^api|web$" 语义是「以 api 开头或 web 结尾」,拆解为精确域名会收窄。
+    #[test]
+    fn test_host_regex_top_level_alternation_preserved_raw() {
+        let re = RegexSpec::new(r"^api|web$").unwrap();
+        let frontend = route_def_to_frontend(&route_with_host_header(HeaderMatch::Regex(re)));
+        assert!(
+            frontend.domains.is_empty(),
+            "顶层交替正则不得拆解为域名,实际: {:?}",
+            frontend.domains
+        );
+        assert!(
+            matches!(
+                frontend.host_matcher,
+                Some(HostMatcherRaw::Regex { ref pattern }) if pattern == "^api|web$"
+            ),
+            "顶层交替正则必须原样往返,实际: {:?}",
+            frontend.host_matcher
+        );
     }
 
     /// 回归:predicates.host 通配与 header["Host"] 精确并存时,精确约束不得并入
