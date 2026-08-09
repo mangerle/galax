@@ -26,15 +26,21 @@ pub enum PluginAction {
 
 impl PluginAction {
     /// 统一生成标准格式的短路 JSON 响应体。
+    ///
+    /// 直接用 `serde_json::to_string` 序列化结构体,跳过 `json!` 宏的
+    /// 中间 `Value` 对象分配(宏会先构造 `Map<String, Value>` 再序列化为 String,
+    /// 双倍堆分配;直接序列化只一次分配)。
     pub fn reject(status: u16, error: &str, message: &str) -> Self {
+        #[derive(serde::Serialize)]
+        struct RejectBody<'a> {
+            error: &'a str,
+            message: &'a str,
+        }
+        let body = serde_json::to_string(&RejectBody { error, message })
+            .unwrap_or_else(|_| r#"{"error":"Internal Server Error","message":""}"#.to_string());
         Self::ShortCircuit {
             status,
-            body: serde_json::json!({
-                "error": error,
-                "message": message
-            })
-            .to_string()
-            .into(),
+            body: body.into(),
             headers: None,
         }
     }
