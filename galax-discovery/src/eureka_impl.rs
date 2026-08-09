@@ -105,7 +105,8 @@ struct EurekaPortSpec {
 
 /// Eureka 服务发现客户端。
 ///
-/// 通过 HTTP REST API 定期(默认 5s)向 Eureka Server 拉取全量服务列表。
+/// 通过 HTTP REST API 定期(按 `refresh_interval_secs`,0 = 仅初始拉取不轮询,
+/// 与 DNS 源同语义)向 Eureka Server 拉取全量服务列表。
 /// 变更判定以内容级指纹 diff 为准(`apps_hashcode` 只覆盖实例 id/status,
 /// metadata/weight 变更不体现其中,不能作为跳过信号),结合 `ArcSwap`
 /// 实现无锁数据流更新。
@@ -164,114 +165,142 @@ impl EurekaDiscoveryClient {
             );
             instances_cache.store(Arc::new(map));
         } else {
-            log::warn!("Eureka 源 [id={}] 初始拉取失败,后台任务将重试", id);
+            log::warn!(
+                "Eureka 源 [id={}] 初始拉取失败{}",
+                id,
+                if refresh_interval_secs > 0 {
+                    ",后台任务将按间隔重试"
+                } else {
+                    "(refresh_interval=0 不轮询,实例表保持为空)"
+                }
+            );
         }
 
-        let task_cache = instances_cache.clone();
-        let task_subscribers = subscribers.clone();
-        let task_urls = formatted_urls.clone();
-        let task_user = username.clone();
-        let task_pass = password.clone();
-        let task_id = id.clone();
-        let task_active_index = active_url_index.clone();
-        let task_agent = agent.clone();
+        // refresh_interval_secs == 0 时仅做初始拉取、不启动后台任务,
+        // 与 DNS 源的 resolve_interval_secs=0 语义对齐(0 = 不轮询):
+        // 旧实现把 0 静默改成 5s,同一配置字段在两个源语义相反,
+        // 且 Eureka 的 0 值无法表达「不轮询」。
+        let handle = if refresh_interval_secs > 0 {
+            let task_cache = instances_cache.clone();
+            let task_subscribers = subscribers.clone();
+            let task_urls = formatted_urls.clone();
+            let task_user = username.clone();
+            let task_pass = password.clone();
+            let task_id = id.clone();
+            let task_active_index = active_url_index.clone();
+            let task_agent = agent.clone();
 
-        let handle = tokio::spawn(async move {
-            let interval = std::time::Duration::from_secs(if refresh_interval_secs > 0 {
-                refresh_interval_secs
-            } else {
-                5
-            });
-            loop {
-                tokio::time::sleep(interval).await;
-                match Self::fetch_eureka_apps(
-                    &task_agent,
-                    &task_urls,
-                    &task_user,
-                    &task_pass,
-                    &task_active_index,
-                )
-                .await
-                {
-                    Ok((_new_hash, new_map)) => {
-                        let old_map = task_cache.load_full();
+            let interval = std::time::Duration::from_secs(refresh_interval_secs);
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    match Self::fetch_eureka_apps(
+                        &task_agent,
+                        &task_urls,
+                        &task_user,
+                        &task_pass,
+                        &task_active_index,
+                    )
+                    .await
+                    {
+                        Ok((_new_hash, new_map)) => {
+                            let old_map = task_cache.load_full();
 
-                        // 对订阅服务做内容级指纹 diff:instance_id/ip/port/weight 是否变化。
-                        // Eureka 服务端的 apps_hashcode 只由实例 id/status 计算,实例通过
-                        // metadata 改权重(解析进 weight)或改灰度版本时 hashcode 不变——
-                        // 仅靠 hashcode 短路会永久遗漏这类变更,LB 缓存停留在旧权重。
-                        // 因此 hashcode 不再作为跳过信号(旧实现 `hash 相同 → continue`
-                        // 正是该缺陷),改为每轮对已订阅服务做指纹 diff 确认无变化才跳过;
-                        // 未订阅服务的变更对 LB 无影响,不参与 diff。
-                        let (notifications, changed): (
-                            Vec<(DiscoveryCallback, Vec<ServiceInstance>)>,
-                            bool,
-                        ) = {
-                            let subs: tokio::sync::MutexGuard<'_, HashMap<String, SubscriberList>> =
-                                task_subscribers.lock().await;
-                            let mut pending = Vec::new();
-                            let mut any_changed = false;
-                            for (svc_name, list) in subs.iter() {
-                                let empty_vec = Vec::new();
-                                let old_insts = old_map.get(svc_name).unwrap_or(&empty_vec);
-                                let new_insts = new_map.get(svc_name).unwrap_or(&empty_vec);
+                            // 对订阅服务做内容级指纹 diff:instance_id/ip/port/weight 是否变化。
+                            // Eureka 服务端的 apps_hashcode 只由实例 id/status 计算,实例通过
+                            // metadata 改权重(解析进 weight)或改灰度版本时 hashcode 不变——
+                            // 仅靠 hashcode 短路会永久遗漏这类变更,LB 缓存停留在旧权重。
+                            // 因此 hashcode 不再作为跳过信号(旧实现 `hash 相同 → continue`
+                            // 正是该缺陷),改为每轮对已订阅服务做指纹 diff 确认无变化才跳过;
+                            // 未订阅服务的变更对 LB 无影响,不参与 diff。
+                            let (notifications, changed): (
+                                Vec<(DiscoveryCallback, Vec<ServiceInstance>)>,
+                                bool,
+                            ) = {
+                                let subs: tokio::sync::MutexGuard<
+                                    '_,
+                                    HashMap<String, SubscriberList>,
+                                > = task_subscribers.lock().await;
+                                let mut pending = Vec::new();
+                                let mut any_changed = false;
+                                for (svc_name, list) in subs.iter() {
+                                    let empty_vec = Vec::new();
+                                    let old_insts = old_map.get(svc_name).unwrap_or(&empty_vec);
+                                    let new_insts = new_map.get(svc_name).unwrap_or(&empty_vec);
 
-                                let old_fingerprints: HashSet<(&str, &str, u16, u32)> = old_insts
-                                    .iter()
-                                    .map(|i| {
-                                        (i.instance_id.as_str(), i.ip.as_str(), i.port, i.weight)
-                                    })
-                                    .collect();
-                                let new_fingerprints: HashSet<(&str, &str, u16, u32)> = new_insts
-                                    .iter()
-                                    .map(|i| {
-                                        (i.instance_id.as_str(), i.ip.as_str(), i.port, i.weight)
-                                    })
-                                    .collect();
+                                    let old_fingerprints: HashSet<(&str, &str, u16, u32)> =
+                                        old_insts
+                                            .iter()
+                                            .map(|i| {
+                                                (
+                                                    i.instance_id.as_str(),
+                                                    i.ip.as_str(),
+                                                    i.port,
+                                                    i.weight,
+                                                )
+                                            })
+                                            .collect();
+                                    let new_fingerprints: HashSet<(&str, &str, u16, u32)> =
+                                        new_insts
+                                            .iter()
+                                            .map(|i| {
+                                                (
+                                                    i.instance_id.as_str(),
+                                                    i.ip.as_str(),
+                                                    i.port,
+                                                    i.weight,
+                                                )
+                                            })
+                                            .collect();
 
-                                if old_fingerprints != new_fingerprints {
-                                    any_changed = true;
-                                    let insts_to_notify: Vec<ServiceInstance> = new_insts.clone();
-                                    for item in list {
-                                        pending.push((item.1.clone(), insts_to_notify.clone()));
+                                    if old_fingerprints != new_fingerprints {
+                                        any_changed = true;
+                                        let insts_to_notify: Vec<ServiceInstance> =
+                                            new_insts.clone();
+                                        for item in list {
+                                            pending.push((item.1.clone(), insts_to_notify.clone()));
+                                        }
                                     }
                                 }
+                                (pending, any_changed)
+                            };
+
+                            // 始终刷新缓存(即使无订阅服务受影响):hashcode 变化而订阅指纹
+                            // 未变的场景下,旧缓存若不更新,下次轮询会与过期内容反复比对。
+                            task_cache.store(Arc::new(new_map.clone()));
+
+                            if !changed {
+                                continue;
                             }
-                            (pending, any_changed)
-                        };
 
-                        // 始终刷新缓存(即使无订阅服务受影响):hashcode 变化而订阅指纹
-                        // 未变的场景下,旧缓存若不更新,下次轮询会与过期内容反复比对。
-                        task_cache.store(Arc::new(new_map.clone()));
+                            log::debug!(
+                                "Eureka 源 [id={}] 实例刷新完成,旧服务数: {}, 新服务数: {}",
+                                task_id,
+                                old_map.len(),
+                                new_map.len()
+                            );
 
-                        if !changed {
-                            continue;
+                            // 互斥锁彻底释放后，无锁调用回调闭包，彻底防止重入死锁！
+                            for (cb, insts) in notifications {
+                                cb(insts);
+                            }
                         }
-
-                        log::debug!(
-                            "Eureka 源 [id={}] 实例刷新完成,旧服务数: {}, 新服务数: {}",
-                            task_id,
-                            old_map.len(),
-                            new_map.len()
-                        );
-
-                        // 互斥锁彻底释放后，无锁调用回调闭包，彻底防止重入死锁！
-                        for (cb, insts) in notifications {
-                            cb(insts);
+                        Err(e) => {
+                            log::warn!("Eureka 源 [id={}] 后台周期拉取失败: {:?}", task_id, e);
                         }
-                    }
-                    Err(e) => {
-                        log::warn!("Eureka 源 [id={}] 后台周期拉取失败: {:?}", task_id, e);
                     }
                 }
-            }
-        });
+            }))
+        } else {
+            // 0 = 仅初始拉取,不启动后台任务(见上方注释)
+            None
+        };
 
         Self {
             id,
             instances_cache,
             subscribers,
-            task_handle: TokioMutex::new(Some(handle)),
+            task_handle: TokioMutex::new(handle),
         }
     }
 
