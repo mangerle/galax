@@ -139,6 +139,20 @@ impl FileConfigStore {
     ) -> Result<Option<DynamicConfig>> {
         let parent = effective_parent(&path);
 
+        let (raw_tx, raw_rx) = std::sync::mpsc::channel();
+        let mut debouncer = new_debouncer(Duration::from_millis(300), raw_tx)
+            .map_err(|e| anyhow::anyhow!("构造文件监听 debouncer 失败: {:?}", e))?;
+        debouncer
+            .watcher()
+            .watch(&parent, RecursiveMode::NonRecursive)
+            .map_err(|e| anyhow::anyhow!("监听单文件父目录 {:?} 失败: {:?}", parent, e))?;
+
+        // 先注册监听、后读基线:旧实现先读后 watch,「读与注册之间」发生的写入
+        // 不产生 inotify 事件,且 last_content 去重以陈旧基线为准,永不收敛——
+        // 网关启动瞬间的保存恰好落进该窗口就永远跑在旧配置上。watch 先行后,
+        // 注册之后的任何写入都会触发事件并 invalidate 缓存;读文件本身不产生
+        // inotify 事件,不会引入误触发;注册与读之间发生的写入要么被初始读
+        // 捕获(基线即新内容),要么事件触发后按新内容重读、与基线一致而去重。
         // 同步读取初始状态(线程启动前):读一次 + 解析一次(原先 read_content + load_from_path
         // 读了两次文件,此处复用 read_content 的结果给 parse_content,消除冗余读)。
         // 原始串给 watcher 的内容去重(last_content),解析结果给 diff 基线(prev)。
@@ -162,14 +176,6 @@ impl FileConfigStore {
         } else {
             None
         };
-
-        let (raw_tx, raw_rx) = std::sync::mpsc::channel();
-        let mut debouncer = new_debouncer(Duration::from_millis(300), raw_tx)
-            .map_err(|e| anyhow::anyhow!("构造文件监听 debouncer 失败: {:?}", e))?;
-        debouncer
-            .watcher()
-            .watch(&parent, RecursiveMode::NonRecursive)
-            .map_err(|e| anyhow::anyhow!("监听单文件父目录 {:?} 失败: {:?}", parent, e))?;
 
         log::info!(
             "动态配置文件监听器已启动 [path={:?}, parent={:?}]",
