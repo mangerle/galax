@@ -416,7 +416,7 @@ impl McpRefreshService {
 impl pingora::services::Service for McpRefreshService {
     async fn start_service(
         &mut self,
-        _fds: Option<pingora::server::ListenFds>,
+        #[cfg(unix)] _fds: Option<pingora::server::ListenFds>,
         mut shutdown: pingora::server::ShutdownWatch,
         _listeners_per_fd: usize,
     ) {

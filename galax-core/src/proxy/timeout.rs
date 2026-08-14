@@ -205,6 +205,7 @@ pub(crate) fn resolve_tcp_keepalive(
             idle: idle_val,
             interval,
             count: count as usize,
+            #[cfg(unix)]
             user_timeout: Duration::from_secs(0),
         })
     } else {

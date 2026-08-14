@@ -266,18 +266,21 @@ impl SystemInfo {
 /// 进程级指标采集器(CPU/内存/FD):metrics 页面依赖 process_* 指标,
 /// 不注册则永远为 0。默认 registry 注册一次(重复注册会报错)。
 fn register_process_collector() {
-    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    ONCE.get_or_init(|| {
-        // prometheus 0.13 无 for_self,按本进程 pid 构造;空命名空间使
-        // 指标名保持 process_cpu_seconds_total 等(metrics 页面按此名解析)。
-        let collector = prometheus::process_collector::ProcessCollector::new(
-            std::process::id() as i32,
-            String::new(),
-        );
-        if let Err(e) = prometheus::default_registry().register(Box::new(collector)) {
-            log::warn!("进程级指标采集器注册失败: {:?}", e);
-        }
-    });
+    #[cfg(target_os = "linux")]
+    {
+        static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ONCE.get_or_init(|| {
+            // prometheus 0.13 无 for_self,按本进程 pid 构造;空命名空间使
+            // 指标名保持 process_cpu_seconds_total 等(metrics 页面按此名解析)。
+            let collector = prometheus::process_collector::ProcessCollector::new(
+                std::process::id() as i32,
+                String::new(),
+            );
+            if let Err(e) = prometheus::default_registry().register(Box::new(collector)) {
+                log::warn!("进程级指标采集器注册失败: {:?}", e);
+            }
+        });
+    }
 }
 
 async fn start_console_server(
@@ -376,7 +379,7 @@ impl ConsoleService {
 impl pingora::services::Service for ConsoleService {
     async fn start_service(
         &mut self,
-        _fds: Option<pingora::server::ListenFds>,
+        #[cfg(unix)] _fds: Option<pingora::server::ListenFds>,
         mut shutdown: pingora::server::ShutdownWatch,
         _listeners_per_fd: usize,
     ) {
