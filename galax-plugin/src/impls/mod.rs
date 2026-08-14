@@ -12,6 +12,7 @@ pub mod canary_split;
 pub mod circuit_breaker;
 pub mod client_ip;
 pub mod compression;
+pub mod concurrency_limit;
 pub mod cors;
 pub mod debug_headers;
 pub mod fault_injection;
@@ -40,6 +41,7 @@ pub use body_size_limit::BodySizeLimitPlugin;
 pub use canary_split::CanarySplitPlugin;
 pub use circuit_breaker::CircuitBreakerPlugin;
 pub use compression::CompressionPlugin;
+pub use concurrency_limit::ConcurrencyLimitPlugin;
 pub use cors::CorsPlugin;
 pub use debug_headers::DebugHeadersPlugin;
 pub use fault_injection::FaultInjectionPlugin;
@@ -58,6 +60,7 @@ pub use response_transform::ResponseTransformPlugin;
 pub use time_based_access::TimeBasedAccessPlugin;
 pub use traffic_coloration::TrafficColorationPlugin;
 pub use traffic_mirror::TrafficMirrorPlugin;
+
 pub use transform_ops::TransformOp;
 pub use waf_lite::WafLitePlugin;
 

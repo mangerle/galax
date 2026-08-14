@@ -244,6 +244,12 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "当请求携带指定的调试请求头时，在响应头注入网关路由 ID、命中插件、处理耗时与上游等调试诊断元数据。",
         category: "traffic",
     },
+    BuiltInPluginMeta {
+        name: "ConcurrencyLimit",
+        title: "并发限制 (ConcurrencyLimit)",
+        description: "限制同一时刻网关处理中的在途并发请求数，支持全局和客户端 IP 两种维度，超限快速失败保护后端。",
+        category: "traffic",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。
