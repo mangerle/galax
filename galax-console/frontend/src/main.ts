@@ -14,6 +14,7 @@ import {
   Checkbox,
   Col,
   ConfigProvider,
+  DatePicker,
   Descriptions,
   Divider,
   Drawer,
@@ -36,9 +37,11 @@ import {
   Table,
   Tabs,
   Tag,
+  TimePicker,
   Typography,
 } from 'ant-design-vue';
 import 'ant-design-vue/dist/reset.css';
+
 
 const app = createApp(App);
 app.use(createPinia());
@@ -55,6 +58,7 @@ const components: Record<string, any> = {
   Checkbox,
   Col,
   ConfigProvider,
+  DatePicker,
   Descriptions,
   DescriptionsItem: Descriptions.Item,
   Divider,
@@ -77,6 +81,7 @@ const components: Record<string, any> = {
   Radio,
   RadioButton: Radio.Button,
   RadioGroup: Radio.Group,
+  RangePicker: DatePicker.RangePicker,
   Row,
   Select,
   SelectOption: Select.Option,
@@ -89,7 +94,9 @@ const components: Record<string, any> = {
   Tabs,
   Tag,
   Textarea: Input.TextArea,
+  TimePicker,
   TypographyText: Typography.Text,
+
 };
 // 注册名带 A 前缀:模板统一使用 kebab-case(<a-button>),Vue 解析时依次尝试
 // name / camelize(name) / capitalize(camelize(name)) —— <a-button> 解析为 "AButton",

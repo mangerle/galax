@@ -3,7 +3,7 @@ use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
 };
 use async_trait::async_trait;
-use chrono::{Datelike, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -19,58 +19,146 @@ fn default_403() -> u16 {
 }
 
 fn default_reject_msg() -> String {
-    "Access denied outside allowed time window".to_string()
+    "Access denied by time-based access policy".to_string()
 }
 
-/// 时段窗口配置
+/// 访问控制策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessPolicy {
+    /// 允许模式（白名单）：命中任一时间规则时放行，未命中时拦截
+    #[default]
+    Allow,
+    /// 拒绝模式（黑名单/维护）：命中任一时间规则时拦截，未命中时放行
+    Deny,
+}
+
+/// 时间规则类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeRuleType {
+    /// 某个时间之后 (例如 2026-10-01 00:00:00 之后)
+    After,
+    /// 某个时间之前 (例如 2026-10-07 23:59:59 之前)
+    Before,
+    /// 某个绝对日期时间段 (例如 2026-08-15 02:00:00 ~ 2026-08-15 06:00:00)
+    DateRange,
+    /// 周期性星期与时段 (例如 每周一至周五 09:00 ~ 18:00)
+    Weekly,
+    /// 特定某一天的某个时段 (例如 2026-10-01 当天的 08:00 ~ 12:00)
+    SpecificDate,
+}
+
+/// 单条时间规则配置
 #[derive(Debug, Clone, Deserialize)]
-pub struct TimeWindow {
-    /// 适用的星期列表（1-7，1 为周一，7 为周日），空列表表示每天适用
+pub struct TimeRuleConfig {
+    /// 规则类型
+    #[serde(rename = "type")]
+    pub rule_type: TimeRuleType,
+
+    /// 针对 after / before 模式的具体时间点 ("YYYY-MM-DD HH:MM:SS" 或 "YYYY-MM-DD")
+    #[serde(default)]
+    pub time: Option<String>,
+
+    /// 针对 date_range / weekly / specific_date 的开始时间
+    #[serde(default)]
+    pub start_time: Option<String>,
+
+    /// 针对 date_range / weekly / specific_date 的结束时间
+    #[serde(default)]
+    pub end_time: Option<String>,
+
+    /// 针对 weekly 的星期列表 (1-7，1为周一，7为周日，留空表示每天)
     #[serde(default)]
     pub days_of_week: Vec<u8>,
-    /// 开始时间，格式 "HH:MM" 或 "HH:MM:SS"
-    pub start_time: String,
-    /// 结束时间，格式 "HH:MM" 或 "HH:MM:SS"
-    pub end_time: String,
+
+    /// 针对 specific_date 的具体日期 ("YYYY-MM-DD")
+    #[serde(default)]
+    pub date: Option<String>,
 }
 
 /// 时段访问控制插件配置
 #[derive(Debug, Clone, Deserialize)]
 pub struct TimeBasedAccessConfig {
-    /// 允许访问的时段列表（多个时段之间为 OR 关系）
-    pub allow_windows: Vec<TimeWindow>,
+    /// 控制策略：allow（允许模式）或 deny（拒绝模式/维护期），默认 allow
+    #[serde(default)]
+    pub policy: AccessPolicy,
+
+    /// 时间规则列表（多条规则之间为 OR 关系，命中任一规则即为匹配）
+    #[serde(default)]
+    pub rules: Vec<TimeRuleConfig>,
+
     /// 时区（例如 "Asia/Shanghai", "UTC", "America/New_York"），默认 "Asia/Shanghai"
     #[serde(default = "default_timezone")]
     pub timezone: String,
+
     /// 拒绝时的 HTTP 状态码，默认 403
     #[serde(default = "default_403")]
     pub reject_status: u16,
-    /// 拒绝时的响应消息，默认 "Access denied outside allowed time window"
+
+    /// 拒绝时的响应消息
     #[serde(default = "default_reject_msg")]
     pub reject_message: String,
 }
 
-/// 预解析后的时段窗口
+/// 预解析的时间规则评估单元
 #[derive(Debug, Clone)]
-struct ParsedWindow {
-    days_of_week: Vec<u8>,
-    start: NaiveTime,
-    end: NaiveTime,
+enum ParsedRule {
+    After(DateTime<Tz>),
+    Before(DateTime<Tz>),
+    DateRange {
+        start: DateTime<Tz>,
+        end: DateTime<Tz>,
+    },
+    Weekly {
+        days_of_week: Vec<u8>,
+        start: NaiveTime,
+        end: NaiveTime,
+    },
+    SpecificDate {
+        date: NaiveDate,
+        start: NaiveTime,
+        end: NaiveTime,
+    },
 }
 
-impl ParsedWindow {
-    fn matches(&self, day: u8, time: NaiveTime) -> bool {
-        // 1. 检查星期
-        if !self.days_of_week.is_empty() && !self.days_of_week.contains(&day) {
-            return false;
-        }
-
-        // 2. 检查时间段（支持跨午夜时间段，如 22:00 ~ 06:00）
-        if self.start <= self.end {
-            time >= self.start && time <= self.end
-        } else {
-            // 跨午夜：当前时间大于等于 start，或小于等于 end
-            time >= self.start || time <= self.end
+impl ParsedRule {
+    fn matches(&self, now: DateTime<Tz>) -> bool {
+        match self {
+            ParsedRule::After(t) => now >= *t,
+            ParsedRule::Before(t) => now <= *t,
+            ParsedRule::DateRange { start, end } => now >= *start && now <= *end,
+            ParsedRule::Weekly {
+                days_of_week,
+                start,
+                end,
+            } => {
+                let day = now.weekday().number_from_monday() as u8;
+                if !days_of_week.is_empty() && !days_of_week.contains(&day) {
+                    return false;
+                }
+                let cur_time = NaiveTime::from_hms_opt(now.hour(), now.minute(), now.second())
+                    .unwrap_or(NaiveTime::MIN);
+                if start <= end {
+                    cur_time >= *start && cur_time <= *end
+                } else {
+                    // 跨午夜
+                    cur_time >= *start || cur_time <= *end
+                }
+            }
+            ParsedRule::SpecificDate { date, start, end } => {
+                let cur_date = now.date_naive();
+                if cur_date != *date {
+                    return false;
+                }
+                let cur_time = NaiveTime::from_hms_opt(now.hour(), now.minute(), now.second())
+                    .unwrap_or(NaiveTime::MIN);
+                if start <= end {
+                    cur_time >= *start && cur_time <= *end
+                } else {
+                    cur_time >= *start || cur_time <= *end
+                }
+            }
         }
     }
 }
@@ -83,12 +171,48 @@ fn parse_time(s: &str) -> anyhow::Result<NaiveTime> {
     if let Ok(t) = NaiveTime::parse_from_str(s, "%H:%M") {
         return Ok(t);
     }
-    anyhow::bail!("无法解析时间字符串: '{}', 期望格式为 HH:MM 或 HH:MM:SS", s)
+    anyhow::bail!("无法解析时刻字符串: '{}', 期望格式为 HH:MM 或 HH:MM:SS", s)
 }
 
-/// 时段访问控制插件：基于时区和星期几控制路由的时间访问窗口，实现业务维护期阻断或仅在工作时间开放接口。
+fn parse_datetime_in_tz(s: &str, tz: Tz, is_end_of_day: bool) -> anyhow::Result<DateTime<Tz>> {
+    let s = s.trim();
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return tz
+            .from_local_datetime(&dt)
+            .single()
+            .ok_or_else(|| anyhow::anyhow!("本地时间 '{}' 在时区 '{:?}' 中存在歧义", s, tz));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M") {
+        return tz
+            .from_local_datetime(&dt)
+            .single()
+            .ok_or_else(|| anyhow::anyhow!("本地时间 '{}' 在时区 '{:?}' 中存在歧义", s, tz));
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        let t = if is_end_of_day {
+            NaiveTime::from_hms_opt(23, 59, 59).unwrap()
+        } else {
+            NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+        };
+        let dt = d.and_time(t);
+        return tz
+            .from_local_datetime(&dt)
+            .single()
+            .ok_or_else(|| anyhow::anyhow!("本地日期 '{}' 在时区 '{:?}' 中存在歧义", s, tz));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.with_timezone(&tz));
+    }
+    anyhow::bail!(
+        "无法解析日期时间字符串: '{}', 期望格式为 YYYY-MM-DD HH:MM:SS 或 YYYY-MM-DD",
+        s
+    )
+}
+
+/// 时段访问控制插件：支持允许/拒绝策略，以及在特定时间之前、之后、绝对时间段、周期性星期/时段、特定日期等多维规则匹配。
 pub struct TimeBasedAccessPlugin {
-    windows: Vec<ParsedWindow>,
+    policy: AccessPolicy,
+    rules: Vec<ParsedRule>,
     tz: Tz,
     reject_status: u16,
     reject_body: Arc<str>,
@@ -103,20 +227,76 @@ impl TimeBasedAccessPlugin {
             anyhow::bail!("reject_status 必须在 400..=599 之间");
         }
 
-        let mut windows = Vec::new();
-        for w in &config.allow_windows {
-            let start = parse_time(&w.start_time)?;
-            let end = parse_time(&w.end_time)?;
-            for &d in &w.days_of_week {
-                if !(1..=7).contains(&d) {
-                    anyhow::bail!("days_of_week 中的星期值必须在 1..=7 之间，当前为: {}", d);
+        let mut parsed_rules = Vec::new();
+        for r in &config.rules {
+            match r.rule_type {
+                TimeRuleType::After => {
+                    let time_str = r
+                        .time
+                        .as_deref()
+                        .or(r.start_time.as_deref())
+                        .ok_or_else(|| anyhow::anyhow!("after 规则必须指定 time 或 start_time"))?;
+                    let dt = parse_datetime_in_tz(time_str, tz, false)?;
+                    parsed_rules.push(ParsedRule::After(dt));
+                }
+                TimeRuleType::Before => {
+                    let time_str =
+                        r.time.as_deref().or(r.end_time.as_deref()).ok_or_else(|| {
+                            anyhow::anyhow!("before 规则必须指定 time 或 end_time")
+                        })?;
+                    let dt = parse_datetime_in_tz(time_str, tz, true)?;
+                    parsed_rules.push(ParsedRule::Before(dt));
+                }
+                TimeRuleType::DateRange => {
+                    let start_str = r
+                        .start_time
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("date_range 规则必须指定 start_time"))?;
+                    let end_str = r
+                        .end_time
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("date_range 规则必须指定 end_time"))?;
+                    let start = parse_datetime_in_tz(start_str, tz, false)?;
+                    let end = parse_datetime_in_tz(end_str, tz, true)?;
+                    if start > end {
+                        anyhow::bail!("date_range 规则的 start_time 不能晚于 end_time");
+                    }
+                    parsed_rules.push(ParsedRule::DateRange { start, end });
+                }
+                TimeRuleType::Weekly => {
+                    let start_str = r.start_time.as_deref().unwrap_or("00:00");
+                    let end_str = r.end_time.as_deref().unwrap_or("23:59:59");
+                    let start = parse_time(start_str)?;
+                    let end = parse_time(end_str)?;
+                    for &d in &r.days_of_week {
+                        if !(1..=7).contains(&d) {
+                            anyhow::bail!(
+                                "days_of_week 中的星期值必须在 1..=7 之间，当前为: {}",
+                                d
+                            );
+                        }
+                    }
+                    parsed_rules.push(ParsedRule::Weekly {
+                        days_of_week: r.days_of_week.clone(),
+                        start,
+                        end,
+                    });
+                }
+                TimeRuleType::SpecificDate => {
+                    let date_str = r.date.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!("specific_date 规则必须指定 date (YYYY-MM-DD)")
+                    })?;
+                    let date =
+                        NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d").map_err(|_| {
+                            anyhow::anyhow!("无效的日期格式: '{}', 期望 YYYY-MM-DD", date_str)
+                        })?;
+                    let start_str = r.start_time.as_deref().unwrap_or("00:00");
+                    let end_str = r.end_time.as_deref().unwrap_or("23:59:59");
+                    let start = parse_time(start_str)?;
+                    let end = parse_time(end_str)?;
+                    parsed_rules.push(ParsedRule::SpecificDate { date, start, end });
                 }
             }
-            windows.push(ParsedWindow {
-                days_of_week: w.days_of_week.clone(),
-                start,
-                end,
-            });
         }
 
         let reject_json = serde_json::json!({
@@ -126,25 +306,34 @@ impl TimeBasedAccessPlugin {
         let reject_body = Arc::from(reject_json.to_string().as_str());
 
         Ok(Self {
-            windows,
+            policy: config.policy,
+            rules: parsed_rules,
             tz,
             reject_status: config.reject_status,
             reject_body,
         })
     }
 
-    /// 检查指定时间是否在允许窗口内
-    pub fn is_allowed(&self, now: chrono::DateTime<Tz>) -> bool {
-        if self.windows.is_empty() {
+    /// 判定当前时间是否命中任一配置的时间规则
+    pub fn matches_any_rule(&self, now: DateTime<Tz>) -> bool {
+        if self.rules.is_empty() {
+            // 未配置任何规则时的默认行为
             return true;
         }
+        self.rules.iter().any(|r| r.matches(now))
+    }
 
-        // chrono 的 weekday: Mon=1..Sun=7
-        let day = now.weekday().number_from_monday() as u8;
-        let time = NaiveTime::from_hms_opt(now.hour(), now.minute(), now.second())
-            .unwrap_or(NaiveTime::MIN);
-
-        self.windows.iter().any(|w| w.matches(day, time))
+    /// 结合策略模式评估是否允许放行
+    pub fn is_allowed(&self, now: DateTime<Tz>) -> bool {
+        if self.rules.is_empty() {
+            // 未配置规则时默认全部放行
+            return true;
+        }
+        let matched = self.matches_any_rule(now);
+        match self.policy {
+            AccessPolicy::Allow => matched,
+            AccessPolicy::Deny => !matched,
+        }
     }
 }
 
@@ -165,8 +354,9 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
             Ok(PluginAction::Continue)
         } else {
             log::warn!(
-                "TimeBasedAccess: 当前时间 [{}] 不在允许的时段窗口内，拦截请求",
-                now_in_tz.to_rfc3339()
+                "TimeBasedAccess: 当前时间 [{}] 不满足访问策略 ({:?})，拦截请求",
+                now_in_tz.to_rfc3339(),
+                self.policy
             );
             Ok(PluginAction::ShortCircuit {
                 status: self.reject_status,
@@ -192,84 +382,76 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn test_time_based_access_config_deserialization() {
         let json = serde_json::json!({
-            "allow_windows": [
+            "policy": "deny",
+            "rules": [
                 {
+                    "type": "date_range",
+                    "start_time": "2026-08-15 02:00:00",
+                    "end_time": "2026-08-15 06:00:00"
+                },
+                {
+                    "type": "weekly",
                     "days_of_week": [1, 2, 3, 4, 5],
                     "start_time": "09:00",
                     "end_time": "18:00"
                 }
             ],
             "timezone": "Asia/Shanghai",
-            "reject_status": 403,
-            "reject_message": "非工作时间禁止访问"
+            "reject_status": 503,
+            "reject_message": "系统维护中"
         });
         let config: TimeBasedAccessConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(config.allow_windows.len(), 1);
+        assert_eq!(config.policy, AccessPolicy::Deny);
+        assert_eq!(config.rules.len(), 2);
         assert_eq!(config.timezone, "Asia/Shanghai");
-        assert_eq!(config.reject_status, 403);
+        assert_eq!(config.reject_status, 503);
 
         let plugin = TimeBasedAccessPlugin::new(config);
         assert!(plugin.is_ok());
     }
 
     #[test]
-    fn test_window_matching_normal_and_overnight() {
-        // 普通工作时间 09:00 ~ 18:00 (周一至周五)
-        let normal_window = ParsedWindow {
-            days_of_week: vec![1, 2, 3, 4, 5],
-            start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            end: NaiveTime::from_hms_opt(18, 0, 0).unwrap(),
-        };
-        // 周三 10:30 -> 允许
-        assert!(normal_window.matches(3, NaiveTime::from_hms_opt(10, 30, 0).unwrap()));
-        // 周三 20:00 -> 拒绝
-        assert!(!normal_window.matches(3, NaiveTime::from_hms_opt(20, 0, 0).unwrap()));
-        // 周六 10:30 -> 拒绝
-        assert!(!normal_window.matches(6, NaiveTime::from_hms_opt(10, 30, 0).unwrap()));
+    fn test_after_and_before_rules() {
+        let tz = Tz::Asia__Shanghai;
 
-        // 跨午夜夜间窗口 22:00 ~ 06:00 (每天)
-        let overnight_window = ParsedWindow {
-            days_of_week: vec![],
-            start: NaiveTime::from_hms_opt(22, 0, 0).unwrap(),
-            end: NaiveTime::from_hms_opt(6, 0, 0).unwrap(),
-        };
-        // 23:30 -> 允许
-        assert!(overnight_window.matches(1, NaiveTime::from_hms_opt(23, 30, 0).unwrap()));
-        // 03:15 -> 允许
-        assert!(overnight_window.matches(2, NaiveTime::from_hms_opt(3, 15, 0).unwrap()));
-        // 12:00 -> 拒绝
-        assert!(!overnight_window.matches(3, NaiveTime::from_hms_opt(12, 0, 0).unwrap()));
+        // 测试 After 规则（2026-10-01 00:00:00 之后允许）
+        let after_rule = ParsedRule::After(tz.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap());
+        let before_time = tz.with_ymd_and_hms(2026, 9, 30, 23, 59, 59).unwrap();
+        let after_time = tz.with_ymd_and_hms(2026, 10, 1, 0, 0, 1).unwrap();
+        assert!(!after_rule.matches(before_time));
+        assert!(after_rule.matches(after_time));
+
+        // 测试 Before 规则（2026-10-07 23:59:59 之前允许）
+        let before_rule = ParsedRule::Before(tz.with_ymd_and_hms(2026, 10, 7, 23, 59, 59).unwrap());
+        let valid_time = tz.with_ymd_and_hms(2026, 10, 5, 12, 0, 0).unwrap();
+        let expired_time = tz.with_ymd_and_hms(2026, 10, 8, 0, 0, 0).unwrap();
+        assert!(before_rule.matches(valid_time));
+        assert!(!before_rule.matches(expired_time));
     }
 
     #[test]
-    fn test_timezone_matching() {
-        let config = TimeBasedAccessConfig {
-            allow_windows: vec![TimeWindow {
-                days_of_week: vec![1], // 仅周一
-                start_time: "09:00:00".to_string(),
-                end_time: "12:00:00".to_string(),
-            }],
-            timezone: "Asia/Shanghai".to_string(),
-            reject_status: 403,
-            reject_message: "Forbidden".to_string(),
+    fn test_specific_date_rule() {
+        let tz = Tz::Asia__Shanghai;
+        let date_rule = ParsedRule::SpecificDate {
+            date: NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(),
+            start: NaiveTime::from_hms_opt(8, 0, 0).unwrap(),
+            end: NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
         };
-        let plugin = TimeBasedAccessPlugin::new(config).unwrap();
 
-        // 构造指定时间 (2026-08-17 是周一，09:30:00)
-        let dt_mon_morning = chrono_tz::Asia::Shanghai
-            .with_ymd_and_hms(2026, 8, 17, 9, 30, 0)
-            .unwrap();
-        assert!(plugin.is_allowed(dt_mon_morning));
+        // 当天 09:00 -> 匹配
+        let match_dt = tz.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap();
+        assert!(date_rule.matches(match_dt));
 
-        // 构造指定时间 (2026-08-17 周一 14:00:00)
-        let dt_mon_afternoon = chrono_tz::Asia::Shanghai
-            .with_ymd_and_hms(2026, 8, 17, 14, 0, 0)
-            .unwrap();
-        assert!(!plugin.is_allowed(dt_mon_afternoon));
+        // 当天 15:00 -> 不匹配
+        let non_match_time = tz.with_ymd_and_hms(2026, 10, 1, 15, 0, 0).unwrap();
+        assert!(!date_rule.matches(non_match_time));
+
+        // 次日 09:00 -> 不匹配
+        let next_day = tz.with_ymd_and_hms(2026, 10, 2, 9, 0, 0).unwrap();
+        assert!(!date_rule.matches(next_day));
     }
 }
