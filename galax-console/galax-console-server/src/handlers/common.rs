@@ -208,6 +208,12 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "深度扫描 URI 路径、参数、请求头与请求体，高效拦截 SQL 注入、XSS、目录穿越、命令注入等常见攻击。",
         category: "security",
     },
+    BuiltInPluginMeta {
+        name: "ResponseCache",
+        title: "响应缓存 (ResponseCache)",
+        description: "在网关层对可缓存的 HTTP 响应进行 LRU 缓存，支持 Cache-Control、ETag 协商与 Query 排序区分。",
+        category: "traffic",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。

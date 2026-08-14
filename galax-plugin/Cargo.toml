@@ -35,6 +35,8 @@ url = { workspace = true }
 reqwest = { workspace = true }
 jsonschema = { workspace = true }
 regex = { workspace = true }
+mini-moka = { workspace = true }
+
 
 
 
