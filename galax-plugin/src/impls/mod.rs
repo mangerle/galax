@@ -23,6 +23,7 @@ pub mod jwt;
 pub mod mock;
 pub mod rate_limit;
 pub mod redirect;
+pub mod request_decompression;
 pub mod request_id;
 pub mod request_transform;
 pub mod request_validator;
@@ -52,6 +53,7 @@ pub use jwt::JwtPlugin;
 pub use mock::MockPlugin;
 pub use rate_limit::RateLimitPlugin;
 pub use redirect::RedirectPlugin;
+pub use request_decompression::RequestDecompressionPlugin;
 pub use request_id::RequestIdPlugin;
 pub use request_transform::RequestTransformPlugin;
 pub use request_validator::RequestValidatorPlugin;
@@ -60,7 +62,6 @@ pub use response_transform::ResponseTransformPlugin;
 pub use time_based_access::TimeBasedAccessPlugin;
 pub use traffic_coloration::TrafficColorationPlugin;
 pub use traffic_mirror::TrafficMirrorPlugin;
-
 pub use transform_ops::TransformOp;
 pub use waf_lite::WafLitePlugin;
 

@@ -238,6 +238,11 @@
                 <ConcurrencyLimitForm v-model="configFormState.configYaml" />
               </div>
 
+              <!-- RequestDecompression -->
+              <div v-else-if="configDrawerState.plugin?.name === 'RequestDecompression'">
+                <RequestDecompressionForm v-model="configFormState.configYaml" />
+              </div>
+
               <!-- 其它通用插件兜底提示 -->
               <div v-else>
                 <a-empty description="该自定义插件未定义表单 Schema，请使用“YAML配置”进行文本修改" />
@@ -306,6 +311,8 @@ import ResponseTransformForm from './components/ResponseTransformForm.vue';
 import TimeBasedAccessForm from './components/TimeBasedAccessForm.vue';
 import DebugHeadersForm from './components/DebugHeadersForm.vue';
 import ConcurrencyLimitForm from './components/ConcurrencyLimitForm.vue';
+import RequestDecompressionForm from './components/RequestDecompressionForm.vue';
+
 
 
 

@@ -474,10 +474,16 @@
                 <ConcurrencyLimitForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- RequestDecompression -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'RequestDecompression'">
+                <RequestDecompressionForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
               </div>
+
 
 
 
@@ -836,6 +842,8 @@ import ResponseTransformForm from '../plugin/components/ResponseTransformForm.vu
 import TimeBasedAccessForm from '../plugin/components/TimeBasedAccessForm.vue';
 import DebugHeadersForm from '../plugin/components/DebugHeadersForm.vue';
 import ConcurrencyLimitForm from '../plugin/components/ConcurrencyLimitForm.vue';
+import RequestDecompressionForm from '../plugin/components/RequestDecompressionForm.vue';
+
 
 
 
