@@ -49,7 +49,7 @@
         collapsible
         width="200"
         collapsedWidth="56"
-        style="background: #fff; position: relative; height: 100%; overflow-y: auto"
+        style="background: #fff; position: relative; height: 100%"
       >
         <!-- 悬浮圆形折叠按钮 (垂直定位下移到第一个菜单项即监控面板的中心点，高还原骑缝吸附) -->
         <div class="sider-trigger" @click="toggleCollapse">
@@ -60,7 +60,7 @@
         <a-menu
           v-model:selectedKeys="selectedKeys"
           mode="inline"
-          style="height: 100%; border-right: 0; padding-top: 8px"
+          style="height: 100%; border-right: 0; padding-top: 8px; overflow-y: auto; overflow-x: hidden"
           @click="handleMenuSelect"
         >
           <a-menu-item v-for="menu in menuItems" :key="menu.path">
