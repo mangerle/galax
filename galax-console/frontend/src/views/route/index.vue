@@ -459,10 +459,16 @@
                 <ResponseTransformForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- TimeBasedAccess -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'TimeBasedAccess'">
+                <TimeBasedAccessForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
               </div>
+
 
 
 
@@ -815,6 +821,8 @@ import ResponseCacheForm from '../plugin/components/ResponseCacheForm.vue';
 import CompressionForm from '../plugin/components/CompressionForm.vue';
 import RequestTransformForm from '../plugin/components/RequestTransformForm.vue';
 import ResponseTransformForm from '../plugin/components/ResponseTransformForm.vue';
+import TimeBasedAccessForm from '../plugin/components/TimeBasedAccessForm.vue';
+
 
 
 

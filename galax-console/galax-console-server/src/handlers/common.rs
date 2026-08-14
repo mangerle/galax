@@ -232,6 +232,12 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "对上游 JSON 响应体执行字段级脱敏、重构、增删与 Header 属性注入，实现统一响应结构与敏感数据擦除。",
         category: "traffic",
     },
+    BuiltInPluginMeta {
+        name: "TimeBasedAccess",
+        title: "时段访问控制 (TimeBasedAccess)",
+        description: "按指定时区和星期几控制路由的时间访问窗口，实现业务维护期阻断或仅在工作时间开放接口。",
+        category: "security",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。
