@@ -22,10 +22,12 @@ pub mod mock;
 pub mod rate_limit;
 pub mod redirect;
 pub mod request_id;
+pub mod request_transform;
 pub mod request_validator;
 pub mod response_cache;
 pub mod traffic_coloration;
 pub mod traffic_mirror;
+pub mod transform_ops;
 pub mod waf_lite;
 
 pub use api_key::ApiKeyPlugin;
@@ -45,10 +47,12 @@ pub use mock::MockPlugin;
 pub use rate_limit::RateLimitPlugin;
 pub use redirect::RedirectPlugin;
 pub use request_id::RequestIdPlugin;
+pub use request_transform::RequestTransformPlugin;
 pub use request_validator::RequestValidatorPlugin;
 pub use response_cache::ResponseCachePlugin;
 pub use traffic_coloration::TrafficColorationPlugin;
 pub use traffic_mirror::TrafficMirrorPlugin;
+pub use transform_ops::TransformOp;
 pub use waf_lite::WafLitePlugin;
 
 /// 用新的 query 串重建 URI(保留原 scheme/authority/path;query 为空时去掉 '?')。

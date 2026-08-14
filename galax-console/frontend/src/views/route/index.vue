@@ -449,10 +449,16 @@
                 <CompressionForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- RequestTransform -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'RequestTransform'">
+                <RequestTransformForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
               </div>
+
 
 
 
@@ -801,6 +807,8 @@ import RequestValidatorForm from '../plugin/components/RequestValidatorForm.vue'
 import WafLiteForm from '../plugin/components/WafLiteForm.vue';
 import ResponseCacheForm from '../plugin/components/ResponseCacheForm.vue';
 import CompressionForm from '../plugin/components/CompressionForm.vue';
+import RequestTransformForm from '../plugin/components/RequestTransformForm.vue';
+
 
 
 
