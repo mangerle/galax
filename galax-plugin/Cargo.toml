@@ -36,6 +36,10 @@ reqwest = { workspace = true }
 jsonschema = { workspace = true }
 regex = { workspace = true }
 mini-moka = { workspace = true }
+flate2 = { workspace = true }
+brotli = { workspace = true }
+zstd = { workspace = true }
+
 
 
 

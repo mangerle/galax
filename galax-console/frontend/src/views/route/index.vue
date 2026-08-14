@@ -444,10 +444,16 @@
                 <ResponseCacheForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- Compression -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'Compression'">
+                <CompressionForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
               </div>
+
 
 
 
@@ -794,6 +800,8 @@ import TrafficMirrorForm from '../plugin/components/TrafficMirrorForm.vue';
 import RequestValidatorForm from '../plugin/components/RequestValidatorForm.vue';
 import WafLiteForm from '../plugin/components/WafLiteForm.vue';
 import ResponseCacheForm from '../plugin/components/ResponseCacheForm.vue';
+import CompressionForm from '../plugin/components/CompressionForm.vue';
+
 
 
 
