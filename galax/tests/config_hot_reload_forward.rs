@@ -560,7 +560,7 @@ async fn setup() -> Result<TestEnv> {
         .replace("{1}", &obs_port.to_string())
         .replace("{2}", &echo_a_port.to_string())
         .replace("{3}", &echo_b_port.to_string())
-        .replace("{4}", &dynamic_path.display().to_string());
+        .replace("{4}", &dynamic_path.to_string_lossy().replace('\\', "/"));
     std::fs::write(&gateway_yaml_path, &gateway_yaml)?;
 
     // 启动两个 echo 上游
