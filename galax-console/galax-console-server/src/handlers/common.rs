@@ -226,6 +226,12 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "对下游 JSON 请求体执行字段级的增删改查、字段重命名与 Header 属性注入，实现接口协议适配。",
         category: "traffic",
     },
+    BuiltInPluginMeta {
+        name: "ResponseTransform",
+        title: "响应体转换 (ResponseTransform)",
+        description: "对上游 JSON 响应体执行字段级脱敏、重构、增删与 Header 属性注入，实现统一响应结构与敏感数据擦除。",
+        category: "traffic",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。
