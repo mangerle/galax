@@ -3,10 +3,20 @@
     <a-form-item label="允许解压的压缩算法" required tooltip="客户端通过 Content-Encoding 请求头声明的合法压缩算法列表">
       <a-checkbox-group
         v-model:value="formState.algorithms"
-        :options="algorithmOptions"
+        style="width: 100%"
         @change="syncFormToYaml"
-      />
+      >
+        <a-row :gutter="[12, 10]">
+          <a-col v-for="opt in algorithmOptions" :key="opt.value" :span="24">
+            <a-checkbox :value="opt.value">
+              <span style="font-weight: 500">{{ opt.label }}</span>
+              <span style="color: rgba(0,0,0,0.45); margin-left: 8px; font-size: 12px">{{ opt.desc }}</span>
+            </a-checkbox>
+          </a-col>
+        </a-row>
+      </a-checkbox-group>
     </a-form-item>
+
 
     <a-form-item label="解压后请求体最大大小 (单位: 字节)" tooltip="解压后体积极限，超过该大小将立即拒绝（返回 413 Payload Too Large），防止 Zip Bomb 炸弹攻击（默认 10MB）">
       <a-input-number
@@ -36,10 +46,11 @@ const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
 
 const algorithmOptions = [
-  { label: 'Gzip', value: 'Gzip' },
-  { label: 'Brotli (br)', value: 'Brotli' },
-  { label: 'Zstandard (zstd)', value: 'Zstd' },
+  { label: 'Gzip', value: 'Gzip', desc: '支持解压 Content-Encoding: gzip 格式请求体' },
+  { label: 'Brotli (br)', value: 'Brotli', desc: '支持解压 Content-Encoding: br 格式请求体' },
+  { label: 'Zstandard (zstd)', value: 'Zstd', desc: '支持解压 Content-Encoding: zstd 格式请求体' },
 ];
+
 
 const formState = reactive<{
   algorithms: string[];

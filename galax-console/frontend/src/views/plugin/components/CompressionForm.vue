@@ -3,10 +3,20 @@
     <a-form-item label="启用的压缩算法与优先级" required tooltip="按选择顺序决定算法匹配优先级 (例如优先选用更高压缩比的 Brotli 或 Zstd)">
       <a-checkbox-group
         v-model:value="formState.algorithms"
-        :options="algorithmOptions"
+        style="width: 100%"
         @change="syncFormToYaml"
-      />
+      >
+        <a-row :gutter="[12, 10]">
+          <a-col v-for="opt in algorithmOptions" :key="opt.value" :span="24">
+            <a-checkbox :value="opt.value">
+              <span style="font-weight: 500">{{ opt.label }}</span>
+              <span style="color: rgba(0,0,0,0.45); margin-left: 8px; font-size: 12px">{{ opt.desc }}</span>
+            </a-checkbox>
+          </a-col>
+        </a-row>
+      </a-checkbox-group>
     </a-form-item>
+
 
     <a-form-item label="最小压缩阈值 (单位: 字节)" tooltip="响应体小于该大小不进行压缩，避免小报文压缩反而增大体积（默认 1024 字节）">
       <a-input-number
@@ -47,10 +57,11 @@ const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
 
 const algorithmOptions = [
-  { label: 'Brotli (br)', value: 'Brotli' },
-  { label: 'Zstandard (zstd)', value: 'Zstd' },
-  { label: 'Gzip', value: 'Gzip' },
+  { label: 'Brotli (br)', value: 'Brotli', desc: 'Google 开发的高效压缩算法，文本压缩比最高，现代浏览器普遍支持' },
+  { label: 'Zstandard (zstd)', value: 'Zstd', desc: 'Facebook 开发的新一代超高速压缩算法，兼顾极高吞吐与高压缩比' },
+  { label: 'Gzip', value: 'Gzip', desc: '最经典、通用兼容性最广的压缩标准算法' },
 ];
+
 
 const defaultTypes = [
   'text/',

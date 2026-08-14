@@ -30,10 +30,17 @@
     <a-form-item label="可缓存的 HTTP 方法" tooltip="允许命中并生成缓存的 HTTP 请求方法">
       <a-checkbox-group
         v-model:value="formState.cacheable_methods"
-        :options="methodOptions"
+        style="width: 100%"
         @change="syncFormToYaml"
-      />
+      >
+        <a-space size="large">
+          <a-checkbox v-for="opt in methodOptions" :key="opt.value" :value="opt.value">
+            <span style="font-weight: 500">{{ opt.label }}</span>
+          </a-checkbox>
+        </a-space>
+      </a-checkbox-group>
     </a-form-item>
+
 
     <a-form-item label="可缓存的状态码列表" tooltip="允许缓存的上游 HTTP 状态码">
       <a-select
