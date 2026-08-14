@@ -21,6 +21,7 @@ pub mod mock;
 pub mod rate_limit;
 pub mod redirect;
 pub mod request_id;
+pub mod request_validator;
 pub mod traffic_coloration;
 pub mod traffic_mirror;
 
@@ -40,6 +41,7 @@ pub use mock::MockPlugin;
 pub use rate_limit::RateLimitPlugin;
 pub use redirect::RedirectPlugin;
 pub use request_id::RequestIdPlugin;
+pub use request_validator::RequestValidatorPlugin;
 pub use traffic_coloration::TrafficColorationPlugin;
 pub use traffic_mirror::TrafficMirrorPlugin;
 

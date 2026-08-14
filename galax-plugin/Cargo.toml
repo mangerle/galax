@@ -33,4 +33,6 @@ dashmap = { workspace = true }
 base64 = { workspace = true }
 url = { workspace = true }
 reqwest = { workspace = true }
+jsonschema = { workspace = true }
+
 

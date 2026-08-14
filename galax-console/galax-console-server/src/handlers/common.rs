@@ -196,6 +196,12 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "将线上真实请求异步复制一份发送给影子测试服务，支持采样率与请求体镜像，主链路零阻塞。",
         category: "traffic",
     },
+    BuiltInPluginMeta {
+        name: "RequestValidator",
+        title: "请求体 Schema 校验 (RequestValidator)",
+        description: "根据配置的 JSON Schema 严格校验下游请求体，拦截非法数据并返回详细的错误路径与信息。",
+        category: "security",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。
