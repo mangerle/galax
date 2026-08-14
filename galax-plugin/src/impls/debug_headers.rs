@@ -1,0 +1,212 @@
+use crate::context::GatewayCtx;
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
+use async_trait::async_trait;
+use pingora::http::ResponseHeader;
+use pingora::proxy::Session;
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::Instant;
+
+fn default_trigger_header() -> String {
+    "X-Debug".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_false() -> bool {
+    false
+}
+
+/// 调试响应头注入插件配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct DebugHeadersConfig {
+    /// 触发调试头注入的请求头名称，默认 "X-Debug"
+    #[serde(default = "default_trigger_header")]
+    pub trigger_header: String,
+    /// 触发所需的 Header 预期值，如为 None 则只要存在该 Header 即可触发（例如 "true" 或内部鉴权Token）
+    pub trigger_value: Option<String>,
+    /// 是否注入路由 ID (X-Debug-Route-Id)，默认 true
+    #[serde(default = "default_true")]
+    pub include_route_id: bool,
+    /// 是否注入已匹配命中的插件列表 (X-Debug-Plugins)，默认 true
+    #[serde(default = "default_true")]
+    pub include_plugins: bool,
+    /// 是否注入上游后端地址 (X-Debug-Upstream)，默认 true
+    #[serde(default = "default_true")]
+    pub include_upstream: bool,
+    /// 是否注入网关总处理耗时 (X-Debug-Duration-Ms)，默认 true
+    #[serde(default = "default_true")]
+    pub include_duration: bool,
+    /// 是否注入网关实例节点名 (X-Debug-Node)，默认 false
+    #[serde(default = "default_false")]
+    pub include_node: bool,
+    /// 静态节点名称或自定义标识
+    pub node_name: Option<String>,
+}
+
+/// 调试状态暂存
+struct DebugState {
+    start_time: Instant,
+}
+
+/// 调试响应头注入插件：在收到指定 Debug 请求头（如 X-Debug: true）时，在响应头注入网关路由、耗时、上游等调试诊断元数据。
+pub struct DebugHeadersPlugin {
+    trigger_header: String,
+    trigger_value: Option<String>,
+    include_route_id: bool,
+    include_plugins: bool,
+    include_upstream: bool,
+    include_duration: bool,
+    include_node: bool,
+    node_name: String,
+}
+
+impl DebugHeadersPlugin {
+    pub fn new(config: DebugHeadersConfig) -> anyhow::Result<Self> {
+        let node_name = config.node_name.unwrap_or_else(|| {
+            std::env::var("HOSTNAME").unwrap_or_else(|_| "galax-gateway".to_string())
+        });
+
+        Ok(Self {
+            trigger_header: config.trigger_header,
+            trigger_value: config.trigger_value,
+            include_route_id: config.include_route_id,
+            include_plugins: config.include_plugins,
+            include_upstream: config.include_upstream,
+            include_duration: config.include_duration,
+            include_node: config.include_node,
+            node_name,
+        })
+    }
+
+    /// 检查请求是否满足触发条件
+    fn should_trigger(&self, session: &Session) -> bool {
+        let headers = &session.req_header().headers;
+        if let Some(val) = headers.get(&self.trigger_header) {
+            if let Ok(v_str) = val.to_str() {
+                if let Some(expected) = &self.trigger_value {
+                    return v_str.trim().eq_ignore_ascii_case(expected.trim());
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[async_trait]
+impl GatewayPlugin for DebugHeadersPlugin {
+    fn name(&self) -> &str {
+        "DebugHeaders"
+    }
+
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        if self.should_trigger(session) {
+            ctx.protocol_state = Some(Box::new(DebugState {
+                start_time: Instant::now(),
+            }));
+        }
+        Ok(PluginAction::Continue)
+    }
+
+    async fn response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<()> {
+        let Some(state_any) = &ctx.protocol_state else {
+            return Ok(());
+        };
+
+        let Some(state) = state_any.downcast_ref::<DebugState>() else {
+            return Ok(());
+        };
+
+        // 1. 注入耗时
+        if self.include_duration {
+            let duration_ms = state.start_time.elapsed().as_secs_f64() * 1000.0;
+            let _ = upstream_response
+                .insert_header("X-Debug-Duration-Ms", format!("{:.2}ms", duration_ms));
+        }
+
+        // 2. 注入路由 ID
+        if self.include_route_id {
+            let r_id = ctx.route_id();
+            let _ = upstream_response.insert_header("X-Debug-Route-Id", r_id);
+        }
+
+        // 3. 注入已匹配插件列表
+        if self.include_plugins {
+            if let Some(ref plugins) = ctx.plugins {
+                let names: Vec<&str> = plugins.iter().map(|p| p.name()).collect();
+                if !names.is_empty() {
+                    let _ = upstream_response.insert_header("X-Debug-Plugins", names.join(", "));
+                }
+            }
+        }
+
+        // 4. 注入节点标识
+        if self.include_node {
+            let _ = upstream_response.insert_header("X-Debug-Node", &self.node_name);
+        }
+
+        // 5. 注入上游目标地址
+        if self.include_upstream {
+            if let Some(ref inst) = ctx.target_instance {
+                let upstream_addr = format!("{}:{}", inst.ip, inst.port);
+                let _ = upstream_response.insert_header("X-Debug-Upstream", upstream_addr);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl GatewayPluginWithConfig for DebugHeadersPlugin {
+    type Config = DebugHeadersConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::new(config)?))
+    }
+}
+
+inventory::submit! {
+    &AutoPluginCreator::<DebugHeadersPlugin>::new("DebugHeaders") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_debug_headers_config_deserialization() {
+        let json = serde_json::json!({
+            "trigger_header": "X-Debug",
+            "trigger_value": "true",
+            "include_route_id": true,
+            "include_plugins": true,
+            "include_upstream": true,
+            "include_duration": true,
+            "include_node": true,
+            "node_name": "node-worker-01"
+        });
+        let config: DebugHeadersConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.trigger_header, "X-Debug");
+        assert_eq!(config.trigger_value, Some("true".to_string()));
+        assert!(config.include_route_id);
+        assert!(config.include_duration);
+        assert_eq!(config.node_name, Some("node-worker-01".to_string()));
+
+        let plugin = DebugHeadersPlugin::new(config);
+        assert!(plugin.is_ok());
+    }
+}

@@ -238,6 +238,12 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "按指定时区和星期几控制路由的时间访问窗口，实现业务维护期阻断或仅在工作时间开放接口。",
         category: "security",
     },
+    BuiltInPluginMeta {
+        name: "DebugHeaders",
+        title: "调试响应头注入 (DebugHeaders)",
+        description: "当请求携带指定的调试请求头时，在响应头注入网关路由 ID、命中插件、处理耗时与上游等调试诊断元数据。",
+        category: "traffic",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。

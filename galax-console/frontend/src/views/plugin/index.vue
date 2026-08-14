@@ -228,6 +228,11 @@
                 <TimeBasedAccessForm v-model="configFormState.configYaml" />
               </div>
 
+              <!-- DebugHeaders -->
+              <div v-else-if="configDrawerState.plugin?.name === 'DebugHeaders'">
+                <DebugHeadersForm v-model="configFormState.configYaml" />
+              </div>
+
               <!-- 其它通用插件兜底提示 -->
               <div v-else>
                 <a-empty description="该自定义插件未定义表单 Schema，请使用“YAML配置”进行文本修改" />
@@ -294,6 +299,8 @@ import CompressionForm from './components/CompressionForm.vue';
 import RequestTransformForm from './components/RequestTransformForm.vue';
 import ResponseTransformForm from './components/ResponseTransformForm.vue';
 import TimeBasedAccessForm from './components/TimeBasedAccessForm.vue';
+import DebugHeadersForm from './components/DebugHeadersForm.vue';
+
 
 
 

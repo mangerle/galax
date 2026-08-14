@@ -464,10 +464,16 @@
                 <TimeBasedAccessForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- DebugHeaders -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'DebugHeaders'">
+                <DebugHeadersForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
               </div>
+
 
 
 
@@ -822,6 +828,8 @@ import CompressionForm from '../plugin/components/CompressionForm.vue';
 import RequestTransformForm from '../plugin/components/RequestTransformForm.vue';
 import ResponseTransformForm from '../plugin/components/ResponseTransformForm.vue';
 import TimeBasedAccessForm from '../plugin/components/TimeBasedAccessForm.vue';
+import DebugHeadersForm from '../plugin/components/DebugHeadersForm.vue';
+
 
 
 
