@@ -1,67 +1,72 @@
 <template>
-  <div>
-    <h3 style="margin-bottom: 24px; font-weight: bold">插件配置</h3>
-    <!-- 头部表单与新建插件按钮 -->
-    <a-form class="search-form">
-      <a-row gutter="24" style="align-items: center">
-        <a-col :span="12">
-          <!-- 插件分类页签 -->
-          <a-radio-group v-model:value="activeCategory" button-style="solid" @change="handleCategoryChange">
-            <a-radio-button value="all">全部</a-radio-button>
-            <a-radio-button value="auth">认证授权</a-radio-button>
-            <a-radio-button value="security">安全防护</a-radio-button>
-            <a-radio-button value="traffic">流量控制</a-radio-button>
-          </a-radio-group>
-        </a-col>
-        <a-col :span="12" style="text-align: right">
-          <a-space>
-            <a-button @click="fetchPlugins">
-              <template #icon><RedoOutlined /></template>
-            </a-button>
-          </a-space>
-        </a-col>
-      </a-row>
-    </a-form>
+  <div class="plugin-page-container">
+    <!-- 固定头部：标题与分类过滤栏 -->
+    <div class="plugin-header">
+      <h3 style="margin-bottom: 24px; font-weight: bold">插件配置</h3>
+      <!-- 头部表单与新建插件按钮 -->
+      <a-form class="search-form">
+        <a-row gutter="24" style="align-items: center">
+          <a-col :span="12">
+            <!-- 插件分类页签 -->
+            <a-radio-group v-model:value="activeCategory" button-style="solid" @change="handleCategoryChange">
+              <a-radio-button value="all">全部</a-radio-button>
+              <a-radio-button value="auth">认证授权</a-radio-button>
+              <a-radio-button value="security">安全防护</a-radio-button>
+              <a-radio-button value="traffic">流量控制</a-radio-button>
+            </a-radio-group>
+          </a-col>
+          <a-col :span="12" style="text-align: right">
+            <a-space>
+              <a-button @click="fetchPlugins">
+                <template #icon><RedoOutlined /></template>
+              </a-button>
+            </a-space>
+          </a-col>
+        </a-row>
+      </a-form>
+    </div>
 
-    <!-- 插件卡片展示区 -->
-    <a-spin :spinning="loading">
-      <a-row :gutter="[24, 24]">
-        <a-col v-for="plugin in filteredPluginList" :key="plugin.name" :span="6">
-          <a-card hoverable class="plugin-card">
-            <a-card-meta :title="plugin.title || plugin.name">
-              <template #avatar>
-                <!-- 不使用第三方 CDN 图片:内网控制台向外部请求会泄露客户端 IP,
-                     且引入对外部网络的运行时依赖(与头像去 dicebear 同因) -->
-                <a-avatar
-                  shape="square"
-                  size="large"
-                  style="padding: 4px; background: #fafafa; border: 1px solid #f0f0f0; color: #1890ff; font-weight: 600"
-                >{{ plugin.name.charAt(0).toUpperCase() }}</a-avatar>
+    <!-- 插件卡片展示区 (独立局部滚动) -->
+    <div class="plugin-list-scroll">
+      <a-spin :spinning="loading" wrapper-class-name="plugin-spin">
+        <a-row :gutter="[24, 24]">
+          <a-col v-for="plugin in filteredPluginList" :key="plugin.name" :span="6">
+            <a-card hoverable class="plugin-card">
+              <a-card-meta :title="plugin.title || plugin.name">
+                <template #avatar>
+                  <!-- 不使用第三方 CDN 图片:内网控制台向外部请求会泄露客户端 IP,
+                       且引入对外部网络的运行时依赖(与头像去 dicebear 同因) -->
+                  <a-avatar
+                    shape="square"
+                    size="large"
+                    style="padding: 4px; background: #fafafa; border: 1px solid #f0f0f0; color: #1890ff; font-weight: 600"
+                  >{{ plugin.name.charAt(0).toUpperCase() }}</a-avatar>
+                </template>
+                <template #description>
+                  <div class="plugin-desc" :title="plugin.description">
+                    {{ plugin.description }}
+                  </div>
+                </template>
+              </a-card-meta>
+
+              <!-- 底部状态栏 -->
+              <div class="card-status">
+                <span class="priority-label">
+                  优先级: {{ plugin.priority || 100 }}
+                </span>
+                <a-tag v-if="plugin.enabled" color="green">已启用</a-tag>
+                <a-tag v-else color="default">未启用</a-tag>
+              </div>
+
+              <!-- 底栏动作槽 -->
+              <template #actions>
+                <a-button type="link" size="small" @click="showConfigureDrawer(plugin)">配置</a-button>
               </template>
-              <template #description>
-                <div class="plugin-desc" :title="plugin.description">
-                  {{ plugin.description }}
-                </div>
-              </template>
-            </a-card-meta>
-
-            <!-- 底部状态栏 -->
-            <div class="card-status">
-              <span class="priority-label">
-                优先级: {{ plugin.priority || 100 }}
-              </span>
-              <a-tag v-if="plugin.enabled" color="green">已启用</a-tag>
-              <a-tag v-else color="default">未启用</a-tag>
-            </div>
-
-            <!-- 底栏动作槽 -->
-            <template #actions>
-              <a-button type="link" size="small" @click="showConfigureDrawer(plugin)">配置</a-button>
-            </template>
-          </a-card>
-        </a-col>
-      </a-row>
-    </a-spin>
+            </a-card>
+          </a-col>
+        </a-row>
+      </a-spin>
+    </div>
 
 
 
@@ -514,6 +519,55 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.plugin-page-container {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.plugin-header {
+  flex: 0 0 auto;
+}
+
+.plugin-list-scroll {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 8px 12px 2px;
+  margin: -4px -8px 0 -2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 0, 0, 0.25) rgba(0, 0, 0, 0.03);
+}
+
+/* 自定义卡片列表区域滚动条（增强对比度与轨道底色） */
+.plugin-list-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.plugin-list-scroll::-webkit-scrollbar-track {
+  background: rgba(0, 0, 0, 0.03);
+  border-radius: 3px;
+}
+
+.plugin-list-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.25);
+  border-radius: 3px;
+  transition: background 0.2s ease;
+}
+
+.plugin-list-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+:deep(.plugin-spin) {
+  min-height: 100%;
+}
+
+:deep(.plugin-spin .ant-spin-container) {
+  min-height: 100%;
+}
+
 .search-form {
   background: #fafafa;
   padding: 16px;

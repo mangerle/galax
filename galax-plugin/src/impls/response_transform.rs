@@ -8,7 +8,6 @@ use bytes::Bytes;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 fn default_200_status() -> Vec<u16> {
@@ -34,12 +33,11 @@ pub struct ResponseTransformConfig {
 
 /// 暂存在 GatewayCtx.protocol_state 中的转换状态
 struct ResponseTransformState {
-    injected_headers: HashMap<String, String>,
     body_buffer: Vec<u8>,
     skipped: bool,
 }
 
-/// 响应体转换插件：对上游 JSON 响应体执行字段级脱敏、重构、增删与 Header 注入。
+/// 响应体转换插件：对上游 JSON 响应体执行字段级脱敏、重构、增删与重命名。
 pub struct ResponseTransformPlugin {
     operations: Vec<TransformOp>,
     status_codes: Vec<u16>,
@@ -94,23 +92,10 @@ impl GatewayPlugin for ResponseTransformPlugin {
             return Ok(());
         }
 
-        // 3. 提取 InjectHeader 所需的响应头
-        let mut injected_headers = HashMap::new();
-        for op in &self.operations {
-            if let TransformOp::InjectHeader { header, .. } = op {
-                if let Some(val) = upstream_response.headers.get(header) {
-                    if let Ok(v_str) = val.to_str() {
-                        injected_headers.insert(header.clone(), v_str.to_string());
-                    }
-                }
-            }
-        }
-
         // 移除原始 Content-Length，因为修改后响应体长度会改变
         let _ = upstream_response.remove_header(http::header::CONTENT_LENGTH.as_str());
 
         let state = ResponseTransformState {
-            injected_headers,
             body_buffer: Vec::new(),
             skipped: false,
         };
@@ -159,7 +144,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
             // 反序列化并执行转换
             match serde_json::from_slice::<serde_json::Value>(&state.body_buffer) {
                 Ok(mut root) => {
-                    apply_all_transforms(&mut root, &self.operations, &state.injected_headers);
+                    apply_all_transforms(&mut root, &self.operations);
 
                     // 重新序列化
                     match serde_json::to_vec(&root) {

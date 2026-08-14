@@ -1,5 +1,5 @@
 <template>
-  <a-layout style="min-height: 100vh">
+  <a-layout style="height: 100vh; overflow: hidden">
     <!-- 顶部 Header 导航栏 -->
     <a-layout-header class="header">
       <!-- 左侧 Logo 区 (固定宽度 200px 永不折叠，显示 Galax 文本，与侧边栏对齐) -->
@@ -41,7 +41,7 @@
       </div>
     </a-layout-header>
 
-    <a-layout>
+    <a-layout style="height: calc(100vh - 64px); overflow: hidden">
       <!-- 左侧 Sider 侧边栏 (只折叠菜单栏，宽度在 200px 和 56px 之间变化) -->
       <a-layout-sider
         v-model:collapsed="collapsed"
@@ -49,7 +49,7 @@
         collapsible
         width="200"
         collapsedWidth="56"
-        style="background: #fff; position: relative"
+        style="background: #fff; position: relative; height: 100%; overflow-y: auto"
       >
         <!-- 悬浮圆形折叠按钮 (垂直定位下移到第一个菜单项即监控面板的中心点，高还原骑缝吸附) -->
         <div class="sider-trigger" @click="toggleCollapse">
@@ -73,9 +73,9 @@
       </a-layout-sider>
 
       <!-- 右侧主体内容区域 -->
-      <a-layout style="padding: 24px">
+      <a-layout style="padding: 24px; height: 100%; overflow: hidden">
         <a-layout-content
-          style="background: #fff; padding: 24px; margin: 0; min-height: 280px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05)"
+          style="background: #fff; padding: 24px; margin: 0; height: 100%; border-radius: 8px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05); overflow-y: auto"
         >
           <router-view />
         </a-layout-content>

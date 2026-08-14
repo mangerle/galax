@@ -7,7 +7,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 fn default_2mb() -> usize {
@@ -26,12 +25,11 @@ pub struct RequestTransformConfig {
 
 /// 暂存在 GatewayCtx.protocol_state 中的转换状态
 struct RequestTransformState {
-    injected_headers: HashMap<String, String>,
     body_buffer: Vec<u8>,
     skipped: bool,
 }
 
-/// 请求体转换插件：对下游 JSON 请求体执行字段级的增删改查与 Header 注入。
+/// 请求体转换插件：对下游 JSON 请求体执行字段级的增删改与重命名。
 pub struct RequestTransformPlugin {
     operations: Vec<TransformOp>,
     max_body_size: usize,
@@ -90,20 +88,7 @@ impl GatewayPlugin for RequestTransformPlugin {
             return Ok(PluginAction::Continue);
         }
 
-        // 3. 提前提取需要注入的请求头值
-        let mut injected_headers = HashMap::new();
-        for op in &self.operations {
-            if let TransformOp::InjectHeader { header, .. } = op {
-                if let Some(val) = req_header.headers.get(header) {
-                    if let Ok(v_str) = val.to_str() {
-                        injected_headers.insert(header.clone(), v_str.to_string());
-                    }
-                }
-            }
-        }
-
         let state = RequestTransformState {
-            injected_headers,
             body_buffer: Vec::new(),
             skipped: false,
         };
@@ -153,7 +138,7 @@ impl GatewayPlugin for RequestTransformPlugin {
             // 反序列化并执行转换
             match serde_json::from_slice::<serde_json::Value>(&state.body_buffer) {
                 Ok(mut root) => {
-                    apply_all_transforms(&mut root, &self.operations, &state.injected_headers);
+                    apply_all_transforms(&mut root, &self.operations);
 
                     // 重新序列化
                     match serde_json::to_vec(&root) {
@@ -221,17 +206,12 @@ mod tests {
                     "action": "rename",
                     "from": "userName",
                     "to": "username"
-                },
-                {
-                    "action": "inject_header",
-                    "header": "X-User-Id",
-                    "path": "$.context.user_id"
                 }
             ],
             "max_body_size": 1048576
         });
         let config: RequestTransformConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(config.operations.len(), 4);
+        assert_eq!(config.operations.len(), 3);
         assert_eq!(config.max_body_size, 1048576);
 
         let plugin = RequestTransformPlugin::new(config);

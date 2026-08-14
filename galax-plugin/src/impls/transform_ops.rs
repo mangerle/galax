@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// 字段级转换操作定义
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -17,9 +16,6 @@ pub enum TransformOp {
     /// 重命名字段
     #[serde(rename = "rename")]
     Rename { from: String, to: String },
-    /// 从请求头中提取值注入到 body 字段
-    #[serde(rename = "inject_header")]
-    InjectHeader { header: String, path: String },
 }
 
 /// 解析路径为键片段列表（支持 `$.a.b`、`a.b.c`、`/a/b` 形式）
@@ -97,11 +93,7 @@ pub fn remove_json_path(
 }
 
 /// 执行单次转换操作
-pub fn apply_transform_op(
-    root: &mut serde_json::Value,
-    op: &TransformOp,
-    injected_headers: &HashMap<String, String>,
-) {
+pub fn apply_transform_op(root: &mut serde_json::Value, op: &TransformOp) {
     match op {
         TransformOp::Set { path, value } => {
             let segments = parse_path_segments(path);
@@ -118,26 +110,13 @@ pub fn apply_transform_op(
                 set_json_path(root, &to_segments, val);
             }
         }
-        TransformOp::InjectHeader { header, path } => {
-            if let Some(header_val) = injected_headers.get(header) {
-                let segments = parse_path_segments(path);
-                // 尝试解析为 JSON 值（如数字/布尔/JSON对象），解析失败则作为 String
-                let json_val = serde_json::from_str::<serde_json::Value>(header_val)
-                    .unwrap_or_else(|_| serde_json::Value::String(header_val.clone()));
-                set_json_path(root, &segments, json_val);
-            }
-        }
     }
 }
 
 /// 批量按顺序执行所有转换操作
-pub fn apply_all_transforms(
-    root: &mut serde_json::Value,
-    operations: &[TransformOp],
-    injected_headers: &HashMap<String, String>,
-) {
+pub fn apply_all_transforms(root: &mut serde_json::Value, operations: &[TransformOp]) {
     for op in operations {
-        apply_transform_op(root, op, injected_headers);
+        apply_transform_op(root, op);
     }
 }
 
@@ -184,25 +163,10 @@ mod tests {
             from: "userName".to_string(),
             to: "user.name".to_string(),
         };
-        apply_transform_op(&mut json, &op, &HashMap::new());
+        apply_transform_op(&mut json, &op);
 
         assert!(json.get("userName").is_none());
         assert_eq!(json["user"]["name"], serde_json::json!("alice"));
         assert_eq!(json["age"], serde_json::json!(20));
-    }
-
-    #[test]
-    fn test_inject_header() {
-        let mut json = serde_json::json!({ "id": 1 });
-        let mut headers = HashMap::new();
-        headers.insert("X-User-Id".to_string(), "user_998".to_string());
-
-        let op = TransformOp::InjectHeader {
-            header: "X-User-Id".to_string(),
-            path: "$.context.user_id".to_string(),
-        };
-        apply_transform_op(&mut json, &op, &headers);
-
-        assert_eq!(json["context"]["user_id"], serde_json::json!("user_998"));
     }
 }
