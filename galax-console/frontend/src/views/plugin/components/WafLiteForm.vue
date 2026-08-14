@@ -3,10 +3,20 @@
     <a-form-item label="启用的防护规则集" required tooltip="选择需要激活的 Web 攻击检测规则">
       <a-checkbox-group
         v-model:value="formState.rules"
-        :options="ruleOptions"
+        style="width: 100%"
         @change="syncFormToYaml"
-      />
+      >
+        <a-row :gutter="[12, 10]">
+          <a-col v-for="opt in ruleOptions" :key="opt.value" :span="24">
+            <a-checkbox :value="opt.value">
+              <span style="font-weight: 500">{{ opt.label }}</span>
+              <span style="color: rgba(0,0,0,0.45); margin-left: 8px; font-size: 12px">{{ opt.desc }}</span>
+            </a-checkbox>
+          </a-col>
+        </a-row>
+      </a-checkbox-group>
     </a-form-item>
+
 
     <a-form-item label="防护执行模式 (Mode)" tooltip="Block 模式下命中攻击立即短路拦截并返回错误码；Detect 模式仅记录 Warn 告警日志不拦截">
       <a-radio-group
@@ -55,12 +65,13 @@ const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
 
 const ruleOptions = [
-  { label: 'SQL 注入防护 (SqlInjection)', value: 'SqlInjection' },
-  { label: 'XSS 跨站脚本防护 (Xss)', value: 'Xss' },
-  { label: '路径穿越防护 (PathTraversal)', value: 'PathTraversal' },
-  { label: '系统命令注入防护 (CommandInjection)', value: 'CommandInjection' },
-  { label: '协议走私/违规防护 (ProtocolViolation)', value: 'ProtocolViolation' },
+  { label: 'SQL 注入防护 (SqlInjection)', value: 'SqlInjection', desc: '检测 union select、 sleep()、单引号闭合等 SQL 语法探测与注入' },
+  { label: 'XSS 跨站脚本防护 (Xss)', value: 'Xss', desc: '检测 <script>、javascript:、onerror= 等客户端恶意脚本' },
+  { label: '路径穿越防护 (PathTraversal)', value: 'PathTraversal', desc: '检测 ../、..\\、/etc/passwd、/win.ini 等敏感文件与目录遍历' },
+  { label: '系统命令注入防护 (CommandInjection)', value: 'CommandInjection', desc: '检测 cmd.exe、powershell、/bin/sh、管道符等 OS 命令执行' },
+  { label: '协议走私/违规防护 (ProtocolViolation)', value: 'ProtocolViolation', desc: '检测多重 Transfer-Encoding、CRLF 头注入等 HTTP 协议畸形报文' },
 ];
+
 
 const formState = reactive<{
   rules: string[];
