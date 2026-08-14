@@ -188,6 +188,11 @@
                 <CanarySplitForm v-model="configFormState.configYaml" />
               </div>
 
+              <!-- TrafficMirror -->
+              <div v-else-if="configDrawerState.plugin?.name === 'TrafficMirror'">
+                <TrafficMirrorForm v-model="configFormState.configYaml" />
+              </div>
+
               <!-- 其它通用插件兜底提示 -->
               <div v-else>
                 <a-empty description="该自定义插件未定义表单 Schema，请使用“YAML配置”进行文本修改" />
@@ -246,6 +251,8 @@ import BasicAuthForm from './components/BasicAuthForm.vue';
 import FaultInjectionForm from './components/FaultInjectionForm.vue';
 import TrafficColorationForm from './components/TrafficColorationForm.vue';
 import CanarySplitForm from './components/CanarySplitForm.vue';
+import TrafficMirrorForm from './components/TrafficMirrorForm.vue';
+
 
 const loading = ref(false);
 const activeCategory = ref('all');

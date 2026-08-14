@@ -190,6 +190,12 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "零 Header 依赖，纯粹按权重百分比进行新老物理节点的概率切流，包含目标节点全灭自动无缝降级与极值短路优化。",
         category: "traffic",
     },
+    BuiltInPluginMeta {
+        name: "TrafficMirror",
+        title: "流量镜像 (TrafficMirror)",
+        description: "将线上真实请求异步复制一份发送给影子测试服务，支持采样率与请求体镜像，主链路零阻塞。",
+        category: "traffic",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。

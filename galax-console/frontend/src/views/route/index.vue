@@ -424,10 +424,16 @@
                 <BasicAuthForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- TrafficMirror -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'TrafficMirror'">
+                <TrafficMirrorForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
               </div>
+
             </div>
           </a-tab-pane>
 
@@ -766,6 +772,8 @@ import MockForm from '../plugin/components/MockForm.vue';
 import JwtForm from '../plugin/components/JwtForm.vue';
 import ApiKeyForm from '../plugin/components/ApiKeyForm.vue';
 import BasicAuthForm from '../plugin/components/BasicAuthForm.vue';
+import TrafficMirrorForm from '../plugin/components/TrafficMirrorForm.vue';
+
 
 const loading = ref(false);
 const expandedRowKeys = ref<string[]>([]);

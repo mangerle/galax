@@ -79,6 +79,15 @@ rand = "0.8"
 rmcp = "2.2.0"
 sysinfo = "0.39"
 url = "2.5"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+jsonschema = "0.29"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono-tz = "0.10"
+flate2 = "1.0"
+brotli = "7.0"
+zstd = "0.13"
+mini-moka = "0.10"
+
 
 [profile.release]
 # 注意:不启用 `panic = "abort"`——Pingora 依赖 catch_unwind 做请求级 panic 隔离,
