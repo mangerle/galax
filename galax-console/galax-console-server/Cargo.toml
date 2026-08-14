@@ -26,6 +26,7 @@ galax-discovery = { path = "../../galax-discovery" }
 pingora = { workspace = true }
 async-trait = { workspace = true }
 prometheus = { workspace = true }
+sysinfo = { workspace = true }
 
 axum = { workspace = true }
 axum-server = { workspace = true }
