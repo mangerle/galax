@@ -1,0 +1,403 @@
+use crate::context::GatewayCtx;
+use crate::traits::{
+    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
+};
+use async_trait::async_trait;
+use bytes::Bytes;
+use pingora::proxy::Session;
+use regex::RegexSet;
+use serde::Deserialize;
+use std::sync::Arc;
+
+fn default_403() -> u16 {
+    403
+}
+
+fn default_64kb() -> usize {
+    64 * 1024 // 默认 64KB
+}
+
+fn default_all_rules() -> Vec<WafRule> {
+    vec![
+        WafRule::SqlInjection,
+        WafRule::Xss,
+        WafRule::PathTraversal,
+        WafRule::CommandInjection,
+        WafRule::ProtocolViolation,
+    ]
+}
+
+/// WAF 规则枚举
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WafRule {
+    SqlInjection,
+    Xss,
+    PathTraversal,
+    CommandInjection,
+    ProtocolViolation,
+}
+
+impl WafRule {
+    pub fn name(&self) -> &'static str {
+        match self {
+            WafRule::SqlInjection => "SQL注入攻击 (SqlInjection)",
+            WafRule::Xss => "跨站脚本攻击 (XSS)",
+            WafRule::PathTraversal => "目录路径穿越 (PathTraversal)",
+            WafRule::CommandInjection => "系统命令注入 (CommandInjection)",
+            WafRule::ProtocolViolation => "协议走私/违规 (ProtocolViolation)",
+        }
+    }
+
+    pub fn pattern(&self) -> &'static str {
+        match self {
+            WafRule::SqlInjection => {
+                r"(?i)(union\s+(all\s+)?select|or\s+1\s*=\s*1|;\s*drop\s+table|'\s*or\s*'|--\s*$|--\s+|/\*.*\*/|exec(\s|\+)+(s|x)p\w+)"
+            }
+            WafRule::Xss => {
+                r"(?i)(<script[\s>]|javascript:|on\w+\s*=|data:text/html|<img[^>]+onerror|<svg[^>]+onload)"
+            }
+            WafRule::PathTraversal => r"(?i)(\.\./|\.\.\\|%2e%2e%2f|%2e%2e/|\.%2e/|%2e%2e%5c)",
+            WafRule::CommandInjection => {
+                r"(?i)(;\s*(cat|ls|whoami|id|nc|netcat|curl|wget|bash|sh|cmd|powershell)\b|\|\s*(cat|ls|whoami|id|nc|curl|wget|bash|sh|cmd|powershell)\b|`[^`]+`|\$\([^)]+\))"
+            }
+            WafRule::ProtocolViolation => r"(\r\n|\r|\n)(GET|POST|PUT|DELETE|HTTP/|Host:)",
+        }
+    }
+}
+
+/// WAF 检测模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+pub enum WafMode {
+    #[default]
+    Block,
+    Detect,
+}
+
+/// WafLite 插件配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct WafLiteConfig {
+    /// 启用的检测规则集，默认全部启用
+    #[serde(default = "default_all_rules")]
+    pub rules: Vec<WafRule>,
+    /// 检测模式：Block（拦截）或 Detect（仅日志记录不拦截）
+    #[serde(default)]
+    pub mode: WafMode,
+    /// 拦截时的 HTTP 状态码，默认 403
+    #[serde(default = "default_403")]
+    pub reject_status: u16,
+    /// 是否检查请求体，默认 false（仅检查 URL + Headers）
+    #[serde(default)]
+    pub inspect_body: bool,
+    /// 请求体检查的最大大小（字节），默认 64KB
+    #[serde(default = "default_64kb")]
+    pub body_limit: usize,
+}
+
+/// 暂存在 GatewayCtx.protocol_state 中的 WAF 请求体状态
+struct WafBodyState {
+    buffer: Vec<u8>,
+}
+
+/// WafLite 插件：扫描常见 Web 攻击向量，拦截 SQL 注入、XSS、路径穿越等。
+pub struct WafLitePlugin {
+    rules: Vec<WafRule>,
+    regex_set: RegexSet,
+    mode: WafMode,
+    reject_status: u16,
+    inspect_body: bool,
+    body_limit: usize,
+}
+
+impl WafLitePlugin {
+    pub fn new(config: WafLiteConfig) -> anyhow::Result<Self> {
+        if !(200..=599).contains(&config.reject_status) {
+            anyhow::bail!(
+                "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
+                config.reject_status
+            );
+        }
+
+        if config.body_limit == 0 {
+            anyhow::bail!("body_limit 不能为 0");
+        }
+
+        let patterns: Vec<&str> = config.rules.iter().map(|r| r.pattern()).collect();
+        let regex_set = RegexSet::new(&patterns)
+            .map_err(|e| anyhow::anyhow!("编译 WAF 正则规则集失败: {:?}", e))?;
+
+        Ok(Self {
+            rules: config.rules,
+            regex_set,
+            mode: config.mode,
+            reject_status: config.reject_status,
+            inspect_body: config.inspect_body,
+            body_limit: config.body_limit,
+        })
+    }
+
+    /// 检查字符串是否匹配任意规则，若匹配返回第一个命中的规则
+    fn inspect_text(&self, text: &str) -> Option<WafRule> {
+        if text.is_empty() {
+            return None;
+        }
+        let matches = self.regex_set.matches(text);
+        if let Some(idx) = matches.into_iter().next() {
+            self.rules.get(idx).copied()
+        } else {
+            None
+        }
+    }
+}
+
+#[async_trait]
+impl GatewayPlugin for WafLitePlugin {
+    fn name(&self) -> &str {
+        "WafLite"
+    }
+
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        let req_header = session.req_header();
+
+        // 1. 扫描 URI 路径
+        let path = req_header.uri.path();
+        if let Some(rule) = self.inspect_text(path) {
+            log::warn!(
+                "WafLite 触发规则 [{}] 于 URI 路径: {}, mode={:?}",
+                rule.name(),
+                path,
+                self.mode
+            );
+            if self.mode == WafMode::Block {
+                return Ok(PluginAction::reject(
+                    self.reject_status,
+                    "WAF_BLOCKED",
+                    &format!("请求被 Web 防火墙拦截: 命中 {}", rule.name()),
+                ));
+            }
+        }
+
+        // 2. 扫描 Query 参数
+        if let Some(query) = req_header.uri.query() {
+            if let Some(rule) = self.inspect_text(query) {
+                log::warn!(
+                    "WafLite 触发规则 [{}] 于 Query 参数: {}, mode={:?}",
+                    rule.name(),
+                    query,
+                    self.mode
+                );
+                if self.mode == WafMode::Block {
+                    return Ok(PluginAction::reject(
+                        self.reject_status,
+                        "WAF_BLOCKED",
+                        &format!("请求被 Web 防火墙拦截: 命中 {}", rule.name()),
+                    ));
+                }
+            }
+        }
+
+        // 3. 扫描请求头
+        for (name, value) in req_header.headers.iter() {
+            // 跳过 Cookie 等高频长字符串，或者只扫描头值
+            if let Ok(v_str) = value.to_str() {
+                if let Some(rule) = self.inspect_text(v_str) {
+                    log::warn!(
+                        "WafLite 触发规则 [{}] 于 Header [{}]: {}, mode={:?}",
+                        rule.name(),
+                        name,
+                        v_str,
+                        self.mode
+                    );
+                    if self.mode == WafMode::Block {
+                        return Ok(PluginAction::reject(
+                            self.reject_status,
+                            "WAF_BLOCKED",
+                            &format!("请求被 Web 防火墙拦截: 命中 {}", rule.name()),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 4. 请求体检查初始化
+        if self.inspect_body {
+            let content_type = req_header
+                .headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+
+            // 二进制与文件上传跳过请求体扫描
+            let is_binary = content_type.starts_with("multipart/")
+                || content_type.starts_with("application/octet-stream")
+                || content_type.starts_with("image/")
+                || content_type.starts_with("audio/")
+                || content_type.starts_with("video/");
+
+            if !is_binary {
+                let state = WafBodyState { buffer: Vec::new() };
+                ctx.protocol_state = Some(Box::new(state));
+            }
+        }
+
+        Ok(PluginAction::Continue)
+    }
+
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        let Some(state_any) = &mut ctx.protocol_state else {
+            return Ok(PluginAction::Continue);
+        };
+
+        let Some(state) = state_any.downcast_mut::<WafBodyState>() else {
+            return Ok(PluginAction::Continue);
+        };
+
+        if let Some(chunk) = body {
+            if state.buffer.len() < self.body_limit {
+                let remaining = self.body_limit - state.buffer.len();
+                let to_take = remaining.min(chunk.len());
+                state.buffer.extend_from_slice(&chunk[..to_take]);
+            }
+        }
+
+        if end_of_stream && !state.buffer.is_empty() {
+            let text = String::from_utf8_lossy(&state.buffer);
+            if let Some(rule) = self.inspect_text(&text) {
+                log::warn!(
+                    "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
+                    rule.name(),
+                    self.mode
+                );
+                if self.mode == WafMode::Block {
+                    return Ok(PluginAction::reject(
+                        self.reject_status,
+                        "WAF_BLOCKED",
+                        &format!("请求体包含恶意内容被 Web 防火墙拦截: 命中 {}", rule.name()),
+                    ));
+                }
+            }
+        }
+
+        Ok(PluginAction::Continue)
+    }
+}
+
+impl GatewayPluginWithConfig for WafLitePlugin {
+    type Config = WafLiteConfig;
+
+    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::new(config)?))
+    }
+}
+
+inventory::submit! {
+    &AutoPluginCreator::<WafLitePlugin>::new("WafLite") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_waf_lite_config_deserialization() {
+        let json = serde_json::json!({
+            "rules": ["SqlInjection", "Xss", "PathTraversal"],
+            "mode": "Block",
+            "reject_status": 403,
+            "inspect_body": true,
+            "body_limit": 32768
+        });
+        let config: WafLiteConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.rules.len(), 3);
+        assert_eq!(config.mode, WafMode::Block);
+        assert_eq!(config.reject_status, 403);
+        assert!(config.inspect_body);
+        assert_eq!(config.body_limit, 32768);
+
+        let plugin = WafLitePlugin::new(config);
+        assert!(plugin.is_ok());
+    }
+
+    #[test]
+    fn test_waf_lite_detect_sqli() {
+        let config = WafLiteConfig {
+            rules: vec![WafRule::SqlInjection],
+            mode: WafMode::Block,
+            reject_status: 403,
+            inspect_body: false,
+            body_limit: 1024,
+        };
+        let plugin = WafLitePlugin::new(config).unwrap();
+
+        assert!(
+            plugin
+                .inspect_text("SELECT * FROM users WHERE 1=1")
+                .is_none()
+        );
+        assert_eq!(
+            plugin.inspect_text("admin' OR 1=1 --"),
+            Some(WafRule::SqlInjection)
+        );
+        assert_eq!(
+            plugin.inspect_text("1 UNION SELECT username, password FROM users"),
+            Some(WafRule::SqlInjection)
+        );
+    }
+
+    #[test]
+    fn test_waf_lite_detect_xss() {
+        let config = WafLiteConfig {
+            rules: vec![WafRule::Xss],
+            mode: WafMode::Block,
+            reject_status: 403,
+            inspect_body: false,
+            body_limit: 1024,
+        };
+        let plugin = WafLitePlugin::new(config).unwrap();
+
+        assert_eq!(
+            plugin.inspect_text("<script>alert(1)</script>"),
+            Some(WafRule::Xss)
+        );
+        assert_eq!(
+            plugin.inspect_text("<img src=x onerror=alert('xss')>"),
+            Some(WafRule::Xss)
+        );
+        assert_eq!(
+            plugin.inspect_text("javascript:void(0)"),
+            Some(WafRule::Xss)
+        );
+        assert!(plugin.inspect_text("hello normal world").is_none());
+    }
+
+    #[test]
+    fn test_waf_lite_detect_path_traversal() {
+        let config = WafLiteConfig {
+            rules: vec![WafRule::PathTraversal],
+            mode: WafMode::Block,
+            reject_status: 403,
+            inspect_body: false,
+            body_limit: 1024,
+        };
+        let plugin = WafLitePlugin::new(config).unwrap();
+
+        assert_eq!(
+            plugin.inspect_text("/api/v1/../../etc/passwd"),
+            Some(WafRule::PathTraversal)
+        );
+        assert_eq!(
+            plugin.inspect_text("/static/%2e%2e/config.json"),
+            Some(WafRule::PathTraversal)
+        );
+        assert!(plugin.inspect_text("/api/v1/users/list").is_none());
+    }
+}

@@ -24,6 +24,7 @@ pub mod request_id;
 pub mod request_validator;
 pub mod traffic_coloration;
 pub mod traffic_mirror;
+pub mod waf_lite;
 
 pub use api_key::ApiKeyPlugin;
 pub use api_signature::ApiSignaturePlugin;
@@ -44,6 +45,7 @@ pub use request_id::RequestIdPlugin;
 pub use request_validator::RequestValidatorPlugin;
 pub use traffic_coloration::TrafficColorationPlugin;
 pub use traffic_mirror::TrafficMirrorPlugin;
+pub use waf_lite::WafLitePlugin;
 
 /// 用新的 query 串重建 URI(保留原 scheme/authority/path;query 为空时去掉 '?')。
 /// 重建失败(理论不可达:原 URI 合法)返回 None,调用方保持原 URI。

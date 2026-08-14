@@ -434,10 +434,16 @@
                 <RequestValidatorForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- WafLite -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'WafLite'">
+                <WafLiteForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
               </div>
+
 
 
             </div>
@@ -780,6 +786,8 @@ import ApiKeyForm from '../plugin/components/ApiKeyForm.vue';
 import BasicAuthForm from '../plugin/components/BasicAuthForm.vue';
 import TrafficMirrorForm from '../plugin/components/TrafficMirrorForm.vue';
 import RequestValidatorForm from '../plugin/components/RequestValidatorForm.vue';
+import WafLiteForm from '../plugin/components/WafLiteForm.vue';
+
 
 
 

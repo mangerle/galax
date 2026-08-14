@@ -1589,6 +1589,7 @@ dependencies = [
  "parking_lot",
  "pingora",
  "rand 0.8.7",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
