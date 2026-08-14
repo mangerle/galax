@@ -482,10 +482,10 @@ impl Gateway {
         }
         self.state.store(new_state);
 
-        // MySQL 源对任何配置变更只广播 FullReload(无粒度 DiscoverySource* 事件),
-        // 发现源维度必须在此全量同步——否则运行期新增/更新/删除发现源永不生效,
-        // 仅重启时经 apply_dynamic 全量路径生效。File 源发粒度事件,由
-        // apply_discovery_source_events 处理,两条路径互补互斥。
+        // FullReload 退化场景(MCP 全局变更、基线缺失首次恢复等)需全量同步发现源——
+        // FullReload 不含细粒度 DiscoverySource* 事件,apply_discovery_source_events
+        // 无法处理;细粒度 DiscoverySource* 事件由下方 apply_discovery_source_events 处理,
+        // 两条路径互补互斥。
         if events
             .iter()
             .any(|e| matches!(e, ConfigEvent::FullReload(_)))

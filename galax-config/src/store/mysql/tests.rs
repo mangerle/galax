@@ -358,7 +358,7 @@ async fn test_mysql_route_crud_and_events() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+            .any(|e| matches!(e, ConfigEvent::RouteCreated(r) if r.id == "a"))
     );
 
     let is_new = store
@@ -370,7 +370,7 @@ async fn test_mysql_route_crud_and_events() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+            .any(|e| matches!(e, ConfigEvent::RouteUpdated(r) if r.id == "a"))
     );
 
     store.delete_route("a").await.expect("delete 应成功");
@@ -378,7 +378,7 @@ async fn test_mysql_route_crud_and_events() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+            .any(|e| matches!(e, ConfigEvent::RouteDeleted(id) if id == "a"))
     );
 
     store
@@ -421,7 +421,7 @@ async fn test_mysql_update_route_with() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+            .any(|e| matches!(e, ConfigEvent::RouteUpdated(r) if r.id == "a"))
     );
 
     let found = store
@@ -578,14 +578,14 @@ async fn test_mysql_mcp_service_crud() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+            .any(|e| matches!(e, ConfigEvent::McpServiceUpserted(s) if s.id == "petstore"))
     );
     store.delete_mcp_service("petstore").await.unwrap();
     let events = recv_events(&mut rx).await;
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
+            .any(|e| matches!(e, ConfigEvent::McpServiceDeleted(id) if id == "petstore"))
     );
 }
 

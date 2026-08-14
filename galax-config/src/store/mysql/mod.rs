@@ -11,7 +11,7 @@
 //! - 行级 CRUD:统一先取同一把 `config_meta` 全局行锁再操作实体行(锁序与 modify_all 一致),
 //!   避免锁序反转死锁,并使行级写与全量写天然互斥。行锁由 MySQL 跨连接仲裁,跨进程(多实例 Console)同样安全;
 //! - 事件广播机制:由 `subscribe()` 延迟启动后台 Poller 定时任务(支持随机 Jitter 抖动与 1s 超时保护),
-//!   定时轮询 `config_meta.version`。检测到 `db_version != local_version` 时读取最新配置并广播 `ConfigEvent::FullReload`。
+//!   定时轮询 `config_meta.version`。检测到 `db_version != local_version` 时读取最新配置并基于 `diff_configs` 广播细粒度 `ConfigEvent`（基线缺失时平滑退化为 `FullReload`）。
 //!   写路径只负责写库与 `bump_version`,彻底解耦写与广播,天然支持多节点网关集群无缝扩展。
 
 mod operations;
@@ -29,7 +29,7 @@ use sqlx::Transaction;
 use sqlx::mysql::{MySql, MySqlPool, MySqlPoolOptions};
 use tokio::sync::broadcast;
 
-use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify};
+use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify, diff_configs};
 use galax_common::{
     CertificateConfig, DiscoveryConfig, DomainConfig, DynamicConfig, McpServiceConfig,
     PluginDefinition, RouteDefinition, ServiceConfig, validate_certificate_entity,
@@ -55,7 +55,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// 错误类型泛化:sqlx 查询为 `sqlx::Error`,全量加载为 `anyhow::Error`,
 /// 统一映射为 anyhow::Error(超时与查询失败都带可读上下文)。
-async fn tx_timeout<T, E>(fut: impl std::future::Future<Output = Result<T, E>>) -> anyhow::Result<T>
+async fn tx_timeout<T, E>(fut: impl Future<Output = Result<T, E>>) -> Result<T>
 where
     E: std::fmt::Debug,
 {
@@ -309,6 +309,23 @@ impl ConfigStore for MysqlConfigStore {
                     }
                 };
 
+                // 初始基线配置读取: 若初始版本读取成功, 尝试加载初始配置快照供 diff_configs 复用;
+                // 失败时记录警告, 首次版本变更将平滑退化为 FullReload
+                let mut prev_config: Option<DynamicConfig> = if local_version >= 0 {
+                    match tx_timeout(Self::fetch_config_by_pool(&pool)).await {
+                        Ok(cfg) => Some(cfg),
+                        Err(e) => {
+                            log::warn!(
+                                "MySQL 动态配置轮询初始基线配置读取失败(首次版本变更将退化为全量重载): {:?}",
+                                e
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 loop {
                     // 用 sleep 而非 interval:interval 重建后首次 tick 立即返回,
                     // 会使退避失效并退化为 ~100ms 热循环。
@@ -342,8 +359,24 @@ impl ConfigStore for MysqlConfigStore {
                                             db_version
                                         );
                                         local_version = db_version;
-                                        let _ =
-                                            event_tx.send(vec![ConfigEvent::FullReload(config)]);
+                                        let events = match prev_config.take() {
+                                            Some(prev) => {
+                                                let evs = diff_configs(&prev, &config);
+                                                if evs.is_empty() {
+                                                    // 若版本自增但配置实体无内容差异，广播 FullReload 确保数据面收敛
+                                                    vec![ConfigEvent::FullReload(config.clone())]
+                                                } else {
+                                                    evs
+                                                }
+                                            }
+                                            None => {
+                                                vec![ConfigEvent::FullReload(config.clone())]
+                                            }
+                                        };
+                                        prev_config = Some(config);
+                                        if !events.is_empty() {
+                                            let _ = event_tx.send(events);
+                                        }
                                         Ok(())
                                     }
                                     Err(e) => {
