@@ -19,6 +19,16 @@ fn default_2mb() -> usize {
     2 * 1024 * 1024 // 默认 2MB
 }
 
+/// 响应体转换失败时的容错策略 (BUG-5, 问题 16)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FailStrategy {
+    #[default]
+    Passthrough,
+    #[serde(alias = "block_500")]
+    Block500,
+}
+
 /// 响应体转换插件配置
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponseTransformConfig {
@@ -30,6 +40,9 @@ pub struct ResponseTransformConfig {
     /// 响应体最大处理大小（字节），超过则截断停止转换，默认 2MB
     #[serde(default = "default_2mb")]
     pub max_body_size: usize,
+    /// 解析或序列化失败时的容错策略：Passthrough（透传原始响应）或 Block500（阻断响应体防止敏感数据泄露 BUG-5）
+    #[serde(default)]
+    pub fail_strategy: FailStrategy,
 }
 
 /// 暂存在 GatewayCtx 中的转换状态
@@ -42,6 +55,7 @@ pub struct ResponseTransformPlugin {
     operations: Vec<TransformOp>,
     status_codes: Vec<u16>,
     max_body_size: usize,
+    fail_strategy: FailStrategy,
 }
 
 impl ResponseTransformPlugin {
@@ -54,6 +68,7 @@ impl ResponseTransformPlugin {
             operations: config.operations,
             status_codes: config.status_codes,
             max_body_size: config.max_body_size,
+            fail_strategy: config.fail_strategy,
         })
     }
 }
@@ -119,10 +134,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
                 // 中间块扣留等待整体转换
                 Ok(PluginAction::Continue)
             }
-            BufferResult::Exceeded {
-                current_len,
-                limit,
-            } => {
+            BufferResult::Exceeded { current_len, limit } => {
                 log::warn!(
                     "ResponseTransform: 响应体大小 [{}] 超出 max_body_size [{}], 截断连接",
                     current_len,
@@ -157,15 +169,34 @@ impl GatewayPlugin for ResponseTransformPlugin {
                             }
                             Err(e) => {
                                 log::warn!("ResponseTransform: 重新序列化 JSON 失败: {:?}", e);
+                                if self.fail_strategy == FailStrategy::Block500 {
+                                    log::error!(
+                                        "ResponseTransform: 策略为 Block500, 拦截损坏的响应体"
+                                    );
+                                    *body = None;
+                                    return Ok(PluginAction::ShortCircuit {
+                                        status: 0,
+                                        body: Bytes::new(),
+                                        headers: None,
+                                    });
+                                }
                                 *body = Some(full_bytes);
                             }
                         }
                     }
                     Err(e) => {
-                        log::warn!(
-                            "ResponseTransform: 解析响应体 JSON 失败, 跳过转换透传: {:?}",
-                            e
-                        );
+                        log::warn!("ResponseTransform: 解析响应体 JSON 失败: {:?}", e);
+                        if self.fail_strategy == FailStrategy::Block500 {
+                            log::error!(
+                                "ResponseTransform: 策略为 Block500, 拦截未脱敏响应体防止数据泄露 (BUG-5)"
+                            );
+                            *body = None;
+                            return Ok(PluginAction::ShortCircuit {
+                                status: 0,
+                                body: Bytes::new(),
+                                headers: None,
+                            });
+                        }
                         *body = Some(full_bytes);
                     }
                 }
@@ -206,15 +237,51 @@ mod tests {
                 }
             ],
             "status_codes": [200, 201],
-            "max_body_size": 1048576
+            "max_body_size": 1048576,
+            "fail_strategy": "block500"
         });
         let config: ResponseTransformConfig = serde_json::from_value(json).unwrap();
         assert_eq!(config.operations.len(), 2);
         assert_eq!(config.status_codes, vec![200, 201]);
         assert_eq!(config.max_body_size, 1048576);
+        assert_eq!(config.fail_strategy, FailStrategy::Block500);
 
         let plugin = ResponseTransformPlugin::new(config);
         assert!(plugin.is_ok());
+    }
+
+    #[test]
+    fn test_response_transform_fail_closed_on_invalid_json() {
+        let config = ResponseTransformConfig {
+            operations: vec![TransformOp::Remove {
+                path: "$.password".to_string(),
+            }],
+            status_codes: vec![200],
+            max_body_size: 1024,
+            fail_strategy: FailStrategy::Block500,
+        };
+        let plugin = ResponseTransformPlugin::new(config).unwrap();
+
+        let (_client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+        let mut ctx = GatewayCtx::default();
+        ctx.set_state(ResponseTransformState {
+            collector: BodyBufferCollector::new(1024),
+        });
+
+        // 畸形/非 JSON 数据
+        let mut chunk = Some(Bytes::from_static(b"invalid-json-content-with-secret-data"));
+        let act = plugin
+            .response_body_filter(&mut session, &mut chunk, true, &mut ctx)
+            .unwrap();
+
+        // 策略为 Block500 时必须阻断并清空 body (BUG-5)
+        match act {
+            PluginAction::ShortCircuit { .. } => {}
+            _ => panic!("Block500 策略下非法 JSON 应当返回 ShortCircuit 阻断"),
+        }
+        assert!(chunk.is_none());
     }
 
     #[test]
@@ -225,6 +292,7 @@ mod tests {
             }],
             status_codes: vec![200],
             max_body_size: 30,
+            fail_strategy: FailStrategy::Passthrough,
         };
         let plugin = ResponseTransformPlugin::new(config).unwrap();
 
@@ -270,4 +338,3 @@ mod tests {
         }
     }
 }
-
