@@ -162,6 +162,51 @@ impl WafLitePlugin {
         }
         None
     }
+
+    /// 核心分块过滤与安全扫描逻辑（解耦 Session 依赖便于测试与复用）
+    pub fn process_body_chunk(
+        &self,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        let Some(state) = ctx.get_state_mut::<WafBodyState>() else {
+            return Ok(PluginAction::Continue);
+        };
+
+        if let Some(chunk) = body {
+            state.buffer.extend_from_slice(chunk);
+        }
+
+        if end_of_stream {
+            if !state.buffer.is_empty() {
+                // 仅对前 body_limit 字节做 WAF 规则扫描，防止超大请求体 DoS
+                let scan_limit = state.buffer.len().min(self.body_limit);
+                let text = String::from_utf8_lossy(&state.buffer[..scan_limit]);
+                if let Some(rule) = self.inspect_normalized(&text) {
+                    log::warn!(
+                        "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
+                        rule.name(),
+                        self.mode
+                    );
+                    if self.mode == WafMode::Block {
+                        return Ok(PluginAction::reject(
+                            self.reject_status,
+                            "WAF_BLOCKED",
+                            &format!("请求体包含恶意内容被 Web 防火墙拦截: 命中 {}", rule.name()),
+                        ));
+                    }
+                }
+                // 检查通过，将收集到的完整请求体一次性放行发往上游
+                *body = Some(Bytes::from(std::mem::take(&mut state.buffer)));
+            }
+        } else {
+            // 未到达流末尾时暂扣数据块，防止恶意前序分块提前泄漏给上游
+            *body = None;
+        }
+
+        Ok(PluginAction::Continue)
+    }
 }
 
 #[async_trait]
@@ -268,37 +313,7 @@ impl GatewayPlugin for WafLitePlugin {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let Some(state) = ctx.get_state_mut::<WafBodyState>() else {
-            return Ok(PluginAction::Continue);
-        };
-
-        if let Some(chunk) = body {
-            if state.buffer.len() < self.body_limit {
-                let remaining = self.body_limit - state.buffer.len();
-                let to_take = remaining.min(chunk.len());
-                state.buffer.extend_from_slice(&chunk[..to_take]);
-            }
-        }
-
-        if end_of_stream && !state.buffer.is_empty() {
-            let text = String::from_utf8_lossy(&state.buffer);
-            if let Some(rule) = self.inspect_text(&text) {
-                log::warn!(
-                    "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
-                    rule.name(),
-                    self.mode
-                );
-                if self.mode == WafMode::Block {
-                    return Ok(PluginAction::reject(
-                        self.reject_status,
-                        "WAF_BLOCKED",
-                        &format!("请求体包含恶意内容被 Web 防火墙拦截: 命中 {}", rule.name()),
-                    ));
-                }
-            }
-        }
-
-        Ok(PluginAction::Continue)
+        self.process_body_chunk(body, end_of_stream, ctx)
     }
 }
 
@@ -321,18 +336,18 @@ mod tests {
     #[test]
     fn test_waf_lite_config_deserialization() {
         let json = serde_json::json!({
-            "rules": ["SqlInjection", "Xss", "PathTraversal"],
-            "mode": "Block",
-            "reject_status": 403,
+            "rules": ["SqlInjection", "Xss"],
+            "mode": "Detect",
+            "reject_status": 400,
             "inspect_body": true,
-            "body_limit": 32768
+            "body_limit": 2048
         });
         let config: WafLiteConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(config.rules.len(), 3);
-        assert_eq!(config.mode, WafMode::Block);
-        assert_eq!(config.reject_status, 403);
+        assert_eq!(config.rules, vec![WafRule::SqlInjection, WafRule::Xss]);
+        assert_eq!(config.mode, WafMode::Detect);
+        assert_eq!(config.reject_status, 400);
         assert!(config.inspect_body);
-        assert_eq!(config.body_limit, 32768);
+        assert_eq!(config.body_limit, 2048);
 
         let plugin = WafLitePlugin::new(config);
         assert!(plugin.is_ok());
@@ -441,5 +456,66 @@ mod tests {
         // 普通未编码安全字符串快速放行
         assert!(plugin.inspect_normalized("/api/v1/user/info").is_none());
         assert!(plugin.inspect_normalized("Hello World").is_none());
+    }
+
+    /// 回归:在流式分块场景下，未结束时暂扣分块，安全请求在尾部放行，恶意请求被拦截。
+    #[test]
+    fn test_waf_lite_body_chunk_buffering_and_blocking() {
+        let plugin = WafLitePlugin::new(WafLiteConfig {
+            rules: vec![WafRule::SqlInjection],
+            mode: WafMode::Block,
+            reject_status: 403,
+            inspect_body: true,
+            body_limit: 1024,
+        })
+        .unwrap();
+
+        let mut ctx = GatewayCtx::default();
+        ctx.set_state(WafBodyState { buffer: Vec::new() });
+
+        // 构造两个分块的恶意请求：chunk1 = "user=admin' ", chunk2 = "OR 1=1 --"
+        let mut chunk1 = Some(Bytes::from_static(b"user=admin' "));
+        let act1 = plugin
+            .process_body_chunk(&mut chunk1, false, &mut ctx)
+            .unwrap();
+        assert_eq!(act1, PluginAction::Continue);
+        assert!(chunk1.is_none(), "未结束时 chunk 必须被暂扣 (*body = None)");
+
+        let mut chunk2 = Some(Bytes::from_static(b"OR 1=1 --"));
+        let act2 = plugin
+            .process_body_chunk(&mut chunk2, true, &mut ctx)
+            .unwrap();
+
+        match act2 {
+            PluginAction::ShortCircuit { status, .. } => {
+                assert_eq!(
+                    status, 403,
+                    "包含注入 payload 的完整请求体在 end_of_stream 时必须被短路拦截"
+                );
+            }
+            _ => panic!("预期被短路拦截，实际得到: {:?}", act2),
+        }
+
+        // 测试正常分块请求完整放行
+        let mut ctx_safe = GatewayCtx::default();
+        ctx_safe.set_state(WafBodyState { buffer: Vec::new() });
+
+        let mut safe_chunk1 = Some(Bytes::from_static(b"user=alice&"));
+        let act1 = plugin
+            .process_body_chunk(&mut safe_chunk1, false, &mut ctx_safe)
+            .unwrap();
+        assert_eq!(act1, PluginAction::Continue);
+        assert!(safe_chunk1.is_none(), "未结束时 chunk 必须被暂扣");
+
+        let mut safe_chunk2 = Some(Bytes::from_static(b"action=login"));
+        let act2 = plugin
+            .process_body_chunk(&mut safe_chunk2, true, &mut ctx_safe)
+            .unwrap();
+        assert_eq!(act2, PluginAction::Continue);
+        assert_eq!(
+            safe_chunk2,
+            Some(Bytes::from_static(b"user=alice&action=login")),
+            "安全请求在 end_of_stream 时必须将拼接后的完整请求体放行发往上游"
+        );
     }
 }

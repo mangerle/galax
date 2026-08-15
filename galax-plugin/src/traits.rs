@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::context::GatewayCtx;
 
 /// 插件在 request_filter 阶段的执行决策流。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PluginAction {
     /// 允许请求继续向下传递。
     Continue,
