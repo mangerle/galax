@@ -73,8 +73,36 @@ impl FileConfigStore {
         let tmp = path.with_file_name(format!(".{}.tmp", file_name));
         std::fs::write(&tmp, content)
             .with_context(|| format!("写入临时配置文件 {:?} 失败", tmp))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("原子替换配置文件 {:?} 失败", path))?;
-        Ok(())
+
+        // 在 Windows 平台下，文件可能由于被监听器/杀毒软件等句柄短暂占用而导致 rename 报告拒绝访问。
+        // 通过指数退避微重试消除瞬时文件锁竞争。
+        let mut attempts = 0;
+        let max_attempts = 5;
+        let mut last_err = None;
+
+        while attempts < max_attempts {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    attempts += 1;
+                    last_err = Some(e);
+                    if attempts < max_attempts {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            10 * (1 << (attempts - 1)),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 重命名彻底失败时清理残留的临时文件
+        let _ = std::fs::remove_file(&tmp);
+        Err(anyhow::anyhow!(
+            "原子替换配置文件 {:?} 失败(重试 {} 次后仍被占用): {:?}",
+            path,
+            max_attempts,
+            last_err
+        ))
     }
 }
 
