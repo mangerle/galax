@@ -218,7 +218,29 @@ impl GatewayPlugin for JwtPlugin {
                                 .remove_header(header_name)
                                 .is_some()
                             {}
-                            match HeaderValue::from_str(&value) {
+
+                            // 检查是否全为安全可见 ASCII 字符(0x20..=0x7E)。若含非 ASCII、中文或控制字符则安全百分号编码(问题 10, 11)
+                            let final_val = if value.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+                                value
+                            } else {
+                                let mut encoded = String::with_capacity(value.len() * 2);
+                                for b in value.bytes() {
+                                    if b.is_ascii_alphanumeric()
+                                        || b == b'-'
+                                        || b == b'_'
+                                        || b == b'.'
+                                        || b == b'~'
+                                    {
+                                        encoded.push(b as char);
+                                    } else {
+                                        use std::fmt::Write;
+                                        let _ = write!(&mut encoded, "%{:02X}", b);
+                                    }
+                                }
+                                encoded
+                            };
+
+                            match HeaderValue::from_str(&final_val) {
                                 Ok(hv) => {
                                     let _ = session
                                         .req_header_mut()
@@ -226,7 +248,7 @@ impl GatewayPlugin for JwtPlugin {
                                 }
                                 Err(e) => {
                                     log::warn!(
-                                        "Jwt 插件: claim [{}] 值含非法 header 字符,跳过注入: {}",
+                                        "Jwt 插件: claim [{}] 转 HeaderValue 失败: {}",
                                         claim_name,
                                         e
                                     );
@@ -640,5 +662,67 @@ mod tests {
         assert_eq!(rebuilt.to_string(), "http://gw.example.com/pets?status=ok");
         let rebuilt = rebuild_uri_with_query(&uri, "").unwrap();
         assert_eq!(rebuilt.to_string(), "http://gw.example.com/pets");
+    }
+
+    #[tokio::test]
+    async fn test_jwt_inject_non_ascii_claims() {
+        use jsonwebtoken::{EncodingKey, Header, encode};
+
+        let secret = "12345678901234567890";
+        let mut claims = serde_json::Map::new();
+        claims.insert("sub".to_string(), json!("1001"));
+        claims.insert("name".to_string(), json!("张三"));
+
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+
+        let mut inject = HashMap::new();
+        inject.insert("name".to_string(), "x-user-name".to_string());
+        inject.insert("sub".to_string(), "x-user-id".to_string());
+
+        let config = JwtConfig {
+            secret: Some(secret.to_string()),
+            public_key: None,
+            algorithm: "HS256".to_string(),
+            header_name: Some("Authorization".to_string()),
+            token_prefix: Some("Bearer ".to_string()),
+            query_name: None,
+            issuer: None,
+            audience: None,
+            leeway_seconds: None,
+            require_exp: false,
+            inject_claims: Some(inject),
+            hide_credentials: false,
+        };
+
+        let plugin = JwtPlugin::new(config).unwrap();
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+
+        let req_str = format!(
+            "GET /test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n",
+            token
+        );
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            client.write_all(req_str.as_bytes()).await.unwrap();
+        });
+        session.read_request().await.unwrap();
+
+        let mut ctx = GatewayCtx::default();
+
+        let act = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+        assert_eq!(act, PluginAction::Continue);
+
+        let headers = &session.req_header().headers;
+        assert_eq!(headers.get("x-user-id").unwrap(), "1001");
+        // 中文经过 percent-encode 保护注入 (BUG-4)
+        assert_eq!(headers.get("x-user-name").unwrap(), "%E5%BC%A0%E4%B8%89");
     }
 }
