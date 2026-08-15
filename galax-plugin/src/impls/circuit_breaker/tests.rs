@@ -780,4 +780,3 @@ async fn test_plugin_on_proxy_error_in_half_open_reopens() {
     assert_eq!(rt.state, BreakerState::Open, "探测失败应立即切回 Open 状态");
     assert!(!rt.recovery.probe_in_flight, "探测槽位应已重置释放");
 }
-

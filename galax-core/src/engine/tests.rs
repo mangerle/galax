@@ -554,3 +554,40 @@ async fn test_active_conns_saturating_and_reselect_cleanup() {
         "过度减扣应饱和为 0 避免下溢"
     );
 }
+
+#[test]
+fn test_h2_authority_matches_case_insensitive_host_predicate() {
+    let routes = vec![RouteDefinition {
+        id: "host-test-route".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            host: Some(vec!["api.example.com".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    }];
+    let registry = RouteRegistry::new(routes).unwrap();
+
+    // 模拟 HTTP/2 请求场景:HeaderMap 中无 Host 头,通过 URI authority / host 提供
+    let uri: http::Uri = "https://api.example.com/api/v1/users".parse().unwrap();
+    let headers = http::HeaderMap::new();
+
+    let matched = registry.match_route(uri.path(), "GET", uri.query(), |name| {
+        if name.eq_ignore_ascii_case("Host") {
+            headers
+                .get(name)
+                .and_then(|val| val.to_str().ok())
+                .or_else(|| uri.host())
+        } else {
+            headers.get(name).and_then(|val| val.to_str().ok())
+        }
+    });
+
+    assert!(matched.is_some(), "HTTP/2 authority 应该成功命中 host 谓词");
+    assert_eq!(matched.unwrap().0.id, "host-test-route");
+}
