@@ -591,3 +591,42 @@ fn test_h2_authority_matches_case_insensitive_host_predicate() {
     assert!(matched.is_some(), "HTTP/2 authority 应该成功命中 host 谓词");
     assert_eq!(matched.unwrap().0.id, "host-test-route");
 }
+
+#[tokio::test]
+async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let base = DynamicConfig::default();
+    let gateway = Gateway::new(lb, base, TimeoutConfig::default(), None).unwrap();
+
+    // 1. 标准带端口 SocketAddr: "[::1]:8080"
+    let (ip, port, sni, _) = gateway
+        .resolve_direct_peer("[::1]:8080", false, UpstreamProtocol::Http)
+        .await
+        .unwrap();
+    assert_eq!(ip, "::1");
+    assert_eq!(port, 8080);
+    assert_eq!(sni, "::1");
+
+    // 2. 带方括号无端口: "[::1]" -> 默认端口 80 (TLS 为 443)
+    let (ip, port, sni, _) = gateway
+        .resolve_direct_peer("[::1]", false, UpstreamProtocol::Http)
+        .await
+        .unwrap();
+    assert_eq!(ip, "::1");
+    assert_eq!(port, 80);
+    assert_eq!(sni, "::1");
+
+    let (ip, port, sni, _) = gateway
+        .resolve_direct_peer("[::1]", true, UpstreamProtocol::Http)
+        .await
+        .unwrap();
+    assert_eq!(ip, "::1");
+    assert_eq!(port, 443);
+    assert_eq!(sni, "::1");
+
+    // 3. 裸 IPv6 字面量拒绝
+    let err = gateway
+        .resolve_direct_peer("::1", false, UpstreamProtocol::Http)
+        .await;
+    assert!(err.is_err());
+}

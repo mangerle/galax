@@ -233,22 +233,43 @@ impl Gateway {
         let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
             (addr, addr.ip().to_string())
         } else {
-            // 裸 IPv6 字面量(无方括号,如 2001:db8::1):不是合法域名、也无法
-            // 解析端口——旧实现会被 rsplit_once(':') 截断成 ("2001:db8:", "1")
-            // 后对 "2001:db8:" 做 DNS 查询,报出误导性的 DNSResolveFailed。
-            // 显式识别为配置错误。
-            if host.parse::<Ipv6Addr>().is_ok() {
-                return Err(pingora::Error::new_str("InvalidIpv6Literal"));
-            }
-            // 显式端口非法时直接报错,避免静默回退默认端口把请求发往错误目标。
-            let (domain, port) = match host.rsplit_once(':') {
-                Some((d, p)) => {
-                    let port = p
-                        .parse::<u16>()
-                        .map_err(|_| pingora::Error::new_str("InvalidPort"))?;
-                    (d.to_string(), port)
+            let (domain, port) = if host.starts_with('[') {
+                // 带方括号的 IPv6: 如 "[::1]" 或 "[2001:db8::1]:8080"
+                if let Some((inner, p)) = host.strip_prefix('[').and_then(|s| s.split_once(']')) {
+                    if inner.parse::<Ipv6Addr>().is_err() {
+                        return Err(pingora::Error::new_str("InvalidIpv6Literal"));
+                    }
+                    if p.is_empty() {
+                        (inner.to_string(), default_port)
+                    } else if let Some(port_str) = p.strip_prefix(':') {
+                        let port = port_str
+                            .parse::<u16>()
+                            .map_err(|_| pingora::Error::new_str("InvalidPort"))?;
+                        (inner.to_string(), port)
+                    } else {
+                        return Err(pingora::Error::new_str("InvalidPort"));
+                    }
+                } else {
+                    return Err(pingora::Error::new_str("InvalidIpv6Literal"));
                 }
-                None => (host.to_string(), default_port),
+            } else {
+                // 裸 IPv6 字面量(无方括号,如 2001:db8::1):不是合法域名、也无法
+                // 解析端口——旧实现会被 rsplit_once(':') 截断成 ("2001:db8:", "1")
+                // 后对 "2001:db8:" 做 DNS 查询,报出误导性的 DNSResolveFailed。
+                // 显式识别为配置错误。
+                if host.parse::<Ipv6Addr>().is_ok() {
+                    return Err(pingora::Error::new_str("InvalidIpv6Literal"));
+                }
+                // 显式端口非法时直接报错,避免静默回退默认端口把请求发往错误目标。
+                match host.rsplit_once(':') {
+                    Some((d, p)) => {
+                        let port = p
+                            .parse::<u16>()
+                            .map_err(|_| pingora::Error::new_str("InvalidPort"))?;
+                        (d.to_string(), port)
+                    }
+                    None => (host.to_string(), default_port),
+                }
             };
 
             // 并发 TTL 缓存(host:port 为 key):基于 mini_moka 分片并发缓存,
