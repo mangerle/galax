@@ -91,11 +91,10 @@ pub struct Gateway {
     /// 静态配置的默认证书路径 (cert_path, key_path)
     default_cert_paths: Option<(String, String)>,
 
-    /// Direct 路由域名解析 TTL 缓存(host:port → 解析结果)。
-    /// 旧实现每请求一次完整 lookup_host(最坏 5s),高 QPS 直连路由 + 慢 DNS
-    /// 时每请求白付解析延迟,DNS 故障时全部请求挂 5s;缓存后命中零等待,
-    /// 失败负缓存让故障期请求快速失败而非反复挂满超时。见 peer.rs。
-    pub(crate) dns_cache: Arc<ArcSwap<HashMap<String, crate::proxy::peer::DnsCacheEntry>>>,
+    /// Direct 路由域名解析并发 TTL 缓存(host:port → 解析结果)。
+    /// 基于 mini_moka 并发缓存: 各域名独立并发写入(彻底杜绝快照覆盖丢失更新)、
+    /// TinyLFU 驱逐策略淘汰冷条目, 正负缓存自动过期。见 peer.rs。
+    pub(crate) dns_cache: mini_moka::sync::Cache<String, crate::proxy::peer::DnsCacheEntry>,
 
     /// MCP 远程 OpenAPI 预取缓存:(mcp_services 配置指纹 → 预取结果)。
     /// `replace_discovered_services` 随发现变更(5s 轮询)高频触发,旧实现
@@ -128,6 +127,12 @@ impl Gateway {
         )?;
 
         crate::metrics::ROUTES_COUNT.set(route_count as i64);
+
+        let dns_cache = mini_moka::sync::Cache::builder()
+            .max_capacity(1024)
+            .time_to_live(std::time::Duration::from_secs(30))
+            .build();
+
         let gw = Self {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             lb_registry,
@@ -142,7 +147,7 @@ impl Gateway {
             config_store: Arc::new(RwLock::new(None)),
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
-            dns_cache: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            dns_cache,
             mcp_prefetch_cache: Arc::new(parking_lot::Mutex::new(None)),
         };
 

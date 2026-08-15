@@ -1579,6 +1579,7 @@ dependencies = [
  "itoa",
  "lazy_static",
  "log",
+ "mini-moka",
  "openssl",
  "parking_lot",
  "pingora",

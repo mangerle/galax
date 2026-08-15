@@ -1,7 +1,5 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -44,9 +42,6 @@ const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 /// 失败负缓存 TTL:5s 内解析失败的域名直接失败返回(快速失败),避免 DNS
 /// 故障期间每个请求都挂满 5s 解析超时——请求风暴放大为长连接堆积。
 const DNS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
-/// 缓存容量上限:防恶意配置大量 Direct 域名撑爆内存,超限整体清空
-/// (域名为配置态静态集合,清空只损失缓存不损失正确性)。
-const DNS_CACHE_MAX_ENTRIES: usize = 1024;
 
 impl Gateway {
     /// 目标主机 IP 挑选与 HttpPeer 构建阶段。
@@ -256,13 +251,11 @@ impl Gateway {
                 None => (host.to_string(), default_port),
             };
 
-            // TTL 缓存(host:port 为 key):旧实现每请求一次完整 lookup_host,
-            // 高 QPS 直连路由 + 慢 DNS(100ms 级)时每请求白付解析延迟,
-            // DNS 故障时全部请求挂 5s 解析超时。
+            // 并发 TTL 缓存(host:port 为 key):基于 mini_moka 分片并发缓存,
+            // 彻底消除并发写覆盖问题,命中零等待;失败负缓存快速失败。
             let cache_key = format!("{domain}:{port}");
             let now = std::time::Instant::now();
-            let cached = self.dns_cache.load();
-            if let Some(entry) = cached.get(&cache_key) {
+            if let Some(entry) = self.dns_cache.get(&cache_key) {
                 if entry.expires_at > now {
                     if let Some(resolved) = pick_resolved_addr(&entry.addrs) {
                         return Ok((resolved.ip().to_string(), resolved.port(), domain, protocol));
@@ -271,7 +264,6 @@ impl Gateway {
                     return Err(pingora::Error::new_str("DNSResolveFailed"));
                 }
             }
-            drop(cached);
 
             // 显式超时:慢 DNS 不再无限挂起请求槽(系统 resolver 最坏阻塞
             // 到 OS 超时,数秒到数十秒不等)。
@@ -284,18 +276,8 @@ impl Gateway {
             .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?;
             let addrs: Vec<SocketAddr> = lookup.collect();
 
-            // 写回缓存:解析成功但为空(域名存在无 A 记录)按失败负缓存处理,
-            // 避免每请求重复空解析。超限时整体清空(静态配置集合,见常量注释)。
-            let mut cache = self.dns_cache.load_full();
-            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
-                // 超限整体清空:本地快照替换为空表,后续合并以空表为基底
-                cache = Arc::new(HashMap::new());
-            }
-            // 基于快照做增量更新而非整体替换:同域名的并发 miss 各写各的条目
-            // (相同 key 相互覆盖,值等价,无害);不同域名的并发 miss 存在
-            // 「读-改-写」丢失更新竞态——后 store 者覆盖先 store 者的新条目。
-            // 丢失的条目在下次请求重新解析(30s TTL 内仅一次重复解析,自愈),
-            // 只损失缓存效率不损失正确性,故不引入写锁。
+            // 原子写入 mini_moka 并发缓存: 各域名独立写入, 无需全表深拷贝,
+            // TinyLFU 策略平滑淘汰, 彻底消除写覆盖与全量清空雪崩。
             let entry = DnsCacheEntry {
                 addrs: addrs.clone(),
                 expires_at: if addrs.is_empty() {
@@ -304,10 +286,7 @@ impl Gateway {
                     now + DNS_CACHE_TTL
                 },
             };
-            let mut merged: HashMap<String, DnsCacheEntry> = (*cache).clone();
-            merged.insert(cache_key, entry);
-            drop(cache);
-            self.dns_cache.store(Arc::new(merged));
+            self.dns_cache.insert(cache_key, entry);
 
             let resolved = if addrs.is_empty() {
                 return Err(pingora::Error::new_str("DNSResolveFailed"));
