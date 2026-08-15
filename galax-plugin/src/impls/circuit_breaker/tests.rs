@@ -700,3 +700,84 @@ fn test_create_with_config_accepts_min_equal_size() {
     };
     assert!(CircuitBreakerPlugin::create_with_config(config).is_ok());
 }
+
+#[tokio::test]
+async fn test_plugin_on_proxy_error_triggers_open() {
+    let config = CircuitBreakerConfig {
+        failure_rate_threshold: Some(0.5),
+        slow_call_rate_threshold: None,
+        slow_call_duration_ms: None,
+        sliding_window_size: Some(4),
+        minimum_number_of_calls: Some(4),
+        wait_duration_in_open_state: Some(15),
+        probe_timeout_ms: None,
+        half_open_success_threshold: None,
+        fallback_status: Some(503),
+        fallback_body: None,
+    };
+    let plugin = CircuitBreakerPlugin::create_with_config(config).unwrap();
+
+    // 连续触发 4 次 on_proxy_error 代理错误 (100% 失败率)
+    for _ in 0..4 {
+        let mut ctx = GatewayCtx::default();
+        plugin.on_proxy_error(&mut ctx).await.unwrap();
+    }
+
+    // 检查熔断器是否已变迁为 Open 并拦截后续请求
+    let (_client, server) = tokio::io::duplex(1024);
+    let stream: pingora::protocols::Stream = Box::new(server);
+    let mut session = Session::new_h1(stream);
+    let mut ctx = GatewayCtx::default();
+
+    let action = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+    match action {
+        PluginAction::ShortCircuit { status, .. } => {
+            assert_eq!(status, 503, "熔断器应触发 503 降级短路");
+        }
+        _ => panic!("熔断器未开启，请求未被短路拦截"),
+    }
+}
+
+#[tokio::test]
+async fn test_plugin_on_proxy_error_in_half_open_reopens() {
+    let params = CircuitBreakerParams {
+        failure_rate_threshold: 0.5,
+        slow_call_rate_threshold: 0.5,
+        slow_call_duration_ms: 1000,
+        sliding_window_size: 4,
+        minimum_number_of_calls: 4,
+        wait_duration_in_open_state: Duration::from_secs(15),
+        probe_timeout: Duration::from_secs(5),
+        half_open_success_threshold: 3,
+        fallback_status: 503,
+        fallback_body: "熔断降级".to_string(),
+    };
+    let plugin = CircuitBreakerPlugin::new(params);
+
+    // 人工切换为 Open 并设置冷却到期
+    let open_time = Instant::now() - Duration::from_secs(16);
+    {
+        let mut rt = plugin.runtime.lock();
+        rt.state = BreakerState::Open;
+        rt.recovery.open_since = Some(open_time);
+    }
+
+    // request_filter 放行半开探测请求
+    let (_client, server) = tokio::io::duplex(1024);
+    let stream: pingora::protocols::Stream = Box::new(server);
+    let mut session = Session::new_h1(stream);
+    let mut ctx = GatewayCtx::default();
+
+    let action = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+    assert_eq!(action, PluginAction::Continue);
+    assert!(ctx.breaker_probe, "本次请求应为探测请求");
+
+    // 探测请求遭遇连接错误，触发 on_proxy_error
+    plugin.on_proxy_error(&mut ctx).await.unwrap();
+
+    // 验证状态是否立即切回 Open
+    let rt = plugin.runtime.lock();
+    assert_eq!(rt.state, BreakerState::Open, "探测失败应立即切回 Open 状态");
+    assert!(!rt.recovery.probe_in_flight, "探测槽位应已重置释放");
+}
+

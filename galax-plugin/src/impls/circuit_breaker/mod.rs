@@ -117,6 +117,22 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         Ok(())
     }
 
+    async fn on_proxy_error(&self, ctx: &mut GatewayCtx) -> anyhow::Result<()> {
+        let duration_ms = ctx
+            .upstream_start
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let probe_snapshot = if ctx.breaker_probe {
+            ctx.breaker_probe_started_at
+        } else {
+            None
+        };
+        self.runtime
+            .lock()
+            .on_response(true, duration_ms, Instant::now(), probe_snapshot);
+        Ok(())
+    }
+
     async fn logging(&self, _session: &mut Session, ctx: &mut GatewayCtx) {
         if ctx.upstream_start.is_some() {
             return;
