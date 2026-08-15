@@ -30,8 +30,7 @@ fn record_plugin_short_circuit(
 ) {
     let route_id = ctx.route_id();
     let method = session.req_header().method.as_str();
-    let mut buf = itoa::Buffer::new();
-    let status_str = buf.format(status);
+    let status_str = super::timeout::metric_status_label(status);
     metrics::PLUGIN_SHORT_CIRCUITS
         .with_label_values(&[route_id, plugin.name(), status_str])
         .inc();

@@ -61,9 +61,57 @@ pub(crate) fn metric_method_label(method: &str) -> &'static str {
     }
 }
 
+/// Prometheus HTTP 状态码标签静态映射:
+/// 将标准 HTTP 状态码快速映射为 &'static str，完全消除热路径上的 itoa 格式化计算，
+/// 并对非标状态码按区间归并降基数，防止指标维度膨胀。
+#[allow(clippy::match_overlapping_arm)]
+pub(crate) fn metric_status_label(status: u16) -> &'static str {
+    match status {
+        100 => "100",
+        101 => "101",
+        200 => "200",
+        201 => "201",
+        202 => "202",
+        204 => "204",
+        206 => "206",
+        301 => "301",
+        302 => "302",
+        304 => "304",
+        307 => "307",
+        308 => "308",
+        400 => "400",
+        401 => "401",
+        403 => "403",
+        404 => "404",
+        405 => "405",
+        408 => "408",
+        409 => "409",
+        410 => "410",
+        411 => "411",
+        412 => "412",
+        413 => "413",
+        414 => "414",
+        415 => "415",
+        416 => "416",
+        422 => "422",
+        429 => "429",
+        499 => "499",
+        500 => "500",
+        501 => "501",
+        502 => "502",
+        503 => "503",
+        504 => "504",
+        505 => "505",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    }
+}
+
 pub(crate) fn record_request(route: &str, method: &str, status: u16) {
-    let mut buf = itoa::Buffer::new();
-    let status_str = buf.format(status);
+    let status_str = metric_status_label(status);
     crate::metrics::REQUESTS
         .with_label_values(&[route, metric_method_label(method), status_str])
         .inc();
@@ -226,5 +274,24 @@ mod tests {
         assert_eq!(metric_method_label("FOOBAR"), "other");
         assert_eq!(metric_method_label("get"), "other");
         assert_eq!(metric_method_label(""), "other");
+    }
+
+    #[test]
+    fn test_metric_status_label_standard_and_bucketed() {
+        // 标准状态码精确映射为静态字符串
+        assert_eq!(metric_status_label(200), "200");
+        assert_eq!(metric_status_label(204), "204");
+        assert_eq!(metric_status_label(400), "400");
+        assert_eq!(metric_status_label(404), "404");
+        assert_eq!(metric_status_label(429), "429");
+        assert_eq!(metric_status_label(500), "500");
+        assert_eq!(metric_status_label(502), "502");
+
+        // 非标状态码区间降基数
+        assert_eq!(metric_status_label(299), "2xx");
+        assert_eq!(metric_status_label(498), "4xx");
+        assert_eq!(metric_status_label(599), "5xx");
+        assert_eq!(metric_status_label(999), "other");
+        assert_eq!(metric_status_label(0), "other");
     }
 }
