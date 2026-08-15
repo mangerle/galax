@@ -155,11 +155,9 @@ impl RouteRegistry {
     {
         let query_cache: RefCell<Option<HashMap<String, String>>> = RefCell::new(None);
 
-        // 1. 首选在 matchit 树中进行路径检索，获取候选路由链
-        let matched = self.router.at(path).ok();
-
-        // 2. 按 order 顺序遍历候选路由链，短路校验断言
-        if let Some(matched) = matched {
+        // 1. 在 matchit 树中进行路径检索并校验断言，暂存树候选
+        let tree_candidate = if let Ok(matched) = self.router.at(path) {
+            let mut hit = None;
             for route in &matched.value.routes {
                 let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
                     let mut cache = query_cache.borrow_mut();
@@ -179,13 +177,39 @@ impl RouteRegistry {
                         }
                         p
                     };
-                    return Some((route, params));
+                    hit = Some((route, params));
+                    break;
                 }
             }
+            hit
+        } else {
+            None
+        };
+
+        // 若树命中且无 fallback 链，直接快速返回
+        if tree_candidate.is_some() && self.fallbacks.is_empty() {
+            return tree_candidate;
         }
 
-        // 3. 树未命中或断言全部失败时，回退链评估
+        // 2. 统一评估回退链，寻找全局最佳（最小 order）路由 (BUG-2, 问题 4, 19)
+        let mut best_candidate = tree_candidate;
+        let mut best_order = best_candidate
+            .as_ref()
+            .map(|(r, _)| r.order)
+            .unwrap_or(i32::MAX);
+
         for entry in &self.fallbacks {
+            let min_entry_order = entry
+                .chain
+                .routes
+                .first()
+                .map(|r| r.order)
+                .unwrap_or(i32::MAX);
+            if min_entry_order >= best_order {
+                // fallbacks 已按 min_order 升序排列，后续 fallback 不可能超越当前的 best_order
+                break;
+            }
+
             let Some(pattern) = entry
                 .paths
                 .iter()
@@ -193,7 +217,12 @@ impl RouteRegistry {
             else {
                 continue;
             };
+
             for route in &entry.chain.routes {
+                if route.order >= best_order {
+                    // entry 内部路由已按 order 升序排列，本条目后续路由已不可能优于 best_order
+                    break;
+                }
                 let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
                     let mut cache = query_cache.borrow_mut();
                     if cache.is_none() {
@@ -204,12 +233,14 @@ impl RouteRegistry {
 
                 if is_matched {
                     let params = matches_fallback_path(path, pattern).unwrap_or_default();
-                    return Some((route, params));
+                    best_order = route.order;
+                    best_candidate = Some((route, params));
+                    break; // 当前条目已找到最佳匹配，由于条目内升序，后续路由 order 必然更大
                 }
             }
         }
 
-        None
+        best_candidate
     }
 
     /// 获取所有的路由列表。
