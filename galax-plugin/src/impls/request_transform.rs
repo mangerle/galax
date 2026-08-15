@@ -1,4 +1,5 @@
 use super::transform_ops::{TransformOp, apply_all_transforms};
+use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
 use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
@@ -18,15 +19,14 @@ fn default_2mb() -> usize {
 pub struct RequestTransformConfig {
     /// 字段操作列表，按顺序执行
     pub operations: Vec<TransformOp>,
-    /// 请求体最大处理大小（字节），超过则跳过转换直接透传，默认 2MB
+    /// 请求体最大处理大小（字节），超过则拒绝请求，默认 2MB
     #[serde(default = "default_2mb")]
     pub max_body_size: usize,
 }
 
-/// 暂存在 GatewayCtx.protocol_state 中的转换状态
+/// 暂存在 GatewayCtx 中的转换状态
 struct RequestTransformState {
-    body_buffer: Vec<u8>,
-    skipped: bool,
+    collector: BodyBufferCollector,
 }
 
 /// 请求体转换插件：对下游 JSON 请求体执行字段级的增删改与重命名。
@@ -88,13 +88,36 @@ impl GatewayPlugin for RequestTransformPlugin {
             return Ok(PluginAction::Continue);
         }
 
+        // 3. 检查 Content-Length：若已知超限则直接 413 拦截早停
+        if let Some(content_length) = req_header
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if content_length > self.max_body_size {
+                log::warn!(
+                    "RequestTransform: 请求体大小 [{}] 超出 max_body_size [{}] 字节限制",
+                    content_length,
+                    self.max_body_size
+                );
+                return Ok(PluginAction::reject(
+                    413,
+                    "Payload Too Large",
+                    &format!(
+                        "请求体大小超出限制，最大允许 {} 字节",
+                        self.max_body_size
+                    ),
+                ));
+            }
+        }
+
         // 移除原始 Content-Length，因为转换后请求体长度可能改变
         let req_header_mut = session.req_header_mut();
         let _ = req_header_mut.remove_header(http::header::CONTENT_LENGTH.as_str());
 
         let state = RequestTransformState {
-            body_buffer: Vec::new(),
-            skipped: false,
+            collector: BodyBufferCollector::new(self.max_body_size),
         };
 
         ctx.set_state(state);
@@ -113,63 +136,63 @@ impl GatewayPlugin for RequestTransformPlugin {
             return Ok(PluginAction::Continue);
         };
 
-        if state.skipped {
-            return Ok(PluginAction::Continue);
-        }
-
-        if let Some(chunk) = body {
-            if state.body_buffer.len() + chunk.len() > self.max_body_size {
+        match state.collector.collect_chunk(body, end_of_stream) {
+            BufferResult::Buffering => {
+                // 中间块扣留等待完整接收后转换
+                Ok(PluginAction::Continue)
+            }
+            BufferResult::Exceeded {
+                current_len,
+                limit,
+            } => {
                 log::warn!(
-                    "RequestTransform: 请求体超过 max_body_size [{}], 跳过转换直接透传",
-                    self.max_body_size
+                    "RequestTransform: 请求体大小 [{}] 超出 max_body_size [{}], 触发拒绝",
+                    current_len,
+                    limit
                 );
-                state.skipped = true;
-                state.body_buffer.clear();
-                return Ok(PluginAction::Continue);
+                Ok(PluginAction::reject(
+                    413,
+                    "Payload Too Large",
+                    &format!("请求体大小超过转换上限 ({} 字节)", limit),
+                ))
             }
-            state.body_buffer.extend_from_slice(chunk);
-        }
+            BufferResult::Completed(full_bytes) => {
+                if full_bytes.is_empty() {
+                    return Ok(PluginAction::Continue);
+                }
 
-        if end_of_stream && !state.skipped {
-            if state.body_buffer.is_empty() {
-                return Ok(PluginAction::Continue);
-            }
+                // 反序列化并执行转换
+                match serde_json::from_slice::<serde_json::Value>(&full_bytes) {
+                    Ok(mut root) => {
+                        apply_all_transforms(&mut root, &self.operations);
 
-            // 反序列化并执行转换
-            match serde_json::from_slice::<serde_json::Value>(&state.body_buffer) {
-                Ok(mut root) => {
-                    apply_all_transforms(&mut root, &self.operations);
-
-                    // 重新序列化
-                    match serde_json::to_vec(&root) {
-                        Ok(new_bytes) => {
-                            log::debug!(
-                                "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",
-                                state.body_buffer.len(),
-                                new_bytes.len()
-                            );
-                            *body = Some(Bytes::from(new_bytes));
-                        }
-                        Err(e) => {
-                            log::warn!("RequestTransform: 重新序列化 JSON 失败: {:?}", e);
-                            *body = Some(Bytes::from(std::mem::take(&mut state.body_buffer)));
+                        // 重新序列化
+                        match serde_json::to_vec(&root) {
+                            Ok(new_bytes) => {
+                                log::debug!(
+                                    "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",
+                                    full_bytes.len(),
+                                    new_bytes.len()
+                                );
+                                *body = Some(Bytes::from(new_bytes));
+                            }
+                            Err(e) => {
+                                log::warn!("RequestTransform: 重新序列化 JSON 失败: {:?}", e);
+                                *body = Some(full_bytes);
+                            }
                         }
                     }
+                    Err(e) => {
+                        log::warn!(
+                            "RequestTransform: 解析请求体 JSON 失败, 跳过转换透传: {:?}",
+                            e
+                        );
+                        *body = Some(full_bytes);
+                    }
                 }
-                Err(e) => {
-                    log::warn!(
-                        "RequestTransform: 解析请求体 JSON 失败, 跳过转换透传: {:?}",
-                        e
-                    );
-                    *body = Some(Bytes::from(std::mem::take(&mut state.body_buffer)));
-                }
+                Ok(PluginAction::Continue)
             }
-        } else if !end_of_stream && !state.skipped {
-            // 在未到达 end_of_stream 且未超限时，扣住数据块等待整体完成转换
-            *body = None;
         }
-
-        Ok(PluginAction::Continue)
     }
 }
 
@@ -217,4 +240,61 @@ mod tests {
         let plugin = RequestTransformPlugin::new(config);
         assert!(plugin.is_ok());
     }
+
+    #[tokio::test]
+    async fn test_request_transform_streaming_and_exceeded() {
+        let config = RequestTransformConfig {
+            operations: vec![TransformOp::Set {
+                path: "$.tag".to_string(),
+                value: serde_json::Value::String("v1".to_string()),
+            }],
+            max_body_size: 20,
+        };
+        let plugin = RequestTransformPlugin::new(config).unwrap();
+
+        let (_client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+        let mut ctx = GatewayCtx::default();
+        ctx.set_state(RequestTransformState {
+            collector: BodyBufferCollector::new(20),
+        });
+
+        // 块 1: 扣留
+        let mut chunk1 = Some(Bytes::from_static(b"{\"a\":"));
+        let act1 = plugin
+            .request_body_filter(&mut session, &mut chunk1, false, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(act1, PluginAction::Continue);
+        assert!(chunk1.is_none());
+
+        // 块 2: 结束，转换并写回
+        let mut chunk2 = Some(Bytes::from_static(b"1}"));
+        let act2 = plugin
+            .request_body_filter(&mut session, &mut chunk2, true, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(act2, PluginAction::Continue);
+        let transformed = chunk2.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&transformed).unwrap();
+        assert_eq!(parsed["tag"], "v1");
+        assert_eq!(parsed["a"], 1);
+
+        // 超限测试
+        let mut ctx_overflow = GatewayCtx::default();
+        ctx_overflow.set_state(RequestTransformState {
+            collector: BodyBufferCollector::new(10),
+        });
+        let mut big = Some(Bytes::from_static(b"123456789012345"));
+        let act_overflow = plugin
+            .request_body_filter(&mut session, &mut big, false, &mut ctx_overflow)
+            .await
+            .unwrap();
+        match act_overflow {
+            PluginAction::ShortCircuit { status, .. } => assert_eq!(status, 413),
+            _ => panic!("超限应当返回 413"),
+        }
+    }
 }
+
