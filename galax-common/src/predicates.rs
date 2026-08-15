@@ -21,10 +21,25 @@ impl PartialEq for RegexSpec {
     }
 }
 
+/// 单个正则表达式模式字符串的最大长度限制(防超长字符消耗内存/CPU)
+pub const MAX_REGEX_PATTERN_LEN: usize = 1024;
+/// 正则表达式编译状态机内存上限 1MB (防超大自动机构造 DoS)
+pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
 impl RegexSpec {
-    /// 用正则字符串构造,非法时返回错误。供测试与编程式构造使用。
+    /// 用正则字符串构造,非法或超出安全限制时返回错误。供测试与编程式构造使用。
     pub fn new(pattern: &str) -> anyhow::Result<Self> {
-        let re = Regex::new(pattern)
+        if pattern.len() > MAX_REGEX_PATTERN_LEN {
+            anyhow::bail!(
+                "正则表达式长度超出安全限制 [{} > {} 字符]",
+                pattern.len(),
+                MAX_REGEX_PATTERN_LEN
+            );
+        }
+        let re = regex::RegexBuilder::new(pattern)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(2 * REGEX_SIZE_LIMIT)
+            .build()
             .map_err(|e| anyhow::anyhow!("正则表达式编译失败 [{}]: {}", pattern, e))?;
         Ok(Self {
             pattern: pattern.to_string(),
@@ -58,9 +73,20 @@ impl<'de> Deserialize<'de> for RegexSpec {
         D: serde::Deserializer<'de>,
     {
         let pattern = String::deserialize(deserializer)?;
-        let re = Regex::new(&pattern).map_err(|e| {
-            serde::de::Error::custom(format!("正则表达式编译失败 [{}]: {}", pattern, e))
-        })?;
+        if pattern.len() > MAX_REGEX_PATTERN_LEN {
+            return Err(serde::de::Error::custom(format!(
+                "正则表达式长度超出安全限制 [{} > {} 字符]",
+                pattern.len(),
+                MAX_REGEX_PATTERN_LEN
+            )));
+        }
+        let re = regex::RegexBuilder::new(&pattern)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(2 * REGEX_SIZE_LIMIT)
+            .build()
+            .map_err(|e| {
+                serde::de::Error::custom(format!("正则表达式编译失败 [{}]: {}", pattern, e))
+            })?;
         Ok(Self { pattern, re })
     }
 }
@@ -170,5 +196,18 @@ mod tests {
         );
         assert!(!matches_wildcard_suffix("*.example.com", "a.b.example.com"));
         assert!(!matches_wildcard_suffix("*.example.com", "notexample.com"));
+    }
+
+    /// 回归:超长正则表达式必须被拒绝(防 ReDoS 与超长内存消耗)。
+    #[test]
+    fn test_regex_spec_rejects_oversized_pattern() {
+        let oversized = "a".repeat(MAX_REGEX_PATTERN_LEN + 1);
+        let err = RegexSpec::new(&oversized).expect_err("超长正则构造必须报错");
+        assert!(format!("{err}").contains("超出安全限制"));
+
+        let json_str = format!(r#""{}""#, oversized);
+        let err =
+            serde_json::from_str::<RegexSpec>(&json_str).expect_err("超长正则反序列化必须报错");
+        assert!(format!("{err}").contains("超出安全限制"));
     }
 }
