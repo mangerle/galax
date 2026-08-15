@@ -93,7 +93,7 @@ impl GatewayPlugin for RequestTransformPlugin {
             skipped: false,
         };
 
-        ctx.protocol_state = Some(Box::new(state));
+        ctx.set_state(state);
 
         Ok(PluginAction::Continue)
     }
@@ -105,11 +105,7 @@ impl GatewayPlugin for RequestTransformPlugin {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let Some(state_any) = &mut ctx.protocol_state else {
-            return Ok(PluginAction::Continue);
-        };
-
-        let Some(state) = state_any.downcast_mut::<RequestTransformState>() else {
+        let Some(state) = ctx.get_state_mut::<RequestTransformState>() else {
             return Ok(PluginAction::Continue);
         };
 

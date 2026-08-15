@@ -308,7 +308,7 @@ impl GatewayPlugin for CompressionPlugin {
             let _ = upstream_response.insert_header(http::header::VARY.as_str(), "Accept-Encoding");
         }
 
-        ctx.protocol_state = Some(Box::new(CompressionState { compressor }));
+        ctx.set_state(CompressionState { compressor });
 
         Ok(())
     }
@@ -320,11 +320,7 @@ impl GatewayPlugin for CompressionPlugin {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let Some(state_any) = &mut ctx.protocol_state else {
-            return Ok(PluginAction::Continue);
-        };
-
-        let Some(state) = state_any.downcast_mut::<CompressionState>() else {
+        let Some(state) = ctx.get_state_mut::<CompressionState>() else {
             return Ok(PluginAction::Continue);
         };
 
@@ -338,11 +334,9 @@ impl GatewayPlugin for CompressionPlugin {
         }
 
         if end_of_stream {
-            if let Some(boxed) = ctx.protocol_state.take() {
-                if let Ok(st) = boxed.downcast::<CompressionState>() {
-                    let final_chunk = st.compressor.finish()?;
-                    output_bytes.extend_from_slice(&final_chunk);
-                }
+            if let Some(st) = ctx.take_state::<CompressionState>() {
+                let final_chunk = st.compressor.finish()?;
+                output_bytes.extend_from_slice(&final_chunk);
             }
         }
 

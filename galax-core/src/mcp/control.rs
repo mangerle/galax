@@ -567,7 +567,7 @@ impl McpControlPlane {
                 session.req_header_mut().set_uri(uri);
             }
         }
-        ctx.protocol_state = Some(Box::new(state));
+        ctx.set_state(state);
         Ok(false)
     }
 

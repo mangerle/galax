@@ -110,9 +110,9 @@ impl GatewayPlugin for DebugHeadersPlugin {
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         if self.should_trigger(session) {
-            ctx.protocol_state = Some(Box::new(DebugState {
+            ctx.set_state(DebugState {
                 start_time: Instant::now(),
-            }));
+            });
         }
         Ok(PluginAction::Continue)
     }
@@ -123,11 +123,7 @@ impl GatewayPlugin for DebugHeadersPlugin {
         upstream_response: &mut ResponseHeader,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
-        let Some(state_any) = &ctx.protocol_state else {
-            return Ok(());
-        };
-
-        let Some(state) = state_any.downcast_ref::<DebugState>() else {
+        let Some(state) = ctx.get_state::<DebugState>() else {
             return Ok(());
         };
 

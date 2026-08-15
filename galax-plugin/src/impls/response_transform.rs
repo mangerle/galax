@@ -99,7 +99,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
             body_buffer: Vec::new(),
             skipped: false,
         };
-        ctx.protocol_state = Some(Box::new(state));
+        ctx.set_state(state);
 
         Ok(())
     }
@@ -111,11 +111,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let Some(state_any) = &mut ctx.protocol_state else {
-            return Ok(PluginAction::Continue);
-        };
-
-        let Some(state) = state_any.downcast_mut::<ResponseTransformState>() else {
+        let Some(state) = ctx.get_state_mut::<ResponseTransformState>() else {
             return Ok(PluginAction::Continue);
         };
 

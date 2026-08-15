@@ -72,7 +72,7 @@ pub struct ConcurrencyLimitPlugin {
     global_counter: Arc<AtomicUsize>,
     ip_counters: Arc<DashMap<IpAddr, Arc<AtomicUsize>>>,
     reject_status: u16,
-    reject_body: Arc<str>,
+    reject_body: bytes::Bytes,
 }
 
 impl ConcurrencyLimitPlugin {
@@ -88,7 +88,7 @@ impl ConcurrencyLimitPlugin {
             "code": config.reject_status,
             "message": config.reject_message,
         });
-        let reject_body = Arc::from(reject_json.to_string().as_str());
+        let reject_body = bytes::Bytes::from(reject_json.to_string());
 
         Ok(Self {
             max_concurrency: config.max_concurrency,
@@ -154,16 +154,14 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         }
 
         // 成功占用并发槽位，注入守卫
-        ctx.protocol_state = Some(Box::new(ConcurrencyGuard::new(counter)));
+        ctx.set_state(ConcurrencyGuard::new(counter));
 
         Ok(PluginAction::Continue)
     }
 
     async fn logging(&self, _session: &mut Session, ctx: &mut GatewayCtx) {
-        if let Some(state_any) = &ctx.protocol_state {
-            if let Some(guard) = state_any.downcast_ref::<ConcurrencyGuard>() {
-                guard.release();
-            }
+        if let Some(guard) = ctx.get_state::<ConcurrencyGuard>() {
+            guard.release();
         }
     }
 }

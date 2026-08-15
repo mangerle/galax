@@ -258,7 +258,7 @@ impl GatewayPlugin for TrafficMirrorPlugin {
                 body_buffer: Vec::new(),
                 body_exceeded: false,
             };
-            ctx.protocol_state = Some(Box::new(state));
+            ctx.set_state(state);
         }
 
         Ok(PluginAction::Continue)
@@ -271,46 +271,42 @@ impl GatewayPlugin for TrafficMirrorPlugin {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        if let Some(state_any) = &mut ctx.protocol_state {
-            if let Some(state) = state_any.downcast_mut::<MirrorPendingState>() {
-                if let Some(chunk) = body {
-                    if !state.body_exceeded {
-                        if state.body_buffer.len() + chunk.len() > state.body_limit {
-                            state.body_exceeded = true;
-                            state.body_buffer.clear();
-                            log::warn!(
-                                "流量镜像请求体超出 body_limit [{} 字节], 放弃镜像该请求体",
-                                state.body_limit
-                            );
-                        } else {
-                            state.body_buffer.extend_from_slice(chunk);
-                        }
+        if let Some(state) = ctx.get_state_mut::<MirrorPendingState>() {
+            if let Some(chunk) = body {
+                if !state.body_exceeded {
+                    if state.body_buffer.len() + chunk.len() > state.body_limit {
+                        state.body_exceeded = true;
+                        state.body_buffer.clear();
+                        log::warn!(
+                            "流量镜像请求体超出 body_limit [{} 字节], 放弃镜像该请求体",
+                            state.body_limit
+                        );
+                    } else {
+                        state.body_buffer.extend_from_slice(chunk);
                     }
                 }
+            }
+        }
 
-                if end_of_stream {
-                    // 取出暂存状态并发射
-                    if let Some(boxed) = ctx.protocol_state.take() {
-                        if let Ok(st) = boxed.downcast::<MirrorPendingState>() {
-                            if st.body_exceeded {
-                                // 超限时退化为仅镜像 headers 无 body 发送
-                                Self::spawn_send_without_body(
-                                    st.client,
-                                    st.method,
-                                    st.target_url,
-                                    st.headers,
-                                );
-                            } else {
-                                Self::spawn_send_with_body(
-                                    st.client,
-                                    st.method,
-                                    st.target_url,
-                                    st.headers,
-                                    st.body_buffer,
-                                );
-                            }
-                        }
-                    }
+        if end_of_stream {
+            // 取出暂存状态并发射
+            if let Some(st) = ctx.take_state::<MirrorPendingState>() {
+                if st.body_exceeded {
+                    // 超限时退化为仅镜像 headers 无 body 发送
+                    Self::spawn_send_without_body(
+                        st.client,
+                        st.method,
+                        st.target_url,
+                        st.headers,
+                    );
+                } else {
+                    Self::spawn_send_with_body(
+                        st.client,
+                        st.method,
+                        st.target_url,
+                        st.headers,
+                        st.body_buffer,
+                    );
                 }
             }
         }

@@ -13,11 +13,9 @@ use pingora::Result;
 use pingora::proxy::Session;
 pub use session::SseSessionGuard;
 
-/// 从 `GatewayCtx.protocol_state` 中提取/下转 `McpCtx` 的辅助函数。
+/// 从 `GatewayCtx.protocol_states` 中提取/下转 `McpCtx` 的辅助函数。
 pub fn get_mcp_state(ctx: &mut GatewayCtx) -> Option<&mut McpCtx> {
-    ctx.protocol_state
-        .as_mut()
-        .and_then(|s| s.downcast_mut::<McpCtx>())
+    ctx.get_state_mut::<McpCtx>()
 }
 
 /// MCP 统一代理适配器。
@@ -26,9 +24,7 @@ pub struct McpProtocolAdapter;
 impl McpProtocolAdapter {
     /// 判断当前 `GatewayCtx` 是否包含生效的 MCP 状态。
     pub fn is_mcp(ctx: &GatewayCtx) -> bool {
-        ctx.protocol_state
-            .as_ref()
-            .is_some_and(|s| s.is::<McpCtx>())
+        ctx.has_state::<McpCtx>()
     }
 
     /// 执行 MCP 请求的分流、控制面短路与数据面改写。
