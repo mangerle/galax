@@ -1,7 +1,7 @@
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::str::FromStr;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use log::{debug, error};
 use pingora::proxy::Session;
@@ -23,13 +23,13 @@ use crate::mcp;
 pub(crate) struct DnsCacheEntry {
     pub addrs: Vec<SocketAddr>,
     /// 缓存到期时刻(单调时钟)
-    pub expires_at: std::time::Instant,
+    pub expires_at: Instant,
 }
 
 /// 多 A 记录轮换:固定取第一个 IP 时,某个 IP 挂掉后该路由持续失败直到
 /// DNS 记录变化;原子游标取模轮换,失败可迁移。空列表(负缓存)返回 None。
 fn pick_resolved_addr(addrs: &[SocketAddr]) -> Option<SocketAddr> {
-    static DNS_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static DNS_CURSOR: AtomicUsize = AtomicUsize::new(0);
     if addrs.is_empty() {
         return None;
     }
@@ -237,7 +237,7 @@ impl Gateway {
             // 解析端口——旧实现会被 rsplit_once(':') 截断成 ("2001:db8:", "1")
             // 后对 "2001:db8:" 做 DNS 查询,报出误导性的 DNSResolveFailed。
             // 显式识别为配置错误。
-            if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            if host.parse::<Ipv6Addr>().is_ok() {
                 return Err(pingora::Error::new_str("InvalidIpv6Literal"));
             }
             // 显式端口非法时直接报错,避免静默回退默认端口把请求发往错误目标。
@@ -254,7 +254,7 @@ impl Gateway {
             // 并发 TTL 缓存(host:port 为 key):基于 mini_moka 分片并发缓存,
             // 彻底消除并发写覆盖问题,命中零等待;失败负缓存快速失败。
             let cache_key = format!("{domain}:{port}");
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             if let Some(entry) = self.dns_cache.get(&cache_key) {
                 if entry.expires_at > now {
                     if let Some(resolved) = pick_resolved_addr(&entry.addrs) {

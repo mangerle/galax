@@ -1,6 +1,6 @@
 use crate::impls::circuit_breaker::recovery::RecoveryManager;
 use crate::impls::circuit_breaker::statistics::{BreakerThresholds, SlidingWindow};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakerState {
@@ -22,9 +22,9 @@ impl BreakerRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         thresholds: BreakerThresholds,
-        wait_duration: std::time::Duration,
+        wait_duration: Duration,
         slow_call_duration_ms: u64,
-        probe_timeout: std::time::Duration,
+        probe_timeout: Duration,
         half_open_success_threshold: usize,
     ) -> Self {
         Self {

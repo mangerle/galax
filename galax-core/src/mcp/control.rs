@@ -2,11 +2,13 @@
 
 use crate::GatewayCtx;
 use crate::proxy::timeout::record_request;
-use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher};
+use bytes::Bytes;
+use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher, SessionRegistry, SseEvent};
 use pingora::Result;
 use pingora::proxy::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// JSON-RPC 方法白名单:仅这些方法按原样作为 Prometheus 标签,未知方法归并为 "other",
 /// 防止客户端在请求体中构造任意 method 字符串导致指标基数无限膨胀。
@@ -240,7 +242,7 @@ impl McpControlPlane {
         _gateway: &crate::Gateway,
         session: &mut Session,
         ctx: &mut GatewayCtx,
-        mcp_registry: &galax_mcp::McpRegistry,
+        mcp_registry: &McpRegistry,
         service_name: Option<String>,
     ) -> Result<bool> {
         // §3.14 Accept 校验
@@ -317,7 +319,7 @@ impl McpControlPlane {
     async fn handle_sse_get(
         session: &mut Session,
         ctx: &mut GatewayCtx,
-        session_registry: &Arc<galax_mcp::SessionRegistry>,
+        session_registry: &Arc<SessionRegistry>,
         prefix: &str,
         mode: galax_mcp::SseEndpointMode,
         service_name: Option<String>,
@@ -378,10 +380,9 @@ impl McpControlPlane {
                 &session_id,
                 mode,
             );
-            let endpoint_event =
-                galax_mcp::SseEvent::new_event(&session_id, "endpoint", &message_endpoint);
+            let endpoint_event = SseEvent::new_event(&session_id, "endpoint", &message_endpoint);
             session
-                .write_response_body(Some(bytes::Bytes::from(endpoint_event.to_bytes())), false)
+                .write_response_body(Some(Bytes::from(endpoint_event.to_bytes())), false)
                 .await?;
         }
 
@@ -394,17 +395,17 @@ impl McpControlPlane {
             record_request(ctx.route_id(), "GET", 200);
         }
 
-        let ping_interval = std::time::Duration::from_secs(15);
-        let idle_timeout = std::time::Duration::from_secs(1800);
-        let mut last_active = std::time::Instant::now();
+        let ping_interval = Duration::from_secs(15);
+        let idle_timeout = Duration::from_secs(1800);
+        let mut last_active = Instant::now();
 
         loop {
             tokio::select! {
                 ev = rx.recv() => {
                     match ev {
                         Some(ev) => {
-                            last_active = std::time::Instant::now();
-                            if session.write_response_body(Some(bytes::Bytes::from(ev.to_bytes())), false).await.is_err() {
+                            last_active = Instant::now();
+                            if session.write_response_body(Some(Bytes::from(ev.to_bytes())), false).await.is_err() {
                                 break;
                             }
                         }
@@ -423,9 +424,9 @@ impl McpControlPlane {
                     if elapsed >= ping_interval {
                         // 保活使用 SSE 标准注释帧 (: ping\r\n\r\n),避免触发客户端
                         // onmessage 造成 JSON 解析报错
-                        let ping = galax_mcp::SseEvent::new_comment(&session_id, "ping");
+                        let ping = SseEvent::new_comment(&session_id, "ping");
                         if session
-                            .write_response_body(Some(bytes::Bytes::from(ping.to_bytes())), false)
+                            .write_response_body(Some(Bytes::from(ping.to_bytes())), false)
                             .await
                             .is_err()
                         {
@@ -445,8 +446,8 @@ impl McpControlPlane {
         _gateway: &crate::Gateway,
         session: &mut Session,
         ctx: &mut GatewayCtx,
-        mcp_registry: &galax_mcp::McpRegistry,
-        session_registry: &Arc<galax_mcp::SessionRegistry>,
+        mcp_registry: &McpRegistry,
+        session_registry: &Arc<SessionRegistry>,
         service_name: Option<String>,
     ) -> Result<bool> {
         let session_id = session
@@ -533,7 +534,7 @@ impl McpControlPlane {
     async fn respond_sse<T: serde::Serialize>(
         session: &mut Session,
         ctx: &mut GatewayCtx,
-        session_registry: &galax_mcp::SessionRegistry,
+        session_registry: &SessionRegistry,
         sid: &str,
         payload: &T,
     ) -> Result<bool> {
@@ -588,7 +589,7 @@ impl McpControlPlane {
         session: &mut Session,
         ctx: &mut GatewayCtx,
         state: galax_mcp::McpCtx,
-        sse_channel: Option<(&galax_mcp::SessionRegistry, &str)>,
+        sse_channel: Option<(&SessionRegistry, &str)>,
     ) -> Result<bool> {
         if !session.retry_buffer_truncated() {
             return Self::apply_forward_rewrite(session, ctx, state);

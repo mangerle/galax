@@ -601,6 +601,7 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
 mod tests {
     use super::*;
     use crate::config::{HttpsMode, OpenapiConfig, OpenapiLocation};
+    use std::collections::BTreeMap;
 
     fn route(id: &str, uri: &str) -> RouteDefinition {
         RouteDefinition::new(id, uri)
@@ -636,14 +637,14 @@ mod tests {
     fn disc_static(id: &str, svc: &str) -> DiscoveryConfig {
         DiscoveryConfig::Static {
             id: id.to_string(),
-            services: std::collections::HashMap::from([(
+            services: HashMap::from([(
                 svc.to_string(),
                 vec![crate::ServiceInstance {
                     instance_id: format!("{}#{}", svc, id),
                     service_name: svc.to_string(),
                     ip: "127.0.0.1".to_string(),
                     port: 8080,
-                    metadata: std::collections::HashMap::new(),
+                    metadata: HashMap::new(),
                     weight: 100,
                     active_conns: Default::default(),
                 }],
@@ -761,10 +762,7 @@ mod tests {
     #[test]
     fn test_diff_services_domains_certs_mcp() {
         let prev = DynamicConfig {
-            services: std::collections::BTreeMap::from([(
-                "s1".to_string(),
-                service("round_robin"),
-            )]),
+            services: BTreeMap::from([("s1".to_string(), service("round_robin"))]),
             domains: vec![DomainConfig {
                 host: "a.com".to_string(),
                 certificate_id: None,

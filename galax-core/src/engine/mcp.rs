@@ -1,7 +1,9 @@
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use url::Url;
@@ -136,7 +138,7 @@ pub(crate) fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Re
         OpenapiLocation::Local { path } => {
             // 与远程源一致的大小上限:防止误配超大文件直接 OOM
             const MAX_LOCAL_OPENAPI_BYTES: u64 = 8 * 1024 * 1024;
-            let metadata = std::fs::metadata(path)
+            let metadata = fs::metadata(path)
                 .with_context(|| format!("读取本地 OpenAPI 文件元数据失败: {path}"))?;
             if metadata.len() > MAX_LOCAL_OPENAPI_BYTES {
                 bail!(
@@ -145,8 +147,7 @@ pub(crate) fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Re
                     MAX_LOCAL_OPENAPI_BYTES
                 );
             }
-            std::fs::read_to_string(path)
-                .with_context(|| format!("读取本地 OpenAPI 文件失败: {path}"))
+            fs::read_to_string(path).with_context(|| format!("读取本地 OpenAPI 文件失败: {path}"))
         }
         OpenapiLocation::Inline { content } => Ok(content.clone()),
         OpenapiLocation::Remote { url, .. } => {
@@ -262,7 +263,7 @@ pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
 /// 在途标记守卫:进入即持有,任务结束(含所有提前 return 路径)自动移除。
 /// 若提前退出不移除,刷新循环对该服务 id 的 insert 永远返回 false,
 /// 该服务的定时刷新将永久停摆。
-struct InflightGuard<'a>(&'a parking_lot::Mutex<HashSet<String>>, &'a str);
+struct InflightGuard<'a>(&'a Mutex<HashSet<String>>, &'a str);
 
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
@@ -282,7 +283,7 @@ impl Drop for InflightGuard<'_> {
 /// 启动窗口内瞬时故障恢复慢一拍,与「故障恢复快一拍」的设计意图相悖。
 fn record_failure_retry(shared: &RefreshSharedState, service_id: &str, interval: Duration) {
     let retry_delay = interval.min(Duration::from_secs(60));
-    let due = std::time::Instant::now() + retry_delay;
+    let due = Instant::now() + retry_delay;
     shared
         .next_due_times
         .lock()
@@ -293,8 +294,8 @@ fn record_failure_retry(shared: &RefreshSharedState, service_id: &str, interval:
 /// 循环 tick 与拉取任务共享(Arc clone),到期时刻在拉取**完成时**置位。
 #[derive(Clone)]
 struct RefreshSharedState {
-    inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
-    next_due_times: Arc<parking_lot::Mutex<HashMap<String, std::time::Instant>>>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+    next_due_times: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 /// 定时拉取并解析单个 MCP 服务的远程 OpenAPI 规范,成功则热更新工具表。
@@ -378,7 +379,7 @@ async fn refresh_one_service(
                 shared
                     .next_due_times
                     .lock()
-                    .insert(service_id.clone(), std::time::Instant::now() + interval);
+                    .insert(service_id.clone(), Instant::now() + interval);
             }
             // 更新被跳过(拿不到 state_mutex/服务已删除):不记录到期时刻,
             // 下轮 tick 视为到期立即重试,避免热更新窗口内的刷新丢失。
@@ -430,8 +431,8 @@ impl pingora::services::Service for McpRefreshService {
         // 若在拉取前置位,上游故障 30s 超时失败后下一轮要等满 refresh_interval
         // 才重试,恢复慢一拍;失败后 60s 内重试一次,既不全弃也不刷屏。
         let shared = RefreshSharedState {
-            inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
-            next_due_times: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            next_due_times: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let gateway_clone = self.gateway.clone();

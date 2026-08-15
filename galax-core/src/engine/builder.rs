@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -36,8 +36,8 @@ pub type PluginCache = HashMap<String, PluginChain>;
 ///
 /// 键含挂载范围(global / route_id):全局插件与路由插件即使配置相同也不共享实例,
 /// 避免「全局限流桶与路由限流桶意外合并」。
-static PLUGIN_INSTANCE_CACHE: std::sync::OnceLock<Mutex<HashMap<String, Arc<dyn GatewayPlugin>>>> =
-    std::sync::OnceLock::new();
+static PLUGIN_INSTANCE_CACHE: OnceLock<Mutex<HashMap<String, Arc<dyn GatewayPlugin>>>> =
+    OnceLock::new();
 
 /// 清理无人引用的孤儿插件实例。
 ///

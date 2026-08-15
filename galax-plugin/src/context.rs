@@ -1,7 +1,11 @@
 use crate::traits::GatewayPlugin;
 use galax_discovery::ServiceInstance;
 use galax_router::Route;
+use sha2::Sha256;
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// 请求处理上下文，用于在 Pingora 代理周期的不同阶段传递路由与负载均衡状态。
 ///
@@ -21,14 +25,14 @@ pub struct GatewayCtx {
     pub plugins: Option<Arc<[Arc<dyn GatewayPlugin>]>>,
     /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。
     /// 插件(如熔断器)亦可直接读取本字段计算代理耗时,无需再用请求头传递起始时刻。
-    pub request_start: Option<std::time::Instant>,
+    pub request_start: Option<Instant>,
     /// 请求体已全部读取、即将发往上游的时刻。
     ///
     /// 在 `request_body_filter` 的 `end_of_stream` 记录——`upstream_request_filter`
     /// 在 pingora 读取客户端 body **之前**调用,在那打点会混入上传耗时,
     /// 慢客户端大 body 上传会被误判为"慢调用"(见 filter.rs 对应注释)。
     /// 插件(如熔断器)计算"慢调用"耗时以此为准。
-    pub upstream_start: Option<std::time::Instant>,
+    pub upstream_start: Option<Instant>,
     /// 上游响应状态码，在 `response_filter` 捕获，供 `logging` 提交 `REQUESTS` 指标。
     pub upstream_status: Option<u16>,
     /// 是否已被插件短路。用于 `logging` 阶段去重:短路请求已在 `request_filter` 计过
@@ -47,13 +51,13 @@ pub struct GatewayCtx {
 
     /// 通用协议/流式插件扩展状态(如 MCP 传输状态、WafLite 缓冲、Compression 压缩器等)。
     /// 基于 TypeId 隔离各插件的私有上下文，支持多流式插件在同一请求链条中安全共存，彻底解决单槽覆盖缺陷。
-    pub protocol_states: std::collections::HashMap<std::any::TypeId, Box<dyn std::any::Any + Send + Sync>>,
+    pub protocol_states: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     /// 已读取的下游请求体字节数(请求级),供 body 大小限制插件在
     /// [`request_body_filter`](GatewayPlugin::request_body_filter) 流式累计。
     pub request_body_bytes: u64,
     /// ApiSignature 等插件的流式请求体哈希器:声明了 `X-Body-Sha256` 时在
     /// `request_filter` 初始化,`request_body_filter` 逐块更新,结束块时校验摘要。
-    pub request_body_hasher: Option<sha2::Sha256>,
+    pub request_body_hasher: Option<Sha256>,
     /// ApiSignature 摘要校验的请求体缓冲:声明 `X-Body-Sha256` 时初始化,
     /// 校验通过前扣住全部请求块(不转发),结束块校验通过后一次性注入完整
     /// 缓冲体——流式转发边读边发,摘要校验只赶得上最后一帧,篡改内容在
@@ -96,42 +100,41 @@ pub struct GatewayCtx {
     /// 探测时在同一把锁内快照 `probe_started_at`,response_filter / on_proxy_error
     /// 先与熔断器当前在途探测的发起时刻比对,一致才记账。仅探测请求填充,
     /// 其余请求保持 None。
-    pub breaker_probe_started_at: Option<std::time::Instant>,
+    pub breaker_probe_started_at: Option<Instant>,
 }
 
 impl GatewayCtx {
     /// 存入指定类型的扩展状态(按 TypeId 隔离,互不覆盖)
-    pub fn set_state<T: std::any::Any + Send + Sync>(&mut self, state: T) {
+    pub fn set_state<T: Any + Send + Sync>(&mut self, state: T) {
         self.protocol_states
-            .insert(std::any::TypeId::of::<T>(), Box::new(state));
+            .insert(TypeId::of::<T>(), Box::new(state));
     }
 
     /// 获取指定类型的扩展状态不可变引用
-    pub fn get_state<T: std::any::Any + Send + Sync>(&self) -> Option<&T> {
+    pub fn get_state<T: Any + Send + Sync>(&self) -> Option<&T> {
         self.protocol_states
-            .get(&std::any::TypeId::of::<T>())
+            .get(&TypeId::of::<T>())
             .and_then(|b| b.downcast_ref::<T>())
     }
 
     /// 获取指定类型的扩展状态可变引用
-    pub fn get_state_mut<T: std::any::Any + Send + Sync>(&mut self) -> Option<&mut T> {
+    pub fn get_state_mut<T: Any + Send + Sync>(&mut self) -> Option<&mut T> {
         self.protocol_states
-            .get_mut(&std::any::TypeId::of::<T>())
+            .get_mut(&TypeId::of::<T>())
             .and_then(|b| b.downcast_mut::<T>())
     }
 
     /// 取出并移除指定类型的扩展状态
-    pub fn take_state<T: std::any::Any + Send + Sync>(&mut self) -> Option<T> {
+    pub fn take_state<T: Any + Send + Sync>(&mut self) -> Option<T> {
         self.protocol_states
-            .remove(&std::any::TypeId::of::<T>())
+            .remove(&TypeId::of::<T>())
             .and_then(|b| b.downcast::<T>().ok())
             .map(|b| *b)
     }
 
     /// 检查是否存在指定类型的扩展状态
-    pub fn has_state<T: std::any::Any + Send + Sync>(&self) -> bool {
-        self.protocol_states
-            .contains_key(&std::any::TypeId::of::<T>())
+    pub fn has_state<T: Any + Send + Sync>(&self) -> bool {
+        self.protocol_states.contains_key(&TypeId::of::<T>())
     }
 
     /// 返回当前请求的路由 ID,未匹配路由时返回 `"unmatched"`。

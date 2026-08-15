@@ -4,8 +4,8 @@ use crate::traits::{
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use pingora::proxy::Session;
 use galax_common::url_util::percent_decode;
+use pingora::proxy::Session;
 use regex::RegexSet;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -416,11 +416,7 @@ mod tests {
     #[test]
     fn test_waf_lite_detect_encoded_payloads() {
         let plugin = WafLitePlugin::new(WafLiteConfig {
-            rules: vec![
-                WafRule::Xss,
-                WafRule::SqlInjection,
-                WafRule::PathTraversal,
-            ],
+            rules: vec![WafRule::Xss, WafRule::SqlInjection, WafRule::PathTraversal],
             mode: WafMode::Block,
             reject_status: 403,
             inspect_body: false,

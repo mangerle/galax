@@ -50,7 +50,7 @@ struct MirrorPendingState {
     client: Client,
     target_url: String,
     method: reqwest::Method,
-    headers: reqwest::header::HeaderMap,
+    headers: HeaderMap,
     body_limit: usize,
     body_buffer: Vec<u8>,
     body_exceeded: bool,
@@ -123,8 +123,8 @@ impl TrafficMirrorPlugin {
     }
 
     /// 提取并清洗请求头，移除 Host 头并注入 X-Mirror 标记
-    fn build_mirror_headers(&self, src_headers: &HeaderMap) -> reqwest::header::HeaderMap {
-        let mut dest = reqwest::header::HeaderMap::new();
+    fn build_mirror_headers(&self, src_headers: &HeaderMap) -> HeaderMap {
+        let mut dest = HeaderMap::new();
         for (k, v) in src_headers.iter() {
             // 忽略 Host 头，由 reqwest 根据 target URL 自动设置
             if k == http::header::HOST {
@@ -149,7 +149,7 @@ impl TrafficMirrorPlugin {
         client: Client,
         method: reqwest::Method,
         target_url: String,
-        headers: reqwest::header::HeaderMap,
+        headers: HeaderMap,
     ) {
         tokio::spawn(async move {
             let req = client.request(method, &target_url).headers(headers);
@@ -173,7 +173,7 @@ impl TrafficMirrorPlugin {
         client: Client,
         method: reqwest::Method,
         target_url: String,
-        headers: reqwest::header::HeaderMap,
+        headers: HeaderMap,
         body: Vec<u8>,
     ) {
         tokio::spawn(async move {
@@ -293,12 +293,7 @@ impl GatewayPlugin for TrafficMirrorPlugin {
             if let Some(st) = ctx.take_state::<MirrorPendingState>() {
                 if st.body_exceeded {
                     // 超限时退化为仅镜像 headers 无 body 发送
-                    Self::spawn_send_without_body(
-                        st.client,
-                        st.method,
-                        st.target_url,
-                        st.headers,
-                    );
+                    Self::spawn_send_without_body(st.client, st.method, st.target_url, st.headers);
                 } else {
                     Self::spawn_send_with_body(
                         st.client,

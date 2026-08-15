@@ -1,4 +1,7 @@
-use std::fs::File;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::net::TcpListener;
+use std::path::Path;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -625,8 +628,7 @@ impl GatewayConfig {
             galax_common::validate_discovery_source_entity(s)
                 .with_context(|| format!("discovery 段发现源 [id={}] 校验失败", s.id()))?;
         }
-        let mut seen: std::collections::HashSet<&str> =
-            std::collections::HashSet::with_capacity(sources.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(sources.len());
         for s in &sources {
             if !seen.insert(s.id()) {
                 anyhow::bail!("discovery 段发现源 id 重复: {}", s.id());
@@ -695,9 +697,9 @@ impl GatewayConfig {
             anyhow::bail!("tls.key 路径不能为空");
         }
         // 提前检查文件存在性,避免 Pingora 在 listener build 阶段才 panic
-        std::fs::metadata(&self.tls.cert)
+        fs::metadata(&self.tls.cert)
             .with_context(|| format!("tls.cert 文件不存在: {}", self.tls.cert))?;
-        std::fs::metadata(&self.tls.key)
+        fs::metadata(&self.tls.key)
             .with_context(|| format!("tls.key 文件不存在: {}", self.tls.key))?;
         Ok(())
     }
@@ -775,7 +777,7 @@ impl GatewayConfig {
         // 预绑定探测:立即 bind-and-drop,端口已被占用即显式报错。
         {
             let addr = format!("0.0.0.0:{}", self.console.port);
-            std::net::TcpListener::bind(&addr).map_err(|e| {
+            TcpListener::bind(&addr).map_err(|e| {
                 anyhow::anyhow!(
                     "console.port {} 绑定失败: {e};请确认端口未被占用后重试",
                     self.console.port
@@ -813,10 +815,10 @@ impl GatewayConfig {
         // 避免运行期 HTTPS 监听静默失败回退 HTTP)。
         match (&self.console.tls_cert, &self.console.tls_key) {
             (Some(c), Some(k)) => {
-                if !std::path::Path::new(c).is_file() {
+                if !Path::new(c).is_file() {
                     anyhow::bail!("console.tls_cert 文件不存在: {c}");
                 }
-                if !std::path::Path::new(k).is_file() {
+                if !Path::new(k).is_file() {
                     anyhow::bail!("console.tls_key 文件不存在: {k}");
                 }
             }
@@ -843,6 +845,7 @@ impl GatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn cfg_with_port(port: u16) -> GatewayConfig {
         GatewayConfig {
@@ -1129,11 +1132,11 @@ mod tests {
         cfg.discovery = vec![
             DiscoveryConfig::Static {
                 id: "".to_string(),
-                services: std::collections::HashMap::from([("svc".to_string(), vec![])]),
+                services: HashMap::from([("svc".to_string(), vec![])]),
             },
             DiscoveryConfig::Static {
                 id: "".to_string(),
-                services: std::collections::HashMap::from([("svc".to_string(), vec![])]),
+                services: HashMap::from([("svc".to_string(), vec![])]),
             },
         ];
         let err = cfg.validate().expect_err("重复发现源 id 应校验失败");
@@ -1149,7 +1152,7 @@ mod tests {
         let mut cfg = cfg_with_port(8000);
         cfg.discovery = vec![DiscoveryConfig::Static {
             id: "".to_string(),
-            services: std::collections::HashMap::from([("svc".to_string(), vec![])]),
+            services: HashMap::from([("svc".to_string(), vec![])]),
         }];
         assert!(cfg.validate().is_ok(), "合法 discovery 段应通过校验");
     }

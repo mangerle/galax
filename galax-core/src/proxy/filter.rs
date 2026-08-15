@@ -1,11 +1,11 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{debug, error, info};
-use pingora::http::ResponseHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 
-use galax_plugin::{GatewayCtx, GatewayPlugin};
+use galax_plugin::{GatewayCtx, GatewayPlugin, PluginAction};
 use galax_router::UpstreamTarget;
 
 use super::timeout::{record_request, rewrite_path};
@@ -44,7 +44,7 @@ impl Gateway {
         _session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
-        ctx.request_start = Some(std::time::Instant::now());
+        ctx.request_start = Some(Instant::now());
         metrics::ACTIVE_REQUESTS.inc();
         Ok(())
     }
@@ -214,8 +214,8 @@ impl Gateway {
     ) -> pingora::Result<bool> {
         for plugin in plugins.iter() {
             match plugin.request_filter(session, ctx).await {
-                Ok(galax_plugin::PluginAction::Continue) => {}
-                Ok(galax_plugin::PluginAction::ShortCircuit {
+                Ok(PluginAction::Continue) => {}
+                Ok(PluginAction::ShortCircuit {
                     status,
                     body,
                     headers,
@@ -319,8 +319,8 @@ impl Gateway {
                         .request_body_filter(session, body, end_of_stream, ctx)
                         .await
                     {
-                        Ok(galax_plugin::PluginAction::Continue) => {}
-                        Ok(galax_plugin::PluginAction::ShortCircuit {
+                        Ok(PluginAction::Continue) => {}
+                        Ok(PluginAction::ShortCircuit {
                             status,
                             body: sc_body,
                             headers,
@@ -359,7 +359,7 @@ impl Gateway {
         // 「即将发往上游」的时刻:熔断器等插件的"慢调用"耗时以此为准,剔除
         // 客户端上传请求体(慢客户端大 body 上传不再误判为慢调用)。
         if end_of_stream {
-            ctx.upstream_start = Some(std::time::Instant::now());
+            ctx.upstream_start = Some(Instant::now());
         }
         Ok(())
     }
@@ -367,7 +367,7 @@ impl Gateway {
     pub(crate) async fn handle_upstream_request_filter(
         &self,
         _session: &mut Session,
-        upstream_request: &mut pingora::http::RequestHeader,
+        upstream_request: &mut RequestHeader,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
         // DNS 发现源:用实例 metadata 中的真实域名重写 Host 头,
@@ -398,8 +398,8 @@ impl Gateway {
             if let Some(plugins) = plugins {
                 for plugin in plugins.iter() {
                     match plugin.response_body_filter(session, body, end_of_stream, ctx) {
-                        Ok(galax_plugin::PluginAction::Continue) => {}
-                        Ok(galax_plugin::PluginAction::ShortCircuit { .. }) => {
+                        Ok(PluginAction::Continue) => {}
+                        Ok(PluginAction::ShortCircuit { .. }) => {
                             *body = None;
                             ctx.short_circuited = true;
                             // 响应体超限截断同样补记短路指标与请求计数(见 record_plugin_short_circuit)

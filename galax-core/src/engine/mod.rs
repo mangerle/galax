@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
@@ -130,7 +131,7 @@ impl Gateway {
 
         let dns_cache = mini_moka::sync::Cache::builder()
             .max_capacity(1024)
-            .time_to_live(std::time::Duration::from_secs(30))
+            .time_to_live(Duration::from_secs(30))
             .build();
 
         let gw = Self {
