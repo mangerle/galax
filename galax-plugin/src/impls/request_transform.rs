@@ -88,6 +88,10 @@ impl GatewayPlugin for RequestTransformPlugin {
             return Ok(PluginAction::Continue);
         }
 
+        // 移除原始 Content-Length，因为转换后请求体长度可能改变
+        let req_header_mut = session.req_header_mut();
+        let _ = req_header_mut.remove_header(http::header::CONTENT_LENGTH.as_str());
+
         let state = RequestTransformState {
             body_buffer: Vec::new(),
             skipped: false,

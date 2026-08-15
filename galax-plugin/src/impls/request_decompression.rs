@@ -196,8 +196,9 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             });
         }
 
-        // 移除下游发送的 Content-Encoding 头（因为解压后不再是压缩格式）
+        // 移除下游发送的 Content-Encoding 与 Content-Length 头（解压后格式与体积均改变）
         let _ = req_header.remove_header(http::header::CONTENT_ENCODING.as_str());
+        let _ = req_header.remove_header(http::header::CONTENT_LENGTH.as_str());
 
         ctx.set_state(RequestDecompressState {
             algo,
