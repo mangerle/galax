@@ -166,14 +166,14 @@ impl ApiSignaturePlugin {
     /// 而非「同毫秒并发重复」。
     fn check_and_record_replay(&self, key: &str, now: Instant) -> bool {
         if let Some(seen) = self.replay_cache.get(key) {
-            if now.duration_since(seen.value().first_seen) < self.replay_ttl {
+            if now.saturating_duration_since(seen.value().first_seen) < self.replay_ttl {
                 return true;
             }
         }
         if self.replay_cache.len() >= REPLAY_CACHE_LIMIT {
             // 超限先清理过期条目
             self.replay_cache
-                .retain(|_, e| now.duration_since(e.first_seen) < self.replay_ttl);
+                .retain(|_, e| now.saturating_duration_since(e.first_seen) < self.replay_ttl);
             if self.replay_cache.len() >= REPLAY_CACHE_LIMIT {
                 // 仍满:按首见时间淘汰最旧的一批(有界保护)
                 self.evict_oldest_replay();

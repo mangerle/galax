@@ -79,7 +79,7 @@ impl RateLimiter for SlidingWindowLimiter {
     fn try_acquire(&self) -> RateLimitDecision {
         let mut state = self.state.lock();
         let now = Instant::now();
-        let elapsed_ms = now.duration_since(state.start_time).as_millis() as u64;
+        let elapsed_ms = now.saturating_duration_since(state.start_time).as_millis() as u64;
 
         // 计算当前请求落在哪个全局子桶 ID 上
         let current_bucket_id = elapsed_ms / self.bucket_width_ms;

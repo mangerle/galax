@@ -176,7 +176,7 @@ impl RateLimitPlugin {
             // 降频闸门:未到最小间隔直接跳过。last_evict 仅存 Instant 且单调
             // 递增(每次写入均为当前时刻),duration_since 不会下溢。
             let mut last = self.last_evict.lock();
-            if last.is_some_and(|t| now.duration_since(t) < EVICT_MIN_INTERVAL) {
+            if last.is_some_and(|t| now.saturating_duration_since(t) < EVICT_MIN_INTERVAL) {
                 return;
             }
             *last = Some(now);

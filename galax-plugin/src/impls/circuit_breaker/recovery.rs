@@ -26,7 +26,7 @@ impl RecoveryManager {
 
     pub fn check_cooldown(&self, now: Instant) -> bool {
         if let Some(open_time) = self.open_since {
-            now.duration_since(open_time) >= self.wait_duration
+            now.saturating_duration_since(open_time) >= self.wait_duration
         } else {
             false
         }
@@ -35,7 +35,7 @@ impl RecoveryManager {
     pub fn check_probe_timeout(&self, now: Instant) -> bool {
         if self.probe_in_flight {
             if let Some(started) = self.probe_started_at {
-                return now.duration_since(started) >= self.probe_timeout;
+                return now.saturating_duration_since(started) >= self.probe_timeout;
             }
         }
         false

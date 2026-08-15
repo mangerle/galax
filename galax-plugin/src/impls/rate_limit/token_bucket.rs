@@ -50,7 +50,9 @@ impl RateLimiter for TokenBucketLimiter {
         let now = Instant::now();
 
         // 1. 懒补充:按距上次补充的流逝时间,线性补充令牌,上限不超过容量
-        let elapsed = now.duration_since(state.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(state.last_refill)
+            .as_secs_f64();
         state.tokens = (state.tokens + elapsed * self.refill_per_sec).min(self.capacity as f64);
         state.last_refill = now;
 
