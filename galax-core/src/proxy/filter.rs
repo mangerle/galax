@@ -368,11 +368,21 @@ impl Gateway {
                             return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }
                         Err(e) => {
-                            log::warn!(
-                                "插件 [name={}] 执行 request_body_filter 失败: {:?}",
+                            log::error!(
+                                "插件 [name={}] 执行 request_body_filter 异常: {:?}",
                                 plugin.name(),
                                 e
-                            )
+                            );
+                            ctx.short_circuited = true;
+                            record_plugin_short_circuit(ctx, session, plugin.as_ref(), 500);
+                            let err_json = GatewayErrorResponse::new_json(
+                                None,
+                                "Internal Server Error",
+                                "网关内部插件请求体处理失败",
+                            );
+                            let _ = respond_short_circuit(session, 500, &err_json, None).await;
+                            *body = None;
+                            return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }
                     }
                 }
