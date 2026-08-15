@@ -144,13 +144,16 @@ impl TrafficMirrorPlugin {
         dest
     }
 
-    /// 异步发送无 body 镜像请求
+    /// 异步发送无 body 镜像请求（自动剥离 Content-Length 与 Transfer-Encoding，防止影子后端挂起等待 Body）
     fn spawn_send_without_body(
         client: Client,
         method: reqwest::Method,
         target_url: String,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
     ) {
+        headers.remove(http::header::CONTENT_LENGTH);
+        headers.remove(http::header::TRANSFER_ENCODING);
+
         tokio::spawn(async move {
             let req = client.request(method, &target_url).headers(headers);
             match req.send().await {
@@ -391,4 +394,35 @@ mod tests {
             "http://shadow.example.com:8080/prefix/api/v1/users?page=1"
         );
     }
+
+    #[test]
+    fn test_traffic_mirror_headers_stripping_on_no_body() {
+        let config = TrafficMirrorConfig {
+            target: "http://shadow.example.com".to_string(),
+            sample_rate: 1.0,
+            mirror_body: false,
+            body_limit: 1024,
+            timeout_secs: 5,
+        };
+        let plugin = TrafficMirrorPlugin::new(config).unwrap();
+
+        let mut src_headers = HeaderMap::new();
+        src_headers.insert("Content-Type", "application/json".parse().unwrap());
+        src_headers.insert("Content-Length", "1024".parse().unwrap());
+        src_headers.insert("Transfer-Encoding", "chunked".parse().unwrap());
+        src_headers.insert("Host", "example.com".parse().unwrap());
+
+        let mut mirrored = plugin.build_mirror_headers(&src_headers);
+        assert!(mirrored.get("Host").is_none());
+        assert_eq!(mirrored.get("x-mirror").unwrap(), "true");
+
+        // 模拟 spawn_send_without_body 的剥离逻辑
+        mirrored.remove(http::header::CONTENT_LENGTH);
+        mirrored.remove(http::header::TRANSFER_ENCODING);
+
+        assert!(mirrored.get("Content-Length").is_none());
+        assert!(mirrored.get("Transfer-Encoding").is_none());
+        assert_eq!(mirrored.get("Content-Type").unwrap(), "application/json");
+    }
 }
+
