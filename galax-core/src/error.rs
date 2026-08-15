@@ -70,10 +70,10 @@ pub async fn respond_short_circuit(
     }
 
     // 优先使用插件显式指定的 Content-Type(如 Mock 的 text/html、ResponseCache 的原上游类型);
-    // 仅在未指定且非 204 No Content 时才默认回退到 application/json
+    // 仅在未指定且具有响应体(非 204 No Content / 304 Not Modified / 205 Reset Content 且 body 非空)时才默认回退到 application/json
     if let Some(ct) = custom_content_type {
         let _ = resp.insert_header("Content-Type", ct);
-    } else if status != 204 {
+    } else if status != 204 && status != 304 && status != 205 && !body_bytes.is_empty() {
         let _ = resp.insert_header("Content-Type", "application/json");
     }
 

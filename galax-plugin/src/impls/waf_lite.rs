@@ -148,6 +148,20 @@ impl WafLitePlugin {
             None
         }
     }
+
+    /// 对输入文本进行检测，若包含 '%' 或 '+' 则自动追加 URL 解码规范化检测 (Fast-Path 避免无编码时的多余分配)
+    fn inspect_normalized(&self, text: &str) -> Option<WafRule> {
+        if let Some(rule) = self.inspect_text(text) {
+            return Some(rule);
+        }
+        if text.contains('%') || text.contains('+') {
+            let decoded = percent_decode(text);
+            if decoded != text {
+                return self.inspect_text(&decoded);
+            }
+        }
+        None
+    }
 }
 
 #[async_trait]
@@ -163,13 +177,9 @@ impl GatewayPlugin for WafLitePlugin {
     ) -> anyhow::Result<PluginAction> {
         let req_header = session.req_header();
 
-        // 1. 扫描 URI 路径(原始 + URL 解码输入规范化，防御 %2e%2e 等编码绕过)
+        // 1. 扫描 URI 路径(原始 + 快速判定 URL 解码输入规范化，防御 %2e%2e 等编码绕过)
         let raw_path = req_header.uri.path();
-        let decoded_path = percent_decode(raw_path);
-        if let Some(rule) = self
-            .inspect_text(raw_path)
-            .or_else(|| self.inspect_text(&decoded_path))
-        {
+        if let Some(rule) = self.inspect_normalized(raw_path) {
             log::warn!(
                 "WafLite 触发规则 [{}] 于 URI 路径: {}, mode={:?}",
                 rule.name(),
@@ -185,13 +195,9 @@ impl GatewayPlugin for WafLitePlugin {
             }
         }
 
-        // 2. 扫描 Query 参数(原始 + URL 解码输入规范化，防御 %3Cscript%3E 等编码绕过)
+        // 2. 扫描 Query 参数(原始 + 快速判定 URL 解码输入规范化，防御 %3Cscript%3E 等编码绕过)
         if let Some(query) = req_header.uri.query() {
-            let decoded_query = percent_decode(query);
-            if let Some(rule) = self
-                .inspect_text(query)
-                .or_else(|| self.inspect_text(&decoded_query))
-            {
+            if let Some(rule) = self.inspect_normalized(query) {
                 log::warn!(
                     "WafLite 触发规则 [{}] 于 Query 参数: {}, mode={:?}",
                     rule.name(),
@@ -208,11 +214,11 @@ impl GatewayPlugin for WafLitePlugin {
             }
         }
 
-        // 3. 扫描请求头
+        // 3. 扫描请求头(包含 Referer/User-Agent 等可能携带 URL 编码载荷的请求头)
         for (name, value) in req_header.headers.iter() {
             // 跳过 Cookie 等高频长字符串，或者只扫描头值
             if let Ok(v_str) = value.to_str() {
-                if let Some(rule) = self.inspect_text(v_str) {
+                if let Some(rule) = self.inspect_normalized(v_str) {
                     log::warn!(
                         "WafLite 触发规则 [{}] 于 Header [{}]: {}, mode={:?}",
                         rule.name(),
@@ -409,10 +415,6 @@ mod tests {
     /// 回归:URL 编码的 Payload 在经过规范化解码后必须被正确识别拦截(防编码绕过)。
     #[test]
     fn test_waf_lite_detect_encoded_payloads() {
-        let decoded_xss = percent_decode("%3Cscript%3Ealert(1)%3C/script%3E");
-        let decoded_sqli = percent_decode("1%20union%20select%20*%20from%20users");
-        let decoded_traversal = percent_decode("%2E%2E%2F%2E%2E%2Fetc%2Fpasswd");
-
         let plugin = WafLitePlugin::new(WafLiteConfig {
             rules: vec![
                 WafRule::Xss,
@@ -426,14 +428,22 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(plugin.inspect_text(&decoded_xss), Some(WafRule::Xss));
+        // 包含 URL 编码的 Payload 经 inspect_normalized 自动解码识别
         assert_eq!(
-            plugin.inspect_text(&decoded_sqli),
+            plugin.inspect_normalized("%3Cscript%3Ealert(1)%3C/script%3E"),
+            Some(WafRule::Xss)
+        );
+        assert_eq!(
+            plugin.inspect_normalized("1%20union%20select%20*%20from%20users"),
             Some(WafRule::SqlInjection)
         );
         assert_eq!(
-            plugin.inspect_text(&decoded_traversal),
+            plugin.inspect_normalized("%2E%2E%2F%2E%2E%2Fetc%2Fpasswd"),
             Some(WafRule::PathTraversal)
         );
+
+        // 普通未编码安全字符串快速放行
+        assert!(plugin.inspect_normalized("/api/v1/user/info").is_none());
+        assert!(plugin.inspect_normalized("Hello World").is_none());
     }
 }
