@@ -113,11 +113,8 @@ mod tests {
 
     #[test]
     fn test_gateway_error_response_json() {
-        let json_str = GatewayErrorResponse::new_json(
-            Some("UNAUTHORIZED"),
-            "Unauthorized",
-            "Missing token",
-        );
+        let json_str =
+            GatewayErrorResponse::new_json(Some("UNAUTHORIZED"), "Unauthorized", "Missing token");
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["code"], "UNAUTHORIZED");
         assert_eq!(parsed["error"], "Unauthorized");
@@ -139,4 +136,3 @@ mod tests {
         assert!(res_304.is_ok());
     }
 }
-

@@ -104,10 +104,7 @@ impl GatewayPlugin for RequestTransformPlugin {
                 return Ok(PluginAction::reject(
                     413,
                     "Payload Too Large",
-                    &format!(
-                        "请求体大小超出限制，最大允许 {} 字节",
-                        self.max_body_size
-                    ),
+                    &format!("请求体大小超出限制，最大允许 {} 字节", self.max_body_size),
                 ));
             }
         }
@@ -141,10 +138,7 @@ impl GatewayPlugin for RequestTransformPlugin {
                 // 中间块扣留等待完整接收后转换
                 Ok(PluginAction::Continue)
             }
-            BufferResult::Exceeded {
-                current_len,
-                limit,
-            } => {
+            BufferResult::Exceeded { current_len, limit } => {
                 log::warn!(
                     "RequestTransform: 请求体大小 [{}] 超出 max_body_size [{}], 触发拒绝",
                     current_len,
@@ -297,4 +291,3 @@ mod tests {
         }
     }
 }
-

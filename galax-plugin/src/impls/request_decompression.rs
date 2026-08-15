@@ -113,10 +113,15 @@ impl RequestDecompressionPlugin {
                         Ok(n) => {
                             total_read += n;
                             if total_read > self.max_decompressed_size {
-                                return Err("解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)");
+                                return Err(
+                                    "解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)",
+                                );
                             }
-                            if total_read > input.len().saturating_mul(self.max_decompression_ratio) {
-                                return Err("解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)");
+                            if total_read > input.len().saturating_mul(self.max_decompression_ratio)
+                            {
+                                return Err(
+                                    "解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)",
+                                );
                             }
                             output.extend_from_slice(&buf[..n]);
                         }
@@ -135,10 +140,15 @@ impl RequestDecompressionPlugin {
                         Ok(n) => {
                             total_read += n;
                             if total_read > self.max_decompressed_size {
-                                return Err("解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)");
+                                return Err(
+                                    "解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)",
+                                );
                             }
-                            if total_read > input.len().saturating_mul(self.max_decompression_ratio) {
-                                return Err("解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)");
+                            if total_read > input.len().saturating_mul(self.max_decompression_ratio)
+                            {
+                                return Err(
+                                    "解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)",
+                                );
                             }
                             output.extend_from_slice(&buf[..n]);
                         }
@@ -160,10 +170,15 @@ impl RequestDecompressionPlugin {
                         Ok(n) => {
                             total_read += n;
                             if total_read > self.max_decompressed_size {
-                                return Err("解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)");
+                                return Err(
+                                    "解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)",
+                                );
                             }
-                            if total_read > input.len().saturating_mul(self.max_decompression_ratio) {
-                                return Err("解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)");
+                            if total_read > input.len().saturating_mul(self.max_decompression_ratio)
+                            {
+                                return Err(
+                                    "解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)",
+                                );
                             }
                             output.extend_from_slice(&buf[..n]);
                         }
@@ -260,10 +275,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                 // 扣住中间分块等待全部接收后解压
                 Ok(PluginAction::Continue)
             }
-            BufferResult::Exceeded {
-                current_len,
-                limit,
-            } => {
+            BufferResult::Exceeded { current_len, limit } => {
                 log::warn!(
                     "RequestDecompression: 压缩请求体累计大小 [{}] 超出上限 [{}], 触发拒绝",
                     current_len,
@@ -400,4 +412,3 @@ mod tests {
         }
     }
 }
-

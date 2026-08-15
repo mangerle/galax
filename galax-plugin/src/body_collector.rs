@@ -41,11 +41,7 @@ impl BodyBufferCollector {
     /// - 自动从 `body` 中 `take()` 出分块字节（使原 `*body = None`），避免数据提前泄漏；
     /// - 检查累积大小是否超过 `max_size`，超限立即标记 `exceeded` 并返回 `BufferResult::Exceeded`；
     /// - 当 `end_of_stream` 为 `true` 时，若未超限则返回完整的 `BufferResult::Completed`。
-    pub fn collect_chunk(
-        &mut self,
-        body: &mut Option<Bytes>,
-        end_of_stream: bool,
-    ) -> BufferResult {
+    pub fn collect_chunk(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> BufferResult {
         if self.exceeded {
             let current = self
                 .buffer

@@ -15,4 +15,3 @@ pub use impls::{
 };
 
 pub use traits::{GatewayPlugin, PluginAction, PluginCreator};
-
