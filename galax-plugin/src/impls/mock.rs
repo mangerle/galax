@@ -55,9 +55,8 @@ impl MockDelay {
 
 pub struct MockPlugin {
     status: u16,
-    /// Arc<str>:配置期静态 body(可能达 MB 级),短路路径 Arc clone 零拷贝;
-    /// 旧实现每请求 to_string/clone 整份字符串。
-    body: Arc<str>,
+    /// Bytes: 配置期静态 body(可能达 MB 级), 短路路径 Bytes clone 零拷贝;
+    body: bytes::Bytes,
     /// 已合并 content_type 的最终响应头表(content_type 作为默认,headers 中的同名键优先)
     headers: HashMap<String, String>,
     delay: Option<MockDelay>,
@@ -106,7 +105,7 @@ impl MockPlugin {
 
         Ok(Self {
             status,
-            body: Arc::from(config.body),
+            body: bytes::Bytes::from(config.body),
             headers,
             delay: config.delay,
         })
@@ -133,7 +132,7 @@ impl GatewayPlugin for MockPlugin {
 
         Ok(PluginAction::ShortCircuit {
             status: self.status,
-            body: self.body.clone(), // Arc clone 零拷贝
+            body: self.body.clone(), // Bytes clone 零拷贝
             headers: Some(self.headers.clone()),
         })
     }
@@ -161,7 +160,7 @@ mod tests {
         let config: MockConfig = serde_json::from_str(r#"{"body":"hi"}"#).unwrap();
         let plugin = MockPlugin::new(config).unwrap();
         assert_eq!(plugin.status, 200);
-        assert_eq!(&*plugin.body, "hi");
+        assert_eq!(plugin.body.as_ref(), b"hi");
         assert_eq!(
             plugin.headers.get("Content-Type").unwrap(),
             "application/json"

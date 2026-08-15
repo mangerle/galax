@@ -40,7 +40,7 @@ impl GatewayPlugin for RedirectPlugin {
 
         Ok(PluginAction::ShortCircuit {
             status: self.status,
-            body: Arc::from(""),
+            body: bytes::Bytes::new(),
             headers: Some(self.precompiled_headers.clone()),
         })
     }

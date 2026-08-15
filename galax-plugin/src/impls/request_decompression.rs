@@ -175,8 +175,8 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             );
             return Ok(PluginAction::ShortCircuit {
                 status: 415,
-                body: Arc::from(
-                    r#"{"code":415,"message":"Unsupported Media Type: unknown Content-Encoding"}"#,
+                body: bytes::Bytes::from_static(
+                    b"{\"code\":415,\"message\":\"Unsupported Media Type: unknown Content-Encoding\"}",
                 ),
                 headers: None,
             });
@@ -189,8 +189,8 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             );
             return Ok(PluginAction::ShortCircuit {
                 status: 415,
-                body: Arc::from(
-                    r#"{"code":415,"message":"Unsupported Media Type: Content-Encoding not allowed"}"#,
+                body: bytes::Bytes::from_static(
+                    b"{\"code\":415,\"message\":\"Unsupported Media Type: Content-Encoding not allowed\"}",
                 ),
                 headers: None,
             });
@@ -199,10 +199,10 @@ impl GatewayPlugin for RequestDecompressionPlugin {
         // 移除下游发送的 Content-Encoding 头（因为解压后不再是压缩格式）
         let _ = req_header.remove_header(http::header::CONTENT_ENCODING.as_str());
 
-        ctx.protocol_state = Some(Box::new(RequestDecompressState {
+        ctx.set_state(RequestDecompressState {
             algo,
             compressed_buffer: Vec::new(),
-        }));
+        });
 
         Ok(PluginAction::Continue)
     }
@@ -214,11 +214,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let Some(state_any) = &mut ctx.protocol_state else {
-            return Ok(PluginAction::Continue);
-        };
-
-        let Some(state) = state_any.downcast_mut::<RequestDecompressState>() else {
+        let Some(state) = ctx.get_state_mut::<RequestDecompressState>() else {
             return Ok(PluginAction::Continue);
         };
 
@@ -245,7 +241,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                     });
                     return Ok(PluginAction::ShortCircuit {
                         status: 413,
-                        body: Arc::from(err_json.to_string().as_str()),
+                        body: bytes::Bytes::from(err_json.to_string()),
                         headers: None,
                     });
                 }

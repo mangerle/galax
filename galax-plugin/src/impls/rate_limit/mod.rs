@@ -120,9 +120,8 @@ pub struct RateLimitPlugin {
     key_spec: Option<KeySpec>,
     /// 被限流时返回的状态码。
     rejected_status: u16,
-    /// 被限流时返回的响应体(构建期预构建为 Arc<str>,拒绝路径共享只读
-    /// 配置,仅按需 to_string,不再持有整份 String 字段)。
-    rejected_message: Arc<str>,
+    /// 被限流时返回的响应体(构建期预构建为 Bytes, 拒绝路径共享只读配置，零拷贝)。
+    rejected_message: bytes::Bytes,
     /// key → 限流条目并发分片映射 (DashMap)。实现零全局写锁的高并发查找与分片隔离。
     entries: DashMap<String, Entry>,
     /// 上次空闲清理的时刻(驱逐降频用,见 [`Self::evict_idle`])。
@@ -364,7 +363,7 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
             template,
             key_spec: config.key,
             rejected_status: config.rejected_status,
-            rejected_message: Arc::from(config.rejected_message),
+            rejected_message: bytes::Bytes::from(config.rejected_message),
             entries: DashMap::new(),
             last_evict: parking_lot::Mutex::new(None),
         }))
@@ -471,7 +470,7 @@ mod tests {
             template: Arc::new(TokenBucketLimiter::new(10, 1.0)),
             key_spec: None,
             rejected_status: 429,
-            rejected_message: Arc::from("x"),
+            rejected_message: bytes::Bytes::from_static(b"x"),
             entries: DashMap::new(),
             last_evict: parking_lot::Mutex::new(None),
         };

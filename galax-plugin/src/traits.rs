@@ -16,10 +16,9 @@ pub enum PluginAction {
     /// 主动短路拦截请求，并声明需要的状态码、响应体和可选的自定义响应头。
     ShortCircuit {
         status: u16,
-        /// 响应体。`Arc<str>` 而非 `String`:配置态静态响应体(mock 的 MB 级
-        /// body、限流/熔断的固定文案)在插件构造期定型,短路路径 Arc clone
-        /// 零拷贝;动态响应体(reject 的 JSON 错误)构建期一次分配。
-        body: Arc<str>,
+        /// 响应体。使用 `Bytes` 支持文本及二进制流(如 gzip 缓存、图片、mock)，
+        /// clone 为引用计数浅拷贝，零内存复制开销。
+        body: Bytes,
         headers: Option<HashMap<String, String>>,
     },
 }
@@ -40,7 +39,7 @@ impl PluginAction {
             .unwrap_or_else(|_| r#"{"error":"Internal Server Error","message":""}"#.to_string());
         Self::ShortCircuit {
             status,
-            body: body.into(),
+            body: Bytes::from(body),
             headers: None,
         }
     }

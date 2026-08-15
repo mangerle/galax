@@ -237,7 +237,7 @@ impl GatewayPlugin for FaultInjectionPlugin {
 
                 return Ok(PluginAction::ShortCircuit {
                     status: abort.status,
-                    body: body.into(),
+                    body: bytes::Bytes::from(body),
                     headers: Some(headers),
                 });
             }

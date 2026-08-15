@@ -228,7 +228,7 @@ impl GatewayPlugin for ResponseCachePlugin {
                                 headers_map.insert("X-Cache".to_string(), "HIT".to_string());
                                 return Ok(PluginAction::ShortCircuit {
                                     status: 304,
-                                    body: Arc::from(""),
+                                    body: Bytes::new(),
                                     headers: Some(headers_map),
                                 });
                             }
@@ -246,7 +246,7 @@ impl GatewayPlugin for ResponseCachePlugin {
                                 headers_map.insert("X-Cache".to_string(), "HIT".to_string());
                                 return Ok(PluginAction::ShortCircuit {
                                     status: 304,
-                                    body: Arc::from(""),
+                                    body: Bytes::new(),
                                     headers: Some(headers_map),
                                 });
                             }
@@ -254,7 +254,7 @@ impl GatewayPlugin for ResponseCachePlugin {
                     }
                 }
 
-                // 3.2 正常缓存命中返回
+                // 3.2 正常缓存命中返回(直接复用 Bytes，支持文本及图片/Gzip等二进制数据)
                 let mut headers_map = HashMap::new();
                 for (k, v) in &entry.headers {
                     headers_map.insert(k.clone(), v.clone());
@@ -262,18 +262,9 @@ impl GatewayPlugin for ResponseCachePlugin {
                 headers_map.insert("Age".to_string(), age_secs.to_string());
                 headers_map.insert("X-Cache".to_string(), "HIT".to_string());
 
-                let body_str = match std::str::from_utf8(&entry.body) {
-                    Ok(s) => Arc::from(s),
-                    Err(_) => {
-                        // 若为二进制 body，使用 latin1/safe 转换或直接构造
-                        let s: String = entry.body.iter().map(|&b| b as char).collect();
-                        Arc::from(s.as_str())
-                    }
-                };
-
                 return Ok(PluginAction::ShortCircuit {
                     status: entry.status,
-                    body: body_str,
+                    body: entry.body.clone(),
                     headers: Some(headers_map),
                 });
             }
@@ -291,7 +282,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             max_body_size: self.max_body_size,
             skip: false,
         };
-        ctx.protocol_state = Some(Box::new(state));
+        ctx.set_state(state);
 
         Ok(PluginAction::Continue)
     }
@@ -309,10 +300,8 @@ impl GatewayPlugin for ResponseCachePlugin {
 
         // 检查状态码是否允许缓存
         if !self.cacheable_status.contains(&status) {
-            if let Some(state_any) = &mut ctx.protocol_state {
-                if let Some(state) = state_any.downcast_mut::<PendingCacheState>() {
-                    state.skip = true;
-                }
+            if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
+                state.skip = true;
             }
             return Ok(());
         }
@@ -325,10 +314,8 @@ impl GatewayPlugin for ResponseCachePlugin {
 
         let (cacheable, ttl) = Self::parse_cache_control(cc_val, self.default_ttl_secs);
         if !cacheable || ttl.is_zero() {
-            if let Some(state_any) = &mut ctx.protocol_state {
-                if let Some(state) = state_any.downcast_mut::<PendingCacheState>() {
-                    state.skip = true;
-                }
+            if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
+                state.skip = true;
             }
             return Ok(());
         }
@@ -361,14 +348,12 @@ impl GatewayPlugin for ResponseCachePlugin {
             }
         }
 
-        if let Some(state_any) = &mut ctx.protocol_state {
-            if let Some(state) = state_any.downcast_mut::<PendingCacheState>() {
-                state.status = status;
-                state.headers = headers;
-                state.etag = etag;
-                state.last_modified = last_modified;
-                state.ttl = ttl;
-            }
+        if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
+            state.status = status;
+            state.headers = headers;
+            state.etag = etag;
+            state.last_modified = last_modified;
+            state.ttl = ttl;
         }
 
         Ok(())
@@ -381,11 +366,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let Some(state_any) = &mut ctx.protocol_state else {
-            return Ok(PluginAction::Continue);
-        };
-
-        let Some(state) = state_any.downcast_mut::<PendingCacheState>() else {
+        let Some(state) = ctx.get_state_mut::<PendingCacheState>() else {
             return Ok(PluginAction::Continue);
         };
 

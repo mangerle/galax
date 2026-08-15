@@ -45,8 +45,9 @@ pub struct GatewayCtx {
     /// 在 `response_filter` 收到 `101` 后置 true,`logging` 阶段据此 dec,保证 inc/dec 精确配对。
     pub has_incremented_ws_active: bool,
 
-    /// 通用协议扩展状态(如 MCP 传输状态)。在网关转发链各切面间解耦传递。
-    pub protocol_state: Option<Box<dyn std::any::Any + Send + Sync>>,
+    /// 通用协议/流式插件扩展状态(如 MCP 传输状态、WafLite 缓冲、Compression 压缩器等)。
+    /// 基于 TypeId 隔离各插件的私有上下文，支持多流式插件在同一请求链条中安全共存，彻底解决单槽覆盖缺陷。
+    pub protocol_states: std::collections::HashMap<std::any::TypeId, Box<dyn std::any::Any + Send + Sync>>,
     /// 已读取的下游请求体字节数(请求级),供 body 大小限制插件在
     /// [`request_body_filter`](GatewayPlugin::request_body_filter) 流式累计。
     pub request_body_bytes: u64,
@@ -99,6 +100,40 @@ pub struct GatewayCtx {
 }
 
 impl GatewayCtx {
+    /// 存入指定类型的扩展状态(按 TypeId 隔离,互不覆盖)
+    pub fn set_state<T: std::any::Any + Send + Sync>(&mut self, state: T) {
+        self.protocol_states
+            .insert(std::any::TypeId::of::<T>(), Box::new(state));
+    }
+
+    /// 获取指定类型的扩展状态不可变引用
+    pub fn get_state<T: std::any::Any + Send + Sync>(&self) -> Option<&T> {
+        self.protocol_states
+            .get(&std::any::TypeId::of::<T>())
+            .and_then(|b| b.downcast_ref::<T>())
+    }
+
+    /// 获取指定类型的扩展状态可变引用
+    pub fn get_state_mut<T: std::any::Any + Send + Sync>(&mut self) -> Option<&mut T> {
+        self.protocol_states
+            .get_mut(&std::any::TypeId::of::<T>())
+            .and_then(|b| b.downcast_mut::<T>())
+    }
+
+    /// 取出并移除指定类型的扩展状态
+    pub fn take_state<T: std::any::Any + Send + Sync>(&mut self) -> Option<T> {
+        self.protocol_states
+            .remove(&std::any::TypeId::of::<T>())
+            .and_then(|b| b.downcast::<T>().ok())
+            .map(|b| *b)
+    }
+
+    /// 检查是否存在指定类型的扩展状态
+    pub fn has_state<T: std::any::Any + Send + Sync>(&self) -> bool {
+        self.protocol_states
+            .contains_key(&std::any::TypeId::of::<T>())
+    }
+
     /// 返回当前请求的路由 ID,未匹配路由时返回 `"unmatched"`。
     /// 供指标标签统一提取,避免多处重复 `matched_route.as_ref().map(...)` 样板。
     pub fn route_id(&self) -> &str {

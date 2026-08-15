@@ -146,7 +146,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
             buffer: Vec::new(),
             skipped: false,
         };
-        ctx.protocol_state = Some(Box::new(state));
+        ctx.set_state(state);
 
         Ok(PluginAction::Continue)
     }
@@ -158,11 +158,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let Some(state_any) = &mut ctx.protocol_state else {
-            return Ok(PluginAction::Continue);
-        };
-
-        let Some(state) = state_any.downcast_mut::<ValidatorState>() else {
+        let Some(state) = ctx.get_state_mut::<ValidatorState>() else {
             return Ok(PluginAction::Continue);
         };
 
@@ -246,7 +242,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
 
                     return Ok(PluginAction::ShortCircuit {
                         status: self.reject_status,
-                        body: body_str.into(),
+                        body: bytes::Bytes::from(body_str),
                         headers: None,
                     });
                 } else {

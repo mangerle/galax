@@ -183,7 +183,7 @@ impl BasicAuthPlugin {
 
         PluginAction::ShortCircuit {
             status: 401,
-            body: body.into(),
+            body: bytes::Bytes::from(body),
             headers: Some(headers),
         }
     }

@@ -33,26 +33,27 @@ impl GatewayErrorResponse {
     }
 }
 
-/// 统一的短路响应函数，支持携带自定义响应头，确保连接安全关闭。
+/// 统一的短路响应函数，支持携带自定义响应头与二进制/文本响应体，确保连接安全关闭。
 pub async fn respond_short_circuit(
     session: &mut Session,
     status: u16,
-    msg: &str,
+    body: impl AsRef<[u8]>,
     headers: Option<HashMap<String, String>>,
 ) -> anyhow::Result<()> {
+    let body_bytes = body.as_ref();
     let mut resp = ResponseHeader::build(status, None)
         .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
 
-    // 先插自定义头,后插 Content-Length/Content-Type:后者是 body 真实长度与
-    // 类型的唯一权威,自定义头不得覆盖(否则插件传错头时产生畸形响应)。
-    // 保留字段(Content-Length/Transfer-Encoding/Content-Type)在自定义头中直接拒绝。
+    let mut custom_content_type = None;
     if let Some(h_map) = headers {
         for (k, v) in h_map {
-            if matches!(
-                k.to_ascii_lowercase().as_str(),
-                "content-length" | "transfer-encoding" | "content-type"
-            ) {
+            let k_lower = k.to_ascii_lowercase();
+            if matches!(k_lower.as_str(), "content-length" | "transfer-encoding") {
                 log::warn!("跳过保留字段自定义响应头 [{}={}](由短路响应统一生成)", k, v);
+                continue;
+            }
+            if k_lower == "content-type" {
+                custom_content_type = Some(v);
                 continue;
             }
             match (
@@ -68,9 +69,15 @@ pub async fn respond_short_circuit(
         }
     }
 
-    resp.insert_header("Content-Type", "application/json")
-        .map_err(|e| anyhow::anyhow!("插入 Content-Type 失败: {:?}", e))?;
-    resp.insert_header("Content-Length", msg.len().to_string())
+    // 优先使用插件显式指定的 Content-Type(如 Mock 的 text/html、ResponseCache 的原上游类型);
+    // 仅在未指定且非 204 No Content 时才默认回退到 application/json
+    if let Some(ct) = custom_content_type {
+        let _ = resp.insert_header("Content-Type", ct);
+    } else if status != 204 {
+        let _ = resp.insert_header("Content-Type", "application/json");
+    }
+
+    resp.insert_header("Content-Length", body_bytes.len().to_string())
         .map_err(|e| anyhow::anyhow!("插入 Content-Length 失败: {:?}", e))?;
 
     session
@@ -78,9 +85,9 @@ pub async fn respond_short_circuit(
         .await
         .map_err(|e| anyhow::anyhow!("写入响应头失败: {:?}", e))?;
 
-    let body_bytes = bytes::Bytes::copy_from_slice(msg.as_bytes());
+    let bytes = bytes::Bytes::copy_from_slice(body_bytes);
     session
-        .write_response_body(Some(body_bytes), true)
+        .write_response_body(Some(bytes), true)
         .await
         .map_err(|e| anyhow::anyhow!("写入响应体失败: {:?}", e))?;
 

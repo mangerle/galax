@@ -215,7 +215,7 @@ pub struct TimeBasedAccessPlugin {
     rules: Vec<ParsedRule>,
     tz: Tz,
     reject_status: u16,
-    reject_body: Arc<str>,
+    reject_body: bytes::Bytes,
 }
 
 impl TimeBasedAccessPlugin {
@@ -303,7 +303,7 @@ impl TimeBasedAccessPlugin {
             "code": config.reject_status,
             "message": config.reject_message,
         });
-        let reject_body = Arc::from(reject_json.to_string().as_str());
+        let reject_body = bytes::Bytes::from(reject_json.to_string());
 
         Ok(Self {
             policy: config.policy,
