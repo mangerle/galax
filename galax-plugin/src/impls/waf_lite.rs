@@ -1,3 +1,4 @@
+use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
 use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
@@ -94,9 +95,9 @@ pub struct WafLiteConfig {
     pub body_limit: usize,
 }
 
-/// 暂存在 GatewayCtx.protocol_state 中的 WAF 请求体状态
+/// 暂存在 GatewayCtx 中的 WAF 请求体状态
 struct WafBodyState {
-    buffer: Vec<u8>,
+    collector: BodyBufferCollector,
 }
 
 /// WafLite 插件：扫描常见 Web 攻击向量，拦截 SQL 注入、XSS、路径穿越等。
@@ -174,38 +175,52 @@ impl WafLitePlugin {
             return Ok(PluginAction::Continue);
         };
 
-        if let Some(chunk) = body {
-            state.buffer.extend_from_slice(chunk);
-        }
-
-        if end_of_stream {
-            if !state.buffer.is_empty() {
-                // 仅对前 body_limit 字节做 WAF 规则扫描，防止超大请求体 DoS
-                let scan_limit = state.buffer.len().min(self.body_limit);
-                let text = String::from_utf8_lossy(&state.buffer[..scan_limit]);
-                if let Some(rule) = self.inspect_normalized(&text) {
-                    log::warn!(
-                        "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
-                        rule.name(),
-                        self.mode
-                    );
-                    if self.mode == WafMode::Block {
-                        return Ok(PluginAction::reject(
-                            self.reject_status,
-                            "WAF_BLOCKED",
-                            &format!("请求体包含恶意内容被 Web 防火墙拦截: 命中 {}", rule.name()),
-                        ));
-                    }
-                }
-                // 检查通过，将收集到的完整请求体一次性放行发往上游
-                *body = Some(Bytes::from(std::mem::take(&mut state.buffer)));
+        match state.collector.collect_chunk(body, end_of_stream) {
+            BufferResult::Buffering => {
+                // 中间块暂扣（*body 已为 None），避免恶意分块提前泄漏给上游
+                Ok(PluginAction::Continue)
             }
-        } else {
-            // 未到达流末尾时暂扣数据块，防止恶意前序分块提前泄漏给上游
-            *body = None;
+            BufferResult::Exceeded {
+                current_len,
+                limit,
+            } => {
+                log::warn!(
+                    "WafLite 拦截: 请求体大小 [{}] 超出 body_limit [{}] 上限，防 DoS 拦截",
+                    current_len,
+                    limit
+                );
+                Ok(PluginAction::reject(
+                    413,
+                    "Payload Too Large",
+                    &format!("请求体大小超过安全扫描上限 ({} 字节)", limit),
+                ))
+            }
+            BufferResult::Completed(full_bytes) => {
+                if !full_bytes.is_empty() {
+                    let text = String::from_utf8_lossy(&full_bytes);
+                    if let Some(rule) = self.inspect_normalized(&text) {
+                        log::warn!(
+                            "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
+                            rule.name(),
+                            self.mode
+                        );
+                        if self.mode == WafMode::Block {
+                            return Ok(PluginAction::reject(
+                                self.reject_status,
+                                "WAF_BLOCKED",
+                                &format!(
+                                    "请求体包含恶意内容被 Web 防火墙拦截: 命中 {}",
+                                    rule.name()
+                                ),
+                            ));
+                        }
+                    }
+                    // 检查通过，将收集到的完整请求体一次性放行发往上游
+                    *body = Some(full_bytes);
+                }
+                Ok(PluginAction::Continue)
+            }
         }
-
-        Ok(PluginAction::Continue)
     }
 }
 
@@ -298,7 +313,9 @@ impl GatewayPlugin for WafLitePlugin {
                 || content_type.starts_with("video/");
 
             if !is_binary {
-                let state = WafBodyState { buffer: Vec::new() };
+                let state = WafBodyState {
+                    collector: BodyBufferCollector::new(self.body_limit),
+                };
                 ctx.set_state(state);
             }
         }
@@ -471,7 +488,9 @@ mod tests {
         .unwrap();
 
         let mut ctx = GatewayCtx::default();
-        ctx.set_state(WafBodyState { buffer: Vec::new() });
+        ctx.set_state(WafBodyState {
+            collector: BodyBufferCollector::new(1024),
+        });
 
         // 构造两个分块的恶意请求：chunk1 = "user=admin' ", chunk2 = "OR 1=1 --"
         let mut chunk1 = Some(Bytes::from_static(b"user=admin' "));
@@ -498,7 +517,9 @@ mod tests {
 
         // 测试正常分块请求完整放行
         let mut ctx_safe = GatewayCtx::default();
-        ctx_safe.set_state(WafBodyState { buffer: Vec::new() });
+        ctx_safe.set_state(WafBodyState {
+            collector: BodyBufferCollector::new(1024),
+        });
 
         let mut safe_chunk1 = Some(Bytes::from_static(b"user=alice&"));
         let act1 = plugin
@@ -517,5 +538,22 @@ mod tests {
             Some(Bytes::from_static(b"user=alice&action=login")),
             "安全请求在 end_of_stream 时必须将拼接后的完整请求体放行发往上游"
         );
+
+        // 测试超限拦截防 DoS
+        let mut ctx_overflow = GatewayCtx::default();
+        ctx_overflow.set_state(WafBodyState {
+            collector: BodyBufferCollector::new(10), // 上限 10 字节
+        });
+        let mut big_chunk = Some(Bytes::from_static(b"123456789012345"));
+        let act_overflow = plugin
+            .process_body_chunk(&mut big_chunk, false, &mut ctx_overflow)
+            .unwrap();
+        match act_overflow {
+            PluginAction::ShortCircuit { status, .. } => {
+                assert_eq!(status, 413, "超限请求必须返回 413 拦截");
+            }
+            _ => panic!("超限应当返回 ShortCircuit 413"),
+        }
     }
 }
+

@@ -1,3 +1,4 @@
+use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
 use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
@@ -63,7 +64,7 @@ pub struct RequestDecompressionConfig {
 /// 解压状态
 struct RequestDecompressState {
     algo: DecompressAlgo,
-    compressed_buffer: Vec<u8>,
+    collector: BodyBufferCollector,
 }
 
 /// 请求体解压插件：自动解压客户端压缩上传的 gzip/br/zstd 请求体，含解压炸弹防御。
@@ -99,42 +100,77 @@ impl RequestDecompressionPlugin {
         }
 
         let mut output = Vec::new();
+
         match algo {
             DecompressAlgo::Gzip => {
-                let decoder = GzDecoder::new(input);
-                // 限制最多读取 max_decompressed_size + 1 字节以判断是否超限
-                let mut take = decoder.take((self.max_decompressed_size + 1) as u64);
-                if take.read_to_end(&mut output).is_err() {
-                    return Err("Gzip 解压失败: 损坏的数据流");
+                let mut decoder = GzDecoder::new(input);
+                let mut buf = [0u8; 8192];
+                let mut total_read = 0;
+
+                loop {
+                    match decoder.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total_read += n;
+                            if total_read > self.max_decompressed_size {
+                                return Err("解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)");
+                            }
+                            if total_read > input.len().saturating_mul(self.max_decompression_ratio) {
+                                return Err("解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)");
+                            }
+                            output.extend_from_slice(&buf[..n]);
+                        }
+                        Err(_) => return Err("Gzip 解压解析失败，可能并非合法的 gzip 数据流"),
+                    }
                 }
             }
             DecompressAlgo::Brotli => {
-                let mut decompressor = brotli::Decompressor::new(input, 4096);
-                let mut take = (&mut decompressor).take((self.max_decompressed_size + 1) as u64);
-                if take.read_to_end(&mut output).is_err() {
-                    return Err("Brotli 解压失败: 损坏的数据流");
+                let mut decoder = brotli::Decompressor::new(input, 4096);
+                let mut buf = [0u8; 8192];
+                let mut total_read = 0;
+
+                loop {
+                    match decoder.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total_read += n;
+                            if total_read > self.max_decompressed_size {
+                                return Err("解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)");
+                            }
+                            if total_read > input.len().saturating_mul(self.max_decompression_ratio) {
+                                return Err("解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)");
+                            }
+                            output.extend_from_slice(&buf[..n]);
+                        }
+                        Err(_) => return Err("Brotli 解压解析失败，可能并非合法的 br 数据流"),
+                    }
                 }
             }
             DecompressAlgo::Zstd => {
-                let decoder = match zstd::Decoder::new(input) {
+                let mut decoder = match zstd::Decoder::new(input) {
                     Ok(d) => d,
-                    Err(_) => return Err("Zstd 初始化解码器失败"),
+                    Err(_) => return Err("Zstd 解压器初始化失败"),
                 };
-                let mut take = decoder.take((self.max_decompressed_size + 1) as u64);
-                if take.read_to_end(&mut output).is_err() {
-                    return Err("Zstd 解压失败: 损坏的数据流");
+                let mut buf = [0u8; 8192];
+                let mut total_read = 0;
+
+                loop {
+                    match decoder.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total_read += n;
+                            if total_read > self.max_decompressed_size {
+                                return Err("解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)");
+                            }
+                            if total_read > input.len().saturating_mul(self.max_decompression_ratio) {
+                                return Err("解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)");
+                            }
+                            output.extend_from_slice(&buf[..n]);
+                        }
+                        Err(_) => return Err("Zstd 解压解析失败，可能并非合法的 zstd 数据流"),
+                    }
                 }
             }
-        }
-
-        // 1. 检查大小上限
-        if output.len() > self.max_decompressed_size {
-            return Err("解压后请求体超出 max_decompressed_size 上限 (可能为 Zip Bomb 攻击)");
-        }
-
-        // 2. 检查膨胀比例 (当原始数据量大于 64 字节时生效，避免小报文比例失真)
-        if input.len() >= 64 && output.len() > input.len() * self.max_decompression_ratio {
-            return Err("解压膨胀比例超出 max_decompression_ratio 上限 (可能为 Zip Bomb 攻击)");
         }
 
         Ok(output)
@@ -154,13 +190,13 @@ impl GatewayPlugin for RequestDecompressionPlugin {
     ) -> anyhow::Result<PluginAction> {
         let req_header = session.req_header_mut();
 
-        // 检查 Content-Encoding
-        let encoding_header = req_header
+        // 检查 Content-Encoding 头
+        let content_encoding = req_header
             .headers
             .get(http::header::CONTENT_ENCODING)
             .and_then(|v| v.to_str().ok());
 
-        let Some(enc_str) = encoding_header else {
+        let Some(enc_str) = content_encoding else {
             return Ok(PluginAction::Continue);
         };
 
@@ -202,7 +238,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
 
         ctx.set_state(RequestDecompressState {
             algo,
-            compressed_buffer: Vec::new(),
+            collector: BodyBufferCollector::new(self.max_decompressed_size),
         });
 
         Ok(PluginAction::Continue)
@@ -219,40 +255,57 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             return Ok(PluginAction::Continue);
         };
 
-        if let Some(chunk) = body {
-            state.compressed_buffer.extend_from_slice(chunk);
-        }
-
-        if end_of_stream {
-            match self.decompress(state.algo, &state.compressed_buffer) {
-                Ok(decompressed) => {
-                    log::debug!(
-                        "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
-                        state.algo,
-                        state.compressed_buffer.len(),
-                        decompressed.len()
-                    );
-                    *body = Some(Bytes::from(decompressed));
-                }
-                Err(err_msg) => {
-                    log::warn!("RequestDecompression: 解压拦截: {}", err_msg);
-                    let err_json = serde_json::json!({
-                        "code": 413,
-                        "message": err_msg
-                    });
-                    return Ok(PluginAction::ShortCircuit {
-                        status: 413,
-                        body: bytes::Bytes::from(err_json.to_string()),
-                        headers: None,
-                    });
-                }
+        match state.collector.collect_chunk(body, end_of_stream) {
+            BufferResult::Buffering => {
+                // 扣住中间分块等待全部接收后解压
+                Ok(PluginAction::Continue)
             }
-        } else {
-            // 扣住数据块直至全部接收完成解压
-            *body = None;
+            BufferResult::Exceeded {
+                current_len,
+                limit,
+            } => {
+                log::warn!(
+                    "RequestDecompression: 压缩请求体累计大小 [{}] 超出上限 [{}], 触发拒绝",
+                    current_len,
+                    limit
+                );
+                let err_json = serde_json::json!({
+                    "code": 413,
+                    "message": "Payload Too Large: 压缩请求体超出最大允许上限"
+                });
+                Ok(PluginAction::ShortCircuit {
+                    status: 413,
+                    body: Bytes::from(err_json.to_string()),
+                    headers: None,
+                })
+            }
+            BufferResult::Completed(compressed_bytes) => {
+                match self.decompress(state.algo, &compressed_bytes) {
+                    Ok(decompressed) => {
+                        log::debug!(
+                            "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
+                            state.algo,
+                            compressed_bytes.len(),
+                            decompressed.len()
+                        );
+                        *body = Some(Bytes::from(decompressed));
+                    }
+                    Err(err_msg) => {
+                        log::warn!("RequestDecompression: 解压拦截: {}", err_msg);
+                        let err_json = serde_json::json!({
+                            "code": 413,
+                            "message": err_msg
+                        });
+                        return Ok(PluginAction::ShortCircuit {
+                            status: 413,
+                            body: Bytes::from(err_json.to_string()),
+                            headers: None,
+                        });
+                    }
+                }
+                Ok(PluginAction::Continue)
+            }
         }
-
-        Ok(PluginAction::Continue)
     }
 }
 
@@ -313,4 +366,38 @@ mod tests {
             .unwrap();
         assert_eq!(decompressed, raw_payload);
     }
+
+    #[tokio::test]
+    async fn test_request_decompression_streaming_and_exceeded() {
+        let config = RequestDecompressionConfig {
+            algorithms: vec![DecompressAlgo::Gzip],
+            max_decompressed_size: 10, // 上限 10 字节
+            max_decompression_ratio: 100,
+        };
+        let plugin = RequestDecompressionPlugin::new(config).unwrap();
+
+        let (_client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+        let mut ctx = GatewayCtx::default();
+        ctx.set_state(RequestDecompressState {
+            algo: DecompressAlgo::Gzip,
+            collector: BodyBufferCollector::new(10),
+        });
+
+        // 超过 10 字节的压缩块
+        let mut big_chunk = Some(Bytes::from_static(b"123456789012345"));
+        let action = plugin
+            .request_body_filter(&mut session, &mut big_chunk, false, &mut ctx)
+            .await
+            .unwrap();
+
+        match action {
+            PluginAction::ShortCircuit { status, .. } => {
+                assert_eq!(status, 413, "压缩包超限应当返回 413");
+            }
+            _ => panic!("应当返回 ShortCircuit 413"),
+        }
+    }
 }
+
