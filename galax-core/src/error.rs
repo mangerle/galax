@@ -77,19 +77,66 @@ pub async fn respond_short_circuit(
         let _ = resp.insert_header("Content-Type", "application/json");
     }
 
-    resp.insert_header("Content-Length", body_bytes.len().to_string())
-        .map_err(|e| anyhow::anyhow!("插入 Content-Length 失败: {:?}", e))?;
+    // RFC 9110 规范：204 No Content / 304 Not Modified / 1xx 响应严禁发送实体 Body
+    // 且 204/1xx 不应包含 Content-Length；304 仅在未显式传递时不注入虚假的 Content-Length: 0
+    let is_no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
 
-    session
-        .write_response_header(Box::new(resp), false)
-        .await
-        .map_err(|e| anyhow::anyhow!("写入响应头失败: {:?}", e))?;
+    if !is_no_body_status {
+        resp.insert_header("Content-Length", body_bytes.len().to_string())
+            .map_err(|e| anyhow::anyhow!("插入 Content-Length 失败: {:?}", e))?;
+    }
 
-    let bytes = bytes::Bytes::copy_from_slice(body_bytes);
-    session
-        .write_response_body(Some(bytes), true)
-        .await
-        .map_err(|e| anyhow::anyhow!("写入响应体失败: {:?}", e))?;
+    if is_no_body_status || body_bytes.is_empty() {
+        session
+            .write_response_header(Box::new(resp), true)
+            .await
+            .map_err(|e| anyhow::anyhow!("写入响应头失败: {:?}", e))?;
+    } else {
+        session
+            .write_response_header(Box::new(resp), false)
+            .await
+            .map_err(|e| anyhow::anyhow!("写入响应头失败: {:?}", e))?;
+
+        let bytes = bytes::Bytes::copy_from_slice(body_bytes);
+        session
+            .write_response_body(Some(bytes), true)
+            .await
+            .map_err(|e| anyhow::anyhow!("写入响应体失败: {:?}", e))?;
+    }
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gateway_error_response_json() {
+        let json_str = GatewayErrorResponse::new_json(
+            Some("UNAUTHORIZED"),
+            "Unauthorized",
+            "Missing token",
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["code"], "UNAUTHORIZED");
+        assert_eq!(parsed["error"], "Unauthorized");
+        assert_eq!(parsed["message"], "Missing token");
+    }
+
+    #[tokio::test]
+    async fn test_respond_short_circuit_204_and_304_headers() {
+        let (_client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+
+        // 测试 204 No Content
+        let res = respond_short_circuit(&mut session, 204, &[], None).await;
+        assert!(res.is_ok());
+
+        // 测试 304 Not Modified
+        let res_304 = respond_short_circuit(&mut session, 304, &[], None).await;
+        assert!(res_304.is_ok());
+    }
+}
+
