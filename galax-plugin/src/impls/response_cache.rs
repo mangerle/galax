@@ -110,16 +110,17 @@ impl ResponseCachePlugin {
             config.max_memory_bytes
         };
 
-        // 按条目实际字节数计算权重以施加全局内存硬限制 (RES-2, 问题 23)
+        // 按条目实际字节数计算权重以施加全局内存硬限制 (RES-2), 并配置 24 小时无访问主动淘汰冷数据
         let cache = Cache::builder()
             .max_capacity(max_mem)
+            .time_to_idle(Duration::from_secs(86400))
             .weigher(|_k, v: &Arc<CacheEntry>| {
                 let headers_size: usize = v
                     .headers
                     .iter()
                     .map(|(k, val)| k.len() + val.len() + 32)
                     .sum();
-                let est_bytes = std::mem::size_of::<CacheEntry>() + v.body.len() + headers_size;
+                let est_bytes = size_of::<CacheEntry>() + v.body.len() + headers_size;
                 u32::try_from(est_bytes).unwrap_or(u32::MAX).max(1)
             })
             .build();
