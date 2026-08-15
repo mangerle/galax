@@ -508,3 +508,24 @@ fn test_bare_catchall_route_matches_normal_paths() {
         assert!(matched.is_some(), "路径 [{}] 应命中根级 catch-all", path);
     }
 }
+
+#[test]
+fn test_query_param_key_percent_decoding() {
+    let mut def = RouteDefinition::new("query-key-route", "lb://svc");
+    def.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        query: Some(HashMap::from([(
+            "my token".to_string(),
+            galax_common::HeaderMatch::Exact("secret 123".to_string()),
+        )])),
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![def]).unwrap();
+
+    // 客户端发送带编码的 key 与 value: ?my%20token=secret%20123
+    let matched = registry.match_route("/api/v1", "GET", Some("my%20token=secret%20123"), |_| None);
+    assert!(
+        matched.is_some(),
+        "URL 编码的 query 键名与键值应均能正确解码并匹配断言"
+    );
+}

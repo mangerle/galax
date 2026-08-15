@@ -59,11 +59,13 @@ pub(crate) fn parse_query_params(query_str: &str) -> HashMap<String, String> {
             continue;
         }
         let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
+            Some((k, v)) => (
+                galax_common::url_util::percent_decode(k),
+                galax_common::url_util::percent_decode(v),
+            ),
+            None => (galax_common::url_util::percent_decode(pair), String::new()),
         };
-        map.entry(k.to_string())
-            .or_insert_with(|| galax_common::url_util::percent_decode(v));
+        map.entry(k).or_insert(v);
     }
     map
 }
