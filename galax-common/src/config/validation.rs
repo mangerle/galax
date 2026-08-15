@@ -16,6 +16,7 @@ impl DynamicConfig {
     /// 由各配置后端的 `ConfigStore::modify_all` 实现在闭包执行后、持久化前调用一次。
     pub fn validate(&self) -> Result<()> {
         validate_routes(&self.routes)?;
+        validate_services(&self.services)?;
         let cert_ids = validate_certificates(&self.certificates)?;
         validate_domains(&self.domains, &cert_ids)?;
         validate_mcp(&self.mcp, &self.mcp_services, &self.services)?;
@@ -430,4 +431,166 @@ pub(crate) fn validate_users(users: &[UserDefinition]) -> Result<()> {
         bail!("用户列表非空时至少需要一个 admin 角色用户");
     }
     Ok(())
+}
+
+/// 支持的负载均衡策略名称白名单
+const VALID_LB_POLICIES: &[&str] = &[
+    "round_robin",
+    "random",
+    "weighted_round_robin",
+    "wrr",
+    "weighted_random",
+    "wr",
+    "weight",
+    "least_connections",
+    "least_conn",
+    "lc",
+    "p2c",
+    "power_of_two_choices",
+];
+
+/// 校验单个服务配置实体 (ROB-1)
+pub fn validate_service_entity(name: &str, service: &ServiceConfig) -> Result<()> {
+    if name.trim().is_empty() {
+        bail!("服务名不能为空");
+    }
+    if name.len() > 128 {
+        bail!("服务名 [{}] 长度超出 128 字符限制", name);
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        bail!(
+            "服务名 [{}] 包含非法字符，仅支持字母、数字、下划线、中划线和点",
+            name
+        );
+    }
+
+    // 校验 lb_policy
+    let policy_clean = service.lb_policy.trim().to_ascii_lowercase();
+    if !policy_clean.is_empty() && !VALID_LB_POLICIES.contains(&policy_clean.as_str()) {
+        bail!(
+            "服务 [{}] 配置了未知的负载均衡策略 [{}]，可用策略: {:?}",
+            name,
+            service.lb_policy,
+            VALID_LB_POLICIES
+        );
+    }
+
+    // 校验 health_check
+    if let Some(ref hc) = service.health_check {
+        let check_type = hc.check_type.trim().to_ascii_lowercase();
+        if !matches!(check_type.as_str(), "tcp" | "http" | "https") {
+            bail!(
+                "服务 [{}] 的健康检查类型 [{}] 非法，仅支持 tcp / http / https",
+                name,
+                hc.check_type
+            );
+        }
+        if hc.interval_secs == 0 {
+            bail!("服务 [{}] 的健康检查 interval_secs 必须大于 0", name);
+        }
+        if hc.timeout_ms == 0 {
+            bail!("服务 [{}] 的健康检查 timeout_ms 必须大于 0", name);
+        }
+        if hc.consecutive_success == 0 {
+            bail!("服务 [{}] 的健康检查 consecutive_success 必须大于 0", name);
+        }
+        if hc.consecutive_failure == 0 {
+            bail!("服务 [{}] 的健康检查 consecutive_failure 必须大于 0", name);
+        }
+        if matches!(check_type.as_str(), "http" | "https") {
+            if hc.path.trim().is_empty() {
+                bail!("服务 [{}] 的 HTTP/HTTPS 健康检查 path 不能为空", name);
+            }
+            if !hc.path.starts_with('/') {
+                bail!(
+                    "服务 [{}] 的 HTTP/HTTPS 健康检查 path [{}] 必须以 / 开头",
+                    name,
+                    hc.path
+                );
+            }
+        }
+    }
+
+    // 校验 timeout
+    if let Some(ref to) = service.timeout {
+        if let Some(ref tk) = to.tcp_keepalive {
+            if let Some(count) = tk.count {
+                if count == 0 {
+                    bail!("服务 [{}] 的 tcp_keepalive.count 必须大于 0", name);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// 跨实体校验服务配置集合 (ROB-1)
+pub fn validate_services(services: &BTreeMap<String, ServiceConfig>) -> Result<()> {
+    for (name, svc) in services {
+        validate_service_entity(name, svc)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::HealthCheckConfig;
+
+    #[test]
+    fn test_validate_services_valid() {
+        let mut services = BTreeMap::new();
+        let svc = ServiceConfig {
+            lb_policy: "round_robin".to_string(),
+            health_check: Some(HealthCheckConfig {
+                check_type: "http".to_string(),
+                path: "/health".to_string(),
+                interval_secs: 5,
+                timeout_ms: 1000,
+                consecutive_success: 2,
+                consecutive_failure: 3,
+                parallel: false,
+            }),
+            ..Default::default()
+        };
+        services.insert("user-service".to_string(), svc);
+
+        assert!(validate_services(&services).is_ok());
+    }
+
+    #[test]
+    fn test_validate_services_invalid_policy() {
+        let mut services = BTreeMap::new();
+        let svc = ServiceConfig {
+            lb_policy: "invalid_policy_name".to_string(),
+            ..Default::default()
+        };
+        services.insert("user-service".to_string(), svc);
+
+        assert!(validate_services(&services).is_err());
+    }
+
+    #[test]
+    fn test_validate_services_invalid_health_check() {
+        let mut services = BTreeMap::new();
+        let svc = ServiceConfig {
+            health_check: Some(HealthCheckConfig {
+                check_type: "http".to_string(),
+                path: "health_without_slash".to_string(),
+                interval_secs: 0, // 非法 0
+                timeout_ms: 1000,
+                consecutive_success: 2,
+                consecutive_failure: 3,
+                parallel: false,
+            }),
+            ..Default::default()
+        };
+        services.insert("user-service".to_string(), svc);
+
+        assert!(validate_services(&services).is_err());
+    }
 }

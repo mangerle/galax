@@ -15,7 +15,7 @@ pub use config::{
     CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig, McpServiceConfig,
     OpenapiConfig, OpenapiLocation, UserDefinition, UserRole, validate_certificate_entity,
     validate_discovery_source_entity, validate_domain_entity, validate_mcp_entity,
-    validate_route_entity,
+    validate_route_entity, validate_service_entity, validate_services,
 };
 pub use discovery::{DiscoveryConfig, ServiceInstance};
 pub use mcp::{

@@ -33,7 +33,7 @@ use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify, d
 use galax_common::{
     CertificateConfig, DiscoveryConfig, DomainConfig, DynamicConfig, McpServiceConfig,
     PluginDefinition, RouteDefinition, ServiceConfig, validate_certificate_entity,
-    validate_domain_entity, validate_mcp_entity, validate_route_entity,
+    validate_domain_entity, validate_mcp_entity, validate_route_entity, validate_service_entity,
 };
 
 /// 连接池获取连接超时:启动期拿不到连接即 fail-fast。
@@ -506,6 +506,7 @@ impl ConfigStore for MysqlConfigStore {
     }
 
     async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool> {
+        validate_service_entity(&name, &service)?;
         let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
         Self::lock_config_meta(&mut tx).await?;
         let is_new = Self::upsert_service_inner(&name, &service, &mut tx).await?;
