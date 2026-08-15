@@ -53,14 +53,14 @@ impl WafRule {
     pub fn pattern(&self) -> &'static str {
         match self {
             WafRule::SqlInjection => {
-                r"(?i)(union\s+(all\s+)?select|or\s+1\s*=\s*1|;\s*drop\s+table|'\s*or\s*'|--\s*$|--\s+|/\*.*\*/|exec(\s|\+)+(s|x)p\w+)"
+                r"(?i)(union(\s+|/\*.*?\*/|\()+select|or\s+1\s*=\s*1|;\s*drop\s+table|'\s*or\s*'|--\s*$|--\s+|exec(\s|\+)+(s|x)p\w+)"
             }
             WafRule::Xss => {
-                r"(?i)(<script[\s>]|javascript:|on\w+\s*=|data:text/html|<img[^>]+onerror|<svg[^>]+onload)"
+                r"(?i)(<script[\s/>]|javascript:|on\w+\s*=|data:text/html|<img[^>]+onerror|<svg[^>]+onload)"
             }
             WafRule::PathTraversal => r"(?i)(\.\./|\.\.\\|%2e%2e%2f|%2e%2e/|\.%2e/|%2e%2e%5c)",
             WafRule::CommandInjection => {
-                r"(?i)(;\s*(cat|ls|whoami|id|nc|netcat|curl|wget|bash|sh|cmd|powershell)\b|\|\s*(cat|ls|whoami|id|nc|curl|wget|bash|sh|cmd|powershell)\b|`[^`]+`|\$\([^)]+\))"
+                r"(?i)(;\s*(cat|ls|whoami|id|nc|netcat|curl|wget|bash|sh|cmd|powershell)\b|\|\|\s*(cat|ls|whoami|id|nc|curl|wget|bash|sh|cmd|powershell)\b|&&\s*(cat|ls|whoami|id|nc|curl|wget|bash|sh|cmd|powershell)\b|\|\s*(cat|ls|whoami|id|nc|curl|wget|bash|sh|cmd|powershell)\b|`[^`]+`|\$\([^)]+\))"
             }
             WafRule::ProtocolViolation => r"(\r\n|\r|\n)(GET|POST|PUT|DELETE|HTTP/|Host:)",
         }
@@ -150,15 +150,22 @@ impl WafLitePlugin {
         }
     }
 
-    /// 对输入文本进行检测，若包含 '%' 或 '+' 则自动追加 URL 解码规范化检测 (Fast-Path 避免无编码时的多余分配)
+    /// 对输入文本进行检测，若包含 '%' 或 '+' 则执行多轮 URL 解码规范化检测（最多 3 轮，防多重编码绕过 SEC-5）
     fn inspect_normalized(&self, text: &str) -> Option<WafRule> {
         if let Some(rule) = self.inspect_text(text) {
             return Some(rule);
         }
         if text.contains('%') || text.contains('+') {
-            let decoded = percent_decode(text);
-            if decoded != text {
-                return self.inspect_text(&decoded);
+            let mut current = text.to_string();
+            for _ in 0..3 {
+                let decoded = percent_decode(&current);
+                if decoded == current {
+                    break;
+                }
+                if let Some(rule) = self.inspect_text(&decoded) {
+                    return Some(rule);
+                }
+                current = decoded;
             }
         }
         None
@@ -180,10 +187,7 @@ impl WafLitePlugin {
                 // 中间块暂扣（*body 已为 None），避免恶意分块提前泄漏给上游
                 Ok(PluginAction::Continue)
             }
-            BufferResult::Exceeded {
-                current_len,
-                limit,
-            } => {
+            BufferResult::Exceeded { current_len, limit } => {
                 log::warn!(
                     "WafLite 拦截: 请求体大小 [{}] 超出 body_limit [{}] 上限，防 DoS 拦截",
                     current_len,
@@ -305,12 +309,13 @@ impl GatewayPlugin for WafLitePlugin {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default();
 
-            // 二进制与文件上传跳过请求体扫描
-            let is_binary = content_type.starts_with("multipart/")
-                || content_type.starts_with("application/octet-stream")
-                || content_type.starts_with("image/")
-                || content_type.starts_with("audio/")
-                || content_type.starts_with("video/");
+            // 二进制与文件上传跳过请求体扫描 (问题 14)
+            let ct_lower = content_type.to_lowercase();
+            let is_binary = ct_lower.starts_with("multipart/")
+                || ct_lower.starts_with("application/octet-stream")
+                || ct_lower.starts_with("image/")
+                || ct_lower.starts_with("audio/")
+                || ct_lower.starts_with("video/");
 
             if !is_binary {
                 let state = WafBodyState {
@@ -461,8 +466,22 @@ mod tests {
             plugin.inspect_normalized("%3Cscript%3Ealert(1)%3C/script%3E"),
             Some(WafRule::Xss)
         );
+        // 双重 URL 编码识别 (SEC-5)
+        assert_eq!(
+            plugin.inspect_normalized("%253Cscript%253Ealert(1)%253C/script%253E"),
+            Some(WafRule::Xss)
+        );
         assert_eq!(
             plugin.inspect_normalized("1%20union%20select%20*%20from%20users"),
+            Some(WafRule::SqlInjection)
+        );
+        // 注释与函数包裹 SQL 注入变体
+        assert_eq!(
+            plugin.inspect_normalized("1 union/**/select 1,2,3"),
+            Some(WafRule::SqlInjection)
+        );
+        assert_eq!(
+            plugin.inspect_normalized("1 union(select 1,2,3)"),
             Some(WafRule::SqlInjection)
         );
         assert_eq!(
@@ -556,4 +575,3 @@ mod tests {
         }
     }
 }
-
