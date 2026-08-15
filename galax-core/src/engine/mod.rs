@@ -20,7 +20,7 @@ mod mcp;
 #[cfg(test)]
 mod tests;
 
-pub use builder::{PluginCache, PluginChain, build_plugin_cache};
+pub use builder::{PluginCache, PluginChain, build_plugin_cache, cleanup_orphan_plugins};
 pub use mcp::McpRefreshService;
 
 pub(crate) use builder::{PrefetchedOpenapi, try_build_state, try_rebuild_state_selective};
@@ -520,6 +520,10 @@ impl Gateway {
             discovered.len(),
         );
 
+        if need_route {
+            cleanup_orphan_plugins();
+        }
+
         self.apply_discovery_source_events(events).await;
     }
 
@@ -722,6 +726,7 @@ impl Gateway {
     ) {
         self.mark_ready();
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
+        cleanup_orphan_plugins();
         log::info!(
             "配置热更新成功:路由总数 {}，base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条",
             merged_count,

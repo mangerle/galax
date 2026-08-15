@@ -39,10 +39,26 @@ pub type PluginCache = HashMap<String, PluginChain>;
 static PLUGIN_INSTANCE_CACHE: std::sync::OnceLock<Mutex<HashMap<String, Arc<dyn GatewayPlugin>>>> =
     std::sync::OnceLock::new();
 
-/// 缓存上限:配置频繁变更时防止实例无限累积。超出后逐出一条任意条目
-/// (记录告警),下一次构建重新创建该实例——仅一条实例的状态(限流桶、
-/// 熔断器计数)被重置,而不是全量清空把**所有**路由的插件状态归零。
-const PLUGIN_CACHE_MAX_ENTRIES: usize = 4096;
+/// 清理无人引用的孤儿插件实例。
+///
+/// 当网关完成热重载并切换到新 GatewayState 后,已被删除或修改配置的旧插件
+/// 实例强引用计数将降为 1 (仅缓存本身持有)。本函数通过 retain 精准回收
+/// 孤儿实例,而所有正在被当前路由引用的插件实例(strong_count >= 2) 100% 完整保留,
+/// 绝不误杀正在运行的限流器或熔断器状态。
+pub fn cleanup_orphan_plugins() {
+    let cache = PLUGIN_INSTANCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock();
+    let before = guard.len();
+    guard.retain(|_, plugin| Arc::strong_count(plugin) > 1);
+    let after = guard.len();
+    if before > after {
+        log::debug!(
+            "插件实例缓存 GC 完成: 清理了 {} 个废弃孤儿实例, 当前保留 {} 个活跃实例",
+            before - after,
+            after
+        );
+    }
+}
 
 fn cached_create_plugin(scope: &str, def: &PluginDefinition) -> Result<Arc<dyn GatewayPlugin>> {
     let key = format!(
@@ -55,24 +71,9 @@ fn cached_create_plugin(scope: &str, def: &PluginDefinition) -> Result<Arc<dyn G
     );
     let cache = PLUGIN_INSTANCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
-        let mut guard = cache.lock();
+        let guard = cache.lock();
         if let Some(existing) = guard.get(&key) {
             return Ok(existing.clone());
-        }
-        if guard.len() >= PLUGIN_CACHE_MAX_ENTRIES {
-            // 逐出任意一条(缓存是纯优化,逐出哪条不影响正确性):
-            // 全量清空会把所有路由的限流桶/熔断器状态归零——大型配置 +
-            // 频繁热更新下是真实风险(旧实现注释自认「极端情况可接受」,
-            // 但只需腾一个槽位,不必牺牲全部)。
-            let evicted_key = guard.keys().next().cloned();
-            if let Some(k) = evicted_key {
-                guard.remove(&k);
-                log::warn!(
-                    "插件实例缓存达到上限({}),已逐出条目 [{}] 重建(仅该插件状态重置)",
-                    PLUGIN_CACHE_MAX_ENTRIES,
-                    k
-                );
-            }
         }
     }
     // create_plugin 在锁外执行(可能较重),随后双检插入,并发构建时先创建者胜
