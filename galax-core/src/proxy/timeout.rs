@@ -144,7 +144,11 @@ pub fn rewrite_path(
     }
 
     if new_path_changed {
-        Some("/".to_string() + &segments.join("/"))
+        let mut rewritten = "/".to_string() + &segments.join("/");
+        if path.len() > 1 && path.ends_with('/') && !rewritten.ends_with('/') {
+            rewritten.push('/');
+        }
+        Some(rewritten)
     } else {
         None
     }
@@ -293,5 +297,34 @@ mod tests {
         assert_eq!(metric_status_label(599), "5xx");
         assert_eq!(metric_status_label(999), "other");
         assert_eq!(metric_status_label(0), "other");
+    }
+
+    #[test]
+    fn test_rewrite_path_preserves_trailing_slash() {
+        // 1. strip_prefix 保留尾部斜杠
+        assert_eq!(
+            rewrite_path("/api/v1/users/", Some(2), None),
+            Some("/users/".to_string())
+        );
+        assert_eq!(
+            rewrite_path("/api/v1/users", Some(2), None),
+            Some("/users".to_string())
+        );
+
+        // 2. 剥离至根路径时保持单斜杠
+        assert_eq!(
+            rewrite_path("/api/v1/", Some(2), None),
+            Some("/".to_string())
+        );
+        assert_eq!(
+            rewrite_path("/api/v1", Some(2), None),
+            Some("/".to_string())
+        );
+
+        // 3. strip_index 保留尾部斜杠
+        assert_eq!(
+            rewrite_path("/api/v1/orders/", None, Some(1)),
+            Some("/v1/orders/".to_string())
+        );
     }
 }
