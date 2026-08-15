@@ -53,6 +53,26 @@ impl Gateway {
         session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<bool> {
+        // 路径规范化防护 (SEC-1):
+        // 遵循 RFC 3986 消除点段（/../、/./）与多重斜杠，防止路径遍历绕过路由匹配与鉴权插件。
+        let raw_path = session.req_header().uri.path();
+        let normalized = galax_common::url_util::normalize_path(raw_path);
+        if normalized != raw_path {
+            let mut parts = session.req_header().uri.clone().into_parts();
+            let new_pq_str =
+                if let Some(query) = parts.path_and_query.as_ref().and_then(|pq| pq.query()) {
+                    format!("{}?{}", normalized, query)
+                } else {
+                    normalized
+                };
+            if let Ok(pq) = new_pq_str.parse::<http::uri::PathAndQuery>() {
+                parts.path_and_query = Some(pq);
+                if let Ok(new_uri) = http::Uri::from_parts(parts) {
+                    session.req_header_mut().set_uri(new_uri);
+                }
+            }
+        }
+
         let state = self.state.load();
         let registry_guard = &state.route_registry;
 
@@ -167,13 +187,20 @@ impl Gateway {
             let uri = session.req_header().uri.clone();
             if let Some(new_path) = rewrite_path(uri.path(), route.strip_prefix, route.strip_index)
             {
-                let new_uri_str = if let Some(query) = uri.query() {
-                    format!("{}?{}", new_path, query)
-                } else {
-                    new_path
-                };
-                let new_uri: http::Uri = new_uri_str.parse().map_err(|e| {
-                    error!("解析内置改写后的 URI 失败: {:?}", e);
+                let mut parts = uri.into_parts();
+                let new_pq_str =
+                    if let Some(query) = parts.path_and_query.as_ref().and_then(|pq| pq.query()) {
+                        format!("{}?{}", new_path, query)
+                    } else {
+                        new_path
+                    };
+                let pq: http::uri::PathAndQuery = new_pq_str.parse().map_err(|e| {
+                    error!("解析内置改写后的 PathAndQuery 失败: {:?}", e);
+                    pingora::Error::new_str("UriParseError")
+                })?;
+                parts.path_and_query = Some(pq);
+                let new_uri = http::Uri::from_parts(parts).map_err(|e| {
+                    error!("重组内置改写后的 URI 失败: {:?}", e);
                     pingora::Error::new_str("UriParseError")
                 })?;
                 session.req_header_mut().set_uri(new_uri);

@@ -62,6 +62,67 @@ pub fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 遵循 RFC 3986 Section 5.2.4 的路径规范化算法：
+/// 1. 消除点段：`/./` 变为 `/`，`/../` 弹出上一级目录；
+/// 2. 合并连续多个斜杠 `//` 为单个斜杠 `/`；
+/// 3. 保留前导与尾随斜杠特征，以 `/.` 或 `/..` 结尾时保留尾随斜杠，防止路径遍历攻击绕过鉴权。
+pub fn normalize_path(path: &str) -> String {
+    if path.is_empty() {
+        return "/".to_string();
+    }
+
+    let is_absolute = path.starts_with('/');
+    // 检查末尾是否需要保留斜杠（包括原始以 / 结尾，或者以 /. 或 /.. 结尾 RFC 3986 5.2.4）
+    let has_trailing_slash = path.ends_with('/')
+        || path.ends_with("/.")
+        || path == "."
+        || path.ends_with("/..")
+        || path == "..";
+
+    let mut segments = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {
+                // 忽略空段（由连续斜杠引起）和当前目录 "."
+            }
+            ".." => {
+                // 弹出上一级目录，但不会越过根路径
+                segments.pop();
+            }
+            _ => {
+                segments.push(seg);
+            }
+        }
+    }
+
+    let mut result = String::with_capacity(path.len() + 1);
+    if is_absolute {
+        result.push('/');
+    }
+
+    // 逐段追加，避免 segments.join("/") 产生多余的中间 String 堆分配 (问题 21)
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 {
+            result.push('/');
+        }
+        result.push_str(seg);
+    }
+
+    if has_trailing_slash && !result.ends_with('/') {
+        result.push('/');
+    }
+
+    if result.is_empty() {
+        if is_absolute {
+            "/".to_string()
+        } else {
+            ".".to_string()
+        }
+    } else {
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +166,27 @@ mod tests {
         // 非法 % 序列保留原字符
         assert_eq!(percent_decode("a%zz"), "a%zz");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn test_normalize_path() {
+        assert_eq!(normalize_path(""), "/");
+        assert_eq!(normalize_path("/"), "/");
+        assert_eq!(normalize_path("/a/b/c"), "/a/b/c");
+        assert_eq!(normalize_path("/a/./b/./c"), "/a/b/c");
+        assert_eq!(normalize_path("/a/../b/c"), "/b/c");
+        assert_eq!(normalize_path("/a/b/../../c"), "/c");
+        assert_eq!(normalize_path("/../../../c"), "/c");
+        assert_eq!(normalize_path("/public/../admin/delete"), "/admin/delete");
+        assert_eq!(normalize_path("//public///admin//"), "/public/admin/");
+        assert_eq!(normalize_path("/a/b/"), "/a/b/");
+        assert_eq!(normalize_path("a/b/c"), "a/b/c");
+        // 边界测试 (RFC 3986 5.2.4)
+        assert_eq!(normalize_path("/a/b/."), "/a/b/");
+        assert_eq!(normalize_path("/a/b/c/.."), "/a/b/");
+        assert_eq!(normalize_path("/."), "/");
+        assert_eq!(normalize_path("/.."), "/");
+        assert_eq!(normalize_path("//"), "/");
+        assert_eq!(normalize_path("///"), "/");
     }
 }
