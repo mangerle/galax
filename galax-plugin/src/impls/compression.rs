@@ -236,6 +236,11 @@ impl GatewayPlugin for CompressionPlugin {
         upstream_response: &mut ResponseHeader,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<()> {
+        // 0. HEAD 请求按 RFC 9110 规范严禁返回 Body，直接跳过压缩与响应头修改
+        if session.req_header().method == http::Method::HEAD {
+            return Ok(());
+        }
+
         let status = upstream_response.status.as_u16();
 
         // 1. 跳过特殊状态码
@@ -433,4 +438,56 @@ mod tests {
 
         assert_eq!(decompressed, original_data);
     }
+
+    #[tokio::test]
+    async fn test_compression_skips_head_request() {
+        use tokio::io::AsyncWriteExt;
+
+        let config = CompressionConfig {
+            algorithms: vec![CompressionAlgo::Gzip],
+            min_length: 10,
+            content_types: vec!["text/".to_string()],
+            level: 6,
+        };
+        let plugin = CompressionPlugin::new(config).unwrap();
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+
+        tokio::spawn(async move {
+            client
+                .write_all(
+                    b"HEAD /test HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        session.read_request().await.unwrap();
+
+        let mut resp_header = ResponseHeader::build(200, None).unwrap();
+        resp_header
+            .insert_header("Content-Type", "text/plain")
+            .unwrap();
+        resp_header.insert_header("Content-Length", "100").unwrap();
+
+        let mut ctx = GatewayCtx::default();
+        plugin
+            .response_filter(&mut session, &mut resp_header, &mut ctx)
+            .await
+            .unwrap();
+
+        // 验证针对 HEAD 请求未设置 Content-Encoding，且保留了 Content-Length
+        assert!(resp_header.headers.get("Content-Encoding").is_none());
+        assert_eq!(
+            resp_header
+                .headers
+                .get("Content-Length")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "100"
+        );
+    }
 }
+
