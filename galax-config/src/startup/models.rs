@@ -1,0 +1,370 @@
+use galax_common::{DiscoveryConfig, TimeoutConfig};
+use serde::{Deserialize, Serialize};
+
+/// 动态配置源的静态描述:告诉网关「去哪里拉动态配置」。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum DynamicConfigSpec {
+    /// 基于本地单文件的配置源。
+    File {
+        /// 完整配置 YAML 的物理路径
+        path: String,
+    },
+    /// 基于 MySQL 数据库的动态配置源。
+    Mysql {
+        /// sqlx 连接串,例如 "mysql://root:secret@127.0.0.1:3306/galax"
+        url: String,
+    },
+    /// 基于 Nacos 配置中心的动态配置源。
+    Nacos {
+        /// Nacos 服务器地址,例如 "127.0.0.1:8848"
+        server_addr: String,
+        /// 命名空间 ID,可选
+        namespace: Option<String>,
+        /// 配置分组,可选,默认 DEFAULT_GROUP
+        group: Option<String>,
+        /// 配置 dataId,例如 "gateway-dynamic.yaml"
+        data_id: String,
+        /// 认证用户名,可选
+        username: Option<String>,
+        /// 认证密码,可选
+        password: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for DynamicConfigSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File { path } => f.debug_struct("File").field("path", path).finish(),
+            Self::Mysql { url } => f
+                .debug_struct("Mysql")
+                .field("url", &crate::store::mysql::mask_mysql_url(url))
+                .finish(),
+            Self::Nacos {
+                server_addr,
+                namespace,
+                group,
+                data_id,
+                username,
+                password: _,
+            } => f
+                .debug_struct("Nacos")
+                .field("server_addr", server_addr)
+                .field("namespace", namespace)
+                .field("group", group)
+                .field("data_id", data_id)
+                .field("username", username)
+                .field("password", &"******")
+                .finish(),
+        }
+    }
+}
+
+/// 日志输出格式。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Full,
+    Compact,
+    Pretty,
+    Json,
+}
+
+/// 终端输出目标。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConsoleTarget {
+    #[default]
+    Stdout,
+    Stderr,
+}
+
+/// 终端日志配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConsoleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub target: ConsoleTarget,
+}
+
+/// ANSI 颜色模式。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AnsiMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// 文件日志轮转策略。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogRotation {
+    Never,
+    Hourly,
+    #[default]
+    Daily,
+}
+
+/// 文件日志配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileLogConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "FileLogConfig::default_path")]
+    pub path: String,
+    #[serde(default)]
+    pub rotation: LogRotation,
+    #[serde(default = "FileLogConfig::default_max_files")]
+    pub max_files: usize,
+}
+
+impl FileLogConfig {
+    pub fn default_path() -> String {
+        "logs/galax.log".to_string()
+    }
+
+    pub fn default_max_files() -> usize {
+        10
+    }
+}
+
+impl Default for FileLogConfig {
+    fn default() -> Self {
+        FileLogConfig {
+            enabled: true,
+            path: Self::default_path(),
+            rotation: LogRotation::default(),
+            max_files: Self::default_max_files(),
+        }
+    }
+}
+
+/// 时间戳配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimestampConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+pub(crate) fn default_true() -> bool {
+    true
+}
+
+impl Default for TimestampConfig {
+    fn default() -> Self {
+        TimestampConfig { enabled: true }
+    }
+}
+
+/// 日志子系统配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogConfig {
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub format: LogFormat,
+    #[serde(default)]
+    pub file: FileLogConfig,
+    #[serde(default)]
+    pub console: ConsoleConfig,
+    #[serde(default)]
+    pub timestamp: TimestampConfig,
+    #[serde(default = "default_true")]
+    pub show_target: bool,
+    #[serde(default)]
+    pub show_thread: bool,
+    #[serde(default)]
+    pub ansi: AnsiMode,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        LogConfig {
+            level: None,
+            format: LogFormat::default(),
+            file: FileLogConfig::default(),
+            console: ConsoleConfig::default(),
+            timestamp: TimestampConfig::default(),
+            show_target: true,
+            show_thread: false,
+            ansi: AnsiMode::default(),
+        }
+    }
+}
+
+/// 可观测性配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservabilityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "ObservabilityConfig::default_port")]
+    pub port: u16,
+    #[serde(default = "ObservabilityConfig::default_metrics_path")]
+    pub metrics_path: String,
+    #[serde(default = "ObservabilityConfig::default_live_path")]
+    pub live_path: String,
+    #[serde(default = "ObservabilityConfig::default_ready_path")]
+    pub ready_path: String,
+    #[serde(default = "ObservabilityConfig::default_health_path")]
+    pub health_path: String,
+}
+
+impl ObservabilityConfig {
+    pub fn default_port() -> u16 {
+        9000
+    }
+
+    pub fn default_metrics_path() -> String {
+        "/metrics".to_string()
+    }
+
+    pub fn default_live_path() -> String {
+        "/live".to_string()
+    }
+
+    pub fn default_ready_path() -> String {
+        "/ready".to_string()
+    }
+
+    pub fn default_health_path() -> String {
+        "/health".to_string()
+    }
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        ObservabilityConfig {
+            enabled: false,
+            port: Self::default_port(),
+            metrics_path: Self::default_metrics_path(),
+            live_path: Self::default_live_path(),
+            ready_path: Self::default_ready_path(),
+            health_path: Self::default_health_path(),
+        }
+    }
+}
+
+/// 控制台管理服务配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminConsoleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "AdminConsoleConfig::default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub jwt_secret: String,
+    #[serde(default)]
+    pub tls_cert: Option<String>,
+    #[serde(default)]
+    pub tls_key: Option<String>,
+}
+
+impl AdminConsoleConfig {
+    pub fn default_port() -> u16 {
+        9001
+    }
+}
+
+impl Default for AdminConsoleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: Self::default_port(),
+            jwt_secret: String::new(),
+            tls_cert: None,
+            tls_key: None,
+        }
+    }
+}
+
+/// 明文 HTTP 监听配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "HttpConfig::default_port")]
+    pub port: u16,
+}
+
+impl HttpConfig {
+    pub fn default_port() -> u16 {
+        8000
+    }
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        HttpConfig {
+            enabled: false,
+            port: Self::default_port(),
+        }
+    }
+}
+
+/// 下游 TLS 终止配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "TlsConfig::default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub cert: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub enable_h2: bool,
+}
+
+impl TlsConfig {
+    pub fn default_port() -> u16 {
+        8443
+    }
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        TlsConfig {
+            enabled: false,
+            port: Self::default_port(),
+            cert: String::new(),
+            key: String::new(),
+            enable_h2: false,
+        }
+    }
+}
+
+/// 网关启动配置。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GatewayConfig {
+    #[serde(default)]
+    pub http: HttpConfig,
+    #[serde(default)]
+    pub tls: TlsConfig,
+    #[serde(default)]
+    pub discovery: Vec<DiscoveryConfig>,
+    #[serde(default)]
+    pub dynamic_route: bool,
+    #[serde(default = "GatewayConfig::default_background_threads")]
+    pub background_threads: usize,
+    pub dynamic_config: DynamicConfigSpec,
+    pub pingora: Option<pingora::server::configuration::ServerConf>,
+    #[serde(default)]
+    pub timeout: TimeoutConfig,
+    #[serde(default)]
+    pub log: LogConfig,
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
+    #[serde(default)]
+    pub console: AdminConsoleConfig,
+}
+
+impl GatewayConfig {
+    pub(crate) fn default_background_threads() -> usize {
+        1
+    }
+}

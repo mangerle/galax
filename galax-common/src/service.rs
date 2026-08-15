@@ -71,3 +71,15 @@ impl ServiceConfig {
         "round_robin".to_string()
     }
 }
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            lb_policy: Self::default_lb_policy(),
+            protocol: UpstreamProtocol::Http,
+            tls: false,
+            health_check: None,
+            timeout: None,
+        }
+    }
+}

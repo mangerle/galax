@@ -1,0 +1,117 @@
+use super::watcher::{effective_parent, spawn_watcher};
+use crate::dynamic::{DynamicConfig, parse_dynamic_config};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::{Mutex, broadcast};
+
+/// 基于本地文件系统的动态配置(单文件模式)。
+#[derive(Debug)]
+pub struct FileConfigStore {
+    /// 完整配置 YAML 的物理路径
+    path: PathBuf,
+    /// 写操作互斥锁,保证 read-modify-write 原子性
+    write_lock: Mutex<()>,
+    /// 事件广播通道
+    event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    /// 一次性缓存
+    initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
+}
+
+impl FileConfigStore {
+    /// 构造文件配置仓库并启动 watcher 线程。
+    pub fn new<P: Into<PathBuf>>(path: P) -> Result<Self> {
+        let path = path.into();
+        let parent = effective_parent(&path);
+        if !parent.is_dir() {
+            anyhow::bail!("动态配置单文件父目录 {:?} 不存在,无法挂载监听", parent);
+        }
+
+        let (event_tx, _rx) = broadcast::channel(64);
+        let initial_cache = Arc::new(parking_lot::Mutex::new(None));
+        let cache_for_watcher = initial_cache.clone();
+        let initial = spawn_watcher(path.clone(), event_tx.clone(), cache_for_watcher)?;
+        *initial_cache.lock() = initial;
+
+        Ok(Self {
+            path,
+            write_lock: Mutex::new(()),
+            event_tx,
+            initial_cache,
+        })
+    }
+
+    pub(crate) fn read_content(path: &Path) -> Result<String> {
+        std::fs::read_to_string(path).with_context(|| format!("读取动态配置单文件 {:?} 失败", path))
+    }
+
+    pub(crate) fn parse_content(content: &str, path: &Path) -> Result<DynamicConfig> {
+        let config = parse_dynamic_config(content)
+            .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))?;
+        log::info!(
+            "从配置文件 [path={:?}] 加载动态配置 [routes={}, global_plugins={}, services={}]",
+            path,
+            config.routes.len(),
+            config.global_plugins.len(),
+            config.services.len()
+        );
+        Ok(config)
+    }
+
+    fn load_from_path(path: &Path) -> Result<DynamicConfig> {
+        let content = Self::read_content(path)?;
+        Self::parse_content(&content, path)
+    }
+
+    fn write_atomic(path: &Path, content: &str) -> Result<()> {
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("配置文件路径 {:?} 无文件名", path))?
+            .to_string_lossy();
+        let tmp = path.with_file_name(format!(".{}.tmp", file_name));
+        std::fs::write(&tmp, content)
+            .with_context(|| format!("写入临时配置文件 {:?} 失败", tmp))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("原子替换配置文件 {:?} 失败", path))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ConfigStore for FileConfigStore {
+    async fn load_config(&self) -> Result<DynamicConfig> {
+        if let Some(cached) = self.initial_cache.lock().take() {
+            return Ok(cached);
+        }
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || Self::load_from_path(&path))
+            .await
+            .context("加载动态配置任务 join 失败")?
+    }
+
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
+        let path = self.path.clone();
+        let mut config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
+            .await
+            .context("读取配置任务 join 失败")??;
+        modify(&mut config).context("修改配置失败")?;
+        config.validate().context("修改后配置语义校验失败")?;
+        let path = self.path.clone();
+        let cache = self.initial_cache.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
+            *cache.lock() = None;
+            Self::write_atomic(&path, &content)?;
+            Ok(())
+        })
+        .await
+        .context("写回配置任务 join 失败")??;
+        Ok(())
+    }
+
+    async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>> {
+        Ok(self.event_tx.subscribe())
+    }
+}

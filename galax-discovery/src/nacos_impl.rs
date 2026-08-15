@@ -5,7 +5,9 @@ use async_trait::async_trait;
 use nacos_sdk::api::naming::{
     NamingChangeEvent, NamingEventListener, NamingService, NamingServiceBuilder,
 };
+use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +30,7 @@ pub struct NacosDiscoveryClient {
     /// 已注册的订阅:service_name -> [(订阅句柄, listener)],dispose 时逐一 unsubscribe。
     /// 回调按句柄身份存储:退订只注销匹配句柄的 listener,并发新订阅不受影响。
     /// 用 parking_lot Mutex(锁不跨 await,仅保护 HashMap 短暂读写)。
-    subscribed: parking_lot::Mutex<HashMap<String, Vec<SubscribedListener>>>,
+    subscribed: Mutex<HashMap<String, Vec<SubscribedListener>>>,
 }
 
 impl NacosDiscoveryClient {
@@ -80,7 +82,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
 
     /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
     async fn dispose(&self) -> Result<()> {
-        let subscribed = std::mem::take(&mut *self.subscribed.lock());
+        let subscribed = mem::take(&mut *self.subscribed.lock());
         if subscribed.is_empty() {
             return Ok(());
         }

@@ -1,0 +1,510 @@
+use super::*;
+use galax_common::{HeaderMatch, Predicates, RegexSpec, RouteDefinition};
+use std::collections::HashMap;
+
+#[test]
+fn test_route_matching_with_order_and_predicates() {
+    let mut def1 = RouteDefinition::new("user-service-prod", "lb://user-service");
+    def1.order = 10;
+    def1.predicates = Predicates {
+        path: Some(vec!["/user/**".to_string()]),
+        method: Some(vec!["GET".to_string()]),
+        ..Default::default()
+    };
+
+    let mut def2 = RouteDefinition::new("user-service-gray", "lb://user-service-gray");
+    def2.order = -10;
+    def2.predicates = Predicates {
+        path: Some(vec!["/user/**".to_string()]),
+        method: Some(vec!["GET".to_string()]),
+        header: Some(HashMap::from([(
+            "X-Env".to_string(),
+            HeaderMatch::Exact("gray".to_string()),
+        )])),
+        query: Some(HashMap::from([(
+            "version".to_string(),
+            HeaderMatch::Exact("v2".to_string()),
+        )])),
+        ..Default::default()
+    };
+
+    let registry = RouteRegistry::new(vec![def1, def2]).unwrap();
+
+    let headers = HashMap::from([("X-Env".to_string(), "gray".to_string())]);
+    let matched = registry.match_route(
+        "/user/profile/info",
+        "GET",
+        Some("version=v2&debug=true"),
+        |n| headers.get(n).map(|s| s.as_str()),
+    );
+    assert!(matched.is_some());
+    let (route, _) = matched.unwrap();
+    assert_eq!(route.id, "user-service-gray");
+
+    let matched_prod = registry.match_route("/user/profile/info", "GET", None, |_| None);
+    assert!(matched_prod.is_some());
+    let (route_prod, _) = matched_prod.unwrap();
+    assert_eq!(route_prod.id, "user-service-prod");
+}
+
+#[test]
+fn test_header_match_modes() {
+    let mut def = RouteDefinition::new("header-test", "lb://svc");
+    def.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        method: None,
+        header: Some(HashMap::from([
+            ("X-Exact".to_string(), HeaderMatch::Exact("v1".to_string())),
+            (
+                "X-Prefix".to_string(),
+                HeaderMatch::Prefix("Bearer ".to_string()),
+            ),
+            (
+                "X-Version".to_string(),
+                HeaderMatch::Regex(RegexSpec::new(r"^v\d+\.\d+$").unwrap()),
+            ),
+        ])),
+        ..Default::default()
+    };
+
+    let registry = RouteRegistry::new(vec![def]).unwrap();
+
+    let ok = |n: &str| -> Option<&'static str> {
+        match n {
+            "X-Exact" => Some("v1"),
+            "X-Prefix" => Some("Bearer abc123"),
+            "X-Version" => Some("v2.3"),
+            _ => None,
+        }
+    };
+
+    let matched = registry.match_route("/api/test", "GET", None, ok);
+    assert!(matched.is_some());
+}
+
+#[test]
+fn test_param_and_catchall_coexist() {
+    let mut param_def = RouteDefinition::new("param-route", "lb://a");
+    param_def.predicates = Predicates {
+        path: Some(vec!["/user/{id}".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let mut catch_def = RouteDefinition::new("catch-route", "lb://b");
+    catch_def.predicates = Predicates {
+        path: Some(vec!["/user/**".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![param_def, catch_def]).expect("冲突不应使构建失败");
+
+    let (route, params) = registry
+        .match_route("/user/123", "GET", None, |_| None)
+        .expect("单段应命中参数路由");
+    assert_eq!(route.id, "param-route");
+    assert_eq!(params, vec![("id".to_string(), "123".to_string())]);
+
+    let (route, params) = registry
+        .match_route("/user/a/b", "GET", None, |_| None)
+        .expect("多段应回退到 catch-all 链");
+    assert_eq!(route.id, "catch-route");
+    assert_eq!(params, vec![("path".to_string(), "a/b".to_string())]);
+}
+
+#[test]
+fn test_conflicting_param_routes_deterministic() {
+    let build_and_match = || {
+        let mut a = RouteDefinition::new("route-a", "lb://a");
+        a.predicates = Predicates {
+            path: Some(vec!["/user/{id}".to_string()]),
+            ..Default::default()
+        };
+        let mut b = RouteDefinition::new("route-b", "lb://b");
+        b.predicates = Predicates {
+            path: Some(vec!["/user/{name}".to_string()]),
+            ..Default::default()
+        };
+        let registry = RouteRegistry::new(vec![a, b]).expect("冲突不应使构建失败");
+        registry
+            .match_route("/user/123", "GET", None, |_| None)
+            .map(|(r, _)| r.id.clone())
+    };
+    let first = build_and_match();
+    let second = build_and_match();
+    assert_eq!(
+        first, second,
+        "两次构建的匹配结果必须一致,不得随 HashMap 迭代序漂移"
+    );
+    assert_eq!(first.as_deref(), Some("route-a"));
+}
+
+#[test]
+fn test_validate_wildcard_placement() {
+    assert!(validate_wildcard_placement("/api/**"));
+    assert!(validate_wildcard_placement("/api/*"));
+    assert!(validate_wildcard_placement("/api/{id}"));
+    assert!(validate_wildcard_placement("/api/{*path}"));
+    assert!(!validate_wildcard_placement("/a/**/b"));
+    assert!(!validate_wildcard_placement("/user/**/"));
+    assert!(!validate_wildcard_placement("/a/*/b"));
+}
+
+#[test]
+fn test_query_param_url_decoding() {
+    let mut def = RouteDefinition::new("query-decode", "lb://svc");
+    def.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        method: None,
+        query: Some(HashMap::from([
+            ("env".to_string(), HeaderMatch::Exact("a b".to_string())),
+            ("q".to_string(), HeaderMatch::Exact("你好".to_string())),
+        ])),
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![def]).unwrap();
+
+    let matched = registry.match_route(
+        "/api/x",
+        "GET",
+        Some("env=a+b&q=%E4%BD%A0%E5%A5%BD"),
+        |_| None,
+    );
+    assert!(matched.is_some(), "URL 编码的 query 值应正确解码后匹配");
+
+    let matched = registry.match_route("/api/x", "GET", Some("env=a b&q=你好"), |_| None);
+    assert!(matched.is_some());
+
+    let matched = registry.match_route("/api/x", "GET", Some("env=a%2Bb"), |_| None);
+    assert!(matched.is_none());
+}
+
+#[test]
+fn test_fallback_path_constraint_prevents_cross_route_matching() {
+    let mut param_def = RouteDefinition::new("param-get", "lb://a");
+    param_def.predicates = Predicates {
+        path: Some(vec!["/user/{id}".to_string()]),
+        method: Some(vec!["GET".to_string()]),
+        ..Default::default()
+    };
+    let mut catch_def = RouteDefinition::new("catch-post", "lb://b");
+    catch_def.predicates = Predicates {
+        path: Some(vec!["/user/**".to_string()]),
+        method: Some(vec!["POST".to_string()]),
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
+
+    let (route, params) = registry
+        .match_route("/user/123", "POST", None, |_| None)
+        .expect("谓词失败应回落到 catch-all 链");
+    assert_eq!(route.id, "catch-post");
+    assert_eq!(params, vec![("path".to_string(), "123".to_string())]);
+
+    assert!(
+        registry
+            .match_route("/other/x", "POST", None, |_| None)
+            .is_none(),
+        "回退链不得对路径模式外的请求放行"
+    );
+    assert!(
+        registry
+            .match_route("/user/a/b", "DELETE", None, |_| None)
+            .is_none(),
+        "路径符合但谓词失败应 404"
+    );
+}
+
+#[test]
+fn test_fallback_path_with_param_segment_catchall() {
+    let mut param_def = RouteDefinition::new("repos", "lb://a");
+    param_def.predicates = Predicates {
+        path: Some(vec!["/orgs/{org}/repos".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let mut catch_def = RouteDefinition::new("teams", "lb://b");
+    catch_def.predicates = Predicates {
+        path: Some(vec!["/orgs/{org}/**".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
+
+    let (route, _) = registry
+        .match_route("/orgs/42/repos", "GET", None, |_| None)
+        .expect("树应命中参数路由");
+    assert_eq!(route.id, "repos");
+
+    let (route, params) = registry
+        .match_route("/orgs/42/teams", "GET", None, |_| None)
+        .expect("回退链应命中参数段 catch-all");
+    assert_eq!(route.id, "teams");
+    assert_eq!(
+        params,
+        vec![
+            ("org".to_string(), "42".to_string()),
+            ("path".to_string(), "teams".to_string()),
+        ],
+        "回退链 catch-all 必须收集参数段值与 {{*path}} 值,而非空串"
+    );
+    let (_, params) = registry
+        .match_route("/orgs/42/teams/x/y", "GET", None, |_| None)
+        .expect("更深层级应命中参数段 catch-all");
+    assert_eq!(
+        params,
+        vec![
+            ("org".to_string(), "42".to_string()),
+            ("path".to_string(), "teams/x/y".to_string()),
+        ]
+    );
+    assert!(
+        registry
+            .match_route("/other/42/teams", "GET", None, |_| None)
+            .is_none()
+    );
+}
+
+#[test]
+fn test_single_segment_wildcard() {
+    let mut def = RouteDefinition::new("single-seg", "lb://svc");
+    def.predicates = Predicates {
+        path: Some(vec!["/user/*".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![def.clone()]).unwrap();
+
+    assert!(
+        registry
+            .match_route("/user/123", "GET", None, |_| None)
+            .is_some()
+    );
+    assert!(
+        registry
+            .match_route("/user/a/b", "GET", None, |_| None)
+            .is_none(),
+        "/* 不应匹配多段路径"
+    );
+
+    let mut def2 = RouteDefinition::new("multi-seg", "lb://svc2");
+    def2.predicates = Predicates {
+        path: Some(vec!["/user/**".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![def.clone(), def2]).unwrap();
+    let (route, _) = registry
+        .match_route("/user/a/b", "GET", None, |_| None)
+        .expect("多段应命中 /** 路由");
+    assert_eq!(route.id, "multi-seg");
+    let (route, _) = registry
+        .match_route("/user/123", "GET", None, |_| None)
+        .expect("单段应命中 /* 路由");
+    assert_eq!(route.id, "single-seg");
+    let (route, _) = registry
+        .match_route("/user/", "GET", None, |_| None)
+        .expect("空段应命中 /** 路由");
+    assert_eq!(route.id, "multi-seg");
+}
+
+#[test]
+fn test_predicate_failure_falls_back_to_catchall() {
+    let mut param_def = RouteDefinition::new("param-get", "lb://a");
+    param_def.predicates = Predicates {
+        path: Some(vec!["/user/{id}".to_string()]),
+        method: Some(vec!["GET".to_string()]),
+        ..Default::default()
+    };
+    let mut catch_def = RouteDefinition::new("catch-post", "lb://b");
+    catch_def.predicates = Predicates {
+        path: Some(vec!["/user/**".to_string()]),
+        method: Some(vec!["POST".to_string()]),
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
+
+    let (route, params) = registry
+        .match_route("/user/123", "POST", None, |_| None)
+        .expect("谓词失败应回落到 catch-all 链");
+    assert_eq!(route.id, "catch-post");
+    assert_eq!(params, vec![("path".to_string(), "123".to_string())]);
+
+    let (route, params) = registry
+        .match_route("/user/123", "GET", None, |_| None)
+        .expect("GET 应命中参数路由");
+    assert_eq!(route.id, "param-get");
+    assert_eq!(params, vec![("id".to_string(), "123".to_string())]);
+
+    assert!(
+        registry
+            .match_route("/user/123", "DELETE", None, |_| None)
+            .is_none()
+    );
+}
+
+#[test]
+fn test_fallback_param_pattern_extracts_params() {
+    let mut id_def = RouteDefinition::new("param-id", "lb://a");
+    id_def.predicates = Predicates {
+        path: Some(vec!["/user/{id}".to_string()]),
+        method: Some(vec!["GET".to_string()]),
+        ..Default::default()
+    };
+    let mut name_def = RouteDefinition::new("param-name", "lb://b");
+    name_def.predicates = Predicates {
+        path: Some(vec!["/user/{name}".to_string()]),
+        method: Some(vec!["POST".to_string()]),
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![id_def, name_def]).unwrap();
+
+    let (route, params) = registry
+        .match_route("/user/abc", "POST", None, |_| None)
+        .expect("POST 应命中 name 参数路由");
+    assert_eq!(route.id, "param-name");
+    assert_eq!(
+        params,
+        vec![("name".to_string(), "abc".to_string())],
+        "回退链参数路由必须提取 {{name}} 参数值"
+    );
+
+    let (route, params) = registry
+        .match_route("/user/abc", "GET", None, |_| None)
+        .expect("GET 应命中 id 参数路由");
+    assert_eq!(route.id, "param-id");
+    assert_eq!(params, vec![("id".to_string(), "abc".to_string())]);
+
+    assert!(
+        registry
+            .match_route("/user/abc/def", "GET", None, |_| None)
+            .is_none()
+    );
+}
+
+#[test]
+fn test_fallback_catchall_preserves_raw_remainder() {
+    let mut param_def = RouteDefinition::new("param", "lb://a");
+    param_def.predicates = Predicates {
+        path: Some(vec!["/user/{id}".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let mut catch_def = RouteDefinition::new("catch", "lb://b");
+    catch_def.predicates = Predicates {
+        path: Some(vec!["/user/**".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![param_def, catch_def]).unwrap();
+
+    let (_, params) = registry
+        .match_route("/user/123/", "GET", None, |_| None)
+        .expect("回退链应命中 catch-all");
+    assert_eq!(
+        params,
+        vec![("path".to_string(), "123/".to_string())],
+        "尾斜杠必须保留(与 matchit 树内一致)"
+    );
+
+    let (_, params) = registry
+        .match_route("/user/a//b/", "GET", None, |_| None)
+        .expect("回退链应命中 catch-all");
+    assert_eq!(
+        params,
+        vec![("path".to_string(), "a//b/".to_string())],
+        "空段必须保留(与 matchit 树内一致)"
+    );
+
+    let (_, params) = registry
+        .match_route("/user/a/b", "GET", None, |_| None)
+        .expect("回退链应命中 catch-all");
+    assert_eq!(params, vec![("path".to_string(), "a/b".to_string())]);
+}
+
+#[test]
+fn test_catchall_matches_bare_prefix() {
+    let mut def = RouteDefinition::new("api-route", "lb://svc");
+    def.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![def]).unwrap();
+
+    for path in ["/api", "/api/", "/api/x", "/api/x/y"] {
+        let matched = registry.match_route(path, "GET", None, |_| None);
+        assert!(matched.is_some(), "路径 [{}] 应命中 catch-all", path);
+    }
+}
+
+#[test]
+fn test_format_matchit_path_bare_catchall() {
+    assert_eq!(format_matchit_path("/**"), "/{*path}");
+    assert_eq!(format_matchit_path("/*"), "/{seg}");
+    assert_eq!(format_matchit_path("/api/**"), "/api/{*path}");
+    assert_eq!(format_matchit_path("/api/*"), "/api/{seg}");
+    assert_eq!(format_matchit_path("/api/v1/**"), "/api/v1/{*path}");
+    assert_eq!(format_matchit_path("no-slash/**"), "/no-slash/{*path}");
+    assert_eq!(format_matchit_path("/user/{id}"), "/user/{id}");
+}
+
+#[test]
+fn test_bare_prefix_double_conflict_creates_single_fallback_entry() {
+    let mut catch_def = RouteDefinition::new("catch", "lb://b");
+    catch_def.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        method: Some(vec!["POST".to_string()]),
+        ..Default::default()
+    };
+    let mut exact_def1 = RouteDefinition::new("exact1", "lb://a");
+    exact_def1.predicates = Predicates {
+        path: Some(vec!["/api".to_string()]),
+        method: Some(vec!["GET".to_string()]),
+        ..Default::default()
+    };
+    let mut exact_def2 = RouteDefinition::new("exact2", "lb://c");
+    exact_def2.predicates = Predicates {
+        path: Some(vec!["/api/".to_string()]),
+        method: Some(vec!["GET".to_string()]),
+        ..Default::default()
+    };
+    let registry =
+        RouteRegistry::new(vec![catch_def, exact_def1, exact_def2]).expect("冲突不应使构建失败");
+
+    let catch_entries = registry
+        .fallbacks
+        .iter()
+        .filter(|f| f.paths.iter().any(|p| p.ends_with("{*path}")))
+        .count();
+    assert_eq!(
+        catch_entries, 1,
+        "双裸前缀冲突只应产生一条 catch-all 回退条目,实际 {} 条",
+        catch_entries
+    );
+
+    assert!(
+        registry
+            .match_route("/api", "POST", None, |_| None)
+            .is_some()
+    );
+    assert!(
+        registry
+            .match_route("/api/x", "POST", None, |_| None)
+            .is_some()
+    );
+}
+
+#[test]
+fn test_bare_catchall_route_matches_normal_paths() {
+    let mut def = RouteDefinition::new("catchall-route", "lb://svc");
+    def.predicates = Predicates {
+        path: Some(vec!["/**".to_string()]),
+        method: None,
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![def]).unwrap();
+    for path in ["/", "/x", "/x/y", "/a/b/c"] {
+        let matched = registry.match_route(path, "GET", None, |_| None);
+        assert!(matched.is_some(), "路径 [{}] 应命中根级 catch-all", path);
+    }
+}

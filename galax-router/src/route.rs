@@ -1,4 +1,6 @@
 use galax_common::{PluginDefinition, Predicates, RouteDefinition, TimeoutConfig, UpstreamTarget};
+use std::borrow::Cow;
+use std::net::Ipv6Addr;
 
 /// 运行时路由实体。
 #[derive(Debug, Clone)]
@@ -101,7 +103,7 @@ fn clean_host_port(host: &str) -> &str {
     // 未括 IPv6 字面量(如 "2001:db8::1" 或 "2001:db8::1:8080"——末段 8080
     // 是合法 16 位组):先按完整地址解析,成功则整体返回。旧实现冒号切分
     // 会把 IPv6 截断成首段("2001"),与 host 谓词静默失配。
-    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+    if trimmed.parse::<Ipv6Addr>().is_ok() {
         return trimmed;
     }
     // 域名或 IPv4 如 "api.example.com:8080" 或 "127.0.0.1:8080"
@@ -122,7 +124,7 @@ fn clean_host_port(host: &str) -> &str {
 fn strip_ipv6_brackets(s: &str) -> &str {
     if let Some(inner) = s.strip_prefix('[') {
         if let Some(inner) = inner.strip_suffix(']') {
-            if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            if inner.parse::<Ipv6Addr>().is_ok() {
                 return inner;
             }
         }
@@ -143,10 +145,10 @@ fn trim_trailing_dot(s: &str) -> &str {
 /// (`::1` 与 `0:0:0:0:0:0:0:1` 是同一地址、文本不同,归一为同一形式后比较),
 /// 否则原样借用返回。仅当两侧都可解析为 IPv6 时才可能触发规范化比较,
 /// 对非 IPv6 输入零行为变化(纯增匹配)。
-fn canonicalize_ipv6<'a>(s: &'a str) -> std::borrow::Cow<'a, str> {
-    match s.parse::<std::net::Ipv6Addr>() {
-        Ok(addr) => std::borrow::Cow::Owned(addr.to_string()),
-        Err(_) => std::borrow::Cow::Borrowed(s),
+fn canonicalize_ipv6<'a>(s: &'a str) -> Cow<'a, str> {
+    match s.parse::<Ipv6Addr>() {
+        Ok(addr) => Cow::Owned(addr.to_string()),
+        Err(_) => Cow::Borrowed(s),
     }
 }
 

@@ -1,0 +1,153 @@
+use crate::route::Route;
+use std::sync::Arc;
+
+/// 挂载在 Radix Tree 节点的候选路由链
+#[derive(Clone, Debug)]
+pub struct RouteChain {
+    /// 候选路由列表，按 Order 升序 (数值越小越优先) 排序
+    pub routes: Vec<Arc<Route>>,
+}
+
+/// 回退链条目。
+///
+/// 树外的冲突路由没有 matchit 路径校验,评估时必须用 [`matches_fallback_path`]
+/// 对每条模式做路径约束,否则任意路径的请求都可能命中回退路由并被错误转发。
+pub(crate) struct FallbackEntry {
+    /// 该条目的路径模式列表(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`),
+    /// 评估时按 OR 语义做路径约束;路径参数由 [`matches_fallback_path`] 同步收集。
+    pub(crate) paths: Vec<String>,
+    pub(crate) chain: RouteChain,
+}
+
+/// 回退链路径模式匹配:判断请求路径是否落在某条 matchit 风格模式的范围内,
+/// 命中时同步收集路径参数(参数段的值与 catch-all 的 `{*path}` 值)。
+///
+/// 返回 `None` 表示不匹配;`Some(params)` 表示命中,params 为 `(参数名, 值)` 列表
+/// (无参数模式为空列表)。树外的冲突路由没有 matchit 校验,此函数同时承担
+/// 路径约束与参数提取,否则命中回退链的参数路由会丢失 `{id}` 等参数值:
+/// - `{*path}` 结尾 → catch-all:前缀(可能含参数段,如 `/orgs/{org}/{*path}`)段级匹配,
+///   参数段值写入结果,剩余路径以 `/` 拼接为 `path` 参数
+/// - 含 `{param}` → 参数模式:段数一致且静态段逐一相等,参数段值写入结果
+/// - 其余 → 静态精确匹配,无参数
+pub(crate) fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(String, String)>> {
+    if let Some(rest) = pattern.strip_suffix("{*path}") {
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            // 根级 catch-all:整个路径(去前导 /)即为 {*path} 参数
+            return Some(vec![(
+                "path".to_string(),
+                path.trim_start_matches('/').to_string(),
+            )]);
+        }
+        let rest_segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if path_segs.len() < rest_segs.len() {
+            return None;
+        }
+        let mut params = Vec::with_capacity(rest_segs.len() + 1);
+        for (p, a) in rest_segs.iter().zip(path_segs.iter()) {
+            if p.starts_with('{') && p.ends_with('}') {
+                params.push((p[1..p.len() - 1].to_string(), a.to_string()));
+            } else if p != a {
+                return None;
+            }
+        }
+        params.push((
+            "path".to_string(),
+            catch_all_raw_remainder(path, rest_segs.len()),
+        ));
+        Some(params)
+    } else if pattern.contains('{') {
+        let pat_segs: Vec<&str> = pattern.split('/').collect();
+        let path_segs: Vec<&str> = path.split('/').collect();
+        if pat_segs.len() != path_segs.len() {
+            return None;
+        }
+        let mut params = Vec::new();
+        for (p, a) in pat_segs.iter().zip(path_segs.iter()) {
+            if p.starts_with('{') && p.ends_with('}') {
+                params.push((p[1..p.len() - 1].to_string(), a.to_string()));
+            } else if p != a {
+                return None;
+            }
+        }
+        Some(params)
+    } else if path == pattern {
+        Some(Vec::new())
+    } else {
+        None
+    }
+}
+
+/// 提取 catch-all 前缀匹配后的原始剩余字节作为 `{*path}` 值。
+fn catch_all_raw_remainder(path: &str, consumed_segments: usize) -> String {
+    let bytes = path.as_bytes();
+    let mut nonempty = 0usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let seg_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'/')
+            .map(|p| pos + p)
+            .unwrap_or(bytes.len());
+        if seg_end > pos {
+            nonempty += 1;
+            if nonempty == consumed_segments {
+                let after = if seg_end < bytes.len() {
+                    seg_end + 1
+                } else {
+                    seg_end
+                };
+                return path[after..].to_string();
+            }
+        }
+        pos = seg_end + 1;
+    }
+    String::new()
+}
+
+/// 回退链路径模式约束的**无分配**判定版:仅返回是否命中,不收集路径参数。
+pub(crate) fn matches_fallback_path_constrained(path: &str, pattern: &str) -> bool {
+    let mut path_segs = path.split('/').filter(|s| !s.is_empty());
+    if let Some(rest) = pattern.strip_suffix("{*path}") {
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            return true;
+        }
+        for p in rest.split('/').filter(|s| !s.is_empty()) {
+            let Some(seg) = path_segs.next() else {
+                return false;
+            };
+            let wildcard = p.starts_with('{') && p.ends_with('}');
+            if !wildcard && p != seg {
+                return false;
+            }
+        }
+        true
+    } else if pattern.contains('{') {
+        let mut pat_segs = pattern.split('/');
+        for seg in path.split('/') {
+            let Some(p) = pat_segs.next() else {
+                return false;
+            };
+            let wildcard = p.starts_with('{') && p.ends_with('}');
+            if !wildcard && p != seg {
+                return false;
+            }
+        }
+        pat_segs.next().is_none()
+    } else {
+        path == pattern
+    }
+}
+
+/// 提取 catch-all 模式的裸前缀:如 `/api/{*path}` -> `/api`,根级 `/{*path}` -> `/`。
+pub(crate) fn catch_all_bare_prefix(pattern: &str) -> Option<String> {
+    let p = pattern.strip_suffix("{*path}")?;
+    let p = p.trim_end_matches('/');
+    if p.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(p.to_string())
+    }
+}

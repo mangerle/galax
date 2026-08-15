@@ -5,6 +5,8 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinHandle;
 
@@ -93,7 +95,7 @@ impl DnsDiscoveryClient {
                 // resolve_interval_secs=0 时为一次性重试模式(初始解析失败触发):
                 // 解析成功即退出;失败则按固定间隔重试,成功后退出。
                 // resolve_interval_secs>0 时为周期解析模式:永不退出。
-                let interval = std::time::Duration::from_secs(if resolve_interval_secs > 0 {
+                let interval = Duration::from_secs(if resolve_interval_secs > 0 {
                     resolve_interval_secs
                 } else {
                     10 // 一次性重试模式的固定间隔
@@ -185,7 +187,7 @@ impl DnsDiscoveryClient {
         // DNS lookup 需要端口参数,但 A 记录查询不依赖端口;用 0 即可
         let lookup_port = port.unwrap_or(0);
         let lookup = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            Duration::from_secs(5),
             tokio::net::lookup_host((domain, lookup_port)),
         )
         .await
@@ -220,7 +222,7 @@ impl DnsDiscoveryClient {
                 // DNS 发现源的 domain 与 service_name 解耦,转发时需要用域名而非服务名
                 metadata: HashMap::from([("_dns_domain".to_string(), domain.to_string())]),
                 weight: 100,
-                active_conns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                active_conns: Arc::new(AtomicUsize::new(0)),
             });
         }
 

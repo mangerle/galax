@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -132,8 +133,8 @@ pub enum DiscoveryConfig {
 /// 手写 Debug:Nacos/Eureka 源的 `password` 输出 `******`,避免注册中心凭据进
 /// 日志/错误上下文(最小披露原则,与 UserDefinition 一致)。`GatewayConfig` 与
 /// `DynamicConfig` 的 derive(Debug) 经字段级委托自动继承此脱敏,无需各自手写。
-impl std::fmt::Debug for DiscoveryConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for DiscoveryConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             Self::Static { id, services } => f
                 .debug_struct("Static")

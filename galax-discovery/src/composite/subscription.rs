@@ -1,0 +1,45 @@
+use crate::ServiceInstance;
+use crate::client::SubscriptionToken;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+/// 单服务的订阅上下文:各子源最新实例 cache + 合并回调。
+pub(crate) struct ServiceSubscription {
+    /// 本次订阅的身份句柄:subscribe 返回给调用方,unsubscribe 按此精确注销。
+    pub(crate) token: SubscriptionToken,
+    /// client_id -> 最新实例列表
+    pub(crate) cache: Mutex<BTreeMap<String, Vec<ServiceInstance>>>,
+    /// 子源 client_id 的配置列表序快照:merge_cache 按此顺序去重,
+    /// 保证与 [`get_instances`](crate::composite::CompositeDiscoveryClient::get_instances) 的
+    /// 「配置列表序首现胜出」完全一致。
+    pub(crate) order: Mutex<Vec<String>>,
+    /// 子源订阅句柄列表:(client_id, 句柄)。unsubscribe 时按句柄精确注销
+    /// 各子源回调,不碰并发新订阅注册的回调。
+    pub(crate) child_tokens: Mutex<Vec<(String, SubscriptionToken)>>,
+    /// 合并回调(LB 实例刷新)
+    pub(crate) callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+}
+
+impl ServiceSubscription {
+    /// 合并所有子源实例并去重。
+    ///
+    /// 按配置列表序遍历(与 get_instances 一致):多源提供相同 instance_id 时,
+    /// 配置列表中靠前的源胜出。
+    pub(crate) fn merge_cache(&self) -> Vec<ServiceInstance> {
+        let guard = self.cache.lock();
+        let order = self.order.lock();
+        let mut merged_instances = Vec::new();
+        let mut merged_seen_ids: HashSet<&str> = HashSet::new();
+        for id in order.iter() {
+            if let Some(list) = guard.get(id) {
+                for inst in list {
+                    if merged_seen_ids.insert(inst.instance_id.as_str()) {
+                        merged_instances.push(inst.clone());
+                    }
+                }
+            }
+        }
+        merged_instances
+    }
+}
