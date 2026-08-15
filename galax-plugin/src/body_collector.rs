@@ -1,0 +1,169 @@
+use bytes::Bytes;
+
+/// Body 缓冲收集结果枚举。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferResult {
+    /// 正在缓冲中间块，当前分块数据已被吸收且原 chunk 已置为 None，插件应继续等待后续分块。
+    Buffering,
+    /// 缓冲接收完成（到达 end_of_stream），产出完整的 Body 字节序列供插件执行全量解析/校验/转换。
+    Completed(Bytes),
+    /// 请求体/响应体累计字节数超过设定的最大上限，触发内存防护拦截。
+    Exceeded { current_len: usize, limit: usize },
+}
+
+/// 通用流式 Body 缓冲防护收集器。
+///
+/// 专为需要全量 Body 语义的插件（如 JSON Schema 校验、WAF 规则扫描、JSON 转换、请求体解压缩等）设计：
+/// 1. **严格扣留（Zero Leakage）**：在分块流式传输期间（`end_of_stream == false`）通过 `body.take()` 自动扣留数据，
+///    确保未经验证或转换的数据块绝不提前泄漏给下游或上游后端；
+/// 2. **内存有界防护（DoS Prevention）**：在追加每个分块前执行边界检查，一旦累积字节超过 `max_size` 立即返回 `BufferResult::Exceeded`，
+///    从根源上杜绝恶意构造的大 Payload 撑爆网关内存引发 OOM；
+/// 3. **安全交付与重放**：到达 `end_of_stream` 时无缝移交完整的 `Bytes`，插件校验或转换通过后可一次性写回 `*body = Some(...)`。
+#[derive(Debug, Clone)]
+pub struct BodyBufferCollector {
+    buffer: Vec<u8>,
+    max_size: usize,
+    exceeded: bool,
+}
+
+impl BodyBufferCollector {
+    /// 创建一个新的 Body 缓冲收集器，指定最大允许缓冲的字节数。
+    pub fn new(max_size: usize) -> Self {
+        Self {
+            buffer: Vec::new(),
+            max_size,
+            exceeded: false,
+        }
+    }
+
+    /// 处理一个传入的数据分块。
+    ///
+    /// - 自动从 `body` 中 `take()` 出分块字节（使原 `*body = None`），避免数据提前泄漏；
+    /// - 检查累积大小是否超过 `max_size`，超限立即标记 `exceeded` 并返回 `BufferResult::Exceeded`；
+    /// - 当 `end_of_stream` 为 `true` 时，若未超限则返回完整的 `BufferResult::Completed`。
+    pub fn collect_chunk(
+        &mut self,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> BufferResult {
+        if self.exceeded {
+            let current = self
+                .buffer
+                .len()
+                .saturating_add(body.as_ref().map(|b| b.len()).unwrap_or(0));
+            *body = None;
+            return BufferResult::Exceeded {
+                current_len: current,
+                limit: self.max_size,
+            };
+        }
+
+        if let Some(chunk) = body.take() {
+            if self.buffer.len().saturating_add(chunk.len()) > self.max_size {
+                self.exceeded = true;
+                return BufferResult::Exceeded {
+                    current_len: self.buffer.len() + chunk.len(),
+                    limit: self.max_size,
+                };
+            }
+            self.buffer.extend_from_slice(&chunk);
+        }
+
+        if end_of_stream {
+            BufferResult::Completed(Bytes::from(std::mem::take(&mut self.buffer)))
+        } else {
+            BufferResult::Buffering
+        }
+    }
+
+    /// 获取当前已缓冲的字节数。
+    pub fn current_len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// 是否已经超限。
+    pub fn is_exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    /// 重置收集器状态。
+    pub fn reset(&mut self) {
+        self.buffer.clear();
+        self.exceeded = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_body_buffer_collector_normal_flow() {
+        let mut collector = BodyBufferCollector::new(1024);
+
+        // 块 1 (中间块)
+        let mut chunk1 = Some(Bytes::from_static(b"hello "));
+        let res1 = collector.collect_chunk(&mut chunk1, false);
+        assert_eq!(res1, BufferResult::Buffering);
+        assert!(chunk1.is_none(), "中间块必须被扣留清空为 None");
+        assert_eq!(collector.current_len(), 6);
+
+        // 块 2 (结束块)
+        let mut chunk2 = Some(Bytes::from_static(b"world!"));
+        let res2 = collector.collect_chunk(&mut chunk2, true);
+        assert!(chunk2.is_none());
+        match res2 {
+            BufferResult::Completed(full) => {
+                assert_eq!(full.as_ref(), b"hello world!");
+            }
+            _ => panic!("应当返回 Completed"),
+        }
+    }
+
+    #[test]
+    fn test_body_buffer_collector_exceed_limit() {
+        let mut collector = BodyBufferCollector::new(10);
+
+        // 块 1: 6 字节
+        let mut chunk1 = Some(Bytes::from_static(b"123456"));
+        let res1 = collector.collect_chunk(&mut chunk1, false);
+        assert_eq!(res1, BufferResult::Buffering);
+
+        // 块 2: 6 字节，累计 12 > 10
+        let mut chunk2 = Some(Bytes::from_static(b"789012"));
+        let res2 = collector.collect_chunk(&mut chunk2, false);
+        match res2 {
+            BufferResult::Exceeded { current_len, limit } => {
+                assert_eq!(current_len, 12);
+                assert_eq!(limit, 10);
+            }
+            _ => panic!("应当返回 Exceeded"),
+        }
+        assert!(collector.is_exceeded());
+
+        // 后续即使再收到 chunk，也持续返回 Exceeded 并扣留置 None
+        let mut chunk3 = Some(Bytes::from_static(b"extra"));
+        let res3 = collector.collect_chunk(&mut chunk3, true);
+        assert_eq!(
+            res3,
+            BufferResult::Exceeded {
+                current_len: 11,
+                limit: 10
+            }
+        );
+        assert!(chunk3.is_none());
+    }
+
+    #[test]
+    fn test_body_buffer_collector_empty_body_stream() {
+        let mut collector = BodyBufferCollector::new(1024);
+        let mut empty = None;
+        let res = collector.collect_chunk(&mut empty, true);
+        match res {
+            BufferResult::Completed(bytes) => {
+                assert!(bytes.is_empty());
+            }
+            _ => panic!("空流应当返回空的 Completed"),
+        }
+    }
+}

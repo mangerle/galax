@@ -1,10 +1,12 @@
 //! galax-plugin 模块定义了插件的核心抽象，并提供了常见的网关插件工厂与实现。
 
+pub mod body_collector;
 pub mod context;
 pub mod factory;
 pub mod impls;
 pub mod traits;
 
+pub use body_collector::{BodyBufferCollector, BufferResult};
 pub use context::GatewayCtx;
 pub use factory::{PluginRegistry, create_plugin, validate_plugin};
 pub use impls::{
@@ -13,3 +15,4 @@ pub use impls::{
 };
 
 pub use traits::{GatewayPlugin, PluginAction, PluginCreator};
+
