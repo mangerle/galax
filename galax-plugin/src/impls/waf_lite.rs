@@ -5,6 +5,7 @@ use crate::traits::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::proxy::Session;
+use galax_common::url_util::percent_decode;
 use regex::RegexSet;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -162,13 +163,17 @@ impl GatewayPlugin for WafLitePlugin {
     ) -> anyhow::Result<PluginAction> {
         let req_header = session.req_header();
 
-        // 1. 扫描 URI 路径
-        let path = req_header.uri.path();
-        if let Some(rule) = self.inspect_text(path) {
+        // 1. 扫描 URI 路径(原始 + URL 解码输入规范化，防御 %2e%2e 等编码绕过)
+        let raw_path = req_header.uri.path();
+        let decoded_path = percent_decode(raw_path);
+        if let Some(rule) = self
+            .inspect_text(raw_path)
+            .or_else(|| self.inspect_text(&decoded_path))
+        {
             log::warn!(
                 "WafLite 触发规则 [{}] 于 URI 路径: {}, mode={:?}",
                 rule.name(),
-                path,
+                raw_path,
                 self.mode
             );
             if self.mode == WafMode::Block {
@@ -180,9 +185,13 @@ impl GatewayPlugin for WafLitePlugin {
             }
         }
 
-        // 2. 扫描 Query 参数
+        // 2. 扫描 Query 参数(原始 + URL 解码输入规范化，防御 %3Cscript%3E 等编码绕过)
         if let Some(query) = req_header.uri.query() {
-            if let Some(rule) = self.inspect_text(query) {
+            let decoded_query = percent_decode(query);
+            if let Some(rule) = self
+                .inspect_text(query)
+                .or_else(|| self.inspect_text(&decoded_query))
+            {
                 log::warn!(
                     "WafLite 触发规则 [{}] 于 Query 参数: {}, mode={:?}",
                     rule.name(),
@@ -239,7 +248,7 @@ impl GatewayPlugin for WafLitePlugin {
 
             if !is_binary {
                 let state = WafBodyState { buffer: Vec::new() };
-                ctx.protocol_state = Some(Box::new(state));
+                ctx.set_state(state);
             }
         }
 
@@ -253,11 +262,7 @@ impl GatewayPlugin for WafLitePlugin {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        let Some(state_any) = &mut ctx.protocol_state else {
-            return Ok(PluginAction::Continue);
-        };
-
-        let Some(state) = state_any.downcast_mut::<WafBodyState>() else {
+        let Some(state) = ctx.get_state_mut::<WafBodyState>() else {
             return Ok(PluginAction::Continue);
         };
 
@@ -399,5 +404,36 @@ mod tests {
             Some(WafRule::PathTraversal)
         );
         assert!(plugin.inspect_text("/api/v1/users/list").is_none());
+    }
+
+    /// 回归:URL 编码的 Payload 在经过规范化解码后必须被正确识别拦截(防编码绕过)。
+    #[test]
+    fn test_waf_lite_detect_encoded_payloads() {
+        let decoded_xss = percent_decode("%3Cscript%3Ealert(1)%3C/script%3E");
+        let decoded_sqli = percent_decode("1%20union%20select%20*%20from%20users");
+        let decoded_traversal = percent_decode("%2E%2E%2F%2E%2E%2Fetc%2Fpasswd");
+
+        let plugin = WafLitePlugin::new(WafLiteConfig {
+            rules: vec![
+                WafRule::Xss,
+                WafRule::SqlInjection,
+                WafRule::PathTraversal,
+            ],
+            mode: WafMode::Block,
+            reject_status: 403,
+            inspect_body: false,
+            body_limit: 1024,
+        })
+        .unwrap();
+
+        assert_eq!(plugin.inspect_text(&decoded_xss), Some(WafRule::Xss));
+        assert_eq!(
+            plugin.inspect_text(&decoded_sqli),
+            Some(WafRule::SqlInjection)
+        );
+        assert_eq!(
+            plugin.inspect_text(&decoded_traversal),
+            Some(WafRule::PathTraversal)
+        );
     }
 }
