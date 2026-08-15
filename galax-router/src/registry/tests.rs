@@ -516,7 +516,7 @@ fn test_query_param_key_percent_decoding() {
         path: Some(vec!["/api/**".to_string()]),
         query: Some(HashMap::from([(
             "my token".to_string(),
-            galax_common::HeaderMatch::Exact("secret 123".to_string()),
+            HeaderMatch::Exact("secret 123".to_string()),
         )])),
         ..Default::default()
     };
