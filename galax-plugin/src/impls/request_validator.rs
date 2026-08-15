@@ -1,3 +1,4 @@
+use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
 use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
@@ -18,7 +19,7 @@ fn default_true() -> bool {
 }
 
 fn default_body_limit() -> usize {
-    1024 * 1024 // 默认 1MB
+    4 * 1024 * 1024 // 默认 4MB
 }
 
 /// 请求体 JSON Schema 校验插件配置。
@@ -32,15 +33,14 @@ pub struct RequestValidatorConfig {
     /// 是否在响应体中返回详细的校验错误信息，默认 true
     #[serde(default = "default_true")]
     pub verbose_error: bool,
-    /// 请求体最大处理大小（字节），超过则跳过校验直接放行，默认 1MB
+    /// 请求体最大处理大小（字节），超过则拒绝请求，默认 4MB
     #[serde(default = "default_body_limit")]
     pub max_body_size: usize,
 }
 
-/// 暂存在 GatewayCtx.protocol_state 中的请求体校验状态
+/// 暂存在 GatewayCtx 中的请求体校验状态
 struct ValidatorState {
-    buffer: Vec<u8>,
-    skipped: bool,
+    collector: BodyBufferCollector,
 }
 
 /// 详细校验错误详情条目
@@ -124,7 +124,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
             return Ok(PluginAction::Continue);
         }
 
-        // 3. 检查 Content-Length：若已知超限则跳过校验放行
+        // 3. 检查 Content-Length：若已知超限则直接 413 拦截早停
         if let Some(content_length) = req_header
             .headers
             .get(http::header::CONTENT_LENGTH)
@@ -133,18 +133,24 @@ impl GatewayPlugin for RequestValidatorPlugin {
         {
             if content_length > self.max_body_size {
                 log::warn!(
-                    "RequestValidator: 请求体大小 [{}] 超出 max_body_size [{}], 跳过 Schema 校验",
+                    "RequestValidator: 请求体大小 [{}] 超出 max_body_size [{}] 字节限制",
                     content_length,
                     self.max_body_size
                 );
-                return Ok(PluginAction::Continue);
+                return Ok(PluginAction::reject(
+                    413,
+                    "Payload Too Large",
+                    &format!(
+                        "请求体大小超出限制，最大允许 {} 字节",
+                        self.max_body_size
+                    ),
+                ));
             }
         }
 
-        // 初始化缓冲状态
+        // 初始化缓冲收集器
         let state = ValidatorState {
-            buffer: Vec::new(),
-            skipped: false,
+            collector: BodyBufferCollector::new(self.max_body_size),
         };
         ctx.set_state(state);
 
@@ -162,100 +168,101 @@ impl GatewayPlugin for RequestValidatorPlugin {
             return Ok(PluginAction::Continue);
         };
 
-        if state.skipped {
-            return Ok(PluginAction::Continue);
-        }
-
-        if let Some(chunk) = body {
-            if state.buffer.len() + chunk.len() > self.max_body_size {
+        match state.collector.collect_chunk(body, end_of_stream) {
+            BufferResult::Buffering => {
+                // 中间块扣留，*body 已置为 None，避免提前泄漏给上游
+                Ok(PluginAction::Continue)
+            }
+            BufferResult::Exceeded {
+                current_len,
+                limit,
+            } => {
                 log::warn!(
-                    "RequestValidator: 请求体流式累计超过 max_body_size [{}], 跳过 Schema 校验",
-                    self.max_body_size
+                    "RequestValidator: 请求体累计大小 [{}] 超出上限 [{}], 触发拦截",
+                    current_len,
+                    limit
                 );
-                state.skipped = true;
-                state.buffer.clear();
-                return Ok(PluginAction::Continue);
+                Ok(PluginAction::reject(
+                    413,
+                    "Payload Too Large",
+                    &format!("请求体大小超出限制，最大允许 {} 字节", limit),
+                ))
             }
-            state.buffer.extend_from_slice(chunk);
-        }
-
-        if end_of_stream {
-            if state.skipped {
-                return Ok(PluginAction::Continue);
-            }
-
-            // 请求体为空且 end_of_stream
-            if state.buffer.is_empty() {
-                return Ok(PluginAction::Continue);
-            }
-
-            // 1. 反序列化 JSON
-            let json_value: serde_json::Value = match serde_json::from_slice(&state.buffer) {
-                Ok(v) => v,
-                Err(e) => {
-                    log::warn!("RequestValidator: 请求体不是合法的 JSON: {:?}", e);
-                    return Ok(PluginAction::reject(
-                        self.reject_status,
-                        "INVALID_JSON",
-                        "请求体不是合法的 JSON 格式",
-                    ));
+            BufferResult::Completed(full_bytes) => {
+                if full_bytes.is_empty() {
+                    return Ok(PluginAction::Continue);
                 }
-            };
 
-            // 2. 执行 Schema 校验
-            if let Err(first_error) = self.validator.validate(&json_value) {
-                log::warn!("RequestValidator: 请求体 JSON Schema 校验失败");
+                // 1. 反序列化 JSON
+                let json_value: serde_json::Value = match serde_json::from_slice(&full_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        log::warn!("RequestValidator: 请求体不是合法的 JSON: {:?}", e);
+                        return Ok(PluginAction::reject(
+                            self.reject_status,
+                            "INVALID_JSON",
+                            "请求体不是合法的 JSON 格式",
+                        ));
+                    }
+                };
 
-                if self.verbose_error {
-                    let mut errors = Vec::new();
-                    // 收集所有校验错误
-                    for err in self.validator.iter_errors(&json_value) {
-                        errors.push(SchemaErrorItem {
-                            path: err.instance_path.to_string(),
-                            message: err.to_string(),
+                // 2. 执行 Schema 校验
+                if let Err(first_error) = self.validator.validate(&json_value) {
+                    log::warn!("RequestValidator: 请求体 JSON Schema 校验失败");
+
+                    if self.verbose_error {
+                        let mut errors = Vec::new();
+                        // 收集所有校验错误
+                        for err in self.validator.iter_errors(&json_value) {
+                            errors.push(SchemaErrorItem {
+                                path: err.instance_path.to_string(),
+                                message: err.to_string(),
+                            });
+                        }
+                        if errors.is_empty() {
+                            errors.push(SchemaErrorItem {
+                                path: first_error.instance_path.to_string(),
+                                message: first_error.to_string(),
+                            });
+                        }
+
+                        #[derive(Serialize)]
+                        struct VerboseRejectResponse {
+                            error: &'static str,
+                            message: &'static str,
+                            details: Vec<SchemaErrorItem>,
+                        }
+
+                        let resp = VerboseRejectResponse {
+                            error: "SCHEMA_VALIDATION_FAILED",
+                            message: "请求体未能通过 JSON Schema 规范校验",
+                            details: errors,
+                        };
+
+                        let body_str = serde_json::to_string(&resp).unwrap_or_else(|_| {
+                            r#"{"error":"SCHEMA_VALIDATION_FAILED","message":"Schema validation failed"}"#
+                                .to_string()
                         });
-                    }
-                    if errors.is_empty() {
-                        errors.push(SchemaErrorItem {
-                            path: first_error.instance_path.to_string(),
-                            message: first_error.to_string(),
+
+                        return Ok(PluginAction::ShortCircuit {
+                            status: self.reject_status,
+                            body: Bytes::from(body_str),
+                            headers: None,
                         });
+                    } else {
+                        return Ok(PluginAction::reject(
+                            self.reject_status,
+                            "SCHEMA_VALIDATION_FAILED",
+                            "请求体未能通过 JSON Schema 规范校验",
+                        ));
                     }
-
-                    #[derive(Serialize)]
-                    struct VerboseRejectResponse {
-                        error: &'static str,
-                        message: &'static str,
-                        details: Vec<SchemaErrorItem>,
-                    }
-
-                    let resp = VerboseRejectResponse {
-                        error: "SCHEMA_VALIDATION_FAILED",
-                        message: "请求体未能通过 JSON Schema 规范校验",
-                        details: errors,
-                    };
-
-                    let body_str = serde_json::to_string(&resp).unwrap_or_else(|_| {
-                        r#"{"error":"SCHEMA_VALIDATION_FAILED","message":"Schema validation failed"}"#
-                            .to_string()
-                    });
-
-                    return Ok(PluginAction::ShortCircuit {
-                        status: self.reject_status,
-                        body: bytes::Bytes::from(body_str),
-                        headers: None,
-                    });
-                } else {
-                    return Ok(PluginAction::reject(
-                        self.reject_status,
-                        "SCHEMA_VALIDATION_FAILED",
-                        "请求体未能通过 JSON Schema 规范校验",
-                    ));
                 }
+
+                // 校验通过：一次性注入完整的请求体发往上游后端
+                *body = Some(full_bytes);
+                Ok(PluginAction::Continue)
             }
         }
-
-        Ok(PluginAction::Continue)
     }
 }
 
@@ -337,4 +344,51 @@ mod tests {
         let short_data = serde_json::json!({ "user_id": "a" });
         assert!(plugin.validator.validate(&short_data).is_err());
     }
+
+    #[tokio::test]
+    async fn test_request_validator_streaming_body_filter() {
+        let json = serde_json::json!({
+            "schema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" }
+                }
+            }
+        });
+        let config: RequestValidatorConfig = serde_json::from_value(json).unwrap();
+        let plugin = RequestValidatorPlugin::new(config).unwrap();
+
+        let (_client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+        let mut ctx = GatewayCtx::default();
+        ctx.set_state(ValidatorState {
+            collector: BodyBufferCollector::new(1024),
+        });
+
+        // 块 1 (中间块): 必须被扣留，*body 置为 None
+        let mut chunk1 = Some(Bytes::from_static(b"{\"name\":"));
+        let action1 = plugin
+            .request_body_filter(&mut session, &mut chunk1, false, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(action1, PluginAction::Continue);
+        assert!(chunk1.is_none(), "中间块必须被扣留置 None");
+
+        // 块 2 (结束块): 校验通过，整包注入 *body
+        let mut chunk2 = Some(Bytes::from_static(b"\"bob\"}"));
+        let action2 = plugin
+            .request_body_filter(&mut session, &mut chunk2, true, &mut ctx)
+            .await
+            .unwrap();
+        assert_eq!(action2, PluginAction::Continue);
+        assert_eq!(
+            chunk2.unwrap().as_ref(),
+            b"{\"name\":\"bob\"}",
+            "校验通过后必须一次性注入完整请求体"
+        );
+    }
 }
+
+
