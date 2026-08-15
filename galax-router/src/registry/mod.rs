@@ -170,10 +170,15 @@ impl RouteRegistry {
                 });
 
                 if is_matched {
-                    let mut params = Vec::with_capacity(matched.params.len());
-                    for (k, v) in matched.params.iter() {
-                        params.push((k.to_string(), v.to_string()));
-                    }
+                    let params = if matched.params.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut p = Vec::with_capacity(matched.params.len());
+                        for (k, v) in matched.params.iter() {
+                            p.push((k.to_string(), v.to_string()));
+                        }
+                        p
+                    };
                     return Some((route, params));
                 }
             }
