@@ -257,6 +257,7 @@ fn summarize_events(events: &[ConfigEvent]) -> String {
         .map(|e| match e {
             ConfigEvent::RouteCreated(_) => "RouteCreated",
             ConfigEvent::RouteUpdated(_) => "RouteUpdated",
+            ConfigEvent::RouteOrderChanged(_) => "RouteOrderChanged",
             ConfigEvent::RouteDeleted(_) => "RouteDeleted",
             ConfigEvent::GlobalPluginUpserted(_) => "GlobalPluginUpserted",
             ConfigEvent::GlobalPluginDeleted(_) => "GlobalPluginDeleted",

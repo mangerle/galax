@@ -383,6 +383,7 @@ impl Gateway {
                 e,
                 ConfigEvent::RouteCreated(_)
                     | ConfigEvent::RouteUpdated(_)
+                    | ConfigEvent::RouteOrderChanged(_)
                     | ConfigEvent::RouteDeleted(_)
                     | ConfigEvent::GlobalPluginUpserted(_)
                     | ConfigEvent::GlobalPluginDeleted(_)

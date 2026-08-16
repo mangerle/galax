@@ -139,8 +139,8 @@ fn test_diff_pure_reorder_still_emits_route_updated() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ConfigEvent::RouteUpdated(_))),
-        "纯重排必须产出 RouteUpdated,实际: {:?}",
+            .any(|e| matches!(e, ConfigEvent::RouteOrderChanged(ids) if ids == &["b", "a"])),
+        "纯重排必须产出 RouteOrderChanged,实际: {:?}",
         events
     );
 }

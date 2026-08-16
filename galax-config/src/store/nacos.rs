@@ -478,8 +478,8 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, ConfigEvent::RouteUpdated(_))),
-            "纯重排必须产出 RouteUpdated 驱动重建,实际: {events:?}"
+                .any(|e| matches!(e, ConfigEvent::RouteOrderChanged(_))),
+            "纯重排必须产出 RouteOrderChanged 驱动重建,实际: {events:?}"
         );
 
         // 内容变更 + 重排并存:既有 RouteUpdated 时不再重复标记

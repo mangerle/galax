@@ -56,9 +56,10 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
                         | ConfigEvent::RouteDeleted(_)
                 )
             })
-            && let Some(first) = new.routes.first()
         {
-            events.push(ConfigEvent::RouteUpdated(first.clone()));
+            events.push(ConfigEvent::RouteOrderChanged(
+                new.routes.iter().map(|r| r.id.clone()).collect(),
+            ));
         }
     }
 
