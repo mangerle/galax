@@ -380,9 +380,10 @@ fn map_nacos_instance(
         metadata: inst.metadata,
         // 权重比例:Nacos 权重为 f64 0..100(默认 1.0),网关权重为 u32(Static 默认 100)。
         // ×100 使两源默认值对齐(Nacos 1.0 ↔ Static 100);round 消除截断误差。
-        // 严密防御 NaN / 负值 / 零 / 无穷大异常：若权重非法或 <= 0.0，安全回退为基准权重 100。
-        weight: if inst.weight.is_finite() && inst.weight > 0.0 {
-            (inst.weight * 100.0).round().clamp(1.0, 100000.0) as u32
+        // Nacos 权重为 0.0 时代表实例被隔离/停用(不分发流量)，保留 0 权重；
+        // 若权重为 NaN、负数或无穷大等非法数值，安全回退为基准权重 100。
+        weight: if inst.weight.is_finite() && inst.weight >= 0.0 {
+            (inst.weight * 100.0).round().clamp(0.0, 100000.0) as u32
         } else {
             100
         },
