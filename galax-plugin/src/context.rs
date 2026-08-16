@@ -38,6 +38,9 @@ pub struct GatewayCtx {
     /// 是否已被插件短路。用于 `logging` 阶段去重:短路请求已在 `request_filter` 计过
     /// `REQUESTS`，不再重复计数。
     pub short_circuited: bool,
+    /// 响应体是否在中途中断/截断。若在 response_body_filter 阶段短路截断，下游已接收到部分损坏流，
+    /// 必须在 fail_to_proxy 中强制 `can_reuse_downstream: false`，防止长连接串流错位。
+    pub response_body_truncated: bool,
     /// 是否为 WebSocket 请求。WS 不记 `REQUEST_DURATION`(连接时长语义不符)，仅记 `REQUESTS`。
     pub is_websocket: bool,
     /// 是否为长连接请求(如 SSE GET,生命周期可达 30 分钟)。

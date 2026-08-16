@@ -483,6 +483,7 @@ impl Gateway {
                         Ok(PluginAction::ShortCircuit { .. }) => {
                             *body = None;
                             ctx.short_circuited = true;
+                            ctx.response_body_truncated = true;
                             // 响应体超限截断同样补记短路指标与请求计数(见 record_plugin_short_circuit)
                             let status = ctx.upstream_status.unwrap_or(502);
                             record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
