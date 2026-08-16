@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -170,8 +170,16 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         let (counter, ip_info) = match self.key_type {
             ConcurrencyKeyType::Global => (self.global_counter.clone(), None),
             ConcurrencyKeyType::Ip => {
-                let client_ip = resolve_client_ip(session, self.trust_xff)
-                    .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+                let Some(client_ip) = resolve_client_ip(session, self.trust_xff) else {
+                    log::warn!(
+                        "ConcurrencyLimit: 无法解析客户端 IP，直接拒绝请求以防共享未指定 IP 桶耗尽配额"
+                    );
+                    return Ok(PluginAction::ShortCircuit {
+                        status: self.reject_status,
+                        body: self.reject_body.clone(),
+                        headers: None,
+                    });
+                };
                 let c = match self.get_ip_counter(client_ip) {
                     Some(c) => c,
                     None => {
