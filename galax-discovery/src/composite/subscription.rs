@@ -3,6 +3,7 @@ use crate::client::SubscriptionToken;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// 单服务的订阅上下文:各子源最新实例 cache + 合并回调。
 pub(crate) struct ServiceSubscription {
@@ -19,6 +20,8 @@ pub(crate) struct ServiceSubscription {
     pub(crate) child_tokens: Mutex<Vec<(String, SubscriptionToken)>>,
     /// 合并回调(LB 实例刷新)
     pub(crate) callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+    /// 订阅是否已退役/取消。当订阅被替换或退订时置真，通知后台重试任务立即终止
+    pub(crate) cancelled: Arc<AtomicBool>,
 }
 
 impl ServiceSubscription {

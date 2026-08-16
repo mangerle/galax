@@ -158,7 +158,7 @@ impl CompositeDiscoveryClient {
                         clients_ref.clone(),
                         service_name.to_string(),
                         sub.clone(),
-                        Arc::new(AtomicBool::new(false)),
+                        sub.cancelled.clone(),
                     );
                     vec![]
                 }
@@ -369,17 +369,20 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
     ) -> Result<SubscriptionToken> {
         let clients = self.clients.load_full();
+        let cancelled = Arc::new(AtomicBool::new(false));
         let subscription = Arc::new(ServiceSubscription {
             token: SubscriptionToken::new(),
             cache: Mutex::new(BTreeMap::new()),
             order: Mutex::new(clients.iter().map(|c| c.client_id().to_string()).collect()),
             child_tokens: Mutex::new(Vec::new()),
             callback,
+            cancelled: cancelled.clone(),
         });
 
         {
             let mut map = self.subscriptions.lock();
             if let Some(old) = map.insert(service_name.to_string(), subscription.clone()) {
+                old.cancelled.store(true, Ordering::SeqCst);
                 self.retired
                     .lock()
                     .entry(service_name.to_string())
@@ -388,7 +391,6 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             }
         }
 
-        let cancelled = Arc::new(AtomicBool::new(false));
         let mut failed_fetch: Vec<String> = Vec::new();
         {
             use futures::future::join_all;
@@ -515,6 +517,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         let Some(subscription) = removed else {
             return Ok(());
         };
+        subscription.cancelled.store(true, Ordering::SeqCst);
 
         let child_tokens: Vec<(String, SubscriptionToken)> =
             subscription.child_tokens.lock().clone();
