@@ -328,6 +328,7 @@ impl Gateway {
         // (dispose 旧客户端并重放订阅推送),同 id 源的实例/元数据变更必须
         // 重建才能生效——旧实现按 id 过滤掉已存在的源,同 id 更新永久丢失。
         let to_add: Vec<_> = config.discovery_sources.clone();
+        let mut all_succeeded = true;
         if !to_add.is_empty() {
             let mut set = tokio::task::JoinSet::new();
             for src in to_add {
@@ -347,12 +348,20 @@ impl Gateway {
                     }
                     Ok((id, Err(e))) => {
                         log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, e);
+                        all_succeeded = false;
                     }
-                    Err(e) => log::error!("发现源构建任务异步 join 失败: {:?}", e),
+                    Err(e) => {
+                        log::error!("发现源构建任务异步 join 失败: {:?}", e);
+                        all_succeeded = false;
+                    }
                 }
             }
         }
-        *self.last_synced_discovery.lock() = Some(config.discovery_sources.clone());
+        if all_succeeded {
+            *self.last_synced_discovery.lock() = Some(config.discovery_sources.clone());
+        } else {
+            *self.last_synced_discovery.lock() = None;
+        }
     }
 
     /// 按 [`ConfigEvent`] 细粒度增量应用配置变更
