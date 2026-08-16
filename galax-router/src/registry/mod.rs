@@ -147,7 +147,7 @@ impl RouteRegistry {
         &self,
         path: &str,
         method: &str,
-        query_str: Option<&'a str>,
+        query_str: Option<&str>,
         mut get_header: F,
     ) -> Option<RouteMatch<'_>>
     where
@@ -161,15 +161,15 @@ impl RouteRegistry {
     }
 
     /// 匹配请求（支持多值 Header 遍历）。
-    pub fn match_route_multi<'a, F>(
+    pub fn match_route_multi<F>(
         &self,
         path: &str,
         method: &str,
-        query_str: Option<&'a str>,
+        query_str: Option<&str>,
         mut get_headers: F,
     ) -> Option<RouteMatch<'_>>
     where
-        F: FnMut(&str, &mut dyn FnMut(&'a str) -> bool),
+        F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
     {
         let query_cache: RefCell<Option<HashMap<String, String>>> = RefCell::new(None);
 

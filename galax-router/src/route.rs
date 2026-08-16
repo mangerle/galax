@@ -37,14 +37,14 @@ impl From<RouteDefinition> for Route {
 
 impl Route {
     /// 评估当前路由的所有断言谓词是否全部匹配 (AND 关系)
-    pub fn matches_predicates<'a, FH, FQ>(
+    pub fn matches_predicates<FH, FQ>(
         &self,
         method: &str,
         mut get_headers: FH,
         mut get_query_param: FQ,
     ) -> bool
     where
-        FH: FnMut(&str, &mut dyn FnMut(&'a str) -> bool),
+        FH: FnMut(&str, &mut dyn FnMut(&str) -> bool),
         // Query 值需要 URL 解码(+ -> 空格, %xx -> 字节),返回 owned String
         FQ: FnMut(&str) -> Option<String>,
     {
