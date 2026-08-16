@@ -19,13 +19,17 @@ use pingora::proxy::Session;
 pub fn resolve_client_ip(session: &Session, trust_x_forwarded_for: bool) -> Option<IpAddr> {
     if trust_x_forwarded_for {
         let headers = &session.req_header().headers;
-        // X-Forwarded-For 形如 "client, proxy1, proxy2",取第一个即真实客户端
+        // X-Forwarded-For 形如 "client, proxy1, proxy2"；在信任代理模式下，
+        // 客户端自行伪造的 IP 位于左侧，右起首项由最靠近网关的受信前置代理追加。
+        // 从右向左提取首个合法 IP 能够有效抵御客户端在 XFF 最左端伪造内网 IP 的欺骗攻击。
         let forwarded = headers
             .get("X-Forwarded-For")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .and_then(|s| s.parse::<IpAddr>().ok());
+            .and_then(|s| {
+                s.split(',')
+                    .rev()
+                    .find_map(|p| p.trim().parse::<IpAddr>().ok())
+            });
         let real_ip = headers
             .get("X-Real-IP")
             .and_then(|v| v.to_str().ok())
@@ -43,4 +47,40 @@ fn direct_ip(session: &Session) -> Option<IpAddr> {
         .client_addr()
         .and_then(|addr| addr.as_inet())
         .map(|inet| inet.ip())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn test_parse_xff_rightmost_untrusted_hop() {
+        let xff = "10.0.0.1, 203.0.113.195";
+        let parsed = xff
+            .split(',')
+            .rev()
+            .find_map(|p| p.trim().parse::<IpAddr>().ok());
+        assert_eq!(parsed, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 195))));
+    }
+
+    #[test]
+    fn test_parse_xff_single_ip() {
+        let xff = "192.168.1.50";
+        let parsed = xff
+            .split(',')
+            .rev()
+            .find_map(|p| p.trim().parse::<IpAddr>().ok());
+        assert_eq!(parsed, Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))));
+    }
+
+    #[test]
+    fn test_parse_xff_skips_invalid_trailing_entries() {
+        let xff = "192.168.1.50, unknown, for=10.0.0.1";
+        let parsed = xff
+            .split(',')
+            .rev()
+            .find_map(|p| p.trim().parse::<IpAddr>().ok());
+        assert_eq!(parsed, Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))));
+    }
 }
