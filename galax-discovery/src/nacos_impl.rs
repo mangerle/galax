@@ -378,12 +378,14 @@ fn map_nacos_instance(
         ip: inst.ip,
         port,
         metadata: inst.metadata,
-        // 权重比例:Nacos 权重为 f64 0..100(默认 1.0),网关权重为 u32
-        // (Static 默认 100)。×100 使两源默认值对齐(Nacos 1.0 ↔ Static 100),
-        // 混合源加权时默认配置下的流量比例即符合直觉;round 而非截断,
-        // 消除 f64 乘法的小数截断误差。Nacos 权重上限 100.0 映射为 10000,
-        // 与 Static 显式配置 10000 等价(权重本质是相对比例,两源均可达到)。
-        weight: (inst.weight * 100.0).round() as u32,
+        // 权重比例:Nacos 权重为 f64 0..100(默认 1.0),网关权重为 u32(Static 默认 100)。
+        // ×100 使两源默认值对齐(Nacos 1.0 ↔ Static 100);round 消除截断误差。
+        // 严密防御 NaN / 负值 / 零 / 无穷大异常：若权重非法或 <= 0.0，安全回退为基准权重 100。
+        weight: if inst.weight.is_finite() && inst.weight > 0.0 {
+            (inst.weight * 100.0).round().clamp(1.0, 100000.0) as u32
+        } else {
+            100
+        },
         active_conns: Default::default(),
     })
 }
