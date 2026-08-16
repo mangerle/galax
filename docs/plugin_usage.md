@@ -784,6 +784,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `max_memory_bytes` | usize | 否 | `536870912` | 缓存占用的最大内存字节数（默认 512MB） |
 | `max_body_size` | usize | 否 | `1048576` | 单个条目允许缓存的最大响应体（默认 1MB） |
 | `vary_query` | Boolean | 否 | `true` | Query 参数不同时是否隔离缓存 |
+| `vary_headers` | Array<String> | 否 | `[]` | 参与生成缓存 Key 的请求头列表（如 `["X-User", "Accept-Language"]`），不同 Header 值强制隔离缓存 |
 
 ### 9.2 Compression(响应体流式压缩)
 

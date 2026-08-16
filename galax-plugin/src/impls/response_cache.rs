@@ -64,6 +64,9 @@ pub struct ResponseCacheConfig {
     /// 缓存 Key 是否包含 Query 参数，默认 true
     #[serde(default = "default_true")]
     pub vary_query: bool,
+    /// 参与生成缓存 Key 的请求头列表（不区分大小写，例如 ["X-User", "Accept-Language"]），默认空列表
+    #[serde(default)]
+    pub vary_headers: Vec<String>,
 }
 
 /// 缓存条目
@@ -100,6 +103,7 @@ pub struct ResponseCachePlugin {
     cacheable_status: Vec<u16>,
     cacheable_methods: Vec<String>,
     vary_query: bool,
+    vary_headers: Vec<String>,
 }
 
 impl ResponseCachePlugin {
@@ -131,6 +135,13 @@ impl ResponseCachePlugin {
             .map(|m| m.to_uppercase())
             .collect();
 
+        let vary_headers = config
+            .vary_headers
+            .into_iter()
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+
         Ok(Self {
             cache,
             default_ttl_secs: config.default_ttl_secs,
@@ -138,31 +149,57 @@ impl ResponseCachePlugin {
             cacheable_status: config.cacheable_status,
             cacheable_methods,
             vary_query: config.vary_query,
+            vary_headers,
         })
     }
 
-    /// 规范化生成缓存 Key："{HOST}:{METHOD}:{PATH}[?{SORTED_QUERY}]" (SEC-2 Host 隔离, 问题 12)
+    /// 规范化生成缓存 Key："{HOST}:{METHOD}:{PATH}[#{VARY_HEADERS}][?{SORTED_QUERY}]" (SEC-2 Host 隔离, 跨用户 Header 隔离)
     pub fn build_cache_key(
         &self,
         host: Option<&str>,
         method: &str,
         path: &str,
         query: Option<&str>,
+        headers: Option<&http::HeaderMap>,
     ) -> String {
         let host_part = host.map(|h| h.to_ascii_lowercase()).unwrap_or_default();
         let method_upper = method.to_uppercase();
+
+        let mut header_part = String::new();
+        if !self.vary_headers.is_empty() {
+            if let Some(hdrs) = headers {
+                let mut pairs = Vec::new();
+                for h_name in &self.vary_headers {
+                    let vals: Vec<&str> = hdrs
+                        .get_all(h_name.as_str())
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .collect();
+                    if !vals.is_empty() {
+                        pairs.push(format!("{}={}", h_name, vals.join(",")));
+                    }
+                }
+                if !pairs.is_empty() {
+                    header_part = format!("#{}", pairs.join("&"));
+                }
+            }
+        }
+
         if !self.vary_query || query.is_none() || query.unwrap().is_empty() {
-            return format!("{}:{}:{}", host_part, method_upper, path);
+            return format!("{}:{}:{}{}", host_part, method_upper, path, header_part);
         }
 
         let q = query.unwrap();
         let mut pairs: Vec<&str> = q.split('&').filter(|p| !p.is_empty()).collect();
         if pairs.is_empty() {
-            return format!("{}:{}:{}", host_part, method_upper, path);
+            return format!("{}:{}:{}{}", host_part, method_upper, path, header_part);
         }
         pairs.sort_unstable();
         let sorted_query = pairs.join("&");
-        format!("{}:{}:{}?{}", host_part, method_upper, path, sorted_query)
+        format!(
+            "{}:{}:{}{}?{}",
+            host_part, method_upper, path, header_part, sorted_query
+        )
     }
 
     /// 解析上游 Cache-Control 确定 TTL 与是否允许缓存 (RFC 7234)
@@ -303,7 +340,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             .or_else(|| req_header.uri.host());
         let path = req_header.uri.path();
         let query = req_header.uri.query();
-        let cache_key = self.build_cache_key(host, method, path, query);
+        let cache_key = self.build_cache_key(host, method, path, query, Some(&req_header.headers));
         let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION)
             || req_header.headers.contains_key(http::header::COOKIE)
             || ctx.original_query.is_some();
@@ -605,7 +642,8 @@ mod tests {
             "max_body_size": 524288,
             "cacheable_status": [200, 301],
             "cacheable_methods": ["GET", "HEAD"],
-            "vary_query": true
+            "vary_query": true,
+            "vary_headers": ["X-User", "Accept-Language"]
         });
         let config: ResponseCacheConfig = serde_json::from_value(json).unwrap();
         assert_eq!(config.default_ttl_secs, 60);
@@ -615,6 +653,7 @@ mod tests {
         assert_eq!(config.cacheable_status, vec![200, 301]);
         assert_eq!(config.cacheable_methods, vec!["GET", "HEAD"]);
         assert!(config.vary_query);
+        assert_eq!(config.vary_headers, vec!["X-User", "Accept-Language"]);
 
         let plugin = ResponseCachePlugin::new(config);
         assert!(plugin.is_ok());
@@ -630,6 +669,7 @@ mod tests {
             cacheable_status: vec![200],
             cacheable_methods: vec!["GET".to_string()],
             vary_query: true,
+            vary_headers: vec![],
         };
         let plugin = ResponseCachePlugin::new(config).unwrap();
 
@@ -638,22 +678,79 @@ mod tests {
             "get",
             "/api/items",
             Some("page=1&limit=10"),
+            None,
         );
         let key2 = plugin.build_cache_key(
             Some("example.com"),
             "GET",
             "/api/items",
             Some("limit=10&page=1"),
+            None,
         );
         let key3 = plugin.build_cache_key(
             Some("other.com"),
             "GET",
             "/api/items",
             Some("limit=10&page=1"),
+            None,
         );
         assert_eq!(key1, key2);
         assert_eq!(key1, "example.com:GET:/api/items?limit=10&page=1");
         assert_ne!(key1, key3);
+    }
+
+    #[test]
+    fn test_cache_key_vary_headers() {
+        let config = ResponseCacheConfig {
+            default_ttl_secs: 60,
+            max_entries: 100,
+            max_memory_bytes: 1024 * 1024,
+            max_body_size: 1024,
+            cacheable_status: vec![200],
+            cacheable_methods: vec!["GET".to_string()],
+            vary_query: true,
+            vary_headers: vec!["X-User".to_string(), "X-Tenant-Id".to_string()],
+        };
+        let plugin = ResponseCachePlugin::new(config).unwrap();
+
+        let mut headers_alice = http::HeaderMap::new();
+        headers_alice.insert("X-User", "alice".parse().unwrap());
+        headers_alice.insert("X-Tenant-Id", "100".parse().unwrap());
+
+        let mut headers_bob = http::HeaderMap::new();
+        headers_bob.insert("X-User", "bob".parse().unwrap());
+        headers_bob.insert("X-Tenant-Id", "100".parse().unwrap());
+
+        let key_alice = plugin.build_cache_key(
+            Some("example.com"),
+            "GET",
+            "/api/user/info",
+            None,
+            Some(&headers_alice),
+        );
+        let key_bob = plugin.build_cache_key(
+            Some("example.com"),
+            "GET",
+            "/api/user/info",
+            None,
+            Some(&headers_bob),
+        );
+        let key_no_user =
+            plugin.build_cache_key(Some("example.com"), "GET", "/api/user/info", None, None);
+
+        assert_eq!(
+            key_alice,
+            "example.com:GET:/api/user/info#x-user=alice&x-tenant-id=100"
+        );
+        assert_eq!(
+            key_bob,
+            "example.com:GET:/api/user/info#x-user=bob&x-tenant-id=100"
+        );
+        assert_eq!(key_no_user, "example.com:GET:/api/user/info");
+        assert_ne!(
+            key_alice, key_bob,
+            "不同用户 Header 必须生成不同的 Cache Key"
+        );
     }
 
     #[test]
