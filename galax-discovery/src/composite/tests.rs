@@ -529,3 +529,34 @@ async fn test_composite_add_remove_client() {
 
     assert!(!composite.remove_client("nope").await);
 }
+
+#[tokio::test]
+async fn test_add_new_client_registers_existing_subscriptions() {
+    let client1 = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
+    let composite = CompositeDiscoveryClient::new(vec![client1]);
+
+    let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
+    let received_clone = received.clone();
+    composite
+        .subscribe(
+            "test",
+            Arc::new(move |insts| {
+                received_clone.lock().push(insts);
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(received.lock().last().unwrap().len(), 1);
+
+    // 动态添加一个全新的子源 (非替换)
+    let client2 = MockDiscoveryClient::new_arc("s2", "Static", vec![inst("2", "test", 8081)]);
+    composite.add_client(client2).await;
+
+    // 新子源添加后，已有订阅应能收到合并更新，包含 2 个实例
+    let got = received.lock();
+    let last = got.last().expect("add_client 后应触发订阅回调");
+    assert_eq!(last.len(), 2);
+    let ids: Vec<&str> = last.iter().map(|i| i.instance_id.as_str()).collect();
+    assert!(ids.contains(&"1") && ids.contains(&"2"));
+}

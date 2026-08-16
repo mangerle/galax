@@ -65,24 +65,25 @@ impl CompositeDiscoveryClient {
                     e
                 );
             }
-            let subscriptions: Vec<(String, Arc<ServiceSubscription>)> = self
-                .subscriptions
-                .lock()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for (svc, sub) in subscriptions {
-                let cid = client.client_id().to_string();
-                {
-                    let mut order = sub.order.lock();
-                    // 同 ID 替换保持原有位置，若不存在才追加到末尾（保持配置序首源胜出优先级）
-                    if !order.iter().any(|x| x == &cid) {
-                        order.push(cid);
-                    }
+        }
+
+        let subscriptions: Vec<(String, Arc<ServiceSubscription>)> = self
+            .subscriptions
+            .lock()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (svc, sub) in subscriptions {
+            let cid = client.client_id().to_string();
+            {
+                let mut order = sub.order.lock();
+                // 同 ID 替换保持原有位置，若不存在才追加到末尾（保持配置序首源胜出优先级）
+                if !order.iter().any(|x| x == &cid) {
+                    order.push(cid);
                 }
-                Self::register_one_source(&client, &self.clients, &svc, &sub).await;
-                (sub.callback)(sub.merge_cache());
             }
+            Self::register_one_source(&client, &self.clients, &svc, &sub).await;
+            (sub.callback)(sub.merge_cache());
         }
     }
 
