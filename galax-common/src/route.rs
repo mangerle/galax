@@ -34,8 +34,10 @@ pub struct RouteDefinition {
 impl RouteDefinition {
     /// 创建一个新的便捷路由定义，默认断言路径为 "/**"，插件列表为空，超时与前缀裁剪配置为空。
     pub fn new(id: impl Into<String>, uri: impl Into<String>) -> Self {
-        let mut predicates = Predicates::default();
-        predicates.path = Some(vec!["/**".to_string()]);
+        let predicates = Predicates {
+            path: Some(vec!["/**".to_string()]),
+            ..Default::default()
+        };
         Self {
             id: id.into(),
             uri: uri.into(),
