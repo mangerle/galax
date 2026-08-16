@@ -58,32 +58,29 @@ impl HealthState {
     ///
     /// 返回 `true` 表示健康状态发生了翻转(由健康→不健康 或 反之)。
     pub fn observe_health(&self, success: bool, flip_threshold: usize) -> bool {
-        let h = self.0.load();
+        let mut flipped = false;
         let target = Some(success);
-        // Unknown(None) 态没有历史基线:首次探测结果直接定状态(阈值视为 1)。
-        // 否则热更新/新实例后,死实例要攒满 consecutive_failure 次失败才被剔除,
-        // 期间 Unknown 被 ready() 视为可服务持续接流量。
-        let threshold = if h.healthy.is_none() {
-            1
-        } else {
-            flip_threshold
-        };
-        if h.healthy != target {
+        self.0.rcu(|h| {
+            flipped = false;
+            let threshold = if h.healthy.is_none() {
+                1
+            } else {
+                flip_threshold
+            };
             let mut new_h = (**h).clone();
-            new_h.consecutive_counter += 1;
-            if new_h.consecutive_counter >= threshold {
-                new_h.healthy = target;
+            if h.healthy != target {
+                new_h.consecutive_counter += 1;
+                if new_h.consecutive_counter >= threshold {
+                    new_h.healthy = target;
+                    new_h.consecutive_counter = 0;
+                    flipped = true;
+                }
+            } else if h.consecutive_counter > 0 {
                 new_h.consecutive_counter = 0;
-                self.0.store(Arc::new(new_h));
-                return true;
             }
-            self.0.store(Arc::new(new_h));
-        } else if h.consecutive_counter > 0 {
-            let mut new_h = (**h).clone();
-            new_h.consecutive_counter = 0;
-            self.0.store(Arc::new(new_h));
-        }
-        false
+            Arc::new(new_h)
+        });
+        flipped
     }
 }
 
