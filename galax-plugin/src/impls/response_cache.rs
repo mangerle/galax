@@ -304,14 +304,16 @@ impl GatewayPlugin for ResponseCachePlugin {
         let path = req_header.uri.path();
         let query = req_header.uri.query();
         let cache_key = self.build_cache_key(host, method, path, query);
-        let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION);
+        let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION)
+            || req_header.headers.contains_key(http::header::COOKIE)
+            || ctx.original_query.is_some();
 
         if let Some(entry) = self.cache.get(&cache_key) {
             let age_secs = entry.created_at.elapsed().as_secs();
             // 检查是否在 TTL 内
             if entry.created_at.elapsed() <= entry.ttl {
                 // 3.0 RFC 7234 Section 3.2 鉴权缓存合规校验 (问题 3)
-                // 若请求携带 Authorization 头，缓存条目必须显式声明 public / s-maxage / must-revalidate 方可复用
+                // 若请求携带 Authorization / Cookie 头或已被鉴权插件处理，缓存条目必须显式声明 public / s-maxage / must-revalidate 方可复用
                 let can_serve_auth = if has_auth_header {
                     let cc_header = entry
                         .headers
@@ -426,6 +428,26 @@ impl GatewayPlugin for ResponseCachePlugin {
             return Ok(());
         }
 
+        // 检查响应是否包含 Set-Cookie (RFC 7234 Section 3: 包含 Set-Cookie 的私有响应严禁作为公共共享缓存存储)
+        if upstream_response.headers.contains_key(http::header::SET_COOKIE) {
+            if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
+                state.skip = true;
+            }
+            return Ok(());
+        }
+
+        // 检查 Vary 头 (RFC 7234 Section 4.1: Vary: * 永远无法在共享缓存中匹配命中，严禁缓存)
+        if let Some(vary) = upstream_response.headers.get(http::header::VARY) {
+            if let Ok(v_str) = vary.to_str() {
+                if v_str.split(',').any(|part| part.trim() == "*") {
+                    if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
+                        state.skip = true;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
         // 解析多行 Cache-Control 头 (问题 7)
         let mut cc_parts = Vec::new();
         for v in upstream_response
@@ -442,7 +464,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             Some(cc_parts.join(", "))
         };
 
-        // 检查 Authorization 缓存安全性 (RFC 7234 Section 3.2, 问题 13)
+        // 检查 Authorization / Cookie 缓存安全性 (RFC 7234 Section 3.2)
         if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
             if state.has_auth_header {
                 let cc_lower = cc_val.as_deref().unwrap_or("").to_lowercase();
