@@ -42,17 +42,33 @@
 | `SetResponseHeader` | response_filter | 设置响应头(同名则覆盖) |
 | `RemoveResponseHeader` | response_filter | 删除响应头 |
 | `RateLimit` | request_filter | 单机限流(令牌桶 / 滑动窗口) |
+| `ConcurrencyLimit` | request_filter / logging | 并发连接数限制(单机 / IP 维度) |
 | `CircuitBreaker` | request_filter / response_filter | 熔断降级(失败率 / 慢调用率) |
 | `GrayRelease` | upstream_peer_filter | 灰度发布(按标签过滤实例) |
+| `CanarySplit` | upstream_peer_filter | 金丝雀分流(按权重/标签分流至灰度服务) |
+| `TrafficMirror` | request_filter / request_body_filter | 流量镜像(异步影子流量复制至指定上游) |
+| `TrafficColoration` | request_filter | 流量染色(按规则匹配并注入全链路追踪标签) |
 | `Redirect` | request_filter | 静态重定向(3xx) |
 | `IPRestriction` | request_filter | IP 黑白名单(支持 CIDR) |
+| `TimeBasedAccess` | request_filter | 时段访问控制(日期范围/每周/特定日期) |
+| `WafLite` | request_filter / request_body_filter | 轻量 Web 应用防火墙(SQLi/XSS/路径穿越拦截) |
 | `Cors` | request_filter / response_filter | 跨域资源共享(CORS) |
 | `BodySizeLimit` | request_filter / request_body_filter / response_body_filter | 请求体与响应体大小限制(支持 chunked 流式累计) |
+| `ResponseCache` | request_filter / response_filter / response_body_filter | HTTP 响应缓存(RFC 7234 兼容，降低后端压力) |
+| `Compression` | response_filter / response_body_filter | 响应体流式压缩(Gzip / Brotli / Zstd / Deflate) |
+| `RequestDecompression` | request_filter / request_body_filter | 请求体流式解压缩(自动还原 Gzip/Zstd 报文) |
 | `ApiSignature` | request_filter | API 签名验签(HMAC-SHA256) |
 | `Jwt` | request_filter | JWT 鉴权(签名/声明校验 + claims 注入) |
 | `ApiKey` | request_filter | API Key 鉴权(支持多 Header/Query 提取与 Client ID 注入) |
 | `BasicAuth` | request_filter | Basic Auth 账密鉴权(支持 WWW-Authenticate 401 提示与用户名注入) |
+| `RequestValidator` | request_filter / request_body_filter | 请求参数与请求体 JSON Schema 规范校验 |
+| `RequestTransform` | request_filter / request_body_filter | 请求体/URI 结构化转换(JSON 增删改字段) |
+| `ResponseTransform` | response_filter / response_body_filter | 响应体结构化转换(JSON 增删改字段) |
+| `Mock` | request_filter | 模拟挡板响应(按预设状态码、响应头与数据短路返回) |
+| `FaultInjection` | request_filter | 故障注入演练(按概率或条件注入固定/随机延迟与 HTTP 错误码) |
 | `RequestId` | request_filter | 请求 ID 生成与透传 |
+| `ClientIp` | request_filter | 真实客户端 IP 提取与重写 |
+| `DebugHeaders` | request_filter / response_filter | 诊断响应头注入(网关耗时、路由 ID、上游地址) |
 
 > 四个执行阶段的含义见 [附录 A](#附录-a执行阶段说明)。
 
@@ -676,6 +692,171 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 
 **注意事项**
 - 建议将此插件配置为**全局插件**(`order: -100`),使所有路由的请求都带上 ID,便于全链路日志关联。
+
+### 7.2 ClientIp(真实客户端 IP 提取与注入)
+
+**作用**: 在 `request_filter` 阶段从指定请求头或底层 TCP 连接中提取真实客户端 IP，并将其注入为标准 Header（如 `X-Real-IP`）。
+
+**配置参数**:
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `header_name` | String | 否 | `"X-Real-IP"` | 注入真实客户端 IP 的目标 Header 名 |
+| `from_header` | String | 否 | `"X-Forwarded-For"` | 从上游代理的哪个请求头中解析客户端 IP |
+| `overwrite` | Boolean | 否 | `true` | 是否覆盖客户端伪造的原有 Header |
+
+---
+
+## 8. 安全防护与访问控制插件
+
+### 8.1 WafLite(轻量 Web 应用防火墙)
+
+**作用**: 深度扫描 URI、Query、Header 及请求体，拦截 SQL 注入、XSS 跨站脚本、路径穿越、命令注入与畸形协议违规。支持多轮 URL 递归解码以防御多重嵌套编码绕过。
+
+**配置参数**:
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `rules` | Array<String> | 否 | 全部规则 | 启用的规则集：`sqli`, `xss`, `path_traversal`, `command_injection`, `protocol_violation` |
+| `mode` | String | 否 | `"Block"` | 检测模式：`"Block"`（拦截）或 `"Detect"`（仅告警放行） |
+| `reject_status` | u16 | 否 | `403` | 拦截时的 HTTP 响应状态码 |
+| `inspect_body` | Boolean | 否 | `false` | 是否开启请求体扫描（需缓冲 Body） |
+| `body_limit` | usize | 否 | `65536` | 请求体扫描上限（字节），超出部分不缓冲 |
+
+**配置示例**:
+```yaml
+- name: "WafLite"
+  args:
+    rules: ["sqli", "xss", "path_traversal", "command_injection"]
+    mode: "Block"
+    reject_status: 403
+    inspect_body: true
+    body_limit: 131072
+```
+
+### 8.2 TimeBasedAccess(时段访问控制)
+
+**作用**: 按业务需求基于预设时间窗口限制路由访问，支持活动起止时间、周期性星期排班、特定维护日期等。
+
+**配置参数**:
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `policy` | String | 否 | `"allow"` | 控制策略：`"allow"`（白名单开放）或 `"deny"`（维护期封禁） |
+| `rules` | Array<Object> | 是 | - | 时间规则列表（支持 `after`, `before`, `date_range`, `weekly`, `specific_date`） |
+| `timezone` | String | 否 | `"Asia/Shanghai"` | 评估时区 |
+| `reject_status` | u16 | 否 | `403` | 拒绝时的 HTTP 状态码 |
+| `reject_message` | String | 否 | `"Access denied"` | 拒绝时的 JSON 提示文案 |
+
+**配置示例**:
+```yaml
+- name: "TimeBasedAccess"
+  args:
+    policy: "allow"
+    timezone: "Asia/Shanghai"
+    rules:
+      - rule_type: "weekly"
+        days_of_week: [1, 2, 3, 4, 5]
+        start_time: "09:00:00"
+        end_time: "18:00:00"
+```
+
+### 8.3 ConcurrencyLimit(并发连接数限制)
+
+**作用**: 控制同一时刻处理中的并发连接数，超出阈值立即返回 `503` 或 `429`，支持全局并发与单 IP 并发控制。
+
+**配置参数**:
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `max_concurrency` | u32 | 是 | - | 允许的最大并发进行中请求数 |
+| `key` | Object | 否 | - | 并发桶维度：`{ "type": "Ip" }`（按客户端 IP 单独限并发）或留空（整路由并发） |
+| `rejected_status` | u16 | 否 | `503` | 超出并发时的响应状态码 |
+
+---
+
+## 9. 传输优化与缓存插件
+
+### 9.1 ResponseCache(HTTP 响应缓存)
+
+**作用**: 在网关层对幂等 GET 响应进行内存缓存，命中后直接短路返回，严格遵循 RFC 7234 / RFC 7232 规范。
+
+**配置参数**:
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `default_ttl_secs` | u64 | 否 | `300` | 上游未返回 Cache-Control 时的默认缓存秒数 |
+| `max_memory_bytes` | usize | 否 | `536870912` | 缓存占用的最大内存字节数（默认 512MB） |
+| `max_body_size` | usize | 否 | `1048576` | 单个条目允许缓存的最大响应体（默认 1MB） |
+| `vary_query` | Boolean | 否 | `true` | Query 参数不同时是否隔离缓存 |
+
+### 9.2 Compression(响应体流式压缩)
+
+**作用**: 根据客户端 `Accept-Encoding` 协商，对可压缩 Content-Type 的上游响应进行动态流式压缩（Gzip / Brotli / Zstd / Deflate）。
+
+**配置参数**:
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `algorithms` | Array<String> | 否 | `["gzip", "br", "zstd", "deflate"]` | 启用的压缩算法偏好列表 |
+| `min_length` | usize | 否 | `1024` | 触发压缩的最小响应体字节数（小于此值不压缩） |
+| `compressible_types`| Array<String> | 否 | 文本/JSON/XML | 允许压缩的 MIME 类型列表 |
+
+### 9.3 RequestDecompression(请求体解压缩)
+
+**作用**: 当客户端发送 `Content-Encoding: gzip/deflate/zstd` 的请求体时，在网关层透明解压后再转交上游。
+
+---
+
+## 10. 流量调度与分流插件
+
+### 10.1 CanarySplit(金丝雀分流)
+
+**作用**: 基于权重比例或指定请求特征（Header/Cookie/Query），将流量按比例分流至金丝雀灰度上游服务。
+
+**配置参数**:
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `target_upstream` | String | 是 | - | 灰度目标上游服务名称（如 `"svc-canary"`） |
+| `weight` | u32 | 否 | `0` | 灰度分流权重（0-100） |
+| `rules` | Array<Object> | 否 | `[]` | 条件分流规则（匹配特定 Header / Cookie 时 100% 走灰度） |
+
+### 10.2 TrafficMirror(流量镜像)
+
+**作用**: 异步将生产流量无损复制一份并发送给镜像目标后端（影子流量），完全不影响主链路响应。
+
+**配置参数**:
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `target_uri` | String | 是 | - | 镜像上游地址（如 `"http://shadow-svc:8080"`） |
+| `sample_rate` | f64 | 否 | `1.0` | 镜像采样率（`0.0` 到 `1.0`） |
+| `strip_headers` | Array<String> | 否 | `[]` | 镜像时需剥离的敏感头列表 |
+
+### 10.3 TrafficColoration(流量染色)
+
+**作用**: 依据客户端请求特征为全链路注入染色标签（如 `X-Traffic-Color: gray-env`），驱动全链路灰度环境隔离。
+
+---
+
+## 11. 结构转换与校验插件
+
+### 11.1 RequestValidator(请求校验)
+
+**作用**: 在网关入口利用 JSON Schema 校验客户端请求体，校验不通过直接短路返回 400 详细错误信息。
+
+### 11.2 RequestTransform & ResponseTransform(报文转换)
+
+**作用**: 动态改写 JSON 请求体或响应体，支持对字段进行 `set`、`remove`、`rename` 等声明式原子操作。
+
+---
+
+## 12. 模拟与演练插件
+
+### 12.1 Mock(模拟挡板)
+
+**作用**: 对指定路由直接短路返回静态 JSON/文本数据及指定响应头，无需后端服务即可完成接口联调。
+
+### 12.2 FaultInjection(故障注入)
+
+**作用**: 针对混沌工程演练，按指定概率为请求注入延迟（Fixed / Random Delay）或直接返回 HTTP 错误码（Abort）。
+
+### 12.3 DebugHeaders(诊断响应头)
+
+**作用**: 在携带指定调试头（如 `X-Debug`）时，向响应头注入路由 ID、生效插件、上游后端地址及网关耗时。
 
 ---
 

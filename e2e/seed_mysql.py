@@ -6,6 +6,7 @@
 全局插件、一组覆盖各断言维度的路由、MCP 本地 OpenAPI 服务。
 """
 import json
+import os
 import subprocess
 import sys
 
@@ -100,7 +101,7 @@ ROUTES = [
 MCP_SERVICES = [
     {"id": "petstore", "enabled": 1,
      "openapi_type": "local",
-     "openapi_path": "/home/wangle/coding/galax/e2e/petstore.json",
+     "openapi_path": os.path.join(os.path.dirname(os.path.abspath(__file__)), "petstore.json"),
      "upstream": "lb://svc-http"},
 ]
 

@@ -50,7 +50,7 @@ Galax 采用「静态启动配置 + 动态配置」分层设计：启动必需�
 
 #### 4.1.1 静态启动配置 `gateway.yaml`
 
-在项目根目录下配置网关主配置文件 [gateway.yaml](file:///home/wangle/coding/galax/gateway.yaml)：
+在项目根目录下配置网关主配置文件 [gateway.yaml](gateway.yaml)：
 
 ```yaml
 # 网关监听端口
@@ -159,7 +159,7 @@ Galax Console 提供了可视化的图形界面来管理网关的域名、路由
 
 ### 4.3.1 前端开发与打包
 
-控制台前端代码位于 [galax-console/frontend](file:///home/wangle/coding/galax/galax-console/frontend) 目录中。
+控制台前端代码位于 [galax-console/frontend](galax-console/frontend) 目录中。
 
 ```bash
 # 进入前端目录

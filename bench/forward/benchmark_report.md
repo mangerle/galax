@@ -11,8 +11,8 @@
 *   **内存大小**：28 GiB (约 32GB)
 *   **网关配置**：
     *   **工作线程**：8 线程（Pingora Tokio 运行时）
-    *   **静态配置**：[gateway-test.yaml](file:///home/wangle/coding/galax/bench/gateway-test.yaml)（关闭 TLS，关闭 dynamic_route，日志级别降为 `warn`）
-*   **上游服务**：双实例 [echo-server](file:///home/wangle/coding/galax/bench/echo-server)（18080 / 18081），采用轮询（Round Robin）负载均衡。
+    *   **静态配置**：[gateway-test.yaml](../gateway-test.yaml)（关闭 TLS，关闭 dynamic_route，日志级别降为 `warn`）
+*   **上游服务**：双实例 [echo-server](../echo-server)（18080 / 18081），采用轮询（Round Robin）负载均衡。
 *   **压测工具**：`wrk`
     *   **并发连接数**：500
     *   **压测线程数**：4
@@ -26,9 +26,9 @@
 | 方案编号 | 测试名称 | 启用插件 | 模拟/评估的性能瓶颈 |
 | :--- | :--- | :--- | :--- |
 | **方案 0** | 无插件基线 | 无 | 纯代理转发，作为性能上限对照组 |
-| **方案 1** | 基础追踪 | [Header](file:///home/wangle/coding/galax/galax-plugin/src/impls/header.rs#L33) + [RequestId](file:///home/wangle/coding/galax/galax-plugin/src/impls/request_id.rs#L37) | UUID 动态生成与字符串格式化开销 |
-| **方案 2** | 并发限流 | [Header](file:///home/wangle/coding/galax/galax-plugin/src/impls/header.rs#L33) + [RateLimit](file:///home/wangle/coding/galax/galax-plugin/src/impls/rate_limit/mod.rs#L89) | 多线程高并发争抢共享状态（锁竞争开销，阈值设为无限大） |
-| **方案 3** | 动态分流 | [Header](file:///home/wangle/coding/galax/galax-plugin/src/impls/header.rs#L33) + [GrayRelease](file:///home/wangle/coding/galax/galax-plugin/src/impls/gray_release.rs#L9) | 在路由匹配阶段进行请求头存在性判断的轻量开销 |
+| **方案 1** | 基础追踪 | [Header](../../galax-plugin/src/impls/header.rs) + [RequestId](../../galax-plugin/src/impls/request_id.rs) | UUID 动态生成与字符串格式化开销 |
+| **方案 2** | 并发限流 | [Header](../../galax-plugin/src/impls/header.rs) + [RateLimit](../../galax-plugin/src/impls/rate_limit/mod.rs) | 多线程高并发争抢共享状态（锁竞争开销，阈值设为无限大） |
+| **方案 3** | 动态分流 | [Header](../../galax-plugin/src/impls/header.rs) + [GrayRelease](../../galax-plugin/src/impls/gray_release.rs) | 在路由匹配阶段进行请求头存在性判断的轻量开销 |
 
 ---
 
