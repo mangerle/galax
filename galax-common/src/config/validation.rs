@@ -34,6 +34,14 @@ pub fn validate_route_entity(route: &RouteDefinition) -> Result<()> {
     if route.uri.is_empty() {
         bail!("路由 [{}] 的 uri 为空", route.id);
     }
+    // 普通路由禁止配置 mcp:// (mcp:// 为系统内置聚合路由专用)
+    if matches!(UpstreamTarget::parse(&route.uri), UpstreamTarget::Mcp) {
+        bail!(
+            "路由 [{}] 的 uri [{}] 使用了保留的 mcp:// scheme，普通路由不支持直接代理至 MCP",
+            route.id,
+            route.uri
+        );
+    }
     // lb:// / lbs:// / lb:ws:// 等负载均衡前缀后必须跟服务名:
     // 空服务名只有到请求期 select_lb_peer 才会失败(且无明确报错),
     // 配置期拒绝让错误在保存时即暴露。
@@ -236,6 +244,13 @@ fn validate_mcp(
         // upstream 存在性:剥 lb:// 前缀后必须在 services 段声明,配置笔误启动即报错,
         // 而非推迟到运行时 tools/call 的 upstream_peer 失败。
         if let Some(upstream) = &svc.upstream {
+            if upstream.starts_with("mcp://") {
+                bail!(
+                    "MCP 服务 [{}] 的 upstream [{}] 不能使用 mcp:// scheme，仅支持 lb:// 前缀或裸服务名",
+                    svc.id,
+                    upstream
+                );
+            }
             let svc_name = crate::mcp::strip_upstream_prefix(upstream);
             if !services.contains_key(svc_name) {
                 bail!(

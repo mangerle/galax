@@ -75,7 +75,9 @@ impl Gateway {
                     UpstreamTarget::Direct { .. } => {
                         return Err(pingora::Error::new_str("McpUpstreamMustBeLbService"));
                     }
-                    UpstreamTarget::Mcp => unreachable!("MCP upstream 不会是 mcp://"),
+                    UpstreamTarget::Mcp => {
+                        return Err(pingora::Error::new_str("McpUpstreamCannotBeMcpScheme"));
+                    }
                 };
             // clone 出 service_timeout(owned):避免跨下方 select_lb_peer 的 await 持有
             // base_config 的 ArcSwap guard(guard 非 Send,跨 await 会破坏 future 的 Send 性)。
@@ -121,7 +123,7 @@ impl Gateway {
                 protocol: dir_proto,
             } => self.resolve_direct_peer(host, *dir_tls, *dir_proto).await?,
             UpstreamTarget::Mcp => {
-                unreachable!("MCP 已在上方 ctx.mcp 分支提前返回")
+                return Err(pingora::Error::new_str("McpRouteDirectProxyForbidden"));
             }
         };
 
