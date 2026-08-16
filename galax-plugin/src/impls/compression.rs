@@ -243,8 +243,9 @@ impl GatewayPlugin for CompressionPlugin {
 
         let status = upstream_response.status.as_u16();
 
-        // 1. 跳过特殊状态码
-        if status == 101 || status == 204 || status == 304 {
+        // 1. 跳过特殊状态码(101 Switching Protocols / 204 No Content / 304 Not Modified / 206 Partial Content)
+        // 206 响应包含 Content-Range 字节区间声明，动态压缩会破坏字节偏移与断点续传/流媒体播放
+        if status == 101 || status == 204 || status == 304 || status == 206 {
             return Ok(());
         }
 
@@ -487,6 +488,60 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "100"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compression_skips_206_partial_content() {
+        use tokio::io::AsyncWriteExt;
+
+        let config = CompressionConfig {
+            algorithms: vec![CompressionAlgo::Gzip],
+            min_length: 10,
+            content_types: vec!["text/".to_string()],
+            level: 6,
+        };
+        let plugin = CompressionPlugin::new(config).unwrap();
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+
+        tokio::spawn(async move {
+            client
+                .write_all(
+                    b"GET /video.mp4 HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-499\r\nAccept-Encoding: gzip\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        session.read_request().await.unwrap();
+
+        let mut resp_header = ResponseHeader::build(206, None).unwrap();
+        resp_header
+            .insert_header("Content-Type", "text/plain")
+            .unwrap();
+        resp_header.insert_header("Content-Length", "500").unwrap();
+        resp_header
+            .insert_header("Content-Range", "bytes 0-499/10000")
+            .unwrap();
+
+        let mut ctx = GatewayCtx::default();
+        plugin
+            .response_filter(&mut session, &mut resp_header, &mut ctx)
+            .await
+            .unwrap();
+
+        // 验证针对 206 Partial Content 请求未设置 Content-Encoding，且保留了 Content-Length
+        assert!(resp_header.headers.get("Content-Encoding").is_none());
+        assert_eq!(
+            resp_header
+                .headers
+                .get("Content-Length")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "500"
         );
     }
 }
