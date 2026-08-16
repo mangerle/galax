@@ -162,8 +162,14 @@ impl Gateway {
                 };
 
                 if is_mcp {
-                    let mcp_route = state.route_registry.routes().get(engine::MCP_ROUTE_ID).cloned();
-                    let plugins = mcp_route.as_ref().and_then(|r| state.plugin_cache.get(&r.id).cloned());
+                    let mcp_route = state
+                        .route_registry
+                        .routes()
+                        .get(engine::MCP_ROUTE_ID)
+                        .cloned();
+                    let plugins = mcp_route
+                        .as_ref()
+                        .and_then(|r| state.plugin_cache.get(&r.id).cloned());
                     (mcp_route.map(|r| (r, Vec::new())), true, plugins)
                 } else {
                     (None, false, None)
@@ -175,11 +181,8 @@ impl Gateway {
             Some(val) => val,
             None => {
                 if is_mcp {
-                    let err = GatewayErrorResponse::new_json(
-                        None,
-                        "Not Found",
-                        "MCP 聚合路由未注册",
-                    );
+                    let err =
+                        GatewayErrorResponse::new_json(None, "Not Found", "MCP 聚合路由未注册");
                     ctx.short_circuited = true;
                     // 与其余所有短路点一致:handle_logging 对 short_circuited
                     // 请求跳过 REQUESTS 计数,此处必须手动补记,否则这些请求

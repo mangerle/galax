@@ -222,9 +222,7 @@ fn matches_if_none_match(inm_header: &str, entity_etag: &str) -> bool {
 fn parse_http_date(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc2822(s.trim())
         .ok()
-        .or_else(|| {
-            chrono::DateTime::parse_from_str(s.trim(), "%A, %d-%b-%y %H:%M:%S %Z").ok()
-        })
+        .or_else(|| chrono::DateTime::parse_from_str(s.trim(), "%A, %d-%b-%y %H:%M:%S %Z").ok())
         .or_else(|| {
             chrono::NaiveDateTime::parse_from_str(s.trim(), "%a %b %e %H:%M:%S %Y")
                 .ok()
@@ -288,7 +286,10 @@ impl GatewayPlugin for ResponseCachePlugin {
         }
         if let Some(pragma) = req_header.headers.get(http::header::PRAGMA) {
             if let Ok(p_str) = pragma.to_str() {
-                if p_str.split(',').any(|part| part.trim().eq_ignore_ascii_case("no-cache")) {
+                if p_str
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("no-cache"))
+                {
                     return Ok(PluginAction::Continue);
                 }
             }

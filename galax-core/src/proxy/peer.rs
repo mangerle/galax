@@ -166,7 +166,11 @@ impl Gateway {
                         .upstream_peer_filter(session, &mut instances, ctx)
                         .await
                     {
-                        error!("插件 [{}] 执行 upstream_peer_filter 失败: {:?}", plugin.name(), e);
+                        error!(
+                            "插件 [{}] 执行 upstream_peer_filter 失败: {:?}",
+                            plugin.name(),
+                            e
+                        );
                         return Err(pingora::Error::new_str("PluginUpstreamPeerFilterError"));
                     }
                 }
