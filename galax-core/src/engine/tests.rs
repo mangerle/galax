@@ -660,7 +660,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         timeout: None,
     };
     let registry = RouteRegistry::new(vec![route]).unwrap();
-    let cache = build_plugin_cache(&registry, &[global_plugin.clone()]).unwrap();
+    let cache = build_plugin_cache(&registry, std::slice::from_ref(&global_plugin)).unwrap();
     assert_eq!(cache.len(), 1);
 
     // 收集活跃键
