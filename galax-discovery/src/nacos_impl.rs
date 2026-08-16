@@ -196,7 +196,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
             callback,
         });
 
-        tokio::time::timeout(
+        let res = tokio::time::timeout(
             NACOS_OP_TIMEOUT,
             self.naming_service.subscribe(
                 service_name.to_string(),
@@ -205,23 +205,39 @@ impl DiscoveryClient for NacosDiscoveryClient {
                 listener.clone(),
             ),
         )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Nacos 订阅服务 [{}] 超时({:?}),服务端不可达",
-                service_name,
-                NACOS_OP_TIMEOUT
-            )
-        })?
-        .map_err(|e| anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e))?;
+        .await;
 
-        // 保存 listener 与句柄,供 dispose / unsubscribe 按身份注销
-        self.subscribed
-            .lock()
-            .entry(service_name.to_string())
-            .or_default()
-            .push((token, listener));
-        Ok(token)
+        match res {
+            Ok(Ok(())) => {
+                // 订阅成功：保存 listener 与句柄,供 dispose / unsubscribe 按身份注销
+                self.subscribed
+                    .lock()
+                    .entry(service_name.to_string())
+                    .or_default()
+                    .push((token, listener));
+                Ok(token)
+            }
+            Ok(Err(e)) => Err(anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e)),
+            Err(_) => {
+                // 超时：SDK 内部可能已在后台建立连接，异步发送 unsubscribe 兜底清理孤儿 listener
+                let naming_service = self.naming_service.clone();
+                let s_name = service_name.to_string();
+                let g_name = self.group_name.clone();
+                let l = listener;
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        NACOS_OP_TIMEOUT,
+                        naming_service.unsubscribe(s_name, Some(g_name), Vec::new(), l),
+                    )
+                    .await;
+                });
+                Err(anyhow::anyhow!(
+                    "Nacos 订阅服务 [{}] 超时({:?}),服务端不可达",
+                    service_name,
+                    NACOS_OP_TIMEOUT
+                ))
+            }
+        }
     }
 
     /// 取消单个服务的订阅(LB 策略驱逐重建时调用,防止旧回调被保活泄漏)。
