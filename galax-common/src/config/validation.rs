@@ -74,6 +74,21 @@ pub fn validate_route_entity(route: &RouteDefinition) -> Result<()> {
             );
         }
     }
+
+    // 路由必须配置有效的 path 断言谓词，与 RouteRegistry::new 构建要求严格一致 (SEC/REL-1)
+    let has_valid_path = route
+        .predicates
+        .path
+        .as_ref()
+        .map(|paths| paths.iter().any(|p| !p.trim().is_empty()))
+        .unwrap_or(false);
+    if !has_valid_path {
+        bail!(
+            "路由 [{}] 未配置 path 断言谓词，至少需要指定一条有效路径模式",
+            route.id
+        );
+    }
+
     Ok(())
 }
 

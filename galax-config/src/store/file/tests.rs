@@ -128,7 +128,7 @@ async fn test_subscribe_propagates_file_change() {
 
     fs::write(
         &path,
-        "routes:\n  - id: x\n    uri: lb://x\n    predicates: {}\nglobal_plugins: []\nservices: {}\n",
+        "routes:\n  - id: x\n    uri: lb://x\n    predicates:\n      path:\n        - \"/x/**\"\nglobal_plugins: []\nservices: {}\n",
     )
     .unwrap();
 
@@ -147,7 +147,7 @@ async fn test_subscribe_skips_unchanged_content() {
     let (path, store) = setup("dedup", "routes: []\nglobal_plugins: []\nservices: {}\n");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
-    let content_b = "routes:\n  - id: x\n    uri: lb://x\n    predicates: {}\nglobal_plugins: []\nservices: {}\n";
+    let content_b = "routes:\n  - id: x\n    uri: lb://x\n    predicates:\n      path:\n        - \"/x/**\"\nglobal_plugins: []\nservices: {}\n";
 
     fs::write(&path, content_b).unwrap();
     let _ = recv_events(&mut rx).await;
@@ -264,12 +264,12 @@ async fn test_concurrent_upserts_no_lost_updates() {
 async fn test_initial_cache_invalidated_by_external_change() {
     let (path, store) = setup(
         "cache-desync",
-        "routes:\n  - id: a\n    uri: lb://a\n    predicates: {}\nglobal_plugins: []\nservices: {}\n",
+        "routes:\n  - id: a\n    uri: lb://a\n    predicates:\n      path:\n        - \"/a/**\"\nglobal_plugins: []\nservices: {}\n",
     );
 
     fs::write(
         &path,
-        "routes:\n  - id: b\n    uri: lb://b\n    predicates: {}\nglobal_plugins: []\nservices: {}\n",
+        "routes:\n  - id: b\n    uri: lb://b\n    predicates:\n      path:\n        - \"/b/**\"\nglobal_plugins: []\nservices: {}\n",
     )
     .unwrap();
 
@@ -291,7 +291,7 @@ async fn test_initial_cache_invalidated_by_external_change() {
 async fn test_update_route_with() {
     let (_path, store) = setup(
         "update-with",
-        "routes:\n  - id: a\n    uri: lb://a\n    predicates: {}\nglobal_plugins: []\nservices: {}\n",
+        "routes:\n  - id: a\n    uri: lb://a\n    predicates:\n      path:\n        - \"/a/**\"\nglobal_plugins: []\nservices: {}\n",
     );
 
     let found = store
