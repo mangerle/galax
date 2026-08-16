@@ -101,6 +101,8 @@ impl DnsDiscoveryClient {
                     10 // 一次性重试模式的固定间隔
                 });
                 let one_shot = resolve_interval_secs == 0;
+                let mut retry_count = 0;
+                const MAX_ONE_SHOT_RETRIES: usize = 5;
                 loop {
                     tokio::time::sleep(interval).await;
                     match Self::resolve_domain(&task_domain, &task_service, port, &task_ip_version)
@@ -150,8 +152,19 @@ impl DnsDiscoveryClient {
                                 task_domain,
                                 e
                             );
-                            // 两种模式都靠循环底部自然进入下一轮重试:
-                            // 一次性模式(初始解析失败触发)持续重试直到成功,周期模式按间隔轮询。
+                            if one_shot {
+                                retry_count += 1;
+                                if retry_count >= MAX_ONE_SHOT_RETRIES {
+                                    log::error!(
+                                        "DNS 源 [id={}, service={}, domain={}] 一次性初始重试已达上限 ({} 次)，停止后台重试任务",
+                                        task_id,
+                                        task_service,
+                                        task_domain,
+                                        MAX_ONE_SHOT_RETRIES
+                                    );
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
