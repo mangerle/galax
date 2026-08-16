@@ -73,15 +73,14 @@ impl Gateway {
             }
         }
 
-        let state = self.state.load();
-        let registry_guard = &state.route_registry;
-
-        let match_result = {
+        // 作用域内快照加载并匹配路由与提取插件，立即释放 Guard，避免跨 await 持有 Guard pin 住旧 state
+        let (matched_info, is_mcp, plugins) = {
+            let state = self.state.load();
             let req_header = session.req_header();
             let path = req_header.uri.path();
             let method = req_header.method.as_str();
 
-            registry_guard.match_route(path, method, req_header.uri.query(), |name| {
+            let match_result = state.route_registry.match_route(path, method, req_header.uri.query(), |name| {
                 if name.eq_ignore_ascii_case("Host") {
                     // HTTP/2 客户端不发送 host 头:规范将 :authority 伪头解析进
                     // uri 的 authority,HeaderMap 中无 "Host" 键。若不兜底,
@@ -97,20 +96,12 @@ impl Gateway {
                         .get(name)
                         .and_then(|val| val.to_str().ok())
                 }
-            })
-        };
+            });
 
-        let (route, path_params) = match match_result {
-            Some(val) => val,
-            None => {
-                // 复用函数入口加载的 state 快照,避免重复 atomic load;
-                // 同时保证 mcp_registry、route_registry 与端点匹配用的
-                // custom_paths 全部取自同一快照,消除热更新窗口期内的
-                // 快照不一致(custom_paths 为构建期预计算,见 GatewayState)。
-                // 先判 mcp_registry 非空再加载 base_config 取 path_prefix:
-                // 未配置 MCP 的网关是常见形态,404 扫描/路径探测按请求频率
-                // 触发本分支——旧实现每个未匹配请求都无条件 clone 一次
-                // prefix String,短路后 MCP 为空时零分配。
+            if let Some((route, path_params)) = match_result {
+                let plugins = state.plugin_cache.get(&route.id).cloned();
+                (Some((route.clone(), path_params)), false, plugins)
+            } else {
                 let mcp_nonempty = !state.mcp_registry.is_empty();
                 let req_path = session.req_header().uri.path();
                 let is_mcp = if mcp_nonempty {
@@ -128,26 +119,31 @@ impl Gateway {
                 };
 
                 if is_mcp {
-                    match state.route_registry.routes().get(engine::MCP_ROUTE_ID) {
-                        Some(r) => (r, Vec::new()),
-                        // 防御性分支(正常不可达:try_build_state 失败会整体回滚,
-                        // 注册表必然含 MCP catch-all 路由):直接 return Ok(true)
-                        // 等于"响应已完成"却什么都没写,客户端无响应挂死。
-                        None => {
-                            let err = GatewayErrorResponse::new_json(
-                                None,
-                                "Not Found",
-                                "MCP 聚合路由未注册",
-                            );
-                            ctx.short_circuited = true;
-                            // 与其余所有短路点一致:handle_logging 对 short_circuited
-                            // 请求跳过 REQUESTS 计数,此处必须手动补记,否则这些请求
-                            // 在 galax_requests_total 中完全不可见。
-                            record_request(engine::MCP_ROUTE_ID, "MCP", 404);
-                            let _ = respond_short_circuit(session, 404, &err, None).await;
-                            return Ok(true);
-                        }
-                    }
+                    let mcp_route = state.route_registry.routes().get(engine::MCP_ROUTE_ID).cloned();
+                    let plugins = mcp_route.as_ref().and_then(|r| state.plugin_cache.get(&r.id).cloned());
+                    (mcp_route.map(|r| (r, Vec::new())), true, plugins)
+                } else {
+                    (None, false, None)
+                }
+            }
+        };
+
+        let (route, path_params) = match matched_info {
+            Some(val) => val,
+            None => {
+                if is_mcp {
+                    let err = GatewayErrorResponse::new_json(
+                        None,
+                        "Not Found",
+                        "MCP 聚合路由未注册",
+                    );
+                    ctx.short_circuited = true;
+                    // 与其余所有短路点一致:handle_logging 对 short_circuited
+                    // 请求跳过 REQUESTS 计数,此处必须手动补记,否则这些请求
+                    // 在 galax_requests_total 中完全不可见。
+                    record_request(engine::MCP_ROUTE_ID, "MCP", 404);
+                    let _ = respond_short_circuit(session, 404, &err, None).await;
+                    return Ok(true);
                 } else {
                     // 仅记录路径,不回显 query 串:query 中可能携带 token 等敏感参数,
                     // 回显会同时进日志文件与 404 响应体。
@@ -214,9 +210,9 @@ impl Gateway {
 
         // 插件链执行对 MCP 与普通路由完全一致(MCP 分支的差异仅在链路末尾的
         // 协议适配),旧实现两分支各写一份相同代码,收敛为单一执行点。
-        if let Some(plugins) = state.plugin_cache.get(&route.id) {
+        if let Some(plugins) = plugins {
             ctx.plugins = Some(plugins.clone());
-            if self.run_request_plugins(session, ctx, plugins).await? {
+            if self.run_request_plugins(session, ctx, &plugins).await? {
                 return Ok(true);
             }
         }
