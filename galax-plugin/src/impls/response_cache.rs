@@ -241,6 +241,24 @@ fn is_not_modified_since(ims_str: &str, last_mod_str: &str) -> bool {
     }
 }
 
+/// 检查请求端 Cache-Control 是否包含强制刷新指令 (no-cache, no-store, max-age=0)
+fn should_bypass_cache(cc_header: &str) -> bool {
+    for directive in cc_header.split(',') {
+        let part = directive.trim().to_lowercase();
+        if part == "no-cache" || part == "no-store" {
+            return true;
+        }
+        if let Some(val) = part.strip_prefix("max-age=") {
+            if let Ok(secs) = val.trim().parse::<u64>() {
+                if secs == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[async_trait]
 impl GatewayPlugin for ResponseCachePlugin {
     fn name(&self) -> &str {
@@ -263,18 +281,14 @@ impl GatewayPlugin for ResponseCachePlugin {
         // 2. 检查请求端缓存绕过指令 (Cache-Control: no-cache / no-store / max-age=0 / Pragma: no-cache)
         if let Some(cc) = req_header.headers.get(http::header::CACHE_CONTROL) {
             if let Ok(cc_str) = cc.to_str() {
-                let lower = cc_str.to_lowercase();
-                if lower.contains("no-cache")
-                    || lower.contains("no-store")
-                    || lower.contains("max-age=0")
-                {
+                if should_bypass_cache(cc_str) {
                     return Ok(PluginAction::Continue);
                 }
             }
         }
         if let Some(pragma) = req_header.headers.get(http::header::PRAGMA) {
             if let Ok(p_str) = pragma.to_str() {
-                if p_str.to_lowercase().contains("no-cache") {
+                if p_str.split(',').any(|part| part.trim().eq_ignore_ascii_case("no-cache")) {
                     return Ok(PluginAction::Continue);
                 }
             }
@@ -673,5 +687,17 @@ mod tests {
         assert!(is_not_modified_since(date_past, date_past));
         // 缓存修改时间晚于 IMS -> 已修改
         assert!(!is_not_modified_since(date_past, date_future));
+    }
+
+    #[test]
+    fn test_should_bypass_cache() {
+        assert!(should_bypass_cache("no-cache"));
+        assert!(should_bypass_cache("no-store"));
+        assert!(should_bypass_cache("max-age=0"));
+        assert!(should_bypass_cache("public, max-age=0, must-revalidate"));
+        // 不应误伤 max-age=0123 / max-age=60 / public
+        assert!(!should_bypass_cache("max-age=0123"));
+        assert!(!should_bypass_cache("public, max-age=60"));
+        assert!(!should_bypass_cache("public"));
     }
 }
