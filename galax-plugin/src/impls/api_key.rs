@@ -111,7 +111,7 @@ impl ApiKeyPlugin {
     }
 
     /// 提取并验证 API Key（支持多值 Header 与 URL Query Percent-Decoding）
-    fn authenticate<'a>(&'a self, session: &Session) -> AuthResult<'a> {
+    fn authenticate(&self, session: &Session) -> AuthResult<'_> {
         let headers = &session.req_header().headers;
         // 记录是否出现过「非空但未匹配」的凭证值:全部来源扫描完成后,
         // 有非匹配值 → InvalidKey,否则 → MissingKey。不能遇首个非匹配值

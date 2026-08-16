@@ -156,7 +156,7 @@ fn trim_trailing_dot(s: &str) -> &str {
 /// (`::1` 与 `0:0:0:0:0:0:0:1` 是同一地址、文本不同,归一为同一形式后比较),
 /// 否则原样借用返回。仅当两侧都可解析为 IPv6 时才可能触发规范化比较,
 /// 对非 IPv6 输入零行为变化(纯增匹配)。
-fn canonicalize_ipv6<'a>(s: &'a str) -> Cow<'a, str> {
+fn canonicalize_ipv6(s: &str) -> Cow<'_,str> {
     match s.parse::<Ipv6Addr>() {
         Ok(addr) => Cow::Owned(addr.to_string()),
         Err(_) => Cow::Borrowed(s),
