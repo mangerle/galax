@@ -165,15 +165,15 @@ impl ResponseCachePlugin {
         format!("{}:{}:{}?{}", host_part, method_upper, path, sorted_query)
     }
 
-    /// 解析上游 Cache-Control 确定 TTL 与是否允许缓存
+    /// 解析上游 Cache-Control 确定 TTL 与是否允许缓存 (RFC 7234)
     fn parse_cache_control(cc_header: Option<&str>, default_ttl: u64) -> (bool, Duration) {
         let Some(cc) = cc_header else {
             return (true, Duration::from_secs(default_ttl));
         };
 
         let lower = cc.to_lowercase();
-        // no-store 或 private 禁止网关共享缓存
-        if lower.contains("no-store") || lower.contains("private") {
+        // RFC 7234 §5.2.2.2 / §5.2.2.8: no-store、no-cache 或 private 禁止网关直接作为共享缓存复用
+        if lower.contains("no-store") || lower.contains("no-cache") || lower.contains("private") {
             return (false, Duration::ZERO);
         }
 
@@ -194,6 +194,50 @@ impl ResponseCachePlugin {
         }
 
         (true, Duration::from_secs(ttl_secs))
+    }
+}
+
+/// 规范化 ETag 用于 If-None-Match 弱验证符比对 (RFC 7232 §3.2)
+fn normalize_etag_for_comparison(etag: &str) -> &str {
+    let trimmed = etag.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed).trim()
+}
+
+/// 判定 If-None-Match 是否命中 (支持 * 通配、弱验证符与逗号分割列表)
+fn matches_if_none_match(inm_header: &str, entity_etag: &str) -> bool {
+    let clean_entity_etag = normalize_etag_for_comparison(entity_etag);
+    for tag in inm_header.split(',') {
+        let tag = tag.trim();
+        if tag == "*" {
+            return true;
+        }
+        if normalize_etag_for_comparison(tag) == clean_entity_etag {
+            return true;
+        }
+    }
+    false
+}
+
+/// 解析 HTTP-Date (RFC 7231 §7.1.1.1)
+fn parse_http_date(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc2822(s.trim())
+        .ok()
+        .or_else(|| {
+            chrono::DateTime::parse_from_str(s.trim(), "%A, %d-%b-%y %H:%M:%S %Z").ok()
+        })
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(s.trim(), "%a %b %e %H:%M:%S %Y")
+                .ok()
+                .map(|ndt| ndt.and_utc().fixed_offset())
+        })
+}
+
+/// 判定 If-Modified-Since 是否未修改 (RFC 7232 §3.3: last_modified <= ims)
+fn is_not_modified_since(ims_str: &str, last_mod_str: &str) -> bool {
+    if let (Some(ims), Some(last_mod)) = (parse_http_date(ims_str), parse_http_date(last_mod_str)) {
+        last_mod <= ims
+    } else {
+        ims_str.trim() == last_mod_str.trim()
     }
 }
 
@@ -279,7 +323,7 @@ impl GatewayPlugin for ResponseCachePlugin {
                     if let Some(ref etag) = entry.etag {
                         if let Some(inm) = req_header.headers.get(http::header::IF_NONE_MATCH) {
                             if let Ok(inm_str) = inm.to_str() {
-                                if inm_str.trim() == etag.trim() {
+                                if matches_if_none_match(inm_str, etag) {
                                     let mut headers_map = HashMap::new();
                                     headers_map.insert("ETag".to_string(), etag.clone());
                                     headers_map.insert("Age".to_string(), age_secs.to_string());
@@ -297,7 +341,7 @@ impl GatewayPlugin for ResponseCachePlugin {
                     if let Some(ref last_mod) = entry.last_modified {
                         if let Some(ims) = req_header.headers.get(http::header::IF_MODIFIED_SINCE) {
                             if let Ok(ims_str) = ims.to_str() {
-                                if ims_str.trim() == last_mod.trim() {
+                                if is_not_modified_since(ims_str, last_mod) {
                                     let mut headers_map = HashMap::new();
                                     headers_map
                                         .insert("Last-Modified".to_string(), last_mod.clone());
@@ -583,6 +627,11 @@ mod tests {
             ResponseCachePlugin::parse_cache_control(Some("private, max-age=3600"), 300);
         assert!(!cacheable);
 
+        // no-cache 不可直接复用缓存
+        let (cacheable, _) =
+            ResponseCachePlugin::parse_cache_control(Some("no-cache, max-age=3600"), 300);
+        assert!(!cacheable);
+
         // max-age 正确解析
         let (cacheable, ttl) =
             ResponseCachePlugin::parse_cache_control(Some("public, max-age=120"), 300);
@@ -601,5 +650,28 @@ mod tests {
         let (cacheable, ttl) = ResponseCachePlugin::parse_cache_control(None, 300);
         assert!(cacheable);
         assert_eq!(ttl, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn test_conditional_request_matchers() {
+        // If-None-Match 测试
+        assert!(matches_if_none_match("*", "\"xyzzy\""));
+        assert!(matches_if_none_match("\"xyzzy\"", "\"xyzzy\""));
+        assert!(matches_if_none_match("W/\"xyzzy\"", "\"xyzzy\""));
+        assert!(matches_if_none_match("\"xyzzy\"", "W/\"xyzzy\""));
+        assert!(matches_if_none_match(
+            "\"foo\", \"bar\", W/\"xyzzy\"",
+            "\"xyzzy\""
+        ));
+        assert!(!matches_if_none_match("\"foo\", \"bar\"", "\"xyzzy\""));
+
+        // If-Modified-Since 测试
+        let date_past = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let date_future = "Sun, 06 Nov 1994 09:49:37 GMT";
+        // 缓存修改时间早于或等于 IMS -> 未修改 (返回 304)
+        assert!(is_not_modified_since(date_future, date_past));
+        assert!(is_not_modified_since(date_past, date_past));
+        // 缓存修改时间晚于 IMS -> 已修改
+        assert!(!is_not_modified_since(date_past, date_future));
     }
 }
