@@ -39,17 +39,44 @@ pub type PluginCache = HashMap<String, PluginChain>;
 static PLUGIN_INSTANCE_CACHE: OnceLock<Mutex<HashMap<String, Arc<dyn GatewayPlugin>>>> =
     OnceLock::new();
 
-/// 清理无人引用的孤儿插件实例。
+/// 生成插件实例缓存的唯一标识键 (scope:name:args)
+pub fn plugin_cache_key(scope: &str, def: &PluginDefinition) -> String {
+    format!(
+        "{scope}:{}:{}",
+        def.name,
+        def.args
+            .as_ref()
+            .map(serde_json::Value::to_string)
+            .unwrap_or_default()
+    )
+}
+
+/// 收集当前配置中全局插件与路由插件的活跃缓存键集合
+pub fn collect_active_plugin_keys(
+    global_plugins: &[PluginDefinition],
+    route_registry: &RouteRegistry,
+) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for def in global_plugins {
+        keys.insert(plugin_cache_key("global", def));
+    }
+    for (route_id, route) in route_registry.routes() {
+        for def in &route.plugins {
+            keys.insert(plugin_cache_key(route_id, def));
+        }
+    }
+    keys
+}
+
+/// 清理未在活跃键集合中的孤儿插件实例。
 ///
-/// 当网关完成热重载并切换到新 GatewayState 后,已被删除或修改配置的旧插件
-/// 实例强引用计数将降为 1 (仅缓存本身持有)。本函数通过 retain 精准回收
-/// 孤儿实例,而所有正在被当前路由引用的插件实例(strong_count >= 2) 100% 完整保留,
-/// 绝不误杀正在运行的限流器或熔断器状态。
-pub fn cleanup_orphan_plugins() {
+/// 当网关完成热重载并切换到新 GatewayState 后，通过活跃插件键集合执行精确差集清理，
+/// 彻底避免由于 `Arc::strong_count` 启发式判断导致的误清活跃插件或孤儿泄漏。
+pub fn cleanup_orphan_plugins(active_keys: &HashSet<String>) {
     let cache = PLUGIN_INSTANCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock();
     let before = guard.len();
-    guard.retain(|_, plugin| Arc::strong_count(plugin) > 1);
+    guard.retain(|key, _| active_keys.contains(key));
     let after = guard.len();
     if before > after {
         log::debug!(
@@ -61,14 +88,7 @@ pub fn cleanup_orphan_plugins() {
 }
 
 fn cached_create_plugin(scope: &str, def: &PluginDefinition) -> Result<Arc<dyn GatewayPlugin>> {
-    let key = format!(
-        "{scope}:{}:{}",
-        def.name,
-        def.args
-            .as_ref()
-            .map(serde_json::Value::to_string)
-            .unwrap_or_default()
-    );
+    let key = plugin_cache_key(scope, def);
     let cache = PLUGIN_INSTANCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let guard = cache.lock();

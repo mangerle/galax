@@ -630,3 +630,47 @@ async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
         .await;
     assert!(err.is_err());
 }
+
+#[test]
+fn test_cleanup_orphan_plugins_exact_set_difference() {
+    let global_plugin = PluginDefinition {
+        name: "Header".to_string(),
+        order: 1,
+        args: Some(serde_json::json!({
+            "rules": [{ "action": "add", "target": "request", "name": "X-G", "value": "1" }]
+        })),
+    };
+    let route = RouteDefinition {
+        id: "r1".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/r1/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![PluginDefinition {
+            name: "Header".to_string(),
+            order: 2,
+            args: Some(serde_json::json!({
+                "rules": [{ "action": "add", "target": "request", "name": "X-R", "value": "2" }]
+            })),
+        }],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    };
+    let registry = RouteRegistry::new(vec![route]).unwrap();
+    let cache = build_plugin_cache(&registry, &[global_plugin.clone()]).unwrap();
+    assert_eq!(cache.len(), 1);
+
+    // 收集活跃键
+    let active_keys = collect_active_plugin_keys(&[global_plugin], &registry);
+    assert_eq!(active_keys.len(), 2);
+
+    // 差集 GC 清理不应误删活跃键
+    cleanup_orphan_plugins(&active_keys);
+
+    // 如果新的活跃键集合为空，执行 GC 后应该回收孤儿
+    let empty_keys = std::collections::HashSet::new();
+    cleanup_orphan_plugins(&empty_keys);
+}

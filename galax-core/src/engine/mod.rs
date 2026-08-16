@@ -21,7 +21,10 @@ mod mcp;
 #[cfg(test)]
 mod tests;
 
-pub use builder::{PluginCache, PluginChain, build_plugin_cache, cleanup_orphan_plugins};
+pub use builder::{
+    PluginCache, PluginChain, build_plugin_cache, cleanup_orphan_plugins,
+    collect_active_plugin_keys,
+};
 pub use mcp::McpRefreshService;
 
 pub(crate) use builder::{PrefetchedOpenapi, try_build_state, try_rebuild_state_selective};
@@ -477,7 +480,7 @@ impl Gateway {
 
         // 先更新 base_config 基线并完成 LB/发现源副作用收敛,最后再切换 state,
         // 避免新路由短暂打到实例尚未注入的 LB(503)。
-        self.base_config.store(config_arc);
+        self.base_config.store(config_arc.clone());
         if need_lb {
             if let Some(policies) = new_policies {
                 self.lb_registry.apply_policies(policies).await;
@@ -486,7 +489,7 @@ impl Gateway {
                 self.lb_registry.apply_health_check_configs(hc).await;
             }
         }
-        self.state.store(new_state);
+        self.state.store(new_state.clone());
 
         // FullReload 退化场景(MCP 全局变更、基线缺失首次恢复等)需全量同步发现源——
         // FullReload 不含细粒度 DiscoverySource* 事件,apply_discovery_source_events
@@ -527,7 +530,11 @@ impl Gateway {
         );
 
         if need_route {
-            cleanup_orphan_plugins();
+            let active_keys = builder::collect_active_plugin_keys(
+                &config_arc.global_plugins,
+                &new_state.route_registry,
+            );
+            cleanup_orphan_plugins(&active_keys);
         }
 
         self.apply_discovery_source_events(events).await;
@@ -732,7 +739,15 @@ impl Gateway {
     ) {
         self.mark_ready();
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
-        cleanup_orphan_plugins();
+        {
+            let state = self.state.load();
+            let base = self.base_config.load();
+            let active_keys = builder::collect_active_plugin_keys(
+                &base.global_plugins,
+                &state.route_registry,
+            );
+            cleanup_orphan_plugins(&active_keys);
+        }
         log::info!(
             "配置热更新成功:路由总数 {}，base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条",
             merged_count,
