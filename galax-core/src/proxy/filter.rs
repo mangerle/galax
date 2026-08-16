@@ -65,12 +65,38 @@ impl Gateway {
                 } else {
                     normalized
                 };
-            if let Ok(pq) = new_pq_str.parse::<http::uri::PathAndQuery>() {
-                parts.path_and_query = Some(pq);
-                if let Ok(new_uri) = http::Uri::from_parts(parts) {
-                    session.req_header_mut().set_uri(new_uri);
+            let pq: http::uri::PathAndQuery = match new_pq_str.parse() {
+                Ok(pq) => pq,
+                Err(e) => {
+                    log::warn!("路径规范化后解析 PathAndQuery 失败: {:?}", e);
+                    let err = GatewayErrorResponse::new_json(
+                        None,
+                        "Bad Request",
+                        "请求 URI 路径非法或无法规范化",
+                    );
+                    ctx.short_circuited = true;
+                    record_request("invalid_uri", session.req_header().method.as_str(), 400);
+                    let _ = respond_short_circuit(session, 400, &err, None).await;
+                    return Ok(true);
                 }
-            }
+            };
+            parts.path_and_query = Some(pq);
+            let new_uri = match http::Uri::from_parts(parts) {
+                Ok(u) => u,
+                Err(e) => {
+                    log::warn!("路径规范化后重组 URI 失败: {:?}", e);
+                    let err = GatewayErrorResponse::new_json(
+                        None,
+                        "Bad Request",
+                        "请求 URI 路径非法或无法规范化",
+                    );
+                    ctx.short_circuited = true;
+                    record_request("invalid_uri", session.req_header().method.as_str(), 400);
+                    let _ = respond_short_circuit(session, 400, &err, None).await;
+                    return Ok(true);
+                }
+            };
+            session.req_header_mut().set_uri(new_uri);
         }
 
         // 作用域内快照加载并匹配路由与提取插件，立即释放 Guard，避免跨 await 持有 Guard pin 住旧 state
