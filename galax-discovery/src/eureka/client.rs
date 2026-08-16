@@ -33,7 +33,7 @@ impl EurekaDiscoveryClient {
         password: Option<String>,
     ) -> Self {
         let instances_cache = Arc::new(ArcSwap::from_pointee(HashMap::new()));
-        let subscribers = Arc::new(TokioMutex::new(HashMap::new()));
+        let subscribers = Arc::new(TokioMutex::new(HashMap::<String, SubscriberList>::new()));
         let active_url_index = Arc::new(AtomicUsize::new(0));
 
         let formatted_urls: Vec<String> = service_urls
@@ -99,57 +99,62 @@ impl EurekaDiscoveryClient {
                     {
                         Ok((_new_hash, new_map)) => {
                             let old_map = task_cache.load_full();
-                            let (notifications, changed): (
-                                Vec<(DiscoveryCallback, Vec<ServiceInstance>)>,
-                                bool,
-                            ) = {
-                                let subs: tokio::sync::MutexGuard<
-                                    '_,
-                                    HashMap<String, SubscriberList>,
-                                > = task_subscribers.lock().await;
-                                let mut pending = Vec::new();
-                                let mut any_changed = false;
-                                for (svc_name, list) in subs.iter() {
-                                    let empty_vec = Vec::new();
-                                    let old_insts = old_map.get(svc_name).unwrap_or(&empty_vec);
-                                    let new_insts = new_map.get(svc_name).unwrap_or(&empty_vec);
+                            // 1. 先轻量持锁获取订阅者回调快照，随后立即释放锁，避免在锁内执行昂贵的大表指纹计算
+                            let subs_snapshot: Vec<(String, Vec<DiscoveryCallback>)> = {
+                                let subs = task_subscribers.lock().await;
+                                subs.iter()
+                                    .map(|(svc, list)| {
+                                        (
+                                            svc.clone(),
+                                            list.iter().map(|(_, cb)| cb.clone()).collect(),
+                                        )
+                                    })
+                                    .collect()
+                            };
 
-                                    let old_fingerprints: HashSet<InstanceFingerprint> = old_insts
-                                        .iter()
-                                        .map(|i| {
-                                            (
-                                                i.instance_id.as_str(),
-                                                i.ip.as_str(),
-                                                i.port,
-                                                i.weight,
-                                                metadata_signature(&i.metadata),
-                                            )
-                                        })
-                                        .collect();
-                                    let new_fingerprints: HashSet<InstanceFingerprint> = new_insts
-                                        .iter()
-                                        .map(|i| {
-                                            (
-                                                i.instance_id.as_str(),
-                                                i.ip.as_str(),
-                                                i.port,
-                                                i.weight,
-                                                metadata_signature(&i.metadata),
-                                            )
-                                        })
-                                        .collect();
+                            // 2. 在无锁状态下进行全量实例指纹计算与变更 Diff
+                            let mut pending = Vec::new();
+                            let mut any_changed = false;
+                            for (svc_name, callbacks) in subs_snapshot {
+                                let empty_vec = Vec::new();
+                                let old_insts = old_map.get(&svc_name).unwrap_or(&empty_vec);
+                                let new_insts = new_map.get(&svc_name).unwrap_or(&empty_vec);
 
-                                    if old_fingerprints != new_fingerprints {
-                                        any_changed = true;
-                                        let insts_to_notify: Vec<ServiceInstance> =
-                                            new_insts.clone();
-                                        for item in list {
-                                            pending.push((item.1.clone(), insts_to_notify.clone()));
-                                        }
+                                let old_fingerprints: HashSet<InstanceFingerprint> = old_insts
+                                    .iter()
+                                    .map(|i| {
+                                        (
+                                            i.instance_id.as_str(),
+                                            i.ip.as_str(),
+                                            i.port,
+                                            i.weight,
+                                            metadata_signature(&i.metadata),
+                                        )
+                                    })
+                                    .collect();
+                                let new_fingerprints: HashSet<InstanceFingerprint> = new_insts
+                                    .iter()
+                                    .map(|i| {
+                                        (
+                                            i.instance_id.as_str(),
+                                            i.ip.as_str(),
+                                            i.port,
+                                            i.weight,
+                                            metadata_signature(&i.metadata),
+                                        )
+                                    })
+                                    .collect();
+
+                                if old_fingerprints != new_fingerprints {
+                                    any_changed = true;
+                                    let insts_to_notify: Vec<ServiceInstance> = new_insts.clone();
+                                    for cb in callbacks {
+                                        pending.push((cb, insts_to_notify.clone()));
                                     }
                                 }
-                                (pending, any_changed)
-                            };
+                            }
+                            let notifications = pending;
+                            let changed = any_changed;
 
                             let new_services_count = new_map.len();
                             task_cache.store(Arc::new(new_map));
