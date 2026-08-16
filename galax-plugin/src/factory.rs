@@ -243,4 +243,43 @@ mod tests {
         reg.register(&DUMMY_CREATOR);
         assert!(reg.validate(&def("Dummy")).is_ok());
     }
+
+    #[test]
+    fn test_create_plugin_with_none_or_null_args_for_default_config() {
+        // 验证 ResponseCache 在 args 为 None 或 Some(Value::Null) 时能使用默认配置成功实例化
+        let def_none = PluginDefinition {
+            name: "ResponseCache".to_string(),
+            args: None,
+            order: 0,
+        };
+        let plugin_none = create_plugin(&def_none).expect("ResponseCache 缺省 args 应成功创建");
+        assert_eq!(plugin_none.name(), "ResponseCache");
+
+        let def_null = PluginDefinition {
+            name: "ResponseCache".to_string(),
+            args: Some(serde_json::Value::Null),
+            order: 0,
+        };
+        let plugin_null = create_plugin(&def_null).expect("ResponseCache args=null 应成功创建");
+        assert_eq!(plugin_null.name(), "ResponseCache");
+    }
+
+    #[test]
+    fn test_create_plugin_with_none_args_for_required_config_gives_clear_error() {
+        // 验证 ApiKey 缺少必填参数时给出清晰的 missing field 错误，而非 invalid type: null
+        let def_none = PluginDefinition {
+            name: "ApiKey".to_string(),
+            args: None,
+            order: 0,
+        };
+        let err = match create_plugin(&def_none) {
+            Err(e) => e,
+            Ok(_) => panic!("缺少必填字段应构建失败"),
+        };
+        let err_msg = format!("{err:?}");
+        assert!(
+            err_msg.contains("missing field"),
+            "期望提示 missing field, 实际: {err_msg}"
+        );
+    }
 }

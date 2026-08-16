@@ -188,12 +188,12 @@ where
     }
 
     fn create(&self, args: Option<&serde_json::Value>) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
-        let config: F::Config = match args {
-            Some(val) => serde_json::from_value(val.clone())
-                .map_err(|e| anyhow::anyhow!("插件 [{}] 的配置解析失败: {:?}", self.name, e))?,
-            None => serde_json::from_value(serde_json::Value::Null)
-                .map_err(|e| anyhow::anyhow!("插件 [{}] 缺少配置参数: {:?}", self.name, e))?,
+        let val = match args {
+            Some(serde_json::Value::Null) | None => serde_json::json!({}),
+            Some(v) => v.clone(),
         };
+        let config: F::Config = serde_json::from_value(val)
+            .map_err(|e| anyhow::anyhow!("插件 [{}] 的配置解析失败: {}", self.name, e))?;
         F::create_with_config(config)
     }
 }
