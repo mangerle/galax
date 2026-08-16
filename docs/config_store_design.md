@@ -89,6 +89,8 @@ pub enum ConfigEvent {
     RouteCreated(RouteDefinition),
     /// 路由更新（id 已存在，内容变更）
     RouteUpdated(RouteDefinition),
+    /// 路由列表顺序变更（包含按新顺序排列的路由 id 列表）
+    RouteOrderChanged(Vec<String>),
     /// 路由删除（携带被删路由 id）
     RouteDeleted(String),
 

@@ -40,12 +40,13 @@ graph TD
   3. 懒加载初始化包含两个步骤：一是物理拉取该服务在注册中心的第一批实例；二是向服务发现客户端订阅该服务的实例变动事件。
   4. 使用 `OnceCell` 的 `get_or_init` 能保证在极高并发的“首笔请求”冲突下，仅有一个协程执行物理拉取和订阅，其余协程排队等待其完成（SingleFlight），避免并发轰炸注册中心。
 
-### 2.2 无锁化实例更新
-- **设计痛点**：在路由转发阶段，由于 Pingora 会启动多个工作线程并发处理请求，频繁的加锁和解锁操作（例如使用 `RwLock` 读实例列表）会产生严重的 CPU 上锁竞争，降低网关的整体吞吐量。
-- **Galax 方案**：
-  1. `ServiceLoadBalancer` 中使用 `ArcSwap<Vec<ServiceInstance>>` 替换读写锁。
-  2. 转发请求时，工作线程直接调用 `instances.load()` 获取实例列表的只读引用（`Arc`），没有加锁开销，极大提高了并发读取吞吐量。
-  3. 当注册中心推送实例更新时，后台回调直接调用 `instances.store(Arc::new(new_instances))` 完成原子级的值交换，没有任何流量中断。
+### 2.2 无锁化实例更新与并发驱逐
+- **无锁读写**：`ServiceLoadBalancer` 中使用 `ArcSwap<Vec<ServiceInstance>>` 替换读写锁。转发请求时，工作线程直接调用 `instances.load()` 获取只读引用（`Arc`），零加锁开销；更新时调用 `instances.store(...)` 完成原子级值交换。
+- **并发策略驱逐与退订**：当动态配置发生服务负载均衡策略变更时，`LoadBalancerRegistry::apply_policies` 驱逐旧均衡器时使用 `futures::future::join_all` 并发执行所有退订（`unsubscribe`）操作，彻底消除串行等待超时导致的网关热更新阻塞。
+
+### 2.3 主动健康检查与原子状态机（Active Health Check）
+- **机制**：内置后台探针定时对实例进行 TCP / HTTP 探测。
+- **原子 CAS 状态转换**：探测状态记录（`HealthState`）基于 `ArcSwap::rcu` 实现原子读改写，在无锁状态下安全累加连续成功/失败计数并执行 Healthy/Unhealthy 状态翻转，杜绝多探测器并发更新时的计数覆盖与抖动。
 
 ---
 
@@ -66,6 +67,8 @@ pub trait LoadBalancer: Send + Sync {
    - 能够根据实例配置的不同权重进行均匀分配，避免权重高的节点连续承受大量请求。
 4. **加权随机（Weighted Random）**：
    - 根据节点权重比率计算总区间，随机生成落点来挑选对应的实例。
+5. **IP 哈希（Ip Hash）**：
+   - 根据客户端源 IP 计算一致性哈希，保证同一客户端 IP 的请求尽可能路由至同一后端实例。
 
 ### 3.2 动态负载与工业级均衡算法
 1. **最少连接数（Least Connections）**：

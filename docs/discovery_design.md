@@ -57,20 +57,31 @@ graph TD
 ```
 
 ### 2.1 静态配置发现 `StaticDiscoveryClient`
-- **定位**：用于本地调试、固定 IP 资源的直连代理或容器化环境下的固定 DNS 服务。
-- **机制**：在 `gateway.yaml` 配置中指定静态服务的 IP、端口和权重。网关启动时一次性载入内存，不支持运行期变更推送。
+- **定位**：用于本地调试、固定 IP 资源的直连代理或容器化环境下的固定服务。
+- **机制**：在配置中指定静态服务的 IP、端口和权重。网关启动时载入内存，支持配置热更新通知。
 
 ### 2.2 动态注册中心发现 `NacosDiscoveryClient`
-- **定位**：基于微服务架构（Spring Cloud 等）的生产网关，提供服务实例的自动发现与下线清理。
+- **定位**：基于微服务架构（Spring Cloud / Nacos）的生产网关，提供服务实例的自动发现与下线清理。
 - **机制**：
-  - 基于官方的 `nacos-sdk` Rust 版本。
-  - 支持带用户名密码的 HTTP 认证插件（`enable_auth_plugin_http`）。
-  - **按需拉取**：调用 `select_instances` 拉取 healthy_only 且已启用的实例列表。将 Nacos 的 `weight` 映射为网关的百分制权重，从实例的 `metadata` 自动提取 `version` 和 `tag` 作为过滤标签。
-  - **动态订阅（Push 机制）**：实现 Nacos 的 `NamingEventListener` 特征。当 Nacos 服务端发生实例变动时，会向网关推送 `NamingChangeEvent` 变动事件，NacosListener 捕获事件后将最新的健康实例转换为网关模型，执行回调推送更新。
+  - 基于官方 `nacos-sdk` Rust 版本，支持用户名密码认证。
+  - **按需拉取与健壮权重解析**：拉取健康实例时，对 `inst.weight` 进行防御性校验（排除 `NaN`、负值与异常浮点数），非法时安全回退至基准默认权重 100。
+  - **动态订阅与孤儿清理**：在 `subscribe` 发生 5s 超时时，自动触发异步 `unsubscribe` 兜底注销，防止在 SDK 内部遗留孤儿 Listener 与连接泄漏。
 
-### 2.3 复合多源发现 `CompositeDiscoveryClient`
-- **定位**：实现静态资源与动态微服务发现并存。例如，开发环境中的特定服务直连本地开发机，其他服务走 Nacos 注册中心。
+### 2.3 Netflix Eureka 发现 `EurekaDiscoveryClient`
+- **定位**：兼容 Spring Cloud Eureka 体系的服务发现客户端。
+- **机制**：
+  - 基于 HTTP REST API 定时轮询 Eureka Server 获取实例列表。
+  - **细粒度无锁指纹比对**：持锁仅做轻量订阅者回调列表快照后立即释放互斥锁，在锁外执行全量实例指纹计算与变更 Diff，杜绝长时间占锁阻塞并发订阅。
+
+### 2.4 DNS 域名解析发现 `DnsDiscoveryClient`
+- **定位**：针对 Kubernetes Headless Service、外部域名或动态 DNS 解析。
+- **机制**：
+  - 基于异步 `tokio::net::lookup_host` 进行 DNS 解析并将 IP 列表映射为实例。
+  - **重试上限防护**：一次性域名解析失败时，重试任务引入 `MAX_ONE_SHOT_RETRIES = 5` 最大重试次数上限，超过上限后优雅退出并记录错误，防止后台无限循环泄漏。
+
+### 2.5 复合多源发现 `CompositeDiscoveryClient`
+- **定位**：实现静态资源、Nacos、Eureka、DNS 多源并存与统一聚合。
 - **并发与同步设计**：
-  1. **并发拉取**：在订阅初始化时，并发地向所有子客户端发送 `get_instances` 请求，且每个请求配置 1 秒超时限制（`tokio::time::timeout`），确保任何一个子源响应慢或故障时不挂死主线程。
-  2. **去重合并**：对获取到的多源实例进行去重，去重规则基于 `instance_id`。
-  3. **并发安全的极速更新缓存**：内部维护一个线程安全的 `Arc<Mutex<Vec<Vec<ServiceInstance>>>>` 缓存（对应每个子客户端）。当任何一个子源产生变动推送时，在同步锁（StdMutex）保护下极速重写对应索引的列表，并快速在当前执行线程触发回调，0 协程调度延迟，保证无锁化负载均衡器（ArcSwap）的平滑切换。
+  1. **并发拉取**：在订阅初始化时，并发地向所有子客户端发送请求并配置超时限制，避免单源故障挂死。
+  2. **去重合并与优先级保持**：基于 `instance_id` 去重；热更新同 ID 发现源时采用**原位替换**并保留原始 `sub.order` 索引位置，保证“配置序首源胜出”的合并规则不会因热重载而产生抖动。
+  3. **并发安全的极速更新缓存**：内部维护线程安全的子源缓存，任何子源产生变动推送时极速重写并触发负载均衡器（ArcSwap）原子切换。

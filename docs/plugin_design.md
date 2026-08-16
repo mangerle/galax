@@ -88,7 +88,14 @@ graph TD
 ### 2.2 强类型配置泛型适配 `GatewayPluginWithConfig`
 为了免除开发者手动编写反序列化 JSON 的重复代码，模块提供了 `GatewayPluginWithConfig` 和 `AutoPluginCreator<F>`：
 - 插件开发者只需声明自己的配置结构体 `type Config`（派生 `Deserialize` 即可）。
-- 网关利用泛型在 `AutoPluginCreator` 中自动完成反序列化，极大降低了开发门槛。
+- **缺省与空配置安全回退**：`AutoPluginCreator::create` 在 `args` 为 `None` 或 `Some(Value::Null)` 时安全回退为 `{}` 反序列化。所有声明了 `#[serde(default)]` 的插件均可无需显式填写 `args` 直接开箱即用；若配置缺少必填字段，反序列化器会精确抛出包含具体字段名的友好报错信息。
+
+### 2.3 认证凭据全局快照（`has_auth_credentials`）
+- **痛点**：鉴权插件（如 `Jwt`、`ApiKey`、`BasicAuth`）在验证通过后剥离敏感请求头（如 `Authorization`、`Cookie`），若排在缓存插件（`ResponseCache`）之前执行，缓存插件无法通过请求头感知该请求携带了身份凭据，进而可能导致带状态的私有响应被存入共享缓存。
+- **机制**：
+  1. 在网关请求入口最早期（`handle_early_request_filter`），网关自动检查并设置 `GatewayCtx.has_auth_credentials`。
+  2. 各鉴权插件在成功提取自定义凭据（如 Query Token、自定义 API Key 头等）时，叠加置位 `ctx.has_auth_credentials = true`。
+  3. 后续插件（如 `ResponseCache`）不论与鉴权插件的执行先后顺序如何，均能 100% 精确识别客户端凭据状态，彻底解耦插件顺序依赖。
 
 ---
 
@@ -101,23 +108,29 @@ graph TD
 
 ---
 
-## 4. 经典内置插件分析
+## 4. 经典内置插件体系（28 个核心插件）
 
-目前网关自带了以下工业级插件：
+目前网关自带了 28 个工业级插件，涵盖安全、流量、协议、改写等领域：
 
 | 插件名称 | 阶段 (Phase) | 核心原理 |
 | :--- | :--- | :--- |
-| **`AddRequestHeader`**<br>**`SetRequestHeader`**<br>**`RemoveRequestHeader`** | `request_filter` | 针对请求的头部信息进行增加、覆盖修改或剔除。常用于透传网关内部追踪 ID。 |
-| **`AddResponseHeader`**<br>**`SetResponseHeader`**<br>**`RemoveResponseHeader`** | `response_filter` | 针对上游返回的响应头进行追加或删除。常用于设置 `X-Gateway` 标记。 |
-| **`RateLimit`** | `request_filter` | 单机限流插件。内置令牌桶与滑动窗口两种算法;`key` 维度支持客户端 IP / 指定请求头(留空则为总量限流),作用范围由挂载位置(全局/路由插件)决定,二者正交可组合;超限时短路返回 429 并附带 `Retry-After` 响应头提示重试时机。 |
-| **`GrayRelease`** | `upstream_peer_filter` | 灰度发布/灰度路由。根据请求头中携带的灰度特征（如 `X-Beta = true`），自动从可用物理节点列表中过滤出匹配 `tags`（如 `beta`）的实例；若不满足则路由到普通节点。 |
-| **`IPRestriction`** | `request_filter` | 安全访问控制插件。支持 IP 精确匹配和 IPv4 的网段（CIDR）过滤（支持 `allow_list` 和 `deny_list`），若不满足访问控制则短路拦截返回 403。 |
-| **`Cors`** | `request_filter`<br>`response_filter` | 跨域资源共享插件。在 `request_filter` 中拦截并响应 `OPTIONS` 预检请求（204），在 `response_filter` 中向非预检跨域请求动态注入合规的 CORS 头部。 |
-| **`BodySizeLimit`** | `request_filter`<br>`request_body_filter`<br>`response_body_filter` | 流量安全防御插件。流式累计请求体与响应体字节数，请求体有 Content-Length 时预判返回 413，chunked 时流式累计超限终止；响应体超限截断。防大 body 滥用与 OOM。 |
-| **`ApiSignature`** | `request_filter` | API 签名验签插件。提取 `X-App-Key`、`X-Signature` 和 `X-Timestamp` 请求头，在时钟偏差窗口内根据 AppSecret 通过 HMAC-SHA256 校验请求合法性，防重放和篡改，未通过时返回 401。 |
-| **`Redirect`** | `request_filter` | 静态重定向插件。根据配置直接拦截请求返回 301/302 状态码以及重定向 Location 响应头，阻断其向后传递。 |
-| **`CircuitBreaker`** | `request_filter`<br>`response_filter` | 熔断降级插件。在 `response_filter` 中计算请求耗时并捕获 5xx 异常，在滑动窗口内计算失败率与慢调用率。若超标则状态置为 Open，并在 `request_filter` 快速拦截并短路返回配置的降级响应（如 503 及友好提示包体）。熔断期过自动转为 HalfOpen 并探测上游。 |
-| **`RequestId`** | `request_filter` | 可观测性链路追踪基础插件。在 `request_filter` 阶段检查请求头中是否已存在 ID（默认 `X-Request-ID`），若有则沿用以保障链路完整性，若无则按配置算法（`uuid` 含横杠 / `short_uuid` 无横杠）自动生成唯一 ID，注入请求头并透传给上游服务。 |
+| **`AddRequestHeader`** / **`SetRequestHeader`** / **`RemoveRequestHeader`** | `request_filter` | 请求头增删改。常用于透传追踪 ID 或剔除下游非法头。 |
+| **`AddResponseHeader`** / **`SetResponseHeader`** / **`RemoveResponseHeader`** | `response_filter` | 响应头增删改。常用于添加网关标识或安全头。 |
+| **`RateLimit`** | `request_filter` | 单机限流。内置令牌桶与滑动窗口算法；支持 IP / Header / 总量限流，超限返回 429 与 `Retry-After`。 |
+| **`ConcurrencyLimit`** | `request_filter`<br>`logging` | 单机并发连接/在途请求数限制。基于原子计数，超限返回 429。 |
+| **`ResponseCache`** | `request_filter`<br>`response_filter`<br>`response_body_filter` | RFC 7234 HTTP 响应缓存。支持 `vary_headers` 请求头多维物理隔离，上游未配置 Vary 维度 Fail-Closed 拒绝缓存，支持 ETag / Last-Modified 条件请求 304。 |
+| **`WafLite`** | `request_filter`<br>`request_body_filter` | 轻量 WAF 安全防御。内置 10 轮递归 URL 解码防嵌套绕过，阻断 SQL 注入、XSS 与路径遍历攻击。 |
+| **`TimeBasedAccess`** | `request_filter` | 基于时段的访问控制。支持白名单/黑名单、跨天跨周时段，空白名单 Fail-Closed 拦截。 |
+| **`DebugHeaders`** | `request_filter`<br>`response_filter` | 调试头注入诊断。支持安全密钥（`trigger_header` / `trigger_value`）鉴权，记录上游实例与代理耗时。 |
+| **`Jwt`** / **`ApiKey`** / **`BasicAuth`** / **`ApiSignature`** | `request_filter` | 身份认证与 API 验签套件。支持凭据剥离与 `has_auth_credentials` 上下文快照。 |
+| **`IpRestriction`** | `request_filter` | IP 与 CIDR 网段黑白名单安全访问控制。 |
+| **`Cors`** | `request_filter`<br>`response_filter` | 跨域资源共享。自动拦截 OPTIONS 预检请求并注入 CORS 响应头。 |
+| **`BodySizeLimit`** | `request_filter`<br>`request_body_filter`<br>`response_body_filter` | 请求与响应体大小限制，防 OOM 拒绝服务攻击。 |
+| **`Compression`** | `response_filter`<br>`response_body_filter` | 响应流式压缩。支持 gzip / brotli / zstd 算法。 |
+| **`CanarySplit`** / **`TrafficColoration`** / **`TrafficMirror`** | 流量治理 | 灰度分流、流量染色与异步流量镜像录制。 |
+| **`CircuitBreaker`** | `request_filter`<br>`response_filter` | 熔断降级。支持慢调用率与错误率滑动窗口熔断，自动 HalfOpen 探测恢复。 |
+| **`Redirect`** / **`RewritePath`** / **`Mock`** | 请求控制 | 静态重定向、正则路径重写与静态/动态 Mock 响应拦截。 |
+| **`RequestId`** | `request_filter` | 可观测性链路追踪基础插件，自动沿用或生成唯一链路 ID。 |
 
 ## 5. WebSocket 场景下的插件兼容性
 

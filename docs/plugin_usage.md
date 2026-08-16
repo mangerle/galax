@@ -775,7 +775,12 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 
 ### 9.1 ResponseCache(HTTP 响应缓存)
 
-**作用**: 在网关层对幂等 GET 响应进行内存缓存，命中后直接短路返回，严格遵循 RFC 7234 / RFC 7232 规范。
+**作用**: 在网关层对幂等 GET 响应进行内存缓存，命中后直接短路返回，严格遵循 RFC 7234 / RFC 7232 规范。支持无 `args` 默认开箱即用。
+
+**核心安全与隔离机制**:
+1. **Vary 头 Fail-Closed 防护**: 若上游响应返回 `Vary` 响应头（如 `Vary: X-User`），但网关未在 `vary_headers` 中声明该 Header，网关判定该响应含有未隔离维度并执行 Fail-Closed 拒绝缓存，根治跨用户数据泄露；若上游返回 `Vary: *` 同样拒绝缓存。
+2. **凭据安全穿透**: 请求携带 `Authorization`/`Cookie` 或被鉴权插件处理时，上游响应必须显式包含 `Cache-Control: public / s-maxage / must-revalidate` 方可复用，否则绝不作为共享缓存存储。
+3. **条件请求 304**: 自动支持 `If-None-Match`（ETag）与 `If-Modified-Since` 条件请求协商。
 
 **配置参数**:
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
@@ -784,7 +789,18 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `max_memory_bytes` | usize | 否 | `536870912` | 缓存占用的最大内存字节数（默认 512MB） |
 | `max_body_size` | usize | 否 | `1048576` | 单个条目允许缓存的最大响应体（默认 1MB） |
 | `vary_query` | Boolean | 否 | `true` | Query 参数不同时是否隔离缓存 |
-| `vary_headers` | Array<String> | 否 | `[]` | 参与生成缓存 Key 的请求头列表（如 `["X-User", "Accept-Language"]`），不同 Header 值强制隔离缓存 |
+| `vary_headers` | Array<String> | 否 | `[]` | 参与生成缓存 Key 的请求头列表（如 `["X-User", "Accept-Language"]`），不同 Header 值强制物理隔离缓存 |
+
+**YAML 配置示例**:
+```yaml
+plugins:
+  - name: "ResponseCache"
+    args:
+      default_ttl_secs: 120
+      vary_headers:
+        - "X-User"
+        - "Accept-Language"
+```
 
 ### 9.2 Compression(响应体流式压缩)
 
