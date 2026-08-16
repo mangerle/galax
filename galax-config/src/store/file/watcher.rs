@@ -106,7 +106,12 @@ pub(crate) fn spawn_watcher(
                             let _ = event_tx.send(events);
                         }
                     }
-                    Err(e) => log::error!("动态配置热重载扫描失败: {:?}", e),
+                    Err(e) => {
+                        // 无论解析成功与否均更新 last_content，避免配置文件损坏期间
+                        // 目录内其他文件变动事件反复触发对未变损坏内容的重复解析和错误日志刷屏。
+                        last_content = Some(content);
+                        log::error!("动态配置热重载扫描失败: {:?}", e);
+                    }
                 }
             }
 
