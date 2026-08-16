@@ -39,39 +39,47 @@ pub(crate) fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(St
                 path.trim_start_matches('/').to_string(),
             )]);
         }
-        let rest_segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-        let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if path_segs.len() < rest_segs.len() {
-            return None;
-        }
-        let mut params = Vec::with_capacity(rest_segs.len() + 1);
-        for (p, a) in rest_segs.iter().zip(path_segs.iter()) {
-            if p.starts_with('{') && p.ends_with('}') {
-                params.push((p[1..p.len() - 1].to_string(), a.to_string()));
-            } else if p != a {
-                return None;
-            }
-        }
-        params.push((
-            "path".to_string(),
-            catch_all_raw_remainder(path, rest_segs.len()),
-        ));
-        Some(params)
-    } else if pattern.contains('{') {
-        let pat_segs: Vec<&str> = pattern.split('/').collect();
-        let path_segs: Vec<&str> = path.split('/').collect();
-        if pat_segs.len() != path_segs.len() {
-            return None;
-        }
+        let mut rest_segs = rest.split('/').filter(|s| !s.is_empty());
+        let mut path_segs = path.split('/').filter(|s| !s.is_empty());
         let mut params = Vec::new();
-        for (p, a) in pat_segs.iter().zip(path_segs.iter()) {
-            if p.starts_with('{') && p.ends_with('}') {
-                params.push((p[1..p.len() - 1].to_string(), a.to_string()));
-            } else if p != a {
-                return None;
+        let mut consumed_count = 0;
+        loop {
+            match (rest_segs.next(), path_segs.next()) {
+                (Some(p), Some(a)) => {
+                    consumed_count += 1;
+                    if p.starts_with('{') && p.ends_with('}') {
+                        params.push((p[1..p.len() - 1].to_string(), a.to_string()));
+                    } else if p != a {
+                        return None;
+                    }
+                }
+                (None, _) => {
+                    params.push((
+                        "path".to_string(),
+                        catch_all_raw_remainder(path, consumed_count),
+                    ));
+                    return Some(params);
+                }
+                (Some(_), None) => return None,
             }
         }
-        Some(params)
+    } else if pattern.contains('{') {
+        let mut pat_segs = pattern.split('/');
+        let mut path_segs = path.split('/');
+        let mut params = Vec::new();
+        loop {
+            match (pat_segs.next(), path_segs.next()) {
+                (Some(p), Some(a)) => {
+                    if p.starts_with('{') && p.ends_with('}') {
+                        params.push((p[1..p.len() - 1].to_string(), a.to_string()));
+                    } else if p != a {
+                        return None;
+                    }
+                }
+                (None, None) => return Some(params),
+                _ => return None,
+            }
+        }
     } else if path == pattern {
         Some(Vec::new())
     } else {
