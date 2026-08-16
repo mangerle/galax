@@ -142,7 +142,7 @@ impl RouteRegistry {
         })
     }
 
-    /// 匹配请求。
+    /// 匹配请求（单值 Header 查找便捷方法）。
     pub fn match_route<'a, F>(
         &self,
         path: &str,
@@ -153,13 +153,31 @@ impl RouteRegistry {
     where
         F: FnMut(&str) -> Option<&'a str>,
     {
+        self.match_route_multi(path, method, query_str, |name, cb| {
+            if let Some(val) = get_header(name) {
+                cb(val);
+            }
+        })
+    }
+
+    /// 匹配请求（支持多值 Header 遍历）。
+    pub fn match_route_multi<'a, F>(
+        &self,
+        path: &str,
+        method: &str,
+        query_str: Option<&'a str>,
+        mut get_headers: F,
+    ) -> Option<RouteMatch<'_>>
+    where
+        F: FnMut(&str, &mut dyn FnMut(&'a str) -> bool),
+    {
         let query_cache: RefCell<Option<HashMap<String, String>>> = RefCell::new(None);
 
         // 1. 在 matchit 树中进行路径检索并校验断言，暂存树候选
         let tree_candidate = if let Ok(matched) = self.router.at(path) {
             let mut hit = None;
             for route in &matched.value.routes {
-                let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
+                let is_matched = route.matches_predicates(method, &mut get_headers, |q_name| {
                     let mut cache = query_cache.borrow_mut();
                     if cache.is_none() {
                         *cache = query_str.map(parse_query_params);
@@ -191,7 +209,7 @@ impl RouteRegistry {
             return tree_candidate;
         }
 
-        // 2. 统一评估回退链，寻找全局最佳（最小 order）路由 (BUG-2, 问题 4, 19)
+        // 2. 统一评估回退链，寻找全局最佳（最小 order）路由
         let mut best_candidate = tree_candidate;
         let mut best_order = best_candidate
             .as_ref()
@@ -223,7 +241,7 @@ impl RouteRegistry {
                     // entry 内部路由已按 order 升序排列，本条目后续路由已不可能优于 best_order
                     break;
                 }
-                let is_matched = route.matches_predicates(method, &mut get_header, |q_name| {
+                let is_matched = route.matches_predicates(method, &mut get_headers, |q_name| {
                     let mut cache = query_cache.borrow_mut();
                     if cache.is_none() {
                         *cache = query_str.map(parse_query_params);

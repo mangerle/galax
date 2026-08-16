@@ -106,23 +106,40 @@ impl Gateway {
             let path = req_header.uri.path();
             let method = req_header.method.as_str();
 
-            let match_result = state.route_registry.match_route(path, method, req_header.uri.query(), |name| {
-                if name.eq_ignore_ascii_case("Host") {
-                    // HTTP/2 客户端不发送 host 头:规范将 :authority 伪头解析进
-                    // uri 的 authority,HeaderMap 中无 "Host" 键。若不兜底,
-                    // 配置了 host 谓词的路由在 h2 流量下永不命中且无任何告警。
-                    req_header
-                        .headers
-                        .get(name)
-                        .and_then(|val| val.to_str().ok())
-                        .or_else(|| req_header.uri.host())
-                } else {
-                    req_header
-                        .headers
-                        .get(name)
-                        .and_then(|val| val.to_str().ok())
-                }
-            });
+            let match_result = state.route_registry.match_route_multi(
+                path,
+                method,
+                req_header.uri.query(),
+                |name, cb| {
+                    if name.eq_ignore_ascii_case("Host") {
+                        // HTTP/2 客户端不发送 host 头:规范将 :authority 伪头解析进
+                        // uri 的 authority,HeaderMap 中无 "Host" 键。若不兜底,
+                        // 配置了 host 谓词的路由在 h2 流量下永不命中且无任何告警。
+                        let mut found = false;
+                        for val in req_header.headers.get_all(name) {
+                            if let Ok(s) = val.to_str() {
+                                found = true;
+                                if !cb(s) {
+                                    return;
+                                }
+                            }
+                        }
+                        if !found {
+                            if let Some(h) = req_header.uri.host() {
+                                cb(h);
+                            }
+                        }
+                    } else {
+                        for val in req_header.headers.get_all(name) {
+                            if let Ok(s) = val.to_str() {
+                                if !cb(s) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                },
+            );
 
             if let Some((route, path_params)) = match_result {
                 let plugins = state.plugin_cache.get(&route.id).cloned();

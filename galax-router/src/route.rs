@@ -40,11 +40,11 @@ impl Route {
     pub fn matches_predicates<'a, FH, FQ>(
         &self,
         method: &str,
-        mut get_header: FH,
+        mut get_headers: FH,
         mut get_query_param: FQ,
     ) -> bool
     where
-        FH: FnMut(&str) -> Option<&'a str>,
+        FH: FnMut(&str, &mut dyn FnMut(&'a str) -> bool),
         // Query 值需要 URL 解码(+ -> 空格, %xx -> 字节),返回 owned String
         FQ: FnMut(&str) -> Option<String>,
     {
@@ -55,10 +55,18 @@ impl Route {
             }
         }
 
-        // 2. Header 断言校验 (多键值对 AND)
+        // 2. Header 断言校验 (多键值对 AND，单键多值 OR)
         if let Some(headers) = &self.predicates.header {
             for (name, matcher) in headers {
-                if !get_header(name).is_some_and(|a| matcher.matches(a)) {
+                let mut matched = false;
+                get_headers(name, &mut |val| {
+                    if matcher.matches(val) {
+                        matched = true;
+                        return false;
+                    }
+                    true
+                });
+                if !matched {
                     return false;
                 }
             }
@@ -66,14 +74,17 @@ impl Route {
 
         // 3. Host 断言校验 (多条 OR)
         if let Some(hosts) = &self.predicates.host {
-            let actual_host = get_header("Host").map(clean_host_port);
+            let mut matched = false;
+            get_headers("Host", &mut |raw_host| {
+                let actual = clean_host_port(raw_host);
+                if hosts.iter().any(|h| match_host(h, actual)) {
+                    matched = true;
+                    return false;
+                }
+                true
+            });
 
-            let is_matched = match actual_host {
-                Some(actual) => hosts.iter().any(|h| match_host(h, actual)),
-                None => false,
-            };
-
-            if !is_matched {
+            if !matched {
                 return false;
             }
         }

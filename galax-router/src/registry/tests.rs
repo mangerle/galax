@@ -529,3 +529,46 @@ fn test_query_param_key_percent_decoding() {
         "URL 编码的 query 键名与键值应均能正确解码并匹配断言"
     );
 }
+
+#[test]
+fn test_multi_value_header_predicate_matching() {
+    let mut def = RouteDefinition::new("multi-header-route", "lb://svc");
+    def.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        header: Some(HashMap::from([(
+            "X-Target".to_string(),
+            HeaderMatch::Exact("target-val".to_string()),
+        )])),
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![def]).unwrap();
+
+    // 模拟重复 Header，第二个值命中
+    let matched = registry.match_route_multi(
+        "/api/test",
+        "GET",
+        None,
+        |name, cb| {
+            if name == "X-Target" {
+                if !cb("first-val") {
+                    return;
+                }
+                cb("target-val");
+            }
+        },
+    );
+    assert!(matched.is_some(), "多值 Header 中后续值命中应成功匹配路由");
+
+    // 都不命中
+    let not_matched = registry.match_route_multi(
+        "/api/test",
+        "GET",
+        None,
+        |name, cb| {
+            if name == "X-Target" {
+                cb("other-val");
+            }
+        },
+    );
+    assert!(not_matched.is_none(), "多值 Header 均未命中时不应匹配路由");
+}
