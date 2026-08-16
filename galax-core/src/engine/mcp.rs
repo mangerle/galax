@@ -151,8 +151,8 @@ pub(crate) fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Re
         }
         OpenapiLocation::Inline { content } => Ok(content.clone()),
         OpenapiLocation::Remote { url, .. } => {
-            // SSRF 安全防护 (§3.18):阻断私有网段/环回/链路本地 IP 与域名绕过
-            validate_remote_url_ssrf(url)?;
+            // SSRF 安全防护 (§3.18):阻断私有网段/环回/链路本地 IP 与域名绕过，并提取已校验的 IP 列表
+            let validated_addrs = validate_remote_url_ssrf(url)?;
             let url_clone = url.clone();
             let fetch = move || {
                 let config = ureq::Agent::config_builder()
@@ -161,7 +161,13 @@ pub(crate) fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Re
                     // 若放行重定向,响应可被引到任意内网/元数据地址,绕过 SSRF 防护。
                     .max_redirects(0)
                     .build();
-                let agent: ureq::Agent = config.into();
+                let agent = ureq::Agent::with_parts(
+                    config,
+                    ureq::unversioned::transport::DefaultConnector::default(),
+                    PinnedResolver {
+                        addrs: validated_addrs,
+                    },
+                );
                 let resp = agent
                     .get(&url_clone)
                     .call()
@@ -183,8 +189,32 @@ pub(crate) fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Re
     }
 }
 
-/// SSRF 安全防护:校验远程 OpenAPI URL，阻断环回、私有网段、链路本地及元数据 IP (§3.18)。
-pub(crate) fn validate_remote_url_ssrf(url_str: &str) -> Result<()> {
+/// 绑定已通过 SSRF 校验的固定 SocketAddr 列表的解析器，杜绝 DNS Rebinding TOCTOU 绕过
+#[derive(Debug)]
+struct PinnedResolver {
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl ureq::unversioned::resolver::Resolver for PinnedResolver {
+    fn resolve(
+        &self,
+        _uri: &http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let mut resolved = self.empty();
+        for addr in &self.addrs {
+            resolved.push(*addr);
+        }
+        if resolved.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(resolved)
+    }
+}
+
+/// SSRF 安全防护:校验远程 OpenAPI URL，阻断环回、私有网段、链路本地及元数据 IP (§3.18)，并返回通过校验的 SocketAddr 列表。
+pub(crate) fn validate_remote_url_ssrf(url_str: &str) -> Result<Vec<std::net::SocketAddr>> {
     let parsed =
         Url::parse(url_str).with_context(|| format!("无效的远程 OpenAPI URL: {url_str}"))?;
     let scheme = parsed.scheme();
@@ -201,29 +231,37 @@ pub(crate) fn validate_remote_url_ssrf(url_str: &str) -> Result<()> {
         bail!("远程 OpenAPI URL [{url_str}] 包含被禁止的主机名 localhost");
     }
 
+    let port = parsed.port_or_known_default().unwrap_or(80);
+
     // 若 Host 能直接解析为 IpAddr
     if let Ok(ip) = host_str.parse::<IpAddr>() {
         if is_private_or_restricted_ip(ip) {
             bail!("远程 OpenAPI URL [{url_str}] 包含被禁止的私有/环回/元数据 IP [{ip}]");
         }
-        return Ok(());
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
 
     // 域名场景:通过 DNS 解析域名对应的 IP 列表并逐一查验
-    let port = parsed.port_or_known_default().unwrap_or(80);
     let socket_addr_str = format!("{host_str}:{port}");
-    if let Ok(addrs) = socket_addr_str.to_socket_addrs() {
-        for addr in addrs {
-            let ip = addr.ip();
-            if is_private_or_restricted_ip(ip) {
-                bail!(
-                    "远程 OpenAPI URL [{url_str}] 域名 [{host_str}] 解析到的 IP [{ip}] 属于私有/环回/元数据网段"
-                );
-            }
+    let mut verified = Vec::new();
+    let addrs = socket_addr_str
+        .to_socket_addrs()
+        .with_context(|| format!("解析远程 OpenAPI 域名失败: {host_str}"))?;
+    for addr in addrs {
+        let ip = addr.ip();
+        if is_private_or_restricted_ip(ip) {
+            bail!(
+                "远程 OpenAPI URL [{url_str}] 域名 [{host_str}] 解析到的 IP [{ip}] 属于私有/环回/元数据网段"
+            );
         }
+        verified.push(addr);
     }
 
-    Ok(())
+    if verified.is_empty() {
+        bail!("远程 OpenAPI URL [{url_str}] 域名 [{host_str}] 未解析到任何 IP 地址");
+    }
+
+    Ok(verified)
 }
 
 pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
