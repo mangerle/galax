@@ -85,21 +85,23 @@ impl Gateway {
         let target_service = Self::resolve_target_service(ctx);
         let (status_code, err_code, err_msg) = Self::classify_proxy_error(e, &target_service);
 
-        // 在覆盖 upstream_status 之前捕获「响应头是否已到达」:
-        // response_filter 已执行意味着该请求的调用结果已被插件记账(熔断器等),
-        // 此后到达的 fail_to_proxy 属响应体阶段失败,on_proxy_error 不得重复记账。
+        // 捕获「响应头是否已到达」:
+        // - 若上游从未响应(responded=false)，记录上游错误指标并将 upstream_status 置为 502/503/504；
+        // - 若响应头已成功到达(responded=true)，保留上游真实状态码(如 200)，避免因下游断开被错误覆写为 502。
         let responded = ctx.upstream_status.is_some();
 
-        let error_type = match status_code {
-            502 => "connect_upstream_failed",
-            503 => "no_available_instance",
-            504 => "upstream_timeout",
-            _ => "internal_error",
-        };
-        metrics::UPSTREAM_ERRORS
-            .with_label_values(&[ctx.route_id(), error_type])
-            .inc();
-        ctx.upstream_status = Some(status_code);
+        if !responded {
+            let error_type = match status_code {
+                502 => "connect_upstream_failed",
+                503 => "no_available_instance",
+                504 => "upstream_timeout",
+                _ => "internal_error",
+            };
+            metrics::UPSTREAM_ERRORS
+                .with_label_values(&[ctx.route_id(), error_type])
+                .inc();
+            ctx.upstream_status = Some(status_code);
+        }
 
         self.respond_proxy_error(session, ctx, status_code, err_code, &err_msg, responded)
             .await;
