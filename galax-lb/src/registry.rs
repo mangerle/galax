@@ -426,6 +426,7 @@ impl LoadBalancerRegistry {
         self.service_policies.store(Arc::new(new_policies));
 
         let mut evicted = 0usize;
+        let mut unsubs = Vec::new();
         for svc in &to_evict {
             if let Some(cell) = self.cells.remove(svc) {
                 evicted += 1;
@@ -440,11 +441,19 @@ impl LoadBalancerRegistry {
                 if let (Some(composite), Some(Ok((_, token)))) =
                     (self.discovery_client.get(), cell.1.get())
                 {
-                    if let Err(e) = composite.unsubscribe(svc, token).await {
-                        log::warn!("驱逐服务 [{}] 时注销订阅失败: {:?}", svc, e);
-                    }
+                    let svc_str = svc.clone();
+                    let token_val = *token;
+                    unsubs.push(async move {
+                        if let Err(e) = composite.unsubscribe(&svc_str, &token_val).await {
+                            log::warn!("驱逐服务 [{}] 时注销订阅失败: {:?}", svc_str, e);
+                        }
+                    });
                 }
             }
+        }
+
+        if !unsubs.is_empty() {
+            futures::future::join_all(unsubs).await;
         }
 
         if to_evict.is_empty() {
