@@ -564,12 +564,12 @@ pub fn fast_random(state: &AtomicU64, limit: u64) -> u64 {
     // 的 total_weight 调用点);u64 返回值使「64 位状态空间」声明在全部
     // 平台成立。需要索引的调用点在自身站点按 usize 转换(索引受实例数
     // 约束,必然 < 2^32)。
-    let new_state = state
+    let prev = state
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
             Some(xorshift64(v.max(1)))
         })
-        .unwrap_or(0)
-        .max(1);
+        .unwrap_or(0);
+    let new_state = xorshift64(prev.max(1));
     new_state % limit
 }
 
@@ -724,5 +724,13 @@ mod tests {
             max_seen > u32::MAX as u64,
             "xorshift64 输出最大仅 {max_seen},未覆盖 u64 高半区"
         );
+    }
+
+    #[test]
+    fn test_fast_random_advances_first_sample() {
+        let state = AtomicU64::new(0);
+        let sample = fast_random(&state, 100);
+        // 初始为 0 时，xorshift64(1) 计算结果为 1082269785，对 100 取模为 85，不再是旧实现的 1 % 100 = 1
+        assert_eq!(sample, xorshift64(1) % 100);
     }
 }
