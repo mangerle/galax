@@ -46,8 +46,11 @@ impl CompositeDiscoveryClient {
         };
         self.clients.rcu(|existing| {
             let mut next: Vec<Arc<dyn DiscoveryClient>> = (**existing).clone();
-            next.retain(|c| c.client_id() != client.client_id());
-            next.push(client.clone());
+            if let Some(pos) = next.iter().position(|c| c.client_id() == client.client_id()) {
+                next[pos] = client.clone();
+            } else {
+                next.push(client.clone());
+            }
             Arc::new(next)
         });
 
@@ -69,8 +72,10 @@ impl CompositeDiscoveryClient {
                 let cid = client.client_id().to_string();
                 {
                     let mut order = sub.order.lock();
-                    order.retain(|x| x != &cid);
-                    order.push(cid);
+                    // 同 ID 替换保持原有位置，若不存在才追加到末尾（保持配置序首源胜出优先级）
+                    if !order.iter().any(|x| x == &cid) {
+                        order.push(cid);
+                    }
                 }
                 Self::register_one_source(&client, &self.clients, &svc, &sub).await;
                 (sub.callback)(sub.merge_cache());
