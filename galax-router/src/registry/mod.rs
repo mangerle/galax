@@ -132,7 +132,7 @@ impl RouteRegistry {
                 .iter()
                 .map(|r| r.order)
                 .min()
-                .expect("RouteChain.routes 恒非空:链仅由注册了路径的路由构建")
+                .unwrap_or(i32::MAX)
         });
 
         Ok(Self {
