@@ -150,14 +150,14 @@ impl WafLitePlugin {
         }
     }
 
-    /// 对输入文本进行检测，若包含 '%' 或 '+' 则执行多轮 URL 解码规范化检测（最多 3 轮，防多重编码绕过 SEC-5）
+    /// 对输入文本进行检测，若包含 '%' 或 '+' 则执行多轮 URL 解码规范化检测（最多 10 轮迭代或到达不动点，彻底封堵深度嵌套编码绕过）
     fn inspect_normalized(&self, text: &str) -> Option<WafRule> {
         if let Some(rule) = self.inspect_text(text) {
             return Some(rule);
         }
         if text.contains('%') || text.contains('+') {
             let mut current = text.to_string();
-            for _ in 0..3 {
+            for _ in 0..10 {
                 let decoded = percent_decode(&current);
                 if decoded == current {
                     break;

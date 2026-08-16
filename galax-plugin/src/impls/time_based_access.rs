@@ -243,6 +243,13 @@ impl TimeBasedAccessPlugin {
             anyhow::bail!("reject_status 必须在 400..=599 之间");
         }
 
+        // 白名单模式下 rules 不能为空，防止配置事故导致歧义
+        if config.policy == AccessPolicy::Allow && config.rules.is_empty() {
+            anyhow::bail!(
+                "TimeBasedAccess 配置无效: allow 白名单策略下 rules 不能为空列表（否则会拒绝所有请求）"
+            );
+        }
+
         let mut parsed_rules = Vec::new();
         for r in &config.rules {
             match r.rule_type {
@@ -280,34 +287,48 @@ impl TimeBasedAccessPlugin {
                     parsed_rules.push(ParsedRule::DateRange { start, end });
                 }
                 TimeRuleType::Weekly => {
-                    let start_str = r.start_time.as_deref().unwrap_or("00:00");
-                    let end_str = r.end_time.as_deref().unwrap_or("23:59:59");
+                    let start_str = r
+                        .start_time
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("weekly 规则必须指定 start_time"))?;
+                    let end_str = r
+                        .end_time
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("weekly 规则必须指定 end_time"))?;
                     let start = parse_time(start_str)?;
                     let end = parse_time(end_str)?;
-                    for &d in &r.days_of_week {
-                        if !(1..=7).contains(&d) {
-                            anyhow::bail!(
-                                "days_of_week 中的星期值必须在 1..=7 之间，当前为: {}",
-                                d
-                            );
+
+                    let days = if r.days_of_week.is_empty() {
+                        vec![1, 2, 3, 4, 5, 6, 7]
+                    } else {
+                        for d in &r.days_of_week {
+                            if !(1..=7).contains(d) {
+                                anyhow::bail!("days_of_week 必须在 1..=7 之间，当前存在: {}", d);
+                            }
                         }
-                    }
+                        r.days_of_week.clone()
+                    };
                     parsed_rules.push(ParsedRule::Weekly {
-                        days_of_week: r.days_of_week.clone(),
+                        days_of_week: days,
                         start,
                         end,
                     });
                 }
                 TimeRuleType::SpecificDate => {
-                    let date_str = r.date.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!("specific_date 规则必须指定 date (YYYY-MM-DD)")
-                    })?;
-                    let date =
-                        NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d").map_err(|_| {
-                            anyhow::anyhow!("无效的日期格式: '{}', 期望 YYYY-MM-DD", date_str)
-                        })?;
-                    let start_str = r.start_time.as_deref().unwrap_or("00:00");
-                    let end_str = r.end_time.as_deref().unwrap_or("23:59:59");
+                    let date_str = r
+                        .date
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("specific_date 规则必须指定 date"))?;
+                    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+                        .map_err(|e| anyhow::anyhow!("无效的日期格式 [{}]: {}", date_str, e))?;
+                    let start_str = r
+                        .start_time
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("specific_date 规则必须指定 start_time"))?;
+                    let end_str = r
+                        .end_time
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("specific_date 规则必须指定 end_time"))?;
                     let start = parse_time(start_str)?;
                     let end = parse_time(end_str)?;
                     parsed_rules.push(ParsedRule::SpecificDate { date, start, end });
@@ -332,18 +353,16 @@ impl TimeBasedAccessPlugin {
 
     /// 判定当前时间是否命中任一配置的时间规则
     pub fn matches_any_rule(&self, now: DateTime<Tz>) -> bool {
-        if self.rules.is_empty() {
-            // 未配置任何规则时的默认行为
-            return true;
-        }
         self.rules.iter().any(|r| r.matches(now))
     }
 
-    /// 结合策略模式评估是否允许放行
+    /// 结合策略模式评估是否允许放行（Fail-Closed 原则）
     pub fn is_allowed(&self, now: DateTime<Tz>) -> bool {
         if self.rules.is_empty() {
-            // 未配置规则时默认全部放行
-            return true;
+            return match self.policy {
+                AccessPolicy::Allow => false, // 白名单为空时拒绝所有（Fail-Closed）
+                AccessPolicy::Deny => true,   // 黑名单为空时允许所有
+            };
         }
         let matched = self.matches_any_rule(now);
         match self.policy {

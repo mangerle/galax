@@ -67,6 +67,16 @@ pub struct DebugHeadersPlugin {
 
 impl DebugHeadersPlugin {
     pub fn new(config: DebugHeadersConfig) -> anyhow::Result<Self> {
+        if config.trigger_header.trim().is_empty() {
+            anyhow::bail!("DebugHeaders 插件 trigger_header 不能为空");
+        }
+        if config.trigger_value.is_none() {
+            log::warn!(
+                "DebugHeaders 插件未配置 trigger_value 凭证密钥，任何携带 [{}] 请求头的客户端均可获取内部拓扑元数据",
+                config.trigger_header
+            );
+        }
+
         let node_name = config.node_name.unwrap_or_else(|| {
             std::env::var("HOSTNAME").unwrap_or_else(|_| "galax-gateway".to_string())
         });
