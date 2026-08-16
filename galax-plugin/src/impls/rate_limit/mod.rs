@@ -474,8 +474,9 @@ mod tests {
             entries: DashMap::new(),
             last_evict: parking_lot::Mutex::new(None),
         };
-        let now = Instant::now();
-        let idle_ts = now - Duration::from_secs(600); // 超过 IDLE_TTL 的旧条目
+        let base = Instant::now();
+        let now = base + Duration::from_secs(1000);
+        let idle_ts = base; // 相当于 now - 1000s，安全超期且避免开机时间不足触发 Instant 减法下溢
 
         // 第一次触发:移除超时条目
         plugin.entries.insert(
