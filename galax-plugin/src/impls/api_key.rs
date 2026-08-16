@@ -259,7 +259,10 @@ impl GatewayPlugin for ApiKeyPlugin {
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         let (client_id, source) = match self.authenticate(session) {
-            AuthResult::Success { client_id, source } => (client_id, source),
+            AuthResult::Success { client_id, source } => {
+                ctx.has_auth_credentials = true;
+                (client_id, source)
+            }
             AuthResult::InvalidKey => {
                 // short_circuited 由 core 的 run_request_plugins 统一置位
                 return Ok(PluginAction::reject(401, "UNAUTHORIZED", "API Key 无效"));

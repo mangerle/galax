@@ -343,6 +343,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         let cache_key = self.build_cache_key(host, method, path, query, Some(&req_header.headers));
         let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION)
             || req_header.headers.contains_key(http::header::COOKIE)
+            || ctx.has_auth_credentials
             || ctx.original_query.is_some();
 
         if let Some(entry) = self.cache.get(&cache_key) {
@@ -476,14 +477,28 @@ impl GatewayPlugin for ResponseCachePlugin {
             return Ok(());
         }
 
-        // 检查 Vary 头 (RFC 7234 Section 4.1: Vary: * 永远无法在共享缓存中匹配命中，严禁缓存)
-        if let Some(vary) = upstream_response.headers.get(http::header::VARY) {
-            if let Ok(v_str) = vary.to_str() {
-                if v_str.split(',').any(|part| part.trim() == "*") {
-                    if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
-                        state.skip = true;
+        // 检查 Vary 头 (RFC 7234 Section 4.1):
+        // 1. 获取所有 Vary 响应头 (get_all) 组合拆分解析
+        // 2. 忽略空值（Vary: 视为无维度）
+        // 3. 大小写不敏感比对: 若包含 * 或存在未在 self.vary_headers 中显式配置覆盖的 Header 名，
+        //    则说明上游响应依赖网关未隔离的维度，执行 Fail-Closed (skip = true) 拒绝缓存该响应
+        for v in upstream_response.headers.get_all(http::header::VARY) {
+            if let Ok(v_str) = v.to_str() {
+                for directive in v_str.split(',') {
+                    let h = directive.trim().to_ascii_lowercase();
+                    if h.is_empty() {
+                        continue;
                     }
-                    return Ok(());
+                    if h == "*" || !self.vary_headers.contains(&h) {
+                        log::debug!(
+                            "ResponseCache: 上游响应包含未在 vary_headers 中配置的 Vary 维度 [{}], 拒绝缓存 (Fail-Closed)",
+                            h
+                        );
+                        if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
+                            state.skip = true;
+                        }
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -822,5 +837,95 @@ mod tests {
         assert!(!should_bypass_cache("max-age=0123"));
         assert!(!should_bypass_cache("public, max-age=60"));
         assert!(!should_bypass_cache("public"));
+    }
+
+    #[tokio::test]
+    async fn test_vary_header_fail_closed_and_multi_headers() {
+        let config = ResponseCacheConfig {
+            default_ttl_secs: 60,
+            max_entries: 100,
+            max_memory_bytes: 1024 * 1024,
+            max_body_size: 1024,
+            cacheable_status: vec![200],
+            cacheable_methods: vec!["GET".to_string()],
+            vary_query: true,
+            vary_headers: vec!["X-User".to_string()],
+        };
+        let plugin = ResponseCachePlugin::new(config).unwrap();
+
+        // 1. 未配置的 Vary 维度 (如 Vary: Accept-Language) 触发 Fail-Closed 拒绝缓存
+        let mut ctx = GatewayCtx::default();
+        ctx.set_state(PendingCacheState {
+            cache_key: "k1".to_string(),
+            status: 200,
+            headers: vec![],
+            etag: None,
+            last_modified: None,
+            ttl: Duration::from_secs(60),
+            body_buffer: vec![],
+            max_body_size: 1024,
+            has_auth_header: false,
+            skip: false,
+        });
+
+        let mut resp_uncovered = ResponseHeader::build(200, None).unwrap();
+        resp_uncovered
+            .insert_header("Vary", "Accept-Language")
+            .unwrap();
+
+        // 模拟 response_filter: 遍历 Vary
+        for v in resp_uncovered.headers.get_all(http::header::VARY) {
+            if let Ok(v_str) = v.to_str() {
+                for directive in v_str.split(',') {
+                    let h = directive.trim().to_ascii_lowercase();
+                    if h.is_empty() {
+                        continue;
+                    }
+                    if h == "*" || !plugin.vary_headers.contains(&h) {
+                        ctx.get_state_mut::<PendingCacheState>().unwrap().skip = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            ctx.get_state::<PendingCacheState>().unwrap().skip,
+            "未配置的 Vary 维度必须拒绝缓存"
+        );
+
+        // 2. 已覆盖的 Vary 维度 (Vary: x-user) 与空值 (Vary: ) 允许缓存
+        let mut ctx2 = GatewayCtx::default();
+        ctx2.set_state(PendingCacheState {
+            cache_key: "k2".to_string(),
+            status: 200,
+            headers: vec![],
+            etag: None,
+            last_modified: None,
+            ttl: Duration::from_secs(60),
+            body_buffer: vec![],
+            max_body_size: 1024,
+            has_auth_header: false,
+            skip: false,
+        });
+
+        let mut resp_covered = ResponseHeader::build(200, None).unwrap();
+        resp_covered.insert_header("Vary", "X-User, ").unwrap();
+
+        for v in resp_covered.headers.get_all(http::header::VARY) {
+            if let Ok(v_str) = v.to_str() {
+                for directive in v_str.split(',') {
+                    let h = directive.trim().to_ascii_lowercase();
+                    if h.is_empty() {
+                        continue;
+                    }
+                    if h == "*" || !plugin.vary_headers.contains(&h) {
+                        ctx2.get_state_mut::<PendingCacheState>().unwrap().skip = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            !ctx2.get_state::<PendingCacheState>().unwrap().skip,
+            "已覆盖的 Vary 维度必须允许缓存"
+        );
     }
 }

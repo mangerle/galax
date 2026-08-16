@@ -345,6 +345,8 @@ impl GatewayPlugin for ApiSignaturePlugin {
             ));
         }
 
+        ctx.has_auth_credentials = true;
+
         // 7. require_body_sha256 开启时:带 body 的方法必须声明 X-Body-Sha256。
         //    默认关闭(兼容既有客户端——body 摘要本就是可选的签名材料);开启后
         //    POST/PUT/PATCH/DELETE 未声明摘要即拒绝,保证请求体落在签名覆盖内,

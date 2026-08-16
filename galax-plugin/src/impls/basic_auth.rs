@@ -218,10 +218,13 @@ impl GatewayPlugin for BasicAuthPlugin {
     async fn request_filter(
         &self,
         session: &mut Session,
-        _ctx: &mut GatewayCtx,
+        ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         let (username, client_id) = match self.authenticate(session) {
-            Some(res) => res,
+            Some(res) => {
+                ctx.has_auth_credentials = true;
+                res
+            }
             None => {
                 // short_circuited 由 core 的 run_request_plugins 统一置位,
                 // 插件侧无需(也不应)自行设置(见该处注释)。

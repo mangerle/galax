@@ -40,11 +40,14 @@ fn record_plugin_short_circuit(
 impl Gateway {
     pub(crate) async fn handle_early_request_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
         ctx.request_start = Some(Instant::now());
         metrics::ACTIVE_REQUESTS.inc();
+        let headers = &session.req_header().headers;
+        ctx.has_auth_credentials = headers.contains_key(http::header::AUTHORIZATION)
+            || headers.contains_key(http::header::COOKIE);
         Ok(())
     }
 

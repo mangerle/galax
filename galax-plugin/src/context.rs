@@ -101,6 +101,10 @@ pub struct GatewayCtx {
     /// 先与熔断器当前在途探测的发起时刻比对,一致才记账。仅探测请求填充,
     /// 其余请求保持 None。
     pub breaker_probe_started_at: Option<Instant>,
+
+    /// 请求是否携带了身份认证凭据（如 Authorization、Cookie 或各鉴权插件提取的 API Key / JWT 等）。
+    /// 在早期网关过滤阶段快照或各鉴权插件提取时置位，使 ResponseCache 等后续插件完全不受凭据剥离与插件链执行顺序影响。
+    pub has_auth_credentials: bool,
 }
 
 impl GatewayCtx {
