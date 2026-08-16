@@ -46,7 +46,10 @@ impl CompositeDiscoveryClient {
         };
         self.clients.rcu(|existing| {
             let mut next: Vec<Arc<dyn DiscoveryClient>> = (**existing).clone();
-            if let Some(pos) = next.iter().position(|c| c.client_id() == client.client_id()) {
+            if let Some(pos) = next
+                .iter()
+                .position(|c| c.client_id() == client.client_id())
+            {
                 next[pos] = client.clone();
             } else {
                 next.push(client.clone());

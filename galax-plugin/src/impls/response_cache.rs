@@ -429,7 +429,10 @@ impl GatewayPlugin for ResponseCachePlugin {
         }
 
         // 检查响应是否包含 Set-Cookie (RFC 7234 Section 3: 包含 Set-Cookie 的私有响应严禁作为公共共享缓存存储)
-        if upstream_response.headers.contains_key(http::header::SET_COOKIE) {
+        if upstream_response
+            .headers
+            .contains_key(http::header::SET_COOKIE)
+        {
             if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
                 state.skip = true;
             }
