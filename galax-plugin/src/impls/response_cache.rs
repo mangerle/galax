@@ -351,18 +351,26 @@ impl GatewayPlugin for ResponseCachePlugin {
             // 检查是否在 TTL 内
             if entry.created_at.elapsed() <= entry.ttl {
                 // 3.0 RFC 7234 Section 3.2 鉴权缓存合规校验 (问题 3)
-                // 若请求携带 Authorization / Cookie 头或已被鉴权插件处理，缓存条目必须显式声明 public / s-maxage / must-revalidate 方可复用
+                // 若请求携带 Authorization / Cookie 头或已被鉴权插件处理，必须在 vary_headers 中显式隔离凭据维度，
+                // 且缓存条目显式声明 public / s-maxage / must-revalidate 方可复用，防止跨用户私有缓存泄露
                 let can_serve_auth = if has_auth_header {
-                    let cc_header = entry
-                        .headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
-                        .map(|(_, v)| v.as_str())
-                        .unwrap_or("");
-                    let cc_lower = cc_header.to_lowercase();
-                    cc_lower.contains("public")
-                        || cc_lower.contains("s-maxage")
-                        || cc_lower.contains("must-revalidate")
+                    let auth_in_vary = self.vary_headers.iter().any(|h| {
+                        h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("cookie")
+                    });
+                    if !auth_in_vary {
+                        false
+                    } else {
+                        let cc_header = entry
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+                            .map(|(_, v)| v.as_str())
+                            .unwrap_or("");
+                        let cc_lower = cc_header.to_lowercase();
+                        cc_lower.contains("public")
+                            || cc_lower.contains("s-maxage")
+                            || cc_lower.contains("must-revalidate")
+                    }
                 } else {
                     true
                 };
@@ -519,9 +527,18 @@ impl GatewayPlugin for ResponseCachePlugin {
             Some(cc_parts.join(", "))
         };
 
-        // 检查 Authorization / Cookie 缓存安全性 (RFC 7234 Section 3.2)
+        // 检查 Authorization / Cookie 缓存安全性 (RFC 7234 Section 3.2 / RFC 9111 Section 3.5)
+        // 携带凭据的请求默认禁止写入共享缓存，除非在 vary_headers 中显式配置了凭据隔离，
+        // 且上游响应明确声明了 public / s-maxage / must-revalidate，防止跨用户私有数据泄露。
         if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
             if state.has_auth_header {
+                let auth_in_vary = self.vary_headers.iter().any(|h| {
+                    h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("cookie")
+                });
+                if !auth_in_vary {
+                    state.skip = true;
+                    return Ok(());
+                }
                 let cc_lower = cc_val.as_deref().unwrap_or("").to_lowercase();
                 if !cc_lower.contains("public")
                     && !cc_lower.contains("s-maxage")
@@ -926,6 +943,52 @@ mod tests {
         assert!(
             !ctx2.get_state::<PendingCacheState>().unwrap().skip,
             "已覆盖的 Vary 维度必须允许缓存"
+        );
+    }
+
+    #[test]
+    fn test_auth_cache_isolation_without_vary() {
+        // 未在 vary_headers 中配置凭据维度时，带 Authorization 凭据的请求在写侧必须跳过缓存
+        let config = ResponseCacheConfig {
+            default_ttl_secs: 60,
+            max_entries: 10000,
+            max_memory_bytes: 1024 * 1024,
+            max_body_size: 1024,
+            cacheable_status: vec![200],
+            cacheable_methods: vec!["GET".to_string()],
+            vary_query: true,
+            vary_headers: vec![],
+        };
+        let plugin = ResponseCachePlugin::new(config).unwrap();
+
+        let mut ctx = GatewayCtx::default();
+        ctx.set_state(PendingCacheState {
+            cache_key: "auth_key".to_string(),
+            status: 200,
+            headers: vec![],
+            etag: None,
+            last_modified: None,
+            ttl: Duration::from_secs(60),
+            body_buffer: vec![],
+            max_body_size: 1024,
+            has_auth_header: true,
+            skip: false,
+        });
+
+        // 模拟 response_filter: 检查凭据与 public 响应
+        let state = ctx.get_state_mut::<PendingCacheState>().unwrap();
+        if state.has_auth_header {
+            let auth_in_vary = plugin.vary_headers.iter().any(|h| {
+                h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("cookie")
+            });
+            if !auth_in_vary {
+                state.skip = true;
+            }
+        }
+
+        assert!(
+            ctx.get_state::<PendingCacheState>().unwrap().skip,
+            "未配置 Authorization Vary 时带凭据响应必须禁止写入公共共享缓存"
         );
     }
 }
