@@ -180,7 +180,7 @@ impl Gateway {
         let (route, path_params) = match matched_info {
             Some(val) => val,
             None => {
-                if is_mcp {
+                return if is_mcp {
                     let err =
                         GatewayErrorResponse::new_json(None, "Not Found", "MCP 聚合路由未注册");
                     ctx.short_circuited = true;
@@ -189,7 +189,7 @@ impl Gateway {
                     // 在 galax_requests_total 中完全不可见。
                     record_request(engine::MCP_ROUTE_ID, "MCP", 404);
                     let _ = respond_short_circuit(session, 404, &err, None).await;
-                    return Ok(true);
+                    Ok(true)
                 } else {
                     // 仅记录路径,不回显 query 串:query 中可能携带 token 等敏感参数,
                     // 回显会同时进日志文件与 404 响应体。
@@ -207,8 +207,8 @@ impl Gateway {
                         &format!("请求匹配失败 path: {}", path),
                     );
                     let _ = respond_short_circuit(session, 404, &err_json, None).await;
-                    return Ok(true);
-                }
+                    Ok(true)
+                };
             }
         };
         ctx.matched_route = Some(route.clone());
