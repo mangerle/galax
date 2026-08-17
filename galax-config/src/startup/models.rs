@@ -160,6 +160,45 @@ impl Default for TimestampConfig {
     }
 }
 
+/// 访问日志（Access Log）输出格式。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessLogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// 访问日志（Access Log）配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessLogConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub format: AccessLogFormat,
+    #[serde(default = "AccessLogConfig::default_path")]
+    pub path: String,
+    #[serde(default)]
+    pub console: bool,
+}
+
+impl AccessLogConfig {
+    pub fn default_path() -> String {
+        "logs/access.log".to_string()
+    }
+}
+
+impl Default for AccessLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            format: AccessLogFormat::default(),
+            path: Self::default_path(),
+            console: false,
+        }
+    }
+}
+
 /// 日志子系统配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogConfig {
@@ -179,6 +218,8 @@ pub struct LogConfig {
     pub show_thread: bool,
     #[serde(default)]
     pub ansi: AnsiMode,
+    #[serde(default)]
+    pub access_log: AccessLogConfig,
 }
 
 impl Default for LogConfig {
@@ -192,6 +233,7 @@ impl Default for LogConfig {
             show_target: true,
             show_thread: false,
             ansi: AnsiMode::default(),
+            access_log: AccessLogConfig::default(),
         }
     }
 }

@@ -134,6 +134,7 @@ impl GatewayPlugin for MockPlugin {
             status: self.status,
             body: self.body.clone(), // Bytes clone 零拷贝
             headers: Some(self.headers.clone()),
+            reason: Some("Mock 插件拦截并返回模拟响应".to_string()),
         })
     }
 }

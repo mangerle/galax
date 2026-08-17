@@ -35,3 +35,5 @@ rmcp = { workspace = true }
 ureq = { workspace = true }
 url = { workspace = true }
 mini-moka = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }

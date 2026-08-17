@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use log::{debug, error, info};
+use log::{debug, error};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 
@@ -45,6 +45,35 @@ impl Gateway {
     ) -> pingora::Result<()> {
         ctx.request_start = Some(Instant::now());
         metrics::ACTIVE_REQUESTS.inc();
+
+        // 1. 提取或生成全链路唯一请求 ID（优先使用客户端传入的请求头，不存在则生成短 UUID）
+        let req_id = session
+            .req_header()
+            .headers
+            .get("x-request-id")
+            .or_else(|| session.req_header().headers.get("x-trace-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4().simple()));
+        ctx.request_id = req_id;
+
+        // 2. 提取客户端真实 IP 地址
+        let client_ip = session
+            .client_addr()
+            .and_then(|addr| addr.as_inet())
+            .map(|inet| inet.ip().to_string())
+            .or_else(|| {
+                session
+                    .req_header()
+                    .headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_else(|| "-".to_string());
+        ctx.client_ip = Some(client_ip);
+
         let headers = &session.req_header().headers;
         ctx.has_auth_credentials = headers.contains_key(http::header::AUTHORIZATION)
             || headers.contains_key(http::header::COOKIE);
@@ -187,6 +216,9 @@ impl Gateway {
                     let err =
                         GatewayErrorResponse::new_json(None, "Not Found", "MCP 聚合路由未注册");
                     ctx.short_circuited = true;
+                    ctx.upstream_status = Some(404);
+                    ctx.short_circuit_plugin = Some("MCP".to_string());
+                    ctx.short_circuit_reason = Some("MCP 聚合路由未注册".to_string());
                     // 与其余所有短路点一致:handle_logging 对 short_circuited
                     // 请求跳过 REQUESTS 计数,此处必须手动补记,否则这些请求
                     // 在 galax_requests_total 中完全不可见。
@@ -204,6 +236,10 @@ impl Gateway {
                     let method = session.req_header().method.as_str();
                     record_request("unmatched", method, 404);
                     ctx.short_circuited = true;
+                    ctx.upstream_status = Some(404);
+                    ctx.short_circuit_plugin = Some("Router".to_string());
+                    ctx.short_circuit_reason =
+                        Some(format!("未匹配到任何路由规则: {}", path));
                     let err_json = GatewayErrorResponse::new_json(
                         None,
                         "Not Found",
@@ -257,6 +293,8 @@ impl Gateway {
             }
         }
 
+        ctx.upstream_uri = Some(session.req_header().uri.to_string());
+
         // 插件链执行对 MCP 与普通路由完全一致(MCP 分支的差异仅在链路末尾的
         // 协议适配),旧实现两分支各写一份相同代码,收敛为单一执行点。
         if let Some(plugins) = plugins {
@@ -290,8 +328,26 @@ impl Gateway {
                     status,
                     body,
                     headers,
+                    reason,
                 }) => {
-                    info!("前置插件 [{}] 拦截了请求并触发了短路", plugin.name());
+                    let client_ip = ctx.client_ip.as_deref().unwrap_or("-");
+                    let uri_str = session.req_header().uri.to_string();
+                    let method = session.req_header().method.as_str();
+                    let reason_str = reason.as_deref().unwrap_or("已触发短路拦截");
+                    log::warn!(
+                        "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
+                        ctx.request_id,
+                        plugin.name(),
+                        method,
+                        uri_str,
+                        ctx.route_id(),
+                        client_ip,
+                        status,
+                        reason_str
+                    );
+                    ctx.short_circuit_plugin = Some(plugin.name().to_string());
+                    ctx.short_circuit_reason = reason;
+                    ctx.upstream_status = Some(status);
                     record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
                     ctx.short_circuited = true;
                     // MCP 路由上的插件短路(如鉴权 401)同样附加 CORS 头:
@@ -311,11 +367,19 @@ impl Gateway {
                 }
                 Err(e) => {
                     // 错误详情只进日志,不回显给客户端(可能泄露内部实现细节)
-                    error!("前置插件 [{}] 执行异常: {:?}", plugin.name(), e);
+                    error!(
+                        "[{}] 前置插件 [{}] 执行异常: {:?}",
+                        ctx.request_id,
+                        plugin.name(),
+                        e
+                    );
                     let route_id = ctx.route_id();
                     let method = session.req_header().method.as_str();
                     record_request(route_id, method, 500);
                     ctx.short_circuited = true;
+                    ctx.short_circuit_plugin = Some(plugin.name().to_string());
+                    ctx.short_circuit_reason = Some(format!("插件执行异常: {:?}", e));
+                    ctx.upstream_status = Some(500);
                     let err_json = GatewayErrorResponse::new_json(
                         None,
                         "Internal Server Error",
@@ -395,8 +459,11 @@ impl Gateway {
                             status,
                             body: sc_body,
                             headers,
+                            reason,
                         }) => {
                             ctx.short_circuited = true;
+                            ctx.short_circuit_plugin = Some(plugin.name().to_string());
+                            ctx.short_circuit_reason = reason;
                             // 与 request_filter 阶段短路一致:手动补记指标与请求计数
                             // (见 record_plugin_short_circuit 注释)。
                             record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
@@ -406,19 +473,24 @@ impl Gateway {
                             // 日志带插件名与状态码,不再硬编码"请求体超过大小限制"
                             // 误导排查(该文案仅适用于 body 大小类插件)。
                             log::warn!(
-                                "插件 [{}] 在请求体阶段短路(status={}),已终止请求转发",
+                                "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
+                                ctx.request_id,
                                 plugin.name(),
-                                status
+                                status,
+                                ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
                             );
                             return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }
                         Err(e) => {
                             log::error!(
-                                "插件 [name={}] 执行 request_body_filter 异常: {:?}",
+                                "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
+                                ctx.request_id,
                                 plugin.name(),
                                 e
                             );
                             ctx.short_circuited = true;
+                            ctx.short_circuit_plugin = Some(plugin.name().to_string());
+                            ctx.short_circuit_reason = Some(format!("请求体插件执行异常: {:?}", e));
                             record_plugin_short_circuit(ctx, session, plugin.as_ref(), 500);
                             let err_json = GatewayErrorResponse::new_json(
                                 None,
@@ -480,10 +552,12 @@ impl Gateway {
                 for plugin in plugins.iter() {
                     match plugin.response_body_filter(session, body, end_of_stream, ctx) {
                         Ok(PluginAction::Continue) => {}
-                        Ok(PluginAction::ShortCircuit { .. }) => {
+                        Ok(PluginAction::ShortCircuit { reason, .. }) => {
                             *body = None;
                             ctx.short_circuited = true;
                             ctx.response_body_truncated = true;
+                            ctx.short_circuit_plugin = Some(plugin.name().to_string());
+                            ctx.short_circuit_reason = reason;
                             // 响应体超限截断同样补记短路指标与请求计数(见 record_plugin_short_circuit)
                             let status = ctx.upstream_status.unwrap_or(502);
                             record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
@@ -492,9 +566,11 @@ impl Gateway {
                             // 误导排查(该文案仅适用于 body 大小类插件,与
                             // request_body_filter 短路日志口径一致)。
                             log::warn!(
-                                "插件 [{}] 在响应体阶段短路(status={}),已截断响应",
+                                "[{}] 插件 [{}] 在响应体阶段短路(status={}),已截断响应 | 原因: {}",
+                                ctx.request_id,
                                 plugin.name(),
-                                status
+                                status,
+                                ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
                             );
                             return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }

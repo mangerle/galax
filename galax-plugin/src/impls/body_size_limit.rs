@@ -116,8 +116,12 @@ impl GatewayPlugin for BodySizeLimitPlugin {
                 // ctx.upstream_status 记录指标),此处填 0 表示占位无意义。
                 return Ok(PluginAction::ShortCircuit {
                     status: 0,
-                    body: bytes::Bytes::new(),
+                    body: Bytes::new(),
                     headers: None,
+                    reason: Some(format!(
+                        "响应体累计大小 ({} 字节) 超出限制 ({} 字节)",
+                        ctx.response_body_bytes, max
+                    )),
                 });
             }
         }

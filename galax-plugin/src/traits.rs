@@ -13,13 +13,15 @@ use crate::context::GatewayCtx;
 pub enum PluginAction {
     /// 允许请求继续向下传递。
     Continue,
-    /// 主动短路拦截请求，并声明需要的状态码、响应体和可选的自定义响应头。
+    /// 主动短路拦截请求，并声明需要的状态码、响应体、可选的自定义响应头以及拦截原因描述。
     ShortCircuit {
         status: u16,
         /// 响应体。使用 `Bytes` 支持文本及二进制流(如 gzip 缓存、图片、mock)，
         /// clone 为引用计数浅拷贝，零内存复制开销。
         body: Bytes,
         headers: Option<HashMap<String, String>>,
+        /// 短路拦截的原因描述（用于访问日志与排查定位）。
+        reason: Option<String>,
     },
 }
 
@@ -37,10 +39,38 @@ impl PluginAction {
         }
         let body = serde_json::to_string(&RejectBody { error, message })
             .unwrap_or_else(|_| r#"{"error":"Internal Server Error","message":""}"#.to_string());
+        let reason = if message.is_empty() {
+            error.to_string()
+        } else {
+            format!("{}: {}", error, message)
+        };
         Self::ShortCircuit {
             status,
             body: Bytes::from(body),
             headers: None,
+            reason: Some(reason),
+        }
+    }
+
+    /// 统一生成带自定义拦截原因的短路 JSON 响应体。
+    pub fn reject_with_reason(
+        status: u16,
+        error: &str,
+        message: &str,
+        reason: impl Into<String>,
+    ) -> Self {
+        #[derive(serde::Serialize)]
+        struct RejectBody<'a> {
+            error: &'a str,
+            message: &'a str,
+        }
+        let body = serde_json::to_string(&RejectBody { error, message })
+            .unwrap_or_else(|_| r#"{"error":"Internal Server Error","message":""}"#.to_string());
+        Self::ShortCircuit {
+            status,
+            body: Bytes::from(body),
+            headers: None,
+            reason: Some(reason.into()),
         }
     }
 }

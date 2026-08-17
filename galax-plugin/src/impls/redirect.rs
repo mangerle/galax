@@ -42,6 +42,7 @@ impl GatewayPlugin for RedirectPlugin {
             status: self.status,
             body: bytes::Bytes::new(),
             headers: Some(self.precompiled_headers.clone()),
+            reason: Some(format!("重定向到目标地址 (状态码: {})", self.status)),
         })
     }
 }

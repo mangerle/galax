@@ -145,6 +145,10 @@ impl GatewayPlugin for ResponseTransformPlugin {
                     status: 0,
                     body: Bytes::new(),
                     headers: None,
+                    reason: Some(format!(
+                        "响应体大小 ({} 字节) 超出最大缓冲上限 ({} 字节)",
+                        current_len, limit
+                    )),
                 })
             }
             BufferResult::Completed(full_bytes) => {
@@ -178,6 +182,10 @@ impl GatewayPlugin for ResponseTransformPlugin {
                                         status: 0,
                                         body: Bytes::new(),
                                         headers: None,
+                                        reason: Some(
+                                            "响应体转换重新序列化失败，策略 Block500 触发短路"
+                                                .to_string(),
+                                        ),
                                     });
                                 }
                                 *body = Some(full_bytes);
@@ -195,6 +203,9 @@ impl GatewayPlugin for ResponseTransformPlugin {
                                 status: 0,
                                 body: Bytes::new(),
                                 headers: None,
+                                reason: Some(
+                                    "响应体 JSON 解析失败，策略 Block500 触发拦截".to_string(),
+                                ),
                             });
                         }
                         *body = Some(full_bytes);

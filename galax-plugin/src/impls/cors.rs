@@ -181,6 +181,7 @@ impl GatewayPlugin for CorsPlugin {
                     status: 204, // 预检响应一般为 204 No Content
                     body: bytes::Bytes::new(),
                     headers: Some(cors_headers),
+                    reason: Some("CORS 预检请求(OPTIONS)正常响应".to_string()),
                 })
             } else {
                 log::warn!("Cors 插件拦截 OPTIONS 预检请求: Origin 不在允许列表中");

@@ -88,11 +88,28 @@ impl GatewayPlugin for CircuitBreakerPlugin {
                 status: self.fallback_status,
                 body: self.fallback_body.clone(),
                 headers: None,
+                reason: Some("熔断器处于开启(Open)状态，触发降级短路".to_string()),
             });
         }
         ctx.breaker_probe = is_probe;
         ctx.breaker_probe_started_at = probe_started_at;
         Ok(PluginAction::Continue)
+    }
+
+    async fn on_proxy_error(&self, ctx: &mut GatewayCtx) -> anyhow::Result<()> {
+        let duration_ms = ctx
+            .upstream_start
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let probe_snapshot = if ctx.breaker_probe {
+            ctx.breaker_probe_started_at
+        } else {
+            None
+        };
+        self.runtime
+            .lock()
+            .on_response(true, duration_ms, Instant::now(), probe_snapshot);
+        Ok(())
     }
 
     async fn response_filter(
@@ -114,22 +131,6 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         self.runtime
             .lock()
             .on_response(is_failure, duration_ms, Instant::now(), probe_snapshot);
-        Ok(())
-    }
-
-    async fn on_proxy_error(&self, ctx: &mut GatewayCtx) -> anyhow::Result<()> {
-        let duration_ms = ctx
-            .upstream_start
-            .map(|t| t.elapsed().as_millis() as u64)
-            .unwrap_or(0);
-        let probe_snapshot = if ctx.breaker_probe {
-            ctx.breaker_probe_started_at
-        } else {
-            None
-        };
-        self.runtime
-            .lock()
-            .on_response(true, duration_ms, Instant::now(), probe_snapshot);
         Ok(())
     }
 

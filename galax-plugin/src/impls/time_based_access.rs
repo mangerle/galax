@@ -393,10 +393,16 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
                 now_in_tz.to_rfc3339(),
                 self.policy
             );
+            let reason = format!(
+                "当前时间 [{}] 不满足时间访问控制策略 ({:?})",
+                now_in_tz.to_rfc3339(),
+                self.policy
+            );
             Ok(PluginAction::ShortCircuit {
                 status: self.reject_status,
                 body: self.reject_body.clone(),
                 headers: None,
+                reason: Some(reason),
             })
         }
     }

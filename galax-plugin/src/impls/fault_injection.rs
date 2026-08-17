@@ -239,6 +239,7 @@ impl GatewayPlugin for FaultInjectionPlugin {
                     status: abort.status,
                     body: bytes::Bytes::from(body),
                     headers: Some(headers),
+                    reason: Some(format!("故障注入模拟中断 (状态码: {})", abort.status)),
                 });
             }
         }

@@ -10,45 +10,24 @@
 //! 配置加载完成后由 `main` 用 `info!` 补报"已加载网关启动配置文件"。
 
 use std::io::IsTerminal;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
+use tracing_appender::non_blocking::WorkerGuard;
 use tracing_log::LogTracer;
 use tracing_subscriber::fmt::writer::{BoxMakeWriter, Tee};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
 use galax_config::{
-    AnsiMode, ConsoleConfig, ConsoleTarget, FileLogConfig, LogConfig, LogFormat, LogRotation,
+    AccessLogFormat, AnsiMode, ConsoleConfig, ConsoleTarget, FileLogConfig, LogConfig, LogFormat,
+    LogRotation,
 };
 
-/// 构建并安装全局 tracing subscriber:registry + EnvFilter + fmt::Layer。
-///
-/// 通过宏统一 8 种 `format × timestamp` 组合下的样板代码,避免重复书写
-/// `with_writer / with_ansi / with_target / ...` 链。
-macro_rules! install_subscriber {
-    ($config:expr, $filter:expr, $ansi:expr, $show_target:expr, $show_thread:expr $(, $mod_:ident)*) => {{
-        let subscriber = tracing_subscriber::registry()
-            .with($filter)
-            .with(
-                fmt::Layer::default()
-                    .with_writer(build_writer($config)?)
-                    .with_ansi($ansi)
-                    .with_target($show_target)
-                    .with_thread_ids($show_thread)
-                    .with_thread_names($show_thread)
-                    $(.$mod_())*
-            );
-        tracing::subscriber::set_global_default(subscriber)
-            .context("安装全局 tracing subscriber 失败(可能已被重复安装)")?;
-    }};
-}
+/// 保持后台异步写日志 worker 线程存活的 guard 句柄集合。
+static LOG_GUARDS: Mutex<Vec<WorkerGuard>> = Mutex::new(Vec::new());
 
-/// 按配置构建并安装全局 tracing subscriber。
-///
-/// 一次性应用全部日志配置项(level/format/target/file/timestamp/ansi 等)。
-/// 调用时机:启动配置(`gateway.yaml`)加载完成之后、业务初始化之前。
-///
-/// 全局 subscriber 与 LogTracer 均只能安装一次,重复调用会返回错误。
+/// 构建并安装全局 tracing subscriber。
 pub fn init_logger(config: &LogConfig) -> Result<()> {
     // 1. 过滤器:配置 level > RUST_LOG 环境变量 > 内置默认 "info"
     let filter = build_filter(&config.level)?;
@@ -58,8 +37,6 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
     LogTracer::init().context("安装 LogTracer 失败(可能已被重复安装)")?;
 
     // 3. 公共格式选项
-    //    file 输出不应带 ANSI 颜色码(文件中是乱码);Tee 统一一个 fmt layer,
-    //    故 file 启用时 console 也随之无颜色。仅 console-only 时按 ansi 配置着色。
     let ansi = if config.file.enabled {
         false
     } else {
@@ -69,67 +46,132 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
     let show_thread = config.show_thread;
     let ts_enabled = config.timestamp.enabled;
 
-    // 4. 按 format × timestamp 组合构建并安装 subscriber
-    //    (8 种具体类型,由宏统一样板;运行时仅命中一个分支)
-    match (config.format, ts_enabled) {
-        (LogFormat::Full, true) => {
-            install_subscriber!(config, filter.clone(), ansi, show_target, show_thread)
+    // 4. 主日志目标过滤器:若未开启 access_log 的 console 输出，则主日志系统过滤掉 target 为 "access" 的消息
+    let access_console_enabled = config.access_log.enabled && config.access_log.console;
+    let main_target_filter = tracing_subscriber::filter::filter_fn(move |meta| {
+        if meta.target() == "access" {
+            access_console_enabled
+        } else {
+            true
         }
-        (LogFormat::Full, false) => install_subscriber!(
-            config,
-            filter.clone(),
-            ansi,
-            show_target,
-            show_thread,
-            without_time
-        ),
-        (LogFormat::Compact, true) => install_subscriber!(
-            config,
-            filter.clone(),
-            ansi,
-            show_target,
-            show_thread,
-            compact
-        ),
-        (LogFormat::Compact, false) => install_subscriber!(
-            config,
-            filter.clone(),
-            ansi,
-            show_target,
-            show_thread,
-            compact,
-            without_time
-        ),
-        (LogFormat::Pretty, true) => install_subscriber!(
-            config,
-            filter.clone(),
-            ansi,
-            show_target,
-            show_thread,
-            pretty
-        ),
-        (LogFormat::Pretty, false) => install_subscriber!(
-            config,
-            filter.clone(),
-            ansi,
-            show_target,
-            show_thread,
-            pretty,
-            without_time
-        ),
-        (LogFormat::Json, true) => {
-            install_subscriber!(config, filter.clone(), ansi, show_target, show_thread, json)
+    });
+
+    let main_writer = build_writer(config)?;
+
+    // 5. 独立访问日志（Access Log）Layer 构建:
+    // 当 access_log.enabled 为 true 且配置了独立 path 时，自动挂载一个专门监听 target: "access" 的 Layer
+    let (access_layer, access_guard) = if config.access_log.enabled && !config.access_log.path.is_empty() {
+        let appender = build_file_writer_with_path(&config.access_log.path, &config.file)?;
+        let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+        let access_filter = tracing_subscriber::filter::filter_fn(|meta| meta.target() == "access");
+
+        match config.access_log.format {
+            AccessLogFormat::Text => {
+                let layer = fmt::layer()
+                    .with_writer(non_blocking)
+                    .with_ansi(false)
+                    .with_target(false)
+                    .with_filter(access_filter);
+                (Some(layer.boxed()), Some(guard))
+            }
+            AccessLogFormat::Json => {
+                let layer = fmt::layer()
+                    .with_writer(non_blocking)
+                    .json()
+                    .with_filter(access_filter);
+                (Some(layer.boxed()), Some(guard))
+            }
         }
-        (LogFormat::Json, false) => install_subscriber!(
-            config,
-            filter.clone(),
-            ansi,
-            show_target,
-            show_thread,
-            json,
-            without_time
-        ),
+    } else {
+        (None, None)
+    };
+
+    if let Some(guard) = access_guard {
+        if let Ok(mut guards) = LOG_GUARDS.lock() {
+            guards.push(guard);
+        }
     }
+
+    // 6. 构造主系统日志 Layer
+    let main_layer = match (config.format, ts_enabled) {
+        (LogFormat::Full, true) => fmt::layer()
+            .with_writer(main_writer)
+            .with_ansi(ansi)
+            .with_target(show_target)
+            .with_thread_ids(show_thread)
+            .with_thread_names(show_thread)
+            .boxed(),
+        (LogFormat::Full, false) => fmt::layer()
+            .with_writer(main_writer)
+            .with_ansi(ansi)
+            .with_target(show_target)
+            .with_thread_ids(show_thread)
+            .with_thread_names(show_thread)
+            .without_time()
+            .boxed(),
+        (LogFormat::Compact, true) => fmt::layer()
+            .with_writer(main_writer)
+            .with_ansi(ansi)
+            .with_target(show_target)
+            .with_thread_ids(show_thread)
+            .with_thread_names(show_thread)
+            .compact()
+            .boxed(),
+        (LogFormat::Compact, false) => fmt::layer()
+            .with_writer(main_writer)
+            .with_ansi(ansi)
+            .with_target(show_target)
+            .with_thread_ids(show_thread)
+            .with_thread_names(show_thread)
+            .compact()
+            .without_time()
+            .boxed(),
+        (LogFormat::Pretty, true) => fmt::layer()
+            .with_writer(main_writer)
+            .with_ansi(ansi)
+            .with_target(show_target)
+            .with_thread_ids(show_thread)
+            .with_thread_names(show_thread)
+            .pretty()
+            .boxed(),
+        (LogFormat::Pretty, false) => fmt::layer()
+            .with_writer(main_writer)
+            .with_ansi(ansi)
+            .with_target(show_target)
+            .with_thread_ids(show_thread)
+            .with_thread_names(show_thread)
+            .pretty()
+            .without_time()
+            .boxed(),
+        (LogFormat::Json, true) => fmt::layer()
+            .with_writer(main_writer)
+            .with_ansi(ansi)
+            .with_target(show_target)
+            .with_thread_ids(show_thread)
+            .with_thread_names(show_thread)
+            .json()
+            .boxed(),
+        (LogFormat::Json, false) => fmt::layer()
+            .with_writer(main_writer)
+            .with_ansi(ansi)
+            .with_target(show_target)
+            .with_thread_ids(show_thread)
+            .with_thread_names(show_thread)
+            .json()
+            .without_time()
+            .boxed(),
+    };
+
+    let main_layer_filtered = main_layer.with_filter(main_target_filter);
+
+    // 7. 安装全局 Subscriber
+    let subscriber = tracing_subscriber::registry()
+        .with(filter)
+        .with(main_layer_filtered)
+        .with(access_layer);
+
+    tracing::subscriber::set_global_default(subscriber)
+        .context("安装全局 tracing subscriber 失败(可能已被重复安装)")?;
 
     Ok(())
 }
@@ -190,25 +232,32 @@ fn build_writer(config: &LogConfig) -> Result<BoxMakeWriter> {
 fn build_file_writer(
     file: &FileLogConfig,
 ) -> Result<tracing_appender::rolling::RollingFileAppender> {
-    let rotation = match file.rotation {
+    build_file_writer_with_path(&file.path, file)
+}
+
+/// 指定自定义路径构建文件日志 appender（继承主日志的 rotation 和 max_files）。
+fn build_file_writer_with_path(
+    path_str: &str,
+    main_file: &FileLogConfig,
+) -> Result<tracing_appender::rolling::RollingFileAppender> {
+    let rotation = match main_file.rotation {
         LogRotation::Never => tracing_appender::rolling::Rotation::NEVER,
         LogRotation::Hourly => tracing_appender::rolling::Rotation::HOURLY,
         LogRotation::Daily => tracing_appender::rolling::Rotation::DAILY,
     };
-    let path = std::path::Path::new(&file.path);
-    // 父目录:为空(如 "galax.log")时回落到当前目录 "."
+    let path = std::path::Path::new(path_str);
+    // 父目录:为空(如 "access.log")时回落到当前目录 "."
     let directory = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(directory)
         .with_context(|| format!("创建日志目录失败: {}", directory.display()))?;
-    // 文件名拆分为 prefix + suffix(均不含点),tracing-appender 自动在
-    // prefix、日期、suffix 之间插入 ".",生成如 galax.2026-07-04.log。
+    // 文件名拆分为 prefix + suffix(均不含点)
     let prefix = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "galax".to_string());
+        .unwrap_or_else(|| "access".to_string());
     let suffix = path
         .extension()
         .map(|e| e.to_string_lossy().into_owned())
@@ -218,13 +267,16 @@ fn build_file_writer(
         .filename_prefix(prefix)
         .filename_suffix(suffix);
 
-    if file.max_files > 0 {
-        builder = builder.max_log_files(file.max_files);
-    }
+    let max_files = if main_file.max_files > 0 {
+        main_file.max_files
+    } else {
+        30
+    };
+    builder = builder.max_log_files(max_files);
 
     let appender = builder
         .build(directory)
-        .with_context(|| format!("创建日志文件 appender 失败: {}", file.path))?;
+        .with_context(|| format!("创建日志文件 appender 失败: {}", path_str))?;
     Ok(appender)
 }
 

@@ -62,6 +62,81 @@ impl Gateway {
                 plugin.logging(session, ctx).await;
             }
         }
+
+        // 统一输出请求访问日志（Access Log）到 log::info!(target: "access", ...)
+        // 由 tracing-subscriber 的 Access Log Layer 原生分流写盘与格式化，业务层无需手动写文件。
+        let target_service = Self::resolve_target_service(ctx);
+        let target_peer = if let Some(ref inst) = ctx.target_instance {
+            format!("{}:{}", inst.ip, inst.port)
+        } else {
+            "-".to_string()
+        };
+        let upstream_uri = ctx
+            .upstream_uri
+            .as_deref()
+            .unwrap_or_else(|| session.req_header().uri.path());
+        let latency_ms = ctx
+            .request_start
+            .map(|s| s.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let upstream_latency_str = ctx
+            .upstream_start
+            .map(|s| format!("{:.2}ms", s.elapsed().as_secs_f64() * 1000.0))
+            .unwrap_or_else(|| "-".to_string());
+        let final_status = ctx
+            .upstream_status
+            .unwrap_or(if ctx.short_circuited { 200 } else { 502 });
+        let upstream_status_str = if ctx.short_circuited {
+            "-".to_string()
+        } else {
+            ctx.upstream_status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        };
+
+        let client_ip = ctx.client_ip.as_deref().unwrap_or("-");
+        let method = session.req_header().method.as_str();
+        let uri = session
+            .req_header()
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or_else(|| session.req_header().uri.path());
+        let route_id = ctx.route_id();
+
+        let access_msg = if let Some(ref plugin) = ctx.short_circuit_plugin {
+            let reason = ctx.short_circuit_reason.as_deref().unwrap_or("已短路拦截");
+            format!(
+                "[{}] {} - \"{} {}\" -> 命中路由:[{}] -> [短路拦截: {}] 原因:\"{}\" | 状态:{} | 耗时:{:.2}ms",
+                ctx.request_id,
+                client_ip,
+                method,
+                uri,
+                route_id,
+                plugin,
+                reason,
+                final_status,
+                latency_ms
+            )
+        } else {
+            format!(
+                "[{}] {} - \"{} {}\" -> 命中路由:[{}] -> 转发目标:[{} @ {}] URI:\"{}\" | 状态:{}(上游:{}) | 耗时:{:.2}ms(上游:{})",
+                ctx.request_id,
+                client_ip,
+                method,
+                uri,
+                route_id,
+                target_service,
+                target_peer,
+                upstream_uri,
+                final_status,
+                upstream_status_str,
+                latency_ms,
+                upstream_latency_str
+            )
+        };
+
+        log::info!(target: "access", "{}", access_msg);
     }
 
     pub(crate) async fn handle_fail_to_proxy(

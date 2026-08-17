@@ -540,10 +540,8 @@ impl Gateway {
         );
 
         if need_route {
-            let active_keys = builder::collect_active_plugin_keys(
-                &config_arc.global_plugins,
-                &new_state.route_registry,
-            );
+            let active_keys =
+                collect_active_plugin_keys(&config_arc.global_plugins, &new_state.route_registry);
             cleanup_orphan_plugins(&active_keys);
         }
 
@@ -753,7 +751,7 @@ impl Gateway {
             let state = self.state.load();
             let base = self.base_config.load();
             let active_keys =
-                builder::collect_active_plugin_keys(&base.global_plugins, &state.route_registry);
+                collect_active_plugin_keys(&base.global_plugins, &state.route_registry);
             cleanup_orphan_plugins(&active_keys);
         }
         log::info!(

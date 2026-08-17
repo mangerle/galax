@@ -178,6 +178,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                         status: self.reject_status,
                         body: self.reject_body.clone(),
                         headers: None,
+                        reason: Some("无法解析客户端 IP 地址".to_string()),
                     });
                 };
                 let c = match self.get_ip_counter(client_ip) {
@@ -187,6 +188,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                             status: self.reject_status,
                             body: self.reject_body.clone(),
                             headers: None,
+                            reason: Some("并发限制 IP 映射表容量已满".to_string()),
                         });
                     }
                 };
@@ -207,6 +209,10 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                     status: self.reject_status,
                     body: self.reject_body.clone(),
                     headers: None,
+                    reason: Some(format!(
+                        "并发请求数达到上限 (当前: {}, 上限: {})",
+                        current, self.max_concurrency
+                    )),
                 });
             }
 

@@ -87,6 +87,12 @@ log:
   show_thread: false
   # ANSI 颜色:auto(默认,终端才着色) | always | never
   ansi: auto
+  # 业务访问日志（Access Log）独立配置：轮转策略与保留天数自动继承上方 log.file 的设置
+  access_log:
+    enabled: true             # 是否启用访问日志（默认 true）
+    format: text              # 格式: text (单行易读文本) | json (结构化 JSON)
+    path: "logs/access.log"   # 访问日志独立存储路径（默认 logs/access.log）
+    console: true            # 是否同时输出到控制台终端（默认 false）
 
 # 可观测性配置(管理端口:健康检查 + Prometheus 指标暴露)。
 # 独立于业务端口,实现管理面与数据面隔离;静态配置,不支持热更新,修改后需重启。

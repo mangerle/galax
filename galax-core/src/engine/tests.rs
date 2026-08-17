@@ -671,6 +671,6 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
     cleanup_orphan_plugins(&active_keys);
 
     // 如果新的活跃键集合为空，执行 GC 后应该回收孤儿
-    let empty_keys = std::collections::HashSet::new();
+    let empty_keys = HashSet::new();
     cleanup_orphan_plugins(&empty_keys);
 }

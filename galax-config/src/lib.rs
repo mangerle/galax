@@ -20,9 +20,9 @@ pub use dynamic::{
 };
 
 pub use startup::{
-    AdminConsoleConfig, AnsiMode, ConsoleConfig, ConsoleTarget, DynamicConfigSpec, FileLogConfig,
-    GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation, ObservabilityConfig,
-    TimestampConfig, TlsConfig,
+    AccessLogConfig, AccessLogFormat, AdminConsoleConfig, AnsiMode, ConsoleConfig, ConsoleTarget,
+    DynamicConfigSpec, FileLogConfig, GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation,
+    ObservabilityConfig, TimestampConfig, TlsConfig,
 };
 pub use store::{
     ConfigEvent, ConfigModify, ConfigStore, FileConfigStore, MysqlConfigStore, NacosConfigStore,

@@ -226,10 +226,11 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             );
             return Ok(PluginAction::ShortCircuit {
                 status: 415,
-                body: bytes::Bytes::from_static(
+                body: Bytes::from_static(
                     b"{\"code\":415,\"message\":\"Unsupported Media Type: unknown Content-Encoding\"}",
                 ),
                 headers: None,
+                reason: Some(format!("不支持的 Content-Encoding [{}]", enc_str)),
             });
         };
 
@@ -240,10 +241,11 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             );
             return Ok(PluginAction::ShortCircuit {
                 status: 415,
-                body: bytes::Bytes::from_static(
+                body: Bytes::from_static(
                     b"{\"code\":415,\"message\":\"Unsupported Media Type: Content-Encoding not allowed\"}",
                 ),
                 headers: None,
+                reason: Some(format!("Content-Encoding 算法 [{:?}] 不在白名单允许列表中", algo)),
             });
         }
 
@@ -289,6 +291,10 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                     status: 413,
                     body: Bytes::from(err_json.to_string()),
                     headers: None,
+                    reason: Some(format!(
+                        "压缩请求体累计大小 ({} 字节) 超出上限 ({} 字节)",
+                        current_len, limit
+                    )),
                 })
             }
             BufferResult::Completed(compressed_bytes) => {
@@ -312,6 +318,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                             status: 413,
                             body: Bytes::from(err_json.to_string()),
                             headers: None,
+                            reason: Some(format!("请求体解压失败: {}", err_msg)),
                         });
                     }
                 }

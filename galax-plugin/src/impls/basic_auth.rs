@@ -185,6 +185,7 @@ impl BasicAuthPlugin {
             status: 401,
             body: bytes::Bytes::from(body),
             headers: Some(headers),
+            reason: Some("Basic Auth 认证失败或凭据无效".to_string()),
         }
     }
 }

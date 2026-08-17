@@ -317,6 +317,12 @@ impl GatewayPlugin for RateLimitPlugin {
                         headers.insert("Retry-After".to_string(), secs.to_string());
                     }
                 }
+                let reason = format!(
+                    "限流触发: key维度={}, 算法={}, 建议 {}ms 后重试",
+                    key_label,
+                    self.template.algorithm(),
+                    retry_after_ms.unwrap_or(0)
+                );
                 Ok(PluginAction::ShortCircuit {
                     status: self.rejected_status,
                     body: self.rejected_message.clone(),
@@ -325,6 +331,7 @@ impl GatewayPlugin for RateLimitPlugin {
                     } else {
                         Some(headers)
                     },
+                    reason: Some(reason),
                 })
             }
         }

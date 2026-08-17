@@ -395,6 +395,10 @@ impl GatewayPlugin for ResponseCachePlugin {
                                         status: 304,
                                         body: Bytes::new(),
                                         headers: Some(headers_map),
+                                        reason: Some(format!(
+                                            "命中响应缓存 (ETag 条件验证 304, Key: {})",
+                                            cache_key
+                                        )),
                                     });
                                 }
                             }
@@ -414,6 +418,10 @@ impl GatewayPlugin for ResponseCachePlugin {
                                         status: 304,
                                         body: Bytes::new(),
                                         headers: Some(headers_map),
+                                        reason: Some(format!(
+                                            "命中响应缓存 (Last-Modified 条件验证 304, Key: {})",
+                                            cache_key
+                                        )),
                                     });
                                 }
                             }
@@ -432,6 +440,10 @@ impl GatewayPlugin for ResponseCachePlugin {
                         status: entry.status,
                         body: entry.body.clone(),
                         headers: Some(headers_map),
+                        reason: Some(format!(
+                            "命中响应缓存 (Key: {}, Age: {}s)",
+                            cache_key, age_secs
+                        )),
                     });
                 }
             }

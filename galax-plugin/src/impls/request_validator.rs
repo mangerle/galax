@@ -204,7 +204,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
                 if let Err(first_error) = self.validator.validate(&json_value) {
                     log::warn!("RequestValidator: 请求体 JSON Schema 校验失败");
 
-                    if self.verbose_error {
+                    return if self.verbose_error {
                         let mut errors = Vec::new();
                         // 收集所有校验错误
                         for err in self.validator.iter_errors(&json_value) {
@@ -238,18 +238,19 @@ impl GatewayPlugin for RequestValidatorPlugin {
                                 .to_string()
                         });
 
-                        return Ok(PluginAction::ShortCircuit {
+                        Ok(PluginAction::ShortCircuit {
                             status: self.reject_status,
                             body: Bytes::from(body_str),
                             headers: None,
-                        });
+                            reason: Some("JSON Schema 规范校验未通过".to_string()),
+                        })
                     } else {
-                        return Ok(PluginAction::reject(
+                        Ok(PluginAction::reject(
                             self.reject_status,
                             "SCHEMA_VALIDATION_FAILED",
                             "请求体未能通过 JSON Schema 规范校验",
-                        ));
-                    }
+                        ))
+                    };
                 }
 
                 // 校验通过：一次性注入完整的请求体发往上游后端

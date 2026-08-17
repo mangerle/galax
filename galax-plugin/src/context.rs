@@ -38,6 +38,16 @@ pub struct GatewayCtx {
     /// 是否已被插件短路。用于 `logging` 阶段去重:短路请求已在 `request_filter` 计过
     /// `REQUESTS`，不再重复计数。
     pub short_circuited: bool,
+    /// 全局唯一请求 ID，在 `early_request_filter` 初始化（从 Header 读取或自动生成）。
+    pub request_id: String,
+    /// 客户端真实 IP 地址。
+    pub client_ip: Option<String>,
+    /// 实际发往上游后端的 URI（包含内置改写 strip_prefix 等之后的路径及 Query）。
+    pub upstream_uri: Option<String>,
+    /// 触发短路的插件名称（如 "RateLimit"）。
+    pub short_circuit_plugin: Option<String>,
+    /// 触发短路的具体原因（如 "客户端 IP 192.168.1.50 触发限流"）。
+    pub short_circuit_reason: Option<String>,
     /// 响应体是否在中途中断/截断。若在 response_body_filter 阶段短路截断，下游已接收到部分损坏流，
     /// 必须在 fail_to_proxy 中强制 `can_reuse_downstream: false`，防止长连接串流错位。
     pub response_body_truncated: bool,
