@@ -83,9 +83,9 @@ impl Gateway {
             .upstream_start
             .map(|s| format!("{:.2}ms", s.elapsed().as_secs_f64() * 1000.0))
             .unwrap_or_else(|| "-".to_string());
-        let final_status = ctx
-            .upstream_status
-            .unwrap_or(if ctx.short_circuited { 200 } else { 502 });
+        let final_status =
+            ctx.upstream_status
+                .unwrap_or(if ctx.short_circuited { 200 } else { 502 });
         let upstream_status_str = if ctx.short_circuited {
             "-".to_string()
         } else {

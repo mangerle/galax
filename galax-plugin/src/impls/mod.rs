@@ -4,6 +4,7 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
+pub mod adaptive_concurrency;
 pub mod api_key;
 pub mod api_signature;
 pub mod basic_auth;
@@ -35,6 +36,7 @@ pub mod traffic_mirror;
 pub mod transform_ops;
 pub mod waf_lite;
 
+pub use adaptive_concurrency::AdaptiveConcurrencyPlugin;
 pub use api_key::ApiKeyPlugin;
 pub use api_signature::ApiSignaturePlugin;
 pub use basic_auth::BasicAuthPlugin;

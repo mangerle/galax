@@ -238,8 +238,7 @@ impl Gateway {
                     ctx.short_circuited = true;
                     ctx.upstream_status = Some(404);
                     ctx.short_circuit_plugin = Some("Router".to_string());
-                    ctx.short_circuit_reason =
-                        Some(format!("未匹配到任何路由规则: {}", path));
+                    ctx.short_circuit_reason = Some(format!("未匹配到任何路由规则: {}", path));
                     let err_json = GatewayErrorResponse::new_json(
                         None,
                         "Not Found",

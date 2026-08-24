@@ -60,7 +60,9 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
 
     // 5. 独立访问日志（Access Log）Layer 构建:
     // 当 access_log.enabled 为 true 且配置了独立 path 时，自动挂载一个专门监听 target: "access" 的 Layer
-    let (access_layer, access_guard) = if config.access_log.enabled && !config.access_log.path.is_empty() {
+    let (access_layer, access_guard) = if config.access_log.enabled
+        && !config.access_log.path.is_empty()
+    {
         let appender = build_file_writer_with_path(&config.access_log.path, &config.file)?;
         let (non_blocking, guard) = tracing_appender::non_blocking(appender);
         let access_filter = tracing_subscriber::filter::filter_fn(|meta| meta.target() == "access");
