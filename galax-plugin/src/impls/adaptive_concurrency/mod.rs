@@ -171,11 +171,15 @@ impl AdaptiveConcurrencyPlugin {
 
         // 若配置了 CPU 水位监控，拉起后台异步任务周期性采集 CPU 使用率
         if config.cpu_threshold.is_some() {
-            let ctrl = controller.clone();
+            let weak_ctrl = Arc::downgrade(&controller);
             tokio::spawn(async move {
                 let mut sys = sysinfo::System::new();
                 loop {
                     tokio::time::sleep(Duration::from_millis(500)).await;
+                    let Some(ctrl) = weak_ctrl.upgrade() else {
+                        // 插件实例已被释放（如热重载），优雅终止后台采样任务
+                        break;
+                    };
                     sys.refresh_cpu_usage();
                     let global_cpu = sys.global_cpu_usage();
                     ctrl.update_cpu_usage(global_cpu);

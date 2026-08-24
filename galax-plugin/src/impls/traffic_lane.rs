@@ -274,14 +274,26 @@ impl GatewayPlugin for TrafficLanePlugin {
                 );
             }
 
-            // 注入 W3C Baggage 标准头: baggage: lane=xxx
+            // 注入 W3C Baggage 标准头: baggage: lane=xxx (若已有 baggage 则先剔除旧 lane= 键，防止重复)
             let new_baggage_item = format!("lane={}", determined_lane);
             let combined_baggage = if let Some(old_val) = req_header
                 .headers
                 .get(http::header::HeaderName::from_static("baggage"))
                 .and_then(|v| v.to_str().ok())
             {
-                format!("{},{}", old_val, new_baggage_item)
+                let mut kept_items: Vec<&str> = old_val
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|item| {
+                        if let Some((k, _)) = item.split_once('=') {
+                            k.trim() != "lane"
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                kept_items.push(&new_baggage_item);
+                kept_items.join(",")
             } else {
                 new_baggage_item
             };
@@ -617,5 +629,45 @@ mod tests {
 
         // 禁用降级且无可用节点时，实例列表应当被清空
         assert_eq!(instances.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_baggage_replacement_preserves_other_keys() {
+        let plugin = TrafficLanePlugin::new(TrafficLaneConfig {
+            meta_key: "lane".to_string(),
+            rules: vec![],
+            default_lane: Some("lane-new".to_string()),
+            fallback_chains: HashMap::new(),
+            default_fallback_chain: vec![],
+            inject_headers: true,
+            lane_headers: vec!["x-custom-lane".to_string()], // 避开读 baggage 防止被 extract 抢先
+            auto_fallback: true,
+        })
+        .unwrap();
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            client
+                .write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\nbaggage: userId=10086,lane=old-lane,env=prod\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        session.read_request().await.unwrap();
+
+        let mut ctx = GatewayCtx::default();
+        let _ = plugin.request_filter(&mut session, &mut ctx).await;
+
+        let req_header = session.req_header();
+        let baggage = req_header.headers.get("baggage").unwrap().to_str().unwrap();
+
+        // 验证旧的 lane=old-lane 被剔除，userId 与 env 被保留，新的 lane=lane-new 成功追加
+        assert!(baggage.contains("userId=10086"));
+        assert!(baggage.contains("env=prod"));
+        assert!(baggage.contains("lane=lane-new"));
+        assert!(!baggage.contains("old-lane"));
     }
 }
