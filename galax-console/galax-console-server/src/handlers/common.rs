@@ -256,6 +256,24 @@ pub(crate) const BUILT_IN_PLUGINS: &[BuiltInPluginMeta] = &[
         description: "自动解压客户端压缩上传的 Gzip/Brotli/Zstd 请求体，内嵌解压大小与膨胀比例校验以防御 Zip Bomb 拒绝服务攻击。",
         category: "traffic",
     },
+    BuiltInPluginMeta {
+        name: "AdaptiveConcurrency",
+        title: "自适应过载保护 (AdaptiveConcurrency)",
+        description: "基于 BBR 延迟梯度与 CPU 硬件水位动态调整在途并发上限，过载时依据优先级自动丢弃次要流量保护核心业务。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "TrafficLane",
+        title: "全链路流量泳道 (TrafficLane)",
+        description: "基于多维业务规则动态计算目标泳道、自动注入 W3C Baggage 透传头，并提供多级级联降级无损回退能力。",
+        category: "traffic",
+    },
+    BuiltInPluginMeta {
+        name: "GrpcGovernance",
+        title: "gRPC 治理与状态感知 (GrpcGovernance)",
+        description: "感知 gRPC 5 字节消息帧、自动提取响应 Headers 与 Trailers 中的真实业务状态码并支持错误码映射与超时解析。",
+        category: "traffic",
+    },
 ];
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。

@@ -479,6 +479,21 @@
                 <RequestDecompressionForm v-model="routePluginConfigDrawer.configYaml" />
               </div>
 
+              <!-- AdaptiveConcurrency -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'AdaptiveConcurrency'">
+                <AdaptiveConcurrencyForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
+              <!-- TrafficLane -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'TrafficLane'">
+                <TrafficLaneForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
+              <!-- GrpcGovernance -->
+              <div v-else-if="routePluginConfigDrawer.plugin?.name === 'GrpcGovernance'">
+                <GrpcGovernanceForm v-model="routePluginConfigDrawer.configYaml" />
+              </div>
+
               <!-- 通用兜底 -->
               <div v-else>
                 <a-empty description="该插件未定义表单 Schema，请使用 YAML 配置" />
@@ -843,6 +858,9 @@ import TimeBasedAccessForm from '../plugin/components/TimeBasedAccessForm.vue';
 import DebugHeadersForm from '../plugin/components/DebugHeadersForm.vue';
 import ConcurrencyLimitForm from '../plugin/components/ConcurrencyLimitForm.vue';
 import RequestDecompressionForm from '../plugin/components/RequestDecompressionForm.vue';
+import AdaptiveConcurrencyForm from '../plugin/components/AdaptiveConcurrencyForm.vue';
+import TrafficLaneForm from '../plugin/components/TrafficLaneForm.vue';
+import GrpcGovernanceForm from '../plugin/components/GrpcGovernanceForm.vue';
 
 
 

@@ -432,9 +432,14 @@ const showConfigureDrawer = (plugin: any) => {
     defaultYaml = ''; // Jwt 由独立的 JwtForm 组件自管默认值(空配置时 emit 默认 YAML)
   } else if (plugin.name === 'ApiKey') {
     defaultYaml = ''; // ApiKey 由独立的 ApiKeyForm 组件自管默认值
-  } else if (plugin.name === 'BasicAuth') {
-    defaultYaml = ''; // BasicAuth 由独立的 BasicAuthForm 组件自管默认值
-  } else if (plugin.name === 'CanarySplit' || plugin.name === 'TrafficColoration' || plugin.name === 'FaultInjection') {
+  } else if (
+    plugin.name === 'CanarySplit' ||
+    plugin.name === 'TrafficColoration' ||
+    plugin.name === 'TrafficLane' ||
+    plugin.name === 'AdaptiveConcurrency' ||
+    plugin.name === 'GrpcGovernance' ||
+    plugin.name === 'FaultInjection'
+  ) {
     defaultYaml = ''; // 由独立 Form 组件自管默认值(空配置时 emit 默认 YAML)
   } else {
     // 仅未定义表单的「自定义插件」才给占位提示配置
