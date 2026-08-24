@@ -255,6 +255,7 @@ fn test_validate_rejects_empty_nacos_discovery_server_addr() {
     let mut cfg = cfg_with_port(8000);
     cfg.discovery = vec![DiscoveryConfig::Nacos {
         id: "n1".to_string(),
+        enabled: true,
         server_addr: "  ".to_string(),
         namespace: None,
         group: None,
@@ -274,10 +275,12 @@ fn test_validate_rejects_duplicate_discovery_ids() {
     cfg.discovery = vec![
         DiscoveryConfig::Static {
             id: "".to_string(),
+            enabled: true,
             services: HashMap::from([("svc".to_string(), vec![])]),
         },
         DiscoveryConfig::Static {
             id: "".to_string(),
+            enabled: true,
             services: HashMap::from([("svc".to_string(), vec![])]),
         },
     ];
@@ -293,6 +296,7 @@ fn test_validate_accepts_valid_discovery() {
     let mut cfg = cfg_with_port(8000);
     cfg.discovery = vec![DiscoveryConfig::Static {
         id: "".to_string(),
+        enabled: true,
         services: HashMap::from([("svc".to_string(), vec![])]),
     }];
     assert!(cfg.validate().is_ok(), "合法 discovery 段应通过校验");

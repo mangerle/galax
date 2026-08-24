@@ -400,6 +400,7 @@ async fn test_full_reload_syncs_discovery_sources() {
     let config = DynamicConfig {
         discovery_sources: vec![DiscoveryConfig::Static {
             id: "s1".to_string(),
+            enabled: true,
             services: HashMap::from([("svc-a".to_string(), vec![inst(18081)])]),
         }],
         ..Default::default()
@@ -419,6 +420,7 @@ async fn test_full_reload_syncs_discovery_sources() {
     let mut config_v2 = config.clone();
     config_v2.discovery_sources = vec![DiscoveryConfig::Static {
         id: "s2".to_string(),
+        enabled: true,
         services: HashMap::from([("svc-b".to_string(), vec![inst(18082)])]),
     }];
     let events = vec![ConfigEvent::FullReload(config_v2.clone())];
@@ -442,10 +444,12 @@ async fn test_full_reload_syncs_discovery_sources() {
     config_v3.discovery_sources = vec![
         DiscoveryConfig::Static {
             id: "s2".to_string(),
+            enabled: true,
             services: HashMap::from([("svc-b".to_string(), vec![inst(18099)])]),
         },
         DiscoveryConfig::Static {
             id: "s3".to_string(),
+            enabled: true,
             services: HashMap::from([("svc-c".to_string(), vec![inst(18083)])]),
         },
     ];
@@ -457,6 +461,28 @@ async fn test_full_reload_syncs_discovery_sources() {
     );
     // 同 id 更新必须重建:svc-b 应看到新端口实例,旧端口不得残留
     let insts_b = composite.get_instances("svc-b").await.unwrap();
+    assert!(
+        insts_b.iter().any(|i| i.port == 18099),
+        "svc-b 应包含新端口 18099"
+    );
+    assert!(
+        !insts_b.iter().any(|i| i.port == 18082),
+        "svc-b 不得残留旧端口 18082"
+    );
+
+    // 测试 enabled = false 时自动停用并下线
+    let mut config_v4 = config.clone();
+    config_v4.discovery_sources = vec![DiscoveryConfig::Static {
+        id: "s2".to_string(),
+        enabled: false,
+        services: HashMap::from([("svc-b".to_string(), vec![inst(18099)])]),
+    }];
+    let events4 = vec![ConfigEvent::FullReload(config_v4.clone())];
+    gw.apply_config_events(config_v4, &events4).await;
+    assert!(
+        !composite.client_ids().contains(&"s2".to_string()),
+        "停用后 s2 应被自动下线"
+    );
     assert!(
         insts_b.iter().any(|i| i.port == 18099),
         "同 id 更新必须重建客户端,新实例(18099)应生效,实际: {:?}",

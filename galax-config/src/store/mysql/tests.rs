@@ -253,6 +253,7 @@ async fn test_mysql_modify_all_roundtrip() {
             // (空表零行不触发列解码,JSON→String 类型不兼容的回归会被漏掉)
             config.discovery_sources.push(DiscoveryConfig::Static {
                 id: "static-1".to_string(),
+                enabled: true,
                 services: [(
                     "agree".to_string(),
                     vec![ServiceInstance {
@@ -296,7 +297,7 @@ async fn test_mysql_modify_all_roundtrip() {
     assert_eq!(loaded.mcp_services[0].id, "petstore");
     assert_eq!(loaded.discovery_sources.len(), 1);
     match &loaded.discovery_sources[0] {
-        DiscoveryConfig::Static { id, services } => {
+        DiscoveryConfig::Static { id, services, .. } => {
             assert_eq!(id, "static-1");
             assert_eq!(services["agree"][0].ip, "127.0.0.1");
             assert_eq!(services["agree"][0].port, 8031);

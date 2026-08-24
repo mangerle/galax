@@ -35,6 +35,7 @@ pub async fn list_discovery_sources(State(state): State<Arc<AppState>>) -> impl 
             serde_json::json!({
                 "id": src.id(),
                 "type": src.type_name(),
+                "enabled": src.is_enabled(),
                 "active": active_ids.contains(src.id()),
                 "config": cfg_json,
             })
@@ -43,7 +44,49 @@ pub async fn list_discovery_sources(State(state): State<Arc<AppState>>) -> impl 
     (StatusCode::OK, Json(ApiResponse::success(items))).into_response()
 }
 
-/// 新建服务发现源(严格 create:拒绝空 id 与重复 id)。
+/// 快速切换服务发现源的启用/停用状态。
+#[derive(serde::Deserialize)]
+pub struct ToggleSourcePayload {
+    pub enabled: bool,
+}
+
+pub async fn toggle_discovery_source(
+    State(state): State<Arc<AppState>>,
+    AxumPath(source_id): AxumPath<String>,
+    Json(payload): Json<ToggleSourcePayload>,
+) -> impl IntoResponse {
+    let source_id_for_log = source_id.clone();
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            let src = match config
+                .discovery_sources
+                .iter_mut()
+                .find(|s| s.id() == source_id.as_str())
+            {
+                Some(s) => s,
+                None => {
+                    anyhow::bail!(NotFoundErr(format!("未找到要修改的发现源: {}", source_id)));
+                }
+            };
+            src.set_enabled(payload.enabled);
+            Ok(())
+        }))
+        .await;
+    match result {
+        Ok(()) => {
+            state.invalidate_config_cache();
+            log::info!(
+                "成功{}发现源 [id={}]",
+                if payload.enabled { "启用" } else { "停用" },
+                source_id_for_log
+            );
+            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
+        }
+        Err(e) => map_store_err(e),
+    }
+}
+
 pub async fn create_discovery_source(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<galax_common::DiscoveryConfig>,

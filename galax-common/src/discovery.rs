@@ -71,6 +71,9 @@ pub enum DiscoveryConfig {
         /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
         #[serde(default)]
         id: String,
+        /// 是否启用该服务发现源(默认 true)
+        #[serde(default = "DiscoveryConfig::default_enabled")]
+        enabled: bool,
         /// 静态服务注册映射,键为服务名,值为该服务下的物理节点实例列表
         services: HashMap<String, Vec<ServiceInstance>>,
     },
@@ -79,6 +82,9 @@ pub enum DiscoveryConfig {
         /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
         #[serde(default)]
         id: String,
+        /// 是否启用该服务发现源(默认 true)
+        #[serde(default = "DiscoveryConfig::default_enabled")]
+        enabled: bool,
         /// Nacos 服务器地址,例如 "http://127.0.0.1:8848"
         server_addr: String,
         /// 命名空间 ID,可选
@@ -98,6 +104,9 @@ pub enum DiscoveryConfig {
         /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
         #[serde(default)]
         id: String,
+        /// 是否启用该服务发现源(默认 true)
+        #[serde(default = "DiscoveryConfig::default_enabled")]
+        enabled: bool,
         /// 服务名,路由 uri 用 `lb://<service_name>` 引用此源。
         service_name: String,
         /// 待解析的域名,例如 "api.example.com"
@@ -118,6 +127,9 @@ pub enum DiscoveryConfig {
         /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
         #[serde(default)]
         id: String,
+        /// 是否启用该服务发现源(默认 true)
+        #[serde(default = "DiscoveryConfig::default_enabled")]
+        enabled: bool,
         /// Eureka 服务器地址列表(支持节点故障切换),例如 ["http://127.0.0.1:8761/eureka"]
         service_urls: Vec<String>,
         /// 重新拉取与解析间隔(秒),默认 5
@@ -136,13 +148,19 @@ pub enum DiscoveryConfig {
 impl Debug for DiscoveryConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
-            Self::Static { id, services } => f
+            Self::Static {
+                id,
+                enabled,
+                services,
+            } => f
                 .debug_struct("Static")
                 .field("id", id)
+                .field("enabled", enabled)
                 .field("services", services)
                 .finish(),
             Self::Nacos {
                 id,
+                enabled,
                 server_addr,
                 namespace,
                 group,
@@ -151,6 +169,7 @@ impl Debug for DiscoveryConfig {
             } => f
                 .debug_struct("Nacos")
                 .field("id", id)
+                .field("enabled", enabled)
                 .field("server_addr", server_addr)
                 .field("namespace", namespace)
                 .field("group", group)
@@ -159,6 +178,7 @@ impl Debug for DiscoveryConfig {
                 .finish(),
             Self::Dns {
                 id,
+                enabled,
                 service_name,
                 domain,
                 port,
@@ -167,6 +187,7 @@ impl Debug for DiscoveryConfig {
             } => f
                 .debug_struct("Dns")
                 .field("id", id)
+                .field("enabled", enabled)
                 .field("service_name", service_name)
                 .field("domain", domain)
                 .field("port", port)
@@ -175,6 +196,7 @@ impl Debug for DiscoveryConfig {
                 .finish(),
             Self::Eureka {
                 id,
+                enabled,
                 service_urls,
                 refresh_interval_secs,
                 username,
@@ -182,6 +204,7 @@ impl Debug for DiscoveryConfig {
             } => f
                 .debug_struct("Eureka")
                 .field("id", id)
+                .field("enabled", enabled)
                 .field("service_urls", service_urls)
                 .field("refresh_interval_secs", refresh_interval_secs)
                 .field("username", username)
@@ -192,6 +215,11 @@ impl Debug for DiscoveryConfig {
 }
 
 impl DiscoveryConfig {
+    /// 默认启用状态(true)
+    fn default_enabled() -> bool {
+        true
+    }
+
     /// DNS 重新解析间隔默认值(秒)
     fn default_dns_resolve_interval() -> u64 {
         30
@@ -205,6 +233,26 @@ impl DiscoveryConfig {
     /// Eureka 重新拉取与解析间隔默认值(秒)
     fn default_eureka_refresh_interval() -> u64 {
         5
+    }
+
+    /// 获取是否启用该服务发现源
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            DiscoveryConfig::Static { enabled, .. } => *enabled,
+            DiscoveryConfig::Nacos { enabled, .. } => *enabled,
+            DiscoveryConfig::Dns { enabled, .. } => *enabled,
+            DiscoveryConfig::Eureka { enabled, .. } => *enabled,
+        }
+    }
+
+    /// 设置是否启用该服务发现源
+    pub fn set_enabled(&mut self, is_enabled: bool) {
+        match self {
+            DiscoveryConfig::Static { enabled, .. } => *enabled = is_enabled,
+            DiscoveryConfig::Nacos { enabled, .. } => *enabled = is_enabled,
+            DiscoveryConfig::Dns { enabled, .. } => *enabled = is_enabled,
+            DiscoveryConfig::Eureka { enabled, .. } => *enabled = is_enabled,
+        }
     }
 
     /// 返回源唯一标识(可能为空串,由消费方兜底)。
@@ -231,7 +279,7 @@ impl DiscoveryConfig {
     /// 保证 ConfigStore 持久化与运行期增删可定位。生产环境建议显式提供 id。
     pub fn ensure_id(&mut self) {
         match self {
-            DiscoveryConfig::Static { id, services } => {
+            DiscoveryConfig::Static { id, services, .. } => {
                 if id.is_empty() {
                     let mut names: Vec<&str> = services.keys().map(|s| s.as_str()).collect();
                     names.sort();
@@ -309,6 +357,7 @@ mod tests {
         services.insert(svc.to_string(), insts);
         DiscoveryConfig::Static {
             id: id.to_string(),
+            enabled: true,
             services,
         }
     }
@@ -343,6 +392,7 @@ mod tests {
     fn ensure_instances_noop_for_nacos() {
         let mut src = DiscoveryConfig::Nacos {
             id: "n1".to_string(),
+            enabled: true,
             server_addr: "http://127.0.0.1:8848".to_string(),
             namespace: None,
             group: None,
@@ -357,6 +407,7 @@ mod tests {
     fn ensure_instances_noop_for_dns() {
         let mut src = DiscoveryConfig::Dns {
             id: "d1".to_string(),
+            enabled: true,
             service_name: "my-api".to_string(),
             domain: "api.example.com".to_string(),
             port: Some(8080),
@@ -371,6 +422,7 @@ mod tests {
     fn ensure_id_for_dns_uses_service_name() {
         let mut src = DiscoveryConfig::Dns {
             id: String::new(),
+            enabled: true,
             service_name: "my-api".to_string(),
             domain: "api.example.com".to_string(),
             port: Some(8080),
@@ -385,6 +437,7 @@ mod tests {
     fn dns_type_name() {
         let src = DiscoveryConfig::Dns {
             id: "d1".to_string(),
+            enabled: true,
             service_name: "my-api".to_string(),
             domain: "api.example.com".to_string(),
             port: Some(8080),

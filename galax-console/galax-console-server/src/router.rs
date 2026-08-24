@@ -80,6 +80,10 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             "/discovery-sources/:id",
             put(update_discovery_source).delete(delete_discovery_source),
         )
+        .route(
+            "/discovery-sources/:id/toggle",
+            post(toggle_discovery_source),
+        )
         .route("/system/info", get(system_info_handler))
         .route("/system/metrics", get(metrics_handler))
         .layer(from_fn_with_state(state.clone(), require_admin));

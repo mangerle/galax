@@ -147,6 +147,7 @@ mod tests {
         services.insert("order".to_string(), vec![inst("1", "10.0.0.1", 8080)]);
         let config = DiscoveryConfig::Static {
             id: "s1".to_string(),
+            enabled: true,
             services,
         };
         let client = build_discovery_client_from_config(&config).await.unwrap();
@@ -161,6 +162,7 @@ mod tests {
         // id 为空时 ensure_id 兜底生成(空 services -> "static-")
         let config = DiscoveryConfig::Static {
             id: String::new(),
+            enabled: true,
             services: HashMap::new(),
         };
         let client = build_discovery_client_from_config(&config).await.unwrap();
@@ -171,6 +173,7 @@ mod tests {
     async fn build_eureka_client() {
         let config = DiscoveryConfig::Eureka {
             id: "e1".to_string(),
+            enabled: true,
             service_urls: vec!["http://127.0.0.1:8761/eureka".to_string()],
             refresh_interval_secs: 5,
             username: None,

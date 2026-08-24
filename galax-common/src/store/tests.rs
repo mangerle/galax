@@ -43,6 +43,7 @@ fn mcp_service(id: &str) -> McpServiceConfig {
 fn disc_static(id: &str, svc: &str) -> DiscoveryConfig {
     DiscoveryConfig::Static {
         id: id.to_string(),
+        enabled: true,
         services: HashMap::from([(
             svc.to_string(),
             vec![crate::ServiceInstance {
@@ -61,6 +62,7 @@ fn disc_static(id: &str, svc: &str) -> DiscoveryConfig {
 fn disc_nacos(id: &str, addr: &str) -> DiscoveryConfig {
     DiscoveryConfig::Nacos {
         id: id.to_string(),
+        enabled: true,
         server_addr: addr.to_string(),
         namespace: None,
         group: None,

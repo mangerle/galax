@@ -313,21 +313,27 @@ impl Gateway {
         let target_ids: HashSet<String> = config
             .discovery_sources
             .iter()
+            .filter(|s| s.is_enabled())
             .map(|s| s.id().to_string())
             .collect();
         let current_ids: HashSet<String> = composite.client_ids().into_iter().collect();
 
         for id in current_ids.iter() {
             if !target_ids.contains(id.as_str()) {
-                log::info!("发现源已移除 [id={}]", id);
+                log::info!("发现源已停用或移除 [id={}]", id);
                 composite.remove_client(id).await;
             }
         }
 
-        // 对 target 全量 upsert 而非按 id 去重:add_client 对同 id 视为更新
+        // 对已启用的 target 全量 upsert 而非按 id 去重:add_client 对同 id 视为更新
         // (dispose 旧客户端并重放订阅推送),同 id 源的实例/元数据变更必须
         // 重建才能生效——旧实现按 id 过滤掉已存在的源,同 id 更新永久丢失。
-        let to_add: Vec<_> = config.discovery_sources.clone();
+        let to_add: Vec<_> = config
+            .discovery_sources
+            .iter()
+            .filter(|s| s.is_enabled())
+            .cloned()
+            .collect();
         let mut all_succeeded = true;
         if !to_add.is_empty() {
             let mut set = tokio::task::JoinSet::new();

@@ -28,9 +28,17 @@
           <span v-else-if="record.type === 'Eureka'">{{ (record.config.service_urls || []).join(', ') }}</span>
           <span v-else>服务数: {{ Object.keys(record.config.services || {}).length }}</span>
         </template>
+        <template v-else-if="column.key === 'enabled'">
+          <a-switch
+            :checked="record.enabled !== false"
+            :loading="record._toggling"
+            @change="(checked: boolean) => handleToggle(record, checked)"
+          />
+        </template>
         <template v-else-if="column.key === 'active'">
-          <a-tag v-if="record.active" color="green">已生效</a-tag>
-          <a-tag v-else color="default">未生效</a-tag>
+          <a-tag v-if="record.enabled === false" color="default">已停用</a-tag>
+          <a-tag v-else-if="record.active" color="green">已生效</a-tag>
+          <a-tag v-else color="warning">未生效</a-tag>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space>
@@ -56,6 +64,14 @@
       @close="closeDrawer"
     >
       <a-form layout="vertical" class="discovery-form">
+        <!-- 启用状态 -->
+        <a-form-item label="启用状态">
+          <div style="display: flex; justify-content: space-between; align-items: center">
+            <span>是否启用该服务发现源 (禁用时不发起任何网络连接与探测)</span>
+            <a-switch v-model:checked="formState.enabled" />
+          </div>
+        </a-form-item>
+
         <!-- 来源类型：分段/胶囊风格 -->
         <a-form-item label="来源类型">
           <a-radio-group v-model:value="formState.type" button-style="solid" size="middle">
@@ -333,6 +349,7 @@ const columns = [
   { title: 'ID', dataIndex: 'id', key: 'id' },
   { title: '类型', dataIndex: 'type', key: 'type', width: 100 },
   { title: '详情', key: 'detail' },
+  { title: '启用', key: 'enabled', width: 90 },
   { title: '运行状态', key: 'active', width: 100 },
   { title: '操作', key: 'action', width: 140 },
 ];
@@ -359,6 +376,7 @@ interface Service {
 interface FormState {
   type: 'Static' | 'Nacos' | 'Dns' | 'Eureka';
   id: string;
+  enabled: boolean;
   // Nacos
   server_addr: string;
   namespace: string;
@@ -390,6 +408,7 @@ function emptyForm(): FormState {
   return {
     type: 'Static',
     id: '',
+    enabled: true,
     server_addr: '',
     namespace: '',
     group: '',
@@ -447,6 +466,20 @@ async function fetchSources() {
   }
 }
 
+async function handleToggle(record: any, checked: boolean) {
+  record._toggling = true;
+  try {
+    await request.post(`/discovery-sources/${encodeURIComponent(record.id)}/toggle`, { enabled: checked });
+    record.enabled = checked;
+    message.success(`已${checked ? '启用' : '停用'}服务来源 [${record.id}]`);
+    fetchSources();
+  } catch (e: any) {
+    message.error(e?.response?.data?.message || '切换状态失败');
+  } finally {
+    record._toggling = false;
+  }
+}
+
 function showAddDrawer() {
   drawerMode.value = 'add';
   editingId.value = '';
@@ -473,6 +506,7 @@ function showEditDrawer(record: any) {
   formState.value = {
     type: record.type,
     id: record.id,
+    enabled: record.enabled !== false,
     server_addr: c.server_addr || '',
     namespace: c.namespace || '',
     group: c.group || '',
@@ -519,7 +553,7 @@ function buildPayload(): any | null {
         return { ip: inst.ip, port: Number(inst.port), weight: inst.weight, metadata };
       });
     }
-    return { type: 'Static', id: formState.value.id, services };
+    return { type: 'Static', id: formState.value.id, enabled: formState.value.enabled, services };
   }
   if (formState.value.type === 'Dns') {
     if (!formState.value.dns_service_name) {
@@ -533,6 +567,7 @@ function buildPayload(): any | null {
     return {
       type: 'Dns',
       id: formState.value.id,
+      enabled: formState.value.enabled,
       service_name: formState.value.dns_service_name,
       domain: formState.value.dns_domain,
       port: formState.value.dns_port ?? null,
@@ -551,6 +586,7 @@ function buildPayload(): any | null {
     return {
       type: 'Eureka',
       id: formState.value.id,
+      enabled: formState.value.enabled,
       service_urls: urls,
       refresh_interval_secs: formState.value.eureka_refresh_interval_secs || 5,
       username: formState.value.eureka_username || null,
@@ -560,6 +596,7 @@ function buildPayload(): any | null {
   return {
     type: 'Nacos',
     id: formState.value.id,
+    enabled: formState.value.enabled,
     server_addr: formState.value.server_addr,
     namespace: formState.value.namespace || null,
     group: formState.value.group || null,
