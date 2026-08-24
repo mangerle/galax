@@ -62,6 +62,11 @@ pub struct GatewayCtx {
     /// 在 `response_filter` 收到 `101` 后置 true,`logging` 阶段据此 dec,保证 inc/dec 精确配对。
     pub has_incremented_ws_active: bool,
 
+    /// gRPC 业务状态码（由 GrpcGovernance 插件从 Response Trailers/Headers 中提取）
+    pub grpc_status: Option<u32>,
+    /// gRPC 业务错误描述文本（从 grpc-message 提取）
+    pub grpc_message: Option<String>,
+
     /// 通用协议/流式插件扩展状态(如 MCP 传输状态、WafLite 缓冲、Compression 压缩器等)。
     /// 基于 TypeId 隔离各插件的私有上下文，支持多流式插件在同一请求链条中安全共存，彻底解决单槽覆盖缺陷。
     pub protocol_states: HashMap<TypeId, Box<dyn Any + Send + Sync>>,

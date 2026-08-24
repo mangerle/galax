@@ -136,7 +136,17 @@ impl Gateway {
             )
         };
 
-        log::info!(target: "access", "{}", access_msg);
+        let grpc_info = if let Some(code) = ctx.grpc_status {
+            if let Some(ref msg) = ctx.grpc_message {
+                format!(" | gRPC状态:{} (\"{}\")", code, msg)
+            } else {
+                format!(" | gRPC状态:{}", code)
+            }
+        } else {
+            String::new()
+        };
+
+        log::info!(target: "access", "{}{}", access_msg, grpc_info);
     }
 
     pub(crate) async fn handle_fail_to_proxy(
