@@ -1,5 +1,6 @@
 use std::net::{Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -64,11 +65,23 @@ impl ProxyEngine {
         is_tls: bool,
         protocol: galax_config::UpstreamProtocol,
     ) -> pingora::Result<(String, u16, String, galax_config::UpstreamProtocol)> {
-        let lb = self
-            .lb_registry
-            .get_or_create_load_balancer(service_name)
-            .await
-            .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+        let lb = if let Some(cached) = self.lb_handles.load().get(service_name).cloned() {
+            cached
+        } else {
+            let created = self
+                .lb_registry
+                .get_or_create_load_balancer(service_name)
+                .await
+                .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+            let svc_owned = service_name.to_string();
+            let lb_clone = created.clone();
+            self.lb_handles.rcu(move |existing| {
+                let mut next = (**existing).clone();
+                next.insert(svc_owned.clone(), lb_clone.clone());
+                Arc::new(next)
+            });
+            created
+        };
 
         let pipeline = ctx.plugins.clone();
         let has_peer_filter = pipeline

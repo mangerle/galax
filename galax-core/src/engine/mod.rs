@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use galax_common::{DiscoveryConfig, TimeoutConfig};
 use galax_config::DynamicConfig;
-use galax_lb::LoadBalancerRegistry;
+use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_router::RouteRegistry;
 
 use crate::proxy::timeout::GlobalTimeouts;
@@ -34,6 +34,8 @@ pub use mcp::run_mcp_refresh_loop;
 pub struct ProxyEngine {
     pub state: Arc<ArcSwap<GatewayState>>,
     pub lb_registry: Arc<LoadBalancerRegistry>,
+    /// 无锁只读负载均衡器句柄缓存，消除数据面热路径每次请求的 `DashMap` 分片读锁查找
+    pub lb_handles: Arc<ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>>,
     pub session_registry: Arc<galax_mcp::SessionRegistry>,
     pub(crate) base_config: Arc<ArcSwap<DynamicConfig>>,
     pub(crate) global_timeouts: Arc<ArcSwap<GlobalTimeouts>>,
@@ -136,9 +138,12 @@ impl Gateway {
             .time_to_live(Duration::from_secs(30))
             .build();
 
+        let lb_handles = Arc::new(ArcSwap::new(Arc::new(lb_registry.snapshot_ready_lbs())));
+
         let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             lb_registry,
+            lb_handles,
             session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
             base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
             global_timeouts,
