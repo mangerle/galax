@@ -127,6 +127,19 @@ impl ProxyHttp for Gateway {
         ctx.short_circuited
     }
 
+    /// 建连重试已由 `fail_to_connect` 记录结构化中文重试日志，抑制 Pingora 0.9.1 内置的
+    /// `UpstreamRetry` 重复告警日志，避免同一重试事件在日志流中被双重记录。
+    fn suppress_proxy_warn_log(
+        &self,
+        _session: &Session,
+        ctx: &Self::CTX,
+        _error: &pingora::Error,
+        context: pingora::proxy::ProxyWarnLogContext,
+    ) -> bool {
+        matches!(context, pingora::proxy::ProxyWarnLogContext::UpstreamRetry)
+            && ctx.upstream_retry_count > 0
+    }
+
     /// 6. 上游建连失败自动重试阶段
     fn fail_to_connect(
         &self,
