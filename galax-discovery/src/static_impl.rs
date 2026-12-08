@@ -1,23 +1,19 @@
 use crate::ServiceInstance;
-use crate::client::{DiscoveryClient, SubscriptionToken};
+use crate::client::{DiscoveryCallback, DiscoveryClient, InstanceSnapshot, SubscriptionToken};
+use crate::hub::SubscriptionHub;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-
-type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
 
 /// 本地静态服务发现客户端。从静态配置中获取实例。
 pub struct StaticDiscoveryClient {
     /// 源唯一标识，对应 DiscoveryConfig 的 id
     id: String,
     instances: ArcSwap<HashMap<String, Vec<ServiceInstance>>>,
-    /// 保存静态配置变更的订阅者回调列表:service -> [(订阅句柄, 回调)]。
-    /// 回调按句柄身份存储,unsubscribe 只删匹配句柄的条目——否则驱逐的异步
-    /// 退订会按服务名删除全部回调,误删并发懒加载的新订阅(新 LB 收不到实例变更)。
-    subscribers: Mutex<HashMap<String, Vec<(SubscriptionToken, DiscoveryCallback)>>>,
+    /// 公共订阅管理中心
+    hub: SubscriptionHub,
 }
 
 impl StaticDiscoveryClient {
@@ -25,29 +21,24 @@ impl StaticDiscoveryClient {
         Self {
             id,
             instances: ArcSwap::new(Arc::new(static_config)),
-            subscribers: Mutex::new(HashMap::new()),
+            hub: SubscriptionHub::new(),
         }
     }
 
     /// 更新静态配置，并异步触发所有订阅该服务实例的回调刷新负载均衡器
     pub async fn update_config(&self, new_config: HashMap<String, Vec<ServiceInstance>>) {
         let new_config_arc = Arc::new(new_config);
-        // 1. 原子替换本地实例缓存，克隆 new_config_arc 仅增加引用计数，规避大 HashMap 深拷贝
         self.instances.store(new_config_arc.clone());
 
-        // 2. 快照订阅者列表(Arc clone 仅增引用计数)后释放锁再调回调:
-        //    避免持锁执行回调阻塞并发 subscribe,或回调反向调用 subscribe 自死锁。
-        let subs: HashMap<String, Vec<DiscoveryCallback>> = {
-            let guard = self.subscribers.lock();
-            guard
-                .iter()
-                .map(|(svc, list)| (svc.clone(), list.iter().map(|(_, cb)| cb.clone()).collect()))
-                .collect()
-        };
-        for (svc_name, list) in subs.iter() {
-            let current_instances = new_config_arc.get(svc_name).cloned().unwrap_or_default();
+        let subs = self.hub.snapshot_all();
+        for (svc_name, list) in subs {
+            let snapshot: InstanceSnapshot = new_config_arc
+                .get(&svc_name)
+                .map(|v| v.iter().cloned().map(Arc::new).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into();
             for callback in list {
-                callback(current_instances.clone());
+                callback(snapshot.clone());
             }
         }
     }
@@ -80,25 +71,13 @@ impl DiscoveryClient for StaticDiscoveryClient {
     async fn subscribe(
         &self,
         service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
-        let token = SubscriptionToken::new();
-        let mut subs = self.subscribers.lock();
-        subs.entry(service_name.to_string())
-            .or_default()
-            .push((token, callback));
-        Ok(token)
+        Ok(self.hub.subscribe(service_name, callback))
     }
 
     async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
-        let mut subs = self.subscribers.lock();
-        if let Some(list) = subs.get_mut(service_name) {
-            // 只删与句柄匹配的条目:并发注册的其他订阅(新句柄)不受影响
-            list.retain(|(t, _)| t != token);
-            if list.is_empty() {
-                subs.remove(service_name);
-            }
-        }
+        self.hub.unsubscribe(service_name, token);
         Ok(())
     }
 }
@@ -207,7 +186,9 @@ mod tests {
             .subscribe(
                 "order",
                 Arc::new(move |insts| {
-                    received_clone.lock().push(insts);
+                    received_clone
+                        .lock()
+                        .push(insts.iter().map(|i| (**i).clone()).collect());
                 }),
             )
             .await

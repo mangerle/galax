@@ -8,7 +8,7 @@ pub(crate) use retry::*;
 pub(crate) use subscription::*;
 
 use crate::ServiceInstance;
-use crate::client::{DiscoveryClient, SubscriptionToken};
+use crate::client::{DiscoveryCallback, DiscoveryClient, InstanceSnapshot, SubscriptionToken};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -16,6 +16,9 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 /// 复合服务发现客户端,支持本地配置与动态注册中心的多源共存。
 pub struct CompositeDiscoveryClient {
@@ -24,6 +27,19 @@ pub struct CompositeDiscoveryClient {
     subscriptions: Mutex<HashMap<String, Arc<ServiceSubscription>>>,
     /// 已被新订阅替换、但尚未被 unsubscribe 的旧订阅:service_name -> 旧订阅列表。
     retired: Mutex<HashMap<String, Vec<Arc<ServiceSubscription>>>>,
+    /// 收编首拉重试后台任务，Drop 时统一取消并中止
+    retry_tasks: Mutex<JoinSet<()>>,
+    /// 复合客户端优雅停机取消令牌
+    shutdown_token: CancellationToken,
+    /// 发现源或实例集合变化通知器，用于即时唤醒动态路由发现循环
+    service_change_notify: Arc<Notify>,
+}
+
+impl Drop for CompositeDiscoveryClient {
+    fn drop(&mut self) {
+        self.shutdown_token.cancel();
+        self.retry_tasks.lock().abort_all();
+    }
 }
 
 impl CompositeDiscoveryClient {
@@ -32,7 +48,15 @@ impl CompositeDiscoveryClient {
             clients: Arc::new(ArcSwap::new(Arc::new(clients))),
             subscriptions: Mutex::new(HashMap::new()),
             retired: Mutex::new(HashMap::new()),
+            retry_tasks: Mutex::new(JoinSet::new()),
+            shutdown_token: CancellationToken::new(),
+            service_change_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// 返回服务集合变更唤醒句柄，供控制面动态路由循环监听以消除盲目轮询延迟。
+    pub fn service_change_notifier(&self) -> Arc<Notify> {
+        self.service_change_notify.clone()
     }
 
     /// 运行期新增子客户端;若 id 已存在则视为更新(先移除旧的再压入新的)。
@@ -82,9 +106,10 @@ impl CompositeDiscoveryClient {
                     order.push(cid);
                 }
             }
-            Self::register_one_source(&client, &self.clients, &svc, &sub).await;
+            self.register_one_source(&client, &svc, &sub).await;
             (sub.callback)(sub.merge_cache());
         }
+        self.service_change_notify.notify_one();
     }
 
     /// 运行期按 id 移除子客户端,并对其执行 [`DiscoveryClient::dispose`]。
@@ -121,15 +146,37 @@ impl CompositeDiscoveryClient {
             log::warn!("服务发现客户端 [id={}] 销毁失败: {:?}", id, e);
         }
 
-        let subscriptions: Vec<Arc<ServiceSubscription>> =
-            self.subscriptions.lock().values().cloned().collect();
-        for sub in subscriptions {
-            if sub.cache.lock().remove(id).is_some() {
-                (sub.callback)(sub.merge_cache());
-            }
-        }
-
+        self.service_change_notify.notify_one();
         true
+    }
+
+    /// 按子客户端粒度并发拉取服务名列表（容错隔离）。
+    ///
+    /// 返回每个子源 `(client_id, Result<Vec<String>>)`，供动态路由等调用方按源粒度做增量合并与故障保留，
+    /// 避免单一发现源抖动拖垮全部健康源的服务发现。
+    pub async fn get_services_by_source(&self) -> Vec<(String, Result<Vec<String>>)> {
+        let clients = self.clients.load_full();
+        if clients.is_empty() {
+            return Vec::new();
+        }
+        let futures: Vec<_> = clients
+            .iter()
+            .cloned()
+            .map(|client| async move {
+                let id = client.client_id().to_string();
+                let outcome =
+                    match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.get_services()).await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow::anyhow!(
+                            "拉取服务列表超时({:?})",
+                            INSTANCE_FETCH_TIMEOUT
+                        )),
+                    };
+                (id, outcome)
+            })
+            .collect();
+        futures::future::join_all(futures).await
     }
 
     /// 返回当前所有子客户端的 id 列表。
@@ -143,8 +190,8 @@ impl CompositeDiscoveryClient {
 
     /// 为单个子源建立订阅
     async fn register_one_source(
+        &self,
         client: &Arc<dyn DiscoveryClient>,
-        clients_ref: &Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
         service_name: &str,
         sub: &Arc<ServiceSubscription>,
     ) {
@@ -155,19 +202,25 @@ impl CompositeDiscoveryClient {
                 Ok(Ok(insts)) => insts,
                 _ => {
                     spawn_initial_fetch_retry(
-                        client.clone(),
-                        clients_ref.clone(),
-                        service_name.to_string(),
-                        sub.clone(),
-                        sub.cancelled.clone(),
+                        &self.retry_tasks,
+                        InitialFetchRetryParams {
+                            client: client.clone(),
+                            clients_ref: self.clients.clone(),
+                            service_name: service_name.to_string(),
+                            sub: sub.clone(),
+                            cancelled: sub.cancelled.clone(),
+                            shutdown_token: self.shutdown_token.clone(),
+                        },
                     );
                     vec![]
                 }
             };
+        let snapshot: InstanceSnapshot =
+            initial.into_iter().map(Arc::new).collect::<Vec<_>>().into();
         let client_id = client.client_id().to_string();
-        sub.cache.lock().insert(client_id, initial);
+        sub.cache.lock().insert(client_id, snapshot);
 
-        match Self::register_callback(client, clients_ref, service_name, sub).await {
+        match Self::register_callback(client, &self.clients, service_name, sub).await {
             Ok(token) => {
                 sub.child_tokens
                     .lock()
@@ -190,7 +243,7 @@ impl CompositeDiscoveryClient {
         let client_for_callback = client.clone();
         let clients_ref_owned = clients_ref.clone();
         let cid_for_identity = cid_for_callback.clone();
-        let sub_callback = Arc::new(move |new_insts: Vec<ServiceInstance>| {
+        let sub_callback = Arc::new(move |new_insts: InstanceSnapshot| {
             let still_current = clients_ref_owned
                 .load_full()
                 .iter()
@@ -400,7 +453,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
     async fn subscribe(
         &self,
         service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
         let clients = self.clients.load_full();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -451,22 +504,45 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     failed_fetch.push(name);
                     if let Some(client) = clients.iter().find(|c| c.client_id() == id) {
                         spawn_initial_fetch_retry(
-                            client.clone(),
-                            self.clients.clone(),
-                            service_name.to_string(),
-                            subscription.clone(),
-                            cancelled.clone(),
+                            &self.retry_tasks,
+                            InitialFetchRetryParams {
+                                client: client.clone(),
+                                clients_ref: self.clients.clone(),
+                                service_name: service_name.to_string(),
+                                sub: subscription.clone(),
+                                cancelled: cancelled.clone(),
+                                shutdown_token: self.shutdown_token.clone(),
+                            },
                         );
                     }
                 }
-                subscription.cache.lock().insert(id, insts);
+                let snapshot: InstanceSnapshot =
+                    insts.into_iter().map(Arc::new).collect::<Vec<_>>().into();
+                subscription.cache.lock().insert(id, snapshot);
             }
         }
 
+        let supported_clients: Vec<_> = clients
+            .iter()
+            .filter(|c| c.supports_service(service_name))
+            .cloned()
+            .collect();
+        let reg_futures: Vec<_> = supported_clients
+            .iter()
+            .map(|client| {
+                let clients_ref = &self.clients;
+                let sub_ref = &subscription;
+                async move {
+                    let res =
+                        Self::register_callback(client, clients_ref, service_name, sub_ref).await;
+                    (client.clone(), res)
+                }
+            })
+            .collect();
+        let reg_results = futures::future::join_all(reg_futures).await;
         let mut failed_subscribe: Vec<String> = Vec::new();
-        for client in clients.iter() {
-            match Self::register_callback(client, &self.clients, service_name, &subscription).await
-            {
+        for (client, res) in reg_results {
+            match res {
                 Ok(token) => subscription
                     .child_tokens
                     .lock()

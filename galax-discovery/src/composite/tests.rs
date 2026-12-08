@@ -9,8 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
-
 struct MockDiscoveryClient {
     id: String,
     name: String,
@@ -51,7 +49,7 @@ impl DiscoveryClient for MockDiscoveryClient {
     async fn subscribe(
         &self,
         _service_name: &str,
-        _callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        _callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
         Ok(SubscriptionToken::new())
     }
@@ -203,7 +201,7 @@ impl DiscoveryClient for FlakyFetchClient {
     async fn subscribe(
         &self,
         _service_name: &str,
-        _callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        _callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
         Ok(SubscriptionToken::new())
     }
@@ -225,7 +223,9 @@ async fn test_subscribe_initial_fetch_failure_is_backfilled_by_retry() {
         .subscribe(
             "test",
             Arc::new(move |insts| {
-                received_clone.lock().push(insts);
+                received_clone
+                    .lock()
+                    .push(insts.iter().map(|i| (**i).clone()).collect());
             }),
         )
         .await
@@ -269,7 +269,9 @@ async fn test_retry_result_discarded_after_same_id_replacement() {
         .subscribe(
             "test",
             Arc::new(move |insts| {
-                received_clone.lock().push(insts);
+                received_clone
+                    .lock()
+                    .push(insts.iter().map(|i| (**i).clone()).collect());
             }),
         )
         .await
@@ -320,7 +322,9 @@ async fn test_subscribe_dedup_wins_by_config_order() {
         .subscribe(
             "test",
             Arc::new(move |insts| {
-                received_clone.lock().push(insts);
+                received_clone
+                    .lock()
+                    .push(insts.iter().map(|i| (**i).clone()).collect());
             }),
         )
         .await
@@ -353,7 +357,16 @@ impl DiscoveryClient for PushOnDisposeClient {
 
     async fn dispose(&self) -> Result<()> {
         if let Some(cb) = self.callback.lock().take() {
-            cb(self.instances.as_ref().cloned().unwrap_or_default());
+            let snap: InstanceSnapshot = self
+                .instances
+                .as_ref()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(Arc::new)
+                .collect::<Vec<_>>()
+                .into();
+            cb(snap);
         }
         Ok(())
     }
@@ -372,7 +385,7 @@ impl DiscoveryClient for PushOnDisposeClient {
     async fn subscribe(
         &self,
         _service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
         *self.callback.lock() = Some(callback);
         Ok(SubscriptionToken::new())
@@ -394,7 +407,9 @@ async fn test_remove_client_cleans_inflight_push_during_dispose() {
         .subscribe(
             "test",
             Arc::new(move |insts| {
-                received_clone.lock().push(insts);
+                received_clone
+                    .lock()
+                    .push(insts.iter().map(|i| (**i).clone()).collect());
             }),
         )
         .await
@@ -437,7 +452,7 @@ impl DiscoveryClient for ManualPushClient {
     async fn subscribe(
         &self,
         _service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
         *self.callback.lock() = Some(callback);
         Ok(SubscriptionToken::new())
@@ -460,7 +475,9 @@ async fn test_late_push_from_replaced_client_discarded() {
         .subscribe(
             "test",
             Arc::new(move |insts| {
-                received_clone.lock().push(insts);
+                received_clone
+                    .lock()
+                    .push(insts.iter().map(|i| (**i).clone()).collect());
             }),
         )
         .await
@@ -474,7 +491,8 @@ async fn test_late_push_from_replaced_client_discarded() {
     composite.add_client(Arc::new(new)).await;
 
     let old_cb = old_concrete.callback.lock().clone();
-    old_cb.expect("旧客户端应已注册回调")(vec![inst("old", "test", 8080)]);
+    let snap: InstanceSnapshot = vec![Arc::new(inst("old", "test", 8080))].into();
+    old_cb.expect("旧客户端应已注册回调")(snap);
     tokio::task::yield_now().await;
 
     let got = received.lock();
@@ -541,7 +559,9 @@ async fn test_add_new_client_registers_existing_subscriptions() {
         .subscribe(
             "test",
             Arc::new(move |insts| {
-                received_clone.lock().push(insts);
+                received_clone
+                    .lock()
+                    .push(insts.iter().map(|i| (**i).clone()).collect());
             }),
         )
         .await

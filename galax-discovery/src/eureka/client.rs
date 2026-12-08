@@ -1,31 +1,41 @@
 use super::model::{EurekaResponseRoot, FetchAppsResult, InstanceFingerprint, metadata_signature};
 use crate::ServiceInstance;
-use crate::client::{DiscoveryClient, SubscriptionToken};
+use crate::client::{DiscoveryCallback, DiscoveryClient, InstanceSnapshot, SubscriptionToken};
+use crate::hub::SubscriptionHub;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use base64::Engine;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
-type SubscriberList = Vec<(SubscriptionToken, DiscoveryCallback)>;
+/// 全局复用的异步 HTTP 客户端，充分利用连接池、Keep-Alive 与本地 DNS 缓存。
+fn shared_eureka_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("构建全局 Eureka reqwest::Client 失败")
+    })
+}
 
 /// Eureka 服务发现客户端实现。
 pub struct EurekaDiscoveryClient {
     id: String,
     pub(crate) instances_cache: Arc<ArcSwap<HashMap<String, Vec<ServiceInstance>>>>,
-    subscribers: Arc<Mutex<HashMap<String, SubscriberList>>>,
+    hub: Arc<SubscriptionHub>,
+    shutdown_token: CancellationToken,
     task_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for EurekaDiscoveryClient {
     fn drop(&mut self) {
+        self.shutdown_token.cancel();
         if let Some(handle) = self.task_handle.lock().take() {
             handle.abort();
         }
@@ -41,7 +51,8 @@ impl EurekaDiscoveryClient {
         password: Option<String>,
     ) -> Self {
         let instances_cache = Arc::new(ArcSwap::from_pointee(HashMap::new()));
-        let subscribers = Arc::new(Mutex::new(HashMap::<String, SubscriberList>::new()));
+        let hub = Arc::new(SubscriptionHub::new());
+        let shutdown_token = CancellationToken::new();
         let active_url_index = Arc::new(AtomicUsize::new(0));
 
         let formatted_urls: Vec<String> = service_urls
@@ -49,13 +60,11 @@ impl EurekaDiscoveryClient {
             .map(|u| format!("{}/apps", u.trim_end_matches('/')))
             .collect();
 
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .into();
+        let client = shared_eureka_client();
+        let mut initial_hashcode: Option<String> = None;
 
         if let Ok((hash, map)) = Self::fetch_eureka_apps(
-            &agent,
+            client,
             &formatted_urls,
             &username,
             &password,
@@ -69,6 +78,7 @@ impl EurekaDiscoveryClient {
                 map.len(),
                 hash
             );
+            initial_hashcode = hash;
             instances_cache.store(Arc::new(map));
         } else {
             log::warn!(
@@ -84,20 +94,27 @@ impl EurekaDiscoveryClient {
 
         let handle = if refresh_interval_secs > 0 {
             let task_cache = instances_cache.clone();
-            let task_subscribers = subscribers.clone();
+            let task_hub = hub.clone();
             let task_urls = formatted_urls.clone();
             let task_user = username.clone();
             let task_pass = password.clone();
             let task_id = id.clone();
             let task_active_index = active_url_index.clone();
-            let task_agent = agent.clone();
+            let task_shutdown = shutdown_token.clone();
 
             let interval = Duration::from_secs(refresh_interval_secs);
             Some(tokio::spawn(async move {
+                let mut last_hashcode = initial_hashcode;
                 loop {
-                    tokio::time::sleep(interval).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = task_shutdown.cancelled() => {
+                            log::debug!("Eureka 源 [id={}] 收到停机信号，后台轮询退出", task_id);
+                            break;
+                        }
+                    }
                     match Self::fetch_eureka_apps(
-                        &task_agent,
+                        shared_eureka_client(),
                         &task_urls,
                         &task_user,
                         &task_pass,
@@ -105,22 +122,16 @@ impl EurekaDiscoveryClient {
                     )
                     .await
                     {
-                        Ok((_new_hash, new_map)) => {
-                            let old_map = task_cache.load_full();
-                            // 1. 先轻量持锁获取订阅者回调快照，随后立即释放锁，避免在锁内执行昂贵的大表指纹计算
-                            let subs_snapshot: Vec<(String, Vec<DiscoveryCallback>)> = {
-                                let subs = task_subscribers.lock();
-                                subs.iter()
-                                    .map(|(svc, list)| {
-                                        (
-                                            svc.clone(),
-                                            list.iter().map(|(_, cb)| cb.clone()).collect(),
-                                        )
-                                    })
-                                    .collect()
-                            };
+                        Ok((new_hash, new_map)) => {
+                            // 若服务端返回 apps_hashcode 且与上一轮一致，跳过昂贵的全量实例指纹计算
+                            if new_hash.is_some() && new_hash == last_hashcode {
+                                continue;
+                            }
+                            last_hashcode = new_hash;
 
-                            // 2. 在无锁状态下进行全量实例指纹计算与变更 Diff
+                            let old_map = task_cache.load_full();
+                            let subs_snapshot = task_hub.snapshot_all();
+
                             let mut pending = Vec::new();
                             let mut any_changed = false;
                             for (svc_name, callbacks) in subs_snapshot {
@@ -155,9 +166,14 @@ impl EurekaDiscoveryClient {
 
                                 if old_fingerprints != new_fingerprints {
                                     any_changed = true;
-                                    let insts_to_notify: Vec<ServiceInstance> = new_insts.clone();
+                                    let snapshot: InstanceSnapshot = new_insts
+                                        .iter()
+                                        .cloned()
+                                        .map(Arc::new)
+                                        .collect::<Vec<_>>()
+                                        .into();
                                     for cb in callbacks {
-                                        pending.push((cb, insts_to_notify.clone()));
+                                        pending.push((cb, snapshot.clone()));
                                     }
                                 }
                             }
@@ -195,18 +211,20 @@ impl EurekaDiscoveryClient {
         Self {
             id,
             instances_cache,
-            subscribers,
+            hub,
+            shutdown_token,
             task_handle: Mutex::new(handle),
         }
     }
 
     async fn fetch_eureka_apps(
-        agent: &ureq::Agent,
+        client: &reqwest::Client,
         formatted_urls: &[String],
         username: &Option<String>,
         password: &Option<String>,
         active_url_index: &Arc<AtomicUsize>,
     ) -> FetchAppsResult {
+        const MAX_EUREKA_BODY_BYTES: usize = 10 * 1024 * 1024;
         let total = formatted_urls.len();
         if total == 0 {
             return Err(anyhow::anyhow!("未配置任何 Eureka URL"));
@@ -217,44 +235,41 @@ impl EurekaDiscoveryClient {
         for offset in 0..total {
             let idx = (start_idx + offset) % total;
             let url = &formatted_urls[idx];
-            let mut req = agent.get(url).header("Accept", "application/json");
+            let mut req = client.get(url).header("Accept", "application/json");
             if let (Some(u), Some(p)) = (username, password) {
-                let credentials = format!("{}:{}", u, p);
-                let auth_header = format!(
-                    "Basic {}",
-                    base64::engine::general_purpose::STANDARD.encode(credentials)
-                );
-                req = req.header("Authorization", &auth_header);
+                req = req.basic_auth(u, Some(p));
             }
 
-            type EurekaAppsResult = (Option<String>, HashMap<String, Vec<ServiceInstance>>);
-            let res = tokio::task::spawn_blocking(move || -> Result<EurekaAppsResult> {
-                const MAX_EUREKA_BODY_BYTES: usize = 10 * 1024 * 1024;
-                let resp = req
-                    .call()
-                    .map_err(|e| anyhow::anyhow!("HTTP 请求失败: {:?}", e))?;
-                let mut reader = resp
-                    .into_body()
-                    .into_reader()
-                    .take(MAX_EUREKA_BODY_BYTES as u64 + 1);
+            let res: FetchAppsResult = async {
+                let mut resp = req
+                    .send()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("HTTP 请求失败: {:?}", e))?
+                    .error_for_status()
+                    .map_err(|e| anyhow::anyhow!("Eureka 返回错误状态码: {:?}", e))?;
+
                 let mut bytes = Vec::new();
-                reader
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| anyhow::anyhow!("读取 Eureka 响应失败: {:?}", e))?;
-                if bytes.len() > MAX_EUREKA_BODY_BYTES {
-                    anyhow::bail!(
-                        "Eureka 响应体超过 {} 字节上限,已拒绝解析",
-                        MAX_EUREKA_BODY_BYTES
-                    );
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("读取 Eureka 响应失败: {:?}", e))?
+                {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_EUREKA_BODY_BYTES {
+                        anyhow::bail!(
+                            "Eureka 响应体超过 {} 字节上限,已拒绝解析",
+                            MAX_EUREKA_BODY_BYTES
+                        );
+                    }
+                    bytes.extend_from_slice(&chunk);
                 }
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|e| anyhow::anyhow!("Eureka 响应非合法 UTF-8: {e}"))?;
                 parse_eureka_json(text)
-            })
+            }
             .await;
 
             match res {
-                Ok(Ok((hash, map))) => {
+                Ok((hash, map)) => {
                     if offset > 0 {
                         active_url_index.store(idx, Ordering::Relaxed);
                         log::info!(
@@ -265,11 +280,8 @@ impl EurekaDiscoveryClient {
                     }
                     return Ok((hash, map));
                 }
-                Ok(Err(e)) => {
-                    last_err = anyhow::anyhow!("请求或解析 Eureka URL [{}] 失败: {:?}", url, e);
-                }
                 Err(e) => {
-                    last_err = anyhow::anyhow!("执行 Eureka HTTP 任务异常: {:?}", e);
+                    last_err = anyhow::anyhow!("请求或解析 Eureka URL [{}] 失败: {:?}", url, e);
                 }
             }
         }
@@ -363,6 +375,8 @@ impl DiscoveryClient for EurekaDiscoveryClient {
     }
 
     async fn dispose(&self) -> Result<()> {
+        self.shutdown_token.cancel();
+        self.hub.clear();
         let mut handle = self.task_handle.lock();
         if let Some(h) = handle.take() {
             h.abort();
@@ -384,39 +398,27 @@ impl DiscoveryClient for EurekaDiscoveryClient {
     async fn subscribe(
         &self,
         service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
-        let token = SubscriptionToken::new();
         let lower = service_name.to_lowercase();
-
         let initial_insts = {
             let cache = self.instances_cache.load();
             cache.get(&lower).cloned()
         };
 
-        {
-            let mut subs = self.subscribers.lock();
-            subs.entry(lower)
-                .or_default()
-                .push((token, callback.clone()));
-        }
-
+        let token = self.hub.subscribe(&lower, callback.clone());
         if let Some(insts) = initial_insts {
-            callback(insts);
+            let snapshot: InstanceSnapshot =
+                insts.into_iter().map(Arc::new).collect::<Vec<_>>().into();
+            callback(snapshot);
         }
 
         Ok(token)
     }
 
     async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
-        let mut subs = self.subscribers.lock();
         let lower = service_name.to_lowercase();
-        if let Some(list) = subs.get_mut(&lower) {
-            list.retain(|(t, _)| t != token);
-            if list.is_empty() {
-                subs.remove(&lower);
-            }
-        }
+        self.hub.unsubscribe(&lower, token);
         Ok(())
     }
 }

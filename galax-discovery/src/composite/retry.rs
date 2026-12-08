@@ -1,9 +1,12 @@
 use super::subscription::ServiceSubscription;
-use crate::client::DiscoveryClient;
+use crate::client::{DiscoveryClient, InstanceSnapshot};
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 /// 单源实例拉取超时:防止慢/挂死的子客户端阻塞 `get_instances` 与 `subscribe` 初始拉取。
 pub(crate) const INSTANCE_FETCH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -11,19 +14,39 @@ pub(crate) const INSTANCE_FETCH_TIMEOUT: Duration = Duration::from_secs(1);
 /// 首拉失败/超时后的后台重试上限:任务至多存活数秒,不随源持续不可用而无限重试。
 pub(crate) const INITIAL_FETCH_MAX_RETRIES: usize = 4;
 
-/// 首次拉取失败/超时的源:后台有界重试,直到成功或达到重试上限。
+/// 首次拉取失败/超时的源:在 `JoinSet` 中受控有界重试,直到成功、达到上限或收到停机信号。
+pub(crate) struct InitialFetchRetryParams {
+    pub(crate) client: Arc<dyn DiscoveryClient>,
+    pub(crate) clients_ref: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
+    pub(crate) service_name: String,
+    pub(crate) sub: Arc<ServiceSubscription>,
+    pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) shutdown_token: CancellationToken,
+}
+
 pub(crate) fn spawn_initial_fetch_retry(
-    client: Arc<dyn DiscoveryClient>,
-    clients_ref: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
-    service_name: String,
-    sub: Arc<ServiceSubscription>,
-    cancelled: Arc<AtomicBool>,
+    retry_tasks: &Mutex<JoinSet<()>>,
+    params: InitialFetchRetryParams,
 ) {
-    tokio::spawn(async move {
+    let InitialFetchRetryParams {
+        client,
+        clients_ref,
+        service_name,
+        sub,
+        cancelled,
+        shutdown_token,
+    } = params;
+
+    let mut set = retry_tasks.lock();
+    while set.try_join_next().is_some() {}
+    set.spawn(async move {
         let cid = client.client_id().to_string();
         let mut delay = Duration::from_millis(500);
         for attempt in 1..=INITIAL_FETCH_MAX_RETRIES {
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown_token.cancelled() => return,
+            }
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
@@ -31,6 +54,11 @@ pub(crate) fn spawn_initial_fetch_retry(
                 .await
             {
                 Ok(Ok(insts)) => {
+                    let snapshot: InstanceSnapshot = insts
+                        .into_iter()
+                        .map(Arc::new)
+                        .collect::<Vec<_>>()
+                        .into();
                     {
                         let mut cache = sub.cache.lock();
                         let order = sub.order.lock();
@@ -44,7 +72,7 @@ pub(crate) fn spawn_initial_fetch_retry(
                         if !still_current {
                             return;
                         }
-                        cache.insert(cid.clone(), insts);
+                        cache.insert(cid.clone(), snapshot);
                     }
                     log::info!(
                         "服务发现客户端 [id={}] 首次拉取重试成功(第 {} 次),服务 [{}] 实例已补齐",

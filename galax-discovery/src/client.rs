@@ -3,6 +3,12 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 
+/// 不可变服务实例快照：全链路通过引用计数共享，避免控制面逐层深拷贝 `ServiceInstance`。
+pub type InstanceSnapshot = Arc<[Arc<ServiceInstance>]>;
+
+/// 统一的服务发现变更回调类型。
+pub type DiscoveryCallback = Arc<dyn Fn(InstanceSnapshot) + Send + Sync + 'static>;
+
 /// 订阅身份句柄:由 [`DiscoveryClient::subscribe`] 生成并返回的唯一标识。
 ///
 /// 回调按句柄身份存储后,[`DiscoveryClient::unsubscribe`] 只注销与句柄匹配的
@@ -50,6 +56,14 @@ pub trait DiscoveryClient: Send + Sync {
         Ok(services.into_iter().map(|s| (s, name.clone())).collect())
     }
 
+    /// 判断当前发现源是否支持/负责指定服务名（默认返回 `true`）。
+    ///
+    /// 单服务作用域的发现源（如 `DnsDiscoveryClient`）应覆写此方法，仅对绑定服务返回 `true`，
+    /// 避免复合客户端广播订阅时产生跨服务拒绝日志与无效等待。
+    fn supports_service(&self, _service_name: &str) -> bool {
+        true
+    }
+
     /// 订阅服务实例的变动。当发生变化时，调用 callback 将最新实例列表回传。
     ///
     /// 返回本次订阅的[身份句柄](SubscriptionToken):调用方须保存该句柄,
@@ -58,7 +72,7 @@ pub trait DiscoveryClient: Send + Sync {
     async fn subscribe(
         &self,
         service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
         let _ = service_name;
         let _ = callback;
@@ -95,10 +109,13 @@ impl<T: DiscoveryClient + ?Sized> DiscoveryClient for Arc<T> {
     async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
         (**self).get_services_with_source().await
     }
+    fn supports_service(&self, service_name: &str) -> bool {
+        (**self).supports_service(service_name)
+    }
     async fn subscribe(
         &self,
         service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
         (**self).subscribe(service_name, callback).await
     }

@@ -1,5 +1,6 @@
 use crate::ServiceInstance;
-use crate::client::{DiscoveryClient, SubscriptionToken};
+use crate::client::{DiscoveryCallback, DiscoveryClient, InstanceSnapshot, SubscriptionToken};
+use crate::hub::SubscriptionHub;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -9,9 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use tokio::task::JoinHandle;
-
-type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
-type SubscriberList = Vec<(SubscriptionToken, DiscoveryCallback)>;
+use tokio_util::sync::CancellationToken;
 
 /// DNS 域名服务发现客户端。
 ///
@@ -27,14 +26,17 @@ pub struct DnsDiscoveryClient {
     domain: String,
     /// 共享实例缓存:后台任务写,get_instances 读
     instances: Arc<ArcSwap<Vec<ServiceInstance>>>,
-    /// 共享订阅者列表:后台任务通知变更时读,subscribe/unsubscribe 写
-    subscribers: Arc<Mutex<HashMap<String, SubscriberList>>>,
+    /// 共享订阅管理中心
+    hub: Arc<SubscriptionHub>,
+    /// 后台解析任务优雅停机令牌
+    shutdown_token: CancellationToken,
     /// 后台解析任务句柄:dispose 或 Drop 时 abort
     task_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for DnsDiscoveryClient {
     fn drop(&mut self) {
+        self.shutdown_token.cancel();
         if let Some(handle) = self.task_handle.lock().take() {
             handle.abort();
         }
@@ -56,7 +58,8 @@ impl DnsDiscoveryClient {
         ip_version: String,
     ) -> Self {
         let instances = Arc::new(ArcSwap::from_pointee(Vec::new()));
-        let subscribers = Arc::new(Mutex::new(HashMap::new()));
+        let hub = Arc::new(SubscriptionHub::new());
+        let shutdown_token = CancellationToken::new();
 
         // 初始解析(port None 时 resolve_domain 内部用 0 做 lookup 端口)
         // 解析结果按成败记录:初始解析失败(resolve_interval_secs=0 时)触发
@@ -94,32 +97,34 @@ impl DnsDiscoveryClient {
         let need_background = resolve_interval_secs > 0 || initial_failed;
         let task_handle = if need_background {
             let task_instances = instances.clone();
-            let task_subscribers = subscribers.clone();
+            let task_hub = hub.clone();
             let task_domain = domain.clone();
             let task_service = service_name.clone();
             let task_id = id.clone();
             let task_ip_version = ip_version.clone();
+            let task_shutdown = shutdown_token.clone();
             Some(tokio::spawn(async move {
-                // resolve_interval_secs=0 时为一次性重试模式(初始解析失败触发):
-                // 解析成功即退出;失败则按固定间隔重试,成功后退出。
-                // resolve_interval_secs>0 时为周期解析模式:永不退出。
                 let interval = Duration::from_secs(if resolve_interval_secs > 0 {
                     resolve_interval_secs
                 } else {
-                    10 // 一次性重试模式的固定间隔
+                    10
                 });
                 let one_shot = resolve_interval_secs == 0;
                 let mut retry_count = 0;
                 const MAX_ONE_SHOT_RETRIES: usize = 5;
                 loop {
-                    tokio::time::sleep(interval).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = task_shutdown.cancelled() => {
+                            log::debug!("DNS 源 [id={}] 收到停机信号，后台解析任务退出", task_id);
+                            break;
+                        }
+                    }
                     match Self::resolve_domain(&task_domain, &task_service, port, &task_ip_version)
                         .await
                     {
                         Ok(new_insts) => {
                             let old_insts = task_instances.load_full();
-                            // IP 集合变化才通知:按 instance_id 比对,
-                            // 避免仅顺序变化也触发整表刷新。
                             let old_ids: HashSet<&str> =
                                 old_insts.iter().map(|i| i.instance_id.as_str()).collect();
                             let new_ids: HashSet<&str> =
@@ -134,19 +139,12 @@ impl DnsDiscoveryClient {
                                     new_insts.len()
                                 );
                                 task_instances.store(Arc::new(new_insts.clone()));
-                                // 通知所有订阅者:先克隆回调列表再释放锁,避免持锁调用回调
-                                let callbacks: Vec<DiscoveryCallback> = {
-                                    let subs = task_subscribers.lock();
-                                    subs.values()
-                                        .flatten()
-                                        .map(|(_, cb): &(SubscriptionToken, DiscoveryCallback)| {
-                                            cb.clone()
-                                        })
-                                        .collect()
-                                };
-                                for cb in &callbacks {
-                                    cb(new_insts.clone());
-                                }
+                                let snapshot: InstanceSnapshot = new_insts
+                                    .into_iter()
+                                    .map(Arc::new)
+                                    .collect::<Vec<_>>()
+                                    .into();
+                                task_hub.notify_service(&task_service, &snapshot);
                             }
                             if one_shot {
                                 return; // 一次性重试成功,退出
@@ -186,7 +184,8 @@ impl DnsDiscoveryClient {
             service_name,
             domain,
             instances,
-            subscribers,
+            hub,
+            shutdown_token,
             task_handle: Mutex::new(task_handle),
         }
     }
@@ -266,8 +265,10 @@ impl DiscoveryClient for DnsDiscoveryClient {
         &self.id
     }
 
-    /// 优雅释放:终止后台 DNS 解析任务。
+    /// 优雅释放:取消停机令牌并终止后台 DNS 解析任务。
     async fn dispose(&self) -> Result<()> {
+        self.shutdown_token.cancel();
+        self.hub.clear();
         let handle = self.task_handle.lock().take();
         if let Some(h) = handle {
             h.abort();
@@ -294,10 +295,14 @@ impl DiscoveryClient for DnsDiscoveryClient {
         Ok(vec![self.service_name.clone()])
     }
 
+    fn supports_service(&self, service_name: &str) -> bool {
+        service_name == self.service_name
+    }
+
     async fn subscribe(
         &self,
         service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
         // 本源只服务一个 service_name(DNS 域名与服务名一一对应,get_instances/
         // get_services 均按此守卫):其他服务名的订阅必须拒绝,否则后台任务
@@ -313,22 +318,11 @@ impl DiscoveryClient for DnsDiscoveryClient {
                 service_name
             ));
         }
-        let token = SubscriptionToken::new();
-        let mut subs = self.subscribers.lock();
-        subs.entry(service_name.to_string())
-            .or_default()
-            .push((token, callback));
-        Ok(token)
+        Ok(self.hub.subscribe(service_name, callback))
     }
 
     async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
-        let mut subs = self.subscribers.lock();
-        if let Some(list) = subs.get_mut(service_name) {
-            list.retain(|(t, _)| t != token);
-            if list.is_empty() {
-                subs.remove(service_name);
-            }
-        }
+        self.hub.unsubscribe(service_name, token);
         Ok(())
     }
 }
@@ -479,7 +473,9 @@ mod tests {
             .subscribe(
                 "my-api",
                 Arc::new(move |insts| {
-                    received_clone.lock().push(insts);
+                    received_clone
+                        .lock()
+                        .push(insts.iter().map(|i| (**i).clone()).collect());
                 }),
             )
             .await

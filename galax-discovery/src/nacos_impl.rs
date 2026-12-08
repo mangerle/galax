@@ -1,5 +1,5 @@
 use crate::ServiceInstance;
-use crate::client::{DiscoveryClient, SubscriptionToken};
+use crate::client::{DiscoveryCallback, DiscoveryClient, InstanceSnapshot, SubscriptionToken};
 use anyhow::Result;
 use async_trait::async_trait;
 use nacos_sdk::api::naming::{
@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// 构造 Nacos 客户端公共属性（`ClientProps`）并返回是否需要启用 HTTP 认证插件。
 pub fn build_nacos_client_props(
@@ -52,6 +54,14 @@ pub struct NacosDiscoveryClient {
     /// 回调按句柄身份存储:退订只注销匹配句柄的 listener,并发新订阅不受影响。
     /// 用 parking_lot Mutex(锁不跨 await,仅保护 HashMap 短暂读写)。
     subscribed: Mutex<HashMap<String, Vec<SubscribedListener>>>,
+    /// 客户端根停机令牌，统一取消所有 listener 异步分发协程
+    shutdown_token: CancellationToken,
+}
+
+impl Drop for NacosDiscoveryClient {
+    fn drop(&mut self) {
+        self.shutdown_token.cancel();
+    }
 }
 
 impl NacosDiscoveryClient {
@@ -87,6 +97,7 @@ impl NacosDiscoveryClient {
             group_name: group_name
                 .unwrap_or_else(|| galax_common::nacos::DEFAULT_GROUP.to_string()),
             subscribed: parking_lot::Mutex::new(HashMap::new()),
+            shutdown_token: CancellationToken::new(),
         })
     }
 }
@@ -101,8 +112,9 @@ impl DiscoveryClient for NacosDiscoveryClient {
         &self.id
     }
 
-    /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
+    /// 优雅释放:取消停机令牌并逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
     async fn dispose(&self) -> Result<()> {
+        self.shutdown_token.cancel();
         let subscribed = mem::take(&mut *self.subscribed.lock());
         if subscribed.is_empty() {
             return Ok(());
@@ -222,14 +234,15 @@ impl DiscoveryClient for NacosDiscoveryClient {
     async fn subscribe(
         &self,
         service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+        callback: DiscoveryCallback,
     ) -> Result<SubscriptionToken> {
         let token = SubscriptionToken::new();
-        let listener = Arc::new(NacosListener {
-            service_name: service_name.to_string(),
-            group_name: self.group_name.clone(),
+        let listener = Arc::new(NacosListener::spawn(
+            service_name.to_string(),
+            self.group_name.clone(),
             callback,
-        });
+            self.shutdown_token.child_token(),
+        ));
 
         let res = tokio::time::timeout(
             NACOS_OP_TIMEOUT,
@@ -254,6 +267,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
             }
             Ok(Err(e)) => Err(anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e)),
             Err(_) => {
+                listener.shutdown.cancel();
                 // 超时：SDK 内部可能已在后台建立连接，异步发送 unsubscribe 兜底清理孤儿 listener
                 let naming_service = self.naming_service.clone();
                 let s_name = service_name.to_string();
@@ -330,6 +344,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
             }
             Ok(result) => match result {
                 Ok(()) => {
+                    listener.shutdown.cancel();
                     log::info!(
                         "Nacos 源 [{}] 已取消服务 [{}] 的订阅",
                         self.id,
@@ -362,28 +377,69 @@ impl DiscoveryClient for NacosDiscoveryClient {
 struct NacosListener {
     service_name: String,
     group_name: String,
-    callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
+    pending: Arc<Mutex<Option<InstanceSnapshot>>>,
+    wake: Arc<Notify>,
+    shutdown: CancellationToken,
+}
+
+impl NacosListener {
+    fn spawn(
+        service_name: String,
+        group_name: String,
+        callback: DiscoveryCallback,
+        shutdown: CancellationToken,
+    ) -> Self {
+        let pending = Arc::new(Mutex::new(None::<InstanceSnapshot>));
+        let wake = Arc::new(Notify::new());
+
+        let task_pending = pending.clone();
+        let task_wake = wake.clone();
+        let task_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                let notified = task_wake.notified();
+                let batch = task_pending.lock().take();
+                match batch {
+                    Some(instances) => callback(instances),
+                    None => {
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = task_shutdown.cancelled() => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            service_name,
+            group_name,
+            pending,
+            wake,
+            shutdown,
+        }
+    }
 }
 
 impl NamingEventListener for NacosListener {
     fn event(&self, event: Arc<NamingChangeEvent>) {
-        // 注意:本回调在 SDK 事件线程同步执行,且会触发完整回调链
-        // (全量 clone 实例 + LB 整表重建),属高频热路径——
-        // 逐事件 info 日志会放大每笔变更的日志开销,降为 debug 级。
-        // 如需按服务合并/限流日志,应在 SDK 外层聚合,而非在此处。
+        // 仅在 SDK 事件线程做轻量映射与邮箱覆写，不阻塞 SDK 内部回调线程
         log::debug!(
             "接收到 Nacos 实例变更 Push 事件，服务: {:?}",
             event.service_name
         );
 
         let nacos_insts = event.instances.clone().unwrap_or_default();
-        let instances: Vec<ServiceInstance> = nacos_insts
+        let instances: InstanceSnapshot = nacos_insts
             .into_iter()
             .filter(|inst| inst.enabled && inst.healthy)
             .filter_map(|inst| map_nacos_instance(inst, &self.service_name, &self.group_name))
-            .collect();
+            .map(Arc::new)
+            .collect::<Vec<_>>()
+            .into();
 
-        (self.callback)(instances);
+        *self.pending.lock() = Some(instances);
+        self.wake.notify_one();
     }
 }
 

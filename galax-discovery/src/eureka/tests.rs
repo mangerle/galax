@@ -110,7 +110,7 @@ async fn test_subscribe_immediate_initial_callback() {
         .subscribe(
             "demo-service",
             Arc::new(move |insts| {
-                *received_clone.lock() = insts;
+                *received_clone.lock() = insts.iter().map(|i| (**i).clone()).collect();
             }),
         )
         .await
