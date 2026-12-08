@@ -97,7 +97,7 @@ async fn respond_mcp_short_circuit(
     headers: Option<HashMap<String, String>>,
 ) -> Result<bool> {
     let headers = mcp_cors_headers(headers);
-    ctx.short_circuited = true;
+    ctx.mark_short_circuit(status, Some("MCP"), None);
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
     record_request(ctx.route_id(), method, status);
@@ -386,7 +386,7 @@ impl McpControlPlane {
                 .await?;
         }
 
-        ctx.short_circuited = true;
+        ctx.mark_short_circuit(200, Some("MCP"), None);
 
         // SSE 长连接建立成功,手动计入请求指标(short_circuited 使 logging 跳过
         // REQUESTS 计数,不补记则连接建立完全不可见——监控双重盲区)。

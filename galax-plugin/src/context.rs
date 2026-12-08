@@ -167,4 +167,36 @@ impl GatewayCtx {
             .map(|r| r.id.as_str())
             .unwrap_or("unmatched")
     }
+
+    /// 统一标记当前请求已被网关或插件短路拦截，并同步记录响应状态码、
+    /// 拦截来源插件名与拦截原因。
+    ///
+    /// 提取为集中方法是为了从接口层面杜绝各短路或异常分支遗漏 `upstream_status`
+    /// 赋值，导致访问日志回退记录为 `200` 的口径失真问题。
+    pub fn mark_short_circuit(
+        &mut self,
+        status: u16,
+        plugin: Option<&str>,
+        reason: Option<String>,
+    ) {
+        self.short_circuited = true;
+        self.upstream_status = Some(status);
+        self.short_circuit_plugin = plugin.map(str::to_string);
+        self.short_circuit_reason = reason;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mark_short_circuit_sets_all_fields() {
+        let mut ctx = GatewayCtx::default();
+        ctx.mark_short_circuit(413, Some("BodySizeLimit"), Some("请求体超限".to_string()));
+        assert!(ctx.short_circuited);
+        assert_eq!(ctx.upstream_status, Some(413));
+        assert_eq!(ctx.short_circuit_plugin.as_deref(), Some("BodySizeLimit"));
+        assert_eq!(ctx.short_circuit_reason.as_deref(), Some("请求体超限"));
+    }
 }

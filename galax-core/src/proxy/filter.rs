@@ -101,15 +101,7 @@ impl Gateway {
                 Ok(pq) => pq,
                 Err(e) => {
                     log::warn!("路径规范化后解析 PathAndQuery 失败: {:?}", e);
-                    let err = GatewayErrorResponse::new_json(
-                        None,
-                        "Bad Request",
-                        "请求 URI 路径非法或无法规范化",
-                    );
-                    ctx.short_circuited = true;
-                    record_request("invalid_uri", session.req_header().method.as_str(), 400);
-                    let _ = respond_short_circuit(session, 400, &err, None).await;
-                    return Ok(true);
+                    return self.respond_invalid_uri(session, ctx).await;
                 }
             };
             parts.path_and_query = Some(pq);
@@ -117,15 +109,7 @@ impl Gateway {
                 Ok(u) => u,
                 Err(e) => {
                     log::warn!("路径规范化后重组 URI 失败: {:?}", e);
-                    let err = GatewayErrorResponse::new_json(
-                        None,
-                        "Bad Request",
-                        "请求 URI 路径非法或无法规范化",
-                    );
-                    ctx.short_circuited = true;
-                    record_request("invalid_uri", session.req_header().method.as_str(), 400);
-                    let _ = respond_short_circuit(session, 400, &err, None).await;
-                    return Ok(true);
+                    return self.respond_invalid_uri(session, ctx).await;
                 }
             };
             session.req_header_mut().set_uri(new_uri);
@@ -215,10 +199,11 @@ impl Gateway {
                 return if is_mcp {
                     let err =
                         GatewayErrorResponse::new_json(None, "Not Found", "MCP 聚合路由未注册");
-                    ctx.short_circuited = true;
-                    ctx.upstream_status = Some(404);
-                    ctx.short_circuit_plugin = Some("MCP".to_string());
-                    ctx.short_circuit_reason = Some("MCP 聚合路由未注册".to_string());
+                    ctx.mark_short_circuit(
+                        404,
+                        Some("MCP"),
+                        Some("MCP 聚合路由未注册".to_string()),
+                    );
                     // 与其余所有短路点一致:handle_logging 对 short_circuited
                     // 请求跳过 REQUESTS 计数,此处必须手动补记,否则这些请求
                     // 在 galax_requests_total 中完全不可见。
@@ -235,10 +220,11 @@ impl Gateway {
                     metrics::ROUTE_MATCH_FAILURES.inc();
                     let method = session.req_header().method.as_str();
                     record_request("unmatched", method, 404);
-                    ctx.short_circuited = true;
-                    ctx.upstream_status = Some(404);
-                    ctx.short_circuit_plugin = Some("Router".to_string());
-                    ctx.short_circuit_reason = Some(format!("未匹配到任何路由规则: {}", path));
+                    ctx.mark_short_circuit(
+                        404,
+                        Some("Router"),
+                        Some(format!("未匹配到任何路由规则: {}", path)),
+                    );
                     let err_json = GatewayErrorResponse::new_json(
                         None,
                         "Not Found",
@@ -305,13 +291,26 @@ impl Gateway {
 
         // MCP 路由:插件链之后进入协议适配(聚合入口/JSON-RPC 解析等)。
         // 普通路由到此结束。
-        if matches!(route.target, UpstreamTarget::Mcp)
-            && mcp::McpProtocolAdapter::handle_mcp_request(self, session, ctx).await?
-        {
-            return Ok(true);
-        }
+        Ok(matches!(route.target, UpstreamTarget::Mcp)
+            && mcp::McpProtocolAdapter::handle_mcp_request(self, session, ctx).await?)
+    }
 
-        Ok(false)
+    /// 统一返回 URI 规范化失败的 400 短路响应并同步短路上下文状态。
+    async fn respond_invalid_uri(
+        &self,
+        session: &mut Session,
+        ctx: &mut GatewayCtx,
+    ) -> pingora::Result<bool> {
+        let err =
+            GatewayErrorResponse::new_json(None, "Bad Request", "请求 URI 路径非法或无法规范化");
+        ctx.mark_short_circuit(
+            400,
+            Some("Router"),
+            Some("请求 URI 路径非法或无法规范化".to_string()),
+        );
+        record_request("invalid_uri", session.req_header().method.as_str(), 400);
+        let _ = respond_short_circuit(session, 400, &err, None).await;
+        Ok(true)
     }
 
     pub(crate) async fn run_request_plugins(
@@ -344,11 +343,8 @@ impl Gateway {
                         status,
                         reason_str
                     );
-                    ctx.short_circuit_plugin = Some(plugin.name().to_string());
-                    ctx.short_circuit_reason = reason;
-                    ctx.upstream_status = Some(status);
+                    ctx.mark_short_circuit(status, Some(plugin.name()), reason);
                     record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                    ctx.short_circuited = true;
                     // MCP 路由上的插件短路(如鉴权 401)同样附加 CORS 头:
                     // 短路路径不经 response_filter,CorsPlugin 执行不到,
                     // 浏览器 MCP 客户端读不到被拦响应(网络错误替代协议错误)。
@@ -375,10 +371,11 @@ impl Gateway {
                     let route_id = ctx.route_id();
                     let method = session.req_header().method.as_str();
                     record_request(route_id, method, 500);
-                    ctx.short_circuited = true;
-                    ctx.short_circuit_plugin = Some(plugin.name().to_string());
-                    ctx.short_circuit_reason = Some(format!("插件执行异常: {:?}", e));
-                    ctx.upstream_status = Some(500);
+                    ctx.mark_short_circuit(
+                        500,
+                        Some(plugin.name()),
+                        Some(format!("插件执行异常: {:?}", e)),
+                    );
                     let err_json = GatewayErrorResponse::new_json(
                         None,
                         "Internal Server Error",
@@ -460,9 +457,7 @@ impl Gateway {
                             headers,
                             reason,
                         }) => {
-                            ctx.short_circuited = true;
-                            ctx.short_circuit_plugin = Some(plugin.name().to_string());
-                            ctx.short_circuit_reason = reason;
+                            ctx.mark_short_circuit(status, Some(plugin.name()), reason);
                             // 与 request_filter 阶段短路一致:手动补记指标与请求计数
                             // (见 record_plugin_short_circuit 注释)。
                             record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
@@ -487,9 +482,11 @@ impl Gateway {
                                 plugin.name(),
                                 e
                             );
-                            ctx.short_circuited = true;
-                            ctx.short_circuit_plugin = Some(plugin.name().to_string());
-                            ctx.short_circuit_reason = Some(format!("请求体插件执行异常: {:?}", e));
+                            ctx.mark_short_circuit(
+                                500,
+                                Some(plugin.name()),
+                                Some(format!("请求体插件执行异常: {:?}", e)),
+                            );
                             record_plugin_short_circuit(ctx, session, plugin.as_ref(), 500);
                             let err_json = GatewayErrorResponse::new_json(
                                 None,
@@ -553,12 +550,10 @@ impl Gateway {
                         Ok(PluginAction::Continue) => {}
                         Ok(PluginAction::ShortCircuit { reason, .. }) => {
                             *body = None;
-                            ctx.short_circuited = true;
-                            ctx.response_body_truncated = true;
-                            ctx.short_circuit_plugin = Some(plugin.name().to_string());
-                            ctx.short_circuit_reason = reason;
                             // 响应体超限截断同样补记短路指标与请求计数(见 record_plugin_short_circuit)
                             let status = ctx.upstream_status.unwrap_or(502);
+                            ctx.mark_short_circuit(status, Some(plugin.name()), reason);
+                            ctx.response_body_truncated = true;
                             record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
                             // body 阶段短路是通用插件机制(任何插件都可在此短路),
                             // 日志带插件名与状态码,不再硬编码"响应体超过大小限制"
