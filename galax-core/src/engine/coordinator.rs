@@ -38,7 +38,7 @@ impl Gateway {
         service_id: &str,
         pairs: Vec<galax_mcp::openapi::ParsedToolPair>,
     ) -> bool {
-        let Ok(_guard) = self.state_mutex.try_lock() else {
+        let Ok(_guard) = self.control.state_mutex.try_lock() else {
             log::warn!(
                 "MCP 服务 [{}] 工具表更新被跳过:网关状态更新进行中",
                 service_id
@@ -75,16 +75,16 @@ impl Gateway {
     /// 返回 `Ok(())` 表示 state 已切换;`Err` 表示构建失败、旧 state 保留。
     pub async fn apply_dynamic(&self, config: DynamicConfig) -> Result<()> {
         let prefetched = prefetch_mcp_openapi(&config).await;
-        let _guard = self.state_mutex.lock().await;
-        let discovered = self.discovered_services.load_full();
+        let _guard = self.control.state_mutex.lock().await;
+        let discovered = self.control.discovered_services.load_full();
         let base_routes_count = config.routes.len();
         let config_arc = Arc::new(config);
         let (new_policies, hc_configs) = extract_lb_configs(&config_arc);
 
         let config_for_build = config_arc.clone();
-        let default_paths_owned = self.default_cert_paths.clone();
+        let default_paths_owned = self.control.default_cert_paths.clone();
         let discovered_for_build = discovered.clone();
-        let instance_cache = self.plugin_instance_cache.clone();
+        let instance_cache = self.control.plugin_instance_cache.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -128,7 +128,7 @@ impl Gateway {
 
     /// 锁外调用方使用的发现源同步入口:先拿 `state_mutex` 再执行 [`Self::sync_discovery_sources`]。
     pub async fn sync_discovery_sources_safe(&self) {
-        let _guard = self.state_mutex.lock().await;
+        let _guard = self.control.state_mutex.lock().await;
         self.sync_discovery_sources().await;
     }
 
@@ -139,7 +139,7 @@ impl Gateway {
         };
         let config = self.base_config.load_full();
         {
-            let last = self.last_synced_discovery.lock();
+            let last = self.control.last_synced_discovery.lock();
             if last
                 .as_ref()
                 .is_some_and(|prev| *prev == config.discovery_sources)
@@ -198,9 +198,9 @@ impl Gateway {
             }
         }
         if all_succeeded {
-            *self.last_synced_discovery.lock() = Some(config.discovery_sources.clone());
+            *self.control.last_synced_discovery.lock() = Some(config.discovery_sources.clone());
         } else {
-            *self.last_synced_discovery.lock() = None;
+            *self.control.last_synced_discovery.lock() = None;
         }
     }
 
@@ -219,8 +219,8 @@ impl Gateway {
         } else {
             PrefetchedOpenapi::new()
         };
-        let _guard = self.state_mutex.lock().await;
-        let discovered = self.discovered_services.load_full();
+        let _guard = self.control.state_mutex.lock().await;
+        let discovered = self.control.discovered_services.load_full();
         let base_routes_count = config.routes.len();
         let config_arc = Arc::new(config);
 
@@ -268,8 +268,8 @@ impl Gateway {
         let prev = self.state.load_full();
         let config_for_build = config_arc.clone();
         let discovered_for_build = discovered.clone();
-        let default_paths_owned = self.default_cert_paths.clone();
-        let instance_cache = self.plugin_instance_cache.clone();
+        let default_paths_owned = self.control.default_cert_paths.clone();
+        let instance_cache = self.control.plugin_instance_cache.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -347,7 +347,9 @@ impl Gateway {
         if need_route {
             let active_keys =
                 collect_active_plugin_keys(&config_arc.global_plugins, &new_state.route_registry);
-            self.plugin_instance_cache.cleanup_orphans(&active_keys);
+            self.control
+                .plugin_instance_cache
+                .cleanup_orphans(&active_keys);
         }
 
         self.apply_discovery_source_events(events).await;
@@ -413,7 +415,7 @@ impl Gateway {
             }
         }
         if had_discovery_event {
-            *self.last_synced_discovery.lock() =
+            *self.control.last_synced_discovery.lock() =
                 Some(self.base_config.load().discovery_sources.clone());
         }
     }
@@ -423,7 +425,7 @@ impl Gateway {
         let mut base_for_prefetch = self.base_config.load_full();
         let mcp_fingerprint = base_for_prefetch.mcp_services.clone();
         let cached = {
-            let cache = self.mcp_prefetch_cache.lock();
+            let cache = self.control.mcp_prefetch_cache.lock();
             match &*cache {
                 Some((prev_fp, prev)) if *prev_fp == mcp_fingerprint => Some(prev.clone()),
                 _ => None,
@@ -433,7 +435,8 @@ impl Gateway {
             Some(p) => p,
             None => {
                 let fresh = prefetch_mcp_openapi(&base_for_prefetch).await;
-                self.mcp_prefetch_cache
+                self.control
+                    .mcp_prefetch_cache
                     .lock()
                     .replace((mcp_fingerprint, fresh.clone()));
                 fresh
@@ -444,7 +447,7 @@ impl Gateway {
         let (_guard, base) = {
             let mut attempt = 0usize;
             loop {
-                let guard = self.state_mutex.lock().await;
+                let guard = self.control.state_mutex.lock().await;
                 let current_base = self.base_config.load_full();
                 let prefetch_snapshot: HashMap<&str, &galax_config::OpenapiConfig> =
                     base_for_prefetch
@@ -476,7 +479,10 @@ impl Gateway {
                 );
                 let fresh = prefetch_mcp_openapi(&current_base).await;
                 let fp = current_base.mcp_services.clone();
-                self.mcp_prefetch_cache.lock().replace((fp, fresh.clone()));
+                self.control
+                    .mcp_prefetch_cache
+                    .lock()
+                    .replace((fp, fresh.clone()));
                 base_for_prefetch = current_base;
                 prefetched = fresh;
             }
@@ -488,8 +494,8 @@ impl Gateway {
         let config_for_build = base;
         let services_for_build = services;
         let services_clone = services_for_build.clone();
-        let default_paths_owned = self.default_cert_paths.clone();
-        let instance_cache = self.plugin_instance_cache.clone();
+        let default_paths_owned = self.control.default_cert_paths.clone();
+        let instance_cache = self.control.plugin_instance_cache.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -519,7 +525,9 @@ impl Gateway {
             }
         };
 
-        self.discovered_services.store(Arc::new(services_for_build));
+        self.control
+            .discovered_services
+            .store(Arc::new(services_for_build));
         self.state.store(Arc::new(new_state));
 
         drop(_guard);
@@ -529,7 +537,10 @@ impl Gateway {
     }
 
     fn handle_rebuild_failure(&self, context: &str, err: &anyhow::Error) {
-        let prev = self.rebuild_fail_count.fetch_add(1, Ordering::Relaxed);
+        let prev = self
+            .control
+            .rebuild_fail_count
+            .fetch_add(1, Ordering::Relaxed);
         crate::metrics::CONFIG_REBUILD_FAILURES.inc();
         log::error!(
             "应用{}失败:重建 RouteRegistry 失败,保留旧状态(累计失败 {} -> {}): {:?}",
@@ -553,7 +564,9 @@ impl Gateway {
             let base = self.base_config.load();
             let active_keys =
                 collect_active_plugin_keys(&base.global_plugins, &state.route_registry);
-            self.plugin_instance_cache.cleanup_orphans(&active_keys);
+            self.control
+                .plugin_instance_cache
+                .cleanup_orphans(&active_keys);
         }
         log::info!(
             "配置热更新成功:路由总数 {}，base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条",

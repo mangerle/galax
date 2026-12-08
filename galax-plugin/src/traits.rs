@@ -192,7 +192,7 @@ pub trait GatewayPlugin: Send + Sync {
     }
 
     /// 5. 请求体过滤:对应 Pingora request_body_filter,逐块处理下游请求体。
-    /// 默认空实现(透传)。插件可累计 `ctx.request_body_bytes` 实现流式大小限制。
+    /// 默认空实现(透传)。插件可通过 `ctx.protocol_states` 累计请求级流式字节数实现大小限制。
     /// 返回 [`PluginAction::ShortCircuit`] 表示超限:网关丢弃后续块并终止请求。
     async fn request_body_filter(
         &self,

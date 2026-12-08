@@ -14,6 +14,35 @@ use std::sync::Arc;
 ///   (响应头已发,无法改状态码,仅能终止连接)。
 ///
 /// `max_request_size` / `max_response_size` 均可选,`None` 表示不限该方向。
+/// 请求级请求体/响应体累计字节数状态（存放于 `GatewayCtx::protocol_states` 按 `TypeId` 隔离）。
+#[derive(Default)]
+struct BodySizeState {
+    request_bytes: u64,
+    response_bytes: u64,
+}
+
+fn accumulate_body_bytes(ctx: &mut GatewayCtx, is_request: bool, chunk_len: usize) -> u64 {
+    let delta = chunk_len as u64;
+    if let Some(state) = ctx.get_state_mut::<BodySizeState>() {
+        if is_request {
+            state.request_bytes = state.request_bytes.saturating_add(delta);
+            state.request_bytes
+        } else {
+            state.response_bytes = state.response_bytes.saturating_add(delta);
+            state.response_bytes
+        }
+    } else {
+        let mut state = BodySizeState::default();
+        if is_request {
+            state.request_bytes = delta;
+        } else {
+            state.response_bytes = delta;
+        }
+        ctx.set_state(state);
+        delta
+    }
+}
+
 pub struct BodySizeLimitPlugin {
     max_request_size: Option<u64>,
     max_response_size: Option<u64>,
@@ -73,13 +102,16 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         if let Some(max) = self.max_request_size {
-            if let Some(b) = body {
-                ctx.request_body_bytes = ctx.request_body_bytes.saturating_add(b.len() as u64);
-            }
-            if ctx.request_body_bytes > max {
+            let total = match body {
+                Some(b) => accumulate_body_bytes(ctx, true, b.len()),
+                None => ctx
+                    .get_state::<BodySizeState>()
+                    .map_or(0, |s| s.request_bytes),
+            };
+            if total > max {
                 log::warn!(
                     "BodySizeLimit 插件拦截: 请求体累计 [{}] 字节超出限制 [{}] 字节(chunked 或伪造 Content-Length)",
-                    ctx.request_body_bytes,
+                    total,
                     max
                 );
                 return Ok(PluginAction::reject(
@@ -100,13 +132,16 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         if let Some(max) = self.max_response_size {
-            if let Some(b) = body {
-                ctx.response_body_bytes = ctx.response_body_bytes.saturating_add(b.len() as u64);
-            }
-            if ctx.response_body_bytes > max {
+            let total = match body {
+                Some(b) => accumulate_body_bytes(ctx, false, b.len()),
+                None => ctx
+                    .get_state::<BodySizeState>()
+                    .map_or(0, |s| s.response_bytes),
+            };
+            if total > max {
                 log::warn!(
                     "BodySizeLimit 插件拦截: 响应体累计 [{}] 字节超出限制 [{}] 字节,截断",
-                    ctx.response_body_bytes,
+                    total,
                     max
                 );
                 // 响应头已发出,无法改状态码;返回 ShortCircuit 让网关截断后续块并终止连接。
@@ -118,7 +153,7 @@ impl GatewayPlugin for BodySizeLimitPlugin {
                     headers: None,
                     reason: Some(format!(
                         "响应体累计大小 ({} 字节) 超出限制 ({} 字节)",
-                        ctx.response_body_bytes, max
+                        total, max
                     )),
                 });
             }

@@ -75,67 +75,35 @@ pub struct GatewayState {
     pub mcp_sse_endpoint_mode: galax_common::SseEndpointMode,
 }
 
-/// 网关运行时。
+/// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。
+pub struct ControlPlane {
+    pub(super) discovered_services: Arc<ArcSwap<HashSet<String>>>,
+    pub(super) last_synced_discovery: Arc<parking_lot::Mutex<Option<Vec<DiscoveryConfig>>>>,
+    pub(crate) state_mutex: Arc<tokio::sync::Mutex<()>>,
+    pub(super) rebuild_fail_count: Arc<AtomicU64>,
+    pub(super) ready: Arc<AtomicBool>,
+    pub config_store: Arc<RwLock<Option<Arc<dyn galax_config::ConfigStore>>>>,
+    pub config_store_notify: Arc<tokio::sync::Notify>,
+    pub(super) default_cert_paths: Option<(String, String)>,
+    pub(crate) mcp_prefetch_cache: Arc<parking_lot::Mutex<Option<builder::McpPrefetchEntry>>>,
+    pub(crate) plugin_instance_cache: PluginInstanceCache,
+}
+
+/// 网关运行时：由只读数据面 [`ProxyEngine`] 与控制面 [`ControlPlane`] 组合而成。
 #[derive(Clone)]
 pub struct Gateway {
-    /// 路由匹配 + 插件缓存的原子状态实体(热路径读)
-    pub state: Arc<ArcSwap<GatewayState>>,
+    /// 轻量化数据面代理引擎
+    pub engine: ProxyEngine,
+    /// 控制面协调状态
+    pub control: Arc<ControlPlane>,
+}
 
-    /// 负载均衡器注册表(管理所有微服务的懒加载 LB)
-    pub lb_registry: Arc<LoadBalancerRegistry>,
+impl std::ops::Deref for Gateway {
+    type Target = ProxyEngine;
 
-    /// MCP SSE 会话注册表
-    pub session_registry: Arc<galax_mcp::SessionRegistry>,
-
-    /// 当前生效的动态配置基线
-    pub(crate) base_config: Arc<ArcSwap<DynamicConfig>>,
-
-    /// 服务发现衍生的服务名集合
-    pub(super) discovered_services: Arc<ArcSwap<HashSet<String>>>,
-
-    /// 上次全量同步发现源时的配置快照(内容级 diff 用)。
-    pub(super) last_synced_discovery: Arc<parking_lot::Mutex<Option<Vec<DiscoveryConfig>>>>,
-
-    /// 串行化 (base_config, discovered_services, state) 的「读-建-写」临界区
-    pub(crate) state_mutex: Arc<tokio::sync::Mutex<()>>,
-
-    /// 重建失败的累计次数
-    pub(super) rebuild_fail_count: Arc<AtomicU64>,
-
-    /// 全局上游超时基线(connect/read/write/idle + TCP keepalive)
-    pub(crate) global_timeouts: GlobalTimeouts,
-
-    /// 网关就绪标志
-    ready: Arc<AtomicBool>,
-
-    /// 动态配置
-    pub config_store: Arc<RwLock<Option<Arc<dyn galax_config::ConfigStore>>>>,
-
-    /// 配置仓库就绪通知
-    pub config_store_notify: Arc<tokio::sync::Notify>,
-
-    /// 静态配置的默认证书路径 (cert_path, key_path)
-    pub(super) default_cert_paths: Option<(String, String)>,
-
-    /// Direct 路由域名解析并发 TTL 缓存(host:port → 解析结果)。
-    /// 基于 mini_moka 并发缓存: 各域名独立并发写入(彻底杜绝快照覆盖丢失更新)、
-    /// TinyLFU 驱逐策略淘汰冷条目, 正负缓存自动过期。见 peer.rs。
-    pub(crate) dns_cache: mini_moka::sync::Cache<String, crate::proxy::peer::DnsCacheEntry>,
-
-    /// MCP 远程 OpenAPI 预取缓存:(mcp_services 配置指纹 → 预取结果)。
-    /// `replace_discovered_services` 随发现变更(5s 轮询)高频触发,旧实现
-    /// 每次都并发重拉全部远程规范(单源 30s 超时,反复打被拉取方 spec 服务
-    /// 器);MCP 配置未变时复用上次预取结果,变化才重新拉取。
-    /// Arc 包裹以维持 Gateway 的 Clone derive(与 last_synced_discovery 一致);
-    /// guard 不得跨 await(parking_lot guard 非 Send,见调用处)。
-    pub(crate) mcp_prefetch_cache: Arc<parking_lot::Mutex<Option<builder::McpPrefetchEntry>>>,
-
-    /// 实例级插件缓存(按 scope:name:args 复用限流器/熔断器等有状态插件实例，
-    /// 隔离于单个 Gateway 实例，避免多网关并发时互相误清)。
-    pub(crate) plugin_instance_cache: PluginInstanceCache,
-
-    /// 全局根停机取消令牌，统一驱动长连接与后台任务优雅退场。
-    pub(crate) shutdown: CancellationToken,
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
 }
 
 impl Gateway {
@@ -152,7 +120,6 @@ impl Gateway {
             .as_ref()
             .map(|(c, k)| (c.as_str(), k.as_str()));
         let plugin_instance_cache = PluginInstanceCache::new();
-        // 初始构建无锁外预取(启动阶段,无并发更新),空表走现场拉取路径
         let (state, route_count) = try_build_state(
             &initial_config,
             &HashSet::new(),
@@ -168,81 +135,76 @@ impl Gateway {
             .time_to_live(Duration::from_secs(30))
             .build();
 
-        let gw = Self {
+        let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             lb_registry,
             session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
             base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
+            global_timeouts,
+            dns_cache,
+            shutdown: CancellationToken::new(),
+        };
+
+        let control = Arc::new(ControlPlane {
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
             last_synced_discovery: Arc::new(parking_lot::Mutex::new(None)),
             state_mutex: Arc::new(tokio::sync::Mutex::new(())),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
-            global_timeouts,
             ready: Arc::new(AtomicBool::new(false)),
             config_store: Arc::new(RwLock::new(None)),
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
-            dns_cache,
             mcp_prefetch_cache: Arc::new(parking_lot::Mutex::new(None)),
             plugin_instance_cache,
-            shutdown: CancellationToken::new(),
-        };
+        });
 
-        Ok(gw)
-    }
-
-    /// 获取网关根停机取消令牌的克隆句柄。
-    pub fn shutdown_token(&self) -> CancellationToken {
-        self.shutdown.clone()
+        Ok(Self { engine, control })
     }
 
     /// 构造仅包含数据面热路径句柄的轻量化 [`ProxyEngine`]。
     pub fn proxy_engine(&self) -> ProxyEngine {
-        ProxyEngine {
-            state: self.state.clone(),
-            lb_registry: self.lb_registry.clone(),
-            session_registry: self.session_registry.clone(),
-            base_config: self.base_config.clone(),
-            global_timeouts: self.global_timeouts.clone(),
-            dns_cache: self.dns_cache.clone(),
-            shutdown: self.shutdown.clone(),
-        }
+        self.engine.clone()
     }
 
     /// 触发全网关优雅停机（取消根停机令牌并清理 SSE 会话）。
     pub fn shutdown(&self) {
-        self.shutdown.cancel();
-        self.session_registry.shutdown();
+        self.engine.shutdown.cancel();
+        self.engine.session_registry.shutdown();
     }
 
     /// 读取 [`try_build_state`] 失败累计次数
     pub fn rebuild_fail_count(&self) -> u64 {
-        self.rebuild_fail_count.load(Ordering::Relaxed)
+        self.control.rebuild_fail_count.load(Ordering::Relaxed)
     }
 
     /// 标记网关已就绪
     pub fn mark_ready(&self) {
-        self.ready.store(true, Ordering::Relaxed);
+        self.control.ready.store(true, Ordering::Relaxed);
     }
 
     /// 网关是否就绪
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
+        self.control.ready.load(Ordering::Relaxed)
     }
 
     /// 当前生效路由总数
     pub fn route_count(&self) -> usize {
-        self.state.load().route_registry.routes().len()
+        self.engine.state.load().route_registry.routes().len()
     }
 
     /// 注册当前生效的动态配置
     pub fn set_config_store(&self, store: Arc<dyn galax_config::ConfigStore>) {
-        *self.config_store.write() = Some(store);
-        self.config_store_notify.notify_waiters();
+        *self.control.config_store.write() = Some(store);
+        self.control.config_store_notify.notify_waiters();
     }
 
     /// 获取当前生效的动态配置
     pub fn config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
-        self.config_store.read().clone()
+        self.control.config_store.read().clone()
+    }
+
+    /// 获取配置仓库就绪通知器
+    pub fn config_store_notify(&self) -> &tokio::sync::Notify {
+        &self.control.config_store_notify
     }
 }

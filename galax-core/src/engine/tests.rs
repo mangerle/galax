@@ -721,13 +721,15 @@ fn test_plugin_instance_cache_isolated_between_gateways() {
     )
     .unwrap();
 
-    assert_eq!(gw1.plugin_instance_cache.len(), 1);
-    assert_eq!(gw2.plugin_instance_cache.len(), 0);
+    assert_eq!(gw1.control.plugin_instance_cache.len(), 1);
+    assert_eq!(gw2.control.plugin_instance_cache.len(), 0);
 
     // gw2 清理空活跃集不得影响 gw1 的活跃插件实例
-    gw2.plugin_instance_cache.cleanup_orphans(&HashSet::new());
+    gw2.control
+        .plugin_instance_cache
+        .cleanup_orphans(&HashSet::new());
     assert_eq!(
-        gw1.plugin_instance_cache.len(),
+        gw1.control.plugin_instance_cache.len(),
         1,
         "gw2 的 GC 不得误删 gw1 的插件实例"
     );

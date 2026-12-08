@@ -510,7 +510,7 @@ impl pingora::services::Service for ConsoleService {
             // 只唤醒「调用之后创建」的等待 future。若先检查再创建 future,set_config_store
             // 恰好在检查返回 None 与 future 创建之间触发时,唤醒会丢失,console 在此
             // 永久挂起直至停机(Nacos 监听器 nacos.rs 已用同样的"先建 future 再检查"模式)。
-            let notified = self.gateway.config_store_notify.notified();
+            let notified = self.gateway.config_store_notify().notified();
             if let Some(s) = self.gateway.config_store() {
                 break s;
             }

@@ -77,12 +77,6 @@ pub struct GatewayCtx {
     /// 通用协议/流式插件扩展状态(如 MCP 传输状态、gRPC 状态、WafLite 缓冲、Compression 压缩器等)。
     /// 基于 TypeId 隔离各插件的私有上下文，支持多流式插件在同一请求链条中安全共存，彻底解决单槽覆盖缺陷。
     pub protocol_states: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-    /// 已读取的下游请求体字节数(请求级),供 body 大小限制插件在
-    /// [`request_body_filter`](GatewayPlugin::request_body_filter) 流式累计。
-    pub request_body_bytes: u64,
-    /// 已读取的上游响应体字节数(请求级),供 body 大小限制插件在
-    /// [`response_body_filter`](GatewayPlugin::response_body_filter) 流式累计。
-    pub response_body_bytes: u64,
 
     /// 路由内置 URI 改写(strip_prefix/strip_index)前的原始路径。
     /// 客户端签名/摘要类插件必须基于**客户端实际发送的路径**验签——网关内部
