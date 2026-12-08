@@ -21,13 +21,13 @@ mod mcp;
 #[cfg(test)]
 mod tests;
 
-pub use builder::{
-    PluginCache, PluginChain, build_plugin_cache, cleanup_orphan_plugins,
-    collect_active_plugin_keys,
-};
+pub use builder::{PluginCache, PluginChain, build_plugin_cache, collect_active_plugin_keys};
 pub use mcp::McpRefreshService;
 
-pub(crate) use builder::{PrefetchedOpenapi, try_build_state, try_rebuild_state_selective};
+pub(crate) use builder::{
+    PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, try_build_state,
+    try_rebuild_state_selective,
+};
 pub(crate) use mcp::prefetch_mcp_openapi;
 
 /// MCP 路由的统一 id:所有 mcp_services 共享一条 catch-all 路由。
@@ -45,6 +45,10 @@ pub struct GatewayState {
     /// `mcp_registry` 一并复用旧快照，保证 custom_paths 与 mcp_registry
     /// 永远取自同一状态快照。
     pub mcp_custom_paths: Arc<Vec<galax_mcp::McpCustomPath>>,
+    /// MCP 服务统一前缀(与 mcp_registry 同快照原子更新,避免与 base_config 撕裂)
+    pub mcp_path_prefix: String,
+    /// MCP SSE endpoint 事件格式(与 mcp_registry 同快照原子更新)
+    pub mcp_sse_endpoint_mode: galax_common::SseEndpointMode,
 }
 
 /// 网关运行时。
@@ -107,6 +111,10 @@ pub struct Gateway {
     /// Arc 包裹以维持 Gateway 的 Clone derive(与 last_synced_discovery 一致);
     /// guard 不得跨 await(parking_lot guard 非 Send,见调用处)。
     pub(crate) mcp_prefetch_cache: Arc<parking_lot::Mutex<Option<builder::McpPrefetchEntry>>>,
+
+    /// 实例级插件缓存(按 scope:name:args 复用限流器/熔断器等有状态插件实例，
+    /// 隔离于单个 Gateway 实例，避免多网关并发时互相误清)。
+    pub(crate) plugin_instance_cache: PluginInstanceCache,
 }
 
 impl Gateway {
@@ -122,12 +130,14 @@ impl Gateway {
         let default_paths = default_cert_paths
             .as_ref()
             .map(|(c, k)| (c.as_str(), k.as_str()));
+        let plugin_instance_cache = PluginInstanceCache::new();
         // 初始构建无锁外预取(启动阶段,无并发更新),空表走现场拉取路径
         let (state, route_count) = try_build_state(
             &initial_config,
             &HashSet::new(),
             default_paths,
             &PrefetchedOpenapi::new(),
+            &plugin_instance_cache,
         )?;
 
         crate::metrics::ROUTES_COUNT.set(route_count as i64);
@@ -153,6 +163,7 @@ impl Gateway {
             default_cert_paths,
             dns_cache,
             mcp_prefetch_cache: Arc::new(parking_lot::Mutex::new(None)),
+            plugin_instance_cache,
         };
 
         Ok(gw)
@@ -193,6 +204,8 @@ impl Gateway {
                     tls_cert_manager: current.tls_cert_manager.clone(),
                     mcp_registry: Arc::new(new_registry),
                     mcp_custom_paths: current.mcp_custom_paths.clone(),
+                    mcp_path_prefix: current.mcp_path_prefix.clone(),
+                    mcp_sse_endpoint_mode: current.mcp_sse_endpoint_mode,
                 })
             } else {
                 current.clone()
@@ -231,6 +244,7 @@ impl Gateway {
         let config_for_build = config_arc.clone();
         let default_paths_owned = self.default_cert_paths.clone();
         let discovered_for_build = discovered.clone();
+        let instance_cache = self.plugin_instance_cache.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -240,6 +254,7 @@ impl Gateway {
                 &discovered_for_build,
                 default_paths,
                 &prefetched,
+                &instance_cache,
             )
         })
         .await;
@@ -460,20 +475,22 @@ impl Gateway {
         let config_for_build = config_arc.clone();
         let discovered_for_build = discovered.clone();
         let default_paths_owned = self.default_cert_paths.clone();
+        let instance_cache = self.plugin_instance_cache.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
                 .map(|(c, k)| (c.as_str(), k.as_str()));
-            try_rebuild_state_selective(
-                &config_for_build,
-                &discovered_for_build,
-                default_paths,
-                &prev,
+            try_rebuild_state_selective(SelectiveRebuildParams {
+                base: &config_for_build,
+                discovered: &discovered_for_build,
+                default_cert_paths: default_paths,
+                prev: &prev,
                 need_route,
                 need_tls,
                 need_mcp,
-                &prefetched,
-            )
+                prefetched: &prefetched,
+                instance_cache: &instance_cache,
+            })
         })
         .await;
 
@@ -505,18 +522,15 @@ impl Gateway {
                 self.lb_registry.apply_health_check_configs(hc).await;
             }
         }
-        self.state.store(new_state.clone());
-
-        // FullReload 退化场景(MCP 全局变更、基线缺失首次恢复等)需全量同步发现源——
-        // FullReload 不含细粒度 DiscoverySource* 事件,apply_discovery_source_events
-        // 无法处理;细粒度 DiscoverySource* 事件由下方 apply_discovery_source_events 处理,
-        // 两条路径互补互斥。
+        // FullReload 退化场景需在 state.store 之前同步发现源，与 apply_dynamic 保持一致，
+        // 杜绝新路由短暂打到未注册发现源的 LB 返回 503。
         if events
             .iter()
             .any(|e| matches!(e, ConfigEvent::FullReload(_)))
         {
             self.sync_discovery_sources().await;
         }
+        self.state.store(new_state.clone());
 
         // 读-建-写与副作用收敛完成,释放串行锁
         drop(_guard);
@@ -548,7 +562,7 @@ impl Gateway {
         if need_route {
             let active_keys =
                 collect_active_plugin_keys(&config_arc.global_plugins, &new_state.route_registry);
-            cleanup_orphan_plugins(&active_keys);
+            self.plugin_instance_cache.cleanup_orphans(&active_keys);
         }
 
         self.apply_discovery_source_events(events).await;
@@ -560,9 +574,11 @@ impl Gateway {
     /// 构建在独立 task 中进行,完成后校验 base_config 版本,防止"构建期间配置已变"
     /// 导致过期客户端被注入。删除走 `remove_client` 的 await 路径(含 dispose)。
     async fn apply_discovery_source_events(&self, events: &[ConfigEvent]) {
+        let mut had_discovery_event = false;
         for event in events {
             match event {
                 ConfigEvent::DiscoverySourceUpserted(src) => {
+                    had_discovery_event = true;
                     if let Some(composite) = self.lb_registry.discovery_client() {
                         let composite = composite.clone();
                         let src = src.clone();
@@ -599,6 +615,7 @@ impl Gateway {
                     }
                 }
                 ConfigEvent::DiscoverySourceDeleted(id) => {
+                    had_discovery_event = true;
                     if let Some(composite) = self.lb_registry.discovery_client() {
                         let removed = composite.remove_client(id).await;
                         log::info!("发现源已删除 [id={}, removed={}]", id, removed);
@@ -606,6 +623,11 @@ impl Gateway {
                 }
                 _ => {}
             }
+        }
+        // 同步更新 last_synced_discovery 快照，防止后续 FullReload 对发现源 diff 产生误判
+        if had_discovery_event {
+            *self.last_synced_discovery.lock() =
+                Some(self.base_config.load().discovery_sources.clone());
         }
     }
 
@@ -695,6 +717,7 @@ impl Gateway {
         let services_for_build = services;
         let services_clone = services_for_build.clone();
         let default_paths_owned = self.default_cert_paths.clone();
+        let instance_cache = self.plugin_instance_cache.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -704,6 +727,7 @@ impl Gateway {
                 &services_clone,
                 default_paths,
                 &prefetched,
+                &instance_cache,
             )
         })
         .await;
@@ -758,7 +782,7 @@ impl Gateway {
             let base = self.base_config.load();
             let active_keys =
                 collect_active_plugin_keys(&base.global_plugins, &state.route_registry);
-            cleanup_orphan_plugins(&active_keys);
+            self.plugin_instance_cache.cleanup_orphans(&active_keys);
         }
         log::info!(
             "配置热更新成功:路由总数 {}，base 显式 {} 条, 自动发现服务共 {} 个, 实际生成兜底路由 {} 条",

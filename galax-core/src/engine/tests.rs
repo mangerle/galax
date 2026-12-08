@@ -686,19 +686,65 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         timeout: None,
     };
     let registry = RouteRegistry::new(vec![route]).unwrap();
-    let cache = build_plugin_cache(&registry, std::slice::from_ref(&global_plugin)).unwrap();
+    let instance_cache = PluginInstanceCache::new();
+    let cache = builder::build_plugin_cache_with_cache(
+        &registry,
+        std::slice::from_ref(&global_plugin),
+        &instance_cache,
+    )
+    .unwrap();
     assert_eq!(cache.len(), 1);
+    assert_eq!(instance_cache.len(), 2);
 
     // 收集活跃键
     let active_keys = collect_active_plugin_keys(&[global_plugin], &registry);
     assert_eq!(active_keys.len(), 2);
 
     // 差集 GC 清理不应误删活跃键
-    cleanup_orphan_plugins(&active_keys);
+    instance_cache.cleanup_orphans(&active_keys);
+    assert_eq!(instance_cache.len(), 2);
 
     // 如果新的活跃键集合为空，执行 GC 后应该回收孤儿
     let empty_keys = HashSet::new();
-    cleanup_orphan_plugins(&empty_keys);
+    instance_cache.cleanup_orphans(&empty_keys);
+    assert_eq!(instance_cache.len(), 0);
+}
+
+#[test]
+fn test_plugin_instance_cache_isolated_between_gateways() {
+    let mut cfg1 = DynamicConfig::default();
+    cfg1.global_plugins.push(PluginDefinition {
+        name: "Header".to_string(),
+        order: 1,
+        args: Some(serde_json::json!({
+            "rules": [{ "action": "add", "target": "request", "name": "X-G1", "value": "1" }]
+        })),
+    });
+    let gw1 = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        cfg1,
+        TimeoutConfig::default(),
+        None,
+    )
+    .unwrap();
+    let gw2 = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        DynamicConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(gw1.plugin_instance_cache.len(), 1);
+    assert_eq!(gw2.plugin_instance_cache.len(), 0);
+
+    // gw2 清理空活跃集不得影响 gw1 的活跃插件实例
+    gw2.plugin_instance_cache.cleanup_orphans(&HashSet::new());
+    assert_eq!(
+        gw1.plugin_instance_cache.len(),
+        1,
+        "gw2 的 GC 不得误删 gw1 的插件实例"
+    );
 }
 
 #[tokio::test]

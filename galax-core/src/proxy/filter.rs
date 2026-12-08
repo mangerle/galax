@@ -164,11 +164,10 @@ impl Gateway {
                 let mcp_nonempty = !state.mcp_registry.is_empty();
                 let req_path = session.req_header().uri.path();
                 let is_mcp = if mcp_nonempty {
-                    let prefix = self.base_config.load().mcp.path_prefix.clone();
                     !matches!(
                         galax_mcp::match_endpoint_custom(
                             req_path,
-                            &prefix,
+                            &state.mcp_path_prefix,
                             &state.mcp_custom_paths
                         ),
                         galax_mcp::EndpointMatch::NoMatch
