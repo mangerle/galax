@@ -27,6 +27,98 @@ fn default_100() -> usize {
     100 // 默认 100 倍
 }
 
+/// 超过该压缩体积阈值时将解压卸载到 `tokio::task::spawn_blocking`，避免阻塞事件循环。
+const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 16 * 1024;
+
+/// 解压失败分类：用于准确区分客户端格式错误（400）与体积/膨胀比超限（413）。
+enum DecompressError {
+    PayloadTooLarge(&'static str),
+    InvalidStream(&'static str),
+}
+
+impl DecompressError {
+    fn status_and_code(&self) -> (u16, &'static str, &'static str) {
+        match self {
+            Self::PayloadTooLarge(msg) => (413, "Payload Too Large", msg),
+            Self::InvalidStream(msg) => (400, "Bad Request", msg),
+        }
+    }
+}
+
+/// 统一的有界流式读取辅助函数：限制最大解压字节数与最大膨胀比，消除 Gzip/Brotli/Zstd 重复实现。
+fn read_bounded<R: Read>(
+    mut reader: R,
+    input_len: usize,
+    max_decompressed_size: usize,
+    max_decompression_ratio: usize,
+    stream_err: &'static str,
+) -> Result<Vec<u8>, DecompressError> {
+    let mut output = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut total_read: usize = 0;
+    let ratio_limit = input_len.saturating_mul(max_decompression_ratio);
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(output),
+            Ok(n) => {
+                total_read = total_read.saturating_add(n);
+                if total_read > max_decompressed_size {
+                    return Err(DecompressError::PayloadTooLarge(
+                        "解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)",
+                    ));
+                }
+                if total_read > ratio_limit {
+                    return Err(DecompressError::PayloadTooLarge(
+                        "解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)",
+                    ));
+                }
+                output.extend_from_slice(&buf[..n]);
+            }
+            Err(_) => return Err(DecompressError::InvalidStream(stream_err)),
+        }
+    }
+}
+
+/// 纯函数执行解压与安全校验（可安全移入 `spawn_blocking`）。
+fn decompress_bytes(
+    algo: DecompressAlgo,
+    input: &[u8],
+    max_decompressed_size: usize,
+    max_decompression_ratio: usize,
+) -> Result<Vec<u8>, DecompressError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    match algo {
+        DecompressAlgo::Gzip => read_bounded(
+            GzDecoder::new(input),
+            input.len(),
+            max_decompressed_size,
+            max_decompression_ratio,
+            "Gzip 解压解析失败，可能并非合法的 gzip 数据流",
+        ),
+        DecompressAlgo::Brotli => read_bounded(
+            brotli::Decompressor::new(input, 4096),
+            input.len(),
+            max_decompressed_size,
+            max_decompression_ratio,
+            "Brotli 解压解析失败，可能并非合法的 br 数据流",
+        ),
+        DecompressAlgo::Zstd => {
+            let decoder = zstd::Decoder::new(input)
+                .map_err(|_| DecompressError::InvalidStream("Zstd 解压器初始化失败"))?;
+            read_bounded(
+                decoder,
+                input.len(),
+                max_decompressed_size,
+                max_decompression_ratio,
+                "Zstd 解压解析失败，可能并非合法的 zstd 数据流",
+            )
+        }
+    }
+}
+
 /// 支持的解压算法
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum DecompressAlgo {
@@ -94,101 +186,17 @@ impl RequestDecompressionPlugin {
     }
 
     /// 执行解压并进行安全校验
+    #[cfg(test)]
     fn decompress(&self, algo: DecompressAlgo, input: &[u8]) -> Result<Vec<u8>, &'static str> {
-        if input.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut output = Vec::new();
-
-        match algo {
-            DecompressAlgo::Gzip => {
-                let mut decoder = GzDecoder::new(input);
-                let mut buf = [0u8; 8192];
-                let mut total_read = 0;
-
-                loop {
-                    match decoder.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            total_read += n;
-                            if total_read > self.max_decompressed_size {
-                                return Err(
-                                    "解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)",
-                                );
-                            }
-                            if total_read > input.len().saturating_mul(self.max_decompression_ratio)
-                            {
-                                return Err(
-                                    "解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)",
-                                );
-                            }
-                            output.extend_from_slice(&buf[..n]);
-                        }
-                        Err(_) => return Err("Gzip 解压解析失败，可能并非合法的 gzip 数据流"),
-                    }
-                }
-            }
-            DecompressAlgo::Brotli => {
-                let mut decoder = brotli::Decompressor::new(input, 4096);
-                let mut buf = [0u8; 8192];
-                let mut total_read = 0;
-
-                loop {
-                    match decoder.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            total_read += n;
-                            if total_read > self.max_decompressed_size {
-                                return Err(
-                                    "解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)",
-                                );
-                            }
-                            if total_read > input.len().saturating_mul(self.max_decompression_ratio)
-                            {
-                                return Err(
-                                    "解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)",
-                                );
-                            }
-                            output.extend_from_slice(&buf[..n]);
-                        }
-                        Err(_) => return Err("Brotli 解压解析失败，可能并非合法的 br 数据流"),
-                    }
-                }
-            }
-            DecompressAlgo::Zstd => {
-                let mut decoder = match zstd::Decoder::new(input) {
-                    Ok(d) => d,
-                    Err(_) => return Err("Zstd 解压器初始化失败"),
-                };
-                let mut buf = [0u8; 8192];
-                let mut total_read = 0;
-
-                loop {
-                    match decoder.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            total_read += n;
-                            if total_read > self.max_decompressed_size {
-                                return Err(
-                                    "解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)",
-                                );
-                            }
-                            if total_read > input.len().saturating_mul(self.max_decompression_ratio)
-                            {
-                                return Err(
-                                    "解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)",
-                                );
-                            }
-                            output.extend_from_slice(&buf[..n]);
-                        }
-                        Err(_) => return Err("Zstd 解压解析失败，可能并非合法的 zstd 数据流"),
-                    }
-                }
-            }
-        }
-
-        Ok(output)
+        decompress_bytes(
+            algo,
+            input,
+            self.max_decompressed_size,
+            self.max_decompression_ratio,
+        )
+        .map_err(|e| match e {
+            DecompressError::PayloadTooLarge(msg) | DecompressError::InvalidStream(msg) => msg,
+        })
     }
 }
 
@@ -298,28 +306,40 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                 })
             }
             BufferResult::Completed(compressed_bytes) => {
-                match self.decompress(state.algo, &compressed_bytes) {
+                let algo = state.algo;
+                let compressed_len = compressed_bytes.len();
+                let max_size = self.max_decompressed_size;
+                let max_ratio = self.max_decompression_ratio;
+
+                let result = if compressed_len > DECOMPRESS_OFFLOAD_THRESHOLD {
+                    tokio::task::spawn_blocking(move || {
+                        decompress_bytes(algo, &compressed_bytes, max_size, max_ratio)
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("解压阻塞任务 join 失败: {e}"))?
+                } else {
+                    decompress_bytes(algo, &compressed_bytes, max_size, max_ratio)
+                };
+
+                match result {
                     Ok(decompressed) => {
                         log::debug!(
                             "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
-                            state.algo,
-                            compressed_bytes.len(),
+                            algo,
+                            compressed_len,
                             decompressed.len()
                         );
                         *body = Some(Bytes::from(decompressed));
                     }
-                    Err(err_msg) => {
+                    Err(err) => {
+                        let (status, error_code, err_msg) = err.status_and_code();
                         log::warn!("RequestDecompression: 解压拦截: {}", err_msg);
-                        let err_json = serde_json::json!({
-                            "code": 413,
-                            "message": err_msg
-                        });
-                        return Ok(PluginAction::ShortCircuit {
-                            status: 413,
-                            body: Bytes::from(err_json.to_string()),
-                            headers: None,
-                            reason: Some(format!("请求体解压失败: {}", err_msg)),
-                        });
+                        return Ok(PluginAction::reject_with_reason(
+                            status,
+                            error_code,
+                            err_msg,
+                            format!("请求体解压失败: {}", err_msg),
+                        ));
                     }
                 }
                 Ok(PluginAction::Continue)

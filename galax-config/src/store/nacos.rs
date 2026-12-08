@@ -208,12 +208,14 @@ impl NacosConfigStore {
 impl ConfigStore for NacosConfigStore {
     async fn load_config(&self) -> Result<DynamicConfig> {
         let content = self.fetch_content().await?;
-        parse_dynamic_config(&content).with_context(|| {
-            format!(
-                "从 Nacos 加载配置失败(data_id={}, group={})",
-                self.data_id, self.group
-            )
+        let data_id = self.data_id.clone();
+        let group = self.group.clone();
+        tokio::task::spawn_blocking(move || {
+            parse_dynamic_config(&content)
+                .with_context(|| format!("从 Nacos 加载配置失败(data_id={data_id}, group={group})"))
         })
+        .await
+        .context("读取 Nacos 配置解析任务 join 失败")?
     }
 
     async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {

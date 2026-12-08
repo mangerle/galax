@@ -91,29 +91,43 @@ impl DiscoveryClient for NacosDiscoveryClient {
             self.id,
             subscribed.len()
         );
+        let mut tasks = Vec::new();
         for (service_name, listeners) in subscribed {
             for (_, listener) in listeners {
-                if let Err(e) = tokio::time::timeout(
-                    NACOS_OP_TIMEOUT,
-                    self.naming_service.unsubscribe(
-                        service_name.clone(),
-                        Some(self.group_name.clone()),
-                        Vec::new(),
-                        listener,
-                    ),
-                )
-                .await
-                {
-                    log::warn!(
-                        "Nacos 源 [{}] 取消订阅 [{}] 超时({:?}),服务端不可达: {:?}",
-                        self.id,
-                        service_name,
+                let naming = self.naming_service.clone();
+                let group = Some(self.group_name.clone());
+                let id = self.id.clone();
+                let service_name = service_name.clone();
+                tasks.push(async move {
+                    match tokio::time::timeout(
                         NACOS_OP_TIMEOUT,
-                        e
-                    );
-                }
+                        naming.unsubscribe(service_name.clone(), group, Vec::new(), listener),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            log::warn!(
+                                "Nacos 源 [{}] 取消订阅 [{}] 返回错误: {:?}",
+                                id,
+                                service_name,
+                                e
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "Nacos 源 [{}] 取消订阅 [{}] 超时({:?}),服务端不可达: {:?}",
+                                id,
+                                service_name,
+                                NACOS_OP_TIMEOUT,
+                                e
+                            );
+                        }
+                    }
+                });
             }
         }
+        futures::future::join_all(tasks).await;
         Ok(())
     }
 

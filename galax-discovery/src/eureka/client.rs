@@ -219,21 +219,34 @@ impl EurekaDiscoveryClient {
                 req = req.header("Authorization", &auth_header);
             }
 
-            let res = tokio::task::spawn_blocking(move || -> Result<String> {
+            type EurekaAppsResult = (Option<String>, HashMap<String, Vec<ServiceInstance>>);
+            let res = tokio::task::spawn_blocking(move || -> Result<EurekaAppsResult> {
+                const MAX_EUREKA_BODY_BYTES: usize = 10 * 1024 * 1024;
                 let resp = req
                     .call()
                     .map_err(|e| anyhow::anyhow!("HTTP 请求失败: {:?}", e))?;
-                let mut reader = resp.into_body().into_reader().take(10 * 1024 * 1024 + 1);
-                let mut text = String::new();
+                let mut reader = resp
+                    .into_body()
+                    .into_reader()
+                    .take(MAX_EUREKA_BODY_BYTES as u64 + 1);
+                let mut bytes = Vec::new();
                 reader
-                    .read_to_string(&mut text)
+                    .read_to_end(&mut bytes)
                     .map_err(|e| anyhow::anyhow!("读取 Eureka 响应失败: {:?}", e))?;
-                Ok(text)
+                if bytes.len() > MAX_EUREKA_BODY_BYTES {
+                    anyhow::bail!(
+                        "Eureka 响应体超过 {} 字节上限,已拒绝解析",
+                        MAX_EUREKA_BODY_BYTES
+                    );
+                }
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| anyhow::anyhow!("Eureka 响应非合法 UTF-8: {e}"))?;
+                parse_eureka_json(text)
             })
             .await;
 
             match res {
-                Ok(Ok(text)) => {
+                Ok(Ok((hash, map))) => {
                     if offset > 0 {
                         active_url_index.store(idx, Ordering::Relaxed);
                         log::info!(
@@ -242,16 +255,10 @@ impl EurekaDiscoveryClient {
                             idx
                         );
                     }
-                    match parse_eureka_json(&text) {
-                        Ok((hash, map)) => return Ok((hash, map)),
-                        Err(e) => {
-                            last_err =
-                                anyhow::anyhow!("解析 Eureka URL [{}] 响应失败: {:?}", url, e);
-                        }
-                    }
+                    return Ok((hash, map));
                 }
                 Ok(Err(e)) => {
-                    last_err = anyhow::anyhow!("请求 Eureka URL [{}] 失败: {:?}", url, e);
+                    last_err = anyhow::anyhow!("请求或解析 Eureka URL [{}] 失败: {:?}", url, e);
                 }
                 Err(e) => {
                     last_err = anyhow::anyhow!("执行 Eureka HTTP 任务异常: {:?}", e);

@@ -322,20 +322,38 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
     async fn get_services(&self) -> Result<Vec<String>> {
         let clients = self.clients.load_full();
+        if clients.is_empty() {
+            return Ok(Vec::new());
+        }
+        let futures: Vec<_> = clients
+            .iter()
+            .cloned()
+            .map(|client| async move {
+                let id = client.client_id().to_string();
+                let outcome =
+                    match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.get_services()).await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(anyhow::anyhow!(
+                            "拉取服务列表超时({:?})",
+                            INSTANCE_FETCH_TIMEOUT
+                        )),
+                    };
+                (id, outcome)
+            })
+            .collect();
+        let results = futures::future::join_all(futures).await;
+
         let mut all_services = HashSet::new();
         let mut errors: Vec<String> = Vec::new();
-        for client in clients.iter() {
-            match client.get_services().await {
+        for (id, outcome) in results {
+            match outcome {
                 Ok(services) => {
                     all_services.extend(services);
                 }
                 Err(e) => {
-                    log::warn!(
-                        "服务发现客户端 [id={}] 获取服务列表失败: {:?}",
-                        client.client_id(),
-                        e
-                    );
-                    errors.push(format!("{}: {:?}", client.client_id(), e));
+                    log::warn!("服务发现客户端 [id={}] 获取服务列表失败: {:?}", id, e);
+                    errors.push(format!("{}: {:?}", id, e));
                 }
             }
         }
@@ -350,13 +368,28 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
     async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
         let clients = self.clients.load_full();
+        if clients.is_empty() {
+            return Ok(Vec::new());
+        }
+        let futures: Vec<_> = clients
+            .iter()
+            .cloned()
+            .map(|client| async move {
+                let name = client.client_name().to_string();
+                let outcome =
+                    tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.get_services()).await;
+                (name, outcome)
+            })
+            .collect();
+        let results = futures::future::join_all(futures).await;
+
         let mut seen = HashSet::new();
         let mut result = Vec::new();
-        for client in clients.iter() {
-            if let Ok(services) = client.get_services().await {
+        for (client_name, outcome) in results {
+            if let Ok(Ok(services)) = outcome {
                 for svc in services {
                     if seen.insert(svc.clone()) {
-                        result.push((svc, client.client_name().to_string()));
+                        result.push((svc, client_name.clone()));
                     }
                 }
             }
@@ -467,6 +500,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     .get_mut(service_name)
                     .and_then(|v| v.pop())
                 {
+                    old.cancelled.store(false, Ordering::Release);
                     map.insert(service_name.to_string(), old);
                 }
             }
