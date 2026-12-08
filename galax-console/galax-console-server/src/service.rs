@@ -384,6 +384,7 @@ async fn start_console_server(
     gateway: Arc<Gateway>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
+    shutdown_token: tokio_util::sync::CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     register_process_collector();
     let lb_registry = gateway.lb_registry.clone();
@@ -421,15 +422,29 @@ async fn start_console_server(
             let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
                 .await
                 .map_err(|e| format!("加载控制台 TLS 证书失败(cert={cert}): {e}"))?;
+            let handle = axum_server::Handle::new();
+            let handle_clone = handle.clone();
+            let token_clone = shutdown_token.clone();
+            let watch_task = tokio::spawn(async move {
+                token_clone.cancelled().await;
+                handle_clone.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+            });
             log::info!("控制台服务已成功启动，正在监听地址: https://{}", addr);
-            axum_server::bind_rustls(addr.parse()?, tls_config)
+            let res = axum_server::bind_rustls(addr.parse()?, tls_config)
+                .handle(handle)
                 .serve(make_svc)
-                .await?;
+                .await;
+            watch_task.abort();
+            res?;
         }
         _ => {
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             log::info!("控制台服务已成功启动，正在监听地址: http://{}", addr);
-            axum::serve(listener, make_svc).await?;
+            axum::serve(listener, make_svc)
+                .with_graceful_shutdown(async move {
+                    shutdown_token.cancelled().await;
+                })
+                .await?;
         }
     }
     Ok(())
@@ -516,6 +531,7 @@ impl pingora::services::Service for ConsoleService {
                     self.gateway.clone(),
                     self.tls_cert.clone(),
                     self.tls_key.clone(),
+                    self.gateway.shutdown_token(),
                 ) => {
                     match res {
                         Ok(()) => {
@@ -529,7 +545,8 @@ impl pingora::services::Service for ConsoleService {
                     }
                 }
                 _ = shutdown.changed() => {
-                    log::info!("控制台服务收到优雅停机信号，正在退出");
+                    log::info!("控制台服务收到优雅停机信号，触发全网关取消并退出");
+                    self.gateway.shutdown();
                     break;
                 }
             };

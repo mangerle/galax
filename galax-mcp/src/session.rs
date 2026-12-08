@@ -8,6 +8,7 @@
 use dashmap::DashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// SSE 事件:按 session_id 过滤,推送到对应 SSE 流。
 #[derive(Debug, Clone)]
@@ -106,6 +107,8 @@ pub struct SessionRegistry {
     /// 会话创建互斥:上限检查与插入原子化(check-then-act),
     /// 消除并发建连时 `len() >= MAX` 检查与 `insert` 之间的窗口。
     create_lock: Arc<parking_lot::Mutex<()>>,
+    /// 根停机取消令牌:网关停机时触发所有 forwarder 任务优雅退出。
+    shutdown: CancellationToken,
 }
 
 /// 单个会话的通道对:入站发送端(POST/响应推送) + 出站发送端(SSE GET 持有其接收端)。
@@ -118,6 +121,14 @@ struct SessionChannels {
     in_tx: mpsc::Sender<SseEvent>,
     out_tx: mpsc::Sender<SseEvent>,
     generation: u64,
+    /// 绑定生命周期的 forwarder 后台任务句柄，Drop 时自动中止防孤儿泄漏
+    forwarder: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SessionChannels {
+    fn drop(&mut self) {
+        self.forwarder.abort();
+    }
 }
 
 /// SSE 会话数上限:防恶意建连制造内存/task 泄漏型 DoS(设计文档 §10.3)。
@@ -129,7 +140,14 @@ impl SessionRegistry {
         Self {
             sessions: Arc::new(DashMap::new()),
             create_lock: Arc::new(parking_lot::Mutex::new(())),
+            shutdown: CancellationToken::new(),
         }
+    }
+
+    /// 触发全量停机：取消所有会话的 forwarder 后台任务并清空活跃会话表。
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+        self.sessions.clear();
     }
 
     /// 创建新会话,返回 `(session_id, 出站接收端)`。
@@ -151,10 +169,18 @@ impl SessionRegistry {
         let (out_tx, out_rx) = mpsc::channel::<SseEvent>(256);
         let sessions = self.sessions.clone();
         let forwarder_id = session_id.clone();
-        tokio::spawn(async move {
+        let shutdown = self.shutdown.clone();
+        let forwarder = tokio::spawn(async move {
             // forwarder 每轮从注册表读取当前出站发送端:重连接管(take_out_rx
-            // 换出出站通道)后事件立即流向新连接;注册表条目已删除则结束。
-            while let Some(event) = in_rx.recv().await {
+            // 换出出站通道)后事件立即流向新连接;注册表条目已删除或收到停机信号则结束。
+            loop {
+                let event = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    maybe_ev = in_rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
                 let Some((generation, out_tx)) = sessions
                     .get(&forwarder_id)
                     .map(|e| (e.value().generation, e.value().out_tx.clone()))
@@ -184,6 +210,7 @@ impl SessionRegistry {
                 in_tx,
                 out_tx,
                 generation: 0,
+                forwarder,
             },
         );
         Some((session_id, out_rx))

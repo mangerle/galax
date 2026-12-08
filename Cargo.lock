@@ -1552,6 +1552,7 @@ dependencies = [
  "serde_yaml",
  "sysinfo",
  "tokio",
+ "tokio-util",
  "tower-http 0.5.2",
  "tracing",
  "uuid",
@@ -1587,6 +1588,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "ureq",
  "url",
  "uuid",
@@ -1649,6 +1651,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

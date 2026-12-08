@@ -195,6 +195,7 @@ impl Service for ConfigStoreService {
                                             )) => {}
                                             _ = shutdown.changed() => {
                                                 log::info!("动态配置服务重试等待期间收到停机信号，正在退出");
+                                                self.gateway.shutdown();
                                                 break None;
                                             }
                                         }
@@ -234,7 +235,8 @@ impl Service for ConfigStoreService {
                     }
                 }
                 _ = shutdown.changed() => {
-                    log::info!("配置监听服务收到优雅停机信号，正在退出");
+                    log::info!("配置监听服务收到优雅停机信号，触发全网关取消并退出");
+                    self.gateway.shutdown();
                     break;
                 }
             }

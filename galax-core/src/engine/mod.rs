@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use galax_common::{DiscoveryConfig, TimeoutConfig};
 use galax_config::{ConfigEvent, DynamicConfig};
@@ -115,6 +116,9 @@ pub struct Gateway {
     /// 实例级插件缓存(按 scope:name:args 复用限流器/熔断器等有状态插件实例，
     /// 隔离于单个 Gateway 实例，避免多网关并发时互相误清)。
     pub(crate) plugin_instance_cache: PluginInstanceCache,
+
+    /// 全局根停机取消令牌，统一驱动长连接与后台任务优雅退场。
+    pub(crate) shutdown: CancellationToken,
 }
 
 impl Gateway {
@@ -164,9 +168,21 @@ impl Gateway {
             dns_cache,
             mcp_prefetch_cache: Arc::new(parking_lot::Mutex::new(None)),
             plugin_instance_cache,
+            shutdown: CancellationToken::new(),
         };
 
         Ok(gw)
+    }
+
+    /// 获取网关根停机取消令牌的克隆句柄。
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// 触发全网关优雅停机（取消根停机令牌并清理 SSE 会话）。
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+        self.session_registry.shutdown();
     }
 
     /// 更新单个 MCP 服务的工具列表并重建 state

@@ -8,6 +8,7 @@ use pingora::Result;
 use pingora::proxy::Session;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// JSON-RPC 方法白名单:仅这些方法按原样作为 Prometheus 标签,未知方法归并为 "other",
 /// 防止客户端在请求体中构造任意 method 字符串导致指标基数无限膨胀。
@@ -177,8 +178,16 @@ impl McpControlPlane {
                     .await
             }
             (http::Method::GET, galax_mcp::EndpointMatch::Sse { .. }) => {
-                Self::handle_sse_get(session, ctx, &session_registry, &prefix, mode, service_name)
-                    .await
+                Self::handle_sse_get(
+                    session,
+                    ctx,
+                    &session_registry,
+                    &prefix,
+                    mode,
+                    service_name,
+                    gateway.shutdown_token(),
+                )
+                .await
             }
             (http::Method::POST, galax_mcp::EndpointMatch::Sse { .. })
             | (http::Method::POST, galax_mcp::EndpointMatch::Messages { .. }) => {
@@ -320,6 +329,7 @@ impl McpControlPlane {
         prefix: &str,
         mode: galax_mcp::SseEndpointMode,
         service_name: Option<String>,
+        shutdown: CancellationToken,
     ) -> Result<bool> {
         // 2024-11-05 SSE 规范:客户端断线重连时携带 ?session_id= 复用既有会话,
         // 服务端应复用其事件通道而非重新分配(否则重连后已推送事件与后续
@@ -398,6 +408,10 @@ impl McpControlPlane {
 
         loop {
             tokio::select! {
+                _ = shutdown.cancelled() => {
+                    log::info!("MCP SSE 长连接收到网关停机信号，优雅关闭 [session={}]", session_id);
+                    break;
+                }
                 ev = rx.recv() => {
                     match ev {
                         Some(ev) => {

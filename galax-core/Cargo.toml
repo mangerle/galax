@@ -12,6 +12,7 @@ homepage.workspace = true
 pingora = { workspace = true }
 openssl = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
