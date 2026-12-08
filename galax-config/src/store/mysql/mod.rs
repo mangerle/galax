@@ -19,6 +19,8 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -244,6 +246,103 @@ impl MysqlConfigStore {
         .context("获取 config_meta 全局行锁失败(请确认已执行初始化脚本 docs/sql/mysql.sql)")?;
         Ok(())
     }
+
+    /// 在统一 [`QUERY_TIMEOUT`] 保护下执行行级写事务：
+    /// 开启事务 -> 获取 `config_meta` 全局行锁 -> 执行业务闭包 -> 若 `changed` 为真则递增版本号 -> 提交事务。
+    ///
+    /// 提取统一事务模板不仅消除了 15 个行级 CRUD 方法的重复样板，更从结构上保证
+    /// 每一条 MySQL 写路径都受 `QUERY_TIMEOUT` 保护，杜绝后续新增方法遗漏超时。
+    async fn with_write_tx<T, F>(&self, op: F) -> Result<T>
+    where
+        F: for<'t> FnOnce(
+            &'t mut Transaction<'_, MySql>,
+        ) -> Pin<Box<dyn Future<Output = Result<(T, bool)>> + Send + 't>>,
+    {
+        let pool = &self.pool;
+        tx_timeout(async move {
+            let mut tx = pool.begin().await.context("开启配置写事务失败")?;
+            Self::lock_config_meta(&mut tx).await?;
+            let (res, changed) = op(&mut tx).await?;
+            if changed {
+                Self::bump_version(&mut tx).await?;
+            }
+            tx.commit().await.context("提交配置写事务失败")?;
+            Ok::<T, anyhow::Error>(res)
+        })
+        .await
+    }
+
+    /// 行级写入 MCP 服务时的跨实体与路径冲突校验（与全量 `validate_mcp` 对齐）。
+    async fn validate_mcp_cross_entities(
+        service: &McpServiceConfig,
+        tx: &mut Transaction<'_, MySql>,
+    ) -> Result<()> {
+        let path_prefix: String =
+            sqlx::query_scalar::<_, String>("SELECT path_prefix FROM mcp_global WHERE id = 1")
+                .fetch_optional(&mut **tx)
+                .await
+                .context("查询 mcp_global 失败")?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "mcp_global 单行记录(id=1)不存在,请执行初始化脚本 docs/sql/mysql.sql"
+                    )
+                })?;
+        validate_mcp_entity(service, &path_prefix)?;
+        if let Some(upstream) = &service.upstream {
+            if upstream.starts_with("mcp://") {
+                anyhow::bail!(
+                    "MCP 服务 [{}] 的 upstream [{}] 不能使用 mcp:// scheme，仅支持 lb:// 前缀或裸服务名",
+                    service.id,
+                    upstream
+                );
+            }
+            let svc_name = galax_common::mcp::strip_upstream_prefix(upstream);
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM services WHERE name = ?)")
+                    .bind(svc_name)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .context("查询 services 存在性失败")?;
+            if !exists {
+                anyhow::bail!(
+                    "MCP 服务 [{}] 的 upstream [{}] 未在 services 段声明(剥前缀后为 [{}])",
+                    service.id,
+                    upstream,
+                    svc_name
+                );
+            }
+        }
+        if let Some(bp) = &service.base_path {
+            let bp_trimmed = bp.trim_end_matches('/');
+            if !bp_trimmed.is_empty() {
+                galax_common::config::validate_mcp_base_path_against_prefix(
+                    &service.id,
+                    bp_trimmed,
+                    &path_prefix,
+                )?;
+                let others: Vec<(String, Option<String>)> =
+                    sqlx::query_as("SELECT id, base_path FROM mcp_services WHERE id <> ?")
+                        .bind(&service.id)
+                        .fetch_all(&mut **tx)
+                        .await
+                        .context("查询既有 mcp_services 的 base_path 失败")?;
+                for (id_j, bp_j) in others {
+                    if let Some(bp_j) = bp_j {
+                        let bp_j_trimmed = bp_j.trim_end_matches('/');
+                        if !bp_j_trimmed.is_empty() {
+                            galax_common::config::validate_mcp_base_path_pair(
+                                &service.id,
+                                bp_trimmed,
+                                &id_j,
+                                bp_j_trimmed,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -287,10 +386,12 @@ impl ConfigStore for MysqlConfigStore {
                 // 初始版本读取:失败不再静默吞掉——以 -1 起步会让首次成功轮询
                 // 误判「版本变更」触发一次全量重载(重复但无害),真正的隐患是
                 // 失败原因无日志可查;显式记录,便于启动期 DB 抖动排障。
-                let mut local_version: i64 = match sqlx::query_scalar::<_, i64>(
-                    "SELECT version FROM config_meta WHERE meta_key = 'global'",
+                let mut local_version: i64 = match tx_timeout(
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT version FROM config_meta WHERE meta_key = 'global'",
+                    )
+                    .fetch_optional(&pool),
                 )
-                .fetch_optional(&pool)
                 .await
                 {
                     Ok(Some(v)) => v,
@@ -424,283 +525,205 @@ impl ConfigStore for MysqlConfigStore {
         Ok(self.event_tx.subscribe())
     }
 
-    // ==================== 行级 CRUD(无发事件依赖) ====================
+    // ==================== 行级 CRUD(统一经 with_write_tx 纳入 QUERY_TIMEOUT 保护) ====================
 
     async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
         validate_route_entity(&route)?;
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let is_new = Self::upsert_route_inner(&route, &mut tx).await?;
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(is_new)
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let is_new = Self::upsert_route_inner(&route, tx).await?;
+                Ok((is_new, true))
+            })
+        })
+        .await
     }
 
     async fn delete_route(&self, id: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let deleted = Self::delete_route_inner(id, &mut tx).await?;
-        if !deleted {
-            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
-            tx.commit().await.context("提交配置写事务失败")?;
-            return Ok(());
-        }
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(())
+        let id = id.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_route_inner(&id, tx).await?;
+                Ok(((), deleted))
+            })
+        })
+        .await
     }
 
     async fn update_route_with(&self, id: &str, modify: RouteModify<'_>) -> Result<bool> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let Some(row) = sqlx::query_as::<_, rows::RouteRow>(
-            "SELECT id, uri, `order`, predicates, plugins, strip_prefix, strip_index, timeout
-             FROM routes WHERE id = ? FOR UPDATE",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .with_context(|| format!("锁定路由 [{}] 失败", id))?
-        else {
-            // 未命中也显式提交(只读事务):与 delete 族 7 处「未命中也显式提交」
-            // 约定一致,不依赖 Drop 隐式回滚
+        let pool = &self.pool;
+        tx_timeout(async move {
+            let mut tx = pool.begin().await.context("开启配置写事务失败")?;
+            Self::lock_config_meta(&mut tx).await?;
+            let Some(row) = sqlx::query_as::<_, rows::RouteRow>(
+                "SELECT id, uri, `order`, predicates, plugins, strip_prefix, strip_index, timeout
+                 FROM routes WHERE id = ? FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .with_context(|| format!("锁定路由 [{}] 失败", id))?
+            else {
+                tx.commit().await.context("提交配置写事务失败")?;
+                return Ok::<bool, anyhow::Error>(false);
+            };
+            let mut route = row.into_def()?;
+            modify(&mut route).context("修改路由失败")?;
+            validate_route_entity(&route)?;
+            if route.id != id {
+                anyhow::bail!("路由 id 不可修改(禁止重命名): {} -> {}", id, route.id);
+            }
+            Self::upsert_route_inner(&route, &mut tx).await?;
+            Self::bump_version(&mut tx).await?;
             tx.commit().await.context("提交配置写事务失败")?;
-            return Ok(false);
-        };
-        let mut route = row.into_def()?;
-        modify(&mut route).context("修改路由失败")?;
-        validate_route_entity(&route)?;
-        // 路由 id(= 路由名称)是主键,不可变更:修改闭包若改了 id,下面的 upsert 会
-        // 按新 id INSERT 出一条新行(重命名变复制),或静默覆盖另一条同名路由,
-        // 旧行原样残留——与 File 后端原位替换语义分叉。存储层硬性拒绝。
-        if route.id != id {
-            anyhow::bail!("路由 id 不可修改(禁止重命名): {} -> {}", id, route.id);
-        }
-        Self::upsert_route_inner(&route, &mut tx).await?;
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(true)
+            Ok(true)
+        })
+        .await
     }
 
     async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> Result<bool> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let is_new = Self::upsert_plugin_inner("global_plugins", &plugin, &mut tx).await?;
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(is_new)
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let is_new = Self::upsert_plugin_inner("global_plugins", &plugin, tx).await?;
+                Ok((is_new, true))
+            })
+        })
+        .await
     }
 
     async fn delete_global_plugin(&self, name: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let deleted = Self::delete_plugin_inner("global_plugins", name, &mut tx).await?;
-        if !deleted {
-            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
-            tx.commit().await.context("提交配置写事务失败")?;
-            return Ok(());
-        }
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(())
+        let name = name.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_plugin_inner("global_plugins", &name, tx).await?;
+                Ok(((), deleted))
+            })
+        })
+        .await
     }
 
     async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool> {
         validate_service_entity(&name, &service)?;
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let is_new = Self::upsert_service_inner(&name, &service, &mut tx).await?;
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(is_new)
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let is_new = Self::upsert_service_inner(&name, &service, tx).await?;
+                Ok((is_new, true))
+            })
+        })
+        .await
     }
 
     async fn delete_service(&self, name: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        // 悬空引用检查:行级删除不走全量 validate,若被 mcp_services 的 upstream
-        // 引用(裸名或 lb:// 前缀)却删除,该 MCP 服务 tools/call 将全部运行时失败。
-        let referenced: Vec<String> = sqlx::query_scalar::<_, String>(
-            "SELECT upstream FROM mcp_services WHERE upstream IS NOT NULL",
-        )
-        .fetch_all(&mut *tx)
+        let name = name.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                // 悬空引用检查:若被 mcp_services 的 upstream 引用则拒绝删除
+                let referenced: Vec<String> = sqlx::query_scalar::<_, String>(
+                    "SELECT upstream FROM mcp_services WHERE upstream IS NOT NULL",
+                )
+                .fetch_all(&mut **tx)
+                .await
+                .context("查询 mcp_services 的 upstream 引用失败")?;
+                if referenced
+                    .iter()
+                    .any(|u| galax_common::mcp::strip_upstream_prefix(u) == name)
+                {
+                    return Err(anyhow::anyhow!(
+                        "服务 [{name}] 仍被 MCP 服务的 upstream 引用,请先解除引用再删除"
+                    ));
+                }
+                let deleted = Self::delete_service_inner(&name, tx).await?;
+                Ok(((), deleted))
+            })
+        })
         .await
-        .context("查询 mcp_services 的 upstream 引用失败")?;
-        if referenced
-            .iter()
-            .any(|u| galax_common::mcp::strip_upstream_prefix(u) == name)
-        {
-            return Err(anyhow::anyhow!(
-                "服务 [{name}] 仍被 MCP 服务的 upstream 引用,请先解除引用再删除"
-            ));
-        }
-        let deleted = Self::delete_service_inner(name, &mut tx).await?;
-        if !deleted {
-            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
-            tx.commit().await.context("提交配置写事务失败")?;
-            return Ok(());
-        }
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(())
     }
 
     async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool> {
         validate_certificate_entity(&cert)?;
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let is_new = Self::upsert_certificate_inner(&cert, &mut tx).await?;
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(is_new)
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let is_new = Self::upsert_certificate_inner(&cert, tx).await?;
+                Ok((is_new, true))
+            })
+        })
+        .await
     }
 
     async fn delete_certificate(&self, id: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let deleted = Self::delete_certificate_inner(id, &mut tx).await?;
-        if !deleted {
-            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
-            tx.commit().await.context("提交配置写事务失败")?;
-            return Ok(());
-        }
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(())
+        let id = id.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_certificate_inner(&id, tx).await?;
+                Ok(((), deleted))
+            })
+        })
+        .await
     }
 
     async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool> {
         validate_domain_entity(&domain)?;
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let is_new = Self::upsert_domain_inner(&domain, &mut tx).await?;
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(is_new)
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let is_new = Self::upsert_domain_inner(&domain, tx).await?;
+                Ok((is_new, true))
+            })
+        })
+        .await
     }
 
     async fn delete_domain(&self, host: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let deleted = Self::delete_domain_inner(host, &mut tx).await?;
-        if !deleted {
-            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
-            tx.commit().await.context("提交配置写事务失败")?;
-            return Ok(());
-        }
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(())
+        let host = host.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_domain_inner(&host, tx).await?;
+                Ok(((), deleted))
+            })
+        })
+        .await
     }
 
     async fn upsert_mcp_service(&self, service: McpServiceConfig) -> Result<bool> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let path_prefix: String =
-            sqlx::query_scalar::<_, String>("SELECT path_prefix FROM mcp_global WHERE id = 1")
-                .fetch_optional(&mut *tx)
-                .await
-                .context("查询 mcp_global 失败")?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "mcp_global 单行记录(id=1)不存在,请执行初始化脚本 docs/sql/mysql.sql"
-                    )
-                })?;
-        validate_mcp_entity(&service, &path_prefix)?;
-        // 跨实体校验(全量路径由 validate_mcp 执行,行级路径补齐,防止制造
-        // File/Nacos 后端根本存不进去的非法配置):
-        // 1. upstream 剥前缀后必须在 services 表存在
-        if let Some(upstream) = &service.upstream {
-            let svc_name = galax_common::mcp::strip_upstream_prefix(upstream);
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM services WHERE name = ?)")
-                    .bind(svc_name)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .context("查询 services 存在性失败")?;
-            if !exists {
-                anyhow::bail!(
-                    "MCP 服务 [{}] 的 upstream [{}] 未在 services 段声明(剥前缀后为 [{}])",
-                    service.id,
-                    upstream,
-                    svc_name
-                );
-            }
-        }
-        // 2. base_path 与 path_prefix、表中其他行冲突检测
-        if let Some(bp) = &service.base_path {
-            let bp_trimmed = bp.trim_end_matches('/');
-            if !bp_trimmed.is_empty() {
-                galax_common::config::validate_mcp_base_path_against_prefix(
-                    &service.id,
-                    bp_trimmed,
-                    &path_prefix,
-                )?;
-                let others: Vec<(String, Option<String>)> =
-                    sqlx::query_as("SELECT id, base_path FROM mcp_services WHERE id <> ?")
-                        .bind(&service.id)
-                        .fetch_all(&mut *tx)
-                        .await
-                        .context("查询既有 mcp_services 的 base_path 失败")?;
-                for (id_j, bp_j) in others {
-                    if let Some(bp_j) = bp_j {
-                        let bp_j_trimmed = bp_j.trim_end_matches('/');
-                        if !bp_j_trimmed.is_empty() {
-                            galax_common::config::validate_mcp_base_path_pair(
-                                &service.id,
-                                bp_trimmed,
-                                &id_j,
-                                bp_j_trimmed,
-                            )?;
-                        }
-                    }
-                }
-            }
-        }
-        let is_new = Self::upsert_mcp_service_inner(&service, &mut tx).await?;
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(is_new)
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                Self::validate_mcp_cross_entities(&service, tx).await?;
+                let is_new = Self::upsert_mcp_service_inner(&service, tx).await?;
+                Ok((is_new, true))
+            })
+        })
+        .await
     }
 
     async fn delete_mcp_service(&self, id: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let deleted = Self::delete_mcp_service_inner(id, &mut tx).await?;
-        if !deleted {
-            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
-            tx.commit().await.context("提交配置写事务失败")?;
-            return Ok(());
-        }
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(())
+        let id = id.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_mcp_service_inner(&id, tx).await?;
+                Ok(((), deleted))
+            })
+        })
+        .await
     }
 
     async fn upsert_discovery_source(&self, source: DiscoveryConfig) -> Result<bool> {
-        // 实体级校验:旧实现零校验,空 id 源可经行级 API 持久化(空串 PK 第二次
-        // 写入走 ON DUPLICATE KEY UPDATE 静默覆盖首行),违反全量路径不变量。
         galax_common::config::validate_discovery_source_entity(&source)?;
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let is_new = Self::upsert_discovery_source_inner(&source, &mut tx).await?;
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(is_new)
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let is_new = Self::upsert_discovery_source_inner(&source, tx).await?;
+                Ok((is_new, true))
+            })
+        })
+        .await
     }
 
     async fn delete_discovery_source(&self, id: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await.context("开启配置写事务失败")?;
-        Self::lock_config_meta(&mut tx).await?;
-        let deleted = Self::delete_discovery_source_inner(id, &mut tx).await?;
-        if !deleted {
-            // 未命中也显式提交(只读事务):与命中分支对称,不依赖 Drop 隐式回滚
-            tx.commit().await.context("提交配置写事务失败")?;
-            return Ok(());
-        }
-        Self::bump_version(&mut tx).await?;
-        tx.commit().await.context("提交配置写事务失败")?;
-        Ok(())
+        let id = id.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_discovery_source_inner(&id, tx).await?;
+                Ok(((), deleted))
+            })
+        })
+        .await
     }
 
     // upsert_user / delete_user 不覆写:用户管理为低频操作,统一走 trait 默认实现
