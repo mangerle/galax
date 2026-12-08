@@ -91,14 +91,16 @@ impl McpProtocolAdapter {
 
     /// 响应体缓冲累积与双侧上限截断处理 (§3.12)。
     pub fn handle_response_body_filter(state: &mut McpCtx, body: &Option<Bytes>, limit: usize) {
-        if let Some(chunk) = body {
-            if !state.body_truncated {
-                if state.upstream_body.len() + chunk.len() > limit {
-                    state.body_truncated = true;
-                    log::warn!("MCP 上游响应体已超过 Limit ({} 字节),触发截断", limit);
-                } else {
-                    state.upstream_body.extend_from_slice(chunk);
-                }
+        if let Some(chunk) = body
+            && !state.body_truncated
+        {
+            if state.upstream_body.len().saturating_add(chunk.len()) > limit {
+                state.body_truncated = true;
+                // 触发截断后立即释放已缓冲的堆内存，后续不会再用于响应改写
+                state.upstream_body = Vec::new();
+                log::warn!("MCP 上游响应体已超过 Limit ({} 字节),触发截断", limit);
+            } else {
+                state.upstream_body.extend_from_slice(chunk);
             }
         }
     }
@@ -118,6 +120,28 @@ mod tests {
         let mut header = pingora::http::ResponseHeader::build(200, Some(10)).unwrap();
         McpProtocolAdapter::handle_response_filter(&state, &mut header);
         assert_eq!(header.status, 200);
+    }
+
+    #[test]
+    fn test_handle_response_body_filter_truncates_and_frees_buffer() {
+        let mut state = McpCtx::default();
+        McpProtocolAdapter::handle_response_body_filter(
+            &mut state,
+            &Some(Bytes::from_static(b"12345")),
+            8,
+        );
+        assert!(!state.body_truncated);
+        assert_eq!(state.upstream_body.len(), 5);
+
+        // 追加后超出 limit=8：应置位 truncated 并释放已缓冲堆内存
+        McpProtocolAdapter::handle_response_body_filter(
+            &mut state,
+            &Some(Bytes::from_static(b"6789")),
+            8,
+        );
+        assert!(state.body_truncated);
+        assert!(state.upstream_body.is_empty());
+        assert_eq!(state.upstream_body.capacity(), 0);
     }
 
     #[test]

@@ -617,6 +617,19 @@ impl McpControlPlane {
         }
     }
 
+    /// 统一返回 MCP 请求体超限的 413 JSON-RPC 响应并短路。
+    async fn reject_payload_too_large(session: &mut Session, ctx: &mut GatewayCtx) -> Result<()> {
+        let err_resp = galax_mcp::JsonRpcError::new(
+            None,
+            galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
+            "MCP 请求体超过 10MB 大小上限,触发防 DoS 熔断",
+        );
+        let body = serde_json::to_string(&err_resp).unwrap_or_default();
+        // 负载过大是 413 Payload Too Large 而非 400:HTTP 语义与 MCP 客户端识别都更准确。
+        respond_mcp_short_circuit(session, ctx, 413, &body, None).await?;
+        Ok(())
+    }
+
     /// 读取并解析 JSON-RPC 请求体 (带 10MB 请求尺寸防护上限与 Batch 显式拒绝)
     async fn read_jsonrpc(
         session: &mut Session,
@@ -624,28 +637,36 @@ impl McpControlPlane {
         service_name: Option<String>,
         session_id: Option<String>,
     ) -> Result<Option<(galax_mcp::JsonRpcRequest, galax_mcp::McpCtx)>> {
+        let max_body_size: usize = 10 * 1024 * 1024; // 10MB 请求体防 DoS 熔断 (§3.12)
+
+        // 前置检查 Content-Length：已知超限时直接 413 拒绝，无需开启 retry_buffering 或读取流
+        if let Some(content_len) = session
+            .req_header()
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && content_len > max_body_size
+        {
+            Self::reject_payload_too_large(session, ctx).await?;
+            return Ok(None);
+        }
+
         // 必须在读取前开启 retry buffer:JSON-RPC 解析需要在 request_filter 阶段
         // 全量读取请求体,而 pingora 转发阶段的 request_body_filter(改写体注入点)
         // 只能拿到 retry buffer 捕获的 body。不开则 Forward 路径上游收到
         // Content-Length: N 却 0 字节请求体,必现 504(见 forward_with_body_guard)。
         session.enable_retry_buffering();
         let mut raw_body = Vec::new();
-        let max_body_size = 10 * 1024 * 1024; // 10MB 请求体防 DoS 熔断 (§3.12)
 
         while let Some(chunk) = session.read_request_body().await? {
-            raw_body.extend_from_slice(&chunk);
-            if raw_body.len() > max_body_size {
-                let err_resp = galax_mcp::JsonRpcError::new(
-                    None,
-                    galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
-                    "MCP 请求体超过 10MB 大小上限,触发防 DoS 熔断",
-                );
-                let body = serde_json::to_string(&err_resp).unwrap_or_default();
-                // 负载过大是 413 Payload Too Large 而非 400:HTTP 语义与 MCP
-                // 客户端识别都更准确(400 会让客户端误以为格式错误而重试)。
-                respond_mcp_short_circuit(session, ctx, 413, &body, None).await?;
+            // 先检查后扩展（饱和加法防溢出），避免单个超大 chunk 先落内存再拒绝
+            if raw_body.len().saturating_add(chunk.len()) > max_body_size {
+                drop(raw_body);
+                Self::reject_payload_too_large(session, ctx).await?;
                 return Ok(None);
             }
+            raw_body.extend_from_slice(&chunk);
         }
 
         if raw_body.is_empty() {
