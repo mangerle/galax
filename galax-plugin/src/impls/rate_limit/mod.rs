@@ -224,26 +224,23 @@ impl RateLimitPlugin {
         if excess == 0 {
             return;
         }
-        // 收集 (key, last_access) 候选并按 last_access 升序取最旧的 excess 个淘汰。
-        // 需 owned key:DashMap 移除须在释放只读借用之后。1 次/秒的频率下
-        // 全量收集 + 排序的开销可接受。
+        // 收集 (key, last_access) 候选并按 last_access 线性选择最旧的 excess 个淘汰 (O(N))，
+        // 避免全表排序的 O(N log N) 开销。需 owned key: DashMap 移除须在释放只读借用之后。
         let mut candidates: Vec<(String, Instant)> = self
             .entries
             .iter()
             .map(|e| (e.key().clone(), e.value().last_access))
             .collect();
-        candidates.sort_unstable_by_key(|(_, t)| *t);
-        let to_evict: Vec<String> = candidates
-            .into_iter()
-            .take(excess)
-            .map(|(k, _)| k)
-            .collect();
-        for k in &to_evict {
-            self.entries.remove(k);
+        let evict_count = excess.min(candidates.len());
+        if evict_count > 0 && evict_count < candidates.len() {
+            candidates.select_nth_unstable_by_key(evict_count - 1, |(_, t)| *t);
+        }
+        for (k, _) in candidates.into_iter().take(evict_count) {
+            self.entries.remove(&k);
         }
         log::info!(
             "限流插件 DashMap 触发 LRU 硬淘汰:淘汰 {} 个 key(超上限 {} 个),当前 {} 个",
-            to_evict.len(),
+            evict_count,
             excess,
             self.entries.len()
         );

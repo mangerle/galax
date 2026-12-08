@@ -664,7 +664,7 @@ impl Gateway {
         // (5s 轮询)并发重拉全部远程规范,反复打被拉取方 spec 服务器。
         // 缓存读写与 await 分开:parking_lot guard 非 Send,跨 await 会破坏
         // 本 future 的 Send 性(见 start_service 的编译错误)。
-        let base_for_prefetch = self.base_config.load_full();
+        let mut base_for_prefetch = self.base_config.load_full();
         let mcp_fingerprint = base_for_prefetch.mcp_services.clone();
         let cached = {
             let cache = self.mcp_prefetch_cache.lock();
@@ -684,47 +684,49 @@ impl Gateway {
             }
         };
 
-        let _guard = self.state_mutex.lock().await;
-        let base = self.base_config.load_full();
-        // 预取快照与锁内 base 的一致性校验:预取在锁外耗时(最长 30s),
-        // 期间 apply_dynamic/apply_config_events 可能完成一次配置更新——
-        // 同 id 远程服务的 URL/include/exclude 已变时,消费旧快照的解析
-        // 结果会让工具表使用过期数据(自愈要等一轮刷新);新增的远程服务
-        // id 不在预取表,构建会走锁内现场拉取(让「持锁 N×30s」在竞态窗口
-        // 回归)。剔除配置已变的 id,构建回退现场拉取(罕见窗口,正确性
-        // 优先;apply_dynamic/apply_config_events 预取与构建用同一 config
-        // 对象,无此窗口)。预建 id→openapi 索引,避免每次发现变更(频繁)
-        // 在锁内做 O(N²) 线性查找。
-        let prefetch_snapshot: HashMap<&str, &galax_config::OpenapiConfig> = base_for_prefetch
-            .mcp_services
-            .iter()
-            .map(|s| (s.id.as_str(), &s.openapi))
-            .collect();
-        for svc in &base.mcp_services {
-            if !svc.enabled {
-                continue;
-            }
-            match prefetch_snapshot.get(svc.id.as_str()) {
-                Some(prev) if *prev == &svc.openapi => {}
-                Some(_) => {
-                    // 配置已变:剔除过期预取结果,构建回退锁内现场拉取
-                    if prefetched.remove(&svc.id).is_some() {
+        // 冲突检测：若锁外预取期间 base_config 的 mcp_services 发生变更，立即释放锁后
+        // 重新预取，避免持有 state_mutex 期间执行 30s 同步 OpenAPI 网络拉取。
+        const MAX_PREFETCH_RETRIES: usize = 2;
+        let (_guard, base) = {
+            let mut attempt = 0usize;
+            loop {
+                let guard = self.state_mutex.lock().await;
+                let current_base = self.base_config.load_full();
+                let prefetch_snapshot: HashMap<&str, &galax_config::OpenapiConfig> =
+                    base_for_prefetch
+                        .mcp_services
+                        .iter()
+                        .map(|s| (s.id.as_str(), &s.openapi))
+                        .collect();
+                let stale = current_base
+                    .mcp_services
+                    .iter()
+                    .filter(|svc| svc.enabled)
+                    .any(|svc| match prefetch_snapshot.get(svc.id.as_str()) {
+                        Some(prev) => *prev != &svc.openapi,
+                        None => true,
+                    });
+                if !stale || attempt >= MAX_PREFETCH_RETRIES {
+                    if stale {
                         log::warn!(
-                            "MCP 服务 [{}] 的 OpenAPI 配置在预取期间已变更,丢弃过期预取结果,锁内现场拉取",
-                            svc.id
+                            "MCP OpenAPI 配置在连续 {} 轮预取窗口内持续变化，回退按最新快照局部构建",
+                            MAX_PREFETCH_RETRIES
                         );
                     }
+                    break (guard, current_base);
                 }
-                None => {
-                    // 预取快照中不存在(新增服务):预取表里本就没有该 id,
-                    // 构建将锁内现场拉取——显式告警便于排查持锁窗口
-                    log::warn!(
-                        "MCP 服务 [{}] 为预取后新增,锁内现场拉取其 OpenAPI 规范",
-                        svc.id
-                    );
-                }
+                attempt += 1;
+                drop(guard);
+                log::info!(
+                    "检测到发现更新预取窗口期间 MCP 配置发生变更，释放锁并重新预取 OpenAPI (第 {attempt} 次)"
+                );
+                let fresh = prefetch_mcp_openapi(&current_base).await;
+                let fp = current_base.mcp_services.clone();
+                self.mcp_prefetch_cache.lock().replace((fp, fresh.clone()));
+                base_for_prefetch = current_base;
+                prefetched = fresh;
             }
-        }
+        };
         drop(base_for_prefetch);
         let base_routes_count = base.routes.len();
         let discovered_count = services.len();

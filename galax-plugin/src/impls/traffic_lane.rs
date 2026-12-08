@@ -43,8 +43,14 @@ pub struct LaneRule {
 }
 
 impl LaneRule {
-    /// 评估请求是否命中此染色规则
+    /// 评估请求是否命中此染色规则（独立调用入口，兼容单测）
     pub fn matches(&self, session: &Session) -> bool {
+        let mut parsed = ParsedRequestContext::new();
+        self.matches_with_ctx(session, &mut parsed)
+    }
+
+    /// 评估请求是否命中此染色规则，复用单请求级 Query/Cookie 懒解析缓存
+    fn matches_with_ctx(&self, session: &Session, parsed: &mut ParsedRequestContext) -> bool {
         let req_header = session.req_header();
 
         // 1. 请求头匹配
@@ -60,18 +66,9 @@ impl LaneRule {
             }
         }
 
-        // 2. Query 参数匹配
+        // 2. Query 参数匹配（使用请求级缓存）
         if !self.query.is_empty() {
-            let uri = &req_header.uri;
-            let query_map: HashMap<String, String> = uri
-                .query()
-                .map(|q| {
-                    url::form_urlencoded::parse(q.as_bytes())
-                        .into_owned()
-                        .collect()
-                })
-                .unwrap_or_default();
-
+            let query_map = parsed.query_map(req_header);
             for (query_key, matcher) in &self.query {
                 let matched = query_map
                     .get(query_key)
@@ -83,9 +80,9 @@ impl LaneRule {
             }
         }
 
-        // 3. Cookie 匹配
+        // 3. Cookie 匹配（使用请求级缓存，兼容 HTTP/2 多 Cookie 头）
         if !self.cookies.is_empty() {
-            let cookie_map = parse_cookies(req_header);
+            let cookie_map = parsed.cookie_map(req_header);
             for (cookie_key, matcher) in &self.cookies {
                 let matched = cookie_map
                     .get(cookie_key)
@@ -115,18 +112,49 @@ impl LaneRule {
     }
 }
 
-/// 解析请求中的 Cookie 映射
+/// 单请求内跨规则共享的 Query 与 Cookie 懒解析缓存，避免 N 条规则重复解析。
+struct ParsedRequestContext {
+    query: Option<HashMap<String, String>>,
+    cookies: Option<HashMap<String, String>>,
+}
+
+impl ParsedRequestContext {
+    fn new() -> Self {
+        Self {
+            query: None,
+            cookies: None,
+        }
+    }
+
+    fn query_map(&mut self, header: &http::request::Parts) -> &HashMap<String, String> {
+        self.query.get_or_insert_with(|| {
+            header
+                .uri
+                .query()
+                .map(|q| {
+                    url::form_urlencoded::parse(q.as_bytes())
+                        .into_owned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    fn cookie_map(&mut self, header: &http::request::Parts) -> &HashMap<String, String> {
+        self.cookies.get_or_insert_with(|| parse_cookies(header))
+    }
+}
+
+/// 解析请求中的所有 Cookie 头（使用 get_all 兼容 HTTP/2 多 Cookie 头拆分）
 fn parse_cookies(header: &http::request::Parts) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    if let Some(cookie_str) = header
-        .headers
-        .get(http::header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-    {
-        for pair in cookie_str.split(';') {
-            let trimmed = pair.trim();
-            if let Some((k, v)) = trimmed.split_once('=') {
-                map.insert(k.trim().to_string(), v.trim().to_string());
+    for val in header.headers.get_all(http::header::COOKIE) {
+        if let Ok(cookie_str) = val.to_str() {
+            for pair in cookie_str.split(';') {
+                let trimmed = pair.trim();
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    map.insert(k.trim().to_string(), v.trim().to_string());
+                }
             }
         }
     }
@@ -247,10 +275,11 @@ impl GatewayPlugin for TrafficLanePlugin {
         let determined_lane = if let Some(existing) = self.extract_incoming_lane(session) {
             existing
         } else {
-            // 评估规则链
+            // 评估规则链（单次懒解析 Query/Cookie 供全规则复用）
             let mut matched_lane = None;
+            let mut parsed = ParsedRequestContext::new();
             for rule in &self.rules {
-                if rule.matches(session) {
+                if rule.matches_with_ctx(session, &mut parsed) {
                     matched_lane = Some(rule.target_lane.clone());
                     break;
                 }

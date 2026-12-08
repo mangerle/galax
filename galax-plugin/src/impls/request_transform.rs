@@ -27,9 +27,35 @@ struct RequestTransformState {
     collector: BodyBufferCollector,
 }
 
+/// 异步卸载阈值：请求体超过 16KB 时移交 `spawn_blocking` 执行 JSON 解析与序列化
+const BLOCKING_TRANSFORM_THRESHOLD: usize = 16 * 1024;
+
+/// 同步执行请求体 JSON 解析、字段转换与重新序列化
+fn transform_json_bytes(raw: &[u8], operations: &[TransformOp]) -> Option<Vec<u8>> {
+    match serde_json::from_slice::<serde_json::Value>(raw) {
+        Ok(mut root) => {
+            apply_all_transforms(&mut root, operations);
+            match serde_json::to_vec(&root) {
+                Ok(new_bytes) => Some(new_bytes),
+                Err(e) => {
+                    log::warn!("RequestTransform: 重新序列化 JSON 失败: {:?}", e);
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!(
+                "RequestTransform: 解析请求体 JSON 失败, 跳过转换透传: {:?}",
+                e
+            );
+            None
+        }
+    }
+}
+
 /// 请求体转换插件：对下游 JSON 请求体执行字段级的增删改与重命名。
 pub struct RequestTransformPlugin {
-    operations: Vec<TransformOp>,
+    operations: Arc<Vec<TransformOp>>,
     max_body_size: usize,
 }
 
@@ -40,7 +66,7 @@ impl RequestTransformPlugin {
         }
 
         Ok(Self {
-            operations: config.operations,
+            operations: Arc::new(config.operations),
             max_body_size: config.max_body_size,
         })
     }
@@ -165,32 +191,30 @@ impl GatewayPlugin for RequestTransformPlugin {
                     return Ok(PluginAction::Continue);
                 }
 
-                // 反序列化并执行转换
-                match serde_json::from_slice::<serde_json::Value>(&full_bytes) {
-                    Ok(mut root) => {
-                        apply_all_transforms(&mut root, &self.operations);
+                let orig_len = full_bytes.len();
+                let ops = self.operations.clone();
+                let transformed = if orig_len > BLOCKING_TRANSFORM_THRESHOLD {
+                    let bytes_clone = full_bytes.clone();
+                    tokio::task::spawn_blocking(move || transform_json_bytes(&bytes_clone, &ops))
+                        .await
+                        .unwrap_or_else(|e| {
+                            log::warn!("RequestTransform: spawn_blocking 任务异常: {:?}", e);
+                            None
+                        })
+                } else {
+                    transform_json_bytes(&full_bytes, &ops)
+                };
 
-                        // 重新序列化
-                        match serde_json::to_vec(&root) {
-                            Ok(new_bytes) => {
-                                log::debug!(
-                                    "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",
-                                    full_bytes.len(),
-                                    new_bytes.len()
-                                );
-                                *body = Some(Bytes::from(new_bytes));
-                            }
-                            Err(e) => {
-                                log::warn!("RequestTransform: 重新序列化 JSON 失败: {:?}", e);
-                                *body = Some(full_bytes);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "RequestTransform: 解析请求体 JSON 失败, 跳过转换透传: {:?}",
-                            e
+                match transformed {
+                    Some(new_bytes) => {
+                        log::debug!(
+                            "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",
+                            orig_len,
+                            new_bytes.len()
                         );
+                        *body = Some(Bytes::from(new_bytes));
+                    }
+                    None => {
                         *body = Some(full_bytes);
                     }
                 }

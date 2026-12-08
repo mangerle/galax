@@ -92,9 +92,40 @@ struct PendingCacheState {
     skip: bool,
 }
 
+/// 全局共享有界响应缓存池默认上限 (512MB)
+const SHARED_CACHE_DEFAULT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 全局共享响应缓存池，避免多路由各自独立分配 512MB 叠加导致 OOM，
+/// 同时使热更新重建插件实例时已缓存响应不被瞬间清空而引发穿透雪崩。
+static SHARED_RESPONSE_CACHE: std::sync::OnceLock<Cache<String, Arc<CacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn build_bounded_cache(max_mem: u64) -> Cache<String, Arc<CacheEntry>> {
+    // 按条目实际字节数计算权重以施加内存硬限制 (RES-2), 并配置 24 小时无访问主动淘汰冷数据
+    Cache::builder()
+        .max_capacity(max_mem)
+        .time_to_idle(Duration::from_secs(86400))
+        .weigher(|_k, v: &Arc<CacheEntry>| {
+            let headers_size: usize = v
+                .headers
+                .iter()
+                .map(|(k, val)| k.len() + val.len() + 32)
+                .sum();
+            let est_bytes = size_of::<CacheEntry>() + v.body.len() + headers_size;
+            u32::try_from(est_bytes).unwrap_or(u32::MAX).max(1)
+        })
+        .build()
+}
+
+fn shared_response_cache() -> &'static Cache<String, Arc<CacheEntry>> {
+    SHARED_RESPONSE_CACHE.get_or_init(|| build_bounded_cache(SHARED_CACHE_DEFAULT_BYTES))
+}
+
 /// HTTP 响应缓存插件：对可缓存的请求在网关层缓存响应，短路返回以极大降低后端压力与延迟。
 pub struct ResponseCachePlugin {
     cache: Cache<String, Arc<CacheEntry>>,
+    /// 配置指纹命名空间前缀：在全局共享缓存池内隔离不同缓存策略，且热更新配置不变时自动复用旧缓存
+    namespace: String,
     default_ttl_secs: u64,
     max_body_size: usize,
     cacheable_status: Vec<u16>,
@@ -105,42 +136,40 @@ pub struct ResponseCachePlugin {
 
 impl ResponseCachePlugin {
     pub fn new(config: ResponseCacheConfig) -> anyhow::Result<Self> {
-        let max_mem = if config.max_memory_bytes == 0 {
-            512 * 1024 * 1024
+        let cache = if config.max_memory_bytes > 0
+            && config.max_memory_bytes < SHARED_CACHE_DEFAULT_BYTES
+        {
+            build_bounded_cache(config.max_memory_bytes)
         } else {
-            config.max_memory_bytes
+            shared_response_cache().clone()
         };
 
-        // 按条目实际字节数计算权重以施加全局内存硬限制 (RES-2), 并配置 24 小时无访问主动淘汰冷数据
-        let cache = Cache::builder()
-            .max_capacity(max_mem)
-            .time_to_idle(Duration::from_secs(86400))
-            .weigher(|_k, v: &Arc<CacheEntry>| {
-                let headers_size: usize = v
-                    .headers
-                    .iter()
-                    .map(|(k, val)| k.len() + val.len() + 32)
-                    .sum();
-                let est_bytes = size_of::<CacheEntry>() + v.body.len() + headers_size;
-                u32::try_from(est_bytes).unwrap_or(u32::MAX).max(1)
-            })
-            .build();
-
-        let cacheable_methods = config
+        let cacheable_methods: Vec<String> = config
             .cacheable_methods
             .into_iter()
             .map(|m| m.to_uppercase())
             .collect();
 
-        let vary_headers = config
+        let vary_headers: Vec<String> = config
             .vary_headers
             .into_iter()
             .map(|h| h.trim().to_lowercase())
             .filter(|h| !h.is_empty())
             .collect();
 
+        let namespace = format!(
+            "{}:{}:{}:{:?}:{:?}:{:?}",
+            config.default_ttl_secs,
+            config.max_body_size,
+            config.vary_query,
+            config.cacheable_status,
+            cacheable_methods,
+            vary_headers
+        );
+
         Ok(Self {
             cache,
+            namespace,
             default_ttl_secs: config.default_ttl_secs,
             max_body_size: config.max_body_size,
             cacheable_status: config.cacheable_status,
@@ -336,7 +365,8 @@ impl GatewayPlugin for ResponseCachePlugin {
             .or_else(|| req_header.uri.host());
         let path = req_header.uri.path();
         let query = req_header.uri.query();
-        let cache_key = self.build_cache_key(host, method, path, query, Some(&req_header.headers));
+        let raw_key = self.build_cache_key(host, method, path, query, Some(&req_header.headers));
+        let cache_key = format!("[{}]{}", self.namespace, raw_key);
         let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION)
             || req_header.headers.contains_key(http::header::COOKIE)
             || ctx.has_auth_credentials
