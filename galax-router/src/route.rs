@@ -2,6 +2,113 @@ use galax_common::{PluginDefinition, Predicates, RouteDefinition, TimeoutConfig,
 use std::borrow::Cow;
 use std::net::Ipv6Addr;
 
+/// 编译期预计算的方法位掩码（覆盖标准 HTTP 方法，热路径单次按位与判定）。
+#[derive(Debug, Clone)]
+pub struct MethodMask {
+    /// `u16` 比特位覆盖 GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS/CONNECT/TRACE，
+    /// 最高位 `1 << 15` 置 1 表示未配置方法限制（匹配任意方法）。
+    bits: u16,
+    /// 罕见的非标准扩展方法（如 WebDAV `PROPFIND`），仅当配置包含非常规方法时非空。
+    extra: Vec<String>,
+}
+
+impl MethodMask {
+    const MATCH_ALL_BIT: u16 = 1 << 15;
+
+    fn method_bit(method: &str) -> Option<u16> {
+        if method.eq_ignore_ascii_case("GET") {
+            Some(1 << 0)
+        } else if method.eq_ignore_ascii_case("POST") {
+            Some(1 << 1)
+        } else if method.eq_ignore_ascii_case("PUT") {
+            Some(1 << 2)
+        } else if method.eq_ignore_ascii_case("DELETE") {
+            Some(1 << 3)
+        } else if method.eq_ignore_ascii_case("PATCH") {
+            Some(1 << 4)
+        } else if method.eq_ignore_ascii_case("HEAD") {
+            Some(1 << 5)
+        } else if method.eq_ignore_ascii_case("OPTIONS") {
+            Some(1 << 6)
+        } else if method.eq_ignore_ascii_case("CONNECT") {
+            Some(1 << 7)
+        } else if method.eq_ignore_ascii_case("TRACE") {
+            Some(1 << 8)
+        } else {
+            None
+        }
+    }
+
+    fn compile(methods: Option<&[String]>) -> Self {
+        let Some(list) = methods else {
+            return Self {
+                bits: Self::MATCH_ALL_BIT,
+                extra: Vec::new(),
+            };
+        };
+        let mut bits = 0u16;
+        let mut extra = Vec::new();
+        for m in list {
+            if let Some(bit) = Self::method_bit(m) {
+                bits |= bit;
+            } else {
+                extra.push(m.clone());
+            }
+        }
+        Self { bits, extra }
+    }
+
+    #[inline]
+    fn matches(&self, method: &str) -> bool {
+        if (self.bits & Self::MATCH_ALL_BIT) != 0 {
+            return true;
+        }
+        if let Some(bit) = Self::method_bit(method) {
+            if (self.bits & bit) != 0 {
+                return true;
+            }
+        }
+        self.extra.iter().any(|m| m.eq_ignore_ascii_case(method))
+    }
+}
+
+/// 编译期预规范化的 Host 匹配模式，避免每次请求重复执行 IPv6 解析与去尾点分配。
+#[derive(Debug, Clone)]
+pub enum CompiledHostPattern {
+    /// 全局通配 `*`
+    Any,
+    /// 精确匹配（已去除方括号、尾点并完成 IPv6 规范化）
+    Exact(String),
+    /// 单段前缀通配符（如 `*.example.com`）
+    WildcardSuffix(String),
+}
+
+impl CompiledHostPattern {
+    fn compile(raw: &str) -> Self {
+        let p = strip_ipv6_brackets(raw);
+        let p = trim_trailing_dot(p);
+        let p = canonicalize_ipv6(p);
+        if p == "*" {
+            Self::Any
+        } else if p.starts_with("*.") {
+            Self::WildcardSuffix(p.into_owned())
+        } else {
+            Self::Exact(p.into_owned())
+        }
+    }
+
+    #[inline]
+    fn matches_normalized(&self, normalized_host: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(pat) => pat.eq_ignore_ascii_case(normalized_host),
+            Self::WildcardSuffix(pat) => {
+                galax_common::matches_wildcard_suffix(pat, normalized_host)
+            }
+        }
+    }
+}
+
 /// 运行时路由实体。
 #[derive(Debug, Clone)]
 pub struct Route {
@@ -14,13 +121,27 @@ pub struct Route {
     pub strip_index: Option<usize>,
     pub timeout: Option<TimeoutConfig>,
     pub target: UpstreamTarget,
+    /// 预编译的 Method 位掩码
+    method_mask: MethodMask,
+    /// 预规范化的 Host 模式列表（为空表示未配置 Host 限制）
+    compiled_hosts: Vec<CompiledHostPattern>,
 }
 
 impl From<RouteDefinition> for Route {
     fn from(def: RouteDefinition) -> Self {
         let target = UpstreamTarget::parse(&def.uri);
-        // 配置态断言即运行态:正则在反序列化时已由 RegexSpec 预编译,
-        // 路由构建无需额外编译阶段,也不可失败。
+        let method_mask = MethodMask::compile(def.predicates.method.as_deref());
+        let compiled_hosts = def
+            .predicates
+            .host
+            .as_deref()
+            .map(|hosts| {
+                hosts
+                    .iter()
+                    .map(|h| CompiledHostPattern::compile(h))
+                    .collect()
+            })
+            .unwrap_or_default();
         Route {
             id: def.id,
             uri: def.uri,
@@ -31,6 +152,8 @@ impl From<RouteDefinition> for Route {
             strip_index: def.strip_index,
             timeout: def.timeout,
             target,
+            method_mask,
+            compiled_hosts,
         }
     }
 }
@@ -40,7 +163,7 @@ impl Route {
     pub fn matches_predicates<FH, FQ>(
         &self,
         method: &str,
-        mut get_headers: FH,
+        get_headers: FH,
         mut get_query_param: FQ,
     ) -> bool
     where
@@ -48,11 +171,25 @@ impl Route {
         // Query 值需要 URL 解码(+ -> 空格, %xx -> 字节),返回 owned String
         FQ: FnMut(&str) -> Option<String>,
     {
-        // 1. Method 断言校验 (多条 OR，大小写不敏感)
-        if let Some(methods) = &self.predicates.method {
-            if !methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
-                return false;
-            }
+        self.matches_predicates_borrowed(method, get_headers, |name, check| {
+            get_query_param(name).is_some_and(|v| check(&v))
+        })
+    }
+
+    /// 零克隆借用版断言谓词评估：Query 参数值以 `&str` 借用传入，避免 `.cloned()` 堆分配。
+    pub fn matches_predicates_borrowed<FH, FQ>(
+        &self,
+        method: &str,
+        mut get_headers: FH,
+        mut match_query_param: FQ,
+    ) -> bool
+    where
+        FH: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+        FQ: FnMut(&str, &mut dyn FnMut(&str) -> bool) -> bool,
+    {
+        // 1. Method 断言校验 (位掩码 O(1) 判定)
+        if !self.method_mask.matches(method) {
+            return false;
         }
 
         // 2. Header 断言校验 (多键值对 AND，单键多值 OR)
@@ -72,12 +209,17 @@ impl Route {
             }
         }
 
-        // 3. Host 断言校验 (多条 OR)
-        if let Some(hosts) = &self.predicates.host {
+        // 3. Host 断言校验 (多条 OR，请求侧仅规范化一次并在预编译模式上匹配)
+        if !self.compiled_hosts.is_empty() {
             let mut matched = false;
             get_headers("Host", &mut |raw_host| {
-                let actual = clean_host_port(raw_host);
-                if hosts.iter().any(|h| match_host(h, actual)) {
+                let actual = trim_trailing_dot(strip_ipv6_brackets(clean_host_port(raw_host)));
+                let normalized = canonicalize_ipv6(actual);
+                if self
+                    .compiled_hosts
+                    .iter()
+                    .any(|pat| pat.matches_normalized(&normalized))
+                {
                     matched = true;
                     return false;
                 }
@@ -89,10 +231,18 @@ impl Route {
             }
         }
 
-        // 4. Query 断言校验 (多键值对 AND)
+        // 4. Query 断言校验 (多键值对 AND，零克隆借用比对)
         if let Some(queries) = &self.predicates.query {
             for (name, matcher) in queries {
-                if !get_query_param(name).is_some_and(|a| matcher.matches(&a)) {
+                let mut hit = false;
+                if !match_query_param(name, &mut |val| {
+                    let ok = matcher.matches(val);
+                    if ok {
+                        hit = true;
+                    }
+                    ok
+                }) || !hit
+                {
                     return false;
                 }
             }
@@ -164,36 +314,13 @@ fn canonicalize_ipv6(s: &str) -> Cow<'_, str> {
     }
 }
 
-/// 匹配域名，支持全局通配 `*`、精确匹配与 `*.example.com` 前缀通配符匹配。
+/// 匹配域名，支持全局通配 `*`、精确匹配与 `*.example.com` 前缀通配符匹配（仅测试辅助复用）。
+#[cfg(test)]
 fn match_host(pattern: &str, host: &str) -> bool {
-    // 方括号归一化:clean_host_port 返回的 IPv6 authority 形式带括号(`[::1]`),
-    // 配置写 `::1` 或 `[::1]` 都应命中(纯增匹配,不会移除既有 `[::1]` 配置的匹配)。
-    let pattern = strip_ipv6_brackets(pattern);
-    let host = strip_ipv6_brackets(host);
-
-    // FQDN 尾点归一化:DNS 权威形式域名可带结尾点(`api.example.com.` 与
-    // `api.example.com` 等价,常见于 DNS LB / absolute-form URI 的 Host 头)。
-    // 两侧同时剥尾点后比较(纯增匹配:只放宽两种等价写法,不改既有匹配)。
-    let pattern = trim_trailing_dot(pattern);
-    let host = trim_trailing_dot(host);
-
-    // IPv6 规范化:相等性按「解析后的地址」而非文本形式判断——`::1` 与
-    // `0:0:0:0:0:0:0:1` 是同一地址、文本不同,文本比较会静默失配(纯增匹配)。
-    let pattern = canonicalize_ipv6(pattern);
-    let host = canonicalize_ipv6(host);
-
-    // 1. 全局通配符 '*' 匹配任意 Host
-    if pattern == "*" {
-        return true;
-    }
-
-    // 2. 精确匹配 (大小写不敏感)
-    if pattern.eq_ignore_ascii_case(&host) {
-        return true;
-    }
-
-    // 3. '*.example.com' 前缀通配符匹配
-    galax_common::matches_wildcard_suffix(&pattern, &host)
+    let compiled = CompiledHostPattern::compile(pattern);
+    let actual = trim_trailing_dot(strip_ipv6_brackets(host));
+    let normalized = canonicalize_ipv6(actual);
+    compiled.matches_normalized(&normalized)
 }
 
 #[cfg(test)]

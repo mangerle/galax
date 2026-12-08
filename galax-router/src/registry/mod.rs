@@ -160,40 +160,74 @@ impl RouteRegistry {
         })
     }
 
+    /// 高性能零分配路由匹配（不提取 `path_params`，供数据面热路径使用）。
+    pub fn match_route_fast<F>(
+        &self,
+        path: &str,
+        method: &str,
+        query_str: Option<&str>,
+        get_headers: F,
+    ) -> Option<&Arc<Route>>
+    where
+        F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    {
+        self.match_route_core(path, method, query_str, get_headers, false)
+            .map(|(route, _)| route)
+    }
+
     /// 匹配请求（支持多值 Header 遍历）。
     pub fn match_route_multi<F>(
         &self,
         path: &str,
         method: &str,
         query_str: Option<&str>,
+        get_headers: F,
+    ) -> Option<RouteMatch<'_>>
+    where
+        F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    {
+        self.match_route_core(path, method, query_str, get_headers, true)
+    }
+
+    /// 路由核心匹配实现：统一使用零克隆 Query 借用匹配，按 `need_params` 决定是否提取路径参数。
+    fn match_route_core<F>(
+        &self,
+        path: &str,
+        method: &str,
+        query_str: Option<&str>,
         mut get_headers: F,
+        need_params: bool,
     ) -> Option<RouteMatch<'_>>
     where
         F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
     {
         let query_cache: RefCell<Option<HashMap<String, String>>> = RefCell::new(None);
+        let eval_route = |route: &Route, get_hdrs: &mut F| -> bool {
+            route.matches_predicates_borrowed(method, get_hdrs, |q_name, check| {
+                let mut cache = query_cache.borrow_mut();
+                if cache.is_none() {
+                    *cache = query_str.map(parse_query_params);
+                }
+                cache
+                    .as_ref()
+                    .and_then(|m| m.get(q_name))
+                    .is_some_and(|v| check(v))
+            })
+        };
 
         // 1. 在 matchit 树中进行路径检索并校验断言，暂存树候选
         let tree_candidate = if let Ok(matched) = self.router.at(path) {
             let mut hit = None;
             for route in &matched.value.routes {
-                let is_matched = route.matches_predicates(method, &mut get_headers, |q_name| {
-                    let mut cache = query_cache.borrow_mut();
-                    if cache.is_none() {
-                        *cache = query_str.map(parse_query_params);
-                    }
-                    cache.as_ref().and_then(|m| m.get(q_name).cloned())
-                });
-
-                if is_matched {
-                    let params = if matched.params.is_empty() {
-                        Vec::new()
-                    } else {
+                if eval_route(route, &mut get_headers) {
+                    let params = if need_params && !matched.params.is_empty() {
                         let mut p = Vec::with_capacity(matched.params.len());
                         for (k, v) in matched.params.iter() {
                             p.push((k.to_string(), v.to_string()));
                         }
                         p
+                    } else {
+                        Vec::new()
                     };
                     hit = Some((route, params));
                     break;
@@ -241,17 +275,9 @@ impl RouteRegistry {
                     // entry 内部路由已按 order 升序排列，本条目后续路由已不可能优于 best_order
                     break;
                 }
-                let is_matched = route.matches_predicates(method, &mut get_headers, |q_name| {
-                    let mut cache = query_cache.borrow_mut();
-                    if cache.is_none() {
-                        *cache = query_str.map(parse_query_params);
-                    }
-                    cache.as_ref().and_then(|m| m.get(q_name).cloned())
-                });
-
-                if is_matched {
+                if eval_route(route, &mut get_headers) {
                     best_order = route.order;
-                    best_candidate = Some((route, params));
+                    best_candidate = Some((route, if need_params { params } else { Vec::new() }));
                     break; // 当前条目已找到最佳匹配，由于条目内升序，后续路由 order 必然更大
                 }
             }
