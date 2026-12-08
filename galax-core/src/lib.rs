@@ -7,7 +7,7 @@ pub mod metrics;
 pub mod proxy;
 pub mod tls;
 
-pub use engine::{Gateway, build_plugin_cache, run_mcp_refresh_loop};
+pub use engine::{Gateway, ProxyEngine, build_plugin_cache, run_mcp_refresh_loop};
 pub use error::{GatewayErrorResponse, respond_short_circuit};
 pub use galax_plugin::GatewayCtx;
 pub use proxy::timeout::rewrite_path;

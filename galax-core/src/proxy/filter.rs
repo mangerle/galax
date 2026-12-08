@@ -9,7 +9,7 @@ use galax_plugin::{GatewayCtx, GatewayPlugin, PluginAction};
 use galax_router::UpstreamTarget;
 
 use super::timeout::{record_request, rewrite_path};
-use crate::engine::{self, Gateway};
+use crate::engine::{self, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::mcp;
 use crate::metrics;
@@ -37,7 +37,7 @@ fn record_plugin_short_circuit(
     record_request(route_id, method, status);
 }
 
-impl Gateway {
+impl ProxyEngine {
     pub(crate) async fn handle_early_request_filter(
         &self,
         session: &mut Session,
@@ -396,8 +396,7 @@ impl Gateway {
             metrics::WS_ACTIVE_CONNECTIONS.inc();
             ctx.has_incremented_ws_active = true;
         }
-        let plugins = ctx.plugins.clone();
-        if let Some(ref plugins) = plugins {
+        if let Some(plugins) = ctx.plugins.take() {
             for plugin in plugins.iter() {
                 if !plugin
                     .phases()
@@ -412,6 +411,7 @@ impl Gateway {
                     error!("后置插件 [{}] 执行失败: {:?}", plugin.name(), e);
                 }
             }
+            ctx.plugins = Some(plugins);
         }
         Ok(())
     }
@@ -423,70 +423,67 @@ impl Gateway {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
-        if !mcp::McpProtocolAdapter::is_mcp(ctx) {
-            let plugins = ctx.plugins.clone();
-            if let Some(plugins) = plugins {
-                for plugin in plugins.iter() {
-                    if !plugin
-                        .phases()
-                        .contains(galax_plugin::PluginPhases::REQUEST_BODY_FILTER)
-                    {
-                        continue;
-                    }
-                    match plugin
-                        .request_body_filter(session, body, end_of_stream, ctx)
-                        .await
-                    {
-                        Ok(PluginAction::Continue) => {}
-                        Ok(PluginAction::ShortCircuit {
+        if !mcp::McpProtocolAdapter::is_mcp(ctx)
+            && let Some(plugins) = ctx.plugins.take()
+        {
+            for plugin in plugins.iter() {
+                if !plugin
+                    .phases()
+                    .contains(galax_plugin::PluginPhases::REQUEST_BODY_FILTER)
+                {
+                    continue;
+                }
+                match plugin
+                    .request_body_filter(session, body, end_of_stream, ctx)
+                    .await
+                {
+                    Ok(PluginAction::Continue) => {}
+                    Ok(PluginAction::ShortCircuit {
+                        status,
+                        body: sc_body,
+                        headers,
+                        reason,
+                    }) => {
+                        ctx.mark_short_circuit(status, Some(plugin.name()), reason);
+                        record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
+                        let _ = respond_short_circuit(session, status, &sc_body, headers).await;
+                        *body = None;
+                        log::warn!(
+                            "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
+                            ctx.request_id,
+                            plugin.name(),
                             status,
-                            body: sc_body,
-                            headers,
-                            reason,
-                        }) => {
-                            ctx.mark_short_circuit(status, Some(plugin.name()), reason);
-                            // 与 request_filter 阶段短路一致:手动补记指标与请求计数
-                            // (见 record_plugin_short_circuit 注释)。
-                            record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                            let _ = respond_short_circuit(session, status, &sc_body, headers).await;
-                            *body = None;
-                            // body 阶段短路是通用插件机制(任何插件都可在此短路),
-                            // 日志带插件名与状态码,不再硬编码"请求体超过大小限制"
-                            // 误导排查(该文案仅适用于 body 大小类插件)。
-                            log::warn!(
-                                "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
-                                ctx.request_id,
-                                plugin.name(),
-                                status,
-                                ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
-                            );
-                            return Err(pingora::Error::new(pingora::ErrorType::ReadError));
-                        }
-                        Err(e) => {
-                            log::error!(
-                                "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
-                                ctx.request_id,
-                                plugin.name(),
-                                e
-                            );
-                            ctx.mark_short_circuit(
-                                500,
-                                Some(plugin.name()),
-                                Some(format!("请求体插件执行异常: {:?}", e)),
-                            );
-                            record_plugin_short_circuit(ctx, session, plugin.as_ref(), 500);
-                            let err_json = GatewayErrorResponse::new_json(
-                                None,
-                                "Internal Server Error",
-                                "网关内部插件请求体处理失败",
-                            );
-                            let _ = respond_short_circuit(session, 500, &err_json, None).await;
-                            *body = None;
-                            return Err(pingora::Error::new(pingora::ErrorType::ReadError));
-                        }
+                            ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
+                        );
+                        ctx.plugins = Some(plugins);
+                        return Err(pingora::Error::new(pingora::ErrorType::ReadError));
+                    }
+                    Err(e) => {
+                        log::error!(
+                            "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
+                            ctx.request_id,
+                            plugin.name(),
+                            e
+                        );
+                        ctx.mark_short_circuit(
+                            500,
+                            Some(plugin.name()),
+                            Some(format!("请求体插件执行异常: {:?}", e)),
+                        );
+                        record_plugin_short_circuit(ctx, session, plugin.as_ref(), 500);
+                        let err_json = GatewayErrorResponse::new_json(
+                            None,
+                            "Internal Server Error",
+                            "网关内部插件请求体处理失败",
+                        );
+                        let _ = respond_short_circuit(session, 500, &err_json, None).await;
+                        *body = None;
+                        ctx.plugins = Some(plugins);
+                        return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                     }
                 }
             }
+            ctx.plugins = Some(plugins);
         }
         mcp::McpProtocolAdapter::on_request_body_filter(ctx, body);
         // 请求体全部读完(含 GET 等无 body 请求的 end_of_stream 回调)时记录
@@ -526,8 +523,7 @@ impl Gateway {
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<Option<Duration>> {
         if !mcp::McpProtocolAdapter::is_mcp(ctx) {
-            let plugins = ctx.plugins.clone();
-            if let Some(plugins) = plugins {
+            if let Some(plugins) = ctx.plugins.take() {
                 for plugin in plugins.iter() {
                     if !plugin
                         .phases()
@@ -539,15 +535,10 @@ impl Gateway {
                         Ok(PluginAction::Continue) => {}
                         Ok(PluginAction::ShortCircuit { reason, .. }) => {
                             *body = None;
-                            // 响应体超限截断同样补记短路指标与请求计数(见 record_plugin_short_circuit)
                             let status = ctx.upstream_status.unwrap_or(502);
                             ctx.mark_short_circuit(status, Some(plugin.name()), reason);
                             ctx.response_body_truncated = true;
                             record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                            // body 阶段短路是通用插件机制(任何插件都可在此短路),
-                            // 日志带插件名与状态码,不再硬编码"响应体超过大小限制"
-                            // 误导排查(该文案仅适用于 body 大小类插件,与
-                            // request_body_filter 短路日志口径一致)。
                             log::warn!(
                                 "[{}] 插件 [{}] 在响应体阶段短路(status={}),已截断响应 | 原因: {}",
                                 ctx.request_id,
@@ -555,6 +546,7 @@ impl Gateway {
                                 status,
                                 ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
                             );
+                            ctx.plugins = Some(plugins);
                             return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                         }
                         Err(e) => {
@@ -566,6 +558,7 @@ impl Gateway {
                         }
                     }
                 }
+                ctx.plugins = Some(plugins);
             }
             return Ok(None);
         }

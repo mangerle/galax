@@ -29,10 +29,10 @@ use pingora::upstreams::peer::HttpPeer;
 
 use galax_plugin::GatewayCtx;
 
-use crate::engine::Gateway;
+use crate::engine::ProxyEngine;
 
 #[async_trait]
-impl ProxyHttp for Gateway {
+impl ProxyHttp for ProxyEngine {
     type CTX = GatewayCtx;
 
     fn new_ctx(&self) -> Self::CTX {

@@ -35,7 +35,7 @@ fn setup_gateway_proxy(
 ) -> Result<()> {
     let mut svc = http_proxy_service_with_name(
         &server.configuration,
-        gateway.as_ref().clone(),
+        gateway.proxy_engine(),
         "GalaxGatewayProxyService",
     );
 

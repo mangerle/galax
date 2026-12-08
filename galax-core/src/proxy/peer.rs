@@ -16,7 +16,7 @@ use super::timeout::{
     resolve_connect_timeout, resolve_idle_timeout, resolve_read_timeout, resolve_tcp_keepalive,
     resolve_write_timeout,
 };
-use crate::engine::Gateway;
+use crate::engine::ProxyEngine;
 use crate::mcp;
 
 /// Direct 域名解析缓存条目。
@@ -44,7 +44,7 @@ const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 /// 故障期间每个请求都挂满 5s 解析超时——请求风暴放大为长连接堆积。
 const DNS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 
-impl Gateway {
+impl ProxyEngine {
     /// 目标主机 IP 挑选与 HttpPeer 构建阶段。
     pub(crate) async fn handle_upstream_peer(
         &self,
@@ -110,7 +110,7 @@ impl Gateway {
 
         let healthy_instances = lb.healthy_instances();
 
-        let plugins = ctx.plugins.clone();
+        let plugins = ctx.plugins.take();
         let has_peer_filter = plugins
             .as_deref()
             .is_some_and(|p| !p.is_empty() && p.iter().any(|pl| pl.has_upstream_peer_filter()));
@@ -121,8 +121,8 @@ impl Gateway {
             if has_failed_exclusions {
                 instances.retain(|inst| !ctx.failed_instances.contains(&inst.instance_id));
             }
-            if has_peer_filter && let Some(plugins) = plugins.as_deref() {
-                for plugin in plugins.iter() {
+            if has_peer_filter && let Some(ref plugins_slice) = plugins {
+                for plugin in plugins_slice.iter() {
                     if let Err(e) = plugin
                         .upstream_peer_filter(session, &mut instances, ctx)
                         .await
@@ -132,18 +132,21 @@ impl Gateway {
                             plugin.name(),
                             e
                         );
+                        ctx.plugins = plugins;
                         return Err(pingora::Error::new_str(
                             proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR,
                         ));
                     }
                 }
             }
+            ctx.plugins = plugins;
             if instances.is_empty() {
                 return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
             }
             let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
             lb.choose_with_key(&instances, hash_key)
         } else {
+            ctx.plugins = plugins;
             if healthy_instances.is_empty() {
                 return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
             }

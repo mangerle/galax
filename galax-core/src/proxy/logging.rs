@@ -4,12 +4,12 @@ use galax_plugin::GatewayCtx;
 use galax_router::UpstreamTarget;
 
 use super::timeout::record_request;
-use crate::engine::Gateway;
+use crate::engine::ProxyEngine;
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::mcp;
 use crate::metrics;
 
-impl Gateway {
+impl ProxyEngine {
     pub(crate) async fn handle_logging(
         &self,
         session: &mut Session,
@@ -50,8 +50,7 @@ impl Gateway {
             }
         }
 
-        let plugins = ctx.plugins.clone();
-        if let Some(ref plugins) = plugins {
+        if let Some(plugins) = ctx.plugins.take() {
             for plugin in plugins.iter() {
                 if !plugin
                     .phases()
@@ -232,8 +231,7 @@ impl Gateway {
         //   同一请求在熔断器滑动窗口占两条记录,失败率被系统性双倍计;
         // - 下游侧错误(客户端上传/下载中断):不是上游失败,计入会把
         //   攻击者/慢客户端的断开行为转化为对合法流量的连带熔断。
-        let plugins = ctx.plugins.clone();
-        if let Some(ref plugins) = plugins {
+        if let Some(plugins) = ctx.plugins.take() {
             if !responded && !matches!(e.esource(), pingora::ErrorSource::Downstream) {
                 for plugin in plugins.iter() {
                     if let Err(e) = plugin.on_proxy_error(ctx).await {
@@ -241,6 +239,7 @@ impl Gateway {
                     }
                 }
             }
+            ctx.plugins = Some(plugins);
         }
 
         // peer 选择期错误(路由缺失/无可用实例/LB 构建失败/DNS 解析失败/

@@ -127,7 +127,7 @@ pub struct McpControlPlane;
 impl McpControlPlane {
     /// 统一处理 MCP 请求的分流、校验与控制面短路。
     pub async fn handle_mcp_request(
-        gateway: &crate::Gateway,
+        gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> Result<bool> {
@@ -245,7 +245,7 @@ impl McpControlPlane {
 
     /// Streamable HTTP POST 处理
     async fn handle_streamable_post(
-        _gateway: &crate::Gateway,
+        _gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut GatewayCtx,
         mcp_registry: &McpRegistry,
@@ -454,7 +454,7 @@ impl McpControlPlane {
 
     /// SSE POST 处理
     async fn handle_sse_post(
-        _gateway: &crate::Gateway,
+        _gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut GatewayCtx,
         mcp_registry: &McpRegistry,

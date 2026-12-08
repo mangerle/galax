@@ -52,7 +52,7 @@ impl McpProtocolAdapter {
 
     /// 执行 MCP 请求的分流、控制面短路与数据面改写。
     pub async fn handle_mcp_request(
-        gateway: &crate::Gateway,
+        gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> Result<bool> {
@@ -62,7 +62,7 @@ impl McpProtocolAdapter {
     /// MCP 数据面 `upstream_peer` 分派：若当前请求处于 MCP 状态，按其 `upstream_service`
     /// 解析协议/TLS 并挑选负载均衡节点构建 [`HttpPeer`]。
     pub async fn on_upstream_peer(
-        gateway: &crate::Gateway,
+        gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> Option<Result<Box<HttpPeer>>> {
@@ -184,7 +184,7 @@ impl McpProtocolAdapter {
     /// MCP 响应体组装：缓冲上游体，并在 `end_of_stream` 时构建 JSON-RPC 响应，
     /// SSE 模式经 `session_registry` 推送，Streamable 模式写回 body。
     pub fn on_response_body_filter(
-        gateway: &crate::Gateway,
+        gateway: &crate::ProxyEngine,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
@@ -237,7 +237,7 @@ impl McpProtocolAdapter {
     /// MCP 代理错误响应处理；返回 `true` 表示当前请求由 MCP 适配器接管写回，
     /// 调用方无需再写通用 HTTP 错误 JSON。
     pub async fn on_proxy_error(
-        gateway: &crate::Gateway,
+        gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut GatewayCtx,
         err_msg: &str,

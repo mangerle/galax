@@ -25,6 +25,29 @@ mod tests;
 pub use builder::{PluginCache, PluginChain, build_plugin_cache, collect_active_plugin_keys};
 pub use mcp::run_mcp_refresh_loop;
 
+/// 轻量化数据面代理引擎，实现 Pingora 的 [`pingora::proxy::ProxyHttp`] trait。
+///
+/// # 设计原理（Why）
+/// 仅持有请求热路径所需的只读/并发安全句柄，不携带任何控制面状态、配置锁或缓存表，
+/// 使 Pingora 工作线程克隆并持有的数据面对象保持极简与职责单一。
+#[derive(Clone)]
+pub struct ProxyEngine {
+    pub state: Arc<ArcSwap<GatewayState>>,
+    pub lb_registry: Arc<LoadBalancerRegistry>,
+    pub session_registry: Arc<galax_mcp::SessionRegistry>,
+    pub(crate) base_config: Arc<ArcSwap<DynamicConfig>>,
+    pub(crate) global_timeouts: GlobalTimeouts,
+    pub(crate) dns_cache: mini_moka::sync::Cache<String, crate::proxy::peer::DnsCacheEntry>,
+    pub(crate) shutdown: CancellationToken,
+}
+
+impl ProxyEngine {
+    /// 获取网关根停机取消令牌的克隆句柄。
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+}
+
 pub(crate) use builder::{
     PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, try_build_state,
     try_rebuild_state_selective,
@@ -171,6 +194,19 @@ impl Gateway {
     /// 获取网关根停机取消令牌的克隆句柄。
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
+    }
+
+    /// 构造仅包含数据面热路径句柄的轻量化 [`ProxyEngine`]。
+    pub fn proxy_engine(&self) -> ProxyEngine {
+        ProxyEngine {
+            state: self.state.clone(),
+            lb_registry: self.lb_registry.clone(),
+            session_registry: self.session_registry.clone(),
+            base_config: self.base_config.clone(),
+            global_timeouts: self.global_timeouts.clone(),
+            dns_cache: self.dns_cache.clone(),
+            shutdown: self.shutdown.clone(),
+        }
     }
 
     /// 触发全网关优雅停机（取消根停机令牌并清理 SSE 会话）。

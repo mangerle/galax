@@ -608,8 +608,10 @@ async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
     let base = DynamicConfig::default();
     let gateway = Gateway::new(lb, base, TimeoutConfig::default(), None).unwrap();
 
+    let engine = gateway.proxy_engine();
+
     // 1. 标准带端口 SocketAddr: "[::1]:8080"
-    let (ip, port, sni, _) = gateway
+    let (ip, port, sni, _) = engine
         .resolve_direct_peer("[::1]:8080", false, UpstreamProtocol::Http)
         .await
         .unwrap();
@@ -618,7 +620,7 @@ async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
     assert_eq!(sni, "::1");
 
     // 2. 带方括号无端口: "[::1]" -> 默认端口 80 (TLS 为 443)
-    let (ip, port, sni, _) = gateway
+    let (ip, port, sni, _) = engine
         .resolve_direct_peer("[::1]", false, UpstreamProtocol::Http)
         .await
         .unwrap();
@@ -626,7 +628,7 @@ async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
     assert_eq!(port, 80);
     assert_eq!(sni, "::1");
 
-    let (ip, port, sni, _) = gateway
+    let (ip, port, sni, _) = engine
         .resolve_direct_peer("[::1]", true, UpstreamProtocol::Http)
         .await
         .unwrap();
@@ -635,7 +637,7 @@ async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
     assert_eq!(sni, "::1");
 
     // 3. 裸 IPv6 字面量拒绝
-    let err = gateway
+    let err = engine
         .resolve_direct_peer("::1", false, UpstreamProtocol::Http)
         .await;
     assert!(err.is_err());
@@ -744,6 +746,7 @@ async fn test_direct_dns_failure_populates_negative_cache() {
 
     // 触发必然失败的域名解析（.invalid 为 RFC 6761 保留无效顶级域）
     let err = gateway
+        .proxy_engine()
         .resolve_direct_peer(
             "nonexistent-galax-negative-cache-test.invalid:8080",
             false,
@@ -820,7 +823,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     // 第 1 次建连失败：应标记重试并归还 inst1 连接计数
     ctx.acquire_target_instance(inst1.clone());
     assert_eq!(inst1.active_conns.load(Ordering::Relaxed), 1);
-    let err1 = gw.handle_fail_to_connect(
+    let err1 = gw.proxy_engine().handle_fail_to_connect(
         &peer1,
         &mut ctx,
         pingora::Error::new(pingora::ErrorType::ConnectRefused),
@@ -832,7 +835,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
 
     // 第 2 次建连失败：仍允许重试
     ctx.acquire_target_instance(inst2.clone());
-    let err2 = gw.handle_fail_to_connect(
+    let err2 = gw.proxy_engine().handle_fail_to_connect(
         &peer2,
         &mut ctx,
         pingora::Error::new(pingora::ErrorType::ConnectRefused),
@@ -844,7 +847,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
 
     // 第 3 次建连失败：超过 MAX_CONNECT_RETRIES=2，不再重试
     ctx.acquire_target_instance(inst3.clone());
-    let err3 = gw.handle_fail_to_connect(
+    let err3 = gw.proxy_engine().handle_fail_to_connect(
         &peer3,
         &mut ctx,
         pingora::Error::new(pingora::ErrorType::ConnectRefused),
