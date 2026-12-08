@@ -14,7 +14,7 @@ use std::sync::Arc;
 use galax_common::RouteDefinition;
 
 use crate::route::Route;
-use builder::{HostBucket, build_registry_buckets};
+use builder::{HostBucket, apply_incremental_bucket_changes, build_registry_buckets};
 use matcher::match_across_buckets;
 
 /// 路由匹配成功的结果元组：匹配到的运行时路由引用 + 解析出的路径参数对列表
@@ -23,9 +23,9 @@ pub type RouteMatch<'a> = (&'a Arc<Route>, Vec<(String, String)>);
 /// 多级 Host 分桶 + Radix Tree 路由注册中心。
 pub struct RouteRegistry {
     routes: HashMap<String, Arc<Route>>,
-    pub(super) exact_buckets: HashMap<String, HostBucket>,
-    pub(super) wildcard_buckets: Vec<(String, HostBucket)>,
-    pub(super) global_bucket: HostBucket,
+    pub(super) exact_buckets: HashMap<String, Arc<HostBucket>>,
+    pub(super) wildcard_buckets: Vec<(String, Arc<HostBucket>)>,
+    pub(super) global_bucket: Arc<HostBucket>,
 }
 
 impl RouteRegistry {
@@ -38,6 +38,38 @@ impl RouteRegistry {
             wildcard_buckets: built.wildcard_buckets,
             global_bucket: built.global_bucket,
         })
+    }
+
+    /// 按增量变更局部重建受影响的 `HostBucket`（Cow 复用未受影响的桶）。
+    pub fn apply_route_changes(
+        &self,
+        upserts: Vec<RouteDefinition>,
+        removals: &[String],
+    ) -> anyhow::Result<Self> {
+        let built = apply_incremental_bucket_changes(
+            &self.routes,
+            &self.exact_buckets,
+            &self.wildcard_buckets,
+            &self.global_bucket,
+            upserts,
+            removals,
+        )?;
+        Ok(Self {
+            routes: built.routes,
+            exact_buckets: built.exact_buckets,
+            wildcard_buckets: built.wildcard_buckets,
+            global_bucket: built.global_bucket,
+        })
+    }
+
+    /// 新增或更新单条路由并返回局部重建后的新注册中心。
+    pub fn with_upserted_route(&self, def: RouteDefinition) -> anyhow::Result<Self> {
+        self.apply_route_changes(vec![def], &[])
+    }
+
+    /// 移除指定路由并返回局部重建后的新注册中心。
+    pub fn with_removed_route(&self, route_id: &str) -> anyhow::Result<Self> {
+        self.apply_route_changes(Vec::new(), &[route_id.to_string()])
     }
 
     /// 匹配请求（单值 Header 查找便捷方法）。

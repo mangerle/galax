@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use matchit::Router as MatchitRouter;
@@ -21,12 +21,70 @@ pub(crate) struct HostBucket {
     pub(crate) fallbacks: Vec<FallbackEntry>,
 }
 
-/// 构建期输出的分桶路由索引集合。
+/// 构建期输出的分桶路由索引集合（以 `Arc<HostBucket>` 包装，支持增量 Cow 局部重建）。
 pub(crate) struct BuiltBuckets {
     pub(crate) routes: HashMap<String, Arc<Route>>,
-    pub(crate) exact_buckets: HashMap<String, HostBucket>,
-    pub(crate) wildcard_buckets: Vec<(String, HostBucket)>,
-    pub(crate) global_bucket: HostBucket,
+    pub(crate) exact_buckets: HashMap<String, Arc<HostBucket>>,
+    pub(crate) wildcard_buckets: Vec<(String, Arc<HostBucket>)>,
+    pub(crate) global_bucket: Arc<HostBucket>,
+}
+
+/// 单条路由归属的目标桶集合，供全量构建与增量重建共享。
+struct BucketTargets {
+    is_global: bool,
+    exact: Vec<String>,
+    wildcard: Vec<String>,
+}
+
+/// 提取一条路由命中的所有 Host 桶归属（全局桶 / 精确 Host 桶 / 通配后缀桶）。
+fn collect_route_bucket_targets(route: &Route) -> BucketTargets {
+    let hosts = route.compiled_hosts();
+    if hosts.is_empty() || hosts.iter().any(|h| matches!(h, CompiledHostPattern::Any)) {
+        return BucketTargets {
+            is_global: true,
+            exact: Vec::new(),
+            wildcard: Vec::new(),
+        };
+    }
+    let mut exact = Vec::new();
+    let mut wildcard = Vec::new();
+    for host_pat in hosts {
+        match host_pat {
+            CompiledHostPattern::Exact(h) => exact.push(h.clone()),
+            CompiledHostPattern::WildcardSuffix(p) => wildcard.push(p.clone()),
+            CompiledHostPattern::Any => {}
+        }
+    }
+    BucketTargets {
+        is_global: false,
+        exact,
+        wildcard,
+    }
+}
+
+/// 校验并提取一条路由格式化后的路径模式列表。
+fn extract_formatted_patterns(route: &Route) -> anyhow::Result<Vec<String>> {
+    let mut formatted_patterns = Vec::new();
+    if let Some(paths) = &route.predicates.path {
+        for path_pattern in paths {
+            let formatted = format_matchit_path(path_pattern);
+            if !validate_wildcard_placement(path_pattern) {
+                log::warn!(
+                    "路由 [{}] 的路径模式 [{}] 含非末尾通配符,将按字面量注册,不会匹配任何请求",
+                    route.id,
+                    path_pattern
+                );
+            }
+            formatted_patterns.push(formatted);
+        }
+    }
+    if formatted_patterns.is_empty() {
+        anyhow::bail!(
+            "路由 [{}] 未配置 path 断言——至少需要指定一条路径模式",
+            route.id
+        );
+    }
+    Ok(formatted_patterns)
 }
 
 /// 根据路由定义列表构建按 Host 分桶的多级路由索引。
@@ -45,38 +103,10 @@ pub(crate) fn build_registry_buckets(
             continue;
         }
         let route = Arc::new(Route::from(def));
+        let formatted_patterns = extract_formatted_patterns(&route)?;
+        let targets = collect_route_bucket_targets(&route);
 
-        let mut formatted_patterns = Vec::new();
-        if let Some(paths) = &route.predicates.path {
-            for path_pattern in paths {
-                let formatted = format_matchit_path(path_pattern);
-                if !validate_wildcard_placement(path_pattern) {
-                    log::warn!(
-                        "路由 [{}] 的路径模式 [{}] 含非末尾通配符,将按字面量注册,不会匹配任何请求",
-                        route_id,
-                        path_pattern
-                    );
-                }
-                log::debug!(
-                    "正在向路由匹配树注册路径: {} -> 路由 ID: {}, Order: {}",
-                    formatted,
-                    route_id,
-                    route.order
-                );
-                formatted_patterns.push(formatted);
-            }
-        }
-
-        if formatted_patterns.is_empty() {
-            anyhow::bail!(
-                "路由 [{}] 未配置 path 断言——至少需要指定一条路径模式",
-                route_id
-            );
-        }
-
-        // 根据编译期 Host 模式将路由分派到对应索引桶
-        let hosts = route.compiled_hosts();
-        if hosts.is_empty() || hosts.iter().any(|h| matches!(h, CompiledHostPattern::Any)) {
+        if targets.is_global {
             for pattern in &formatted_patterns {
                 global_paths
                     .entry(pattern.clone())
@@ -84,27 +114,22 @@ pub(crate) fn build_registry_buckets(
                     .push(route.clone());
             }
         } else {
-            for host_pat in hosts {
-                match host_pat {
-                    CompiledHostPattern::Exact(host) => {
-                        let bucket_map = exact_paths.entry(host.clone()).or_default();
-                        for pattern in &formatted_patterns {
-                            bucket_map
-                                .entry(pattern.clone())
-                                .or_default()
-                                .push(route.clone());
-                        }
-                    }
-                    CompiledHostPattern::WildcardSuffix(pat) => {
-                        let bucket_map = wildcard_paths.entry(pat.clone()).or_default();
-                        for pattern in &formatted_patterns {
-                            bucket_map
-                                .entry(pattern.clone())
-                                .or_default()
-                                .push(route.clone());
-                        }
-                    }
-                    CompiledHostPattern::Any => {}
+            for host in targets.exact {
+                let bucket_map = exact_paths.entry(host).or_default();
+                for pattern in &formatted_patterns {
+                    bucket_map
+                        .entry(pattern.clone())
+                        .or_default()
+                        .push(route.clone());
+                }
+            }
+            for pat in targets.wildcard {
+                let bucket_map = wildcard_paths.entry(pat).or_default();
+                for pattern in &formatted_patterns {
+                    bucket_map
+                        .entry(pattern.clone())
+                        .or_default()
+                        .push(route.clone());
                 }
             }
         }
@@ -112,15 +137,150 @@ pub(crate) fn build_registry_buckets(
         routes.insert(route_id, route);
     }
 
-    let global_bucket = build_host_bucket(global_paths);
+    let global_bucket = Arc::new(build_host_bucket(global_paths));
     let exact_buckets = exact_paths
         .into_iter()
-        .map(|(k, map)| (k, build_host_bucket(map)))
+        .map(|(k, map)| (k, Arc::new(build_host_bucket(map))))
         .collect();
     let wildcard_buckets = wildcard_paths
         .into_iter()
-        .map(|(k, map)| (k, build_host_bucket(map)))
+        .map(|(k, map)| (k, Arc::new(build_host_bucket(map))))
         .collect();
+
+    Ok(BuiltBuckets {
+        routes,
+        exact_buckets,
+        wildcard_buckets,
+        global_bucket,
+    })
+}
+
+/// 基于现有桶映射执行局部增量重建（Cow 复用所有未受影响的 `Arc<HostBucket>`）。
+pub(crate) fn apply_incremental_bucket_changes(
+    base_routes: &HashMap<String, Arc<Route>>,
+    base_exact: &HashMap<String, Arc<HostBucket>>,
+    base_wildcard: &[(String, Arc<HostBucket>)],
+    base_global: &Arc<HostBucket>,
+    upserts: Vec<RouteDefinition>,
+    removals: &[String],
+) -> anyhow::Result<BuiltBuckets> {
+    let mut routes = base_routes.clone();
+    let mut dirty_global = false;
+    let mut dirty_exact: HashSet<String> = HashSet::new();
+    let mut dirty_wildcard: HashSet<String> = HashSet::new();
+
+    let mark_dirty =
+        |route: &Route, dg: &mut bool, de: &mut HashSet<String>, dw: &mut HashSet<String>| {
+            let targets = collect_route_bucket_targets(route);
+            if targets.is_global {
+                *dg = true;
+            } else {
+                for h in targets.exact {
+                    de.insert(h);
+                }
+                for w in targets.wildcard {
+                    dw.insert(w);
+                }
+            }
+        };
+
+    for id in removals {
+        if let Some(old_route) = routes.remove(id) {
+            mark_dirty(
+                &old_route,
+                &mut dirty_global,
+                &mut dirty_exact,
+                &mut dirty_wildcard,
+            );
+        }
+    }
+
+    for def in upserts {
+        let route = Arc::new(Route::from(def));
+        let _ = extract_formatted_patterns(&route)?;
+        mark_dirty(
+            &route,
+            &mut dirty_global,
+            &mut dirty_exact,
+            &mut dirty_wildcard,
+        );
+        if let Some(old_route) = routes.insert(route.id.clone(), route) {
+            mark_dirty(
+                &old_route,
+                &mut dirty_global,
+                &mut dirty_exact,
+                &mut dirty_wildcard,
+            );
+        }
+    }
+
+    let mut dirty_global_paths: HashMap<String, Vec<Arc<Route>>> = HashMap::new();
+    let mut dirty_exact_paths: HashMap<String, HashMap<String, Vec<Arc<Route>>>> = HashMap::new();
+    let mut dirty_wildcard_paths: HashMap<String, HashMap<String, Vec<Arc<Route>>>> =
+        HashMap::new();
+
+    if dirty_global || !dirty_exact.is_empty() || !dirty_wildcard.is_empty() {
+        for route in routes.values() {
+            let targets = collect_route_bucket_targets(route);
+            if targets.is_global {
+                if dirty_global {
+                    for p in route.predicates.path.as_deref().unwrap_or(&[]) {
+                        dirty_global_paths
+                            .entry(format_matchit_path(p))
+                            .or_default()
+                            .push(route.clone());
+                    }
+                }
+            } else {
+                for h in targets.exact {
+                    if dirty_exact.contains(&h) {
+                        let map = dirty_exact_paths.entry(h).or_default();
+                        for p in route.predicates.path.as_deref().unwrap_or(&[]) {
+                            map.entry(format_matchit_path(p))
+                                .or_default()
+                                .push(route.clone());
+                        }
+                    }
+                }
+                for w in targets.wildcard {
+                    if dirty_wildcard.contains(&w) {
+                        let map = dirty_wildcard_paths.entry(w).or_default();
+                        for p in route.predicates.path.as_deref().unwrap_or(&[]) {
+                            map.entry(format_matchit_path(p))
+                                .or_default()
+                                .push(route.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let global_bucket = if dirty_global {
+        Arc::new(build_host_bucket(dirty_global_paths))
+    } else {
+        base_global.clone()
+    };
+
+    let mut exact_buckets = base_exact.clone();
+    for key in dirty_exact {
+        if let Some(map) = dirty_exact_paths.remove(&key) {
+            exact_buckets.insert(key, Arc::new(build_host_bucket(map)));
+        } else {
+            exact_buckets.remove(&key);
+        }
+    }
+
+    let mut wildcard_map: HashMap<String, Arc<HostBucket>> =
+        base_wildcard.iter().cloned().collect();
+    for key in dirty_wildcard {
+        if let Some(map) = dirty_wildcard_paths.remove(&key) {
+            wildcard_map.insert(key, Arc::new(build_host_bucket(map)));
+        } else {
+            wildcard_map.remove(&key);
+        }
+    }
+    let wildcard_buckets = wildcard_map.into_iter().collect();
 
     Ok(BuiltBuckets {
         routes,
