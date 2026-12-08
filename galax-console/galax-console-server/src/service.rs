@@ -171,10 +171,6 @@ pub struct AppState {
     pub(crate) login_limiter: LoginRateLimiter,
     /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
     pub(crate) setup_semaphore: Arc<Semaphore>,
-    /// 鉴权回查的用户快照缓存:(快照时刻, 用户列表)。
-    /// 避免每个 API 请求都触发一次全量配置加载(File=读文件解析/Nacos=HTTP/MySQL=查询)。
-    pub(crate) user_cache:
-        parking_lot::Mutex<Option<(std::time::Instant, Vec<galax_common::UserDefinition>)>>,
     /// 配置快照短 TTL 缓存:(快照时刻, 配置快照)。
     /// 避免每个 API 请求都全量解析配置(File 后端大配置下解析可达秒级阻塞);
     /// 写路径成功后立即失效,读路径最多滞后 TTL 后可见新配置。
@@ -409,7 +405,6 @@ async fn start_console_server(
         jwt_secret: jwt_secret_bytes,
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),
-        user_cache: parking_lot::Mutex::new(None),
         config_cache: parking_lot::Mutex::new(None),
         config_load_lock: tokio::sync::Mutex::new(()),
     });

@@ -203,6 +203,10 @@ fn main() -> Result<()> {
     //    (Pingora 与现有代码的 `log::` 宏统一接入,同一套 filter)。全局 subscriber 仅可安装一次。
     logging::init_logger(&config.log)?;
 
+    for warning in config.collect_security_warnings() {
+        log::warn!("{}", warning);
+    }
+
     info!("已加载启动配置文件: {}", config_path);
     info!("正在初始化 Galax 网关引擎...");
 

@@ -291,7 +291,7 @@ impl Default for ObservabilityConfig {
 }
 
 /// 控制台管理服务配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AdminConsoleConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -303,6 +303,19 @@ pub struct AdminConsoleConfig {
     pub tls_cert: Option<String>,
     #[serde(default)]
     pub tls_key: Option<String>,
+}
+
+/// 手写 Debug：`jwt_secret` 脱敏输出，避免随 `GatewayConfig` 打印时将签名密钥明文泄露至日志。
+impl std::fmt::Debug for AdminConsoleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminConsoleConfig")
+            .field("enabled", &self.enabled)
+            .field("port", &self.port)
+            .field("jwt_secret", &"******")
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .finish()
+    }
 }
 
 impl AdminConsoleConfig {

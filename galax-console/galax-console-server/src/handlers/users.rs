@@ -75,10 +75,7 @@ pub async fn create_user(
         .await;
     match result {
         Ok(()) => {
-            // 用户快照缓存失效:新用户立即可登录并访问 API,
-            // 不再受最长 5s 的鉴权回查缓存滞后影响(否则 5s 内 API 请求 401)
-            *state.user_cache.lock() = None;
-            // 配置快照缓存一并失效:写入成功,下一次读立即可见
+            // 配置快照缓存失效:新用户立即可登录并访问 API
             state.invalidate_config_cache();
             StatusCode::CREATED.into_response()
         }
@@ -153,9 +150,7 @@ pub async fn update_user(
         .await;
     match result {
         Ok(()) => {
-            // 用户快照缓存失效:角色/密码变更立即生效(被降级的管理员旧 token 不再放行)
-            *state.user_cache.lock() = None;
-            // 配置快照缓存一并失效:写入成功,下一次读立即可见
+            // 配置快照缓存失效:角色/密码变更立即生效(被降级/改密用户的旧 token 不再放行)
             state.invalidate_config_cache();
             Json(ApiResponse::success(())).into_response()
         }
@@ -204,9 +199,7 @@ pub async fn delete_user(
         .await;
     match result {
         Ok(()) => {
-            // 用户快照缓存失效:被删用户的 token 立即失效(不再最长 5s 内仍可访问 API)
-            *state.user_cache.lock() = None;
-            // 配置快照缓存一并失效:写入成功,下一次读立即可见
+            // 配置快照缓存失效:被删用户的 token 立即失效
             state.invalidate_config_cache();
             Json(ApiResponse::success(())).into_response()
         }

@@ -301,3 +301,20 @@ fn test_validate_accepts_valid_discovery() {
     }];
     assert!(cfg.validate().is_ok(), "合法 discovery 段应通过校验");
 }
+
+#[test]
+fn test_admin_console_config_debug_redacts_jwt_secret() {
+    let mut cfg = cfg_with_port(8000);
+    cfg.console.enabled = true;
+    cfg.console.jwt_secret = "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY=".to_string();
+
+    let dbg = format!("{cfg:?}");
+    assert!(
+        !dbg.contains("7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY="),
+        "Debug 输出不应包含真实 jwt_secret"
+    );
+    assert!(dbg.contains("******"), "Debug 输出应包含脱敏占位符");
+
+    let warnings = cfg.collect_security_warnings();
+    assert_eq!(warnings.len(), 1, "使用默认密钥时应收集到 1 条安全告警");
+}

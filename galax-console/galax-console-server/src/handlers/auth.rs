@@ -106,13 +106,14 @@ pub async fn auth_middleware(
 
     match decode::<Claims>(&token, &decoding_key, &validation) {
         Ok(token_data) => {
-            // 撤销语义:被删除的用户、被降级的管理员,其旧 token 在有效期内不得继续
-            // 生效。无状态 JWT 无法主动吊销,这里回查当前配置中的用户存在性与角色。
+            // 撤销语义:被删除的用户、被降级的管理员、以及改密前的旧 token 在有效期内
+            // 不得继续生效。回查当前配置中的用户存在性、角色与最后更新时间(updated_at)。
             let username = token_data.claims.sub;
             let role = token_data.claims.role;
-            let still_valid = check_user_valid(&state, &username, role).await;
+            let iat = token_data.claims.iat;
+            let still_valid = check_user_valid(&state, &username, role, iat).await;
             if !still_valid {
-                return unauthorized("账号不存在或已被停用,请重新登录");
+                return unauthorized("账号不存在、已改密或权限已变更,请重新登录");
             }
             let current = CurrentUser { username, role };
             let mut request = request;
@@ -138,53 +139,40 @@ lazy_static::lazy_static! {
     .expect("注册 galax_console_auth_fail_open_total 指标失败");
 }
 
-/// 鉴权回查:用户存在且角色未变则通过。
-///
-/// - 用户快照带 5s TTL 缓存,避免每个 API 请求都触发一次全量配置加载
-///   (File=读文件解析 / Nacos=HTTP / MySQL=查询,前端并发请求会放大为持续存储负载);
-/// - 配置源瞬时故障时**放行**本次请求(撤销检查暂时失效,验签本身已通过):
-///   否则一次可恢复的存储抖动会把所有在线会话打成 401,前端清 token 全员登出,
-///   且登录接口同样因读配置失败而 500,控制台整体不可用。
-async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole) -> bool {
-    use std::time::{Duration, Instant};
-    const CACHE_TTL: Duration = Duration::from_secs(5);
+/// 校验证书签发快照与当前用户列表是否一致（存在、角色未变、且签发时刻不早于最近改密/改角色时间）。
+fn is_user_record_valid(
+    users: &[galax_common::UserDefinition],
+    username: &str,
+    role: UserRole,
+    iat: u64,
+) -> bool {
+    users
+        .iter()
+        .find(|u| u.username.eq_ignore_ascii_case(username))
+        .is_some_and(|u| u.role == role && (iat as i64) >= u.updated_at)
+}
 
-    // 1. 尝试命中 TTL 缓存
-    let snapshot: Option<Vec<galax_common::UserDefinition>> = {
-        let cache = state.user_cache.lock();
-        cache
-            .as_ref()
-            .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
-            .map(|(_, users)| users.clone())
+/// 鉴权回查:统一复用 `AppState::load_config_cached()` 的 SingleFlight 防击穿缓存，
+/// 校验用户存在、角色未变且令牌签发时刻不早于最近改密/变更时间。
+///
+/// - 配置源瞬时故障时，若有过期配置快照则继续校验该快照；若连快照都没有则 fail-open 放行并递增告警指标。
+async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole, iat: u64) -> bool {
+    let cfg = match state.load_config_cached().await {
+        Ok(cfg) => Some(cfg),
+        Err(e) => {
+            log::warn!(
+                "鉴权回查读取配置失败,尝试使用历史快照(存储瞬时故障): {:?}",
+                e
+            );
+            state
+                .config_cache
+                .lock()
+                .as_ref()
+                .map(|(_, cached)| cached.clone())
+        }
     };
-    let users: Option<Vec<galax_common::UserDefinition>> = match snapshot {
-        Some(users) => Some(users),
-        None => match state.config_store.load_config().await {
-            Ok(cfg) => {
-                let users = cfg.users;
-                let snapshot = users.clone();
-                *state.user_cache.lock() = Some((Instant::now(), snapshot));
-                Some(users)
-            }
-            Err(e) => {
-                log::warn!("鉴权回查读取配置失败,本次请求放行(存储瞬时故障): {:?}", e);
-                // 有过期快照用之;无快照则放行。fail-open 计数统一由下方 None
-                // 分支递增——此处不再重复 inc,否则「存储故障且无任何快照」的
-                // 同一事件会被计两次(指标翻倍,告警失真)。
-                state
-                    .user_cache
-                    .lock()
-                    .as_ref()
-                    .map(|(_, users)| users.clone())
-            }
-        },
-    };
-    match users {
-        Some(users) => users
-            .iter()
-            .find(|u| u.username == username)
-            .map(|u| u.role == role)
-            .unwrap_or(false),
+    match cfg {
+        Some(cfg) => is_user_record_valid(&cfg.users, username, role, iat),
         None => {
             // 存储故障且无任何快照:放行(撤销检查暂时失效,指标可告警)
             AUTH_FAIL_OPEN_TOTAL.inc();
@@ -284,10 +272,7 @@ pub async fn setup_init_handler(
         .await;
     match result {
         Ok(()) => {
-            // 用户快照缓存失效:初始化成功立即生效,避免新管理员最长 5s 内
-            // 登录成功但 API 请求仍 401(缓存的用户列表不含新用户)
-            *state.user_cache.lock() = None;
-            // 配置快照缓存一并失效:写入成功,下一次读立即可见
+            // 配置快照缓存失效:初始化成功立即生效
             state.invalidate_config_cache();
             let (proto, port) = state.system_info.gateway_listen_info();
             issue_login_response(
@@ -419,4 +404,36 @@ pub async fn user_info_handler(
 /// 获取网关运行时系统信息(版本、监听端口、启动时间等只读快照)
 pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(ApiResponse::success((*state.system_info).clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_user(updated_at: i64) -> galax_common::UserDefinition {
+        galax_common::UserDefinition {
+            username: "Admin".to_string(),
+            role: UserRole::Admin,
+            password_hash: "$argon2id$dummy".to_string(),
+            created_at: 1000,
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn test_is_user_record_valid_revokes_token_issued_before_password_change() {
+        let users = vec![sample_user(2000)];
+        // 改密前签发的 token (iat=1999 < updated_at=2000) 必须被吊销
+        assert!(!is_user_record_valid(
+            &users,
+            "admin",
+            UserRole::Admin,
+            1999
+        ));
+        // 改密同秒或之后签发的 token (iat >= updated_at) 应放行（且用户名大小写不敏感）
+        assert!(is_user_record_valid(&users, "admin", UserRole::Admin, 2000));
+        assert!(is_user_record_valid(&users, "Admin", UserRole::Admin, 2001));
+        // 角色降级不匹配应拒绝
+        assert!(!is_user_record_valid(&users, "admin", UserRole::User, 2001));
+    }
 }

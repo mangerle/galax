@@ -187,13 +187,7 @@ impl GatewayConfig {
                 decoded.len()
             );
         }
-        const SHIPPED_DEFAULT_SECRET: &str = "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY=";
-        if jwt_secret == SHIPPED_DEFAULT_SECRET {
-            log::warn!(
-                "console.jwt_secret 使用的是仓库内置默认密钥,该值公开可知,任何看过仓库的人 \
-                 都能伪造管理员令牌。生产环境必须更换:`openssl rand -base64 32` 生成随机密钥"
-            );
-        }
+        // 安全告警由 collect_security_warnings() 收集并在日志系统就绪后输出，避免 validate() 早于 init_logger 执行被静默吞掉。
         match (&self.console.tls_cert, &self.console.tls_key) {
             (Some(c), Some(k)) => {
                 if !Path::new(c).is_file() {
@@ -220,5 +214,22 @@ impl GatewayConfig {
             );
         }
         Ok(())
+    }
+
+    /// 收集启动配置中的高危安全告警信息（供日志系统初始化完成后统一打印）。
+    ///
+    /// 启动配置校验早于 `logging::init_logger` 执行，若在 `validate` 内直接调用 `log::warn!`
+    /// 会被无声丢弃；拆分为纯返回列表后由入口在日志就绪时打印。
+    pub fn collect_security_warnings(&self) -> Vec<String> {
+        const SHIPPED_DEFAULT_SECRET: &str = "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY=";
+        let mut warnings = Vec::new();
+        if self.console.enabled && self.console.jwt_secret.trim() == SHIPPED_DEFAULT_SECRET {
+            warnings.push(
+                "console.jwt_secret 使用的是仓库内置默认密钥,该值公开可知,任何看过仓库的人 \
+                 都能伪造管理员令牌。生产环境必须更换:`openssl rand -base64 32` 生成随机密钥"
+                    .to_string(),
+            );
+        }
+        warnings
     }
 }
