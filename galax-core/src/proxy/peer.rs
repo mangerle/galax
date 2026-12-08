@@ -159,12 +159,17 @@ impl Gateway {
         let healthy_instances = lb.healthy_instances();
 
         let plugins = ctx.plugins.clone();
-        let chosen_instance = match plugins.as_deref().filter(|p| !p.is_empty()) {
-            // 仅当链上存在真正实现了 upstream_peer_filter 的插件时才克隆实例列表:
-            // 纯转发插件链(鉴权/限流/头处理等)直接走下方零克隆路径,
-            // 避免每请求 O(N) 分配克隆整张实例表(实例上千时是热路径显著开销)。
-            Some(plugins) if plugins.iter().any(|p| p.has_upstream_peer_filter()) => {
-                let mut instances = (*healthy_instances).clone();
+        let has_peer_filter = plugins
+            .as_deref()
+            .is_some_and(|p| !p.is_empty() && p.iter().any(|pl| pl.has_upstream_peer_filter()));
+        let has_failed_exclusions = !ctx.failed_instances.is_empty();
+
+        let chosen_instance = if has_peer_filter || has_failed_exclusions {
+            let mut instances = (*healthy_instances).clone();
+            if has_failed_exclusions {
+                instances.retain(|inst| !ctx.failed_instances.contains(&inst.instance_id));
+            }
+            if has_peer_filter && let Some(plugins) = plugins.as_deref() {
                 for plugin in plugins.iter() {
                     if let Err(e) = plugin
                         .upstream_peer_filter(session, &mut instances, ctx)
@@ -180,19 +185,18 @@ impl Gateway {
                         ));
                     }
                 }
-                if instances.is_empty() {
-                    return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
-                }
-                let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
-                lb.choose_with_key(&instances, hash_key)
             }
-            _ => {
-                if healthy_instances.is_empty() {
-                    return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
-                }
-                let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
-                lb.choose_with_key(&healthy_instances, hash_key)
+            if instances.is_empty() {
+                return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
             }
+            let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
+            lb.choose_with_key(&instances, hash_key)
+        } else {
+            if healthy_instances.is_empty() {
+                return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
+            }
+            let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
+            lb.choose_with_key(&healthy_instances, hash_key)
         };
 
         let instance = chosen_instance

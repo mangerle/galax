@@ -127,7 +127,18 @@ impl ProxyHttp for Gateway {
         ctx.short_circuited
     }
 
-    /// 6. 统一错误代理阶段
+    /// 6. 上游建连失败自动重试阶段
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        peer: &HttpPeer,
+        ctx: &mut Self::CTX,
+        e: pingora::BError,
+    ) -> pingora::BError {
+        self.handle_fail_to_connect(peer, ctx, e)
+    }
+
+    /// 7. 统一错误代理阶段
     async fn fail_to_proxy(
         &self,
         session: &mut Session,

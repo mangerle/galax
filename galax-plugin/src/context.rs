@@ -22,6 +22,10 @@ pub struct GatewayCtx {
     pub target_instance: Option<Arc<ServiceInstance>>,
     /// 在途连接数 RAII 守卫：随重试替换或请求上下文析构自动归还 `active_conns`
     in_flight_guard: Option<InFlightGuard>,
+    /// 本请求内连接失败并已记录避让的实例 ID 列表（正常路径零分配）
+    pub failed_instances: Vec<String>,
+    /// 上游建连阶段自动重试次数
+    pub upstream_retry_count: u8,
     /// 缓存的插件链，零堆分配传递
     pub plugins: Option<Arc<[Arc<dyn GatewayPlugin>]>>,
     /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。

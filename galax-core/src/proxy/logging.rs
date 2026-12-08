@@ -152,6 +152,35 @@ impl Gateway {
         log::info!(target: "access", "{}{}", access_msg, grpc_info);
     }
 
+    pub(crate) fn handle_fail_to_connect(
+        &self,
+        peer: &pingora::upstreams::peer::HttpPeer,
+        ctx: &mut GatewayCtx,
+        mut e: pingora::BError,
+    ) -> pingora::BError {
+        const MAX_CONNECT_RETRIES: u8 = 2;
+
+        if ctx.upstream_retry_count < MAX_CONNECT_RETRIES
+            && let Some(inst) = ctx.target_instance.take()
+        {
+            ctx.release_target_instance();
+            ctx.upstream_retry_count += 1;
+            let inst_id = inst.instance_id.clone();
+            ctx.failed_instances.push(inst_id.clone());
+            e.set_retry(true);
+            log::warn!(
+                "[{}] 连接上游节点 {} (instance_id={}) 失败，触发自动重试 ({}/{}): {:?}",
+                ctx.request_id,
+                peer._address,
+                inst_id,
+                ctx.upstream_retry_count,
+                MAX_CONNECT_RETRIES,
+                e
+            );
+        }
+        e
+    }
+
     pub(crate) async fn handle_fail_to_proxy(
         &self,
         session: &mut Session,

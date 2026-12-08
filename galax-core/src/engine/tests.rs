@@ -768,3 +768,87 @@ async fn test_direct_dns_failure_populates_negative_cache() {
         "负缓存条目应处于未过期状态"
     );
 }
+
+#[test]
+fn test_fail_to_connect_retries_and_tracks_failed_instances() {
+    use galax_discovery::ServiceInstance;
+    use pingora::upstreams::peer::HttpPeer;
+    use std::sync::atomic::Ordering;
+
+    let lb_registry = Arc::new(LoadBalancerRegistry::default());
+    let gw = Gateway::new(
+        lb_registry,
+        DynamicConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("创建 Gateway 失败");
+
+    let inst1 = Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst-1".to_string(),
+        ip: "127.0.0.1".to_string(),
+        port: 18081,
+        weight: 100,
+        metadata: HashMap::new(),
+        active_conns: Default::default(),
+    });
+    let inst2 = Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst-2".to_string(),
+        ip: "127.0.0.1".to_string(),
+        port: 18082,
+        weight: 100,
+        metadata: HashMap::new(),
+        active_conns: Default::default(),
+    });
+    let inst3 = Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst-3".to_string(),
+        ip: "127.0.0.1".to_string(),
+        port: 18083,
+        weight: 100,
+        metadata: HashMap::new(),
+        active_conns: Default::default(),
+    });
+
+    let mut ctx = galax_plugin::GatewayCtx::default();
+    let peer1 = HttpPeer::new(("127.0.0.1", 18081), false, String::new());
+    let peer2 = HttpPeer::new(("127.0.0.1", 18082), false, String::new());
+    let peer3 = HttpPeer::new(("127.0.0.1", 18083), false, String::new());
+
+    // 第 1 次建连失败：应标记重试并归还 inst1 连接计数
+    ctx.acquire_target_instance(inst1.clone());
+    assert_eq!(inst1.active_conns.load(Ordering::Relaxed), 1);
+    let err1 = gw.handle_fail_to_connect(
+        &peer1,
+        &mut ctx,
+        pingora::Error::new(pingora::ErrorType::ConnectRefused),
+    );
+    assert!(err1.retry());
+    assert_eq!(ctx.upstream_retry_count, 1);
+    assert_eq!(ctx.failed_instances, vec!["inst-1".to_string()]);
+    assert_eq!(inst1.active_conns.load(Ordering::Relaxed), 0);
+
+    // 第 2 次建连失败：仍允许重试
+    ctx.acquire_target_instance(inst2.clone());
+    let err2 = gw.handle_fail_to_connect(
+        &peer2,
+        &mut ctx,
+        pingora::Error::new(pingora::ErrorType::ConnectRefused),
+    );
+    assert!(err2.retry());
+    assert_eq!(ctx.upstream_retry_count, 2);
+    assert_eq!(ctx.failed_instances, vec!["inst-1", "inst-2"]);
+    assert_eq!(inst2.active_conns.load(Ordering::Relaxed), 0);
+
+    // 第 3 次建连失败：超过 MAX_CONNECT_RETRIES=2，不再重试
+    ctx.acquire_target_instance(inst3.clone());
+    let err3 = gw.handle_fail_to_connect(
+        &peer3,
+        &mut ctx,
+        pingora::Error::new(pingora::ErrorType::ConnectRefused),
+    );
+    assert!(!err3.retry());
+    assert_eq!(ctx.upstream_retry_count, 2);
+}
