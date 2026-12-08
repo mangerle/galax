@@ -77,6 +77,11 @@ pub struct JwtPlugin {
 }
 
 /// token 提取来源,凭证剥离按来源执行(Header 移除头,Query 剔除参数)。
+/// 单次请求允许提取的 JWT 候选令牌最大数量：
+/// 正常请求最多仅存在 1 个 Header 令牌或 1~2 个 Query 兜底令牌；限制上限可防止攻击者
+/// 构造海量同名 Query 参数（如 `?token=a&token=b...`）触发数百次非对称验签造成 CPU DoS。
+const MAX_TOKEN_CANDIDATES: usize = 3;
+
 enum TokenSource {
     Header,
     Query,
@@ -380,12 +385,19 @@ fn extract_token(
             }
         }
     }
-    // query 兜底(仅当配置了 query_name):扫描全部同名取值
-    if let Some(name) = query_name {
-        if let Some(q) = session.req_header().uri.query() {
-            for v in query_values(q, name) {
-                candidates.push((v, TokenSource::Query));
+    // query 兜底(仅当配置了 query_name):限制最大候选数防验签 CPU 放大
+    if let Some(name) = query_name
+        && let Some(q) = session.req_header().uri.query()
+    {
+        for v in query_values(q, name) {
+            if candidates.len() >= MAX_TOKEN_CANDIDATES {
+                log::debug!(
+                    "Jwt 插件: 候选令牌数量达到上限 {}，已截断多余 query 令牌",
+                    MAX_TOKEN_CANDIDATES
+                );
+                break;
             }
+            candidates.push((v, TokenSource::Query));
         }
     }
     candidates
@@ -725,5 +737,58 @@ mod tests {
         assert_eq!(headers.get("x-user-id").unwrap(), "1001");
         // 中文经过 percent-encode 保护注入 (BUG-4)
         assert_eq!(headers.get("x-user-name").unwrap(), "%E5%BC%A0%E4%B8%89");
+    }
+
+    #[tokio::test]
+    async fn test_extract_token_caps_query_candidates_to_prevent_dos() {
+        let config = JwtConfig {
+            secret: Some("super-secret-key".to_string()),
+            public_key: None,
+            algorithm: "HS256".to_string(),
+            header_name: Some("Authorization".to_string()),
+            token_prefix: Some("Bearer ".to_string()),
+            query_name: Some("token".to_string()),
+            issuer: None,
+            audience: None,
+            leeway_seconds: None,
+            require_exp: false,
+            inject_claims: None,
+            hide_credentials: false,
+        };
+        let plugin = JwtPlugin::new(config).unwrap();
+
+        let params: Vec<String> = (0..50).map(|i| format!("token=invalid_{i}")).collect();
+        let req_str = format!(
+            "GET /test?{} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            params.join("&")
+        );
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            client.write_all(req_str.as_bytes()).await.unwrap();
+        });
+        session.read_request().await.unwrap();
+
+        let candidates = extract_token(
+            &session,
+            &plugin.header_name,
+            &plugin.token_prefix,
+            &plugin.query_name,
+        );
+        assert_eq!(
+            candidates.len(),
+            MAX_TOKEN_CANDIDATES,
+            "候选令牌数应被严格截断为 MAX_TOKEN_CANDIDATES"
+        );
+
+        let mut ctx = GatewayCtx::default();
+        let act = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+        assert!(matches!(
+            act,
+            PluginAction::ShortCircuit { status: 401, .. }
+        ));
     }
 }
