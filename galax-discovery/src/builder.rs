@@ -89,7 +89,7 @@ pub async fn build_discovery_client_from_config(
                 domain.clone(),
                 *port,
                 *resolve_interval_secs,
-                ip_version.clone(),
+                *ip_version,
             )
             .await;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)

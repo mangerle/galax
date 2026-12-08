@@ -3,7 +3,7 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use galax_common::TimeoutConfig;
+use galax_common::LbPolicy;
 use galax_config::{
     ConfigEvent, DynamicConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation, ServiceConfig,
     UpstreamProtocol,
@@ -142,7 +142,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
     base.services.insert(
         "secure-svc".to_string(),
         ServiceConfig {
-            lb_policy: "round_robin".to_string(),
+            lb_policy: LbPolicy::RoundRobin,
             protocol: UpstreamProtocol::Http,
             tls: true,
             health_check: None,
@@ -251,7 +251,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
     config.services.insert(
         "svc1".to_string(),
         ServiceConfig {
-            lb_policy: "random".to_string(),
+            lb_policy: LbPolicy::Random,
             protocol: UpstreamProtocol::Http,
             tls: false,
             health_check: None,

@@ -354,7 +354,7 @@ impl HttpConfig {
 impl Default for HttpConfig {
     fn default() -> Self {
         HttpConfig {
-            enabled: false,
+            enabled: true,
             port: Self::default_port(),
         }
     }

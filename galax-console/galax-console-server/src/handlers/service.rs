@@ -117,7 +117,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
             if let Some(svc_conf) = dynamic_config.services.get(&svc_name) {
                 let s_str = protocol_to_scheme(svc_conf.protocol);
                 (
-                    svc_conf.lb_policy.clone(),
+                    svc_conf.lb_policy,
                     s_str.to_string(),
                     svc_conf.tls,
                     svc_conf.health_check.clone(),
@@ -125,7 +125,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
                 )
             } else {
                 (
-                    "round_robin".to_string(),
+                    galax_common::LbPolicy::RoundRobin,
                     "http".to_string(),
                     false,
                     None,
@@ -167,7 +167,7 @@ pub async fn update_service_config(
     };
 
     let service = galax_config::ServiceConfig {
-        lb_policy: payload.lb_policy.clone(),
+        lb_policy: payload.lb_policy,
         protocol,
         tls: payload.tls.unwrap_or(false),
         health_check: payload.health_check.clone(),

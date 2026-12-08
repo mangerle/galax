@@ -1,0 +1,176 @@
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::config::models::{McpServiceConfig, OpenapiConfig, OpenapiLocation};
+use crate::plugin::PluginDefinition;
+use crate::predicates::Predicates;
+use crate::route::RouteDefinition;
+use crate::service::{HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig};
+use crate::store::StoreError;
+
+fn dummy_route(id: &str, path: &str) -> RouteDefinition {
+    RouteDefinition {
+        id: id.to_string(),
+        uri: "lb://svc".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec![path.to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    }
+}
+
+#[test]
+fn test_validate_services_valid() {
+    let mut services = BTreeMap::new();
+    let svc = ServiceConfig {
+        lb_policy: LbPolicy::RoundRobin,
+        health_check: Some(HealthCheckConfig {
+            check_type: HealthCheckType::Http,
+            path: "/health".to_string(),
+            interval_secs: 5,
+            timeout_ms: 1000,
+            consecutive_success: 2,
+            consecutive_failure: 3,
+            parallel: false,
+        }),
+        ..Default::default()
+    };
+    services.insert("user-service".to_string(), svc);
+
+    assert!(validate_services(&services).is_ok());
+}
+
+#[test]
+fn test_validate_services_invalid_health_check() {
+    let mut services = BTreeMap::new();
+    let svc = ServiceConfig {
+        health_check: Some(HealthCheckConfig {
+            check_type: HealthCheckType::Http,
+            path: "health_without_slash".to_string(),
+            interval_secs: 0,
+            timeout_ms: 1000,
+            consecutive_success: 2,
+            consecutive_failure: 3,
+            parallel: false,
+        }),
+        ..Default::default()
+    };
+    services.insert("user-service".to_string(), svc);
+
+    let err = validate_services(&services).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<StoreError>(),
+        Some(StoreError::Validation(_))
+    ));
+}
+
+#[test]
+fn test_validate_returns_store_error_validation() {
+    let cfg = DynamicConfig {
+        global_plugins: vec![PluginDefinition {
+            name: "   ".to_string(),
+            args: None,
+            order: 0,
+        }],
+        ..Default::default()
+    };
+    let err = cfg.validate().unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<StoreError>(),
+        Some(StoreError::Validation(_))
+    ));
+}
+
+#[test]
+fn test_validate_route_rejects_non_trailing_wildcard_and_empty_plugin() {
+    let bad_wildcard = dummy_route("r1", "/api/**/detail");
+    let err = validate_route_entity(&bad_wildcard).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<StoreError>(),
+        Some(StoreError::Validation(_))
+    ));
+
+    let mut bad_plugin = dummy_route("r2", "/api/**");
+    bad_plugin.plugins.push(PluginDefinition {
+        name: "".to_string(),
+        args: None,
+        order: 0,
+    });
+    let err2 = validate_route_entity(&bad_plugin).unwrap_err();
+    assert!(matches!(
+        err2.downcast_ref::<StoreError>(),
+        Some(StoreError::Validation(_))
+    ));
+}
+
+#[test]
+fn test_validate_mcp_rejects_empty_id() {
+    let svc = McpServiceConfig {
+        id: "   ".to_string(),
+        enabled: true,
+        base_path: None,
+        upstream: None,
+        openapi: OpenapiConfig {
+            source: OpenapiLocation::Inline {
+                content: "openapi: 3.0.0".to_string(),
+            },
+            include: vec![],
+            exclude: vec![],
+        },
+        description: None,
+    };
+    let err = validate_mcp_entity(&svc, "/mcp-servers").unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<StoreError>(),
+        Some(StoreError::Validation(_))
+    ));
+}
+
+#[test]
+fn test_validate_cert_and_domain_reject_whitespace() {
+    let cert = CertificateConfig {
+        id: "c1".to_string(),
+        cert: "   ".to_string(),
+        key: "key".to_string(),
+    };
+    assert!(matches!(
+        validate_certificate_entity(&cert)
+            .unwrap_err()
+            .downcast_ref::<StoreError>(),
+        Some(StoreError::Validation(_))
+    ));
+
+    let domain = DomainConfig {
+        host: "api.example.com".to_string(),
+        certificate_id: Some("   ".to_string()),
+        https_mode: crate::HttpsMode::Off,
+    };
+    assert!(matches!(
+        validate_domain_entity(&domain)
+            .unwrap_err()
+            .downcast_ref::<StoreError>(),
+        Some(StoreError::Validation(_))
+    ));
+}
+
+#[test]
+fn test_lb_policy_deserializes_aliases_and_empty_default() {
+    assert_eq!(
+        serde_json::from_str::<LbPolicy>(r#""wrr""#).unwrap(),
+        LbPolicy::WeightedRoundRobin
+    );
+    assert_eq!(
+        serde_json::from_str::<LbPolicy>(r#""KETAMA""#).unwrap(),
+        LbPolicy::ConsistentHash
+    );
+    assert_eq!(
+        serde_json::from_str::<LbPolicy>(r#""""#).unwrap(),
+        LbPolicy::RoundRobin
+    );
+    assert!(serde_json::from_str::<LbPolicy>(r#""unknown_algo""#).is_err());
+}

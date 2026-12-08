@@ -1,8 +1,71 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// DNS 服务发现的 IP 地址族过滤策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum IpVersion {
+    /// 仅保留 IPv4 地址（默认：多数网关环境无 IPv6 公网连通性）
+    #[default]
+    Ipv4,
+    /// 仅保留 IPv6 地址
+    Ipv6,
+    /// 同时保留 IPv4 与 IPv6 地址
+    Both,
+}
+
+impl IpVersion {
+    /// 返回规范化字符串表示。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+            Self::Both => "both",
+        }
+    }
+
+    /// 大小写不敏感解析 IP 版本过滤策略。
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ipv4" => Ok(Self::Ipv4),
+            "ipv6" => Ok(Self::Ipv6),
+            "both" => Ok(Self::Both),
+            _ => Err(format!(
+                "DNS ip_version [{raw}] 非法，须为 ipv4 / ipv6 / both"
+            )),
+        }
+    }
+}
+
+impl Display for IpVersion {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for IpVersion {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s)
+    }
+}
+
+impl Serialize for IpVersion {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for IpVersion {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse_str(&s).map_err(serde::de::Error::custom)
+    }
+}
 
 /// 服务实例信息定义。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,10 +205,9 @@ pub enum DiscoveryConfig {
         /// DNS 重新解析间隔(秒),默认 30;设为 0 表示仅启动时解析一次,不周期轮询。
         #[serde(default = "DiscoveryConfig::default_dns_resolve_interval")]
         resolve_interval_secs: u64,
-        /// IP 版本过滤:"ipv4" 仅保留 IPv4 地址,"ipv6" 仅保留 IPv6,"both" 全部保留。
-        /// 默认 "ipv4":多数网关部署环境无 IPv6 公网连通性,保留 IPv6 会导致轮询到不可达实例。
-        #[serde(default = "DiscoveryConfig::default_dns_ip_version")]
-        ip_version: String,
+        /// IP 版本过滤:Ipv4 / Ipv6 / Both，默认 Ipv4。
+        #[serde(default)]
+        ip_version: IpVersion,
     },
     /// Eureka 服务发现:定期从 Eureka Server 全量拉取服务列表与实例。
     Eureka {
@@ -239,9 +301,6 @@ impl Debug for DiscoveryConfig {
     }
 }
 
-/// 控制台返回给前端的发现源敏感凭据脱敏哨兵字符串。
-pub const SECRET_MASK: &str = "******";
-
 impl DiscoveryConfig {
     /// 默认启用状态(true)
     fn default_enabled() -> bool {
@@ -251,11 +310,6 @@ impl DiscoveryConfig {
     /// DNS 重新解析间隔默认值(秒)
     fn default_dns_resolve_interval() -> u64 {
         30
-    }
-
-    /// DNS IP 版本过滤默认值
-    fn default_dns_ip_version() -> String {
-        "ipv4".to_string()
     }
 
     /// Eureka 重新拉取与解析间隔默认值(秒)
@@ -361,56 +415,6 @@ impl DiscoveryConfig {
             }
         }
     }
-
-    /// 序列化为面向控制台/外部展示的 JSON，对所有含密码的发现源变体（Nacos / Eureka）
-    /// 统一将非空 `password` 脱敏为 [`SECRET_MASK`]。
-    ///
-    /// 采用穷尽 `match` 而非按名称字符串判断，确保未来新增发现源类型时由编译器强制检查脱敏覆盖。
-    pub fn to_redacted_json(&self) -> serde_json::Value {
-        let mut cfg_json = serde_json::to_value(self).unwrap_or(serde_json::json!(null));
-        let has_password = match self {
-            DiscoveryConfig::Nacos { password, .. } | DiscoveryConfig::Eureka { password, .. } => {
-                password.is_some()
-            }
-            DiscoveryConfig::Static { .. } | DiscoveryConfig::Dns { .. } => false,
-        };
-        if has_password && let Some(obj) = cfg_json.as_object_mut() {
-            obj.insert("password".to_string(), serde_json::json!(SECRET_MASK));
-        }
-        cfg_json
-    }
-
-    /// 还原控制台更新请求中以 [`SECRET_MASK`] 哨兵占位提交的密码字段，保留 `original` 中的真实密码。
-    ///
-    /// 若新提交的密码为其他值（新明文密码或 `None`），则保持新值不变。
-    pub fn restore_redacted_secrets(&mut self, original: &Self) {
-        match (self, original) {
-            (
-                DiscoveryConfig::Nacos {
-                    password: new_pw, ..
-                },
-                DiscoveryConfig::Nacos {
-                    password: old_pw, ..
-                },
-            )
-            | (
-                DiscoveryConfig::Eureka {
-                    password: new_pw, ..
-                },
-                DiscoveryConfig::Eureka {
-                    password: old_pw, ..
-                },
-            ) => {
-                if new_pw.as_deref() == Some(SECRET_MASK) {
-                    *new_pw = old_pw.clone();
-                }
-            }
-            (DiscoveryConfig::Static { .. }, _)
-            | (DiscoveryConfig::Dns { .. }, _)
-            | (DiscoveryConfig::Nacos { .. }, _)
-            | (DiscoveryConfig::Eureka { .. }, _) => {}
-        }
-    }
 }
 
 #[cfg(test)]
@@ -490,7 +494,7 @@ mod tests {
             domain: "api.example.com".to_string(),
             port: Some(8080),
             resolve_interval_secs: 30,
-            ip_version: "ipv4".to_string(),
+            ip_version: IpVersion::Ipv4,
         };
         // Dns 源不处理实例(实例由客户端运行期 DNS 解析生成),不应 panic
         src.ensure_instances();
@@ -505,7 +509,7 @@ mod tests {
             domain: "api.example.com".to_string(),
             port: Some(8080),
             resolve_interval_secs: 30,
-            ip_version: "ipv4".to_string(),
+            ip_version: IpVersion::Ipv4,
         };
         src.ensure_id();
         assert_eq!(src.id(), "dns-my-api");
@@ -520,7 +524,7 @@ mod tests {
             domain: "api.example.com".to_string(),
             port: Some(8080),
             resolve_interval_secs: 30,
-            ip_version: "ipv4".to_string(),
+            ip_version: IpVersion::Ipv4,
         };
         assert_eq!(src.type_name(), "Dns");
     }
@@ -575,64 +579,5 @@ mod tests {
         );
         // 配置字段仍正常输出
         assert!(json.contains("\"ip\":\"10.0.0.1\""));
-    }
-
-    #[test]
-    fn discovery_redacts_and_restores_nacos_and_eureka_passwords() {
-        let eureka = DiscoveryConfig::Eureka {
-            id: "eu-1".to_string(),
-            enabled: true,
-            service_urls: vec!["http://127.0.0.1:8761/eureka".to_string()],
-            refresh_interval_secs: 5,
-            username: Some("admin".to_string()),
-            password: Some("eureka-secret".to_string()),
-        };
-        let redacted = eureka.to_redacted_json();
-        assert_eq!(redacted["password"], SECRET_MASK);
-
-        // 提交哨兵应还原为原密码
-        let mut updated_with_mask = DiscoveryConfig::Eureka {
-            id: "eu-1".to_string(),
-            enabled: true,
-            service_urls: vec!["http://127.0.0.1:8761/eureka".to_string()],
-            refresh_interval_secs: 10,
-            username: Some("admin".to_string()),
-            password: Some(SECRET_MASK.to_string()),
-        };
-        updated_with_mask.restore_redacted_secrets(&eureka);
-        match &updated_with_mask {
-            DiscoveryConfig::Eureka { password, .. } => {
-                assert_eq!(password.as_deref(), Some("eureka-secret"));
-            }
-            _ => unreachable!(),
-        }
-
-        // 提交新明文密码应覆盖原密码
-        let mut updated_with_new_pw = DiscoveryConfig::Nacos {
-            id: "na-1".to_string(),
-            enabled: true,
-            server_addr: "http://127.0.0.1:8848".to_string(),
-            namespace: None,
-            group: None,
-            username: Some("nacos".to_string()),
-            password: Some("new-secret".to_string()),
-        };
-        let orig_nacos = DiscoveryConfig::Nacos {
-            id: "na-1".to_string(),
-            enabled: true,
-            server_addr: "http://127.0.0.1:8848".to_string(),
-            namespace: None,
-            group: None,
-            username: Some("nacos".to_string()),
-            password: Some("old-secret".to_string()),
-        };
-        assert_eq!(orig_nacos.to_redacted_json()["password"], SECRET_MASK);
-        updated_with_new_pw.restore_redacted_secrets(&orig_nacos);
-        match &updated_with_new_pw {
-            DiscoveryConfig::Nacos { password, .. } => {
-                assert_eq!(password.as_deref(), Some("new-secret"));
-            }
-            _ => unreachable!(),
-        }
     }
 }

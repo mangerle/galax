@@ -5,7 +5,8 @@ mod metrics;
 pub mod registry;
 mod rng;
 
-pub use load_balancer::{LbPolicy, LoadBalancer, ServiceLoadBalancer};
+pub use galax_common::LbPolicy;
+pub use load_balancer::{LoadBalancer, ServiceLoadBalancer};
 pub use registry::LoadBalancerRegistry;
 
 #[cfg(test)]

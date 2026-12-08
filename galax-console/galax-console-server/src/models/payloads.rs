@@ -1,10 +1,10 @@
-use galax_common::TimeoutConfig;
+use galax_common::{LbPolicy, TimeoutConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceConfigPayload {
-    pub lb_policy: String,
+    pub lb_policy: LbPolicy,
     pub protocol: Option<String>,
     pub tls: Option<bool>,
     pub health_check: Option<galax_config::dynamic::HealthCheckConfig>,

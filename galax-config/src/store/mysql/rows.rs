@@ -144,8 +144,11 @@ impl ServiceRow {
             ),
             None => None,
         };
+        let lb_policy = self.lb_policy.parse().map_err(|e: String| {
+            anyhow::anyhow!("反序列化服务 [{}] 的 lb_policy 失败: {e}", self.name)
+        })?;
         let service = ServiceConfig {
-            lb_policy: self.lb_policy,
+            lb_policy,
             protocol: varchar_to_enum(
                 &self.protocol,
                 &format!("services[{}].protocol", self.name),

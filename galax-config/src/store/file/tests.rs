@@ -66,7 +66,7 @@ services:
     assert_eq!(config.services.len(), 1);
     assert_eq!(
         config.services.get("user-service").unwrap().lb_policy,
-        "weighted_round_robin"
+        galax_common::LbPolicy::WeightedRoundRobin
     );
 }
 

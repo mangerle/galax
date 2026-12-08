@@ -476,7 +476,7 @@ impl MysqlConfigStore {
                  timeout = VALUES(timeout)",
         )
         .bind(name)
-        .bind(&service.lb_policy)
+        .bind(service.lb_policy.as_str())
         .bind(protocol_str)
         .bind(service.tls)
         .bind(health_check_str)

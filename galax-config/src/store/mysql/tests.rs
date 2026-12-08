@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use super::*;
 use galax_common::{
-    CertificateConfig, DiscoveryConfig, DomainConfig, HttpsMode, McpServiceConfig, OpenapiConfig,
-    OpenapiLocation, PluginDefinition, RouteDefinition, ServiceConfig, ServiceInstance,
-    UpstreamProtocol, UserDefinition, UserRole,
+    CertificateConfig, DiscoveryConfig, DomainConfig, HttpsMode, LbPolicy, McpServiceConfig,
+    OpenapiConfig, OpenapiLocation, PluginDefinition, RouteDefinition, ServiceConfig,
+    ServiceInstance, UpstreamProtocol, UserDefinition, UserRole,
 };
 
 /// 格式化为合法 mysql:// 带有可解析的主机/端口与简单密码。
@@ -90,7 +90,7 @@ fn plugin(name: &str) -> PluginDefinition {
 
 fn service() -> ServiceConfig {
     ServiceConfig {
-        lb_policy: "round_robin".to_string(),
+        lb_policy: LbPolicy::RoundRobin,
         protocol: UpstreamProtocol::Http,
         tls: false,
         health_check: None,

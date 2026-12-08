@@ -4,6 +4,7 @@ use crate::hub::SubscriptionHub;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use galax_common::IpVersion;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -55,7 +56,7 @@ impl DnsDiscoveryClient {
         domain: String,
         port: Option<u16>,
         resolve_interval_secs: u64,
-        ip_version: String,
+        ip_version: IpVersion,
     ) -> Self {
         let instances = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let hub = Arc::new(SubscriptionHub::new());
@@ -67,7 +68,7 @@ impl DnsDiscoveryClient {
         // 不视为失败——旧实现用「实例列表为空」判定,把空结果误当失败,
         // 启动无谓的一次性后台任务(多解析一次即退出,行为无害但语义不符)。
         let mut initial_failed = false;
-        match Self::resolve_domain(&domain, &service_name, port, &ip_version).await {
+        match Self::resolve_domain(&domain, &service_name, port, ip_version).await {
             Ok(insts) => {
                 log::info!(
                     "DNS 源 [id={}, service={}, domain={}] 初始解析成功,{} 个实例",
@@ -101,7 +102,7 @@ impl DnsDiscoveryClient {
             let task_domain = domain.clone();
             let task_service = service_name.clone();
             let task_id = id.clone();
-            let task_ip_version = ip_version.clone();
+            let task_ip_version = ip_version;
             let task_shutdown = shutdown_token.clone();
             Some(tokio::spawn(async move {
                 let interval = Duration::from_secs(if resolve_interval_secs > 0 {
@@ -120,7 +121,7 @@ impl DnsDiscoveryClient {
                             break;
                         }
                     }
-                    match Self::resolve_domain(&task_domain, &task_service, port, &task_ip_version)
+                    match Self::resolve_domain(&task_domain, &task_service, port, task_ip_version)
                         .await
                     {
                         Ok(new_insts) => {
@@ -194,7 +195,7 @@ impl DnsDiscoveryClient {
     ///
     /// 使用系统 DNS 解析器(tokio::net::lookup_host),5s 超时防无限阻塞。
     /// 多 A 记录每个 IP 生成一个实例,IP 去重。
-    /// `ip_version` 过滤:"ipv4" 仅保留 IPv4,"ipv6" 仅保留 IPv6,"both" 全部保留。
+    /// `ip_version` 过滤:`Ipv4` 仅保留 IPv4,`Ipv6` 仅保留 IPv6,`Both` 全部保留。
     /// `port` 为 None 时实例端口设为 0(哨兵值),由 `select_lb_peer` 按路由
     /// TLS 设置解析为 80/443;DNS lookup 本身用 0 端口(仅做 A 记录查询)。
     /// instance_id 格式 `ip#port#service_name`,与 Static/Nacos 对齐,确保多源同实例可去重。
@@ -202,7 +203,7 @@ impl DnsDiscoveryClient {
         domain: &str,
         service_name: &str,
         port: Option<u16>,
-        ip_version: &str,
+        ip_version: IpVersion,
     ) -> Result<Vec<ServiceInstance>> {
         // DNS lookup 需要端口参数,但 A 记录查询不依赖端口;用 0 即可
         let lookup_port = port.unwrap_or(0);
@@ -214,8 +215,8 @@ impl DnsDiscoveryClient {
         .map_err(|_| anyhow::anyhow!("DNS 解析超时(5s)"))?
         .map_err(|e| anyhow::anyhow!("DNS 解析失败:{:?}", e))?;
 
-        let want_v4 = ip_version != "ipv6";
-        let want_v6 = ip_version != "ipv4";
+        let want_v4 = ip_version != IpVersion::Ipv6;
+        let want_v6 = ip_version != IpVersion::Ipv4;
 
         let mut seen = HashSet::new();
         let mut instances = Vec::new();
@@ -340,7 +341,7 @@ mod tests {
             "nonexistent.invalid".to_string(),
             Some(8080),
             0,
-            "ipv4".to_string(),
+            IpVersion::Ipv4,
         )
         .await;
         assert_eq!(client.client_name(), "Dns");
@@ -355,7 +356,7 @@ mod tests {
             "nonexistent.invalid".to_string(),
             Some(8080),
             0,
-            "ipv4".to_string(),
+            IpVersion::Ipv4,
         )
         .await;
         let insts = client.get_instances("my-api").await.unwrap();
@@ -370,7 +371,7 @@ mod tests {
             "localhost".to_string(),
             Some(8080),
             0,
-            "ipv4".to_string(),
+            IpVersion::Ipv4,
         )
         .await;
         let insts = client.get_instances("wrong-service").await.unwrap();
@@ -385,7 +386,7 @@ mod tests {
             "localhost".to_string(),
             Some(8080),
             0,
-            "ipv4".to_string(),
+            IpVersion::Ipv4,
         )
         .await;
         let insts = client.get_instances("my-api").await.unwrap();
@@ -407,7 +408,7 @@ mod tests {
             "localhost".to_string(),
             None,
             0,
-            "ipv4".to_string(),
+            IpVersion::Ipv4,
         )
         .await;
         let insts = client.get_instances("my-api").await.unwrap();
@@ -425,7 +426,7 @@ mod tests {
             "localhost".to_string(),
             Some(8080),
             0,
-            "ipv4".to_string(),
+            IpVersion::Ipv4,
         )
         .await;
         let svcs = client.get_services().await.unwrap();
@@ -443,7 +444,7 @@ mod tests {
             "localhost".to_string(),
             Some(8080),
             0,
-            "ipv4".to_string(),
+            IpVersion::Ipv4,
         )
         .await;
         let err = client
@@ -464,7 +465,7 @@ mod tests {
             "localhost".to_string(),
             Some(8080),
             0,
-            "ipv4".to_string(),
+            IpVersion::Ipv4,
         )
         .await;
         let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
@@ -494,7 +495,7 @@ mod tests {
             "localhost".to_string(),
             Some(8080),
             1,
-            "ipv4".to_string(),
+            IpVersion::Ipv4,
         )
         .await;
         client.dispose().await.unwrap();
@@ -504,9 +505,10 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_domain_deduplicates_ips() {
-        let insts = DnsDiscoveryClient::resolve_domain("localhost", "my-api", Some(8080), "ipv4")
-            .await
-            .unwrap();
+        let insts =
+            DnsDiscoveryClient::resolve_domain("localhost", "my-api", Some(8080), IpVersion::Ipv4)
+                .await
+                .unwrap();
         let ips: Vec<&str> = insts.iter().map(|i| i.ip.as_str()).collect();
         let unique_ips: HashSet<&str> = ips.iter().copied().collect();
         assert_eq!(ips.len(), unique_ips.len(), "IP 不应有重复");

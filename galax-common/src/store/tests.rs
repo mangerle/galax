@@ -6,7 +6,7 @@ use crate::config::{
 };
 use crate::discovery::DiscoveryConfig;
 use crate::route::RouteDefinition;
-use crate::service::ServiceConfig;
+use crate::service::{LbPolicy, ServiceConfig};
 use std::collections::{BTreeMap, HashMap};
 
 fn route(id: &str, uri: &str) -> RouteDefinition {
@@ -15,7 +15,7 @@ fn route(id: &str, uri: &str) -> RouteDefinition {
 
 fn service(lb_policy: &str) -> ServiceConfig {
     ServiceConfig {
-        lb_policy: lb_policy.to_string(),
+        lb_policy: lb_policy.parse().unwrap(),
         protocol: Default::default(),
         tls: false,
         health_check: None,
@@ -181,15 +181,16 @@ fn test_diff_services_domains_certs_mcp() {
         ..Default::default()
     };
     let mut new = prev.clone();
-    new.services.get_mut("s1").unwrap().lb_policy = "random".to_string();
+    new.services.get_mut("s1").unwrap().lb_policy = LbPolicy::Random;
     new.domains.clear();
     new.certificates[0].cert = "/c2.pem".to_string();
     new.mcp_services.clear();
 
     let events = diff_configs(&prev, &new);
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, ConfigEvent::ServiceUpserted(name, cfg) if name == "s1" && cfg.lb_policy == "random")));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        ConfigEvent::ServiceUpserted(name, cfg) if name == "s1" && cfg.lb_policy == LbPolicy::Random
+    )));
     assert!(
         events
             .iter()

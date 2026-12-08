@@ -29,9 +29,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use galax_common::{
-    CertificateConfig, DomainConfig, HealthCheckConfig, HttpsMode, McpServiceConfig, OpenapiConfig,
-    OpenapiLocation, PluginDefinition, Predicates, RouteDefinition, ServiceConfig,
-    UpstreamProtocol,
+    CertificateConfig, DomainConfig, HealthCheckConfig, HealthCheckType, HttpsMode, LbPolicy,
+    McpServiceConfig, OpenapiConfig, OpenapiLocation, PluginDefinition, Predicates,
+    RouteDefinition, ServiceConfig, UpstreamProtocol,
 };
 use galax_config::{ConfigStore, FileConfigStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -749,7 +749,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
     println!("== [3/6] 服务配置 CRUD ==");
 
     let fast_check = HealthCheckConfig {
-        check_type: "http".into(),
+        check_type: HealthCheckType::Http,
         path: "/sick".into(),
         interval_secs: 1,
         timeout_ms: 1000,
@@ -763,7 +763,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
         .upsert_service(
             "echo-svc".into(),
             ServiceConfig {
-                lb_policy: "round_robin".into(),
+                lb_policy: LbPolicy::RoundRobin,
                 protocol: UpstreamProtocol::Http,
                 tls: false,
                 health_check: Some(fast_check.clone()),
@@ -788,7 +788,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
         .upsert_service(
             "echo-svc".into(),
             ServiceConfig {
-                lb_policy: "round_robin".into(),
+                lb_policy: LbPolicy::RoundRobin,
                 protocol: UpstreamProtocol::Http,
                 tls: false,
                 health_check: Some(recover),
@@ -810,7 +810,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
         .upsert_service(
             "echo-svc".into(),
             ServiceConfig {
-                lb_policy: "round_robin".into(),
+                lb_policy: LbPolicy::RoundRobin,
                 protocol: UpstreamProtocol::Http,
                 tls: false,
                 health_check: None,
@@ -1069,7 +1069,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
         .upsert_service(
             "echo-svc".into(),
             ServiceConfig {
-                lb_policy: "round_robin".into(),
+                lb_policy: LbPolicy::RoundRobin,
                 protocol: UpstreamProtocol::Http,
                 tls: false,
                 health_check: None,

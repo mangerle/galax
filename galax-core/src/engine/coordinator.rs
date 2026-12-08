@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 
+use galax_common::LbPolicy;
 use galax_config::{ConfigEvent, DynamicConfig};
 use galax_discovery::build_discovery_client_from_config;
 
@@ -13,7 +14,7 @@ use super::{
 };
 
 type LbConfigMaps = (
-    HashMap<String, String>,
+    HashMap<String, LbPolicy>,
     HashMap<String, Option<galax_config::dynamic::HealthCheckConfig>>,
 );
 
@@ -22,7 +23,7 @@ fn extract_lb_configs(config: &DynamicConfig) -> LbConfigMaps {
     let mut policies = HashMap::with_capacity(config.services.len());
     let mut health_checks = HashMap::with_capacity(config.services.len());
     for (k, v) in &config.services {
-        policies.insert(k.clone(), v.lb_policy.clone());
+        policies.insert(k.clone(), v.lb_policy);
         health_checks.insert(k.clone(), v.health_check.clone());
     }
     (policies, health_checks)

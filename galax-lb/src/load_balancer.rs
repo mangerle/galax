@@ -46,45 +46,7 @@ pub trait LoadBalancer: Send + Sync {
     }
 }
 
-/// 负载均衡策略枚举
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LbPolicy {
-    RoundRobin,
-    Random,
-    WeightedRoundRobin,
-    WeightedRandom,
-    LeastConnections,
-    P2c,
-    ConsistentHash,
-}
-
-impl LbPolicy {
-    /// 将策略名称解析为 [`LbPolicy`]。
-    ///
-    /// 合法值(大小写不敏感)及别名:
-    /// - `round_robin`
-    /// - `random`
-    /// - `weighted_round_robin`(别名 `wrr`)
-    /// - `weighted_random`(别名 `wr`、`weight`)
-    /// - `least_connections`(别名 `least_conn`、`lc`)
-    /// - `p2c`(别名 `power_of_two_choices`)
-    /// - `consistent_hash`(别名 `ch`、`ketama`)
-    ///
-    /// 未知名称返回 `None`,由调用方决定告警与回落策略,
-    /// 避免「拼错策略名静默生效 round_robin」的排坑灾难。
-    pub fn from_policy_name(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "round_robin" => Some(Self::RoundRobin),
-            "random" => Some(Self::Random),
-            "weighted_round_robin" | "wrr" => Some(Self::WeightedRoundRobin),
-            "weighted_random" | "wr" | "weight" => Some(Self::WeightedRandom),
-            "least_connections" | "least_conn" | "lc" => Some(Self::LeastConnections),
-            "p2c" | "power_of_two_choices" => Some(Self::P2c),
-            "consistent_hash" | "ch" | "ketama" => Some(Self::ConsistentHash),
-            _ => None,
-        }
-    }
-}
+use galax_common::{HealthCheckType, LbPolicy};
 
 // ==================== 单个服务的负载均衡器容器 ====================
 
@@ -104,7 +66,7 @@ fn build_balancer(policy: LbPolicy) -> Arc<dyn LoadBalancer> {
         LbPolicy::WeightedRoundRobin => Arc::new(WeightedRoundRobinBalancer::new()),
         LbPolicy::WeightedRandom => Arc::new(WeightedRandomBalancer::new()),
         LbPolicy::LeastConnections => Arc::new(LeastConnectionsBalancer::new()),
-        LbPolicy::P2c => Arc::new(PowerOfTwoChoicesBalancer::new()),
+        LbPolicy::PowerOfTwoChoices => Arc::new(PowerOfTwoChoicesBalancer::new()),
         LbPolicy::RoundRobin => Arc::new(RoundRobinBalancer::new()),
         LbPolicy::ConsistentHash => Arc::new(ConsistentHashBalancer::new()),
     }
@@ -193,11 +155,12 @@ impl ServiceLoadBalancer {
             };
         // 初始兜底端口:与检查类型对齐(https → 443,其余 → 80)。
         // 无健康检查时默认 80(字段仅在有检查时被读取)。
-        let default_port = if health_check_config.is_some_and(|c| c.check_type == "https") {
-            443
-        } else {
-            80
-        };
+        let default_port =
+            if health_check_config.is_some_and(|c| c.check_type == HealthCheckType::Https) {
+                443
+            } else {
+                80
+            };
 
         let arc_instances: Vec<Arc<ServiceInstance>> =
             initial_instances.into_iter().map(Arc::new).collect();
@@ -382,7 +345,7 @@ impl ServiceLoadBalancer {
     pub fn needs_conn_tracking(&self) -> bool {
         matches!(
             self.balancer.load().policy,
-            LbPolicy::LeastConnections | LbPolicy::P2c
+            LbPolicy::LeastConnections | LbPolicy::PowerOfTwoChoices
         )
     }
 
@@ -439,7 +402,11 @@ impl ServiceLoadBalancer {
                     .store(cfg.interval_secs, Ordering::Relaxed);
                 self.health_parallel.store(cfg.parallel, Ordering::Relaxed);
                 // 兜底端口随检查类型联动:https → 443,其余 → 80(见字段注释)
-                let default_port = if cfg.check_type == "https" { 443 } else { 80 };
+                let default_port = if cfg.check_type == HealthCheckType::Https {
+                    443
+                } else {
+                    80
+                };
                 self.health_default_port
                     .store(default_port, Ordering::Relaxed);
                 let new_backends = build_health_backends(&instances, default_port, None);
@@ -713,10 +680,10 @@ fn build_health_checker(
 
     let timeout = Duration::from_millis(cfg.timeout_ms);
 
-    match cfg.check_type.as_str() {
-        "tcp" => build_tcp_checker(timeout, cfg),
-        "http" | "https" => {
-            let tls = cfg.check_type == "https";
+    match cfg.check_type {
+        HealthCheckType::Tcp => build_tcp_checker(timeout, cfg),
+        HealthCheckType::Http | HealthCheckType::Https => {
+            let tls = cfg.check_type == HealthCheckType::Https;
             // 覆盖默认请求路径:先构建 RequestHeader 并校验 Host 合法性，
             // 避免 Pingora 0.9.1 的 HttpHealthCheck::new 内部 append_header().unwrap() 对非法服务名 panic
             match RequestHeader::build("GET", cfg.path.as_bytes(), None) {
@@ -751,13 +718,6 @@ fn build_health_checker(
                 }
             }
         }
-        _ => {
-            log::warn!(
-                "未知健康检查类型 [type={}]，已回落到 TCP 健康检查",
-                cfg.check_type
-            );
-            build_tcp_checker(timeout, cfg)
-        }
     }
 }
 
@@ -769,7 +729,7 @@ mod tests {
     #[test]
     fn test_build_health_checker_invalid_service_name_fallback() {
         let cfg = HealthCheckConfig {
-            check_type: "http".to_string(),
+            check_type: HealthCheckType::Http,
             interval_secs: 5,
             timeout_ms: 1000,
             consecutive_success: 2,
@@ -788,7 +748,7 @@ mod tests {
     #[test]
     fn test_build_health_checker_invalid_path_fallback() {
         let cfg = HealthCheckConfig {
-            check_type: "http".to_string(),
+            check_type: HealthCheckType::Http,
             interval_secs: 5,
             timeout_ms: 1000,
             consecutive_success: 2,

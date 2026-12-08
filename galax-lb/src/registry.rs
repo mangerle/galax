@@ -7,10 +7,10 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tokio::sync::OnceCell;
 
-use galax_common::HealthCheckConfig;
+use galax_common::{HealthCheckConfig, LbPolicy};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient, SubscriptionToken};
 
-use crate::load_balancer::{LbPolicy, ServiceLoadBalancer};
+use crate::load_balancer::ServiceLoadBalancer;
 
 /// 单服务的懒加载 cell:OnceCell 内保存 `Result<LB + 订阅句柄>`,
 /// 构建失败时调用方移除 cell 使下次请求重试。
@@ -29,9 +29,9 @@ pub struct LoadBalancerRegistry {
     /// 延迟注入是为了让 Nacos 等依赖 Runtime 的客户端能在 Pingora Runtime 内构造,
     /// 避免在临时 Runtime 构造后因 Runtime 销毁导致长连接断开。
     discovery_client: OnceCell<Arc<CompositeDiscoveryClient>>,
-    /// 服务名 → 负载均衡策略名 的映射。使用 [`ArcSwap`] 使得热路径读取无锁,
+    /// 服务名 → 负载均衡策略 的映射。使用 [`ArcSwap`] 使得热路径读取无锁,
     /// [`apply_policies`](Self::apply_policies) 通过整体替换完成原子更新。
-    service_policies: ArcSwap<HashMap<String, String>>,
+    service_policies: ArcSwap<HashMap<String, LbPolicy>>,
     /// 服务名 → 健康检查配置 的映射, 用于懒加载时构建健康检查器。
     /// 为 `None` 表示该服务不启用健康检查。
     health_check_configs: ArcSwap<HashMap<String, Option<HealthCheckConfig>>>,
@@ -68,7 +68,7 @@ impl Default for LoadBalancerRegistry {
 }
 
 impl LoadBalancerRegistry {
-    pub fn new(service_policies: HashMap<String, String>) -> Self {
+    pub fn new(service_policies: HashMap<String, LbPolicy>) -> Self {
         Self {
             discovery_client: OnceCell::new(),
             service_policies: ArcSwap::new(Arc::new(service_policies)),
@@ -215,23 +215,10 @@ impl LoadBalancerRegistry {
 
         // 读取当前生效的策略快照,unknown 服务回落到 round_robin
         let policies = self.service_policies.load();
-        let policy_str = policies
+        let policy = policies
             .get(service_name)
-            .map(|s| s.as_str())
-            .unwrap_or("round_robin");
-        let policy = match LbPolicy::from_policy_name(policy_str) {
-            Some(p) => p,
-            None => {
-                // 拼错的策略名不静默生效:告警并回落 round_robin,
-                // 让运维在首笔请求时即可从日志发现配置错误
-                log::warn!(
-                    "服务 [service={}] 配置了未知的负载均衡策略 [policy={:?}]，已回落到 round_robin",
-                    service_name,
-                    policy_str
-                );
-                LbPolicy::RoundRobin
-            }
-        };
+            .copied()
+            .unwrap_or(LbPolicy::RoundRobin);
 
         // 读取当前生效的健康检查配置
         let hc_configs = self.health_check_configs.load();
@@ -396,7 +383,7 @@ impl LoadBalancerRegistry {
     /// - 保留已有实例列表、健康检查状态机、`active_conns` 与注册中心订阅；
     /// - 被移除显式策略的服务回落为默认的 `RoundRobin`；
     /// - 新配置新增显式策略但此前已按默认策略懒加载的服务直接原位切换为新策略。
-    pub async fn apply_policies(&self, new_policies: HashMap<String, String>) {
+    pub async fn apply_policies(&self, new_policies: HashMap<String, LbPolicy>) {
         // 关键顺序：先 store 新策略快照，再遍历已有 cells 原位切换，
         // 确保并发冷路径懒加载不会读到旧策略。
         self.service_policies.store(Arc::new(new_policies));
@@ -406,20 +393,7 @@ impl LoadBalancerRegistry {
         for entry in self.cells.iter() {
             let svc = entry.key();
             if let Some(Ok((lb, _))) = entry.value().get() {
-                let target_policy = match policies.get(svc).map(|s| s.as_str()) {
-                    Some(raw) => match LbPolicy::from_policy_name(raw) {
-                        Some(p) => p,
-                        None => {
-                            log::warn!(
-                                "服务 [service={}] 热更新了未知的负载均衡策略 [policy={:?}]，已回落到 round_robin",
-                                svc,
-                                raw
-                            );
-                            LbPolicy::RoundRobin
-                        }
-                    },
-                    None => LbPolicy::RoundRobin,
-                };
+                let target_policy = policies.get(svc).copied().unwrap_or(LbPolicy::RoundRobin);
                 if lb.reconfigure_policy(target_policy) {
                     updated += 1;
                     log::info!(
@@ -546,7 +520,7 @@ mod tests {
     #[tokio::test]
     async fn test_apply_policies_changed_strategy_updates_in_place() {
         let mut init_p = StdHashMap::new();
-        init_p.insert("X".to_string(), "round_robin".to_string());
+        init_p.insert("X".to_string(), LbPolicy::RoundRobin);
         let reg = LoadBalancerRegistry::new(init_p);
         reg.set_discovery_client(empty_discovery());
 
@@ -557,7 +531,7 @@ mod tests {
         assert_eq!(lb1.policy(), LbPolicy::RoundRobin);
 
         let mut new_p = StdHashMap::new();
-        new_p.insert("X".to_string(), "random".to_string());
+        new_p.insert("X".to_string(), LbPolicy::Random);
         reg.apply_policies(new_p).await;
 
         let lb2 = reg
@@ -574,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn test_apply_policies_unchanged_strategy_keeps_instance() {
         let mut init_p = StdHashMap::new();
-        init_p.insert("Y".to_string(), "round_robin".to_string());
+        init_p.insert("Y".to_string(), LbPolicy::RoundRobin);
         let reg = LoadBalancerRegistry::new(init_p);
         reg.set_discovery_client(empty_discovery());
         let lb1 = reg
@@ -583,7 +557,7 @@ mod tests {
             .expect("create ok");
 
         let mut same = StdHashMap::new();
-        same.insert("Y".to_string(), "round_robin".to_string());
+        same.insert("Y".to_string(), LbPolicy::RoundRobin);
         reg.apply_policies(same).await;
 
         let lb2 = reg
@@ -597,7 +571,7 @@ mod tests {
     #[tokio::test]
     async fn test_apply_policies_removed_service_falls_back_to_default_in_place() {
         let mut init_p = StdHashMap::new();
-        init_p.insert("X".to_string(), "random".to_string());
+        init_p.insert("X".to_string(), LbPolicy::Random);
         let reg = LoadBalancerRegistry::new(init_p);
         reg.set_discovery_client(empty_discovery());
         let lb1 = reg
@@ -631,7 +605,7 @@ mod tests {
         assert_eq!(lb1.policy(), LbPolicy::RoundRobin);
 
         let mut new_p = StdHashMap::new();
-        new_p.insert("X".to_string(), "random".to_string());
+        new_p.insert("X".to_string(), LbPolicy::Random);
         reg.apply_policies(new_p).await;
 
         let lb2 = reg
