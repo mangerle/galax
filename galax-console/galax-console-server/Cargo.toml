@@ -14,7 +14,6 @@ serde_yaml = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 galax-config = { path = "../../galax-config" }
 galax-common = { path = "../../galax-common" }

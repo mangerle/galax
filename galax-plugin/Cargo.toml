@@ -20,7 +20,6 @@ galax-discovery = { path = "../galax-discovery" }
 inventory = { workspace = true }
 galax-router = { path = "../galax-router" }
 galax-common = { path = "../galax-common" }
-galax-mcp = { path = "../galax-mcp" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

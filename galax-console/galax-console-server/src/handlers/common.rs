@@ -9,8 +9,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::bail;
@@ -455,7 +455,7 @@ impl LoginRateLimiter {
     pub(crate) fn is_limited(&self, username: &str, ip: Option<&str>) -> bool {
         let now = Instant::now();
         if let Some(ip) = ip {
-            let mut map = self.ip_attempts.lock().unwrap();
+            let mut map = self.ip_attempts.lock();
             if let Some(entries) = map.get_mut(ip) {
                 entries.retain(|t| now.duration_since(*t) < self.window);
                 if entries.len() >= self.ip_max_attempts {
@@ -464,7 +464,7 @@ impl LoginRateLimiter {
             }
         }
         let username = Self::normalized_username(username);
-        let mut map = self.attempts.lock().unwrap();
+        let mut map = self.attempts.lock();
         if let Some(entries) = map.get_mut(&username) {
             entries.retain(|t| now.duration_since(*t) < self.window);
             entries.len() >= self.max_attempts
@@ -501,7 +501,7 @@ impl LoginRateLimiter {
         now: Instant,
         keep: usize,
     ) {
-        let mut map = table.lock().unwrap();
+        let mut map = table.lock();
         // 先清理过期条目(尽力而为,洪泛下可能无果)
         if map.len() > MAX_TRACKED_USERS {
             map.retain(|_, entries| {
@@ -541,14 +541,14 @@ impl LoginRateLimiter {
 
     /// 成功登录后清除该用户名的失败记录。
     pub(crate) fn clear(&self, username: &str) {
-        let mut map = self.attempts.lock().unwrap();
+        let mut map = self.attempts.lock();
         map.remove(&Self::normalized_username(username));
     }
 
     /// 成功登录后清除该 IP 的失败记录:IP 桶只增不减时,共享出口 IP 下任一用户
     /// 累计 20 次失败(如改密期反复输错)会把整个网段锁登录 5 分钟(可用性 DoS 面)。
     pub(crate) fn clear_ip(&self, ip: &str) {
-        let mut map = self.ip_attempts.lock().unwrap();
+        let mut map = self.ip_attempts.lock();
         map.remove(ip);
     }
 }
@@ -566,7 +566,7 @@ mod tests {
         for i in 0..MAX_TRACKED_USERS * 3 {
             limiter.record_failure(&format!("flood-user-{}", i), Some("1.2.3.4"));
         }
-        let map = limiter.attempts.lock().unwrap();
+        let map = limiter.attempts.lock();
         assert!(
             map.len() <= MAX_TRACKED_USERS + 1,
             "洪泛后跟踪表必须收敛于上限附近,实际 {} 个(上限 {})",
@@ -587,7 +587,7 @@ mod tests {
     fn test_is_limited_does_not_insert() {
         let limiter = LoginRateLimiter::new();
         assert!(!limiter.is_limited("probe-user", Some("5.6.7.8")));
-        let map = limiter.attempts.lock().unwrap();
+        let map = limiter.attempts.lock();
         assert!(!map.contains_key("probe-user"), "is_limited 不得插入新 key");
     }
 
@@ -605,7 +605,7 @@ mod tests {
         assert!(limiter.is_limited("ADMIN", Some("5.6.7.8")));
         // 跟踪表只应存在归一化后的小写 key(清空前)
         {
-            let map = limiter.attempts.lock().unwrap();
+            let map = limiter.attempts.lock();
             assert!(map.contains_key("admin"));
             assert!(!map.contains_key("Admin") && !map.contains_key("ADMIN"));
         }
@@ -613,7 +613,7 @@ mod tests {
         limiter.clear("ADMIN");
         assert!(!limiter.is_limited("admin", Some("5.6.7.8")));
         {
-            let map = limiter.attempts.lock().unwrap();
+            let map = limiter.attempts.lock();
             assert!(!map.contains_key("admin"), "clear 后桶应被移除");
         }
     }

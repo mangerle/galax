@@ -1,11 +1,8 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use super::traits::ConfigEvent;
-use crate::config::{
-    CertificateConfig, DomainConfig, DynamicConfig, McpServiceConfig, UserDefinition,
-};
-use crate::discovery::DiscoveryConfig;
-use crate::plugin::PluginDefinition;
+use crate::config::DynamicConfig;
 use crate::route::RouteDefinition;
 
 /// 对比两份 [`DynamicConfig`],产出细粒度 [`ConfigEvent`] 列表。
@@ -64,27 +61,14 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
     }
 
     // 全局插件:按 name 匹配
-    let prev_plugin_by_name: HashMap<&str, &PluginDefinition> = prev
-        .global_plugins
-        .iter()
-        .map(|p| (p.name.as_str(), p))
-        .collect();
-    let new_plugin_by_name: HashMap<&str, &PluginDefinition> = new
-        .global_plugins
-        .iter()
-        .map(|p| (p.name.as_str(), p))
-        .collect();
-    for (name, p) in &new_plugin_by_name {
-        match prev_plugin_by_name.get(name) {
-            Some(old) if old == p => {}
-            _ => events.push(ConfigEvent::GlobalPluginUpserted((**p).clone())),
-        }
-    }
-    for name in prev_plugin_by_name.keys() {
-        if !new_plugin_by_name.contains_key(name) {
-            events.push(ConfigEvent::GlobalPluginDeleted((*name).to_string()));
-        }
-    }
+    diff_by_key(
+        &prev.global_plugins,
+        &new.global_plugins,
+        |p| p.name.as_str(),
+        ConfigEvent::GlobalPluginUpserted,
+        |p| ConfigEvent::GlobalPluginDeleted(p.name.clone()),
+        &mut events,
+    );
 
     // 服务配置:按 map key 匹配
     for (name, cfg) in &new.services {
@@ -100,67 +84,34 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
     }
 
     // 证书:按 id 匹配
-    let prev_cert_by_id: HashMap<&str, &CertificateConfig> = prev
-        .certificates
-        .iter()
-        .map(|c| (c.id.as_str(), c))
-        .collect();
-    let new_cert_by_id: HashMap<&str, &CertificateConfig> = new
-        .certificates
-        .iter()
-        .map(|c| (c.id.as_str(), c))
-        .collect();
-    for (id, c) in &new_cert_by_id {
-        match prev_cert_by_id.get(id) {
-            Some(old) if old == c => {}
-            _ => events.push(ConfigEvent::CertificateUpserted((**c).clone())),
-        }
-    }
-    for id in prev_cert_by_id.keys() {
-        if !new_cert_by_id.contains_key(id) {
-            events.push(ConfigEvent::CertificateDeleted((*id).to_string()));
-        }
-    }
+    diff_by_key(
+        &prev.certificates,
+        &new.certificates,
+        |c| c.id.as_str(),
+        ConfigEvent::CertificateUpserted,
+        |c| ConfigEvent::CertificateDeleted(c.id.clone()),
+        &mut events,
+    );
 
     // 域名:按 host 匹配
-    let prev_domain_by_host: HashMap<&str, &DomainConfig> =
-        prev.domains.iter().map(|d| (d.host.as_str(), d)).collect();
-    let new_domain_by_host: HashMap<&str, &DomainConfig> =
-        new.domains.iter().map(|d| (d.host.as_str(), d)).collect();
-    for (host, d) in &new_domain_by_host {
-        match prev_domain_by_host.get(host) {
-            Some(old) if old == d => {}
-            _ => events.push(ConfigEvent::DomainUpserted((**d).clone())),
-        }
-    }
-    for host in prev_domain_by_host.keys() {
-        if !new_domain_by_host.contains_key(host) {
-            events.push(ConfigEvent::DomainDeleted((*host).to_string()));
-        }
-    }
+    diff_by_key(
+        &prev.domains,
+        &new.domains,
+        |d| d.host.as_str(),
+        ConfigEvent::DomainUpserted,
+        |d| ConfigEvent::DomainDeleted(d.host.clone()),
+        &mut events,
+    );
 
     // MCP 服务:按 id 匹配
-    let prev_mcp_by_id: HashMap<&str, &McpServiceConfig> = prev
-        .mcp_services
-        .iter()
-        .map(|s| (s.id.as_str(), s))
-        .collect();
-    let new_mcp_by_id: HashMap<&str, &McpServiceConfig> = new
-        .mcp_services
-        .iter()
-        .map(|s| (s.id.as_str(), s))
-        .collect();
-    for (id, s) in &new_mcp_by_id {
-        match prev_mcp_by_id.get(id) {
-            Some(old) if old == s => {}
-            _ => events.push(ConfigEvent::McpServiceUpserted((**s).clone())),
-        }
-    }
-    for id in prev_mcp_by_id.keys() {
-        if !new_mcp_by_id.contains_key(id) {
-            events.push(ConfigEvent::McpServiceDeleted((*id).to_string()));
-        }
-    }
+    diff_by_key(
+        &prev.mcp_services,
+        &new.mcp_services,
+        |s| s.id.as_str(),
+        ConfigEvent::McpServiceUpserted,
+        |s| ConfigEvent::McpServiceDeleted(s.id.clone()),
+        &mut events,
+    );
 
     // 服务发现源:按 id 匹配
     if prev.discovery_sources != new.discovery_sources
@@ -169,41 +120,54 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> Vec<ConfigEven
     {
         return vec![ConfigEvent::FullReload(new.clone())];
     }
-    let prev_disc_by_id: HashMap<&str, &DiscoveryConfig> =
-        prev.discovery_sources.iter().map(|s| (s.id(), s)).collect();
-    let new_disc_by_id: HashMap<&str, &DiscoveryConfig> =
-        new.discovery_sources.iter().map(|s| (s.id(), s)).collect();
-    for (id, s) in &new_disc_by_id {
-        match prev_disc_by_id.get(id) {
-            Some(old) if old == s => {}
-            _ => events.push(ConfigEvent::DiscoverySourceUpserted((**s).clone())),
-        }
-    }
-    for id in prev_disc_by_id.keys() {
-        if !new_disc_by_id.contains_key(id) {
-            events.push(ConfigEvent::DiscoverySourceDeleted((*id).to_string()));
-        }
-    }
+    diff_by_key(
+        &prev.discovery_sources,
+        &new.discovery_sources,
+        |s| s.id(),
+        ConfigEvent::DiscoverySourceUpserted,
+        |s| ConfigEvent::DiscoverySourceDeleted(s.id().to_string()),
+        &mut events,
+    );
 
-    // 用户:按 username 匹配
-    let prev_user_by_name: HashMap<&str, &UserDefinition> = prev
-        .users
-        .iter()
-        .map(|u| (u.username.as_str(), u))
-        .collect();
-    let new_user_by_name: HashMap<&str, &UserDefinition> =
-        new.users.iter().map(|u| (u.username.as_str(), u)).collect();
-    for (name, u) in &new_user_by_name {
-        match prev_user_by_name.get(name) {
-            Some(old) if old == u => {}
-            _ => events.push(ConfigEvent::UserUpserted((**u).clone())),
-        }
-    }
-    for name in prev_user_by_name.keys() {
-        if !new_user_by_name.contains_key(name) {
-            events.push(ConfigEvent::UserDeleted((*name).to_string()));
-        }
-    }
+    // 用户:按 username 匹配（与登录/创建校验一致，执行 ASCII 大小写不敏感比较）
+    diff_by_key(
+        &prev.users,
+        &new.users,
+        |u| u.username.to_ascii_lowercase(),
+        ConfigEvent::UserUpserted,
+        |u| ConfigEvent::UserDeleted(u.username.clone()),
+        &mut events,
+    );
 
     events
+}
+
+/// 按键对新旧实体切片执行增量对比，分别生成新增/更新与删除事件。
+fn diff_by_key<'a, T, K, FKey, FUpsert, FDelete>(
+    prev: &'a [T],
+    new: &'a [T],
+    key_fn: FKey,
+    upsert_ev: FUpsert,
+    delete_ev: FDelete,
+    events: &mut Vec<ConfigEvent>,
+) where
+    T: PartialEq + Clone,
+    K: Eq + Hash,
+    FKey: Fn(&'a T) -> K,
+    FUpsert: Fn(T) -> ConfigEvent,
+    FDelete: Fn(&T) -> ConfigEvent,
+{
+    let prev_map: HashMap<K, &T> = prev.iter().map(|item| (key_fn(item), item)).collect();
+    let new_map: HashMap<K, &T> = new.iter().map(|item| (key_fn(item), item)).collect();
+    for (k, item) in &new_map {
+        match prev_map.get(k) {
+            Some(old) if *old == *item => {}
+            _ => events.push(upsert_ev((*item).clone())),
+        }
+    }
+    for (k, old) in &prev_map {
+        if !new_map.contains_key(k) {
+            events.push(delete_ev(old));
+        }
+    }
 }

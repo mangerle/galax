@@ -133,6 +133,9 @@ fn preflight_bind_check(config: &GatewayConfig) -> Result<()> {
     if config.observability.enabled {
         listeners.push(("可观测性", config.observability.port));
     }
+    if config.console.enabled {
+        listeners.push(("控制台", config.console.port));
+    }
     for (label, port) in listeners {
         let addr = format!("0.0.0.0:{port}");
         // bind 成功即 drop:仅作可用性探测,实际监听由 pingora 接管

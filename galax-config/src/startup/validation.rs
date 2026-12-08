@@ -3,7 +3,6 @@ use anyhow::Context;
 use base64::Engine;
 use std::collections::HashSet;
 use std::fs;
-use std::net::TcpListener;
 use std::path::Path;
 
 impl GatewayConfig {
@@ -164,15 +163,6 @@ impl GatewayConfig {
         }
         if self.console.port == 0 {
             anyhow::bail!("console.port 不能为 0");
-        }
-        {
-            let addr = format!("0.0.0.0:{}", self.console.port);
-            TcpListener::bind(&addr).map_err(|e| {
-                anyhow::anyhow!(
-                    "console.port {} 绑定失败: {e};请确认端口未被占用后重试",
-                    self.console.port
-                )
-            })?;
         }
         let jwt_secret = self.console.jwt_secret.trim();
         if jwt_secret.is_empty() {
