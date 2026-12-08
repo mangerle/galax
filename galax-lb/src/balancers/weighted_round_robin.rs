@@ -122,10 +122,21 @@ impl Default for WeightedRoundRobinBalancer {
 
 impl LoadBalancer for WeightedRoundRobinBalancer {
     fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
+        self.choose_versioned(instances, None, None)
+    }
+
+    fn choose_versioned(
+        &self,
+        instances: &[Arc<ServiceInstance>],
+        _key: Option<&[u8]>,
+        snapshot_version: Option<u64>,
+    ) -> Option<Arc<ServiceInstance>> {
         if instances.is_empty() {
             return None;
         }
-        let entry = self.cache.get_or_build(instances, WrrSchedule::build);
+        let entry = self
+            .cache
+            .get_or_build(instances, snapshot_version, WrrSchedule::build);
         if entry.schedule.is_empty() {
             let rand_idx = fast_random(instances.len() as u64) as usize;
             return Some(instances[rand_idx].clone());

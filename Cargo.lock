@@ -1406,6 +1406,7 @@ dependencies = [
  "serde_yaml",
  "sqlx",
  "tokio",
+ "tokio-util",
  "url",
 ]
 
@@ -1491,16 +1492,16 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
- "base64 0.22.1",
  "futures",
  "galax-common",
  "log",
  "nacos-sdk",
  "parking_lot 0.12.5",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
- "ureq",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1515,6 +1516,7 @@ dependencies = [
  "galax-discovery",
  "lazy_static",
  "log",
+ "mini-moka",
  "parking_lot 0.12.5",
  "pingora-core",
  "pingora-error",

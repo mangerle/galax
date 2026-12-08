@@ -6,7 +6,8 @@ use galax_lb::LoadBalancerRegistry;
 
 /// 定期遍历 `LoadBalancerRegistry` 执行主动健康检查的后台循环。
 ///
-/// 全局 tick 间隔固定为 5 秒；各服务实际检查间隔由 `ServiceLoadBalancer` 内部控制。
+/// 全局 tick 间隔为 1 秒；各服务实际检查间隔由 `ServiceLoadBalancer` 内部按秒精准门控，
+/// 未到间隔的服务毫秒级跳过，避免 5s 粗粒度对齐导致的探测延迟。
 pub(crate) async fn run_health_check_loop(
     gateway: Arc<Gateway>,
     lb_registry: Arc<LoadBalancerRegistry>,
@@ -14,7 +15,7 @@ pub(crate) async fn run_health_check_loop(
     log::info!("健康检查后台任务已启动");
     let shutdown = gateway.shutdown_token();
 
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.tick().await;
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

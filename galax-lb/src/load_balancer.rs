@@ -30,6 +30,20 @@ pub trait LoadBalancer: Send + Sync {
     ) -> Option<Arc<ServiceInstance>> {
         self.choose(instances)
     }
+
+    /// 带主快照版本号的请求感知选择。
+    ///
+    /// 当 `snapshot_version` 为 `Some(ver)` 时（主干全量健康实例路径），
+    /// 缓存层通过比对单调 `u64` 版本号即可 O(1) 命中预编译调度表，
+    /// 彻底消除每请求全切片指纹计算。
+    fn choose_versioned(
+        &self,
+        instances: &[Arc<ServiceInstance>],
+        key: Option<&[u8]>,
+        _snapshot_version: Option<u64>,
+    ) -> Option<Arc<ServiceInstance>> {
+        self.choose_with_key(instances, key)
+    }
 }
 
 /// 负载均衡策略枚举
@@ -96,6 +110,12 @@ fn build_balancer(policy: LbPolicy) -> Arc<dyn LoadBalancer> {
     }
 }
 
+/// 主干健康实例不可变快照（绑定单调版本号，保证版本与列表原子一致）。
+pub struct LbSnapshot {
+    pub version: u64,
+    pub instances: Arc<Vec<Arc<ServiceInstance>>>,
+}
+
 pub struct ServiceLoadBalancer {
     service_name: String,
     instances: ArcSwap<Vec<Arc<ServiceInstance>>>,
@@ -118,8 +138,12 @@ pub struct ServiceLoadBalancer {
     last_health_check_at: Mutex<Option<std::time::Instant>>,
     /// 一轮检查是否仍在进行(耗时超过间隔时防止下一轮并发重叠)
     check_in_progress: AtomicBool,
-    /// 健康实例列表的原子缓存
-    healthy_instances: ArcSwap<Vec<Arc<ServiceInstance>>>,
+    /// 健康实例列表与单调版本号的原子快照
+    healthy_snapshot: ArcSwap<LbSnapshot>,
+    /// 单调递增的快照版本生成器
+    snapshot_seq: AtomicU64,
+    /// 预构建的 Pingora Backend 映射（instance_id -> Backend），消除每轮探测的字符串拼接与构造
+    health_backends: ArcSwap<HashMap<String, pingora_load_balancing::Backend>>,
     /// 兜底端口(https → 443,其余 → 80)
     health_default_port: AtomicU16,
     /// 冷路径写侧串行锁:串行化 update_instances、reconfigure_health_check 与
@@ -178,6 +202,11 @@ impl ServiceLoadBalancer {
         let arc_instances: Vec<Arc<ServiceInstance>> =
             initial_instances.into_iter().map(Arc::new).collect();
         let healthy_instances = arc_instances.clone();
+        let initial_backends = if health_enabled.load(Ordering::Relaxed) {
+            build_health_backends(&arc_instances, default_port, None)
+        } else {
+            HashMap::new()
+        };
 
         Self {
             service_name,
@@ -190,7 +219,12 @@ impl ServiceLoadBalancer {
             health_interval_secs,
             health_parallel,
             check_in_progress: AtomicBool::new(false),
-            healthy_instances: ArcSwap::new(Arc::new(healthy_instances)),
+            healthy_snapshot: ArcSwap::from_pointee(LbSnapshot {
+                version: 1,
+                instances: Arc::new(healthy_instances),
+            }),
+            snapshot_seq: AtomicU64::new(1),
+            health_backends: ArcSwap::new(Arc::new(initial_backends)),
             health_default_port: AtomicU16::new(default_port),
             write_lock: Mutex::new(()),
         }
@@ -208,29 +242,50 @@ impl ServiceLoadBalancer {
     /// 获取健康的实例列表。
     /// 当健康检查未配置时, 返回全部实例(行为不变)。
     pub fn healthy_instances(&self) -> Arc<Vec<Arc<ServiceInstance>>> {
-        self.healthy_instances.load_full()
+        self.healthy_snapshot.load().instances.clone()
     }
 
+    /// 原子更新健康实例快照并递增单调版本号。
+    fn store_healthy_snapshot(&self, healthy: Vec<Arc<ServiceInstance>>) {
+        let next_ver = self.snapshot_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.healthy_snapshot.store(Arc::new(LbSnapshot {
+            version: next_ver,
+            instances: Arc::new(healthy),
+        }));
+    }
+
+    /// 使用值语义列表刷新服务实例（供单测与手工更新复用）。
     pub fn update_instances(&self, new_instances: Vec<ServiceInstance>) {
+        let arc_instances: Vec<Arc<ServiceInstance>> =
+            new_instances.into_iter().map(Arc::new).collect();
+        self.apply_arc_instances(arc_instances);
+    }
+
+    /// 使用不可变共享快照刷新服务实例（服务发现推送热路径，避免深拷贝）。
+    pub fn update_instances_snapshot(&self, new_instances: &[Arc<ServiceInstance>]) {
+        self.apply_arc_instances(new_instances.to_vec());
+    }
+
+    fn apply_arc_instances(&self, mut new_arc_instances: Vec<Arc<ServiceInstance>>) {
         let _write_guard = self.write_lock.lock();
         // 内容级 diff:推送与当前列表在「身份/ip/port/权重/metadata」上全等
         // (仅顺序或 active_conns 计数器不同)时直接跳过。
         let old_insts = self.all_instances();
-        if new_instances.len() == old_insts.len() {
+        if new_arc_instances.len() == old_insts.len() {
             let old_by_id: HashMap<&str, &ServiceInstance> = old_insts
                 .iter()
                 .map(|i| (i.instance_id.as_str(), i.as_ref()))
                 .collect();
-            let unchanged = new_instances.iter().all(|n| {
+            let unchanged = new_arc_instances.iter().all(|n| {
                 old_by_id
                     .get(n.instance_id.as_str())
-                    .is_some_and(|o| **o == *n)
+                    .is_some_and(|o| **o == **n)
             });
             if unchanged {
                 log::debug!(
                     "服务 {} 的实例推送内容与当前一致,跳过整表重建 ({} 个实例)",
                     self.service_name,
-                    new_instances.len()
+                    new_arc_instances.len()
                 );
                 return;
             }
@@ -239,10 +294,8 @@ impl ServiceLoadBalancer {
         log::info!(
             "服务 {} 的实例列表已刷新，数量: {}",
             self.service_name,
-            new_instances.len()
+            new_arc_instances.len()
         );
-        let mut new_arc_instances: Vec<Arc<ServiceInstance>> =
-            new_instances.into_iter().map(Arc::new).collect();
 
         // 迁移在途连接计数:复用已加载的 old_insts 快照，避免重复加载与重复扫描
         if !old_insts.is_empty() {
@@ -270,6 +323,11 @@ impl ServiceLoadBalancer {
                 new_health.insert(inst.instance_id.clone(), state);
             }
             self.health_map.store(Arc::new(new_health));
+            let old_backends = self.health_backends.load();
+            let default_port = self.health_default_port.load(Ordering::Relaxed);
+            let new_backends =
+                build_health_backends(&new_arc_instances, default_port, Some(&old_backends));
+            self.health_backends.store(Arc::new(new_backends));
         }
 
         let healthy = if self.health_enabled.load(Ordering::Relaxed) {
@@ -279,7 +337,7 @@ impl ServiceLoadBalancer {
         };
 
         self.instances.store(Arc::new(new_arc_instances));
-        self.healthy_instances.store(Arc::new(healthy));
+        self.store_healthy_snapshot(healthy);
     }
 
     pub fn choose(&self, candidates: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
@@ -298,9 +356,34 @@ impl ServiceLoadBalancer {
             .choose_with_key(candidates, key)
     }
 
+    /// 主路径零计算挑选：直接读取当前不可变健康快照并传入单调版本号，
+    /// 避免每请求计算实例切片指纹与实例列表克隆。
+    pub fn choose_primary_with_key(&self, key: Option<&[u8]>) -> Option<Arc<ServiceInstance>> {
+        let snap = self.healthy_snapshot.load();
+        if snap.instances.is_empty() {
+            return None;
+        }
+        self.balancer
+            .load()
+            .balancer
+            .choose_versioned(&snap.instances, key, Some(snap.version))
+    }
+
     /// 获取当前生效的负载均衡策略。
     pub fn policy(&self) -> LbPolicy {
         self.balancer.load().policy
+    }
+
+    /// 当前策略是否需要在途请求数（`active_conns`）追踪。
+    ///
+    /// 仅 `LeastConnections` 与 `P2c` 依赖实时的节点连接数对比；其余策略（如
+    /// `RoundRobin`、`Random`、`ConsistentHash` 等）无需追踪，热路径可完全跳过
+    /// 原子计数加减，消除热点实例的缓存行乒乓开销。
+    pub fn needs_conn_tracking(&self) -> bool {
+        matches!(
+            self.balancer.load().policy,
+            LbPolicy::LeastConnections | LbPolicy::P2c
+        )
     }
 
     /// 原位热更新负载均衡策略：仅在策略实际变更时原子替换算法实例，
@@ -356,10 +439,11 @@ impl ServiceLoadBalancer {
                     .store(cfg.interval_secs, Ordering::Relaxed);
                 self.health_parallel.store(cfg.parallel, Ordering::Relaxed);
                 // 兜底端口随检查类型联动:https → 443,其余 → 80(见字段注释)
-                self.health_default_port.store(
-                    if cfg.check_type == "https" { 443 } else { 80 },
-                    Ordering::Relaxed,
-                );
+                let default_port = if cfg.check_type == "https" { 443 } else { 80 };
+                self.health_default_port
+                    .store(default_port, Ordering::Relaxed);
+                let new_backends = build_health_backends(&instances, default_port, None);
+                self.health_backends.store(Arc::new(new_backends));
                 // 重置上次检查时刻:间隔从长改短(如 300s → 5s)时,旧时刻仍
                 // 满足「距上次检查不足新间隔」,每轮 tick 都被跳过,新配置最长
                 // 延迟一个旧间隔(如 5 分钟)才生效——期间死实例继续接流量。
@@ -368,8 +452,7 @@ impl ServiceLoadBalancer {
                 *self.last_health_check_at.lock() = None;
 
                 // 健康列表按保留后的状态过滤:死实例立即剔除,不进入流量
-                self.healthy_instances
-                    .store(Arc::new(self.filter_healthy(&instances)));
+                self.store_healthy_snapshot(self.filter_healthy(&instances));
 
                 log::info!(
                     "服务 [{}] 的健康检查配置已热更新（类型={}，间隔={}s）",
@@ -381,9 +464,10 @@ impl ServiceLoadBalancer {
             None => {
                 self.health_enabled.store(false, Ordering::Relaxed);
                 *self.health_checker.lock() = None;
+                self.health_backends.store(Arc::new(HashMap::new()));
 
                 let instances = self.all_instances();
-                self.healthy_instances.store(instances.clone());
+                self.store_healthy_snapshot((*instances).clone());
                 log::info!("服务 [{}] 的健康检查已禁用", self.service_name);
             }
         }
@@ -426,36 +510,23 @@ impl ServiceLoadBalancer {
         }
         let instances = self.all_instances();
         let health_map = self.health_map.load_full();
+        let backends = self.health_backends.load_full();
 
         async fn check_one(
             instance: &Arc<ServiceInstance>,
             checker: &(dyn HealthCheck + Send + Sync),
             state: Option<&HealthState>,
+            prebuild_backend: Option<&Backend>,
             default_port: u16,
         ) -> bool {
-            // port=0 是 DNS 发现源 port 缺省时的哨兵值,按检查类型兜底
-            // (https → 443,其余 → 80),与转发路径 select_lb_peer 的
-            // 80/443 回退口径一致——旧实现固定 80,https 检查永久误判失败。
             let port = if instance.port == 0 {
                 default_port
             } else {
                 instance.port
             };
-            // IPv6 字面量必须带方括号才能被 SocketAddr 解析:
-            // "::1:8080" 无法解析(会当作地址格式错误),导致 IPv6 实例
-            // 每轮探测失败却永远不被标记下线。用 IpAddr 解析后统一构造规范格式。
-            let addr = match instance.ip.parse::<std::net::IpAddr>() {
-                Ok(ip) => SocketAddr::new(ip, port).to_string(),
-                // 非 IP(如误配主机名)保持旧行为,交给 Backend 解析报错
-                Err(_) => format!("{}:{}", instance.ip, port),
-            };
-            let backend = match Backend::new(&addr) {
-                Ok(b) => b,
-                Err(e) => {
-                    log::warn!("健康检查: 实例 [addr={}] 地址格式错误: {:?}", addr, e);
-                    // 地址非法也要作为一次失败喂给状态机:否则该实例在
-                    // filter_healthy 中因"未知状态默认放行"永远留在健康列表
-                    // 接流量,并持续每轮刷一条日志,永不收敛。
+            let backend = match prebuild_backend {
+                Some(b) => b.clone(),
+                None => {
                     if let Some(h) = state {
                         if h.observe_health(false, checker.health_threshold(false)) {
                             crate::metrics::HC_FAILURES.inc();
@@ -520,10 +591,17 @@ impl ServiceLoadBalancer {
                             // Arc clone 共享 map 中的同一 HealthState:并行分支的状态翻转
                             // 写回原对象,不再因 HealthState::clone 的独立 ArcSwap 而全部丢失
                             let state = health_map.get(&inst.instance_id).cloned();
+                            let prebuilt = backends.get(&inst.instance_id).cloned();
                             let checker = checker.clone();
                             async move {
-                                check_one(&inst_clone, &*checker, state.as_deref(), default_port)
-                                    .await
+                                check_one(
+                                    &inst_clone,
+                                    &*checker,
+                                    state.as_deref(),
+                                    prebuilt.as_ref(),
+                                    default_port,
+                                )
+                                .await
                             }
                         })
                         .collect();
@@ -533,7 +611,8 @@ impl ServiceLoadBalancer {
                 Err(_) => {
                     for inst in instances.iter() {
                         let state = health_map.get(&inst.instance_id).map(Arc::as_ref);
-                        if check_one(inst, &*checker, state, default_port).await {
+                        let prebuilt = backends.get(&inst.instance_id);
+                        if check_one(inst, &*checker, state, prebuilt, default_port).await {
                             changed = true;
                         }
                     }
@@ -542,7 +621,8 @@ impl ServiceLoadBalancer {
         } else {
             for inst in instances.iter() {
                 let state = health_map.get(&inst.instance_id).map(Arc::as_ref);
-                if check_one(inst, &*checker, state, default_port).await {
+                let prebuilt = backends.get(&inst.instance_id);
+                if check_one(inst, &*checker, state, prebuilt, default_port).await {
                     changed = true;
                 }
             }
@@ -554,7 +634,7 @@ impl ServiceLoadBalancer {
             let _write_guard = self.write_lock.lock();
             if self.health_enabled.load(Ordering::Relaxed) {
                 let healthy = self.filter_healthy(&self.all_instances());
-                self.healthy_instances.store(Arc::new(healthy));
+                self.store_healthy_snapshot(healthy);
             }
         }
     }
@@ -572,6 +652,43 @@ impl ServiceLoadBalancer {
             .cloned()
             .collect()
     }
+}
+
+/// 预构建实例的健康检查 `Backend` 映射，避免在每轮探测循环中重复格式化地址与构造。
+fn build_health_backends(
+    instances: &[Arc<ServiceInstance>],
+    default_port: u16,
+    prev: Option<&HashMap<String, pingora_load_balancing::Backend>>,
+) -> HashMap<String, pingora_load_balancing::Backend> {
+    use pingora_load_balancing::Backend;
+    let mut map = HashMap::with_capacity(instances.len());
+    for inst in instances {
+        let port = if inst.port == 0 {
+            default_port
+        } else {
+            inst.port
+        };
+        let addr = match inst.ip.parse::<std::net::IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{}:{}", inst.ip, port),
+        };
+        if let Some(prev_map) = prev
+            && let Some(existing) = prev_map.get(&inst.instance_id)
+            && existing.addr.to_string() == addr
+        {
+            map.insert(inst.instance_id.clone(), existing.clone());
+            continue;
+        }
+        match Backend::new(&addr) {
+            Ok(b) => {
+                map.insert(inst.instance_id.clone(), b);
+            }
+            Err(e) => {
+                log::warn!("健康检查: 实例 [addr={}] 地址格式错误: {:?}", addr, e);
+            }
+        }
+    }
+    map
 }
 
 fn build_tcp_checker(

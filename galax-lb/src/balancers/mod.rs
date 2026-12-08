@@ -15,42 +15,69 @@ pub use weighted_random::WeightedRandomBalancer;
 pub use weighted_round_robin::WeightedRoundRobinBalancer;
 
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use galax_discovery::ServiceInstance;
+use mini_moka::sync::Cache;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-const SUBSET_CACHE_CAPACITY: usize = 64;
+const SUBSET_CACHE_CAPACITY: u64 = 64;
 
 struct PrimarySnapshot<V> {
+    /// 主快照单调版本号（仅主干全量健康实例传入 `Some(version)`，彻底消除每请求指纹计算与 ABA 风险）
+    version: Option<u64>,
     fingerprint: u64,
     value: Arc<V>,
 }
 
-/// 基于 `(instance_id, weight)` 指纹的预计算快照缓存。
+/// 基于版本号（主路径）与 `(instance_id, weight)` 指纹（子集路径）的预计算快照缓存。
 ///
 /// # 设计原理（Why）
-/// - **主路径零查找**：绝大多数服务不经过灰度/泳道过滤，始终传入全量健康实例切片。
-///   `primary` 槽通过 `ArcSwap` + 单次 u64 指纹比对实现完全无锁命中，无需访问 `DashMap`。
-/// - **多子集隔离**：当存在灰度/泳道插件传入不同候选子集时，回退到有界 `DashMap`
-///   （上限 64 个子集），彻底消除单槽覆写抖动。
-pub(crate) struct SnapshotCache<V> {
+/// - **主路径 O(1) 零指纹计算**：当 `ServiceLoadBalancer` 传入主快照单调 `version` 时，
+///   热路径仅比对单个 `u64` 版本号即可无锁命中 `primary` 槽位，彻底跳过全切片指纹遍历。
+/// - **多子集 LRU 隔离不覆写主槽**：灰度/泳道过滤产生子集切片（`version == None`）时，
+///   走有界 `mini_moka::sync::Cache`（上限 64，LRU 淘汰不雪崩），且绝不覆写 `primary` 槽位。
+pub(crate) struct SnapshotCache<V: Send + Sync + 'static> {
     primary: ArcSwap<Option<PrimarySnapshot<V>>>,
-    subsets: DashMap<u64, Arc<V>>,
+    subsets: Cache<u64, Arc<V>>,
 }
 
-impl<V> SnapshotCache<V> {
+impl<V: Send + Sync + 'static> SnapshotCache<V> {
     pub(crate) fn new() -> Self {
         Self {
             primary: ArcSwap::from_pointee(None),
-            subsets: DashMap::new(),
+            subsets: Cache::new(SUBSET_CACHE_CAPACITY),
         }
     }
 
-    pub(crate) fn get_or_build<F>(&self, instances: &[Arc<ServiceInstance>], build: F) -> Arc<V>
+    pub(crate) fn get_or_build<F>(
+        &self,
+        instances: &[Arc<ServiceInstance>],
+        version: Option<u64>,
+        build: F,
+    ) -> Arc<V>
     where
         F: FnOnce(&[Arc<ServiceInstance>]) -> V,
     {
+        if let Some(ver) = version {
+            let guard = self.primary.load();
+            if let Some(ref primary) = **guard
+                && primary.version == Some(ver)
+            {
+                return primary.value.clone();
+            }
+            drop(guard);
+
+            let fp = instances_fingerprint(instances);
+            let built = Arc::new(build(instances));
+            self.primary.store(Arc::new(Some(PrimarySnapshot {
+                version: Some(ver),
+                fingerprint: fp,
+                value: built.clone(),
+            })));
+            return built;
+        }
+
+        // 无版本号路径（灰度/泳道过滤子集，或独立单测调用）
         let fp = instances_fingerprint(instances);
         let guard = self.primary.load();
         if let Some(ref primary) = **guard
@@ -58,21 +85,23 @@ impl<V> SnapshotCache<V> {
         {
             return primary.value.clone();
         }
+        let primary_empty = guard.is_none();
         drop(guard);
 
         if let Some(existing) = self.subsets.get(&fp) {
-            return existing.clone();
+            return existing;
         }
 
         let built = Arc::new(build(instances));
-        self.primary.store(Arc::new(Some(PrimarySnapshot {
-            fingerprint: fp,
-            value: built.clone(),
-        })));
-        if self.subsets.len() >= SUBSET_CACHE_CAPACITY {
-            self.subsets.clear();
+        if primary_empty {
+            self.primary.store(Arc::new(Some(PrimarySnapshot {
+                version: None,
+                fingerprint: fp,
+                value: built.clone(),
+            })));
+        } else {
+            self.subsets.insert(fp, built.clone());
         }
-        self.subsets.insert(fp, built.clone());
         built
     }
 }

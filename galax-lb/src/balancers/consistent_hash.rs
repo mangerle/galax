@@ -131,6 +131,15 @@ impl LoadBalancer for ConsistentHashBalancer {
         instances: &[Arc<ServiceInstance>],
         key: Option<&[u8]>,
     ) -> Option<Arc<ServiceInstance>> {
+        self.choose_versioned(instances, key, None)
+    }
+
+    fn choose_versioned(
+        &self,
+        instances: &[Arc<ServiceInstance>],
+        key: Option<&[u8]>,
+        snapshot_version: Option<u64>,
+    ) -> Option<Arc<ServiceInstance>> {
         if instances.is_empty() {
             return None;
         }
@@ -138,7 +147,9 @@ impl LoadBalancer for ConsistentHashBalancer {
             let idx = fast_random(instances.len() as u64) as usize;
             return Some(instances[idx].clone());
         };
-        let ring = self.cache.get_or_build(instances, KetamaRing::build);
+        let ring = self
+            .cache
+            .get_or_build(instances, snapshot_version, KetamaRing::build);
         ring.pick(hash_key).map(|idx| instances[idx].clone())
     }
 }

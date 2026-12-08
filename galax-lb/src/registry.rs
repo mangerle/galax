@@ -50,6 +50,14 @@ pub struct LoadBalancerRegistry {
     cells: DashMap<String, LoadBalancerCell>,
     /// 跨轮次全局健康检查并发控制信号量（防止慢服务跨 tick 叠加突破并发上限）
     health_check_semaphore: Arc<tokio::sync::Semaphore>,
+    /// 纳管全部健康检查探测任务的 JoinSet，Drop 时统一 abort，避免孤儿任务泄漏
+    health_check_tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
+}
+
+impl Drop for LoadBalancerRegistry {
+    fn drop(&mut self) {
+        self.health_check_tasks.lock().abort_all();
+    }
 }
 
 impl Default for LoadBalancerRegistry {
@@ -69,7 +77,19 @@ impl LoadBalancerRegistry {
             health_check_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_HEALTH_CHECKS,
             )),
+            health_check_tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
         }
+    }
+
+    /// 返回当前已就绪的服务级负载均衡器只读快照（用于数据面直查，避免每次请求加 DashMap 读锁）。
+    pub fn snapshot_ready_lbs(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
+        self.cells
+            .iter()
+            .filter_map(|entry| match entry.value().get() {
+                Some(Ok((lb, _))) => Some((entry.key().clone(), lb.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// 注入服务发现客户端。由 `DynamicRouteDiscoveryService` 在 Pingora Runtime
@@ -229,12 +249,12 @@ impl LoadBalancerRegistry {
         let lb_clone = lb.clone();
         let svc_name_str = service_name.to_string();
 
-        let callback = Arc::new(move |new_instances| {
+        let callback = Arc::new(move |new_instances: galax_discovery::InstanceSnapshot| {
             log::info!(
                 "接收到服务 [service={}] 的实例变更推送事件，正在刷新本地负载均衡器...",
                 svc_name_str
             );
-            lb_clone.update_instances(new_instances);
+            lb_clone.update_instances_snapshot(&new_instances);
         });
 
         let token = match client_clone.subscribe(service_name, callback).await {
@@ -341,9 +361,11 @@ impl LoadBalancerRegistry {
             })
             .collect();
 
+        let mut tasks = self.health_check_tasks.lock();
+        while tasks.try_join_next().is_some() {}
         for lb in lbs {
             let sem = self.health_check_semaphore.clone();
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };
