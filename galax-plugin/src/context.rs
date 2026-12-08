@@ -2,7 +2,9 @@ use crate::traits::CompiledPluginPipeline;
 use galax_discovery::{InFlightGuard, ServiceInstance};
 use galax_router::Route;
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -52,10 +54,13 @@ pub struct GatewayCtx {
     /// 是否已被插件短路。用于 `logging` 阶段去重:短路请求已在 `request_filter` 计过
     /// `REQUESTS`，不再重复计数。
     pub short_circuited: bool,
-    /// 全局唯一请求 ID，在 `early_request_filter` 初始化（从 Header 读取或自动生成）。
-    pub request_id: String,
-    /// 客户端真实 IP 地址。
-    pub client_ip: Option<String>,
+    /// 全局唯一请求 ID，延后至实际消费（如日志打印或错误追踪）时按需惰性生成，
+    /// 仅当请求头已携带 `x-request-id` / `x-trace-id` 时在 `early_request_filter` 直接记录。
+    request_id: Option<String>,
+    /// 客户端真实 IP 地址（栈上 `IpAddr` 零堆分配存储）
+    client_ip_addr: Option<IpAddr>,
+    /// 非标准 IP 格式的 `X-Forwarded-For` 回落原始文本（仅解析失败时使用）
+    client_ip_raw: Option<String>,
     /// 实际发往上游后端的 URI（包含内置改写 strip_prefix 等之后的路径及 Query）。
     pub upstream_uri: Option<String>,
     /// 触发短路的插件名称（如 "RateLimit"）。
@@ -159,6 +164,64 @@ impl GatewayCtx {
     /// 释放后 `target_instance` 仍保留供访问日志读取，但 `active_conns` 仅归还一次。
     pub fn release_target_instance(&mut self) {
         self.in_flight_guard = None;
+    }
+
+    /// 设置全链路请求 ID（如从客户端 `x-request-id` 请求头透传）。
+    #[inline]
+    pub fn set_request_id(&mut self, id: String) {
+        self.request_id = Some(id);
+    }
+
+    /// 只读获取当前请求 ID（若尚未生成则返回 `"-"`，零堆分配）。
+    #[inline]
+    pub fn request_id_str(&self) -> &str {
+        self.request_id.as_deref().unwrap_or("-")
+    }
+
+    /// 获取或按需惰性生成全链路请求 ID（首次调用时生成 `req-{uuid}` 并缓存）。
+    pub fn ensure_request_id(&mut self) -> &str {
+        self.request_id
+            .get_or_insert_with(|| format!("req-{}", uuid::Uuid::new_v4().simple()))
+            .as_str()
+    }
+
+    /// 记录解析后的客户端 IP 地址（纯栈上 `Copy`，零堆分配）。
+    #[inline]
+    pub fn set_client_ip_addr(&mut self, ip: IpAddr) {
+        self.client_ip_addr = Some(ip);
+    }
+
+    /// 记录非标准 IP 文本形式的客户端地址回落值。
+    #[inline]
+    pub fn set_client_ip_raw(&mut self, raw: String) {
+        self.client_ip_raw = Some(raw);
+    }
+
+    /// 按需格式化客户端 IP 字符串（仅日志或非 IP 文本回落时触发格式化）。
+    pub fn client_ip_str(&self) -> Cow<'_, str> {
+        if let Some(ip) = self.client_ip_addr {
+            Cow::Owned(ip.to_string())
+        } else if let Some(raw) = &self.client_ip_raw {
+            Cow::Borrowed(raw.as_str())
+        } else {
+            Cow::Borrowed("-")
+        }
+    }
+
+    /// 零堆分配获取客户端 IP 原始字节序列（用于一致性哈希算子）。
+    pub fn client_ip_hash_bytes<'a>(&'a self, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
+        match self.client_ip_addr {
+            Some(IpAddr::V4(v4)) => {
+                let octets = v4.octets();
+                buf[..4].copy_from_slice(&octets);
+                Some(&buf[..4])
+            }
+            Some(IpAddr::V6(v6)) => {
+                *buf = v6.octets();
+                Some(buf)
+            }
+            None => self.client_ip_raw.as_deref().map(str::as_bytes),
+        }
     }
 
     /// 返回当前请求的路由 ID,未匹配路由时返回 `"unmatched"`。

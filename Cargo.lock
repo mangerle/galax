@@ -1580,6 +1580,7 @@ dependencies = [
  "sha2 0.10.9",
  "sysinfo",
  "tokio",
+ "tokio-util",
  "url",
  "uuid",
  "zstd 0.13.6",

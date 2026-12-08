@@ -152,7 +152,7 @@ impl GatewayPlugin for GrpcGovernancePlugin {
                 .unwrap_or_else(|| grpc_status.description_zh());
             log::debug!(
                 "GrpcGovernance: 请求 [{}] gRPC 状态: {} ({} - \"{}\")",
-                ctx.request_id,
+                ctx.request_id_str(),
                 grpc_status.as_str(),
                 grpc.status,
                 msg

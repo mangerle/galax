@@ -156,7 +156,11 @@ impl GatewayPlugin for RequestValidatorPlugin {
         Ok(PluginAction::Continue)
     }
 
-    async fn request_body_filter(
+    fn is_sync_request_body_filter(&self) -> bool {
+        true
+    }
+
+    fn request_body_filter_sync(
         &self,
         _session: &mut Session,
         body: &mut Option<Bytes>,
@@ -365,8 +369,7 @@ mod tests {
         // 块 1 (中间块): 必须被扣留，*body 置为 None
         let mut chunk1 = Some(Bytes::from_static(b"{\"name\":"));
         let action1 = plugin
-            .request_body_filter(&mut session, &mut chunk1, false, &mut ctx)
-            .await
+            .request_body_filter_sync(&mut session, &mut chunk1, false, &mut ctx)
             .unwrap();
         assert_eq!(action1, PluginAction::Continue);
         assert!(chunk1.is_none(), "中间块必须被扣留置 None");
@@ -374,8 +377,7 @@ mod tests {
         // 块 2 (结束块): 校验通过，整包注入 *body
         let mut chunk2 = Some(Bytes::from_static(b"\"bob\"}"));
         let action2 = plugin
-            .request_body_filter(&mut session, &mut chunk2, true, &mut ctx)
-            .await
+            .request_body_filter_sync(&mut session, &mut chunk2, true, &mut ctx)
             .unwrap();
         assert_eq!(action2, PluginAction::Continue);
         assert_eq!(

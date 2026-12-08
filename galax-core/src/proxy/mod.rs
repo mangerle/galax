@@ -85,7 +85,7 @@ impl ProxyHttp for ProxyEngine {
             .inc();
         log::debug!(
             "[{}] 上游连接就绪: peer={}, reused={}",
-            ctx.request_id,
+            ctx.request_id_str(),
             peer._address,
             reused
         );

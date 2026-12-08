@@ -45,18 +45,39 @@ impl BodyBufferCollector {
     /// - 检查累积大小是否超过 `max_size`，超限立即标记 `exceeded` 并返回 `BufferResult::Exceeded`；
     /// - 当 `end_of_stream` 为 `true` 时，若未超限则返回完整的 `BufferResult::Completed`。
     pub fn collect_chunk(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> BufferResult {
+        let taken = body.take();
         if self.exceeded {
             let current = self
                 .retained_len
-                .saturating_add(body.as_ref().map(|b| b.len()).unwrap_or(0));
-            *body = None;
+                .saturating_add(taken.as_ref().map(|b| b.len()).unwrap_or(0));
             return BufferResult::Exceeded {
                 current_len: current,
                 limit: self.max_size,
             };
         }
+        self.push_slice_inner(taken.as_deref(), end_of_stream)
+    }
 
-        if let Some(chunk) = body.take() {
+    /// 旁路观察一个传入的数据分块（不修改或消费原 `*body`，供响应缓存、流量镜像等透明旁路插件复用）。
+    ///
+    /// 复用与 [`collect_chunk`] 完全一致的 `max_size` 边界保护与超限内存释放机制，
+    /// 但保留原分块数据继续向下游或上游透传。
+    pub fn tap_chunk(&mut self, body: Option<&Bytes>, end_of_stream: bool) -> BufferResult {
+        if self.exceeded {
+            let current = self
+                .retained_len
+                .saturating_add(body.map(|b| b.len()).unwrap_or(0));
+            return BufferResult::Exceeded {
+                current_len: current,
+                limit: self.max_size,
+            };
+        }
+        self.push_slice_inner(body.map(|b| b.as_ref()), end_of_stream)
+    }
+
+    /// 内部共享分块追加与大小边界检查逻辑。
+    fn push_slice_inner(&mut self, slice: Option<&[u8]>, end_of_stream: bool) -> BufferResult {
+        if let Some(chunk) = slice {
             let new_len = self.buffer.len().saturating_add(chunk.len());
             if new_len > self.max_size {
                 self.exceeded = true;
@@ -68,7 +89,7 @@ impl BodyBufferCollector {
                     limit: self.max_size,
                 };
             }
-            self.buffer.extend_from_slice(&chunk);
+            self.buffer.extend_from_slice(chunk);
         }
 
         if end_of_stream {

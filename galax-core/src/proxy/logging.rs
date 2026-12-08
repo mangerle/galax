@@ -62,6 +62,7 @@ impl ProxyEngine {
             return;
         }
         let target_service = Self::resolve_target_service(ctx);
+        let req_id = ctx.ensure_request_id().to_string();
         let target_peer = if let Some(ref inst) = ctx.target_instance {
             format!("{}:{}", inst.ip, inst.port)
         } else {
@@ -90,7 +91,7 @@ impl ProxyEngine {
                 .unwrap_or_else(|| "-".to_string())
         };
 
-        let client_ip = ctx.client_ip.as_deref().unwrap_or("-");
+        let client_ip = ctx.client_ip_str().into_owned();
         let method = session.req_header().method.as_str();
         let uri = session
             .req_header()
@@ -104,20 +105,12 @@ impl ProxyEngine {
             let reason = ctx.short_circuit_reason.as_deref().unwrap_or("已短路拦截");
             format!(
                 "[{}] {} - \"{} {}\" -> 命中路由:[{}] -> [短路拦截: {}] 原因:\"{}\" | 状态:{} | 耗时:{:.2}ms",
-                ctx.request_id,
-                client_ip,
-                method,
-                uri,
-                route_id,
-                plugin,
-                reason,
-                final_status,
-                latency_ms
+                req_id, client_ip, method, uri, route_id, plugin, reason, final_status, latency_ms
             )
         } else {
             format!(
                 "[{}] {} - \"{} {}\" -> 命中路由:[{}] -> 转发目标:[{} @ {}] URI:\"{}\" | 状态:{}(上游:{}) | 耗时:{:.2}ms(上游:{})",
-                ctx.request_id,
+                req_id,
                 client_ip,
                 method,
                 uri,
@@ -161,9 +154,10 @@ impl ProxyEngine {
             let inst_id = inst.instance_id.clone();
             ctx.failed_instances.push(inst_id.clone());
             e.set_retry(true);
+            let req_id = ctx.ensure_request_id().to_string();
             log::warn!(
                 "[{}] 连接上游节点 {} (instance_id={}) 失败，触发自动重试 ({}/{}): {:?}",
-                ctx.request_id,
+                req_id,
                 peer._address,
                 inst_id,
                 ctx.upstream_retry_count,

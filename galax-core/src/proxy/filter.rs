@@ -36,33 +36,39 @@ impl ProxyEngine {
         ctx.request_start = Some(Instant::now());
         metrics::ACTIVE_REQUESTS.inc();
 
-        // 1. 提取或生成全链路唯一请求 ID（优先使用客户端传入的请求头，不存在则生成短 UUID）
-        let req_id = session
+        // 1. 仅当请求头已携带跟踪 ID 时记录，否则延后至实际消费（日志/错误追踪）时惰性生成
+        if let Some(req_id) = session
             .req_header()
             .headers
             .get("x-request-id")
             .or_else(|| session.req_header().headers.get("x-trace-id"))
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4().simple()));
-        ctx.request_id = req_id;
+        {
+            ctx.set_request_id(req_id.to_string());
+        }
 
-        // 2. 提取客户端真实 IP 地址
-        let client_ip = session
+        // 2. 提取客户端真实 IP 地址（优先使用栈上 IpAddr，零堆分配）
+        if let Some(ip) = session
             .client_addr()
             .and_then(|addr| addr.as_inet())
-            .map(|inet| inet.ip().to_string())
-            .or_else(|| {
-                session
-                    .req_header()
-                    .headers
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.split(',').next())
-                    .map(|s| s.trim().to_string())
-            })
-            .unwrap_or_else(|| "-".to_string());
-        ctx.client_ip = Some(client_ip);
+            .map(|inet| inet.ip())
+        {
+            ctx.set_client_ip_addr(ip);
+        } else if let Some(raw_ip) = session
+            .req_header()
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
+                ctx.set_client_ip_addr(ip);
+            } else {
+                ctx.set_client_ip_raw(raw_ip.to_string());
+            }
+        }
 
         let headers = &session.req_header().headers;
         ctx.has_auth_credentials = headers.contains_key(http::header::AUTHORIZATION)
@@ -274,13 +280,14 @@ impl ProxyEngine {
                     headers,
                     reason,
                 }) => {
-                    let client_ip = ctx.client_ip.as_deref().unwrap_or("-");
+                    let client_ip = ctx.client_ip_str().into_owned();
                     let uri_str = session.req_header().uri.to_string();
                     let method = session.req_header().method.as_str();
                     let reason_str = reason.as_deref().unwrap_or("已触发短路拦截");
+                    let req_id = ctx.ensure_request_id().to_string();
                     log::warn!(
                         "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
-                        ctx.request_id,
+                        req_id,
                         plugin.name(),
                         method,
                         uri_str,
@@ -297,9 +304,10 @@ impl ProxyEngine {
                     return Ok(true);
                 }
                 Err(e) => {
+                    let req_id = ctx.ensure_request_id().to_string();
                     error!(
                         "[{}] 前置插件 [{}] 执行异常: {:?}",
-                        ctx.request_id,
+                        req_id,
                         plugin.name(),
                         e
                     );

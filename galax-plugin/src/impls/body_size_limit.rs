@@ -100,7 +100,11 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         Ok(PluginAction::Continue)
     }
 
-    async fn request_body_filter(
+    fn is_sync_request_body_filter(&self) -> bool {
+        true
+    }
+
+    fn request_body_filter_sync(
         &self,
         _session: &mut Session,
         body: &mut Option<Bytes>,

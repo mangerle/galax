@@ -1,3 +1,4 @@
+use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
@@ -11,6 +12,7 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 /// 全局共享流量镜像 HTTP 客户端（复用连接池与 DNS 缓存，避免多插件实例各自建池耗尽 FD）。
@@ -82,9 +84,8 @@ struct MirrorPendingState {
     target_url: String,
     method: reqwest::Method,
     headers: HeaderMap,
-    body_limit: usize,
-    body_buffer: Vec<u8>,
-    body_exceeded: bool,
+    collector: BodyBufferCollector,
+    shutdown: CancellationToken,
 }
 
 /// 流量镜像插件：将线上真实请求异步复制一份发送给影子服务。
@@ -96,6 +97,14 @@ pub struct TrafficMirrorPlugin {
     timeout: Duration,
     semaphore: Arc<tokio::sync::Semaphore>,
     strip_headers: Vec<String>,
+    /// 插件销毁或热更新淘汰时取消所有在途镜像任务，避免孤儿协程滞留
+    shutdown: CancellationToken,
+}
+
+impl Drop for TrafficMirrorPlugin {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 
 impl TrafficMirrorPlugin {
@@ -151,6 +160,7 @@ impl TrafficMirrorPlugin {
             timeout: Duration::from_secs(timeout_secs),
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             strip_headers,
+            shutdown: CancellationToken::new(),
         })
     }
 
@@ -194,14 +204,15 @@ impl TrafficMirrorPlugin {
         dest
     }
 
-    /// 异步发送镜像请求（共用逻辑，剥离 Transfer-Encoding / Content-Length 防与完整/空体冲突）。
+    /// 异步发送镜像请求（受 `CancellationToken` 生命周期约束，剥离冲突长度头）。
     fn spawn_send(
+        shutdown: CancellationToken,
         permit: OwnedSemaphorePermit,
         timeout: Duration,
         method: reqwest::Method,
         target_url: String,
         mut headers: HeaderMap,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
     ) {
         headers.remove(http::header::CONTENT_LENGTH);
         headers.remove(http::header::TRANSFER_ENCODING);
@@ -216,16 +227,23 @@ impl TrafficMirrorPlugin {
             if let Some(bytes) = body {
                 req = req.body(bytes);
             }
-            match req.send().await {
-                Ok(resp) => {
-                    log::debug!(
-                        "流量镜像发送成功, target: {}, 影子响应码: {}",
-                        target_url,
-                        resp.status()
-                    );
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    log::debug!("流量镜像插件已取消，中止在途影子请求: {}", target_url);
                 }
-                Err(e) => {
-                    log::warn!("流量镜像发送失败, target: {}, 错误: {:?}", target_url, e);
+                res = req.send() => {
+                    match res {
+                        Ok(resp) => {
+                            log::debug!(
+                                "流量镜像发送成功, target: {}, 影子响应码: {}",
+                                target_url,
+                                resp.status()
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!("流量镜像发送失败, target: {}, 错误: {:?}", target_url, e);
+                        }
+                    }
                 }
             }
         });
@@ -292,18 +310,25 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 
         if !self.mirror_body || !has_potential_body {
             // 无 body 或不镜像 body：直接 spawn 异步发送
-            Self::spawn_send(permit, self.timeout, method, target_url, headers, None);
+            Self::spawn_send(
+                self.shutdown.clone(),
+                permit,
+                self.timeout,
+                method,
+                target_url,
+                headers,
+                None,
+            );
         } else {
-            // 需要镜像 body：暂存上下文到 ctx，等待 request_body_filter 收集数据
+            // 需要镜像 body：暂存上下文到 ctx，等待 request_body_filter_sync 收集数据
             let state = MirrorPendingState {
                 permit,
                 timeout: self.timeout,
                 target_url,
                 method,
                 headers,
-                body_limit: self.body_limit,
-                body_buffer: Vec::new(),
-                body_exceeded: false,
+                collector: BodyBufferCollector::new(self.body_limit),
+                shutdown: self.shutdown.clone(),
             };
             ctx.set_state(state);
         }
@@ -311,46 +336,53 @@ impl GatewayPlugin for TrafficMirrorPlugin {
         Ok(PluginAction::Continue)
     }
 
-    async fn request_body_filter(
+    fn is_sync_request_body_filter(&self) -> bool {
+        true
+    }
+
+    fn request_body_filter_sync(
         &self,
         _session: &mut Session,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
-        if let Some(state) = ctx.get_state_mut::<MirrorPendingState>()
-            && let Some(chunk) = body
-            && !state.body_exceeded
-        {
-            if state.body_buffer.len().saturating_add(chunk.len()) > state.body_limit {
-                state.body_exceeded = true;
-                // 立即释放已缓冲的堆内存，防止大容量 Vec 滞留
-                let _ = std::mem::take(&mut state.body_buffer);
-                log::warn!(
-                    "流量镜像请求体超出 body_limit [{} 字节], 放弃镜像该请求体",
-                    state.body_limit
-                );
-            } else {
-                state.body_buffer.extend_from_slice(chunk);
-            }
-        }
+        let Some(state) = ctx.get_state_mut::<MirrorPendingState>() else {
+            return Ok(PluginAction::Continue);
+        };
 
-        if end_of_stream {
-            // 取出暂存状态并发射
-            if let Some(st) = ctx.take_state::<MirrorPendingState>() {
-                let body = if st.body_exceeded {
-                    None
-                } else {
-                    Some(st.body_buffer)
-                };
-                Self::spawn_send(
-                    st.permit,
-                    st.timeout,
-                    st.method,
-                    st.target_url,
-                    st.headers,
-                    body,
+        match state.collector.tap_chunk(body.as_ref(), end_of_stream) {
+            BufferResult::Buffering => {}
+            BufferResult::Exceeded { current_len, limit } => {
+                log::warn!(
+                    "流量镜像请求体累计 [{}] 超出 body_limit [{} 字节], 放弃镜像该请求体",
+                    current_len,
+                    limit
                 );
+                if end_of_stream && let Some(st) = ctx.take_state::<MirrorPendingState>() {
+                    Self::spawn_send(
+                        st.shutdown,
+                        st.permit,
+                        st.timeout,
+                        st.method,
+                        st.target_url,
+                        st.headers,
+                        None,
+                    );
+                }
+            }
+            BufferResult::Completed(collected) => {
+                if let Some(st) = ctx.take_state::<MirrorPendingState>() {
+                    Self::spawn_send(
+                        st.shutdown,
+                        st.permit,
+                        st.timeout,
+                        st.method,
+                        st.target_url,
+                        st.headers,
+                        Some(collected),
+                    );
+                }
             }
         }
 

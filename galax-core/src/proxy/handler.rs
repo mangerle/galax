@@ -216,11 +216,16 @@ impl UpstreamHandler for HttpUpstreamHandler {
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
         if let Some(pipeline) = ctx.plugins.clone() {
-            for plugin in pipeline.request_body_filters.iter() {
-                match plugin
-                    .request_body_filter(session, body, end_of_stream, ctx)
-                    .await
-                {
+            for entry in pipeline.request_body_filters.iter() {
+                let plugin = &entry.plugin;
+                let action = if entry.is_sync {
+                    plugin.request_body_filter_sync(session, body, end_of_stream, ctx)
+                } else {
+                    plugin
+                        .request_body_filter(session, body, end_of_stream, ctx)
+                        .await
+                };
+                match action {
                     Ok(PluginAction::Continue) => {}
                     Ok(PluginAction::ShortCircuit {
                         status,
@@ -232,9 +237,10 @@ impl UpstreamHandler for HttpUpstreamHandler {
                         record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
                         let _ = respond_short_circuit(session, status, &sc_body, headers).await;
                         *body = None;
+                        let req_id = ctx.ensure_request_id().to_string();
                         log::warn!(
                             "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
-                            ctx.request_id,
+                            req_id,
                             plugin.name(),
                             status,
                             ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
@@ -244,7 +250,7 @@ impl UpstreamHandler for HttpUpstreamHandler {
                     Err(e) => {
                         log::error!(
                             "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
-                            ctx.request_id,
+                            ctx.ensure_request_id(),
                             plugin.name(),
                             e
                         );
@@ -284,7 +290,7 @@ impl UpstreamHandler for HttpUpstreamHandler {
                 {
                     error!(
                         "[{}] 插件 [{}] 执行 upstream_request_filter 失败: {:?}",
-                        ctx.request_id,
+                        ctx.ensure_request_id(),
                         plugin.name(),
                         e
                     );
@@ -327,9 +333,10 @@ impl UpstreamHandler for HttpUpstreamHandler {
                         ctx.mark_short_circuit(status, Some(plugin.name()), reason);
                         ctx.response_body_truncated = true;
                         record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
+                        let req_id = ctx.ensure_request_id().to_string();
                         log::warn!(
                             "[{}] 插件 [{}] 在响应体阶段短路(status={}),已截断响应 | 原因: {}",
-                            ctx.request_id,
+                            req_id,
                             plugin.name(),
                             status,
                             ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")

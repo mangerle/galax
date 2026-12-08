@@ -213,6 +213,8 @@ pub trait GatewayPlugin: Send + Sync {
     /// 5. 请求体过滤:对应 Pingora request_body_filter,逐块处理下游请求体。
     /// 默认空实现(透传)。插件可通过 `ctx.protocol_states` 累计请求级流式字节数实现大小限制。
     /// 返回 [`PluginAction::ShortCircuit`] 表示超限:网关丢弃后续块并终止请求。
+    /// 若插件内部无需 `.await`，应覆写 [`request_body_filter_sync`] 与 [`is_sync_request_body_filter`]
+    /// 返回 `true`，以消除逐块 `Box::pin` Future 堆分配。
     async fn request_body_filter(
         &self,
         _session: &mut Session,
@@ -221,6 +223,23 @@ pub trait GatewayPlugin: Send + Sync {
         _ctx: &mut GatewayCtx,
     ) -> anyhow::Result<PluginAction> {
         Ok(PluginAction::Continue)
+    }
+
+    /// 5.1 同步请求体过滤：纯内存流式插件覆写此方法并将 [`is_sync_request_body_filter`] 设为 `true`，
+    /// 数据面热路径直接同步调用，彻底避免每个 Body 分块触发 `Box::pin` Future 堆分配。
+    fn request_body_filter_sync(
+        &self,
+        _session: &mut Session,
+        _body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<PluginAction> {
+        Ok(PluginAction::Continue)
+    }
+
+    /// 声明 `request_body_filter` 是否为纯同步实现（默认 `false`，表示走异步 trait 方法）。
+    fn is_sync_request_body_filter(&self) -> bool {
+        false
     }
 
     /// 6. 响应体过滤:对应 Pingora response_body_filter,逐块处理上游响应体。
@@ -305,6 +324,14 @@ macro_rules! register_plugin {
     };
 }
 
+/// `request_body_filter` 阶段的预分桶执行条目，区分纯同步流式插件与异步变换插件。
+#[derive(Clone)]
+pub struct RequestBodyFilterEntry {
+    /// 是否可跳过 `Box::pin` Future 堆分配、直接调用 `request_body_filter_sync`
+    pub is_sync: bool,
+    pub plugin: Arc<dyn GatewayPlugin>,
+}
+
 /// 按生命周期阶段预分桶的只读插件执行流水线。
 ///
 /// 在路由与插件配置编译期按 [`PluginPhases`] 一次性拆分至各阶段紧凑切片，
@@ -320,8 +347,8 @@ pub struct CompiledPluginPipeline {
     pub upstream_peer_filters: Arc<[Arc<dyn GatewayPlugin>]>,
     /// `upstream_request_filter` 阶段切片
     pub upstream_request_filters: Arc<[Arc<dyn GatewayPlugin>]>,
-    /// `request_body_filter` 阶段切片
-    pub request_body_filters: Arc<[Arc<dyn GatewayPlugin>]>,
+    /// `request_body_filter` 阶段切片（按原始顺序保留，同时标记是否同步执行）
+    pub request_body_filters: Arc<[RequestBodyFilterEntry]>,
     /// `response_filter` 阶段切片
     pub response_filters: Arc<[Arc<dyn GatewayPlugin>]>,
     /// `response_body_filter` 阶段切片
@@ -347,7 +374,15 @@ impl CompiledPluginPipeline {
         let request_filters = filter_by(PluginPhases::REQUEST_FILTER);
         let upstream_peer_filters = filter_by(PluginPhases::UPSTREAM_PEER_FILTER);
         let upstream_request_filters = filter_by(PluginPhases::UPSTREAM_REQUEST_FILTER);
-        let request_body_filters = filter_by(PluginPhases::REQUEST_BODY_FILTER);
+        let request_body_filters: Arc<[RequestBodyFilterEntry]> = plugins
+            .iter()
+            .filter(|p| p.phases().contains(PluginPhases::REQUEST_BODY_FILTER))
+            .map(|p| RequestBodyFilterEntry {
+                is_sync: p.is_sync_request_body_filter(),
+                plugin: p.clone(),
+            })
+            .collect::<Vec<_>>()
+            .into();
         let response_filters = filter_by(PluginPhases::RESPONSE_FILTER);
         let response_body_filters = filter_by(PluginPhases::RESPONSE_BODY_FILTER);
         let on_proxy_error_filters = filter_by(PluginPhases::ON_PROXY_ERROR);

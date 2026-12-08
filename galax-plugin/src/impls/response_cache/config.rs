@@ -1,0 +1,176 @@
+use crate::body_collector::BodyBufferCollector;
+use bytes::Bytes;
+use mini_moka::sync::Cache;
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn default_300() -> u64 {
+    300
+}
+
+fn default_10000() -> usize {
+    10000
+}
+
+fn default_1mb() -> usize {
+    1024 * 1024 // 默认 1MB
+}
+
+fn default_512mb() -> u64 {
+    512 * 1024 * 1024 // 默认 512MB
+}
+
+fn default_cacheable_status() -> Vec<u16> {
+    vec![200]
+}
+
+fn default_cacheable_methods() -> Vec<String> {
+    vec!["GET".to_string()]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// HTTP 响应缓存插件配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResponseCacheConfig {
+    /// 默认缓存 TTL（秒），当上游未返回 Cache-Control 时使用
+    #[serde(default = "default_300")]
+    pub default_ttl_secs: u64,
+    /// 最大缓存条目数，LRU 淘汰（已弃用，保留向后兼容）
+    #[serde(default = "default_10000")]
+    pub max_entries: usize,
+    /// 响应缓存占用的最大内存上限（字节），默认 512MB
+    #[serde(default = "default_512mb")]
+    pub max_memory_bytes: u64,
+    /// 单条缓存的最大响应体大小（字节），超过不缓存，默认 1MB
+    #[serde(default = "default_1mb")]
+    pub max_body_size: usize,
+    /// 可缓存的状态码列表，默认 [200]
+    #[serde(default = "default_cacheable_status")]
+    pub cacheable_status: Vec<u16>,
+    /// 可缓存的 HTTP 方法，默认 ["GET"]
+    #[serde(default = "default_cacheable_methods")]
+    pub cacheable_methods: Vec<String>,
+    /// 缓存 Key 是否包含 Query 参数，默认 true
+    #[serde(default = "default_true")]
+    pub vary_query: bool,
+    /// 参与生成缓存 Key 的请求头列表（不区分大小写，例如 ["X-User", "Accept-Language"]），默认空列表
+    #[serde(default)]
+    pub vary_headers: Vec<String>,
+}
+
+/// 缓存条目
+#[derive(Clone)]
+pub struct CacheEntry {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Bytes,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub created_at: Instant,
+    pub ttl: Duration,
+}
+
+/// 待写入缓存的请求中间状态
+pub(super) struct PendingCacheState {
+    pub(super) cache_key: String,
+    pub(super) status: u16,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) etag: Option<String>,
+    pub(super) last_modified: Option<String>,
+    pub(super) ttl: Duration,
+    pub(super) collector: BodyBufferCollector,
+    pub(super) has_auth_header: bool,
+    pub(super) skip: bool,
+}
+
+/// 全局共享有界响应缓存池默认上限 (512MB)
+pub(super) const SHARED_CACHE_DEFAULT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 全局共享响应缓存池，避免多路由各自独立分配 512MB 叠加导致 OOM，
+/// 同时使热更新重建插件实例时已缓存响应不被瞬间清空而引发穿透雪崩。
+static SHARED_RESPONSE_CACHE: std::sync::OnceLock<Cache<String, Arc<CacheEntry>>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn build_bounded_cache(max_mem: u64) -> Cache<String, Arc<CacheEntry>> {
+    // 按条目实际字节数计算权重以施加内存硬限制 (RES-2), 并配置 24 小时无访问主动淘汰冷数据
+    Cache::builder()
+        .max_capacity(max_mem)
+        .time_to_idle(Duration::from_secs(86400))
+        .weigher(|_k, v: &Arc<CacheEntry>| {
+            let headers_size: usize = v
+                .headers
+                .iter()
+                .map(|(k, val)| k.len() + val.len() + 32)
+                .sum();
+            let est_bytes = size_of::<CacheEntry>() + v.body.len() + headers_size;
+            u32::try_from(est_bytes).unwrap_or(u32::MAX).max(1)
+        })
+        .build()
+}
+
+pub(super) fn shared_response_cache() -> &'static Cache<String, Arc<CacheEntry>> {
+    SHARED_RESPONSE_CACHE.get_or_init(|| build_bounded_cache(SHARED_CACHE_DEFAULT_BYTES))
+}
+
+/// 规范化 ETag 用于 If-None-Match 弱验证符比对 (RFC 7232 §3.2)
+pub(super) fn normalize_etag_for_comparison(etag: &str) -> &str {
+    let trimmed = etag.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed).trim()
+}
+
+/// 判定 If-None-Match 是否命中 (支持 * 通配、弱验证符与逗号分割列表)
+pub(super) fn matches_if_none_match(inm_header: &str, entity_etag: &str) -> bool {
+    let clean_entity_etag = normalize_etag_for_comparison(entity_etag);
+    for tag in inm_header.split(',') {
+        let tag = tag.trim();
+        if tag == "*" {
+            return true;
+        }
+        if normalize_etag_for_comparison(tag) == clean_entity_etag {
+            return true;
+        }
+    }
+    false
+}
+
+/// 解析 HTTP-Date (RFC 7231 §7.1.1.1)
+fn parse_http_date(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc2822(s.trim())
+        .ok()
+        .or_else(|| chrono::DateTime::parse_from_str(s.trim(), "%A, %d-%b-%y %H:%M:%S %Z").ok())
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(s.trim(), "%a %b %e %H:%M:%S %Y")
+                .ok()
+                .map(|ndt| ndt.and_utc().fixed_offset())
+        })
+}
+
+/// 判定 If-Modified-Since 是否未修改 (RFC 7232 §3.3: last_modified <= ims)
+pub(super) fn is_not_modified_since(ims_str: &str, last_mod_str: &str) -> bool {
+    if let (Some(ims), Some(last_mod)) = (parse_http_date(ims_str), parse_http_date(last_mod_str)) {
+        last_mod <= ims
+    } else {
+        ims_str.trim() == last_mod_str.trim()
+    }
+}
+
+/// 检查请求端 Cache-Control 是否包含强制刷新指令 (no-cache, no-store, max-age=0)
+pub(super) fn should_bypass_cache(cc_header: &str) -> bool {
+    for directive in cc_header.split(',') {
+        let part = directive.trim().to_lowercase();
+        if part == "no-cache" || part == "no-store" {
+            return true;
+        }
+        if let Some(val) = part.strip_prefix("max-age=")
+            && let Ok(secs) = val.trim().parse::<u64>()
+            && secs == 0
+        {
+            return true;
+        }
+    }
+    false
+}

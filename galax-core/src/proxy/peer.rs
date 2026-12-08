@@ -114,10 +114,12 @@ impl ProxyEngine {
             if instances.is_empty() {
                 return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
             }
-            let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
+            let mut ip_buf = [0u8; 16];
+            let hash_key = ctx.client_ip_hash_bytes(&mut ip_buf);
             lb.choose_with_key(&instances, hash_key)
         } else {
-            let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
+            let mut ip_buf = [0u8; 16];
+            let hash_key = ctx.client_ip_hash_bytes(&mut ip_buf);
             lb.choose_primary_with_key(hash_key)
         };
 
