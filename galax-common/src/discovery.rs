@@ -214,6 +214,9 @@ impl Debug for DiscoveryConfig {
     }
 }
 
+/// 控制台返回给前端的发现源敏感凭据脱敏哨兵字符串。
+pub const SECRET_MASK: &str = "******";
+
 impl DiscoveryConfig {
     /// 默认启用状态(true)
     fn default_enabled() -> bool {
@@ -331,6 +334,56 @@ impl DiscoveryConfig {
                     }
                 }
             }
+        }
+    }
+
+    /// 序列化为面向控制台/外部展示的 JSON，对所有含密码的发现源变体（Nacos / Eureka）
+    /// 统一将非空 `password` 脱敏为 [`SECRET_MASK`]。
+    ///
+    /// 采用穷尽 `match` 而非按名称字符串判断，确保未来新增发现源类型时由编译器强制检查脱敏覆盖。
+    pub fn to_redacted_json(&self) -> serde_json::Value {
+        let mut cfg_json = serde_json::to_value(self).unwrap_or(serde_json::json!(null));
+        let has_password = match self {
+            DiscoveryConfig::Nacos { password, .. } | DiscoveryConfig::Eureka { password, .. } => {
+                password.is_some()
+            }
+            DiscoveryConfig::Static { .. } | DiscoveryConfig::Dns { .. } => false,
+        };
+        if has_password && let Some(obj) = cfg_json.as_object_mut() {
+            obj.insert("password".to_string(), serde_json::json!(SECRET_MASK));
+        }
+        cfg_json
+    }
+
+    /// 还原控制台更新请求中以 [`SECRET_MASK`] 哨兵占位提交的密码字段，保留 `original` 中的真实密码。
+    ///
+    /// 若新提交的密码为其他值（新明文密码或 `None`），则保持新值不变。
+    pub fn restore_redacted_secrets(&mut self, original: &Self) {
+        match (self, original) {
+            (
+                DiscoveryConfig::Nacos {
+                    password: new_pw, ..
+                },
+                DiscoveryConfig::Nacos {
+                    password: old_pw, ..
+                },
+            )
+            | (
+                DiscoveryConfig::Eureka {
+                    password: new_pw, ..
+                },
+                DiscoveryConfig::Eureka {
+                    password: old_pw, ..
+                },
+            ) => {
+                if new_pw.as_deref() == Some(SECRET_MASK) {
+                    *new_pw = old_pw.clone();
+                }
+            }
+            (DiscoveryConfig::Static { .. }, _)
+            | (DiscoveryConfig::Dns { .. }, _)
+            | (DiscoveryConfig::Nacos { .. }, _)
+            | (DiscoveryConfig::Eureka { .. }, _) => {}
         }
     }
 }
@@ -497,5 +550,64 @@ mod tests {
         );
         // 配置字段仍正常输出
         assert!(json.contains("\"ip\":\"10.0.0.1\""));
+    }
+
+    #[test]
+    fn discovery_redacts_and_restores_nacos_and_eureka_passwords() {
+        let eureka = DiscoveryConfig::Eureka {
+            id: "eu-1".to_string(),
+            enabled: true,
+            service_urls: vec!["http://127.0.0.1:8761/eureka".to_string()],
+            refresh_interval_secs: 5,
+            username: Some("admin".to_string()),
+            password: Some("eureka-secret".to_string()),
+        };
+        let redacted = eureka.to_redacted_json();
+        assert_eq!(redacted["password"], SECRET_MASK);
+
+        // 提交哨兵应还原为原密码
+        let mut updated_with_mask = DiscoveryConfig::Eureka {
+            id: "eu-1".to_string(),
+            enabled: true,
+            service_urls: vec!["http://127.0.0.1:8761/eureka".to_string()],
+            refresh_interval_secs: 10,
+            username: Some("admin".to_string()),
+            password: Some(SECRET_MASK.to_string()),
+        };
+        updated_with_mask.restore_redacted_secrets(&eureka);
+        match &updated_with_mask {
+            DiscoveryConfig::Eureka { password, .. } => {
+                assert_eq!(password.as_deref(), Some("eureka-secret"));
+            }
+            _ => unreachable!(),
+        }
+
+        // 提交新明文密码应覆盖原密码
+        let mut updated_with_new_pw = DiscoveryConfig::Nacos {
+            id: "na-1".to_string(),
+            enabled: true,
+            server_addr: "http://127.0.0.1:8848".to_string(),
+            namespace: None,
+            group: None,
+            username: Some("nacos".to_string()),
+            password: Some("new-secret".to_string()),
+        };
+        let orig_nacos = DiscoveryConfig::Nacos {
+            id: "na-1".to_string(),
+            enabled: true,
+            server_addr: "http://127.0.0.1:8848".to_string(),
+            namespace: None,
+            group: None,
+            username: Some("nacos".to_string()),
+            password: Some("old-secret".to_string()),
+        };
+        assert_eq!(orig_nacos.to_redacted_json()["password"], SECRET_MASK);
+        updated_with_new_pw.restore_redacted_secrets(&orig_nacos);
+        match &updated_with_new_pw {
+            DiscoveryConfig::Nacos { password, .. } => {
+                assert_eq!(password.as_deref(), Some("new-secret"));
+            }
+            _ => unreachable!(),
+        }
     }
 }
