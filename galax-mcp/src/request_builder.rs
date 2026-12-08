@@ -17,7 +17,14 @@ impl RequestBuilder {
     ///
     /// 按 `params_mapping` 装载:Path 替换模板、Query 拼 query、Header 存入 ctx、
     /// Body 组装为 JSON 请求体。每个参数仅在声明的位置出现一次,不跨位置污染。
-    pub fn build(mcp_ctx: &mut McpCtx, tool: &McpRouteMetaInfo, arguments: &Value) {
+    ///
+    /// # Errors
+    /// 当组装的 JSON 请求体序列化失败时返回错误，防止向上游发送空请求体。
+    pub fn build(
+        mcp_ctx: &mut McpCtx,
+        tool: &McpRouteMetaInfo,
+        arguments: &Value,
+    ) -> anyhow::Result<()> {
         let mut path = tool.uri.clone();
         let mut query: Vec<String> = Vec::new();
         let mut headers: Vec<(String, String)> = tool.headers.clone();
@@ -98,7 +105,7 @@ impl RequestBuilder {
                     }
                 }
                 Err(e) => {
-                    log::error!("序列化 MCP 请求体失败 [tool={}]: {e}", tool.tool_name);
+                    anyhow::bail!("序列化 MCP 请求体失败 [tool={}]: {e}", tool.tool_name);
                 }
             }
         }
@@ -113,6 +120,7 @@ impl RequestBuilder {
         if !headers.is_empty() {
             mcp_ctx.rewritten_headers = Some(headers);
         }
+        Ok(())
     }
 }
 
@@ -186,7 +194,7 @@ mod tests {
             vec![pm("petId", ParamLocation::Path)],
         );
         let args = serde_json::json!({ "petId": 123 });
-        RequestBuilder::build(&mut ctx, &tool, &args);
+        RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         assert_eq!(ctx.rewritten_uri.as_deref(), Some("/pet/123"));
         assert_eq!(ctx.rewritten_method, Some(Method::GET));
         assert_eq!(ctx.new_body_len, Some(0));
@@ -207,7 +215,7 @@ mod tests {
             ],
         );
         let args = serde_json::json!({ "petId": 123, "name": "Rex", "status": "available" });
-        RequestBuilder::build(&mut ctx, &tool, &args);
+        RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         assert_eq!(ctx.rewritten_uri.as_deref(), Some("/pet/123"));
         let body = ctx.rewritten_body.as_ref().unwrap();
         let parsed: Value = serde_json::from_slice(body).unwrap();
@@ -228,7 +236,7 @@ mod tests {
             ],
         );
         let args = serde_json::json!({ "status": "available", "limit": 10 });
-        RequestBuilder::build(&mut ctx, &tool, &args);
+        RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         let uri = ctx.rewritten_uri.as_deref().unwrap();
         assert!(uri.starts_with("/pets?"));
         assert!(uri.contains("status=available"));
@@ -243,7 +251,7 @@ mod tests {
         m.raw_body = true;
         let tool = meta(Method::POST, "/tags", vec![m]);
         let args = serde_json::json!({ "body": ["tag1", "tag2"] });
-        RequestBuilder::build(&mut ctx, &tool, &args);
+        RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         let body_bytes = ctx.rewritten_body.as_ref().unwrap();
         let body_json: Value = serde_json::from_slice(body_bytes).unwrap();
         assert_eq!(body_json, serde_json::json!(["tag1", "tag2"]));
@@ -259,7 +267,7 @@ mod tests {
             vec![pm("body", ParamLocation::Body)],
         );
         let args = serde_json::json!({ "body": { "size": 10 } });
-        RequestBuilder::build(&mut ctx, &tool, &args);
+        RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         let body_bytes = ctx.rewritten_body.as_ref().unwrap();
         let body_json: Value = serde_json::from_slice(body_bytes).unwrap();
         assert_eq!(body_json, serde_json::json!({ "body": { "size": 10 } }));
@@ -271,7 +279,7 @@ mod tests {
         let mut ctx = McpCtx::default();
         let tool = meta(Method::GET, "/search", vec![pm("q", ParamLocation::Body)]);
         let args = serde_json::json!({ "q": "elastic" });
-        RequestBuilder::build(&mut ctx, &tool, &args);
+        RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         let body_bytes = ctx.rewritten_body.as_ref().unwrap();
         let body_json: Value = serde_json::from_slice(body_bytes).unwrap();
         assert_eq!(body_json, serde_json::json!({ "q": "elastic" }));
@@ -286,7 +294,7 @@ mod tests {
             vec![pm("X-Api-Key", ParamLocation::Header)],
         );
         let args = serde_json::json!({ "X-Api-Key": "secret" });
-        RequestBuilder::build(&mut ctx, &tool, &args);
+        RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         let headers = ctx.rewritten_headers.as_ref().unwrap();
         assert_eq!(headers[0], ("X-Api-Key".to_string(), "secret".to_string()));
     }
@@ -307,7 +315,7 @@ mod tests {
             ],
         };
         let args = serde_json::json!({ "X-Dynamic-Key": "override_val" });
-        RequestBuilder::build(&mut ctx, &tool, &args);
+        RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         let headers = ctx.rewritten_headers.as_ref().unwrap();
         assert_eq!(headers.len(), 2);
         assert_eq!(
@@ -325,7 +333,7 @@ mod tests {
         let mut ctx = McpCtx::default();
         let tool = meta(Method::GET, "/search", vec![pm("q", ParamLocation::Query)]);
         let args = serde_json::json!({ "q": "a b" });
-        RequestBuilder::build(&mut ctx, &tool, &args);
+        RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         assert_eq!(ctx.rewritten_uri.as_deref(), Some("/search?q=a%20b"));
     }
 }

@@ -18,21 +18,23 @@ pub struct BreakerRuntime {
     half_open_success_threshold: usize,
 }
 
+/// 熔断器运行时构造参数对象，收敛多参数并保持清晰的字段语义。
+pub struct BreakerRuntimeConfig {
+    pub thresholds: BreakerThresholds,
+    pub wait_duration: Duration,
+    pub slow_call_duration_ms: u64,
+    pub probe_timeout: Duration,
+    pub half_open_success_threshold: usize,
+}
+
 impl BreakerRuntime {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        thresholds: BreakerThresholds,
-        wait_duration: Duration,
-        slow_call_duration_ms: u64,
-        probe_timeout: Duration,
-        half_open_success_threshold: usize,
-    ) -> Self {
+    pub fn new(config: BreakerRuntimeConfig) -> Self {
         Self {
             state: BreakerState::Closed,
-            window: SlidingWindow::new(thresholds),
-            recovery: RecoveryManager::new(wait_duration, probe_timeout),
-            slow_call_duration_ms,
-            half_open_success_threshold,
+            window: SlidingWindow::new(config.thresholds),
+            recovery: RecoveryManager::new(config.wait_duration, config.probe_timeout),
+            slow_call_duration_ms: config.slow_call_duration_ms,
+            half_open_success_threshold: config.half_open_success_threshold,
         }
     }
 

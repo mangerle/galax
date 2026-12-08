@@ -50,13 +50,13 @@ impl CircuitBreakerPlugin {
         Self {
             fallback_status: params.fallback_status,
             fallback_body: bytes::Bytes::from(params.fallback_body),
-            runtime: Mutex::new(BreakerRuntime::new(
+            runtime: Mutex::new(BreakerRuntime::new(state_machine::BreakerRuntimeConfig {
                 thresholds,
-                params.wait_duration_in_open_state,
-                params.slow_call_duration_ms,
-                params.probe_timeout,
-                params.half_open_success_threshold,
-            )),
+                wait_duration: params.wait_duration_in_open_state,
+                slow_call_duration_ms: params.slow_call_duration_ms,
+                probe_timeout: params.probe_timeout,
+                half_open_success_threshold: params.half_open_success_threshold,
+            })),
         }
     }
 }

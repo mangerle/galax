@@ -1,3 +1,4 @@
+use super::state_machine::BreakerRuntimeConfig;
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -13,13 +14,13 @@ fn thresholds() -> BreakerThresholds {
 
 /// 默认运行时:阈值见 [`thresholds`],冷却 15s,慢调用阈值 1000ms,探测超时 1000ms。
 fn make_runtime() -> BreakerRuntime {
-    BreakerRuntime::new(
-        thresholds(),
-        Duration::from_secs(15),
-        1000,
-        Duration::from_millis(1000),
-        3,
-    )
+    BreakerRuntime::new(BreakerRuntimeConfig {
+        thresholds: thresholds(),
+        wait_duration: Duration::from_secs(15),
+        slow_call_duration_ms: 1000,
+        probe_timeout: Duration::from_millis(1000),
+        half_open_success_threshold: 3,
+    })
 }
 
 const SLOW_MS: u64 = 2000;
@@ -118,13 +119,13 @@ fn test_on_request_halfopen_probe_timeout_reopens() {
 
 #[test]
 fn test_on_request_halfopen_probe_timeout_independent_of_slow_call_duration() {
-    let mut rt = BreakerRuntime::new(
-        thresholds(),
-        Duration::from_secs(15),
-        1000,
-        Duration::from_millis(5000),
-        3,
-    );
+    let mut rt = BreakerRuntime::new(BreakerRuntimeConfig {
+        thresholds: thresholds(),
+        wait_duration: Duration::from_secs(15),
+        slow_call_duration_ms: 1000,
+        probe_timeout: Duration::from_millis(5000),
+        half_open_success_threshold: 3,
+    });
     let started = Instant::now();
     rt.state = BreakerState::HalfOpen;
     rt.recovery.probe_in_flight = true;
@@ -216,18 +217,18 @@ fn test_on_response_closed_failure_rate_at_threshold_opens() {
 
 #[test]
 fn test_on_response_closed_double_marked_counts_as_failure() {
-    let mut rt = BreakerRuntime::new(
-        BreakerThresholds {
+    let mut rt = BreakerRuntime::new(BreakerRuntimeConfig {
+        thresholds: BreakerThresholds {
             failure_rate_threshold: 0.5,
             slow_call_rate_threshold: 0.9,
             sliding_window_size: 4,
             minimum_number_of_calls: 4,
         },
-        Duration::from_secs(15),
-        1000,
-        Duration::from_millis(1000),
-        3,
-    );
+        wait_duration: Duration::from_secs(15),
+        slow_call_duration_ms: 1000,
+        probe_timeout: Duration::from_millis(1000),
+        half_open_success_threshold: 3,
+    });
     let now = Instant::now();
     rt.on_response(true, SLOW_MS, now, None);
     rt.on_response(true, SLOW_MS, now, None);
@@ -242,18 +243,18 @@ fn test_on_response_closed_double_marked_counts_as_failure() {
 
 #[test]
 fn test_on_response_closed_double_marked_counts_as_slow() {
-    let mut rt = BreakerRuntime::new(
-        BreakerThresholds {
+    let mut rt = BreakerRuntime::new(BreakerRuntimeConfig {
+        thresholds: BreakerThresholds {
             failure_rate_threshold: 0.9,
             slow_call_rate_threshold: 0.5,
             sliding_window_size: 4,
             minimum_number_of_calls: 4,
         },
-        Duration::from_secs(15),
-        1000,
-        Duration::from_millis(1000),
-        3,
-    );
+        wait_duration: Duration::from_secs(15),
+        slow_call_duration_ms: 1000,
+        probe_timeout: Duration::from_millis(1000),
+        half_open_success_threshold: 3,
+    });
     let now = Instant::now();
     rt.on_response(true, SLOW_MS, now, None);
     rt.on_response(true, SLOW_MS, now, None);
@@ -279,18 +280,18 @@ fn test_on_response_closed_slow_at_boundary_counts_as_slow() {
 
 #[test]
 fn test_on_response_closed_sliding_window_evicts_oldest() {
-    let mut rt = BreakerRuntime::new(
-        BreakerThresholds {
+    let mut rt = BreakerRuntime::new(BreakerRuntimeConfig {
+        thresholds: BreakerThresholds {
             sliding_window_size: 2,
             minimum_number_of_calls: 10,
             failure_rate_threshold: 1.0,
             slow_call_rate_threshold: 1.0,
         },
-        Duration::from_secs(15),
-        1000,
-        Duration::from_millis(1000),
-        3,
-    );
+        wait_duration: Duration::from_secs(15),
+        slow_call_duration_ms: 1000,
+        probe_timeout: Duration::from_millis(1000),
+        half_open_success_threshold: 3,
+    });
     let now = Instant::now();
     rt.on_response(true, FAST_MS, now, None);
     rt.on_response(false, FAST_MS, now, None);

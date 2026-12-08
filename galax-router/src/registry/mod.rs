@@ -9,7 +9,7 @@ pub use fallback::RouteChain;
 pub(crate) use path_util::*;
 
 use crate::route::Route;
-use fallback::{catch_all_bare_prefix, matches_fallback_path, matches_fallback_path_constrained};
+use fallback::{catch_all_bare_prefix, matches_fallback_path};
 use galax_common::RouteDefinition;
 use matchit::Router as MatchitRouter;
 use std::cell::RefCell;
@@ -228,10 +228,10 @@ impl RouteRegistry {
                 break;
             }
 
-            let Some(pattern) = entry
+            let Some(params) = entry
                 .paths
                 .iter()
-                .find(|p| matches_fallback_path_constrained(path, p))
+                .find_map(|p| matches_fallback_path(path, p))
             else {
                 continue;
             };
@@ -250,7 +250,6 @@ impl RouteRegistry {
                 });
 
                 if is_matched {
-                    let params = matches_fallback_path(path, pattern).unwrap_or_default();
                     best_order = route.order;
                     best_candidate = Some((route, params));
                     break; // 当前条目已找到最佳匹配，由于条目内升序，后续路由 order 必然更大

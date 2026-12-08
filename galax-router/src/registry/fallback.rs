@@ -114,41 +114,6 @@ fn catch_all_raw_remainder(path: &str, consumed_segments: usize) -> String {
     String::new()
 }
 
-/// 回退链路径模式约束的**无分配**判定版:仅返回是否命中,不收集路径参数。
-pub(crate) fn matches_fallback_path_constrained(path: &str, pattern: &str) -> bool {
-    let mut path_segs = path.split('/').filter(|s| !s.is_empty());
-    if let Some(rest) = pattern.strip_suffix("{*path}") {
-        let rest = rest.trim_end_matches('/');
-        if rest.is_empty() {
-            return true;
-        }
-        for p in rest.split('/').filter(|s| !s.is_empty()) {
-            let Some(seg) = path_segs.next() else {
-                return false;
-            };
-            let wildcard = p.starts_with('{') && p.ends_with('}');
-            if !wildcard && p != seg {
-                return false;
-            }
-        }
-        true
-    } else if pattern.contains('{') {
-        let mut pat_segs = pattern.split('/');
-        for seg in path.split('/') {
-            let Some(p) = pat_segs.next() else {
-                return false;
-            };
-            let wildcard = p.starts_with('{') && p.ends_with('}');
-            if !wildcard && p != seg {
-                return false;
-            }
-        }
-        pat_segs.next().is_none()
-    } else {
-        path == pattern
-    }
-}
-
 /// 提取 catch-all 模式的裸前缀:如 `/api/{*path}` -> `/api`,根级 `/{*path}` -> `/`。
 pub(crate) fn catch_all_bare_prefix(pattern: &str) -> Option<String> {
     let p = pattern.strip_suffix("{*path}")?;

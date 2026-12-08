@@ -342,7 +342,7 @@ struct RefreshSharedState {
 /// 任一步失败仅记录日志,不影响其他服务或下一轮刷新。
 /// 刷新时间戳在**完成时**置位(成功)或移除(失败):失败后下一轮 tick 立即重试,
 /// 而非等满整个 refresh_interval(启动风暴与故障恢复兼顾)。
-async fn refresh_one_service(
+struct RefreshOneParams {
     gateway: Arc<Gateway>,
     shared: RefreshSharedState,
     service_id: String,
@@ -350,7 +350,18 @@ async fn refresh_one_service(
     include: Vec<String>,
     exclude: Vec<String>,
     refresh_interval: u64,
-) {
+}
+
+async fn refresh_one_service(params: RefreshOneParams) {
+    let RefreshOneParams {
+        gateway,
+        shared,
+        service_id,
+        url,
+        include,
+        exclude,
+        refresh_interval,
+    } = params;
     log::info!(
         "开始定时拉取远程 MCP 服务 [{}] OpenAPI 规范: {}",
         service_id,
@@ -517,15 +528,15 @@ impl pingora::services::Service for McpRefreshService {
 
                             if is_due && shared.inflight.lock().insert(svc.id.clone())
                             {
-                                tokio::spawn(refresh_one_service(
-                                    gateway_clone.clone(),
-                                    shared.clone(),
-                                    svc.id.clone(),
-                                    url.clone(),
-                                    svc.openapi.include.clone(),
-                                    svc.openapi.exclude.clone(),
-                                    *refresh_interval,
-                                ));
+                                tokio::spawn(refresh_one_service(RefreshOneParams {
+                                    gateway: gateway_clone.clone(),
+                                    shared: shared.clone(),
+                                    service_id: svc.id.clone(),
+                                    url: url.clone(),
+                                    include: svc.openapi.include.clone(),
+                                    exclude: svc.openapi.exclude.clone(),
+                                    refresh_interval: *refresh_interval,
+                                }));
                             }
                         }
                     }

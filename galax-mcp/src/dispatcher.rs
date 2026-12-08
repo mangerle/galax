@@ -307,7 +307,13 @@ fn handle_tools_call(
         }
     }
 
-    crate::request_builder::RequestBuilder::build(mcp_ctx, tool, &arguments);
+    if let Err(e) = crate::request_builder::RequestBuilder::build(mcp_ctx, tool, &arguments) {
+        return dispatch_error(
+            request,
+            error_code::INTERNAL_ERROR,
+            format!("构建上游请求失败: {e}"),
+        );
+    }
     DispatchOutcome::Forward
 }
 

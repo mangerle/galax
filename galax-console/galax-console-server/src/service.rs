@@ -377,7 +377,7 @@ mod non_linux_process_collector {
     }
 }
 
-async fn start_console_server(
+struct ConsoleServerParams {
     config_store: Arc<dyn ConfigStore>,
     system_info: SystemInfo,
     jwt_secret: String,
@@ -385,7 +385,20 @@ async fn start_console_server(
     tls_cert: Option<String>,
     tls_key: Option<String>,
     shutdown_token: tokio_util::sync::CancellationToken,
+}
+
+async fn start_console_server(
+    params: ConsoleServerParams,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let ConsoleServerParams {
+        config_store,
+        system_info,
+        jwt_secret,
+        gateway,
+        tls_cert,
+        tls_key,
+        shutdown_token,
+    } = params;
     register_process_collector();
     let lb_registry = gateway.lb_registry.clone();
     let port = system_info.console_port;
@@ -524,15 +537,15 @@ impl pingora::services::Service for ConsoleService {
         let mut retry_delay = std::time::Duration::from_secs(1);
         loop {
             let next = tokio::select! {
-                res = start_console_server(
-                    store.clone(),
-                    self.system_info.clone(),
-                    self.jwt_secret.clone(),
-                    self.gateway.clone(),
-                    self.tls_cert.clone(),
-                    self.tls_key.clone(),
-                    self.gateway.shutdown_token(),
-                ) => {
+                res = start_console_server(ConsoleServerParams {
+                    config_store: store.clone(),
+                    system_info: self.system_info.clone(),
+                    jwt_secret: self.jwt_secret.clone(),
+                    gateway: self.gateway.clone(),
+                    tls_cert: self.tls_cert.clone(),
+                    tls_key: self.tls_key.clone(),
+                    shutdown_token: self.gateway.shutdown_token(),
+                }) => {
                     match res {
                         Ok(()) => {
                             log::info!("控制台服务正常退出");
