@@ -1,28 +1,18 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use log::{debug, error};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 
 use galax_plugin::{GatewayCtx, GatewayPlugin, PluginAction};
-use galax_router::UpstreamTarget;
 
+use super::handler;
 use super::timeout::{record_request, rewrite_path};
-use crate::engine::{self, ProxyEngine};
+use crate::engine::ProxyEngine;
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
-use crate::mcp;
 use crate::metrics;
 
-/// 插件短路统一记账:补记 `PLUGIN_SHORT_CIRCUITS` 指标与 `REQUESTS` 计数。
-///
-/// 请求在 request_filter / 请求体 / 响应体阶段被插件短路时,`handle_logging`
-/// 对 `short_circuited` 请求跳过 `REQUESTS` 计数,故每个短路点必须手动补记,
-/// 否则这些拦截在监控中完全不可见。短路点共 3 处(run_request_plugins /
-/// handle_request_body_filter / handle_response_body_filter),旧实现各写一份
-/// 相同样板(route_id + method + itoa 状态码 + 两处指标递增),收敛于此单一实现,
-/// 避免后续新增短路点时漏记或口径分叉。
-fn record_plugin_short_circuit(
+pub(crate) fn record_plugin_short_circuit(
     ctx: &GatewayCtx,
     session: &Session,
     plugin: &dyn GatewayPlugin,
@@ -116,7 +106,7 @@ impl ProxyEngine {
         }
 
         // 作用域内快照加载并匹配路由与提取插件，立即释放 Guard，避免跨 await 持有 Guard pin 住旧 state
-        let (matched_info, is_mcp, plugins) = {
+        let (matched_info, plugins) = {
             let state = self.state.load();
             let req_header = session.req_header();
             let path = req_header.uri.path();
@@ -140,17 +130,15 @@ impl ProxyEngine {
                                 }
                             }
                         }
-                        if !found {
-                            if let Some(h) = req_header.uri.host() {
-                                cb(h);
-                            }
+                        if !found && let Some(h) = req_header.uri.host() {
+                            cb(h);
                         }
                     } else {
                         for val in req_header.headers.get_all(name) {
-                            if let Ok(s) = val.to_str() {
-                                if !cb(s) {
-                                    return;
-                                }
+                            if let Ok(s) = val.to_str()
+                                && !cb(s)
+                            {
+                                return;
                             }
                         }
                     }
@@ -159,79 +147,36 @@ impl ProxyEngine {
 
             if let Some((route, path_params)) = match_result {
                 let plugins = state.plugin_cache.get(&route.id).cloned();
-                (Some((route.clone(), path_params)), false, plugins)
+                (Some((route.clone(), path_params)), plugins)
+            } else if let Some((mcp_route, plugins)) =
+                handler::match_mcp_fallback_route(&state, path)
+            {
+                (Some((mcp_route, Vec::new())), plugins)
             } else {
-                let mcp_nonempty = !state.mcp_registry.is_empty();
-                let req_path = session.req_header().uri.path();
-                let is_mcp = if mcp_nonempty {
-                    !matches!(
-                        galax_mcp::match_endpoint_custom(
-                            req_path,
-                            &state.mcp_path_prefix,
-                            &state.mcp_custom_paths
-                        ),
-                        galax_mcp::EndpointMatch::NoMatch
-                    )
-                } else {
-                    false
-                };
-
-                if is_mcp {
-                    let mcp_route = state
-                        .route_registry
-                        .routes()
-                        .get(engine::MCP_ROUTE_ID)
-                        .cloned();
-                    let plugins = mcp_route
-                        .as_ref()
-                        .and_then(|r| state.plugin_cache.get(&r.id).cloned());
-                    (mcp_route.map(|r| (r, Vec::new())), true, plugins)
-                } else {
-                    (None, false, None)
-                }
+                (None, None)
             }
         };
 
         let (route, path_params) = match matched_info {
             Some(val) => val,
             None => {
-                return if is_mcp {
-                    let err =
-                        GatewayErrorResponse::new_json(None, "Not Found", "MCP 聚合路由未注册");
-                    ctx.mark_short_circuit(
-                        404,
-                        Some("MCP"),
-                        Some("MCP 聚合路由未注册".to_string()),
-                    );
-                    // 与其余所有短路点一致:handle_logging 对 short_circuited
-                    // 请求跳过 REQUESTS 计数,此处必须手动补记,否则这些请求
-                    // 在 galax_requests_total 中完全不可见。
-                    record_request(engine::MCP_ROUTE_ID, "MCP", 404);
-                    let _ = respond_short_circuit(session, 404, &err, None).await;
-                    Ok(true)
-                } else {
-                    // 仅记录路径,不回显 query 串:query 中可能携带 token 等敏感参数,
-                    // 回显会同时进日志文件与 404 响应体。
-                    // debug 而非 warn:404 扫描/路径探测会按请求频率刷屏 warn 日志,
-                    // 指标(ROUTE_MATCH_FAILURES)已记录失配,日志仅用于按需排查。
-                    let path = session.req_header().uri.path();
-                    debug!("请求匹配失败 path: {}", path);
-                    metrics::ROUTE_MATCH_FAILURES.inc();
-                    let method = session.req_header().method.as_str();
-                    record_request("unmatched", method, 404);
-                    ctx.mark_short_circuit(
-                        404,
-                        Some("Router"),
-                        Some(format!("未匹配到任何路由规则: {}", path)),
-                    );
-                    let err_json = GatewayErrorResponse::new_json(
-                        None,
-                        "Not Found",
-                        &format!("请求匹配失败 path: {}", path),
-                    );
-                    let _ = respond_short_circuit(session, 404, &err_json, None).await;
-                    Ok(true)
-                };
+                let path = session.req_header().uri.path();
+                debug!("请求匹配失败 path: {}", path);
+                metrics::ROUTE_MATCH_FAILURES.inc();
+                let method = session.req_header().method.as_str();
+                record_request("unmatched", method, 404);
+                ctx.mark_short_circuit(
+                    404,
+                    Some("Router"),
+                    Some(format!("未匹配到任何路由规则: {}", path)),
+                );
+                let err_json = GatewayErrorResponse::new_json(
+                    None,
+                    "Not Found",
+                    &format!("请求匹配失败 path: {}", path),
+                );
+                let _ = respond_short_circuit(session, 404, &err_json, None).await;
+                return Ok(true);
             }
         };
         ctx.matched_route = Some(route.clone());
@@ -279,19 +224,16 @@ impl ProxyEngine {
 
         ctx.upstream_uri = Some(session.req_header().uri.to_string());
 
-        // 插件链执行对 MCP 与普通路由完全一致(MCP 分支的差异仅在链路末尾的
-        // 协议适配),旧实现两分支各写一份相同代码,收敛为单一执行点。
         if let Some(plugins) = plugins {
-            ctx.plugins = Some(plugins.clone());
-            if self.run_request_plugins(session, ctx, &plugins).await? {
+            ctx.plugins = Some(plugins);
+            if self.run_request_plugins(session, ctx).await? {
                 return Ok(true);
             }
         }
 
-        // MCP 路由:插件链之后进入协议适配(聚合入口/JSON-RPC 解析等)。
-        // 普通路由到此结束。
-        Ok(matches!(route.target, UpstreamTarget::Mcp)
-            && mcp::McpProtocolAdapter::handle_mcp_request(self, session, ctx).await?)
+        handler::select_handler(ctx)
+            .post_request_filter(self, session, ctx)
+            .await
     }
 
     /// 统一返回 URI 规范化失败的 400 短路响应并同步短路上下文状态。
@@ -316,8 +258,10 @@ impl ProxyEngine {
         &self,
         session: &mut Session,
         ctx: &mut GatewayCtx,
-        plugins: &[Arc<dyn GatewayPlugin>],
     ) -> pingora::Result<bool> {
+        let Some(plugins) = ctx.plugins.take() else {
+            return Ok(false);
+        };
         for plugin in plugins.iter() {
             if !plugin
                 .phases()
@@ -350,12 +294,13 @@ impl ProxyEngine {
                     );
                     ctx.mark_short_circuit(status, Some(plugin.name()), reason);
                     record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                    let headers = mcp::McpProtocolAdapter::wrap_short_circuit_headers(ctx, headers);
+                    let headers =
+                        handler::select_handler(ctx).decorate_short_circuit_headers(headers);
                     let _ = respond_short_circuit(session, status, &body, headers).await;
+                    ctx.plugins = Some(plugins);
                     return Ok(true);
                 }
                 Err(e) => {
-                    // 错误详情只进日志,不回显给客户端(可能泄露内部实现细节)
                     error!(
                         "[{}] 前置插件 [{}] 执行异常: {:?}",
                         ctx.request_id,
@@ -375,12 +320,14 @@ impl ProxyEngine {
                         "Internal Server Error",
                         "网关内部插件执行失败",
                     );
-                    let headers = mcp::McpProtocolAdapter::wrap_short_circuit_headers(ctx, None);
+                    let headers = handler::select_handler(ctx).decorate_short_circuit_headers(None);
                     let _ = respond_short_circuit(session, 500, &err_json, headers).await;
+                    ctx.plugins = Some(plugins);
                     return Ok(true);
                 }
             }
         }
+        ctx.plugins = Some(plugins);
         Ok(false)
     }
 
@@ -391,29 +338,9 @@ impl ProxyEngine {
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
         ctx.upstream_status = Some(upstream_response.status.as_u16());
-        mcp::McpProtocolAdapter::on_response_filter(ctx, upstream_response);
-        if ctx.is_websocket && ctx.upstream_status == Some(101) && !ctx.has_incremented_ws_active {
-            metrics::WS_ACTIVE_CONNECTIONS.inc();
-            ctx.has_incremented_ws_active = true;
-        }
-        if let Some(plugins) = ctx.plugins.take() {
-            for plugin in plugins.iter() {
-                if !plugin
-                    .phases()
-                    .contains(galax_plugin::PluginPhases::RESPONSE_FILTER)
-                {
-                    continue;
-                }
-                if let Err(e) = plugin
-                    .response_filter(session, upstream_response, ctx)
-                    .await
-                {
-                    error!("后置插件 [{}] 执行失败: {:?}", plugin.name(), e);
-                }
-            }
-            ctx.plugins = Some(plugins);
-        }
-        Ok(())
+        handler::select_handler(ctx)
+            .response_filter(session, upstream_response, ctx)
+            .await
     }
 
     pub(crate) async fn handle_request_body_filter(
@@ -423,72 +350,9 @@ impl ProxyEngine {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
-        if !mcp::McpProtocolAdapter::is_mcp(ctx)
-            && let Some(plugins) = ctx.plugins.take()
-        {
-            for plugin in plugins.iter() {
-                if !plugin
-                    .phases()
-                    .contains(galax_plugin::PluginPhases::REQUEST_BODY_FILTER)
-                {
-                    continue;
-                }
-                match plugin
-                    .request_body_filter(session, body, end_of_stream, ctx)
-                    .await
-                {
-                    Ok(PluginAction::Continue) => {}
-                    Ok(PluginAction::ShortCircuit {
-                        status,
-                        body: sc_body,
-                        headers,
-                        reason,
-                    }) => {
-                        ctx.mark_short_circuit(status, Some(plugin.name()), reason);
-                        record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                        let _ = respond_short_circuit(session, status, &sc_body, headers).await;
-                        *body = None;
-                        log::warn!(
-                            "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
-                            ctx.request_id,
-                            plugin.name(),
-                            status,
-                            ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
-                        );
-                        ctx.plugins = Some(plugins);
-                        return Err(pingora::Error::new(pingora::ErrorType::ReadError));
-                    }
-                    Err(e) => {
-                        log::error!(
-                            "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
-                            ctx.request_id,
-                            plugin.name(),
-                            e
-                        );
-                        ctx.mark_short_circuit(
-                            500,
-                            Some(plugin.name()),
-                            Some(format!("请求体插件执行异常: {:?}", e)),
-                        );
-                        record_plugin_short_circuit(ctx, session, plugin.as_ref(), 500);
-                        let err_json = GatewayErrorResponse::new_json(
-                            None,
-                            "Internal Server Error",
-                            "网关内部插件请求体处理失败",
-                        );
-                        let _ = respond_short_circuit(session, 500, &err_json, None).await;
-                        *body = None;
-                        ctx.plugins = Some(plugins);
-                        return Err(pingora::Error::new(pingora::ErrorType::ReadError));
-                    }
-                }
-            }
-            ctx.plugins = Some(plugins);
-        }
-        mcp::McpProtocolAdapter::on_request_body_filter(ctx, body);
-        // 请求体全部读完(含 GET 等无 body 请求的 end_of_stream 回调)时记录
-        // 「即将发往上游」的时刻:熔断器等插件的"慢调用"耗时以此为准,剔除
-        // 客户端上传请求体(慢客户端大 body 上传不再误判为慢调用)。
+        handler::select_handler(ctx)
+            .request_body_filter(session, body, end_of_stream, ctx)
+            .await?;
         if end_of_stream {
             ctx.upstream_start = Some(Instant::now());
         }
@@ -501,18 +365,7 @@ impl ProxyEngine {
         upstream_request: &mut RequestHeader,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
-        // DNS 发现源:用实例 metadata 中的真实域名重写 Host 头,
-        // 否则上游收到的 Host 是网关入口地址(如 127.0.0.1:8000),外部服务会拒绝。
-        if let Some(inst) = &ctx.target_instance {
-            if let Some(domain) = inst.metadata.get("_dns_domain") {
-                let _ = upstream_request.insert_header("Host", domain);
-            }
-        }
-        mcp::McpProtocolAdapter::on_upstream_request_filter(ctx, upstream_request);
-        // 注:upstream_start 不在本钩子打点——pingora 在客户端 body 读取**之前**
-        // 调用本钩子,此刻打点仍会混入上传耗时;改在 request_body_filter 的
-        // end_of_stream(请求体全部读完)时刻记录,见 handle_request_body_filter。
-        Ok(())
+        handler::select_handler(ctx).upstream_request_filter(upstream_request, ctx)
     }
 
     pub(crate) fn handle_response_body_filter(
@@ -521,49 +374,7 @@ impl ProxyEngine {
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
-    ) -> pingora::Result<Option<Duration>> {
-        if !mcp::McpProtocolAdapter::is_mcp(ctx) {
-            if let Some(plugins) = ctx.plugins.take() {
-                for plugin in plugins.iter() {
-                    if !plugin
-                        .phases()
-                        .contains(galax_plugin::PluginPhases::RESPONSE_BODY_FILTER)
-                    {
-                        continue;
-                    }
-                    match plugin.response_body_filter(session, body, end_of_stream, ctx) {
-                        Ok(PluginAction::Continue) => {}
-                        Ok(PluginAction::ShortCircuit { reason, .. }) => {
-                            *body = None;
-                            let status = ctx.upstream_status.unwrap_or(502);
-                            ctx.mark_short_circuit(status, Some(plugin.name()), reason);
-                            ctx.response_body_truncated = true;
-                            record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                            log::warn!(
-                                "[{}] 插件 [{}] 在响应体阶段短路(status={}),已截断响应 | 原因: {}",
-                                ctx.request_id,
-                                plugin.name(),
-                                status,
-                                ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
-                            );
-                            ctx.plugins = Some(plugins);
-                            return Err(pingora::Error::new(pingora::ErrorType::ReadError));
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "插件 [name={}] 执行 response_body_filter 失败: {:?}",
-                                plugin.name(),
-                                e
-                            )
-                        }
-                    }
-                }
-                ctx.plugins = Some(plugins);
-            }
-            return Ok(None);
-        }
-
-        mcp::McpProtocolAdapter::on_response_body_filter(self, body, end_of_stream, ctx);
-        Ok(None)
+    ) -> pingora::Result<Option<std::time::Duration>> {
+        handler::select_handler(ctx).response_body_filter(self, session, body, end_of_stream, ctx)
     }
 }

@@ -1,4 +1,5 @@
 pub mod filter;
+pub mod handler;
 pub mod logging;
 pub mod peer;
 pub mod timeout;

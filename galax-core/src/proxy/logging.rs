@@ -3,9 +3,9 @@ use pingora::proxy::Session;
 use galax_plugin::GatewayCtx;
 use galax_router::UpstreamTarget;
 
+use super::handler;
 use super::timeout::record_request;
 use crate::engine::ProxyEngine;
-use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::mcp;
 use crate::metrics;
 
@@ -383,7 +383,7 @@ impl ProxyEngine {
         }
     }
 
-    /// 按上下文(MCP vs 普通)构造并写回错误响应。
+    /// 按上下文(MCP vs 普通)策略分派写回错误响应。
     async fn respond_proxy_error(
         &self,
         session: &mut Session,
@@ -393,13 +393,18 @@ impl ProxyEngine {
         err_msg: &str,
         responded: bool,
     ) {
-        if mcp::McpProtocolAdapter::on_proxy_error(self, session, ctx, err_msg, responded).await {
-            return;
-        }
-        if responded {
-            return;
-        }
-        let err_body = GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", err_msg);
-        let _ = respond_short_circuit(session, status_code, &err_body, None).await;
+        handler::select_handler(ctx)
+            .respond_proxy_error(
+                self,
+                session,
+                ctx,
+                handler::ProxyErrorInfo {
+                    status_code,
+                    err_code,
+                    err_msg,
+                    responded,
+                },
+            )
+            .await;
     }
 }

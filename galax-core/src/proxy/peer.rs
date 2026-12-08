@@ -11,13 +11,13 @@ use galax_common::TimeoutConfig;
 use galax_plugin::GatewayCtx;
 use galax_router::{Route, UpstreamTarget};
 
+use super::handler;
 use super::proxy_err;
 use super::timeout::{
     resolve_connect_timeout, resolve_idle_timeout, resolve_read_timeout, resolve_tcp_keepalive,
     resolve_write_timeout,
 };
 use crate::engine::ProxyEngine;
-use crate::mcp;
 
 /// Direct 域名解析缓存条目。
 #[derive(Clone)]
@@ -51,47 +51,9 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
-        if let Some(res) = mcp::McpProtocolAdapter::on_upstream_peer(self, session, ctx).await {
-            return res;
-        }
-
-        let route = ctx
-            .matched_route
-            .clone()
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
-
-        let is_tls = route.target.is_tls();
-
-        let (ip, port, sni_domain, protocol) = match &route.target {
-            UpstreamTarget::LoadBalance {
-                service_name,
-                is_tls: lb_tls,
-                protocol: lb_proto,
-            } => {
-                self.select_lb_peer(session, ctx, service_name, *lb_tls, *lb_proto)
-                    .await?
-            }
-            UpstreamTarget::Direct {
-                host,
-                is_tls: dir_tls,
-                protocol: dir_proto,
-            } => self.resolve_direct_peer(host, *dir_tls, *dir_proto).await?,
-            UpstreamTarget::Mcp => {
-                return Err(pingora::Error::new_str(
-                    proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN,
-                ));
-            }
-        };
-
-        let peer_addr = (ip.as_str(), port);
-        debug!(
-            "构建连接 Peer: 地址={:?}, TLS={}, SNI={:?}, 协议={:?}",
-            peer_addr, is_tls, sni_domain, protocol
-        );
-        let mut peer = HttpPeer::new(peer_addr, is_tls, sni_domain);
-        self.apply_peer_options(&mut peer, protocol, route.as_ref());
-
-        Ok(Box::new(peer))
+        handler::select_handler(ctx)
+            .upstream_peer(self, session, ctx)
+            .await
     }
 
     pub(crate) async fn select_lb_peer(
