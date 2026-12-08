@@ -527,6 +527,41 @@ impl ConfigStore for MysqlConfigStore {
 
     // ==================== 行级 CRUD(统一经 with_write_tx 纳入 QUERY_TIMEOUT 保护) ====================
 
+    async fn create_route(&self, route: RouteDefinition) -> Result<()> {
+        validate_route_entity(&route)
+            .map_err(|e| anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string())))?;
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                if Self::entity_exists_inner(tx, "routes", "id", &route.id).await? {
+                    anyhow::bail!(galax_common::StoreError::Conflict(format!(
+                        "路由名称 [{}] 已存在",
+                        route.id
+                    )));
+                }
+                Self::upsert_route_inner(&route, tx).await?;
+                Ok(((), true))
+            })
+        })
+        .await
+    }
+
+    async fn delete_route_strict(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_route_inner(&id, tx).await?;
+                if !deleted {
+                    anyhow::bail!(galax_common::StoreError::NotFound(format!(
+                        "未找到要删除的路由: {}",
+                        id
+                    )));
+                }
+                Ok(((), true))
+            })
+        })
+        .await
+    }
+
     async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
         validate_route_entity(&route)?;
         self.with_write_tx(|tx| {
@@ -649,6 +684,17 @@ impl ConfigStore for MysqlConfigStore {
         .await
     }
 
+    async fn delete_certificate_strict(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_certificate_inner(&id, tx).await?;
+                Ok(((), deleted))
+            })
+        })
+        .await
+    }
+
     async fn delete_certificate(&self, id: &str) -> Result<()> {
         let id = id.to_string();
         self.with_write_tx(|tx| {
@@ -682,6 +728,44 @@ impl ConfigStore for MysqlConfigStore {
         .await
     }
 
+    async fn create_mcp_service(&self, service: McpServiceConfig) -> Result<()> {
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                Self::validate_mcp_cross_entities(&service, tx)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string()))
+                    })?;
+                if Self::entity_exists_inner(tx, "mcp_services", "id", &service.id).await? {
+                    anyhow::bail!(galax_common::StoreError::Conflict(format!(
+                        "MCP 服务 ID [{}] 已存在",
+                        service.id
+                    )));
+                }
+                Self::upsert_mcp_service_inner(&service, tx).await?;
+                Ok(((), true))
+            })
+        })
+        .await
+    }
+
+    async fn delete_mcp_service_strict(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_mcp_service_inner(&id, tx).await?;
+                if !deleted {
+                    anyhow::bail!(galax_common::StoreError::NotFound(format!(
+                        "未找到要删除的 MCP 服务: {}",
+                        id
+                    )));
+                }
+                Ok(((), true))
+            })
+        })
+        .await
+    }
+
     async fn upsert_mcp_service(&self, service: McpServiceConfig) -> Result<bool> {
         self.with_write_tx(|tx| {
             Box::pin(async move {
@@ -699,6 +783,41 @@ impl ConfigStore for MysqlConfigStore {
             Box::pin(async move {
                 let deleted = Self::delete_mcp_service_inner(&id, tx).await?;
                 Ok(((), deleted))
+            })
+        })
+        .await
+    }
+
+    async fn create_discovery_source(&self, source: DiscoveryConfig) -> Result<()> {
+        galax_common::config::validate_discovery_source_entity(&source)
+            .map_err(|e| anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string())))?;
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                if Self::entity_exists_inner(tx, "discovery_sources", "id", source.id()).await? {
+                    anyhow::bail!(galax_common::StoreError::Conflict(format!(
+                        "发现源 ID [{}] 已存在",
+                        source.id()
+                    )));
+                }
+                Self::upsert_discovery_source_inner(&source, tx).await?;
+                Ok(((), true))
+            })
+        })
+        .await
+    }
+
+    async fn delete_discovery_source_strict(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.with_write_tx(|tx| {
+            Box::pin(async move {
+                let deleted = Self::delete_discovery_source_inner(&id, tx).await?;
+                if !deleted {
+                    anyhow::bail!(galax_common::StoreError::NotFound(format!(
+                        "未找到要删除的发现源: {}",
+                        id
+                    )));
+                }
+                Ok(((), true))
             })
         })
         .await

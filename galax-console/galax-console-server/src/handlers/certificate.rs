@@ -140,25 +140,9 @@ pub async fn delete_tls_certificate(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    // 强引用完整性:「检查域名引用 + 删除」在 modify_all 闭包内原子完成,
-    // 若还有域名绑定到该证书,拒绝删除以避免网关崩溃
+    // 行级严格删除:由存储层原子检查域名引用约束并删除（存在引用返回 StoreError::Conflict -> 409）
     let id_for_log = id.clone();
-    let result = state
-        .config_store
-        .modify_all(Box::new(move |config| {
-            if config
-                .domains
-                .iter()
-                .any(|d| d.certificate_id.as_ref() == Some(&id))
-            {
-                anyhow::bail!(StoreError::Conflict(
-                    "无法删除此证书：当前仍有域名与其绑定，请先修改域名的证书关联".to_string()
-                ));
-            }
-            config.certificates.retain(|c| c.id != id);
-            Ok(())
-        }))
-        .await;
+    let result = state.config_store.delete_certificate_strict(&id).await;
 
     match result {
         Ok(()) => {

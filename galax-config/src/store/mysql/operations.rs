@@ -9,7 +9,7 @@ use super::rows::*;
 use galax_common::{
     CertificateConfig, DiscoveryConfig, DomainConfig, DynamicConfig, McpGlobalConfig,
     McpServiceConfig, OpenapiLocation, PluginDefinition, RouteDefinition, ServiceConfig,
-    UserDefinition,
+    StoreError, UserDefinition,
 };
 
 /// MCP 远程 OpenAPI 默认刷新间隔(秒)。
@@ -295,7 +295,7 @@ impl MysqlConfigStore {
     /// 为什么需要:sqlx 连接开启 CLIENT_FOUND_ROWS 能力位,`INSERT ... ON DUPLICATE
     /// KEY UPDATE` 的 `rows_affected()` 恒为「匹配行数」(新增 1、命中更新也 1),
     /// 无法据此区分新增/更新;须先查主键存在性,返回 `!exists` 作 is_new。
-    async fn entity_exists_inner(
+    pub(super) async fn entity_exists_inner(
         tx: &mut Transaction<'_, MySql>,
         table: &str,
         pk_col: &str,
@@ -532,7 +532,9 @@ impl MysqlConfigStore {
             .await
             .map_err(|e| {
                 if is_fk_violation(&e) {
-                    anyhow::anyhow!("删除证书 [{id}] 失败: 仍有域名绑定此证书,请先解绑域名再试")
+                    anyhow::anyhow!(StoreError::Conflict(format!(
+                        "无法删除此证书 [{id}]：当前仍有域名与其绑定，请先修改域名的证书关联"
+                    )))
                 } else {
                     anyhow::anyhow!("删除证书 [{id}] 失败: {e:?}")
                 }
@@ -565,10 +567,9 @@ impl MysqlConfigStore {
         .map_err(|e| {
             if is_fk_violation(&e) {
                 let cert_id = domain.certificate_id.as_deref().unwrap_or("<unknown>");
-                anyhow::anyhow!(
-                    "写入域名 [{}] 失败: 引用的证书 [{cert_id}] 不存在",
-                    domain.host
-                )
+                anyhow::anyhow!(StoreError::Validation(format!(
+                    "关联证书 [{cert_id}] 不存在"
+                )))
             } else {
                 anyhow::anyhow!("写入域名 [{}] 失败: {e:?}", domain.host)
             }

@@ -106,25 +106,8 @@ pub async fn create_mcp_service(
         return bad_request(e.to_string());
     }
 
-    // 「存在性检查 + 写入」在 modify_all 闭包内原子完成
-    let result = state
-        .config_store
-        .modify_all(Box::new(move |config| {
-            // 语义校验以锁内快照的 path_prefix 为准,消除预检与写入之间
-            // path_prefix 热更新导致的校验漂移;失败包装为 ValidationErr -> 400。
-            // 保留字(sse/messages)与 id 字符集等规则已含在 validate_mcp_entity 中。
-            galax_common::validate_mcp_entity(&payload, &config.mcp.path_prefix)
-                .map_err(|e| StoreError::Validation(e.to_string()))?;
-            if config.mcp_services.iter().any(|s| s.id == payload.id) {
-                anyhow::bail!(StoreError::Conflict(format!(
-                    "MCP 服务 ID [{}] 已存在",
-                    payload.id
-                )));
-            }
-            config.mcp_services.push(payload);
-            Ok(())
-        }))
-        .await;
+    // 行级严格新建:在存储层原子校验跨实体约束并判重写入
+    let result = state.config_store.create_mcp_service(payload).await;
 
     match result {
         Ok(()) => {
@@ -201,21 +184,11 @@ pub async fn delete_mcp_service(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    // 「检查存在 + 删除」在闭包内原子完成;不存在时抛 NotFound 标记 -> 404
+    // 行级严格删除:不存在返回 StoreError::NotFound -> 404
     let service_id_for_log = service_id.clone();
     let result = state
         .config_store
-        .modify_all(Box::new(move |config| {
-            let before = config.mcp_services.len();
-            config.mcp_services.retain(|s| s.id != service_id);
-            if config.mcp_services.len() == before {
-                anyhow::bail!(StoreError::NotFound(format!(
-                    "未找到要删除的 MCP 服务: {}",
-                    service_id
-                )));
-            }
-            Ok(())
-        }))
+        .delete_mcp_service_strict(&service_id)
         .await;
 
     match result {

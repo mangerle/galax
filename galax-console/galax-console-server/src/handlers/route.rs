@@ -34,21 +34,8 @@ pub async fn create_route(
         }
     };
 
-    // 「检查存在 + 写入」在 modify_all 闭包内原子完成(后端全程持锁),
-    // 杜绝旧「先 load 检查再 save」的 TOCTOU 竞态
-    let result = state
-        .config_store
-        .modify_all(Box::new(move |config| {
-            if config.routes.iter().any(|r| r.id == route_def.id) {
-                anyhow::bail!(StoreError::Conflict(format!(
-                    "路由名称 [{}] 已存在",
-                    route_def.id
-                )));
-            }
-            config.routes.push(route_def);
-            Ok(())
-        }))
-        .await;
+    // 行级严格新建:在配置锁/单表事务内原子检查冲突并写入
+    let result = state.config_store.create_route(route_def).await;
 
     match result {
         Ok(()) => {
@@ -115,22 +102,9 @@ pub async fn delete_route(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    // 「检查存在 + 删除」在闭包内原子完成;不存在时抛 NotFound 标记 -> 404
+    // 行级严格删除:在配置锁/单表事务内原子删除，不存在返回 StoreError::NotFound -> 404
     let route_id_for_log = route_id.clone();
-    let result = state
-        .config_store
-        .modify_all(Box::new(move |config| {
-            let before = config.routes.len();
-            config.routes.retain(|r| r.id != route_id);
-            if config.routes.len() == before {
-                anyhow::bail!(StoreError::NotFound(format!(
-                    "未找到要删除的路由: {}",
-                    route_id
-                )));
-            }
-            Ok(())
-        }))
-        .await;
+    let result = state.config_store.delete_route_strict(&route_id).await;
 
     match result {
         Ok(()) => {

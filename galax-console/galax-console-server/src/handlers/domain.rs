@@ -59,30 +59,8 @@ pub async fn create_domain(
         https_mode,
     };
 
-    // 「证书存在性检查 + upsert」整体移入 modify_all 闭包,与全量 validate
-    // 同域(写锁/事务内)执行:消除锁外「先读配置检查、后锁内写入」的 TOCTOU
-    // (检查通过后、写入前证书被并发删除,仍会写入悬空引用)。
-    // 校验失败包装为 ValidationErr -> 400,前端能拿到具体原因。
-    let result = state
-        .config_store
-        .modify_all(Box::new(move |config| {
-            if let Some(cert_id) = &domain.certificate_id {
-                if !config.certificates.iter().any(|c| &c.id == cert_id) {
-                    anyhow::bail!(StoreError::Validation(format!(
-                        "关联证书 [{}] 不存在",
-                        cert_id
-                    )));
-                }
-            }
-            // 存在就更新，不存在就插入(upsert 语义)
-            if let Some(existing) = config.domains.iter_mut().find(|d| d.host == domain.host) {
-                *existing = domain;
-            } else {
-                config.domains.push(domain);
-            }
-            Ok(())
-        }))
-        .await;
+    // 行级 upsert:在写锁/单表事务内原子校验关联证书存在性并写入域名
+    let result = state.config_store.upsert_domain(domain).await.map(|_| ());
 
     match result {
         Ok(_) => {

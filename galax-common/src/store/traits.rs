@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::broadcast;
 
+use super::error::StoreError;
 use crate::config::{
     CertificateConfig, DomainConfig, DynamicConfig, McpServiceConfig, UserDefinition,
 };
@@ -124,6 +125,38 @@ pub trait ConfigStore: Send + Sync {
     async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>>;
 
     // ==================== 路由 CRUD ====================
+
+    /// 严格新建路由:若 `route.id` 已存在则返回 [`StoreError::Conflict`]。
+    async fn create_route(&self, route: RouteDefinition) -> Result<()> {
+        self.modify_all(Box::new(move |config| {
+            if config.routes.iter().any(|r| r.id == route.id) {
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "路由名称 [{}] 已存在",
+                    route.id
+                )));
+            }
+            config.routes.push(route);
+            Ok(())
+        }))
+        .await
+    }
+
+    /// 严格删除指定 id 的路由:不存在时返回 [`StoreError::NotFound`]。
+    async fn delete_route_strict(&self, id: &str) -> Result<()> {
+        let id_owned = id.to_string();
+        self.modify_all(Box::new(move |config| {
+            let before = config.routes.len();
+            config.routes.retain(|r| r.id != id_owned);
+            if config.routes.len() == before {
+                anyhow::bail!(StoreError::NotFound(format!(
+                    "未找到要删除的路由: {}",
+                    id_owned
+                )));
+            }
+            Ok(())
+        }))
+        .await
+    }
 
     /// 新增或更新一条路由(按 `route.id` 去重)。
     /// 返回 `Ok(true)` 表示新增,`Ok(false)` 表示更新。
@@ -253,6 +286,25 @@ pub trait ConfigStore: Send + Sync {
         Ok(is_new.load(Ordering::Relaxed))
     }
 
+    /// 严格删除指定 id 的证书:若仍有域名引用该证书则返回 [`StoreError::Conflict`]。
+    async fn delete_certificate_strict(&self, id: &str) -> Result<()> {
+        let id_owned = id.to_string();
+        self.modify_all(Box::new(move |config| {
+            if config
+                .domains
+                .iter()
+                .any(|d| d.certificate_id.as_ref() == Some(&id_owned))
+            {
+                anyhow::bail!(StoreError::Conflict(
+                    "无法删除此证书：当前仍有域名与其绑定，请先修改域名的证书关联".to_string()
+                ));
+            }
+            config.certificates.retain(|c| c.id != id_owned);
+            Ok(())
+        }))
+        .await
+    }
+
     /// 删除指定 id 的证书。不存在时静默成功。
     async fn delete_certificate(&self, id: &str) -> Result<()> {
         let id_owned = id.to_string();
@@ -265,11 +317,19 @@ pub trait ConfigStore: Send + Sync {
 
     // ==================== 域名 CRUD ====================
 
-    /// 新增或更新域名(按 `domain.host` 去重)。
+    /// 新增或更新域名(按 `domain.host` 去重，并原子校验关联证书存在性)。
     async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool> {
         let is_new = Arc::new(AtomicBool::new(false));
         let is_new_clone = is_new.clone();
         self.modify_all(Box::new(move |config| {
+            if let Some(cert_id) = &domain.certificate_id {
+                if !config.certificates.iter().any(|c| &c.id == cert_id) {
+                    anyhow::bail!(StoreError::Validation(format!(
+                        "关联证书 [{}] 不存在",
+                        cert_id
+                    )));
+                }
+            }
             if let Some(existing) = config.domains.iter_mut().find(|d| d.host == domain.host) {
                 *existing = domain;
             } else {
@@ -293,6 +353,40 @@ pub trait ConfigStore: Send + Sync {
     }
 
     // ==================== MCP 服务 CRUD ====================
+
+    /// 严格新建 MCP 服务:以锁内 `path_prefix` 校验语义并在 ID 冲突时返回 [`StoreError::Conflict`]。
+    async fn create_mcp_service(&self, mcp_service: McpServiceConfig) -> Result<()> {
+        self.modify_all(Box::new(move |config| {
+            crate::config::validate_mcp_entity(&mcp_service, &config.mcp.path_prefix)
+                .map_err(|e| StoreError::Validation(e.to_string()))?;
+            if config.mcp_services.iter().any(|s| s.id == mcp_service.id) {
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "MCP 服务 ID [{}] 已存在",
+                    mcp_service.id
+                )));
+            }
+            config.mcp_services.push(mcp_service);
+            Ok(())
+        }))
+        .await
+    }
+
+    /// 严格删除指定 id 的 MCP 服务:不存在时返回 [`StoreError::NotFound`]。
+    async fn delete_mcp_service_strict(&self, id: &str) -> Result<()> {
+        let id_owned = id.to_string();
+        self.modify_all(Box::new(move |config| {
+            let before = config.mcp_services.len();
+            config.mcp_services.retain(|s| s.id != id_owned);
+            if config.mcp_services.len() == before {
+                anyhow::bail!(StoreError::NotFound(format!(
+                    "未找到要删除的 MCP 服务: {}",
+                    id_owned
+                )));
+            }
+            Ok(())
+        }))
+        .await
+    }
 
     /// 新增或更新 MCP 服务(按 `mcp_service.id` 去重)。
     async fn upsert_mcp_service(&self, mcp_service: McpServiceConfig) -> Result<bool> {
@@ -326,6 +420,44 @@ pub trait ConfigStore: Send + Sync {
     }
 
     // ==================== 服务发现源 CRUD ====================
+
+    /// 严格新建服务发现源:ID 已存在时返回 [`StoreError::Conflict`]。
+    async fn create_discovery_source(&self, source: DiscoveryConfig) -> Result<()> {
+        self.modify_all(Box::new(move |config| {
+            if config
+                .discovery_sources
+                .iter()
+                .any(|s| s.id() == source.id())
+            {
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "发现源 ID [{}] 已存在",
+                    source.id()
+                )));
+            }
+            config.discovery_sources.push(source);
+            Ok(())
+        }))
+        .await
+    }
+
+    /// 严格删除指定 id 的服务发现源:不存在时返回 [`StoreError::NotFound`]。
+    async fn delete_discovery_source_strict(&self, id: &str) -> Result<()> {
+        let id_owned = id.to_string();
+        self.modify_all(Box::new(move |config| {
+            let before = config.discovery_sources.len();
+            config
+                .discovery_sources
+                .retain(|s| s.id() != id_owned.as_str());
+            if config.discovery_sources.len() == before {
+                anyhow::bail!(StoreError::NotFound(format!(
+                    "未找到要删除的发现源: {}",
+                    id_owned
+                )));
+            }
+            Ok(())
+        }))
+        .await
+    }
 
     /// 新增或更新服务发现源(按 `source.id()` 去重)。
     /// 返回 `Ok(true)` 表示新增,`Ok(false)` 表示更新。
