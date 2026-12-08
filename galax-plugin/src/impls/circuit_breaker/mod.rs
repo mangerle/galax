@@ -139,7 +139,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             return;
         }
         if ctx.breaker_probe {
-            self.runtime.lock().abandon_probe();
+            self.runtime
+                .lock()
+                .abandon_probe(ctx.breaker_probe_started_at);
         }
     }
 }

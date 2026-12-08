@@ -405,14 +405,15 @@ fn test_on_response_halfopen_slow_call_reopens() {
 #[test]
 fn test_abandon_probe_releases_slot_keeps_halfopen() {
     let mut rt = make_runtime();
+    let started_at = Instant::now();
     rt.state = BreakerState::HalfOpen;
     rt.recovery.probe_in_flight = true;
-    rt.recovery.probe_started_at = Some(Instant::now());
+    rt.recovery.probe_started_at = Some(started_at);
     let now = Instant::now();
 
     assert!(!rt.on_request(now), "探测在途应短路");
 
-    rt.abandon_probe();
+    rt.abandon_probe(Some(started_at));
     assert!(!rt.recovery.probe_in_flight, "放弃探测应释放探测槽");
     assert_eq!(
         rt.state,
@@ -427,12 +428,12 @@ fn test_abandon_probe_releases_slot_keeps_halfopen() {
 #[test]
 fn test_abandon_probe_noop_outside_halfopen() {
     let mut rt = make_runtime();
-    rt.abandon_probe();
+    rt.abandon_probe(None);
     assert_eq!(rt.state, BreakerState::Closed);
 
     rt.state = BreakerState::Open;
     rt.recovery.probe_in_flight = true;
-    rt.abandon_probe();
+    rt.abandon_probe(Some(Instant::now()));
     assert_eq!(rt.state, BreakerState::Open);
     assert!(
         rt.recovery.probe_in_flight,
@@ -779,4 +780,32 @@ async fn test_plugin_on_proxy_error_in_half_open_reopens() {
     let rt = plugin.runtime.lock();
     assert_eq!(rt.state, BreakerState::Open, "探测失败应立即切回 Open 状态");
     assert!(!rt.recovery.probe_in_flight, "探测槽位应已重置释放");
+}
+
+#[test]
+fn test_abandon_probe_ignores_stale_probe_timestamp() {
+    let mut rt = make_runtime();
+    let t0 = Instant::now();
+    // 第一轮探测 A 放行
+    rt.state = BreakerState::Open;
+    rt.recovery.open_since = Some(t0 - Duration::from_secs(20));
+    assert!(rt.on_request(t0));
+    let probe_a_ts = rt.recovery.current_probe_started_at();
+    assert!(probe_a_ts.is_some());
+
+    // 探测 A 超时后回退 Open 并经冷却再次进入 HalfOpen 放行新探测 B
+    let t1 = t0 + Duration::from_secs(6);
+    assert!(!rt.on_request(t1), "探测 A 超时后应回退 Open 拦截");
+    let t2 = t1 + Duration::from_secs(20);
+    assert!(rt.on_request(t2), "冷却到期后应放行新探测 B");
+    let probe_b_ts = rt.recovery.current_probe_started_at();
+    assert_ne!(probe_a_ts, probe_b_ts);
+
+    // 迟到的旧探测 A 触发 abandon_probe：不得误释放探测 B 的槽位
+    rt.abandon_probe(probe_a_ts);
+    assert!(
+        rt.recovery.probe_in_flight,
+        "探测 B 槽位不应被旧探测 A 误释放"
+    );
+    assert_eq!(rt.recovery.current_probe_started_at(), probe_b_ts);
 }

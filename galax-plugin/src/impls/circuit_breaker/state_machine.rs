@@ -43,8 +43,15 @@ impl BreakerRuntime {
     /// 只能靠 `check_probe_timeout`(默认 5s)超时释放,期间整条路由拒绝全部
     /// 流量(见 on_request 的 HalfOpen 分支)。短路的探测请求不反映上游健康度,
     /// 释放槽位让下一个请求成为新探测,避免"5 秒全拒"循环。
-    pub fn abandon_probe(&mut self) {
-        if self.state == BreakerState::HalfOpen && self.recovery.probe_in_flight {
+    ///
+    /// 必须校验 `probe_started_at` 与当前在途探测发起时刻完全一致，
+    /// 防止超时旧探测的迟到 `logging` 误释放新一轮 HalfOpen 的在途探测槽位。
+    pub fn abandon_probe(&mut self, probe_started_at: Option<Instant>) {
+        if self.state == BreakerState::HalfOpen
+            && self.recovery.probe_in_flight
+            && probe_started_at.is_some()
+            && self.recovery.current_probe_started_at() == probe_started_at
+        {
             self.recovery.reset_probe();
         }
     }
