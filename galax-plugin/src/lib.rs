@@ -8,7 +8,7 @@ pub mod meta;
 pub mod traits;
 
 pub use body_collector::{BodyBufferCollector, BufferResult};
-pub use context::GatewayCtx;
+pub use context::{GatewayCtx, GrpcStatusState};
 pub use factory::{PluginRegistry, create_plugin, validate_plugin};
 pub use impls::{
     ApiSignaturePlugin, BodySizeLimitPlugin, CircuitBreakerPlugin, CorsPlugin, GrayReleasePlugin,

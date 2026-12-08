@@ -6,6 +6,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// gRPC 响应状态扩展状态（存放于 `GatewayCtx::protocol_states` 按 `TypeId` 隔离）。
+#[derive(Debug, Clone)]
+pub struct GrpcStatusState {
+    pub status: u32,
+    pub message: Option<String>,
+}
+
 /// 请求处理上下文，用于在 Pingora 代理周期的不同阶段传递路由与负载均衡状态。
 ///
 /// 本类型定义在 `galax-plugin` crate(而非 `galax-core`),使 [`GatewayPlugin`](GatewayPlugin)
@@ -67,12 +74,7 @@ pub struct GatewayCtx {
     /// 在 `response_filter` 收到 `101` 后置 true,`logging` 阶段据此 dec,保证 inc/dec 精确配对。
     pub has_incremented_ws_active: bool,
 
-    /// gRPC 业务状态码（由 GrpcGovernance 插件从 Response Trailers/Headers 中提取）
-    pub grpc_status: Option<u32>,
-    /// gRPC 业务错误描述文本（从 grpc-message 提取）
-    pub grpc_message: Option<String>,
-
-    /// 通用协议/流式插件扩展状态(如 MCP 传输状态、WafLite 缓冲、Compression 压缩器等)。
+    /// 通用协议/流式插件扩展状态(如 MCP 传输状态、gRPC 状态、WafLite 缓冲、Compression 压缩器等)。
     /// 基于 TypeId 隔离各插件的私有上下文，支持多流式插件在同一请求链条中安全共存，彻底解决单槽覆盖缺陷。
     pub protocol_states: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     /// 已读取的下游请求体字节数(请求级),供 body 大小限制插件在

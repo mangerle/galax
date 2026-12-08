@@ -139,11 +139,11 @@ impl Gateway {
             )
         };
 
-        let grpc_info = if let Some(code) = ctx.grpc_status {
-            if let Some(ref msg) = ctx.grpc_message {
-                format!(" | gRPC状态:{} (\"{}\")", code, msg)
+        let grpc_info = if let Some(grpc) = ctx.get_state::<galax_plugin::GrpcStatusState>() {
+            if let Some(ref msg) = grpc.message {
+                format!(" | gRPC状态:{} (\"{}\")", grpc.status, msg)
             } else {
-                format!(" | gRPC状态:{}", code)
+                format!(" | gRPC状态:{}", grpc.status)
             }
         } else {
             String::new()

@@ -8,7 +8,7 @@ pub use frame::GrpcFrame;
 pub use status::GrpcStatusCode;
 pub use timeout::{format_grpc_timeout, parse_grpc_timeout};
 
-use crate::context::GatewayCtx;
+use crate::context::{GatewayCtx, GrpcStatusState};
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
@@ -48,19 +48,19 @@ impl GrpcGovernancePlugin {
         headers: &http::HeaderMap,
         ctx: &mut GatewayCtx,
     ) -> Option<GrpcStatusCode> {
-        if let Some(status_str) = headers.get("grpc-status").and_then(|v| v.to_str().ok()) {
-            if let Ok(code) = status_str.trim().parse::<u32>() {
-                let grpc_status = GrpcStatusCode::from_u32(code);
-                ctx.grpc_status = Some(code);
-
-                // 提取错误文本描述
-                if let Some(msg_val) = headers.get("grpc-message").and_then(|v| v.to_str().ok()) {
-                    let decoded_msg = galax_common::url_util::percent_decode(msg_val);
-                    ctx.grpc_message = Some(decoded_msg);
-                }
-
-                return Some(grpc_status);
-            }
+        if let Some(status_str) = headers.get("grpc-status").and_then(|v| v.to_str().ok())
+            && let Ok(code) = status_str.trim().parse::<u32>()
+        {
+            let grpc_status = GrpcStatusCode::from_u32(code);
+            let message = headers
+                .get("grpc-message")
+                .and_then(|v| v.to_str().ok())
+                .map(galax_common::url_util::percent_decode);
+            ctx.set_state(GrpcStatusState {
+                status: code,
+                message,
+            });
+            return Some(grpc_status);
         }
         None
     }
@@ -109,8 +109,8 @@ impl GatewayPlugin for GrpcGovernancePlugin {
             }
             if self.log_details && grpc_status != GrpcStatusCode::Ok {
                 let msg = ctx
-                    .grpc_message
-                    .as_deref()
+                    .get_state::<GrpcStatusState>()
+                    .and_then(|s| s.message.as_deref())
                     .unwrap_or_else(|| grpc_status.description_zh());
                 log::warn!(
                     "GrpcGovernance: 上游 gRPC 响应业务错误 [{} ({}): {}]",
@@ -135,21 +135,21 @@ impl GatewayPlugin for GrpcGovernancePlugin {
     }
 
     async fn logging(&self, _session: &mut Session, ctx: &mut GatewayCtx) {
-        if self.log_details {
-            if let Some(code) = ctx.grpc_status {
-                let grpc_status = GrpcStatusCode::from_u32(code);
-                let msg = ctx
-                    .grpc_message
-                    .as_deref()
-                    .unwrap_or_else(|| grpc_status.description_zh());
-                log::debug!(
-                    "GrpcGovernance: 请求 [{}] gRPC 状态: {} ({} - \"{}\")",
-                    ctx.request_id,
-                    grpc_status.as_str(),
-                    code,
-                    msg
-                );
-            }
+        if self.log_details
+            && let Some(grpc) = ctx.get_state::<GrpcStatusState>()
+        {
+            let grpc_status = GrpcStatusCode::from_u32(grpc.status);
+            let msg = grpc
+                .message
+                .as_deref()
+                .unwrap_or_else(|| grpc_status.description_zh());
+            log::debug!(
+                "GrpcGovernance: 请求 [{}] gRPC 状态: {} ({} - \"{}\")",
+                ctx.request_id,
+                grpc_status.as_str(),
+                grpc.status,
+                msg
+            );
         }
     }
 }

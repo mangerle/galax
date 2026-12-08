@@ -89,6 +89,9 @@ async fn test_grpc_governance_status_mapping() {
 
     // 验证状态码被转换为 HTTP 503
     assert_eq!(resp.status.as_u16(), 503);
-    assert_eq!(ctx.grpc_status, Some(14));
-    assert_eq!(ctx.grpc_message.as_deref(), Some("Service Unavailable"));
+    let grpc = ctx
+        .get_state::<crate::GrpcStatusState>()
+        .expect("应已写入 GrpcStatusState");
+    assert_eq!(grpc.status, 14);
+    assert_eq!(grpc.message.as_deref(), Some("Service Unavailable"));
 }
