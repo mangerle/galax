@@ -64,7 +64,6 @@ pub(crate) fn metric_method_label(method: &str) -> &'static str {
 /// Prometheus HTTP 状态码标签静态映射:
 /// 将标准 HTTP 状态码快速映射为 &'static str，完全消除热路径上的 itoa 格式化计算，
 /// 并对非标状态码按区间归并降基数，防止指标维度膨胀。
-#[allow(clippy::match_overlapping_arm)]
 pub(crate) fn metric_status_label(status: u16) -> &'static str {
     match status {
         100 => "100",
@@ -102,11 +101,13 @@ pub(crate) fn metric_status_label(status: u16) -> &'static str {
         503 => "503",
         504 => "504",
         505 => "505",
-        200..=299 => "2xx",
-        300..=399 => "3xx",
-        400..=499 => "4xx",
-        500..=599 => "5xx",
-        _ => "other",
+        other => match other {
+            200..=299 => "2xx",
+            300..=399 => "3xx",
+            400..=499 => "4xx",
+            500..=599 => "5xx",
+            _ => "other",
+        },
     }
 }
 

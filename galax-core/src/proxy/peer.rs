@@ -11,6 +11,7 @@ use galax_common::TimeoutConfig;
 use galax_plugin::GatewayCtx;
 use galax_router::{Route, UpstreamTarget};
 
+use super::proxy_err;
 use super::timeout::{
     resolve_connect_timeout, resolve_idle_timeout, resolve_read_timeout, resolve_tcp_keepalive,
     resolve_write_timeout,
@@ -55,7 +56,7 @@ impl Gateway {
             let raw_service_name = state
                 .upstream_service
                 .clone()
-                .ok_or_else(|| pingora::Error::new_str("McpUpstreamMissing"))?;
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::MCP_UPSTREAM_MISSING))?;
             // 复用与普通路由一致的 scheme 解析:lbs:// 显式声明 TLS、lb:h2:// 声明 HTTP2 等;
             // 仅"裸服务名"(无前缀)回退到 services 段配置,避免 lbs:// 被静默降级为明文。
             let (service_name, prefix_tls, prefix_protocol) =
@@ -69,14 +70,15 @@ impl Gateway {
                     _ if !raw_service_name.contains("://") => {
                         (raw_service_name.to_string(), None, None)
                     }
-                    // Direct(http://backend:8080 等):MCP upstream 只支持
-                    // lb:// 前缀或裸服务名。若静默按服务名继续,select_lb_peer
-                    // 会对不存在的服务建空 LB → 503,错误难排查。
                     UpstreamTarget::Direct { .. } => {
-                        return Err(pingora::Error::new_str("McpUpstreamMustBeLbService"));
+                        return Err(pingora::Error::new_str(
+                            proxy_err::MCP_UPSTREAM_MUST_BE_LB_SERVICE,
+                        ));
                     }
                     UpstreamTarget::Mcp => {
-                        return Err(pingora::Error::new_str("McpUpstreamCannotBeMcpScheme"));
+                        return Err(pingora::Error::new_str(
+                            proxy_err::MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME,
+                        ));
                     }
                 };
             // clone 出 service_timeout(owned):避免跨下方 select_lb_peer 的 await 持有
@@ -104,7 +106,7 @@ impl Gateway {
         let route = ctx
             .matched_route
             .clone()
-            .ok_or_else(|| pingora::Error::new_str("RouteMissing"))?;
+            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
 
         let is_tls = route.target.is_tls();
 
@@ -123,7 +125,9 @@ impl Gateway {
                 protocol: dir_proto,
             } => self.resolve_direct_peer(host, *dir_tls, *dir_proto).await?,
             UpstreamTarget::Mcp => {
-                return Err(pingora::Error::new_str("McpRouteDirectProxyForbidden"));
+                return Err(pingora::Error::new_str(
+                    proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN,
+                ));
             }
         };
 
@@ -150,7 +154,7 @@ impl Gateway {
             .lb_registry
             .get_or_create_load_balancer(service_name)
             .await
-            .map_err(|_| pingora::Error::new_str("LoadBalancerError"))?;
+            .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
 
         let healthy_instances = lb.healthy_instances();
 
@@ -171,26 +175,26 @@ impl Gateway {
                             plugin.name(),
                             e
                         );
-                        return Err(pingora::Error::new_str("PluginUpstreamPeerFilterError"));
+                        return Err(pingora::Error::new_str(
+                            proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR,
+                        ));
                     }
                 }
                 if instances.is_empty() {
-                    return Err(pingora::Error::new_str("NoAvailableInstance"));
+                    return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
                 }
                 lb.choose(&instances)
             }
             _ => {
                 if healthy_instances.is_empty() {
-                    return Err(pingora::Error::new_str("NoAvailableInstance"));
+                    return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
                 }
                 lb.choose(&healthy_instances)
             }
         };
 
-        let instance = chosen_instance.ok_or_else(|| {
-            error!("服务 [{}] 无可用实例", service_name);
-            pingora::Error::new_str("NoAvailableInstance")
-        })?;
+        let instance = chosen_instance
+            .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
 
         debug!(
             "成功挑选微服务 [{}] 后端实例: {}:{}",
@@ -244,35 +248,32 @@ impl Gateway {
                 // 带方括号的 IPv6: 如 "[::1]" 或 "[2001:db8::1]:8080"
                 if let Some((inner, p)) = host.strip_prefix('[').and_then(|s| s.split_once(']')) {
                     if inner.parse::<Ipv6Addr>().is_err() {
-                        return Err(pingora::Error::new_str("InvalidIpv6Literal"));
+                        return Err(pingora::Error::new_str(proxy_err::INVALID_IPV6_LITERAL));
                     }
                     if p.is_empty() {
                         (inner.to_string(), default_port)
                     } else if let Some(port_str) = p.strip_prefix(':') {
                         let port = port_str
                             .parse::<u16>()
-                            .map_err(|_| pingora::Error::new_str("InvalidPort"))?;
+                            .map_err(|_| pingora::Error::new_str(proxy_err::INVALID_PORT))?;
                         (inner.to_string(), port)
                     } else {
-                        return Err(pingora::Error::new_str("InvalidPort"));
+                        return Err(pingora::Error::new_str(proxy_err::INVALID_PORT));
                     }
                 } else {
-                    return Err(pingora::Error::new_str("InvalidIpv6Literal"));
+                    return Err(pingora::Error::new_str(proxy_err::INVALID_IPV6_LITERAL));
                 }
             } else {
-                // 裸 IPv6 字面量(无方括号,如 2001:db8::1):不是合法域名、也无法
-                // 解析端口——旧实现会被 rsplit_once(':') 截断成 ("2001:db8:", "1")
-                // 后对 "2001:db8:" 做 DNS 查询,报出误导性的 DNSResolveFailed。
-                // 显式识别为配置错误。
+                // 裸 IPv6 字面量(无方括号,如 2001:db8::1):显式识别为配置错误。
                 if host.parse::<Ipv6Addr>().is_ok() {
-                    return Err(pingora::Error::new_str("InvalidIpv6Literal"));
+                    return Err(pingora::Error::new_str(proxy_err::INVALID_IPV6_LITERAL));
                 }
                 // 显式端口非法时直接报错,避免静默回退默认端口把请求发往错误目标。
                 match host.rsplit_once(':') {
                     Some((d, p)) => {
                         let port = p
                             .parse::<u16>()
-                            .map_err(|_| pingora::Error::new_str("InvalidPort"))?;
+                            .map_err(|_| pingora::Error::new_str(proxy_err::INVALID_PORT))?;
                         (d.to_string(), port)
                     }
                     None => (host.to_string(), default_port),
@@ -301,7 +302,7 @@ impl Gateway {
             && entry.expires_at > now
         {
             return pick_resolved_addr(&entry.addrs)
-                .ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"));
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
         }
 
         // 显式超时:慢 DNS 不再无限挂起请求槽(系统 resolver 最坏阻塞到 OS 超时)。
@@ -315,13 +316,13 @@ impl Gateway {
             Ok(Ok(iter)) => {
                 let collected: Vec<SocketAddr> = iter.collect();
                 if collected.is_empty() {
-                    (collected, Some("DNSResolveFailed"))
+                    (collected, Some(proxy_err::DNS_RESOLVE_FAILED))
                 } else {
                     (collected, None)
                 }
             }
-            Ok(Err(_)) => (Vec::new(), Some("DNSResolveFailed")),
-            Err(_) => (Vec::new(), Some("DNSResolveTimedOut")),
+            Ok(Err(_)) => (Vec::new(), Some(proxy_err::DNS_RESOLVE_FAILED)),
+            Err(_) => (Vec::new(), Some(proxy_err::DNS_RESOLVE_TIMED_OUT)),
         };
 
         let ttl = if err_code.is_some() {
@@ -340,7 +341,8 @@ impl Gateway {
         if let Some(code) = err_code {
             return Err(pingora::Error::new_str(code));
         }
-        pick_resolved_addr(&addrs).ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"))
+        pick_resolved_addr(&addrs)
+            .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED))
     }
 
     pub(crate) fn apply_peer_options(

@@ -220,15 +220,17 @@ impl Gateway {
         // 否则 502/503 风暴时每个请求都断连重连,进一步放大失败面。
         let can_reuse_downstream = matches!(
             e.etype(),
-            pingora::ErrorType::Custom("NoAvailableInstance")
-                | pingora::ErrorType::Custom("LoadBalancerError")
-                | pingora::ErrorType::Custom("RouteMissing")
-                | pingora::ErrorType::Custom("DNSResolveFailed")
-                | pingora::ErrorType::Custom("DNSResolveTimedOut")
-                | pingora::ErrorType::Custom("InvalidPort")
-                | pingora::ErrorType::Custom("InvalidIpv6Literal")
-                | pingora::ErrorType::Custom("McpUpstreamMissing")
-                | pingora::ErrorType::Custom("McpUpstreamMustBeLbService")
+            pingora::ErrorType::Custom(super::proxy_err::NO_AVAILABLE_INSTANCE)
+                | pingora::ErrorType::Custom(super::proxy_err::LOAD_BALANCER_ERROR)
+                | pingora::ErrorType::Custom(super::proxy_err::ROUTE_MISSING)
+                | pingora::ErrorType::Custom(super::proxy_err::DNS_RESOLVE_FAILED)
+                | pingora::ErrorType::Custom(super::proxy_err::DNS_RESOLVE_TIMED_OUT)
+                | pingora::ErrorType::Custom(super::proxy_err::INVALID_PORT)
+                | pingora::ErrorType::Custom(super::proxy_err::INVALID_IPV6_LITERAL)
+                | pingora::ErrorType::Custom(super::proxy_err::MCP_UPSTREAM_MISSING)
+                | pingora::ErrorType::Custom(super::proxy_err::MCP_UPSTREAM_MUST_BE_LB_SERVICE)
+                | pingora::ErrorType::Custom(super::proxy_err::MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME)
+                | pingora::ErrorType::Custom(super::proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN)
         );
         pingora::proxy::FailToProxy {
             error_code: status_code,
@@ -291,20 +293,26 @@ impl Gateway {
             // 依赖 pingora Display 格式,升级改格式即静默把 503 变成 500。
             // peer.rs 用 Error::new_str("NoAvailableInstance") 构造,
             // 即 ErrorType::Custom("NoAvailableInstance")。
-            _ if matches!(e.etype(), pingora::ErrorType::Custom("NoAvailableInstance")) => (
-                503,
-                "NO_AVAILABLE_INSTANCE",
-                format!("服务 [{}] 当前没有可用的健康节点实例", target_service),
-            ),
+            _ if matches!(
+                e.etype(),
+                pingora::ErrorType::Custom(super::proxy_err::NO_AVAILABLE_INSTANCE)
+            ) =>
+            {
+                (
+                    503,
+                    "NO_AVAILABLE_INSTANCE",
+                    format!("服务 [{}] 当前没有可用的健康节点实例", target_service),
+                )
+            }
             // peer.rs 用 Error::new_str 构造的地址解析/端口校验错误:域名
             // 解析失败/超时、端口非法、裸 IPv6 字面量都属于「上游不可达或
             // 配置非法」,语义是 502 Bad Gateway 而非网关内部故障 500。
             _ if matches!(
                 e.etype(),
-                pingora::ErrorType::Custom("DNSResolveFailed")
-                    | pingora::ErrorType::Custom("DNSResolveTimedOut")
-                    | pingora::ErrorType::Custom("InvalidPort")
-                    | pingora::ErrorType::Custom("InvalidIpv6Literal")
+                pingora::ErrorType::Custom(super::proxy_err::DNS_RESOLVE_FAILED)
+                    | pingora::ErrorType::Custom(super::proxy_err::DNS_RESOLVE_TIMED_OUT)
+                    | pingora::ErrorType::Custom(super::proxy_err::INVALID_PORT)
+                    | pingora::ErrorType::Custom(super::proxy_err::INVALID_IPV6_LITERAL)
             ) =>
             {
                 (
@@ -316,13 +324,18 @@ impl Gateway {
                     ),
                 )
             }
-            // MCP 服务 upstream 未配置(peer.rs 构造 McpUpstreamMissing)或必须为
-            // lb:// 负载均衡服务(构造 McpUpstreamMustBeLbService)——均属配置错误
-            // 而非网关内部故障,回 503 而非 500,避免误导运维排查方向。
+            // MCP 服务 upstream 未配置或非合法 lb:// 负载均衡服务——均属配置错误，
+            // 回 503 而非 500，避免误导运维排查方向。
             _ if matches!(
                 e.etype(),
-                pingora::ErrorType::Custom("McpUpstreamMissing")
-                    | pingora::ErrorType::Custom("McpUpstreamMustBeLbService")
+                pingora::ErrorType::Custom(super::proxy_err::MCP_UPSTREAM_MISSING)
+                    | pingora::ErrorType::Custom(super::proxy_err::MCP_UPSTREAM_MUST_BE_LB_SERVICE)
+                    | pingora::ErrorType::Custom(
+                        super::proxy_err::MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME
+                    )
+                    | pingora::ErrorType::Custom(
+                        super::proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN
+                    )
             ) =>
             {
                 (

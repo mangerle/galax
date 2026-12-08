@@ -3,6 +3,23 @@ pub mod logging;
 pub mod peer;
 pub mod timeout;
 
+/// 数据面代理阶段统一错误码常量，供 `peer` 构造与 `logging` 分类共用，
+/// 彻底消除两处手写魔法字符串不一致或遗漏分支的风险。
+pub(crate) mod proxy_err {
+    pub(crate) const NO_AVAILABLE_INSTANCE: &str = "NoAvailableInstance";
+    pub(crate) const LOAD_BALANCER_ERROR: &str = "LoadBalancerError";
+    pub(crate) const ROUTE_MISSING: &str = "RouteMissing";
+    pub(crate) const DNS_RESOLVE_FAILED: &str = "DNSResolveFailed";
+    pub(crate) const DNS_RESOLVE_TIMED_OUT: &str = "DNSResolveTimedOut";
+    pub(crate) const INVALID_PORT: &str = "InvalidPort";
+    pub(crate) const INVALID_IPV6_LITERAL: &str = "InvalidIpv6Literal";
+    pub(crate) const MCP_UPSTREAM_MISSING: &str = "McpUpstreamMissing";
+    pub(crate) const MCP_UPSTREAM_MUST_BE_LB_SERVICE: &str = "McpUpstreamMustBeLbService";
+    pub(crate) const MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME: &str = "McpUpstreamCannotBeMcpScheme";
+    pub(crate) const MCP_ROUTE_DIRECT_PROXY_FORBIDDEN: &str = "McpRouteDirectProxyForbidden";
+    pub(crate) const PLUGIN_UPSTREAM_PEER_FILTER_ERROR: &str = "PluginUpstreamPeerFilterError";
+}
+
 use std::time::Duration;
 
 use async_trait::async_trait;
