@@ -1,4 +1,5 @@
 mod config_store;
+mod control_plane;
 mod dynamic_route;
 mod health_check;
 mod logging;
@@ -14,10 +15,9 @@ use pingora::server::Server;
 use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
-use config_store::ConfigStoreService;
-use dynamic_route::DynamicRouteDiscoveryService;
+use control_plane::{ControlPlaneConfig, ControlPlaneService};
 use galax_config::{DynamicConfig, GatewayConfig};
-use galax_core::{Gateway, McpRefreshService};
+use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
 
 #[cfg(not(target_env = "msvc"))]
@@ -166,26 +166,16 @@ fn assemble_server(
     server.bootstrap();
 
     setup_gateway_proxy(&mut server, gateway, &config)?;
-    // 注册动态配置 + 路由自发现 + 健康检查后台服务
-    server.add_service(ConfigStoreService::new(
-        gateway.clone(),
-        config.dynamic_config.clone(),
-        config.discovery.clone(),
-        config.background_threads,
-    ));
-    server.add_service(DynamicRouteDiscoveryService::new(
+    // 注册统一控制面后台服务（整合动态配置、路由自发现、健康检查、MCP 刷新）
+    server.add_service(ControlPlaneService::new(
         gateway.clone(),
         lb_registry.clone(),
-        config.dynamic_route,
-        config.background_threads,
-    ));
-    server.add_service(health_check::HealthCheckService::new(
-        lb_registry.clone(),
-        config.background_threads,
-    ));
-    server.add_service(McpRefreshService::new(
-        gateway.clone(),
-        config.background_threads,
+        ControlPlaneConfig {
+            dynamic_config: config.dynamic_config.clone(),
+            startup_discovery: config.discovery.clone(),
+            dynamic_route: config.dynamic_route,
+            background_threads: config.background_threads,
+        },
     ));
 
     setup_observability(&mut server, gateway, &config)?;

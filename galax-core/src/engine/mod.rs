@@ -23,7 +23,7 @@ mod mcp;
 mod tests;
 
 pub use builder::{PluginCache, PluginChain, build_plugin_cache, collect_active_plugin_keys};
-pub use mcp::McpRefreshService;
+pub use mcp::run_mcp_refresh_loop;
 
 pub(crate) use builder::{
     PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, try_build_state,

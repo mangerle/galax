@@ -446,116 +446,82 @@ async fn refresh_one_service(params: RefreshOneParams) {
     // 在途标记由 InflightGuard drop 自动移除,允许下轮(interval 到期后)再次拉取
 }
 
-/// MCP 远程 OpenAPI 定时刷新后台服务，由 Pingora 容器统一管理生命周期。
-pub struct McpRefreshService {
-    gateway: Arc<Gateway>,
-    /// 本服务使用的 tokio worker 数(来自 gateway.yaml 的 background_threads)
-    background_threads: usize,
-}
+/// MCP 远程 OpenAPI 定时刷新后台循环：由控制面 `JoinSet` 托管，监听 `gateway.shutdown_token()` 优雅退出。
+pub async fn run_mcp_refresh_loop(gateway: Arc<Gateway>) {
+    log::info!("MCP 远程 OpenAPI 定时刷新后台任务已启动");
 
-impl McpRefreshService {
-    pub fn new(gateway: Arc<Gateway>, background_threads: usize) -> Self {
-        Self {
-            gateway,
-            background_threads,
-        }
-    }
-}
+    use std::time::{Duration, Instant};
+    let shared = RefreshSharedState {
+        inflight: Arc::new(Mutex::new(HashSet::new())),
+        next_due_times: Arc::new(Mutex::new(HashMap::new())),
+    };
 
-#[async_trait::async_trait]
-impl pingora::services::Service for McpRefreshService {
-    async fn start_service(
-        &mut self,
-        #[cfg(unix)] _fds: Option<pingora::server::ListenFds>,
-        mut shutdown: pingora::server::ShutdownWatch,
-        _listeners_per_fd: usize,
-    ) {
-        log::info!("MCP 远程 OpenAPI 定时刷新后台服务已启动");
+    let shutdown = gateway.shutdown_token();
+    let base_config_clone = gateway.base_config.clone();
+    let mut refresh_tasks = tokio::task::JoinSet::new();
 
-        use std::collections::HashMap;
-        use std::time::{Duration, Instant};
-        // 到期时刻改为 Arc 共享:refresh_one_service 在**拉取完成时**置位
-        // (成功 → now + interval;失败 → now + min(interval, 60s))。
-        // 拉取期间靠 inflight guard 防重入,语义等价;
-        // 若在拉取前置位,上游故障 30s 超时失败后下一轮要等满 refresh_interval
-        // 才重试,恢复慢一拍;失败后 60s 内重试一次,既不全弃也不刷屏。
-        let shared = RefreshSharedState {
-            inflight: Arc::new(Mutex::new(HashSet::new())),
-            next_due_times: Arc::new(Mutex::new(HashMap::new())),
-        };
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                while refresh_tasks.try_join_next().is_some() {}
 
-        let gateway_clone = self.gateway.clone();
-        let base_config_clone = self.gateway.base_config.clone();
-
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                    let base = base_config_clone.load();
-                    {
-                        let mut times = shared.next_due_times.lock();
-                        // 清理已删除服务的到期时刻:长期运行 + 服务频繁增删时
-                        // 防止 next_due_times 无界增长。
-                        let live: HashSet<&str> = base
-                            .mcp_services
-                            .iter()
-                            .filter(|s| s.enabled)
-                            .map(|s| s.id.as_str())
-                            .collect();
-                        times.retain(|k, _| live.contains(k.as_str()));
+                let base = base_config_clone.load();
+                {
+                    let mut times = shared.next_due_times.lock();
+                    let live: HashSet<&str> = base
+                        .mcp_services
+                        .iter()
+                        .filter(|s| s.enabled)
+                        .map(|s| s.id.as_str())
+                        .collect();
+                    times.retain(|k, _| live.contains(k.as_str()));
+                }
+                for svc in &base.mcp_services {
+                    if !svc.enabled {
+                        continue;
                     }
-                    for svc in &base.mcp_services {
-                        if !svc.enabled {
+                    if let galax_config::OpenapiLocation::Remote {
+                        url,
+                        refresh_interval,
+                    } = &svc.openapi.source
+                    {
+                        if *refresh_interval == 0 {
                             continue;
                         }
-                        if let galax_config::OpenapiLocation::Remote {
-                            url,
-                            refresh_interval,
-                        } = &svc.openapi.source
-                        {
-                            if *refresh_interval == 0 {
-                                continue;
-                            }
-                            let now = Instant::now();
-                            // None(首次见到)视为到期,直接表达"需要拉取",
-                            // 替代旧的 999999s 哨兵魔法数字。
-                            // 到期时刻语义:成功置 now+interval,失败置
-                            // now+min(interval,60s)(见 record_failure_retry)。
-                            let is_due = shared
-                                .next_due_times
-                                .lock()
-                                .get(&svc.id)
-                                .is_none_or(|due| now >= *due);
+                        let now = Instant::now();
+                        let is_due = shared
+                            .next_due_times
+                            .lock()
+                            .get(&svc.id)
+                            .is_none_or(|due| now >= *due);
 
-                            if is_due && shared.inflight.lock().insert(svc.id.clone())
-                            {
-                                tokio::spawn(refresh_one_service(RefreshOneParams {
-                                    gateway: gateway_clone.clone(),
-                                    shared: shared.clone(),
-                                    service_id: svc.id.clone(),
-                                    url: url.clone(),
-                                    include: svc.openapi.include.clone(),
-                                    exclude: svc.openapi.exclude.clone(),
-                                    refresh_interval: *refresh_interval,
-                                }));
-                            }
+                        if is_due && shared.inflight.lock().insert(svc.id.clone()) {
+                            let params = RefreshOneParams {
+                                gateway: gateway.clone(),
+                                shared: shared.clone(),
+                                service_id: svc.id.clone(),
+                                url: url.clone(),
+                                include: svc.openapi.include.clone(),
+                                exclude: svc.openapi.exclude.clone(),
+                                refresh_interval: *refresh_interval,
+                            };
+                            let token = shutdown.clone();
+                            refresh_tasks.spawn(async move {
+                                tokio::select! {
+                                    _ = refresh_one_service(params) => {}
+                                    _ = token.cancelled() => {}
+                                }
+                            });
                         }
                     }
                 }
-                _ = shutdown.changed() => {
-                    log::info!("MCP 远程 OpenAPI 定时刷新服务收到优雅停机信号,退出");
-                    break;
-                }
+            }
+            _ = shutdown.cancelled() => {
+                log::info!("MCP 远程 OpenAPI 定时刷新任务收到优雅停机信号,等待在途任务退出");
+                refresh_tasks.abort_all();
+                while refresh_tasks.join_next().await.is_some() {}
+                break;
             }
         }
-    }
-
-    fn name(&self) -> &str {
-        "McpRefreshService"
-    }
-
-    /// 控制面服务线程数取自 gateway.yaml 的 `background_threads`:覆盖全局
-    /// pingora.threads(4),否则每个服务都占 4 线程,线程数被服务数成倍放大。
-    fn threads(&self) -> Option<usize> {
-        Some(self.background_threads)
     }
 }
