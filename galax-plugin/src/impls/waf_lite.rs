@@ -9,7 +9,45 @@ use galax_common::url_util::percent_decode;
 use pingora::proxy::Session;
 use regex::RegexSet;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::sync::Arc;
+
+/// 多轮 URL 解码检测最大轮数：覆盖常见双重/三重编码绕过，同时防止大请求体陷入 CPU 放大。
+const MAX_DECODE_ROUNDS: usize = 3;
+/// 拦截日志回显片段的最大字节长度，防止超长载荷打爆日志存储。
+const MAX_LOG_SNIPPET_BYTES: usize = 128;
+
+/// 判断请求头名称是否属于认证/会话敏感头，命中时禁止在拦截日志中明文输出头值。
+fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-auth-token")
+        || name.eq_ignore_ascii_case("x-access-token")
+}
+
+/// 按 UTF-8 字符边界安全截断日志片段，防止超长载荷写满日志。
+fn redact_for_log(value: &str) -> Cow<'_, str> {
+    if value.len() <= MAX_LOG_SNIPPET_BYTES {
+        return Cow::Borrowed(value);
+    }
+    let mut end = MAX_LOG_SNIPPET_BYTES;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!("{}...(truncated)", &value[..end]))
+}
+
+/// 对请求头值进行日志安全脱敏：敏感头一律替换为 `[REDACTED]`，其余头做安全截断。
+fn redact_header_for_log<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
+    if is_sensitive_header(name) {
+        Cow::Borrowed("[REDACTED]")
+    } else {
+        redact_for_log(value)
+    }
+}
 
 fn default_403() -> u16 {
     403
@@ -150,14 +188,14 @@ impl WafLitePlugin {
         }
     }
 
-    /// 对输入文本进行检测，若包含 '%' 或 '+' 则执行多轮 URL 解码规范化检测（最多 10 轮迭代或到达不动点，彻底封堵深度嵌套编码绕过）
+    /// 对输入文本进行检测，若包含 '%' 或 '+' 则执行多轮 URL 解码规范化检测（最多 `MAX_DECODE_ROUNDS` 轮迭代或到达不动点，兼顾嵌套编码绕过防护与防 CPU 放大）
     fn inspect_normalized(&self, text: &str) -> Option<WafRule> {
         if let Some(rule) = self.inspect_text(text) {
             return Some(rule);
         }
         if text.contains('%') || text.contains('+') {
             let mut current = text.to_string();
-            for _ in 0..10 {
+            for _ in 0..MAX_DECODE_ROUNDS {
                 let decoded = percent_decode(&current);
                 if decoded == current {
                     break;
@@ -265,7 +303,7 @@ impl GatewayPlugin for WafLitePlugin {
                 log::warn!(
                     "WafLite 触发规则 [{}] 于 Query 参数: {}, mode={:?}",
                     rule.name(),
-                    query,
+                    redact_for_log(query),
                     self.mode
                 );
                 if self.mode == WafMode::Block {
@@ -280,14 +318,13 @@ impl GatewayPlugin for WafLitePlugin {
 
         // 3. 扫描请求头(包含 Referer/User-Agent 等可能携带 URL 编码载荷的请求头)
         for (name, value) in req_header.headers.iter() {
-            // 跳过 Cookie 等高频长字符串，或者只扫描头值
             if let Ok(v_str) = value.to_str() {
                 if let Some(rule) = self.inspect_normalized(v_str) {
                     log::warn!(
                         "WafLite 触发规则 [{}] 于 Header [{}]: {}, mode={:?}",
                         rule.name(),
                         name,
-                        v_str,
+                        redact_header_for_log(name.as_str(), v_str),
                         self.mode
                     );
                     if self.mode == WafMode::Block {
@@ -573,5 +610,39 @@ mod tests {
             }
             _ => panic!("超限应当返回 ShortCircuit 413"),
         }
+    }
+
+    #[test]
+    fn test_waf_log_redaction_and_three_round_decode() {
+        assert_eq!(
+            redact_header_for_log("Authorization", "Bearer secret-jwt-token"),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            redact_header_for_log("Cookie", "session=abc; union select 1"),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            redact_header_for_log("X-Api-Key", "my-secret-key"),
+            "[REDACTED]"
+        );
+        let long_ua = "a".repeat(200);
+        let redacted_ua = redact_header_for_log("User-Agent", &long_ua);
+        assert!(redacted_ua.ends_with("...(truncated)"));
+        assert!(redacted_ua.len() < 160);
+
+        let plugin = WafLitePlugin::new(WafLiteConfig {
+            mode: WafMode::Block,
+            rules: default_all_rules(),
+            reject_status: 403,
+            inspect_body: false,
+            body_limit: 1024,
+        })
+        .unwrap();
+        // 双重 URL 编码的 XSS 载荷 (<script> -> %3Cscript%3E -> %253Cscript%253E) 在 3 轮内应命中
+        assert_eq!(
+            plugin.inspect_normalized("%253Cscript%253Ealert(1)%253C/script%253E"),
+            Some(WafRule::Xss)
+        );
     }
 }
