@@ -279,48 +279,7 @@ impl Gateway {
                 }
             };
 
-            // 并发 TTL 缓存(host:port 为 key):基于 mini_moka 分片并发缓存,
-            // 彻底消除并发写覆盖问题,命中零等待;失败负缓存快速失败。
-            let cache_key = format!("{domain}:{port}");
-            let now = Instant::now();
-            if let Some(entry) = self.dns_cache.get(&cache_key) {
-                if entry.expires_at > now {
-                    if let Some(resolved) = pick_resolved_addr(&entry.addrs) {
-                        return Ok((resolved.ip().to_string(), resolved.port(), domain, protocol));
-                    }
-                    // 负缓存命中(上次解析失败):快速失败,不再挂满解析超时
-                    return Err(pingora::Error::new_str("DNSResolveFailed"));
-                }
-            }
-
-            // 显式超时:慢 DNS 不再无限挂起请求槽(系统 resolver 最坏阻塞
-            // 到 OS 超时,数秒到数十秒不等)。
-            let lookup = tokio::time::timeout(
-                Duration::from_secs(5),
-                tokio::net::lookup_host((domain.as_str(), port)),
-            )
-            .await
-            .map_err(|_| pingora::Error::new_str("DNSResolveTimedOut"))?
-            .map_err(|_| pingora::Error::new_str("DNSResolveFailed"))?;
-            let addrs: Vec<SocketAddr> = lookup.collect();
-
-            // 原子写入 mini_moka 并发缓存: 各域名独立写入, 无需全表深拷贝,
-            // TinyLFU 策略平滑淘汰, 彻底消除写覆盖与全量清空雪崩。
-            let entry = DnsCacheEntry {
-                addrs: addrs.clone(),
-                expires_at: if addrs.is_empty() {
-                    now + DNS_NEGATIVE_TTL
-                } else {
-                    now + DNS_CACHE_TTL
-                },
-            };
-            self.dns_cache.insert(cache_key, entry);
-
-            let resolved = if addrs.is_empty() {
-                return Err(pingora::Error::new_str("DNSResolveFailed"));
-            } else {
-                pick_resolved_addr(&addrs).expect("非空地址列表必能取到轮换地址")
-            };
+            let resolved = self.resolve_and_cache_dns(&domain, port).await?;
             (resolved, domain)
         };
 
@@ -330,6 +289,58 @@ impl Gateway {
             sni,
             protocol,
         ))
+    }
+
+    /// 解析直连域名并维护正/负 TTL 缓存：
+    /// 无论查询超时、OS 解析报错还是返回空列表，均先写入负缓存（`DNS_NEGATIVE_TTL`）再返回错误，
+    /// 防止 DNS 故障期间请求雪崩并重复阻塞在解析超时上。
+    async fn resolve_and_cache_dns(&self, domain: &str, port: u16) -> pingora::Result<SocketAddr> {
+        let cache_key = format!("{domain}:{port}");
+        let now = Instant::now();
+        if let Some(entry) = self.dns_cache.get(&cache_key)
+            && entry.expires_at > now
+        {
+            return pick_resolved_addr(&entry.addrs)
+                .ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"));
+        }
+
+        // 显式超时:慢 DNS 不再无限挂起请求槽(系统 resolver 最坏阻塞到 OS 超时)。
+        let lookup_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((domain, port)),
+        )
+        .await;
+
+        let (addrs, err_code) = match lookup_res {
+            Ok(Ok(iter)) => {
+                let collected: Vec<SocketAddr> = iter.collect();
+                if collected.is_empty() {
+                    (collected, Some("DNSResolveFailed"))
+                } else {
+                    (collected, None)
+                }
+            }
+            Ok(Err(_)) => (Vec::new(), Some("DNSResolveFailed")),
+            Err(_) => (Vec::new(), Some("DNSResolveTimedOut")),
+        };
+
+        let ttl = if err_code.is_some() {
+            DNS_NEGATIVE_TTL
+        } else {
+            DNS_CACHE_TTL
+        };
+        self.dns_cache.insert(
+            cache_key,
+            DnsCacheEntry {
+                addrs: addrs.clone(),
+                expires_at: now + ttl,
+            },
+        );
+
+        if let Some(code) = err_code {
+            return Err(pingora::Error::new_str(code));
+        }
+        pick_resolved_addr(&addrs).ok_or_else(|| pingora::Error::new_str("DNSResolveFailed"))
     }
 
     pub(crate) fn apply_peer_options(

@@ -700,3 +700,41 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
     let empty_keys = HashSet::new();
     cleanup_orphan_plugins(&empty_keys);
 }
+
+#[tokio::test]
+async fn test_direct_dns_failure_populates_negative_cache() {
+    let lb_registry = Arc::new(LoadBalancerRegistry::default());
+    let gateway = Gateway::new(
+        lb_registry,
+        DynamicConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("创建 Gateway 实例失败");
+
+    // 触发必然失败的域名解析（.invalid 为 RFC 6761 保留无效顶级域）
+    let err = gateway
+        .resolve_direct_peer(
+            "nonexistent-galax-negative-cache-test.invalid:8080",
+            false,
+            galax_config::UpstreamProtocol::Http,
+        )
+        .await
+        .expect_err("无效域名解析应返回错误");
+    assert!(
+        err.to_string().contains("DNSResolve"),
+        "应返回 DNS 解析相关错误，实际: {err}"
+    );
+
+    // 验证负缓存条目已写入且在有效期内（addrs 为空）
+    let cache_key = "nonexistent-galax-negative-cache-test.invalid:8080".to_string();
+    let entry = gateway
+        .dns_cache
+        .get(&cache_key)
+        .expect("DNS 解析失败后应立即写入负缓存条目");
+    assert!(entry.addrs.is_empty(), "负缓存条目地址列表应为空");
+    assert!(
+        entry.expires_at > std::time::Instant::now(),
+        "负缓存条目应处于未过期状态"
+    );
+}
