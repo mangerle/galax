@@ -3,32 +3,26 @@ use crate::traits::{
     AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
 };
 use async_trait::async_trait;
-use dashmap::DashMap;
 use galax_common::url_util::hex_val;
 use hmac::{Hmac, Mac};
+use mini_moka::sync::Cache;
 use pingora::proxy::Session;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// 声明 `X-Body-Sha256` 时请求体的缓冲上限:摘要校验通过前不转发任何块,
-/// 请求体需整体驻留内存,必须设上限防 OOM(超限直接 413 拒绝;路由侧
-/// BodySizeLimit 插件可在本插件之前按需限制更小的总大小)。
-const BODY_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
+/// 声明 `X-Body-Sha256` 时请求体的默认缓冲上限（10MiB）：摘要校验通过前不转发任何块,
+/// 请求体需整体驻留内存,必须设上限防高并发 OOM(超限直接 413 拒绝;路由侧
+/// BodySizeLimit 插件可在本插件之前按需限制更小的总大小,或通过 `max_body_buffer_bytes` 调整)。
+const BODY_BUFFER_LIMIT: usize = 10 * 1024 * 1024;
 
-/// 防重放缓存条目上限:超限触发清理(过期条目 + 最旧条目),保证缓存有界。
-/// 缓存只被「已验签通过的请求」填充,正常流量远达不到此上限;上限用于约束
-/// 持有密钥的异常客户端批量生成签名请求填充缓存的内存面。
-const REPLAY_CACHE_LIMIT: usize = 100_000;
-
-/// 防重放缓存条目:记录首次验签通过的时刻,用于窗口内重复检测。
-struct ReplayEntry {
-    first_seen: Instant,
-}
+/// 防重放缓存条目上限:通过 `mini_moka` 有界 TTL 缓存实现 O(1) 驱逐与过期淘汰,
+/// 避免缓存满载时扫描全表导致 CPU DoS。
+const REPLAY_CACHE_LIMIT: u64 = 100_000;
 
 fn require_header<'a>(
     headers: &'a http::HeaderMap,
@@ -132,10 +126,10 @@ pub struct ApiSignaturePlugin {
     // 是否强制带 body 的方法必须声明 X-Body-Sha256(默认 false,见配置注释)
     require_body_sha256: bool,
     // 防重放缓存:(app_key|timestamp|signature) -> 首次验签时刻。
-    // 仅已验签通过的请求会入缓存;窗口内(clock_skew)重复发送即拒绝。
-    replay_cache: DashMap<String, ReplayEntry>,
-    // 防重放窗口,与 clock_skew_seconds 一致
-    replay_ttl: Duration,
+    // 基于 mini_moka 有界 TTL 缓存的防重放表:
+    // 仅已验签通过的请求会入缓存;窗口内(clock_skew)重复发送即拒绝,
+    // 到期自动惰性过期,超限由 TinyLFU O(1) 淘汰,避免全表扫描排序导致 CPU DoS。
+    replay_cache: Cache<String, ()>,
     // 声明 X-Body-Sha256 时请求体的缓冲上限(见配置 max_body_buffer_bytes)
     body_buffer_limit: usize,
 }
@@ -147,12 +141,32 @@ impl ApiSignaturePlugin {
         require_body_sha256: bool,
         body_buffer_limit: usize,
     ) -> Self {
+        Self::with_replay_capacity(
+            clock_skew_seconds,
+            app_secrets,
+            require_body_sha256,
+            body_buffer_limit,
+            REPLAY_CACHE_LIMIT,
+        )
+    }
+
+    fn with_replay_capacity(
+        clock_skew_seconds: u64,
+        app_secrets: HashMap<String, String>,
+        require_body_sha256: bool,
+        body_buffer_limit: usize,
+        replay_capacity: u64,
+    ) -> Self {
+        let replay_ttl = Duration::from_secs(clock_skew_seconds.max(1));
+        let replay_cache = Cache::builder()
+            .max_capacity(replay_capacity)
+            .time_to_live(replay_ttl)
+            .build();
         Self {
             clock_skew_seconds,
             app_secrets,
             require_body_sha256,
-            replay_cache: DashMap::new(),
-            replay_ttl: Duration::from_secs(clock_skew_seconds),
+            replay_cache,
             body_buffer_limit,
         }
     }
@@ -161,53 +175,13 @@ impl ApiSignaturePlugin {
     /// 返回 `true` 表示命中窗口内重放,调用方应拒绝。
     ///
     /// 缓存键含完整签名,只有验签通过的请求才会到达此处,攻击者无法用伪造
-    /// 请求预填缓存。查-插之间存在极窄并发窗口(两个完全相同的并发请求可能
-    /// 同时通过),属可接受的尽力而为——重放防护的威胁模型是「捕获后重放」,
-    /// 而非「同毫秒并发重复」。
-    fn check_and_record_replay(&self, key: &str, now: Instant) -> bool {
-        if let Some(seen) = self.replay_cache.get(key) {
-            if now.saturating_duration_since(seen.value().first_seen) < self.replay_ttl {
-                return true;
-            }
+    /// 请求预填缓存。
+    fn check_and_record_replay(&self, key: String) -> bool {
+        if self.replay_cache.get(&key).is_some() {
+            return true;
         }
-        if self.replay_cache.len() >= REPLAY_CACHE_LIMIT {
-            // 超限先清理过期条目
-            self.replay_cache
-                .retain(|_, e| now.saturating_duration_since(e.first_seen) < self.replay_ttl);
-            if self.replay_cache.len() >= REPLAY_CACHE_LIMIT {
-                // 仍满:按首见时间淘汰最旧的一批(有界保护)
-                self.evict_oldest_replay();
-            }
-        }
-        self.replay_cache
-            .insert(key.to_string(), ReplayEntry { first_seen: now });
+        self.replay_cache.insert(key, ());
         false
-    }
-
-    /// 淘汰防重放缓存中最旧的若干条目(超限保护):收集全量候选按首见时间
-    /// 排序,淘汰最旧的一批。仅在缓存被异常大量合法签名请求填满时触发,
-    /// 频率极低,全量排序开销可接受。
-    fn evict_oldest_replay(&self) {
-        let mut candidates: Vec<(String, Instant)> = self
-            .replay_cache
-            .iter()
-            .map(|e| (e.key().clone(), e.value().first_seen))
-            .collect();
-        candidates.sort_unstable_by_key(|(_, t)| *t);
-        let excess = self.replay_cache.len().saturating_sub(REPLAY_CACHE_LIMIT);
-        let to_evict: Vec<String> = candidates
-            .into_iter()
-            .take(excess.max(1))
-            .map(|(k, _)| k)
-            .collect();
-        for k in &to_evict {
-            self.replay_cache.remove(k);
-        }
-        log::warn!(
-            "ApiSignature 防重放缓存超限,淘汰 {} 条最旧记录(当前 {} 条)",
-            to_evict.len(),
-            self.replay_cache.len()
-        );
     }
 }
 
@@ -333,7 +307,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
         // 验签通过的请求才入缓存,攻击者无法用伪造请求预填;客户端重试须换新
         // 时间戳重新签名(与常见云厂商签名协议一致)。
         let replay_key = format!("{app_key}\n{timestamp_str}\n{signature}");
-        if self.check_and_record_replay(&replay_key, Instant::now()) {
+        if self.check_and_record_replay(replay_key) {
             log::warn!(
                 "ApiSignature 插件拦截: 检测到窗口内重放请求 [app_key={}]",
                 app_key
@@ -394,9 +368,10 @@ impl GatewayPlugin for ApiSignaturePlugin {
             // 篡改内容已到达上游并可能已被执行(如 POST /transfer),「防篡改」
             // 承诺不成立。校验通过后由结束块一次性注入完整缓冲体。
             let buf = ctx.request_body_buffer.get_or_insert_with(Vec::new);
-            // 先检查再扩展:旧实现先 extend 后检查,单个超大块(如 100MB)
-            // 会先完整落内存再被拒绝,瞬时内存超限一个块大小。
-            if buf.len() + b.len() > self.body_buffer_limit {
+            // 先检查再扩展(饱和加法防溢出):超限时立即释放已缓冲内存并拒绝。
+            if buf.len().saturating_add(b.len()) > self.body_buffer_limit {
+                ctx.request_body_buffer.take();
+                ctx.request_body_hasher.take();
                 log::warn!(
                     "ApiSignature 插件拦截: 请求体超过摘要校验缓冲上限({})",
                     self.body_buffer_limit
@@ -427,6 +402,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 .map(str::trim)
                 .unwrap_or("");
             if !actual.eq_ignore_ascii_case(declared) {
+                ctx.request_body_buffer.take();
                 log::warn!("ApiSignature 插件拦截: 请求体摘要不匹配 [app_key 已验签通过]");
                 return Ok(PluginAction::reject(
                     401,
@@ -459,7 +435,7 @@ pub struct ApiSignatureConfig {
     /// 默认 `false`:请求体摘要是可选的签名材料,客户端不声明时 body 不在签名覆盖
     /// 范围内,可被篡改后重放。对写接口建议开启,使请求体纳入完整性保护。
     pub require_body_sha256: Option<bool>,
-    /// 声明 `X-Body-Sha256` 时请求体的缓冲上限(字节),默认 64MiB。摘要校验
+    /// 声明 `X-Body-Sha256` 时请求体的缓冲上限(字节),默认 10MiB。摘要校验
     /// 通过前请求体需整体驻留内存,按部署内存预算调小可收紧该占用面。
     pub max_body_buffer_bytes: Option<u64>,
 }
@@ -482,4 +458,51 @@ impl GatewayPluginWithConfig for ApiSignaturePlugin {
 
 inventory::submit! {
     &AutoPluginCreator::<ApiSignaturePlugin>::new("ApiSignature") as &'static dyn PluginCreator
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mini_moka::sync::ConcurrentCacheExt;
+
+    #[test]
+    fn test_replay_cache_detects_replay_and_expires_by_ttl() {
+        let plugin = ApiSignaturePlugin::with_replay_capacity(
+            1,
+            HashMap::new(),
+            false,
+            BODY_BUFFER_LIMIT,
+            100,
+        );
+        let key = "app1\n1700000000\nsig1".to_string();
+        assert!(!plugin.check_and_record_replay(key.clone()));
+        assert!(plugin.check_and_record_replay(key.clone()));
+
+        std::thread::sleep(Duration::from_millis(1150));
+        assert!(
+            !plugin.check_and_record_replay(key),
+            "超过 TTL 后同 key 应已过期淘汰"
+        );
+    }
+
+    #[test]
+    fn test_replay_cache_bounded_capacity_no_panic() {
+        let plugin = ApiSignaturePlugin::with_replay_capacity(
+            60,
+            HashMap::new(),
+            false,
+            BODY_BUFFER_LIMIT,
+            16,
+        );
+        for i in 0..200 {
+            let key = format!("app\n1700000000\nsig-{i}");
+            assert!(!plugin.check_and_record_replay(key));
+        }
+        plugin.replay_cache.sync();
+        assert!(
+            plugin.replay_cache.entry_count() <= 16,
+            "有界防重放缓存应受 max_capacity 约束，实际 {}",
+            plugin.replay_cache.entry_count()
+        );
+    }
 }
