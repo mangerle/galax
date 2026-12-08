@@ -174,3 +174,34 @@ pub(super) fn should_bypass_cache(cc_header: &str) -> bool {
     }
     false
 }
+
+/// 解析上游 Cache-Control 确定 TTL 与是否允许缓存 (RFC 7234)
+pub(super) fn parse_cache_control(cc_header: Option<&str>, default_ttl: u64) -> (bool, Duration) {
+    let Some(cc) = cc_header else {
+        return (true, Duration::from_secs(default_ttl));
+    };
+
+    let lower = cc.to_lowercase();
+    // RFC 7234 §5.2.2.2 / §5.2.2.8: no-store、no-cache 或 private 禁止网关直接作为共享缓存复用
+    if lower.contains("no-store") || lower.contains("no-cache") || lower.contains("private") {
+        return (false, Duration::ZERO);
+    }
+
+    // 优先解析 s-maxage (代理/网关专用 TTL)，其次解析 max-age
+    let mut ttl_secs = default_ttl;
+    for directive in lower.split(',') {
+        let part = directive.trim();
+        if let Some(val) = part.strip_prefix("s-maxage=") {
+            if let Ok(secs) = val.trim().parse::<u64>() {
+                ttl_secs = secs;
+                break;
+            }
+        } else if let Some(val) = part.strip_prefix("max-age=")
+            && let Ok(secs) = val.trim().parse::<u64>()
+        {
+            ttl_secs = secs;
+        }
+    }
+
+    (true, Duration::from_secs(ttl_secs))
+}

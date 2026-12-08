@@ -55,6 +55,20 @@ impl BodyBufferCollector {
                 limit: self.max_size,
             };
         }
+        // 单包结束或前序全量缓冲插件在 end_of_stream 一次性写回完整 Bytes 时，直接零拷贝移交
+        if end_of_stream && self.buffer.is_empty() {
+            return match taken {
+                Some(chunk) if chunk.len() > self.max_size => {
+                    self.exceeded = true;
+                    BufferResult::Exceeded {
+                        current_len: chunk.len(),
+                        limit: self.max_size,
+                    }
+                }
+                Some(chunk) => BufferResult::Completed(chunk),
+                None => BufferResult::Completed(Bytes::new()),
+            };
+        }
         self.push_slice_inner(taken.as_deref(), end_of_stream)
     }
 
@@ -70,6 +84,20 @@ impl BodyBufferCollector {
             return BufferResult::Exceeded {
                 current_len: current,
                 limit: self.max_size,
+            };
+        }
+        // 单块结束时直接复用 Bytes 引用计数切片，避免整包 Vec 分配与拷贝
+        if end_of_stream && self.buffer.is_empty() {
+            return match body {
+                Some(chunk) if chunk.len() > self.max_size => {
+                    self.exceeded = true;
+                    BufferResult::Exceeded {
+                        current_len: chunk.len(),
+                        limit: self.max_size,
+                    }
+                }
+                Some(chunk) => BufferResult::Completed(chunk.clone()),
+                None => BufferResult::Completed(Bytes::new()),
             };
         }
         self.push_slice_inner(body.map(|b| b.as_ref()), end_of_stream)
@@ -188,5 +216,32 @@ mod tests {
             }
             _ => panic!("空流应当返回空的 Completed"),
         }
+    }
+
+    #[test]
+    fn test_body_buffer_collector_single_chunk_zero_copy() {
+        let payload = Bytes::from(vec![b'a'; 128]);
+        let orig_ptr = payload.as_ptr();
+
+        // collect_chunk 单块直接移交原 Bytes 底层缓冲区（零拷贝）
+        let mut collector = BodyBufferCollector::new(1024);
+        let mut body = Some(payload.clone());
+        match collector.collect_chunk(&mut body, true) {
+            BufferResult::Completed(out) => {
+                assert_eq!(out.as_ptr(), orig_ptr, "collect_chunk 单块应零拷贝直通");
+            }
+            _ => panic!("预期返回 Completed"),
+        }
+
+        // tap_chunk 单块直接复用引用计数（零拷贝且不吞掉原 body）
+        let mut tap_collector = BodyBufferCollector::new(1024);
+        let tap_body = Some(payload);
+        match tap_collector.tap_chunk(tap_body.as_ref(), true) {
+            BufferResult::Completed(out) => {
+                assert_eq!(out.as_ptr(), orig_ptr, "tap_chunk 单块应零拷贝复用");
+            }
+            _ => panic!("预期返回 Completed"),
+        }
+        assert!(tap_body.is_some());
     }
 }
