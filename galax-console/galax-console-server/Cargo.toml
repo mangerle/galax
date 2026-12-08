@@ -37,7 +37,6 @@ mime_guess = { workspace = true }
 rust-embed = { workspace = true, optional = true }
 validator = { workspace = true }
 regex = { workspace = true }
-lazy_static = { workspace = true }
 parking_lot = { workspace = true }
 jsonwebtoken = { workspace = true }
 argon2 = { workspace = true }

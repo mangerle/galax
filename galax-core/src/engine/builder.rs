@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
-use galax_config::DynamicConfig;
+use galax_common::{DynamicConfig, McpServiceConfig};
 use galax_plugin::{GatewayPlugin, create_plugin};
 use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry, UpstreamTarget};
 
@@ -315,9 +315,7 @@ pub(crate) fn merge_routes(
 /// 构建期一次算好,请求匹配零分配。与 `build_mcp_registry` 一致仅收录
 /// enabled 服务,且仅收录 base_path 非空的服务——无自定义路径的服务走
 /// 默认前缀匹配降级,无需进表。
-fn build_mcp_custom_paths(
-    services: &[galax_config::McpServiceConfig],
-) -> Vec<galax_mcp::McpCustomPath> {
+fn build_mcp_custom_paths(services: &[McpServiceConfig]) -> Vec<galax_mcp::McpCustomPath> {
     services
         .iter()
         .filter(|s| s.enabled)
@@ -397,7 +395,7 @@ pub(crate) struct SelectiveRebuildParams<'a> {
     pub instance_cache: &'a PluginInstanceCache,
 }
 
-/// 按 [`ConfigEvent`](galax_config::ConfigEvent) 细粒度选择性重建 state。
+/// 按 [`ConfigEvent`](galax_common::ConfigEvent) 细粒度选择性重建 state。
 pub(crate) fn try_rebuild_state_selective(
     params: SelectiveRebuildParams<'_>,
 ) -> Result<GatewayState> {

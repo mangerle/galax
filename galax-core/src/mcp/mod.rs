@@ -107,7 +107,7 @@ impl McpProtocolAdapter {
             .services
             .get(&service_name)
             .map(|s| (s.tls, s.protocol, s.timeout.clone()))
-            .unwrap_or((false, galax_config::UpstreamProtocol::Http, None));
+            .unwrap_or((false, galax_common::UpstreamProtocol::Http, None));
         let (is_tls, protocol) = match (prefix_tls, prefix_protocol) {
             (Some(t), Some(p)) => (t, p),
             _ => (svc_tls, svc_protocol),

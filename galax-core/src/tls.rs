@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::engine::GatewayState;
-use galax_config::{CertificateConfig, DomainConfig};
+use galax_common::{CertificateConfig, DomainConfig};
 
 /// 证书上下文管理器，负责域名与 SSL 证书上下文的映射管理。
 pub struct TlsCertificateManager {

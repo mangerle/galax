@@ -11,6 +11,7 @@ repository.workspace = true
 pingora = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
+serde_yaml = { workspace = true }
 log = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

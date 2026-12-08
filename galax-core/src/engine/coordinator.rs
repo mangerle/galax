@@ -4,8 +4,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 
-use galax_common::LbPolicy;
-use galax_config::{ConfigEvent, DynamicConfig};
+use galax_common::{ConfigEvent, DynamicConfig, HealthCheckConfig, LbPolicy};
 use galax_discovery::build_discovery_client_from_config;
 
 use super::{
@@ -15,7 +14,7 @@ use super::{
 
 type LbConfigMaps = (
     HashMap<String, LbPolicy>,
-    HashMap<String, Option<galax_config::dynamic::HealthCheckConfig>>,
+    HashMap<String, Option<HealthCheckConfig>>,
 );
 
 /// 从动态配置中提取服务级负载均衡策略与健康检查配置映射。

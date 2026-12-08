@@ -8,8 +8,7 @@ use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use galax_common::{DiscoveryConfig, TimeoutConfig};
-use galax_config::DynamicConfig;
+use galax_common::{DiscoveryConfig, DynamicConfig, TimeoutConfig};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_router::RouteRegistry;
 
@@ -84,7 +83,7 @@ pub struct ControlPlane {
     pub(crate) state_mutex: Arc<tokio::sync::Mutex<()>>,
     pub(super) rebuild_fail_count: Arc<AtomicU64>,
     pub(super) ready: Arc<AtomicBool>,
-    pub config_store: Arc<RwLock<Option<Arc<dyn galax_config::ConfigStore>>>>,
+    pub config_store: Arc<RwLock<Option<Arc<dyn galax_common::ConfigStore>>>>,
     pub config_store_notify: Arc<tokio::sync::Notify>,
     pub(super) default_cert_paths: Option<(String, String)>,
     pub(crate) plugin_instance_cache: PluginInstanceCache,
@@ -205,13 +204,13 @@ impl Gateway {
     }
 
     /// 注册当前生效的动态配置
-    pub fn set_config_store(&self, store: Arc<dyn galax_config::ConfigStore>) {
+    pub fn set_config_store(&self, store: Arc<dyn galax_common::ConfigStore>) {
         *self.control.config_store.write() = Some(store);
         self.control.config_store_notify.notify_waiters();
     }
 
     /// 获取当前生效的动态配置
-    pub fn config_store(&self) -> Option<Arc<dyn galax_config::ConfigStore>> {
+    pub fn config_store(&self) -> Option<Arc<dyn galax_common::ConfigStore>> {
         self.control.config_store.read().clone()
     }
 

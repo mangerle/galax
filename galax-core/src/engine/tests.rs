@@ -3,10 +3,9 @@ use super::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use galax_common::LbPolicy;
-use galax_config::{
-    ConfigEvent, DynamicConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation, ServiceConfig,
-    UpstreamProtocol,
+use galax_common::{
+    ConfigEvent, DynamicConfig, LbPolicy, McpServiceConfig, OpenapiConfig, OpenapiLocation,
+    ServiceConfig, UpstreamProtocol,
 };
 use galax_lb::LoadBalancerRegistry;
 use galax_router::{PluginDefinition, Predicates, RouteDefinition};
@@ -752,7 +751,7 @@ async fn test_direct_dns_failure_populates_negative_cache() {
         .resolve_direct_peer(
             "nonexistent-galax-negative-cache-test.invalid:8080",
             false,
-            galax_config::UpstreamProtocol::Http,
+            UpstreamProtocol::Http,
         )
         .await
         .expect_err("无效域名解析应返回错误");

@@ -127,17 +127,18 @@ pub async fn auth_middleware(
     }
 }
 
-lazy_static::lazy_static! {
-    /// 鉴权回查因存储故障而放行(撤销检查暂时失效)的累计次数。
-    /// fail-open 是显式设计权衡,但必须可告警——存储故障期间被删除/降级的
-    /// 用户(含 admin)token 持续有效,仅有 warn 日志时运维无感知,指标
-    /// 让「故障期间放开权限」在监控上可见、可配置告警。
-    static ref AUTH_FAIL_OPEN_TOTAL: prometheus::IntCounter = prometheus::register_int_counter!(
-        "galax_console_auth_fail_open_total",
-        "鉴权回查因存储故障放行次数(撤销检查暂时失效)"
-    )
-    .expect("注册 galax_console_auth_fail_open_total 指标失败");
-}
+/// 鉴权回查因存储故障而放行(撤销检查暂时失效)的累计次数。
+/// fail-open 是显式设计权衡,但必须可告警——存储故障期间被删除/降级的
+/// 用户(含 admin)token 持续有效,仅有 warn 日志时运维无感知,指标
+/// 让「故障期间放开权限」在监控上可见、可配置告警。
+static AUTH_FAIL_OPEN_TOTAL: std::sync::LazyLock<prometheus::IntCounter> =
+    std::sync::LazyLock::new(|| {
+        prometheus::register_int_counter!(
+            "galax_console_auth_fail_open_total",
+            "鉴权回查因存储故障放行次数(撤销检查暂时失效)"
+        )
+        .expect("注册 galax_console_auth_fail_open_total 指标失败")
+    });
 
 /// 校验证书签发快照与当前用户列表是否一致（存在、角色未变、且签发时刻不早于最近改密/改角色时间）。
 fn is_user_record_valid(

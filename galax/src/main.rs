@@ -5,8 +5,9 @@ mod health_check;
 mod logging;
 mod observability;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use log::info;
+use pingora::server::configuration::ServerConf;
 use std::sync::Arc;
 
 use pingora::apps::http_app::HttpServer;
@@ -160,7 +161,12 @@ fn assemble_server(
         env!("BUILD_PROFILE").to_string(),
     );
     // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
-    let pingora_conf = config.pingora.take().unwrap_or_default();
+    let pingora_conf = match config.pingora.take() {
+        Some(val) => {
+            serde_yaml::from_value::<ServerConf>(val).context("解析 pingora 配置段失败")?
+        }
+        None => ServerConf::default(),
+    };
     let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
     // 先于 bootstrap 预绑定探测:端口被占用时在此 fail-fast,而非被 pingora 静默吞掉。
     preflight_bind_check(&config)?;
@@ -195,7 +201,7 @@ fn main() -> Result<()> {
         .conf
         .clone()
         .unwrap_or_else(|| "gateway.yaml".to_string());
-    let config = GatewayConfig::load_from_opt(&opt)?;
+    let config = GatewayConfig::load_from_path(&config_path)?;
     //    按 config.log 构建 tracing subscriber,经 LogTracer 桥接 `log` facade
     //    (Pingora 与现有代码的 `log::` 宏统一接入,同一套 filter)。全局 subscriber 仅可安装一次。
     logging::init_logger(&config.log)?;

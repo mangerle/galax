@@ -87,7 +87,12 @@ impl SystemInfo {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let pingora_threads = config.pingora.as_ref().map(|p| p.threads);
+        let pingora_threads = config
+            .pingora
+            .as_ref()
+            .and_then(|v| v.get("threads"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
         let (dynamic_config_type, dynamic_config_detail) = match &config.dynamic_config {
             galax_config::DynamicConfigSpec::File { path } => ("File".to_string(), path.clone()),
             galax_config::DynamicConfigSpec::Nacos {

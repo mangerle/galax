@@ -407,7 +407,9 @@ pub struct GatewayConfig {
     #[serde(default = "GatewayConfig::default_background_threads")]
     pub background_threads: usize,
     pub dynamic_config: DynamicConfigSpec,
-    pub pingora: Option<pingora::server::configuration::ServerConf>,
+    /// Pingora 底层服务配置段，保留为通用 YAML 值，由二进制入口 `galax` 解析为 `ServerConf`，
+    /// 避免配置库反向依赖 Pingora 运行时。
+    pub pingora: Option<serde_yaml::Value>,
     #[serde(default)]
     pub timeout: TimeoutConfig,
     #[serde(default)]

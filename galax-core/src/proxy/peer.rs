@@ -8,7 +8,7 @@ use log::{debug, error};
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
-use galax_common::TimeoutConfig;
+use galax_common::{TimeoutConfig, UpstreamProtocol};
 use galax_plugin::GatewayCtx;
 use galax_router::{Route, UpstreamTarget};
 
@@ -63,8 +63,8 @@ impl ProxyEngine {
         ctx: &mut GatewayCtx,
         service_name: &str,
         is_tls: bool,
-        protocol: galax_config::UpstreamProtocol,
-    ) -> pingora::Result<(String, u16, String, galax_config::UpstreamProtocol)> {
+        protocol: UpstreamProtocol,
+    ) -> pingora::Result<(String, u16, String, UpstreamProtocol)> {
         let lb = if let Some(cached) = self.lb_handles.load().get(service_name).cloned() {
             cached
         } else {
@@ -159,8 +159,8 @@ impl ProxyEngine {
         &self,
         host: &str,
         is_tls: bool,
-        protocol: galax_config::UpstreamProtocol,
-    ) -> pingora::Result<(String, u16, String, galax_config::UpstreamProtocol)> {
+        protocol: UpstreamProtocol,
+    ) -> pingora::Result<(String, u16, String, UpstreamProtocol)> {
         let default_port: u16 = if is_tls { 443 } else { 80 };
 
         let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
@@ -270,7 +270,7 @@ impl ProxyEngine {
     pub(crate) fn apply_peer_options(
         &self,
         peer: &mut HttpPeer,
-        protocol: galax_config::UpstreamProtocol,
+        protocol: UpstreamProtocol,
         route: &Route,
     ) {
         let dynamic_config = self.base_config.load();
@@ -296,7 +296,7 @@ impl ProxyEngine {
     pub(crate) fn apply_mcp_peer_options(
         &self,
         peer: &mut HttpPeer,
-        protocol: galax_config::UpstreamProtocol,
+        protocol: UpstreamProtocol,
         service_timeout: Option<&TimeoutConfig>,
     ) {
         self.apply_peer_timeouts(peer, protocol, None, service_timeout, false);
@@ -309,12 +309,12 @@ impl ProxyEngine {
     fn apply_peer_timeouts(
         &self,
         peer: &mut HttpPeer,
-        protocol: galax_config::UpstreamProtocol,
+        protocol: UpstreamProtocol,
         route_timeout: Option<&TimeoutConfig>,
         service_timeout: Option<&TimeoutConfig>,
         is_ws: bool,
     ) {
-        if protocol == galax_config::UpstreamProtocol::Http2 {
+        if protocol == UpstreamProtocol::Http2 {
             peer.options.alpn = pingora::protocols::tls::ALPN::H2;
         }
 

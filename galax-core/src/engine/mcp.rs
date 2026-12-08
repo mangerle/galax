@@ -1,58 +1,107 @@
-use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::redirect::Policy;
 use url::Url;
+
+use galax_common::{DynamicConfig, McpServiceConfig, OpenapiLocation};
+use galax_mcp::{McpRegistry, McpServiceRuntime, openapi};
 
 use super::Gateway;
 
-/// 锁外预取所有 MCP 服务的远程 OpenAPI 规范(拉取 + 解析),供持锁构建消费。
+/// 远程/本地 OpenAPI 规范大小上限（8MB），防止误配超大文件触发 OOM。
+const MAX_OPENAPI_BYTES: usize = 8 * 1024 * 1024;
+
+/// 抗 DNS Rebinding TOCTOU 与 SSRF 的自定义异步 DNS 解析器。
 ///
-/// 若不预取,`build_mcp_registry` 会在网关状态重建(持 state_mutex)期间同步
-/// 拉取远程规范——单源超时最长 30s,多源串行 N×30s,期间全部配置事件与
-/// 服务发现更新在锁上排队。预取在持锁前并发执行(spawn_blocking 中完成
-/// 拉取与解析,不阻塞 async worker),锁内构建直接消费结果,零网络等待。
-/// 返回 service_id -> 结果;拉取/解析失败保留 Err,构建侧按原语义降级为
-/// 空工具表并告警(与未预取路径一致)。
+/// 在 `reqwest::Client` 实际建连前执行 `tokio::net::lookup_host`，对解析出的每个 IP
+/// 执行私有/环回/链路本地/元数据网段拦截，使连接层直接使用同一批已校验地址。
+struct SsrfSafeResolver;
+
+impl Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if host.eq_ignore_ascii_case("localhost") {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("禁止访问 localhost: {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut verified: Vec<SocketAddr> = Vec::new();
+            for addr in addrs {
+                if is_private_or_restricted_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "域名 [{host}] 解析到受限私有/环回/元数据 IP [{}]",
+                            addr.ip()
+                        ),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                verified.push(addr);
+            }
+            if verified.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("域名 [{host}] 未解析到可用 IP 地址"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(verified.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// 全局单例异步 OpenAPI 拉取客户端（复用连接池与 DNS 缓存，禁用重定向防 SSRF 绕过）。
+static OPENAPI_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeResolver))
+        .build()
+        .expect("构建全局 OpenAPI reqwest 客户端失败")
+});
+
+/// 锁外异步预取所有已启用 MCP 服务的远程 OpenAPI 规范（拉取 + 解析），供持锁构建消费。
+///
+/// 避免在持有 `state_mutex` 期间串行等待网络 I/O（N×30s），
+/// 拉取失败保留 `Err`，由 `build_mcp_registry` 按原语义告警并降级为空工具表。
 pub(crate) async fn prefetch_mcp_openapi(
-    config: &galax_config::DynamicConfig,
-) -> HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>, String>> {
+    config: &DynamicConfig,
+) -> HashMap<String, Result<Vec<openapi::ParsedToolPair>, String>> {
     let mut result = HashMap::new();
     let mut set = tokio::task::JoinSet::new();
     for svc in &config.mcp_services {
         if !svc.enabled {
             continue;
         }
-        if let galax_config::OpenapiLocation::Remote {
-            url,
-            refresh_interval,
-        } = &svc.openapi.source
-        {
+        if let OpenapiLocation::Remote { url, .. } = &svc.openapi.source {
             let id = svc.id.clone();
             let url = url.clone();
-            let refresh_interval = *refresh_interval;
             let include = svc.openapi.include.clone();
             let exclude = svc.openapi.exclude.clone();
             set.spawn(async move {
-                let location = galax_config::OpenapiLocation::Remote {
-                    url,
-                    refresh_interval,
-                };
-                // 错误统一转 String:预取结果需整体 Clone 供缓存复用
-                // (anyhow::Error 不可 Clone,见 PrefetchedOpenapi 别名注释)。
-                let outcome = tokio::task::spawn_blocking(move || {
-                    load_openapi_content(&location).and_then(|content| {
-                        galax_mcp::openapi::parse_openapi(&content, &include, &exclude)
+                let outcome = match fetch_remote_openapi(&url).await {
+                    Ok(content) => tokio::task::spawn_blocking(move || {
+                        openapi::parse_openapi(&content, &include, &exclude)
                     })
-                })
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("预取任务 join 失败: {e}")));
-                let outcome = outcome.map_err(|e| format!("{e:?}"));
-                (id, outcome)
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("解析任务 join 失败: {e}"))),
+                    Err(e) => Err(e),
+                };
+                (id, outcome.map_err(|e| format!("{e:?}")))
             });
         }
     }
@@ -64,47 +113,29 @@ pub(crate) async fn prefetch_mcp_openapi(
     result
 }
 
-/// 从 mcp_services 配置构建 MCP 服务注册表(工具表 + 关联上游)。
+/// 从 `mcp_services` 配置构建 MCP 服务注册表（工具表 + 关联上游）。
 ///
-/// `prefetched` 为锁外预取的远程规范解析结果(service_id -> 结果):
-/// Remote 源优先消费预取结果(未预取时现场拉取,如初始构建);
-/// Local/Inline 源始终现场加载(本地读,开销可忽略)。
+/// `Remote` 源仅消费锁外预取结果，绝不在同步持锁构建期发起网络请求。
 pub(crate) fn build_mcp_registry(
-    services: &[galax_config::McpServiceConfig],
-    prefetched: &HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>, String>>,
-) -> Result<galax_mcp::McpRegistry> {
+    services: &[McpServiceConfig],
+    prefetched: &HashMap<String, Result<Vec<openapi::ParsedToolPair>, String>>,
+) -> Result<McpRegistry> {
     let mut runtimes = Vec::with_capacity(services.len());
     for svc in services {
         if !svc.enabled {
             continue;
         }
-        let is_remote = matches!(
-            svc.openapi.source,
-            galax_config::OpenapiLocation::Remote { .. }
-        );
-        let pairs = if is_remote {
-            match prefetched.get(&svc.id) {
-                Some(entry) => match entry {
-                    Ok(p) => Ok(p.clone()),
-                    Err(e) => Err(anyhow::anyhow!("预取失败: {e}")),
-                },
-                // 未预取(如初始构建):按原路径现场拉取 + 解析
-                None => load_openapi_content(&svc.openapi.source).and_then(|content| {
-                    galax_mcp::openapi::parse_openapi(
-                        &content,
-                        &svc.openapi.include,
-                        &svc.openapi.exclude,
-                    )
-                }),
-            }
-        } else {
-            load_openapi_content(&svc.openapi.source).and_then(|content| {
-                galax_mcp::openapi::parse_openapi(
-                    &content,
-                    &svc.openapi.include,
-                    &svc.openapi.exclude,
-                )
-            })
+        let pairs = match &svc.openapi.source {
+            OpenapiLocation::Remote { .. } => match prefetched.get(&svc.id) {
+                Some(Ok(p)) => Ok(p.clone()),
+                Some(Err(e)) => Err(anyhow::anyhow!("预取失败: {e}")),
+                None => Err(anyhow::anyhow!(
+                    "远程 OpenAPI 尚未预取，将由后台刷新任务拉取"
+                )),
+            },
+            local_or_inline => load_local_or_inline_openapi(local_or_inline).and_then(|content| {
+                openapi::parse_openapi(&content, &svc.openapi.include, &svc.openapi.exclude)
+            }),
         };
         let pairs = match pairs {
             Ok(p) => p,
@@ -116,105 +147,73 @@ pub(crate) fn build_mcp_registry(
                 vec![]
             }
         };
-        // 保留原始 upstream 字符串(含 lbs:// / lb:h2:// 等 scheme 前缀):
-        // 数据面 peer.rs 用 UpstreamTarget::parse 解析前缀决定 TLS/协议,且
-        // scheme 前缀优先于 services 段配置。构建期剥前缀会使 lbs:// 的显式
-        // TLS 声明永远无法到达解析逻辑(peer.rs 前缀分支成死代码),静默降级明文。
-        let upstream = svc.upstream.clone();
-        runtimes.push(Arc::new(galax_mcp::McpServiceRuntime::new(
+        // 保留原始 upstream 字符串(含 lbs:// / lb:h2:// 等 scheme 前缀)供数据面解析 TLS/协议
+        runtimes.push(Arc::new(McpServiceRuntime::new(
             svc.id.clone(),
             svc.enabled,
-            upstream,
+            svc.upstream.clone(),
             pairs,
         )));
     }
-    Ok(galax_mcp::McpRegistry::new(runtimes))
+    Ok(McpRegistry::new(runtimes))
 }
 
-/// 加载 OpenAPI 规范内容:本地文件直接读取,远程 URL 同步拉取,或内联文本。
-pub(crate) fn load_openapi_content(source: &galax_config::OpenapiLocation) -> Result<String> {
-    use galax_config::OpenapiLocation;
+/// 加载本地文件或内联 OpenAPI 文本（仅处理非远程源）。
+fn load_local_or_inline_openapi(source: &OpenapiLocation) -> Result<String> {
     match source {
         OpenapiLocation::Local { path } => {
-            // 与远程源一致的大小上限:防止误配超大文件直接 OOM
-            const MAX_LOCAL_OPENAPI_BYTES: u64 = 8 * 1024 * 1024;
             let metadata = fs::metadata(path)
                 .with_context(|| format!("读取本地 OpenAPI 文件元数据失败: {path}"))?;
-            if metadata.len() > MAX_LOCAL_OPENAPI_BYTES {
+            if metadata.len() > MAX_OPENAPI_BYTES as u64 {
                 bail!(
                     "本地 OpenAPI 文件大小 {} 字节超出 {} 字节上限 [{path}]",
                     metadata.len(),
-                    MAX_LOCAL_OPENAPI_BYTES
+                    MAX_OPENAPI_BYTES
                 );
             }
             fs::read_to_string(path).with_context(|| format!("读取本地 OpenAPI 文件失败: {path}"))
         }
         OpenapiLocation::Inline { content } => Ok(content.clone()),
-        OpenapiLocation::Remote { url, .. } => {
-            // SSRF 安全防护 (§3.18):阻断私有网段/环回/链路本地 IP 与域名绕过，并提取已校验的 IP 列表
-            let validated_addrs = validate_remote_url_ssrf(url)?;
-            let url_clone = url.clone();
-            let fetch = move || {
-                let config = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(30)))
-                    // 禁止跟随重定向:validate_remote_url_ssrf 只校验初始 URL 的 IP,
-                    // 若放行重定向,响应可被引到任意内网/元数据地址,绕过 SSRF 防护。
-                    .max_redirects(0)
-                    .build();
-                let agent = ureq::Agent::with_parts(
-                    config,
-                    ureq::unversioned::transport::DefaultConnector::default(),
-                    PinnedResolver {
-                        addrs: validated_addrs,
-                    },
-                );
-                let resp = agent
-                    .get(&url_clone)
-                    .call()
-                    .map_err(|e| anyhow::anyhow!("拉取远程 OpenAPI 失败 [{url_clone}]: {e}"))?;
-                use std::io::Read;
-                let mut reader = resp.into_body().into_reader().take(8 * 1024 * 1024 + 1);
-                let mut content = String::new();
-                reader
-                    .read_to_string(&mut content)
-                    .map_err(|e| anyhow::anyhow!("读取远程 OpenAPI 响应失败: {e}"))?;
-                if content.len() > 8 * 1024 * 1024 {
-                    bail!("远程 OpenAPI 规范大小超出 8MB 上限 [{url_clone}]");
-                }
-                Ok(content)
-            };
-
-            fetch()
-        }
+        OpenapiLocation::Remote { .. } => bail!("内部错误: 远程 OpenAPI 源必须走异步拉取路径"),
     }
 }
 
-/// 绑定已通过 SSRF 校验的固定 SocketAddr 列表的解析器，杜绝 DNS Rebinding TOCTOU 绕过
-#[derive(Debug)]
-struct PinnedResolver {
-    addrs: Vec<std::net::SocketAddr>,
-}
+/// 异步拉取远程 OpenAPI 规范（带 SSRF 前置校验、禁用重定向与 8MB 流式上限）。
+async fn fetch_remote_openapi(url: &str) -> Result<String> {
+    validate_remote_url_ssrf(url)?;
+    let mut resp = OPENAPI_HTTP_CLIENT
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("拉取远程 OpenAPI 失败 [{url}]: {e}"))?
+        .error_for_status()
+        .map_err(|e| anyhow::anyhow!("远程 OpenAPI 返回错误状态 [{url}]: {e}"))?;
 
-impl ureq::unversioned::resolver::Resolver for PinnedResolver {
-    fn resolve(
-        &self,
-        _uri: &http::Uri,
-        _config: &ureq::config::Config,
-        _timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        let mut resolved = self.empty();
-        for addr in &self.addrs {
-            resolved.push(*addr);
-        }
-        if resolved.is_empty() {
-            return Err(ureq::Error::HostNotFound);
-        }
-        Ok(resolved)
+    if let Some(len) = resp.content_length()
+        && len > MAX_OPENAPI_BYTES as u64
+    {
+        bail!("远程 OpenAPI 规范大小 {len} 超出 8MB 上限 [{url}]");
     }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow::anyhow!("流式读取远程 OpenAPI 响应失败 [{url}]: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_OPENAPI_BYTES {
+            bail!("远程 OpenAPI 规范大小超出 8MB 上限 [{url}]");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| anyhow::anyhow!("远程 OpenAPI 响应非合法 UTF-8 [{url}]: {e}"))
 }
 
-/// SSRF 安全防护:校验远程 OpenAPI URL，阻断环回、私有网段、链路本地及元数据 IP (§3.18)，并返回通过校验的 SocketAddr 列表。
-pub(crate) fn validate_remote_url_ssrf(url_str: &str) -> Result<Vec<std::net::SocketAddr>> {
+/// SSRF 安全前置校验:校验 URL scheme（仅 http/https）、禁止 `localhost` 及私有/环回/保留 IP 字面量。
+///
+/// 域名场景的实际 IP 校验在 [`SsrfSafeResolver`] 建连前同步触发，杜绝 DNS Rebinding TOCTOU。
+pub(crate) fn validate_remote_url_ssrf(url_str: &str) -> Result<()> {
     let parsed =
         Url::parse(url_str).with_context(|| format!("无效的远程 OpenAPI URL: {url_str}"))?;
     let scheme = parsed.scheme();
@@ -226,42 +225,18 @@ pub(crate) fn validate_remote_url_ssrf(url_str: &str) -> Result<Vec<std::net::So
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("远程 OpenAPI URL 缺少 Host: {url_str}"))?;
 
-    // 显式拒绝 localhost
     if host_str.eq_ignore_ascii_case("localhost") {
         bail!("远程 OpenAPI URL [{url_str}] 包含被禁止的主机名 localhost");
     }
 
-    let port = parsed.port_or_known_default().unwrap_or(80);
-
-    // 若 Host 能直接解析为 IpAddr
-    if let Ok(ip) = host_str.parse::<IpAddr>() {
-        if is_private_or_restricted_ip(ip) {
-            bail!("远程 OpenAPI URL [{url_str}] 包含被禁止的私有/环回/元数据 IP [{ip}]");
-        }
-        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    let host_unbracketed = host_str.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>()
+        && is_private_or_restricted_ip(ip)
+    {
+        bail!("远程 OpenAPI URL [{url_str}] 包含被禁止的私有/环回/元数据 IP [{ip}]");
     }
 
-    // 域名场景:通过 DNS 解析域名对应的 IP 列表并逐一查验
-    let socket_addr_str = format!("{host_str}:{port}");
-    let mut verified = Vec::new();
-    let addrs = socket_addr_str
-        .to_socket_addrs()
-        .with_context(|| format!("解析远程 OpenAPI 域名失败: {host_str}"))?;
-    for addr in addrs {
-        let ip = addr.ip();
-        if is_private_or_restricted_ip(ip) {
-            bail!(
-                "远程 OpenAPI URL [{url_str}] 域名 [{host_str}] 解析到的 IP [{ip}] 属于私有/环回/元数据网段"
-            );
-        }
-        verified.push(addr);
-    }
-
-    if verified.is_empty() {
-        bail!("远程 OpenAPI URL [{url_str}] 域名 [{host_str}] 未解析到任何 IP 地址");
-    }
-
-    Ok(verified)
+    Ok(())
 }
 
 pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
@@ -274,11 +249,8 @@ pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
                 || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
                 || octets[0] == 0
                 || ipv4.is_broadcast()
-                // 198.18.0.0/15:基准测试网段(可被内网使用,常被 SSRF 防护遗漏)
                 || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
-                // 192.0.0.0/24:IETF 协议保留段
                 || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-                // 240.0.0.0/4:保留段(未来使用)
                 || (octets[0] & 0xf0) == 0xf0
         }
         IpAddr::V6(ipv6) => {
@@ -290,17 +262,13 @@ pub(crate) fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
                 || ipv6.is_unspecified()
                 || (octets[0] & 0xfe) == 0xfc
                 || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
-                // 2002::/16:6to4 隧道,可封装任意 IPv4 到达内网
                 || (octets[0] == 0x20 && octets[1] == 0x02)
-                // 2001::/32:Teredo 隧道,同样可绕过网段限制
                 || (octets[0] == 0x20 && octets[1] == 0x01)
         }
     }
 }
 
 /// 在途标记守卫:进入即持有,任务结束(含所有提前 return 路径)自动移除。
-/// 若提前退出不移除,刷新循环对该服务 id 的 insert 永远返回 false,
-/// 该服务的定时刷新将永久停摆。
 struct InflightGuard<'a>(&'a Mutex<HashSet<String>>, &'a str);
 
 impl Drop for InflightGuard<'_> {
@@ -310,15 +278,6 @@ impl Drop for InflightGuard<'_> {
 }
 
 /// 拉取/解析失败后的重试调度:把下次到期时刻设为 `now + min(refresh_interval, 60s)`。
-///
-/// 不移除到期时刻:移除会让永久不可达源每 5s tick 拉一次(每 5s 一条 error
-/// 日志 + 每 5s 一次最长 30s 的超时拉取),与配置的刷新间隔语义完全背离;
-/// 也不等满整个 refresh_interval:大间隔(如 3600s)下瞬时故障恢复要等 1 小时。
-///
-/// 直接记录「下次到期时刻」而非反推「上次刷新时刻」:旧实现用
-/// `now - (interval - retry_delay)` 反推,进程刚启动(uptime < 该差值)时
-/// checked_sub 下溢回退 `now`,重试被推迟到等满整个 interval——
-/// 启动窗口内瞬时故障恢复慢一拍,与「故障恢复快一拍」的设计意图相悖。
 fn record_failure_retry(shared: &RefreshSharedState, service_id: &str, interval: Duration) {
     let retry_delay = interval.min(Duration::from_secs(60));
     let due = Instant::now() + retry_delay;
@@ -328,20 +287,12 @@ fn record_failure_retry(shared: &RefreshSharedState, service_id: &str, interval:
         .insert(service_id.to_string(), due);
 }
 
-/// 刷新服务的共享状态:在途集合 + 下次到期时刻。
-/// 循环 tick 与拉取任务共享(Arc clone),到期时刻在拉取**完成时**置位。
 #[derive(Clone)]
 struct RefreshSharedState {
     inflight: Arc<Mutex<HashSet<String>>>,
     next_due_times: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
-/// 定时拉取并解析单个 MCP 服务的远程 OpenAPI 规范,成功则热更新工具表。
-///
-/// 拉取在 `spawn_blocking` 中进行(ureq 是同步客户端),解析与更新回到 async 上下文。
-/// 任一步失败仅记录日志,不影响其他服务或下一轮刷新。
-/// 刷新时间戳在**完成时**置位(成功)或移除(失败):失败后下一轮 tick 立即重试,
-/// 而非等满整个 refresh_interval(启动风暴与故障恢复兼顾)。
 struct RefreshOneParams {
     gateway: Arc<Gateway>,
     shared: RefreshSharedState,
@@ -367,17 +318,12 @@ async fn refresh_one_service(params: RefreshOneParams) {
         service_id,
         url
     );
-    // 在途标记:所有退出路径(成功/失败/配置已变)经 guard 自动移除
     let _inflight_guard = InflightGuard(&shared.inflight, &service_id);
     let interval = Duration::from_secs(refresh_interval);
-    let location = galax_config::OpenapiLocation::Remote {
-        url: url.clone(),
-        refresh_interval,
-    };
-    let fetch_result = tokio::task::spawn_blocking(move || load_openapi_content(&location)).await;
-    let content = match fetch_result {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
+
+    let content = match fetch_remote_openapi(&url).await {
+        Ok(c) => c,
+        Err(e) => {
             log::error!(
                 "定时拉取远程 MCP 服务 [{}] OpenAPI 规范失败: {:?}",
                 service_id,
@@ -386,71 +332,70 @@ async fn refresh_one_service(params: RefreshOneParams) {
             record_failure_retry(&shared, &service_id, interval);
             return;
         }
-        Err(e) => {
-            log::error!("定时拉取任务 spawn_blocking 失败 [{}]: {:?}", service_id, e);
-            record_failure_retry(&shared, &service_id, interval);
-            return;
-        }
     };
-    match galax_mcp::openapi::parse_openapi(&content, &include, &exclude) {
-        Ok(tools) => {
-            // 版本校验:拉取期间配置可能已更新(URL/include/exclude 变更),
-            // 旧 URL 解析出的工具表不得覆盖新配置(对照 apply_discovery_source_events 的
-            // 「构建期间配置已变则丢弃」模式)。
-            let current = gateway.base_config.load();
-            let still_current = current
-                .mcp_services
-                .iter()
-                .find(|s| s.id == service_id)
-                .map(|s| {
-                    matches!(
-                        &s.openapi.source,
-                        galax_config::OpenapiLocation::Remote {
-                            url: cur_url, ..
-                        } if cur_url == &url
-                    ) && s.openapi.include == include
-                        && s.openapi.exclude == exclude
-                })
-                .unwrap_or(false);
-            drop(current);
-            if !still_current {
-                log::info!(
-                    "MCP 服务 [{}] 的 OpenAPI 配置在刷新期间已变更,丢弃旧内容解析结果",
-                    service_id
-                );
-                // 配置已变:移除到期时刻,让新配置按自身节奏重新调度
-                shared.next_due_times.lock().remove(&service_id);
-                return;
-            }
-            log::info!("拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范", service_id);
-            if gateway.update_mcp_service_tools(&service_id, tools) {
-                // 成功:下次到期时刻 = now + interval,到期后再拉
-                shared
-                    .next_due_times
-                    .lock()
-                    .insert(service_id.clone(), Instant::now() + interval);
-            }
-            // 更新被跳过(拿不到 state_mutex/服务已删除):不记录到期时刻,
-            // 下轮 tick 视为到期立即重试,避免热更新窗口内的刷新丢失。
-        }
-        Err(e) => {
+
+    let include_for_parse = include.clone();
+    let exclude_for_parse = exclude.clone();
+    let parsed = tokio::task::spawn_blocking(move || {
+        openapi::parse_openapi(&content, &include_for_parse, &exclude_for_parse)
+    })
+    .await;
+
+    let tools = match parsed {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
             log::error!(
                 "定时刷新解析 MCP 服务 [{}] OpenAPI 失败: {:?}",
                 service_id,
                 e
             );
-            // 解析失败同视为失败
             record_failure_retry(&shared, &service_id, interval);
+            return;
         }
+        Err(e) => {
+            log::error!("定时刷新解析任务异常 [{}]: {:?}", service_id, e);
+            record_failure_retry(&shared, &service_id, interval);
+            return;
+        }
+    };
+
+    let current = gateway.base_config.load();
+    let still_current = current
+        .mcp_services
+        .iter()
+        .find(|s| s.id == service_id)
+        .map(|s| {
+            matches!(
+                &s.openapi.source,
+                OpenapiLocation::Remote { url: cur_url, .. } if cur_url == &url
+            ) && s.openapi.include == include
+                && s.openapi.exclude == exclude
+        })
+        .unwrap_or(false);
+    drop(current);
+
+    if !still_current {
+        log::info!(
+            "MCP 服务 [{}] 的 OpenAPI 配置在刷新期间已变更,丢弃旧内容解析结果",
+            service_id
+        );
+        shared.next_due_times.lock().remove(&service_id);
+        return;
     }
-    // 在途标记由 InflightGuard drop 自动移除,允许下轮(interval 到期后)再次拉取
+
+    log::info!("拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范", service_id);
+    if gateway.update_mcp_service_tools(&service_id, tools) {
+        shared
+            .next_due_times
+            .lock()
+            .insert(service_id.clone(), Instant::now() + interval);
+    }
 }
 
 /// MCP 远程 OpenAPI 定时刷新后台循环：由控制面 `JoinSet` 托管，监听 `gateway.shutdown_token()` 优雅退出。
 pub async fn run_mcp_refresh_loop(gateway: Arc<Gateway>) {
     log::info!("MCP 远程 OpenAPI 定时刷新后台任务已启动");
 
-    use std::time::{Duration, Instant};
     let shared = RefreshSharedState {
         inflight: Arc::new(Mutex::new(HashSet::new())),
         next_due_times: Arc::new(Mutex::new(HashMap::new())),
@@ -480,7 +425,7 @@ pub async fn run_mcp_refresh_loop(gateway: Arc<Gateway>) {
                     if !svc.enabled {
                         continue;
                     }
-                    if let galax_config::OpenapiLocation::Remote {
+                    if let OpenapiLocation::Remote {
                         url,
                         refresh_interval,
                     } = &svc.openapi.source
