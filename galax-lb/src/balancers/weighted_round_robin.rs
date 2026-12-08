@@ -40,42 +40,16 @@ impl WeightedRoundRobinBalancer {
             index: new_random_state(),
         }
     }
-}
 
-impl Default for WeightedRoundRobinBalancer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LoadBalancer for WeightedRoundRobinBalancer {
-    fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
-        if instances.is_empty() {
-            return None;
-        }
-
-        let state = self.state.load();
-        // 实例集变化检测:SWRR 状态按索引对齐,增删与顺序变化都须重建。
-        // 比较为 O(N) 字符串比较,与旧实现每实例 HashMap 哈希的开销同级;
-        // 稳定实例集(绝大多数请求)下比较全中,零重建。
-        let unchanged = state.instance_ids.len() == instances.len()
-            && state
-                .instance_ids
-                .iter()
-                .zip(instances.iter())
-                .all(|(id, inst)| id == &inst.instance_id);
-        if !unchanged {
-            // 重建:全新零余额状态(实例集变化后旧余额不再有意义,重置更公平;
-            // 重建的并发竞态安全:多线程同时重建时最后一次 store 生效,结果一致)
-            let new_state = Arc::new(WeightState {
-                weights: instances.iter().map(|_| AtomicI64::new(0)).collect(),
-                instance_ids: instances.iter().map(|i| i.instance_id.clone()).collect(),
-            });
-            self.state.store(new_state);
-            // 用新状态重试一次(深度 1:实例集变化是低频事件)
-            return self.choose(instances);
-        }
-
+    /// 基于给定的 `WeightState` 快照执行一轮平滑加权轮询选择。
+    ///
+    /// 提取为独立方法以便在状态表重建后直接复用局部 `Arc` 完成选择，
+    /// 彻底避免递归调用 `choose` 在多候选子集并发场景下引发的栈溢出风险。
+    fn select_with_state(
+        &self,
+        state: &WeightState,
+        instances: &[Arc<ServiceInstance>],
+    ) -> Option<Arc<ServiceInstance>> {
         let mut total_weight = 0i64;
         let mut best: Option<usize> = None;
         let mut best_weight = i64::MIN;
@@ -103,6 +77,44 @@ impl LoadBalancer for WeightedRoundRobinBalancer {
         let idx = best.expect("实例列表非空时 best 必被至少一个实例命中");
         state.weights[idx].fetch_sub(total_weight, Ordering::Relaxed);
         Some(instances[idx].clone())
+    }
+}
+
+impl Default for WeightedRoundRobinBalancer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoadBalancer for WeightedRoundRobinBalancer {
+    fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
+        if instances.is_empty() {
+            return None;
+        }
+
+        let state = self.state.load();
+        // 实例集变化检测:SWRR 状态按索引对齐,增删与顺序变化都须重建。
+        // 比较为 O(N) 字符串比较,与旧实现每实例 HashMap 哈希的开销同级;
+        // 稳定实例集(绝大多数请求)下比较全中,零重建。
+        let unchanged = state.instance_ids.len() == instances.len()
+            && state
+                .instance_ids
+                .iter()
+                .zip(instances.iter())
+                .all(|(id, inst)| id == &inst.instance_id);
+        if unchanged {
+            return self.select_with_state(&state, instances);
+        }
+
+        // 重建:全新零余额状态(实例集变化后旧余额不再有意义,重置更公平)。
+        // 严禁在此处递归调用 self.choose:若上游同时存在多个过滤子集(如灰度/泳道),
+        // 并发线程交替覆写 state 会导致无限递归栈溢出。直接使用局部 new_state 完成本轮选择。
+        let new_state = Arc::new(WeightState {
+            weights: instances.iter().map(|_| AtomicI64::new(0)).collect(),
+            instance_ids: instances.iter().map(|i| i.instance_id.clone()).collect(),
+        });
+        self.state.store(Arc::clone(&new_state));
+        self.select_with_state(&new_state, instances)
     }
 }
 
@@ -196,5 +208,40 @@ mod tests {
             (2.4..=3.6).contains(&ratio),
             "权重 3:1 的选次比应接近 3,实际 {ratio} (a={a_count}, b={b_count})"
         );
+    }
+
+    #[test]
+    fn test_concurrent_disjoint_subsets_no_stack_overflow() {
+        // 回归:多路由/泳道过滤产生不同候选子集并发调用 choose 时,不得递归重入导致栈溢出。
+        let lb = Arc::new(WeightedRoundRobinBalancer::new());
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let lb = Arc::clone(&lb);
+                std::thread::spawn(move || {
+                    let subset = if tid % 2 == 0 {
+                        vec![instance("a"), instance("b")]
+                    } else {
+                        vec![instance("b"), instance("c")]
+                    };
+                    for _ in 0..5000 {
+                        let picked = lb.choose(&subset).expect("非空子集应返回实例");
+                        if tid % 2 == 0 {
+                            assert!(
+                                picked.instance_id == "a" || picked.instance_id == "b",
+                                "应仅返回子集 A 实例"
+                            );
+                        } else {
+                            assert!(
+                                picked.instance_id == "b" || picked.instance_id == "c",
+                                "应仅返回子集 B 实例"
+                            );
+                        }
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("并发测试线程不应 panic 或栈溢出");
+        }
     }
 }
