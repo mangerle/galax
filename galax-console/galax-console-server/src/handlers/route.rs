@@ -40,7 +40,10 @@ pub async fn create_route(
         .config_store
         .modify_all(Box::new(move |config| {
             if config.routes.iter().any(|r| r.id == route_def.id) {
-                anyhow::bail!(ConflictErr(format!("路由名称 [{}] 已存在", route_def.id)));
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "路由名称 [{}] 已存在",
+                    route_def.id
+                )));
             }
             config.routes.push(route_def);
             Ok(())
@@ -120,7 +123,10 @@ pub async fn delete_route(
             let before = config.routes.len();
             config.routes.retain(|r| r.id != route_id);
             if config.routes.len() == before {
-                anyhow::bail!(NotFoundErr(format!("未找到要删除的路由: {}", route_id)));
+                anyhow::bail!(StoreError::NotFound(format!(
+                    "未找到要删除的路由: {}",
+                    route_id
+                )));
             }
             Ok(())
         }))

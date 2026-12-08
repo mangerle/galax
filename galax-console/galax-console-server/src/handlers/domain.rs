@@ -68,7 +68,10 @@ pub async fn create_domain(
         .modify_all(Box::new(move |config| {
             if let Some(cert_id) = &domain.certificate_id {
                 if !config.certificates.iter().any(|c| &c.id == cert_id) {
-                    anyhow::bail!(ValidationErr(format!("关联证书 [{}] 不存在", cert_id)));
+                    anyhow::bail!(StoreError::Validation(format!(
+                        "关联证书 [{}] 不存在",
+                        cert_id
+                    )));
                 }
             }
             // 存在就更新，不存在就插入(upsert 语义)

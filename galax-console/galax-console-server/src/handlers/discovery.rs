@@ -58,7 +58,10 @@ pub async fn toggle_discovery_source(
             {
                 Some(s) => s,
                 None => {
-                    anyhow::bail!(NotFoundErr(format!("未找到要修改的发现源: {}", source_id)));
+                    anyhow::bail!(StoreError::NotFound(format!(
+                        "未找到要修改的发现源: {}",
+                        source_id
+                    )));
                 }
             };
             src.set_enabled(payload.enabled);
@@ -98,7 +101,10 @@ pub async fn create_discovery_source(
                 .iter()
                 .any(|s| s.id() == payload.id())
             {
-                anyhow::bail!(ConflictErr(format!("发现源 ID [{}] 已存在", payload.id())));
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "发现源 ID [{}] 已存在",
+                    payload.id()
+                )));
             }
             config.discovery_sources.push(payload);
             Ok(())
@@ -136,7 +142,10 @@ pub async fn update_discovery_source(
             {
                 Some(i) => i,
                 None => {
-                    anyhow::bail!(NotFoundErr(format!("未找到要修改的发现源: {}", source_id)));
+                    anyhow::bail!(StoreError::NotFound(format!(
+                        "未找到要修改的发现源: {}",
+                        source_id
+                    )));
                 }
             };
             if payload.id() != source_id.as_str()
@@ -145,7 +154,10 @@ pub async fn update_discovery_source(
                     .iter()
                     .any(|s| s.id() == payload.id())
             {
-                anyhow::bail!(ConflictErr(format!("发现源 ID [{}] 已存在", payload.id())));
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "发现源 ID [{}] 已存在",
+                    payload.id()
+                )));
             }
             // 密码哨兵:委托领域模型识别并保留原密码(Nacos / Eureka),防止真实口令被覆盖为 ******。
             payload.restore_redacted_secrets(&config.discovery_sources[idx]);
@@ -178,7 +190,10 @@ pub async fn delete_discovery_source(
                 .discovery_sources
                 .retain(|s| s.id() != source_id.as_str());
             if config.discovery_sources.len() == before {
-                anyhow::bail!(NotFoundErr(format!("未找到要删除的发现源: {}", source_id)));
+                anyhow::bail!(StoreError::NotFound(format!(
+                    "未找到要删除的发现源: {}",
+                    source_id
+                )));
             }
             Ok(())
         }))

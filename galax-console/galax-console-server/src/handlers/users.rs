@@ -67,7 +67,7 @@ pub async fn create_user(
                 .iter()
                 .any(|u| u.username.eq_ignore_ascii_case(&target))
             {
-                return Err(ConflictErr(format!("用户 [{}] 已存在", target)).into());
+                return Err(StoreError::Conflict(format!("用户 [{}] 已存在", target)).into());
             }
             cfg.users.push(new_user);
             Ok(())
@@ -124,7 +124,7 @@ pub async fn update_user(
                 .users
                 .iter()
                 .position(|u| u.username.eq_ignore_ascii_case(&target))
-                .ok_or_else(|| NotFoundErr(format!("用户 [{}] 不存在", target)))?;
+                .ok_or_else(|| StoreError::NotFound(format!("用户 [{}] 不存在", target)))?;
             // 若将最后一个 admin 降级为 user,拒绝(至少保留一个 admin)。
             if role == Some(UserRole::User) && cfg.users[idx].role == UserRole::Admin {
                 let admin_count = cfg
@@ -133,7 +133,9 @@ pub async fn update_user(
                     .filter(|u| u.role == UserRole::Admin)
                     .count();
                 if admin_count <= 1 {
-                    return Err(ConflictErr("至少保留一个 admin 角色用户".to_string()).into());
+                    return Err(
+                        StoreError::Conflict("至少保留一个 admin 角色用户".to_string()).into(),
+                    );
                 }
             }
             let existing = &mut cfg.users[idx];
@@ -181,7 +183,7 @@ pub async fn delete_user(
                 .users
                 .iter()
                 .position(|u| u.username.eq_ignore_ascii_case(&target))
-                .ok_or_else(|| NotFoundErr(format!("用户 [{}] 不存在", target)))?;
+                .ok_or_else(|| StoreError::NotFound(format!("用户 [{}] 不存在", target)))?;
             // 若被删用户是最后一个 admin,拒绝(至少保留一个 admin)。
             if cfg.users[idx].role == UserRole::Admin {
                 let admin_count = cfg
@@ -190,7 +192,9 @@ pub async fn delete_user(
                     .filter(|u| u.role == UserRole::Admin)
                     .count();
                 if admin_count <= 1 {
-                    return Err(ConflictErr("至少保留一个 admin 角色用户".to_string()).into());
+                    return Err(
+                        StoreError::Conflict("至少保留一个 admin 角色用户".to_string()).into(),
+                    );
                 }
             }
             cfg.users.remove(idx);

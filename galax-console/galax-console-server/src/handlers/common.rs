@@ -21,59 +21,25 @@ use argon2::{
 
 use crate::service::ApiResponse;
 
-/// 业务冲突标记错误(重复创建、引用约束等)。
-/// 在 modify_all 闭包内以 `anyhow::bail!(ConflictErr(..))` 抛出,
-/// 由 [`map_store_err`] 精确 downcast 后映射为 409 Conflict。
-#[derive(Debug)]
-pub(crate) struct ConflictErr(pub(crate) String);
-
-impl std::fmt::Display for ConflictErr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ConflictErr {}
-
-/// 目标不存在标记错误,由 [`map_store_err`] 映射为 404。
-#[derive(Debug)]
-pub(crate) struct NotFoundErr(pub(crate) String);
-
-impl std::fmt::Display for NotFoundErr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for NotFoundErr {}
-
-/// 语义校验失败标记错误(客户端输入不合法:如 MCP 服务 id 字符集非法、
-/// OpenAPI 来源为空、关联证书不存在等)。
-/// 在 modify_all 闭包内以 `anyhow::bail!(ValidationErr(..))` 抛出,
-/// 由 [`map_store_err`] 精确 downcast 后映射为 400 Bad Request,
-/// 使前端能拿到具体校验原因而非笼统的 500。
-#[derive(Debug)]
-pub(crate) struct ValidationErr(pub(crate) String);
-
-impl std::fmt::Display for ValidationErr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ValidationErr {}
+pub(crate) use galax_common::store::StoreError;
 
 /// 统一映射配置仓库写入错误:业务冲突 -> 409,目标不存在 -> 404,
-/// 语义校验失败 -> 400,其余(IO 失败等) -> 500。
+/// 语义校验失败 -> 400,操作超时 -> 504,其余(IO/后端故障等) -> 500。
 pub(crate) fn map_store_err(e: anyhow::Error) -> Response {
-    if let Some(c) = e.downcast_ref::<ConflictErr>() {
-        return error_response(StatusCode::CONFLICT, 409, c.0.clone());
-    }
-    if let Some(n) = e.downcast_ref::<NotFoundErr>() {
-        return not_found(n.0.clone());
-    }
-    if let Some(v) = e.downcast_ref::<ValidationErr>() {
-        return bad_request(v.0.clone());
+    if let Some(store_err) = e.downcast_ref::<StoreError>() {
+        return match store_err {
+            StoreError::Conflict(msg) => error_response(StatusCode::CONFLICT, 409, msg.clone()),
+            StoreError::NotFound(msg) => not_found(msg.clone()),
+            StoreError::Validation(msg) => bad_request(msg.clone()),
+            StoreError::Timeout { .. } => {
+                log::error!("写入动态配置超时: {:?}", e);
+                error_response(StatusCode::GATEWAY_TIMEOUT, 504, store_err.to_string())
+            }
+            StoreError::Backend(_) => {
+                log::error!("写入动态配置后端异常: {:?}", e);
+                internal_server_error("保存动态配置失败")
+            }
+        };
     }
     // 错误详情只进日志,不回显给客户端(可能包含 MySQL 驱动错误/文件路径等内部细节)
     log::error!("写入动态配置失败: {:?}", e);

@@ -87,6 +87,7 @@ flate2 = "1.0"
 brotli = "7.0"
 zstd = "0.13"
 mini-moka = "0.10"
+thiserror = "2"
 
 
 [profile.release]

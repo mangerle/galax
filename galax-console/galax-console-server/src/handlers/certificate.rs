@@ -72,8 +72,9 @@ pub async fn create_tls_certificate(
         .config_store
         .modify_all(Box::new(move |config| -> anyhow::Result<()> {
             // 1. 证书必须可解析为 X509 PEM,否则 400:坏证书落盘会导致网关 TLS 构建失败
-            let x509 = openssl::x509::X509::from_pem(payload_cert.as_bytes())
-                .map_err(|_| ValidationErr("证书内容不是合法的 PEM 格式,无法解析".to_string()))?;
+            let x509 = openssl::x509::X509::from_pem(payload_cert.as_bytes()).map_err(|_| {
+                StoreError::Validation("证书内容不是合法的 PEM 格式,无法解析".to_string())
+            })?;
             // 2. 确定最终私钥:表单 key 为空表示「保持不变」(列表接口不回显私钥,
             //    前端编辑时 key 为空);新建证书时无旧私钥可沿用 -> 400 明确提示
             let key = if payload_key.trim().is_empty() {
@@ -84,24 +85,27 @@ pub async fn create_tls_certificate(
                     .map(|c| c.key.clone())
                     .filter(|k| !k.trim().is_empty())
                     .ok_or_else(|| {
-                        ValidationErr("私钥不能为空:新建证书必须提供与证书配对的私钥".to_string())
+                        StoreError::Validation(
+                            "私钥不能为空:新建证书必须提供与证书配对的私钥".to_string(),
+                        )
                     })?
             } else {
                 payload_key.clone()
             };
             // 3. 私钥必须可解析为 PEM,且与证书公钥配对:统一比较 SubjectPublicKeyInfo
             //    DER,兼容 RSA/EC 等任意算法,杜绝「证书与私钥不是同一对」的静默错配
-            let pkey = openssl::pkey::PKey::private_key_from_pem(key.as_bytes())
-                .map_err(|_| ValidationErr("私钥不是合法的 PEM 格式,无法解析".to_string()))?;
+            let pkey = openssl::pkey::PKey::private_key_from_pem(key.as_bytes()).map_err(|_| {
+                StoreError::Validation("私钥不是合法的 PEM 格式,无法解析".to_string())
+            })?;
             let cert_public_der = x509
                 .public_key()
                 .and_then(|p| p.public_key_to_der())
-                .map_err(|_| ValidationErr("无法读取证书公钥".to_string()))?;
+                .map_err(|_| StoreError::Validation("无法读取证书公钥".to_string()))?;
             let key_public_der = pkey
                 .public_key_to_der()
-                .map_err(|_| ValidationErr("无法从私钥派生公钥".to_string()))?;
+                .map_err(|_| StoreError::Validation("无法从私钥派生公钥".to_string()))?;
             if cert_public_der != key_public_der {
-                return Err(ValidationErr(
+                return Err(StoreError::Validation(
                     "证书与私钥不匹配:请确保证书与私钥来自同一对密钥".to_string(),
                 )
                 .into());
@@ -147,7 +151,7 @@ pub async fn delete_tls_certificate(
                 .iter()
                 .any(|d| d.certificate_id.as_ref() == Some(&id))
             {
-                anyhow::bail!(ConflictErr(
+                anyhow::bail!(StoreError::Conflict(
                     "无法删除此证书：当前仍有域名与其绑定，请先修改域名的证书关联".to_string()
                 ));
             }

@@ -114,9 +114,12 @@ pub async fn create_mcp_service(
             // path_prefix 热更新导致的校验漂移;失败包装为 ValidationErr -> 400。
             // 保留字(sse/messages)与 id 字符集等规则已含在 validate_mcp_entity 中。
             galax_common::validate_mcp_entity(&payload, &config.mcp.path_prefix)
-                .map_err(|e| ValidationErr(e.to_string()))?;
+                .map_err(|e| StoreError::Validation(e.to_string()))?;
             if config.mcp_services.iter().any(|s| s.id == payload.id) {
-                anyhow::bail!(ConflictErr(format!("MCP 服务 ID [{}] 已存在", payload.id)));
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "MCP 服务 ID [{}] 已存在",
+                    payload.id
+                )));
             }
             config.mcp_services.push(payload);
             Ok(())
@@ -161,14 +164,14 @@ pub async fn update_mcp_service(
             let idx = match config.mcp_services.iter().position(|s| s.id == service_id) {
                 Some(i) => i,
                 None => {
-                    anyhow::bail!(NotFoundErr(format!(
+                    anyhow::bail!(StoreError::NotFound(format!(
                         "未找到要修改的 MCP 服务: {}",
                         service_id
                     )));
                 }
             };
             if payload.id != service_id && config.mcp_services.iter().any(|s| s.id == payload.id) {
-                anyhow::bail!(ConflictErr(format!(
+                anyhow::bail!(StoreError::Conflict(format!(
                     "新的 MCP 服务 ID [{}] 已存在",
                     payload.id
                 )));
@@ -176,7 +179,7 @@ pub async fn update_mcp_service(
             // 语义校验以锁内快照的 path_prefix 为准(同 create);
             // 保留字(sse/messages)与 id 字符集等规则已含在 validate_mcp_entity 中。
             galax_common::validate_mcp_entity(&payload, &config.mcp.path_prefix)
-                .map_err(|e| ValidationErr(e.to_string()))?;
+                .map_err(|e| StoreError::Validation(e.to_string()))?;
             config.mcp_services[idx] = payload;
             Ok(())
         }))
@@ -206,7 +209,7 @@ pub async fn delete_mcp_service(
             let before = config.mcp_services.len();
             config.mcp_services.retain(|s| s.id != service_id);
             if config.mcp_services.len() == before {
-                anyhow::bail!(NotFoundErr(format!(
+                anyhow::bail!(StoreError::NotFound(format!(
                     "未找到要删除的 MCP 服务: {}",
                     service_id
                 )));
