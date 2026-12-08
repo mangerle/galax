@@ -16,6 +16,9 @@ use crate::load_balancer::{LbPolicy, ServiceLoadBalancer};
 /// 构建失败时调用方移除 cell 使下次请求重试。
 type LoadBalancerCell = Arc<OnceCell<Result<(Arc<ServiceLoadBalancer>, SubscriptionToken)>>>;
 
+/// 跨轮次健康检查全局最大并发探测服务数。
+const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
+
 /// 负载均衡器注册表，负责管理所有微服务的 [`ServiceLoadBalancer`] 实例。
 ///
 /// - 首次访问某个服务时通过 [`OnceCell`] 做 SingleFlight 懒加载；
@@ -45,6 +48,8 @@ pub struct LoadBalancerRegistry {
     /// 值附带订阅句柄:驱逐时按句柄精确注销该 cell 自己注册的订阅,并发懒加载的
     /// 新 cell 持有新句柄,不会被误删(修复驱逐异步退订与懒加载新订阅的竞态)。
     cells: DashMap<String, LoadBalancerCell>,
+    /// 跨轮次全局健康检查并发控制信号量（防止慢服务跨 tick 叠加突破并发上限）
+    health_check_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for LoadBalancerRegistry {
@@ -61,6 +66,9 @@ impl LoadBalancerRegistry {
             service_policies: ArcSwap::new(Arc::new(service_policies)),
             health_check_configs: ArcSwap::new(Arc::new(HashMap::new())),
             cells: DashMap::new(),
+            health_check_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_HEALTH_CHECKS,
+            )),
         }
     }
 
@@ -178,14 +186,7 @@ impl LoadBalancerRegistry {
         let initial_instances = match discovery_client.get_instances(service_name).await {
             Ok(list) => list,
             Err(e) => {
-                // 首次拉取失败(如全部发现源不可达):绝不能吞成空列表缓存进 OnceCell——
-                // 恢复后若无实例变更事件(如 Nacos 静默不推送),该服务将永久 503。
-                // 返回 Err 使 OnceCell 保持未初始化,下次请求重新走懒加载直到成功。
-                log::error!(
-                    "首次拉取服务 [service={}] 实例失败,本次不缓存 LB,下次请求将重试: {:?}",
-                    service_name,
-                    e
-                );
+                // 首次拉取失败不缓存进 OnceCell，直接返回 Err 供调用方记录（避免双重日志）
                 return Err(anyhow::anyhow!(
                     "首次拉取服务 [{service_name}] 实例失败: {e}"
                 ));
@@ -239,15 +240,7 @@ impl LoadBalancerRegistry {
         let token = match client_clone.subscribe(service_name, callback).await {
             Ok(token) => token,
             Err(e) => {
-                // 订阅失败意味着没有实例变更推送通道:实例列表将停留在首次快照,
-                // 注册中心恢复后实例变更也无法到达 LB,流量持续打向已下线节点。
-                // 返回 Err 使 OnceCell 保持未初始化,下次请求重新走懒加载直到成功;
-                // 该请求本身在 select_lb_peer 处得到 503,而非「空列表静默转发」。
-                log::error!(
-                    "为服务 [service={}] 注册变更订阅失败,本次不缓存 LB,下次请求将重试: {:?}",
-                    service_name,
-                    e
-                );
+                // 订阅失败不缓存进 OnceCell，返回 Err 供上层记录（避免双重日志）
                 return Err(anyhow::anyhow!(
                     "为服务 [{service_name}] 注册实例变更订阅失败: {e}"
                 ));
@@ -337,7 +330,6 @@ impl LoadBalancerRegistry {
     /// 超频,无需在调用侧等待;并发上限由共享信号量收敛(服务数多时防止
     /// 同时打向上游的探测洪峰)。
     pub async fn run_all_health_checks(&self) {
-        const MAX_CONCURRENT: usize = 32;
         // 先快照所有已就绪 LB(Arc clone 仅增引用计数),避免遍历期间跨 await
         // 持有 DashMap 分片读锁。
         let lbs: Vec<Arc<ServiceLoadBalancer>> = self
@@ -349,9 +341,8 @@ impl LoadBalancerRegistry {
             })
             .collect();
 
-        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
         for lb in lbs {
-            let sem = sem.clone();
+            let sem = self.health_check_semaphore.clone();
             tokio::spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;

@@ -89,11 +89,12 @@ pub struct ServiceLoadBalancer {
     check_in_progress: AtomicBool,
     /// 健康实例列表的原子缓存
     healthy_instances: ArcSwap<Vec<Arc<ServiceInstance>>>,
-    /// DNS 发现源 port 缺省(port=0 哨兵)时健康检查的兜底端口:
-    /// https 检查回退 443,其余(tcp/http)回退 80——与转发路径
-    /// select_lb_peer 的 80/443 回退口径一致,避免 https 检查探测 80 端口
-    /// 永久误判(旧实现固定 80,https 检查必然失败)。
+    /// 兜底端口(https → 443,其余 → 80)
     health_default_port: AtomicU16,
+    /// 冷路径写侧串行锁:串行化 update_instances、reconfigure_health_check 与
+    /// run_health_check 末尾写回 healthy_instances，防止跨字段原子写覆盖竞态。
+    /// 绝不跨 `.await` 持有，也不影响热路径 `healthy_instances()`/`choose()` 的无锁读。
+    write_lock: Mutex<()>,
 }
 
 impl ServiceLoadBalancer {
@@ -164,6 +165,7 @@ impl ServiceLoadBalancer {
             check_in_progress: AtomicBool::new(false),
             healthy_instances: ArcSwap::new(Arc::new(healthy_instances)),
             health_default_port: AtomicU16::new(default_port),
+            write_lock: Mutex::new(()),
         }
     }
 
@@ -183,12 +185,9 @@ impl ServiceLoadBalancer {
     }
 
     pub fn update_instances(&self, new_instances: Vec<ServiceInstance>) {
+        let _write_guard = self.write_lock.lock();
         // 内容级 diff:推送与当前列表在「身份/ip/port/权重/metadata」上全等
-        // (仅顺序或 active_conns 计数器不同)时直接跳过——Nacos 等源的重复
-        // 推送与顺序抖动不再触发整表重建(新 Vec + health_map 全量重建 +
-        // 计数器迁移 + filter_healthy + 两次 ArcSwap store,大实例表下是
-        // 显著开销),也避免推送日志刷屏。ServiceInstance 的 PartialEq 已
-        // 排除 active_conns 运行期状态,可直接用于内容比较。
+        // (仅顺序或 active_conns 计数器不同)时直接跳过。
         let old_insts = self.all_instances();
         if new_instances.len() == old_insts.len() {
             let old_by_id: HashMap<&str, &ServiceInstance> = old_insts
@@ -218,11 +217,8 @@ impl ServiceLoadBalancer {
         let mut new_arc_instances: Vec<Arc<ServiceInstance>> =
             new_instances.into_iter().map(Arc::new).collect();
 
-        // 迁移在途连接计数:发现源推送会新建实例对象(active_conns 归零),整体替换后
-        // least_connections/P2C 会在刷新瞬间把所有实例视为零连接,流量集中打到新实例。
-        // 按 instance_id 让新实例共享旧实例的计数器 Arc。
-        {
-            let old_insts = self.all_instances();
+        // 迁移在途连接计数:复用已加载的 old_insts 快照，避免重复加载与重复扫描
+        if !old_insts.is_empty() {
             let old_conns: HashMap<&str, &Arc<AtomicUsize>> = old_insts
                 .iter()
                 .map(|i| (i.instance_id.as_str(), &i.active_conns))
@@ -272,6 +268,7 @@ impl ServiceLoadBalancer {
     /// 并发安全：`run_health_check` 在进入时已 clone 出 checker，不跨 await 持有锁；
     /// 本方法获取锁后原子替换，已运行中的检查周期使用旧 checker 完成，下一轮自动使用新的。
     pub fn reconfigure_health_check(&self, config: Option<&galax_common::HealthCheckConfig>) {
+        let _write_guard = self.write_lock.lock();
         match config {
             Some(cfg) => {
                 let new_checker = build_health_checker(cfg, &self.service_name);
@@ -346,13 +343,13 @@ impl ServiceLoadBalancer {
         let Some(checker) = checker_opt else { return };
         // 上一轮未完成(实例多/上游慢/并行 false)时跳过本轮,防止并发轮次对同一实例
         // 的 observe_health 读-改-写互相覆盖。guard 保证 panic 路径也能复位。
-        if self.check_in_progress.swap(true, Ordering::SeqCst) {
+        if self.check_in_progress.swap(true, Ordering::AcqRel) {
             return;
         }
         struct CheckGuard<'a>(&'a AtomicBool);
         impl Drop for CheckGuard<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                self.0.store(false, Ordering::Release);
             }
         }
         let _guard = CheckGuard(&self.check_in_progress);
@@ -494,10 +491,13 @@ impl ServiceLoadBalancer {
         }
 
         if changed {
-            // 基于当前实例列表(而非轮次开始时的快照)过滤写回:检查期间若实例列表
-            // 已被 update_instances 刷新,旧快照写回会把已下线实例重新纳入流量。
-            let healthy = self.filter_healthy(&self.all_instances());
-            self.healthy_instances.store(Arc::new(healthy));
+            // 持冷路径写锁校验 health_enabled 并基于最新实例列表过滤写回:
+            // 防止探测期间并发发生 update_instances 或 reconfigure_health_check(None) 后被旧结果覆盖。
+            let _write_guard = self.write_lock.lock();
+            if self.health_enabled.load(Ordering::Relaxed) {
+                let healthy = self.filter_healthy(&self.all_instances());
+                self.healthy_instances.store(Arc::new(healthy));
+            }
         }
     }
 
