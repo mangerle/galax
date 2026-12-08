@@ -185,11 +185,10 @@ impl ResponseCachePlugin {
             }
         }
 
-        if !self.vary_query || query.is_none() || query.unwrap().is_empty() {
-            return format!("{}:{}:{}{}", host_part, method_upper, path, header_part);
-        }
-
-        let q = query.unwrap();
+        let q = match query {
+            Some(q) if self.vary_query && !q.is_empty() => q,
+            _ => return format!("{}:{}:{}{}", host_part, method_upper, path, header_part),
+        };
         let mut pairs: Vec<&str> = q.split('&').filter(|p| !p.is_empty()).collect();
         if pairs.is_empty() {
             return format!("{}:{}:{}{}", host_part, method_upper, path, header_part);
@@ -627,10 +626,11 @@ impl GatewayPlugin for ResponseCachePlugin {
         }
 
         if let Some(chunk) = body {
-            if state.body_buffer.len() + chunk.len() > state.max_body_size {
+            if state.body_buffer.len().saturating_add(chunk.len()) > state.max_body_size {
                 log::debug!("ResponseCache: 响应体超出 max_body_size, 放弃本次缓存写入");
                 state.skip = true;
-                state.body_buffer.clear();
+                // 立即释放缓冲容量，避免大响应体持续占用内存
+                let _ = std::mem::take(&mut state.body_buffer);
                 return Ok(PluginAction::Continue);
             }
             state.body_buffer.extend_from_slice(chunk);

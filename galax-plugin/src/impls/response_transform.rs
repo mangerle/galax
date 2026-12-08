@@ -92,7 +92,19 @@ impl GatewayPlugin for ResponseTransformPlugin {
             return Ok(());
         }
 
-        // 2. 检查 Content-Type 是否为 JSON
+        // 2. 若响应体已被压缩（存在非 identity 的 Content-Encoding），跳过 JSON 转换
+        if let Some(encoding) = upstream_response
+            .headers
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+        {
+            let trimmed = encoding.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+                return Ok(());
+            }
+        }
+
+        // 3. 检查 Content-Type 是否为 JSON
         let content_type = upstream_response
             .headers
             .get(http::header::CONTENT_TYPE)

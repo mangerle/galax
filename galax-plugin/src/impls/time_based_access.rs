@@ -147,17 +147,11 @@ impl ParsedRule {
                     // 跨午夜时间段 (BUG-3)
                     // 1. 若在午夜前段 (cur_time >= start)，属于当天发起的时段，以当天星期判定
                     if cur_time >= *start {
-                        if !days_of_week.is_empty() && !days_of_week.contains(&day) {
-                            return false;
-                        }
-                        true
+                        days_of_week.is_empty() || days_of_week.contains(&day)
                     } else if cur_time <= *end {
                         // 2. 若在午夜后段 (cur_time <= end)，属于前一天跨入的时段，以前一天星期判定
                         let prev_day = if day == 1 { 7 } else { day - 1 };
-                        if !days_of_week.is_empty() && !days_of_week.contains(&prev_day) {
-                            return false;
-                        }
-                        true
+                        days_of_week.is_empty() || days_of_week.contains(&prev_day)
                     } else {
                         false
                     }
@@ -206,9 +200,9 @@ fn parse_datetime_in_tz(s: &str, tz: Tz, is_end_of_day: bool) -> anyhow::Result<
     }
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         let t = if is_end_of_day {
-            NaiveTime::from_hms_opt(23, 59, 59).unwrap()
+            NaiveTime::from_hms_opt(23, 59, 59).expect("23:59:59 恒为合法时间")
         } else {
-            NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+            NaiveTime::MIN
         };
         let dt = d.and_time(t);
         return tz
@@ -337,7 +331,7 @@ impl TimeBasedAccessPlugin {
         }
 
         let reject_json = serde_json::json!({
-            "code": config.reject_status,
+            "error": "Forbidden",
             "message": config.reject_message,
         });
         let reject_body = bytes::Bytes::from(reject_json.to_string());
@@ -388,7 +382,7 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
         if self.is_allowed(now_in_tz) {
             Ok(PluginAction::Continue)
         } else {
-            log::warn!(
+            log::debug!(
                 "TimeBasedAccess: 当前时间 [{}] 不满足访问策略 ({:?})，拦截请求",
                 now_in_tz.to_rfc3339(),
                 self.policy

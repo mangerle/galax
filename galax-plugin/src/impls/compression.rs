@@ -24,8 +24,8 @@ fn default_1024() -> usize {
     1024 // 默认 1KB
 }
 
-fn default_6() -> u32 {
-    6
+fn default_4() -> u32 {
+    4
 }
 
 fn default_compressible_types() -> Vec<String> {
@@ -69,8 +69,8 @@ pub struct CompressionConfig {
     /// 可压缩的 Content-Type 前缀列表
     #[serde(default = "default_compressible_types")]
     pub content_types: Vec<String>,
-    /// 压缩级别（1-9 或算法特定），默认 6
-    #[serde(default = "default_6")]
+    /// 压缩级别（1-9 或算法特定），默认 4
+    #[serde(default = "default_4")]
     pub level: u32,
 }
 
@@ -301,6 +301,20 @@ impl GatewayPlugin for CompressionPlugin {
             http::header::CONTENT_ENCODING.as_str(),
             algo.encoding_name(),
         );
+
+        // 压缩改变了响应体字节表示，将强 ETag 降级为弱 ETag（RFC 9110）
+        if let Some(etag) = upstream_response
+            .headers
+            .get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            && !etag.is_empty()
+            && !etag.starts_with("W/")
+            && !etag.starts_with("w/")
+        {
+            let weak_etag = format!("W/{}", etag);
+            let _ = upstream_response.insert_header(http::header::ETAG.as_str(), weak_etag);
+        }
 
         // 追加 Vary: Accept-Encoding
         if let Some(existing_vary) = upstream_response.headers.get(http::header::VARY) {

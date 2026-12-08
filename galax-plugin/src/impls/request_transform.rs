@@ -73,7 +73,19 @@ impl GatewayPlugin for RequestTransformPlugin {
             return Ok(PluginAction::Continue);
         }
 
-        // 2. 检查 Content-Type：非 JSON 请求跳过转换
+        // 2. 若请求体已被压缩（存在非 identity 的 Content-Encoding），跳过 JSON 转换
+        if let Some(encoding) = req_header
+            .headers
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+        {
+            let trimmed = encoding.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+                return Ok(PluginAction::Continue);
+            }
+        }
+
+        // 3. 检查 Content-Type：非 JSON 请求跳过转换
         let content_type = req_header
             .headers
             .get(http::header::CONTENT_TYPE)

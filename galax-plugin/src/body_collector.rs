@@ -24,6 +24,8 @@ pub struct BodyBufferCollector {
     buffer: Vec<u8>,
     max_size: usize,
     exceeded: bool,
+    /// 超限释放缓冲前已累积的字节长度，用于后续调用准确报告 current_len
+    retained_len: usize,
 }
 
 impl BodyBufferCollector {
@@ -33,6 +35,7 @@ impl BodyBufferCollector {
             buffer: Vec::new(),
             max_size,
             exceeded: false,
+            retained_len: 0,
         }
     }
 
@@ -44,8 +47,7 @@ impl BodyBufferCollector {
     pub fn collect_chunk(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> BufferResult {
         if self.exceeded {
             let current = self
-                .buffer
-                .len()
+                .retained_len
                 .saturating_add(body.as_ref().map(|b| b.len()).unwrap_or(0));
             *body = None;
             return BufferResult::Exceeded {
@@ -55,10 +57,14 @@ impl BodyBufferCollector {
         }
 
         if let Some(chunk) = body.take() {
-            if self.buffer.len().saturating_add(chunk.len()) > self.max_size {
+            let new_len = self.buffer.len().saturating_add(chunk.len());
+            if new_len > self.max_size {
                 self.exceeded = true;
+                self.retained_len = self.buffer.len();
+                // 立即释放已缓冲内存，避免大请求体长期占用堆空间
+                let _ = std::mem::take(&mut self.buffer);
                 return BufferResult::Exceeded {
-                    current_len: self.buffer.len() + chunk.len(),
+                    current_len: new_len,
                     limit: self.max_size,
                 };
             }

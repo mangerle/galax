@@ -155,17 +155,10 @@ fn handle_tools_list(
     id: Option<RequestId>,
     cursor: Option<&str>,
 ) -> JsonRpcResponse {
-    let all_tools = collect_tools(registry, service_name);
-    let offset: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
     const PAGE_SIZE: usize = 100;
-
-    let total = all_tools.len();
-    if offset >= total {
-        return JsonRpcResponse::new(id, json!({ "tools": [] }));
-    }
-
-    let end = (offset + PAGE_SIZE).min(total);
-    let paged_tools = all_tools[offset..end].to_vec();
+    let offset: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
+    let (paged_tools, total) = collect_paged_tools(registry, service_name, offset, PAGE_SIZE);
+    let end = offset.saturating_add(PAGE_SIZE).min(total);
 
     if end < total {
         JsonRpcResponse::new(
@@ -180,28 +173,48 @@ fn handle_tools_list(
     }
 }
 
-/// 收集工具清单:单服务入口取该服务工具,聚合入口合并所有已启用服务工具。
-fn collect_tools(registry: &McpRegistry, service_name: Option<&str>) -> Vec<Value> {
+/// 分页收集工具清单:先切片再序列化,避免全量工具列表序列化开销。
+fn collect_paged_tools(
+    registry: &McpRegistry,
+    service_name: Option<&str>,
+    offset: usize,
+    page_size: usize,
+) -> (Vec<Value>, usize) {
     match service_name {
         Some(name) => registry
             .get(name)
             .map(|s| {
-                s.list_tools()
+                let tools = s.list_tools();
+                let total = tools.len();
+                if offset >= total {
+                    return (Vec::new(), total);
+                }
+                let end = offset.saturating_add(page_size).min(total);
+                let paged = tools[offset..end]
                     .iter()
                     .filter_map(|t| serde_json::to_value(t.as_ref()).ok())
-                    .collect()
+                    .collect();
+                (paged, total)
             })
-            .unwrap_or_default(),
+            .unwrap_or((Vec::new(), 0)),
         // 聚合入口:工具名加 service_id 前缀,避免跨服务同名工具冲突(设计文档 §5.2)
-        None => registry
-            .aggregate_tools()
-            .iter()
-            .filter_map(|(svc, t)| {
-                let mut val = serde_json::to_value(t.as_ref()).ok()?;
-                val["name"] = Value::String(format!("{}_{}", svc, t.name));
-                Some(val)
-            })
-            .collect(),
+        None => {
+            let all = registry.aggregate_tools();
+            let total = all.len();
+            if offset >= total {
+                return (Vec::new(), total);
+            }
+            let end = offset.saturating_add(page_size).min(total);
+            let paged = all[offset..end]
+                .iter()
+                .filter_map(|(svc, t)| {
+                    let mut val = serde_json::to_value(t.as_ref()).ok()?;
+                    val["name"] = Value::String(format!("{}_{}", svc, t.name));
+                    Some(val)
+                })
+                .collect();
+            (paged, total)
+        }
     }
 }
 
