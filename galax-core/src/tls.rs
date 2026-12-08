@@ -23,6 +23,10 @@ pub struct TlsCertificateManager {
     exact_cert_by_lower_domain: HashMap<String, String>,
     // 证书 ID 与底层已预构建的 SslContext 的映射关系，避免每次握手都重新加载证书文件
     cert_contexts: HashMap<String, SslContext>,
+    // 证书 ID -> 证书原始内容配置，用于热更新时增量比对复用未变更的 SslContext
+    cert_configs: HashMap<String, (String, String)>,
+    // 默认证书路径快照，用于复用 default_context
+    default_cert_paths: Option<(String, String)>,
     // 默认证书的 SslContext，作为客户端未提供 SNI 或 SNI 匹配失败时的兜底证书
     pub default_context: Option<SslContext>,
 }
@@ -34,6 +38,26 @@ impl TlsCertificateManager {
         certificates: &[CertificateConfig],
         domains: &[DomainConfig],
         default_cert_paths: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        Self::build_with_prev(certificates, domains, default_cert_paths, None)
+    }
+
+    /// 增量重建证书管理器：仅对新增或 `cert`/`key` 内容变更的证书执行 OpenSSL 解析，
+    /// 未变更证书与默认证书直接克隆复用旧 `SslContext`（仅递增底层引用计数）。
+    pub fn rebuild_incremental(
+        &self,
+        certificates: &[CertificateConfig],
+        domains: &[DomainConfig],
+        default_cert_paths: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        Self::build_with_prev(certificates, domains, default_cert_paths, Some(self))
+    }
+
+    fn build_with_prev(
+        certificates: &[CertificateConfig],
+        domains: &[DomainConfig],
+        default_cert_paths: Option<(&str, &str)>,
+        prev: Option<&Self>,
     ) -> Result<Self> {
         let mut wildcard_cert_by_pattern = HashMap::new();
         let mut exact_cert_by_lower_domain = HashMap::new();
@@ -49,8 +73,18 @@ impl TlsCertificateManager {
             }
         }
 
-        let mut cert_contexts = HashMap::new();
+        let mut cert_contexts = HashMap::with_capacity(certificates.len());
+        let mut cert_configs = HashMap::with_capacity(certificates.len());
         for c in certificates {
+            let key_pair = (c.cert.clone(), c.key.clone());
+            if let Some(prev_mgr) = prev
+                && prev_mgr.cert_configs.get(&c.id) == Some(&key_pair)
+                && let Some(reused_ctx) = prev_mgr.cert_contexts.get(&c.id)
+            {
+                cert_contexts.insert(c.id.clone(), reused_ctx.clone());
+                cert_configs.insert(c.id.clone(), key_pair);
+                continue;
+            }
             // 采用与 Pingora 内部对齐的 Mozilla Intermediate 安全基线标准配置 SSL 选项
             let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
                 .context("构建 SslAcceptor 失败")?;
@@ -101,11 +135,17 @@ impl TlsCertificateManager {
                 .with_context(|| format!("证书 [{}] 的私钥与证书链不匹配", c.id))?;
 
             cert_contexts.insert(c.id.clone(), acceptor.build().into_context());
+            cert_configs.insert(c.id.clone(), key_pair);
             info!("已成功加载并缓存证书: {}", c.id);
         }
 
+        let owned_default_paths = default_cert_paths.map(|(c, k)| (c.to_string(), k.to_string()));
         let mut default_context = None;
-        if let Some((cert_path, key_path)) = default_cert_paths {
+        if let Some(prev_mgr) = prev
+            && prev_mgr.default_cert_paths == owned_default_paths
+        {
+            default_context = prev_mgr.default_context.clone();
+        } else if let Some((cert_path, key_path)) = default_cert_paths {
             if !cert_path.is_empty() && !key_path.is_empty() {
                 let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
                     .context("构建默认 SslAcceptor 失败")?;
@@ -131,6 +171,8 @@ impl TlsCertificateManager {
             wildcard_cert_by_pattern,
             exact_cert_by_lower_domain,
             cert_contexts,
+            cert_configs,
+            default_cert_paths: owned_default_paths,
             default_context,
         })
     }

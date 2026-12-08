@@ -3,13 +3,13 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 use galax_common::DiscoveryConfig;
-use galax_config::{ConfigEvent, ConfigStore, DynamicConfigSpec};
+use galax_config::{ConfigEvent, ConfigNotification, ConfigStore, DynamicConfigSpec};
 use galax_core::Gateway;
 
 /// 动态配置初始化句柄，供控制面循环消费事件。
 pub(crate) struct ConfigStoreInit {
     pub(crate) store: Arc<dyn ConfigStore>,
-    pub(crate) rx: broadcast::Receiver<Vec<ConfigEvent>>,
+    pub(crate) rx: broadcast::Receiver<ConfigNotification>,
 }
 
 fn fail_fast(stage: &str, e: anyhow::Error) -> ! {
@@ -32,16 +32,6 @@ pub(crate) async fn init_config_store(
         Err(e) => fail_fast("构造配置失败", e),
     };
     gateway.set_config_store(store.clone());
-
-    let rx = match store.subscribe().await {
-        Ok(rx) => rx,
-        Err(e) => fail_fast("订阅配置事件失败", e),
-    };
-
-    let mut initial = match store.load_config().await {
-        Ok(config) => config,
-        Err(e) => fail_fast("加载初始配置失败", e),
-    };
 
     if !startup_discovery.is_empty() {
         let mut seed = startup_discovery.to_vec();
@@ -71,11 +61,17 @@ pub(crate) async fn init_config_store(
         } else {
             log::info!("ConfigStore 已有发现源(并发写入),跳过启动配置的 discovery 种子");
         }
-        initial = match store.load_config().await {
-            Ok(config) => config,
-            Err(e) => fail_fast("重新加载配置失败", e),
-        };
     }
+
+    let rx = match store.subscribe().await {
+        Ok(rx) => rx,
+        Err(e) => fail_fast("订阅配置事件失败", e),
+    };
+
+    let initial = match store.load_config().await {
+        Ok(config) => config,
+        Err(e) => fail_fast("加载初始配置失败", e),
+    };
 
     log::info!(
         "初始动态配置已就绪 [routes={}, global_plugins={}, services={}]",
@@ -99,45 +95,15 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
         tokio::select! {
             result = rx.recv() => {
                 match result {
-                    Ok(events) => {
-                        let mut attempts = 0u32;
-                        let config: Option<galax_common::DynamicConfig> = loop {
-                            match store.load_config().await {
-                                Ok(config) => break Some(config),
-                                Err(e) => {
-                                    attempts += 1;
-                                    if attempts >= 3 {
-                                        log::error!(
-                                            "加载配置失败(已重试 {attempts} 次)，保留旧配置继续提供服务: {:?}",
-                                            e
-                                        );
-                                        break None;
-                                    }
-                                    log::warn!(
-                                        "加载配置失败(第 {attempts} 次)，{} 秒后重试: {:?}",
-                                        1 << attempts,
-                                        e
-                                    );
-                                    tokio::select! {
-                                        _ = tokio::time::sleep(std::time::Duration::from_secs(
-                                            1 << attempts,
-                                        )) => {}
-                                        _ = shutdown.cancelled() => {
-                                            log::info!("动态配置循环重试等待期间收到停机信号，正在退出");
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        };
-                        if let Some(config) = config {
-                            log::info!(
-                                "收到配置变更事件 [count={}, summary={}]，开始增量应用",
-                                events.len(),
-                                summarize_events(&events)
-                            );
-                            gateway.apply_config_events(config, &events).await;
-                        }
+                    Ok(notif) => {
+                        log::info!(
+                            "收到配置变更事件 [count={}, summary={}]，开始增量应用(直用随附快照)",
+                            notif.events.len(),
+                            summarize_events(&notif.events)
+                        );
+                        gateway
+                            .apply_config_events((*notif.config).clone(), &notif.events)
+                            .await;
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         log::warn!("配置事件落后 {} 批，尝试全量恢复", n);
@@ -160,7 +126,8 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                 }
             }
             _ = shutdown.cancelled() => {
-                log::info!("配置监听循环收到优雅停机信号，退出");
+                log::info!("配置监听循环收到优雅停机信号，正在通知 ConfigStore 停止后台任务并退出");
+                store.shutdown();
                 break;
             }
         }

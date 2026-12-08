@@ -131,11 +131,12 @@ fn mcp_service(id: &str) -> McpServiceConfig {
     }
 }
 
-async fn recv_events(rx: &mut broadcast::Receiver<Vec<ConfigEvent>>) -> Vec<ConfigEvent> {
+async fn recv_events(rx: &mut broadcast::Receiver<ConfigNotification>) -> Vec<ConfigEvent> {
     tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .expect("期待在 3s 内收到配置事件")
         .expect("接收事件通道应正常")
+        .events
 }
 
 /// 等待 poller 完成首轮版本读取(1s 退避 + ≤200ms jitter + 余量)。
@@ -154,7 +155,7 @@ async fn wait_poller_initial_round() {
 /// 先广播一个空配置 FullReload——首个批次不一定是目标事件,`events.len()==1`
 /// 与「第一个批次即目标」的断言在此时必挂。按谓词过滤直到命中或超时。
 async fn recv_events_until(
-    rx: &mut broadcast::Receiver<Vec<ConfigEvent>>,
+    rx: &mut broadcast::Receiver<ConfigNotification>,
     mut pred: impl FnMut(&ConfigEvent) -> bool,
 ) -> Vec<ConfigEvent> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

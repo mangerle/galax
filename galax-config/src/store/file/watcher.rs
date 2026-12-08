@@ -1,15 +1,15 @@
 use crate::dynamic::DynamicConfig;
 use crate::store::file::store::FileConfigStore;
 use anyhow::{Context, Result};
-use galax_common::store::{ConfigEvent, diff_configs};
+use galax_common::store::{ConfigEvent, ConfigNotification, diff_configs};
 use notify::RecursiveMode;
 use notify_debouncer_mini::new_debouncer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 /// 计算用于挂载 inotify 监听的有效父目录。
 pub(crate) fn effective_parent(path: &Path) -> PathBuf {
@@ -22,9 +22,9 @@ pub(crate) fn effective_parent(path: &Path) -> PathBuf {
 /// 启动文件监听线程(构造时调用一次)，返回初始配置缓存与线程停止句柄。
 pub(crate) fn spawn_watcher(
     path: PathBuf,
-    event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    event_tx: broadcast::Sender<ConfigNotification>,
     initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
-    stop_flag: Arc<AtomicBool>,
+    shutdown_token: CancellationToken,
 ) -> Result<(Option<DynamicConfig>, std::thread::JoinHandle<()>)> {
     let parent = effective_parent(&path);
 
@@ -67,7 +67,7 @@ pub(crate) fn spawn_watcher(
             let mut last_content: Option<String> = initial_content;
 
             loop {
-                if stop_flag.load(Ordering::Acquire) {
+                if shutdown_token.is_cancelled() {
                     break;
                 }
                 let res = match raw_rx.recv_timeout(Duration::from_millis(200)) {
@@ -75,7 +75,7 @@ pub(crate) fn spawn_watcher(
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
-                if stop_flag.load(Ordering::Acquire) {
+                if shutdown_token.is_cancelled() {
                     break;
                 }
                 let events = res.unwrap_or_else(|errs| {
@@ -115,9 +115,13 @@ pub(crate) fn spawn_watcher(
                             prev_reliable = true;
                             vec![ConfigEvent::FullReload(new.clone())]
                         };
-                        prev = new;
+                        let new_arc = Arc::new(new);
+                        prev = (*new_arc).clone();
                         if !events.is_empty() {
-                            let _ = event_tx.send(events);
+                            let _ = event_tx.send(ConfigNotification {
+                                config: new_arc,
+                                events,
+                            });
                         }
                     }
                     Err(e) => {

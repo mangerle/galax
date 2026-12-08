@@ -7,7 +7,9 @@ pub use mysql::MysqlConfigStore;
 pub use nacos::NacosConfigStore;
 
 use crate::startup::DynamicConfigSpec;
-pub use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify, diff_configs};
+pub use galax_common::store::{
+    ConfigEvent, ConfigModify, ConfigNotification, ConfigStore, RouteModify, diff_configs,
+};
 use std::sync::Arc;
 
 impl DynamicConfigSpec {

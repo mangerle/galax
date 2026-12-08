@@ -1,7 +1,7 @@
 use super::store::FileConfigStore;
 use super::watcher::effective_parent;
 use galax_common::RouteDefinition;
-use galax_common::store::{ConfigEvent, ConfigStore};
+use galax_common::store::{ConfigEvent, ConfigNotification, ConfigStore};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,11 +23,12 @@ fn setup(tag: &str, content: &str) -> (PathBuf, FileConfigStore) {
     (path, store)
 }
 
-async fn recv_events(rx: &mut broadcast::Receiver<Vec<ConfigEvent>>) -> Vec<ConfigEvent> {
+async fn recv_events(rx: &mut broadcast::Receiver<ConfigNotification>) -> Vec<ConfigEvent> {
     tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
         .expect("应在超时内收到事件批次")
         .expect("通道未关闭且未 Lagged")
+        .events
 }
 
 #[tokio::test]

@@ -112,7 +112,7 @@ impl ProxyEngine {
             let path = req_header.uri.path();
             let method = req_header.method.as_str();
 
-            let match_result = state.route_registry.match_route_multi(
+            let match_result = state.route_registry.match_route_fast(
                 path,
                 method,
                 req_header.uri.query(),
@@ -145,19 +145,19 @@ impl ProxyEngine {
                 },
             );
 
-            if let Some((route, path_params)) = match_result {
+            if let Some(route) = match_result {
                 let plugins = state.plugin_cache.get(&route.id).cloned();
-                (Some((route.clone(), path_params)), plugins)
+                (Some(route.clone()), plugins)
             } else if let Some((mcp_route, plugins)) =
                 handler::match_mcp_fallback_route(&state, path)
             {
-                (Some((mcp_route, Vec::new())), plugins)
+                (Some(mcp_route), plugins)
             } else {
                 (None, None)
             }
         };
 
-        let (route, path_params) = match matched_info {
+        let route = match matched_info {
             Some(val) => val,
             None => {
                 let path = session.req_header().uri.path();
@@ -180,7 +180,6 @@ impl ProxyEngine {
             }
         };
         ctx.matched_route = Some(route.clone());
-        ctx.path_params = path_params;
         ctx.is_websocket = route.target.is_ws();
 
         debug!(
@@ -222,7 +221,11 @@ impl ProxyEngine {
             }
         }
 
-        ctx.upstream_uri = Some(session.req_header().uri.to_string());
+        ctx.upstream_uri = if log::log_enabled!(target: "access", log::Level::Info) {
+            Some(session.req_header().uri.to_string())
+        } else {
+            None
+        };
 
         if let Some(plugins) = plugins {
             ctx.plugins = Some(plugins);
@@ -259,16 +262,10 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<bool> {
-        let Some(plugins) = ctx.plugins.take() else {
+        let Some(pipeline) = ctx.plugins.clone() else {
             return Ok(false);
         };
-        for plugin in plugins.iter() {
-            if !plugin
-                .phases()
-                .contains(galax_plugin::PluginPhases::REQUEST_FILTER)
-            {
-                continue;
-            }
+        for plugin in pipeline.request_filters.iter() {
             match plugin.request_filter(session, ctx).await {
                 Ok(PluginAction::Continue) => {}
                 Ok(PluginAction::ShortCircuit {
@@ -297,7 +294,6 @@ impl ProxyEngine {
                     let headers =
                         handler::select_handler(ctx).decorate_short_circuit_headers(headers);
                     let _ = respond_short_circuit(session, status, &body, headers).await;
-                    ctx.plugins = Some(plugins);
                     return Ok(true);
                 }
                 Err(e) => {
@@ -322,12 +318,10 @@ impl ProxyEngine {
                     );
                     let headers = handler::select_handler(ctx).decorate_short_circuit_headers(None);
                     let _ = respond_short_circuit(session, 500, &err_json, headers).await;
-                    ctx.plugins = Some(plugins);
                     return Ok(true);
                 }
             }
         }
-        ctx.plugins = Some(plugins);
         Ok(false)
     }
 
@@ -361,11 +355,13 @@ impl ProxyEngine {
 
     pub(crate) async fn handle_upstream_request_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
-        handler::select_handler(ctx).upstream_request_filter(upstream_request, ctx)
+        handler::select_handler(ctx)
+            .upstream_request_filter(session, upstream_request, ctx)
+            .await
     }
 
     pub(crate) fn handle_response_body_filter(

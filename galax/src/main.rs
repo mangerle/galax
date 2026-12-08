@@ -149,6 +149,7 @@ fn preflight_bind_check(config: &GatewayConfig) -> Result<()> {
 fn assemble_server(
     opt: Opt,
     mut config: GatewayConfig,
+    config_path: String,
     gateway: &Arc<Gateway>,
     lb_registry: &Arc<LoadBalancerRegistry>,
 ) -> Result<Server> {
@@ -171,6 +172,9 @@ fn assemble_server(
         gateway.clone(),
         lb_registry.clone(),
         ControlPlaneConfig {
+            startup_config_path: config_path,
+            initial_timeout: config.timeout.clone(),
+            initial_log_level: config.log.level.clone(),
             dynamic_config: config.dynamic_config.clone(),
             startup_discovery: config.discovery.clone(),
             dynamic_route: config.dynamic_route,
@@ -223,7 +227,7 @@ fn main() -> Result<()> {
 
     // 4. 组装 Pingora 服务器:移交 config 所有权,内部完成系统信息构造、pingora 段消费
     //    与全部服务挂载;take 削弱与时序约束均收敛于 assemble_server 内,不外泄至 main。
-    let server = assemble_server(opt, config, &gateway, &lb_registry)?;
+    let server = assemble_server(opt, config, config_path, &gateway, &lb_registry)?;
 
     info!("Galax 网关服务就绪");
     server.run_forever();

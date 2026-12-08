@@ -10,14 +10,14 @@
 //! 配置加载完成后由 `main` 用 `info!` 补报"已加载网关启动配置文件"。
 
 use std::io::IsTerminal;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_log::LogTracer;
 use tracing_subscriber::fmt::writer::{BoxMakeWriter, Tee};
 use tracing_subscriber::prelude::*;
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing_subscriber::{EnvFilter, fmt, reload};
 
 use galax_config::{
     AccessLogFormat, AnsiMode, ConsoleConfig, ConsoleTarget, FileLogConfig, LogConfig, LogFormat,
@@ -26,6 +26,17 @@ use galax_config::{
 
 /// 保持后台异步写日志 worker 线程存活的 guard 句柄集合。
 static LOG_GUARDS: Mutex<Vec<WorkerGuard>> = Mutex::new(Vec::new());
+/// 运行期动态调整全局日志过滤器的重载句柄。
+type LogFilterUpdater = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
+static LOG_FILTER_UPDATER: OnceLock<LogFilterUpdater> = OnceLock::new();
+
+/// 在运行期热更新全局日志过滤级别（如 `"debug"`、`"galax=debug,info"`）。
+pub fn update_log_level(level: &str) -> Result<()> {
+    let updater = LOG_FILTER_UPDATER
+        .get()
+        .context("日志过滤器热更新句柄尚未初始化")?;
+    updater(level)
+}
 
 /// 构建并安装全局 tracing subscriber。
 pub fn init_logger(config: &LogConfig) -> Result<()> {
@@ -166,9 +177,18 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
 
     let main_layer_filtered = main_layer.with_filter(main_target_filter);
 
+    let (filter_layer, reload_handle) = reload::Layer::new(filter);
+    let _ = LOG_FILTER_UPDATER.set(Box::new(move |new_level: &str| {
+        let new_filter = EnvFilter::try_new(new_level)
+            .with_context(|| format!("解析热更新 log.level 过滤器失败: {}", new_level))?;
+        reload_handle
+            .reload(new_filter)
+            .map_err(|e| anyhow::anyhow!("重载日志过滤器失败: {:?}", e))
+    }));
+
     // 7. 安装全局 Subscriber
     let subscriber = tracing_subscriber::registry()
-        .with(filter)
+        .with(filter_layer)
         .with(main_layer_filtered)
         .with(access_layer);
 

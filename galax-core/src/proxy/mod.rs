@@ -67,6 +67,31 @@ impl ProxyHttp for ProxyEngine {
         self.handle_early_request_filter(session, ctx).await
     }
 
+    /// 2.1 上游连接就绪回调（区分新建连接与连接池复用）
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        reused: bool,
+        peer: &HttpPeer,
+        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+        #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
+        _digest: Option<&pingora::protocols::Digest>,
+        ctx: &mut Self::CTX,
+    ) -> pingora::Result<()> {
+        ctx.upstream_reused = Some(reused);
+        let reused_label = if reused { "true" } else { "false" };
+        crate::metrics::UPSTREAM_CONNECTIONS
+            .with_label_values(&[reused_label])
+            .inc();
+        log::debug!(
+            "[{}] 上游连接就绪: peer={}, reused={}",
+            ctx.request_id,
+            peer._address,
+            reused
+        );
+        Ok(())
+    }
+
     /// 3. 请求体过滤阶段
     async fn request_body_filter(
         &self,

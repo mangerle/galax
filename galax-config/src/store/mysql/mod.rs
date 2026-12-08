@@ -21,6 +21,7 @@ mod tests;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -30,8 +31,11 @@ use parking_lot::Mutex;
 use sqlx::Transaction;
 use sqlx::mysql::{MySql, MySqlPool, MySqlPoolOptions};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
-use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify, diff_configs};
+use galax_common::store::{
+    ConfigEvent, ConfigModify, ConfigNotification, ConfigStore, RouteModify, diff_configs,
+};
 use galax_common::{
     CertificateConfig, DiscoveryConfig, DomainConfig, DynamicConfig, McpServiceConfig,
     PluginDefinition, RouteDefinition, ServiceConfig, validate_certificate_entity,
@@ -75,15 +79,18 @@ where
 pub struct MysqlConfigStore {
     pool: MySqlPool,
     /// 事件广播通道(构造时创建一次,subscribe 复用)
-    event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    event_tx: broadcast::Sender<ConfigNotification>,
     /// Poller 轮询任务启动标记,防止多次调用 subscribe() 重复启动多个 Poller 协程
     poller_started: AtomicBool,
     /// Poller 任务句柄:store 被 Drop(优雅停机)时 abort,避免分离任务在关闭期继续查库
     poller_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 优雅停机取消令牌
+    shutdown_token: CancellationToken,
 }
 
 impl Drop for MysqlConfigStore {
     fn drop(&mut self) {
+        self.shutdown_token.cancel();
         if let Some(handle) = self.poller_task.lock().take() {
             handle.abort();
         }
@@ -218,6 +225,7 @@ impl MysqlConfigStore {
             event_tx,
             poller_started: AtomicBool::new(false),
             poller_task: Mutex::new(None),
+            shutdown_token: CancellationToken::new(),
         })
     }
 
@@ -369,7 +377,7 @@ impl ConfigStore for MysqlConfigStore {
         .await
     }
 
-    async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>> {
+    async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {
         if self
             .poller_started
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -377,6 +385,7 @@ impl ConfigStore for MysqlConfigStore {
         {
             let pool = self.pool.clone();
             let event_tx = self.event_tx.clone();
+            let poller_shutdown = self.shutdown_token.clone();
 
             let handle = tokio::spawn(async move {
                 // 查询失败/超时时的退避间隔:1s -> 2s -> 4s -> ... 上限 30s,
@@ -430,14 +439,26 @@ impl ConfigStore for MysqlConfigStore {
                 loop {
                     // 用 sleep 而非 interval:interval 重建后首次 tick 立即返回,
                     // 会使退避失效并退化为 ~100ms 热循环。
-                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        _ = poller_shutdown.cancelled() => {
+                            log::info!("MySQL 动态配置轮询任务收到优雅停机信号，退出");
+                            break;
+                        }
+                    }
 
                     let jitter_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.subsec_nanos() % 200)
                         .unwrap_or(0) as u64;
                     if jitter_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
+                            _ = poller_shutdown.cancelled() => {
+                                log::info!("MySQL 动态配置轮询任务收到优雅停机信号，退出");
+                                break;
+                            }
+                        }
                     }
 
                     let query_fut = sqlx::query_scalar::<_, i64>(
@@ -460,23 +481,29 @@ impl ConfigStore for MysqlConfigStore {
                                             db_version
                                         );
                                         local_version = db_version;
+                                        let config_arc = Arc::new(config);
                                         let events = match prev_config.take() {
                                             Some(prev) => {
-                                                let evs = diff_configs(&prev, &config);
+                                                let evs = diff_configs(&prev, &config_arc);
                                                 if evs.is_empty() {
                                                     // 若版本自增但配置实体无内容差异，广播 FullReload 确保数据面收敛
-                                                    vec![ConfigEvent::FullReload(config.clone())]
+                                                    vec![ConfigEvent::FullReload(
+                                                        (*config_arc).clone(),
+                                                    )]
                                                 } else {
                                                     evs
                                                 }
                                             }
                                             None => {
-                                                vec![ConfigEvent::FullReload(config.clone())]
+                                                vec![ConfigEvent::FullReload((*config_arc).clone())]
                                             }
                                         };
-                                        prev_config = Some(config);
+                                        prev_config = Some((*config_arc).clone());
                                         if !events.is_empty() {
-                                            let _ = event_tx.send(events);
+                                            let _ = event_tx.send(ConfigNotification {
+                                                config: config_arc,
+                                                events,
+                                            });
                                         }
                                         Ok(())
                                     }
@@ -525,6 +552,10 @@ impl ConfigStore for MysqlConfigStore {
         Ok(self.event_tx.subscribe())
     }
 
+    fn shutdown(&self) {
+        self.shutdown_token.cancel();
+    }
+
     // ==================== 行级 CRUD(统一经 with_write_tx 纳入 QUERY_TIMEOUT 保护) ====================
 
     async fn create_route(&self, route: RouteDefinition) -> Result<()> {
@@ -563,7 +594,8 @@ impl ConfigStore for MysqlConfigStore {
     }
 
     async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
-        validate_route_entity(&route)?;
+        validate_route_entity(&route)
+            .map_err(|e| anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string())))?;
         self.with_write_tx(|tx| {
             Box::pin(async move {
                 let is_new = Self::upsert_route_inner(&route, tx).await?;
@@ -603,9 +635,14 @@ impl ConfigStore for MysqlConfigStore {
             };
             let mut route = row.into_def()?;
             modify(&mut route).context("修改路由失败")?;
-            validate_route_entity(&route)?;
+            validate_route_entity(&route).map_err(|e| {
+                anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string()))
+            })?;
             if route.id != id {
-                anyhow::bail!("路由 id 不可修改(禁止重命名): {} -> {}", id, route.id);
+                anyhow::bail!(galax_common::StoreError::Validation(format!(
+                    "路由 id 不可修改(禁止重命名): {} -> {}",
+                    id, route.id
+                )));
             }
             Self::upsert_route_inner(&route, &mut tx).await?;
             Self::bump_version(&mut tx).await?;
@@ -637,7 +674,8 @@ impl ConfigStore for MysqlConfigStore {
     }
 
     async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool> {
-        validate_service_entity(&name, &service)?;
+        validate_service_entity(&name, &service)
+            .map_err(|e| anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string())))?;
         self.with_write_tx(|tx| {
             Box::pin(async move {
                 let is_new = Self::upsert_service_inner(&name, &service, tx).await?;
@@ -662,9 +700,9 @@ impl ConfigStore for MysqlConfigStore {
                     .iter()
                     .any(|u| galax_common::mcp::strip_upstream_prefix(u) == name)
                 {
-                    return Err(anyhow::anyhow!(
-                        "服务 [{name}] 仍被 MCP 服务的 upstream 引用,请先解除引用再删除"
-                    ));
+                    return Err(anyhow::anyhow!(galax_common::StoreError::Conflict(
+                        format!("服务 [{name}] 仍被 MCP 服务的 upstream 引用,请先解除引用再删除")
+                    )));
                 }
                 let deleted = Self::delete_service_inner(&name, tx).await?;
                 Ok(((), deleted))
@@ -674,7 +712,8 @@ impl ConfigStore for MysqlConfigStore {
     }
 
     async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool> {
-        validate_certificate_entity(&cert)?;
+        validate_certificate_entity(&cert)
+            .map_err(|e| anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string())))?;
         self.with_write_tx(|tx| {
             Box::pin(async move {
                 let is_new = Self::upsert_certificate_inner(&cert, tx).await?;
@@ -707,7 +746,8 @@ impl ConfigStore for MysqlConfigStore {
     }
 
     async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool> {
-        validate_domain_entity(&domain)?;
+        validate_domain_entity(&domain)
+            .map_err(|e| anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string())))?;
         self.with_write_tx(|tx| {
             Box::pin(async move {
                 let is_new = Self::upsert_domain_inner(&domain, tx).await?;
@@ -769,7 +809,11 @@ impl ConfigStore for MysqlConfigStore {
     async fn upsert_mcp_service(&self, service: McpServiceConfig) -> Result<bool> {
         self.with_write_tx(|tx| {
             Box::pin(async move {
-                Self::validate_mcp_cross_entities(&service, tx).await?;
+                Self::validate_mcp_cross_entities(&service, tx)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string()))
+                    })?;
                 let is_new = Self::upsert_mcp_service_inner(&service, tx).await?;
                 Ok((is_new, true))
             })
@@ -824,7 +868,8 @@ impl ConfigStore for MysqlConfigStore {
     }
 
     async fn upsert_discovery_source(&self, source: DiscoveryConfig) -> Result<bool> {
-        galax_common::config::validate_discovery_source_entity(&source)?;
+        galax_common::config::validate_discovery_source_entity(&source)
+            .map_err(|e| anyhow::anyhow!(galax_common::StoreError::Validation(e.to_string())))?;
         self.with_write_tx(|tx| {
             Box::pin(async move {
                 let is_new = Self::upsert_discovery_source_inner(&source, tx).await?;

@@ -50,14 +50,8 @@ impl ProxyEngine {
             }
         }
 
-        if let Some(plugins) = ctx.plugins.take() {
-            for plugin in plugins.iter() {
-                if !plugin
-                    .phases()
-                    .contains(galax_plugin::PluginPhases::LOGGING)
-                {
-                    continue;
-                }
+        if let Some(pipeline) = ctx.plugins.clone() {
+            for plugin in pipeline.logging_filters.iter() {
                 plugin.logging(session, ctx).await;
             }
         }
@@ -231,15 +225,15 @@ impl ProxyEngine {
         //   同一请求在熔断器滑动窗口占两条记录,失败率被系统性双倍计;
         // - 下游侧错误(客户端上传/下载中断):不是上游失败,计入会把
         //   攻击者/慢客户端的断开行为转化为对合法流量的连带熔断。
-        if let Some(plugins) = ctx.plugins.take() {
-            if !responded && !matches!(e.esource(), pingora::ErrorSource::Downstream) {
-                for plugin in plugins.iter() {
-                    if let Err(e) = plugin.on_proxy_error(ctx).await {
-                        log::warn!("插件 [{}] on_proxy_error 执行失败: {:?}", plugin.name(), e);
-                    }
+        if let Some(pipeline) = ctx.plugins.clone()
+            && !responded
+            && !matches!(e.esource(), pingora::ErrorSource::Downstream)
+        {
+            for plugin in pipeline.on_proxy_error_filters.iter() {
+                if let Err(e) = plugin.on_proxy_error(ctx).await {
+                    log::warn!("插件 [{}] on_proxy_error 执行失败: {:?}", plugin.name(), e);
                 }
             }
-            ctx.plugins = Some(plugins);
         }
 
         // peer 选择期错误(路由缺失/无可用实例/LB 构建失败/DNS 解析失败/

@@ -266,6 +266,8 @@ impl Gateway {
         };
 
         let prev = self.state.load_full();
+        let global_plugins_unchanged =
+            self.base_config.load().global_plugins == config_arc.global_plugins;
         let config_for_build = config_arc.clone();
         let discovered_for_build = discovered.clone();
         let default_paths_owned = self.control.default_cert_paths.clone();
@@ -282,6 +284,7 @@ impl Gateway {
                 need_route,
                 need_tls,
                 need_mcp,
+                global_plugins_unchanged,
                 prefetched: &prefetched,
                 instance_cache: &instance_cache,
             })
@@ -355,143 +358,111 @@ impl Gateway {
         self.apply_discovery_source_events(events).await;
     }
 
-    /// 应用 `DiscoverySource*` 事件:异步构建新增/更新的发现客户端并注入 Composite,
+    /// 应用 `DiscoverySource*` 事件:结构化并发构建新增/更新的发现客户端并注入 Composite,
     /// 同步移除已删除的发现源。
+    ///
+    /// 使用 `JoinSet` 纳管并发构建任务并响应停机信号，杜绝孤儿任务；仅当全部变更均成功
+    /// 应用时才更新 `last_synced_discovery`，若存在失败则置 `None` 以便后续补偿同步。
     async fn apply_discovery_source_events(&self, events: &[ConfigEvent]) {
+        let Some(composite) = self.lb_registry.discovery_client().cloned() else {
+            return;
+        };
+
+        let mut upserts = Vec::new();
         let mut had_discovery_event = false;
+        let mut any_failed = false;
+
         for event in events {
             match event {
                 ConfigEvent::DiscoverySourceUpserted(src) => {
                     had_discovery_event = true;
-                    if let Some(composite) = self.lb_registry.discovery_client() {
-                        let composite = composite.clone();
-                        let src = src.clone();
-                        let id = src.id().to_string();
-                        let base_config = self.base_config.clone();
-                        let shutdown = self.shutdown.clone();
-                        tokio::spawn(async move {
-                            tokio::select! {
-                                res = build_discovery_client_from_config(&src) => match res {
-                                    Ok(client) => {
-                                        match base_config
-                                            .load_full()
-                                            .discovery_sources
-                                            .iter()
-                                            .find(|s| s.id() == id)
-                                        {
-                                            Some(current) if current == &src => {
-                                                log::info!("发现源已新增/更新 [id={}]", id);
-                                                composite.add_client(client).await;
-                                            }
-                                            Some(_) => log::info!(
-                                                "发现源 [id={}] 在构建期间已被更新，已忽略旧版本构建",
-                                                id
-                                            ),
-                                            None => {
-                                                log::info!(
-                                                    "发现源 [id={}] 在构建期间已被移除，已忽略该变更",
-                                                    id
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Err(e) => log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, e),
-                                },
-                                _ = shutdown.cancelled() => {
-                                    log::info!("发现源 [id={}] 构建期间收到停机信号，已取消", id);
-                                }
-                            }
-                        });
-                    }
+                    upserts.push(src.clone());
                 }
                 ConfigEvent::DiscoverySourceDeleted(id) => {
                     had_discovery_event = true;
-                    if let Some(composite) = self.lb_registry.discovery_client() {
-                        let removed = composite.remove_client(id).await;
-                        log::info!("发现源已删除 [id={}, removed={}]", id, removed);
-                    }
+                    let removed = composite.remove_client(id).await;
+                    log::info!("发现源已删除 [id={}, removed={}]", id, removed);
                 }
                 _ => {}
             }
         }
+
+        if !upserts.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            let shutdown = self.shutdown.clone();
+            for src in upserts {
+                let id = src.id().to_string();
+                let child_shutdown = shutdown.clone();
+                join_set.spawn(async move {
+                    tokio::select! {
+                        res = build_discovery_client_from_config(&src) => (id, src, res),
+                        _ = child_shutdown.cancelled() => (
+                            id,
+                            src,
+                            Err(anyhow::anyhow!("收到停机信号，发现客户端构建已取消")),
+                        ),
+                    }
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((id, src, Ok(client))) => {
+                        match self
+                            .base_config
+                            .load_full()
+                            .discovery_sources
+                            .iter()
+                            .find(|s| s.id() == id)
+                        {
+                            Some(current) if current == &src => {
+                                log::info!("发现源已新增/更新 [id={}]", id);
+                                composite.add_client(client).await;
+                            }
+                            Some(_) => log::info!(
+                                "发现源 [id={}] 在构建期间已被更新，已忽略旧版本构建",
+                                id
+                            ),
+                            None => {
+                                log::info!("发现源 [id={}] 在构建期间已被移除，已忽略该变更", id)
+                            }
+                        }
+                    }
+                    Ok((id, _, Err(e))) => {
+                        any_failed = true;
+                        log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, e);
+                    }
+                    Err(e) => {
+                        any_failed = true;
+                        log::error!("发现客户端构建任务异常退出: {:?}", e);
+                    }
+                }
+            }
+        }
+
         if had_discovery_event {
-            *self.control.last_synced_discovery.lock() =
-                Some(self.base_config.load().discovery_sources.clone());
+            if any_failed {
+                *self.control.last_synced_discovery.lock() = None;
+            } else {
+                *self.control.last_synced_discovery.lock() =
+                    Some(self.base_config.load().discovery_sources.clone());
+            }
         }
     }
 
     /// 全量替换服务发现衍生的服务名集合。
+    ///
+    /// 服务名集合变更仅影响路由表与路由级插件缓存，不涉及 TLS 证书与 MCP 注册表，
+    /// 因此通过选择性重建直接复用旧 `TlsCertificateManager` 与 `McpRegistry`，
+    /// 避免周期性服务发现轮询引发证书重载与 MCP OpenAPI 预取抖动。
     pub async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
-        let mut base_for_prefetch = self.base_config.load_full();
-        let mcp_fingerprint = base_for_prefetch.mcp_services.clone();
-        let cached = {
-            let cache = self.control.mcp_prefetch_cache.lock();
-            match &*cache {
-                Some((prev_fp, prev)) if *prev_fp == mcp_fingerprint => Some(prev.clone()),
-                _ => None,
-            }
-        };
-        let mut prefetched = match cached {
-            Some(p) => p,
-            None => {
-                let fresh = prefetch_mcp_openapi(&base_for_prefetch).await;
-                self.control
-                    .mcp_prefetch_cache
-                    .lock()
-                    .replace((mcp_fingerprint, fresh.clone()));
-                fresh
-            }
-        };
-
-        const MAX_PREFETCH_RETRIES: usize = 2;
-        let (_guard, base) = {
-            let mut attempt = 0usize;
-            loop {
-                let guard = self.control.state_mutex.lock().await;
-                let current_base = self.base_config.load_full();
-                let prefetch_snapshot: HashMap<&str, &galax_config::OpenapiConfig> =
-                    base_for_prefetch
-                        .mcp_services
-                        .iter()
-                        .map(|s| (s.id.as_str(), &s.openapi))
-                        .collect();
-                let stale = current_base
-                    .mcp_services
-                    .iter()
-                    .filter(|svc| svc.enabled)
-                    .any(|svc| match prefetch_snapshot.get(svc.id.as_str()) {
-                        Some(prev) => *prev != &svc.openapi,
-                        None => true,
-                    });
-                if !stale || attempt >= MAX_PREFETCH_RETRIES {
-                    if stale {
-                        log::warn!(
-                            "MCP OpenAPI 配置在连续 {} 轮预取窗口内持续变化，回退按最新快照局部构建",
-                            MAX_PREFETCH_RETRIES
-                        );
-                    }
-                    break (guard, current_base);
-                }
-                attempt += 1;
-                drop(guard);
-                log::info!(
-                    "检测到发现更新预取窗口期间 MCP 配置发生变更，释放锁并重新预取 OpenAPI (第 {attempt} 次)"
-                );
-                let fresh = prefetch_mcp_openapi(&current_base).await;
-                let fp = current_base.mcp_services.clone();
-                self.control
-                    .mcp_prefetch_cache
-                    .lock()
-                    .replace((fp, fresh.clone()));
-                base_for_prefetch = current_base;
-                prefetched = fresh;
-            }
-        };
-        drop(base_for_prefetch);
+        let _guard = self.control.state_mutex.lock().await;
+        let base = self.base_config.load_full();
+        let prev = self.state.load_full();
         let base_routes_count = base.routes.len();
         let discovered_count = services.len();
 
-        let config_for_build = base;
+        let config_for_build = base.clone();
         let services_for_build = services;
         let services_clone = services_for_build.clone();
         let default_paths_owned = self.control.default_cert_paths.clone();
@@ -500,18 +471,24 @@ impl Gateway {
             let default_paths = default_paths_owned
                 .as_ref()
                 .map(|(c, k)| (c.as_str(), k.as_str()));
-            try_build_state(
-                &config_for_build,
-                &services_clone,
-                default_paths,
-                &prefetched,
-                &instance_cache,
-            )
+            let empty_prefetched = HashMap::new();
+            try_rebuild_state_selective(SelectiveRebuildParams {
+                base: &config_for_build,
+                discovered: &services_clone,
+                default_cert_paths: default_paths,
+                prev: &prev,
+                need_route: true,
+                need_tls: false,
+                need_mcp: false,
+                global_plugins_unchanged: true,
+                prefetched: &empty_prefetched,
+                instance_cache: &instance_cache,
+            })
         })
         .await;
 
-        let (new_state, merged_count) = match build_result {
-            Ok(Ok(x)) => x,
+        let new_state = match build_result {
+            Ok(Ok(s)) => Arc::new(s),
             Ok(Err(e)) => {
                 self.handle_rebuild_failure("服务发现变更", &e);
                 return false;
@@ -525,12 +502,19 @@ impl Gateway {
             }
         };
 
+        let merged_count = new_state.route_registry.routes().len();
         self.control
             .discovered_services
             .store(Arc::new(services_for_build));
-        self.state.store(Arc::new(new_state));
+        self.state.store(new_state.clone());
 
         drop(_guard);
+
+        let active_keys =
+            collect_active_plugin_keys(&base.global_plugins, &new_state.route_registry);
+        self.control
+            .plugin_instance_cache
+            .cleanup_orphans(&active_keys);
 
         self.handle_rebuild_success(merged_count, base_routes_count, discovered_count);
         true

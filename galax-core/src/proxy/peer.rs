@@ -70,21 +70,19 @@ impl ProxyEngine {
             .await
             .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
 
-        let healthy_instances = lb.healthy_instances();
-
-        let plugins = ctx.plugins.take();
-        let has_peer_filter = plugins
-            .as_deref()
-            .is_some_and(|p| !p.is_empty() && p.iter().any(|pl| pl.has_upstream_peer_filter()));
+        let pipeline = ctx.plugins.clone();
+        let has_peer_filter = pipeline
+            .as_ref()
+            .is_some_and(|p| p.has_upstream_peer_filters());
         let has_failed_exclusions = !ctx.failed_instances.is_empty();
 
         let chosen_instance = if has_peer_filter || has_failed_exclusions {
-            let mut instances = (*healthy_instances).clone();
+            let mut instances = (*lb.healthy_instances()).clone();
             if has_failed_exclusions {
                 instances.retain(|inst| !ctx.failed_instances.contains(&inst.instance_id));
             }
-            if has_peer_filter && let Some(ref plugins_slice) = plugins {
-                for plugin in plugins_slice.iter() {
+            if let Some(ref p) = pipeline {
+                for plugin in p.upstream_peer_filters.iter() {
                     if let Err(e) = plugin
                         .upstream_peer_filter(session, &mut instances, ctx)
                         .await
@@ -94,26 +92,20 @@ impl ProxyEngine {
                             plugin.name(),
                             e
                         );
-                        ctx.plugins = plugins;
                         return Err(pingora::Error::new_str(
                             proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR,
                         ));
                     }
                 }
             }
-            ctx.plugins = plugins;
             if instances.is_empty() {
                 return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
             }
             let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
             lb.choose_with_key(&instances, hash_key)
         } else {
-            ctx.plugins = plugins;
-            if healthy_instances.is_empty() {
-                return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
-            }
             let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
-            lb.choose_with_key(&healthy_instances, hash_key)
+            lb.choose_primary_with_key(hash_key)
         };
 
         let instance = chosen_instance
@@ -143,7 +135,7 @@ impl ProxyEngine {
             instance.port
         };
 
-        ctx.acquire_target_instance(instance.clone());
+        ctx.bind_target_instance(instance.clone(), lb.needs_conn_tracking());
 
         Ok((instance.ip.clone(), port, sni, protocol))
     }
@@ -311,35 +303,32 @@ impl ProxyEngine {
             peer.options.alpn = pingora::protocols::tls::ALPN::H2;
         }
 
+        let global_timeouts = self.global_timeouts.load();
         peer.options.connection_timeout = Some(resolve_connect_timeout(
             route_timeout,
             service_timeout,
-            self.global_timeouts.connect,
+            global_timeouts.connect,
         ));
         peer.options.read_timeout = Some(resolve_read_timeout(
             route_timeout,
             service_timeout,
-            self.global_timeouts.read,
+            global_timeouts.read,
             is_ws,
         ));
         peer.options.write_timeout = Some(resolve_write_timeout(
             route_timeout,
             service_timeout,
-            self.global_timeouts.write,
+            global_timeouts.write,
             is_ws,
         ));
-        peer.options.idle_timeout = resolve_idle_timeout(
-            route_timeout,
-            service_timeout,
-            self.global_timeouts.idle,
-            is_ws,
-        );
+        peer.options.idle_timeout =
+            resolve_idle_timeout(route_timeout, service_timeout, global_timeouts.idle, is_ws);
         peer.options.tcp_keepalive = resolve_tcp_keepalive(
             route_timeout,
             service_timeout,
-            self.global_timeouts.tcp_keepalive_idle,
-            self.global_timeouts.tcp_keepalive_interval,
-            self.global_timeouts.tcp_keepalive_count,
+            global_timeouts.tcp_keepalive_idle,
+            global_timeouts.tcp_keepalive_interval,
+            global_timeouts.tcp_keepalive_count,
         );
     }
 }

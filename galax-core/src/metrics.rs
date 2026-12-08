@@ -96,6 +96,14 @@ lazy_static! {
     )
     .expect("注册 galax_ws_active_connections 指标失败");
 
+    /// 上游连接建立与复用计数。标签: `reused`（`true` 表示复用连接池连接，`false` 表示新建连接）。
+    pub static ref UPSTREAM_CONNECTIONS: IntCounterVec = register_int_counter_vec!(
+        "galax_upstream_connections_total",
+        "上游连接建立与连接池复用总数",
+        &["reused"]
+    )
+    .expect("注册 galax_upstream_connections_total 指标失败");
+
     // ==================== MCP 指标(设计文档 §12.1)====================
 
     /// MCP 请求总数。标签:服务 / JSON-RPC 方法 / 传输协议(streamable|sse)。

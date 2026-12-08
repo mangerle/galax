@@ -54,10 +54,10 @@ fn test_build_plugin_cache_sorts_by_order() {
 
     let cache = build_plugin_cache(&registry, &global_plugins).unwrap();
     let chain = cache.get("r1").expect("应存在 r1 插件链");
-    assert_eq!(chain.len(), 3, "应有 2 个路由插件 + 1 个全局插件");
-    assert_eq!(chain[0].name(), "Header", "order=50 最优先");
-    assert_eq!(chain[1].name(), "RateLimit", "order=100 居中");
-    assert_eq!(chain[2].name(), "Header", "order=200 最后");
+    assert_eq!(chain.all.len(), 3, "应有 2 个路由插件 + 1 个全局插件");
+    assert_eq!(chain.all[0].name(), "Header", "order=50 最优先");
+    assert_eq!(chain.all[1].name(), "RateLimit", "order=100 居中");
+    assert_eq!(chain.all[2].name(), "Header", "order=200 最后");
 }
 
 #[test]

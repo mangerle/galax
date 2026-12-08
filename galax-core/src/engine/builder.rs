@@ -18,12 +18,8 @@ use super::{GatewayState, MCP_ROUTE_ID};
 pub(crate) type PrefetchedOpenapi =
     HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>, String>>;
 
-/// MCP 预取缓存条目:(mcp_services 配置指纹, 预取结果),供
-/// [`super::Gateway::mcp_prefetch_cache`] 复用——配置指纹不变时跳过网络拉取。
-pub(crate) type McpPrefetchEntry = (Vec<galax_config::McpServiceConfig>, PrefetchedOpenapi);
-
-/// 单条路由的插件执行链:按 order 排序后固化的只读共享切片。
-pub type PluginChain = Arc<[Arc<dyn GatewayPlugin>]>;
+/// 单条路由的插件执行流水线:按阶段预分桶固化的只读共享实例。
+pub type PluginChain = Arc<galax_plugin::CompiledPluginPipeline>;
 
 /// 路由 id → 插件执行链 的缓存表。
 pub type PluginCache = HashMap<String, PluginChain>;
@@ -49,10 +45,29 @@ impl PluginInstanceCache {
         def: &PluginDefinition,
     ) -> Result<Arc<dyn GatewayPlugin>> {
         let key = plugin_cache_key(scope, def);
+        let scope_name_prefix = format!("{scope}:{}:", def.name);
         {
-            let guard = self.inner.lock();
+            let mut guard = self.inner.lock();
             if let Some(existing) = guard.get(&key) {
                 return Ok(existing.clone());
+            }
+            // 若同作用域同名插件的旧实例支持原位热更新，直接更新参数并迁移缓存键，
+            // 保留并发计数、熔断窗口等活跃运行态。
+            if let Some(old_key) = guard
+                .keys()
+                .find(|k| k.starts_with(&scope_name_prefix))
+                .cloned()
+                && let Some(existing) = guard.get(&old_key).cloned()
+                && existing.try_reconfigure(def.args.as_ref())?
+            {
+                guard.remove(&old_key);
+                guard.insert(key, existing.clone());
+                log::info!(
+                    "插件实例已原位热更新配置并保留运行态: scope={}, name={}",
+                    scope,
+                    def.name
+                );
+                return Ok(existing);
             }
         }
         // create_plugin 在锁外执行(可能较重),随后双检插入,并发构建时先创建者胜
@@ -116,6 +131,68 @@ pub fn collect_active_plugin_keys(
 ///
 /// fail-closed 语义:任一插件构建失败(未知插件名/配置解析失败)即整体返回错误,
 /// 由调用方保留旧 state 并计入重建失败指标。
+/// 针对给定路由表构建插件流水线缓存：若全局插件与单条路由的插件定义均未变化，
+/// 直接复用旧 `GatewayState` 中已编译分桶的 `Arc<CompiledPluginPipeline>`，避免全量重排与重分桶。
+pub(crate) fn build_plugin_cache_incremental(
+    route_registry: &RouteRegistry,
+    global_plugins: &[PluginDefinition],
+    instance_cache: &PluginInstanceCache,
+    prev: Option<(&RouteRegistry, &PluginCache)>,
+    global_plugins_unchanged: bool,
+) -> Result<PluginCache> {
+    if global_plugins_unchanged && let Some((prev_registry, prev_cache)) = prev {
+        let mut plugin_map = HashMap::with_capacity(route_registry.routes().len());
+        let mut global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>> = None;
+
+        for (route_id, route) in route_registry.routes() {
+            if let Some(old_route) = prev_registry.routes().get(route_id)
+                && old_route.plugins == route.plugins
+                && let Some(existing_chain) = prev_cache.get(route_id)
+            {
+                plugin_map.insert(route_id.clone(), existing_chain.clone());
+                continue;
+            }
+
+            let global_list = match global_list_opt {
+                Some(ref list) => list,
+                None => {
+                    let mut list = Vec::with_capacity(global_plugins.len());
+                    for def in global_plugins {
+                        let plugin = instance_cache
+                            .get_or_create("global", def)
+                            .with_context(|| format!("全局插件 [name={}] 构建失败", def.name))?;
+                        list.push((plugin, def.order));
+                    }
+                    global_list_opt = Some(list);
+                    global_list_opt.as_ref().expect("已初始化 global_list_opt")
+                }
+            };
+
+            let mut merged_list = global_list.clone();
+            for def in &route.plugins {
+                let plugin = instance_cache
+                    .get_or_create(route_id, def)
+                    .with_context(|| {
+                        format!("路由 [id={}] 插件 [name={}] 构建失败", route.id, def.name)
+                    })?;
+                merged_list.push((plugin, def.order));
+            }
+            merged_list.sort_by_key(|item| item.1);
+            let ordered_plugins: Vec<Arc<dyn GatewayPlugin>> =
+                merged_list.into_iter().map(|item| item.0).collect();
+            plugin_map.insert(
+                route_id.clone(),
+                Arc::new(galax_plugin::CompiledPluginPipeline::from_plugins(
+                    ordered_plugins,
+                )),
+            );
+        }
+        return Ok(plugin_map);
+    }
+
+    build_plugin_cache_with_cache(route_registry, global_plugins, instance_cache)
+}
+
 pub(crate) fn build_plugin_cache_with_cache(
     route_registry: &RouteRegistry,
     global_plugins: &[PluginDefinition],
@@ -148,8 +225,11 @@ pub(crate) fn build_plugin_cache_with_cache(
         // 按照 order 优先级从小到大稳定排序,order 越小越先执行
         merged_list.sort_by_key(|item| item.1);
 
-        // 提取最终有序的插件特征对象列表，并收集为只读 Arc Slice (零内存拷贝)
-        let route_chain: PluginChain = merged_list.into_iter().map(|item| item.0).collect();
+        let ordered_plugins: Vec<Arc<dyn GatewayPlugin>> =
+            merged_list.into_iter().map(|item| item.0).collect();
+        let route_chain: PluginChain = Arc::new(
+            galax_plugin::CompiledPluginPipeline::from_plugins(ordered_plugins),
+        );
         plugin_map.insert(route_id.clone(), route_chain);
     }
     Ok(plugin_map)
@@ -312,6 +392,7 @@ pub(crate) struct SelectiveRebuildParams<'a> {
     pub need_route: bool,
     pub need_tls: bool,
     pub need_mcp: bool,
+    pub global_plugins_unchanged: bool,
     pub prefetched: &'a PrefetchedOpenapi,
     pub instance_cache: &'a PluginInstanceCache,
 }
@@ -328,22 +409,25 @@ pub(crate) fn try_rebuild_state_selective(
         need_route,
         need_tls,
         need_mcp,
+        global_plugins_unchanged,
         prefetched,
         instance_cache,
     } = params;
     let (route_registry, plugin_cache) = if need_route {
         let registry = Arc::new(build_route_registry(base, discovered)?);
-        let cache = Arc::new(build_plugin_cache_with_cache(
+        let cache = Arc::new(build_plugin_cache_incremental(
             &registry,
             &base.global_plugins,
             instance_cache,
+            Some((&prev.route_registry, &prev.plugin_cache)),
+            global_plugins_unchanged,
         )?);
         (registry, cache)
     } else {
         (prev.route_registry.clone(), prev.plugin_cache.clone())
     };
     let tls_cert_manager = if need_tls {
-        Arc::new(crate::tls::TlsCertificateManager::new(
+        Arc::new(prev.tls_cert_manager.rebuild_incremental(
             &base.certificates,
             &base.domains,
             default_cert_paths,

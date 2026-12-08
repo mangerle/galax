@@ -60,8 +60,9 @@ pub(crate) trait UpstreamHandler: Send + Sync {
     ) -> pingora::Result<()>;
 
     /// 发往上游前的请求头改写阶段。
-    fn upstream_request_filter(
+    async fn upstream_request_filter(
         &self,
+        session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()>;
@@ -120,14 +121,8 @@ async fn run_response_plugins(
     upstream_response: &mut ResponseHeader,
     ctx: &mut GatewayCtx,
 ) {
-    if let Some(plugins) = ctx.plugins.take() {
-        for plugin in plugins.iter() {
-            if !plugin
-                .phases()
-                .contains(galax_plugin::PluginPhases::RESPONSE_FILTER)
-            {
-                continue;
-            }
+    if let Some(pipeline) = ctx.plugins.clone() {
+        for plugin in pipeline.response_filters.iter() {
             if let Err(e) = plugin
                 .response_filter(session, upstream_response, ctx)
                 .await
@@ -135,7 +130,6 @@ async fn run_response_plugins(
                 error!("后置插件 [{}] 执行失败: {:?}", plugin.name(), e);
             }
         }
-        ctx.plugins = Some(plugins);
     }
 }
 
@@ -221,14 +215,8 @@ impl UpstreamHandler for HttpUpstreamHandler {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
-        if let Some(plugins) = ctx.plugins.take() {
-            for plugin in plugins.iter() {
-                if !plugin
-                    .phases()
-                    .contains(galax_plugin::PluginPhases::REQUEST_BODY_FILTER)
-                {
-                    continue;
-                }
+        if let Some(pipeline) = ctx.plugins.clone() {
+            for plugin in pipeline.request_body_filters.iter() {
                 match plugin
                     .request_body_filter(session, body, end_of_stream, ctx)
                     .await
@@ -251,7 +239,6 @@ impl UpstreamHandler for HttpUpstreamHandler {
                             status,
                             ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
                         );
-                        ctx.plugins = Some(plugins);
                         return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                     }
                     Err(e) => {
@@ -274,22 +261,37 @@ impl UpstreamHandler for HttpUpstreamHandler {
                         );
                         let _ = respond_short_circuit(session, 500, &err_json, None).await;
                         *body = None;
-                        ctx.plugins = Some(plugins);
                         return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                     }
                 }
             }
-            ctx.plugins = Some(plugins);
         }
         Ok(())
     }
 
-    fn upstream_request_filter(
+    async fn upstream_request_filter(
         &self,
+        session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
+        if let Some(pipeline) = ctx.plugins.clone() {
+            for plugin in pipeline.upstream_request_filters.iter() {
+                if let Err(e) = plugin
+                    .upstream_request_filter(session, upstream_request, ctx)
+                    .await
+                {
+                    error!(
+                        "[{}] 插件 [{}] 执行 upstream_request_filter 失败: {:?}",
+                        ctx.request_id,
+                        plugin.name(),
+                        e
+                    );
+                    return Err(pingora::Error::new_str("PluginUpstreamRequestFilterError"));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -315,14 +317,8 @@ impl UpstreamHandler for HttpUpstreamHandler {
         end_of_stream: bool,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<Option<Duration>> {
-        if let Some(plugins) = ctx.plugins.take() {
-            for plugin in plugins.iter() {
-                if !plugin
-                    .phases()
-                    .contains(galax_plugin::PluginPhases::RESPONSE_BODY_FILTER)
-                {
-                    continue;
-                }
+        if let Some(pipeline) = ctx.plugins.clone() {
+            for plugin in pipeline.response_body_filters.iter() {
                 match plugin.response_body_filter(session, body, end_of_stream, ctx) {
                     Ok(PluginAction::Continue) => {}
                     Ok(PluginAction::ShortCircuit { reason, .. }) => {
@@ -338,7 +334,6 @@ impl UpstreamHandler for HttpUpstreamHandler {
                             status,
                             ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
                         );
-                        ctx.plugins = Some(plugins);
                         return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                     }
                     Err(e) => {
@@ -350,7 +345,6 @@ impl UpstreamHandler for HttpUpstreamHandler {
                     }
                 }
             }
-            ctx.plugins = Some(plugins);
         }
         Ok(None)
     }
@@ -411,8 +405,9 @@ impl UpstreamHandler for McpUpstreamHandler {
         Ok(())
     }
 
-    fn upstream_request_filter(
+    async fn upstream_request_filter(
         &self,
+        _session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {

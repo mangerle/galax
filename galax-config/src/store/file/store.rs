@@ -2,11 +2,11 @@ use super::watcher::{effective_parent, spawn_watcher};
 use crate::dynamic::{DynamicConfig, parse_dynamic_config};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore};
+use galax_common::store::{ConfigModify, ConfigNotification, ConfigStore};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, broadcast};
+use tokio_util::sync::CancellationToken;
 
 /// 基于本地文件系统的动态配置(单文件模式)。
 #[derive(Debug)]
@@ -16,18 +16,18 @@ pub struct FileConfigStore {
     /// 写操作互斥锁,保证 read-modify-write 原子性
     write_lock: Mutex<()>,
     /// 事件广播通道
-    event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    event_tx: broadcast::Sender<ConfigNotification>,
     /// 一次性缓存
     initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
-    /// 文件监听线程停止标志
-    stop_flag: Arc<AtomicBool>,
+    /// 文件监听线程优雅停机令牌
+    shutdown_token: CancellationToken,
     /// 文件监听 OS 线程句柄
     watcher_handle: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for FileConfigStore {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
+        self.shutdown_token.cancel();
         if let Some(handle) = self.watcher_handle.lock().take() {
             let _ = handle.join();
         }
@@ -45,13 +45,13 @@ impl FileConfigStore {
 
         let (event_tx, _rx) = broadcast::channel(64);
         let initial_cache = Arc::new(parking_lot::Mutex::new(None));
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_token = CancellationToken::new();
         let cache_for_watcher = initial_cache.clone();
         let (initial, handle) = spawn_watcher(
             path.clone(),
             event_tx.clone(),
             cache_for_watcher,
-            stop_flag.clone(),
+            shutdown_token.clone(),
         )?;
         *initial_cache.lock() = initial;
 
@@ -60,7 +60,7 @@ impl FileConfigStore {
             write_lock: Mutex::new(()),
             event_tx,
             initial_cache,
-            stop_flag,
+            shutdown_token,
             watcher_handle: parking_lot::Mutex::new(Some(handle)),
         })
     }
@@ -161,7 +161,11 @@ impl ConfigStore for FileConfigStore {
         Ok(())
     }
 
-    async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>> {
+    async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {
         Ok(self.event_tx.subscribe())
+    }
+
+    fn shutdown(&self) {
+        self.shutdown_token.cancel();
     }
 }

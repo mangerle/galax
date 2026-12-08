@@ -36,7 +36,7 @@ pub struct ProxyEngine {
     pub lb_registry: Arc<LoadBalancerRegistry>,
     pub session_registry: Arc<galax_mcp::SessionRegistry>,
     pub(crate) base_config: Arc<ArcSwap<DynamicConfig>>,
-    pub(crate) global_timeouts: GlobalTimeouts,
+    pub(crate) global_timeouts: Arc<ArcSwap<GlobalTimeouts>>,
     pub(crate) dns_cache: mini_moka::sync::Cache<String, crate::proxy::peer::DnsCacheEntry>,
     pub(crate) shutdown: CancellationToken,
 }
@@ -85,7 +85,6 @@ pub struct ControlPlane {
     pub config_store: Arc<RwLock<Option<Arc<dyn galax_config::ConfigStore>>>>,
     pub config_store_notify: Arc<tokio::sync::Notify>,
     pub(super) default_cert_paths: Option<(String, String)>,
-    pub(crate) mcp_prefetch_cache: Arc<parking_lot::Mutex<Option<builder::McpPrefetchEntry>>>,
     pub(crate) plugin_instance_cache: PluginInstanceCache,
 }
 
@@ -114,7 +113,9 @@ impl Gateway {
         timeout_config: TimeoutConfig,
         default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {
-        let global_timeouts = GlobalTimeouts::from_config(&timeout_config);
+        let global_timeouts = Arc::new(ArcSwap::from_pointee(GlobalTimeouts::from_config(
+            &timeout_config,
+        )));
 
         let default_paths = default_cert_paths
             .as_ref()
@@ -154,7 +155,6 @@ impl Gateway {
             config_store: Arc::new(RwLock::new(None)),
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
-            mcp_prefetch_cache: Arc::new(parking_lot::Mutex::new(None)),
             plugin_instance_cache,
         });
 
@@ -170,6 +170,13 @@ impl Gateway {
     pub fn shutdown(&self) {
         self.engine.shutdown.cancel();
         self.engine.session_registry.shutdown();
+    }
+
+    /// 热更新全局默认超时基线，由数据面无锁原子读取立即生效。
+    pub fn update_global_timeouts(&self, tc: &TimeoutConfig) {
+        self.engine
+            .global_timeouts
+            .store(Arc::new(GlobalTimeouts::from_config(tc)));
     }
 
     /// 读取 [`try_build_state`] 失败累计次数

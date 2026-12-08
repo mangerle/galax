@@ -13,6 +13,18 @@ use crate::plugin::PluginDefinition;
 use crate::route::RouteDefinition;
 use crate::service::ServiceConfig;
 
+/// 配置变更推送包：将消费方所需的新快照与增量事件列表原子绑定。
+///
+/// 消除消费方收到事件后再回拉 `load_config()` 造成的双重 IO/解析开销，
+/// 并彻底杜绝 `events_T1` 与 `config_T2` 错位导致的 TOCTOU 状态撕裂。
+#[derive(Debug, Clone)]
+pub struct ConfigNotification {
+    /// 与本批事件严格对应的新版完整动态配置快照
+    pub config: Arc<DynamicConfig>,
+    /// 由基线 diff 产出的细粒度变更事件列表
+    pub events: Vec<ConfigEvent>,
+}
+
 /// 对象安全的配置修改闭包。
 ///
 /// [`ConfigStore`] 需支持 `Arc<dyn ConfigStore>` 对象分发,泛型方法不是 object-safe 的,
@@ -112,17 +124,19 @@ pub trait ConfigStore: Send + Sync {
 
     // ==================== 变更通知(唯一通道) ====================
 
-    /// 订阅配置变更事件流。必填方法,每个后端必须实现。本方法不推送当前状态。
+    /// 订阅配置变更通知流。必填方法,每个后端必须实现。本方法不推送当前状态。
     ///
-    /// broadcast 通道:事件会投递给所有消费方;但通道缓冲有限(建议 64 批),
-    /// 消费方落后过多时其未消费的早期事件会被覆盖,收到 `RecvError::Lagged(n)`——
-    /// broadcast 并不保证单个消费方不丢事件,正确性由消费方契约
-    /// 「Lagged -> load_config 全量恢复」兜底。
+    /// broadcast 通道:通知会投递给所有消费方;但通道缓冲有限(建议 64 批),
+    /// 消费方落后过多时其未消费的早期通知会被覆盖,收到 `RecvError::Lagged(n)`——
+    /// 正确性由消费方契约「Lagged -> load_config 全量恢复」兜底。
     ///
     /// **使用顺序:先调 `subscribe()` 持有接收端,再调 `load_config()` 获取初始配置。**
-    /// 先订阅可保证区间内发生的变更事件一定进入通道(不丢);全量重建是幂等的,
-    /// 重复收到事件无害。反序(先 load 后 subscribe)会永久丢失区间内的变更。
-    async fn subscribe(&self) -> Result<broadcast::Receiver<Vec<ConfigEvent>>>;
+    /// 先订阅可保证区间内发生的变更通知一定进入通道(不丢);全量重建是幂等的,
+    /// 重复收到通知无害。反序(先 load 后 subscribe)会永久丢失区间内的变更。
+    async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>>;
+
+    /// 通知配置仓库停止后台监听或轮询任务，实现与网关全局停机信号的统一优雅退场。
+    fn shutdown(&self) {}
 
     // ==================== 路由 CRUD ====================
 
