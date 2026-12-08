@@ -266,12 +266,11 @@ impl GatewayPlugin for TrafficLanePlugin {
         if self.inject_headers && !determined_lane.is_empty() {
             let req_header = session.req_header_mut();
 
-            // 注入自定义泳道头 (如 x-traffic-lane)
-            if let Ok(h_val) = http::HeaderValue::from_str(&determined_lane) {
-                req_header.headers.insert(
-                    http::header::HeaderName::from_static("x-traffic-lane"),
-                    h_val,
-                );
+            // 注入自定义泳道头 (如 x-traffic-lane)，必须走 insert_header 同步 Pingora CaseMap
+            if let Ok(h_val) = http::HeaderValue::from_str(&determined_lane)
+                && let Err(e) = req_header.insert_header("x-traffic-lane", h_val)
+            {
+                log::warn!("TrafficLane 插件: 注入 x-traffic-lane 请求头失败: {:?}", e);
             }
 
             // 注入 W3C Baggage 标准头: baggage: lane=xxx (若已有 baggage 则先剔除旧 lane= 键，防止重复)
@@ -298,10 +297,10 @@ impl GatewayPlugin for TrafficLanePlugin {
                 new_baggage_item
             };
 
-            if let Ok(bag_val) = http::HeaderValue::from_str(&combined_baggage) {
-                req_header
-                    .headers
-                    .insert(http::header::HeaderName::from_static("baggage"), bag_val);
+            if let Ok(bag_val) = http::HeaderValue::from_str(&combined_baggage)
+                && let Err(e) = req_header.insert_header("baggage", bag_val)
+            {
+                log::warn!("TrafficLane 插件: 注入 baggage 请求头失败: {:?}", e);
             }
         }
 
