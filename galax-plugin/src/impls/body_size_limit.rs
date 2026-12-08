@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::proxy::Session;
@@ -61,6 +61,12 @@ impl BodySizeLimitPlugin {
 impl GatewayPlugin for BodySizeLimitPlugin {
     fn name(&self) -> &str {
         "BodySizeLimit"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
+            | PluginPhases::REQUEST_BODY_FILTER
+            | PluginPhases::RESPONSE_BODY_FILTER
     }
 
     async fn request_filter(

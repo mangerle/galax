@@ -1,7 +1,7 @@
 use super::transform_ops::{TransformOp, apply_all_transforms};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -75,6 +75,10 @@ impl ResponseTransformPlugin {
 impl GatewayPlugin for ResponseTransformPlugin {
     fn name(&self) -> &str {
         "ResponseTransform"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::RESPONSE_FILTER | PluginPhases::RESPONSE_BODY_FILTER
     }
 
     async fn response_filter(

@@ -5,7 +5,7 @@ mod tests;
 pub use controller::{AdaptiveController, ControllerConfig, RequestPriority};
 
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -207,6 +207,10 @@ impl AdaptiveConcurrencyPlugin {
 impl GatewayPlugin for AdaptiveConcurrencyPlugin {
     fn name(&self) -> &str {
         "AdaptiveConcurrency"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING
     }
 
     async fn request_filter(

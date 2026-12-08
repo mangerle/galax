@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use bytes::Bytes;
 use mini_moka::sync::Cache;
@@ -323,6 +323,12 @@ fn should_bypass_cache(cc_header: &str) -> bool {
 impl GatewayPlugin for ResponseCachePlugin {
     fn name(&self) -> &str {
         "ResponseCache"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
+            | PluginPhases::RESPONSE_FILTER
+            | PluginPhases::RESPONSE_BODY_FILTER
     }
 
     async fn request_filter(

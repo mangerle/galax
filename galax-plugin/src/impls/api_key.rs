@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use http::HeaderValue;
 use http::header::HeaderName;
@@ -249,6 +249,10 @@ fn query_values<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = Cow<'
 impl GatewayPlugin for ApiKeyPlugin {
     fn name(&self) -> &str {
         "ApiKey"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
     }
 
     async fn request_filter(

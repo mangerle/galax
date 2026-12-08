@@ -7,7 +7,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use std::str::FromStr;
 
 /// 支持的请求 ID 生成算法
@@ -58,6 +58,10 @@ impl RequestIdPlugin {
 impl GatewayPlugin for RequestIdPlugin {
     fn name(&self) -> &str {
         "RequestId"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER
     }
 
     async fn request_filter(

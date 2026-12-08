@@ -10,7 +10,7 @@ pub use state_machine::{BreakerRuntime, BreakerState};
 pub use statistics::{BreakerThresholds, CallRecord, SlidingWindow};
 
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pingora::http::ResponseHeader;
@@ -65,6 +65,43 @@ impl CircuitBreakerPlugin {
 impl GatewayPlugin for CircuitBreakerPlugin {
     fn name(&self) -> &str {
         "CircuitBreaker"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
+            | PluginPhases::ON_PROXY_ERROR
+            | PluginPhases::RESPONSE_FILTER
+            | PluginPhases::LOGGING
+    }
+
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+        let val = match args {
+            Some(serde_json::Value::Null) | None => serde_json::json!({}),
+            Some(v) => v.clone(),
+        };
+        let cfg: CircuitBreakerConfig = serde_json::from_value(val)?;
+        let params = parse_circuit_breaker_params(cfg)?;
+        if params.fallback_status != self.fallback_status
+            || params.fallback_body.as_bytes() != self.fallback_body.as_ref()
+        {
+            return Ok(false);
+        }
+        let thresholds = BreakerThresholds {
+            failure_rate_threshold: params.failure_rate_threshold,
+            slow_call_rate_threshold: params.slow_call_rate_threshold,
+            sliding_window_size: params.sliding_window_size,
+            minimum_number_of_calls: params.minimum_number_of_calls,
+        };
+        self.runtime
+            .lock()
+            .reconfigure(state_machine::BreakerRuntimeConfig {
+                thresholds,
+                wait_duration: params.wait_duration_in_open_state,
+                slow_call_duration_ms: params.slow_call_duration_ms,
+                probe_timeout: params.probe_timeout,
+                half_open_success_threshold: params.half_open_success_threshold,
+            });
+        Ok(true)
     }
 
     async fn request_filter(
@@ -163,74 +200,81 @@ pub struct CircuitBreakerConfig {
     pub fallback_body: Option<String>,
 }
 
+fn parse_circuit_breaker_params(
+    config: CircuitBreakerConfig,
+) -> anyhow::Result<CircuitBreakerParams> {
+    let failure_rate_threshold = config.failure_rate_threshold.unwrap_or(0.5);
+    let slow_call_rate_threshold = config.slow_call_rate_threshold.unwrap_or(0.5);
+    let slow_call_duration_ms = config.slow_call_duration_ms.unwrap_or(1000);
+    let sliding_window_size = config.sliding_window_size.unwrap_or(20);
+    let minimum_number_of_calls = config.minimum_number_of_calls.unwrap_or(10);
+    let wait_duration_in_open_state =
+        Duration::from_secs(config.wait_duration_in_open_state.unwrap_or(15));
+    let probe_timeout = Duration::from_millis(config.probe_timeout_ms.unwrap_or(5000));
+    let half_open_success_threshold = config.half_open_success_threshold.unwrap_or(3);
+    if half_open_success_threshold == 0 {
+        anyhow::bail!(
+            "熔断器配置无效: half_open_success_threshold(0) 必须大于 0,为 0 时 HalfOpen 永不恢复"
+        );
+    }
+    let fallback_status = config.fallback_status.unwrap_or(503);
+    let fallback_body = config.fallback_body.unwrap_or_else(|| {
+        "{\"error\": \"Service Unavailable\", \"message\": \"服务熔断降级中,请稍后再试\"}"
+            .to_string()
+    });
+
+    if sliding_window_size == 0 {
+        anyhow::bail!(
+            "熔断器配置无效: sliding_window_size(0) 必须大于 0,窗口为 0 时熔断判定恒不触发"
+        );
+    }
+    if minimum_number_of_calls == 0 {
+        anyhow::bail!(
+            "熔断器配置无效: minimum_number_of_calls(0) 必须大于 0,为 0 时首次失败即熔断"
+        );
+    }
+    if minimum_number_of_calls > sliding_window_size {
+        anyhow::bail!(
+            "熔断器配置无效: minimum_number_of_calls({minimum_number_of_calls}) \
+             大于 sliding_window_size({sliding_window_size}),\
+             会导致 Closed→Open 永不触发"
+        );
+    }
+    for (name, v) in [
+        ("failure_rate_threshold", failure_rate_threshold),
+        ("slow_call_rate_threshold", slow_call_rate_threshold),
+    ] {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            anyhow::bail!("熔断器配置无效: {name}({v}) 必须在 0.0..=1.0 范围内");
+        }
+    }
+    if !(300..600).contains(&fallback_status) {
+        anyhow::bail!(
+            "熔断器配置无效: fallback_status({fallback_status}) 必须在 300..=599 范围内,\
+             2xx 会让降级被当作成功、1xx 无响应体语义"
+        );
+    }
+
+    Ok(CircuitBreakerParams {
+        failure_rate_threshold,
+        slow_call_rate_threshold,
+        slow_call_duration_ms,
+        sliding_window_size,
+        minimum_number_of_calls,
+        wait_duration_in_open_state,
+        probe_timeout,
+        half_open_success_threshold,
+        fallback_status,
+        fallback_body,
+    })
+}
+
 impl GatewayPluginWithConfig for CircuitBreakerPlugin {
     type Config = CircuitBreakerConfig;
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
-        let failure_rate_threshold = config.failure_rate_threshold.unwrap_or(0.5);
-        let slow_call_rate_threshold = config.slow_call_rate_threshold.unwrap_or(0.5);
-        let slow_call_duration_ms = config.slow_call_duration_ms.unwrap_or(1000);
-        let sliding_window_size = config.sliding_window_size.unwrap_or(20);
-        let minimum_number_of_calls = config.minimum_number_of_calls.unwrap_or(10);
-        let wait_duration_in_open_state =
-            Duration::from_secs(config.wait_duration_in_open_state.unwrap_or(15));
-        let probe_timeout = Duration::from_millis(config.probe_timeout_ms.unwrap_or(5000));
-        let half_open_success_threshold = config.half_open_success_threshold.unwrap_or(3);
-        if half_open_success_threshold == 0 {
-            anyhow::bail!(
-                "熔断器配置无效: half_open_success_threshold(0) 必须大于 0,为 0 时 HalfOpen 永不恢复"
-            );
-        }
-        let fallback_status = config.fallback_status.unwrap_or(503);
-        let fallback_body = config.fallback_body.unwrap_or_else(|| {
-            "{\"error\": \"Service Unavailable\", \"message\": \"服务熔断降级中,请稍后再试\"}"
-                .to_string()
-        });
-
-        if sliding_window_size == 0 {
-            anyhow::bail!(
-                "熔断器配置无效: sliding_window_size(0) 必须大于 0,窗口为 0 时熔断判定恒不触发"
-            );
-        }
-        if minimum_number_of_calls == 0 {
-            anyhow::bail!(
-                "熔断器配置无效: minimum_number_of_calls(0) 必须大于 0,为 0 时首次失败即熔断"
-            );
-        }
-        if minimum_number_of_calls > sliding_window_size {
-            anyhow::bail!(
-                "熔断器配置无效: minimum_number_of_calls({minimum_number_of_calls}) \
-                 大于 sliding_window_size({sliding_window_size}),\
-                 会导致 Closed→Open 永不触发"
-            );
-        }
-        for (name, v) in [
-            ("failure_rate_threshold", failure_rate_threshold),
-            ("slow_call_rate_threshold", slow_call_rate_threshold),
-        ] {
-            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-                anyhow::bail!("熔断器配置无效: {name}({v}) 必须在 0.0..=1.0 范围内");
-            }
-        }
-        if !(300..600).contains(&fallback_status) {
-            anyhow::bail!(
-                "熔断器配置无效: fallback_status({fallback_status}) 必须在 300..=599 范围内,\
-                 2xx 会让降级被当作成功、1xx 无响应体语义"
-            );
-        }
-
-        Ok(Arc::new(CircuitBreakerPlugin::new(CircuitBreakerParams {
-            failure_rate_threshold,
-            slow_call_rate_threshold,
-            slow_call_duration_ms,
-            sliding_window_size,
-            minimum_number_of_calls,
-            wait_duration_in_open_state,
-            probe_timeout,
-            half_open_success_threshold,
-            fallback_status,
-            fallback_body,
-        })))
+        let params = parse_circuit_breaker_params(config)?;
+        Ok(Arc::new(CircuitBreakerPlugin::new(params)))
     }
 }
 

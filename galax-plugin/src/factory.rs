@@ -111,7 +111,7 @@ pub fn validate_plugin(def: &galax_router::PluginDefinition) -> anyhow::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::{GatewayPlugin, PluginCreator};
+    use crate::traits::{GatewayPlugin, PluginCreator, PluginPhases};
     use async_trait::async_trait;
     use galax_router::PluginDefinition;
     use std::sync::Arc;
@@ -123,6 +123,10 @@ mod tests {
     impl GatewayPlugin for DummyPlugin {
         fn name(&self) -> &str {
             self.0
+        }
+
+        fn phases(&self) -> PluginPhases {
+            PluginPhases::EMPTY
         }
     }
 

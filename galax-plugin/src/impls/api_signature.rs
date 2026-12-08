@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use galax_common::url_util::hex_val;
 use hmac::{Hmac, Mac};
@@ -193,6 +193,10 @@ impl ApiSignaturePlugin {
 impl GatewayPlugin for ApiSignaturePlugin {
     fn name(&self) -> &str {
         "ApiSignature"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
     }
 
     async fn request_filter(

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use galax_discovery::ServiceInstance;
-use pingora::http::ResponseHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use std::sync::Arc;
 
@@ -23,7 +23,8 @@ impl PluginPhases {
     pub const RESPONSE_BODY_FILTER: Self = Self(1 << 4);
     pub const ON_PROXY_ERROR: Self = Self(1 << 5);
     pub const LOGGING: Self = Self(1 << 6);
-    pub const ALL: Self = Self(0b0111_1111);
+    pub const UPSTREAM_REQUEST_FILTER: Self = Self(1 << 7);
+    pub const ALL: Self = Self(0b1111_1111);
 
     /// 判断当前位掩码是否包含指定阶段标志。
     pub const fn contains(self, other: Self) -> bool {
@@ -122,11 +123,9 @@ pub trait GatewayPlugin: Send + Sync {
 
     /// 声明该插件参与的生命周期阶段位掩码。
     ///
-    /// 默认返回 [`PluginPhases::ALL`] 保持向后兼容；只参与部分阶段的插件覆写本方法
-    /// 后，数据面将在其余阶段直接跳过而不分配 Future。
-    fn phases(&self) -> PluginPhases {
-        PluginPhases::ALL
-    }
+    /// 所有插件必须显式声明自身参与的阶段，数据面将在未声明的阶段直接跳过，
+    /// 避免为纯请求过滤插件在响应/Body/日志/实例选择阶段无意义地分配 Future 或克隆实例列表。
+    fn phases(&self) -> PluginPhases;
 
     /// 1. 对应 Pingora 的 request_filter 阶段。在请求被转发给上游服务之前调用。
     /// 返回 `Ok(PluginAction::Continue)` 表示请求允许继续；
@@ -161,6 +160,26 @@ pub trait GatewayPlugin: Send + Sync {
     /// 避免纯转发插件链每请求做一次 O(N) 整表克隆。
     fn has_upstream_peer_filter(&self) -> bool {
         self.phases().contains(PluginPhases::UPSTREAM_PEER_FILTER)
+    }
+
+    /// 尝试在不重建实例的前提下原位热更新插件配置，保留内部运行态（如并发计数、熔断窗口）。
+    ///
+    /// 返回 `Ok(true)` 表示已原位更新成功并可继续复用当前实例；
+    /// 返回 `Ok(false)` 表示配置变更涉及不可热切字段或本插件不支持原位更新，需走重建流程。
+    fn try_reconfigure(&self, _args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// 2.1 对应 Pingora 的 `upstream_request_filter` 阶段。
+    /// 在选定具体上游实例之后、请求发往上游之前调用，允许插件基于 `ctx.target_instance`
+    /// 等信息修改发往上游的请求头。
+    async fn upstream_request_filter(
+        &self,
+        _session: &mut Session,
+        _upstream_request: &mut RequestHeader,
+        _ctx: &mut GatewayCtx,
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
 
     /// 上游代理失败回调(fail_to_proxy 阶段):连接拒绝/超时等未产生响应的错误。
@@ -284,4 +303,72 @@ macro_rules! register_plugin {
                 as &'static dyn $crate::traits::PluginCreator
         }
     };
+}
+
+/// 按生命周期阶段预分桶的只读插件执行流水线。
+///
+/// 在路由与插件配置编译期按 [`PluginPhases`] 一次性拆分至各阶段紧凑切片，
+/// 数据面热路径无需在每个阶段遍历整条链并判断位掩码；未挂载任何插件的阶段
+/// 切片为空，直接零开销跳过。
+#[derive(Clone)]
+pub struct CompiledPluginPipeline {
+    /// 完整有序插件列表（供调试响应头与运行时内省使用）
+    pub all: Arc<[Arc<dyn GatewayPlugin>]>,
+    /// `request_filter` 阶段切片
+    pub request_filters: Arc<[Arc<dyn GatewayPlugin>]>,
+    /// `upstream_peer_filter` 阶段切片
+    pub upstream_peer_filters: Arc<[Arc<dyn GatewayPlugin>]>,
+    /// `upstream_request_filter` 阶段切片
+    pub upstream_request_filters: Arc<[Arc<dyn GatewayPlugin>]>,
+    /// `request_body_filter` 阶段切片
+    pub request_body_filters: Arc<[Arc<dyn GatewayPlugin>]>,
+    /// `response_filter` 阶段切片
+    pub response_filters: Arc<[Arc<dyn GatewayPlugin>]>,
+    /// `response_body_filter` 阶段切片
+    pub response_body_filters: Arc<[Arc<dyn GatewayPlugin>]>,
+    /// `on_proxy_error` 阶段切片
+    pub on_proxy_error_filters: Arc<[Arc<dyn GatewayPlugin>]>,
+    /// `logging` 阶段切片
+    pub logging_filters: Arc<[Arc<dyn GatewayPlugin>]>,
+}
+
+impl CompiledPluginPipeline {
+    /// 根据已排序的插件列表在控制面编译各阶段执行切片。
+    pub fn from_plugins(plugins: Vec<Arc<dyn GatewayPlugin>>) -> Self {
+        let filter_by = |phase: PluginPhases| -> Arc<[Arc<dyn GatewayPlugin>]> {
+            plugins
+                .iter()
+                .filter(|p| p.phases().contains(phase))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into()
+        };
+
+        let request_filters = filter_by(PluginPhases::REQUEST_FILTER);
+        let upstream_peer_filters = filter_by(PluginPhases::UPSTREAM_PEER_FILTER);
+        let upstream_request_filters = filter_by(PluginPhases::UPSTREAM_REQUEST_FILTER);
+        let request_body_filters = filter_by(PluginPhases::REQUEST_BODY_FILTER);
+        let response_filters = filter_by(PluginPhases::RESPONSE_FILTER);
+        let response_body_filters = filter_by(PluginPhases::RESPONSE_BODY_FILTER);
+        let on_proxy_error_filters = filter_by(PluginPhases::ON_PROXY_ERROR);
+        let logging_filters = filter_by(PluginPhases::LOGGING);
+
+        Self {
+            all: plugins.into(),
+            request_filters,
+            upstream_peer_filters,
+            upstream_request_filters,
+            request_body_filters,
+            response_filters,
+            response_body_filters,
+            on_proxy_error_filters,
+            logging_filters,
+        }
+    }
+
+    /// 判断当前流水线是否包含任意 `upstream_peer_filter` 插件。
+    #[inline]
+    pub fn has_upstream_peer_filters(&self) -> bool {
+        !self.upstream_peer_filters.is_empty()
+    }
 }

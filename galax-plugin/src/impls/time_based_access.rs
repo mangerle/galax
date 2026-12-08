@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -368,6 +368,10 @@ impl TimeBasedAccessPlugin {
 impl GatewayPlugin for TimeBasedAccessPlugin {
     fn name(&self) -> &str {
         "TimeBasedAccess"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
     }
 
     async fn request_filter(

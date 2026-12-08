@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use galax_common::url_util::percent_decode;
 use http::HeaderValue;
@@ -172,6 +172,10 @@ impl JwtPlugin {
 impl GatewayPlugin for JwtPlugin {
     fn name(&self) -> &str {
         "Jwt"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
     }
 
     async fn request_filter(

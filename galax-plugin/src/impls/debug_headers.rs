@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -112,6 +112,10 @@ impl GatewayPlugin for DebugHeadersPlugin {
         "DebugHeaders"
     }
 
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER
+    }
+
     async fn request_filter(
         &self,
         session: &mut Session,
@@ -150,8 +154,8 @@ impl GatewayPlugin for DebugHeadersPlugin {
 
         // 3. 注入已匹配插件列表
         if self.include_plugins {
-            if let Some(ref plugins) = ctx.plugins {
-                let names: Vec<&str> = plugins.iter().map(|p| p.name()).collect();
+            if let Some(ref pipeline) = ctx.plugins {
+                let names: Vec<&str> = pipeline.all.iter().map(|p| p.name()).collect();
                 if !names.is_empty() {
                     let _ = upstream_response.insert_header("X-Debug-Plugins", names.join(", "));
                 }

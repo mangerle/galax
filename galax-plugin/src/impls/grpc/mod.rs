@@ -9,7 +9,7 @@ pub use status::GrpcStatusCode;
 pub use timeout::{format_grpc_timeout, parse_grpc_timeout};
 
 use crate::context::{GatewayCtx, GrpcStatusState};
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -70,6 +70,13 @@ impl GrpcGovernancePlugin {
 impl GatewayPlugin for GrpcGovernancePlugin {
     fn name(&self) -> &str {
         "GrpcGovernance"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
+            | PluginPhases::RESPONSE_FILTER
+            | PluginPhases::RESPONSE_BODY_FILTER
+            | PluginPhases::LOGGING
     }
 
     async fn request_filter(

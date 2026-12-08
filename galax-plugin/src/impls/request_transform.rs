@@ -1,7 +1,7 @@
 use super::transform_ops::{TransformOp, apply_all_transforms};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::proxy::Session;
@@ -76,6 +76,10 @@ impl RequestTransformPlugin {
 impl GatewayPlugin for RequestTransformPlugin {
     fn name(&self) -> &str {
         "RequestTransform"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
     }
 
     async fn request_filter(

@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -115,6 +115,10 @@ impl CorsPlugin {
 impl GatewayPlugin for CorsPlugin {
     fn name(&self) -> &str {
         "Cors"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER
     }
 
     async fn request_filter(

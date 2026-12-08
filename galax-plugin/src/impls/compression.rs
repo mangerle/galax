@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use bytes::Bytes;
 use flate2::Compression as GzLevel;
@@ -226,6 +226,10 @@ impl CompressionPlugin {
 impl GatewayPlugin for CompressionPlugin {
     fn name(&self) -> &str {
         "Compression"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::RESPONSE_FILTER | PluginPhases::RESPONSE_BODY_FILTER
     }
 
     async fn response_filter(

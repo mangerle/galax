@@ -16,4 +16,6 @@ pub use impls::{
 };
 pub use meta::{PluginMeta, all_plugin_metas};
 
-pub use traits::{GatewayPlugin, PluginAction, PluginCreator, PluginPhases};
+pub use traits::{
+    CompiledPluginPipeline, GatewayPlugin, PluginAction, PluginCreator, PluginPhases,
+};

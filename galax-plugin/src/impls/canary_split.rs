@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases};
 use async_trait::async_trait;
 use galax_discovery::ServiceInstance;
 use pingora::proxy::Session;
@@ -63,6 +63,10 @@ impl CanarySplitPlugin {
 impl GatewayPlugin for CanarySplitPlugin {
     fn name(&self) -> &str {
         "CanarySplit"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::UPSTREAM_PEER_FILTER
     }
 
     async fn upstream_peer_filter(

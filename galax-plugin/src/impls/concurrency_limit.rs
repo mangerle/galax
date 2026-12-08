@@ -1,6 +1,6 @@
 use super::client_ip::resolve_client_ip;
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use pingora::proxy::Session;
@@ -89,7 +89,7 @@ impl Drop for ConcurrencyGuard {
 
 /// 并发限制插件：限制同一时刻处理中的在途请求数，超出阈值直接快速失败熔断，保护后端免于过载雪崩。
 pub struct ConcurrencyLimitPlugin {
-    max_concurrency: usize,
+    max_concurrency: AtomicUsize,
     key_type: ConcurrencyKeyType,
     trust_xff: bool,
     global_counter: Arc<AtomicUsize>,
@@ -114,7 +114,7 @@ impl ConcurrencyLimitPlugin {
         let reject_body = bytes::Bytes::from(reject_json.to_string());
 
         Ok(Self {
-            max_concurrency: config.max_concurrency,
+            max_concurrency: AtomicUsize::new(config.max_concurrency),
             key_type: config.key_type,
             trust_xff: config.trust_x_forwarded_for,
             global_counter: Arc::new(AtomicUsize::new(0)),
@@ -155,6 +155,36 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         "ConcurrencyLimit"
     }
 
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING
+    }
+
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+        let val = match args {
+            Some(serde_json::Value::Null) | None => serde_json::json!({}),
+            Some(v) => v.clone(),
+        };
+        let cfg: ConcurrencyLimitConfig = serde_json::from_value(val)?;
+        if cfg.max_concurrency == 0 || !(400..=599).contains(&cfg.reject_status) {
+            return Ok(false);
+        }
+        let expected_body = serde_json::json!({
+            "code": cfg.reject_status,
+            "message": cfg.reject_message,
+        })
+        .to_string();
+        if cfg.key_type != self.key_type
+            || cfg.trust_x_forwarded_for != self.trust_xff
+            || cfg.reject_status != self.reject_status
+            || expected_body.as_bytes() != self.reject_body.as_ref()
+        {
+            return Ok(false);
+        }
+        self.max_concurrency
+            .store(cfg.max_concurrency, Ordering::Relaxed);
+        Ok(true)
+    }
+
     async fn request_filter(
         &self,
         session: &mut Session,
@@ -189,14 +219,15 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
             }
         };
 
+        let max_concurrency = self.max_concurrency.load(Ordering::Relaxed);
         // 尝试 CAS 递增并发计数
         loop {
             let current = counter.load(Ordering::SeqCst);
-            if current >= self.max_concurrency {
+            if current >= max_concurrency {
                 log::warn!(
                     "ConcurrencyLimit: 当前并发数 [{}] 达到上限 [{}], 触发限制拒绝",
                     current,
-                    self.max_concurrency
+                    max_concurrency
                 );
                 return Ok(PluginAction::ShortCircuit {
                     status: self.reject_status,
@@ -204,7 +235,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                     headers: None,
                     reason: Some(format!(
                         "并发请求数达到上限 (当前: {}, 上限: {})",
-                        current, self.max_concurrency
+                        current, max_concurrency
                     )),
                 });
             }

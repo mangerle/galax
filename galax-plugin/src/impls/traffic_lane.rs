@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use galax_common::predicates::HeaderMatch;
 use galax_discovery::ServiceInstance;
@@ -264,6 +264,10 @@ impl TrafficLanePlugin {
 impl GatewayPlugin for TrafficLanePlugin {
     fn name(&self) -> &str {
         "TrafficLane"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER | PluginPhases::UPSTREAM_PEER_FILTER
     }
 
     async fn request_filter(

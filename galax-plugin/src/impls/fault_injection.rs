@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use pingora::proxy::Session;
 use rand::Rng;
@@ -175,6 +175,10 @@ impl FaultInjectionPlugin {
 impl GatewayPlugin for FaultInjectionPlugin {
     fn name(&self) -> &str {
         "FaultInjection"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
     }
 
     async fn request_filter(

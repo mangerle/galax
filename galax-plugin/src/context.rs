@@ -1,4 +1,4 @@
-use crate::traits::GatewayPlugin;
+use crate::traits::CompiledPluginPipeline;
 use galax_discovery::{InFlightGuard, ServiceInstance};
 use galax_router::Route;
 use std::any::{Any, TypeId};
@@ -33,8 +33,10 @@ pub struct GatewayCtx {
     pub failed_instances: Vec<String>,
     /// 上游建连阶段自动重试次数
     pub upstream_retry_count: u8,
-    /// 缓存的插件链，零堆分配传递
-    pub plugins: Option<Arc<[Arc<dyn GatewayPlugin>]>>,
+    /// 预编译的按阶段分桶插件流水线，零堆分配传递
+    pub plugins: Option<Arc<CompiledPluginPipeline>>,
+    /// 上游连接是否来自连接池复用（由 Pingora `connected_to_upstream` 填充）
+    pub upstream_reused: Option<bool>,
     /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。
     /// 插件(如熔断器)亦可直接读取本字段计算代理耗时,无需再用请求头传递起始时刻。
     pub request_start: Option<Instant>,
@@ -131,12 +133,25 @@ impl GatewayCtx {
         self.protocol_states.contains_key(&TypeId::of::<T>())
     }
 
+    /// 绑定当前请求选中的目标实例。
+    ///
+    /// 仅当 `track_conns` 为 `true`（如 `LeastConnections` / `P2c` 策略）时才创建
+    /// [`InFlightGuard`] 递增 `active_conns`，其余策略仅记录 `target_instance`
+    /// 供访问日志与建连失败重试排除使用，避免热点实例原子写竞争。
+    pub fn bind_target_instance(&mut self, instance: Arc<ServiceInstance>, track_conns: bool) {
+        self.in_flight_guard = if track_conns {
+            Some(InFlightGuard::acquire(instance.clone()))
+        } else {
+            None
+        };
+        self.target_instance = Some(instance);
+    }
+
     /// 获取或替换当前请求的物理服务后端实例，并由 RAII 守卫托管 `active_conns`。
     ///
     /// 若此前已绑定旧实例（例如重试切换节点），旧守卫会在替换瞬间自动析构并归还计数。
     pub fn acquire_target_instance(&mut self, instance: Arc<ServiceInstance>) {
-        self.in_flight_guard = Some(InFlightGuard::acquire(instance.clone()));
-        self.target_instance = Some(instance);
+        self.bind_target_instance(instance, true);
     }
 
     /// 显式释放当前请求的在途连接守卫（幂等）。

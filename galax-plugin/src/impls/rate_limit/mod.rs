@@ -9,7 +9,7 @@ use pingora::proxy::Session;
 use serde::Deserialize;
 
 use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 
 mod limiter;
 mod sliding_window;
@@ -251,6 +251,10 @@ impl RateLimitPlugin {
 impl GatewayPlugin for RateLimitPlugin {
     fn name(&self) -> &str {
         "RateLimit"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
     }
 
     async fn request_filter(
