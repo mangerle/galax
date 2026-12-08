@@ -1490,7 +1490,6 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "nacos-sdk",
  "regex",
  "serde",
  "serde_json",

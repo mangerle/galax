@@ -7,13 +7,35 @@ use nacos_sdk::api::config::{
     ConfigChangeListener, ConfigResponse, ConfigService, ConfigServiceBuilder,
 };
 use nacos_sdk::api::error::Error as NacosError;
+use nacos_sdk::api::props::ClientProps;
 use tokio::sync::{Mutex, broadcast};
 
 use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore, diff_configs};
 
 use crate::dynamic::DynamicConfig;
 use crate::dynamic::parse_dynamic_config;
-use galax_common::nacos::build_nacos_client_props;
+
+/// 构造 Nacos 配置中心客户端公共属性（`ClientProps`）并返回是否启用认证插件。
+fn build_nacos_client_props(
+    server_addr: String,
+    namespace: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> (ClientProps, bool) {
+    let clean_addr = galax_common::nacos::clean_server_addr(&server_addr);
+    let mut props = ClientProps::new().server_addr(clean_addr);
+    if let Some(ns) = namespace {
+        props = props.namespace(ns);
+    }
+    let has_auth = username.is_some() || password.is_some();
+    if let Some(user) = username {
+        props = props.auth_username(user);
+    }
+    if let Some(pass) = password {
+        props = props.auth_password(pass);
+    }
+    (props, has_auth)
+}
 
 /// Nacos 网络操作超时。modify_all 持锁横跨网络(get + publish),
 /// 服务端响应慢会阻塞并发写入,统一加 5s 超时(设计文档 §10)。

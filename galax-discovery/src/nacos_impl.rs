@@ -5,13 +5,34 @@ use async_trait::async_trait;
 use nacos_sdk::api::naming::{
     NamingChangeEvent, NamingEventListener, NamingService, NamingServiceBuilder,
 };
+use nacos_sdk::api::props::ClientProps;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
-use galax_common::nacos::build_nacos_client_props;
+/// 构造 Nacos 客户端公共属性（`ClientProps`）并返回是否需要启用 HTTP 认证插件。
+pub fn build_nacos_client_props(
+    server_addr: String,
+    namespace: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> (ClientProps, bool) {
+    let clean_addr = galax_common::nacos::clean_server_addr(&server_addr);
+    let mut props = ClientProps::new().server_addr(clean_addr);
+    if let Some(ns) = namespace {
+        props = props.namespace(ns);
+    }
+    let has_auth = username.is_some() || password.is_some();
+    if let Some(user) = username {
+        props = props.auth_username(user);
+    }
+    if let Some(pass) = password {
+        props = props.auth_password(pass);
+    }
+    (props, has_auth)
+}
 
 /// 单服务的已注册订阅条目:身份句柄 + listener。
 type SubscribedListener = (SubscriptionToken, Arc<NacosListener>);
