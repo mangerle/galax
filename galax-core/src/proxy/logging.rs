@@ -16,12 +16,7 @@ impl Gateway {
         _e: Option<&pingora::Error>,
         ctx: &mut GatewayCtx,
     ) {
-        if let Some(ref inst) = ctx.target_instance {
-            galax_common::atomic_saturating_dec(
-                &inst.active_conns,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
+        ctx.release_target_instance();
         if ctx.request_start.is_some() {
             metrics::ACTIVE_REQUESTS.dec();
         }

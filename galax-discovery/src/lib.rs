@@ -13,6 +13,6 @@ pub use client::{DiscoveryClient, SubscriptionToken};
 pub use composite::CompositeDiscoveryClient;
 pub use dns_impl::DnsDiscoveryClient;
 pub use eureka::EurekaDiscoveryClient;
-pub use galax_common::ServiceInstance;
+pub use galax_common::{InFlightGuard, ServiceInstance};
 pub use nacos_impl::{NacosDiscoveryClient, build_nacos_client_props};
 pub use static_impl::StaticDiscoveryClient;

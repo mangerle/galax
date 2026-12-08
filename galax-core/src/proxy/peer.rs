@@ -220,11 +220,7 @@ impl Gateway {
             instance.port
         };
 
-        if let Some(old_inst) = ctx.target_instance.take() {
-            galax_common::atomic_saturating_dec(&old_inst.active_conns, Ordering::Relaxed);
-        }
-        instance.active_conns.fetch_add(1, Ordering::Relaxed);
-        ctx.target_instance = Some(instance.clone());
+        ctx.acquire_target_instance(instance.clone());
 
         Ok((instance.ip.clone(), port, sni, protocol))
     }

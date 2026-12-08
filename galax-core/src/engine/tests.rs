@@ -523,19 +523,11 @@ async fn test_active_conns_saturating_and_reselect_cleanup() {
     let mut ctx = galax_plugin::GatewayCtx::default();
 
     // 1. 模拟 select_lb_peer 挑选 inst1
-    if let Some(old_inst) = ctx.target_instance.take() {
-        galax_common::atomic_saturating_dec(&old_inst.active_conns, Ordering::Relaxed);
-    }
-    inst1.active_conns.fetch_add(1, Ordering::Relaxed);
-    ctx.target_instance = Some(inst1.clone());
+    ctx.acquire_target_instance(inst1.clone());
     assert_eq!(inst1.active_conns.load(Ordering::Relaxed), 1);
 
-    // 2. 模拟重试重新挑选 inst2，验证旧实例 inst1 计数归还
-    if let Some(old_inst) = ctx.target_instance.take() {
-        galax_common::atomic_saturating_dec(&old_inst.active_conns, Ordering::Relaxed);
-    }
-    inst2.active_conns.fetch_add(1, Ordering::Relaxed);
-    ctx.target_instance = Some(inst2.clone());
+    // 2. 模拟重试重新挑选 inst2，验证旧实例 inst1 计数自动归还
+    ctx.acquire_target_instance(inst2.clone());
 
     assert_eq!(
         inst1.active_conns.load(Ordering::Relaxed),
@@ -548,20 +540,28 @@ async fn test_active_conns_saturating_and_reselect_cleanup() {
         "新实例计数应增加"
     );
 
-    // 3. 模拟正常 handle_logging 扣减
-    if let Some(ref inst) = ctx.target_instance {
-        galax_common::atomic_saturating_dec(&inst.active_conns, Ordering::Relaxed);
-    }
+    // 3. 模拟正常 handle_logging 释放守卫
+    ctx.release_target_instance();
     assert_eq!(inst2.active_conns.load(Ordering::Relaxed), 0);
 
-    // 4. 模拟二次/过度扣减，验证 saturating_sub 防护不下溢
-    if let Some(ref inst) = ctx.target_instance {
-        galax_common::atomic_saturating_dec(&inst.active_conns, Ordering::Relaxed);
+    // 4. 模拟二次释放（幂等）及 Drop 自动清理，验证不重复扣减且不下溢
+    ctx.release_target_instance();
+    assert_eq!(
+        inst2.active_conns.load(Ordering::Relaxed),
+        0,
+        "重复释放应幂等归零，避免下溢"
+    );
+
+    // 5. 模拟未调用 release_target_instance 直接 Drop 上下文时的自动归还
+    {
+        let mut scoped_ctx = galax_plugin::GatewayCtx::default();
+        scoped_ctx.acquire_target_instance(inst2.clone());
+        assert_eq!(inst2.active_conns.load(Ordering::Relaxed), 1);
     }
     assert_eq!(
         inst2.active_conns.load(Ordering::Relaxed),
         0,
-        "过度减扣应饱和为 0 避免下溢"
+        "GatewayCtx Drop 时应自动归还在途连接计数"
     );
 }
 

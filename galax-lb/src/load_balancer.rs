@@ -66,10 +66,27 @@ impl LbPolicy {
 const DEFAULT_HEALTH_INTERVAL_SECS: u64 = 10;
 
 /// 单个服务的负载均衡器。内部包含实例列表的原子缓存以及具体的策略算法。
+struct BalancerHandle {
+    policy: LbPolicy,
+    balancer: Arc<dyn LoadBalancer>,
+}
+
+fn build_balancer(policy: LbPolicy) -> Arc<dyn LoadBalancer> {
+    match policy {
+        LbPolicy::Random => Arc::new(RandomBalancer::new()),
+        LbPolicy::WeightedRoundRobin => Arc::new(WeightedRoundRobinBalancer::new()),
+        LbPolicy::WeightedRandom => Arc::new(WeightedRandomBalancer::new()),
+        LbPolicy::LeastConnections => Arc::new(LeastConnectionsBalancer::new()),
+        LbPolicy::P2c => Arc::new(PowerOfTwoChoicesBalancer::new()),
+        LbPolicy::RoundRobin => Arc::new(RoundRobinBalancer::new()),
+    }
+}
+
 pub struct ServiceLoadBalancer {
     service_name: String,
     instances: ArcSwap<Vec<Arc<ServiceInstance>>>,
-    balancer: Arc<dyn LoadBalancer>,
+    /// 策略与算法实例原子槽：支持原位热切换，无需驱逐 LB 或丢失健康状态与连接计数
+    balancer: ArcSwap<BalancerHandle>,
 
     /// 是否启用了健康检查(未配置的服务不走此路径)
     health_enabled: AtomicBool,
@@ -104,14 +121,10 @@ impl ServiceLoadBalancer {
         policy: LbPolicy,
         health_check_config: Option<&galax_common::HealthCheckConfig>,
     ) -> Self {
-        let balancer: Arc<dyn LoadBalancer> = match policy {
-            LbPolicy::Random => Arc::new(RandomBalancer::new()),
-            LbPolicy::WeightedRoundRobin => Arc::new(WeightedRoundRobinBalancer::new()),
-            LbPolicy::WeightedRandom => Arc::new(WeightedRandomBalancer::new()),
-            LbPolicy::LeastConnections => Arc::new(LeastConnectionsBalancer::new()),
-            LbPolicy::P2c => Arc::new(PowerOfTwoChoicesBalancer::new()),
-            LbPolicy::RoundRobin => Arc::new(RoundRobinBalancer::new()),
-        };
+        let balancer = ArcSwap::from_pointee(BalancerHandle {
+            policy,
+            balancer: build_balancer(policy),
+        });
 
         let (health_enabled, health_interval_secs, health_parallel, health_map, checker) =
             match health_check_config {
@@ -256,7 +269,26 @@ impl ServiceLoadBalancer {
     }
 
     pub fn choose(&self, candidates: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
-        self.balancer.choose(candidates)
+        self.balancer.load().balancer.choose(candidates)
+    }
+
+    /// 获取当前生效的负载均衡策略。
+    pub fn policy(&self) -> LbPolicy {
+        self.balancer.load().policy
+    }
+
+    /// 原位热更新负载均衡策略：仅在策略实际变更时原子替换算法实例，
+    /// 保留实例列表、健康检查状态机、在途连接计数与注册中心订阅。
+    pub fn reconfigure_policy(&self, policy: LbPolicy) -> bool {
+        if self.balancer.load().policy == policy {
+            return false;
+        }
+        let new_handle = BalancerHandle {
+            policy,
+            balancer: build_balancer(policy),
+        };
+        self.balancer.store(Arc::new(new_handle));
+        true
     }
 
     /// 原位热更新健康检查配置，不驱逐 LB 实例，不丢失 LB 内部状态（轮询指针、连接计数等）。

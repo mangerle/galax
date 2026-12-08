@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 服务实例信息定义。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +55,31 @@ impl PartialEq for ServiceInstance {
 }
 
 impl Eq for ServiceInstance {}
+
+/// 在途连接数 RAII 守卫：构造时原子递增 `instance.active_conns`，
+/// 析构（`Drop`）时自动执行饱和递减，确保异常路径、panic 或重试切换时零泄漏。
+pub struct InFlightGuard {
+    instance: Arc<ServiceInstance>,
+}
+
+impl InFlightGuard {
+    /// 创建守卫并递增实例的在途连接计数。
+    pub fn acquire(instance: Arc<ServiceInstance>) -> Self {
+        instance.active_conns.fetch_add(1, Ordering::Relaxed);
+        Self { instance }
+    }
+
+    /// 获取关联实例的共享引用。
+    pub fn instance(&self) -> &Arc<ServiceInstance> {
+        &self.instance
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        crate::atomic_saturating_dec(&self.instance.active_conns, Ordering::Relaxed);
+    }
+}
 
 /// 服务发现多源配置枚举。支持 Static 本地发现、Nacos 动态发现和 DNS 域名发现。
 ///

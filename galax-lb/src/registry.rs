@@ -1,5 +1,5 @@
 use futures::FutureExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -367,94 +367,52 @@ impl LoadBalancerRegistry {
         }
     }
 
-    /// 热切换服务级 LB 策略配置。
+    /// 热切换服务级 LB 策略配置（原位原子替换，零驱逐、零状态丢失）。
     ///
-    /// 与旧策略逐项比对，对以下情况驱逐已缓存的 [`ServiceLoadBalancer`] 实例，
-    /// 使其在下次请求时以新策略重新懒加载，从而做到「策略修改即时生效」：
-    ///
-    /// - 服务仍在,但 `lb_policy` 与旧值不一致；
-    /// - 服务被从新配置移除(此时回落默认策略,行为可能变化,统一驱逐更安全)；
-    /// - 服务在新配置里新增,但此前已按默认策略懒加载过(需驱逐以套用显式策略)。
-    ///
-    /// 注意:驱逐仅清除注册表中的 [`OnceCell`] 记录,已在处理中的连接不受影响;
-    /// 变化影响新连接的挑选行为,与设计文档中「即时生效」的语义一致。
-    ///
-    /// 实现细节(单字段 [`DashMap`] 方案,无全局锁):必须 **先 store 新策略,再驱逐 cells**。
-    /// 若反过来(先驱逐再 store),驱逐后到 store 前的窗口里,冷路径请求会读到旧策略并构造
-    /// 旧策略 LB 固化进 cells,导致新策略不生效直到下次驱逐。先 store 再驱逐:窗口期内
-    /// 热路径仍命中旧 LB(旧策略),驱逐完成后冷路径以新策略重建;窗口为逐 key remove 的
-    /// 微秒级,对低频策略热切换可接受。
+    /// 先更新 `service_policies` 快照供后续冷路径懒加载读取，再遍历已就绪的
+    /// [`ServiceLoadBalancer`] 原位调用 [`ServiceLoadBalancer::reconfigure_policy`]：
+    /// - 保留已有实例列表、健康检查状态机、`active_conns` 与注册中心订阅；
+    /// - 被移除显式策略的服务回落为默认的 `RoundRobin`；
+    /// - 新配置新增显式策略但此前已按默认策略懒加载的服务直接原位切换为新策略。
     pub async fn apply_policies(&self, new_policies: HashMap<String, String>) {
-        let old = self.service_policies.load_full();
-
-        // 汇总所有需要驱逐的服务名(去重)
-        let mut to_evict: HashSet<String> = HashSet::new();
-
-        // 1. 老配置里策略变化 / 被删除的服务。
-        //    比较前先经 LbPolicy::from_policy_name 归一化:旧实现直接按原始字符串
-        //    比较,配置从 wrr 改为 weighted_round_robin(或 RoundRobin → round_robin)
-        //    时策略语义未变却被驱逐重建——RR 游标、连接计数、健康状态全部丢失,
-        //    纯属抖动。无法归一化的未知策略名按「变化」处理(驱逐回落默认策略,
-        //    与构建期对未知策略名的告警语义一致)。
-        let normalize = |p: &str| LbPolicy::from_policy_name(p);
-        for (svc, old_policy) in old.iter() {
-            match new_policies.get(svc) {
-                Some(new_policy) if normalize(new_policy) == normalize(old_policy) => {}
-                _ => {
-                    to_evict.insert(svc.clone());
-                }
-            }
-        }
-
-        // 2. 新配置里新出现的服务:若此前已以默认策略懒加载,需要驱逐以启用新策略
-        for svc in new_policies.keys() {
-            if !old.contains_key(svc) {
-                to_evict.insert(svc.clone());
-            }
-        }
-
-        // 关键顺序:先 store 新策略,再驱逐 cells(理由见方法文档注释)。
+        // 关键顺序：先 store 新策略快照，再遍历已有 cells 原位切换，
+        // 确保并发冷路径懒加载不会读到旧策略。
         self.service_policies.store(Arc::new(new_policies));
+        let policies = self.service_policies.load();
 
-        let mut evicted = 0usize;
-        let mut unsubs = Vec::new();
-        for svc in &to_evict {
-            if let Some(cell) = self.cells.remove(svc) {
-                evicted += 1;
-                log::info!(
-                    "LB 策略变更:驱逐服务 [{}] 的负载均衡器,下次请求将以新策略重建",
-                    svc
-                );
-                // 注销该服务的实例变更订阅:旧回调持有被驱逐 LB 的 Arc,
-                // 不注销会被保活并在每次推送时重复 update_instances(泄漏 + 日志刷屏)。
-                // 按被驱逐 cell 自身携带的订阅句柄注销:若驱逐期间有请求并发懒加载
-                // 出新 cell(新句柄),不会被误删(修复驱逐异步退订与懒加载新订阅竞态)。
-                if let (Some(composite), Some(Ok((_, token)))) =
-                    (self.discovery_client.get(), cell.1.get())
-                {
-                    let svc_str = svc.clone();
-                    let token_val = *token;
-                    unsubs.push(async move {
-                        if let Err(e) = composite.unsubscribe(&svc_str, &token_val).await {
-                            log::warn!("驱逐服务 [{}] 时注销订阅失败: {:?}", svc_str, e);
+        let mut updated = 0usize;
+        for entry in self.cells.iter() {
+            let svc = entry.key();
+            if let Some(Ok((lb, _))) = entry.value().get() {
+                let target_policy = match policies.get(svc).map(|s| s.as_str()) {
+                    Some(raw) => match LbPolicy::from_policy_name(raw) {
+                        Some(p) => p,
+                        None => {
+                            log::warn!(
+                                "服务 [service={}] 热更新了未知的负载均衡策略 [policy={:?}]，已回落到 round_robin",
+                                svc,
+                                raw
+                            );
+                            LbPolicy::RoundRobin
                         }
-                    });
+                    },
+                    None => LbPolicy::RoundRobin,
+                };
+                if lb.reconfigure_policy(target_policy) {
+                    updated += 1;
+                    log::info!(
+                        "LB 策略原位热更新: 服务 [{}] 已切换为 {:?}",
+                        svc,
+                        target_policy
+                    );
                 }
             }
         }
 
-        if !unsubs.is_empty() {
-            futures::future::join_all(unsubs).await;
-        }
-
-        if to_evict.is_empty() {
-            log::debug!("负载均衡策略无实质变化,跳过驱逐");
+        if updated == 0 {
+            log::debug!("负载均衡策略无实质变化,跳过切换");
         } else {
-            log::info!(
-                "负载均衡策略热更新完成,共评估 {} 个服务,实际驱逐已存在实例 {} 个",
-                to_evict.len(),
-                evicted
-            );
+            log::info!("负载均衡策略热更新完成,共原位更新 {} 个已加载服务", updated);
         }
     }
 }
@@ -564,11 +522,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_apply_policies_changed_strategy_evicts_old_lb() {
-        // 场景:服务 X 显式注册 round_robin,触发懒加载后
-        // 调用 apply_policies(X=random),验证旧 LB 被驱逐。
-        // 不验证新 LB 的具体策略(那需要窥探内部状态,违反"不为测试而新增"原则),
-        // 仅通过 Arc::ptr_eq 证明驱逐发生。
+    async fn test_apply_policies_changed_strategy_updates_in_place() {
         let mut init_p = StdHashMap::new();
         init_p.insert("X".to_string(), "round_robin".to_string());
         let reg = LoadBalancerRegistry::new(init_p);
@@ -578,6 +532,7 @@ mod tests {
             .get_or_create_load_balancer("X")
             .await
             .expect("create ok");
+        assert_eq!(lb1.policy(), LbPolicy::RoundRobin);
 
         let mut new_p = StdHashMap::new();
         new_p.insert("X".to_string(), "random".to_string());
@@ -588,15 +543,14 @@ mod tests {
             .await
             .expect("recreate ok");
         assert!(
-            !Arc::ptr_eq(&lb1, &lb2),
-            "应用新策略后必须驱逐旧 LB,新旧 Arc 指针必须不同"
+            Arc::ptr_eq(&lb1, &lb2),
+            "原位热更新不应驱逐 LB 实例，新旧 Arc 应指向同一实例"
         );
+        assert_eq!(lb2.policy(), LbPolicy::Random, "策略必须原位生效为 Random");
     }
 
     #[tokio::test]
-    async fn test_apply_policies_unchanged_strategy_does_not_evict() {
-        // 场景:服务 Y 显式注册 round_robin,懒加载后再 apply 同策略 → 不应驱逐
-        // 避免无谓的连接抖动
+    async fn test_apply_policies_unchanged_strategy_keeps_instance() {
         let mut init_p = StdHashMap::new();
         init_p.insert("Y".to_string(), "round_robin".to_string());
         let reg = LoadBalancerRegistry::new(init_p);
@@ -614,24 +568,21 @@ mod tests {
             .get_or_create_load_balancer("Y")
             .await
             .expect("recreate ok");
-        assert!(
-            Arc::ptr_eq(&lb1, &lb2),
-            "策略未变时不应驱逐,新拿到的 Arc 应与原 LB 同源"
-        );
+        assert!(Arc::ptr_eq(&lb1, &lb2));
+        assert_eq!(lb2.policy(), LbPolicy::RoundRobin);
     }
 
     #[tokio::test]
-    async fn test_apply_policies_removed_service_evicts() {
-        // 场景:服务 X 显式注册到策略表,apply_policies 传不含 X 的 map →
-        // X 走默认策略,实现上选择"统一驱逐"以防策略含义变化,验证 X 被驱逐
+    async fn test_apply_policies_removed_service_falls_back_to_default_in_place() {
         let mut init_p = StdHashMap::new();
-        init_p.insert("X".to_string(), "round_robin".to_string());
+        init_p.insert("X".to_string(), "random".to_string());
         let reg = LoadBalancerRegistry::new(init_p);
         reg.set_discovery_client(empty_discovery());
         let lb1 = reg
             .get_or_create_load_balancer("X")
             .await
             .expect("create ok");
+        assert_eq!(lb1.policy(), LbPolicy::Random);
 
         reg.apply_policies(StdHashMap::new()).await;
 
@@ -639,19 +590,23 @@ mod tests {
             .get_or_create_load_balancer("X")
             .await
             .expect("recreate ok");
-        assert!(!Arc::ptr_eq(&lb1, &lb2), "服务从策略表移除后必须驱逐旧 LB");
+        assert!(Arc::ptr_eq(&lb1, &lb2));
+        assert_eq!(
+            lb2.policy(),
+            LbPolicy::RoundRobin,
+            "服务从策略表移除后应原位回落为默认策略 RoundRobin"
+        );
     }
 
     #[tokio::test]
-    async fn test_apply_policies_new_service_evicts_previous_default() {
-        // 场景:服务 X 此前以默认策略懒加载,之后用户在策略里显式配置 X=random。
-        // 验证旧默认策略 LB 被驱逐。仅验证 Arc 指针不同,不窥探新 LB 的具体策略。
+    async fn test_apply_policies_new_service_updates_previous_default_in_place() {
         let reg = LoadBalancerRegistry::new(StdHashMap::new());
         reg.set_discovery_client(empty_discovery());
         let lb1 = reg
             .get_or_create_load_balancer("X")
             .await
             .expect("create ok");
+        assert_eq!(lb1.policy(), LbPolicy::RoundRobin);
 
         let mut new_p = StdHashMap::new();
         new_p.insert("X".to_string(), "random".to_string());
@@ -661,9 +616,11 @@ mod tests {
             .get_or_create_load_balancer("X")
             .await
             .expect("recreate ok");
-        assert!(
-            !Arc::ptr_eq(&lb1, &lb2),
-            "新增显式策略必须驱逐已按默认策略懒加载的旧 LB"
+        assert!(Arc::ptr_eq(&lb1, &lb2));
+        assert_eq!(
+            lb2.policy(),
+            LbPolicy::Random,
+            "新增显式策略必须原位覆盖已按默认策略懒加载的 LB"
         );
     }
 }

@@ -1,5 +1,5 @@
 use crate::traits::GatewayPlugin;
-use galax_discovery::ServiceInstance;
+use galax_discovery::{InFlightGuard, ServiceInstance};
 use galax_router::Route;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -20,6 +20,8 @@ pub struct GatewayCtx {
     pub path_params: Vec<(String, String)>,
     /// 最终挑选出的物理服务后端实例
     pub target_instance: Option<Arc<ServiceInstance>>,
+    /// 在途连接数 RAII 守卫：随重试替换或请求上下文析构自动归还 `active_conns`
+    in_flight_guard: Option<InFlightGuard>,
     /// 缓存的插件链，零堆分配传递
     pub plugins: Option<Arc<[Arc<dyn GatewayPlugin>]>>,
     /// 请求进入时间，在 `early_request_filter` 记录，`logging` 阶段计算端到端耗时。
@@ -127,6 +129,21 @@ impl GatewayCtx {
     /// 检查是否存在指定类型的扩展状态
     pub fn has_state<T: Any + Send + Sync>(&self) -> bool {
         self.protocol_states.contains_key(&TypeId::of::<T>())
+    }
+
+    /// 获取或替换当前请求的物理服务后端实例，并由 RAII 守卫托管 `active_conns`。
+    ///
+    /// 若此前已绑定旧实例（例如重试切换节点），旧守卫会在替换瞬间自动析构并归还计数。
+    pub fn acquire_target_instance(&mut self, instance: Arc<ServiceInstance>) {
+        self.in_flight_guard = Some(InFlightGuard::acquire(instance.clone()));
+        self.target_instance = Some(instance);
+    }
+
+    /// 显式释放当前请求的在途连接守卫（幂等）。
+    ///
+    /// 释放后 `target_instance` 仍保留供访问日志读取，但 `active_conns` 仅归还一次。
+    pub fn release_target_instance(&mut self) {
+        self.in_flight_guard = None;
     }
 
     /// 返回当前请求的路由 ID,未匹配路由时返回 `"unmatched"`。
