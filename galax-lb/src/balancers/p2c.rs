@@ -1,13 +1,15 @@
+use crate::balancers::compare_weighted_load;
 use crate::load_balancer::LoadBalancer;
 use crate::rng::fast_random;
 use galax_discovery::ServiceInstance;
+use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// 6. P2C (Power of Two Choices) 负载均衡器
 ///
-/// 结合了活跃连接数与权重进行两随机选优，采用数学上概率均等的无放回抽样模型，有效防止高并发下的”羊群效应”。
-/// 决策策略（路径一）：最少连接数优先，连接数相同时对比权重，均相同时随机选择。
+/// 结合了活跃连接数与权重进行两随机选优，采用数学上概率均等的无放回抽样模型，有效防止高并发下的“羊群效应”。
+/// 决策策略：按归一化加权负载 `active_conns / weight` 择优，负载相同时随机选择。
 pub struct PowerOfTwoChoicesBalancer;
 
 impl PowerOfTwoChoicesBalancer {
@@ -55,25 +57,59 @@ impl LoadBalancer for PowerOfTwoChoicesBalancer {
         let active_a = inst_a.active_conns.load(Ordering::Relaxed);
         let active_b = inst_b.active_conns.load(Ordering::Relaxed);
 
-        // 4. 决策策略：最少连接数优先，连接数相同时对比权重
-        if active_a < active_b {
-            Some(inst_a.clone())
-        } else if active_a > active_b {
-            Some(inst_b.clone())
-        } else {
-            // 连接数相同，对比权重 PK
-            if inst_a.weight > inst_b.weight {
-                Some(inst_a.clone())
-            } else if inst_a.weight < inst_b.weight {
-                Some(inst_b.clone())
-            } else {
-                // 连权重都一样，随机选择一个
+        // 4. 按归一化加权负载择优（active_conns / weight）
+        match compare_weighted_load(active_a, inst_a.weight, active_b, inst_b.weight) {
+            CmpOrdering::Less => Some(inst_a.clone()),
+            CmpOrdering::Greater => Some(inst_b.clone()),
+            CmpOrdering::Equal => {
                 if self.get_random(2) == 0 {
                     Some(inst_a.clone())
                 } else {
                     Some(inst_b.clone())
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn inst(id: &str, active: usize, weight: u32) -> Arc<ServiceInstance> {
+        Arc::new(ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "svc".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 8080,
+            metadata: Default::default(),
+            weight,
+            active_conns: Arc::new(AtomicUsize::new(active)),
+        })
+    }
+
+    #[test]
+    fn test_p2c_prefers_lower_weighted_load_when_conns_differ() {
+        let lb = PowerOfTwoChoicesBalancer::new();
+        // A: 15 conns / weight 300 = 0.05; B: 10 conns / weight 100 = 0.10
+        // A 负载更低，应稳定选中 A
+        let a = inst("a", 15, 300);
+        let b = inst("b", 10, 100);
+        let list = vec![a, b];
+        for _ in 0..50 {
+            assert_eq!(lb.choose(&list).unwrap().instance_id, "a");
+        }
+    }
+
+    #[test]
+    fn test_p2c_avoids_zero_weight_when_positive_exists() {
+        let lb = PowerOfTwoChoicesBalancer::new();
+        let a = inst("a", 0, 0);
+        let b = inst("b", 100, 1);
+        let list = vec![a, b];
+        for _ in 0..50 {
+            assert_eq!(lb.choose(&list).unwrap().instance_id, "b");
         }
     }
 }
