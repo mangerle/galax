@@ -103,7 +103,7 @@ impl BreakerRuntime {
     ///
     /// `probe_started_at`:本次响应若属于 HalfOpen 探测请求,为放行时快照的
     /// 在途探测发起时刻(由 request_filter 放行探测时从
-    /// `recovery.current_probe_started_at()` 快照进 ctx.breaker_probe_started_at);
+    /// `recovery.current_probe_started_at()` 快照进 `GatewayCtx::protocol_states` 中的 `BreakerProbeState`);
     /// 非探测请求为 None。响应不携带请求身份,两类非当前探测的响应必须忽略:
     /// 1. **Closed 时期遗留的慢请求**(慢上游正是熔断器最需要应对的场景)其响应
     ///    可能在 Open→冷却→HalfOpen 期间到达——若误当探测结果:释放真实探测的

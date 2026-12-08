@@ -91,8 +91,13 @@ impl GatewayPlugin for CircuitBreakerPlugin {
                 reason: Some("熔断器处于开启(Open)状态，触发降级短路".to_string()),
             });
         }
-        ctx.breaker_probe = is_probe;
-        ctx.breaker_probe_started_at = probe_started_at;
+        if is_probe {
+            ctx.set_state(BreakerProbeState {
+                started_at: probe_started_at,
+            });
+        } else {
+            let _ = ctx.take_state::<BreakerProbeState>();
+        }
         Ok(PluginAction::Continue)
     }
 
@@ -101,11 +106,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             .upstream_start
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
-        let probe_snapshot = if ctx.breaker_probe {
-            ctx.breaker_probe_started_at
-        } else {
-            None
-        };
+        let probe_snapshot = ctx
+            .get_state::<BreakerProbeState>()
+            .and_then(|s| s.started_at);
         self.runtime
             .lock()
             .on_response(true, duration_ms, Instant::now(), probe_snapshot);
@@ -123,11 +126,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             .upstream_start
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
-        let probe_snapshot = if ctx.breaker_probe {
-            ctx.breaker_probe_started_at
-        } else {
-            None
-        };
+        let probe_snapshot = ctx
+            .get_state::<BreakerProbeState>()
+            .and_then(|s| s.started_at);
         self.runtime
             .lock()
             .on_response(is_failure, duration_ms, Instant::now(), probe_snapshot);
@@ -138,12 +139,16 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         if ctx.upstream_start.is_some() {
             return;
         }
-        if ctx.breaker_probe {
-            self.runtime
-                .lock()
-                .abandon_probe(ctx.breaker_probe_started_at);
+        if let Some(probe) = ctx.take_state::<BreakerProbeState>() {
+            self.runtime.lock().abandon_probe(probe.started_at);
         }
     }
+}
+
+/// 熔断器半开探测请求的上下文快照，通过 `GatewayCtx::protocol_states` 隔离保存。
+#[derive(Debug, Clone, Copy)]
+struct BreakerProbeState {
+    started_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

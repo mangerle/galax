@@ -15,6 +15,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// 请求级流式摘要校验状态（存放于 `GatewayCtx::protocol_states`，避免污染公共上下文）
+struct BodyDigestState {
+    hasher: Sha256,
+    buffer: Vec<u8>,
+}
+
 /// 声明 `X-Body-Sha256` 时请求体的默认缓冲上限（10MiB）：摘要校验通过前不转发任何块,
 /// 请求体需整体驻留内存,必须设上限防高并发 OOM(超限直接 413 拒绝;路由侧
 /// BodySizeLimit 插件可在本插件之前按需限制更小的总大小,或通过 `max_body_buffer_bytes` 调整)。
@@ -343,7 +349,10 @@ impl GatewayPlugin for ApiSignaturePlugin {
         // 8. 客户端声明了 X-Body-Sha256:初始化流式哈希器,
         //    在 request_body_filter 结束块时校验实际请求体摘要一致。
         if body_sha256.is_some() {
-            ctx.request_body_hasher = Some(Sha256::new());
+            ctx.set_state(BodyDigestState {
+                hasher: Sha256::new(),
+                buffer: Vec::new(),
+            });
         }
 
         Ok(PluginAction::Continue)
@@ -358,20 +367,18 @@ impl GatewayPlugin for ApiSignaturePlugin {
     ) -> anyhow::Result<PluginAction> {
         use sha2::Digest;
 
-        let Some(hasher) = ctx.request_body_hasher.as_mut() else {
+        let Some(state) = ctx.get_state_mut::<BodyDigestState>() else {
             return Ok(PluginAction::Continue);
         };
         if let Some(b) = body.as_ref() {
-            hasher.update(b.as_ref());
+            state.hasher.update(b.as_ref());
             // 缓冲模式:校验通过前扣住全部请求块,不向转发管道放行——
             // pingora 边读边发,若逐块转发,摘要校验只在最后一帧才来得及,
             // 篡改内容已到达上游并可能已被执行(如 POST /transfer),「防篡改」
             // 承诺不成立。校验通过后由结束块一次性注入完整缓冲体。
-            let buf = ctx.request_body_buffer.get_or_insert_with(Vec::new);
             // 先检查再扩展(饱和加法防溢出):超限时立即释放已缓冲内存并拒绝。
-            if buf.len().saturating_add(b.len()) > self.body_buffer_limit {
-                ctx.request_body_buffer.take();
-                ctx.request_body_hasher.take();
+            if state.buffer.len().saturating_add(b.len()) > self.body_buffer_limit {
+                let _ = ctx.take_state::<BodyDigestState>();
                 log::warn!(
                     "ApiSignature 插件拦截: 请求体超过摘要校验缓冲上限({})",
                     self.body_buffer_limit
@@ -382,16 +389,16 @@ impl GatewayPlugin for ApiSignaturePlugin {
                     "请求体超过 X-Body-Sha256 校验的缓冲上限",
                 ));
             }
-            buf.extend_from_slice(b.as_ref());
+            state.buffer.extend_from_slice(b.as_ref());
         }
         if end_of_stream {
-            // 正常情况下 hasher 在签名校验通过且声明了 X-Body-Sha256 时初始化,
+            // 正常情况下状态在签名校验通过且声明了 X-Body-Sha256 时初始化,
             // 此处若缺失(如未来重构改变了初始化点)不 panic,记录 warn 后跳过校验
-            let Some(hasher) = ctx.request_body_hasher.take() else {
+            let Some(state) = ctx.take_state::<BodyDigestState>() else {
                 log::warn!("ApiSignature 插件: 请求结束时请求体哈希器缺失,跳过摘要校验");
                 return Ok(PluginAction::Continue);
             };
-            let digest = hasher.finalize();
+            let digest = state.hasher.finalize();
             // 单次预分配缓冲编码,替代逐字节 format! 的 32 次独立堆分配
             let actual = galax_common::url_util::bytes_to_hex(&digest);
             let declared = session
@@ -402,7 +409,6 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 .map(str::trim)
                 .unwrap_or("");
             if !actual.eq_ignore_ascii_case(declared) {
-                ctx.request_body_buffer.take();
                 log::warn!("ApiSignature 插件拦截: 请求体摘要不匹配 [app_key 已验签通过]");
                 return Ok(PluginAction::reject(
                     401,
@@ -412,12 +418,11 @@ impl GatewayPlugin for ApiSignaturePlugin {
             }
             // 校验通过:一次性注入完整缓冲体(此前所有块均未转发),
             // 上游只收到这一个完整的、经摘要验证的请求体。
-            let buffered = ctx.request_body_buffer.take().unwrap_or_default();
             // 无 body 请求(GET 等,end_of_stream 即到)不得注入空 body 块:
             // 把「无 body」改写成「空 body 块」对 chunked 请求会多发终止块,
             // 属于无必要的语义改动;仅当确实缓冲了内容才注入。
-            if !buffered.is_empty() {
-                *body = Some(bytes::Bytes::from(buffered));
+            if !state.buffer.is_empty() {
+                *body = Some(bytes::Bytes::from(state.buffer));
             }
         } else {
             // 中间块:扣住不转发,等待结束块校验

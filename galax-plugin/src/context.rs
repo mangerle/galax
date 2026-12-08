@@ -1,7 +1,6 @@
 use crate::traits::GatewayPlugin;
 use galax_discovery::ServiceInstance;
 use galax_router::Route;
-use sha2::Sha256;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -73,15 +72,6 @@ pub struct GatewayCtx {
     /// 已读取的下游请求体字节数(请求级),供 body 大小限制插件在
     /// [`request_body_filter`](GatewayPlugin::request_body_filter) 流式累计。
     pub request_body_bytes: u64,
-    /// ApiSignature 等插件的流式请求体哈希器:声明了 `X-Body-Sha256` 时在
-    /// `request_filter` 初始化,`request_body_filter` 逐块更新,结束块时校验摘要。
-    pub request_body_hasher: Option<Sha256>,
-    /// ApiSignature 摘要校验的请求体缓冲:声明 `X-Body-Sha256` 时初始化,
-    /// 校验通过前扣住全部请求块(不转发),结束块校验通过后一次性注入完整
-    /// 缓冲体——流式转发边读边发,摘要校验只赶得上最后一帧,篡改内容在
-    /// 验签前已到达上游,「防篡改」承诺不成立。仅声明摘要时填充,其余请求
-    /// 保持 None(零额外分配)。
-    pub request_body_buffer: Option<Vec<u8>>,
     /// 已读取的上游响应体字节数(请求级),供 body 大小限制插件在
     /// [`response_body_filter`](GatewayPlugin::response_body_filter) 流式累计。
     pub response_body_bytes: u64,
@@ -99,26 +89,6 @@ pub struct GatewayCtx {
     /// 当前 query 已缺失凭证参数,验签必失败。剥离插件在动手前快照一次,
     /// 签名插件优先使用快照。仅剥离发生时填充,其余请求保持 None。
     pub original_query: Option<String>,
-
-    /// 本请求是否被熔断器作为 HalfOpen 探测请求放行(CircuitBreaker 插件使用)。
-    ///
-    /// 响应不携带请求身份,探测请求与 Closed 时期遗留的慢请求无法从响应侧
-    /// 区分——遗留请求的响应在 HalfOpen 期间到达时,若被误当作探测结果记账,
-    /// 会错误释放探测槽/计入探测成功/重新打开熔断器。request_filter 放行探测
-    /// 时置位,response_filter / on_proxy_error 据此判定响应归属,非探测请求
-    /// 的响应在 HalfOpen 分支直接忽略。仅熔断器启用时置位,其余请求保持 false。
-    pub breaker_probe: bool,
-
-    /// 本请求作为探测放行时,熔断器在途探测的发起时刻快照(CircuitBreaker 插件使用)。
-    ///
-    /// `breaker_probe` 只标记「放行时处于 HalfOpen」,无法区分**本轮在途探测**
-    /// 与**上一轮已超时探测的迟到响应**——探测 A 超时回退 Open、冷却后新探测 B
-    /// 放行,若 A 的响应此刻到达,`breaker_probe=true` 会让 A 的结果被当成 B 的
-    /// 探测结果记账(释放 B 的槽位、按过期信息重开熔断器)。request_filter 放行
-    /// 探测时在同一把锁内快照 `probe_started_at`,response_filter / on_proxy_error
-    /// 先与熔断器当前在途探测的发起时刻比对,一致才记账。仅探测请求填充,
-    /// 其余请求保持 None。
-    pub breaker_probe_started_at: Option<Instant>,
 
     /// 请求是否携带了身份认证凭据（如 Authorization、Cookie 或各鉴权插件提取的 API Key / JWT 等）。
     /// 在早期网关过滤阶段快照或各鉴权插件提取时置位，使 ResponseCache 等后续插件完全不受凭据剥离与插件链执行顺序影响。

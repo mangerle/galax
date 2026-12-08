@@ -771,7 +771,7 @@ async fn test_plugin_on_proxy_error_in_half_open_reopens() {
 
     let action = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
     assert_eq!(action, PluginAction::Continue);
-    assert!(ctx.breaker_probe, "本次请求应为探测请求");
+    assert!(ctx.has_state::<BreakerProbeState>(), "本次请求应为探测请求");
 
     // 探测请求遭遇连接错误，触发 on_proxy_error
     plugin.on_proxy_error(&mut ctx).await.unwrap();
