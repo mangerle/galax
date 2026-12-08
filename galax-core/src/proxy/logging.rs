@@ -394,66 +394,13 @@ impl Gateway {
         err_msg: &str,
         responded: bool,
     ) {
-        // 上游响应头已发往下游(响应体阶段失败):连接已进入流式转发,此时再写
-        // 响应会把第二个响应头/错误 JSON 追加到已流式 body 末尾——普通 HTTP
-        // 会产出畸形响应(CL 响应截断后不净关闭/chunked 追加垃圾块),MCP
-        // Streamable 会得到"部分上游 body + JSON-RPC 错误"的非法 JSON 文档,
-        // 客户端拿不到本意要给的干净 502/504。仅 MCP SSE 会话的错误推送安全
-        // (走独立的 SSE GET 流),保留;响应写全部跳过。
-        if responded {
-            if let Some(state) = mcp::get_mcp_state(ctx) {
-                if state.transport_mode == mcp::TransportMode::Sse {
-                    let err = galax_mcp::JsonRpcError::new(
-                        state.request_id.clone(),
-                        galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
-                        err_msg.to_string(),
-                    );
-                    if let Some(ref sid) = state.session_id {
-                        if !self.session_registry.push_message(sid, &err) {
-                            crate::metrics::MCP_SSE_DROPPED.inc();
-                        }
-                    }
-                }
-            }
+        if mcp::McpProtocolAdapter::on_proxy_error(self, session, ctx, err_msg, responded).await {
             return;
         }
-
-        if let Some(state) = mcp::get_mcp_state(ctx) {
-            // JSON-RPC 2.0 规定:对通知(无 id 的请求)不得回发任何响应。
-            // 成功路径(filter.rs)已按 is_notification 跳过包装,失败路径同样必须
-            // 遵守——回发 id:null 的错误对象会被规范客户端当协议错误处理。
-            if state.is_notification {
-                log::warn!(
-                    "MCP 通知类请求 [{:?}] 转发上游失败,按规范不回发错误响应: {err_msg}",
-                    state.request_id
-                );
-                // 数据面错误响应同样附加 CORS 头:浏览器 MCP 客户端(fetch)
-                // 读不到带 CORS 的错误响应时,只能看到网络错误而非协议错误。
-                let headers = mcp::control::mcp_cors_headers(None);
-                let _ = respond_short_circuit(session, 202, "", Some(headers)).await;
-                return;
-            }
-            let err = galax_mcp::JsonRpcError::new(
-                state.request_id.clone(),
-                galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
-                err_msg.to_string(),
-            );
-            if state.transport_mode == mcp::TransportMode::Sse {
-                if let Some(ref sid) = state.session_id {
-                    if !self.session_registry.push_message(sid, &err) {
-                        crate::metrics::MCP_SSE_DROPPED.inc();
-                    }
-                }
-                let headers = mcp::control::mcp_cors_headers(None);
-                let _ = respond_short_circuit(session, 202, "", Some(headers)).await;
-            } else {
-                let err_body = serde_json::to_string(&err).unwrap_or_default();
-                let headers = mcp::control::mcp_cors_headers(None);
-                let _ = respond_short_circuit(session, 200, &err_body, Some(headers)).await;
-            }
-        } else {
-            let err_body = GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", err_msg);
-            let _ = respond_short_circuit(session, status_code, &err_body, None).await;
+        if responded {
+            return;
         }
+        let err_body = GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", err_msg);
+        let _ = respond_short_circuit(session, status_code, &err_body, None).await;
     }
 }

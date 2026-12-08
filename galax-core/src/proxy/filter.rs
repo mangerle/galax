@@ -350,18 +350,7 @@ impl Gateway {
                     );
                     ctx.mark_short_circuit(status, Some(plugin.name()), reason);
                     record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                    // MCP 路由上的插件短路(如鉴权 401)同样附加 CORS 头:
-                    // 短路路径不经 response_filter,CorsPlugin 执行不到,
-                    // 浏览器 MCP 客户端读不到被拦响应(网络错误替代协议错误)。
-                    let headers = if ctx
-                        .matched_route
-                        .as_ref()
-                        .is_some_and(|r| matches!(r.target, UpstreamTarget::Mcp))
-                    {
-                        Some(mcp::control::mcp_cors_headers(headers))
-                    } else {
-                        headers
-                    };
+                    let headers = mcp::McpProtocolAdapter::wrap_short_circuit_headers(ctx, headers);
                     let _ = respond_short_circuit(session, status, &body, headers).await;
                     return Ok(true);
                 }
@@ -386,17 +375,7 @@ impl Gateway {
                         "Internal Server Error",
                         "网关内部插件执行失败",
                     );
-                    // 与 ShortCircuit 分支一致:MCP 路由上的插件错误响应同样附加
-                    // CORS 头,否则浏览器 MCP 客户端看到的是网络错误而非 500。
-                    let headers = if ctx
-                        .matched_route
-                        .as_ref()
-                        .is_some_and(|r| matches!(r.target, UpstreamTarget::Mcp))
-                    {
-                        Some(mcp::control::mcp_cors_headers(None))
-                    } else {
-                        None
-                    };
+                    let headers = mcp::McpProtocolAdapter::wrap_short_circuit_headers(ctx, None);
                     let _ = respond_short_circuit(session, 500, &err_json, headers).await;
                     return Ok(true);
                 }
@@ -412,16 +391,7 @@ impl Gateway {
         ctx: &mut GatewayCtx,
     ) -> pingora::Result<()> {
         ctx.upstream_status = Some(upstream_response.status.as_u16());
-        if let Some(state) = mcp::get_mcp_state(ctx) {
-            if let Some(ct) = upstream_response
-                .headers
-                .get("Content-Type")
-                .and_then(|v| v.to_str().ok())
-            {
-                state.upstream_content_type = Some(ct.to_string());
-            }
-            mcp::McpProtocolAdapter::handle_response_filter(state, upstream_response);
-        }
+        mcp::McpProtocolAdapter::on_response_filter(ctx, upstream_response);
         if ctx.is_websocket && ctx.upstream_status == Some(101) && !ctx.has_incremented_ws_active {
             metrics::WS_ACTIVE_CONNECTIONS.inc();
             ctx.has_incremented_ws_active = true;
@@ -518,9 +488,7 @@ impl Gateway {
                 }
             }
         }
-        if let Some(state) = mcp::get_mcp_state(ctx) {
-            mcp::McpProtocolAdapter::handle_request_body_filter(state, body);
-        }
+        mcp::McpProtocolAdapter::on_request_body_filter(ctx, body);
         // 请求体全部读完(含 GET 等无 body 请求的 end_of_stream 回调)时记录
         // 「即将发往上游」的时刻:熔断器等插件的"慢调用"耗时以此为准,剔除
         // 客户端上传请求体(慢客户端大 body 上传不再误判为慢调用)。
@@ -543,9 +511,7 @@ impl Gateway {
                 let _ = upstream_request.insert_header("Host", domain);
             }
         }
-        if let Some(state) = mcp::get_mcp_state(ctx) {
-            mcp::McpProtocolAdapter::handle_upstream_request_filter(state, upstream_request);
-        }
+        mcp::McpProtocolAdapter::on_upstream_request_filter(ctx, upstream_request);
         // 注:upstream_start 不在本钩子打点——pingora 在客户端 body 读取**之前**
         // 调用本钩子,此刻打点仍会混入上传耗时;改在 request_body_filter 的
         // end_of_stream(请求体全部读完)时刻记录,见 handle_request_body_filter。
@@ -604,65 +570,7 @@ impl Gateway {
             return Ok(None);
         }
 
-        self.assemble_mcp_response(body, end_of_stream, ctx);
+        mcp::McpProtocolAdapter::on_response_body_filter(self, body, end_of_stream, ctx);
         Ok(None)
-    }
-
-    /// MCP 响应组装:缓冲上游体,end_of_stream 时构建 JSON-RPC 响应,
-    /// SSE 模式经 session_registry 推送,Streamable 模式写回 body。
-    fn assemble_mcp_response(
-        &self,
-        body: &mut Option<bytes::Bytes>,
-        end_of_stream: bool,
-        ctx: &mut GatewayCtx,
-    ) {
-        let limit = self.base_config.load().mcp.response_buffer_limit;
-        let status = ctx.upstream_status.unwrap_or(200);
-        // 计时以 upstream_start 为准(请求体全部读完、即将发往上游的时刻):
-        // 与熔断器"慢调用"语义一致,剔除慢客户端大 body 上传耗时,
-        // 否则上传耗时被计为"工具调用耗时"。
-        let start = ctx.upstream_start.or(ctx.request_start);
-
-        if let Some(state) = mcp::get_mcp_state(ctx) {
-            mcp::McpProtocolAdapter::handle_response_body_filter(state, body, limit);
-            if end_of_stream {
-                let svc = state.service_name.as_deref().unwrap_or("aggregate");
-                let tool = state.invoked_tool.as_deref().unwrap_or("unknown");
-                let status_label = if (200..300).contains(&status) {
-                    "success"
-                } else {
-                    "failure"
-                };
-                metrics::MCP_TOOL_CALLS
-                    .with_label_values(&[svc, tool, status_label])
-                    .inc();
-                if let Some(start) = start {
-                    metrics::MCP_TOOL_CALL_DURATION
-                        .with_label_values(&[svc, tool])
-                        .observe(start.elapsed().as_secs_f64());
-                }
-
-                // 通知类 tools/call(无 id):转发已完成,但按 JSON-RPC 规范不得回发响应,
-                // 直接清空响应体结束(SSE 侧同样不推送)。
-                if state.is_notification {
-                    *body = None;
-                    return;
-                }
-                let resp = mcp::data::McpDataPlane::build_upstream_response(state, status, limit);
-                if state.transport_mode == mcp::TransportMode::Sse {
-                    if let Some(ref sid) = state.session_id {
-                        if !self.session_registry.push_message(sid, &resp) {
-                            crate::metrics::MCP_SSE_DROPPED.inc();
-                        }
-                    }
-                    *body = None;
-                } else {
-                    let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
-                    *body = Some(bytes::Bytes::from(resp_bytes));
-                }
-            } else {
-                *body = None;
-            }
-        }
     }
 }
