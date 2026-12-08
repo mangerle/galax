@@ -1,18 +1,14 @@
-use crate::load_balancer::{LoadBalancer, fast_random};
+use crate::load_balancer::LoadBalancer;
+use crate::rng::fast_random;
 use galax_discovery::ServiceInstance;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 /// 2. 随机负载均衡器 (Random)
-pub struct RandomBalancer {
-    index: AtomicU64,
-}
+pub struct RandomBalancer;
 
 impl RandomBalancer {
     pub fn new() -> Self {
-        Self {
-            index: crate::load_balancer::new_random_state(),
-        }
+        Self
     }
 }
 
@@ -27,7 +23,7 @@ impl LoadBalancer for RandomBalancer {
         if instances.is_empty() {
             return None;
         }
-        let rand_idx = fast_random(&self.index, instances.len() as u64) as usize;
+        let rand_idx = fast_random(instances.len() as u64) as usize;
         Some(instances[rand_idx].clone())
     }
 }

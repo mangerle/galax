@@ -3,6 +3,7 @@ mod health_check;
 pub mod load_balancer;
 mod metrics;
 pub mod registry;
+mod rng;
 
 pub use load_balancer::{LbPolicy, LoadBalancer, ServiceLoadBalancer};
 pub use registry::LoadBalancerRegistry;

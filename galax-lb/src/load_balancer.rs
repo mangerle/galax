@@ -516,65 +516,6 @@ impl ServiceLoadBalancer {
     }
 }
 
-/// 零堆分配的高速伪随机索引发生器（64 位 xorshift 算法）。
-///
-/// 相比于在高频负载均衡 choose 决策路径中频繁实例化 `DefaultHasher`，本函数
-/// 仅进行位运算，速度提升数十倍且产生零垃圾回收压力。
-///
-/// 注意:状态空间必须是 64 位——32 位 xorshift 的取值域只有 [0, 2^32),
-/// 当加权随机(WeightedRandom)的总权重超过 2^32 时,落在 2^32 之后的
-/// 累积区间永远无法被采样到,对应实例会被饿死。
-/// 64 位 xorshift 状态转移。单独拆出以便测试覆盖取值域(见 `tests::test_xorshift64_reaches_high_range`)。
-#[inline]
-fn xorshift64(mut x: u64) -> u64 {
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    x
-}
-
-/// 为新负载均衡器分配独立随机状态种子。
-///
-/// 若所有 LB 都从 0 起步,迭代式 xorshift(见 [`fast_random`])会产出完全
-/// 相同的调度序列——观察一个服务的调度即可预测其他服务的挑选,请求可被
-/// 定向塑造。全局递增种子让每个实例落在序列的不同位置(近邻种子的输出
-/// 经 xorshift 充分混合,互不相关)。
-///
-/// 状态用 `AtomicU64` 而非 `AtomicUsize`:xorshift64 需要完整的 64 位状态
-/// 空间(32 位截断会让取值域退化为 [0, 2^32),总权重超过 2^32 时尾部实例
-/// 被饿死,见 [`xorshift64`] 注释)。`usize` 在 32 位平台上只有 32 位,
-/// 用 `AtomicU64` 使「64 位状态空间」的声明在全部平台成立。
-pub fn new_random_state() -> AtomicU64 {
-    static SEED: AtomicU64 = AtomicU64::new(1);
-    AtomicU64::new(SEED.fetch_add(1, Ordering::Relaxed))
-}
-
-#[inline]
-pub fn fast_random(state: &AtomicU64, limit: u64) -> u64 {
-    if limit <= 1 {
-        return 0;
-    }
-    // 迭代式 xorshift 真序列:每次调用把状态推进为 xorshift64(状态),用
-    // 推进后的状态采样。旧实现对递增计数器哈希——连续计数器的输出低比特
-    // 位交替,limit=2 时是精确的 0,1,0,1 可预测模式;且所有 LB 实例同起点
-    // 产出相同调度。xorshift64(0)=0 是固定点,首调用从 1 起步(max(1))。
-    // 返回 u64 而非 usize:32 位平台上 usize 只有 32 位,`(采样 % limit) as
-    // usize` 会把 ≥2^32 的采样值截断回绕——总权重超过 2^32 时,落在 2^32
-    // 之后的累积区间永远无法被采样到,对应实例被饿死(见 weighted_random
-    // 的 total_weight 调用点);u64 返回值使「64 位状态空间」声明在全部
-    // 平台成立。需要索引的调用点在自身站点按 usize 转换(索引受实例数
-    // 约束,必然 < 2^32)。
-    let mut curr = state.load(Ordering::Relaxed);
-    let new_state = loop {
-        let next = xorshift64(curr.max(1));
-        match state.compare_exchange_weak(curr, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break next,
-            Err(observed) => curr = observed,
-        }
-    };
-    new_state % limit
-}
-
 fn build_tcp_checker(
     timeout: Duration,
     cfg: &galax_common::HealthCheckConfig,
@@ -680,59 +621,5 @@ mod tests {
         let checker = build_health_checker(&cfg, "my-service");
         assert_eq!(checker.health_threshold(true), 2);
         assert_eq!(checker.health_threshold(false), 3);
-    }
-
-    #[test]
-    fn test_fast_random_state_machine_advances() {
-        // 回归:迭代式 xorshift 状态机每次调用必须推进状态——旧实现对递增
-        // 计数器哈希,limit=2 时输出精确的 0,1,0,1 交替(可预测,请求可被
-        // 定向塑造);且从同一状态连续采样不得重复。
-        // limit=usize::MAX 时返回值即原始状态(状态恒 < usize::MAX,模运算
-        // 为恒等;唯一例外是状态恰为 usize::MAX 时返回 0,序列不会相邻命中)。
-        let state = AtomicU64::new(1);
-        let a = fast_random(&state, u64::MAX);
-        let b = fast_random(&state, u64::MAX);
-        assert_ne!(a, b, "状态机必须推进,连续采样不得产出相同状态");
-        // 分布健全性:limit=3 下 1000 次采样应覆盖全部三个取值
-        let mut seen = [false; 3];
-        for _ in 0..1000 {
-            seen[fast_random(&state, 3) as usize] = true;
-        }
-        assert!(seen.iter().all(|s| *s), "limit=3 的采样应覆盖全部取值");
-    }
-
-    #[test]
-    fn test_new_random_state_per_instance_seeds_differ() {
-        // 回归:所有 LB 若同起点(0)起步,迭代式 xorshift 产出完全相同的
-        // 调度序列,观察一个服务即可预测另一个服务的挑选。
-        let s1 = new_random_state();
-        let s2 = new_random_state();
-        assert_ne!(
-            s1.load(Ordering::Relaxed),
-            s2.load(Ordering::Relaxed),
-            "每个 LB 实例必须获得独立种子"
-        );
-    }
-
-    #[test]
-    fn test_xorshift64_reaches_high_range() {
-        // 直接验证 xorshift64 的输出覆盖 64 位空间的高半区(仅当状态空间
-        // 确实是 64 位时才会出现 > u32::MAX 的输出)。
-        let mut max_seen = 0u64;
-        for i in 1..=1_000_000u64 {
-            max_seen = max_seen.max(xorshift64(i));
-        }
-        assert!(
-            max_seen > u32::MAX as u64,
-            "xorshift64 输出最大仅 {max_seen},未覆盖 u64 高半区"
-        );
-    }
-
-    #[test]
-    fn test_fast_random_advances_first_sample() {
-        let state = AtomicU64::new(0);
-        let sample = fast_random(&state, 100);
-        // 初始为 0 时，xorshift64(1) 计算结果为 1082269785，对 100 取模为 85，不再是旧实现的 1 % 100 = 1
-        assert_eq!(sample, xorshift64(1) % 100);
     }
 }

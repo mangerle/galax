@@ -1,8 +1,9 @@
-use crate::load_balancer::{LoadBalancer, fast_random, new_random_state};
+use crate::load_balancer::LoadBalancer;
+use crate::rng::fast_random;
 use arc_swap::ArcSwap;
 use galax_discovery::ServiceInstance;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// 3. 平滑加权轮询负载均衡器 (SWRR)
 ///
@@ -17,10 +18,6 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 pub struct WeightedRoundRobinBalancer {
     /// 实例 id 快照 + 并行 current_weight 表,原子替换
     state: ArcSwap<WeightState>,
-    /// 全零权重回退用的伪随机索引:须用 [`new_random_state`] 独立种子,
-    /// 否则所有 WRR 实例从 0 起步会产出完全相同的回退调度序列
-    /// (见 [`new_random_state`] 文档:从 0 起步的可预测性问题)。
-    index: AtomicU64,
 }
 
 struct WeightState {
@@ -37,7 +34,6 @@ impl WeightedRoundRobinBalancer {
                 weights: Vec::new(),
                 instance_ids: Vec::new(),
             }),
-            index: new_random_state(),
         }
     }
 
@@ -70,7 +66,7 @@ impl WeightedRoundRobinBalancer {
         // 全零权重:所有实例 weight 均为 0 时 SWRR 退化为"永远选最后一个"。
         // 回退到均匀随机,与 WeightedRandomBalancer 的全零权重处理保持一致。
         if total_weight == 0 {
-            let rand_idx = fast_random(&self.index, instances.len() as u64) as usize;
+            let rand_idx = fast_random(instances.len() as u64) as usize;
             return Some(instances[rand_idx].clone());
         }
 
