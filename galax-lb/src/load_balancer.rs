@@ -12,14 +12,24 @@ use crate::health_check::HealthState;
 use pingora_load_balancing::health_check::HealthCheck;
 
 use crate::balancers::{
-    LeastConnectionsBalancer, PowerOfTwoChoicesBalancer, RandomBalancer, RoundRobinBalancer,
-    WeightedRandomBalancer, WeightedRoundRobinBalancer,
+    ConsistentHashBalancer, LeastConnectionsBalancer, PowerOfTwoChoicesBalancer, RandomBalancer,
+    RoundRobinBalancer, WeightedRandomBalancer, WeightedRoundRobinBalancer,
 };
 
 /// 负载均衡算法接口
 pub trait LoadBalancer: Send + Sync {
     /// 纯策略选择：从传入的可用实例切片中挑选一个
     fn choose(&self, instances: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>>;
+
+    /// 请求感知选择：支持传入路由键（如客户端 IP / 哈希键）用于一致性哈希等策略。
+    /// 默认忽略 `key` 并委托给 [`Self::choose`]。
+    fn choose_with_key(
+        &self,
+        instances: &[Arc<ServiceInstance>],
+        _key: Option<&[u8]>,
+    ) -> Option<Arc<ServiceInstance>> {
+        self.choose(instances)
+    }
 }
 
 /// 负载均衡策略枚举
@@ -31,6 +41,7 @@ pub enum LbPolicy {
     WeightedRandom,
     LeastConnections,
     P2c,
+    ConsistentHash,
 }
 
 impl LbPolicy {
@@ -43,6 +54,7 @@ impl LbPolicy {
     /// - `weighted_random`(别名 `wr`、`weight`)
     /// - `least_connections`(别名 `least_conn`、`lc`)
     /// - `p2c`(别名 `power_of_two_choices`)
+    /// - `consistent_hash`(别名 `ch`、`ketama`)
     ///
     /// 未知名称返回 `None`,由调用方决定告警与回落策略,
     /// 避免「拼错策略名静默生效 round_robin」的排坑灾难。
@@ -54,6 +66,7 @@ impl LbPolicy {
             "weighted_random" | "wr" | "weight" => Some(Self::WeightedRandom),
             "least_connections" | "least_conn" | "lc" => Some(Self::LeastConnections),
             "p2c" | "power_of_two_choices" => Some(Self::P2c),
+            "consistent_hash" | "ch" | "ketama" => Some(Self::ConsistentHash),
             _ => None,
         }
     }
@@ -79,6 +92,7 @@ fn build_balancer(policy: LbPolicy) -> Arc<dyn LoadBalancer> {
         LbPolicy::LeastConnections => Arc::new(LeastConnectionsBalancer::new()),
         LbPolicy::P2c => Arc::new(PowerOfTwoChoicesBalancer::new()),
         LbPolicy::RoundRobin => Arc::new(RoundRobinBalancer::new()),
+        LbPolicy::ConsistentHash => Arc::new(ConsistentHashBalancer::new()),
     }
 }
 
@@ -270,6 +284,18 @@ impl ServiceLoadBalancer {
 
     pub fn choose(&self, candidates: &[Arc<ServiceInstance>]) -> Option<Arc<ServiceInstance>> {
         self.balancer.load().balancer.choose(candidates)
+    }
+
+    /// 请求感知挑选实例，支持传入哈希键（如客户端 IP / 自定义请求头）。
+    pub fn choose_with_key(
+        &self,
+        candidates: &[Arc<ServiceInstance>],
+        key: Option<&[u8]>,
+    ) -> Option<Arc<ServiceInstance>> {
+        self.balancer
+            .load()
+            .balancer
+            .choose_with_key(candidates, key)
     }
 
     /// 获取当前生效的负载均衡策略。

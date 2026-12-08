@@ -477,6 +477,9 @@ const VALID_LB_POLICIES: &[&str] = &[
     "lc",
     "p2c",
     "power_of_two_choices",
+    "consistent_hash",
+    "ch",
+    "ketama",
 ];
 
 /// 校验单个服务配置实体 (ROB-1)

@@ -1,3 +1,4 @@
+pub mod consistent_hash;
 pub mod least_connections;
 pub mod p2c;
 pub mod random;
@@ -5,6 +6,7 @@ pub mod round_robin;
 pub mod weighted_random;
 pub mod weighted_round_robin;
 
+pub use consistent_hash::ConsistentHashBalancer;
 pub use least_connections::LeastConnectionsBalancer;
 pub use p2c::PowerOfTwoChoicesBalancer;
 pub use random::RandomBalancer;
@@ -12,7 +14,82 @@ pub use round_robin::RoundRobinBalancer;
 pub use weighted_random::WeightedRandomBalancer;
 pub use weighted_round_robin::WeightedRoundRobinBalancer;
 
+use arc_swap::ArcSwap;
+use dashmap::DashMap;
+use galax_discovery::ServiceInstance;
 use std::cmp::Ordering;
+use std::sync::Arc;
+
+const SUBSET_CACHE_CAPACITY: usize = 64;
+
+struct PrimarySnapshot<V> {
+    fingerprint: u64,
+    value: Arc<V>,
+}
+
+/// 基于 `(instance_id, weight)` 指纹的预计算快照缓存。
+///
+/// # 设计原理（Why）
+/// - **主路径零查找**：绝大多数服务不经过灰度/泳道过滤，始终传入全量健康实例切片。
+///   `primary` 槽通过 `ArcSwap` + 单次 u64 指纹比对实现完全无锁命中，无需访问 `DashMap`。
+/// - **多子集隔离**：当存在灰度/泳道插件传入不同候选子集时，回退到有界 `DashMap`
+///   （上限 64 个子集），彻底消除单槽覆写抖动。
+pub(crate) struct SnapshotCache<V> {
+    primary: ArcSwap<Option<PrimarySnapshot<V>>>,
+    subsets: DashMap<u64, Arc<V>>,
+}
+
+impl<V> SnapshotCache<V> {
+    pub(crate) fn new() -> Self {
+        Self {
+            primary: ArcSwap::from_pointee(None),
+            subsets: DashMap::new(),
+        }
+    }
+
+    pub(crate) fn get_or_build<F>(&self, instances: &[Arc<ServiceInstance>], build: F) -> Arc<V>
+    where
+        F: FnOnce(&[Arc<ServiceInstance>]) -> V,
+    {
+        let fp = instances_fingerprint(instances);
+        let guard = self.primary.load();
+        if let Some(ref primary) = **guard
+            && primary.fingerprint == fp
+        {
+            return primary.value.clone();
+        }
+        drop(guard);
+
+        if let Some(existing) = self.subsets.get(&fp) {
+            return existing.clone();
+        }
+
+        let built = Arc::new(build(instances));
+        self.primary.store(Arc::new(Some(PrimarySnapshot {
+            fingerprint: fp,
+            value: built.clone(),
+        })));
+        if self.subsets.len() >= SUBSET_CACHE_CAPACITY {
+            self.subsets.clear();
+        }
+        self.subsets.insert(fp, built.clone());
+        built
+    }
+}
+
+#[inline]
+fn instances_fingerprint(instances: &[Arc<ServiceInstance>]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (instances.len() as u64);
+    for inst in instances {
+        for &b in inst.instance_id.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= inst.weight as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
 
 /// 比较两个实例的归一化加权负载（`active_conns / weight`），返回 `Ordering::Less` 表示实例 A 负载更低（更优）。
 ///

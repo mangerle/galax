@@ -1,14 +1,41 @@
+use crate::balancers::SnapshotCache;
 use crate::load_balancer::LoadBalancer;
 use crate::rng::fast_random;
 use galax_discovery::ServiceInstance;
 use std::sync::Arc;
 
+struct WeightedPrefixSums {
+    prefix_sums: Vec<u64>,
+    total_weight: u64,
+}
+
+impl WeightedPrefixSums {
+    fn build(instances: &[Arc<ServiceInstance>]) -> Self {
+        let mut prefix_sums = Vec::with_capacity(instances.len());
+        let mut acc = 0u64;
+        for inst in instances {
+            acc = acc.saturating_add(inst.weight as u64);
+            prefix_sums.push(acc);
+        }
+        Self {
+            prefix_sums,
+            total_weight: acc,
+        }
+    }
+}
+
 /// 4. 加权随机负载均衡器 (Weighted Random)
-pub struct WeightedRandomBalancer;
+///
+/// 借助 [`SnapshotCache`] 预计算权重前缀和，将热路径从 `2 × O(N)` 线性扫描优化为 `O(log N)` 二分查找。
+pub struct WeightedRandomBalancer {
+    cache: SnapshotCache<WeightedPrefixSums>,
+}
 
 impl WeightedRandomBalancer {
     pub fn new() -> Self {
-        Self
+        Self {
+            cache: SnapshotCache::new(),
+        }
     }
 }
 
@@ -24,29 +51,17 @@ impl LoadBalancer for WeightedRandomBalancer {
             return None;
         }
 
-        // u64 求和/累加:u32 权重累加会溢出回绕(3 个 30 亿权重 => 回绕后 target
-        // 永远命中第一个实例,流量 100% 倾斜)。采样同样依赖 64 位 fast_random:
-        // 32 位 PRNG 取值域只有 [0, 2^32),总权重超过 2^32 时尾部实例会被饿死。
-        let total_weight: u64 = instances.iter().map(|inst| inst.weight as u64).sum();
-        if total_weight == 0 {
+        let entry = self
+            .cache
+            .get_or_build(instances, WeightedPrefixSums::build);
+        if entry.total_weight == 0 {
             let rand_idx = fast_random(instances.len() as u64) as usize;
             return Some(instances[rand_idx].clone());
         }
 
-        // 在 [0, total_weight) 区间均匀采样,线性扫描累加权重命中。
-        // 保持 u64 与累加和比较:32 位平台上转 usize 会截断,总权重超 2^32 时
-        // 尾部实例被饿死(见上方注释)。
-        let target = fast_random(total_weight);
-
-        let mut current_sum = 0u64;
-        for inst in instances {
-            current_sum += inst.weight as u64;
-            if target < current_sum {
-                return Some(inst.clone());
-            }
-        }
-
-        instances.last().cloned()
+        let target = fast_random(entry.total_weight);
+        let idx = entry.prefix_sums.partition_point(|&sum| sum <= target);
+        instances.get(idx).or_else(|| instances.last()).cloned()
     }
 }
 

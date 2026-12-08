@@ -183,13 +183,15 @@ impl Gateway {
                 if instances.is_empty() {
                     return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
                 }
-                lb.choose(&instances)
+                let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
+                lb.choose_with_key(&instances, hash_key)
             }
             _ => {
                 if healthy_instances.is_empty() {
                     return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
                 }
-                lb.choose(&healthy_instances)
+                let hash_key = ctx.client_ip.as_deref().map(str::as_bytes);
+                lb.choose_with_key(&healthy_instances, hash_key)
             }
         };
 
