@@ -5,13 +5,10 @@ mod tests;
 pub use controller::{AdaptiveController, ControllerConfig, RequestPriority};
 
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,8 +231,7 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
                 reason
             );
 
-            let mut headers = HashMap::new();
-            headers.insert("Retry-After".to_string(), "1".to_string());
+            let headers = vec![("Retry-After".to_string(), "1".to_string())];
 
             return Ok(PluginAction::ShortCircuit {
                 status: self.reject_status,
@@ -266,6 +262,4 @@ impl GatewayPluginWithConfig for AdaptiveConcurrencyPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<AdaptiveConcurrencyPlugin>::new("AdaptiveConcurrency") as &'static dyn PluginCreator
-}
+crate::register_plugin!(AdaptiveConcurrencyPlugin, "AdaptiveConcurrency");

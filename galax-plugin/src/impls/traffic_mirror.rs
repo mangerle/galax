@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::HeaderMap;
@@ -364,9 +362,7 @@ impl GatewayPluginWithConfig for TrafficMirrorPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<TrafficMirrorPlugin>::new("TrafficMirror") as &'static dyn PluginCreator
-}
+crate::register_plugin!(TrafficMirrorPlugin, "TrafficMirror");
 
 #[cfg(test)]
 mod tests {

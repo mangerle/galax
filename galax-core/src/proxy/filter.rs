@@ -319,6 +319,12 @@ impl Gateway {
         plugins: &[Arc<dyn GatewayPlugin>],
     ) -> pingora::Result<bool> {
         for plugin in plugins.iter() {
+            if !plugin
+                .phases()
+                .contains(galax_plugin::PluginPhases::REQUEST_FILTER)
+            {
+                continue;
+            }
             match plugin.request_filter(session, ctx).await {
                 Ok(PluginAction::Continue) => {}
                 Ok(PluginAction::ShortCircuit {
@@ -423,6 +429,12 @@ impl Gateway {
         let plugins = ctx.plugins.clone();
         if let Some(ref plugins) = plugins {
             for plugin in plugins.iter() {
+                if !plugin
+                    .phases()
+                    .contains(galax_plugin::PluginPhases::RESPONSE_FILTER)
+                {
+                    continue;
+                }
                 if let Err(e) = plugin
                     .response_filter(session, upstream_response, ctx)
                     .await
@@ -445,6 +457,12 @@ impl Gateway {
             let plugins = ctx.plugins.clone();
             if let Some(plugins) = plugins {
                 for plugin in plugins.iter() {
+                    if !plugin
+                        .phases()
+                        .contains(galax_plugin::PluginPhases::REQUEST_BODY_FILTER)
+                    {
+                        continue;
+                    }
                     match plugin
                         .request_body_filter(session, body, end_of_stream, ctx)
                         .await
@@ -545,6 +563,12 @@ impl Gateway {
             let plugins = ctx.plugins.clone();
             if let Some(plugins) = plugins {
                 for plugin in plugins.iter() {
+                    if !plugin
+                        .phases()
+                        .contains(galax_plugin::PluginPhases::RESPONSE_BODY_FILTER)
+                    {
+                        continue;
+                    }
                     match plugin.response_body_filter(session, body, end_of_stream, ctx) {
                         Ok(PluginAction::Continue) => {}
                         Ok(PluginAction::ShortCircuit { reason, .. }) => {

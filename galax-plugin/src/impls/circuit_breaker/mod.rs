@@ -10,9 +10,7 @@ pub use state_machine::{BreakerRuntime, BreakerState};
 pub use statistics::{BreakerThresholds, CallRecord, SlidingWindow};
 
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pingora::http::ResponseHeader;
@@ -236,6 +234,4 @@ impl GatewayPluginWithConfig for CircuitBreakerPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<CircuitBreakerPlugin>::new("CircuitBreaker") as &'static dyn PluginCreator
-}
+crate::register_plugin!(CircuitBreakerPlugin, "CircuitBreaker");

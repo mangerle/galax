@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use pingora::proxy::Session;
 use rand::Rng;
@@ -57,8 +55,8 @@ pub struct MockPlugin {
     status: u16,
     /// Bytes: 配置期静态 body(可能达 MB 级), 短路路径 Bytes clone 零拷贝;
     body: bytes::Bytes,
-    /// 已合并 content_type 的最终响应头表(content_type 作为默认,headers 中的同名键优先)
-    headers: HashMap<String, String>,
+    /// 已合并 content_type 的最终响应头列表(content_type 作为默认,headers 中的同名键优先)
+    headers: Vec<(String, String)>,
     delay: Option<MockDelay>,
 }
 
@@ -98,10 +96,14 @@ impl MockPlugin {
         let content_type = config
             .content_type
             .unwrap_or_else(|| "application/json".to_string());
-        let mut headers = config.headers.unwrap_or_default();
-        headers
-            .entry("Content-Type".to_string())
-            .or_insert(content_type);
+        let mut headers: Vec<(String, String)> =
+            config.headers.unwrap_or_default().into_iter().collect();
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+        {
+            headers.push(("Content-Type".to_string(), content_type));
+        }
 
         Ok(Self {
             status,
@@ -116,6 +118,10 @@ impl MockPlugin {
 impl GatewayPlugin for MockPlugin {
     fn name(&self) -> &str {
         "Mock"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
     }
 
     async fn request_filter(
@@ -147,9 +153,7 @@ impl GatewayPluginWithConfig for MockPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<MockPlugin>::new("Mock") as &'static dyn PluginCreator
-}
+crate::register_plugin!(MockPlugin, "Mock");
 
 #[cfg(test)]
 mod tests {
@@ -163,7 +167,12 @@ mod tests {
         assert_eq!(plugin.status, 200);
         assert_eq!(plugin.body.as_ref(), b"hi");
         assert_eq!(
-            plugin.headers.get("Content-Type").unwrap(),
+            plugin
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Content-Type")
+                .map(|(_, v)| v.as_str())
+                .unwrap(),
             "application/json"
         );
         assert!(plugin.delay.is_none());
@@ -176,10 +185,23 @@ mod tests {
         let config: MockConfig = serde_json::from_str(json).unwrap();
         let plugin = MockPlugin::new(config).unwrap();
         assert_eq!(
-            plugin.headers.get("Content-Type").unwrap(),
+            plugin
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Content-Type")
+                .map(|(_, v)| v.as_str())
+                .unwrap(),
             "application/xml"
         );
-        assert_eq!(plugin.headers.get("X-Mock").unwrap(), "true");
+        assert_eq!(
+            plugin
+                .headers
+                .iter()
+                .find(|(k, _)| k == "X-Mock")
+                .map(|(_, v)| v.as_str())
+                .unwrap(),
+            "true"
+        );
     }
 
     #[test]

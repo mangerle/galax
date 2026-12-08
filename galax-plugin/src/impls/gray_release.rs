@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginCreator};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
 use async_trait::async_trait;
 use galax_discovery::ServiceInstance;
 use pingora::proxy::Session;
@@ -114,9 +114,7 @@ impl GatewayPluginWithConfig for GrayReleasePlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<GrayReleasePlugin>::new("GrayRelease") as &'static dyn PluginCreator
-}
+crate::register_plugin!(GrayReleasePlugin, "GrayRelease");
 
 #[cfg(test)]
 mod tests {

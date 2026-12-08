@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
 use rand::Rng;
@@ -220,8 +218,7 @@ impl GatewayPlugin for FaultInjectionPlugin {
                 );
                 let message = abort.body.as_deref().unwrap_or("Fault Injected by Gateway");
 
-                let mut headers = std::collections::HashMap::new();
-                headers.insert("X-Fault-Injected".to_string(), "abort".to_string());
+                let headers = vec![("X-Fault-Injected".to_string(), "abort".to_string())];
 
                 // 直接序列化替代 json! 宏:跳过中间 Value 对象分配
                 #[derive(serde::Serialize)]
@@ -256,9 +253,7 @@ impl GatewayPluginWithConfig for FaultInjectionPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<FaultInjectionPlugin>::new("FaultInjection") as &'static dyn PluginCreator
-}
+crate::register_plugin!(FaultInjectionPlugin, "FaultInjection");
 
 #[cfg(test)]
 mod tests {

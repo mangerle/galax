@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -163,11 +161,10 @@ impl BasicAuthPlugin {
 
     /// 构建带 WWW-Authenticate 头部的 401 短路响应
     fn reject_unauthorized(&self) -> PluginAction {
-        let mut headers = HashMap::new();
-        headers.insert(
+        let headers = vec![(
             WWW_AUTHENTICATE.as_str().to_string(),
             self.www_authenticate_value.clone(),
-        );
+        )];
 
         // 直接序列化替代 json! 宏:跳过中间 Value 对象分配
         #[derive(serde::Serialize)]
@@ -288,9 +285,7 @@ impl GatewayPluginWithConfig for BasicAuthPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<BasicAuthPlugin>::new("BasicAuth") as &'static dyn PluginCreator
-}
+crate::register_plugin!(BasicAuthPlugin, "BasicAuth");
 
 #[cfg(test)]
 mod tests {

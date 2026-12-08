@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,9 +9,7 @@ use pingora::proxy::Session;
 use serde::Deserialize;
 
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 
 mod limiter;
 mod sliding_window;
@@ -309,12 +306,12 @@ impl GatewayPlugin for RateLimitPlugin {
                     retry_after_ms.unwrap_or(0)
                 );
                 // 构造带 Retry-After 头的短路响应
-                let mut headers = HashMap::new();
+                let mut headers = Vec::new();
                 if let Some(ms) = retry_after_ms {
                     // Retry-After 按 HTTP 规范以秒为单位,向上取整
                     let secs = ((ms as f64) / 1000.0).ceil() as u64;
                     if secs > 0 {
-                        headers.insert("Retry-After".to_string(), secs.to_string());
+                        headers.push(("Retry-After".to_string(), secs.to_string()));
                     }
                 }
                 let reason = format!(
@@ -377,9 +374,7 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<RateLimitPlugin>::new("RateLimit") as &'static dyn PluginCreator
-}
+crate::register_plugin!(RateLimitPlugin, "RateLimit");
 
 #[cfg(test)]
 mod tests {

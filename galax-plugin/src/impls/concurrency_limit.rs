@@ -1,8 +1,6 @@
 use super::client_ip::resolve_client_ip;
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use pingora::proxy::Session;
@@ -240,9 +238,7 @@ impl GatewayPluginWithConfig for ConcurrencyLimitPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<ConcurrencyLimitPlugin>::new("ConcurrencyLimit") as &'static dyn PluginCreator
-}
+crate::register_plugin!(ConcurrencyLimitPlugin, "ConcurrencyLimit");
 
 #[cfg(test)]
 mod tests {

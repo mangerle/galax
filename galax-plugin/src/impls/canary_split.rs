@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginCreator};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
 use async_trait::async_trait;
 use galax_discovery::ServiceInstance;
 use pingora::proxy::Session;
@@ -197,9 +197,7 @@ impl GatewayPluginWithConfig for CanarySplitPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<CanarySplitPlugin>::new("CanarySplit") as &'static dyn PluginCreator
-}
+crate::register_plugin!(CanarySplitPlugin, "CanarySplit");
 
 #[cfg(test)]
 mod tests {

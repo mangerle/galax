@@ -9,9 +9,7 @@ pub use status::GrpcStatusCode;
 pub use timeout::{format_grpc_timeout, parse_grpc_timeout};
 
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -164,6 +162,4 @@ impl GatewayPluginWithConfig for GrpcGovernancePlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<GrpcGovernancePlugin>::new("GrpcGovernance") as &'static dyn PluginCreator
-}
+crate::register_plugin!(GrpcGovernancePlugin, "GrpcGovernance");

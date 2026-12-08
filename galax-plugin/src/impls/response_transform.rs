@@ -1,9 +1,7 @@
 use super::transform_ops::{TransformOp, apply_all_transforms};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -237,9 +235,7 @@ impl GatewayPluginWithConfig for ResponseTransformPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<ResponseTransformPlugin>::new("ResponseTransform") as &'static dyn PluginCreator
-}
+crate::register_plugin!(ResponseTransformPlugin, "ResponseTransform");
 
 #[cfg(test)]
 mod tests {

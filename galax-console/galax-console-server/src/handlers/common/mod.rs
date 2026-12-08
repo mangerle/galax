@@ -5,14 +5,13 @@
 //! `internal_server_error`,故使用该宏的子模块需 `use super::common::*`。
 
 mod password;
-mod plugins;
 mod rate_limit;
 
+pub(crate) use galax_plugin::all_plugin_metas;
 pub(crate) use password::{
     dummy_argon2_verify, hash_password, validate_password_strength, validate_username_format,
     verify_password,
 };
-pub(crate) use plugins::BUILT_IN_PLUGINS;
 pub(crate) use rate_limit::LoginRateLimiter;
 
 use axum::{

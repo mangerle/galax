@@ -1,8 +1,6 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use bytes::Bytes;
 use galax_common::url_util::percent_decode;
@@ -384,9 +382,7 @@ impl GatewayPluginWithConfig for WafLitePlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<WafLitePlugin>::new("WafLite") as &'static dyn PluginCreator
-}
+crate::register_plugin!(WafLitePlugin, "WafLite");
 
 #[cfg(test)]
 mod tests {

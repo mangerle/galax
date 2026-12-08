@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -232,9 +230,7 @@ impl GatewayPluginWithConfig for IpRestrictionPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<IpRestrictionPlugin>::new("IPRestriction") as &'static dyn PluginCreator
-}
+crate::register_plugin!(IpRestrictionPlugin, "IPRestriction");
 
 #[cfg(test)]
 mod tests {

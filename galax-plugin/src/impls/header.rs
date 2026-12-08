@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -163,9 +161,7 @@ impl GatewayPluginWithConfig for HeaderPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<HeaderPlugin>::new("Header") as &'static dyn PluginCreator
-}
+crate::register_plugin!(HeaderPlugin, "Header");
 
 #[cfg(test)]
 mod tests {

@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use galax_common::url_util::percent_decode;
 use http::HeaderValue;
@@ -282,9 +280,7 @@ impl GatewayPluginWithConfig for JwtPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<JwtPlugin>::new("Jwt") as &'static dyn PluginCreator
-}
+crate::register_plugin!(JwtPlugin, "Jwt");
 
 /// 解析算法字符串为 jsonwebtoken 的 Algorithm 枚举。
 fn parse_algorithm(algorithm: &str) -> anyhow::Result<Algorithm> {

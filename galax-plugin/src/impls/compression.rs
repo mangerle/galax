@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use bytes::Bytes;
 use flate2::Compression as GzLevel;
@@ -378,9 +376,7 @@ impl GatewayPluginWithConfig for CompressionPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<CompressionPlugin>::new("Compression") as &'static dyn PluginCreator
-}
+crate::register_plugin!(CompressionPlugin, "Compression");
 
 #[cfg(test)]
 mod tests {

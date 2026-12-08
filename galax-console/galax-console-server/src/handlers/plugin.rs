@@ -13,8 +13,8 @@ use crate::service::{ApiResponse, AppState};
 pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let dynamic_config = load_config_or_err!(state);
 
-    // 内置的可用插件模板，从共享元数据生成
-    let built_in_templates: Vec<serde_json::Value> = BUILT_IN_PLUGINS
+    // 内置的可用插件模板，从 galax-plugin 单一事实来源共享元数据生成
+    let built_in_templates: Vec<serde_json::Value> = all_plugin_metas()
         .iter()
         .map(|p_meta| {
             serde_json::json!({

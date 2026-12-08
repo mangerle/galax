@@ -1,8 +1,6 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
@@ -356,9 +354,7 @@ impl GatewayPluginWithConfig for RequestDecompressionPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<RequestDecompressionPlugin>::new("RequestDecompression") as &'static dyn PluginCreator
-}
+crate::register_plugin!(RequestDecompressionPlugin, "RequestDecompression");
 
 #[cfg(test)]
 mod tests {

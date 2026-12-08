@@ -1,7 +1,6 @@
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::str::FromStr;
 
 /// 统一的网关错误响应结构体，规范化返回字段。
@@ -38,15 +37,15 @@ pub async fn respond_short_circuit(
     session: &mut Session,
     status: u16,
     body: impl AsRef<[u8]>,
-    headers: Option<HashMap<String, String>>,
+    headers: Option<Vec<(String, String)>>,
 ) -> anyhow::Result<()> {
     let body_bytes = body.as_ref();
     let mut resp = ResponseHeader::build(status, None)
         .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
 
     let mut custom_content_type = None;
-    if let Some(h_map) = headers {
-        for (k, v) in h_map {
+    if let Some(h_list) = headers {
+        for (k, v) in h_list {
             let k_lower = k.to_ascii_lowercase();
             if matches!(k_lower.as_str(), "content-length" | "transfer-encoding") {
                 log::warn!("跳过保留字段自定义响应头 [{}={}](由短路响应统一生成)", k, v);
@@ -61,7 +60,7 @@ pub async fn respond_short_circuit(
                 http::header::HeaderValue::from_str(&v),
             ) {
                 (Ok(h_name), Ok(h_val)) => {
-                    resp.insert_header(h_name, h_val)
+                    resp.append_header(h_name, h_val)
                         .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
                 }
                 _ => log::warn!("跳过非法的自定义响应头 [{}={}]", k, v),

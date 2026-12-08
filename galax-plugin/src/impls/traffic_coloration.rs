@@ -1,5 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginCreator};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
 use async_trait::async_trait;
 use galax_discovery::ServiceInstance;
 use pingora::proxy::Session;
@@ -131,9 +131,7 @@ impl GatewayPluginWithConfig for TrafficColorationPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<TrafficColorationPlugin>::new("TrafficColoration") as &'static dyn PluginCreator
-}
+crate::register_plugin!(TrafficColorationPlugin, "TrafficColoration");
 
 #[cfg(test)]
 mod tests {

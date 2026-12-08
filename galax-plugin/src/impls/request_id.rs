@@ -7,9 +7,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use std::str::FromStr;
 
 /// 支持的请求 ID 生成算法
@@ -138,6 +136,4 @@ impl GatewayPluginWithConfig for RequestIdPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<RequestIdPlugin>::new("RequestId") as &'static dyn PluginCreator
-}
+crate::register_plugin!(RequestIdPlugin, "RequestId");

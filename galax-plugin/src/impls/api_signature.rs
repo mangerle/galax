@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use galax_common::url_util::hex_val;
 use hmac::{Hmac, Mac};
@@ -461,9 +459,7 @@ impl GatewayPluginWithConfig for ApiSignaturePlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<ApiSignaturePlugin>::new("ApiSignature") as &'static dyn PluginCreator
-}
+crate::register_plugin!(ApiSignaturePlugin, "ApiSignature");
 
 #[cfg(test)]
 mod tests {

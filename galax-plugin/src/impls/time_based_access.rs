@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -410,9 +408,7 @@ impl GatewayPluginWithConfig for TimeBasedAccessPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<TimeBasedAccessPlugin>::new("TimeBasedAccess") as &'static dyn PluginCreator
-}
+crate::register_plugin!(TimeBasedAccessPlugin, "TimeBasedAccess");
 
 #[cfg(test)]
 mod tests {

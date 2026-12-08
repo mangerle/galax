@@ -163,7 +163,7 @@ pub async fn get_route_plugins(
     // 以 custom 条目返回,前端可见且可编辑——否则 UI 显示「未配置」,保存时
     // 因 update_route_plugin 按名替换而静默丢弃该插件(配置消失)。
     let mut covered: Vec<&str> = Vec::new();
-    for p_meta in BUILT_IN_PLUGINS {
+    for p_meta in all_plugin_metas() {
         let route_plugin = existing_plugins.iter().find(|p| p.name == p_meta.name);
         let enabled = route_plugin.is_some();
         let priority = route_plugin.map(|p| p.order).unwrap_or(0);

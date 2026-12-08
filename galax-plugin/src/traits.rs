@@ -3,23 +3,59 @@ use bytes::Bytes;
 use galax_discovery::ServiceInstance;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::context::GatewayCtx;
+
+/// 插件参与的 Pingora 代理生命周期阶段位掩码。
+///
+/// 调度器在调用各异步/同步切面前先检查对应比特位，未声明的阶段直接跳过，
+/// 避免为纯请求过滤插件在响应/Body/日志阶段无意义地分配 `Pin<Box<dyn Future>>`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginPhases(u8);
+
+impl PluginPhases {
+    pub const EMPTY: Self = Self(0);
+    pub const REQUEST_FILTER: Self = Self(1 << 0);
+    pub const UPSTREAM_PEER_FILTER: Self = Self(1 << 1);
+    pub const REQUEST_BODY_FILTER: Self = Self(1 << 2);
+    pub const RESPONSE_FILTER: Self = Self(1 << 3);
+    pub const RESPONSE_BODY_FILTER: Self = Self(1 << 4);
+    pub const ON_PROXY_ERROR: Self = Self(1 << 5);
+    pub const LOGGING: Self = Self(1 << 6);
+    pub const ALL: Self = Self(0b0111_1111);
+
+    /// 判断当前位掩码是否包含指定阶段标志。
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// 合并两个阶段位掩码。
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOr for PluginPhases {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
 
 /// 插件在 request_filter 阶段的执行决策流。
 #[derive(Debug, Clone, PartialEq)]
 pub enum PluginAction {
     /// 允许请求继续向下传递。
     Continue,
-    /// 主动短路拦截请求，并声明需要的状态码、响应体、可选的自定义响应头以及拦截原因描述。
+    /// 主动短路拦截请求，并声明需要的状态码、响应体、可选的自定义响应头列表（支持同名多值头）以及拦截原因描述。
     ShortCircuit {
         status: u16,
         /// 响应体。使用 `Bytes` 支持文本及二进制流(如 gzip 缓存、图片、mock)，
         /// clone 为引用计数浅拷贝，零内存复制开销。
         body: Bytes,
-        headers: Option<HashMap<String, String>>,
+        headers: Option<Vec<(String, String)>>,
         /// 短路拦截的原因描述（用于访问日志与排查定位）。
         reason: Option<String>,
     },
@@ -84,6 +120,14 @@ pub trait GatewayPlugin: Send + Sync {
     /// 插件的唯一名称，例如 "StripPrefix"
     fn name(&self) -> &str;
 
+    /// 声明该插件参与的生命周期阶段位掩码。
+    ///
+    /// 默认返回 [`PluginPhases::ALL`] 保持向后兼容；只参与部分阶段的插件覆写本方法
+    /// 后，数据面将在其余阶段直接跳过而不分配 Future。
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::ALL
+    }
+
     /// 1. 对应 Pingora 的 request_filter 阶段。在请求被转发给上游服务之前调用。
     /// 返回 `Ok(PluginAction::Continue)` 表示请求允许继续；
     /// 返回 `Ok(PluginAction::ShortCircuit { .. })` 表示该插件要求拦截并执行短路。
@@ -116,7 +160,7 @@ pub trait GatewayPlugin: Send + Sync {
     /// 复制实例列表调用过滤链——链上没有任何实例过滤插件时走零克隆直选路径,
     /// 避免纯转发插件链每请求做一次 O(N) 整表克隆。
     fn has_upstream_peer_filter(&self) -> bool {
-        false
+        self.phases().contains(PluginPhases::UPSTREAM_PEER_FILTER)
     }
 
     /// 上游代理失败回调(fail_to_proxy 阶段):连接拒绝/超时等未产生响应的错误。
@@ -230,3 +274,14 @@ where
 
 // 声明收集器，用于在编译期自动汇聚所有通过 inventory::submit! 注册 PluginCreator
 inventory::collect!(&'static dyn PluginCreator);
+
+/// 声明式向全局 `inventory` 注册一个实现 [`GatewayPluginWithConfig`] 的插件。
+#[macro_export]
+macro_rules! register_plugin {
+    ($plugin_ty:ty, $name:expr) => {
+        inventory::submit! {
+            &$crate::traits::AutoPluginCreator::<$plugin_ty>::new($name)
+                as &'static dyn $crate::traits::PluginCreator
+        }
+    };
+}

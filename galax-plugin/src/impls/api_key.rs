@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use http::HeaderValue;
 use http::header::HeaderName;
@@ -327,9 +325,7 @@ impl GatewayPluginWithConfig for ApiKeyPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<ApiKeyPlugin>::new("ApiKey") as &'static dyn PluginCreator
-}
+crate::register_plugin!(ApiKeyPlugin, "ApiKey");
 
 #[cfg(test)]
 mod tests {

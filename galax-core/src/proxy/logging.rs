@@ -58,6 +58,12 @@ impl Gateway {
         let plugins = ctx.plugins.clone();
         if let Some(ref plugins) = plugins {
             for plugin in plugins.iter() {
+                if !plugin
+                    .phases()
+                    .contains(galax_plugin::PluginPhases::LOGGING)
+                {
+                    continue;
+                }
                 plugin.logging(session, ctx).await;
             }
         }

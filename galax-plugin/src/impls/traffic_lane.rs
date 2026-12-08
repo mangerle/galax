@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use galax_common::predicates::HeaderMatch;
 use galax_discovery::ServiceInstance;
@@ -418,9 +416,7 @@ impl GatewayPluginWithConfig for TrafficLanePlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<TrafficLanePlugin>::new("TrafficLane") as &'static dyn PluginCreator
-}
+crate::register_plugin!(TrafficLanePlugin, "TrafficLane");
 
 #[cfg(test)]
 mod tests {

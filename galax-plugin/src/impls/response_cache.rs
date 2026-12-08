@@ -1,14 +1,11 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use bytes::Bytes;
 use mini_moka::sync::Cache;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -386,14 +383,15 @@ impl GatewayPlugin for ResponseCachePlugin {
                         if let Some(inm) = req_header.headers.get(http::header::IF_NONE_MATCH) {
                             if let Ok(inm_str) = inm.to_str() {
                                 if matches_if_none_match(inm_str, etag) {
-                                    let mut headers_map = HashMap::new();
-                                    headers_map.insert("ETag".to_string(), etag.clone());
-                                    headers_map.insert("Age".to_string(), age_secs.to_string());
-                                    headers_map.insert("X-Cache".to_string(), "HIT".to_string());
+                                    let headers_vec = vec![
+                                        ("ETag".to_string(), etag.clone()),
+                                        ("Age".to_string(), age_secs.to_string()),
+                                        ("X-Cache".to_string(), "HIT".to_string()),
+                                    ];
                                     return Ok(PluginAction::ShortCircuit {
                                         status: 304,
                                         body: Bytes::new(),
-                                        headers: Some(headers_map),
+                                        headers: Some(headers_vec),
                                         reason: Some(format!(
                                             "命中响应缓存 (ETag 条件验证 304, Key: {})",
                                             cache_key
@@ -408,15 +406,15 @@ impl GatewayPlugin for ResponseCachePlugin {
                         if let Some(ims) = req_header.headers.get(http::header::IF_MODIFIED_SINCE) {
                             if let Ok(ims_str) = ims.to_str() {
                                 if is_not_modified_since(ims_str, last_mod) {
-                                    let mut headers_map = HashMap::new();
-                                    headers_map
-                                        .insert("Last-Modified".to_string(), last_mod.clone());
-                                    headers_map.insert("Age".to_string(), age_secs.to_string());
-                                    headers_map.insert("X-Cache".to_string(), "HIT".to_string());
+                                    let headers_vec = vec![
+                                        ("Last-Modified".to_string(), last_mod.clone()),
+                                        ("Age".to_string(), age_secs.to_string()),
+                                        ("X-Cache".to_string(), "HIT".to_string()),
+                                    ];
                                     return Ok(PluginAction::ShortCircuit {
                                         status: 304,
                                         body: Bytes::new(),
-                                        headers: Some(headers_map),
+                                        headers: Some(headers_vec),
                                         reason: Some(format!(
                                             "命中响应缓存 (Last-Modified 条件验证 304, Key: {})",
                                             cache_key
@@ -427,18 +425,15 @@ impl GatewayPlugin for ResponseCachePlugin {
                         }
                     }
 
-                    // 3.2 正常缓存命中返回(直接复用 Bytes，支持文本及图片/Gzip等二进制数据)
-                    let mut headers_map = HashMap::new();
-                    for (k, v) in &entry.headers {
-                        headers_map.insert(k.clone(), v.clone());
-                    }
-                    headers_map.insert("Age".to_string(), age_secs.to_string());
-                    headers_map.insert("X-Cache".to_string(), "HIT".to_string());
+                    // 3.2 正常缓存命中返回(保留同名多值响应头，直接复用 Bytes 支持二进制数据)
+                    let mut headers_vec = entry.headers.clone();
+                    headers_vec.push(("Age".to_string(), age_secs.to_string()));
+                    headers_vec.push(("X-Cache".to_string(), "HIT".to_string()));
 
                     return Ok(PluginAction::ShortCircuit {
                         status: entry.status,
                         body: entry.body.clone(),
-                        headers: Some(headers_map),
+                        headers: Some(headers_vec),
                         reason: Some(format!(
                             "命中响应缓存 (Key: {}, Age: {}s)",
                             cache_key, age_secs
@@ -669,9 +664,7 @@ impl GatewayPluginWithConfig for ResponseCachePlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<ResponseCachePlugin>::new("ResponseCache") as &'static dyn PluginCreator
-}
+crate::register_plugin!(ResponseCachePlugin, "ResponseCache");
 
 #[cfg(test)]
 mod tests {

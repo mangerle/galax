@@ -1,8 +1,6 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use bytes::Bytes;
 use jsonschema::Validator;
@@ -269,9 +267,7 @@ impl GatewayPluginWithConfig for RequestValidatorPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<RequestValidatorPlugin>::new("RequestValidator") as &'static dyn PluginCreator
-}
+crate::register_plugin!(RequestValidatorPlugin, "RequestValidator");
 
 #[cfg(test)]
 mod tests {

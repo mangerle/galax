@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -185,9 +183,7 @@ impl GatewayPluginWithConfig for DebugHeadersPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<DebugHeadersPlugin>::new("DebugHeaders") as &'static dyn PluginCreator
-}
+crate::register_plugin!(DebugHeadersPlugin, "DebugHeaders");
 
 #[cfg(test)]
 mod tests {

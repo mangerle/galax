@@ -4,6 +4,7 @@ pub mod body_collector;
 pub mod context;
 pub mod factory;
 pub mod impls;
+pub mod meta;
 pub mod traits;
 
 pub use body_collector::{BodyBufferCollector, BufferResult};
@@ -13,5 +14,6 @@ pub use impls::{
     ApiSignaturePlugin, BodySizeLimitPlugin, CircuitBreakerPlugin, CorsPlugin, GrayReleasePlugin,
     HeaderPlugin, IpRestrictionPlugin, JwtPlugin, RateLimitPlugin, RedirectPlugin, RequestIdPlugin,
 };
+pub use meta::{PluginMeta, all_plugin_metas};
 
-pub use traits::{GatewayPlugin, PluginAction, PluginCreator};
+pub use traits::{GatewayPlugin, PluginAction, PluginCreator, PluginPhases};

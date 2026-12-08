@@ -1,7 +1,5 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::proxy::Session;
@@ -150,9 +148,7 @@ impl GatewayPluginWithConfig for BodySizeLimitPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<BodySizeLimitPlugin>::new("BodySizeLimit") as &'static dyn PluginCreator
-}
+crate::register_plugin!(BodySizeLimitPlugin, "BodySizeLimit");
 
 #[cfg(test)]
 mod tests {

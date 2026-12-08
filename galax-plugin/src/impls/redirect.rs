@@ -1,22 +1,19 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
 use async_trait::async_trait;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct RedirectPlugin {
     status: u16,
-    /// 预编译的 Location 响应头表,避免每请求分配 HashMap + String。
-    precompiled_headers: HashMap<String, String>,
+    /// 预编译的 Location 响应头列表,避免每请求分配 Vec + String。
+    precompiled_headers: Vec<(String, String)>,
 }
 
 impl RedirectPlugin {
     pub fn new(status: u16, location: String) -> Self {
-        let precompiled_headers = HashMap::from([("Location".to_string(), location)]);
+        let precompiled_headers = vec![("Location".to_string(), location)];
         Self {
             status,
             precompiled_headers,
@@ -28,6 +25,10 @@ impl RedirectPlugin {
 impl GatewayPlugin for RedirectPlugin {
     fn name(&self) -> &str {
         "Redirect"
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
     }
 
     async fn request_filter(
@@ -71,9 +72,7 @@ impl GatewayPluginWithConfig for RedirectPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<RedirectPlugin>::new("Redirect") as &'static dyn PluginCreator
-}
+crate::register_plugin!(RedirectPlugin, "Redirect");
 
 #[cfg(test)]
 mod tests {

@@ -1,12 +1,10 @@
 use crate::context::GatewayCtx;
-use crate::traits::{
-    AutoPluginCreator, GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginCreator,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction};
 use async_trait::async_trait;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// 响应侧需要统一收口的 CORS 头(Origin 不被允许时逐一剥离)。
@@ -142,38 +140,39 @@ impl GatewayPlugin for CorsPlugin {
 
             // 只有当跨域 Origin 被允许时，才下发 CORS 成功响应，否则拒绝
             return if let Some(origin) = allowed_origin {
-                let mut cors_headers = HashMap::new();
-                cors_headers.insert(
-                    "Access-Control-Allow-Origin".to_string(),
-                    origin.to_str().unwrap_or("").to_string(),
-                );
-                // Vary: Origin 让浏览器/CDN 按 Origin 区分预检响应缓存,
-                // 防止 origin A 的预检结果被复用给 origin B(缓存毒化)
-                cors_headers.insert("Vary".to_string(), "Origin".to_string());
+                let mut cors_headers = vec![
+                    (
+                        "Access-Control-Allow-Origin".to_string(),
+                        origin.to_str().unwrap_or("").to_string(),
+                    ),
+                    // Vary: Origin 让浏览器/CDN 按 Origin 区分预检响应缓存,
+                    // 防止 origin A 的预检结果被复用给 origin B(缓存毒化)
+                    ("Vary".to_string(), "Origin".to_string()),
+                ];
 
                 if let Some(ref methods) = self.precompiled_allow_methods {
-                    cors_headers.insert(
+                    cors_headers.push((
                         "Access-Control-Allow-Methods".to_string(),
                         methods.to_str().unwrap_or("").to_string(),
-                    );
+                    ));
                 }
                 if let Some(ref headers) = self.precompiled_allow_headers {
-                    cors_headers.insert(
+                    cors_headers.push((
                         "Access-Control-Allow-Headers".to_string(),
                         headers.to_str().unwrap_or("").to_string(),
-                    );
+                    ));
                 }
                 if self.precompiled_allow_credentials.is_some() {
-                    cors_headers.insert(
+                    cors_headers.push((
                         "Access-Control-Allow-Credentials".to_string(),
                         "true".to_string(),
-                    );
+                    ));
                 }
                 if let Some(ref max_age) = self.precompiled_max_age {
-                    cors_headers.insert(
+                    cors_headers.push((
                         "Access-Control-Max-Age".to_string(),
                         max_age.to_str().unwrap_or("").to_string(),
-                    );
+                    ));
                 }
 
                 log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");
@@ -302,9 +301,7 @@ impl GatewayPluginWithConfig for CorsPlugin {
     }
 }
 
-inventory::submit! {
-    &AutoPluginCreator::<CorsPlugin>::new("Cors") as &'static dyn PluginCreator
-}
+crate::register_plugin!(CorsPlugin, "Cors");
 
 #[cfg(test)]
 mod tests {
