@@ -64,7 +64,10 @@ impl Gateway {
         }
 
         // 统一输出请求访问日志（Access Log）到 log::info!(target: "access", ...)
-        // 由 tracing-subscriber 的 Access Log Layer 原生分流写盘与格式化，业务层无需手动写文件。
+        // 日志级别未启用时立即短路，避免在热路径上无谓构造 5+ 个中间字符串。
+        if !log::log_enabled!(target: "access", log::Level::Info) {
+            return;
+        }
         let target_service = Self::resolve_target_service(ctx);
         let target_peer = if let Some(ref inst) = ctx.target_instance {
             format!("{}:{}", inst.ip, inst.port)

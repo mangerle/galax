@@ -4,6 +4,8 @@
 //! `galax-plugin/src/impls/api_signature.rs` 中各有一份相同实现,
 //! 统一抽取到 `galax-common` 供所有 crate 复用。
 
+use std::borrow::Cow;
+
 /// 将单个 ASCII hex 字符解码为 nibble（0–15）。
 /// 大小写均支持，非法字符返回 None。
 #[inline]
@@ -62,6 +64,15 @@ pub fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 判断路径是否可能包含需要规范化的片段（空串、相对点段、连续斜杠）。
+///
+/// 99.9%+ 的常规干净路径（如 `/api/v1/users`）直接返回 `false`，使 [`normalize_path`]
+/// 得以零堆分配借用返回。
+#[inline]
+fn needs_normalization(path: &str) -> bool {
+    path.is_empty() || path == "." || path == ".." || path.contains("//") || path.contains("/.")
+}
+
 /// 遵循 RFC 3986 Section 5.2.4 的路径规范化算法：
 /// 1. 消除点段：`/./` 变为 `/`，`/../` 弹出上一级目录；
 /// 2. 合并连续多个斜杠 `//` 为单个斜杠 `/`；
@@ -71,9 +82,12 @@ pub fn percent_decode(value: &str) -> String {
 /// - 本函数严格操作字面 URI 路径分段，**不对 `%2e` (`.`) 或 `%2f` (`/`) 进行隐式 Percent-Decoding**；
 /// - 这保证了网关在路由匹配与向上游透传路径时语义完全一致，避免因提前解码导致代理请求与客户端原始请求失真；
 /// - 针对包含 `%2e%2e` 等多重编码的攻击行为，由上层安全插件（如 `WafLite`）进行递归解码安全扫描。
-pub fn normalize_path(path: &str) -> String {
+pub fn normalize_path(path: &str) -> Cow<'_, str> {
     if path.is_empty() {
-        return "/".to_string();
+        return Cow::Borrowed("/");
+    }
+    if !needs_normalization(path) {
+        return Cow::Borrowed(path);
     }
 
     let is_absolute = path.starts_with('/');
@@ -119,12 +133,12 @@ pub fn normalize_path(path: &str) -> String {
 
     if result.is_empty() {
         if is_absolute {
-            "/".to_string()
+            Cow::Borrowed("/")
         } else {
-            ".".to_string()
+            Cow::Borrowed(".")
         }
     } else {
-        result
+        Cow::Owned(result)
     }
 }
 
@@ -178,6 +192,8 @@ mod tests {
         assert_eq!(normalize_path(""), "/");
         assert_eq!(normalize_path("/"), "/");
         assert_eq!(normalize_path("/a/b/c"), "/a/b/c");
+        assert!(matches!(normalize_path("/a/b/c"), Cow::Borrowed(_)));
+        assert!(matches!(normalize_path("/"), Cow::Borrowed(_)));
         assert_eq!(normalize_path("/a/./b/./c"), "/a/b/c");
         assert_eq!(normalize_path("/a/../b/c"), "/b/c");
         assert_eq!(normalize_path("/a/b/../../c"), "/c");

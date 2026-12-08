@@ -111,10 +111,8 @@ fn clean_host_port(host: &str) -> &str {
             return &trimmed[..=end_bracket];
         }
     }
-    // 未括 IPv6 字面量(如 "2001:db8::1" 或 "2001:db8::1:8080"——末段 8080
-    // 是合法 16 位组):先按完整地址解析,成功则整体返回。旧实现冒号切分
-    // 会把 IPv6 截断成首段("2001"),与 host 谓词静默失配。
-    if trimmed.parse::<Ipv6Addr>().is_ok() {
+    // 未括 IPv6 字面量(如 "2001:db8::1"):不含 ':' 的普通域名/IPv4 直接跳过 IPv6 解析。
+    if trimmed.contains(':') && trimmed.parse::<Ipv6Addr>().is_ok() {
         return trimmed;
     }
     // 域名或 IPv4 如 "api.example.com:8080" 或 "127.0.0.1:8080"
@@ -157,6 +155,9 @@ fn trim_trailing_dot(s: &str) -> &str {
 /// 否则原样借用返回。仅当两侧都可解析为 IPv6 时才可能触发规范化比较,
 /// 对非 IPv6 输入零行为变化(纯增匹配)。
 fn canonicalize_ipv6(s: &str) -> Cow<'_, str> {
+    if !s.contains(':') {
+        return Cow::Borrowed(s);
+    }
     match s.parse::<Ipv6Addr>() {
         Ok(addr) => Cow::Owned(addr.to_string()),
         Err(_) => Cow::Borrowed(s),

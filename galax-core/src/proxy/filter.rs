@@ -89,13 +89,13 @@ impl Gateway {
         // 遵循 RFC 3986 消除点段（/../、/./）与多重斜杠，防止路径遍历绕过路由匹配与鉴权插件。
         let raw_path = session.req_header().uri.path();
         let normalized = galax_common::url_util::normalize_path(raw_path);
-        if normalized != raw_path {
+        if normalized.as_ref() != raw_path {
             let mut parts = session.req_header().uri.clone().into_parts();
             let new_pq_str =
                 if let Some(query) = parts.path_and_query.as_ref().and_then(|pq| pq.query()) {
                     format!("{}?{}", normalized, query)
                 } else {
-                    normalized
+                    normalized.into_owned()
                 };
             let pq: http::uri::PathAndQuery = match new_pq_str.parse() {
                 Ok(pq) => pq,

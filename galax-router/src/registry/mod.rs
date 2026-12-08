@@ -53,7 +53,7 @@ impl RouteRegistry {
                             path_pattern
                         );
                     }
-                    log::info!(
+                    log::debug!(
                         "正在向路由匹配树注册路径: {} -> 路由 ID: {}, Order: {}",
                         formatted_pattern,
                         route_id,
