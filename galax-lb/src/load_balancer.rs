@@ -600,18 +600,22 @@ fn build_health_checker(
         "tcp" => build_tcp_checker(timeout, cfg),
         "http" | "https" => {
             let tls = cfg.check_type == "https";
-            let mut check = HttpHealthCheck::new(service_name, tls);
-            // 覆盖默认请求路径
+            // 覆盖默认请求路径:先构建 RequestHeader 并校验 Host 合法性，
+            // 避免 Pingora 0.9.1 的 HttpHealthCheck::new 内部 append_header().unwrap() 对非法服务名 panic
             match RequestHeader::build("GET", cfg.path.as_bytes(), None) {
                 Ok(mut req) => {
-                    if let Err(e) = req.append_header("Host", service_name) {
+                    let host_for_check = if let Err(e) = req.append_header("Host", service_name) {
                         log::error!(
                             "健康检查 Host 请求头追加失败 [service='{}']: {:?}，回落使用 'localhost'",
                             service_name,
                             e
                         );
                         let _ = req.append_header("Host", "localhost");
-                    }
+                        "localhost"
+                    } else {
+                        service_name
+                    };
+                    let mut check = HttpHealthCheck::new(host_for_check, tls);
                     check.req = req;
                     // 覆盖阈值与超时
                     check.consecutive_success = cfg.consecutive_success;

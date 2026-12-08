@@ -23,7 +23,7 @@ repository = "https://github.com/mangerle/galax"
 homepage = "https://github.com/mangerle/galax"
 
 [workspace.dependencies]
-pingora = { version = "0.8", features = ["proxy", "openssl"] }
+pingora = { version = "0.9", features = ["proxy", "openssl"] }
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 openssl = "0.10"
 tokio = { version = "1", features = ["full"] }
@@ -71,10 +71,10 @@ tower-http = "0.5"
 mime_guess = "2.0"
 rust-embed = "8.5"
 validator = { version = "0.20", features = ["derive"] }
-pingora-load-balancing = "0.8"
-pingora-core = "0.8"
-pingora-http = "0.8"
-pingora-error = "0.8"
+pingora-load-balancing = "0.9"
+pingora-core = "0.9"
+pingora-http = "0.9"
+pingora-error = "0.9"
 rand = "0.8"
 rmcp = "2.2.0"
 sysinfo = "0.39"
