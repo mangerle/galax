@@ -175,11 +175,7 @@ impl AdaptiveController {
     /// 释放并发槽位并上报本次请求的 RTT 耗时
     pub fn release_and_record(&self, rtt: Duration) {
         // 安全递减并发在途计数
-        self.current_concurrency
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |curr| {
-                if curr > 0 { Some(curr - 1) } else { Some(0) }
-            })
-            .unwrap_or(0);
+        galax_common::atomic_saturating_dec(&self.current_concurrency, Ordering::SeqCst);
 
         let rtt_nanos = rtt.as_nanos().min(u64::MAX as u128) as u64;
         let now = Instant::now();

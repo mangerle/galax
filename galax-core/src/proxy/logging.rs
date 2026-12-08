@@ -17,10 +17,9 @@ impl Gateway {
         ctx: &mut GatewayCtx,
     ) {
         if let Some(ref inst) = ctx.target_instance {
-            let _ = inst.active_conns.fetch_update(
+            galax_common::atomic_saturating_dec(
+                &inst.active_conns,
                 std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |x| Some(x.saturating_sub(1)),
             );
         }
         if ctx.request_start.is_some() {

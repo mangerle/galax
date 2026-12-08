@@ -524,11 +524,7 @@ async fn test_active_conns_saturating_and_reselect_cleanup() {
 
     // 1. 模拟 select_lb_peer 挑选 inst1
     if let Some(old_inst) = ctx.target_instance.take() {
-        let _ = old_inst
-            .active_conns
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-                Some(x.saturating_sub(1))
-            });
+        galax_common::atomic_saturating_dec(&old_inst.active_conns, Ordering::Relaxed);
     }
     inst1.active_conns.fetch_add(1, Ordering::Relaxed);
     ctx.target_instance = Some(inst1.clone());
@@ -536,11 +532,7 @@ async fn test_active_conns_saturating_and_reselect_cleanup() {
 
     // 2. 模拟重试重新挑选 inst2，验证旧实例 inst1 计数归还
     if let Some(old_inst) = ctx.target_instance.take() {
-        let _ = old_inst
-            .active_conns
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-                Some(x.saturating_sub(1))
-            });
+        galax_common::atomic_saturating_dec(&old_inst.active_conns, Ordering::Relaxed);
     }
     inst2.active_conns.fetch_add(1, Ordering::Relaxed);
     ctx.target_instance = Some(inst2.clone());
@@ -558,21 +550,13 @@ async fn test_active_conns_saturating_and_reselect_cleanup() {
 
     // 3. 模拟正常 handle_logging 扣减
     if let Some(ref inst) = ctx.target_instance {
-        let _ = inst
-            .active_conns
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-                Some(x.saturating_sub(1))
-            });
+        galax_common::atomic_saturating_dec(&inst.active_conns, Ordering::Relaxed);
     }
     assert_eq!(inst2.active_conns.load(Ordering::Relaxed), 0);
 
     // 4. 模拟二次/过度扣减，验证 saturating_sub 防护不下溢
     if let Some(ref inst) = ctx.target_instance {
-        let _ = inst
-            .active_conns
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-                Some(x.saturating_sub(1))
-            });
+        galax_common::atomic_saturating_dec(&inst.active_conns, Ordering::Relaxed);
     }
     assert_eq!(
         inst2.active_conns.load(Ordering::Relaxed),

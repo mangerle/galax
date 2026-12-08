@@ -11,6 +11,8 @@ pub mod timeout;
 pub mod upstream;
 pub mod url_util;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 pub use config::{
     CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig, McpServiceConfig,
     OpenapiConfig, OpenapiLocation, UserDefinition, UserRole, validate_certificate_entity,
@@ -28,3 +30,20 @@ pub use service::{HealthCheckConfig, ServiceConfig};
 pub use store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify, StoreError, diff_configs};
 pub use timeout::{TcpKeepaliveConfig, TimeoutConfig};
 pub use upstream::{UpstreamProtocol, UpstreamTarget};
+
+/// 对原子计数器执行饱和减 1（不低于 0），并返回更新前的旧值。
+///
+/// 基于 `compare_exchange_weak` 实现，同时兼容 MSRV 1.85.0 与新版工具链
+/// （规避 `fetch_update` 弃用警告与 `try_update` 的 MSRV 冲突）。
+pub fn atomic_saturating_dec(atom: &AtomicUsize, order: Ordering) -> usize {
+    let mut curr = atom.load(Ordering::Relaxed);
+    loop {
+        if curr == 0 {
+            return 0;
+        }
+        match atom.compare_exchange_weak(curr, curr - 1, order, Ordering::Relaxed) {
+            Ok(prev) => return prev,
+            Err(next) => curr = next,
+        }
+    }
+}

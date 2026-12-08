@@ -72,12 +72,7 @@ impl ConcurrencyGuard {
     fn release(&self) {
         if !self.decremented.swap(true, Ordering::SeqCst) {
             // 安全递减，防止极端异常下 usize 下溢 (问题 22)
-            let prev = self
-                .counter
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |curr| {
-                    if curr > 0 { Some(curr - 1) } else { Some(0) }
-                })
-                .unwrap_or(0);
+            let prev = galax_common::atomic_saturating_dec(&self.counter, Ordering::SeqCst);
             // 当计数归零时，若为 IP 计数器则主动淘汰条目防止内存泄漏 (RES-2)
             if prev <= 1 {
                 if let Some((ip, ref map)) = self.ip_info {

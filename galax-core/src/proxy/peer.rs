@@ -221,11 +221,7 @@ impl Gateway {
         };
 
         if let Some(old_inst) = ctx.target_instance.take() {
-            let _ = old_inst
-                .active_conns
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-                    Some(x.saturating_sub(1))
-                });
+            galax_common::atomic_saturating_dec(&old_inst.active_conns, Ordering::Relaxed);
         }
         instance.active_conns.fetch_add(1, Ordering::Relaxed);
         ctx.target_instance = Some(instance.clone());

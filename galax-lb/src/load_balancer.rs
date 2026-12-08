@@ -564,12 +564,14 @@ pub fn fast_random(state: &AtomicU64, limit: u64) -> u64 {
     // 的 total_weight 调用点);u64 返回值使「64 位状态空间」声明在全部
     // 平台成立。需要索引的调用点在自身站点按 usize 转换(索引受实例数
     // 约束,必然 < 2^32)。
-    let prev = state
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(xorshift64(v.max(1)))
-        })
-        .unwrap_or(0);
-    let new_state = xorshift64(prev.max(1));
+    let mut curr = state.load(Ordering::Relaxed);
+    let new_state = loop {
+        let next = xorshift64(curr.max(1));
+        match state.compare_exchange_weak(curr, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break next,
+            Err(observed) => curr = observed,
+        }
+    };
     new_state % limit
 }
 
