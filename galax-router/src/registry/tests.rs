@@ -1,4 +1,5 @@
 use super::*;
+use crate::registry::path_util::{format_matchit_path, validate_wildcard_placement};
 use galax_common::{HeaderMatch, Predicates, RegexSpec, RouteDefinition};
 use std::collections::HashMap;
 
@@ -471,11 +472,7 @@ fn test_bare_prefix_double_conflict_creates_single_fallback_entry() {
     let registry =
         RouteRegistry::new(vec![catch_def, exact_def1, exact_def2]).expect("冲突不应使构建失败");
 
-    let catch_entries = registry
-        .fallbacks
-        .iter()
-        .filter(|f| f.paths.iter().any(|p| p.ends_with("{*path}")))
-        .count();
+    let catch_entries = registry.fallback_entries_ending_with("{*path}");
     assert_eq!(
         catch_entries, 1,
         "双裸前缀冲突只应产生一条 catch-all 回退条目,实际 {} 条",
@@ -561,4 +558,80 @@ fn test_multi_value_header_predicate_matching() {
         }
     });
     assert!(not_matched.is_none(), "多值 Header 均未命中时不应匹配路由");
+}
+
+#[test]
+fn test_host_bucketing_cross_bucket_order_priority() {
+    // 精确 Host 路由 (order=10) 与全局路由 (order=5) 共享同一路径 /api/**
+    let mut host_route = RouteDefinition::new("host-api", "lb://host-svc");
+    host_route.order = 10;
+    host_route.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        host: Some(vec!["api.example.com".to_string()]),
+        ..Default::default()
+    };
+
+    let mut global_route = RouteDefinition::new("global-api", "lb://global-svc");
+    global_route.order = 5;
+    global_route.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        ..Default::default()
+    };
+
+    let mut wildcard_route = RouteDefinition::new("wild-api", "lb://wild-svc");
+    wildcard_route.order = 2;
+    wildcard_route.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        host: Some(vec!["*.example.com".to_string()]),
+        ..Default::default()
+    };
+
+    let registry = RouteRegistry::new(vec![host_route, global_route, wildcard_route]).unwrap();
+
+    // 命中 *.example.com 桶 (order=2 最优)
+    let hit = registry
+        .match_route_fast("/api/v1/users", "GET", None, |name, cb| {
+            if name.eq_ignore_ascii_case("host") {
+                cb("api.example.com:8443");
+            }
+        })
+        .expect("应命中通配桶路由");
+    assert_eq!(hit.id, "wild-api");
+
+    // 其他域名仅命中全局桶
+    let hit_other = registry
+        .match_route_fast("/api/v1/users", "GET", None, |name, cb| {
+            if name.eq_ignore_ascii_case("host") {
+                cb("other.domain.org");
+            }
+        })
+        .expect("应命中全局桶路由");
+    assert_eq!(hit_other.id, "global-api");
+}
+
+#[test]
+fn test_zero_alloc_query_first_param_wins() {
+    let mut def = RouteDefinition::new("q-first", "lb://svc");
+    def.predicates = Predicates {
+        path: Some(vec!["/items".to_string()]),
+        query: Some(HashMap::from([(
+            "env".to_string(),
+            HeaderMatch::Exact("prod".to_string()),
+        )])),
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![def]).unwrap();
+
+    // 首个同名参数为 gray，即使后续有 env=prod 也不应越权命中
+    assert!(
+        registry
+            .match_route_fast("/items", "GET", Some("a=1&env=gray&env=prod"), |_, _| {})
+            .is_none()
+    );
+    // 首个同名参数为 prod 则命中
+    assert!(
+        registry
+            .match_route_fast("/items", "GET", Some("a=1&env=prod&env=gray"), |_, _| {})
+            .is_some()
+    );
 }

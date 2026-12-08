@@ -1,0 +1,198 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use matchit::Router as MatchitRouter;
+
+use galax_common::RouteDefinition;
+
+use crate::route::{CompiledHostPattern, Route};
+
+use super::fallback::{
+    FallbackEntry, RouteChain, catch_all_bare_prefix, extract_static_first_segment,
+};
+use super::path_util::{format_matchit_path, validate_wildcard_placement};
+
+/// 单个 Host 维度下的独立路由索引桶（包含独立的 Radix Tree 与冲突回退链）。
+///
+/// 通过按 Host 分桶，不同域名的同路径路由（如 100 个域名的 `/api/**`）彻底隔离在
+/// 各自的 `MatchitRouter` 中，且单桶冲突产生的 `fallbacks` 不会拖累其他域名的快速路径。
+pub(crate) struct HostBucket {
+    pub(crate) router: MatchitRouter<RouteChain>,
+    pub(crate) fallbacks: Vec<FallbackEntry>,
+}
+
+/// 构建期输出的分桶路由索引集合。
+pub(crate) struct BuiltBuckets {
+    pub(crate) routes: HashMap<String, Arc<Route>>,
+    pub(crate) exact_buckets: HashMap<String, HostBucket>,
+    pub(crate) wildcard_buckets: Vec<(String, HostBucket)>,
+    pub(crate) global_bucket: HostBucket,
+}
+
+/// 根据路由定义列表构建按 Host 分桶的多级路由索引。
+pub(crate) fn build_registry_buckets(
+    definitions: Vec<RouteDefinition>,
+) -> anyhow::Result<BuiltBuckets> {
+    let mut routes = HashMap::new();
+    let mut global_paths: HashMap<String, Vec<Arc<Route>>> = HashMap::new();
+    let mut exact_paths: HashMap<String, HashMap<String, Vec<Arc<Route>>>> = HashMap::new();
+    let mut wildcard_paths: HashMap<String, HashMap<String, Vec<Arc<Route>>>> = HashMap::new();
+
+    for def in definitions {
+        let route_id = def.id.clone();
+        if routes.contains_key(&route_id) {
+            log::warn!("路由 id [{}] 重复定义,已忽略后出现的定义", route_id);
+            continue;
+        }
+        let route = Arc::new(Route::from(def));
+
+        let mut formatted_patterns = Vec::new();
+        if let Some(paths) = &route.predicates.path {
+            for path_pattern in paths {
+                let formatted = format_matchit_path(path_pattern);
+                if !validate_wildcard_placement(path_pattern) {
+                    log::warn!(
+                        "路由 [{}] 的路径模式 [{}] 含非末尾通配符,将按字面量注册,不会匹配任何请求",
+                        route_id,
+                        path_pattern
+                    );
+                }
+                log::debug!(
+                    "正在向路由匹配树注册路径: {} -> 路由 ID: {}, Order: {}",
+                    formatted,
+                    route_id,
+                    route.order
+                );
+                formatted_patterns.push(formatted);
+            }
+        }
+
+        if formatted_patterns.is_empty() {
+            anyhow::bail!(
+                "路由 [{}] 未配置 path 断言——至少需要指定一条路径模式",
+                route_id
+            );
+        }
+
+        // 根据编译期 Host 模式将路由分派到对应索引桶
+        let hosts = route.compiled_hosts();
+        if hosts.is_empty() || hosts.iter().any(|h| matches!(h, CompiledHostPattern::Any)) {
+            for pattern in &formatted_patterns {
+                global_paths
+                    .entry(pattern.clone())
+                    .or_default()
+                    .push(route.clone());
+            }
+        } else {
+            for host_pat in hosts {
+                match host_pat {
+                    CompiledHostPattern::Exact(host) => {
+                        let bucket_map = exact_paths.entry(host.clone()).or_default();
+                        for pattern in &formatted_patterns {
+                            bucket_map
+                                .entry(pattern.clone())
+                                .or_default()
+                                .push(route.clone());
+                        }
+                    }
+                    CompiledHostPattern::WildcardSuffix(pat) => {
+                        let bucket_map = wildcard_paths.entry(pat.clone()).or_default();
+                        for pattern in &formatted_patterns {
+                            bucket_map
+                                .entry(pattern.clone())
+                                .or_default()
+                                .push(route.clone());
+                        }
+                    }
+                    CompiledHostPattern::Any => {}
+                }
+            }
+        }
+
+        routes.insert(route_id, route);
+    }
+
+    let global_bucket = build_host_bucket(global_paths);
+    let exact_buckets = exact_paths
+        .into_iter()
+        .map(|(k, map)| (k, build_host_bucket(map)))
+        .collect();
+    let wildcard_buckets = wildcard_paths
+        .into_iter()
+        .map(|(k, map)| (k, build_host_bucket(map)))
+        .collect();
+
+    Ok(BuiltBuckets {
+        routes,
+        exact_buckets,
+        wildcard_buckets,
+        global_bucket,
+    })
+}
+
+/// 构建单个 `HostBucket`（独立的 `MatchitRouter` 与按 `min_order` 升序排列的 `fallbacks`）。
+fn build_host_bucket(path_to_routes: HashMap<String, Vec<Arc<Route>>>) -> HostBucket {
+    let mut router = MatchitRouter::new();
+    let mut fallbacks: Vec<FallbackEntry> = Vec::new();
+    let mut path_entries: Vec<(String, Vec<Arc<Route>>)> = path_to_routes.into_iter().collect();
+    path_entries.sort_by(|(a, _), (b, _)| {
+        a.ends_with("{*path}")
+            .cmp(&b.ends_with("{*path}"))
+            .then_with(|| a.cmp(b))
+    });
+
+    for (path, mut chain_routes) in path_entries {
+        chain_routes.sort_by_key(|r| r.order);
+        let chain = RouteChain {
+            routes: chain_routes,
+        };
+        match router.insert(&path, chain.clone()) {
+            Ok(()) => {
+                if let Some(bare) = catch_all_bare_prefix(&path) {
+                    let candidates = if bare == "/" {
+                        vec![bare.clone()]
+                    } else {
+                        vec![bare.clone(), format!("{bare}/")]
+                    };
+                    for bare_path in candidates {
+                        if router.insert(&bare_path, chain.clone()).is_err() {
+                            let duplicate = fallbacks.iter().any(|f| {
+                                f.paths.len() == 1
+                                    && f.paths.first().is_some_and(|(p, _)| p == &path)
+                            });
+                            if !duplicate {
+                                let first_seg = extract_static_first_segment(&path);
+                                fallbacks.push(FallbackEntry {
+                                    paths: vec![(path.clone(), first_seg)],
+                                    chain: chain.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                log::warn!(
+                    "路径 [{}] 与已注册路由冲突,转入回退匹配链(order 竞争)",
+                    path
+                );
+                let first_seg = extract_static_first_segment(&path);
+                fallbacks.push(FallbackEntry {
+                    paths: vec![(path.clone(), first_seg)],
+                    chain,
+                });
+            }
+        }
+    }
+
+    fallbacks.sort_by_key(|f| {
+        f.chain
+            .routes
+            .iter()
+            .map(|r| r.order)
+            .min()
+            .unwrap_or(i32::MAX)
+    });
+
+    HostBucket { router, fallbacks }
+}

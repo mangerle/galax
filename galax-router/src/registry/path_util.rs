@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
 
 /// 格式化路径，使之与 matchit 兼容。
 /// - `"/api/**"` 转换为多段 catch-all `"/api/{*path}"`(匹配任意层级)
@@ -50,22 +50,34 @@ pub(crate) fn validate_wildcard_placement(pattern: &str) -> bool {
     true
 }
 
-/// 把 query 字符串 (例如 "foo=bar&env=gray") 解析为 key → value 映射,
-/// 供单个请求内的全部 query 谓词复用(见 `match_route` 的惰性缓存)。
-pub(crate) fn parse_query_params(query_str: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+/// 按需对 URL 片段执行百分比解码：若不包含 `%` 与 `+`，直接零拷贝借用返回，消除堆分配。
+#[inline]
+pub(crate) fn percent_decode_cow(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('%') && !raw.contains('+') {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(galax_common::url_util::percent_decode(raw))
+    }
+}
+
+/// 零 HashMap 分配的 Query 参数单次扫描匹配：
+/// 按 `&` 分割原始 `query_str`，仅对键名匹配 `target_key` 的首个参数解码并执行 `check` 回调，
+/// 避免构造整张 `HashMap<String, String>` 与不相关参数解码开销。
+pub(crate) fn match_query_param_zero_alloc(
+    query_str: &str,
+    target_key: &str,
+    check: &mut dyn FnMut(&str) -> bool,
+) -> bool {
     for pair in query_str.split('&') {
         if pair.is_empty() {
             continue;
         }
-        let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (
-                galax_common::url_util::percent_decode(k),
-                galax_common::url_util::percent_decode(v),
-            ),
-            None => (galax_common::url_util::percent_decode(pair), String::new()),
-        };
-        map.entry(k).or_insert(v);
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_k = percent_decode_cow(raw_k);
+        if decoded_k == target_key {
+            let decoded_v = percent_decode_cow(raw_v);
+            return check(decoded_v.as_ref());
+        }
     }
-    map
+    false
 }

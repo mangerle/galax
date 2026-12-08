@@ -14,9 +14,75 @@ pub struct RouteChain {
 /// 对每条模式做路径约束,否则任意路径的请求都可能命中回退路由并被错误转发。
 pub(crate) struct FallbackEntry {
     /// 该条目的路径模式列表(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`),
-    /// 评估时按 OR 语义做路径约束;路径参数由 [`matches_fallback_path`] 同步收集。
-    pub(crate) paths: Vec<String>,
+    /// 评估时按 OR 语义做路径约束；每个条目附带预计算的静态首段前缀，用于快速剪枝。
+    pub(crate) paths: Vec<(String, Option<String>)>,
     pub(crate) chain: RouteChain,
+}
+
+/// 提取路径模式的静态首段前缀（如 `/api/{*path}` -> `Some("api")`）；
+/// 若首段为参数、通配符或根路径 `/` 则返回 `None`。
+pub(crate) fn extract_static_first_segment(pattern: &str) -> Option<String> {
+    let first = pattern.split('/').find(|s| !s.is_empty())?;
+    if first.contains('{') || first.contains('*') {
+        None
+    } else {
+        Some(first.to_string())
+    }
+}
+
+/// 匹配回退路径模式，按 `collect_params` 决定是否分配参数列表。
+/// 当 `collect_params` 为 `false` 时，全路径段校验零堆分配。
+pub(crate) fn matches_fallback_path_opt(
+    path: &str,
+    pattern: &str,
+    collect_params: bool,
+) -> Option<Vec<(String, String)>> {
+    if !collect_params {
+        if matches_fallback_path_only(path, pattern) {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+    matches_fallback_path(path, pattern)
+}
+
+/// 零分配判断请求路径是否匹配回退模式（不收集路径参数）。
+fn matches_fallback_path_only(path: &str, pattern: &str) -> bool {
+    if let Some(rest) = pattern.strip_suffix("{*path}") {
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            return true;
+        }
+        let mut rest_segs = rest.split('/').filter(|s| !s.is_empty());
+        let mut path_segs = path.split('/').filter(|s| !s.is_empty());
+        loop {
+            match (rest_segs.next(), path_segs.next()) {
+                (Some(p), Some(a)) => {
+                    if !(p.starts_with('{') && p.ends_with('}')) && p != a {
+                        return false;
+                    }
+                }
+                (None, _) => return true,
+                (Some(_), None) => return false,
+            }
+        }
+    } else if pattern.contains('{') {
+        let mut pat_segs = pattern.split('/');
+        let mut path_segs = path.split('/');
+        loop {
+            match (pat_segs.next(), path_segs.next()) {
+                (Some(p), Some(a)) => {
+                    if !(p.starts_with('{') && p.ends_with('}')) && p != a {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    } else {
+        path == pattern
+    }
 }
 
 /// 回退链路径模式匹配:判断请求路径是否落在某条 matchit 风格模式的范围内,

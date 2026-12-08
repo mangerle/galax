@@ -91,9 +91,9 @@ impl CompiledHostPattern {
         if p == "*" {
             Self::Any
         } else if p.starts_with("*.") {
-            Self::WildcardSuffix(p.into_owned())
+            Self::WildcardSuffix(p.to_ascii_lowercase())
         } else {
-            Self::Exact(p.into_owned())
+            Self::Exact(p.to_ascii_lowercase())
         }
     }
 
@@ -159,6 +159,12 @@ impl From<RouteDefinition> for Route {
 }
 
 impl Route {
+    /// 获取编译期预规范化的 Host 模式切片，供路由表按 Host 分桶构建索引。
+    #[inline]
+    pub(crate) fn compiled_hosts(&self) -> &[CompiledHostPattern] {
+        &self.compiled_hosts
+    }
+
     /// 评估当前路由的所有断言谓词是否全部匹配 (AND 关系)
     pub fn matches_predicates<FH, FQ>(
         &self,
@@ -250,6 +256,12 @@ impl Route {
 
         true
     }
+}
+
+/// 将请求侧原始 Host Header 规范化为统一比较形式（剥离端口、去尾点、去方括号并规范化 IPv6）。
+pub(crate) fn normalize_host(raw_host: &str) -> Cow<'_, str> {
+    let actual = trim_trailing_dot(strip_ipv6_brackets(clean_host_port(raw_host)));
+    canonicalize_ipv6(actual)
 }
 
 /// 清洗 Host 头部，剥离可能存在的端口号，支持 IPv4、IPv6 及标准域名。
