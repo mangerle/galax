@@ -3,11 +3,11 @@ use crate::client::{DiscoveryClient, SubscriptionToken};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
-use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinHandle;
 
 type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
@@ -28,9 +28,17 @@ pub struct DnsDiscoveryClient {
     /// 共享实例缓存:后台任务写,get_instances 读
     instances: Arc<ArcSwap<Vec<ServiceInstance>>>,
     /// 共享订阅者列表:后台任务通知变更时读,subscribe/unsubscribe 写
-    subscribers: Arc<TokioMutex<HashMap<String, SubscriberList>>>,
-    /// 后台解析任务句柄:dispose 时 abort
-    task_handle: TokioMutex<Option<JoinHandle<()>>>,
+    subscribers: Arc<Mutex<HashMap<String, SubscriberList>>>,
+    /// 后台解析任务句柄:dispose 或 Drop 时 abort
+    task_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for DnsDiscoveryClient {
+    fn drop(&mut self) {
+        if let Some(handle) = self.task_handle.lock().take() {
+            handle.abort();
+        }
+    }
 }
 
 impl DnsDiscoveryClient {
@@ -48,7 +56,7 @@ impl DnsDiscoveryClient {
         ip_version: String,
     ) -> Self {
         let instances = Arc::new(ArcSwap::from_pointee(Vec::new()));
-        let subscribers = Arc::new(TokioMutex::new(HashMap::new()));
+        let subscribers = Arc::new(Mutex::new(HashMap::new()));
 
         // 初始解析(port None 时 resolve_domain 内部用 0 做 lookup 端口)
         // 解析结果按成败记录:初始解析失败(resolve_interval_secs=0 时)触发
@@ -128,7 +136,7 @@ impl DnsDiscoveryClient {
                                 task_instances.store(Arc::new(new_insts.clone()));
                                 // 通知所有订阅者:先克隆回调列表再释放锁,避免持锁调用回调
                                 let callbacks: Vec<DiscoveryCallback> = {
-                                    let subs = task_subscribers.lock().await;
+                                    let subs = task_subscribers.lock();
                                     subs.values()
                                         .flatten()
                                         .map(|(_, cb): &(SubscriptionToken, DiscoveryCallback)| {
@@ -179,7 +187,7 @@ impl DnsDiscoveryClient {
             domain,
             instances,
             subscribers,
-            task_handle: TokioMutex::new(task_handle),
+            task_handle: Mutex::new(task_handle),
         }
     }
 
@@ -260,7 +268,7 @@ impl DiscoveryClient for DnsDiscoveryClient {
 
     /// 优雅释放:终止后台 DNS 解析任务。
     async fn dispose(&self) -> Result<()> {
-        let handle = self.task_handle.lock().await.take();
+        let handle = self.task_handle.lock().take();
         if let Some(h) = handle {
             h.abort();
             log::info!(
@@ -306,7 +314,7 @@ impl DiscoveryClient for DnsDiscoveryClient {
             ));
         }
         let token = SubscriptionToken::new();
-        let mut subs = self.subscribers.lock().await;
+        let mut subs = self.subscribers.lock();
         subs.entry(service_name.to_string())
             .or_default()
             .push((token, callback));
@@ -314,7 +322,7 @@ impl DiscoveryClient for DnsDiscoveryClient {
     }
 
     async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
-        let mut subs = self.subscribers.lock().await;
+        let mut subs = self.subscribers.lock();
         if let Some(list) = subs.get_mut(service_name) {
             list.retain(|(t, _)| t != token);
             if list.is_empty() {

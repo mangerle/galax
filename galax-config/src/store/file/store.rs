@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use galax_common::store::{ConfigEvent, ConfigModify, ConfigStore};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, broadcast};
 
 /// 基于本地文件系统的动态配置(单文件模式)。
@@ -18,6 +19,19 @@ pub struct FileConfigStore {
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
     /// 一次性缓存
     initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
+    /// 文件监听线程停止标志
+    stop_flag: Arc<AtomicBool>,
+    /// 文件监听 OS 线程句柄
+    watcher_handle: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for FileConfigStore {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.watcher_handle.lock().take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl FileConfigStore {
@@ -31,8 +45,14 @@ impl FileConfigStore {
 
         let (event_tx, _rx) = broadcast::channel(64);
         let initial_cache = Arc::new(parking_lot::Mutex::new(None));
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let cache_for_watcher = initial_cache.clone();
-        let initial = spawn_watcher(path.clone(), event_tx.clone(), cache_for_watcher)?;
+        let (initial, handle) = spawn_watcher(
+            path.clone(),
+            event_tx.clone(),
+            cache_for_watcher,
+            stop_flag.clone(),
+        )?;
         *initial_cache.lock() = initial;
 
         Ok(Self {
@@ -40,6 +60,8 @@ impl FileConfigStore {
             write_lock: Mutex::new(()),
             event_tx,
             initial_cache,
+            stop_flag,
+            watcher_handle: parking_lot::Mutex::new(Some(handle)),
         })
     }
 

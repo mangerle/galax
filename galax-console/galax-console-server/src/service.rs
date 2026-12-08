@@ -536,7 +536,13 @@ impl pingora::services::Service for ConsoleService {
             if next.is_none() {
                 break;
             }
-            tokio::time::sleep(retry_delay).await;
+            tokio::select! {
+                _ = tokio::time::sleep(retry_delay) => {}
+                _ = shutdown.changed() => {
+                    log::info!("控制台服务退避等待期间收到停机信号，正在退出");
+                    break;
+                }
+            }
             // 退避封顶 30s:持续失败的场景下日志/重试频率收敛
             retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
         }

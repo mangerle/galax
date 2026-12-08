@@ -3,9 +3,9 @@ use crate::client::{DiscoveryClient, SubscriptionToken};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex as TokioMutex;
 
 type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
 
@@ -17,7 +17,7 @@ pub struct StaticDiscoveryClient {
     /// 保存静态配置变更的订阅者回调列表:service -> [(订阅句柄, 回调)]。
     /// 回调按句柄身份存储,unsubscribe 只删匹配句柄的条目——否则驱逐的异步
     /// 退订会按服务名删除全部回调,误删并发懒加载的新订阅(新 LB 收不到实例变更)。
-    subscribers: TokioMutex<HashMap<String, Vec<(SubscriptionToken, DiscoveryCallback)>>>,
+    subscribers: Mutex<HashMap<String, Vec<(SubscriptionToken, DiscoveryCallback)>>>,
 }
 
 impl StaticDiscoveryClient {
@@ -25,7 +25,7 @@ impl StaticDiscoveryClient {
         Self {
             id,
             instances: ArcSwap::new(Arc::new(static_config)),
-            subscribers: TokioMutex::new(HashMap::new()),
+            subscribers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -38,7 +38,7 @@ impl StaticDiscoveryClient {
         // 2. 快照订阅者列表(Arc clone 仅增引用计数)后释放锁再调回调:
         //    避免持锁执行回调阻塞并发 subscribe,或回调反向调用 subscribe 自死锁。
         let subs: HashMap<String, Vec<DiscoveryCallback>> = {
-            let guard = self.subscribers.lock().await;
+            let guard = self.subscribers.lock();
             guard
                 .iter()
                 .map(|(svc, list)| (svc.clone(), list.iter().map(|(_, cb)| cb.clone()).collect()))
@@ -83,7 +83,7 @@ impl DiscoveryClient for StaticDiscoveryClient {
         callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
     ) -> Result<SubscriptionToken> {
         let token = SubscriptionToken::new();
-        let mut subs = self.subscribers.lock().await;
+        let mut subs = self.subscribers.lock();
         subs.entry(service_name.to_string())
             .or_default()
             .push((token, callback));
@@ -91,7 +91,7 @@ impl DiscoveryClient for StaticDiscoveryClient {
     }
 
     async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
-        let mut subs = self.subscribers.lock().await;
+        let mut subs = self.subscribers.lock();
         if let Some(list) = subs.get_mut(service_name) {
             // 只删与句柄匹配的条目:并发注册的其他订阅(新句柄)不受影响
             list.retain(|(t, _)| t != token);

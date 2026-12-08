@@ -189,10 +189,15 @@ impl Service for ConfigStoreService {
                                             1 << attempts,
                                             e
                                         );
-                                        tokio::time::sleep(std::time::Duration::from_secs(
-                                            1 << attempts,
-                                        ))
-                                        .await;
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(std::time::Duration::from_secs(
+                                                1 << attempts,
+                                            )) => {}
+                                            _ = shutdown.changed() => {
+                                                log::info!("动态配置服务重试等待期间收到停机信号，正在退出");
+                                                break None;
+                                            }
+                                        }
                                     }
                                 }
                             };

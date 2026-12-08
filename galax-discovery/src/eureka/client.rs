@@ -5,12 +5,12 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use base64::Engine;
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinHandle;
 
 type DiscoveryCallback = Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>;
@@ -20,8 +20,16 @@ type SubscriberList = Vec<(SubscriptionToken, DiscoveryCallback)>;
 pub struct EurekaDiscoveryClient {
     id: String,
     pub(crate) instances_cache: Arc<ArcSwap<HashMap<String, Vec<ServiceInstance>>>>,
-    subscribers: Arc<TokioMutex<HashMap<String, SubscriberList>>>,
-    task_handle: TokioMutex<Option<JoinHandle<()>>>,
+    subscribers: Arc<Mutex<HashMap<String, SubscriberList>>>,
+    task_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for EurekaDiscoveryClient {
+    fn drop(&mut self) {
+        if let Some(handle) = self.task_handle.lock().take() {
+            handle.abort();
+        }
+    }
 }
 
 impl EurekaDiscoveryClient {
@@ -33,7 +41,7 @@ impl EurekaDiscoveryClient {
         password: Option<String>,
     ) -> Self {
         let instances_cache = Arc::new(ArcSwap::from_pointee(HashMap::new()));
-        let subscribers = Arc::new(TokioMutex::new(HashMap::<String, SubscriberList>::new()));
+        let subscribers = Arc::new(Mutex::new(HashMap::<String, SubscriberList>::new()));
         let active_url_index = Arc::new(AtomicUsize::new(0));
 
         let formatted_urls: Vec<String> = service_urls
@@ -101,7 +109,7 @@ impl EurekaDiscoveryClient {
                             let old_map = task_cache.load_full();
                             // 1. 先轻量持锁获取订阅者回调快照，随后立即释放锁，避免在锁内执行昂贵的大表指纹计算
                             let subs_snapshot: Vec<(String, Vec<DiscoveryCallback>)> = {
-                                let subs = task_subscribers.lock().await;
+                                let subs = task_subscribers.lock();
                                 subs.iter()
                                     .map(|(svc, list)| {
                                         (
@@ -188,7 +196,7 @@ impl EurekaDiscoveryClient {
             id,
             instances_cache,
             subscribers,
-            task_handle: TokioMutex::new(handle),
+            task_handle: Mutex::new(handle),
         }
     }
 
@@ -355,7 +363,7 @@ impl DiscoveryClient for EurekaDiscoveryClient {
     }
 
     async fn dispose(&self) -> Result<()> {
-        let mut handle = self.task_handle.lock().await;
+        let mut handle = self.task_handle.lock();
         if let Some(h) = handle.take() {
             h.abort();
         }
@@ -387,7 +395,7 @@ impl DiscoveryClient for EurekaDiscoveryClient {
         };
 
         {
-            let mut subs = self.subscribers.lock().await;
+            let mut subs = self.subscribers.lock();
             subs.entry(lower)
                 .or_default()
                 .push((token, callback.clone()));
@@ -401,7 +409,7 @@ impl DiscoveryClient for EurekaDiscoveryClient {
     }
 
     async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
-        let mut subs = self.subscribers.lock().await;
+        let mut subs = self.subscribers.lock();
         let lower = service_name.to_lowercase();
         if let Some(list) = subs.get_mut(&lower) {
             list.retain(|(t, _)| t != token);

@@ -6,6 +6,8 @@ use notify::RecursiveMode;
 use notify_debouncer_mini::new_debouncer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
@@ -17,12 +19,13 @@ pub(crate) fn effective_parent(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 启动文件监听线程(构造时调用一次)。
+/// 启动文件监听线程(构造时调用一次)，返回初始配置缓存与线程停止句柄。
 pub(crate) fn spawn_watcher(
     path: PathBuf,
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
     initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
-) -> Result<Option<DynamicConfig>> {
+    stop_flag: Arc<AtomicBool>,
+) -> Result<(Option<DynamicConfig>, std::thread::JoinHandle<()>)> {
     let parent = effective_parent(&path);
 
     let (raw_tx, raw_rx) = std::sync::mpsc::channel();
@@ -54,7 +57,7 @@ pub(crate) fn spawn_watcher(
         parent
     );
 
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("galax-cfg-watcher".into())
         .spawn(move || {
             let _debouncer = debouncer;
@@ -63,7 +66,18 @@ pub(crate) fn spawn_watcher(
             let mut prev_reliable = prev_reliable;
             let mut last_content: Option<String> = initial_content;
 
-            for res in raw_rx {
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let res = match raw_rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(res) => res,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 let events = res.unwrap_or_else(|errs| {
                     log::error!(
                         "动态配置文件监听事件异常(疑似 inotify 队列溢出,强制重扫): {:?}",
@@ -119,5 +133,5 @@ pub(crate) fn spawn_watcher(
         })
         .context("启动配置文件监听线程失败")?;
 
-    Ok(cache_to_return)
+    Ok((cache_to_return, handle))
 }

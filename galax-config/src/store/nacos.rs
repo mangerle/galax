@@ -42,6 +42,14 @@ pub struct NacosConfigStore {
     write_lock: Mutex<()>,
     /// 事件广播通道(构造时创建一次,subscribe 复用)
     event_tx: broadcast::Sender<Vec<ConfigEvent>>,
+    /// 后台配置监听消费任务句柄（Drop 时中止，防孤儿任务泄漏）
+    consumer_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for NacosConfigStore {
+    fn drop(&mut self) {
+        self.consumer_handle.abort();
+    }
 }
 
 impl NacosConfigStore {
@@ -110,7 +118,7 @@ impl NacosConfigStore {
 
         // 消费任务在 add_listener **成功之后**再启动:add_listener 失败时
         // 不会残留阻塞在邮箱上的孤儿任务与通道(此前先 spawn 后注册,失败路径泄漏)。
-        {
+        let consumer_handle = {
             let handle = tokio::runtime::Handle::current();
             let prev = listener.prev.clone();
             let pending = listener.pending.clone();
@@ -147,8 +155,8 @@ impl NacosConfigStore {
                         log::error!("Nacos 配置解析任务执行失败: {e}");
                     }
                 }
-            });
-        }
+            })
+        };
 
         log::info!(
             "Nacos 动态配置监听已启动 [data_id={}, group={}]",
@@ -162,6 +170,7 @@ impl NacosConfigStore {
             group,
             write_lock: Mutex::new(()),
             event_tx,
+            consumer_handle,
         })
     }
 
