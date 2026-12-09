@@ -37,12 +37,21 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
 /// 用于 query 参数值与参数名的 percent-decode,使 `Exact("a b")` 能匹配
 /// `?x=a+b`，`Exact("你好")` 能匹配 `?x=%E4%BD%A0%E5%A5%BD`。
 pub fn percent_decode(value: &str) -> String {
+    percent_decode_impl(value, true)
+}
+
+/// 仅解码 `%XX`，保留字面 `+`，用于路径、Header 等非 form 编码上下文。
+pub fn percent_decode_preserving_plus(value: &str) -> String {
+    percent_decode_impl(value, false)
+}
+
+fn percent_decode_impl(value: &str, decode_plus: bool) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if decode_plus => {
                 out.push(b' ');
                 i += 1;
             }
@@ -180,6 +189,7 @@ mod tests {
     #[test]
     fn test_percent_decode() {
         assert_eq!(percent_decode("a+b"), "a b");
+        assert_eq!(percent_decode_preserving_plus("a+b%20c"), "a+b c");
         assert_eq!(percent_decode("%E4%BD%A0%E5%A5%BD"), "你好");
         assert_eq!(percent_decode("a%20b"), "a b");
         // 非法 % 序列保留原字符

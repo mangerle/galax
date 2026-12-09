@@ -4,7 +4,7 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use bytes::Bytes;
-use galax_common::url_util::percent_decode;
+use galax_common::url_util::{percent_decode, percent_decode_preserving_plus};
 use pingora::proxy::Session;
 use regex::RegexSet;
 use serde::Deserialize;
@@ -90,7 +90,7 @@ impl WafRule {
     pub fn pattern(&self) -> &'static str {
         match self {
             WafRule::SqlInjection => {
-                r"(?i)(union(\s+|/\*.*?\*/|\()+select|or\s+1\s*=\s*1|;\s*drop\s+table|'\s*or\s*'|--\s*$|--\s+|exec(\s|\+)+(s|x)p\w+)"
+                r"(?i)(union(\s+|\+|/\*.*?\*/|\()+select|or\s+1\s*=\s*1|;\s*drop\s+table|'\s*or\s*'|--\s*$|--\s+|exec(\s|\+)+(s|x)p\w+)"
             }
             WafRule::Xss => {
                 r"(?i)(<script[\s/>]|javascript:|on\w+\s*=|data:text/html|<img[^>]+onerror|<svg[^>]+onload)"
@@ -110,6 +110,12 @@ pub enum WafMode {
     #[default]
     Block,
     Detect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeMode {
+    PercentOnly,
+    FormEncoded,
 }
 
 /// WafLite 插件配置
@@ -187,25 +193,41 @@ impl WafLitePlugin {
         }
     }
 
-    /// 对输入文本进行检测，若包含 '%' 或 '+' 则执行多轮 URL 解码规范化检测（最多 `MAX_DECODE_ROUNDS` 轮迭代或到达不动点，兼顾嵌套编码绕过防护与防 CPU 放大）
-    fn inspect_normalized(&self, text: &str) -> Option<WafRule> {
+    /// 对输入文本执行多轮 URL 解码规范化检测。
+    ///
+    /// 路径与 Header 只处理 `%XX`，保留字面 `+`，避免 Base64/Cookie 等常见值触发
+    /// 无意义的整串分配与正则扫描；query/body 按 form 编码同时处理 `+`。
+    fn inspect_normalized_with_mode(&self, text: &str, mode: DecodeMode) -> Option<WafRule> {
         if let Some(rule) = self.inspect_text(text) {
             return Some(rule);
         }
-        if text.contains('%') || text.contains('+') {
-            let mut current = text.to_string();
-            for _ in 0..MAX_DECODE_ROUNDS {
-                let decoded = percent_decode(&current);
-                if decoded == current {
-                    break;
-                }
-                if let Some(rule) = self.inspect_text(&decoded) {
-                    return Some(rule);
-                }
-                current = decoded;
+        let needs_decode = match mode {
+            DecodeMode::PercentOnly => text.contains('%'),
+            DecodeMode::FormEncoded => text.contains('%') || text.contains('+'),
+        };
+        if !needs_decode {
+            return None;
+        }
+        let mut current = text.to_string();
+        for _ in 0..MAX_DECODE_ROUNDS {
+            let decoded = match mode {
+                DecodeMode::PercentOnly => percent_decode_preserving_plus(&current),
+                DecodeMode::FormEncoded => percent_decode(&current),
+            };
+            if decoded == current {
+                break;
             }
+            if let Some(rule) = self.inspect_text(&decoded) {
+                return Some(rule);
+            }
+            current = decoded;
         }
         None
+    }
+
+    #[cfg(test)]
+    fn inspect_normalized(&self, text: &str) -> Option<WafRule> {
+        self.inspect_normalized_with_mode(text, DecodeMode::FormEncoded)
     }
 
     /// 核心分块过滤与安全扫描逻辑（解耦 Session 依赖便于测试与复用）
@@ -247,7 +269,9 @@ impl WafLitePlugin {
             BufferResult::Completed(full_bytes) => {
                 if !full_bytes.is_empty() {
                     let text = String::from_utf8_lossy(&full_bytes);
-                    if let Some(rule) = self.inspect_normalized(&text) {
+                    if let Some(rule) =
+                        self.inspect_normalized_with_mode(&text, DecodeMode::FormEncoded)
+                    {
                         log::warn!(
                             "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
                             rule.name(),
@@ -291,7 +315,8 @@ impl GatewayPlugin for WafLitePlugin {
 
             // 1. 扫描 URI 路径(原始 + 快速判定 URL 解码输入规范化，防御 %2e%2e 等编码绕过)
             let raw_path = req_header.uri.path();
-            if let Some(rule) = self.inspect_normalized(raw_path) {
+            if let Some(rule) = self.inspect_normalized_with_mode(raw_path, DecodeMode::PercentOnly)
+            {
                 log::warn!(
                     "WafLite 触发规则 [{}] 于 URI 路径: {}, mode={:?}",
                     rule.name(),
@@ -309,7 +334,9 @@ impl GatewayPlugin for WafLitePlugin {
 
             // 2. 扫描 Query 参数(原始 + 快速判定 URL 解码输入规范化，防御 %3Cscript%3E 等编码绕过)
             if let Some(query) = req_header.uri.query() {
-                if let Some(rule) = self.inspect_normalized(query) {
+                if let Some(rule) =
+                    self.inspect_normalized_with_mode(query, DecodeMode::FormEncoded)
+                {
                     log::warn!(
                         "WafLite 触发规则 [{}] 于 Query 参数: {}, mode={:?}",
                         rule.name(),
@@ -329,7 +356,9 @@ impl GatewayPlugin for WafLitePlugin {
             // 3. 扫描请求头(包含 Referer/User-Agent 等可能携带 URL 编码载荷的请求头)
             for (name, value) in req_header.headers.iter() {
                 if let Ok(v_str) = value.to_str() {
-                    if let Some(rule) = self.inspect_normalized(v_str) {
+                    if let Some(rule) =
+                        self.inspect_normalized_with_mode(v_str, DecodeMode::PercentOnly)
+                    {
                         log::warn!(
                             "WafLite 触发规则 [{}] 于 Header [{}]: {}, mode={:?}",
                             rule.name(),

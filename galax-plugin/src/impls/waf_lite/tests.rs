@@ -253,3 +253,24 @@ fn test_waf_log_redaction_and_three_round_decode() {
         Some(WafRule::Xss)
     );
 }
+
+#[test]
+fn test_header_mode_preserves_plus_but_form_mode_decodes_it() {
+    let plugin = WafLitePlugin::new(WafLiteConfig {
+        rules: vec![WafRule::SqlInjection],
+        mode: WafMode::Detect,
+        reject_status: 403,
+        inspect_body: false,
+        body_limit: 1024,
+    })
+    .expect("构造 WAF");
+    assert_eq!(
+        plugin.inspect_normalized_with_mode("1+union+select+1", DecodeMode::FormEncoded),
+        Some(WafRule::SqlInjection)
+    );
+    assert!(
+        plugin
+            .inspect_normalized_with_mode("QUJDK2RlZg==", DecodeMode::PercentOnly)
+            .is_none()
+    );
+}
