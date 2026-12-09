@@ -28,7 +28,9 @@ pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec, matches_wildcard_suffix};
 pub use route::RouteDefinition;
 pub use secret::SecretString;
-pub use service::{HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig};
+pub use service::{
+    HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig, ServiceName, ServiceNameError,
+};
 pub use timeout::{TcpKeepaliveConfig, TimeoutConfig};
 pub use upstream::{UpstreamProtocol, UpstreamTarget};
 

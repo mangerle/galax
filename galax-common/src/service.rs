@@ -1,10 +1,109 @@
+use std::borrow::Borrow;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use thiserror::Error;
 
 use crate::timeout::TimeoutConfig;
 use crate::upstream::UpstreamProtocol;
+
+/// 服务名最大长度（字节）。
+const MAX_SERVICE_NAME_LEN: usize = 128;
+
+/// 服务名解析错误。
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ServiceNameError {
+    /// 服务名为空或仅包含空白。
+    #[error("服务名不能为空")]
+    Empty,
+    /// 服务名超过长度上限。
+    #[error("服务名长度 {actual} 超过上限 {max}")]
+    TooLong { actual: usize, max: usize },
+    /// 服务名包含非法字符。
+    #[error("服务名 [{name}] 包含非法字符，仅支持字母、数字、下划线、中划线和点")]
+    InvalidCharacter { name: String },
+}
+
+/// 已校验的服务名。
+///
+/// 服务发现结果来自外部注册中心，不能直接把原始字符串拼进路由路径或路由 ID。
+/// 该类型把命名规则前移到数据边界，内部只流转已通过校验的服务名，避免特殊字符
+/// 改变路径匹配语义或制造不可预测的指标标签。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ServiceName(String);
+
+impl ServiceName {
+    /// 校验并构造服务名。
+    ///
+    /// # Errors
+    /// 当服务名为空、超过 128 字节或包含非法字符时返回 [`ServiceNameError`]。
+    pub fn try_new(value: impl AsRef<str>) -> Result<Self, ServiceNameError> {
+        let name = value.as_ref();
+        if name.trim().is_empty() {
+            return Err(ServiceNameError::Empty);
+        }
+        if name.len() > MAX_SERVICE_NAME_LEN {
+            return Err(ServiceNameError::TooLong {
+                actual: name.len(),
+                max: MAX_SERVICE_NAME_LEN,
+            });
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        {
+            return Err(ServiceNameError::InvalidCharacter {
+                name: name.to_string(),
+            });
+        }
+        Ok(Self(name.to_string()))
+    }
+
+    /// 返回服务名原始字符串。
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// 转换为拥有型字符串。
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl TryFrom<&str> for ServiceName {
+    type Error = ServiceNameError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl TryFrom<String> for ServiceName {
+    type Error = ServiceNameError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl Display for ServiceName {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for ServiceName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for ServiceName {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
 
 /// 负载均衡策略强类型枚举。
 ///
@@ -216,4 +315,35 @@ pub struct ServiceConfig {
     /// 服务级超时与 TCP Keepalive 保活配置
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<TimeoutConfig>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_name_accepts_supported_characters() {
+        let name = ServiceName::try_new("user-service.v2").expect("合法服务名");
+        assert_eq!(name.as_str(), "user-service.v2");
+    }
+
+    #[test]
+    fn service_name_rejects_path_metacharacters() {
+        for invalid in ["user/service", "user*service", "{user}", " user "] {
+            assert!(
+                ServiceName::try_new(invalid).is_err(),
+                "服务名 [{invalid}] 不应通过校验"
+            );
+        }
+    }
+
+    #[test]
+    fn service_name_rejects_empty_and_oversized_values() {
+        assert_eq!(ServiceName::try_new("   "), Err(ServiceNameError::Empty));
+        let oversized = "a".repeat(MAX_SERVICE_NAME_LEN + 1);
+        assert!(matches!(
+            ServiceName::try_new(oversized),
+            Err(ServiceNameError::TooLong { .. })
+        ));
+    }
 }

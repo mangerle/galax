@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
-use galax_common::DynamicConfig;
+use galax_common::{DynamicConfig, ServiceName};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
 use galax_router::{
@@ -347,32 +347,32 @@ pub(crate) fn collect_explicit_routes(base: &DynamicConfig) -> Vec<RouteDefiniti
 /// 保证高频微服务上下线不会触发显式路由树与插件缓存重建。
 pub(crate) fn build_dynamic_routes(
     base: &DynamicConfig,
-    discovered: &HashSet<String>,
+    discovered: &HashSet<ServiceName>,
     global_plugin_chain: &PluginChain,
     global_timeouts: &GlobalTimeouts,
     lb_registry: &LoadBalancerRegistry,
-) -> HashMap<String, Arc<RouteEntry<CompiledRoute>>> {
+) -> HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>> {
     let existing_uris: HashSet<&str> = base.routes.iter().map(|r| r.uri.as_str()).collect();
     let mut dynamic_routes = HashMap::with_capacity(discovered.len());
 
     for svc in discovered {
-        let service_cfg = base.services.get(svc);
+        let service_cfg = base.services.get(svc.as_str());
         let (protocol, tls) = service_cfg.map(|s| (s.protocol, s.tls)).unwrap_or_default();
         let target = UpstreamTarget::LoadBalance {
-            service_name: svc.clone(),
+            service_name: svc.as_str().to_string(),
             is_tls: tls,
             protocol,
         };
-        let target_uri = format!("{}{}", target.to_uri_prefix(), svc);
+        let target_uri = format!("{}{}", target.to_uri_prefix(), svc.as_str());
         if existing_uris.contains(target_uri.as_str()) {
             continue;
         }
         let def = RouteDefinition {
-            id: format!("dynamic-{}-route", svc),
+            id: format!("dynamic-{}-route", svc.as_str()),
             uri: target_uri,
             order: i32::MAX,
             predicates: Predicates {
-                path: Some(vec![format!("/{}/**", svc)]),
+                path: Some(vec![format!("/{}/**", svc.as_str())]),
                 ..Default::default()
             },
             plugins: vec![],
@@ -384,7 +384,7 @@ pub(crate) fn build_dynamic_routes(
         let peer_policy =
             PrecomputedPeerPolicy::from_route(&route, &base.services, global_timeouts);
         let route_label = Arc::from(route.id.as_str());
-        let lb = lb_registry.get_ready(svc);
+        let lb = lb_registry.get_ready(svc.as_str());
         dynamic_routes.insert(
             svc.clone(),
             Arc::new(RouteEntry {
@@ -427,7 +427,7 @@ pub(crate) fn build_global_plugin_chain(
 /// 持锁构建期间不再发起网络请求。
 pub(crate) fn try_build_state(
     base_config: Arc<DynamicConfig>,
-    discovered: &HashSet<String>,
+    discovered: &HashSet<ServiceName>,
     default_cert_paths: Option<(&str, &str)>,
     prefetched: &PrefetchedOpenapi,
     instance_cache: &PluginInstanceCache,
@@ -481,7 +481,7 @@ pub(crate) fn try_build_state(
 /// 选择性状态重建的配置与维度范围参数。
 pub(crate) struct SelectiveRebuildParams<'a> {
     pub base_config: Arc<DynamicConfig>,
-    pub discovered: &'a HashSet<String>,
+    pub discovered: &'a HashSet<ServiceName>,
     pub default_cert_paths: Option<(&'a str, &'a str)>,
     pub prev: &'a GatewayState,
     pub need_route: bool,

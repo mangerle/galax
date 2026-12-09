@@ -10,7 +10,7 @@ use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use galax_common::{DiscoveryConfig, DynamicConfig, TimeoutConfig};
+use galax_common::{DiscoveryConfig, DynamicConfig, ServiceName, TimeoutConfig};
 use galax_config::{ChangeMask, ConfigStore};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
@@ -113,7 +113,7 @@ pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
 pub struct GatewayState {
     pub route_registry: Arc<RouteRegistry<CompiledRoute>>,
     /// 自动发现衍生的兜底路由（service_name -> 编译期路由条目），与显式路由树分离，服务上下线不触发主路由树重建
-    pub dynamic_routes: Arc<HashMap<String, Arc<RouteEntry<CompiledRoute>>>>,
+    pub dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
     /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
     pub global_plugin_chain: PluginChain,
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
@@ -127,7 +127,7 @@ pub struct GatewayState {
 
 /// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。
 pub struct ControlPlane {
-    pub(super) discovered_services: Arc<ArcSwap<HashSet<String>>>,
+    pub(super) discovered_services: Arc<ArcSwap<HashSet<ServiceName>>>,
     pub(super) last_synced_discovery: Arc<parking_lot::Mutex<Option<Vec<DiscoveryConfig>>>>,
     /// 控制面唯一写通道：所有配置、超时、发现集合与路由快照变更均由此锁串行化。
     pub(crate) state_mutex: Arc<tokio::sync::Mutex<()>>,

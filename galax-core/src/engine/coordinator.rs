@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 
-use galax_common::{DynamicConfig, HealthCheckConfig, LbPolicy};
+use galax_common::{DynamicConfig, HealthCheckConfig, LbPolicy, ServiceName};
 use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_discovery::build_discovery_client_from_config;
 use galax_router::{RouteRegistry, UpstreamTarget};
@@ -489,15 +489,16 @@ impl Gateway {
     /// 映射并浅拷贝替换 `GatewayState`，彻底避免主路由树与插件缓存的冷路径抖动。
     pub async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
         let _guard = self.control.state_mutex.lock().await;
+        let valid_services = validate_discovered_services(services);
         let prev = self.state.load_full();
         let base = prev.base_config.clone();
         let base_routes_count = base.routes.len();
-        let discovered_count = services.len();
+        let discovered_count = valid_services.len();
 
         let global_timeouts = prev.global_timeouts.clone();
         let dynamic_routes = Arc::new(build_dynamic_routes(
             &base,
-            &services,
+            &valid_services,
             &prev.global_plugin_chain,
             &global_timeouts,
             &self.lb_registry,
@@ -507,7 +508,9 @@ impl Gateway {
         let new_state = Arc::new(next_state);
         let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
 
-        self.control.discovered_services.store(Arc::new(services));
+        self.control
+            .discovered_services
+            .store(Arc::new(valid_services));
         self.state.store(new_state.clone());
         let active_services = collect_active_lb_services(
             &new_state.route_registry,
@@ -566,13 +569,36 @@ impl Gateway {
 /// 收集当前路由表与发现列表中全部仍在使用的微服务名称集合，供 LB 注册表回收已下线服务。
 fn collect_active_lb_services(
     route_registry: &RouteRegistry<CompiledRoute>,
-    discovered: &HashSet<String>,
+    discovered: &HashSet<ServiceName>,
 ) -> HashSet<String> {
-    let mut active = discovered.clone();
+    let mut active = HashSet::with_capacity(discovered.len() + route_registry.route_count());
+    for service_name in discovered {
+        active.insert(service_name.as_str().to_string());
+    }
     for entry in route_registry.entries().values() {
         if let UpstreamTarget::LoadBalance { service_name, .. } = &entry.route.target {
             active.insert(service_name.clone());
         }
     }
     active
+}
+
+/// 将外部发现结果收敛为已校验服务名，非法值只告警并跳过，不进入路由构建。
+fn validate_discovered_services(services: HashSet<String>) -> HashSet<ServiceName> {
+    let mut valid = HashSet::with_capacity(services.len());
+    for service in services {
+        match ServiceName::try_new(&service) {
+            Ok(service_name) => {
+                valid.insert(service_name);
+            }
+            Err(error) => {
+                log::warn!(
+                    "服务发现返回非法服务名 [{}]，已跳过动态路由生成: {}",
+                    service,
+                    error
+                );
+            }
+        }
+    }
+    valid
 }

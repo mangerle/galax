@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use galax_common::{
     DynamicConfig, LbPolicy, McpServiceConfig, OpenapiConfig, OpenapiLocation, ServiceConfig,
-    UpstreamProtocol,
+    ServiceName, UpstreamProtocol,
 };
 use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_lb::LoadBalancerRegistry;
@@ -142,8 +142,8 @@ fn test_merge_routes_avoids_duplicate_uri() {
     });
 
     let mut discovered = HashSet::new();
-    discovered.insert("user-service".to_string());
-    discovered.insert("order-service".to_string());
+    discovered.insert(ServiceName::try_new("user-service").expect("合法服务名"));
+    discovered.insert(ServiceName::try_new("order-service").expect("合法服务名"));
 
     let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
     let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
@@ -188,7 +188,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
     );
 
     let mut discovered = HashSet::new();
-    discovered.insert("secure-svc".to_string());
+    discovered.insert(ServiceName::try_new("secure-svc").expect("合法服务名"));
 
     let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
     let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
@@ -321,6 +321,29 @@ async fn test_gateway_lifecycle_rejects_new_requests_after_shutdown_or_failure()
     gateway.fail();
     assert_eq!(gateway.lifecycle(), LifecycleState::Failed);
     assert!(!gateway.is_ready());
+}
+
+#[tokio::test]
+async fn test_dynamic_discovery_rejects_invalid_service_names() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let gateway = Gateway::new(lb, DynamicConfig::default(), TimeoutConfig::default(), None)
+        .expect("构造网关");
+
+    assert!(
+        gateway
+            .replace_discovered_services(HashSet::from([
+                "valid-service".to_string(),
+                "invalid/service".to_string(),
+            ]))
+            .await
+    );
+
+    let state = gateway.state.load_full();
+    assert!(state.dynamic_routes.contains_key("valid-service"));
+    assert!(
+        !state.dynamic_routes.contains_key("invalid/service"),
+        "非法服务名不得进入动态路由索引"
+    );
 }
 
 #[tokio::test]

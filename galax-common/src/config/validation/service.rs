@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 
 use super::validation_err;
-use crate::service::{HealthCheckType, ServiceConfig};
+use crate::service::{HealthCheckType, ServiceConfig, ServiceName};
 
 /// 校验单个服务配置实体。
 ///
@@ -13,24 +13,7 @@ use crate::service::{HealthCheckType, ServiceConfig};
 /// # Errors
 /// 当服务名非法、健康检查周期/超时/阈值不为正数或 HTTP 路径非法时返回 [`crate::config::ConfigValidationError`]。
 pub fn validate_service_entity(name: &str, service: &ServiceConfig) -> Result<()> {
-    if name.trim().is_empty() {
-        return Err(validation_err("服务名不能为空"));
-    }
-    if name.len() > 128 {
-        return Err(validation_err(format!(
-            "服务名 [{}] 长度超出 128 字符限制",
-            name
-        )));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-    {
-        return Err(validation_err(format!(
-            "服务名 [{}] 包含非法字符，仅支持字母、数字、下划线、中划线和点",
-            name
-        )));
-    }
+    ServiceName::try_new(name).map_err(|error| validation_err(error.to_string()))?;
 
     if let Some(ref hc) = service.health_check {
         if hc.interval_secs == 0 {
