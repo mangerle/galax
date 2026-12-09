@@ -103,61 +103,69 @@ impl CompressionPlugin {
         })
     }
 
-    /// 根据客户端 Accept-Encoding 与配置的优先级做算法协商
+    /// 根据客户端 Accept-Encoding 的 q 权重与配置优先级协商算法。
+    ///
+    /// q 权重优先；q 相同时按配置中的算法顺序选择。编码名与 q 参数均使用
+    /// ASCII 大小写无关比较，避免每请求构造小写字符串。
     pub fn negotiate_algorithm(&self, accept_encoding: Option<&str>) -> Option<CompressionAlgo> {
         let ae = accept_encoding?;
+        let mut qualities: [Option<f32>; 3] = [None; 3];
 
-        let mut supported_by_client: Vec<(&str, f32)> = Vec::new();
         for item in ae.split(',') {
             let mut parts = item.split(';');
-            let encoding = parts.next()?.trim().to_lowercase();
+            let encoding = parts.next()?.trim();
+            let index = if encoding.eq_ignore_ascii_case("gzip") {
+                0
+            } else if encoding.eq_ignore_ascii_case("br") {
+                1
+            } else if encoding.eq_ignore_ascii_case("zstd") {
+                2
+            } else {
+                continue;
+            };
             let mut q = 1.0f32;
             for param in parts {
                 let p = param.trim();
-                if let Some(val) = p.strip_prefix("q=") {
-                    if let Ok(qv) = val.trim().parse::<f32>() {
-                        q = qv;
-                    }
+                if p.len() >= 2
+                    && p.get(..2)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("q="))
+                {
+                    q = p[2..].trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0);
                 }
             }
             if q > 0.0 {
-                supported_by_client.push((
-                    match encoding.as_str() {
-                        "gzip" => "gzip",
-                        "br" => "br",
-                        "zstd" => "zstd",
-                        _ => continue,
-                    },
-                    q,
-                ));
+                qualities[index] = Some(qualities[index].map_or(q, |old| old.max(q)));
             }
         }
 
-        // 优先根据配置中的优先级顺序比对
-        for algo in &self.algorithms {
-            let target_name = algo.encoding_name();
-            if supported_by_client
-                .iter()
-                .any(|(enc, _)| *enc == target_name)
+        let mut chosen = None;
+        let mut best_q = 0.0f32;
+        for algorithm in &self.algorithms {
+            let index = match algorithm {
+                CompressionAlgo::Gzip => 0,
+                CompressionAlgo::Brotli => 1,
+                CompressionAlgo::Zstd => 2,
+            };
+            if let Some(q) = qualities[index]
+                && q > best_q
             {
-                return Some(*algo);
+                best_q = q;
+                chosen = Some(*algorithm);
             }
         }
-
-        None
+        chosen
     }
 
-    /// 检查 Content-Type 是否属于可压缩类型
+    /// 检查 Content-Type 是否属于可压缩类型（ASCII 大小写无关，零分配）。
     fn is_compressible_content_type(&self, content_type: &str) -> bool {
-        let ct_lower = content_type.to_lowercase();
-        // SSE 与流式推送坚决不压缩
-        if ct_lower.contains("text/event-stream") {
+        let mime = content_type.split(';').next().unwrap_or("").trim();
+        if mime.eq_ignore_ascii_case("text/event-stream") {
             return false;
         }
-
-        self.content_types
-            .iter()
-            .any(|allowed| ct_lower.starts_with(allowed))
+        self.content_types.iter().any(|allowed| {
+            mime.get(..allowed.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(allowed))
+        })
     }
 }
 impl GatewayPlugin for CompressionPlugin {

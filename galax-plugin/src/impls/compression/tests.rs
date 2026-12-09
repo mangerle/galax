@@ -154,3 +154,26 @@ async fn test_compression_skips_206_partial_content() {
         "500"
     );
 }
+
+#[test]
+fn test_q_weight_overrides_configured_order_and_is_case_insensitive() {
+    let plugin = CompressionPlugin::new(CompressionConfig {
+        algorithms: vec![CompressionAlgo::Brotli, CompressionAlgo::Gzip],
+        min_length: 1024,
+        content_types: vec!["Text/".to_string()],
+        level: 6,
+    })
+    .expect("构造压缩插件");
+
+    assert_eq!(
+        plugin.negotiate_algorithm(Some("BR;q=0.4, GZip;Q=1.0")),
+        Some(CompressionAlgo::Gzip)
+    );
+    assert_eq!(
+        plugin.negotiate_algorithm(Some("br;q=0.8, gzip;q=0.8")),
+        Some(CompressionAlgo::Brotli),
+        "q 相同时必须按配置顺序选择"
+    );
+    assert!(plugin.is_compressible_content_type("TEXT/PLAIN; charset=utf-8"));
+    assert!(!plugin.is_compressible_content_type("text/event-stream"));
+}
