@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use pingora::server::ShutdownWatch;
 use pingora::services::Service;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use galax_common::{DiscoveryConfig, TimeoutConfig};
@@ -355,8 +356,11 @@ async fn run_startup_config_watch_session(
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
 
-    // 有界通道桥接 notify 同步回调与异步控制面循环，避免高频率事件导致积压。
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(8);
+    // 防抖后的监听事件是“配置可能需要重读”的合并信号，不承载逐条事件。
+    // Notify 会保存一次唤醒许可：即使回调先于异步循环等待也会在下一轮被消费，
+    // 不会像有界通道 try_send 失败那样永久丢失本次变更。
+    let change_notify = Arc::new(Notify::new());
+    let notify_for_cb = change_notify.clone();
     let target_for_cb = target_path.clone();
     let mut debouncer = match notify_debouncer_mini::new_debouncer(
         std::time::Duration::from_millis(300),
@@ -364,7 +368,7 @@ async fn run_startup_config_watch_session(
             if let Ok(events) = res
                 && touches_startup_config(&events, &target_for_cb)
             {
-                let _ = tx.try_send(());
+                notify_for_cb.notify_one();
             }
         },
     ) {
@@ -383,7 +387,7 @@ async fn run_startup_config_watch_session(
 
     loop {
         tokio::select! {
-            Some(()) = rx.recv() => {
+            _ = change_notify.notified() => {
                 let Ok(content) = tokio::fs::read_to_string(config_path).await else {
                     continue;
                 };
@@ -464,5 +468,15 @@ mod tests {
         assert_eq!(completion.task, ControlTask::StartupConfig);
         assert_eq!(completion.kind, TaskKind::Degraded);
         assert!(completion.panicked);
+    }
+
+    #[tokio::test]
+    async fn startup_config_notify_retains_early_wakeup() {
+        let notify = Notify::new();
+        notify.notify_one();
+
+        tokio::time::timeout(std::time::Duration::from_millis(100), notify.notified())
+            .await
+            .expect("提前发送的配置变更通知不得丢失");
     }
 }
