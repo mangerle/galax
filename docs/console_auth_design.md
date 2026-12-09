@@ -184,7 +184,7 @@ pub struct UserDefinition {
 
 该校验在 `DynamicConfig::validate()` 中调用,与其他实体的 `validate_route_entity` 等同级。
 
-### 3.4 ConfigStore 扩展(`galax-common/src/store.rs`)
+### 3.4 ConfigStore 扩展(`galax-config/src/store/contracts`)
 
 `ConfigEvent` 新增变体:
 
@@ -434,7 +434,7 @@ pub struct UserView {
 |---|---|
 | `galax-config/src/startup.rs` | `AdminConsoleConfig`:删 `accounts`/`ConsoleAccount`/`DEFAULT_JWT_SECRET`/`effective_jwt_secret`;`jwt_secret` 改 `String` 必填;加 validate 校验(非空+base64+≥32字节) |
 | `galax-common/src/config.rs` | 新增 `UserRole`/`UserDefinition`/`DynamicConfig.users`/`validate_users`;`UserDefinition` 手写 Debug |
-| `galax-common/src/store.rs` | `ConfigEvent` 加 `UserUpserted`/`UserDeleted`;`ConfigStore` 加 `upsert_user`/`delete_user` 默认实现;`diff_configs` 加 users 段 |
+| `galax-config/src/store/contracts` | `ConfigEvent` 加 `UserUpserted`/`UserDeleted`;`ConfigStore` 加 `upsert_user`/`delete_user` 默认实现;`diff_configs` 加 users 段 |
 | `galax-common/src/lib.rs` | re-export `UserRole`/`UserDefinition` |
 | `galax-config/src/store/mysql/operations.rs` | users 表 SELECT/INSERT/DELETE/UPSERT |
 | `galax-config/src/store/mysql/rows.rs` | UserRow 映射 |

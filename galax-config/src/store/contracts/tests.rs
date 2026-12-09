@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::diff::diff_configs;
 use super::traits::ChangeMask;
-use crate::config::{
+use galax_common::DiscoveryConfig;
+use galax_common::PluginDefinition;
+use galax_common::RouteDefinition;
+use galax_common::{
     CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpServiceConfig, OpenapiConfig,
     OpenapiLocation,
 };
-use crate::discovery::DiscoveryConfig;
-use crate::plugin::PluginDefinition;
-use crate::route::RouteDefinition;
-use crate::service::{LbPolicy, ServiceConfig};
+use galax_common::{LbPolicy, ServiceConfig};
 
 fn route(id: &str, uri: &str) -> RouteDefinition {
     RouteDefinition::new(id, uri)

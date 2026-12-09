@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
+use super::super::contracts::{ConfigModify, ConfigNotification, ConfigStore};
 use super::watcher::{effective_parent, spawn_watcher};
 use crate::dynamic::{DynamicConfig, parse_dynamic_config};
-use galax_common::store::{ConfigModify, ConfigNotification, ConfigStore};
 
 /// 基于本地文件系统的动态配置(单文件模式)。
 #[derive(Debug)]
@@ -149,7 +149,7 @@ impl ConfigStore for FileConfigStore {
             .context("读取配置任务 join 失败")??;
         // 保留原始 StoreError（Conflict / NotFound / Validation）以便上层精准映射 HTTP 状态码
         modify(&mut config)?;
-        config.validate()?;
+        crate::store::validate_dynamic_config(&config)?;
         let path = self.path.clone();
         let cache = self.initial_cache.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {

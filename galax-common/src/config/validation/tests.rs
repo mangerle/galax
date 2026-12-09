@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::config::ConfigValidationError;
 use crate::config::models::{McpServiceConfig, OpenapiConfig, OpenapiLocation};
 use crate::plugin::PluginDefinition;
 use crate::predicates::Predicates;
 use crate::route::RouteDefinition;
 use crate::service::{HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig};
-use crate::store::StoreError;
 
 fn dummy_route(id: &str, path: &str) -> RouteDefinition {
     RouteDefinition {
@@ -63,10 +63,7 @@ fn test_validate_services_invalid_health_check() {
     services.insert("user-service".to_string(), svc);
 
     let err = validate_services(&services).unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<StoreError>(),
-        Some(StoreError::Validation(_))
-    ));
+    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
 }
 
 #[test]
@@ -80,20 +77,14 @@ fn test_validate_returns_store_error_validation() {
         ..Default::default()
     };
     let err = cfg.validate().unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<StoreError>(),
-        Some(StoreError::Validation(_))
-    ));
+    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
 }
 
 #[test]
 fn test_validate_route_rejects_non_trailing_wildcard_and_empty_plugin() {
     let bad_wildcard = dummy_route("r1", "/api/**/detail");
     let err = validate_route_entity(&bad_wildcard).unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<StoreError>(),
-        Some(StoreError::Validation(_))
-    ));
+    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
 
     let mut bad_plugin = dummy_route("r2", "/api/**");
     bad_plugin.plugins.push(PluginDefinition {
@@ -102,10 +93,7 @@ fn test_validate_route_rejects_non_trailing_wildcard_and_empty_plugin() {
         order: 0,
     });
     let err2 = validate_route_entity(&bad_plugin).unwrap_err();
-    assert!(matches!(
-        err2.downcast_ref::<StoreError>(),
-        Some(StoreError::Validation(_))
-    ));
+    assert!(err2.downcast_ref::<ConfigValidationError>().is_some());
 }
 
 #[test]
@@ -125,10 +113,7 @@ fn test_validate_mcp_rejects_empty_id() {
         description: None,
     };
     let err = validate_mcp_entity(&svc, "/mcp-servers").unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<StoreError>(),
-        Some(StoreError::Validation(_))
-    ));
+    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
 }
 
 #[test]
@@ -138,24 +123,24 @@ fn test_validate_cert_and_domain_reject_whitespace() {
         cert: "   ".to_string(),
         key: "key".to_string(),
     };
-    assert!(matches!(
+    assert!(
         validate_certificate_entity(&cert)
             .unwrap_err()
-            .downcast_ref::<StoreError>(),
-        Some(StoreError::Validation(_))
-    ));
+            .downcast_ref::<ConfigValidationError>()
+            .is_some()
+    );
 
     let domain = DomainConfig {
         host: "api.example.com".to_string(),
         certificate_id: Some("   ".to_string()),
         https_mode: crate::HttpsMode::Off,
     };
-    assert!(matches!(
+    assert!(
         validate_domain_entity(&domain)
             .unwrap_err()
-            .downcast_ref::<StoreError>(),
-        Some(StoreError::Validation(_))
-    ));
+            .downcast_ref::<ConfigValidationError>()
+            .is_some()
+    );
 }
 
 #[test]

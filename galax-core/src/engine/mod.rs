@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use galax_common::{DiscoveryConfig, DynamicConfig, TimeoutConfig};
+use galax_config::{ChangeMask, ConfigStore};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_router::{RouteEntry, RouteRegistry};
@@ -113,12 +114,12 @@ pub struct ControlPlane {
     pub(crate) state_mutex: Arc<tokio::sync::Mutex<()>>,
     pub(super) rebuild_fail_count: Arc<AtomicU64>,
     pub(super) ready: Arc<AtomicBool>,
-    pub config_store: Arc<RwLock<Option<Arc<dyn galax_common::ConfigStore>>>>,
+    pub config_store: Arc<RwLock<Option<Arc<dyn ConfigStore>>>>,
     pub config_store_notify: Arc<tokio::sync::Notify>,
     pub(super) default_cert_paths: Option<(String, String)>,
     pub(crate) plugin_instance_cache: PluginInstanceCache,
     /// 热更新失败时累积待重试的脏维度掩码，防止 Store 基线推进导致永久状态漂移。
-    pub(super) pending_dirty_mask: Arc<parking_lot::Mutex<galax_common::ChangeMask>>,
+    pub(super) pending_dirty_mask: Arc<parking_lot::Mutex<ChangeMask>>,
     /// 复合服务发现客户端（控制面持有所有权，统一负责多源同步与优雅停机销毁）
     pub discovery: Arc<CompositeDiscoveryClient>,
 }
@@ -215,9 +216,7 @@ impl Gateway {
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
             plugin_instance_cache,
-            pending_dirty_mask: Arc::new(parking_lot::Mutex::new(
-                galax_common::ChangeMask::default(),
-            )),
+            pending_dirty_mask: Arc::new(parking_lot::Mutex::new(ChangeMask::default())),
             discovery,
         });
 
@@ -309,13 +308,13 @@ impl Gateway {
     }
 
     /// 注册当前生效的动态配置
-    pub fn set_config_store(&self, store: Arc<dyn galax_common::ConfigStore>) {
+    pub fn set_config_store(&self, store: Arc<dyn ConfigStore>) {
         *self.control.config_store.write() = Some(store);
         self.control.config_store_notify.notify_waiters();
     }
 
     /// 获取当前生效的动态配置
-    pub fn config_store(&self) -> Option<Arc<dyn galax_common::ConfigStore>> {
+    pub fn config_store(&self) -> Option<Arc<dyn ConfigStore>> {
         self.control.config_store.read().clone()
     }
 

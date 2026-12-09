@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use galax_common::store::{
+use crate::store::{
     ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, StoreError,
     diff_configs,
 };
@@ -329,7 +329,7 @@ impl ConfigStore for MysqlConfigStore {
 
         // 直接透传闭包及全量校验返回的原始 StoreError，绝不以字符串化覆盖错误类型
         modify(&mut config)?;
-        config.validate()?;
+        crate::store::validate_dynamic_config(&config)?;
 
         let json = serde_json::to_string(&config).context("序列化 MySQL 配置快照 JSON 失败")?;
         *self.initial_cache.lock() = None;

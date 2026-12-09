@@ -13,7 +13,7 @@ use crate::service::ServiceConfig;
 /// OpenAPI 来源必填。不依赖全量配置中的其他实体,可供控制台预检复用。
 ///
 /// # Errors
-/// 当 MCP 服务 id 为空、命中保留字、含非法字符或 OpenAPI 来源非法时返回 [`crate::StoreError::Validation`]。
+/// 当 MCP 服务 id 为空、命中保留字、含非法字符或 OpenAPI 来源非法时返回 [`crate::config::ConfigValidationError`]。
 pub fn validate_mcp_entity(mcp_service: &McpServiceConfig, path_prefix: &str) -> Result<()> {
     if mcp_service.id.trim().is_empty() {
         return Err(validation_err("MCP 服务 id 不能为空"));
@@ -143,7 +143,7 @@ pub(super) fn validate_mcp(
 /// `base_path` 与全局 `path_prefix` 的冲突检测。
 ///
 /// # Errors
-/// 当 `base_path` 与 `path_prefix` 相同或互为路径前缀时返回 [`crate::StoreError::Validation`]。
+/// 当 `base_path` 与 `path_prefix` 相同或互为路径前缀时返回 [`crate::config::ConfigValidationError`]。
 pub fn validate_mcp_base_path_against_prefix(
     id: &str,
     base_path: &str,
@@ -168,7 +168,7 @@ pub fn validate_mcp_base_path_against_prefix(
 /// 两个 MCP 服务 `base_path` 之间的冲突检测。
 ///
 /// # Errors
-/// 当两个 `base_path` 相等或互为路径前缀时返回 [`crate::StoreError::Validation`]。
+/// 当两个 `base_path` 相等或互为路径前缀时返回 [`crate::config::ConfigValidationError`]。
 pub fn validate_mcp_base_path_pair(id_i: &str, bp_i: &str, id_j: &str, bp_j: &str) -> Result<()> {
     if bp_i == bp_j {
         return Err(validation_err(format!(

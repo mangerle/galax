@@ -5,8 +5,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
-use crate::config::DynamicConfig;
-use crate::discovery::DiscoveryConfig;
+use galax_common::DiscoveryConfig;
+use galax_common::DynamicConfig;
 
 /// 动态配置变更维度位掩码。
 ///
@@ -148,7 +148,7 @@ pub trait ConfigStore: Send + Sync {
     /// 在后端并发保护下执行原子的「读-改-校验-写」。
     ///
     /// 闭包返回 `Err` 或 `config.validate()` 失败时整体回滚/放弃写入，
-    /// 且必须完整透传原始 [`crate::StoreError`] 类型链。
+    /// 且必须完整透传原始 [`crate::store::StoreError`] 类型链。
     async fn modify_all(&self, _modify: ConfigModify<'_>) -> Result<()> {
         anyhow::bail!("当前配置源不支持写入操作")
     }

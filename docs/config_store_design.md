@@ -80,7 +80,7 @@ ConfigSource trait (galax-common/src/source.rs)：
 
 ### 3.2 ConfigEvent（细粒度变更事件）
 
-位置：galax-common/src/store.rs（替代原 source.rs）
+位置：galax-config/src/store/contracts（替代原 source.rs）
 
 ```rust
 #[derive(Debug, Clone)]
@@ -126,7 +126,7 @@ pub enum ConfigEvent {
 
 ### 3.3 ConfigStore trait（唯一 trait，唯一通知通道，唯一写入口）
 
-位置：galax-common/src/store.rs
+位置：galax-config/src/store/contracts
 
 ```rust
 use tokio::sync::broadcast;
@@ -1066,22 +1066,22 @@ impl ConfigStore for MysqlConfigStore {
 
 | 旧名称 | 新名称 | 位置 |
 |--------|--------|------|
-| ConfigSource (trait) | ConfigStore | galax-common/src/source.rs -> store.rs |
+| ConfigSource (trait) | ConfigStore | galax-config/src/store/contracts |
 | FileConfigSource | FileConfigStore | galax-config/src/source/file.rs -> store/file.rs |
 | NacosConfigSource | NacosConfigStore | galax-config/src/source/nacos.rs -> store/nacos.rs |
 | config_source (字段) | config_store | AppState、Gateway、ConfigSourceService 等 |
 | ConfigSourceService | ConfigStoreService | galax/src/config_source.rs -> config_store.rs |
-| source.rs (模块文件) | store.rs | galax-common/src/ |
+| source.rs (模块文件) | store.rs | galax-config/src/store/contracts |
 | source/ (模块目录) | store/ | galax-config/src/ |
 | watch() 方法 | 删除（由 subscribe() 替代） | trait 定义及所有调用处 |
 | save_config() 方法 | 删除（写操作统一走 modify_all + CRUD，见 §3.1） | trait 定义及所有调用处 |
-| （新增）modify_all() / update_route_with() | 原子写入口 / 单路由原位修改 | galax-common/src/store.rs |
+| （新增）modify_all() / update_route_with() | 原子写入口 / 单路由原位修改 | galax-config/src/store/contracts |
 | DynamicConfigExt::validate() | DynamicConfig::validate()（inherent method），并拆出 validate_route_entity / validate_mcp_entity 等实体级校验子集函数供行级 CRUD 复用 | galax-config/src/dynamic.rs -> galax-common/src/config.rs |
 
 ### 8.2 迁移步骤
 
 1. 将 DynamicConfigExt::validate() 下沉为 galax-common 中 DynamicConfig 的 inherent method，并拆出实体级校验子集函数；galax-config 保留 trait 委托与 re-export
-2. 新建 galax-common/src/store.rs，定义 ConfigEvent + ConfigModify/RouteModify 类型别名 + ConfigStore trait（load_config / modify_all / subscribe + CRUD 默认实现 + update_route_with，无 watch、无 save_config）
+2. 新建 galax-config/src/store/contracts，定义 ConfigEvent + ConfigModify/RouteModify 类型别名 + ConfigStore trait（load_config / modify_all / subscribe + CRUD 默认实现 + update_route_with，无 watch、无 save_config）
 3. 删除 galax-common/src/source.rs，更新 lib.rs 导出
 4. FileConfigSource -> FileConfigStore，实现 ConfigStore：load_config + modify_all（Mutex 全程持锁 + write_atomic 原子落盘）+ subscribe + 构造时启动 watcher；CRUD 直接用 trait 默认实现
 5. NacosConfigSource -> NacosConfigStore，实现 ConfigStore：modify_all（本地写锁横跨 get→publish，Nacos 操作加 5s timeout）+ subscribe（收到推送后 diff 产事件）；CRUD 用默认实现
@@ -1096,7 +1096,7 @@ impl ConfigStore for MysqlConfigStore {
 
 | 阶段 | 内容 | 改动范围 |
 |------|------|----------|
-| P0 | validate() 下沉（含实体级校验子集拆分）+ 定义 ConfigEvent + ConfigStore trait（单 trait、单通知通道、modify_all 原子写入口） | galax-common/src/config.rs + store.rs（新增，替代 source.rs） |
+| P0 | validate() 下沉（含实体级校验子集拆分）+ 定义 ConfigEvent + ConfigStore trait（单 trait、单通知通道、modify_all 原子写入口） | galax-common/src/config.rs + galax-config/src/store/contracts（新增，替代 source.rs） |
 | P1 | File 后端实现（Mutex + modify_all + 临时文件原子写 + watcher diff + subscribe） | galax-config/src/store/file.rs |
 | P2 | Nacos 后端重命名 + 适配（modify_all 全程持锁 + 5s timeout + subscribe） | galax-config/src/store/nacos.rs |
 | P3 | 全局重命名 ConfigSource -> ConfigStore，删除 watch() 与 save_config() | 所有引用处 |

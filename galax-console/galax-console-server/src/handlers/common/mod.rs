@@ -22,7 +22,7 @@ use axum::{
 use std::time::{Duration, SystemTime};
 
 use crate::service::ApiResponse;
-pub(crate) use galax_common::store::StoreError;
+pub(crate) use galax_config::store::StoreError;
 
 /// 统一映射配置仓库写入错误:业务冲突 -> 409,目标不存在 -> 404,
 /// 语义校验失败 -> 400,操作超时 -> 504,其余(IO/后端故障等) -> 500。

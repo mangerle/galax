@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use super::traits::{ChangeMask, DiscoveryDiff};
-use crate::config::DynamicConfig;
-use crate::discovery::DiscoveryConfig;
+use galax_common::DiscoveryConfig;
+use galax_common::DynamicConfig;
 
 /// 对比两份 [`DynamicConfig`]，产出轻量 [`ChangeMask`] 位掩码与 [`DiscoveryDiff`]。
 ///

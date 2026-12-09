@@ -1381,12 +1381,10 @@ name = "galax-common"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "regex",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -1406,6 +1404,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sqlx",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "url",
@@ -1461,6 +1460,7 @@ dependencies = [
  "chrono",
  "dashmap 6.2.1",
  "galax-common",
+ "galax-config",
  "galax-discovery",
  "galax-lb",
  "galax-mcp",

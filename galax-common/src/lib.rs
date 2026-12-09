@@ -6,7 +6,6 @@ pub mod plugin;
 pub mod predicates;
 pub mod route;
 pub mod service;
-pub mod store;
 pub mod timeout;
 pub mod upstream;
 pub mod url_util;
@@ -14,10 +13,11 @@ pub mod url_util;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use config::{
-    CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig, McpServiceConfig,
-    OpenapiConfig, OpenapiLocation, UserDefinition, UserRole, is_valid_username,
-    validate_certificate_entity, validate_discovery_source_entity, validate_domain_entity,
-    validate_mcp_entity, validate_route_entity, validate_service_entity, validate_services,
+    CertificateConfig, ConfigValidationError, DomainConfig, DynamicConfig, HttpsMode,
+    McpGlobalConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation, UserDefinition, UserRole,
+    is_valid_username, validate_certificate_entity, validate_discovery_source_entity,
+    validate_domain_entity, validate_mcp_entity, validate_route_entity, validate_service_entity,
+    validate_services,
 };
 pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
 pub use mcp::{
@@ -27,10 +27,6 @@ pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec, matches_wildcard_suffix};
 pub use route::RouteDefinition;
 pub use service::{HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig};
-pub use store::{
-    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, StoreError,
-    diff_configs,
-};
 pub use timeout::{TcpKeepaliveConfig, TimeoutConfig};
 pub use upstream::{UpstreamProtocol, UpstreamTarget};
 

@@ -10,9 +10,9 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 
+use super::error::ConfigValidationError;
 use super::models::{CertificateConfig, DomainConfig, DynamicConfig, UserDefinition, UserRole};
 use crate::plugin::PluginDefinition;
-use crate::store::StoreError;
 
 pub use discovery::validate_discovery_source_entity;
 pub use mcp::{
@@ -21,11 +21,11 @@ pub use mcp::{
 pub use route::validate_route_entity;
 pub use service::{validate_service_entity, validate_services};
 
-/// 构造统一的 [`StoreError::Validation`] 错误并包装为 [`anyhow::Error`]，
-/// 确保所有配置存储后端及控制台接口可通过 `downcast_ref::<StoreError>()` 识别为 HTTP 400。
+/// 构造统一的 [`ConfigValidationError`] 并包装为 [`anyhow::Error`]，
+/// 存储层在持久化边界再映射为可对外暴露的领域错误。
 #[inline]
 pub(super) fn validation_err(msg: impl Into<String>) -> anyhow::Error {
-    StoreError::Validation(msg.into()).into()
+    ConfigValidationError::new(msg).into()
 }
 
 impl DynamicConfig {
@@ -34,7 +34,7 @@ impl DynamicConfig {
     /// 由各配置后端的 `ConfigStore::modify_all` 实现在闭包执行后、持久化前调用一次。
     ///
     /// # Errors
-    /// 当任意实体级或跨实体规则校验失败时返回包装了 [`StoreError::Validation`] 的错误。
+    /// 当任意实体级或跨实体规则校验失败时返回包装了 [`ConfigValidationError`] 的错误。
     pub fn validate(&self) -> Result<()> {
         route::validate_routes(&self.routes)?;
         validate_plugins("全局", &self.global_plugins)?;

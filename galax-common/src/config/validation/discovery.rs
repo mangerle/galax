@@ -22,7 +22,7 @@ pub(super) fn validate_discovery_sources(sources: &[DiscoveryConfig]) -> Result<
 /// `Dns.ip_version` 已在反序列化阶段通过 [`crate::IpVersion`] 强类型约束。
 ///
 /// # Errors
-/// 当发现源 id 或关键配置字段为空时返回 [`crate::StoreError::Validation`]。
+/// 当发现源 id 或关键配置字段为空时返回 [`crate::config::ConfigValidationError`]。
 pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> Result<()> {
     let id = src.id();
     if id.trim().is_empty() {

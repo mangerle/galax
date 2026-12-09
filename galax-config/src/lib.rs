@@ -26,5 +26,5 @@ pub use startup::{
 };
 pub use store::{
     ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, FileConfigStore,
-    MysqlConfigStore, NacosConfigStore, diff_configs,
+    MysqlConfigStore, NacosConfigStore, StoreError, diff_configs,
 };

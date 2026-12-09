@@ -4,7 +4,8 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 
-use galax_common::{ChangeMask, DiscoveryDiff, DynamicConfig, HealthCheckConfig, LbPolicy};
+use galax_common::{DynamicConfig, HealthCheckConfig, LbPolicy};
+use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_discovery::build_discovery_client_from_config;
 use galax_router::{RouteRegistry, UpstreamTarget};
 

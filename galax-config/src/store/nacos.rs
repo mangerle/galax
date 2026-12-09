@@ -11,7 +11,7 @@ use nacos_sdk::api::props::ClientProps;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use galax_common::store::{
+use crate::store::{
     ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, StoreError,
     diff_configs,
 };
@@ -276,7 +276,7 @@ impl ConfigStore for NacosConfigStore {
         .await
         .context("读取配置任务 join 失败")??;
         modify(&mut config)?;
-        config.validate()?;
+        crate::store::validate_dynamic_config(&config)?;
         let new_content = tokio::task::spawn_blocking(move || {
             serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")
         })

@@ -28,7 +28,7 @@ fn validate_wildcard_placement(pattern: &str) -> bool {
 /// 实体级校验子集:路由 id、uri 非空、目标协议合法、path 断言非空且通配符位置合法、插件名非空。
 ///
 /// # Errors
-/// 当路由 ID 为空、URI 格式非法、未配置有效路径断言、包含非末尾裸通配符或存在空插件名时返回 [`crate::StoreError::Validation`]。
+/// 当路由 ID 为空、URI 格式非法、未配置有效路径断言、包含非末尾裸通配符或存在空插件名时返回 [`crate::config::ConfigValidationError`]。
 pub fn validate_route_entity(route: &RouteDefinition) -> Result<()> {
     if route.id.trim().is_empty() {
         return Err(validation_err("存在空路由 id,路由 id 必须非空"));

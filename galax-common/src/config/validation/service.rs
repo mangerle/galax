@@ -11,7 +11,7 @@ use crate::service::{HealthCheckType, ServiceConfig};
 /// [`HealthCheckType`] 强类型保证，此处聚焦服务名格式、健康检查数值边界与超时参数。
 ///
 /// # Errors
-/// 当服务名非法、健康检查周期/超时/阈值不为正数或 HTTP 路径非法时返回 [`crate::StoreError::Validation`]。
+/// 当服务名非法、健康检查周期/超时/阈值不为正数或 HTTP 路径非法时返回 [`crate::config::ConfigValidationError`]。
 pub fn validate_service_entity(name: &str, service: &ServiceConfig) -> Result<()> {
     if name.trim().is_empty() {
         return Err(validation_err("服务名不能为空"));
@@ -92,7 +92,7 @@ pub fn validate_service_entity(name: &str, service: &ServiceConfig) -> Result<()
 /// 跨实体校验服务配置集合。
 ///
 /// # Errors
-/// 任意服务配置校验失败时返回 [`crate::StoreError::Validation`]。
+/// 任意服务配置校验失败时返回 [`crate::config::ConfigValidationError`]。
 pub fn validate_services(services: &BTreeMap<String, ServiceConfig>) -> Result<()> {
     for (name, svc) in services {
         validate_service_entity(name, svc)?;

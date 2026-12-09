@@ -1,3 +1,4 @@
+pub mod contracts;
 pub mod file;
 pub mod mysql;
 pub mod nacos;
@@ -7,8 +8,9 @@ pub use mysql::MysqlConfigStore;
 pub use nacos::NacosConfigStore;
 
 use crate::startup::DynamicConfigSpec;
-pub use galax_common::store::{
-    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, diff_configs,
+pub use contracts::{
+    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, StoreError,
+    diff_configs, map_validation_error, validate_dynamic_config,
 };
 use std::sync::Arc;
 
