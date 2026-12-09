@@ -12,8 +12,8 @@ fn default_200_status() -> Vec<u16> {
     vec![200]
 }
 
-fn default_2mb() -> usize {
-    2 * 1024 * 1024 // 默认 2MB
+fn default_512kb() -> usize {
+    512 * 1024 // 默认 512KB，防止超大 JSON 在同步 response_body_filter 中阻塞工作线程
 }
 
 /// 响应体转换失败时的容错策略 (BUG-5, 问题 16)
@@ -34,8 +34,8 @@ pub struct ResponseTransformConfig {
     /// 触发转换的 HTTP 响应状态码列表，默认 [200]
     #[serde(default = "default_200_status")]
     pub status_codes: Vec<u16>,
-    /// 响应体最大处理大小（字节），超过则截断停止转换，默认 2MB
-    #[serde(default = "default_2mb")]
+    /// 响应体最大处理大小（字节），超过则截断停止转换，默认 512KB
+    #[serde(default = "default_512kb")]
     pub max_body_size: usize,
     /// 解析或序列化失败时的容错策略：Passthrough（透传原始响应）或 Block500（阻断响应体防止敏感数据泄露 BUG-5）
     #[serde(default)]

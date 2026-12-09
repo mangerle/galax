@@ -1,6 +1,4 @@
 use super::*;
-use flate2::read::GzDecoder;
-use std::io::Read;
 
 #[test]
 fn test_compression_config_deserialization() {
@@ -50,22 +48,10 @@ fn test_algorithm_negotiation() {
 }
 
 #[test]
-fn test_gzip_compression_roundtrip() {
-    let mut compressor = StreamCompressor::new(CompressionAlgo::Gzip, 6).unwrap();
-    let original_data = b"Hello Galax API Gateway! High-performance compression testing.";
-
-    let mut compressed = compressor.write_chunk(original_data).unwrap();
-    let finish = compressor.finish().unwrap();
-    compressed.extend_from_slice(&finish);
-
-    assert!(!compressed.is_empty());
-
-    // 解压验证
-    let mut decoder = GzDecoder::new(&compressed[..]);
-    let mut decompressed = Vec::new();
-    decoder.read_to_end(&mut decompressed).unwrap();
-
-    assert_eq!(decompressed, original_data);
+fn test_pingora_algo_mapping() {
+    assert_eq!(CompressionAlgo::Gzip.to_pingora_algo(), Algorithm::Gzip);
+    assert_eq!(CompressionAlgo::Brotli.to_pingora_algo(), Algorithm::Brotli);
+    assert_eq!(CompressionAlgo::Zstd.to_pingora_algo(), Algorithm::Zstd);
 }
 
 #[tokio::test]
