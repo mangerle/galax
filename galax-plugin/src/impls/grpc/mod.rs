@@ -103,7 +103,7 @@ impl GatewayPlugin for GrpcGovernancePlugin {
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         if let Some(grpc_status) = self.extract_grpc_status(&upstream_response.headers, ctx) {
             if self.status_mapping && grpc_status != GrpcStatusCode::Ok {
                 let http_code = grpc_status.to_http_status();
@@ -135,7 +135,7 @@ impl GatewayPlugin for GrpcGovernancePlugin {
         _body: &mut Option<bytes::Bytes>,
         _end_of_stream: bool,
         _ctx: &mut PluginCtx,
-    ) -> anyhow::Result<PluginAction> {
+    ) -> crate::PluginResult<PluginAction> {
         Ok(PluginAction::Continue)
     }
 
@@ -162,11 +162,11 @@ impl GatewayPlugin for GrpcGovernancePlugin {
 impl GatewayPluginWithConfig for GrpcGovernancePlugin {
     type Config = GrpcGovernanceConfig;
 
-    fn validate_config(_config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(_config: Self::Config) -> crate::PluginResult<()> {
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(GrpcGovernancePlugin::new(config)?))
     }
 }

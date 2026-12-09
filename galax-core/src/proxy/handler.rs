@@ -331,7 +331,10 @@ impl RouteProtocolHandler {
                         break;
                     }
                     Err(err) => {
-                        found = Some(BodyAbort::Error { idx, err });
+                        found = Some(BodyAbort::Error {
+                            idx,
+                            err: err.into(),
+                        });
                         break;
                     }
                 }

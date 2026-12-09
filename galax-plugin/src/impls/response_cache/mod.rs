@@ -154,7 +154,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             | PluginPhases::RESPONSE_BODY_FILTER
     }
 
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
         let val = match args {
             Some(serde_json::Value::Null) | None => serde_json::json!({}),
             Some(value) => value.clone(),
@@ -174,7 +174,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let runtime = self.runtime.load();
             let req_header = session.req_header();
             let method = req_header.method.as_str();
@@ -351,7 +351,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         let runtime = self.runtime.load();
         // 注入 X-Cache: MISS 响应头
         let _ = upstream_response.insert_header("X-Cache", "MISS");
@@ -496,7 +496,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut PluginCtx,
-    ) -> anyhow::Result<PluginAction> {
+    ) -> crate::PluginResult<PluginAction> {
         let Some(state) = ctx.get_state_mut::<PendingCacheState>() else {
             return Ok(PluginAction::Continue);
         };
@@ -540,11 +540,11 @@ impl GatewayPlugin for ResponseCachePlugin {
 impl GatewayPluginWithConfig for ResponseCachePlugin {
     type Config = ResponseCacheConfig;
 
-    fn validate_config(_config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(_config: Self::Config) -> crate::PluginResult<()> {
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

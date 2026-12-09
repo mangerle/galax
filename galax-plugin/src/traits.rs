@@ -5,39 +5,134 @@ use pingora::proxy::Session;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use thiserror::Error;
 
 use crate::context::PluginCtx;
 use crate::runtime::PluginBuildContext;
 
+/// 插件领域错误。
+///
+/// 公开 API 只暴露本类型，插件内部仍可使用 `anyhow` 组织实现细节；在边界处通过
+/// [`PluginError::from_anyhow`] 补充插件名和操作阶段，避免调用方依赖宽泛错误类型。
+#[derive(Debug, Error)]
+pub enum PluginError {
+    /// 配置引用了未注册的插件。
+    #[error("未知插件 [name={plugin}],请检查插件名拼写")]
+    UnknownPlugin { plugin: String },
+
+    /// 插件创建、校验或执行失败。
+    #[error("插件 [{plugin}] {operation} 失败: {details}")]
+    OperationFailed {
+        plugin: String,
+        operation: String,
+        details: String,
+    },
+}
+
+impl PluginError {
+    /// 补充发生错误的插件名。
+    pub(crate) fn with_plugin(mut self, plugin: impl Into<String>) -> Self {
+        match &mut self {
+            Self::UnknownPlugin {
+                plugin: current, ..
+            }
+            | Self::OperationFailed {
+                plugin: current, ..
+            } => *current = plugin.into(),
+        }
+        self
+    }
+
+    /// 补充插件错误发生的操作阶段。
+    pub(crate) fn with_operation(mut self, operation: impl Into<String>) -> Self {
+        if let Self::OperationFailed {
+            operation: current, ..
+        } = &mut self
+        {
+            *current = operation.into();
+        }
+        self
+    }
+
+    /// 使用插件名、操作阶段和底层错误构造领域错误。
+    pub fn from_anyhow(
+        plugin: impl Into<String>,
+        operation: impl Into<String>,
+        error: anyhow::Error,
+    ) -> Self {
+        Self::OperationFailed {
+            plugin: plugin.into(),
+            operation: operation.into(),
+            details: format!("{error:#}"),
+        }
+    }
+}
+
+impl From<anyhow::Error> for PluginError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::from_anyhow("未知插件", "执行", error)
+    }
+}
+
+macro_rules! impl_plugin_error_from {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl From<$ty> for PluginError {
+                fn from(error: $ty) -> Self {
+                    Self::from_anyhow("未知插件", "执行", anyhow::Error::new(error))
+                }
+            }
+        )+
+    };
+}
+
+impl_plugin_error_from!(
+    serde_json::Error,
+    http::Error,
+    http::header::InvalidHeaderName,
+    http::header::InvalidHeaderValue,
+    std::io::Error,
+    regex::Error,
+    reqwest::Error,
+    jsonwebtoken::errors::Error,
+    url::ParseError,
+    uuid::Error,
+    tokio::task::JoinError,
+    Box<pingora::Error>,
+);
+
+/// 插件统一结果类型。
+pub type PluginResult<T> = Result<T, PluginError>;
+
 /// 异步插件钩子装箱 Future 类型。
-pub type BoxHookFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
+pub type BoxHookFuture<'a, T> = Pin<Box<dyn Future<Output = PluginResult<T>> + Send + 'a>>;
 
 /// 同步优先、按需异步的插件钩子返回值。
 ///
 /// 绝大多数纯内存插件可直接返回 [`HookOutput::Ready`]，彻底避免每请求 `Box::pin` 堆分配；
 /// 仅在确实需要挂起 `.await`（如人工延迟、线程池卸载）时返回 [`HookOutput::Pending`]。
 pub enum HookOutput<'a, T> {
-    Ready(anyhow::Result<T>),
+    Ready(PluginResult<T>),
     Pending(BoxHookFuture<'a, T>),
 }
 
 impl<'a, T> HookOutput<'a, T> {
     #[inline]
-    pub fn ready(res: anyhow::Result<T>) -> Self {
+    pub fn ready(res: PluginResult<T>) -> Self {
         Self::Ready(res)
     }
 
     #[inline]
     pub fn pending<F>(fut: F) -> Self
     where
-        F: Future<Output = anyhow::Result<T>> + Send + 'a,
+        F: Future<Output = PluginResult<T>> + Send + 'a,
     {
         Self::Pending(Box::pin(fut))
     }
 
     /// 消费并解析钩子结果（同步分支零轮询开销）。
     #[inline]
-    pub async fn resolve(self) -> anyhow::Result<T> {
+    pub async fn resolve(self) -> PluginResult<T> {
         match self {
             Self::Ready(res) => res,
             Self::Pending(fut) => fut.await,
@@ -208,7 +303,7 @@ pub trait GatewayPlugin: Send + Sync {
     }
 
     /// 尝试原位热更新插件配置（有状态插件如熔断器/限流器可覆写以保留运行时统计）。
-    fn try_reconfigure(&self, _args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+    fn try_reconfigure(&self, _args: Option<&serde_json::Value>) -> PluginResult<bool> {
         Ok(false)
     }
 
@@ -238,7 +333,7 @@ pub trait GatewayPlugin: Send + Sync {
         _session: &mut Session,
         _candidates: &mut PeerCandidates<'_>,
         _ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> PluginResult<()> {
         Ok(())
     }
 
@@ -248,7 +343,7 @@ pub trait GatewayPlugin: Send + Sync {
         _session: &mut Session,
         _upstream_response: &mut ResponseHeader,
         _ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> PluginResult<()> {
         Ok(())
     }
 
@@ -259,12 +354,12 @@ pub trait GatewayPlugin: Send + Sync {
         _body: &mut Option<Bytes>,
         _end_of_stream: bool,
         _ctx: &mut PluginCtx,
-    ) -> anyhow::Result<PluginAction> {
+    ) -> PluginResult<PluginAction> {
         Ok(PluginAction::Continue)
     }
 
     /// 6. 代理异常阶段通知（洋葱模型逆序退栈）。
-    fn on_proxy_error(&self, _ctx: &mut PluginCtx) -> anyhow::Result<()> {
+    fn on_proxy_error(&self, _ctx: &mut PluginCtx) -> PluginResult<()> {
         Ok(())
     }
 
@@ -278,12 +373,12 @@ pub trait PluginCreator: Send + Sync {
     fn plugin_name(&self) -> &'static str;
 
     /// 纯配置校验（仅反序列化与规则检查，禁止启动后台任务或执行网络/IO 副作用）。
-    fn validate(&self, args: Option<&serde_json::Value>) -> anyhow::Result<()> {
+    fn validate(&self, args: Option<&serde_json::Value>) -> PluginResult<()> {
         self.create(args).map(|_| ())
     }
 
     /// 根据配置参数实例化插件对象。
-    fn create(&self, args: Option<&serde_json::Value>) -> anyhow::Result<Arc<dyn GatewayPlugin>>;
+    fn create(&self, args: Option<&serde_json::Value>) -> PluginResult<Arc<dyn GatewayPlugin>>;
 }
 
 /// 具有强类型配置的插件特征。
@@ -295,7 +390,7 @@ pub trait GatewayPluginWithConfig: GatewayPlugin {
     ///
     /// 默认实现不实例化插件，避免预检触发缓存、线程、网络客户端等真实副作用；
     /// 具有语义约束的插件必须显式覆写并只做解析与规则检查。
-    fn validate_config(config: Self::Config) -> anyhow::Result<()>
+    fn validate_config(config: Self::Config) -> PluginResult<()>
     where
         Self: Sized,
     {
@@ -304,7 +399,7 @@ pub trait GatewayPluginWithConfig: GatewayPlugin {
     }
 
     /// 基于强类型配置创建插件实例。
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>>
+    fn create_with_config(config: Self::Config) -> PluginResult<Arc<dyn GatewayPlugin>>
     where
         Self: Sized;
 }
@@ -326,7 +421,7 @@ impl<F> AutoPluginCreator<F> {
     fn parse_config(
         &self,
         args: Option<&serde_json::Value>,
-    ) -> anyhow::Result<<F as GatewayPluginWithConfig>::Config>
+    ) -> PluginResult<<F as GatewayPluginWithConfig>::Config>
     where
         F: GatewayPluginWithConfig,
     {
@@ -334,8 +429,13 @@ impl<F> AutoPluginCreator<F> {
             Some(serde_json::Value::Null) | None => serde_json::json!({}),
             Some(v) => v.clone(),
         };
-        serde_json::from_value(val)
-            .map_err(|e| anyhow::anyhow!("插件 [{}] 的配置解析失败: {}", self.name, e))
+        serde_json::from_value(val).map_err(|error| {
+            PluginError::from_anyhow(
+                self.name,
+                "解析配置",
+                anyhow::anyhow!("插件配置解析失败: {error}"),
+            )
+        })
     }
 }
 
@@ -347,14 +447,16 @@ where
         self.name
     }
 
-    fn validate(&self, args: Option<&serde_json::Value>) -> anyhow::Result<()> {
+    fn validate(&self, args: Option<&serde_json::Value>) -> PluginResult<()> {
         let config = self.parse_config(args)?;
         F::validate_config(config)
+            .map_err(|error| error.with_plugin(self.name).with_operation("校验配置"))
     }
 
-    fn create(&self, args: Option<&serde_json::Value>) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create(&self, args: Option<&serde_json::Value>) -> PluginResult<Arc<dyn GatewayPlugin>> {
         let config = self.parse_config(args)?;
         F::create_with_config(config)
+            .map_err(|error| error.with_plugin(self.name).with_operation("创建"))
     }
 }
 

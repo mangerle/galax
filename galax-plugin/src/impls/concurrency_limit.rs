@@ -164,7 +164,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING
     }
 
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
         let val = match args {
             Some(serde_json::Value::Null) | None => serde_json::json!({}),
             Some(v) => v.clone(),
@@ -195,7 +195,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let (counter, ip_info) = match self.key_type {
                 ConcurrencyKeyType::Global => (self.global_counter.clone(), None),
                 ConcurrencyKeyType::Ip => {
@@ -276,11 +276,11 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
 impl GatewayPluginWithConfig for ConcurrencyLimitPlugin {
     type Config = ConcurrencyLimitConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        Self::validate_config_fields(&config)
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

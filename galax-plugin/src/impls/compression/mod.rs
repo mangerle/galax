@@ -92,7 +92,7 @@ pub struct CompressionPlugin {
 impl CompressionPlugin {
     pub fn new(config: CompressionConfig) -> anyhow::Result<Self> {
         if config.algorithms.is_empty() {
-            anyhow::bail!("algorithms 列表不能为空");
+            return Err(anyhow::anyhow!("algorithms 列表不能为空"));
         }
 
         Ok(Self {
@@ -182,7 +182,7 @@ impl GatewayPlugin for CompressionPlugin {
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
         _ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         let chosen = if self.should_compress(session, upstream_response) {
             let accept_encoding = session
                 .req_header()
@@ -250,14 +250,14 @@ impl CompressionPlugin {
 impl GatewayPluginWithConfig for CompressionPlugin {
     type Config = CompressionConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         if config.algorithms.is_empty() {
-            anyhow::bail!("algorithms 列表不能为空");
+            return Err(anyhow::anyhow!("algorithms 列表不能为空").into());
         }
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

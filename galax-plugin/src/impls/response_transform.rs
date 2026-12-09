@@ -97,7 +97,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         let status = upstream_response.status.as_u16();
 
         // 1. 检查状态码是否在白名单中
@@ -167,7 +167,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut PluginCtx,
-    ) -> anyhow::Result<PluginAction> {
+    ) -> crate::PluginResult<PluginAction> {
         let Some(state) = ctx.get_state_mut::<ResponseTransformState>() else {
             return Ok(PluginAction::Continue);
         };
@@ -288,21 +288,22 @@ impl GatewayPlugin for ResponseTransformPlugin {
 impl GatewayPluginWithConfig for ResponseTransformPlugin {
     type Config = ResponseTransformConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         if config.max_body_size == 0 {
-            anyhow::bail!("max_body_size 不能为 0");
+            return Err(anyhow::anyhow!("max_body_size 不能为 0").into());
         }
         if config.max_body_size > MAX_SYNC_BODY_SIZE {
-            anyhow::bail!(
+            return Err(anyhow::anyhow!(
                 "ResponseTransform max_body_size({} 字节) 超过同步转换硬上限 {} 字节",
                 config.max_body_size,
                 MAX_SYNC_BODY_SIZE
-            );
+            )
+            .into());
         }
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

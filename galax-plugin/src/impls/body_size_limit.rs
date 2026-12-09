@@ -73,7 +73,7 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         session: &'a mut Session,
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             // 有 Content-Length 时预判早拦(413);chunked 在 request_body_filter 流式累计
             if let Some(max) = self.max_request_size {
                 let content_length = session
@@ -108,7 +108,7 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         _end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             if let Some(max) = self.max_request_size {
                 let total = match body {
                     Some(b) => accumulate_body_bytes(ctx, true, b.len()),
@@ -139,7 +139,7 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         body: &mut Option<Bytes>,
         _end_of_stream: bool,
         ctx: &mut PluginCtx,
-    ) -> anyhow::Result<PluginAction> {
+    ) -> crate::PluginResult<PluginAction> {
         if let Some(max) = self.max_response_size {
             let total = match body {
                 Some(b) => accumulate_body_bytes(ctx, false, b.len()),
@@ -184,11 +184,11 @@ pub struct BodySizeLimitConfig {
 impl GatewayPluginWithConfig for BodySizeLimitPlugin {
     type Config = BodySizeLimitConfig;
 
-    fn validate_config(_config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(_config: Self::Config) -> crate::PluginResult<()> {
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(BodySizeLimitPlugin::new(
             config.max_request_size,
             config.max_response_size,

@@ -1,6 +1,5 @@
 use crate::runtime::PluginBuildContext;
-use crate::traits::{GatewayPlugin, PluginCreator};
-use anyhow::Context;
+use crate::traits::{GatewayPlugin, PluginCreator, PluginError, PluginResult};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -57,7 +56,7 @@ impl PluginRegistry {
     pub fn create(
         &self,
         def: &galax_common::PluginDefinition,
-    ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    ) -> PluginResult<Arc<dyn GatewayPlugin>> {
         self.create_with_context(def, &PluginBuildContext::default())
     }
 
@@ -66,18 +65,20 @@ impl PluginRegistry {
         &self,
         def: &galax_common::PluginDefinition,
         context: &PluginBuildContext,
-    ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    ) -> PluginResult<Arc<dyn GatewayPlugin>> {
         let name = &def.name;
         let args = def.args.as_ref();
 
-        let creator = self
-            .creators
-            .get(name)
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("未知插件 [name={}],请检查插件名拼写", name))?;
+        let creator =
+            self.creators
+                .get(name)
+                .copied()
+                .ok_or_else(|| PluginError::UnknownPlugin {
+                    plugin: name.clone(),
+                })?;
         let plugin = creator
             .create(args)
-            .with_context(|| format!("构建插件 [name={}] 失败", name))?;
+            .map_err(|error| error.with_plugin(name).with_operation("创建"))?;
         plugin.attach_build_context(context);
         Ok(plugin)
     }
@@ -86,14 +87,18 @@ impl PluginRegistry {
     ///
     /// 供控制台在保存前预检:把「保存成功但运行期构建失败静默跳过」的隐蔽失败
     /// 提前为「保存即报错」,用户当场看到缺失字段等具体原因。
-    pub fn validate(&self, def: &galax_common::PluginDefinition) -> anyhow::Result<()> {
+    pub fn validate(&self, def: &galax_common::PluginDefinition) -> PluginResult<()> {
         let name = &def.name;
-        let creator = self
-            .creators
-            .get(name)
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("未知插件 [name={}],请检查插件名拼写", name))?;
-        creator.validate(def.args.as_ref())
+        let creator =
+            self.creators
+                .get(name)
+                .copied()
+                .ok_or_else(|| PluginError::UnknownPlugin {
+                    plugin: name.clone(),
+                })?;
+        creator
+            .validate(def.args.as_ref())
+            .map_err(|error| error.with_plugin(name).with_operation("校验配置"))
     }
 }
 
@@ -109,9 +114,7 @@ pub(crate) fn registry() -> &'static PluginRegistry {
 }
 
 /// 插件工厂统一入口。外部通过该入口无感实现动态插件创建。
-pub fn create_plugin(
-    def: &galax_common::PluginDefinition,
-) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+pub fn create_plugin(def: &galax_common::PluginDefinition) -> PluginResult<Arc<dyn GatewayPlugin>> {
     registry().create(def)
 }
 
@@ -119,12 +122,12 @@ pub fn create_plugin(
 pub fn create_plugin_with_context(
     def: &galax_common::PluginDefinition,
     context: &PluginBuildContext,
-) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+) -> PluginResult<Arc<dyn GatewayPlugin>> {
     registry().create_with_context(def, context)
 }
 
 /// 插件配置保存前预检入口(见 [`PluginRegistry::validate`])。
-pub fn validate_plugin(def: &galax_common::PluginDefinition) -> anyhow::Result<()> {
+pub fn validate_plugin(def: &galax_common::PluginDefinition) -> PluginResult<()> {
     registry().validate(def)
 }
 
@@ -157,7 +160,7 @@ mod tests {
         fn create(
             &self,
             _args: Option<&serde_json::Value>,
-        ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        ) -> PluginResult<Arc<dyn GatewayPlugin>> {
             Ok(Arc::new(DummyPlugin("Dummy")) as Arc<dyn GatewayPlugin>)
         }
     }
@@ -171,8 +174,8 @@ mod tests {
         fn create(
             &self,
             _args: Option<&serde_json::Value>,
-        ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
-            anyhow::bail!("故意失败")
+        ) -> PluginResult<Arc<dyn GatewayPlugin>> {
+            Err(anyhow::anyhow!("故意失败").into())
         }
     }
 
@@ -195,10 +198,10 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("未知插件应构建失败"),
         };
-        assert!(
-            format!("{err:?}").contains("未知插件"),
-            "期望提示未知插件,实际: {err:?}"
-        );
+        assert!(matches!(
+            err,
+            PluginError::UnknownPlugin { plugin } if plugin == "NonExistentPlugin"
+        ));
     }
 
     #[test]
@@ -242,10 +245,10 @@ mod tests {
     fn validate_rejects_unknown_plugin() {
         let reg = PluginRegistry::new();
         let err = reg.validate(&def("NonExistentPlugin")).unwrap_err();
-        assert!(
-            format!("{err:?}").contains("未知插件"),
-            "期望提示未知插件,实际: {err:?}"
-        );
+        assert!(matches!(
+            err,
+            PluginError::UnknownPlugin { plugin } if plugin == "NonExistentPlugin"
+        ));
     }
 
     #[test]

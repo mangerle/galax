@@ -213,7 +213,7 @@ impl GatewayPlugin for FaultInjectionPlugin {
                 || (a.percentage > 0.0 && rand::thread_rng().gen_range(0.0..100.0) < a.percentage)
         });
 
-        let build_abort = |abort: &AbortFaultConfig| -> anyhow::Result<PluginAction> {
+        let build_abort = |abort: &AbortFaultConfig| -> crate::PluginResult<PluginAction> {
             let message = abort.body.as_deref().unwrap_or("Fault Injected by Gateway");
             let headers = vec![("X-Fault-Injected".to_string(), "abort".to_string())];
 
@@ -274,11 +274,11 @@ impl GatewayPlugin for FaultInjectionPlugin {
 impl GatewayPluginWithConfig for FaultInjectionPlugin {
     type Config = FaultInjectionConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        Self::validate_config_fields(&config)
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

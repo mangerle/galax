@@ -72,12 +72,12 @@ fn validate_redirect_config(config: &RedirectConfig) -> anyhow::Result<u16> {
 impl GatewayPluginWithConfig for RedirectPlugin {
     type Config = RedirectConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         let _ = validate_redirect_config(&config)?;
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         let status = validate_redirect_config(&config)?;
         Ok(Arc::new(RedirectPlugin::new(status, config.location)))
     }

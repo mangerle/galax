@@ -332,7 +332,13 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                             decompress_bytes(algo, &compressed_bytes, max_size, max_ratio)
                         })
                         .await
-                        .map_err(|e| anyhow::anyhow!("解压阻塞任务 join 失败: {e}"))?;
+                        .map_err(|error| {
+                            crate::PluginError::from_anyhow(
+                                "RequestDecompression",
+                                "等待解压阻塞任务",
+                                anyhow::Error::new(error),
+                            )
+                        })?;
 
                         match decompressed_res {
                             Ok(decompressed) => {
@@ -389,11 +395,11 @@ impl GatewayPlugin for RequestDecompressionPlugin {
 impl GatewayPluginWithConfig for RequestDecompressionPlugin {
     type Config = RequestDecompressionConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        Self::validate_config_fields(&config)
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

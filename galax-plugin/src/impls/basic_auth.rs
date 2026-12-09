@@ -228,7 +228,7 @@ impl GatewayPlugin for BasicAuthPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let (username, client_id) = match self.authenticate(session) {
                 Some(res) => {
                     ctx.has_auth_credentials = true;
@@ -292,11 +292,11 @@ impl GatewayPlugin for BasicAuthPlugin {
 impl GatewayPluginWithConfig for BasicAuthPlugin {
     type Config = BasicAuthConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        Self::validate_config_fields(&config)
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

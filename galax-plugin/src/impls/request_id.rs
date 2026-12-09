@@ -68,7 +68,7 @@ impl GatewayPlugin for RequestIdPlugin {
         session: &'a mut Session,
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             // 1. 检查请求中是否已存在请求 ID（借用 &str 比对）
             let existing_id = session
                 .req_header()
@@ -103,7 +103,7 @@ impl GatewayPlugin for RequestIdPlugin {
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
         _ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         // 从请求头中读取 Request-ID(已由 request_filter 注入或沿用),
         // 注入到响应头供客户端关联日志与客服工单。
         if let Some(id) = session
@@ -131,7 +131,7 @@ pub struct RequestIdConfig {
 impl GatewayPluginWithConfig for RequestIdPlugin {
     type Config = RequestIdConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         let header_name = config
             .header_name
             .unwrap_or_else(|| "X-Request-ID".to_string());
@@ -139,7 +139,7 @@ impl GatewayPluginWithConfig for RequestIdPlugin {
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(RequestIdPlugin::new(
             config
                 .header_name

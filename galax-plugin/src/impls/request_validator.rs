@@ -168,7 +168,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let req_header = session.req_header();
 
             // 1. GET / HEAD / DELETE 等无 body 方法直接放行
@@ -314,12 +314,12 @@ impl GatewayPlugin for RequestValidatorPlugin {
 impl GatewayPluginWithConfig for RequestValidatorPlugin {
     type Config = RequestValidatorConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         let _ = Self::validate_and_compile_schema(&config)?;
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

@@ -203,7 +203,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let headers = &session.req_header().headers;
 
             // 1. 提取必填头:AppKey、签名、时间戳
@@ -368,7 +368,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             use sha2::Digest;
 
             let Some(state) = ctx.get_state_mut::<BodyDigestState>() else {
@@ -453,11 +453,11 @@ pub struct ApiSignatureConfig {
 impl GatewayPluginWithConfig for ApiSignaturePlugin {
     type Config = ApiSignatureConfig;
 
-    fn validate_config(_config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(_config: Self::Config) -> crate::PluginResult<()> {
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(ApiSignaturePlugin::new(
             config.clock_skew_seconds.unwrap_or(300),
             config.app_secrets,

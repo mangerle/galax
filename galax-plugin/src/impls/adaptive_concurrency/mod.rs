@@ -234,7 +234,7 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING
     }
 
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
         let val = match args {
             Some(serde_json::Value::Null) | None => serde_json::json!({}),
             Some(v) => v.clone(),
@@ -313,11 +313,13 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
 impl GatewayPluginWithConfig for AdaptiveConcurrencyPlugin {
     type Config = AdaptiveConcurrencyConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        validate_config_fields(&config).map(|_| ())
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        validate_config_fields(&config)
+            .map(|_| ())
+            .map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

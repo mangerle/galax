@@ -125,7 +125,7 @@ impl GatewayPlugin for CorsPlugin {
         session: &'a mut Session,
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let req_header = session.req_header();
             let method = req_header.method.as_str();
 
@@ -205,7 +205,7 @@ impl GatewayPlugin for CorsPlugin {
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
         _ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         let request_origin = session
             .req_header()
             .headers
@@ -299,11 +299,11 @@ fn validate_cors_config(config: &CorsConfig) -> anyhow::Result<()> {
 impl GatewayPluginWithConfig for CorsPlugin {
     type Config = CorsConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        validate_cors_config(&config)
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        validate_cors_config(&config).map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         validate_cors_config(&config)?;
         Ok(Arc::new(CorsPlugin::new(
             config.allow_origins,

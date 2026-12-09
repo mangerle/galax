@@ -333,7 +333,10 @@ impl ProxyEngine {
                         break;
                     }
                     Err(err) => {
-                        found = Some(HookAbort::Error { idx, err });
+                        found = Some(HookAbort::Error {
+                            idx,
+                            err: err.into(),
+                        });
                         break;
                     }
                 }

@@ -90,7 +90,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             | PluginPhases::LOGGING
     }
 
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
         let val = match args {
             Some(serde_json::Value::Null) | None => serde_json::json!({}),
             Some(v) => v.clone(),
@@ -124,7 +124,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         _session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let now = Instant::now();
             let view = self.view.load_full();
             let (allow, is_probe, probe_started_at) = match view.fast_decision(now) {
@@ -161,7 +161,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         })())
     }
 
-    fn on_proxy_error(&self, ctx: &mut PluginCtx) -> anyhow::Result<()> {
+    fn on_proxy_error(&self, ctx: &mut PluginCtx) -> crate::PluginResult<()> {
         let duration_ms = ctx
             .upstream_start
             .map(|t| t.elapsed().as_millis() as u64)
@@ -180,7 +180,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         let is_failure = upstream_response.status.is_server_error();
         let duration_ms = ctx
             .upstream_start
@@ -299,11 +299,13 @@ fn parse_circuit_breaker_params(
 impl GatewayPluginWithConfig for CircuitBreakerPlugin {
     type Config = CircuitBreakerConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        parse_circuit_breaker_params(config).map(|_| ())
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        parse_circuit_breaker_params(config)
+            .map(|_| ())
+            .map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         let params = parse_circuit_breaker_params(config)?;
         Ok(Arc::new(CircuitBreakerPlugin::new(params)))
     }

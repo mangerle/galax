@@ -39,6 +39,7 @@ zstd = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 sysinfo = { workspace = true }
+thiserror = { workspace = true }
 
 
 

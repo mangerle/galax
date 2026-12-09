@@ -76,7 +76,7 @@ impl GatewayPlugin for CanarySplitPlugin {
         _session: &mut Session,
         candidates: &mut PeerCandidates<'_>,
         _ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         self.split(candidates);
         Ok(())
     }
@@ -194,11 +194,11 @@ impl CanarySplitPlugin {
 impl GatewayPluginWithConfig for CanarySplitPlugin {
     type Config = CanarySplitConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        Self::validate_config_fields(&config)
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

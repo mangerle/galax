@@ -325,7 +325,7 @@ impl GatewayPlugin for TrafficMirrorPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             // 1. WebSocket 请求不镜像（握手后为双向流，单向镜像无意义）
             if ctx.is_websocket {
                 return Ok(PluginAction::Continue);
@@ -409,7 +409,7 @@ impl GatewayPlugin for TrafficMirrorPlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let Some(state) = ctx.get_state_mut::<MirrorPendingState>() else {
                 return Ok(PluginAction::Continue);
             };
@@ -451,21 +451,22 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 impl GatewayPluginWithConfig for TrafficMirrorPlugin {
     type Config = TrafficMirrorConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         parse_mirror_target(&config.target)?;
         if !(0.0..=1.0).contains(&config.sample_rate) {
-            anyhow::bail!(
+            return Err(anyhow::anyhow!(
                 "镜像采样率 sample_rate 必须落在 [0.0, 1.0] 区间内, 当前: {}",
                 config.sample_rate
-            );
+            )
+            .into());
         }
         if config.body_limit == 0 {
-            anyhow::bail!("body_limit 不能为 0");
+            return Err(anyhow::anyhow!("body_limit 不能为 0").into());
         }
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

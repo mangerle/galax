@@ -141,7 +141,7 @@ impl GatewayPlugin for DebugHeadersPlugin {
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         let Some(state) = ctx.get_state::<DebugState>() else {
             return Ok(());
         };
@@ -187,11 +187,11 @@ impl GatewayPlugin for DebugHeadersPlugin {
 impl GatewayPluginWithConfig for DebugHeadersPlugin {
     type Config = DebugHeadersConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        Self::validate_config_fields(&config)
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

@@ -262,7 +262,7 @@ impl GatewayPlugin for TrafficRoutingPlugin {
         _session: &mut Session,
         candidates: &mut PeerCandidates<'_>,
         ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         let active_tag = ctx
             .get_state::<TrafficRoutingState>()
             .map(|s| s.active_tag.as_str())
@@ -319,12 +319,12 @@ fn instance_matches_tag(
 impl GatewayPluginWithConfig for TrafficRoutingPlugin {
     type Config = TrafficRoutingConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         let _ = Self::validate_and_parse_headers(&config)?;
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(TrafficRoutingPlugin::new(config)?))
     }
 }

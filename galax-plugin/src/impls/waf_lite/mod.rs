@@ -310,7 +310,7 @@ impl GatewayPlugin for WafLitePlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let req_header = session.req_header();
 
             // 1. 扫描 URI 路径(原始 + 快速判定 URL 解码输入规范化，防御 %2e%2e 等编码绕过)
@@ -412,22 +412,26 @@ impl GatewayPlugin for WafLitePlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready(self.process_body_chunk(body, end_of_stream, ctx))
+        HookOutput::Ready(
+            self.process_body_chunk(body, end_of_stream, ctx)
+                .map_err(crate::PluginError::from),
+        )
     }
 }
 
 impl GatewayPluginWithConfig for WafLitePlugin {
     type Config = WafLiteConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         if !(200..=599).contains(&config.reject_status) {
-            anyhow::bail!(
+            return Err(anyhow::anyhow!(
                 "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
                 config.reject_status
-            );
+            )
+            .into());
         }
         if config.body_limit == 0 {
-            anyhow::bail!("body_limit 不能为 0");
+            return Err(anyhow::anyhow!("body_limit 不能为 0").into());
         }
         let patterns: Vec<&str> = config.rules.iter().map(|rule| rule.pattern()).collect();
         RegexSet::new(&patterns)
@@ -435,7 +439,7 @@ impl GatewayPluginWithConfig for WafLitePlugin {
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

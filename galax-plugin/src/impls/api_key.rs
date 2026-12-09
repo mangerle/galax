@@ -278,7 +278,7 @@ impl GatewayPlugin for ApiKeyPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let (client_id, source) = match self.authenticate(session) {
                 AuthResult::Success { client_id, source } => {
                     ctx.has_auth_credentials = true;
@@ -348,11 +348,11 @@ impl GatewayPlugin for ApiKeyPlugin {
 impl GatewayPluginWithConfig for ApiKeyPlugin {
     type Config = ApiKeyConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        Self::validate_config_fields(&config)
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

@@ -116,7 +116,7 @@ impl GatewayPlugin for IpRestrictionPlugin {
         session: &'a mut Session,
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             // 共享实现(与 rate_limit 的 KeySpec::Ip 同口径,见 impls/client_ip.rs):
             // 仅显式开启信任时读取代理头(X-Forwarded-For 首个 IP / X-Real-IP),
             // 否则取 TCP 直连地址,客户端无法伪造绕过。
@@ -232,12 +232,12 @@ fn parse_ip_lists(config: &IpRestrictionConfig) -> anyhow::Result<ParsedIpLists>
 impl GatewayPluginWithConfig for IpRestrictionPlugin {
     type Config = IpRestrictionConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         let _ = parse_ip_lists(&config)?;
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         let (allow_list, deny_list) = parse_ip_lists(&config)?;
 
         Ok(Arc::new(IpRestrictionPlugin::new(

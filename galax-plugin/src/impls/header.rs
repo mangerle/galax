@@ -83,7 +83,7 @@ impl GatewayPlugin for HeaderPlugin {
         session: &'a mut Session,
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             for rule in &self.rules {
                 if rule.target == HeaderTarget::Request {
                     let req_header = session.req_header_mut();
@@ -119,7 +119,7 @@ impl GatewayPlugin for HeaderPlugin {
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
         _ctx: &mut PluginCtx,
-    ) -> anyhow::Result<()> {
+    ) -> crate::PluginResult<()> {
         let _ = session;
         for rule in &self.rules {
             if rule.target == HeaderTarget::Response {
@@ -164,14 +164,14 @@ pub struct HeaderConfig {
 impl GatewayPluginWithConfig for HeaderPlugin {
     type Config = HeaderConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         let _ = HeaderPlugin::compile_rules(&config.rules)?;
         Ok(())
     }
 
     fn create_with_config(
         config: Self::Config,
-    ) -> anyhow::Result<std::sync::Arc<dyn GatewayPlugin>> {
+    ) -> crate::PluginResult<std::sync::Arc<dyn GatewayPlugin>> {
         let plugin = HeaderPlugin::new(config.rules)?;
         Ok(std::sync::Arc::new(plugin))
     }

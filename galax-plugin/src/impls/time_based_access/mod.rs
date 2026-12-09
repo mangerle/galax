@@ -414,12 +414,12 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
 impl GatewayPluginWithConfig for TimeBasedAccessPlugin {
     type Config = TimeBasedAccessConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
         let _ = Self::validate_and_parse(&config)?;
         Ok(())
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }
 }

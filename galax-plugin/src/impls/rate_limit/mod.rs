@@ -286,7 +286,7 @@ impl GatewayPlugin for RateLimitPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
         let val = match args {
             Some(serde_json::Value::Null) | None => serde_json::json!({}),
             Some(v) => v.clone(),
@@ -444,11 +444,11 @@ fn validate_rate_limit_config(config: &RateLimitConfig) -> anyhow::Result<()> {
 impl GatewayPluginWithConfig for RateLimitPlugin {
     type Config = RateLimitConfig;
 
-    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        validate_rate_limit_config(&config)
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        validate_rate_limit_config(&config).map_err(crate::PluginError::from)
     }
 
-    fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         validate_rate_limit_config(&config)?;
         let template = Self::build_template(&config.algorithm)?;
         Ok(Arc::new(RateLimitPlugin {
