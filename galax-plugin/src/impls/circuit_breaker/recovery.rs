@@ -32,6 +32,12 @@ impl RecoveryManager {
         }
     }
 
+    /// 返回当前 Open 冷却的结束时刻。
+    pub fn open_until(&self) -> Option<Instant> {
+        self.open_since
+            .and_then(|open_since| open_since.checked_add(self.wait_duration))
+    }
+
     pub fn check_probe_timeout(&self, now: Instant) -> bool {
         if self.probe_in_flight {
             if let Some(started) = self.probe_started_at {

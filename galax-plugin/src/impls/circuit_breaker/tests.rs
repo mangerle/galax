@@ -766,6 +766,7 @@ async fn test_plugin_on_proxy_error_in_half_open_reopens() {
         let mut rt = plugin.runtime.lock();
         rt.state = BreakerState::Open;
         rt.recovery.open_since = Some(open_time);
+        plugin.publish_view(&rt);
     }
 
     // request_filter 放行半开探测请求

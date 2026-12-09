@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use state_machine::BreakerView;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,8 @@ struct BreakerFallback {
 pub struct CircuitBreakerPlugin {
     fallback: ArcSwap<BreakerFallback>,
     runtime: Mutex<BreakerRuntime>,
+    /// 请求热路径无锁读取的状态视图，由状态机变更后发布。
+    view: ArcSwap<BreakerView>,
 }
 
 impl CircuitBreakerPlugin {
@@ -53,19 +56,26 @@ impl CircuitBreakerPlugin {
             sliding_window_size: params.sliding_window_size,
             minimum_number_of_calls: params.minimum_number_of_calls,
         };
+        let runtime = BreakerRuntime::new(state_machine::BreakerRuntimeConfig {
+            thresholds,
+            wait_duration: params.wait_duration_in_open_state,
+            slow_call_duration_ms: params.slow_call_duration_ms,
+            probe_timeout: params.probe_timeout,
+            half_open_success_threshold: params.half_open_success_threshold,
+        });
+        let view = runtime.view();
         Self {
             fallback: ArcSwap::new(Arc::new(BreakerFallback {
                 status: params.fallback_status,
                 body: bytes::Bytes::from(params.fallback_body),
             })),
-            runtime: Mutex::new(BreakerRuntime::new(state_machine::BreakerRuntimeConfig {
-                thresholds,
-                wait_duration: params.wait_duration_in_open_state,
-                slow_call_duration_ms: params.slow_call_duration_ms,
-                probe_timeout: params.probe_timeout,
-                half_open_success_threshold: params.half_open_success_threshold,
-            })),
+            runtime: Mutex::new(runtime),
+            view: ArcSwap::new(Arc::new(view)),
         }
+    }
+
+    fn publish_view(&self, runtime: &BreakerRuntime) {
+        self.view.store(Arc::new(runtime.view()));
     }
 }
 impl GatewayPlugin for CircuitBreakerPlugin {
@@ -97,15 +107,15 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             sliding_window_size: params.sliding_window_size,
             minimum_number_of_calls: params.minimum_number_of_calls,
         };
-        self.runtime
-            .lock()
-            .reconfigure(state_machine::BreakerRuntimeConfig {
-                thresholds,
-                wait_duration: params.wait_duration_in_open_state,
-                slow_call_duration_ms: params.slow_call_duration_ms,
-                probe_timeout: params.probe_timeout,
-                half_open_success_threshold: params.half_open_success_threshold,
-            });
+        let mut runtime = self.runtime.lock();
+        runtime.reconfigure(state_machine::BreakerRuntimeConfig {
+            thresholds,
+            wait_duration: params.wait_duration_in_open_state,
+            slow_call_duration_ms: params.slow_call_duration_ms,
+            probe_timeout: params.probe_timeout,
+            half_open_success_threshold: params.half_open_success_threshold,
+        });
+        self.publish_view(&runtime);
         Ok(true)
     }
 
@@ -115,14 +125,21 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
-            let (allow, is_probe, probe_started_at) = {
-                let mut rt = self.runtime.lock();
-                let allow = rt.on_request(Instant::now());
-                (
-                    allow,
-                    rt.state == BreakerState::HalfOpen,
-                    rt.recovery.current_probe_started_at(),
-                )
+            let now = Instant::now();
+            let view = self.view.load_full();
+            let (allow, is_probe, probe_started_at) = match view.fast_decision(now) {
+                Some(allow) => (allow, false, None),
+                None => {
+                    let mut rt = self.runtime.lock();
+                    let allow = rt.on_request(now);
+                    let snapshot = (
+                        allow,
+                        rt.state == BreakerState::HalfOpen,
+                        rt.recovery.current_probe_started_at(),
+                    );
+                    self.publish_view(&rt);
+                    snapshot
+                }
             };
             if !allow {
                 let fb = self.fallback.load();
@@ -152,9 +169,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         let probe_snapshot = ctx
             .get_state::<BreakerProbeState>()
             .and_then(|s| s.started_at);
-        self.runtime
-            .lock()
-            .on_response(true, duration_ms, Instant::now(), probe_snapshot);
+        let mut runtime = self.runtime.lock();
+        runtime.on_response(true, duration_ms, Instant::now(), probe_snapshot);
+        self.publish_view(&runtime);
         Ok(())
     }
 
@@ -172,9 +189,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         let probe_snapshot = ctx
             .get_state::<BreakerProbeState>()
             .and_then(|s| s.started_at);
-        self.runtime
-            .lock()
-            .on_response(is_failure, duration_ms, Instant::now(), probe_snapshot);
+        let mut runtime = self.runtime.lock();
+        runtime.on_response(is_failure, duration_ms, Instant::now(), probe_snapshot);
+        self.publish_view(&runtime);
         Ok(())
     }
 
@@ -183,7 +200,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             return;
         }
         if let Some(probe) = ctx.take_state::<BreakerProbeState>() {
-            self.runtime.lock().abandon_probe(probe.started_at);
+            let mut runtime = self.runtime.lock();
+            runtime.abandon_probe(probe.started_at);
+            self.publish_view(&runtime);
         }
     }
 }

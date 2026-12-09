@@ -9,6 +9,32 @@ pub enum BreakerState {
     HalfOpen,
 }
 
+/// 请求热路径无锁读取的熔断状态视图。
+#[derive(Debug, Clone, Copy)]
+pub struct BreakerView {
+    pub state: BreakerState,
+    pub open_until: Option<Instant>,
+    pub probe_in_flight: bool,
+    pub probe_started_at: Option<Instant>,
+    pub probe_timeout: Duration,
+}
+
+impl BreakerView {
+    /// 当前请求是否可在不进入状态机锁的情况下判定。
+    pub fn fast_decision(&self, now: Instant) -> Option<bool> {
+        match self.state {
+            BreakerState::Closed => Some(true),
+            BreakerState::Open if self.open_until.is_some_and(|until| now < until) => Some(false),
+            BreakerState::HalfOpen if self.probe_in_flight => self
+                .probe_started_at
+                .and_then(|started| started.checked_add(self.probe_timeout))
+                .is_some_and(|deadline| now < deadline)
+                .then_some(false),
+            _ => None,
+        }
+    }
+}
+
 pub struct BreakerRuntime {
     pub(crate) state: BreakerState,
     pub(crate) window: SlidingWindow,
@@ -67,6 +93,17 @@ impl BreakerRuntime {
             && self.recovery.current_probe_started_at() == probe_started_at
         {
             self.recovery.reset_probe();
+        }
+    }
+
+    /// 导出请求热路径所需的只读状态视图。
+    pub fn view(&self) -> BreakerView {
+        BreakerView {
+            state: self.state,
+            open_until: self.recovery.open_until(),
+            probe_in_flight: self.recovery.probe_in_flight,
+            probe_started_at: self.recovery.probe_started_at,
+            probe_timeout: self.recovery.probe_timeout,
         }
     }
 
