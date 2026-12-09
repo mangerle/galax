@@ -292,12 +292,10 @@ impl McpControlPlane {
             }
         };
 
-        let state = galax_mcp::McpCtx {
-            service_name,
-            session_id,
-            request_id: request.id.clone(),
-            ..Default::default()
-        };
+        let mut state = galax_mcp::McpCtx::default();
+        state.service_name = service_name;
+        state.session_id = session_id;
+        state.request_id = request.id.clone();
 
         Ok(Some((request, state)))
     }

@@ -7,8 +7,18 @@
 
 use dashmap::DashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::budget::{release_counter, try_reserve_counter};
+
+/// SSE 队列默认全局字节上限（64MB）。
+const DEFAULT_SSE_QUEUE_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+/// 单个 SSE 会话队列字节上限（32MB）。
+const MAX_SSE_SESSION_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+static SSE_QUEUE_MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_SSE_QUEUE_MEMORY_LIMIT);
+static SSE_QUEUE_MEMORY_USED: AtomicUsize = AtomicUsize::new(0);
 
 /// SSE 事件:按 session_id 过滤,推送到对应 SSE 流。
 #[derive(Debug, Clone)]
@@ -21,6 +31,21 @@ pub struct SseEvent {
     pub data: String,
     /// 是否为注释帧 (以 `:` 开头,用于 SSE 心跳保活)。
     pub is_comment: bool,
+    /// 队列字节预算租约；事件克隆共享同一租约，最后一个实例析构时归还。
+    budget: Option<Arc<SseBudgetLease>>,
+}
+
+#[derive(Debug)]
+struct SseBudgetLease {
+    bytes: usize,
+    session_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for SseBudgetLease {
+    fn drop(&mut self) {
+        release_counter(&SSE_QUEUE_MEMORY_USED, self.bytes);
+        release_counter(&self.session_bytes, self.bytes);
+    }
 }
 
 impl SseEvent {
@@ -35,6 +60,7 @@ impl SseEvent {
             event: Some(event),
             data: data.into(),
             is_comment: false,
+            budget: None,
         }
     }
 
@@ -45,6 +71,7 @@ impl SseEvent {
             event: None,
             data: data.into(),
             is_comment: false,
+            budget: None,
         }
     }
 
@@ -55,6 +82,7 @@ impl SseEvent {
             event: None,
             data: comment.into(),
             is_comment: true,
+            budget: None,
         }
     }
 
@@ -121,6 +149,8 @@ struct SessionChannels {
     in_tx: mpsc::Sender<SseEvent>,
     out_tx: mpsc::Sender<SseEvent>,
     generation: u64,
+    /// 当前会话已入队但尚未消费的事件字节数。
+    queued_bytes: Arc<AtomicUsize>,
     /// 绑定生命周期的 forwarder 后台任务句柄，Drop 时自动中止防孤儿泄漏
     forwarder: tokio::task::JoinHandle<()>,
 }
@@ -167,6 +197,7 @@ impl SessionRegistry {
         let session_id = uuid::Uuid::new_v4().to_string();
         let (in_tx, mut in_rx) = mpsc::channel::<SseEvent>(256);
         let (out_tx, out_rx) = mpsc::channel::<SseEvent>(256);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let sessions = self.sessions.clone();
         let forwarder_id = session_id.clone();
         let shutdown = self.shutdown.clone();
@@ -210,17 +241,36 @@ impl SessionRegistry {
                 in_tx,
                 out_tx,
                 generation: 0,
+                queued_bytes,
                 forwarder,
             },
         );
         Some((session_id, out_rx))
     }
 
-    /// 按 session_id 获取入站发送端(POST/响应推送 `try_send` 入队用)。克隆发送端。
-    pub fn get(&self, session_id: &str) -> Option<mpsc::Sender<SseEvent>> {
+    /// 判断指定会话是否存在。
+    pub fn contains(&self, session_id: &str) -> bool {
+        self.sessions.contains_key(session_id)
+    }
+
+    /// 按 session_id 获取入站发送端。仅用于 crate 内测试与受控内部路径。
+    #[cfg(test)]
+    pub(crate) fn get(&self, session_id: &str) -> Option<mpsc::Sender<SseEvent>> {
         self.sessions
             .get(session_id)
             .map(|s| s.value().in_tx.clone())
+    }
+
+    /// 返回指定会话当前排队事件的字节数。
+    pub fn queued_bytes(&self, session_id: &str) -> Option<usize> {
+        self.sessions
+            .get(session_id)
+            .map(|session| session.value().queued_bytes.load(Ordering::Relaxed))
+    }
+
+    /// 返回所有 SSE 会话当前排队事件的总字节数。
+    pub fn global_queued_bytes(&self) -> usize {
+        SSE_QUEUE_MEMORY_USED.load(Ordering::Relaxed)
     }
 
     /// 向指定会话推送 `message` 事件:序列化 payload 为 JSON-RPC 文本并入站通道。
@@ -233,32 +283,52 @@ impl SessionRegistry {
     pub fn push_message<T: serde::Serialize>(&self, session_id: &str, payload: &T) -> bool {
         // 先查会话存在性再序列化:旧实现先 to_string 后 get,客户端断开后的每次
         // 推送(SSE 响应常态)都白费一次序列化开销。
-        if !self.sessions.contains_key(session_id) {
+        let Some((in_tx, session_bytes)) = self.sessions.get(session_id).map(|session| {
+            (
+                session.value().in_tx.clone(),
+                session.value().queued_bytes.clone(),
+            )
+        }) else {
             return false;
-        }
+        };
         // 序列化失败视作事件丢弃,返回 false 由调用方累计 MCP_SSE_DROPPED,而非
         // 发出空的 data: 帧(客户端收到非 JSON-RPC 畸形帧,协议错误)。
         let Ok(data) = serde_json::to_string(payload) else {
             return false;
         };
-        let event = SseEvent::new_event(session_id, "message", data);
-        if let Some(tx) = self.sessions.get(session_id) {
-            if let Err(e) = tx.value().in_tx.try_send(event) {
-                match e {
-                    mpsc::error::TrySendError::Full(_) => {
-                        // debug 而非 warn:积压期间每个事件都刷一条 warn 会日志风暴
-                        log::debug!("SSE 会话 [{session_id}] 通道积压已满,事件已丢弃");
-                    }
-                    mpsc::error::TrySendError::Closed(_) => {
-                        log::debug!("SSE 会话 [{session_id}] 通道已关闭,推送取消");
-                    }
-                }
-                return false;
-            }
-            true
-        } else {
-            false
+        let bytes = data.len();
+        if !try_reserve_counter(
+            &SSE_QUEUE_MEMORY_USED,
+            SSE_QUEUE_MEMORY_LIMIT.load(Ordering::Relaxed),
+            bytes,
+        ) {
+            log::debug!("SSE 全局队列内存预算已满,会话 [{session_id}] 事件已丢弃");
+            return false;
         }
+        if !try_reserve_counter(&session_bytes, MAX_SSE_SESSION_QUEUE_BYTES, bytes) {
+            release_counter(&SSE_QUEUE_MEMORY_USED, bytes);
+            log::debug!("SSE 会话 [{session_id}] 队列字节预算已满,事件已丢弃");
+            return false;
+        }
+
+        let mut event = SseEvent::new_event(session_id, "message", data);
+        event.budget = Some(Arc::new(SseBudgetLease {
+            bytes,
+            session_bytes,
+        }));
+        if let Err(error) = in_tx.try_send(event) {
+            match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    // debug 而非 warn:积压期间每个事件都刷一条 warn 会日志风暴
+                    log::debug!("SSE 会话 [{session_id}] 通道积压已满,事件已丢弃");
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    log::debug!("SSE 会话 [{session_id}] 通道已关闭,推送取消");
+                }
+            }
+            return false;
+        }
+        true
     }
 
     /// 重连接管:若会话仍存在,换出新的出站接收端供重连的 SSE GET 读取,
@@ -346,6 +416,24 @@ mod tests {
             assert_eq!(ev.data, format!("msg-{i}"));
         }
         assert!(reg.remove_if_generation(&id, 0));
+    }
+
+    #[tokio::test]
+    async fn push_message_accounts_and_releases_queue_bytes() {
+        let reg = SessionRegistry::new();
+        let (id, mut rx) = reg.create().expect("create 应成功");
+        let payload = serde_json::json!({ "message": "有序响应" });
+        let expected_bytes = serde_json::to_string(&payload)
+            .expect("测试负载应可序列化")
+            .len();
+
+        assert!(reg.push_message(&id, &payload));
+        assert_eq!(reg.queued_bytes(&id), Some(expected_bytes));
+
+        let event = rx.recv().await.expect("应收到 SSE 事件");
+        assert_eq!(reg.queued_bytes(&id), Some(expected_bytes));
+        drop(event);
+        assert_eq!(reg.queued_bytes(&id), Some(0));
     }
 
     #[tokio::test]

@@ -175,7 +175,7 @@ impl McpControlPlane {
             }
         };
 
-        if session_registry.get(&sid).is_none() {
+        if !session_registry.contains(&sid) {
             let err = crate::GatewayErrorResponse::new_json(
                 None,
                 "NotFound",

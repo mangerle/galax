@@ -6,6 +6,7 @@
 //!
 //! 详见 `docs/mcp_design.md`。
 
+mod budget;
 pub mod dispatcher;
 pub mod gateway;
 pub mod jsonrpc;
@@ -83,6 +84,8 @@ pub struct McpCtx {
     pub mcp_snapshot: Option<std::sync::Arc<McpGatewaySnapshot>>,
     /// 本请求生效的 MCP 上游响应体缓冲上限。
     pub response_buffer_limit: usize,
+    /// 当前请求已预留的全局响应缓冲预算，随 `McpCtx` 析构自动归还。
+    response_reservation: budget::McpResponseReservation,
     /// 传输协议模式 (Streamable | Sse)。
     pub transport_mode: TransportMode,
     /// 是否 JSON-RPC 通知(请求无 id):转发照常发生,但不得向客户端回发响应
@@ -108,9 +111,27 @@ impl Default for McpCtx {
             upstream_content_type: None,
             mcp_snapshot: None,
             response_buffer_limit: galax_common::DEFAULT_MCP_RESPONSE_BUFFER_LIMIT,
+            response_reservation: budget::McpResponseReservation::default(),
             transport_mode: TransportMode::Streamable,
             is_notification: false,
         }
+    }
+}
+
+impl McpCtx {
+    /// 尝试为上游响应体追加预留全局内存预算。
+    pub fn try_reserve_response_bytes(&mut self, bytes: usize) -> bool {
+        self.response_reservation.try_grow(bytes)
+    }
+
+    /// 立即归还当前请求已占用的响应缓冲预算。
+    pub fn clear_response_reservation(&mut self) {
+        self.response_reservation.clear();
+    }
+
+    /// 返回当前请求已占用的响应缓冲预算字节数。
+    pub fn response_reserved_bytes(&self) -> usize {
+        self.response_reservation.bytes()
     }
 }
 

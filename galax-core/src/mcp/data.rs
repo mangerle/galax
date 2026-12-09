@@ -68,7 +68,13 @@ impl McpDataPlane {
                 state.body_truncated = true;
                 // 触发截断后立即释放已缓冲的堆内存，后续不会再用于响应改写
                 state.upstream_body = Vec::new();
+                state.clear_response_reservation();
                 log::warn!("MCP 上游响应体已超过 Limit ({} 字节),触发截断", limit);
+            } else if !state.try_reserve_response_bytes(chunk.len()) {
+                state.body_truncated = true;
+                state.upstream_body = Vec::new();
+                state.clear_response_reservation();
+                log::warn!("MCP 上游响应体累计缓冲触及全局内存预算，服务端触发截断以保护进程内存");
             } else {
                 state.upstream_body.extend_from_slice(chunk);
             }
@@ -100,11 +106,9 @@ mod tests {
 
     #[test]
     fn test_handle_response_filter_streamable_with_session_id_keeps_200() {
-        let state = McpCtx {
-            session_id: Some("session-123".to_string()),
-            transport_mode: TransportMode::Streamable,
-            ..Default::default()
-        };
+        let mut state = McpCtx::default();
+        state.session_id = Some("session-123".to_string());
+        state.transport_mode = TransportMode::Streamable;
         let mut header = pingora::http::ResponseHeader::build(200, Some(10)).unwrap();
         McpDataPlane::handle_response_filter(&state, &mut header);
         assert_eq!(header.status, 200);
@@ -130,15 +134,14 @@ mod tests {
         assert!(state.body_truncated);
         assert!(state.upstream_body.is_empty());
         assert_eq!(state.upstream_body.capacity(), 0);
+        assert_eq!(state.response_reserved_bytes(), 0);
     }
 
     #[test]
     fn test_handle_response_filter_sse_sets_202() {
-        let state = McpCtx {
-            session_id: Some("session-123".to_string()),
-            transport_mode: TransportMode::Sse,
-            ..Default::default()
-        };
+        let mut state = McpCtx::default();
+        state.session_id = Some("session-123".to_string());
+        state.transport_mode = TransportMode::Sse;
         let mut header = pingora::http::ResponseHeader::build(200, Some(10)).unwrap();
         McpDataPlane::handle_response_filter(&state, &mut header);
         assert_eq!(header.status, 202);
