@@ -1,7 +1,7 @@
 use super::transform_ops::{TransformOp, apply_all_transforms};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases, ResponseBodyAction};
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -167,23 +167,20 @@ impl GatewayPlugin for ResponseTransformPlugin {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut PluginCtx,
-    ) -> crate::PluginResult<PluginAction> {
+    ) -> crate::PluginResult<ResponseBodyAction> {
         let Some(state) = ctx.get_state_mut::<ResponseTransformState>() else {
-            return Ok(PluginAction::Continue);
+            return Ok(ResponseBodyAction::Continue);
         };
 
         match state.collector.collect_chunk(body, end_of_stream) {
             BufferResult::Buffering => {
                 // 中间块扣留等待整体转换
-                Ok(PluginAction::Continue)
+                Ok(ResponseBodyAction::Continue)
             }
             BufferResult::BudgetExhausted => {
                 log::warn!("ResponseTransform: 全局 Body 缓冲内存配额耗尽，截断连接");
-                Ok(PluginAction::ShortCircuit {
-                    status: 0,
-                    body: bytes::Bytes::new(),
-                    headers: None,
-                    reason: Some("ResponseTransform: 全局 Body 缓冲内存配额耗尽".to_string()),
+                Ok(ResponseBodyAction::Truncate {
+                    reason: "ResponseTransform: 全局 Body 缓冲内存配额耗尽".to_string(),
                 })
             }
             BufferResult::Exceeded { current_len, limit } => {
@@ -192,20 +189,16 @@ impl GatewayPlugin for ResponseTransformPlugin {
                     current_len,
                     limit
                 );
-                // 响应头已发出，无法修改状态码，通过 ShortCircuit 截断并终止连接
-                Ok(PluginAction::ShortCircuit {
-                    status: 0,
-                    body: Bytes::new(),
-                    headers: None,
-                    reason: Some(format!(
+                Ok(ResponseBodyAction::Truncate {
+                    reason: format!(
                         "响应体大小 ({} 字节) 超出最大缓冲上限 ({} 字节)",
                         current_len, limit
-                    )),
+                    ),
                 })
             }
             BufferResult::Completed(full_bytes) => {
                 if full_bytes.is_empty() {
-                    return Ok(PluginAction::Continue);
+                    return Ok(ResponseBodyAction::Continue);
                 }
                 let started = std::time::Instant::now();
                 let input_len = full_bytes.len();
@@ -232,14 +225,9 @@ impl GatewayPlugin for ResponseTransformPlugin {
                                         "ResponseTransform: 策略为 Block500, 拦截损坏的响应体"
                                     );
                                     *body = None;
-                                    return Ok(PluginAction::ShortCircuit {
-                                        status: 0,
-                                        body: Bytes::new(),
-                                        headers: None,
-                                        reason: Some(
-                                            "响应体转换重新序列化失败，策略 Block500 触发短路"
-                                                .to_string(),
-                                        ),
+                                    return Ok(ResponseBodyAction::Truncate {
+                                        reason: "响应体转换重新序列化失败，策略 Block500 触发短路"
+                                            .to_string(),
                                     });
                                 }
                                 *body = Some(full_bytes);
@@ -253,13 +241,8 @@ impl GatewayPlugin for ResponseTransformPlugin {
                                 "ResponseTransform: 策略为 Block500, 拦截未脱敏响应体防止数据泄露 (BUG-5)"
                             );
                             *body = None;
-                            return Ok(PluginAction::ShortCircuit {
-                                status: 0,
-                                body: Bytes::new(),
-                                headers: None,
-                                reason: Some(
-                                    "响应体 JSON 解析失败，策略 Block500 触发拦截".to_string(),
-                                ),
+                            return Ok(ResponseBodyAction::Truncate {
+                                reason: "响应体 JSON 解析失败，策略 Block500 触发拦截".to_string(),
                             });
                         }
                         *body = Some(full_bytes);
@@ -279,7 +262,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
                         input_len
                     );
                 }
-                Ok(PluginAction::Continue)
+                Ok(ResponseBodyAction::Continue)
             }
         }
     }
@@ -376,7 +359,7 @@ mod tests {
 
         // 策略为 Block500 时必须阻断并清空 body (BUG-5)
         match act {
-            PluginAction::ShortCircuit { .. } => {}
+            ResponseBodyAction::Truncate { .. } => {}
             _ => panic!("Block500 策略下非法 JSON 应当返回 ShortCircuit 阻断"),
         }
         assert!(chunk.is_none());
@@ -407,7 +390,7 @@ mod tests {
         let act1 = plugin
             .response_body_filter(&mut session, &mut chunk1, false, &mut ctx)
             .unwrap();
-        assert_eq!(act1, PluginAction::Continue);
+        assert_eq!(act1, ResponseBodyAction::Continue);
         assert!(chunk1.is_none());
 
         // 块 2: 结束，脱敏并写回
@@ -415,7 +398,7 @@ mod tests {
         let act2 = plugin
             .response_body_filter(&mut session, &mut chunk2, true, &mut ctx)
             .unwrap();
-        assert_eq!(act2, PluginAction::Continue);
+        assert_eq!(act2, ResponseBodyAction::Continue);
         let transformed = chunk2.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&transformed).unwrap();
         assert!(parsed.get("secret").is_none());
@@ -431,7 +414,7 @@ mod tests {
             .response_body_filter(&mut session, &mut big, false, &mut ctx_overflow)
             .unwrap();
         match act_overflow {
-            PluginAction::ShortCircuit { .. } => {}
+            ResponseBodyAction::Truncate { .. } => {}
             _ => panic!("超限应当返回 ShortCircuit 截断"),
         }
     }

@@ -6,6 +6,7 @@ use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    ResponseBodyAction,
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -456,13 +457,13 @@ impl GatewayPlugin for ResponseCachePlugin {
         body: &mut Option<Bytes>,
         end_of_stream: bool,
         ctx: &mut PluginCtx,
-    ) -> crate::PluginResult<PluginAction> {
+    ) -> crate::PluginResult<ResponseBodyAction> {
         let Some(state) = ctx.get_state_mut::<PendingCacheState>() else {
-            return Ok(PluginAction::Continue);
+            return Ok(ResponseBodyAction::Continue);
         };
 
         if state.skip {
-            return Ok(PluginAction::Continue);
+            return Ok(ResponseBodyAction::Continue);
         }
 
         match state.collector.tap_chunk(body.as_ref(), end_of_stream) {
@@ -493,7 +494,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             }
         }
 
-        Ok(PluginAction::Continue)
+        Ok(ResponseBodyAction::Continue)
     }
 }
 

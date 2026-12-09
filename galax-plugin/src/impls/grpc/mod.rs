@@ -11,6 +11,7 @@ pub use timeout::{format_grpc_timeout, parse_grpc_timeout};
 use crate::context::{GrpcStatusState, PluginCtx};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    ResponseBodyAction,
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -135,8 +136,8 @@ impl GatewayPlugin for GrpcGovernancePlugin {
         _body: &mut Option<bytes::Bytes>,
         _end_of_stream: bool,
         _ctx: &mut PluginCtx,
-    ) -> crate::PluginResult<PluginAction> {
-        Ok(PluginAction::Continue)
+    ) -> crate::PluginResult<ResponseBodyAction> {
+        Ok(ResponseBodyAction::Continue)
     }
 
     fn logging(&self, _session: &mut Session, ctx: &mut PluginCtx) {

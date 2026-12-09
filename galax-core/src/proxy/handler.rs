@@ -7,7 +7,7 @@ use pingora::upstreams::peer::HttpPeer;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayState};
-use galax_plugin::{HookOutput, PluginAction};
+use galax_plugin::{HookOutput, PluginAction, ResponseBodyAction};
 use galax_router::{RouteEntry, UpstreamTarget};
 
 use super::filter::record_plugin_short_circuit;
@@ -428,8 +428,8 @@ impl RouteProtocolHandler {
                 let plugin = &entry.plugin;
                 ctx.plugin.set_active_slot(entry.slot);
                 match plugin.response_body_filter(session, body, end_of_stream, &mut ctx.plugin) {
-                    Ok(PluginAction::Continue) => {}
-                    Ok(PluginAction::ShortCircuit { reason, .. }) => {
+                    Ok(ResponseBodyAction::Continue) => {}
+                    Ok(ResponseBodyAction::Truncate { reason }) => {
                         found = Some((idx, reason));
                         break;
                     }
@@ -456,7 +456,7 @@ impl RouteProtocolHandler {
             *body = None;
             let status = ctx.plugin.upstream_status.unwrap_or(502);
             ctx.plugin
-                .mark_short_circuit(status, Some(plugin.name()), reason);
+                .mark_short_circuit(status, Some(plugin.name()), Some(reason));
             ctx.plugin.response_body_truncated = true;
             record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
             let req_id = ctx.plugin.ensure_request_id().to_string();

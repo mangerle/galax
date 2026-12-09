@@ -1,6 +1,7 @@
 use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    ResponseBodyAction,
 };
 use bytes::Bytes;
 use pingora::proxy::Session;
@@ -139,7 +140,7 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         body: &mut Option<Bytes>,
         _end_of_stream: bool,
         ctx: &mut PluginCtx,
-    ) -> crate::PluginResult<PluginAction> {
+    ) -> crate::PluginResult<ResponseBodyAction> {
         if let Some(max) = self.max_response_size {
             let total = match body {
                 Some(b) => accumulate_body_bytes(ctx, false, b.len()),
@@ -153,21 +154,13 @@ impl GatewayPlugin for BodySizeLimitPlugin {
                     total,
                     max
                 );
-                // 响应头已发出,无法改状态码;返回 ShortCircuit 让网关截断后续块并终止连接。
-                // status/body/headers 字段被 handle_response_body_filter 忽略(实际使用
-                // ctx.upstream_status 记录指标),此处填 0 表示占位无意义。
-                return Ok(PluginAction::ShortCircuit {
-                    status: 0,
-                    body: Bytes::new(),
-                    headers: None,
-                    reason: Some(format!(
-                        "响应体累计大小 ({} 字节) 超出限制 ({} 字节)",
-                        total, max
-                    )),
+                // 响应头已发出，只能截断后续响应体并终止当前下游流。
+                return Ok(ResponseBodyAction::Truncate {
+                    reason: format!("响应体累计大小 ({} 字节) 超出限制 ({} 字节)", total, max),
                 });
             }
         }
-        Ok(PluginAction::Continue)
+        Ok(ResponseBodyAction::Continue)
     }
 }
 

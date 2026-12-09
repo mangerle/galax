@@ -95,6 +95,18 @@ pub enum PluginAction {
     },
 }
 
+/// 响应体阶段可表达的唯一决策。
+///
+/// 响应头已经发出后，插件不能再声明新的 HTTP 状态码、响应头或完整响应体；
+/// 因此该阶段只允许继续传输或截断后续响应体。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResponseBodyAction {
+    /// 继续传输当前响应体块。
+    Continue,
+    /// 截断响应体并终止当前下游流。
+    Truncate { reason: String },
+}
+
 impl PluginAction {
     /// 统一生成标准格式的短路 JSON 响应体。
     pub fn reject(status: u16, error: &str, message: &str) -> Self {
@@ -209,8 +221,8 @@ pub trait GatewayPlugin: Send + Sync {
         _body: &mut Option<Bytes>,
         _end_of_stream: bool,
         _ctx: &mut PluginCtx,
-    ) -> PluginResult<PluginAction> {
-        Ok(PluginAction::Continue)
+    ) -> PluginResult<ResponseBodyAction> {
+        Ok(ResponseBodyAction::Continue)
     }
 
     /// 6. 代理异常阶段通知（洋葱模型逆序退栈）。

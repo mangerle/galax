@@ -25,5 +25,5 @@ pub use runtime::{BodyMemoryBudget, PluginBuildContext, ServiceEndpointResolver}
 
 pub use traits::{
     CompiledPluginPipeline, GatewayPlugin, HookOutput, PluginAction, PluginCreator, PluginPhases,
-    SlottedPlugin,
+    ResponseBodyAction, SlottedPlugin,
 };
