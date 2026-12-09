@@ -13,7 +13,7 @@ use galax_discovery::DiscoveryClient;
 
 // 获取服务列表(通过服务发现客户端查询实时实例)
 pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let discovery_client = state.gateway.control.discovery.clone();
+    let discovery_client = state.gateway.discovery_client();
 
     // 通过 discovery client 查询实时服务列表与来源类型(服务名 -> 来源客户端名称)
     let services_with_source = match discovery_client.get_services_with_source().await {
@@ -29,7 +29,7 @@ pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoRespon
     services_list.sort_by(|a, b| a.0.cmp(&b.0));
 
     // 获取内存中活跃的负载均衡器快照，用以查询真实的实例健康状态
-    let active_balancers = state.gateway.lb_registry.active_balancers();
+    let active_balancers = state.gateway.active_balancers();
 
     let dynamic_config = load_config_or_err!(state);
 

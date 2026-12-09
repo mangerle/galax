@@ -100,7 +100,7 @@ async fn refresh_one_service(params: RefreshOneParams) {
         }
     };
 
-    let current = gateway.state.load_full().base_config.clone();
+    let current = gateway.engine.state.load_full().base_config.clone();
     let still_current = current
         .mcp_services
         .iter()
@@ -143,7 +143,7 @@ pub async fn run_mcp_refresh_loop(gateway: Arc<Gateway>) {
     };
 
     let shutdown = gateway.shutdown_token();
-    let state_clone = gateway.state.clone();
+    let state_clone = gateway.engine.state.clone();
     let mut refresh_tasks = tokio::task::JoinSet::new();
 
     loop {

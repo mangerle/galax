@@ -165,7 +165,7 @@ impl Service for ControlPlaneService {
 
         if self.config.dynamic_route {
             let gw_dr = self.gateway.clone();
-            let discovery_client = self.gateway.control.discovery.clone();
+            let discovery_client = self.gateway.discovery_client();
             tasks.spawn(run_managed_task(
                 ControlTask::DynamicRoute,
                 TaskKind::Critical,
@@ -251,7 +251,7 @@ impl Service for ControlPlaneService {
         }
         if let Err(e) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            self.gateway.control.discovery.dispose(),
+            self.gateway.discovery_client().dispose(),
         )
         .await
         {

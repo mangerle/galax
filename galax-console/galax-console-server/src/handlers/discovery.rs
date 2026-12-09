@@ -67,8 +67,7 @@ pub async fn list_discovery_sources(State(state): State<Arc<AppState>>) -> impl 
     let config = load_config_or_err!(state);
     let active_ids: std::collections::HashSet<String> = state
         .gateway
-        .control
-        .discovery
+        .discovery_client()
         .client_ids()
         .into_iter()
         .collect();

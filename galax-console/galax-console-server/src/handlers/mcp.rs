@@ -49,8 +49,8 @@ pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoRe
         error_msg: Option<String>,
     }
 
-    let gw_state = state.gateway.state.load();
-    let runtime_services = gw_state.mcp.registry().services_map();
+    let mcp = state.gateway.mcp_snapshot();
+    let runtime_services = mcp.registry().services_map();
 
     let items: Vec<McpServiceFrontendItem> = config
         .mcp_services
@@ -224,8 +224,8 @@ pub async fn get_mcp_service_tools(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let gw_state = state.gateway.state.load();
-    let runtime_services = gw_state.mcp.registry().services_map();
+    let mcp = state.gateway.mcp_snapshot();
+    let runtime_services = mcp.registry().services_map();
 
     let tools = match runtime_services.get(&service_id) {
         Some(rt) => {

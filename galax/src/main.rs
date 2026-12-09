@@ -47,9 +47,7 @@ fn setup_gateway_proxy(
     }
     if config.tls.enabled {
         let addr = format!("0.0.0.0:{}", config.tls.port);
-        let acceptor = galax_core::GatewayTlsAcceptor {
-            state: gateway.state.clone(),
-        };
+        let acceptor = gateway.tls_acceptor();
         let callbacks: pingora::listeners::TlsAcceptCallbacks = Box::new(acceptor);
         let mut settings = pingora::listeners::tls::TlsSettings::with_callbacks(callbacks)?;
         if config.tls.enable_h2 {

@@ -3,7 +3,6 @@ use std::sync::Arc;
 use crate::handlers::common::LoginRateLimiter;
 use galax_config::ConfigStore;
 use galax_core::Gateway;
-use galax_lb::LoadBalancerRegistry;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
@@ -168,8 +167,6 @@ pub struct AppState {
     pub system_info: Arc<SystemInfo>,
     /// 网关核心引擎
     pub gateway: Arc<Gateway>,
-    /// 负载均衡器注册表,供控制台查询运行时实时服务实例。
-    pub lb_registry: Arc<LoadBalancerRegistry>,
     /// JWT 签名安全密钥字节序列
     pub jwt_secret: Vec<u8>,
     /// 登录失败限流器(按用户名 + IP,防暴力破解)
@@ -365,7 +362,6 @@ async fn start_console_server(
         shutdown_token,
     } = params;
     register_process_collector();
-    let lb_registry = gateway.lb_registry.clone();
     let port = system_info.console_port;
     log::info!("正在初始化控制台后台 API 并读取配置源...");
 
@@ -380,7 +376,6 @@ async fn start_console_server(
         config_store,
         system_info: Arc::new(system_info),
         gateway,
-        lb_registry,
         jwt_secret: jwt_secret_bytes,
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),

@@ -237,7 +237,14 @@ fn ascii_lowercase_stack<'a>(s: &str, buf: &'a mut [u8; 255]) -> std::borrow::Co
 /// 实现 Pingora 的 TLS 握手回调，动态为匹配到 SNI 域名的连接切换证书上下文。
 pub struct GatewayTlsAcceptor {
     // 共享网关核心状态引用，以便每次握手时都能检索最新原子替换的证书缓存
-    pub state: Arc<ArcSwap<GatewayState>>,
+    state: Arc<ArcSwap<GatewayState>>,
+}
+
+impl GatewayTlsAcceptor {
+    /// 构造读取指定网关运行时快照的 TLS 回调。
+    pub(crate) fn new(state: Arc<ArcSwap<GatewayState>>) -> Self {
+        Self { state }
+    }
 }
 
 #[async_trait]

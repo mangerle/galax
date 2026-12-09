@@ -7,7 +7,7 @@ pub mod metrics;
 pub mod proxy;
 pub mod tls;
 
-pub use engine::{ControlPlane, Gateway, LifecycleState, ProxyEngine, run_mcp_refresh_loop};
+pub use engine::{Gateway, LifecycleState, ProxyEngine, run_mcp_refresh_loop};
 pub use error::{GatewayErrorResponse, respond_short_circuit};
 pub use proxy::ProxyCtx;
 pub use proxy::path::rewrite_path;

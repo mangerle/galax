@@ -252,21 +252,21 @@ async fn test_gateway_new_and_atomic_apply() {
         .expect("合法配置应构建成功");
     assert_eq!(gw.route_count(), 2);
     assert!(gw.is_ready(), "首期 apply 后置就绪");
-    let state_after_apply = gw.state.load_full();
+    let state_after_apply = gw.engine.state.load_full();
     assert_eq!(
         state_after_apply.base_config.routes.len(),
         2,
         "基础配置必须与路由快照同版本提交"
     );
 
-    let before_timeout_update = gw.state.load_full();
+    let before_timeout_update = gw.engine.state.load_full();
     gw.update_global_timeouts(&TimeoutConfig {
         connect: Some(3),
         ..Default::default()
     })
     .await
     .expect("超时更新应构建成功");
-    let after_timeout_update = gw.state.load_full();
+    let after_timeout_update = gw.engine.state.load_full();
     assert_eq!(
         after_timeout_update.global_timeouts.connect,
         Some(std::time::Duration::from_secs(3)),
@@ -338,7 +338,7 @@ async fn test_dynamic_discovery_rejects_invalid_service_names() {
             .await
     );
 
-    let state = gateway.state.load_full();
+    let state = gateway.engine.state.load_full();
     assert!(state.dynamic_routes.contains_key("valid-service"));
     assert!(
         !state.dynamic_routes.contains_key("invalid/service"),
@@ -375,11 +375,11 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
     );
 
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
-    let state_v0 = gw.state.load_full();
+    let state_v0 = gw.engine.state.load_full();
     // 注入发现服务集:动态兜底路由 /svc1/** 参与构建且不触发显式路由树重建
     gw.replace_discovered_services(HashSet::from(["svc1".to_string()]))
         .await;
-    let state_v1 = gw.state.load_full();
+    let state_v1 = gw.engine.state.load_full();
     assert!(
         Arc::ptr_eq(&state_v0.route_registry, &state_v1.route_registry),
         "动态发现服务变化不得重建显式路由树"
@@ -404,7 +404,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
     )
     .await;
 
-    let state_v2 = gw.state.load_full();
+    let state_v2 = gw.engine.state.load_full();
     let route2 = state_v2
         .dynamic_routes
         .get("svc1")
@@ -890,6 +890,7 @@ async fn test_direct_dns_failure_populates_negative_cache() {
     // 验证负缓存条目已写入且在有效期内（addrs 为空）
     let cache_key: Arc<str> = Arc::from("nonexistent-galax-negative-cache-test.invalid:8080");
     let entry = gateway
+        .engine
         .dns_cache
         .get(&cache_key)
         .expect("DNS 解析失败后应立即写入负缓存条目");
@@ -1015,7 +1016,7 @@ async fn test_admin_users_never_enter_runtime_snapshot_or_trigger_rebuild() {
         .await
         .expect("应用配置");
 
-    let state_before = gateway.state.load_full();
+    let state_before = gateway.engine.state.load_full();
     gateway
         .apply_config_events(
             dynamic.runtime_snapshot(),
@@ -1024,7 +1025,7 @@ async fn test_admin_users_never_enter_runtime_snapshot_or_trigger_rebuild() {
         )
         .await;
     assert!(
-        Arc::ptr_eq(&state_before, &gateway.state.load_full()),
+        Arc::ptr_eq(&state_before, &gateway.engine.state.load_full()),
         "纯用户变更不得触发数据面状态重建"
     );
 }

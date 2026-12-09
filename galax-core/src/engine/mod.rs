@@ -76,9 +76,9 @@ pub struct CompiledRoute {
 /// 使 Pingora 工作线程克隆并持有的数据面对象保持极简与职责单一。
 #[derive(Clone)]
 pub struct ProxyEngine {
-    pub state: Arc<ArcSwap<GatewayState>>,
-    pub lb_registry: Arc<LoadBalancerRegistry>,
-    pub session_registry: Arc<galax_mcp::SessionRegistry>,
+    pub(crate) state: Arc<ArcSwap<GatewayState>>,
+    pub(crate) lb_registry: Arc<LoadBalancerRegistry>,
+    pub(crate) session_registry: Arc<galax_mcp::SessionRegistry>,
     pub(crate) dns_cache: mini_moka::sync::Cache<Arc<str>, crate::proxy::peer::DnsCacheEntry>,
     /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
     pub(crate) dns_inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
@@ -110,15 +110,15 @@ pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
 /// 路由、插件、TLS、MCP、基础配置与全局超时全部来自同一版本；任何数据面请求都应
 /// 从同一个快照读取这些信息，避免热更新期间出现新配置与旧路由并存的撕裂窗口。
 #[derive(Clone)]
-pub struct GatewayState {
-    pub route_registry: Arc<RouteRegistry<CompiledRoute>>,
+pub(crate) struct GatewayState {
+    pub(crate) route_registry: Arc<RouteRegistry<CompiledRoute>>,
     /// 自动发现衍生的兜底路由（service_name -> 编译期路由条目），与显式路由树分离，服务上下线不触发主路由树重建
-    pub dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
+    pub(crate) dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
     /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
-    pub global_plugin_chain: PluginChain,
-    pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
+    pub(crate) global_plugin_chain: PluginChain,
+    pub(crate) tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
     /// MCP 注册表、自定义路径、统一前缀与 SSE 模式的单一不可变快照。
-    pub mcp: Arc<galax_mcp::McpGatewaySnapshot>,
+    pub(crate) mcp: Arc<galax_mcp::McpGatewaySnapshot>,
     /// 与当前路由快照同版本的数据面基础配置。
     pub(crate) base_config: Arc<RuntimeConfig>,
     /// 与当前路由快照同版本的全局超时基线。
@@ -126,7 +126,7 @@ pub struct GatewayState {
 }
 
 /// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。
-pub struct ControlPlane {
+pub(crate) struct ControlPlane {
     pub(super) discovered_services: Arc<ArcSwap<HashSet<ServiceName>>>,
     pub(super) last_synced_discovery: Arc<parking_lot::Mutex<Option<Vec<DiscoveryConfig>>>>,
     /// 控制面唯一写通道：所有配置、超时、发现集合与路由快照变更均由此锁串行化。
@@ -148,17 +148,9 @@ pub struct ControlPlane {
 #[derive(Clone)]
 pub struct Gateway {
     /// 轻量化数据面代理引擎
-    pub engine: ProxyEngine,
+    engine: ProxyEngine,
     /// 控制面协调状态
-    pub control: Arc<ControlPlane>,
-}
-
-impl std::ops::Deref for Gateway {
-    type Target = ProxyEngine;
-
-    fn deref(&self) -> &Self::Target {
-        &self.engine
-    }
+    control: Arc<ControlPlane>,
 }
 
 impl Gateway {
@@ -230,6 +222,31 @@ impl Gateway {
     /// 构造仅包含数据面热路径句柄的轻量化 [`ProxyEngine`]。
     pub fn proxy_engine(&self) -> ProxyEngine {
         self.engine.clone()
+    }
+
+    /// 获取网关全局停机取消令牌。
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.engine.shutdown_token()
+    }
+
+    /// 创建始终读取最新运行时快照的 TLS 证书回调。
+    pub fn tls_acceptor(&self) -> crate::tls::GatewayTlsAcceptor {
+        crate::tls::GatewayTlsAcceptor::new(self.engine.state.clone())
+    }
+
+    /// 获取当前 MCP 运行时快照，供管理面只读展示。
+    pub fn mcp_snapshot(&self) -> Arc<galax_mcp::McpGatewaySnapshot> {
+        self.engine.state.load().mcp.clone()
+    }
+
+    /// 获取当前活跃负载均衡器快照，供管理面查询健康状态。
+    pub fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
+        self.engine.lb_registry.active_balancers()
+    }
+
+    /// 获取服务发现控制面客户端，供健康检查和动态路由等控制面任务共享。
+    pub fn discovery_client(&self) -> Arc<CompositeDiscoveryClient> {
+        self.control.discovery.clone()
     }
 
     /// 进入优雅停机状态，拒绝新请求并清理 SSE 会话。

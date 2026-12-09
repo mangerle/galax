@@ -48,7 +48,7 @@ impl Gateway {
             return false;
         };
         let mut updated = false;
-        self.state.rcu(|current| {
+        self.engine.state.rcu(|current| {
             let Some(mcp) = current.mcp.update_tools(service_id, pairs.clone()) else {
                 return current.clone();
             };
@@ -75,8 +75,8 @@ impl Gateway {
         let default_paths_owned = self.control.default_cert_paths.clone();
         let discovered_for_build = discovered.clone();
         let instance_cache = self.control.plugin_instance_cache.clone();
-        let global_timeouts = self.state.load().global_timeouts.clone();
-        let lb_registry = self.lb_registry.clone();
+        let global_timeouts = self.engine.state.load().global_timeouts.clone();
+        let lb_registry = self.engine.lb_registry.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -108,14 +108,15 @@ impl Gateway {
             }
         };
 
-        self.lb_registry.apply_policies(new_policies).await;
-        self.lb_registry
+        self.engine.lb_registry.apply_policies(new_policies).await;
+        self.engine
+            .lb_registry
             .apply_health_check_configs(hc_configs)
             .await;
         let discovery_ok = self.sync_discovery_sources(&config_arc).await;
         let active_services = collect_active_lb_services(&new_state.route_registry, &discovered);
-        self.state.store(Arc::new(new_state));
-        self.lb_registry.gc_unused(&active_services);
+        self.engine.state.store(Arc::new(new_state));
+        self.engine.lb_registry.gc_unused(&active_services);
 
         *self.control.pending_dirty_mask.lock() = if discovery_ok {
             ChangeMask::EMPTY
@@ -131,7 +132,7 @@ impl Gateway {
     /// 锁外调用方使用的发现源同步入口：固定按 state -> discovery 锁顺序串行化。
     pub async fn sync_discovery_sources_safe(&self) -> bool {
         let _state_guard = self.control.state_mutex.lock().await;
-        let config = self.state.load_full().base_config.clone();
+        let config = self.engine.state.load_full().base_config.clone();
         self.sync_discovery_sources(&config).await
     }
 
@@ -262,14 +263,14 @@ impl Gateway {
             None
         };
 
-        let prev = self.state.load_full();
+        let prev = self.engine.state.load_full();
         let global_plugins_unchanged = prev.base_config.global_plugins == config_arc.global_plugins;
         let config_for_build = config_arc.clone();
         let discovered_for_build = discovered.clone();
         let default_paths_owned = self.control.default_cert_paths.clone();
         let instance_cache = self.control.plugin_instance_cache.clone();
         let global_timeouts = prev.global_timeouts.clone();
-        let lb_registry = self.lb_registry.clone();
+        let lb_registry = self.engine.lb_registry.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -310,8 +311,8 @@ impl Gateway {
         let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
 
         if let Some((policies, hc)) = lb_configs {
-            self.lb_registry.apply_policies(policies).await;
-            self.lb_registry.apply_health_check_configs(hc).await;
+            self.engine.lb_registry.apply_policies(policies).await;
+            self.engine.lb_registry.apply_health_check_configs(hc).await;
         }
         let needs_full_discovery_sync = is_full_reload
             || (effective_mask.contains(ChangeMask::DISCOVERY) && discovery.is_empty());
@@ -320,12 +321,12 @@ impl Gateway {
         } else {
             true
         };
-        self.state.store(new_state.clone());
+        self.engine.state.store(new_state.clone());
         let active_services = collect_active_lb_services(
             &new_state.route_registry,
             &self.control.discovered_services.load(),
         );
-        self.lb_registry.gc_unused(&active_services);
+        self.engine.lb_registry.gc_unused(&active_services);
 
         {
             let mut dirty = self.control.pending_dirty_mask.lock();
@@ -392,7 +393,7 @@ impl Gateway {
     async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) -> bool {
         let _discovery_guard = self.control.discovery_write_lock.lock().await;
         let composite = self.control.discovery.clone();
-        let current_config = self.state.load_full().base_config.clone();
+        let current_config = self.engine.state.load_full().base_config.clone();
 
         let mut any_failed = false;
 
@@ -432,6 +433,7 @@ impl Gateway {
                 match joined {
                     Ok((id, src, Ok(client))) => {
                         match self
+                            .engine
                             .state
                             .load_full()
                             .base_config
@@ -468,7 +470,13 @@ impl Gateway {
             *self.control.last_synced_discovery.lock() = None;
             false
         } else {
-            let discovery_sources = self.state.load_full().base_config.discovery_sources.clone();
+            let discovery_sources = self
+                .engine
+                .state
+                .load_full()
+                .base_config
+                .discovery_sources
+                .clone();
             *self.control.last_synced_discovery.lock() = Some(discovery_sources);
             true
         }
@@ -481,7 +489,7 @@ impl Gateway {
     pub async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
         let _guard = self.control.state_mutex.lock().await;
         let valid_services = validate_discovered_services(services);
-        let prev = self.state.load_full();
+        let prev = self.engine.state.load_full();
         let base = prev.base_config.clone();
         let base_routes_count = base.routes.len();
         let discovered_count = valid_services.len();
@@ -492,7 +500,7 @@ impl Gateway {
             &valid_services,
             &prev.global_plugin_chain,
             &global_timeouts,
-            &self.lb_registry,
+            &self.engine.lb_registry,
         ));
         let mut next_state = (*prev).clone();
         next_state.dynamic_routes = dynamic_routes;
@@ -502,12 +510,12 @@ impl Gateway {
         self.control
             .discovered_services
             .store(Arc::new(valid_services));
-        self.state.store(new_state.clone());
+        self.engine.state.store(new_state.clone());
         let active_services = collect_active_lb_services(
             &new_state.route_registry,
             &self.control.discovered_services.load(),
         );
-        self.lb_registry.gc_unused(&active_services);
+        self.engine.lb_registry.gc_unused(&active_services);
 
         drop(_guard);
 
@@ -539,7 +547,7 @@ impl Gateway {
         self.mark_ready();
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
         {
-            let state = self.state.load();
+            let state = self.engine.state.load();
             let base = &state.base_config;
             let active_keys =
                 collect_active_plugin_keys(&base.global_plugins, &state.route_registry);
