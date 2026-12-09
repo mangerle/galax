@@ -2,7 +2,7 @@ use crate::route::{Route, normalize_host};
 
 use super::builder::HostBucket;
 use super::fallback::matches_fallback_path_opt;
-use super::path_util::match_query_param_zero_alloc;
+use super::path_util::ParsedQuery;
 use super::{RouteEntry, RouteRegistry};
 
 /// 路由桶匹配结果引用 + 可选路径参数列表。
@@ -20,7 +20,6 @@ fn req_first_segment(path: &str) -> Option<&str> {
 struct MatchReq<'a> {
     path: &'a str,
     method: &'a str,
-    query_str: Option<&'a str>,
     need_params: bool,
     skip_host_check: bool,
     best_order: i32,
@@ -31,6 +30,7 @@ fn match_in_bucket<'a, T, F>(
     bucket: &'a HostBucket<T>,
     req: MatchReq<'_>,
     get_headers: &mut F,
+    query: &mut ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
 where
     F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
@@ -38,19 +38,15 @@ where
     let MatchReq {
         path,
         method,
-        query_str,
         need_params,
         skip_host_check,
         best_order,
     } = req;
-    let eval_route = |route: &Route, get_hdrs: &mut F| -> bool {
+    let mut eval_route = |route: &Route, get_hdrs: &mut F| -> bool {
         route.matches_predicates_borrowed_ext(
             method,
             get_hdrs,
-            |q_name, check| match query_str {
-                Some(qs) if !qs.is_empty() => match_query_param_zero_alloc(qs, q_name, check),
-                _ => false,
-            },
+            |q_name, check| query.matches(q_name, check),
             skip_host_check,
         )
     };
@@ -147,6 +143,7 @@ where
 {
     let mut best: Option<BucketMatch<'a, T>> = None;
     let mut best_order = i32::MAX;
+    let mut query = ParsedQuery::new(query_str);
 
     // 1. 仅当存在 Host 专属桶时才解析一次请求侧 Host Header
     if !registry.exact_buckets.is_empty() || !registry.wildcard_buckets.is_empty() {
@@ -178,12 +175,12 @@ where
                     MatchReq {
                         path,
                         method,
-                        query_str,
                         need_params,
                         skip_host_check: true,
                         best_order,
                     },
                     &mut get_headers,
+                    &mut query,
                 )
             {
                 best_order = hit.0.route.order;
@@ -201,12 +198,12 @@ where
                         MatchReq {
                             path,
                             method,
-                            query_str,
                             need_params,
                             skip_host_check: true,
                             best_order,
                         },
                         &mut get_headers,
+                        &mut query,
                     )
                 {
                     best_order = hit.0.route.order;
@@ -232,12 +229,12 @@ where
             MatchReq {
                 path,
                 method,
-                query_str,
                 need_params,
                 skip_host_check: false,
                 best_order,
             },
             &mut get_headers,
+            &mut query,
         )
     {
         best = Some(hit);

@@ -736,3 +736,42 @@ fn test_host_bucket_multi_host_fallback_matching() {
     });
     assert!(hit.is_some(), "多值 Host 头退化路径应正常匹配");
 }
+
+#[test]
+fn test_incremental_route_moves_between_host_buckets() {
+    let mut route = RouteDefinition::new("moving", "lb://svc-a");
+    route.predicates = Predicates {
+        path: Some(vec!["/api/**".to_string()]),
+        host: Some(vec!["a.example.com".to_string()]),
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![route]).expect("构建初始路由表");
+
+    let mut moved = RouteDefinition::new("moving", "lb://svc-b");
+    moved.predicates = Predicates {
+        path: Some(vec!["/v2/**".to_string()]),
+        host: Some(vec!["b.example.com".to_string()]),
+        ..Default::default()
+    };
+    let registry = registry.with_upserted_route(moved).expect("移动路由");
+
+    assert!(!registry.exact_buckets.contains_key("a.example.com"));
+    assert!(registry.exact_buckets.contains_key("b.example.com"));
+    assert!(
+        registry
+            .match_route_fast("/api/test", "GET", None, |name, cb| {
+                if name.eq_ignore_ascii_case("host") {
+                    cb("a.example.com");
+                }
+            })
+            .is_none()
+    );
+    let hit = registry
+        .match_route_fast("/v2/test", "GET", None, |name, cb| {
+            if name.eq_ignore_ascii_case("host") {
+                cb("b.example.com");
+            }
+        })
+        .expect("新 Host 桶应命中");
+    assert_eq!(hit.uri, "lb://svc-b");
+}

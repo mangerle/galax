@@ -1,5 +1,46 @@
 use std::borrow::Cow;
 
+/// 单次解析并复用解码结果的 Query 参数集合。
+pub(crate) struct ParsedQuery<'a> {
+    raw: Option<&'a str>,
+    entries: Option<Vec<(Cow<'a, str>, Cow<'a, str>)>>,
+}
+
+impl<'a> ParsedQuery<'a> {
+    /// 创建惰性解析器：仅在首个 Query 谓词访问时解析整串。
+    pub(crate) fn new(raw: Option<&'a str>) -> Self {
+        Self { raw, entries: None }
+    }
+
+    /// 按键名匹配全部同名参数，任一值满足回调即返回 true（多值 OR 语义）。
+    pub(crate) fn matches(
+        &mut self,
+        target_key: &str,
+        check: &mut dyn FnMut(&str) -> bool,
+    ) -> bool {
+        let Some(raw) = self.raw.filter(|value| !value.is_empty()) else {
+            return false;
+        };
+        let entries = self.entries.get_or_insert_with(|| parse_query(raw));
+        entries
+            .iter()
+            .any(|(key, value)| key == target_key && check(value.as_ref()))
+    }
+}
+
+fn parse_query<'a>(query_str: &'a str) -> Vec<(Cow<'a, str>, Cow<'a, str>)> {
+    let capacity = query_str.bytes().filter(|byte| *byte == b'&').count() + 1;
+    let mut entries = Vec::with_capacity(capacity);
+    for pair in query_str.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        entries.push((percent_decode_cow(raw_key), percent_decode_cow(raw_value)));
+    }
+    entries
+}
+
 /// 格式化路径，使之与 matchit 兼容。
 /// - `"/api/**"` 转换为多段 catch-all `"/api/{*path}"`(匹配任意层级)
 /// - `"/api/*"` 转换为单段参数 `"/api/{seg}"`(仅匹配单段,与 Spring 语义一致)
@@ -58,28 +99,4 @@ pub(crate) fn percent_decode_cow(raw: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(galax_common::url_util::percent_decode(raw))
     }
-}
-
-/// 零 HashMap 分配的 Query 参数单次扫描匹配：
-/// 按 `&` 分割原始 `query_str`，对键名匹配 `target_key` 的全部同名参数逐一解码并执行 `check` 回调，
-/// 任一命中即返回 `true`（多值 OR 语义，与 Header 匹配保持一致）。
-pub(crate) fn match_query_param_zero_alloc(
-    query_str: &str,
-    target_key: &str,
-    check: &mut dyn FnMut(&str) -> bool,
-) -> bool {
-    for pair in query_str.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded_k = percent_decode_cow(raw_k);
-        if decoded_k == target_key {
-            let decoded_v = percent_decode_cow(raw_v);
-            if check(decoded_v.as_ref()) {
-                return true;
-            }
-        }
-    }
-    false
 }

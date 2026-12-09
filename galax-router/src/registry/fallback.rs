@@ -18,7 +18,7 @@ impl<T> Clone for RouteChain<T> {
 
 /// 回退链条目。
 ///
-/// 树外的冲突路由没有 matchit 路径校验,评估时必须用 [`matches_fallback_path`]
+/// 树外的冲突路由没有 matchit 路径校验,评估时必须用 [`matches_fallback_path_opt`]
 /// 对每条模式做路径约束,否则任意路径的请求都可能命中回退路由并被错误转发。
 pub(crate) struct FallbackEntry<T = ()> {
     /// 该条目的路径模式列表(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`),
@@ -38,124 +38,81 @@ pub(crate) fn extract_static_first_segment(pattern: &str) -> Option<String> {
     }
 }
 
-/// 匹配回退路径模式，按 `collect_params` 决定是否分配参数列表。
-/// 当 `collect_params` 为 `false` 时，全路径段校验零堆分配。
+/// 匹配回退路径模式，按 `collect_params` 决定是否收集参数列表。
+///
+/// 参数模式与 catch-all 共用同一段级匹配实现，并统一过滤空路径段。这样
+/// `/a//b` 在两条匹配路径上的语义一致，不会因是否触发回退链而改变命中结果。
 pub(crate) fn matches_fallback_path_opt(
     path: &str,
     pattern: &str,
     collect_params: bool,
 ) -> Option<Vec<(String, String)>> {
-    if !collect_params {
-        if matches_fallback_path_only(path, pattern) {
-            return Some(Vec::new());
-        }
-        return None;
-    }
-    matches_fallback_path(path, pattern)
+    match_fallback_path(path, pattern, collect_params)
 }
 
-/// 零分配判断请求路径是否匹配回退模式（不收集路径参数）。
-fn matches_fallback_path_only(path: &str, pattern: &str) -> bool {
+fn match_fallback_path(path: &str, pattern: &str, collect: bool) -> Option<Vec<(String, String)>> {
+    let mut params = collect.then(Vec::new);
     if let Some(rest) = pattern.strip_suffix("{*path}") {
         let rest = rest.trim_end_matches('/');
         if rest.is_empty() {
-            return true;
-        }
-        let mut rest_segs = rest.split('/').filter(|s| !s.is_empty());
-        let mut path_segs = path.split('/').filter(|s| !s.is_empty());
-        loop {
-            match (rest_segs.next(), path_segs.next()) {
-                (Some(p), Some(a)) => {
-                    if !(p.starts_with('{') && p.ends_with('}')) && p != a {
-                        return false;
-                    }
-                }
-                (None, _) => return true,
-                (Some(_), None) => return false,
+            if let Some(params) = params.as_mut() {
+                params.push(("path".to_string(), path.trim_start_matches('/').to_string()));
             }
+            return Some(params.unwrap_or_default());
         }
-    } else if pattern.contains('{') {
-        let mut pat_segs = pattern.split('/');
-        let mut path_segs = path.split('/');
-        loop {
-            match (pat_segs.next(), path_segs.next()) {
-                (Some(p), Some(a)) => {
-                    if !(p.starts_with('{') && p.ends_with('}')) && p != a {
-                        return false;
-                    }
-                }
-                (None, None) => return true,
-                _ => return false,
-            }
-        }
-    } else {
-        path == pattern
-    }
-}
-
-/// 回退链路径模式匹配:判断请求路径是否落在某条 matchit 风格模式的范围内,
-/// 命中时同步收集路径参数(参数段的值与 catch-all 的 `{*path}` 值)。
-///
-/// 返回 `None` 表示不匹配;`Some(params)` 表示命中,params 为 `(参数名, 值)` 列表
-/// (无参数模式为空列表)。树外的冲突路由没有 matchit 校验,此函数同时承担
-/// 路径约束与参数提取,否则命中回退链的参数路由会丢失 `{id}` 等参数值:
-/// - `{*path}` 结尾 → catch-all:前缀(可能含参数段,如 `/orgs/{org}/{*path}`)段级匹配,
-///   参数段值写入结果,剩余路径以 `/` 拼接为 `path` 参数
-/// - 含 `{param}` → 参数模式:段数一致且静态段逐一相等,参数段值写入结果
-/// - 其余 → 静态精确匹配,无参数
-pub(crate) fn matches_fallback_path(path: &str, pattern: &str) -> Option<Vec<(String, String)>> {
-    if let Some(rest) = pattern.strip_suffix("{*path}") {
-        let rest = rest.trim_end_matches('/');
-        if rest.is_empty() {
-            // 根级 catch-all:整个路径(去前导 /)即为 {*path} 参数
-            return Some(vec![(
-                "path".to_string(),
-                path.trim_start_matches('/').to_string(),
-            )]);
-        }
-        let mut rest_segs = rest.split('/').filter(|s| !s.is_empty());
-        let mut path_segs = path.split('/').filter(|s| !s.is_empty());
-        let mut params = Vec::new();
+        let mut rest_segs = rest.split('/').filter(|segment| !segment.is_empty());
+        let mut path_segs = path.split('/').filter(|segment| !segment.is_empty());
         let mut consumed_count = 0;
         loop {
             match (rest_segs.next(), path_segs.next()) {
-                (Some(p), Some(a)) => {
+                (Some(pattern_seg), Some(path_seg)) => {
                     consumed_count += 1;
-                    if p.starts_with('{') && p.ends_with('}') {
-                        params.push((p[1..p.len() - 1].to_string(), a.to_string()));
-                    } else if p != a {
+                    if pattern_seg.starts_with('{') && pattern_seg.ends_with('}') {
+                        if let Some(params) = params.as_mut() {
+                            params.push((
+                                pattern_seg[1..pattern_seg.len() - 1].to_string(),
+                                path_seg.to_string(),
+                            ));
+                        }
+                    } else if pattern_seg != path_seg {
                         return None;
                     }
                 }
                 (None, _) => {
-                    params.push((
-                        "path".to_string(),
-                        catch_all_raw_remainder(path, consumed_count),
-                    ));
-                    return Some(params);
+                    if let Some(params) = params.as_mut() {
+                        params.push((
+                            "path".to_string(),
+                            catch_all_raw_remainder(path, consumed_count),
+                        ));
+                    }
+                    return Some(params.unwrap_or_default());
                 }
                 (Some(_), None) => return None,
             }
         }
     } else if pattern.contains('{') {
-        let mut pat_segs = pattern.split('/');
-        let mut path_segs = path.split('/');
-        let mut params = Vec::new();
+        let mut pattern_segs = pattern.split('/').filter(|segment| !segment.is_empty());
+        let mut path_segs = path.split('/').filter(|segment| !segment.is_empty());
         loop {
-            match (pat_segs.next(), path_segs.next()) {
-                (Some(p), Some(a)) => {
-                    if p.starts_with('{') && p.ends_with('}') {
-                        params.push((p[1..p.len() - 1].to_string(), a.to_string()));
-                    } else if p != a {
+            match (pattern_segs.next(), path_segs.next()) {
+                (Some(pattern_seg), Some(path_seg)) => {
+                    if pattern_seg.starts_with('{') && pattern_seg.ends_with('}') {
+                        if let Some(params) = params.as_mut() {
+                            params.push((
+                                pattern_seg[1..pattern_seg.len() - 1].to_string(),
+                                path_seg.to_string(),
+                            ));
+                        }
+                    } else if pattern_seg != path_seg {
                         return None;
                     }
                 }
-                (None, None) => return Some(params),
+                (None, None) => return Some(params.unwrap_or_default()),
                 _ => return None,
             }
         }
     } else if path == pattern {
-        Some(Vec::new())
+        Some(params.unwrap_or_default())
     } else {
         None
     }
@@ -196,5 +153,24 @@ pub(crate) fn catch_all_bare_prefix(pattern: &str) -> Option<String> {
         Some("/".to_string())
     } else {
         Some(p.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_param_and_catchall_filter_empty_segments_consistently() {
+        assert!(matches_fallback_path_opt("/a//b", "/a/{id}", false).is_some());
+        assert_eq!(
+            matches_fallback_path_opt("/a//b", "/a/{id}", true),
+            Some(vec![("id".to_string(), "b".to_string())])
+        );
+        assert!(matches_fallback_path_opt("/a//b", "/a/{*path}", false).is_some());
+        let params =
+            matches_fallback_path_opt("/a//b", "/a/{*path}", true).expect("catch-all 应匹配");
+        assert_eq!(params.len(), 1);
+        assert!(params[0].1.ends_with('b'));
     }
 }
