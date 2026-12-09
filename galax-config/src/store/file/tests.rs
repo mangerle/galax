@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::file::watcher::effective_parent;
-use crate::store::{ChangeMask, ConfigNotification, ConfigStore, StoreError};
+use crate::store::{ChangeMask, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
 use galax_common::RouteDefinition;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ async fn recv_notif(rx: &mut broadcast::Receiver<ConfigNotification>) -> ConfigN
         .expect("broadcast 通道意外关闭或滞后")
 }
 
-async fn upsert_route(store: &FileConfigStore, route: RouteDefinition) -> anyhow::Result<bool> {
+async fn upsert_route(store: &FileConfigStore, route: RouteDefinition) -> ConfigStoreResult<bool> {
     let is_new = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = is_new.clone();
     store
@@ -199,10 +199,7 @@ async fn test_modify_all_closure_error_aborts_and_preserves_store_error() {
         }))
         .await
         .expect_err("闭包 Err 应导致整体失败");
-    assert!(matches!(
-        err.downcast_ref::<StoreError>(),
-        Some(StoreError::Conflict(_))
-    ));
+    assert!(matches!(err, StoreError::Conflict(_)));
 
     let after = fs::read_to_string(&path).unwrap();
     assert_eq!(before, after, "闭包失败时不应落盘");
@@ -216,10 +213,7 @@ async fn test_modify_all_validates_after_modify() {
     let err = upsert_route(&store, RouteDefinition::new("bad", ""))
         .await
         .expect_err("空 uri 应校验失败");
-    assert!(matches!(
-        err.downcast_ref::<StoreError>(),
-        Some(StoreError::Validation(_))
-    ));
+    assert!(matches!(err, StoreError::Validation(_)));
 
     let after = fs::read_to_string(&path).unwrap();
     assert_eq!(before, after, "校验失败时不应落盘");
@@ -324,10 +318,7 @@ domains:
         }))
         .await
         .expect_err("删除被引用的证书应失败");
-    assert!(matches!(
-        err.downcast_ref::<StoreError>(),
-        Some(StoreError::Validation(_))
-    ));
+    assert!(matches!(err, StoreError::Validation(_)));
 
     let config = store.load_config().await.unwrap();
     assert_eq!(config.certificates.len(), 1, "校验失败不应落盘");

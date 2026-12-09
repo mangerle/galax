@@ -11,8 +11,8 @@ pub use nacos::{NacosConfigParams, NacosConfigStore};
 
 use crate::startup::DynamicConfigSpec;
 pub use contracts::{
-    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, StoreError,
-    diff_configs, map_validation_error, validate_dynamic_config,
+    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, DiscoveryDiff,
+    StoreError, diff_configs, map_validation_error, validate_dynamic_config,
 };
 use std::sync::Arc;
 

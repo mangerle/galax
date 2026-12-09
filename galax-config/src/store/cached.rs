@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use prometheus::{IntCounter, IntGauge, register_int_counter, register_int_gauge};
@@ -13,7 +13,9 @@ use tokio_util::sync::CancellationToken;
 
 use galax_common::DynamicConfig;
 
-use super::contracts::{ConfigModify, ConfigNotification, ConfigStore, diff_configs};
+use super::contracts::{
+    ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, diff_configs,
+};
 
 /// 配置仓库外部变更重载失败累计次数。
 static CONFIG_STORE_RELOAD_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
@@ -223,7 +225,7 @@ impl CachedConfigStore {
     }
 
     /// 重载尚未提交的外部变更；只有成功安装快照后才推进后端事件序号。
-    async fn reload_pending(&self, sequence: Option<u64>) -> Result<()> {
+    async fn reload_pending(&self, sequence: Option<u64>) -> ConfigStoreResult<()> {
         match sequence {
             Some(sequence) => {
                 self.reload_and_commit().await?;
@@ -236,14 +238,10 @@ impl CachedConfigStore {
         Ok(())
     }
 
-    async fn reload_and_commit(&self) -> Result<()> {
+    async fn reload_and_commit(&self) -> ConfigStoreResult<()> {
         let notif = {
             let _commit_guard = self.commit_lock.lock().await;
-            let config = self
-                .backend
-                .load_config()
-                .await
-                .context("后端外部变更后重新加载配置失败")?;
+            let config = self.backend.load_config().await?;
             self.install_locked(Arc::new(config))
         };
         if let Some(notif) = notif {
@@ -271,7 +269,10 @@ impl CachedConfigStore {
 }
 
 impl CachedConfigStore {
-    async fn commit_modify(&self, modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
+    async fn commit_modify(
+        &self,
+        modify: ConfigModify<'_>,
+    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
         let (updated, notif) = {
             let _commit_guard = self.commit_lock.lock().await;
             let updated = self.backend.modify_all_snapshot(modify).await?;
@@ -296,19 +297,22 @@ impl Drop for CachedConfigStore {
 
 #[async_trait::async_trait]
 impl ConfigStore for CachedConfigStore {
-    async fn load_config(&self) -> Result<DynamicConfig> {
+    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
         Ok((*self.snapshot.load_full()).clone())
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()> {
         self.commit_modify(modify).await.map(|_| ())
     }
 
-    async fn modify_all_snapshot(&self, modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
+    async fn modify_all_snapshot(
+        &self,
+        modify: ConfigModify<'_>,
+    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
         self.commit_modify(modify).await
     }
 
-    async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
         Ok(self.event_tx.subscribe())
     }
 
@@ -330,6 +334,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+    use crate::store::StoreError;
     use galax_common::RouteDefinition;
 
     #[derive(Default)]
@@ -354,7 +359,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ConfigStore for MemoryStore {
-        async fn load_config(&self) -> Result<DynamicConfig> {
+        async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
             if self
                 .load_failures_remaining
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
@@ -362,7 +367,7 @@ mod tests {
                 })
                 .is_ok()
             {
-                anyhow::bail!("测试注入的配置加载失败");
+                return Err(StoreError::Backend("测试注入的配置加载失败".to_string()));
             }
             Ok(self.config.lock().clone())
         }
@@ -370,16 +375,16 @@ mod tests {
         async fn modify_all_snapshot(
             &self,
             modify: ConfigModify<'_>,
-        ) -> Result<Arc<DynamicConfig>> {
+        ) -> ConfigStoreResult<Arc<DynamicConfig>> {
             let mut config = self.config.lock();
-            modify(&mut config)?;
+            modify(&mut config).map_err(|error| StoreError::from_anyhow("测试配置修改", error))?;
             config
                 .validate()
                 .map_err(super::super::map_validation_error)?;
             Ok(Arc::new(config.clone()))
         }
 
-        async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {
+        async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
             Ok(self.sender().subscribe())
         }
 

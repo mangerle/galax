@@ -33,7 +33,7 @@ use galax_common::{
     McpServiceConfig, OpenapiConfig, OpenapiLocation, PluginDefinition, Predicates,
     RouteDefinition, ServiceConfig, UpstreamProtocol,
 };
-use galax_config::{ConfigStore, FileConfigStore};
+use galax_config::{ConfigStore, ConfigStoreResult, FileConfigStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -41,21 +41,22 @@ use tokio::net::TcpListener;
 
 #[allow(dead_code)]
 trait StoreTestExt {
-    async fn upsert_route(&self, route: RouteDefinition) -> Result<bool>;
-    async fn delete_route(&self, id: &str) -> Result<()>;
-    async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> Result<bool>;
-    async fn delete_global_plugin(&self, name: &str) -> Result<()>;
-    async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool>;
-    async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool>;
-    async fn delete_certificate(&self, id: &str) -> Result<()>;
-    async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool>;
-    async fn delete_domain(&self, host: &str) -> Result<()>;
-    async fn upsert_mcp_service(&self, svc: McpServiceConfig) -> Result<bool>;
-    async fn delete_mcp_service(&self, id: &str) -> Result<()>;
+    async fn upsert_route(&self, route: RouteDefinition) -> ConfigStoreResult<bool>;
+    async fn delete_route(&self, id: &str) -> ConfigStoreResult<()>;
+    async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> ConfigStoreResult<bool>;
+    async fn delete_global_plugin(&self, name: &str) -> ConfigStoreResult<()>;
+    async fn upsert_service(&self, name: String, service: ServiceConfig)
+    -> ConfigStoreResult<bool>;
+    async fn upsert_certificate(&self, cert: CertificateConfig) -> ConfigStoreResult<bool>;
+    async fn delete_certificate(&self, id: &str) -> ConfigStoreResult<()>;
+    async fn upsert_domain(&self, domain: DomainConfig) -> ConfigStoreResult<bool>;
+    async fn delete_domain(&self, host: &str) -> ConfigStoreResult<()>;
+    async fn upsert_mcp_service(&self, svc: McpServiceConfig) -> ConfigStoreResult<bool>;
+    async fn delete_mcp_service(&self, id: &str) -> ConfigStoreResult<()>;
 }
 
 impl StoreTestExt for FileConfigStore {
-    async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
+    async fn upsert_route(&self, route: RouteDefinition) -> ConfigStoreResult<bool> {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let f = flag.clone();
         self.modify_all(Box::new(move |cfg| {
@@ -71,7 +72,7 @@ impl StoreTestExt for FileConfigStore {
         Ok(flag.load(Ordering::Relaxed))
     }
 
-    async fn delete_route(&self, id: &str) -> Result<()> {
+    async fn delete_route(&self, id: &str) -> ConfigStoreResult<()> {
         let id = id.to_string();
         self.modify_all(Box::new(move |cfg| {
             cfg.routes.retain(|r| r.id != id);
@@ -80,7 +81,7 @@ impl StoreTestExt for FileConfigStore {
         .await
     }
 
-    async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> Result<bool> {
+    async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> ConfigStoreResult<bool> {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let f = flag.clone();
         self.modify_all(Box::new(move |cfg| {
@@ -100,7 +101,7 @@ impl StoreTestExt for FileConfigStore {
         Ok(flag.load(Ordering::Relaxed))
     }
 
-    async fn delete_global_plugin(&self, name: &str) -> Result<()> {
+    async fn delete_global_plugin(&self, name: &str) -> ConfigStoreResult<()> {
         let name = name.to_string();
         self.modify_all(Box::new(move |cfg| {
             cfg.global_plugins.retain(|p| p.name != name);
@@ -109,7 +110,11 @@ impl StoreTestExt for FileConfigStore {
         .await
     }
 
-    async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool> {
+    async fn upsert_service(
+        &self,
+        name: String,
+        service: ServiceConfig,
+    ) -> ConfigStoreResult<bool> {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let f = flag.clone();
         self.modify_all(Box::new(move |cfg| {
@@ -122,7 +127,7 @@ impl StoreTestExt for FileConfigStore {
         Ok(flag.load(Ordering::Relaxed))
     }
 
-    async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool> {
+    async fn upsert_certificate(&self, cert: CertificateConfig) -> ConfigStoreResult<bool> {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let f = flag.clone();
         self.modify_all(Box::new(move |cfg| {
@@ -138,7 +143,7 @@ impl StoreTestExt for FileConfigStore {
         Ok(flag.load(Ordering::Relaxed))
     }
 
-    async fn delete_certificate(&self, id: &str) -> Result<()> {
+    async fn delete_certificate(&self, id: &str) -> ConfigStoreResult<()> {
         let id = id.to_string();
         self.modify_all(Box::new(move |cfg| {
             cfg.certificates.retain(|c| c.id != id);
@@ -147,7 +152,7 @@ impl StoreTestExt for FileConfigStore {
         .await
     }
 
-    async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool> {
+    async fn upsert_domain(&self, domain: DomainConfig) -> ConfigStoreResult<bool> {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let f = flag.clone();
         self.modify_all(Box::new(move |cfg| {
@@ -163,7 +168,7 @@ impl StoreTestExt for FileConfigStore {
         Ok(flag.load(Ordering::Relaxed))
     }
 
-    async fn delete_domain(&self, host: &str) -> Result<()> {
+    async fn delete_domain(&self, host: &str) -> ConfigStoreResult<()> {
         let host = host.to_string();
         self.modify_all(Box::new(move |cfg| {
             cfg.domains.retain(|d| d.host != host);
@@ -172,7 +177,7 @@ impl StoreTestExt for FileConfigStore {
         .await
     }
 
-    async fn upsert_mcp_service(&self, svc: McpServiceConfig) -> Result<bool> {
+    async fn upsert_mcp_service(&self, svc: McpServiceConfig) -> ConfigStoreResult<bool> {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let f = flag.clone();
         self.modify_all(Box::new(move |cfg| {
@@ -188,7 +193,7 @@ impl StoreTestExt for FileConfigStore {
         Ok(flag.load(Ordering::Relaxed))
     }
 
-    async fn delete_mcp_service(&self, id: &str) -> Result<()> {
+    async fn delete_mcp_service(&self, id: &str) -> ConfigStoreResult<()> {
         let id = id.to_string();
         self.modify_all(Box::new(move |cfg| {
             cfg.mcp_services.retain(|s| s.id != id);

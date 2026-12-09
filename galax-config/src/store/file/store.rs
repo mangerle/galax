@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use super::super::contracts::{ConfigModify, ConfigNotification, ConfigStore};
+use super::super::contracts::{
+    ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError,
+};
 use super::watcher::{effective_parent, spawn_watcher};
 use crate::dynamic::{DynamicConfig, parse_dynamic_config};
 
@@ -137,39 +139,45 @@ impl FileConfigStore {
 
 #[async_trait]
 impl ConfigStore for FileConfigStore {
-    async fn load_config(&self) -> Result<DynamicConfig> {
+    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
         if let Some(cached) = self.initial_cache.lock().take() {
             return Ok(cached);
         }
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || Self::load_from_path(&path))
+        let loaded = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
             .await
-            .context("加载动态配置任务 join 失败")?
+            .map_err(|e| StoreError::from_anyhow("加载动态配置任务 join 失败", e.into()))?;
+        loaded.map_err(|e| StoreError::from_anyhow("加载动态配置", e))
     }
 
-    async fn modify_all_snapshot(&self, modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
+    async fn modify_all_snapshot(
+        &self,
+        modify: ConfigModify<'_>,
+    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
         let _guard = self.write_lock.lock().await;
         let path = self.path.clone();
         let mut config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
             .await
-            .context("读取配置任务 join 失败")??;
+            .map_err(|e| StoreError::from_anyhow("读取配置任务 join 失败", e.into()))?
+            .map_err(|e| StoreError::from_anyhow("读取配置", e))?;
         // 保留原始 StoreError（Conflict / NotFound / Validation）以便上层精准映射 HTTP 状态码
-        modify(&mut config)?;
+        modify(&mut config).map_err(|e| StoreError::from_anyhow("修改配置", e))?;
         crate::store::validate_dynamic_config(&mut config)?;
         let path = self.path.clone();
         let cache = self.initial_cache.clone();
-        tokio::task::spawn_blocking(move || -> Result<DynamicConfig> {
+        let written = tokio::task::spawn_blocking(move || -> Result<DynamicConfig> {
             let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
             *cache.lock() = None;
             Self::write_atomic(&path, &content)?;
             Ok(config)
         })
         .await
-        .context("写回配置任务 join 失败")?
-        .map(Arc::new)
+        .map_err(|e| StoreError::from_anyhow("写回配置任务 join 失败", e.into()))?
+        .map_err(|e| StoreError::from_anyhow("写回配置", e))?;
+        Ok(Arc::new(written))
     }
 
-    async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
         Ok(self.event_tx.subscribe())
     }
 

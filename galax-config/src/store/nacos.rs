@@ -12,8 +12,8 @@ use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
 use crate::store::{
-    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, StoreError,
-    diff_configs,
+    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, DiscoveryDiff,
+    StoreError, diff_configs,
 };
 
 use crate::dynamic::DynamicConfig;
@@ -264,9 +264,8 @@ impl NacosConfigStore {
     }
 }
 
-#[async_trait]
-impl ConfigStore for NacosConfigStore {
-    async fn load_config(&self) -> Result<DynamicConfig> {
+impl NacosConfigStore {
+    async fn load_config_inner(&self) -> Result<DynamicConfig> {
         let (content, _) = self.fetch_content_with_md5().await?;
         let data_id = self.data_id.clone();
         let group = self.group.clone();
@@ -283,7 +282,10 @@ impl ConfigStore for NacosConfigStore {
         Ok(cfg)
     }
 
-    async fn modify_all_snapshot(&self, modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
+    async fn modify_all_snapshot_inner(
+        &self,
+        modify: ConfigModify<'_>,
+    ) -> Result<Arc<DynamicConfig>> {
         let _guard = self.write_lock.lock().await;
         let (content, cas_md5) = self.fetch_content_with_md5().await?;
         let data_id = self.data_id.clone();
@@ -368,8 +370,26 @@ impl ConfigStore for NacosConfigStore {
         // CachedConfigStore 会在本调用返回后立即提交写后快照，并用序号对回推事件去重。
         Ok(Arc::new(config))
     }
+}
 
-    async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {
+#[async_trait]
+impl ConfigStore for NacosConfigStore {
+    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
+        self.load_config_inner()
+            .await
+            .map_err(|error| StoreError::from_anyhow("加载 Nacos 配置", error))
+    }
+
+    async fn modify_all_snapshot(
+        &self,
+        modify: ConfigModify<'_>,
+    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+        self.modify_all_snapshot_inner(modify)
+            .await
+            .map_err(|error| StoreError::from_anyhow("修改 Nacos 配置", error))
+    }
+
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
         Ok(self.event_tx.subscribe())
     }
 

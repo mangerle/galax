@@ -60,17 +60,18 @@ pub(crate) async fn init_config_store(
         let seed_count = seed.len();
         let seeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seeded_flag = seeded.clone();
-        cancellable_startup(
-            shutdown,
-            "写入 discovery 种子",
-            store.modify_all(Box::new(move |config| {
-                if config.discovery_sources.is_empty() {
-                    config.discovery_sources = seed;
-                    seeded_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                Ok(())
-            })),
-        )
+        cancellable_startup(shutdown, "写入 discovery 种子", async {
+            store
+                .modify_all(Box::new(move |config| {
+                    if config.discovery_sources.is_empty() {
+                        config.discovery_sources = seed;
+                        seeded_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(())
+                }))
+                .await
+                .map_err(anyhow::Error::from)
+        })
         .await?;
         if seeded.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!(
@@ -82,8 +83,14 @@ pub(crate) async fn init_config_store(
         }
     }
 
-    let rx = cancellable_startup(shutdown, "订阅配置事件", store.subscribe()).await?;
-    let initial = cancellable_startup(shutdown, "加载初始配置", store.load_config()).await?;
+    let rx = cancellable_startup(shutdown, "订阅配置事件", async {
+        store.subscribe().await.map_err(anyhow::Error::from)
+    })
+    .await?;
+    let initial = cancellable_startup(shutdown, "加载初始配置", async {
+        store.load_config().await.map_err(anyhow::Error::from)
+    })
+    .await?;
 
     log::info!(
         "初始动态配置已就绪 [routes={}, global_plugins={}, services={}]",

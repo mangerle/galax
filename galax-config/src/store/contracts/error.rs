@@ -4,7 +4,7 @@ use thiserror::Error;
 ///
 /// 由配置校验与控制面写入路径统一返回，供上层（如控制台 HTTP 接口）基于类型匹配
 /// 精确映射为对应的状态码，替代各业务模块各自维护的临时标记结构体。
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum StoreError {
     /// 客户端输入或实体语义校验失败（对应 HTTP 400 Bad Request）
     #[error("配置校验失败: {0}")]
@@ -22,3 +22,16 @@ pub enum StoreError {
     #[error("配置存储后端异常: {0}")]
     Backend(String),
 }
+
+impl StoreError {
+    /// 将内部 `anyhow` 错误收敛为配置存储领域错误；已有 [`StoreError`] 保持不变。
+    pub fn from_anyhow(operation: impl AsRef<str>, error: anyhow::Error) -> Self {
+        match error.downcast::<Self>() {
+            Ok(store_error) => store_error,
+            Err(error) => Self::Backend(format!("{}: {error:#}", operation.as_ref())),
+        }
+    }
+}
+
+/// 配置仓库统一结果类型。
+pub type ConfigStoreResult<T> = Result<T, StoreError>;

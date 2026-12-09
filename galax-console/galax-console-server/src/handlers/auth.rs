@@ -28,19 +28,6 @@ pub struct Claims {
     pub iat: u64,
 }
 
-/// 首次初始化时 users 已非空的标记错误。
-/// setup_init 在 modify_all 闭包内权威复检时 bail 此类型,handler 据此 downcast
-/// 返回 409(已初始化),区别于其它写入失败(500)。闭包返回 Err 会令 modify_all
-/// 整体回滚(不 validate、不落盘、不 bump_version),File/Nacos/MySQL 三后端一致。
-#[derive(Debug)]
-struct AlreadyInitialized;
-impl std::fmt::Display for AlreadyInitialized {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("控制台已初始化")
-    }
-}
-impl std::error::Error for AlreadyInitialized {}
-
 // ==================== 登录响应工具 ====================
 
 /// 签发 JWT 并组装登录成功响应(登录与首次初始化共用)。
@@ -254,13 +241,15 @@ pub async fn setup_init_handler(
         created_at: now,
         updated_at: now,
     };
-    // 闭包内权威复检 + 写入同事务:users 非空时返回 Err(AlreadyInitialized) 触发回滚 -> 409。
+    // 闭包内权威复检 + 写入同事务:users 非空时返回 Conflict 触发回滚 -> 409。
     // 闭包返回 Ok 后由 modify_all 调 config.validate()(含 validate_users)兜底校验。
     let result = state
         .config_store
         .modify_all(Box::new(|cfg| -> anyhow::Result<()> {
             if !cfg.users.is_empty() {
-                return Err(AlreadyInitialized.into());
+                return Err(
+                    StoreError::Conflict("控制台已初始化,请使用登录接口".to_string()).into(),
+                );
             }
             cfg.users.push(user);
             Ok(())
@@ -278,9 +267,6 @@ pub async fn setup_init_handler(
                 proto,
                 port,
             )
-        }
-        Err(e) if e.downcast_ref::<AlreadyInitialized>().is_some() => {
-            error_response(StatusCode::CONFLICT, 409, "控制台已初始化,请使用登录接口")
         }
         Err(e) => {
             log::error!("写入初始管理员账户失败: {:?}", e);

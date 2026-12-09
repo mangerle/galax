@@ -8,6 +8,8 @@ use tokio::sync::broadcast;
 use galax_common::DiscoveryConfig;
 use galax_common::DynamicConfig;
 
+use super::{ConfigStoreResult, StoreError};
+
 /// 动态配置变更维度位掩码。
 ///
 /// # 设计原理（Why）
@@ -157,25 +159,28 @@ pub type ConfigModify<'a> = Box<dyn FnOnce(&mut DynamicConfig) -> Result<()> + S
 #[async_trait]
 pub trait ConfigStore: Send + Sync {
     /// 拉取最新的完整动态配置内容。
-    async fn load_config(&self) -> Result<DynamicConfig>;
+    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig>;
 
     /// 在后端并发保护下执行原子的「读-改-校验-写」。
     ///
     /// 闭包返回 `Err` 或 `config.validate()` 失败时整体回滚/放弃写入，
     /// 且必须完整透传原始 [`crate::store::StoreError`] 类型链。
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()> {
         self.modify_all_snapshot(modify).await.map(|_| ())
     }
 
     /// 执行原子写入并返回已持久化的新快照。
     ///
     /// 裸后端覆写本方法以省去写后二次读取；快照装饰器据此立即提交内存状态与通知。
-    async fn modify_all_snapshot(&self, _modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
-        anyhow::bail!("当前配置源不支持写入操作")
+    async fn modify_all_snapshot(
+        &self,
+        _modify: ConfigModify<'_>,
+    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+        Err(StoreError::Backend("当前配置源不支持写入操作".to_string()))
     }
 
     /// 订阅配置变更通知流。消费方须先调用 `subscribe()` 再调用 `load_config()` 避免漏事件。
-    async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>>;
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>>;
 
     /// 返回当前权威内存快照；未实现快照缓存的裸后端返回 `None`。
     ///

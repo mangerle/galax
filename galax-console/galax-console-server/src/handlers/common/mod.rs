@@ -26,25 +26,21 @@ pub(crate) use galax_config::store::StoreError;
 
 /// 统一映射配置仓库写入错误:业务冲突 -> 409,目标不存在 -> 404,
 /// 语义校验失败 -> 400,操作超时 -> 504,其余(IO/后端故障等) -> 500。
-pub(crate) fn map_store_err(e: anyhow::Error) -> Response {
-    if let Some(store_err) = e.downcast_ref::<StoreError>() {
-        return match store_err {
-            StoreError::Conflict(msg) => error_response(StatusCode::CONFLICT, 409, msg.clone()),
-            StoreError::NotFound(msg) => not_found(msg.clone()),
-            StoreError::Validation(msg) => bad_request(msg.clone()),
-            StoreError::Timeout { .. } => {
-                log::error!("写入动态配置超时: {:?}", e);
-                error_response(StatusCode::GATEWAY_TIMEOUT, 504, store_err.to_string())
-            }
-            StoreError::Backend(_) => {
-                log::error!("写入动态配置后端异常: {:?}", e);
-                internal_server_error("保存动态配置失败")
-            }
-        };
+pub(crate) fn map_store_err(store_err: StoreError) -> Response {
+    match &store_err {
+        StoreError::Conflict(msg) => error_response(StatusCode::CONFLICT, 409, msg.clone()),
+        StoreError::NotFound(msg) => not_found(msg.clone()),
+        StoreError::Validation(msg) => bad_request(msg.clone()),
+        StoreError::Timeout { .. } => {
+            log::error!("写入动态配置超时: {}", store_err);
+            error_response(StatusCode::GATEWAY_TIMEOUT, 504, store_err.to_string())
+        }
+        StoreError::Backend(details) => {
+            // 错误详情只进日志,不回显给客户端(可能包含 MySQL 驱动错误/文件路径等内部细节)
+            log::error!("写入动态配置后端异常: {}", details);
+            internal_server_error("保存动态配置失败")
+        }
     }
-    // 错误详情只进日志,不回显给客户端(可能包含 MySQL 驱动错误/文件路径等内部细节)
-    log::error!("写入动态配置失败: {:?}", e);
-    internal_server_error("保存动态配置失败")
 }
 
 /// 当前登录用户,由认证中间件解析后注入到请求扩展中供下游 handler 使用。

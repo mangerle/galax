@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::store::{
-    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, StoreError,
-    diff_configs,
+    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, DiscoveryDiff,
+    StoreError, diff_configs,
 };
 
 use crate::dynamic::DynamicConfig;
@@ -307,20 +307,25 @@ async fn run_poller_loop(
 
 #[async_trait]
 impl ConfigStore for MysqlConfigStore {
-    async fn load_config(&self) -> Result<DynamicConfig> {
+    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
         if let Some(cached) = self.initial_cache.lock().take() {
             return Ok(cached);
         }
-        let snapshot =
-            with_query_timeout("读取 MySQL 配置快照", Self::fetch_snapshot(&self.pool)).await?;
+        let snapshot = with_query_timeout("读取 MySQL 配置快照", Self::fetch_snapshot(&self.pool))
+            .await
+            .map_err(|error| StoreError::from_anyhow("读取 MySQL 配置快照", error))?;
         Ok(snapshot.map(|(_, cfg)| cfg).unwrap_or_default())
     }
 
-    async fn modify_all_snapshot(&self, modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
+    async fn modify_all_snapshot(
+        &self,
+        modify: ConfigModify<'_>,
+    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
         let mut tx = with_query_timeout("开启 MySQL 配置事务", async {
             self.pool.begin().await.context("开启 MySQL 事务失败")
         })
-        .await?;
+        .await
+        .map_err(|error| StoreError::from_anyhow("开启 MySQL 配置事务", error))?;
 
         let row: Option<(i64, String)> = with_query_timeout("锁定并读取 MySQL 配置快照", async {
             sqlx::query_as(
@@ -331,18 +336,21 @@ impl ConfigStore for MysqlConfigStore {
             .await
             .context("锁定读取 MySQL 配置快照失败")
         })
-        .await?;
+        .await
+        .map_err(|error| StoreError::from_anyhow("锁定并读取 MySQL 配置快照", error))?;
 
         let mut config = match row {
-            Some((_, raw)) => decode_snapshot(&raw)?,
+            Some((_, raw)) => decode_snapshot(&raw)
+                .map_err(|error| StoreError::from_anyhow("解析 MySQL 配置快照", error))?,
             None => DynamicConfig::default(),
         };
 
         // 直接透传闭包及全量校验返回的原始 StoreError，绝不以字符串化覆盖错误类型
-        modify(&mut config)?;
+        modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 MySQL 配置", error))?;
         crate::store::validate_dynamic_config(&mut config)?;
 
-        let json = serde_json::to_string(&config).context("序列化 MySQL 配置快照 JSON 失败")?;
+        let json = serde_json::to_string(&config)
+            .map_err(|error| StoreError::from_anyhow("序列化 MySQL 配置快照 JSON", error.into()))?;
         *self.initial_cache.lock() = None;
 
         with_query_timeout("写回 MySQL 配置快照并提交", async {
@@ -359,11 +367,12 @@ impl ConfigStore for MysqlConfigStore {
             tx.commit().await.context("提交 MySQL 事务失败")?;
             Ok(())
         })
-        .await?;
+        .await
+        .map_err(|error| StoreError::from_anyhow("写回 MySQL 配置快照", error))?;
         Ok(Arc::new(config))
     }
 
-    async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
         self.ensure_poller_started().await;
         Ok(self.event_tx.subscribe())
     }
