@@ -43,12 +43,6 @@ const BUILT_IN_PLUGIN_METAS: &[PluginMeta] = &[
         category: "security",
     },
     PluginMeta {
-        name: "GrayRelease",
-        title: "灰度发布 (GrayRelease)",
-        description: "通过特定的请求头参数将部分流量智能分流路由到灰度版本物理上游。",
-        category: "traffic",
-    },
-    PluginMeta {
         name: "IPRestriction",
         title: "IP 访问控制 (IPRestriction)",
         description: "配置基于单个 IP 或子网 CIDR 的白名单或黑名单访问安全规则拦截。",
@@ -106,12 +100,6 @@ const BUILT_IN_PLUGIN_METAS: &[PluginMeta] = &[
         name: "FaultInjection",
         title: "故障注入 (FaultInjection)",
         description: "为微服务容错性测试与混沌工程提供按概率注入响应延迟 (Delay) 与 HTTP 错误码短路 (Abort) 的能力。",
-        category: "traffic",
-    },
-    PluginMeta {
-        name: "TrafficColoration",
-        title: "全链路流量染色 (TrafficColoration)",
-        description: "基于请求特征或 Header 提取染色标签，进行微服务物理节点软匹配、全链路 Header 透传与无匹配自动降级回退。",
         category: "traffic",
     },
     PluginMeta {
@@ -193,9 +181,9 @@ const BUILT_IN_PLUGIN_METAS: &[PluginMeta] = &[
         category: "traffic",
     },
     PluginMeta {
-        name: "TrafficLane",
-        title: "全链路流量泳道 (TrafficLane)",
-        description: "基于多维业务规则动态计算目标泳道、自动注入 W3C Baggage 透传头，并提供多级级联降级无损回退能力。",
+        name: "TrafficRouting",
+        title: "全链路流量路由 (TrafficRouting)",
+        description: "统一灰度发布、全链路流量染色与泳道隔离，支持多维规则匹配、W3C Baggage 透传与级联降级回退。",
         category: "traffic",
     },
     PluginMeta {

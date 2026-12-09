@@ -177,3 +177,48 @@ fn test_build_template_rejects_zero_max_requests() {
     };
     assert!(RateLimitPlugin::build_template(&spec).is_err());
 }
+
+#[tokio::test]
+async fn test_long_header_key_deterministic_hash() {
+    let config = RateLimitConfig {
+        algorithm: AlgorithmSpec::SlidingWindow {
+            window_ms: 60_000,
+            max_requests: 2,
+        },
+        key: Some(super::KeySpec::Header {
+            name: "x-long-key".to_string(),
+        }),
+        rejected_status: 429,
+        rejected_message: default_rejected_message(),
+    };
+    let plugin = RateLimitPlugin::create_with_config(config).unwrap();
+    let long_val = "a".repeat(300);
+
+    for i in 0..3 {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+        let req_bytes =
+            format!("GET /api HTTP/1.1\r\nHost: localhost\r\nx-long-key: {long_val}\r\n\r\n");
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            client.write_all(req_bytes.as_bytes()).await.unwrap();
+        });
+        session.read_request().await.unwrap();
+
+        let mut ctx = PluginCtx::default();
+        let action = plugin
+            .request_filter(&mut session, &mut ctx)
+            .resolve()
+            .await
+            .unwrap();
+        if i < 2 {
+            assert!(matches!(action, PluginAction::Continue));
+        } else {
+            assert!(matches!(
+                action,
+                PluginAction::ShortCircuit { status: 429, .. }
+            ));
+        }
+    }
+}

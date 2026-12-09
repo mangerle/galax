@@ -302,7 +302,7 @@ impl ProxyEngine {
                     let method = session.req_header().method.as_str();
                     let reason_str = reason.as_deref().unwrap_or("已触发短路拦截");
                     let req_id = ctx.plugin.ensure_request_id().to_string();
-                    log::warn!(
+                    log::debug!(
                         "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
                         req_id,
                         plugin.name(),

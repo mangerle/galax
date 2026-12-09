@@ -26,8 +26,10 @@ fn default_100() -> usize {
     100 // 默认 100 倍
 }
 
-/// 超过该压缩体积阈值时将解压卸载到 `tokio::task::spawn_blocking`，避免阻塞事件循环。
-const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 16 * 1024;
+/// 超过该压缩体积阈值或解压上限较大时卸载到 `tokio::task::spawn_blocking`，避免小压缩包（Zip Bomb）在事件循环内爆 CPU。
+const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 4096;
+/// 允许的最大解压目标体积超过此值时同样强制卸载到阻塞线程池。
+const DECOMPRESS_MAX_SIZE_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 
 /// 解压失败分类：用于准确区分客户端格式错误（400）与体积/膨胀比超限（413）。
 enum DecompressError {
@@ -308,7 +310,9 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                 let max_size = self.max_decompressed_size;
                 let max_ratio = self.max_decompression_ratio;
 
-                if compressed_len > DECOMPRESS_OFFLOAD_THRESHOLD {
+                if compressed_len > DECOMPRESS_OFFLOAD_THRESHOLD
+                    || max_size > DECOMPRESS_MAX_SIZE_OFFLOAD_THRESHOLD
+                {
                     return HookOutput::pending(async move {
                         let decompressed_res = tokio::task::spawn_blocking(move || {
                             decompress_bytes(algo, &compressed_bytes, max_size, max_ratio)

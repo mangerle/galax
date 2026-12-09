@@ -119,11 +119,15 @@ impl KeySpec {
                     // 长度恒为定值;同值仍同桶,限流语义不变(哈希碰撞仅造成
                     // 两个超长值共桶,概率可忽略)。
                     if s.len() > MAX_KEY_BYTES {
-                        use std::hash::{BuildHasher, Hasher};
-                        let mut hasher =
-                            std::collections::hash_map::RandomState::new().build_hasher();
-                        hasher.write(s.as_bytes());
-                        Cow::Owned(format!("h{:016x}", hasher.finish()))
+                        use sha2::{Digest, Sha256};
+                        let digest = Sha256::digest(s.as_bytes());
+                        let mut hex_buf = String::with_capacity(17);
+                        hex_buf.push('h');
+                        for b in &digest[..8] {
+                            use std::fmt::Write;
+                            let _ = write!(&mut hex_buf, "{:02x}", b);
+                        }
+                        Cow::Owned(hex_buf)
                     } else {
                         Cow::Borrowed(s) // 直接借用请求头，零堆分配
                     }

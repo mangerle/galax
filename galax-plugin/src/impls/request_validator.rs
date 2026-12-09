@@ -21,6 +21,10 @@ fn default_body_limit() -> usize {
     4 * 1024 * 1024 // 默认 4MB
 }
 
+/// 超过此阈值 (16KB) 的 JSON 请求体卸载到阻塞线程池执行反序列化与 Schema 校验，
+/// 避免阻塞 Pingora Tokio 事件循环工作线程。
+const VALIDATE_OFFLOAD_THRESHOLD: usize = 16 * 1024;
+
 /// 请求体 JSON Schema 校验插件配置。
 #[derive(Debug, Clone, Deserialize)]
 pub struct RequestValidatorConfig {
@@ -58,6 +62,69 @@ pub struct RequestValidatorPlugin {
 }
 
 impl RequestValidatorPlugin {
+    /// 纯内存执行 JSON 解析与单次 Schema 校验，消除错误分支重复校验两遍的开销。
+    fn validate_json_payload(
+        validator: &Validator,
+        full_bytes: &[u8],
+        reject_status: u16,
+        verbose_error: bool,
+    ) -> Option<PluginAction> {
+        let json_value: serde_json::Value = match serde_json::from_slice(full_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("RequestValidator: 请求体不是合法的 JSON: {:?}", e);
+                return Some(PluginAction::reject(
+                    reject_status,
+                    "INVALID_JSON",
+                    "请求体不是合法的 JSON 格式",
+                ));
+            }
+        };
+
+        if verbose_error {
+            let mut errors = Vec::new();
+            for err in validator.iter_errors(&json_value) {
+                errors.push(SchemaErrorItem {
+                    path: err.instance_path.to_string(),
+                    message: err.to_string(),
+                });
+            }
+            if !errors.is_empty() {
+                log::warn!("RequestValidator: 请求体 JSON Schema 校验失败");
+                #[derive(Serialize)]
+                struct VerboseRejectResponse {
+                    error: &'static str,
+                    message: &'static str,
+                    details: Vec<SchemaErrorItem>,
+                }
+                let resp = VerboseRejectResponse {
+                    error: "SCHEMA_VALIDATION_FAILED",
+                    message: "请求体未能通过 JSON Schema 规范校验",
+                    details: errors,
+                };
+                let body_str = serde_json::to_string(&resp).unwrap_or_else(|_| {
+                    r#"{"error":"SCHEMA_VALIDATION_FAILED","message":"Schema validation failed"}"#
+                        .to_string()
+                });
+                return Some(PluginAction::ShortCircuit {
+                    status: reject_status,
+                    body: Bytes::from(body_str),
+                    headers: None,
+                    reason: Some("JSON Schema 规范校验未通过".to_string()),
+                });
+            }
+        } else if !validator.is_valid(&json_value) {
+            log::warn!("RequestValidator: 请求体 JSON Schema 校验失败");
+            return Some(PluginAction::reject(
+                reject_status,
+                "SCHEMA_VALIDATION_FAILED",
+                "请求体未能通过 JSON Schema 规范校验",
+            ));
+        }
+
+        None
+    }
+
     pub fn new(config: RequestValidatorConfig) -> anyhow::Result<Self> {
         if !(200..=599).contains(&config.reject_status) {
             anyhow::bail!(
@@ -164,105 +231,70 @@ impl GatewayPlugin for RequestValidatorPlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
-            let Some(state) = ctx.get_state_mut::<ValidatorState>() else {
-                return Ok(PluginAction::Continue);
-            };
+        let Some(state) = ctx.get_state_mut::<ValidatorState>() else {
+            return HookOutput::Ready(Ok(PluginAction::Continue));
+        };
 
-            match state.collector.collect_chunk(body, end_of_stream) {
-                BufferResult::Buffering => {
-                    // 中间块扣留，*body 已置为 None，避免提前泄漏给上游
-                    Ok(PluginAction::Continue)
-                }
-                BufferResult::Exceeded { current_len, limit } => {
-                    log::warn!(
-                        "RequestValidator: 请求体累计大小 [{}] 超出上限 [{}], 触发拦截",
-                        current_len,
-                        limit
-                    );
-                    Ok(PluginAction::reject(
-                        413,
-                        "Payload Too Large",
-                        &format!("请求体大小超出限制，最大允许 {} 字节", limit),
-                    ))
-                }
-                BufferResult::Completed(full_bytes) => {
-                    if full_bytes.is_empty() {
-                        return Ok(PluginAction::Continue);
-                    }
-
-                    // 1. 反序列化 JSON
-                    let json_value: serde_json::Value = match serde_json::from_slice(&full_bytes) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            log::warn!("RequestValidator: 请求体不是合法的 JSON: {:?}", e);
-                            return Ok(PluginAction::reject(
-                                self.reject_status,
-                                "INVALID_JSON",
-                                "请求体不是合法的 JSON 格式",
-                            ));
-                        }
-                    };
-
-                    // 2. 执行 Schema 校验
-                    if let Err(first_error) = self.validator.validate(&json_value) {
-                        log::warn!("RequestValidator: 请求体 JSON Schema 校验失败");
-
-                        return if self.verbose_error {
-                            let mut errors = Vec::new();
-                            // 收集所有校验错误
-                            for err in self.validator.iter_errors(&json_value) {
-                                errors.push(SchemaErrorItem {
-                                    path: err.instance_path.to_string(),
-                                    message: err.to_string(),
-                                });
-                            }
-                            if errors.is_empty() {
-                                errors.push(SchemaErrorItem {
-                                    path: first_error.instance_path.to_string(),
-                                    message: first_error.to_string(),
-                                });
-                            }
-
-                            #[derive(Serialize)]
-                            struct VerboseRejectResponse {
-                                error: &'static str,
-                                message: &'static str,
-                                details: Vec<SchemaErrorItem>,
-                            }
-
-                            let resp = VerboseRejectResponse {
-                                error: "SCHEMA_VALIDATION_FAILED",
-                                message: "请求体未能通过 JSON Schema 规范校验",
-                                details: errors,
-                            };
-
-                            let body_str = serde_json::to_string(&resp).unwrap_or_else(|_| {
-                            r#"{"error":"SCHEMA_VALIDATION_FAILED","message":"Schema validation failed"}"#
-                                .to_string()
-                        });
-
-                            Ok(PluginAction::ShortCircuit {
-                                status: self.reject_status,
-                                body: Bytes::from(body_str),
-                                headers: None,
-                                reason: Some("JSON Schema 规范校验未通过".to_string()),
-                            })
-                        } else {
-                            Ok(PluginAction::reject(
-                                self.reject_status,
-                                "SCHEMA_VALIDATION_FAILED",
-                                "请求体未能通过 JSON Schema 规范校验",
-                            ))
-                        };
-                    }
-
-                    // 校验通过：一次性注入完整的请求体发往上游后端
-                    *body = Some(full_bytes);
-                    Ok(PluginAction::Continue)
-                }
+        match state.collector.collect_chunk(body, end_of_stream) {
+            BufferResult::Buffering => {
+                // 中间块扣留，*body 已置为 None，避免提前泄漏给上游
+                HookOutput::Ready(Ok(PluginAction::Continue))
             }
-        })())
+            BufferResult::Exceeded { current_len, limit } => {
+                log::warn!(
+                    "RequestValidator: 请求体累计大小 [{}] 超出上限 [{}], 触发拦截",
+                    current_len,
+                    limit
+                );
+                HookOutput::Ready(Ok(PluginAction::reject(
+                    413,
+                    "Payload Too Large",
+                    &format!("请求体大小超出限制，最大允许 {} 字节", limit),
+                )))
+            }
+            BufferResult::Completed(full_bytes) => {
+                if full_bytes.is_empty() {
+                    return HookOutput::Ready(Ok(PluginAction::Continue));
+                }
+
+                if full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD {
+                    let validator = Arc::clone(&self.validator);
+                    let reject_status = self.reject_status;
+                    let verbose_error = self.verbose_error;
+                    return HookOutput::Pending(Box::pin(async move {
+                        let bytes_for_task = full_bytes.clone();
+                        let rejection = tokio::task::spawn_blocking(move || {
+                            Self::validate_json_payload(
+                                &validator,
+                                &bytes_for_task,
+                                reject_status,
+                                verbose_error,
+                            )
+                        })
+                        .await?;
+
+                        if let Some(action) = rejection {
+                            return Ok(action);
+                        }
+                        *body = Some(full_bytes);
+                        Ok(PluginAction::Continue)
+                    }));
+                }
+
+                if let Some(action) = Self::validate_json_payload(
+                    &self.validator,
+                    &full_bytes,
+                    self.reject_status,
+                    self.verbose_error,
+                ) {
+                    return HookOutput::Ready(Ok(action));
+                }
+
+                // 校验通过：一次性注入完整的请求体发往上游后端
+                *body = Some(full_bytes);
+                HookOutput::Ready(Ok(PluginAction::Continue))
+            }
+        }
     }
 }
 

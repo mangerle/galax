@@ -8,8 +8,9 @@ use crate::traits::{
 use bytes::Bytes;
 pub use config::{CacheEntry, ResponseCacheConfig};
 use config::{
-    PendingCacheState, SHARED_CACHE_DEFAULT_BYTES, build_bounded_cache, is_not_modified_since,
-    matches_if_none_match, parse_cache_control, shared_response_cache, should_bypass_cache,
+    PendingCacheState, SHARED_CACHE_DEFAULT_BYTES, SHARED_CACHE_DEFAULT_ENTRIES,
+    build_bounded_cache, is_not_modified_since, matches_if_none_match, parse_cache_control,
+    shared_response_cache, should_bypass_cache,
 };
 use mini_moka::sync::Cache;
 use pingora::http::ResponseHeader;
@@ -32,10 +33,10 @@ pub struct ResponseCachePlugin {
 
 impl ResponseCachePlugin {
     pub fn new(config: ResponseCacheConfig) -> anyhow::Result<Self> {
-        let cache = if config.max_memory_bytes > 0
-            && config.max_memory_bytes < SHARED_CACHE_DEFAULT_BYTES
-        {
-            build_bounded_cache(config.max_memory_bytes)
+        let uses_default_bounds = config.max_memory_bytes == SHARED_CACHE_DEFAULT_BYTES
+            && config.max_entries == SHARED_CACHE_DEFAULT_ENTRIES;
+        let cache = if !uses_default_bounds && config.max_memory_bytes > 0 {
+            build_bounded_cache(config.max_memory_bytes, config.max_entries)
         } else {
             shared_response_cache().clone()
         };

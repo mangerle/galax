@@ -11,8 +11,9 @@ pub use body_collector::{BodyBufferCollector, BufferResult};
 pub use context::{GrpcStatusState, PluginCtx};
 pub use factory::{PluginRegistry, create_plugin, validate_plugin};
 pub use impls::{
-    ApiSignaturePlugin, BodySizeLimitPlugin, CircuitBreakerPlugin, CorsPlugin, GrayReleasePlugin,
-    HeaderPlugin, IpRestrictionPlugin, JwtPlugin, RateLimitPlugin, RedirectPlugin, RequestIdPlugin,
+    ApiSignaturePlugin, BodySizeLimitPlugin, CircuitBreakerPlugin, CorsPlugin, HeaderPlugin,
+    IpRestrictionPlugin, JwtPlugin, RateLimitPlugin, RedirectPlugin, RequestIdPlugin,
+    TrafficRoutingPlugin,
 };
 pub use meta::{PluginMeta, all_plugin_metas};
 

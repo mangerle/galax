@@ -89,31 +89,47 @@ pub(super) struct PendingCacheState {
 
 /// 全局共享有界响应缓存池默认上限 (512MB)
 pub(super) const SHARED_CACHE_DEFAULT_BYTES: u64 = 512 * 1024 * 1024;
+/// 全局共享有界响应缓存池默认最大条目数
+pub(super) const SHARED_CACHE_DEFAULT_ENTRIES: usize = 10000;
 
 /// 全局共享响应缓存池，避免多路由各自独立分配 512MB 叠加导致 OOM，
 /// 同时使热更新重建插件实例时已缓存响应不被瞬间清空而引发穿透雪崩。
 static SHARED_RESPONSE_CACHE: std::sync::OnceLock<Cache<String, Arc<CacheEntry>>> =
     std::sync::OnceLock::new();
 
-pub(super) fn build_bounded_cache(max_mem: u64) -> Cache<String, Arc<CacheEntry>> {
-    // 按条目实际字节数计算权重以施加内存硬限制 (RES-2), 并配置 24 小时无访问主动淘汰冷数据
+pub(super) fn build_bounded_cache(
+    max_mem: u64,
+    max_entries: usize,
+) -> Cache<String, Arc<CacheEntry>> {
+    let effective_mem = max_mem.max(1);
+    // 通过将单条目最低权重设为 ceil(effective_mem / max_entries)，
+    // 使单一 max_capacity 同时强制满足内存上限与条目数上限。
+    let min_entry_weight = if max_entries > 0 {
+        effective_mem.div_ceil(max_entries as u64).max(1)
+    } else {
+        1
+    };
+
     Cache::builder()
-        .max_capacity(max_mem)
+        .max_capacity(effective_mem)
         .time_to_idle(Duration::from_secs(86400))
-        .weigher(|_k, v: &Arc<CacheEntry>| {
+        .weigher(move |_k, v: &Arc<CacheEntry>| {
             let headers_size: usize = v
                 .headers
                 .iter()
                 .map(|(k, val)| k.len() + val.len() + 32)
                 .sum();
-            let est_bytes = size_of::<CacheEntry>() + v.body.len() + headers_size;
-            u32::try_from(est_bytes).unwrap_or(u32::MAX).max(1)
+            let est_bytes = (size_of::<CacheEntry>() + v.body.len() + headers_size) as u64;
+            let weighted = est_bytes.max(min_entry_weight);
+            u32::try_from(weighted).unwrap_or(u32::MAX).max(1)
         })
         .build()
 }
 
 pub(super) fn shared_response_cache() -> &'static Cache<String, Arc<CacheEntry>> {
-    SHARED_RESPONSE_CACHE.get_or_init(|| build_bounded_cache(SHARED_CACHE_DEFAULT_BYTES))
+    SHARED_RESPONSE_CACHE.get_or_init(|| {
+        build_bounded_cache(SHARED_CACHE_DEFAULT_BYTES, SHARED_CACHE_DEFAULT_ENTRIES)
+    })
 }
 
 /// 规范化 ETag 用于 If-None-Match 弱验证符比对 (RFC 7232 §3.2)

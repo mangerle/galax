@@ -80,21 +80,24 @@ enum StreamCompressor {
 
 impl StreamCompressor {
     fn new(algo: CompressionAlgo, level: u32) -> anyhow::Result<Self> {
+        // 同步 response_body_filter 运行在事件循环工作线程中，
+        // 将压缩等级上限钳制在 1..=6 以防止 Brotli 11 / Zstd 22 导致严重尾延迟。
+        let safe_level = level.clamp(1, 6);
         match algo {
             CompressionAlgo::Gzip => {
-                let lvl = GzLevel::new(level.min(9));
+                let lvl = GzLevel::new(safe_level);
                 Ok(Self::Gzip(GzEncoder::new(Vec::new(), lvl)))
             }
             CompressionAlgo::Brotli => {
                 let params = brotli::enc::backward_references::BrotliEncoderParams {
-                    quality: level.min(11) as i32,
+                    quality: safe_level as i32,
                     ..Default::default()
                 };
                 let writer = brotli::CompressorWriter::with_params(Vec::new(), 4096, &params);
                 Ok(Self::Brotli(Box::new(writer)))
             }
             CompressionAlgo::Zstd => {
-                let encoder = zstd::Encoder::new(Vec::new(), level.min(22) as i32)
+                let encoder = zstd::Encoder::new(Vec::new(), safe_level as i32)
                     .map_err(|e| anyhow::anyhow!("创建 Zstd 压缩器失败: {:?}", e))?;
                 Ok(Self::Zstd(encoder))
             }
@@ -105,19 +108,16 @@ impl StreamCompressor {
         match self {
             Self::Gzip(enc) => {
                 enc.write_all(chunk)?;
-                enc.flush()?;
                 let out = std::mem::take(enc.get_mut());
                 Ok(out)
             }
             Self::Brotli(enc) => {
                 enc.write_all(chunk)?;
-                enc.flush()?;
                 let out = std::mem::take(enc.get_mut());
                 Ok(out)
             }
             Self::Zstd(enc) => {
                 enc.write_all(chunk)?;
-                enc.flush()?;
                 let out = std::mem::take(enc.get_mut());
                 Ok(out)
             }
