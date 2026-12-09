@@ -141,7 +141,6 @@ crate::register_plugin!(TrafficColorationPlugin, "TrafficColoration");
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_traffic_coloration_config_defaults() {
@@ -180,7 +179,7 @@ mod tests {
             port: 8080,
             weight: 100,
             metadata: meta1,
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            sni_host: None,
         });
 
         let inst2 = Arc::new(ServiceInstance {
@@ -190,7 +189,7 @@ mod tests {
             port: 8080,
             weight: 100,
             metadata: meta2,
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            sni_host: None,
         });
 
         let inst3 = Arc::new(ServiceInstance {
@@ -200,7 +199,7 @@ mod tests {
             port: 8080,
             weight: 100,
             metadata: meta3,
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            sni_host: None,
         });
 
         let mut instances = vec![inst1, inst2, inst3.clone()];

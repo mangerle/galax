@@ -127,8 +127,6 @@ mod tests {
     use crate::client::DiscoveryClient;
     use galax_common::{DiscoveryConfig, ServiceInstance};
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
-
     fn inst(id: &str, ip: &str, port: u16) -> ServiceInstance {
         ServiceInstance {
             instance_id: id.to_string(),
@@ -137,7 +135,7 @@ mod tests {
             port,
             weight: 100,
             metadata: HashMap::new(),
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            sni_host: None,
         }
     }
 

@@ -207,7 +207,6 @@ crate::register_plugin!(CanarySplitPlugin, "CanarySplit");
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_canary_split_config_validation() {
@@ -254,7 +253,7 @@ mod tests {
             port: 8080,
             weight: 100,
             metadata: meta1,
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            sni_host: None,
         });
 
         let inst2 = Arc::new(ServiceInstance {
@@ -264,7 +263,7 @@ mod tests {
             port: 8080,
             weight: 100,
             metadata: meta2,
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            sni_host: None,
         });
 
         // 陈旧测试修复:旧实现在此复制了一份 retain+backup 逻辑(而非调用
@@ -294,7 +293,7 @@ mod tests {
                 port: 8080,
                 weight: 100,
                 metadata,
-                active_conns: Arc::new(AtomicUsize::new(0)),
+                sni_host: None,
             })
         }
         let plugin = |weight: f64| {
@@ -373,7 +372,7 @@ mod tests {
             port: 8080,
             weight: 100,
             metadata: meta1,
-            active_conns: Arc::new(AtomicUsize::new(0)),
+            sni_host: None,
         });
 
         let mut instances = vec![inst1];

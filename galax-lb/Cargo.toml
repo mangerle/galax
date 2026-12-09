@@ -16,7 +16,6 @@ futures = { workspace = true }
 tokio = { workspace = true }
 arc-swap = { workspace = true }
 dashmap = { workspace = true }
-mini-moka = { workspace = true }
 log = { workspace = true }
 anyhow = { workspace = true }
 # 指标采集:版本须与 galax-core 依赖的 prometheus 对齐,否则全局 registry 按版本隔离,

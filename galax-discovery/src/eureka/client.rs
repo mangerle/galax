@@ -353,7 +353,7 @@ pub(crate) fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
                 port,
                 metadata: inst.metadata,
                 weight,
-                active_conns: Default::default(),
+                sni_host: None,
             });
         }
         if !instances.is_empty() {

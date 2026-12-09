@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
 
 fn make_instance(id: &str, ip: &str, lane: Option<&str>) -> Arc<ServiceInstance> {
     let mut metadata = HashMap::new();
@@ -13,7 +12,7 @@ fn make_instance(id: &str, ip: &str, lane: Option<&str>) -> Arc<ServiceInstance>
         port: 8080,
         metadata,
         weight: 100,
-        active_conns: Arc::new(AtomicUsize::new(0)),
+        sni_host: None,
     })
 }
 

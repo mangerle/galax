@@ -8,7 +8,6 @@ use galax_common::IpVersion;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -245,11 +244,11 @@ impl DnsDiscoveryClient {
                 service_name: service_name.to_string(),
                 ip,
                 port: lookup_port,
-                // 存储 domain 供 proxy 层重写 Host 头和 SNI:
-                // DNS 发现源的 domain 与 service_name 解耦,转发时需要用域名而非服务名
-                metadata: HashMap::from([("_dns_domain".to_string(), domain.to_string())]),
+                metadata: HashMap::new(),
                 weight: 100,
-                active_conns: Arc::new(AtomicUsize::new(0)),
+                // 存储 domain 供 proxy 层与健康检查重写 Host 头和 SNI:
+                // DNS 发现源的 domain 与 service_name 解耦,转发时需要用域名而非服务名
+                sni_host: Some(domain.to_string()),
             });
         }
 

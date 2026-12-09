@@ -139,7 +139,7 @@ mod tests {
             port: 8081,
             metadata: meta_v1,
             weight: 100,
-            active_conns: Default::default(),
+            sni_host: None,
         });
 
         let inst_baseline = Arc::new(ServiceInstance {
@@ -149,7 +149,7 @@ mod tests {
             port: 8080,
             metadata: HashMap::new(),
             weight: 100,
-            active_conns: Default::default(),
+            sni_host: None,
         });
 
         let mut instances = vec![inst_v1.clone(), inst_baseline.clone()];

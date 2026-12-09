@@ -1,17 +1,18 @@
-use futures::FutureExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use futures::FutureExt;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 
 use galax_common::{HealthCheckConfig, LbPolicy};
 use galax_discovery::DiscoveryClient;
 
-use crate::load_balancer::ServiceLoadBalancer;
+use crate::service_lb::ServiceLoadBalancer;
 
 /// 单服务的懒加载 cell:OnceCell 内保存 `Result<LB + watch 转发任务句柄>`,
 /// 构建失败时调用方移除 cell 使下次请求重试。
@@ -35,18 +36,9 @@ pub struct LoadBalancerRegistry {
     /// 为 `None` 表示该服务不启用健康检查。
     health_check_configs: ArcSwap<HashMap<String, Option<HealthCheckConfig>>>,
     /// 服务名 → [`OnceCell`]<LB> 的并发映射,单字段同时承担「热路径读」与「懒加载初始化」职责。
-    ///
-    /// - [`DashMap`] 分片锁:热路径读读并发,不串行化(原 `TokioMutex` 全局锁方案的天花板
-    ///   约 42k QPS 即源于读写都串行);冷路径 `entry().or_insert_with()` 原子插入,无需 clone 整表。
-    /// - [`OnceCell`] SingleFlight:并发首次访问只初始化一次,避免重复拉取实例 / 重复订阅变更回调。
-    ///
-    /// 相比「无锁读缓存 + 加锁初始化表」的双字段方案,单字段省去了两份映射的一致性维护
-    /// (`get_or_create` 双写、`apply_policies` 双删),代价是热路径从纯无锁读降为分片读锁。
-    /// cell 存 `Result`:构建失败(首次拉取/订阅失败)时调用方移除 cell 使下次请求重试,
-    /// 避免「失败后永久 503 直到策略变更驱逐」。
-    /// 值附带订阅句柄:驱逐时按句柄精确注销该 cell 自己注册的订阅,并发懒加载的
-    /// 新 cell 持有新句柄,不会被误删(修复驱逐异步退订与懒加载新订阅的竞态)。
     cells: DashMap<String, LoadBalancerCell>,
+    /// 已就绪服务的无锁只读快照缓存（供数据面 O(1) 纯无锁查找，免去 DashMap 分片锁竞争）。
+    ready_cache: ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>,
     /// 跨轮次全局健康检查并发控制信号量（防止慢服务跨 tick 叠加突破并发上限）
     health_check_semaphore: Arc<tokio::sync::Semaphore>,
     /// 纳管全部健康检查探测任务的 JoinSet，Drop 时统一 abort，避免孤儿任务泄漏
@@ -78,6 +70,7 @@ impl LoadBalancerRegistry {
             service_policies: ArcSwap::new(Arc::new(service_policies)),
             health_check_configs: ArcSwap::new(Arc::new(HashMap::new())),
             cells: DashMap::new(),
+            ready_cache: ArcSwap::new(Arc::new(HashMap::new())),
             health_check_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_HEALTH_CHECKS,
             )),
@@ -85,15 +78,15 @@ impl LoadBalancerRegistry {
         }
     }
 
-    /// 返回当前已就绪的服务级负载均衡器只读快照（用于数据面直查，避免每次请求加 DashMap 读锁）。
-    pub fn snapshot_ready_lbs(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
-        self.cells
-            .iter()
-            .filter_map(|entry| match entry.value().get() {
-                Some(Ok((lb, _))) => Some((entry.key().clone(), lb.clone())),
-                _ => None,
-            })
-            .collect()
+    /// 热路径无锁查找已就绪的服务级负载均衡器（直接读取 `ready_cache`）。
+    #[inline]
+    pub fn get_ready(&self, service_name: &str) -> Option<Arc<ServiceLoadBalancer>> {
+        self.ready_cache.load().get(service_name).cloned()
+    }
+
+    /// 刷新 `ready_cache` 无锁快照（在构建、GC 回收等冷路径调用）。
+    fn refresh_ready_cache(&self) {
+        self.ready_cache.store(Arc::new(self.active_balancers()));
     }
 
     /// 注入服务发现客户端抽象。重复注入会被忽略并告警。
@@ -164,7 +157,10 @@ impl LoadBalancerRegistry {
             })
             .await;
         match result {
-            Ok((lb, _)) => Ok(lb.clone()),
+            Ok((lb, _)) => {
+                self.refresh_ready_cache();
+                Ok(lb.clone())
+            }
             Err(e) => {
                 // 构建失败(首次拉取/订阅失败,无实例变更推送通道):移除 cell,
                 // 下次请求重新走懒加载直到成功,修复「失败后永久 503」问题。
@@ -312,30 +308,48 @@ impl LoadBalancerRegistry {
         }
     }
 
-    /// 遍历所有已懒加载的负载均衡器, 对每个执行一轮健康检查。
-    ///
-    /// 服务间并发执行(上限 32):服务数多时串行遍历会使单轮耗时远超健康检查
-    /// tick(如 5s),检查积压、状态机翻转延迟;服务内部仍按各自 LB 的
-    /// health_parallel 配置决定串行或并发探测(语义不变)。
-    ///
-    /// 每服务一轮检查独立 spawn、**不等待全部完成**:旧实现 JoinSet 等全部
-    /// 轮次结束才返回,单个慢服务(串行探测下大实例表一轮可达数分钟)会把
-    /// 整个健康检查系统拖成批量积压——其余服务的检查被整体推迟到慢服务
-    /// 轮次结束,死实例的剔除与恢复检测延迟数分钟。各服务自身的 interval
-    /// 门控(last_health_check_at)与 check_in_progress 保证轮次不重叠、不
-    /// 超频,无需在调用侧等待;并发上限由共享信号量收敛(服务数多时防止
-    /// 同时打向上游的探测洪峰)。
-    pub async fn run_all_health_checks(&self) {
-        // 先快照所有已就绪 LB(Arc clone 仅增引用计数),避免遍历期间跨 await
-        // 持有 DashMap 分片读锁。
-        let lbs: Vec<Arc<ServiceLoadBalancer>> = self
+    /// 回收已下线服务（不在 `active_services` 中）的负载均衡器与 watch 转发任务。
+    pub fn gc_unused(&self, active_services: &HashSet<String>) -> usize {
+        let stale_keys: Vec<String> = self
             .cells
             .iter()
-            .filter_map(|entry| match entry.value().get() {
-                Some(Ok((lb, _))) => Some(lb.clone()),
-                _ => None,
-            })
+            .filter(|entry| !active_services.contains(entry.key()))
+            .map(|entry| entry.key().clone())
             .collect();
+        if stale_keys.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        for key in stale_keys {
+            if !active_services.contains(&key)
+                && let Some((_, cell)) = self.cells.remove(&key)
+            {
+                if let Some(Ok((_, handle))) = cell.get() {
+                    handle.abort();
+                }
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.refresh_ready_cache();
+            log::info!("已回收 {} 个已下线服务的负载均衡器与订阅任务", removed);
+        }
+        removed
+    }
+
+    /// 遍历所有已懒加载的负载均衡器, 仅对启用且到达检查间隔的服务派生探测任务。
+    pub async fn run_all_health_checks(&self) {
+        let now = Instant::now();
+        let lbs: Vec<Arc<ServiceLoadBalancer>> = self
+            .ready_cache
+            .load()
+            .values()
+            .filter(|lb| lb.try_acquire_health_check_slot(now))
+            .cloned()
+            .collect();
+        if lbs.is_empty() {
+            return;
+        }
 
         let mut tasks = self.health_check_tasks.lock();
         while tasks.try_join_next().is_some() {}
@@ -343,15 +357,10 @@ impl LoadBalancerRegistry {
             let sem = self.health_check_semaphore.clone();
             tasks.spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
+                    lb.release_health_check_slot();
                     return;
                 };
-                // 任务级 panic 用 catch_unwind 捕获:记日志暴露而非静默吞掉
-                // (状态机翻转丢失会表现为健康列表停滞,无日志难排查)。
-                // 每轮检查自愈:panic 只死本轮,下个 tick 重新执行。
-                // AssertUnwindSafe:ServiceLoadBalancer 内部为 Mutex/ArcSwap,
-                // 非 RefUnwindSafe——此处仅记录 panic 不触碰状态,单写者
-                // (check_in_progress)已保证并发一致性,标注安全。
-                if let Err(panic) = std::panic::AssertUnwindSafe(lb.run_health_check())
+                if let Err(panic) = std::panic::AssertUnwindSafe(lb.run_health_check_acquired())
                     .catch_unwind()
                     .await
                 {
@@ -416,7 +425,7 @@ mod tests {
             port: 8080,
             weight: 100,
             metadata: StdHashMap::new(),
-            active_conns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            sni_host: None,
         }
     }
 

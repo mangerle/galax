@@ -388,7 +388,7 @@ async fn test_full_reload_syncs_discovery_sources() {
             port,
             metadata: HashMap::new(),
             weight: 100,
-            active_conns: Default::default(),
+            sni_host: None,
         }
     }
 
@@ -510,69 +510,66 @@ async fn test_full_reload_syncs_discovery_sources() {
 #[tokio::test]
 async fn test_active_conns_saturating_and_reselect_cleanup() {
     use galax_discovery::ServiceInstance;
+    use galax_lb::LbNode;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
-    let inst1 = Arc::new(ServiceInstance {
+    let node1 = Arc::new(LbNode::new(Arc::new(ServiceInstance {
         service_name: "svc".to_string(),
         instance_id: "inst1".to_string(),
         ip: "127.0.0.1".to_string(),
         port: 8080,
         weight: 1,
         metadata: HashMap::new(),
-        active_conns: Default::default(),
-    });
+        sni_host: None,
+    })));
 
-    let inst2 = Arc::new(ServiceInstance {
+    let node2 = Arc::new(LbNode::new(Arc::new(ServiceInstance {
         service_name: "svc".to_string(),
         instance_id: "inst2".to_string(),
         ip: "127.0.0.2".to_string(),
         port: 8080,
         weight: 1,
         metadata: HashMap::new(),
-        active_conns: Default::default(),
-    });
+        sni_host: None,
+    })));
 
     let mut ctx = galax_plugin::GatewayCtx::default();
 
-    // 1. 模拟 select_lb_peer 挑选 inst1
-    ctx.acquire_target_instance(inst1.clone());
-    assert_eq!(inst1.active_conns.load(Ordering::Relaxed), 1);
-
-    // 2. 模拟重试重新挑选 inst2，验证旧实例 inst1 计数自动归还
-    ctx.acquire_target_instance(inst2.clone());
-
-    assert_eq!(
-        inst1.active_conns.load(Ordering::Relaxed),
-        0,
-        "旧实例计数应被正确归还"
+    // 1. 模拟 select_lb_peer 挑选 node1
+    ctx.bind_target_instance(
+        node1.instance.clone(),
+        Some(Box::new(node1.acquire_in_flight())),
     );
-    assert_eq!(
-        inst2.active_conns.load(Ordering::Relaxed),
-        1,
-        "新实例计数应增加"
+    assert_eq!(node1.active_conns(), 1);
+
+    // 2. 模拟重试重新挑选 node2，验证旧节点 node1 计数自动归还
+    ctx.bind_target_instance(
+        node2.instance.clone(),
+        Some(Box::new(node2.acquire_in_flight())),
     );
+
+    assert_eq!(node1.active_conns(), 0, "旧实例计数应被正确归还");
+    assert_eq!(node2.active_conns(), 1, "新实例计数应增加");
 
     // 3. 模拟正常 handle_logging 释放守卫
     ctx.release_target_instance();
-    assert_eq!(inst2.active_conns.load(Ordering::Relaxed), 0);
+    assert_eq!(node2.active_conns(), 0);
 
     // 4. 模拟二次释放（幂等）及 Drop 自动清理，验证不重复扣减且不下溢
     ctx.release_target_instance();
-    assert_eq!(
-        inst2.active_conns.load(Ordering::Relaxed),
-        0,
-        "重复释放应幂等归零，避免下溢"
-    );
+    assert_eq!(node2.active_conns(), 0, "重复释放应幂等归零，避免下溢");
 
     // 5. 模拟未调用 release_target_instance 直接 Drop 上下文时的自动归还
     {
         let mut scoped_ctx = galax_plugin::GatewayCtx::default();
-        scoped_ctx.acquire_target_instance(inst2.clone());
-        assert_eq!(inst2.active_conns.load(Ordering::Relaxed), 1);
+        scoped_ctx.bind_target_instance(
+            node2.instance.clone(),
+            Some(Box::new(node2.acquire_in_flight())),
+        );
+        assert_eq!(node2.active_conns(), 1);
     }
     assert_eq!(
-        inst2.active_conns.load(Ordering::Relaxed),
+        node2.active_conns(),
         0,
         "GatewayCtx Drop 时应自动归还在途连接计数"
     );
@@ -791,7 +788,6 @@ async fn test_direct_dns_failure_populates_negative_cache() {
 fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     use galax_discovery::ServiceInstance;
     use pingora::upstreams::peer::HttpPeer;
-    use std::sync::atomic::Ordering;
 
     let lb_registry = Arc::new(LoadBalancerRegistry::default());
     let gw = Gateway::new(
@@ -802,42 +798,45 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     )
     .expect("创建 Gateway 失败");
 
-    let inst1 = Arc::new(ServiceInstance {
+    let node1 = Arc::new(galax_lb::LbNode::new(Arc::new(ServiceInstance {
         service_name: "svc".to_string(),
         instance_id: "inst-1".to_string(),
         ip: "127.0.0.1".to_string(),
         port: 18081,
         weight: 100,
         metadata: HashMap::new(),
-        active_conns: Default::default(),
-    });
-    let inst2 = Arc::new(ServiceInstance {
+        sni_host: None,
+    })));
+    let node2 = Arc::new(galax_lb::LbNode::new(Arc::new(ServiceInstance {
         service_name: "svc".to_string(),
         instance_id: "inst-2".to_string(),
         ip: "127.0.0.1".to_string(),
         port: 18082,
         weight: 100,
         metadata: HashMap::new(),
-        active_conns: Default::default(),
-    });
-    let inst3 = Arc::new(ServiceInstance {
+        sni_host: None,
+    })));
+    let node3 = Arc::new(galax_lb::LbNode::new(Arc::new(ServiceInstance {
         service_name: "svc".to_string(),
         instance_id: "inst-3".to_string(),
         ip: "127.0.0.1".to_string(),
         port: 18083,
         weight: 100,
         metadata: HashMap::new(),
-        active_conns: Default::default(),
-    });
+        sni_host: None,
+    })));
 
     let mut ctx = galax_plugin::GatewayCtx::default();
     let peer1 = HttpPeer::new(("127.0.0.1", 18081), false, String::new());
     let peer2 = HttpPeer::new(("127.0.0.1", 18082), false, String::new());
     let peer3 = HttpPeer::new(("127.0.0.1", 18083), false, String::new());
 
-    // 第 1 次建连失败：应标记重试并归还 inst1 连接计数
-    ctx.acquire_target_instance(inst1.clone());
-    assert_eq!(inst1.active_conns.load(Ordering::Relaxed), 1);
+    // 第 1 次建连失败：应标记重试并归还 node1 连接计数
+    ctx.bind_target_instance(
+        node1.instance.clone(),
+        Some(Box::new(node1.acquire_in_flight())),
+    );
+    assert_eq!(node1.active_conns(), 1);
     let err1 = gw.proxy_engine().handle_fail_to_connect(
         &peer1,
         &mut ctx,
@@ -846,10 +845,13 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     assert!(err1.retry());
     assert_eq!(ctx.upstream_retry_count, 1);
     assert_eq!(ctx.failed_instances, vec!["inst-1".to_string()]);
-    assert_eq!(inst1.active_conns.load(Ordering::Relaxed), 0);
+    assert_eq!(node1.active_conns(), 0);
 
     // 第 2 次建连失败：仍允许重试
-    ctx.acquire_target_instance(inst2.clone());
+    ctx.bind_target_instance(
+        node2.instance.clone(),
+        Some(Box::new(node2.acquire_in_flight())),
+    );
     let err2 = gw.proxy_engine().handle_fail_to_connect(
         &peer2,
         &mut ctx,
@@ -858,10 +860,13 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     assert!(err2.retry());
     assert_eq!(ctx.upstream_retry_count, 2);
     assert_eq!(ctx.failed_instances, vec!["inst-1", "inst-2"]);
-    assert_eq!(inst2.active_conns.load(Ordering::Relaxed), 0);
+    assert_eq!(node2.active_conns(), 0);
 
     // 第 3 次建连失败：超过 MAX_CONNECT_RETRIES=2，不再重试
-    ctx.acquire_target_instance(inst3.clone());
+    ctx.bind_target_instance(
+        node3.instance.clone(),
+        Some(Box::new(node3.acquire_in_flight())),
+    );
     let err3 = gw.proxy_engine().handle_fail_to_connect(
         &peer3,
         &mut ctx,

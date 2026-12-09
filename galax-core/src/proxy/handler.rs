@@ -136,7 +136,7 @@ async fn run_response_plugins(
 /// 注入 DNS 发现源的真实域名 Host 头。
 fn apply_dns_host_header(upstream_request: &mut RequestHeader, ctx: &GatewayCtx) {
     if let Some(inst) = &ctx.target_instance
-        && let Some(domain) = inst.metadata.get("_dns_domain")
+        && let Some(domain) = inst.sni_host.as_deref()
     {
         let _ = upstream_request.insert_header("Host", domain);
     }

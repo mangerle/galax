@@ -1,16 +1,18 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use parking_lot::RwLock;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use galax_common::{DiscoveryConfig, DynamicConfig, TimeoutConfig};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
-use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
+use galax_lb::LoadBalancerRegistry;
 use galax_router::RouteRegistry;
 
 use crate::proxy::timeout::GlobalTimeouts;
@@ -34,12 +36,12 @@ pub use mcp::run_mcp_refresh_loop;
 pub struct ProxyEngine {
     pub state: Arc<ArcSwap<GatewayState>>,
     pub lb_registry: Arc<LoadBalancerRegistry>,
-    /// 无锁只读负载均衡器句柄缓存，消除数据面热路径每次请求的 `DashMap` 分片读锁查找
-    pub lb_handles: Arc<ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>>,
     pub session_registry: Arc<galax_mcp::SessionRegistry>,
     pub(crate) base_config: Arc<ArcSwap<DynamicConfig>>,
     pub(crate) global_timeouts: Arc<ArcSwap<GlobalTimeouts>>,
     pub(crate) dns_cache: mini_moka::sync::Cache<String, crate::proxy::peer::DnsCacheEntry>,
+    /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
+    pub(crate) dns_inflight: Arc<DashMap<String, Arc<Notify>>>,
     pub(crate) shutdown: CancellationToken,
 }
 
@@ -140,7 +142,6 @@ impl Gateway {
             .time_to_live(Duration::from_secs(30))
             .build();
 
-        let lb_handles = Arc::new(ArcSwap::new(Arc::new(lb_registry.snapshot_ready_lbs())));
         let discovery = Arc::new(CompositeDiscoveryClient::new(vec![]));
         if lb_registry.discovery_client().is_none() {
             lb_registry.set_discovery_client(discovery.clone() as Arc<dyn DiscoveryClient>);
@@ -149,11 +150,11 @@ impl Gateway {
         let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             lb_registry,
-            lb_handles,
             session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
             base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
             global_timeouts,
             dns_cache,
+            dns_inflight: Arc::new(DashMap::new()),
             shutdown: CancellationToken::new(),
         };
 

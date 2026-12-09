@@ -6,6 +6,7 @@ use anyhow::Result;
 
 use galax_common::{ChangeMask, DiscoveryDiff, DynamicConfig, HealthCheckConfig, LbPolicy};
 use galax_discovery::build_discovery_client_from_config;
+use galax_router::{RouteRegistry, UpstreamTarget};
 
 use super::{
     Gateway, GatewayState, PrefetchedOpenapi, SelectiveRebuildParams, collect_active_plugin_keys,
@@ -118,7 +119,9 @@ impl Gateway {
             .apply_health_check_configs(hc_configs)
             .await;
         self.sync_discovery_sources().await;
+        let active_services = collect_active_lb_services(&new_state.route_registry, &discovered);
         self.state.store(Arc::new(new_state));
+        self.lb_registry.gc_unused(&active_services);
 
         drop(_guard);
 
@@ -288,6 +291,11 @@ impl Gateway {
             self.sync_discovery_sources().await;
         }
         self.state.store(new_state.clone());
+        let active_services = collect_active_lb_services(
+            &new_state.route_registry,
+            &self.control.discovered_services.load(),
+        );
+        self.lb_registry.gc_unused(&active_services);
 
         drop(_guard);
 
@@ -459,6 +467,11 @@ impl Gateway {
             .discovered_services
             .store(Arc::new(services_for_build));
         self.state.store(new_state.clone());
+        let active_services = collect_active_lb_services(
+            &new_state.route_registry,
+            &self.control.discovered_services.load(),
+        );
+        self.lb_registry.gc_unused(&active_services);
 
         drop(_guard);
 
@@ -512,4 +525,18 @@ impl Gateway {
             merged_count.saturating_sub(base_routes_count)
         );
     }
+}
+
+/// 收集当前路由表与发现列表中全部仍在使用的微服务名称集合，供 LB 注册表回收已下线服务。
+fn collect_active_lb_services(
+    route_registry: &RouteRegistry,
+    discovered: &HashSet<String>,
+) -> HashSet<String> {
+    let mut active = discovered.clone();
+    for route in route_registry.routes().values() {
+        if let UpstreamTarget::LoadBalance { service_name, .. } = &route.target {
+            active.insert(service_name.clone());
+        }
+    }
+    active
 }

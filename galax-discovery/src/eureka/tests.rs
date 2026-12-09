@@ -98,7 +98,7 @@ async fn test_subscribe_immediate_initial_callback() {
         port: 8080,
         metadata: HashMap::new(),
         weight: 100,
-        active_conns: Default::default(),
+        sni_host: None,
     };
     mock_map.insert("demo-service".to_string(), vec![inst]);
     client.instances_cache.store(Arc::new(mock_map));

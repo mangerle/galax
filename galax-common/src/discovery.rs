@@ -2,8 +2,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// DNS 服务发现的 IP 地址族过滤策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -67,8 +65,8 @@ impl<'de> Deserialize<'de> for IpVersion {
     }
 }
 
-/// 服务实例信息定义。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 服务实例信息定义（纯不可变值对象，不含 LB 运行时状态）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceInstance {
     /// 实例唯一标识，用于多源去重
     /// 运行期派生字段:配置层不参与序列化(Static 由 [`DiscoveryConfig::ensure_instances`] 按 `ip#port#service` 生成,
@@ -82,7 +80,7 @@ pub struct ServiceInstance {
     pub service_name: String,
     /// 物理 IP 地址
     pub ip: String,
-    /// 物理端口
+    /// 物理端口（`0` 表示由路由协议默认端口兜底，建议使用 [`Self::effective_port`] 获取有效端口）
     pub port: u16,
     /// 元数据(KV),用于灰度路由等场景;灰度插件按指定 key 的 value 匹配请求头
     #[serde(default)]
@@ -90,57 +88,23 @@ pub struct ServiceInstance {
     /// 权重，默认值为 100
     #[serde(default = "ServiceInstance::default_weight")]
     pub weight: u32,
-    /// 实例当前的活跃连接数
-    #[serde(skip, default = "ServiceInstance::default_active_conns")]
-    pub active_conns: Arc<AtomicUsize>,
+    /// 上游 TLS SNI 主机名（如 DNS 发现源解析前的原始域名），替代 metadata 中的 `_dns_domain` 魔法键
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni_host: Option<String>,
 }
 
 impl ServiceInstance {
     fn default_weight() -> u32 {
         100
     }
-    fn default_active_conns() -> Arc<AtomicUsize> {
-        Arc::new(AtomicUsize::new(0))
-    }
-}
 
-// 手动实现 PartialEq:排除 active_conns(Arc<AtomicUsize> 运行时状态)。
-// 实例判等只基于身份与配置字段;反序列化来的实例各自持有独立计数器,不应参与相等性比较。
-impl PartialEq for ServiceInstance {
-    fn eq(&self, other: &Self) -> bool {
-        self.instance_id == other.instance_id
-            && self.service_name == other.service_name
-            && self.ip == other.ip
-            && self.port == other.port
-            && self.metadata == other.metadata
-            && self.weight == other.weight
-    }
-}
-
-impl Eq for ServiceInstance {}
-
-/// 在途连接数 RAII 守卫：构造时原子递增 `instance.active_conns`，
-/// 析构（`Drop`）时自动执行饱和递减，确保异常路径、panic 或重试切换时零泄漏。
-pub struct InFlightGuard {
-    instance: Arc<ServiceInstance>,
-}
-
-impl InFlightGuard {
-    /// 创建守卫并递增实例的在途连接计数。
-    pub fn acquire(instance: Arc<ServiceInstance>) -> Self {
-        instance.active_conns.fetch_add(1, Ordering::Relaxed);
-        Self { instance }
-    }
-
-    /// 获取关联实例的共享引用。
-    pub fn instance(&self) -> &Arc<ServiceInstance> {
-        &self.instance
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        crate::atomic_saturating_dec(&self.instance.active_conns, Ordering::Relaxed);
+    /// 返回实际连接端口：若配置端口为 `0`（如 DNS 未指定端口），则按是否 TLS 回落到 `443` / `80`。
+    pub fn effective_port(&self, is_tls: bool) -> u16 {
+        if self.port == 0 {
+            if is_tls { 443 } else { 80 }
+        } else {
+            self.port
+        }
     }
 }
 
@@ -430,7 +394,7 @@ mod tests {
             port,
             metadata: HashMap::new(),
             weight: 100,
-            active_conns: Default::default(),
+            sni_host: None,
         }
     }
 

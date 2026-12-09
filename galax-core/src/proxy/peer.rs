@@ -1,14 +1,19 @@
+use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use log::{debug, error};
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
+use tokio::sync::Notify;
 
-use galax_common::{TimeoutConfig, UpstreamProtocol};
+use galax_common::{ServiceInstance, TimeoutConfig, UpstreamProtocol};
+use galax_lb::LbNode;
 use galax_plugin::GatewayCtx;
 use galax_router::{Route, UpstreamTarget};
 
@@ -65,22 +70,13 @@ impl ProxyEngine {
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(String, u16, String, UpstreamProtocol)> {
-        let lb = if let Some(cached) = self.lb_handles.load().get(service_name).cloned() {
-            cached
-        } else {
-            let created = self
+        let lb = match self.lb_registry.get_ready(service_name) {
+            Some(cached) => cached,
+            None => self
                 .lb_registry
                 .get_or_create_load_balancer(service_name)
                 .await
-                .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
-            let svc_owned = service_name.to_string();
-            let lb_clone = created.clone();
-            self.lb_handles.rcu(move |existing| {
-                let mut next = (**existing).clone();
-                next.insert(svc_owned.clone(), lb_clone.clone());
-                Arc::new(next)
-            });
-            created
+                .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?,
         };
 
         let pipeline = ctx.plugins.clone();
@@ -89,11 +85,18 @@ impl ProxyEngine {
             .is_some_and(|p| p.has_upstream_peer_filters());
         let has_failed_exclusions = !ctx.failed_instances.is_empty();
 
-        let chosen_instance = if has_peer_filter || has_failed_exclusions {
-            let mut instances = (*lb.healthy_instances()).clone();
-            if has_failed_exclusions {
-                instances.retain(|inst| !ctx.failed_instances.contains(&inst.instance_id));
-            }
+        let (node, track_conns) = if has_peer_filter || has_failed_exclusions {
+            let compiled = lb.healthy_nodes();
+            let mut instances: Vec<Arc<ServiceInstance>> = compiled
+                .nodes
+                .iter()
+                .filter(|n| {
+                    !has_failed_exclusions
+                        || !ctx.failed_instances.contains(&n.instance.instance_id)
+                })
+                .map(|n| n.instance.clone())
+                .collect();
+
             if let Some(ref p) = pipeline {
                 for plugin in p.upstream_peer_filters.iter() {
                     if let Err(e) = plugin
@@ -114,45 +117,50 @@ impl ProxyEngine {
             if instances.is_empty() {
                 return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
             }
+            let kept: HashSet<&str> = instances.iter().map(|i| i.instance_id.as_str()).collect();
+            let subset: Vec<Arc<LbNode>> = compiled
+                .nodes
+                .iter()
+                .filter(|n| kept.contains(n.instance.instance_id.as_str()))
+                .cloned()
+                .collect();
             let mut ip_buf = [0u8; 16];
             let hash_key = ctx.client_ip_hash_bytes(&mut ip_buf);
-            lb.choose_with_key(&instances, hash_key)
+            let picked = compiled
+                .choose_subset(&subset, hash_key)
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
+            (picked, compiled.track_conns)
         } else {
             let mut ip_buf = [0u8; 16];
             let hash_key = ctx.client_ip_hash_bytes(&mut ip_buf);
-            lb.choose_primary_with_key(hash_key)
+            lb.select_primary(hash_key)
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?
         };
 
-        let instance = chosen_instance
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
-
+        let port = node.instance.effective_port(is_tls);
         debug!(
             "成功挑选微服务 [{}] 后端实例: {}:{}",
-            service_name, instance.ip, instance.port
+            service_name, node.instance.ip, port
         );
 
         let sni = if is_tls {
-            // DNS 发现源:实例 metadata 中的 _dns_domain 是真实域名,用作 SNI
-            instance
-                .metadata
-                .get("_dns_domain")
-                .cloned()
+            node.instance
+                .sni_host
+                .clone()
                 .unwrap_or_else(|| service_name.to_string())
         } else {
             String::new()
         };
 
-        // port=0 是 DNS 发现源 port 缺省时的哨兵值:按路由 TLS 设置取默认端口。
-        // 与 resolve_direct_peer 的 default_port 逻辑一致。
-        let port = if instance.port == 0 {
-            if is_tls { 443 } else { 80 }
+        let guard = if track_conns {
+            Some(Box::new(node.acquire_in_flight()) as Box<dyn std::any::Any + Send + Sync>)
         } else {
-            instance.port
+            None
         };
+        let ip = node.instance.ip.clone();
+        ctx.bind_target_instance(node.instance.clone(), guard);
 
-        ctx.bind_target_instance(instance.clone(), lb.needs_conn_tracking());
-
-        Ok((instance.ip.clone(), port, sni, protocol))
+        Ok((ip, port, sni, protocol))
     }
 
     pub(crate) async fn resolve_direct_peer(
@@ -227,6 +235,49 @@ impl ProxyEngine {
                 .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
         }
 
+        // SingleFlight：过期瞬间同一域名只放行一个 Leader 执行系统 DNS 查询，其余 Follower 等待复用缓存
+        let leader_notify = match self.dns_inflight.entry(cache_key.clone()) {
+            Entry::Occupied(entry) => {
+                let notify = entry.get().clone();
+                drop(entry);
+                if let Some(fresh) = self.dns_cache.get(&cache_key)
+                    && fresh.expires_at > Instant::now()
+                {
+                    return pick_resolved_addr(&fresh.addrs)
+                        .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(6), notify.notified()).await;
+                if let Some(fresh) = self.dns_cache.get(&cache_key) {
+                    return pick_resolved_addr(&fresh.addrs)
+                        .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
+                }
+                return Err(pingora::Error::new_str(proxy_err::DNS_RESOLVE_TIMED_OUT));
+            }
+            Entry::Vacant(entry) => {
+                let notify = Arc::new(Notify::new());
+                entry.insert(notify.clone());
+                notify
+            }
+        };
+
+        struct DnsInflightGuard {
+            inflight: Arc<DashMap<String, Arc<Notify>>>,
+            key: String,
+            notify: Arc<Notify>,
+        }
+        impl Drop for DnsInflightGuard {
+            fn drop(&mut self) {
+                self.inflight
+                    .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.notify));
+                self.notify.notify_waiters();
+            }
+        }
+        let _inflight_guard = DnsInflightGuard {
+            inflight: self.dns_inflight.clone(),
+            key: cache_key.clone(),
+            notify: leader_notify,
+        };
+
         // 显式超时:慢 DNS 不再无限挂起请求槽(系统 resolver 最坏阻塞到 OS 超时)。
         let lookup_res = tokio::time::timeout(
             Duration::from_secs(5),
@@ -256,7 +307,7 @@ impl ProxyEngine {
             cache_key,
             DnsCacheEntry {
                 addrs: addrs.clone(),
-                expires_at: now + ttl,
+                expires_at: Instant::now() + ttl,
             },
         );
 

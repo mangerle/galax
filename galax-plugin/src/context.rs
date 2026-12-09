@@ -1,5 +1,5 @@
 use crate::traits::CompiledPluginPipeline;
-use galax_discovery::{InFlightGuard, ServiceInstance};
+use galax_discovery::ServiceInstance;
 use galax_router::Route;
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -29,8 +29,8 @@ pub struct GatewayCtx {
     pub path_params: Vec<(String, String)>,
     /// 最终挑选出的物理服务后端实例
     pub target_instance: Option<Arc<ServiceInstance>>,
-    /// 在途连接数 RAII 守卫：随重试替换或请求上下文析构自动归还 `active_conns`
-    in_flight_guard: Option<InFlightGuard>,
+    /// 在途连接数 RAII 守卫（类型擦除）：随重试替换或请求上下文析构自动释放，解除插件层对 LB 实现细节的耦合
+    in_flight_guard: Option<Box<dyn Any + Send + Sync>>,
     /// 本请求内连接失败并已记录避让的实例 ID 列表（正常路径零分配）
     pub failed_instances: Vec<String>,
     /// 上游建连阶段自动重试次数
@@ -138,25 +138,16 @@ impl GatewayCtx {
         self.protocol_states.contains_key(&TypeId::of::<T>())
     }
 
-    /// 绑定当前请求选中的目标实例。
-    ///
-    /// 仅当 `track_conns` 为 `true`（如 `LeastConnections` / `P2c` 策略）时才创建
-    /// [`InFlightGuard`] 递增 `active_conns`，其余策略仅记录 `target_instance`
-    /// 供访问日志与建连失败重试排除使用，避免热点实例原子写竞争。
-    pub fn bind_target_instance(&mut self, instance: Arc<ServiceInstance>, track_conns: bool) {
-        self.in_flight_guard = if track_conns {
-            Some(InFlightGuard::acquire(instance.clone()))
-        } else {
-            None
-        };
-        self.target_instance = Some(instance);
-    }
-
-    /// 获取或替换当前请求的物理服务后端实例，并由 RAII 守卫托管 `active_conns`。
+    /// 绑定当前请求选中的目标实例及可选的在途连接数守卫。
     ///
     /// 若此前已绑定旧实例（例如重试切换节点），旧守卫会在替换瞬间自动析构并归还计数。
-    pub fn acquire_target_instance(&mut self, instance: Arc<ServiceInstance>) {
-        self.bind_target_instance(instance, true);
+    pub fn bind_target_instance(
+        &mut self,
+        instance: Arc<ServiceInstance>,
+        guard: Option<Box<dyn Any + Send + Sync>>,
+    ) {
+        self.in_flight_guard = guard;
+        self.target_instance = Some(instance);
     }
 
     /// 显式释放当前请求的在途连接守卫（幂等）。

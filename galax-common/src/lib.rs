@@ -19,7 +19,7 @@ pub use config::{
     validate_certificate_entity, validate_discovery_source_entity, validate_domain_entity,
     validate_mcp_entity, validate_route_entity, validate_service_entity, validate_services,
 };
-pub use discovery::{DiscoveryConfig, InFlightGuard, IpVersion, ServiceInstance};
+pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
 pub use mcp::{
     DEFAULT_PATH_PREFIX, RESERVED_SERVICE_NAMES, SseEndpointMode, strip_upstream_prefix,
 };

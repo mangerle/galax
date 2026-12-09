@@ -323,6 +323,6 @@ fn map_nacos_instance(
         } else {
             100
         },
-        active_conns: Default::default(),
+        sni_host: None,
     })
 }
