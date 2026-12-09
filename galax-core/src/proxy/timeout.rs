@@ -1,6 +1,86 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use galax_common::TimeoutConfig;
+use galax_common::{ServiceConfig, TimeoutConfig, UpstreamProtocol};
+use galax_router::{Route, UpstreamTarget};
+use pingora::protocols::TcpKeepalive;
+use pingora::protocols::tls::ALPN;
+use pingora::upstreams::peer::HttpPeer;
+
+/// 编译期预计算的 Upstream Peer 策略（ALPN + 四级超时 + TCP Keepalive）。
+///
+/// 在控制面构建 `CompiledRoute` 时一次性计算并固化到路由快照中，
+/// 彻底消除数据面 `upstream_peer` 每次请求加锁/无锁读 `base_config` + `global_timeouts` 重算的开销。
+#[derive(Debug, Clone)]
+pub struct PrecomputedPeerPolicy {
+    pub alpn: Option<ALPN>,
+    pub connection_timeout: Duration,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+    pub idle_timeout: Option<Duration>,
+    pub tcp_keepalive: Option<TcpKeepalive>,
+}
+
+impl PrecomputedPeerPolicy {
+    /// 根据路由定义、服务级配置与全局超时基线在控制面预计算 Peer 策略。
+    pub(crate) fn from_route(
+        route: &Route,
+        services: &BTreeMap<String, ServiceConfig>,
+        global: &GlobalTimeouts,
+    ) -> Self {
+        let (protocol, service_timeout) = match &route.target {
+            UpstreamTarget::LoadBalance {
+                service_name,
+                protocol,
+                ..
+            } => (
+                *protocol,
+                services.get(service_name).and_then(|s| s.timeout.as_ref()),
+            ),
+            UpstreamTarget::Direct { protocol, .. } => (*protocol, None),
+            UpstreamTarget::Mcp => (UpstreamProtocol::Http, None),
+        };
+        let route_timeout = route.timeout.as_ref();
+        let is_ws = route.target.is_ws();
+
+        Self {
+            alpn: (protocol == UpstreamProtocol::Http2).then_some(ALPN::H2),
+            connection_timeout: resolve_connect_timeout(
+                route_timeout,
+                service_timeout,
+                global.connect,
+            ),
+            read_timeout: resolve_read_timeout(route_timeout, service_timeout, global.read, is_ws),
+            write_timeout: resolve_write_timeout(
+                route_timeout,
+                service_timeout,
+                global.write,
+                is_ws,
+            ),
+            idle_timeout: resolve_idle_timeout(route_timeout, service_timeout, global.idle, is_ws),
+            tcp_keepalive: resolve_tcp_keepalive(
+                route_timeout,
+                service_timeout,
+                global.tcp_keepalive_idle,
+                global.tcp_keepalive_interval,
+                global.tcp_keepalive_count,
+            ),
+        }
+    }
+
+    /// 将预计算策略直接写入 [`HttpPeer`]，零查表与零计算。
+    #[inline]
+    pub fn apply_to(&self, peer: &mut HttpPeer) {
+        if let Some(ref alpn) = self.alpn {
+            peer.options.alpn = alpn.clone();
+        }
+        peer.options.connection_timeout = Some(self.connection_timeout);
+        peer.options.read_timeout = Some(self.read_timeout);
+        peer.options.write_timeout = Some(self.write_timeout);
+        peer.options.idle_timeout = self.idle_timeout;
+        peer.options.tcp_keepalive = self.tcp_keepalive.clone();
+    }
+}
 
 /// 全局上游超时基线,由启动配置的 [`TimeoutConfig`] 解析而来(秒 -> Duration)。
 ///

@@ -67,7 +67,12 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
         }
     });
 
-    let main_writer = build_writer(config)?;
+    let (main_writer, main_guard) = build_writer(config)?;
+    if let Some(guard) = main_guard
+        && let Ok(mut guards) = LOG_GUARDS.lock()
+    {
+        guards.push(guard);
+    }
 
     // 5. 独立访问日志（Access Log）Layer 构建:
     // 当 access_log.enabled 为 true 且配置了独立 path 时，自动挂载一个专门监听 target: "access" 的 Layer
@@ -228,22 +233,25 @@ fn compute_ansi(config: &LogConfig) -> bool {
 
 /// 按配置构建日志输出 writer。
 ///
-/// 根据 file / console 的启用状态组合 writer:
-/// - 两者都开:用 [`Tee`] 合并,文件与终端双写;
-/// - 仅 file:文件 writer;
-/// - 仅 console:终端 writer;
-/// - 都关:返回错误(至少需开启一个输出目标)。
-///
-/// 用 `BoxMakeWriter` 类型擦除,统一异构 writer 类型。
-fn build_writer(config: &LogConfig) -> Result<BoxMakeWriter> {
+/// 根据 file / console 的启用状态组合 writer，并在启用文件输出时通过
+/// `tracing_appender::non_blocking` 卸载磁盘 I/O，避免同步抢锁阻塞 Pingora 工作线程。
+fn build_writer(config: &LogConfig) -> Result<(BoxMakeWriter, Option<WorkerGuard>)> {
     match (config.file.enabled, config.console.enabled) {
         (true, true) => {
             let file_w = build_file_writer(&config.file)?;
+            let (non_blocking, guard) = tracing_appender::non_blocking(file_w);
             let console_w = build_console_writer(&config.console);
-            Ok(BoxMakeWriter::new(Tee::new(file_w, console_w)))
+            Ok((
+                BoxMakeWriter::new(Tee::new(non_blocking, console_w)),
+                Some(guard),
+            ))
         }
-        (true, false) => Ok(BoxMakeWriter::new(build_file_writer(&config.file)?)),
-        (false, true) => Ok(build_console_writer(&config.console)),
+        (true, false) => {
+            let file_w = build_file_writer(&config.file)?;
+            let (non_blocking, guard) = tracing_appender::non_blocking(file_w);
+            Ok((BoxMakeWriter::new(non_blocking), Some(guard)))
+        }
+        (false, true) => Ok((build_console_writer(&config.console), None)),
         (false, false) => {
             bail!("file 与 console 不能同时关闭,至少需开启一个日志输出目标")
         }

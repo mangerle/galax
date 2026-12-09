@@ -112,14 +112,14 @@ impl McpProtocolAdapter {
             (Some(t), Some(p)) => (t, p),
             _ => (svc_tls, svc_protocol),
         };
-        let (ip, port, sni_domain, _) = match gateway
+        let (socket_addr, sni_domain, _) = match gateway
             .select_lb_peer(session, ctx, &service_name, is_tls, protocol)
             .await
         {
             Ok(res) => res,
             Err(e) => return Some(Err(e)),
         };
-        let mut peer = HttpPeer::new((ip.as_str(), port), is_tls, sni_domain);
+        let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
         gateway.apply_mcp_peer_options(&mut peer, protocol, service_timeout.as_ref());
         Some(Ok(Box::new(peer)))
     }

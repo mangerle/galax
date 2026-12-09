@@ -70,7 +70,7 @@ impl ProxyEngine {
         service_name: &str,
         is_tls: bool,
         protocol: UpstreamProtocol,
-    ) -> pingora::Result<(String, u16, String, UpstreamProtocol)> {
+    ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
         let lb = match self.lb_registry.get_ready(service_name) {
             Some(cached) => cached,
             None => self
@@ -140,10 +140,21 @@ impl ProxyEngine {
                 .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?
         };
 
-        let port = node.instance.effective_port(is_tls);
+        let socket_addr = match node.socket_addr(is_tls) {
+            Some(addr) => addr,
+            None => {
+                let port = node.instance.effective_port(is_tls);
+                let ip: std::net::IpAddr = node
+                    .instance
+                    .ip
+                    .parse()
+                    .map_err(|_| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED))?;
+                SocketAddr::new(ip, port)
+            }
+        };
         debug!(
-            "成功挑选微服务 [{}] 后端实例: {}:{}",
-            service_name, node.instance.ip, port
+            "成功挑选微服务 [{}] 后端实例: {}",
+            service_name, socket_addr
         );
 
         let sni = if is_tls {
@@ -160,10 +171,9 @@ impl ProxyEngine {
         } else {
             None
         };
-        let ip = node.instance.ip.clone();
         ctx.bind_target_instance(node.instance.clone(), guard);
 
-        Ok((ip, port, sni, protocol))
+        Ok((socket_addr, sni, protocol))
     }
 
     pub(crate) async fn resolve_direct_peer(
@@ -171,7 +181,7 @@ impl ProxyEngine {
         host: &str,
         is_tls: bool,
         protocol: UpstreamProtocol,
-    ) -> pingora::Result<(String, u16, String, UpstreamProtocol)> {
+    ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
         let default_port: u16 = if is_tls { 443 } else { 80 };
 
         let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
@@ -217,12 +227,7 @@ impl ProxyEngine {
             (resolved, domain)
         };
 
-        Ok((
-            socket_addr.ip().to_string(),
-            socket_addr.port(),
-            sni,
-            protocol,
-        ))
+        Ok((socket_addr, sni, protocol))
     }
 
     /// 解析直连域名并维护正/负 TTL 缓存：

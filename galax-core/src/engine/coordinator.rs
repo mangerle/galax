@@ -9,7 +9,7 @@ use galax_discovery::build_discovery_client_from_config;
 use galax_router::{RouteRegistry, UpstreamTarget};
 
 use super::{
-    Gateway, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
+    CompiledRoute, Gateway, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
     collect_active_plugin_keys, prefetch_mcp_openapi, try_build_state, try_rebuild_state_selective,
 };
 
@@ -80,6 +80,7 @@ impl Gateway {
         let default_paths_owned = self.control.default_cert_paths.clone();
         let discovered_for_build = discovered.clone();
         let instance_cache = self.control.plugin_instance_cache.clone();
+        let global_timeouts = self.global_timeouts.load_full();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -90,6 +91,7 @@ impl Gateway {
                 default_paths,
                 &prefetched,
                 &instance_cache,
+                &global_timeouts,
             )
         })
         .await;
@@ -240,6 +242,7 @@ impl Gateway {
         let discovered_for_build = discovered.clone();
         let default_paths_owned = self.control.default_cert_paths.clone();
         let instance_cache = self.control.plugin_instance_cache.clone();
+        let global_timeouts = self.global_timeouts.load_full();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -255,6 +258,7 @@ impl Gateway {
                 global_plugins_unchanged,
                 prefetched: &prefetched,
                 instance_cache: &instance_cache,
+                global_timeouts: &global_timeouts,
             })
         })
         .await;
@@ -415,7 +419,13 @@ impl Gateway {
         let base_routes_count = base.routes.len();
         let discovered_count = services.len();
 
-        let dynamic_routes = Arc::new(build_dynamic_routes(&base, &services));
+        let global_timeouts = self.global_timeouts.load();
+        let dynamic_routes = Arc::new(build_dynamic_routes(
+            &base,
+            &services,
+            &prev.global_plugin_chain,
+            &global_timeouts,
+        ));
         let mut next_state = (*prev).clone();
         next_state.dynamic_routes = dynamic_routes;
         let new_state = Arc::new(next_state);
@@ -479,7 +489,7 @@ impl Gateway {
 
 /// 收集当前路由表与发现列表中全部仍在使用的微服务名称集合，供 LB 注册表回收已下线服务。
 fn collect_active_lb_services(
-    route_registry: &RouteRegistry,
+    route_registry: &RouteRegistry<CompiledRoute>,
     discovered: &HashSet<String>,
 ) -> HashSet<String> {
     let mut active = discovered.clone();

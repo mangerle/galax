@@ -13,9 +13,9 @@ use tokio_util::sync::CancellationToken;
 use galax_common::{DiscoveryConfig, DynamicConfig, TimeoutConfig};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::LoadBalancerRegistry;
-use galax_router::{Route, RouteRegistry};
+use galax_router::{RouteEntry, RouteRegistry};
 
-use crate::proxy::timeout::GlobalTimeouts;
+use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 
 mod builder;
 mod coordinator;
@@ -24,8 +24,15 @@ mod mcp;
 #[cfg(test)]
 mod tests;
 
-pub use builder::{PluginCache, PluginChain, build_plugin_cache, collect_active_plugin_keys};
+pub use builder::{PluginChain, collect_active_plugin_keys};
 pub use mcp::run_mcp_refresh_loop;
+
+/// 编译期固化的路由运行期执行快照：聚合预分桶插件流水线与预计算 Peer 策略。
+#[derive(Clone)]
+pub struct CompiledRoute {
+    pub plugins: PluginChain,
+    pub peer_policy: PrecomputedPeerPolicy,
+}
 
 /// 轻量化数据面代理引擎，实现 Pingora 的 [`pingora::proxy::ProxyHttp`] trait。
 ///
@@ -64,12 +71,11 @@ pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
 /// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
 #[derive(Clone)]
 pub struct GatewayState {
-    pub route_registry: Arc<RouteRegistry>,
-    /// 自动发现衍生的兜底路由（service_name -> 路由），与显式路由树分离，服务上下线不触发主路由树重建
-    pub dynamic_routes: Arc<HashMap<String, Arc<Route>>>,
+    pub route_registry: Arc<RouteRegistry<CompiledRoute>>,
+    /// 自动发现衍生的兜底路由（service_name -> 编译期路由条目），与显式路由树分离，服务上下线不触发主路由树重建
+    pub dynamic_routes: Arc<HashMap<String, Arc<RouteEntry<CompiledRoute>>>>,
     /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
     pub global_plugin_chain: PluginChain,
-    pub plugin_cache: Arc<PluginCache>,
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
     pub mcp_registry: Arc<galax_mcp::McpRegistry>,
     /// 预计算的 MCP 自定义路径表(含 base_path 派生端点路径)，供端点匹配复用：
@@ -124,9 +130,7 @@ impl Gateway {
         timeout_config: TimeoutConfig,
         default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {
-        let global_timeouts = Arc::new(ArcSwap::from_pointee(GlobalTimeouts::from_config(
-            &timeout_config,
-        )));
+        let global_timeouts_val = GlobalTimeouts::from_config(&timeout_config);
 
         let default_paths = default_cert_paths
             .as_ref()
@@ -138,7 +142,9 @@ impl Gateway {
             default_paths,
             &PrefetchedOpenapi::new(),
             &plugin_instance_cache,
+            &global_timeouts_val,
         )?;
+        let global_timeouts = Arc::new(ArcSwap::from_pointee(global_timeouts_val));
 
         crate::metrics::ROUTES_COUNT.set(route_count as i64);
 
@@ -190,11 +196,54 @@ impl Gateway {
         self.engine.session_registry.shutdown();
     }
 
-    /// 热更新全局默认超时基线，由数据面无锁原子读取立即生效。
+    /// 热更新全局默认超时基线，并同步刷新当前路由快照中的预计算超时策略。
     pub fn update_global_timeouts(&self, tc: &TimeoutConfig) {
+        let new_global = GlobalTimeouts::from_config(tc);
         self.engine
             .global_timeouts
-            .store(Arc::new(GlobalTimeouts::from_config(tc)));
+            .store(Arc::new(new_global.clone()));
+        let base = self.engine.base_config.load();
+        self.engine.state.rcu(|current| {
+            let mut next = (**current).clone();
+            let explicit_routes = builder::collect_explicit_routes(&base);
+            if let Ok(rebuilt_registry) = RouteRegistry::with_payload(explicit_routes, |route| {
+                let plugins = current
+                    .route_registry
+                    .entries()
+                    .get(&route.id)
+                    .map(|e| e.data.plugins.clone())
+                    .unwrap_or_else(|| current.global_plugin_chain.clone());
+                Ok(CompiledRoute {
+                    plugins,
+                    peer_policy: PrecomputedPeerPolicy::from_route(
+                        route,
+                        &base.services,
+                        &new_global,
+                    ),
+                })
+            }) {
+                next.route_registry = Arc::new(rebuilt_registry);
+            }
+            let mut next_dyn = HashMap::with_capacity(current.dynamic_routes.len());
+            for (svc, entry) in current.dynamic_routes.iter() {
+                next_dyn.insert(
+                    svc.clone(),
+                    Arc::new(RouteEntry {
+                        route: entry.route.clone(),
+                        data: CompiledRoute {
+                            plugins: entry.data.plugins.clone(),
+                            peer_policy: PrecomputedPeerPolicy::from_route(
+                                &entry.route,
+                                &base.services,
+                                &new_global,
+                            ),
+                        },
+                    }),
+                );
+            }
+            next.dynamic_routes = Arc::new(next_dyn);
+            Arc::new(next)
+        });
     }
 
     /// 读取 [`try_build_state`] 失败累计次数

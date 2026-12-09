@@ -6,6 +6,7 @@ use galax_plugin::{CompiledPluginPipeline, PluginCtx};
 use galax_router::Route;
 
 use crate::mcp::McpCtx;
+use crate::proxy::timeout::PrecomputedPeerPolicy;
 
 /// 网关核心数据面代理上下文（实现 Pingora `ProxyHttp::CTX`）。
 ///
@@ -19,6 +20,8 @@ pub struct ProxyCtx {
     pub matched_route: Option<Arc<Route>>,
     /// 预编译的按阶段分桶插件流水线
     pub plugins: Option<Arc<CompiledPluginPipeline>>,
+    /// 编译期预计算的 Peer 策略（ALPN + 四级超时 + TCP Keepalive）
+    pub peer_policy: Option<PrecomputedPeerPolicy>,
     /// 强类型在途连接数 RAII 守卫：随重试替换或上下文析构自动归还 `active_conns`
     in_flight_guard: Option<InFlightGuard>,
     /// 本请求内连接失败并已记录避让的实例 ID 列表

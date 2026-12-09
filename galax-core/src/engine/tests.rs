@@ -1,5 +1,9 @@
-use super::builder::{build_dynamic_routes, collect_explicit_routes};
+use super::builder::{
+    build_compiled_route_registry, build_dynamic_routes, build_global_plugin_chain,
+    collect_explicit_routes,
+};
 use super::*;
+use crate::proxy::timeout::GlobalTimeouts;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -41,18 +45,33 @@ fn test_build_plugin_cache_sorts_by_order() {
         timeout: None,
     }];
 
-    let registry = RouteRegistry::new(routes).unwrap();
-    let global_plugins = vec![PluginDefinition {
-        name: "RateLimit".to_string(),
-        order: 100,
-        args: Some(serde_json::json!({
-            "algorithm": { "type": "TokenBucket", "capacity": 10, "refill_rate": 1 },
-            "key": { "type": "Ip" }
-        })),
-    }];
+    let base = DynamicConfig {
+        routes,
+        global_plugins: vec![PluginDefinition {
+            name: "RateLimit".to_string(),
+            order: 100,
+            args: Some(serde_json::json!({
+                "algorithm": { "type": "TokenBucket", "capacity": 10, "refill_rate": 1 },
+                "key": { "type": "Ip" }
+            })),
+        }],
+        ..Default::default()
+    };
 
-    let cache = build_plugin_cache(&registry, &global_plugins).unwrap();
-    let chain = cache.get("r1").expect("应存在 r1 插件链");
+    let registry = build_compiled_route_registry(
+        &base,
+        &PluginInstanceCache::new(),
+        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
+        None,
+        false,
+    )
+    .unwrap();
+    let chain = &registry
+        .entries()
+        .get("r1")
+        .expect("应存在 r1 条目")
+        .data
+        .plugins;
     assert_eq!(chain.all.len(), 3, "应有 2 个路由插件 + 1 个全局插件");
     assert_eq!(chain.all[0].name(), "Header", "order=50 最优先");
     assert_eq!(chain.all[1].name(), "RateLimit", "order=100 居中");
@@ -79,11 +98,19 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
         timeout: None,
     }];
 
-    let registry = RouteRegistry::new(routes).unwrap();
+    let base = DynamicConfig {
+        routes,
+        ..Default::default()
+    };
     // fail-closed:未知插件必须让整体构建失败,由调用方保留旧 state。
     // 若静默跳过,安全插件(鉴权等)构建失败会变成无鉴权放行。
-    // Arc<dyn GatewayPlugin> 无 Debug,不能用 unwrap_err
-    let err = match build_plugin_cache(&registry, &[]) {
+    let err = match build_compiled_route_registry(
+        &base,
+        &PluginInstanceCache::new(),
+        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
+        None,
+        false,
+    ) {
         Err(e) => e,
         Ok(_) => panic!("未知插件应让构建失败"),
     };
@@ -115,7 +142,9 @@ fn test_merge_routes_avoids_duplicate_uri() {
     discovered.insert("user-service".to_string());
     discovered.insert("order-service".to_string());
 
-    let dynamic_routes = build_dynamic_routes(&base, &discovered);
+    let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::new()).unwrap();
+    let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
+    let dynamic_routes = build_dynamic_routes(&base, &discovered, &global_chain, &global_timeouts);
 
     assert_eq!(
         dynamic_routes.len(),
@@ -123,9 +152,10 @@ fn test_merge_routes_avoids_duplicate_uri() {
         "1 条兜底(user-service 显式已存在被跳过)"
     );
 
-    let order_route = dynamic_routes
+    let order_route = &dynamic_routes
         .get("order-service")
-        .expect("应补全 order-service 兜底路由");
+        .expect("应补全 order-service 兜底路由")
+        .route;
     assert_eq!(order_route.uri, "lb://order-service");
     assert_eq!(
         order_route.predicates.path.as_deref(),
@@ -151,10 +181,13 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
     let mut discovered = HashSet::new();
     discovered.insert("secure-svc".to_string());
 
-    let dynamic_routes = build_dynamic_routes(&base, &discovered);
-    let route = dynamic_routes
+    let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::new()).unwrap();
+    let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
+    let dynamic_routes = build_dynamic_routes(&base, &discovered, &global_chain, &global_timeouts);
+    let route = &dynamic_routes
         .get("secure-svc")
-        .expect("应自动生成兜底路由");
+        .expect("应自动生成兜底路由")
+        .route;
 
     assert_eq!(
         route.uri, "lbs://secure-svc",
@@ -270,7 +303,10 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         .dynamic_routes
         .get("svc1")
         .expect("发现服务应生成动态兜底路由");
-    assert_eq!(route1.uri, "lb://svc1", "初始服务配置 http 对应 lb:// 目标");
+    assert_eq!(
+        route1.route.uri, "lb://svc1",
+        "初始服务配置 http 对应 lb:// 目标"
+    );
 
     // 服务协议改为 WebSocket + TLS:动态兜底路由目标必须随之重建
     let mut config_v2 = config.clone();
@@ -289,7 +325,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         .get("svc1")
         .expect("重建后兜底路由仍存在");
     assert_eq!(
-        route2.uri, "lb:wss://svc1",
+        route2.route.uri, "lb:wss://svc1",
         "兜底路由目标必须反映最新服务协议,否则配置与运行态长期不一致"
     );
 }
@@ -609,29 +645,29 @@ async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
     let engine = gateway.proxy_engine();
 
     // 1. 标准带端口 SocketAddr: "[::1]:8080"
-    let (ip, port, sni, _) = engine
+    let (addr, sni, _) = engine
         .resolve_direct_peer("[::1]:8080", false, UpstreamProtocol::Http)
         .await
         .unwrap();
-    assert_eq!(ip, "::1");
-    assert_eq!(port, 8080);
+    assert_eq!(addr.ip().to_string(), "::1");
+    assert_eq!(addr.port(), 8080);
     assert_eq!(sni, "::1");
 
     // 2. 带方括号无端口: "[::1]" -> 默认端口 80 (TLS 为 443)
-    let (ip, port, sni, _) = engine
+    let (addr, sni, _) = engine
         .resolve_direct_peer("[::1]", false, UpstreamProtocol::Http)
         .await
         .unwrap();
-    assert_eq!(ip, "::1");
-    assert_eq!(port, 80);
+    assert_eq!(addr.ip().to_string(), "::1");
+    assert_eq!(addr.port(), 80);
     assert_eq!(sni, "::1");
 
-    let (ip, port, sni, _) = engine
+    let (addr, sni, _) = engine
         .resolve_direct_peer("[::1]", true, UpstreamProtocol::Http)
         .await
         .unwrap();
-    assert_eq!(ip, "::1");
-    assert_eq!(port, 443);
+    assert_eq!(addr.ip().to_string(), "::1");
+    assert_eq!(addr.port(), 443);
     assert_eq!(sni, "::1");
 
     // 3. 裸 IPv6 字面量拒绝
@@ -669,15 +705,21 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         strip_index: None,
         timeout: None,
     };
-    let registry = RouteRegistry::new(vec![route]).unwrap();
+    let base = DynamicConfig {
+        routes: vec![route],
+        global_plugins: vec![global_plugin.clone()],
+        ..Default::default()
+    };
     let instance_cache = PluginInstanceCache::new();
-    let cache = builder::build_plugin_cache_with_cache(
-        &registry,
-        std::slice::from_ref(&global_plugin),
+    let registry = build_compiled_route_registry(
+        &base,
         &instance_cache,
+        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
+        None,
+        false,
     )
     .unwrap();
-    assert_eq!(cache.len(), 1);
+    assert_eq!(registry.route_count(), 1);
     assert_eq!(instance_cache.len(), 2);
 
     // 收集活跃键

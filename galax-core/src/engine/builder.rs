@@ -6,10 +6,13 @@ use parking_lot::Mutex;
 
 use galax_common::{DynamicConfig, McpServiceConfig};
 use galax_plugin::{GatewayPlugin, create_plugin};
-use galax_router::{PluginDefinition, Predicates, RouteDefinition, RouteRegistry, UpstreamTarget};
+use galax_router::{
+    PluginDefinition, Predicates, RouteDefinition, RouteEntry, RouteRegistry, UpstreamTarget,
+};
 
 use super::mcp::build_mcp_registry;
-use super::{GatewayState, MCP_ROUTE_ID};
+use super::{CompiledRoute, GatewayState, MCP_ROUTE_ID};
+use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 
 /// 锁外预取的远程 OpenAPI 解析结果:service_id -> 解析结果。
 /// 构建函数持锁执行,期间不得发起网络请求(见 [`super::mcp::prefetch_mcp_openapi`])。
@@ -20,9 +23,6 @@ pub(crate) type PrefetchedOpenapi =
 
 /// 单条路由的插件执行流水线:按阶段预分桶固化的只读共享实例。
 pub type PluginChain = Arc<galax_plugin::CompiledPluginPipeline>;
-
-/// 路由 id → 插件执行链 的缓存表。
-pub type PluginCache = HashMap<String, PluginChain>;
 
 /// 实例级插件缓存:按 (挂载范围, 插件名, args) 键复用插件实例。
 ///
@@ -113,7 +113,7 @@ pub fn plugin_cache_key(scope: &str, def: &PluginDefinition) -> String {
 /// 收集当前配置中全局插件与路由插件的活跃缓存键集合
 pub fn collect_active_plugin_keys(
     global_plugins: &[PluginDefinition],
-    route_registry: &RouteRegistry,
+    route_registry: &RouteRegistry<CompiledRoute>,
 ) -> HashSet<String> {
     let mut keys = HashSet::new();
     for def in global_plugins {
@@ -127,52 +127,54 @@ pub fn collect_active_plugin_keys(
     keys
 }
 
-/// 针对给定的路由表和全局插件列表,使用指定的实例缓存构建插件链缓存,并执行优先级预合并排序。
-///
-/// fail-closed 语义:任一插件构建失败(未知插件名/配置解析失败)即整体返回错误,
-/// 由调用方保留旧 state 并计入重建失败指标。
-/// 针对给定路由表构建插件流水线缓存：若全局插件与单条路由的插件定义均未变化，
-/// 直接复用旧 `GatewayState` 中已编译分桶的 `Arc<CompiledPluginPipeline>`，避免全量重排与重分桶。
-pub(crate) fn build_plugin_cache_incremental(
-    route_registry: &RouteRegistry,
+/// 解析全局插件定义列表为 `(插件实例, 优先级)` 序列。
+fn resolve_global_plugin_list(
     global_plugins: &[PluginDefinition],
     instance_cache: &PluginInstanceCache,
-    prev: Option<(&RouteRegistry, &PluginCache)>,
+) -> Result<Vec<(Arc<dyn GatewayPlugin>, i32)>> {
+    let mut list = Vec::with_capacity(global_plugins.len());
+    for def in global_plugins {
+        let plugin = instance_cache
+            .get_or_create("global", def)
+            .with_context(|| format!("全局插件 [name={}] 构建失败", def.name))?;
+        list.push((plugin, def.order));
+    }
+    Ok(list)
+}
+
+/// 构建编译期固化路由注册表 [`RouteRegistry<CompiledRoute>`]：
+/// 在控制面构建阶段直接把每条路由对应的预分桶插件流水线与预计算超时策略挂到路由节点，
+/// 彻底消除数据面热路径的二次查表与超时重算。
+pub(crate) fn build_compiled_route_registry(
+    base: &DynamicConfig,
+    instance_cache: &PluginInstanceCache,
+    global_timeouts: &GlobalTimeouts,
+    prev: Option<&RouteRegistry<CompiledRoute>>,
     global_plugins_unchanged: bool,
-) -> Result<PluginCache> {
-    if global_plugins_unchanged && let Some((prev_registry, prev_cache)) = prev {
-        let mut plugin_map = HashMap::with_capacity(route_registry.route_count());
-        let mut global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>> = None;
+) -> Result<RouteRegistry<CompiledRoute>> {
+    let explicit_routes = collect_explicit_routes(base);
+    let mut global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>> = None;
 
-        for (route_id, entry) in route_registry.entries() {
-            let route = &entry.route;
-            if let Some(old_entry) = prev_registry.entries().get(route_id)
-                && old_entry.route.plugins == route.plugins
-                && let Some(existing_chain) = prev_cache.get(route_id)
-            {
-                plugin_map.insert(route_id.clone(), existing_chain.clone());
-                continue;
-            }
-
+    RouteRegistry::with_payload(explicit_routes, |route| {
+        let plugins = if global_plugins_unchanged
+            && let Some(prev_reg) = prev
+            && let Some(old_entry) = prev_reg.entries().get(&route.id)
+            && old_entry.route.plugins == route.plugins
+        {
+            old_entry.data.plugins.clone()
+        } else {
             let global_list = match global_list_opt {
                 Some(ref list) => list,
                 None => {
-                    let mut list = Vec::with_capacity(global_plugins.len());
-                    for def in global_plugins {
-                        let plugin = instance_cache
-                            .get_or_create("global", def)
-                            .with_context(|| format!("全局插件 [name={}] 构建失败", def.name))?;
-                        list.push((plugin, def.order));
-                    }
-                    global_list_opt = Some(list);
+                    let built = resolve_global_plugin_list(&base.global_plugins, instance_cache)?;
+                    global_list_opt = Some(built);
                     global_list_opt.as_ref().expect("已初始化 global_list_opt")
                 }
             };
-
             let mut merged_list = global_list.clone();
             for def in &route.plugins {
                 let plugin = instance_cache
-                    .get_or_create(route_id, def)
+                    .get_or_create(&route.id, def)
                     .with_context(|| {
                         format!("路由 [id={}] 插件 [name={}] 构建失败", route.id, def.name)
                     })?;
@@ -181,69 +183,17 @@ pub(crate) fn build_plugin_cache_incremental(
             merged_list.sort_by_key(|item| item.1);
             let ordered_plugins: Vec<Arc<dyn GatewayPlugin>> =
                 merged_list.into_iter().map(|item| item.0).collect();
-            plugin_map.insert(
-                route_id.clone(),
-                Arc::new(galax_plugin::CompiledPluginPipeline::from_plugins(
-                    ordered_plugins,
-                )),
-            );
-        }
-        return Ok(plugin_map);
-    }
+            Arc::new(galax_plugin::CompiledPluginPipeline::from_plugins(
+                ordered_plugins,
+            ))
+        };
 
-    build_plugin_cache_with_cache(route_registry, global_plugins, instance_cache)
-}
-
-pub(crate) fn build_plugin_cache_with_cache(
-    route_registry: &RouteRegistry,
-    global_plugins: &[PluginDefinition],
-    instance_cache: &PluginInstanceCache,
-) -> Result<PluginCache> {
-    // 1. 预先解析全局插件及其优先级
-    let mut global_list = Vec::new();
-    for def in global_plugins {
-        let plugin = instance_cache
-            .get_or_create("global", def)
-            .with_context(|| format!("全局插件 [name={}] 构建失败", def.name))?;
-        global_list.push((plugin, def.order));
-    }
-
-    let mut plugin_map = HashMap::new();
-
-    // 2. 遍历路由并进行混合稳定排序
-    for (route_id, entry) in route_registry.entries() {
-        let route = &entry.route;
-        let mut merged_list = global_list.clone(); // 拷贝 Arc 指针和对应的 order
-
-        for def in &route.plugins {
-            let plugin = instance_cache
-                .get_or_create(route_id, def)
-                .with_context(|| {
-                    format!("路由 [id={}] 插件 [name={}] 构建失败", route.id, def.name)
-                })?;
-            merged_list.push((plugin, def.order));
-        }
-
-        // 按照 order 优先级从小到大稳定排序,order 越小越先执行
-        merged_list.sort_by_key(|item| item.1);
-
-        let ordered_plugins: Vec<Arc<dyn GatewayPlugin>> =
-            merged_list.into_iter().map(|item| item.0).collect();
-        let route_chain: PluginChain = Arc::new(
-            galax_plugin::CompiledPluginPipeline::from_plugins(ordered_plugins),
-        );
-        plugin_map.insert(route_id.clone(), route_chain);
-    }
-    Ok(plugin_map)
-}
-
-/// 针对给定的路由表和全局插件列表,构建独立插件缓存(不复用外部实例缓存),
-/// 供无需跨热更新保留运行态的调用方使用。
-pub fn build_plugin_cache(
-    route_registry: &RouteRegistry,
-    global_plugins: &[PluginDefinition],
-) -> Result<PluginCache> {
-    build_plugin_cache_with_cache(route_registry, global_plugins, &PluginInstanceCache::new())
+        let peer_policy = PrecomputedPeerPolicy::from_route(route, &base.services, global_timeouts);
+        Ok(CompiledRoute {
+            plugins,
+            peer_policy,
+        })
+    })
 }
 
 /// 收集显式路由（base.routes + MCP 路由），不再混入自动发现兜底路由。
@@ -279,12 +229,14 @@ pub(crate) fn collect_explicit_routes(base: &DynamicConfig) -> Vec<RouteDefiniti
     merged
 }
 
-/// 构建自动发现兜底路由映射（`service_name -> Arc<Route>`），与显式路由树分离，
+/// 构建自动发现兜底路由映射（`service_name -> Arc<RouteEntry<CompiledRoute>>`），与显式路由树分离，
 /// 保证高频微服务上下线不会触发显式路由树与插件缓存重建。
 pub(crate) fn build_dynamic_routes(
     base: &DynamicConfig,
     discovered: &HashSet<String>,
-) -> HashMap<String, Arc<galax_router::Route>> {
+    global_plugin_chain: &PluginChain,
+    global_timeouts: &GlobalTimeouts,
+) -> HashMap<String, Arc<RouteEntry<CompiledRoute>>> {
     let existing_uris: HashSet<&str> = base.routes.iter().map(|r| r.uri.as_str()).collect();
     let mut dynamic_routes = HashMap::with_capacity(discovered.len());
 
@@ -313,7 +265,19 @@ pub(crate) fn build_dynamic_routes(
             strip_index: None,
             timeout: None,
         };
-        dynamic_routes.insert(svc.clone(), Arc::new(galax_router::Route::from(def)));
+        let route = Arc::new(galax_router::Route::from(def));
+        let peer_policy =
+            PrecomputedPeerPolicy::from_route(&route, &base.services, global_timeouts);
+        dynamic_routes.insert(
+            svc.clone(),
+            Arc::new(RouteEntry {
+                route,
+                data: CompiledRoute {
+                    plugins: global_plugin_chain.clone(),
+                    peer_policy,
+                },
+            }),
+        );
     }
     dynamic_routes
 }
@@ -370,12 +334,14 @@ pub(crate) fn try_build_state(
     default_cert_paths: Option<(&str, &str)>,
     prefetched: &PrefetchedOpenapi,
     instance_cache: &PluginInstanceCache,
+    global_timeouts: &GlobalTimeouts,
 ) -> Result<(GatewayState, usize)> {
-    let registry = build_explicit_route_registry(base)?;
-    let dynamic_routes = build_dynamic_routes(base, discovered);
-    let merged_count = registry.route_count() + dynamic_routes.len();
-    let cache = build_plugin_cache_with_cache(&registry, &base.global_plugins, instance_cache)?;
+    let registry =
+        build_compiled_route_registry(base, instance_cache, global_timeouts, None, false)?;
     let global_plugin_chain = build_global_plugin_chain(&base.global_plugins, instance_cache)?;
+    let dynamic_routes =
+        build_dynamic_routes(base, discovered, &global_plugin_chain, global_timeouts);
+    let merged_count = registry.route_count() + dynamic_routes.len();
 
     // 初始化证书与域名管理器
     let tls_cert_manager = crate::tls::TlsCertificateManager::new(
@@ -389,7 +355,6 @@ pub(crate) fn try_build_state(
             route_registry: Arc::new(registry),
             dynamic_routes: Arc::new(dynamic_routes),
             global_plugin_chain,
-            plugin_cache: Arc::new(cache),
             tls_cert_manager: Arc::new(tls_cert_manager),
             mcp_registry: Arc::new(build_mcp_registry(&base.mcp_services, prefetched)?),
             // 端点匹配用的自定义路径表随 state 一次算好,派生端点路径
@@ -400,12 +365,6 @@ pub(crate) fn try_build_state(
         },
         merged_count,
     ))
-}
-
-/// 构建显式 [`RouteRegistry`]（仅包含 `base.routes` 与 MCP 路由）。
-pub(crate) fn build_explicit_route_registry(base: &DynamicConfig) -> Result<RouteRegistry> {
-    let explicit_routes = collect_explicit_routes(base);
-    RouteRegistry::new(explicit_routes)
 }
 
 /// 选择性状态重建的配置与维度范围参数。
@@ -420,6 +379,7 @@ pub(crate) struct SelectiveRebuildParams<'a> {
     pub global_plugins_unchanged: bool,
     pub prefetched: &'a PrefetchedOpenapi,
     pub instance_cache: &'a PluginInstanceCache,
+    pub global_timeouts: &'a GlobalTimeouts,
 }
 
 /// 按 [`ChangeMask`](galax_common::ChangeMask) 细粒度选择性重建 state。
@@ -437,27 +397,31 @@ pub(crate) fn try_rebuild_state_selective(
         global_plugins_unchanged,
         prefetched,
         instance_cache,
+        global_timeouts,
     } = params;
-    let (route_registry, plugin_cache, dynamic_routes, global_plugin_chain) = if need_route {
-        let registry = Arc::new(build_explicit_route_registry(base)?);
-        let cache = Arc::new(build_plugin_cache_incremental(
-            &registry,
-            &base.global_plugins,
+    let (route_registry, dynamic_routes, global_plugin_chain) = if need_route {
+        let registry = Arc::new(build_compiled_route_registry(
+            base,
             instance_cache,
-            Some((&prev.route_registry, &prev.plugin_cache)),
+            global_timeouts,
+            Some(&prev.route_registry),
             global_plugins_unchanged,
         )?);
-        let dyn_routes = Arc::new(build_dynamic_routes(base, discovered));
         let global_chain = if global_plugins_unchanged {
             prev.global_plugin_chain.clone()
         } else {
             build_global_plugin_chain(&base.global_plugins, instance_cache)?
         };
-        (registry, cache, dyn_routes, global_chain)
+        let dyn_routes = Arc::new(build_dynamic_routes(
+            base,
+            discovered,
+            &global_chain,
+            global_timeouts,
+        ));
+        (registry, dyn_routes, global_chain)
     } else {
         (
             prev.route_registry.clone(),
-            prev.plugin_cache.clone(),
             prev.dynamic_routes.clone(),
             prev.global_plugin_chain.clone(),
         )
@@ -495,7 +459,6 @@ pub(crate) fn try_rebuild_state_selective(
         route_registry,
         dynamic_routes,
         global_plugin_chain,
-        plugin_cache,
         tls_cert_manager,
         mcp_registry,
         mcp_custom_paths,

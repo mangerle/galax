@@ -112,14 +112,14 @@ impl ProxyEngine {
             session.req_header_mut().set_uri(new_uri);
         }
 
-        // 作用域内快照加载并匹配路由与提取插件，立即释放 Guard，避免跨 await 持有 Guard pin 住旧 state
-        let (matched_info, plugins) = {
+        // 作用域内快照加载并匹配路由（单次查表直接拿到 Route + CompiledPluginPipeline + PrecomputedPeerPolicy）
+        let matched_entry = {
             let state = self.state.load();
             let req_header = session.req_header();
             let path = req_header.uri.path();
             let method = req_header.method.as_str();
 
-            let match_result = state.route_registry.match_route_fast(
+            let match_result = state.route_registry.match_route_fast_entry(
                 path,
                 method,
                 req_header.uri.query(),
@@ -152,27 +152,19 @@ impl ProxyEngine {
                 },
             );
 
-            if let Some(route) = match_result {
-                let plugins = state.plugin_cache.get(&route.id).cloned();
-                (Some(route.clone()), plugins)
+            if let Some(entry) = match_result {
+                Some(entry.clone())
             } else if !state.dynamic_routes.is_empty()
                 && let Some(first_seg) = path.split('/').find(|s| !s.is_empty())
-                && let Some(dyn_route) = state.dynamic_routes.get(first_seg)
+                && let Some(dyn_entry) = state.dynamic_routes.get(first_seg)
             {
-                (
-                    Some(dyn_route.clone()),
-                    Some(state.global_plugin_chain.clone()),
-                )
-            } else if let Some((mcp_route, plugins)) =
-                handler::match_mcp_fallback_route(&state, path)
-            {
-                (Some(mcp_route), plugins)
+                Some(dyn_entry.clone())
             } else {
-                (None, None)
+                handler::match_mcp_fallback_route(&state, path)
             }
         };
 
-        let route = match matched_info {
+        let entry = match matched_entry {
             Some(val) => val,
             None => {
                 let path = session.req_header().uri.path();
@@ -194,7 +186,9 @@ impl ProxyEngine {
                 return Ok(true);
             }
         };
+        let route = &entry.route;
         ctx.matched_route = Some(route.clone());
+        ctx.peer_policy = Some(entry.data.peer_policy.clone());
         ctx.plugin.route_id = Some(route.id.clone());
         ctx.plugin.is_websocket = route.target.is_ws();
 
@@ -243,12 +237,11 @@ impl ProxyEngine {
             None
         };
 
-        if let Some(plugins) = plugins {
-            ctx.plugin.plugin_names_header = Some(plugins.plugin_names_header.clone());
-            ctx.plugins = Some(plugins);
-            if self.run_request_plugins(session, ctx).await? {
-                return Ok(true);
-            }
+        let plugins = entry.data.plugins.clone();
+        ctx.plugin.plugin_names_header = Some(plugins.plugin_names_header.clone());
+        ctx.plugins = Some(plugins);
+        if self.run_request_plugins(session, ctx).await? {
+            return Ok(true);
         }
 
         handler::select_handler(ctx)
