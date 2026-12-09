@@ -18,6 +18,17 @@ pub(crate) struct EurekaApplicationsWrapper {
     pub(crate) application: Vec<EurekaApplication>,
 }
 
+/// Eureka XML→JSON 兼容的单对象/数组容器。
+///
+/// 直接使用 serde untagged 枚举完成分支判断，避免先转 `Value` 再克隆再二次反序列化；
+/// 元素反序列化错误会正常上抛，不再静默丢弃单个实例或应用。
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
 pub(crate) fn deserialize_one_or_many_lenient<'de, D, T>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error>
@@ -25,21 +36,11 @@ where
     D: Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let Some(val) = opt else {
-        return Ok(Vec::new());
-    };
-    if val.is_null() {
-        return Ok(Vec::new());
+    match Option::<OneOrMany<T>>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::One(item)) => Ok(vec![item]),
+        Some(OneOrMany::Many(items)) => Ok(items),
     }
-    let items: Vec<serde_json::Value> = match serde_json::from_value(val.clone()) {
-        Ok(arr) => arr,
-        Err(_) => vec![val.clone()],
-    };
-    Ok(items
-        .into_iter()
-        .filter_map(|item| serde_json::from_value::<T>(item).ok())
-        .collect())
 }
 
 pub(crate) fn deserialize_u16_from_number_or_string<'de, D>(

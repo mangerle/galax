@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -35,8 +36,14 @@ pub fn build_nacos_client_props(
     (props, has_auth)
 }
 
-/// 单服务的已注册订阅条目：Nacos 监听器 + watch 发送端。
-type SubscribedEntry = Arc<(Arc<NacosListener>, watch::Sender<InstanceSnapshot>)>;
+/// 单服务的已注册订阅条目：Nacos 监听器 + watch 发送端 + 自动退订监控状态。
+struct NacosSubscription {
+    listener: Arc<NacosListener>,
+    tx: watch::Sender<InstanceSnapshot>,
+    cleanup_started: AtomicBool,
+}
+
+type SubscribedEntry = Arc<NacosSubscription>;
 
 /// 网络操作超时:SDK 内部 gRPC 连接重试(指数退避、无超时上限,见 [`NacosDiscoveryClient::new`]
 /// 注释)同样作用于 subscribe/unsubscribe/get_service_list 等操作——服务端不可达时这些
@@ -50,7 +57,9 @@ pub struct NacosDiscoveryClient {
     naming_service: NamingService,
     group_name: String,
     /// 已注册的订阅:service_name -> OnceCell<SubscribedEntry>, 防止并发重复注册监听器。
-    subscribed: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<SubscribedEntry>>>>,
+    subscribed: Arc<Mutex<HashMap<String, Arc<tokio::sync::OnceCell<SubscribedEntry>>>>>,
+    /// 接收端全部释放后的自动退订任务，统一纳管并在 dispose 时中止。
+    cleanup_tasks: Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl NacosDiscoveryClient {
@@ -85,8 +94,58 @@ impl NacosDiscoveryClient {
             naming_service,
             group_name: group_name
                 .unwrap_or_else(|| galax_common::nacos::DEFAULT_GROUP.to_string()),
-            subscribed: parking_lot::Mutex::new(HashMap::new()),
+            subscribed: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            cleanup_tasks: Mutex::new(tokio::task::JoinSet::new()),
         })
+    }
+
+    fn ensure_cleanup_monitor(&self, service_name: &str, entry: SubscribedEntry) {
+        if entry
+            .cleanup_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let subscribed = self.subscribed.clone();
+        let naming = self.naming_service.clone();
+        let group = self.group_name.clone();
+        let id = self.id.clone();
+        let svc = service_name.to_string();
+        let listener = entry.listener.clone();
+        let mut tasks = self.cleanup_tasks.lock();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            entry.tx.closed().await;
+            let removed = {
+                let mut map = subscribed.lock();
+                let is_current = map
+                    .get(&svc)
+                    .and_then(|cell| cell.get())
+                    .is_some_and(|current| Arc::ptr_eq(current, &entry));
+                is_current.then(|| map.remove(&svc)).flatten()
+            };
+            if removed.is_none() {
+                return;
+            }
+            match tokio::time::timeout(
+                NACOS_OP_TIMEOUT,
+                naming.unsubscribe(svc.clone(), Some(group), Vec::new(), listener),
+            )
+            .await
+            {
+                Ok(Ok(())) => log::debug!("Nacos 源 [{}] 服务 [{}] 自动退订完成", id, svc),
+                Ok(Err(e)) => {
+                    log::warn!("Nacos 源 [{}] 服务 [{}] 自动退订失败: {:?}", id, svc, e)
+                }
+                Err(_) => log::warn!(
+                    "Nacos 源 [{}] 服务 [{}] 自动退订超时({:?})",
+                    id,
+                    svc,
+                    NACOS_OP_TIMEOUT
+                ),
+            }
+        });
     }
 }
 
@@ -102,6 +161,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
 
     /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
     async fn dispose(&self) -> Result<()> {
+        self.cleanup_tasks.lock().abort_all();
         let subscribed = mem::take(&mut *self.subscribed.lock());
         if subscribed.is_empty() {
             return Ok(());
@@ -116,7 +176,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
             let Some(entry) = cell.get() else {
                 continue;
             };
-            let listener = entry.0.clone();
+            let listener = entry.listener.clone();
             let naming = self.naming_service.clone();
             let group = Some(self.group_name.clone());
             let id = self.id.clone();
@@ -223,7 +283,9 @@ impl DiscoveryClient for NacosDiscoveryClient {
         if let Some(cell) = self.subscribed.lock().get(service_name).cloned()
             && let Some(entry) = cell.get()
         {
-            return Ok(entry.1.subscribe());
+            let rx = entry.tx.subscribe();
+            self.ensure_cleanup_monitor(service_name, entry.clone());
+            return Ok(rx);
         }
 
         let cell = self
@@ -261,7 +323,11 @@ impl DiscoveryClient for NacosDiscoveryClient {
                 .await;
 
                 match sub_res {
-                    Ok(Ok(())) => Ok(Arc::new((listener, tx))),
+                    Ok(Ok(())) => Ok(Arc::new(NacosSubscription {
+                        listener,
+                        tx,
+                        cleanup_started: AtomicBool::new(false),
+                    })),
                     Ok(Err(e)) => Err(anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e)),
                     Err(_) => Err(anyhow::anyhow!(
                         "Nacos 订阅服务 [{}] 超时({:?}),服务端不可达",
@@ -273,7 +339,11 @@ impl DiscoveryClient for NacosDiscoveryClient {
             .await;
 
         match res {
-            Ok(entry) => Ok(entry.1.subscribe()),
+            Ok(entry) => {
+                let rx = entry.tx.subscribe();
+                self.ensure_cleanup_monitor(service_name, entry.clone());
+                Ok(rx)
+            }
             Err(e) => {
                 let mut map = self.subscribed.lock();
                 if map
@@ -293,7 +363,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
             let should_remove = map
                 .get(service_name)
                 .and_then(|cell| cell.get())
-                .is_some_and(|entry| entry.1.receiver_count() == 0);
+                .is_some_and(|entry| entry.tx.receiver_count() == 0);
             if should_remove {
                 map.remove(service_name)
             } else {
@@ -309,7 +379,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
                     service_name.to_string(),
                     Some(self.group_name.clone()),
                     Vec::new(),
-                    entry.0.clone(),
+                    entry.listener.clone(),
                 ),
             )
             .await;

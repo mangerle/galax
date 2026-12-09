@@ -151,7 +151,9 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         if let Some(cell) = self.subscriptions.lock().get(service_name).cloned()
             && let Some(entry) = cell.get()
         {
-            return Ok(entry.tx.subscribe());
+            let rx = entry.tx.subscribe();
+            self.ensure_cleanup_monitor(service_name, entry.clone());
+            return Ok(rx);
         }
 
         let cell = self
@@ -217,7 +219,11 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             .await;
 
         match res {
-            Ok(entry) => Ok(entry.tx.subscribe()),
+            Ok(entry) => {
+                let rx = entry.tx.subscribe();
+                self.ensure_cleanup_monitor(service_name, entry.clone());
+                Ok(rx)
+            }
             Err(e) => {
                 let mut map = self.subscriptions.lock();
                 if map

@@ -2,7 +2,7 @@ use crate::client::InstanceSnapshot;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -21,6 +21,8 @@ pub(crate) struct ServiceWatchEntry {
     pub forwarders: Mutex<Vec<(String, JoinHandle<()>)>>,
     /// 条目取消标记（回滚或 dispose 时置为 true）
     pub cancelled: Arc<AtomicBool>,
+    /// 是否已启动接收端关闭监控，避免重复派生清理任务。
+    pub cleanup_started: AtomicBool,
 }
 
 impl ServiceWatchEntry {
@@ -34,6 +36,7 @@ impl ServiceWatchEntry {
             order: Mutex::new(order),
             forwarders: Mutex::new(Vec::new()),
             cancelled: Arc::new(AtomicBool::new(false)),
+            cleanup_started: AtomicBool::new(false),
         }
     }
 
@@ -71,6 +74,13 @@ impl ServiceWatchEntry {
             }
         }
         merged.into()
+    }
+
+    /// 尝试标记清理监控已启动。
+    pub fn try_start_cleanup_monitor(&self) -> bool {
+        self.cleanup_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// 中止指定子客户端对应的全部转发任务。

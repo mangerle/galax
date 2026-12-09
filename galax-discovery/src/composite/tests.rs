@@ -631,3 +631,23 @@ async fn test_composite_dispose_cancels_and_disposes_children() {
     assert!(disposed1.load(Ordering::Acquire));
     assert!(disposed2.load(Ordering::Acquire));
 }
+
+#[tokio::test]
+async fn test_last_receiver_drop_auto_removes_composite_subscription() {
+    let client = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
+    let composite = CompositeDiscoveryClient::new(vec![client]);
+    let rx = composite.watch_service("test").await.expect("建立订阅");
+    assert_eq!(composite.subscriptions.lock().len(), 1);
+
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if composite.subscriptions.lock().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("最后接收端释放后应自动清理聚合订阅");
+}

@@ -24,6 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 const DISPOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+type SubscriptionCell = Arc<tokio::sync::OnceCell<Arc<ServiceWatchEntry>>>;
+type SubscriptionMap = HashMap<String, SubscriptionCell>;
+
 /// 复合服务发现客户端，支持本地静态配置、Nacos、DNS、Eureka 等多源并存与按配置序优先级合并。
 ///
 /// 通过 `watch` 通道聚合多源实例变更，消除回调函数重入、引用循环与 `retired` 双表状态机。
@@ -32,8 +35,8 @@ pub struct CompositeDiscoveryClient {
     /// 串行化 `clients` 与 `subscriptions` 的同步状态变更，不跨 `.await` 持有。
     client_write_lock: Mutex<()>,
     /// 已建立聚合 watch 的服务: service_name -> OnceCell<Arc<ServiceWatchEntry>>，防止并发首拉拿到空快照。
-    subscriptions: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<ServiceWatchEntry>>>>>,
-    /// 收编首拉重试后台任务，Drop 或 dispose 时统一取消并中止。
+    subscriptions: Arc<Mutex<SubscriptionMap>>,
+    /// 收编首拉重试与订阅自动清理后台任务，Drop 或 dispose 时统一取消并中止。
     retry_tasks: Mutex<JoinSet<()>>,
     /// 复合客户端优雅停机取消令牌。
     shutdown_token: CancellationToken,
@@ -60,7 +63,7 @@ impl CompositeDiscoveryClient {
         Self {
             clients: Arc::new(ArcSwap::new(Arc::new(clients))),
             client_write_lock: Mutex::new(()),
-            subscriptions: Mutex::new(HashMap::new()),
+            subscriptions: Arc::new(Mutex::new(HashMap::new())),
             retry_tasks: Mutex::new(JoinSet::new()),
             shutdown_token: CancellationToken::new(),
             service_change_notify: Arc::new(Notify::new()),
@@ -220,6 +223,56 @@ impl CompositeDiscoveryClient {
             }
         });
         join_all(futures).await
+    }
+
+    /// 启动一次接收端关闭监控；所有 `watch::Receiver` 释放后自动清理聚合订阅。
+    fn ensure_cleanup_monitor(&self, service_name: &str, entry: Arc<ServiceWatchEntry>) {
+        if !entry.try_start_cleanup_monitor() {
+            return;
+        }
+        let subscriptions = self.subscriptions.clone();
+        let clients = self.clients.clone();
+        let shutdown = self.shutdown_token.clone();
+        let svc = service_name.to_string();
+        let mut tasks = self.retry_tasks.lock();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            tokio::select! {
+                _ = entry.tx.closed() => {}
+                _ = shutdown.cancelled() => return,
+            }
+
+            let removed = {
+                let mut map = subscriptions.lock();
+                let is_current = map
+                    .get(&svc)
+                    .and_then(|cell| cell.get())
+                    .is_some_and(|current| Arc::ptr_eq(current, &entry));
+                if is_current {
+                    map.remove(&svc).and_then(|cell| cell.get().cloned())
+                } else {
+                    None
+                }
+            };
+            let Some(removed) = removed else {
+                return;
+            };
+            removed.cancelled.store(true, Ordering::Release);
+            removed.abort_all_forwarders();
+
+            let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
+                .load()
+                .iter()
+                .filter(|client| client.supports_service(&svc))
+                .cloned()
+                .collect();
+            let _ = Self::fanout_with_timeout(&applicable, |client| {
+                let svc = svc.clone();
+                async move { client.unwatch_service(&svc).await }
+            })
+            .await;
+            log::debug!("聚合服务 [{}] 的最后接收端已释放，订阅资源已回收", svc);
+        });
     }
 
     /// 为单个适用子源建立单次 `watch_service` 订阅（复用其预置初始快照，消除多余 `get_instances` 调用）并启动转发任务。
