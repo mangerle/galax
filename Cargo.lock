@@ -1358,6 +1358,7 @@ dependencies = [
  "galax-common",
  "galax-config",
  "galax-console-server",
+ "galax-control",
  "galax-core",
  "galax-discovery",
  "galax-lb",
@@ -1451,6 +1452,26 @@ dependencies = [
  "tracing",
  "uuid",
  "validator",
+]
+
+[[package]]
+name = "galax-control"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "galax-common",
+ "galax-config",
+ "galax-core",
+ "galax-discovery",
+ "galax-lb",
+ "log",
+ "notify",
+ "notify-debouncer-mini",
+ "pingora",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

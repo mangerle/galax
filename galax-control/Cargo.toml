@@ -1,0 +1,24 @@
+[package]
+name = "galax-control"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Galax 配置、服务发现、健康检查与控制面生命周期协调"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+galax-common = { path = "../galax-common" }
+galax-config = { path = "../galax-config" }
+galax-core = { path = "../galax-core" }
+galax-discovery = { path = "../galax-discovery" }
+galax-lb = { path = "../galax-lb" }
+pingora = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+notify = { workspace = true }
+notify-debouncer-mini = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }

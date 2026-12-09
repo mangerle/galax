@@ -1,7 +1,3 @@
-mod config_store;
-mod control_plane;
-mod dynamic_route;
-mod health_check;
 mod logging;
 mod observability;
 
@@ -16,8 +12,8 @@ use pingora::server::Server;
 use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
-use control_plane::{ControlPlaneConfig, ControlPlaneService};
 use galax_config::{GatewayConfig, RuntimeConfig};
+use galax_control::{ControlPlaneConfig, ControlPlaneService};
 use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
 
@@ -183,6 +179,7 @@ fn assemble_server(
             startup_discovery: config.discovery.clone(),
             dynamic_route: config.dynamic_route,
             background_threads: config.background_threads,
+            update_log_level: std::sync::Arc::new(logging::update_log_level),
         },
     ));
 

@@ -19,6 +19,9 @@ use crate::config_store::{init_config_store, run_config_store_loop};
 use crate::dynamic_route::run_dynamic_route_loop;
 use crate::health_check::run_health_check_loop;
 
+/// 启动配置热更新时调用的日志级别更新器。
+pub type LogLevelUpdater = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
+
 /// 控制面聚合后台服务配置参数。
 pub struct ControlPlaneConfig {
     pub startup_config_path: String,
@@ -28,6 +31,7 @@ pub struct ControlPlaneConfig {
     pub startup_discovery: Vec<DiscoveryConfig>,
     pub dynamic_route: bool,
     pub background_threads: usize,
+    pub update_log_level: LogLevelUpdater,
 }
 
 /// 统一控制面后台服务。
@@ -180,10 +184,17 @@ impl Service for ControlPlaneService {
         let sc_path = self.config.startup_config_path.clone();
         let init_timeout = self.config.initial_timeout.clone();
         let init_log_level = self.config.initial_log_level.clone();
+        let update_log_level = self.config.update_log_level.clone();
         tasks.spawn(run_managed_task(
             ControlTask::StartupConfig,
             TaskKind::Degraded,
-            run_startup_config_watch_loop(gw_sc, sc_path, init_timeout, init_log_level),
+            run_startup_config_watch_loop(
+                gw_sc,
+                sc_path,
+                init_timeout,
+                init_log_level,
+                update_log_level,
+            ),
         ));
 
         // 3. 运行期持续监控任务退出/panic；关键任务退出触发故障，非关键任务只降级。
@@ -299,6 +310,7 @@ async fn run_startup_config_watch_loop(
     config_path: String,
     mut current_timeout: TimeoutConfig,
     mut current_log_level: Option<String>,
+    update_log_level: LogLevelUpdater,
 ) {
     let shutdown = gateway.shutdown_token();
     let mut retry_delay = std::time::Duration::from_secs(1);
@@ -309,6 +321,7 @@ async fn run_startup_config_watch_loop(
             &config_path,
             &mut current_timeout,
             &mut current_log_level,
+            &update_log_level,
             &shutdown,
         )
         .await
@@ -347,6 +360,7 @@ async fn run_startup_config_watch_session(
     config_path: &str,
     current_timeout: &mut TimeoutConfig,
     current_log_level: &mut Option<String>,
+    update_log_level: &LogLevelUpdater,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> StartupWatchOutcome {
     let target_path = std::path::PathBuf::from(config_path);
@@ -431,7 +445,7 @@ async fn run_startup_config_watch_session(
 
                 if new_cfg.log.level != *current_log_level {
                     let target_level = new_cfg.log.level.as_deref().unwrap_or("info");
-                    match crate::logging::update_log_level(target_level) {
+                    match update_log_level(target_level) {
                         Ok(()) => {
                             *current_log_level = new_cfg.log.level;
                             log::info!(

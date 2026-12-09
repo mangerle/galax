@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "galax",
+    "galax-control",
     "galax-core",
     "galax-router",
     "galax-discovery",
