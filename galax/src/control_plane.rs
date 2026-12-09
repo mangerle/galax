@@ -42,6 +42,15 @@ pub struct ControlPlaneService {
     config: ControlPlaneConfig,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ControlTask {
+    ConfigStore,
+    HealthCheck,
+    McpRefresh,
+    DynamicRoute,
+    StartupConfig,
+}
+
 impl ControlPlaneService {
     pub fn new(
         gateway: Arc<Gateway>,
@@ -66,13 +75,30 @@ impl Service for ControlPlaneService {
     ) {
         log::info!("统一控制面后台服务已启动");
 
-        // 1. 初始化 ConfigStore、写入发现源种子并应用初始配置（失败则 fail-fast 退出）
-        let store_init = init_config_store(
-            &self.gateway,
-            &self.config.dynamic_config,
-            &self.config.startup_discovery,
-        )
-        .await;
+        // 1. 初始化 ConfigStore、写入发现源种子并应用初始配置。
+        // 启动失败不再直接 process::exit，而是通过网关取消令牌进入数据面 503 降级并记录完整错误。
+        let gateway_shutdown = self.gateway.shutdown_token();
+        let store_init = tokio::select! {
+            result = init_config_store(
+                &self.gateway,
+                &self.config.dynamic_config,
+                &self.config.startup_discovery,
+                &gateway_shutdown,
+            ) => result,
+            _ = shutdown.changed() => {
+                log::info!("控制面在配置初始化期间收到停机信号，取消启动");
+                self.gateway.shutdown();
+                return;
+            }
+        };
+        let store_init = match store_init {
+            Ok(init) => init,
+            Err(e) => {
+                log::error!("控制面启动失败，网关保持未就绪并停止后台任务: {:?}", e);
+                self.gateway.shutdown();
+                return;
+            }
+        };
 
         // 2. 在统一 JoinSet 中派生全部控制面后台协程
         let mut tasks = JoinSet::new();
@@ -80,17 +106,20 @@ impl Service for ControlPlaneService {
         let gw_cfg = self.gateway.clone();
         tasks.spawn(async move {
             run_config_store_loop(gw_cfg, store_init).await;
+            ControlTask::ConfigStore
         });
 
         let gw_hc = self.gateway.clone();
         let lb_hc = self.lb_registry.clone();
         tasks.spawn(async move {
             run_health_check_loop(gw_hc, lb_hc).await;
+            ControlTask::HealthCheck
         });
 
         let gw_mcp = self.gateway.clone();
         tasks.spawn(async move {
             run_mcp_refresh_loop(gw_mcp).await;
+            ControlTask::McpRefresh
         });
 
         if self.config.dynamic_route {
@@ -98,6 +127,7 @@ impl Service for ControlPlaneService {
             let discovery_client = self.gateway.control.discovery.clone();
             tasks.spawn(async move {
                 run_dynamic_route_loop(gw_dr, discovery_client).await;
+                ControlTask::DynamicRoute
             });
         } else {
             log::info!("dynamic_route 未开启，跳过兜底路由衍生协程");
@@ -109,35 +139,36 @@ impl Service for ControlPlaneService {
         let init_log_level = self.config.initial_log_level.clone();
         tasks.spawn(async move {
             run_startup_config_watch_loop(gw_sc, sc_path, init_timeout, init_log_level).await;
+            ControlTask::StartupConfig
         });
 
-        // 3. 运行期同步监控后台协程退出/panic，收到优雅停机信号后带超时收口
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    break;
-                }
-                res = tasks.join_next() => {
-                    match res {
-                        Some(Ok(())) => {
-                            log::error!("控制面后台任务在未收到停机信号前意外退出");
-                        }
-                        Some(Err(e)) if e.is_panic() => {
-                            log::error!("控制面关键后台任务发生 panic: {:?}", e);
-                        }
-                        Some(Err(e)) => {
-                            log::error!("控制面后台任务异常中止: {:?}", e);
-                        }
-                        None => {
-                            log::error!("所有控制面后台任务均已提前退出");
-                            break;
-                        }
+        // 3. 运行期同步监控后台协程退出/panic；任何关键任务提前结束都触发受控降级退出。
+        let runtime_failure = tokio::select! {
+            _ = shutdown.changed() => false,
+            res = tasks.join_next() => {
+                match res {
+                    Some(Ok(task)) => {
+                        log::error!("控制面关键后台任务 [{:?}] 在未收到停机信号前意外退出", task);
+                    }
+                    Some(Err(e)) if e.is_panic() => {
+                        log::error!("控制面关键后台任务发生 panic: {:?}", e);
+                    }
+                    Some(Err(e)) => {
+                        log::error!("控制面关键后台任务异常中止: {:?}", e);
+                    }
+                    None => {
+                        log::error!("所有控制面关键后台任务均已提前退出");
                     }
                 }
+                true
             }
-        }
+        };
 
-        log::info!("控制面服务收到优雅停机信号，正在通知所有后台任务退出...");
+        if runtime_failure {
+            log::error!("控制面运行期故障，正在取消数据面并收口所有后台任务");
+        } else {
+            log::info!("控制面服务收到优雅停机信号，正在通知所有后台任务退出...");
+        }
         self.gateway.shutdown();
         let drain_result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while let Some(res) = tasks.join_next().await {

@@ -67,6 +67,8 @@ pub struct ProxyEngine {
     /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
     pub(crate) dns_inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
     pub(crate) shutdown: CancellationToken,
+    /// 网关是否已完成至少一次有效配置提交；未就绪时数据面统一返回 503。
+    pub(crate) ready: Arc<AtomicBool>,
 }
 
 impl ProxyEngine {
@@ -116,7 +118,6 @@ pub struct ControlPlane {
     /// 发现源对账独立串行锁：避免旧批次在锁外删除新批次刚加入的源。
     pub(super) discovery_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) rebuild_fail_count: Arc<AtomicU64>,
-    pub(super) ready: Arc<AtomicBool>,
     pub config_store: Arc<RwLock<Option<Arc<dyn ConfigStore>>>>,
     pub config_store_notify: Arc<tokio::sync::Notify>,
     pub(super) default_cert_paths: Option<(String, String)>,
@@ -207,6 +208,7 @@ impl Gateway {
             dns_cache,
             dns_inflight: Arc::new(DashMap::new()),
             shutdown: CancellationToken::new(),
+            ready: Arc::new(AtomicBool::new(false)),
         };
 
         let control = Arc::new(ControlPlane {
@@ -215,7 +217,6 @@ impl Gateway {
             state_mutex: Arc::new(tokio::sync::Mutex::new(())),
             discovery_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
-            ready: Arc::new(AtomicBool::new(false)),
             config_store: Arc::new(RwLock::new(None)),
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
@@ -304,14 +305,14 @@ impl Gateway {
         self.control.rebuild_fail_count.load(Ordering::Relaxed)
     }
 
-    /// 标记网关已就绪
+    /// 标记网关已完成权威配置提交并可用于数据面流量。
     pub fn mark_ready(&self) {
-        self.control.ready.store(true, Ordering::Relaxed);
+        self.engine.ready.store(true, Ordering::Release);
     }
 
-    /// 网关是否就绪
+    /// 网关是否已完成至少一次有效配置提交。
     pub fn is_ready(&self) -> bool {
-        self.control.ready.load(Ordering::Relaxed)
+        self.engine.ready.load(Ordering::Acquire)
     }
 
     /// 当前生效路由总数

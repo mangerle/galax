@@ -10,7 +10,7 @@
 |---|--------|------|
 | 1 | 写路径收敛：删除 trait 的 `save_config()`，新增原子入口 `modify_all(Box<dyn FnOnce(&mut DynamicConfig) -> Result<()>>)`。理由：load→save 两阶段接口无法表达跨后端的 read-modify-write 原子性（File 要锁、DB 要事务），闭包入口天然是 object-safe，且默认 CRUD 实现委托 modify_all 后各后端无需再逐个覆盖 CRUD 即自动获得并发安全；闭包可返回 Err 使「先检查后写入」（严格 create）在所有后端上原子化 | §3.1 / §3.3 / §3.4 |
 | 2 | 新增 `update_route_with(id, 闭包)`：路由嵌套修改（如单插件启停）在后端保护域内原子完成，消除 handler 层「锁外读 → upsert」的丢失更新窗口 | §3.3 / §6.2 / §6.3 |
-| 3 | 数据面示例修正：`Service::start_service` 返回 `()` 不能用 `?`；启动阶段失败保留现有 `exit(1)` fail-fast（单纯 return 会让网关以空配置静默 404）；Lagged 恢复失败只 log 不退出循环；通道关闭补日志 | §5.1 |
+| 3 | 数据面启动失败改为受控降级：`init_config_store` 返回 `Result`，失败时记录完整错误、取消网关令牌并保持未就绪，数据面统一返回 503；不再 `process::exit(1)` 绕过异步日志刷盘。Lagged 恢复失败只 log 不退出循环；通道关闭补日志 | §5.1 |
 | 4 | 订阅顺序修正：**先 subscribe() 后 load_config()**（v8 trait 文档写反，按那个顺序会丢区间事件） | §3.3 / §5.1 |
 | 5 | MySQL 竞态修复：`modify_all` 在事务内持 `config_meta` 行锁（`SELECT ... FOR UPDATE`）做**事务内 read-modify-write**，与行级 CRUD（UPDATE config_meta 隐式行锁）互相串行，跨进程（多实例 Console）也安全；新增 `event_order` 本地锁保证「广播顺序 == 提交顺序」（增量重建前置条件）；version 列如实定位为审计/未来乐观锁，不再宣称已实现乐观锁 | §7.2 / §7.3 |
 | 6 | File 原子写：同目录临时文件 + rename，修复 watcher 读半截文件问题（原为遗留问题，本次顺带修复） | §4.2 / §10 |
@@ -32,7 +32,7 @@ ConfigSource trait (galax-common/src/source.rs)：
 - FileConfigSource：结构体仅含 `path: PathBuf`；watcher 线程与 watch 通道在 `watch()` 内部创建，notify 监听父目录 + 300ms 防抖，内容级去重后整份推送；接收端全部 drop 后线程退出。
 - NacosConfigSource：整份 data_id 推拉；watch 通道由 SDK 回调驱动，接收端 drop 后注销 listener。
 - Console handlers：每个写操作都是 load_config -> 修改一条 -> save_config（全量 read-modify-write，无并发保护）。
-- 数据面 ConfigSourceService：启动阶段失败 fail-fast（exit(1)）；运行期收到 watch 推送后调用 gateway.apply_dynamic(整份配置) 全量重建，推送解析/加载失败仅 log 并保留旧配置。
+- 数据面 ControlPlaneService：启动失败记录完整错误、取消网关令牌并保持未就绪，数据面返回 503；运行期消费细粒度 `ConfigNotification`，按脏维度增量重建，失败登记脏掩码并定时重试。
 
 ### 1.2 核心问题
 
@@ -550,23 +550,20 @@ Route 事件区分新增/更新：
 ```rust
 // ConfigStoreService::start_service
 //
-// 注意：Pingora 的 Service::start_service 返回 ()，函数体内不能用 `?`。
-// 启动阶段（构造 store / subscribe / 初始 load）失败必须沿用现有 fail_fast：
-// log::error! + std::process::exit(1)，交由 supervisor 重启。
-// 单纯 return 只结束 Service 自身，网关会以空配置静默对外吐 404--
-// 比启动失败更危险，正是现有 ConfigSourceService 明确规避的状态。
-
-// 先 subscribe 后 load：先订阅保证区间变更不丢；重建幂等，重复事件无害。
-let mut rx = match store.subscribe().await {
-    Ok(rx) => rx,
-    Err(e) => Self::fail_fast("订阅配置事件", e),
+// Pingora 的 Service::start_service 返回 ()，因此启动错误在 ControlPlaneService
+// 内完成日志记录与收口：init_config_store 返回 Result；失败时调用 gateway.shutdown()，
+// 网关保持 ready=false，数据面统一返回 503，不再 process::exit(1)。
+// CachedConfigStore 构造内部已固定“先 subscribe 后 load”，避免启动窗口漏事件。
+let init = init_config_store(&gateway, spec, startup_discovery, &shutdown_token).await;
+let init = match init {
+    Ok(init) => init,
+    Err(e) => {
+        log::error!("控制面启动失败，网关保持未就绪并停止后台任务: {:?}", e);
+        gateway.shutdown();
+        return;
+    }
 };
-
-let initial = match store.load_config().await {
-    Ok(config) => config,
-    Err(e) => Self::fail_fast("加载初始配置", e),
-};
-self.gateway.apply_dynamic(initial).await;
+gateway.apply_dynamic(initial).await?;
 
 // 持续消费变更
 loop {
@@ -1087,7 +1084,7 @@ impl ConfigStore for MysqlConfigStore {
 4. FileConfigSource -> FileConfigStore，实现 ConfigStore：load_config + modify_all（Mutex 全程持锁 + write_atomic 原子落盘）+ subscribe + 构造时启动 watcher；CRUD 直接用 trait 默认实现
 5. NacosConfigSource -> NacosConfigStore，实现 ConfigStore：modify_all（本地写锁横跨 get→publish，Nacos 操作加 5s timeout）+ subscribe（收到推送后 diff 产事件）；CRUD 用默认实现
 6. 全局替换引用：ConfigSource -> ConfigStore，config_source -> config_store；删除所有 watch() / save_config() 调用
-7. 数据面 ConfigSourceService 改为消费 subscribe()：先 subscribe 后 load_config；启动阶段失败保留 fail_fast（exit(1)）；收到事件 -> load_config -> apply_config_events 增量重建；Lagged -> apply_dynamic 全量恢复；恢复失败只 log 不退出循环
+7. 数据面控制面改为消费 subscribe()：CachedConfigStore 内部先 subscribe 后 load_config；启动失败记录错误、取消网关令牌并保持未就绪，数据面返回 503；收到事件 -> apply_config_events 增量重建；Lagged -> apply_dynamic 全量恢复；恢复失败只 log 并由脏维度定时重试
 8. Console AppState 改用 Arc<dyn ConfigStore>；handlers 迁移到 CRUD / update_route_with / modify_all（严格 create、多实体联合修改）
 9. 编译验证 + 测试（含 watcher 生命周期变更对现有 watch 测试的影响，见 §4.4）
 
@@ -1101,7 +1098,7 @@ impl ConfigStore for MysqlConfigStore {
 | P1 | File 后端实现（Mutex + modify_all + 临时文件原子写 + watcher diff + subscribe） | galax-config/src/store/file.rs |
 | P2 | Nacos 后端重命名 + 适配（modify_all 全程持锁 + 5s timeout + subscribe） | galax-config/src/store/nacos.rs |
 | P3 | 全局重命名 ConfigSource -> ConfigStore，删除 watch() 与 save_config() | 所有引用处 |
-| P4 | 数据面改为消费 subscribe()（增量重建 apply_config_events，保留 fail-fast，先 subscribe 后 load） | galax/src/config_store.rs |
+| P4 | 数据面改为消费 subscribe()（增量重建 apply_config_events，启动失败受控降级为 503，CachedConfigStore 内部先 subscribe 后 load） | galax/src/config_store.rs |
 | P5 | Console 迁移到 CRUD / update_route_with / modify_all | galax-console-server/src/handlers.rs、service.rs |
 | P6 | 数据面增量重建 apply_config_events（已实现，见 §5.2） | galax-core/src/engine.rs |
 | P7（可选） | MySQL 后端（行级 CRUD + config_meta 行锁 + event_order 顺序锁） | 新增 galax-config/src/source/mysql.rs |
@@ -1118,14 +1115,14 @@ impl ConfigStore for MysqlConfigStore {
 - Nacos 外部写者风险（新增）：本地写锁只串行化本进程的写。另一进程或人工在 Nacos 控制台直接发布同一 data_id 时，modify_all 的「get→改→publish」可能覆盖外部写入。部署要求上约定单写者；如需严格防护，未来可引入 Nacos CAS 发布（cas_md5 乐观校验），本期不展开。
 - watcher 生命周期契约变更：现有「所有接收端 drop 后退出 watcher 线程 / 注销 Nacos listener」的契约不再适用——watcher/listener 随 store 构造启动、随进程存活（broadcast send 失败只表示当前无接收方，之后仍可能有订阅者）。依赖 drop(rx) 收尾的现有测试需迁移。
 - broadcast 语义（表述修正）：通道不保证单个消费方不丢事件，缓冲（建议 64 批，每批 Vec<ConfigEvent>）溢出时慢消费方收到 Lagged，必须 load_config 全量恢复；正确性由消费方契约兜底，而非通道。
-- 数据面 fail-fast：启动阶段（subscribe / 初始 load）失败沿用 exit(1) 交由 supervisor 重启；运行期加载失败与 Lagged 恢复失败仅 log、保留旧配置继续服务，不退出监听循环。
+- 数据面启动失败：启动阶段（构造 store / subscribe / 初始 load / 首轮 apply）失败时记录完整错误并取消网关令牌，`ready=false` 期间数据面统一返回 503；不调用 `process::exit(1)`，避免绕过异步日志刷盘。运行期加载失败与 Lagged 恢复失败仅 log、保留旧配置，并通过脏维度定时重试收敛。
 - 增量重建事件顺序：进程内由 event_order 锁（MySQL）/ watcher 单线程（File/Nacos）保证广播顺序 == 提交顺序；多写者进程需事件携带 version 丢弃旧版本或约定单写者（见 §5.2）。
 - MySQL 多实例安全：行锁由 MySQL 跨连接仲裁，modify_all 的事务内 read-modify-write + config_meta FOR UPDATE 使多实例 Console 共享同一 MySQL 时全量写与行级写互不丢更新；version 列当前仅用于审计与未来乐观锁预留，不参与正确性。
 - PartialEq 风险（修正）：RouteDefinition 无法直接 derive(PartialEq)——Predicates → HeaderMatch::Regex(RegexSpec) 含编译后的 Regex（无 PartialEq），须先为 RegexSpec 手写 PartialEq（比较 pattern）再逐层 derive；diff 实现先按 §4.5 表格手动比较。ServiceConfig 各字段均已有 PartialEq，可直接 derive。
 - MCP 行级校验残留风险：MySQL 行级 CRUD 只跑实体级校验子集；交叉校验（base_path 冲突、upstream 须在 services 声明）依赖 Console handler 前置检查，modify_all 全量路径有 validate() 兜底。直连 DB 的写入可绕过这些约束，非法 MCP 配置将推迟到运行期暴露——部署上禁止绕过 store 直改配置库。
 - 后端删证书语义统一：domains.certificate_id 外键改为 ON DELETE RESTRICT，与 File 后端 validate「有域名引用则拒删」一致；Console 删证书返回 FK 违例时提示先解绑域名。
 - 重命名风险：全局替换涉及多处引用，需一次性完成避免编译中断。
-- validate() 下沉：galax-common 已依赖 anyhow / tokio / galax-mcp（McpGlobalConfig 已使用 galax_mcp 类型），无循环依赖；parse_yaml 依赖 serde_yaml，保留在 galax-config。galax-config 中 DynamicConfigExt trait 保留为委托 + re-export，避免现有调用处中断。
+- validate() 边界：galax-common 仅保留纯类型 `ConfigValidationError`，不依赖 tokio / async-trait；galax-config 在持久化边界映射为 `StoreError::Validation`。parse_yaml 依赖 serde_yaml，保留在 galax-config。
 - MySQL delete 幂等：delete 操作对不存在的记录返回 Ok 但不发事件（检查 rows_affected），与 File 后端 diff 行为一致。
 
 ---

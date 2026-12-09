@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 pingora = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 anyhow = { workspace = true }

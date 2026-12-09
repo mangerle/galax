@@ -1,6 +1,8 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use galax_common::DiscoveryConfig;
 use galax_config::{ChangeMask, ConfigNotification, ConfigStore, DiscoveryDiff, DynamicConfigSpec};
@@ -12,13 +14,32 @@ pub(crate) struct ConfigStoreInit {
     pub(crate) rx: broadcast::Receiver<ConfigNotification>,
 }
 
-fn fail_fast(stage: &str, e: anyhow::Error) -> ! {
-    log::error!(
-        "动态配置启动失败 (fail-fast，交由外部重启重试) [stage={}]: {:?}",
-        stage,
-        e
-    );
-    std::process::exit(1);
+/// 在控制面停机令牌取消时中止运行期配置重载或状态提交。
+async fn cancellable_control<T, F>(shutdown: &CancellationToken, future: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    tokio::select! {
+        result = future => Some(result),
+        _ = shutdown.cancelled() => None,
+    }
+}
+
+/// 在控制面停机令牌取消时中止启动阶段的外部 I/O 等待。
+async fn cancellable_startup<T, F>(
+    shutdown: &CancellationToken,
+    stage: &str,
+    future: F,
+) -> anyhow::Result<T>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    tokio::select! {
+        result = future => result,
+        _ = shutdown.cancelled() => {
+            anyhow::bail!("控制面启动阶段收到停机信号，已取消: {stage}")
+        }
+    }
 }
 
 /// 在控制面启动阶段构造 [`ConfigStore`]、订阅变更事件、写入发现源种子并应用初始配置。
@@ -26,11 +47,9 @@ pub(crate) async fn init_config_store(
     gateway: &Arc<Gateway>,
     spec: &DynamicConfigSpec,
     startup_discovery: &[DiscoveryConfig],
-) -> ConfigStoreInit {
-    let store = match spec.build().await {
-        Ok(s) => s,
-        Err(e) => fail_fast("构造配置失败", e),
-    };
+    shutdown: &CancellationToken,
+) -> anyhow::Result<ConfigStoreInit> {
+    let store = cancellable_startup(shutdown, "构造配置仓库", spec.build()).await?;
     gateway.set_config_store(store.clone());
 
     if !startup_discovery.is_empty() {
@@ -41,18 +60,18 @@ pub(crate) async fn init_config_store(
         let seed_count = seed.len();
         let seeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seeded_flag = seeded.clone();
-        if let Err(e) = store
-            .modify_all(Box::new(move |config| {
+        cancellable_startup(
+            shutdown,
+            "写入 discovery 种子",
+            store.modify_all(Box::new(move |config| {
                 if config.discovery_sources.is_empty() {
                     config.discovery_sources = seed;
                     seeded_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 Ok(())
-            }))
-            .await
-        {
-            fail_fast("写入 discovery 种子失败", e);
-        }
+            })),
+        )
+        .await?;
         if seeded.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!(
                 "ConfigStore 无发现源，已将启动配置的 {} 个 discovery 源作为种子写入",
@@ -63,15 +82,8 @@ pub(crate) async fn init_config_store(
         }
     }
 
-    let rx = match store.subscribe().await {
-        Ok(rx) => rx,
-        Err(e) => fail_fast("订阅配置事件失败", e),
-    };
-
-    let initial = match store.load_config().await {
-        Ok(config) => config,
-        Err(e) => fail_fast("加载初始配置失败", e),
-    };
+    let rx = cancellable_startup(shutdown, "订阅配置事件", store.subscribe()).await?;
+    let initial = cancellable_startup(shutdown, "加载初始配置", store.load_config()).await?;
 
     log::info!(
         "初始动态配置已就绪 [routes={}, global_plugins={}, services={}]",
@@ -79,11 +91,9 @@ pub(crate) async fn init_config_store(
         initial.global_plugins.len(),
         initial.services.len()
     );
-    if let Err(e) = gateway.apply_dynamic(initial).await {
-        fail_fast("应用初始配置", e);
-    }
+    cancellable_startup(shutdown, "应用初始配置", gateway.apply_dynamic(initial)).await?;
 
-    ConfigStoreInit { store, rx }
+    Ok(ConfigStoreInit { store, rx })
 }
 
 /// 持续消费配置变更事件并驱动网关增量或全量热更新。
@@ -103,22 +113,42 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                             "收到配置变更事件 [summary={}]，开始增量应用(零拷贝共享快照)",
                             notif.mask.summary()
                         );
-                        gateway
-                            .apply_config_events(notif.config, notif.mask, &notif.discovery)
-                            .await;
+                        if cancellable_control(
+                            &shutdown,
+                            gateway.apply_config_events(notif.config, notif.mask, &notif.discovery),
+                        )
+                        .await
+                        .is_none()
+                        {
+                            log::info!("配置事件应用期间收到优雅停机信号，终止热更新");
+                            store.shutdown();
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         log::warn!("配置事件落后 {} 批，尝试全量恢复", n);
-                        match store.load_config().await {
-                            Ok(config) => {
-                                if let Err(e) = gateway.apply_dynamic(config).await {
+                        let loaded = cancellable_control(&shutdown, store.load_config()).await;
+                        match loaded {
+                            Some(Ok(config)) => {
+                                if let Some(result) =
+                                    cancellable_control(&shutdown, gateway.apply_dynamic(config)).await
+                                    && let Err(e) = result
+                                {
                                     log::error!(
                                         "订阅落后全量恢复失败，保留旧配置继续提供服务: {:?}",
                                         e
                                     );
                                 }
                             }
-                            Err(e) => log::error!("订阅落后恢复时加载配置失败，保留旧配置继续提供服务: {:?}", e),
+                            Some(Err(e)) => log::error!(
+                                "订阅落后恢复时加载配置失败，保留旧配置继续提供服务: {:?}",
+                                e
+                            ),
+                            None => {
+                                log::info!("订阅落后恢复期间收到优雅停机信号，终止恢复");
+                                store.shutdown();
+                                break;
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -130,18 +160,31 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
             _ = retry_interval.tick() => {
                 if gateway.has_pending_dirty() {
                     log::warn!("检测到配置重建脏维度，开始定时对账重试");
-                    match store.load_config().await {
-                        Ok(config) => {
-                            gateway
-                                .apply_config_events(
+                    match cancellable_control(&shutdown, store.load_config()).await {
+                        Some(Ok(config)) => {
+                            if cancellable_control(
+                                &shutdown,
+                                gateway.apply_config_events(
                                     Arc::new(config),
                                     ChangeMask::EMPTY,
                                     &DiscoveryDiff::default(),
-                                )
-                                .await;
+                                ),
+                            )
+                            .await
+                            .is_none()
+                            {
+                                log::info!("配置重建重试期间收到优雅停机信号，终止重试");
+                                store.shutdown();
+                                break;
+                            }
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             log::warn!("配置重建重试读取权威快照失败，保留旧状态: {:?}", e);
+                        }
+                        None => {
+                            log::info!("配置重建重试等待期间收到优雅停机信号，终止重试");
+                            store.shutdown();
+                            break;
                         }
                     }
                 }

@@ -1370,6 +1370,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-log",

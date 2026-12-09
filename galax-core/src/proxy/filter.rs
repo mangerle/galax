@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use log::{debug, error};
@@ -82,6 +83,21 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
+        if !self.ready.load(Ordering::Acquire) {
+            let body = GatewayErrorResponse::new_json(
+                None,
+                "Service Unavailable",
+                "网关控制面尚未完成配置提交，当前拒绝数据面流量",
+            );
+            ctx.plugin.mark_short_circuit(
+                503,
+                Some("ControlPlane"),
+                Some("网关尚未就绪".to_string()),
+            );
+            let _ = respond_short_circuit(session, 503, &body, None).await;
+            return Ok(true);
+        }
+
         // 路径规范化防护 (SEC-1):
         // 遵循 RFC 3986 消除点段（/../、/./）与多重斜杠，防止路径遍历绕过路由匹配与鉴权插件。
         let raw_path = session.req_header().uri.path();

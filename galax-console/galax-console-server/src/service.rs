@@ -468,6 +468,7 @@ impl pingora::services::Service for ConsoleService {
         _listeners_per_fd: usize,
     ) {
         log::info!("控制台集成服务已启动，等待网关动态配置就绪...");
+        let gateway_shutdown = self.gateway.shutdown_token();
         let store = loop {
             // 先创建 notified() future 再检查配置:tokio Notify 的 notify_waiters()
             // 只唤醒「调用之后创建」的等待 future。若先检查再创建 future,set_config_store
@@ -482,7 +483,11 @@ impl pingora::services::Service for ConsoleService {
             tokio::select! {
                 _ = notified => {}
                 _ = shutdown.changed() => {
-                    log::info!("控制台服务在等待配置期间收到优雅停机信号，退出");
+                    log::info!("控制台服务在等待配置期间收到 Pingora 停机信号，退出");
+                    return;
+                }
+                _ = gateway_shutdown.cancelled() => {
+                    log::info!("控制台服务在等待配置期间收到控制面故障取消信号，退出");
                     return;
                 }
             }
