@@ -81,6 +81,7 @@ impl Gateway {
         let discovered_for_build = discovered.clone();
         let instance_cache = self.control.plugin_instance_cache.clone();
         let global_timeouts = self.global_timeouts.load_full();
+        let lb_registry = self.lb_registry.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -92,6 +93,7 @@ impl Gateway {
                 &prefetched,
                 &instance_cache,
                 &global_timeouts,
+                &lb_registry,
             )
         })
         .await;
@@ -243,6 +245,7 @@ impl Gateway {
         let default_paths_owned = self.control.default_cert_paths.clone();
         let instance_cache = self.control.plugin_instance_cache.clone();
         let global_timeouts = self.global_timeouts.load_full();
+        let lb_registry = self.lb_registry.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
@@ -259,6 +262,7 @@ impl Gateway {
                 prefetched: &prefetched,
                 instance_cache: &instance_cache,
                 global_timeouts: &global_timeouts,
+                lb_registry: &lb_registry,
             })
         })
         .await;
@@ -425,6 +429,7 @@ impl Gateway {
             &services,
             &prev.global_plugin_chain,
             &global_timeouts,
+            &self.lb_registry,
         ));
         let mut next_state = (*prev).clone();
         next_state.dynamic_routes = dynamic_routes;

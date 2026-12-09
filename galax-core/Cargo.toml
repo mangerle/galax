@@ -15,6 +15,7 @@ tokio-util = { workspace = true }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
+tracing = { workspace = true }
 arc-swap = { workspace = true }
 galax-router = { path = "../galax-router" }
 galax-common = { path = "../galax-common" }

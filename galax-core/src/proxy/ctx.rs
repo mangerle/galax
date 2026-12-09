@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use galax_common::ServiceInstance;
-use galax_lb::InFlightGuard;
+use galax_lb::{InFlightGuard, ServiceLoadBalancer};
 use galax_plugin::{CompiledPluginPipeline, PluginCtx};
 use galax_router::Route;
 
@@ -22,6 +22,8 @@ pub struct ProxyCtx {
     pub plugins: Option<Arc<CompiledPluginPipeline>>,
     /// 编译期预计算的 Peer 策略（ALPN + 四级超时 + TCP Keepalive）
     pub peer_policy: Option<PrecomputedPeerPolicy>,
+    /// 编译期预绑定的负载均衡器句柄（热路径零注册表查表）
+    pub compiled_lb: Option<Arc<ServiceLoadBalancer>>,
     /// 强类型在途连接数 RAII 守卫：随重试替换或上下文析构自动归还 `active_conns`
     in_flight_guard: Option<InFlightGuard>,
     /// 本请求内连接失败并已记录避让的实例 ID 列表

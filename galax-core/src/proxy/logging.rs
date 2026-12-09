@@ -57,9 +57,9 @@ impl ProxyEngine {
             }
         }
 
-        // 统一输出请求访问日志（Access Log）到 log::info!(target: "access", ...)
-        // 日志级别未启用时立即短路，避免在热路径上无谓构造 5+ 个中间字符串。
-        if !log::log_enabled!(target: "access", log::Level::Info) {
+        // 统一通过 tracing::info!(target: "access", ...) 结构化直出访问日志，
+        // 避免先 format! 拼大字符串再走 LogTracer 二次格式化。
+        if !tracing::enabled!(target: "access", tracing::Level::INFO) {
             return;
         }
         let target_service = Self::resolve_target_service(ctx);
@@ -79,22 +79,18 @@ impl ProxyEngine {
             .request_start
             .map(|s| s.elapsed().as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
-        let upstream_latency_str = ctx
+        let upstream_latency_ms = ctx
             .plugin
             .upstream_start
-            .map(|s| format!("{:.2}ms", s.elapsed().as_secs_f64() * 1000.0))
-            .unwrap_or_else(|| "-".to_string());
+            .map(|s| s.elapsed().as_secs_f64() * 1000.0);
         let final_status = ctx
             .plugin
             .upstream_status
             .unwrap_or(if ctx.plugin.short_circuited { 200 } else { 502 });
-        let upstream_status_str = if ctx.plugin.short_circuited {
-            "-".to_string()
+        let upstream_status = if ctx.plugin.short_circuited {
+            None
         } else {
-            ctx.plugin
-                .upstream_status
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "-".to_string())
+            ctx.plugin.upstream_status
         };
 
         let client_ip = ctx.plugin.client_ip_str().into_owned();
@@ -106,46 +102,54 @@ impl ProxyEngine {
             .map(|pq| pq.as_str())
             .unwrap_or_else(|| session.req_header().uri.path());
         let route_id = ctx.route_id();
+        let grpc_status = ctx.plugin.grpc_status.as_ref().map(|g| g.status);
+        let grpc_message = ctx
+            .plugin
+            .grpc_status
+            .as_ref()
+            .and_then(|g| g.message.as_deref());
 
-        let access_msg = if let Some(ref plugin) = ctx.plugin.short_circuit_plugin {
+        if let Some(ref plugin) = ctx.plugin.short_circuit_plugin {
             let reason = ctx
                 .plugin
                 .short_circuit_reason
                 .as_deref()
                 .unwrap_or("已短路拦截");
-            format!(
-                "[{}] {} - \"{} {}\" -> 命中路由:[{}] -> [短路拦截: {}] 原因:\"{}\" | 状态:{} | 耗时:{:.2}ms",
-                req_id, client_ip, method, uri, route_id, plugin, reason, final_status, latency_ms
-            )
+            tracing::info!(
+                target: "access",
+                request_id = %req_id,
+                client_ip = %client_ip,
+                method = %method,
+                uri = %uri,
+                route_id = %route_id,
+                short_circuit_plugin = %plugin,
+                short_circuit_reason = %reason,
+                status = final_status,
+                latency_ms = latency_ms,
+                grpc_status = ?grpc_status,
+                grpc_message = ?grpc_message,
+                "请求已短路拦截"
+            );
         } else {
-            format!(
-                "[{}] {} - \"{} {}\" -> 命中路由:[{}] -> 转发目标:[{} @ {}] URI:\"{}\" | 状态:{}(上游:{}) | 耗时:{:.2}ms(上游:{})",
-                req_id,
-                client_ip,
-                method,
-                uri,
-                route_id,
-                target_service,
-                target_peer,
-                upstream_uri,
-                final_status,
-                upstream_status_str,
-                latency_ms,
-                upstream_latency_str
-            )
-        };
-
-        let grpc_info = if let Some(ref grpc) = ctx.plugin.grpc_status {
-            if let Some(ref msg) = grpc.message {
-                format!(" | gRPC状态:{} (\"{}\")", grpc.status, msg)
-            } else {
-                format!(" | gRPC状态:{}", grpc.status)
-            }
-        } else {
-            String::new()
-        };
-
-        log::info!(target: "access", "{}{}", access_msg, grpc_info);
+            tracing::info!(
+                target: "access",
+                request_id = %req_id,
+                client_ip = %client_ip,
+                method = %method,
+                uri = %uri,
+                route_id = %route_id,
+                target_service = %target_service,
+                target_peer = %target_peer,
+                upstream_uri = %upstream_uri,
+                status = final_status,
+                upstream_status = ?upstream_status,
+                latency_ms = latency_ms,
+                upstream_latency_ms = ?upstream_latency_ms,
+                grpc_status = ?grpc_status,
+                grpc_message = ?grpc_message,
+                "请求代理完成"
+            );
+        }
     }
 
     pub(crate) fn handle_fail_to_connect(

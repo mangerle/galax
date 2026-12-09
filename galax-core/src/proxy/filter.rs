@@ -189,6 +189,7 @@ impl ProxyEngine {
         let route = &entry.route;
         ctx.matched_route = Some(route.clone());
         ctx.peer_policy = Some(entry.data.peer_policy.clone());
+        ctx.compiled_lb = entry.data.lb.clone();
         ctx.plugin.route_id = Some(route.id.clone());
         ctx.plugin.is_websocket = route.target.is_ws();
 
@@ -231,7 +232,7 @@ impl ProxyEngine {
             }
         }
 
-        ctx.plugin.upstream_uri = if log::log_enabled!(target: "access", log::Level::Info) {
+        ctx.plugin.upstream_uri = if tracing::enabled!(target: "access", tracing::Level::INFO) {
             Some(session.req_header().uri.to_string())
         } else {
             None

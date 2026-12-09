@@ -62,6 +62,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         &base,
         &PluginInstanceCache::new(),
         &GlobalTimeouts::from_config(&TimeoutConfig::default()),
+        &LoadBalancerRegistry::default(),
         None,
         false,
     )
@@ -108,6 +109,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
         &base,
         &PluginInstanceCache::new(),
         &GlobalTimeouts::from_config(&TimeoutConfig::default()),
+        &LoadBalancerRegistry::default(),
         None,
         false,
     ) {
@@ -144,7 +146,13 @@ fn test_merge_routes_avoids_duplicate_uri() {
 
     let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::new()).unwrap();
     let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
-    let dynamic_routes = build_dynamic_routes(&base, &discovered, &global_chain, &global_timeouts);
+    let dynamic_routes = build_dynamic_routes(
+        &base,
+        &discovered,
+        &global_chain,
+        &global_timeouts,
+        &LoadBalancerRegistry::default(),
+    );
 
     assert_eq!(
         dynamic_routes.len(),
@@ -183,7 +191,13 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
 
     let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::new()).unwrap();
     let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
-    let dynamic_routes = build_dynamic_routes(&base, &discovered, &global_chain, &global_timeouts);
+    let dynamic_routes = build_dynamic_routes(
+        &base,
+        &discovered,
+        &global_chain,
+        &global_timeouts,
+        &LoadBalancerRegistry::default(),
+    );
     let route = &dynamic_routes
         .get("secure-svc")
         .expect("应自动生成兜底路由")
@@ -715,6 +729,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         &base,
         &instance_cache,
         &GlobalTimeouts::from_config(&TimeoutConfig::default()),
+        &LoadBalancerRegistry::default(),
         None,
         false,
     )

@@ -71,13 +71,17 @@ impl ProxyEngine {
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
-        let lb = match self.lb_registry.get_ready(service_name) {
-            Some(cached) => cached,
-            None => self
-                .lb_registry
-                .get_or_create_load_balancer(service_name)
-                .await
-                .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?,
+        let lb = if let Some(ref prebound) = ctx.compiled_lb {
+            prebound.clone()
+        } else {
+            match self.lb_registry.get_ready(service_name) {
+                Some(cached) => cached,
+                None => self
+                    .lb_registry
+                    .get_or_create_load_balancer(service_name)
+                    .await
+                    .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?,
+            }
         };
 
         let pipeline = ctx.plugins.clone();

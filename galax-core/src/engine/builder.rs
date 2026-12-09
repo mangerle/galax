@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
 use galax_common::{DynamicConfig, McpServiceConfig};
+use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_plugin::{GatewayPlugin, create_plugin};
 use galax_router::{
     PluginDefinition, Predicates, RouteDefinition, RouteEntry, RouteRegistry, UpstreamTarget,
@@ -142,13 +143,25 @@ fn resolve_global_plugin_list(
     Ok(list)
 }
 
+/// 解析路由对应的预就绪负载均衡器句柄（冷路径一次绑定，热路径零查表）。
+pub(crate) fn resolve_compiled_lb(
+    route: &galax_router::Route,
+    lb_registry: &LoadBalancerRegistry,
+) -> Option<Arc<ServiceLoadBalancer>> {
+    match &route.target {
+        UpstreamTarget::LoadBalance { service_name, .. } => lb_registry.get_ready(service_name),
+        _ => None,
+    }
+}
+
 /// 构建编译期固化路由注册表 [`RouteRegistry<CompiledRoute>`]：
-/// 在控制面构建阶段直接把每条路由对应的预分桶插件流水线与预计算超时策略挂到路由节点，
+/// 在控制面构建阶段直接把每条路由对应的预分桶插件流水线、预计算超时策略与 LB 句柄挂到路由节点，
 /// 彻底消除数据面热路径的二次查表与超时重算。
 pub(crate) fn build_compiled_route_registry(
     base: &DynamicConfig,
     instance_cache: &PluginInstanceCache,
     global_timeouts: &GlobalTimeouts,
+    lb_registry: &LoadBalancerRegistry,
     prev: Option<&RouteRegistry<CompiledRoute>>,
     global_plugins_unchanged: bool,
 ) -> Result<RouteRegistry<CompiledRoute>> {
@@ -192,6 +205,8 @@ pub(crate) fn build_compiled_route_registry(
         Ok(CompiledRoute {
             plugins,
             peer_policy,
+            lb: resolve_compiled_lb(route, lb_registry),
+            route_label: Arc::from(route.id.as_str()),
         })
     })
 }
@@ -236,6 +251,7 @@ pub(crate) fn build_dynamic_routes(
     discovered: &HashSet<String>,
     global_plugin_chain: &PluginChain,
     global_timeouts: &GlobalTimeouts,
+    lb_registry: &LoadBalancerRegistry,
 ) -> HashMap<String, Arc<RouteEntry<CompiledRoute>>> {
     let existing_uris: HashSet<&str> = base.routes.iter().map(|r| r.uri.as_str()).collect();
     let mut dynamic_routes = HashMap::with_capacity(discovered.len());
@@ -268,6 +284,8 @@ pub(crate) fn build_dynamic_routes(
         let route = Arc::new(galax_router::Route::from(def));
         let peer_policy =
             PrecomputedPeerPolicy::from_route(&route, &base.services, global_timeouts);
+        let route_label = Arc::from(route.id.as_str());
+        let lb = lb_registry.get_ready(svc);
         dynamic_routes.insert(
             svc.clone(),
             Arc::new(RouteEntry {
@@ -275,6 +293,8 @@ pub(crate) fn build_dynamic_routes(
                 data: CompiledRoute {
                     plugins: global_plugin_chain.clone(),
                     peer_policy,
+                    lb,
+                    route_label,
                 },
             }),
         );
@@ -335,12 +355,24 @@ pub(crate) fn try_build_state(
     prefetched: &PrefetchedOpenapi,
     instance_cache: &PluginInstanceCache,
     global_timeouts: &GlobalTimeouts,
+    lb_registry: &LoadBalancerRegistry,
 ) -> Result<(GatewayState, usize)> {
-    let registry =
-        build_compiled_route_registry(base, instance_cache, global_timeouts, None, false)?;
+    let registry = build_compiled_route_registry(
+        base,
+        instance_cache,
+        global_timeouts,
+        lb_registry,
+        None,
+        false,
+    )?;
     let global_plugin_chain = build_global_plugin_chain(&base.global_plugins, instance_cache)?;
-    let dynamic_routes =
-        build_dynamic_routes(base, discovered, &global_plugin_chain, global_timeouts);
+    let dynamic_routes = build_dynamic_routes(
+        base,
+        discovered,
+        &global_plugin_chain,
+        global_timeouts,
+        lb_registry,
+    );
     let merged_count = registry.route_count() + dynamic_routes.len();
 
     // 初始化证书与域名管理器
@@ -380,6 +412,7 @@ pub(crate) struct SelectiveRebuildParams<'a> {
     pub prefetched: &'a PrefetchedOpenapi,
     pub instance_cache: &'a PluginInstanceCache,
     pub global_timeouts: &'a GlobalTimeouts,
+    pub lb_registry: &'a LoadBalancerRegistry,
 }
 
 /// 按 [`ChangeMask`](galax_common::ChangeMask) 细粒度选择性重建 state。
@@ -398,12 +431,14 @@ pub(crate) fn try_rebuild_state_selective(
         prefetched,
         instance_cache,
         global_timeouts,
+        lb_registry,
     } = params;
     let (route_registry, dynamic_routes, global_plugin_chain) = if need_route {
         let registry = Arc::new(build_compiled_route_registry(
             base,
             instance_cache,
             global_timeouts,
+            lb_registry,
             Some(&prev.route_registry),
             global_plugins_unchanged,
         )?);
@@ -417,6 +452,7 @@ pub(crate) fn try_rebuild_state_selective(
             discovered,
             &global_chain,
             global_timeouts,
+            lb_registry,
         ));
         (registry, dyn_routes, global_chain)
     } else {

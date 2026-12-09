@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use galax_common::{DiscoveryConfig, DynamicConfig, TimeoutConfig};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
-use galax_lb::LoadBalancerRegistry;
+use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_router::{RouteEntry, RouteRegistry};
 
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
@@ -27,11 +27,14 @@ mod tests;
 pub use builder::{PluginChain, collect_active_plugin_keys};
 pub use mcp::run_mcp_refresh_loop;
 
-/// 编译期固化的路由运行期执行快照：聚合预分桶插件流水线与预计算 Peer 策略。
+/// 编译期固化的路由运行期执行快照：聚合预分桶插件流水线、预计算 Peer 策略、
+/// 可选预绑定负载均衡器句柄与路由指标标签。
 #[derive(Clone)]
 pub struct CompiledRoute {
     pub plugins: PluginChain,
     pub peer_policy: PrecomputedPeerPolicy,
+    pub lb: Option<Arc<ServiceLoadBalancer>>,
+    pub route_label: Arc<str>,
 }
 
 /// 轻量化数据面代理引擎，实现 Pingora 的 [`pingora::proxy::ProxyHttp`] trait。
@@ -143,6 +146,7 @@ impl Gateway {
             &PrefetchedOpenapi::new(),
             &plugin_instance_cache,
             &global_timeouts_val,
+            &lb_registry,
         )?;
         let global_timeouts = Arc::new(ArcSwap::from_pointee(global_timeouts_val));
 
@@ -220,6 +224,8 @@ impl Gateway {
                         &base.services,
                         &new_global,
                     ),
+                    lb: builder::resolve_compiled_lb(route, &self.engine.lb_registry),
+                    route_label: Arc::from(route.id.as_str()),
                 })
             }) {
                 next.route_registry = Arc::new(rebuilt_registry);
@@ -237,6 +243,11 @@ impl Gateway {
                                 &base.services,
                                 &new_global,
                             ),
+                            lb: builder::resolve_compiled_lb(
+                                &entry.route,
+                                &self.engine.lb_registry,
+                            ),
+                            route_label: entry.data.route_label.clone(),
                         },
                     }),
                 );
