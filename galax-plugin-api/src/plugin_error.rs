@@ -21,7 +21,7 @@ pub enum PluginError {
 
 impl PluginError {
     /// 补充发生错误的插件名。
-    pub(crate) fn with_plugin(mut self, plugin: impl Into<String>) -> Self {
+    pub fn with_plugin(mut self, plugin: impl Into<String>) -> Self {
         match &mut self {
             Self::UnknownPlugin {
                 plugin: current, ..
@@ -34,7 +34,7 @@ impl PluginError {
     }
 
     /// 补充插件错误发生的操作阶段。
-    pub(crate) fn with_operation(mut self, operation: impl Into<String>) -> Self {
+    pub fn with_operation(mut self, operation: impl Into<String>) -> Self {
         if let Self::OperationFailed {
             operation: current, ..
         } = &mut self

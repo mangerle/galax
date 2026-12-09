@@ -1565,6 +1565,7 @@ dependencies = [
  "dashmap 6.2.1",
  "flate2",
  "galax-common",
+ "galax-plugin-api",
  "hmac",
  "http",
  "inventory",
@@ -1587,6 +1588,27 @@ dependencies = [
  "url",
  "uuid",
  "zstd 0.13.6",
+]
+
+[[package]]
+name = "galax-plugin-api"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "galax-common",
+ "http",
+ "inventory",
+ "jsonwebtoken",
+ "pingora",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

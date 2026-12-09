@@ -1,29 +1,18 @@
-//! galax-plugin 模块定义了插件的核心抽象，并提供了常见的网关插件工厂与实现。
+//! galax-plugin 提供内置插件工厂与实现，稳定 SPI 由 galax-plugin-api 承载。
 
-pub mod body_collector;
-pub mod context;
+pub use galax_plugin_api::{
+    BodyBufferCollector, BufferResult, ClientIpDisplay, CompiledPluginPipeline, GatewayPlugin,
+    GatewayPluginWithConfig, GrpcStatusState, HookOutput, PeerCandidateIter,
+    PeerCandidateSelection, PeerCandidates, PluginAction, PluginBuildContext, PluginCreator,
+    PluginCtx, PluginDescriptor, PluginError, PluginErrorPolicy, PluginMeta, PluginPhase,
+    PluginPhases, PluginResult, ResponseBodyAction, ServiceEndpointResolver, SlottedPlugin,
+    all_plugin_metas, register_plugin,
+};
+pub use galax_plugin_api::{
+    body_collector, context, meta, peer_candidates, plugin_error, runtime, traits,
+};
+
 pub mod factory;
 pub mod impls;
-pub mod meta;
-pub mod peer_candidates;
-pub mod plugin_error;
-pub mod runtime;
-pub mod traits;
 
-pub use body_collector::{BodyBufferCollector, BufferResult};
-pub use context::{ClientIpDisplay, GrpcStatusState, PluginCtx};
 pub use factory::{PluginRegistry, create_plugin, create_plugin_with_context, validate_plugin};
-pub use impls::{
-    ApiSignaturePlugin, BodySizeLimitPlugin, CircuitBreakerPlugin, CorsPlugin, HeaderPlugin,
-    IpRestrictionPlugin, JwtPlugin, RateLimitPlugin, RedirectPlugin, RequestIdPlugin,
-    TrafficRoutingPlugin,
-};
-pub use meta::{PluginDescriptor, PluginMeta, all_plugin_metas};
-pub use peer_candidates::{PeerCandidateIter, PeerCandidateSelection, PeerCandidates};
-pub use plugin_error::{PluginError, PluginResult};
-pub use runtime::{BodyMemoryBudget, PluginBuildContext, ServiceEndpointResolver};
-
-pub use traits::{
-    CompiledPluginPipeline, GatewayPlugin, HookOutput, PluginAction, PluginCreator,
-    PluginErrorPolicy, PluginPhase, PluginPhases, ResponseBodyAction, SlottedPlugin,
-};

@@ -6,6 +6,7 @@ members = [
     "galax-router",
     "galax-discovery",
     "galax-plugin",
+    "galax-plugin-api",
     "galax-config",
     "galax-common",
     "galax-lb",

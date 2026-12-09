@@ -1,0 +1,25 @@
+[package]
+name = "galax-plugin-api"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Galax 插件 SPI、上下文与稳定运行契约"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+galax-common = { path = "../galax-common" }
+pingora = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+inventory = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+jsonwebtoken = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+tokio = { workspace = true }

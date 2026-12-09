@@ -17,6 +17,7 @@ parking_lot = { workspace = true }
 inventory = { workspace = true }
 arc-swap = { workspace = true }
 galax-common = { path = "../galax-common" }
+galax-plugin-api = { path = "../galax-plugin-api" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
