@@ -1,0 +1,195 @@
+use super::*;
+#[test]
+fn test_build_plugin_cache_sorts_by_order() {
+    let routes = vec![RouteDefinition {
+        id: "r1".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/r1/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![
+            PluginDefinition {
+                name: "Header".to_string(),
+                order: 200,
+                args: Some(serde_json::json!({
+                    "rules": [{ "action": "add", "target": "request", "name": "X-Test", "value": "v" }]
+                })),
+            },
+            PluginDefinition {
+                name: "Header".to_string(),
+                order: 50,
+                args: Some(serde_json::json!({
+                    "rules": [{ "action": "add", "target": "request", "name": "X-First", "value": "v" }]
+                })),
+            },
+        ],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    }];
+
+    let base = RuntimeConfig {
+        routes,
+        global_plugins: vec![PluginDefinition {
+            name: "RateLimit".to_string(),
+            order: 100,
+            args: Some(serde_json::json!({
+                "algorithm": { "type": "TokenBucket", "capacity": 10, "refill_rate": 1 },
+                "key": { "type": "Ip" }
+            })),
+        }],
+        ..Default::default()
+    };
+
+    let registry = build_compiled_route_registry(
+        &base,
+        &PluginInstanceCache::default(),
+        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
+        &LoadBalancerRegistry::default(),
+        None,
+        false,
+    )
+    .unwrap();
+    let chain = &registry
+        .entries()
+        .get("r1")
+        .expect("应存在 r1 条目")
+        .data
+        .plugins;
+    assert_eq!(chain.all.len(), 3, "应有 2 个路由插件 + 1 个全局插件");
+    assert_eq!(chain.all[0].name(), "Header", "order=50 最优先");
+    assert_eq!(chain.all[1].name(), "RateLimit", "order=100 居中");
+    assert_eq!(chain.all[2].name(), "Header", "order=200 最后");
+}
+
+#[test]
+fn test_build_plugin_cache_fails_on_unknown_plugin() {
+    let routes = vec![RouteDefinition {
+        id: "r1".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/r1/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![PluginDefinition {
+            name: "NonExistentPluginName".to_string(),
+            order: 1,
+            args: Some(serde_json::json!({})),
+        }],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    }];
+
+    let base = RuntimeConfig {
+        routes,
+        ..Default::default()
+    };
+    // fail-closed:未知插件必须让整体构建失败,由调用方保留旧 state。
+    // 若静默跳过,安全插件(鉴权等)构建失败会变成无鉴权放行。
+    let err = match build_compiled_route_registry(
+        &base,
+        &PluginInstanceCache::default(),
+        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
+        &LoadBalancerRegistry::default(),
+        None,
+        false,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("未知插件应让构建失败"),
+    };
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("NonExistentPluginName") && msg.contains("r1"),
+        "错误应指明失败的路由与插件名,实际: {msg}"
+    );
+}
+
+#[test]
+fn test_merge_routes_avoids_duplicate_uri() {
+    let mut base = RuntimeConfig::default();
+    base.routes.push(RouteDefinition {
+        id: "explicit-user".to_string(),
+        uri: "lb://user-service".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/user/custom/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+
+    let mut discovered = HashSet::new();
+    discovered.insert(ServiceName::try_new("user-service").expect("合法服务名"));
+    discovered.insert(ServiceName::try_new("order-service").expect("合法服务名"));
+
+    let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
+    let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
+    let dynamic_routes = build_dynamic_routes(
+        &base,
+        &discovered,
+        &global_chain,
+        &global_timeouts,
+        &LoadBalancerRegistry::default(),
+    );
+
+    assert_eq!(
+        dynamic_routes.len(),
+        1,
+        "1 条兜底(user-service 显式已存在被跳过)"
+    );
+
+    let order_route = &dynamic_routes
+        .get("order-service")
+        .expect("应补全 order-service 兜底路由")
+        .route;
+    assert_eq!(order_route.uri, "lb://order-service");
+    assert_eq!(
+        order_route.predicates.path.as_deref(),
+        Some(&["/order-service/**".to_string()][..])
+    );
+    assert_eq!(order_route.strip_prefix, Some(1));
+}
+
+#[test]
+fn test_merge_routes_respects_service_tls_and_protocol() {
+    let mut base = RuntimeConfig::default();
+    base.services.insert(
+        "secure-svc".to_string(),
+        ServiceConfig {
+            lb_policy: LbPolicy::RoundRobin,
+            protocol: UpstreamProtocol::Http,
+            tls: true,
+            health_check: None,
+            timeout: None,
+        },
+    );
+
+    let mut discovered = HashSet::new();
+    discovered.insert(ServiceName::try_new("secure-svc").expect("合法服务名"));
+
+    let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
+    let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
+    let dynamic_routes = build_dynamic_routes(
+        &base,
+        &discovered,
+        &global_chain,
+        &global_timeouts,
+        &LoadBalancerRegistry::default(),
+    );
+    let route = &dynamic_routes
+        .get("secure-svc")
+        .expect("应自动生成兜底路由")
+        .route;
+
+    assert_eq!(
+        route.uri, "lbs://secure-svc",
+        "声明 tls: true 时应生成 lbs:// 目标"
+    );
+}

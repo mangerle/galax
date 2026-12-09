@@ -1,0 +1,169 @@
+use super::*;
+#[tokio::test]
+async fn test_direct_dns_failure_populates_negative_cache() {
+    let lb_registry = Arc::new(LoadBalancerRegistry::default());
+    let gateway = Gateway::new(
+        lb_registry,
+        RuntimeConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("创建 Gateway 实例失败");
+
+    // 触发必然失败的域名解析（.invalid 为 RFC 6761 保留无效顶级域）
+    let err = gateway
+        .proxy_engine()
+        .resolve_direct_peer(
+            "nonexistent-galax-negative-cache-test.invalid:8080",
+            false,
+            UpstreamProtocol::Http,
+        )
+        .await
+        .expect_err("无效域名解析应返回错误");
+    assert!(
+        err.to_string().contains("DNSResolve"),
+        "应返回 DNS 解析相关错误，实际: {err}"
+    );
+
+    // 验证负缓存条目已写入且在有效期内（addrs 为空）
+    let cache_key: Arc<str> = Arc::from("nonexistent-galax-negative-cache-test.invalid:8080");
+    let entry = gateway
+        .engine
+        .dns_cache
+        .get(&cache_key)
+        .expect("DNS 解析失败后应立即写入负缓存条目");
+    assert!(entry.addrs.is_empty(), "负缓存条目地址列表应为空");
+    assert!(
+        entry.expires_at > std::time::Instant::now(),
+        "负缓存条目应处于未过期状态"
+    );
+}
+
+#[test]
+fn test_fail_to_connect_retries_and_tracks_failed_instances() {
+    use galax_discovery::ServiceInstance;
+    use pingora::upstreams::peer::HttpPeer;
+
+    let lb_registry = Arc::new(LoadBalancerRegistry::default());
+    let gw = Gateway::new(
+        lb_registry,
+        RuntimeConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("创建 Gateway 失败");
+
+    let node1 = Arc::new(galax_lb::LbNode::new(Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst-1".to_string(),
+        ip: "127.0.0.1".to_string(),
+        port: 18081,
+        weight: 100,
+        metadata: HashMap::new(),
+        sni_host: None,
+    })));
+    let node2 = Arc::new(galax_lb::LbNode::new(Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst-2".to_string(),
+        ip: "127.0.0.1".to_string(),
+        port: 18082,
+        weight: 100,
+        metadata: HashMap::new(),
+        sni_host: None,
+    })));
+    let node3 = Arc::new(galax_lb::LbNode::new(Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst-3".to_string(),
+        ip: "127.0.0.1".to_string(),
+        port: 18083,
+        weight: 100,
+        metadata: HashMap::new(),
+        sni_host: None,
+    })));
+
+    let mut ctx = crate::ProxyCtx::default();
+    let peer1 = HttpPeer::new(("127.0.0.1", 18081), false, String::new());
+    let peer2 = HttpPeer::new(("127.0.0.1", 18082), false, String::new());
+    let peer3 = HttpPeer::new(("127.0.0.1", 18083), false, String::new());
+
+    // 第 1 次建连失败：应标记重试并归还 node1 连接计数
+    ctx.bind_target_instance(node1.instance.clone(), Some(node1.acquire_in_flight()));
+    assert_eq!(node1.active_conns(), 1);
+    let err1 = gw.proxy_engine().handle_fail_to_connect(
+        &peer1,
+        &mut ctx,
+        pingora::Error::new(pingora::ErrorType::ConnectRefused),
+    );
+    assert!(err1.retry());
+    assert_eq!(ctx.upstream_retry_count, 1);
+    assert_eq!(ctx.failed_instances(), &["inst-1".to_string()]);
+    assert_eq!(node1.active_conns(), 0);
+
+    // 第 2 次建连失败：仍允许重试
+    ctx.bind_target_instance(node2.instance.clone(), Some(node2.acquire_in_flight()));
+    let err2 = gw.proxy_engine().handle_fail_to_connect(
+        &peer2,
+        &mut ctx,
+        pingora::Error::new(pingora::ErrorType::ConnectRefused),
+    );
+    assert!(err2.retry());
+    assert_eq!(ctx.upstream_retry_count, 2);
+    assert_eq!(
+        ctx.failed_instances(),
+        &["inst-1".to_string(), "inst-2".to_string()]
+    );
+    assert_eq!(node2.active_conns(), 0);
+
+    // 第 3 次建连失败：超过 MAX_CONNECT_RETRIES=2，不再重试
+    ctx.bind_target_instance(node3.instance.clone(), Some(node3.acquire_in_flight()));
+    let err3 = gw.proxy_engine().handle_fail_to_connect(
+        &peer3,
+        &mut ctx,
+        pingora::Error::new(pingora::ErrorType::ConnectRefused),
+    );
+    assert!(!err3.retry());
+    assert_eq!(ctx.upstream_retry_count, 2);
+}
+
+#[tokio::test]
+async fn test_admin_users_never_enter_runtime_snapshot_or_trigger_rebuild() {
+    use galax_common::{AdminConfig, DynamicConfig, UserDefinition, UserRole};
+
+    let gateway = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        RuntimeConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("构造网关");
+    let user = UserDefinition {
+        username: "admin".to_string(),
+        role: UserRole::Admin,
+        password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".to_string(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    let dynamic = DynamicConfig::new(
+        RuntimeConfig::default(),
+        AdminConfig {
+            users: vec![user.clone()],
+        },
+    );
+    gateway
+        .apply_dynamic(dynamic.runtime_snapshot())
+        .await
+        .expect("应用配置");
+
+    let state_before = gateway.engine.state.load_full();
+    gateway
+        .apply_config_events(
+            dynamic.runtime_snapshot(),
+            ChangeMask::USERS,
+            &DiscoveryDiff::default(),
+        )
+        .await;
+    assert!(
+        Arc::ptr_eq(&state_before, &gateway.engine.state.load_full()),
+        "纯用户变更不得触发数据面状态重建"
+    );
+}

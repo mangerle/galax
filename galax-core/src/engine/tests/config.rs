@@ -1,0 +1,205 @@
+use super::*;
+#[tokio::test]
+async fn test_gateway_new_and_atomic_apply() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "r1".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/r1/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+
+    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    assert_eq!(gw.route_count(), 1);
+    assert!(!gw.is_ready(), "未 apply 前不就绪");
+
+    let mut new_config = config.clone();
+    new_config.routes.push(RouteDefinition {
+        id: "r2".to_string(),
+        uri: "http://127.0.0.1:8081".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/r2/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+
+    gw.apply_dynamic(Arc::new(new_config))
+        .await
+        .expect("合法配置应构建成功");
+    assert_eq!(gw.route_count(), 2);
+    assert!(gw.is_ready(), "首期 apply 后置就绪");
+    let state_after_apply = gw.engine.state.load_full();
+    assert_eq!(
+        state_after_apply.base_config.routes.len(),
+        2,
+        "基础配置必须与路由快照同版本提交"
+    );
+
+    let before_timeout_update = gw.engine.state.load_full();
+    gw.update_global_timeouts(&TimeoutConfig {
+        connect: Some(3),
+        ..Default::default()
+    })
+    .await
+    .expect("超时更新应构建成功");
+    let after_timeout_update = gw.engine.state.load_full();
+    assert_eq!(
+        after_timeout_update.global_timeouts.connect,
+        Some(std::time::Duration::from_secs(3)),
+        "全局超时必须随路由快照一次提交"
+    );
+    assert!(
+        Arc::ptr_eq(
+            &before_timeout_update.base_config,
+            &after_timeout_update.base_config
+        ),
+        "仅更新超时不得替换基础配置快照"
+    );
+
+    let mut invalid_config = config.clone();
+    invalid_config.routes.push(RouteDefinition {
+        id: "r3".to_string(),
+        uri: "http://127.0.0.1:8082".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: None, // 未配置 path 触发构建失败
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+
+    assert!(
+        gw.apply_dynamic(Arc::new(invalid_config)).await.is_err(),
+        "构建失败应返回 Err,供启动期调用方 fail-fast 处置"
+    );
+    assert_eq!(gw.route_count(), 2, "构建失败应回滚保留 2 条路由");
+    assert_eq!(gw.rebuild_fail_count(), 1, "自增失败计数");
+}
+
+#[tokio::test]
+async fn test_gateway_lifecycle_rejects_new_requests_after_shutdown_or_failure() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let gateway = Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None)
+        .expect("构造网关");
+    assert_eq!(gateway.lifecycle(), LifecycleState::Starting);
+
+    gateway.mark_ready();
+    assert_eq!(gateway.lifecycle(), LifecycleState::Ready);
+    assert!(gateway.is_ready());
+
+    gateway.shutdown();
+    assert_eq!(gateway.lifecycle(), LifecycleState::Draining);
+    assert!(!gateway.is_ready());
+
+    gateway.fail();
+    assert_eq!(gateway.lifecycle(), LifecycleState::Failed);
+    assert!(!gateway.is_ready());
+}
+
+#[tokio::test]
+async fn test_dynamic_discovery_rejects_invalid_service_names() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let gateway = Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None)
+        .expect("构造网关");
+
+    assert!(
+        gateway
+            .replace_discovered_services(HashSet::from([
+                "valid-service".to_string(),
+                "invalid/service".to_string(),
+            ]))
+            .await
+    );
+
+    let state = gateway.engine.state.load_full();
+    assert!(state.dynamic_routes.contains_key("valid-service"));
+    assert!(
+        !state.dynamic_routes.contains_key("invalid/service"),
+        "非法服务名不得进入动态路由索引"
+    );
+}
+
+#[tokio::test]
+async fn test_apply_config_events_service_change_rebuilds_routes() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "r1".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/r1/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+    config.services.insert(
+        "svc1".to_string(),
+        ServiceConfig {
+            lb_policy: LbPolicy::Random,
+            protocol: UpstreamProtocol::Http,
+            tls: false,
+            health_check: None,
+            timeout: None,
+        },
+    );
+
+    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    let state_v0 = gw.engine.state.load_full();
+    // 注入发现服务集:动态兜底路由 /svc1/** 参与构建且不触发显式路由树重建
+    gw.replace_discovered_services(HashSet::from(["svc1".to_string()]))
+        .await;
+    let state_v1 = gw.engine.state.load_full();
+    assert!(
+        Arc::ptr_eq(&state_v0.route_registry, &state_v1.route_registry),
+        "动态发现服务变化不得重建显式路由树"
+    );
+    let route1 = state_v1
+        .dynamic_routes
+        .get("svc1")
+        .expect("发现服务应生成动态兜底路由");
+    assert_eq!(
+        route1.route.uri, "lb://svc1",
+        "初始服务配置 http 对应 lb:// 目标"
+    );
+
+    // 服务协议改为 WebSocket + TLS:动态兜底路由目标必须随之重建
+    let mut config_v2 = config.clone();
+    config_v2.services.get_mut("svc1").unwrap().protocol = UpstreamProtocol::WebSocket;
+    config_v2.services.get_mut("svc1").unwrap().tls = true;
+    gw.apply_config_events(
+        Arc::new(config_v2),
+        ChangeMask::SERVICES,
+        &DiscoveryDiff::default(),
+    )
+    .await;
+
+    let state_v2 = gw.engine.state.load_full();
+    let route2 = state_v2
+        .dynamic_routes
+        .get("svc1")
+        .expect("重建后兜底路由仍存在");
+    assert_eq!(
+        route2.route.uri, "lb:wss://svc1",
+        "兜底路由目标必须反映最新服务协议,否则配置与运行态长期不一致"
+    );
+}

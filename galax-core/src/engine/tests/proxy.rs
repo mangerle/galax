@@ -1,0 +1,236 @@
+use super::*;
+#[tokio::test]
+async fn test_active_conns_saturating_and_reselect_cleanup() {
+    use galax_discovery::ServiceInstance;
+    use galax_lb::LbNode;
+    use std::sync::Arc;
+
+    let node1 = Arc::new(LbNode::new(Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst1".to_string(),
+        ip: "127.0.0.1".to_string(),
+        port: 8080,
+        weight: 1,
+        metadata: HashMap::new(),
+        sni_host: None,
+    })));
+
+    let node2 = Arc::new(LbNode::new(Arc::new(ServiceInstance {
+        service_name: "svc".to_string(),
+        instance_id: "inst2".to_string(),
+        ip: "127.0.0.2".to_string(),
+        port: 8080,
+        weight: 1,
+        metadata: HashMap::new(),
+        sni_host: None,
+    })));
+
+    let mut ctx = crate::ProxyCtx::default();
+
+    // 1. 模拟 select_lb_peer 挑选 node1
+    ctx.bind_target_instance(node1.instance.clone(), Some(node1.acquire_in_flight()));
+    assert_eq!(node1.active_conns(), 1);
+
+    // 2. 模拟重试重新挑选 node2，验证旧节点 node1 计数自动归还
+    ctx.bind_target_instance(node2.instance.clone(), Some(node2.acquire_in_flight()));
+
+    assert_eq!(node1.active_conns(), 0, "旧实例计数应被正确归还");
+    assert_eq!(node2.active_conns(), 1, "新实例计数应增加");
+
+    // 3. 模拟正常 handle_logging 释放守卫
+    ctx.release_target_instance();
+    assert_eq!(node2.active_conns(), 0);
+
+    // 4. 模拟二次释放（幂等）及 Drop 自动清理，验证不重复扣减且不下溢
+    ctx.release_target_instance();
+    assert_eq!(node2.active_conns(), 0, "重复释放应幂等归零，避免下溢");
+
+    // 5. 模拟未调用 release_target_instance 直接 Drop 上下文时的自动归还
+    {
+        let mut scoped_ctx = crate::ProxyCtx::default();
+        scoped_ctx.bind_target_instance(node2.instance.clone(), Some(node2.acquire_in_flight()));
+        assert_eq!(node2.active_conns(), 1);
+    }
+    assert_eq!(
+        node2.active_conns(),
+        0,
+        "ProxyCtx Drop 时应自动归还在途连接计数"
+    );
+}
+
+#[test]
+fn test_h2_authority_matches_case_insensitive_host_predicate() {
+    let routes = vec![RouteDefinition {
+        id: "host-test-route".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            host: Some(vec!["api.example.com".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    }];
+    let registry = RouteRegistry::new(routes).unwrap();
+
+    // 模拟 HTTP/2 请求场景:HeaderMap 中无 Host 头,通过 URI authority / host 提供
+    let uri: http::Uri = "https://api.example.com/api/v1/users".parse().unwrap();
+    let headers = http::HeaderMap::new();
+
+    let matched = registry.match_route(uri.path(), "GET", uri.query(), |name| {
+        if name.eq_ignore_ascii_case("Host") {
+            headers
+                .get(name)
+                .and_then(|val| val.to_str().ok())
+                .or_else(|| uri.host())
+        } else {
+            headers.get(name).and_then(|val| val.to_str().ok())
+        }
+    });
+
+    assert!(matched.is_some(), "HTTP/2 authority 应该成功命中 host 谓词");
+    assert_eq!(matched.unwrap().0.id, "host-test-route");
+}
+
+#[tokio::test]
+async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let base = RuntimeConfig::default();
+    let gateway = Gateway::new(lb, base, TimeoutConfig::default(), None).unwrap();
+
+    let engine = gateway.proxy_engine();
+
+    // 1. 标准带端口 SocketAddr: "[::1]:8080"
+    let (addr, sni, _) = engine
+        .resolve_direct_peer("[::1]:8080", false, UpstreamProtocol::Http)
+        .await
+        .unwrap();
+    assert_eq!(addr.ip().to_string(), "::1");
+    assert_eq!(addr.port(), 8080);
+    assert_eq!(sni, "::1");
+
+    // 2. 带方括号无端口: "[::1]" -> 默认端口 80 (TLS 为 443)
+    let (addr, sni, _) = engine
+        .resolve_direct_peer("[::1]", false, UpstreamProtocol::Http)
+        .await
+        .unwrap();
+    assert_eq!(addr.ip().to_string(), "::1");
+    assert_eq!(addr.port(), 80);
+    assert_eq!(sni, "::1");
+
+    let (addr, sni, _) = engine
+        .resolve_direct_peer("[::1]", true, UpstreamProtocol::Http)
+        .await
+        .unwrap();
+    assert_eq!(addr.ip().to_string(), "::1");
+    assert_eq!(addr.port(), 443);
+    assert_eq!(sni, "::1");
+
+    // 3. 裸 IPv6 字面量拒绝
+    let err = engine
+        .resolve_direct_peer("::1", false, UpstreamProtocol::Http)
+        .await;
+    assert!(err.is_err());
+}
+
+#[test]
+fn test_cleanup_orphan_plugins_exact_set_difference() {
+    let global_plugin = PluginDefinition {
+        name: "Header".to_string(),
+        order: 1,
+        args: Some(serde_json::json!({
+            "rules": [{ "action": "add", "target": "request", "name": "X-G", "value": "1" }]
+        })),
+    };
+    let route = RouteDefinition {
+        id: "r1".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/r1/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![PluginDefinition {
+            name: "Header".to_string(),
+            order: 2,
+            args: Some(serde_json::json!({
+                "rules": [{ "action": "add", "target": "request", "name": "X-R", "value": "2" }]
+            })),
+        }],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    };
+    let base = RuntimeConfig {
+        routes: vec![route],
+        global_plugins: vec![global_plugin.clone()],
+        ..Default::default()
+    };
+    let instance_cache = PluginInstanceCache::default();
+    let registry = build_compiled_route_registry(
+        &base,
+        &instance_cache,
+        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
+        &LoadBalancerRegistry::default(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(registry.route_count(), 1);
+    assert_eq!(instance_cache.len(), 2);
+
+    // 收集活跃键
+    let active_keys = collect_active_plugin_keys(&[global_plugin], &registry);
+    assert_eq!(active_keys.len(), 2);
+
+    // 差集 GC 清理不应误删活跃键
+    instance_cache.cleanup_orphans(&active_keys);
+    assert_eq!(instance_cache.len(), 2);
+
+    // 如果新的活跃键集合为空，执行 GC 后应该回收孤儿
+    let empty_keys = HashSet::new();
+    instance_cache.cleanup_orphans(&empty_keys);
+    assert_eq!(instance_cache.len(), 0);
+}
+
+#[test]
+fn test_plugin_instance_cache_isolated_between_gateways() {
+    let mut cfg1 = RuntimeConfig::default();
+    cfg1.global_plugins.push(PluginDefinition {
+        name: "Header".to_string(),
+        order: 1,
+        args: Some(serde_json::json!({
+            "rules": [{ "action": "add", "target": "request", "name": "X-G1", "value": "1" }]
+        })),
+    });
+    let gw1 = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        cfg1,
+        TimeoutConfig::default(),
+        None,
+    )
+    .unwrap();
+    let gw2 = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        RuntimeConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(gw1.control.plugin_instance_cache.len(), 1);
+    assert_eq!(gw2.control.plugin_instance_cache.len(), 0);
+
+    // gw2 清理空活跃集不得影响 gw1 的活跃插件实例
+    gw2.control
+        .plugin_instance_cache
+        .cleanup_orphans(&HashSet::new());
+    assert_eq!(
+        gw1.control.plugin_instance_cache.len(),
+        1,
+        "gw2 的 GC 不得误删 gw1 的插件实例"
+    );
+}
