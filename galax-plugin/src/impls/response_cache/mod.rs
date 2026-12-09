@@ -1,5 +1,6 @@
 mod config;
 mod key;
+mod runtime;
 
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
@@ -18,20 +19,9 @@ pub use key::ResponseCacheKey;
 use mini_moka::sync::Cache;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
+use runtime::{ResponseCacheRuntime, build_runtime};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// ResponseCache 可热更新运行时配置。
-struct ResponseCacheRuntime {
-    /// Key 维度命名空间；不包含 default_ttl，TTL 调整不会导致全量缓存穿透。
-    namespace: String,
-    default_ttl_secs: u64,
-    max_body_size: usize,
-    cacheable_status: Vec<u16>,
-    cacheable_methods: Vec<String>,
-    vary_query: bool,
-    vary_headers: Vec<String>,
-}
 
 /// HTTP 响应缓存插件：对可缓存的请求在网关层缓存响应，短路返回以极大降低后端压力与延迟。
 pub struct ResponseCachePlugin {
@@ -39,37 +29,6 @@ pub struct ResponseCachePlugin {
     runtime: ArcSwap<ResponseCacheRuntime>,
     max_memory_bytes: u64,
     max_entries: usize,
-}
-
-fn build_runtime(config: &ResponseCacheConfig) -> ResponseCacheRuntime {
-    let cacheable_methods: Vec<String> = config
-        .cacheable_methods
-        .iter()
-        .map(|method| method.to_uppercase())
-        .collect();
-    let vary_headers: Vec<String> = config
-        .vary_headers
-        .iter()
-        .map(|header| header.trim().to_lowercase())
-        .filter(|header| !header.is_empty())
-        .collect();
-    let namespace = format!(
-        "{}:{:?}:{:?}:{:?}:{:?}",
-        config.max_body_size,
-        config.vary_query,
-        config.cacheable_status,
-        cacheable_methods,
-        vary_headers
-    );
-    ResponseCacheRuntime {
-        namespace,
-        default_ttl_secs: config.default_ttl_secs,
-        max_body_size: config.max_body_size,
-        cacheable_status: config.cacheable_status.clone(),
-        cacheable_methods,
-        vary_query: config.vary_query,
-        vary_headers,
-    }
 }
 
 impl ResponseCachePlugin {
