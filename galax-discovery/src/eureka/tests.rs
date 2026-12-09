@@ -88,7 +88,8 @@ async fn test_subscribe_immediate_initial_callback() {
         username: None,
         password: None,
     })
-    .await;
+    .await
+    .expect("Eureka 客户端应可构建");
 
     let mut mock_map = HashMap::new();
     let inst = ServiceInstance {

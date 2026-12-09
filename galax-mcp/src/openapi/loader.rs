@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{Context, Result, bail};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
+use thiserror::Error;
 use url::Url;
 
 use galax_common::{McpServiceConfig, OpenapiLocation, RuntimeConfig};
@@ -62,15 +63,31 @@ impl Resolve for SsrfSafeResolver {
     }
 }
 
+/// 全局 OpenAPI 拉取客户端初始化错误。
+#[derive(Debug, Clone, Error)]
+#[error("构建全局 OpenAPI HTTP 客户端失败: {details}")]
+pub struct OpenApiHttpClientError {
+    details: String,
+}
+
 /// 全局单例 OpenAPI 拉取客户端，复用连接池与 DNS 缓存，禁用重定向防 SSRF 绕过。
-static OPENAPI_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(Policy::none())
-        .dns_resolver(Arc::new(SsrfSafeResolver))
-        .build()
-        .expect("构建全局 OpenAPI reqwest 客户端失败")
-});
+static OPENAPI_HTTP_CLIENT: LazyLock<std::result::Result<reqwest::Client, OpenApiHttpClientError>> =
+    LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(Policy::none())
+            .dns_resolver(Arc::new(SsrfSafeResolver))
+            .build()
+            .map_err(|error| OpenApiHttpClientError {
+                details: format!("{error:#}"),
+            })
+    });
+
+fn openapi_http_client() -> std::result::Result<&'static reqwest::Client, OpenApiHttpClientError> {
+    OPENAPI_HTTP_CLIENT
+        .as_ref()
+        .map_err(OpenApiHttpClientError::clone)
+}
 
 /// 锁外并发预取所有已启用 MCP 服务的远程 OpenAPI 规范并解析。
 ///
@@ -181,7 +198,8 @@ fn load_local_or_inline_openapi(source: &OpenapiLocation) -> Result<String> {
 /// URL 非法、目标受限、网络失败、状态码错误、响应超限或非 UTF-8 时返回错误。
 pub async fn fetch_remote_openapi(url: &str) -> Result<String> {
     validate_remote_url_ssrf(url)?;
-    let mut resp = OPENAPI_HTTP_CLIENT
+    let client = openapi_http_client().map_err(anyhow::Error::new)?;
+    let mut resp = client
         .get(url)
         .send()
         .await

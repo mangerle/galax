@@ -119,7 +119,7 @@ pub async fn build_discovery_client_from_config(
                     .as_ref()
                     .map(|value| value.expose_secret().to_string()),
             })
-            .await;
+            .await?;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
         }
     }

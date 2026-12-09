@@ -9,19 +9,33 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// 全局 Eureka HTTP 客户端初始化错误。
+#[derive(Debug, Clone, Error)]
+#[error("构建全局 Eureka HTTP 客户端失败: {details}")]
+struct EurekaHttpClientError {
+    details: String,
+}
+
 /// 全局复用的异步 HTTP 客户端，充分利用连接池、Keep-Alive 与本地 DNS 缓存。
-fn shared_eureka_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .expect("构建全局 Eureka reqwest::Client 失败")
-    })
+fn shared_eureka_client() -> std::result::Result<&'static reqwest::Client, EurekaHttpClientError> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, EurekaHttpClientError>> =
+        OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|error| EurekaHttpClientError {
+                    details: format!("{error:#}"),
+                })
+        })
+        .as_ref()
+        .map_err(EurekaHttpClientError::clone)
 }
 
 /// Eureka 服务发现客户端实现。
@@ -52,7 +66,7 @@ pub struct EurekaDiscoveryParams {
 }
 
 impl EurekaDiscoveryClient {
-    pub async fn new(params: EurekaDiscoveryParams) -> Self {
+    pub async fn new(params: EurekaDiscoveryParams) -> anyhow::Result<Self> {
         let EurekaDiscoveryParams {
             id,
             service_urls,
@@ -70,11 +84,11 @@ impl EurekaDiscoveryClient {
             .map(|u| format!("{}/apps", u.trim_end_matches('/')))
             .collect();
 
-        let client = shared_eureka_client();
+        let client = shared_eureka_client()?.clone();
         let mut initial_hashcode: Option<String> = None;
 
         if let Ok((hash, map)) = Self::fetch_eureka_apps(
-            client,
+            &client,
             &formatted_urls,
             &username,
             &password,
@@ -111,6 +125,7 @@ impl EurekaDiscoveryClient {
             let task_id = id.clone();
             let task_active_index = active_url_index.clone();
             let task_shutdown = shutdown_token.clone();
+            let task_client = client.clone();
 
             let interval = Duration::from_secs(refresh_interval_secs);
             Some(tokio::spawn(async move {
@@ -125,7 +140,7 @@ impl EurekaDiscoveryClient {
                     }
                     let fetch_res = tokio::select! {
                         res = Self::fetch_eureka_apps(
-                            shared_eureka_client(),
+                            &task_client,
                             &task_urls,
                             &task_user,
                             &task_pass,
@@ -217,13 +232,13 @@ impl EurekaDiscoveryClient {
             None
         };
 
-        Self {
+        Ok(Self {
             id,
             instances_cache,
             hub,
             shutdown_token,
             task_handle: Mutex::new(handle),
-        }
+        })
     }
 
     async fn fetch_eureka_apps(

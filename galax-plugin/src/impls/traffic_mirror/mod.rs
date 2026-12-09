@@ -13,19 +13,32 @@ use serde::Deserialize;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use thiserror::Error;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+/// 全局流量镜像 HTTP 客户端初始化错误。
+#[derive(Debug, Clone, Error)]
+#[error("初始化全局流量镜像 HTTP 客户端失败: {details}")]
+struct MirrorHttpClientError {
+    details: String,
+}
+
 /// 全局共享流量镜像 HTTP 客户端（复用连接池与 DNS 缓存，避免多插件实例各自建池耗尽 FD）。
-fn shared_mirror_client() -> &'static Client {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        Client::builder()
-            .pool_max_idle_per_host(100)
-            .build()
-            .expect("初始化全局流量镜像 reqwest::Client 失败")
-    })
+fn shared_mirror_client() -> std::result::Result<&'static Client, MirrorHttpClientError> {
+    static CLIENT: OnceLock<std::result::Result<Client, MirrorHttpClientError>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .pool_max_idle_per_host(100)
+                .build()
+                .map_err(|error| MirrorHttpClientError {
+                    details: format!("{error:#}"),
+                })
+        })
+        .as_ref()
+        .map_err(MirrorHttpClientError::clone)
 }
 
 fn default_sample_rate() -> f64 {
@@ -193,8 +206,8 @@ impl TrafficMirrorPlugin {
             .map(|h| h.to_lowercase())
             .collect();
 
-        // 预热全局单例客户端
-        let _ = shared_mirror_client();
+        // 预热全局单例客户端；初始化失败应在配置构建期显式返回错误。
+        shared_mirror_client()?;
 
         Ok(Self {
             target,
@@ -273,7 +286,13 @@ impl TrafficMirrorPlugin {
         headers.remove(http::header::CONTENT_LENGTH);
         headers.remove(http::header::TRANSFER_ENCODING);
 
-        let client = shared_mirror_client().clone();
+        let client = match shared_mirror_client() {
+            Ok(client) => client.clone(),
+            Err(error) => {
+                log::warn!("流量镜像客户端不可用，跳过本次镜像: {error}");
+                return;
+            }
+        };
         let mut tasks = self.tasks.lock();
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
