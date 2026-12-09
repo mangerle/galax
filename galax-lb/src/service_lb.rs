@@ -457,28 +457,41 @@ impl ServiceLoadBalancer {
                     }
                 }
                 states.retain(|_, st| {
-                    st.consecutive_failures > 0 || st.ejected_until.is_some_and(|t| t > now)
+                    if st.ejected_until.is_some_and(|t| now >= t) {
+                        st.ejected_until = None;
+                        need_rebuild = true;
+                    }
+                    st.consecutive_failures > 0 || st.ejected_until.is_some()
                 });
                 if states.is_empty() {
                     self.has_passive_outliers.store(false, Ordering::Release);
                 }
             } else {
-                let entry = states.entry(instance_id.to_string()).or_default();
-                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                if entry.consecutive_failures >= PASSIVE_FAILURE_THRESHOLD
-                    && entry.ejected_until.is_none_or(|t| now >= t)
                 {
-                    entry.ejected_until = Some(now + PASSIVE_EJECT_DURATION);
-                    entry.consecutive_failures = 0;
-                    need_rebuild = true;
-                    log::warn!(
-                        "被动健康检查: 服务 [{}] 实例 [{}] 连续失败 {} 次，临时摘除 {}s",
-                        self.service_name,
-                        instance_id,
-                        PASSIVE_FAILURE_THRESHOLD,
-                        PASSIVE_EJECT_DURATION.as_secs()
-                    );
+                    let entry = states.entry(instance_id.to_string()).or_default();
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    if entry.consecutive_failures >= PASSIVE_FAILURE_THRESHOLD
+                        && entry.ejected_until.is_none_or(|t| now >= t)
+                    {
+                        entry.ejected_until = Some(now + PASSIVE_EJECT_DURATION);
+                        entry.consecutive_failures = 0;
+                        need_rebuild = true;
+                        log::warn!(
+                            "被动健康检查: 服务 [{}] 实例 [{}] 连续失败 {} 次，临时摘除 {}s",
+                            self.service_name,
+                            instance_id,
+                            PASSIVE_FAILURE_THRESHOLD,
+                            PASSIVE_EJECT_DURATION.as_secs()
+                        );
+                    }
                 }
+                states.retain(|id, st| {
+                    if id != instance_id && st.ejected_until.is_some_and(|t| now >= t) {
+                        st.ejected_until = None;
+                        need_rebuild = true;
+                    }
+                    id == instance_id || st.consecutive_failures > 0 || st.ejected_until.is_some()
+                });
                 self.has_passive_outliers.store(true, Ordering::Release);
             }
         }
@@ -614,4 +627,67 @@ async fn check_one_node(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_common::LbPolicy;
+
+    fn mk_inst(id: &str, port: u16) -> ServiceInstance {
+        ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "svc".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port,
+            metadata: HashMap::new(),
+            weight: 100,
+            sni_host: None,
+        }
+    }
+
+    #[test]
+    fn test_passive_outlier_ejection_fail_open_and_expiry_recovery() {
+        let lb = ServiceLoadBalancer::new(
+            "svc".to_string(),
+            vec![mk_inst("a", 8081), mk_inst("b", 8082)],
+            LbPolicy::RoundRobin,
+            None,
+        );
+        assert_eq!(lb.healthy_instances().len(), 2);
+
+        for _ in 0..PASSIVE_FAILURE_THRESHOLD {
+            lb.record_passive_outcome("a", false);
+        }
+        let healthy = lb.healthy_instances();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].instance_id, "b");
+
+        // 模拟 b 也被摘除时触发 Fail-Open 放行全部活跃节点，避免雪崩
+        for _ in 0..PASSIVE_FAILURE_THRESHOLD {
+            lb.record_passive_outcome("b", false);
+        }
+        assert_eq!(lb.healthy_instances().len(), 2);
+
+        // b 恢复健康后仅剩 a 处于被动摘除期
+        lb.record_passive_outcome("b", true);
+        let healthy = lb.healthy_instances();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].instance_id, "b");
+
+        // 模拟 a 的摘除冷却期已满，由正在承载流量的 b 的请求触发过期清理与重编译恢复
+        {
+            let mut states = lb.passive_states.lock();
+            if let Some(st) = states.get_mut("a") {
+                st.ejected_until = Some(Instant::now() - Duration::from_secs(1));
+            }
+        }
+        lb.record_passive_outcome("b", true);
+        let recovered = lb.healthy_instances();
+        assert_eq!(
+            recovered.len(),
+            2,
+            "过期摘除节点应由其他节点请求触发自动恢复"
+        );
+    }
 }

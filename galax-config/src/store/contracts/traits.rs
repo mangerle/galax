@@ -47,6 +47,18 @@ impl ChangeMask {
         (self.0 & other.0) != 0
     }
 
+    /// 移除指定维度标志位（原地清除）。
+    #[inline]
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    /// 返回移除指定维度标志位后的新掩码。
+    #[inline]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
     /// 汇总变更维度为可读标签串，供配置变更日志输出。
     pub fn summary(self) -> String {
         if self.is_empty() {

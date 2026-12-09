@@ -341,6 +341,21 @@ impl Gateway {
         );
         self.lb_registry.gc_unused(&active_services);
 
+        {
+            let mut dirty = self.control.pending_dirty_mask.lock();
+            if needs_full_discovery_sync {
+                *dirty = if discovery_ok {
+                    ChangeMask::EMPTY
+                } else {
+                    ChangeMask::DISCOVERY
+                };
+            } else if !discovery.is_empty() {
+                *dirty = ChangeMask::DISCOVERY;
+            } else {
+                *dirty = ChangeMask::EMPTY;
+            }
+        }
+
         drop(_guard);
 
         self.mark_ready();
@@ -377,13 +392,13 @@ impl Gateway {
 
         if !needs_full_discovery_sync && !discovery.is_empty() {
             discovery_ok = self.apply_discovery_source_events(discovery).await;
+            let mut dirty = self.control.pending_dirty_mask.lock();
+            if discovery_ok {
+                dirty.remove(ChangeMask::DISCOVERY);
+            } else {
+                *dirty |= ChangeMask::DISCOVERY;
+            }
         }
-
-        *self.control.pending_dirty_mask.lock() = if discovery_ok {
-            ChangeMask::EMPTY
-        } else {
-            ChangeMask::DISCOVERY
-        };
     }
 
     /// 应用 [`DiscoveryDiff`]：结构化并发构建新增/更新的发现客户端并注入 Composite，

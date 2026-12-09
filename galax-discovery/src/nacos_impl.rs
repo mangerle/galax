@@ -127,17 +127,24 @@ impl NacosDiscoveryClient {
         let mut tasks = self.cleanup_tasks.lock();
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            entry.tx.closed().await;
-            let removed = {
+            loop {
+                entry.tx.closed().await;
                 let mut map = subscribed.lock();
-                let is_current = map
+                let current_opt = map
                     .get(&svc)
                     .and_then(|cell| cell.get())
-                    .is_some_and(|current| Arc::ptr_eq(current, &entry));
-                is_current.then(|| map.remove(&svc)).flatten()
-            };
-            if removed.is_none() {
-                return;
+                    .filter(|current| Arc::ptr_eq(current, &entry));
+                let Some(current) = current_opt else {
+                    return;
+                };
+                // 唤醒加锁窗口内若有并发 watch_service 重新订阅，receiver_count > 0，继续监听下一轮关闭
+                if current.tx.receiver_count() > 0 {
+                    continue;
+                }
+                if map.remove(&svc).is_none() {
+                    return;
+                }
+                break;
             }
             match tokio::time::timeout(
                 NACOS_OP_TIMEOUT,

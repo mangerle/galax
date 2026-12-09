@@ -237,22 +237,25 @@ impl CompositeDiscoveryClient {
         let mut tasks = self.retry_tasks.lock();
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            tokio::select! {
-                _ = entry.tx.closed() => {}
-                _ = shutdown.cancelled() => return,
-            }
+            let removed = loop {
+                tokio::select! {
+                    _ = entry.tx.closed() => {}
+                    _ = shutdown.cancelled() => return,
+                }
 
-            let removed = {
                 let mut map = subscriptions.lock();
-                let is_current = map
+                let current_opt = map
                     .get(&svc)
                     .and_then(|cell| cell.get())
-                    .is_some_and(|current| Arc::ptr_eq(current, &entry));
-                if is_current {
-                    map.remove(&svc).and_then(|cell| cell.get().cloned())
-                } else {
-                    None
+                    .filter(|current| Arc::ptr_eq(current, &entry));
+                let Some(current) = current_opt else {
+                    return;
+                };
+                // 唤醒加锁窗口内若有并发 watch_service 重新订阅，receiver_count > 0，继续监听下一轮关闭
+                if current.tx.receiver_count() > 0 {
+                    continue;
                 }
+                break map.remove(&svc).and_then(|cell| cell.get().cloned());
             };
             let Some(removed) = removed else {
                 return;
