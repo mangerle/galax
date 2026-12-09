@@ -118,6 +118,24 @@ impl GatewayPlugin for ResponseTransformPlugin {
             return Ok(());
         }
 
+        // 4. 已知 Content-Length 超限时：Passthrough 策略直接流式透传（不删头、零缓冲）；
+        // Block500 策略保留缓冲以便在 body 阶段安全阻断，防止超限绕过强制脱敏。
+        if self.fail_strategy == FailStrategy::Passthrough
+            && let Some(content_length) = upstream_response
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+            && content_length > self.max_body_size
+        {
+            log::warn!(
+                "ResponseTransform: 上游响应 Content-Length [{}] 超出 max_body_size [{}], 按 Passthrough 策略原样流式透传",
+                content_length,
+                self.max_body_size
+            );
+            return Ok(());
+        }
+
         // 移除原始 Content-Length，因为修改后响应体长度会改变
         let _ = upstream_response.remove_header(http::header::CONTENT_LENGTH.as_str());
 
@@ -362,5 +380,77 @@ mod tests {
             PluginAction::ShortCircuit { .. } => {}
             _ => panic!("超限应当返回 ShortCircuit 截断"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_response_transform_passthrough_skips_oversized_content_length() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+        tokio::spawn(async move {
+            client
+                .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        session.read_request().await.unwrap();
+
+        // 1. Passthrough: Content-Length 超限直接跳过，保留 Content-Length 且不写入状态
+        let pt_plugin = ResponseTransformPlugin::new(ResponseTransformConfig {
+            operations: vec![TransformOp::Remove {
+                path: "secret".to_string(),
+            }],
+            status_codes: vec![200],
+            max_body_size: 100,
+            fail_strategy: FailStrategy::Passthrough,
+        })
+        .unwrap();
+
+        let mut resp_pt = ResponseHeader::build(200, None).unwrap();
+        resp_pt
+            .insert_header("Content-Type", "application/json")
+            .unwrap();
+        resp_pt.insert_header("Content-Length", "1024").unwrap();
+
+        let mut ctx_pt = PluginCtx::default();
+        pt_plugin
+            .response_filter(&mut session, &mut resp_pt, &mut ctx_pt)
+            .unwrap();
+        assert_eq!(
+            resp_pt
+                .headers
+                .get("Content-Length")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "1024"
+        );
+        assert!(ctx_pt.get_state::<ResponseTransformState>().is_none());
+
+        // 2. Block500: 仍移除 Content-Length 并进入收集状态以便截断保护
+        let blk_plugin = ResponseTransformPlugin::new(ResponseTransformConfig {
+            operations: vec![TransformOp::Remove {
+                path: "secret".to_string(),
+            }],
+            status_codes: vec![200],
+            max_body_size: 100,
+            fail_strategy: FailStrategy::Block500,
+        })
+        .unwrap();
+
+        let mut resp_blk = ResponseHeader::build(200, None).unwrap();
+        resp_blk
+            .insert_header("Content-Type", "application/json")
+            .unwrap();
+        resp_blk.insert_header("Content-Length", "1024").unwrap();
+
+        let mut ctx_blk = PluginCtx::default();
+        blk_plugin
+            .response_filter(&mut session, &mut resp_blk, &mut ctx_blk)
+            .unwrap();
+        assert!(resp_blk.headers.get("Content-Length").is_none());
+        assert!(ctx_blk.get_state::<ResponseTransformState>().is_some());
     }
 }
