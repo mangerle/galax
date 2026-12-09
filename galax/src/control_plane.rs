@@ -75,6 +75,12 @@ impl Service for ControlPlaneService {
     ) {
         log::info!("统一控制面后台服务已启动");
 
+        if !self.config.startup_discovery.is_empty() {
+            log::warn!(
+                "gateway.yaml 的 discovery 字段已废弃，将仅在动态配置 discovery_sources 为空时写入一次迁移种子；请尽快迁移到动态配置"
+            );
+        }
+
         // 1. 初始化 ConfigStore、写入发现源种子并应用初始配置。
         // 启动失败不再直接 process::exit，而是通过网关取消令牌进入数据面 503 降级并记录完整错误。
         let gateway_shutdown = self.gateway.shutdown_token();

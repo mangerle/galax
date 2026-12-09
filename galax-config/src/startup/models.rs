@@ -387,6 +387,10 @@ pub struct GatewayConfig {
     pub http: HttpConfig,
     #[serde(default)]
     pub tls: TlsConfig,
+    /// 已废弃的启动期服务发现兼容字段。
+    ///
+    /// 新配置应使用动态配置中的 `discovery_sources`。该字段仅在动态配置尚无发现源时
+    /// 作为一次性迁移种子写入，之后由 ConfigStore 成为唯一事实来源。
     #[serde(default)]
     pub discovery: Vec<DiscoveryConfig>,
     #[serde(default)]
