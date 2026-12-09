@@ -12,8 +12,15 @@ fn default_200_status() -> Vec<u16> {
     vec![200]
 }
 
-fn default_512kb() -> usize {
-    512 * 1024 // 默认 512KB，防止超大 JSON 在同步 response_body_filter 中阻塞工作线程
+/// 同步 response_body_filter 内的默认安全处理上限。
+const DEFAULT_SYNC_MAX_BODY_SIZE: usize = 64 * 1024;
+/// 同步 JSON 转换允许配置的硬上限，超过时必须改用异步卸载方案。
+const MAX_SYNC_BODY_SIZE: usize = 128 * 1024;
+/// 单次同步转换超过该耗时即记录告警，便于发现配置逼近 CPU 临界点。
+const SLOW_TRANSFORM_WARN_MS: u64 = 5;
+
+fn default_sync_max_body_size() -> usize {
+    DEFAULT_SYNC_MAX_BODY_SIZE
 }
 
 /// 响应体转换失败时的容错策略 (BUG-5, 问题 16)
@@ -35,7 +42,7 @@ pub struct ResponseTransformConfig {
     #[serde(default = "default_200_status")]
     pub status_codes: Vec<u16>,
     /// 响应体最大处理大小（字节），超过则截断停止转换，默认 512KB
-    #[serde(default = "default_512kb")]
+    #[serde(default = "default_sync_max_body_size")]
     pub max_body_size: usize,
     /// 解析或序列化失败时的容错策略：Passthrough（透传原始响应）或 Block500（阻断响应体防止敏感数据泄露 BUG-5）
     #[serde(default)]
@@ -59,6 +66,13 @@ impl ResponseTransformPlugin {
     pub fn new(config: ResponseTransformConfig) -> anyhow::Result<Self> {
         if config.max_body_size == 0 {
             anyhow::bail!("max_body_size 不能为 0");
+        }
+        if config.max_body_size > MAX_SYNC_BODY_SIZE {
+            anyhow::bail!(
+                "ResponseTransform max_body_size({} 字节) 超过同步转换硬上限 {} 字节，请降低处理体量",
+                config.max_body_size,
+                MAX_SYNC_BODY_SIZE
+            );
         }
 
         Ok(Self {
@@ -193,6 +207,8 @@ impl GatewayPlugin for ResponseTransformPlugin {
                 if full_bytes.is_empty() {
                     return Ok(PluginAction::Continue);
                 }
+                let started = std::time::Instant::now();
+                let input_len = full_bytes.len();
 
                 // 反序列化并执行转换
                 match serde_json::from_slice::<serde_json::Value>(&full_bytes) {
@@ -249,6 +265,20 @@ impl GatewayPlugin for ResponseTransformPlugin {
                         *body = Some(full_bytes);
                     }
                 }
+                let elapsed = started.elapsed();
+                if elapsed.as_millis() as u64 >= SLOW_TRANSFORM_WARN_MS {
+                    log::warn!(
+                        "ResponseTransform: 同步响应转换耗时 {} ms，输入 {} 字节，已接近 Worker 阻塞风险阈值",
+                        elapsed.as_millis(),
+                        input_len
+                    );
+                } else {
+                    log::debug!(
+                        "ResponseTransform: 同步响应转换耗时 {} us，输入 {} 字节",
+                        elapsed.as_micros(),
+                        input_len
+                    );
+                }
                 Ok(PluginAction::Continue)
             }
         }
@@ -290,13 +320,13 @@ mod tests {
                 }
             ],
             "status_codes": [200, 201],
-            "max_body_size": 1048576,
+            "max_body_size": 65536,
             "fail_strategy": "block500"
         });
         let config: ResponseTransformConfig = serde_json::from_value(json).unwrap();
         assert_eq!(config.operations.len(), 2);
         assert_eq!(config.status_codes, vec![200, 201]);
-        assert_eq!(config.max_body_size, 1048576);
+        assert_eq!(config.max_body_size, 65536);
         assert_eq!(config.fail_strategy, FailStrategy::Block500);
 
         let plugin = ResponseTransformPlugin::new(config);
@@ -461,5 +491,21 @@ mod tests {
             .unwrap();
         assert!(resp_blk.headers.get("Content-Length").is_none());
         assert!(ctx_blk.get_state::<ResponseTransformState>().is_some());
+    }
+}
+
+#[cfg(test)]
+mod sync_limit_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_body_size_above_sync_hard_limit() {
+        let config = ResponseTransformConfig {
+            operations: Vec::new(),
+            status_codes: vec![200],
+            max_body_size: MAX_SYNC_BODY_SIZE + 1,
+            fail_strategy: FailStrategy::Passthrough,
+        };
+        assert!(ResponseTransformPlugin::new(config).is_err());
     }
 }
