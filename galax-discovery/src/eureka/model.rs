@@ -1,5 +1,8 @@
-use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
+use std::fmt;
+
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct EurekaResponseRoot {
@@ -43,22 +46,141 @@ where
     }
 }
 
+struct PortVisitor;
+
+impl<'de> Visitor<'de> for PortVisitor {
+    type Value = u16;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("端口数字或字符串")
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        u16::try_from(value).map_err(|_| E::custom("无效的端口数字"))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        u16::try_from(value).map_err(|_| E::custom("无效的端口数字"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        value
+            .parse::<u16>()
+            .map_err(|_| E::custom("无效的端口字符串"))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        self.visit_str(&value)
+    }
+}
+
 pub(crate) fn deserialize_u16_from_number_or_string<'de, D>(
     deserializer: D,
 ) -> Result<u16, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let val = serde_json::Value::deserialize(deserializer)?;
-    match val {
-        serde_json::Value::Number(n) => n
-            .as_u64()
-            .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| serde::de::Error::custom("无效的端口数字")),
-        serde_json::Value::String(s) => s
-            .parse::<u16>()
-            .map_err(|_| serde::de::Error::custom("无效的端口字符串")),
-        _ => Err(serde::de::Error::custom("端口类型必须为数字或字符串")),
+    deserializer.deserialize_any(PortVisitor)
+}
+
+enum LenientMetadataValue {
+    String(String),
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Ignored,
+}
+
+impl LenientMetadataValue {
+    fn into_string(self) -> Option<String> {
+        match self {
+            Self::String(value) => Some(value),
+            Self::Bool(value) => Some(value.to_string()),
+            Self::I64(value) => Some(value.to_string()),
+            Self::U64(value) => Some(value.to_string()),
+            Self::F64(value) => Some(value.to_string()),
+            Self::Ignored => None,
+        }
+    }
+}
+
+struct MetadataValueVisitor;
+
+impl<'de> Visitor<'de> for MetadataValueVisitor {
+    type Value = LenientMetadataValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("任意可转换为字符串的标量或可忽略的复合值")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(LenientMetadataValue::String(value.to_string()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(LenientMetadataValue::String(value))
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(LenientMetadataValue::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(LenientMetadataValue::I64(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(LenientMetadataValue::U64(value))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(LenientMetadataValue::F64(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(LenientMetadataValue::Ignored)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(LenientMetadataValue::Ignored)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while sequence.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(LenientMetadataValue::Ignored)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(LenientMetadataValue::Ignored)
+    }
+}
+
+impl<'de> Deserialize<'de> for LenientMetadataValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(MetadataValueVisitor)
     }
 }
 
@@ -68,34 +190,89 @@ pub(crate) fn deserialize_lenient_metadata<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let map = HashMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    let map = HashMap::<String, LenientMetadataValue>::deserialize(deserializer)?;
     Ok(map
         .into_iter()
-        .filter_map(|(k, v)| match v {
-            serde_json::Value::String(s) => Some((k, s)),
-            serde_json::Value::Number(n) => Some((k, n.to_string())),
-            serde_json::Value::Bool(b) => Some((k, b.to_string())),
-            _ => None,
-        })
+        .filter_map(|(key, value)| value.into_string().map(|value| (key, value)))
         .collect())
 }
+
+struct EnabledVisitor;
+
+impl<'de> Visitor<'de> for EnabledVisitor {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("布尔值或 true/false 字符串")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(value)
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(value.eq_ignore_ascii_case("true"))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(value.eq_ignore_ascii_case("true"))
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while sequence.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+}
+
+impl<'de> Deserialize<'de> for LenientEnabledValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(EnabledVisitor).map(Self)
+    }
+}
+
+struct LenientEnabledValue(bool);
 
 pub(crate) fn deserialize_lenient_enabled<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let Some(val) = val else {
-        return Ok(None);
-    };
-    match val {
-        serde_json::Value::Bool(b) => Ok(Some(b)),
-        serde_json::Value::String(s) => match s.to_ascii_lowercase().as_str() {
-            "true" => Ok(Some(true)),
-            "false" => Ok(Some(false)),
-            _ => Ok(Some(false)),
-        },
-        _ => Ok(Some(false)),
+    match Option::<LenientEnabledValue>::deserialize(deserializer)? {
+        Some(value) => Ok(Some(value.0)),
+        None => Ok(None),
     }
 }
 

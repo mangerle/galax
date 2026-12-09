@@ -138,6 +138,32 @@ fn test_parse_eureka_secure_port_only() {
 }
 
 #[test]
+fn test_parse_eureka_null_enabled_uses_default_port() {
+    let json_data = r#"{
+        "applications": {
+            "apps_hashcode": "UP_1_DOWN_0_",
+            "application": {
+                "name": "DEFAULT-PORT-SERVICE",
+                "instance": {
+                    "instanceId": "192.168.1.45:default-port-service:8080",
+                    "ipAddr": "192.168.1.45",
+                    "port": { "$": 8080, "@enabled": null },
+                    "status": "UP",
+                    "metadata": {}
+                }
+            }
+        }
+    }"#;
+
+    let (_, map) = parse_eureka_json(json_data).expect("空启用状态应保持默认端口语义");
+    let insts = map
+        .get("default-port-service")
+        .expect("应解析出 default-port-service");
+    assert_eq!(insts.len(), 1);
+    assert_eq!(insts[0].port, 8080);
+}
+
+#[test]
 fn test_parse_eureka_lenient_metadata() {
     let json_data = r#"{
         "applications": {
