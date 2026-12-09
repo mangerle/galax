@@ -1,0 +1,60 @@
+name: 持续集成
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality-gates:
+    name: 质量门禁
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: galax-console/frontend/package-lock.json
+
+      - name: 构建控制台前端
+        working-directory: galax-console/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存 Rust 构建
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查格式
+        run: cargo fmt --all -- --check
+
+      - name: 静态代码分析
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: 全目标编译检查
+        run: cargo check --all-targets
+
+      - name: 工作区回归测试
+        run: cargo test --workspace
