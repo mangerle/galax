@@ -27,7 +27,8 @@ mod mcp;
 #[cfg(test)]
 mod tests;
 
-pub use builder::{PluginChain, collect_active_plugin_keys};
+pub use builder::PluginChain;
+pub(crate) use builder::collect_active_plugin_keys;
 pub use lifecycle::LifecycleState;
 pub use mcp::run_mcp_refresh_loop;
 

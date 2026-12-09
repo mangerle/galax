@@ -31,14 +31,22 @@ pub(crate) type PrefetchedOpenapi = galax_mcp::openapi::PrefetchedOpenapi;
 /// 单条路由的插件执行流水线:按阶段预分桶固化的只读共享实例。
 pub type PluginChain = Arc<galax_plugin::CompiledPluginPipeline>;
 
-/// 实例级插件缓存:按 (挂载范围, 插件名, args) 键复用插件实例。
+/// 插件实例缓存槽位标识。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PluginInstanceKey {
+    scope: String,
+    ordinal: usize,
+    name: String,
+}
+
+/// 实例级插件缓存：每个“作用域 + 序号 + 插件名”槽位最多保存一个实例。
 ///
-/// 热更新(配置变更重建插件链)时,配置未变的插件复用旧实例,保留运行期状态
-/// (限流桶余量、熔断器 Open/Closed 状态等);同时归属于单个 [`super::Gateway`] 实例,
-/// 彻底避免多网关实例并存（如并行测试或嵌入多实例）时互相误清理活跃插件。
+/// 热更新时通过结构化键 O(1) 找到旧实例，优先原位重配以保留运行期状态
+/// （限流桶余量、熔断器状态等）；无法原位重配时创建新实例替换槽位。
+/// 缓存归属于单个 [`super::Gateway`] 实例，避免多网关并存时互相误清理。
 #[derive(Clone, Default)]
 pub(crate) struct PluginInstanceCache {
-    inner: Arc<Mutex<HashMap<String, Arc<dyn GatewayPlugin>>>>,
+    inner: Arc<Mutex<HashMap<PluginInstanceKey, Arc<dyn GatewayPlugin>>>>,
     context: PluginBuildContext,
 }
 
@@ -58,51 +66,37 @@ impl PluginInstanceCache {
         def: &PluginDefinition,
     ) -> Result<Arc<dyn GatewayPlugin>> {
         let key = plugin_cache_key_at(scope, ordinal, def);
-        let scope_name_prefix = format!("{scope}:{}:#{ordinal}:", def.name);
-        let candidate = {
-            let guard = self.inner.lock();
-            if let Some(existing) = guard.get(&key) {
-                return Ok(existing.clone());
-            }
-            guard
-                .keys()
-                .find(|k| k.starts_with(&scope_name_prefix))
-                .and_then(|old_key| {
-                    guard
-                        .get(old_key)
-                        .cloned()
-                        .map(|existing| (old_key.clone(), existing))
-                })
-        };
-        // 锁外执行 try_reconfigure，避免在互斥锁内运行插件反序列化/校验逻辑，且通过 ordinal 隔离同名多实例
-        if let Some((old_key, existing)) = candidate
+        let candidate = self.inner.lock().get(&key).cloned();
+        // 锁外执行 try_reconfigure，避免在互斥锁内运行插件反序列化/校验逻辑。
+        if let Some(existing) = candidate.as_ref()
             && existing.try_reconfigure(def.args.as_ref())?
         {
-            let mut guard = self.inner.lock();
-            if guard
-                .get(&old_key)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &existing))
-            {
-                guard.remove(&old_key);
-            }
-            guard.insert(key, existing.clone());
             log::info!(
                 "插件实例已原位热更新配置并保留运行态: scope={}, name={}, ordinal={}",
                 scope,
                 def.name,
                 ordinal
             );
-            return Ok(existing);
+            return Ok(existing.clone());
         }
-        // create_plugin 在锁外执行(可能较重),随后双检插入,并发构建时先创建者胜
+
+        // create_plugin 在锁外执行，随后双检插入，并发构建时先完成者胜。
         let plugin = create_plugin_with_context(def, &self.context)?;
         let mut guard = self.inner.lock();
-        let entry = guard.entry(key).or_insert_with(|| plugin.clone());
-        Ok(entry.clone())
+        if let Some(current) = guard.get(&key) {
+            let should_replace = candidate
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, current));
+            if !should_replace {
+                return Ok(current.clone());
+            }
+        }
+        guard.insert(key, plugin.clone());
+        Ok(plugin)
     }
 
     /// 清理未在活跃键集合中的孤儿插件实例。
-    pub(crate) fn cleanup_orphans(&self, active_keys: &HashSet<String>) {
+    pub(crate) fn cleanup_orphans(&self, active_keys: &HashSet<PluginInstanceKey>) {
         let mut guard = self.inner.lock();
         let before = guard.len();
         guard.retain(|key, _| active_keys.contains(key));
@@ -122,24 +116,26 @@ impl PluginInstanceCache {
     }
 }
 
-/// 生成带作用域内序号的插件实例缓存唯一标识键 (`scope:name:#ordinal:args`)，防止同作用域同名多插件串台。
-pub fn plugin_cache_key_at(scope: &str, ordinal: usize, def: &PluginDefinition) -> String {
-    format!(
-        "{scope}:{}:#{ordinal}:{}",
-        def.name,
-        def.args
-            .as_ref()
-            .map(serde_json::Value::to_string)
-            .unwrap_or_default()
-    )
+/// 生成结构化插件实例缓存键，防止同作用域同名多插件串台。
+fn plugin_cache_key_at(scope: &str, ordinal: usize, def: &PluginDefinition) -> PluginInstanceKey {
+    PluginInstanceKey {
+        scope: scope.to_string(),
+        ordinal,
+        name: def.name.clone(),
+    }
 }
 
-/// 收集当前配置中全局插件与路由插件的活跃缓存键集合
-pub fn collect_active_plugin_keys(
+/// 收集当前配置中全局插件与路由插件的活跃缓存键集合。
+pub(crate) fn collect_active_plugin_keys(
     global_plugins: &[PluginDefinition],
     route_registry: &RouteRegistry<CompiledRoute>,
-) -> HashSet<String> {
-    let mut keys = HashSet::new();
+) -> HashSet<PluginInstanceKey> {
+    let route_plugin_count = route_registry
+        .entries()
+        .values()
+        .map(|entry| entry.route.plugins.len())
+        .sum::<usize>();
+    let mut keys = HashSet::with_capacity(global_plugins.len().saturating_add(route_plugin_count));
     for (idx, def) in global_plugins.iter().enumerate() {
         keys.insert(plugin_cache_key_at("global", idx, def));
     }
