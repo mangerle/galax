@@ -17,6 +17,22 @@ pub struct GrpcStatusState {
 /// 通过将 `PluginCtx` 与网关引擎私有上下文 `ProxyCtx` 彻底隔离，消除插件层对路由树和
 /// 服务发现的反向依赖；同时采用编译期槽位索引 `slot_states` 替代 `TypeId` 哈希表，
 /// 彻底杜绝全局插件与路由插件挂载同类插件时互踩状态的高危缺陷并消灭每请求 `HashMap` 分配。
+/// 客户端 IP 的轻量 Display 包装器，避免访问日志为每个请求分配临时 String。
+pub struct ClientIpDisplay<'a> {
+    parsed: Option<IpAddr>,
+    raw: Option<&'a str>,
+}
+
+impl std::fmt::Display for ClientIpDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(ip) = self.parsed {
+            write!(f, "{ip}")
+        } else {
+            f.write_str(self.raw.unwrap_or("-"))
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PluginCtx {
     /// 当前命中路由 ID（由引擎在匹配完成后写入预构建 `Arc<str>`，热路径零堆分配）
@@ -139,6 +155,14 @@ impl PluginCtx {
     #[inline]
     pub fn set_client_ip_raw(&mut self, raw: String) {
         self.client_ip_raw = Some(raw);
+    }
+
+    /// 返回零分配的客户端 IP Display 包装器，供访问日志直接写入格式化器。
+    pub fn client_ip_display(&self) -> ClientIpDisplay<'_> {
+        ClientIpDisplay {
+            parsed: self.client_ip_addr,
+            raw: self.client_ip_raw.as_deref(),
+        }
     }
 
     /// 按需格式化客户端 IP 字符串。

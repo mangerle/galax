@@ -106,7 +106,7 @@ impl ProxyEngine {
             ctx.plugin.upstream_status
         };
 
-        let client_ip = ctx.plugin.client_ip_str();
+        let client_ip = ctx.plugin.client_ip_display();
         let method = session.req_header().method.as_str();
         let uri = session
             .req_header()

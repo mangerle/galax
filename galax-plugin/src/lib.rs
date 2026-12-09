@@ -9,7 +9,7 @@ pub mod runtime;
 pub mod traits;
 
 pub use body_collector::{BodyBufferCollector, BufferResult};
-pub use context::{GrpcStatusState, PluginCtx};
+pub use context::{ClientIpDisplay, GrpcStatusState, PluginCtx};
 pub use factory::{PluginRegistry, create_plugin, create_plugin_with_context, validate_plugin};
 pub use impls::{
     ApiSignaturePlugin, BodySizeLimitPlugin, CircuitBreakerPlugin, CorsPlugin, HeaderPlugin,
