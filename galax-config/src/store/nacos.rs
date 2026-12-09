@@ -437,26 +437,29 @@ impl NacosConfigListener {
         match parse_dynamic_config(&content) {
             Ok(new) => {
                 let new_arc = Arc::new(new);
-                let mut guard = prev.lock();
-                let (mask, discovery) = match guard.as_ref() {
-                    Some(p) => diff_configs(p, &new_arc),
-                    None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
-                };
-                if !mask.is_empty() {
-                    let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let sent = event_tx
-                        .send(ConfigNotification {
+                let maybe_notif = {
+                    let mut guard = prev.lock();
+                    let (mask, discovery) = match guard.as_ref() {
+                        Some(p) => diff_configs(p, &new_arc),
+                        None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
+                    };
+                    if !mask.is_empty() {
+                        let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        Some(ConfigNotification {
                             sequence: seq,
                             config: new_arc.clone(),
                             mask,
                             discovery,
                         })
-                        .is_ok();
-                    if sent {
-                        *guard = Some(new_arc);
+                    } else {
+                        *guard = Some(new_arc.clone());
+                        None
                     }
-                } else {
-                    *guard = Some(new_arc);
+                };
+                if let Some(notif) = maybe_notif
+                    && event_tx.send(notif).is_ok()
+                {
+                    *prev.lock() = Some(new_arc);
                 }
             }
             Err(e) => log::error!("Nacos 动态配置热重载解析失败: {:?}", e),

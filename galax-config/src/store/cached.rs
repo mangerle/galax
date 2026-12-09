@@ -104,39 +104,50 @@ impl CachedConfigStore {
     }
 
     async fn reload_and_commit(&self) -> Result<()> {
-        let _commit_guard = self.commit_lock.lock().await;
-        let config = self
-            .backend
-            .load_config()
-            .await
-            .context("后端外部变更后重新加载配置失败")?;
-        self.install_locked(Arc::new(config));
+        let notif = {
+            let _commit_guard = self.commit_lock.lock().await;
+            let config = self
+                .backend
+                .load_config()
+                .await
+                .context("后端外部变更后重新加载配置失败")?;
+            self.install_locked(Arc::new(config))
+        };
+        if let Some(notif) = notif {
+            let _ = self.event_tx.send(notif);
+        }
         Ok(())
     }
 
-    /// 在持有提交锁时安装快照并广播与当前快照的真实差异。
-    fn install_locked(&self, config: Arc<DynamicConfig>) {
+    /// 在持有提交锁时安装快照并构造广播通知（广播投递在锁外执行以缩小临界区）。
+    fn install_locked(&self, config: Arc<DynamicConfig>) -> Option<ConfigNotification> {
         let previous = self.snapshot.load_full();
         let (mask, discovery) = diff_configs(&previous, &config);
         if mask.is_empty() && discovery.is_empty() {
-            return;
+            return None;
         }
         self.snapshot.store(config.clone());
         let sequence = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.event_tx.send(ConfigNotification {
+        Some(ConfigNotification {
             sequence,
             config,
             mask,
             discovery,
-        });
+        })
     }
 }
 
 impl CachedConfigStore {
     async fn commit_modify(&self, modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
-        let _commit_guard = self.commit_lock.lock().await;
-        let updated = self.backend.modify_all_snapshot(modify).await?;
-        self.install_locked(updated.clone());
+        let (updated, notif) = {
+            let _commit_guard = self.commit_lock.lock().await;
+            let updated = self.backend.modify_all_snapshot(modify).await?;
+            let notif = self.install_locked(updated.clone());
+            (updated, notif)
+        };
+        if let Some(notif) = notif {
+            let _ = self.event_tx.send(notif);
+        }
         Ok(updated)
     }
 }
