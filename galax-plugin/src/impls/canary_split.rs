@@ -41,13 +41,19 @@ pub struct CanarySplitPlugin {
 }
 
 impl CanarySplitPlugin {
-    pub fn new(config: CanarySplitConfig) -> anyhow::Result<Self> {
+    /// 校验金丝雀切流配置合法性（无副作用）。
+    fn validate_config_fields(config: &CanarySplitConfig) -> anyhow::Result<()> {
         if !(0.0..=100.0).contains(&config.weight) {
             anyhow::bail!(
                 "CanarySplit weight 必须在 [0.0, 100.0] 范围内，当前: {}",
                 config.weight
             );
         }
+        Ok(())
+    }
+
+    pub fn new(config: CanarySplitConfig) -> anyhow::Result<Self> {
+        Self::validate_config_fields(&config)?;
         Ok(Self {
             meta_key: config.meta_key,
             meta_value: config.meta_value,
@@ -187,6 +193,10 @@ impl CanarySplitPlugin {
 
 impl GatewayPluginWithConfig for CanarySplitPlugin {
     type Config = CanarySplitConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

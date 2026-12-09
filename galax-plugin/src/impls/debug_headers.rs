@@ -65,10 +65,16 @@ pub struct DebugHeadersPlugin {
 }
 
 impl DebugHeadersPlugin {
-    pub fn new(config: DebugHeadersConfig) -> anyhow::Result<Self> {
+    /// 校验 DebugHeaders 配置字段合法性（无环境变量读取与日志副作用）。
+    fn validate_config_fields(config: &DebugHeadersConfig) -> anyhow::Result<()> {
         if config.trigger_header.trim().is_empty() {
             anyhow::bail!("DebugHeaders 插件 trigger_header 不能为空");
         }
+        Ok(())
+    }
+
+    pub fn new(config: DebugHeadersConfig) -> anyhow::Result<Self> {
+        Self::validate_config_fields(&config)?;
         if config.trigger_value.is_none() {
             log::warn!(
                 "DebugHeaders 插件未配置 trigger_value 凭证密钥，任何携带 [{}] 请求头的客户端均可获取内部拓扑元数据",
@@ -180,6 +186,10 @@ impl GatewayPlugin for DebugHeadersPlugin {
 
 impl GatewayPluginWithConfig for DebugHeadersPlugin {
     type Config = DebugHeadersConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

@@ -51,48 +51,55 @@ pub struct BasicAuthPlugin {
 }
 
 impl BasicAuthPlugin {
-    pub fn new(config: BasicAuthConfig) -> anyhow::Result<Self> {
+    /// 校验 BasicAuth 配置字段合法性（无副作用，供启动构建与控制台预检复用）。
+    fn validate_config_fields(config: &BasicAuthConfig) -> anyhow::Result<()> {
         if config.users.is_empty() {
             anyhow::bail!("BasicAuth 插件必须包含至少一个用户账号配置");
         }
-
-        let mut user_map = HashMap::with_capacity(config.users.len());
-        for user in config.users {
+        for user in &config.users {
             if user.username.trim().is_empty() {
                 anyhow::bail!("BasicAuth 用户账号的 username 不能为空");
             }
-            // 空密码:客户端携带 `user:`(空密码)即可通过认证,认证形同虚设,构建期拒绝。
-            // username 存储前 trim:配置 "admin " 与实际输入 admin 不匹配属于配置期
-            // 静默失配,trim 后按规范化后的名字建 map。
             if user.password.is_empty() {
                 anyhow::bail!(
                     "BasicAuth 用户账号 [{}] 的 password 不能为空,空密码会让认证形同虚设",
                     user.username
                 );
             }
-            // 密码长度上限(≤55 字节,单 SHA-256 块):constant_time_eq 对「请求密码」
-            // 与「配置密码/DUMMY」分别做 SHA-256,DUMMY 固定 23 字节(单块);若配置
-            // 密码 ≥56 字节(双块),未知用户名路径(哈希 DUMMY)与已知用户名路径
-            // (哈希长密码)耗时产生可测差异,用户名存在性时序通道被部分重新打开。
-            // ≤55 字节保证两条路径的密码侧块数一致。
             if user.password.len() > 55 {
                 anyhow::bail!(
                     "BasicAuth 用户账号 [{}] 的 password 超过 55 字节上限(防时序侧信道)",
                     user.username
                 );
             }
+        }
+        if config.realm.contains('"') || config.realm.contains('\r') || config.realm.contains('\n')
+        {
+            anyhow::bail!("BasicAuth realm 不能包含双引号或 CR/LF 字符");
+        }
+        if let Some(ref h_name) = config.inject_user_header {
+            HeaderName::from_str(h_name)
+                .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
+        }
+        if let Some(ref h_name) = config.inject_client_header {
+            HeaderName::from_str(h_name)
+                .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
+        }
+        Ok(())
+    }
+
+    pub fn new(config: BasicAuthConfig) -> anyhow::Result<Self> {
+        Self::validate_config_fields(&config)?;
+
+        let mut user_map = HashMap::with_capacity(config.users.len());
+        for user in config.users {
+            // 用户名 trim 后作为映射键（密码长度、realm、注入头等已在 validate_config_fields 完成校验）
             user_map.insert(
                 user.username.trim().to_string(),
                 (user.password, user.client_id),
             );
         }
 
-        // realm 会拼入 WWW-Authenticate 头:双引号会破坏头结构,CR/LF 构成头注入,
-        // 均会导致 HeaderValue 构造失败后 401 静默丢失挑战头。创建期显式拒绝。
-        if config.realm.contains('"') || config.realm.contains('\r') || config.realm.contains('\n')
-        {
-            anyhow::bail!("BasicAuth realm 不能包含双引号或 CR/LF 字符");
-        }
         let www_authenticate_value = format!("Basic realm=\"{}\"", config.realm);
 
         let inject_user_header = if let Some(ref h_name) = config.inject_user_header {
@@ -284,6 +291,10 @@ impl GatewayPlugin for BasicAuthPlugin {
 
 impl GatewayPluginWithConfig for BasicAuthPlugin {
     type Config = BasicAuthConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

@@ -182,6 +182,8 @@ impl GatewayPlugin for IpRestrictionPlugin {
     }
 }
 
+type ParsedIpLists = (Option<Vec<IpPattern>>, Option<Vec<IpPattern>>);
+
 #[derive(Deserialize)]
 pub struct IpRestrictionConfig {
     pub allow_list: Option<Vec<String>>,
@@ -193,40 +195,50 @@ pub struct IpRestrictionConfig {
     pub trust_x_forwarded_for: bool,
 }
 
+fn parse_ip_lists(config: &IpRestrictionConfig) -> anyhow::Result<ParsedIpLists> {
+    // 空白名单 = 拒绝所有请求(Some(空) 与 None「不设白名单」语义截然不同),
+    // 多为配置事故(模板占位/误清空),运行期静默全量 403 极难排查,构建期拒绝。
+    if config
+        .allow_list
+        .as_ref()
+        .is_some_and(|list| list.is_empty())
+    {
+        anyhow::bail!(
+            "IPRestriction 配置无效: allow_list 为空列表会拒绝所有请求,\
+             请移除该字段(不设白名单)或补充至少一条 IP/CIDR"
+        );
+    }
+    let allow_list = config
+        .allow_list
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|s| parse_ip_pattern(s))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let deny_list = config
+        .deny_list
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|s| parse_ip_pattern(s))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    Ok((allow_list, deny_list))
+}
+
 impl GatewayPluginWithConfig for IpRestrictionPlugin {
     type Config = IpRestrictionConfig;
 
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        let _ = parse_ip_lists(&config)?;
+        Ok(())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
-        // 空白名单 = 拒绝所有请求(Some(空) 与 None「不设白名单」语义截然不同),
-        // 多为配置事故(模板占位/误清空),运行期静默全量 403 极难排查,构建期拒绝。
-        if config
-            .allow_list
-            .as_ref()
-            .is_some_and(|list| list.is_empty())
-        {
-            anyhow::bail!(
-                "IPRestriction 配置无效: allow_list 为空列表会拒绝所有请求,\
-                 请移除该字段(不设白名单)或补充至少一条 IP/CIDR"
-            );
-        }
-        let allow_list = config
-            .allow_list
-            .as_ref()
-            .map(|list| {
-                list.iter()
-                    .map(|s| parse_ip_pattern(s))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
-        let deny_list = config
-            .deny_list
-            .as_ref()
-            .map(|list| {
-                list.iter()
-                    .map(|s| parse_ip_pattern(s))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
+        let (allow_list, deny_list) = parse_ip_lists(&config)?;
 
         Ok(Arc::new(IpRestrictionPlugin::new(
             allow_list,

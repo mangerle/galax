@@ -36,7 +36,8 @@ pub struct HeaderPlugin {
 }
 
 impl HeaderPlugin {
-    pub fn new(config_rules: Vec<HeaderRule>) -> anyhow::Result<Self> {
+    /// 解析并校验规则列表，同时供构建与控制台配置预检复用。
+    fn compile_rules(config_rules: &[HeaderRule]) -> anyhow::Result<Vec<CompiledRule>> {
         let mut rules = Vec::with_capacity(config_rules.len());
         for rule in config_rules {
             let header_name = http::header::HeaderName::from_str(&rule.name)
@@ -60,6 +61,11 @@ impl HeaderPlugin {
                 value: header_value,
             });
         }
+        Ok(rules)
+    }
+
+    pub fn new(config_rules: Vec<HeaderRule>) -> anyhow::Result<Self> {
+        let rules = Self::compile_rules(&config_rules)?;
         Ok(Self { rules })
     }
 }
@@ -157,6 +163,11 @@ pub struct HeaderConfig {
 
 impl GatewayPluginWithConfig for HeaderPlugin {
     type Config = HeaderConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        let _ = HeaderPlugin::compile_rules(&config.rules)?;
+        Ok(())
+    }
 
     fn create_with_config(
         config: Self::Config,

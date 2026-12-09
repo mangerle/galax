@@ -81,11 +81,10 @@ pub struct TrafficRoutingPlugin {
 }
 
 impl TrafficRoutingPlugin {
-    /// 构建统一流量路由插件实例并校验配置字段合法性。
-    ///
-    /// # Errors
-    /// 当 `meta_key` 为空或 `routing_headers` 包含非法 HTTP Header 名称时返回错误。
-    pub fn new(mut config: TrafficRoutingConfig) -> anyhow::Result<Self> {
+    /// 校验与解析全链路流量路由配置中的 Header 列表（供构建与预检共用）。
+    fn validate_and_parse_headers(
+        config: &TrafficRoutingConfig,
+    ) -> anyhow::Result<Vec<http::header::HeaderName>> {
         if config.meta_key.trim().is_empty() {
             anyhow::bail!("TrafficRouting: meta_key 不能为空");
         }
@@ -97,6 +96,15 @@ impl TrafficRoutingPlugin {
             }
             parsed_headers.push(http::header::HeaderName::from_str(trimmed)?);
         }
+        Ok(parsed_headers)
+    }
+
+    /// 构建统一流量路由插件实例并校验配置字段合法性。
+    ///
+    /// # Errors
+    /// 当 `meta_key` 为空或 `routing_headers` 包含非法 HTTP Header 名称时返回错误。
+    pub fn new(mut config: TrafficRoutingConfig) -> anyhow::Result<Self> {
+        let parsed_headers = Self::validate_and_parse_headers(&config)?;
         let primary_inject_header = parsed_headers
             .iter()
             .find(|h| h.as_str() != "baggage")
@@ -310,6 +318,11 @@ fn instance_matches_tag(
 
 impl GatewayPluginWithConfig for TrafficRoutingPlugin {
     type Config = TrafficRoutingConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        let _ = Self::validate_and_parse_headers(&config)?;
+        Ok(())
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(TrafficRoutingPlugin::new(config)?))

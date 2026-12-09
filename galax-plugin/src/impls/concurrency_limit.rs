@@ -100,13 +100,19 @@ pub struct ConcurrencyLimitPlugin {
 }
 
 impl ConcurrencyLimitPlugin {
-    pub fn new(config: ConcurrencyLimitConfig) -> anyhow::Result<Self> {
+    /// 校验并发限制配置字段合法性（无副作用，供构建、热更新与预检复用）。
+    fn validate_config_fields(config: &ConcurrencyLimitConfig) -> anyhow::Result<()> {
         if config.max_concurrency == 0 {
             anyhow::bail!("max_concurrency 必须大于 0");
         }
         if !(400..=599).contains(&config.reject_status) {
             anyhow::bail!("reject_status 必须在 400..=599 之间");
         }
+        Ok(())
+    }
+
+    pub fn new(config: ConcurrencyLimitConfig) -> anyhow::Result<Self> {
+        Self::validate_config_fields(&config)?;
 
         let reject_json = serde_json::json!({
             "code": config.reject_status,
@@ -269,6 +275,10 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
 
 impl GatewayPluginWithConfig for ConcurrencyLimitPlugin {
     type Config = ConcurrencyLimitConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

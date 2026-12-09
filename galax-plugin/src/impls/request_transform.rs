@@ -61,10 +61,16 @@ pub struct RequestTransformPlugin {
 }
 
 impl RequestTransformPlugin {
-    pub fn new(config: RequestTransformConfig) -> anyhow::Result<Self> {
+    /// 校验 RequestTransform 配置字段合法性（无副作用）。
+    fn validate_config_fields(config: &RequestTransformConfig) -> anyhow::Result<()> {
         if config.max_body_size == 0 {
             anyhow::bail!("max_body_size 不能为 0");
         }
+        Ok(())
+    }
+
+    pub fn new(config: RequestTransformConfig) -> anyhow::Result<Self> {
+        Self::validate_config_fields(&config)?;
 
         Ok(Self {
             operations: Arc::new(config.operations),
@@ -244,6 +250,10 @@ impl GatewayPlugin for RequestTransformPlugin {
 
 impl GatewayPluginWithConfig for RequestTransformPlugin {
     type Config = RequestTransformConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

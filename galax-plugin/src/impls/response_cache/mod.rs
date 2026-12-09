@@ -540,6 +540,10 @@ impl GatewayPlugin for ResponseCachePlugin {
 impl GatewayPluginWithConfig for ResponseCachePlugin {
     type Config = ResponseCacheConfig;
 
+    fn validate_config(_config: Self::Config) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }

@@ -184,6 +184,10 @@ pub struct BodySizeLimitConfig {
 impl GatewayPluginWithConfig for BodySizeLimitPlugin {
     type Config = BodySizeLimitConfig;
 
+    fn validate_config(_config: Self::Config) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(BodySizeLimitPlugin::new(
             config.max_request_size,

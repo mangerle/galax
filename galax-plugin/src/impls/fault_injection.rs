@@ -86,7 +86,8 @@ pub struct FaultInjectionPlugin {
 }
 
 impl FaultInjectionPlugin {
-    pub fn new(config: FaultInjectionConfig) -> anyhow::Result<Self> {
+    /// 校验 FaultInjection 配置字段合法性（无副作用，供构建与预检复用）。
+    fn validate_config_fields(config: &FaultInjectionConfig) -> anyhow::Result<()> {
         if config.delay.is_none() && config.abort.is_none() {
             anyhow::bail!("FaultInjection 插件必须配置 delay 或 abort 至少一项");
         }
@@ -145,6 +146,12 @@ impl FaultInjectionPlugin {
                 )
             })?;
         }
+
+        Ok(())
+    }
+
+    pub fn new(config: FaultInjectionConfig) -> anyhow::Result<Self> {
+        Self::validate_config_fields(&config)?;
 
         Ok(Self {
             delay: config.delay,
@@ -266,6 +273,10 @@ impl GatewayPlugin for FaultInjectionPlugin {
 
 impl GatewayPluginWithConfig for FaultInjectionPlugin {
     type Config = FaultInjectionConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

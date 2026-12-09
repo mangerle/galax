@@ -453,6 +453,10 @@ pub struct ApiSignatureConfig {
 impl GatewayPluginWithConfig for ApiSignaturePlugin {
     type Config = ApiSignatureConfig;
 
+    fn validate_config(_config: Self::Config) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(ApiSignaturePlugin::new(
             config.clock_skew_seconds.unwrap_or(300),

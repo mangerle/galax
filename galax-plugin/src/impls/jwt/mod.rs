@@ -87,6 +87,19 @@ enum TokenSource {
 }
 
 impl JwtPlugin {
+    /// 校验 JWT 算法、密钥材料与注入 Header 名称合法性（供构建与控制台预检复用）。
+    fn validate_config_fields(config: &JwtConfig) -> anyhow::Result<()> {
+        let algorithm = parse_algorithm(&config.algorithm)?;
+        let _ = build_decoding_key(algorithm, config)?;
+        if let Some(m) = &config.inject_claims {
+            for header in m.values() {
+                HeaderName::from_str(header)
+                    .map_err(|e| anyhow::anyhow!("无效的注入 header 名 [{}]: {}", header, e))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(config: JwtConfig) -> anyhow::Result<Self> {
         let algorithm = parse_algorithm(&config.algorithm)?;
         let decoding_key = build_decoding_key(algorithm, &config)?;
@@ -284,6 +297,10 @@ impl GatewayPlugin for JwtPlugin {
 
 impl GatewayPluginWithConfig for JwtPlugin {
     type Config = JwtConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(JwtPlugin::new(config)?))

@@ -168,7 +168,8 @@ pub struct RequestDecompressionPlugin {
 }
 
 impl RequestDecompressionPlugin {
-    pub fn new(config: RequestDecompressionConfig) -> anyhow::Result<Self> {
+    /// 校验 RequestDecompression 配置字段合法性（无副作用）。
+    fn validate_config_fields(config: &RequestDecompressionConfig) -> anyhow::Result<()> {
         if config.algorithms.is_empty() {
             anyhow::bail!("algorithms 不能为空");
         }
@@ -178,6 +179,11 @@ impl RequestDecompressionPlugin {
         if config.max_decompression_ratio == 0 {
             anyhow::bail!("max_decompression_ratio 必须大于 0");
         }
+        Ok(())
+    }
+
+    pub fn new(config: RequestDecompressionConfig) -> anyhow::Result<Self> {
+        Self::validate_config_fields(&config)?;
 
         Ok(Self {
             algorithms: config.algorithms,
@@ -382,6 +388,10 @@ impl GatewayPlugin for RequestDecompressionPlugin {
 
 impl GatewayPluginWithConfig for RequestDecompressionPlugin {
     type Config = RequestDecompressionConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

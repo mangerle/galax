@@ -131,6 +131,14 @@ pub struct RequestIdConfig {
 impl GatewayPluginWithConfig for RequestIdPlugin {
     type Config = RequestIdConfig;
 
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        let header_name = config
+            .header_name
+            .unwrap_or_else(|| "X-Request-ID".to_string());
+        let _ = http::header::HeaderName::from_str(&header_name)?;
+        Ok(())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(RequestIdPlugin::new(
             config

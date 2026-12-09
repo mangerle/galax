@@ -60,16 +60,34 @@ enum AuthResult<'a> {
 }
 
 impl ApiKeyPlugin {
-    pub fn new(config: ApiKeyConfig) -> anyhow::Result<Self> {
+    /// 校验 ApiKey 配置字段合法性（无副作用，供启动构建与控制台预检复用）。
+    fn validate_config_fields(config: &ApiKeyConfig) -> anyhow::Result<()> {
         if config.keys.is_empty() {
             anyhow::bail!("ApiKey 插件必须包含至少一条 key 配置");
         }
-
-        let mut key_map = HashMap::with_capacity(config.keys.len());
-        for item in config.keys {
+        for item in &config.keys {
             if item.key.trim().is_empty() {
                 anyhow::bail!("ApiKey 配置中的 key 不能为空");
             }
+        }
+        if let Some(raw_headers) = &config.header_names {
+            for h in raw_headers {
+                HeaderName::from_str(h)
+                    .map_err(|e| anyhow::anyhow!("无效的 Header 名称 [{}]: {}", h, e))?;
+            }
+        }
+        if let Some(h_name) = &config.inject_client_header {
+            HeaderName::from_str(h_name)
+                .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
+        }
+        Ok(())
+    }
+
+    pub fn new(config: ApiKeyConfig) -> anyhow::Result<Self> {
+        Self::validate_config_fields(&config)?;
+
+        let mut key_map = HashMap::with_capacity(config.keys.len());
+        for item in config.keys {
             // 配置 key 构建期 trim:认证侧对凭证值做 trim,配置侧带首尾空白
             // (如从 YAML 粘贴)会与所有请求凭证静默失配(fail-closed 401),
             // trim 后按规范化后的 key 建 map(与 BasicAuth username 同口径)。
@@ -329,6 +347,10 @@ impl GatewayPlugin for ApiKeyPlugin {
 
 impl GatewayPluginWithConfig for ApiKeyPlugin {
     type Config = ApiKeyConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

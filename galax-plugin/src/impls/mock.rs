@@ -62,7 +62,8 @@ pub struct MockPlugin {
 }
 
 impl MockPlugin {
-    pub fn new(config: MockConfig) -> anyhow::Result<Self> {
+    /// 校验 Mock 配置状态码与延迟区间合法性（无响应体拷贝副作用）。
+    fn validate_config_fields(config: &MockConfig) -> anyhow::Result<()> {
         let status = config.status.unwrap_or(200);
         // 1xx 是信息性响应,无 body 语义,不能作为最终响应下发(客户端会解析错乱)
         if !(200..=599).contains(&status) {
@@ -92,6 +93,12 @@ impl MockPlugin {
                 );
             }
         }
+        Ok(())
+    }
+
+    pub fn new(config: MockConfig) -> anyhow::Result<Self> {
+        Self::validate_config_fields(&config)?;
+        let status = config.status.unwrap_or(200);
 
         // 合并响应头:content_type 作为 Content-Type 默认值,headers 中已存在的同名键优先保留
         let content_type = config
@@ -150,6 +157,10 @@ impl GatewayPlugin for MockPlugin {
 
 impl GatewayPluginWithConfig for MockPlugin {
     type Config = MockConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        Self::validate_config_fields(&config)
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(MockPlugin::new(config)?))

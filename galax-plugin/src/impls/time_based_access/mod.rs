@@ -228,7 +228,8 @@ pub struct TimeBasedAccessPlugin {
 }
 
 impl TimeBasedAccessPlugin {
-    pub fn new(config: TimeBasedAccessConfig) -> anyhow::Result<Self> {
+    /// 校验时区、状态码、策略及解析各时间窗口规则，供构建与预检共用。
+    fn validate_and_parse(config: &TimeBasedAccessConfig) -> anyhow::Result<(Tz, Vec<ParsedRule>)> {
         let tz = Tz::from_str(&config.timezone)
             .map_err(|_| anyhow::anyhow!("无效的时区名称: '{}'", config.timezone))?;
 
@@ -328,6 +329,11 @@ impl TimeBasedAccessPlugin {
                 }
             }
         }
+        Ok((tz, parsed_rules))
+    }
+
+    pub fn new(config: TimeBasedAccessConfig) -> anyhow::Result<Self> {
+        let (tz, parsed_rules) = Self::validate_and_parse(&config)?;
 
         let reject_json = serde_json::json!({
             "error": "Forbidden",
@@ -407,6 +413,11 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
 
 impl GatewayPluginWithConfig for TimeBasedAccessPlugin {
     type Config = TimeBasedAccessConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        let _ = Self::validate_and_parse(&config)?;
+        Ok(())
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

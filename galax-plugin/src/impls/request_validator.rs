@@ -125,7 +125,8 @@ impl RequestValidatorPlugin {
         None
     }
 
-    pub fn new(config: RequestValidatorConfig) -> anyhow::Result<Self> {
+    /// 校验配置并编译 JSON Schema（供构建与控制台预检共用）。
+    fn validate_and_compile_schema(config: &RequestValidatorConfig) -> anyhow::Result<Validator> {
         if !(200..=599).contains(&config.reject_status) {
             anyhow::bail!(
                 "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
@@ -138,8 +139,12 @@ impl RequestValidatorPlugin {
         }
 
         // 构造期一次性编译 JSON Schema 为 Validator，运行时零编译开销
-        let validator = jsonschema::validator_for(&config.schema)
-            .map_err(|e| anyhow::anyhow!("编译 JSON Schema 失败: {:?}", e))?;
+        jsonschema::validator_for(&config.schema)
+            .map_err(|e| anyhow::anyhow!("编译 JSON Schema 失败: {:?}", e))
+    }
+
+    pub fn new(config: RequestValidatorConfig) -> anyhow::Result<Self> {
+        let validator = Self::validate_and_compile_schema(&config)?;
 
         Ok(Self {
             validator: Arc::new(validator),
@@ -308,6 +313,11 @@ impl GatewayPlugin for RequestValidatorPlugin {
 
 impl GatewayPluginWithConfig for RequestValidatorPlugin {
     type Config = RequestValidatorConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        let _ = Self::validate_and_compile_schema(&config)?;
+        Ok(())
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
