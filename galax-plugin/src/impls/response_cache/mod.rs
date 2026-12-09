@@ -16,6 +16,7 @@ use config::{
     shared_response_cache, should_bypass_cache,
 };
 pub use key::ResponseCacheKey;
+use key::{CacheKeyScope, ResponseCacheKeyInput};
 use mini_moka::sync::Cache;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -60,11 +61,20 @@ impl ResponseCachePlugin {
         headers: Option<&http::HeaderMap>,
     ) -> ResponseCacheKey {
         let runtime = self.runtime.load();
-        ResponseCacheKey::build(&runtime, host, method, path, query, headers, false)
+        ResponseCacheKey::build(ResponseCacheKeyInput {
+            runtime: &runtime,
+            host,
+            method,
+            path,
+            query,
+            headers,
+            scope: CacheKeyScope::Shared,
+        })
     }
 
     fn build_scoped_cache_key(
         &self,
+        scope: &str,
         host: Option<&str>,
         method: &str,
         path: &str,
@@ -72,7 +82,15 @@ impl ResponseCachePlugin {
         headers: Option<&http::HeaderMap>,
     ) -> ResponseCacheKey {
         let runtime = self.runtime.load();
-        ResponseCacheKey::build(&runtime, host, method, path, query, headers, true)
+        ResponseCacheKey::build(ResponseCacheKeyInput {
+            runtime: &runtime,
+            host,
+            method,
+            path,
+            query,
+            headers,
+            scope: CacheKeyScope::Route(scope),
+        })
     }
 
     /// 解析上游 Cache-Control 确定 TTL 与是否允许缓存 (RFC 7234)
@@ -148,8 +166,14 @@ impl GatewayPlugin for ResponseCachePlugin {
                 .or_else(|| req_header.uri.host());
             let path = req_header.uri.path();
             let query = req_header.uri.query();
-            let cache_key =
-                self.build_scoped_cache_key(host, method, path, query, Some(&req_header.headers));
+            let cache_key = self.build_scoped_cache_key(
+                ctx.route_id(),
+                host,
+                method,
+                path,
+                query,
+                Some(&req_header.headers),
+            );
             let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION)
                 || req_header.headers.contains_key(http::header::COOKIE)
                 || ctx.has_auth_credentials

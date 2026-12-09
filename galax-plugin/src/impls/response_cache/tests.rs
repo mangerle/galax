@@ -67,6 +67,40 @@ fn test_cache_key_generation_and_sorting() {
 }
 
 #[test]
+fn test_scoped_cache_key_isolated_by_route() {
+    let config = ResponseCacheConfig {
+        default_ttl_secs: 60,
+        max_entries: 100,
+        max_memory_bytes: 1024 * 1024,
+        max_body_size: 1024,
+        cacheable_status: vec![200],
+        cacheable_methods: vec!["GET".to_string()],
+        vary_query: true,
+        vary_headers: vec![],
+    };
+    let plugin = ResponseCachePlugin::new(config).unwrap();
+
+    let key_a = plugin.build_scoped_cache_key(
+        "route-a",
+        Some("example.com"),
+        "GET",
+        "/api/items",
+        None,
+        None,
+    );
+    let key_b = plugin.build_scoped_cache_key(
+        "route-b",
+        Some("example.com"),
+        "GET",
+        "/api/items",
+        None,
+        None,
+    );
+
+    assert_ne!(key_a, key_b, "不同路由不得共享同一缓存条目");
+}
+
+#[test]
 fn test_cache_key_vary_headers() {
     let config = ResponseCacheConfig {
         default_ttl_secs: 60,
