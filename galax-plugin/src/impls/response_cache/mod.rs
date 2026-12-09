@@ -1,4 +1,5 @@
 mod config;
+mod key;
 
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
@@ -13,6 +14,7 @@ use config::{
     build_bounded_cache, is_not_modified_since, matches_if_none_match, parse_cache_control,
     shared_response_cache, should_bypass_cache,
 };
+pub use key::ResponseCacheKey;
 use mini_moka::sync::Cache;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -33,7 +35,7 @@ struct ResponseCacheRuntime {
 
 /// HTTP 响应缓存插件：对可缓存的请求在网关层缓存响应，短路返回以极大降低后端压力与延迟。
 pub struct ResponseCachePlugin {
-    cache: Cache<String, Arc<CacheEntry>>,
+    cache: Cache<ResponseCacheKey, Arc<CacheEntry>>,
     runtime: ArcSwap<ResponseCacheRuntime>,
     max_memory_bytes: u64,
     max_entries: usize,
@@ -97,45 +99,21 @@ impl ResponseCachePlugin {
         path: &str,
         query: Option<&str>,
         headers: Option<&http::HeaderMap>,
-    ) -> String {
+    ) -> ResponseCacheKey {
         let runtime = self.runtime.load();
-        let host_part = host.map(|h| h.to_ascii_lowercase()).unwrap_or_default();
-        let method_upper = method.to_uppercase();
+        ResponseCacheKey::build(&runtime, host, method, path, query, headers, false)
+    }
 
-        let mut header_part = String::new();
-        if !runtime.vary_headers.is_empty() {
-            if let Some(hdrs) = headers {
-                let mut pairs = Vec::new();
-                for h_name in &runtime.vary_headers {
-                    let vals: Vec<&str> = hdrs
-                        .get_all(h_name.as_str())
-                        .iter()
-                        .filter_map(|v| v.to_str().ok())
-                        .collect();
-                    if !vals.is_empty() {
-                        pairs.push(format!("{}={}", h_name, vals.join(",")));
-                    }
-                }
-                if !pairs.is_empty() {
-                    header_part = format!("#{}", pairs.join("&"));
-                }
-            }
-        }
-
-        let q = match query {
-            Some(q) if runtime.vary_query && !q.is_empty() => q,
-            _ => return format!("{}:{}:{}{}", host_part, method_upper, path, header_part),
-        };
-        let mut pairs: Vec<&str> = q.split('&').filter(|p| !p.is_empty()).collect();
-        if pairs.is_empty() {
-            return format!("{}:{}:{}{}", host_part, method_upper, path, header_part);
-        }
-        pairs.sort_unstable();
-        let sorted_query = pairs.join("&");
-        format!(
-            "{}:{}:{}{}?{}",
-            host_part, method_upper, path, header_part, sorted_query
-        )
+    fn build_scoped_cache_key(
+        &self,
+        host: Option<&str>,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        headers: Option<&http::HeaderMap>,
+    ) -> ResponseCacheKey {
+        let runtime = self.runtime.load();
+        ResponseCacheKey::build(&runtime, host, method, path, query, headers, true)
     }
 
     /// 解析上游 Cache-Control 确定 TTL 与是否允许缓存 (RFC 7234)
@@ -211,9 +189,8 @@ impl GatewayPlugin for ResponseCachePlugin {
                 .or_else(|| req_header.uri.host());
             let path = req_header.uri.path();
             let query = req_header.uri.query();
-            let raw_key =
-                self.build_cache_key(host, method, path, query, Some(&req_header.headers));
-            let cache_key = format!("[{}]{}", runtime.namespace, raw_key);
+            let cache_key =
+                self.build_scoped_cache_key(host, method, path, query, Some(&req_header.headers));
             let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION)
                 || req_header.headers.contains_key(http::header::COOKIE)
                 || ctx.has_auth_credentials

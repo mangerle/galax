@@ -5,6 +5,8 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::ResponseCacheKey;
+
 fn default_300() -> u64 {
     300
 }
@@ -76,7 +78,7 @@ pub struct CacheEntry {
 
 /// 待写入缓存的请求中间状态
 pub(super) struct PendingCacheState {
-    pub(super) cache_key: String,
+    pub(super) cache_key: ResponseCacheKey,
     pub(super) status: u16,
     pub(super) headers: Arc<[(http::header::HeaderName, http::header::HeaderValue)]>,
     pub(super) etag: Option<String>,
@@ -94,13 +96,13 @@ pub(super) const SHARED_CACHE_DEFAULT_ENTRIES: usize = 10000;
 
 /// 全局共享响应缓存池，避免多路由各自独立分配 512MB 叠加导致 OOM，
 /// 同时使热更新重建插件实例时已缓存响应不被瞬间清空而引发穿透雪崩。
-static SHARED_RESPONSE_CACHE: std::sync::OnceLock<Cache<String, Arc<CacheEntry>>> =
+static SHARED_RESPONSE_CACHE: std::sync::OnceLock<Cache<ResponseCacheKey, Arc<CacheEntry>>> =
     std::sync::OnceLock::new();
 
 pub(super) fn build_bounded_cache(
     max_mem: u64,
     max_entries: usize,
-) -> Cache<String, Arc<CacheEntry>> {
+) -> Cache<ResponseCacheKey, Arc<CacheEntry>> {
     let effective_mem = max_mem.max(1);
     // 通过将单条目最低权重设为 ceil(effective_mem / max_entries)，
     // 使单一 max_capacity 同时强制满足内存上限与条目数上限。
@@ -126,7 +128,7 @@ pub(super) fn build_bounded_cache(
         .build()
 }
 
-pub(super) fn shared_response_cache() -> &'static Cache<String, Arc<CacheEntry>> {
+pub(super) fn shared_response_cache() -> &'static Cache<ResponseCacheKey, Arc<CacheEntry>> {
     SHARED_RESPONSE_CACHE.get_or_init(|| {
         build_bounded_cache(SHARED_CACHE_DEFAULT_BYTES, SHARED_CACHE_DEFAULT_ENTRIES)
     })

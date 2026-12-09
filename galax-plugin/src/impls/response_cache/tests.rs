@@ -62,7 +62,7 @@ fn test_cache_key_generation_and_sorting() {
         None,
     );
     assert_eq!(key1, key2);
-    assert_eq!(key1, "example.com:GET:/api/items?limit=10&page=1");
+    assert_eq!(key1.as_str(), "example.com:GET:/api/items?limit=10&page=1");
     assert_ne!(key1, key3);
 }
 
@@ -106,14 +106,14 @@ fn test_cache_key_vary_headers() {
         plugin.build_cache_key(Some("example.com"), "GET", "/api/user/info", None, None);
 
     assert_eq!(
-        key_alice,
+        key_alice.as_str(),
         "example.com:GET:/api/user/info#x-user=alice&x-tenant-id=100"
     );
     assert_eq!(
-        key_bob,
+        key_bob.as_str(),
         "example.com:GET:/api/user/info#x-user=bob&x-tenant-id=100"
     );
-    assert_eq!(key_no_user, "example.com:GET:/api/user/info");
+    assert_eq!(key_no_user.as_str(), "example.com:GET:/api/user/info");
     assert_ne!(
         key_alice, key_bob,
         "不同用户 Header 必须生成不同的 Cache Key"
@@ -206,7 +206,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
     // 1. 未配置的 Vary 维度 (如 Vary: Accept-Language) 触发 Fail-Closed 拒绝缓存
     let mut ctx = PluginCtx::default();
     ctx.set_state(PendingCacheState {
-        cache_key: "k1".to_string(),
+        cache_key: "k1".into(),
         status: 200,
         headers: Arc::from([]),
         etag: None,
@@ -244,7 +244,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
     // 2. 已覆盖的 Vary 维度 (Vary: x-user) 与空值 (Vary: ) 允许缓存
     let mut ctx2 = PluginCtx::default();
     ctx2.set_state(PendingCacheState {
-        cache_key: "k2".to_string(),
+        cache_key: "k2".into(),
         status: 200,
         headers: Arc::from([]),
         etag: None,
@@ -294,7 +294,7 @@ fn test_auth_cache_isolation_without_vary() {
 
     let mut ctx = PluginCtx::default();
     ctx.set_state(PendingCacheState {
-        cache_key: "auth_key".to_string(),
+        cache_key: "auth_key".into(),
         status: 200,
         headers: Arc::from([]),
         etag: None,
