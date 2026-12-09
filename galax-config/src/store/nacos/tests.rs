@@ -1,4 +1,3 @@
-
 use super::*;
 use galax_common::{Predicates, RouteDefinition, RuntimeConfig};
 
