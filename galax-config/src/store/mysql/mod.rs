@@ -12,14 +12,15 @@
 mod tests;
 
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use sqlx::MySqlPool;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
-use tokio::sync::broadcast;
+use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -103,19 +104,17 @@ fn decode_snapshot(json_str: &str) -> Result<DynamicConfig> {
 pub struct MysqlConfigStore {
     pool: MySqlPool,
     event_tx: broadcast::Sender<ConfigNotification>,
-    poller_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    poller_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_token: CancellationToken,
     /// `subscribe()` 首轮全量建基线时暂存，供紧随其后的 `load_config()` 复用，避免启动期双倍查库。
-    initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
-    poller_started: OnceLock<()>,
+    initial_cache: Arc<Mutex<Option<DynamicConfig>>>,
+    poller_started: OnceCell<()>,
 }
 
 impl Drop for MysqlConfigStore {
     fn drop(&mut self) {
         self.shutdown_token.cancel();
-        if let Ok(mut guard) = self.poller_task.lock()
-            && let Some(handle) = guard.take()
-        {
+        if let Some(handle) = self.poller_task.lock().take() {
             handle.abort();
         }
     }
@@ -149,10 +148,10 @@ impl MysqlConfigStore {
         Ok(Self {
             pool,
             event_tx,
-            poller_task: std::sync::Mutex::new(None),
+            poller_task: Mutex::new(None),
             shutdown_token: CancellationToken::new(),
-            initial_cache: Arc::new(parking_lot::Mutex::new(None)),
-            poller_started: OnceLock::new(),
+            initial_cache: Arc::new(Mutex::new(None)),
+            poller_started: OnceCell::new(),
         })
     }
 
@@ -184,35 +183,36 @@ impl MysqlConfigStore {
         }
     }
 
-    /// 首次调用 `subscribe` 时惰性启动单实例版本轮询协程。
+    /// 首次调用 `subscribe` 时惰性启动单实例版本轮询协程（通过 `OnceCell` 保证并发调用等待基线与协程均就绪）。
     async fn ensure_poller_started(&self) {
-        if self.poller_started.set(()).is_err() {
-            return;
-        }
-        let initial_state =
-            match with_query_timeout("MySQL poller 初始基线", Self::fetch_snapshot(&self.pool))
+        self.poller_started
+            .get_or_init(|| async move {
+                let initial_state = match with_query_timeout(
+                    "MySQL poller 初始基线",
+                    Self::fetch_snapshot(&self.pool),
+                )
                 .await
-            {
-                Ok(Some((ver, cfg))) => {
-                    *self.initial_cache.lock() = Some(cfg.clone());
-                    (ver, Some(Arc::new(cfg)))
-                }
-                Ok(None) => (0, Some(Arc::new(DynamicConfig::default()))),
-                Err(e) => {
-                    log::warn!("MySQL poller 初始基线加载失败，首轮变更将全量重载: {:?}", e);
-                    (-1, None)
-                }
-            };
+                {
+                    Ok(Some((ver, cfg))) => {
+                        *self.initial_cache.lock() = Some(cfg.clone());
+                        (ver, Some(Arc::new(cfg)))
+                    }
+                    Ok(None) => (0, Some(Arc::new(DynamicConfig::default()))),
+                    Err(e) => {
+                        log::warn!("MySQL poller 初始基线加载失败，首轮变更将全量重载: {:?}", e);
+                        (-1, None)
+                    }
+                };
 
-        let pool = self.pool.clone();
-        let event_tx = self.event_tx.clone();
-        let token = self.shutdown_token.clone();
-        let handle = tokio::spawn(async move {
-            run_poller_loop(pool, event_tx, token, initial_state).await;
-        });
-        if let Ok(mut guard) = self.poller_task.lock() {
-            *guard = Some(handle);
-        }
+                let pool = self.pool.clone();
+                let event_tx = self.event_tx.clone();
+                let token = self.shutdown_token.clone();
+                let handle = tokio::spawn(async move {
+                    run_poller_loop(pool, event_tx, token, initial_state).await;
+                });
+                *self.poller_task.lock() = Some(handle);
+            })
+            .await;
     }
 }
 
