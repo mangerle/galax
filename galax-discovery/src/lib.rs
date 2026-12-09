@@ -13,7 +13,7 @@ pub use builder::build_discovery_client_from_config;
 pub use client::{DiscoveryClient, InstanceSnapshot};
 pub use composite::CompositeDiscoveryClient;
 pub use dns_impl::{DnsDiscoveryClient, DnsDiscoveryParams};
-pub use error::DiscoveryError;
+pub use error::{DiscoveryError, DiscoveryResult};
 pub use eureka::{EurekaDiscoveryClient, EurekaDiscoveryParams};
 pub use galax_common::ServiceInstance;
 pub use nacos_impl::{NacosDiscoveryClient, NacosDiscoveryParams, build_nacos_client_props};

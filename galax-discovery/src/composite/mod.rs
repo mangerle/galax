@@ -9,7 +9,7 @@ pub(crate) use retry::*;
 pub(crate) use subscription::*;
 
 use crate::client::{DiscoveryClient, InstanceSnapshot};
-use anyhow::Result;
+use crate::{DiscoveryError, DiscoveryResult};
 use arc_swap::ArcSwap;
 use futures::future::join_all;
 use parking_lot::Mutex;
@@ -191,7 +191,7 @@ impl CompositeDiscoveryClient {
     }
 
     /// 按子客户端粒度并发拉取服务名列表（容错隔离）。
-    pub async fn get_services_by_source(&self) -> Vec<(String, Result<Vec<String>>)> {
+    pub async fn get_services_by_source(&self) -> Vec<(String, DiscoveryResult<Vec<String>>)> {
         let clients = self.clients.load_full();
         Self::fanout_with_timeout(&clients, |c| async move { c.get_services().await })
             .await
@@ -204,10 +204,10 @@ impl CompositeDiscoveryClient {
     async fn fanout_with_timeout<T, F, Fut>(
         clients: &[Arc<dyn DiscoveryClient>],
         op: F,
-    ) -> Vec<(Arc<dyn DiscoveryClient>, Result<T>)>
+    ) -> Vec<(Arc<dyn DiscoveryClient>, DiscoveryResult<T>)>
     where
         F: Fn(Arc<dyn DiscoveryClient>) -> Fut,
-        Fut: Future<Output = Result<T>>,
+        Fut: Future<Output = DiscoveryResult<T>>,
     {
         if clients.is_empty() {
             return Vec::new();
@@ -217,7 +217,11 @@ impl CompositeDiscoveryClient {
             async move {
                 let outcome = match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, fut).await {
                     Ok(res) => res,
-                    Err(_) => Err(anyhow::anyhow!("操作超时({:?})", INSTANCE_FETCH_TIMEOUT)),
+                    Err(_) => Err(DiscoveryError::OperationFailed {
+                        source_id: client.client_id().to_string(),
+                        operation: "执行发现操作".to_string(),
+                        details: format!("操作超时({:?})", INSTANCE_FETCH_TIMEOUT),
+                    }),
                 };
                 (client, outcome)
             }

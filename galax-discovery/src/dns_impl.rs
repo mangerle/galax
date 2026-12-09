@@ -1,7 +1,8 @@
-use crate::ServiceInstance;
+use anyhow::Result;
+
 use crate::client::{DiscoveryClient, InstanceSnapshot};
 use crate::hub::WatchHub;
-use anyhow::Result;
+use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use galax_common::IpVersion;
@@ -283,7 +284,7 @@ impl DiscoveryClient for DnsDiscoveryClient {
     }
 
     /// 优雅释放:取消停机令牌并终止后台 DNS 解析任务。
-    async fn dispose(&self) -> Result<()> {
+    async fn dispose(&self) -> DiscoveryResult<()> {
         self.shutdown_token.cancel();
         self.hub.clear();
         let handle = self.task_handle.lock().take();
@@ -299,7 +300,7 @@ impl DiscoveryClient for DnsDiscoveryClient {
         Ok(())
     }
 
-    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
+    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         // 仅匹配本源的服务名,其他服务名返回空(与 Static 未知服务返回空一致)
         if service_name == self.service_name {
             Ok(self.instances.load_full().as_ref().clone())
@@ -308,7 +309,7 @@ impl DiscoveryClient for DnsDiscoveryClient {
         }
     }
 
-    async fn get_services(&self) -> Result<Vec<String>> {
+    async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
         Ok(vec![self.service_name.clone()])
     }
 
@@ -316,14 +317,19 @@ impl DiscoveryClient for DnsDiscoveryClient {
         service_name == self.service_name
     }
 
-    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+    async fn watch_service(
+        &self,
+        service_name: &str,
+    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         if service_name != self.service_name {
-            return Err(anyhow::anyhow!(
-                "DNS 源 [id={}] 仅服务 [service={}],拒绝服务名 [{}] 的订阅",
-                self.id,
-                self.service_name,
-                service_name
-            ));
+            return Err(DiscoveryError::OperationFailed {
+                source_id: self.id.clone(),
+                operation: "订阅服务".to_string(),
+                details: format!(
+                    "DNS 源仅服务 [service={}],拒绝服务名 [{}] 的订阅",
+                    self.service_name, service_name
+                ),
+            });
         }
         let initial: InstanceSnapshot = self
             .instances
@@ -336,7 +342,7 @@ impl DiscoveryClient for DnsDiscoveryClient {
         Ok(self.hub.watch(service_name, initial))
     }
 
-    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+    async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
         if service_name == self.service_name {
             self.hub.unwatch(service_name);
         }

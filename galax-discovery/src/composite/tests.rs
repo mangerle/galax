@@ -1,7 +1,6 @@
 use super::*;
-use crate::ServiceInstance;
 use crate::client::{DiscoveryClient, InstanceSnapshot};
-use anyhow::Result;
+use crate::{DiscoveryError, DiscoveryResult as Result, ServiceInstance};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -56,7 +55,11 @@ impl DiscoveryClient for MockDiscoveryClient {
     async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
         match &self.instances {
             Ok(insts) => Ok(insts.clone()),
-            Err(e) => Err(anyhow::anyhow!("{}", e)),
+            Err(e) => Err(DiscoveryError::from_anyhow(
+                "mock",
+                "获取实例",
+                anyhow::anyhow!("{}", e),
+            )),
         }
     }
 
@@ -109,7 +112,11 @@ async fn test_composite_discovery_partial_failure() {
     let client2 = Arc::new(MockDiscoveryClient {
         id: "n1".to_string(),
         name: "Nacos".to_string(),
-        instances: Err(anyhow::anyhow!("Nacos connection failed")),
+        instances: Err(DiscoveryError::from_anyhow(
+            "n1",
+            "获取实例",
+            anyhow::anyhow!("Nacos connection failed"),
+        )),
         supported: None,
         disposed: Arc::new(AtomicBool::new(false)),
         watched_services: Arc::new(Mutex::new(Vec::new())),
@@ -142,7 +149,11 @@ impl DiscoveryClient for MockServicesFailureClient {
 
     async fn get_services(&self) -> Result<Vec<String>> {
         if self.fail_services {
-            Err(anyhow::anyhow!("nacos down"))
+            Err(DiscoveryError::from_anyhow(
+                self.id.clone(),
+                "获取实例",
+                anyhow::anyhow!("nacos down"),
+            ))
         } else {
             Ok(vec!["svc-a".to_string(), "svc-b".to_string()])
         }
@@ -177,10 +188,7 @@ async fn test_get_services_any_client_failure_returns_err() {
         format!("{err}").contains("n1"),
         "错误信息应指明失败的源 id,实际: {err}"
     );
-    assert!(matches!(
-        err.downcast_ref::<crate::DiscoveryError>(),
-        Some(crate::DiscoveryError::ServicesFailed { .. })
-    ));
+    assert!(matches!(err, DiscoveryError::ServicesFailed { .. }));
 }
 
 #[tokio::test]
@@ -188,7 +196,11 @@ async fn test_composite_discovery_all_failure() {
     let client1 = Arc::new(MockDiscoveryClient {
         id: "s1".to_string(),
         name: "Static".to_string(),
-        instances: Err(anyhow::anyhow!("Static config error")),
+        instances: Err(DiscoveryError::from_anyhow(
+            "s1",
+            "获取实例",
+            anyhow::anyhow!("Static config error"),
+        )),
         supported: None,
         disposed: Arc::new(AtomicBool::new(false)),
         watched_services: Arc::new(Mutex::new(Vec::new())),
@@ -196,7 +208,11 @@ async fn test_composite_discovery_all_failure() {
     let client2 = Arc::new(MockDiscoveryClient {
         id: "n1".to_string(),
         name: "Nacos".to_string(),
-        instances: Err(anyhow::anyhow!("Nacos timeout")),
+        instances: Err(DiscoveryError::from_anyhow(
+            "n1",
+            "获取实例",
+            anyhow::anyhow!("Nacos timeout"),
+        )),
         supported: None,
         disposed: Arc::new(AtomicBool::new(false)),
         watched_services: Arc::new(Mutex::new(Vec::new())),
@@ -207,7 +223,7 @@ async fn test_composite_discovery_all_failure() {
         .get_instances("test")
         .await
         .expect_err("所有子源失败应返回聚合错误");
-    assert!(err.downcast_ref::<crate::DiscoveryError>().is_some());
+    assert!(matches!(err, DiscoveryError::AllInstancesFailed { .. }));
     let err_msg = format!("{err:?}");
     assert!(err_msg.contains("Static config error"));
     assert!(err_msg.contains("Nacos timeout"));
@@ -231,7 +247,11 @@ impl DiscoveryClient for FlakyFetchClient {
 
     async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
         if self.fail_first.fetch_add(1, Ordering::Relaxed) == 0 {
-            return Err(anyhow::anyhow!("Nacos 暂不可达"));
+            return Err(DiscoveryError::from_anyhow(
+                self.id.clone(),
+                "获取实例",
+                anyhow::anyhow!("Nacos 暂不可达"),
+            ));
         }
         Ok(self.instances.clone())
     }
@@ -573,7 +593,11 @@ impl DiscoveryClient for AlwaysFailApplicableClient {
     }
 
     async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
-        Err(anyhow::anyhow!("fetch failed"))
+        Err(DiscoveryError::from_anyhow(
+            "fetch",
+            "获取实例",
+            anyhow::anyhow!("fetch failed"),
+        ))
     }
 
     async fn get_services(&self) -> Result<Vec<String>> {
@@ -584,7 +608,11 @@ impl DiscoveryClient for AlwaysFailApplicableClient {
         &self,
         _service_name: &str,
     ) -> Result<watch::Receiver<InstanceSnapshot>> {
-        Err(anyhow::anyhow!("watch failed"))
+        Err(DiscoveryError::from_anyhow(
+            "watch",
+            "订阅服务",
+            anyhow::anyhow!("watch failed"),
+        ))
     }
 }
 

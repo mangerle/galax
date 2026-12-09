@@ -1,5 +1,5 @@
-use crate::ServiceInstance;
 use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 use anyhow::Result;
 use async_trait::async_trait;
 use nacos_sdk::api::naming::{
@@ -178,7 +178,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
     }
 
     /// 优雅释放:逐一 unsubscribe 已注册的服务监听,断开 Nacos 长连接侧的推送。
-    async fn dispose(&self) -> Result<()> {
+    async fn dispose(&self) -> DiscoveryResult<()> {
         self.cleanup_tasks.lock().abort_all();
         let subscribed = mem::take(&mut *self.subscribed.lock());
         if subscribed.is_empty() {
@@ -230,7 +230,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
         Ok(())
     }
 
-    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
+    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         // 调用官方 SDK 的 select_instances 查询 healthy_only = true 的节点。
         // 与其他全部 SDK 调用一致包 NACOS_OP_TIMEOUT:SDK 内部 gRPC 连接重试
         // 无超时上限(见文件头注释),旧实现此处遗漏——作为独立客户端 API
@@ -247,8 +247,20 @@ impl DiscoveryClient for NacosDiscoveryClient {
             ),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("Nacos 拉取实例超时(5s)"))?
-        .map_err(|e| anyhow::anyhow!("Nacos 拉取实例失败: {:?}", e))?;
+        .map_err(|_| {
+            DiscoveryError::from_anyhow(
+                self.id.clone(),
+                "拉取实例",
+                anyhow::anyhow!("Nacos 拉取实例超时(5s)"),
+            )
+        })?
+        .map_err(|e| {
+            DiscoveryError::from_anyhow(
+                self.id.clone(),
+                "拉取实例",
+                anyhow::anyhow!("Nacos 拉取实例失败: {:?}", e),
+            )
+        })?;
 
         // 与推送回调(NacosListener::event)同一过滤口径:enabled + healthy。
         // select_instances 的 healthy_only 参数依赖 SDK 侧语义,显式过滤保证
@@ -263,7 +275,7 @@ impl DiscoveryClient for NacosDiscoveryClient {
         Ok(res)
     }
 
-    async fn get_services(&self) -> Result<Vec<String>> {
+    async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
         // 调用官方 SDK 的 get_service_list 分页拉取当前组的所有微服务列表:
         // 每页最多 1000 条,返回条数不足一页即视为已拉完(总数恰为 1000 的整数倍时
         // 会多拉一页空页,以此保证不漏服务)。
@@ -281,12 +293,22 @@ impl DiscoveryClient for NacosDiscoveryClient {
             )
             .await
             .map_err(|_| {
-                anyhow::anyhow!(
-                    "Nacos 拉取服务列表超时({:?}),服务端不可达",
-                    NACOS_OP_TIMEOUT
+                DiscoveryError::from_anyhow(
+                    self.id.clone(),
+                    "拉取服务列表",
+                    anyhow::anyhow!(
+                        "Nacos 拉取服务列表超时({:?}),服务端不可达",
+                        NACOS_OP_TIMEOUT
+                    ),
                 )
             })?
-            .map_err(|e| anyhow::anyhow!("Nacos 拉取服务列表失败: {:?}", e))?;
+            .map_err(|e| {
+                DiscoveryError::from_anyhow(
+                    self.id.clone(),
+                    "拉取服务列表",
+                    anyhow::anyhow!("Nacos 拉取服务列表失败: {:?}", e),
+                )
+            })?;
             let names = list.0;
             all.extend(names.iter().cloned());
             if names.len() < PAGE_SIZE as usize {
@@ -297,7 +319,10 @@ impl DiscoveryClient for NacosDiscoveryClient {
         Ok(all)
     }
 
-    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+    async fn watch_service(
+        &self,
+        service_name: &str,
+    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         if let Some(cell) = self.subscribed.lock().get(service_name).cloned()
             && let Some(entry) = cell.get()
         {
@@ -370,12 +395,12 @@ impl DiscoveryClient for NacosDiscoveryClient {
                 {
                     map.remove(service_name);
                 }
-                Err(e)
+                Err(DiscoveryError::from_anyhow(self.id.clone(), "订阅服务", e))
             }
         }
     }
 
-    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+    async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
         let removed = {
             let mut map = self.subscribed.lock();
             let should_remove = map

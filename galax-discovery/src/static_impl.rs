@@ -1,14 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tokio::sync::watch;
 
-use crate::ServiceInstance;
 use crate::client::{DiscoveryClient, InstanceSnapshot};
 use crate::hub::WatchHub;
+use crate::{DiscoveryResult, ServiceInstance};
 
 /// 本地静态服务发现客户端。从静态配置中获取实例。
 pub struct StaticDiscoveryClient {
@@ -60,28 +59,31 @@ impl DiscoveryClient for StaticDiscoveryClient {
         &self.id
     }
 
-    async fn dispose(&self) -> Result<()> {
+    async fn dispose(&self) -> DiscoveryResult<()> {
         self.hub.clear();
         Ok(())
     }
 
-    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
+    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         let map = self.instances.load();
         Ok(map.get(service_name).cloned().unwrap_or_default())
     }
 
-    async fn get_services(&self) -> Result<Vec<String>> {
+    async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
         let map = self.instances.load();
         Ok(map.keys().cloned().collect())
     }
 
-    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+    async fn watch_service(
+        &self,
+        service_name: &str,
+    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         let map = self.instances.load();
         let initial = Self::snapshot_for(&map, service_name);
         Ok(self.hub.watch(service_name, initial))
     }
 
-    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+    async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
         self.hub.unwatch(service_name);
         Ok(())
     }

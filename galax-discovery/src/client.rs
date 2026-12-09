@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
-use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::watch;
 
-use crate::ServiceInstance;
+use crate::{DiscoveryResult, ServiceInstance};
 
 /// 不可变服务实例快照：全链路通过引用计数共享，避免控制面逐层深拷贝 `ServiceInstance`。
 pub type InstanceSnapshot = Arc<[Arc<ServiceInstance>]>;
@@ -25,18 +24,18 @@ pub trait DiscoveryClient: Send + Sync {
     fn client_id(&self) -> &str;
 
     /// 优雅释放资源（断开长连接、注销远端订阅等），运行期从复合源移除或停机时调用。
-    async fn dispose(&self) -> Result<()> {
+    async fn dispose(&self) -> DiscoveryResult<()> {
         Ok(())
     }
 
     /// 获取指定服务的可用物理实例列表。
-    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>>;
+    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>>;
 
     /// 获取注册中心上所有微服务的名称列表。
-    async fn get_services(&self) -> Result<Vec<String>>;
+    async fn get_services(&self) -> DiscoveryResult<Vec<String>>;
 
     /// 获取所有微服务名称及其来源类型（服务名 -> 来源客户端名称）。
-    async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
+    async fn get_services_with_source(&self) -> DiscoveryResult<Vec<(String, String)>> {
         let services = self.get_services().await?;
         let name = self.client_name().to_string();
         Ok(services.into_iter().map(|s| (s, name.clone())).collect())
@@ -52,7 +51,10 @@ pub trait DiscoveryClient: Send + Sync {
     /// 订阅指定服务的实例快照变更流。
     ///
     /// 返回的 `watch::Receiver` 内已预置最新初始快照，调用方通过 `rx.changed().await` 接收后续增量推送。
-    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+    async fn watch_service(
+        &self,
+        service_name: &str,
+    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         let initial: InstanceSnapshot = self
             .get_instances(service_name)
             .await?
@@ -65,7 +67,7 @@ pub trait DiscoveryClient: Send + Sync {
     }
 
     /// 取消对指定服务的变更订阅（当下游接收端全部释放后调用，用于回收远程监听资源）。
-    async fn unwatch_service(&self, _service_name: &str) -> Result<()> {
+    async fn unwatch_service(&self, _service_name: &str) -> DiscoveryResult<()> {
         Ok(())
     }
 }
@@ -78,25 +80,28 @@ impl<T: DiscoveryClient + ?Sized> DiscoveryClient for Arc<T> {
     fn client_id(&self) -> &str {
         (**self).client_id()
     }
-    async fn dispose(&self) -> Result<()> {
+    async fn dispose(&self) -> DiscoveryResult<()> {
         (**self).dispose().await
     }
-    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
+    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         (**self).get_instances(service_name).await
     }
-    async fn get_services(&self) -> Result<Vec<String>> {
+    async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
         (**self).get_services().await
     }
-    async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
+    async fn get_services_with_source(&self) -> DiscoveryResult<Vec<(String, String)>> {
         (**self).get_services_with_source().await
     }
     fn supports_service(&self, service_name: &str) -> bool {
         (**self).supports_service(service_name)
     }
-    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+    async fn watch_service(
+        &self,
+        service_name: &str,
+    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         (**self).watch_service(service_name).await
     }
-    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+    async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
         (**self).unwatch_service(service_name).await
     }
 }

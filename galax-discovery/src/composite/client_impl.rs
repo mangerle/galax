@@ -1,8 +1,7 @@
 use super::{CompositeDiscoveryClient, ServiceWatchEntry};
-use crate::DiscoveryError;
 use crate::ServiceInstance;
 use crate::client::{DiscoveryClient, InstanceSnapshot};
-use anyhow::Result;
+use crate::{DiscoveryError, DiscoveryResult};
 use async_trait::async_trait;
 use futures::future::join_all;
 use std::collections::HashSet;
@@ -20,7 +19,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         "composite"
     }
 
-    async fn dispose(&self) -> Result<()> {
+    async fn dispose(&self) -> DiscoveryResult<()> {
         self.shutdown_token.cancel();
         self.retry_tasks.lock().abort_all();
 
@@ -51,7 +50,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         Ok(())
     }
 
-    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
+    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         let clients = self.clients.load_full();
         if clients.is_empty() {
             return Ok(Vec::new());
@@ -87,13 +86,12 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         if success_count == 0 {
             return Err(DiscoveryError::AllInstancesFailed {
                 details: errors.join("; "),
-            }
-            .into());
+            });
         }
         Ok(all_instances)
     }
 
-    async fn get_services(&self) -> Result<Vec<String>> {
+    async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
         let clients = self.clients.load_full();
         let results =
             Self::fanout_with_timeout(&clients, |c| async move { c.get_services().await }).await;
@@ -111,13 +109,12 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         if !errors.is_empty() {
             return Err(DiscoveryError::ServicesFailed {
                 details: errors.join("; "),
-            }
-            .into());
+            });
         }
         Ok(all_services.into_iter().collect())
     }
 
-    async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
+    async fn get_services_with_source(&self) -> DiscoveryResult<Vec<(String, String)>> {
         let clients = self.clients.load_full();
         let results =
             Self::fanout_with_timeout(&clients, |c| async move { c.get_services().await }).await;
@@ -137,7 +134,10 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         Ok(result)
     }
 
-    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+    async fn watch_service(
+        &self,
+        service_name: &str,
+    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         if let Some(cell) = self.subscriptions.lock().get(service_name).cloned()
             && let Some(entry) = cell.get()
         {
@@ -222,12 +222,16 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                 {
                     map.remove(service_name);
                 }
-                Err(e)
+                Err(DiscoveryError::from_anyhow(
+                    "composite",
+                    format!("监听服务 [{service_name}]"),
+                    e,
+                ))
             }
         }
     }
 
-    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+    async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
         let removed_entry = {
             let mut map = self.subscriptions.lock();
             let should_remove = map

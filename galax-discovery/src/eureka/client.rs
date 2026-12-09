@@ -1,8 +1,7 @@
 use super::model::{EurekaResponseRoot, FetchAppsResult, InstanceFingerprint, metadata_signature};
-use crate::ServiceInstance;
 use crate::client::{DiscoveryClient, InstanceSnapshot};
 use crate::hub::WatchHub;
-use anyhow::Result;
+use crate::{DiscoveryResult, ServiceInstance};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -384,7 +383,7 @@ impl DiscoveryClient for EurekaDiscoveryClient {
         &self.id
     }
 
-    async fn dispose(&self) -> Result<()> {
+    async fn dispose(&self) -> DiscoveryResult<()> {
         self.shutdown_token.cancel();
         self.hub.clear();
         let mut handle = self.task_handle.lock();
@@ -394,18 +393,21 @@ impl DiscoveryClient for EurekaDiscoveryClient {
         Ok(())
     }
 
-    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
+    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         let cache = self.instances_cache.load();
         let lower = service_name.to_lowercase();
         Ok(cache.get(&lower).cloned().unwrap_or_default())
     }
 
-    async fn get_services(&self) -> Result<Vec<String>> {
+    async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
         let cache = self.instances_cache.load();
         Ok(cache.keys().cloned().collect())
     }
 
-    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+    async fn watch_service(
+        &self,
+        service_name: &str,
+    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         let lower = service_name.to_lowercase();
         let initial: InstanceSnapshot = self
             .instances_cache
@@ -423,7 +425,7 @@ impl DiscoveryClient for EurekaDiscoveryClient {
         Ok(self.hub.watch(&lower, initial))
     }
 
-    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+    async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
         self.hub.unwatch(&service_name.to_lowercase());
         Ok(())
     }

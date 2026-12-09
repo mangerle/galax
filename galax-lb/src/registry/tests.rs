@@ -1,5 +1,5 @@
 use super::*;
-use galax_discovery::CompositeDiscoveryClient;
+use galax_discovery::{CompositeDiscoveryClient, DiscoveryError, DiscoveryResult};
 use std::collections::HashMap as StdHashMap;
 
 fn svc_inst(id: &str) -> galax_discovery::ServiceInstance {
@@ -35,7 +35,7 @@ impl DiscoveryClient for FlakyDiscoveryClient {
         _service_name: &'life1 str,
     ) -> std::pin::Pin<
         Box<
-            dyn Future<Output = Result<Vec<galax_discovery::ServiceInstance>>>
+            dyn Future<Output = DiscoveryResult<Vec<galax_discovery::ServiceInstance>>>
                 + Send
                 + 'async_trait,
         >,
@@ -51,7 +51,11 @@ impl DiscoveryClient for FlakyDiscoveryClient {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 == 0
             {
-                return Err(anyhow::anyhow!("Nacos 暂不可达"));
+                return Err(DiscoveryError::from_anyhow(
+                    "flaky",
+                    "获取实例",
+                    anyhow::anyhow!("Nacos 暂不可达"),
+                ));
             }
             Ok(self.instances.clone())
         })
@@ -59,7 +63,7 @@ impl DiscoveryClient for FlakyDiscoveryClient {
 
     fn get_services<'life0, 'async_trait>(
         &'life0 self,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + 'async_trait>>
+    ) -> std::pin::Pin<Box<dyn Future<Output = DiscoveryResult<Vec<String>>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
