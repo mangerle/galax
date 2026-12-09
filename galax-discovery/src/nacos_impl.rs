@@ -50,6 +50,16 @@ type SubscribedEntry = Arc<NacosSubscription>;
 /// 调用会无限挂起,阻塞数据面懒加载与控制面事件循环(表现为删除源后后台仍持续重试)。
 const NACOS_OP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// NacosDiscoveryClient 构造参数。
+pub struct NacosDiscoveryParams {
+    pub id: String,
+    pub server_addr: String,
+    pub namespace: Option<String>,
+    pub group_name: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
 /// Nacos 服务发现客户端。
 pub struct NacosDiscoveryClient {
     /// 源唯一标识，对应 DiscoveryConfig 的 id
@@ -64,14 +74,15 @@ pub struct NacosDiscoveryClient {
 
 impl NacosDiscoveryClient {
     /// 异步初始化官方 Nacos Naming 客户端，支持用户名密码认证
-    pub async fn new(
-        id: String,
-        server_addr: String,
-        namespace: Option<String>,
-        group_name: Option<String>,
-        username: Option<String>,
-        password: Option<String>,
-    ) -> Result<Self> {
+    pub async fn new(params: NacosDiscoveryParams) -> Result<Self> {
+        let NacosDiscoveryParams {
+            id,
+            server_addr,
+            namespace,
+            group_name,
+            username,
+            password,
+        } = params;
         let (props, has_auth) =
             build_nacos_client_props(server_addr, namespace, username, password);
         let mut builder = NamingServiceBuilder::new(props);

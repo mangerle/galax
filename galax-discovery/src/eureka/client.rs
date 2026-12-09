@@ -43,14 +43,24 @@ impl Drop for EurekaDiscoveryClient {
     }
 }
 
+/// EurekaDiscoveryClient 构造参数。
+pub struct EurekaDiscoveryParams {
+    pub id: String,
+    pub service_urls: Vec<String>,
+    pub refresh_interval_secs: u64,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
 impl EurekaDiscoveryClient {
-    pub async fn new(
-        id: String,
-        service_urls: Vec<String>,
-        refresh_interval_secs: u64,
-        username: Option<String>,
-        password: Option<String>,
-    ) -> Self {
+    pub async fn new(params: EurekaDiscoveryParams) -> Self {
+        let EurekaDiscoveryParams {
+            id,
+            service_urls,
+            refresh_interval_secs,
+            username,
+            password,
+        } = params;
         let instances_cache = Arc::new(ArcSwap::from_pointee(HashMap::new()));
         let hub = Arc::new(WatchHub::new());
         let shutdown_token = CancellationToken::new();

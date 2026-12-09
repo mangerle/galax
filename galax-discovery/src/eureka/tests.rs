@@ -81,13 +81,13 @@ fn test_parse_eureka_single_instance_object() {
 
 #[tokio::test]
 async fn test_subscribe_immediate_initial_callback() {
-    let client = EurekaDiscoveryClient::new(
-        "test-eureka".to_string(),
-        vec!["http://127.0.0.1:8761/eureka".to_string()],
-        0,
-        None,
-        None,
-    )
+    let client = EurekaDiscoveryClient::new(crate::EurekaDiscoveryParams {
+        id: "test-eureka".to_string(),
+        service_urls: vec!["http://127.0.0.1:8761/eureka".to_string()],
+        refresh_interval_secs: 0,
+        username: None,
+        password: None,
+    })
     .await;
 
     let mut mock_map = HashMap::new();

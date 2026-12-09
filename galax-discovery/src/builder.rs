@@ -55,16 +55,16 @@ pub async fn build_discovery_client_from_config(
                     .unwrap_or(galax_common::nacos::DEFAULT_GROUP),
                 username.is_some()
             );
-            let client = NacosDiscoveryClient::new(
-                client_id,
-                server_addr.clone(),
-                namespace.clone(),
-                group.clone(),
-                username.clone(),
-                password
+            let client = NacosDiscoveryClient::new(crate::NacosDiscoveryParams {
+                id: client_id,
+                server_addr: server_addr.clone(),
+                namespace: namespace.clone(),
+                group_name: group.clone(),
+                username: username.clone(),
+                password: password
                     .as_ref()
                     .map(|value| value.expose_secret().to_string()),
-            )
+            })
             .await?;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
         }
@@ -110,15 +110,15 @@ pub async fn build_discovery_client_from_config(
                 refresh_interval_secs,
                 username.is_some()
             );
-            let client = EurekaDiscoveryClient::new(
-                client_id,
-                service_urls.clone(),
-                *refresh_interval_secs,
-                username.clone(),
-                password
+            let client = EurekaDiscoveryClient::new(crate::EurekaDiscoveryParams {
+                id: client_id,
+                service_urls: service_urls.clone(),
+                refresh_interval_secs: *refresh_interval_secs,
+                username: username.clone(),
+                password: password
                     .as_ref()
                     .map(|value| value.expose_secret().to_string()),
-            )
+            })
             .await;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
         }
