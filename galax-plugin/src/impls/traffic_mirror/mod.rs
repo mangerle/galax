@@ -90,6 +90,16 @@ struct MirrorPendingState {
     shutdown: CancellationToken,
 }
 
+struct MirrorSendRequest {
+    shutdown: CancellationToken,
+    permit: OwnedSemaphorePermit,
+    timeout: Duration,
+    method: reqwest::Method,
+    target_url: String,
+    headers: HeaderMap,
+    body: Option<Bytes>,
+}
+
 /// 影子服务目标：支持静态 HTTP(S) 地址或服务发现 `lb://` / `lbs://` 服务名。
 #[derive(Debug, Clone)]
 enum MirrorTarget {
@@ -110,11 +120,14 @@ pub struct TrafficMirrorPlugin {
     shutdown: CancellationToken,
     /// 由构建上下文注入的负载均衡端点解析器，避免进程级全局单例串台。
     resolver: parking_lot::RwLock<Option<Arc<dyn ServiceEndpointResolver>>>,
+    /// 在途镜像请求任务集合，插件淘汰时统一取消与中止。
+    tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl Drop for TrafficMirrorPlugin {
     fn drop(&mut self) {
         self.shutdown.cancel();
+        self.tasks.lock().abort_all();
     }
 }
 
@@ -193,6 +206,7 @@ impl TrafficMirrorPlugin {
             strip_headers,
             shutdown: CancellationToken::new(),
             resolver: parking_lot::RwLock::new(None),
+            tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
         })
     }
 
@@ -246,20 +260,23 @@ impl TrafficMirrorPlugin {
     }
 
     /// 异步发送镜像请求（受 `CancellationToken` 生命周期约束，剥离冲突长度头）。
-    fn spawn_send(
-        shutdown: CancellationToken,
-        permit: OwnedSemaphorePermit,
-        timeout: Duration,
-        method: reqwest::Method,
-        target_url: String,
-        mut headers: HeaderMap,
-        body: Option<Bytes>,
-    ) {
+    fn spawn_send(&self, request: MirrorSendRequest) {
+        let MirrorSendRequest {
+            shutdown,
+            permit,
+            timeout,
+            method,
+            target_url,
+            mut headers,
+            body,
+        } = request;
         headers.remove(http::header::CONTENT_LENGTH);
         headers.remove(http::header::TRANSFER_ENCODING);
 
         let client = shared_mirror_client().clone();
-        tokio::spawn(async move {
+        let mut tasks = self.tasks.lock();
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
             let _permit = permit;
             let mut req = client
                 .request(method, &target_url)
@@ -358,15 +375,15 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 
             if !self.mirror_body || !has_potential_body {
                 // 无 body 或不镜像 body：直接 spawn 异步发送
-                Self::spawn_send(
-                    self.shutdown.clone(),
+                self.spawn_send(MirrorSendRequest {
+                    shutdown: self.shutdown.clone(),
                     permit,
-                    self.timeout,
+                    timeout: self.timeout,
                     method,
                     target_url,
                     headers,
-                    None,
-                );
+                    body: None,
+                });
             } else {
                 // 需要镜像 body：暂存上下文到 ctx，等待 request_body_filter_sync 收集数据
                 let state = MirrorPendingState {
@@ -413,15 +430,15 @@ impl GatewayPlugin for TrafficMirrorPlugin {
                 }
                 BufferResult::Completed(collected) => {
                     if let Some(st) = ctx.take_state::<MirrorPendingState>() {
-                        Self::spawn_send(
-                            st.shutdown,
-                            st.permit,
-                            st.timeout,
-                            st.method,
-                            st.target_url,
-                            st.headers,
-                            Some(collected),
-                        );
+                        self.spawn_send(MirrorSendRequest {
+                            shutdown: st.shutdown,
+                            permit: st.permit,
+                            timeout: st.timeout,
+                            method: st.method,
+                            target_url: st.target_url,
+                            headers: st.headers,
+                            body: Some(collected),
+                        });
                     }
                 }
             }
