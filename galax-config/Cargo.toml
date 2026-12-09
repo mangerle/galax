@@ -26,3 +26,4 @@ notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 parking_lot = { workspace = true }
 url = { workspace = true }
+prometheus = { workspace = true }

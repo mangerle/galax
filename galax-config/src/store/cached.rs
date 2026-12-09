@@ -1,9 +1,12 @@
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use prometheus::{IntCounter, IntGauge, register_int_counter, register_int_gauge};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -11,6 +14,66 @@ use tokio_util::sync::CancellationToken;
 use galax_common::DynamicConfig;
 
 use super::contracts::{ConfigModify, ConfigNotification, ConfigStore, diff_configs};
+
+/// 配置仓库外部变更重载失败累计次数。
+static CONFIG_STORE_RELOAD_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "galax_config_store_reload_failures_total",
+        "配置仓库外部变更重载失败累计次数"
+    )
+    .expect("注册 galax_config_store_reload_failures_total 指标失败")
+});
+
+/// 配置仓库外部变更重试累计次数。
+static CONFIG_STORE_RELOAD_RETRIES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "galax_config_store_reload_retries_total",
+        "配置仓库外部变更重载重试累计次数"
+    )
+    .expect("注册 galax_config_store_reload_retries_total 指标失败")
+});
+
+/// 配置仓库连续重载失败次数。
+static CONFIG_STORE_CONSECUTIVE_FAILURES: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "galax_config_store_consecutive_failures",
+        "配置仓库当前连续重载失败次数"
+    )
+    .expect("注册 galax_config_store_consecutive_failures 指标失败")
+});
+
+/// 配置仓库最近一次成功提交的 Unix 秒时间戳。
+static CONFIG_STORE_LAST_SUCCESS_TIMESTAMP: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "galax_config_store_last_success_timestamp_seconds",
+        "配置仓库最近一次成功提交的 Unix 秒时间戳"
+    )
+    .expect("注册 galax_config_store_last_success_timestamp_seconds 指标失败")
+});
+
+/// 尚未成功提交的外部变更。
+struct PendingReload {
+    /// 已知事件序号；落后恢复路径可能只有最新快照而没有事件序号。
+    sequence: Option<u64>,
+}
+
+fn next_retry_delay(current: Duration) -> Duration {
+    (current * 2).min(Duration::from_secs(30))
+}
+
+fn record_reload_failure() {
+    CONFIG_STORE_RELOAD_FAILURES.inc();
+    CONFIG_STORE_CONSECUTIVE_FAILURES.inc();
+}
+
+fn record_reload_success() {
+    CONFIG_STORE_CONSECUTIVE_FAILURES.set(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default();
+    CONFIG_STORE_LAST_SUCCESS_TIMESTAMP.set(now);
+}
 
 /// 配置仓库权威快照装饰器。
 ///
@@ -67,9 +130,35 @@ impl CachedConfigStore {
         let mut rx = backend_rx.resubscribe();
         let store = self.clone();
         let handle = tokio::spawn(async move {
+            let mut pending_reload: Option<PendingReload> = None;
+            let mut retry_delay = Duration::from_secs(1);
+
             loop {
                 let received = tokio::select! {
                     _ = store.shutdown_token.cancelled() => break,
+                    _ = tokio::time::sleep(retry_delay), if pending_reload.is_some() => {
+                        CONFIG_STORE_RELOAD_RETRIES.inc();
+                        let pending = pending_reload
+                            .as_ref()
+                            .and_then(|pending| pending.sequence);
+                        match store.reload_pending(pending).await {
+                            Ok(()) => {
+                                pending_reload = None;
+                                retry_delay = Duration::from_secs(1);
+                            }
+                            Err(e) => {
+                                record_reload_failure();
+                                retry_delay = next_retry_delay(retry_delay);
+                                log::warn!(
+                                    "配置仓库外部变更重试失败，继续保留旧快照并退避 [pending_sequence={:?}, next_retry={}s]: {:?}",
+                                    pending,
+                                    retry_delay.as_secs(),
+                                    e
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     received = rx.recv() => received,
                 };
                 match received {
@@ -78,21 +167,51 @@ impl CachedConfigStore {
                         if sequence <= store.last_backend_sequence.load(Ordering::Acquire) {
                             continue;
                         }
-                        store
-                            .last_backend_sequence
-                            .store(sequence, Ordering::Release);
-                        if let Err(e) = store.reload_and_commit().await {
-                            log::warn!(
-                                "配置后端外部变更重载失败，保留当前权威快照 [sequence={}]: {:?}",
-                                sequence,
-                                e
-                            );
+                        if pending_reload
+                            .as_ref()
+                            .and_then(|pending| pending.sequence)
+                            .is_some_and(|pending| sequence < pending)
+                        {
+                            continue;
+                        }
+                        pending_reload = Some(PendingReload {
+                            sequence: Some(sequence),
+                        });
+                        match store.reload_pending(Some(sequence)).await {
+                            Ok(()) => {
+                                pending_reload = None;
+                                retry_delay = Duration::from_secs(1);
+                            }
+                            Err(e) => {
+                                record_reload_failure();
+                                retry_delay = next_retry_delay(Duration::from_secs(1));
+                                log::warn!(
+                                    "配置后端外部变更重载失败，保留当前权威快照并进入重试 [sequence={}, next_retry={}s]: {:?}",
+                                    sequence,
+                                    retry_delay.as_secs(),
+                                    e
+                                );
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         log::warn!("配置后端通知落后 {} 批，从后端重载最新快照", skipped);
-                        if let Err(e) = store.reload_and_commit().await {
-                            log::warn!("配置后端落后恢复失败，保留当前权威快照: {:?}", e);
+                        let pending = pending_reload.as_ref().and_then(|pending| pending.sequence);
+                        pending_reload = Some(PendingReload { sequence: pending });
+                        match store.reload_pending(pending).await {
+                            Ok(()) => {
+                                pending_reload = None;
+                                retry_delay = Duration::from_secs(1);
+                            }
+                            Err(e) => {
+                                record_reload_failure();
+                                retry_delay = next_retry_delay(Duration::from_secs(1));
+                                log::warn!(
+                                    "配置后端落后恢复失败，保留当前权威快照并进入重试 [next_retry={}s]: {:?}",
+                                    retry_delay.as_secs(),
+                                    e
+                                );
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -101,6 +220,20 @@ impl CachedConfigStore {
             log::debug!("配置仓库权威快照监听任务已退出");
         });
         *self.listener_task.lock() = Some(handle);
+    }
+
+    /// 重载尚未提交的外部变更；只有成功安装快照后才推进后端事件序号。
+    async fn reload_pending(&self, sequence: Option<u64>) -> Result<()> {
+        match sequence {
+            Some(sequence) => {
+                self.reload_and_commit().await?;
+                self.last_backend_sequence
+                    .store(sequence, Ordering::Release);
+            }
+            None => self.reload_and_commit().await?,
+        }
+        record_reload_success();
+        Ok(())
     }
 
     async fn reload_and_commit(&self) -> Result<()> {
@@ -195,7 +328,7 @@ impl ConfigStore for CachedConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use galax_common::RouteDefinition;
 
@@ -204,6 +337,7 @@ mod tests {
         config: Mutex<DynamicConfig>,
         event_tx: Mutex<Option<broadcast::Sender<ConfigNotification>>>,
         shutdown: AtomicBool,
+        load_failures_remaining: AtomicUsize,
     }
 
     impl MemoryStore {
@@ -221,6 +355,15 @@ mod tests {
     #[async_trait::async_trait]
     impl ConfigStore for MemoryStore {
         async fn load_config(&self) -> Result<DynamicConfig> {
+            if self
+                .load_failures_remaining
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                anyhow::bail!("测试注入的配置加载失败");
+            }
             Ok(self.config.lock().clone())
         }
 
@@ -243,6 +386,57 @@ mod tests {
         fn shutdown(&self) {
             self.shutdown.store(true, Ordering::Release);
         }
+    }
+
+    #[tokio::test]
+    async fn failed_backend_reload_retries_without_advancing_sequence() {
+        let backend = Arc::new(MemoryStore::default());
+        let sender = backend.sender();
+        let store = CachedConfigStore::new(backend.clone())
+            .await
+            .expect("构造快照仓库");
+
+        {
+            let mut config = backend.config.lock();
+            config
+                .routes
+                .push(RouteDefinition::new("retry-route", "lb://retry-svc"));
+        }
+        backend.load_failures_remaining.store(1, Ordering::Release);
+        sender
+            .send(ConfigNotification {
+                sequence: 7,
+                config: Arc::new(DynamicConfig::default()),
+                mask: super::super::ChangeMask::FULL_RELOAD,
+                discovery: Default::default(),
+            })
+            .expect("发送变更事件");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            store.last_backend_sequence.load(Ordering::Acquire),
+            0,
+            "加载失败时不得提前推进后端事件序号"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .snapshot()
+                    .is_some_and(|config| config.routes.len() == 1)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("重试应在退避后成功提交快照");
+        assert_eq!(
+            store.last_backend_sequence.load(Ordering::Acquire),
+            7,
+            "只有成功提交后才能推进事件序号"
+        );
     }
 
     #[tokio::test]
