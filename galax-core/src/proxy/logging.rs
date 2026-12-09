@@ -4,7 +4,7 @@ use crate::ProxyCtx;
 use galax_router::UpstreamTarget;
 
 use super::handler;
-use super::timeout::record_request;
+use super::metrics_labels::{metric_method_label, record_request};
 use crate::engine::ProxyEngine;
 use crate::metrics;
 
@@ -43,7 +43,7 @@ impl ProxyEngine {
                     let elapsed = start.elapsed().as_secs_f64();
                     // method 标签同样降基数:扩展方法归并为 "other"(见 metric_method_label)
                     metrics::REQUEST_DURATION
-                        .with_label_values(&[route, super::timeout::metric_method_label(method)])
+                        .with_label_values(&[route, metric_method_label(method)])
                         .observe(elapsed);
                 }
             }

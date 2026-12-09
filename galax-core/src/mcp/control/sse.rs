@@ -4,7 +4,7 @@ use super::{
 };
 use crate::ProxyCtx;
 use crate::mcp::SseSessionGuard;
-use crate::proxy::timeout::record_request;
+use crate::proxy::metrics_labels::record_request;
 use bytes::Bytes;
 use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher, SessionRegistry, SseEvent};
 use pingora::Result;

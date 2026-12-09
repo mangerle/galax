@@ -2,6 +2,8 @@ pub mod ctx;
 pub mod filter;
 pub mod handler;
 pub mod logging;
+pub(crate) mod metrics_labels;
+pub mod path;
 pub mod peer;
 pub mod timeout;
 

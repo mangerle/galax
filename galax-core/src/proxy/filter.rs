@@ -9,7 +9,8 @@ use crate::ProxyCtx;
 use galax_plugin::{GatewayPlugin, HookOutput, PluginAction};
 
 use super::handler;
-use super::timeout::{record_request, rewrite_path};
+use super::metrics_labels::{metric_status_label, record_request};
+use super::path::rewrite_path;
 use crate::engine::ProxyEngine;
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::metrics;
@@ -22,7 +23,7 @@ pub(crate) fn record_plugin_short_circuit(
 ) {
     let route_id = ctx.route_id();
     let method = session.req_header().method.as_str();
-    let status_str = super::timeout::metric_status_label(status);
+    let status_str = metric_status_label(status);
     metrics::PLUGIN_SHORT_CIRCUITS
         .with_label_values(&[route_id, plugin.name(), status_str])
         .inc();

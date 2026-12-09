@@ -4,7 +4,7 @@ mod jsonrpc;
 mod sse;
 
 use crate::ProxyCtx;
-use crate::proxy::timeout::record_request;
+use crate::proxy::metrics_labels::record_request;
 use galax_mcp::McpRegistry;
 use pingora::Result;
 use pingora::proxy::Session;
