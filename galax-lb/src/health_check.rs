@@ -20,6 +20,12 @@ pub(crate) struct HealthCheckRuntimeConfig {
     pub default_port: u16,
     pub probe_timeout: Duration,
     pub checker: Option<Arc<dyn HealthCheck + Send + Sync>>,
+    /// 保留原始配置副本，便于在冷启动无实例导致未解析出 `sni_host` 时后续动态重建探针。
+    pub raw_config: Option<HealthCheckConfig>,
+    /// 标记当前主动 HTTP/HTTPS 探针是否已使用真实 `sni_host` 构建 Host 头。
+    pub used_sni: bool,
+    /// 当前主动探针构建时使用的主机名（用于日志观测与单元测试验证）。
+    pub probe_host: String,
 }
 
 impl Default for HealthCheckRuntimeConfig {
@@ -31,6 +37,9 @@ impl Default for HealthCheckRuntimeConfig {
             default_port: 80,
             probe_timeout: Duration::from_secs(3),
             checker: None,
+            raw_config: None,
+            used_sni: false,
+            probe_host: String::new(),
         }
     }
 }
@@ -62,6 +71,9 @@ impl HealthCheckRuntimeConfig {
             default_port,
             probe_timeout,
             checker: Some(checker),
+            raw_config: Some(cfg.clone()),
+            used_sni: fallback_sni.is_some(),
+            probe_host: host_header.to_string(),
         }
     }
 }

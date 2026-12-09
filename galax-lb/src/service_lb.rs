@@ -55,7 +55,7 @@ impl ServiceLoadBalancer {
             .into_iter()
             .map(|inst| Arc::new(LbNode::new(Arc::new(inst))))
             .collect();
-        let fallback_sni = nodes.first().and_then(|n| n.instance.sni_host.as_deref());
+        let fallback_sni = nodes.iter().find_map(|n| n.instance.sni_host.as_deref());
         let hc_runtime =
             HealthCheckRuntimeConfig::from_config(health_check_cfg, &service_name, fallback_sni);
 
@@ -171,8 +171,34 @@ impl ServiceLoadBalancer {
             }
         }
 
-        let hc_cfg = self.hc_config.load_full();
+        let mut hc_cfg = self.hc_config.load_full();
         let healthy_nodes = if hc_cfg.enabled {
+            // 初始冷启动（如 DNS 解析暂未就绪导致实例列表为空）时探针可能先以 service_name 构建了 Host 头；
+            // 一旦后续快照带来带 sni_host 的实例，立即重建主动健康检查器使 HTTP/HTTPS 探针 Host/SNI 生效。
+            let mut rebuilt_hc = false;
+            if !hc_cfg.used_sni
+                && let Some(raw_cfg) = hc_cfg.raw_config.as_ref()
+                && let Some(sni) = next_nodes
+                    .iter()
+                    .find_map(|n| n.instance.sni_host.as_deref())
+            {
+                let old_host = hc_cfg.probe_host.clone();
+                let rebuilt = Arc::new(HealthCheckRuntimeConfig::from_config(
+                    Some(raw_cfg),
+                    &self.service_name,
+                    Some(sni),
+                ));
+                self.hc_config.store(rebuilt.clone());
+                hc_cfg = rebuilt;
+                rebuilt_hc = true;
+                log::info!(
+                    "服务 [{}] 首次获取到 SNI 主机名 [{}]，已刷新主动健康检查探针 Host 头（原={}）",
+                    self.service_name,
+                    sni,
+                    old_host
+                );
+            }
+
             let old_health = self.health_map.load();
             let mut new_health = HashMap::with_capacity(next_nodes.len());
             for node in &next_nodes {
@@ -183,8 +209,12 @@ impl ServiceLoadBalancer {
             let inst_refs: Vec<Arc<ServiceInstance>> =
                 next_nodes.iter().map(|n| n.instance.clone()).collect();
             let prev_backends = self.health_backends.load();
-            let new_backends =
-                build_health_backends(&inst_refs, hc_cfg.default_port, Some(&prev_backends));
+            let prev_ref = if rebuilt_hc {
+                None
+            } else {
+                Some(&**prev_backends)
+            };
+            let new_backends = build_health_backends(&inst_refs, hc_cfg.default_port, prev_ref);
             self.health_map.store(Arc::new(new_health));
             self.health_backends.store(Arc::new(new_backends));
             self.filter_healthy_nodes(&next_nodes)
@@ -220,8 +250,8 @@ impl ServiceLoadBalancer {
         match config {
             Some(cfg) => {
                 let fallback_sni = all_nodes
-                    .first()
-                    .and_then(|n| n.instance.sni_host.as_deref());
+                    .iter()
+                    .find_map(|n| n.instance.sni_host.as_deref());
                 let hc_runtime = HealthCheckRuntimeConfig::from_config(
                     Some(cfg),
                     &self.service_name,
@@ -689,5 +719,36 @@ mod tests {
             2,
             "过期摘除节点应由其他节点请求触发自动恢复"
         );
+    }
+
+    #[test]
+    fn test_active_hc_refreshes_host_when_sni_arrives_after_empty_startup() {
+        let hc_cfg = galax_common::HealthCheckConfig {
+            check_type: galax_common::HealthCheckType::Http,
+            interval_secs: 5,
+            timeout_ms: 1000,
+            consecutive_success: 2,
+            consecutive_failure: 3,
+            path: "/health".to_string(),
+            parallel: false,
+        };
+        let lb = ServiceLoadBalancer::new(
+            "dns-svc".to_string(),
+            Vec::new(),
+            LbPolicy::RoundRobin,
+            Some(&hc_cfg),
+        );
+        let initial_hc = lb.hc_config.load();
+        assert!(initial_hc.enabled);
+        assert!(!initial_hc.used_sni);
+        assert_eq!(initial_hc.probe_host, "dns-svc");
+
+        let mut inst = mk_inst("dns-1", 8080);
+        inst.sni_host = Some("api.internal.example".to_string());
+        lb.update_instances_snapshot(&[Arc::new(inst)]);
+
+        let refreshed_hc = lb.hc_config.load();
+        assert!(refreshed_hc.used_sni);
+        assert_eq!(refreshed_hc.probe_host, "api.internal.example");
     }
 }
