@@ -203,3 +203,20 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         "兜底路由目标必须反映最新服务协议,否则配置与运行态长期不一致"
     );
 }
+
+#[test]
+fn gateway_rejects_preinjected_discovery_client() {
+    use galax_discovery::{DiscoveryClient, StaticDiscoveryClient};
+
+    let lb = Arc::new(LoadBalancerRegistry::default());
+    lb.set_discovery_client(Arc::new(StaticDiscoveryClient::new(
+        "external".to_string(),
+        HashMap::new(),
+    )) as Arc<dyn DiscoveryClient>);
+
+    let error = match Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None) {
+        Ok(_) => panic!("预注入发现客户端时必须拒绝构造 Gateway"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("已注入外部发现客户端"));
+}

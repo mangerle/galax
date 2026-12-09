@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use parking_lot::RwLock;
@@ -189,10 +189,13 @@ impl Gateway {
             .time_to_live(Duration::from_secs(30))
             .build();
 
-        let discovery = Arc::new(CompositeDiscoveryClient::new(vec![]));
-        if lb_registry.discovery_client().is_none() {
-            lb_registry.set_discovery_client(discovery.clone() as Arc<dyn DiscoveryClient>);
+        if lb_registry.discovery_client().is_some() {
+            bail!(
+                "LoadBalancerRegistry 已注入外部发现客户端，Gateway 必须独占并注入 CompositeDiscoveryClient"
+            );
         }
+        let discovery = Arc::new(CompositeDiscoveryClient::new(vec![]));
+        lb_registry.set_discovery_client(discovery.clone() as Arc<dyn DiscoveryClient>);
 
         let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
