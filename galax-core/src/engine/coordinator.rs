@@ -11,7 +11,7 @@ use galax_router::{RouteRegistry, UpstreamTarget};
 
 use super::{
     CompiledRoute, Gateway, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
-    collect_active_plugin_keys, prefetch_mcp_openapi, try_build_state, try_rebuild_state_selective,
+    collect_active_plugin_keys, try_build_state, try_rebuild_state_selective,
 };
 
 type LbConfigMaps = (
@@ -49,19 +49,13 @@ impl Gateway {
         };
         let mut updated = false;
         self.state.rcu(|current| {
-            let mut new_services = current.mcp_registry.services_map().clone();
-            if let Some(runtime) = new_services.get(service_id) {
-                let mut new_runtime = (**runtime).clone();
-                new_runtime.update_tools(pairs.clone());
-                new_services.insert(service_id.to_string(), Arc::new(new_runtime));
-                let new_registry = galax_mcp::McpRegistry::new_from_map(new_services);
-                updated = true;
-                let mut next_state = (**current).clone();
-                next_state.mcp_registry = Arc::new(new_registry);
-                Arc::new(next_state)
-            } else {
-                current.clone()
-            }
+            let Some(mcp) = current.mcp.update_tools(service_id, pairs.clone()) else {
+                return current.clone();
+            };
+            updated = true;
+            let mut next_state = (**current).clone();
+            next_state.mcp = mcp;
+            Arc::new(next_state)
         });
         updated
     }
@@ -70,7 +64,7 @@ impl Gateway {
     ///
     /// 返回 `Ok(())` 表示 state 已切换;`Err` 表示构建失败、旧 state 保留。
     pub async fn apply_dynamic(&self, config: DynamicConfig) -> Result<()> {
-        let prefetched = prefetch_mcp_openapi(&config).await;
+        let prefetched = galax_mcp::openapi::prefetch_openapi(&config).await;
         let _guard = self.control.state_mutex.lock().await;
         let discovered = self.control.discovered_services.load_full();
         let base_routes_count = config.routes.len();
@@ -243,7 +237,7 @@ impl Gateway {
         let is_full_reload = effective_mask.contains(ChangeMask::FULL_RELOAD);
         let need_mcp = is_full_reload || effective_mask.contains(ChangeMask::MCP);
         let prefetched = if need_mcp {
-            prefetch_mcp_openapi(&config_arc).await
+            galax_mcp::openapi::prefetch_openapi(&config_arc).await
         } else {
             PrefetchedOpenapi::new()
         };

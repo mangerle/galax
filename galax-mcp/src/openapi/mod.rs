@@ -1,7 +1,12 @@
+pub mod loader;
 pub mod model;
 pub mod parser;
 
 #[cfg(test)]
 mod tests;
 
+pub use loader::{
+    MAX_OPENAPI_BYTES, PrefetchedOpenapi, build_registry, fetch_remote_openapi,
+    is_private_or_restricted_ip, prefetch_openapi, validate_remote_url_ssrf,
+};
 pub use parser::{ParsedToolPair, parse_openapi, sanitize_tool_name};

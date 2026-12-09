@@ -98,7 +98,6 @@ pub(crate) use builder::{
     PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
     try_build_state, try_rebuild_state_selective,
 };
-pub(crate) use mcp::prefetch_mcp_openapi;
 
 /// MCP 路由的统一 id:所有 mcp_services 共享一条 catch-all 路由。
 pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
@@ -112,17 +111,8 @@ pub struct GatewayState {
     /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
     pub global_plugin_chain: PluginChain,
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
-    pub mcp_registry: Arc<galax_mcp::McpRegistry>,
-    /// 预计算的 MCP 自定义路径表(含 base_path 派生端点路径)，供端点匹配复用：
-    /// 构建期一次算好，请求匹配零分配，避免每请求克隆全部 MCP 服务并
-    /// format! 拼接派生路径。热更新时仅 `need_mcp` 重建，否则与
-    /// `mcp_registry` 一并复用旧快照，保证 custom_paths 与 mcp_registry
-    /// 永远取自同一状态快照。
-    pub mcp_custom_paths: Arc<Vec<galax_mcp::McpCustomPath>>,
-    /// MCP 服务统一前缀(与 mcp_registry 同快照原子更新,避免与 base_config 撕裂)
-    pub mcp_path_prefix: String,
-    /// MCP SSE endpoint 事件格式(与 mcp_registry 同快照原子更新)
-    pub mcp_sse_endpoint_mode: galax_common::SseEndpointMode,
+    /// MCP 注册表、自定义路径、统一前缀与 SSE 模式的单一不可变快照。
+    pub mcp: Arc<galax_mcp::McpGatewaySnapshot>,
 }
 
 /// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。

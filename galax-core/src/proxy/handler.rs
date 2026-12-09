@@ -476,11 +476,11 @@ pub(crate) fn match_mcp_fallback_route(
     state: &GatewayState,
     req_path: &str,
 ) -> Option<std::sync::Arc<RouteEntry<CompiledRoute>>> {
-    if state.mcp_registry.is_empty() {
+    if state.mcp.registry().is_empty() {
         return None;
     }
     let matched = !matches!(
-        galax_mcp::match_endpoint_custom(req_path, &state.mcp_path_prefix, &state.mcp_custom_paths),
+        state.mcp.match_endpoint(req_path),
         galax_mcp::EndpointMatch::NoMatch
     );
     if !matched {

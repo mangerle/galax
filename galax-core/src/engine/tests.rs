@@ -347,7 +347,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
 
 #[test]
 fn test_ssrf_validate_remote_url() {
-    use mcp::validate_remote_url_ssrf;
+    use galax_mcp::validate_remote_url_ssrf;
 
     assert!(validate_remote_url_ssrf("ftp://example.com/api.json").is_err());
     assert!(validate_remote_url_ssrf("http://localhost/api.json").is_err());

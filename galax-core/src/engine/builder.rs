@@ -4,24 +4,22 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
-use galax_common::{DynamicConfig, McpServiceConfig};
+use galax_common::DynamicConfig;
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
 use galax_router::{
     PluginDefinition, Predicates, RouteDefinition, RouteEntry, RouteRegistry, UpstreamTarget,
 };
 
-use super::mcp::build_mcp_registry;
 use super::{CompiledDirectTarget, CompiledRoute, GatewayState, MCP_ROUTE_ID};
 use crate::proxy::proxy_err;
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 
 /// 锁外预取的远程 OpenAPI 解析结果:service_id -> 解析结果。
-/// 构建函数持锁执行,期间不得发起网络请求(见 [`super::mcp::prefetch_mcp_openapi`])。
+/// 构建函数持锁执行,期间不得发起网络请求(见 [`galax_mcp::openapi::prefetch_openapi`])。
 /// 错误用 `String` 而非 `anyhow::Error`:预取结果需整体 Clone(发现变更高频
 /// 触发时复用缓存),anyhow::Error 不可 Clone。
-pub(crate) type PrefetchedOpenapi =
-    HashMap<String, Result<Vec<galax_mcp::openapi::ParsedToolPair>, String>>;
+pub(crate) type PrefetchedOpenapi = galax_mcp::openapi::PrefetchedOpenapi;
 
 /// 单条路由的插件执行流水线:按阶段预分桶固化的只读共享实例。
 pub type PluginChain = Arc<galax_plugin::CompiledPluginPipeline>;
@@ -423,32 +421,9 @@ pub(crate) fn build_global_plugin_chain(
     ))
 }
 
-/// 构建 MCP 自定义路径表:base_path 及其派生端点路径(`/sse`、`/messages`)
-/// 构建期一次算好,请求匹配零分配。与 `build_mcp_registry` 一致仅收录
-/// enabled 服务,且仅收录 base_path 非空的服务——无自定义路径的服务走
-/// 默认前缀匹配降级,无需进表。
-fn build_mcp_custom_paths(services: &[McpServiceConfig]) -> Vec<galax_mcp::McpCustomPath> {
-    services
-        .iter()
-        .filter(|s| s.enabled)
-        .filter_map(|s| {
-            let bp = s.base_path.as_deref()?.trim_end_matches('/');
-            if bp.is_empty() {
-                return None;
-            }
-            Some(galax_mcp::McpCustomPath {
-                id: s.id.clone(),
-                base_path: bp.to_string(),
-                sse_path: format!("{bp}/sse"),
-                messages_path: format!("{bp}/messages"),
-            })
-        })
-        .collect()
-}
-
 /// 基于给定的 base 配置与 discovered 服务名集合,合并重建 [`GatewayState`]。
 ///
-/// `prefetched` 为锁外预取的远程 OpenAPI 解析结果(见 [`super::mcp::prefetch_mcp_openapi`]),
+/// `prefetched` 为锁外预取的远程 OpenAPI 解析结果(见 [`galax_mcp::openapi::prefetch_openapi`]),
 /// 持锁构建期间不再发起网络请求。
 pub(crate) fn try_build_state(
     base: &DynamicConfig,
@@ -490,12 +465,11 @@ pub(crate) fn try_build_state(
             dynamic_routes: Arc::new(dynamic_routes),
             global_plugin_chain,
             tls_cert_manager: Arc::new(tls_cert_manager),
-            mcp_registry: Arc::new(build_mcp_registry(&base.mcp_services, prefetched)?),
-            // 端点匹配用的自定义路径表随 state 一次算好,派生端点路径
-            // 预计算,请求匹配零分配(见 build_mcp_custom_paths)
-            mcp_custom_paths: Arc::new(build_mcp_custom_paths(&base.mcp_services)),
-            mcp_path_prefix: base.mcp.path_prefix.clone(),
-            mcp_sse_endpoint_mode: base.mcp.sse_endpoint_mode,
+            mcp: Arc::new(galax_mcp::McpGatewaySnapshot::build(
+                &base.mcp,
+                &base.mcp_services,
+                prefetched,
+            )),
         },
         merged_count,
     ))
@@ -573,34 +547,20 @@ pub(crate) fn try_rebuild_state_selective(
     } else {
         prev.tls_cert_manager.clone()
     };
-    let mcp_registry = if need_mcp {
-        Arc::new(build_mcp_registry(&base.mcp_services, prefetched)?)
+    let mcp = if need_mcp {
+        Arc::new(galax_mcp::McpGatewaySnapshot::build(
+            &base.mcp,
+            &base.mcp_services,
+            prefetched,
+        ))
     } else {
-        prev.mcp_registry.clone()
-    };
-    // 自定义路径表与 mcp_registry 同维重建/复用:仅在 MCP 维度变更时重算,
-    // 否则沿用旧快照,保证二者出自同一版本
-    let (mcp_custom_paths, mcp_path_prefix, mcp_sse_endpoint_mode) = if need_mcp {
-        (
-            Arc::new(build_mcp_custom_paths(&base.mcp_services)),
-            base.mcp.path_prefix.clone(),
-            base.mcp.sse_endpoint_mode,
-        )
-    } else {
-        (
-            prev.mcp_custom_paths.clone(),
-            prev.mcp_path_prefix.clone(),
-            prev.mcp_sse_endpoint_mode,
-        )
+        prev.mcp.clone()
     };
     Ok(GatewayState {
         route_registry,
         dynamic_routes,
         global_plugin_chain,
         tls_cert_manager,
-        mcp_registry,
-        mcp_custom_paths,
-        mcp_path_prefix,
-        mcp_sse_endpoint_mode,
+        mcp,
     })
 }

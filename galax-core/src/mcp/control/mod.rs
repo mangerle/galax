@@ -133,20 +133,17 @@ impl McpControlPlane {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> Result<bool> {
-        // 单次快照:custom_paths、mcp_registry、path_prefix 与 sse_endpoint_mode 全部取自同一 state,
-        // 彻底消除热更新窗口期内的快照撕裂；custom_paths 为构建期预计算，免去每请求克隆。
-        let state = gateway.state.load();
-        let mcp_registry = state.mcp_registry.clone();
-        let custom_paths = state.mcp_custom_paths.clone();
-        let prefix = state.mcp_path_prefix.clone();
-        let mode = state.mcp_sse_endpoint_mode;
-        drop(state);
+        // 单次快照：注册表、自定义路径、前缀与 SSE 模式全部来自同一个不可变 MCP 快照。
+        let mcp = gateway.state.load().mcp.clone();
+        let mcp_registry = mcp.registry().clone();
+        let prefix = mcp.path_prefix().to_string();
+        let mode = mcp.sse_endpoint_mode();
         let session_registry = gateway.session_registry.clone();
 
         let path = session.req_header().uri.path().to_string();
         let method = session.req_header().method.clone();
 
-        let endpoint = galax_mcp::match_endpoint_custom(&path, &prefix, &custom_paths);
+        let endpoint = mcp.match_endpoint(&path);
 
         let service_name = match &endpoint {
             galax_mcp::EndpointMatch::StreamableHttp { service_name }

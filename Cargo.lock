@@ -1476,14 +1476,12 @@ dependencies = [
  "parking_lot 0.12.5",
  "pingora",
  "prometheus",
- "reqwest",
  "rmcp",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
- "url",
  "uuid",
 ]
 
@@ -1536,12 +1534,14 @@ dependencies = [
  "http",
  "log",
  "parking_lot 0.12.5",
+ "reqwest",
  "rmcp",
  "serde",
  "serde_json",
  "serde_yaml",
  "tokio",
  "tokio-util",
+ "url",
  "uuid",
 ]
 

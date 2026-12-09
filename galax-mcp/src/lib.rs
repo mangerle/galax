@@ -7,6 +7,7 @@
 //! 详见 `docs/mcp_design.md`。
 
 pub mod dispatcher;
+pub mod gateway;
 pub mod jsonrpc;
 pub mod openapi;
 pub mod protocol;
@@ -18,10 +19,14 @@ pub mod tools;
 pub mod transport;
 
 pub use dispatcher::{DispatchOutcome, MethodDispatcher};
+pub use gateway::McpGatewaySnapshot;
 pub use jsonrpc::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, LATEST_PROTOCOL_VERSION, RequestId,
 };
-pub use openapi::{ParsedToolPair, parse_openapi};
+pub use openapi::{
+    ParsedToolPair, PrefetchedOpenapi, build_registry, fetch_remote_openapi, parse_openapi,
+    prefetch_openapi, validate_remote_url_ssrf,
+};
 pub use protocol::{
     EndpointMatch, McpCustomPath, SseEndpointMode, match_endpoint, match_endpoint_custom,
 };
