@@ -131,6 +131,18 @@ async fn test_composite_discovery_partial_failure() {
 struct MockServicesFailureClient {
     id: String,
     fail_services: bool,
+    watch_tx: watch::Sender<InstanceSnapshot>,
+}
+
+impl MockServicesFailureClient {
+    fn new(id: &str, fail_services: bool) -> Self {
+        let (watch_tx, _) = watch::channel(Vec::new().into());
+        Self {
+            id: id.to_string(),
+            fail_services,
+            watch_tx,
+        }
+    }
 }
 
 #[async_trait]
@@ -158,27 +170,25 @@ impl DiscoveryClient for MockServicesFailureClient {
             Ok(vec!["svc-a".to_string(), "svc-b".to_string()])
         }
     }
+
+    async fn watch_service(
+        &self,
+        _service_name: &str,
+    ) -> Result<watch::Receiver<InstanceSnapshot>> {
+        Ok(self.watch_tx.subscribe())
+    }
 }
 
 #[tokio::test]
 async fn test_get_services_any_client_failure_returns_err() {
-    let ok1 = Arc::new(MockServicesFailureClient {
-        id: "s1".to_string(),
-        fail_services: false,
-    }) as Arc<dyn DiscoveryClient>;
-    let ok2 = Arc::new(MockServicesFailureClient {
-        id: "s2".to_string(),
-        fail_services: false,
-    }) as Arc<dyn DiscoveryClient>;
+    let ok1 = Arc::new(MockServicesFailureClient::new("s1", false)) as Arc<dyn DiscoveryClient>;
+    let ok2 = Arc::new(MockServicesFailureClient::new("s2", false)) as Arc<dyn DiscoveryClient>;
     let composite = CompositeDiscoveryClient::new(vec![ok1.clone(), ok2]);
     let mut svcs = composite.get_services().await.expect("全部成功应返回并集");
     svcs.sort();
     assert_eq!(svcs, vec!["svc-a".to_string(), "svc-b".to_string()]);
 
-    let bad = Arc::new(MockServicesFailureClient {
-        id: "n1".to_string(),
-        fail_services: true,
-    }) as Arc<dyn DiscoveryClient>;
+    let bad = Arc::new(MockServicesFailureClient::new("n1", true)) as Arc<dyn DiscoveryClient>;
     let composite = CompositeDiscoveryClient::new(vec![ok1, bad]);
     let err = composite
         .get_services()

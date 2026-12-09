@@ -50,21 +50,13 @@ pub trait DiscoveryClient: Send + Sync {
 
     /// 订阅指定服务的实例快照变更流。
     ///
-    /// 返回的 `watch::Receiver` 内已预置最新初始快照，调用方通过 `rx.changed().await` 接收后续增量推送。
+    /// 返回的 `watch::Receiver` 内已预置最新初始快照，调用方通过 `rx.changed().await`
+    /// 接收后续增量推送。实现必须持有与接收端生命周期匹配的发送端；禁止返回一个
+    /// 发送端已销毁的通道，否则调用方会把“源不支持订阅”误判为持续断线重连。
     async fn watch_service(
         &self,
         service_name: &str,
-    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
-        let initial: InstanceSnapshot = self
-            .get_instances(service_name)
-            .await?
-            .into_iter()
-            .map(Arc::new)
-            .collect::<Vec<_>>()
-            .into();
-        let (_tx, rx) = watch::channel(initial);
-        Ok(rx)
-    }
+    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>>;
 
     /// 取消对指定服务的变更订阅（当下游接收端全部释放后调用，用于回收远程监听资源）。
     async fn unwatch_service(&self, _service_name: &str) -> DiscoveryResult<()> {

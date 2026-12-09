@@ -1,6 +1,10 @@
 use super::*;
-use galax_discovery::{CompositeDiscoveryClient, DiscoveryError, DiscoveryResult};
+use galax_discovery::{
+    CompositeDiscoveryClient, DiscoveryError, DiscoveryResult, InstanceSnapshot,
+};
+use parking_lot::Mutex as ParkingMutex;
 use std::collections::HashMap as StdHashMap;
+use tokio::sync::watch;
 
 fn svc_inst(id: &str) -> galax_discovery::ServiceInstance {
     galax_discovery::ServiceInstance {
@@ -19,6 +23,7 @@ fn svc_inst(id: &str) -> galax_discovery::ServiceInstance {
 struct FlakyDiscoveryClient {
     attempts: std::sync::atomic::AtomicUsize,
     instances: Vec<galax_discovery::ServiceInstance>,
+    watch_tx: ParkingMutex<Option<watch::Sender<InstanceSnapshot>>>,
 }
 
 impl DiscoveryClient for FlakyDiscoveryClient {
@@ -70,6 +75,34 @@ impl DiscoveryClient for FlakyDiscoveryClient {
     {
         Box::pin(async move { Ok(vec![]) })
     }
+
+    fn watch_service<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        service_name: &'life1 str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = DiscoveryResult<watch::Receiver<InstanceSnapshot>>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let instances = self.get_instances(service_name).await?;
+            let snapshot: InstanceSnapshot = instances
+                .into_iter()
+                .map(std::sync::Arc::new)
+                .collect::<Vec<_>>()
+                .into();
+            let (watch_tx, watch_rx) = watch::channel(snapshot);
+            *self.watch_tx.lock() = Some(watch_tx);
+            Ok(watch_rx)
+        })
+    }
 }
 
 #[tokio::test]
@@ -79,6 +112,7 @@ async fn test_lazy_load_failure_not_cached_then_recovers() {
     let flaky = Arc::new(FlakyDiscoveryClient {
         attempts: std::sync::atomic::AtomicUsize::new(0),
         instances: vec![svc_inst("1")],
+        watch_tx: ParkingMutex::new(None),
     }) as Arc<dyn DiscoveryClient>;
     let composite: Arc<dyn DiscoveryClient> = Arc::new(CompositeDiscoveryClient::new(vec![flaky]));
     let reg = LoadBalancerRegistry::new(StdHashMap::new());
