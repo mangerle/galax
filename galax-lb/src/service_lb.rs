@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -543,7 +543,7 @@ impl ServiceLoadBalancer {
         let map = self.health_map.load();
         let hc_enabled = self.hc_config.load().enabled;
         let has_passive = self.has_passive_outliers.load(Ordering::Acquire);
-        let passive_ejected: Vec<String> = if has_passive {
+        let passive_ejected: HashSet<String> = if has_passive {
             let now = Instant::now();
             let mut states = self.passive_states.lock();
             states.retain(|_, st| {
@@ -551,16 +551,18 @@ impl ServiceLoadBalancer {
             });
             if states.is_empty() {
                 self.has_passive_outliers.store(false, Ordering::Release);
-                Vec::new()
+                HashSet::new()
             } else {
-                states
-                    .iter()
-                    .filter(|(_, st)| st.ejected_until.is_some_and(|t| now < t))
-                    .map(|(id, _)| id.clone())
-                    .collect()
+                let mut ejected = HashSet::with_capacity(states.len());
+                for (id, state) in states.iter() {
+                    if state.ejected_until.is_some_and(|until| now < until) {
+                        ejected.insert(id.clone());
+                    }
+                }
+                ejected
             }
         } else {
-            Vec::new()
+            HashSet::new()
         };
 
         // 1. 主动健康检查严格过滤（全灭时返回空集 -> 503，符合主动探活契约）
@@ -583,11 +585,7 @@ impl ServiceLoadBalancer {
         // 2. 被动摘除带全灭保护（Fail-Open）：仅当剩余节点非空时才执行被动摘除，防止瞬时抖动导致雪崩
         let after_passive: Vec<Arc<LbNode>> = active_healthy
             .iter()
-            .filter(|n| {
-                !passive_ejected
-                    .iter()
-                    .any(|id| id == &n.instance.instance_id)
-            })
+            .filter(|n| !passive_ejected.contains(&n.instance.instance_id))
             .cloned()
             .collect();
 
