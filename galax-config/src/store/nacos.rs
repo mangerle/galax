@@ -125,6 +125,7 @@ impl NacosConfigStore {
             prev: Arc::new(parking_lot::Mutex::new(None)),
             pending: Arc::new(parking_lot::Mutex::new(None)),
             wake: Arc::new(tokio::sync::Notify::new()),
+            sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
         tokio::time::timeout(
             NACOS_OP_TIMEOUT,
@@ -155,6 +156,7 @@ impl NacosConfigStore {
             let prev = listener.prev.clone();
             let pending = listener.pending.clone();
             let wake = listener.wake.clone();
+            let listener_sequence = listener.sequence.clone();
             let event_tx_clone = event_tx.clone();
             let consumer_shutdown = shutdown_token.clone();
             handle.spawn(async move {
@@ -175,8 +177,14 @@ impl NacosConfigStore {
                     };
                     let event_tx_clone = event_tx_clone.clone();
                     let prev_clone = prev.clone();
+                    let listener_sequence = listener_sequence.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        NacosConfigListener::process_content(&event_tx_clone, &prev_clone, content);
+                        NacosConfigListener::process_content(
+                            &event_tx_clone,
+                            &prev_clone,
+                            &listener_sequence,
+                            content,
+                        );
                     })
                     .await
                     {
@@ -264,7 +272,7 @@ impl ConfigStore for NacosConfigStore {
         Ok(cfg)
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+    async fn modify_all_snapshot(&self, modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
         let _guard = self.write_lock.lock().await;
         let (content, cas_md5) = self.fetch_content_with_md5().await?;
         let data_id = self.data_id.clone();
@@ -277,8 +285,9 @@ impl ConfigStore for NacosConfigStore {
         .context("读取配置任务 join 失败")??;
         modify(&mut config)?;
         crate::store::validate_dynamic_config(&config)?;
-        let new_content = tokio::task::spawn_blocking(move || {
-            serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")
+        let (config, new_content) = tokio::task::spawn_blocking(move || {
+            let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
+            Ok::<_, anyhow::Error>((config, content))
         })
         .await
         .context("序列化配置任务 join 失败")??;
@@ -344,9 +353,9 @@ impl ConfigStore for NacosConfigStore {
             self.data_id,
             self.group
         );
-        // 不直接广播事件:Nacos 会把发布内容回推给 listener,
-        // 由 listener diff 新旧配置产出细粒度事件,保证事件与「实际生效的配置」一致。
-        Ok(())
+        // 不直接广播原生事件：Nacos 会把发布内容回推给 listener。
+        // CachedConfigStore 会在本调用返回后立即提交写后快照，并用序号对回推事件去重。
+        Ok(Arc::new(config))
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {
@@ -380,6 +389,8 @@ struct NacosConfigListener {
     pending: Arc<parking_lot::Mutex<Option<String>>>,
     /// 唤醒消费任务(notify_one 带 permit 语义,与邮箱配套防漏唤醒)。
     wake: Arc<tokio::sync::Notify>,
+    /// 配置仓库内单调递增的通知序号，供上层丢弃迟到的旧快照。
+    sequence: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ConfigChangeListener for NacosConfigListener {
@@ -409,6 +420,7 @@ impl NacosConfigListener {
     fn process_content(
         event_tx: &broadcast::Sender<ConfigNotification>,
         prev: &Arc<parking_lot::Mutex<Option<Arc<DynamicConfig>>>>,
+        sequence: &std::sync::atomic::AtomicU64,
         content: String,
     ) {
         match parse_dynamic_config(&content) {
@@ -419,13 +431,21 @@ impl NacosConfigListener {
                     Some(p) => diff_configs(p, &new_arc),
                     None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
                 };
-                *guard = Some(new_arc.clone());
                 if !mask.is_empty() {
-                    let _ = event_tx.send(ConfigNotification {
-                        config: new_arc,
-                        mask,
-                        discovery,
-                    });
+                    let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let sent = event_tx
+                        .send(ConfigNotification {
+                            sequence: seq,
+                            config: new_arc.clone(),
+                            mask,
+                            discovery,
+                        })
+                        .is_ok();
+                    if sent {
+                        *guard = Some(new_arc);
+                    }
+                } else {
+                    *guard = Some(new_arc);
                 }
             }
             Err(e) => log::error!("Nacos 动态配置热重载解析失败: {:?}", e),

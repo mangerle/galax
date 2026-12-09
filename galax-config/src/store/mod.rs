@@ -1,8 +1,10 @@
+pub mod cached;
 pub mod contracts;
 pub mod file;
 pub mod mysql;
 pub mod nacos;
 
+pub use cached::CachedConfigStore;
 pub use file::FileConfigStore;
 pub use mysql::MysqlConfigStore;
 pub use nacos::NacosConfigStore;
@@ -24,10 +26,10 @@ impl DynamicConfigSpec {
     /// 新增配置后端(如 `MySQL`/`Etcd`)只需在本 match 增加一处分支,
     /// 不必改动 `startup` 模块的数据定义;配置源类型集中在此处 switch,便于审阅与维护。
     pub async fn build(&self) -> anyhow::Result<Arc<dyn ConfigStore>> {
-        match self {
+        let backend: Arc<dyn ConfigStore> = match self {
             DynamicConfigSpec::File { path } => {
                 log::info!("正在初始化本地文件动态配置 [path={}]", path);
-                Ok(Arc::new(FileConfigStore::new(path)?) as Arc<dyn ConfigStore>)
+                Arc::new(FileConfigStore::new(path)?)
             }
             DynamicConfigSpec::Nacos {
                 server_addr,
@@ -52,7 +54,7 @@ impl DynamicConfigSpec {
                     password.clone(),
                 )
                 .await?;
-                Ok(Arc::new(store) as Arc<dyn ConfigStore>)
+                Arc::new(store)
             }
             DynamicConfigSpec::Mysql { url } => {
                 log::info!(
@@ -60,8 +62,9 @@ impl DynamicConfigSpec {
                     mysql::mask_mysql_url(url)
                 );
                 let store = MysqlConfigStore::new(url).await?;
-                Ok(Arc::new(store) as Arc<dyn ConfigStore>)
+                Arc::new(store)
             }
-        }
+        };
+        Ok(CachedConfigStore::new(backend).await?)
     }
 }

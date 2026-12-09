@@ -31,9 +31,9 @@ sysinfo = { workspace = true }
 axum = { workspace = true }
 axum-server = { workspace = true }
 http = { workspace = true }
-tower-http = { workspace = true, features = ["fs", "cors"] }
+tower-http = { workspace = true, optional = true, features = ["fs", "cors"] }
 uuid = { workspace = true }
-mime_guess = { workspace = true }
+mime_guess = { workspace = true, optional = true }
 rust-embed = { workspace = true, optional = true }
 validator = { workspace = true }
 regex = { workspace = true }
@@ -44,4 +44,6 @@ base64 = { workspace = true }
 
 [features]
 default = ["embed"]
-embed = ["dep:rust-embed"]
+embed = ["dep:rust-embed", "dep:mime_guess"]
+# 未嵌入前端时显式启用运行期 dist 目录托管，避免默认构建引入未使用的磁盘托管依赖。
+runtime-assets = ["dep:tower-http"]

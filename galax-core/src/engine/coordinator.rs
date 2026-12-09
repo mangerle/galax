@@ -114,32 +114,39 @@ impl Gateway {
             }
         };
 
-        *self.control.pending_dirty_mask.lock() = ChangeMask::default();
-
         self.base_config.store(config_arc);
         self.lb_registry.apply_policies(new_policies).await;
         self.lb_registry
             .apply_health_check_configs(hc_configs)
             .await;
-        self.sync_discovery_sources().await;
+        let discovery_ok = self.sync_discovery_sources().await;
         let active_services = collect_active_lb_services(&new_state.route_registry, &discovered);
         self.state.store(Arc::new(new_state));
         self.lb_registry.gc_unused(&active_services);
 
+        *self.control.pending_dirty_mask.lock() = if discovery_ok {
+            ChangeMask::EMPTY
+        } else {
+            ChangeMask::DISCOVERY
+        };
         drop(_guard);
 
         self.handle_rebuild_success(merged_count, base_routes_count, discovered.len());
         Ok(())
     }
 
-    /// 锁外调用方使用的发现源同步入口:先拿 `state_mutex` 再执行 [`Self::sync_discovery_sources`]。
-    pub async fn sync_discovery_sources_safe(&self) {
-        let _guard = self.control.state_mutex.lock().await;
-        self.sync_discovery_sources().await;
+    /// 锁外调用方使用的发现源同步入口：固定按 state -> discovery 锁顺序串行化。
+    pub async fn sync_discovery_sources_safe(&self) -> bool {
+        let _state_guard = self.control.state_mutex.lock().await;
+        self.sync_discovery_sources().await
     }
 
-    /// 把 `base_config` 的发现源全量同步到 Composite（调用方必须已持有 `state_mutex`）。
-    pub async fn sync_discovery_sources(&self) {
+    /// 把 `base_config` 的发现源全量同步到 Composite。
+    ///
+    /// 调用方必须持有 `state_mutex`；本方法再获取 `discovery_write_lock`，与增量
+    /// 发现源批次共用同一串行域，旧批次无法删除新批次刚加入的源。
+    async fn sync_discovery_sources(&self) -> bool {
+        let _discovery_guard = self.control.discovery_write_lock.lock().await;
         let composite = &self.control.discovery;
         let config = self.base_config.load_full();
         {
@@ -148,7 +155,7 @@ impl Gateway {
                 .as_ref()
                 .is_some_and(|prev| *prev == config.discovery_sources)
             {
-                return;
+                return true;
             }
         }
         let target_ids: HashSet<String> = config
@@ -176,19 +183,34 @@ impl Gateway {
         if !to_add.is_empty() {
             let mut set = tokio::task::JoinSet::new();
             for src in to_add {
+                let shutdown = self.shutdown_token();
                 set.spawn(async move {
                     let id = src.id().to_string();
-                    match build_discovery_client_from_config(&src).await {
-                        Ok(client) => (id, Ok(client)),
-                        Err(e) => (id, Err(e)),
+                    tokio::select! {
+                        result = build_discovery_client_from_config(&src) => {
+                            (id, result)
+                        }
+                        _ = shutdown.cancelled() => {
+                            (id, Err(anyhow::anyhow!("收到停机信号，发现客户端构建已取消")))
+                        }
                     }
                 });
             }
             while let Some(res) = set.join_next().await {
                 match res {
                     Ok((id, Ok(client))) => {
-                        log::info!("发现源已加入 [id={}]", id);
-                        composite.add_client(client).await;
+                        let still_current = self
+                            .base_config
+                            .load()
+                            .discovery_sources
+                            .iter()
+                            .any(|source| source.id() == id && source.is_enabled());
+                        if still_current {
+                            log::info!("发现源已加入 [id={}]", id);
+                            composite.add_client(client).await;
+                        } else {
+                            log::info!("发现源 [id={}] 已变更或停用，丢弃旧构建结果", id);
+                        }
                     }
                     Ok((id, Err(e))) => {
                         log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, e);
@@ -206,6 +228,7 @@ impl Gateway {
         } else {
             *self.control.last_synced_discovery.lock() = None;
         }
+        all_succeeded
     }
 
     /// 按 [`ChangeMask`] 细粒度增量应用配置变更（零深拷贝消费 `Arc<DynamicConfig>`）。
@@ -215,6 +238,7 @@ impl Gateway {
         mask: ChangeMask,
         discovery: &DiscoveryDiff,
     ) {
+        let _guard = self.control.state_mutex.lock().await;
         let effective_mask = mask | *self.control.pending_dirty_mask.lock();
         let is_full_reload = effective_mask.contains(ChangeMask::FULL_RELOAD);
         let need_mcp = is_full_reload || effective_mask.contains(ChangeMask::MCP);
@@ -223,7 +247,6 @@ impl Gateway {
         } else {
             PrefetchedOpenapi::new()
         };
-        let _guard = self.control.state_mutex.lock().await;
         let discovered = self.control.discovered_services.load_full();
         let base_routes_count = config_arc.routes.len();
 
@@ -289,8 +312,6 @@ impl Gateway {
                 return;
             }
         };
-        *self.control.pending_dirty_mask.lock() = ChangeMask::default();
-
         let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
 
         self.base_config.store(config_arc.clone());
@@ -298,9 +319,13 @@ impl Gateway {
             self.lb_registry.apply_policies(policies).await;
             self.lb_registry.apply_health_check_configs(hc).await;
         }
-        if is_full_reload {
-            self.sync_discovery_sources().await;
-        }
+        let needs_full_discovery_sync = is_full_reload
+            || (effective_mask.contains(ChangeMask::DISCOVERY) && discovery.is_empty());
+        let mut discovery_ok = if needs_full_discovery_sync {
+            self.sync_discovery_sources().await
+        } else {
+            true
+        };
         self.state.store(new_state.clone());
         let active_services = collect_active_lb_services(
             &new_state.route_registry,
@@ -342,19 +367,36 @@ impl Gateway {
                 .cleanup_orphans(&active_keys);
         }
 
-        if !is_full_reload && !discovery.is_empty() {
-            self.apply_discovery_source_events(discovery).await;
+        if !needs_full_discovery_sync && !discovery.is_empty() {
+            discovery_ok = self.apply_discovery_source_events(discovery).await;
         }
+
+        *self.control.pending_dirty_mask.lock() = if discovery_ok {
+            ChangeMask::EMPTY
+        } else {
+            ChangeMask::DISCOVERY
+        };
     }
 
     /// 应用 [`DiscoveryDiff`]：结构化并发构建新增/更新的发现客户端并注入 Composite，
-    /// 同步移除已删除的发现源。
-    async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) {
+    /// 同步移除已删除的发现源。返回本轮是否全部成功，失败时由调用方登记脏维度重试。
+    async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) -> bool {
+        let _discovery_guard = self.control.discovery_write_lock.lock().await;
         let composite = self.control.discovery.clone();
 
         let mut any_failed = false;
 
         for id in &discovery.deleted {
+            let still_configured = self
+                .base_config
+                .load()
+                .discovery_sources
+                .iter()
+                .any(|source| source.id() == id);
+            if still_configured {
+                log::info!("发现源 [id={}] 已被更新批次恢复，忽略旧删除事件", id);
+                continue;
+            }
             let removed = composite.remove_client(id).await;
             log::info!("发现源已删除 [id={}, removed={}]", id, removed);
         }
@@ -415,9 +457,11 @@ impl Gateway {
 
         if any_failed {
             *self.control.last_synced_discovery.lock() = None;
+            false
         } else {
             *self.control.last_synced_discovery.lock() =
                 Some(self.base_config.load().discovery_sources.clone());
+            true
         }
     }
 

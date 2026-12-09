@@ -73,6 +73,7 @@ pub(crate) fn spawn_watcher(
             let _debouncer = debouncer;
             let mut prev = initial_prev;
             let mut last_content = initial_content;
+            let mut sequence = 0u64;
 
             loop {
                 if shutdown_token.is_cancelled() {
@@ -119,13 +120,21 @@ pub(crate) fn spawn_watcher(
                             Some(p) => diff_configs(p, &new_arc),
                             None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
                         };
-                        prev = Some(new_arc.clone());
                         if !mask.is_empty() {
-                            let _ = event_tx.send(ConfigNotification {
-                                config: new_arc,
-                                mask,
-                                discovery,
-                            });
+                            sequence = sequence.saturating_add(1);
+                            let sent = event_tx
+                                .send(ConfigNotification {
+                                    sequence,
+                                    config: new_arc.clone(),
+                                    mask,
+                                    discovery,
+                                })
+                                .is_ok();
+                            if sent {
+                                prev = Some(new_arc);
+                            }
+                        } else {
+                            prev = Some(new_arc);
                         }
                     }
                     Err(e) => {

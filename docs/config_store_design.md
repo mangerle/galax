@@ -367,10 +367,21 @@ pub trait ConfigStore: Send + Sync {
 - 所有 CRUD 方法提供默认实现（委托 modify_all），**默认实现即并发安全**：后端只要实现 load_config / modify_all / subscribe 即可；DB 后端可覆盖细粒度方法走行级路径提升效率。
 - update_route_with() 为路由嵌套修改提供原子入口，默认委托 modify_all，MySQL 覆盖为行锁实现。
 - 校验单层化：validate() 只在各后端 modify_all / 细粒度覆盖实现内部调用一次（闭包之后、落盘之前），默认 CRUD 不重复校验。
-- validate() 须下沉为 galax-common 中 DynamicConfig 的 inherent method（原在 galax-config 的 DynamicConfigExt trait 中），否则 trait 默认实现跨 crate 不可达、编译不过。galax-common 已依赖 anyhow / tokio / galax-mcp，modify_all 与 broadcast 无需新增依赖；parse_yaml 依赖 serde_yaml，保留在 galax-config。
-- 实体级校验子集（id/uri 非空、MCP 保留字/下划线/OpenAPI 来源非空等不需要全量配置的规则）随 validate() 一并下沉并拆为独立函数（如 `validate_route_entity` / `validate_mcp_entity`），供 MySQL 行级 CRUD 在 store 层调用；交叉校验（域名引用证书、base_path 冲突、upstream 存在性）只在 modify_all 全量路径执行（见 §7.2）。
+- validate() 保留为 galax-common 中 DynamicConfig 的 inherent method，并返回纯类型 `ConfigValidationError`；`galax-config` 在持久化边界统一映射为 `StoreError::Validation`。`galax-common` 不依赖 tokio / async-trait / galax-mcp。
+- 实体级校验子集（id/uri 非空、MCP 保留字/下划线/OpenAPI 来源非空等不需要全量配置的规则）保留在 galax-common，供控制台与存储层复用；交叉校验（域名引用证书、base_path 冲突、upstream 存在性）在全量 `validate()` 中执行。
 - subscribe() 必填，不推送当前状态；消费方**先 subscribe 后 load_config**。
-- upsert_route 返回 bool 区分新增/更新。
+- `modify_all_snapshot()` 返回写后共享快照，供 `CachedConfigStore` 立即提交；`modify_all()` 默认委托它并丢弃快照，保持控制台调用契约简单。
+
+### 3.3.1 CachedConfigStore 权威快照
+
+位置：`galax-config/src/store/cached.rs`。
+
+- 构造顺序固定为「订阅后端 → 加载初始快照 → 启动监听」，消除启动窗口漏事件。
+- `modify_all` 在后端写成功后持提交锁安装新快照，并立即广播与上一权威快照的真实差异；控制台与数据面共享同一 Arc 快照。
+- 外部变更通知只作为唤醒信号，监听任务重新读取后端最新内容后提交，晚到旧事件不会覆盖新状态。
+- 通知携带单调递增 `sequence`，重复或落后事件被丢弃；订阅落后时直接全量重载。
+- 后端不再必须在广播前推进 `prev`；广播失败时保留旧 diff 基线，由下一次变更累积差异，根治永久漏维度。
+- 控制台不再维护 500ms TTL 与 SingleFlight 缓存，写后可见性由同一提交管线保证。
 
 ---
 
@@ -379,22 +390,12 @@ pub trait ConfigStore: Send + Sync {
 
 ```
 ConfigStore: Send + Sync（object-safe，可作为 Arc<dyn ConfigStore>）
-├── load_config()          // 全量读（必填）
-├── modify_all(闭包)        // 全量原子 read-modify-write（唯一写入口；只读后端默认 bail）
-├── subscribe()            // 唯一通知通道（broadcast<Vec<ConfigEvent>>，必填）
-├── upsert_route()         // 路由 CRUD（默认委托 modify_all；DB 后端可覆盖为行级）
-├── delete_route()
-├── update_route_with()    // 单路由原位修改（插件嵌套修改；默认委托 modify_all，MySQL 覆盖为行锁）
-├── upsert_global_plugin() // 全局插件 CRUD
-├── delete_global_plugin()
-├── upsert_service()       // 服务配置 CRUD
-├── delete_service()
-├── upsert_certificate()   // 证书 CRUD
-├── delete_certificate()
-├── upsert_domain()        // 域名 CRUD
-├── delete_domain()
-├── upsert_mcp_service()   // MCP 服务 CRUD
-└── delete_mcp_service()
+├── load_config()            // 全量读（必填）
+├── modify_all(闭包)          // 全量原子 read-modify-write（控制台唯一写入口）
+├── modify_all_snapshot(闭包) // 写后返回共享快照（快照装饰器使用）
+├── subscribe()              // 唯一通知通道（broadcast<ConfigNotification>，必填）
+├── snapshot()               // 权威只读快照；裸后端默认 None，装饰器返回 Arc<DynamicConfig>
+└── shutdown()               // 停止监听/轮询任务
 ```
 
 > **MCP 全局配置说明**：当前 trait 未提供 MCP 全局配置（`McpGlobalConfig`：path_prefix / sse_endpoint_mode / response_buffer_limit）和 MCP 全局插件（`mcp.plugins`）的 CRUD 方法。Console 目前也无此 API，该配置仅通过 YAML 文件设置。MySQL 已预留 `mcp_global` 和 `mcp_global_plugins` 表，待未来 Console 需要时再增加对应 CRUD 方法（P8 阶段为候选）。

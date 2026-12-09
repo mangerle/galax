@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 use galax_common::DiscoveryConfig;
-use galax_config::{ConfigNotification, ConfigStore, DynamicConfigSpec};
+use galax_config::{ChangeMask, ConfigNotification, ConfigStore, DiscoveryDiff, DynamicConfigSpec};
 use galax_core::Gateway;
 
 /// 动态配置初始化句柄，供控制面循环消费事件。
@@ -90,6 +90,9 @@ pub(crate) async fn init_config_store(
 pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigStoreInit) {
     let ConfigStoreInit { store, mut rx } = init;
     let shutdown = gateway.shutdown_token();
+    let mut retry_interval = tokio::time::interval(std::time::Duration::from_secs(5));
+    retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    retry_interval.tick().await;
 
     loop {
         tokio::select! {
@@ -121,6 +124,25 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                     Err(broadcast::error::RecvError::Closed) => {
                         log::warn!("配置事件通道已关闭，监听循环退出");
                         break;
+                    }
+                }
+            }
+            _ = retry_interval.tick() => {
+                if gateway.has_pending_dirty() {
+                    log::warn!("检测到配置重建脏维度，开始定时对账重试");
+                    match store.load_config().await {
+                        Ok(config) => {
+                            gateway
+                                .apply_config_events(
+                                    Arc::new(config),
+                                    ChangeMask::EMPTY,
+                                    &DiscoveryDiff::default(),
+                                )
+                                .await;
+                        }
+                        Err(e) => {
+                            log::warn!("配置重建重试读取权威快照失败，保留旧状态: {:?}", e);
+                        }
                     }
                 }
             }

@@ -1,8 +1,10 @@
-use axum::{Router, http::StatusCode, response::IntoResponse};
-#[cfg(not(feature = "embed"))]
+use axum::Router;
+#[cfg(feature = "embed")]
+use axum::{http::StatusCode, response::IntoResponse};
+#[cfg(feature = "runtime-assets")]
 use std::path::{Path, PathBuf};
 
-#[cfg(not(feature = "embed"))]
+#[cfg(feature = "runtime-assets")]
 use tower_http::services::{ServeDir, ServeFile};
 
 // 如果启用了编译期嵌入特性，声明嵌入前端资源的结构体
@@ -43,7 +45,7 @@ pub fn setup_frontend_routing(app: Router) -> Router {
     app.fallback(fallback_embed_handler)
 }
 
-#[cfg(not(feature = "embed"))]
+#[cfg(feature = "runtime-assets")]
 pub fn setup_frontend_routing(app: Router) -> Router {
     let frontend_dist_path = if Path::new("./dist").exists() {
         PathBuf::from("./dist")
@@ -67,4 +69,10 @@ pub fn setup_frontend_routing(app: Router) -> Router {
         log::warn!("未启用嵌入且前端 dist 目录不存在，当前控制台仅以 API 模式运行");
         app
     }
+}
+
+#[cfg(not(any(feature = "embed", feature = "runtime-assets")))]
+pub fn setup_frontend_routing(app: Router) -> Router {
+    log::warn!("未启用前端嵌入或运行期资源托管，当前控制台仅以 API 模式运行");
+    app
 }

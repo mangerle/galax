@@ -111,7 +111,10 @@ pub struct GatewayState {
 pub struct ControlPlane {
     pub(super) discovered_services: Arc<ArcSwap<HashSet<String>>>,
     pub(super) last_synced_discovery: Arc<parking_lot::Mutex<Option<Vec<DiscoveryConfig>>>>,
+    /// 控制面唯一写通道：所有配置、超时、发现集合与路由快照变更均由此锁串行化。
     pub(crate) state_mutex: Arc<tokio::sync::Mutex<()>>,
+    /// 发现源对账独立串行锁：避免旧批次在锁外删除新批次刚加入的源。
+    pub(super) discovery_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) rebuild_fail_count: Arc<AtomicU64>,
     pub(super) ready: Arc<AtomicBool>,
     pub config_store: Arc<RwLock<Option<Arc<dyn ConfigStore>>>>,
@@ -210,6 +213,7 @@ impl Gateway {
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
             last_synced_discovery: Arc::new(parking_lot::Mutex::new(None)),
             state_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            discovery_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
             ready: Arc::new(AtomicBool::new(false)),
             config_store: Arc::new(RwLock::new(None)),
@@ -234,18 +238,18 @@ impl Gateway {
         self.engine.session_registry.shutdown();
     }
 
-    /// 热更新全局默认超时基线，并持 `state_mutex` 串行刷新当前路由快照中的预计算超时策略。
-    pub async fn update_global_timeouts(&self, tc: &TimeoutConfig) {
+    /// 热更新全局默认超时基线，并持 `state_mutex` 重建完整路由快照后一次提交。
+    ///
+    /// # Errors
+    /// 路由快照重建失败时保留旧超时基线与旧状态，并登记待重试脏维度。
+    pub async fn update_global_timeouts(&self, tc: &TimeoutConfig) -> Result<()> {
         let _guard = self.control.state_mutex.lock().await;
         let new_global = GlobalTimeouts::from_config(tc);
-        self.engine
-            .global_timeouts
-            .store(Arc::new(new_global.clone()));
-        let base = self.engine.base_config.load();
+        let base = self.engine.base_config.load_full();
         let current = self.engine.state.load_full();
         let mut next = (*current).clone();
         let explicit_routes = builder::collect_explicit_routes(&base);
-        if let Ok(rebuilt_registry) = RouteRegistry::with_payload(explicit_routes, |route| {
+        let rebuilt_registry = match RouteRegistry::with_payload(explicit_routes, |route| {
             let plugins = current
                 .route_registry
                 .entries()
@@ -260,8 +264,10 @@ impl Gateway {
                 direct_target: builder::preparse_direct_target(route),
             })
         }) {
-            next.route_registry = Arc::new(rebuilt_registry);
-        }
+            Ok(registry) => registry,
+            Err(e) => return Err(e.context("重建全局超时路由快照失败")),
+        };
+        next.route_registry = Arc::new(rebuilt_registry);
         let mut next_dyn = HashMap::with_capacity(current.dynamic_routes.len());
         for (svc, entry) in current.dynamic_routes.iter() {
             next_dyn.insert(
@@ -283,7 +289,14 @@ impl Gateway {
             );
         }
         next.dynamic_routes = Arc::new(next_dyn);
+        self.engine.global_timeouts.store(Arc::new(new_global));
         self.engine.state.store(Arc::new(next));
+        Ok(())
+    }
+
+    /// 是否存在等待下一次配置事件驱动重试的脏维度。
+    pub fn has_pending_dirty(&self) -> bool {
+        !self.control.pending_dirty_mask.lock().is_empty()
     }
 
     /// 读取 [`try_build_state`] 失败累计次数

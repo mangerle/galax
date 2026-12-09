@@ -157,7 +157,6 @@ pub async fn update_global_plugin(
     match result {
         Ok(()) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
-            state.invalidate_config_cache();
             log::info!(
                 "成功更新全局插件 [{}] 状态，enabled={}",
                 plugin_name,

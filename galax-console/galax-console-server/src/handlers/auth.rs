@@ -153,10 +153,10 @@ fn is_user_record_valid(
         .is_some_and(|u| u.role == role && (iat as i64) >= u.updated_at)
 }
 
-/// 鉴权回查:统一复用 `AppState::load_config_cached()` 的 SingleFlight 防击穿缓存，
+/// 鉴权回查:统一复用配置仓库的权威共享快照，
 /// 校验用户存在、角色未变且令牌签发时刻不早于最近改密/变更时间。
 ///
-/// - 配置源瞬时故障时，若有过期配置快照则继续校验该快照；若连快照都没有则 fail-open 放行并递增告警指标。
+/// - 配置源瞬时故障时，若已有内存快照则继续校验该快照；若连快照都没有则 fail-open 放行并递增告警指标。
 async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole, iat: u64) -> bool {
     let cfg = match state.load_config_cached().await {
         Ok(cfg) => Some(cfg),
@@ -165,11 +165,7 @@ async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole,
                 "鉴权回查读取配置失败,尝试使用历史快照(存储瞬时故障): {:?}",
                 e
             );
-            state
-                .config_cache
-                .lock()
-                .as_ref()
-                .map(|(_, cached)| cached.clone())
+            state.config_store.snapshot()
         }
     };
     match cfg {
@@ -198,9 +194,8 @@ pub async fn require_admin(
 
 /// 查询控制台初始化状态。前端据此判断显示引导页或登录页。
 pub async fn setup_status_handler(State(state): State<Arc<AppState>>) -> Response {
-    // 走短 TTL 配置快照缓存:本端点为公开无鉴权端点(无任何限流),旧实现每次
-    // 请求全量加载配置(File 后端大配置解析可达秒级),洪泛可占满 spawn_blocking
-    // 池并放大存储负载。写路径成功后会显式失效缓存,初始化状态最多滞后 500ms。
+    // 读取配置仓库维护的权威共享快照:本端点为公开无鉴权端点(无任何限流),
+    // 避免每次请求全量加载与解析配置，也避免写后 TTL 窗口导致初始化状态滞后。
     let initialized = match state.load_config_cached().await {
         Ok(config) => !config.users.is_empty(),
         Err(e) => {
@@ -274,7 +269,6 @@ pub async fn setup_init_handler(
     match result {
         Ok(()) => {
             // 配置快照缓存失效:初始化成功立即生效
-            state.invalidate_config_cache();
             let (proto, port) = state.system_info.gateway_listen_info();
             issue_login_response(
                 &payload.username,
@@ -327,9 +321,8 @@ pub async fn login_handler(
             "登录尝试过于频繁,请稍后再试",
         );
     }
-    // 走短 TTL 配置快照缓存:登录为公开可洪泛端点,旧实现每次请求全量加载
-    // 配置(File 大配置解析可达秒级),攻击流量可占满 spawn_blocking 池。
-    // 用户写路径成功后会显式失效缓存,新建/停用用户最多滞后 500ms 可见。
+    // 登录为公开可洪泛端点，直接读取配置仓库的权威共享快照，避免全量解析
+    // 占满阻塞线程池；用户写入成功后快照与通知在同一提交管线内同步更新。
     let config = match state.load_config_cached().await {
         Ok(c) => c,
         Err(e) => {

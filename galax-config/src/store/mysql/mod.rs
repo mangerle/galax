@@ -282,14 +282,21 @@ async fn run_poller_loop(
         };
 
         last_version = fetched_ver;
-        prev_config = Some(new_arc.clone());
 
         if !mask.is_empty() {
-            let _ = event_tx.send(ConfigNotification {
-                config: new_arc,
-                mask,
-                discovery,
-            });
+            let sent = event_tx
+                .send(ConfigNotification {
+                    sequence: seq,
+                    config: new_arc.clone(),
+                    mask,
+                    discovery,
+                })
+                .is_ok();
+            if sent {
+                prev_config = Some(new_arc);
+            }
+        } else {
+            prev_config = Some(new_arc);
         }
     }
 }
@@ -305,7 +312,7 @@ impl ConfigStore for MysqlConfigStore {
         Ok(snapshot.map(|(_, cfg)| cfg).unwrap_or_default())
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+    async fn modify_all_snapshot(&self, modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
         let mut tx = with_query_timeout("开启 MySQL 配置事务", async {
             self.pool.begin().await.context("开启 MySQL 事务失败")
         })
@@ -348,7 +355,8 @@ impl ConfigStore for MysqlConfigStore {
             tx.commit().await.context("提交 MySQL 事务失败")?;
             Ok(())
         })
-        .await
+        .await?;
+        Ok(Arc::new(config))
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {

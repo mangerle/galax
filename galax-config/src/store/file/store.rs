@@ -141,7 +141,7 @@ impl ConfigStore for FileConfigStore {
             .context("加载动态配置任务 join 失败")?
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+    async fn modify_all_snapshot(&self, modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
         let _guard = self.write_lock.lock().await;
         let path = self.path.clone();
         let mut config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
@@ -152,15 +152,15 @@ impl ConfigStore for FileConfigStore {
         crate::store::validate_dynamic_config(&config)?;
         let path = self.path.clone();
         let cache = self.initial_cache.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        tokio::task::spawn_blocking(move || -> Result<DynamicConfig> {
             let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
             *cache.lock() = None;
             Self::write_atomic(&path, &content)?;
-            Ok(())
+            Ok(config)
         })
         .await
-        .context("写回配置任务 join 失败")??;
-        Ok(())
+        .context("写回配置任务 join 失败")?
+        .map(Arc::new)
     }
 
     async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>> {

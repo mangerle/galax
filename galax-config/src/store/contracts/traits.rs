@@ -120,6 +120,8 @@ impl DiscoveryDiff {
 /// 并杜绝事件与快照版本错位导致的状态撕裂。
 #[derive(Debug, Clone)]
 pub struct ConfigNotification {
+    /// 同一配置仓库内单调递增的事件序号，用于丢弃晚到的旧版本通知。
+    pub sequence: u64,
     /// 与本批变更严格对应的新版完整动态配置共享快照（零拷贝传递）
     pub config: Arc<DynamicConfig>,
     /// 变更维度位掩码
@@ -149,12 +151,27 @@ pub trait ConfigStore: Send + Sync {
     ///
     /// 闭包返回 `Err` 或 `config.validate()` 失败时整体回滚/放弃写入，
     /// 且必须完整透传原始 [`crate::store::StoreError`] 类型链。
-    async fn modify_all(&self, _modify: ConfigModify<'_>) -> Result<()> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
+        self.modify_all_snapshot(modify).await.map(|_| ())
+    }
+
+    /// 执行原子写入并返回已持久化的新快照。
+    ///
+    /// 裸后端覆写本方法以省去写后二次读取；快照装饰器据此立即提交内存状态与通知。
+    async fn modify_all_snapshot(&self, _modify: ConfigModify<'_>) -> Result<Arc<DynamicConfig>> {
         anyhow::bail!("当前配置源不支持写入操作")
     }
 
     /// 订阅配置变更通知流。消费方须先调用 `subscribe()` 再调用 `load_config()` 避免漏事件。
     async fn subscribe(&self) -> Result<broadcast::Receiver<ConfigNotification>>;
+
+    /// 返回当前权威内存快照；未实现快照缓存的裸后端返回 `None`。
+    ///
+    /// 控制台读路径与数据面提交路径统一消费该快照，避免自建 TTL 缓存造成
+    /// 写后延迟、SingleFlight 重复与多份状态漂移。
+    fn snapshot(&self) -> Option<Arc<DynamicConfig>> {
+        None
+    }
 
     /// 通知配置仓库停止后台监听或轮询任务，配合网关全局停机优雅退场。
     fn shutdown(&self) {}

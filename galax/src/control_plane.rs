@@ -275,9 +275,18 @@ async fn run_startup_config_watch_loop(
                 };
 
                 if new_cfg.timeout != current_timeout {
-                    gateway.update_global_timeouts(&new_cfg.timeout).await;
-                    current_timeout = new_cfg.timeout;
-                    log::info!("已热更新全局默认超时基线（timeout）");
+                    match gateway.update_global_timeouts(&new_cfg.timeout).await {
+                        Ok(()) => {
+                            current_timeout = new_cfg.timeout;
+                            log::info!("已热更新全局默认超时基线（timeout）");
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "全局默认超时基线热更新失败，保留旧基线并等待下次配置事件重试: {:?}",
+                                e
+                            );
+                        }
+                    }
                 }
 
                 if new_cfg.log.level != current_log_level {

@@ -128,7 +128,6 @@ pub async fn create_tls_certificate(
     match result {
         Ok(_) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
-            state.invalidate_config_cache();
             log::info!("成功保存证书 [id={}] 到配置", cert_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
@@ -166,7 +165,6 @@ pub async fn delete_tls_certificate(
     match result {
         Ok(()) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
-            state.invalidate_config_cache();
             log::info!("成功删除证书 [id={}]", id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }

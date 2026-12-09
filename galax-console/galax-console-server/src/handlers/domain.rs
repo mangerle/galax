@@ -74,7 +74,6 @@ pub async fn create_domain(
     match result {
         Ok(_) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
-            state.invalidate_config_cache();
             log::info!("成功保存域名配置 [name={}] 到配置", payload.name);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
@@ -97,7 +96,6 @@ pub async fn delete_domain(
     {
         Ok(()) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
-            state.invalidate_config_cache();
             log::info!("成功删除域名 [name={}]", name);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }

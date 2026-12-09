@@ -51,7 +51,6 @@ pub async fn create_route(
     match result {
         Ok(()) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
-            state.invalidate_config_cache();
             log::info!("成功添加路由 [name={}]", payload.name);
             // 资源创建语义:201 Created(与 create_user 一致),200 OK 会让
             // 前端无法区分创建成功与幂等更新成功。
@@ -102,7 +101,6 @@ pub async fn update_route(
 
     match result {
         Ok(()) => {
-            state.invalidate_config_cache();
             log::info!("成功更新路由 [id={}]", route_id);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
@@ -134,7 +132,6 @@ pub async fn delete_route(
     match result {
         Ok(()) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
-            state.invalidate_config_cache();
             log::info!("成功删除路由 [id={}]", route_id_for_log);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
@@ -265,7 +262,6 @@ pub async fn update_route_plugin(
 
     match result {
         Ok(()) => {
-            state.invalidate_config_cache();
             log::info!("成功更新路由 [id={}] 的插件配置", route_id);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }

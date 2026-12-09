@@ -76,7 +76,6 @@ pub async fn create_user(
     match result {
         Ok(()) => {
             // 配置快照缓存失效:新用户立即可登录并访问 API
-            state.invalidate_config_cache();
             StatusCode::CREATED.into_response()
         }
         Err(e) => {
@@ -153,7 +152,6 @@ pub async fn update_user(
     match result {
         Ok(()) => {
             // 配置快照缓存失效:角色/密码变更立即生效(被降级/改密用户的旧 token 不再放行)
-            state.invalidate_config_cache();
             Json(ApiResponse::success(())).into_response()
         }
         Err(e) => {
@@ -204,7 +202,6 @@ pub async fn delete_user(
     match result {
         Ok(()) => {
             // 配置快照缓存失效:被删用户的 token 立即失效
-            state.invalidate_config_cache();
             Json(ApiResponse::success(())).into_response()
         }
         Err(e) => {

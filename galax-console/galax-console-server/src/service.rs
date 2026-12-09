@@ -176,59 +176,19 @@ pub struct AppState {
     pub(crate) login_limiter: LoginRateLimiter,
     /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
     pub(crate) setup_semaphore: Arc<Semaphore>,
-    /// 配置快照短 TTL 缓存:(快照时刻, 配置快照)。
-    /// 避免每个 API 请求都全量解析配置(File 后端大配置下解析可达秒级阻塞);
-    /// 写路径成功后立即失效,读路径最多滞后 TTL 后可见新配置。
-    pub(crate) config_cache:
-        parking_lot::Mutex<Option<(std::time::Instant, Arc<galax_common::DynamicConfig>)>>,
-    /// 配置加载 single-flight 锁:缓存过期后 N 个并发请求只放行一个全量加载,
-    /// 其余在锁上等待后双检读缓存(旧实现 N 个请求各自 load_config,
-    /// N 次磁盘读 + N 次全量 YAML 解析)。
-    pub(crate) config_load_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
-    /// 短 TTL 配置快照读取:命中缓存直接返回 Arc 快照,未命中则全量加载并
-    /// 刷新缓存(加载失败不更新缓存,下次请求重试)。
+    /// 读取配置仓库装饰器维护的权威共享快照。
+    ///
+    /// 自定义测试仓库未提供快照能力时才退化为一次后端加载。
     pub(crate) async fn load_config_cached(
         &self,
     ) -> anyhow::Result<Arc<galax_common::DynamicConfig>> {
-        use std::time::{Duration, Instant};
-        // 短 TTL:写路径成功后会显式失效缓存,TTL 仅为存储瞬时故障/外部直改的兜底
-        const CACHE_TTL: Duration = Duration::from_millis(500);
-
-        let cached: Option<Arc<galax_common::DynamicConfig>> = {
-            let cache = self.config_cache.lock();
-            cache
-                .as_ref()
-                .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
-                .map(|(_, cfg)| cfg.clone())
-        };
-        if let Some(cfg) = cached {
-            return Ok(cfg);
+        if let Some(snapshot) = self.config_store.snapshot() {
+            return Ok(snapshot);
         }
-        // single-flight:并发未命中时只放行一个全量加载(tokio Mutex 异步感知,
-        // 锁上等待不阻塞 worker;加载失败会释放锁,后续请求各自重试)。
-        let _guard = self.config_load_lock.lock().await;
-        // 双检:等待期间其他请求可能已完成加载并写回缓存
-        let cached: Option<Arc<galax_common::DynamicConfig>> = {
-            let cache = self.config_cache.lock();
-            cache
-                .as_ref()
-                .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
-                .map(|(_, cfg)| cfg.clone())
-        };
-        if let Some(cfg) = cached {
-            return Ok(cfg);
-        }
-        let cfg = Arc::new(self.config_store.load_config().await?);
-        *self.config_cache.lock() = Some((Instant::now(), cfg.clone()));
-        Ok(cfg)
-    }
-
-    /// 写路径成功后失效配置快照缓存,保证下一次读立即看到最新配置。
-    pub(crate) fn invalidate_config_cache(&self) {
-        *self.config_cache.lock() = None;
+        Ok(Arc::new(self.config_store.load_config().await?))
     }
 }
 
@@ -424,8 +384,6 @@ async fn start_console_server(
         jwt_secret: jwt_secret_bytes,
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),
-        config_cache: parking_lot::Mutex::new(None),
-        config_load_lock: tokio::sync::Mutex::new(()),
     });
 
     let app = build_app_router(state);
