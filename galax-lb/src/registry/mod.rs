@@ -47,11 +47,14 @@ pub struct LoadBalancerRegistry {
     health_check_semaphore: Arc<tokio::sync::Semaphore>,
     /// 纳管全部健康检查探测任务的 JoinSet，Drop 时统一 abort，避免孤儿任务泄漏
     health_check_tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
+    /// 纳管退订、旧订阅清理等后台维护任务，禁止裸 spawn 后丢弃句柄。
+    maintenance_tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl Drop for LoadBalancerRegistry {
     fn drop(&mut self) {
         self.health_check_tasks.lock().abort_all();
+        self.maintenance_tasks.lock().abort_all();
         for entry in self.cells.iter() {
             if let Some(Ok((_, handle))) = entry.value().get() {
                 handle.abort();
@@ -80,6 +83,7 @@ impl LoadBalancerRegistry {
                 MAX_CONCURRENT_HEALTH_CHECKS,
             )),
             health_check_tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
+            maintenance_tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
         }
     }
 
@@ -109,7 +113,7 @@ impl LoadBalancerRegistry {
 
     /// 获取已加载的所有服务的负载均衡器快照，供控制台等查询运行时状态。
     pub fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
-        let mut map = HashMap::new();
+        let mut map = HashMap::with_capacity(self.cells.len());
         for entry in self.cells.iter() {
             if let Some(Ok((lb, _))) = entry.value().get() {
                 map.insert(entry.key().clone(), lb.clone());
@@ -172,6 +176,12 @@ impl LoadBalancerRegistry {
                     .copied()
                     .unwrap_or(LbPolicy::RoundRobin);
                 lb.reconfigure_policy(latest_policy);
+                let latest_health = self
+                    .health_check_configs
+                    .load()
+                    .get(service_name)
+                    .and_then(|config| config.clone());
+                lb.reconfigure_health_check(latest_health.as_ref());
                 self.refresh_ready_cache();
                 Ok(lb.clone())
             }
@@ -305,9 +315,13 @@ impl LoadBalancerRegistry {
             if let Some(dc) = self.discovery_client.get().cloned()
                 && tokio::runtime::Handle::try_current().is_ok()
             {
-                tokio::spawn(async move {
+                let mut tasks = self.maintenance_tasks.lock();
+                while tasks.try_join_next().is_some() {}
+                tasks.spawn(async move {
                     for svc in removed {
-                        let _ = dc.unwatch_service(&svc).await;
+                        if let Err(e) = dc.unwatch_service(&svc).await {
+                            log::warn!("服务 [{}] 订阅回收失败: {:?}", svc, e);
+                        }
                     }
                 });
             }

@@ -226,13 +226,18 @@ impl CompiledBackendSet {
             return Some(subset[0].clone());
         }
         match &self.selector {
-            CompiledSelector::RoundRobin { cursor }
-            | CompiledSelector::WeightedRoundRobin { cursor, .. } => {
-                if matches!(self.policy, LbPolicy::WeightedRoundRobin) {
-                    let schedule = build_wrr_schedule(subset);
-                    if !schedule.is_empty() {
-                        let step = cursor.next() % schedule.len();
-                        return Some(subset[schedule[step]].clone());
+            CompiledSelector::RoundRobin { cursor } => {
+                let idx = cursor.next() % subset.len();
+                Some(subset[idx].clone())
+            }
+            CompiledSelector::WeightedRoundRobin { schedule, cursor } => {
+                let filter = IndexFilter::from_nodes(&self.nodes, subset);
+                if !schedule.is_empty() {
+                    let start = cursor.next() % schedule.len();
+                    for &node_idx in schedule[start..].iter().chain(schedule[..start].iter()) {
+                        if filter.contains(node_idx) {
+                            return self.nodes.get(node_idx).cloned();
+                        }
                     }
                 }
                 let idx = cursor.next() % subset.len();
@@ -245,9 +250,27 @@ impl CompiledBackendSet {
             CompiledSelector::WeightedRandom { .. } => choose_weighted_random_linear(subset),
             CompiledSelector::LeastConnections => choose_least_connections(subset),
             CompiledSelector::PowerOfTwoChoices => choose_p2c(subset),
-            CompiledSelector::ConsistentHash { .. } => {
-                let ring = build_consistent_hash_ring(subset);
-                choose_consistent_hash(subset, &ring, key)
+            CompiledSelector::ConsistentHash { ring } => {
+                if ring.is_empty() {
+                    let idx = rand_usize(subset.len());
+                    return Some(subset[idx].clone());
+                }
+                let key_hash = match key {
+                    Some(k) if !k.is_empty() => fnv1a_hash(k),
+                    _ => {
+                        let idx = rand_usize(subset.len());
+                        return Some(subset[idx].clone());
+                    }
+                };
+                let filter = IndexFilter::from_nodes(&self.nodes, subset);
+                let pos = ring.partition_point(|&(h, _)| h < key_hash);
+                for &(_, node_idx) in ring[pos..].iter().chain(ring[..pos].iter()) {
+                    if filter.contains(node_idx) {
+                        return self.nodes.get(node_idx).cloned();
+                    }
+                }
+                let idx = rand_usize(subset.len());
+                Some(subset[idx].clone())
             }
         }
     }
@@ -483,6 +506,10 @@ fn build_consistent_hash_ring(nodes: &[Arc<LbNode>]) -> Vec<(u64, usize)> {
 enum IndexFilter<'a> {
     Bitmask128(u128),
     Slice(&'a [usize]),
+    NodeSubset {
+        nodes: &'a [Arc<LbNode>],
+        subset: &'a [Arc<LbNode>],
+    },
 }
 
 impl<'a> IndexFilter<'a> {
@@ -502,10 +529,18 @@ impl<'a> IndexFilter<'a> {
     }
 
     #[inline]
+    fn from_nodes(nodes: &'a [Arc<LbNode>], subset: &'a [Arc<LbNode>]) -> IndexFilter<'a> {
+        IndexFilter::NodeSubset { nodes, subset }
+    }
+
+    #[inline]
     fn contains(&self, idx: usize) -> bool {
         match self {
             Self::Bitmask128(mask) => idx < 128 && (*mask & (1u128 << idx)) != 0,
             Self::Slice(slice) => slice.contains(&idx),
+            Self::NodeSubset { nodes, subset } => nodes
+                .get(idx)
+                .is_some_and(|node| subset.iter().any(|candidate| Arc::ptr_eq(node, candidate))),
         }
     }
 }
