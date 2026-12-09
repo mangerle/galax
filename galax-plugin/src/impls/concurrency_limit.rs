@@ -69,13 +69,13 @@ impl ConcurrencyGuard {
     }
 
     fn release(&self) {
-        if !self.decremented.swap(true, Ordering::SeqCst) {
+        if !self.decremented.swap(true, Ordering::Relaxed) {
             // 安全递减，防止极端异常下 usize 下溢 (问题 22)
-            let prev = galax_common::atomic_saturating_dec(&self.counter, Ordering::SeqCst);
+            let prev = galax_common::atomic_saturating_dec(&self.counter, Ordering::Relaxed);
             // 当计数归零时，若为 IP 计数器则主动淘汰条目防止内存泄漏 (RES-2)
             if prev <= 1 {
                 if let Some((ip, ref map)) = self.ip_info {
-                    map.remove_if(&ip, |_k, v| v.load(Ordering::SeqCst) == 0);
+                    map.remove_if(&ip, |_k, v| v.load(Ordering::Relaxed) == 0);
                 }
             }
         }
@@ -222,7 +222,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
             let max_concurrency = self.max_concurrency.load(Ordering::Relaxed);
             // 尝试 CAS 递增并发计数
             loop {
-                let current = counter.load(Ordering::SeqCst);
+                let current = counter.load(Ordering::Relaxed);
                 if current >= max_concurrency {
                     log::warn!(
                         "ConcurrencyLimit: 当前并发数 [{}] 达到上限 [{}], 触发限制拒绝",
@@ -241,7 +241,12 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                 }
 
                 if counter
-                    .compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .compare_exchange_weak(
+                        current,
+                        current + 1,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
                     .is_ok()
                 {
                     break;
@@ -311,12 +316,12 @@ mod tests {
         let guard = ConcurrencyGuard::new(counter.clone(), Some((ip, ip_map.clone())));
 
         guard.release();
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
         // 归零后已从 map 移除
         assert!(!ip_map.contains_key(&ip));
 
         // 重复释放幂等
         guard.release();
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 }

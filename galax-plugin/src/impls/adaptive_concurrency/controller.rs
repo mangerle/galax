@@ -170,14 +170,14 @@ impl AdaptiveController {
         .clamp(cfg.min_concurrency, cfg.max_concurrency);
 
         loop {
-            let curr = self.current_concurrency.load(Ordering::SeqCst);
+            let curr = self.current_concurrency.load(Ordering::Relaxed);
             if curr >= effective_limit {
                 return Err("自适应动态并发限制达到上限");
             }
 
             if self
                 .current_concurrency
-                .compare_exchange_weak(curr, curr + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .compare_exchange_weak(curr, curr + 1, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
                 return Ok(());
