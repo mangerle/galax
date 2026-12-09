@@ -207,11 +207,6 @@ pub trait GatewayPlugin: Send + Sync {
         PluginPhases::ALL
     }
 
-    /// 声明插件是否覆盖了 `upstream_peer_filter` 钩子。
-    fn has_upstream_peer_filter(&self) -> bool {
-        false
-    }
-
     /// 尝试原位热更新插件配置（有状态插件如熔断器/限流器可覆写以保留运行时统计）。
     fn try_reconfigure(&self, _args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
         Ok(false)
@@ -296,12 +291,16 @@ pub trait GatewayPluginWithConfig: GatewayPlugin {
     /// 插件对应的配置结构体。
     type Config: serde::de::DeserializeOwned + Send + Sync;
 
-    /// 纯配置校验（默认反序列化后调用 `create_with_config`，有后台副作用的插件应显式覆写）。
+    /// 纯配置校验。
+    ///
+    /// 默认实现不实例化插件，避免预检触发缓存、线程、网络客户端等真实副作用；
+    /// 具有语义约束的插件必须显式覆写并只做解析与规则检查。
     fn validate_config(config: Self::Config) -> anyhow::Result<()>
     where
         Self: Sized,
     {
-        Self::create_with_config(config).map(|_| ())
+        let _ = config;
+        Ok(())
     }
 
     /// 基于强类型配置创建插件实例。

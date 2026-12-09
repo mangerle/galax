@@ -386,6 +386,17 @@ impl GatewayPlugin for RateLimitPlugin {
 impl GatewayPluginWithConfig for RateLimitPlugin {
     type Config = RateLimitConfig;
 
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        if !(300..600).contains(&config.rejected_status) {
+            anyhow::bail!("rejected_status 必须在 300..=599 范围内");
+        }
+        if let Some(KeySpec::Header { name }) = &config.key {
+            http::header::HeaderName::from_str(name)?;
+        }
+        let _ = Self::build_template(&config.algorithm)?;
+        Ok(())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         // 被限流的响应若以 2xx 下发,客户端与监控层会把它当成功处理,限流语义
         // 被完全掩盖(circuit_breaker 的 fallback_status 已拒绝 2xx,此处对齐)。

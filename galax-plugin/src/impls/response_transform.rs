@@ -288,6 +288,20 @@ impl GatewayPlugin for ResponseTransformPlugin {
 impl GatewayPluginWithConfig for ResponseTransformPlugin {
     type Config = ResponseTransformConfig;
 
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        if config.max_body_size == 0 {
+            anyhow::bail!("max_body_size 不能为 0");
+        }
+        if config.max_body_size > MAX_SYNC_BODY_SIZE {
+            anyhow::bail!(
+                "ResponseTransform max_body_size({} 字节) 超过同步转换硬上限 {} 字节",
+                config.max_body_size,
+                MAX_SYNC_BODY_SIZE
+            );
+        }
+        Ok(())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }

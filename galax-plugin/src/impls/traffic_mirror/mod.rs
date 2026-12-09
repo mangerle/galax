@@ -118,38 +118,38 @@ impl Drop for TrafficMirrorPlugin {
     }
 }
 
+fn parse_mirror_target(raw: &str) -> anyhow::Result<MirrorTarget> {
+    if let Some(service) = raw.strip_prefix("lb://") {
+        let service = service.trim_end_matches('/').trim().to_string();
+        if service.is_empty() {
+            anyhow::bail!("影子服务地址 target [{}] 缺少服务名", raw);
+        }
+        return Ok(MirrorTarget::LoadBalance {
+            service,
+            is_tls: false,
+        });
+    }
+    if let Some(service) = raw.strip_prefix("lbs://") {
+        let service = service.trim_end_matches('/').trim().to_string();
+        if service.is_empty() {
+            anyhow::bail!("影子服务地址 target [{}] 缺少服务名", raw);
+        }
+        return Ok(MirrorTarget::LoadBalance {
+            service,
+            is_tls: true,
+        });
+    }
+    let target_url = Url::parse(raw)
+        .map_err(|e| anyhow::anyhow!("影子服务地址 target [{}] 无效: {:?}", raw, e))?;
+    if target_url.scheme() != "http" && target_url.scheme() != "https" {
+        anyhow::bail!("影子服务地址 scheme 必须为 http、https、lb 或 lbs: {}", raw);
+    }
+    Ok(MirrorTarget::Direct(target_url))
+}
+
 impl TrafficMirrorPlugin {
     pub fn new(config: TrafficMirrorConfig) -> anyhow::Result<Self> {
-        let target = if let Some(svc) = config.target.strip_prefix("lb://") {
-            let service = svc.trim_end_matches('/').trim().to_string();
-            if service.is_empty() {
-                anyhow::bail!("影子服务地址 target [{}] 缺少服务名", config.target);
-            }
-            MirrorTarget::LoadBalance {
-                service,
-                is_tls: false,
-            }
-        } else if let Some(svc) = config.target.strip_prefix("lbs://") {
-            let service = svc.trim_end_matches('/').trim().to_string();
-            if service.is_empty() {
-                anyhow::bail!("影子服务地址 target [{}] 缺少服务名", config.target);
-            }
-            MirrorTarget::LoadBalance {
-                service,
-                is_tls: true,
-            }
-        } else {
-            let target_url = Url::parse(&config.target).map_err(|e| {
-                anyhow::anyhow!("影子服务地址 target [{}] 无效: {:?}", config.target, e)
-            })?;
-            if target_url.scheme() != "http" && target_url.scheme() != "https" {
-                anyhow::bail!(
-                    "影子服务地址 scheme 必须为 http、https、lb 或 lbs: {}",
-                    config.target
-                );
-            }
-            MirrorTarget::Direct(target_url)
-        };
+        let target = parse_mirror_target(&config.target)?;
 
         if !(0.0..=1.0).contains(&config.sample_rate) {
             anyhow::bail!(
@@ -433,6 +433,20 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 
 impl GatewayPluginWithConfig for TrafficMirrorPlugin {
     type Config = TrafficMirrorConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        parse_mirror_target(&config.target)?;
+        if !(0.0..=1.0).contains(&config.sample_rate) {
+            anyhow::bail!(
+                "镜像采样率 sample_rate 必须落在 [0.0, 1.0] 区间内, 当前: {}",
+                config.sample_rate
+            );
+        }
+        if config.body_limit == 0 {
+            anyhow::bail!("body_limit 不能为 0");
+        }
+        Ok(())
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

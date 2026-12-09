@@ -299,6 +299,10 @@ fn parse_circuit_breaker_params(
 impl GatewayPluginWithConfig for CircuitBreakerPlugin {
     type Config = CircuitBreakerConfig;
 
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        parse_circuit_breaker_params(config).map(|_| ())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         let params = parse_circuit_breaker_params(config)?;
         Ok(Arc::new(CircuitBreakerPlugin::new(params)))

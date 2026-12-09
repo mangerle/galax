@@ -293,10 +293,6 @@ impl GatewayPlugin for TrafficRoutingPlugin {
 
         Ok(())
     }
-
-    fn has_upstream_peer_filter(&self) -> bool {
-        true
-    }
 }
 
 fn instance_matches_tag(

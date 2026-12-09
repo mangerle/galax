@@ -419,6 +419,22 @@ impl GatewayPlugin for WafLitePlugin {
 impl GatewayPluginWithConfig for WafLitePlugin {
     type Config = WafLiteConfig;
 
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        if !(200..=599).contains(&config.reject_status) {
+            anyhow::bail!(
+                "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
+                config.reject_status
+            );
+        }
+        if config.body_limit == 0 {
+            anyhow::bail!("body_limit 不能为 0");
+        }
+        let patterns: Vec<&str> = config.rules.iter().map(|rule| rule.pattern()).collect();
+        RegexSet::new(&patterns)
+            .map_err(|e| anyhow::anyhow!("编译 WAF 正则规则集失败: {:?}", e))?;
+        Ok(())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }

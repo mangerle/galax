@@ -250,6 +250,13 @@ impl CompressionPlugin {
 impl GatewayPluginWithConfig for CompressionPlugin {
     type Config = CompressionConfig;
 
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        if config.algorithms.is_empty() {
+            anyhow::bail!("algorithms 列表不能为空");
+        }
+        Ok(())
+    }
+
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))
     }

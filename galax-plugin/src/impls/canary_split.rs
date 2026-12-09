@@ -74,10 +74,6 @@ impl GatewayPlugin for CanarySplitPlugin {
         self.split(candidates);
         Ok(())
     }
-
-    fn has_upstream_peer_filter(&self) -> bool {
-        true
-    }
 }
 
 impl CanarySplitPlugin {
