@@ -233,31 +233,47 @@ impl RateLimitPlugin {
     /// last_access 保持新鲜,不会成为淘汰目标;被淘汰的是轮换攻击者留下的
     /// 最久闲置 key(与 console 登录限流器的 LRU 淘汰原则一致)。
     fn evict_lru(&self) {
-        let excess = self.entries.len().saturating_sub(MAX_ENTRIES);
+        let total = self.entries.len();
+        let excess = total.saturating_sub(MAX_ENTRIES);
         if excess == 0 {
+            self.entry_count.store(total, Ordering::Relaxed);
             return;
         }
-        // 收集 (key, last_access) 候选并按 last_access 线性选择最旧的 excess 个淘汰 (O(N))，
-        // 避免全表排序的 O(N log N) 开销。需 owned key: DashMap 移除须在释放只读借用之后。
-        let mut candidates: Vec<(String, Instant)> = self
-            .entries
-            .iter()
-            .map(|e| (e.key().clone(), e.value().last_access))
-            .collect();
-        let evict_count = excess.min(candidates.len());
-        if evict_count > 0 && evict_count < candidates.len() {
-            candidates.select_nth_unstable_by_key(evict_count - 1, |(_, t)| *t);
+        // 第一遍仅收集栈值 Instant（零 String 堆分配），定位第 excess 久远的截止时间
+        let mut times: Vec<Instant> = Vec::with_capacity(total);
+        times.extend(self.entries.iter().map(|e| e.value().last_access));
+        let evict_count = excess.min(times.len());
+        if evict_count == 0 {
+            return;
         }
-        for (k, _) in candidates.into_iter().take(evict_count) {
-            self.entries.remove(&k);
-        }
+        let (_, nth, _) = times.select_nth_unstable(evict_count - 1);
+        let cutoff = *nth;
+
+        // 第二遍先清理严格早于 cutoff 的条目（零 key 克隆）
+        self.entries.retain(|_, entry| entry.last_access >= cutoff);
+
+        // 若大量条目具有完全相同的 Instant 导致仍超上限，仅克隆少量 tie key 精准补删
         let remaining = self.entries.len();
-        self.entry_count.store(remaining, Ordering::Relaxed);
+        if remaining > MAX_ENTRIES {
+            let need_more = remaining - MAX_ENTRIES;
+            let tie_keys: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|e| e.value().last_access == cutoff)
+                .take(need_more)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in tie_keys {
+                self.entries.remove(&k);
+            }
+        }
+        let final_len = self.entries.len();
+        self.entry_count.store(final_len, Ordering::Relaxed);
         log::info!(
             "限流插件 DashMap 触发 LRU 硬淘汰:淘汰 {} 个 key(超上限 {} 个),当前 {} 个",
-            evict_count,
+            total.saturating_sub(final_len),
             excess,
-            remaining
+            final_len
         );
     }
 }
@@ -276,13 +292,7 @@ impl GatewayPlugin for RateLimitPlugin {
             Some(v) => v.clone(),
         };
         let cfg: RateLimitConfig = serde_json::from_value(val)?;
-        if !(300..600).contains(&cfg.rejected_status) {
-            anyhow::bail!("rejected_status 必须在 300..=599 范围内");
-        }
-        if let Some(KeySpec::Header { name }) = &cfg.key {
-            http::header::HeaderName::from_str(name)?;
-        }
-        let template = Self::build_template(&cfg.algorithm)?;
+        validate_rate_limit_config(&cfg)?;
         let cur = self.runtime.load();
         let same_family = matches!(
             (&cur.algorithm_spec, &cfg.algorithm),
@@ -297,8 +307,12 @@ impl GatewayPlugin for RateLimitPlugin {
         if cur.key_spec != cfg.key || !same_family {
             return Ok(false);
         }
+        // O(1) 原位更新共享参数，所有已存在活跃 key 立即按新阈值限流且保留当前状态
+        if !cur.template.reconfigure(&cfg.algorithm) {
+            return Ok(false);
+        }
         self.runtime.store(Arc::new(RateLimitRuntimeConfig {
-            template,
+            template: cur.template.clone(),
             algorithm_spec: cfg.algorithm,
             key_spec: cfg.key,
             rejected_status: cfg.rejected_status,
@@ -383,44 +397,59 @@ impl GatewayPlugin for RateLimitPlugin {
     }
 }
 
+fn validate_rate_limit_config(config: &RateLimitConfig) -> anyhow::Result<()> {
+    if !(300..600).contains(&config.rejected_status) {
+        anyhow::bail!(
+            "限流插件配置无效: rejected_status({}) 必须在 300..=599 范围内,\
+             2xx 会被客户端当作成功、1xx 无响应体语义",
+            config.rejected_status
+        );
+    }
+    if let Some(KeySpec::Header { name }) = &config.key {
+        http::header::HeaderName::from_str(name).map_err(|e| {
+            anyhow::anyhow!(
+                "限流 key.header.name [{}] 不是合法的 HTTP 头名: {}",
+                name,
+                e
+            )
+        })?;
+    }
+    match &config.algorithm {
+        AlgorithmSpec::TokenBucket {
+            capacity,
+            refill_rate,
+        } => {
+            if *capacity == 0 {
+                anyhow::bail!("令牌桶 capacity 必须大于 0");
+            }
+            if *refill_rate == 0 {
+                anyhow::bail!("令牌桶 refill_rate 必须大于 0");
+            }
+        }
+        AlgorithmSpec::SlidingWindow {
+            window_ms,
+            max_requests,
+        } => {
+            if *window_ms == 0 {
+                anyhow::bail!("滑动窗口 window_ms 必须大于 0");
+            }
+            if *max_requests == 0 {
+                anyhow::bail!("滑动窗口 max_requests 必须大于 0");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl GatewayPluginWithConfig for RateLimitPlugin {
     type Config = RateLimitConfig;
 
     fn validate_config(config: Self::Config) -> anyhow::Result<()> {
-        if !(300..600).contains(&config.rejected_status) {
-            anyhow::bail!("rejected_status 必须在 300..=599 范围内");
-        }
-        if let Some(KeySpec::Header { name }) = &config.key {
-            http::header::HeaderName::from_str(name)?;
-        }
-        let _ = Self::build_template(&config.algorithm)?;
-        Ok(())
+        validate_rate_limit_config(&config)
     }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
-        // 被限流的响应若以 2xx 下发,客户端与监控层会把它当成功处理,限流语义
-        // 被完全掩盖(circuit_breaker 的 fallback_status 已拒绝 2xx,此处对齐)。
-        // 1xx 同理:信息性响应无 body 语义。仅允许 3xx-5xx。
-        if !(300..600).contains(&config.rejected_status) {
-            anyhow::bail!(
-                "限流插件配置无效: rejected_status({}) 必须在 300..=599 范围内,\
-                 2xx 会被客户端当作成功、1xx 无响应体语义",
-                config.rejected_status
-            );
-        }
-        // KeySpec::Header 的头名构建期校验:非法头名(空格等)在运行期经
-        // http crate 隐式转换后 `headers.get` 恒返回 None,所有请求落入
-        // "missing" 共享桶——按用户限流静默退化为全网关共享配额,配置错误
-        // 不报错、语义大变(与 FaultInjection 的 match_header 校验同口径)。
-        if let Some(KeySpec::Header { name }) = &config.key {
-            http::header::HeaderName::from_str(name).map_err(|e| {
-                anyhow::anyhow!(
-                    "限流 key.header.name [{}] 不是合法的 HTTP 头名: {}",
-                    name,
-                    e
-                )
-            })?;
-        }
+        validate_rate_limit_config(&config)?;
         let template = Self::build_template(&config.algorithm)?;
         Ok(Arc::new(RateLimitPlugin {
             runtime: ArcSwap::new(Arc::new(RateLimitRuntimeConfig {

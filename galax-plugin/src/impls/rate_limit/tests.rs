@@ -230,3 +230,72 @@ async fn test_long_header_key_deterministic_hash() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_try_reconfigure_updates_existing_active_keys_immediately() {
+    let config = RateLimitConfig {
+        algorithm: AlgorithmSpec::SlidingWindow {
+            window_ms: 10_000,
+            max_requests: 2,
+        },
+        key: Some(super::KeySpec::Header {
+            name: "x-user".to_string(),
+        }),
+        rejected_status: 429,
+        rejected_message: default_rejected_message(),
+    };
+    let plugin = RateLimitPlugin::create_with_config(config).unwrap();
+
+    let send_req = |plugin: &Arc<dyn GatewayPlugin>, user: &str| {
+        let plugin = plugin.clone();
+        let user = user.to_string();
+        async move {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let stream: pingora::protocols::Stream = Box::new(server);
+            let mut session = Session::new_h1(stream);
+            let req_bytes =
+                format!("GET /api HTTP/1.1\r\nHost: localhost\r\nx-user: {user}\r\n\r\n");
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                client.write_all(req_bytes.as_bytes()).await.unwrap();
+            });
+            session.read_request().await.unwrap();
+            let mut ctx = PluginCtx::default();
+            plugin
+                .request_filter(&mut session, &mut ctx)
+                .resolve()
+                .await
+                .unwrap()
+        }
+    };
+
+    assert!(matches!(
+        send_req(&plugin, "alice").await,
+        PluginAction::Continue
+    ));
+    assert!(matches!(
+        send_req(&plugin, "alice").await,
+        PluginAction::Continue
+    ));
+    assert!(matches!(
+        send_req(&plugin, "alice").await,
+        PluginAction::ShortCircuit { status: 429, .. }
+    ));
+
+    // 原位热更新：将同窗口最大请求数从 2 扩容到 3，已有活跃 key "alice" 应立刻允许第 3 个请求
+    let updated_args = serde_json::json!({
+        "algorithm": { "type": "SlidingWindow", "window_ms": 10000, "max_requests": 3 },
+        "key": { "type": "Header", "name": "x-user" },
+        "rejected_status": 429,
+        "rejected_message": "limit"
+    });
+    assert!(plugin.try_reconfigure(Some(&updated_args)).unwrap());
+    assert!(
+        matches!(send_req(&plugin, "alice").await, PluginAction::Continue),
+        "热更新扩容后已有活跃 key 应保留既有窗口计数并立即放行第 3 次请求"
+    );
+    assert!(matches!(
+        send_req(&plugin, "alice").await,
+        PluginAction::ShortCircuit { status: 429, .. }
+    ));
+}

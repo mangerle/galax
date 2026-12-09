@@ -1,9 +1,17 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
+use super::AlgorithmSpec;
 use super::limiter::{RateLimitDecision, RateLimiter};
+
+#[derive(Clone, Copy)]
+struct TokenBucketParams {
+    capacity: u32,
+    refill_per_sec: f64,
+}
 
 /// 令牌桶内部状态。每个 key 一份,由插件通过 `new_instance` 克隆出独立实例。
 struct TokenBucketState {
@@ -15,29 +23,30 @@ struct TokenBucketState {
 
 /// 令牌桶限流器。
 ///
-/// 以恒定速率 `refill_per_sec` 向桶中补充令牌,桶容量上限为 `capacity`。
-/// 每个请求消耗 1 个令牌;令牌不足时拒绝,并计算「还需等待多久才能凑够 1 个令牌」
-/// 作为 `Retry-After` 提示。
-///
-/// 初始为满桶,允许短时突发流量(最多 `capacity` 个请求瞬时报批),
-/// 长期平均速率收敛到 `refill_per_sec`。
+/// 通过共享 `Arc<ArcSwap<TokenBucketParams>>` 保存速率与容量，热更新时 O(1) 原子替换，
+/// 所有已存在活跃 key 在保留当前剩余令牌的前提下立即按新阈值限流。
 pub struct TokenBucketLimiter {
-    capacity: u32,
-    refill_per_sec: f64,
+    params: Arc<ArcSwap<TokenBucketParams>>,
     state: Mutex<TokenBucketState>,
 }
 
 impl TokenBucketLimiter {
     /// 创建一个令牌桶限流器。
-    ///
-    /// - `capacity`:桶容量,即允许积压的最大令牌数,也即瞬时可放行的突发请求数。
-    /// - `refill_per_sec`:每秒补充的令牌数,即长期平均允许的 QPS。
     pub fn new(capacity: u32, refill_per_sec: f64) -> Self {
-        Self {
+        Self::with_shared_params(
+            Arc::new(ArcSwap::from_pointee(TokenBucketParams {
+                capacity,
+                refill_per_sec,
+            })),
             capacity,
-            refill_per_sec,
+        )
+    }
+
+    fn with_shared_params(params: Arc<ArcSwap<TokenBucketParams>>, initial_tokens: u32) -> Self {
+        Self {
+            params,
             state: Mutex::new(TokenBucketState {
-                tokens: capacity as f64, // 初始满桶,允许启动期突发
+                tokens: initial_tokens as f64, // 初始满桶,允许启动期突发
                 last_refill: Instant::now(),
             }),
         }
@@ -46,14 +55,15 @@ impl TokenBucketLimiter {
 
 impl RateLimiter for TokenBucketLimiter {
     fn try_acquire(&self) -> RateLimitDecision {
+        let p = self.params.load();
         let mut state = self.state.lock();
         let now = Instant::now();
 
-        // 1. 懒补充:按距上次补充的流逝时间,线性补充令牌,上限不超过容量
+        // 1. 懒补充:按距上次补充的流逝时间,线性补充令牌,上限不超过最新容量
         let elapsed = now
             .saturating_duration_since(state.last_refill)
             .as_secs_f64();
-        state.tokens = (state.tokens + elapsed * self.refill_per_sec).min(self.capacity as f64);
+        state.tokens = (state.tokens + elapsed * p.refill_per_sec).min(p.capacity as f64);
         state.last_refill = now;
 
         // 2. 令牌充足:扣减 1 个,放行
@@ -64,7 +74,7 @@ impl RateLimiter for TokenBucketLimiter {
 
         // 3. 令牌不足:计算还需等待多久才能凑够 1 个令牌,作为 Retry-After
         let need = 1.0 - state.tokens;
-        let retry_after_secs = need / self.refill_per_sec;
+        let retry_after_secs = need / p.refill_per_sec;
         let retry_after_ms = (retry_after_secs * 1000.0).ceil() as u64;
         RateLimitDecision::Denied {
             retry_after_ms: Some(retry_after_ms),
@@ -72,8 +82,26 @@ impl RateLimiter for TokenBucketLimiter {
     }
 
     fn new_instance(&self) -> Arc<dyn RateLimiter> {
-        // 克隆配置,状态归零(新 key 从满桶开始)
-        Arc::new(TokenBucketLimiter::new(self.capacity, self.refill_per_sec))
+        let cap = self.params.load().capacity;
+        Arc::new(TokenBucketLimiter::with_shared_params(
+            self.params.clone(),
+            cap,
+        ))
+    }
+
+    fn reconfigure(&self, spec: &AlgorithmSpec) -> bool {
+        let AlgorithmSpec::TokenBucket {
+            capacity,
+            refill_rate,
+        } = spec
+        else {
+            return false;
+        };
+        self.params.store(Arc::new(TokenBucketParams {
+            capacity: *capacity,
+            refill_per_sec: *refill_rate as f64,
+        }));
+        true
     }
 
     fn algorithm(&self) -> &'static str {
