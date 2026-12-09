@@ -85,14 +85,14 @@ pub async fn build_discovery_client_from_config(
                 resolve_interval_secs,
                 ip_version
             );
-            let client = DnsDiscoveryClient::new(
-                client_id,
-                service_name.clone(),
-                domain.clone(),
-                *port,
-                *resolve_interval_secs,
-                *ip_version,
-            )
+            let client = DnsDiscoveryClient::new(crate::DnsDiscoveryParams {
+                id: client_id,
+                service_name: service_name.clone(),
+                domain: domain.clone(),
+                port: *port,
+                resolve_interval_secs: *resolve_interval_secs,
+                ip_version: *ip_version,
+            })
             .await;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
         }

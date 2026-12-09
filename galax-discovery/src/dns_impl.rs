@@ -44,20 +44,31 @@ impl Drop for DnsDiscoveryClient {
     }
 }
 
+/// DnsDiscoveryClient 构造参数。
+pub struct DnsDiscoveryParams {
+    pub id: String,
+    pub service_name: String,
+    pub domain: String,
+    pub port: Option<u16>,
+    pub resolve_interval_secs: u64,
+    pub ip_version: IpVersion,
+}
+
 impl DnsDiscoveryClient {
     /// 创建 DNS 发现客户端,执行初始解析并启动后台周期解析任务。
     ///
     /// `port` 为 None 时实例端口设为 0(哨兵值),由 `select_lb_peer` 按路由
     /// TLS 设置解析为 80/443。`resolve_interval_secs` 为 0 时仅做初始解析,
     /// 不启动后台任务。初始解析失败不返回 Err(域名可能暂时不可达),后台任务会持续重试。
-    pub async fn new(
-        id: String,
-        service_name: String,
-        domain: String,
-        port: Option<u16>,
-        resolve_interval_secs: u64,
-        ip_version: IpVersion,
-    ) -> Self {
+    pub async fn new(params: DnsDiscoveryParams) -> Self {
+        let DnsDiscoveryParams {
+            id,
+            service_name,
+            domain,
+            port,
+            resolve_interval_secs,
+            ip_version,
+        } = params;
         let instances = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let hub = Arc::new(WatchHub::new());
         let shutdown_token = CancellationToken::new();
@@ -337,62 +348,43 @@ impl DiscoveryClient for DnsDiscoveryClient {
 mod tests {
     use super::*;
 
+    fn test_params(domain: &str, port: Option<u16>, interval: u64) -> DnsDiscoveryParams {
+        DnsDiscoveryParams {
+            id: "d1".to_string(),
+            service_name: "my-api".to_string(),
+            domain: domain.to_string(),
+            port,
+            resolve_interval_secs: interval,
+            ip_version: IpVersion::Ipv4,
+        }
+    }
+
     #[tokio::test]
     async fn client_name_and_id() {
-        let client = DnsDiscoveryClient::new(
-            "d1".to_string(),
-            "my-api".to_string(),
-            "nonexistent.invalid".to_string(),
-            Some(8080),
-            0,
-            IpVersion::Ipv4,
-        )
-        .await;
+        let client =
+            DnsDiscoveryClient::new(test_params("nonexistent.invalid", Some(8080), 0)).await;
         assert_eq!(client.client_name(), "Dns");
         assert_eq!(client.client_id(), "d1");
     }
 
     #[tokio::test]
     async fn get_instances_returns_empty_for_nonexistent_domain() {
-        let client = DnsDiscoveryClient::new(
-            "d1".to_string(),
-            "my-api".to_string(),
-            "nonexistent.invalid".to_string(),
-            Some(8080),
-            0,
-            IpVersion::Ipv4,
-        )
-        .await;
+        let client =
+            DnsDiscoveryClient::new(test_params("nonexistent.invalid", Some(8080), 0)).await;
         let insts = client.get_instances("my-api").await.unwrap();
         assert!(insts.is_empty(), "不可达域名应返回空实例列表");
     }
 
     #[tokio::test]
     async fn get_instances_returns_empty_for_wrong_service_name() {
-        let client = DnsDiscoveryClient::new(
-            "d1".to_string(),
-            "my-api".to_string(),
-            "localhost".to_string(),
-            Some(8080),
-            0,
-            IpVersion::Ipv4,
-        )
-        .await;
+        let client = DnsDiscoveryClient::new(test_params("localhost", Some(8080), 0)).await;
         let insts = client.get_instances("wrong-service").await.unwrap();
         assert!(insts.is_empty(), "不匹配的服务名应返回空");
     }
 
     #[tokio::test]
     async fn get_instances_returns_resolved_for_localhost() {
-        let client = DnsDiscoveryClient::new(
-            "d1".to_string(),
-            "my-api".to_string(),
-            "localhost".to_string(),
-            Some(8080),
-            0,
-            IpVersion::Ipv4,
-        )
-        .await;
+        let client = DnsDiscoveryClient::new(test_params("localhost", Some(8080), 0)).await;
         let insts = client.get_instances("my-api").await.unwrap();
         assert!(!insts.is_empty(), "localhost 应解析到至少一个 IP");
         // 验证实例字段:service_name 为配置的服务名,而非域名
@@ -406,15 +398,7 @@ mod tests {
     #[tokio::test]
     async fn get_instances_port_none_sets_zero() {
         // port 为 None 时实例端口应为 0(哨兵值),由 select_lb_peer 解析为 80/443
-        let client = DnsDiscoveryClient::new(
-            "d1".to_string(),
-            "my-api".to_string(),
-            "localhost".to_string(),
-            None,
-            0,
-            IpVersion::Ipv4,
-        )
-        .await;
+        let client = DnsDiscoveryClient::new(test_params("localhost", None, 0)).await;
         let insts = client.get_instances("my-api").await.unwrap();
         assert!(!insts.is_empty());
         for i in &insts {
@@ -424,30 +408,14 @@ mod tests {
 
     #[tokio::test]
     async fn get_services_returns_service_name() {
-        let client = DnsDiscoveryClient::new(
-            "d1".to_string(),
-            "my-api".to_string(),
-            "localhost".to_string(),
-            Some(8080),
-            0,
-            IpVersion::Ipv4,
-        )
-        .await;
+        let client = DnsDiscoveryClient::new(test_params("localhost", Some(8080), 0)).await;
         let svcs = client.get_services().await.unwrap();
         assert_eq!(svcs, vec!["my-api".to_string()]);
     }
 
     #[tokio::test]
     async fn watch_service_rejects_foreign_service_name() {
-        let client = DnsDiscoveryClient::new(
-            "d1".to_string(),
-            "my-api".to_string(),
-            "localhost".to_string(),
-            Some(8080),
-            0,
-            IpVersion::Ipv4,
-        )
-        .await;
+        let client = DnsDiscoveryClient::new(test_params("localhost", Some(8080), 0)).await;
         let err = client
             .watch_service("order")
             .await
@@ -460,15 +428,7 @@ mod tests {
 
     #[tokio::test]
     async fn watch_service_returns_initial_snapshot() {
-        let client = DnsDiscoveryClient::new(
-            "d1".to_string(),
-            "my-api".to_string(),
-            "localhost".to_string(),
-            Some(8080),
-            0,
-            IpVersion::Ipv4,
-        )
-        .await;
+        let client = DnsDiscoveryClient::new(test_params("localhost", Some(8080), 0)).await;
         let rx = client.watch_service("my-api").await.unwrap();
         assert!(!rx.borrow().is_empty());
         drop(rx);
@@ -478,15 +438,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispose_aborts_background_task() {
-        let client = DnsDiscoveryClient::new(
-            "d1".to_string(),
-            "my-api".to_string(),
-            "localhost".to_string(),
-            Some(8080),
-            1,
-            IpVersion::Ipv4,
-        )
-        .await;
+        let client = DnsDiscoveryClient::new(test_params("localhost", Some(8080), 1)).await;
         client.dispose().await.unwrap();
         // 再次 dispose 幂等
         client.dispose().await.unwrap();
