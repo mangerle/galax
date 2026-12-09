@@ -387,7 +387,13 @@ impl GatewayPluginWithConfig for WafLitePlugin {
     }
 }
 
-crate::register_plugin!(WafLitePlugin, "WafLite");
+crate::register_plugin!(
+    WafLitePlugin,
+    "WafLite",
+    "轻量应用防火墙 (WafLite)",
+    "深度扫描 URI 路径、参数、请求头与请求体，高效拦截 SQL 注入、XSS、目录穿越、命令注入等常见攻击。",
+    "security"
+);
 
 #[cfg(test)]
 mod tests;

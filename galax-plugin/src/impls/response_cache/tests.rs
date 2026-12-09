@@ -208,7 +208,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
     ctx.set_state(PendingCacheState {
         cache_key: "k1".to_string(),
         status: 200,
-        headers: vec![],
+        headers: Arc::from([]),
         etag: None,
         last_modified: None,
         ttl: Duration::from_secs(60),
@@ -246,7 +246,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
     ctx2.set_state(PendingCacheState {
         cache_key: "k2".to_string(),
         status: 200,
-        headers: vec![],
+        headers: Arc::from([]),
         etag: None,
         last_modified: None,
         ttl: Duration::from_secs(60),
@@ -296,7 +296,7 @@ fn test_auth_cache_isolation_without_vary() {
     ctx.set_state(PendingCacheState {
         cache_key: "auth_key".to_string(),
         status: 200,
-        headers: vec![],
+        headers: Arc::from([]),
         etag: None,
         last_modified: None,
         ttl: Duration::from_secs(60),

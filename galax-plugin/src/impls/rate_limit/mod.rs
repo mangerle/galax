@@ -376,7 +376,13 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
     }
 }
 
-crate::register_plugin!(RateLimitPlugin, "RateLimit");
+crate::register_plugin!(
+    RateLimitPlugin,
+    "RateLimit",
+    "限流保护 (RateLimit)",
+    "基于令牌桶与滑动窗口算法限流，支持客户端 IP 或请求头细粒度频次限流。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests;

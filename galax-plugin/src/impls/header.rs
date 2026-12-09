@@ -166,7 +166,13 @@ impl GatewayPluginWithConfig for HeaderPlugin {
     }
 }
 
-crate::register_plugin!(HeaderPlugin, "Header");
+crate::register_plugin!(
+    HeaderPlugin,
+    "Header",
+    "Header 头修饰 (Header)",
+    "在请求或响应的不同阶段，进行追加、设置、覆盖或删除 HTTP 头操作。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {

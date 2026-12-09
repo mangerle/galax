@@ -162,6 +162,23 @@ impl Gateway {
             lb_registry.set_discovery_client(discovery.clone() as Arc<dyn DiscoveryClient>);
         }
 
+        // 向插件运行时注入服务端点解析器，使 TrafficMirror 等异步插件原生支持 lb:// / lbs:// 目标
+        struct LbMirrorResolver {
+            lb_registry: Arc<LoadBalancerRegistry>,
+        }
+        impl galax_plugin::ServiceEndpointResolver for LbMirrorResolver {
+            fn resolve_service_base_url(&self, service: &str, is_tls: bool) -> Option<String> {
+                let lb = self.lb_registry.get_ready(service)?;
+                let (node, _) = lb.select_primary(None)?;
+                let addr = node.socket_addr(is_tls)?;
+                let scheme = if is_tls { "https" } else { "http" };
+                Some(format!("{}://{}", scheme, addr))
+            }
+        }
+        galax_plugin::register_service_resolver(Arc::new(LbMirrorResolver {
+            lb_registry: lb_registry.clone(),
+        }));
+
         let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             lb_registry,

@@ -290,7 +290,13 @@ impl GatewayPluginWithConfig for JwtPlugin {
     }
 }
 
-crate::register_plugin!(JwtPlugin, "Jwt");
+crate::register_plugin!(
+    JwtPlugin,
+    "Jwt",
+    "JWT 鉴权 (Jwt)",
+    "校验 JWT 签名与 exp/nbf/iss/aud 声明，支持 HMAC/RSA/ECDSA/EdDSA 全算法，并可将指定 claims 注入下游请求头。",
+    "auth"
+);
 
 /// 解析算法字符串为 jsonwebtoken 的 Algorithm 枚举。
 fn parse_algorithm(algorithm: &str) -> anyhow::Result<Algorithm> {

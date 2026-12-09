@@ -306,7 +306,13 @@ impl GatewayPluginWithConfig for RequestValidatorPlugin {
     }
 }
 
-crate::register_plugin!(RequestValidatorPlugin, "RequestValidator");
+crate::register_plugin!(
+    RequestValidatorPlugin,
+    "RequestValidator",
+    "请求体 Schema 校验 (RequestValidator)",
+    "根据配置的 JSON Schema 严格校验下游请求体，拦截非法数据并返回详细的错误路径与信息。",
+    "security"
+);
 
 #[cfg(test)]
 mod tests {

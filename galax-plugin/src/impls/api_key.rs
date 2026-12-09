@@ -335,7 +335,13 @@ impl GatewayPluginWithConfig for ApiKeyPlugin {
     }
 }
 
-crate::register_plugin!(ApiKeyPlugin, "ApiKey");
+crate::register_plugin!(
+    ApiKeyPlugin,
+    "ApiKey",
+    "API Key 鉴权 (ApiKey)",
+    "校验请求头或 Query 参数中的 API Key 凭证，通过 $O(1)$ 常数时间哈希比对，支持 Client ID 注入与凭证自动剥离。",
+    "auth"
+);
 
 #[cfg(test)]
 mod tests {

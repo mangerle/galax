@@ -192,7 +192,13 @@ impl GatewayPluginWithConfig for BodySizeLimitPlugin {
     }
 }
 
-crate::register_plugin!(BodySizeLimitPlugin, "BodySizeLimit");
+crate::register_plugin!(
+    BodySizeLimitPlugin,
+    "BodySizeLimit",
+    "Body 大小限制 (BodySizeLimit)",
+    "流式累计请求体与响应体字节数，超出限额即截断。支持 chunked 请求体，防大 body 滥用与 OOM。",
+    "security"
+);
 
 #[cfg(test)]
 mod tests {

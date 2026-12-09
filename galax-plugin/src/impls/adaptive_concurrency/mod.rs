@@ -283,4 +283,10 @@ impl GatewayPluginWithConfig for AdaptiveConcurrencyPlugin {
     }
 }
 
-crate::register_plugin!(AdaptiveConcurrencyPlugin, "AdaptiveConcurrency");
+crate::register_plugin!(
+    AdaptiveConcurrencyPlugin,
+    "AdaptiveConcurrency",
+    "自适应过载保护 (AdaptiveConcurrency)",
+    "基于 BBR 延迟梯度与 CPU 硬件水位动态调整在途并发上限，过载时依据优先级自动丢弃次要流量保护核心业务。",
+    "traffic"
+);

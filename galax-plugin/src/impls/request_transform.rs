@@ -242,7 +242,13 @@ impl GatewayPluginWithConfig for RequestTransformPlugin {
     }
 }
 
-crate::register_plugin!(RequestTransformPlugin, "RequestTransform");
+crate::register_plugin!(
+    RequestTransformPlugin,
+    "RequestTransform",
+    "请求体转换 (RequestTransform)",
+    "对下游 JSON 请求体执行字段级的增删修改与重命名，实现接口协议适配与参数映射。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {

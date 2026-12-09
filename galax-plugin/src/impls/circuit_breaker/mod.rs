@@ -279,4 +279,10 @@ impl GatewayPluginWithConfig for CircuitBreakerPlugin {
     }
 }
 
-crate::register_plugin!(CircuitBreakerPlugin, "CircuitBreaker");
+crate::register_plugin!(
+    CircuitBreakerPlugin,
+    "CircuitBreaker",
+    "熔断降级 (CircuitBreaker)",
+    "对异常或响应过慢的路由服务进行主动拦截熔断，避免级联故障雪崩。",
+    "security"
+);

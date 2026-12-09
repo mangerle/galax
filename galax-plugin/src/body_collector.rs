@@ -1,3 +1,4 @@
+use crate::runtime::BodyMemoryBudget;
 use bytes::Bytes;
 
 /// Body 缓冲收集结果枚举。
@@ -26,6 +27,17 @@ pub struct BodyBufferCollector {
     exceeded: bool,
     /// 超限释放缓冲前已累积的字节长度，用于后续调用准确报告 current_len
     retained_len: usize,
+    /// 已向全局 BodyMemoryBudget 预留的字节数（由 Drop / Completed 自动归还）
+    reserved_bytes: usize,
+}
+
+impl Drop for BodyBufferCollector {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            BodyMemoryBudget::release(self.reserved_bytes);
+            self.reserved_bytes = 0;
+        }
+    }
 }
 
 impl BodyBufferCollector {
@@ -36,6 +48,7 @@ impl BodyBufferCollector {
             max_size,
             exceeded: false,
             retained_len: 0,
+            reserved_bytes: 0,
         }
     }
 
@@ -103,24 +116,33 @@ impl BodyBufferCollector {
         self.push_slice_inner(body.map(|b| b.as_ref()), end_of_stream)
     }
 
-    /// 内部共享分块追加与大小边界检查逻辑。
+    /// 内部共享分块追加与大小边界检查逻辑（同时受单插件上限与全局内存配额约束）。
     fn push_slice_inner(&mut self, slice: Option<&[u8]>, end_of_stream: bool) -> BufferResult {
         if let Some(chunk) = slice {
             let new_len = self.buffer.len().saturating_add(chunk.len());
-            if new_len > self.max_size {
+            if new_len > self.max_size || !BodyMemoryBudget::try_reserve(chunk.len()) {
                 self.exceeded = true;
                 self.retained_len = self.buffer.len();
-                // 立即释放已缓冲内存，避免大请求体长期占用堆空间
+                // 立即释放已缓冲内存与全局内存配额，避免大请求体长期占用堆空间
                 let _ = std::mem::take(&mut self.buffer);
+                if self.reserved_bytes > 0 {
+                    BodyMemoryBudget::release(self.reserved_bytes);
+                    self.reserved_bytes = 0;
+                }
                 return BufferResult::Exceeded {
                     current_len: new_len,
                     limit: self.max_size,
                 };
             }
+            self.reserved_bytes = self.reserved_bytes.saturating_add(chunk.len());
             self.buffer.extend_from_slice(chunk);
         }
 
         if end_of_stream {
+            if self.reserved_bytes > 0 {
+                BodyMemoryBudget::release(self.reserved_bytes);
+                self.reserved_bytes = 0;
+            }
             BufferResult::Completed(Bytes::from(std::mem::take(&mut self.buffer)))
         } else {
             BufferResult::Buffering
@@ -141,6 +163,10 @@ impl BodyBufferCollector {
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.exceeded = false;
+        if self.reserved_bytes > 0 {
+            BodyMemoryBudget::release(self.reserved_bytes);
+            self.reserved_bytes = 0;
+        }
     }
 }
 

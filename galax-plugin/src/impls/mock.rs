@@ -156,7 +156,13 @@ impl GatewayPluginWithConfig for MockPlugin {
     }
 }
 
-crate::register_plugin!(MockPlugin, "Mock");
+crate::register_plugin!(
+    MockPlugin,
+    "Mock",
+    "Mock 固定响应 (Mock)",
+    "命中路由即短路返回固定状态码、响应体与响应头的模拟响应，支持固定或随机延迟，用于联调占位与容错测试。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {

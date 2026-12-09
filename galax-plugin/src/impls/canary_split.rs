@@ -197,7 +197,13 @@ impl GatewayPluginWithConfig for CanarySplitPlugin {
     }
 }
 
-crate::register_plugin!(CanarySplitPlugin, "CanarySplit");
+crate::register_plugin!(
+    CanarySplitPlugin,
+    "CanarySplit",
+    "金丝雀按比例切流 (CanarySplit)",
+    "零 Header 依赖，纯粹按权重百分比进行新老物理节点的概率切流，包含目标节点全灭自动无缝降级与极值短路优化。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {

@@ -167,4 +167,10 @@ impl GatewayPluginWithConfig for GrpcGovernancePlugin {
     }
 }
 
-crate::register_plugin!(GrpcGovernancePlugin, "GrpcGovernance");
+crate::register_plugin!(
+    GrpcGovernancePlugin,
+    "GrpcGovernance",
+    "gRPC 治理与状态感知 (GrpcGovernance)",
+    "感知 gRPC 5 字节消息帧、自动提取响应 Headers 与 Trailers 中的真实业务状态码并支持错误码映射与超时解析。",
+    "traffic"
+);

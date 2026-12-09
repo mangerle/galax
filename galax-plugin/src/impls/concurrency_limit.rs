@@ -270,7 +270,13 @@ impl GatewayPluginWithConfig for ConcurrencyLimitPlugin {
     }
 }
 
-crate::register_plugin!(ConcurrencyLimitPlugin, "ConcurrencyLimit");
+crate::register_plugin!(
+    ConcurrencyLimitPlugin,
+    "ConcurrencyLimit",
+    "并发限制 (ConcurrencyLimit)",
+    "限制同一时刻网关处理中的在途并发请求数，支持全局和客户端 IP 两种维度，超限快速失败保护后端。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {

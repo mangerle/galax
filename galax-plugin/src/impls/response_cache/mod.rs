@@ -207,8 +207,8 @@ impl GatewayPlugin for ResponseCachePlugin {
                             let cc_header = entry
                                 .headers
                                 .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
-                                .map(|(_, v)| v.as_str())
+                                .find(|(k, _)| k == http::header::CACHE_CONTROL)
+                                .and_then(|(_, v)| v.to_str().ok())
                                 .unwrap_or("");
                             let cc_lower = cc_header.to_lowercase();
                             cc_lower.contains("public")
@@ -276,7 +276,12 @@ impl GatewayPlugin for ResponseCachePlugin {
                         }
 
                         // 3.2 正常缓存命中返回(保留同名多值响应头，直接复用 Bytes 支持二进制数据)
-                        let mut headers_vec = entry.headers.clone();
+                        let mut headers_vec = Vec::with_capacity(entry.headers.len() + 2);
+                        for (k, v) in entry.headers.iter() {
+                            if let Ok(v_str) = v.to_str() {
+                                headers_vec.push((k.as_str().to_string(), v_str.to_string()));
+                            }
+                        }
                         headers_vec.push(("Age".to_string(), age_secs.to_string()));
                         headers_vec.push(("X-Cache".to_string(), "HIT".to_string()));
 
@@ -297,7 +302,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             let state = PendingCacheState {
                 cache_key,
                 status: 200,
-                headers: Vec::new(),
+                headers: Arc::from([]),
                 etag: None,
                 last_modified: None,
                 ttl: Duration::from_secs(self.default_ttl_secs),
@@ -428,7 +433,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             .map(|s| s.to_string());
 
         // 收集可缓存的响应头（过滤逐跳头、X-Cache 防污染及 Set-Cookie 防止会话劫持 SEC-2, 问题 6）
-        let mut headers = Vec::new();
+        let mut headers = Vec::with_capacity(upstream_response.headers.len());
         for (name, val) in upstream_response.headers.iter() {
             let name_str = name.as_str();
             if name_str.eq_ignore_ascii_case("connection")
@@ -439,14 +444,12 @@ impl GatewayPlugin for ResponseCachePlugin {
             {
                 continue;
             }
-            if let Ok(v_str) = val.to_str() {
-                headers.push((name_str.to_string(), v_str.to_string()));
-            }
+            headers.push((name.clone(), val.clone()));
         }
 
         if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
             state.status = status;
-            state.headers = headers;
+            state.headers = Arc::from(headers);
             state.etag = etag;
             state.last_modified = last_modified;
             state.ttl = ttl;
@@ -510,7 +513,13 @@ impl GatewayPluginWithConfig for ResponseCachePlugin {
     }
 }
 
-crate::register_plugin!(ResponseCachePlugin, "ResponseCache");
+crate::register_plugin!(
+    ResponseCachePlugin,
+    "ResponseCache",
+    "响应缓存 (ResponseCache)",
+    "在网关层对可缓存的 HTTP 响应进行 LRU 缓存，支持 Cache-Control、ETag 协商与 Query 排序区分。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests;

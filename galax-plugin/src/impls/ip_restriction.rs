@@ -237,7 +237,13 @@ impl GatewayPluginWithConfig for IpRestrictionPlugin {
     }
 }
 
-crate::register_plugin!(IpRestrictionPlugin, "IPRestriction");
+crate::register_plugin!(
+    IpRestrictionPlugin,
+    "IPRestriction",
+    "IP 访问控制 (IPRestriction)",
+    "配置基于单个 IP 或子网 CIDR 的白名单或黑名单访问安全规则拦截。",
+    "security"
+);
 
 #[cfg(test)]
 mod tests {

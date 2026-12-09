@@ -306,7 +306,13 @@ impl GatewayPluginWithConfig for CorsPlugin {
     }
 }
 
-crate::register_plugin!(CorsPlugin, "Cors");
+crate::register_plugin!(
+    CorsPlugin,
+    "Cors",
+    "跨域配置 (Cors)",
+    "为特定的路由或全局服务统一配置跨域资源共享 (CORS) 头访问规则。",
+    "security"
+);
 
 #[cfg(test)]
 mod tests {

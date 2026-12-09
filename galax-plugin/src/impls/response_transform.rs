@@ -236,7 +236,13 @@ impl GatewayPluginWithConfig for ResponseTransformPlugin {
     }
 }
 
-crate::register_plugin!(ResponseTransformPlugin, "ResponseTransform");
+crate::register_plugin!(
+    ResponseTransformPlugin,
+    "ResponseTransform",
+    "响应体转换 (ResponseTransform)",
+    "对上游 JSON 响应体执行字段级脱敏、重构、增删与重命名，实现统一响应结构与敏感数据擦除。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {

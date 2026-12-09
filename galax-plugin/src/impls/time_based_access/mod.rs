@@ -413,7 +413,13 @@ impl GatewayPluginWithConfig for TimeBasedAccessPlugin {
     }
 }
 
-crate::register_plugin!(TimeBasedAccessPlugin, "TimeBasedAccess");
+crate::register_plugin!(
+    TimeBasedAccessPlugin,
+    "TimeBasedAccess",
+    "时段访问控制 (TimeBasedAccess)",
+    "按指定时区和星期几控制路由的时间访问窗口，实现业务维护期阻断或仅在工作时间开放接口。",
+    "security"
+);
 
 #[cfg(test)]
 mod tests;

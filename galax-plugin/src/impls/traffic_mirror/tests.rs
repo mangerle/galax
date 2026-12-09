@@ -69,9 +69,20 @@ fn test_build_target_url() {
     };
     let plugin = TrafficMirrorPlugin::new(config).unwrap();
     assert_eq!(
-        plugin.build_target_url("/api/v1/users?page=1"),
-        "http://shadow.example.com:8080/prefix/api/v1/users?page=1"
+        plugin.build_target_url("/api/v1/users?page=1").as_deref(),
+        Some("http://shadow.example.com:8080/prefix/api/v1/users?page=1")
     );
+
+    let lb_cfg = TrafficMirrorConfig {
+        target: "lb://shadow-svc".to_string(),
+        sample_rate: 1.0,
+        mirror_body: false,
+        body_limit: 1024,
+        timeout_secs: 5,
+        max_concurrent_mirrors: 1024,
+        strip_headers: Vec::new(),
+    };
+    assert!(TrafficMirrorPlugin::new(lb_cfg).is_ok());
 }
 
 #[test]

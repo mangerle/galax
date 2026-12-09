@@ -272,7 +272,13 @@ impl GatewayPluginWithConfig for FaultInjectionPlugin {
     }
 }
 
-crate::register_plugin!(FaultInjectionPlugin, "FaultInjection");
+crate::register_plugin!(
+    FaultInjectionPlugin,
+    "FaultInjection",
+    "故障注入 (FaultInjection)",
+    "为微服务容错性测试与混沌工程提供按概率注入响应延迟 (Delay) 与 HTTP 错误码短路 (Abort) 的能力。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {

@@ -377,7 +377,13 @@ impl GatewayPluginWithConfig for CompressionPlugin {
     }
 }
 
-crate::register_plugin!(CompressionPlugin, "Compression");
+crate::register_plugin!(
+    CompressionPlugin,
+    "Compression",
+    "响应动态压缩 (Compression)",
+    "根据客户端 Accept-Encoding 请求头，对上游文本响应体动态执行 Gzip/Brotli/Zstd 压缩，节省网络带宽。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests;

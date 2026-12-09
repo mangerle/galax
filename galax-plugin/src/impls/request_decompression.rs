@@ -380,7 +380,13 @@ impl GatewayPluginWithConfig for RequestDecompressionPlugin {
     }
 }
 
-crate::register_plugin!(RequestDecompressionPlugin, "RequestDecompression");
+crate::register_plugin!(
+    RequestDecompressionPlugin,
+    "RequestDecompression",
+    "请求体解压 (RequestDecompression)",
+    "自动解压客户端压缩上传的 Gzip/Brotli/Zstd 请求体，内嵌解压大小与膨胀比例校验以防御 Zip Bomb 拒绝服务攻击。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {

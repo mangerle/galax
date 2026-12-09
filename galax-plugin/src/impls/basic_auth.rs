@@ -290,7 +290,13 @@ impl GatewayPluginWithConfig for BasicAuthPlugin {
     }
 }
 
-crate::register_plugin!(BasicAuthPlugin, "BasicAuth");
+crate::register_plugin!(
+    BasicAuthPlugin,
+    "BasicAuth",
+    "Basic Auth 账密鉴权 (BasicAuth)",
+    "解析 HTTP 标准 Basic Base64 账密凭证，验证失败返回 401 提示框 Header，支持用户名注入与凭证自动剥离。",
+    "auth"
+);
 
 #[cfg(test)]
 mod tests {

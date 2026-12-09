@@ -320,7 +320,13 @@ impl GatewayPluginWithConfig for TrafficRoutingPlugin {
     }
 }
 
-crate::register_plugin!(TrafficRoutingPlugin, "TrafficRouting");
+crate::register_plugin!(
+    TrafficRoutingPlugin,
+    "TrafficRouting",
+    "全链路流量路由 (TrafficRouting)",
+    "统一灰度发布、全链路流量染色与泳道隔离，支持多维规则匹配、W3C Baggage 透传与级联降级回退。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests;

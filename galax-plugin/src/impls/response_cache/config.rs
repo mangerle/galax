@@ -66,7 +66,7 @@ pub struct ResponseCacheConfig {
 #[derive(Clone)]
 pub struct CacheEntry {
     pub status: u16,
-    pub headers: Vec<(String, String)>,
+    pub headers: Arc<[(http::header::HeaderName, http::header::HeaderValue)]>,
     pub body: Bytes,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
@@ -78,7 +78,7 @@ pub struct CacheEntry {
 pub(super) struct PendingCacheState {
     pub(super) cache_key: String,
     pub(super) status: u16,
-    pub(super) headers: Vec<(String, String)>,
+    pub(super) headers: Arc<[(http::header::HeaderName, http::header::HeaderValue)]>,
     pub(super) etag: Option<String>,
     pub(super) last_modified: Option<String>,
     pub(super) ttl: Duration,
@@ -117,7 +117,7 @@ pub(super) fn build_bounded_cache(
             let headers_size: usize = v
                 .headers
                 .iter()
-                .map(|(k, val)| k.len() + val.len() + 32)
+                .map(|(k, val)| k.as_str().len() + val.len() + 32)
                 .sum();
             let est_bytes = (size_of::<CacheEntry>() + v.body.len() + headers_size) as u64;
             let weighted = est_bytes.max(min_entry_weight);

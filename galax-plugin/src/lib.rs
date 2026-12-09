@@ -5,6 +5,7 @@ pub mod context;
 pub mod factory;
 pub mod impls;
 pub mod meta;
+pub mod runtime;
 pub mod traits;
 
 pub use body_collector::{BodyBufferCollector, BufferResult};
@@ -15,7 +16,10 @@ pub use impls::{
     IpRestrictionPlugin, JwtPlugin, RateLimitPlugin, RedirectPlugin, RequestIdPlugin,
     TrafficRoutingPlugin,
 };
-pub use meta::{PluginMeta, all_plugin_metas};
+pub use meta::{PluginDescriptor, PluginMeta, all_plugin_metas};
+pub use runtime::{
+    BodyMemoryBudget, ServiceEndpointResolver, register_service_resolver, resolve_service_endpoint,
+};
 
 pub use traits::{
     CompiledPluginPipeline, GatewayPlugin, HookOutput, PeerCandidates, PluginAction, PluginCreator,

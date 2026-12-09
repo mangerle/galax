@@ -141,4 +141,10 @@ impl GatewayPluginWithConfig for RequestIdPlugin {
     }
 }
 
-crate::register_plugin!(RequestIdPlugin, "RequestId");
+crate::register_plugin!(
+    RequestIdPlugin,
+    "RequestId",
+    "链路唯一标识 (RequestId)",
+    "网关自动为每个传入的 HTTP 请求生成并注入链路唯一跟踪的 Request-ID 头。",
+    "security"
+);

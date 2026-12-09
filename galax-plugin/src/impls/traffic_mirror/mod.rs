@@ -89,9 +89,16 @@ struct MirrorPendingState {
     shutdown: CancellationToken,
 }
 
+/// 影子服务目标：支持静态 HTTP(S) 地址或服务发现 `lb://` / `lbs://` 服务名。
+#[derive(Debug, Clone)]
+enum MirrorTarget {
+    Direct(Url),
+    LoadBalance { service: String, is_tls: bool },
+}
+
 /// 流量镜像插件：将线上真实请求异步复制一份发送给影子服务。
 pub struct TrafficMirrorPlugin {
-    target: Url,
+    target: MirrorTarget,
     sample_rate: f64,
     mirror_body: bool,
     body_limit: usize,
@@ -110,16 +117,36 @@ impl Drop for TrafficMirrorPlugin {
 
 impl TrafficMirrorPlugin {
     pub fn new(config: TrafficMirrorConfig) -> anyhow::Result<Self> {
-        let target_url = Url::parse(&config.target).map_err(|e| {
-            anyhow::anyhow!("影子服务地址 target [{}] 无效: {:?}", config.target, e)
-        })?;
-
-        if target_url.scheme() != "http" && target_url.scheme() != "https" {
-            anyhow::bail!(
-                "影子服务地址 scheme 必须为 http 或 https: {}",
-                config.target
-            );
-        }
+        let target = if let Some(svc) = config.target.strip_prefix("lb://") {
+            let service = svc.trim_end_matches('/').trim().to_string();
+            if service.is_empty() {
+                anyhow::bail!("影子服务地址 target [{}] 缺少服务名", config.target);
+            }
+            MirrorTarget::LoadBalance {
+                service,
+                is_tls: false,
+            }
+        } else if let Some(svc) = config.target.strip_prefix("lbs://") {
+            let service = svc.trim_end_matches('/').trim().to_string();
+            if service.is_empty() {
+                anyhow::bail!("影子服务地址 target [{}] 缺少服务名", config.target);
+            }
+            MirrorTarget::LoadBalance {
+                service,
+                is_tls: true,
+            }
+        } else {
+            let target_url = Url::parse(&config.target).map_err(|e| {
+                anyhow::anyhow!("影子服务地址 target [{}] 无效: {:?}", config.target, e)
+            })?;
+            if target_url.scheme() != "http" && target_url.scheme() != "https" {
+                anyhow::bail!(
+                    "影子服务地址 scheme 必须为 http、https、lb 或 lbs: {}",
+                    config.target
+                );
+            }
+            MirrorTarget::Direct(target_url)
+        };
 
         if !(0.0..=1.0).contains(&config.sample_rate) {
             anyhow::bail!(
@@ -154,7 +181,7 @@ impl TrafficMirrorPlugin {
         let _ = shared_mirror_client();
 
         Ok(Self {
-            target: target_url,
+            target,
             sample_rate: config.sample_rate,
             mirror_body: config.mirror_body,
             body_limit: config.body_limit,
@@ -165,15 +192,23 @@ impl TrafficMirrorPlugin {
         })
     }
 
-    /// 构建影子请求目标完整 URL
-    fn build_target_url(&self, path_and_query: &str) -> String {
-        let base = self.target.as_str().trim_end_matches('/');
+    /// 构建影子请求目标完整 URL（支持静态地址与 `lb://` 服务发现解析）。
+    fn build_target_url(&self, path_and_query: &str) -> Option<String> {
         let path = if path_and_query.starts_with('/') {
             path_and_query
         } else {
             ""
         };
-        format!("{}{}", base, path)
+        match &self.target {
+            MirrorTarget::Direct(url) => {
+                let base = url.as_str().trim_end_matches('/');
+                Some(format!("{}{}", base, path))
+            }
+            MirrorTarget::LoadBalance { service, is_tls } => {
+                let base = crate::runtime::resolve_service_endpoint(service, *is_tls)?;
+                Some(format!("{}{}", base.trim_end_matches('/'), path))
+            }
+        }
     }
 
     /// 提取并清洗请求头，移除 Host 头、剥离敏感凭据 (SEC-3) 并注入 X-Mirror 标记
@@ -289,7 +324,10 @@ impl GatewayPlugin for TrafficMirrorPlugin {
                 .path_and_query()
                 .map(|pq| pq.as_str())
                 .unwrap_or_else(|| req_header.uri.path());
-            let target_url = self.build_target_url(path_and_query);
+            let Some(target_url) = self.build_target_url(path_and_query) else {
+                log::debug!("流量镜像未解析到可用健康实例，跳过本次镜像");
+                return Ok(PluginAction::Continue);
+            };
 
             // 前置并发准入控制：在缓冲请求体之前申请 Semaphore 许可，过载时直接跳过镜像，
             // 彻底避免为待丢弃的请求白白分配最大 1MB 请求体缓冲。
@@ -388,7 +426,13 @@ impl GatewayPluginWithConfig for TrafficMirrorPlugin {
     }
 }
 
-crate::register_plugin!(TrafficMirrorPlugin, "TrafficMirror");
+crate::register_plugin!(
+    TrafficMirrorPlugin,
+    "TrafficMirror",
+    "流量镜像 (TrafficMirror)",
+    "将线上真实请求异步复制一份发送给影子测试服务，支持采样率与请求体镜像，主链路零阻塞。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests;

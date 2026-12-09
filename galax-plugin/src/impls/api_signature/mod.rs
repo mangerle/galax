@@ -466,7 +466,13 @@ impl GatewayPluginWithConfig for ApiSignaturePlugin {
     }
 }
 
-crate::register_plugin!(ApiSignaturePlugin, "ApiSignature");
+crate::register_plugin!(
+    ApiSignaturePlugin,
+    "ApiSignature",
+    "API 签名校验 (ApiSignature)",
+    "针对客户端请求携带的签名及时间戳进行完整性与合法性校验。",
+    "auth"
+);
 
 #[cfg(test)]
 mod tests;

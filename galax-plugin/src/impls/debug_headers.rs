@@ -186,7 +186,13 @@ impl GatewayPluginWithConfig for DebugHeadersPlugin {
     }
 }
 
-crate::register_plugin!(DebugHeadersPlugin, "DebugHeaders");
+crate::register_plugin!(
+    DebugHeadersPlugin,
+    "DebugHeaders",
+    "调试响应头注入 (DebugHeaders)",
+    "当请求携带指定的调试请求头时，在响应头注入网关路由 ID、命中插件、处理耗时与上游等调试诊断元数据。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {

@@ -26,9 +26,9 @@ impl PluginRegistry {
             creators: HashMap::new(),
         };
 
-        // 自动迭代所有通过 inventory::submit! 提交过来的插件静态创建器
-        for creator in inventory::iter::<&'static dyn PluginCreator> {
-            reg.register(*creator);
+        // 自动迭代所有通过 inventory::submit! 提交过来的插件统一描述符
+        for descriptor in inventory::iter::<crate::meta::PluginDescriptor> {
+            reg.register(descriptor.creator);
         }
 
         reg

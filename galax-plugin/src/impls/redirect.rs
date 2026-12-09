@@ -73,7 +73,13 @@ impl GatewayPluginWithConfig for RedirectPlugin {
     }
 }
 
-crate::register_plugin!(RedirectPlugin, "Redirect");
+crate::register_plugin!(
+    RedirectPlugin,
+    "Redirect",
+    "协议重定向 (Redirect)",
+    "对特定的 HTTP 请求执行包含指定状态码的 URI 协议重定向跳转。",
+    "traffic"
+);
 
 #[cfg(test)]
 mod tests {
