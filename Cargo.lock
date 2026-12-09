@@ -1363,6 +1363,8 @@ dependencies = [
  "http",
  "log",
  "mimalloc",
+ "notify",
+ "notify-debouncer-mini",
  "pingora",
  "prometheus",
  "serde_json",

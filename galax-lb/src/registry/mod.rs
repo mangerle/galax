@@ -1,11 +1,13 @@
+mod health_loop;
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use futures::FutureExt;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 
@@ -268,46 +270,6 @@ impl LoadBalancerRegistry {
         Ok((lb, handle))
     }
 
-    /// 更新服务级的健康检查配置。
-    /// 已存在的 LB 实例通过 [`ServiceLoadBalancer::reconfigure_health_check`] 原位热更新，
-    /// 不驱逐 LB、不丢失轮询位置与连接计数等内部状态。
-    /// 尚未懒加载的服务仅更新配置快照，新 LB 构造时自动读取。
-    pub async fn apply_health_check_configs(
-        &self,
-        configs: HashMap<String, Option<HealthCheckConfig>>,
-    ) {
-        let old = self.health_check_configs.load_full();
-
-        // 先 store 新配置，保证后续懒加载读取最新值
-        self.health_check_configs.store(Arc::new(configs));
-
-        // store 后配置稳定，循环外 load 一次复用，避免每轮重复 load
-        let new_configs = self.health_check_configs.load();
-
-        // 遍历所有已懒加载的 cells，对变更的服务原位更新健康检查器
-        let mut updated = 0usize;
-        for entry in self.cells.iter() {
-            let svc = entry.key();
-            if let Some(Ok((lb, _))) = entry.value().get() {
-                let old_cfg = old.get(svc).and_then(|c| c.as_ref());
-                let new_cfg = new_configs.get(svc).and_then(|c| c.as_ref()).cloned();
-
-                // 浅比较：None vs Some 或 字段值变化 均触发原位更新
-                if old_cfg != new_cfg.as_ref() {
-                    lb.reconfigure_health_check(new_cfg.as_ref());
-                    updated += 1;
-                }
-            }
-        }
-
-        if updated > 0 {
-            log::info!(
-                "健康检查配置热更新完成，共原位更新 {} 个已懒加载的服务",
-                updated
-            );
-        }
-    }
-
     /// 回收已下线服务（不在 `active_services` 中）的负载均衡器与 watch 转发任务。
     pub fn gc_unused(&self, active_services: &HashSet<String>) -> usize {
         let stale_keys: Vec<String> = self
@@ -335,43 +297,6 @@ impl LoadBalancerRegistry {
             log::info!("已回收 {} 个已下线服务的负载均衡器与订阅任务", removed);
         }
         removed
-    }
-
-    /// 遍历所有已懒加载的负载均衡器, 仅对启用且到达检查间隔的服务派生探测任务。
-    pub async fn run_all_health_checks(&self) {
-        let now = Instant::now();
-        let lbs: Vec<Arc<ServiceLoadBalancer>> = self
-            .ready_cache
-            .load()
-            .values()
-            .filter(|lb| lb.try_acquire_health_check_slot(now))
-            .cloned()
-            .collect();
-        if lbs.is_empty() {
-            return;
-        }
-
-        let mut tasks = self.health_check_tasks.lock();
-        while tasks.try_join_next().is_some() {}
-        for lb in lbs {
-            let sem = self.health_check_semaphore.clone();
-            tasks.spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    lb.release_health_check_slot();
-                    return;
-                };
-                if let Err(panic) = std::panic::AssertUnwindSafe(lb.run_health_check_acquired())
-                    .catch_unwind()
-                    .await
-                {
-                    log::error!(
-                        "健康检查任务 panic [service={}]: {:?}",
-                        lb.service_name(),
-                        panic
-                    );
-                }
-            });
-        }
     }
 
     /// 热切换服务级 LB 策略配置（原位原子替换，零驱逐、零状态丢失）。
@@ -408,212 +333,5 @@ impl LoadBalancerRegistry {
         } else {
             log::info!("负载均衡策略热更新完成,共原位更新 {} 个已加载服务", updated);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use galax_discovery::CompositeDiscoveryClient;
-    use std::collections::HashMap as StdHashMap;
-
-    fn svc_inst(id: &str) -> galax_discovery::ServiceInstance {
-        galax_discovery::ServiceInstance {
-            instance_id: id.to_string(),
-            service_name: "X".to_string(),
-            ip: "127.0.0.1".to_string(),
-            port: 8080,
-            weight: 100,
-            metadata: StdHashMap::new(),
-            sni_host: None,
-        }
-    }
-
-    /// 首次 get_instances 失败、之后成功的 mock:模拟发现源瞬时不可达后恢复。
-    /// 手动展开 #[async_trait] 的盒装 Future 签名(galax-lb 未依赖 async-trait 宏)。
-    struct FlakyDiscoveryClient {
-        attempts: std::sync::atomic::AtomicUsize,
-        instances: Vec<galax_discovery::ServiceInstance>,
-    }
-
-    impl DiscoveryClient for FlakyDiscoveryClient {
-        fn client_name(&self) -> &str {
-            "Flaky"
-        }
-
-        fn client_id(&self) -> &str {
-            "flaky"
-        }
-
-        fn get_instances<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            _service_name: &'life1 str,
-        ) -> std::pin::Pin<
-            Box<
-                dyn Future<Output = Result<Vec<galax_discovery::ServiceInstance>>>
-                    + Send
-                    + 'async_trait,
-            >,
-        >
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                if self
-                    .attempts
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    == 0
-                {
-                    return Err(anyhow::anyhow!("Nacos 暂不可达"));
-                }
-                Ok(self.instances.clone())
-            })
-        }
-
-        fn get_services<'life0, 'async_trait>(
-            &'life0 self,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<String>>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move { Ok(vec![]) })
-        }
-    }
-
-    #[tokio::test]
-    async fn test_lazy_load_failure_not_cached_then_recovers() {
-        // 回归:首次构建失败(首拉全源失败)必须返回 Err 且不缓存,
-        // 下次请求重新走懒加载直到成功,不得把失败结果固化进 OnceCell。
-        let flaky = Arc::new(FlakyDiscoveryClient {
-            attempts: std::sync::atomic::AtomicUsize::new(0),
-            instances: vec![svc_inst("1")],
-        }) as Arc<dyn DiscoveryClient>;
-        let composite: Arc<dyn DiscoveryClient> =
-            Arc::new(CompositeDiscoveryClient::new(vec![flaky]));
-        let reg = LoadBalancerRegistry::new(StdHashMap::new());
-        reg.set_discovery_client(composite);
-
-        let first = reg.get_or_create_load_balancer("X").await;
-        assert!(
-            first.is_err(),
-            "全部源首拉失败时必须返回 Err,不得缓存空列表"
-        );
-
-        let second = reg.get_or_create_load_balancer("X").await;
-        assert!(second.is_ok(), "失败不缓存,下个请求必须重试成功");
-    }
-
-    /// 构造一个空服务的最小 DiscoveryClient,用于测试 apply_policies 顺序
-    fn empty_discovery() -> Arc<dyn DiscoveryClient> {
-        Arc::new(galax_discovery::StaticDiscoveryClient::new(
-            "test-static".to_string(),
-            StdHashMap::new(),
-        ))
-    }
-
-    #[tokio::test]
-    async fn test_apply_policies_changed_strategy_updates_in_place() {
-        let mut init_p = StdHashMap::new();
-        init_p.insert("X".to_string(), LbPolicy::RoundRobin);
-        let reg = LoadBalancerRegistry::new(init_p);
-        reg.set_discovery_client(empty_discovery());
-
-        let lb1 = reg
-            .get_or_create_load_balancer("X")
-            .await
-            .expect("create ok");
-        assert_eq!(lb1.policy(), LbPolicy::RoundRobin);
-
-        let mut new_p = StdHashMap::new();
-        new_p.insert("X".to_string(), LbPolicy::Random);
-        reg.apply_policies(new_p).await;
-
-        let lb2 = reg
-            .get_or_create_load_balancer("X")
-            .await
-            .expect("recreate ok");
-        assert!(
-            Arc::ptr_eq(&lb1, &lb2),
-            "原位热更新不应驱逐 LB 实例，新旧 Arc 应指向同一实例"
-        );
-        assert_eq!(lb2.policy(), LbPolicy::Random, "策略必须原位生效为 Random");
-    }
-
-    #[tokio::test]
-    async fn test_apply_policies_unchanged_strategy_keeps_instance() {
-        let mut init_p = StdHashMap::new();
-        init_p.insert("Y".to_string(), LbPolicy::RoundRobin);
-        let reg = LoadBalancerRegistry::new(init_p);
-        reg.set_discovery_client(empty_discovery());
-        let lb1 = reg
-            .get_or_create_load_balancer("Y")
-            .await
-            .expect("create ok");
-
-        let mut same = StdHashMap::new();
-        same.insert("Y".to_string(), LbPolicy::RoundRobin);
-        reg.apply_policies(same).await;
-
-        let lb2 = reg
-            .get_or_create_load_balancer("Y")
-            .await
-            .expect("recreate ok");
-        assert!(Arc::ptr_eq(&lb1, &lb2));
-        assert_eq!(lb2.policy(), LbPolicy::RoundRobin);
-    }
-
-    #[tokio::test]
-    async fn test_apply_policies_removed_service_falls_back_to_default_in_place() {
-        let mut init_p = StdHashMap::new();
-        init_p.insert("X".to_string(), LbPolicy::Random);
-        let reg = LoadBalancerRegistry::new(init_p);
-        reg.set_discovery_client(empty_discovery());
-        let lb1 = reg
-            .get_or_create_load_balancer("X")
-            .await
-            .expect("create ok");
-        assert_eq!(lb1.policy(), LbPolicy::Random);
-
-        reg.apply_policies(StdHashMap::new()).await;
-
-        let lb2 = reg
-            .get_or_create_load_balancer("X")
-            .await
-            .expect("recreate ok");
-        assert!(Arc::ptr_eq(&lb1, &lb2));
-        assert_eq!(
-            lb2.policy(),
-            LbPolicy::RoundRobin,
-            "服务从策略表移除后应原位回落为默认策略 RoundRobin"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_apply_policies_new_service_updates_previous_default_in_place() {
-        let reg = LoadBalancerRegistry::new(StdHashMap::new());
-        reg.set_discovery_client(empty_discovery());
-        let lb1 = reg
-            .get_or_create_load_balancer("X")
-            .await
-            .expect("create ok");
-        assert_eq!(lb1.policy(), LbPolicy::RoundRobin);
-
-        let mut new_p = StdHashMap::new();
-        new_p.insert("X".to_string(), LbPolicy::Random);
-        reg.apply_policies(new_p).await;
-
-        let lb2 = reg
-            .get_or_create_load_balancer("X")
-            .await
-            .expect("recreate ok");
-        assert!(Arc::ptr_eq(&lb1, &lb2));
-        assert_eq!(
-            lb2.policy(),
-            LbPolicy::Random,
-            "新增显式策略必须原位覆盖已按默认策略懒加载的 LB"
-        );
     }
 }

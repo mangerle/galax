@@ -1,0 +1,219 @@
+use super::{CompositeDiscoveryClient, ServiceWatchEntry};
+use crate::ServiceInstance;
+use crate::client::{DiscoveryClient, InstanceSnapshot};
+use anyhow::Result;
+use async_trait::async_trait;
+use futures::future::join_all;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use tokio::sync::watch;
+
+#[async_trait]
+impl DiscoveryClient for CompositeDiscoveryClient {
+    fn client_name(&self) -> &str {
+        "Composite"
+    }
+
+    fn client_id(&self) -> &str {
+        "composite"
+    }
+
+    async fn dispose(&self) -> Result<()> {
+        self.shutdown_token.cancel();
+        self.retry_tasks.lock().abort_all();
+
+        let entries: Vec<Arc<ServiceWatchEntry>> = {
+            let mut map = self.subscriptions.lock();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for entry in entries {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.abort_all_forwarders();
+        }
+
+        let clients = self.clients.load_full();
+        let results =
+            Self::fanout_with_timeout(&clients, |c| async move { c.dispose().await }).await;
+        for (client, res) in results {
+            if let Err(e) = res {
+                log::warn!(
+                    "子服务发现客户端 {} [id={}] 停机销毁失败: {:?}",
+                    client.client_name(),
+                    client.client_id(),
+                    e
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>> {
+        let clients = self.clients.load_full();
+        if clients.is_empty() {
+            return Ok(Vec::new());
+        }
+        let svc = service_name.to_string();
+        let results = Self::fanout_with_timeout(&clients, |c| {
+            let svc = svc.clone();
+            async move { c.get_instances(&svc).await }
+        })
+        .await;
+
+        let mut all_instances = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut errors = Vec::new();
+        let mut success_count = 0usize;
+
+        for (client, outcome) in results {
+            match outcome {
+                Ok(instances) => {
+                    success_count += 1;
+                    for inst in instances {
+                        if seen_ids.insert(inst.instance_id.clone()) {
+                            all_instances.push(inst);
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!(
+                        "服务发现客户端 [id={}] 获取服务 [service={}] 实例失败: {:?}",
+                        client.client_id(),
+                        service_name,
+                        e
+                    );
+                    errors.push(format!("{}: {:?}", client.client_name(), e));
+                }
+            }
+        }
+
+        if success_count == 0 {
+            return Err(anyhow::anyhow!(
+                "复合服务发现客户端获取服务实例全部失败: {}",
+                errors.join("; ")
+            ));
+        }
+        Ok(all_instances)
+    }
+
+    async fn get_services(&self) -> Result<Vec<String>> {
+        let clients = self.clients.load_full();
+        let results =
+            Self::fanout_with_timeout(&clients, |c| async move { c.get_services().await }).await;
+
+        let mut all_services = HashSet::new();
+        let mut errors = Vec::new();
+        for (client, outcome) in results {
+            match outcome {
+                Ok(services) => all_services.extend(services),
+                Err(e) => {
+                    log::warn!(
+                        "服务发现客户端 [id={}] 获取服务列表失败: {:?}",
+                        client.client_id(),
+                        e
+                    );
+                    errors.push(format!("{}: {:?}", client.client_id(), e));
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(anyhow::anyhow!(
+                "复合服务发现客户端获取服务列表部分失败,不返回不完整集合: {}",
+                errors.join("; ")
+            ));
+        }
+        Ok(all_services.into_iter().collect())
+    }
+
+    async fn get_services_with_source(&self) -> Result<Vec<(String, String)>> {
+        let clients = self.clients.load_full();
+        let results =
+            Self::fanout_with_timeout(&clients, |c| async move { c.get_services().await }).await;
+
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        for (client, outcome) in results {
+            if let Ok(services) = outcome {
+                let name = client.client_name().to_string();
+                for svc in services {
+                    if seen.insert(svc.clone()) {
+                        result.push((svc, name.clone()));
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+        if let Some(existing) = self.subscriptions.lock().get(service_name).cloned() {
+            return Ok(existing.tx.subscribe());
+        }
+
+        let clients = self.clients.load_full();
+        let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
+            .iter()
+            .filter(|c| c.supports_service(service_name))
+            .cloned()
+            .collect();
+        let entry = Arc::new(ServiceWatchEntry::new(
+            applicable
+                .iter()
+                .map(|c| c.client_id().to_string())
+                .collect(),
+        ));
+        {
+            let mut map = self.subscriptions.lock();
+            if let Some(existing) = map.get(service_name) {
+                return Ok(existing.tx.subscribe());
+            }
+            map.insert(service_name.to_string(), entry.clone());
+        }
+
+        let reg_futures = applicable.iter().map(|client| {
+            let entry_ref = &entry;
+            async move {
+                let outcome = self
+                    .register_one_source(client, service_name, entry_ref)
+                    .await;
+                (client.client_name().to_string(), outcome)
+            }
+        });
+        let outcomes = join_all(reg_futures).await;
+
+        let mut failed_fetch = 0usize;
+        let mut failed_watch = 0usize;
+        for (_, (fetch_ok, watch_ok)) in &outcomes {
+            if !fetch_ok {
+                failed_fetch += 1;
+            }
+            if !watch_ok {
+                failed_watch += 1;
+            }
+        }
+
+        if !applicable.is_empty()
+            && failed_fetch == applicable.len()
+            && failed_watch == applicable.len()
+        {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.abort_all_forwarders();
+            let mut map = self.subscriptions.lock();
+            if map
+                .get(service_name)
+                .map(|s| Arc::ptr_eq(s, &entry))
+                .unwrap_or(false)
+            {
+                map.remove(service_name);
+            }
+            return Err(anyhow::anyhow!(
+                "复合服务发现客户端监听服务 [{}] 失败: 全部 {} 个适用子源初始拉取与订阅均失败",
+                service_name,
+                applicable.len()
+            ));
+        }
+
+        entry.publish();
+        Ok(entry.tx.subscribe())
+    }
+}

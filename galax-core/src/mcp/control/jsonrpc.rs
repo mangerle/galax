@@ -1,0 +1,301 @@
+use super::{
+    McpControlPlane, metric_method_label, metric_service_label, respond_mcp_short_circuit,
+};
+use crate::ProxyCtx;
+use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher, SessionRegistry};
+use pingora::Result;
+use pingora::proxy::Session;
+
+impl McpControlPlane {
+    /// Streamable HTTP POST 处理
+    pub(super) async fn handle_streamable_post(
+        _gateway: &crate::ProxyEngine,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        mcp_registry: &McpRegistry,
+        service_name: Option<String>,
+    ) -> Result<bool> {
+        // §3.14 Accept 校验
+        if let Some(accept) = session
+            .req_header()
+            .headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+        {
+            // 按逗号拆分为媒体范围,逐个取主类型(去参数)做精确匹配:
+            // 旧的子串 contains 会把 application/json-patch+json 误判为可接受
+            // (它不含 JSON 响应),也会漏掉 application/* 这类合法通配。
+            let acceptable = accept.split(',').any(|range| {
+                let media_type = range.split(';').next().unwrap_or_default().trim();
+                matches!(
+                    media_type,
+                    "*/*" | "application/*" | "text/*" | "application/json" | "text/event-stream"
+                )
+            });
+            if !acceptable {
+                let err = crate::GatewayErrorResponse::new_json(
+                    None,
+                    "Not Acceptable",
+                    "Accept 头必须包含 application/json 或 text/event-stream",
+                );
+                return respond_mcp_short_circuit(session, ctx, 406, &err, None).await;
+            }
+        }
+
+        // 解析 Session-Id Header / Query
+        //
+        // 注意:Streamable 路径是**无状态**实现——本网关从不在此路径创建会话,
+        // 响应也从不返回 Mcp-Session-Id 头(会话注册表只服务于 SSE GET/POST)。
+        // 客户端按 2025-03-26 规范携带 session-id 复用会话时,校验存在性必然
+        // 404(死代码),因此直接忽略请求携带的 session_id,按无状态处理。
+        let session_id = session
+            .req_header()
+            .headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+
+        let (request, mut state) =
+            match Self::read_jsonrpc(session, ctx, service_name, session_id).await? {
+                Some(v) => v,
+                None => return Ok(true),
+            };
+        state.transport_mode = galax_mcp::TransportMode::Streamable;
+
+        let outcome = MethodDispatcher::dispatch(mcp_registry, &mut state, &request);
+        // service/method 标签经白名单降基数,详见 metric_service_label/metric_method_label
+        let svc_label = metric_service_label(
+            mcp_registry,
+            state.service_name.as_deref().unwrap_or("aggregate"),
+        );
+        let method_label = metric_method_label(&request.method);
+        crate::metrics::MCP_REQUESTS
+            .with_label_values(&[&svc_label, &method_label, "streamable"])
+            .inc();
+
+        match outcome {
+            DispatchOutcome::Response(resp) => {
+                Self::respond_jsonrpc(session, ctx, &resp, 200).await
+            }
+            DispatchOutcome::Error(err) => Self::respond_jsonrpc(session, ctx, &err, 200).await,
+            DispatchOutcome::Accepted => Self::respond_accepted(session, ctx).await,
+            DispatchOutcome::Forward => {
+                Self::forward_with_body_guard(session, ctx, state, None).await
+            }
+        }
+    }
+
+    /// 序列化 JSON-RPC payload 为 body 并短路(Streamable 用)。
+    pub(super) async fn respond_jsonrpc<T: serde::Serialize>(
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        payload: &T,
+        status: u16,
+    ) -> Result<bool> {
+        let body = serde_json::to_string(payload).unwrap_or_default();
+        respond_mcp_short_circuit(session, ctx, status, &body, None).await
+    }
+
+    /// 经 SSE 通道推送 payload 并短路 202(SSE 用)。
+    pub(super) async fn respond_sse<T: serde::Serialize>(
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        session_registry: &SessionRegistry,
+        sid: &str,
+        payload: &T,
+    ) -> Result<bool> {
+        if !session_registry.push_message(sid, payload) {
+            // 慢读客户端背压导致 tools/call 响应被丢弃:客户端将永久等不到结果,
+            // 必须累计指标供告警,不能只靠日志。
+            crate::metrics::MCP_SSE_DROPPED.inc();
+        }
+        respond_mcp_short_circuit(session, ctx, 202, "", None).await
+    }
+
+    /// 通知类请求短路 202(两种传输共用)。
+    pub(super) async fn respond_accepted(
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> Result<bool> {
+        respond_mcp_short_circuit(session, ctx, 202, "", None).await
+    }
+
+    /// 将 tools/call 分发产出的改写结果写回请求行并挂载协议状态,返回 Forward(不短路)。
+    ///
+    /// Streamable POST 与 SSE POST 的 Forward 分支共用:把 dispatcher 产出的
+    /// method/URI 改写回请求头,再把 McpCtx 挂到 `protocol_state` 供后续代理切面读取。
+    pub(super) fn apply_forward_rewrite(
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        state: galax_mcp::McpCtx,
+    ) -> Result<bool> {
+        if let Some(m) = &state.rewritten_method {
+            session.req_header_mut().set_method(m.clone());
+        }
+        if let Some(u) = &state.rewritten_uri {
+            if let Ok(uri) = u.parse::<http::Uri>() {
+                session.req_header_mut().set_uri(uri);
+            }
+        }
+        ctx.mcp_ctx = Some(state);
+        Ok(false)
+    }
+
+    /// Forward 前的请求体守卫:请求体超出 pingora 重试缓冲上限时显式拒绝。
+    ///
+    /// 请求体已在 [`Self::read_jsonrpc`] 中全量读取(JSON-RPC 解析必需),pingora
+    /// 转发阶段只能通过 retry buffer 把已读 body 重新注入请求体管道
+    /// (`request_body_filter`),该缓冲上限为 pingora-core 的 `BODY_BUF_LIMIT`
+    /// (64KB)。超出后缓冲截断,改写请求体永远无法送达上游——上游收到
+    /// `Content-Length: N` 却 0 字节 body,必现 504 挂起。此处显式拒绝,
+    /// 让客户端立刻得到明确错误,而不是等上游读超时。
+    ///
+    /// `sse_channel` 非 None(SSE POST)时,错误经会话通道推送 + HTTP 202,
+    /// 与 SSE 传输下所有 Forward 错误(上游失败等,见 respond_proxy_error 的
+    /// SSE 分支)同语义——直接回 413 会让规范 SSE 客户端把工具结果当传输
+    /// 错误丢失。
+    pub(super) async fn forward_with_body_guard(
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        state: galax_mcp::McpCtx,
+        sse_channel: Option<(&SessionRegistry, &str)>,
+    ) -> Result<bool> {
+        if !session.retry_buffer_truncated() {
+            return Self::apply_forward_rewrite(session, ctx, state);
+        }
+        let err_resp = galax_mcp::JsonRpcError::new(
+            state.request_id.clone(),
+            galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
+            "请求体超过 64KB 转发缓冲上限,tools/call 转发暂不支持(控制面方法不受影响)",
+        );
+        match sse_channel {
+            Some((registry, sid)) => {
+                // 通知(请求缺席 id)超限无法转发:按 JSON-RPC 规范不得回任何
+                // 响应,静默 202,不推送错误事件(推送会让客户端当协议错误)。
+                if !state.is_notification && !registry.push_message(sid, &err_resp) {
+                    // 慢读客户端背压导致响应被丢弃:客户端将永久等不到结果,
+                    // 必须累计指标供告警(与 respond_sse 同口径)。
+                    crate::metrics::MCP_SSE_DROPPED.inc();
+                }
+                respond_mcp_short_circuit(session, ctx, 202, "", None).await
+            }
+            None => {
+                let body = serde_json::to_string(&err_resp).unwrap_or_default();
+                respond_mcp_short_circuit(session, ctx, 413, &body, None).await
+            }
+        }
+    }
+
+    /// 统一返回 MCP 请求体超限的 413 JSON-RPC 响应并短路。
+    pub(super) async fn reject_payload_too_large(
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> Result<()> {
+        let err_resp = galax_mcp::JsonRpcError::new(
+            None,
+            galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
+            "MCP 请求体超过 10MB 大小上限,触发防 DoS 熔断",
+        );
+        let body = serde_json::to_string(&err_resp).unwrap_or_default();
+        // 负载过大是 413 Payload Too Large 而非 400:HTTP 语义与 MCP 客户端识别都更准确。
+        respond_mcp_short_circuit(session, ctx, 413, &body, None).await?;
+        Ok(())
+    }
+
+    /// 读取并解析 JSON-RPC 请求体 (带 10MB 请求尺寸防护上限与 Batch 显式拒绝)
+    pub(super) async fn read_jsonrpc(
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        service_name: Option<String>,
+        session_id: Option<String>,
+    ) -> Result<Option<(galax_mcp::JsonRpcRequest, galax_mcp::McpCtx)>> {
+        let max_body_size: usize = 10 * 1024 * 1024; // 10MB 请求体防 DoS 熔断 (§3.12)
+
+        // 前置检查 Content-Length：已知超限时直接 413 拒绝，无需开启 retry_buffering 或读取流
+        if let Some(content_len) = session
+            .req_header()
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && content_len > max_body_size
+        {
+            Self::reject_payload_too_large(session, ctx).await?;
+            return Ok(None);
+        }
+
+        // 必须在读取前开启 retry buffer:JSON-RPC 解析需要在 request_filter 阶段
+        // 全量读取请求体,而 pingora 转发阶段的 request_body_filter(改写体注入点)
+        // 只能拿到 retry buffer 捕获的 body。不开则 Forward 路径上游收到
+        // Content-Length: N 却 0 字节请求体,必现 504(见 forward_with_body_guard)。
+        session.enable_retry_buffering();
+        let mut raw_body = Vec::new();
+
+        while let Some(chunk) = session.read_request_body().await? {
+            // 先检查后扩展（饱和加法防溢出），避免单个超大 chunk 先落内存再拒绝
+            if raw_body.len().saturating_add(chunk.len()) > max_body_size {
+                drop(raw_body);
+                Self::reject_payload_too_large(session, ctx).await?;
+                return Ok(None);
+            }
+            raw_body.extend_from_slice(&chunk);
+        }
+
+        if raw_body.is_empty() {
+            let err_resp = galax_mcp::JsonRpcError::new(
+                None,
+                galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
+                "MCP 请求体不能为空",
+            );
+            let body = serde_json::to_string(&err_resp).unwrap_or_default();
+            respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
+            return Ok(None);
+        }
+
+        // §3.15 JSON-RPC Batch 显式拒绝
+        let trimmed = raw_body.iter().find(|&&b| !b.is_ascii_whitespace());
+        if trimmed == Some(&b'[') {
+            let err_resp = galax_mcp::JsonRpcError::new(
+                None,
+                galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
+                "暂不支持批量 JSON-RPC 请求",
+            );
+            let body = serde_json::to_string(&err_resp).unwrap_or_default();
+            respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
+            return Ok(None);
+        }
+
+        let request: galax_mcp::JsonRpcRequest = match serde_json::from_slice(&raw_body) {
+            Ok(req) => req,
+            Err(e) => {
+                // JSON-RPC 2.0 错误码语义:-32700 PARSE_ERROR 仅用于「JSON 本身
+                // 无法解析」;能解析成 JSON 但不是合法请求对象(缺 method/jsonrpc、
+                // 类型错误)属 -32600 INVALID_REQUEST。误标 -32700 会让按错误码
+                // 区分重试语义的客户端对格式错误无谓重试。
+                let (code, desc) = match e.classify() {
+                    serde_json::error::Category::Syntax => (
+                        galax_mcp::jsonrpc::error_code::PARSE_ERROR,
+                        "JSON-RPC 解析失败",
+                    ),
+                    _ => (
+                        galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
+                        "JSON-RPC 请求格式不合法",
+                    ),
+                };
+                let err_resp = galax_mcp::JsonRpcError::new(None, code, format!("{desc}: {e}"));
+                let body = serde_json::to_string(&err_resp).unwrap_or_default();
+                respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
+                return Ok(None);
+            }
+        };
+
+        let state = galax_mcp::McpCtx {
+            service_name,
+            session_id,
+            request_id: request.id.clone(),
+            ..Default::default()
+        };
+
+        Ok(Some((request, state)))
+    }
+}

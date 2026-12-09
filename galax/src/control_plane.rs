@@ -135,7 +135,26 @@ impl Service for ControlPlaneService {
     }
 }
 
-/// 轻量级监听启动配置文件（如 `gateway.yaml`），支持运行期零重启热更新
+/// 判断文件防抖事件是否触及启动配置文件（含原子保存的 `.tmp` 临时文件）。
+fn touches_startup_config(
+    events: &[notify_debouncer_mini::DebouncedEvent],
+    target_path: &std::path::Path,
+) -> bool {
+    if events.is_empty() {
+        return true;
+    }
+    let Some(target_name) = target_path.file_name() else {
+        return true;
+    };
+    let tmp_name = format!(".{}.tmp", target_name.to_string_lossy());
+    events.iter().any(|ev| {
+        ev.path
+            .file_name()
+            .is_some_and(|name| name == target_name || name.to_string_lossy() == tmp_name)
+    })
+}
+
+/// 事件驱动监听启动配置文件（如 `gateway.yaml`），支持运行期零重启热更新
 /// 全局超时基线（`timeout`）与日志过滤级别（`log.level`）。
 async fn run_startup_config_watch_loop(
     gateway: Arc<Gateway>,
@@ -144,14 +163,55 @@ async fn run_startup_config_watch_loop(
     mut current_log_level: Option<String>,
 ) {
     let shutdown = gateway.shutdown_token();
+    let target_path = std::path::PathBuf::from(&config_path);
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+    // 有界通道桥接 notify 同步回调与异步控制面循环，避免高频率事件导致积压
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(8);
+    let target_for_cb = target_path.clone();
+    let debouncer_res = notify_debouncer_mini::new_debouncer(
+        std::time::Duration::from_millis(300),
+        move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
+            if let Ok(events) = res
+                && touches_startup_config(&events, &target_for_cb)
+            {
+                let _ = tx.try_send(());
+            }
+        },
+    );
+
+    let mut debouncer = match debouncer_res {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!(
+                "初始化启动配置事件监听器失败，将跳过启动配置热更新: {:?}",
+                e
+            );
+            return;
+        }
+    };
+
+    if let Err(e) = debouncer
+        .watcher()
+        .watch(&parent, notify::RecursiveMode::NonRecursive)
+    {
+        log::warn!(
+            "监听启动配置目录 [{}] 失败，将跳过启动配置热更新: {:?}",
+            parent.display(),
+            e
+        );
+        return;
+    }
+
     let mut last_content = tokio::fs::read_to_string(&config_path).await.ok();
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    interval.tick().await;
 
     loop {
         tokio::select! {
-            _ = interval.tick() => {
+            Some(()) = rx.recv() => {
                 let Ok(content) = tokio::fs::read_to_string(&config_path).await else {
                     continue;
                 };
@@ -201,7 +261,8 @@ async fn run_startup_config_watch_loop(
                 }
             }
             _ = shutdown.cancelled() => {
-                log::info!("启动配置监听任务收到优雅停机信号，退出");
+                drop(debouncer);
+                log::info!("启动配置事件监听任务收到优雅停机信号，退出");
                 break;
             }
         }

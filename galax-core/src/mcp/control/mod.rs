@@ -1,0 +1,247 @@
+//! MCP 控制面处理模块:控制面短路响应、Accept/Batch/405/尺寸校验与 SSE GET 握手。
+
+mod jsonrpc;
+mod sse;
+
+use crate::ProxyCtx;
+use crate::proxy::timeout::record_request;
+use galax_mcp::McpRegistry;
+use pingora::Result;
+use pingora::proxy::Session;
+
+/// JSON-RPC 方法白名单:仅这些方法按原样作为 Prometheus 标签,未知方法归并为 "other",
+/// 防止客户端在请求体中构造任意 method 字符串导致指标基数无限膨胀。
+const KNOWN_JSONRPC_METHODS: &[&str] = &[
+    "initialize",
+    "notifications/initialized",
+    "ping",
+    "tools/list",
+    "tools/call",
+    "resources/list",
+    "resources/read",
+    "resources/subscribe",
+    "resources/unsubscribe",
+    "prompts/list",
+    "prompts/get",
+    "completions/complete",
+    "logging/setLevel",
+];
+
+/// MCP 指标 service 标签降基数:注册表中的服务 id 与聚合入口的固定标签
+/// ("aggregate")保留原名,其余(客户端伪造路径段)统一归并为 "unknown"。
+pub(super) fn metric_service_label(registry: &McpRegistry, name: &str) -> String {
+    if name == "aggregate" || registry.get(name).is_some() {
+        name.to_string()
+    } else {
+        "unknown".to_string()
+    }
+}
+
+/// MCP 指标 method 标签降基数:白名单内保留原名,未知方法归并为 "other"。
+pub(super) fn metric_method_label(method: &str) -> String {
+    if KNOWN_JSONRPC_METHODS.contains(&method) {
+        method.to_string()
+    } else {
+        "other".to_string()
+    }
+}
+
+/// 从 query 串解析 `?session_id=` 参数。
+///
+/// SSE GET 断线重连(2024-11-05 规范)与 SSE POST 会话定位共用,
+/// 防两处复制粘贴的实现漂移。
+pub(super) fn session_id_from_query(session: &Session) -> Option<String> {
+    session.req_header().uri.query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let mut parts = pair.splitn(2, '=');
+            if parts.next() == Some("session_id") {
+                parts.next().map(String::from)
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// MCP 响应的 CORS 头(合并进既有自定义头)。
+///
+/// 浏览器跨域 MCP 客户端(Streamable HTTP over fetch/SSE)要求响应携带
+/// `Access-Control-Allow-Origin`,否则整个响应(包括错误体)被浏览器拦截。
+/// 短路路径不经 response_filter,CorsPlugin 的响应逻辑执行不到,必须在
+/// MCP 相关路径直接附加。无凭证场景用 `*` + `Vary: Origin` 即可。
+pub(crate) fn mcp_cors_headers(existing: Option<Vec<(String, String)>>) -> Vec<(String, String)> {
+    let mut headers = existing.unwrap_or_default();
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Allow-Origin"))
+    {
+        headers.push(("Access-Control-Allow-Origin".to_string(), "*".to_string()));
+    }
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Vary")) {
+        headers.push(("Vary".to_string(), "Origin".to_string()));
+    }
+    headers
+}
+
+/// MCP 控制面短路统一入口:附加 CORS 头后走共享短路路径。
+///
+/// 顺带补记 REQUESTS 指标:short_circuited 使 handle_logging 跳过计数,
+/// 短路点不自记则 MCP 控制面流量(404/406/413/405/503/控制面响应)在
+/// REQUESTS 中完全不可见——监控盲区(SSE GET 长连接在其自身路径手动
+/// 计数且跳过本入口,不重复)。
+pub(super) async fn respond_mcp_short_circuit(
+    session: &mut Session,
+    ctx: &mut ProxyCtx,
+    status: u16,
+    body: &str,
+    headers: Option<Vec<(String, String)>>,
+) -> Result<bool> {
+    let headers = mcp_cors_headers(headers);
+    ctx.plugin.mark_short_circuit(status, Some("MCP"), None);
+    // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
+    let method = session.req_header().method.as_str();
+    record_request(ctx.route_id(), method, status);
+    let _ = crate::respond_short_circuit(session, status, body, Some(headers)).await;
+    Ok(true)
+}
+
+/// SSE 会话数达上限时的 503 短路(新建会话失败路径共用)。
+///
+/// 上限常量由 galax-mcp 导出,文案不得另写死一份(改上限会漏改)。
+pub(super) async fn respond_session_limit(
+    session: &mut Session,
+    ctx: &mut ProxyCtx,
+) -> Result<bool> {
+    log::warn!(
+        "SSE 会话数已达上限 {},拒绝新建连接并返回 503",
+        galax_mcp::MAX_SSE_SESSIONS
+    );
+    let msg = format!(
+        "SSE 会话数达到上限 ({}),请稍后重试",
+        galax_mcp::MAX_SSE_SESSIONS
+    );
+    let err = crate::GatewayErrorResponse::new_json(None, "Service Unavailable", &msg);
+    respond_mcp_short_circuit(session, ctx, 503, &err, None).await
+}
+
+pub struct McpControlPlane;
+
+impl McpControlPlane {
+    /// 统一处理 MCP 请求的分流、校验与控制面短路。
+    pub async fn handle_mcp_request(
+        gateway: &crate::ProxyEngine,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> Result<bool> {
+        // 单次快照:custom_paths、mcp_registry、path_prefix 与 sse_endpoint_mode 全部取自同一 state,
+        // 彻底消除热更新窗口期内的快照撕裂；custom_paths 为构建期预计算，免去每请求克隆。
+        let state = gateway.state.load();
+        let mcp_registry = state.mcp_registry.clone();
+        let custom_paths = state.mcp_custom_paths.clone();
+        let prefix = state.mcp_path_prefix.clone();
+        let mode = state.mcp_sse_endpoint_mode;
+        drop(state);
+        let session_registry = gateway.session_registry.clone();
+
+        let path = session.req_header().uri.path().to_string();
+        let method = session.req_header().method.clone();
+
+        let endpoint = galax_mcp::match_endpoint_custom(&path, &prefix, &custom_paths);
+
+        let service_name = match &endpoint {
+            galax_mcp::EndpointMatch::StreamableHttp { service_name }
+            | galax_mcp::EndpointMatch::Sse { service_name }
+            | galax_mcp::EndpointMatch::Messages { service_name } => service_name.clone(),
+            galax_mcp::EndpointMatch::NoMatch => {
+                let err =
+                    crate::GatewayErrorResponse::new_json(None, "Not Found", "MCP 端点不匹配");
+                return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
+            }
+        };
+
+        // 校验 MCP 服务存在性:路径命中但服务不存在/已禁用时直接 404,与
+        // NoMatch 分支语义一致(否则 GET /mcp-servers/nonexistent/sse 会
+        // 成功创建 SSE 会话,空转等待事件)。必须在建会话与读请求体之前拦截,
+        // 不存在的服务不会产生会话/资源泄漏。
+        if let Some(name) = &service_name {
+            if mcp_registry.get(name).is_none() {
+                let err = crate::GatewayErrorResponse::new_json(
+                    None,
+                    "Not Found",
+                    &format!("MCP 服务不存在或已禁用: {name}"),
+                );
+                return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
+            }
+        }
+
+        match (method, &endpoint) {
+            (http::Method::POST, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
+                Self::handle_streamable_post(gateway, session, ctx, &mcp_registry, service_name)
+                    .await
+            }
+            (http::Method::GET, galax_mcp::EndpointMatch::Sse { .. }) => {
+                Self::handle_sse_get(
+                    session,
+                    ctx,
+                    &session_registry,
+                    &prefix,
+                    mode,
+                    service_name,
+                    gateway.shutdown_token(),
+                )
+                .await
+            }
+            (http::Method::POST, galax_mcp::EndpointMatch::Sse { .. })
+            | (http::Method::POST, galax_mcp::EndpointMatch::Messages { .. }) => {
+                Self::handle_sse_post(
+                    gateway,
+                    session,
+                    ctx,
+                    &mcp_registry,
+                    &session_registry,
+                    service_name,
+                )
+                .await
+            }
+            (http::Method::OPTIONS, _) => {
+                // CORS 预检:405 分支广告的 Allow 头含 OPTIONS,若 OPTIONS 本身
+                // 返回 405,浏览器端 MCP 客户端(fetch/SSE)的预检必然失败,
+                // 网关对浏览器生态不可用。返回 200 + CORS 头(与共享短路路径
+                // 一致;规范的 204 需绕过 respond_short_circuit 的 body 写入)。
+                let headers = vec![
+                    ("Allow".to_string(), "POST, OPTIONS".to_string()),
+                    (
+                        "Access-Control-Allow-Methods".to_string(),
+                        "POST, OPTIONS".to_string(),
+                    ),
+                    (
+                        "Access-Control-Allow-Headers".to_string(),
+                        "mcp-session-id, accept, content-type".to_string(),
+                    ),
+                    ("Access-Control-Max-Age".to_string(), "86400".to_string()),
+                ];
+                respond_mcp_short_circuit(session, ctx, 200, "", Some(headers)).await
+            }
+            (http::Method::GET, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
+                // 按设计文档 §3.13: Streamable HTTP GET 端点返回 405 Method Not Allowed
+                let err = crate::GatewayErrorResponse::new_json(
+                    None,
+                    "Method Not Allowed",
+                    "Streamable HTTP 主端点仅支持 POST。建立 SSE 长连接请访问 /mcp-servers/{service}/sse",
+                );
+                let headers = vec![("Allow".to_string(), "POST, OPTIONS".to_string())];
+                // 与其他短路分支一致:标记 short_circuited,使 handle_logging 不再按
+                // 上游状态记录该请求(否则指标中该 405 请求状态记为 0)。
+                respond_mcp_short_circuit(session, ctx, 405, &err, Some(headers)).await
+            }
+            _ => {
+                let err = crate::GatewayErrorResponse::new_json(
+                    None,
+                    "Method Not Allowed",
+                    "该 MCP 端点不支持此 HTTP 方法",
+                );
+                respond_mcp_short_circuit(session, ctx, 405, &err, None).await
+            }
+        }
+    }
+}
