@@ -43,18 +43,18 @@ impl ServiceWatchEntry {
         self.tx.send_replace(merged);
     }
 
-    /// 按配置序合并各子发现源缓存快照。
+    /// 按配置序合并各子发现源缓存快照（零字符串克隆去重）。
     pub fn merge_cache(&self) -> InstanceSnapshot {
         let cache = self.cache.lock();
         let order = self.order.lock();
         let total: usize = cache.values().map(|v| v.len()).sum();
         let mut merged = Vec::with_capacity(total);
-        let mut seen_ids = HashSet::with_capacity(total);
+        let mut seen_ids: HashSet<&str> = HashSet::with_capacity(total);
 
         for cid in order.iter() {
             if let Some(insts) = cache.get(cid) {
                 for inst in insts.iter() {
-                    if seen_ids.insert(inst.instance_id.clone()) {
+                    if seen_ids.insert(inst.instance_id.as_str()) {
                         merged.push(inst.clone());
                     }
                 }
@@ -64,7 +64,7 @@ impl ServiceWatchEntry {
         for (cid, insts) in cache.iter() {
             if !order.iter().any(|x| x == cid) {
                 for inst in insts.iter() {
-                    if seen_ids.insert(inst.instance_id.clone()) {
+                    if seen_ids.insert(inst.instance_id.as_str()) {
                         merged.push(inst.clone());
                     }
                 }

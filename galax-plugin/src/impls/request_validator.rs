@@ -240,6 +240,14 @@ impl GatewayPlugin for RequestValidatorPlugin {
                 // 中间块扣留，*body 已置为 None，避免提前泄漏给上游
                 HookOutput::Ready(Ok(PluginAction::Continue))
             }
+            BufferResult::BudgetExhausted => {
+                log::warn!("RequestValidator: 全局 Body 缓冲内存配额耗尽，返回 503");
+                HookOutput::Ready(Ok(PluginAction::reject(
+                    503,
+                    "Service Unavailable",
+                    "全局 Body 缓冲内存配额耗尽，请稍后重试",
+                )))
+            }
             BufferResult::Exceeded { current_len, limit } => {
                 log::warn!(
                     "RequestValidator: 请求体累计大小 [{}] 超出上限 [{}], 触发拦截",

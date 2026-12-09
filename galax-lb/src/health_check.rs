@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use galax_common::{HealthCheckConfig, HealthCheckType, ServiceInstance};
 use pingora_http::RequestHeader;
 use pingora_load_balancing::Backend;
@@ -66,69 +66,94 @@ impl HealthCheckRuntimeConfig {
     }
 }
 
-/// 单实例健康状态机, 与 Pingora 的 `Health` 等价。
-///
-/// 内部包含:
-/// - `healthy`: 当前健康状态, `None` 表示 Unknown(未知/未探测)
-/// - `consecutive_counter`: 连续成功/失败计数, 用于防抖
-pub(crate) struct HealthState(ArcSwap<HealthInner>);
+const STATE_SHIFT: u32 = 62;
+const STATE_UNKNOWN: u64 = 0;
+const STATE_HEALTHY: u64 = 1;
+const STATE_UNHEALTHY: u64 = 2;
+const COUNTER_MASK: u64 = (1u64 << STATE_SHIFT) - 1;
 
-#[derive(Clone, Default)]
-struct HealthInner {
-    /// `Some(true)` 健康 / `Some(false)` 不健康 / `None` Unknown(未知,首探即定状态)。
-    healthy: Option<bool>,
-    consecutive_counter: usize,
-}
+/// 单实例健康状态机（单 `AtomicU64` 位打包实现，零堆分配、无锁 CAS 更新）。
+///
+/// 高 2 位编码状态（0=Unknown, 1=Healthy, 2=Unhealthy），低 62 位保存连续防抖计数。
+pub(crate) struct HealthState(AtomicU64);
 
 impl Default for HealthState {
     fn default() -> Self {
-        Self(ArcSwap::new(Arc::new(HealthInner::default())))
+        Self(AtomicU64::new(STATE_UNKNOWN << STATE_SHIFT))
     }
 }
 
 impl Clone for HealthState {
     fn clone(&self) -> Self {
-        let inner = self.0.load_full();
-        Self(ArcSwap::new(inner))
+        Self(AtomicU64::new(self.0.load(Ordering::Relaxed)))
     }
 }
 
 impl HealthState {
+    #[inline]
+    fn decode(raw: u64) -> (Option<bool>, u64) {
+        let state = match raw >> STATE_SHIFT {
+            STATE_HEALTHY => Some(true),
+            STATE_UNHEALTHY => Some(false),
+            _ => None,
+        };
+        (state, raw & COUNTER_MASK)
+    }
+
+    #[inline]
+    fn encode(healthy: Option<bool>, counter: u64) -> u64 {
+        let bits = match healthy {
+            Some(true) => STATE_HEALTHY,
+            Some(false) => STATE_UNHEALTHY,
+            None => STATE_UNKNOWN,
+        };
+        (bits << STATE_SHIFT) | (counter & COUNTER_MASK)
+    }
+
     /// 当前实例是否可用于服务流量（Unknown 态默认放行，直到首探定态）。
+    #[inline]
     pub fn ready(&self) -> bool {
-        self.0.load().healthy.unwrap_or(true)
+        let (healthy, _) = Self::decode(self.0.load(Ordering::Relaxed));
+        healthy.unwrap_or(true)
     }
 
     /// 是否已探明为不健康。
+    #[inline]
     pub fn known_unhealthy(&self) -> bool {
-        matches!(self.0.load().healthy, Some(false))
+        let (healthy, _) = Self::decode(self.0.load(Ordering::Relaxed));
+        matches!(healthy, Some(false))
     }
 
     /// 喂入一次探测结果，返回 `true` 表示健康状态发生了翻转。
     pub fn observe_health(&self, success: bool, flip_threshold: usize) -> bool {
-        let mut flipped = false;
         let target = Some(success);
-        self.0.rcu(|h| {
-            flipped = false;
-            let threshold = if h.healthy.is_none() {
+        let mut cur = self.0.load(Ordering::Relaxed);
+        loop {
+            let (healthy, counter) = Self::decode(cur);
+            let threshold = if healthy.is_none() {
                 1
             } else {
-                flip_threshold
+                flip_threshold.max(1) as u64
             };
-            let mut new_h = (**h).clone();
-            if h.healthy != target {
-                new_h.consecutive_counter += 1;
-                if new_h.consecutive_counter >= threshold {
-                    new_h.healthy = target;
-                    new_h.consecutive_counter = 0;
-                    flipped = true;
+            let (next_healthy, next_counter, flipped) = if healthy != target {
+                let nc = counter.saturating_add(1);
+                if nc >= threshold {
+                    (target, 0, true)
+                } else {
+                    (healthy, nc, false)
                 }
-            } else if h.consecutive_counter > 0 {
-                new_h.consecutive_counter = 0;
+            } else {
+                (healthy, 0, false)
+            };
+            let next_raw = Self::encode(next_healthy, next_counter);
+            match self
+                .0
+                .compare_exchange_weak(cur, next_raw, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return flipped,
+                Err(actual) => cur = actual,
             }
-            Arc::new(new_h)
-        });
-        flipped
+        }
     }
 }
 

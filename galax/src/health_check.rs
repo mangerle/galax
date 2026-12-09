@@ -22,7 +22,13 @@ pub(crate) async fn run_health_check_loop(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                lb_registry.run_all_health_checks().await;
+                tokio::select! {
+                    _ = lb_registry.run_all_health_checks() => {}
+                    _ = shutdown.cancelled() => {
+                        log::info!("健康检查后台任务在探测期间收到优雅停机信号，退出");
+                        break;
+                    }
+                }
             }
             _ = shutdown.cancelled() => {
                 log::info!("健康检查后台任务收到优雅停机信号，退出");

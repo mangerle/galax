@@ -1,5 +1,6 @@
+use super::spawn_watch_forwarder_task;
 use super::subscription::ServiceWatchEntry;
-use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::client::DiscoveryClient;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -52,7 +53,9 @@ pub(crate) fn spawn_initial_fetch_retry(
     let client_id = client.client_id().to_string();
     let client_name = client.client_name().to_string();
 
-    retry_tasks.lock().spawn(async move {
+    let mut tasks = retry_tasks.lock();
+    while tasks.try_join_next().is_some() {}
+    tasks.spawn(async move {
         let mut delay = INITIAL_RETRY_BASE_DELAY;
         for attempt in 1..=INITIAL_RETRY_MAX_ATTEMPTS {
             if cancelled.load(Ordering::Acquire) || shutdown_token.is_cancelled() {
@@ -70,22 +73,30 @@ pub(crate) fn spawn_initial_fetch_retry(
                 );
                 return;
             }
-            match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(&service_name))
+            match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.watch_service(&service_name))
                 .await
             {
-                Ok(Ok(insts)) => {
+                Ok(Ok(mut rx)) => {
                     if cancelled.load(Ordering::Acquire)
                         || !is_client_current(&clients_ref, &client)
                     {
                         return;
                     }
-                    let snapshot: InstanceSnapshot =
-                        insts.into_iter().map(Arc::new).collect::<Vec<_>>().into();
+                    let snapshot = rx.borrow_and_update().clone();
                     let len = snapshot.len();
                     entry.cache.lock().insert(client_id.clone(), snapshot);
                     entry.publish();
+                    let handle = spawn_watch_forwarder_task(
+                        client.clone(),
+                        clients_ref.clone(),
+                        shutdown_token.clone(),
+                        &service_name,
+                        entry.clone(),
+                        rx,
+                    );
+                    entry.forwarders.lock().push((client_id.clone(), handle));
                     log::info!(
-                        "复合服务发现首拉重试成功: 源 {} [id={}] 服务 [{}] 实例数={} (第 {} 次尝试)",
+                        "复合服务发现首拉重试成功并已恢复 watch 订阅: 源 {} [id={}] 服务 [{}] 实例数={} (第 {} 次尝试)",
                         client_name,
                         client_id,
                         service_name,

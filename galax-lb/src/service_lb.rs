@@ -13,6 +13,15 @@ use crate::compiled::CompiledBackendSet;
 use crate::health_check::{HealthCheckRuntimeConfig, HealthState, build_health_backends};
 use crate::node::LbNode;
 
+const PASSIVE_FAILURE_THRESHOLD: u32 = 5;
+const PASSIVE_EJECT_DURATION: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct PassiveOutlierState {
+    consecutive_failures: u32,
+    ejected_until: Option<Instant>,
+}
+
 /// 单个服务的负载均衡器容器。
 ///
 /// 热路径通过 `compiled: ArcSwap<CompiledBackendSet>` 单次无锁加载完成选点与连接追踪判定，
@@ -28,6 +37,9 @@ pub struct ServiceLoadBalancer {
     health_backends: ArcSwap<HashMap<String, Backend>>,
     last_health_check_at: Mutex<Option<Instant>>,
     check_in_progress: AtomicBool,
+    /// 被动健康检查（Outlier Detection）状态表与快路径存在标志
+    passive_states: Mutex<HashMap<String, PassiveOutlierState>>,
+    has_passive_outliers: AtomicBool,
     write_lock: Mutex<()>,
 }
 
@@ -68,6 +80,8 @@ impl ServiceLoadBalancer {
             health_backends: ArcSwap::new(Arc::new(backends)),
             last_health_check_at: Mutex::new(None),
             check_in_progress: AtomicBool::new(false),
+            passive_states: Mutex::new(HashMap::new()),
+            has_passive_outliers: AtomicBool::new(false),
             write_lock: Mutex::new(()),
         }
     }
@@ -122,13 +136,18 @@ impl ServiceLoadBalancer {
         let _write_guard = self.write_lock.lock();
         let old_nodes = self.all_nodes.load();
 
-        if old_nodes.len() == new_instances.len()
-            && old_nodes
+        if old_nodes.len() == new_instances.len() {
+            let old_by_id_check: HashMap<&str, &ServiceInstance> = old_nodes
                 .iter()
-                .zip(new_instances.iter())
-                .all(|(old_n, new_i)| old_n.instance.as_ref() == new_i.as_ref())
-        {
-            return;
+                .map(|n| (n.instance.instance_id.as_str(), n.instance.as_ref()))
+                .collect();
+            if new_instances.iter().all(|new_i| {
+                old_by_id_check
+                    .get(new_i.instance_id.as_str())
+                    .is_some_and(|old_i| *old_i == new_i.as_ref())
+            }) {
+                return;
+            }
         }
 
         let old_by_id: HashMap<&str, &Arc<LbNode>> = old_nodes
@@ -142,9 +161,9 @@ impl ServiceLoadBalancer {
                 if old_node.instance.as_ref() == new_inst.as_ref() {
                     next_nodes.push((*old_node).clone());
                 } else {
-                    next_nodes.push(Arc::new(LbNode::with_active_conns(
+                    next_nodes.push(Arc::new(LbNode::with_shared_conns(
                         new_inst.clone(),
-                        old_node.active_conns(),
+                        old_node.shared_conns(),
                     )));
                 }
             } else {
@@ -415,17 +434,129 @@ impl ServiceLoadBalancer {
         results.into_iter().any(|c| c)
     }
 
+    /// 记录一次上游请求的被动健康检查结果（Outlier Detection）。
+    ///
+    /// 成功路径在无被动摘除记录时仅执行 1 次 Relaxed 原子读，零锁开销；
+    /// 连续失败达到阈值时将节点短暂摘除（受全灭 Fail-Open 保护，不会摘除最后一个可用节点）。
+    pub fn record_passive_outcome(&self, instance_id: &str, success: bool) {
+        if success && !self.has_passive_outliers.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut need_rebuild = false;
+        {
+            let mut states = self.passive_states.lock();
+            if success {
+                if let Some(st) = states.get_mut(instance_id) {
+                    let was_ejected = st.ejected_until.is_some();
+                    st.consecutive_failures = 0;
+                    st.ejected_until = None;
+                    if was_ejected {
+                        need_rebuild = true;
+                    }
+                }
+                states.retain(|_, st| {
+                    st.consecutive_failures > 0 || st.ejected_until.is_some_and(|t| t > now)
+                });
+                if states.is_empty() {
+                    self.has_passive_outliers.store(false, Ordering::Release);
+                }
+            } else {
+                let entry = states.entry(instance_id.to_string()).or_default();
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                if entry.consecutive_failures >= PASSIVE_FAILURE_THRESHOLD
+                    && entry.ejected_until.is_none_or(|t| now >= t)
+                {
+                    entry.ejected_until = Some(now + PASSIVE_EJECT_DURATION);
+                    entry.consecutive_failures = 0;
+                    need_rebuild = true;
+                    log::warn!(
+                        "被动健康检查: 服务 [{}] 实例 [{}] 连续失败 {} 次，临时摘除 {}s",
+                        self.service_name,
+                        instance_id,
+                        PASSIVE_FAILURE_THRESHOLD,
+                        PASSIVE_EJECT_DURATION.as_secs()
+                    );
+                }
+                self.has_passive_outliers.store(true, Ordering::Release);
+            }
+        }
+
+        if need_rebuild {
+            let _write_guard = self.write_lock.lock();
+            let latest = self.all_nodes.load();
+            let policy = self.compiled.load().policy;
+            let healthy_nodes = self.filter_healthy_nodes(&latest);
+            self.compiled
+                .store(Arc::new(CompiledBackendSet::compile(healthy_nodes, policy)));
+        }
+    }
+
     fn filter_healthy_nodes(&self, nodes: &[Arc<LbNode>]) -> Vec<Arc<LbNode>> {
+        if nodes.is_empty() {
+            return Vec::new();
+        }
         let map = self.health_map.load();
-        nodes
+        let hc_enabled = self.hc_config.load().enabled;
+        let has_passive = self.has_passive_outliers.load(Ordering::Acquire);
+        let passive_ejected: Vec<String> = if has_passive {
+            let now = Instant::now();
+            let mut states = self.passive_states.lock();
+            states.retain(|_, st| {
+                st.consecutive_failures > 0 || st.ejected_until.is_some_and(|t| t > now)
+            });
+            if states.is_empty() {
+                self.has_passive_outliers.store(false, Ordering::Release);
+                Vec::new()
+            } else {
+                states
+                    .iter()
+                    .filter(|(_, st)| st.ejected_until.is_some_and(|t| now < t))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+
+        // 1. 主动健康检查严格过滤（全灭时返回空集 -> 503，符合主动探活契约）
+        let active_healthy: Vec<Arc<LbNode>> = nodes
             .iter()
             .filter(|n| {
-                map.get(&n.instance.instance_id)
-                    .map(|h| h.ready())
-                    .unwrap_or(true)
+                !hc_enabled
+                    || map
+                        .get(&n.instance.instance_id)
+                        .map(|h| h.ready())
+                        .unwrap_or(true)
             })
             .cloned()
-            .collect()
+            .collect();
+
+        if active_healthy.is_empty() || passive_ejected.is_empty() {
+            return active_healthy;
+        }
+
+        // 2. 被动摘除带全灭保护（Fail-Open）：仅当剩余节点非空时才执行被动摘除，防止瞬时抖动导致雪崩
+        let after_passive: Vec<Arc<LbNode>> = active_healthy
+            .iter()
+            .filter(|n| {
+                !passive_ejected
+                    .iter()
+                    .any(|id| id == &n.instance.instance_id)
+            })
+            .cloned()
+            .collect();
+
+        if after_passive.is_empty() {
+            log::warn!(
+                "被动健康检查全灭保护（Fail-Open）: 服务 [{}] 全部 {} 个活跃实例均触发被动摘除，回退放行以避免雪崩",
+                self.service_name,
+                active_healthy.len()
+            );
+            return active_healthy;
+        }
+        after_passive
     }
 }
 

@@ -37,8 +37,7 @@ pub(crate) enum RouteProtocolHandler {
 #[inline]
 pub(crate) fn select_handler(ctx: &ProxyCtx) -> RouteProtocolHandler {
     if ctx
-        .matched_route
-        .as_ref()
+        .route()
         .is_some_and(|r| matches!(r.target, UpstreamTarget::Mcp))
     {
         RouteProtocolHandler::Mcp
@@ -53,8 +52,8 @@ async fn run_response_plugins(
     upstream_response: &mut ResponseHeader,
     ctx: &mut ProxyCtx,
 ) {
-    if let Some(pipeline) = ctx.plugins.clone() {
-        for entry in pipeline.response_filters.iter() {
+    if let Some(ref matched) = ctx.matched_entry {
+        for entry in matched.data.plugins.response_filters.iter() {
             ctx.plugin.set_active_slot(entry.slot);
             if let Err(e) =
                 entry
@@ -235,10 +234,11 @@ impl RouteProtocolHandler {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
-        let route = ctx
-            .matched_route
+        let matched_entry = ctx
+            .matched_entry
             .clone()
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+        let route = &matched_entry.route;
 
         let is_tls = route.target.is_tls();
         let (socket_addr, sni_domain, protocol) = match &route.target {
@@ -256,9 +256,15 @@ impl RouteProtocolHandler {
                 is_tls: dir_tls,
                 protocol: dir_proto,
             } => {
-                engine
-                    .resolve_direct_peer(host, *dir_tls, *dir_proto)
-                    .await?
+                if let Some(ref precompiled) = matched_entry.data.direct_target {
+                    engine
+                        .resolve_direct_peer_compiled(precompiled, *dir_tls, *dir_proto)
+                        .await?
+                } else {
+                    engine
+                        .resolve_direct_peer(host, *dir_tls, *dir_proto)
+                        .await?
+                }
             }
             UpstreamTarget::Mcp => {
                 return Err(pingora::Error::new_str(
@@ -272,11 +278,7 @@ impl RouteProtocolHandler {
             socket_addr, is_tls, sni_domain, protocol
         );
         let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
-        if let Some(ref policy) = ctx.peer_policy {
-            policy.apply_to(&mut peer);
-        } else {
-            engine.apply_peer_options(&mut peer, protocol, route.as_ref());
-        }
+        matched_entry.data.peer_policy.apply_to(&mut peer);
         Ok(Box::new(peer))
     }
 
@@ -286,8 +288,23 @@ impl RouteProtocolHandler {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        if let Some(pipeline) = ctx.plugins.clone() {
-            for entry in pipeline.request_body_filters.iter() {
+        enum BodyAbort {
+            ShortCircuit {
+                idx: usize,
+                status: u16,
+                body: bytes::Bytes,
+                headers: Option<Vec<(String, String)>>,
+                reason: Option<String>,
+            },
+            Error {
+                idx: usize,
+                err: anyhow::Error,
+            },
+        }
+
+        let abort = if let Some(ref matched) = ctx.matched_entry {
+            let mut found = None;
+            for (idx, entry) in matched.data.plugins.request_body_filters.iter().enumerate() {
                 let plugin = &entry.plugin;
                 ctx.plugin.set_active_slot(entry.slot);
                 let action =
@@ -304,50 +321,88 @@ impl RouteProtocolHandler {
                         headers,
                         reason,
                     }) => {
-                        ctx.plugin
-                            .mark_short_circuit(status, Some(plugin.name()), reason);
-                        record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                        let _ = respond_short_circuit(session, status, &sc_body, headers).await;
-                        *body = None;
-                        let req_id = ctx.plugin.ensure_request_id().to_string();
-                        log::warn!(
-                            "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
-                            req_id,
-                            plugin.name(),
+                        found = Some(BodyAbort::ShortCircuit {
+                            idx,
                             status,
-                            ctx.plugin
-                                .short_circuit_reason
-                                .as_deref()
-                                .unwrap_or("未提供详情")
-                        );
-                        return Err(pingora::Error::new(pingora::ErrorType::ReadError));
+                            body: sc_body,
+                            headers,
+                            reason,
+                        });
+                        break;
                     }
-                    Err(e) => {
-                        log::error!(
-                            "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
-                            ctx.plugin.ensure_request_id(),
-                            plugin.name(),
-                            e
-                        );
-                        ctx.plugin.mark_short_circuit(
-                            500,
-                            Some(plugin.name()),
-                            Some(format!("请求体插件执行异常: {:?}", e)),
-                        );
-                        record_plugin_short_circuit(ctx, session, plugin.as_ref(), 500);
-                        let err_json = GatewayErrorResponse::new_json(
-                            None,
-                            "Internal Server Error",
-                            "网关内部插件请求体处理失败",
-                        );
-                        let _ = respond_short_circuit(session, 500, &err_json, None).await;
-                        *body = None;
-                        return Err(pingora::Error::new(pingora::ErrorType::ReadError));
+                    Err(err) => {
+                        found = Some(BodyAbort::Error { idx, err });
+                        break;
                     }
                 }
             }
+            found
+        } else {
+            return Ok(());
+        };
+
+        let Some(abort) = abort else {
+            return Ok(());
+        };
+        match abort {
+            BodyAbort::ShortCircuit {
+                idx,
+                status,
+                body: sc_body,
+                headers,
+                reason,
+            } => {
+                let plugin = ctx
+                    .matched_entry
+                    .as_ref()
+                    .map(|m| m.data.plugins.request_body_filters[idx].plugin.clone())
+                    .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+                ctx.plugin
+                    .mark_short_circuit(status, Some(plugin.name()), reason);
+                record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
+                let _ = respond_short_circuit(session, status, &sc_body, headers).await;
+                *body = None;
+                let req_id = ctx.plugin.ensure_request_id().to_string();
+                log::warn!(
+                    "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
+                    req_id,
+                    plugin.name(),
+                    status,
+                    ctx.plugin
+                        .short_circuit_reason
+                        .as_deref()
+                        .unwrap_or("未提供详情")
+                );
+                Err(pingora::Error::new(pingora::ErrorType::ReadError))
+            }
+            BodyAbort::Error { idx, err } => {
+                let plugin = ctx
+                    .matched_entry
+                    .as_ref()
+                    .map(|m| m.data.plugins.request_body_filters[idx].plugin.clone())
+                    .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+                log::error!(
+                    "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
+                    ctx.plugin.ensure_request_id(),
+                    plugin.name(),
+                    err
+                );
+                ctx.plugin.mark_short_circuit(
+                    500,
+                    Some(plugin.name()),
+                    Some(format!("请求体插件执行异常: {:?}", err)),
+                );
+                record_plugin_short_circuit(ctx, session, plugin.as_ref(), 500);
+                let err_json = GatewayErrorResponse::new_json(
+                    None,
+                    "Internal Server Error",
+                    "网关内部插件请求体处理失败",
+                );
+                let _ = respond_short_circuit(session, 500, &err_json, None).await;
+                *body = None;
+                Err(pingora::Error::new(pingora::ErrorType::ReadError))
+            }
         }
-        Ok(())
     }
 
     fn http_response_body_filter(
@@ -356,31 +411,22 @@ impl RouteProtocolHandler {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<Duration>> {
-        if let Some(pipeline) = ctx.plugins.clone() {
-            for entry in pipeline.response_body_filters.iter() {
+        let sc = if let Some(ref matched) = ctx.matched_entry {
+            let mut found = None;
+            for (idx, entry) in matched
+                .data
+                .plugins
+                .response_body_filters
+                .iter()
+                .enumerate()
+            {
                 let plugin = &entry.plugin;
                 ctx.plugin.set_active_slot(entry.slot);
                 match plugin.response_body_filter(session, body, end_of_stream, &mut ctx.plugin) {
                     Ok(PluginAction::Continue) => {}
                     Ok(PluginAction::ShortCircuit { reason, .. }) => {
-                        *body = None;
-                        let status = ctx.plugin.upstream_status.unwrap_or(502);
-                        ctx.plugin
-                            .mark_short_circuit(status, Some(plugin.name()), reason);
-                        ctx.plugin.response_body_truncated = true;
-                        record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                        let req_id = ctx.plugin.ensure_request_id().to_string();
-                        log::warn!(
-                            "[{}] 插件 [{}] 在响应体阶段短路(status={}),已截断响应 | 原因: {}",
-                            req_id,
-                            plugin.name(),
-                            status,
-                            ctx.plugin
-                                .short_circuit_reason
-                                .as_deref()
-                                .unwrap_or("未提供详情")
-                        );
-                        return Err(pingora::Error::new(pingora::ErrorType::ReadError));
+                        found = Some((idx, reason));
+                        break;
                     }
                     Err(e) => {
                         log::warn!(
@@ -391,6 +437,35 @@ impl RouteProtocolHandler {
                     }
                 }
             }
+            found
+        } else {
+            return Ok(None);
+        };
+
+        if let Some((idx, reason)) = sc {
+            let plugin = ctx
+                .matched_entry
+                .as_ref()
+                .map(|m| m.data.plugins.response_body_filters[idx].plugin.clone())
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+            *body = None;
+            let status = ctx.plugin.upstream_status.unwrap_or(502);
+            ctx.plugin
+                .mark_short_circuit(status, Some(plugin.name()), reason);
+            ctx.plugin.response_body_truncated = true;
+            record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
+            let req_id = ctx.plugin.ensure_request_id().to_string();
+            log::warn!(
+                "[{}] 插件 [{}] 在响应体阶段短路(status={}),已截断响应 | 原因: {}",
+                req_id,
+                plugin.name(),
+                status,
+                ctx.plugin
+                    .short_circuit_reason
+                    .as_deref()
+                    .unwrap_or("未提供详情")
+            );
+            return Err(pingora::Error::new(pingora::ErrorType::ReadError));
         }
         Ok(None)
     }

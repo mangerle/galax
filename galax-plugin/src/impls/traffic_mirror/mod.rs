@@ -390,6 +390,10 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 
             match state.collector.tap_chunk(body.as_ref(), end_of_stream) {
                 BufferResult::Buffering => {}
+                BufferResult::BudgetExhausted => {
+                    log::debug!("流量镜像全局 Body 缓冲内存配额耗尽, 放弃本次镜像并释放并发信号量");
+                    let _ = ctx.take_state::<MirrorPendingState>();
+                }
                 BufferResult::Exceeded { current_len, limit } => {
                     log::debug!(
                         "流量镜像请求体累计 [{}] 超出 body_limit [{} 字节], 放弃本次镜像并释放并发信号量",

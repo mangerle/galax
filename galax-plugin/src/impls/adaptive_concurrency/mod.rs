@@ -144,7 +144,7 @@ impl AdaptiveConcurrencyGuard {
     }
 
     fn release(&self) {
-        if !self.released.swap(true, Ordering::SeqCst) {
+        if !self.released.swap(true, Ordering::AcqRel) {
             let elapsed = self.start_time.elapsed();
             self.controller.release_and_record(elapsed);
         }
@@ -157,12 +157,16 @@ impl Drop for AdaptiveConcurrencyGuard {
     }
 }
 
-/// 自适应过载保护插件（Adaptive Concurrency & Load Shedding）
-pub struct AdaptiveConcurrencyPlugin {
-    controller: Arc<AdaptiveController>,
+struct AdaptiveRuntimeConfig {
     priority_header: http::header::HeaderName,
     reject_status: u16,
     reject_body: bytes::Bytes,
+}
+
+/// 自适应过载保护插件（Adaptive Concurrency & Load Shedding）
+pub struct AdaptiveConcurrencyPlugin {
+    controller: Arc<AdaptiveController>,
+    runtime: arc_swap::ArcSwap<AdaptiveRuntimeConfig>,
 }
 
 fn validate_config_fields(
@@ -207,9 +211,11 @@ impl AdaptiveConcurrencyPlugin {
 
         Ok(Self {
             controller,
-            priority_header: header_name,
-            reject_status: config.reject_status,
-            reject_body: bytes::Bytes::from(reject_json.to_string()),
+            runtime: arc_swap::ArcSwap::new(Arc::new(AdaptiveRuntimeConfig {
+                priority_header: header_name,
+                reject_status: config.reject_status,
+                reject_body: bytes::Bytes::from(reject_json.to_string()),
+            })),
         })
     }
 
@@ -228,22 +234,55 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING
     }
 
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+        let val = match args {
+            Some(serde_json::Value::Null) | None => serde_json::json!({}),
+            Some(v) => v.clone(),
+        };
+        let config: AdaptiveConcurrencyConfig = serde_json::from_value(val)?;
+        let header_name = validate_config_fields(&config)?;
+        if config.cpu_threshold.is_some() {
+            ensure_global_cpu_sampler();
+        }
+        self.controller.reconfigure(ControllerConfig {
+            min_concurrency: config.min_concurrency,
+            max_concurrency: config.max_concurrency,
+            initial_concurrency: config.initial_concurrency,
+            sample_window_requests: config.sample_window_requests,
+            min_rtt_probe_interval: Duration::from_secs(config.min_rtt_probe_interval_secs),
+            min_rtt_probe_duration: Duration::from_secs(config.min_rtt_probe_duration_secs),
+            headroom: config.headroom,
+            cpu_threshold: config.cpu_threshold,
+        });
+        let reject_json = serde_json::json!({
+            "code": config.reject_status,
+            "message": config.reject_message,
+        });
+        self.runtime.store(Arc::new(AdaptiveRuntimeConfig {
+            priority_header: header_name,
+            reject_status: config.reject_status,
+            reject_body: bytes::Bytes::from(reject_json.to_string()),
+        }));
+        Ok(true)
+    }
+
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
+        let rt = self.runtime.load();
         self.controller.update_cpu_usage(global_cpu_usage());
         let priority = session
             .req_header()
             .headers
-            .get(&self.priority_header)
+            .get(&rt.priority_header)
             .and_then(|v| v.to_str().ok())
             .map(RequestPriority::from_header_value)
             .unwrap_or(RequestPriority::Medium);
 
         if let Err(reason) = self.controller.try_acquire(priority) {
-            log::warn!(
+            log::debug!(
                 "AdaptiveConcurrency: 请求被自适应过载保护拦截 (优先级: {:?}, 原因: {})",
                 priority,
                 reason
@@ -252,8 +291,8 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
             let headers = vec![("Retry-After".to_string(), "1".to_string())];
 
             return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
-                status: self.reject_status,
-                body: self.reject_body.clone(),
+                status: rt.reject_status,
+                body: rt.reject_body.clone(),
                 headers: Some(headers),
                 reason: Some(reason.to_string()),
             }));

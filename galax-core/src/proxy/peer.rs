@@ -13,7 +13,6 @@ use tokio::sync::Notify;
 
 use galax_common::{TimeoutConfig, UpstreamProtocol};
 use galax_plugin::PeerCandidates;
-use galax_router::{Route, UpstreamTarget};
 
 use super::ProxyCtx;
 
@@ -70,7 +69,7 @@ impl ProxyEngine {
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
-        let lb = if let Some(ref prebound) = ctx.compiled_lb {
+        let lb = if let Some(prebound) = ctx.compiled_lb() {
             prebound.clone()
         } else {
             match self.lb_registry.get_ready(service_name) {
@@ -83,11 +82,9 @@ impl ProxyEngine {
             }
         };
 
-        let pipeline = ctx.plugins.clone();
-        let has_peer_filter = pipeline
-            .as_ref()
-            .is_some_and(|p| p.has_upstream_peer_filters());
-        let has_failed_exclusions = !ctx.failed_instances.is_empty();
+        let has_peer_filter = ctx.plugins().is_some_and(|p| p.has_upstream_peer_filters());
+        let failed_list = ctx.failed_instances();
+        let has_failed_exclusions = !failed_list.is_empty();
 
         let (node, track_conns) = if has_peer_filter || has_failed_exclusions {
             let compiled = lb.healthy_nodes();
@@ -97,14 +94,13 @@ impl ProxyEngine {
                     .iter()
                     .enumerate()
                     .filter(|(_, n)| {
-                        !has_failed_exclusions
-                            || !ctx.failed_instances.contains(&n.instance.instance_id)
+                        !has_failed_exclusions || !failed_list.contains(&n.instance.instance_id)
                     })
                     .map(|(idx, n)| (idx, n.instance.as_ref())),
             );
 
-            if let Some(ref p) = pipeline {
-                for entry in p.upstream_peer_filters.iter() {
+            if let Some(ref matched) = ctx.matched_entry {
+                for entry in matched.data.plugins.upstream_peer_filters.iter() {
                     ctx.plugin.set_active_slot(entry.slot);
                     if let Err(e) =
                         entry
@@ -175,6 +171,43 @@ impl ProxyEngine {
         Ok((socket_addr, sni, protocol))
     }
 
+    /// 使用编译期预解析的 `CompiledDirectTarget` 构建直连上游目标（热路径零解析、零 `format!`）。
+    pub(crate) async fn resolve_direct_peer_compiled(
+        &self,
+        target: &crate::engine::CompiledDirectTarget,
+        is_tls: bool,
+        protocol: UpstreamProtocol,
+    ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
+        match target {
+            crate::engine::CompiledDirectTarget::SocketAddr(addr) => {
+                let sni = if is_tls {
+                    addr.ip().to_string()
+                } else {
+                    String::new()
+                };
+                Ok((*addr, sni, protocol))
+            }
+            crate::engine::CompiledDirectTarget::Domain {
+                domain,
+                port,
+                cache_key,
+            } => {
+                let resolved = self
+                    .resolve_and_cache_dns_keyed(domain, cache_key.clone(), *port)
+                    .await?;
+                let sni = if is_tls {
+                    domain.to_string()
+                } else {
+                    String::new()
+                };
+                Ok((resolved, sni, protocol))
+            }
+            crate::engine::CompiledDirectTarget::Invalid(err_code) => {
+                Err(pingora::Error::new_str(err_code))
+            }
+        }
+    }
+
     pub(crate) async fn resolve_direct_peer(
         &self,
         host: &str,
@@ -233,7 +266,17 @@ impl ProxyEngine {
     /// 无论查询超时、OS 解析报错还是返回空列表，均先写入负缓存（`DNS_NEGATIVE_TTL`）再返回错误，
     /// 防止 DNS 故障期间请求雪崩并重复阻塞在解析超时上。
     async fn resolve_and_cache_dns(&self, domain: &str, port: u16) -> pingora::Result<SocketAddr> {
-        let cache_key = format!("{domain}:{port}");
+        let cache_key: Arc<str> = Arc::from(format!("{domain}:{port}"));
+        self.resolve_and_cache_dns_keyed(domain, cache_key, port)
+            .await
+    }
+
+    async fn resolve_and_cache_dns_keyed(
+        &self,
+        domain: &str,
+        cache_key: Arc<str>,
+        port: u16,
+    ) -> pingora::Result<SocketAddr> {
         let now = Instant::now();
         if let Some(entry) = self.dns_cache.get(&cache_key)
             && entry.expires_at > now
@@ -254,7 +297,9 @@ impl ProxyEngine {
                         .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(6), notify.notified()).await;
-                if let Some(fresh) = self.dns_cache.get(&cache_key) {
+                if let Some(fresh) = self.dns_cache.get(&cache_key)
+                    && fresh.expires_at > Instant::now()
+                {
                     return pick_resolved_addr(&fresh.addrs)
                         .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
                 }
@@ -268,8 +313,8 @@ impl ProxyEngine {
         };
 
         struct DnsInflightGuard {
-            inflight: Arc<DashMap<String, Arc<Notify>>>,
-            key: String,
+            inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
+            key: Arc<str>,
             notify: Arc<Notify>,
         }
         impl Drop for DnsInflightGuard {
@@ -323,25 +368,6 @@ impl ProxyEngine {
         }
         pick_resolved_addr(&addrs)
             .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED))
-    }
-
-    pub(crate) fn apply_peer_options(
-        &self,
-        peer: &mut HttpPeer,
-        protocol: UpstreamProtocol,
-        route: &Route,
-    ) {
-        let dynamic_config = self.base_config.load();
-        let service_timeout = match &route.target {
-            UpstreamTarget::LoadBalance { service_name, .. } => dynamic_config
-                .services
-                .get(service_name)
-                .and_then(|s| s.timeout.as_ref()),
-            _ => None,
-        };
-        let route_timeout = route.timeout.as_ref();
-        let is_ws = route.target.is_ws();
-        self.apply_peer_timeouts(peer, protocol, route_timeout, service_timeout, is_ws);
     }
 
     /// MCP upstream 路径的 peer 配置。

@@ -190,8 +190,12 @@ where
                 best = Some(hit);
             }
 
-            for (pat, bucket) in &registry.wildcard_buckets {
-                if galax_common::matches_wildcard_suffix(pat, host_key)
+            if !registry.wildcard_buckets.is_empty()
+                && let Some(dot_pos) = host_key.find('.')
+                && dot_pos > 0
+            {
+                let suffix = &host_key[dot_pos + 1..];
+                if let Some(bucket) = registry.wildcard_buckets.get(suffix)
                     && let Some(hit) = match_in_bucket(
                         bucket,
                         MatchReq {
@@ -221,19 +225,21 @@ where
         }
     }
 
-    // 2. 检索全局桶（未限制 Host 或配置 `*` 的路由），按全局最小 order 竞争
-    if let Some(hit) = match_in_bucket(
-        &registry.global_bucket,
-        MatchReq {
-            path,
-            method,
-            query_str,
-            need_params,
-            skip_host_check: false,
-            best_order,
-        },
-        &mut get_headers,
-    ) {
+    // 2. 检索全局桶（未限制 Host 或配置 `*` 的路由），仅当全局桶存在可能击败当前 best_order 的路由时才执行匹配
+    if registry.global_bucket.min_order < best_order
+        && let Some(hit) = match_in_bucket(
+            &registry.global_bucket,
+            MatchReq {
+                path,
+                method,
+                query_str,
+                need_params,
+                skip_host_check: false,
+                best_order,
+            },
+            &mut get_headers,
+        )
+    {
         best = Some(hit);
     }
 

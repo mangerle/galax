@@ -224,6 +224,14 @@ impl WafLitePlugin {
                 // 中间块暂扣（*body 已为 None），避免恶意分块提前泄漏给上游
                 Ok(PluginAction::Continue)
             }
+            BufferResult::BudgetExhausted => {
+                log::warn!("WafLite: 全局 Body 缓冲内存配额耗尽，返回 503");
+                Ok(PluginAction::reject(
+                    503,
+                    "Service Unavailable",
+                    "全局 Body 缓冲内存配额耗尽，请稍后重试",
+                ))
+            }
             BufferResult::Exceeded { current_len, limit } => {
                 log::warn!(
                     "WafLite 拦截: 请求体大小 [{}] 超出 body_limit [{}] 上限，防 DoS 拦截",

@@ -152,19 +152,69 @@ impl CompiledBackendSet {
         }
     }
 
-    /// 基于下标切片在当前后端快照中零克隆选点（消除 `Vec<Arc<LbNode>>` 与 `HashSet` 分配）。
+    /// 基于下标切片在当前后端快照中零分配选点。
+    ///
+    /// 直接在预编译好的 `schedule` / `ring` 或 `indices` 切片上原地过滤选点，
+    /// 彻底消除 `Vec<Arc<LbNode>>` 临时分配与 WRR 调度表/一致性哈希环的每请求重建。
     pub fn choose_by_indices(&self, indices: &[usize], key: Option<&[u8]>) -> Option<Arc<LbNode>> {
-        if indices.is_empty() {
+        if indices.is_empty() || self.nodes.is_empty() {
             return None;
         }
         if indices.len() == 1 {
             return self.nodes.get(indices[0]).cloned();
         }
-        let sub_nodes: Vec<Arc<LbNode>> = indices
-            .iter()
-            .filter_map(|&idx| self.nodes.get(idx).cloned())
-            .collect();
-        self.choose_subset(&sub_nodes, key)
+        match &self.selector {
+            CompiledSelector::RoundRobin { cursor } => {
+                let pick = cursor.next() % indices.len();
+                self.nodes.get(indices[pick]).cloned()
+            }
+            CompiledSelector::Random => {
+                let pick = rand_usize(indices.len());
+                self.nodes.get(indices[pick]).cloned()
+            }
+            CompiledSelector::WeightedRoundRobin { schedule, cursor } => {
+                if !schedule.is_empty() {
+                    let filter = IndexFilter::new(self.nodes.len(), indices);
+                    let start = cursor.next() % schedule.len();
+                    for &node_idx in schedule[start..].iter().chain(schedule[..start].iter()) {
+                        if filter.contains(node_idx) {
+                            return self.nodes.get(node_idx).cloned();
+                        }
+                    }
+                }
+                let pick = cursor.next() % indices.len();
+                self.nodes.get(indices[pick]).cloned()
+            }
+            CompiledSelector::WeightedRandom { .. } => {
+                choose_weighted_random_by_indices(&self.nodes, indices)
+            }
+            CompiledSelector::LeastConnections => {
+                choose_least_connections_by_indices(&self.nodes, indices)
+            }
+            CompiledSelector::PowerOfTwoChoices => choose_p2c_by_indices(&self.nodes, indices),
+            CompiledSelector::ConsistentHash { ring } => {
+                if ring.is_empty() {
+                    let pick = rand_usize(indices.len());
+                    return self.nodes.get(indices[pick]).cloned();
+                }
+                let key_hash = match key {
+                    Some(k) if !k.is_empty() => fnv1a_hash(k),
+                    _ => {
+                        let pick = rand_usize(indices.len());
+                        return self.nodes.get(indices[pick]).cloned();
+                    }
+                };
+                let filter = IndexFilter::new(self.nodes.len(), indices);
+                let pos = ring.partition_point(|&(h, _)| h < key_hash);
+                for &(_, node_idx) in ring[pos..].iter().chain(ring[..pos].iter()) {
+                    if filter.contains(node_idx) {
+                        return self.nodes.get(node_idx).cloned();
+                    }
+                }
+                let pick = rand_usize(indices.len());
+                self.nodes.get(indices[pick]).cloned()
+            }
+        }
     }
 
     /// 为插件/重试过滤后的子集按当前策略选择一个节点（零缓存、零指纹碰撞）。
@@ -394,15 +444,19 @@ fn fnv1a_hash(bytes: &[u8]) -> u64 {
 }
 
 fn build_consistent_hash_ring(nodes: &[Arc<LbNode>]) -> Vec<(u64, usize)> {
-    if nodes.is_empty() {
+    let active_count = nodes.iter().filter(|n| n.instance.weight > 0).count();
+    if active_count == 0 {
         return Vec::new();
     }
-    let total_weight: u64 = nodes.iter().map(|n| n.instance.weight.max(1) as u64).sum();
-    let avg_weight = (total_weight / nodes.len() as u64).max(1);
+    let total_weight: u64 = nodes.iter().map(|n| n.instance.weight as u64).sum();
+    let avg_weight = (total_weight / active_count as u64).max(1);
 
-    let mut ring = Vec::with_capacity(nodes.len() * BASE_VIRTUAL_NODES);
+    let mut ring = Vec::with_capacity(active_count * BASE_VIRTUAL_NODES);
     for (idx, node) in nodes.iter().enumerate() {
-        let w = node.instance.weight.max(1) as u64;
+        if node.instance.weight == 0 {
+            continue;
+        }
+        let w = node.instance.weight as u64;
         let vnodes = ((BASE_VIRTUAL_NODES as u64 * w) / avg_weight).clamp(
             MIN_VIRTUAL_NODES_PER_INSTANCE as u64,
             MAX_VIRTUAL_NODES_PER_INSTANCE as u64,
@@ -423,6 +477,131 @@ fn build_consistent_hash_ring(nodes: &[Arc<LbNode>]) -> Vec<(u64, usize)> {
     }
     ring.sort_unstable_by_key(|&(h, _)| h);
     ring
+}
+
+/// 零堆分配的下标集合过滤器（128 节点以内使用栈上 `u128` 位掩码）。
+enum IndexFilter<'a> {
+    Bitmask128(u128),
+    Slice(&'a [usize]),
+}
+
+impl<'a> IndexFilter<'a> {
+    #[inline]
+    fn new(node_count: usize, indices: &'a [usize]) -> Self {
+        if node_count <= 128 {
+            let mut mask = 0u128;
+            for &idx in indices {
+                if idx < node_count {
+                    mask |= 1u128 << idx;
+                }
+            }
+            Self::Bitmask128(mask)
+        } else {
+            Self::Slice(indices)
+        }
+    }
+
+    #[inline]
+    fn contains(&self, idx: usize) -> bool {
+        match self {
+            Self::Bitmask128(mask) => idx < 128 && (*mask & (1u128 << idx)) != 0,
+            Self::Slice(slice) => slice.contains(&idx),
+        }
+    }
+}
+
+fn choose_weighted_random_by_indices(
+    nodes: &[Arc<LbNode>],
+    indices: &[usize],
+) -> Option<Arc<LbNode>> {
+    let mut total: u64 = 0;
+    let mut valid_count = 0usize;
+    for &idx in indices {
+        if let Some(node) = nodes.get(idx) {
+            total = total.saturating_add(node.instance.weight as u64);
+            valid_count += 1;
+        }
+    }
+    if valid_count == 0 {
+        return None;
+    }
+    if total == 0 {
+        let pick = rand_usize(indices.len());
+        return nodes.get(indices[pick]).cloned();
+    }
+    let target = rng::fast_random(total);
+    let mut acc: u64 = 0;
+    let mut last_valid = None;
+    for &idx in indices {
+        if let Some(node) = nodes.get(idx) {
+            last_valid = Some(node);
+            acc = acc.saturating_add(node.instance.weight as u64);
+            if acc > target {
+                return Some(node.clone());
+            }
+        }
+    }
+    last_valid.cloned()
+}
+
+fn choose_least_connections_by_indices(
+    nodes: &[Arc<LbNode>],
+    indices: &[usize],
+) -> Option<Arc<LbNode>> {
+    let mut iter = indices.iter().filter_map(|&idx| nodes.get(idx));
+    let first = iter.next()?;
+    let mut best_node = first;
+    let mut best_conns = first.active_conns();
+    let mut best_weight = first.instance.weight;
+    let mut zero_tie_count = usize::from(best_conns == 0 && best_weight > 0);
+
+    for node in iter {
+        let conns = node.active_conns();
+        let weight = node.instance.weight;
+        let ord = compare_weighted_load(conns, weight, best_conns, best_weight);
+        if ord == CmpOrdering::Less {
+            best_node = node;
+            best_conns = conns;
+            best_weight = weight;
+            zero_tie_count = usize::from(conns == 0 && weight > 0);
+        } else if ord == CmpOrdering::Equal && conns == 0 && weight > 0 && best_conns == 0 {
+            zero_tie_count += 1;
+            if rand_usize(zero_tie_count) == 0 {
+                best_node = node;
+                best_weight = weight;
+            }
+        }
+    }
+    Some(best_node.clone())
+}
+
+fn choose_p2c_by_indices(nodes: &[Arc<LbNode>], indices: &[usize]) -> Option<Arc<LbNode>> {
+    let len = indices.len();
+    let pos_a = rand_usize(len);
+    let mut pos_b = rand_usize(len - 1);
+    if pos_b >= pos_a {
+        pos_b += 1;
+    }
+    let a = nodes.get(indices[pos_a])?;
+    let b = nodes.get(indices[pos_b])?;
+    let ord = compare_weighted_load(
+        a.active_conns(),
+        a.instance.weight,
+        b.active_conns(),
+        b.instance.weight,
+    );
+    let chosen = match ord {
+        CmpOrdering::Less => a,
+        CmpOrdering::Greater => b,
+        CmpOrdering::Equal => {
+            if rand_usize(2) == 0 {
+                a
+            } else {
+                b
+            }
+        }
+    };
+    Some(chosen.clone())
 }
 
 fn choose_consistent_hash(

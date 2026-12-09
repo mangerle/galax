@@ -8,8 +8,10 @@ pub enum BufferResult {
     Buffering,
     /// 缓冲接收完成（到达 end_of_stream），产出完整的 Body 字节序列供插件执行全量解析/校验/转换。
     Completed(Bytes),
-    /// 请求体/响应体累计字节数超过设定的最大上限，触发内存防护拦截。
+    /// 请求体/响应体累计字节数超过设定的最大上限，触发 413 内存防护拦截。
     Exceeded { current_len: usize, limit: usize },
+    /// 网关全局 Body 缓冲内存配额已耗尽，触发 503 背压保护拦截。
+    BudgetExhausted,
 }
 
 /// 通用流式 Body 缓冲防护收集器。
@@ -120,10 +122,9 @@ impl BodyBufferCollector {
     fn push_slice_inner(&mut self, slice: Option<&[u8]>, end_of_stream: bool) -> BufferResult {
         if let Some(chunk) = slice {
             let new_len = self.buffer.len().saturating_add(chunk.len());
-            if new_len > self.max_size || !BodyMemoryBudget::try_reserve(chunk.len()) {
+            if new_len > self.max_size {
                 self.exceeded = true;
                 self.retained_len = self.buffer.len();
-                // 立即释放已缓冲内存与全局内存配额，避免大请求体长期占用堆空间
                 let _ = std::mem::take(&mut self.buffer);
                 if self.reserved_bytes > 0 {
                     BodyMemoryBudget::release(self.reserved_bytes);
@@ -133,6 +134,16 @@ impl BodyBufferCollector {
                     current_len: new_len,
                     limit: self.max_size,
                 };
+            }
+            if !BodyMemoryBudget::try_reserve(chunk.len()) {
+                self.exceeded = true;
+                self.retained_len = self.buffer.len();
+                let _ = std::mem::take(&mut self.buffer);
+                if self.reserved_bytes > 0 {
+                    BodyMemoryBudget::release(self.reserved_bytes);
+                    self.reserved_bytes = 0;
+                }
+                return BufferResult::BudgetExhausted;
             }
             self.reserved_bytes = self.reserved_bytes.saturating_add(chunk.len());
             self.buffer.extend_from_slice(chunk);

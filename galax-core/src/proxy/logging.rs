@@ -6,14 +6,13 @@ use galax_router::UpstreamTarget;
 use super::handler;
 use super::timeout::record_request;
 use crate::engine::ProxyEngine;
-use crate::mcp;
 use crate::metrics;
 
 impl ProxyEngine {
     pub(crate) async fn handle_logging(
         &self,
         session: &mut Session,
-        _e: Option<&pingora::Error>,
+        e: Option<&pingora::Error>,
         ctx: &mut ProxyCtx,
     ) {
         ctx.release_target_instance();
@@ -50,25 +49,39 @@ impl ProxyEngine {
             }
         }
 
-        if let Some(pipeline) = ctx.plugins.clone() {
-            for entry in pipeline.logging_filters.iter() {
+        if let Some(ref matched) = ctx.matched_entry {
+            for entry in matched.data.plugins.logging_filters.iter() {
                 ctx.plugin.set_active_slot(entry.slot);
                 entry.plugin.logging(session, &mut ctx.plugin);
             }
         }
 
+        // 被动健康检查结果上报（无异常且状态码 < 500 视为成功）
+        if let Some(lb) = ctx.compiled_lb()
+            && let Some(ref inst) = ctx.plugin.target_instance
+        {
+            let ok = e.is_none() && ctx.plugin.upstream_status.is_none_or(|s| s < 500);
+            lb.record_passive_outcome(&inst.instance_id, ok);
+        }
+
         // 统一通过 tracing::info!(target: "access", ...) 结构化直出访问日志，
-        // 避免先 format! 拼大字符串再走 LogTracer 二次格式化。
+        // 使用借用切片与 Display 包装器实现零临时 String 分配。
         if !tracing::enabled!(target: "access", tracing::Level::INFO) {
             return;
         }
+        struct PeerDisplay<'a>(Option<&'a galax_common::ServiceInstance>);
+        impl std::fmt::Display for PeerDisplay<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self.0 {
+                    Some(inst) => write!(f, "{}:{}", inst.ip, inst.port),
+                    None => f.write_str("-"),
+                }
+            }
+        }
+        ctx.plugin.ensure_request_id();
+        let req_id = ctx.plugin.request_id_str();
         let target_service = Self::resolve_target_service(ctx);
-        let req_id = ctx.plugin.ensure_request_id().to_string();
-        let target_peer = if let Some(ref inst) = ctx.plugin.target_instance {
-            format!("{}:{}", inst.ip, inst.port)
-        } else {
-            "-".to_string()
-        };
+        let target_peer = PeerDisplay(ctx.plugin.target_instance.as_deref());
         let upstream_uri = ctx
             .plugin
             .upstream_uri
@@ -93,7 +106,7 @@ impl ProxyEngine {
             ctx.plugin.upstream_status
         };
 
-        let client_ip = ctx.plugin.client_ip_str().into_owned();
+        let client_ip = ctx.plugin.client_ip_str();
         let method = session.req_header().method.as_str();
         let uri = session
             .req_header()
@@ -163,10 +176,13 @@ impl ProxyEngine {
         if ctx.upstream_retry_count < MAX_CONNECT_RETRIES
             && let Some(inst) = ctx.plugin.target_instance.take()
         {
+            if let Some(lb) = ctx.compiled_lb() {
+                lb.record_passive_outcome(&inst.instance_id, false);
+            }
             ctx.release_target_instance();
             ctx.upstream_retry_count += 1;
             let inst_id = inst.instance_id.clone();
-            ctx.failed_instances.push(inst_id.clone());
+            ctx.push_failed_instance(inst_id.clone());
             e.set_retry(true);
             let req_id = ctx.plugin.ensure_request_id().to_string();
             log::warn!(
@@ -200,7 +216,7 @@ impl ProxyEngine {
                 can_reuse_downstream: can_reuse,
             };
         }
-        let target_service = Self::resolve_target_service(ctx);
+        let target_service = Self::resolve_target_service(ctx).to_string();
         let (status_code, err_code, err_msg) = Self::classify_proxy_error(e, &target_service);
 
         // 捕获「响应头是否已到达」:
@@ -233,11 +249,11 @@ impl ProxyEngine {
         //   同一请求在熔断器滑动窗口占两条记录,失败率被系统性双倍计;
         // - 下游侧错误(客户端上传/下载中断):不是上游失败,计入会把
         //   攻击者/慢客户端的断开行为转化为对合法流量的连带熔断。
-        if let Some(pipeline) = ctx.plugins.clone()
-            && !responded
+        if !responded
             && !matches!(e.esource(), pingora::ErrorSource::Downstream)
+            && let Some(ref matched) = ctx.matched_entry
         {
-            for entry in pipeline.on_proxy_error_filters.iter() {
+            for entry in matched.data.plugins.on_proxy_error_filters.iter() {
                 ctx.plugin.set_active_slot(entry.slot);
                 if let Err(e) = entry.plugin.on_proxy_error(&mut ctx.plugin) {
                     log::warn!(
@@ -250,13 +266,13 @@ impl ProxyEngine {
         }
 
         // peer 选择期错误(路由缺失/无可用实例/LB 构建失败/DNS 解析失败/
-        // 端口非法/MCP upstream 配置缺失或非法)全部发生在连接建立之前,
+        // 端口非法/插件选点失败/MCP upstream 配置缺失或非法)全部发生在连接建立之前,
         // 下游连接未受影响,可安全复用;其余(上游连接失败/超时等)才需要断连。
-        // 否则 502/503 风暴时每个请求都断连重连,进一步放大失败面。
         let can_reuse_downstream = matches!(
             e.etype(),
             pingora::ErrorType::Custom(super::proxy_err::NO_AVAILABLE_INSTANCE)
                 | pingora::ErrorType::Custom(super::proxy_err::LOAD_BALANCER_ERROR)
+                | pingora::ErrorType::Custom(super::proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR)
                 | pingora::ErrorType::Custom(super::proxy_err::ROUTE_MISSING)
                 | pingora::ErrorType::Custom(super::proxy_err::DNS_RESOLVE_FAILED)
                 | pingora::ErrorType::Custom(super::proxy_err::DNS_RESOLVE_TIMED_OUT)
@@ -273,22 +289,18 @@ impl ProxyEngine {
         }
     }
 
-    /// 从 ctx 提取目标服务名,供错误响应与日志标注。
-    fn resolve_target_service(ctx: &mut ProxyCtx) -> String {
-        if let Some(state) = mcp::get_mcp_state(ctx) {
-            return state
-                .upstream_service
-                .clone()
-                .unwrap_or_else(|| "mcp".to_string());
+    /// 从 ctx 提取目标服务名,供错误响应与日志标注（零分配借用）。
+    fn resolve_target_service(ctx: &ProxyCtx) -> &str {
+        if let Some(state) = ctx.mcp_ctx() {
+            return state.upstream_service.as_deref().unwrap_or("mcp");
         }
-        ctx.matched_route
-            .as_ref()
+        ctx.route()
             .map(|r| match &r.target {
-                UpstreamTarget::LoadBalance { service_name, .. } => service_name.clone(),
-                UpstreamTarget::Direct { host, .. } => host.clone(),
-                UpstreamTarget::Mcp => "mcp".to_string(),
+                UpstreamTarget::LoadBalance { service_name, .. } => service_name.as_str(),
+                UpstreamTarget::Direct { host, .. } => host.as_str(),
+                UpstreamTarget::Mcp => "mcp",
             })
-            .unwrap_or_else(|| "未知服务".to_string())
+            .unwrap_or("未知服务")
     }
 
     /// 将 Pingora 代理错误分类为 (HTTP 状态码, 错误码, 中文消息)。

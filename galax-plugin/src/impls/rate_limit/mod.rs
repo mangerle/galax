@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -21,7 +23,7 @@ use sliding_window::SlidingWindowLimiter;
 use token_bucket::TokenBucketLimiter;
 
 /// 限流算法配置规格。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum AlgorithmSpec {
     /// 令牌桶:以恒定速率补充令牌,允许突发,长期平均速率受限。
@@ -111,17 +113,26 @@ const EVICT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 ///
 /// 设计为同步决策:单机限流是纯内存操作。未来若引入分布式限流(Redis 等),
 /// 其状态存储与算法实现本质不同,应独立建模,不应强行塞入本插件。
-pub struct RateLimitPlugin {
+struct RateLimitRuntimeConfig {
     /// 模板限流器,用于为新 key 克隆出配置相同、状态独立的实例。
     template: Arc<dyn RateLimiter>,
+    /// 限流算法规格（用于热更新判定算法类型是否变更）。
+    algorithm_spec: AlgorithmSpec,
     /// 限流 key 维度。`None` 表示不区分请求方,所有请求共用一个桶。
     key_spec: Option<KeySpec>,
     /// 被限流时返回的状态码。
     rejected_status: u16,
     /// 被限流时返回的响应体(构建期预构建为 Bytes, 拒绝路径共享只读配置，零拷贝)。
     rejected_message: bytes::Bytes,
+}
+
+pub struct RateLimitPlugin {
+    /// 可热更新的运行时配置快照。
+    runtime: ArcSwap<RateLimitRuntimeConfig>,
     /// key → 限流条目并发分片映射 (DashMap)。实现零全局写锁的高并发查找与分片隔离。
     entries: DashMap<String, Entry>,
+    /// 近似条目计数器：消除热路径每请求调用 `DashMap::len()` 扫描全部 shard 读锁的严重瓶颈。
+    entry_count: AtomicUsize,
     /// 上次空闲清理的时刻(驱逐降频用,见 [`Self::evict_idle`])。
     last_evict: parking_lot::Mutex<Option<Instant>>,
 }
@@ -189,6 +200,7 @@ impl RateLimitPlugin {
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.last_access > cutoff);
         let after = self.entries.len();
+        self.entry_count.store(after, Ordering::Relaxed);
         if before != after {
             log::info!(
                 "限流插件 DashMap 触发空闲清理:清理前 {} 个,清理后 {} 个",
@@ -239,11 +251,13 @@ impl RateLimitPlugin {
         for (k, _) in candidates.into_iter().take(evict_count) {
             self.entries.remove(&k);
         }
+        let remaining = self.entries.len();
+        self.entry_count.store(remaining, Ordering::Relaxed);
         log::info!(
             "限流插件 DashMap 触发 LRU 硬淘汰:淘汰 {} 个 key(超上限 {} 个),当前 {} 个",
             evict_count,
             excess,
-            self.entries.len()
+            remaining
         );
     }
 }
@@ -256,37 +270,73 @@ impl GatewayPlugin for RateLimitPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+        let val = match args {
+            Some(serde_json::Value::Null) | None => serde_json::json!({}),
+            Some(v) => v.clone(),
+        };
+        let cfg: RateLimitConfig = serde_json::from_value(val)?;
+        if !(300..600).contains(&cfg.rejected_status) {
+            anyhow::bail!("rejected_status 必须在 300..=599 范围内");
+        }
+        if let Some(KeySpec::Header { name }) = &cfg.key {
+            http::header::HeaderName::from_str(name)?;
+        }
+        let template = Self::build_template(&cfg.algorithm)?;
+        let cur = self.runtime.load();
+        let same_family = matches!(
+            (&cur.algorithm_spec, &cfg.algorithm),
+            (
+                AlgorithmSpec::TokenBucket { .. },
+                AlgorithmSpec::TokenBucket { .. }
+            ) | (
+                AlgorithmSpec::SlidingWindow { .. },
+                AlgorithmSpec::SlidingWindow { .. }
+            )
+        );
+        if cur.key_spec != cfg.key || !same_family {
+            return Ok(false);
+        }
+        self.runtime.store(Arc::new(RateLimitRuntimeConfig {
+            template,
+            algorithm_spec: cfg.algorithm,
+            key_spec: cfg.key,
+            rejected_status: cfg.rejected_status,
+            rejected_message: bytes::Bytes::from(cfg.rejected_message),
+        }));
+        Ok(true)
+    }
+
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready({
+            let rt = self.runtime.load();
             // 提取限流 key 与可读标签。key 为 None 时所有请求共用 SHARED_KEY 单桶。
-            let (key, key_label): (Cow<'_, str>, &str) = match &self.key_spec {
+            let (key, key_label): (Cow<'_, str>, &str) = match &rt.key_spec {
                 None => (Cow::Borrowed(SHARED_KEY), "all"), // 零堆分配，共用静态字符串
                 Some(spec) => (spec.extract(session), spec.label()),
             };
             let now = Instant::now();
 
-            if self.entries.len() > MAX_ENTRIES {
+            if self.entry_count.load(Ordering::Relaxed) > MAX_ENTRIES {
                 self.evict_idle(now);
             }
 
             // 使用 DashMap 分片互斥读写锁获取/插入 Entry，不同 Shard 互不阻塞。
-            // entry() + or_insert_with 原子插入:同一新 key 的并发首请求不会各自创建
-            // 满桶互相覆盖(旧实现 get_mut 失败后 insert,后写覆盖先写,超放行容量×2)。
             let limiter = if let Some(mut entry) = self.entries.get_mut(key.as_ref()) {
                 entry.last_access = now;
                 entry.limiter.clone()
             } else {
-                let mut entry = self
-                    .entries
-                    .entry(key.into_owned())
-                    .or_insert_with(|| Entry {
-                        limiter: self.template.new_instance(),
+                let mut entry = self.entries.entry(key.into_owned()).or_insert_with(|| {
+                    self.entry_count.fetch_add(1, Ordering::Relaxed);
+                    Entry {
+                        limiter: rt.template.new_instance(),
                         last_access: now,
-                    });
+                    }
+                });
                 entry.last_access = now;
                 entry.limiter.clone()
             };
@@ -296,14 +346,10 @@ impl GatewayPlugin for RateLimitPlugin {
             match decision {
                 RateLimitDecision::Allowed => Ok(PluginAction::Continue),
                 RateLimitDecision::Denied { retry_after_ms } => {
-                    // 拒绝路径按请求频率打 warn 会刷屏(限流正是攻击/峰值期,
-                    // 每请求一条 warn 构成日志 DoS,与 404 路径降级 debug 同口径);
-                    // 拦截总量由 PLUGIN_SHORT_CIRCUITS 指标与 429 响应承载,
-                    // 日志仅用于按需排查,降为 debug。
                     log::debug!(
                         "RateLimit 插件拦截: key 维度={} 算法={} 触发限流,建议 {} 毫秒后重试",
                         key_label,
-                        self.template.algorithm(),
+                        rt.template.algorithm(),
                         retry_after_ms.unwrap_or(0)
                     );
                     // 构造带 Retry-After 头的短路响应
@@ -318,12 +364,12 @@ impl GatewayPlugin for RateLimitPlugin {
                     let reason = format!(
                         "限流触发: key维度={}, 算法={}, 建议 {}ms 后重试",
                         key_label,
-                        self.template.algorithm(),
+                        rt.template.algorithm(),
                         retry_after_ms.unwrap_or(0)
                     );
                     Ok(PluginAction::ShortCircuit {
-                        status: self.rejected_status,
-                        body: self.rejected_message.clone(),
+                        status: rt.rejected_status,
+                        body: rt.rejected_message.clone(),
                         headers: if headers.is_empty() {
                             None
                         } else {
@@ -366,11 +412,15 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
         }
         let template = Self::build_template(&config.algorithm)?;
         Ok(Arc::new(RateLimitPlugin {
-            template,
-            key_spec: config.key,
-            rejected_status: config.rejected_status,
-            rejected_message: bytes::Bytes::from(config.rejected_message),
+            runtime: ArcSwap::new(Arc::new(RateLimitRuntimeConfig {
+                template,
+                algorithm_spec: config.algorithm,
+                key_spec: config.key,
+                rejected_status: config.rejected_status,
+                rejected_message: bytes::Bytes::from(config.rejected_message),
+            })),
             entries: DashMap::new(),
+            entry_count: AtomicUsize::new(0),
             last_evict: parking_lot::Mutex::new(None),
         }))
     }

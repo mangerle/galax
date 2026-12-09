@@ -12,8 +12,8 @@ pub struct LbNode {
     pub instance: Arc<ServiceInstance>,
     /// 构造期预解析的 IP 地址；非标准 IP 字符串为 `None`（交由兜底解析）
     pub ip_addr: Option<IpAddr>,
-    /// 内联在途请求计数（直接嵌入节点内存，省去额外 `Arc` 间接寻址）
-    active_conns: AtomicUsize,
+    /// 跨版本共享的在途请求计数（实例权重/元数据热更新时新旧节点共享同一原子计数器，杜绝计数漂移）
+    active_conns: Arc<AtomicUsize>,
 }
 
 impl LbNode {
@@ -22,14 +22,28 @@ impl LbNode {
         Self::with_active_conns(instance, 0)
     }
 
-    /// 构造负载均衡节点并继承旧节点的在途连接数（用于实例权重/元数据热更新时无缝迁移计数）。
+    /// 构造指定初始连接数的负载均衡节点（用于测试或全量新建）。
     pub fn with_active_conns(instance: Arc<ServiceInstance>, conns: usize) -> Self {
+        Self::with_shared_conns(instance, Arc::new(AtomicUsize::new(conns)))
+    }
+
+    /// 构造负载均衡节点并共享旧节点的在途连接数原子计数器（用于热更新时无缝继承在途连接）。
+    pub fn with_shared_conns(
+        instance: Arc<ServiceInstance>,
+        active_conns: Arc<AtomicUsize>,
+    ) -> Self {
         let ip_addr = instance.ip.parse::<IpAddr>().ok();
         Self {
             instance,
             ip_addr,
-            active_conns: AtomicUsize::new(conns),
+            active_conns,
         }
+    }
+
+    /// 返回共享的在途连接计数器句柄。
+    #[inline]
+    pub fn shared_conns(&self) -> Arc<AtomicUsize> {
+        self.active_conns.clone()
     }
 
     /// 读取当前在途连接数。

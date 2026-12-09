@@ -63,6 +63,11 @@ pub trait DiscoveryClient: Send + Sync {
         let (_tx, rx) = watch::channel(initial);
         Ok(rx)
     }
+
+    /// 取消对指定服务的变更订阅（当下游接收端全部释放后调用，用于回收远程监听资源）。
+    async fn unwatch_service(&self, _service_name: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -90,5 +95,8 @@ impl<T: DiscoveryClient + ?Sized> DiscoveryClient for Arc<T> {
     }
     async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
         (**self).watch_service(service_name).await
+    }
+    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+        (**self).unwatch_service(service_name).await
     }
 }

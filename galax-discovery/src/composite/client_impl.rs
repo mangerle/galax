@@ -25,7 +25,9 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
         let entries: Vec<Arc<ServiceWatchEntry>> = {
             let mut map = self.subscriptions.lock();
-            map.drain().map(|(_, v)| v).collect()
+            map.drain()
+                .filter_map(|(_, cell)| cell.get().cloned())
+                .collect()
         };
         for entry in entries {
             entry.cancelled.store(true, Ordering::Release);
@@ -146,74 +148,119 @@ impl DiscoveryClient for CompositeDiscoveryClient {
     }
 
     async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
-        if let Some(existing) = self.subscriptions.lock().get(service_name).cloned() {
-            return Ok(existing.tx.subscribe());
+        if let Some(cell) = self.subscriptions.lock().get(service_name).cloned()
+            && let Some(entry) = cell.get()
+        {
+            return Ok(entry.tx.subscribe());
         }
 
-        let clients = self.clients.load_full();
-        let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
-            .iter()
-            .filter(|c| c.supports_service(service_name))
-            .cloned()
-            .collect();
-        let entry = Arc::new(ServiceWatchEntry::new(
-            applicable
-                .iter()
-                .map(|c| c.client_id().to_string())
-                .collect(),
-        ));
-        {
+        let cell = self
+            .subscriptions
+            .lock()
+            .entry(service_name.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+            .clone();
+
+        let res = cell
+            .get_or_try_init(|| async {
+                let clients = self.clients.load_full();
+                let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
+                    .iter()
+                    .filter(|c| c.supports_service(service_name))
+                    .cloned()
+                    .collect();
+                let entry = Arc::new(ServiceWatchEntry::new(
+                    applicable
+                        .iter()
+                        .map(|c| c.client_id().to_string())
+                        .collect(),
+                ));
+
+                let reg_futures = applicable.iter().map(|client| {
+                    let entry_ref = &entry;
+                    async move {
+                        let outcome = self
+                            .register_one_source(client, service_name, entry_ref)
+                            .await;
+                        (client.client_name().to_string(), outcome)
+                    }
+                });
+                let outcomes = join_all(reg_futures).await;
+
+                let mut failed_fetch = 0usize;
+                let mut failed_watch = 0usize;
+                for (_, (fetch_ok, watch_ok)) in &outcomes {
+                    if !fetch_ok {
+                        failed_fetch += 1;
+                    }
+                    if !watch_ok {
+                        failed_watch += 1;
+                    }
+                }
+
+                if !applicable.is_empty()
+                    && failed_fetch == applicable.len()
+                    && failed_watch == applicable.len()
+                {
+                    entry.cancelled.store(true, Ordering::Release);
+                    entry.abort_all_forwarders();
+                    return Err(anyhow::anyhow!(
+                        "复合服务发现客户端监听服务 [{}] 失败: 全部 {} 个适用子源初始拉取与订阅均失败",
+                        service_name,
+                        applicable.len()
+                    ));
+                }
+
+                entry.publish();
+                Ok(entry)
+            })
+            .await;
+
+        match res {
+            Ok(entry) => Ok(entry.tx.subscribe()),
+            Err(e) => {
+                let mut map = self.subscriptions.lock();
+                if map
+                    .get(service_name)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &cell))
+                {
+                    map.remove(service_name);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+        let removed_entry = {
             let mut map = self.subscriptions.lock();
-            if let Some(existing) = map.get(service_name) {
-                return Ok(existing.tx.subscribe());
+            let should_remove = map
+                .get(service_name)
+                .and_then(|cell| cell.get())
+                .is_some_and(|entry| entry.tx.receiver_count() == 0);
+            if should_remove {
+                map.remove(service_name).and_then(|c| c.get().cloned())
+            } else {
+                None
             }
-            map.insert(service_name.to_string(), entry.clone());
-        }
+        };
 
-        let reg_futures = applicable.iter().map(|client| {
-            let entry_ref = &entry;
-            async move {
-                let outcome = self
-                    .register_one_source(client, service_name, entry_ref)
-                    .await;
-                (client.client_name().to_string(), outcome)
-            }
-        });
-        let outcomes = join_all(reg_futures).await;
-
-        let mut failed_fetch = 0usize;
-        let mut failed_watch = 0usize;
-        for (_, (fetch_ok, watch_ok)) in &outcomes {
-            if !fetch_ok {
-                failed_fetch += 1;
-            }
-            if !watch_ok {
-                failed_watch += 1;
-            }
-        }
-
-        if !applicable.is_empty()
-            && failed_fetch == applicable.len()
-            && failed_watch == applicable.len()
-        {
+        if let Some(entry) = removed_entry {
             entry.cancelled.store(true, Ordering::Release);
             entry.abort_all_forwarders();
-            let mut map = self.subscriptions.lock();
-            if map
-                .get(service_name)
-                .map(|s| Arc::ptr_eq(s, &entry))
-                .unwrap_or(false)
-            {
-                map.remove(service_name);
-            }
-            return Err(anyhow::anyhow!(
-                "复合服务发现客户端监听服务 [{}] 失败: 全部 {} 个适用子源初始拉取与订阅均失败",
-                service_name,
-                applicable.len()
-            ));
+            let clients = self.clients.load_full();
+            let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
+                .iter()
+                .filter(|c| c.supports_service(service_name))
+                .cloned()
+                .collect();
+            let svc = service_name.to_string();
+            let _ = Self::fanout_with_timeout(&applicable, |c| {
+                let svc = svc.clone();
+                async move { c.unwatch_service(&svc).await }
+            })
+            .await;
         }
-
-        entry.publish();
-        Ok(entry.tx.subscribe())
+        Ok(())
     }
 }

@@ -137,7 +137,7 @@ impl McpControlPlane {
                 session.req_header_mut().set_uri(uri);
             }
         }
-        ctx.mcp_ctx = Some(state);
+        ctx.set_mcp_ctx(state);
         Ok(false)
     }
 

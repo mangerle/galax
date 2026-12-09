@@ -23,13 +23,15 @@ type HostBucketPathsMap<T> = HashMap<String, PathEntriesMap<T>>;
 pub(crate) struct HostBucket<T = ()> {
     pub(crate) router: MatchitRouter<RouteChain<T>>,
     pub(crate) fallbacks: Vec<FallbackEntry<T>>,
+    /// 桶内所有路由的最小 `order`（空桶为 `i32::MAX`），用于跨桶剪枝跳过全局桶扫描。
+    pub(crate) min_order: i32,
 }
 
 /// 构建期输出的分桶路由索引集合（以 `Arc<HostBucket<T>>` 包装，支持增量 Cow 局部重建）。
 pub(crate) struct BuiltBuckets<T = ()> {
     pub(crate) entries: HashMap<String, Arc<RouteEntry<T>>>,
     pub(crate) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
-    pub(crate) wildcard_buckets: Vec<(String, Arc<HostBucket<T>>)>,
+    pub(crate) wildcard_buckets: HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) global_bucket: Arc<HostBucket<T>>,
 }
 
@@ -55,7 +57,9 @@ fn collect_route_bucket_targets(route: &Route) -> BucketTargets {
     for host_pat in hosts {
         match host_pat {
             CompiledHostPattern::Exact(h) => exact.push(h.clone()),
-            CompiledHostPattern::WildcardSuffix(p) => wildcard.push(p.clone()),
+            CompiledHostPattern::WildcardSuffix(p) => {
+                wildcard.push(p.strip_prefix("*.").unwrap_or(p).to_string());
+            }
             CompiledHostPattern::Any => {}
         }
     }
@@ -169,7 +173,7 @@ where
 pub(crate) fn apply_incremental_bucket_changes<T, F>(
     base_entries: &HashMap<String, Arc<RouteEntry<T>>>,
     base_exact: &HashMap<String, Arc<HostBucket<T>>>,
-    base_wildcard: &[(String, Arc<HostBucket<T>>)],
+    base_wildcard: &HashMap<String, Arc<HostBucket<T>>>,
     base_global: &Arc<HostBucket<T>>,
     upserts: Vec<RouteDefinition>,
     removals: &[String],
@@ -287,16 +291,14 @@ where
         }
     }
 
-    let mut wildcard_map: HashMap<String, Arc<HostBucket<T>>> =
-        base_wildcard.iter().cloned().collect();
+    let mut wildcard_buckets = base_wildcard.clone();
     for key in dirty_wildcard {
         if let Some(map) = dirty_wildcard_paths.remove(&key) {
-            wildcard_map.insert(key, Arc::new(build_host_bucket(map)));
+            wildcard_buckets.insert(key, Arc::new(build_host_bucket(map)));
         } else {
-            wildcard_map.remove(&key);
+            wildcard_buckets.remove(&key);
         }
     }
-    let wildcard_buckets = wildcard_map.into_iter().collect();
 
     Ok(BuiltBuckets {
         entries,
@@ -318,8 +320,12 @@ fn build_host_bucket<T>(path_to_routes: HashMap<String, Vec<Arc<RouteEntry<T>>>>
             .then_with(|| a.cmp(b))
     });
 
+    let mut min_order = i32::MAX;
     for (path, mut chain_routes) in path_entries {
         chain_routes.sort_by_key(|e| e.route.order);
+        if let Some(first) = chain_routes.first() {
+            min_order = min_order.min(first.route.order);
+        }
         let chain = RouteChain {
             routes: chain_routes,
         };
@@ -371,5 +377,9 @@ fn build_host_bucket<T>(path_to_routes: HashMap<String, Vec<Arc<RouteEntry<T>>>>
             .unwrap_or(i32::MAX)
     });
 
-    HostBucket { router, fallbacks }
+    HostBucket {
+        router,
+        fallbacks,
+        min_order,
+    }
 }

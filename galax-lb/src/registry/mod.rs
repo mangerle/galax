@@ -41,6 +41,8 @@ pub struct LoadBalancerRegistry {
     cells: DashMap<String, LoadBalancerCell>,
     /// 已就绪服务的无锁只读快照缓存（供数据面 O(1) 纯无锁查找，免去 DashMap 分片锁竞争）。
     ready_cache: ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>,
+    /// 串行化 `ready_cache` 刷新，防止并发创建与 GC 互相覆盖快照。
+    ready_cache_lock: parking_lot::Mutex<()>,
     /// 跨轮次全局健康检查并发控制信号量（防止慢服务跨 tick 叠加突破并发上限）
     health_check_semaphore: Arc<tokio::sync::Semaphore>,
     /// 纳管全部健康检查探测任务的 JoinSet，Drop 时统一 abort，避免孤儿任务泄漏
@@ -73,6 +75,7 @@ impl LoadBalancerRegistry {
             health_check_configs: ArcSwap::new(Arc::new(HashMap::new())),
             cells: DashMap::new(),
             ready_cache: ArcSwap::new(Arc::new(HashMap::new())),
+            ready_cache_lock: parking_lot::Mutex::new(()),
             health_check_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_HEALTH_CHECKS,
             )),
@@ -86,8 +89,9 @@ impl LoadBalancerRegistry {
         self.ready_cache.load().get(service_name).cloned()
     }
 
-    /// 刷新 `ready_cache` 无锁快照（在构建、GC 回收等冷路径调用）。
+    /// 刷新 `ready_cache` 无锁快照（在构建、GC 回收等冷路径串行调用）。
     fn refresh_ready_cache(&self) {
+        let _guard = self.ready_cache_lock.lock();
         self.ready_cache.store(Arc::new(self.active_balancers()));
     }
 
@@ -160,6 +164,14 @@ impl LoadBalancerRegistry {
             .await;
         match result {
             Ok((lb, _)) => {
+                // 二次核对策略与健康检查配置：防止 build_load_balancer 跨 await 期间并发热更新被跳过
+                let latest_policy = self
+                    .service_policies
+                    .load()
+                    .get(service_name)
+                    .copied()
+                    .unwrap_or(LbPolicy::RoundRobin);
+                lb.reconfigure_policy(latest_policy);
                 self.refresh_ready_cache();
                 Ok(lb.clone())
             }
@@ -197,15 +209,25 @@ impl LoadBalancerRegistry {
             service_name
         );
 
-        // 1. 物理拉取：从注册中心获取第一批实例
-        let initial_instances = match discovery_client.get_instances(service_name).await {
-            Ok(list) => list,
+        // 1. 单次建立 watch 变更监听并直接提取初始快照（消除多余 get_instances 调用与窗口吞快照）
+        let mut rx = match discovery_client.watch_service(service_name).await {
+            Ok(rx) => rx,
             Err(e) => {
                 return Err(anyhow::anyhow!(
-                    "首次拉取服务 [{service_name}] 实例失败: {e}"
+                    "为服务 [{service_name}] 建立实例变更 watch 失败: {e}"
                 ));
             }
         };
+        let initial_instances: Vec<_> = rx
+            .borrow_and_update()
+            .iter()
+            .map(|inst| (**inst).clone())
+            .collect();
+        log::info!(
+            "已成功为服务 [service={}] 建立实例变更 watch 监听（初始实例 {} 个）",
+            service_name,
+            initial_instances.len()
+        );
 
         let policies = self.service_policies.load();
         let policy = policies
@@ -223,20 +245,6 @@ impl LoadBalancerRegistry {
             hc_cfg,
         ));
 
-        // 2. 注册 watch 变更监听
-        let mut rx = match discovery_client.watch_service(service_name).await {
-            Ok(rx) => rx,
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "为服务 [{service_name}] 建立实例变更 watch 失败: {e}"
-                ));
-            }
-        };
-        log::info!(
-            "已成功为服务 [service={}] 建立实例变更 watch 监听",
-            service_name
-        );
-
         let is_orphan = self
             .cells
             .get(service_name)
@@ -252,7 +260,6 @@ impl LoadBalancerRegistry {
             ));
         }
 
-        rx.borrow_and_update();
         let lb_clone = lb.clone();
         let svc_name_str = service_name.to_string();
         let handle = tokio::spawn(async move {
@@ -281,7 +288,7 @@ impl LoadBalancerRegistry {
         if stale_keys.is_empty() {
             return 0;
         }
-        let mut removed = 0usize;
+        let mut removed = Vec::new();
         for key in stale_keys {
             if !active_services.contains(&key)
                 && let Some((_, cell)) = self.cells.remove(&key)
@@ -289,14 +296,24 @@ impl LoadBalancerRegistry {
                 if let Some(Ok((_, handle))) = cell.get() {
                     handle.abort();
                 }
-                removed += 1;
+                removed.push(key);
             }
         }
-        if removed > 0 {
+        let count = removed.len();
+        if count > 0 {
             self.refresh_ready_cache();
-            log::info!("已回收 {} 个已下线服务的负载均衡器与订阅任务", removed);
+            if let Some(dc) = self.discovery_client.get().cloned()
+                && tokio::runtime::Handle::try_current().is_ok()
+            {
+                tokio::spawn(async move {
+                    for svc in removed {
+                        let _ = dc.unwatch_service(&svc).await;
+                    }
+                });
+            }
+            log::info!("已回收 {} 个已下线服务的负载均衡器与订阅任务", count);
         }
-        removed
+        count
     }
 
     /// 热切换服务级 LB 策略配置（原位原子替换，零驱逐、零状态丢失）。

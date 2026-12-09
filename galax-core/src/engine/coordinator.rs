@@ -101,15 +101,19 @@ impl Gateway {
         let (new_state, merged_count) = match build_result {
             Ok(Ok(x)) => x,
             Ok(Err(e)) => {
+                *self.control.pending_dirty_mask.lock() |= ChangeMask::FULL_RELOAD;
                 self.handle_rebuild_failure("动态配置", &e);
                 return Err(e);
             }
             Err(e) => {
+                *self.control.pending_dirty_mask.lock() |= ChangeMask::FULL_RELOAD;
                 let err = anyhow::anyhow!("重建 state 任务 join 失败: {e}");
                 self.handle_rebuild_failure("动态配置", &err);
                 return Err(err);
             }
         };
+
+        *self.control.pending_dirty_mask.lock() = ChangeMask::default();
 
         self.base_config.store(config_arc);
         self.lb_registry.apply_policies(new_policies).await;
@@ -210,8 +214,9 @@ impl Gateway {
         mask: ChangeMask,
         discovery: &DiscoveryDiff,
     ) {
-        let is_full_reload = mask.contains(ChangeMask::FULL_RELOAD);
-        let need_mcp = is_full_reload || mask.contains(ChangeMask::MCP);
+        let effective_mask = mask | *self.control.pending_dirty_mask.lock();
+        let is_full_reload = effective_mask.contains(ChangeMask::FULL_RELOAD);
+        let need_mcp = is_full_reload || effective_mask.contains(ChangeMask::MCP);
         let prefetched = if need_mcp {
             prefetch_mcp_openapi(&config_arc).await
         } else {
@@ -222,14 +227,14 @@ impl Gateway {
         let base_routes_count = config_arc.routes.len();
 
         let need_route = is_full_reload
-            || mask.intersects(
+            || effective_mask.intersects(
                 ChangeMask::ROUTES
                     | ChangeMask::GLOBAL_PLUGINS
                     | ChangeMask::SERVICES
                     | ChangeMask::MCP,
             );
-        let need_tls = is_full_reload || mask.contains(ChangeMask::TLS);
-        let need_lb = is_full_reload || mask.contains(ChangeMask::SERVICES);
+        let need_tls = is_full_reload || effective_mask.contains(ChangeMask::TLS);
+        let need_lb = is_full_reload || effective_mask.contains(ChangeMask::SERVICES);
 
         let lb_configs = if need_lb {
             Some(extract_lb_configs(&config_arc))
@@ -270,10 +275,12 @@ impl Gateway {
         let new_state = match build_result {
             Ok(Ok(state)) => Arc::new(state),
             Ok(Err(e)) => {
+                *self.control.pending_dirty_mask.lock() |= effective_mask;
                 self.handle_rebuild_failure("动态配置(增量)", &e);
                 return;
             }
             Err(e) => {
+                *self.control.pending_dirty_mask.lock() |= effective_mask;
                 self.handle_rebuild_failure(
                     "动态配置(增量)",
                     &anyhow::anyhow!("重建 state 任务 join 失败: {e}"),
@@ -281,6 +288,7 @@ impl Gateway {
                 return;
             }
         };
+        *self.control.pending_dirty_mask.lock() = ChangeMask::default();
 
         let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
 

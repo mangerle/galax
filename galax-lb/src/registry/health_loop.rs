@@ -51,6 +51,9 @@ impl LoadBalancerRegistry {
 
     /// 遍历所有已懒加载的负载均衡器, 仅对启用且到达检查间隔的服务派生探测任务。
     pub async fn run_all_health_checks(&self) {
+        let mut tasks = self.health_check_tasks.lock();
+        while tasks.try_join_next().is_some() {}
+
         let now = Instant::now();
         let lbs: Vec<Arc<ServiceLoadBalancer>> = self
             .ready_cache
@@ -62,9 +65,6 @@ impl LoadBalancerRegistry {
         if lbs.is_empty() {
             return;
         }
-
-        let mut tasks = self.health_check_tasks.lock();
-        while tasks.try_join_next().is_some() {}
         for lb in lbs {
             let sem = self.health_check_semaphore.clone();
             tasks.spawn(async move {

@@ -19,8 +19,8 @@ pub struct GrpcStatusState {
 /// 彻底杜绝全局插件与路由插件挂载同类插件时互踩状态的高危缺陷并消灭每请求 `HashMap` 分配。
 #[derive(Default)]
 pub struct PluginCtx {
-    /// 当前命中路由 ID（由引擎在匹配完成后写入）
-    pub route_id: Option<String>,
+    /// 当前命中路由 ID（由引擎在匹配完成后写入预构建 `Arc<str>`，热路径零堆分配）
+    pub route_id: Option<Arc<str>>,
     /// 预编译的逗号分隔插件名称列表（供 `DebugHeaders` 等只读内省插件零分配使用）
     pub plugin_names_header: Option<Arc<str>>,
     /// 最终挑选出的物理服务后端实例

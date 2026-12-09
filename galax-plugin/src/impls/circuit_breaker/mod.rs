@@ -13,6 +13,7 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -34,9 +35,13 @@ pub struct CircuitBreakerParams {
     pub fallback_body: String,
 }
 
+struct BreakerFallback {
+    status: u16,
+    body: bytes::Bytes,
+}
+
 pub struct CircuitBreakerPlugin {
-    fallback_status: u16,
-    fallback_body: bytes::Bytes,
+    fallback: ArcSwap<BreakerFallback>,
     runtime: Mutex<BreakerRuntime>,
 }
 
@@ -49,8 +54,10 @@ impl CircuitBreakerPlugin {
             minimum_number_of_calls: params.minimum_number_of_calls,
         };
         Self {
-            fallback_status: params.fallback_status,
-            fallback_body: bytes::Bytes::from(params.fallback_body),
+            fallback: ArcSwap::new(Arc::new(BreakerFallback {
+                status: params.fallback_status,
+                body: bytes::Bytes::from(params.fallback_body),
+            })),
             runtime: Mutex::new(BreakerRuntime::new(state_machine::BreakerRuntimeConfig {
                 thresholds,
                 wait_duration: params.wait_duration_in_open_state,
@@ -80,11 +87,10 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         };
         let cfg: CircuitBreakerConfig = serde_json::from_value(val)?;
         let params = parse_circuit_breaker_params(cfg)?;
-        if params.fallback_status != self.fallback_status
-            || params.fallback_body.as_bytes() != self.fallback_body.as_ref()
-        {
-            return Ok(false);
-        }
+        self.fallback.store(Arc::new(BreakerFallback {
+            status: params.fallback_status,
+            body: bytes::Bytes::from(params.fallback_body),
+        }));
         let thresholds = BreakerThresholds {
             failure_rate_threshold: params.failure_rate_threshold,
             slow_call_rate_threshold: params.slow_call_rate_threshold,
@@ -119,9 +125,10 @@ impl GatewayPlugin for CircuitBreakerPlugin {
                 )
             };
             if !allow {
+                let fb = self.fallback.load();
                 return Ok(PluginAction::ShortCircuit {
-                    status: self.fallback_status,
-                    body: self.fallback_body.clone(),
+                    status: fb.status,
+                    body: fb.body.clone(),
                     headers: None,
                     reason: Some("熔断器处于开启(Open)状态，触发降级短路".to_string()),
                 });

@@ -817,7 +817,7 @@ async fn test_direct_dns_failure_populates_negative_cache() {
     );
 
     // 验证负缓存条目已写入且在有效期内（addrs 为空）
-    let cache_key = "nonexistent-galax-negative-cache-test.invalid:8080".to_string();
+    let cache_key: Arc<str> = Arc::from("nonexistent-galax-negative-cache-test.invalid:8080");
     let entry = gateway
         .dns_cache
         .get(&cache_key)
@@ -886,7 +886,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     );
     assert!(err1.retry());
     assert_eq!(ctx.upstream_retry_count, 1);
-    assert_eq!(ctx.failed_instances, vec!["inst-1".to_string()]);
+    assert_eq!(ctx.failed_instances(), &["inst-1".to_string()]);
     assert_eq!(node1.active_conns(), 0);
 
     // 第 2 次建连失败：仍允许重试
@@ -898,7 +898,10 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     );
     assert!(err2.retry());
     assert_eq!(ctx.upstream_retry_count, 2);
-    assert_eq!(ctx.failed_instances, vec!["inst-1", "inst-2"]);
+    assert_eq!(
+        ctx.failed_instances(),
+        &["inst-1".to_string(), "inst-2".to_string()]
+    );
     assert_eq!(node2.active_conns(), 0);
 
     // 第 3 次建连失败：超过 MAX_CONNECT_RETRIES=2，不再重试

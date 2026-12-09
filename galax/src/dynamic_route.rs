@@ -38,7 +38,13 @@ pub(crate) async fn run_dynamic_route_loop(
             }
         }
 
-        let outcomes = discovery_client.get_services_by_source().await;
+        let outcomes = tokio::select! {
+            res = discovery_client.get_services_by_source() => res,
+            _ = shutdown.cancelled() => {
+                log::info!("动态路由同步任务在拉取服务列表期间收到优雅停机信号，退出");
+                break;
+            }
+        };
         let active_ids: HashSet<String> = outcomes.iter().map(|(id, _)| id.clone()).collect();
         per_source_services.retain(|id, _| active_ids.contains(id));
 

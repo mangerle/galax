@@ -31,7 +31,8 @@ pub type RouteMatch<'a> = (&'a Arc<Route>, Vec<(String, String)>);
 pub struct RouteRegistry<T = ()> {
     entries: HashMap<String, Arc<RouteEntry<T>>>,
     pub(super) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
-    pub(super) wildcard_buckets: Vec<(String, Arc<HostBucket<T>>)>,
+    /// 通配符 Host 桶（以去掉 `*.` 前缀后的域名后缀为键，O(1) 查找）
+    pub(super) wildcard_buckets: HashMap<String, Arc<HostBucket<T>>>,
     pub(super) global_bucket: Arc<HostBucket<T>>,
 }
 

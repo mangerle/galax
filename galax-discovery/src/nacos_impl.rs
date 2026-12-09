@@ -36,7 +36,7 @@ pub fn build_nacos_client_props(
 }
 
 /// 单服务的已注册订阅条目：Nacos 监听器 + watch 发送端。
-type SubscribedEntry = (Arc<NacosListener>, watch::Sender<InstanceSnapshot>);
+type SubscribedEntry = Arc<(Arc<NacosListener>, watch::Sender<InstanceSnapshot>)>;
 
 /// 网络操作超时:SDK 内部 gRPC 连接重试(指数退避、无超时上限,见 [`NacosDiscoveryClient::new`]
 /// 注释)同样作用于 subscribe/unsubscribe/get_service_list 等操作——服务端不可达时这些
@@ -49,8 +49,8 @@ pub struct NacosDiscoveryClient {
     id: String,
     naming_service: NamingService,
     group_name: String,
-    /// 已注册的订阅:service_name -> (listener, watch::Sender),dispose 时逐一 unsubscribe。
-    subscribed: Mutex<HashMap<String, SubscribedEntry>>,
+    /// 已注册的订阅:service_name -> OnceCell<SubscribedEntry>, 防止并发重复注册监听器。
+    subscribed: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<SubscribedEntry>>>>,
 }
 
 impl NacosDiscoveryClient {
@@ -112,7 +112,11 @@ impl DiscoveryClient for NacosDiscoveryClient {
             subscribed.len()
         );
         let mut tasks = Vec::with_capacity(subscribed.len());
-        for (service_name, (listener, _tx)) in subscribed {
+        for (service_name, cell) in subscribed {
+            let Some(entry) = cell.get() else {
+                continue;
+            };
+            let listener = entry.0.clone();
             let naming = self.naming_service.clone();
             let group = Some(self.group_name.clone());
             let id = self.id.clone();
@@ -216,49 +220,101 @@ impl DiscoveryClient for NacosDiscoveryClient {
     }
 
     async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
-        if let Some((_, tx)) = self.subscribed.lock().get(service_name) {
-            return Ok(tx.subscribe());
+        if let Some(cell) = self.subscribed.lock().get(service_name).cloned()
+            && let Some(entry) = cell.get()
+        {
+            return Ok(entry.1.subscribe());
         }
 
-        let initial: InstanceSnapshot = self
-            .get_instances(service_name)
-            .await?
-            .into_iter()
-            .map(Arc::new)
-            .collect::<Vec<_>>()
-            .into();
-        let (tx, rx) = watch::channel(initial);
-        let listener = Arc::new(NacosListener {
-            service_name: service_name.to_string(),
-            group_name: self.group_name.clone(),
-            tx: tx.clone(),
-        });
+        let cell = self
+            .subscribed
+            .lock()
+            .entry(service_name.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+            .clone();
 
-        let res = tokio::time::timeout(
-            NACOS_OP_TIMEOUT,
-            self.naming_service.subscribe(
-                service_name.to_string(),
-                Some(self.group_name.clone()),
-                Vec::new(),
-                listener.clone(),
-            ),
-        )
-        .await;
+        let res = cell
+            .get_or_try_init(|| async {
+                let initial: InstanceSnapshot = self
+                    .get_instances(service_name)
+                    .await?
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect::<Vec<_>>()
+                    .into();
+                let (tx, _rx) = watch::channel(initial);
+                let listener = Arc::new(NacosListener {
+                    service_name: service_name.to_string(),
+                    group_name: self.group_name.clone(),
+                    tx: tx.clone(),
+                });
+
+                let sub_res = tokio::time::timeout(
+                    NACOS_OP_TIMEOUT,
+                    self.naming_service.subscribe(
+                        service_name.to_string(),
+                        Some(self.group_name.clone()),
+                        Vec::new(),
+                        listener.clone(),
+                    ),
+                )
+                .await;
+
+                match sub_res {
+                    Ok(Ok(())) => Ok(Arc::new((listener, tx))),
+                    Ok(Err(e)) => Err(anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e)),
+                    Err(_) => Err(anyhow::anyhow!(
+                        "Nacos 订阅服务 [{}] 超时({:?}),服务端不可达",
+                        service_name,
+                        NACOS_OP_TIMEOUT
+                    )),
+                }
+            })
+            .await;
 
         match res {
-            Ok(Ok(())) => {
-                self.subscribed
-                    .lock()
-                    .insert(service_name.to_string(), (listener, tx));
-                Ok(rx)
+            Ok(entry) => Ok(entry.1.subscribe()),
+            Err(e) => {
+                let mut map = self.subscribed.lock();
+                if map
+                    .get(service_name)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &cell))
+                {
+                    map.remove(service_name);
+                }
+                Err(e)
             }
-            Ok(Err(e)) => Err(anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", e)),
-            Err(_) => Err(anyhow::anyhow!(
-                "Nacos 订阅服务 [{}] 超时({:?}),服务端不可达",
-                service_name,
-                NACOS_OP_TIMEOUT
-            )),
         }
+    }
+
+    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+        let removed = {
+            let mut map = self.subscribed.lock();
+            let should_remove = map
+                .get(service_name)
+                .and_then(|cell| cell.get())
+                .is_some_and(|entry| entry.1.receiver_count() == 0);
+            if should_remove {
+                map.remove(service_name)
+            } else {
+                None
+            }
+        };
+        if let Some(cell) = removed
+            && let Some(entry) = cell.get()
+        {
+            let _ = tokio::time::timeout(
+                NACOS_OP_TIMEOUT,
+                self.naming_service.unsubscribe(
+                    service_name.to_string(),
+                    Some(self.group_name.clone()),
+                    Vec::new(),
+                    entry.0.clone(),
+                ),
+            )
+            .await;
+        }
+        Ok(())
     }
 }
 

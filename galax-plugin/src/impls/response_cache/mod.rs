@@ -475,7 +475,7 @@ impl GatewayPlugin for ResponseCachePlugin {
 
         match state.collector.tap_chunk(body.as_ref(), end_of_stream) {
             BufferResult::Buffering => {}
-            BufferResult::Exceeded { .. } => {
+            BufferResult::Exceeded { .. } | BufferResult::BudgetExhausted => {
                 log::debug!("ResponseCache: 响应体超出 max_body_size, 放弃本次缓存写入");
                 state.skip = true;
             }

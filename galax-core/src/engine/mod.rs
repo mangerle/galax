@@ -27,14 +27,27 @@ mod tests;
 pub use builder::{PluginChain, collect_active_plugin_keys};
 pub use mcp::run_mcp_refresh_loop;
 
+/// 编译期预解析的直连目标，消除热路径 IPv6/端口解析与 `format!("{domain}:{port}")` 分配。
+#[derive(Clone)]
+pub enum CompiledDirectTarget {
+    SocketAddr(std::net::SocketAddr),
+    Domain {
+        domain: Arc<str>,
+        port: u16,
+        cache_key: Arc<str>,
+    },
+    Invalid(&'static str),
+}
+
 /// 编译期固化的路由运行期执行快照：聚合预分桶插件流水线、预计算 Peer 策略、
-/// 可选预绑定负载均衡器句柄与路由指标标签。
+/// 可选预绑定负载均衡器句柄、预解析直连目标与路由指标标签。
 #[derive(Clone)]
 pub struct CompiledRoute {
     pub plugins: PluginChain,
     pub peer_policy: PrecomputedPeerPolicy,
     pub lb: Option<Arc<ServiceLoadBalancer>>,
     pub route_label: Arc<str>,
+    pub direct_target: Option<CompiledDirectTarget>,
 }
 
 /// 轻量化数据面代理引擎，实现 Pingora 的 [`pingora::proxy::ProxyHttp`] trait。
@@ -49,9 +62,9 @@ pub struct ProxyEngine {
     pub session_registry: Arc<galax_mcp::SessionRegistry>,
     pub(crate) base_config: Arc<ArcSwap<DynamicConfig>>,
     pub(crate) global_timeouts: Arc<ArcSwap<GlobalTimeouts>>,
-    pub(crate) dns_cache: mini_moka::sync::Cache<String, crate::proxy::peer::DnsCacheEntry>,
+    pub(crate) dns_cache: mini_moka::sync::Cache<Arc<str>, crate::proxy::peer::DnsCacheEntry>,
     /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
-    pub(crate) dns_inflight: Arc<DashMap<String, Arc<Notify>>>,
+    pub(crate) dns_inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
     pub(crate) shutdown: CancellationToken,
 }
 
@@ -104,6 +117,8 @@ pub struct ControlPlane {
     pub config_store_notify: Arc<tokio::sync::Notify>,
     pub(super) default_cert_paths: Option<(String, String)>,
     pub(crate) plugin_instance_cache: PluginInstanceCache,
+    /// 热更新失败时累积待重试的脏维度掩码，防止 Store 基线推进导致永久状态漂移。
+    pub(super) pending_dirty_mask: Arc<parking_lot::Mutex<galax_common::ChangeMask>>,
     /// 复合服务发现客户端（控制面持有所有权，统一负责多源同步与优雅停机销毁）
     pub discovery: Arc<CompositeDiscoveryClient>,
 }
@@ -200,6 +215,9 @@ impl Gateway {
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
             plugin_instance_cache,
+            pending_dirty_mask: Arc::new(parking_lot::Mutex::new(
+                galax_common::ChangeMask::default(),
+            )),
             discovery,
         });
 
@@ -217,61 +235,56 @@ impl Gateway {
         self.engine.session_registry.shutdown();
     }
 
-    /// 热更新全局默认超时基线，并同步刷新当前路由快照中的预计算超时策略。
-    pub fn update_global_timeouts(&self, tc: &TimeoutConfig) {
+    /// 热更新全局默认超时基线，并持 `state_mutex` 串行刷新当前路由快照中的预计算超时策略。
+    pub async fn update_global_timeouts(&self, tc: &TimeoutConfig) {
+        let _guard = self.control.state_mutex.lock().await;
         let new_global = GlobalTimeouts::from_config(tc);
         self.engine
             .global_timeouts
             .store(Arc::new(new_global.clone()));
         let base = self.engine.base_config.load();
-        self.engine.state.rcu(|current| {
-            let mut next = (**current).clone();
-            let explicit_routes = builder::collect_explicit_routes(&base);
-            if let Ok(rebuilt_registry) = RouteRegistry::with_payload(explicit_routes, |route| {
-                let plugins = current
-                    .route_registry
-                    .entries()
-                    .get(&route.id)
-                    .map(|e| e.data.plugins.clone())
-                    .unwrap_or_else(|| current.global_plugin_chain.clone());
-                Ok(CompiledRoute {
-                    plugins,
-                    peer_policy: PrecomputedPeerPolicy::from_route(
-                        route,
-                        &base.services,
-                        &new_global,
-                    ),
-                    lb: builder::resolve_compiled_lb(route, &self.engine.lb_registry),
-                    route_label: Arc::from(route.id.as_str()),
-                })
-            }) {
-                next.route_registry = Arc::new(rebuilt_registry);
-            }
-            let mut next_dyn = HashMap::with_capacity(current.dynamic_routes.len());
-            for (svc, entry) in current.dynamic_routes.iter() {
-                next_dyn.insert(
-                    svc.clone(),
-                    Arc::new(RouteEntry {
-                        route: entry.route.clone(),
-                        data: CompiledRoute {
-                            plugins: entry.data.plugins.clone(),
-                            peer_policy: PrecomputedPeerPolicy::from_route(
-                                &entry.route,
-                                &base.services,
-                                &new_global,
-                            ),
-                            lb: builder::resolve_compiled_lb(
-                                &entry.route,
-                                &self.engine.lb_registry,
-                            ),
-                            route_label: entry.data.route_label.clone(),
-                        },
-                    }),
-                );
-            }
-            next.dynamic_routes = Arc::new(next_dyn);
-            Arc::new(next)
-        });
+        let current = self.engine.state.load_full();
+        let mut next = (*current).clone();
+        let explicit_routes = builder::collect_explicit_routes(&base);
+        if let Ok(rebuilt_registry) = RouteRegistry::with_payload(explicit_routes, |route| {
+            let plugins = current
+                .route_registry
+                .entries()
+                .get(&route.id)
+                .map(|e| e.data.plugins.clone())
+                .unwrap_or_else(|| current.global_plugin_chain.clone());
+            Ok(CompiledRoute {
+                plugins,
+                peer_policy: PrecomputedPeerPolicy::from_route(route, &base.services, &new_global),
+                lb: builder::resolve_compiled_lb(route, &self.engine.lb_registry),
+                route_label: Arc::from(route.id.as_str()),
+                direct_target: builder::preparse_direct_target(route),
+            })
+        }) {
+            next.route_registry = Arc::new(rebuilt_registry);
+        }
+        let mut next_dyn = HashMap::with_capacity(current.dynamic_routes.len());
+        for (svc, entry) in current.dynamic_routes.iter() {
+            next_dyn.insert(
+                svc.clone(),
+                Arc::new(RouteEntry {
+                    route: entry.route.clone(),
+                    data: CompiledRoute {
+                        plugins: entry.data.plugins.clone(),
+                        peer_policy: PrecomputedPeerPolicy::from_route(
+                            &entry.route,
+                            &base.services,
+                            &new_global,
+                        ),
+                        lb: builder::resolve_compiled_lb(&entry.route, &self.engine.lb_registry),
+                        route_label: entry.data.route_label.clone(),
+                        direct_target: entry.data.direct_target.clone(),
+                    },
+                }),
+            );
+        }
+        next.dynamic_routes = Arc::new(next_dyn);
+        self.engine.state.store(Arc::new(next));
     }
 
     /// 读取 [`try_build_state`] 失败累计次数

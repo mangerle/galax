@@ -1548,6 +1548,7 @@ name = "galax-plugin"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "base64 0.22.1",
  "brotli 7.0.0",
  "bytes",

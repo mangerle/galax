@@ -21,7 +21,7 @@ pub use session::SseSessionGuard;
 
 /// 从 `ProxyCtx` 提取 `McpCtx` 的辅助函数。
 pub fn get_mcp_state(ctx: &mut ProxyCtx) -> Option<&mut McpCtx> {
-    ctx.mcp_ctx.as_mut()
+    ctx.mcp_ctx_mut()
 }
 
 /// MCP 统一代理适配器：将 MCP 协议特有的全部数据面与错误面逻辑收敛于此，
@@ -31,7 +31,7 @@ pub struct McpProtocolAdapter;
 impl McpProtocolAdapter {
     /// 判断当前 `ProxyCtx` 是否包含生效的 MCP 状态。
     pub fn is_mcp(ctx: &ProxyCtx) -> bool {
-        ctx.mcp_ctx.is_some()
+        ctx.mcp_ctx().is_some()
     }
 
     /// 若当前路由为 MCP，为插件短路响应附加 MCP 所需的 CORS 头。
@@ -40,8 +40,7 @@ impl McpProtocolAdapter {
         headers: Option<Vec<(String, String)>>,
     ) -> Option<Vec<(String, String)>> {
         if ctx
-            .matched_route
-            .as_ref()
+            .route()
             .is_some_and(|r| matches!(r.target, UpstreamTarget::Mcp))
         {
             Some(control::mcp_cors_headers(headers))

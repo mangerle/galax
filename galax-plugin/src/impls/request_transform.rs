@@ -168,6 +168,14 @@ impl GatewayPlugin for RequestTransformPlugin {
 
         match state.collector.collect_chunk(body, end_of_stream) {
             BufferResult::Buffering => HookOutput::Ready(Ok(PluginAction::Continue)),
+            BufferResult::BudgetExhausted => {
+                log::warn!("RequestTransform: 全局 Body 缓冲内存配额耗尽，返回 503");
+                HookOutput::Ready(Ok(PluginAction::reject(
+                    503,
+                    "Service Unavailable",
+                    "全局 Body 缓冲内存配额耗尽，请稍后重试",
+                )))
+            }
             BufferResult::Exceeded { current_len, limit } => {
                 log::warn!(
                     "RequestTransform: 请求体大小 [{}] 超出 max_body_size [{}], 触发拒绝",

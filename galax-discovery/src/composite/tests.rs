@@ -233,11 +233,15 @@ impl DiscoveryClient for FlakyFetchClient {
         Ok(vec![])
     }
 
-    async fn watch_service(
-        &self,
-        _service_name: &str,
-    ) -> Result<watch::Receiver<InstanceSnapshot>> {
-        let (tx, rx) = watch::channel(Vec::new().into());
+    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+        let initial: InstanceSnapshot = self
+            .get_instances(service_name)
+            .await?
+            .into_iter()
+            .map(Arc::new)
+            .collect::<Vec<_>>()
+            .into();
+        let (tx, rx) = watch::channel(initial);
         std::mem::forget(tx);
         Ok(rx)
     }
@@ -280,7 +284,8 @@ async fn test_retry_result_discarded_after_same_id_replacement() {
         fail_first: AtomicUsize::new(0),
         instances: vec![inst("old", "test", 8080)],
     }) as Arc<dyn DiscoveryClient>;
-    let composite = CompositeDiscoveryClient::new(vec![old]);
+    let fast = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8082)]);
+    let composite = CompositeDiscoveryClient::new(vec![fast, old]);
 
     let rx = composite.watch_service("test").await.unwrap();
 
@@ -375,7 +380,8 @@ async fn test_late_push_from_replaced_client_discarded() {
         tx: Mutex::new(None),
     });
     let old: Arc<dyn DiscoveryClient> = old_concrete.clone();
-    let composite = CompositeDiscoveryClient::new(vec![old]);
+    let fast = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8082)]);
+    let composite = CompositeDiscoveryClient::new(vec![fast, old]);
 
     let rx = composite.watch_service("test").await.unwrap();
 
@@ -500,11 +506,16 @@ impl DiscoveryClient for SlowRemoveClient {
         Ok(vec![])
     }
 
-    async fn watch_service(
-        &self,
-        _service_name: &str,
-    ) -> Result<watch::Receiver<InstanceSnapshot>> {
-        let (_tx, rx) = watch::channel(Vec::new().into());
+    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+        let initial: InstanceSnapshot = self
+            .get_instances(service_name)
+            .await?
+            .into_iter()
+            .map(Arc::new)
+            .collect::<Vec<_>>()
+            .into();
+        let (tx, rx) = watch::channel(initial);
+        std::mem::forget(tx);
         Ok(rx)
     }
 }

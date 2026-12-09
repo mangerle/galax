@@ -163,6 +163,15 @@ impl GatewayPlugin for ResponseTransformPlugin {
                 // 中间块扣留等待整体转换
                 Ok(PluginAction::Continue)
             }
+            BufferResult::BudgetExhausted => {
+                log::warn!("ResponseTransform: 全局 Body 缓冲内存配额耗尽，截断连接");
+                Ok(PluginAction::ShortCircuit {
+                    status: 0,
+                    body: bytes::Bytes::new(),
+                    headers: None,
+                    reason: Some("ResponseTransform: 全局 Body 缓冲内存配额耗尽".to_string()),
+                })
+            }
             BufferResult::Exceeded { current_len, limit } => {
                 log::warn!(
                     "ResponseTransform: 响应体大小 [{}] 超出 max_body_size [{}], 截断连接",

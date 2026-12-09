@@ -29,8 +29,10 @@ const DISPOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 通过 `watch` 通道聚合多源实例变更，消除回调函数重入、引用循环与 `retired` 双表状态机。
 pub struct CompositeDiscoveryClient {
     clients: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
-    /// 已建立聚合 watch 的服务: service_name -> ServiceWatchEntry。
-    subscriptions: Mutex<HashMap<String, Arc<ServiceWatchEntry>>>,
+    /// 串行化 `clients` 与 `subscriptions` 的同步状态变更，不跨 `.await` 持有。
+    client_write_lock: Mutex<()>,
+    /// 已建立聚合 watch 的服务: service_name -> OnceCell<Arc<ServiceWatchEntry>>，防止并发首拉拿到空快照。
+    subscriptions: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<ServiceWatchEntry>>>>>,
     /// 收编首拉重试后台任务，Drop 或 dispose 时统一取消并中止。
     retry_tasks: Mutex<JoinSet<()>>,
     /// 复合客户端优雅停机取消令牌。
@@ -43,9 +45,11 @@ impl Drop for CompositeDiscoveryClient {
     fn drop(&mut self) {
         self.shutdown_token.cancel();
         self.retry_tasks.lock().abort_all();
-        for entry in self.subscriptions.lock().values() {
-            entry.cancelled.store(true, Ordering::Release);
-            entry.abort_all_forwarders();
+        for cell in self.subscriptions.lock().values() {
+            if let Some(entry) = cell.get() {
+                entry.cancelled.store(true, Ordering::Release);
+                entry.abort_all_forwarders();
+            }
         }
     }
 }
@@ -55,6 +59,7 @@ impl CompositeDiscoveryClient {
     pub fn new(clients: Vec<Arc<dyn DiscoveryClient>>) -> Self {
         Self {
             clients: Arc::new(ArcSwap::new(Arc::new(clients))),
+            client_write_lock: Mutex::new(()),
             subscriptions: Mutex::new(HashMap::new()),
             retry_tasks: Mutex::new(JoinSet::new()),
             shutdown_token: CancellationToken::new(),
@@ -79,29 +84,33 @@ impl CompositeDiscoveryClient {
     /// 运行期新增或替换同 id 子客户端，并同步接入所有适用服务的现有 watch 聚合流。
     pub async fn add_client(&self, client: Arc<dyn DiscoveryClient>) {
         let cid = client.client_id().to_string();
-        let replaced = self
-            .clients
-            .load()
-            .iter()
-            .find(|c| c.client_id() == cid)
-            .cloned();
+        let (replaced, subscriptions) = {
+            let _write_guard = self.client_write_lock.lock();
+            let replaced = self
+                .clients
+                .load()
+                .iter()
+                .find(|c| c.client_id() == cid)
+                .cloned();
 
-        self.clients.rcu(|existing| {
-            let mut next: Vec<Arc<dyn DiscoveryClient>> = (**existing).clone();
-            if let Some(pos) = next.iter().position(|c| c.client_id() == cid) {
-                next[pos] = client.clone();
-            } else {
-                next.push(client.clone());
-            }
-            Arc::new(next)
-        });
+            self.clients.rcu(|existing| {
+                let mut next: Vec<Arc<dyn DiscoveryClient>> = (**existing).clone();
+                if let Some(pos) = next.iter().position(|c| c.client_id() == cid) {
+                    next[pos] = client.clone();
+                } else {
+                    next.push(client.clone());
+                }
+                Arc::new(next)
+            });
 
-        let subscriptions: Vec<(String, Arc<ServiceWatchEntry>)> = self
-            .subscriptions
-            .lock()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+            let subscriptions: Vec<(String, Arc<ServiceWatchEntry>)> = self
+                .subscriptions
+                .lock()
+                .iter()
+                .filter_map(|(k, cell)| cell.get().map(|v| (k.clone(), v.clone())))
+                .collect();
+            (replaced, subscriptions)
+        };
 
         if let Some(old) = replaced {
             for (_, entry) in &subscriptions {
@@ -131,27 +140,35 @@ impl CompositeDiscoveryClient {
 
     /// 运行期按 id 移除子客户端，中止相关转发任务、清理缓存并销毁子客户端资源。
     pub async fn remove_client(&self, id: &str) -> bool {
-        let target = self
-            .clients
-            .load()
-            .iter()
-            .find(|c| c.client_id() == id)
-            .cloned();
-        let Some(target) = target else {
-            return false;
-        };
-
-        self.clients.rcu(|existing| {
-            let next: Vec<Arc<dyn DiscoveryClient>> = (*existing)
+        let (target, subscriptions) = {
+            let _write_guard = self.client_write_lock.lock();
+            let target = self
+                .clients
+                .load()
                 .iter()
-                .filter(|c| c.client_id() != id)
-                .cloned()
-                .collect();
-            Arc::new(next)
-        });
+                .find(|c| c.client_id() == id)
+                .cloned();
+            let Some(target) = target else {
+                return false;
+            };
 
-        let subscriptions: Vec<Arc<ServiceWatchEntry>> =
-            self.subscriptions.lock().values().cloned().collect();
+            self.clients.rcu(|existing| {
+                let next: Vec<Arc<dyn DiscoveryClient>> = (*existing)
+                    .iter()
+                    .filter(|c| c.client_id() != id)
+                    .cloned()
+                    .collect();
+                Arc::new(next)
+            });
+
+            let subscriptions: Vec<Arc<ServiceWatchEntry>> = self
+                .subscriptions
+                .lock()
+                .values()
+                .filter_map(|cell| cell.get().cloned())
+                .collect();
+            (target, subscriptions)
+        };
         for entry in subscriptions {
             entry.abort_client_forwarders(id);
             entry.order.lock().retain(|x| x != id);
@@ -205,7 +222,7 @@ impl CompositeDiscoveryClient {
         join_all(futures).await
     }
 
-    /// 为单个适用子源拉取初始实例并建立 watch 转发任务。
+    /// 为单个适用子源建立单次 `watch_service` 订阅（复用其预置初始快照，消除多余 `get_instances` 调用）并启动转发任务。
     ///
     /// 返回 `(fetch_ok, subscribe_ok)` 供 `watch_service` 判定全部适用源是否均失败。
     async fn register_one_source(
@@ -214,11 +231,19 @@ impl CompositeDiscoveryClient {
         service_name: &str,
         entry: &Arc<ServiceWatchEntry>,
     ) -> (bool, bool) {
-        let fetch_res =
-            tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.get_instances(service_name)).await;
-        let (initial, fetch_ok) = match fetch_res {
-            Ok(Ok(insts)) => (insts, true),
-            _ => {
+        let cid = client.client_id().to_string();
+        let watch_res =
+            tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.watch_service(service_name)).await;
+        let mut rx = match watch_res {
+            Ok(Ok(rx)) => rx,
+            Ok(Err(e)) => {
+                log::warn!(
+                    "子服务发现客户端 {} [id={}] 监听服务 [{}] 失败: {:?}，转入后台重试",
+                    client.client_name(),
+                    cid,
+                    service_name,
+                    e
+                );
                 spawn_initial_fetch_retry(
                     &self.retry_tasks,
                     InitialFetchRetryParams {
@@ -230,83 +255,85 @@ impl CompositeDiscoveryClient {
                         shutdown_token: self.shutdown_token.clone(),
                     },
                 );
-                (Vec::new(), false)
+                return (false, false);
             }
-        };
-
-        // 异步拉取返回后复查子源是否仍有效，防止与 remove_client/replace 竞态导致已删源实例回写残留
-        if !is_client_current(&self.clients, client) || entry.cancelled.load(Ordering::Acquire) {
-            return (fetch_ok, false);
-        }
-
-        let cid = client.client_id().to_string();
-        let snapshot: InstanceSnapshot =
-            initial.into_iter().map(Arc::new).collect::<Vec<_>>().into();
-        entry.cache.lock().insert(cid.clone(), snapshot);
-
-        let mut rx = match client.watch_service(service_name).await {
-            Ok(rx) => rx,
-            Err(e) => {
+            Err(_) => {
                 log::warn!(
-                    "子服务发现客户端 {} [id={}] 监听服务 [{}] 失败: {:?}",
+                    "子服务发现客户端 {} [id={}] 监听服务 [{}] 超时({:?})，转入后台重试",
                     client.client_name(),
                     cid,
                     service_name,
-                    e
+                    INSTANCE_FETCH_TIMEOUT
                 );
-                return (fetch_ok, false);
+                spawn_initial_fetch_retry(
+                    &self.retry_tasks,
+                    InitialFetchRetryParams {
+                        client: client.clone(),
+                        clients_ref: self.clients.clone(),
+                        service_name: service_name.to_string(),
+                        entry: entry.clone(),
+                        cancelled: entry.cancelled.clone(),
+                        shutdown_token: self.shutdown_token.clone(),
+                    },
+                );
+                return (false, false);
             }
         };
 
+        // 异步订阅返回后复查子源是否仍有效，防止与 remove_client/replace 竞态导致已删源实例回写残留
         if !is_client_current(&self.clients, client) || entry.cancelled.load(Ordering::Acquire) {
-            return (fetch_ok, false);
+            return (true, false);
         }
 
-        let handle =
-            self.spawn_watch_forwarder(client.clone(), service_name, entry.clone(), &mut rx);
+        let snapshot = rx.borrow_and_update().clone();
+        entry.cache.lock().insert(cid.clone(), snapshot);
+
+        let handle = spawn_watch_forwarder_task(
+            client.clone(),
+            self.clients.clone(),
+            self.shutdown_token.clone(),
+            service_name,
+            entry.clone(),
+            rx,
+        );
         entry.forwarders.lock().push((cid, handle));
-        (fetch_ok, true)
+        (true, true)
     }
+}
 
-    fn spawn_watch_forwarder(
-        &self,
-        client: Arc<dyn DiscoveryClient>,
-        service_name: &str,
-        entry: Arc<ServiceWatchEntry>,
-        rx: &mut watch::Receiver<InstanceSnapshot>,
-    ) -> tokio::task::JoinHandle<()> {
-        let mut rx = rx.clone();
-        // 标记当前值已读，仅转发后续新增推送（初始快照已在 register_one_source 写入）
-        rx.borrow_and_update();
-        let clients_ref = self.clients.clone();
-        let shutdown = self.shutdown_token.clone();
-        let cid = client.client_id().to_string();
-        let svc = service_name.to_string();
+pub(crate) fn spawn_watch_forwarder_task(
+    client: Arc<dyn DiscoveryClient>,
+    clients_ref: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
+    shutdown: CancellationToken,
+    service_name: &str,
+    entry: Arc<ServiceWatchEntry>,
+    mut rx: watch::Receiver<InstanceSnapshot>,
+) -> tokio::task::JoinHandle<()> {
+    let cid = client.client_id().to_string();
+    let svc = service_name.to_string();
 
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    changed = rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
                     }
                 }
-                if entry.cancelled.load(Ordering::Acquire)
-                    || !is_client_current(&clients_ref, &client)
-                {
-                    log::debug!(
-                        "服务发现客户端 [id={}] 的晚到推送已被丢弃(源已移除或替换)",
-                        cid
-                    );
-                    break;
-                }
-                let snap = rx.borrow().clone();
-                entry.cache.lock().insert(cid.clone(), snap);
-                entry.publish();
             }
-            log::debug!("子源 [id={}] 服务 [{}] watch 转发任务已退出", cid, svc);
-        })
-    }
+            if entry.cancelled.load(Ordering::Acquire) || !is_client_current(&clients_ref, &client)
+            {
+                log::debug!(
+                    "服务发现客户端 [id={}] 的晚到推送已被丢弃(源已移除或替换)",
+                    cid
+                );
+                break;
+            }
+            let snap = rx.borrow().clone();
+            entry.cache.lock().insert(cid.clone(), snap);
+            entry.publish();
+        }
+        log::debug!("子源 [id={}] 服务 [{}] watch 转发任务已退出", cid, svc);
+    })
 }

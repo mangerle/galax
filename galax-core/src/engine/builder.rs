@@ -12,7 +12,8 @@ use galax_router::{
 };
 
 use super::mcp::build_mcp_registry;
-use super::{CompiledRoute, GatewayState, MCP_ROUTE_ID};
+use super::{CompiledDirectTarget, CompiledRoute, GatewayState, MCP_ROUTE_ID};
+use crate::proxy::proxy_err;
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 
 /// 锁外预取的远程 OpenAPI 解析结果:service_id -> 解析结果。
@@ -43,33 +44,45 @@ impl PluginInstanceCache {
     pub(crate) fn get_or_create(
         &self,
         scope: &str,
+        ordinal: usize,
         def: &PluginDefinition,
     ) -> Result<Arc<dyn GatewayPlugin>> {
-        let key = plugin_cache_key(scope, def);
-        let scope_name_prefix = format!("{scope}:{}:", def.name);
-        {
-            let mut guard = self.inner.lock();
+        let key = plugin_cache_key_at(scope, ordinal, def);
+        let scope_name_prefix = format!("{scope}:{}:#{ordinal}:", def.name);
+        let candidate = {
+            let guard = self.inner.lock();
             if let Some(existing) = guard.get(&key) {
                 return Ok(existing.clone());
             }
-            // 若同作用域同名插件的旧实例支持原位热更新，直接更新参数并迁移缓存键，
-            // 保留并发计数、熔断窗口等活跃运行态。
-            if let Some(old_key) = guard
+            guard
                 .keys()
                 .find(|k| k.starts_with(&scope_name_prefix))
-                .cloned()
-                && let Some(existing) = guard.get(&old_key).cloned()
-                && existing.try_reconfigure(def.args.as_ref())?
+                .and_then(|old_key| {
+                    guard
+                        .get(old_key)
+                        .cloned()
+                        .map(|existing| (old_key.clone(), existing))
+                })
+        };
+        // 锁外执行 try_reconfigure，避免在互斥锁内运行插件反序列化/校验逻辑，且通过 ordinal 隔离同名多实例
+        if let Some((old_key, existing)) = candidate
+            && existing.try_reconfigure(def.args.as_ref())?
+        {
+            let mut guard = self.inner.lock();
+            if guard
+                .get(&old_key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &existing))
             {
                 guard.remove(&old_key);
-                guard.insert(key, existing.clone());
-                log::info!(
-                    "插件实例已原位热更新配置并保留运行态: scope={}, name={}",
-                    scope,
-                    def.name
-                );
-                return Ok(existing);
             }
+            guard.insert(key, existing.clone());
+            log::info!(
+                "插件实例已原位热更新配置并保留运行态: scope={}, name={}, ordinal={}",
+                scope,
+                def.name,
+                ordinal
+            );
+            return Ok(existing);
         }
         // create_plugin 在锁外执行(可能较重),随后双检插入,并发构建时先创建者胜
         let plugin = create_plugin(def)?;
@@ -99,10 +112,10 @@ impl PluginInstanceCache {
     }
 }
 
-/// 生成插件实例缓存的唯一标识键 (scope:name:args)
-pub fn plugin_cache_key(scope: &str, def: &PluginDefinition) -> String {
+/// 生成带作用域内序号的插件实例缓存唯一标识键 (`scope:name:#ordinal:args`)，防止同作用域同名多插件串台。
+pub fn plugin_cache_key_at(scope: &str, ordinal: usize, def: &PluginDefinition) -> String {
     format!(
-        "{scope}:{}:{}",
+        "{scope}:{}:#{ordinal}:{}",
         def.name,
         def.args
             .as_ref()
@@ -117,12 +130,12 @@ pub fn collect_active_plugin_keys(
     route_registry: &RouteRegistry<CompiledRoute>,
 ) -> HashSet<String> {
     let mut keys = HashSet::new();
-    for def in global_plugins {
-        keys.insert(plugin_cache_key("global", def));
+    for (idx, def) in global_plugins.iter().enumerate() {
+        keys.insert(plugin_cache_key_at("global", idx, def));
     }
     for (route_id, entry) in route_registry.entries() {
-        for def in &entry.route.plugins {
-            keys.insert(plugin_cache_key(route_id, def));
+        for (idx, def) in entry.route.plugins.iter().enumerate() {
+            keys.insert(plugin_cache_key_at(route_id, idx, def));
         }
     }
     keys
@@ -134,13 +147,65 @@ fn resolve_global_plugin_list(
     instance_cache: &PluginInstanceCache,
 ) -> Result<Vec<(Arc<dyn GatewayPlugin>, i32)>> {
     let mut list = Vec::with_capacity(global_plugins.len());
-    for def in global_plugins {
+    for (idx, def) in global_plugins.iter().enumerate() {
         let plugin = instance_cache
-            .get_or_create("global", def)
+            .get_or_create("global", idx, def)
             .with_context(|| format!("全局插件 [name={}] 构建失败", def.name))?;
         list.push((plugin, def.order));
     }
     Ok(list)
+}
+
+/// 编译期预解析 `UpstreamTarget::Direct` 为强类型结构，消除热路径 IPv6/端口解析与 `format!`。
+pub(crate) fn preparse_direct_target(route: &galax_router::Route) -> Option<CompiledDirectTarget> {
+    let UpstreamTarget::Direct { host, is_tls, .. } = &route.target else {
+        return None;
+    };
+    let default_port: u16 = if *is_tls { 443 } else { 80 };
+    if let Ok(addr) = host.parse::<std::net::SocketAddr>() {
+        return Some(CompiledDirectTarget::SocketAddr(addr));
+    }
+    let parsed = if host.starts_with('[') {
+        if let Some((inner, p)) = host.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            if inner.parse::<std::net::Ipv6Addr>().is_err() {
+                return Some(CompiledDirectTarget::Invalid(
+                    proxy_err::INVALID_IPV6_LITERAL,
+                ));
+            }
+            if p.is_empty() {
+                (inner, default_port)
+            } else if let Some(port_str) = p.strip_prefix(':') {
+                match port_str.parse::<u16>() {
+                    Ok(port) => (inner, port),
+                    Err(_) => return Some(CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT)),
+                }
+            } else {
+                return Some(CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT));
+            }
+        } else {
+            return Some(CompiledDirectTarget::Invalid(
+                proxy_err::INVALID_IPV6_LITERAL,
+            ));
+        }
+    } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(CompiledDirectTarget::Invalid(
+            proxy_err::INVALID_IPV6_LITERAL,
+        ));
+    } else {
+        match host.rsplit_once(':') {
+            Some((d, p)) => match p.parse::<u16>() {
+                Ok(port) => (d, port),
+                Err(_) => return Some(CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT)),
+            },
+            None => (host.as_str(), default_port),
+        }
+    };
+    let (domain, port) = parsed;
+    Some(CompiledDirectTarget::Domain {
+        domain: Arc::from(domain),
+        port,
+        cache_key: Arc::from(format!("{domain}:{port}")),
+    })
 }
 
 /// 解析路由对应的预就绪负载均衡器句柄（冷路径一次绑定，热路径零查表）。
@@ -168,7 +233,7 @@ pub(crate) fn build_compiled_route_registry(
     let explicit_routes = collect_explicit_routes(base);
     let mut global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>> = None;
 
-    RouteRegistry::with_payload(explicit_routes, |route| {
+    let build_compiled = |route: &Arc<galax_router::Route>| -> Result<CompiledRoute> {
         let plugins = if global_plugins_unchanged
             && let Some(prev_reg) = prev
             && let Some(old_entry) = prev_reg.entries().get(&route.id)
@@ -185,9 +250,9 @@ pub(crate) fn build_compiled_route_registry(
                 }
             };
             let mut merged_list = global_list.clone();
-            for def in &route.plugins {
+            for (idx, def) in route.plugins.iter().enumerate() {
                 let plugin = instance_cache
-                    .get_or_create(&route.id, def)
+                    .get_or_create(&route.id, idx, def)
                     .with_context(|| {
                         format!("路由 [id={}] 插件 [name={}] 构建失败", route.id, def.name)
                     })?;
@@ -207,8 +272,39 @@ pub(crate) fn build_compiled_route_registry(
             peer_policy,
             lb: resolve_compiled_lb(route, lb_registry),
             route_label: Arc::from(route.id.as_str()),
+            direct_target: preparse_direct_target(route),
         })
-    })
+    };
+
+    if global_plugins_unchanged && let Some(prev_reg) = prev {
+        let mut new_ids = HashSet::with_capacity(explicit_routes.len());
+        let mut upserts = Vec::new();
+        for def in explicit_routes {
+            new_ids.insert(def.id.clone());
+            let unchanged = prev_reg.entries().get(&def.id).is_some_and(|old| {
+                let r = &old.route;
+                r.uri == def.uri
+                    && r.order == def.order
+                    && r.predicates == def.predicates
+                    && r.plugins == def.plugins
+                    && r.strip_prefix == def.strip_prefix
+                    && r.strip_index == def.strip_index
+                    && r.timeout == def.timeout
+            });
+            if !unchanged {
+                upserts.push(def);
+            }
+        }
+        let removals: Vec<String> = prev_reg
+            .entries()
+            .keys()
+            .filter(|id| !new_ids.contains(*id))
+            .cloned()
+            .collect();
+        return prev_reg.apply_route_changes_with(upserts, &removals, build_compiled);
+    }
+
+    RouteRegistry::with_payload(explicit_routes, build_compiled)
 }
 
 /// 收集显式路由（base.routes + MCP 路由），不再混入自动发现兜底路由。
@@ -289,12 +385,13 @@ pub(crate) fn build_dynamic_routes(
         dynamic_routes.insert(
             svc.clone(),
             Arc::new(RouteEntry {
-                route,
+                route: route.clone(),
                 data: CompiledRoute {
                     plugins: global_plugin_chain.clone(),
                     peer_policy,
                     lb,
                     route_label,
+                    direct_target: preparse_direct_target(&route),
                 },
             }),
         );
@@ -308,9 +405,9 @@ pub(crate) fn build_global_plugin_chain(
     instance_cache: &PluginInstanceCache,
 ) -> Result<PluginChain> {
     let mut list = Vec::with_capacity(global_plugins.len());
-    for def in global_plugins {
+    for (idx, def) in global_plugins.iter().enumerate() {
         let plugin = instance_cache
-            .get_or_create("global", def)
+            .get_or_create("global", idx, def)
             .with_context(|| format!("全局插件 [name={}] 构建失败", def.name))?;
         list.push((plugin, def.order));
     }

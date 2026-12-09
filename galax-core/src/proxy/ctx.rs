@@ -3,40 +3,92 @@ use std::sync::Arc;
 use galax_common::ServiceInstance;
 use galax_lb::{InFlightGuard, ServiceLoadBalancer};
 use galax_plugin::{CompiledPluginPipeline, PluginCtx};
-use galax_router::Route;
+use galax_router::{Route, RouteEntry};
 
+use crate::engine::CompiledRoute;
 use crate::mcp::McpCtx;
 use crate::proxy::timeout::PrecomputedPeerPolicy;
 
-/// 网关核心数据面代理上下文（实现 Pingora `ProxyHttp::CTX`）。
-///
-/// 将引擎私有的路由对象、强类型 LB 连接守卫、重试避让列表、MCP 控制面上下文
-/// 与透传给插件流水线的轻量 [`PluginCtx`] 彻底分离，消除跨层耦合。
+/// 网关代理冷路径扩展状态（仅在连接重试或 MCP 协议请求时按需堆分配，减小热路径 `ProxyCtx` 体积）。
 #[derive(Default)]
-pub struct ProxyCtx {
-    /// 透传给插件流水线的精简请求上下文
-    pub plugin: PluginCtx,
-    /// 匹配到的运行时路由定义
-    pub matched_route: Option<Arc<Route>>,
-    /// 预编译的按阶段分桶插件流水线
-    pub plugins: Option<Arc<CompiledPluginPipeline>>,
-    /// 编译期预计算的 Peer 策略（ALPN + 四级超时 + TCP Keepalive）
-    pub peer_policy: Option<PrecomputedPeerPolicy>,
-    /// 编译期预绑定的负载均衡器句柄（热路径零注册表查表）
-    pub compiled_lb: Option<Arc<ServiceLoadBalancer>>,
-    /// 强类型在途连接数 RAII 守卫：随重试替换或上下文析构自动归还 `active_conns`
-    in_flight_guard: Option<InFlightGuard>,
+pub struct ColdCtx {
     /// 本请求内连接失败并已记录避让的实例 ID 列表
     pub failed_instances: Vec<String>,
-    /// 上游建连阶段自动重试次数
-    pub upstream_retry_count: u8,
-    /// 上游连接是否来自连接池复用
-    pub upstream_reused: Option<bool>,
     /// MCP 控制面/数据面请求状态
     pub mcp_ctx: Option<McpCtx>,
 }
 
+/// 网关核心数据面代理上下文（实现 Pingora `ProxyHttp::CTX`）。
+///
+/// 通过单字段 `matched_entry: Option<Arc<RouteEntry<CompiledRoute>>>` 统一持有路由定义、
+/// 编译期插件流水线、Peer 策略与 LB 句柄，将每次请求的 5 次 `Arc::clone` 合并为 1 次，
+/// 并支持通过字段拆分借用彻底消除各生命周期阶段的 `plugins.clone()`。
+#[derive(Default)]
+pub struct ProxyCtx {
+    /// 透传给插件流水线的精简请求上下文
+    pub plugin: PluginCtx,
+    /// 匹配到的编译期路由节点（单次 Arc 持有 Route + Plugins + PeerPolicy + LB + DirectTarget）
+    pub matched_entry: Option<Arc<RouteEntry<CompiledRoute>>>,
+    /// 强类型在途连接数 RAII 守卫：随重试替换或上下文析构自动归还 `active_conns`
+    in_flight_guard: Option<InFlightGuard>,
+    /// 上游建连阶段自动重试次数
+    pub upstream_retry_count: u8,
+    /// 上游连接是否来自连接池复用
+    pub upstream_reused: Option<bool>,
+    /// 冷路径/MCP 按需扩展上下文
+    cold: Option<Box<ColdCtx>>,
+}
+
 impl ProxyCtx {
+    #[inline]
+    pub fn route(&self) -> Option<&Arc<Route>> {
+        self.matched_entry.as_ref().map(|e| &e.route)
+    }
+
+    #[inline]
+    pub fn plugins(&self) -> Option<&Arc<CompiledPluginPipeline>> {
+        self.matched_entry.as_ref().map(|e| &e.data.plugins)
+    }
+
+    #[inline]
+    pub fn peer_policy(&self) -> Option<&PrecomputedPeerPolicy> {
+        self.matched_entry.as_ref().map(|e| &e.data.peer_policy)
+    }
+
+    #[inline]
+    pub fn compiled_lb(&self) -> Option<&Arc<ServiceLoadBalancer>> {
+        self.matched_entry.as_ref().and_then(|e| e.data.lb.as_ref())
+    }
+
+    #[inline]
+    pub fn failed_instances(&self) -> &[String] {
+        self.cold
+            .as_deref()
+            .map(|c| c.failed_instances.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn push_failed_instance(&mut self, id: String) {
+        self.cold
+            .get_or_insert_with(Default::default)
+            .failed_instances
+            .push(id);
+    }
+
+    #[inline]
+    pub fn mcp_ctx(&self) -> Option<&McpCtx> {
+        self.cold.as_deref().and_then(|c| c.mcp_ctx.as_ref())
+    }
+
+    #[inline]
+    pub fn mcp_ctx_mut(&mut self) -> Option<&mut McpCtx> {
+        self.cold.as_deref_mut().and_then(|c| c.mcp_ctx.as_mut())
+    }
+
+    pub fn set_mcp_ctx(&mut self, state: McpCtx) {
+        self.cold.get_or_insert_with(Default::default).mcp_ctx = Some(state);
+    }
+
     /// 绑定当前请求选中的目标物理实例与可选在途连接守卫。
     ///
     /// 若此前已绑定旧实例（例如重试切换节点），旧守卫会在替换瞬间自动析构并归还计数。
@@ -57,9 +109,9 @@ impl ProxyCtx {
     /// 返回当前请求的路由 ID，未匹配路由时返回 `"unmatched"`。
     #[inline]
     pub fn route_id(&self) -> &str {
-        self.matched_route
+        self.matched_entry
             .as_ref()
-            .map(|r| r.id.as_str())
+            .map(|e| e.data.route_label.as_ref())
             .unwrap_or("unmatched")
     }
 }

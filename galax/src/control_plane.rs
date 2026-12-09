@@ -111,17 +111,53 @@ impl Service for ControlPlaneService {
             run_startup_config_watch_loop(gw_sc, sc_path, init_timeout, init_log_level).await;
         });
 
-        // 3. 监听 Pingora 优雅停机信号，广播取消、销毁发现源并等待全部控制面任务收敛退出
-        let _ = shutdown.changed().await;
-        log::info!("控制面服务收到优雅停机信号，正在通知所有后台任务退出...");
-        self.gateway.shutdown();
-        while let Some(res) = tasks.join_next().await {
-            if let Err(e) = res {
-                log::warn!("控制面后台任务退出异常: {:?}", e);
+        // 3. 运行期同步监控后台协程退出/panic，收到优雅停机信号后带超时收口
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    break;
+                }
+                res = tasks.join_next() => {
+                    match res {
+                        Some(Ok(())) => {
+                            log::error!("控制面后台任务在未收到停机信号前意外退出");
+                        }
+                        Some(Err(e)) if e.is_panic() => {
+                            log::error!("控制面关键后台任务发生 panic: {:?}", e);
+                        }
+                        Some(Err(e)) => {
+                            log::error!("控制面后台任务异常中止: {:?}", e);
+                        }
+                        None => {
+                            log::error!("所有控制面后台任务均已提前退出");
+                            break;
+                        }
+                    }
+                }
             }
         }
-        if let Err(e) = self.gateway.control.discovery.dispose().await {
-            log::warn!("服务发现客户端停机销毁失败: {:?}", e);
+
+        log::info!("控制面服务收到优雅停机信号，正在通知所有后台任务退出...");
+        self.gateway.shutdown();
+        let drain_result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(res) = tasks.join_next().await {
+                if let Err(e) = res {
+                    log::warn!("控制面后台任务退出异常: {:?}", e);
+                }
+            }
+        })
+        .await;
+        if drain_result.is_err() {
+            log::warn!("控制面后台任务优雅停机超时（10s），强制中止剩余任务");
+            tasks.abort_all();
+        }
+        if let Err(e) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.gateway.control.discovery.dispose(),
+        )
+        .await
+        {
+            log::warn!("服务发现客户端停机销毁超时或失败: {:?}", e);
         }
         log::info!("统一控制面后台服务已完全退出");
     }
@@ -239,7 +275,7 @@ async fn run_startup_config_watch_loop(
                 };
 
                 if new_cfg.timeout != current_timeout {
-                    gateway.update_global_timeouts(&new_cfg.timeout);
+                    gateway.update_global_timeouts(&new_cfg.timeout).await;
                     current_timeout = new_cfg.timeout;
                     log::info!("已热更新全局默认超时基线（timeout）");
                 }

@@ -89,11 +89,18 @@ fn test_build_template_rejects_zero_window() {
 #[test]
 fn test_evict_idle_rate_limited() {
     let plugin = RateLimitPlugin {
-        template: Arc::new(TokenBucketLimiter::new(10, 1.0)),
-        key_spec: None,
-        rejected_status: 429,
-        rejected_message: bytes::Bytes::from_static(b"x"),
+        runtime: ArcSwap::new(Arc::new(RateLimitRuntimeConfig {
+            template: Arc::new(TokenBucketLimiter::new(10, 1.0)),
+            algorithm_spec: AlgorithmSpec::TokenBucket {
+                capacity: 10,
+                refill_rate: 1,
+            },
+            key_spec: None,
+            rejected_status: 429,
+            rejected_message: bytes::Bytes::from_static(b"x"),
+        })),
         entries: DashMap::new(),
+        entry_count: AtomicUsize::new(0),
         last_evict: parking_lot::Mutex::new(None),
     };
     let base = Instant::now();
@@ -104,10 +111,11 @@ fn test_evict_idle_rate_limited() {
     plugin.entries.insert(
         "a".to_string(),
         Entry {
-            limiter: plugin.template.new_instance(),
+            limiter: plugin.runtime.load().template.new_instance(),
             last_access: idle_ts,
         },
     );
+    plugin.entry_count.store(1, Ordering::Relaxed);
     plugin.evict_idle(now);
     assert!(plugin.entries.is_empty(), "首次清理应移除超时条目");
 
@@ -115,7 +123,7 @@ fn test_evict_idle_rate_limited() {
     plugin.entries.insert(
         "b".to_string(),
         Entry {
-            limiter: plugin.template.new_instance(),
+            limiter: plugin.runtime.load().template.new_instance(),
             last_access: idle_ts,
         },
     );

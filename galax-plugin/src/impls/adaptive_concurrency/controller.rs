@@ -1,4 +1,6 @@
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -62,7 +64,7 @@ struct SampleWindow {
 
 /// 自适应并发控制器：基于 BBR 延迟梯度与 CPU 水位动态伸缩并发窗口
 pub struct AdaptiveController {
-    config: ControllerConfig,
+    config: ArcSwap<ControllerConfig>,
     /// 当前在途请求数
     current_concurrency: AtomicUsize,
     /// 当前动态计算出的并发上限
@@ -88,7 +90,7 @@ impl AdaptiveController {
             // 初始最小 RTT 设为 10ms (10,000,000ns)
             min_rtt_nanos: AtomicU64::new(10_000_000),
             cpu_usage_scaled: AtomicU32::new(0),
-            config,
+            config: ArcSwap::new(Arc::new(config)),
             sample_window: Mutex::new(SampleWindow {
                 total_rtt_nanos: 0,
                 count: 0,
@@ -96,6 +98,16 @@ impl AdaptiveController {
                 last_probe_time: now,
             }),
         }
+    }
+
+    /// 原位热更新控制器参数（保留已采样的 `min_rtt_nanos` 与动态并发窗口）。
+    pub fn reconfigure(&self, new_cfg: ControllerConfig) {
+        let clamped = self
+            .limit
+            .load(Ordering::Relaxed)
+            .clamp(new_cfg.min_concurrency, new_cfg.max_concurrency);
+        self.limit.store(clamped, Ordering::Relaxed);
+        self.config.store(Arc::new(new_cfg));
     }
 
     /// 获取当前在途并发数
@@ -128,10 +140,11 @@ impl AdaptiveController {
     ///
     /// 返回 Ok(()) 表示通过；Err(reason) 表示因过载或并发超限被拒绝
     pub fn try_acquire(&self, priority: RequestPriority) -> Result<(), &'static str> {
+        let cfg = self.config.load();
         let current_cpu = self.cpu_usage();
 
         // 1. 硬件 CPU 过载检查
-        if let Some(threshold) = self.config.cpu_threshold {
+        if let Some(threshold) = cfg.cpu_threshold {
             if current_cpu >= threshold + 10.0 {
                 // 严重过载：仅允许 High 优先级核心流量
                 if priority < RequestPriority::High {
@@ -154,7 +167,7 @@ impl AdaptiveController {
             RequestPriority::Medium => max_allowed,
             RequestPriority::Low => ((max_allowed as f64) * 0.8).floor() as usize,
         }
-        .clamp(self.config.min_concurrency, self.config.max_concurrency);
+        .clamp(cfg.min_concurrency, cfg.max_concurrency);
 
         loop {
             let curr = self.current_concurrency.load(Ordering::SeqCst);
@@ -174,8 +187,9 @@ impl AdaptiveController {
 
     /// 释放并发槽位并上报本次请求的 RTT 耗时
     pub fn release_and_record(&self, rtt: Duration) {
+        let cfg = self.config.load();
         // 安全递减并发在途计数
-        galax_common::atomic_saturating_dec(&self.current_concurrency, Ordering::SeqCst);
+        galax_common::atomic_saturating_dec(&self.current_concurrency, Ordering::Relaxed);
 
         let rtt_nanos = rtt.as_nanos().min(u64::MAX as u128) as u64;
         let now = Instant::now();
@@ -187,7 +201,7 @@ impl AdaptiveController {
 
         // 检查 min_rtt 探测周期
         let in_probe = if let Some(probe_start) = window.probe_start {
-            if now.duration_since(probe_start) >= self.config.min_rtt_probe_duration {
+            if now.duration_since(probe_start) >= cfg.min_rtt_probe_duration {
                 // 探测期结束
                 window.probe_start = None;
                 window.last_probe_time = now;
@@ -195,7 +209,7 @@ impl AdaptiveController {
             } else {
                 true
             }
-        } else if now.duration_since(window.last_probe_time) >= self.config.min_rtt_probe_interval {
+        } else if now.duration_since(window.last_probe_time) >= cfg.min_rtt_probe_interval {
             // 触发进入新的探测期
             window.probe_start = Some(now);
             // 探测开始时重置 min_rtt 为当前值
@@ -220,7 +234,7 @@ impl AdaptiveController {
         }
 
         // 当采样请求数达到窗口大小时，执行梯度计算调整并发限额
-        if window.count >= self.config.sample_window_requests {
+        if window.count >= cfg.sample_window_requests {
             let sample_rtt_nanos = window.total_rtt_nanos / (window.count as u64);
             let min_rtt_nanos = self.min_rtt_nanos.load(Ordering::Relaxed).max(1);
 
@@ -230,14 +244,14 @@ impl AdaptiveController {
 
             let new_limit = if gradient >= 1.0 {
                 // 延迟极低或无排队：平滑扩容
-                current_limit + self.config.headroom
+                current_limit + cfg.headroom
             } else {
                 // 排队加剧：按梯度比例快速缩容
-                (current_limit * gradient).max(self.config.min_concurrency as f64)
+                (current_limit * gradient).max(cfg.min_concurrency as f64)
             };
 
-            let clamped_limit = (new_limit.round() as usize)
-                .clamp(self.config.min_concurrency, self.config.max_concurrency);
+            let clamped_limit =
+                (new_limit.round() as usize).clamp(cfg.min_concurrency, cfg.max_concurrency);
 
             self.limit.store(clamped_limit, Ordering::Relaxed);
 
