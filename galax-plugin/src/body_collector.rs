@@ -22,7 +22,7 @@ pub enum BufferResult {
 /// 2. **内存有界防护（DoS Prevention）**：在追加每个分块前执行边界检查，一旦累积字节超过 `max_size` 立即返回 `BufferResult::Exceeded`，
 ///    从根源上杜绝恶意构造的大 Payload 撑爆网关内存引发 OOM；
 /// 3. **安全交付与重放**：到达 `end_of_stream` 时无缝移交完整的 `Bytes`，插件校验或转换通过后可一次性写回 `*body = Some(...)`。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BodyBufferCollector {
     buffer: Vec<u8>,
     max_size: usize,
@@ -80,7 +80,13 @@ impl BodyBufferCollector {
                         limit: self.max_size,
                     }
                 }
-                Some(chunk) => BufferResult::Completed(chunk),
+                Some(chunk) => {
+                    if !BodyMemoryBudget::try_reserve(chunk.len()) {
+                        return BufferResult::BudgetExhausted;
+                    }
+                    self.reserved_bytes = chunk.len();
+                    BufferResult::Completed(chunk)
+                }
                 None => BufferResult::Completed(Bytes::new()),
             };
         }
@@ -111,7 +117,13 @@ impl BodyBufferCollector {
                         limit: self.max_size,
                     }
                 }
-                Some(chunk) => BufferResult::Completed(chunk.clone()),
+                Some(chunk) => {
+                    if !BodyMemoryBudget::try_reserve(chunk.len()) {
+                        return BufferResult::BudgetExhausted;
+                    }
+                    self.reserved_bytes = chunk.len();
+                    BufferResult::Completed(chunk.clone())
+                }
                 None => BufferResult::Completed(Bytes::new()),
             };
         }
@@ -150,10 +162,8 @@ impl BodyBufferCollector {
         }
 
         if end_of_stream {
-            if self.reserved_bytes > 0 {
-                BodyMemoryBudget::release(self.reserved_bytes);
-                self.reserved_bytes = 0;
-            }
+            // 配额保持在收集器中直到请求上下文析构或显式 reset；此时返回的 Bytes
+            // 可能仍在响应/请求链路上存活，提前归还会让全局预算失真。
             BufferResult::Completed(Bytes::from(std::mem::take(&mut self.buffer)))
         } else {
             BufferResult::Buffering
@@ -280,5 +290,40 @@ mod tests {
             _ => panic!("预期返回 Completed"),
         }
         assert!(tap_body.is_some());
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn completed_multi_chunk_keeps_budget_until_collector_drop() {
+        let mut collector = BodyBufferCollector::new(1024);
+        let mut first = Some(Bytes::from_static(b"hello"));
+        assert_eq!(
+            collector.collect_chunk(&mut first, false),
+            BufferResult::Buffering
+        );
+        let mut second = Some(Bytes::from_static(b"world"));
+        assert!(matches!(
+            collector.collect_chunk(&mut second, true),
+            BufferResult::Completed(_)
+        ));
+        assert_eq!(
+            collector.reserved_bytes, 10,
+            "Completed 后必须保留配额，直到收集器生命周期结束"
+        );
+    }
+
+    #[test]
+    fn single_chunk_passthrough_reserves_global_budget() {
+        let mut collector = BodyBufferCollector::new(1024);
+        let mut chunk = Some(Bytes::from_static(b"single-packet"));
+        assert!(matches!(
+            collector.collect_chunk(&mut chunk, true),
+            BufferResult::Completed(_)
+        ));
+        assert_eq!(collector.reserved_bytes, 13);
     }
 }
