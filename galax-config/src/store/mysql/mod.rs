@@ -95,7 +95,7 @@ fn decode_snapshot(json_str: &str) -> Result<DynamicConfig> {
     for src in &mut cfg.discovery_sources {
         src.ensure_id();
     }
-    crate::store::validate_dynamic_config(&cfg)?;
+    crate::store::validate_dynamic_config(&mut cfg)?;
     Ok(cfg)
 }
 
@@ -340,7 +340,7 @@ impl ConfigStore for MysqlConfigStore {
 
         // 直接透传闭包及全量校验返回的原始 StoreError，绝不以字符串化覆盖错误类型
         modify(&mut config)?;
-        crate::store::validate_dynamic_config(&config)?;
+        crate::store::validate_dynamic_config(&mut config)?;
 
         let json = serde_json::to_string(&config).context("序列化 MySQL 配置快照 JSON 失败")?;
         *self.initial_cache.lock() = None;

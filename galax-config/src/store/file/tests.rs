@@ -281,7 +281,7 @@ async fn test_initial_cache_invalidated_by_external_change() {
 }
 
 #[tokio::test]
-async fn test_mcp_global_change_full_reload() {
+async fn test_mcp_global_change_is_selective() {
     let (_path, store) = setup(
         "mcp-global",
         "routes: []\nglobal_plugins: []\nservices: {}\n",
@@ -297,7 +297,8 @@ async fn test_mcp_global_change_full_reload() {
         .expect("modify_all 应成功");
 
     let notif = recv_notif(&mut rx).await;
-    assert!(notif.mask.contains(ChangeMask::FULL_RELOAD));
+    assert!(notif.mask.contains(ChangeMask::MCP));
+    assert!(!notif.mask.contains(ChangeMask::FULL_RELOAD));
     assert_eq!(notif.config.mcp.path_prefix, "/custom-prefix");
 }
 

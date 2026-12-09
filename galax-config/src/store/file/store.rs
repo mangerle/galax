@@ -155,7 +155,7 @@ impl ConfigStore for FileConfigStore {
             .context("读取配置任务 join 失败")??;
         // 保留原始 StoreError（Conflict / NotFound / Validation）以便上层精准映射 HTTP 状态码
         modify(&mut config)?;
-        crate::store::validate_dynamic_config(&config)?;
+        crate::store::validate_dynamic_config(&mut config)?;
         let path = self.path.clone();
         let cache = self.initial_cache.clone();
         tokio::task::spawn_blocking(move || -> Result<DynamicConfig> {

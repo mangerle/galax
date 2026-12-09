@@ -20,7 +20,13 @@ pub fn map_validation_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// 在持久化边界执行动态配置语义校验，并统一映射为 [`StoreError::Validation`]。
-pub fn validate_dynamic_config(config: &DynamicConfig) -> Result<()> {
+/// 在持久化边界规范化并校验动态配置。
+///
+/// 发现源缺失 ID 时先生成稳定兜底 ID，再执行全量语义校验；所有后端写路径共用
+/// 该入口，避免控制台新增发现源后因 ID 缺失而出现后端行为分叉。
+pub fn validate_dynamic_config(config: &mut DynamicConfig) -> Result<()> {
+    for source in &mut config.discovery_sources {
+        source.ensure_id();
+    }
     config.validate().map_err(map_validation_error)
 }

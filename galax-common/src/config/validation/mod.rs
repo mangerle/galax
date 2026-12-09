@@ -114,8 +114,12 @@ fn validate_domains(domains: &[DomainConfig], cert_ids: &HashSet<&String>) -> Re
     let mut seen = HashSet::with_capacity(domains.len());
     for d in domains {
         validate_domain_entity(d)?;
-        if !seen.insert(&d.host) {
-            return Err(validation_err(format!("域名 host 重复: {}", d.host)));
+        let normalized = d.host.trim().to_ascii_lowercase();
+        if !seen.insert(normalized) {
+            return Err(validation_err(format!(
+                "域名 host 重复(大小写不敏感): {}",
+                d.host
+            )));
         }
         if let Some(cert_id) = &d.certificate_id
             && !cert_ids.contains(cert_id)

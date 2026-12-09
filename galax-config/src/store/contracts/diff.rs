@@ -15,9 +15,7 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> (ChangeMask, D
     let mut mask = ChangeMask::EMPTY;
     let mut discovery = DiscoveryDiff::default();
 
-    if prev.mcp != new.mcp {
-        mask |= ChangeMask::FULL_RELOAD | ChangeMask::MCP;
-    } else if prev.mcp_services != new.mcp_services {
+    if prev.mcp != new.mcp || prev.mcp_services != new.mcp_services {
         mask |= ChangeMask::MCP;
     }
 

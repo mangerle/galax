@@ -97,13 +97,13 @@ fn test_diff_global_plugins_order_change_detected() {
 }
 
 #[test]
-fn test_diff_mcp_global_change_sets_full_reload() {
+fn test_diff_mcp_global_change_is_selective() {
     let prev = DynamicConfig::default();
     let mut new = prev.clone();
     new.mcp.path_prefix = "/custom-mcp".to_string();
     let (mask, _) = diff_configs(&prev, &new);
-    assert!(mask.contains(ChangeMask::FULL_RELOAD));
-    assert!(mask.contains(ChangeMask::MCP));
+    assert_eq!(mask, ChangeMask::MCP);
+    assert!(!mask.contains(ChangeMask::FULL_RELOAD));
 }
 
 #[test]

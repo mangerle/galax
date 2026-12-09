@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::config::ConfigValidationError;
-use crate::config::models::{McpServiceConfig, OpenapiConfig, OpenapiLocation};
+use crate::config::models::{HttpsMode, McpServiceConfig, OpenapiConfig, OpenapiLocation};
 use crate::plugin::PluginDefinition;
 use crate::predicates::Predicates;
 use crate::route::RouteDefinition;
@@ -158,4 +158,25 @@ fn test_lb_policy_deserializes_aliases_and_empty_default() {
         LbPolicy::RoundRobin
     );
     assert!(serde_json::from_str::<LbPolicy>(r#""unknown_algo""#).is_err());
+}
+
+#[test]
+fn test_domain_uniqueness_is_ascii_case_insensitive() {
+    let cfg = DynamicConfig {
+        domains: vec![
+            DomainConfig {
+                host: "API.Example.com".to_string(),
+                certificate_id: None,
+                https_mode: HttpsMode::Off,
+            },
+            DomainConfig {
+                host: "api.example.COM".to_string(),
+                certificate_id: None,
+                https_mode: HttpsMode::Off,
+            },
+        ],
+        ..Default::default()
+    };
+    let err = cfg.validate().expect_err("大小写不同的同一域名应判定重复");
+    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
 }
