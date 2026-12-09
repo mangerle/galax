@@ -59,8 +59,17 @@ pub async fn create_domain(
         https_mode,
     };
 
-    // 行级 upsert:在写锁/单表事务内原子校验关联证书存在性并写入域名
-    let result = state.config_store.upsert_domain(domain).await.map(|_| ());
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if let Some(pos) = config.domains.iter().position(|d| d.host == domain.host) {
+                config.domains[pos] = domain;
+            } else {
+                config.domains.push(domain);
+            }
+            Ok(())
+        }))
+        .await;
 
     match result {
         Ok(_) => {
@@ -77,7 +86,15 @@ pub async fn delete_domain(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> impl IntoResponse {
-    match state.config_store.delete_domain(&name).await {
+    let name_for_modify = name.clone();
+    match state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            config.domains.retain(|d| d.host != name_for_modify);
+            Ok(())
+        }))
+        .await
+    {
         Ok(()) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
             state.invalidate_config_cache();

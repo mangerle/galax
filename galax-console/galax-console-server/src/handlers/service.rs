@@ -174,9 +174,13 @@ pub async fn update_service_config(
         timeout: payload.timeout.clone(),
     };
 
+    let svc_key = service_name.clone();
     match state
         .config_store
-        .upsert_service(service_name.clone(), service)
+        .modify_all(Box::new(move |config| {
+            config.services.insert(svc_key, service);
+            Ok(())
+        }))
         .await
     {
         Ok(_) => {

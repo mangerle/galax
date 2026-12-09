@@ -142,7 +142,23 @@ pub async fn create_discovery_source(
     if let Err(e) = galax_common::validate_discovery_source_entity(&payload) {
         return bad_request(e.to_string());
     }
-    let result = state.config_store.create_discovery_source(payload).await;
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if config
+                .discovery_sources
+                .iter()
+                .any(|s| s.id() == payload.id())
+            {
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "发现源 ID [{}] 已存在",
+                    payload.id()
+                )));
+            }
+            config.discovery_sources.push(payload);
+            Ok(())
+        }))
+        .await;
     match result {
         Ok(()) => {
             // 配置快照缓存失效:写入成功,下一次读立即可见
@@ -217,7 +233,19 @@ pub async fn delete_discovery_source(
     let source_id_for_log = source_id.clone();
     let result = state
         .config_store
-        .delete_discovery_source_strict(&source_id)
+        .modify_all(Box::new(move |config| {
+            let before = config.discovery_sources.len();
+            config
+                .discovery_sources
+                .retain(|s| s.id() != source_id.as_str());
+            if config.discovery_sources.len() == before {
+                anyhow::bail!(StoreError::NotFound(format!(
+                    "未找到要删除的发现源: {}",
+                    source_id
+                )));
+            }
+            Ok(())
+        }))
         .await;
     match result {
         Ok(()) => {

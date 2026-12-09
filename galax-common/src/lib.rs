@@ -27,7 +27,10 @@ pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec, matches_wildcard_suffix};
 pub use route::RouteDefinition;
 pub use service::{HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig};
-pub use store::{ConfigEvent, ConfigModify, ConfigStore, RouteModify, StoreError, diff_configs};
+pub use store::{
+    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, StoreError,
+    diff_configs,
+};
 pub use timeout::{TcpKeepaliveConfig, TimeoutConfig};
 pub use upstream::{UpstreamProtocol, UpstreamTarget};
 

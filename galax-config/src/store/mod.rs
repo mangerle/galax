@@ -8,7 +8,7 @@ pub use nacos::NacosConfigStore;
 
 use crate::startup::DynamicConfigSpec;
 pub use galax_common::store::{
-    ConfigEvent, ConfigModify, ConfigNotification, ConfigStore, RouteModify, diff_configs,
+    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, diff_configs,
 };
 use std::sync::Arc;
 

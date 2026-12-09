@@ -1,15 +1,17 @@
-use crate::dynamic::DynamicConfig;
-use crate::store::file::store::FileConfigStore;
-use anyhow::{Context, Result};
-use galax_common::store::{ConfigEvent, ConfigNotification, diff_configs};
-use notify::RecursiveMode;
-use notify_debouncer_mini::new_debouncer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
+
+use anyhow::{Context, Result};
+use notify::RecursiveMode;
+use notify_debouncer_mini::new_debouncer;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+
+use crate::dynamic::DynamicConfig;
+use crate::store::file::store::FileConfigStore;
+use galax_common::store::{ChangeMask, ConfigNotification, DiscoveryDiff, diff_configs};
 
 /// 计算用于挂载 inotify 监听的有效父目录。
 pub(crate) fn effective_parent(path: &Path) -> PathBuf {
@@ -19,37 +21,45 @@ pub(crate) fn effective_parent(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 启动文件监听线程(构造时调用一次)，返回初始配置缓存与线程停止句柄。
+/// 判断防抖事件集合是否可能影响目标配置文件（含原子替换时的临时文件名）。
+fn touches_target(events: &[notify_debouncer_mini::DebouncedEvent], target_path: &Path) -> bool {
+    if events.is_empty() {
+        return true;
+    }
+    let Some(target_name) = target_path.file_name() else {
+        return true;
+    };
+    let tmp_name = format!(".{}.tmp", target_name.to_string_lossy());
+    events.iter().any(|ev| {
+        ev.path
+            .file_name()
+            .is_some_and(|name| name == target_name || name.to_string_lossy() == tmp_name)
+    })
+}
+
+/// 启动文件监听线程(构造时调用一次)，返回线程停止句柄。
+///
+/// 初始缓存须由调用方在启动本线程**之前**完成读取与填充，避免线程先行清缓存后主线程回写旧值的竞态。
 pub(crate) fn spawn_watcher(
     path: PathBuf,
     event_tx: broadcast::Sender<ConfigNotification>,
     initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
+    initial_content: Option<String>,
+    initial_prev: Option<Arc<DynamicConfig>>,
     shutdown_token: CancellationToken,
-) -> Result<(Option<DynamicConfig>, std::thread::JoinHandle<()>)> {
+) -> Result<std::thread::JoinHandle<()>> {
     let parent = effective_parent(&path);
 
-    let (raw_tx, raw_rx) = std::sync::mpsc::channel();
-    let mut debouncer = new_debouncer(Duration::from_millis(300), raw_tx)
-        .map_err(|e| anyhow::anyhow!("构造文件监听 debouncer 失败: {:?}", e))?;
+    // 有界同步通道(容量 16):防止目录高频变动在消费侧阻塞时无限积压
+    let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel(16);
+    let mut debouncer = new_debouncer(Duration::from_millis(300), move |res| {
+        let _ = raw_tx.try_send(res);
+    })
+    .map_err(|e| anyhow::anyhow!("构造文件监听 debouncer 失败: {:?}", e))?;
     debouncer
         .watcher()
         .watch(&parent, RecursiveMode::NonRecursive)
         .map_err(|e| anyhow::anyhow!("监听单文件父目录 {:?} 失败: {:?}", parent, e))?;
-
-    let initial_content = FileConfigStore::read_content(&path).ok();
-    let (initial_prev, prev_reliable) = match initial_content.as_deref() {
-        Some(content) => match FileConfigStore::parse_content(content, &path) {
-            Ok(c) => (c, true),
-            Err(_) => (DynamicConfig::default(), false),
-        },
-        None => (DynamicConfig::default(), false),
-    };
-
-    let cache_to_return = if prev_reliable {
-        Some(initial_prev.clone())
-    } else {
-        None
-    };
 
     log::info!(
         "动态配置文件监听器已启动 [path={:?}, parent={:?}]",
@@ -61,10 +71,8 @@ pub(crate) fn spawn_watcher(
         .name("galax-cfg-watcher".into())
         .spawn(move || {
             let _debouncer = debouncer;
-
-            let mut prev: DynamicConfig = initial_prev;
-            let mut prev_reliable = prev_reliable;
-            let mut last_content: Option<String> = initial_content;
+            let mut prev = initial_prev;
+            let mut last_content = initial_content;
 
             loop {
                 if shutdown_token.is_cancelled() {
@@ -86,11 +94,9 @@ pub(crate) fn spawn_watcher(
                     Vec::new()
                 });
 
-                log::debug!(
-                    "检测到父目录 [parent={:?}] 发生变更，尝试重新扫描 (event paths: {:?})",
-                    parent,
-                    events.iter().map(|e| &e.path).collect::<Vec<_>>()
-                );
+                if !touches_target(&events, &path) {
+                    continue;
+                }
 
                 let content = match FileConfigStore::read_content(&path) {
                     Ok(c) => c,
@@ -100,7 +106,6 @@ pub(crate) fn spawn_watcher(
                     }
                 };
                 if last_content.as_deref() == Some(content.as_str()) {
-                    log::debug!("动态配置文件 [path={:?}] 内容未变化，跳过本次热重载", path);
                     continue;
                 }
 
@@ -109,24 +114,21 @@ pub(crate) fn spawn_watcher(
                 match FileConfigStore::parse_content(&content, &path) {
                     Ok(new) => {
                         last_content = Some(content);
-                        let events = if prev_reliable {
-                            diff_configs(&prev, &new)
-                        } else {
-                            prev_reliable = true;
-                            vec![ConfigEvent::FullReload(new.clone())]
-                        };
                         let new_arc = Arc::new(new);
-                        prev = (*new_arc).clone();
-                        if !events.is_empty() {
+                        let (mask, discovery) = match prev.as_ref() {
+                            Some(p) => diff_configs(p, &new_arc),
+                            None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
+                        };
+                        prev = Some(new_arc.clone());
+                        if !mask.is_empty() {
                             let _ = event_tx.send(ConfigNotification {
                                 config: new_arc,
-                                events,
+                                mask,
+                                discovery,
                             });
                         }
                     }
                     Err(e) => {
-                        // 无论解析成功与否均更新 last_content，避免配置文件损坏期间
-                        // 目录内其他文件变动事件反复触发对未变损坏内容的重复解析和错误日志刷屏。
                         last_content = Some(content);
                         log::error!("动态配置热重载扫描失败: {:?}", e);
                     }
@@ -137,5 +139,5 @@ pub(crate) fn spawn_watcher(
         })
         .context("启动配置文件监听线程失败")?;
 
-    Ok((cache_to_return, handle))
+    Ok(handle)
 }

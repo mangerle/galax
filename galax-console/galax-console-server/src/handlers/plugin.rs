@@ -127,13 +127,31 @@ pub async fn update_global_plugin(
         if let Err(e) = galax_plugin::factory::validate_plugin(&plugin_def) {
             return bad_request(format!("插件配置无效: {e:#}"));
         }
+        let name_for_modify = plugin_name.clone();
         state
             .config_store
-            .upsert_global_plugin(plugin_def)
+            .modify_all(Box::new(move |config| {
+                if let Some(pos) = config
+                    .global_plugins
+                    .iter()
+                    .position(|p| p.name == name_for_modify)
+                {
+                    config.global_plugins[pos] = plugin_def;
+                } else {
+                    config.global_plugins.push(plugin_def);
+                }
+                Ok(())
+            }))
             .await
-            .map(|_| ())
     } else {
-        state.config_store.delete_global_plugin(&plugin_name).await
+        let name_for_modify = plugin_name.clone();
+        state
+            .config_store
+            .modify_all(Box::new(move |config| {
+                config.global_plugins.retain(|p| p.name != name_for_modify);
+                Ok(())
+            }))
+            .await
     };
 
     match result {

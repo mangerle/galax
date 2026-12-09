@@ -1,7 +1,7 @@
-use super::store::FileConfigStore;
-use super::watcher::effective_parent;
+use super::*;
+use crate::store::file::watcher::effective_parent;
 use galax_common::RouteDefinition;
-use galax_common::store::{ConfigEvent, ConfigNotification, ConfigStore};
+use galax_common::store::{ChangeMask, ConfigNotification, ConfigStore, StoreError};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,54 +9,64 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("galax-cfg-test-{}-{}", tag, std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "galax_file_store_test_{}_{}",
+        tag,
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-fn setup(tag: &str, content: &str) -> (PathBuf, FileConfigStore) {
+fn setup(tag: &str, yaml: &str) -> (PathBuf, FileConfigStore) {
     let dir = temp_dir(tag);
     let path = dir.join("dynamic.yaml");
-    fs::write(&path, content).unwrap();
-    let store = FileConfigStore::new(&path).expect("构造应成功");
+    fs::write(&path, yaml).unwrap();
+    let store = FileConfigStore::new(&path).expect("FileConfigStore::new 应成功");
     (path, store)
 }
 
-async fn recv_events(rx: &mut broadcast::Receiver<ConfigNotification>) -> Vec<ConfigEvent> {
-    tokio::time::timeout(Duration::from_secs(3), rx.recv())
+async fn recv_notif(rx: &mut broadcast::Receiver<ConfigNotification>) -> ConfigNotification {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
-        .expect("应在超时内收到事件批次")
-        .expect("通道未关闭且未 Lagged")
-        .events
+        .expect("等待文件变更事件超时(5s)")
+        .expect("broadcast 通道意外关闭或滞后")
+}
+
+async fn upsert_route(store: &FileConfigStore, route: RouteDefinition) -> anyhow::Result<bool> {
+    let is_new = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = is_new.clone();
+    store
+        .modify_all(Box::new(move |cfg| {
+            if let Some(pos) = cfg.routes.iter().position(|r| r.id == route.id) {
+                cfg.routes[pos] = route;
+            } else {
+                cfg.routes.push(route);
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }))
+        .await?;
+    Ok(is_new.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[tokio::test]
-async fn test_loads_complete_config() {
-    let (_path, store) = setup(
-        "load",
-        r#"
+async fn test_loads_single_file() {
+    let yaml = r#"
 routes:
   - id: user-api
     uri: "lb://user-service"
     predicates:
       path:
         - "/user/**"
-    strip_prefix: 1
 global_plugins:
-  - name: Header
-    args:
-      rules:
-        - action: add
-          target: response
-          name: X-Gateway
-          value: "Galax"
-    order: -100
+  - name: "RequestId"
 services:
   user-service:
     lb_policy: "weighted_round_robin"
-"#,
-    );
+"#;
+    let (_path, store) = setup("loads", yaml);
 
     let config = store.load_config().await.expect("load ok");
 
@@ -83,47 +93,28 @@ async fn test_propagates_missing_file_error() {
     let msg = format!("{:?}", err);
     assert!(
         msg.contains("读取动态配置单文件") || msg.contains("No such file"),
-        "错误信息应提示单文件读取失败,实际:{}",
+        "应透传缺文件错误,实际:{}",
         msg
     );
 }
 
 #[tokio::test]
-async fn test_propagates_parse_error() {
-    let (_path, src) = setup("bad", "routes: \"not-a-list\"\n");
-    let err = src
-        .load_config()
-        .await
-        .expect_err("parse fail should error");
-    let msg = format!("{:?}", err);
+async fn test_propagates_syntax_error() {
+    let dir = temp_dir("syntax");
+    let path = dir.join("bad.yaml");
+    fs::write(&path, "routes: [unclosed").unwrap();
+
+    let src = FileConfigStore::new(&path).expect("构造只挂载 watcher");
+    let err = src.load_config().await.expect_err("bad yaml should error");
     assert!(
-        msg.contains("加载动态配置单文件"),
-        "错误信息应提示单文件加载失败,实际:{}",
-        msg
+        format!("{:?}", err).contains("加载动态配置单文件"),
+        "应包含上下文,实际:{:?}",
+        err
     );
 }
 
 #[tokio::test]
-async fn test_new_fails_when_parent_dir_missing() {
-    let parent_dir = std::env::temp_dir().join(format!(
-        "galax-cfg-test-no-parent-{}-{}",
-        std::process::id(),
-        line!()
-    ));
-    let _ = fs::remove_dir_all(&parent_dir);
-    let path = parent_dir.join("x.yaml");
-
-    let err = FileConfigStore::new(&path).expect_err("new should fail when parent missing");
-    let msg = format!("{:?}", err);
-    assert!(
-        msg.contains("父目录") || msg.contains("不存在"),
-        "错误信息应提示父目录缺失,实际:{}",
-        msg
-    );
-}
-
-#[tokio::test]
-async fn test_subscribe_propagates_file_change() {
+async fn test_subscribe_detects_external_file_write() {
     let (path, store) = setup("watch", "routes: []\nglobal_plugins: []\nservices: {}\n");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
@@ -133,14 +124,9 @@ async fn test_subscribe_propagates_file_change() {
     )
     .unwrap();
 
-    let events = recv_events(&mut rx).await;
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::RouteCreated(r) if r.id == "x")),
-        "应收到路由 x 的 RouteCreated 事件,实际:{:?}",
-        events
-    );
+    let notif = recv_notif(&mut rx).await;
+    assert!(notif.mask.contains(ChangeMask::ROUTES));
+    assert!(notif.config.routes.iter().any(|r| r.id == "x"));
 }
 
 #[tokio::test]
@@ -151,68 +137,72 @@ async fn test_subscribe_skips_unchanged_content() {
     let content_b = "routes:\n  - id: x\n    uri: lb://x\n    predicates:\n      path:\n        - \"/x/**\"\nglobal_plugins: []\nservices: {}\n";
 
     fs::write(&path, content_b).unwrap();
-    let _ = recv_events(&mut rx).await;
+    let _ = recv_notif(&mut rx).await;
 
     fs::write(&path, content_b).unwrap();
     let no_event = tokio::time::timeout(Duration::from_millis(1000), rx.recv()).await;
-    assert!(
-        no_event.is_err(),
-        "内容未变化时不应重复广播事件,实际:{:?}",
-        no_event
-    );
+    assert!(no_event.is_err(), "内容未变化时不应重复广播事件");
 }
 
 #[tokio::test]
-async fn test_crud_events() {
+async fn test_modify_all_events() {
     let (_path, store) = setup("crud", "routes: []\nglobal_plugins: []\nservices: {}\n");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
-    let is_new = store
-        .upsert_route(RouteDefinition::new("a", "lb://a"))
-        .await
-        .expect("upsert 应成功");
-    assert!(is_new);
-    let events = recv_events(&mut rx).await;
     assert!(
-        events
+        upsert_route(&store, RouteDefinition::new("a", "lb://a"))
+            .await
+            .unwrap()
+    );
+    let notif = recv_notif(&mut rx).await;
+    assert!(notif.mask.contains(ChangeMask::ROUTES));
+    assert!(notif.config.routes.iter().any(|r| r.id == "a"));
+
+    assert!(
+        !upsert_route(&store, RouteDefinition::new("a", "lb://a-v2"))
+            .await
+            .unwrap()
+    );
+    let notif = recv_notif(&mut rx).await;
+    assert!(notif.mask.contains(ChangeMask::ROUTES));
+    assert!(
+        notif
+            .config
+            .routes
             .iter()
-            .any(|e| matches!(e, ConfigEvent::RouteCreated(r) if r.id == "a"))
+            .any(|r| r.id == "a" && r.uri == "lb://a-v2")
     );
 
-    let is_new = store
-        .upsert_route(RouteDefinition::new("a", "lb://a-v2"))
+    store
+        .modify_all(Box::new(|cfg| {
+            cfg.routes.retain(|r| r.id != "a");
+            Ok(())
+        }))
         .await
-        .expect("upsert 应成功");
-    assert!(!is_new);
-    let events = recv_events(&mut rx).await;
-    assert!(
-        events.iter().any(
-            |e| matches!(e, ConfigEvent::RouteUpdated(r) if r.id == "a" && r.uri == "lb://a-v2")
-        )
-    );
-
-    store.delete_route("a").await.expect("delete 应成功");
-    let events = recv_events(&mut rx).await;
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::RouteDeleted(id) if id == "a"))
-    );
+        .unwrap();
+    let notif = recv_notif(&mut rx).await;
+    assert!(notif.mask.contains(ChangeMask::ROUTES));
+    assert!(notif.config.routes.is_empty());
 }
 
 #[tokio::test]
-async fn test_modify_all_closure_error_aborts() {
+async fn test_modify_all_closure_error_aborts_and_preserves_store_error() {
     let (path, store) = setup("abort", "routes: []\nglobal_plugins: []\nservices: {}\n");
     let before = fs::read_to_string(&path).unwrap();
 
     let err = store
         .modify_all(Box::new(|config| {
             config.routes.push(RouteDefinition::new("a", "lb://a"));
-            anyhow::bail!("业务冲突:模拟先检查后写入的失败");
+            anyhow::bail!(StoreError::Conflict(
+                "业务冲突:模拟先检查后写入的失败".to_string()
+            ));
         }))
         .await
         .expect_err("闭包 Err 应导致整体失败");
-    assert!(format!("{:?}", err).contains("业务冲突"));
+    assert!(matches!(
+        err.downcast_ref::<StoreError>(),
+        Some(StoreError::Conflict(_))
+    ));
 
     let after = fs::read_to_string(&path).unwrap();
     assert_eq!(before, after, "闭包失败时不应落盘");
@@ -223,18 +213,20 @@ async fn test_modify_all_validates_after_modify() {
     let (path, store) = setup("validate", "routes: []\nglobal_plugins: []\nservices: {}\n");
     let before = fs::read_to_string(&path).unwrap();
 
-    let err = store
-        .upsert_route(RouteDefinition::new("bad", ""))
+    let err = upsert_route(&store, RouteDefinition::new("bad", ""))
         .await
         .expect_err("空 uri 应校验失败");
-    assert!(format!("{:?}", err).contains("uri"));
+    assert!(matches!(
+        err.downcast_ref::<StoreError>(),
+        Some(StoreError::Validation(_))
+    ));
 
     let after = fs::read_to_string(&path).unwrap();
     assert_eq!(before, after, "校验失败时不应落盘");
 }
 
 #[tokio::test]
-async fn test_concurrent_upserts_no_lost_updates() {
+async fn test_concurrent_modifies_no_lost_updates() {
     let (_path, store) = setup(
         "concurrent",
         "routes: []\nglobal_plugins: []\nservices: {}\n",
@@ -245,12 +237,12 @@ async fn test_concurrent_upserts_no_lost_updates() {
     for i in 0..20 {
         let s = store.clone();
         handles.push(tokio::spawn(async move {
-            s.upsert_route(RouteDefinition::new(
-                format!("r{}", i),
-                format!("lb://svc-{}", i),
-            ))
+            upsert_route(
+                &s,
+                RouteDefinition::new(format!("r{}", i), format!("lb://svc-{}", i)),
+            )
             .await
-            .expect("并发 upsert 应成功");
+            .expect("并发 modify_all 应成功");
         }));
     }
     for h in handles {
@@ -289,48 +281,6 @@ async fn test_initial_cache_invalidated_by_external_change() {
 }
 
 #[tokio::test]
-async fn test_update_route_with() {
-    let (_path, store) = setup(
-        "update-with",
-        "routes:\n  - id: a\n    uri: lb://a\n    predicates:\n      path:\n        - \"/a/**\"\nglobal_plugins: []\nservices: {}\n",
-    );
-
-    let found = store
-        .update_route_with(
-            "a",
-            Box::new(|route| {
-                route.plugins.push(galax_common::PluginDefinition {
-                    name: "RequestId".to_string(),
-                    args: None,
-                    order: 0,
-                });
-                Ok(())
-            }),
-        )
-        .await
-        .expect("update_route_with 应成功");
-    assert!(found);
-    let config = store.load_config().await.unwrap();
-    assert_eq!(config.routes[0].plugins.len(), 1);
-    assert_eq!(config.routes[0].plugins[0].name, "RequestId");
-
-    let found = store
-        .update_route_with(
-            "not-exist",
-            Box::new(|route| {
-                route.uri = "lb://hacked".to_string();
-                Ok(())
-            }),
-        )
-        .await
-        .expect("不存在应返回 Ok(false)");
-    assert!(!found);
-    let config = store.load_config().await.unwrap();
-    assert_eq!(config.routes.len(), 1);
-    assert_eq!(config.routes[0].uri, "lb://a");
-}
-
-#[tokio::test]
 async fn test_mcp_global_change_full_reload() {
     let (_path, store) = setup(
         "mcp-global",
@@ -346,12 +296,9 @@ async fn test_mcp_global_change_full_reload() {
         .await
         .expect("modify_all 应成功");
 
-    let events = recv_events(&mut rx).await;
-    assert_eq!(events.len(), 1, "全局配置变更应只产出一个 FullReload");
-    assert!(matches!(
-        &events[0],
-        ConfigEvent::FullReload(cfg) if cfg.mcp.path_prefix == "/custom-prefix"
-    ));
+    let notif = recv_notif(&mut rx).await;
+    assert!(notif.mask.contains(ChangeMask::FULL_RELOAD));
+    assert_eq!(notif.config.mcp.path_prefix, "/custom-prefix");
 }
 
 #[tokio::test]
@@ -370,10 +317,16 @@ domains:
     );
 
     let err = store
-        .delete_certificate("c1")
+        .modify_all(Box::new(|cfg| {
+            cfg.certificates.retain(|c| c.id != "c1");
+            Ok(())
+        }))
         .await
         .expect_err("删除被引用的证书应失败");
-    assert!(format!("{:?}", err).contains("证书"));
+    assert!(matches!(
+        err.downcast_ref::<StoreError>(),
+        Some(StoreError::Validation(_))
+    ));
 
     let config = store.load_config().await.unwrap();
     assert_eq!(config.certificates.len(), 1, "校验失败不应落盘");

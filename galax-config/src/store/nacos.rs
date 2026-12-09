@@ -12,7 +12,8 @@ use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
 use galax_common::store::{
-    ConfigEvent, ConfigModify, ConfigNotification, ConfigStore, StoreError, diff_configs,
+    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, DiscoveryDiff, StoreError,
+    diff_configs,
 };
 
 use crate::dynamic::DynamicConfig;
@@ -71,6 +72,8 @@ pub struct NacosConfigStore {
     consumer_handle: tokio::task::JoinHandle<()>,
     /// 优雅停机取消令牌
     shutdown_token: CancellationToken,
+    /// 与监听器共享的 diff 基线：首次 `load_config` 成功后若仍为 `None` 则填充，避免首次变更退化为 FullReload
+    listener_prev: Arc<parking_lot::Mutex<Option<Arc<DynamicConfig>>>>,
 }
 
 impl Drop for NacosConfigStore {
@@ -197,6 +200,7 @@ impl NacosConfigStore {
             event_tx,
             consumer_handle,
             shutdown_token,
+            listener_prev: listener.prev.clone(),
         })
     }
 
@@ -209,12 +213,13 @@ impl NacosConfigStore {
         )
         .await
         .map_err(|_| {
-            anyhow::anyhow!(
-                "从 Nacos 拉取配置超时({:?},data_id={}, group={})",
-                NACOS_OP_TIMEOUT,
-                self.data_id,
-                self.group
-            )
+            anyhow::Error::new(StoreError::Timeout {
+                operation: format!(
+                    "Nacos get_config(data_id={}, group={})",
+                    self.data_id, self.group
+                ),
+                timeout_ms: NACOS_OP_TIMEOUT.as_millis() as u64,
+            })
         })?
         .map_err(|e| match &e {
             NacosError::ConfigNotFound(_) => anyhow::anyhow!(
@@ -246,23 +251,22 @@ impl ConfigStore for NacosConfigStore {
         let (content, _) = self.fetch_content_with_md5().await?;
         let data_id = self.data_id.clone();
         let group = self.group.clone();
-        tokio::task::spawn_blocking(move || {
+        let cfg = tokio::task::spawn_blocking(move || {
             parse_dynamic_config(&content)
                 .with_context(|| format!("从 Nacos 加载配置失败(data_id={data_id}, group={group})"))
         })
         .await
-        .context("读取 Nacos 配置解析任务 join 失败")?
+        .context("读取 Nacos 配置解析任务 join 失败")??;
+        let mut prev_guard = self.listener_prev.lock();
+        if prev_guard.is_none() {
+            *prev_guard = Some(Arc::new(cfg.clone()));
+        }
+        Ok(cfg)
     }
 
     async fn modify_all(&self, modify: ConfigModify<'_>) -> Result<()> {
-        // 本地写锁:串行化进程内的 read-modify-publish;
-        // 跨进程/多控制面节点通过下方 publish_config_cas(md5) 乐观锁防覆盖。
         let _guard = self.write_lock.lock().await;
         let (content, cas_md5) = self.fetch_content_with_md5().await?;
-        // 大配置的「YAML 反序列化」与「YAML 序列化」是同步 CPU 密集工作,
-        // 移入 spawn_blocking 不阻塞 async worker(与 File 后端同口径);
-        // 修改闭包是轻量用户代码且可能借用调用方栈(ConfigModify<'_>),
-        // 留在 worker 上执行;网络拉取与发布仍走 async。
         let data_id = self.data_id.clone();
         let group = self.group.clone();
         let mut config = tokio::task::spawn_blocking(move || {
@@ -271,8 +275,8 @@ impl ConfigStore for NacosConfigStore {
         })
         .await
         .context("读取配置任务 join 失败")??;
-        modify(&mut config).context("修改配置失败")?;
-        config.validate().context("修改后配置语义校验失败")?;
+        modify(&mut config)?;
+        config.validate()?;
         let new_content = tokio::task::spawn_blocking(move || {
             serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")
         })
@@ -306,12 +310,13 @@ impl ConfigStore for NacosConfigStore {
         let success = tokio::time::timeout(NACOS_OP_TIMEOUT, publish_fut)
             .await
             .map_err(|_| {
-                anyhow::anyhow!(
-                    "发布配置到 Nacos 超时({:?},data_id={}, group={})",
-                    NACOS_OP_TIMEOUT,
-                    self.data_id,
-                    self.group
-                )
+                anyhow::Error::new(StoreError::Timeout {
+                    operation: format!(
+                        "Nacos publish_config(data_id={}, group={})",
+                        self.data_id, self.group
+                    ),
+                    timeout_ms: NACOS_OP_TIMEOUT.as_millis() as u64,
+                })
             })?
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -410,17 +415,16 @@ impl NacosConfigListener {
             Ok(new) => {
                 let new_arc = Arc::new(new);
                 let mut guard = prev.lock();
-                let events = match guard.as_ref() {
+                let (mask, discovery) = match guard.as_ref() {
                     Some(p) => diff_configs(p, &new_arc),
-                    None => vec![ConfigEvent::FullReload((*new_arc).clone())],
+                    None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
                 };
                 *guard = Some(new_arc.clone());
-                if !events.is_empty() {
-                    // send 返回 Err 仅表示当前没有接收方,丢弃本批即可
-                    // (消费方 subscribe 后会 load_config 全量恢复)
+                if !mask.is_empty() {
                     let _ = event_tx.send(ConfigNotification {
                         config: new_arc,
-                        events,
+                        mask,
+                        discovery,
                     });
                 }
             }
@@ -487,82 +491,6 @@ mod tests {
             format!("{restored:?}"),
             format!("{config:?}"),
             "构造 → 序列化 → 解析 往返必须无损"
-        );
-    }
-
-    /// diff_configs 行为:新增/更新/删除路由产生对应细粒度事件;内容不变不产生事件。
-    #[test]
-    fn test_diff_configs_events() {
-        let prev = DynamicConfig {
-            routes: vec![
-                RouteDefinition::new("a", "lb://a"),
-                RouteDefinition::new("b", "lb://b"),
-            ],
-            ..Default::default()
-        };
-        let mut new = prev.clone();
-        new.routes[0].uri = "lb://a-v2".to_string(); // 更新 a
-        new.routes.push(RouteDefinition::new("c", "lb://c")); // 新增 c
-        new.routes.retain(|r| r.id != "b"); // 删除 b
-
-        let events = diff_configs(&prev, &new);
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, ConfigEvent::RouteUpdated(r) if r.id == "a")),
-            "应产出 RouteUpdated(a),实际: {events:?}"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, ConfigEvent::RouteCreated(r) if r.id == "c")),
-            "应产出 RouteCreated(c),实际: {events:?}"
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, ConfigEvent::RouteDeleted(id) if id == "b")),
-            "应产出 RouteDeleted(b),实际: {events:?}"
-        );
-
-        // 内容完全一致 → 无事件
-        assert!(diff_configs(&prev, &prev).is_empty());
-    }
-
-    /// 回归:纯路由重排(内容不变)必须产生事件驱动路由树重建——等 order 路由
-    /// 的匹配优先级以配置列表序为 tie-breaker,重排静默改变匹配结果。
-    #[test]
-    fn test_diff_configs_route_reorder_emits_event() {
-        let prev = DynamicConfig {
-            routes: vec![
-                RouteDefinition::new("a", "lb://a"),
-                RouteDefinition::new("b", "lb://b"),
-            ],
-            ..Default::default()
-        };
-        let mut new = prev.clone();
-        // 纯重排:内容不变,仅交换列表序
-        new.routes.swap(0, 1);
-        let events = diff_configs(&prev, &new);
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, ConfigEvent::RouteOrderChanged(_))),
-            "纯重排必须产出 RouteOrderChanged 驱动重建,实际: {events:?}"
-        );
-
-        // 内容变更 + 重排并存:既有 RouteUpdated 时不再重复标记
-        let mut new2 = prev.clone();
-        new2.routes[0].uri = "lb://a-v2".to_string();
-        new2.routes.swap(0, 1);
-        let events = diff_configs(&prev, &new2);
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, ConfigEvent::RouteUpdated(_)))
-                .count(),
-            1,
-            "内容变更已触发重建时不得重复标记重排,实际: {events:?}"
         );
     }
 

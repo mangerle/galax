@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 use galax_common::DiscoveryConfig;
-use galax_config::{ConfigEvent, ConfigNotification, ConfigStore, DynamicConfigSpec};
+use galax_config::{ConfigNotification, ConfigStore, DynamicConfigSpec};
 use galax_core::Gateway;
 
 /// 动态配置初始化句柄，供控制面循环消费事件。
@@ -97,12 +97,11 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                 match result {
                     Ok(notif) => {
                         log::info!(
-                            "收到配置变更事件 [count={}, summary={}]，开始增量应用(直用随附快照)",
-                            notif.events.len(),
-                            summarize_events(&notif.events)
+                            "收到配置变更事件 [summary={}]，开始增量应用(零拷贝共享快照)",
+                            notif.mask.summary()
                         );
                         gateway
-                            .apply_config_events((*notif.config).clone(), &notif.events)
+                            .apply_config_events(notif.config, notif.mask, &notif.discovery)
                             .await;
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -132,36 +131,4 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
             }
         }
     }
-}
-
-/// 将一批事件汇总为简短类型名列表,供变更日志输出「更新了什么」而非全量统计。
-///
-/// 如 `"DomainUpserted"` / `"RouteCreated, GlobalPluginUpserted"`。
-/// 增量重建日志应反映具体变化维度,而非 `routes=N` 这种与本次变更无关的全量计数。
-fn summarize_events(events: &[ConfigEvent]) -> String {
-    let names: Vec<&str> = events
-        .iter()
-        .map(|e| match e {
-            ConfigEvent::RouteCreated(_) => "RouteCreated",
-            ConfigEvent::RouteUpdated(_) => "RouteUpdated",
-            ConfigEvent::RouteOrderChanged(_) => "RouteOrderChanged",
-            ConfigEvent::RouteDeleted(_) => "RouteDeleted",
-            ConfigEvent::GlobalPluginUpserted(_) => "GlobalPluginUpserted",
-            ConfigEvent::GlobalPluginDeleted(_) => "GlobalPluginDeleted",
-            ConfigEvent::ServiceUpserted(_, _) => "ServiceUpserted",
-            ConfigEvent::ServiceDeleted(_) => "ServiceDeleted",
-            ConfigEvent::CertificateUpserted(_) => "CertificateUpserted",
-            ConfigEvent::CertificateDeleted(_) => "CertificateDeleted",
-            ConfigEvent::DomainUpserted(_) => "DomainUpserted",
-            ConfigEvent::DomainDeleted(_) => "DomainDeleted",
-            ConfigEvent::McpServiceUpserted(_) => "McpServiceUpserted",
-            ConfigEvent::McpServiceDeleted(_) => "McpServiceDeleted",
-            ConfigEvent::DiscoverySourceUpserted(_) => "DiscoverySourceUpserted",
-            ConfigEvent::DiscoverySourceDeleted(_) => "DiscoverySourceDeleted",
-            ConfigEvent::UserUpserted(_) => "UserUpserted",
-            ConfigEvent::UserDeleted(_) => "UserDeleted",
-            ConfigEvent::FullReload(_) => "FullReload",
-        })
-        .collect();
-    names.join(", ")
 }

@@ -39,6 +39,165 @@ use tokio::net::TcpListener;
 
 // ============================ 测试夹具与辅助 ============================
 
+#[allow(dead_code)]
+trait StoreTestExt {
+    async fn upsert_route(&self, route: RouteDefinition) -> Result<bool>;
+    async fn delete_route(&self, id: &str) -> Result<()>;
+    async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> Result<bool>;
+    async fn delete_global_plugin(&self, name: &str) -> Result<()>;
+    async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool>;
+    async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool>;
+    async fn delete_certificate(&self, id: &str) -> Result<()>;
+    async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool>;
+    async fn delete_domain(&self, host: &str) -> Result<()>;
+    async fn upsert_mcp_service(&self, svc: McpServiceConfig) -> Result<bool>;
+    async fn delete_mcp_service(&self, id: &str) -> Result<()>;
+}
+
+impl StoreTestExt for FileConfigStore {
+    async fn upsert_route(&self, route: RouteDefinition) -> Result<bool> {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        self.modify_all(Box::new(move |cfg| {
+            if let Some(pos) = cfg.routes.iter().position(|r| r.id == route.id) {
+                cfg.routes[pos] = route;
+            } else {
+                cfg.routes.push(route);
+                f.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(flag.load(Ordering::Relaxed))
+    }
+
+    async fn delete_route(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.modify_all(Box::new(move |cfg| {
+            cfg.routes.retain(|r| r.id != id);
+            Ok(())
+        }))
+        .await
+    }
+
+    async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> Result<bool> {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        self.modify_all(Box::new(move |cfg| {
+            if let Some(pos) = cfg
+                .global_plugins
+                .iter()
+                .position(|p| p.name == plugin.name)
+            {
+                cfg.global_plugins[pos] = plugin;
+            } else {
+                cfg.global_plugins.push(plugin);
+                f.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(flag.load(Ordering::Relaxed))
+    }
+
+    async fn delete_global_plugin(&self, name: &str) -> Result<()> {
+        let name = name.to_string();
+        self.modify_all(Box::new(move |cfg| {
+            cfg.global_plugins.retain(|p| p.name != name);
+            Ok(())
+        }))
+        .await
+    }
+
+    async fn upsert_service(&self, name: String, service: ServiceConfig) -> Result<bool> {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        self.modify_all(Box::new(move |cfg| {
+            if cfg.services.insert(name, service).is_none() {
+                f.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(flag.load(Ordering::Relaxed))
+    }
+
+    async fn upsert_certificate(&self, cert: CertificateConfig) -> Result<bool> {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        self.modify_all(Box::new(move |cfg| {
+            if let Some(pos) = cfg.certificates.iter().position(|c| c.id == cert.id) {
+                cfg.certificates[pos] = cert;
+            } else {
+                cfg.certificates.push(cert);
+                f.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(flag.load(Ordering::Relaxed))
+    }
+
+    async fn delete_certificate(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.modify_all(Box::new(move |cfg| {
+            cfg.certificates.retain(|c| c.id != id);
+            Ok(())
+        }))
+        .await
+    }
+
+    async fn upsert_domain(&self, domain: DomainConfig) -> Result<bool> {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        self.modify_all(Box::new(move |cfg| {
+            if let Some(pos) = cfg.domains.iter().position(|d| d.host == domain.host) {
+                cfg.domains[pos] = domain;
+            } else {
+                cfg.domains.push(domain);
+                f.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(flag.load(Ordering::Relaxed))
+    }
+
+    async fn delete_domain(&self, host: &str) -> Result<()> {
+        let host = host.to_string();
+        self.modify_all(Box::new(move |cfg| {
+            cfg.domains.retain(|d| d.host != host);
+            Ok(())
+        }))
+        .await
+    }
+
+    async fn upsert_mcp_service(&self, svc: McpServiceConfig) -> Result<bool> {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        self.modify_all(Box::new(move |cfg| {
+            if let Some(pos) = cfg.mcp_services.iter().position(|s| s.id == svc.id) {
+                cfg.mcp_services[pos] = svc;
+            } else {
+                cfg.mcp_services.push(svc);
+                f.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }))
+        .await?;
+        Ok(flag.load(Ordering::Relaxed))
+    }
+
+    async fn delete_mcp_service(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.modify_all(Box::new(move |cfg| {
+            cfg.mcp_services.retain(|s| s.id != id);
+            Ok(())
+        }))
+        .await
+    }
+}
+
 /// 测试是否顺利通过:Drop 据此决定是否打印 galax 子进程日志(失败排错用)。
 static TEST_PASSED: AtomicBool = AtomicBool::new(false);
 

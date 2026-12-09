@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use galax_common::{
-    ConfigEvent, DynamicConfig, LbPolicy, McpServiceConfig, OpenapiConfig, OpenapiLocation,
-    ServiceConfig, UpstreamProtocol,
+    ChangeMask, DiscoveryDiff, DynamicConfig, LbPolicy, McpServiceConfig, OpenapiConfig,
+    OpenapiLocation, ServiceConfig, UpstreamProtocol,
 };
 use galax_lb::LoadBalancerRegistry;
 use galax_router::{PluginDefinition, Predicates, RouteDefinition};
@@ -274,12 +274,12 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
     let mut config_v2 = config.clone();
     config_v2.services.get_mut("svc1").unwrap().protocol = UpstreamProtocol::WebSocket;
     config_v2.services.get_mut("svc1").unwrap().tls = true;
-    let events = vec![ConfigEvent::ServiceUpserted(
-        "svc1".to_string(),
-        config_v2.services["svc1"].clone(),
-    )];
-
-    gw.apply_config_events(config_v2, &events).await;
+    gw.apply_config_events(
+        Arc::new(config_v2),
+        ChangeMask::SERVICES,
+        &DiscoveryDiff::default(),
+    )
+    .await;
 
     let state_v2 = gw.state.load_full();
     assert!(
@@ -422,8 +422,12 @@ async fn test_full_reload_syncs_discovery_sources() {
         enabled: true,
         services: HashMap::from([("svc-b".to_string(), vec![inst(18082)])]),
     }];
-    let events = vec![ConfigEvent::FullReload(config_v2.clone())];
-    gw.apply_config_events(config_v2.clone(), &events).await;
+    gw.apply_config_events(
+        Arc::new(config_v2.clone()),
+        ChangeMask::FULL_RELOAD,
+        &DiscoveryDiff::default(),
+    )
+    .await;
 
     assert!(
         composite.client_ids().contains(&"s2".to_string()),
@@ -452,8 +456,12 @@ async fn test_full_reload_syncs_discovery_sources() {
             services: HashMap::from([("svc-c".to_string(), vec![inst(18083)])]),
         },
     ];
-    let events3 = vec![ConfigEvent::FullReload(config_v3.clone())];
-    gw.apply_config_events(config_v3, &events3).await;
+    gw.apply_config_events(
+        Arc::new(config_v3),
+        ChangeMask::FULL_RELOAD,
+        &DiscoveryDiff::default(),
+    )
+    .await;
     assert!(
         composite.client_ids().contains(&"s3".to_string()),
         "FullReload 后新增发现源 s3 应生效"
@@ -476,8 +484,12 @@ async fn test_full_reload_syncs_discovery_sources() {
         enabled: false,
         services: HashMap::from([("svc-b".to_string(), vec![inst(18099)])]),
     }];
-    let events4 = vec![ConfigEvent::FullReload(config_v4.clone())];
-    gw.apply_config_events(config_v4, &events4).await;
+    gw.apply_config_events(
+        Arc::new(config_v4),
+        ChangeMask::FULL_RELOAD,
+        &DiscoveryDiff::default(),
+    )
+    .await;
     assert!(
         !composite.client_ids().contains(&"s2".to_string()),
         "停用后 s2 应被自动下线"

@@ -106,8 +106,19 @@ pub async fn create_mcp_service(
         return bad_request(e.to_string());
     }
 
-    // 行级严格新建:在存储层原子校验跨实体约束并判重写入
-    let result = state.config_store.create_mcp_service(payload).await;
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if config.mcp_services.iter().any(|s| s.id == payload.id) {
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "MCP 服务 ID [{}] 已存在",
+                    payload.id
+                )));
+            }
+            config.mcp_services.push(payload);
+            Ok(())
+        }))
+        .await;
 
     match result {
         Ok(()) => {
@@ -184,11 +195,20 @@ pub async fn delete_mcp_service(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    // 行级严格删除:不存在返回 StoreError::NotFound -> 404
     let service_id_for_log = service_id.clone();
     let result = state
         .config_store
-        .delete_mcp_service_strict(&service_id)
+        .modify_all(Box::new(move |config| {
+            let before = config.mcp_services.len();
+            config.mcp_services.retain(|s| s.id != service_id);
+            if config.mcp_services.len() == before {
+                anyhow::bail!(StoreError::NotFound(format!(
+                    "未找到要删除的 MCP 服务: {}",
+                    service_id
+                )));
+            }
+            Ok(())
+        }))
         .await;
 
     match result {

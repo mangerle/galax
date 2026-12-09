@@ -1,21 +1,23 @@
+use std::collections::{BTreeMap, HashMap};
+
 use super::diff::diff_configs;
-use super::traits::ConfigEvent;
+use super::traits::ChangeMask;
 use crate::config::{
     CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpServiceConfig, OpenapiConfig,
     OpenapiLocation,
 };
 use crate::discovery::DiscoveryConfig;
+use crate::plugin::PluginDefinition;
 use crate::route::RouteDefinition;
 use crate::service::{LbPolicy, ServiceConfig};
-use std::collections::{BTreeMap, HashMap};
 
 fn route(id: &str, uri: &str) -> RouteDefinition {
     RouteDefinition::new(id, uri)
 }
 
-fn service(lb_policy: &str) -> ServiceConfig {
+fn service(policy: LbPolicy) -> ServiceConfig {
     ServiceConfig {
-        lb_policy: lb_policy.parse().unwrap(),
+        lb_policy: policy,
         protocol: Default::default(),
         tls: false,
         health_check: None,
@@ -31,7 +33,7 @@ fn mcp_service(id: &str) -> McpServiceConfig {
         base_path: None,
         openapi: OpenapiConfig {
             source: OpenapiLocation::Local {
-                path: "/tmp/openapi.yaml".to_string(),
+                path: "/tmp/spec.yaml".to_string(),
             },
             include: vec![],
             exclude: vec![],
@@ -40,133 +42,74 @@ fn mcp_service(id: &str) -> McpServiceConfig {
     }
 }
 
-fn disc_static(id: &str, svc: &str) -> DiscoveryConfig {
-    DiscoveryConfig::Static {
-        id: id.to_string(),
-        enabled: true,
-        services: HashMap::from([(
-            svc.to_string(),
-            vec![crate::ServiceInstance {
-                instance_id: format!("{}#{}", svc, id),
-                service_name: svc.to_string(),
-                ip: "127.0.0.1".to_string(),
-                port: 8080,
-                metadata: HashMap::new(),
-                weight: 100,
-                active_conns: Default::default(),
-            }],
-        )]),
-    }
-}
-
-fn disc_nacos(id: &str, addr: &str) -> DiscoveryConfig {
-    DiscoveryConfig::Nacos {
-        id: id.to_string(),
-        enabled: true,
-        server_addr: addr.to_string(),
-        namespace: None,
-        group: None,
-        username: None,
-        password: None,
-    }
-}
-
 #[test]
-fn test_diff_route_created_updated_deleted() {
-    let prev = DynamicConfig {
-        routes: vec![route("a", "lb://a"), route("b", "lb://b")],
-        ..Default::default()
-    };
-    let mut new = prev.clone();
-    new.routes[1].uri = "lb://b-v2".to_string(); // b 更新
-    new.routes.push(route("c", "lb://c")); // c 新增
-    new.routes.remove(0); // a 删除
-
-    let events = diff_configs(&prev, &new);
-    assert_eq!(events.len(), 3);
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::RouteUpdated(r) if r.id == "b"))
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::RouteCreated(r) if r.id == "c"))
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::RouteDeleted(id) if id == "a"))
-    );
-}
-
-#[test]
-fn test_diff_unchanged_produces_no_events() {
+fn test_diff_unchanged_produces_empty_mask() {
     let cfg = DynamicConfig {
-        routes: vec![route("a", "lb://a")],
+        routes: vec![route("r1", "lb://a"), route("r2", "lb://b")],
         ..Default::default()
     };
-    assert!(diff_configs(&cfg, &cfg.clone()).is_empty());
+    let (mask, disc) = diff_configs(&cfg, &cfg);
+    assert!(mask.is_empty());
+    assert!(disc.is_empty());
 }
 
 #[test]
-fn test_diff_pure_deletion_no_spurious_route_updated() {
+fn test_diff_route_content_and_order_changes() {
     let prev = DynamicConfig {
-        routes: vec![route("a", "lb://a"), route("b", "lb://b")],
+        routes: vec![route("r1", "lb://a"), route("r2", "lb://b")],
         ..Default::default()
     };
-    let mut new = prev.clone();
-    new.routes.remove(0);
+    let mut updated = prev.clone();
+    updated.routes[0].uri = "lb://a-v2".to_string();
+    let (mask, _) = diff_configs(&prev, &updated);
+    assert_eq!(mask, ChangeMask::ROUTES);
 
-    let events = diff_configs(&prev, &new);
-    assert_eq!(events.len(), 1, "纯删除应只产出 RouteDeleted");
-    assert!(
-        matches!(&events[0], ConfigEvent::RouteDeleted(id) if id == "a"),
-        "事件应为 RouteDeleted(a),实际: {:?}",
-        events
-    );
+    let reordered = DynamicConfig {
+        routes: vec![route("r2", "lb://b"), route("r1", "lb://a")],
+        ..Default::default()
+    };
+    let (mask_order, _) = diff_configs(&prev, &reordered);
+    assert_eq!(mask_order, ChangeMask::ROUTES);
 }
 
 #[test]
-fn test_diff_pure_reorder_still_emits_route_updated() {
+fn test_diff_global_plugins_order_change_detected() {
+    let p1 = PluginDefinition {
+        name: "RequestId".to_string(),
+        args: None,
+        order: 0,
+    };
+    let p2 = PluginDefinition {
+        name: "Cors".to_string(),
+        args: None,
+        order: 0,
+    };
     let prev = DynamicConfig {
-        routes: vec![route("a", "lb://a"), route("b", "lb://b")],
+        global_plugins: vec![p1.clone(), p2.clone()],
         ..Default::default()
     };
-    let mut new = prev.clone();
-    new.routes.reverse();
-
-    let events = diff_configs(&prev, &new);
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::RouteOrderChanged(ids) if ids == &["b", "a"])),
-        "纯重排必须产出 RouteOrderChanged,实际: {:?}",
-        events
-    );
+    let new = DynamicConfig {
+        global_plugins: vec![p2, p1],
+        ..Default::default()
+    };
+    let (mask, _) = diff_configs(&prev, &new);
+    assert_eq!(mask, ChangeMask::GLOBAL_PLUGINS);
 }
 
 #[test]
-fn test_diff_mcp_global_change_degrades_to_full_reload() {
+fn test_diff_mcp_global_change_sets_full_reload() {
     let prev = DynamicConfig::default();
-    let mut new = DynamicConfig {
-        routes: vec![route("a", "lb://a")],
-        ..Default::default()
-    };
-    new.mcp.path_prefix = "/custom".to_string();
-
-    let events = diff_configs(&prev, &new);
-    assert_eq!(events.len(), 1);
-    assert!(
-        matches!(&events[0], ConfigEvent::FullReload(cfg) if cfg.mcp.path_prefix == "/custom" && cfg.routes.len() == 1)
-    );
+    let mut new = prev.clone();
+    new.mcp.path_prefix = "/custom-mcp".to_string();
+    let (mask, _) = diff_configs(&prev, &new);
+    assert!(mask.contains(ChangeMask::FULL_RELOAD));
+    assert!(mask.contains(ChangeMask::MCP));
 }
 
 #[test]
 fn test_diff_services_domains_certs_mcp() {
     let prev = DynamicConfig {
-        services: BTreeMap::from([("s1".to_string(), service("round_robin"))]),
+        services: BTreeMap::from([("s1".to_string(), service(LbPolicy::RoundRobin))]),
         domains: vec![DomainConfig {
             host: "a.com".to_string(),
             certificate_id: None,
@@ -186,50 +129,48 @@ fn test_diff_services_domains_certs_mcp() {
     new.certificates[0].cert = "/c2.pem".to_string();
     new.mcp_services.clear();
 
-    let events = diff_configs(&prev, &new);
-    assert!(events.iter().any(|e| matches!(
-        e,
-        ConfigEvent::ServiceUpserted(name, cfg) if name == "s1" && cfg.lb_policy == LbPolicy::Random
-    )));
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::DomainDeleted(h) if h == "a.com"))
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::CertificateUpserted(c) if c.cert == "/c2.pem"))
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::McpServiceDeleted(id) if id == "m1"))
-    );
+    let (mask, _) = diff_configs(&prev, &new);
+    assert!(mask.contains(ChangeMask::SERVICES));
+    assert!(mask.contains(ChangeMask::TLS));
+    assert!(mask.contains(ChangeMask::MCP));
+    assert!(!mask.contains(ChangeMask::ROUTES));
 }
 
 #[test]
 fn test_diff_discovery_sources() {
+    let s1 = DiscoveryConfig::Static {
+        id: "src-1".to_string(),
+        enabled: true,
+        services: HashMap::new(),
+    };
+    let s2 = DiscoveryConfig::Nacos {
+        id: "src-2".to_string(),
+        enabled: true,
+        server_addr: "http://127.0.0.1:8848".to_string(),
+        namespace: None,
+        group: None,
+        username: None,
+        password: None,
+    };
+    let s2_updated = DiscoveryConfig::Nacos {
+        id: "src-2".to_string(),
+        enabled: true,
+        server_addr: "http://127.0.0.1:9848".to_string(),
+        namespace: None,
+        group: None,
+        username: None,
+        password: None,
+    };
     let prev = DynamicConfig {
-        discovery_sources: vec![disc_static("s1", "a"), disc_nacos("n1", "x")],
+        discovery_sources: vec![s1, s2],
         ..Default::default()
     };
     let new = DynamicConfig {
-        discovery_sources: vec![disc_static("s1", "b"), disc_nacos("n2", "y")],
+        discovery_sources: vec![s2_updated.clone()],
         ..Default::default()
     };
-    let events = diff_configs(&prev, &new);
-    assert_eq!(events.len(), 3);
-    assert!(events.iter().any(|e| matches!(
-        e,
-        ConfigEvent::DiscoverySourceUpserted(d) if d.id() == "s1"
-    )));
-    assert!(events.iter().any(|e| matches!(
-        e,
-        ConfigEvent::DiscoverySourceUpserted(d) if d.id() == "n2"
-    )));
-    assert!(events.iter().any(|e| matches!(
-        e,
-        ConfigEvent::DiscoverySourceDeleted(id) if id == "n1"
-    )));
+    let (mask, disc) = diff_configs(&prev, &new);
+    assert_eq!(mask, ChangeMask::DISCOVERY);
+    assert_eq!(disc.upserted, vec![s2_updated]);
+    assert_eq!(disc.deleted, vec!["src-1".to_string()]);
 }

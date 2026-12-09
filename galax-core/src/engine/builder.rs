@@ -395,7 +395,7 @@ pub(crate) struct SelectiveRebuildParams<'a> {
     pub instance_cache: &'a PluginInstanceCache,
 }
 
-/// 按 [`ConfigEvent`](galax_common::ConfigEvent) 细粒度选择性重建 state。
+/// 按 [`ChangeMask`](galax_common::ChangeMask) 细粒度选择性重建 state。
 pub(crate) fn try_rebuild_state_selective(
     params: SelectiveRebuildParams<'_>,
 ) -> Result<GatewayState> {

@@ -1,12 +1,14 @@
-use super::watcher::{effective_parent, spawn_watcher};
-use crate::dynamic::{DynamicConfig, parse_dynamic_config};
-use anyhow::{Context, Result};
-use async_trait::async_trait;
-use galax_common::store::{ConfigModify, ConfigNotification, ConfigStore};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
+
+use super::watcher::{effective_parent, spawn_watcher};
+use crate::dynamic::{DynamicConfig, parse_dynamic_config};
+use galax_common::store::{ConfigModify, ConfigNotification, ConfigStore};
 
 /// 基于本地文件系统的动态配置(单文件模式)。
 #[derive(Debug)]
@@ -17,20 +19,16 @@ pub struct FileConfigStore {
     write_lock: Mutex<()>,
     /// 事件广播通道
     event_tx: broadcast::Sender<ConfigNotification>,
-    /// 一次性缓存
+    /// 一次性初始加载缓存
     initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
     /// 文件监听线程优雅停机令牌
     shutdown_token: CancellationToken,
-    /// 文件监听 OS 线程句柄
-    watcher_handle: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for FileConfigStore {
     fn drop(&mut self) {
+        // 仅广播取消信号，不在 Drop 内同步 join 阻塞可能运行于 Tokio worker 的调用线程
         self.shutdown_token.cancel();
-        if let Some(handle) = self.watcher_handle.lock().take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -43,17 +41,24 @@ impl FileConfigStore {
             anyhow::bail!("动态配置单文件父目录 {:?} 不存在,无法挂载监听", parent);
         }
 
+        // 先完成初始文件读取与缓存填充，再启动监听线程，消除「线程先清缓存、主线程后回写旧值」的竞态
+        let initial_content = Self::read_content(&path).ok();
+        let initial_parsed = initial_content
+            .as_deref()
+            .and_then(|c| Self::parse_content(c, &path).ok());
+        let initial_prev = initial_parsed.as_ref().map(|c| Arc::new(c.clone()));
+
         let (event_tx, _rx) = broadcast::channel(64);
-        let initial_cache = Arc::new(parking_lot::Mutex::new(None));
+        let initial_cache = Arc::new(parking_lot::Mutex::new(initial_parsed));
         let shutdown_token = CancellationToken::new();
-        let cache_for_watcher = initial_cache.clone();
-        let (initial, handle) = spawn_watcher(
+        let _handle = spawn_watcher(
             path.clone(),
             event_tx.clone(),
-            cache_for_watcher,
+            initial_cache.clone(),
+            initial_content,
+            initial_prev,
             shutdown_token.clone(),
         )?;
-        *initial_cache.lock() = initial;
 
         Ok(Self {
             path,
@@ -61,7 +66,6 @@ impl FileConfigStore {
             event_tx,
             initial_cache,
             shutdown_token,
-            watcher_handle: parking_lot::Mutex::new(Some(handle)),
         })
     }
 
@@ -96,8 +100,6 @@ impl FileConfigStore {
         std::fs::write(&tmp, content)
             .with_context(|| format!("写入临时配置文件 {:?} 失败", tmp))?;
 
-        // 在 Windows 平台下，文件可能由于被监听器/杀毒软件等句柄短暂占用而导致 rename 报告拒绝访问。
-        // 通过指数退避微重试消除瞬时文件锁竞争。
         let mut attempts = 0;
         let max_attempts = 5;
         let mut last_err = None;
@@ -117,7 +119,6 @@ impl FileConfigStore {
             }
         }
 
-        // 重命名彻底失败时清理残留的临时文件
         let _ = std::fs::remove_file(&tmp);
         Err(anyhow::anyhow!(
             "原子替换配置文件 {:?} 失败(重试 {} 次后仍被占用): {:?}",
@@ -146,8 +147,9 @@ impl ConfigStore for FileConfigStore {
         let mut config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
             .await
             .context("读取配置任务 join 失败")??;
-        modify(&mut config).context("修改配置失败")?;
-        config.validate().context("修改后配置语义校验失败")?;
+        // 保留原始 StoreError（Conflict / NotFound / Validation）以便上层精准映射 HTTP 状态码
+        modify(&mut config)?;
+        config.validate()?;
         let path = self.path.clone();
         let cache = self.initial_cache.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {

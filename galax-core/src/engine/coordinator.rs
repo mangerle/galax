@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 
-use galax_common::{ConfigEvent, DynamicConfig, HealthCheckConfig, LbPolicy};
+use galax_common::{ChangeMask, DiscoveryDiff, DynamicConfig, HealthCheckConfig, LbPolicy};
 use galax_discovery::build_discovery_client_from_config;
 
 use super::{
@@ -204,60 +204,33 @@ impl Gateway {
         }
     }
 
-    /// 按 [`ConfigEvent`] 细粒度增量应用配置变更。
-    pub async fn apply_config_events(&self, config: DynamicConfig, events: &[ConfigEvent]) {
-        let need_mcp = events.iter().any(|e| {
-            matches!(
-                e,
-                ConfigEvent::McpServiceUpserted(_)
-                    | ConfigEvent::McpServiceDeleted(_)
-                    | ConfigEvent::FullReload(_)
-            )
-        });
+    /// 按 [`ChangeMask`] 细粒度增量应用配置变更（零深拷贝消费 `Arc<DynamicConfig>`）。
+    pub async fn apply_config_events(
+        &self,
+        config_arc: Arc<DynamicConfig>,
+        mask: ChangeMask,
+        discovery: &DiscoveryDiff,
+    ) {
+        let is_full_reload = mask.contains(ChangeMask::FULL_RELOAD);
+        let need_mcp = is_full_reload || mask.contains(ChangeMask::MCP);
         let prefetched = if need_mcp {
-            prefetch_mcp_openapi(&config).await
+            prefetch_mcp_openapi(&config_arc).await
         } else {
             PrefetchedOpenapi::new()
         };
         let _guard = self.control.state_mutex.lock().await;
         let discovered = self.control.discovered_services.load_full();
-        let base_routes_count = config.routes.len();
-        let config_arc = Arc::new(config);
+        let base_routes_count = config_arc.routes.len();
 
-        let need_route = events.iter().any(|e| {
-            matches!(
-                e,
-                ConfigEvent::RouteCreated(_)
-                    | ConfigEvent::RouteUpdated(_)
-                    | ConfigEvent::RouteOrderChanged(_)
-                    | ConfigEvent::RouteDeleted(_)
-                    | ConfigEvent::GlobalPluginUpserted(_)
-                    | ConfigEvent::GlobalPluginDeleted(_)
-                    | ConfigEvent::ServiceUpserted(_, _)
-                    | ConfigEvent::ServiceDeleted(_)
-                    | ConfigEvent::McpServiceUpserted(_)
-                    | ConfigEvent::McpServiceDeleted(_)
-                    | ConfigEvent::FullReload(_)
-            )
-        });
-        let need_tls = events.iter().any(|e| {
-            matches!(
-                e,
-                ConfigEvent::CertificateUpserted(_)
-                    | ConfigEvent::CertificateDeleted(_)
-                    | ConfigEvent::DomainUpserted(_)
-                    | ConfigEvent::DomainDeleted(_)
-                    | ConfigEvent::FullReload(_)
-            )
-        });
-        let need_lb = events.iter().any(|e| {
-            matches!(
-                e,
-                ConfigEvent::ServiceUpserted(_, _)
-                    | ConfigEvent::ServiceDeleted(_)
-                    | ConfigEvent::FullReload(_)
-            )
-        });
+        let need_route = is_full_reload
+            || mask.intersects(
+                ChangeMask::ROUTES
+                    | ChangeMask::GLOBAL_PLUGINS
+                    | ChangeMask::SERVICES
+                    | ChangeMask::MCP,
+            );
+        let need_tls = is_full_reload || mask.contains(ChangeMask::TLS);
+        let need_lb = is_full_reload || mask.contains(ChangeMask::SERVICES);
 
         let lb_configs = if need_lb {
             Some(extract_lb_configs(&config_arc))
@@ -313,10 +286,7 @@ impl Gateway {
             self.lb_registry.apply_policies(policies).await;
             self.lb_registry.apply_health_check_configs(hc).await;
         }
-        if events
-            .iter()
-            .any(|e| matches!(e, ConfigEvent::FullReload(_)))
-        {
+        if is_full_reload {
             self.sync_discovery_sources().await;
         }
         self.state.store(new_state.clone());
@@ -355,42 +325,30 @@ impl Gateway {
                 .cleanup_orphans(&active_keys);
         }
 
-        self.apply_discovery_source_events(events).await;
+        if !is_full_reload && !discovery.is_empty() {
+            self.apply_discovery_source_events(discovery).await;
+        }
     }
 
-    /// 应用 `DiscoverySource*` 事件:结构化并发构建新增/更新的发现客户端并注入 Composite,
+    /// 应用 [`DiscoveryDiff`]：结构化并发构建新增/更新的发现客户端并注入 Composite，
     /// 同步移除已删除的发现源。
-    ///
-    /// 使用 `JoinSet` 纳管并发构建任务并响应停机信号，杜绝孤儿任务；仅当全部变更均成功
-    /// 应用时才更新 `last_synced_discovery`，若存在失败则置 `None` 以便后续补偿同步。
-    async fn apply_discovery_source_events(&self, events: &[ConfigEvent]) {
+    async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) {
         let Some(composite) = self.lb_registry.discovery_client().cloned() else {
             return;
         };
 
-        let mut upserts = Vec::new();
-        let mut had_discovery_event = false;
         let mut any_failed = false;
 
-        for event in events {
-            match event {
-                ConfigEvent::DiscoverySourceUpserted(src) => {
-                    had_discovery_event = true;
-                    upserts.push(src.clone());
-                }
-                ConfigEvent::DiscoverySourceDeleted(id) => {
-                    had_discovery_event = true;
-                    let removed = composite.remove_client(id).await;
-                    log::info!("发现源已删除 [id={}, removed={}]", id, removed);
-                }
-                _ => {}
-            }
+        for id in &discovery.deleted {
+            let removed = composite.remove_client(id).await;
+            log::info!("发现源已删除 [id={}, removed={}]", id, removed);
         }
 
-        if !upserts.is_empty() {
+        if !discovery.upserted.is_empty() {
             let mut join_set = tokio::task::JoinSet::new();
             let shutdown = self.shutdown.clone();
-            for src in upserts {
+            for src in &discovery.upserted {
+                let src = src.clone();
                 let id = src.id().to_string();
                 let child_shutdown = shutdown.clone();
                 join_set.spawn(async move {
@@ -440,13 +398,11 @@ impl Gateway {
             }
         }
 
-        if had_discovery_event {
-            if any_failed {
-                *self.control.last_synced_discovery.lock() = None;
-            } else {
-                *self.control.last_synced_discovery.lock() =
-                    Some(self.base_config.load().discovery_sources.clone());
-            }
+        if any_failed {
+            *self.control.last_synced_discovery.lock() = None;
+        } else {
+            *self.control.last_synced_discovery.lock() =
+                Some(self.base_config.load().discovery_sources.clone());
         }
     }
 

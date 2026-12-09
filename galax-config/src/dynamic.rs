@@ -20,6 +20,6 @@ pub fn parse_dynamic_config(content: &str) -> Result<DynamicConfig> {
     for src in config.discovery_sources.iter_mut() {
         src.ensure_id();
     }
-    config.validate().context("动态配置语义校验失败")?;
+    config.validate()?;
     Ok(config)
 }

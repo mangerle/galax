@@ -34,8 +34,19 @@ pub async fn create_route(
         }
     };
 
-    // 行级严格新建:在配置锁/单表事务内原子检查冲突并写入
-    let result = state.config_store.create_route(route_def).await;
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            if config.routes.iter().any(|r| r.id == route_def.id) {
+                anyhow::bail!(StoreError::Conflict(format!(
+                    "路由名称 [{}] 已存在",
+                    route_def.id
+                )));
+            }
+            config.routes.push(route_def);
+            Ok(())
+        }))
+        .await;
 
     match result {
         Ok(()) => {
@@ -72,27 +83,29 @@ pub async fn update_route(
         }
     };
 
-    // 前端路由表单不含插件:在 update_route_with 持锁闭包内部继承现有路由的最新插件配置，防止 TOCTOU 竞态覆盖
+    let route_id_for_modify = route_id.clone();
     let result = state
         .config_store
-        .update_route_with(
-            &route_id,
-            Box::new(move |route| {
-                route_def.plugins = route.plugins.clone();
-                *route = route_def;
-                Ok(())
-            }),
-        )
+        .modify_all(Box::new(move |config| {
+            let route = config
+                .routes
+                .iter_mut()
+                .find(|r| r.id == route_id_for_modify)
+                .ok_or_else(|| {
+                    StoreError::NotFound(format!("未找到要修改的路由: {}", route_id_for_modify))
+                })?;
+            route_def.plugins = route.plugins.clone();
+            *route = route_def;
+            Ok(())
+        }))
         .await;
 
     match result {
-        Ok(true) => {
-            // 配置快照缓存失效:写入成功,下一次读立即可见
+        Ok(()) => {
             state.invalidate_config_cache();
             log::info!("成功更新路由 [id={}]", route_id);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
-        Ok(false) => not_found(format!("未找到要修改的路由: {}", route_id)),
         Err(e) => map_store_err(e),
     }
 }
@@ -102,9 +115,21 @@ pub async fn delete_route(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    // 行级严格删除:在配置锁/单表事务内原子删除，不存在返回 StoreError::NotFound -> 404
     let route_id_for_log = route_id.clone();
-    let result = state.config_store.delete_route_strict(&route_id).await;
+    let result = state
+        .config_store
+        .modify_all(Box::new(move |config| {
+            let before = config.routes.len();
+            config.routes.retain(|r| r.id != route_id);
+            if config.routes.len() == before {
+                anyhow::bail!(StoreError::NotFound(format!(
+                    "未找到要删除的路由: {}",
+                    route_id
+                )));
+            }
+            Ok(())
+        }))
+        .await;
 
     match result {
         Ok(()) => {
@@ -215,37 +240,35 @@ pub async fn update_route_plugin(
         }
     }
 
-    // 嵌套修改走 update_route_with:闭包在后端保护域内执行(File 全程写锁),
-    // 「读出路由 -> 改插件 -> 校验 -> 落盘」全程原子,
-    // 不再像旧实现那样在锁外 load 再整条 save(与并发写之间存在丢失更新)
+    let route_id_for_modify = route_id.clone();
     let result = state
         .config_store
-        .update_route_with(
-            &route_id,
-            Box::new(move |route| {
-                // 先移除同名插件（无论启用还是禁用都重置）
-                route.plugins.retain(|p| p.name != plugin_name);
-                // 仅在启用时重新插入
-                if enabled {
-                    route.plugins.push(galax_router::PluginDefinition {
-                        name: plugin_name,
-                        args,
-                        order: priority,
-                    });
-                }
-                Ok(())
-            }),
-        )
+        .modify_all(Box::new(move |config| {
+            let route = config
+                .routes
+                .iter_mut()
+                .find(|r| r.id == route_id_for_modify)
+                .ok_or_else(|| {
+                    StoreError::NotFound(format!("未找到路由: {}", route_id_for_modify))
+                })?;
+            route.plugins.retain(|p| p.name != plugin_name);
+            if enabled {
+                route.plugins.push(galax_router::PluginDefinition {
+                    name: plugin_name,
+                    args,
+                    order: priority,
+                });
+            }
+            Ok(())
+        }))
         .await;
 
     match result {
-        Ok(true) => {
-            // 配置快照缓存失效:写入成功,下一次读立即可见
+        Ok(()) => {
             state.invalidate_config_cache();
             log::info!("成功更新路由 [id={}] 的插件配置", route_id);
             (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
         }
-        Ok(false) => not_found(format!("未找到路由: {}", route_id)),
         Err(e) => map_store_err(e),
     }
 }
