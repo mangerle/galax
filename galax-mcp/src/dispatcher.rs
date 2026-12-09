@@ -173,49 +173,27 @@ fn handle_tools_list(
     }
 }
 
-/// 分页收集工具清单:先切片再序列化,避免全量工具列表序列化开销。
-fn collect_paged_tools(
-    registry: &McpRegistry,
+/// 分页获取构建期序列化好的工具清单。
+fn collect_paged_tools<'a>(
+    registry: &'a McpRegistry,
     service_name: Option<&str>,
     offset: usize,
     page_size: usize,
-) -> (Vec<Value>, usize) {
-    match service_name {
+) -> (&'a [Value], usize) {
+    let tools = match service_name {
         Some(name) => registry
             .get(name)
-            .map(|s| {
-                let tools = s.list_tools();
-                let total = tools.len();
-                if offset >= total {
-                    return (Vec::new(), total);
-                }
-                let end = offset.saturating_add(page_size).min(total);
-                let paged = tools[offset..end]
-                    .iter()
-                    .filter_map(|t| serde_json::to_value(t.as_ref()).ok())
-                    .collect();
-                (paged, total)
-            })
-            .unwrap_or((Vec::new(), 0)),
-        // 聚合入口:工具名加 service_id 前缀,避免跨服务同名工具冲突(设计文档 §5.2)
-        None => {
-            let all = registry.aggregate_tools();
-            let total = all.len();
-            if offset >= total {
-                return (Vec::new(), total);
-            }
-            let end = offset.saturating_add(page_size).min(total);
-            let paged = all[offset..end]
-                .iter()
-                .filter_map(|(svc, t)| {
-                    let mut val = serde_json::to_value(t.as_ref()).ok()?;
-                    val["name"] = Value::String(format!("{}_{}", svc, t.name));
-                    Some(val)
-                })
-                .collect();
-            (paged, total)
-        }
+            .map(|service| service.tool_values())
+            .unwrap_or_default(),
+        // 聚合入口的 `{service_id}_{tool}` 名称、冲突去重与序列化均在快照构建期完成。
+        None => registry.aggregate_tool_values(),
+    };
+    let total = tools.len();
+    if offset >= total {
+        return (&[], total);
     }
+    let end = offset.saturating_add(page_size).min(total);
+    (&tools[offset..end], total)
 }
 
 /// 处理 tools/call:解析工具名与参数,查表后转换 HTTP 请求信息写入 mcp_ctx。

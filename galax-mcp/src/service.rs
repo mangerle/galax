@@ -5,6 +5,7 @@
 
 use crate::openapi::ParsedToolPair;
 use crate::tools::McpRouteMetaInfo;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -13,9 +14,6 @@ use std::sync::Arc;
 pub struct McpServiceRuntime {
     /// 服务唯一标识(= `mcp_service.id`)。
     pub id: String,
-    /// 构建期预生成的 `{id}_` 前缀:聚合分发([`McpRegistry::find_service_by_tool`])
-    /// 按全名前缀匹配用,避免每次调用 format! 的堆分配。
-    id_prefix: String,
     /// 是否启用。
     pub enabled: bool,
     /// tools/call 转发的上游服务名(对应 Galax 服务发现/LB 注册的服务名)。
@@ -24,6 +22,8 @@ pub struct McpServiceRuntime {
     pub protocol_tools: Vec<Arc<rmcp::model::Tool>>,
     /// 内部 tools/call 转发使用的元数据索引表 (以净化后的 tool_name 为 key)。
     pub meta_map: HashMap<String, Arc<McpRouteMetaInfo>>,
+    /// 构建期序列化的 tools/list 单项，避免每次分页请求重复序列化。
+    tool_values: Arc<[Value]>,
 }
 
 impl McpServiceRuntime {
@@ -36,22 +36,23 @@ impl McpServiceRuntime {
     ) -> Self {
         let mut protocol_tools = Vec::with_capacity(pairs.len());
         let mut meta_map = HashMap::with_capacity(pairs.len());
+        let mut tool_values = Vec::with_capacity(pairs.len());
 
         for pair in pairs {
             let p_tool = Arc::new(pair.protocol_tool);
             let r_meta = Arc::new(pair.route_meta);
+            tool_values.push(serialize_tool_value(p_tool.as_ref()));
             protocol_tools.push(p_tool);
             meta_map.insert(r_meta.tool_name.clone(), r_meta);
         }
 
-        let id_prefix = format!("{id}_");
         Self {
             id,
-            id_prefix,
             enabled,
             upstream,
             protocol_tools,
             meta_map,
+            tool_values: tool_values.into(),
         }
     }
 
@@ -59,16 +60,19 @@ impl McpServiceRuntime {
     pub fn update_tools(&mut self, pairs: Vec<ParsedToolPair>) {
         let mut protocol_tools = Vec::with_capacity(pairs.len());
         let mut meta_map = HashMap::with_capacity(pairs.len());
+        let mut tool_values = Vec::with_capacity(pairs.len());
 
         for pair in pairs {
             let p_tool = Arc::new(pair.protocol_tool);
             let r_meta = Arc::new(pair.route_meta);
+            tool_values.push(serialize_tool_value(p_tool.as_ref()));
             protocol_tools.push(p_tool);
             meta_map.insert(r_meta.tool_name.clone(), r_meta);
         }
 
         self.protocol_tools = protocol_tools;
         self.meta_map = meta_map;
+        self.tool_values = tool_values.into();
     }
 
     /// 按工具名查找工具转发元信息 (O(1) 检索)。
@@ -86,6 +90,11 @@ impl McpServiceRuntime {
         self.protocol_tools.len()
     }
 
+    /// 返回构建期序列化的 tools/list 单项。
+    pub fn tool_values(&self) -> &[Value] {
+        &self.tool_values
+    }
+
     /// 返回工具元信息映射。
     pub fn meta_map(&self) -> &HashMap<String, Arc<McpRouteMetaInfo>> {
         &self.meta_map
@@ -96,16 +105,29 @@ impl McpServiceRuntime {
 #[derive(Debug, Default, Clone)]
 pub struct McpRegistry {
     services: HashMap<String, Arc<McpServiceRuntime>>,
+    aggregate_tool_values: Arc<[Value]>,
+    tool_index: HashMap<String, ToolIndexEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct ToolIndexEntry {
+    service: Arc<McpServiceRuntime>,
+    meta: Arc<McpRouteMetaInfo>,
 }
 
 impl McpRegistry {
     pub fn new(services: Vec<Arc<McpServiceRuntime>>) -> Self {
         let map = services.into_iter().map(|s| (s.id.clone(), s)).collect();
-        Self { services: map }
+        Self::new_from_map(map)
     }
 
     pub fn new_from_map(services: HashMap<String, Arc<McpServiceRuntime>>) -> Self {
-        Self { services }
+        let (aggregate_tool_values, tool_index) = build_indexes(&services);
+        Self {
+            services,
+            aggregate_tool_values,
+            tool_index,
+        }
     }
 
     pub fn services_map(&self) -> &HashMap<String, Arc<McpServiceRuntime>> {
@@ -149,25 +171,78 @@ impl McpRegistry {
         &self,
         full_name: &str,
     ) -> Option<(&Arc<McpServiceRuntime>, &Arc<McpRouteMetaInfo>)> {
-        let mut best: Option<(usize, &Arc<McpServiceRuntime>, &Arc<McpRouteMetaInfo>)> = None;
-        for s in self.services.values().filter(|s| s.enabled) {
-            // 使用构建期预生成的 id_prefix,避免热路径(tools/call)每次调用 format!
-            if let Some(tool_name) = full_name.strip_prefix(&s.id_prefix) {
-                if let Some(tool) = s.find_tool(tool_name) {
-                    let id_len = s.id.len();
-                    if best.as_ref().map(|(l, _, _)| id_len > *l).unwrap_or(true) {
-                        best = Some((id_len, s, tool));
-                    }
-                }
-            }
-        }
-        best.map(|(_, s, t)| (s, t))
+        self.tool_index
+            .get(full_name)
+            .map(|entry| (&entry.service, &entry.meta))
+    }
+
+    /// 返回构建期聚合后的 tools/list 快照。
+    pub fn aggregate_tool_values(&self) -> &[Value] {
+        &self.aggregate_tool_values
     }
 
     /// 是否没有任何 MCP 服务。
     pub fn is_empty(&self) -> bool {
         self.services.is_empty()
     }
+}
+
+fn serialize_tool_value(tool: &rmcp::model::Tool) -> Value {
+    serde_json::to_value(tool).unwrap_or_else(|error| {
+        log::error!(
+            "序列化 MCP 工具 [name={}] 失败，tools/list 将使用空对象兜底: {}",
+            tool.name,
+            error
+        );
+        Value::Object(serde_json::Map::new())
+    })
+}
+
+fn build_indexes(
+    services: &HashMap<String, Arc<McpServiceRuntime>>,
+) -> (Arc<[Value]>, HashMap<String, ToolIndexEntry>) {
+    let mut tool_index = HashMap::new();
+    for service in services.values().filter(|service| service.enabled) {
+        for (tool_name, meta) in &service.meta_map {
+            let full_name = format!("{}_{}", service.id, tool_name);
+            let replace = tool_index
+                .get(&full_name)
+                .is_none_or(|entry: &ToolIndexEntry| service.id.len() > entry.service.id.len());
+            if replace {
+                tool_index.insert(
+                    full_name,
+                    ToolIndexEntry {
+                        service: service.clone(),
+                        meta: meta.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    let mut enabled: Vec<&Arc<McpServiceRuntime>> = services
+        .values()
+        .filter(|service| service.enabled)
+        .collect();
+    enabled.sort_by(|a, b| b.id.cmp(&a.id));
+    let total_tools = enabled
+        .iter()
+        .map(|service| service.protocol_tools.len())
+        .sum();
+    let mut seen = HashSet::with_capacity(total_tools);
+    let mut aggregate_values = Vec::with_capacity(total_tools);
+    for service in enabled {
+        for (idx, tool) in service.protocol_tools.iter().enumerate() {
+            let full_name = format!("{}_{}", service.id, tool.name);
+            if !seen.insert(full_name.clone()) {
+                continue;
+            }
+            let mut value = service.tool_values[idx].clone();
+            value["name"] = Value::String(full_name);
+            aggregate_values.push(value);
+        }
+    }
+    (aggregate_values.into(), tool_index)
 }
 
 #[cfg(test)]
@@ -216,6 +291,12 @@ mod tests {
             .map(|(svc, t)| format!("{svc}_{}", t.name))
             .collect();
         assert_eq!(names, vec!["b_get", "a_get"], "两个聚合工具都应展示");
+        let precomputed_names: Vec<&str> = reg
+            .aggregate_tool_values()
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(precomputed_names, vec!["b_get", "a_get"]);
     }
 
     #[test]
