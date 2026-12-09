@@ -14,19 +14,28 @@ use crate::engine::{LifecycleState, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::metrics;
 
+/// 统一记录一次成功写出的网关短路响应。
+///
+/// 指标必须由所有短路入口共用，避免插件、路由、生命周期等路径各自决定是否记账，
+/// 导致部分请求在监控中完全不可见。
+pub(crate) fn record_short_circuit(ctx: &ProxyCtx, session: &Session, source: &str, status: u16) {
+    let route_id = ctx.route_id();
+    let method = session.req_header().method.as_str();
+    let status_str = metric_status_label(status);
+    metrics::PLUGIN_SHORT_CIRCUITS
+        .with_label_values(&[route_id, source, status_str])
+        .inc();
+    record_request(route_id, method, status);
+}
+
+/// 记录插件触发的短路响应。
 pub(crate) fn record_plugin_short_circuit(
     ctx: &ProxyCtx,
     session: &Session,
     plugin: &dyn GatewayPlugin,
     status: u16,
 ) {
-    let route_id = ctx.route_id();
-    let method = session.req_header().method.as_str();
-    let status_str = metric_status_label(status);
-    metrics::PLUGIN_SHORT_CIRCUITS
-        .with_label_values(&[route_id, plugin.name(), status_str])
-        .inc();
-    record_request(route_id, method, status);
+    record_short_circuit(ctx, session, plugin.name(), status);
 }
 
 impl ProxyEngine {
@@ -102,6 +111,7 @@ impl ProxyEngine {
             ctx.plugin
                 .mark_short_circuit(503, Some("ControlPlane"), Some(reason.to_string()));
             respond_short_circuit(session, 503, &body, None).await?;
+            record_short_circuit(ctx, session, "ControlPlane", 503);
             return Ok(true);
         }
 
@@ -193,8 +203,6 @@ impl ProxyEngine {
                 let path = session.req_header().uri.path();
                 debug!("请求匹配失败 path: {}", path);
                 metrics::ROUTE_MATCH_FAILURES.inc();
-                let method = session.req_header().method.as_str();
-                record_request("unmatched", method, 404);
                 ctx.plugin.mark_short_circuit(
                     404,
                     Some("Router"),
@@ -206,6 +214,7 @@ impl ProxyEngine {
                     &format!("请求匹配失败 path: {}", path),
                 );
                 respond_short_circuit(session, 404, &err_json, None).await?;
+                record_short_circuit(ctx, session, "Router", 404);
                 return Ok(true);
             }
         };
@@ -282,8 +291,8 @@ impl ProxyEngine {
             Some("Router"),
             Some("请求 URI 路径非法或无法规范化".to_string()),
         );
-        record_request("invalid_uri", session.req_header().method.as_str(), 400);
         respond_short_circuit(session, 400, &err, None).await?;
+        record_short_circuit(ctx, session, "Router", 400);
         Ok(true)
     }
 
@@ -398,9 +407,6 @@ impl ProxyEngine {
                     plugin.name(),
                     err
                 );
-                let route_id = ctx.route_id();
-                let method = session.req_header().method.as_str();
-                record_request(route_id, method, 500);
                 ctx.plugin.mark_short_circuit(
                     500,
                     Some(plugin.name()),
@@ -413,6 +419,7 @@ impl ProxyEngine {
                 );
                 let headers = handler::select_handler(ctx).decorate_short_circuit_headers(None);
                 respond_short_circuit(session, 500, &err_json, headers).await?;
+                record_short_circuit(ctx, session, plugin.name(), 500);
                 Ok(true)
             }
         }
