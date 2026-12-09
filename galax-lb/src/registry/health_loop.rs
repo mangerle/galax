@@ -67,20 +67,30 @@ impl LoadBalancerRegistry {
         }
         for lb in lbs {
             let sem = self.health_check_semaphore.clone();
+            let shutdown = self.shutdown.clone();
             tasks.spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
+                let permit = tokio::select! {
+                    permit = sem.acquire_owned() => permit,
+                    _ = shutdown.cancelled() => {
+                        lb.release_health_check_slot();
+                        return;
+                    }
+                };
+                let Ok(_permit) = permit else {
                     lb.release_health_check_slot();
                     return;
                 };
-                if let Err(panic) = std::panic::AssertUnwindSafe(lb.run_health_check_acquired())
-                    .catch_unwind()
-                    .await
-                {
-                    log::error!(
-                        "健康检查任务 panic [service={}]: {:?}",
-                        lb.service_name(),
-                        panic
-                    );
+                tokio::select! {
+                    _ = shutdown.cancelled() => {}
+                    result = std::panic::AssertUnwindSafe(lb.run_health_check_acquired()).catch_unwind() => {
+                        if let Err(panic) = result {
+                            log::error!(
+                                "健康检查任务 panic [service={}]: {:?}",
+                                lb.service_name(),
+                                panic
+                            );
+                        }
+                    }
                 }
             });
         }

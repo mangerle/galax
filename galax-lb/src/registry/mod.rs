@@ -105,9 +105,11 @@ impl LoadBalancerRegistry {
         }
     }
 
-    /// 通知所有实例订阅任务停止重连并退出。
+    /// 通知所有实例订阅任务停止重连并退出，同时中止健康检查与维护任务。
     pub fn shutdown(&self) {
         self.shutdown.cancel();
+        self.health_check_tasks.lock().abort_all();
+        self.maintenance_tasks.lock().abort_all();
     }
 
     /// 热路径无锁查找已就绪的服务级负载均衡器（直接读取 `ready_cache`）。
