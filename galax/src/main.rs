@@ -102,7 +102,7 @@ fn setup_console(
     let svc = galax_console_server::ConsoleService::new(
         gateway.clone(),
         system_info,
-        config.console.jwt_secret.clone(),
+        config.console.jwt_secret.expose_secret().to_string(),
         config.console.tls_cert.clone(),
         config.console.tls_key.clone(),
         config.background_threads,

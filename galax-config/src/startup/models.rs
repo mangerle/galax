@@ -1,4 +1,4 @@
-use galax_common::{DiscoveryConfig, TimeoutConfig};
+use galax_common::{DiscoveryConfig, SecretString, TimeoutConfig};
 use serde::{Deserialize, Serialize};
 
 /// 动态配置源的静态描述:告诉网关「去哪里拉动态配置」。
@@ -28,7 +28,7 @@ pub enum DynamicConfigSpec {
         /// 认证用户名,可选
         username: Option<String>,
         /// 认证密码,可选
-        password: Option<String>,
+        password: Option<SecretString>,
     },
 }
 
@@ -291,31 +291,18 @@ impl Default for ObservabilityConfig {
 }
 
 /// 控制台管理服务配置。
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminConsoleConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "AdminConsoleConfig::default_port")]
     pub port: u16,
     #[serde(default)]
-    pub jwt_secret: String,
+    pub jwt_secret: SecretString,
     #[serde(default)]
     pub tls_cert: Option<String>,
     #[serde(default)]
     pub tls_key: Option<String>,
-}
-
-/// 手写 Debug：`jwt_secret` 脱敏输出，避免随 `GatewayConfig` 打印时将签名密钥明文泄露至日志。
-impl std::fmt::Debug for AdminConsoleConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AdminConsoleConfig")
-            .field("enabled", &self.enabled)
-            .field("port", &self.port)
-            .field("jwt_secret", &"******")
-            .field("tls_cert", &self.tls_cert)
-            .field("tls_key", &self.tls_key)
-            .finish()
-    }
 }
 
 impl AdminConsoleConfig {
@@ -329,7 +316,7 @@ impl Default for AdminConsoleConfig {
         Self {
             enabled: false,
             port: Self::default_port(),
-            jwt_secret: String::new(),
+            jwt_secret: SecretString::default(),
             tls_cert: None,
             tls_key: None,
         }

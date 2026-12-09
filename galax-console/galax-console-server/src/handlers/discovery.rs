@@ -48,7 +48,10 @@ fn restore_redacted_secrets(new_src: &mut DiscoveryConfig, original: &DiscoveryC
                 password: old_pw, ..
             },
         ) => {
-            if new_pw.as_deref() == Some(SECRET_MASK) {
+            if new_pw
+                .as_ref()
+                .is_some_and(|password| password.expose_secret() == SECRET_MASK)
+            {
                 *new_pw = old_pw.clone();
             }
         }
@@ -268,7 +271,7 @@ mod tests {
             service_urls: vec!["http://127.0.0.1:8761/eureka".to_string()],
             refresh_interval_secs: 5,
             username: Some("admin".to_string()),
-            password: Some("eureka-secret".to_string()),
+            password: Some("eureka-secret".into()),
         };
         let redacted = to_redacted_json(&eureka);
         assert_eq!(redacted["password"], SECRET_MASK);
@@ -279,12 +282,15 @@ mod tests {
             service_urls: vec!["http://127.0.0.1:8761/eureka".to_string()],
             refresh_interval_secs: 10,
             username: Some("admin".to_string()),
-            password: Some(SECRET_MASK.to_string()),
+            password: Some(SECRET_MASK.into()),
         };
         restore_redacted_secrets(&mut updated_with_mask, &eureka);
         match &updated_with_mask {
             DiscoveryConfig::Eureka { password, .. } => {
-                assert_eq!(password.as_deref(), Some("eureka-secret"));
+                assert_eq!(
+                    password.as_ref().map(|value| value.expose_secret()),
+                    Some("eureka-secret")
+                );
             }
             _ => unreachable!(),
         }
@@ -296,7 +302,7 @@ mod tests {
             namespace: None,
             group: None,
             username: Some("nacos".to_string()),
-            password: Some("new-secret".to_string()),
+            password: Some("new-secret".into()),
         };
         let orig_nacos = DiscoveryConfig::Nacos {
             id: "na-1".to_string(),
@@ -305,13 +311,16 @@ mod tests {
             namespace: None,
             group: None,
             username: Some("nacos".to_string()),
-            password: Some("old-secret".to_string()),
+            password: Some("old-secret".into()),
         };
         assert_eq!(to_redacted_json(&orig_nacos)["password"], SECRET_MASK);
         restore_redacted_secrets(&mut updated_with_new_pw, &orig_nacos);
         match &updated_with_new_pw {
             DiscoveryConfig::Nacos { password, .. } => {
-                assert_eq!(password.as_deref(), Some("new-secret"));
+                assert_eq!(
+                    password.as_ref().map(|value| value.expose_secret()),
+                    Some("new-secret")
+                );
             }
             _ => unreachable!(),
         }

@@ -5,6 +5,7 @@ pub mod nacos;
 pub mod plugin;
 pub mod predicates;
 pub mod route;
+pub mod secret;
 pub mod service;
 pub mod timeout;
 pub mod upstream;
@@ -26,6 +27,7 @@ pub use mcp::{
 pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec, matches_wildcard_suffix};
 pub use route::RouteDefinition;
+pub use secret::SecretString;
 pub use service::{HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig};
 pub use timeout::{TcpKeepaliveConfig, TimeoutConfig};
 pub use upstream::{UpstreamProtocol, UpstreamTarget};

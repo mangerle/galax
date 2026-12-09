@@ -21,7 +21,8 @@ fn cfg_with_port(port: u16) -> GatewayConfig {
         observability: ObservabilityConfig::default(),
         console: AdminConsoleConfig {
             jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                .to_string(),
+                .to_string()
+                .into(),
             ..Default::default()
         },
     }
@@ -212,7 +213,7 @@ fn test_validate_rejects_empty_jwt_secret_when_enabled() {
     let mut cfg = cfg_with_port(8000);
     cfg.console.enabled = true;
     cfg.console.port = 39002;
-    cfg.console.jwt_secret = String::new();
+    cfg.console.jwt_secret = String::new().into();
     let err = cfg.validate().expect_err("空 jwt_secret 应校验失败");
     assert!(
         format!("{err:?}").contains("jwt_secret"),
@@ -225,7 +226,7 @@ fn test_validate_rejects_invalid_base64_jwt_secret() {
     let mut cfg = cfg_with_port(8000);
     cfg.console.enabled = true;
     cfg.console.port = 39003;
-    cfg.console.jwt_secret = "not valid base64 !!!".to_string();
+    cfg.console.jwt_secret = "not valid base64 !!!".to_string().into();
     let err = cfg
         .validate()
         .expect_err("非法 base64 的 jwt_secret 应校验失败");
@@ -240,7 +241,7 @@ fn test_validate_rejects_short_jwt_secret() {
     let mut cfg = cfg_with_port(8000);
     cfg.console.enabled = true;
     cfg.console.port = 39004;
-    cfg.console.jwt_secret = "0123456789ab".to_string();
+    cfg.console.jwt_secret = "0123456789ab".to_string().into();
     let err = cfg
         .validate()
         .expect_err("解码后 <32 字节的 jwt_secret 应校验失败");
@@ -306,7 +307,9 @@ fn test_validate_accepts_valid_discovery() {
 fn test_admin_console_config_debug_redacts_jwt_secret() {
     let mut cfg = cfg_with_port(8000);
     cfg.console.enabled = true;
-    cfg.console.jwt_secret = "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY=".to_string();
+    cfg.console.jwt_secret = "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY="
+        .to_string()
+        .into();
 
     let dbg = format!("{cfg:?}");
     assert!(

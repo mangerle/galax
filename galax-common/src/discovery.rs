@@ -1,7 +1,9 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
-use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::str::FromStr;
+
+use crate::secret::SecretString;
 
 /// DNS 服务发现的 IP 地址族过滤策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -115,7 +117,7 @@ impl ServiceInstance {
 ///
 /// 每个源携带稳定 `id`,作为 ConfigStore CRUD 定位键与运行期增删子客户端的标识;
 /// 配置未显式提供时为空串,由消费方(启动构建/数据面事件处理)兜底生成。
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DiscoveryConfig {
     /// 静态服务实例发现
@@ -146,7 +148,7 @@ pub enum DiscoveryConfig {
         /// 认证用户名,可选
         username: Option<String>,
         /// 认证密码,可选
-        password: Option<String>,
+        password: Option<SecretString>,
     },
     /// DNS 域名服务发现:定期解析域名,将 A 记录 IP 作为服务实例。
     ///
@@ -189,80 +191,8 @@ pub enum DiscoveryConfig {
         /// 认证用户名,可选
         username: Option<String>,
         /// 认证密码,可选
-        password: Option<String>,
+        password: Option<SecretString>,
     },
-}
-
-/// 手写 Debug:Nacos/Eureka 源的 `password` 输出 `******`,避免注册中心凭据进
-/// 日志/错误上下文(最小披露原则,与 UserDefinition 一致)。`GatewayConfig` 与
-/// `DynamicConfig` 的 derive(Debug) 经字段级委托自动继承此脱敏,无需各自手写。
-impl Debug for DiscoveryConfig {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        match self {
-            Self::Static {
-                id,
-                enabled,
-                services,
-            } => f
-                .debug_struct("Static")
-                .field("id", id)
-                .field("enabled", enabled)
-                .field("services", services)
-                .finish(),
-            Self::Nacos {
-                id,
-                enabled,
-                server_addr,
-                namespace,
-                group,
-                username,
-                password: _,
-            } => f
-                .debug_struct("Nacos")
-                .field("id", id)
-                .field("enabled", enabled)
-                .field("server_addr", server_addr)
-                .field("namespace", namespace)
-                .field("group", group)
-                .field("username", username)
-                .field("password", &"******")
-                .finish(),
-            Self::Dns {
-                id,
-                enabled,
-                service_name,
-                domain,
-                port,
-                resolve_interval_secs,
-                ip_version,
-            } => f
-                .debug_struct("Dns")
-                .field("id", id)
-                .field("enabled", enabled)
-                .field("service_name", service_name)
-                .field("domain", domain)
-                .field("port", port)
-                .field("resolve_interval_secs", resolve_interval_secs)
-                .field("ip_version", ip_version)
-                .finish(),
-            Self::Eureka {
-                id,
-                enabled,
-                service_urls,
-                refresh_interval_secs,
-                username,
-                password: _,
-            } => f
-                .debug_struct("Eureka")
-                .field("id", id)
-                .field("enabled", enabled)
-                .field("service_urls", service_urls)
-                .field("refresh_interval_secs", refresh_interval_secs)
-                .field("username", username)
-                .field("password", &"******")
-                .finish(),
-        }
-    }
 }
 
 impl DiscoveryConfig {

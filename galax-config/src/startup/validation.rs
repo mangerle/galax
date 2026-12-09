@@ -164,7 +164,7 @@ impl GatewayConfig {
         if self.console.port == 0 {
             anyhow::bail!("console.port 不能为 0");
         }
-        let jwt_secret = self.console.jwt_secret.trim();
+        let jwt_secret = self.console.jwt_secret.expose_secret().trim();
         if jwt_secret.is_empty() {
             anyhow::bail!("console.jwt_secret 不能为空,请配置一个 base64 编码的 ≥32 字节随机密钥");
         }
@@ -213,7 +213,9 @@ impl GatewayConfig {
     pub fn collect_security_warnings(&self) -> Vec<String> {
         const SHIPPED_DEFAULT_SECRET: &str = "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY=";
         let mut warnings = Vec::new();
-        if self.console.enabled && self.console.jwt_secret.trim() == SHIPPED_DEFAULT_SECRET {
+        if self.console.enabled
+            && self.console.jwt_secret.expose_secret().trim() == SHIPPED_DEFAULT_SECRET
+        {
             warnings.push(
                 "console.jwt_secret 使用的是仓库内置默认密钥,该值公开可知,任何看过仓库的人 \
                  都能伪造管理员令牌。生产环境必须更换:`openssl rand -base64 32` 生成随机密钥"

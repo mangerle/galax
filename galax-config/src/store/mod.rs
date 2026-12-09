@@ -51,7 +51,9 @@ impl DynamicConfigSpec {
                     group.clone(),
                     data_id.clone(),
                     username.clone(),
-                    password.clone(),
+                    password
+                        .as_ref()
+                        .map(|value| value.expose_secret().to_string()),
                 )
                 .await?;
                 Arc::new(store)

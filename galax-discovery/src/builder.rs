@@ -61,7 +61,9 @@ pub async fn build_discovery_client_from_config(
                 namespace.clone(),
                 group.clone(),
                 username.clone(),
-                password.clone(),
+                password
+                    .as_ref()
+                    .map(|value| value.expose_secret().to_string()),
             )
             .await?;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
@@ -113,7 +115,9 @@ pub async fn build_discovery_client_from_config(
                 service_urls.clone(),
                 *refresh_interval_secs,
                 username.clone(),
-                password.clone(),
+                password
+                    .as_ref()
+                    .map(|value| value.expose_secret().to_string()),
             )
             .await;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
