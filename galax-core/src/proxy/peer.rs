@@ -12,7 +12,7 @@ use pingora::upstreams::peer::HttpPeer;
 use tokio::sync::Notify;
 
 use galax_common::{TimeoutConfig, UpstreamProtocol};
-use galax_plugin::{PeerCandidateSelection, PeerCandidates};
+use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginPhase};
 
 use super::ProxyCtx;
 
@@ -102,19 +102,30 @@ impl ProxyEngine {
             if let Some(ref matched) = ctx.matched_entry {
                 for entry in matched.data.plugins.upstream_peer_filters.iter() {
                     ctx.plugin.set_active_slot(entry.slot);
-                    if let Err(e) =
+                    if let Err(plugin_error) =
                         entry
                             .plugin
                             .upstream_peer_filter(session, &mut candidates, &mut ctx.plugin)
                     {
-                        error!(
-                            "插件 [{}] 执行 upstream_peer_filter 失败: {:?}",
+                        if entry
+                            .plugin
+                            .error_policy(PluginPhase::UpstreamPeer)
+                            .should_abort()
+                        {
+                            error!(
+                                "插件 [{}] 执行 upstream_peer_filter 失败，按 Fail-Closed 策略终止选点: {:?}",
+                                entry.plugin.name(),
+                                plugin_error
+                            );
+                            return Err(pingora::Error::new_str(
+                                proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR,
+                            ));
+                        }
+                        log::warn!(
+                            "插件 [{}] 执行 upstream_peer_filter 失败，按 Fail-Open 策略跳过: {:?}",
                             entry.plugin.name(),
-                            e
+                            plugin_error
                         );
-                        return Err(pingora::Error::new_str(
-                            proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR,
-                        ));
                     }
                 }
             }

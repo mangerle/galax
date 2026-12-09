@@ -47,6 +47,46 @@ impl<'a, T> HookOutput<'a, T> {
     }
 }
 
+/// 插件生命周期阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginPhase {
+    Request,
+    RequestBody,
+    UpstreamPeer,
+    ResponseHeader,
+    ResponseBody,
+    ProxyError,
+    Logging,
+}
+
+impl PluginPhase {
+    /// 返回该阶段默认错误策略。
+    pub const fn default_error_policy(self) -> PluginErrorPolicy {
+        match self {
+            Self::Request | Self::RequestBody | Self::UpstreamPeer | Self::ResponseHeader => {
+                PluginErrorPolicy::FailClosed
+            }
+            Self::ResponseBody | Self::ProxyError | Self::Logging => PluginErrorPolicy::FailOpen,
+        }
+    }
+}
+
+/// 插件钩子执行失败时的网关策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginErrorPolicy {
+    /// 终止当前请求或响应流，防止安全或数据转换插件失效后继续放行。
+    FailClosed,
+    /// 记录并跳过错失插件，优先保持主链路可用。
+    FailOpen,
+}
+
+impl PluginErrorPolicy {
+    /// 是否必须终止当前阶段。
+    pub const fn should_abort(self) -> bool {
+        matches!(self, Self::FailClosed)
+    }
+}
+
 /// 插件参与的 Pingora 代理生命周期阶段位掩码。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PluginPhases(u8);
@@ -166,7 +206,12 @@ pub trait GatewayPlugin: Send + Sync {
 
     /// 声明插件实际参与的代理生命周期阶段位掩码。
     fn phases(&self) -> PluginPhases {
-        PluginPhases::ALL
+        PluginPhases::EMPTY
+    }
+
+    /// 返回插件在指定阶段的错误策略；默认由阶段安全边界决定。
+    fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
+        phase.default_error_policy()
     }
 
     /// 尝试原位热更新插件配置（有状态插件如熔断器/限流器可覆写以保留运行时统计）。
@@ -449,6 +494,38 @@ mod tests {
         fn phases(&self) -> PluginPhases {
             PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER | PluginPhases::LOGGING
         }
+    }
+
+    #[test]
+    fn test_plugin_error_policy_defaults_follow_phase_boundaries() {
+        assert_eq!(
+            PluginPhase::Request.default_error_policy(),
+            PluginErrorPolicy::FailClosed
+        );
+        assert_eq!(
+            PluginPhase::RequestBody.default_error_policy(),
+            PluginErrorPolicy::FailClosed
+        );
+        assert_eq!(
+            PluginPhase::UpstreamPeer.default_error_policy(),
+            PluginErrorPolicy::FailClosed
+        );
+        assert_eq!(
+            PluginPhase::ResponseHeader.default_error_policy(),
+            PluginErrorPolicy::FailClosed
+        );
+        assert_eq!(
+            PluginPhase::ResponseBody.default_error_policy(),
+            PluginErrorPolicy::FailOpen
+        );
+        assert_eq!(
+            PluginPhase::ProxyError.default_error_policy(),
+            PluginErrorPolicy::FailOpen
+        );
+        assert_eq!(
+            PluginPhase::Logging.default_error_policy(),
+            PluginErrorPolicy::FailOpen
+        );
     }
 
     #[test]

@@ -2,7 +2,8 @@ use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::runtime::{PluginBuildContext, ServiceEndpointResolver};
 use crate::traits::{
-    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginErrorPolicy,
+    PluginPhase, PluginPhases,
 };
 use bytes::Bytes;
 use http::HeaderMap;
@@ -333,6 +334,13 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 
     fn phases(&self) -> PluginPhases {
         PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
+    }
+
+    fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
+        match phase {
+            PluginPhase::Request | PluginPhase::RequestBody => PluginErrorPolicy::FailOpen,
+            _ => phase.default_error_policy(),
+        }
     }
 
     fn attach_build_context(&self, context: &PluginBuildContext) {

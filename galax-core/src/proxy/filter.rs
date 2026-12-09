@@ -5,7 +5,7 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 
 use crate::ProxyCtx;
-use galax_plugin::{GatewayPlugin, HookOutput, PluginAction};
+use galax_plugin::{GatewayPlugin, HookOutput, PluginAction, PluginPhase};
 
 use super::handler;
 use super::metrics_labels::{metric_status_label, record_request};
@@ -342,11 +342,18 @@ impl ProxyEngine {
                         break;
                     }
                     Err(err) => {
-                        found = Some(HookAbort::Error {
-                            idx,
-                            err: err.into(),
-                        });
-                        break;
+                        if plugin.error_policy(PluginPhase::Request).should_abort() {
+                            found = Some(HookAbort::Error {
+                                idx,
+                                err: anyhow::Error::from(err),
+                            });
+                            break;
+                        }
+                        log::warn!(
+                            "插件 [{}] 请求过滤失败，按 Fail-Open 策略跳过: {:?}",
+                            plugin.name(),
+                            err
+                        );
                     }
                 }
             }

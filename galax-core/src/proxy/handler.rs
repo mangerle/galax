@@ -7,7 +7,7 @@ use pingora::upstreams::peer::HttpPeer;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayState};
-use galax_plugin::{HookOutput, PluginAction, ResponseBodyAction};
+use galax_plugin::{HookOutput, PluginAction, PluginPhase, ResponseBodyAction};
 use galax_router::{RouteEntry, UpstreamTarget};
 
 use super::filter::record_plugin_short_circuit;
@@ -51,19 +51,40 @@ async fn run_response_plugins(
     session: &mut Session,
     upstream_response: &mut ResponseHeader,
     ctx: &mut ProxyCtx,
-) {
+) -> pingora::Result<()> {
     if let Some(ref matched) = ctx.matched_entry {
         for entry in matched.data.plugins.response_filters.iter() {
             ctx.plugin.set_active_slot(entry.slot);
-            if let Err(e) =
+            if let Err(plugin_error) =
                 entry
                     .plugin
                     .response_filter(session, upstream_response, &mut ctx.plugin)
             {
-                error!("后置插件 [{}] 执行失败: {:?}", entry.plugin.name(), e);
+                if entry
+                    .plugin
+                    .error_policy(PluginPhase::ResponseHeader)
+                    .should_abort()
+                {
+                    error!(
+                        "后置插件 [{}] 执行失败，按 Fail-Closed 策略终止响应: {:?}",
+                        entry.plugin.name(),
+                        plugin_error
+                    );
+                    return Err(pingora::Error::because(
+                        pingora::ErrorType::InternalError,
+                        "响应头插件执行失败",
+                        anyhow::Error::from(plugin_error),
+                    ));
+                }
+                log::warn!(
+                    "后置插件 [{}] 执行失败，按 Fail-Open 策略跳过: {:?}",
+                    entry.plugin.name(),
+                    plugin_error
+                );
             }
         }
     }
+    Ok(())
 }
 
 /// 注入 DNS 发现源的真实域名 Host 头。
@@ -166,8 +187,7 @@ impl RouteProtocolHandler {
             }
             Self::Mcp => McpProtocolAdapter::on_response_filter(ctx, upstream_response),
         }
-        run_response_plugins(session, upstream_response, ctx).await;
-        Ok(())
+        run_response_plugins(session, upstream_response, ctx).await
     }
 
     /// 上游响应体流式过滤阶段。
@@ -333,11 +353,18 @@ impl RouteProtocolHandler {
                         break;
                     }
                     Err(err) => {
-                        found = Some(BodyAbort::Error {
-                            idx,
-                            err: err.into(),
-                        });
-                        break;
+                        if plugin.error_policy(PluginPhase::RequestBody).should_abort() {
+                            found = Some(BodyAbort::Error {
+                                idx,
+                                err: anyhow::Error::from(err),
+                            });
+                            break;
+                        }
+                        log::warn!(
+                            "插件 [{}] 请求体过滤失败，按 Fail-Open 策略跳过: {:?}",
+                            plugin.name(),
+                            err
+                        );
                     }
                 }
             }
@@ -433,11 +460,23 @@ impl RouteProtocolHandler {
                         found = Some((idx, reason));
                         break;
                     }
-                    Err(e) => {
+                    Err(error) => {
+                        if plugin
+                            .error_policy(PluginPhase::ResponseBody)
+                            .should_abort()
+                        {
+                            log::error!(
+                                "插件 [name={}] 执行 response_body_filter 失败，按 Fail-Closed 策略截断响应: {:?}",
+                                plugin.name(),
+                                error
+                            );
+                            found = Some((idx, format!("响应体插件执行失败: {error}")));
+                            break;
+                        }
                         log::warn!(
-                            "插件 [name={}] 执行 response_body_filter 失败: {:?}",
+                            "插件 [name={}] 执行 response_body_filter 失败，按 Fail-Open 策略跳过: {:?}",
                             plugin.name(),
-                            e
+                            error
                         );
                     }
                 }

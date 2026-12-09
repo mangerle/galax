@@ -1,7 +1,10 @@
 use super::transform_ops::{TransformOp, apply_all_transforms};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases, ResponseBodyAction};
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, PluginErrorPolicy, PluginPhase, PluginPhases,
+    ResponseBodyAction,
+};
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -90,6 +93,13 @@ impl GatewayPlugin for ResponseTransformPlugin {
 
     fn phases(&self) -> PluginPhases {
         PluginPhases::RESPONSE_FILTER | PluginPhases::RESPONSE_BODY_FILTER
+    }
+
+    fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
+        match phase {
+            PluginPhase::ResponseBody => PluginErrorPolicy::FailClosed,
+            _ => phase.default_error_policy(),
+        }
     }
 
     fn response_filter(

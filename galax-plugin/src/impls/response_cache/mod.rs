@@ -5,8 +5,8 @@ mod runtime;
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::traits::{
-    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
-    ResponseBodyAction,
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginErrorPolicy,
+    PluginPhase, PluginPhases, ResponseBodyAction,
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -108,6 +108,13 @@ impl GatewayPlugin for ResponseCachePlugin {
         PluginPhases::REQUEST_FILTER
             | PluginPhases::RESPONSE_FILTER
             | PluginPhases::RESPONSE_BODY_FILTER
+    }
+
+    fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
+        match phase {
+            PluginPhase::ResponseHeader | PluginPhase::ResponseBody => PluginErrorPolicy::FailOpen,
+            _ => phase.default_error_policy(),
+        }
     }
 
     fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {

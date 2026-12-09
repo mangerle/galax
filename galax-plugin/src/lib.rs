@@ -24,6 +24,6 @@ pub use plugin_error::{PluginError, PluginResult};
 pub use runtime::{BodyMemoryBudget, PluginBuildContext, ServiceEndpointResolver};
 
 pub use traits::{
-    CompiledPluginPipeline, GatewayPlugin, HookOutput, PluginAction, PluginCreator, PluginPhases,
-    ResponseBodyAction, SlottedPlugin,
+    CompiledPluginPipeline, GatewayPlugin, HookOutput, PluginAction, PluginCreator,
+    PluginErrorPolicy, PluginPhase, PluginPhases, ResponseBodyAction, SlottedPlugin,
 };

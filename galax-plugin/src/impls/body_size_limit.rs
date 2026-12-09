@@ -1,7 +1,7 @@
 use crate::context::PluginCtx;
 use crate::traits::{
-    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
-    ResponseBodyAction,
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginErrorPolicy,
+    PluginPhase, PluginPhases, ResponseBodyAction,
 };
 use bytes::Bytes;
 use pingora::proxy::Session;
@@ -67,6 +67,13 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         PluginPhases::REQUEST_FILTER
             | PluginPhases::REQUEST_BODY_FILTER
             | PluginPhases::RESPONSE_BODY_FILTER
+    }
+
+    fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
+        match phase {
+            PluginPhase::ResponseBody => PluginErrorPolicy::FailClosed,
+            _ => phase.default_error_policy(),
+        }
     }
 
     fn request_filter<'a>(
