@@ -1354,6 +1354,7 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures",
  "galax-common",
  "galax-config",
  "galax-console-server",

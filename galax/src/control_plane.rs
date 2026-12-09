@@ -1,6 +1,9 @@
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 use tokio::task::JoinSet;
@@ -42,13 +45,42 @@ pub struct ControlPlaneService {
     config: ControlPlaneConfig,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlTask {
     ConfigStore,
     HealthCheck,
     McpRefresh,
     DynamicRoute,
     StartupConfig,
+}
+
+/// 控制面任务的重要性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskKind {
+    /// 主链路任务退出会使配置或路由状态失去维护能力。
+    Critical,
+    /// 可选增强任务退出只降低热更新能力，不应直接拖垮数据面。
+    Degraded,
+}
+
+/// 控制面任务退出结果。
+struct TaskCompletion {
+    task: ControlTask,
+    kind: TaskKind,
+    panicked: bool,
+}
+
+/// 在任务边界捕获 panic，保证可选任务 panic 也能被控制面识别并降级处理。
+async fn run_managed_task<F>(task: ControlTask, kind: TaskKind, future: F) -> TaskCompletion
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let panicked = AssertUnwindSafe(future).catch_unwind().await.is_err();
+    TaskCompletion {
+        task,
+        kind,
+        panicked,
+    }
 }
 
 impl ControlPlaneService {
@@ -110,31 +142,35 @@ impl Service for ControlPlaneService {
         let mut tasks = JoinSet::new();
 
         let gw_cfg = self.gateway.clone();
-        tasks.spawn(async move {
-            run_config_store_loop(gw_cfg, store_init).await;
-            ControlTask::ConfigStore
-        });
+        tasks.spawn(run_managed_task(
+            ControlTask::ConfigStore,
+            TaskKind::Critical,
+            run_config_store_loop(gw_cfg, store_init),
+        ));
 
         let gw_hc = self.gateway.clone();
         let lb_hc = self.lb_registry.clone();
-        tasks.spawn(async move {
-            run_health_check_loop(gw_hc, lb_hc).await;
-            ControlTask::HealthCheck
-        });
+        tasks.spawn(run_managed_task(
+            ControlTask::HealthCheck,
+            TaskKind::Critical,
+            run_health_check_loop(gw_hc, lb_hc),
+        ));
 
         let gw_mcp = self.gateway.clone();
-        tasks.spawn(async move {
-            run_mcp_refresh_loop(gw_mcp).await;
-            ControlTask::McpRefresh
-        });
+        tasks.spawn(run_managed_task(
+            ControlTask::McpRefresh,
+            TaskKind::Degraded,
+            run_mcp_refresh_loop(gw_mcp),
+        ));
 
         if self.config.dynamic_route {
             let gw_dr = self.gateway.clone();
             let discovery_client = self.gateway.control.discovery.clone();
-            tasks.spawn(async move {
-                run_dynamic_route_loop(gw_dr, discovery_client).await;
-                ControlTask::DynamicRoute
-            });
+            tasks.spawn(run_managed_task(
+                ControlTask::DynamicRoute,
+                TaskKind::Critical,
+                run_dynamic_route_loop(gw_dr, discovery_client),
+            ));
         } else {
             log::info!("dynamic_route 未开启，跳过兜底路由衍生协程");
         }
@@ -143,30 +179,47 @@ impl Service for ControlPlaneService {
         let sc_path = self.config.startup_config_path.clone();
         let init_timeout = self.config.initial_timeout.clone();
         let init_log_level = self.config.initial_log_level.clone();
-        tasks.spawn(async move {
-            run_startup_config_watch_loop(gw_sc, sc_path, init_timeout, init_log_level).await;
-            ControlTask::StartupConfig
-        });
+        tasks.spawn(run_managed_task(
+            ControlTask::StartupConfig,
+            TaskKind::Degraded,
+            run_startup_config_watch_loop(gw_sc, sc_path, init_timeout, init_log_level),
+        ));
 
-        // 3. 运行期同步监控后台协程退出/panic；任何关键任务提前结束都触发受控降级退出。
-        let runtime_failure = tokio::select! {
-            _ = shutdown.changed() => false,
-            res = tasks.join_next() => {
-                match res {
-                    Some(Ok(task)) => {
-                        log::error!("控制面关键后台任务 [{:?}] 在未收到停机信号前意外退出", task);
-                    }
-                    Some(Err(e)) if e.is_panic() => {
-                        log::error!("控制面关键后台任务发生 panic: {:?}", e);
-                    }
-                    Some(Err(e)) => {
-                        log::error!("控制面关键后台任务异常中止: {:?}", e);
-                    }
-                    None => {
-                        log::error!("所有控制面关键后台任务均已提前退出");
+        // 3. 运行期持续监控任务退出/panic；关键任务退出触发故障，非关键任务只降级。
+        let runtime_failure = loop {
+            tokio::select! {
+                _ = shutdown.changed() => break false,
+                res = tasks.join_next() => {
+                    match res {
+                        Some(Ok(completion)) if completion.kind == TaskKind::Critical => {
+                            if completion.panicked {
+                                log::error!("控制面关键后台任务 [{:?}] 发生 panic，触发全局故障", completion.task);
+                            } else {
+                                log::error!("控制面关键后台任务 [{:?}] 在未收到停机信号前意外退出", completion.task);
+                            }
+                            break true;
+                        }
+                        Some(Ok(completion)) => {
+                            if completion.panicked {
+                                log::error!("控制面可选后台任务 [{:?}] 发生 panic，进入降级运行", completion.task);
+                            } else {
+                                log::warn!("控制面可选后台任务 [{:?}] 提前退出，进入降级运行", completion.task);
+                            }
+                        }
+                        Some(Err(e)) if e.is_panic() => {
+                            log::error!("控制面后台任务发生未捕获 panic: {:?}", e);
+                            break true;
+                        }
+                        Some(Err(e)) => {
+                            log::error!("控制面后台任务异常中止: {:?}", e);
+                            break true;
+                        }
+                        None => {
+                            log::error!("所有控制面后台任务均已提前退出");
+                            break true;
+                        }
                     }
                 }
-                true
             }
         };
 
@@ -179,8 +232,15 @@ impl Service for ControlPlaneService {
         }
         let drain_result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while let Some(res) = tasks.join_next().await {
-                if let Err(e) = res {
-                    log::warn!("控制面后台任务退出异常: {:?}", e);
+                match res {
+                    Ok(completion) if completion.panicked => {
+                        log::warn!(
+                            "控制面后台任务 [{:?}] 退出时仍带有 panic 标记",
+                            completion.task
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("控制面后台任务退出异常: {:?}", e),
                 }
             }
         })
@@ -230,6 +290,9 @@ fn touches_startup_config(
 
 /// 事件驱动监听启动配置文件（如 `gateway.yaml`），支持运行期零重启热更新
 /// 全局超时基线（`timeout`）与日志过滤级别（`log.level`）。
+///
+/// watcher 初始化失败属于非致命降级：控制面继续提供既有配置对应的数据面能力，
+/// 并在后台按指数退避重建监听器；只有收到停机信号才退出循环。
 async fn run_startup_config_watch_loop(
     gateway: Arc<Gateway>,
     config_path: String,
@@ -237,17 +300,65 @@ async fn run_startup_config_watch_loop(
     mut current_log_level: Option<String>,
 ) {
     let shutdown = gateway.shutdown_token();
-    let target_path = std::path::PathBuf::from(&config_path);
+    let mut retry_delay = std::time::Duration::from_secs(1);
+
+    loop {
+        match run_startup_config_watch_session(
+            &gateway,
+            &config_path,
+            &mut current_timeout,
+            &mut current_log_level,
+            &shutdown,
+        )
+        .await
+        {
+            StartupWatchOutcome::Shutdown => break,
+            StartupWatchOutcome::Retry(error) => {
+                log::warn!(
+                    "启动配置事件监听器不可用，{} 秒后重试（当前数据面继续使用已加载配置）: {:?}",
+                    retry_delay.as_secs(),
+                    error
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay) => {}
+                    _ = shutdown.cancelled() => {
+                        log::info!("启动配置监听重试等待期间收到优雅停机信号，退出");
+                        break;
+                    }
+                }
+                retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+/// 单次启动配置监听会话结果。
+enum StartupWatchOutcome {
+    /// 收到停机信号，监听循环正常退出。
+    Shutdown,
+    /// watcher 无法建立或注册监听，需要退避后重建。
+    Retry(anyhow::Error),
+}
+
+/// 建立一次启动配置 watcher 并运行到停机信号。
+async fn run_startup_config_watch_session(
+    gateway: &Arc<Gateway>,
+    config_path: &str,
+    current_timeout: &mut TimeoutConfig,
+    current_log_level: &mut Option<String>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> StartupWatchOutcome {
+    let target_path = std::path::PathBuf::from(config_path);
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
 
-    // 有界通道桥接 notify 同步回调与异步控制面循环，避免高频率事件导致积压
+    // 有界通道桥接 notify 同步回调与异步控制面循环，避免高频率事件导致积压。
     let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(8);
     let target_for_cb = target_path.clone();
-    let debouncer_res = notify_debouncer_mini::new_debouncer(
+    let mut debouncer = match notify_debouncer_mini::new_debouncer(
         std::time::Duration::from_millis(300),
         move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
             if let Ok(events) = res
@@ -256,37 +367,24 @@ async fn run_startup_config_watch_loop(
                 let _ = tx.try_send(());
             }
         },
-    );
-
-    let mut debouncer = match debouncer_res {
-        Ok(d) => d,
-        Err(e) => {
-            log::warn!(
-                "初始化启动配置事件监听器失败，将跳过启动配置热更新: {:?}",
-                e
-            );
-            return;
-        }
+    ) {
+        Ok(debouncer) => debouncer,
+        Err(error) => return StartupWatchOutcome::Retry(anyhow::Error::new(error)),
     };
 
-    if let Err(e) = debouncer
+    if let Err(error) = debouncer
         .watcher()
         .watch(&parent, notify::RecursiveMode::NonRecursive)
     {
-        log::warn!(
-            "监听启动配置目录 [{}] 失败，将跳过启动配置热更新: {:?}",
-            parent.display(),
-            e
-        );
-        return;
+        return StartupWatchOutcome::Retry(anyhow::Error::new(error));
     }
 
-    let mut last_content = tokio::fs::read_to_string(&config_path).await.ok();
+    let mut last_content = tokio::fs::read_to_string(config_path).await.ok();
 
     loop {
         tokio::select! {
             Some(()) = rx.recv() => {
-                let Ok(content) = tokio::fs::read_to_string(&config_path).await else {
+                let Ok(content) = tokio::fs::read_to_string(config_path).await else {
                     continue;
                 };
                 if last_content.as_deref() == Some(content.as_str()) {
@@ -294,7 +392,7 @@ async fn run_startup_config_watch_loop(
                 }
                 last_content = Some(content);
 
-                let path_clone = config_path.clone();
+                let path_clone = config_path.to_string();
                 let parsed = tokio::task::spawn_blocking(move || {
                     GatewayConfig::load_from_path(&path_clone)
                 })
@@ -312,10 +410,10 @@ async fn run_startup_config_watch_loop(
                     }
                 };
 
-                if new_cfg.timeout != current_timeout {
+                if new_cfg.timeout != *current_timeout {
                     match gateway.update_global_timeouts(&new_cfg.timeout).await {
                         Ok(()) => {
-                            current_timeout = new_cfg.timeout;
+                            *current_timeout = new_cfg.timeout;
                             log::info!("已热更新全局默认超时基线（timeout）");
                         }
                         Err(e) => {
@@ -327,11 +425,11 @@ async fn run_startup_config_watch_loop(
                     }
                 }
 
-                if new_cfg.log.level != current_log_level {
+                if new_cfg.log.level != *current_log_level {
                     let target_level = new_cfg.log.level.as_deref().unwrap_or("info");
                     match crate::logging::update_log_level(target_level) {
                         Ok(()) => {
-                            current_log_level = new_cfg.log.level;
+                            *current_log_level = new_cfg.log.level;
                             log::info!(
                                 "已热更新全局日志过滤级别: level={}",
                                 current_log_level.as_deref().unwrap_or("info")
@@ -346,8 +444,25 @@ async fn run_startup_config_watch_loop(
             _ = shutdown.cancelled() => {
                 drop(debouncer);
                 log::info!("启动配置事件监听任务收到优雅停机信号，退出");
-                break;
+                return StartupWatchOutcome::Shutdown;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn managed_degraded_task_captures_panic_for_degraded_handling() {
+        let completion = run_managed_task(ControlTask::StartupConfig, TaskKind::Degraded, async {
+            panic!("测试用可选任务 panic")
+        })
+        .await;
+
+        assert_eq!(completion.task, ControlTask::StartupConfig);
+        assert_eq!(completion.kind, TaskKind::Degraded);
+        assert!(completion.panicked);
     }
 }
