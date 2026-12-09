@@ -1,16 +1,16 @@
 use std::time::Duration;
 
-use log::{debug, error};
+use log::debug;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayState};
-use galax_plugin::{HookOutput, PluginAction, PluginPhase, ResponseBodyAction};
 use galax_router::{RouteEntry, UpstreamTarget};
 
-use super::filter::record_plugin_short_circuit;
+use super::filter::{record_plugin_short_circuit, record_short_circuit};
+use super::plugin_runner::{RequestPluginOutcome, run_request_body_filters};
 use super::proxy_err;
 use crate::engine::ProxyEngine;
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
@@ -44,47 +44,6 @@ pub(crate) fn select_handler(ctx: &ProxyCtx) -> RouteProtocolHandler {
     } else {
         RouteProtocolHandler::Http
     }
-}
-
-/// 运行通用于 HTTP 与 MCP 的后置 `response_filter` 插件链。
-async fn run_response_plugins(
-    session: &mut Session,
-    upstream_response: &mut ResponseHeader,
-    ctx: &mut ProxyCtx,
-) -> pingora::Result<()> {
-    if let Some(ref matched) = ctx.matched_entry {
-        for entry in matched.data.plugins.response_filters.iter() {
-            ctx.plugin.set_active_slot(entry.slot);
-            if let Err(plugin_error) =
-                entry
-                    .plugin
-                    .response_filter(session, upstream_response, &mut ctx.plugin)
-            {
-                if entry
-                    .plugin
-                    .error_policy(PluginPhase::ResponseHeader)
-                    .should_abort()
-                {
-                    error!(
-                        "后置插件 [{}] 执行失败，按 Fail-Closed 策略终止响应: {:?}",
-                        entry.plugin.name(),
-                        plugin_error
-                    );
-                    return Err(pingora::Error::because(
-                        pingora::ErrorType::InternalError,
-                        "响应头插件执行失败",
-                        anyhow::Error::from(plugin_error),
-                    ));
-                }
-                log::warn!(
-                    "后置插件 [{}] 执行失败，按 Fail-Open 策略跳过: {:?}",
-                    entry.plugin.name(),
-                    plugin_error
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 /// 注入 DNS 发现源的真实域名 Host 头。
@@ -187,7 +146,16 @@ impl RouteProtocolHandler {
             }
             Self::Mcp => McpProtocolAdapter::on_response_filter(ctx, upstream_response),
         }
-        run_response_plugins(session, upstream_response, ctx).await
+        if let Some(ref matched) = ctx.matched_entry {
+            super::plugin_runner::run_response_filters(
+                session,
+                upstream_response,
+                &matched.data.plugins,
+                &mut ctx.plugin,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// 上游响应体流式过滤阶段。
@@ -310,131 +278,112 @@ impl RouteProtocolHandler {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        enum BodyAbort {
-            ShortCircuit {
-                idx: usize,
-                status: u16,
-                body: bytes::Bytes,
-                headers: Option<Vec<(String, String)>>,
-                reason: Option<String>,
-            },
-            Error {
-                idx: usize,
-                err: anyhow::Error,
-            },
-        }
-
-        let abort = if let Some(ref matched) = ctx.matched_entry {
-            let mut found = None;
-            for (idx, entry) in matched.data.plugins.request_body_filters.iter().enumerate() {
-                let plugin = &entry.plugin;
-                ctx.plugin.set_active_slot(entry.slot);
-                let action =
-                    match plugin.request_body_filter(session, body, end_of_stream, &mut ctx.plugin)
-                    {
-                        HookOutput::Ready(res) => res,
-                        HookOutput::Pending(fut) => fut.await,
-                    };
-                match action {
-                    Ok(PluginAction::Continue) => {}
-                    Ok(PluginAction::ShortCircuit {
-                        status,
-                        body: sc_body,
-                        headers,
-                        reason,
-                    }) => {
-                        found = Some(BodyAbort::ShortCircuit {
-                            idx,
-                            status,
-                            body: sc_body,
-                            headers,
-                            reason,
-                        });
-                        break;
-                    }
-                    Err(err) => {
-                        if plugin.error_policy(PluginPhase::RequestBody).should_abort() {
-                            found = Some(BodyAbort::Error {
-                                idx,
-                                err: anyhow::Error::from(err),
-                            });
-                            break;
-                        }
-                        log::warn!(
-                            "插件 [{}] 请求体过滤失败，按 Fail-Open 策略跳过: {:?}",
-                            plugin.name(),
-                            err
-                        );
-                    }
-                }
-            }
-            found
-        } else {
-            return Ok(());
+        let outcome = {
+            let Some(matched) = ctx.matched_entry.as_ref() else {
+                return Ok(());
+            };
+            run_request_body_filters(
+                session,
+                body,
+                end_of_stream,
+                &matched.data.plugins,
+                &mut ctx.plugin,
+            )
+            .await
         };
 
-        let Some(abort) = abort else {
-            return Ok(());
-        };
-        match abort {
-            BodyAbort::ShortCircuit {
-                idx,
-                status,
-                body: sc_body,
-                headers,
-                reason,
-            } => {
-                let plugin = ctx
-                    .matched_entry
-                    .as_ref()
-                    .map(|m| m.data.plugins.request_body_filters[idx].plugin.clone())
-                    .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
-                ctx.plugin
-                    .mark_short_circuit(status, Some(plugin.name()), reason);
-                record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                respond_short_circuit(session, status, &sc_body, headers).await?;
-                *body = None;
-                let req_id = ctx.plugin.ensure_request_id().to_string();
-                log::warn!(
-                    "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
-                    req_id,
-                    plugin.name(),
-                    status,
-                    ctx.plugin
-                        .short_circuit_reason
-                        .as_deref()
-                        .unwrap_or("未提供详情")
-                );
-                Err(pingora::Error::new(pingora::ErrorType::ReadError))
+        match outcome {
+            RequestPluginOutcome::Continue => Ok(()),
+            RequestPluginOutcome::ShortCircuit(short_circuit) => {
+                Self::respond_request_body_short_circuit(session, body, ctx, short_circuit).await
             }
-            BodyAbort::Error { idx, err } => {
-                let plugin = ctx
-                    .matched_entry
-                    .as_ref()
-                    .map(|m| m.data.plugins.request_body_filters[idx].plugin.clone())
-                    .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
-                log::error!(
-                    "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
-                    ctx.plugin.ensure_request_id(),
-                    plugin.name(),
-                    err
-                );
-                ctx.plugin.mark_short_circuit(
-                    500,
-                    Some(plugin.name()),
-                    Some(format!("请求体插件执行异常: {:?}", err)),
-                );
-                record_plugin_short_circuit(ctx, session, plugin.as_ref(), 500);
-                let err_json = GatewayErrorResponse::new_json(
-                    None,
-                    "Internal Server Error",
-                    "网关内部插件请求体处理失败",
-                );
-                respond_short_circuit(session, 500, &err_json, None).await?;
-                *body = None;
-                Err(pingora::Error::new(pingora::ErrorType::ReadError))
+            RequestPluginOutcome::Failed { index, error } => {
+                Self::respond_request_body_failure(session, body, ctx, index, &error).await
             }
         }
+    }
+
+    /// 写回请求体插件短路响应。
+    async fn respond_request_body_short_circuit(
+        session: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        ctx: &mut ProxyCtx,
+        short_circuit: super::plugin_runner::RequestPluginShortCircuit,
+    ) -> pingora::Result<()> {
+        let plugin = ctx
+            .matched_entry
+            .as_ref()
+            .map(|matched| {
+                matched.data.plugins.request_body_filters[short_circuit.index]
+                    .plugin
+                    .clone()
+            })
+            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+        ctx.plugin.mark_short_circuit(
+            short_circuit.status,
+            Some(plugin.name()),
+            short_circuit.reason,
+        );
+        respond_short_circuit(
+            session,
+            short_circuit.status,
+            &short_circuit.body,
+            short_circuit.headers,
+        )
+        .await?;
+        record_plugin_short_circuit(ctx, session, plugin.as_ref(), short_circuit.status);
+        *body = None;
+        let request_id = ctx.plugin.ensure_request_id().to_string();
+        log::warn!(
+            "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
+            request_id,
+            plugin.name(),
+            short_circuit.status,
+            ctx.plugin
+                .short_circuit_reason
+                .as_deref()
+                .unwrap_or("未提供详情")
+        );
+        Err(pingora::Error::new(pingora::ErrorType::ReadError))
+    }
+
+    /// 写回请求体插件 Fail-Closed 错误响应。
+    async fn respond_request_body_failure(
+        session: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        ctx: &mut ProxyCtx,
+        index: usize,
+        error: &anyhow::Error,
+    ) -> pingora::Result<()> {
+        let plugin = ctx
+            .matched_entry
+            .as_ref()
+            .map(|matched| {
+                matched.data.plugins.request_body_filters[index]
+                    .plugin
+                    .clone()
+            })
+            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+        log::error!(
+            "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
+            ctx.plugin.ensure_request_id(),
+            plugin.name(),
+            error
+        );
+        ctx.plugin.mark_short_circuit(
+            500,
+            Some(plugin.name()),
+            Some(format!("请求体插件执行异常: {error:?}")),
+        );
+        let error_body = GatewayErrorResponse::new_json(
+            None,
+            "Internal Server Error",
+            "网关内部插件请求体处理失败",
+        );
+        respond_short_circuit(session, 500, &error_body, None).await?;
+        record_short_circuit(ctx, session, plugin.name(), 500);
+        *body = None;
+        Err(pingora::Error::new(pingora::ErrorType::ReadError))
     }
 
     fn http_response_body_filter(
@@ -443,75 +392,49 @@ impl RouteProtocolHandler {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<Duration>> {
-        let sc = if let Some(ref matched) = ctx.matched_entry {
-            let mut found = None;
-            for (idx, entry) in matched
-                .data
-                .plugins
-                .response_body_filters
-                .iter()
-                .enumerate()
-            {
-                let plugin = &entry.plugin;
-                ctx.plugin.set_active_slot(entry.slot);
-                match plugin.response_body_filter(session, body, end_of_stream, &mut ctx.plugin) {
-                    Ok(ResponseBodyAction::Continue) => {}
-                    Ok(ResponseBodyAction::Truncate { reason }) => {
-                        found = Some((idx, reason));
-                        break;
-                    }
-                    Err(error) => {
-                        if plugin
-                            .error_policy(PluginPhase::ResponseBody)
-                            .should_abort()
-                        {
-                            log::error!(
-                                "插件 [name={}] 执行 response_body_filter 失败，按 Fail-Closed 策略截断响应: {:?}",
-                                plugin.name(),
-                                error
-                            );
-                            found = Some((idx, format!("响应体插件执行失败: {error}")));
-                            break;
-                        }
-                        log::warn!(
-                            "插件 [name={}] 执行 response_body_filter 失败，按 Fail-Open 策略跳过: {:?}",
-                            plugin.name(),
-                            error
-                        );
-                    }
-                }
-            }
-            found
-        } else {
-            return Ok(None);
+        let failure = {
+            let Some(matched) = ctx.matched_entry.as_ref() else {
+                return Ok(None);
+            };
+            super::plugin_runner::run_response_body_filters(
+                session,
+                body,
+                end_of_stream,
+                &matched.data.plugins,
+                &mut ctx.plugin,
+            )
         };
 
-        if let Some((idx, reason)) = sc {
-            let plugin = ctx
-                .matched_entry
-                .as_ref()
-                .map(|m| m.data.plugins.response_body_filters[idx].plugin.clone())
-                .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
-            *body = None;
-            let status = ctx.plugin.upstream_status.unwrap_or(502);
+        let Some(failure) = failure else {
+            return Ok(None);
+        };
+        let plugin = ctx
+            .matched_entry
+            .as_ref()
+            .map(|matched| {
+                matched.data.plugins.response_body_filters[failure.plugin_index]
+                    .plugin
+                    .clone()
+            })
+            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+        *body = None;
+        let status = ctx.plugin.upstream_status.unwrap_or(502);
+        ctx.plugin
+            .mark_short_circuit(status, Some(plugin.name()), Some(failure.reason));
+        ctx.plugin.response_body_truncated = true;
+        record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
+        let request_id = ctx.plugin.ensure_request_id().to_string();
+        log::warn!(
+            "[{}] 插件 [{}] 在响应体阶段截断(status={}),已终止响应 | 原因: {}",
+            request_id,
+            plugin.name(),
+            status,
             ctx.plugin
-                .mark_short_circuit(status, Some(plugin.name()), Some(reason));
-            ctx.plugin.response_body_truncated = true;
-            record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-            let req_id = ctx.plugin.ensure_request_id().to_string();
-            log::warn!(
-                "[{}] 插件 [{}] 在响应体阶段短路(status={}),已截断响应 | 原因: {}",
-                req_id,
-                plugin.name(),
-                status,
-                ctx.plugin
-                    .short_circuit_reason
-                    .as_deref()
-                    .unwrap_or("未提供详情")
-            );
-            return Err(pingora::Error::new(pingora::ErrorType::ReadError));
-        }
-        Ok(None)
+                .short_circuit_reason
+                .as_deref()
+                .unwrap_or("未提供详情")
+        );
+        Err(pingora::Error::new(pingora::ErrorType::ReadError))
     }
 }
 

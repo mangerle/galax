@@ -5,6 +5,7 @@ pub mod logging;
 pub(crate) mod metrics_labels;
 pub mod path;
 pub mod peer;
+pub mod plugin_runner;
 pub mod timeout;
 
 pub use ctx::ProxyCtx;

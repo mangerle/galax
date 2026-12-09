@@ -5,11 +5,12 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 
 use crate::ProxyCtx;
-use galax_plugin::{GatewayPlugin, HookOutput, PluginAction, PluginPhase};
+use galax_plugin::GatewayPlugin;
 
 use super::handler;
 use super::metrics_labels::{metric_status_label, record_request};
 use super::path::rewrite_path;
+use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::engine::{LifecycleState, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::metrics;
@@ -301,135 +302,101 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
-        enum HookAbort {
-            ShortCircuit {
-                idx: usize,
-                status: u16,
-                body: bytes::Bytes,
-                headers: Option<Vec<(String, String)>>,
-                reason: Option<String>,
-            },
-            Error {
-                idx: usize,
-                err: anyhow::Error,
-            },
-        }
-
-        let abort = if let Some(ref matched) = ctx.matched_entry {
-            let mut found = None;
-            for (idx, entry) in matched.data.plugins.request_filters.iter().enumerate() {
-                let plugin = &entry.plugin;
-                ctx.plugin.set_active_slot(entry.slot);
-                let action = match plugin.request_filter(session, &mut ctx.plugin) {
-                    HookOutput::Ready(res) => res,
-                    HookOutput::Pending(fut) => fut.await,
-                };
-                match action {
-                    Ok(PluginAction::Continue) => {}
-                    Ok(PluginAction::ShortCircuit {
-                        status,
-                        body,
-                        headers,
-                        reason,
-                    }) => {
-                        found = Some(HookAbort::ShortCircuit {
-                            idx,
-                            status,
-                            body,
-                            headers,
-                            reason,
-                        });
-                        break;
-                    }
-                    Err(err) => {
-                        if plugin.error_policy(PluginPhase::Request).should_abort() {
-                            found = Some(HookAbort::Error {
-                                idx,
-                                err: anyhow::Error::from(err),
-                            });
-                            break;
-                        }
-                        log::warn!(
-                            "插件 [{}] 请求过滤失败，按 Fail-Open 策略跳过: {:?}",
-                            plugin.name(),
-                            err
-                        );
-                    }
-                }
-            }
-            found
-        } else {
-            return Ok(false);
+        let outcome = {
+            let Some(matched) = ctx.matched_entry.as_ref() else {
+                return Ok(false);
+            };
+            run_request_filters(session, &matched.data.plugins, &mut ctx.plugin).await
         };
 
-        let Some(abort) = abort else {
-            return Ok(false);
-        };
-        match abort {
-            HookAbort::ShortCircuit {
-                idx,
-                status,
-                body,
-                headers,
-                reason,
-            } => {
-                let plugin = ctx
-                    .matched_entry
-                    .as_ref()
-                    .map(|m| m.data.plugins.request_filters[idx].plugin.clone())
-                    .ok_or_else(|| pingora::Error::new_str(super::proxy_err::ROUTE_MISSING))?;
-                let client_ip = ctx.plugin.client_ip_str().into_owned();
-                let uri_str = session.req_header().uri.to_string();
-                let method = session.req_header().method.as_str();
-                let reason_str = reason.as_deref().unwrap_or("已触发短路拦截");
-                let req_id = ctx.plugin.ensure_request_id().to_string();
-                log::debug!(
-                    "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
-                    req_id,
-                    plugin.name(),
-                    method,
-                    uri_str,
-                    ctx.route_id(),
-                    client_ip,
-                    status,
-                    reason_str
-                );
-                ctx.plugin
-                    .mark_short_circuit(status, Some(plugin.name()), reason);
-                record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                let headers = handler::select_handler(ctx).decorate_short_circuit_headers(headers);
-                respond_short_circuit(session, status, &body, headers).await?;
-                Ok(true)
+        match outcome {
+            RequestPluginOutcome::Continue => Ok(false),
+            RequestPluginOutcome::ShortCircuit(short_circuit) => {
+                self.respond_request_plugin_short_circuit(session, ctx, short_circuit)
+                    .await
             }
-            HookAbort::Error { idx, err } => {
-                let plugin = ctx
-                    .matched_entry
-                    .as_ref()
-                    .map(|m| m.data.plugins.request_filters[idx].plugin.clone())
-                    .ok_or_else(|| pingora::Error::new_str(super::proxy_err::ROUTE_MISSING))?;
-                let req_id = ctx.plugin.ensure_request_id().to_string();
-                error!(
-                    "[{}] 前置插件 [{}] 执行异常: {:?}",
-                    req_id,
-                    plugin.name(),
-                    err
-                );
-                ctx.plugin.mark_short_circuit(
-                    500,
-                    Some(plugin.name()),
-                    Some(format!("插件执行异常: {:?}", err)),
-                );
-                let err_json = GatewayErrorResponse::new_json(
-                    None,
-                    "Internal Server Error",
-                    "网关内部插件执行失败",
-                );
-                let headers = handler::select_handler(ctx).decorate_short_circuit_headers(None);
-                respond_short_circuit(session, 500, &err_json, headers).await?;
-                record_short_circuit(ctx, session, plugin.name(), 500);
-                Ok(true)
+            RequestPluginOutcome::Failed { index, error } => {
+                self.respond_request_plugin_failure(session, ctx, index, &error)
+                    .await
             }
         }
+    }
+
+    /// 写回前置插件短路响应并记录对应指标。
+    async fn respond_request_plugin_short_circuit(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        short_circuit: super::plugin_runner::RequestPluginShortCircuit,
+    ) -> pingora::Result<bool> {
+        let plugin = ctx
+            .matched_entry
+            .as_ref()
+            .map(|matched| {
+                matched.data.plugins.request_filters[short_circuit.index]
+                    .plugin
+                    .clone()
+            })
+            .ok_or_else(|| pingora::Error::new_str(super::proxy_err::ROUTE_MISSING))?;
+        let client_ip = ctx.plugin.client_ip_str().into_owned();
+        let uri = session.req_header().uri.to_string();
+        let method = session.req_header().method.as_str();
+        let reason = short_circuit.reason.as_deref().unwrap_or("已触发短路拦截");
+        let request_id = ctx.plugin.ensure_request_id().to_string();
+        log::debug!(
+            "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
+            request_id,
+            plugin.name(),
+            method,
+            uri,
+            ctx.route_id(),
+            client_ip,
+            short_circuit.status,
+            reason
+        );
+        ctx.plugin.mark_short_circuit(
+            short_circuit.status,
+            Some(plugin.name()),
+            short_circuit.reason,
+        );
+        let headers =
+            handler::select_handler(ctx).decorate_short_circuit_headers(short_circuit.headers);
+        respond_short_circuit(session, short_circuit.status, &short_circuit.body, headers).await?;
+        record_plugin_short_circuit(ctx, session, plugin.as_ref(), short_circuit.status);
+        Ok(true)
+    }
+
+    /// 写回前置插件 Fail-Closed 错误响应。
+    async fn respond_request_plugin_failure(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        index: usize,
+        error: &anyhow::Error,
+    ) -> pingora::Result<bool> {
+        let plugin = ctx
+            .matched_entry
+            .as_ref()
+            .map(|matched| matched.data.plugins.request_filters[index].plugin.clone())
+            .ok_or_else(|| pingora::Error::new_str(super::proxy_err::ROUTE_MISSING))?;
+        let request_id = ctx.plugin.ensure_request_id().to_string();
+        error!(
+            "[{}] 前置插件 [{}] 执行异常: {:?}",
+            request_id,
+            plugin.name(),
+            error
+        );
+        ctx.plugin.mark_short_circuit(
+            500,
+            Some(plugin.name()),
+            Some(format!("插件执行异常: {error:?}")),
+        );
+        let error_body =
+            GatewayErrorResponse::new_json(None, "Internal Server Error", "网关内部插件执行失败");
+        let headers = handler::select_handler(ctx).decorate_short_circuit_headers(None);
+        respond_short_circuit(session, 500, &error_body, headers).await?;
+        record_short_circuit(ctx, session, plugin.name(), 500);
+        Ok(true)
     }
 
     pub(crate) async fn handle_response_filter(
