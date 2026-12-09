@@ -12,7 +12,7 @@ use pingora::upstreams::peer::HttpPeer;
 use tokio::sync::Notify;
 
 use galax_common::{TimeoutConfig, UpstreamProtocol};
-use galax_plugin::PeerCandidates;
+use galax_plugin::{PeerCandidateSelection, PeerCandidates};
 
 use super::ProxyCtx;
 
@@ -121,12 +121,15 @@ impl ProxyEngine {
             if candidates.is_empty() {
                 return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
             }
-            let indices = candidates.into_indices();
             let mut ip_buf = [0u8; 16];
             let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
-            let picked = compiled
-                .choose_by_indices(&indices, hash_key)
-                .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
+            let picked = match candidates.into_selection(compiled.nodes.len()) {
+                PeerCandidateSelection::Bitmask(mask) => compiled.choose_by_bitmask(mask, hash_key),
+                PeerCandidateSelection::Indices(indices) => {
+                    compiled.choose_by_indices(&indices, hash_key)
+                }
+            }
+            .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
             (picked, compiled.track_conns)
         } else {
             let mut ip_buf = [0u8; 16];

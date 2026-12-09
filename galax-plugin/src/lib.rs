@@ -20,6 +20,6 @@ pub use meta::{PluginDescriptor, PluginMeta, all_plugin_metas};
 pub use runtime::{BodyMemoryBudget, PluginBuildContext, ServiceEndpointResolver};
 
 pub use traits::{
-    CompiledPluginPipeline, GatewayPlugin, HookOutput, PeerCandidates, PluginAction, PluginCreator,
-    PluginError, PluginPhases, PluginResult, SlottedPlugin,
+    CompiledPluginPipeline, GatewayPlugin, HookOutput, PeerCandidateSelection, PeerCandidates,
+    PluginAction, PluginCreator, PluginError, PluginPhases, PluginResult, SlottedPlugin,
 };

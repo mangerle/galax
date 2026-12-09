@@ -157,24 +157,52 @@ impl CompiledBackendSet {
     /// 直接在预编译好的 `schedule` / `ring` 或 `indices` 切片上原地过滤选点，
     /// 彻底消除 `Vec<Arc<LbNode>>` 临时分配与 WRR 调度表/一致性哈希环的每请求重建。
     pub fn choose_by_indices(&self, indices: &[usize], key: Option<&[u8]>) -> Option<Arc<LbNode>> {
-        if indices.is_empty() || self.nodes.is_empty() {
+        let filter = IndexFilter::Slice(indices);
+        self.choose_by_filter(&filter, key)
+    }
+
+    /// 基于 128 位候选位图在当前后端快照中零分配选点。
+    ///
+    /// 插件过滤后的常见小规模候选集直接以位图传递，无需再次构造下标 `Vec`；超过
+    /// 128 个后端时调用方应使用 [`Self::choose_by_indices`]。
+    pub fn choose_by_bitmask(&self, mask: u128, key: Option<&[u8]>) -> Option<Arc<LbNode>> {
+        let mask = if self.nodes.len() >= 128 {
+            mask
+        } else {
+            mask & ((1u128 << self.nodes.len()) - 1)
+        };
+        self.choose_by_filter(&IndexFilter::Bitmask128(mask), key)
+    }
+
+    fn choose_by_filter(
+        &self,
+        filter: &IndexFilter<'_>,
+        key: Option<&[u8]>,
+    ) -> Option<Arc<LbNode>> {
+        let candidate_count = filter.len();
+        if candidate_count == 0 || self.nodes.is_empty() {
             return None;
         }
-        if indices.len() == 1 {
-            return self.nodes.get(indices[0]).cloned();
+        if candidate_count == 1 {
+            return filter.nth(0).and_then(|idx| self.nodes.get(idx)).cloned();
         }
         match &self.selector {
             CompiledSelector::RoundRobin { cursor } => {
-                let pick = cursor.next() % indices.len();
-                self.nodes.get(indices[pick]).cloned()
+                let pick = cursor.next() % candidate_count;
+                filter
+                    .nth(pick)
+                    .and_then(|idx| self.nodes.get(idx))
+                    .cloned()
             }
             CompiledSelector::Random => {
-                let pick = rand_usize(indices.len());
-                self.nodes.get(indices[pick]).cloned()
+                let pick = rand_usize(candidate_count);
+                filter
+                    .nth(pick)
+                    .and_then(|idx| self.nodes.get(idx))
+                    .cloned()
             }
             CompiledSelector::WeightedRoundRobin { schedule, cursor } => {
                 if !schedule.is_empty() {
-                    let filter = IndexFilter::new(self.nodes.len(), indices);
                     let start = cursor.next() % schedule.len();
                     for &node_idx in schedule[start..].iter().chain(schedule[..start].iter()) {
                         if filter.contains(node_idx) {
@@ -182,37 +210,48 @@ impl CompiledBackendSet {
                         }
                     }
                 }
-                let pick = cursor.next() % indices.len();
-                self.nodes.get(indices[pick]).cloned()
+                let pick = cursor.next() % candidate_count;
+                filter
+                    .nth(pick)
+                    .and_then(|idx| self.nodes.get(idx))
+                    .cloned()
             }
             CompiledSelector::WeightedRandom { .. } => {
-                choose_weighted_random_by_indices(&self.nodes, indices)
+                choose_weighted_random_by_filter(&self.nodes, filter)
             }
             CompiledSelector::LeastConnections => {
-                choose_least_connections_by_indices(&self.nodes, indices)
+                choose_least_connections_by_filter(&self.nodes, filter)
             }
-            CompiledSelector::PowerOfTwoChoices => choose_p2c_by_indices(&self.nodes, indices),
+            CompiledSelector::PowerOfTwoChoices => choose_p2c_by_filter(&self.nodes, filter),
             CompiledSelector::ConsistentHash { ring } => {
                 if ring.is_empty() {
-                    let pick = rand_usize(indices.len());
-                    return self.nodes.get(indices[pick]).cloned();
+                    let pick = rand_usize(candidate_count);
+                    return filter
+                        .nth(pick)
+                        .and_then(|idx| self.nodes.get(idx))
+                        .cloned();
                 }
                 let key_hash = match key {
                     Some(k) if !k.is_empty() => fnv1a_hash(k),
                     _ => {
-                        let pick = rand_usize(indices.len());
-                        return self.nodes.get(indices[pick]).cloned();
+                        let pick = rand_usize(candidate_count);
+                        return filter
+                            .nth(pick)
+                            .and_then(|idx| self.nodes.get(idx))
+                            .cloned();
                     }
                 };
-                let filter = IndexFilter::new(self.nodes.len(), indices);
                 let pos = ring.partition_point(|&(h, _)| h < key_hash);
                 for &(_, node_idx) in ring[pos..].iter().chain(ring[..pos].iter()) {
                     if filter.contains(node_idx) {
                         return self.nodes.get(node_idx).cloned();
                     }
                 }
-                let pick = rand_usize(indices.len());
-                self.nodes.get(indices[pick]).cloned()
+                let pick = rand_usize(candidate_count);
+                filter
+                    .nth(pick)
+                    .and_then(|idx| self.nodes.get(idx))
+                    .cloned()
             }
         }
     }
@@ -514,21 +553,6 @@ enum IndexFilter<'a> {
 
 impl<'a> IndexFilter<'a> {
     #[inline]
-    fn new(node_count: usize, indices: &'a [usize]) -> Self {
-        if node_count <= 128 {
-            let mut mask = 0u128;
-            for &idx in indices {
-                if idx < node_count {
-                    mask |= 1u128 << idx;
-                }
-            }
-            Self::Bitmask128(mask)
-        } else {
-            Self::Slice(indices)
-        }
-    }
-
-    #[inline]
     fn from_nodes(nodes: &'a [Arc<LbNode>], subset: &'a [Arc<LbNode>]) -> IndexFilter<'a> {
         IndexFilter::NodeSubset { nodes, subset }
     }
@@ -543,54 +567,118 @@ impl<'a> IndexFilter<'a> {
                 .is_some_and(|node| subset.iter().any(|candidate| Arc::ptr_eq(node, candidate))),
         }
     }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Bitmask128(mask) => mask.count_ones() as usize,
+            Self::Slice(indices) => indices.len(),
+            Self::NodeSubset { nodes, .. } => {
+                (0..nodes.len()).filter(|&idx| self.contains(idx)).count()
+            }
+        }
+    }
+
+    #[inline]
+    fn nth(&self, mut rank: usize) -> Option<usize> {
+        match self {
+            Self::Bitmask128(mask) => {
+                let mut remaining = *mask;
+                while remaining != 0 {
+                    let idx = remaining.trailing_zeros() as usize;
+                    if rank == 0 {
+                        return Some(idx);
+                    }
+                    rank -= 1;
+                    remaining &= remaining - 1;
+                }
+                None
+            }
+            Self::Slice(indices) => indices.get(rank).copied(),
+            Self::NodeSubset { nodes, .. } => {
+                (0..nodes.len()).filter(|&idx| self.contains(idx)).nth(rank)
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(usize)) {
+        match self {
+            Self::Bitmask128(mask) => {
+                let mut remaining = *mask;
+                while remaining != 0 {
+                    let idx = remaining.trailing_zeros() as usize;
+                    f(idx);
+                    remaining &= remaining - 1;
+                }
+            }
+            Self::Slice(indices) => {
+                for &idx in *indices {
+                    f(idx);
+                }
+            }
+            Self::NodeSubset { nodes, .. } => {
+                for idx in 0..nodes.len() {
+                    if self.contains(idx) {
+                        f(idx);
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn choose_weighted_random_by_indices(
+fn choose_weighted_random_by_filter(
     nodes: &[Arc<LbNode>],
-    indices: &[usize],
+    filter: &IndexFilter<'_>,
 ) -> Option<Arc<LbNode>> {
     let mut total: u64 = 0;
     let mut valid_count = 0usize;
-    for &idx in indices {
+    filter.for_each(|idx| {
         if let Some(node) = nodes.get(idx) {
             total = total.saturating_add(node.instance.weight as u64);
             valid_count += 1;
         }
-    }
+    });
     if valid_count == 0 {
         return None;
     }
     if total == 0 {
-        let pick = rand_usize(indices.len());
-        return nodes.get(indices[pick]).cloned();
+        let pick = rand_usize(valid_count);
+        return filter.nth(pick).and_then(|idx| nodes.get(idx)).cloned();
     }
     let target = rng::fast_random(total);
     let mut acc: u64 = 0;
     let mut last_valid = None;
-    for &idx in indices {
-        if let Some(node) = nodes.get(idx) {
+    let mut selected = None;
+    filter.for_each(|idx| {
+        if selected.is_none()
+            && let Some(node) = nodes.get(idx)
+        {
             last_valid = Some(node);
             acc = acc.saturating_add(node.instance.weight as u64);
             if acc > target {
-                return Some(node.clone());
+                selected = Some(node);
             }
         }
-    }
-    last_valid.cloned()
+    });
+    selected.or(last_valid).cloned()
 }
 
-fn choose_least_connections_by_indices(
+fn choose_least_connections_by_filter(
     nodes: &[Arc<LbNode>],
-    indices: &[usize],
+    filter: &IndexFilter<'_>,
 ) -> Option<Arc<LbNode>> {
-    let mut iter = indices.iter().filter_map(|&idx| nodes.get(idx));
-    let first = iter.next()?;
+    let first = filter.nth(0).and_then(|idx| nodes.get(idx))?;
     let mut best_node = first;
     let mut best_conns = first.active_conns();
     let mut best_weight = first.instance.weight;
     let mut zero_tie_count = usize::from(best_conns == 0 && best_weight > 0);
 
-    for node in iter {
+    filter.for_each(|idx| {
+        let Some(node) = nodes.get(idx) else {
+            return;
+        };
         let conns = node.active_conns();
         let weight = node.instance.weight;
         let ord = compare_weighted_load(conns, weight, best_conns, best_weight);
@@ -606,19 +694,19 @@ fn choose_least_connections_by_indices(
                 best_weight = weight;
             }
         }
-    }
+    });
     Some(best_node.clone())
 }
 
-fn choose_p2c_by_indices(nodes: &[Arc<LbNode>], indices: &[usize]) -> Option<Arc<LbNode>> {
-    let len = indices.len();
+fn choose_p2c_by_filter(nodes: &[Arc<LbNode>], filter: &IndexFilter<'_>) -> Option<Arc<LbNode>> {
+    let len = filter.len();
     let pos_a = rand_usize(len);
     let mut pos_b = rand_usize(len - 1);
     if pos_b >= pos_a {
         pos_b += 1;
     }
-    let a = nodes.get(indices[pos_a])?;
-    let b = nodes.get(indices[pos_b])?;
+    let a = nodes.get(filter.nth(pos_a)?)?;
+    let b = nodes.get(filter.nth(pos_b)?)?;
     let ord = compare_weighted_load(
         a.active_conns(),
         a.instance.weight,

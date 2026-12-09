@@ -177,3 +177,33 @@ fn test_choose_subset_works_without_cache_panic() {
         );
     }
 }
+
+#[test]
+fn test_choose_by_bitmask_respects_selected_nodes_for_all_policies() {
+    let nodes = vec![
+        make_node("n1", 100, 0),
+        make_node("n2", 200, 0),
+        make_node("n3", 300, 0),
+    ];
+    for policy in [
+        LbPolicy::RoundRobin,
+        LbPolicy::Random,
+        LbPolicy::WeightedRoundRobin,
+        LbPolicy::WeightedRandom,
+        LbPolicy::LeastConnections,
+        LbPolicy::PowerOfTwoChoices,
+        LbPolicy::ConsistentHash,
+    ] {
+        let compiled = CompiledBackendSet::compile(nodes.clone(), policy);
+        for _ in 0..100 {
+            let picked = compiled
+                .choose_by_bitmask(0b101, Some(b"1.2.3.4"))
+                .expect("位图选点应成功");
+            assert!(
+                picked.instance.instance_id == "n1" || picked.instance.instance_id == "n3",
+                "策略 {policy:?} 越界选中了未勾选节点: {}",
+                picked.instance.instance_id
+            );
+        }
+    }
+}
