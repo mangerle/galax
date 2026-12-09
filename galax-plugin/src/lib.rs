@@ -5,6 +5,8 @@ pub mod context;
 pub mod factory;
 pub mod impls;
 pub mod meta;
+pub mod peer_candidates;
+pub mod plugin_error;
 pub mod runtime;
 pub mod traits;
 
@@ -17,9 +19,11 @@ pub use impls::{
     TrafficRoutingPlugin,
 };
 pub use meta::{PluginDescriptor, PluginMeta, all_plugin_metas};
+pub use peer_candidates::{PeerCandidateIter, PeerCandidateSelection, PeerCandidates};
+pub use plugin_error::{PluginError, PluginResult};
 pub use runtime::{BodyMemoryBudget, PluginBuildContext, ServiceEndpointResolver};
 
 pub use traits::{
-    CompiledPluginPipeline, GatewayPlugin, HookOutput, PeerCandidateSelection, PeerCandidates,
-    PluginAction, PluginCreator, PluginError, PluginPhases, PluginResult, SlottedPlugin,
+    CompiledPluginPipeline, GatewayPlugin, HookOutput, PluginAction, PluginCreator, PluginPhases,
+    SlottedPlugin,
 };
