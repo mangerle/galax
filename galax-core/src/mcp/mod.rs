@@ -65,9 +65,9 @@ impl McpProtocolAdapter {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> Option<Result<Box<HttpPeer>>> {
-        let raw_service_name = {
+        let (raw_service_name, mcp_snapshot) = {
             let state = get_mcp_state(ctx)?;
-            state.upstream_service.clone()
+            (state.upstream_service.clone(), state.mcp_snapshot.clone())
         };
         let raw_service_name = match raw_service_name {
             Some(name) => name,
@@ -100,17 +100,13 @@ impl McpProtocolAdapter {
                 }
             };
 
-        let (svc_tls, svc_protocol, service_timeout) = gateway
-            .state
-            .load()
-            .base_config
-            .services
-            .get(&service_name)
-            .map(|s| (s.tls, s.protocol, s.timeout.clone()))
-            .unwrap_or((false, galax_common::UpstreamProtocol::Http, None));
+        let upstream_config = mcp_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.upstream_config(&service_name))
+            .unwrap_or_default();
         let (is_tls, protocol) = match (prefix_tls, prefix_protocol) {
             (Some(t), Some(p)) => (t, p),
-            _ => (svc_tls, svc_protocol),
+            _ => (upstream_config.tls, upstream_config.protocol),
         };
         let (socket_addr, sni_domain, _) = match gateway
             .select_lb_peer(session, ctx, &service_name, is_tls, protocol)
@@ -120,7 +116,7 @@ impl McpProtocolAdapter {
             Err(e) => return Some(Err(e)),
         };
         let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
-        gateway.apply_mcp_peer_options(&mut peer, protocol, service_timeout.as_ref());
+        gateway.apply_mcp_peer_options(&mut peer, protocol, upstream_config.timeout.as_ref());
         Some(Ok(Box::new(peer)))
     }
 
@@ -189,11 +185,11 @@ impl McpProtocolAdapter {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) {
-        let limit = gateway.state.load().base_config.mcp.response_buffer_limit;
         let status = ctx.plugin.upstream_status.unwrap_or(200);
         let start = ctx.plugin.upstream_start.or(ctx.plugin.request_start);
 
         if let Some(state) = get_mcp_state(ctx) {
+            let limit = state.response_buffer_limit;
             Self::handle_response_body_filter(state, body, limit);
             if end_of_stream {
                 let svc = state.service_name.as_deref().unwrap_or("aggregate");

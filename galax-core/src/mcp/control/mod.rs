@@ -173,8 +173,15 @@ impl McpControlPlane {
 
         match (method, &endpoint) {
             (http::Method::POST, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
-                Self::handle_streamable_post(gateway, session, ctx, &mcp_registry, service_name)
-                    .await
+                Self::handle_streamable_post(
+                    gateway,
+                    session,
+                    ctx,
+                    &mcp_registry,
+                    service_name,
+                    mcp.clone(),
+                )
+                .await
             }
             (http::Method::GET, galax_mcp::EndpointMatch::Sse { .. }) => {
                 Self::handle_sse_get(
@@ -197,6 +204,7 @@ impl McpControlPlane {
                     &mcp_registry,
                     &session_registry,
                     service_name,
+                    mcp.clone(),
                 )
                 .await
             }

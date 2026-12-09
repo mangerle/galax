@@ -14,11 +14,11 @@ pub mod url_util;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use config::{
-    AdminConfig, CertificateConfig, ConfigValidationError, DomainConfig, DynamicConfig, HttpsMode,
-    McpGlobalConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig,
-    UserDefinition, UserRole, is_valid_username, validate_certificate_entity,
-    validate_discovery_source_entity, validate_domain_entity, validate_mcp_entity,
-    validate_route_entity, validate_service_entity, validate_services,
+    AdminConfig, CertificateConfig, ConfigValidationError, DEFAULT_MCP_RESPONSE_BUFFER_LIMIT,
+    DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig, McpServiceConfig, OpenapiConfig,
+    OpenapiLocation, RuntimeConfig, UserDefinition, UserRole, is_valid_username,
+    validate_certificate_entity, validate_discovery_source_entity, validate_domain_entity,
+    validate_mcp_entity, validate_route_entity, validate_service_entity, validate_services,
 };
 pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
 pub use mcp::{

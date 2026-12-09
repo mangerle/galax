@@ -14,6 +14,7 @@ impl McpControlPlane {
         ctx: &mut ProxyCtx,
         mcp_registry: &McpRegistry,
         service_name: Option<String>,
+        mcp_snapshot: std::sync::Arc<galax_mcp::McpGatewaySnapshot>,
     ) -> Result<bool> {
         // §3.14 Accept 校验
         if let Some(accept) = session
@@ -60,6 +61,8 @@ impl McpControlPlane {
                 Some(v) => v,
                 None => return Ok(true),
             };
+        state.response_buffer_limit = mcp_snapshot.response_buffer_limit();
+        state.mcp_snapshot = Some(mcp_snapshot);
         state.transport_mode = galax_mcp::TransportMode::Streamable;
 
         let outcome = MethodDispatcher::dispatch(mcp_registry, &mut state, &request);

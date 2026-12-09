@@ -153,6 +153,7 @@ impl McpControlPlane {
         mcp_registry: &McpRegistry,
         session_registry: &Arc<SessionRegistry>,
         service_name: Option<String>,
+        mcp_snapshot: std::sync::Arc<galax_mcp::McpGatewaySnapshot>,
     ) -> Result<bool> {
         let session_id = session
             .req_header()
@@ -188,6 +189,8 @@ impl McpControlPlane {
                 Some(v) => v,
                 None => return Ok(true),
             };
+        state.response_buffer_limit = mcp_snapshot.response_buffer_limit();
+        state.mcp_snapshot = Some(mcp_snapshot);
         state.transport_mode = galax_mcp::TransportMode::Sse;
 
         let outcome = MethodDispatcher::dispatch(mcp_registry, &mut state, &request);

@@ -468,6 +468,7 @@ pub(crate) fn try_build_state(
             tls_cert_manager: Arc::new(tls_cert_manager),
             mcp: Arc::new(galax_mcp::McpGatewaySnapshot::build(
                 &base.mcp,
+                &base.services,
                 &base.mcp_services,
                 prefetched,
             )),
@@ -554,6 +555,7 @@ pub(crate) fn try_rebuild_state_selective(
     let mcp = if need_mcp {
         Arc::new(galax_mcp::McpGatewaySnapshot::build(
             &base.mcp,
+            &base.services,
             &base.mcp_services,
             prefetched,
         ))

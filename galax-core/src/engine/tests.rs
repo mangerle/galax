@@ -474,6 +474,78 @@ fn test_mcp_route_generation_and_plugins() {
     assert_eq!(mcp_route.plugins[0].name, "RateLimit");
 }
 
+#[tokio::test]
+async fn test_service_change_refreshes_mcp_upstream_transport_snapshot() {
+    let mut config = RuntimeConfig::default();
+    config.services.insert(
+        "petstore-service".to_string(),
+        ServiceConfig {
+            protocol: UpstreamProtocol::Http,
+            tls: false,
+            ..Default::default()
+        },
+    );
+    config.mcp_services.push(McpServiceConfig {
+        id: "petstore".to_string(),
+        enabled: false,
+        description: None,
+        base_path: None,
+        upstream: Some("lb://petstore-service".to_string()),
+        openapi: OpenapiConfig {
+            source: OpenapiLocation::Inline {
+                content: "{}".to_string(),
+            },
+            include: Vec::new(),
+            exclude: Vec::new(),
+        },
+    });
+
+    let gateway = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        config.clone(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("构造网关");
+    gateway
+        .apply_dynamic(Arc::new(config.clone()))
+        .await
+        .expect("应用初始配置");
+    assert!(
+        !gateway
+            .mcp_snapshot()
+            .upstream_config("petstore-service")
+            .unwrap()
+            .tls
+    );
+
+    let mut updated = config;
+    updated
+        .services
+        .get_mut("petstore-service")
+        .expect("服务应存在")
+        .tls = true;
+    updated
+        .services
+        .get_mut("petstore-service")
+        .expect("服务应存在")
+        .protocol = UpstreamProtocol::Http2;
+    gateway
+        .apply_config_events(
+            Arc::new(updated),
+            ChangeMask::SERVICES,
+            &DiscoveryDiff::default(),
+        )
+        .await;
+
+    let upstream = gateway
+        .mcp_snapshot()
+        .upstream_config("petstore-service")
+        .expect("服务变更后应刷新 MCP 上游配置");
+    assert!(upstream.tls);
+    assert_eq!(upstream.protocol, UpstreamProtocol::Http2);
+}
+
 #[test]
 fn test_mcp_remote_openapi_refresh_interval_zero_disabled() {
     let loc = OpenapiLocation::Remote {

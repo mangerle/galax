@@ -19,7 +19,7 @@ pub mod tools;
 pub mod transport;
 
 pub use dispatcher::{DispatchOutcome, MethodDispatcher};
-pub use gateway::McpGatewaySnapshot;
+pub use gateway::{McpGatewaySnapshot, McpUpstreamConfig};
 pub use jsonrpc::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, LATEST_PROTOCOL_VERSION, RequestId,
 };
@@ -79,6 +79,10 @@ pub struct McpCtx {
     pub body_truncated: bool,
     /// 上游响应的 Content-Type 报头。
     pub upstream_content_type: Option<String>,
+    /// 请求开始时固定的 MCP 运行时快照，保证同一请求始终使用同版本配置。
+    pub mcp_snapshot: Option<std::sync::Arc<McpGatewaySnapshot>>,
+    /// 本请求生效的 MCP 上游响应体缓冲上限。
+    pub response_buffer_limit: usize,
     /// 传输协议模式 (Streamable | Sse)。
     pub transport_mode: TransportMode,
     /// 是否 JSON-RPC 通知(请求无 id):转发照常发生,但不得向客户端回发响应
@@ -102,6 +106,8 @@ impl Default for McpCtx {
             upstream_body: Vec::new(),
             body_truncated: false,
             upstream_content_type: None,
+            mcp_snapshot: None,
+            response_buffer_limit: galax_common::DEFAULT_MCP_RESPONSE_BUFFER_LIMIT,
             transport_mode: TransportMode::Streamable,
             is_notification: false,
         }

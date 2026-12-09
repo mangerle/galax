@@ -238,7 +238,8 @@ impl Gateway {
             return;
         }
         let is_full_reload = effective_mask.contains(ChangeMask::FULL_RELOAD);
-        let need_mcp = is_full_reload || effective_mask.contains(ChangeMask::MCP);
+        let need_mcp =
+            is_full_reload || effective_mask.intersects(ChangeMask::MCP | ChangeMask::SERVICES);
         let prefetched = if need_mcp {
             galax_mcp::openapi::prefetch_openapi(&config_arc).await
         } else {
