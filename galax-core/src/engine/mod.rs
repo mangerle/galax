@@ -271,50 +271,18 @@ impl Gateway {
         let _guard = self.control.state_mutex.lock().await;
         let new_global = GlobalTimeouts::from_config(tc);
         let current = self.engine.state.load_full();
-        let base = current.base_config.clone();
-        let mut next = (*current).clone();
-        let explicit_routes = builder::collect_explicit_routes(&base);
-        let rebuilt_registry = match RouteRegistry::with_payload(explicit_routes, |route| {
-            let plugins = current
-                .route_registry
-                .entries()
-                .get(&route.id)
-                .map(|e| e.data.plugins.clone())
-                .unwrap_or_else(|| current.global_plugin_chain.clone());
-            Ok(CompiledRoute {
-                plugins,
-                peer_policy: PrecomputedPeerPolicy::from_route(route, &base.services, &new_global),
-                lb: builder::resolve_compiled_lb(route, &self.engine.lb_registry),
-                route_label: Arc::from(route.id.as_str()),
-                direct_target: builder::preparse_direct_target(route),
-            })
-        }) {
-            Ok(registry) => registry,
-            Err(e) => return Err(e.context("重建全局超时路由快照失败")),
+        let lb_registry = self.engine.lb_registry.clone();
+        let rebuild_result = tokio::task::spawn_blocking(move || {
+            builder::rebuild_state_with_timeouts(current, new_global, &lb_registry)
+        })
+        .await;
+        let next = match rebuild_result {
+            Ok(Ok(next)) => next,
+            Ok(Err(error)) => return Err(error),
+            Err(error) => {
+                return Err(anyhow::anyhow!("全局超时路由重建任务 join 失败: {error}"));
+            }
         };
-        next.route_registry = Arc::new(rebuilt_registry);
-        let mut next_dyn = HashMap::with_capacity(current.dynamic_routes.len());
-        for (svc, entry) in current.dynamic_routes.iter() {
-            next_dyn.insert(
-                svc.clone(),
-                Arc::new(RouteEntry {
-                    route: entry.route.clone(),
-                    data: CompiledRoute {
-                        plugins: entry.data.plugins.clone(),
-                        peer_policy: PrecomputedPeerPolicy::from_route(
-                            &entry.route,
-                            &base.services,
-                            &new_global,
-                        ),
-                        lb: builder::resolve_compiled_lb(&entry.route, &self.engine.lb_registry),
-                        route_label: entry.data.route_label.clone(),
-                        direct_target: entry.data.direct_target.clone(),
-                    },
-                }),
-            );
-        }
-        next.dynamic_routes = Arc::new(next_dyn);
-        next.global_timeouts = new_global;
         self.engine.state.store(Arc::new(next));
         Ok(())
     }

@@ -572,3 +572,63 @@ pub(crate) fn try_rebuild_state_selective(
         global_timeouts: global_timeouts.clone(),
     })
 }
+
+/// 使用新全局超时基线重建完整路由执行快照。
+///
+/// 该函数只做纯内存编译，可由控制面投递到阻塞线程池执行；输入旧快照与输出新快照
+/// 都通过引用计数共享，避免在异步工作线程中执行路由编译。
+pub(crate) fn rebuild_state_with_timeouts(
+    current: Arc<GatewayState>,
+    new_global: GlobalTimeouts,
+    lb_registry: &LoadBalancerRegistry,
+) -> Result<GatewayState> {
+    let base = current.base_config.clone();
+    let explicit_routes = collect_explicit_routes(&base);
+    let rebuilt_registry = RouteRegistry::with_payload(explicit_routes, |route| {
+        let plugins = current
+            .route_registry
+            .entries()
+            .get(&route.id)
+            .map(|entry| entry.data.plugins.clone())
+            .unwrap_or_else(|| current.global_plugin_chain.clone());
+        Ok(CompiledRoute {
+            plugins,
+            peer_policy: PrecomputedPeerPolicy::from_route(route, &base.services, &new_global),
+            lb: resolve_compiled_lb(route, lb_registry),
+            route_label: Arc::from(route.id.as_str()),
+            direct_target: preparse_direct_target(route),
+        })
+    })
+    .context("重建全局超时路由快照失败")?;
+
+    let mut dynamic_routes = HashMap::with_capacity(current.dynamic_routes.len());
+    for (service, entry) in current.dynamic_routes.iter() {
+        dynamic_routes.insert(
+            service.clone(),
+            Arc::new(RouteEntry {
+                route: entry.route.clone(),
+                data: CompiledRoute {
+                    plugins: entry.data.plugins.clone(),
+                    peer_policy: PrecomputedPeerPolicy::from_route(
+                        &entry.route,
+                        &base.services,
+                        &new_global,
+                    ),
+                    lb: resolve_compiled_lb(&entry.route, lb_registry),
+                    route_label: entry.data.route_label.clone(),
+                    direct_target: entry.data.direct_target.clone(),
+                },
+            }),
+        );
+    }
+
+    Ok(GatewayState {
+        route_registry: Arc::new(rebuilt_registry),
+        dynamic_routes: Arc::new(dynamic_routes),
+        global_plugin_chain: current.global_plugin_chain.clone(),
+        tls_cert_manager: current.tls_cert_manager.clone(),
+        mcp: current.mcp.clone(),
+        base_config: base,
+        global_timeouts: new_global,
+    })
+}

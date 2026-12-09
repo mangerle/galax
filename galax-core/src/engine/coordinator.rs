@@ -493,16 +493,30 @@ impl Gateway {
         let prev = self.engine.state.load_full();
         let base = prev.base_config.clone();
         let base_routes_count = base.routes.len();
-        let discovered_count = valid_services.len();
-
         let global_timeouts = prev.global_timeouts.clone();
-        let dynamic_routes = Arc::new(build_dynamic_routes(
-            &base,
-            &valid_services,
-            &prev.global_plugin_chain,
-            &global_timeouts,
-            &self.engine.lb_registry,
-        ));
+        let global_plugin_chain = prev.global_plugin_chain.clone();
+        let lb_registry = self.engine.lb_registry.clone();
+        let build_result = tokio::task::spawn_blocking(move || {
+            let dynamic_routes = build_dynamic_routes(
+                &base,
+                &valid_services,
+                &global_plugin_chain,
+                &global_timeouts,
+                &lb_registry,
+            );
+            (valid_services, dynamic_routes)
+        })
+        .await;
+        let (valid_services, dynamic_routes) = match build_result {
+            Ok(result) => result,
+            Err(error) => {
+                let error = anyhow::anyhow!("服务发现动态路由重建任务 join 失败: {error}");
+                self.handle_rebuild_failure("服务发现路由", &error);
+                return false;
+            }
+        };
+        let discovered_count = valid_services.len();
+        let dynamic_routes = Arc::new(dynamic_routes);
         let mut next_state = (*prev).clone();
         next_state.dynamic_routes = dynamic_routes;
         let new_state = Arc::new(next_state);
