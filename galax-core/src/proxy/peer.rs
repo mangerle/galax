@@ -293,13 +293,17 @@ impl ProxyEngine {
             Entry::Occupied(entry) => {
                 let notify = entry.get().clone();
                 drop(entry);
+                // 必须先注册 waited future，再复查缓存：否则 Leader 可能恰好在
+                // “缓存未命中”与 awaited future 注册之间完成，notify_waiters
+                // 的唤醒会永久丢失，使 Follower 无谓等待到超时。
+                let notified = notify.notified();
                 if let Some(fresh) = self.dns_cache.get(&cache_key)
                     && fresh.expires_at > Instant::now()
                 {
                     return pick_resolved_addr(&fresh.addrs)
                         .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(6), notify.notified()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(6), notified).await;
                 if let Some(fresh) = self.dns_cache.get(&cache_key)
                     && fresh.expires_at > Instant::now()
                 {
