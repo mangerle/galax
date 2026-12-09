@@ -101,7 +101,7 @@ impl Service for ControlPlaneService {
             Ok(init) => init,
             Err(e) => {
                 log::error!("控制面启动失败，网关保持未就绪并停止后台任务: {:?}", e);
-                self.gateway.shutdown();
+                self.gateway.fail();
                 return;
             }
         };
@@ -172,10 +172,11 @@ impl Service for ControlPlaneService {
 
         if runtime_failure {
             log::error!("控制面运行期故障，正在取消数据面并收口所有后台任务");
+            self.gateway.fail();
         } else {
             log::info!("控制面服务收到优雅停机信号，正在通知所有后台任务退出...");
+            self.gateway.shutdown();
         }
-        self.gateway.shutdown();
         let drain_result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while let Some(res) = tasks.join_next().await {
                 if let Err(e) = res {

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -21,12 +21,14 @@ use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 
 mod builder;
 mod coordinator;
+mod lifecycle;
 mod mcp;
 
 #[cfg(test)]
 mod tests;
 
 pub use builder::{PluginChain, collect_active_plugin_keys};
+pub use lifecycle::LifecycleState;
 pub use mcp::run_mcp_refresh_loop;
 
 /// 网关实例级负载均衡端点解析器，仅服务于插件构建上下文。
@@ -80,15 +82,18 @@ pub struct ProxyEngine {
     pub(crate) dns_cache: mini_moka::sync::Cache<Arc<str>, crate::proxy::peer::DnsCacheEntry>,
     /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
     pub(crate) dns_inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
-    pub(crate) shutdown: CancellationToken,
-    /// 网关是否已完成至少一次有效配置提交；未就绪时数据面统一返回 503。
-    pub(crate) ready: Arc<AtomicBool>,
+    pub(crate) lifecycle: lifecycle::Lifecycle,
 }
 
 impl ProxyEngine {
     /// 获取网关根停机取消令牌的克隆句柄。
     pub fn shutdown_token(&self) -> CancellationToken {
-        self.shutdown.clone()
+        self.lifecycle.shutdown_token()
+    }
+
+    /// 返回当前生命周期状态。
+    pub fn lifecycle_state(&self) -> LifecycleState {
+        self.lifecycle.state()
     }
 }
 
@@ -202,8 +207,7 @@ impl Gateway {
             session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
             dns_cache,
             dns_inflight: Arc::new(DashMap::new()),
-            shutdown: CancellationToken::new(),
-            ready: Arc::new(AtomicBool::new(false)),
+            lifecycle: lifecycle::Lifecycle::new(),
         };
 
         let control = Arc::new(ControlPlane {
@@ -228,9 +232,15 @@ impl Gateway {
         self.engine.clone()
     }
 
-    /// 触发全网关优雅停机（取消根停机令牌并清理 SSE 会话）。
+    /// 进入优雅停机状态，拒绝新请求并清理 SSE 会话。
     pub fn shutdown(&self) {
-        self.engine.shutdown.cancel();
+        self.engine.lifecycle.begin_drain();
+        self.engine.session_registry.shutdown();
+    }
+
+    /// 将网关标记为不可恢复故障，拒绝新请求并清理 SSE 会话。
+    pub fn fail(&self) {
+        self.engine.lifecycle.fail();
         self.engine.session_registry.shutdown();
     }
 
@@ -302,12 +312,17 @@ impl Gateway {
 
     /// 标记网关已完成权威配置提交并可用于数据面流量。
     pub fn mark_ready(&self) {
-        self.engine.ready.store(true, Ordering::Release);
+        let _ = self.engine.lifecycle.mark_ready();
     }
 
     /// 网关是否已完成至少一次有效配置提交。
     pub fn is_ready(&self) -> bool {
-        self.engine.ready.load(Ordering::Acquire)
+        self.engine.lifecycle.state().accepts_requests()
+    }
+
+    /// 返回当前生命周期状态。
+    pub fn lifecycle(&self) -> LifecycleState {
+        self.engine.lifecycle.state()
     }
 
     /// 当前生效路由总数

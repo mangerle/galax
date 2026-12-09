@@ -54,6 +54,7 @@ impl ObservabilityApp {
         let body = serde_json::json!({
             "live": true,
             "ready": self.gateway.is_ready(),
+            "lifecycle": self.gateway.lifecycle().as_str(),
             "version": env!("CARGO_PKG_VERSION"),
             "route_count": self.gateway.route_count(),
             "rebuild_failures": self.gateway.rebuild_fail_count(),

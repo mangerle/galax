@@ -1,4 +1,3 @@
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use log::{debug, error};
@@ -11,7 +10,7 @@ use galax_plugin::{GatewayPlugin, HookOutput, PluginAction};
 use super::handler;
 use super::metrics_labels::{metric_status_label, record_request};
 use super::path::rewrite_path;
-use crate::engine::ProxyEngine;
+use crate::engine::{LifecycleState, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::metrics;
 
@@ -84,17 +83,24 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
-        if !self.ready.load(Ordering::Acquire) {
-            let body = GatewayErrorResponse::new_json(
-                None,
-                "Service Unavailable",
+        let unavailable = match self.lifecycle_state() {
+            LifecycleState::Ready => None,
+            LifecycleState::Starting => Some((
+                "网关尚未就绪",
                 "网关控制面尚未完成配置提交，当前拒绝数据面流量",
-            );
-            ctx.plugin.mark_short_circuit(
-                503,
-                Some("ControlPlane"),
-                Some("网关尚未就绪".to_string()),
-            );
+            )),
+            LifecycleState::Draining => {
+                Some(("网关正在停机", "网关正在优雅停机，当前拒绝新的数据面请求"))
+            }
+            LifecycleState::Failed => Some((
+                "网关控制面故障",
+                "网关控制面处于故障状态，当前拒绝数据面流量",
+            )),
+        };
+        if let Some((reason, message)) = unavailable {
+            let body = GatewayErrorResponse::new_json(None, "Service Unavailable", message);
+            ctx.plugin
+                .mark_short_circuit(503, Some("ControlPlane"), Some(reason.to_string()));
             let _ = respond_short_circuit(session, 503, &body, None).await;
             return Ok(true);
         }

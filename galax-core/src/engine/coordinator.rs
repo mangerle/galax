@@ -420,7 +420,7 @@ impl Gateway {
 
         if !discovery.upserted.is_empty() {
             let mut join_set = tokio::task::JoinSet::new();
-            let shutdown = self.shutdown.clone();
+            let shutdown = self.shutdown_token();
             for src in &discovery.upserted {
                 let src = src.clone();
                 let id = src.id().to_string();

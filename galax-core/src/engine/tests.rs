@@ -304,6 +304,26 @@ async fn test_gateway_new_and_atomic_apply() {
 }
 
 #[tokio::test]
+async fn test_gateway_lifecycle_rejects_new_requests_after_shutdown_or_failure() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let gateway = Gateway::new(lb, DynamicConfig::default(), TimeoutConfig::default(), None)
+        .expect("构造网关");
+    assert_eq!(gateway.lifecycle(), LifecycleState::Starting);
+
+    gateway.mark_ready();
+    assert_eq!(gateway.lifecycle(), LifecycleState::Ready);
+    assert!(gateway.is_ready());
+
+    gateway.shutdown();
+    assert_eq!(gateway.lifecycle(), LifecycleState::Draining);
+    assert!(!gateway.is_ready());
+
+    gateway.fail();
+    assert_eq!(gateway.lifecycle(), LifecycleState::Failed);
+    assert!(!gateway.is_ready());
+}
+
+#[tokio::test]
 async fn test_apply_config_events_service_change_rebuilds_routes() {
     let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let mut config = DynamicConfig::default();
