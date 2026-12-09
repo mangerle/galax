@@ -101,8 +101,9 @@ impl McpProtocolAdapter {
             };
 
         let (svc_tls, svc_protocol, service_timeout) = gateway
-            .base_config
+            .state
             .load()
+            .base_config
             .services
             .get(&service_name)
             .map(|s| (s.tls, s.protocol, s.timeout.clone()))
@@ -188,7 +189,7 @@ impl McpProtocolAdapter {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) {
-        let limit = gateway.base_config.load().mcp.response_buffer_limit;
+        let limit = gateway.state.load().base_config.mcp.response_buffer_limit;
         let status = ctx.plugin.upstream_status.unwrap_or(200);
         let start = ctx.plugin.upstream_start.or(ctx.plugin.request_start);
 

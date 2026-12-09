@@ -10,7 +10,7 @@ use pingora::upstreams::peer::HttpPeer;
 /// 编译期预计算的 Upstream Peer 策略（ALPN + 四级超时 + TCP Keepalive）。
 ///
 /// 在控制面构建 `CompiledRoute` 时一次性计算并固化到路由快照中，
-/// 彻底消除数据面 `upstream_peer` 每次请求加锁/无锁读 `base_config` + `global_timeouts` 重算的开销。
+/// 彻底消除数据面 `upstream_peer` 每次请求分别读取基础配置与全局超时并重算的开销。
 #[derive(Debug, Clone)]
 pub struct PrecomputedPeerPolicy {
     pub alpn: Option<ALPN>,

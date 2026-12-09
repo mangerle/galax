@@ -77,8 +77,6 @@ pub struct ProxyEngine {
     pub state: Arc<ArcSwap<GatewayState>>,
     pub lb_registry: Arc<LoadBalancerRegistry>,
     pub session_registry: Arc<galax_mcp::SessionRegistry>,
-    pub(crate) base_config: Arc<ArcSwap<DynamicConfig>>,
-    pub(crate) global_timeouts: Arc<ArcSwap<GlobalTimeouts>>,
     pub(crate) dns_cache: mini_moka::sync::Cache<Arc<str>, crate::proxy::peer::DnsCacheEntry>,
     /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
     pub(crate) dns_inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
@@ -102,7 +100,10 @@ pub(crate) use builder::{
 /// MCP 路由的统一 id:所有 mcp_services 共享一条 catch-all 路由。
 pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
 
-/// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
+/// 网关数据面运行时快照。
+///
+/// 路由、插件、TLS、MCP、基础配置与全局超时全部来自同一版本；任何数据面请求都应
+/// 从同一个快照读取这些信息，避免热更新期间出现新配置与旧路由并存的撕裂窗口。
 #[derive(Clone)]
 pub struct GatewayState {
     pub route_registry: Arc<RouteRegistry<CompiledRoute>>,
@@ -113,6 +114,10 @@ pub struct GatewayState {
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
     /// MCP 注册表、自定义路径、统一前缀与 SSE 模式的单一不可变快照。
     pub mcp: Arc<galax_mcp::McpGatewaySnapshot>,
+    /// 与当前路由快照同版本的数据面基础配置。
+    pub(crate) base_config: Arc<DynamicConfig>,
+    /// 与当前路由快照同版本的全局超时基线。
+    pub(crate) global_timeouts: GlobalTimeouts,
 }
 
 /// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。
@@ -169,8 +174,9 @@ impl Gateway {
                 lb_registry: lb_registry.clone(),
             })),
         ));
+        let initial_config = Arc::new(initial_config);
         let (state, route_count) = try_build_state(
-            &initial_config,
+            initial_config,
             &HashSet::new(),
             default_paths,
             &PrefetchedOpenapi::new(),
@@ -178,8 +184,6 @@ impl Gateway {
             &global_timeouts_val,
             &lb_registry,
         )?;
-        let global_timeouts = Arc::new(ArcSwap::from_pointee(global_timeouts_val));
-
         crate::metrics::ROUTES_COUNT.set(route_count as i64);
 
         let dns_cache = mini_moka::sync::Cache::builder()
@@ -196,8 +200,6 @@ impl Gateway {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             lb_registry,
             session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
-            base_config: Arc::new(ArcSwap::new(Arc::new(initial_config))),
-            global_timeouts,
             dns_cache,
             dns_inflight: Arc::new(DashMap::new()),
             shutdown: CancellationToken::new(),
@@ -239,8 +241,8 @@ impl Gateway {
     pub async fn update_global_timeouts(&self, tc: &TimeoutConfig) -> Result<()> {
         let _guard = self.control.state_mutex.lock().await;
         let new_global = GlobalTimeouts::from_config(tc);
-        let base = self.engine.base_config.load_full();
         let current = self.engine.state.load_full();
+        let base = current.base_config.clone();
         let mut next = (*current).clone();
         let explicit_routes = builder::collect_explicit_routes(&base);
         let rebuilt_registry = match RouteRegistry::with_payload(explicit_routes, |route| {
@@ -283,7 +285,7 @@ impl Gateway {
             );
         }
         next.dynamic_routes = Arc::new(next_dyn);
-        self.engine.global_timeouts.store(Arc::new(new_global));
+        next.global_timeouts = new_global;
         self.engine.state.store(Arc::new(next));
         Ok(())
     }

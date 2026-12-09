@@ -402,7 +402,7 @@ impl ProxyEngine {
             peer.options.alpn = pingora::protocols::tls::ALPN::H2;
         }
 
-        let global_timeouts = self.global_timeouts.load();
+        let global_timeouts = self.state.load().global_timeouts.clone();
         peer.options.connection_timeout = Some(resolve_connect_timeout(
             route_timeout,
             service_timeout,

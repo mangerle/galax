@@ -77,14 +77,14 @@ impl Gateway {
         let default_paths_owned = self.control.default_cert_paths.clone();
         let discovered_for_build = discovered.clone();
         let instance_cache = self.control.plugin_instance_cache.clone();
-        let global_timeouts = self.global_timeouts.load_full();
+        let global_timeouts = self.state.load().global_timeouts.clone();
         let lb_registry = self.lb_registry.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
                 .map(|(c, k)| (c.as_str(), k.as_str()));
             try_build_state(
-                &config_for_build,
+                config_for_build,
                 &discovered_for_build,
                 default_paths,
                 &prefetched,
@@ -110,12 +110,11 @@ impl Gateway {
             }
         };
 
-        self.base_config.store(config_arc);
         self.lb_registry.apply_policies(new_policies).await;
         self.lb_registry
             .apply_health_check_configs(hc_configs)
             .await;
-        let discovery_ok = self.sync_discovery_sources().await;
+        let discovery_ok = self.sync_discovery_sources(&config_arc).await;
         let active_services = collect_active_lb_services(&new_state.route_registry, &discovered);
         self.state.store(Arc::new(new_state));
         self.lb_registry.gc_unused(&active_services);
@@ -134,17 +133,17 @@ impl Gateway {
     /// 锁外调用方使用的发现源同步入口：固定按 state -> discovery 锁顺序串行化。
     pub async fn sync_discovery_sources_safe(&self) -> bool {
         let _state_guard = self.control.state_mutex.lock().await;
-        self.sync_discovery_sources().await
+        let config = self.state.load_full().base_config.clone();
+        self.sync_discovery_sources(&config).await
     }
 
     /// 把 `base_config` 的发现源全量同步到 Composite。
     ///
     /// 调用方必须持有 `state_mutex`；本方法再获取 `discovery_write_lock`，与增量
     /// 发现源批次共用同一串行域，旧批次无法删除新批次刚加入的源。
-    async fn sync_discovery_sources(&self) -> bool {
+    async fn sync_discovery_sources(&self, config: &DynamicConfig) -> bool {
         let _discovery_guard = self.control.discovery_write_lock.lock().await;
         let composite = &self.control.discovery;
-        let config = self.base_config.load_full();
         {
             let last = self.control.last_synced_discovery.lock();
             if last
@@ -195,9 +194,7 @@ impl Gateway {
             while let Some(res) = set.join_next().await {
                 match res {
                     Ok((id, Ok(client))) => {
-                        let still_current = self
-                            .base_config
-                            .load()
+                        let still_current = config
                             .discovery_sources
                             .iter()
                             .any(|source| source.id() == id && source.is_enabled());
@@ -275,20 +272,19 @@ impl Gateway {
         };
 
         let prev = self.state.load_full();
-        let global_plugins_unchanged =
-            self.base_config.load().global_plugins == config_arc.global_plugins;
+        let global_plugins_unchanged = prev.base_config.global_plugins == config_arc.global_plugins;
         let config_for_build = config_arc.clone();
         let discovered_for_build = discovered.clone();
         let default_paths_owned = self.control.default_cert_paths.clone();
         let instance_cache = self.control.plugin_instance_cache.clone();
-        let global_timeouts = self.global_timeouts.load_full();
+        let global_timeouts = prev.global_timeouts.clone();
         let lb_registry = self.lb_registry.clone();
         let build_result = tokio::task::spawn_blocking(move || {
             let default_paths = default_paths_owned
                 .as_ref()
                 .map(|(c, k)| (c.as_str(), k.as_str()));
             try_rebuild_state_selective(SelectiveRebuildParams {
-                base: &config_for_build,
+                base_config: config_for_build,
                 discovered: &discovered_for_build,
                 default_cert_paths: default_paths,
                 prev: &prev,
@@ -322,7 +318,6 @@ impl Gateway {
         };
         let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
 
-        self.base_config.store(config_arc.clone());
         if let Some((policies, hc)) = lb_configs {
             self.lb_registry.apply_policies(policies).await;
             self.lb_registry.apply_health_check_configs(hc).await;
@@ -330,7 +325,7 @@ impl Gateway {
         let needs_full_discovery_sync = is_full_reload
             || (effective_mask.contains(ChangeMask::DISCOVERY) && discovery.is_empty());
         let mut discovery_ok = if needs_full_discovery_sync {
-            self.sync_discovery_sources().await
+            self.sync_discovery_sources(&config_arc).await
         } else {
             true
         };
@@ -406,13 +401,12 @@ impl Gateway {
     async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) -> bool {
         let _discovery_guard = self.control.discovery_write_lock.lock().await;
         let composite = self.control.discovery.clone();
+        let current_config = self.state.load_full().base_config.clone();
 
         let mut any_failed = false;
 
         for id in &discovery.deleted {
-            let still_configured = self
-                .base_config
-                .load()
+            let still_configured = current_config
                 .discovery_sources
                 .iter()
                 .any(|source| source.id() == id);
@@ -447,8 +441,9 @@ impl Gateway {
                 match joined {
                     Ok((id, src, Ok(client))) => {
                         match self
-                            .base_config
+                            .state
                             .load_full()
+                            .base_config
                             .discovery_sources
                             .iter()
                             .find(|s| s.id() == id)
@@ -482,8 +477,8 @@ impl Gateway {
             *self.control.last_synced_discovery.lock() = None;
             false
         } else {
-            *self.control.last_synced_discovery.lock() =
-                Some(self.base_config.load().discovery_sources.clone());
+            let discovery_sources = self.state.load_full().base_config.discovery_sources.clone();
+            *self.control.last_synced_discovery.lock() = Some(discovery_sources);
             true
         }
     }
@@ -494,12 +489,12 @@ impl Gateway {
     /// 映射并浅拷贝替换 `GatewayState`，彻底避免主路由树与插件缓存的冷路径抖动。
     pub async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
         let _guard = self.control.state_mutex.lock().await;
-        let base = self.base_config.load_full();
         let prev = self.state.load_full();
+        let base = prev.base_config.clone();
         let base_routes_count = base.routes.len();
         let discovered_count = services.len();
 
-        let global_timeouts = self.global_timeouts.load();
+        let global_timeouts = prev.global_timeouts.clone();
         let dynamic_routes = Arc::new(build_dynamic_routes(
             &base,
             &services,
@@ -551,7 +546,7 @@ impl Gateway {
         crate::metrics::ROUTES_COUNT.set(merged_count as i64);
         {
             let state = self.state.load();
-            let base = self.base_config.load();
+            let base = &state.base_config;
             let active_keys =
                 collect_active_plugin_keys(&base.global_plugins, &state.route_registry);
             self.control

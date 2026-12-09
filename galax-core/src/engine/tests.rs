@@ -252,6 +252,33 @@ async fn test_gateway_new_and_atomic_apply() {
         .expect("合法配置应构建成功");
     assert_eq!(gw.route_count(), 2);
     assert!(gw.is_ready(), "首期 apply 后置就绪");
+    let state_after_apply = gw.state.load_full();
+    assert_eq!(
+        state_after_apply.base_config.routes.len(),
+        2,
+        "基础配置必须与路由快照同版本提交"
+    );
+
+    let before_timeout_update = gw.state.load_full();
+    gw.update_global_timeouts(&TimeoutConfig {
+        connect: Some(3),
+        ..Default::default()
+    })
+    .await
+    .expect("超时更新应构建成功");
+    let after_timeout_update = gw.state.load_full();
+    assert_eq!(
+        after_timeout_update.global_timeouts.connect,
+        Some(std::time::Duration::from_secs(3)),
+        "全局超时必须随路由快照一次提交"
+    );
+    assert!(
+        Arc::ptr_eq(
+            &before_timeout_update.base_config,
+            &after_timeout_update.base_config
+        ),
+        "仅更新超时不得替换基础配置快照"
+    );
 
     let mut invalid_config = config.clone();
     invalid_config.routes.push(RouteDefinition {
@@ -942,7 +969,7 @@ async fn test_admin_users_never_enter_data_plane_base_or_users_only_rebuild() {
         .await
         .expect("应用配置");
     assert!(
-        gateway.base_config.load().users.is_empty(),
+        gateway.state.load().base_config.users.is_empty(),
         "管理面用户不得进入数据面基线"
     );
 

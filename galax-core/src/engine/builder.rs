@@ -421,12 +421,12 @@ pub(crate) fn build_global_plugin_chain(
     ))
 }
 
-/// 基于给定的 base 配置与 discovered 服务名集合,合并重建 [`GatewayState`]。
+/// 基于给定的 base 配置与 discovered 服务名集合,构建完整数据面快照。
 ///
 /// `prefetched` 为锁外预取的远程 OpenAPI 解析结果(见 [`galax_mcp::openapi::prefetch_openapi`]),
 /// 持锁构建期间不再发起网络请求。
 pub(crate) fn try_build_state(
-    base: &DynamicConfig,
+    base_config: Arc<DynamicConfig>,
     discovered: &HashSet<String>,
     default_cert_paths: Option<(&str, &str)>,
     prefetched: &PrefetchedOpenapi,
@@ -434,6 +434,7 @@ pub(crate) fn try_build_state(
     global_timeouts: &GlobalTimeouts,
     lb_registry: &LoadBalancerRegistry,
 ) -> Result<(GatewayState, usize)> {
+    let base = base_config.as_ref();
     let registry = build_compiled_route_registry(
         base,
         instance_cache,
@@ -470,6 +471,8 @@ pub(crate) fn try_build_state(
                 &base.mcp_services,
                 prefetched,
             )),
+            base_config,
+            global_timeouts: global_timeouts.clone(),
         },
         merged_count,
     ))
@@ -477,7 +480,7 @@ pub(crate) fn try_build_state(
 
 /// 选择性状态重建的配置与维度范围参数。
 pub(crate) struct SelectiveRebuildParams<'a> {
-    pub base: &'a DynamicConfig,
+    pub base_config: Arc<DynamicConfig>,
     pub discovered: &'a HashSet<String>,
     pub default_cert_paths: Option<(&'a str, &'a str)>,
     pub prev: &'a GatewayState,
@@ -496,7 +499,7 @@ pub(crate) fn try_rebuild_state_selective(
     params: SelectiveRebuildParams<'_>,
 ) -> Result<GatewayState> {
     let SelectiveRebuildParams {
-        base,
+        base_config,
         discovered,
         default_cert_paths,
         prev,
@@ -509,6 +512,7 @@ pub(crate) fn try_rebuild_state_selective(
         global_timeouts,
         lb_registry,
     } = params;
+    let base = base_config.as_ref();
     let (route_registry, dynamic_routes, global_plugin_chain) = if need_route {
         let registry = Arc::new(build_compiled_route_registry(
             base,
@@ -562,5 +566,7 @@ pub(crate) fn try_rebuild_state_selective(
         global_plugin_chain,
         tls_cert_manager,
         mcp,
+        base_config,
+        global_timeouts: global_timeouts.clone(),
     })
 }
