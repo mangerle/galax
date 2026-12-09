@@ -915,3 +915,50 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     assert!(!err3.retry());
     assert_eq!(ctx.upstream_retry_count, 2);
 }
+
+#[tokio::test]
+async fn test_admin_users_never_enter_data_plane_base_or_users_only_rebuild() {
+    use galax_common::{UserDefinition, UserRole};
+
+    let gateway = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        DynamicConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("构造网关");
+    let user = UserDefinition {
+        username: "admin".to_string(),
+        role: UserRole::Admin,
+        password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".to_string(),
+        created_at: 1,
+        updated_at: 1,
+    };
+    gateway
+        .apply_dynamic(DynamicConfig {
+            users: vec![user.clone()],
+            ..Default::default()
+        })
+        .await
+        .expect("应用配置");
+    assert!(
+        gateway.base_config.load().users.is_empty(),
+        "管理面用户不得进入数据面基线"
+    );
+
+    let state_before = gateway.state.load_full();
+    gateway
+        .apply_config_events(
+            Arc::new(DynamicConfig {
+                users: vec![user],
+                ..Default::default()
+            }),
+            ChangeMask::USERS,
+            &DiscoveryDiff::default(),
+        )
+        .await;
+    assert!(
+        Arc::ptr_eq(&state_before, &gateway.state.load_full()),
+        "纯用户变更不得触发数据面状态重建"
+    );
+}

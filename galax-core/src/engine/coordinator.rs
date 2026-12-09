@@ -63,7 +63,9 @@ impl Gateway {
     /// 应用动态配置 (全量重构)。
     ///
     /// 返回 `Ok(())` 表示 state 已切换;`Err` 表示构建失败、旧 state 保留。
-    pub async fn apply_dynamic(&self, config: DynamicConfig) -> Result<()> {
+    pub async fn apply_dynamic(&self, mut config: DynamicConfig) -> Result<()> {
+        // 控制台用户属于管理面状态，不进入数据面基线与路由快照。
+        config.users.clear();
         let prefetched = galax_mcp::openapi::prefetch_openapi(&config).await;
         let _guard = self.control.state_mutex.lock().await;
         let discovered = self.control.discovered_services.load_full();
@@ -233,7 +235,19 @@ impl Gateway {
         discovery: &DiscoveryDiff,
     ) {
         let _guard = self.control.state_mutex.lock().await;
-        let effective_mask = mask | *self.control.pending_dirty_mask.lock();
+        let pending_dirty = *self.control.pending_dirty_mask.lock();
+        if mask == ChangeMask::USERS && pending_dirty.is_empty() {
+            // 纯管理面用户变更不触达数据面状态机，也不产生路由重建或网关日志广播。
+            return;
+        }
+        let effective_mask = mask | pending_dirty;
+        let config_arc = if config_arc.users.is_empty() {
+            config_arc
+        } else {
+            let mut data_plane_config = (*config_arc).clone();
+            data_plane_config.users.clear();
+            Arc::new(data_plane_config)
+        };
         let is_full_reload = effective_mask.contains(ChangeMask::FULL_RELOAD);
         let need_mcp = is_full_reload || effective_mask.contains(ChangeMask::MCP);
         let prefetched = if need_mcp {
