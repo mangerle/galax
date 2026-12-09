@@ -326,11 +326,6 @@ impl ServiceLoadBalancer {
         true
     }
 
-    /// 当已抢占槽位但在信号量等待前取消或退出时归还槽位。
-    pub(crate) fn release_health_check_slot(&self) {
-        self.check_in_progress.store(false, Ordering::Release);
-    }
-
     /// 执行一轮健康检查（自动先尝试抢占执行槽位）。
     pub async fn run_health_check(&self) {
         if self.try_acquire_health_check_slot(Instant::now()) {

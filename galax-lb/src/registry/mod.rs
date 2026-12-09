@@ -57,10 +57,6 @@ pub struct LoadBalancerRegistry {
     ready_cache: ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>,
     /// 串行化 `ready_cache` 刷新，防止并发创建与 GC 互相覆盖快照。
     ready_cache_lock: parking_lot::Mutex<()>,
-    /// 跨轮次全局健康检查并发控制信号量（防止慢服务跨 tick 叠加突破并发上限）
-    health_check_semaphore: Arc<tokio::sync::Semaphore>,
-    /// 纳管全部健康检查探测任务的 JoinSet，Drop 时统一 abort，避免孤儿任务泄漏
-    health_check_tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
     /// 纳管退订、旧订阅清理等后台维护任务，禁止裸 spawn 后丢弃句柄。
     maintenance_tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
     /// 实例订阅任务共享的停机令牌，使重连退避能够响应优雅停机。
@@ -70,7 +66,6 @@ pub struct LoadBalancerRegistry {
 impl Drop for LoadBalancerRegistry {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        self.health_check_tasks.lock().abort_all();
         self.maintenance_tasks.lock().abort_all();
         for entry in self.cells.iter() {
             if let Some(Ok((_, handle))) = entry.value().get() {
@@ -96,19 +91,14 @@ impl LoadBalancerRegistry {
             cells: DashMap::new(),
             ready_cache: ArcSwap::new(Arc::new(HashMap::new())),
             ready_cache_lock: parking_lot::Mutex::new(()),
-            health_check_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_HEALTH_CHECKS,
-            )),
-            health_check_tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
             maintenance_tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
             shutdown: CancellationToken::new(),
         }
     }
 
-    /// 通知所有实例订阅任务停止重连并退出，同时中止健康检查与维护任务。
+    /// 通知实例订阅、健康检查与维护任务停止并退出。
     pub fn shutdown(&self) {
         self.shutdown.cancel();
-        self.health_check_tasks.lock().abort_all();
         self.maintenance_tasks.lock().abort_all();
     }
 

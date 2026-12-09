@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::FutureExt;
+use futures::StreamExt;
 use galax_common::HealthCheckConfig;
 
-use super::LoadBalancerRegistry;
+use super::{LoadBalancerRegistry, MAX_CONCURRENT_HEALTH_CHECKS};
 use crate::service_lb::ServiceLoadBalancer;
 
 impl LoadBalancerRegistry {
@@ -49,11 +50,11 @@ impl LoadBalancerRegistry {
         }
     }
 
-    /// 遍历所有已懒加载的负载均衡器, 仅对启用且到达检查间隔的服务派生探测任务。
+    /// 遍历所有已懒加载的负载均衡器，仅对启用且到达检查间隔的服务执行探测。
+    ///
+    /// 使用惰性 stream 与 `buffer_unordered` 直接在受管 Future 内限制并发，
+    /// 不再为每个到期服务派生一个等待信号量的任务，避免大规模服务场景下任务堆积。
     pub async fn run_all_health_checks(&self) {
-        let mut tasks = self.health_check_tasks.lock();
-        while tasks.try_join_next().is_some() {}
-
         let now = Instant::now();
         let lbs: Vec<Arc<ServiceLoadBalancer>> = self
             .ready_cache
@@ -65,34 +66,22 @@ impl LoadBalancerRegistry {
         if lbs.is_empty() {
             return;
         }
-        for lb in lbs {
-            let sem = self.health_check_semaphore.clone();
-            let shutdown = self.shutdown.clone();
-            tasks.spawn(async move {
-                let permit = tokio::select! {
-                    permit = sem.acquire_owned() => permit,
-                    _ = shutdown.cancelled() => {
-                        lb.release_health_check_slot();
-                        return;
-                    }
-                };
-                let Ok(_permit) = permit else {
-                    lb.release_health_check_slot();
-                    return;
-                };
-                tokio::select! {
-                    _ = shutdown.cancelled() => {}
-                    result = std::panic::AssertUnwindSafe(lb.run_health_check_acquired()).catch_unwind() => {
-                        if let Err(panic) = result {
-                            log::error!(
-                                "健康检查任务 panic [service={}]: {:?}",
-                                lb.service_name(),
-                                panic
-                            );
-                        }
-                    }
+
+        futures::stream::iter(lbs)
+            .map(|lb| async move {
+                if let Err(panic) = std::panic::AssertUnwindSafe(lb.run_health_check_acquired())
+                    .catch_unwind()
+                    .await
+                {
+                    log::error!(
+                        "健康检查任务 panic [service={}]: {:?}",
+                        lb.service_name(),
+                        panic
+                    );
                 }
-            });
-        }
+            })
+            .buffer_unordered(MAX_CONCURRENT_HEALTH_CHECKS)
+            .collect::<Vec<_>>()
+            .await;
     }
 }
