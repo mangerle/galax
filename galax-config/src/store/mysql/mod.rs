@@ -95,6 +95,7 @@ fn decode_snapshot(json_str: &str) -> Result<DynamicConfig> {
     for src in &mut cfg.discovery_sources {
         src.ensure_id();
     }
+    crate::store::validate_dynamic_config(&cfg)?;
     Ok(cfg)
 }
 
@@ -188,17 +189,20 @@ impl MysqlConfigStore {
         if self.poller_started.set(()).is_err() {
             return;
         }
-        let initial_state = match Self::fetch_snapshot(&self.pool).await {
-            Ok(Some((ver, cfg))) => {
-                *self.initial_cache.lock() = Some(cfg.clone());
-                (ver, Some(Arc::new(cfg)))
-            }
-            Ok(None) => (0, Some(Arc::new(DynamicConfig::default()))),
-            Err(e) => {
-                log::warn!("MySQL poller 初始基线加载失败，首轮变更将全量重载: {:?}", e);
-                (-1, None)
-            }
-        };
+        let initial_state =
+            match with_query_timeout("MySQL poller 初始基线", Self::fetch_snapshot(&self.pool))
+                .await
+            {
+                Ok(Some((ver, cfg))) => {
+                    *self.initial_cache.lock() = Some(cfg.clone());
+                    (ver, Some(Arc::new(cfg)))
+                }
+                Ok(None) => (0, Some(Arc::new(DynamicConfig::default()))),
+                Err(e) => {
+                    log::warn!("MySQL poller 初始基线加载失败，首轮变更将全量重载: {:?}", e);
+                    (-1, None)
+                }
+            };
 
         let pool = self.pool.clone();
         let event_tx = self.event_tx.clone();

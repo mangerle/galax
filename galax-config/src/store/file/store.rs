@@ -21,7 +21,9 @@ pub struct FileConfigStore {
     event_tx: broadcast::Sender<ConfigNotification>,
     /// 一次性初始加载缓存
     initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
-    /// 文件监听线程优雅停机令牌
+    /// 文件监听任务句柄，Drop 时取消并 abort，禁止成为脱缰线程。
+    watcher_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 文件监听任务优雅停机令牌
     shutdown_token: CancellationToken,
 }
 
@@ -29,6 +31,9 @@ impl Drop for FileConfigStore {
     fn drop(&mut self) {
         // 仅广播取消信号，不在 Drop 内同步 join 阻塞可能运行于 Tokio worker 的调用线程
         self.shutdown_token.cancel();
+        if let Some(handle) = self.watcher_task.lock().take() {
+            handle.abort();
+        }
     }
 }
 
@@ -51,7 +56,7 @@ impl FileConfigStore {
         let (event_tx, _rx) = broadcast::channel(64);
         let initial_cache = Arc::new(parking_lot::Mutex::new(initial_parsed));
         let shutdown_token = CancellationToken::new();
-        let _handle = spawn_watcher(
+        let watcher_task = spawn_watcher(
             path.clone(),
             event_tx.clone(),
             initial_cache.clone(),
@@ -65,6 +70,7 @@ impl FileConfigStore {
             write_lock: Mutex::new(()),
             event_tx,
             initial_cache,
+            watcher_task: parking_lot::Mutex::new(Some(watcher_task)),
             shutdown_token,
         })
     }
@@ -169,5 +175,8 @@ impl ConfigStore for FileConfigStore {
 
     fn shutdown(&self) {
         self.shutdown_token.cancel();
+        if let Some(handle) = self.watcher_task.lock().take() {
+            handle.abort();
+        }
     }
 }

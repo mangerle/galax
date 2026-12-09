@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, TrySendError};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use notify::RecursiveMode;
 use notify_debouncer_mini::new_debouncer;
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::super::contracts::{ChangeMask, ConfigNotification, DiscoveryDiff, diff_configs};
@@ -47,13 +49,18 @@ pub(crate) fn spawn_watcher(
     initial_content: Option<String>,
     initial_prev: Option<Arc<DynamicConfig>>,
     shutdown_token: CancellationToken,
-) -> Result<std::thread::JoinHandle<()>> {
+) -> Result<JoinHandle<()>> {
     let parent = effective_parent(&path);
 
     // 有界同步通道(容量 16):防止目录高频变动在消费侧阻塞时无限积压
     let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel(16);
+    let rescan_requested = Arc::new(AtomicBool::new(false));
+    let rescan_for_callback = rescan_requested.clone();
     let mut debouncer = new_debouncer(Duration::from_millis(300), move |res| {
-        let _ = raw_tx.try_send(res);
+        if let Err(TrySendError::Full(_)) = raw_tx.try_send(res) {
+            // 回调线程绝不阻塞；通道满时由消费线程在下一轮强制重扫最新文件内容。
+            rescan_for_callback.store(true, Ordering::Release);
+        }
     })
     .map_err(|e| anyhow::anyhow!("构造文件监听 debouncer 失败: {:?}", e))?;
     debouncer
@@ -67,86 +74,91 @@ pub(crate) fn spawn_watcher(
         parent
     );
 
-    let handle = std::thread::Builder::new()
-        .name("galax-cfg-watcher".into())
-        .spawn(move || {
-            let _debouncer = debouncer;
-            let mut prev = initial_prev;
-            let mut last_content = initial_content;
-            let mut sequence = 0u64;
+    let handle = tokio::task::spawn_blocking(move || {
+        let _debouncer = debouncer;
+        let mut prev = initial_prev;
+        let mut last_content = initial_content;
+        let mut sequence = 0u64;
 
-            loop {
-                if shutdown_token.is_cancelled() {
-                    break;
+        loop {
+            if shutdown_token.is_cancelled() {
+                break;
+            }
+            let res = match raw_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(res) => Some(res),
+                Err(RecvTimeoutError::Timeout) => {
+                    if rescan_requested.swap(false, Ordering::AcqRel) {
+                        None
+                    } else {
+                        continue;
+                    }
                 }
-                let res = match raw_rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(res) => res,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                };
-                if shutdown_token.is_cancelled() {
-                    break;
-                }
-                let events = res.unwrap_or_else(|errs| {
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if shutdown_token.is_cancelled() {
+                break;
+            }
+            let events = match res {
+                Some(res) => res.unwrap_or_else(|errs| {
                     log::error!(
                         "动态配置文件监听事件异常(疑似 inotify 队列溢出,强制重扫): {:?}",
                         errs
                     );
                     Vec::new()
-                });
+                }),
+                None => Vec::new(),
+            };
 
-                if !touches_target(&events, &path) {
-                    continue;
-                }
-
-                let content = match FileConfigStore::read_content(&path) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        log::error!("动态配置热重载读取失败: {:?}", e);
-                        continue;
-                    }
-                };
-                if last_content.as_deref() == Some(content.as_str()) {
-                    continue;
-                }
-
-                *initial_cache.lock() = None;
-
-                match FileConfigStore::parse_content(&content, &path) {
-                    Ok(new) => {
-                        last_content = Some(content);
-                        let new_arc = Arc::new(new);
-                        let (mask, discovery) = match prev.as_ref() {
-                            Some(p) => diff_configs(p, &new_arc),
-                            None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
-                        };
-                        if !mask.is_empty() {
-                            sequence = sequence.saturating_add(1);
-                            let sent = event_tx
-                                .send(ConfigNotification {
-                                    sequence,
-                                    config: new_arc.clone(),
-                                    mask,
-                                    discovery,
-                                })
-                                .is_ok();
-                            if sent {
-                                prev = Some(new_arc);
-                            }
-                        } else {
-                            prev = Some(new_arc);
-                        }
-                    }
-                    Err(e) => {
-                        last_content = Some(content);
-                        log::error!("动态配置热重载扫描失败: {:?}", e);
-                    }
-                }
+            if !touches_target(&events, &path) {
+                continue;
             }
 
-            log::info!("动态配置监听线程已退出");
-        })
-        .context("启动配置文件监听线程失败")?;
+            let content = match FileConfigStore::read_content(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    log::error!("动态配置热重载读取失败: {:?}", e);
+                    continue;
+                }
+            };
+            if last_content.as_deref() == Some(content.as_str()) {
+                continue;
+            }
 
+            *initial_cache.lock() = None;
+
+            match FileConfigStore::parse_content(&content, &path) {
+                Ok(new) => {
+                    last_content = Some(content);
+                    let new_arc = Arc::new(new);
+                    let (mask, discovery) = match prev.as_ref() {
+                        Some(p) => diff_configs(p, &new_arc),
+                        None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
+                    };
+                    if !mask.is_empty() {
+                        sequence = sequence.saturating_add(1);
+                        let sent = event_tx
+                            .send(ConfigNotification {
+                                sequence,
+                                config: new_arc.clone(),
+                                mask,
+                                discovery,
+                            })
+                            .is_ok();
+                        if sent {
+                            prev = Some(new_arc);
+                        }
+                    } else {
+                        prev = Some(new_arc);
+                    }
+                }
+                Err(e) => {
+                    last_content = Some(content);
+                    log::error!("动态配置热重载扫描失败: {:?}", e);
+                }
+            }
+        }
+
+        log::info!("动态配置监听线程已退出");
+    });
     Ok(handle)
 }

@@ -7,7 +7,7 @@ pub mod nacos;
 pub use cached::CachedConfigStore;
 pub use file::FileConfigStore;
 pub use mysql::MysqlConfigStore;
-pub use nacos::NacosConfigStore;
+pub use nacos::{NacosConfigParams, NacosConfigStore};
 
 use crate::startup::DynamicConfigSpec;
 pub use contracts::{
@@ -45,16 +45,16 @@ impl DynamicConfigSpec {
                     data_id,
                     group
                 );
-                let store = NacosConfigStore::new(
-                    server_addr.clone(),
-                    namespace.clone(),
-                    group.clone(),
-                    data_id.clone(),
-                    username.clone(),
-                    password
+                let store = NacosConfigStore::new(NacosConfigParams {
+                    server_addr: server_addr.clone(),
+                    namespace: namespace.clone(),
+                    group: group.clone(),
+                    data_id: data_id.clone(),
+                    username: username.clone(),
+                    password: password
                         .as_ref()
                         .map(|value| value.expose_secret().to_string()),
-                )
+                })
                 .await?;
                 Arc::new(store)
             }

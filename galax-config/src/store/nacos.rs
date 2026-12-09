@@ -45,6 +45,16 @@ fn build_nacos_client_props(
 /// 服务端响应慢会阻塞并发写入,统一加 5s 超时(设计文档 §10)。
 const NACOS_OP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// NacosConfigStore 构造参数。
+pub struct NacosConfigParams {
+    pub server_addr: String,
+    pub namespace: Option<String>,
+    pub group: Option<String>,
+    pub data_id: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
 /// 基于 Nacos 配置中心的动态配置。
 ///
 /// 一个 `dataId` 对应一份完整的 [`DynamicConfig`] YAML 字符串。
@@ -89,14 +99,15 @@ impl NacosConfigStore {
     /// 参数语义与 [`galax_discovery::NacosDiscoveryClient::new`] 保持一致,
     /// 额外接受 `data_id` 指定要监听的配置项。
     /// 客户端属性构造复用 [`build_nacos_client_props`],与服务发现侧统一,避免漂移。
-    pub async fn new(
-        server_addr: String,
-        namespace: Option<String>,
-        group: Option<String>,
-        data_id: String,
-        username: Option<String>,
-        password: Option<String>,
-    ) -> Result<Self> {
+    pub async fn new(params: NacosConfigParams) -> Result<Self> {
+        let NacosConfigParams {
+            server_addr,
+            namespace,
+            group,
+            data_id,
+            username,
+            password,
+        } = params;
         let (props, has_auth) =
             build_nacos_client_props(server_addr, namespace, username, password);
         let mut builder = ConfigServiceBuilder::new(props);
