@@ -80,6 +80,11 @@ impl DiscoveryClient for StaticDiscoveryClient {
         let initial = Self::snapshot_for(&map, service_name);
         Ok(self.hub.watch(service_name, initial))
     }
+
+    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+        self.hub.unwatch(service_name);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +159,9 @@ mod tests {
         let snap = rx2.borrow().clone();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].instance_id, "9");
+
+        drop(rx2);
+        client.unwatch_service("order").await.unwrap();
+        assert!(client.hub.active_services().is_empty());
     }
 }

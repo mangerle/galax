@@ -50,6 +50,19 @@ impl WatchHub {
         }
     }
 
+    /// 主动摘除已无接收者的服务通道。
+    ///
+    /// 用于下游显式退订时立即释放死键；若仍有其他接收者则保持不变。
+    pub(crate) fn unwatch(&self, service_name: &str) {
+        let mut guard = self.channels.lock();
+        if guard
+            .get(service_name)
+            .is_some_and(|tx| tx.receiver_count() == 0)
+        {
+            guard.remove(service_name);
+        }
+    }
+
     /// 返回当前存在活跃订阅者的全部服务名称列表。
     pub(crate) fn active_services(&self) -> Vec<String> {
         let mut guard = self.channels.lock();

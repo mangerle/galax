@@ -107,6 +107,8 @@ async fn test_subscribe_immediate_initial_callback() {
     let insts = rx.borrow().clone();
     assert_eq!(insts.len(), 1);
     assert_eq!(insts[0].ip, "192.168.1.50");
+    drop(rx);
+    client.unwatch_service("demo-service").await.unwrap();
 }
 
 #[test]

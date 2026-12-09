@@ -422,4 +422,9 @@ impl DiscoveryClient for EurekaDiscoveryClient {
             .unwrap_or_default();
         Ok(self.hub.watch(&lower, initial))
     }
+
+    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+        self.hub.unwatch(&service_name.to_lowercase());
+        Ok(())
+    }
 }

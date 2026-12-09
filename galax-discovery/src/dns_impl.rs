@@ -324,6 +324,13 @@ impl DiscoveryClient for DnsDiscoveryClient {
             .into();
         Ok(self.hub.watch(service_name, initial))
     }
+
+    async fn unwatch_service(&self, service_name: &str) -> Result<()> {
+        if service_name == self.service_name {
+            self.hub.unwatch(service_name);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -464,6 +471,9 @@ mod tests {
         .await;
         let rx = client.watch_service("my-api").await.unwrap();
         assert!(!rx.borrow().is_empty());
+        drop(rx);
+        client.unwatch_service("my-api").await.unwrap();
+        assert!(client.hub.active_services().is_empty());
     }
 
     #[tokio::test]
