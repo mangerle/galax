@@ -14,6 +14,7 @@ use galax_common::{DiscoveryConfig, DynamicConfig, TimeoutConfig};
 use galax_config::{ChangeMask, ConfigStore};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
+use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 use galax_router::{RouteEntry, RouteRegistry};
 
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
@@ -27,6 +28,21 @@ mod tests;
 
 pub use builder::{PluginChain, collect_active_plugin_keys};
 pub use mcp::run_mcp_refresh_loop;
+
+/// 网关实例级负载均衡端点解析器，仅服务于插件构建上下文。
+struct LbMirrorResolver {
+    lb_registry: Arc<LoadBalancerRegistry>,
+}
+
+impl ServiceEndpointResolver for LbMirrorResolver {
+    fn resolve_service_base_url(&self, service: &str, is_tls: bool) -> Option<String> {
+        let lb = self.lb_registry.get_ready(service)?;
+        let (node, _) = lb.select_primary(None)?;
+        let addr = node.socket_addr(is_tls)?;
+        let scheme = if is_tls { "https" } else { "http" };
+        Some(format!("{}://{}", scheme, addr))
+    }
+}
 
 /// 编译期预解析的直连目标，消除热路径 IPv6/端口解析与 `format!("{domain}:{port}")` 分配。
 #[derive(Clone)]
@@ -158,7 +174,11 @@ impl Gateway {
         let default_paths = default_cert_paths
             .as_ref()
             .map(|(c, k)| (c.as_str(), k.as_str()));
-        let plugin_instance_cache = PluginInstanceCache::new();
+        let plugin_instance_cache = PluginInstanceCache::with_context(PluginBuildContext::new(
+            Some(Arc::new(LbMirrorResolver {
+                lb_registry: lb_registry.clone(),
+            })),
+        ));
         let (state, route_count) = try_build_state(
             &initial_config,
             &HashSet::new(),
@@ -181,23 +201,6 @@ impl Gateway {
         if lb_registry.discovery_client().is_none() {
             lb_registry.set_discovery_client(discovery.clone() as Arc<dyn DiscoveryClient>);
         }
-
-        // 向插件运行时注入服务端点解析器，使 TrafficMirror 等异步插件原生支持 lb:// / lbs:// 目标
-        struct LbMirrorResolver {
-            lb_registry: Arc<LoadBalancerRegistry>,
-        }
-        impl galax_plugin::ServiceEndpointResolver for LbMirrorResolver {
-            fn resolve_service_base_url(&self, service: &str, is_tls: bool) -> Option<String> {
-                let lb = self.lb_registry.get_ready(service)?;
-                let (node, _) = lb.select_primary(None)?;
-                let addr = node.socket_addr(is_tls)?;
-                let scheme = if is_tls { "https" } else { "http" };
-                Some(format!("{}://{}", scheme, addr))
-            }
-        }
-        galax_plugin::register_service_resolver(Arc::new(LbMirrorResolver {
-            lb_registry: lb_registry.clone(),
-        }));
 
         let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),

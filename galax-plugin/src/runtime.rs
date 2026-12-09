@@ -1,8 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use parking_lot::RwLock;
-
 /// 默认全局 Body 缓冲内存预算上限（128MB），跨所有 Body 缓冲插件共享，
 /// 防止多插件串联或高并发上传大请求体时聚合内存失控引发 OOM。
 const DEFAULT_GLOBAL_BODY_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
@@ -79,17 +77,26 @@ pub trait ServiceEndpointResolver: Send + Sync {
     fn resolve_service_base_url(&self, service: &str, is_tls: bool) -> Option<String>;
 }
 
-static SERVICE_RESOLVER: RwLock<Option<Arc<dyn ServiceEndpointResolver>>> = RwLock::new(None);
-
-/// 注册全局服务端点解析器（由 `galax-core` 在构建引擎时注入）。
-pub fn register_service_resolver(resolver: Arc<dyn ServiceEndpointResolver>) {
-    *SERVICE_RESOLVER.write() = Some(resolver);
+/// 插件构建上下文。
+///
+/// 运行期依赖（如服务发现/负载均衡解析器）在创建插件实例时显式注入，插件自行持有
+/// 对应句柄。相比进程级全局注册，该模型天然隔离多网关实例与并行测试，且插件生命周期
+/// 与所属网关严格一致。
+#[derive(Clone, Default)]
+pub struct PluginBuildContext {
+    service_resolver: Option<Arc<dyn ServiceEndpointResolver>>,
 }
 
-/// 解析 `lb://service` 对应的真实后端基地址。
-pub fn resolve_service_endpoint(service: &str, is_tls: bool) -> Option<String> {
-    let resolver = SERVICE_RESOLVER.read().clone()?;
-    resolver.resolve_service_base_url(service, is_tls)
+impl PluginBuildContext {
+    /// 使用可选服务端点解析器构造构建上下文。
+    pub fn new(service_resolver: Option<Arc<dyn ServiceEndpointResolver>>) -> Self {
+        Self { service_resolver }
+    }
+
+    /// 返回注入的服务端点解析器句柄。
+    pub fn service_resolver(&self) -> Option<Arc<dyn ServiceEndpointResolver>> {
+        self.service_resolver.clone()
+    }
 }
 
 #[cfg(test)]

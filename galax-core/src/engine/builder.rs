@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 
 use galax_common::{DynamicConfig, McpServiceConfig};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
-use galax_plugin::{GatewayPlugin, create_plugin};
+use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
 use galax_router::{
     PluginDefinition, Predicates, RouteDefinition, RouteEntry, RouteRegistry, UpstreamTarget,
 };
@@ -34,11 +34,16 @@ pub type PluginChain = Arc<galax_plugin::CompiledPluginPipeline>;
 #[derive(Clone, Default)]
 pub(crate) struct PluginInstanceCache {
     inner: Arc<Mutex<HashMap<String, Arc<dyn GatewayPlugin>>>>,
+    context: PluginBuildContext,
 }
 
 impl PluginInstanceCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    /// 使用显式插件构建上下文创建缓存，供网关注入服务端点解析器等运行期依赖。
+    pub(crate) fn with_context(context: PluginBuildContext) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            context,
+        }
     }
 
     pub(crate) fn get_or_create(
@@ -85,7 +90,7 @@ impl PluginInstanceCache {
             return Ok(existing);
         }
         // create_plugin 在锁外执行(可能较重),随后双检插入,并发构建时先创建者胜
-        let plugin = create_plugin(def)?;
+        let plugin = create_plugin_with_context(def, &self.context)?;
         let mut guard = self.inner.lock();
         let entry = guard.entry(key).or_insert_with(|| plugin.clone());
         Ok(entry.clone())

@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::context::PluginCtx;
+use crate::runtime::PluginBuildContext;
 
 /// 异步插件钩子装箱 Future 类型。
 pub type BoxHookFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
@@ -197,6 +198,9 @@ impl<'a> PeerCandidates<'a> {
 pub trait GatewayPlugin: Send + Sync {
     /// 插件名称（用于日志和识别）。
     fn name(&self) -> &str;
+
+    /// 注入构建期运行依赖；纯内存插件使用默认空实现。
+    fn attach_build_context(&self, _context: &PluginBuildContext) {}
 
     /// 声明插件实际参与的代理生命周期阶段位掩码。
     fn phases(&self) -> PluginPhases {

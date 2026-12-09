@@ -1,3 +1,4 @@
+use crate::runtime::PluginBuildContext;
 use crate::traits::{GatewayPlugin, PluginCreator};
 use anyhow::Context;
 use std::collections::HashMap;
@@ -57,6 +58,15 @@ impl PluginRegistry {
         &self,
         def: &galax_common::PluginDefinition,
     ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+        self.create_with_context(def, &PluginBuildContext::default())
+    }
+
+    /// 使用显式构建上下文创建插件，并将运行期依赖注入实例。
+    pub fn create_with_context(
+        &self,
+        def: &galax_common::PluginDefinition,
+        context: &PluginBuildContext,
+    ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         let name = &def.name;
         let args = def.args.as_ref();
 
@@ -65,9 +75,11 @@ impl PluginRegistry {
             .get(name)
             .copied()
             .ok_or_else(|| anyhow::anyhow!("未知插件 [name={}],请检查插件名拼写", name))?;
-        creator
+        let plugin = creator
             .create(args)
-            .with_context(|| format!("构建插件 [name={}] 失败", name))
+            .with_context(|| format!("构建插件 [name={}] 失败", name))?;
+        plugin.attach_build_context(context);
+        Ok(plugin)
     }
 
     /// 校验插件配置能否成功构建,返回可读错误(未知插件名/配置解析失败)。
@@ -101,6 +113,14 @@ pub fn create_plugin(
     def: &galax_common::PluginDefinition,
 ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
     registry().create(def)
+}
+
+/// 使用显式构建上下文创建插件实例。
+pub fn create_plugin_with_context(
+    def: &galax_common::PluginDefinition,
+    context: &PluginBuildContext,
+) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
+    registry().create_with_context(def, context)
 }
 
 /// 插件配置保存前预检入口(见 [`PluginRegistry::validate`])。

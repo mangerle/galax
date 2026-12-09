@@ -61,7 +61,7 @@ fn test_build_plugin_cache_sorts_by_order() {
 
     let registry = build_compiled_route_registry(
         &base,
-        &PluginInstanceCache::new(),
+        &PluginInstanceCache::default(),
         &GlobalTimeouts::from_config(&TimeoutConfig::default()),
         &LoadBalancerRegistry::default(),
         None,
@@ -108,7 +108,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
     // 若静默跳过,安全插件(鉴权等)构建失败会变成无鉴权放行。
     let err = match build_compiled_route_registry(
         &base,
-        &PluginInstanceCache::new(),
+        &PluginInstanceCache::default(),
         &GlobalTimeouts::from_config(&TimeoutConfig::default()),
         &LoadBalancerRegistry::default(),
         None,
@@ -145,7 +145,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
     discovered.insert("user-service".to_string());
     discovered.insert("order-service".to_string());
 
-    let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::new()).unwrap();
+    let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
     let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
     let dynamic_routes = build_dynamic_routes(
         &base,
@@ -190,7 +190,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
     let mut discovered = HashSet::new();
     discovered.insert("secure-svc".to_string());
 
-    let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::new()).unwrap();
+    let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
     let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
     let dynamic_routes = build_dynamic_routes(
         &base,
@@ -725,7 +725,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         global_plugins: vec![global_plugin.clone()],
         ..Default::default()
     };
-    let instance_cache = PluginInstanceCache::new();
+    let instance_cache = PluginInstanceCache::default();
     let registry = build_compiled_route_registry(
         &base,
         &instance_cache,

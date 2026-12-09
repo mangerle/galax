@@ -1,5 +1,6 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
+use crate::runtime::{PluginBuildContext, ServiceEndpointResolver};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -107,6 +108,8 @@ pub struct TrafficMirrorPlugin {
     strip_headers: Vec<String>,
     /// 插件销毁或热更新淘汰时取消所有在途镜像任务，避免孤儿协程滞留
     shutdown: CancellationToken,
+    /// 由构建上下文注入的负载均衡端点解析器，避免进程级全局单例串台。
+    resolver: parking_lot::RwLock<Option<Arc<dyn ServiceEndpointResolver>>>,
 }
 
 impl Drop for TrafficMirrorPlugin {
@@ -189,6 +192,7 @@ impl TrafficMirrorPlugin {
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             strip_headers,
             shutdown: CancellationToken::new(),
+            resolver: parking_lot::RwLock::new(None),
         })
     }
 
@@ -205,7 +209,8 @@ impl TrafficMirrorPlugin {
                 Some(format!("{}{}", base, path))
             }
             MirrorTarget::LoadBalance { service, is_tls } => {
-                let base = crate::runtime::resolve_service_endpoint(service, *is_tls)?;
+                let resolver = self.resolver.read().clone()?;
+                let base = resolver.resolve_service_base_url(service, *is_tls)?;
                 Some(format!("{}{}", base.trim_end_matches('/'), path))
             }
         }
@@ -292,6 +297,10 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 
     fn phases(&self) -> PluginPhases {
         PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
+    }
+
+    fn attach_build_context(&self, context: &PluginBuildContext) {
+        *self.resolver.write() = context.service_resolver();
     }
 
     fn request_filter<'a>(

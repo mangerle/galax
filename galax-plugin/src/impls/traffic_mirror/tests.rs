@@ -115,3 +115,38 @@ fn test_traffic_mirror_sensitive_headers_stripping() {
     assert_eq!(mirrored.get("Content-Type").unwrap(), "application/json");
     assert_eq!(mirrored.get("x-mirror").unwrap(), "true");
 }
+
+#[test]
+fn test_load_balance_target_uses_injected_build_context() {
+    struct TestResolver;
+
+    impl ServiceEndpointResolver for TestResolver {
+        fn resolve_service_base_url(&self, service: &str, is_tls: bool) -> Option<String> {
+            (service == "shadow-svc").then(|| {
+                if is_tls {
+                    "https://127.0.0.1:8443".to_string()
+                } else {
+                    "http://127.0.0.1:8080".to_string()
+                }
+            })
+        }
+    }
+
+    let plugin = TrafficMirrorPlugin::new(TrafficMirrorConfig {
+        target: "lb://shadow-svc".to_string(),
+        sample_rate: 1.0,
+        mirror_body: false,
+        body_limit: 1024,
+        timeout_secs: 5,
+        max_concurrent_mirrors: 1024,
+        strip_headers: Vec::new(),
+    })
+    .expect("构造流量镜像插件");
+    assert!(plugin.build_target_url("/api").is_none());
+
+    plugin.attach_build_context(&PluginBuildContext::new(Some(Arc::new(TestResolver))));
+    assert_eq!(
+        plugin.build_target_url("/api").as_deref(),
+        Some("http://127.0.0.1:8080/api")
+    );
+}
