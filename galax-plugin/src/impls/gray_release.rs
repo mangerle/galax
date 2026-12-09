@@ -1,7 +1,6 @@
-use crate::context::GatewayCtx;
+use crate::context::PluginCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases};
-use async_trait::async_trait;
-use galax_discovery::ServiceInstance;
+use galax_common::ServiceInstance;
 use pingora::proxy::Session;
 use serde::Deserialize;
 use std::str::FromStr;
@@ -27,8 +26,6 @@ impl GrayReleasePlugin {
         })
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for GrayReleasePlugin {
     fn name(&self) -> &str {
         "GrayRelease"
@@ -38,11 +35,11 @@ impl GatewayPlugin for GrayReleasePlugin {
         PluginPhases::UPSTREAM_PEER_FILTER
     }
 
-    async fn upstream_peer_filter(
+    fn upstream_peer_filter(
         &self,
         session: &mut Session,
         instances: &mut Vec<Arc<ServiceInstance>>,
-        _ctx: &mut GatewayCtx,
+        _ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         let headers = &session.req_header().headers;
         if let Some(tag) = headers.get(&self.header_name).and_then(|v| v.to_str().ok()) {
@@ -167,11 +164,10 @@ mod tests {
         });
         session.read_request().await.unwrap();
 
-        let mut ctx = GatewayCtx::default();
+        let mut ctx = PluginCtx::default();
 
         plugin
             .upstream_peer_filter(&mut session, &mut instances, &mut ctx)
-            .await
             .unwrap();
 
         // 应当降级回退保留基线节点，而非清空为 0 (BUG-1)

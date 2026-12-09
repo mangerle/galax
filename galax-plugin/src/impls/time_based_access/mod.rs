@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use pingora::proxy::Session;
@@ -363,8 +364,6 @@ impl TimeBasedAccessPlugin {
         }
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for TimeBasedAccessPlugin {
     fn name(&self) -> &str {
         "TimeBasedAccess"
@@ -374,33 +373,35 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        _session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let now_in_tz = Utc::now().with_timezone(&self.tz);
+    fn request_filter<'a>(
+        &'a self,
+        _session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready({
+            let now_in_tz = Utc::now().with_timezone(&self.tz);
 
-        if self.is_allowed(now_in_tz) {
-            Ok(PluginAction::Continue)
-        } else {
-            log::debug!(
-                "TimeBasedAccess: 当前时间 [{}] 不满足访问策略 ({:?})，拦截请求",
-                now_in_tz.to_rfc3339(),
-                self.policy
-            );
-            let reason = format!(
-                "当前时间 [{}] 不满足时间访问控制策略 ({:?})",
-                now_in_tz.to_rfc3339(),
-                self.policy
-            );
-            Ok(PluginAction::ShortCircuit {
-                status: self.reject_status,
-                body: self.reject_body.clone(),
-                headers: None,
-                reason: Some(reason),
-            })
-        }
+            if self.is_allowed(now_in_tz) {
+                Ok(PluginAction::Continue)
+            } else {
+                log::debug!(
+                    "TimeBasedAccess: 当前时间 [{}] 不满足访问策略 ({:?})，拦截请求",
+                    now_in_tz.to_rfc3339(),
+                    self.policy
+                );
+                let reason = format!(
+                    "当前时间 [{}] 不满足时间访问控制策略 ({:?})",
+                    now_in_tz.to_rfc3339(),
+                    self.policy
+                );
+                Ok(PluginAction::ShortCircuit {
+                    status: self.reject_status,
+                    body: self.reject_body.clone(),
+                    headers: None,
+                    reason: Some(reason),
+                })
+            }
+        })
     }
 }
 

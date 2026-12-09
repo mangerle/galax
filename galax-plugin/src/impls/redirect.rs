@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use pingora::proxy::Session;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -20,8 +21,6 @@ impl RedirectPlugin {
         }
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for RedirectPlugin {
     fn name(&self) -> &str {
         "Redirect"
@@ -31,19 +30,21 @@ impl GatewayPlugin for RedirectPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let _ = session;
-        log::debug!("Redirect 插件触发，状态码: {}", self.status);
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready({
+            let _ = session;
+            log::debug!("Redirect 插件触发，状态码: {}", self.status);
 
-        Ok(PluginAction::ShortCircuit {
-            status: self.status,
-            body: bytes::Bytes::new(),
-            headers: Some(self.precompiled_headers.clone()),
-            reason: Some(format!("重定向到目标地址 (状态码: {})", self.status)),
+            Ok(PluginAction::ShortCircuit {
+                status: self.status,
+                body: bytes::Bytes::new(),
+                headers: Some(self.precompiled_headers.clone()),
+                reason: Some(format!("重定向到目标地址 (状态码: {})", self.status)),
+            })
         })
     }
 }

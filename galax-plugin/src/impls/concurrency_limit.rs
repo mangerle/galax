@@ -1,7 +1,8 @@
 use super::client_ip::resolve_client_ip;
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use dashmap::DashMap;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -148,8 +149,6 @@ impl ConcurrencyLimitPlugin {
         )
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for ConcurrencyLimitPlugin {
     fn name(&self) -> &str {
         "ConcurrencyLimit"
@@ -185,76 +184,78 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         Ok(true)
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let (counter, ip_info) = match self.key_type {
-            ConcurrencyKeyType::Global => (self.global_counter.clone(), None),
-            ConcurrencyKeyType::Ip => {
-                let Some(client_ip) = resolve_client_ip(session, self.trust_xff) else {
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            let (counter, ip_info) = match self.key_type {
+                ConcurrencyKeyType::Global => (self.global_counter.clone(), None),
+                ConcurrencyKeyType::Ip => {
+                    let Some(client_ip) = resolve_client_ip(session, self.trust_xff) else {
+                        log::warn!(
+                            "ConcurrencyLimit: 无法解析客户端 IP，直接拒绝请求以防共享未指定 IP 桶耗尽配额"
+                        );
+                        return Ok(PluginAction::ShortCircuit {
+                            status: self.reject_status,
+                            body: self.reject_body.clone(),
+                            headers: None,
+                            reason: Some("无法解析客户端 IP 地址".to_string()),
+                        });
+                    };
+                    let c = match self.get_ip_counter(client_ip) {
+                        Some(c) => c,
+                        None => {
+                            return Ok(PluginAction::ShortCircuit {
+                                status: self.reject_status,
+                                body: self.reject_body.clone(),
+                                headers: None,
+                                reason: Some("并发限制 IP 映射表容量已满".to_string()),
+                            });
+                        }
+                    };
+                    (c, Some((client_ip, self.ip_counters.clone())))
+                }
+            };
+
+            let max_concurrency = self.max_concurrency.load(Ordering::Relaxed);
+            // 尝试 CAS 递增并发计数
+            loop {
+                let current = counter.load(Ordering::SeqCst);
+                if current >= max_concurrency {
                     log::warn!(
-                        "ConcurrencyLimit: 无法解析客户端 IP，直接拒绝请求以防共享未指定 IP 桶耗尽配额"
+                        "ConcurrencyLimit: 当前并发数 [{}] 达到上限 [{}], 触发限制拒绝",
+                        current,
+                        max_concurrency
                     );
                     return Ok(PluginAction::ShortCircuit {
                         status: self.reject_status,
                         body: self.reject_body.clone(),
                         headers: None,
-                        reason: Some("无法解析客户端 IP 地址".to_string()),
+                        reason: Some(format!(
+                            "并发请求数达到上限 (当前: {}, 上限: {})",
+                            current, max_concurrency
+                        )),
                     });
-                };
-                let c = match self.get_ip_counter(client_ip) {
-                    Some(c) => c,
-                    None => {
-                        return Ok(PluginAction::ShortCircuit {
-                            status: self.reject_status,
-                            body: self.reject_body.clone(),
-                            headers: None,
-                            reason: Some("并发限制 IP 映射表容量已满".to_string()),
-                        });
-                    }
-                };
-                (c, Some((client_ip, self.ip_counters.clone())))
-            }
-        };
+                }
 
-        let max_concurrency = self.max_concurrency.load(Ordering::Relaxed);
-        // 尝试 CAS 递增并发计数
-        loop {
-            let current = counter.load(Ordering::SeqCst);
-            if current >= max_concurrency {
-                log::warn!(
-                    "ConcurrencyLimit: 当前并发数 [{}] 达到上限 [{}], 触发限制拒绝",
-                    current,
-                    max_concurrency
-                );
-                return Ok(PluginAction::ShortCircuit {
-                    status: self.reject_status,
-                    body: self.reject_body.clone(),
-                    headers: None,
-                    reason: Some(format!(
-                        "并发请求数达到上限 (当前: {}, 上限: {})",
-                        current, max_concurrency
-                    )),
-                });
+                if counter
+                    .compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    break;
+                }
             }
 
-            if counter
-                .compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                break;
-            }
-        }
+            // 成功占用并发槽位，注入守卫
+            ctx.set_state(ConcurrencyGuard::new(counter, ip_info));
 
-        // 成功占用并发槽位，注入守卫
-        ctx.set_state(ConcurrencyGuard::new(counter, ip_info));
-
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
     }
 
-    async fn logging(&self, _session: &mut Session, ctx: &mut GatewayCtx) {
+    fn logging(&self, _session: &mut Session, ctx: &mut PluginCtx) {
         if let Some(guard) = ctx.get_state::<ConcurrencyGuard>() {
             guard.release();
         }

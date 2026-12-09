@@ -721,17 +721,21 @@ async fn test_plugin_on_proxy_error_triggers_open() {
 
     // 连续触发 4 次 on_proxy_error 代理错误 (100% 失败率)
     for _ in 0..4 {
-        let mut ctx = GatewayCtx::default();
-        plugin.on_proxy_error(&mut ctx).await.unwrap();
+        let mut ctx = PluginCtx::default();
+        plugin.on_proxy_error(&mut ctx).unwrap();
     }
 
     // 检查熔断器是否已变迁为 Open 并拦截后续请求
     let (_client, server) = tokio::io::duplex(1024);
     let stream: pingora::protocols::Stream = Box::new(server);
     let mut session = Session::new_h1(stream);
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
 
-    let action = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+    let action = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await
+        .unwrap();
     match action {
         PluginAction::ShortCircuit { status, .. } => {
             assert_eq!(status, 503, "熔断器应触发 503 降级短路");
@@ -768,14 +772,18 @@ async fn test_plugin_on_proxy_error_in_half_open_reopens() {
     let (_client, server) = tokio::io::duplex(1024);
     let stream: pingora::protocols::Stream = Box::new(server);
     let mut session = Session::new_h1(stream);
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
 
-    let action = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+    let action = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await
+        .unwrap();
     assert_eq!(action, PluginAction::Continue);
     assert!(ctx.has_state::<BreakerProbeState>(), "本次请求应为探测请求");
 
     // 探测请求遭遇连接错误，触发 on_proxy_error
-    plugin.on_proxy_error(&mut ctx).await.unwrap();
+    plugin.on_proxy_error(&mut ctx).unwrap();
 
     // 验证状态是否立即切回 Open
     let rt = plugin.runtime.lock();

@@ -6,7 +6,7 @@ pub mod control;
 pub mod data;
 pub mod session;
 
-use crate::GatewayCtx;
+use crate::ProxyCtx;
 use crate::error::respond_short_circuit;
 use crate::metrics;
 use crate::proxy::proxy_err;
@@ -19,9 +19,9 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 pub use session::SseSessionGuard;
 
-/// 从 `GatewayCtx.protocol_states` 中提取/下转 `McpCtx` 的辅助函数。
-pub fn get_mcp_state(ctx: &mut GatewayCtx) -> Option<&mut McpCtx> {
-    ctx.get_state_mut::<McpCtx>()
+/// 从 `ProxyCtx` 提取 `McpCtx` 的辅助函数。
+pub fn get_mcp_state(ctx: &mut ProxyCtx) -> Option<&mut McpCtx> {
+    ctx.mcp_ctx.as_mut()
 }
 
 /// MCP 统一代理适配器：将 MCP 协议特有的全部数据面与错误面逻辑收敛于此，
@@ -29,14 +29,14 @@ pub fn get_mcp_state(ctx: &mut GatewayCtx) -> Option<&mut McpCtx> {
 pub struct McpProtocolAdapter;
 
 impl McpProtocolAdapter {
-    /// 判断当前 `GatewayCtx` 是否包含生效的 MCP 状态。
-    pub fn is_mcp(ctx: &GatewayCtx) -> bool {
-        ctx.has_state::<McpCtx>()
+    /// 判断当前 `ProxyCtx` 是否包含生效的 MCP 状态。
+    pub fn is_mcp(ctx: &ProxyCtx) -> bool {
+        ctx.mcp_ctx.is_some()
     }
 
     /// 若当前路由为 MCP，为插件短路响应附加 MCP 所需的 CORS 头。
     pub fn wrap_short_circuit_headers(
-        ctx: &GatewayCtx,
+        ctx: &ProxyCtx,
         headers: Option<Vec<(String, String)>>,
     ) -> Option<Vec<(String, String)>> {
         if ctx
@@ -54,7 +54,7 @@ impl McpProtocolAdapter {
     pub async fn handle_mcp_request(
         gateway: &crate::ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> Result<bool> {
         control::McpControlPlane::handle_mcp_request(gateway, session, ctx).await
     }
@@ -64,7 +64,7 @@ impl McpProtocolAdapter {
     pub async fn on_upstream_peer(
         gateway: &crate::ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> Option<Result<Box<HttpPeer>>> {
         let raw_service_name = {
             let state = get_mcp_state(ctx)?;
@@ -132,9 +132,9 @@ impl McpProtocolAdapter {
         data::McpDataPlane::handle_upstream_request_filter(state, upstream_request);
     }
 
-    /// 对 `GatewayCtx` 触发 MCP 上游请求头过滤。
+    /// 对 `ProxyCtx` 触发 MCP 上游请求头过滤。
     pub fn on_upstream_request_filter(
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         upstream_request: &mut pingora::http::RequestHeader,
     ) {
         if let Some(state) = get_mcp_state(ctx) {
@@ -147,8 +147,8 @@ impl McpProtocolAdapter {
         data::McpDataPlane::handle_request_body_filter(state, body);
     }
 
-    /// 对 `GatewayCtx` 触发 MCP 请求体替换。
-    pub fn on_request_body_filter(ctx: &mut GatewayCtx, body: &mut Option<Bytes>) {
+    /// 对 `ProxyCtx` 触发 MCP 请求体替换。
+    pub fn on_request_body_filter(ctx: &mut ProxyCtx, body: &mut Option<Bytes>) {
         if let Some(state) = get_mcp_state(ctx) {
             Self::handle_request_body_filter(state, body);
         }
@@ -162,8 +162,8 @@ impl McpProtocolAdapter {
         data::McpDataPlane::handle_response_filter(state, response_header);
     }
 
-    /// 对 `GatewayCtx` 触发 MCP 响应头过滤与 Content-Type 记录。
-    pub fn on_response_filter(ctx: &mut GatewayCtx, upstream_response: &mut ResponseHeader) {
+    /// 对 `ProxyCtx` 触发 MCP 响应头过滤与 Content-Type 记录。
+    pub fn on_response_filter(ctx: &mut ProxyCtx, upstream_response: &mut ResponseHeader) {
         if let Some(state) = get_mcp_state(ctx) {
             if let Some(ct) = upstream_response
                 .headers
@@ -187,11 +187,11 @@ impl McpProtocolAdapter {
         gateway: &crate::ProxyEngine,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) {
         let limit = gateway.base_config.load().mcp.response_buffer_limit;
-        let status = ctx.upstream_status.unwrap_or(200);
-        let start = ctx.upstream_start.or(ctx.request_start);
+        let status = ctx.plugin.upstream_status.unwrap_or(200);
+        let start = ctx.plugin.upstream_start.or(ctx.plugin.request_start);
 
         if let Some(state) = get_mcp_state(ctx) {
             Self::handle_response_body_filter(state, body, limit);
@@ -239,7 +239,7 @@ impl McpProtocolAdapter {
     pub async fn on_proxy_error(
         gateway: &crate::ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         err_msg: &str,
         responded: bool,
     ) -> bool {

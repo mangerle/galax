@@ -217,9 +217,13 @@ async fn test_jwt_inject_non_ascii_claims() {
     });
     session.read_request().await.unwrap();
 
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
 
-    let act = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+    let act = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await
+        .unwrap();
     assert_eq!(act, PluginAction::Continue);
 
     let headers = &session.req_header().headers;
@@ -273,8 +277,12 @@ async fn test_extract_token_caps_query_candidates_to_prevent_dos() {
         "候选令牌数应被严格截断为 MAX_TOKEN_CANDIDATES"
     );
 
-    let mut ctx = GatewayCtx::default();
-    let act = plugin.request_filter(&mut session, &mut ctx).await.unwrap();
+    let mut ctx = PluginCtx::default();
+    let act = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await
+        .unwrap();
     assert!(matches!(
         act,
         PluginAction::ShortCircuit { status: 401, .. }

@@ -9,9 +9,10 @@ pub use recovery::RecoveryManager;
 pub use state_machine::{BreakerRuntime, BreakerState};
 pub use statistics::{BreakerThresholds, CallRecord, SlidingWindow};
 
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use parking_lot::Mutex;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -60,8 +61,6 @@ impl CircuitBreakerPlugin {
         }
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for CircuitBreakerPlugin {
     fn name(&self) -> &str {
         "CircuitBreaker"
@@ -104,39 +103,41 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         Ok(true)
     }
 
-    async fn request_filter(
-        &self,
-        _session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let (allow, is_probe, probe_started_at) = {
-            let mut rt = self.runtime.lock();
-            let allow = rt.on_request(Instant::now());
-            (
-                allow,
-                rt.state == BreakerState::HalfOpen,
-                rt.recovery.current_probe_started_at(),
-            )
-        };
-        if !allow {
-            return Ok(PluginAction::ShortCircuit {
-                status: self.fallback_status,
-                body: self.fallback_body.clone(),
-                headers: None,
-                reason: Some("熔断器处于开启(Open)状态，触发降级短路".to_string()),
-            });
-        }
-        if is_probe {
-            ctx.set_state(BreakerProbeState {
-                started_at: probe_started_at,
-            });
-        } else {
-            let _ = ctx.take_state::<BreakerProbeState>();
-        }
-        Ok(PluginAction::Continue)
+    fn request_filter<'a>(
+        &'a self,
+        _session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            let (allow, is_probe, probe_started_at) = {
+                let mut rt = self.runtime.lock();
+                let allow = rt.on_request(Instant::now());
+                (
+                    allow,
+                    rt.state == BreakerState::HalfOpen,
+                    rt.recovery.current_probe_started_at(),
+                )
+            };
+            if !allow {
+                return Ok(PluginAction::ShortCircuit {
+                    status: self.fallback_status,
+                    body: self.fallback_body.clone(),
+                    headers: None,
+                    reason: Some("熔断器处于开启(Open)状态，触发降级短路".to_string()),
+                });
+            }
+            if is_probe {
+                ctx.set_state(BreakerProbeState {
+                    started_at: probe_started_at,
+                });
+            } else {
+                let _ = ctx.take_state::<BreakerProbeState>();
+            }
+            Ok(PluginAction::Continue)
+        })())
     }
 
-    async fn on_proxy_error(&self, ctx: &mut GatewayCtx) -> anyhow::Result<()> {
+    fn on_proxy_error(&self, ctx: &mut PluginCtx) -> anyhow::Result<()> {
         let duration_ms = ctx
             .upstream_start
             .map(|t| t.elapsed().as_millis() as u64)
@@ -150,11 +151,11 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         Ok(())
     }
 
-    async fn response_filter(
+    fn response_filter(
         &self,
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         let is_failure = upstream_response.status.is_server_error();
         let duration_ms = ctx
@@ -170,7 +171,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         Ok(())
     }
 
-    async fn logging(&self, _session: &mut Session, ctx: &mut GatewayCtx) {
+    fn logging(&self, _session: &mut Session, ctx: &mut PluginCtx) {
         if ctx.upstream_start.is_some() {
             return;
         }
@@ -180,7 +181,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
     }
 }
 
-/// 熔断器半开探测请求的上下文快照，通过 `GatewayCtx::protocol_states` 隔离保存。
+/// 熔断器半开探测请求的上下文快照，通过 `PluginCtx::protocol_states` 隔离保存。
 #[derive(Debug, Clone, Copy)]
 struct BreakerProbeState {
     started_at: Option<Instant>,

@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use bytes::Bytes;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -14,14 +15,14 @@ use std::sync::Arc;
 ///   (响应头已发,无法改状态码,仅能终止连接)。
 ///
 /// `max_request_size` / `max_response_size` 均可选,`None` 表示不限该方向。
-/// 请求级请求体/响应体累计字节数状态（存放于 `GatewayCtx::protocol_states` 按 `TypeId` 隔离）。
+/// 请求级请求体/响应体累计字节数状态（存放于 `PluginCtx::protocol_states` 按 `TypeId` 隔离）。
 #[derive(Default)]
 struct BodySizeState {
     request_bytes: u64,
     response_bytes: u64,
 }
 
-fn accumulate_body_bytes(ctx: &mut GatewayCtx, is_request: bool, chunk_len: usize) -> u64 {
+fn accumulate_body_bytes(ctx: &mut PluginCtx, is_request: bool, chunk_len: usize) -> u64 {
     let delta = chunk_len as u64;
     if let Some(state) = ctx.get_state_mut::<BodySizeState>() {
         if is_request {
@@ -56,8 +57,6 @@ impl BodySizeLimitPlugin {
         }
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for BodySizeLimitPlugin {
     fn name(&self) -> &str {
         "BodySizeLimit"
@@ -69,69 +68,69 @@ impl GatewayPlugin for BodySizeLimitPlugin {
             | PluginPhases::RESPONSE_BODY_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        // 有 Content-Length 时预判早拦(413);chunked 在 request_body_filter 流式累计
-        if let Some(max) = self.max_request_size {
-            let content_length = session
-                .req_header()
-                .headers
-                .get("Content-Length")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok());
-            if let Some(size) = content_length
-                && size > max
-            {
-                log::warn!(
-                    "BodySizeLimit 插件拦截: 请求体 Content-Length [{}] 超出最大限制 [{}] 字节",
-                    size,
-                    max
-                );
-                return Ok(PluginAction::reject(
-                    413,
-                    "Payload Too Large",
-                    &format!("请求体大小超出限额，最大允许 {} 字节", max),
-                ));
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            // 有 Content-Length 时预判早拦(413);chunked 在 request_body_filter 流式累计
+            if let Some(max) = self.max_request_size {
+                let content_length = session
+                    .req_header()
+                    .headers
+                    .get("Content-Length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok());
+                if let Some(size) = content_length
+                    && size > max
+                {
+                    log::warn!(
+                        "BodySizeLimit 插件拦截: 请求体 Content-Length [{}] 超出最大限制 [{}] 字节",
+                        size,
+                        max
+                    );
+                    return Ok(PluginAction::reject(
+                        413,
+                        "Payload Too Large",
+                        &format!("请求体大小超出限额，最大允许 {} 字节", max),
+                    ));
+                }
             }
-        }
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
     }
 
-    fn is_sync_request_body_filter(&self) -> bool {
-        true
-    }
-
-    fn request_body_filter_sync(
-        &self,
-        _session: &mut Session,
-        body: &mut Option<Bytes>,
+    fn request_body_filter<'a>(
+        &'a self,
+        _session: &'a mut Session,
+        body: &'a mut Option<Bytes>,
         _end_of_stream: bool,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        if let Some(max) = self.max_request_size {
-            let total = match body {
-                Some(b) => accumulate_body_bytes(ctx, true, b.len()),
-                None => ctx
-                    .get_state::<BodySizeState>()
-                    .map_or(0, |s| s.request_bytes),
-            };
-            if total > max {
-                log::warn!(
-                    "BodySizeLimit 插件拦截: 请求体累计 [{}] 字节超出限制 [{}] 字节(chunked 或伪造 Content-Length)",
-                    total,
-                    max
-                );
-                return Ok(PluginAction::reject(
-                    413,
-                    "Payload Too Large",
-                    &format!("请求体大小超出限额，最大允许 {} 字节", max),
-                ));
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            if let Some(max) = self.max_request_size {
+                let total = match body {
+                    Some(b) => accumulate_body_bytes(ctx, true, b.len()),
+                    None => ctx
+                        .get_state::<BodySizeState>()
+                        .map_or(0, |s| s.request_bytes),
+                };
+                if total > max {
+                    log::warn!(
+                        "BodySizeLimit 插件拦截: 请求体累计 [{}] 字节超出限制 [{}] 字节(chunked 或伪造 Content-Length)",
+                        total,
+                        max
+                    );
+                    return Ok(PluginAction::reject(
+                        413,
+                        "Payload Too Large",
+                        &format!("请求体大小超出限额，最大允许 {} 字节", max),
+                    ));
+                }
             }
-        }
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
     }
 
     fn response_body_filter(
@@ -139,7 +138,7 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         _session: &mut Session,
         body: &mut Option<Bytes>,
         _end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<PluginAction> {
         if let Some(max) = self.max_response_size {
             let total = match body {

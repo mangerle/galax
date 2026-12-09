@@ -14,8 +14,9 @@ use tokio::sync::Notify;
 
 use galax_common::{ServiceInstance, TimeoutConfig, UpstreamProtocol};
 use galax_lb::LbNode;
-use galax_plugin::GatewayCtx;
 use galax_router::{Route, UpstreamTarget};
+
+use super::ProxyCtx;
 
 use super::handler;
 use super::proxy_err;
@@ -55,7 +56,7 @@ impl ProxyEngine {
     pub(crate) async fn handle_upstream_peer(
         &self,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
         handler::select_handler(ctx)
             .upstream_peer(self, session, ctx)
@@ -65,7 +66,7 @@ impl ProxyEngine {
     pub(crate) async fn select_lb_peer(
         &self,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         service_name: &str,
         is_tls: bool,
         protocol: UpstreamProtocol,
@@ -98,14 +99,16 @@ impl ProxyEngine {
                 .collect();
 
             if let Some(ref p) = pipeline {
-                for plugin in p.upstream_peer_filters.iter() {
-                    if let Err(e) = plugin
-                        .upstream_peer_filter(session, &mut instances, ctx)
-                        .await
+                for entry in p.upstream_peer_filters.iter() {
+                    ctx.plugin.set_active_slot(entry.slot);
+                    if let Err(e) =
+                        entry
+                            .plugin
+                            .upstream_peer_filter(session, &mut instances, &mut ctx.plugin)
                     {
                         error!(
                             "插件 [{}] 执行 upstream_peer_filter 失败: {:?}",
-                            plugin.name(),
+                            entry.plugin.name(),
                             e
                         );
                         return Err(pingora::Error::new_str(
@@ -125,14 +128,14 @@ impl ProxyEngine {
                 .cloned()
                 .collect();
             let mut ip_buf = [0u8; 16];
-            let hash_key = ctx.client_ip_hash_bytes(&mut ip_buf);
+            let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
             let picked = compiled
                 .choose_subset(&subset, hash_key)
                 .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
             (picked, compiled.track_conns)
         } else {
             let mut ip_buf = [0u8; 16];
-            let hash_key = ctx.client_ip_hash_bytes(&mut ip_buf);
+            let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
             lb.select_primary(hash_key)
                 .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?
         };
@@ -153,7 +156,7 @@ impl ProxyEngine {
         };
 
         let guard = if track_conns {
-            Some(Box::new(node.acquire_in_flight()) as Box<dyn std::any::Any + Send + Sync>)
+            Some(node.acquire_in_flight())
         } else {
             None
         };

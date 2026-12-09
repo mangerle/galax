@@ -1,7 +1,8 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use bytes::Bytes;
 use galax_common::url_util::percent_decode;
 use pingora::proxy::Session;
@@ -131,7 +132,7 @@ pub struct WafLiteConfig {
     pub body_limit: usize,
 }
 
-/// 暂存在 GatewayCtx 中的 WAF 请求体状态
+/// 暂存在 PluginCtx 中的 WAF 请求体状态
 struct WafBodyState {
     collector: BodyBufferCollector,
 }
@@ -212,7 +213,7 @@ impl WafLitePlugin {
         &self,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<PluginAction> {
         let Some(state) = ctx.get_state_mut::<WafBodyState>() else {
             return Ok(PluginAction::Continue);
@@ -263,8 +264,6 @@ impl WafLitePlugin {
         }
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for WafLitePlugin {
     fn name(&self) -> &str {
         "WafLite"
@@ -274,38 +273,21 @@ impl GatewayPlugin for WafLitePlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let req_header = session.req_header();
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            let req_header = session.req_header();
 
-        // 1. 扫描 URI 路径(原始 + 快速判定 URL 解码输入规范化，防御 %2e%2e 等编码绕过)
-        let raw_path = req_header.uri.path();
-        if let Some(rule) = self.inspect_normalized(raw_path) {
-            log::warn!(
-                "WafLite 触发规则 [{}] 于 URI 路径: {}, mode={:?}",
-                rule.name(),
-                raw_path,
-                self.mode
-            );
-            if self.mode == WafMode::Block {
-                return Ok(PluginAction::reject(
-                    self.reject_status,
-                    "WAF_BLOCKED",
-                    &format!("请求被 Web 防火墙拦截: 命中 {}", rule.name()),
-                ));
-            }
-        }
-
-        // 2. 扫描 Query 参数(原始 + 快速判定 URL 解码输入规范化，防御 %3Cscript%3E 等编码绕过)
-        if let Some(query) = req_header.uri.query() {
-            if let Some(rule) = self.inspect_normalized(query) {
+            // 1. 扫描 URI 路径(原始 + 快速判定 URL 解码输入规范化，防御 %2e%2e 等编码绕过)
+            let raw_path = req_header.uri.path();
+            if let Some(rule) = self.inspect_normalized(raw_path) {
                 log::warn!(
-                    "WafLite 触发规则 [{}] 于 Query 参数: {}, mode={:?}",
+                    "WafLite 触发规则 [{}] 于 URI 路径: {}, mode={:?}",
                     rule.name(),
-                    redact_for_log(query),
+                    raw_path,
                     self.mode
                 );
                 if self.mode == WafMode::Block {
@@ -316,17 +298,14 @@ impl GatewayPlugin for WafLitePlugin {
                     ));
                 }
             }
-        }
 
-        // 3. 扫描请求头(包含 Referer/User-Agent 等可能携带 URL 编码载荷的请求头)
-        for (name, value) in req_header.headers.iter() {
-            if let Ok(v_str) = value.to_str() {
-                if let Some(rule) = self.inspect_normalized(v_str) {
+            // 2. 扫描 Query 参数(原始 + 快速判定 URL 解码输入规范化，防御 %3Cscript%3E 等编码绕过)
+            if let Some(query) = req_header.uri.query() {
+                if let Some(rule) = self.inspect_normalized(query) {
                     log::warn!(
-                        "WafLite 触发规则 [{}] 于 Header [{}]: {}, mode={:?}",
+                        "WafLite 触发规则 [{}] 于 Query 参数: {}, mode={:?}",
                         rule.name(),
-                        name,
-                        redact_header_for_log(name.as_str(), v_str),
+                        redact_for_log(query),
                         self.mode
                     );
                     if self.mode == WafMode::Block {
@@ -338,47 +317,65 @@ impl GatewayPlugin for WafLitePlugin {
                     }
                 }
             }
-        }
 
-        // 4. 请求体检查初始化
-        if self.inspect_body {
-            let content_type = req_header
-                .headers
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default();
-
-            // 二进制与文件上传跳过请求体扫描 (问题 14)
-            let ct_lower = content_type.to_lowercase();
-            let is_binary = ct_lower.starts_with("multipart/")
-                || ct_lower.starts_with("application/octet-stream")
-                || ct_lower.starts_with("image/")
-                || ct_lower.starts_with("audio/")
-                || ct_lower.starts_with("video/");
-
-            if !is_binary {
-                let state = WafBodyState {
-                    collector: BodyBufferCollector::new(self.body_limit),
-                };
-                ctx.set_state(state);
+            // 3. 扫描请求头(包含 Referer/User-Agent 等可能携带 URL 编码载荷的请求头)
+            for (name, value) in req_header.headers.iter() {
+                if let Ok(v_str) = value.to_str() {
+                    if let Some(rule) = self.inspect_normalized(v_str) {
+                        log::warn!(
+                            "WafLite 触发规则 [{}] 于 Header [{}]: {}, mode={:?}",
+                            rule.name(),
+                            name,
+                            redact_header_for_log(name.as_str(), v_str),
+                            self.mode
+                        );
+                        if self.mode == WafMode::Block {
+                            return Ok(PluginAction::reject(
+                                self.reject_status,
+                                "WAF_BLOCKED",
+                                &format!("请求被 Web 防火墙拦截: 命中 {}", rule.name()),
+                            ));
+                        }
+                    }
+                }
             }
-        }
 
-        Ok(PluginAction::Continue)
+            // 4. 请求体检查初始化
+            if self.inspect_body {
+                let content_type = req_header
+                    .headers
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+
+                // 二进制与文件上传跳过请求体扫描 (问题 14)
+                let ct_lower = content_type.to_lowercase();
+                let is_binary = ct_lower.starts_with("multipart/")
+                    || ct_lower.starts_with("application/octet-stream")
+                    || ct_lower.starts_with("image/")
+                    || ct_lower.starts_with("audio/")
+                    || ct_lower.starts_with("video/");
+
+                if !is_binary {
+                    let state = WafBodyState {
+                        collector: BodyBufferCollector::new(self.body_limit),
+                    };
+                    ctx.set_state(state);
+                }
+            }
+
+            Ok(PluginAction::Continue)
+        })())
     }
 
-    fn is_sync_request_body_filter(&self) -> bool {
-        true
-    }
-
-    fn request_body_filter_sync(
-        &self,
-        _session: &mut Session,
-        body: &mut Option<Bytes>,
+    fn request_body_filter<'a>(
+        &'a self,
+        _session: &'a mut Session,
+        body: &'a mut Option<Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        self.process_body_chunk(body, end_of_stream, ctx)
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready(self.process_body_chunk(body, end_of_stream, ctx))
     }
 }
 

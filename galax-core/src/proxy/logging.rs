@@ -1,6 +1,6 @@
 use pingora::proxy::Session;
 
-use galax_plugin::GatewayCtx;
+use crate::ProxyCtx;
 use galax_router::UpstreamTarget;
 
 use super::handler;
@@ -14,13 +14,13 @@ impl ProxyEngine {
         &self,
         session: &mut Session,
         _e: Option<&pingora::Error>,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) {
         ctx.release_target_instance();
-        if ctx.request_start.is_some() {
+        if ctx.plugin.request_start.is_some() {
             metrics::ACTIVE_REQUESTS.dec();
         }
-        if ctx.has_incremented_ws_active {
+        if ctx.plugin.has_incremented_ws_active {
             metrics::WS_ACTIVE_CONNECTIONS.dec();
         }
 
@@ -28,19 +28,19 @@ impl ProxyEngine {
             let method = session.req_header().method.as_str();
             let route = ctx.route_id();
 
-            if !ctx.short_circuited {
+            if !ctx.plugin.short_circuited {
                 // fail_to_proxy 已在 logging 前设置 upstream_status;
                 // 但若 fail_to_proxy 自身写响应失败,upstream_status 可能仍为 None。
                 // 回退 502 而非 0:status=0 是无意义标签,污染监控面板,
                 // 502(Bad Gateway)是「上游无响应」最接近的语义。
-                let status = ctx.upstream_status.unwrap_or(502);
+                let status = ctx.plugin.upstream_status.unwrap_or(502);
                 record_request(route, method, status);
             }
 
             // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
             // 最坏 30 分钟全部落进上限 10s 直方图的 +Inf 桶,扭曲请求耗时统计。
-            if !ctx.is_websocket && !ctx.is_long_connection {
-                if let Some(start) = ctx.request_start {
+            if !ctx.plugin.is_websocket && !ctx.plugin.is_long_connection {
+                if let Some(start) = ctx.plugin.request_start {
                     let elapsed = start.elapsed().as_secs_f64();
                     // method 标签同样降基数:扩展方法归并为 "other"(见 metric_method_label)
                     metrics::REQUEST_DURATION
@@ -51,8 +51,9 @@ impl ProxyEngine {
         }
 
         if let Some(pipeline) = ctx.plugins.clone() {
-            for plugin in pipeline.logging_filters.iter() {
-                plugin.logging(session, ctx).await;
+            for entry in pipeline.logging_filters.iter() {
+                ctx.plugin.set_active_slot(entry.slot);
+                entry.plugin.logging(session, &mut ctx.plugin);
             }
         }
 
@@ -62,36 +63,41 @@ impl ProxyEngine {
             return;
         }
         let target_service = Self::resolve_target_service(ctx);
-        let req_id = ctx.ensure_request_id().to_string();
-        let target_peer = if let Some(ref inst) = ctx.target_instance {
+        let req_id = ctx.plugin.ensure_request_id().to_string();
+        let target_peer = if let Some(ref inst) = ctx.plugin.target_instance {
             format!("{}:{}", inst.ip, inst.port)
         } else {
             "-".to_string()
         };
         let upstream_uri = ctx
+            .plugin
             .upstream_uri
             .as_deref()
             .unwrap_or_else(|| session.req_header().uri.path());
         let latency_ms = ctx
+            .plugin
             .request_start
             .map(|s| s.elapsed().as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
         let upstream_latency_str = ctx
+            .plugin
             .upstream_start
             .map(|s| format!("{:.2}ms", s.elapsed().as_secs_f64() * 1000.0))
             .unwrap_or_else(|| "-".to_string());
-        let final_status =
-            ctx.upstream_status
-                .unwrap_or(if ctx.short_circuited { 200 } else { 502 });
-        let upstream_status_str = if ctx.short_circuited {
+        let final_status = ctx
+            .plugin
+            .upstream_status
+            .unwrap_or(if ctx.plugin.short_circuited { 200 } else { 502 });
+        let upstream_status_str = if ctx.plugin.short_circuited {
             "-".to_string()
         } else {
-            ctx.upstream_status
+            ctx.plugin
+                .upstream_status
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "-".to_string())
         };
 
-        let client_ip = ctx.client_ip_str().into_owned();
+        let client_ip = ctx.plugin.client_ip_str().into_owned();
         let method = session.req_header().method.as_str();
         let uri = session
             .req_header()
@@ -101,8 +107,12 @@ impl ProxyEngine {
             .unwrap_or_else(|| session.req_header().uri.path());
         let route_id = ctx.route_id();
 
-        let access_msg = if let Some(ref plugin) = ctx.short_circuit_plugin {
-            let reason = ctx.short_circuit_reason.as_deref().unwrap_or("已短路拦截");
+        let access_msg = if let Some(ref plugin) = ctx.plugin.short_circuit_plugin {
+            let reason = ctx
+                .plugin
+                .short_circuit_reason
+                .as_deref()
+                .unwrap_or("已短路拦截");
             format!(
                 "[{}] {} - \"{} {}\" -> 命中路由:[{}] -> [短路拦截: {}] 原因:\"{}\" | 状态:{} | 耗时:{:.2}ms",
                 req_id, client_ip, method, uri, route_id, plugin, reason, final_status, latency_ms
@@ -125,7 +135,7 @@ impl ProxyEngine {
             )
         };
 
-        let grpc_info = if let Some(grpc) = ctx.get_state::<galax_plugin::GrpcStatusState>() {
+        let grpc_info = if let Some(ref grpc) = ctx.plugin.grpc_status {
             if let Some(ref msg) = grpc.message {
                 format!(" | gRPC状态:{} (\"{}\")", grpc.status, msg)
             } else {
@@ -141,20 +151,20 @@ impl ProxyEngine {
     pub(crate) fn handle_fail_to_connect(
         &self,
         peer: &pingora::upstreams::peer::HttpPeer,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         mut e: pingora::BError,
     ) -> pingora::BError {
         const MAX_CONNECT_RETRIES: u8 = 2;
 
         if ctx.upstream_retry_count < MAX_CONNECT_RETRIES
-            && let Some(inst) = ctx.target_instance.take()
+            && let Some(inst) = ctx.plugin.target_instance.take()
         {
             ctx.release_target_instance();
             ctx.upstream_retry_count += 1;
             let inst_id = inst.instance_id.clone();
             ctx.failed_instances.push(inst_id.clone());
             e.set_retry(true);
-            let req_id = ctx.ensure_request_id().to_string();
+            let req_id = ctx.plugin.ensure_request_id().to_string();
             log::warn!(
                 "[{}] 连接上游节点 {} (instance_id={}) 失败，触发自动重试 ({}/{}): {:?}",
                 req_id,
@@ -172,15 +182,15 @@ impl ProxyEngine {
         &self,
         session: &mut Session,
         e: &pingora::Error,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::proxy::FailToProxy {
-        if ctx.short_circuited {
+        if ctx.plugin.short_circuited {
             // 插件已在请求过滤阶段完整写完短路响应(如请求体大小限制/认证 401/
             // 限流 429/CORS 预检),短路响应由 respond_short_circuit 统一写出完整
             // Content-Length + end_of_stream,连接处于可复用状态(can_reuse_downstream: true)；
             // 若为响应体过滤阶段短路截断(response_body_truncated),下游已收到部分损坏流,
             // 必须强制关闭连接(can_reuse_downstream: false),防止 HTTP/1.1 长连接串流错位。
-            let can_reuse = !ctx.response_body_truncated;
+            let can_reuse = !ctx.plugin.response_body_truncated;
             return pingora::proxy::FailToProxy {
                 error_code: 0,
                 can_reuse_downstream: can_reuse,
@@ -192,7 +202,7 @@ impl ProxyEngine {
         // 捕获「响应头是否已到达」:
         // - 若上游从未响应(responded=false)，记录上游错误指标并将 upstream_status 置为 502/503/504；
         // - 若响应头已成功到达(responded=true)，保留上游真实状态码(如 200)，避免因下游断开被错误覆写为 502。
-        let responded = ctx.upstream_status.is_some();
+        let responded = ctx.plugin.upstream_status.is_some();
 
         if !responded {
             let error_type = match status_code {
@@ -204,7 +214,7 @@ impl ProxyEngine {
             metrics::UPSTREAM_ERRORS
                 .with_label_values(&[ctx.route_id(), error_type])
                 .inc();
-            ctx.upstream_status = Some(status_code);
+            ctx.plugin.upstream_status = Some(status_code);
         }
 
         self.respond_proxy_error(session, ctx, status_code, err_code, &err_msg, responded)
@@ -223,9 +233,14 @@ impl ProxyEngine {
             && !responded
             && !matches!(e.esource(), pingora::ErrorSource::Downstream)
         {
-            for plugin in pipeline.on_proxy_error_filters.iter() {
-                if let Err(e) = plugin.on_proxy_error(ctx).await {
-                    log::warn!("插件 [{}] on_proxy_error 执行失败: {:?}", plugin.name(), e);
+            for entry in pipeline.on_proxy_error_filters.iter() {
+                ctx.plugin.set_active_slot(entry.slot);
+                if let Err(e) = entry.plugin.on_proxy_error(&mut ctx.plugin) {
+                    log::warn!(
+                        "插件 [{}] on_proxy_error 执行失败: {:?}",
+                        entry.plugin.name(),
+                        e
+                    );
                 }
             }
         }
@@ -255,7 +270,7 @@ impl ProxyEngine {
     }
 
     /// 从 ctx 提取目标服务名,供错误响应与日志标注。
-    fn resolve_target_service(ctx: &mut GatewayCtx) -> String {
+    fn resolve_target_service(ctx: &mut ProxyCtx) -> String {
         if let Some(state) = mcp::get_mcp_state(ctx) {
             return state
                 .upstream_service
@@ -375,7 +390,7 @@ impl ProxyEngine {
     async fn respond_proxy_error(
         &self,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         status_code: u16,
         err_code: &str,
         err_msg: &str,

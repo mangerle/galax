@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use http::HeaderValue;
 use http::header::HeaderName;
 use pingora::proxy::Session;
@@ -245,7 +246,6 @@ fn query_values<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = Cow<'
 /// key 比较与认证侧同口径(percent-decode 后比较):认证用 form_urlencoded
 /// 解码,若剥离侧按原始字节比较,`?api%5Fkey=secret` 能通过认证但剥离
 /// 不命中,凭证原样转发上游(安全边界分裂)。
-#[async_trait]
 impl GatewayPlugin for ApiKeyPlugin {
     fn name(&self) -> &str {
         "ApiKey"
@@ -255,69 +255,75 @@ impl GatewayPlugin for ApiKeyPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let (client_id, source) = match self.authenticate(session) {
-            AuthResult::Success { client_id, source } => {
-                ctx.has_auth_credentials = true;
-                (client_id, source)
-            }
-            AuthResult::InvalidKey => {
-                // short_circuited 由 core 的 run_request_plugins 统一置位
-                return Ok(PluginAction::reject(401, "UNAUTHORIZED", "API Key 无效"));
-            }
-            AuthResult::MissingKey => {
-                // short_circuited 由 core 的 run_request_plugins 统一置位
-                return Ok(PluginAction::reject(401, "UNAUTHORIZED", "API Key 缺失"));
-            }
-        };
-
-        // 若配置了剥离凭证,按来源剥离:Header 移除凭证头,Query 从 URI 中
-        // 剔除凭证参数——query 凭证不剥离会原样转发上游并进入上游访问日志,
-        // 与 header 剥离语义不一致(凭证泄露面)。
-        if self.hide_credentials {
-            match source {
-                ApiKeySource::Header(hn) => {
-                    // 走 pingora wrapper 同步 CaseMap,避免序列化断言 panic
-                    let _ = session.req_header_mut().remove_header(&hn);
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            let (client_id, source) = match self.authenticate(session) {
+                AuthResult::Success { client_id, source } => {
+                    ctx.has_auth_credentials = true;
+                    (client_id, source)
                 }
-                ApiKeySource::Query => {
-                    let uri = session.req_header().uri.clone();
-                    if let Some(query) = uri.query() {
-                        // 快照剥离前的原始 query:同路由签名类插件(ApiSignature)
-                        // 的验签材料是客户端实际发送的 query,剥离后当前值已
-                        // 缺失凭证参数(见 GatewayCtx::original_query)。
-                        ctx.original_query.get_or_insert_with(|| query.to_string());
-                        // 直接传 &self.query_names(String 切片),零堆分配——
-                        // 旧实现每请求 collect 临时 Vec<&str>(见 strip_query_keys 注释)
-                        if let Some(filtered) = super::strip_query_keys(query, &self.query_names) {
-                            if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
-                                session.req_header_mut().set_uri(new_uri);
+                AuthResult::InvalidKey => {
+                    // short_circuited 由 core 的 run_request_plugins 统一置位
+                    return Ok(PluginAction::reject(401, "UNAUTHORIZED", "API Key 无效"));
+                }
+                AuthResult::MissingKey => {
+                    // short_circuited 由 core 的 run_request_plugins 统一置位
+                    return Ok(PluginAction::reject(401, "UNAUTHORIZED", "API Key 缺失"));
+                }
+            };
+
+            // 若配置了剥离凭证,按来源剥离:Header 移除凭证头,Query 从 URI 中
+            // 剔除凭证参数——query 凭证不剥离会原样转发上游并进入上游访问日志,
+            // 与 header 剥离语义不一致(凭证泄露面)。
+            if self.hide_credentials {
+                match source {
+                    ApiKeySource::Header(hn) => {
+                        // 走 pingora wrapper 同步 CaseMap,避免序列化断言 panic
+                        let _ = session.req_header_mut().remove_header(&hn);
+                    }
+                    ApiKeySource::Query => {
+                        let uri = session.req_header().uri.clone();
+                        if let Some(query) = uri.query() {
+                            // 快照剥离前的原始 query:同路由签名类插件(ApiSignature)
+                            // 的验签材料是客户端实际发送的 query,剥离后当前值已
+                            // 缺失凭证参数(见 PluginCtx::original_query)。
+                            ctx.original_query.get_or_insert_with(|| query.to_string());
+                            // 直接传 &self.query_names(String 切片),零堆分配——
+                            // 旧实现每请求 collect 临时 Vec<&str>(见 strip_query_keys 注释)
+                            if let Some(filtered) =
+                                super::strip_query_keys(query, &self.query_names)
+                            {
+                                if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
+                                    session.req_header_mut().set_uri(new_uri);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // 若配置了注入下游 Header，清除客户端可能伪造的同名头，并注入 client_id
-        if let Some(ref hn) = self.inject_client_header {
-            let req = session.req_header_mut();
-            let _ = req.remove_header(hn);
-            match HeaderValue::from_str(client_id) {
-                Ok(hv) => {
-                    let _ = req.insert_header(hn.clone(), hv);
+            // 若配置了注入下游 Header，清除客户端可能伪造的同名头，并注入 client_id
+            if let Some(ref hn) = self.inject_client_header {
+                let req = session.req_header_mut();
+                let _ = req.remove_header(hn);
+                match HeaderValue::from_str(client_id) {
+                    Ok(hv) => {
+                        let _ = req.insert_header(hn.clone(), hv);
+                    }
+                    // 注入失败(client_id 含非法字符):上游拿不到消费者标识,
+                    // 记 warn 而非静默跳过,否则排障时误以为上游未收转发数据。
+                    Err(e) => {
+                        log::warn!("ApiKey 注入 Client 头 [{}] 失败(值含非法字符): {:?}", hn, e)
+                    }
                 }
-                // 注入失败(client_id 含非法字符):上游拿不到消费者标识,
-                // 记 warn 而非静默跳过,否则排障时误以为上游未收转发数据。
-                Err(e) => log::warn!("ApiKey 注入 Client 头 [{}] 失败(值含非法字符): {:?}", hn, e),
             }
-        }
 
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
     }
 }
 

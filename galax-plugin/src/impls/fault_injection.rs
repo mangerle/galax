@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use pingora::proxy::Session;
 use rand::Rng;
 use serde::Deserialize;
@@ -171,7 +172,6 @@ impl FaultInjectionPlugin {
     }
 }
 
-#[async_trait]
 impl GatewayPlugin for FaultInjectionPlugin {
     fn name(&self) -> &str {
         "FaultInjection"
@@ -181,71 +181,86 @@ impl GatewayPlugin for FaultInjectionPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        // 1. 条件匹配过滤
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
         if !self.matches_header(session) {
-            return Ok(PluginAction::Continue);
+            return HookOutput::Ready(Ok(PluginAction::Continue));
         }
 
-        // 2. 延迟注入判断
-        if let Some(delay) = &self.delay {
-            let hit = delay.percentage >= 100.0
-                || (delay.percentage > 0.0
-                    && rand::thread_rng().gen_range(0.0..100.0) < delay.percentage);
-            if hit {
-                let delay_ms = delay.spec.sample_ms();
-                if delay_ms > 0 {
-                    log::info!(
-                        "FaultInjection: 命中延迟注入, 注入休眠 {} ms, path={}",
-                        delay_ms,
-                        session.req_header().uri.path()
-                    );
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                }
+        let delay_ms = self
+            .delay
+            .as_ref()
+            .filter(|d| {
+                d.percentage >= 100.0
+                    || (d.percentage > 0.0
+                        && rand::thread_rng().gen_range(0.0..100.0) < d.percentage)
+            })
+            .map(|d| d.spec.sample_ms())
+            .unwrap_or(0);
+
+        let abort_hit = self.abort.as_ref().filter(|a| {
+            a.percentage >= 100.0
+                || (a.percentage > 0.0 && rand::thread_rng().gen_range(0.0..100.0) < a.percentage)
+        });
+
+        let build_abort = |abort: &AbortFaultConfig| -> anyhow::Result<PluginAction> {
+            let message = abort.body.as_deref().unwrap_or("Fault Injected by Gateway");
+            let headers = vec![("X-Fault-Injected".to_string(), "abort".to_string())];
+
+            #[derive(serde::Serialize)]
+            struct FaultBody<'a> {
+                error: &'a str,
+                message: &'a str,
             }
-        }
+            let body = serde_json::to_string(&FaultBody {
+                error: "FAULT_INJECTED",
+                message,
+            })
+            .unwrap_or_else(|_| r#"{"error":"FAULT_INJECTED","message":""}"#.to_string());
 
-        // 3. 错误中断判断 (先延迟，再中断)
-        if let Some(abort) = &self.abort {
-            let hit = abort.percentage >= 100.0
-                || (abort.percentage > 0.0
-                    && rand::thread_rng().gen_range(0.0..100.0) < abort.percentage);
-            if hit {
-                log::warn!(
-                    "FaultInjection: 命中错误中断短路, 状态码={}, path={}",
-                    abort.status,
-                    session.req_header().uri.path()
+            Ok(PluginAction::ShortCircuit {
+                status: abort.status,
+                body: bytes::Bytes::from(body),
+                headers: Some(headers),
+                reason: Some(format!("故障注入模拟中断 (状态码: {})", abort.status)),
+            })
+        };
+
+        if delay_ms > 0 {
+            let path = session.req_header().uri.path().to_string();
+            let abort_cloned = abort_hit.cloned();
+            return HookOutput::pending(async move {
+                log::info!(
+                    "FaultInjection: 命中延迟注入, 注入休眠 {} ms, path={}",
+                    delay_ms,
+                    path
                 );
-                let message = abort.body.as_deref().unwrap_or("Fault Injected by Gateway");
-
-                let headers = vec![("X-Fault-Injected".to_string(), "abort".to_string())];
-
-                // 直接序列化替代 json! 宏:跳过中间 Value 对象分配
-                #[derive(serde::Serialize)]
-                struct FaultBody<'a> {
-                    error: &'a str,
-                    message: &'a str,
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                if let Some(abort) = abort_cloned {
+                    log::warn!(
+                        "FaultInjection: 命中错误中断短路, 状态码={}, path={}",
+                        abort.status,
+                        path
+                    );
+                    return build_abort(&abort);
                 }
-                let body = serde_json::to_string(&FaultBody {
-                    error: "FAULT_INJECTED",
-                    message,
-                })
-                .unwrap_or_else(|_| r#"{"error":"FAULT_INJECTED","message":""}"#.to_string());
-
-                return Ok(PluginAction::ShortCircuit {
-                    status: abort.status,
-                    body: bytes::Bytes::from(body),
-                    headers: Some(headers),
-                    reason: Some(format!("故障注入模拟中断 (状态码: {})", abort.status)),
-                });
-            }
+                Ok(PluginAction::Continue)
+            });
         }
 
-        Ok(PluginAction::Continue)
+        if let Some(abort) = abort_hit {
+            log::warn!(
+                "FaultInjection: 命中错误中断短路, 状态码={}, path={}",
+                abort.status,
+                session.req_header().uri.path()
+            );
+            return HookOutput::Ready(build_abort(abort));
+        }
+
+        HookOutput::Ready(Ok(PluginAction::Continue))
     }
 }
 

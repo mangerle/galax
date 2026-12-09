@@ -1,8 +1,7 @@
 use super::transform_ops::{TransformOp, apply_all_transforms};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
-use crate::context::GatewayCtx;
+use crate::context::PluginCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -43,7 +42,7 @@ pub struct ResponseTransformConfig {
     pub fail_strategy: FailStrategy,
 }
 
-/// 暂存在 GatewayCtx 中的转换状态
+/// 暂存在 PluginCtx 中的转换状态
 struct ResponseTransformState {
     collector: BodyBufferCollector,
 }
@@ -70,8 +69,6 @@ impl ResponseTransformPlugin {
         })
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for ResponseTransformPlugin {
     fn name(&self) -> &str {
         "ResponseTransform"
@@ -81,11 +78,11 @@ impl GatewayPlugin for ResponseTransformPlugin {
         PluginPhases::RESPONSE_FILTER | PluginPhases::RESPONSE_BODY_FILTER
     }
 
-    async fn response_filter(
+    fn response_filter(
         &self,
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         let status = upstream_response.status.as_u16();
 
@@ -137,7 +134,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
         _session: &mut Session,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<PluginAction> {
         let Some(state) = ctx.get_state_mut::<ResponseTransformState>() else {
             return Ok(PluginAction::Continue);
@@ -288,7 +285,7 @@ mod tests {
         let (_client, server) = tokio::io::duplex(1024);
         let stream: pingora::protocols::Stream = Box::new(server);
         let mut session = Session::new_h1(stream);
-        let mut ctx = GatewayCtx::default();
+        let mut ctx = PluginCtx::default();
         ctx.set_state(ResponseTransformState {
             collector: BodyBufferCollector::new(1024),
         });
@@ -322,7 +319,7 @@ mod tests {
         let (_client, server) = tokio::io::duplex(1024);
         let stream: pingora::protocols::Stream = Box::new(server);
         let mut session = Session::new_h1(stream);
-        let mut ctx = GatewayCtx::default();
+        let mut ctx = PluginCtx::default();
         ctx.set_state(ResponseTransformState {
             collector: BodyBufferCollector::new(30),
         });
@@ -347,7 +344,7 @@ mod tests {
         assert_eq!(parsed["ok"], true);
 
         // 超限截断测试
-        let mut ctx_overflow = GatewayCtx::default();
+        let mut ctx_overflow = PluginCtx::default();
         ctx_overflow.set_state(ResponseTransformState {
             collector: BodyBufferCollector::new(10),
         });

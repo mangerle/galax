@@ -1,7 +1,6 @@
-use crate::context::GatewayCtx;
+use crate::context::PluginCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases};
-use async_trait::async_trait;
-use galax_discovery::ServiceInstance;
+use galax_common::ServiceInstance;
 use pingora::proxy::Session;
 use rand::Rng;
 use serde::Deserialize;
@@ -58,8 +57,6 @@ impl CanarySplitPlugin {
         })
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for CanarySplitPlugin {
     fn name(&self) -> &str {
         "CanarySplit"
@@ -69,11 +66,11 @@ impl GatewayPlugin for CanarySplitPlugin {
         PluginPhases::UPSTREAM_PEER_FILTER
     }
 
-    async fn upstream_peer_filter(
+    fn upstream_peer_filter(
         &self,
         _session: &mut Session,
         instances: &mut Vec<Arc<ServiceInstance>>,
-        _ctx: &mut GatewayCtx,
+        _ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         self.split(instances);
         Ok(())

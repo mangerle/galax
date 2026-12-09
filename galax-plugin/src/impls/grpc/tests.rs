@@ -68,7 +68,7 @@ async fn test_grpc_governance_status_mapping() {
     resp.insert_header("grpc-message", "Service%20Unavailable")
         .unwrap();
 
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
     let (mut client, server) = tokio::io::duplex(1024);
     let stream: pingora::protocols::Stream = Box::new(server);
     let mut session = Session::new_h1(stream);
@@ -84,14 +84,11 @@ async fn test_grpc_governance_status_mapping() {
 
     plugin
         .response_filter(&mut session, &mut resp, &mut ctx)
-        .await
         .unwrap();
 
     // 验证状态码被转换为 HTTP 503
     assert_eq!(resp.status.as_u16(), 503);
-    let grpc = ctx
-        .get_state::<crate::GrpcStatusState>()
-        .expect("应已写入 GrpcStatusState");
+    let grpc = ctx.grpc_status.as_ref().expect("应已写入 grpc_status");
     assert_eq!(grpc.status, 14);
     assert_eq!(grpc.message.as_deref(), Some("Service Unavailable"));
 }

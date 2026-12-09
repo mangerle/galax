@@ -1,7 +1,6 @@
-use crate::context::GatewayCtx;
+use crate::context::PluginCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases};
-use async_trait::async_trait;
-use galax_discovery::ServiceInstance;
+use galax_common::ServiceInstance;
 use pingora::proxy::Session;
 use serde::Deserialize;
 use std::str::FromStr;
@@ -49,8 +48,6 @@ impl TrafficColorationPlugin {
         })
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for TrafficColorationPlugin {
     fn name(&self) -> &str {
         "TrafficColoration"
@@ -60,11 +57,11 @@ impl GatewayPlugin for TrafficColorationPlugin {
         PluginPhases::UPSTREAM_PEER_FILTER
     }
 
-    async fn upstream_peer_filter(
+    fn upstream_peer_filter(
         &self,
         session: &mut Session,
         instances: &mut Vec<Arc<ServiceInstance>>,
-        _ctx: &mut GatewayCtx,
+        _ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         let headers = &session.req_header().headers;
         if let Some(tag) = headers

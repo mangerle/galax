@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http::HeaderValue;
@@ -206,8 +207,6 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
         == 0
 }
-
-#[async_trait]
 impl GatewayPlugin for BasicAuthPlugin {
     fn name(&self) -> &str {
         "BasicAuth"
@@ -217,67 +216,69 @@ impl GatewayPlugin for BasicAuthPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let (username, client_id) = match self.authenticate(session) {
-            Some(res) => {
-                ctx.has_auth_credentials = true;
-                res
-            }
-            None => {
-                // short_circuited 由 core 的 run_request_plugins 统一置位,
-                // 插件侧无需(也不应)自行设置(见该处注释)。
-                return Ok(self.reject_unauthorized());
-            }
-        };
-
-        // 若配置了剥离 Authorization 头
-        if self.hide_credentials {
-            // 必须走 pingora 的 remove_header wrapper:直接操作底层 http::HeaderMap
-            // 会绕过 header_name_map(CaseMap)同步,序列化上游请求时触发
-            // "header iter mismatch" 断言 panic(详见 e2e 回归)。
-            let _ = session.req_header_mut().remove_header(&AUTHORIZATION);
-        }
-
-        // 若配置了注入用户名 Header，清除客户端可能伪造的同名头，并注入 username
-        if let Some(ref hn) = self.inject_user_header {
-            let req = session.req_header_mut();
-            let _ = req.remove_header(hn);
-            match HeaderValue::from_str(&username) {
-                Ok(hv) => {
-                    let _ = req.insert_header(hn.clone(), hv);
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            let (username, client_id) = match self.authenticate(session) {
+                Some(res) => {
+                    ctx.has_auth_credentials = true;
+                    res
                 }
-                // 注入失败(客户端用户名含非法字符):上游拿不到消费者标识,
-                // 记 warn 而非静默跳过,否则排障时误以为上游未收转发数据。
-                Err(e) => log::warn!(
-                    "BasicAuth 注入用户头 [{}] 失败(用户名含非法字符): {:?}",
-                    hn,
-                    e
-                ),
-            }
-        }
-
-        // 若配置了注入 Client ID Header，清除客户端可能伪造的同名头，并注入 client_id（若无 client_id 则回落使用 username）
-        if let Some(ref hn) = self.inject_client_header {
-            let req = session.req_header_mut();
-            let _ = req.remove_header(hn);
-            let id_str = client_id.unwrap_or(&username);
-            match HeaderValue::from_str(id_str) {
-                Ok(hv) => {
-                    let _ = req.insert_header(hn.clone(), hv);
+                None => {
+                    // short_circuited 由 core 的 run_request_plugins 统一置位,
+                    // 插件侧无需(也不应)自行设置(见该处注释)。
+                    return Ok(self.reject_unauthorized());
                 }
-                Err(e) => log::warn!(
-                    "BasicAuth 注入 Client 头 [{}] 失败(值含非法字符): {:?}",
-                    hn,
-                    e
-                ),
-            }
-        }
+            };
 
-        Ok(PluginAction::Continue)
+            // 若配置了剥离 Authorization 头
+            if self.hide_credentials {
+                // 必须走 pingora 的 remove_header wrapper:直接操作底层 http::HeaderMap
+                // 会绕过 header_name_map(CaseMap)同步,序列化上游请求时触发
+                // "header iter mismatch" 断言 panic(详见 e2e 回归)。
+                let _ = session.req_header_mut().remove_header(&AUTHORIZATION);
+            }
+
+            // 若配置了注入用户名 Header，清除客户端可能伪造的同名头，并注入 username
+            if let Some(ref hn) = self.inject_user_header {
+                let req = session.req_header_mut();
+                let _ = req.remove_header(hn);
+                match HeaderValue::from_str(&username) {
+                    Ok(hv) => {
+                        let _ = req.insert_header(hn.clone(), hv);
+                    }
+                    // 注入失败(客户端用户名含非法字符):上游拿不到消费者标识,
+                    // 记 warn 而非静默跳过,否则排障时误以为上游未收转发数据。
+                    Err(e) => log::warn!(
+                        "BasicAuth 注入用户头 [{}] 失败(用户名含非法字符): {:?}",
+                        hn,
+                        e
+                    ),
+                }
+            }
+
+            // 若配置了注入 Client ID Header，清除客户端可能伪造的同名头，并注入 client_id（若无 client_id 则回落使用 username）
+            if let Some(ref hn) = self.inject_client_header {
+                let req = session.req_header_mut();
+                let _ = req.remove_header(hn);
+                let id_str = client_id.unwrap_or(&username);
+                match HeaderValue::from_str(id_str) {
+                    Ok(hv) => {
+                        let _ = req.insert_header(hn.clone(), hv);
+                    }
+                    Err(e) => log::warn!(
+                        "BasicAuth 注入 Client 头 [{}] 失败(值含非法字符): {:?}",
+                        hn,
+                        e
+                    ),
+                }
+            }
+
+            Ok(PluginAction::Continue)
+        })())
     }
 }
 

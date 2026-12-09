@@ -1,6 +1,5 @@
-use crate::context::GatewayCtx;
+use crate::context::PluginCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
 use bytes::Bytes;
 use flate2::Compression as GzLevel;
 use flate2::write::GzEncoder;
@@ -137,7 +136,7 @@ impl StreamCompressor {
     }
 }
 
-/// 暂存在 GatewayCtx.protocol_state 中的压缩器状态
+/// 暂存在 PluginCtx.protocol_state 中的压缩器状态
 struct CompressionState {
     compressor: StreamCompressor,
 }
@@ -221,8 +220,6 @@ impl CompressionPlugin {
             .any(|allowed| ct_lower.starts_with(allowed))
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for CompressionPlugin {
     fn name(&self) -> &str {
         "Compression"
@@ -232,11 +229,11 @@ impl GatewayPlugin for CompressionPlugin {
         PluginPhases::RESPONSE_FILTER | PluginPhases::RESPONSE_BODY_FILTER
     }
 
-    async fn response_filter(
+    fn response_filter(
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         // 0. HEAD 请求按 RFC 9110 规范严禁返回 Body，直接跳过压缩与响应头修改
         if session.req_header().method == http::Method::HEAD {
@@ -340,7 +337,7 @@ impl GatewayPlugin for CompressionPlugin {
         _session: &mut Session,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<PluginAction> {
         let Some(state) = ctx.get_state_mut::<CompressionState>() else {
             return Ok(PluginAction::Continue);

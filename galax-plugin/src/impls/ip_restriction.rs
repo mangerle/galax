@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use pingora::proxy::Session;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -101,8 +102,6 @@ impl IpRestrictionPlugin {
         }
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for IpRestrictionPlugin {
     fn name(&self) -> &str {
         "IPRestriction"
@@ -112,16 +111,19 @@ impl GatewayPlugin for IpRestrictionPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        // 共享实现(与 rate_limit 的 KeySpec::Ip 同口径,见 impls/client_ip.rs):
-        // 仅显式开启信任时读取代理头(X-Forwarded-For 首个 IP / X-Real-IP),
-        // 否则取 TCP 直连地址,客户端无法伪造绕过。
-        let client_ip =
-            match crate::impls::client_ip::resolve_client_ip(session, self.trust_x_forwarded_for) {
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            // 共享实现(与 rate_limit 的 KeySpec::Ip 同口径,见 impls/client_ip.rs):
+            // 仅显式开启信任时读取代理头(X-Forwarded-For 首个 IP / X-Real-IP),
+            // 否则取 TCP 直连地址,客户端无法伪造绕过。
+            let client_ip = match crate::impls::client_ip::resolve_client_ip(
+                session,
+                self.trust_x_forwarded_for,
+            ) {
                 Some(ip) => ip,
                 None => {
                     log::warn!("IPRestriction 插件拦截: 无法获取客户端 IP");
@@ -129,53 +131,54 @@ impl GatewayPlugin for IpRestrictionPlugin {
                 }
             };
 
-        // 1. 优先检查黑名单
-        if let Some(deny_list) = &self.deny_list {
-            for (idx, pattern) in deny_list.iter().enumerate() {
-                if match_ip(&client_ip, pattern) {
-                    let raw_pattern = self
-                        .raw_deny_list
-                        .as_ref()
-                        .and_then(|list| list.get(idx))
-                        .map(|s| s.as_str())
-                        .unwrap_or("");
+            // 1. 优先检查黑名单
+            if let Some(deny_list) = &self.deny_list {
+                for (idx, pattern) in deny_list.iter().enumerate() {
+                    if match_ip(&client_ip, pattern) {
+                        let raw_pattern = self
+                            .raw_deny_list
+                            .as_ref()
+                            .and_then(|list| list.get(idx))
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        log::warn!(
+                            "IPRestriction 插件拦截: 客户端 IP [{}] 命中了黑名单段 [{}]",
+                            client_ip,
+                            raw_pattern
+                        );
+                        return Ok(PluginAction::reject(
+                            403,
+                            "Forbidden",
+                            &format!("您的 IP {} 已被限制访问", client_ip),
+                        ));
+                    }
+                }
+            }
+
+            // 2. 检查白名单 (如果配置了白名单，只有在白名单内的 IP 才能通过)
+            if let Some(allow_list) = &self.allow_list {
+                let mut allowed = false;
+                for pattern in allow_list {
+                    if match_ip(&client_ip, pattern) {
+                        allowed = true;
+                        break;
+                    }
+                }
+                if !allowed {
                     log::warn!(
-                        "IPRestriction 插件拦截: 客户端 IP [{}] 命中了黑名单段 [{}]",
-                        client_ip,
-                        raw_pattern
+                        "IPRestriction 插件拦截: 客户端 IP [{}] 未在白名单中",
+                        client_ip
                     );
                     return Ok(PluginAction::reject(
                         403,
                         "Forbidden",
-                        &format!("您的 IP {} 已被限制访问", client_ip),
+                        &format!("您的 IP {} 不在允许的访问列表中", client_ip),
                     ));
                 }
             }
-        }
 
-        // 2. 检查白名单 (如果配置了白名单，只有在白名单内的 IP 才能通过)
-        if let Some(allow_list) = &self.allow_list {
-            let mut allowed = false;
-            for pattern in allow_list {
-                if match_ip(&client_ip, pattern) {
-                    allowed = true;
-                    break;
-                }
-            }
-            if !allowed {
-                log::warn!(
-                    "IPRestriction 插件拦截: 客户端 IP [{}] 未在白名单中",
-                    client_ip
-                );
-                return Ok(PluginAction::reject(
-                    403,
-                    "Forbidden",
-                    &format!("您的 IP {} 不在允许的访问列表中", client_ip),
-                ));
-            }
-        }
-
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
     }
 }
 

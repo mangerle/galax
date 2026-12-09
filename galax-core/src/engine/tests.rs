@@ -530,20 +530,14 @@ async fn test_active_conns_saturating_and_reselect_cleanup() {
         sni_host: None,
     })));
 
-    let mut ctx = galax_plugin::GatewayCtx::default();
+    let mut ctx = crate::ProxyCtx::default();
 
     // 1. 模拟 select_lb_peer 挑选 node1
-    ctx.bind_target_instance(
-        node1.instance.clone(),
-        Some(Box::new(node1.acquire_in_flight())),
-    );
+    ctx.bind_target_instance(node1.instance.clone(), Some(node1.acquire_in_flight()));
     assert_eq!(node1.active_conns(), 1);
 
     // 2. 模拟重试重新挑选 node2，验证旧节点 node1 计数自动归还
-    ctx.bind_target_instance(
-        node2.instance.clone(),
-        Some(Box::new(node2.acquire_in_flight())),
-    );
+    ctx.bind_target_instance(node2.instance.clone(), Some(node2.acquire_in_flight()));
 
     assert_eq!(node1.active_conns(), 0, "旧实例计数应被正确归还");
     assert_eq!(node2.active_conns(), 1, "新实例计数应增加");
@@ -558,17 +552,14 @@ async fn test_active_conns_saturating_and_reselect_cleanup() {
 
     // 5. 模拟未调用 release_target_instance 直接 Drop 上下文时的自动归还
     {
-        let mut scoped_ctx = galax_plugin::GatewayCtx::default();
-        scoped_ctx.bind_target_instance(
-            node2.instance.clone(),
-            Some(Box::new(node2.acquire_in_flight())),
-        );
+        let mut scoped_ctx = crate::ProxyCtx::default();
+        scoped_ctx.bind_target_instance(node2.instance.clone(), Some(node2.acquire_in_flight()));
         assert_eq!(node2.active_conns(), 1);
     }
     assert_eq!(
         node2.active_conns(),
         0,
-        "GatewayCtx Drop 时应自动归还在途连接计数"
+        "ProxyCtx Drop 时应自动归还在途连接计数"
     );
 }
 
@@ -823,16 +814,13 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
         sni_host: None,
     })));
 
-    let mut ctx = galax_plugin::GatewayCtx::default();
+    let mut ctx = crate::ProxyCtx::default();
     let peer1 = HttpPeer::new(("127.0.0.1", 18081), false, String::new());
     let peer2 = HttpPeer::new(("127.0.0.1", 18082), false, String::new());
     let peer3 = HttpPeer::new(("127.0.0.1", 18083), false, String::new());
 
     // 第 1 次建连失败：应标记重试并归还 node1 连接计数
-    ctx.bind_target_instance(
-        node1.instance.clone(),
-        Some(Box::new(node1.acquire_in_flight())),
-    );
+    ctx.bind_target_instance(node1.instance.clone(), Some(node1.acquire_in_flight()));
     assert_eq!(node1.active_conns(), 1);
     let err1 = gw.proxy_engine().handle_fail_to_connect(
         &peer1,
@@ -845,10 +833,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     assert_eq!(node1.active_conns(), 0);
 
     // 第 2 次建连失败：仍允许重试
-    ctx.bind_target_instance(
-        node2.instance.clone(),
-        Some(Box::new(node2.acquire_in_flight())),
-    );
+    ctx.bind_target_instance(node2.instance.clone(), Some(node2.acquire_in_flight()));
     let err2 = gw.proxy_engine().handle_fail_to_connect(
         &peer2,
         &mut ctx,
@@ -860,10 +845,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     assert_eq!(node2.active_conns(), 0);
 
     // 第 3 次建连失败：超过 MAX_CONNECT_RETRIES=2，不再重试
-    ctx.bind_target_instance(
-        node3.instance.clone(),
-        Some(Box::new(node3.acquire_in_flight())),
-    );
+    ctx.bind_target_instance(node3.instance.clone(), Some(node3.acquire_in_flight()));
     let err3 = gw.proxy_engine().handle_fail_to_connect(
         &peer3,
         &mut ctx,

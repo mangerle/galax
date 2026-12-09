@@ -55,7 +55,7 @@ impl PluginRegistry {
     /// 安全插件(鉴权/限流)构建失败时宁可保留旧状态,也不能静默剔除后放行。
     pub fn create(
         &self,
-        def: &galax_router::PluginDefinition,
+        def: &galax_common::PluginDefinition,
     ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         let name = &def.name;
         let args = def.args.as_ref();
@@ -74,14 +74,14 @@ impl PluginRegistry {
     ///
     /// 供控制台在保存前预检:把「保存成功但运行期构建失败静默跳过」的隐蔽失败
     /// 提前为「保存即报错」,用户当场看到缺失字段等具体原因。
-    pub fn validate(&self, def: &galax_router::PluginDefinition) -> anyhow::Result<()> {
+    pub fn validate(&self, def: &galax_common::PluginDefinition) -> anyhow::Result<()> {
         let name = &def.name;
         let creator = self
             .creators
             .get(name)
             .copied()
             .ok_or_else(|| anyhow::anyhow!("未知插件 [name={}],请检查插件名拼写", name))?;
-        creator.create(def.args.as_ref()).map(|_| ())
+        creator.validate(def.args.as_ref())
     }
 }
 
@@ -98,13 +98,13 @@ pub(crate) fn registry() -> &'static PluginRegistry {
 
 /// 插件工厂统一入口。外部通过该入口无感实现动态插件创建。
 pub fn create_plugin(
-    def: &galax_router::PluginDefinition,
+    def: &galax_common::PluginDefinition,
 ) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
     registry().create(def)
 }
 
 /// 插件配置保存前预检入口(见 [`PluginRegistry::validate`])。
-pub fn validate_plugin(def: &galax_router::PluginDefinition) -> anyhow::Result<()> {
+pub fn validate_plugin(def: &galax_common::PluginDefinition) -> anyhow::Result<()> {
     registry().validate(def)
 }
 
@@ -112,14 +112,12 @@ pub fn validate_plugin(def: &galax_router::PluginDefinition) -> anyhow::Result<(
 mod tests {
     use super::*;
     use crate::traits::{GatewayPlugin, PluginCreator, PluginPhases};
-    use async_trait::async_trait;
-    use galax_router::PluginDefinition;
+    use galax_common::PluginDefinition;
     use std::sync::Arc;
 
     /// 始终放行的最小插件,供工厂测试复用(仅实现 name,其余走 trait 默认实现)。
     struct DummyPlugin(&'static str);
 
-    #[async_trait]
     impl GatewayPlugin for DummyPlugin {
         fn name(&self) -> &str {
             self.0
@@ -285,5 +283,19 @@ mod tests {
             err_msg.contains("missing field"),
             "期望提示 missing field, 实际: {err_msg}"
         );
+    }
+
+    #[test]
+    fn test_validate_adaptive_concurrency_without_tokio_runtime() {
+        let def = PluginDefinition {
+            name: "AdaptiveConcurrency".to_string(),
+            args: Some(serde_json::json!({
+                "min_concurrency": 5,
+                "max_concurrency": 100,
+                "cpu_threshold": 85.0
+            })),
+            order: 0,
+        };
+        validate_plugin(&def).expect("非 Tokio 线程校验 AdaptiveConcurrency 不得 panic");
     }
 }

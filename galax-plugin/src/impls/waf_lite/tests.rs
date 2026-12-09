@@ -151,7 +151,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     })
     .unwrap();
 
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
     ctx.set_state(WafBodyState {
         collector: BodyBufferCollector::new(1024),
     });
@@ -180,7 +180,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     }
 
     // 测试正常分块请求完整放行
-    let mut ctx_safe = GatewayCtx::default();
+    let mut ctx_safe = PluginCtx::default();
     ctx_safe.set_state(WafBodyState {
         collector: BodyBufferCollector::new(1024),
     });
@@ -204,7 +204,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     );
 
     // 测试超限拦截防 DoS
-    let mut ctx_overflow = GatewayCtx::default();
+    let mut ctx_overflow = PluginCtx::default();
     ctx_overflow.set_state(WafBodyState {
         collector: BodyBufferCollector::new(10), // 上限 10 字节
     });

@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use pingora::proxy::Session;
 use rand::Rng;
 use serde::Deserialize;
@@ -114,7 +115,6 @@ impl MockPlugin {
     }
 }
 
-#[async_trait]
 impl GatewayPlugin for MockPlugin {
     fn name(&self) -> &str {
         "Mock"
@@ -124,24 +124,27 @@ impl GatewayPlugin for MockPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let _ = session;
-
-        // 延迟模拟:固定模式直接 sleep,随机模式先采样再 sleep。async sleep 不阻塞 worker 线程。
-        if let Some(delay) = &self.delay {
-            tokio::time::sleep(Duration::from_millis(delay.sample_ms())).await;
-        }
-
-        Ok(PluginAction::ShortCircuit {
+    fn request_filter<'a>(
+        &'a self,
+        _session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        let action = PluginAction::ShortCircuit {
             status: self.status,
-            body: self.body.clone(), // Bytes clone 零拷贝
+            body: self.body.clone(),
             headers: Some(self.headers.clone()),
             reason: Some("Mock 插件拦截并返回模拟响应".to_string()),
-        })
+        };
+
+        if let Some(delay) = &self.delay {
+            let ms = delay.sample_ms();
+            return HookOutput::pending(async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Ok(action)
+            });
+        }
+
+        HookOutput::Ready(Ok(action))
     }
 }
 

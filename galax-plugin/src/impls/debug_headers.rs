@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -105,8 +106,6 @@ impl DebugHeadersPlugin {
         false
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for DebugHeadersPlugin {
     fn name(&self) -> &str {
         "DebugHeaders"
@@ -116,24 +115,26 @@ impl GatewayPlugin for DebugHeadersPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        if self.should_trigger(session) {
-            ctx.set_state(DebugState {
-                start_time: Instant::now(),
-            });
-        }
-        Ok(PluginAction::Continue)
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready({
+            if self.should_trigger(session) {
+                ctx.set_state(DebugState {
+                    start_time: Instant::now(),
+                });
+            }
+            Ok(PluginAction::Continue)
+        })
     }
 
-    async fn response_filter(
+    fn response_filter(
         &self,
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         let Some(state) = ctx.get_state::<DebugState>() else {
             return Ok(());
@@ -153,13 +154,11 @@ impl GatewayPlugin for DebugHeadersPlugin {
         }
 
         // 3. 注入已匹配插件列表
-        if self.include_plugins {
-            if let Some(ref pipeline) = ctx.plugins {
-                let names: Vec<&str> = pipeline.all.iter().map(|p| p.name()).collect();
-                if !names.is_empty() {
-                    let _ = upstream_response.insert_header("X-Debug-Plugins", names.join(", "));
-                }
-            }
+        if self.include_plugins
+            && let Some(ref names) = ctx.plugin_names_header
+            && !names.is_empty()
+        {
+            let _ = upstream_response.insert_header("X-Debug-Plugins", names.as_ref());
         }
 
         // 4. 注入节点标识

@@ -3,13 +3,14 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use dashmap::DashMap;
 use pingora::proxy::Session;
 use serde::Deserialize;
 
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 
 mod limiter;
 mod sliding_window;
@@ -246,8 +247,6 @@ impl RateLimitPlugin {
         );
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for RateLimitPlugin {
     fn name(&self) -> &str {
         "RateLimit"
@@ -257,82 +256,84 @@ impl GatewayPlugin for RateLimitPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        // 提取限流 key 与可读标签。key 为 None 时所有请求共用 SHARED_KEY 单桶。
-        let (key, key_label): (Cow<'_, str>, &str) = match &self.key_spec {
-            None => (Cow::Borrowed(SHARED_KEY), "all"), // 零堆分配，共用静态字符串
-            Some(spec) => (spec.extract(session), spec.label()),
-        };
-        let now = Instant::now();
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready({
+            // 提取限流 key 与可读标签。key 为 None 时所有请求共用 SHARED_KEY 单桶。
+            let (key, key_label): (Cow<'_, str>, &str) = match &self.key_spec {
+                None => (Cow::Borrowed(SHARED_KEY), "all"), // 零堆分配，共用静态字符串
+                Some(spec) => (spec.extract(session), spec.label()),
+            };
+            let now = Instant::now();
 
-        if self.entries.len() > MAX_ENTRIES {
-            self.evict_idle(now);
-        }
-
-        // 使用 DashMap 分片互斥读写锁获取/插入 Entry，不同 Shard 互不阻塞。
-        // entry() + or_insert_with 原子插入:同一新 key 的并发首请求不会各自创建
-        // 满桶互相覆盖(旧实现 get_mut 失败后 insert,后写覆盖先写,超放行容量×2)。
-        let limiter = if let Some(mut entry) = self.entries.get_mut(key.as_ref()) {
-            entry.last_access = now;
-            entry.limiter.clone()
-        } else {
-            let mut entry = self
-                .entries
-                .entry(key.into_owned())
-                .or_insert_with(|| Entry {
-                    limiter: self.template.new_instance(),
-                    last_access: now,
-                });
-            entry.last_access = now;
-            entry.limiter.clone()
-        };
-
-        let decision = limiter.try_acquire();
-
-        match decision {
-            RateLimitDecision::Allowed => Ok(PluginAction::Continue),
-            RateLimitDecision::Denied { retry_after_ms } => {
-                // 拒绝路径按请求频率打 warn 会刷屏(限流正是攻击/峰值期,
-                // 每请求一条 warn 构成日志 DoS,与 404 路径降级 debug 同口径);
-                // 拦截总量由 PLUGIN_SHORT_CIRCUITS 指标与 429 响应承载,
-                // 日志仅用于按需排查,降为 debug。
-                log::debug!(
-                    "RateLimit 插件拦截: key 维度={} 算法={} 触发限流,建议 {} 毫秒后重试",
-                    key_label,
-                    self.template.algorithm(),
-                    retry_after_ms.unwrap_or(0)
-                );
-                // 构造带 Retry-After 头的短路响应
-                let mut headers = Vec::new();
-                if let Some(ms) = retry_after_ms {
-                    // Retry-After 按 HTTP 规范以秒为单位,向上取整
-                    let secs = ((ms as f64) / 1000.0).ceil() as u64;
-                    if secs > 0 {
-                        headers.push(("Retry-After".to_string(), secs.to_string()));
-                    }
-                }
-                let reason = format!(
-                    "限流触发: key维度={}, 算法={}, 建议 {}ms 后重试",
-                    key_label,
-                    self.template.algorithm(),
-                    retry_after_ms.unwrap_or(0)
-                );
-                Ok(PluginAction::ShortCircuit {
-                    status: self.rejected_status,
-                    body: self.rejected_message.clone(),
-                    headers: if headers.is_empty() {
-                        None
-                    } else {
-                        Some(headers)
-                    },
-                    reason: Some(reason),
-                })
+            if self.entries.len() > MAX_ENTRIES {
+                self.evict_idle(now);
             }
-        }
+
+            // 使用 DashMap 分片互斥读写锁获取/插入 Entry，不同 Shard 互不阻塞。
+            // entry() + or_insert_with 原子插入:同一新 key 的并发首请求不会各自创建
+            // 满桶互相覆盖(旧实现 get_mut 失败后 insert,后写覆盖先写,超放行容量×2)。
+            let limiter = if let Some(mut entry) = self.entries.get_mut(key.as_ref()) {
+                entry.last_access = now;
+                entry.limiter.clone()
+            } else {
+                let mut entry = self
+                    .entries
+                    .entry(key.into_owned())
+                    .or_insert_with(|| Entry {
+                        limiter: self.template.new_instance(),
+                        last_access: now,
+                    });
+                entry.last_access = now;
+                entry.limiter.clone()
+            };
+
+            let decision = limiter.try_acquire();
+
+            match decision {
+                RateLimitDecision::Allowed => Ok(PluginAction::Continue),
+                RateLimitDecision::Denied { retry_after_ms } => {
+                    // 拒绝路径按请求频率打 warn 会刷屏(限流正是攻击/峰值期,
+                    // 每请求一条 warn 构成日志 DoS,与 404 路径降级 debug 同口径);
+                    // 拦截总量由 PLUGIN_SHORT_CIRCUITS 指标与 429 响应承载,
+                    // 日志仅用于按需排查,降为 debug。
+                    log::debug!(
+                        "RateLimit 插件拦截: key 维度={} 算法={} 触发限流,建议 {} 毫秒后重试",
+                        key_label,
+                        self.template.algorithm(),
+                        retry_after_ms.unwrap_or(0)
+                    );
+                    // 构造带 Retry-After 头的短路响应
+                    let mut headers = Vec::new();
+                    if let Some(ms) = retry_after_ms {
+                        // Retry-After 按 HTTP 规范以秒为单位,向上取整
+                        let secs = ((ms as f64) / 1000.0).ceil() as u64;
+                        if secs > 0 {
+                            headers.push(("Retry-After".to_string(), secs.to_string()));
+                        }
+                    }
+                    let reason = format!(
+                        "限流触发: key维度={}, 算法={}, 建议 {}ms 后重试",
+                        key_label,
+                        self.template.algorithm(),
+                        retry_after_ms.unwrap_or(0)
+                    );
+                    Ok(PluginAction::ShortCircuit {
+                        status: self.rejected_status,
+                        body: self.rejected_message.clone(),
+                        headers: if headers.is_empty() {
+                            None
+                        } else {
+                            Some(headers)
+                        },
+                        reason: Some(reason),
+                    })
+                }
+            }
+        })
     }
 }
 

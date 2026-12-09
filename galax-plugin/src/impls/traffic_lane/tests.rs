@@ -65,15 +65,17 @@ async fn test_cascading_fallback_logic() {
     });
     session.read_request().await.unwrap();
 
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
 
     // 1. request_filter 识别到目标泳道为 dev-feature-a
-    let _ = plugin.request_filter(&mut session, &mut ctx).await;
+    let _ = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await;
 
     // 2. upstream_peer_filter 执行级联降级：dev-feature-a (无) -> staging (有 inst-1)
     plugin
         .upstream_peer_filter(&mut session, &mut instances, &mut ctx)
-        .await
         .unwrap();
 
     // 精准命中 staging 节点
@@ -140,8 +142,11 @@ async fn test_rule_matching_and_baggage_injection() {
     });
     session.read_request().await.unwrap();
 
-    let mut ctx = GatewayCtx::default();
-    let _ = plugin.request_filter(&mut session, &mut ctx).await;
+    let mut ctx = PluginCtx::default();
+    let _ = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await;
 
     // 验证 ctx 中的 active_lane 为 dev-cookie
     let state = ctx.get_state::<TrafficLaneState>().unwrap();
@@ -194,11 +199,13 @@ async fn test_auto_fallback_disabled_rejects() {
     });
     session.read_request().await.unwrap();
 
-    let mut ctx = GatewayCtx::default();
-    let _ = plugin.request_filter(&mut session, &mut ctx).await;
+    let mut ctx = PluginCtx::default();
+    let _ = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await;
     plugin
         .upstream_peer_filter(&mut session, &mut instances, &mut ctx)
-        .await
         .unwrap();
 
     // 禁用降级且无可用节点时，实例列表应当被清空
@@ -232,8 +239,11 @@ async fn test_baggage_replacement_preserves_other_keys() {
     });
     session.read_request().await.unwrap();
 
-    let mut ctx = GatewayCtx::default();
-    let _ = plugin.request_filter(&mut session, &mut ctx).await;
+    let mut ctx = PluginCtx::default();
+    let _ = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await;
 
     let req_header = session.req_header();
     let baggage = req_header.headers.get("baggage").unwrap().to_str().unwrap();

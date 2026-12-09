@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -110,8 +111,6 @@ impl CorsPlugin {
         }
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for CorsPlugin {
     fn name(&self) -> &str {
         "Cors"
@@ -121,89 +120,91 @@ impl GatewayPlugin for CorsPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let req_header = session.req_header();
-        let method = req_header.method.as_str();
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            let req_header = session.req_header();
+            let method = req_header.method.as_str();
 
-        // 只有当请求方法是 OPTIONS 且包含请求头 Access-Control-Request-Method 时，才作为 CORS 预检请求拦截短路
-        let is_preflight = method == "OPTIONS"
-            && req_header
-                .headers
-                .contains_key("Access-Control-Request-Method");
+            // 只有当请求方法是 OPTIONS 且包含请求头 Access-Control-Request-Method 时，才作为 CORS 预检请求拦截短路
+            let is_preflight = method == "OPTIONS"
+                && req_header
+                    .headers
+                    .contains_key("Access-Control-Request-Method");
 
-        if is_preflight {
-            let request_origin = req_header
-                .headers
-                .get("Origin")
-                .and_then(|v| v.to_str().ok());
-            let allowed_origin = self.resolve_allowed_origin(request_origin);
+            if is_preflight {
+                let request_origin = req_header
+                    .headers
+                    .get("Origin")
+                    .and_then(|v| v.to_str().ok());
+                let allowed_origin = self.resolve_allowed_origin(request_origin);
 
-            // 只有当跨域 Origin 被允许时，才下发 CORS 成功响应，否则拒绝
-            return if let Some(origin) = allowed_origin {
-                let mut cors_headers = vec![
-                    (
-                        "Access-Control-Allow-Origin".to_string(),
-                        origin.to_str().unwrap_or("").to_string(),
-                    ),
-                    // Vary: Origin 让浏览器/CDN 按 Origin 区分预检响应缓存,
-                    // 防止 origin A 的预检结果被复用给 origin B(缓存毒化)
-                    ("Vary".to_string(), "Origin".to_string()),
-                ];
+                // 只有当跨域 Origin 被允许时，才下发 CORS 成功响应，否则拒绝
+                return if let Some(origin) = allowed_origin {
+                    let mut cors_headers = vec![
+                        (
+                            "Access-Control-Allow-Origin".to_string(),
+                            origin.to_str().unwrap_or("").to_string(),
+                        ),
+                        // Vary: Origin 让浏览器/CDN 按 Origin 区分预检响应缓存,
+                        // 防止 origin A 的预检结果被复用给 origin B(缓存毒化)
+                        ("Vary".to_string(), "Origin".to_string()),
+                    ];
 
-                if let Some(ref methods) = self.precompiled_allow_methods {
-                    cors_headers.push((
-                        "Access-Control-Allow-Methods".to_string(),
-                        methods.to_str().unwrap_or("").to_string(),
-                    ));
-                }
-                if let Some(ref headers) = self.precompiled_allow_headers {
-                    cors_headers.push((
-                        "Access-Control-Allow-Headers".to_string(),
-                        headers.to_str().unwrap_or("").to_string(),
-                    ));
-                }
-                if self.precompiled_allow_credentials.is_some() {
-                    cors_headers.push((
-                        "Access-Control-Allow-Credentials".to_string(),
-                        "true".to_string(),
-                    ));
-                }
-                if let Some(ref max_age) = self.precompiled_max_age {
-                    cors_headers.push((
-                        "Access-Control-Max-Age".to_string(),
-                        max_age.to_str().unwrap_or("").to_string(),
-                    ));
-                }
+                    if let Some(ref methods) = self.precompiled_allow_methods {
+                        cors_headers.push((
+                            "Access-Control-Allow-Methods".to_string(),
+                            methods.to_str().unwrap_or("").to_string(),
+                        ));
+                    }
+                    if let Some(ref headers) = self.precompiled_allow_headers {
+                        cors_headers.push((
+                            "Access-Control-Allow-Headers".to_string(),
+                            headers.to_str().unwrap_or("").to_string(),
+                        ));
+                    }
+                    if self.precompiled_allow_credentials.is_some() {
+                        cors_headers.push((
+                            "Access-Control-Allow-Credentials".to_string(),
+                            "true".to_string(),
+                        ));
+                    }
+                    if let Some(ref max_age) = self.precompiled_max_age {
+                        cors_headers.push((
+                            "Access-Control-Max-Age".to_string(),
+                            max_age.to_str().unwrap_or("").to_string(),
+                        ));
+                    }
 
-                log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");
-                Ok(PluginAction::ShortCircuit {
-                    status: 204, // 预检响应一般为 204 No Content
-                    body: bytes::Bytes::new(),
-                    headers: Some(cors_headers),
-                    reason: Some("CORS 预检请求(OPTIONS)正常响应".to_string()),
-                })
-            } else {
-                log::warn!("Cors 插件拦截 OPTIONS 预检请求: Origin 不在允许列表中");
-                Ok(PluginAction::reject(
-                    400,
-                    "Bad Request",
-                    "CORS Origin 验证失败",
-                ))
-            };
-        }
+                    log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");
+                    Ok(PluginAction::ShortCircuit {
+                        status: 204, // 预检响应一般为 204 No Content
+                        body: bytes::Bytes::new(),
+                        headers: Some(cors_headers),
+                        reason: Some("CORS 预检请求(OPTIONS)正常响应".to_string()),
+                    })
+                } else {
+                    log::warn!("Cors 插件拦截 OPTIONS 预检请求: Origin 不在允许列表中");
+                    Ok(PluginAction::reject(
+                        400,
+                        "Bad Request",
+                        "CORS Origin 验证失败",
+                    ))
+                };
+            }
 
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
     }
 
-    async fn response_filter(
+    fn response_filter(
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        _ctx: &mut GatewayCtx,
+        _ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         let request_origin = session
             .req_header()

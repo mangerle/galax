@@ -8,7 +8,7 @@ pub mod meta;
 pub mod traits;
 
 pub use body_collector::{BodyBufferCollector, BufferResult};
-pub use context::{GatewayCtx, GrpcStatusState};
+pub use context::{GrpcStatusState, PluginCtx};
 pub use factory::{PluginRegistry, create_plugin, validate_plugin};
 pub use impls::{
     ApiSignaturePlugin, BodySizeLimitPlugin, CircuitBreakerPlugin, CorsPlugin, GrayReleasePlugin,
@@ -17,5 +17,6 @@ pub use impls::{
 pub use meta::{PluginMeta, all_plugin_metas};
 
 pub use traits::{
-    CompiledPluginPipeline, GatewayPlugin, PluginAction, PluginCreator, PluginPhases,
+    CompiledPluginPipeline, GatewayPlugin, HookOutput, PluginAction, PluginCreator, PluginPhases,
+    SlottedPlugin,
 };

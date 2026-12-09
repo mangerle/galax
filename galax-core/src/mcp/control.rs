@@ -1,6 +1,6 @@
 //! MCP 控制面处理模块:控制面短路响应、Accept/Batch/405/尺寸校验与 SSE GET 握手。
 
-use crate::GatewayCtx;
+use crate::ProxyCtx;
 use crate::proxy::timeout::record_request;
 use bytes::Bytes;
 use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher, SessionRegistry, SseEvent};
@@ -92,13 +92,13 @@ pub(crate) fn mcp_cors_headers(existing: Option<Vec<(String, String)>>) -> Vec<(
 /// 计数且跳过本入口,不重复)。
 async fn respond_mcp_short_circuit(
     session: &mut Session,
-    ctx: &mut GatewayCtx,
+    ctx: &mut ProxyCtx,
     status: u16,
     body: &str,
     headers: Option<Vec<(String, String)>>,
 ) -> Result<bool> {
     let headers = mcp_cors_headers(headers);
-    ctx.mark_short_circuit(status, Some("MCP"), None);
+    ctx.plugin.mark_short_circuit(status, Some("MCP"), None);
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
     record_request(ctx.route_id(), method, status);
@@ -109,7 +109,7 @@ async fn respond_mcp_short_circuit(
 /// SSE 会话数达上限时的 503 短路(新建会话失败路径共用)。
 ///
 /// 上限常量由 galax-mcp 导出,文案不得另写死一份(改上限会漏改)。
-async fn respond_session_limit(session: &mut Session, ctx: &mut GatewayCtx) -> Result<bool> {
+async fn respond_session_limit(session: &mut Session, ctx: &mut ProxyCtx) -> Result<bool> {
     log::warn!(
         "SSE 会话数已达上限 {},拒绝新建连接并返回 503",
         galax_mcp::MAX_SSE_SESSIONS
@@ -129,7 +129,7 @@ impl McpControlPlane {
     pub async fn handle_mcp_request(
         gateway: &crate::ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> Result<bool> {
         // 单次快照:custom_paths、mcp_registry、path_prefix 与 sse_endpoint_mode 全部取自同一 state,
         // 彻底消除热更新窗口期内的快照撕裂；custom_paths 为构建期预计算，免去每请求克隆。
@@ -247,7 +247,7 @@ impl McpControlPlane {
     async fn handle_streamable_post(
         _gateway: &crate::ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         mcp_registry: &McpRegistry,
         service_name: Option<String>,
     ) -> Result<bool> {
@@ -324,7 +324,7 @@ impl McpControlPlane {
     /// SSE GET 处理
     async fn handle_sse_get(
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         session_registry: &Arc<SessionRegistry>,
         prefix: &str,
         mode: galax_mcp::SseEndpointMode,
@@ -363,7 +363,7 @@ impl McpControlPlane {
 
         // 长连接标记:SSE GET 生命周期最长 30 分钟,logging 阶段据此跳过
         // REQUEST_DURATION 直方图(连接时长会全部落进 +Inf 桶,扭曲统计)。
-        ctx.is_long_connection = true;
+        ctx.plugin.is_long_connection = true;
 
         let mut header = pingora::http::ResponseHeader::build(200, Some(16))
             .map_err(|_| pingora::Error::new_str("HeaderBuildError"))?;
@@ -393,7 +393,7 @@ impl McpControlPlane {
                 .await?;
         }
 
-        ctx.mark_short_circuit(200, Some("MCP"), None);
+        ctx.plugin.mark_short_circuit(200, Some("MCP"), None);
 
         // SSE 长连接建立成功,手动计入请求指标(short_circuited 使 logging 跳过
         // REQUESTS 计数,不补记则连接建立完全不可见——监控双重盲区)。
@@ -456,7 +456,7 @@ impl McpControlPlane {
     async fn handle_sse_post(
         _gateway: &crate::ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         mcp_registry: &McpRegistry,
         session_registry: &Arc<SessionRegistry>,
         service_name: Option<String>,
@@ -533,7 +533,7 @@ impl McpControlPlane {
     /// 序列化 JSON-RPC payload 为 body 并短路(Streamable 用)。
     async fn respond_jsonrpc<T: serde::Serialize>(
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         payload: &T,
         status: u16,
     ) -> Result<bool> {
@@ -544,7 +544,7 @@ impl McpControlPlane {
     /// 经 SSE 通道推送 payload 并短路 202(SSE 用)。
     async fn respond_sse<T: serde::Serialize>(
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         session_registry: &SessionRegistry,
         sid: &str,
         payload: &T,
@@ -558,7 +558,7 @@ impl McpControlPlane {
     }
 
     /// 通知类请求短路 202(两种传输共用)。
-    async fn respond_accepted(session: &mut Session, ctx: &mut GatewayCtx) -> Result<bool> {
+    async fn respond_accepted(session: &mut Session, ctx: &mut ProxyCtx) -> Result<bool> {
         respond_mcp_short_circuit(session, ctx, 202, "", None).await
     }
 
@@ -568,7 +568,7 @@ impl McpControlPlane {
     /// method/URI 改写回请求头,再把 McpCtx 挂到 `protocol_state` 供后续代理切面读取。
     fn apply_forward_rewrite(
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         state: galax_mcp::McpCtx,
     ) -> Result<bool> {
         if let Some(m) = &state.rewritten_method {
@@ -579,7 +579,7 @@ impl McpControlPlane {
                 session.req_header_mut().set_uri(uri);
             }
         }
-        ctx.set_state(state);
+        ctx.mcp_ctx = Some(state);
         Ok(false)
     }
 
@@ -598,7 +598,7 @@ impl McpControlPlane {
     /// 错误丢失。
     async fn forward_with_body_guard(
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         state: galax_mcp::McpCtx,
         sse_channel: Option<(&SessionRegistry, &str)>,
     ) -> Result<bool> {
@@ -629,7 +629,7 @@ impl McpControlPlane {
     }
 
     /// 统一返回 MCP 请求体超限的 413 JSON-RPC 响应并短路。
-    async fn reject_payload_too_large(session: &mut Session, ctx: &mut GatewayCtx) -> Result<()> {
+    async fn reject_payload_too_large(session: &mut Session, ctx: &mut ProxyCtx) -> Result<()> {
         let err_resp = galax_mcp::JsonRpcError::new(
             None,
             galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
@@ -644,7 +644,7 @@ impl McpControlPlane {
     /// 读取并解析 JSON-RPC 请求体 (带 10MB 请求尺寸防护上限与 Batch 显式拒绝)
     async fn read_jsonrpc(
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         service_name: Option<String>,
         session_id: Option<String>,
     ) -> Result<Option<(galax_mcp::JsonRpcRequest, galax_mcp::McpCtx)>> {

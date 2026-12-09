@@ -6,7 +6,8 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
-use galax_plugin::{GatewayCtx, PluginAction};
+use crate::ProxyCtx;
+use galax_plugin::{HookOutput, PluginAction};
 use galax_router::UpstreamTarget;
 
 use super::filter::record_plugin_short_circuit;
@@ -33,7 +34,7 @@ pub(crate) trait UpstreamHandler: Send + Sync {
         &self,
         engine: &ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>>;
 
     /// 路由命中且前置插件放行后的协议收尾动作（如 MCP 控制面分流）；返回 `true` 表示已短路。
@@ -41,7 +42,7 @@ pub(crate) trait UpstreamHandler: Send + Sync {
         &self,
         engine: &ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool>;
 
     /// 短路响应头装饰（例如 MCP 路由自动附加 CORS 头）。
@@ -56,7 +57,7 @@ pub(crate) trait UpstreamHandler: Send + Sync {
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()>;
 
     /// 发往上游前的请求头改写阶段。
@@ -64,7 +65,7 @@ pub(crate) trait UpstreamHandler: Send + Sync {
         &self,
         session: &mut Session,
         upstream_request: &mut RequestHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()>;
 
     /// 收到上游响应头后的过滤阶段。
@@ -72,7 +73,7 @@ pub(crate) trait UpstreamHandler: Send + Sync {
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()>;
 
     /// 上游响应体流式过滤阶段。
@@ -82,7 +83,7 @@ pub(crate) trait UpstreamHandler: Send + Sync {
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<Duration>>;
 
     /// 上游代理失败时的错误响应写回。
@@ -90,7 +91,7 @@ pub(crate) trait UpstreamHandler: Send + Sync {
         &self,
         engine: &ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         info: ProxyErrorInfo<'_>,
     );
 }
@@ -103,7 +104,7 @@ static MCP_HANDLER: McpUpstreamHandler = McpUpstreamHandler;
 
 /// 根据当前请求上下文选择对应的上游协议策略处理器。
 #[inline]
-pub(crate) fn select_handler(ctx: &GatewayCtx) -> &'static dyn UpstreamHandler {
+pub(crate) fn select_handler(ctx: &ProxyCtx) -> &'static dyn UpstreamHandler {
     if ctx
         .matched_route
         .as_ref()
@@ -119,23 +120,25 @@ pub(crate) fn select_handler(ctx: &GatewayCtx) -> &'static dyn UpstreamHandler {
 async fn run_response_plugins(
     session: &mut Session,
     upstream_response: &mut ResponseHeader,
-    ctx: &mut GatewayCtx,
+    ctx: &mut ProxyCtx,
 ) {
     if let Some(pipeline) = ctx.plugins.clone() {
-        for plugin in pipeline.response_filters.iter() {
-            if let Err(e) = plugin
-                .response_filter(session, upstream_response, ctx)
-                .await
+        for entry in pipeline.response_filters.iter() {
+            ctx.plugin.set_active_slot(entry.slot);
+            if let Err(e) =
+                entry
+                    .plugin
+                    .response_filter(session, upstream_response, &mut ctx.plugin)
             {
-                error!("后置插件 [{}] 执行失败: {:?}", plugin.name(), e);
+                error!("后置插件 [{}] 执行失败: {:?}", entry.plugin.name(), e);
             }
         }
     }
 }
 
 /// 注入 DNS 发现源的真实域名 Host 头。
-fn apply_dns_host_header(upstream_request: &mut RequestHeader, ctx: &GatewayCtx) {
-    if let Some(inst) = &ctx.target_instance
+fn apply_dns_host_header(upstream_request: &mut RequestHeader, ctx: &ProxyCtx) {
+    if let Some(inst) = &ctx.plugin.target_instance
         && let Some(domain) = inst.sni_host.as_deref()
     {
         let _ = upstream_request.insert_header("Host", domain);
@@ -148,7 +151,7 @@ impl UpstreamHandler for HttpUpstreamHandler {
         &self,
         engine: &ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
         let route = ctx
             .matched_route
@@ -196,7 +199,7 @@ impl UpstreamHandler for HttpUpstreamHandler {
         &self,
         _engine: &ProxyEngine,
         _session: &mut Session,
-        _ctx: &mut GatewayCtx,
+        _ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
         Ok(false)
     }
@@ -213,18 +216,18 @@ impl UpstreamHandler for HttpUpstreamHandler {
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         if let Some(pipeline) = ctx.plugins.clone() {
             for entry in pipeline.request_body_filters.iter() {
                 let plugin = &entry.plugin;
-                let action = if entry.is_sync {
-                    plugin.request_body_filter_sync(session, body, end_of_stream, ctx)
-                } else {
-                    plugin
-                        .request_body_filter(session, body, end_of_stream, ctx)
-                        .await
-                };
+                ctx.plugin.set_active_slot(entry.slot);
+                let action =
+                    match plugin.request_body_filter(session, body, end_of_stream, &mut ctx.plugin)
+                    {
+                        HookOutput::Ready(res) => res,
+                        HookOutput::Pending(fut) => fut.await,
+                    };
                 match action {
                     Ok(PluginAction::Continue) => {}
                     Ok(PluginAction::ShortCircuit {
@@ -233,28 +236,32 @@ impl UpstreamHandler for HttpUpstreamHandler {
                         headers,
                         reason,
                     }) => {
-                        ctx.mark_short_circuit(status, Some(plugin.name()), reason);
+                        ctx.plugin
+                            .mark_short_circuit(status, Some(plugin.name()), reason);
                         record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
                         let _ = respond_short_circuit(session, status, &sc_body, headers).await;
                         *body = None;
-                        let req_id = ctx.ensure_request_id().to_string();
+                        let req_id = ctx.plugin.ensure_request_id().to_string();
                         log::warn!(
                             "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
                             req_id,
                             plugin.name(),
                             status,
-                            ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
+                            ctx.plugin
+                                .short_circuit_reason
+                                .as_deref()
+                                .unwrap_or("未提供详情")
                         );
                         return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                     }
                     Err(e) => {
                         log::error!(
                             "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
-                            ctx.ensure_request_id(),
+                            ctx.plugin.ensure_request_id(),
                             plugin.name(),
                             e
                         );
-                        ctx.mark_short_circuit(
+                        ctx.plugin.mark_short_circuit(
                             500,
                             Some(plugin.name()),
                             Some(format!("请求体插件执行异常: {:?}", e)),
@@ -277,27 +284,11 @@ impl UpstreamHandler for HttpUpstreamHandler {
 
     async fn upstream_request_filter(
         &self,
-        session: &mut Session,
+        _session: &mut Session,
         upstream_request: &mut RequestHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
-        if let Some(pipeline) = ctx.plugins.clone() {
-            for plugin in pipeline.upstream_request_filters.iter() {
-                if let Err(e) = plugin
-                    .upstream_request_filter(session, upstream_request, ctx)
-                    .await
-                {
-                    error!(
-                        "[{}] 插件 [{}] 执行 upstream_request_filter 失败: {:?}",
-                        ctx.ensure_request_id(),
-                        plugin.name(),
-                        e
-                    );
-                    return Err(pingora::Error::new_str("PluginUpstreamRequestFilterError"));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -305,11 +296,14 @@ impl UpstreamHandler for HttpUpstreamHandler {
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        if ctx.is_websocket && ctx.upstream_status == Some(101) && !ctx.has_incremented_ws_active {
+        if ctx.plugin.is_websocket
+            && ctx.plugin.upstream_status == Some(101)
+            && !ctx.plugin.has_incremented_ws_active
+        {
             metrics::WS_ACTIVE_CONNECTIONS.inc();
-            ctx.has_incremented_ws_active = true;
+            ctx.plugin.has_incremented_ws_active = true;
         }
         run_response_plugins(session, upstream_response, ctx).await;
         Ok(())
@@ -321,25 +315,31 @@ impl UpstreamHandler for HttpUpstreamHandler {
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<Duration>> {
         if let Some(pipeline) = ctx.plugins.clone() {
-            for plugin in pipeline.response_body_filters.iter() {
-                match plugin.response_body_filter(session, body, end_of_stream, ctx) {
+            for entry in pipeline.response_body_filters.iter() {
+                let plugin = &entry.plugin;
+                ctx.plugin.set_active_slot(entry.slot);
+                match plugin.response_body_filter(session, body, end_of_stream, &mut ctx.plugin) {
                     Ok(PluginAction::Continue) => {}
                     Ok(PluginAction::ShortCircuit { reason, .. }) => {
                         *body = None;
-                        let status = ctx.upstream_status.unwrap_or(502);
-                        ctx.mark_short_circuit(status, Some(plugin.name()), reason);
-                        ctx.response_body_truncated = true;
+                        let status = ctx.plugin.upstream_status.unwrap_or(502);
+                        ctx.plugin
+                            .mark_short_circuit(status, Some(plugin.name()), reason);
+                        ctx.plugin.response_body_truncated = true;
                         record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                        let req_id = ctx.ensure_request_id().to_string();
+                        let req_id = ctx.plugin.ensure_request_id().to_string();
                         log::warn!(
                             "[{}] 插件 [{}] 在响应体阶段短路(status={}),已截断响应 | 原因: {}",
                             req_id,
                             plugin.name(),
                             status,
-                            ctx.short_circuit_reason.as_deref().unwrap_or("未提供详情")
+                            ctx.plugin
+                                .short_circuit_reason
+                                .as_deref()
+                                .unwrap_or("未提供详情")
                         );
                         return Err(pingora::Error::new(pingora::ErrorType::ReadError));
                     }
@@ -360,7 +360,7 @@ impl UpstreamHandler for HttpUpstreamHandler {
         &self,
         _engine: &ProxyEngine,
         session: &mut Session,
-        _ctx: &mut GatewayCtx,
+        _ctx: &mut ProxyCtx,
         info: ProxyErrorInfo<'_>,
     ) {
         if info.responded {
@@ -378,7 +378,7 @@ impl UpstreamHandler for McpUpstreamHandler {
         &self,
         engine: &ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
         McpProtocolAdapter::on_upstream_peer(engine, session, ctx)
             .await
@@ -389,7 +389,7 @@ impl UpstreamHandler for McpUpstreamHandler {
         &self,
         engine: &ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
         McpProtocolAdapter::handle_mcp_request(engine, session, ctx).await
     }
@@ -406,7 +406,7 @@ impl UpstreamHandler for McpUpstreamHandler {
         _session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         _end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         McpProtocolAdapter::on_request_body_filter(ctx, body);
         Ok(())
@@ -416,7 +416,7 @@ impl UpstreamHandler for McpUpstreamHandler {
         &self,
         _session: &mut Session,
         upstream_request: &mut RequestHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
         McpProtocolAdapter::on_upstream_request_filter(ctx, upstream_request);
@@ -427,7 +427,7 @@ impl UpstreamHandler for McpUpstreamHandler {
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         McpProtocolAdapter::on_response_filter(ctx, upstream_response);
         run_response_plugins(session, upstream_response, ctx).await;
@@ -440,7 +440,7 @@ impl UpstreamHandler for McpUpstreamHandler {
         _session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<Duration>> {
         McpProtocolAdapter::on_response_body_filter(engine, body, end_of_stream, ctx);
         Ok(None)
@@ -450,7 +450,7 @@ impl UpstreamHandler for McpUpstreamHandler {
         &self,
         engine: &ProxyEngine,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
         info: ProxyErrorInfo<'_>,
     ) {
         if !McpProtocolAdapter::on_proxy_error(engine, session, ctx, info.err_msg, info.responded)

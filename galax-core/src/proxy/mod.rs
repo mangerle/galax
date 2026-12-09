@@ -1,8 +1,11 @@
+pub mod ctx;
 pub mod filter;
 pub mod handler;
 pub mod logging;
 pub mod peer;
 pub mod timeout;
+
+pub use ctx::ProxyCtx;
 
 /// 数据面代理阶段统一错误码常量，供 `peer` 构造与 `logging` 分类共用，
 /// 彻底消除两处手写魔法字符串不一致或遗漏分支的风险。
@@ -28,16 +31,14 @@ use pingora::http::ResponseHeader;
 use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 
-use galax_plugin::GatewayCtx;
-
 use crate::engine::ProxyEngine;
 
 #[async_trait]
 impl ProxyHttp for ProxyEngine {
-    type CTX = GatewayCtx;
+    type CTX = ProxyCtx;
 
     fn new_ctx(&self) -> Self::CTX {
-        GatewayCtx::default()
+        ProxyCtx::default()
     }
 
     /// 2. 目标主机 IP 挑选与 HttpPeer 构建阶段
@@ -85,7 +86,7 @@ impl ProxyHttp for ProxyEngine {
             .inc();
         log::debug!(
             "[{}] 上游连接就绪: peer={}, reused={}",
-            ctx.request_id_str(),
+            ctx.plugin.request_id_str(),
             peer._address,
             reused
         );
@@ -150,7 +151,7 @@ impl ProxyHttp for ProxyEngine {
     /// 插件在 body 过滤阶段已写完短路响应(如请求体超限)时,错误仅用于终止转发流程,
     /// 不是真实代理故障:吞掉 "Fail to proxy" 伪错误日志。
     fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, _e: &pingora::Error) -> bool {
-        ctx.short_circuited
+        ctx.plugin.short_circuited
     }
 
     /// 建连重试已由 `fail_to_connect` 记录结构化中文重试日志，抑制 Pingora 0.9.1 内置的

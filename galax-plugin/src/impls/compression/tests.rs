@@ -98,10 +98,9 @@ async fn test_compression_skips_head_request() {
         .unwrap();
     resp_header.insert_header("Content-Length", "100").unwrap();
 
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
-        .await
         .unwrap();
 
     // 验证针对 HEAD 请求未设置 Content-Encoding，且保留了 Content-Length
@@ -152,10 +151,9 @@ async fn test_compression_skips_206_partial_content() {
         .insert_header("Content-Range", "bytes 0-499/10000")
         .unwrap();
 
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
-        .await
         .unwrap();
 
     // 验证针对 206 Partial Content 请求未设置 Content-Encoding，且保留了 Content-Length

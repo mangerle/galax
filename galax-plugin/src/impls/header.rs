@@ -1,6 +1,7 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -62,8 +63,6 @@ impl HeaderPlugin {
         Ok(Self { rules })
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for HeaderPlugin {
     fn name(&self) -> &str {
         "Header"
@@ -73,45 +72,47 @@ impl GatewayPlugin for HeaderPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        for rule in &self.rules {
-            if rule.target == HeaderTarget::Request {
-                let req_header = session.req_header_mut();
-                match rule.action {
-                    HeaderAction::Add => {
-                        if let Some(ref val) = rule.value {
-                            // 必须使用 append_header 同步更新 HeaderMap 与 CaseMap，防止序列化 panic
-                            req_header
-                                .append_header(rule.name.clone(), val.clone())
-                                .map_err(|e| {
-                                    anyhow::anyhow!("追加请求头 [{}] 失败: {:?}", rule.name, e)
-                                })?;
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            for rule in &self.rules {
+                if rule.target == HeaderTarget::Request {
+                    let req_header = session.req_header_mut();
+                    match rule.action {
+                        HeaderAction::Add => {
+                            if let Some(ref val) = rule.value {
+                                // 必须使用 append_header 同步更新 HeaderMap 与 CaseMap，防止序列化 panic
+                                req_header
+                                    .append_header(rule.name.clone(), val.clone())
+                                    .map_err(|e| {
+                                        anyhow::anyhow!("追加请求头 [{}] 失败: {:?}", rule.name, e)
+                                    })?;
+                            }
                         }
-                    }
-                    HeaderAction::Set => {
-                        if let Some(ref val) = rule.value {
-                            // insert_header 逻辑内部会自动覆盖同名 Header 键
-                            req_header.insert_header(rule.name.clone(), val.clone())?;
+                        HeaderAction::Set => {
+                            if let Some(ref val) = rule.value {
+                                // insert_header 逻辑内部会自动覆盖同名 Header 键
+                                req_header.insert_header(rule.name.clone(), val.clone())?;
+                            }
                         }
-                    }
-                    HeaderAction::Remove => {
-                        req_header.remove_header(&rule.name);
+                        HeaderAction::Remove => {
+                            req_header.remove_header(&rule.name);
+                        }
                     }
                 }
             }
-        }
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
     }
 
-    async fn response_filter(
+    fn response_filter(
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        _ctx: &mut GatewayCtx,
+        _ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         let _ = session;
         for rule in &self.rules {

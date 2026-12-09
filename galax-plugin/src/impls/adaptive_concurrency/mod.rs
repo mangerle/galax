@@ -4,15 +4,40 @@ mod tests;
 
 pub use controller::{AdaptiveController, ControllerConfig, RequestPriority};
 
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use pingora::proxy::Session;
 use serde::Deserialize;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
+
+static GLOBAL_CPU_BITS: AtomicU32 = AtomicU32::new(0);
+static CPU_SAMPLER_INIT: Once = Once::new();
+
+/// 启动全局唯一的 CPU 采样后台线程（500ms 周期），避免多路由实例重复采样或在非 Tokio 线程 panic。
+fn ensure_global_cpu_sampler() {
+    CPU_SAMPLER_INIT.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("galax-cpu-sampler".to_string())
+            .spawn(|| {
+                let mut sys = sysinfo::System::new();
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    sys.refresh_cpu_usage();
+                    GLOBAL_CPU_BITS.store(sys.global_cpu_usage().to_bits(), Ordering::Relaxed);
+                }
+            });
+    });
+}
+
+#[inline]
+fn global_cpu_usage() -> f32 {
+    f32::from_bits(GLOBAL_CPU_BITS.load(Ordering::Relaxed))
+}
 
 fn default_min_concurrency() -> usize {
     5
@@ -140,19 +165,24 @@ pub struct AdaptiveConcurrencyPlugin {
     reject_body: bytes::Bytes,
 }
 
+fn validate_config_fields(
+    config: &AdaptiveConcurrencyConfig,
+) -> anyhow::Result<http::header::HeaderName> {
+    if config.min_concurrency == 0 {
+        anyhow::bail!("min_concurrency 必须大于 0");
+    }
+    if config.max_concurrency < config.min_concurrency {
+        anyhow::bail!("max_concurrency 必须大于或等于 min_concurrency");
+    }
+    if !(400..=599).contains(&config.reject_status) {
+        anyhow::bail!("reject_status 必须在 400..=599 之间");
+    }
+    Ok(http::header::HeaderName::from_str(&config.priority_header)?)
+}
+
 impl AdaptiveConcurrencyPlugin {
     pub fn new(config: AdaptiveConcurrencyConfig) -> anyhow::Result<Self> {
-        if config.min_concurrency == 0 {
-            anyhow::bail!("min_concurrency 必须大于 0");
-        }
-        if config.max_concurrency < config.min_concurrency {
-            anyhow::bail!("max_concurrency 必须大于或等于 min_concurrency");
-        }
-        if !(400..=599).contains(&config.reject_status) {
-            anyhow::bail!("reject_status 必须在 400..=599 之间");
-        }
-
-        let header_name = http::header::HeaderName::from_str(&config.priority_header)?;
+        let header_name = validate_config_fields(&config)?;
         let controller_cfg = ControllerConfig {
             min_concurrency: config.min_concurrency,
             max_concurrency: config.max_concurrency,
@@ -166,22 +196,8 @@ impl AdaptiveConcurrencyPlugin {
 
         let controller = Arc::new(AdaptiveController::new(controller_cfg));
 
-        // 若配置了 CPU 水位监控，拉起后台异步任务周期性采集 CPU 使用率
         if config.cpu_threshold.is_some() {
-            let weak_ctrl = Arc::downgrade(&controller);
-            tokio::spawn(async move {
-                let mut sys = sysinfo::System::new();
-                loop {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    let Some(ctrl) = weak_ctrl.upgrade() else {
-                        // 插件实例已被释放（如热重载），优雅终止后台采样任务
-                        break;
-                    };
-                    sys.refresh_cpu_usage();
-                    let global_cpu = sys.global_cpu_usage();
-                    ctrl.update_cpu_usage(global_cpu);
-                }
-            });
+            ensure_global_cpu_sampler();
         }
 
         let reject_json = serde_json::json!({
@@ -203,7 +219,6 @@ impl AdaptiveConcurrencyPlugin {
     }
 }
 
-#[async_trait]
 impl GatewayPlugin for AdaptiveConcurrencyPlugin {
     fn name(&self) -> &str {
         "AdaptiveConcurrency"
@@ -213,12 +228,12 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        // 从请求头提取优先级
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        self.controller.update_cpu_usage(global_cpu_usage());
         let priority = session
             .req_header()
             .headers
@@ -227,7 +242,6 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
             .map(RequestPriority::from_header_value)
             .unwrap_or(RequestPriority::Medium);
 
-        // 尝试获取自适应并发槽位
         if let Err(reason) = self.controller.try_acquire(priority) {
             log::warn!(
                 "AdaptiveConcurrency: 请求被自适应过载保护拦截 (优先级: {:?}, 原因: {})",
@@ -237,21 +251,20 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
 
             let headers = vec![("Retry-After".to_string(), "1".to_string())];
 
-            return Ok(PluginAction::ShortCircuit {
+            return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
                 status: self.reject_status,
                 body: self.reject_body.clone(),
                 headers: Some(headers),
                 reason: Some(reason.to_string()),
-            });
+            }));
         }
 
-        // 成功占用槽位，注入守卫以记录 RTT 与并发回收
         ctx.set_state(AdaptiveConcurrencyGuard::new(self.controller.clone()));
 
-        Ok(PluginAction::Continue)
+        HookOutput::Ready(Ok(PluginAction::Continue))
     }
 
-    async fn logging(&self, _session: &mut Session, ctx: &mut GatewayCtx) {
+    fn logging(&self, _session: &mut Session, ctx: &mut PluginCtx) {
         if let Some(guard) = ctx.get_state::<AdaptiveConcurrencyGuard>() {
             guard.release();
         }
@@ -260,6 +273,10 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
 
 impl GatewayPluginWithConfig for AdaptiveConcurrencyPlugin {
     type Config = AdaptiveConcurrencyConfig;
+
+    fn validate_config(config: Self::Config) -> anyhow::Result<()> {
+        validate_config_fields(&config).map(|_| ())
+    }
 
     fn create_with_config(config: Self::Config) -> anyhow::Result<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(Self::new(config)?))

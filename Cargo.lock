@@ -1545,7 +1545,6 @@ name = "galax-plugin"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.22.1",
  "brotli 7.0.0",
  "bytes",
@@ -1554,8 +1553,6 @@ dependencies = [
  "dashmap 6.2.1",
  "flate2",
  "galax-common",
- "galax-discovery",
- "galax-router",
  "hmac",
  "http",
  "inventory",

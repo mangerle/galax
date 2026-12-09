@@ -1,7 +1,8 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use pingora::proxy::Session;
@@ -198,7 +199,6 @@ impl RequestDecompressionPlugin {
     }
 }
 
-#[async_trait]
 impl GatewayPlugin for RequestDecompressionPlugin {
     fn name(&self) -> &str {
         "RequestDecompression"
@@ -208,25 +208,24 @@ impl GatewayPlugin for RequestDecompressionPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
         let req_header = session.req_header_mut();
 
-        // 检查 Content-Encoding 头
         let content_encoding = req_header
             .headers
             .get(http::header::CONTENT_ENCODING)
             .and_then(|v| v.to_str().ok());
 
         let Some(enc_str) = content_encoding else {
-            return Ok(PluginAction::Continue);
+            return HookOutput::Ready(Ok(PluginAction::Continue));
         };
 
         if enc_str.trim().eq_ignore_ascii_case("identity") {
-            return Ok(PluginAction::Continue);
+            return HookOutput::Ready(Ok(PluginAction::Continue));
         }
 
         let Some(algo) = DecompressAlgo::from_encoding_str(enc_str) else {
@@ -234,14 +233,14 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                 "RequestDecompression: 不支持的 Content-Encoding [{}]",
                 enc_str
             );
-            return Ok(PluginAction::ShortCircuit {
+            return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
                 status: 415,
                 body: Bytes::from_static(
                     b"{\"code\":415,\"message\":\"Unsupported Media Type: unknown Content-Encoding\"}",
                 ),
                 headers: None,
                 reason: Some(format!("不支持的 Content-Encoding [{}]", enc_str)),
-            });
+            }));
         };
 
         if !self.algorithms.contains(&algo) {
@@ -249,17 +248,16 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                 "RequestDecompression: 该算法 [{:?}] 未在配置的允许列表中",
                 algo
             );
-            return Ok(PluginAction::ShortCircuit {
+            return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
                 status: 415,
                 body: Bytes::from_static(
                     b"{\"code\":415,\"message\":\"Unsupported Media Type: Content-Encoding not allowed\"}",
                 ),
                 headers: None,
                 reason: Some(format!("Content-Encoding 算法 [{:?}] 不在白名单允许列表中", algo)),
-            });
+            }));
         }
 
-        // 移除下游发送的 Content-Encoding 与 Content-Length 头（解压后格式与体积均改变）
         let _ = req_header.remove_header(http::header::CONTENT_ENCODING.as_str());
         let _ = req_header.remove_header(http::header::CONTENT_LENGTH.as_str());
 
@@ -268,25 +266,22 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             collector: BodyBufferCollector::new(self.max_decompressed_size),
         });
 
-        Ok(PluginAction::Continue)
+        HookOutput::Ready(Ok(PluginAction::Continue))
     }
 
-    async fn request_body_filter(
-        &self,
-        _session: &mut Session,
-        body: &mut Option<Bytes>,
+    fn request_body_filter<'a>(
+        &'a self,
+        _session: &'a mut Session,
+        body: &'a mut Option<Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
         let Some(state) = ctx.get_state_mut::<RequestDecompressState>() else {
-            return Ok(PluginAction::Continue);
+            return HookOutput::Ready(Ok(PluginAction::Continue));
         };
 
         match state.collector.collect_chunk(body, end_of_stream) {
-            BufferResult::Buffering => {
-                // 扣住中间分块等待全部接收后解压
-                Ok(PluginAction::Continue)
-            }
+            BufferResult::Buffering => HookOutput::Ready(Ok(PluginAction::Continue)),
             BufferResult::Exceeded { current_len, limit } => {
                 log::warn!(
                     "RequestDecompression: 压缩请求体累计大小 [{}] 超出上限 [{}], 触发拒绝",
@@ -297,7 +292,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                     "code": 413,
                     "message": "Payload Too Large: 压缩请求体超出最大允许上限"
                 });
-                Ok(PluginAction::ShortCircuit {
+                HookOutput::Ready(Ok(PluginAction::ShortCircuit {
                     status: 413,
                     body: Bytes::from(err_json.to_string()),
                     headers: None,
@@ -305,7 +300,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                         "压缩请求体累计大小 ({} 字节) 超出上限 ({} 字节)",
                         current_len, limit
                     )),
-                })
+                }))
             }
             BufferResult::Completed(compressed_bytes) => {
                 let algo = state.algo;
@@ -313,17 +308,40 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                 let max_size = self.max_decompressed_size;
                 let max_ratio = self.max_decompression_ratio;
 
-                let result = if compressed_len > DECOMPRESS_OFFLOAD_THRESHOLD {
-                    tokio::task::spawn_blocking(move || {
-                        decompress_bytes(algo, &compressed_bytes, max_size, max_ratio)
-                    })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("解压阻塞任务 join 失败: {e}"))?
-                } else {
-                    decompress_bytes(algo, &compressed_bytes, max_size, max_ratio)
-                };
+                if compressed_len > DECOMPRESS_OFFLOAD_THRESHOLD {
+                    return HookOutput::pending(async move {
+                        let decompressed_res = tokio::task::spawn_blocking(move || {
+                            decompress_bytes(algo, &compressed_bytes, max_size, max_ratio)
+                        })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("解压阻塞任务 join 失败: {e}"))?;
 
-                match result {
+                        match decompressed_res {
+                            Ok(decompressed) => {
+                                log::debug!(
+                                    "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
+                                    algo,
+                                    compressed_len,
+                                    decompressed.len()
+                                );
+                                *body = Some(Bytes::from(decompressed));
+                                Ok(PluginAction::Continue)
+                            }
+                            Err(err) => {
+                                let (status, error_code, err_msg) = err.status_and_code();
+                                log::warn!("RequestDecompression: 解压拦截: {}", err_msg);
+                                Ok(PluginAction::reject_with_reason(
+                                    status,
+                                    error_code,
+                                    err_msg,
+                                    format!("请求体解压失败: {}", err_msg),
+                                ))
+                            }
+                        }
+                    });
+                }
+
+                match decompress_bytes(algo, &compressed_bytes, max_size, max_ratio) {
                     Ok(decompressed) => {
                         log::debug!(
                             "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
@@ -332,19 +350,19 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                             decompressed.len()
                         );
                         *body = Some(Bytes::from(decompressed));
+                        HookOutput::Ready(Ok(PluginAction::Continue))
                     }
                     Err(err) => {
                         let (status, error_code, err_msg) = err.status_and_code();
                         log::warn!("RequestDecompression: 解压拦截: {}", err_msg);
-                        return Ok(PluginAction::reject_with_reason(
+                        HookOutput::Ready(Ok(PluginAction::reject_with_reason(
                             status,
                             error_code,
                             err_msg,
                             format!("请求体解压失败: {}", err_msg),
-                        ));
+                        )))
                     }
                 }
-                Ok(PluginAction::Continue)
             }
         }
     }
@@ -418,7 +436,7 @@ mod tests {
         let (_client, server) = tokio::io::duplex(1024);
         let stream: pingora::protocols::Stream = Box::new(server);
         let mut session = Session::new_h1(stream);
-        let mut ctx = GatewayCtx::default();
+        let mut ctx = PluginCtx::default();
         ctx.set_state(RequestDecompressState {
             algo: DecompressAlgo::Gzip,
             collector: BodyBufferCollector::new(10),
@@ -428,6 +446,7 @@ mod tests {
         let mut big_chunk = Some(Bytes::from_static(b"123456789012345"));
         let action = plugin
             .request_body_filter(&mut session, &mut big_chunk, false, &mut ctx)
+            .resolve()
             .await
             .unwrap();
 

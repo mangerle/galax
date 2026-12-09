@@ -1,9 +1,10 @@
 mod config;
 
 use crate::body_collector::{BodyBufferCollector, BufferResult};
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use bytes::Bytes;
 pub use config::{CacheEntry, ResponseCacheConfig};
 use config::{
@@ -127,8 +128,6 @@ impl ResponseCachePlugin {
         parse_cache_control(cc_header, default_ttl)
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for ResponseCachePlugin {
     fn name(&self) -> &str {
         "ResponseCache"
@@ -140,176 +139,182 @@ impl GatewayPlugin for ResponseCachePlugin {
             | PluginPhases::RESPONSE_BODY_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let req_header = session.req_header();
-        let method = req_header.method.as_str();
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            let req_header = session.req_header();
+            let method = req_header.method.as_str();
 
-        // 1. 检查方法是否可缓存
-        if !self.cacheable_methods.iter().any(|m| m == method) {
-            return Ok(PluginAction::Continue);
-        }
+            // 1. 检查方法是否可缓存
+            if !self.cacheable_methods.iter().any(|m| m == method) {
+                return Ok(PluginAction::Continue);
+            }
 
-        // 2. 检查请求端缓存绕过指令 (Cache-Control: no-cache / no-store / max-age=0 / Pragma: no-cache)
-        if let Some(cc) = req_header.headers.get(http::header::CACHE_CONTROL) {
-            if let Ok(cc_str) = cc.to_str() {
-                if should_bypass_cache(cc_str) {
-                    return Ok(PluginAction::Continue);
+            // 2. 检查请求端缓存绕过指令 (Cache-Control: no-cache / no-store / max-age=0 / Pragma: no-cache)
+            if let Some(cc) = req_header.headers.get(http::header::CACHE_CONTROL) {
+                if let Ok(cc_str) = cc.to_str() {
+                    if should_bypass_cache(cc_str) {
+                        return Ok(PluginAction::Continue);
+                    }
                 }
             }
-        }
-        if let Some(pragma) = req_header.headers.get(http::header::PRAGMA) {
-            if let Ok(p_str) = pragma.to_str() {
-                if p_str
-                    .split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case("no-cache"))
-                {
-                    return Ok(PluginAction::Continue);
+            if let Some(pragma) = req_header.headers.get(http::header::PRAGMA) {
+                if let Ok(p_str) = pragma.to_str() {
+                    if p_str
+                        .split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case("no-cache"))
+                    {
+                        return Ok(PluginAction::Continue);
+                    }
                 }
             }
-        }
 
-        // 3. 计算缓存 Key 并查询
-        let host = req_header
-            .headers
-            .get(http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .or_else(|| req_header.uri.host());
-        let path = req_header.uri.path();
-        let query = req_header.uri.query();
-        let raw_key = self.build_cache_key(host, method, path, query, Some(&req_header.headers));
-        let cache_key = format!("[{}]{}", self.namespace, raw_key);
-        let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION)
-            || req_header.headers.contains_key(http::header::COOKIE)
-            || ctx.has_auth_credentials
-            || ctx.original_query.is_some();
+            // 3. 计算缓存 Key 并查询
+            let host = req_header
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| req_header.uri.host());
+            let path = req_header.uri.path();
+            let query = req_header.uri.query();
+            let raw_key =
+                self.build_cache_key(host, method, path, query, Some(&req_header.headers));
+            let cache_key = format!("[{}]{}", self.namespace, raw_key);
+            let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION)
+                || req_header.headers.contains_key(http::header::COOKIE)
+                || ctx.has_auth_credentials
+                || ctx.original_query.is_some();
 
-        if let Some(entry) = self.cache.get(&cache_key) {
-            let age_secs = entry.created_at.elapsed().as_secs();
-            // 检查是否在 TTL 内
-            if entry.created_at.elapsed() <= entry.ttl {
-                // 3.0 RFC 7234 Section 3.2 鉴权缓存合规校验 (问题 3)
-                // 若请求携带 Authorization / Cookie 头或已被鉴权插件处理，必须在 vary_headers 中显式隔离凭据维度，
-                // 且缓存条目显式声明 public / s-maxage / must-revalidate 方可复用，防止跨用户私有缓存泄露
-                let can_serve_auth = if has_auth_header {
-                    let auth_in_vary = self.vary_headers.iter().any(|h| {
-                        h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("cookie")
-                    });
-                    if !auth_in_vary {
-                        false
+            if let Some(entry) = self.cache.get(&cache_key) {
+                let age_secs = entry.created_at.elapsed().as_secs();
+                // 检查是否在 TTL 内
+                if entry.created_at.elapsed() <= entry.ttl {
+                    // 3.0 RFC 7234 Section 3.2 鉴权缓存合规校验 (问题 3)
+                    // 若请求携带 Authorization / Cookie 头或已被鉴权插件处理，必须在 vary_headers 中显式隔离凭据维度，
+                    // 且缓存条目显式声明 public / s-maxage / must-revalidate 方可复用，防止跨用户私有缓存泄露
+                    let can_serve_auth = if has_auth_header {
+                        let auth_in_vary = self.vary_headers.iter().any(|h| {
+                            h.eq_ignore_ascii_case("authorization")
+                                || h.eq_ignore_ascii_case("cookie")
+                        });
+                        if !auth_in_vary {
+                            false
+                        } else {
+                            let cc_header = entry
+                                .headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+                                .map(|(_, v)| v.as_str())
+                                .unwrap_or("");
+                            let cc_lower = cc_header.to_lowercase();
+                            cc_lower.contains("public")
+                                || cc_lower.contains("s-maxage")
+                                || cc_lower.contains("must-revalidate")
+                        }
                     } else {
-                        let cc_header = entry
-                            .headers
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
-                            .map(|(_, v)| v.as_str())
-                            .unwrap_or("");
-                        let cc_lower = cc_header.to_lowercase();
-                        cc_lower.contains("public")
-                            || cc_lower.contains("s-maxage")
-                            || cc_lower.contains("must-revalidate")
-                    }
-                } else {
-                    true
-                };
+                        true
+                    };
 
-                if can_serve_auth {
-                    log::debug!(
-                        "ResponseCache: 命中缓存 Key [{}] (Age: {}s)",
-                        cache_key,
-                        age_secs
-                    );
+                    if can_serve_auth {
+                        log::debug!(
+                            "ResponseCache: 命中缓存 Key [{}] (Age: {}s)",
+                            cache_key,
+                            age_secs
+                        );
 
-                    // 3.1 条件请求比对 (If-None-Match / If-Modified-Since)
-                    if let Some(ref etag) = entry.etag {
-                        if let Some(inm) = req_header.headers.get(http::header::IF_NONE_MATCH) {
-                            if let Ok(inm_str) = inm.to_str() {
-                                if matches_if_none_match(inm_str, etag) {
-                                    let headers_vec = vec![
-                                        ("ETag".to_string(), etag.clone()),
-                                        ("Age".to_string(), age_secs.to_string()),
-                                        ("X-Cache".to_string(), "HIT".to_string()),
-                                    ];
-                                    return Ok(PluginAction::ShortCircuit {
-                                        status: 304,
-                                        body: Bytes::new(),
-                                        headers: Some(headers_vec),
-                                        reason: Some(format!(
-                                            "命中响应缓存 (ETag 条件验证 304, Key: {})",
-                                            cache_key
-                                        )),
-                                    });
+                        // 3.1 条件请求比对 (If-None-Match / If-Modified-Since)
+                        if let Some(ref etag) = entry.etag {
+                            if let Some(inm) = req_header.headers.get(http::header::IF_NONE_MATCH) {
+                                if let Ok(inm_str) = inm.to_str() {
+                                    if matches_if_none_match(inm_str, etag) {
+                                        let headers_vec = vec![
+                                            ("ETag".to_string(), etag.clone()),
+                                            ("Age".to_string(), age_secs.to_string()),
+                                            ("X-Cache".to_string(), "HIT".to_string()),
+                                        ];
+                                        return Ok(PluginAction::ShortCircuit {
+                                            status: 304,
+                                            body: Bytes::new(),
+                                            headers: Some(headers_vec),
+                                            reason: Some(format!(
+                                                "命中响应缓存 (ETag 条件验证 304, Key: {})",
+                                                cache_key
+                                            )),
+                                        });
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if let Some(ref last_mod) = entry.last_modified {
-                        if let Some(ims) = req_header.headers.get(http::header::IF_MODIFIED_SINCE) {
-                            if let Ok(ims_str) = ims.to_str() {
-                                if is_not_modified_since(ims_str, last_mod) {
-                                    let headers_vec = vec![
-                                        ("Last-Modified".to_string(), last_mod.clone()),
-                                        ("Age".to_string(), age_secs.to_string()),
-                                        ("X-Cache".to_string(), "HIT".to_string()),
-                                    ];
-                                    return Ok(PluginAction::ShortCircuit {
-                                        status: 304,
-                                        body: Bytes::new(),
-                                        headers: Some(headers_vec),
-                                        reason: Some(format!(
-                                            "命中响应缓存 (Last-Modified 条件验证 304, Key: {})",
-                                            cache_key
-                                        )),
-                                    });
+                        if let Some(ref last_mod) = entry.last_modified {
+                            if let Some(ims) =
+                                req_header.headers.get(http::header::IF_MODIFIED_SINCE)
+                            {
+                                if let Ok(ims_str) = ims.to_str() {
+                                    if is_not_modified_since(ims_str, last_mod) {
+                                        let headers_vec = vec![
+                                            ("Last-Modified".to_string(), last_mod.clone()),
+                                            ("Age".to_string(), age_secs.to_string()),
+                                            ("X-Cache".to_string(), "HIT".to_string()),
+                                        ];
+                                        return Ok(PluginAction::ShortCircuit {
+                                            status: 304,
+                                            body: Bytes::new(),
+                                            headers: Some(headers_vec),
+                                            reason: Some(format!(
+                                                "命中响应缓存 (Last-Modified 条件验证 304, Key: {})",
+                                                cache_key
+                                            )),
+                                        });
+                                    }
                                 }
                             }
                         }
+
+                        // 3.2 正常缓存命中返回(保留同名多值响应头，直接复用 Bytes 支持二进制数据)
+                        let mut headers_vec = entry.headers.clone();
+                        headers_vec.push(("Age".to_string(), age_secs.to_string()));
+                        headers_vec.push(("X-Cache".to_string(), "HIT".to_string()));
+
+                        return Ok(PluginAction::ShortCircuit {
+                            status: entry.status,
+                            body: entry.body.clone(),
+                            headers: Some(headers_vec),
+                            reason: Some(format!(
+                                "命中响应缓存 (Key: {}, Age: {}s)",
+                                cache_key, age_secs
+                            )),
+                        });
                     }
-
-                    // 3.2 正常缓存命中返回(保留同名多值响应头，直接复用 Bytes 支持二进制数据)
-                    let mut headers_vec = entry.headers.clone();
-                    headers_vec.push(("Age".to_string(), age_secs.to_string()));
-                    headers_vec.push(("X-Cache".to_string(), "HIT".to_string()));
-
-                    return Ok(PluginAction::ShortCircuit {
-                        status: entry.status,
-                        body: entry.body.clone(),
-                        headers: Some(headers_vec),
-                        reason: Some(format!(
-                            "命中响应缓存 (Key: {}, Age: {}s)",
-                            cache_key, age_secs
-                        )),
-                    });
                 }
             }
-        }
 
-        // 4. 未命中缓存，初始化待缓存元数据
-        let state = PendingCacheState {
-            cache_key,
-            status: 200,
-            headers: Vec::new(),
-            etag: None,
-            last_modified: None,
-            ttl: Duration::from_secs(self.default_ttl_secs),
-            collector: BodyBufferCollector::new(self.max_body_size),
-            has_auth_header,
-            skip: false,
-        };
-        ctx.set_state(state);
+            // 4. 未命中缓存，初始化待缓存元数据
+            let state = PendingCacheState {
+                cache_key,
+                status: 200,
+                headers: Vec::new(),
+                etag: None,
+                last_modified: None,
+                ttl: Duration::from_secs(self.default_ttl_secs),
+                collector: BodyBufferCollector::new(self.max_body_size),
+                has_auth_header,
+                skip: false,
+            };
+            ctx.set_state(state);
 
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
     }
 
-    async fn response_filter(
+    fn response_filter(
         &self,
         _session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         // 注入 X-Cache: MISS 响应头
         let _ = upstream_response.insert_header("X-Cache", "MISS");
@@ -454,7 +459,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         _session: &mut Session,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<PluginAction> {
         let Some(state) = ctx.get_state_mut::<PendingCacheState>() else {
             return Ok(PluginAction::Continue);

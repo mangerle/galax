@@ -204,7 +204,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
     let plugin = ResponseCachePlugin::new(config).unwrap();
 
     // 1. 未配置的 Vary 维度 (如 Vary: Accept-Language) 触发 Fail-Closed 拒绝缓存
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
     ctx.set_state(PendingCacheState {
         cache_key: "k1".to_string(),
         status: 200,
@@ -242,7 +242,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
     );
 
     // 2. 已覆盖的 Vary 维度 (Vary: x-user) 与空值 (Vary: ) 允许缓存
-    let mut ctx2 = GatewayCtx::default();
+    let mut ctx2 = PluginCtx::default();
     ctx2.set_state(PendingCacheState {
         cache_key: "k2".to_string(),
         status: 200,
@@ -292,7 +292,7 @@ fn test_auth_cache_isolation_without_vary() {
     };
     let plugin = ResponseCachePlugin::new(config).unwrap();
 
-    let mut ctx = GatewayCtx::default();
+    let mut ctx = PluginCtx::default();
     ctx.set_state(PendingCacheState {
         cache_key: "auth_key".to_string(),
         status: 200,

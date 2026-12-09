@@ -1,7 +1,8 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use bytes::Bytes;
 use http::HeaderMap;
 use pingora::proxy::Session;
@@ -77,7 +78,7 @@ pub struct TrafficMirrorConfig {
     pub strip_headers: Vec<String>,
 }
 
-/// 暂存在 GatewayCtx.protocol_state 中的镜像请求上下文。
+/// 暂存在 PluginCtx.protocol_state 中的镜像请求上下文。
 struct MirrorPendingState {
     permit: OwnedSemaphorePermit,
     timeout: Duration,
@@ -249,8 +250,6 @@ impl TrafficMirrorPlugin {
         });
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for TrafficMirrorPlugin {
     fn name(&self) -> &str {
         "TrafficMirror"
@@ -260,133 +259,134 @@ impl GatewayPlugin for TrafficMirrorPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        // 1. WebSocket 请求不镜像（握手后为双向流，单向镜像无意义）
-        if ctx.is_websocket {
-            return Ok(PluginAction::Continue);
-        }
-
-        // 2. 采样率控制
-        if self.sample_rate < 1.0 && rand::thread_rng().gen_range(0.0..1.0) >= self.sample_rate {
-            return Ok(PluginAction::Continue);
-        }
-
-        let req_header = session.req_header();
-        let method_str = req_header.method.as_str();
-        let method = match reqwest::Method::from_str(method_str) {
-            Ok(m) => m,
-            Err(_) => return Ok(PluginAction::Continue),
-        };
-
-        // 拼接路径与 Query
-        let path_and_query = req_header
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or_else(|| req_header.uri.path());
-        let target_url = self.build_target_url(path_and_query);
-
-        // 前置并发准入控制：在缓冲请求体之前申请 Semaphore 许可，过载时直接跳过镜像，
-        // 彻底避免为待丢弃的请求白白分配最大 1MB 请求体缓冲。
-        let permit = match self.semaphore.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                log::warn!("流量镜像并发任务达到上限, 跳过本次镜像请求: {}", target_url);
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            // 1. WebSocket 请求不镜像（握手后为双向流，单向镜像无意义）
+            if ctx.is_websocket {
                 return Ok(PluginAction::Continue);
             }
-        };
 
-        let headers = self.build_mirror_headers(&req_header.headers);
+            // 2. 采样率控制
+            if self.sample_rate < 1.0 && rand::thread_rng().gen_range(0.0..1.0) >= self.sample_rate
+            {
+                return Ok(PluginAction::Continue);
+            }
 
-        // 3. 判断是否需要镜像请求体
-        let has_potential_body = matches!(
-            req_header.method,
-            http::Method::POST | http::Method::PUT | http::Method::PATCH
-        );
-
-        if !self.mirror_body || !has_potential_body {
-            // 无 body 或不镜像 body：直接 spawn 异步发送
-            Self::spawn_send(
-                self.shutdown.clone(),
-                permit,
-                self.timeout,
-                method,
-                target_url,
-                headers,
-                None,
-            );
-        } else {
-            // 需要镜像 body：暂存上下文到 ctx，等待 request_body_filter_sync 收集数据
-            let state = MirrorPendingState {
-                permit,
-                timeout: self.timeout,
-                target_url,
-                method,
-                headers,
-                collector: BodyBufferCollector::new(self.body_limit),
-                shutdown: self.shutdown.clone(),
+            let req_header = session.req_header();
+            let method_str = req_header.method.as_str();
+            let method = match reqwest::Method::from_str(method_str) {
+                Ok(m) => m,
+                Err(_) => return Ok(PluginAction::Continue),
             };
-            ctx.set_state(state);
-        }
 
-        Ok(PluginAction::Continue)
-    }
+            // 拼接路径与 Query
+            let path_and_query = req_header
+                .uri
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or_else(|| req_header.uri.path());
+            let target_url = self.build_target_url(path_and_query);
 
-    fn is_sync_request_body_filter(&self) -> bool {
-        true
-    }
+            // 前置并发准入控制：在缓冲请求体之前申请 Semaphore 许可，过载时直接跳过镜像，
+            // 彻底避免为待丢弃的请求白白分配最大 1MB 请求体缓冲。
+            let permit = match self.semaphore.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    log::warn!("流量镜像并发任务达到上限, 跳过本次镜像请求: {}", target_url);
+                    return Ok(PluginAction::Continue);
+                }
+            };
 
-    fn request_body_filter_sync(
-        &self,
-        _session: &mut Session,
-        body: &mut Option<Bytes>,
-        end_of_stream: bool,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        let Some(state) = ctx.get_state_mut::<MirrorPendingState>() else {
-            return Ok(PluginAction::Continue);
-        };
+            let headers = self.build_mirror_headers(&req_header.headers);
 
-        match state.collector.tap_chunk(body.as_ref(), end_of_stream) {
-            BufferResult::Buffering => {}
-            BufferResult::Exceeded { current_len, limit } => {
-                log::warn!(
-                    "流量镜像请求体累计 [{}] 超出 body_limit [{} 字节], 放弃镜像该请求体",
-                    current_len,
-                    limit
+            // 3. 判断是否需要镜像请求体
+            let has_potential_body = matches!(
+                req_header.method,
+                http::Method::POST | http::Method::PUT | http::Method::PATCH
+            );
+
+            if !self.mirror_body || !has_potential_body {
+                // 无 body 或不镜像 body：直接 spawn 异步发送
+                Self::spawn_send(
+                    self.shutdown.clone(),
+                    permit,
+                    self.timeout,
+                    method,
+                    target_url,
+                    headers,
+                    None,
                 );
-                if end_of_stream && let Some(st) = ctx.take_state::<MirrorPendingState>() {
-                    Self::spawn_send(
-                        st.shutdown,
-                        st.permit,
-                        st.timeout,
-                        st.method,
-                        st.target_url,
-                        st.headers,
-                        None,
-                    );
-                }
+            } else {
+                // 需要镜像 body：暂存上下文到 ctx，等待 request_body_filter_sync 收集数据
+                let state = MirrorPendingState {
+                    permit,
+                    timeout: self.timeout,
+                    target_url,
+                    method,
+                    headers,
+                    collector: BodyBufferCollector::new(self.body_limit),
+                    shutdown: self.shutdown.clone(),
+                };
+                ctx.set_state(state);
             }
-            BufferResult::Completed(collected) => {
-                if let Some(st) = ctx.take_state::<MirrorPendingState>() {
-                    Self::spawn_send(
-                        st.shutdown,
-                        st.permit,
-                        st.timeout,
-                        st.method,
-                        st.target_url,
-                        st.headers,
-                        Some(collected),
-                    );
-                }
-            }
-        }
 
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
+    }
+
+    fn request_body_filter<'a>(
+        &'a self,
+        _session: &'a mut Session,
+        body: &'a mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            let Some(state) = ctx.get_state_mut::<MirrorPendingState>() else {
+                return Ok(PluginAction::Continue);
+            };
+
+            match state.collector.tap_chunk(body.as_ref(), end_of_stream) {
+                BufferResult::Buffering => {}
+                BufferResult::Exceeded { current_len, limit } => {
+                    log::warn!(
+                        "流量镜像请求体累计 [{}] 超出 body_limit [{} 字节], 放弃镜像该请求体",
+                        current_len,
+                        limit
+                    );
+                    if end_of_stream && let Some(st) = ctx.take_state::<MirrorPendingState>() {
+                        Self::spawn_send(
+                            st.shutdown,
+                            st.permit,
+                            st.timeout,
+                            st.method,
+                            st.target_url,
+                            st.headers,
+                            None,
+                        );
+                    }
+                }
+                BufferResult::Completed(collected) => {
+                    if let Some(st) = ctx.take_state::<MirrorPendingState>() {
+                        Self::spawn_send(
+                            st.shutdown,
+                            st.permit,
+                            st.timeout,
+                            st.method,
+                            st.target_url,
+                            st.headers,
+                            Some(collected),
+                        );
+                    }
+                }
+            }
+
+            Ok(PluginAction::Continue)
+        })())
     }
 }
 

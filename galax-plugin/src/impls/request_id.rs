@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use http::HeaderValue;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -6,8 +5,10 @@ use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 use std::str::FromStr;
 
 /// 支持的请求 ID 生成算法
@@ -53,8 +54,6 @@ impl RequestIdPlugin {
         })
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for RequestIdPlugin {
     fn name(&self) -> &str {
         "RequestId"
@@ -64,44 +63,46 @@ impl GatewayPlugin for RequestIdPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        _ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        // 1. 检查请求中是否已存在请求 ID（借用 &str 比对）
-        let existing_id = session
-            .req_header()
-            .headers
-            .get(&self.header_name)
-            .and_then(|v| v.to_str().ok());
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        _ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            // 1. 检查请求中是否已存在请求 ID（借用 &str 比对）
+            let existing_id = session
+                .req_header()
+                .headers
+                .get(&self.header_name)
+                .and_then(|v| v.to_str().ok());
 
-        let request_id = if let Some(id) = existing_id {
-            // 沿用上游或客户端传入的 ID，保障链路完整性
-            // 转换为所有权的 String，以便解开对 session 的不可变借用以注入头部
-            log::debug!("RequestId 插件：检测到已有请求 ID，沿用 [{}]", id);
-            id.to_string()
-        } else {
-            // 按配置算法生成全局唯一新 ID
-            let new_id = self.algorithm.generate();
-            log::debug!("RequestId 插件：生成新的请求 ID [{}]", new_id);
-            new_id
-        };
+            let request_id = if let Some(id) = existing_id {
+                // 沿用上游或客户端传入的 ID，保障链路完整性
+                // 转换为所有权的 String，以便解开对 session 的不可变借用以注入头部
+                log::debug!("RequestId 插件：检测到已有请求 ID，沿用 [{}]", id);
+                id.to_string()
+            } else {
+                // 按配置算法生成全局唯一新 ID
+                let new_id = self.algorithm.generate();
+                log::debug!("RequestId 插件：生成新的请求 ID [{}]", new_id);
+                new_id
+            };
 
-        // 2. 将请求 ID 注入请求头（确保上游服务始终能读取到 ID，直接使用 precompiled 的 header_name）
-        session
-            .req_header_mut()
-            .insert_header(self.header_name.clone(), request_id.as_str())
-            .map_err(|e| anyhow::anyhow!("RequestId 插件注入请求头失败: {:?}", e))?;
+            // 2. 将请求 ID 注入请求头（确保上游服务始终能读取到 ID，直接使用 precompiled 的 header_name）
+            session
+                .req_header_mut()
+                .insert_header(self.header_name.clone(), request_id.as_str())
+                .map_err(|e| anyhow::anyhow!("RequestId 插件注入请求头失败: {:?}", e))?;
 
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })())
     }
 
-    async fn response_filter(
+    fn response_filter(
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        _ctx: &mut GatewayCtx,
+        _ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         // 从请求头中读取 Request-ID(已由 request_filter 注入或沿用),
         // 注入到响应头供客户端关联日志与客服工单。

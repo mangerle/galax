@@ -4,7 +4,8 @@ use log::{debug, error};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 
-use galax_plugin::{GatewayCtx, GatewayPlugin, PluginAction};
+use crate::ProxyCtx;
+use galax_plugin::{GatewayPlugin, HookOutput, PluginAction};
 
 use super::handler;
 use super::timeout::{record_request, rewrite_path};
@@ -13,7 +14,7 @@ use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::metrics;
 
 pub(crate) fn record_plugin_short_circuit(
-    ctx: &GatewayCtx,
+    ctx: &ProxyCtx,
     session: &Session,
     plugin: &dyn GatewayPlugin,
     status: u16,
@@ -31,9 +32,9 @@ impl ProxyEngine {
     pub(crate) async fn handle_early_request_filter(
         &self,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        ctx.request_start = Some(Instant::now());
+        ctx.plugin.request_start = Some(Instant::now());
         metrics::ACTIVE_REQUESTS.inc();
 
         // 1. 仅当请求头已携带跟踪 ID 时记录，否则延后至实际消费（日志/错误追踪）时惰性生成
@@ -44,7 +45,7 @@ impl ProxyEngine {
             .or_else(|| session.req_header().headers.get("x-trace-id"))
             .and_then(|v| v.to_str().ok())
         {
-            ctx.set_request_id(req_id.to_string());
+            ctx.plugin.set_request_id(req_id.to_string());
         }
 
         // 2. 提取客户端真实 IP 地址（优先使用栈上 IpAddr，零堆分配）
@@ -53,7 +54,7 @@ impl ProxyEngine {
             .and_then(|addr| addr.as_inet())
             .map(|inet| inet.ip())
         {
-            ctx.set_client_ip_addr(ip);
+            ctx.plugin.set_client_ip_addr(ip);
         } else if let Some(raw_ip) = session
             .req_header()
             .headers
@@ -64,14 +65,14 @@ impl ProxyEngine {
             .filter(|s| !s.is_empty())
         {
             if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
-                ctx.set_client_ip_addr(ip);
+                ctx.plugin.set_client_ip_addr(ip);
             } else {
-                ctx.set_client_ip_raw(raw_ip.to_string());
+                ctx.plugin.set_client_ip_raw(raw_ip.to_string());
             }
         }
 
         let headers = &session.req_header().headers;
-        ctx.has_auth_credentials = headers.contains_key(http::header::AUTHORIZATION)
+        ctx.plugin.has_auth_credentials = headers.contains_key(http::header::AUTHORIZATION)
             || headers.contains_key(http::header::COOKIE);
         Ok(())
     }
@@ -79,7 +80,7 @@ impl ProxyEngine {
     pub(crate) async fn handle_request_filter(
         &self,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
         // 路径规范化防护 (SEC-1):
         // 遵循 RFC 3986 消除点段（/../、/./）与多重斜杠，防止路径遍历绕过路由匹配与鉴权插件。
@@ -179,7 +180,7 @@ impl ProxyEngine {
                 metrics::ROUTE_MATCH_FAILURES.inc();
                 let method = session.req_header().method.as_str();
                 record_request("unmatched", method, 404);
-                ctx.mark_short_circuit(
+                ctx.plugin.mark_short_circuit(
                     404,
                     Some("Router"),
                     Some(format!("未匹配到任何路由规则: {}", path)),
@@ -194,7 +195,8 @@ impl ProxyEngine {
             }
         };
         ctx.matched_route = Some(route.clone());
-        ctx.is_websocket = route.target.is_ws();
+        ctx.plugin.route_id = Some(route.id.clone());
+        ctx.plugin.is_websocket = route.target.is_ws();
 
         debug!(
             "请求已成功匹配到路由 [{}] (目标 URI: {})",
@@ -205,8 +207,8 @@ impl ProxyEngine {
         // 未声明的纯转发路由(绝大多数)零克隆。
         if route.strip_prefix.is_some() || route.strip_index.is_some() {
             // 改写前快照原始路径:签名类插件须基于客户端实际发送的路径验签,
-            // 否则 strip 路由上签名必验失败(见 GatewayCtx::original_path)。
-            ctx.original_path = Some(session.req_header().uri.path().to_string());
+            // 否则 strip 路由上签名必验失败(见 ProxyCtx::original_path)。
+            ctx.plugin.original_path = Some(session.req_header().uri.path().to_string());
             let uri = session.req_header().uri.clone();
             if let Some(new_path) = rewrite_path(uri.path(), route.strip_prefix, route.strip_index)
             {
@@ -235,13 +237,14 @@ impl ProxyEngine {
             }
         }
 
-        ctx.upstream_uri = if log::log_enabled!(target: "access", log::Level::Info) {
+        ctx.plugin.upstream_uri = if log::log_enabled!(target: "access", log::Level::Info) {
             Some(session.req_header().uri.to_string())
         } else {
             None
         };
 
         if let Some(plugins) = plugins {
+            ctx.plugin.plugin_names_header = Some(plugins.plugin_names_header.clone());
             ctx.plugins = Some(plugins);
             if self.run_request_plugins(session, ctx).await? {
                 return Ok(true);
@@ -257,11 +260,11 @@ impl ProxyEngine {
     async fn respond_invalid_uri(
         &self,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
         let err =
             GatewayErrorResponse::new_json(None, "Bad Request", "请求 URI 路径非法或无法规范化");
-        ctx.mark_short_circuit(
+        ctx.plugin.mark_short_circuit(
             400,
             Some("Router"),
             Some("请求 URI 路径非法或无法规范化".to_string()),
@@ -274,13 +277,19 @@ impl ProxyEngine {
     pub(crate) async fn run_request_plugins(
         &self,
         session: &mut Session,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
         let Some(pipeline) = ctx.plugins.clone() else {
             return Ok(false);
         };
-        for plugin in pipeline.request_filters.iter() {
-            match plugin.request_filter(session, ctx).await {
+        for entry in pipeline.request_filters.iter() {
+            let plugin = &entry.plugin;
+            ctx.plugin.set_active_slot(entry.slot);
+            let action = match plugin.request_filter(session, &mut ctx.plugin) {
+                HookOutput::Ready(res) => res,
+                HookOutput::Pending(fut) => fut.await,
+            };
+            match action {
                 Ok(PluginAction::Continue) => {}
                 Ok(PluginAction::ShortCircuit {
                     status,
@@ -288,11 +297,11 @@ impl ProxyEngine {
                     headers,
                     reason,
                 }) => {
-                    let client_ip = ctx.client_ip_str().into_owned();
+                    let client_ip = ctx.plugin.client_ip_str().into_owned();
                     let uri_str = session.req_header().uri.to_string();
                     let method = session.req_header().method.as_str();
                     let reason_str = reason.as_deref().unwrap_or("已触发短路拦截");
-                    let req_id = ctx.ensure_request_id().to_string();
+                    let req_id = ctx.plugin.ensure_request_id().to_string();
                     log::warn!(
                         "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
                         req_id,
@@ -304,7 +313,8 @@ impl ProxyEngine {
                         status,
                         reason_str
                     );
-                    ctx.mark_short_circuit(status, Some(plugin.name()), reason);
+                    ctx.plugin
+                        .mark_short_circuit(status, Some(plugin.name()), reason);
                     record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
                     let headers =
                         handler::select_handler(ctx).decorate_short_circuit_headers(headers);
@@ -312,7 +322,7 @@ impl ProxyEngine {
                     return Ok(true);
                 }
                 Err(e) => {
-                    let req_id = ctx.ensure_request_id().to_string();
+                    let req_id = ctx.plugin.ensure_request_id().to_string();
                     error!(
                         "[{}] 前置插件 [{}] 执行异常: {:?}",
                         req_id,
@@ -322,7 +332,7 @@ impl ProxyEngine {
                     let route_id = ctx.route_id();
                     let method = session.req_header().method.as_str();
                     record_request(route_id, method, 500);
-                    ctx.mark_short_circuit(
+                    ctx.plugin.mark_short_circuit(
                         500,
                         Some(plugin.name()),
                         Some(format!("插件执行异常: {:?}", e)),
@@ -345,9 +355,9 @@ impl ProxyEngine {
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        ctx.upstream_status = Some(upstream_response.status.as_u16());
+        ctx.plugin.upstream_status = Some(upstream_response.status.as_u16());
         handler::select_handler(ctx)
             .response_filter(session, upstream_response, ctx)
             .await
@@ -358,13 +368,13 @@ impl ProxyEngine {
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         handler::select_handler(ctx)
             .request_body_filter(session, body, end_of_stream, ctx)
             .await?;
         if end_of_stream {
-            ctx.upstream_start = Some(Instant::now());
+            ctx.plugin.upstream_start = Some(Instant::now());
         }
         Ok(())
     }
@@ -373,7 +383,7 @@ impl ProxyEngine {
         &self,
         session: &mut Session,
         upstream_request: &mut RequestHeader,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         handler::select_handler(ctx)
             .upstream_request_filter(session, upstream_request, ctx)
@@ -385,7 +395,7 @@ impl ProxyEngine {
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
-        ctx: &mut GatewayCtx,
+        ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<std::time::Duration>> {
         handler::select_handler(ctx).response_body_filter(self, session, body, end_of_stream, ctx)
     }

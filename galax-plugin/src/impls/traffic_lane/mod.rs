@@ -1,8 +1,9 @@
-use crate::context::GatewayCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginAction, PluginPhases};
-use async_trait::async_trait;
+use crate::context::PluginCtx;
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
+use galax_common::ServiceInstance;
 use galax_common::predicates::HeaderMatch;
-use galax_discovery::ServiceInstance;
 use pingora::proxy::Session;
 use rand::Rng;
 use serde::Deserialize;
@@ -259,8 +260,6 @@ impl TrafficLanePlugin {
         None
     }
 }
-
-#[async_trait]
 impl GatewayPlugin for TrafficLanePlugin {
     fn name(&self) -> &str {
         "TrafficLane"
@@ -270,84 +269,86 @@ impl GatewayPlugin for TrafficLanePlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::UPSTREAM_PEER_FILTER
     }
 
-    async fn request_filter(
-        &self,
-        session: &mut Session,
-        ctx: &mut GatewayCtx,
-    ) -> anyhow::Result<PluginAction> {
-        // 1. 判定目标泳道
-        let determined_lane = if let Some(existing) = self.extract_incoming_lane(session) {
-            existing
-        } else {
-            // 评估规则链（单次懒解析 Query/Cookie 供全规则复用）
-            let mut matched_lane = None;
-            let mut parsed = ParsedRequestContext::new();
-            for rule in &self.rules {
-                if rule.matches_with_ctx(session, &mut parsed) {
-                    matched_lane = Some(rule.target_lane.clone());
-                    break;
-                }
-            }
-            matched_lane
-                .or_else(|| self.default_lane.clone())
-                .unwrap_or_default()
-        };
-
-        // 2. 注入请求头与透传信息
-        if self.inject_headers && !determined_lane.is_empty() {
-            let req_header = session.req_header_mut();
-
-            // 注入自定义泳道头 (如 x-traffic-lane)，必须走 insert_header 同步 Pingora CaseMap
-            if let Ok(h_val) = http::HeaderValue::from_str(&determined_lane)
-                && let Err(e) = req_header.insert_header("x-traffic-lane", h_val)
-            {
-                log::warn!("TrafficLane 插件: 注入 x-traffic-lane 请求头失败: {:?}", e);
-            }
-
-            // 注入 W3C Baggage 标准头: baggage: lane=xxx (若已有 baggage 则先剔除旧 lane= 键，防止重复)
-            let new_baggage_item = format!("lane={}", determined_lane);
-            let combined_baggage = if let Some(old_val) = req_header
-                .headers
-                .get(http::header::HeaderName::from_static("baggage"))
-                .and_then(|v| v.to_str().ok())
-            {
-                let mut kept_items: Vec<&str> = old_val
-                    .split(',')
-                    .map(|s| s.trim())
-                    .filter(|item| {
-                        if let Some((k, _)) = item.split_once('=') {
-                            k.trim() != "lane"
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-                kept_items.push(&new_baggage_item);
-                kept_items.join(",")
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready({
+            // 1. 判定目标泳道
+            let determined_lane = if let Some(existing) = self.extract_incoming_lane(session) {
+                existing
             } else {
-                new_baggage_item
+                // 评估规则链（单次懒解析 Query/Cookie 供全规则复用）
+                let mut matched_lane = None;
+                let mut parsed = ParsedRequestContext::new();
+                for rule in &self.rules {
+                    if rule.matches_with_ctx(session, &mut parsed) {
+                        matched_lane = Some(rule.target_lane.clone());
+                        break;
+                    }
+                }
+                matched_lane
+                    .or_else(|| self.default_lane.clone())
+                    .unwrap_or_default()
             };
 
-            if let Ok(bag_val) = http::HeaderValue::from_str(&combined_baggage)
-                && let Err(e) = req_header.insert_header("baggage", bag_val)
-            {
-                log::warn!("TrafficLane 插件: 注入 baggage 请求头失败: {:?}", e);
+            // 2. 注入请求头与透传信息
+            if self.inject_headers && !determined_lane.is_empty() {
+                let req_header = session.req_header_mut();
+
+                // 注入自定义泳道头 (如 x-traffic-lane)，必须走 insert_header 同步 Pingora CaseMap
+                if let Ok(h_val) = http::HeaderValue::from_str(&determined_lane)
+                    && let Err(e) = req_header.insert_header("x-traffic-lane", h_val)
+                {
+                    log::warn!("TrafficLane 插件: 注入 x-traffic-lane 请求头失败: {:?}", e);
+                }
+
+                // 注入 W3C Baggage 标准头: baggage: lane=xxx (若已有 baggage 则先剔除旧 lane= 键，防止重复)
+                let new_baggage_item = format!("lane={}", determined_lane);
+                let combined_baggage = if let Some(old_val) = req_header
+                    .headers
+                    .get(http::header::HeaderName::from_static("baggage"))
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let mut kept_items: Vec<&str> = old_val
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|item| {
+                            if let Some((k, _)) = item.split_once('=') {
+                                k.trim() != "lane"
+                            } else {
+                                true
+                            }
+                        })
+                        .collect();
+                    kept_items.push(&new_baggage_item);
+                    kept_items.join(",")
+                } else {
+                    new_baggage_item
+                };
+
+                if let Ok(bag_val) = http::HeaderValue::from_str(&combined_baggage)
+                    && let Err(e) = req_header.insert_header("baggage", bag_val)
+                {
+                    log::warn!("TrafficLane 插件: 注入 baggage 请求头失败: {:?}", e);
+                }
             }
-        }
 
-        // 保存泳道状态
-        ctx.set_state(TrafficLaneState {
-            active_lane: determined_lane,
-        });
+            // 保存泳道状态
+            ctx.set_state(TrafficLaneState {
+                active_lane: determined_lane,
+            });
 
-        Ok(PluginAction::Continue)
+            Ok(PluginAction::Continue)
+        })
     }
 
-    async fn upstream_peer_filter(
+    fn upstream_peer_filter(
         &self,
         _session: &mut Session,
         instances: &mut Vec<Arc<ServiceInstance>>,
-        ctx: &mut GatewayCtx,
+        ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         let active_lane = ctx
             .get_state::<TrafficLaneState>()
