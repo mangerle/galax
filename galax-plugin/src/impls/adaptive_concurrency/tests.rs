@@ -159,3 +159,22 @@ fn test_adaptive_controller_cpu_load_shedding() {
     assert!(controller.try_acquire(RequestPriority::Medium).is_err());
     assert!(controller.try_acquire(RequestPriority::High).is_ok());
 }
+
+#[test]
+fn cpu_sampler_starts_and_stops_with_leases() {
+    let first = acquire_cpu_sampler().expect("CPU 采样器应能启动");
+    let second = acquire_cpu_sampler().expect("CPU 采样器应能复用");
+    assert!(CPU_SAMPLER.lock().handle.is_some());
+
+    drop(first);
+    assert!(
+        CPU_SAMPLER.lock().handle.is_some(),
+        "仍持有租约时不得停止采样器"
+    );
+
+    drop(second);
+    assert!(
+        CPU_SAMPLER.lock().handle.is_none(),
+        "最后一个租约释放后采样器必须退出并回收线程"
+    );
+}

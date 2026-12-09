@@ -12,26 +12,88 @@ use pingora::proxy::Session;
 use serde::Deserialize;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, LazyLock};
+use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 static GLOBAL_CPU_BITS: AtomicU32 = AtomicU32::new(0);
-static CPU_SAMPLER_INIT: Once = Once::new();
 
-/// 启动全局唯一的 CPU 采样后台线程（500ms 周期），避免多路由实例重复采样或在非 Tokio 线程 panic。
-fn ensure_global_cpu_sampler() {
-    CPU_SAMPLER_INIT.call_once(|| {
-        let _ = std::thread::Builder::new()
+/// 全局 CPU 采样器共享状态。
+#[derive(Default)]
+struct CpuSamplerState {
+    leases: usize,
+    stop: Option<Arc<AtomicBool>>,
+    thread: Option<Thread>,
+    handle: Option<JoinHandle<()>>,
+}
+
+static CPU_SAMPLER: LazyLock<parking_lot::Mutex<CpuSamplerState>> =
+    LazyLock::new(|| parking_lot::Mutex::new(CpuSamplerState::default()));
+
+/// CPU 采样器租约。最后一个租约释放时负责停止并回收后台线程。
+struct CpuSamplerLease {
+    active: bool,
+}
+
+impl Drop for CpuSamplerLease {
+    fn drop(&mut self) {
+        if self.active {
+            release_cpu_sampler();
+        }
+    }
+}
+
+fn run_cpu_sampler(stop: Arc<AtomicBool>) {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_cpu_usage();
+    GLOBAL_CPU_BITS.store(sys.global_cpu_usage().to_bits(), Ordering::Relaxed);
+    while !stop.load(Ordering::Acquire) {
+        std::thread::park_timeout(Duration::from_millis(500));
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        sys.refresh_cpu_usage();
+        GLOBAL_CPU_BITS.store(sys.global_cpu_usage().to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// 获取一个 CPU 采样器租约；首个租约负责启动线程。
+fn acquire_cpu_sampler() -> std::io::Result<CpuSamplerLease> {
+    let mut state = CPU_SAMPLER.lock();
+    if state.handle.is_none() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = stop.clone();
+        let handle = std::thread::Builder::new()
             .name("galax-cpu-sampler".to_string())
-            .spawn(|| {
-                let mut sys = sysinfo::System::new();
-                loop {
-                    std::thread::sleep(Duration::from_millis(500));
-                    sys.refresh_cpu_usage();
-                    GLOBAL_CPU_BITS.store(sys.global_cpu_usage().to_bits(), Ordering::Relaxed);
-                }
-            });
-    });
+            .spawn(move || run_cpu_sampler(stop_for_thread))?;
+        let thread = handle.thread().clone();
+        state.stop = Some(stop);
+        state.thread = Some(thread);
+        state.handle = Some(handle);
+    }
+    state.leases = state.leases.saturating_add(1);
+    Ok(CpuSamplerLease { active: true })
+}
+
+/// 释放一个 CPU 采样器租约；最后一个租约负责唤醒并回收线程。
+fn release_cpu_sampler() {
+    let sampler = {
+        let mut state = CPU_SAMPLER.lock();
+        state.leases = state.leases.saturating_sub(1);
+        if state.leases != 0 {
+            return;
+        }
+        let stop = state.stop.take();
+        let thread = state.thread.take();
+        let handle = state.handle.take();
+        stop.zip(thread).zip(handle)
+    };
+    if let Some(((stop, thread), handle)) = sampler {
+        stop.store(true, Ordering::Release);
+        thread.unpark();
+        let _ = handle.join();
+        GLOBAL_CPU_BITS.store(0, Ordering::Relaxed);
+    }
 }
 
 #[inline]
@@ -167,6 +229,8 @@ struct AdaptiveRuntimeConfig {
 pub struct AdaptiveConcurrencyPlugin {
     controller: Arc<AdaptiveController>,
     runtime: arc_swap::ArcSwap<AdaptiveRuntimeConfig>,
+    /// CPU 联动采样器租约；配置关闭 CPU 阈值时主动释放。
+    cpu_sampler: parking_lot::Mutex<Option<CpuSamplerLease>>,
 }
 
 fn validate_config_fields(
@@ -199,10 +263,11 @@ impl AdaptiveConcurrencyPlugin {
         };
 
         let controller = Arc::new(AdaptiveController::new(controller_cfg));
-
-        if config.cpu_threshold.is_some() {
-            ensure_global_cpu_sampler();
-        }
+        let cpu_sampler = if config.cpu_threshold.is_some() {
+            Some(acquire_cpu_sampler()?)
+        } else {
+            None
+        };
 
         let reject_json = serde_json::json!({
             "code": config.reject_status,
@@ -216,6 +281,7 @@ impl AdaptiveConcurrencyPlugin {
                 reject_status: config.reject_status,
                 reject_body: bytes::Bytes::from(reject_json.to_string()),
             })),
+            cpu_sampler: parking_lot::Mutex::new(cpu_sampler),
         })
     }
 
@@ -241,9 +307,13 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
         };
         let config: AdaptiveConcurrencyConfig = serde_json::from_value(val)?;
         let header_name = validate_config_fields(&config)?;
-        if config.cpu_threshold.is_some() {
-            ensure_global_cpu_sampler();
+        let mut sampler = self.cpu_sampler.lock();
+        if config.cpu_threshold.is_some() && sampler.is_none() {
+            *sampler = Some(acquire_cpu_sampler()?);
+        } else if config.cpu_threshold.is_none() {
+            *sampler = None;
         }
+        drop(sampler);
         self.controller.reconfigure(ControllerConfig {
             min_concurrency: config.min_concurrency,
             max_concurrency: config.max_concurrency,
