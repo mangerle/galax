@@ -177,6 +177,10 @@ async fn test_get_services_any_client_failure_returns_err() {
         format!("{err}").contains("n1"),
         "错误信息应指明失败的源 id,实际: {err}"
     );
+    assert!(matches!(
+        err.downcast_ref::<crate::DiscoveryError>(),
+        Some(crate::DiscoveryError::ServicesFailed { .. })
+    ));
 }
 
 #[tokio::test]
@@ -199,9 +203,12 @@ async fn test_composite_discovery_all_failure() {
     }) as Arc<dyn DiscoveryClient>;
 
     let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
-    let res = composite.get_instances("test").await;
-    assert!(res.is_err());
-    let err_msg = format!("{:?}", res.err().unwrap());
+    let err = composite
+        .get_instances("test")
+        .await
+        .expect_err("所有子源失败应返回聚合错误");
+    assert!(err.downcast_ref::<crate::DiscoveryError>().is_some());
+    let err_msg = format!("{err:?}");
     assert!(err_msg.contains("Static config error"));
     assert!(err_msg.contains("Nacos timeout"));
 }

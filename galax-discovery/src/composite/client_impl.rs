@@ -1,4 +1,5 @@
 use super::{CompositeDiscoveryClient, ServiceWatchEntry};
+use crate::DiscoveryError;
 use crate::ServiceInstance;
 use crate::client::{DiscoveryClient, InstanceSnapshot};
 use anyhow::Result;
@@ -78,22 +79,16 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     }
                 }
                 Err(e) => {
-                    log::warn!(
-                        "服务发现客户端 [id={}] 获取服务 [service={}] 实例失败: {:?}",
-                        client.client_id(),
-                        service_name,
-                        e
-                    );
-                    errors.push(format!("{}: {:?}", client.client_name(), e));
+                    errors.push(format!("{}: {e:#}", client.client_name()));
                 }
             }
         }
 
         if success_count == 0 {
-            return Err(anyhow::anyhow!(
-                "复合服务发现客户端获取服务实例全部失败: {}",
-                errors.join("; ")
-            ));
+            return Err(DiscoveryError::AllInstancesFailed {
+                details: errors.join("; "),
+            }
+            .into());
         }
         Ok(all_instances)
     }
@@ -109,20 +104,15 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             match outcome {
                 Ok(services) => all_services.extend(services),
                 Err(e) => {
-                    log::warn!(
-                        "服务发现客户端 [id={}] 获取服务列表失败: {:?}",
-                        client.client_id(),
-                        e
-                    );
-                    errors.push(format!("{}: {:?}", client.client_id(), e));
+                    errors.push(format!("{}: {e:#}", client.client_id()));
                 }
             }
         }
         if !errors.is_empty() {
-            return Err(anyhow::anyhow!(
-                "复合服务发现客户端获取服务列表部分失败,不返回不完整集合: {}",
-                errors.join("; ")
-            ));
+            return Err(DiscoveryError::ServicesFailed {
+                details: errors.join("; "),
+            }
+            .into());
         }
         Ok(all_services.into_iter().collect())
     }
