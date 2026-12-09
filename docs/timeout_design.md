@@ -9,7 +9,7 @@
 - **单一配置项**:用户只需理解「连接空闲超时」一个概念,无需区分 `idle_timeout` / `read_timeout` 等 Pingora 底层字段。
 - **协议感知**:同一配置值,网关内部按 HTTP / WebSocket 自动映射到正确的 Pingora 字段,避免 WS 连接因 `idle_timeout` 不生效而永不超时、或因 `read_timeout` 过短被误断。
 - **三级覆盖**:全局默认 → 路由级覆盖 → 内置兜底,满足「全局统一 + 个别路由特殊调优」的常见运维诉求。
-- **静态与动态分离**:全局超时属启动期配置(变更频率极低,需重启生效);路由级超时属动态配置(可热更新),二者职责清晰。
+- **基线可热更新**:全局超时作为 `gateway.yaml` 中的启动基线，由启动配置 watcher 触发热更新并原子重建路由 Peer 策略；路由级超时仍由动态配置独立覆盖。
 
 ---
 
@@ -34,8 +34,8 @@ graph TD
 
 | 优先级 | 配置位置 | 字段 | 生效范围 | 是否支持热更新 |
 | :--- | :--- | :--- | :--- | :--- |
-| 1(最高) | 动态配置 `gateway-dynamic.yaml` | `routes[].timeout` | 仅该路由 | ✅ 是 |
-| 2 | 静态配置 `gateway.yaml` | `timeout.idle` | 所有未配路由级超时的路由 | ❌ 否(需重启) |
+| 1(最高) | 动态配置 `gateway-dynamic.yaml` | `routes[].timeout` | 仅该路由 | 是 |
+| 2 | 启动基线 `gateway.yaml` | `timeout.idle` | 所有未配路由级超时的路由 | 是（通过启动配置 watcher） |
 | 3(兜底) | 代码内置常量 | — | HTTP 路由 30s,WS 路由 300s | — |
 
 > **单位**:路由级 `timeout` 与全局 `timeout.idle` 均为**秒**(YAML 中写整数)。网关内部统一转换为 `std::time::Duration`。
@@ -48,10 +48,10 @@ graph TD
 
 | 字段 | 语义 | 对 HTTP 生效 | 对 WS 生效 |
 | :--- | :--- | :--- | :--- |
-| `idle_timeout` | 连接池中空闲连接的清理超时(连接复用场景) | ✅ | ❌ |
-| `read_timeout` | 单次 socket 读操作的超时 | ✅ | ✅ |
-| `write_timeout` | 单次 socket 写操作的超时 | ✅ | ✅ |
-| `connection_timeout` | TCP 连接建立超时 | ✅ | ✅ |
+| `idle_timeout` | 连接池中空闲连接的清理超时(连接复用场景) | 是 | 否 |
+| `read_timeout` | 单次 socket 读操作的超时 | 是 | 是 |
+| `write_timeout` | 单次 socket 写操作的超时 | 是 | 是 |
+| `connection_timeout` | TCP 连接建立超时 | 是 | 是 |
 
 ### 3.1 为什么 WebSocket 不能用 `idle_timeout`
 
@@ -82,10 +82,10 @@ WebSocket 握手成功(上游返回 `101 Switching Protocols`)后,该 TCP 连接
 
 ## 4. 配置方式
 
-### 4.1 全局配置(静态,`gateway.yaml`)
+### 4.1 全局基线配置(`gateway.yaml`，支持热更新)
 
 ```yaml
-# 连接超时配置(启动期一次性读取,不支持热更新,修改后需重启)。
+# 连接超时基线配置(由 gateway.yaml watcher 热更新)。
 # 省略整个 timeout 段或 idle 字段时,回落到内置默认(HTTP 30s,WS 300s)。
 timeout:
   idle: 60  # 全局空闲超时 60 秒,作用于所有未配路由级超时的路由
@@ -174,6 +174,6 @@ routes:
 
 不能。WebSocket 升级后连接承载双向字节流,语义上无法被多个 HTTP 请求复用。Pingora 在 `was_upgraded()` 后自动将连接转为独占模式,Galax 遵循这一行为。
 
-### Q5:修改全局 `timeout.idle` 后为什么不生效?
+### Q5:修改全局 `timeout.idle` 后如何生效?
 
-全局超时属静态启动配置,**不支持热更新**,修改后需重启网关进程。若需要运行时调整,请使用路由级 `timeout`(动态配置,支持热更新)。
+全局超时由 `gateway.yaml` watcher 监听，修改保存后会重建路由 Peer 策略并原子替换运行时快照，无需重启网关进程。若还需要针对单条路由覆盖，请使用动态配置中的路由级 `timeout`。

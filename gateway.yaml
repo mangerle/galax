@@ -18,7 +18,8 @@ http:
 # 下游 TLS 终止(HTTPS 监听)配置。
 # 未配置此段或 enabled: false 时,不监听 HTTPS(向后兼容)。
 # 启用后,TLS listener 与明文 HTTP 共享同一个代理服务(路由树、插件链)。
-# 证书/私钥在启动期一次性加载,变更需重启;TLS 版本锁定 Mozilla Intermediate(1.2+1.3)。
+# 默认证书/私钥在启动期加载;dynamic 配置中的域名证书随快照热更新并按 SNI 生效。
+# TLS 版本锁定 Mozilla Intermediate(1.2+1.3)。
 # 详细设计见 docs/tls_design.md。
 #
 # cert 字段指向「完整证书链」PEM 文件:叶子证书在前 + 中间 CA 证书在后(根 CA 省略)。
@@ -52,12 +53,12 @@ pingora:
   # 与部署编排的终止宽限期对齐,缺省即用此值。
   grace_period_seconds: 30
 
-# 连接超时配置(启动期一次性读取,不支持热更新,修改后需重启)。
+# 连接超时基线配置(支持 gateway.yaml watcher 热更新,原子重建路由 Peer 策略)。
 # 作用于所有未配路由级 timeout 的路由;路由级 timeout 可覆盖此值。
 # 省略 idle 或整个 timeout 段时,回落到内置默认(HTTP 路由 30s,WebSocket 路由 300s)。
 # 详细说明见 docs/timeout_design.md。
 timeout:
-  idle: 60  # 全局空闲超时(秒)
+  idle: 60  # 全局空闲超时(秒),修改后无需重启网关
 
 # 日志子系统配置(启动期一次性读取,不支持热更新,修改后需重启)。
 # 所有字段均可省略,省略时回落到默认:stdout + full 格式 + info 级别。
