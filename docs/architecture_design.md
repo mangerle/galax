@@ -32,8 +32,8 @@ graph TD
     end
 
     subgraph 后台异步同步机制
-        DynamicRoute[DynamicRouteDiscoveryService] -->|5s 定时轮询服务列表| DiscoveryClient[CompositeDiscoveryClient]
-        DiscoveryClient -->|获取服务与实例变动| NacosRegistry[Nacos / Static 注册中心]
+        DynamicRoute[DynamicRouteDiscoveryService] -->|发现事件唤醒或 30s 兜底轮询| DiscoveryClient[CompositeDiscoveryClient]
+        DiscoveryClient -->|获取服务与实例变动| NacosRegistry[Nacos / DNS / Eureka / Static 注册中心]
         DynamicRoute -->|有变动时重构| NewState[重构 RouteRegistry + 插件缓存]
         NewState -->|ArcSwap 原子替换| Gateway
     end
@@ -47,13 +47,18 @@ graph TD
 
 | 模块名称 | 职责定位 | 核心技术 / 依赖 |
 | :--- | :--- | :--- |
-| **`galax`** | 网关的主启动程序入口。负责解析命令行参数、加载 YAML 配置文件，并初始化与引导 Pingora Server 运行时。 | `pingora::server`, `clap` |
-| **`galax-core`** | 网关核心运行时引擎。实现 Pingora 的 `ProxyHttp` 协议，驱动并串联网关内路由匹配、负载均衡、插件过滤器链、优雅停机与错误兜底处理。 | `pingora::proxy`, `async-trait` |
-| **`galax-config`** | 统一配置管理模块。负责定义网关的全局与细粒度 YAML 序列化结构，包括端口、路由规则、全局插件、负载均衡策略，并提供多源服务发现客户端的统一构建工厂。 | `serde`, `serde_yaml` |
-| **`galax-router`** | 路由匹配引擎。实现高性能路由定义与断言系统，基于前缀树算法完成请求路径的极速匹配，并支持内置的路径改写规则。 | `matchit` (Radix Tree) |
-| **`galax-discovery`**| 服务发现抽象层与客户端实现。定义服务实例通用结构及多源发现特征接口，目前提供静态文件源和 Nacos 动态发现源的集成与多源合并。 | `nacos-sdk`, `futures` |
-| **`galax-lb`** | 负载均衡组件。管理每个微服务专属的负载均衡策略容器，提供轮询、随机、加权轮询、加权随机、最少连接、P2c 等六种经典算法。 | `arc-swap`, `atomic` |
-| **`galax-plugin`** | 可扩展插件框架。定义了标准插件的生命周期钩子，通过编译期反射收集器机制彻底杜绝了手动硬编码注册表带来的维护成本。 | `inventory`, `serde_json` |
+| **`galax`** | 进程入口。负责加载启动配置、初始化日志、组装 Pingora Server 与各后台服务，不承载控制面业务循环。 | `pingora::server` |
+| **`galax-control`** | 控制面运行时。负责配置仓库事件、服务发现同步、健康检查、MCP 刷新与启动配置热更新。 | `ConfigStore`, `DiscoveryClient`, `JoinSet`, `CancellationToken` |
+| **`galax-core`** | 数据面运行时编排层。实现 Pingora `ProxyHttp`，编译运行时快照并驱动路由、插件、负载均衡、TLS、MCP 与错误处理。 | `pingora::proxy`, `ArcSwap` |
+| **`galax-config`** | 配置语义层与配置仓库实现，统一文件、MySQL、Nacos 的读写、校验、快照与通知契约。 | `serde`, `sqlx`, `nacos-sdk` |
+| **`galax-router`** | 路由匹配引擎。提供 Host 分桶、Radix Tree、谓词匹配、路径改写与增量重建。 | `matchit`, `regex` |
+| **`galax-discovery`** | 服务发现抽象与多源实现，通过 `watch` 通道聚合 Static、DNS、Nacos、Eureka 实例快照。 | `watch`, `reqwest`, `nacos-sdk` |
+| **`galax-lb`** | 服务级后端快照、选点与主被动健康状态，提供轮询、随机、加权、最少连接、P2C、一致性哈希等策略。 | `ArcSwap`, `pingora-load-balancing` |
+| **`galax-plugin-api`** | 稳定插件 SPI。定义插件 trait、阶段结果、错误策略、上下文、构建依赖、元数据与 Body 缓冲预算。 | `inventory`, `pingora` |
+| **`galax-plugin`** | 内置插件工厂与实现，包括安全、流量治理、转换、缓存、压缩、镜像等插件。 | `reqwest`, `jsonwebtoken`, `jsonschema` |
+| **`galax-mcp`** | MCP 协议层，包含 JSON-RPC、OpenAPI 工具生成、请求/响应转换、会话与传输模型。 | `rmcp`, `serde_json` |
+| **`galax-console-server`** | 嵌入式管理 API 与前端静态资源托管，通过 `ConfigStore` 原子修改配置。 | `axum`, `jsonwebtoken` |
+
 
 ---
 
