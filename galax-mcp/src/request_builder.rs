@@ -7,7 +7,24 @@
 use crate::McpCtx;
 use crate::tools::{McpRouteMetaInfo, ParamLocation};
 use bytes::Bytes;
+use galax_common::url_util::percent_decode_preserving_plus;
 use serde_json::Value;
+use thiserror::Error;
+
+/// MCP 工具参数构建请求时的领域错误。
+#[derive(Debug, Error)]
+pub enum RequestBuildError {
+    /// 路径参数在解码后形成非法路径段。
+    #[error("MCP 路径参数 [{parameter}] 非法: {reason}")]
+    InvalidPathParameter { parameter: String, reason: String },
+    /// JSON 请求体无法序列化。
+    #[error("序列化 MCP 请求体失败 [tool={tool}]: {source}")]
+    SerializeBody {
+        tool: String,
+        #[source]
+        source: serde_json::Error,
+    },
+}
 
 /// tools/call 参数到 HTTP 请求的转换器。
 pub struct RequestBuilder;
@@ -19,12 +36,12 @@ impl RequestBuilder {
     /// Body 组装为 JSON 请求体。每个参数仅在声明的位置出现一次,不跨位置污染。
     ///
     /// # Errors
-    /// 当组装的 JSON 请求体序列化失败时返回错误，防止向上游发送空请求体。
+    /// 当路径参数形成非法路径段，或 JSON 请求体序列化失败时返回领域错误。
     pub fn build(
         mcp_ctx: &mut McpCtx,
         tool: &McpRouteMetaInfo,
         arguments: &Value,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), RequestBuildError> {
         let mut path = tool.uri.clone();
         let mut query: Vec<String> = Vec::new();
         let mut headers: Vec<(String, String)> = tool.headers.clone();
@@ -36,11 +53,9 @@ impl RequestBuilder {
             };
             match pm.location {
                 ParamLocation::Path => {
-                    // 值做百分号编码,防 / ? # 破坏路径或路径穿越
-                    path = path.replace(
-                        &format!("{{{}}}", pm.name),
-                        &percent_encode(&value_to_str(val)),
-                    );
+                    let value = value_to_str(val);
+                    validate_path_parameter(&pm.name, &value)?;
+                    path = path.replace(&format!("{{{}}}", pm.name), &percent_encode(&value));
                 }
                 ParamLocation::Query => {
                     query.push(format!(
@@ -91,22 +106,21 @@ impl RequestBuilder {
                 Some(pm) => body_map.remove(&pm.name).unwrap_or(Value::Object(body_map)),
                 None => Value::Object(body_map),
             };
-            match serde_json::to_vec(&body_value) {
-                Ok(body_bytes) => {
-                    let bytes = Bytes::from(body_bytes);
-                    mcp_ctx.new_body_len = Some(bytes.len());
-                    mcp_ctx.rewritten_body = Some(bytes);
-                    // 自动注入 Content-Type: application/json (若无) (§4.1)
-                    if !headers
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                    {
-                        headers.push(("Content-Type".to_string(), "application/json".to_string()));
-                    }
+            let body_bytes = serde_json::to_vec(&body_value).map_err(|source| {
+                RequestBuildError::SerializeBody {
+                    tool: tool.tool_name.clone(),
+                    source,
                 }
-                Err(e) => {
-                    anyhow::bail!("序列化 MCP 请求体失败 [tool={}]: {e}", tool.tool_name);
-                }
+            })?;
+            let bytes = Bytes::from(body_bytes);
+            mcp_ctx.new_body_len = Some(bytes.len());
+            mcp_ctx.rewritten_body = Some(bytes);
+            // 自动注入 Content-Type: application/json (若无) (§4.1)
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                headers.push(("Content-Type".to_string(), "application/json".to_string()));
             }
         }
 
@@ -133,6 +147,36 @@ fn value_to_str(val: &Value) -> String {
         Value::Null => String::new(),
         _ => val.to_string(),
     }
+}
+
+/// 校验 MCP 路径参数不会形成路径分隔或点段穿越。
+fn validate_path_parameter(parameter: &str, raw_value: &str) -> Result<(), RequestBuildError> {
+    let mut decoded = raw_value.to_string();
+    // 覆盖常见的双重/三重编码输入，避免上游再次解码后形成 ../。
+    for _ in 0..3 {
+        let next = percent_decode_preserving_plus(&decoded);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+
+    let reason = if decoded == "." || decoded == ".." {
+        Some("解码后不得为当前目录或上级目录段")
+    } else if decoded.contains('/') || decoded.contains('\\') {
+        Some("路径参数不得包含路径分隔符")
+    } else if decoded.chars().any(char::is_control) {
+        Some("路径参数不得包含控制字符")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(RequestBuildError::InvalidPathParameter {
+            parameter: parameter.to_string(),
+            reason: reason.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// 百分号编码的 hex 大写字符表,按字节值索引(高 4 位 / 低 4 位各查一次)。
@@ -183,6 +227,34 @@ mod tests {
             required: false,
             raw_body: false,
         }
+    }
+
+    #[test]
+    fn path_param_rejects_dot_segments_after_repeated_decoding() {
+        let mapping = vec![pm("id", ParamLocation::Path)];
+        let tool = meta(http::Method::GET, "/items/{id}", mapping);
+
+        for value in ["..", "%2e%2e", "%252e%252e", ".%2e", "a/b", "a\\b"] {
+            let mut ctx = McpCtx::default();
+            let args = serde_json::json!({ "id": value });
+            let error =
+                RequestBuilder::build(&mut ctx, &tool, &args).expect_err("危险路径参数必须被拒绝");
+            assert!(
+                matches!(error, RequestBuildError::InvalidPathParameter { .. }),
+                "路径参数 [{value}] 应返回 InvalidPathParameter，实际: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_param_accepts_safe_segments() {
+        let mapping = vec![pm("id", ParamLocation::Path)];
+        let tool = meta(http::Method::GET, "/items/{id}", mapping);
+        let mut ctx = McpCtx::default();
+        let args = serde_json::json!({ "id": "order-123.v2" });
+
+        RequestBuilder::build(&mut ctx, &tool, &args).expect("安全路径参数应可构建");
+        assert_eq!(ctx.rewritten_uri.as_deref(), Some("/items/order-123.v2"));
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub use openapi::{
 pub use protocol::{
     EndpointMatch, McpCustomPath, SseEndpointMode, match_endpoint, match_endpoint_custom,
 };
+pub use request_builder::{RequestBuildError, RequestBuilder};
 pub use response_builder::ResponseBuilder;
 pub use service::{McpRegistry, McpServiceRuntime};
 pub use session::{MAX_SSE_SESSIONS, SessionRegistry, SseEvent};

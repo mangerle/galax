@@ -285,12 +285,17 @@ fn handle_tools_call(
         }
     }
 
-    if let Err(e) = crate::request_builder::RequestBuilder::build(mcp_ctx, tool, &arguments) {
-        return dispatch_error(
-            request,
-            error_code::INTERNAL_ERROR,
-            format!("构建上游请求失败: {e}"),
-        );
+    if let Err(error) = crate::request_builder::RequestBuilder::build(mcp_ctx, tool, &arguments) {
+        let (code, message) = match error {
+            crate::request_builder::RequestBuildError::InvalidPathParameter { .. } => {
+                (error_code::INVALID_PARAMS, format!("工具参数非法: {error}"))
+            }
+            crate::request_builder::RequestBuildError::SerializeBody { .. } => (
+                error_code::INTERNAL_ERROR,
+                format!("构建上游请求失败: {error}"),
+            ),
+        };
+        return dispatch_error(request, code, message);
     }
     DispatchOutcome::Forward
 }

@@ -192,6 +192,29 @@ fn dispatch_rejects_non_2_0_envelope() {
 }
 
 #[test]
+fn dispatch_tools_call_invalid_path_parameter_returns_invalid_params() {
+    let reg = make_registry();
+    let mut ctx = McpCtx::default();
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(RequestId::Integer(1)),
+        method: "tools/call".to_string(),
+        params: Some(json!({
+            "name": "getPetById",
+            "arguments": { "petId": ".." }
+        })),
+        has_id: true,
+    };
+
+    match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
+        DispatchOutcome::Error(err) => {
+            assert_eq!(err.error.code, error_code::INVALID_PARAMS);
+        }
+        _ => panic!("非法路径参数应返回 Invalid Params"),
+    }
+}
+
+#[test]
 fn dispatch_notification_tools_call_no_error_response() {
     let reg = make_registry();
     let mut ctx = McpCtx::default();
