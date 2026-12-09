@@ -138,6 +138,58 @@ impl PluginAction {
     }
 }
 
+/// 零克隆候选节点视图：在 `upstream_peer_filter` 阶段直接借用后端节点切片，
+/// 彻底消除每请求 `Vec<Arc<ServiceInstance>>` 克隆与 `HashSet` 重建开销。
+pub struct PeerCandidates<'a> {
+    items: Vec<(usize, &'a ServiceInstance)>,
+}
+
+impl<'a> PeerCandidates<'a> {
+    /// 由带原始下标的实例迭代器构造候选视图。
+    pub fn from_indexed<I>(iter: I) -> Self
+    where
+        I: IntoIterator<Item = (usize, &'a ServiceInstance)>,
+    {
+        Self {
+            items: iter.into_iter().collect(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &'a ServiceInstance> + '_ {
+        self.items.iter().map(|&(_, inst)| inst)
+    }
+
+    #[inline]
+    pub fn retain<F>(&mut self, mut predicate: F)
+    where
+        F: FnMut(&ServiceInstance) -> bool,
+    {
+        self.items.retain(|&(_, inst)| predicate(inst));
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// 提取过滤后保留的原始节点下标列表。
+    #[inline]
+    pub fn into_indices(self) -> Vec<usize> {
+        self.items.into_iter().map(|(idx, _)| idx).collect()
+    }
+}
+
 /// 统一的网关插件特征，提供与 Pingora 代理执行阶段对应的 7 个切面回调。
 ///
 /// `request_filter` 与 `request_body_filter` 采用 [`HookOutput`] 同步优先返回值；
@@ -181,11 +233,11 @@ pub trait GatewayPlugin: Send + Sync {
         HookOutput::Ready(Ok(PluginAction::Continue))
     }
 
-    /// 3. 上游节点过滤：在负载均衡选点前根据业务规则过滤候选物理实例列表。
+    /// 3. 上游节点过滤：在负载均衡选点前根据业务规则原地筛选候选节点视图。
     fn upstream_peer_filter(
         &self,
         _session: &mut Session,
-        _instances: &mut Vec<Arc<ServiceInstance>>,
+        _candidates: &mut PeerCandidates<'_>,
         _ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         Ok(())

@@ -1,6 +1,5 @@
 use crate::context::PluginCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases};
-use galax_common::ServiceInstance;
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PeerCandidates, PluginPhases};
 use pingora::proxy::Session;
 use rand::Rng;
 use serde::Deserialize;
@@ -69,10 +68,10 @@ impl GatewayPlugin for CanarySplitPlugin {
     fn upstream_peer_filter(
         &self,
         _session: &mut Session,
-        instances: &mut Vec<Arc<ServiceInstance>>,
+        candidates: &mut PeerCandidates<'_>,
         _ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
-        self.split(instances);
+        self.split(candidates);
         Ok(())
     }
 
@@ -88,14 +87,14 @@ impl CanarySplitPlugin {
     /// 与 core 因 has_upstream_peer_filter 的克隆叠加),0%/100% 短路路径
     /// 也一样克隆。先无分配扫描目标/基线节点计数,按计数决定是否 retain:
     /// retain 是原地操作,回退路径(原列表未被修改时)直接返回,无需备份。
-    fn split(&self, instances: &mut Vec<Arc<ServiceInstance>>) {
-        if instances.is_empty() {
+    fn split(&self, candidates: &mut PeerCandidates<'_>) {
+        if candidates.is_empty() {
             return;
         }
 
         let mut target_count = 0usize;
         let mut baseline_count = 0usize;
-        for inst in instances.iter() {
+        for inst in candidates.iter() {
             match inst.metadata.get(&self.meta_key) {
                 Some(v) if v.as_str() == self.meta_value => target_count += 1,
                 _ => baseline_count += 1,
@@ -106,7 +105,7 @@ impl CanarySplitPlugin {
         if self.weight <= 0.0 {
             // 0% 概率:保留主干老节点;全为目标节点时原列表不动(等价回退)
             if baseline_count > 0 {
-                instances.retain(|inst| {
+                candidates.retain(|inst| {
                     inst.metadata
                         .get(&self.meta_key)
                         .map(|v| v.as_str() != self.meta_value)
@@ -119,7 +118,7 @@ impl CanarySplitPlugin {
         if self.weight >= 100.0 {
             // 100% 概率:保留目标新节点;无目标节点时按 auto_fallback 处理
             if target_count > 0 {
-                instances.retain(|inst| {
+                candidates.retain(|inst| {
                     inst.metadata
                         .get(&self.meta_key)
                         .map(|v| v.as_str() == self.meta_value)
@@ -133,7 +132,7 @@ impl CanarySplitPlugin {
                 );
                 // 原列表未修改,直接保留(等价回退到全量)
             } else {
-                instances.clear();
+                candidates.clear();
             }
             return;
         }
@@ -144,7 +143,7 @@ impl CanarySplitPlugin {
         if rolled < self.weight {
             // 命中权重概率：尝试分流给目标灰度新节点
             if target_count > 0 {
-                instances.retain(|inst| {
+                candidates.retain(|inst| {
                     inst.metadata
                         .get(&self.meta_key)
                         .map(|v| v.as_str() == self.meta_value)
@@ -159,7 +158,7 @@ impl CanarySplitPlugin {
                     self.meta_value
                 );
                 if baseline_count > 0 {
-                    instances.retain(|inst| {
+                    candidates.retain(|inst| {
                         inst.metadata
                             .get(&self.meta_key)
                             .map(|v| v.as_str() != self.meta_value)
@@ -173,12 +172,12 @@ impl CanarySplitPlugin {
                     self.meta_key,
                     self.meta_value
                 );
-                instances.clear();
+                candidates.clear();
             }
         } else {
             // 未命中权重概率：分配给普通主干老节点
             if baseline_count > 0 {
-                instances.retain(|inst| {
+                candidates.retain(|inst| {
                     inst.metadata
                         .get(&self.meta_key)
                         .map(|v| v.as_str() != self.meta_value)
@@ -203,6 +202,7 @@ crate::register_plugin!(CanarySplitPlugin, "CanarySplit");
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_common::ServiceInstance;
     use std::collections::HashMap;
 
     #[test]
@@ -266,12 +266,15 @@ mod tests {
         // 陈旧测试修复:旧实现在此复制了一份 retain+backup 逻辑(而非调用
         // 被测的 split()),复制版缺少实现中「baseline_count>0 才 retain」
         // 的分支,被测代码与断言脱节。直接调用 split() 与被测实现对齐。
-        let mut instances = vec![inst1, inst2];
-        plugin.split(&mut instances);
+        let raw = [inst1, inst2];
+        let mut candidates =
+            PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
+        plugin.split(&mut candidates);
 
         // 0% 概率短路保留 1.0.0 老节点
-        assert_eq!(instances.len(), 1);
-        assert_eq!(instances[0].ip, "192.168.1.10");
+        let kept: Vec<_> = candidates.iter().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].ip, "192.168.1.10");
     }
 
     /// 回归:零克隆重构后各分支语义与原实现等价——0% 保留基线、100% 无目标
@@ -304,26 +307,32 @@ mod tests {
         };
 
         // 0%:保留基线节点(1.0.0 与无标签)
-        let mut pool = vec![inst("1", Some("1.0.0")), inst("2", Some("2.0.0"))];
+        let raw = [inst("1", Some("1.0.0")), inst("2", Some("2.0.0"))];
+        let mut pool = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
         plugin(0.0).split(&mut pool);
-        assert_eq!(pool.len(), 1);
-        assert_eq!(pool[0].instance_id, "1");
+        let kept: Vec<_> = pool.iter().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].instance_id, "1");
 
         // 0% 且全为目标标签:回退全量
-        let mut pool = vec![inst("2", Some("2.0.0"))];
+        let raw = [inst("2", Some("2.0.0"))];
+        let mut pool = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
         plugin(0.0).split(&mut pool);
         assert_eq!(pool.len(), 1, "全目标标签时 0% 应回退全量");
 
         // 100% 且无目标节点:降级回退全量
-        let mut pool = vec![inst("1", Some("1.0.0"))];
+        let raw = [inst("1", Some("1.0.0"))];
+        let mut pool = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
         plugin(100.0).split(&mut pool);
         assert_eq!(pool.len(), 1, "100% 无目标应降级回退");
 
         // 100% 且存在目标:保留目标
-        let mut pool = vec![inst("1", Some("1.0.0")), inst("2", Some("2.0.0"))];
+        let raw = [inst("1", Some("1.0.0")), inst("2", Some("2.0.0"))];
+        let mut pool = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
         plugin(100.0).split(&mut pool);
-        assert_eq!(pool.len(), 1);
-        assert_eq!(pool[0].instance_id, "2");
+        let kept: Vec<_> = pool.iter().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].instance_id, "2");
 
         // 100% 无目标且禁用自动降级:拒绝(清空)
         let no_fallback = CanarySplitPlugin::new(CanarySplitConfig {
@@ -333,12 +342,14 @@ mod tests {
             auto_fallback: false,
         })
         .unwrap();
-        let mut pool = vec![inst("1", Some("1.0.0"))];
+        let raw = [inst("1", Some("1.0.0"))];
+        let mut pool = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
         no_fallback.split(&mut pool);
         assert!(pool.is_empty(), "100% 无目标且禁用降级应清空");
 
         // 50%:无论命中与否,结果非空且只来自原池
-        let mut pool = vec![inst("1", Some("1.0.0")), inst("2", Some("2.0.0"))];
+        let raw = [inst("1", Some("1.0.0")), inst("2", Some("2.0.0"))];
+        let mut pool = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
         plugin(50.0).split(&mut pool);
         assert!(!pool.is_empty(), "50% 切流结果不得为空");
         assert!(

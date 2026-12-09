@@ -69,7 +69,8 @@ async fn test_cascading_fallback_logic() {
 
     let inst_staging = make_instance("inst-1", "10.0.0.1", "lane", Some("staging"));
     let inst_baseline = make_instance("inst-2", "10.0.0.2", "lane", None);
-    let mut instances = vec![inst_staging, inst_baseline];
+    let raw = [inst_staging, inst_baseline];
+    let mut candidates = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
 
     let (mut client, server) = tokio::io::duplex(1024);
     let stream: pingora::protocols::Stream = Box::new(server);
@@ -92,11 +93,12 @@ async fn test_cascading_fallback_logic() {
         .resolve()
         .await;
     plugin
-        .upstream_peer_filter(&mut session, &mut instances, &mut ctx)
+        .upstream_peer_filter(&mut session, &mut candidates, &mut ctx)
         .unwrap();
 
-    assert_eq!(instances.len(), 1);
-    assert_eq!(instances[0].ip, "10.0.0.1");
+    let kept: Vec<_> = candidates.iter().collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].ip, "10.0.0.1");
 }
 
 #[tokio::test]
@@ -205,7 +207,8 @@ async fn test_disable_auto_fallback_rejects_request() {
     .unwrap();
 
     let inst_other = make_instance("inst-1", "10.0.0.1", "color", Some("blue"));
-    let mut instances = vec![inst_other];
+    let raw = [inst_other];
+    let mut candidates = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
 
     let (mut client, server) = tokio::io::duplex(1024);
     let stream: pingora::protocols::Stream = Box::new(server);
@@ -226,8 +229,8 @@ async fn test_disable_auto_fallback_rejects_request() {
         .resolve()
         .await;
     plugin
-        .upstream_peer_filter(&mut session, &mut instances, &mut ctx)
+        .upstream_peer_filter(&mut session, &mut candidates, &mut ctx)
         .unwrap();
 
-    assert!(instances.is_empty());
+    assert!(candidates.is_empty());
 }

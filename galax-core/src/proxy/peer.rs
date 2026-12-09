@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -12,8 +11,8 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 use tokio::sync::Notify;
 
-use galax_common::{ServiceInstance, TimeoutConfig, UpstreamProtocol};
-use galax_lb::LbNode;
+use galax_common::{TimeoutConfig, UpstreamProtocol};
+use galax_plugin::PeerCandidates;
 use galax_router::{Route, UpstreamTarget};
 
 use super::ProxyCtx;
@@ -92,15 +91,17 @@ impl ProxyEngine {
 
         let (node, track_conns) = if has_peer_filter || has_failed_exclusions {
             let compiled = lb.healthy_nodes();
-            let mut instances: Vec<Arc<ServiceInstance>> = compiled
-                .nodes
-                .iter()
-                .filter(|n| {
-                    !has_failed_exclusions
-                        || !ctx.failed_instances.contains(&n.instance.instance_id)
-                })
-                .map(|n| n.instance.clone())
-                .collect();
+            let mut candidates = PeerCandidates::from_indexed(
+                compiled
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| {
+                        !has_failed_exclusions
+                            || !ctx.failed_instances.contains(&n.instance.instance_id)
+                    })
+                    .map(|(idx, n)| (idx, n.instance.as_ref())),
+            );
 
             if let Some(ref p) = pipeline {
                 for entry in p.upstream_peer_filters.iter() {
@@ -108,7 +109,7 @@ impl ProxyEngine {
                     if let Err(e) =
                         entry
                             .plugin
-                            .upstream_peer_filter(session, &mut instances, &mut ctx.plugin)
+                            .upstream_peer_filter(session, &mut candidates, &mut ctx.plugin)
                     {
                         error!(
                             "插件 [{}] 执行 upstream_peer_filter 失败: {:?}",
@@ -121,20 +122,14 @@ impl ProxyEngine {
                     }
                 }
             }
-            if instances.is_empty() {
+            if candidates.is_empty() {
                 return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
             }
-            let kept: HashSet<&str> = instances.iter().map(|i| i.instance_id.as_str()).collect();
-            let subset: Vec<Arc<LbNode>> = compiled
-                .nodes
-                .iter()
-                .filter(|n| kept.contains(n.instance.instance_id.as_str()))
-                .cloned()
-                .collect();
+            let indices = candidates.into_indices();
             let mut ip_buf = [0u8; 16];
             let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
             let picked = compiled
-                .choose_subset(&subset, hash_key)
+                .choose_by_indices(&indices, hash_key)
                 .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
             (picked, compiled.track_conns)
         } else {

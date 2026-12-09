@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,16 +16,57 @@ const MAX_WRR_SCHEDULE_LEN: usize = 4096;
 const BASE_VIRTUAL_NODES: usize = 160;
 const MAX_VIRTUAL_NODES_PER_INSTANCE: usize = 640;
 const MIN_VIRTUAL_NODES_PER_INSTANCE: usize = 16;
+const CURSOR_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct PaddedCursor(AtomicUsize);
+
+impl Default for PaddedCursor {
+    fn default() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+}
+
+/// 缓存行隔离的分片原子游标：不同工作线程固定命中不同 64 字节对齐分片，
+/// 彻底消除多核高并发下 `RoundRobin` / `WeightedRoundRobin` 的跨核缓存行乒乓。
+pub struct ShardedCursor {
+    shards: [PaddedCursor; CURSOR_SHARDS],
+}
+
+impl ShardedCursor {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| PaddedCursor::default()),
+        }
+    }
+
+    #[inline]
+    fn next(&self) -> usize {
+        static NEXT_THREAD_SLOT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static THREAD_SLOT: Cell<Option<usize>> = const { Cell::new(None) };
+        }
+        let slot = THREAD_SLOT.with(|cell| match cell.get() {
+            Some(s) => s,
+            None => {
+                let s = NEXT_THREAD_SLOT.fetch_add(1, Ordering::Relaxed) % CURSOR_SHARDS;
+                cell.set(Some(s));
+                s
+            }
+        });
+        self.shards[slot].0.fetch_add(1, Ordering::Relaxed)
+    }
+}
 
 /// 预编译负载均衡选择器（针对已构建节点列表的零分配热路径调度结构）。
 pub enum CompiledSelector {
     RoundRobin {
-        cursor: AtomicUsize,
+        cursor: ShardedCursor,
     },
     Random,
     WeightedRoundRobin {
         schedule: Box<[usize]>,
-        cursor: AtomicUsize,
+        cursor: ShardedCursor,
     },
     WeightedRandom {
         prefix_sums: Box<[u64]>,
@@ -75,7 +117,7 @@ impl CompiledBackendSet {
         }
         match &self.selector {
             CompiledSelector::RoundRobin { cursor } => {
-                let idx = cursor.fetch_add(1, Ordering::Relaxed) % self.nodes.len();
+                let idx = cursor.next() % self.nodes.len();
                 Some(self.nodes[idx].clone())
             }
             CompiledSelector::Random => {
@@ -87,7 +129,7 @@ impl CompiledBackendSet {
                     let idx = rand_usize(self.nodes.len());
                     return Some(self.nodes[idx].clone());
                 }
-                let step = cursor.fetch_add(1, Ordering::Relaxed) % schedule.len();
+                let step = cursor.next() % schedule.len();
                 Some(self.nodes[schedule[step]].clone())
             }
             CompiledSelector::WeightedRandom {
@@ -110,6 +152,21 @@ impl CompiledBackendSet {
         }
     }
 
+    /// 基于下标切片在当前后端快照中零克隆选点（消除 `Vec<Arc<LbNode>>` 与 `HashSet` 分配）。
+    pub fn choose_by_indices(&self, indices: &[usize], key: Option<&[u8]>) -> Option<Arc<LbNode>> {
+        if indices.is_empty() {
+            return None;
+        }
+        if indices.len() == 1 {
+            return self.nodes.get(indices[0]).cloned();
+        }
+        let sub_nodes: Vec<Arc<LbNode>> = indices
+            .iter()
+            .filter_map(|&idx| self.nodes.get(idx).cloned())
+            .collect();
+        self.choose_subset(&sub_nodes, key)
+    }
+
     /// 为插件/重试过滤后的子集按当前策略选择一个节点（零缓存、零指纹碰撞）。
     pub fn choose_subset(&self, subset: &[Arc<LbNode>], key: Option<&[u8]>) -> Option<Arc<LbNode>> {
         if subset.is_empty() {
@@ -124,11 +181,11 @@ impl CompiledBackendSet {
                 if matches!(self.policy, LbPolicy::WeightedRoundRobin) {
                     let schedule = build_wrr_schedule(subset);
                     if !schedule.is_empty() {
-                        let step = cursor.fetch_add(1, Ordering::Relaxed) % schedule.len();
+                        let step = cursor.next() % schedule.len();
                         return Some(subset[schedule[step]].clone());
                     }
                 }
-                let idx = cursor.fetch_add(1, Ordering::Relaxed) % subset.len();
+                let idx = cursor.next() % subset.len();
                 Some(subset[idx].clone())
             }
             CompiledSelector::Random => {
@@ -149,12 +206,12 @@ impl CompiledBackendSet {
 fn build_selector(nodes: &[Arc<LbNode>], policy: LbPolicy) -> CompiledSelector {
     match policy {
         LbPolicy::RoundRobin => CompiledSelector::RoundRobin {
-            cursor: AtomicUsize::new(0),
+            cursor: ShardedCursor::new(),
         },
         LbPolicy::Random => CompiledSelector::Random,
         LbPolicy::WeightedRoundRobin => CompiledSelector::WeightedRoundRobin {
             schedule: build_wrr_schedule(nodes).into_boxed_slice(),
-            cursor: AtomicUsize::new(0),
+            cursor: ShardedCursor::new(),
         },
         LbPolicy::WeightedRandom => {
             let (prefix_sums, total_weight) = build_prefix_sums(nodes);

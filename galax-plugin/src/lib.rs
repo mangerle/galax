@@ -18,6 +18,6 @@ pub use impls::{
 pub use meta::{PluginMeta, all_plugin_metas};
 
 pub use traits::{
-    CompiledPluginPipeline, GatewayPlugin, HookOutput, PluginAction, PluginCreator, PluginPhases,
-    SlottedPlugin,
+    CompiledPluginPipeline, GatewayPlugin, HookOutput, PeerCandidates, PluginAction, PluginCreator,
+    PluginPhases, SlottedPlugin,
 };

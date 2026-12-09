@@ -2,7 +2,7 @@ pub mod matchers;
 
 use crate::context::PluginCtx;
 use crate::traits::{
-    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PeerCandidates, PluginAction, PluginPhases,
 };
 use galax_common::ServiceInstance;
 use matchers::{ParsedRequestContext, RoutingRule};
@@ -252,43 +252,43 @@ impl GatewayPlugin for TrafficRoutingPlugin {
     fn upstream_peer_filter(
         &self,
         _session: &mut Session,
-        instances: &mut Vec<Arc<ServiceInstance>>,
+        candidates: &mut PeerCandidates<'_>,
         ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
         let active_tag = ctx
             .get_state::<TrafficRoutingState>()
             .map(|s| s.active_tag.as_str())
             .unwrap_or("");
-        let candidates = self.build_candidates(active_tag);
+        let candidates_chain = self.build_candidates(active_tag);
 
-        let matched_candidate = candidates.iter().find(|cand| {
+        let matched_candidate = candidates_chain.iter().find(|cand| {
             let is_baseline = cand.as_str() == "baseline" || cand.is_empty();
-            instances
+            candidates
                 .iter()
                 .any(|inst| instance_matches_tag(inst, &self.meta_key, cand, is_baseline))
         });
 
         if let Some(target) = matched_candidate {
             let is_baseline = target.as_str() == "baseline" || target.is_empty();
-            instances
+            candidates
                 .retain(|inst| instance_matches_tag(inst, &self.meta_key, target, is_baseline));
             log::debug!(
                 "TrafficRouting: 命中流量标签层级 [{}], 保留实例数: {}",
                 target,
-                instances.len()
+                candidates.len()
             );
         } else if self.auto_fallback {
             log::warn!(
                 "TrafficRouting: 候选链 {:?} 均无匹配节点, 自动降级回退到全量健康实例 (数量: {})",
-                candidates,
-                instances.len()
+                candidates_chain,
+                candidates.len()
             );
         } else {
             log::warn!(
                 "TrafficRouting: 候选链 {:?} 均无匹配节点且禁用自动降级, 请求拒绝",
-                candidates
+                candidates_chain
             );
-            instances.clear();
+            candidates.clear();
         }
 
         Ok(())
