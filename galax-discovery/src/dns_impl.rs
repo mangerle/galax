@@ -1,6 +1,6 @@
 use crate::ServiceInstance;
-use crate::client::{DiscoveryCallback, DiscoveryClient, InstanceSnapshot, SubscriptionToken};
-use crate::hub::SubscriptionHub;
+use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::hub::WatchHub;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -27,8 +28,8 @@ pub struct DnsDiscoveryClient {
     domain: String,
     /// 共享实例缓存:后台任务写,get_instances 读
     instances: Arc<ArcSwap<Vec<ServiceInstance>>>,
-    /// 共享订阅管理中心
-    hub: Arc<SubscriptionHub>,
+    /// 共享 watch 通道管理中心
+    hub: Arc<WatchHub>,
     /// 后台解析任务优雅停机令牌
     shutdown_token: CancellationToken,
     /// 后台解析任务句柄:dispose 或 Drop 时 abort
@@ -59,7 +60,7 @@ impl DnsDiscoveryClient {
         ip_version: IpVersion,
     ) -> Self {
         let instances = Arc::new(ArcSwap::from_pointee(Vec::new()));
-        let hub = Arc::new(SubscriptionHub::new());
+        let hub = Arc::new(WatchHub::new());
         let shutdown_token = CancellationToken::new();
 
         // 初始解析(port None 时 resolve_domain 内部用 0 做 lookup 端口)
@@ -121,9 +122,14 @@ impl DnsDiscoveryClient {
                             break;
                         }
                     }
-                    match Self::resolve_domain(&task_domain, &task_service, port, task_ip_version)
-                        .await
-                    {
+                    let resolve_res = tokio::select! {
+                        res = Self::resolve_domain(&task_domain, &task_service, port, task_ip_version) => res,
+                        _ = task_shutdown.cancelled() => {
+                            log::debug!("DNS 源 [id={}] 收到停机信号，中断在途解析", task_id);
+                            break;
+                        }
+                    };
+                    match resolve_res {
                         Ok(new_insts) => {
                             let old_insts = task_instances.load_full();
                             let old_ids: HashSet<&str> =
@@ -145,7 +151,7 @@ impl DnsDiscoveryClient {
                                     .map(Arc::new)
                                     .collect::<Vec<_>>()
                                     .into();
-                                task_hub.notify_service(&task_service, &snapshot);
+                                task_hub.publish(&task_service, snapshot);
                             }
                             if one_shot {
                                 return; // 一次性重试成功,退出
@@ -300,17 +306,7 @@ impl DiscoveryClient for DnsDiscoveryClient {
         service_name == self.service_name
     }
 
-    async fn subscribe(
-        &self,
-        service_name: &str,
-        callback: DiscoveryCallback,
-    ) -> Result<SubscriptionToken> {
-        // 本源只服务一个 service_name(DNS 域名与服务名一一对应,get_instances/
-        // get_services 均按此守卫):其他服务名的订阅必须拒绝,否则后台任务
-        // 通知路径会把这些订阅者的回调也广播上本域名的实例(跨服务实例污染,
-        // 见后台任务的通知收集逻辑)——composite 对每个子客户端都注册每个
-        // 被引用服务的订阅,不设防会把「order」的订阅注册到「my-api」的
-        // DNS 源上,域名 IP 变更时 order 的 LB 池混入 my-api 的实例。
+    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
         if service_name != self.service_name {
             return Err(anyhow::anyhow!(
                 "DNS 源 [id={}] 仅服务 [service={}],拒绝服务名 [{}] 的订阅",
@@ -319,19 +315,21 @@ impl DiscoveryClient for DnsDiscoveryClient {
                 service_name
             ));
         }
-        Ok(self.hub.subscribe(service_name, callback))
-    }
-
-    async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
-        self.hub.unsubscribe(service_name, token);
-        Ok(())
+        let initial: InstanceSnapshot = self
+            .instances
+            .load_full()
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect::<Vec<_>>()
+            .into();
+        Ok(self.hub.watch(service_name, initial))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::Mutex;
 
     #[tokio::test]
     async fn client_name_and_id() {
@@ -434,10 +432,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribe_rejects_foreign_service_name() {
-        // 回归:跨服务实例污染——本源只服务自身 service_name,composite 对每个
-        // 子客户端注册每个被引用服务的订阅;不设防时「order」的订阅会登记在
-        // 「my-api」的 DNS 源上,域名 IP 变更会把 my-api 实例广播给 order 的 LB。
+    async fn watch_service_rejects_foreign_service_name() {
         let client = DnsDiscoveryClient::new(
             "d1".to_string(),
             "my-api".to_string(),
@@ -448,7 +443,7 @@ mod tests {
         )
         .await;
         let err = client
-            .subscribe("order", Arc::new(|_| {}))
+            .watch_service("order")
             .await
             .expect_err("非本源服务的订阅必须拒绝");
         assert!(
@@ -458,7 +453,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribe_and_unsubscribe() {
+    async fn watch_service_returns_initial_snapshot() {
         let client = DnsDiscoveryClient::new(
             "d1".to_string(),
             "my-api".to_string(),
@@ -468,23 +463,8 @@ mod tests {
             IpVersion::Ipv4,
         )
         .await;
-        let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
-        let received_clone = received.clone();
-        let token = client
-            .subscribe(
-                "my-api",
-                Arc::new(move |insts| {
-                    received_clone
-                        .lock()
-                        .push(insts.iter().map(|i| (**i).clone()).collect());
-                }),
-            )
-            .await
-            .unwrap();
-
-        client.unsubscribe("my-api", &token).await.unwrap();
-        // 幂等:重复 unsubscribe 不报错
-        client.unsubscribe("my-api", &token).await.unwrap();
+        let rx = client.watch_service("my-api").await.unwrap();
+        assert!(!rx.borrow().is_empty());
     }
 
     #[tokio::test]

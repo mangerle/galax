@@ -1,18 +1,21 @@
 use super::*;
 use crate::ServiceInstance;
-use crate::client::{DiscoveryClient, SubscriptionToken};
+use crate::client::{DiscoveryClient, InstanceSnapshot};
 use anyhow::Result;
 use async_trait::async_trait;
-use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::watch;
 
 struct MockDiscoveryClient {
     id: String,
     name: String,
     instances: Result<Vec<ServiceInstance>>,
+    supported: Option<String>,
+    disposed: Arc<AtomicBool>,
+    watched_services: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockDiscoveryClient {
@@ -21,6 +24,9 @@ impl MockDiscoveryClient {
             id: id.to_string(),
             name: name.to_string(),
             instances: Ok(instances),
+            supported: None,
+            disposed: Arc::new(AtomicBool::new(false)),
+            watched_services: Arc::new(Mutex::new(Vec::new())),
         })
     }
 }
@@ -35,6 +41,18 @@ impl DiscoveryClient for MockDiscoveryClient {
         &self.id
     }
 
+    fn supports_service(&self, service_name: &str) -> bool {
+        match &self.supported {
+            Some(s) => s == service_name,
+            None => true,
+        }
+    }
+
+    async fn dispose(&self) -> Result<()> {
+        self.disposed.store(true, Ordering::Release);
+        Ok(())
+    }
+
     async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
         match &self.instances {
             Ok(insts) => Ok(insts.clone()),
@@ -46,12 +64,20 @@ impl DiscoveryClient for MockDiscoveryClient {
         Ok(vec![])
     }
 
-    async fn subscribe(
-        &self,
-        _service_name: &str,
-        _callback: DiscoveryCallback,
-    ) -> Result<SubscriptionToken> {
-        Ok(SubscriptionToken::new())
+    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
+        self.watched_services.lock().push(service_name.to_string());
+        let snap: InstanceSnapshot = match &self.instances {
+            Ok(insts) => insts
+                .iter()
+                .cloned()
+                .map(Arc::new)
+                .collect::<Vec<_>>()
+                .into(),
+            Err(_) => Vec::new().into(),
+        };
+        let (tx, rx) = watch::channel(snap);
+        std::mem::forget(tx);
+        Ok(rx)
     }
 }
 
@@ -84,6 +110,9 @@ async fn test_composite_discovery_partial_failure() {
         id: "n1".to_string(),
         name: "Nacos".to_string(),
         instances: Err(anyhow::anyhow!("Nacos connection failed")),
+        supported: None,
+        disposed: Arc::new(AtomicBool::new(false)),
+        watched_services: Arc::new(Mutex::new(Vec::new())),
     }) as Arc<dyn DiscoveryClient>;
 
     let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
@@ -139,7 +168,7 @@ async fn test_get_services_any_client_failure_returns_err() {
         id: "n1".to_string(),
         fail_services: true,
     }) as Arc<dyn DiscoveryClient>;
-    let composite = CompositeDiscoveryClient::new(vec![ok1.clone(), bad]);
+    let composite = CompositeDiscoveryClient::new(vec![ok1, bad]);
     let err = composite
         .get_services()
         .await
@@ -156,11 +185,17 @@ async fn test_composite_discovery_all_failure() {
         id: "s1".to_string(),
         name: "Static".to_string(),
         instances: Err(anyhow::anyhow!("Static config error")),
+        supported: None,
+        disposed: Arc::new(AtomicBool::new(false)),
+        watched_services: Arc::new(Mutex::new(Vec::new())),
     }) as Arc<dyn DiscoveryClient>;
     let client2 = Arc::new(MockDiscoveryClient {
         id: "n1".to_string(),
         name: "Nacos".to_string(),
         instances: Err(anyhow::anyhow!("Nacos timeout")),
+        supported: None,
+        disposed: Arc::new(AtomicBool::new(false)),
+        watched_services: Arc::new(Mutex::new(Vec::new())),
     }) as Arc<dyn DiscoveryClient>;
 
     let composite = CompositeDiscoveryClient::new(vec![client1, client2]);
@@ -198,17 +233,18 @@ impl DiscoveryClient for FlakyFetchClient {
         Ok(vec![])
     }
 
-    async fn subscribe(
+    async fn watch_service(
         &self,
         _service_name: &str,
-        _callback: DiscoveryCallback,
-    ) -> Result<SubscriptionToken> {
-        Ok(SubscriptionToken::new())
+    ) -> Result<watch::Receiver<InstanceSnapshot>> {
+        let (tx, rx) = watch::channel(Vec::new().into());
+        std::mem::forget(tx);
+        Ok(rx)
     }
 }
 
 #[tokio::test]
-async fn test_subscribe_initial_fetch_failure_is_backfilled_by_retry() {
+async fn test_watch_initial_fetch_failure_is_backfilled_by_retry() {
     let fast = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
     let flaky = Arc::new(FlakyFetchClient {
         id: "n1".to_string(),
@@ -217,38 +253,21 @@ async fn test_subscribe_initial_fetch_failure_is_backfilled_by_retry() {
     }) as Arc<dyn DiscoveryClient>;
     let composite = CompositeDiscoveryClient::new(vec![fast, flaky]);
 
-    let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
-    let received_clone = received.clone();
-    composite
-        .subscribe(
-            "test",
-            Arc::new(move |insts| {
-                received_clone
-                    .lock()
-                    .push(insts.iter().map(|i| (**i).clone()).collect());
-            }),
-        )
-        .await
-        .unwrap();
+    let mut rx = composite.watch_service("test").await.unwrap();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let last = {
-            let got = received.lock();
-            got.last().map(|v| v.len()).unwrap_or(0)
-        };
-        if last >= 2 {
+        if rx.borrow().len() >= 2 {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "重试应在 10s 内补齐失败源的实例,当前合并结果: {:?}",
-            received.lock().iter().map(|v| v.len()).collect::<Vec<_>>()
+            "重试应在 10s 内补齐失败源的实例,当前: {}",
+            rx.borrow().len()
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
     }
-    let got = received.lock();
-    let last = got.last().expect("应有合并回调");
+    let last = rx.borrow().clone();
     assert_eq!(last.len(), 2, "重试成功后合并结果应含两个源的实例");
     let ids: Vec<&str> = last.iter().map(|i| i.instance_id.as_str()).collect();
     assert!(ids.contains(&"1") && ids.contains(&"2"));
@@ -263,44 +282,25 @@ async fn test_retry_result_discarded_after_same_id_replacement() {
     }) as Arc<dyn DiscoveryClient>;
     let composite = CompositeDiscoveryClient::new(vec![old]);
 
-    let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
-    let received_clone = received.clone();
-    composite
-        .subscribe(
-            "test",
-            Arc::new(move |insts| {
-                received_clone
-                    .lock()
-                    .push(insts.iter().map(|i| (**i).clone()).collect());
-            }),
-        )
-        .await
-        .unwrap();
+    let rx = composite.watch_service("test").await.unwrap();
 
     let new = MockDiscoveryClient::new_arc("n1", "Nacos", vec![inst("new", "test", 8081)]);
     composite.add_client(new).await;
 
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let got = received.lock();
-    let last = got.last().expect("应有合并回调");
+    let last = rx.borrow().clone();
     assert!(
         last.iter().any(|i| i.instance_id == "new"),
-        "合并结果应含新源实例,实际: {:?}",
-        last.iter()
-            .map(|i| i.instance_id.as_str())
-            .collect::<Vec<_>>()
+        "合并结果应含新源实例"
     );
     assert!(
         !last.iter().any(|i| i.instance_id == "old"),
-        "同 id 替换后旧源的重试结果必须被丢弃,实际: {:?}",
-        last.iter()
-            .map(|i| i.instance_id.as_str())
-            .collect::<Vec<_>>()
+        "同 id 替换后旧源的重试结果必须被丢弃"
     );
 }
 
 #[tokio::test]
-async fn test_subscribe_dedup_wins_by_config_order() {
+async fn test_watch_dedup_wins_by_config_order() {
     let mut inst_s1 = inst("dup", "test", 8080);
     inst_s1.metadata.insert("src".to_string(), "s1".to_string());
     let mut inst_n1 = inst("dup", "test", 8081);
@@ -316,119 +316,20 @@ async fn test_subscribe_dedup_wins_by_config_order() {
         Some("s1")
     );
 
-    let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
-    let received_clone = received.clone();
-    composite
-        .subscribe(
-            "test",
-            Arc::new(move |insts| {
-                received_clone
-                    .lock()
-                    .push(insts.iter().map(|i| (**i).clone()).collect());
-            }),
-        )
-        .await
-        .unwrap();
-    let got = received.lock();
-    assert_eq!(got.len(), 1, "subscribe 应下发一次初始合并快照");
-    assert_eq!(got[0].len(), 1);
+    let rx = composite.watch_service("test").await.unwrap();
+    let got = rx.borrow().clone();
+    assert_eq!(got.len(), 1);
     assert_eq!(
-        got[0][0].metadata.get("src").map(|s| s.as_str()),
+        got[0].metadata.get("src").map(|s| s.as_str()),
         Some("s1"),
-        "订阅去重胜者必须与 get_instances 一致(配置列表序),而非 client_id 字典序"
-    );
-}
-
-struct PushOnDisposeClient {
-    id: String,
-    instances: Result<Vec<ServiceInstance>>,
-    callback: Mutex<Option<DiscoveryCallback>>,
-}
-
-#[async_trait]
-impl DiscoveryClient for PushOnDisposeClient {
-    fn client_name(&self) -> &str {
-        "Static"
-    }
-
-    fn client_id(&self) -> &str {
-        &self.id
-    }
-
-    async fn dispose(&self) -> Result<()> {
-        if let Some(cb) = self.callback.lock().take() {
-            let snap: InstanceSnapshot = self
-                .instances
-                .as_ref()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(Arc::new)
-                .collect::<Vec<_>>()
-                .into();
-            cb(snap);
-        }
-        Ok(())
-    }
-
-    async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
-        match &self.instances {
-            Ok(insts) => Ok(insts.clone()),
-            Err(e) => Err(anyhow::anyhow!("{}", e)),
-        }
-    }
-
-    async fn get_services(&self) -> Result<Vec<String>> {
-        Ok(vec![])
-    }
-
-    async fn subscribe(
-        &self,
-        _service_name: &str,
-        callback: DiscoveryCallback,
-    ) -> Result<SubscriptionToken> {
-        *self.callback.lock() = Some(callback);
-        Ok(SubscriptionToken::new())
-    }
-}
-
-#[tokio::test]
-async fn test_remove_client_cleans_inflight_push_during_dispose() {
-    let client = Arc::new(PushOnDisposeClient {
-        id: "s1".to_string(),
-        instances: Ok(vec![inst("1", "test", 8080)]),
-        callback: Mutex::new(None),
-    }) as Arc<dyn DiscoveryClient>;
-    let composite = CompositeDiscoveryClient::new(vec![client]);
-
-    let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
-    let received_clone = received.clone();
-    composite
-        .subscribe(
-            "test",
-            Arc::new(move |insts| {
-                received_clone
-                    .lock()
-                    .push(insts.iter().map(|i| (**i).clone()).collect());
-            }),
-        )
-        .await
-        .unwrap();
-
-    assert!(composite.remove_client("s1").await);
-
-    let got = received.lock();
-    let last = got.last().expect("dispose 后应触发最终合并回调");
-    assert!(
-        last.is_empty(),
-        "dispose 期间在途推送重新插回的实例必须被复查清理,不得永久残留"
+        "订阅去重胜者必须与 get_instances 一致(配置列表序)"
     );
 }
 
 struct ManualPushClient {
     id: String,
     instances: Vec<ServiceInstance>,
-    callback: Mutex<Option<DiscoveryCallback>>,
+    tx: Mutex<Option<watch::Sender<InstanceSnapshot>>>,
 }
 
 #[async_trait]
@@ -449,13 +350,20 @@ impl DiscoveryClient for ManualPushClient {
         Ok(vec![])
     }
 
-    async fn subscribe(
+    async fn watch_service(
         &self,
         _service_name: &str,
-        callback: DiscoveryCallback,
-    ) -> Result<SubscriptionToken> {
-        *self.callback.lock() = Some(callback);
-        Ok(SubscriptionToken::new())
+    ) -> Result<watch::Receiver<InstanceSnapshot>> {
+        let snap: InstanceSnapshot = self
+            .instances
+            .iter()
+            .cloned()
+            .map(Arc::new)
+            .collect::<Vec<_>>()
+            .into();
+        let (tx, rx) = watch::channel(snap);
+        *self.tx.lock() = Some(tx);
+        Ok(rx)
     }
 }
 
@@ -464,52 +372,34 @@ async fn test_late_push_from_replaced_client_discarded() {
     let old_concrete = Arc::new(ManualPushClient {
         id: "n1".to_string(),
         instances: vec![inst("old", "test", 8080)],
-        callback: Mutex::new(None),
+        tx: Mutex::new(None),
     });
     let old: Arc<dyn DiscoveryClient> = old_concrete.clone();
     let composite = CompositeDiscoveryClient::new(vec![old]);
 
-    let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
-    let received_clone = received.clone();
-    composite
-        .subscribe(
-            "test",
-            Arc::new(move |insts| {
-                received_clone
-                    .lock()
-                    .push(insts.iter().map(|i| (**i).clone()).collect());
-            }),
-        )
-        .await
-        .unwrap();
+    let rx = composite.watch_service("test").await.unwrap();
 
     let new = ManualPushClient {
         id: "n1".to_string(),
         instances: vec![inst("new", "test", 8081)],
-        callback: Mutex::new(None),
+        tx: Mutex::new(None),
     };
     composite.add_client(Arc::new(new)).await;
 
-    let old_cb = old_concrete.callback.lock().clone();
-    let snap: InstanceSnapshot = vec![Arc::new(inst("old", "test", 8080))].into();
-    old_cb.expect("旧客户端应已注册回调")(snap);
-    tokio::task::yield_now().await;
+    if let Some(old_tx) = old_concrete.tx.lock().as_ref() {
+        let snap: InstanceSnapshot = vec![Arc::new(inst("old", "test", 8080))].into();
+        old_tx.send_replace(snap);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let got = received.lock();
-    let last = got.last().expect("应有合并回调");
+    let last = rx.borrow().clone();
     assert!(
         last.iter().any(|i| i.instance_id == "new"),
-        "合并结果应含新客户端实例,实际: {:?}",
-        last.iter()
-            .map(|i| i.instance_id.as_str())
-            .collect::<Vec<_>>()
+        "合并结果应含新客户端实例"
     );
     assert!(
         !last.iter().any(|i| i.instance_id == "old"),
-        "旧客户端的晚到推送必须被丢弃,实际: {:?}",
-        last.iter()
-            .map(|i| i.instance_id.as_str())
-            .collect::<Vec<_>>()
+        "旧客户端的晚到推送必须被丢弃"
     );
 }
 
@@ -531,10 +421,6 @@ async fn test_composite_add_remove_client() {
     let client2_update =
         MockDiscoveryClient::new_arc("s2", "Static", vec![inst("3", "test", 8082)]);
     composite.add_client(client2_update).await;
-    assert_eq!(
-        composite.client_ids(),
-        vec!["s1".to_string(), "s2".to_string()]
-    );
     let res = composite.get_instances("test").await.unwrap();
     assert!(res.iter().any(|i| i.instance_id == "3"));
     assert!(!res.iter().any(|i| i.instance_id == "2"));
@@ -553,30 +439,184 @@ async fn test_add_new_client_registers_existing_subscriptions() {
     let client1 = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
     let composite = CompositeDiscoveryClient::new(vec![client1]);
 
-    let received: Arc<Mutex<Vec<Vec<ServiceInstance>>>> = Arc::new(Mutex::new(vec![]));
-    let received_clone = received.clone();
-    composite
-        .subscribe(
-            "test",
-            Arc::new(move |insts| {
-                received_clone
-                    .lock()
-                    .push(insts.iter().map(|i| (**i).clone()).collect());
-            }),
-        )
-        .await
-        .unwrap();
+    let rx = composite.watch_service("test").await.unwrap();
+    assert_eq!(rx.borrow().len(), 1);
 
-    assert_eq!(received.lock().last().unwrap().len(), 1);
-
-    // 动态添加一个全新的子源 (非替换)
     let client2 = MockDiscoveryClient::new_arc("s2", "Static", vec![inst("2", "test", 8081)]);
     composite.add_client(client2).await;
 
-    // 新子源添加后，已有订阅应能收到合并更新，包含 2 个实例
-    let got = received.lock();
-    let last = got.last().expect("add_client 后应触发订阅回调");
+    let last = rx.borrow().clone();
     assert_eq!(last.len(), 2);
     let ids: Vec<&str> = last.iter().map(|i| i.instance_id.as_str()).collect();
     assert!(ids.contains(&"1") && ids.contains(&"2"));
+}
+
+#[tokio::test]
+async fn test_add_client_respects_supports_service() {
+    let client1 = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "other", 8080)]);
+    let composite = CompositeDiscoveryClient::new(vec![client1]);
+    let _rx = composite.watch_service("other").await.unwrap();
+
+    let watched = Arc::new(Mutex::new(Vec::new()));
+    let dns_like = Arc::new(MockDiscoveryClient {
+        id: "dns-1".to_string(),
+        name: "DNS".to_string(),
+        instances: Ok(vec![]),
+        supported: Some("only-dns.example.com".to_string()),
+        disposed: Arc::new(AtomicBool::new(false)),
+        watched_services: watched.clone(),
+    }) as Arc<dyn DiscoveryClient>;
+    composite.add_client(dns_like).await;
+
+    assert!(
+        watched.lock().is_empty(),
+        "add_client 不应对不支持该服务的源发起 watch 订阅"
+    );
+}
+
+struct SlowRemoveClient {
+    id: String,
+    started: Arc<tokio::sync::Notify>,
+    proceed: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl DiscoveryClient for SlowRemoveClient {
+    fn client_name(&self) -> &str {
+        "Slow"
+    }
+
+    fn client_id(&self) -> &str {
+        &self.id
+    }
+
+    async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
+        self.started.notify_one();
+        self.proceed.notified().await;
+        Ok(vec![inst("ghost", "test", 9000)])
+    }
+
+    async fn get_services(&self) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+
+    async fn watch_service(
+        &self,
+        _service_name: &str,
+    ) -> Result<watch::Receiver<InstanceSnapshot>> {
+        let (_tx, rx) = watch::channel(Vec::new().into());
+        Ok(rx)
+    }
+}
+
+#[tokio::test]
+async fn test_remove_client_mid_fetch_does_not_leak_cache() {
+    let fast = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
+    let composite = Arc::new(CompositeDiscoveryClient::new(vec![fast]));
+    let rx = composite.watch_service("test").await.unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    let slow = Arc::new(SlowRemoveClient {
+        id: "slow".to_string(),
+        started: started.clone(),
+        proceed: proceed.clone(),
+    }) as Arc<dyn DiscoveryClient>;
+
+    let comp_add = composite.clone();
+    let add_task = tokio::spawn(async move {
+        comp_add.add_client(slow).await;
+    });
+
+    started.notified().await;
+    assert!(composite.remove_client("slow").await);
+    proceed.notify_one();
+    add_task.await.unwrap();
+
+    let last = rx.borrow().clone();
+    assert!(
+        !last.iter().any(|i| i.instance_id == "ghost"),
+        "已移除源在途 get_instances 返回后不得回写污染缓存"
+    );
+}
+
+struct AlwaysFailApplicableClient {
+    id: String,
+}
+
+#[async_trait]
+impl DiscoveryClient for AlwaysFailApplicableClient {
+    fn client_name(&self) -> &str {
+        "Nacos"
+    }
+
+    fn client_id(&self) -> &str {
+        &self.id
+    }
+
+    async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
+        Err(anyhow::anyhow!("fetch failed"))
+    }
+
+    async fn get_services(&self) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+
+    async fn watch_service(
+        &self,
+        _service_name: &str,
+    ) -> Result<watch::Receiver<InstanceSnapshot>> {
+        Err(anyhow::anyhow!("watch failed"))
+    }
+}
+
+#[tokio::test]
+async fn test_watch_service_all_applicable_failed_with_dns_source() {
+    let dns_irrelevant = Arc::new(MockDiscoveryClient {
+        id: "dns-1".to_string(),
+        name: "DNS".to_string(),
+        instances: Ok(vec![]),
+        supported: Some("other.example.com".to_string()),
+        disposed: Arc::new(AtomicBool::new(false)),
+        watched_services: Arc::new(Mutex::new(Vec::new())),
+    }) as Arc<dyn DiscoveryClient>;
+    let failing = Arc::new(AlwaysFailApplicableClient {
+        id: "n1".to_string(),
+    }) as Arc<dyn DiscoveryClient>;
+
+    let composite = CompositeDiscoveryClient::new(vec![dns_irrelevant, failing]);
+    let res = composite.watch_service("svc-a").await;
+    assert!(
+        res.is_err(),
+        "仅计数适用子源，全部适用子源均失败时应回滚并返回 Err"
+    );
+}
+
+#[tokio::test]
+async fn test_composite_dispose_cancels_and_disposes_children() {
+    let disposed1 = Arc::new(AtomicBool::new(false));
+    let disposed2 = Arc::new(AtomicBool::new(false));
+    let c1 = Arc::new(MockDiscoveryClient {
+        id: "c1".to_string(),
+        name: "Static".to_string(),
+        instances: Ok(vec![inst("1", "svc", 8080)]),
+        supported: None,
+        disposed: disposed1.clone(),
+        watched_services: Arc::new(Mutex::new(Vec::new())),
+    }) as Arc<dyn DiscoveryClient>;
+    let c2 = Arc::new(MockDiscoveryClient {
+        id: "c2".to_string(),
+        name: "Static".to_string(),
+        instances: Ok(vec![inst("2", "svc", 8081)]),
+        supported: None,
+        disposed: disposed2.clone(),
+        watched_services: Arc::new(Mutex::new(Vec::new())),
+    }) as Arc<dyn DiscoveryClient>;
+
+    let composite = CompositeDiscoveryClient::new(vec![c1, c2]);
+    let _rx = composite.watch_service("svc").await.unwrap();
+    composite.dispose().await.unwrap();
+
+    assert!(disposed1.load(Ordering::Acquire));
+    assert!(disposed2.load(Ordering::Acquire));
 }

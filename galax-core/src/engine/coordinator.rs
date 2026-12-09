@@ -134,9 +134,7 @@ impl Gateway {
 
     /// 把 `base_config` 的发现源全量同步到 Composite（调用方必须已持有 `state_mutex`）。
     pub async fn sync_discovery_sources(&self) {
-        let Some(composite) = self.lb_registry.discovery_client() else {
-            return;
-        };
+        let composite = &self.control.discovery;
         let config = self.base_config.load_full();
         {
             let last = self.control.last_synced_discovery.lock();
@@ -333,9 +331,7 @@ impl Gateway {
     /// 应用 [`DiscoveryDiff`]：结构化并发构建新增/更新的发现客户端并注入 Composite，
     /// 同步移除已删除的发现源。
     async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) {
-        let Some(composite) = self.lb_registry.discovery_client().cloned() else {
-            return;
-        };
+        let composite = self.control.discovery.clone();
 
         let mut any_failed = false;
 

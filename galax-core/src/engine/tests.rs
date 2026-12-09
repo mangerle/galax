@@ -393,8 +393,6 @@ async fn test_full_reload_syncs_discovery_sources() {
     }
 
     let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-    let composite = Arc::new(galax_discovery::CompositeDiscoveryClient::new(vec![]));
-    lb.set_discovery_client(composite.clone());
 
     let config = DynamicConfig {
         discovery_sources: vec![DiscoveryConfig::Static {
@@ -406,11 +404,15 @@ async fn test_full_reload_syncs_discovery_sources() {
     };
 
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    let composite = &gw.control.discovery;
     gw.apply_dynamic(config.clone())
         .await
         .expect("配置应构建成功");
     assert!(
-        composite.client_ids().contains(&"s1".to_string()),
+        gw.control
+            .discovery
+            .client_ids()
+            .contains(&"s1".to_string()),
         "apply_dynamic 应注入发现客户端 s1"
     );
 

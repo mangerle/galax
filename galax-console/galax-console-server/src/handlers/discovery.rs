@@ -63,10 +63,12 @@ fn restore_redacted_secrets(new_src: &mut DiscoveryConfig, original: &DiscoveryC
 pub async fn list_discovery_sources(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let config = load_config_or_err!(state);
     let active_ids: std::collections::HashSet<String> = state
-        .lb_registry
-        .discovery_client()
-        .map(|c| c.client_ids().into_iter().collect())
-        .unwrap_or_default();
+        .gateway
+        .control
+        .discovery
+        .client_ids()
+        .into_iter()
+        .collect();
 
     let items: Vec<serde_json::Value> = config
         .discovery_sources

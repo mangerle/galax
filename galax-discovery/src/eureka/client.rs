@@ -1,7 +1,7 @@
 use super::model::{EurekaResponseRoot, FetchAppsResult, InstanceFingerprint, metadata_signature};
 use crate::ServiceInstance;
-use crate::client::{DiscoveryCallback, DiscoveryClient, InstanceSnapshot, SubscriptionToken};
-use crate::hub::SubscriptionHub;
+use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::hub::WatchHub;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +29,7 @@ fn shared_eureka_client() -> &'static reqwest::Client {
 pub struct EurekaDiscoveryClient {
     id: String,
     pub(crate) instances_cache: Arc<ArcSwap<HashMap<String, Vec<ServiceInstance>>>>,
-    hub: Arc<SubscriptionHub>,
+    hub: Arc<WatchHub>,
     shutdown_token: CancellationToken,
     task_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -51,7 +52,7 @@ impl EurekaDiscoveryClient {
         password: Option<String>,
     ) -> Self {
         let instances_cache = Arc::new(ArcSwap::from_pointee(HashMap::new()));
-        let hub = Arc::new(SubscriptionHub::new());
+        let hub = Arc::new(WatchHub::new());
         let shutdown_token = CancellationToken::new();
         let active_url_index = Arc::new(AtomicUsize::new(0));
 
@@ -113,28 +114,32 @@ impl EurekaDiscoveryClient {
                             break;
                         }
                     }
-                    match Self::fetch_eureka_apps(
-                        shared_eureka_client(),
-                        &task_urls,
-                        &task_user,
-                        &task_pass,
-                        &task_active_index,
-                    )
-                    .await
-                    {
+                    let fetch_res = tokio::select! {
+                        res = Self::fetch_eureka_apps(
+                            shared_eureka_client(),
+                            &task_urls,
+                            &task_user,
+                            &task_pass,
+                            &task_active_index,
+                        ) => res,
+                        _ = task_shutdown.cancelled() => {
+                            log::debug!("Eureka 源 [id={}] 收到停机信号，中断在途拉取", task_id);
+                            break;
+                        }
+                    };
+                    match fetch_res {
                         Ok((new_hash, new_map)) => {
-                            // 若服务端返回 apps_hashcode 且与上一轮一致，跳过昂贵的全量实例指纹计算
                             if new_hash.is_some() && new_hash == last_hashcode {
                                 continue;
                             }
                             last_hashcode = new_hash;
 
                             let old_map = task_cache.load_full();
-                            let subs_snapshot = task_hub.snapshot_all();
+                            let active_services = task_hub.active_services();
 
                             let mut pending = Vec::new();
                             let mut any_changed = false;
-                            for (svc_name, callbacks) in subs_snapshot {
+                            for svc_name in active_services {
                                 let empty_vec = Vec::new();
                                 let old_insts = old_map.get(&svc_name).unwrap_or(&empty_vec);
                                 let new_insts = new_map.get(&svc_name).unwrap_or(&empty_vec);
@@ -172,18 +177,13 @@ impl EurekaDiscoveryClient {
                                         .map(Arc::new)
                                         .collect::<Vec<_>>()
                                         .into();
-                                    for cb in callbacks {
-                                        pending.push((cb, snapshot.clone()));
-                                    }
+                                    pending.push((svc_name, snapshot));
                                 }
                             }
-                            let notifications = pending;
-                            let changed = any_changed;
-
                             let new_services_count = new_map.len();
                             task_cache.store(Arc::new(new_map));
 
-                            if !changed {
+                            if !any_changed {
                                 continue;
                             }
 
@@ -194,8 +194,8 @@ impl EurekaDiscoveryClient {
                                 new_services_count
                             );
 
-                            for (cb, insts) in notifications {
-                                cb(insts);
+                            for (svc_name, snapshot) in pending {
+                                task_hub.publish(&svc_name, snapshot);
                             }
                         }
                         Err(e) => {
@@ -395,30 +395,21 @@ impl DiscoveryClient for EurekaDiscoveryClient {
         Ok(cache.keys().cloned().collect())
     }
 
-    async fn subscribe(
-        &self,
-        service_name: &str,
-        callback: DiscoveryCallback,
-    ) -> Result<SubscriptionToken> {
+    async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
         let lower = service_name.to_lowercase();
-        let initial_insts = {
-            let cache = self.instances_cache.load();
-            cache.get(&lower).cloned()
-        };
-
-        let token = self.hub.subscribe(&lower, callback.clone());
-        if let Some(insts) = initial_insts {
-            let snapshot: InstanceSnapshot =
-                insts.into_iter().map(Arc::new).collect::<Vec<_>>().into();
-            callback(snapshot);
-        }
-
-        Ok(token)
-    }
-
-    async fn unsubscribe(&self, service_name: &str, token: &SubscriptionToken) -> Result<()> {
-        let lower = service_name.to_lowercase();
-        self.hub.unsubscribe(&lower, token);
-        Ok(())
+        let initial: InstanceSnapshot = self
+            .instances_cache
+            .load()
+            .get(&lower)
+            .map(|insts| {
+                insts
+                    .iter()
+                    .cloned()
+                    .map(Arc::new)
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .unwrap_or_default();
+        Ok(self.hub.watch(&lower, initial))
     }
 }

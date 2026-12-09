@@ -103,20 +103,8 @@ async fn test_subscribe_immediate_initial_callback() {
     mock_map.insert("demo-service".to_string(), vec![inst]);
     client.instances_cache.store(Arc::new(mock_map));
 
-    let received = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let received_clone = received.clone();
-
-    let _token = client
-        .subscribe(
-            "demo-service",
-            Arc::new(move |insts| {
-                *received_clone.lock() = insts.iter().map(|i| (**i).clone()).collect();
-            }),
-        )
-        .await
-        .unwrap();
-
-    let insts = received.lock().clone();
+    let rx = client.watch_service("demo-service").await.unwrap();
+    let insts = rx.borrow().clone();
     assert_eq!(insts.len(), 1);
     assert_eq!(insts[0].ip, "192.168.1.50");
 }

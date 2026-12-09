@@ -6,15 +6,16 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tokio::sync::OnceCell;
+use tokio::task::JoinHandle;
 
 use galax_common::{HealthCheckConfig, LbPolicy};
-use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient, SubscriptionToken};
+use galax_discovery::DiscoveryClient;
 
 use crate::load_balancer::ServiceLoadBalancer;
 
-/// 单服务的懒加载 cell:OnceCell 内保存 `Result<LB + 订阅句柄>`,
+/// 单服务的懒加载 cell:OnceCell 内保存 `Result<LB + watch 转发任务句柄>`,
 /// 构建失败时调用方移除 cell 使下次请求重试。
-type LoadBalancerCell = Arc<OnceCell<Result<(Arc<ServiceLoadBalancer>, SubscriptionToken)>>>;
+type LoadBalancerCell = Arc<OnceCell<Result<(Arc<ServiceLoadBalancer>, JoinHandle<()>)>>>;
 
 /// 跨轮次健康检查全局最大并发探测服务数。
 const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
@@ -25,10 +26,8 @@ const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
 /// - 服务级 LB 策略保存在 [`ArcSwap`] 中，可通过 [`apply_policies`](Self::apply_policies)
 ///   在运行时热切换；策略变更会驱逐对应服务的旧 LB 实例，使新策略即时生效。
 pub struct LoadBalancerRegistry {
-    /// 服务发现客户端,启动时由后台 Service 注入(OnceCell 延迟)。
-    /// 延迟注入是为了让 Nacos 等依赖 Runtime 的客户端能在 Pingora Runtime 内构造,
-    /// 避免在临时 Runtime 构造后因 Runtime 销毁导致长连接断开。
-    discovery_client: OnceCell<Arc<CompositeDiscoveryClient>>,
+    /// 服务发现客户端抽象,启动时由控制面注入(OnceCell 延迟)。
+    discovery_client: OnceCell<Arc<dyn DiscoveryClient>>,
     /// 服务名 → 负载均衡策略 的映射。使用 [`ArcSwap`] 使得热路径读取无锁,
     /// [`apply_policies`](Self::apply_policies) 通过整体替换完成原子更新。
     service_policies: ArcSwap<HashMap<String, LbPolicy>>,
@@ -57,6 +56,11 @@ pub struct LoadBalancerRegistry {
 impl Drop for LoadBalancerRegistry {
     fn drop(&mut self) {
         self.health_check_tasks.lock().abort_all();
+        for entry in self.cells.iter() {
+            if let Some(Ok((_, handle))) = entry.value().get() {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -92,19 +96,15 @@ impl LoadBalancerRegistry {
             .collect()
     }
 
-    /// 注入服务发现客户端。由 `DynamicRouteDiscoveryService` 在 Pingora Runtime
-    /// 内构造客户端后调用一次。重复注入会被忽略并告警。
-    pub fn set_discovery_client(&self, client: Arc<CompositeDiscoveryClient>) {
+    /// 注入服务发现客户端抽象。重复注入会被忽略并告警。
+    pub fn set_discovery_client(&self, client: Arc<dyn DiscoveryClient>) {
         if self.discovery_client.set(client).is_err() {
             log::warn!("服务发现客户端已注入，重复注入请求已被忽略");
         }
     }
 
-    /// 获取已注入的服务发现客户端(尚未注入时返回 None)。
-    ///
-    /// 供控制台等外部组件查询实时服务实例列表;注入由后台 Service 在启动时完成,
-    /// 在注入完成前的窗口期返回 None,调用方需自行处理此情况。
-    pub fn discovery_client(&self) -> Option<&Arc<CompositeDiscoveryClient>> {
+    /// 获取已注入的服务发现客户端抽象(尚未注入时返回 None)。
+    pub fn discovery_client(&self) -> Option<&Arc<dyn DiscoveryClient>> {
         self.discovery_client.get()
     }
 
@@ -126,12 +126,11 @@ impl LoadBalancerRegistry {
     ) -> Result<Arc<ServiceLoadBalancer>> {
         // 热路径:DashMap 分片读 + OnceCell::get 无锁读,命中即返回。
         // Ref 在 and_then 闭包内完成 get+clone 即 drop,不跨 await 持有分片读锁。
-        if let Some(lb) = self
-            .cells
-            .get(service_name)
-            .and_then(|entry| entry.get().and_then(|r| r.as_ref().ok().cloned()))
-            .map(|(lb, _)| lb)
-        {
+        if let Some(lb) = self.cells.get(service_name).and_then(|entry| {
+            entry
+                .get()
+                .and_then(|r| r.as_ref().ok().map(|(lb, _)| lb.clone()))
+        }) {
             return Ok(lb);
         }
 
@@ -187,16 +186,14 @@ impl LoadBalancerRegistry {
         }
     }
 
-    /// 构建并初始化单个服务的负载均衡器,注册实例变更监听。
+    /// 构建并初始化单个服务的负载均衡器,通过 `watch_service` 监听实例变更。
     /// 由 [`OnceCell::get_or_init`] 保证对同一服务全局只执行一次。
-    /// 返回 (LB, 订阅句柄):句柄随 cell 一并保存,驱逐时按句柄精确注销。
-    /// `cell` 为本次构建所属的 cell:孤儿判定按 Arc 指针身份进行。
     async fn build_load_balancer(
         &self,
         service_name: &str,
         discovery_client: Arc<dyn DiscoveryClient>,
         cell: &LoadBalancerCell,
-    ) -> Result<(Arc<ServiceLoadBalancer>, SubscriptionToken)> {
+    ) -> Result<(Arc<ServiceLoadBalancer>, JoinHandle<()>)> {
         log::info!(
             "首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...",
             service_name
@@ -206,21 +203,18 @@ impl LoadBalancerRegistry {
         let initial_instances = match discovery_client.get_instances(service_name).await {
             Ok(list) => list,
             Err(e) => {
-                // 首次拉取失败不缓存进 OnceCell，直接返回 Err 供调用方记录（避免双重日志）
                 return Err(anyhow::anyhow!(
                     "首次拉取服务 [{service_name}] 实例失败: {e}"
                 ));
             }
         };
 
-        // 读取当前生效的策略快照,unknown 服务回落到 round_robin
         let policies = self.service_policies.load();
         let policy = policies
             .get(service_name)
             .copied()
             .unwrap_or(LbPolicy::RoundRobin);
 
-        // 读取当前生效的健康检查配置
         let hc_configs = self.health_check_configs.load();
         let hc_cfg = hc_configs.get(service_name).and_then(|c| c.as_ref());
 
@@ -231,37 +225,20 @@ impl LoadBalancerRegistry {
             hc_cfg,
         ));
 
-        // 2. 注册变更监听
-        let client_clone = discovery_client.clone();
-        let lb_clone = lb.clone();
-        let svc_name_str = service_name.to_string();
-
-        let callback = Arc::new(move |new_instances: galax_discovery::InstanceSnapshot| {
-            log::info!(
-                "接收到服务 [service={}] 的实例变更推送事件，正在刷新本地负载均衡器...",
-                svc_name_str
-            );
-            lb_clone.update_instances_snapshot(&new_instances);
-        });
-
-        let token = match client_clone.subscribe(service_name, callback).await {
-            Ok(token) => token,
+        // 2. 注册 watch 变更监听
+        let mut rx = match discovery_client.watch_service(service_name).await {
+            Ok(rx) => rx,
             Err(e) => {
-                // 订阅失败不缓存进 OnceCell，返回 Err 供上层记录（避免双重日志）
                 return Err(anyhow::anyhow!(
-                    "为服务 [{service_name}] 注册实例变更订阅失败: {e}"
+                    "为服务 [{service_name}] 建立实例变更 watch 失败: {e}"
                 ));
             }
         };
-        log::info!("已成功为服务 [service={}] 注册事件监听器", service_name);
+        log::info!(
+            "已成功为服务 [service={}] 建立实例变更 watch 监听",
+            service_name
+        );
 
-        // 订阅完成后复核:初始化期间若该服务已被策略驱逐(cells 移除),本 LB 是
-        // 按旧策略构建的孤儿——其订阅回调持有本 LB 的 Arc 被保活,每次推送都做
-        // 无意义刷新;Nacos 侧 unsubscribe 先于 subscribe 完成时幂等返回,
-        // 不会注销这条刚注册的监听(无法自愈)。此处按句柄注销刚注册的订阅并返回 Err,
-        // 使 get_or_init 结果不进入热路径,下次请求按新策略重新懒加载。
-        // 按 Arc 指针身份判定孤儿:若 map 中已是并发懒加载重建的新 cell,
-        // 本 cell 同样视为孤儿,避免把新 cell 误认作本次构建的 cell。
         let is_orphan = self
             .cells
             .get(service_name)
@@ -269,18 +246,30 @@ impl LoadBalancerRegistry {
             .unwrap_or(true);
         if is_orphan {
             log::warn!(
-                "服务 [{}] 在初始化期间已被策略驱逐,注销刚注册的订阅并放弃本次构建",
+                "服务 [{}] 在初始化期间已被策略驱逐,放弃本次构建",
                 service_name
             );
-            if let Err(e) = client_clone.unsubscribe(service_name, &token).await {
-                log::warn!("注销被驱逐服务 [{}] 的订阅失败: {:?}", service_name, e);
-            }
             return Err(anyhow::anyhow!(
                 "服务 [{service_name}] 在初始化期间已被策略驱逐"
             ));
         }
 
-        Ok((lb, token))
+        rx.borrow_and_update();
+        let lb_clone = lb.clone();
+        let svc_name_str = service_name.to_string();
+        let handle = tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let new_instances = rx.borrow().clone();
+                log::info!(
+                    "接收到服务 [service={}] 的实例变更推送事件，正在刷新本地负载均衡器...",
+                    svc_name_str
+                );
+                lb_clone.update_instances_snapshot(&new_instances);
+            }
+            log::debug!("服务 [{}] 实例变更 watch 监听任务已退出", svc_name_str);
+        });
+
+        Ok((lb, handle))
     }
 
     /// 更新服务级的健康检查配置。
@@ -416,6 +405,7 @@ impl LoadBalancerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_discovery::CompositeDiscoveryClient;
     use std::collections::HashMap as StdHashMap;
 
     fn svc_inst(id: &str) -> galax_discovery::ServiceInstance {
@@ -492,7 +482,8 @@ mod tests {
             attempts: std::sync::atomic::AtomicUsize::new(0),
             instances: vec![svc_inst("1")],
         }) as Arc<dyn DiscoveryClient>;
-        let composite = Arc::new(CompositeDiscoveryClient::new(vec![flaky]));
+        let composite: Arc<dyn DiscoveryClient> =
+            Arc::new(CompositeDiscoveryClient::new(vec![flaky]));
         let reg = LoadBalancerRegistry::new(StdHashMap::new());
         reg.set_discovery_client(composite);
 
@@ -506,15 +497,12 @@ mod tests {
         assert!(second.is_ok(), "失败不缓存,下个请求必须重试成功");
     }
 
-    /// 构造一个空服务的最小 CompositeDiscoveryClient,用于测试 apply_policies 顺序
-    fn empty_discovery() -> Arc<CompositeDiscoveryClient> {
-        Arc::new(CompositeDiscoveryClient::new(vec![Arc::new(
-            galax_discovery::StaticDiscoveryClient::new(
-                "test-static".to_string(),
-                StdHashMap::new(),
-            ),
-        )
-            as Arc<dyn DiscoveryClient>]))
+    /// 构造一个空服务的最小 DiscoveryClient,用于测试 apply_policies 顺序
+    fn empty_discovery() -> Arc<dyn DiscoveryClient> {
+        Arc::new(galax_discovery::StaticDiscoveryClient::new(
+            "test-static".to_string(),
+            StdHashMap::new(),
+        ))
     }
 
     #[tokio::test]

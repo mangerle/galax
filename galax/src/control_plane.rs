@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 use galax_common::{DiscoveryConfig, TimeoutConfig};
 use galax_config::{DynamicConfigSpec, GatewayConfig};
 use galax_core::{Gateway, run_mcp_refresh_loop};
-use galax_discovery::CompositeDiscoveryClient;
+use galax_discovery::DiscoveryClient;
 use galax_lb::LoadBalancerRegistry;
 
 use crate::config_store::{init_config_store, run_config_store_loop};
@@ -66,12 +66,7 @@ impl Service for ControlPlaneService {
     ) {
         log::info!("统一控制面后台服务已启动");
 
-        // 1. 率先注入 CompositeDiscoveryClient，确保后续 apply_dynamic 同步发现源时立即可用
-        let discovery_client = Arc::new(CompositeDiscoveryClient::new(vec![]));
-        self.lb_registry
-            .set_discovery_client(discovery_client.clone());
-
-        // 2. 初始化 ConfigStore、写入发现源种子并应用初始配置（失败则 fail-fast 退出）
+        // 1. 初始化 ConfigStore、写入发现源种子并应用初始配置（失败则 fail-fast 退出）
         let store_init = init_config_store(
             &self.gateway,
             &self.config.dynamic_config,
@@ -79,7 +74,7 @@ impl Service for ControlPlaneService {
         )
         .await;
 
-        // 3. 在统一 JoinSet 中派生全部控制面后台协程
+        // 2. 在统一 JoinSet 中派生全部控制面后台协程
         let mut tasks = JoinSet::new();
 
         let gw_cfg = self.gateway.clone();
@@ -100,6 +95,7 @@ impl Service for ControlPlaneService {
 
         if self.config.dynamic_route {
             let gw_dr = self.gateway.clone();
+            let discovery_client = self.gateway.control.discovery.clone();
             tasks.spawn(async move {
                 run_dynamic_route_loop(gw_dr, discovery_client).await;
             });
@@ -115,7 +111,7 @@ impl Service for ControlPlaneService {
             run_startup_config_watch_loop(gw_sc, sc_path, init_timeout, init_log_level).await;
         });
 
-        // 4. 监听 Pingora 优雅停机信号，广播取消并等待全部控制面任务收敛退出
+        // 3. 监听 Pingora 优雅停机信号，广播取消、销毁发现源并等待全部控制面任务收敛退出
         let _ = shutdown.changed().await;
         log::info!("控制面服务收到优雅停机信号，正在通知所有后台任务退出...");
         self.gateway.shutdown();
@@ -123,6 +119,9 @@ impl Service for ControlPlaneService {
             if let Err(e) = res {
                 log::warn!("控制面后台任务退出异常: {:?}", e);
             }
+        }
+        if let Err(e) = self.gateway.control.discovery.dispose().await {
+            log::warn!("服务发现客户端停机销毁失败: {:?}", e);
         }
         log::info!("统一控制面后台服务已完全退出");
     }

@@ -9,6 +9,7 @@ use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use galax_common::{DiscoveryConfig, DynamicConfig, TimeoutConfig};
+use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_router::RouteRegistry;
 
@@ -87,6 +88,8 @@ pub struct ControlPlane {
     pub config_store_notify: Arc<tokio::sync::Notify>,
     pub(super) default_cert_paths: Option<(String, String)>,
     pub(crate) plugin_instance_cache: PluginInstanceCache,
+    /// 复合服务发现客户端（控制面持有所有权，统一负责多源同步与优雅停机销毁）
+    pub discovery: Arc<CompositeDiscoveryClient>,
 }
 
 /// 网关运行时：由只读数据面 [`ProxyEngine`] 与控制面 [`ControlPlane`] 组合而成。
@@ -138,6 +141,10 @@ impl Gateway {
             .build();
 
         let lb_handles = Arc::new(ArcSwap::new(Arc::new(lb_registry.snapshot_ready_lbs())));
+        let discovery = Arc::new(CompositeDiscoveryClient::new(vec![]));
+        if lb_registry.discovery_client().is_none() {
+            lb_registry.set_discovery_client(discovery.clone() as Arc<dyn DiscoveryClient>);
+        }
 
         let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
@@ -160,6 +167,7 @@ impl Gateway {
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
             plugin_instance_cache,
+            discovery,
         });
 
         Ok(Self { engine, control })

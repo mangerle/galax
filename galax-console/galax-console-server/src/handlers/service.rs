@@ -13,13 +13,7 @@ use galax_discovery::DiscoveryClient;
 
 // 获取服务列表(通过服务发现客户端查询实时实例)
 pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // discovery_client 由后台 Service 延迟注入,未注入窗口期返回空列表
-    let discovery_client = match state.lb_registry.discovery_client() {
-        Some(c) => c,
-        None => {
-            return Json(ApiResponse::success(Vec::<serde_json::Value>::new())).into_response();
-        }
-    };
+    let discovery_client = state.gateway.control.discovery.clone();
 
     // 通过 discovery client 查询实时服务列表与来源类型(服务名 -> 来源客户端名称)
     let services_with_source = match discovery_client.get_services_with_source().await {

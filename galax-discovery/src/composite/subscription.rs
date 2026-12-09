@@ -1,48 +1,97 @@
-use crate::ServiceInstance;
-use crate::client::{DiscoveryCallback, InstanceSnapshot, SubscriptionToken};
+use crate::client::InstanceSnapshot;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
-/// 单服务的订阅上下文:各子源最新实例快照 cache + 合并回调。
-pub(crate) struct ServiceSubscription {
-    /// 本次订阅的身份句柄:subscribe 返回给调用方,unsubscribe 按此精确注销。
-    pub(crate) token: SubscriptionToken,
-    /// client_id -> 最新不可变实例快照
-    pub(crate) cache: Mutex<BTreeMap<String, InstanceSnapshot>>,
-    /// 子源 client_id 的配置列表序快照:merge_cache 按此顺序去重,
-    /// 保证与 [`get_instances`](crate::composite::CompositeDiscoveryClient::get_instances) 的
-    /// 「配置列表序首现胜出」完全一致。
-    pub(crate) order: Mutex<Vec<String>>,
-    /// 子源订阅句柄列表:(client_id, 句柄)。unsubscribe 时按句柄精确注销
-    /// 各子源回调,不碰并发新订阅注册的回调。
-    pub(crate) child_tokens: Mutex<Vec<(String, SubscriptionToken)>>,
-    /// 合并回调(LB 实例刷新)
-    pub(crate) callback: DiscoveryCallback,
-    /// 订阅是否已退役/取消。当订阅被替换或退订时置真，通知后台重试任务立即终止
-    pub(crate) cancelled: Arc<AtomicBool>,
+/// 单个服务的聚合 watch 订阅上下文。
+///
+/// 维护各子发现源的最近快照缓存、配置序优先级、转发任务句柄与唯一广播通道 `watch::Sender`，
+/// 多个调用方通过 `tx.subscribe()` 共享同一上游聚合流，避免重复建连与回调循环引用。
+pub(crate) struct ServiceWatchEntry {
+    /// 聚合实例快照广播发送端（单槽最新值覆写，天然背压安全）
+    pub tx: watch::Sender<InstanceSnapshot>,
+    /// 各子发现源实例快照缓存: client_id -> InstanceSnapshot
+    pub cache: Mutex<BTreeMap<String, InstanceSnapshot>>,
+    /// 子发现源配置序（决定实例去重时的首源胜出优先级）
+    pub order: Mutex<Vec<String>>,
+    /// 每个子源的 watch 转发任务句柄: (client_id, JoinHandle)
+    pub forwarders: Mutex<Vec<(String, JoinHandle<()>)>>,
+    /// 条目取消标记（回滚或 dispose 时置为 true）
+    pub cancelled: Arc<AtomicBool>,
 }
 
-impl ServiceSubscription {
-    /// 合并所有子源实例快照并去重（仅克隆 `Arc<ServiceInstance>` 引用计数，零深拷贝）。
-    ///
-    /// 按配置列表序遍历(与 get_instances 一致):多源提供相同 instance_id 时,
-    /// 配置列表中靠前的源胜出。
-    pub(crate) fn merge_cache(&self) -> InstanceSnapshot {
-        let guard = self.cache.lock();
+impl ServiceWatchEntry {
+    /// 创建服务聚合 watch 条目。
+    pub fn new(order: Vec<String>) -> Self {
+        let initial: InstanceSnapshot = Vec::new().into();
+        let (tx, _rx) = watch::channel(initial);
+        Self {
+            tx,
+            cache: Mutex::new(BTreeMap::new()),
+            order: Mutex::new(order),
+            forwarders: Mutex::new(Vec::new()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 合并所有子发现源缓存的实例快照（按配置序首源胜出、按 instance_id 去重）并推送最新快照。
+    pub fn publish(&self) {
+        let merged = self.merge_cache();
+        self.tx.send_replace(merged);
+    }
+
+    /// 按配置序合并各子发现源缓存快照。
+    pub fn merge_cache(&self) -> InstanceSnapshot {
+        let cache = self.cache.lock();
         let order = self.order.lock();
-        let mut merged_instances: Vec<Arc<ServiceInstance>> = Vec::new();
-        let mut merged_seen_ids: HashSet<&str> = HashSet::new();
-        for id in order.iter() {
-            if let Some(list) = guard.get(id) {
-                for inst in list.iter() {
-                    if merged_seen_ids.insert(inst.instance_id.as_str()) {
-                        merged_instances.push(inst.clone());
+        let total: usize = cache.values().map(|v| v.len()).sum();
+        let mut merged = Vec::with_capacity(total);
+        let mut seen_ids = HashSet::with_capacity(total);
+
+        for cid in order.iter() {
+            if let Some(insts) = cache.get(cid) {
+                for inst in insts.iter() {
+                    if seen_ids.insert(inst.instance_id.clone()) {
+                        merged.push(inst.clone());
                     }
                 }
             }
         }
-        merged_instances.into()
+        // 兜底：若存在尚未登记到 order 的子源缓存，按 client_id 字典序追加
+        for (cid, insts) in cache.iter() {
+            if !order.iter().any(|x| x == cid) {
+                for inst in insts.iter() {
+                    if seen_ids.insert(inst.instance_id.clone()) {
+                        merged.push(inst.clone());
+                    }
+                }
+            }
+        }
+        merged.into()
+    }
+
+    /// 中止指定子客户端对应的全部转发任务。
+    pub fn abort_client_forwarders(&self, client_id: &str) {
+        let mut forwarders = self.forwarders.lock();
+        let mut idx = 0;
+        while idx < forwarders.len() {
+            if forwarders[idx].0 == client_id {
+                let (_, handle) = forwarders.remove(idx);
+                handle.abort();
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    /// 中止所有子源转发任务。
+    pub fn abort_all_forwarders(&self) {
+        let mut forwarders = self.forwarders.lock();
+        for (_, handle) in forwarders.drain(..) {
+            handle.abort();
+        }
     }
 }
