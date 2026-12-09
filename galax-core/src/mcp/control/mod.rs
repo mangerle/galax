@@ -101,7 +101,7 @@ pub(super) async fn respond_mcp_short_circuit(
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
     record_request(ctx.route_id(), method, status);
-    let _ = crate::respond_short_circuit(session, status, body, Some(headers)).await;
+    crate::respond_short_circuit(session, status, body, Some(headers)).await?;
     Ok(true)
 }
 

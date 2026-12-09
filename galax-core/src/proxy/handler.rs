@@ -195,7 +195,7 @@ impl RouteProtocolHandler {
         session: &mut Session,
         ctx: &mut ProxyCtx,
         info: ProxyErrorInfo<'_>,
-    ) {
+    ) -> pingora::Result<()> {
         match self {
             Self::Http => {
                 if !info.responded {
@@ -204,8 +204,9 @@ impl RouteProtocolHandler {
                         "Gateway Error",
                         info.err_msg,
                     );
-                    let _ = respond_short_circuit(session, info.status_code, &err_body, None).await;
+                    respond_short_circuit(session, info.status_code, &err_body, None).await?;
                 }
+                Ok(())
             }
             Self::Mcp => {
                 if !McpProtocolAdapter::on_proxy_error(
@@ -215,7 +216,7 @@ impl RouteProtocolHandler {
                     info.err_msg,
                     info.responded,
                 )
-                .await
+                .await?
                     && !info.responded
                 {
                     let err_body = GatewayErrorResponse::new_json(
@@ -223,8 +224,9 @@ impl RouteProtocolHandler {
                         "Gateway Error",
                         info.err_msg,
                     );
-                    let _ = respond_short_circuit(session, info.status_code, &err_body, None).await;
+                    respond_short_circuit(session, info.status_code, &err_body, None).await?;
                 }
+                Ok(())
             }
         }
     }
@@ -363,7 +365,7 @@ impl RouteProtocolHandler {
                 ctx.plugin
                     .mark_short_circuit(status, Some(plugin.name()), reason);
                 record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-                let _ = respond_short_circuit(session, status, &sc_body, headers).await;
+                respond_short_circuit(session, status, &sc_body, headers).await?;
                 *body = None;
                 let req_id = ctx.plugin.ensure_request_id().to_string();
                 log::warn!(
@@ -401,7 +403,7 @@ impl RouteProtocolHandler {
                     "Internal Server Error",
                     "网关内部插件请求体处理失败",
                 );
-                let _ = respond_short_circuit(session, 500, &err_json, None).await;
+                respond_short_circuit(session, 500, &err_json, None).await?;
                 *body = None;
                 Err(pingora::Error::new(pingora::ErrorType::ReadError))
             }

@@ -1,3 +1,5 @@
+use pingora::Error;
+use pingora::ErrorType;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Serialize;
@@ -33,7 +35,22 @@ impl GatewayErrorResponse {
 }
 
 /// 统一的短路响应函数，支持携带自定义响应头与二进制/文本响应体，确保连接安全关闭。
+///
+/// # Errors
+/// 当响应头构建、响应头写入或响应体写入失败时返回带上下文的 Pingora 错误。
 pub async fn respond_short_circuit(
+    session: &mut Session,
+    status: u16,
+    body: impl AsRef<[u8]>,
+    headers: Option<Vec<(String, String)>>,
+) -> pingora::Result<()> {
+    write_short_circuit_response(session, status, body, headers)
+        .await
+        .map_err(|error| Error::because(ErrorType::InternalError, "写入网关短路响应失败", error))
+}
+
+/// 在 Pingora 错误边界内执行短路响应的具体写回。
+async fn write_short_circuit_response(
     session: &mut Session,
     status: u16,
     body: impl AsRef<[u8]>,
@@ -118,6 +135,17 @@ mod tests {
         assert_eq!(parsed["code"], "UNAUTHORIZED");
         assert_eq!(parsed["error"], "Unauthorized");
         assert_eq!(parsed["message"], "Missing token");
+    }
+
+    #[tokio::test]
+    async fn test_respond_short_circuit_propagates_write_failure() {
+        let (client, server) = tokio::io::duplex(1024);
+        drop(client);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = Session::new_h1(stream);
+
+        let result = respond_short_circuit(&mut session, 200, b"body", None).await;
+        assert!(result.is_err(), "下游写失败必须传播为 Pingora 错误");
     }
 
     #[tokio::test]

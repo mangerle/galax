@@ -101,7 +101,7 @@ impl ProxyEngine {
             let body = GatewayErrorResponse::new_json(None, "Service Unavailable", message);
             ctx.plugin
                 .mark_short_circuit(503, Some("ControlPlane"), Some(reason.to_string()));
-            let _ = respond_short_circuit(session, 503, &body, None).await;
+            respond_short_circuit(session, 503, &body, None).await?;
             return Ok(true);
         }
 
@@ -205,7 +205,7 @@ impl ProxyEngine {
                     "Not Found",
                     &format!("请求匹配失败 path: {}", path),
                 );
-                let _ = respond_short_circuit(session, 404, &err_json, None).await;
+                respond_short_circuit(session, 404, &err_json, None).await?;
                 return Ok(true);
             }
         };
@@ -283,7 +283,7 @@ impl ProxyEngine {
             Some("请求 URI 路径非法或无法规范化".to_string()),
         );
         record_request("invalid_uri", session.req_header().method.as_str(), 400);
-        let _ = respond_short_circuit(session, 400, &err, None).await;
+        respond_short_circuit(session, 400, &err, None).await?;
         Ok(true)
     }
 
@@ -382,7 +382,7 @@ impl ProxyEngine {
                     .mark_short_circuit(status, Some(plugin.name()), reason);
                 record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
                 let headers = handler::select_handler(ctx).decorate_short_circuit_headers(headers);
-                let _ = respond_short_circuit(session, status, &body, headers).await;
+                respond_short_circuit(session, status, &body, headers).await?;
                 Ok(true)
             }
             HookAbort::Error { idx, err } => {
@@ -412,7 +412,7 @@ impl ProxyEngine {
                     "网关内部插件执行失败",
                 );
                 let headers = handler::select_handler(ctx).decorate_short_circuit_headers(None);
-                let _ = respond_short_circuit(session, 500, &err_json, headers).await;
+                respond_short_circuit(session, 500, &err_json, headers).await?;
                 Ok(true)
             }
         }

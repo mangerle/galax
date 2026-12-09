@@ -238,9 +238,9 @@ impl McpProtocolAdapter {
         ctx: &mut ProxyCtx,
         err_msg: &str,
         responded: bool,
-    ) -> bool {
+    ) -> pingora::Result<bool> {
         let Some(state) = get_mcp_state(ctx) else {
-            return false;
+            return Ok(false);
         };
         if responded {
             if state.transport_mode == TransportMode::Sse {
@@ -255,7 +255,7 @@ impl McpProtocolAdapter {
                     metrics::MCP_SSE_DROPPED.inc();
                 }
             }
-            return true;
+            return Ok(true);
         }
 
         if state.is_notification {
@@ -264,8 +264,8 @@ impl McpProtocolAdapter {
                 state.request_id
             );
             let headers = control::mcp_cors_headers(None);
-            let _ = respond_short_circuit(session, 202, "", Some(headers)).await;
-            return true;
+            respond_short_circuit(session, 202, "", Some(headers)).await?;
+            return Ok(true);
         }
 
         let err = galax_mcp::JsonRpcError::new(
@@ -280,12 +280,12 @@ impl McpProtocolAdapter {
                 metrics::MCP_SSE_DROPPED.inc();
             }
             let headers = control::mcp_cors_headers(None);
-            let _ = respond_short_circuit(session, 202, "", Some(headers)).await;
+            respond_short_circuit(session, 202, "", Some(headers)).await?;
         } else {
             let err_body = serde_json::to_string(&err).unwrap_or_default();
             let headers = control::mcp_cors_headers(None);
-            let _ = respond_short_circuit(session, 200, &err_body, Some(headers)).await;
+            respond_short_circuit(session, 200, &err_body, Some(headers)).await?;
         }
-        true
+        Ok(true)
     }
 }

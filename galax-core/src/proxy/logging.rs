@@ -237,8 +237,16 @@ impl ProxyEngine {
             ctx.plugin.upstream_status = Some(status_code);
         }
 
-        self.respond_proxy_error(session, ctx, status_code, err_code, &err_msg, responded)
-            .await;
+        if let Err(error) = self
+            .respond_proxy_error(session, ctx, status_code, err_code, &err_msg, responded)
+            .await
+        {
+            log::error!(
+                "网关代理错误响应写回失败 [route={}]: {:?}",
+                ctx.route_id(),
+                error
+            );
+        }
 
         // fail_to_proxy 回调:熔断器等插件把连接失败计入失败统计。
         // response_filter 阶段收不到此类错误,不回调则熔断器对
@@ -411,7 +419,7 @@ impl ProxyEngine {
         err_code: &str,
         err_msg: &str,
         responded: bool,
-    ) {
+    ) -> pingora::Result<()> {
         handler::select_handler(ctx)
             .respond_proxy_error(
                 self,
@@ -424,6 +432,6 @@ impl ProxyEngine {
                     responded,
                 },
             )
-            .await;
+            .await
     }
 }
