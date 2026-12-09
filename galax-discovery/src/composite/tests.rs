@@ -658,3 +658,66 @@ async fn test_last_receiver_drop_auto_removes_composite_subscription() {
     .await
     .expect("最后接收端释放后应自动清理聚合订阅");
 }
+
+struct ReconnectDiscoveryClient {
+    calls: AtomicUsize,
+    first_tx: Mutex<Option<watch::Sender<InstanceSnapshot>>>,
+}
+
+#[async_trait]
+impl DiscoveryClient for ReconnectDiscoveryClient {
+    fn client_name(&self) -> &str {
+        "Reconnect"
+    }
+
+    fn client_id(&self) -> &str {
+        "reconnect"
+    }
+
+    async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
+        Ok(vec![inst("1", "svc", 8080)])
+    }
+
+    async fn get_services(&self) -> Result<Vec<String>> {
+        Ok(vec!["svc".to_string()])
+    }
+
+    async fn watch_service(
+        &self,
+        _service_name: &str,
+    ) -> Result<watch::Receiver<InstanceSnapshot>> {
+        let call = self.calls.fetch_add(1, Ordering::AcqRel);
+        let snapshot: InstanceSnapshot = vec![Arc::new(inst("1", "svc", 8080))].into();
+        let (tx, rx) = watch::channel(snapshot);
+        if call == 0 {
+            *self.first_tx.lock() = Some(tx);
+        } else {
+            std::mem::forget(tx);
+        }
+        Ok(rx)
+    }
+}
+
+#[tokio::test]
+async fn test_watch_reconnects_after_source_channel_closes() {
+    let client = Arc::new(ReconnectDiscoveryClient {
+        calls: AtomicUsize::new(0),
+        first_tx: Mutex::new(None),
+    });
+    let composite = CompositeDiscoveryClient::new(vec![client.clone() as Arc<dyn DiscoveryClient>]);
+    let _rx = composite.watch_service("svc").await.expect("建立订阅");
+
+    let first_tx = client.first_tx.lock().take();
+    drop(first_tx);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if client.calls.load(Ordering::Acquire) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("watch 断开后应自动重新订阅");
+}

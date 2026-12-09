@@ -369,26 +369,107 @@ pub(crate) fn spawn_watch_forwarder_task(
     let svc = service_name.to_string();
 
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                changed = rx.changed() => {
-                    if changed.is_err() {
-                        break;
+        crate::metrics::WATCH_CONNECTED
+            .with_label_values(&[&cid, &svc])
+            .set(1);
+
+        'watch: loop {
+            let changed = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    crate::metrics::WATCH_CONNECTED.with_label_values(&[&cid, &svc]).set(0);
+                    break;
+                }
+                changed = rx.changed() => changed,
+            };
+
+            if changed.is_err() {
+                crate::metrics::WATCH_CONNECTED
+                    .with_label_values(&[&cid, &svc])
+                    .set(0);
+                if entry.cancelled.load(Ordering::Acquire)
+                    || !is_client_current(&clients_ref, &client)
+                {
+                    break;
+                }
+                log::warn!(
+                    "服务发现客户端 [id={}] 的服务 [{}] watch 已断开，开始自动重连",
+                    cid,
+                    svc
+                );
+            } else {
+                if entry.cancelled.load(Ordering::Acquire)
+                    || !is_client_current(&clients_ref, &client)
+                {
+                    crate::metrics::WATCH_CONNECTED
+                        .with_label_values(&[&cid, &svc])
+                        .set(0);
+                    log::debug!(
+                        "服务发现客户端 [id={}] 的晚到推送已被丢弃(源已移除或替换)",
+                        cid
+                    );
+                    break;
+                }
+                let snap = rx.borrow().clone();
+                entry.cache.lock().insert(cid.clone(), snap);
+                entry.publish();
+                continue;
+            }
+
+            let mut retry_delay = Duration::from_secs(1);
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        crate::metrics::WATCH_CONNECTED.with_label_values(&[&cid, &svc]).set(0);
+                        break 'watch;
+                    }
+                    _ = tokio::time::sleep(retry_delay) => {}
+                }
+
+                crate::metrics::WATCH_RECONNECTS.inc();
+                match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.watch_service(&svc)).await
+                {
+                    Ok(Ok(mut new_rx)) => {
+                        if entry.cancelled.load(Ordering::Acquire)
+                            || !is_client_current(&clients_ref, &client)
+                        {
+                            crate::metrics::WATCH_CONNECTED
+                                .with_label_values(&[&cid, &svc])
+                                .set(0);
+                            break 'watch;
+                        }
+                        let snap = new_rx.borrow_and_update().clone();
+                        entry.cache.lock().insert(cid.clone(), snap);
+                        entry.publish();
+                        crate::metrics::WATCH_CONNECTED
+                            .with_label_values(&[&cid, &svc])
+                            .set(1);
+                        rx = new_rx;
+                        log::info!("服务发现客户端 [id={}] 的服务 [{}] watch 已恢复", cid, svc);
+                        continue 'watch;
+                    }
+                    Ok(Err(e)) => {
+                        crate::metrics::WATCH_RECONNECT_FAILURES.inc();
+                        log::warn!(
+                            "服务发现客户端 [id={}] 的服务 [{}] watch 重连失败，{} 秒后重试: {:?}",
+                            cid,
+                            svc,
+                            retry_delay.as_secs(),
+                            e
+                        );
+                    }
+                    Err(_) => {
+                        crate::metrics::WATCH_RECONNECT_FAILURES.inc();
+                        log::warn!(
+                            "服务发现客户端 [id={}] 的服务 [{}] watch 重连超时({:?})，{} 秒后重试",
+                            cid,
+                            svc,
+                            INSTANCE_FETCH_TIMEOUT,
+                            retry_delay.as_secs()
+                        );
                     }
                 }
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
             }
-            if entry.cancelled.load(Ordering::Acquire) || !is_client_current(&clients_ref, &client)
-            {
-                log::debug!(
-                    "服务发现客户端 [id={}] 的晚到推送已被丢弃(源已移除或替换)",
-                    cid
-                );
-                break;
-            }
-            let snap = rx.borrow().clone();
-            entry.cache.lock().insert(cid.clone(), snap);
-            entry.publish();
         }
         log::debug!("子源 [id={}] 服务 [{}] watch 转发任务已退出", cid, svc);
     })

@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use prometheus::{IntCounter, register_int_counter};
+use prometheus::{IntCounter, IntGaugeVec, register_int_counter, register_int_gauge_vec};
 
 /// 健康检查失败次数累计(实例变为不健康)。
 pub(crate) static HC_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
@@ -25,4 +25,32 @@ pub(crate) static HC_RECOVERIES: LazyLock<IntCounter> = LazyLock::new(|| {
         "健康检查恢复次数(实例标记为健康)"
     )
     .expect("注册 galax_hc_recoveries_total 指标失败")
+});
+
+/// 实例订阅重连尝试累计次数。
+pub(crate) static WATCH_RECONNECTS: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "galax_lb_instance_watch_reconnects_total",
+        "负载均衡实例订阅重连尝试累计次数"
+    )
+    .expect("注册 galax_lb_instance_watch_reconnects_total 指标失败")
+});
+
+/// 实例订阅重连失败累计次数。
+pub(crate) static WATCH_RECONNECT_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "galax_lb_instance_watch_reconnect_failures_total",
+        "负载均衡实例订阅重连失败累计次数"
+    )
+    .expect("注册 galax_lb_instance_watch_reconnect_failures_total 指标失败")
+});
+
+/// 服务实例 watch 连接状态。
+pub(crate) static WATCH_CONNECTED: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register_int_gauge_vec!(
+        "galax_lb_instance_watch_connected",
+        "负载均衡服务实例 watch 连接状态(1=已连接,0=已断开)",
+        &["service"]
+    )
+    .expect("注册 galax_lb_instance_watch_connected 指标失败")
 });

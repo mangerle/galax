@@ -5,6 +5,7 @@ pub mod dns_impl;
 pub mod error;
 pub mod eureka;
 mod hub;
+mod metrics;
 pub mod nacos_impl;
 pub mod static_impl;
 

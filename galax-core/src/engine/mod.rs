@@ -235,12 +235,14 @@ impl Gateway {
     /// 进入优雅停机状态，拒绝新请求并清理 SSE 会话。
     pub fn shutdown(&self) {
         self.engine.lifecycle.begin_drain();
+        self.engine.lb_registry.shutdown();
         self.engine.session_registry.shutdown();
     }
 
     /// 将网关标记为不可恢复故障，拒绝新请求并清理 SSE 会话。
     pub fn fail(&self) {
         self.engine.lifecycle.fail();
+        self.engine.lb_registry.shutdown();
         self.engine.session_registry.shutdown();
     }
 

@@ -22,3 +22,4 @@ serde_json = { workspace = true }
 reqwest = { workspace = true }
 tokio-util = { workspace = true }
 parking_lot = { workspace = true }
+prometheus = { workspace = true }
