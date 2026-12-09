@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use galax_common::{DiscoveryConfig, DynamicConfig, TimeoutConfig};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::LoadBalancerRegistry;
-use galax_router::RouteRegistry;
+use galax_router::{Route, RouteRegistry};
 
 use crate::proxy::timeout::GlobalTimeouts;
 
@@ -53,8 +53,8 @@ impl ProxyEngine {
 }
 
 pub(crate) use builder::{
-    PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, try_build_state,
-    try_rebuild_state_selective,
+    PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
+    try_build_state, try_rebuild_state_selective,
 };
 pub(crate) use mcp::prefetch_mcp_openapi;
 
@@ -62,8 +62,13 @@ pub(crate) use mcp::prefetch_mcp_openapi;
 pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
 
 /// 网关运行期核心状态，保证路由树与插件执行链更新的绝对原子一致性
+#[derive(Clone)]
 pub struct GatewayState {
     pub route_registry: Arc<RouteRegistry>,
+    /// 自动发现衍生的兜底路由（service_name -> 路由），与显式路由树分离，服务上下线不触发主路由树重建
+    pub dynamic_routes: Arc<HashMap<String, Arc<Route>>>,
+    /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
+    pub global_plugin_chain: PluginChain,
     pub plugin_cache: Arc<PluginCache>,
     pub tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
     pub mcp_registry: Arc<galax_mcp::McpRegistry>,
@@ -209,7 +214,8 @@ impl Gateway {
 
     /// 当前生效路由总数
     pub fn route_count(&self) -> usize {
-        self.engine.state.load().route_registry.routes().len()
+        let state = self.engine.state.load();
+        state.route_registry.route_count() + state.dynamic_routes.len()
     }
 
     /// 注册当前生效的动态配置

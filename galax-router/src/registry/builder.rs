@@ -7,26 +7,30 @@ use galax_common::RouteDefinition;
 
 use crate::route::{CompiledHostPattern, Route};
 
+use super::RouteEntry;
 use super::fallback::{
     FallbackEntry, RouteChain, catch_all_bare_prefix, extract_static_first_segment,
 };
 use super::path_util::{format_matchit_path, validate_wildcard_placement};
 
+type PathEntriesMap<T> = HashMap<String, Vec<Arc<RouteEntry<T>>>>;
+type HostBucketPathsMap<T> = HashMap<String, PathEntriesMap<T>>;
+
 /// 单个 Host 维度下的独立路由索引桶（包含独立的 Radix Tree 与冲突回退链）。
 ///
 /// 通过按 Host 分桶，不同域名的同路径路由（如 100 个域名的 `/api/**`）彻底隔离在
 /// 各自的 `MatchitRouter` 中，且单桶冲突产生的 `fallbacks` 不会拖累其他域名的快速路径。
-pub(crate) struct HostBucket {
-    pub(crate) router: MatchitRouter<RouteChain>,
-    pub(crate) fallbacks: Vec<FallbackEntry>,
+pub(crate) struct HostBucket<T = ()> {
+    pub(crate) router: MatchitRouter<RouteChain<T>>,
+    pub(crate) fallbacks: Vec<FallbackEntry<T>>,
 }
 
-/// 构建期输出的分桶路由索引集合（以 `Arc<HostBucket>` 包装，支持增量 Cow 局部重建）。
-pub(crate) struct BuiltBuckets {
-    pub(crate) routes: HashMap<String, Arc<Route>>,
-    pub(crate) exact_buckets: HashMap<String, Arc<HostBucket>>,
-    pub(crate) wildcard_buckets: Vec<(String, Arc<HostBucket>)>,
-    pub(crate) global_bucket: Arc<HostBucket>,
+/// 构建期输出的分桶路由索引集合（以 `Arc<HostBucket<T>>` 包装，支持增量 Cow 局部重建）。
+pub(crate) struct BuiltBuckets<T = ()> {
+    pub(crate) entries: HashMap<String, Arc<RouteEntry<T>>>,
+    pub(crate) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
+    pub(crate) wildcard_buckets: Vec<(String, Arc<HostBucket<T>>)>,
+    pub(crate) global_bucket: Arc<HostBucket<T>>,
 }
 
 /// 单条路由归属的目标桶集合，供全量构建与增量重建共享。
@@ -87,31 +91,37 @@ fn extract_formatted_patterns(route: &Route) -> anyhow::Result<Vec<String>> {
     Ok(formatted_patterns)
 }
 
-/// 根据路由定义列表构建按 Host 分桶的多级路由索引。
-pub(crate) fn build_registry_buckets(
+/// 根据路由定义列表与载荷构造回调构建按 Host 分桶的多级路由索引。
+pub(crate) fn build_registry_buckets<T, F>(
     definitions: Vec<RouteDefinition>,
-) -> anyhow::Result<BuiltBuckets> {
-    let mut routes = HashMap::new();
-    let mut global_paths: HashMap<String, Vec<Arc<Route>>> = HashMap::new();
-    let mut exact_paths: HashMap<String, HashMap<String, Vec<Arc<Route>>>> = HashMap::new();
-    let mut wildcard_paths: HashMap<String, HashMap<String, Vec<Arc<Route>>>> = HashMap::new();
+    mut build_payload: F,
+) -> anyhow::Result<BuiltBuckets<T>>
+where
+    F: FnMut(&Arc<Route>) -> anyhow::Result<T>,
+{
+    let mut entries = HashMap::new();
+    let mut global_paths: PathEntriesMap<T> = HashMap::new();
+    let mut exact_paths: HostBucketPathsMap<T> = HashMap::new();
+    let mut wildcard_paths: HostBucketPathsMap<T> = HashMap::new();
 
     for def in definitions {
         let route_id = def.id.clone();
-        if routes.contains_key(&route_id) {
+        if entries.contains_key(&route_id) {
             log::warn!("路由 id [{}] 重复定义,已忽略后出现的定义", route_id);
             continue;
         }
         let route = Arc::new(Route::from(def));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let targets = collect_route_bucket_targets(&route);
+        let data = build_payload(&route)?;
+        let entry = Arc::new(RouteEntry { route, data });
 
         if targets.is_global {
             for pattern in &formatted_patterns {
                 global_paths
                     .entry(pattern.clone())
                     .or_default()
-                    .push(route.clone());
+                    .push(entry.clone());
             }
         } else {
             for host in targets.exact {
@@ -120,7 +130,7 @@ pub(crate) fn build_registry_buckets(
                     bucket_map
                         .entry(pattern.clone())
                         .or_default()
-                        .push(route.clone());
+                        .push(entry.clone());
                 }
             }
             for pat in targets.wildcard {
@@ -129,12 +139,12 @@ pub(crate) fn build_registry_buckets(
                     bucket_map
                         .entry(pattern.clone())
                         .or_default()
-                        .push(route.clone());
+                        .push(entry.clone());
                 }
             }
         }
 
-        routes.insert(route_id, route);
+        entries.insert(route_id, entry);
     }
 
     let global_bucket = Arc::new(build_host_bucket(global_paths));
@@ -148,23 +158,27 @@ pub(crate) fn build_registry_buckets(
         .collect();
 
     Ok(BuiltBuckets {
-        routes,
+        entries,
         exact_buckets,
         wildcard_buckets,
         global_bucket,
     })
 }
 
-/// 基于现有桶映射执行局部增量重建（Cow 复用所有未受影响的 `Arc<HostBucket>`）。
-pub(crate) fn apply_incremental_bucket_changes(
-    base_routes: &HashMap<String, Arc<Route>>,
-    base_exact: &HashMap<String, Arc<HostBucket>>,
-    base_wildcard: &[(String, Arc<HostBucket>)],
-    base_global: &Arc<HostBucket>,
+/// 基于现有桶映射执行局部增量重建（Cow 复用所有未受影响的 `Arc<HostBucket<T>>`）。
+pub(crate) fn apply_incremental_bucket_changes<T, F>(
+    base_entries: &HashMap<String, Arc<RouteEntry<T>>>,
+    base_exact: &HashMap<String, Arc<HostBucket<T>>>,
+    base_wildcard: &[(String, Arc<HostBucket<T>>)],
+    base_global: &Arc<HostBucket<T>>,
     upserts: Vec<RouteDefinition>,
     removals: &[String],
-) -> anyhow::Result<BuiltBuckets> {
-    let mut routes = base_routes.clone();
+    mut build_payload: F,
+) -> anyhow::Result<BuiltBuckets<T>>
+where
+    F: FnMut(&Arc<Route>) -> anyhow::Result<T>,
+{
+    let mut entries = base_entries.clone();
     let mut dirty_global = false;
     let mut dirty_exact: HashSet<String> = HashSet::new();
     let mut dirty_wildcard: HashSet<String> = HashSet::new();
@@ -185,9 +199,9 @@ pub(crate) fn apply_incremental_bucket_changes(
         };
 
     for id in removals {
-        if let Some(old_route) = routes.remove(id) {
+        if let Some(old_entry) = entries.remove(id) {
             mark_dirty(
-                &old_route,
+                &old_entry.route,
                 &mut dirty_global,
                 &mut dirty_exact,
                 &mut dirty_wildcard,
@@ -198,15 +212,17 @@ pub(crate) fn apply_incremental_bucket_changes(
     for def in upserts {
         let route = Arc::new(Route::from(def));
         let _ = extract_formatted_patterns(&route)?;
+        let data = build_payload(&route)?;
+        let new_entry = Arc::new(RouteEntry { route, data });
         mark_dirty(
-            &route,
+            &new_entry.route,
             &mut dirty_global,
             &mut dirty_exact,
             &mut dirty_wildcard,
         );
-        if let Some(old_route) = routes.insert(route.id.clone(), route) {
+        if let Some(old_entry) = entries.insert(new_entry.route.id.clone(), new_entry) {
             mark_dirty(
-                &old_route,
+                &old_entry.route,
                 &mut dirty_global,
                 &mut dirty_exact,
                 &mut dirty_wildcard,
@@ -214,13 +230,13 @@ pub(crate) fn apply_incremental_bucket_changes(
         }
     }
 
-    let mut dirty_global_paths: HashMap<String, Vec<Arc<Route>>> = HashMap::new();
-    let mut dirty_exact_paths: HashMap<String, HashMap<String, Vec<Arc<Route>>>> = HashMap::new();
-    let mut dirty_wildcard_paths: HashMap<String, HashMap<String, Vec<Arc<Route>>>> =
-        HashMap::new();
+    let mut dirty_global_paths: PathEntriesMap<T> = HashMap::new();
+    let mut dirty_exact_paths: HostBucketPathsMap<T> = HashMap::new();
+    let mut dirty_wildcard_paths: HostBucketPathsMap<T> = HashMap::new();
 
     if dirty_global || !dirty_exact.is_empty() || !dirty_wildcard.is_empty() {
-        for route in routes.values() {
+        for entry in entries.values() {
+            let route = &entry.route;
             let targets = collect_route_bucket_targets(route);
             if targets.is_global {
                 if dirty_global {
@@ -228,7 +244,7 @@ pub(crate) fn apply_incremental_bucket_changes(
                         dirty_global_paths
                             .entry(format_matchit_path(p))
                             .or_default()
-                            .push(route.clone());
+                            .push(entry.clone());
                     }
                 }
             } else {
@@ -238,7 +254,7 @@ pub(crate) fn apply_incremental_bucket_changes(
                         for p in route.predicates.path.as_deref().unwrap_or(&[]) {
                             map.entry(format_matchit_path(p))
                                 .or_default()
-                                .push(route.clone());
+                                .push(entry.clone());
                         }
                     }
                 }
@@ -248,7 +264,7 @@ pub(crate) fn apply_incremental_bucket_changes(
                         for p in route.predicates.path.as_deref().unwrap_or(&[]) {
                             map.entry(format_matchit_path(p))
                                 .or_default()
-                                .push(route.clone());
+                                .push(entry.clone());
                         }
                     }
                 }
@@ -271,7 +287,7 @@ pub(crate) fn apply_incremental_bucket_changes(
         }
     }
 
-    let mut wildcard_map: HashMap<String, Arc<HostBucket>> =
+    let mut wildcard_map: HashMap<String, Arc<HostBucket<T>>> =
         base_wildcard.iter().cloned().collect();
     for key in dirty_wildcard {
         if let Some(map) = dirty_wildcard_paths.remove(&key) {
@@ -283,18 +299,19 @@ pub(crate) fn apply_incremental_bucket_changes(
     let wildcard_buckets = wildcard_map.into_iter().collect();
 
     Ok(BuiltBuckets {
-        routes,
+        entries,
         exact_buckets,
         wildcard_buckets,
         global_bucket,
     })
 }
 
-/// 构建单个 `HostBucket`（独立的 `MatchitRouter` 与按 `min_order` 升序排列的 `fallbacks`）。
-fn build_host_bucket(path_to_routes: HashMap<String, Vec<Arc<Route>>>) -> HostBucket {
+/// 构建单个 `HostBucket<T>`（独立的 `MatchitRouter` 与按 `min_order` 升序排列的 `fallbacks`）。
+fn build_host_bucket<T>(path_to_routes: HashMap<String, Vec<Arc<RouteEntry<T>>>>) -> HostBucket<T> {
     let mut router = MatchitRouter::new();
-    let mut fallbacks: Vec<FallbackEntry> = Vec::new();
-    let mut path_entries: Vec<(String, Vec<Arc<Route>>)> = path_to_routes.into_iter().collect();
+    let mut fallbacks: Vec<FallbackEntry<T>> = Vec::new();
+    let mut path_entries: Vec<(String, Vec<Arc<RouteEntry<T>>>)> =
+        path_to_routes.into_iter().collect();
     path_entries.sort_by(|(a, _), (b, _)| {
         a.ends_with("{*path}")
             .cmp(&b.ends_with("{*path}"))
@@ -302,7 +319,7 @@ fn build_host_bucket(path_to_routes: HashMap<String, Vec<Arc<Route>>>) -> HostBu
     });
 
     for (path, mut chain_routes) in path_entries {
-        chain_routes.sort_by_key(|r| r.order);
+        chain_routes.sort_by_key(|e| e.route.order);
         let chain = RouteChain {
             routes: chain_routes,
         };
@@ -349,7 +366,7 @@ fn build_host_bucket(path_to_routes: HashMap<String, Vec<Arc<Route>>>) -> HostBu
         f.chain
             .routes
             .iter()
-            .map(|r| r.order)
+            .map(|e| e.route.order)
             .min()
             .unwrap_or(i32::MAX)
     });

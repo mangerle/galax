@@ -1,4 +1,4 @@
-use super::builder::merge_routes;
+use super::builder::{build_dynamic_routes, collect_explicit_routes};
 use super::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -115,17 +115,16 @@ fn test_merge_routes_avoids_duplicate_uri() {
     discovered.insert("user-service".to_string());
     discovered.insert("order-service".to_string());
 
-    let merged = merge_routes(&base, &discovered);
+    let dynamic_routes = build_dynamic_routes(&base, &discovered);
 
     assert_eq!(
-        merged.len(),
-        2,
-        "1 显式 + 1 兜底(user-service 显式已存在被跳过)"
+        dynamic_routes.len(),
+        1,
+        "1 条兜底(user-service 显式已存在被跳过)"
     );
 
-    let order_route = merged
-        .iter()
-        .find(|r| r.id == "dynamic-order-service-route")
+    let order_route = dynamic_routes
+        .get("order-service")
         .expect("应补全 order-service 兜底路由");
     assert_eq!(order_route.uri, "lb://order-service");
     assert_eq!(
@@ -152,10 +151,9 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
     let mut discovered = HashSet::new();
     discovered.insert("secure-svc".to_string());
 
-    let merged = merge_routes(&base, &discovered);
-    let route = merged
-        .iter()
-        .find(|r| r.id == "dynamic-secure-svc-route")
+    let dynamic_routes = build_dynamic_routes(&base, &discovered);
+    let route = dynamic_routes
+        .get("secure-svc")
         .expect("应自动生成兜底路由");
 
     assert_eq!(
@@ -259,14 +257,18 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
     );
 
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
-    // 注入发现服务集:动态兜底路由 /svc1/** 参与构建
+    let state_v0 = gw.state.load_full();
+    // 注入发现服务集:动态兜底路由 /svc1/** 参与构建且不触发显式路由树重建
     gw.replace_discovered_services(HashSet::from(["svc1".to_string()]))
         .await;
     let state_v1 = gw.state.load_full();
+    assert!(
+        Arc::ptr_eq(&state_v0.route_registry, &state_v1.route_registry),
+        "动态发现服务变化不得重建显式路由树"
+    );
     let route1 = state_v1
-        .route_registry
-        .routes()
-        .get("dynamic-svc1-route")
+        .dynamic_routes
+        .get("svc1")
         .expect("发现服务应生成动态兜底路由");
     assert_eq!(route1.uri, "lb://svc1", "初始服务配置 http 对应 lb:// 目标");
 
@@ -282,14 +284,9 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
     .await;
 
     let state_v2 = gw.state.load_full();
-    assert!(
-        !Arc::ptr_eq(&state_v1.route_registry, &state_v2.route_registry),
-        "Service 协议/TLS 变更影响动态兜底路由目标,必须重建 route_registry"
-    );
     let route2 = state_v2
-        .route_registry
-        .routes()
-        .get("dynamic-svc1-route")
+        .dynamic_routes
+        .get("svc1")
         .expect("重建后兜底路由仍存在");
     assert_eq!(
         route2.uri, "lb:wss://svc1",
@@ -342,7 +339,7 @@ fn test_mcp_route_generation_and_plugins() {
         },
     });
 
-    let merged = merge_routes(&base, &HashSet::new());
+    let merged = collect_explicit_routes(&base);
     let mcp_route = merged
         .iter()
         .find(|r| r.id == MCP_ROUTE_ID)

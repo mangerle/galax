@@ -8,7 +8,7 @@ pub use galax_common::{
     HeaderMatch, PluginDefinition, Predicates, RegexSpec, RouteDefinition, TcpKeepaliveConfig,
     TimeoutConfig, UpstreamTarget,
 };
-pub use registry::RouteRegistry;
+pub use registry::{RouteEntry, RouteMatch, RouteRegistry};
 pub use route::Route;
 
 #[cfg(test)]

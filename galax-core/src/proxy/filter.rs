@@ -154,6 +154,14 @@ impl ProxyEngine {
             if let Some(route) = match_result {
                 let plugins = state.plugin_cache.get(&route.id).cloned();
                 (Some(route.clone()), plugins)
+            } else if !state.dynamic_routes.is_empty()
+                && let Some(first_seg) = path.split('/').find(|s| !s.is_empty())
+                && let Some(dyn_route) = state.dynamic_routes.get(first_seg)
+            {
+                (
+                    Some(dyn_route.clone()),
+                    Some(state.global_plugin_chain.clone()),
+                )
             } else if let Some((mcp_route, plugins)) =
                 handler::match_mcp_fallback_route(&state, path)
             {

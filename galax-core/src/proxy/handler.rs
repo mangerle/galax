@@ -484,9 +484,9 @@ pub(crate) fn match_mcp_fallback_route(
     }
     let mcp_route = state
         .route_registry
-        .routes()
+        .entries()
         .get(crate::engine::MCP_ROUTE_ID)
-        .cloned()?;
+        .map(|e| e.route.clone())?;
     let plugins = state.plugin_cache.get(&mcp_route.id).cloned();
     Some((mcp_route, plugins))
 }

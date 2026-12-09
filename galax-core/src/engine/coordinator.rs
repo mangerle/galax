@@ -9,8 +9,8 @@ use galax_discovery::build_discovery_client_from_config;
 use galax_router::{RouteRegistry, UpstreamTarget};
 
 use super::{
-    Gateway, GatewayState, PrefetchedOpenapi, SelectiveRebuildParams, collect_active_plugin_keys,
-    prefetch_mcp_openapi, try_build_state, try_rebuild_state_selective,
+    Gateway, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
+    collect_active_plugin_keys, prefetch_mcp_openapi, try_build_state, try_rebuild_state_selective,
 };
 
 type LbConfigMaps = (
@@ -55,15 +55,9 @@ impl Gateway {
                 new_services.insert(service_id.to_string(), Arc::new(new_runtime));
                 let new_registry = galax_mcp::McpRegistry::new_from_map(new_services);
                 updated = true;
-                Arc::new(GatewayState {
-                    route_registry: current.route_registry.clone(),
-                    plugin_cache: current.plugin_cache.clone(),
-                    tls_cert_manager: current.tls_cert_manager.clone(),
-                    mcp_registry: Arc::new(new_registry),
-                    mcp_custom_paths: current.mcp_custom_paths.clone(),
-                    mcp_path_prefix: current.mcp_path_prefix.clone(),
-                    mcp_sse_endpoint_mode: current.mcp_sse_endpoint_mode,
-                })
+                let mut next_state = (**current).clone();
+                next_state.mcp_registry = Arc::new(new_registry);
+                Arc::new(next_state)
             } else {
                 current.clone()
             }
@@ -280,7 +274,7 @@ impl Gateway {
             }
         };
 
-        let merged_count = new_state.route_registry.routes().len();
+        let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
 
         self.base_config.store(config_arc.clone());
         if let Some((policies, hc)) = lb_configs {
@@ -412,9 +406,8 @@ impl Gateway {
 
     /// 全量替换服务发现衍生的服务名集合。
     ///
-    /// 服务名集合变更仅影响路由表与路由级插件缓存，不涉及 TLS 证书与 MCP 注册表，
-    /// 因此通过选择性重建直接复用旧 `TlsCertificateManager` 与 `McpRegistry`，
-    /// 避免周期性服务发现轮询引发证书重载与 MCP OpenAPI 预取抖动。
+    /// 由于动态发现兜底路由已与显式路由树分离，服务上下线只需 O(N) 重建轻量 `dynamic_routes`
+    /// 映射并浅拷贝替换 `GatewayState`，彻底避免主路由树与插件缓存的冷路径抖动。
     pub async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
         let _guard = self.control.state_mutex.lock().await;
         let base = self.base_config.load_full();
@@ -422,50 +415,13 @@ impl Gateway {
         let base_routes_count = base.routes.len();
         let discovered_count = services.len();
 
-        let config_for_build = base.clone();
-        let services_for_build = services;
-        let services_clone = services_for_build.clone();
-        let default_paths_owned = self.control.default_cert_paths.clone();
-        let instance_cache = self.control.plugin_instance_cache.clone();
-        let build_result = tokio::task::spawn_blocking(move || {
-            let default_paths = default_paths_owned
-                .as_ref()
-                .map(|(c, k)| (c.as_str(), k.as_str()));
-            let empty_prefetched = HashMap::new();
-            try_rebuild_state_selective(SelectiveRebuildParams {
-                base: &config_for_build,
-                discovered: &services_clone,
-                default_cert_paths: default_paths,
-                prev: &prev,
-                need_route: true,
-                need_tls: false,
-                need_mcp: false,
-                global_plugins_unchanged: true,
-                prefetched: &empty_prefetched,
-                instance_cache: &instance_cache,
-            })
-        })
-        .await;
+        let dynamic_routes = Arc::new(build_dynamic_routes(&base, &services));
+        let mut next_state = (*prev).clone();
+        next_state.dynamic_routes = dynamic_routes;
+        let new_state = Arc::new(next_state);
+        let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
 
-        let new_state = match build_result {
-            Ok(Ok(s)) => Arc::new(s),
-            Ok(Err(e)) => {
-                self.handle_rebuild_failure("服务发现变更", &e);
-                return false;
-            }
-            Err(e) => {
-                self.handle_rebuild_failure(
-                    "服务发现变更",
-                    &anyhow::anyhow!("重建 state 任务 join 失败: {e}"),
-                );
-                return false;
-            }
-        };
-
-        let merged_count = new_state.route_registry.routes().len();
-        self.control
-            .discovered_services
-            .store(Arc::new(services_for_build));
+        self.control.discovered_services.store(Arc::new(services));
         self.state.store(new_state.clone());
         let active_services = collect_active_lb_services(
             &new_state.route_registry,
@@ -474,12 +430,6 @@ impl Gateway {
         self.lb_registry.gc_unused(&active_services);
 
         drop(_guard);
-
-        let active_keys =
-            collect_active_plugin_keys(&base.global_plugins, &new_state.route_registry);
-        self.control
-            .plugin_instance_cache
-            .cleanup_orphans(&active_keys);
 
         self.handle_rebuild_success(merged_count, base_routes_count, discovered_count);
         true
@@ -533,8 +483,8 @@ fn collect_active_lb_services(
     discovered: &HashSet<String>,
 ) -> HashSet<String> {
     let mut active = discovered.clone();
-    for route in route_registry.routes().values() {
-        if let UpstreamTarget::LoadBalance { service_name, .. } = &route.target {
+    for entry in route_registry.entries().values() {
+        if let UpstreamTarget::LoadBalance { service_name, .. } = &entry.route.target {
             active.insert(service_name.clone());
         }
     }

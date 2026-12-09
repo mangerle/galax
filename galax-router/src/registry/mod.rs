@@ -17,27 +17,28 @@ use crate::route::Route;
 use builder::{HostBucket, apply_incremental_bucket_changes, build_registry_buckets};
 use matcher::match_across_buckets;
 
+/// 路由树挂载的编译期节点，聚合不可变 [`Route`] 与调用方自定义编译载荷 `T`。
+#[derive(Debug)]
+pub struct RouteEntry<T = ()> {
+    pub route: Arc<Route>,
+    pub data: T,
+}
+
 /// 路由匹配成功的结果元组：匹配到的运行时路由引用 + 解析出的路径参数对列表
 pub type RouteMatch<'a> = (&'a Arc<Route>, Vec<(String, String)>);
 
-/// 多级 Host 分桶 + Radix Tree 路由注册中心。
-pub struct RouteRegistry {
-    routes: HashMap<String, Arc<Route>>,
-    pub(super) exact_buckets: HashMap<String, Arc<HostBucket>>,
-    pub(super) wildcard_buckets: Vec<(String, Arc<HostBucket>)>,
-    pub(super) global_bucket: Arc<HostBucket>,
+/// 多级 Host 分桶 + Radix Tree 泛型路由注册中心。
+pub struct RouteRegistry<T = ()> {
+    entries: HashMap<String, Arc<RouteEntry<T>>>,
+    pub(super) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
+    pub(super) wildcard_buckets: Vec<(String, Arc<HostBucket<T>>)>,
+    pub(super) global_bucket: Arc<HostBucket<T>>,
 }
 
-impl RouteRegistry {
-    /// 根据一组路由定义构建多级 Host 分桶路由注册中心。
+impl RouteRegistry<()> {
+    /// 根据一组路由定义构建无附加编译载荷的路由注册中心。
     pub fn new(definitions: Vec<RouteDefinition>) -> anyhow::Result<Self> {
-        let built = build_registry_buckets(definitions)?;
-        Ok(Self {
-            routes: built.routes,
-            exact_buckets: built.exact_buckets,
-            wildcard_buckets: built.wildcard_buckets,
-            global_bucket: built.global_bucket,
-        })
+        Self::with_payload(definitions, |_| Ok(()))
     }
 
     /// 按增量变更局部重建受影响的 `HostBucket`（Cow 复用未受影响的桶）。
@@ -46,20 +47,7 @@ impl RouteRegistry {
         upserts: Vec<RouteDefinition>,
         removals: &[String],
     ) -> anyhow::Result<Self> {
-        let built = apply_incremental_bucket_changes(
-            &self.routes,
-            &self.exact_buckets,
-            &self.wildcard_buckets,
-            &self.global_bucket,
-            upserts,
-            removals,
-        )?;
-        Ok(Self {
-            routes: built.routes,
-            exact_buckets: built.exact_buckets,
-            wildcard_buckets: built.wildcard_buckets,
-            global_bucket: built.global_bucket,
-        })
+        self.apply_route_changes_with(upserts, removals, |_| Ok(()))
     }
 
     /// 新增或更新单条路由并返回局部重建后的新注册中心。
@@ -70,6 +58,52 @@ impl RouteRegistry {
     /// 移除指定路由并返回局部重建后的新注册中心。
     pub fn with_removed_route(&self, route_id: &str) -> anyhow::Result<Self> {
         self.apply_route_changes(Vec::new(), &[route_id.to_string()])
+    }
+}
+
+impl<T> RouteRegistry<T> {
+    /// 根据一组路由定义与载荷构建函数创建泛型路由注册中心。
+    pub fn with_payload<F>(
+        definitions: Vec<RouteDefinition>,
+        build_payload: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnMut(&Arc<Route>) -> anyhow::Result<T>,
+    {
+        let built = build_registry_buckets(definitions, build_payload)?;
+        Ok(Self {
+            entries: built.entries,
+            exact_buckets: built.exact_buckets,
+            wildcard_buckets: built.wildcard_buckets,
+            global_bucket: built.global_bucket,
+        })
+    }
+
+    /// 按增量变更局部重建受影响的 `HostBucket<T>`（Cow 复用未受影响的桶）。
+    pub fn apply_route_changes_with<F>(
+        &self,
+        upserts: Vec<RouteDefinition>,
+        removals: &[String],
+        build_payload: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnMut(&Arc<Route>) -> anyhow::Result<T>,
+    {
+        let built = apply_incremental_bucket_changes(
+            &self.entries,
+            &self.exact_buckets,
+            &self.wildcard_buckets,
+            &self.global_bucket,
+            upserts,
+            removals,
+            build_payload,
+        )?;
+        Ok(Self {
+            entries: built.entries,
+            exact_buckets: built.exact_buckets,
+            wildcard_buckets: built.wildcard_buckets,
+            global_bucket: built.global_bucket,
+        })
     }
 
     /// 匹配请求（单值 Header 查找便捷方法）。
@@ -90,6 +124,21 @@ impl RouteRegistry {
         })
     }
 
+    /// 高性能零分配路由匹配，直接返回编译期节点 `&Arc<RouteEntry<T>>`（不提取 `path_params`）。
+    pub fn match_route_fast_entry<F>(
+        &self,
+        path: &str,
+        method: &str,
+        query_str: Option<&str>,
+        get_headers: F,
+    ) -> Option<&Arc<RouteEntry<T>>>
+    where
+        F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    {
+        match_across_buckets(self, path, method, query_str, get_headers, false)
+            .map(|(entry, _)| entry)
+    }
+
     /// 高性能零分配路由匹配（不提取 `path_params`，供数据面热路径使用）。
     pub fn match_route_fast<F>(
         &self,
@@ -101,8 +150,8 @@ impl RouteRegistry {
     where
         F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
     {
-        match_across_buckets(self, path, method, query_str, get_headers, false)
-            .map(|(route, _)| route)
+        self.match_route_fast_entry(path, method, query_str, get_headers)
+            .map(|entry| &entry.route)
     }
 
     /// 匹配请求（支持多值 Header 遍历）。
@@ -117,11 +166,17 @@ impl RouteRegistry {
         F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
     {
         match_across_buckets(self, path, method, query_str, get_headers, true)
+            .map(|(entry, params)| (&entry.route, params))
     }
 
-    /// 获取所有的路由列表。
-    pub fn routes(&self) -> &HashMap<String, Arc<Route>> {
-        &self.routes
+    /// 获取全量路由编译节点映射。
+    pub fn entries(&self) -> &HashMap<String, Arc<RouteEntry<T>>> {
+        &self.entries
+    }
+
+    /// 获取已注册路由条数。
+    pub fn route_count(&self) -> usize {
+        self.entries.len()
     }
 
     /// 统计全局桶内含指定路径后缀的回退条目数量（仅测试辅助使用）。

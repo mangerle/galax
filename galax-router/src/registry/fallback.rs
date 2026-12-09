@@ -1,22 +1,30 @@
-use crate::route::Route;
+use super::RouteEntry;
 use std::sync::Arc;
 
 /// 挂载在 Radix Tree 节点的候选路由链
-#[derive(Clone, Debug)]
-pub struct RouteChain {
-    /// 候选路由列表，按 Order 升序 (数值越小越优先) 排序
-    pub routes: Vec<Arc<Route>>,
+#[derive(Debug)]
+pub struct RouteChain<T = ()> {
+    /// 候选路由条目列表，按 Order 升序 (数值越小越优先) 排序
+    pub routes: Vec<Arc<RouteEntry<T>>>,
+}
+
+impl<T> Clone for RouteChain<T> {
+    fn clone(&self) -> Self {
+        Self {
+            routes: self.routes.clone(),
+        }
+    }
 }
 
 /// 回退链条目。
 ///
 /// 树外的冲突路由没有 matchit 路径校验,评估时必须用 [`matches_fallback_path`]
 /// 对每条模式做路径约束,否则任意路径的请求都可能命中回退路由并被错误转发。
-pub(crate) struct FallbackEntry {
+pub(crate) struct FallbackEntry<T = ()> {
     /// 该条目的路径模式列表(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`),
     /// 评估时按 OR 语义做路径约束；每个条目附带预计算的静态首段前缀，用于快速剪枝。
     pub(crate) paths: Vec<(String, Option<String>)>,
-    pub(crate) chain: RouteChain,
+    pub(crate) chain: RouteChain<T>,
 }
 
 /// 提取路径模式的静态首段前缀（如 `/api/{*path}` -> `Some("api")`）；

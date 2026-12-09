@@ -186,8 +186,23 @@ impl Route {
     pub fn matches_predicates_borrowed<FH, FQ>(
         &self,
         method: &str,
+        get_headers: FH,
+        match_query_param: FQ,
+    ) -> bool
+    where
+        FH: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+        FQ: FnMut(&str, &mut dyn FnMut(&str) -> bool) -> bool,
+    {
+        self.matches_predicates_borrowed_ext(method, get_headers, match_query_param, false)
+    }
+
+    /// 零克隆借用版断言谓词评估扩展版：支持 `skip_host_check` 跳过已由 Host 分桶保证的冗余 Host 校验。
+    pub fn matches_predicates_borrowed_ext<FH, FQ>(
+        &self,
+        method: &str,
         mut get_headers: FH,
         mut match_query_param: FQ,
+        skip_host_check: bool,
     ) -> bool
     where
         FH: FnMut(&str, &mut dyn FnMut(&str) -> bool),
@@ -215,8 +230,8 @@ impl Route {
             }
         }
 
-        // 3. Host 断言校验 (多条 OR，请求侧仅规范化一次并在预编译模式上匹配)
-        if !self.compiled_hosts.is_empty() {
+        // 3. Host 断言校验 (多条 OR，已由 Host 专属桶命中的路由可跳过冗余校验)
+        if !skip_host_check && !self.compiled_hosts.is_empty() {
             let mut matched = false;
             get_headers("Host", &mut |raw_host| {
                 let actual = trim_trailing_dot(strip_ipv6_brackets(clean_host_port(raw_host)));

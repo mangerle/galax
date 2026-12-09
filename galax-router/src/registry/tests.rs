@@ -610,29 +610,29 @@ fn test_host_bucketing_cross_bucket_order_priority() {
 }
 
 #[test]
-fn test_zero_alloc_query_first_param_wins() {
-    let mut def = RouteDefinition::new("q-first", "lb://svc");
+fn test_zero_alloc_query_multi_value_or_semantics() {
+    let mut def = RouteDefinition::new("q-multi", "lb://svc");
     def.predicates = Predicates {
         path: Some(vec!["/items".to_string()]),
         query: Some(HashMap::from([(
             "env".to_string(),
-            HeaderMatch::Exact("prod".to_string()),
+            HeaderMatch::Exact("gray".to_string()),
         )])),
         ..Default::default()
     };
     let registry = RouteRegistry::new(vec![def]).unwrap();
 
-    // 首个同名参数为 gray，即使后续有 env=prod 也不应越权命中
-    assert!(
-        registry
-            .match_route_fast("/items", "GET", Some("a=1&env=gray&env=prod"), |_, _| {})
-            .is_none()
-    );
-    // 首个同名参数为 prod 则命中
+    // 重复同名参数满足多值 OR 语义：第二个 env=gray 命中即通过
     assert!(
         registry
             .match_route_fast("/items", "GET", Some("a=1&env=prod&env=gray"), |_, _| {})
             .is_some()
+    );
+    // 无任一同名参数匹配时返回 None
+    assert!(
+        registry
+            .match_route_fast("/items", "GET", Some("a=1&env=prod&env=canary"), |_, _| {})
+            .is_none()
     );
 }
 
@@ -696,4 +696,43 @@ fn test_incremental_bucket_rebuild_preserves_unaffected_buckets() {
         reg2.exact_buckets.get("b.example.com").unwrap(),
         reg3.exact_buckets.get("b.example.com").unwrap()
     ));
+}
+
+#[test]
+fn test_generic_route_registry_with_payload() {
+    let mut def = RouteDefinition::new("compiled-r1", "lb://svc-1");
+    def.predicates = Predicates {
+        path: Some(vec!["/orders/**".to_string()]),
+        host: Some(vec!["API.Example.COM".to_string()]),
+        ..Default::default()
+    };
+    let registry: RouteRegistry<usize> =
+        RouteRegistry::with_payload(vec![def], |route| Ok(route.id.len())).unwrap();
+
+    let hit = registry
+        .match_route_fast_entry("/orders/123", "GET", None, |h, cb| {
+            if h.eq_ignore_ascii_case("host") {
+                cb("api.example.com:8443");
+            }
+        })
+        .expect("大小写混合+端口的精确 Host 桶应通过栈缓冲零分配命中");
+    assert_eq!(hit.route.id, "compiled-r1");
+    assert_eq!(hit.data, "compiled-r1".len());
+}
+
+#[test]
+fn test_host_bucket_multi_host_fallback_matching() {
+    let mut def = RouteDefinition::new("multi-host", "lb://svc");
+    def.predicates = Predicates {
+        path: Some(vec!["/v1/**".to_string()]),
+        host: Some(vec!["b.example.com".to_string()]),
+        ..Default::default()
+    };
+    let registry = RouteRegistry::new(vec![def]).unwrap();
+    let hit = registry.match_route_fast("/v1/test", "GET", None, |h, cb| {
+        if h.eq_ignore_ascii_case("host") && cb("a.example.com") {
+            cb("b.example.com");
+        }
+    });
+    assert!(hit.is_some(), "多值 Host 头退化路径应正常匹配");
 }

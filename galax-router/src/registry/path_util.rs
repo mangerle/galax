@@ -61,8 +61,8 @@ pub(crate) fn percent_decode_cow(raw: &str) -> Cow<'_, str> {
 }
 
 /// 零 HashMap 分配的 Query 参数单次扫描匹配：
-/// 按 `&` 分割原始 `query_str`，仅对键名匹配 `target_key` 的首个参数解码并执行 `check` 回调，
-/// 避免构造整张 `HashMap<String, String>` 与不相关参数解码开销。
+/// 按 `&` 分割原始 `query_str`，对键名匹配 `target_key` 的全部同名参数逐一解码并执行 `check` 回调，
+/// 任一命中即返回 `true`（多值 OR 语义，与 Header 匹配保持一致）。
 pub(crate) fn match_query_param_zero_alloc(
     query_str: &str,
     target_key: &str,
@@ -76,7 +76,9 @@ pub(crate) fn match_query_param_zero_alloc(
         let decoded_k = percent_decode_cow(raw_k);
         if decoded_k == target_key {
             let decoded_v = percent_decode_cow(raw_v);
-            return check(decoded_v.as_ref());
+            if check(decoded_v.as_ref()) {
+                return true;
+            }
         }
     }
     false
