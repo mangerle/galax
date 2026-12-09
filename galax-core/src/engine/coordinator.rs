@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 
-use galax_common::{DynamicConfig, HealthCheckConfig, LbPolicy, ServiceName};
+use galax_common::{HealthCheckConfig, LbPolicy, RuntimeConfig, ServiceName};
 use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_discovery::build_discovery_client_from_config;
 use galax_router::{RouteRegistry, UpstreamTarget};
@@ -20,7 +20,7 @@ type LbConfigMaps = (
 );
 
 /// 从动态配置中提取服务级负载均衡策略与健康检查配置映射。
-fn extract_lb_configs(config: &DynamicConfig) -> LbConfigMaps {
+fn extract_lb_configs(config: &RuntimeConfig) -> LbConfigMaps {
     let mut policies = HashMap::with_capacity(config.services.len());
     let mut health_checks = HashMap::with_capacity(config.services.len());
     for (k, v) in &config.services {
@@ -63,14 +63,12 @@ impl Gateway {
     /// 应用动态配置 (全量重构)。
     ///
     /// 返回 `Ok(())` 表示 state 已切换;`Err` 表示构建失败、旧 state 保留。
-    pub async fn apply_dynamic(&self, mut config: DynamicConfig) -> Result<()> {
-        // 控制台用户属于管理面状态，不进入数据面基线与路由快照。
-        config.users.clear();
+    pub async fn apply_dynamic(&self, config: Arc<RuntimeConfig>) -> Result<()> {
         let prefetched = galax_mcp::openapi::prefetch_openapi(&config).await;
         let _guard = self.control.state_mutex.lock().await;
         let discovered = self.control.discovered_services.load_full();
         let base_routes_count = config.routes.len();
-        let config_arc = Arc::new(config);
+        let config_arc = config;
         let (new_policies, hc_configs) = extract_lb_configs(&config_arc);
 
         let config_for_build = config_arc.clone();
@@ -141,7 +139,7 @@ impl Gateway {
     ///
     /// 调用方必须持有 `state_mutex`；本方法再获取 `discovery_write_lock`，与增量
     /// 发现源批次共用同一串行域，旧批次无法删除新批次刚加入的源。
-    async fn sync_discovery_sources(&self, config: &DynamicConfig) -> bool {
+    async fn sync_discovery_sources(&self, config: &RuntimeConfig) -> bool {
         let _discovery_guard = self.control.discovery_write_lock.lock().await;
         let composite = &self.control.discovery;
         {
@@ -224,27 +222,20 @@ impl Gateway {
         all_succeeded
     }
 
-    /// 按 [`ChangeMask`] 细粒度增量应用配置变更（零深拷贝消费 `Arc<DynamicConfig>`）。
+    /// 按 [`ChangeMask`] 细粒度增量应用配置变更（零深拷贝消费 `Arc<RuntimeConfig>`）。
     pub async fn apply_config_events(
         &self,
-        config_arc: Arc<DynamicConfig>,
+        config_arc: Arc<RuntimeConfig>,
         mask: ChangeMask,
         discovery: &DiscoveryDiff,
     ) {
         let _guard = self.control.state_mutex.lock().await;
         let pending_dirty = *self.control.pending_dirty_mask.lock();
-        if mask == ChangeMask::USERS && pending_dirty.is_empty() {
+        let effective_mask = (mask | pending_dirty).without(ChangeMask::USERS);
+        if effective_mask.is_empty() {
             // 纯管理面用户变更不触达数据面状态机，也不产生路由重建或网关日志广播。
             return;
         }
-        let effective_mask = mask | pending_dirty;
-        let config_arc = if config_arc.users.is_empty() {
-            config_arc
-        } else {
-            let mut data_plane_config = (*config_arc).clone();
-            data_plane_config.users.clear();
-            Arc::new(data_plane_config)
-        };
         let is_full_reload = effective_mask.contains(ChangeMask::FULL_RELOAD);
         let need_mcp = is_full_reload || effective_mask.contains(ChangeMask::MCP);
         let prefetched = if need_mcp {

@@ -15,8 +15,9 @@ pub mod startup;
 pub mod store;
 
 pub use dynamic::{
-    CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig, McpServiceConfig,
-    OpenapiConfig, OpenapiLocation, ServiceConfig, UpstreamProtocol, parse_dynamic_config,
+    AdminConfig, CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig,
+    McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig, ServiceConfig,
+    UpstreamProtocol, parse_dynamic_config,
 };
 
 pub use startup::{

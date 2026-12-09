@@ -68,7 +68,7 @@ fn test_validate_services_invalid_health_check() {
 
 #[test]
 fn test_validate_returns_store_error_validation() {
-    let cfg = DynamicConfig {
+    let cfg = RuntimeConfig {
         global_plugins: vec![PluginDefinition {
             name: "   ".to_string(),
             args: None,
@@ -162,7 +162,7 @@ fn test_lb_policy_deserializes_aliases_and_empty_default() {
 
 #[test]
 fn test_domain_uniqueness_is_ascii_case_insensitive() {
-    let cfg = DynamicConfig {
+    let cfg = RuntimeConfig {
         domains: vec![
             DomainConfig {
                 host: "API.Example.com".to_string(),

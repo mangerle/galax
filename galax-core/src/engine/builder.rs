@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
-use galax_common::{DynamicConfig, ServiceName};
+use galax_common::{RuntimeConfig, ServiceName};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
 use galax_router::{
@@ -226,7 +226,7 @@ pub(crate) fn resolve_compiled_lb(
 /// 在控制面构建阶段直接把每条路由对应的预分桶插件流水线、预计算超时策略与 LB 句柄挂到路由节点，
 /// 彻底消除数据面热路径的二次查表与超时重算。
 pub(crate) fn build_compiled_route_registry(
-    base: &DynamicConfig,
+    base: &RuntimeConfig,
     instance_cache: &PluginInstanceCache,
     global_timeouts: &GlobalTimeouts,
     lb_registry: &LoadBalancerRegistry,
@@ -311,7 +311,7 @@ pub(crate) fn build_compiled_route_registry(
 }
 
 /// 收集显式路由（base.routes + MCP 路由），不再混入自动发现兜底路由。
-pub(crate) fn collect_explicit_routes(base: &DynamicConfig) -> Vec<RouteDefinition> {
+pub(crate) fn collect_explicit_routes(base: &RuntimeConfig) -> Vec<RouteDefinition> {
     let mut merged = base.routes.to_vec();
 
     // 展开 MCP 路由:所有 mcp_services 共享一条 catch-all 路由。
@@ -346,7 +346,7 @@ pub(crate) fn collect_explicit_routes(base: &DynamicConfig) -> Vec<RouteDefiniti
 /// 构建自动发现兜底路由映射（`service_name -> Arc<RouteEntry<CompiledRoute>>`），与显式路由树分离，
 /// 保证高频微服务上下线不会触发显式路由树与插件缓存重建。
 pub(crate) fn build_dynamic_routes(
-    base: &DynamicConfig,
+    base: &RuntimeConfig,
     discovered: &HashSet<ServiceName>,
     global_plugin_chain: &PluginChain,
     global_timeouts: &GlobalTimeouts,
@@ -426,7 +426,7 @@ pub(crate) fn build_global_plugin_chain(
 /// `prefetched` 为锁外预取的远程 OpenAPI 解析结果(见 [`galax_mcp::openapi::prefetch_openapi`]),
 /// 持锁构建期间不再发起网络请求。
 pub(crate) fn try_build_state(
-    base_config: Arc<DynamicConfig>,
+    base_config: Arc<RuntimeConfig>,
     discovered: &HashSet<ServiceName>,
     default_cert_paths: Option<(&str, &str)>,
     prefetched: &PrefetchedOpenapi,
@@ -480,7 +480,7 @@ pub(crate) fn try_build_state(
 
 /// 选择性状态重建的配置与维度范围参数。
 pub(crate) struct SelectiveRebuildParams<'a> {
-    pub base_config: Arc<DynamicConfig>,
+    pub base_config: Arc<RuntimeConfig>,
     pub discovered: &'a HashSet<ServiceName>,
     pub default_cert_paths: Option<(&'a str, &'a str)>,
     pub prev: &'a GatewayState,

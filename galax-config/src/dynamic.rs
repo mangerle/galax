@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 pub use galax_common::{
-    CertificateConfig, DomainConfig, DynamicConfig, HealthCheckConfig, HttpsMode, McpGlobalConfig,
-    McpServiceConfig, OpenapiConfig, OpenapiLocation, RouteDefinition, ServiceConfig,
-    UpstreamProtocol,
+    AdminConfig, CertificateConfig, DomainConfig, DynamicConfig, HealthCheckConfig, HttpsMode,
+    McpGlobalConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation, RouteDefinition,
+    RuntimeConfig, ServiceConfig, UpstreamProtocol,
 };
 
 /// 从 YAML 字符串反序列化 [`DynamicConfig`] 并做语义校验。

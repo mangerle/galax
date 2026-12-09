@@ -8,7 +8,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use url::Url;
 
-use galax_common::{DynamicConfig, McpServiceConfig, OpenapiLocation};
+use galax_common::{McpServiceConfig, OpenapiLocation, RuntimeConfig};
 
 use super::ParsedToolPair;
 use crate::service::{McpRegistry, McpServiceRuntime};
@@ -76,7 +76,7 @@ static OPENAPI_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 ///
 /// # Errors
 /// 单个服务失败会记录为对应 `Err(String)`；函数本身只在任务协调异常时降级为错误项。
-pub async fn prefetch_openapi(config: &DynamicConfig) -> PrefetchedOpenapi {
+pub async fn prefetch_openapi(config: &RuntimeConfig) -> PrefetchedOpenapi {
     let mut result = HashMap::with_capacity(config.mcp_services.len());
     let mut set = tokio::task::JoinSet::new();
     for svc in &config.mcp_services {

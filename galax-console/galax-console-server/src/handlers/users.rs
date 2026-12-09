@@ -1,6 +1,6 @@
 //! 控制台用户管理 handler(admin only):列表 / 创建 / 改密改角色 / 删除。
 //!
-//! 用户数据存于动态配置 `DynamicConfig.users`,经 ConfigStore 持久化与热更新。
+//! 用户数据存于动态配置的管理面 `AdminConfig.users`,经 ConfigStore 持久化与热更新。
 //! 密码以 argon2id 哈希存储,绝不返回 password_hash。详见 docs/console_auth_design.md。
 
 use std::sync::Arc;
@@ -26,7 +26,12 @@ pub async fn list_users(State(state): State<Arc<AppState>>) -> Response {
             return internal_server_error("读取配置失败");
         }
     };
-    let users: Vec<UserView> = config.users.iter().map(UserView::from_def).collect();
+    let users: Vec<UserView> = config
+        .admin()
+        .users
+        .iter()
+        .map(UserView::from_def)
+        .collect();
     Json(ApiResponse::success(users)).into_response()
 }
 
@@ -61,15 +66,16 @@ pub async fn create_user(
     let result = state
         .config_store
         .modify_all(Box::new(move |cfg| -> anyhow::Result<()> {
+            let admin = cfg.admin_mut();
             // 大小写不敏感去重:防止 "Admin"/"admin" 并存造成账号歧义(登录/权限混淆)。
-            if cfg
+            if admin
                 .users
                 .iter()
                 .any(|u| u.username.eq_ignore_ascii_case(&target))
             {
                 return Err(StoreError::Conflict(format!("用户 [{}] 已存在", target)).into());
             }
-            cfg.users.push(new_user);
+            admin.users.push(new_user);
             Ok(())
         }))
         .await;
@@ -119,14 +125,15 @@ pub async fn update_user(
     let result = state
         .config_store
         .modify_all(Box::new(move |cfg| -> anyhow::Result<()> {
-            let idx = cfg
+            let admin = cfg.admin_mut();
+            let idx = admin
                 .users
                 .iter()
                 .position(|u| u.username.eq_ignore_ascii_case(&target))
                 .ok_or_else(|| StoreError::NotFound(format!("用户 [{}] 不存在", target)))?;
             // 若将最后一个 admin 降级为 user,拒绝(至少保留一个 admin)。
-            if role == Some(UserRole::User) && cfg.users[idx].role == UserRole::Admin {
-                let admin_count = cfg
+            if role == Some(UserRole::User) && admin.users[idx].role == UserRole::Admin {
+                let admin_count = admin
                     .users
                     .iter()
                     .filter(|u| u.role == UserRole::Admin)
@@ -137,7 +144,7 @@ pub async fn update_user(
                     );
                 }
             }
-            let existing = &mut cfg.users[idx];
+            let existing = &mut admin.users[idx];
             if let Some(h) = &new_hash {
                 existing.password_hash = h.clone();
                 existing.updated_at = now;
@@ -177,14 +184,15 @@ pub async fn delete_user(
     let result = state
         .config_store
         .modify_all(Box::new(move |cfg| -> anyhow::Result<()> {
-            let idx = cfg
+            let admin = cfg.admin_mut();
+            let idx = admin
                 .users
                 .iter()
                 .position(|u| u.username.eq_ignore_ascii_case(&target))
                 .ok_or_else(|| StoreError::NotFound(format!("用户 [{}] 不存在", target)))?;
             // 若被删用户是最后一个 admin,拒绝(至少保留一个 admin)。
-            if cfg.users[idx].role == UserRole::Admin {
-                let admin_count = cfg
+            if admin.users[idx].role == UserRole::Admin {
+                let admin_count = admin
                     .users
                     .iter()
                     .filter(|u| u.role == UserRole::Admin)
@@ -195,7 +203,7 @@ pub async fn delete_user(
                     );
                 }
             }
-            cfg.users.remove(idx);
+            admin.users.remove(idx);
             Ok(())
         }))
         .await;

@@ -17,7 +17,7 @@ use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
 use control_plane::{ControlPlaneConfig, ControlPlaneService};
-use galax_config::{DynamicConfig, GatewayConfig};
+use galax_config::{GatewayConfig, RuntimeConfig};
 use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
 
@@ -226,7 +226,7 @@ fn main() -> Result<()> {
 
     let gateway = Arc::new(Gateway::new(
         lb_registry.clone(),
-        DynamicConfig::default(),
+        RuntimeConfig::default(),
         config.timeout.clone(),
         default_cert_paths,
     )?);

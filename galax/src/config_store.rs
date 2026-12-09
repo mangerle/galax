@@ -98,7 +98,12 @@ pub(crate) async fn init_config_store(
         initial.global_plugins.len(),
         initial.services.len()
     );
-    cancellable_startup(shutdown, "应用初始配置", gateway.apply_dynamic(initial)).await?;
+    cancellable_startup(
+        shutdown,
+        "应用初始配置",
+        gateway.apply_dynamic(initial.runtime_snapshot()),
+    )
+    .await?;
 
     Ok(ConfigStoreInit { store, rx })
 }
@@ -122,7 +127,11 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                         );
                         if cancellable_control(
                             &shutdown,
-                            gateway.apply_config_events(notif.config, notif.mask, &notif.discovery),
+                            gateway.apply_config_events(
+                                notif.runtime(),
+                                notif.mask,
+                                &notif.discovery,
+                            ),
                         )
                         .await
                         .is_none()
@@ -138,7 +147,11 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                         match loaded {
                             Some(Ok(config)) => {
                                 if let Some(result) =
-                                    cancellable_control(&shutdown, gateway.apply_dynamic(config)).await
+                                    cancellable_control(
+                                        &shutdown,
+                                        gateway.apply_dynamic(config.runtime_snapshot()),
+                                    )
+                                    .await
                                     && let Err(e) = result
                                 {
                                     log::error!(
@@ -172,7 +185,7 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                             if cancellable_control(
                                 &shutdown,
                                 gateway.apply_config_events(
-                                    Arc::new(config),
+                                    config.runtime_snapshot(),
                                     ChangeMask::EMPTY,
                                     &DiscoveryDiff::default(),
                                 ),

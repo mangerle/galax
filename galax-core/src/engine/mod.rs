@@ -10,7 +10,7 @@ use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use galax_common::{DiscoveryConfig, DynamicConfig, ServiceName, TimeoutConfig};
+use galax_common::{DiscoveryConfig, RuntimeConfig, ServiceName, TimeoutConfig};
 use galax_config::{ChangeMask, ConfigStore};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
@@ -120,7 +120,7 @@ pub struct GatewayState {
     /// MCP 注册表、自定义路径、统一前缀与 SSE 模式的单一不可变快照。
     pub mcp: Arc<galax_mcp::McpGatewaySnapshot>,
     /// 与当前路由快照同版本的数据面基础配置。
-    pub(crate) base_config: Arc<DynamicConfig>,
+    pub(crate) base_config: Arc<RuntimeConfig>,
     /// 与当前路由快照同版本的全局超时基线。
     pub(crate) global_timeouts: GlobalTimeouts,
 }
@@ -165,7 +165,7 @@ impl Gateway {
     /// 创建一个新的网关实例。
     pub fn new(
         lb_registry: Arc<LoadBalancerRegistry>,
-        initial_config: DynamicConfig,
+        initial_config: RuntimeConfig,
         timeout_config: TimeoutConfig,
         default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {

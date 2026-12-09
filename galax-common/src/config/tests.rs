@@ -1,6 +1,6 @@
 use super::models::{
-    DynamicConfig, McpGlobalConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation,
-    UserDefinition, UserRole,
+    AdminConfig, DynamicConfig, McpGlobalConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation,
+    RuntimeConfig, UserDefinition, UserRole,
 };
 use super::validation::{is_valid_phc, validate_route_entity, validate_users};
 use crate::route::RouteDefinition;
@@ -21,7 +21,7 @@ fn empty_dynamic_config_serializes_to_empty_object() {
     assert_eq!(parsed.mcp, McpGlobalConfig::default());
     assert!(parsed.mcp_services.is_empty());
     assert!(parsed.discovery_sources.is_empty());
-    assert!(parsed.users.is_empty());
+    assert!(parsed.admin().users.is_empty());
 }
 
 #[test]
@@ -257,6 +257,31 @@ fn modified_mcp_config_serialized() {
 
     let parsed: DynamicConfig = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.mcp.path_prefix, "/custom-mcp");
+}
+
+#[test]
+fn runtime_and_admin_configs_preserve_flat_serialization_contract() {
+    let config = DynamicConfig::new(
+        RuntimeConfig {
+            routes: vec![RouteDefinition::new("r1", "lb://svc")],
+            ..Default::default()
+        },
+        AdminConfig {
+            users: vec![user(
+                "admin",
+                UserRole::Admin,
+                "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+            )],
+        },
+    );
+
+    let value = serde_json::to_value(&config).expect("聚合配置序列化应成功");
+    assert!(value.get("routes").is_some(), "运行时字段必须保持扁平");
+    assert!(value.get("users").is_some(), "管理面字段必须保持扁平");
+
+    let parsed: DynamicConfig = serde_json::from_value(value).expect("聚合配置反序列化应成功");
+    assert_eq!(parsed.runtime(), config.runtime());
+    assert_eq!(parsed.admin(), config.admin());
 }
 
 fn user(name: &str, role: UserRole, phc: &str) -> UserDefinition {

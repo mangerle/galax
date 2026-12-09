@@ -136,12 +136,22 @@ impl DiscoveryDiff {
 pub struct ConfigNotification {
     /// 同一配置仓库内单调递增的事件序号，用于丢弃晚到的旧版本通知。
     pub sequence: u64,
-    /// 与本批变更严格对应的新版完整动态配置共享快照（零拷贝传递）
+    /// 与本批变更严格对应的新版完整动态配置共享快照（零拷贝传递）。
+    ///
+    /// 数据面消费者必须通过 [`ConfigNotification::runtime`] 取得运行时配置快照，
+    /// 不得直接读取管理面字段。
     pub config: Arc<DynamicConfig>,
     /// 变更维度位掩码
     pub mask: ChangeMask,
     /// 服务发现源增量变更明细
     pub discovery: DiscoveryDiff,
+}
+
+impl ConfigNotification {
+    /// 获取与当前通知严格同版本的只读数据面配置快照。
+    pub fn runtime(&self) -> Arc<galax_common::RuntimeConfig> {
+        self.config.runtime_snapshot()
+    }
 }
 
 /// 对象安全的配置修改闭包。

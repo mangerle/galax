@@ -11,7 +11,10 @@ use std::collections::HashSet;
 use anyhow::Result;
 
 use super::error::ConfigValidationError;
-use super::models::{CertificateConfig, DomainConfig, DynamicConfig, UserDefinition, UserRole};
+use super::models::{
+    AdminConfig, CertificateConfig, DomainConfig, DynamicConfig, RuntimeConfig, UserDefinition,
+    UserRole,
+};
 use crate::plugin::PluginDefinition;
 
 pub use discovery::validate_discovery_source_entity;
@@ -28,13 +31,13 @@ pub(super) fn validation_err(msg: impl Into<String>) -> anyhow::Error {
     ConfigValidationError::new(msg).into()
 }
 
-impl DynamicConfig {
-    /// 校验配置语义(实体级规则 + 跨实体规则),全量校验唯一入口。
+impl RuntimeConfig {
+    /// 校验数据面运行时配置语义。
     ///
-    /// 由各配置后端的 `ConfigStore::modify_all` 实现在闭包执行后、持久化前调用一次。
+    /// 仅检查路由、插件、服务、TLS、MCP 与发现源，不读取任何管理面字段。
     ///
     /// # Errors
-    /// 当任意实体级或跨实体规则校验失败时返回包装了 [`ConfigValidationError`] 的错误。
+    /// 当任意数据面实体或跨实体规则校验失败时返回配置校验错误。
     pub fn validate(&self) -> Result<()> {
         route::validate_routes(&self.routes)?;
         validate_plugins("全局", &self.global_plugins)?;
@@ -43,7 +46,30 @@ impl DynamicConfig {
         validate_domains(&self.domains, &cert_ids)?;
         mcp::validate_mcp(&self.mcp, &self.mcp_services, &self.services)?;
         discovery::validate_discovery_sources(&self.discovery_sources)?;
-        validate_users(&self.users)?;
+        Ok(())
+    }
+}
+
+impl AdminConfig {
+    /// 校验管理面配置语义。
+    ///
+    /// # Errors
+    /// 当用户字段非法、用户名重复或缺少管理员时返回配置校验错误。
+    pub fn validate(&self) -> Result<()> {
+        validate_users(&self.users)
+    }
+}
+
+impl DynamicConfig {
+    /// 校验配置语义(实体级规则 + 跨实体规则),全量校验唯一入口。
+    ///
+    /// 由各配置后端的 `ConfigStore::modify_all` 实现在闭包执行后、持久化前调用一次。
+    ///
+    /// # Errors
+    /// 当任意实体级或跨实体规则校验失败时返回包装了 [`ConfigValidationError`] 的错误。
+    pub fn validate(&self) -> Result<()> {
+        self.runtime().validate()?;
+        self.admin().validate()?;
         Ok(())
     }
 }

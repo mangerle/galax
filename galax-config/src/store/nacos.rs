@@ -490,17 +490,17 @@ impl NacosConfigListener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use galax_common::{Predicates, RouteDefinition};
+    use galax_common::{Predicates, RouteDefinition, RuntimeConfig};
 
     /// 纯单元测试(不连网):模拟 modify_all 的序列化路径
     /// (闭包修改 → validate → serde_yaml::to_string → parse_dynamic_config),
     /// 与 file.rs 的序列化路径对齐,验证序列化产物能被无损还原。
     #[test]
     fn test_modify_all_serialize_roundtrip() {
-        let mut config = DynamicConfig {
+        let mut config = DynamicConfig::from_runtime(RuntimeConfig {
             routes: vec![RouteDefinition::new("user-api", "lb://user-service")],
             ..Default::default()
-        };
+        });
         // 模拟 modify_all 的修改闭包
         config
             .routes
@@ -521,7 +521,7 @@ mod tests {
     /// 直接构造 DynamicConfig → 序列化 → 解析的纯单元测试(不连网)。
     #[test]
     fn test_construct_serialize_parse_roundtrip() {
-        let config = DynamicConfig {
+        let config = DynamicConfig::from_runtime(RuntimeConfig {
             routes: vec![RouteDefinition {
                 id: "user-api".to_string(),
                 uri: "lb://user-service".to_string(),
@@ -537,7 +537,7 @@ mod tests {
                 timeout: None,
             }],
             ..Default::default()
-        };
+        });
         let yaml = serde_yaml::to_string(&config).expect("序列化应成功");
         let restored = parse_dynamic_config(&yaml).expect("解析应成功");
         // 同上:DynamicConfig 未实现 PartialEq,用 Debug 全量对比

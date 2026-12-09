@@ -1,5 +1,7 @@
 use super::*;
-use galax_common::{LbPolicy, RouteDefinition, ServiceConfig, UpstreamProtocol};
+use galax_common::{
+    DynamicConfig, LbPolicy, RouteDefinition, RuntimeConfig, ServiceConfig, UpstreamProtocol,
+};
 
 fn mysql_url(user: &str, pass: &str, host: &str, port: u16, db: &str) -> String {
     format!("mysql://{user}:{pass}@{host}:{port}/{db}")
@@ -22,10 +24,10 @@ fn test_parse_mysql_url_rejects_missing_db_or_zero_port() {
 
 #[test]
 fn test_snapshot_json_roundtrip() {
-    let mut cfg = DynamicConfig {
+    let mut cfg = DynamicConfig::from_runtime(RuntimeConfig {
         routes: vec![RouteDefinition::new("r1", "lb://svc1")],
         ..Default::default()
-    };
+    });
     cfg.services.insert(
         "svc1".to_string(),
         ServiceConfig {

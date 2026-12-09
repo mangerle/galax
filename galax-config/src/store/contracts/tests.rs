@@ -7,7 +7,7 @@ use galax_common::PluginDefinition;
 use galax_common::RouteDefinition;
 use galax_common::{
     CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpServiceConfig, OpenapiConfig,
-    OpenapiLocation,
+    OpenapiLocation, RuntimeConfig,
 };
 use galax_common::{LbPolicy, ServiceConfig};
 
@@ -44,10 +44,10 @@ fn mcp_service(id: &str) -> McpServiceConfig {
 
 #[test]
 fn test_diff_unchanged_produces_empty_mask() {
-    let cfg = DynamicConfig {
+    let cfg = DynamicConfig::from_runtime(RuntimeConfig {
         routes: vec![route("r1", "lb://a"), route("r2", "lb://b")],
         ..Default::default()
-    };
+    });
     let (mask, disc) = diff_configs(&cfg, &cfg);
     assert!(mask.is_empty());
     assert!(disc.is_empty());
@@ -55,19 +55,19 @@ fn test_diff_unchanged_produces_empty_mask() {
 
 #[test]
 fn test_diff_route_content_and_order_changes() {
-    let prev = DynamicConfig {
+    let prev = DynamicConfig::from_runtime(RuntimeConfig {
         routes: vec![route("r1", "lb://a"), route("r2", "lb://b")],
         ..Default::default()
-    };
+    });
     let mut updated = prev.clone();
     updated.routes[0].uri = "lb://a-v2".to_string();
     let (mask, _) = diff_configs(&prev, &updated);
     assert_eq!(mask, ChangeMask::ROUTES);
 
-    let reordered = DynamicConfig {
+    let reordered = DynamicConfig::from_runtime(RuntimeConfig {
         routes: vec![route("r2", "lb://b"), route("r1", "lb://a")],
         ..Default::default()
-    };
+    });
     let (mask_order, _) = diff_configs(&prev, &reordered);
     assert_eq!(mask_order, ChangeMask::ROUTES);
 }
@@ -84,14 +84,14 @@ fn test_diff_global_plugins_order_change_detected() {
         args: None,
         order: 0,
     };
-    let prev = DynamicConfig {
+    let prev = DynamicConfig::from_runtime(RuntimeConfig {
         global_plugins: vec![p1.clone(), p2.clone()],
         ..Default::default()
-    };
-    let new = DynamicConfig {
+    });
+    let new = DynamicConfig::from_runtime(RuntimeConfig {
         global_plugins: vec![p2, p1],
         ..Default::default()
-    };
+    });
     let (mask, _) = diff_configs(&prev, &new);
     assert_eq!(mask, ChangeMask::GLOBAL_PLUGINS);
 }
@@ -108,7 +108,7 @@ fn test_diff_mcp_global_change_is_selective() {
 
 #[test]
 fn test_diff_services_domains_certs_mcp() {
-    let prev = DynamicConfig {
+    let prev = DynamicConfig::from_runtime(RuntimeConfig {
         services: BTreeMap::from([("s1".to_string(), service(LbPolicy::RoundRobin))]),
         domains: vec![DomainConfig {
             host: "a.com".to_string(),
@@ -122,7 +122,7 @@ fn test_diff_services_domains_certs_mcp() {
         }],
         mcp_services: vec![mcp_service("m1")],
         ..Default::default()
-    };
+    });
     let mut new = prev.clone();
     new.services.get_mut("s1").unwrap().lb_policy = LbPolicy::Random;
     new.domains.clear();
@@ -161,14 +161,14 @@ fn test_diff_discovery_sources() {
         username: None,
         password: None,
     };
-    let prev = DynamicConfig {
+    let prev = DynamicConfig::from_runtime(RuntimeConfig {
         discovery_sources: vec![s1, s2],
         ..Default::default()
-    };
-    let new = DynamicConfig {
+    });
+    let new = DynamicConfig::from_runtime(RuntimeConfig {
         discovery_sources: vec![s2_updated.clone()],
         ..Default::default()
-    };
+    });
     let (mask, disc) = diff_configs(&prev, &new);
     assert_eq!(mask, ChangeMask::DISCOVERY);
     assert_eq!(disc.upserted, vec![s2_updated]);

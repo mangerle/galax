@@ -6,6 +6,8 @@ use crate::service::ServiceConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// HTTPS 模式枚举，控制域名的 HTTP/HTTPS 策略。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,9 +85,12 @@ impl Debug for UserDefinition {
     }
 }
 
-/// 动态配置内容视图。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DynamicConfig {
+/// 数据面运行时配置。
+///
+/// 该类型只包含代理请求热路径可以观察到的配置。管理面用户、控制台状态不得进入
+/// 该类型，从类型边界上防止管理数据泄漏到数据面快照。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeConfig {
     /// 路由定义列表
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteDefinition>,
@@ -110,10 +115,87 @@ pub struct DynamicConfig {
     /// 服务发现源列表(静态/Nacos),随动态配置热更新,详见 docs/discovery_design.md。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovery_sources: Vec<DiscoveryConfig>,
+}
+
+/// 管理面配置。
+///
+/// 当前仅有控制台用户；后续控制台专属配置继续收敛到该类型，避免与运行时配置
+/// 共享变更、校验和快照生命周期。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminConfig {
     /// 控制台用户列表(随动态配置热更新)。
     /// 为空表示未初始化,控制台进入首次引导流程(见 docs/console_auth_design.md)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<UserDefinition>,
+}
+
+/// 动态配置文档聚合。
+///
+/// 数据面与管理面共享同一个持久化文档和版本，但通过内部 `Arc` 分别持有两个配置
+/// 域。MCP、路由构建等数据面消费者只能取得 [`RuntimeConfig`] 快照；控制台只能通过
+/// [`DynamicConfig::admin`] / [`DynamicConfig::admin_mut`] 修改管理面状态。
+///
+/// `serde(flatten)` 保持现有 YAML/JSON 的扁平字段格式，因此无需迁移已有配置仓库。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DynamicConfig {
+    #[serde(flatten)]
+    runtime: Arc<RuntimeConfig>,
+    #[serde(flatten)]
+    admin: Arc<AdminConfig>,
+}
+
+impl DynamicConfig {
+    /// 使用两个配置域构造聚合配置。
+    pub fn new(runtime: RuntimeConfig, admin: AdminConfig) -> Self {
+        Self {
+            runtime: Arc::new(runtime),
+            admin: Arc::new(admin),
+        }
+    }
+
+    /// 使用运行时配置构造聚合配置，管理面配置为空。
+    pub fn from_runtime(runtime: RuntimeConfig) -> Self {
+        Self::new(runtime, AdminConfig::default())
+    }
+
+    /// 读取数据面运行时配置。
+    pub fn runtime(&self) -> &RuntimeConfig {
+        &self.runtime
+    }
+
+    /// 获取可低成本共享的数据面运行时配置快照。
+    pub fn runtime_snapshot(&self) -> Arc<RuntimeConfig> {
+        self.runtime.clone()
+    }
+
+    /// 以写时复制方式获取可变的运行时配置。
+    pub fn runtime_mut(&mut self) -> &mut RuntimeConfig {
+        Arc::make_mut(&mut self.runtime)
+    }
+
+    /// 读取管理面配置。
+    pub fn admin(&self) -> &AdminConfig {
+        &self.admin
+    }
+
+    /// 以写时复制方式获取可变的管理面配置。
+    pub fn admin_mut(&mut self) -> &mut AdminConfig {
+        Arc::make_mut(&mut self.admin)
+    }
+}
+
+impl Deref for DynamicConfig {
+    type Target = RuntimeConfig;
+
+    fn deref(&self) -> &Self::Target {
+        self.runtime()
+    }
+}
+
+impl DerefMut for DynamicConfig {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.runtime_mut()
+    }
 }
 
 /// MCP 全局配置。

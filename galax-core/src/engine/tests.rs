@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use galax_common::{
-    DynamicConfig, LbPolicy, McpServiceConfig, OpenapiConfig, OpenapiLocation, ServiceConfig,
+    LbPolicy, McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig, ServiceConfig,
     ServiceName, UpstreamProtocol,
 };
 use galax_config::{ChangeMask, DiscoveryDiff};
@@ -46,7 +46,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         timeout: None,
     }];
 
-    let base = DynamicConfig {
+    let base = RuntimeConfig {
         routes,
         global_plugins: vec![PluginDefinition {
             name: "RateLimit".to_string(),
@@ -100,7 +100,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
         timeout: None,
     }];
 
-    let base = DynamicConfig {
+    let base = RuntimeConfig {
         routes,
         ..Default::default()
     };
@@ -126,7 +126,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
 
 #[test]
 fn test_merge_routes_avoids_duplicate_uri() {
-    let mut base = DynamicConfig::default();
+    let mut base = RuntimeConfig::default();
     base.routes.push(RouteDefinition {
         id: "explicit-user".to_string(),
         uri: "lb://user-service".to_string(),
@@ -175,7 +175,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
 
 #[test]
 fn test_merge_routes_respects_service_tls_and_protocol() {
-    let mut base = DynamicConfig::default();
+    let mut base = RuntimeConfig::default();
     base.services.insert(
         "secure-svc".to_string(),
         ServiceConfig {
@@ -213,7 +213,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
 #[tokio::test]
 async fn test_gateway_new_and_atomic_apply() {
     let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-    let mut config = DynamicConfig::default();
+    let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {
         id: "r1".to_string(),
         uri: "http://127.0.0.1:8080".to_string(),
@@ -247,7 +247,7 @@ async fn test_gateway_new_and_atomic_apply() {
         timeout: None,
     });
 
-    gw.apply_dynamic(new_config)
+    gw.apply_dynamic(Arc::new(new_config))
         .await
         .expect("合法配置应构建成功");
     assert_eq!(gw.route_count(), 2);
@@ -296,7 +296,7 @@ async fn test_gateway_new_and_atomic_apply() {
     });
 
     assert!(
-        gw.apply_dynamic(invalid_config).await.is_err(),
+        gw.apply_dynamic(Arc::new(invalid_config)).await.is_err(),
         "构建失败应返回 Err,供启动期调用方 fail-fast 处置"
     );
     assert_eq!(gw.route_count(), 2, "构建失败应回滚保留 2 条路由");
@@ -306,7 +306,7 @@ async fn test_gateway_new_and_atomic_apply() {
 #[tokio::test]
 async fn test_gateway_lifecycle_rejects_new_requests_after_shutdown_or_failure() {
     let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-    let gateway = Gateway::new(lb, DynamicConfig::default(), TimeoutConfig::default(), None)
+    let gateway = Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None)
         .expect("构造网关");
     assert_eq!(gateway.lifecycle(), LifecycleState::Starting);
 
@@ -326,7 +326,7 @@ async fn test_gateway_lifecycle_rejects_new_requests_after_shutdown_or_failure()
 #[tokio::test]
 async fn test_dynamic_discovery_rejects_invalid_service_names() {
     let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-    let gateway = Gateway::new(lb, DynamicConfig::default(), TimeoutConfig::default(), None)
+    let gateway = Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None)
         .expect("构造网关");
 
     assert!(
@@ -349,7 +349,7 @@ async fn test_dynamic_discovery_rejects_invalid_service_names() {
 #[tokio::test]
 async fn test_apply_config_events_service_change_rebuilds_routes() {
     let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-    let mut config = DynamicConfig::default();
+    let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {
         id: "r1".to_string(),
         uri: "http://127.0.0.1:8080".to_string(),
@@ -435,7 +435,7 @@ fn test_ssrf_validate_remote_url() {
 
 #[test]
 fn test_mcp_route_generation_and_plugins() {
-    let mut base = DynamicConfig::default();
+    let mut base = RuntimeConfig::default();
     base.mcp.path_prefix = "/mcp-servers".to_string();
     base.mcp.plugins = vec![PluginDefinition {
         name: "RateLimit".to_string(),
@@ -512,7 +512,7 @@ async fn test_full_reload_syncs_discovery_sources() {
 
     let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
 
-    let config = DynamicConfig {
+    let config = RuntimeConfig {
         discovery_sources: vec![DiscoveryConfig::Static {
             id: "s1".to_string(),
             enabled: true,
@@ -523,7 +523,7 @@ async fn test_full_reload_syncs_discovery_sources() {
 
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
     let composite = &gw.control.discovery;
-    gw.apply_dynamic(config.clone())
+    gw.apply_dynamic(Arc::new(config.clone()))
         .await
         .expect("配置应构建成功");
     assert!(
@@ -724,7 +724,7 @@ fn test_h2_authority_matches_case_insensitive_host_predicate() {
 #[tokio::test]
 async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
     let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-    let base = DynamicConfig::default();
+    let base = RuntimeConfig::default();
     let gateway = Gateway::new(lb, base, TimeoutConfig::default(), None).unwrap();
 
     let engine = gateway.proxy_engine();
@@ -790,7 +790,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         strip_index: None,
         timeout: None,
     };
-    let base = DynamicConfig {
+    let base = RuntimeConfig {
         routes: vec![route],
         global_plugins: vec![global_plugin.clone()],
         ..Default::default()
@@ -824,7 +824,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
 
 #[test]
 fn test_plugin_instance_cache_isolated_between_gateways() {
-    let mut cfg1 = DynamicConfig::default();
+    let mut cfg1 = RuntimeConfig::default();
     cfg1.global_plugins.push(PluginDefinition {
         name: "Header".to_string(),
         order: 1,
@@ -841,7 +841,7 @@ fn test_plugin_instance_cache_isolated_between_gateways() {
     .unwrap();
     let gw2 = Gateway::new(
         Arc::new(LoadBalancerRegistry::default()),
-        DynamicConfig::default(),
+        RuntimeConfig::default(),
         TimeoutConfig::default(),
         None,
     )
@@ -866,7 +866,7 @@ async fn test_direct_dns_failure_populates_negative_cache() {
     let lb_registry = Arc::new(LoadBalancerRegistry::default());
     let gateway = Gateway::new(
         lb_registry,
-        DynamicConfig::default(),
+        RuntimeConfig::default(),
         TimeoutConfig::default(),
         None,
     )
@@ -908,7 +908,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     let lb_registry = Arc::new(LoadBalancerRegistry::default());
     let gw = Gateway::new(
         lb_registry,
-        DynamicConfig::default(),
+        RuntimeConfig::default(),
         TimeoutConfig::default(),
         None,
     )
@@ -987,12 +987,12 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
 }
 
 #[tokio::test]
-async fn test_admin_users_never_enter_data_plane_base_or_users_only_rebuild() {
-    use galax_common::{UserDefinition, UserRole};
+async fn test_admin_users_never_enter_runtime_snapshot_or_trigger_rebuild() {
+    use galax_common::{AdminConfig, DynamicConfig, UserDefinition, UserRole};
 
     let gateway = Gateway::new(
         Arc::new(LoadBalancerRegistry::default()),
-        DynamicConfig::default(),
+        RuntimeConfig::default(),
         TimeoutConfig::default(),
         None,
     )
@@ -1004,25 +1004,21 @@ async fn test_admin_users_never_enter_data_plane_base_or_users_only_rebuild() {
         created_at: 1,
         updated_at: 1,
     };
-    gateway
-        .apply_dynamic(DynamicConfig {
+    let dynamic = DynamicConfig::new(
+        RuntimeConfig::default(),
+        AdminConfig {
             users: vec![user.clone()],
-            ..Default::default()
-        })
+        },
+    );
+    gateway
+        .apply_dynamic(dynamic.runtime_snapshot())
         .await
         .expect("应用配置");
-    assert!(
-        gateway.state.load().base_config.users.is_empty(),
-        "管理面用户不得进入数据面基线"
-    );
 
     let state_before = gateway.state.load_full();
     gateway
         .apply_config_events(
-            Arc::new(DynamicConfig {
-                users: vec![user],
-                ..Default::default()
-            }),
+            dynamic.runtime_snapshot(),
             ChangeMask::USERS,
             &DiscoveryDiff::default(),
         )

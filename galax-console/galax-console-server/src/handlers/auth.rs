@@ -156,7 +156,7 @@ async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole,
         }
     };
     match cfg {
-        Some(cfg) => is_user_record_valid(&cfg.users, username, role, iat),
+        Some(cfg) => is_user_record_valid(&cfg.admin().users, username, role, iat),
         None => {
             // 存储故障且无任何快照:放行(撤销检查暂时失效,指标可告警)
             AUTH_FAIL_OPEN_TOTAL.inc();
@@ -184,7 +184,7 @@ pub async fn setup_status_handler(State(state): State<Arc<AppState>>) -> Respons
     // 读取配置仓库维护的权威共享快照:本端点为公开无鉴权端点(无任何限流),
     // 避免每次请求全量加载与解析配置，也避免写后 TTL 窗口导致初始化状态滞后。
     let initialized = match state.load_config_cached().await {
-        Ok(config) => !config.users.is_empty(),
+        Ok(config) => !config.admin().users.is_empty(),
         Err(e) => {
             log::error!("查询初始化状态时读取动态配置失败: {:?}", e);
             return internal_server_error("读取配置失败");
@@ -205,7 +205,7 @@ pub async fn setup_init_handler(
     // 乐观检查:已初始化则直接 409,避免无谓取全局行锁。
     // 权威检查在下方 modify_all 闭包内完成,消除"检查与写入"之间的 TOCTOU。
     match state.config_store.load_config().await {
-        Ok(config) if !config.users.is_empty() => {
+        Ok(config) if !config.admin().users.is_empty() => {
             return error_response(StatusCode::CONFLICT, 409, "控制台已初始化,请使用登录接口");
         }
         Ok(_) => {}
@@ -246,12 +246,13 @@ pub async fn setup_init_handler(
     let result = state
         .config_store
         .modify_all(Box::new(|cfg| -> anyhow::Result<()> {
-            if !cfg.users.is_empty() {
+            let admin = cfg.admin_mut();
+            if !admin.users.is_empty() {
                 return Err(
                     StoreError::Conflict("控制台已初始化,请使用登录接口".to_string()).into(),
                 );
             }
-            cfg.users.push(user);
+            admin.users.push(user);
             Ok(())
         }))
         .await;
@@ -319,6 +320,7 @@ pub async fn login_handler(
     // 登录匹配与创建时的大小写不敏感去重语义一致:注册 \"Admin\" 后
     // \"admin\" 也应能登录(用户名本身不区分大小写,DNS/邮箱惯例)
     let user = config
+        .admin()
         .users
         .iter()
         .find(|u| u.username.eq_ignore_ascii_case(&payload.username));
