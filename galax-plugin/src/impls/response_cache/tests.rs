@@ -230,7 +230,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
                 if h.is_empty() {
                     continue;
                 }
-                if h == "*" || !plugin.vary_headers.contains(&h) {
+                if h == "*" || !plugin.runtime.load().vary_headers.contains(&h) {
                     ctx.get_state_mut::<PendingCacheState>().unwrap().skip = true;
                 }
             }
@@ -265,7 +265,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
                 if h.is_empty() {
                     continue;
                 }
-                if h == "*" || !plugin.vary_headers.contains(&h) {
+                if h == "*" || !plugin.runtime.load().vary_headers.contains(&h) {
                     ctx2.get_state_mut::<PendingCacheState>().unwrap().skip = true;
                 }
             }
@@ -308,10 +308,10 @@ fn test_auth_cache_isolation_without_vary() {
     // 模拟 response_filter: 检查凭据与 public 响应
     let state = ctx.get_state_mut::<PendingCacheState>().unwrap();
     if state.has_auth_header {
-        let auth_in_vary = plugin
-            .vary_headers
-            .iter()
-            .any(|h| h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("cookie"));
+        let auth_in_vary =
+            plugin.runtime.load().vary_headers.iter().any(|h| {
+                h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("cookie")
+            });
         if !auth_in_vary {
             state.skip = true;
         }
@@ -320,5 +320,32 @@ fn test_auth_cache_isolation_without_vary() {
     assert!(
         ctx.get_state::<PendingCacheState>().unwrap().skip,
         "未配置 Authorization Vary 时带凭据响应必须禁止写入公共共享缓存"
+    );
+}
+
+#[test]
+fn test_reconfigure_ttl_keeps_namespace_but_bound_change_requires_new_instance() {
+    let plugin = ResponseCachePlugin::new(ResponseCacheConfig {
+        default_ttl_secs: 300,
+        ..Default::default()
+    })
+    .expect("构造响应缓存插件");
+    let namespace_before = plugin.runtime.load().namespace.clone();
+    assert!(
+        plugin
+            .try_reconfigure(Some(&serde_json::json!({ "default_ttl_secs": 600 })))
+            .expect("TTL 热更新")
+    );
+    assert_eq!(plugin.runtime.load().default_ttl_secs, 600);
+    assert_eq!(
+        plugin.runtime.load().namespace,
+        namespace_before,
+        "TTL 调整不得改变缓存命名空间"
+    );
+
+    assert!(
+        !plugin
+            .try_reconfigure(Some(&serde_json::json!({ "max_entries": 1 })))
+            .expect("边界变化应返回需重建而非错误")
     );
 }

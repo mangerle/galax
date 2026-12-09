@@ -5,6 +5,7 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 pub use config::{CacheEntry, ResponseCacheConfig};
 use config::{
@@ -18,10 +19,9 @@ use pingora::proxy::Session;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// HTTP 响应缓存插件：对可缓存的请求在网关层缓存响应，短路返回以极大降低后端压力与延迟。
-pub struct ResponseCachePlugin {
-    cache: Cache<String, Arc<CacheEntry>>,
-    /// 配置指纹命名空间前缀：在全局共享缓存池内隔离不同缓存策略，且热更新配置不变时自动复用旧缓存
+/// ResponseCache 可热更新运行时配置。
+struct ResponseCacheRuntime {
+    /// Key 维度命名空间；不包含 default_ttl，TTL 调整不会导致全量缓存穿透。
     namespace: String,
     default_ttl_secs: u64,
     max_body_size: usize,
@@ -29,6 +29,45 @@ pub struct ResponseCachePlugin {
     cacheable_methods: Vec<String>,
     vary_query: bool,
     vary_headers: Vec<String>,
+}
+
+/// HTTP 响应缓存插件：对可缓存的请求在网关层缓存响应，短路返回以极大降低后端压力与延迟。
+pub struct ResponseCachePlugin {
+    cache: Cache<String, Arc<CacheEntry>>,
+    runtime: ArcSwap<ResponseCacheRuntime>,
+    max_memory_bytes: u64,
+    max_entries: usize,
+}
+
+fn build_runtime(config: &ResponseCacheConfig) -> ResponseCacheRuntime {
+    let cacheable_methods: Vec<String> = config
+        .cacheable_methods
+        .iter()
+        .map(|method| method.to_uppercase())
+        .collect();
+    let vary_headers: Vec<String> = config
+        .vary_headers
+        .iter()
+        .map(|header| header.trim().to_lowercase())
+        .filter(|header| !header.is_empty())
+        .collect();
+    let namespace = format!(
+        "{}:{:?}:{:?}:{:?}:{:?}",
+        config.max_body_size,
+        config.vary_query,
+        config.cacheable_status,
+        cacheable_methods,
+        vary_headers
+    );
+    ResponseCacheRuntime {
+        namespace,
+        default_ttl_secs: config.default_ttl_secs,
+        max_body_size: config.max_body_size,
+        cacheable_status: config.cacheable_status.clone(),
+        cacheable_methods,
+        vary_query: config.vary_query,
+        vary_headers,
+    }
 }
 
 impl ResponseCachePlugin {
@@ -41,38 +80,12 @@ impl ResponseCachePlugin {
             shared_response_cache().clone()
         };
 
-        let cacheable_methods: Vec<String> = config
-            .cacheable_methods
-            .into_iter()
-            .map(|m| m.to_uppercase())
-            .collect();
-
-        let vary_headers: Vec<String> = config
-            .vary_headers
-            .into_iter()
-            .map(|h| h.trim().to_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect();
-
-        let namespace = format!(
-            "{}:{}:{}:{:?}:{:?}:{:?}",
-            config.default_ttl_secs,
-            config.max_body_size,
-            config.vary_query,
-            config.cacheable_status,
-            cacheable_methods,
-            vary_headers
-        );
-
+        let runtime = build_runtime(&config);
         Ok(Self {
             cache,
-            namespace,
-            default_ttl_secs: config.default_ttl_secs,
-            max_body_size: config.max_body_size,
-            cacheable_status: config.cacheable_status,
-            cacheable_methods,
-            vary_query: config.vary_query,
-            vary_headers,
+            runtime: ArcSwap::from_pointee(runtime),
+            max_memory_bytes: config.max_memory_bytes,
+            max_entries: config.max_entries,
         })
     }
 
@@ -85,14 +98,15 @@ impl ResponseCachePlugin {
         query: Option<&str>,
         headers: Option<&http::HeaderMap>,
     ) -> String {
+        let runtime = self.runtime.load();
         let host_part = host.map(|h| h.to_ascii_lowercase()).unwrap_or_default();
         let method_upper = method.to_uppercase();
 
         let mut header_part = String::new();
-        if !self.vary_headers.is_empty() {
+        if !runtime.vary_headers.is_empty() {
             if let Some(hdrs) = headers {
                 let mut pairs = Vec::new();
-                for h_name in &self.vary_headers {
+                for h_name in &runtime.vary_headers {
                     let vals: Vec<&str> = hdrs
                         .get_all(h_name.as_str())
                         .iter()
@@ -109,7 +123,7 @@ impl ResponseCachePlugin {
         }
 
         let q = match query {
-            Some(q) if self.vary_query && !q.is_empty() => q,
+            Some(q) if runtime.vary_query && !q.is_empty() => q,
             _ => return format!("{}:{}:{}{}", host_part, method_upper, path, header_part),
         };
         let mut pairs: Vec<&str> = q.split('&').filter(|p| !p.is_empty()).collect();
@@ -140,17 +154,33 @@ impl GatewayPlugin for ResponseCachePlugin {
             | PluginPhases::RESPONSE_BODY_FILTER
     }
 
+    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> anyhow::Result<bool> {
+        let val = match args {
+            Some(serde_json::Value::Null) | None => serde_json::json!({}),
+            Some(value) => value.clone(),
+        };
+        let config: ResponseCacheConfig = serde_json::from_value(val)?;
+        if config.max_memory_bytes != self.max_memory_bytes
+            || config.max_entries != self.max_entries
+        {
+            return Ok(false);
+        }
+        self.runtime.store(Arc::new(build_runtime(&config)));
+        Ok(true)
+    }
+
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> anyhow::Result<PluginAction> {
+            let runtime = self.runtime.load();
             let req_header = session.req_header();
             let method = req_header.method.as_str();
 
             // 1. 检查方法是否可缓存
-            if !self.cacheable_methods.iter().any(|m| m == method) {
+            if !runtime.cacheable_methods.iter().any(|m| m == method) {
                 return Ok(PluginAction::Continue);
             }
 
@@ -183,7 +213,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             let query = req_header.uri.query();
             let raw_key =
                 self.build_cache_key(host, method, path, query, Some(&req_header.headers));
-            let cache_key = format!("[{}]{}", self.namespace, raw_key);
+            let cache_key = format!("[{}]{}", runtime.namespace, raw_key);
             let has_auth_header = req_header.headers.contains_key(http::header::AUTHORIZATION)
                 || req_header.headers.contains_key(http::header::COOKIE)
                 || ctx.has_auth_credentials
@@ -197,7 +227,7 @@ impl GatewayPlugin for ResponseCachePlugin {
                     // 若请求携带 Authorization / Cookie 头或已被鉴权插件处理，必须在 vary_headers 中显式隔离凭据维度，
                     // 且缓存条目显式声明 public / s-maxage / must-revalidate 方可复用，防止跨用户私有缓存泄露
                     let can_serve_auth = if has_auth_header {
-                        let auth_in_vary = self.vary_headers.iter().any(|h| {
+                        let auth_in_vary = runtime.vary_headers.iter().any(|h| {
                             h.eq_ignore_ascii_case("authorization")
                                 || h.eq_ignore_ascii_case("cookie")
                         });
@@ -305,8 +335,8 @@ impl GatewayPlugin for ResponseCachePlugin {
                 headers: Arc::from([]),
                 etag: None,
                 last_modified: None,
-                ttl: Duration::from_secs(self.default_ttl_secs),
-                collector: BodyBufferCollector::new(self.max_body_size),
+                ttl: Duration::from_secs(runtime.default_ttl_secs),
+                collector: BodyBufferCollector::new(runtime.max_body_size),
                 has_auth_header,
                 skip: false,
             };
@@ -322,13 +352,14 @@ impl GatewayPlugin for ResponseCachePlugin {
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
     ) -> anyhow::Result<()> {
+        let runtime = self.runtime.load();
         // 注入 X-Cache: MISS 响应头
         let _ = upstream_response.insert_header("X-Cache", "MISS");
 
         let status = upstream_response.status.as_u16();
 
         // 检查状态码是否允许缓存
-        if !self.cacheable_status.contains(&status) {
+        if !runtime.cacheable_status.contains(&status) {
             if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
                 state.skip = true;
             }
@@ -358,7 +389,7 @@ impl GatewayPlugin for ResponseCachePlugin {
                     if h.is_empty() {
                         continue;
                     }
-                    if h == "*" || !self.vary_headers.contains(&h) {
+                    if h == "*" || !runtime.vary_headers.contains(&h) {
                         log::debug!(
                             "ResponseCache: 上游响应包含未在 vary_headers 中配置的 Vary 维度 [{}], 拒绝缓存 (Fail-Closed)",
                             h
@@ -393,7 +424,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         // 且上游响应明确声明了 public / s-maxage / must-revalidate，防止跨用户私有数据泄露。
         if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
             if state.has_auth_header {
-                let auth_in_vary = self.vary_headers.iter().any(|h| {
+                let auth_in_vary = runtime.vary_headers.iter().any(|h| {
                     h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("cookie")
                 });
                 if !auth_in_vary {
@@ -411,7 +442,8 @@ impl GatewayPlugin for ResponseCachePlugin {
             }
         }
 
-        let (cacheable, ttl) = Self::parse_cache_control(cc_val.as_deref(), self.default_ttl_secs);
+        let (cacheable, ttl) =
+            Self::parse_cache_control(cc_val.as_deref(), runtime.default_ttl_secs);
         if !cacheable || ttl.is_zero() {
             if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
                 state.skip = true;

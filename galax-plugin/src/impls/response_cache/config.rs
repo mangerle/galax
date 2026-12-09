@@ -221,3 +221,18 @@ pub(super) fn parse_cache_control(cc_header: Option<&str>, default_ttl: u64) -> 
 
     (true, Duration::from_secs(ttl_secs))
 }
+
+impl Default for ResponseCacheConfig {
+    fn default() -> Self {
+        Self {
+            default_ttl_secs: default_300(),
+            max_entries: default_10000(),
+            max_memory_bytes: default_512mb(),
+            max_body_size: default_1mb(),
+            cacheable_status: default_cacheable_status(),
+            cacheable_methods: default_cacheable_methods(),
+            vary_query: default_true(),
+            vary_headers: Vec::new(),
+        }
+    }
+}
