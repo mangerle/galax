@@ -199,7 +199,8 @@ cargo run --package galax
 galax/
 ├── galax/                # 网关主程序入口 (引导与运行时配置)
 ├── galax-core/           # 网关核心引擎 (实现 Pingora ProxyHttp 代理流、MCP 网关与过滤器管理)
-├── galax-common/         # 基础公共组件 (配置实体模型、路由定义、URL规范化、Diff 事件模型)
+├── galax-model/          # 领域模型与配置契约 (路由/服务/插件/发现/MCP/超时)
+├── galax-common/         # 基础设施工具 (URL 编解码/规范化、原子计数)
 ├── galax-config/         # 配置解析与持久化存储 (支持 File / MySQL / Nacos 三种存储后端)
 ├── galax-router/         # 路由匹配引擎 (Radix Tree 索引、RouteChain 候选链与多值 Header 断言)
 ├── galax-discovery/      # 服务发现抽象与实现 (Static / Nacos / Eureka / DNS / Composite 多源集成)

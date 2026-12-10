@@ -1,5 +1,5 @@
 use super::*;
-use galax_common::predicates::HeaderMatch;
+use galax_model::predicates::HeaderMatch;
 
 fn make_instance(id: &str, ip: &str, tag_key: &str, tag_val: Option<&str>) -> Arc<ServiceInstance> {
     let mut metadata = HashMap::new();

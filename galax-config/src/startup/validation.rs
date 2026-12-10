@@ -31,7 +31,7 @@ impl GatewayConfig {
             s.ensure_id();
         }
         for s in &sources {
-            galax_common::validate_discovery_source_entity(s)
+            galax_model::validate_discovery_source_entity(s)
                 .with_context(|| format!("discovery 段发现源 [id={}] 校验失败", s.id()))?;
         }
         let mut seen: HashSet<&str> = HashSet::with_capacity(sources.len());

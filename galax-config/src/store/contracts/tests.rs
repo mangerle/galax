@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::diff::diff_configs;
 use super::traits::ChangeMask;
-use galax_common::DiscoveryConfig;
-use galax_common::PluginDefinition;
-use galax_common::RouteDefinition;
-use galax_common::{
+use galax_model::DiscoveryConfig;
+use galax_model::PluginDefinition;
+use galax_model::RouteDefinition;
+use galax_model::{
     CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpServiceConfig, OpenapiConfig,
     OpenapiLocation, RuntimeConfig,
 };
-use galax_common::{LbPolicy, ServiceConfig};
+use galax_model::{LbPolicy, ServiceConfig};
 
 fn route(id: &str, uri: &str) -> RouteDefinition {
     RouteDefinition::new(id, uri)

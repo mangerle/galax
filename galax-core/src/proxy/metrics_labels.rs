@@ -67,9 +67,15 @@ pub(crate) fn metric_status_label(status: u16) -> &'static str {
     }
 }
 
-pub(crate) fn record_request(route: &str, method: &str, status: u16) {
+pub(crate) fn record_request(
+    metrics: &crate::metrics::GatewayMetrics,
+    route: &str,
+    method: &str,
+    status: u16,
+) {
     let status_str = metric_status_label(status);
-    crate::metrics::REQUESTS
+    metrics
+        .requests
         .with_label_values(&[route, metric_method_label(method), status_str])
         .inc();
 }

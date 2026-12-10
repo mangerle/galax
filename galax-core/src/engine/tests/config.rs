@@ -36,7 +36,7 @@ async fn test_gateway_new_and_atomic_apply() {
         timeout: None,
     });
 
-    gw.apply_dynamic(Arc::new(new_config))
+    gw.apply_dynamic(Arc::new(new_config), 0)
         .await
         .expect("合法配置应构建成功");
     assert_eq!(gw.route_count(), 2);
@@ -85,7 +85,7 @@ async fn test_gateway_new_and_atomic_apply() {
     });
 
     assert!(
-        gw.apply_dynamic(Arc::new(invalid_config)).await.is_err(),
+        gw.apply_dynamic(Arc::new(invalid_config), 0).await.is_err(),
         "构建失败应返回 Err,供启动期调用方 fail-fast 处置"
     );
     assert_eq!(gw.route_count(), 2, "构建失败应回滚保留 2 条路由");
@@ -190,6 +190,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         Arc::new(config_v2),
         ChangeMask::SERVICES,
         &DiscoveryDiff::default(),
+        0,
     )
     .await;
 
@@ -202,6 +203,169 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         route2.route.uri, "lb:wss://svc1",
         "兜底路由目标必须反映最新服务协议,否则配置与运行态长期不一致"
     );
+}
+
+#[tokio::test]
+async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "r1".to_string(),
+        uri: "lb://svc1".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/r1/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+    config.services.insert(
+        "svc1".to_string(),
+        ServiceConfig {
+            lb_policy: LbPolicy::RoundRobin,
+            protocol: UpstreamProtocol::Http,
+            tls: false,
+            health_check: None,
+            timeout: Some(TimeoutConfig {
+                connect: Some(1),
+                read: Some(2),
+                ..Default::default()
+            }),
+        },
+    );
+
+    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    let before = gw.engine.state.load_full();
+    assert_eq!(
+        before.route_registry.entries()["r1"]
+            .data
+            .peer_policy
+            .read_timeout,
+        std::time::Duration::from_secs(2)
+    );
+
+    let mut config_v2 = config;
+    config_v2
+        .services
+        .get_mut("svc1")
+        .expect("测试服务必须存在")
+        .timeout = Some(TimeoutConfig {
+        connect: Some(3),
+        read: Some(7),
+        ..Default::default()
+    });
+    gw.apply_config_events(
+        Arc::new(config_v2),
+        ChangeMask::SERVICES,
+        &DiscoveryDiff::default(),
+        0,
+    )
+    .await;
+
+    let after = gw.engine.state.load_full();
+    assert_eq!(
+        after.route_registry.entries()["r1"]
+            .data
+            .peer_policy
+            .read_timeout,
+        std::time::Duration::from_secs(7),
+        "服务级超时变化后，显式路由必须重新编译 Peer 策略"
+    );
+}
+
+#[tokio::test]
+async fn test_stale_config_sequence_does_not_overwrite_newer_runtime_state() {
+    let lb = Arc::new(LoadBalancerRegistry::default());
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "new-route".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/new/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+    let gw = Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None).unwrap();
+    gw.apply_dynamic(Arc::new(config), 10)
+        .await
+        .expect("新版本配置应应用成功");
+    assert_eq!(gw.applied_config_sequence(), 10);
+    assert_eq!(gw.route_count(), 1);
+
+    let mut stale = RuntimeConfig::default();
+    stale.routes.push(RouteDefinition {
+        id: "stale-route".to_string(),
+        uri: "http://127.0.0.1:8081".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/stale/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+    gw.apply_config_events(
+        Arc::new(stale),
+        ChangeMask::FULL_RELOAD,
+        &DiscoveryDiff::default(),
+        9,
+    )
+    .await;
+
+    assert_eq!(gw.applied_config_sequence(), 10);
+    assert_eq!(gw.route_count(), 1);
+    let state = gw.engine.state.load_full();
+    assert!(
+        state.route_registry.entries().contains_key("new-route"),
+        "晚到的旧配置不得覆盖已应用的新配置"
+    );
+    assert!(!state.route_registry.entries().contains_key("stale-route"));
+}
+
+#[tokio::test]
+async fn test_admin_only_change_advances_applied_sequence_without_route_rebuild() {
+    let lb = Arc::new(LoadBalancerRegistry::default());
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "r1".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/r1/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    gw.apply_dynamic(Arc::new(config.clone()), 10)
+        .await
+        .expect("初始配置应应用成功");
+    let routes_before = gw.engine.state.load_full().route_registry.route_count();
+
+    gw.apply_config_events(
+        Arc::new(config),
+        ChangeMask::USERS,
+        &DiscoveryDiff::default(),
+        11,
+    )
+    .await;
+
+    let state = gw.engine.state.load_full();
+    assert_eq!(state.applied_config_sequence, 11);
+    assert_eq!(state.route_registry.route_count(), routes_before);
 }
 
 #[test]

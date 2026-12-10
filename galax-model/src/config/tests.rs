@@ -25,6 +25,16 @@ fn empty_dynamic_config_serializes_to_empty_object() {
 }
 
 #[test]
+fn dynamic_config_rejects_unknown_top_level_field() {
+    let err = serde_json::from_str::<DynamicConfig>(r#"{"unknown_field":1}"#)
+        .expect_err("动态配置顶层字段拼写错误必须显式失败");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "错误信息应指出未知字段，实际: {err}"
+    );
+}
+
+#[test]
 fn default_mcp_config_is_default_fn() {
     let config = McpGlobalConfig::default();
     assert!(config.is_default());
@@ -56,6 +66,42 @@ fn dynamic_config_with_mcp_services_validates() {
         upstream: Some("petstore".to_string()),
     });
     assert!(config.validate().is_ok());
+}
+
+#[test]
+fn service_config_rejects_unknown_fields() {
+    let err = serde_json::from_str::<ServiceConfig>(
+        r#"{"lb_policy":"round_robin","timeoutt":{"read":1}}"#,
+    )
+    .expect_err("服务配置字段拼写错误必须显式失败");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "错误信息应指出未知字段，实际: {err}"
+    );
+}
+
+#[test]
+fn route_definition_rejects_unknown_fields() {
+    let err = serde_json::from_str::<RouteDefinition>(
+        r#"{"id":"r1","uri":"http://127.0.0.1:8080","predicate":{}}"#,
+    )
+    .expect_err("路由配置字段拼写错误必须显式失败");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "错误信息应指出未知字段，实际: {err}"
+    );
+}
+
+#[test]
+fn openapi_location_rejects_unknown_variant_field() {
+    let err = serde_json::from_str::<OpenapiLocation>(
+        r#"{"type":"remote","url":"https://example.com/openapi.json","refresh_intervall":5}"#,
+    )
+    .expect_err("OpenAPI 来源字段拼写错误必须显式失败");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "错误信息应指出未知字段，实际: {err}"
+    );
 }
 
 #[test]

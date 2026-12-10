@@ -1,8 +1,8 @@
 use super::*;
 #[tokio::test]
 async fn test_full_reload_syncs_discovery_sources() {
-    use galax_common::discovery::ServiceInstance;
     use galax_discovery::DiscoveryClient;
+    use galax_model::discovery::ServiceInstance;
 
     fn inst(port: u16) -> ServiceInstance {
         ServiceInstance {
@@ -28,15 +28,12 @@ async fn test_full_reload_syncs_discovery_sources() {
     };
 
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
-    let composite = &gw.control.discovery;
-    gw.apply_dynamic(Arc::new(config.clone()))
+    let composite = gw.discovery_client();
+    gw.apply_dynamic(Arc::new(config.clone()), 0)
         .await
         .expect("配置应构建成功");
     assert!(
-        gw.control
-            .discovery
-            .client_ids()
-            .contains(&"s1".to_string()),
+        composite.client_ids().contains(&"s1".to_string()),
         "apply_dynamic 应注入发现客户端 s1"
     );
 
@@ -52,6 +49,7 @@ async fn test_full_reload_syncs_discovery_sources() {
         Arc::new(config_v2.clone()),
         ChangeMask::FULL_RELOAD,
         &DiscoveryDiff::default(),
+        0,
     )
     .await;
 
@@ -86,6 +84,7 @@ async fn test_full_reload_syncs_discovery_sources() {
         Arc::new(config_v3),
         ChangeMask::FULL_RELOAD,
         &DiscoveryDiff::default(),
+        0,
     )
     .await;
     assert!(
@@ -114,6 +113,7 @@ async fn test_full_reload_syncs_discovery_sources() {
         Arc::new(config_v4),
         ChangeMask::FULL_RELOAD,
         &DiscoveryDiff::default(),
+        0,
     )
     .await;
     assert!(

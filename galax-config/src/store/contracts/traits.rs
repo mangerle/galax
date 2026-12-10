@@ -5,8 +5,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
-use galax_common::DiscoveryConfig;
-use galax_common::DynamicConfig;
+use galax_model::DiscoveryConfig;
+use galax_model::DynamicConfig;
 
 use super::{ConfigStoreResult, StoreError};
 
@@ -149,7 +149,7 @@ pub struct ConfigNotification {
 
 impl ConfigNotification {
     /// 获取与当前通知严格同版本的只读数据面配置快照。
-    pub fn runtime(&self) -> Arc<galax_common::RuntimeConfig> {
+    pub fn runtime(&self) -> Arc<galax_model::RuntimeConfig> {
         self.config.runtime_snapshot()
     }
 }
@@ -198,6 +198,21 @@ pub trait ConfigStore: Send + Sync {
     /// 写后延迟、SingleFlight 重复与多份状态漂移。
     fn snapshot(&self) -> Option<Arc<DynamicConfig>> {
         None
+    }
+
+    /// 返回当前权威配置事件序号；不支持持久序号的实现返回 0。
+    ///
+    /// 多实例部署时，每个实例都通过该序号报告自身已消费的配置版本。序号必须在单个
+    /// 配置仓库生命周期内单调递增；跨进程的持久版本号由具体后端后续扩展实现。
+    fn current_sequence(&self) -> u64 {
+        0
+    }
+
+    /// 返回当前配置仓库实例的 Prometheus 指标快照。
+    ///
+    /// 裸后端未定义指标时返回空集合；快照装饰器返回其独立 registry 内容。
+    fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily> {
+        Vec::new()
     }
 
     /// 通知配置仓库停止后台监听或轮询任务，配合网关全局停机优雅退场。

@@ -125,7 +125,13 @@ impl MysqlConfigStore {
     ///
     /// # Errors
     /// 连接串非法、建池超时或表未就绪时返回错误。
-    pub async fn new(url: &str) -> Result<Self> {
+    pub async fn new(url: &str) -> ConfigStoreResult<Self> {
+        Self::try_new(url)
+            .await
+            .map_err(|error| StoreError::from_anyhow("构造 MySQL 配置仓库", error))
+    }
+
+    async fn try_new(url: &str) -> Result<Self> {
         let masked = mask_mysql_url(url);
         let opts = parse_mysql_url(url)?;
         let pool = tokio::time::timeout(

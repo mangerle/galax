@@ -118,7 +118,7 @@ impl ServiceInstance {
 /// 每个源携带稳定 `id`,作为 ConfigStore CRUD 定位键与运行期增删子客户端的标识;
 /// 配置未显式提供时为空串,由消费方(启动构建/数据面事件处理)兜底生成。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum DiscoveryConfig {
     /// 静态服务实例发现
     Static {
@@ -450,6 +450,17 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn discovery_config_rejects_unknown_variant_field() {
+        let json = r#"{"type":"Dns","id":"d1","service_name":"my-api","domain":"api.example.com","resolve_intervall_secs":5}"#;
+        let err = serde_json::from_str::<DiscoveryConfig>(json)
+            .expect_err("发现源字段拼写错误必须显式失败");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "错误信息应指出未知字段，实际: {err}"
+        );
     }
 
     #[test]

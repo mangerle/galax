@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use futures::FutureExt;
 use futures::StreamExt;
-use galax_common::HealthCheckConfig;
+use galax_model::HealthCheckConfig;
 
 use super::{LoadBalancerRegistry, MAX_CONCURRENT_HEALTH_CHECKS};
 use crate::service_lb::ServiceLoadBalancer;

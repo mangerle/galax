@@ -2,13 +2,16 @@
 
 use std::sync::Arc;
 
+use crate::metrics::GatewayMetrics;
+
 /// SSE 会话清理 Guard (RAII 模式)。
 ///
 /// 当 SSE HTTP 代理连接断开(或连接任务被 cancel/Drop)时,
 /// `Drop` 方法按 (session_id, 代数) 尝试从 [`SessionRegistry`] 移除会话,
-/// 成功时递减 [`crate::metrics::MCP_ACTIVE_SESSIONS`] 指标,防止内存与并发会话泄漏。
+/// 成功时递减当前网关实例的 SSE 活跃会话指标,防止内存与并发会话泄漏。
 pub struct SseSessionGuard {
     session_registry: Arc<galax_mcp::SessionRegistry>,
+    metrics: Arc<GatewayMetrics>,
     session_id: String,
     /// 会话出站通道代数:创建时 0,被重连客户端接管时递增(take_out_rx)。
     /// Drop 时仅当代数未变才真正删除会话——旧连接(已断)的清理
@@ -25,21 +28,20 @@ impl SseSessionGuard {
         session_id: String,
         generation: u64,
         reused: bool,
+        metrics: Arc<GatewayMetrics>,
     ) -> Self {
         if !reused {
-            crate::metrics::MCP_ACTIVE_SESSIONS
+            metrics
+                .mcp_active_sessions
                 .with_label_values(&["sse"])
                 .inc();
         }
         Self {
             session_registry,
+            metrics,
             session_id,
             generation,
         }
-    }
-
-    pub fn session_id(&self) -> &str {
-        &self.session_id
     }
 }
 
@@ -52,7 +54,8 @@ impl Drop for SseSessionGuard {
             .session_registry
             .remove_if_generation(&self.session_id, self.generation)
         {
-            crate::metrics::MCP_ACTIVE_SESSIONS
+            self.metrics
+                .mcp_active_sessions
                 .with_label_values(&["sse"])
                 .dec();
         }

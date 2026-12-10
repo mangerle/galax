@@ -1,6 +1,5 @@
 use crate::client::{DiscoveryClient, InstanceSnapshot};
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
-use anyhow::Result;
 use async_trait::async_trait;
 use nacos_sdk::api::naming::{
     NamingChangeEvent, NamingEventListener, NamingService, NamingServiceBuilder,
@@ -21,7 +20,7 @@ pub fn build_nacos_client_props(
     username: Option<String>,
     password: Option<String>,
 ) -> (ClientProps, bool) {
-    let clean_addr = galax_common::nacos::clean_server_addr(&server_addr);
+    let clean_addr = galax_model::nacos::clean_server_addr(&server_addr);
     let mut props = ClientProps::new().server_addr(clean_addr);
     if let Some(ns) = namespace {
         props = props.namespace(ns);
@@ -74,7 +73,7 @@ pub struct NacosDiscoveryClient {
 
 impl NacosDiscoveryClient {
     /// 异步初始化官方 Nacos Naming 客户端，支持用户名密码认证
-    pub async fn new(params: NacosDiscoveryParams) -> Result<Self> {
+    pub async fn new(params: NacosDiscoveryParams) -> DiscoveryResult<Self> {
         let NacosDiscoveryParams {
             id,
             server_addr,
@@ -96,15 +95,20 @@ impl NacosDiscoveryClient {
         // 返回 Err,避免阻塞数据面事件循环。
         let naming_service = tokio::time::timeout(Duration::from_secs(5), builder.build())
             .await
-            .map_err(|_| {
-                anyhow::anyhow!("初始化 Nacos 超时(5s),Nacos 服务端不可达,请检查地址与网络")
+            .map_err(|_| DiscoveryError::OperationFailed {
+                source_id: id.clone(),
+                operation: "初始化 Nacos 服务发现客户端".to_string(),
+                details: "连接超时(5s),服务端不可达,请检查地址与网络".to_string(),
             })?
-            .map_err(|e| anyhow::anyhow!("初始化 Nacos 失败: {:?}", e))?;
+            .map_err(|error| DiscoveryError::OperationFailed {
+                source_id: id.clone(),
+                operation: "初始化 Nacos 服务发现客户端".to_string(),
+                details: format!("{error:?}"),
+            })?;
         Ok(Self {
             id,
             naming_service,
-            group_name: group_name
-                .unwrap_or_else(|| galax_common::nacos::DEFAULT_GROUP.to_string()),
+            group_name: group_name.unwrap_or_else(|| galax_model::nacos::DEFAULT_GROUP.to_string()),
             subscribed: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             cleanup_tasks: Mutex::new(tokio::task::JoinSet::new()),
         })

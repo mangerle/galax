@@ -1,12 +1,14 @@
 routes:
 - id: user-service-route
   uri: lb://user-service
+  order: 0
   predicates:
     path:
     - /user1/**
   strip_prefix: 1
 - id: user-service-ws-route
   uri: lb:ws://user-service
+  order: 0
   predicates:
     path:
     - /websocket
@@ -28,13 +30,10 @@ services:
     lb_policy: round_robin
     protocol: http
     tls: false
-mcp:
-  path_prefix: /mcp-servers
-  sse_endpoint_mode: merged
-  response_buffer_limit: 16777216
 discovery_sources:
 - type: Static
   id: static-user-service
+  enabled: true
   services:
     user-service:
     - ip: 127.0.0.1

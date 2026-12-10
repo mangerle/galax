@@ -1,9 +1,9 @@
-use galax_common::{DiscoveryConfig, SecretString, TimeoutConfig};
+use galax_model::{DiscoveryConfig, SecretString, TimeoutConfig};
 use serde::{Deserialize, Serialize};
 
 /// 动态配置源的静态描述:告诉网关「去哪里拉动态配置」。
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum DynamicConfigSpec {
     /// 基于本地单文件的配置源。
     File {
@@ -82,6 +82,7 @@ pub enum ConsoleTarget {
 
 /// 终端日志配置。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConsoleConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -111,6 +112,7 @@ pub enum LogRotation {
 
 /// 文件日志配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileLogConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -145,6 +147,7 @@ impl Default for FileLogConfig {
 
 /// 时间戳配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimestampConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -171,6 +174,7 @@ pub enum AccessLogFormat {
 
 /// 访问日志（Access Log）配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccessLogConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -201,6 +205,7 @@ impl Default for AccessLogConfig {
 
 /// 日志子系统配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogConfig {
     #[serde(default)]
     pub level: Option<String>,
@@ -240,6 +245,7 @@ impl Default for LogConfig {
 
 /// 可观测性配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservabilityConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -292,6 +298,7 @@ impl Default for ObservabilityConfig {
 
 /// 控制台管理服务配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminConsoleConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -325,6 +332,7 @@ impl Default for AdminConsoleConfig {
 
 /// 明文 HTTP 监听配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HttpConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -349,6 +357,7 @@ impl Default for HttpConfig {
 
 /// 下游 TLS 终止配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -382,6 +391,7 @@ impl Default for TlsConfig {
 
 /// 网关启动配置。
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
     #[serde(default)]
     pub http: HttpConfig,

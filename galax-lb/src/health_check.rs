@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use galax_common::{HealthCheckConfig, HealthCheckType, ServiceInstance};
+use galax_model::{HealthCheckConfig, HealthCheckType, ServiceInstance};
 use pingora_http::RequestHeader;
 use pingora_load_balancing::Backend;
 use pingora_load_balancing::health_check::{HealthCheck, HttpHealthCheck, TcpHealthCheck};

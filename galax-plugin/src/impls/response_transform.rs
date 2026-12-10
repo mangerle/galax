@@ -1,6 +1,7 @@
 use super::transform_ops::{TransformOp, apply_all_transforms};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
+use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, PluginErrorPolicy, PluginPhase, PluginPhases,
     ResponseBodyAction,
@@ -63,6 +64,7 @@ pub struct ResponseTransformPlugin {
     status_codes: Vec<u16>,
     max_body_size: usize,
     fail_strategy: FailStrategy,
+    body_budget: BodyBudgetCell,
 }
 
 impl ResponseTransformPlugin {
@@ -83,12 +85,17 @@ impl ResponseTransformPlugin {
             status_codes: config.status_codes,
             max_body_size: config.max_body_size,
             fail_strategy: config.fail_strategy,
+            body_budget: BodyBudgetCell::default(),
         })
     }
 }
 impl GatewayPlugin for ResponseTransformPlugin {
     fn name(&self) -> &str {
         "ResponseTransform"
+    }
+
+    fn attach_build_context(&self, context: &PluginBuildContext) {
+        self.body_budget.set(context.body_budget());
     }
 
     fn phases(&self) -> PluginPhases {
@@ -164,7 +171,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
         let _ = upstream_response.remove_header(http::header::CONTENT_LENGTH.as_str());
 
         let state = ResponseTransformState {
-            collector: BodyBufferCollector::new(self.max_body_size),
+            collector: BodyBufferCollector::with_budget(self.max_body_size, self.body_budget.get()),
         };
         ctx.set_state(state);
 

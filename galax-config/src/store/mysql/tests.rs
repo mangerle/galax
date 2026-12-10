@@ -1,5 +1,5 @@
 use super::*;
-use galax_common::{
+use galax_model::{
     DynamicConfig, LbPolicy, RouteDefinition, RuntimeConfig, ServiceConfig, UpstreamProtocol,
 };
 

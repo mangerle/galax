@@ -55,7 +55,7 @@ impl PluginRegistry {
     /// 安全插件(鉴权/限流)构建失败时宁可保留旧状态,也不能静默剔除后放行。
     pub fn create(
         &self,
-        def: &galax_common::PluginDefinition,
+        def: &galax_model::PluginDefinition,
     ) -> PluginResult<Arc<dyn GatewayPlugin>> {
         self.create_with_context(def, &PluginBuildContext::default())
     }
@@ -63,7 +63,7 @@ impl PluginRegistry {
     /// 使用显式构建上下文创建插件，并将运行期依赖注入实例。
     pub fn create_with_context(
         &self,
-        def: &galax_common::PluginDefinition,
+        def: &galax_model::PluginDefinition,
         context: &PluginBuildContext,
     ) -> PluginResult<Arc<dyn GatewayPlugin>> {
         let name = &def.name;
@@ -87,7 +87,7 @@ impl PluginRegistry {
     ///
     /// 供控制台在保存前预检:把「保存成功但运行期构建失败静默跳过」的隐蔽失败
     /// 提前为「保存即报错」,用户当场看到缺失字段等具体原因。
-    pub fn validate(&self, def: &galax_common::PluginDefinition) -> PluginResult<()> {
+    pub fn validate(&self, def: &galax_model::PluginDefinition) -> PluginResult<()> {
         let name = &def.name;
         let creator =
             self.creators
@@ -114,20 +114,20 @@ pub(crate) fn registry() -> &'static PluginRegistry {
 }
 
 /// 插件工厂统一入口。外部通过该入口无感实现动态插件创建。
-pub fn create_plugin(def: &galax_common::PluginDefinition) -> PluginResult<Arc<dyn GatewayPlugin>> {
+pub fn create_plugin(def: &galax_model::PluginDefinition) -> PluginResult<Arc<dyn GatewayPlugin>> {
     registry().create(def)
 }
 
 /// 使用显式构建上下文创建插件实例。
 pub fn create_plugin_with_context(
-    def: &galax_common::PluginDefinition,
+    def: &galax_model::PluginDefinition,
     context: &PluginBuildContext,
 ) -> PluginResult<Arc<dyn GatewayPlugin>> {
     registry().create_with_context(def, context)
 }
 
 /// 插件配置保存前预检入口(见 [`PluginRegistry::validate`])。
-pub fn validate_plugin(def: &galax_common::PluginDefinition) -> PluginResult<()> {
+pub fn validate_plugin(def: &galax_model::PluginDefinition) -> PluginResult<()> {
     registry().validate(def)
 }
 
@@ -135,7 +135,7 @@ pub fn validate_plugin(def: &galax_common::PluginDefinition) -> PluginResult<()>
 mod tests {
     use super::*;
     use crate::traits::{GatewayPlugin, PluginCreator, PluginPhases};
-    use galax_common::PluginDefinition;
+    use galax_model::PluginDefinition;
     use std::sync::Arc;
 
     /// 始终放行的最小插件,供工厂测试复用(仅实现 name,其余走 trait 默认实现)。

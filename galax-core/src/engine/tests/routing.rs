@@ -50,6 +50,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         &LoadBalancerRegistry::default(),
         None,
         false,
+        false,
     )
     .unwrap();
     let chain = &registry
@@ -96,6 +97,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
         &GlobalTimeouts::from_config(&TimeoutConfig::default()),
         &LoadBalancerRegistry::default(),
         None,
+        false,
         false,
     ) {
         Err(e) => e,

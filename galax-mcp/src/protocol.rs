@@ -5,9 +5,9 @@
 //! 本模块提供 [`match_endpoint`] 将请求路径解析为 [`EndpointMatch`],
 //! 供 `galax-core` 在 `request_filter` 阶段分流到对应的传输层处理器。
 
-// 协议基础常量/类型下沉在 galax_common::mcp(使依赖方向归正为 galax-mcp -> galax-common),
+// 协议基础常量/类型下沉在 galax_model::mcp(使依赖方向归正为 galax-mcp -> galax-model),
 // 此处 re-export 保持本 crate 公共 API 不变。
-pub use galax_common::mcp::{DEFAULT_PATH_PREFIX, RESERVED_SERVICE_NAMES, SseEndpointMode};
+pub use galax_model::mcp::{DEFAULT_PATH_PREFIX, RESERVED_SERVICE_NAMES, SseEndpointMode};
 
 /// JSON-RPC 方法名常量。
 pub mod method {

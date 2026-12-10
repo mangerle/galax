@@ -1,4 +1,4 @@
-use crate::runtime::BodyMemoryBudget;
+use crate::runtime::{BodyMemoryBudget, BodyMemoryReservation};
 use bytes::Bytes;
 
 /// Body 缓冲收集结果枚举。
@@ -29,28 +29,25 @@ pub struct BodyBufferCollector {
     exceeded: bool,
     /// 超限释放缓冲前已累积的字节长度，用于后续调用准确报告 current_len
     retained_len: usize,
-    /// 已向全局 BodyMemoryBudget 预留的字节数（由 Drop / Completed 自动归还）
-    reserved_bytes: usize,
-}
-
-impl Drop for BodyBufferCollector {
-    fn drop(&mut self) {
-        if self.reserved_bytes > 0 {
-            BodyMemoryBudget::release(self.reserved_bytes);
-            self.reserved_bytes = 0;
-        }
-    }
+    /// 当前收集器持有的实例级 Body 预算 RAII 租约。
+    reservation: BodyMemoryReservation,
 }
 
 impl BodyBufferCollector {
     /// 创建一个新的 Body 缓冲收集器，指定最大允许缓冲的字节数。
     pub fn new(max_size: usize) -> Self {
+        Self::with_budget(max_size, BodyMemoryBudget::default())
+    }
+
+    /// 使用指定网关实例预算创建收集器。
+    pub fn with_budget(max_size: usize, budget: BodyMemoryBudget) -> Self {
+        let reservation = BodyMemoryReservation::new(budget);
         Self {
             buffer: Vec::new(),
             max_size,
             exceeded: false,
             retained_len: 0,
-            reserved_bytes: 0,
+            reservation,
         }
     }
 
@@ -81,10 +78,9 @@ impl BodyBufferCollector {
                     }
                 }
                 Some(chunk) => {
-                    if !BodyMemoryBudget::try_reserve(chunk.len()) {
+                    if !self.reservation.try_grow(chunk.len()) {
                         return BufferResult::BudgetExhausted;
                     }
-                    self.reserved_bytes = chunk.len();
                     BufferResult::Completed(chunk)
                 }
                 None => BufferResult::Completed(Bytes::new()),
@@ -118,10 +114,9 @@ impl BodyBufferCollector {
                     }
                 }
                 Some(chunk) => {
-                    if !BodyMemoryBudget::try_reserve(chunk.len()) {
+                    if !self.reservation.try_grow(chunk.len()) {
                         return BufferResult::BudgetExhausted;
                     }
-                    self.reserved_bytes = chunk.len();
                     BufferResult::Completed(chunk.clone())
                 }
                 None => BufferResult::Completed(Bytes::new()),
@@ -138,26 +133,19 @@ impl BodyBufferCollector {
                 self.exceeded = true;
                 self.retained_len = self.buffer.len();
                 let _ = std::mem::take(&mut self.buffer);
-                if self.reserved_bytes > 0 {
-                    BodyMemoryBudget::release(self.reserved_bytes);
-                    self.reserved_bytes = 0;
-                }
+                self.reservation.clear();
                 return BufferResult::Exceeded {
                     current_len: new_len,
                     limit: self.max_size,
                 };
             }
-            if !BodyMemoryBudget::try_reserve(chunk.len()) {
+            if !self.reservation.try_grow(chunk.len()) {
                 self.exceeded = true;
                 self.retained_len = self.buffer.len();
                 let _ = std::mem::take(&mut self.buffer);
-                if self.reserved_bytes > 0 {
-                    BodyMemoryBudget::release(self.reserved_bytes);
-                    self.reserved_bytes = 0;
-                }
+                self.reservation.clear();
                 return BufferResult::BudgetExhausted;
             }
-            self.reserved_bytes = self.reserved_bytes.saturating_add(chunk.len());
             self.buffer.extend_from_slice(chunk);
         }
 
@@ -184,10 +172,7 @@ impl BodyBufferCollector {
     pub fn reset(&mut self) {
         self.buffer.clear();
         self.exceeded = false;
-        if self.reserved_bytes > 0 {
-            BodyMemoryBudget::release(self.reserved_bytes);
-            self.reserved_bytes = 0;
-        }
+        self.reservation.clear();
     }
 }
 
@@ -311,7 +296,8 @@ mod budget_tests {
             BufferResult::Completed(_)
         ));
         assert_eq!(
-            collector.reserved_bytes, 10,
+            collector.reservation.bytes(),
+            10,
             "Completed 后必须保留配额，直到收集器生命周期结束"
         );
     }
@@ -324,6 +310,6 @@ mod budget_tests {
             collector.collect_chunk(&mut chunk, true),
             BufferResult::Completed(_)
         ));
-        assert_eq!(collector.reserved_bytes, 13);
+        assert_eq!(collector.reservation.bytes(), 13);
     }
 }

@@ -214,7 +214,7 @@ crate::register_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use galax_common::ServiceInstance;
+    use galax_model::ServiceInstance;
     use std::collections::HashMap;
 
     #[test]

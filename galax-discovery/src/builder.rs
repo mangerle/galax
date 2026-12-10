@@ -1,28 +1,22 @@
-//! 服务发现客户端构造:从 [`DiscoveryConfig`] 构造对应的 [`DiscoveryClient`] 实现。
+//! 服务发现客户端构造：从 [`DiscoveryConfig`] 构造对应的 [`DiscoveryClient`] 实现。
 
 use crate::client::DiscoveryClient;
 use crate::{
-    DnsDiscoveryClient, EurekaDiscoveryClient, NacosDiscoveryClient, StaticDiscoveryClient,
+    DiscoveryResult, DnsDiscoveryClient, EurekaDiscoveryClient, NacosDiscoveryClient,
+    StaticDiscoveryClient,
 };
-use anyhow::Result;
-use galax_common::DiscoveryConfig;
+use galax_model::DiscoveryConfig;
 use std::sync::Arc;
 
 /// 从单个 [`DiscoveryConfig`] 构造对应的 discovery client。
 ///
-/// 用于:
-/// - 启动期批量构造(见 `galax::dynamic_route::build_discovery_client`);
-/// - 运行期 `DiscoverySourceUpserted` 事件处理(数据面 `add_client`)。
-///
-/// `id` 为空时按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name、Eureka 用首个 service_url),
-/// 保证运行期可定位;兜底 id 在多源场景下可能冲突,生产环境应显式提供 id。
+/// 所有官方发现后端随 crate 固定编译，不存在“配置类型存在但当前构建未启用”的
+/// 运行期分支。`id` 为空时按类型兜底生成，保证运行期可定位。
 pub async fn build_discovery_client_from_config(
     config: &DiscoveryConfig,
-) -> Result<Arc<dyn DiscoveryClient>> {
-    // id 为空时兜底生成(与 ConfigStore 种子写入的 ensure_id 对齐,保证两端 id 一致)
+) -> DiscoveryResult<Arc<dyn DiscoveryClient>> {
     let mut config = config.clone();
     config.ensure_id();
-    // 实例 service_name/instance_id 为空时兜底(静态配置可不填,运行期保证非空)
     config.ensure_instances();
     let client_id = config.id().to_string();
     match &config {
@@ -52,7 +46,7 @@ pub async fn build_discovery_client_from_config(
                 namespace.as_deref().unwrap_or("public"),
                 group
                     .as_deref()
-                    .unwrap_or(galax_common::nacos::DEFAULT_GROUP),
+                    .unwrap_or(galax_model::nacos::DEFAULT_GROUP),
                 username.is_some()
             );
             let client = NacosDiscoveryClient::new(crate::NacosDiscoveryParams {
@@ -129,7 +123,7 @@ pub async fn build_discovery_client_from_config(
 mod tests {
     use super::*;
     use crate::client::DiscoveryClient;
-    use galax_common::{DiscoveryConfig, ServiceInstance};
+    use galax_model::{DiscoveryConfig, ServiceInstance};
     use std::collections::HashMap;
     fn inst(id: &str, ip: &str, port: u16) -> ServiceInstance {
         ServiceInstance {

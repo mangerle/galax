@@ -100,7 +100,7 @@ pub(super) async fn respond_mcp_short_circuit(
     ctx.plugin.mark_short_circuit(status, Some("MCP"), None);
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
-    record_request(ctx.route_id(), method, status);
+    record_request(&ctx.metrics, ctx.route_id(), method, status);
     crate::respond_short_circuit(session, status, body, Some(headers)).await?;
     Ok(true)
 }
@@ -138,7 +138,7 @@ impl McpControlPlane {
         let mcp_registry = mcp.registry().clone();
         let prefix = mcp.path_prefix().to_string();
         let mode = mcp.sse_endpoint_mode();
-        let session_registry = gateway.session_registry.clone();
+        let session_registry = gateway.session_registry();
 
         let path = session.req_header().uri.path().to_string();
         let method = session.req_header().method.clone();

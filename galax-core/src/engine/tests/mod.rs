@@ -7,12 +7,12 @@ use crate::proxy::timeout::GlobalTimeouts;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use galax_common::{
+use galax_config::{ChangeMask, DiscoveryDiff};
+use galax_lb::LoadBalancerRegistry;
+use galax_model::{
     LbPolicy, McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig, ServiceConfig,
     ServiceName, UpstreamProtocol,
 };
-use galax_config::{ChangeMask, DiscoveryDiff};
-use galax_lb::LoadBalancerRegistry;
 use galax_router::{PluginDefinition, Predicates, RouteDefinition};
 
 mod config;
@@ -21,3 +21,4 @@ mod mcp;
 mod proxy;
 mod routing;
 mod runtime;
+mod scale;

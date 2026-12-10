@@ -33,11 +33,8 @@ impl AppState {
     /// 自定义测试仓库未提供快照能力时才退化为一次后端加载。
     pub(crate) async fn load_config_cached(
         &self,
-    ) -> anyhow::Result<Arc<galax_common::DynamicConfig>> {
-        if let Some(snapshot) = self.config_store.snapshot() {
-            return Ok(snapshot);
-        }
-        Ok(Arc::new(self.config_store.load_config().await?))
+    ) -> anyhow::Result<Arc<galax_model::DynamicConfig>> {
+        crate::application::load_config_snapshot(&self.config_store).await
     }
 }
 

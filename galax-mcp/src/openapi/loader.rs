@@ -9,7 +9,7 @@ use reqwest::redirect::Policy;
 use thiserror::Error;
 use url::Url;
 
-use galax_common::{McpServiceConfig, OpenapiLocation, RuntimeConfig};
+use galax_model::{McpServiceConfig, OpenapiLocation, RuntimeConfig};
 
 use super::ParsedToolPair;
 use crate::service::{McpRegistry, McpServiceRuntime};
@@ -318,7 +318,7 @@ mod tests {
             enabled: true,
             description: None,
             base_path: Some("/custom".to_string()),
-            openapi: galax_common::OpenapiConfig {
+            openapi: galax_model::OpenapiConfig {
                 source: OpenapiLocation::Inline {
                     content: r#"openapi: 3.0.0
 info:

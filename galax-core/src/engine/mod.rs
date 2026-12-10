@@ -10,14 +10,15 @@ use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use galax_common::{DiscoveryConfig, RuntimeConfig, ServiceName, TimeoutConfig};
 use galax_config::{ChangeMask, ConfigStore};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
+use galax_model::{DiscoveryConfig, RuntimeConfig, ServiceName, TimeoutConfig};
 use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 use galax_router::{RouteEntry, RouteRegistry};
 
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
+use crate::resources::GatewayResources;
 
 mod builder;
 mod coordinator;
@@ -63,11 +64,33 @@ pub enum CompiledDirectTarget {
 /// 可选预绑定负载均衡器句柄、预解析直连目标与路由指标标签。
 #[derive(Clone)]
 pub struct CompiledRoute {
+    /// 编译期确定的协议执行器。数据面不再读取路由目标做运行时协议判定。
+    pub executor: RouteExecutor,
     pub plugins: PluginChain,
     pub peer_policy: PrecomputedPeerPolicy,
     pub lb: Option<Arc<ServiceLoadBalancer>>,
     pub route_label: Arc<str>,
     pub direct_target: Option<CompiledDirectTarget>,
+}
+
+/// 路由编译期生成的协议执行计划。
+///
+/// 协议选择只依赖不可变路由定义，因此在构建 [`CompiledRoute`] 时一次性确定；
+/// 请求生命周期内仅执行该计划，避免通用代理主干反复检查 `UpstreamTarget`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteExecutor {
+    Http,
+    Mcp,
+}
+
+impl RouteExecutor {
+    /// 根据路由目标固化协议执行器。
+    pub(crate) fn for_target(target: &galax_router::UpstreamTarget) -> Self {
+        match target {
+            galax_router::UpstreamTarget::Mcp => Self::Mcp,
+            _ => Self::Http,
+        }
+    }
 }
 
 /// 轻量化数据面代理引擎，实现 Pingora 的 [`pingora::proxy::ProxyHttp`] trait。
@@ -77,9 +100,9 @@ pub struct CompiledRoute {
 /// 使 Pingora 工作线程克隆并持有的数据面对象保持极简与职责单一。
 #[derive(Clone)]
 pub struct ProxyEngine {
-    pub(crate) state: Arc<ArcSwap<GatewayState>>,
-    pub(crate) lb_registry: Arc<LoadBalancerRegistry>,
-    pub(crate) session_registry: Arc<galax_mcp::SessionRegistry>,
+    pub(crate) state: Arc<ArcSwap<GatewayGeneration>>,
+    /// 当前网关实例独有的预算、缓存与后续指标资源。
+    pub(crate) resources: Arc<GatewayResources>,
     pub(crate) dns_cache: mini_moka::sync::Cache<Arc<str>, crate::proxy::peer::DnsCacheEntry>,
     /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
     pub(crate) dns_inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
@@ -87,6 +110,21 @@ pub struct ProxyEngine {
 }
 
 impl ProxyEngine {
+    /// 返回当前代际的负载均衡注册表句柄。
+    pub(crate) fn lb_registry(&self) -> Arc<LoadBalancerRegistry> {
+        self.state.load().runtime.lb_registry.clone()
+    }
+
+    /// 返回当前代际的 MCP 会话注册表句柄。
+    pub(crate) fn session_registry(&self) -> Arc<galax_mcp::SessionRegistry> {
+        self.state.load().runtime.session_registry.clone()
+    }
+
+    /// 返回当前代际的发现客户端句柄。
+    pub(crate) fn discovery_client_handle(&self) -> Arc<CompositeDiscoveryClient> {
+        self.state.load().runtime.discovery.clone()
+    }
+
     /// 获取网关根停机取消令牌的克隆句柄。
     pub fn shutdown_token(&self) -> CancellationToken {
         self.lifecycle.shutdown_token()
@@ -99,19 +137,36 @@ impl ProxyEngine {
 }
 
 pub(crate) use builder::{
-    PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
-    try_build_state, try_rebuild_state_selective,
+    FullBuildParams, PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams,
+    build_dynamic_routes, try_build_state, try_rebuild_state_selective,
 };
 
 /// MCP 路由的统一 id:所有 mcp_services 共享一条 catch-all 路由。
 pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
 
-/// 网关数据面运行时快照。
+/// 网关实例内跨代际稳定、但必须随代际一并发布的运行时组件。
 ///
-/// 路由、插件、TLS、MCP、基础配置与全局超时全部来自同一版本；任何数据面请求都应
-/// 从同一个快照读取这些信息，避免热更新期间出现新配置与旧路由并存的撕裂窗口。
+/// 这些组件承载连接、缓存、会话与订阅生命周期，不能因配置更新而重建；将其句柄纳入
+/// [`GatewayGeneration`] 后，控制面只需发布一个 `ArcSwap<GatewayGeneration>`，数据面
+/// 不会在请求内混用不同代际的 LB、发现源、插件缓存或 MCP 会话注册表。
+pub(crate) struct GatewayGenerationRuntime {
+    pub(crate) lb_registry: Arc<LoadBalancerRegistry>,
+    pub(crate) discovery: Arc<CompositeDiscoveryClient>,
+    pub(crate) plugin_instance_cache: PluginInstanceCache,
+    pub(crate) session_registry: Arc<galax_mcp::SessionRegistry>,
+}
+
+/// 网关原子发布代际。
+///
+/// 路由、插件、TLS、MCP、LB、发现源、插件实例缓存与会话注册表句柄全部由同一个
+/// `ArcSwap` 原子切换；`generation_id` 单调递增，`applied_config_sequence` 记录外部
+/// 配置事件序号。请求一次 load 后固定使用同代际组件，避免热更新撕裂窗口。
 #[derive(Clone)]
-pub(crate) struct GatewayState {
+pub(crate) struct GatewayGeneration {
+    /// 当前数据面代际编号，仅用于观测和测试，不参与配置回滚。
+    pub(crate) generation_id: u64,
+    /// 本代际共享的 LB、发现、插件缓存与 MCP 会话组件。
+    pub(crate) runtime: Arc<GatewayGenerationRuntime>,
     pub(crate) route_registry: Arc<RouteRegistry<CompiledRoute>>,
     /// 自动发现衍生的兜底路由（service_name -> 编译期路由条目），与显式路由树分离，服务上下线不触发主路由树重建
     pub(crate) dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
@@ -124,6 +179,8 @@ pub(crate) struct GatewayState {
     pub(crate) base_config: Arc<RuntimeConfig>,
     /// 与当前路由快照同版本的全局超时基线。
     pub(crate) global_timeouts: GlobalTimeouts,
+    /// 当前运行快照已应用的配置事件序号；0 表示尚未消费带序号的外部事件。
+    pub(crate) applied_config_sequence: u64,
 }
 
 /// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。
@@ -138,11 +195,8 @@ pub(crate) struct ControlPlane {
     pub config_store: Arc<RwLock<Option<Arc<dyn ConfigStore>>>>,
     pub config_store_notify: Arc<tokio::sync::Notify>,
     pub(super) default_cert_paths: Option<(String, String)>,
-    pub(crate) plugin_instance_cache: PluginInstanceCache,
     /// 热更新失败时累积待重试的脏维度掩码，防止 Store 基线推进导致永久状态漂移。
     pub(super) pending_dirty_mask: Arc<parking_lot::Mutex<ChangeMask>>,
-    /// 复合服务发现客户端（控制面持有所有权，统一负责多源同步与优雅停机销毁）
-    pub discovery: Arc<CompositeDiscoveryClient>,
 }
 
 /// 网关运行时：由只读数据面 [`ProxyEngine`] 与控制面 [`ControlPlane`] 组合而成。
@@ -163,32 +217,18 @@ impl Gateway {
         default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {
         let global_timeouts_val = GlobalTimeouts::from_config(&timeout_config);
+        let resources = Arc::new(GatewayResources::default());
 
         let default_paths = default_cert_paths
             .as_ref()
             .map(|(c, k)| (c.as_str(), k.as_str()));
-        let plugin_instance_cache = PluginInstanceCache::with_context(PluginBuildContext::new(
-            Some(Arc::new(LbMirrorResolver {
+        let plugin_instance_cache = PluginInstanceCache::with_context(
+            PluginBuildContext::new(Some(Arc::new(LbMirrorResolver {
                 lb_registry: lb_registry.clone(),
-            })),
-        ));
-        let initial_config = Arc::new(initial_config);
-        let (state, route_count) = try_build_state(
-            initial_config,
-            &HashSet::new(),
-            default_paths,
-            &PrefetchedOpenapi::new(),
-            &plugin_instance_cache,
-            &global_timeouts_val,
-            &lb_registry,
-        )?;
-        crate::metrics::ROUTES_COUNT.set(route_count as i64);
-
-        let dns_cache = mini_moka::sync::Cache::builder()
-            .max_capacity(1024)
-            .time_to_live(Duration::from_secs(30))
-            .build();
-
+            })))
+            .with_body_budget(resources.body_budget.clone())
+            .with_resource(resources.response_cache.clone()),
+        );
         if lb_registry.discovery_client().is_some() {
             bail!(
                 "LoadBalancerRegistry 已注入外部发现客户端，Gateway 必须独占并注入 CompositeDiscoveryClient"
@@ -196,11 +236,39 @@ impl Gateway {
         }
         let discovery = Arc::new(CompositeDiscoveryClient::new(vec![]));
         lb_registry.set_discovery_client(discovery.clone() as Arc<dyn DiscoveryClient>);
+        let session_registry = Arc::new(galax_mcp::SessionRegistry::with_queue_budget(
+            resources.mcp_sse_budget.clone(),
+        ));
+        let runtime = Arc::new(GatewayGenerationRuntime {
+            lb_registry: lb_registry.clone(),
+            discovery,
+            plugin_instance_cache: plugin_instance_cache.clone(),
+            session_registry,
+        });
+        let initial_config = Arc::new(initial_config);
+        let discovered = HashSet::new();
+        let prefetched = PrefetchedOpenapi::new();
+        let (state, route_count) = try_build_state(FullBuildParams {
+            base_config: initial_config,
+            discovered: &discovered,
+            default_cert_paths: default_paths,
+            prefetched: &prefetched,
+            instance_cache: &plugin_instance_cache,
+            global_timeouts: &global_timeouts_val,
+            lb_registry: &lb_registry,
+            runtime,
+        })?;
+        resources.metrics.routes_count.set(route_count as i64);
+        resources.metrics.set_applied_config_sequence(0);
+
+        let dns_cache = mini_moka::sync::Cache::builder()
+            .max_capacity(1024)
+            .time_to_live(Duration::from_secs(30))
+            .build();
 
         let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
-            lb_registry,
-            session_registry: Arc::new(galax_mcp::SessionRegistry::new()),
+            resources,
             dns_cache,
             dns_inflight: Arc::new(DashMap::new()),
             lifecycle: lifecycle::Lifecycle::new(),
@@ -215,9 +283,7 @@ impl Gateway {
             config_store: Arc::new(RwLock::new(None)),
             config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
-            plugin_instance_cache,
             pending_dirty_mask: Arc::new(parking_lot::Mutex::new(ChangeMask::default())),
-            discovery,
         });
 
         Ok(Self { engine, control })
@@ -243,28 +309,41 @@ impl Gateway {
         self.engine.state.load().mcp.clone()
     }
 
+    /// 收集当前网关实例的核心、LB 与发现指标。
+    ///
+    /// Pingora 自身指标仍来自其进程级 registry，由管理端点与本方法结果合并后统一暴露。
+    pub fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let mut families = self.engine.resources.metrics.registry.gather();
+        families.extend(self.engine.lb_registry().metrics().gather());
+        families.extend(self.engine.discovery_client_handle().metrics().gather());
+        if let Some(config_store) = self.config_store() {
+            families.extend(config_store.metric_families());
+        }
+        families
+    }
+
     /// 获取当前活跃负载均衡器快照，供管理面查询健康状态。
     pub fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
-        self.engine.lb_registry.active_balancers()
+        self.engine.lb_registry().active_balancers()
     }
 
     /// 获取服务发现控制面客户端，供健康检查和动态路由等控制面任务共享。
     pub fn discovery_client(&self) -> Arc<CompositeDiscoveryClient> {
-        self.control.discovery.clone()
+        self.engine.discovery_client_handle()
     }
 
     /// 进入优雅停机状态，拒绝新请求并清理 SSE 会话。
     pub fn shutdown(&self) {
         self.engine.lifecycle.begin_drain();
-        self.engine.lb_registry.shutdown();
-        self.engine.session_registry.shutdown();
+        self.engine.lb_registry().shutdown();
+        self.engine.session_registry().shutdown();
     }
 
     /// 将网关标记为不可恢复故障，拒绝新请求并清理 SSE 会话。
     pub fn fail(&self) {
         self.engine.lifecycle.fail();
-        self.engine.lb_registry.shutdown();
-        self.engine.session_registry.shutdown();
+        self.engine.lb_registry().shutdown();
+        self.engine.session_registry().shutdown();
     }
 
     /// 热更新全局默认超时基线，并持 `state_mutex` 重建完整路由快照后一次提交。
@@ -275,9 +354,8 @@ impl Gateway {
         let _guard = self.control.state_mutex.lock().await;
         let new_global = GlobalTimeouts::from_config(tc);
         let current = self.engine.state.load_full();
-        let lb_registry = self.engine.lb_registry.clone();
         let rebuild_result = tokio::task::spawn_blocking(move || {
-            builder::rebuild_state_with_timeouts(current, new_global, &lb_registry)
+            builder::rebuild_state_with_timeouts(current, new_global)
         })
         .await;
         let next = match rebuild_result {
@@ -320,6 +398,11 @@ impl Gateway {
     pub fn route_count(&self) -> usize {
         let state = self.engine.state.load();
         state.route_registry.route_count() + state.dynamic_routes.len()
+    }
+
+    /// 返回当前运行快照已应用的配置事件序号。
+    pub fn applied_config_sequence(&self) -> u64 {
+        self.engine.state.load().applied_config_sequence
     }
 
     /// 注册当前生效的动态配置

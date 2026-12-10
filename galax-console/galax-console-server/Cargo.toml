@@ -5,7 +5,14 @@ edition = { workspace = true }
 authors = { workspace = true }
 description = "Galax Gateway Console Backend & Frontend Host Server"
 
+[features]
+default = []
+embed = ["dep:rust-embed", "dep:mime_guess"]
+# 未嵌入前端时显式启用运行期 dist 目录托管，避免默认构建引入未使用的磁盘托管依赖。
+runtime-assets = ["dep:tower-http"]
+
 [dependencies]
+galax-model = { path = "../../galax-model" }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 openssl = { workspace = true }
@@ -17,7 +24,6 @@ log = { workspace = true }
 tracing = { workspace = true }
 
 galax-config = { path = "../../galax-config" }
-galax-common = { path = "../../galax-common" }
 galax-router = { path = "../../galax-router" }
 galax-plugin = { path = "../../galax-plugin" }
 galax-core = { path = "../../galax-core" }
@@ -41,9 +47,3 @@ parking_lot = { workspace = true }
 jsonwebtoken = { workspace = true }
 argon2 = { workspace = true }
 base64 = { workspace = true }
-
-[features]
-default = ["embed"]
-embed = ["dep:rust-embed", "dep:mime_guess"]
-# 未嵌入前端时显式启用运行期 dist 目录托管，避免默认构建引入未使用的磁盘托管依赖。
-runtime-assets = ["dep:tower-http"]

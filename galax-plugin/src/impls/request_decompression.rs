@@ -1,5 +1,6 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
+use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -165,6 +166,7 @@ pub struct RequestDecompressionPlugin {
     algorithms: Vec<DecompressAlgo>,
     max_decompressed_size: usize,
     max_decompression_ratio: usize,
+    body_budget: BodyBudgetCell,
 }
 
 impl RequestDecompressionPlugin {
@@ -189,6 +191,7 @@ impl RequestDecompressionPlugin {
             algorithms: config.algorithms,
             max_decompressed_size: config.max_decompressed_size,
             max_decompression_ratio: config.max_decompression_ratio,
+            body_budget: BodyBudgetCell::default(),
         })
     }
 
@@ -210,6 +213,10 @@ impl RequestDecompressionPlugin {
 impl GatewayPlugin for RequestDecompressionPlugin {
     fn name(&self) -> &str {
         "RequestDecompression"
+    }
+
+    fn attach_build_context(&self, context: &PluginBuildContext) {
+        self.body_budget.set(context.body_budget());
     }
 
     fn phases(&self) -> PluginPhases {
@@ -271,7 +278,10 @@ impl GatewayPlugin for RequestDecompressionPlugin {
 
         ctx.set_state(RequestDecompressState {
             algo,
-            collector: BodyBufferCollector::new(self.max_decompressed_size),
+            collector: BodyBufferCollector::with_budget(
+                self.max_decompressed_size,
+                self.body_budget.get(),
+            ),
         });
 
         HookOutput::Ready(Ok(PluginAction::Continue))

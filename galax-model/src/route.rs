@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// 路由定义，对应配置文件中的静态或动态路由配置结构。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteDefinition {
     /// 路由唯一标识
     pub id: String,

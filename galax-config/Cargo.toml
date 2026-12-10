@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+galax-model = { path = "../galax-model" }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 serde_json = { workspace = true }
@@ -20,7 +21,6 @@ base64 = { workspace = true }
 log = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-galax-common = { path = "../galax-common" }
 nacos-sdk = { workspace = true }
 notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }

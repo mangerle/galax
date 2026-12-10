@@ -11,14 +11,43 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::budget::{release_counter, try_reserve_counter};
+use crate::budget::{McpMemoryBudget, McpMemoryReservation};
 
-/// SSE 队列默认全局字节上限（64MB）。
-const DEFAULT_SSE_QUEUE_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// 单个 SSE 会话队列字节上限（32MB）。
 const MAX_SSE_SESSION_QUEUE_BYTES: usize = 32 * 1024 * 1024;
-static SSE_QUEUE_MEMORY_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_SSE_QUEUE_MEMORY_LIMIT);
-static SSE_QUEUE_MEMORY_USED: AtomicUsize = AtomicUsize::new(0);
+
+fn try_reserve_counter(counter: &AtomicUsize, limit: usize, bytes: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = current.checked_add(bytes) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn release_counter(counter: &AtomicUsize, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_sub(bytes);
+        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
 
 /// SSE 事件:按 session_id 过滤,推送到对应 SSE 流。
 #[derive(Debug, Clone)]
@@ -39,11 +68,11 @@ pub struct SseEvent {
 struct SseBudgetLease {
     bytes: usize,
     session_bytes: Arc<AtomicUsize>,
+    _queue_reservation: McpMemoryReservation,
 }
 
 impl Drop for SseBudgetLease {
     fn drop(&mut self) {
-        release_counter(&SSE_QUEUE_MEMORY_USED, self.bytes);
         release_counter(&self.session_bytes, self.bytes);
     }
 }
@@ -137,6 +166,8 @@ pub struct SessionRegistry {
     create_lock: Arc<parking_lot::Mutex<()>>,
     /// 根停机取消令牌:网关停机时触发所有 forwarder 任务优雅退出。
     shutdown: CancellationToken,
+    /// 当前网关实例共享的 SSE 队列内存预算。
+    queue_budget: McpMemoryBudget,
 }
 
 /// 单个会话的通道对:入站发送端(POST/响应推送) + 出站发送端(SSE GET 持有其接收端)。
@@ -167,10 +198,16 @@ pub const MAX_SSE_SESSIONS: usize = 10000;
 
 impl SessionRegistry {
     pub fn new() -> Self {
+        Self::with_queue_budget(McpMemoryBudget::new(64 * 1024 * 1024))
+    }
+
+    /// 使用网关实例级内存预算创建会话注册表。
+    pub fn with_queue_budget(queue_budget: McpMemoryBudget) -> Self {
         Self {
             sessions: Arc::new(DashMap::new()),
             create_lock: Arc::new(parking_lot::Mutex::new(())),
             shutdown: CancellationToken::new(),
+            queue_budget,
         }
     }
 
@@ -270,7 +307,7 @@ impl SessionRegistry {
 
     /// 返回所有 SSE 会话当前排队事件的总字节数。
     pub fn global_queued_bytes(&self) -> usize {
-        SSE_QUEUE_MEMORY_USED.load(Ordering::Relaxed)
+        self.queue_budget.used()
     }
 
     /// 向指定会话推送 `message` 事件:序列化 payload 为 JSON-RPC 文本并入站通道。
@@ -297,16 +334,12 @@ impl SessionRegistry {
             return false;
         };
         let bytes = data.len();
-        if !try_reserve_counter(
-            &SSE_QUEUE_MEMORY_USED,
-            SSE_QUEUE_MEMORY_LIMIT.load(Ordering::Relaxed),
-            bytes,
-        ) {
-            log::debug!("SSE 全局队列内存预算已满,会话 [{session_id}] 事件已丢弃");
+        let mut queue_reservation = McpMemoryReservation::new(self.queue_budget.clone());
+        if !queue_reservation.try_grow(bytes) {
+            log::debug!("SSE 实例队列内存预算已满,会话 [{session_id}] 事件已丢弃");
             return false;
         }
         if !try_reserve_counter(&session_bytes, MAX_SSE_SESSION_QUEUE_BYTES, bytes) {
-            release_counter(&SSE_QUEUE_MEMORY_USED, bytes);
             log::debug!("SSE 会话 [{session_id}] 队列字节预算已满,事件已丢弃");
             return false;
         }
@@ -315,6 +348,7 @@ impl SessionRegistry {
         event.budget = Some(Arc::new(SseBudgetLease {
             bytes,
             session_bytes,
+            _queue_reservation: queue_reservation,
         }));
         if let Err(error) = in_tx.try_send(event) {
             match error {

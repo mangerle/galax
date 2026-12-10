@@ -255,6 +255,7 @@ impl<'de> Deserialize<'de> for HealthCheckType {
 
 /// 健康检查配置模型。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct HealthCheckConfig {
     /// 检查类型: tcp | http | https
     #[serde(rename = "type")]
@@ -299,6 +300,7 @@ impl HealthCheckConfig {
 
 /// 服务级配置模型。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// 负载均衡策略。
     #[serde(default)]

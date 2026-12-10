@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-galax-common = { path = "../galax-common" }
+galax-model = { path = "../galax-model" }
 galax-config = { path = "../galax-config" }
 galax-core = { path = "../galax-core" }
 galax-discovery = { path = "../galax-discovery" }

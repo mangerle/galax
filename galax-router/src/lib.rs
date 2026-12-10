@@ -1,10 +1,12 @@
 //! galax-router 是网关项目的路由与断言核心模块。
 //! 它定义了路由定义、运行时路由、断言类型，并利用 `matchit` 实现了高性能的路由匹配。
 
+pub mod error;
 pub mod registry;
 pub mod route;
 
-pub use galax_common::{
+pub use error::RouteRegistryError;
+pub use galax_model::{
     HeaderMatch, PluginDefinition, Predicates, RegexSpec, RouteDefinition, TcpKeepaliveConfig,
     TimeoutConfig, UpstreamTarget,
 };

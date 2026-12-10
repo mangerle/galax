@@ -50,6 +50,8 @@ graph TD
 | **`galax`** | 进程入口。负责加载启动配置、初始化日志、组装 Pingora Server 与各后台服务，不承载控制面业务循环。 | `pingora::server` |
 | **`galax-control`** | 控制面运行时。负责配置仓库事件、服务发现同步、健康检查、MCP 刷新与启动配置热更新。 | `ConfigStore`, `DiscoveryClient`, `JoinSet`, `CancellationToken` |
 | **`galax-core`** | 数据面运行时编排层。实现 Pingora `ProxyHttp`，编译运行时快照并驱动路由、插件、负载均衡、TLS、MCP 与错误处理。 | `pingora::proxy`, `ArcSwap` |
+| **`galax-model`** | 领域模型与配置契约。集中定义路由、服务、插件、服务发现、MCP、超时和校验规则，不依赖运行时与网络实现。 | `serde`, `regex`, `thiserror` |
+| **`galax-common`** | 基础设施工具。仅保留 URL 编解码/规范化与原子计数等无业务语义的跨领域工具。 | `std` |
 | **`galax-config`** | 配置语义层与配置仓库实现，统一文件、MySQL、Nacos 的读写、校验、快照与通知契约。 | `serde`, `sqlx`, `nacos-sdk` |
 | **`galax-router`** | 路由匹配引擎。提供 Host 分桶、Radix Tree、谓词匹配、路径改写与增量重建。 | `matchit`, `regex` |
 | **`galax-discovery`** | 服务发现抽象与多源实现，通过 `watch` 通道聚合 Static、DNS、Nacos、Eureka 实例快照。 | `watch`, `reqwest`, `nacos-sdk` |
@@ -57,7 +59,7 @@ graph TD
 | **`galax-plugin-api`** | 稳定插件 SPI。定义插件 trait、阶段结果、错误策略、上下文、构建依赖、元数据与 Body 缓冲预算。 | `inventory`, `pingora` |
 | **`galax-plugin`** | 内置插件工厂与实现，包括安全、流量治理、转换、缓存、压缩、镜像等插件。 | `reqwest`, `jsonwebtoken`, `jsonschema` |
 | **`galax-mcp`** | MCP 协议层，包含 JSON-RPC、OpenAPI 工具生成、请求/响应转换、会话与传输模型。 | `rmcp`, `serde_json` |
-| **`galax-console-server`** | 嵌入式管理 API 与前端静态资源托管，通过 `ConfigStore` 原子修改配置。 | `axum`, `jsonwebtoken` |
+| **`galax-console-server`** | 嵌入式管理 API 与前端静态资源托管。HTTP handler 只处理认证、DTO 与状态码，配置业务由应用服务层统一执行。 | `axum`, `jsonwebtoken` |
 
 
 ---
@@ -68,6 +70,10 @@ graph TD
 为了在多线程高并发下保持极高吞吐，网关拒绝使用传统的 `RwLock` 或 `Mutex` 来保护核心路由树和插件链。
 - **机制**：核心引擎持有 `ArcSwap<GatewayState>`。其中 `GatewayState` 打包了 `RouteRegistry`（Radix Tree 路由匹配树）和 `plugin_cache`（经过优先级排序合并后的插件缓存）。
 - **优势**：读操作（请求匹配）仅通过 `state.load()` 获取只读的原子快照，无需排他锁，并发性能不受限制；写操作（配置重载或动态路由发现）在后台线程重构新状态后，通过 `state.store(Arc::new(new_state))` 一步原子替换，无流量抖动和请求阻塞。
+- **多实例收敛**：运行快照携带 `applied_config_sequence`，并通过 `/health` 与 `galax_applied_config_sequence` 指标暴露。多个单进程实例共享配置仓库时，可比较各自已应用的事件序号；更小序号的事件不会覆盖已应用的新快照。
+- **锁外编译**：路由、插件、TLS 与 MCP 快照在控制面状态锁外完成编译，最终提交时再次核对基础快照指针、事件序号和待重试维度；并发控制面更新存在时丢弃旧编译结果并重试，避免编译耗时阻塞数据面状态提交。
+- **I/O 后置**：远程 OpenAPI 预取和发现客户端构建均不持有运行快照提交锁；发现客户端失败通过脏维度重试收敛，不影响已提交快照继续服务。
+- **当前边界**：配置事件序号用于实例内防回退和多实例收敛观测；跨进程持久 revision、审计和回滚仍由配置仓库后续版本提供，不把进程内序号伪装成分布式事务版本。
 
 ### 3.2 懒加载与 SingleFlight 保护
 服务发现与负载均衡绑定过程采用按需加载，无需在网关启动时全量同步实例。

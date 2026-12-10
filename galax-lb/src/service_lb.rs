@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use galax_common::{HealthCheckConfig, LbPolicy, ServiceInstance};
+use galax_model::{HealthCheckConfig, LbPolicy, ServiceInstance};
 use parking_lot::Mutex;
 use pingora_load_balancing::Backend;
 
 use crate::compiled::CompiledBackendSet;
 use crate::health_check::{HealthCheckRuntimeConfig, HealthState, build_health_backends};
+use crate::metrics::LoadBalancerMetrics;
 use crate::node::LbNode;
 
 mod health;
@@ -35,6 +36,7 @@ pub struct ServiceLoadBalancer {
     passive_states: Mutex<HashMap<String, PassiveOutlierState>>,
     has_passive_outliers: AtomicBool,
     write_lock: Mutex<()>,
+    metrics: Arc<LoadBalancerMetrics>,
 }
 
 impl ServiceLoadBalancer {
@@ -44,6 +46,23 @@ impl ServiceLoadBalancer {
         initial_instances: Vec<ServiceInstance>,
         policy: LbPolicy,
         health_check_cfg: Option<&HealthCheckConfig>,
+    ) -> Self {
+        Self::new_with_metrics(
+            service_name,
+            initial_instances,
+            policy,
+            health_check_cfg,
+            Arc::new(LoadBalancerMetrics::default()),
+        )
+    }
+
+    /// 使用所属网关实例的指标创建负载均衡器。
+    pub(crate) fn new_with_metrics(
+        service_name: String,
+        initial_instances: Vec<ServiceInstance>,
+        policy: LbPolicy,
+        health_check_cfg: Option<&HealthCheckConfig>,
+        metrics: Arc<LoadBalancerMetrics>,
     ) -> Self {
         let nodes: Vec<Arc<LbNode>> = initial_instances
             .into_iter()
@@ -77,6 +96,7 @@ impl ServiceLoadBalancer {
             passive_states: Mutex::new(HashMap::new()),
             has_passive_outliers: AtomicBool::new(false),
             write_lock: Mutex::new(()),
+            metrics,
         }
     }
 
@@ -391,7 +411,7 @@ impl ServiceLoadBalancer {
 mod tests {
     use super::health::PASSIVE_FAILURE_THRESHOLD;
     use super::*;
-    use galax_common::LbPolicy;
+    use galax_model::LbPolicy;
     use std::time::Duration;
 
     fn mk_inst(id: &str, port: u16) -> ServiceInstance {
@@ -453,8 +473,8 @@ mod tests {
 
     #[test]
     fn test_active_hc_refreshes_host_when_sni_arrives_after_empty_startup() {
-        let hc_cfg = galax_common::HealthCheckConfig {
-            check_type: galax_common::HealthCheckType::Http,
+        let hc_cfg = galax_model::HealthCheckConfig {
+            check_type: galax_model::HealthCheckType::Http,
             interval_secs: 5,
             timeout_ms: 1000,
             consecutive_success: 2,

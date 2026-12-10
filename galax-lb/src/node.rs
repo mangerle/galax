@@ -1,4 +1,4 @@
-use galax_common::ServiceInstance;
+use galax_model::ServiceInstance;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

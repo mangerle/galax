@@ -11,12 +11,11 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 use tokio::sync::Notify;
 
-use galax_common::{TimeoutConfig, UpstreamProtocol};
+use galax_model::{TimeoutConfig, UpstreamProtocol};
 use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginPhase};
 
 use super::ProxyCtx;
 
-use super::handler;
 use super::proxy_err;
 use super::timeout::{
     resolve_connect_timeout, resolve_idle_timeout, resolve_read_timeout, resolve_tcp_keepalive,
@@ -56,9 +55,7 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
-        handler::select_handler(ctx)
-            .upstream_peer(self, session, ctx)
-            .await
+        ctx.route_executor().upstream_peer(self, session, ctx).await
     }
 
     pub(crate) async fn select_lb_peer(
@@ -72,10 +69,10 @@ impl ProxyEngine {
         let lb = if let Some(prebound) = ctx.compiled_lb() {
             prebound.clone()
         } else {
-            match self.lb_registry.get_ready(service_name) {
+            let lb_registry = self.lb_registry();
+            match lb_registry.get_ready(service_name) {
                 Some(cached) => cached,
-                None => self
-                    .lb_registry
+                None => lb_registry
                     .get_or_create_load_balancer(service_name)
                     .await
                     .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?,

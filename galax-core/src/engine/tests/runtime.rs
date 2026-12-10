@@ -127,7 +127,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
 
 #[tokio::test]
 async fn test_admin_users_never_enter_runtime_snapshot_or_trigger_rebuild() {
-    use galax_common::{AdminConfig, DynamicConfig, UserDefinition, UserRole};
+    use galax_model::{AdminConfig, DynamicConfig, UserDefinition, UserRole};
 
     let gateway = Gateway::new(
         Arc::new(LoadBalancerRegistry::default()),
@@ -150,7 +150,7 @@ async fn test_admin_users_never_enter_runtime_snapshot_or_trigger_rebuild() {
         },
     );
     gateway
-        .apply_dynamic(dynamic.runtime_snapshot())
+        .apply_dynamic(dynamic.runtime_snapshot(), 0)
         .await
         .expect("应用配置");
 
@@ -160,10 +160,56 @@ async fn test_admin_users_never_enter_runtime_snapshot_or_trigger_rebuild() {
             dynamic.runtime_snapshot(),
             ChangeMask::USERS,
             &DiscoveryDiff::default(),
+            0,
         )
         .await;
     assert!(
         Arc::ptr_eq(&state_before, &gateway.engine.state.load_full()),
         "纯用户变更不得触发数据面状态重建"
     );
+}
+
+#[test]
+fn test_gateway_instance_resources_and_generation_runtime_are_isolated() {
+    let first = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        RuntimeConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("创建首个网关");
+    let second = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        RuntimeConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("创建第二个网关");
+
+    let first_state = first.engine.state.load_full();
+    let second_state = second.engine.state.load_full();
+    assert_eq!(first_state.generation_id, 1);
+    assert_eq!(second_state.generation_id, 1);
+    assert!(!Arc::ptr_eq(
+        &first_state.runtime.lb_registry,
+        &second_state.runtime.lb_registry
+    ));
+    assert!(!Arc::ptr_eq(
+        &first_state.runtime.session_registry,
+        &second_state.runtime.session_registry
+    ));
+    assert!(!Arc::ptr_eq(
+        &first.engine.resources.metrics,
+        &second.engine.resources.metrics
+    ));
+
+    let first_reservation = first
+        .engine
+        .resources
+        .body_budget
+        .try_reserve(1024)
+        .expect("首个网关预算应足够");
+    assert_eq!(first.engine.resources.body_budget.used_bytes(), 1024);
+    assert_eq!(second.engine.resources.body_budget.used_bytes(), 0);
+    drop(first_reservation);
 }

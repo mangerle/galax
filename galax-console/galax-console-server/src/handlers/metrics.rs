@@ -1,4 +1,7 @@
-use axum::{Json, response::IntoResponse};
+use axum::{Json, extract::State, response::IntoResponse};
+use std::sync::Arc;
+
+use crate::service::AppState;
 
 use crate::models::{
     PluginShortCircuitMetric, RequestDurationMetric, RequestMetric, SystemMetrics,
@@ -72,8 +75,9 @@ fn parse_request_duration_metric(m: &prometheus::proto::Metric) -> RequestDurati
     }
 }
 
-pub async fn metrics_handler() -> impl IntoResponse {
-    let metric_families = prometheus::gather();
+pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut metric_families = prometheus::gather();
+    metric_families.extend(state.gateway.metric_families());
 
     let mut active_requests = 0;
     let mut ws_active_connections = 0;

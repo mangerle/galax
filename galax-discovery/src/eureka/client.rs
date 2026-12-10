@@ -1,7 +1,9 @@
-use super::model::{EurekaResponseRoot, FetchAppsResult, InstanceFingerprint, metadata_signature};
+use super::model::{
+    EurekaFetchError, EurekaResponseRoot, FetchAppsResult, InstanceFingerprint, metadata_signature,
+};
 use crate::client::{DiscoveryClient, InstanceSnapshot};
 use crate::hub::WatchHub;
-use crate::{DiscoveryResult, ServiceInstance};
+use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -66,7 +68,7 @@ pub struct EurekaDiscoveryParams {
 }
 
 impl EurekaDiscoveryClient {
-    pub async fn new(params: EurekaDiscoveryParams) -> anyhow::Result<Self> {
+    pub async fn new(params: EurekaDiscoveryParams) -> DiscoveryResult<Self> {
         let EurekaDiscoveryParams {
             id,
             service_urls,
@@ -84,7 +86,13 @@ impl EurekaDiscoveryClient {
             .map(|u| format!("{}/apps", u.trim_end_matches('/')))
             .collect();
 
-        let client = shared_eureka_client()?.clone();
+        let client = shared_eureka_client()
+            .map_err(|error| DiscoveryError::OperationFailed {
+                source_id: id.clone(),
+                operation: "初始化 Eureka HTTP 客户端".to_string(),
+                details: error.to_string(),
+            })?
+            .clone();
         let mut initial_hashcode: Option<String> = None;
 
         if let Ok((hash, map)) = Self::fetch_eureka_apps(
@@ -251,10 +259,12 @@ impl EurekaDiscoveryClient {
         const MAX_EUREKA_BODY_BYTES: usize = 10 * 1024 * 1024;
         let total = formatted_urls.len();
         if total == 0 {
-            return Err(anyhow::anyhow!("未配置任何 Eureka URL"));
+            return Err(EurekaFetchError::NoUrls);
         }
         let start_idx = active_url_index.load(Ordering::Relaxed);
-        let mut last_err = anyhow::anyhow!("所有 Eureka URL 均不可达");
+        let mut last_err = EurekaFetchError::AllUnavailable {
+            details: "尚未尝试任何 URL".to_string(),
+        };
 
         for offset in 0..total {
             let idx = (start_idx + offset) % total;
@@ -265,29 +275,42 @@ impl EurekaDiscoveryClient {
             }
 
             let res: FetchAppsResult = async {
-                let mut resp = req
+                let response = req
                     .send()
                     .await
-                    .map_err(|e| anyhow::anyhow!("HTTP 请求失败: {:?}", e))?
-                    .error_for_status()
-                    .map_err(|e| anyhow::anyhow!("Eureka 返回错误状态码: {:?}", e))?;
+                    .map_err(|error| EurekaFetchError::Request {
+                        url: url.clone(),
+                        details: format!("HTTP 请求失败: {error:?}"),
+                    })?;
+                let status = response.status();
+                let mut resp =
+                    response
+                        .error_for_status()
+                        .map_err(|_| EurekaFetchError::Status {
+                            url: url.clone(),
+                            status: status.as_u16(),
+                        })?;
 
                 let mut bytes = Vec::new();
-                while let Some(chunk) = resp
-                    .chunk()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("读取 Eureka 响应失败: {:?}", e))?
+                while let Some(chunk) =
+                    resp.chunk()
+                        .await
+                        .map_err(|error| EurekaFetchError::Request {
+                            url: url.clone(),
+                            details: format!("读取响应失败: {error:?}"),
+                        })?
                 {
                     if bytes.len().saturating_add(chunk.len()) > MAX_EUREKA_BODY_BYTES {
-                        anyhow::bail!(
-                            "Eureka 响应体超过 {} 字节上限,已拒绝解析",
-                            MAX_EUREKA_BODY_BYTES
-                        );
+                        return Err(EurekaFetchError::BodyTooLarge {
+                            limit: MAX_EUREKA_BODY_BYTES,
+                        });
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|e| anyhow::anyhow!("Eureka 响应非合法 UTF-8: {e}"))?;
+                let text =
+                    std::str::from_utf8(&bytes).map_err(|error| EurekaFetchError::InvalidUtf8 {
+                        details: error.to_string(),
+                    })?;
                 parse_eureka_json(text)
             }
             .await;
@@ -304,8 +327,10 @@ impl EurekaDiscoveryClient {
                     }
                     return Ok((hash, map));
                 }
-                Err(e) => {
-                    last_err = anyhow::anyhow!("请求或解析 Eureka URL [{}] 失败: {:?}", url, e);
+                Err(error) => {
+                    last_err = EurekaFetchError::AllUnavailable {
+                        details: format!("请求或解析 Eureka URL [{url}] 失败: {error}"),
+                    };
                 }
             }
         }
@@ -315,7 +340,10 @@ impl EurekaDiscoveryClient {
 
 /// 解析 Eureka 官方 JSON 文本并转化为标准的 ServiceInstance 字典
 pub(crate) fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
-    let root: EurekaResponseRoot = serde_json::from_str(json_text)?;
+    let root: EurekaResponseRoot =
+        serde_json::from_str(json_text).map_err(|error| EurekaFetchError::Decode {
+            details: error.to_string(),
+        })?;
     let hashcode = root.applications.apps_hashcode;
     let mut map: HashMap<String, Vec<ServiceInstance>> = HashMap::new();
 

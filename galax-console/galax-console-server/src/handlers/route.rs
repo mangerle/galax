@@ -7,6 +7,7 @@ use axum::{
 };
 use std::sync::Arc;
 
+use crate::application::RouteApplication;
 use crate::models::{
     FrontendRoute, RoutePluginPayload, frontend_to_route_def, route_def_to_frontend,
 };
@@ -14,10 +15,15 @@ use crate::service::{ApiResponse, AppState};
 
 // 获取路由列表
 pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let config = load_config_or_err!(state);
-
-    let frontend_routes: Vec<FrontendRoute> =
-        config.routes.iter().map(route_def_to_frontend).collect();
+    let app = RouteApplication::new(state.config_store.clone());
+    let routes = match app.list().await {
+        Ok(routes) => routes,
+        Err(error) => {
+            log::error!("读取路由配置失败: {:?}", error);
+            return internal_server_error("读取路由配置失败");
+        }
+    };
+    let frontend_routes: Vec<FrontendRoute> = routes.iter().map(route_def_to_frontend).collect();
 
     (StatusCode::OK, Json(ApiResponse::success(frontend_routes))).into_response()
 }
@@ -34,28 +40,9 @@ pub async fn create_route(
         }
     };
 
-    let result = state
-        .config_store
-        .modify_all(Box::new(move |config| {
-            if config.routes.iter().any(|r| r.id == route_def.id) {
-                anyhow::bail!(StoreError::Conflict(format!(
-                    "路由名称 [{}] 已存在",
-                    route_def.id
-                )));
-            }
-            config.routes.push(route_def);
-            Ok(())
-        }))
-        .await;
-
-    match result {
-        Ok(()) => {
-            // 配置快照缓存失效:写入成功,下一次读立即可见
-            log::info!("成功添加路由 [name={}]", payload.name);
-            // 资源创建语义:201 Created(与 create_user 一致),200 OK 会让
-            // 前端无法区分创建成功与幂等更新成功。
-            (StatusCode::CREATED, Json(ApiResponse::success(()))).into_response()
-        }
+    let app = RouteApplication::new(state.config_store.clone());
+    match app.create(route_def).await {
+        Ok(()) => (StatusCode::CREATED, Json(ApiResponse::success(()))).into_response(),
         Err(e) => map_store_err(e),
     }
 }
@@ -75,35 +62,16 @@ pub async fn update_route(
             route_id, payload.name
         ));
     }
-    let mut route_def = match frontend_to_route_def(&payload) {
+    let route_def = match frontend_to_route_def(&payload) {
         Ok(def) => def,
         Err(err_msg) => {
             return bad_request(err_msg);
         }
     };
 
-    let route_id_for_modify = route_id.clone();
-    let result = state
-        .config_store
-        .modify_all(Box::new(move |config| {
-            let route = config
-                .routes
-                .iter_mut()
-                .find(|r| r.id == route_id_for_modify)
-                .ok_or_else(|| {
-                    StoreError::NotFound(format!("未找到要修改的路由: {}", route_id_for_modify))
-                })?;
-            route_def.plugins = route.plugins.clone();
-            *route = route_def;
-            Ok(())
-        }))
-        .await;
-
-    match result {
-        Ok(()) => {
-            log::info!("成功更新路由 [id={}]", route_id);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
+    let app = RouteApplication::new(state.config_store.clone());
+    match app.update(&route_id, route_def).await {
+        Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(e) => map_store_err(e),
     }
 }
@@ -113,28 +81,9 @@ pub async fn delete_route(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let route_id_for_log = route_id.clone();
-    let result = state
-        .config_store
-        .modify_all(Box::new(move |config| {
-            let before = config.routes.len();
-            config.routes.retain(|r| r.id != route_id);
-            if config.routes.len() == before {
-                anyhow::bail!(StoreError::NotFound(format!(
-                    "未找到要删除的路由: {}",
-                    route_id
-                )));
-            }
-            Ok(())
-        }))
-        .await;
-
-    match result {
-        Ok(()) => {
-            // 配置快照缓存失效:写入成功,下一次读立即可见
-            log::info!("成功删除路由 [id={}]", route_id_for_log);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
+    let app = RouteApplication::new(state.config_store.clone());
+    match app.delete(&route_id).await {
+        Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(e) => map_store_err(e),
     }
 }
@@ -144,15 +93,12 @@ pub async fn get_route_plugins(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let config = load_config_or_err!(state);
-
-    // 查找路由的已有插件配置
-    let existing_plugins = config
-        .routes
-        .iter()
-        .find(|r| r.id == route_id)
-        .map(|r| r.plugins.clone())
-        .unwrap_or_default();
+    let app = RouteApplication::new(state.config_store.clone());
+    let existing_plugins = match app.plugins(&route_id).await {
+        Ok(plugins) => plugins,
+        Err(StoreError::NotFound(_)) => Vec::new(),
+        Err(error) => return map_store_err(error),
+    };
 
     let mut response_plugins = Vec::new();
     // 已配置但不在内置清单中的插件(如 YAML 手写路由挂载的自定义/未知插件名):
@@ -221,50 +167,14 @@ pub async fn update_route_plugin(
             }
         }
     };
-    let enabled = payload.enabled;
-    let priority = payload.priority;
-
-    // 保存前预检(仅启用时):配置无法构建(未知插件名/缺失必填字段等)当场 400,
-    // 避免「保存成功但运行期构建失败静默跳过」的隐蔽失败。
-    if enabled {
-        let def = galax_router::PluginDefinition {
-            name: plugin_name.clone(),
-            args: args.clone(),
-            order: priority,
-        };
-        if let Err(e) = galax_plugin::factory::validate_plugin(&def) {
-            return bad_request(format!("插件配置无效: {e:#}"));
-        }
-    }
-
-    let route_id_for_modify = route_id.clone();
-    let result = state
-        .config_store
-        .modify_all(Box::new(move |config| {
-            let route = config
-                .routes
-                .iter_mut()
-                .find(|r| r.id == route_id_for_modify)
-                .ok_or_else(|| {
-                    StoreError::NotFound(format!("未找到路由: {}", route_id_for_modify))
-                })?;
-            route.plugins.retain(|p| p.name != plugin_name);
-            if enabled {
-                route.plugins.push(galax_router::PluginDefinition {
-                    name: plugin_name,
-                    args,
-                    order: priority,
-                });
-            }
-            Ok(())
-        }))
-        .await;
-
-    match result {
-        Ok(()) => {
-            log::info!("成功更新路由 [id={}] 的插件配置", route_id);
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
+    let plugin = payload.enabled.then_some(galax_router::PluginDefinition {
+        name: plugin_name.clone(),
+        args,
+        order: payload.priority,
+    });
+    let app = RouteApplication::new(state.config_store.clone());
+    match app.update_plugin(&route_id, &plugin_name, plugin).await {
+        Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(e) => map_store_err(e),
     }
 }

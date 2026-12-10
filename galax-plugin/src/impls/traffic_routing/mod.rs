@@ -4,7 +4,7 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PeerCandidates, PluginAction, PluginPhases,
 };
-use galax_common::ServiceInstance;
+use galax_model::ServiceInstance;
 use matchers::{ParsedRequestContext, RoutingRule};
 use pingora::proxy::Session;
 use serde::Deserialize;

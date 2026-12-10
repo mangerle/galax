@@ -57,15 +57,17 @@ impl ObservabilityApp {
             "lifecycle": self.gateway.lifecycle().as_str(),
             "version": env!("CARGO_PKG_VERSION"),
             "route_count": self.gateway.route_count(),
+            "applied_config_sequence": self.gateway.applied_config_sequence(),
             "rebuild_failures": self.gateway.rebuild_fail_count(),
         });
         json_response(&body)
     }
 
-    /// `/metrics`:收集全局 registry 所有指标(Pingora 自身 + 网关自定义),文本格式输出。
+    /// `/metrics`:合并 Pingora 全局指标与当前网关实例 registry 后输出。
     fn metrics_response(&self) -> Response<Vec<u8>> {
         let encoder = TextEncoder::new();
-        let metric_families = prometheus::gather();
+        let mut metric_families = prometheus::gather();
+        metric_families.extend(self.gateway.metric_families());
         let mut buffer = Vec::new();
         // 编码失败时返回空 body,避免管理端口自身异常
         let _ = encoder.encode(&metric_families, &mut buffer);

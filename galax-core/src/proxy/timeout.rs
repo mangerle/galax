@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use galax_common::{ServiceConfig, TimeoutConfig, UpstreamProtocol};
+use galax_model::{ServiceConfig, TimeoutConfig, UpstreamProtocol};
 use galax_router::{Route, UpstreamTarget};
 use pingora::protocols::TcpKeepalive;
 use pingora::protocols::tls::ALPN;

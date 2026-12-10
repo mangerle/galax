@@ -2,7 +2,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use crate::store::StoreError;
-use galax_common::RouteDefinition;
+use galax_model::RouteDefinition;
 
 #[derive(Default)]
 struct MemoryStore {
@@ -128,6 +128,7 @@ async fn write_commits_snapshot_and_notification_immediately() {
     let notification = rx.recv().await.expect("写后通知");
     assert!(notification.mask.contains(super::super::ChangeMask::ROUTES));
     assert_eq!(notification.config.routes.len(), 1);
+    assert_eq!(store.current_sequence(), 1, "写入成功后应暴露权威事件序号");
 }
 
 #[tokio::test]

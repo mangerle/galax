@@ -1,0 +1,239 @@
+mod logging;
+mod observability;
+
+use anyhow::{Context, Result};
+use log::info;
+use pingora::server::configuration::ServerConf;
+use std::sync::Arc;
+
+use pingora::apps::http_app::HttpServer;
+use pingora::proxy::http_proxy_service_with_name;
+use pingora::server::Server;
+use pingora::server::configuration::Opt;
+use pingora::services::listening::Service;
+
+use galax_config::{GatewayConfig, RuntimeConfig};
+use galax_control::{ControlPlaneConfig, ControlPlaneService};
+use galax_core::Gateway;
+use galax_lb::LoadBalancerRegistry;
+
+/// 构建网关代理服务(包含 HTTP/HTTPS 双协议监听配置),注册到 Pingora 服务器。
+fn setup_gateway_proxy(
+    server: &mut Server,
+    gateway: &Arc<Gateway>,
+    config: &GatewayConfig,
+) -> Result<()> {
+    let mut svc = http_proxy_service_with_name(
+        &server.configuration,
+        gateway.proxy_engine(),
+        "GalaxGatewayProxyService",
+    );
+
+    if config.http.enabled {
+        let addr = format!("0.0.0.0:{}", config.http.port);
+        svc.add_tcp(&addr);
+        info!("已启用 HTTP 监听: {}", addr);
+    }
+    if config.tls.enabled {
+        let addr = format!("0.0.0.0:{}", config.tls.port);
+        let acceptor = gateway.tls_acceptor();
+        let callbacks: pingora::listeners::TlsAcceptCallbacks = Box::new(acceptor);
+        let mut settings = pingora::listeners::tls::TlsSettings::with_callbacks(callbacks)?;
+        if config.tls.enable_h2 {
+            settings.enable_h2();
+        }
+        svc.add_tls_with_settings(&addr, None, settings);
+        info!("已启用 HTTPS 监听: {}", addr);
+    }
+
+    server.add_service(svc);
+    Ok(())
+}
+
+/// 构建可观测性服务(health / metrics),仅在 config.observability.enabled 时生效。
+fn setup_observability(
+    server: &mut Server,
+    gateway: &Arc<Gateway>,
+    config: &GatewayConfig,
+) -> Result<()> {
+    if !config.observability.enabled {
+        return Ok(());
+    }
+    let app = HttpServer::new_app(observability::ObservabilityApp::new(
+        gateway.clone(),
+        &config.observability,
+    ));
+    let mut svc = Service::new("Observability".to_string(), app);
+    // 健康/指标接口低并发,用 background_threads(避免全局 pingora.threads=4 放大)
+    svc.threads = Some(config.background_threads);
+    let addr = format!("0.0.0.0:{}", config.observability.port);
+    svc.add_tcp(&addr);
+    server.add_service(svc);
+    info!(
+        "已启用可观测性管理: {} (/live /ready /health /metrics)",
+        addr
+    );
+    Ok(())
+}
+
+/// 构建嵌入式控制台服务,仅在 config.console.enabled 时生效。
+fn setup_console(
+    server: &mut Server,
+    gateway: &Arc<Gateway>,
+    config: &GatewayConfig,
+    system_info: galax_console_server::SystemInfo,
+) -> Result<()> {
+    if !config.console.enabled {
+        return Ok(());
+    }
+    let svc = galax_console_server::ConsoleService::new(
+        gateway.clone(),
+        system_info,
+        config.console.jwt_secret.expose_secret().to_string(),
+        config.console.tls_cert.clone(),
+        config.console.tls_key.clone(),
+        config.background_threads,
+    );
+    server.add_service(svc);
+    Ok(())
+}
+
+/// 组装 Pingora 服务器:消费 `pingora` 段配置创建并 bootstrap 服务器,随后挂载代理、
+/// 后台、可观测性与控制台四类服务。
+///
+/// 接收 `config` 的所有权,在其内部完成系统信息快照构造、`pingora` 段 take 与各 setup
+/// 对其余字段的只读借用。`take` 削弱 config 的范围与"from_config 须先于 take"的时序
+/// 约束均收敛于此,`main` 主体不再接触半残 config、也不再推理调用顺序。
+/// 预绑定检查:pingora 的监听绑定失败发生在 listener 服务 `start_service` 内部
+/// (未被 await 的 tokio task 中 `expect` panic,被运行时吞掉),网关会继续
+/// `run_forever`,表现为「/ready 200 但数据面零连接」。此处对每个将被 pingora
+/// 绑定的端口先 bind-and-drop 探测一次,AddrInUse 等绑定错误在启动期即 fail-fast。
+/// 检查与实际绑定之间的竞态窗口(端口恰在探测后被占用)属固有残余,不影响
+/// 「启动时端口已占用」这一主要场景的拦截。
+fn preflight_bind_check(config: &GatewayConfig) -> Result<()> {
+    let mut listeners: Vec<(&str, u16)> = Vec::new();
+    if config.http.enabled {
+        listeners.push(("HTTP", config.http.port));
+    }
+    if config.tls.enabled {
+        listeners.push(("TLS", config.tls.port));
+    }
+    if config.observability.enabled {
+        listeners.push(("可观测性", config.observability.port));
+    }
+    if config.console.enabled {
+        listeners.push(("控制台", config.console.port));
+    }
+    for (label, port) in listeners {
+        let addr = format!("0.0.0.0:{port}");
+        // bind 成功即 drop:仅作可用性探测,实际监听由 pingora 接管
+        std::net::TcpListener::bind(&addr).map_err(|e| {
+            anyhow::anyhow!("{label} 监听端口 {port} 绑定失败: {e};请确认端口未被占用后重试")
+        })?;
+    }
+    Ok(())
+}
+
+pub fn assemble_server(
+    opt: Opt,
+    mut config: GatewayConfig,
+    config_path: String,
+    gateway: &Arc<Gateway>,
+    lb_registry: &Arc<LoadBalancerRegistry>,
+) -> Result<Server> {
+    // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
+    let system_info = galax_console_server::SystemInfo::from_config(
+        &config,
+        env!("CARGO_PKG_VERSION").to_string(),
+        env!("BUILD_PROFILE").to_string(),
+    );
+    // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
+    let pingora_conf = match config.pingora.take() {
+        Some(val) => {
+            serde_yaml::from_value::<ServerConf>(val).context("解析 pingora 配置段失败")?
+        }
+        None => ServerConf::default(),
+    };
+    let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
+    // 先于 bootstrap 预绑定探测:端口被占用时在此 fail-fast,而非被 pingora 静默吞掉。
+    preflight_bind_check(&config)?;
+    server.bootstrap();
+
+    setup_gateway_proxy(&mut server, gateway, &config)?;
+    // 注册统一控制面后台服务（整合动态配置、路由自发现、健康检查、MCP 刷新）
+    server.add_service(ControlPlaneService::new(
+        gateway.clone(),
+        lb_registry.clone(),
+        ControlPlaneConfig {
+            startup_config_path: config_path,
+            initial_timeout: config.timeout.clone(),
+            initial_log_level: config.log.level.clone(),
+            dynamic_config: config.dynamic_config.clone(),
+            startup_discovery: config.discovery.clone(),
+            dynamic_route: config.dynamic_route,
+            background_threads: config.background_threads,
+            update_log_level: std::sync::Arc::new(logging::update_log_level),
+        },
+    ));
+
+    setup_observability(&mut server, gateway, &config)?;
+    setup_console(&mut server, gateway, &config, system_info)?;
+    Ok(server)
+}
+
+/// 解析命令行参数并启动网关。
+///
+/// # Errors
+/// 启动配置加载、日志初始化、网关构建或 Pingora 服务组装失败时返回错误。
+pub fn run() -> Result<()> {
+    run_with_opt(Opt::parse_args())
+}
+
+/// 使用指定 Pingora 命令行参数启动网关，供集成测试和嵌入场景复用。
+///
+/// # Errors
+/// 启动配置加载、日志初始化、网关构建或 Pingora 服务组装失败时返回错误。
+pub fn run_with_opt(opt: Opt) -> Result<()> {
+    // 1. 加载静态启动配置,并据此初始化日志子系统。
+    //    日志子系统尚未初始化(其配置正由本步加载),配置加载完成后由下方 info! 补报。
+    let config_path = opt
+        .conf
+        .clone()
+        .unwrap_or_else(|| "gateway.yaml".to_string());
+    let config = GatewayConfig::load_from_path(&config_path)?;
+    //    按 config.log 构建 tracing subscriber,经 LogTracer 桥接 `log` facade
+    //    (Pingora 与现有代码的 `log::` 宏统一接入,同一套 filter)。全局 subscriber 仅可安装一次。
+    logging::init_logger(&config.log)?;
+
+    for warning in config.collect_security_warnings() {
+        log::warn!("{}", warning);
+    }
+
+    info!("已加载启动配置文件: {}", config_path);
+    info!("正在初始化 Galax 网关引擎...");
+
+    // 2. 构建负载均衡器注册表:初始策略为空(discovery_client 由后台服务延迟注入,
+    //    策略由 ConfigStoreService 加载初始配置后经 apply_policies 热切换)。
+    let lb_registry = Arc::new(LoadBalancerRegistry::default());
+
+    // 3. 初始化网关引擎:以空配置启动。ConfigStoreService apply 初始配置后开始接受流量。
+    let default_cert_paths = if config.tls.enabled {
+        Some((config.tls.cert.clone(), config.tls.key.clone()))
+    } else {
+        None
+    };
+
+    let gateway = Arc::new(Gateway::new(
+        lb_registry.clone(),
+        RuntimeConfig::default(),
+        config.timeout.clone(),
+        default_cert_paths,
+    )?);
+
+    // 4. 组装 Pingora 服务器:移交 config 所有权,内部完成系统信息构造、pingora 段消费
+    //    与全部服务挂载;时序约束收敛于 assemble_server 内。
+    let server = assemble_server(opt, config, config_path, &gateway, &lb_registry)?;
+
+    info!("Galax 网关服务就绪");
+    server.run_forever();
+}

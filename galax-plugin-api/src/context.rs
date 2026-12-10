@@ -1,4 +1,4 @@
-use galax_common::ServiceInstance;
+use galax_model::ServiceInstance;
 use std::any::Any;
 use std::borrow::Cow;
 use std::net::IpAddr;

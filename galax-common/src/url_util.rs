@@ -6,6 +6,12 @@
 
 use std::borrow::Cow;
 
+/// 编码路径安全检测的最大解码轮数。
+///
+/// 正常请求不会出现多层 Percent-Encoding；超过该轮数仍持续变化时按异常输入拒绝，
+/// 防止攻击者通过无限嵌套编码消耗 CPU，也避免把无法确定语义的路径交给上游。
+const MAX_ENCODED_PATH_DECODE_ROUNDS: usize = 10;
+
 /// 将单个 ASCII hex 字符解码为 nibble（0–15）。
 /// 大小写均支持，非法字符返回 None。
 #[inline]
@@ -43,6 +49,54 @@ pub fn percent_decode(value: &str) -> String {
 /// 仅解码 `%XX`，保留字面 `+`，用于路径、Header 等非 form 编码上下文。
 pub fn percent_decode_preserving_plus(value: &str) -> String {
     percent_decode_impl(value, false)
+}
+
+/// 判断路径是否包含编码后的路径穿越或分隔符绕过。
+///
+/// 该函数用于路由边界的安全拒绝，不参与生成实际转发路径。它会有限轮次地解码
+/// Percent-Encoding，并检测两类危险语义：
+/// - 任意轮次出现 `%2f` 或 `%5c`，即编码斜杠或反斜杠；
+/// - 解码后出现 `.` 或 `..` 路径段，即编码点段。
+///
+/// 采用 fail-closed 策略：多层编码在轮数上限内仍继续变化时视为危险输入。
+pub fn contains_encoded_path_traversal(path: &str) -> bool {
+    if !path.contains('%') {
+        return false;
+    }
+
+    let mut current = Cow::Borrowed(path);
+    for _ in 0..MAX_ENCODED_PATH_DECODE_ROUNDS {
+        if contains_encoded_separator(current.as_ref()) {
+            return true;
+        }
+
+        let decoded = percent_decode_preserving_plus(current.as_ref());
+        if decoded == current.as_ref() {
+            return false;
+        }
+        if decoded
+            .split(['/', '\\'])
+            .any(|segment| matches!(segment, "." | ".."))
+        {
+            return true;
+        }
+        current = Cow::Owned(decoded);
+    }
+
+    true
+}
+
+/// 检测当前字符串中是否包含编码斜杠或反斜杠。
+fn contains_encoded_separator(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.windows(3).any(|window| {
+        window[0] == b'%'
+            && window[1].eq_ignore_ascii_case(&b'2')
+            && window[2].eq_ignore_ascii_case(&b'f')
+            || window[0] == b'%'
+                && window[1].eq_ignore_ascii_case(&b'5')
+                && window[2].eq_ignore_ascii_case(&b'c')
+    })
 }
 
 fn percent_decode_impl(value: &str, decode_plus: bool) -> String {
@@ -195,6 +249,30 @@ mod tests {
         // 非法 % 序列保留原字符
         assert_eq!(percent_decode("a%zz"), "a%zz");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn test_contains_encoded_path_traversal() {
+        for path in [
+            "/api/%2e%2e/admin",
+            "/api/%2E%2E/admin",
+            "/api/%2e/admin",
+            "/api/%252e%252e/admin",
+            "/api/a%2fb",
+            "/api/a%5Cb",
+            "/api/%25252e%25252e/admin",
+        ] {
+            assert!(contains_encoded_path_traversal(path), "应拒绝 {path}");
+        }
+
+        for path in [
+            "/api/v1/users",
+            "/api/file%2Etxt",
+            "/api/%20space",
+            "/api/value%2Dwith-dash",
+        ] {
+            assert!(!contains_encoded_path_traversal(path), "不应误拒 {path}");
+        }
     }
 
     #[test]

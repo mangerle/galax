@@ -68,9 +68,9 @@ pub(crate) fn validate_password_strength(password: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 用户名格式校验:复用 `galax_common::is_valid_username` 统一规则(3-32 位,仅含 a-zA-Z0-9_-)。
+/// 用户名格式校验:复用 `galax_model::is_valid_username` 统一规则(3-32 位,仅含 a-zA-Z0-9_-)。
 pub(crate) fn validate_username_format(username: &str) -> anyhow::Result<()> {
-    if !galax_common::is_valid_username(username) {
+    if !galax_model::is_valid_username(username) {
         bail!("用户名须为 3-32 位，且只能包含字母、数字、下划线和中划线");
     }
     Ok(())

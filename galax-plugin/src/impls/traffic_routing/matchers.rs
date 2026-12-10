@@ -1,4 +1,4 @@
-use galax_common::predicates::HeaderMatch;
+use galax_model::predicates::HeaderMatch;
 use pingora::proxy::Session;
 use rand::Rng;
 use serde::Deserialize;

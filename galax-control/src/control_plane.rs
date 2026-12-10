@@ -9,11 +9,11 @@ use pingora::services::Service;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
-use galax_common::{DiscoveryConfig, TimeoutConfig};
 use galax_config::{DynamicConfigSpec, GatewayConfig};
 use galax_core::{Gateway, run_mcp_refresh_loop};
 use galax_discovery::DiscoveryClient;
 use galax_lb::LoadBalancerRegistry;
+use galax_model::{DiscoveryConfig, TimeoutConfig};
 
 use crate::config_store::{init_config_store, run_config_store_loop};
 use crate::dynamic_route::run_dynamic_route_loop;

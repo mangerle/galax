@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::file::watcher::effective_parent;
 use crate::store::{ChangeMask, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
-use galax_common::RouteDefinition;
+use galax_model::RouteDefinition;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,7 +76,7 @@ services:
     assert_eq!(config.services.len(), 1);
     assert_eq!(
         config.services.get("user-service").unwrap().lb_policy,
-        galax_common::LbPolicy::WeightedRoundRobin
+        galax_model::LbPolicy::WeightedRoundRobin
     );
 }
 

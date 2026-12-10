@@ -19,6 +19,7 @@ pub mod session;
 pub mod tools;
 pub mod transport;
 
+pub use budget::{McpMemoryBudget, McpMemoryReservation};
 pub use dispatcher::{DispatchOutcome, MethodDispatcher};
 pub use gateway::{McpGatewaySnapshot, McpUpstreamConfig};
 pub use jsonrpc::{
@@ -85,8 +86,10 @@ pub struct McpCtx {
     pub mcp_snapshot: Option<std::sync::Arc<McpGatewaySnapshot>>,
     /// 本请求生效的 MCP 上游响应体缓冲上限。
     pub response_buffer_limit: usize,
-    /// 当前请求已预留的全局响应缓冲预算，随 `McpCtx` 析构自动归还。
-    response_reservation: budget::McpResponseReservation,
+    /// 当前请求已预留的响应缓冲预算，随 `McpCtx` 析构自动归还。
+    response_reservation: McpMemoryReservation,
+    /// 已解析 JSON-RPC 请求体时持有的请求内存预算，随 `McpCtx` 析构自动归还。
+    request_reservation: McpMemoryReservation,
     /// 传输协议模式 (Streamable | Sse)。
     pub transport_mode: TransportMode,
     /// 是否 JSON-RPC 通知(请求无 id):转发照常发生,但不得向客户端回发响应
@@ -111,8 +114,9 @@ impl Default for McpCtx {
             body_truncated: false,
             upstream_content_type: None,
             mcp_snapshot: None,
-            response_buffer_limit: galax_common::DEFAULT_MCP_RESPONSE_BUFFER_LIMIT,
-            response_reservation: budget::McpResponseReservation::default(),
+            response_buffer_limit: galax_model::DEFAULT_MCP_RESPONSE_BUFFER_LIMIT,
+            response_reservation: McpMemoryReservation::default(),
+            request_reservation: McpMemoryReservation::default(),
             transport_mode: TransportMode::Streamable,
             is_notification: false,
         }
@@ -123,6 +127,21 @@ impl McpCtx {
     /// 尝试为上游响应体追加预留全局内存预算。
     pub fn try_reserve_response_bytes(&mut self, bytes: usize) -> bool {
         self.response_reservation.try_grow(bytes)
+    }
+
+    /// 接管 JSON-RPC 请求体预算租约，使解析后的请求生命周期仍受实例预算约束。
+    pub fn set_request_reservation(&mut self, reservation: McpMemoryReservation) {
+        self.request_reservation = reservation;
+    }
+
+    /// 返回当前请求体预算占用字节数。
+    pub fn request_reserved_bytes(&self) -> usize {
+        self.request_reservation.bytes()
+    }
+
+    /// 绑定当前网关实例的 MCP 响应缓冲预算。
+    pub fn set_response_budget(&mut self, budget: McpMemoryBudget) {
+        self.response_reservation = McpMemoryReservation::new(budget);
     }
 
     /// 立即归还当前请求已占用的响应缓冲预算。
@@ -141,4 +160,4 @@ impl McpCtx {
 /// 设计文档 §9.2 约定 `mcp_service.upstream` 使用 `lb://service` 形式(与普通路由一致),
 /// 实际调 LB 时需剥前缀取服务名查 `services` 段。裸名(无前缀)也兼容,便于与
 /// `services` 段键直配。
-pub use galax_common::mcp::strip_upstream_prefix;
+pub use galax_model::mcp::strip_upstream_prefix;

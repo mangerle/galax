@@ -1,4 +1,4 @@
-use galax_common::ServiceInstance;
+use galax_model::ServiceInstance;
 
 /// 零克隆候选节点视图：在 `upstream_peer_filter` 阶段直接借用后端节点，
 /// 常见节点规模使用栈内存储，避免每请求堆分配。

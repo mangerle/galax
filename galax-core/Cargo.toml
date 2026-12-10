@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+galax-model = { path = "../galax-model" }
 pingora = { workspace = true }
 openssl = { workspace = true }
 tokio = { workspace = true }

@@ -41,7 +41,9 @@ impl ProxyHttp for ProxyEngine {
     type CTX = ProxyCtx;
 
     fn new_ctx(&self) -> Self::CTX {
-        ProxyCtx::default()
+        let mut ctx = ProxyCtx::default();
+        ctx.metrics = self.resources.metrics.clone();
+        ctx
     }
 
     /// 2. 目标主机 IP 挑选与 HttpPeer 构建阶段
@@ -84,7 +86,8 @@ impl ProxyHttp for ProxyEngine {
     ) -> pingora::Result<()> {
         ctx.upstream_reused = Some(reused);
         let reused_label = if reused { "true" } else { "false" };
-        crate::metrics::UPSTREAM_CONNECTIONS
+        ctx.metrics
+            .upstream_connections
             .with_label_values(&[reused_label])
             .inc();
         log::debug!(

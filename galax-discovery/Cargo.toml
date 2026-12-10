@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-galax-common = { path = "../galax-common" }
+galax-model = { path = "../galax-model" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }

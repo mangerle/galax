@@ -1,4 +1,4 @@
-use galax_common::{LbPolicy, TimeoutConfig};
+use galax_model::{LbPolicy, TimeoutConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

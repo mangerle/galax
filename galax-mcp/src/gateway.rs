@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use galax_common::{
+use galax_model::{
     McpGlobalConfig, McpServiceConfig, ServiceConfig, SseEndpointMode, TimeoutConfig,
     UpstreamProtocol, UpstreamTarget,
 };
@@ -45,9 +45,9 @@ impl Default for McpGatewaySnapshot {
         Self {
             registry: Arc::new(McpRegistry::default()),
             custom_paths: Arc::new(Vec::new()),
-            path_prefix: Arc::from(galax_common::DEFAULT_PATH_PREFIX),
+            path_prefix: Arc::from(galax_model::DEFAULT_PATH_PREFIX),
             sse_endpoint_mode: SseEndpointMode::default(),
-            response_buffer_limit: galax_common::DEFAULT_MCP_RESPONSE_BUFFER_LIMIT,
+            response_buffer_limit: galax_model::DEFAULT_MCP_RESPONSE_BUFFER_LIMIT,
             upstream_configs: Arc::new(HashMap::new()),
         }
     }
@@ -220,8 +220,8 @@ mod tests {
             enabled: false,
             description: None,
             base_path: None,
-            openapi: galax_common::OpenapiConfig {
-                source: galax_common::OpenapiLocation::Local {
+            openapi: galax_model::OpenapiConfig {
+                source: galax_model::OpenapiLocation::Local {
                     path: "unused.yaml".to_string(),
                 },
                 include: Vec::new(),

@@ -4,17 +4,18 @@ mod runtime;
 
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
+use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginErrorPolicy,
     PluginPhase, PluginPhases, ResponseBodyAction,
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-pub use config::{CacheEntry, ResponseCacheConfig};
+pub use config::{CacheEntry, ResponseCacheConfig, ResponseCachePool};
 use config::{
     PendingCacheState, SHARED_CACHE_DEFAULT_BYTES, SHARED_CACHE_DEFAULT_ENTRIES,
     build_bounded_cache, is_not_modified_since, matches_if_none_match, parse_cache_control,
-    shared_response_cache, should_bypass_cache,
+    should_bypass_cache,
 };
 pub use key::ResponseCacheKey;
 use key::{CacheKeyScope, ResponseCacheKeyInput};
@@ -27,10 +28,11 @@ use std::time::{Duration, Instant};
 
 /// HTTP 响应缓存插件：对可缓存的请求在网关层缓存响应，短路返回以极大降低后端压力与延迟。
 pub struct ResponseCachePlugin {
-    cache: Cache<ResponseCacheKey, Arc<CacheEntry>>,
+    cache: ArcSwap<Cache<ResponseCacheKey, Arc<CacheEntry>>>,
     runtime: ArcSwap<ResponseCacheRuntime>,
     max_memory_bytes: u64,
     max_entries: usize,
+    body_budget: BodyBudgetCell,
 }
 
 impl ResponseCachePlugin {
@@ -40,15 +42,16 @@ impl ResponseCachePlugin {
         let cache = if !uses_default_bounds && config.max_memory_bytes > 0 {
             build_bounded_cache(config.max_memory_bytes, config.max_entries)
         } else {
-            shared_response_cache().clone()
+            ResponseCachePool::default().cache()
         };
 
         let runtime = build_runtime(&config);
         Ok(Self {
-            cache,
+            cache: ArcSwap::from_pointee(cache),
             runtime: ArcSwap::from_pointee(runtime),
             max_memory_bytes: config.max_memory_bytes,
             max_entries: config.max_entries,
+            body_budget: BodyBudgetCell::default(),
         })
     }
 
@@ -102,6 +105,13 @@ impl ResponseCachePlugin {
 impl GatewayPlugin for ResponseCachePlugin {
     fn name(&self) -> &str {
         "ResponseCache"
+    }
+
+    fn attach_build_context(&self, context: &PluginBuildContext) {
+        self.body_budget.set(context.body_budget());
+        if let Some(pool) = context.resource::<ResponseCachePool>() {
+            self.cache.store(Arc::new(pool.cache()));
+        }
     }
 
     fn phases(&self) -> PluginPhases {
@@ -187,7 +197,7 @@ impl GatewayPlugin for ResponseCachePlugin {
                 || ctx.has_auth_credentials
                 || ctx.original_query.is_some();
 
-            if let Some(entry) = self.cache.get(&cache_key) {
+            if let Some(entry) = self.cache.load().get(&cache_key) {
                 let age_secs = entry.created_at.elapsed().as_secs();
                 // 检查是否在 TTL 内
                 if entry.created_at.elapsed() <= entry.ttl {
@@ -304,7 +314,10 @@ impl GatewayPlugin for ResponseCachePlugin {
                 etag: None,
                 last_modified: None,
                 ttl: Duration::from_secs(runtime.default_ttl_secs),
-                collector: BodyBufferCollector::new(runtime.max_body_size),
+                collector: BodyBufferCollector::with_budget(
+                    runtime.max_body_size,
+                    self.body_budget.get(),
+                ),
                 has_auth_header,
                 skip: false,
             };
@@ -497,7 +510,9 @@ impl GatewayPlugin for ResponseCachePlugin {
                     entry.ttl.as_secs()
                 );
 
-                self.cache.insert(state.cache_key.clone(), Arc::new(entry));
+                self.cache
+                    .load()
+                    .insert(state.cache_key.clone(), Arc::new(entry));
             }
         }
 

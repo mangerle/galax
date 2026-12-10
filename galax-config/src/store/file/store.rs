@@ -41,7 +41,11 @@ impl Drop for FileConfigStore {
 
 impl FileConfigStore {
     /// 构造文件配置仓库并启动 watcher 线程。
-    pub fn new<P: Into<PathBuf>>(path: P) -> Result<Self> {
+    pub fn new<P: Into<PathBuf>>(path: P) -> ConfigStoreResult<Self> {
+        Self::try_new(path).map_err(|error| StoreError::from_anyhow("构造文件配置仓库", error))
+    }
+
+    fn try_new<P: Into<PathBuf>>(path: P) -> Result<Self> {
         let path = path.into();
         let parent = effective_parent(&path);
         if !parent.is_dir() {

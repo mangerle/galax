@@ -32,7 +32,7 @@
 | 首个管理员建立途径 | 首次启动引导(`setup/init` 接口) | users 为空时进入未初始化状态 |
 | `setup/init` 来源限制 | **不限制**(接受 bind 0.0.0.0 下的抢占窗口) | 见 §6.1 风险标注 |
 | `bind` 字段 | 不新增,监听地址保持固定 `0.0.0.0` | |
-| 旧 `accounts` 兼容 | **不兼容**,直接删除字段 | 旧配置的 accounts 被 serde 静默忽略,无 warn |
+| 旧 `accounts` 兼容 | **不兼容**,直接删除字段 | 动态配置严格反序列化后，未知 `accounts` 字段会在加载时显式报错 |
 | 用户存储位置 | 动态配置 `DynamicConfig.users` | 复用 ConfigStore 三后端 + 热更新,多节点天然共享 |
 | 权限模型 | admin / user 两级 | 第一版不做细粒度资源权限 |
 | 密码强度 | ≥8 位且含字母+数字 | 创建/改密时校验 |
@@ -131,9 +131,9 @@ pub struct AdminConsoleConfig {
 - `jwt_secret` 非空,base64 解码成功且 ≥ 32 字节,否则启动失败
 - `port` 与业务端口、可观测性端口不冲突(沿用现有校验)
 
-> 旧配置中的 `accounts` 字段:因未启用 `deny_unknown_fields`,serde 静默忽略,不报错不 warn。用户升级时需自行删除旧 accounts 配置并走首次初始化。
+> 动态配置已启用 `deny_unknown_fields`。旧配置中的 `accounts` 字段会在加载时显式报未知字段错误，用户升级时需先删除旧 `accounts` 配置并走首次初始化。
 
-### 3.2 动态配置新增 users 实体(`galax-common/src/config.rs`)
+### 3.2 动态配置新增 users 实体(`galax-model/src/config.rs`)
 
 ```rust
 pub struct DynamicConfig {
@@ -174,7 +174,7 @@ pub struct UserDefinition {
 
 > `UserDefinition` 的 `Debug` 实现:`password_hash` 字段输出 `******`,避免日志泄露哈希值(虽哈希泄露危害有限,但遵循最小披露原则)。
 
-### 3.3 校验(`galax-common/src/config.rs`)
+### 3.3 校验(`galax-model/src/config.rs`)
 
 新增 `validate_users(users: &[UserDefinition]) -> Result<()>`:
 - username 格式 `^[a-zA-Z0-9_-]{3,32}$`
@@ -433,9 +433,9 @@ pub struct UserView {
 | 文件 | 改动 |
 |---|---|
 | `galax-config/src/startup.rs` | `AdminConsoleConfig`:删 `accounts`/`ConsoleAccount`/`DEFAULT_JWT_SECRET`/`effective_jwt_secret`;`jwt_secret` 改 `String` 必填;加 validate 校验(非空+base64+≥32字节) |
-| `galax-common/src/config.rs` | 新增 `UserRole`/`UserDefinition`/`DynamicConfig.users`/`validate_users`;`UserDefinition` 手写 Debug |
+| `galax-model/src/config.rs` | 新增 `UserRole`/`UserDefinition`/`DynamicConfig.users`/`validate_users`;`UserDefinition` 手写 Debug |
 | `galax-config/src/store/contracts` | `ConfigEvent` 加 `UserUpserted`/`UserDeleted`;`ConfigStore` 加 `upsert_user`/`delete_user` 默认实现;`diff_configs` 加 users 段 |
-| `galax-common/src/lib.rs` | re-export `UserRole`/`UserDefinition` |
+| `galax-model/src/lib.rs` | re-export `UserRole`/`UserDefinition` |
 | `galax-config/src/store/mysql/operations.rs` | users 表 SELECT/INSERT/DELETE/UPSERT |
 | `galax-config/src/store/mysql/rows.rs` | UserRow 映射 |
 | `docs/sql/mysql.sql` | 新增 users 建表语句 |

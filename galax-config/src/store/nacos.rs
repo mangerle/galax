@@ -26,7 +26,7 @@ fn build_nacos_client_props(
     username: Option<String>,
     password: Option<String>,
 ) -> (ClientProps, bool) {
-    let clean_addr = galax_common::nacos::clean_server_addr(&server_addr);
+    let clean_addr = galax_model::nacos::clean_server_addr(&server_addr);
     let mut props = ClientProps::new().server_addr(clean_addr);
     if let Some(ns) = namespace {
         props = props.namespace(ns);
@@ -99,7 +99,13 @@ impl NacosConfigStore {
     /// 参数语义与 [`galax_discovery::NacosDiscoveryClient::new`] 保持一致,
     /// 额外接受 `data_id` 指定要监听的配置项。
     /// 客户端属性构造复用 [`build_nacos_client_props`],与服务发现侧统一,避免漂移。
-    pub async fn new(params: NacosConfigParams) -> Result<Self> {
+    pub async fn new(params: NacosConfigParams) -> ConfigStoreResult<Self> {
+        Self::try_new(params)
+            .await
+            .map_err(|error| StoreError::from_anyhow("构造 Nacos 配置仓库", error))
+    }
+
+    async fn try_new(params: NacosConfigParams) -> Result<Self> {
         let NacosConfigParams {
             server_addr,
             namespace,
@@ -125,7 +131,7 @@ impl NacosConfigStore {
             })?
             .map_err(|e| anyhow::anyhow!("初始化 Nacos 配置中心客户端失败: {:?}", e))?;
 
-        let group = group.unwrap_or_else(|| galax_common::nacos::DEFAULT_GROUP.to_string());
+        let group = group.unwrap_or_else(|| galax_model::nacos::DEFAULT_GROUP.to_string());
         let (event_tx, _rx) = broadcast::channel(64);
 
         // 监听器随 store 生命周期注册(设计文档 §4.4 契约变更:不再随接收端 drop 注销)。

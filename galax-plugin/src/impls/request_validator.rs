@@ -1,5 +1,6 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
+use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -59,6 +60,7 @@ pub struct RequestValidatorPlugin {
     reject_status: u16,
     verbose_error: bool,
     max_body_size: usize,
+    body_budget: BodyBudgetCell,
 }
 
 impl RequestValidatorPlugin {
@@ -151,12 +153,17 @@ impl RequestValidatorPlugin {
             reject_status: config.reject_status,
             verbose_error: config.verbose_error,
             max_body_size: config.max_body_size,
+            body_budget: BodyBudgetCell::default(),
         })
     }
 }
 impl GatewayPlugin for RequestValidatorPlugin {
     fn name(&self) -> &str {
         "RequestValidator"
+    }
+
+    fn attach_build_context(&self, context: &PluginBuildContext) {
+        self.body_budget.set(context.body_budget());
     }
 
     fn phases(&self) -> PluginPhases {
@@ -221,7 +228,10 @@ impl GatewayPlugin for RequestValidatorPlugin {
 
             // 初始化缓冲收集器
             let state = ValidatorState {
-                collector: BodyBufferCollector::new(self.max_body_size),
+                collector: BodyBufferCollector::with_budget(
+                    self.max_body_size,
+                    self.body_budget.get(),
+                ),
             };
             ctx.set_state(state);
 

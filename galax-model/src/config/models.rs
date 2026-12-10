@@ -24,6 +24,7 @@ pub enum HttpsMode {
 
 /// 动态证书配置模型。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CertificateConfig {
     /// 证书唯一标识
     pub id: String,
@@ -35,6 +36,7 @@ pub struct CertificateConfig {
 
 /// 动态域名配置模型。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DomainConfig {
     /// 域名，例如 "api.example.com" 或 "*.example.com"
     pub host: String,
@@ -58,6 +60,7 @@ pub enum UserRole {
 
 /// 控制台用户定义
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct UserDefinition {
     /// 用户名(唯一键,匹配 ^[a-zA-Z0-9_-]{3,32}$)
     pub username: String,
@@ -90,6 +93,7 @@ impl Debug for UserDefinition {
 /// 该类型只包含代理请求热路径可以观察到的配置。管理面用户、控制台状态不得进入
 /// 该类型，从类型边界上防止管理数据泄漏到数据面快照。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     /// 路由定义列表
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -122,6 +126,7 @@ pub struct RuntimeConfig {
 /// 当前仅有控制台用户；后续控制台专属配置继续收敛到该类型，避免与运行时配置
 /// 共享变更、校验和快照生命周期。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminConfig {
     /// 控制台用户列表(随动态配置热更新)。
     /// 为空表示未初始化,控制台进入首次引导流程(见 docs/console_auth_design.md)。
@@ -137,6 +142,7 @@ pub struct AdminConfig {
 ///
 /// `serde(flatten)` 保持现有 YAML/JSON 的扁平字段格式，因此无需迁移已有配置仓库。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DynamicConfig {
     #[serde(flatten)]
     runtime: Arc<RuntimeConfig>,
@@ -200,6 +206,7 @@ impl DerefMut for DynamicConfig {
 
 /// MCP 全局配置。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct McpGlobalConfig {
     /// MCP 端点统一前缀,默认 `/mcp-servers`。
     #[serde(default = "default_mcp_path_prefix")]
@@ -252,6 +259,7 @@ fn default_response_buffer_limit() -> usize {
 
 /// 单个 MCP 服务的配置。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct McpServiceConfig {
     /// 服务唯一标识,即路径参数 `{service_name}` 的值。
     /// 不得为保留字(`sse`/`messages`),校验见 [`DynamicConfig::validate`]。
@@ -278,6 +286,7 @@ fn default_enabled() -> bool {
 
 /// OpenAPI 规范来源与工具过滤配置,详见设计文档 §4.3。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct OpenapiConfig {
     /// OpenAPI 规范来源(本地文件或远程 URL)。
     pub source: OpenapiLocation,
@@ -291,7 +300,7 @@ pub struct OpenapiConfig {
 
 /// OpenAPI 规范来源。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum OpenapiLocation {
     /// 本地文件路径。
     Local { path: String },

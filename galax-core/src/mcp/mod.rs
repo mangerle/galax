@@ -8,7 +8,6 @@ pub mod session;
 
 use crate::ProxyCtx;
 use crate::error::respond_short_circuit;
-use crate::metrics;
 use crate::proxy::proxy_err;
 use bytes::Bytes;
 pub use galax_mcp::{McpCtx, TransportMode};
@@ -29,26 +28,6 @@ pub fn get_mcp_state(ctx: &mut ProxyCtx) -> Option<&mut McpCtx> {
 pub struct McpProtocolAdapter;
 
 impl McpProtocolAdapter {
-    /// 判断当前 `ProxyCtx` 是否包含生效的 MCP 状态。
-    pub fn is_mcp(ctx: &ProxyCtx) -> bool {
-        ctx.mcp_ctx().is_some()
-    }
-
-    /// 若当前路由为 MCP，为插件短路响应附加 MCP 所需的 CORS 头。
-    pub fn wrap_short_circuit_headers(
-        ctx: &ProxyCtx,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Option<Vec<(String, String)>> {
-        if ctx
-            .route()
-            .is_some_and(|r| matches!(r.target, UpstreamTarget::Mcp))
-        {
-            Some(control::mcp_cors_headers(headers))
-        } else {
-            headers
-        }
-    }
-
     /// 执行 MCP 请求的分流、控制面短路与数据面改写。
     pub async fn handle_mcp_request(
         gateway: &crate::ProxyEngine,
@@ -199,11 +178,17 @@ impl McpProtocolAdapter {
                 } else {
                     "failure"
                 };
-                metrics::MCP_TOOL_CALLS
+                gateway
+                    .resources
+                    .metrics
+                    .mcp_tool_calls
                     .with_label_values(&[svc, tool, status_label])
                     .inc();
                 if let Some(start) = start {
-                    metrics::MCP_TOOL_CALL_DURATION
+                    gateway
+                        .resources
+                        .metrics
+                        .mcp_tool_call_duration
                         .with_label_values(&[svc, tool])
                         .observe(start.elapsed().as_secs_f64());
                 }
@@ -215,9 +200,9 @@ impl McpProtocolAdapter {
                 let resp = data::McpDataPlane::build_upstream_response(state, status, limit);
                 if state.transport_mode == TransportMode::Sse {
                     if let Some(ref sid) = state.session_id
-                        && !gateway.session_registry.push_message(sid, &resp)
+                        && !gateway.session_registry().push_message(sid, &resp)
                     {
-                        metrics::MCP_SSE_DROPPED.inc();
+                        gateway.resources.metrics.mcp_sse_dropped.inc();
                     }
                     *body = None;
                 } else {
@@ -250,9 +235,9 @@ impl McpProtocolAdapter {
                     err_msg.to_string(),
                 );
                 if let Some(ref sid) = state.session_id
-                    && !gateway.session_registry.push_message(sid, &err)
+                    && !gateway.session_registry().push_message(sid, &err)
                 {
-                    metrics::MCP_SSE_DROPPED.inc();
+                    gateway.resources.metrics.mcp_sse_dropped.inc();
                 }
             }
             return Ok(true);
@@ -275,9 +260,9 @@ impl McpProtocolAdapter {
         );
         if state.transport_mode == TransportMode::Sse {
             if let Some(ref sid) = state.session_id
-                && !gateway.session_registry.push_message(sid, &err)
+                && !gateway.session_registry().push_message(sid, &err)
             {
-                metrics::MCP_SSE_DROPPED.inc();
+                gateway.resources.metrics.mcp_sse_dropped.inc();
             }
             let headers = control::mcp_cors_headers(None);
             respond_short_circuit(session, 202, "", Some(headers)).await?;

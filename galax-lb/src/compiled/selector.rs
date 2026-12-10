@@ -3,7 +3,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use galax_common::LbPolicy;
+use galax_model::LbPolicy;
 
 use crate::node::LbNode;
 use crate::rng;

@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use galax_common::ServiceInstance;
 use galax_lb::{InFlightGuard, ServiceLoadBalancer};
+use galax_model::ServiceInstance;
 use galax_plugin::{CompiledPluginPipeline, PluginCtx};
 use galax_router::{Route, RouteEntry};
 
-use crate::engine::CompiledRoute;
+use crate::engine::{CompiledRoute, RouteExecutor};
 use crate::mcp::McpCtx;
+use crate::metrics::GatewayMetrics;
 use crate::proxy::timeout::PrecomputedPeerPolicy;
 
 /// 网关代理冷路径扩展状态（仅在连接重试或 MCP 协议请求时按需堆分配，减小热路径 `ProxyCtx` 体积）。
@@ -23,8 +24,9 @@ pub struct ColdCtx {
 /// 通过单字段 `matched_entry: Option<Arc<RouteEntry<CompiledRoute>>>` 统一持有路由定义、
 /// 编译期插件流水线、Peer 策略与 LB 句柄，将每次请求的 5 次 `Arc::clone` 合并为 1 次，
 /// 并支持通过字段拆分借用彻底消除各生命周期阶段的 `plugins.clone()`。
-#[derive(Default)]
 pub struct ProxyCtx {
+    /// 当前网关实例的指标集合；由 `ProxyEngine::new_ctx` 注入。
+    pub(crate) metrics: Arc<GatewayMetrics>,
     /// 透传给插件流水线的精简请求上下文
     pub plugin: PluginCtx,
     /// 匹配到的编译期路由节点（单次 Arc 持有 Route + Plugins + PeerPolicy + LB + DirectTarget）
@@ -39,10 +41,33 @@ pub struct ProxyCtx {
     cold: Option<Box<ColdCtx>>,
 }
 
+impl Default for ProxyCtx {
+    fn default() -> Self {
+        Self {
+            metrics: Arc::new(GatewayMetrics::default()),
+            plugin: PluginCtx::default(),
+            matched_entry: None,
+            in_flight_guard: None,
+            upstream_retry_count: 0,
+            upstream_reused: None,
+            cold: None,
+        }
+    }
+}
+
 impl ProxyCtx {
     #[inline]
     pub fn route(&self) -> Option<&Arc<Route>> {
         self.matched_entry.as_ref().map(|e| &e.route)
+    }
+
+    /// 返回编译期固化的协议执行器；未命中路由时按普通 HTTP 执行。
+    #[inline]
+    pub fn route_executor(&self) -> RouteExecutor {
+        self.matched_entry
+            .as_ref()
+            .map(|entry| entry.data.executor)
+            .unwrap_or(RouteExecutor::Http)
     }
 
     #[inline]

@@ -9,7 +9,7 @@ use pingora::proxy::Session;
 impl McpControlPlane {
     /// Streamable HTTP POST 处理
     pub(super) async fn handle_streamable_post(
-        _gateway: &crate::ProxyEngine,
+        gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
         mcp_registry: &McpRegistry,
@@ -57,7 +57,7 @@ impl McpControlPlane {
             .map(String::from);
 
         let (request, mut state) =
-            match Self::read_jsonrpc(session, ctx, service_name, session_id).await? {
+            match Self::read_jsonrpc(gateway, session, ctx, service_name, session_id).await? {
                 Some(v) => v,
                 None => return Ok(true),
             };
@@ -72,7 +72,10 @@ impl McpControlPlane {
             state.service_name.as_deref().unwrap_or("aggregate"),
         );
         let method_label = metric_method_label(&request.method);
-        crate::metrics::MCP_REQUESTS
+        gateway
+            .resources
+            .metrics
+            .mcp_requests
             .with_label_values(&[&svc_label, &method_label, "streamable"])
             .inc();
 
@@ -110,7 +113,7 @@ impl McpControlPlane {
         if !session_registry.push_message(sid, payload) {
             // 慢读客户端背压导致 tools/call 响应被丢弃:客户端将永久等不到结果,
             // 必须累计指标供告警,不能只靠日志。
-            crate::metrics::MCP_SSE_DROPPED.inc();
+            ctx.metrics.mcp_sse_dropped.inc();
         }
         respond_mcp_short_circuit(session, ctx, 202, "", None).await
     }
@@ -178,7 +181,7 @@ impl McpControlPlane {
                 if !state.is_notification && !registry.push_message(sid, &err_resp) {
                     // 慢读客户端背压导致响应被丢弃:客户端将永久等不到结果,
                     // 必须累计指标供告警(与 respond_sse 同口径)。
-                    crate::metrics::MCP_SSE_DROPPED.inc();
+                    ctx.metrics.mcp_sse_dropped.inc();
                 }
                 respond_mcp_short_circuit(session, ctx, 202, "", None).await
             }
@@ -205,8 +208,21 @@ impl McpControlPlane {
         Ok(())
     }
 
-    /// 读取并解析 JSON-RPC 请求体 (带 10MB 请求尺寸防护上限与 Batch 显式拒绝)
+    /// 实例级 MCP 请求内存预算耗尽时返回 503，避免并发大请求压垮进程。
+    async fn reject_memory_budget(session: &mut Session, ctx: &mut ProxyCtx) -> Result<()> {
+        let err_resp = galax_mcp::JsonRpcError::new(
+            None,
+            galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
+            "MCP 请求内存预算已耗尽，请稍后重试",
+        );
+        let body = serde_json::to_string(&err_resp).unwrap_or_default();
+        respond_mcp_short_circuit(session, ctx, 503, &body, None).await?;
+        Ok(())
+    }
+
+    /// 读取并解析 JSON-RPC 请求体 (带 10MB 请求尺寸防护上限、实例预算与 Batch 显式拒绝)
     pub(super) async fn read_jsonrpc(
+        gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
         service_name: Option<String>,
@@ -233,12 +249,19 @@ impl McpControlPlane {
         // Content-Length: N 却 0 字节请求体,必现 504(见 forward_with_body_guard)。
         session.enable_retry_buffering();
         let mut raw_body = Vec::new();
+        let mut request_reservation =
+            galax_mcp::McpMemoryReservation::new(gateway.resources.mcp_request_budget.clone());
 
         while let Some(chunk) = session.read_request_body().await? {
             // 先检查后扩展（饱和加法防溢出），避免单个超大 chunk 先落内存再拒绝
             if raw_body.len().saturating_add(chunk.len()) > max_body_size {
                 drop(raw_body);
                 Self::reject_payload_too_large(session, ctx).await?;
+                return Ok(None);
+            }
+            if !request_reservation.try_grow(chunk.len()) {
+                drop(raw_body);
+                Self::reject_memory_budget(session, ctx).await?;
                 return Ok(None);
             }
             raw_body.extend_from_slice(&chunk);
@@ -268,7 +291,32 @@ impl McpControlPlane {
             return Ok(None);
         }
 
-        let request: galax_mcp::JsonRpcRequest = match serde_json::from_slice(&raw_body) {
+        // 解析阶段会再构造与原始载荷同量级的 JSON 值，预留第二份预算后再卸载到阻塞线程池。
+        if !request_reservation.try_grow(raw_body.len()) {
+            drop(raw_body);
+            Self::reject_memory_budget(session, ctx).await?;
+            return Ok(None);
+        }
+        let parsed = tokio::task::spawn_blocking(move || {
+            let parsed = serde_json::from_slice::<galax_mcp::JsonRpcRequest>(&raw_body);
+            (parsed, request_reservation)
+        })
+        .await;
+        let (request, request_reservation) = match parsed {
+            Ok(value) => value,
+            Err(error) => {
+                log::error!("MCP JSON-RPC 阻塞解析任务异常退出: {error}");
+                let err_resp = galax_mcp::JsonRpcError::new(
+                    None,
+                    galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
+                    "MCP 请求解析任务异常退出",
+                );
+                let body = serde_json::to_string(&err_resp).unwrap_or_default();
+                respond_mcp_short_circuit(session, ctx, 500, &body, None).await?;
+                return Ok(None);
+            }
+        };
+        let request: galax_mcp::JsonRpcRequest = match request {
             Ok(req) => req,
             Err(e) => {
                 // JSON-RPC 2.0 错误码语义:-32700 PARSE_ERROR 仅用于「JSON 本身
@@ -296,6 +344,8 @@ impl McpControlPlane {
         state.service_name = service_name;
         state.session_id = session_id;
         state.request_id = request.id.clone();
+        state.set_request_reservation(request_reservation);
+        state.set_response_budget(gateway.resources.mcp_response_budget.clone());
 
         Ok(Some((request, state)))
     }

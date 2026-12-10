@@ -8,8 +8,8 @@ use pingora::protocols::tls::TlsRef;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::engine::GatewayState;
-use galax_common::{CertificateConfig, DomainConfig};
+use crate::engine::GatewayGeneration;
+use galax_model::{CertificateConfig, DomainConfig};
 
 /// 证书上下文管理器，负责域名与 SSL 证书上下文的映射管理。
 pub struct TlsCertificateManager {
@@ -198,7 +198,7 @@ impl TlsCertificateManager {
         // 只遍历通配符条目表:精确域名已在步骤 1 的 O(1) 直查中覆盖。
         let mut best: Option<(usize, &String)> = None;
         for (pattern, cert_id) in &self.wildcard_cert_by_pattern {
-            if galax_common::matches_wildcard_suffix(pattern, servername) {
+            if galax_model::matches_wildcard_suffix(pattern, servername) {
                 let specificity = pattern.len();
                 if best.map(|(s, _)| specificity > s).unwrap_or(true) {
                     best = Some((specificity, cert_id));
@@ -237,12 +237,12 @@ fn ascii_lowercase_stack<'a>(s: &str, buf: &'a mut [u8; 255]) -> std::borrow::Co
 /// 实现 Pingora 的 TLS 握手回调，动态为匹配到 SNI 域名的连接切换证书上下文。
 pub struct GatewayTlsAcceptor {
     // 共享网关核心状态引用，以便每次握手时都能检索最新原子替换的证书缓存
-    state: Arc<ArcSwap<GatewayState>>,
+    state: Arc<ArcSwap<GatewayGeneration>>,
 }
 
 impl GatewayTlsAcceptor {
     /// 构造读取指定网关运行时快照的 TLS 回调。
-    pub(crate) fn new(state: Arc<ArcSwap<GatewayState>>) -> Self {
+    pub(crate) fn new(state: Arc<ArcSwap<GatewayGeneration>>) -> Self {
         Self { state }
     }
 }

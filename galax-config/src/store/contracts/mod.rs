@@ -9,7 +9,7 @@ pub use diff::*;
 pub use error::{ConfigStoreResult, StoreError};
 pub use traits::*;
 
-use galax_common::{ConfigValidationError, DynamicConfig};
+use galax_model::{ConfigValidationError, DynamicConfig};
 
 /// 将纯配置校验错误映射为存储领域错误，保持控制台 HTTP 状态码契约稳定。
 pub fn map_validation_error(error: anyhow::Error) -> StoreError {

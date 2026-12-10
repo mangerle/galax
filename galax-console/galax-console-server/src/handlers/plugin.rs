@@ -7,11 +7,19 @@ use axum::{
 };
 use std::sync::Arc;
 
+use crate::application::GlobalPluginApplication;
 use crate::models::PluginConfigPayload;
 use crate::service::{ApiResponse, AppState};
 
 pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let dynamic_config = load_config_or_err!(state);
+    let app = GlobalPluginApplication::new(state.config_store.clone());
+    let configured_plugins = match app.list().await {
+        Ok(plugins) => plugins,
+        Err(error) => {
+            log::error!("读取全局插件配置失败: {:?}", error);
+            return internal_server_error("读取全局插件配置失败");
+        }
+    };
 
     // 内置的可用插件模板，从 galax-plugin 单一事实来源共享元数据生成
     let built_in_templates: Vec<serde_json::Value> = all_plugin_metas()
@@ -40,11 +48,7 @@ pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl Into
         let mut priority = -100;
         let mut config_yaml = "".to_string();
 
-        if let Some(global_p) = dynamic_config
-            .global_plugins
-            .iter()
-            .find(|gp| gp.name == name)
-        {
+        if let Some(global_p) = configured_plugins.iter().find(|gp| gp.name == name) {
             enabled = true;
             priority = global_p.order;
             if let Some(ref args) = global_p.args {
@@ -69,7 +73,7 @@ pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl Into
     }
 
     // 2. 动态搜集并追加那些「在配置文件中配置了，但不在上述内置列表中」的自定义插件
-    for global_p in &dynamic_config.global_plugins {
+    for global_p in &configured_plugins {
         let name_exists = response_plugins
             .iter()
             .any(|p| p.get("name").and_then(|n| n.as_str()) == Some(&global_p.name));
@@ -104,7 +108,7 @@ pub async fn update_global_plugin(
     AxumPath(plugin_name): AxumPath<String>,
     Json(payload): Json<PluginConfigPayload>,
 ) -> impl IntoResponse {
-    // enabled=true -> upsert(新增或整体替换);enabled=false -> 删除(幂等)
+    let app = GlobalPluginApplication::new(state.config_store.clone());
     let result = if payload.enabled {
         let args = if payload.config_yaml.trim().is_empty() {
             None
@@ -122,48 +126,13 @@ pub async fn update_global_plugin(
             args,
             order: payload.priority.unwrap_or(0),
         };
-        // 保存前预检:配置无法构建(未知插件名/缺失必填字段等)当场 400 报具体原因,
-        // 避免「保存成功但运行期构建失败静默跳过」的隐蔽失败(如 CanarySplit 缺 meta_value)。
-        if let Err(e) = galax_plugin::factory::validate_plugin(&plugin_def) {
-            return bad_request(format!("插件配置无效: {e:#}"));
-        }
-        let name_for_modify = plugin_name.clone();
-        state
-            .config_store
-            .modify_all(Box::new(move |config| {
-                if let Some(pos) = config
-                    .global_plugins
-                    .iter()
-                    .position(|p| p.name == name_for_modify)
-                {
-                    config.global_plugins[pos] = plugin_def;
-                } else {
-                    config.global_plugins.push(plugin_def);
-                }
-                Ok(())
-            }))
-            .await
+        app.upsert(plugin_def).await
     } else {
-        let name_for_modify = plugin_name.clone();
-        state
-            .config_store
-            .modify_all(Box::new(move |config| {
-                config.global_plugins.retain(|p| p.name != name_for_modify);
-                Ok(())
-            }))
-            .await
+        app.delete(&plugin_name).await
     };
 
     match result {
-        Ok(()) => {
-            // 配置快照缓存失效:写入成功,下一次读立即可见
-            log::info!(
-                "成功更新全局插件 [{}] 状态，enabled={}",
-                plugin_name,
-                payload.enabled
-            );
-            (StatusCode::OK, Json(ApiResponse::success(()))).into_response()
-        }
+        Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(e) => map_store_err(e),
     }
 }

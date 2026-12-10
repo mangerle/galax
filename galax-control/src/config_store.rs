@@ -4,9 +4,9 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use galax_common::DiscoveryConfig;
 use galax_config::{ChangeMask, ConfigNotification, ConfigStore, DiscoveryDiff, DynamicConfigSpec};
 use galax_core::Gateway;
+use galax_model::DiscoveryConfig;
 
 /// 动态配置初始化句柄，供控制面循环消费事件。
 pub(crate) struct ConfigStoreInit {
@@ -49,7 +49,10 @@ pub(crate) async fn init_config_store(
     startup_discovery: &[DiscoveryConfig],
     shutdown: &CancellationToken,
 ) -> anyhow::Result<ConfigStoreInit> {
-    let store = cancellable_startup(shutdown, "构造配置仓库", spec.build()).await?;
+    let store = cancellable_startup(shutdown, "构造配置仓库", async {
+        spec.build().await.map_err(anyhow::Error::from)
+    })
+    .await?;
     gateway.set_config_store(store.clone());
 
     if !startup_discovery.is_empty() {
@@ -98,10 +101,11 @@ pub(crate) async fn init_config_store(
         initial.global_plugins.len(),
         initial.services.len()
     );
+    let initial_sequence = store.current_sequence();
     cancellable_startup(
         shutdown,
         "应用初始配置",
-        gateway.apply_dynamic(initial.runtime_snapshot()),
+        gateway.apply_dynamic(initial.runtime_snapshot(), initial_sequence),
     )
     .await?;
 
@@ -122,7 +126,8 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                 match result {
                     Ok(notif) => {
                         log::info!(
-                            "收到配置变更事件 [summary={}]，开始增量应用(零拷贝共享快照)",
+                            "收到配置变更事件 [sequence={}, summary={}]，开始增量应用(零拷贝共享快照)",
+                            notif.sequence,
                             notif.mask.summary()
                         );
                         if cancellable_control(
@@ -131,6 +136,7 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                                 notif.runtime(),
                                 notif.mask,
                                 &notif.discovery,
+                                notif.sequence,
                             ),
                         )
                         .await
@@ -149,7 +155,10 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                                 if let Some(result) =
                                     cancellable_control(
                                         &shutdown,
-                                        gateway.apply_dynamic(config.runtime_snapshot()),
+                                        gateway.apply_dynamic(
+                                            config.runtime_snapshot(),
+                                            store.current_sequence(),
+                                        ),
                                     )
                                     .await
                                     && let Err(e) = result
@@ -188,6 +197,7 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                                     config.runtime_snapshot(),
                                     ChangeMask::EMPTY,
                                     &DiscoveryDiff::default(),
+                                    store.current_sequence(),
                                 ),
                             )
                             .await

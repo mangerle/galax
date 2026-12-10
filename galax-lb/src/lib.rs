@@ -1,4 +1,5 @@
 mod compiled;
+mod error;
 mod health_check;
 mod metrics;
 pub mod node;
@@ -7,7 +8,9 @@ mod rng;
 pub mod service_lb;
 
 pub use compiled::CompiledBackendSet;
-pub use galax_common::LbPolicy;
+pub use error::{LoadBalancerRegistryError, LoadBalancerRegistryResult};
+pub use galax_model::LbPolicy;
+pub use metrics::LoadBalancerMetrics;
 pub use node::{InFlightGuard, LbNode};
 pub use registry::LoadBalancerRegistry;
 pub use service_lb::ServiceLoadBalancer;

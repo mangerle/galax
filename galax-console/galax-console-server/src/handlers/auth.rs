@@ -11,9 +11,10 @@ use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode}
 use serde::{Deserialize, Serialize};
 
 use super::common::*;
+use crate::application::UserApplication;
 use crate::models::{LoginRequest, LoginResponse, SetupRequest, UserInfo};
 use crate::service::{ApiResponse, AppState};
-use galax_common::UserRole;
+use galax_model::UserRole;
 
 /// JWT 荷载实体
 #[derive(Debug, Serialize, Deserialize)]
@@ -129,7 +130,7 @@ static AUTH_FAIL_OPEN_TOTAL: std::sync::LazyLock<prometheus::IntCounter> =
 
 /// 校验证书签发快照与当前用户列表是否一致（存在、角色未变、且签发时刻不早于最近改密/改角色时间）。
 fn is_user_record_valid(
-    users: &[galax_common::UserDefinition],
+    users: &[galax_model::UserDefinition],
     username: &str,
     role: UserRole,
     iat: u64,
@@ -202,10 +203,9 @@ pub async fn setup_init_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<SetupRequest>,
 ) -> Response {
-    // 乐观检查:已初始化则直接 409,避免无谓取全局行锁。
-    // 权威检查在下方 modify_all 闭包内完成,消除"检查与写入"之间的 TOCTOU。
-    match state.config_store.load_config().await {
-        Ok(config) if !config.admin().users.is_empty() => {
+    let app = UserApplication::new(state.config_store.clone());
+    match app.list().await {
+        Ok(users) if !users.is_empty() => {
             return error_response(StatusCode::CONFLICT, 409, "控制台已初始化,请使用登录接口");
         }
         Ok(_) => {}
@@ -214,49 +214,16 @@ pub async fn setup_init_handler(
             return internal_server_error("读取配置失败");
         }
     }
-    if let Err(e) = validate_username_format(&payload.username) {
-        return bad_request(e.to_string());
-    }
-    if let Err(e) = validate_password_strength(&payload.password) {
-        return bad_request(e.to_string());
-    }
     // 并发闸:限制 setup/init 并发,缓解未初始化期间 argon2 哈希被疯狂调用的 CPU/内存 DoS。
     // 仅在未初始化窗口生效,初始化完成后接口返回 409 不再占用配额。
     let _permit = match state.setup_semaphore.acquire().await {
         Ok(p) => p,
         Err(_) => return internal_server_error("初始化服务暂不可用"),
     };
-    let now = now_secs() as i64;
-    let password_hash = match hash_password(payload.password.clone()).await {
-        Ok(h) => h,
-        Err(e) => {
-            log::error!("哈希初始管理员密码失败: {:?}", e);
-            return internal_server_error("初始化失败");
-        }
-    };
-    let user = galax_common::UserDefinition {
-        username: payload.username.clone(),
-        role: UserRole::Admin,
-        password_hash,
-        created_at: now,
-        updated_at: now,
-    };
-    // 闭包内权威复检 + 写入同事务:users 非空时返回 Conflict 触发回滚 -> 409。
-    // 闭包返回 Ok 后由 modify_all 调 config.validate()(含 validate_users)兜底校验。
-    let result = state
-        .config_store
-        .modify_all(Box::new(|cfg| -> anyhow::Result<()> {
-            let admin = cfg.admin_mut();
-            if !admin.users.is_empty() {
-                return Err(
-                    StoreError::Conflict("控制台已初始化,请使用登录接口".to_string()).into(),
-                );
-            }
-            admin.users.push(user);
-            Ok(())
-        }))
-        .await;
-    match result {
+    match app
+        .initialize_admin(payload.username.clone(), payload.password)
+        .await
+    {
         Ok(()) => {
             // 配置快照缓存失效:初始化成功立即生效
             let (proto, port) = state.system_info.gateway_listen_info();
@@ -392,8 +359,8 @@ pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl Int
 mod tests {
     use super::*;
 
-    fn sample_user(updated_at: i64) -> galax_common::UserDefinition {
-        galax_common::UserDefinition {
+    fn sample_user(updated_at: i64) -> galax_model::UserDefinition {
+        galax_model::UserDefinition {
             username: "Admin".to_string(),
             role: UserRole::Admin,
             password_hash: "$argon2id$dummy".to_string(),

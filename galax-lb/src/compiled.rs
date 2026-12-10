@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use galax_common::LbPolicy;
+use galax_model::LbPolicy;
 
 use crate::node::LbNode;
 use crate::rng;

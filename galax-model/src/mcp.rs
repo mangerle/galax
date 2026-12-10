@@ -1,8 +1,8 @@
 //! MCP 协议基础常量与纯工具函数。
 //!
 //! 本模块下沉 MCP 协议中不依赖运行时的纯常量/类型/字符串函数,
-//! 供 `galax-common`(配置层)与 `galax-mcp`(协议层)共享,使依赖方向归正为
-//! `galax-mcp -> galax-common`(原先 galax-common 反向依赖 galax-mcp)。
+//! 供 `galax-model`(配置契约层)与 `galax-mcp`(协议层)共享,使依赖方向归正为
+//! `galax-mcp -> galax-model`(原先公共层反向依赖 galax-mcp)。
 //! 端点识别逻辑(`match_endpoint` 等)仍保留在 `galax-mcp::protocol`。
 
 use serde::{Deserialize, Serialize};

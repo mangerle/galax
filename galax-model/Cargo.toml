@@ -1,0 +1,15 @@
+[package]
+name = "galax-model"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Galax 领域模型、配置契约与纯校验规则"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+regex = { workspace = true }

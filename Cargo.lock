@@ -1355,13 +1355,13 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
- "galax-common",
  "galax-config",
  "galax-console-server",
  "galax-control",
  "galax-core",
  "galax-discovery",
  "galax-lb",
+ "galax-model",
  "http",
  "log",
  "mimalloc",
@@ -1382,13 +1382,6 @@ dependencies = [
 [[package]]
 name = "galax-common"
 version = "0.7.0"
-dependencies = [
- "anyhow",
- "regex",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "galax-config"
@@ -1398,7 +1391,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "base64 0.22.1",
- "galax-common",
+ "galax-model",
  "log",
  "nacos-sdk",
  "notify",
@@ -1425,11 +1418,11 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.22.1",
- "galax-common",
  "galax-config",
  "galax-core",
  "galax-discovery",
  "galax-lb",
+ "galax-model",
  "galax-plugin",
  "galax-router",
  "http",
@@ -1461,11 +1454,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
- "galax-common",
  "galax-config",
  "galax-core",
  "galax-discovery",
  "galax-lb",
+ "galax-model",
  "log",
  "notify",
  "notify-debouncer-mini",
@@ -1489,6 +1482,7 @@ dependencies = [
  "galax-discovery",
  "galax-lb",
  "galax-mcp",
+ "galax-model",
  "galax-plugin",
  "galax-router",
  "http",
@@ -1516,7 +1510,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "futures",
- "galax-common",
+ "galax-model",
  "log",
  "nacos-sdk",
  "parking_lot 0.12.5",
@@ -1539,11 +1533,13 @@ dependencies = [
  "futures",
  "galax-common",
  "galax-discovery",
+ "galax-model",
  "log",
  "parking_lot 0.12.5",
  "pingora-http",
  "pingora-load-balancing",
  "prometheus",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
 ]
@@ -1557,6 +1553,7 @@ dependencies = [
  "bytes",
  "dashmap 6.2.1",
  "galax-common",
+ "galax-model",
  "http",
  "log",
  "parking_lot 0.12.5",
@@ -1573,6 +1570,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "galax-model"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "galax-plugin"
 version = "0.7.0"
 dependencies = [
@@ -1586,6 +1594,7 @@ dependencies = [
  "dashmap 6.2.1",
  "flate2",
  "galax-common",
+ "galax-model",
  "galax-plugin-api",
  "hmac",
  "http",
@@ -1617,7 +1626,7 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "bytes",
- "galax-common",
+ "galax-model",
  "http",
  "inventory",
  "jsonwebtoken",
@@ -1638,11 +1647,13 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "galax-common",
+ "galax-model",
  "log",
  "matchit 0.9.2",
  "regex",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

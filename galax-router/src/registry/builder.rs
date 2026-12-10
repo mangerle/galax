@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use matchit::Router as MatchitRouter;
 
-use galax_common::RouteDefinition;
+use galax_model::RouteDefinition;
 
+use crate::RouteRegistryError;
 use crate::route::{CompiledHostPattern, Route};
 
 use super::RouteEntry;
@@ -77,7 +78,7 @@ fn collect_route_bucket_targets(route: &Route) -> BucketTargets {
 }
 
 /// 校验并提取一条路由格式化后的路径模式列表。
-fn extract_formatted_patterns(route: &Route) -> anyhow::Result<Vec<String>> {
+fn extract_formatted_patterns(route: &Route) -> Result<Vec<String>, RouteRegistryError> {
     let mut formatted_patterns = Vec::new();
     if let Some(paths) = &route.predicates.path {
         for path_pattern in paths {
@@ -93,10 +94,9 @@ fn extract_formatted_patterns(route: &Route) -> anyhow::Result<Vec<String>> {
         }
     }
     if formatted_patterns.is_empty() {
-        anyhow::bail!(
-            "路由 [{}] 未配置 path 断言——至少需要指定一条路径模式",
-            route.id
-        );
+        return Err(RouteRegistryError::MissingPath {
+            route_id: route.id.clone(),
+        });
     }
     Ok(formatted_patterns)
 }
@@ -105,9 +105,9 @@ fn extract_formatted_patterns(route: &Route) -> anyhow::Result<Vec<String>> {
 pub(crate) fn build_registry_buckets<T, F>(
     definitions: Vec<RouteDefinition>,
     mut build_payload: F,
-) -> anyhow::Result<BuiltBuckets<T>>
+) -> Result<BuiltBuckets<T>, RouteRegistryError>
 where
-    F: FnMut(&Arc<Route>) -> anyhow::Result<T>,
+    F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut entries = HashMap::new();
     let mut route_targets = HashMap::with_capacity(definitions.len());
@@ -125,7 +125,10 @@ where
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let targets = collect_route_bucket_targets(&route);
         route_targets.insert(route_id.clone(), targets.clone());
-        let data = build_payload(&route)?;
+        let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
+            route_id: route.id.clone(),
+            source,
+        })?;
         let entry = Arc::new(RouteEntry { route, data });
 
         if targets.is_global {
@@ -193,9 +196,9 @@ pub(crate) struct IncrementalReindexParams<'a, T> {
 pub(crate) fn apply_incremental_bucket_changes<T, F>(
     params: IncrementalReindexParams<'_, T>,
     mut build_payload: F,
-) -> anyhow::Result<BuiltBuckets<T>>
+) -> Result<BuiltBuckets<T>, RouteRegistryError>
 where
-    F: FnMut(&Arc<Route>) -> anyhow::Result<T>,
+    F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
 {
     let IncrementalReindexParams {
         entries: base_entries,
@@ -233,7 +236,10 @@ where
         let route = Arc::new(Route::from(def));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let targets = collect_route_bucket_targets(&route);
-        let data = build_payload(&route)?;
+        let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
+            route_id: route.id.clone(),
+            source,
+        })?;
         let new_entry = Arc::new(RouteEntry { route, data });
         if let Some(old_targets) = route_targets.insert(new_entry.route.id.clone(), targets.clone())
         {

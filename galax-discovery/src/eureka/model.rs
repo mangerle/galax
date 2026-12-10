@@ -3,6 +3,7 @@ use std::fmt;
 
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use thiserror::Error;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct EurekaResponseRoot {
@@ -319,8 +320,34 @@ pub(crate) struct EurekaPort {
     pub(crate) enabled: Option<bool>,
 }
 
+/// Eureka 拉取与解析领域错误。
+#[derive(Debug, Error)]
+pub(crate) enum EurekaFetchError {
+    /// 未配置任何可请求的 Eureka 地址。
+    #[error("未配置任何 Eureka URL")]
+    NoUrls,
+    /// 单个 URL 的 HTTP 请求或响应读取失败。
+    #[error("请求 Eureka URL [{url}] 失败: {details}")]
+    Request { url: String, details: String },
+    /// Eureka 返回非成功状态码。
+    #[error("Eureka URL [{url}] 返回错误状态码: {status}")]
+    Status { url: String, status: u16 },
+    /// 响应体超过安全上限。
+    #[error("Eureka 响应体超过 {limit} 字节上限，已拒绝解析")]
+    BodyTooLarge { limit: usize },
+    /// 响应体不是合法 UTF-8。
+    #[error("Eureka 响应体不是合法 UTF-8: {details}")]
+    InvalidUtf8 { details: String },
+    /// JSON 反序列化失败。
+    #[error("解码 Eureka JSON 响应失败: {details}")]
+    Decode { details: String },
+    /// 所有配置 URL 均不可用。
+    #[error("所有 Eureka URL 均不可达: {details}")]
+    AllUnavailable { details: String },
+}
+
 pub(crate) type FetchAppsResult =
-    anyhow::Result<(Option<String>, HashMap<String, Vec<crate::ServiceInstance>>)>;
+    Result<(Option<String>, HashMap<String, Vec<crate::ServiceInstance>>), EurekaFetchError>;
 
 /// 实例内容指纹:instance_id/ip/port/weight + metadata 签名。
 pub(crate) type InstanceFingerprint<'a> = (&'a str, &'a str, u16, u32, Vec<(&'a str, &'a str)>);

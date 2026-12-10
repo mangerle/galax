@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use galax_common::{
+use galax_config::{ConfigStore, ConfigStoreResult, FileConfigStore};
+use galax_model::{
     CertificateConfig, DomainConfig, HealthCheckConfig, HealthCheckType, HttpsMode, LbPolicy,
     McpServiceConfig, OpenapiConfig, OpenapiLocation, PluginDefinition, Predicates,
     RouteDefinition, ServiceConfig, UpstreamProtocol,
 };
-use galax_config::{ConfigStore, ConfigStoreResult, FileConfigStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

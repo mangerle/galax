@@ -13,7 +13,7 @@ use super::path::rewrite_path;
 use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::engine::{LifecycleState, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
-use crate::metrics;
+use galax_common::url_util::{contains_encoded_path_traversal, normalize_path};
 
 /// 统一记录一次成功写出的网关短路响应。
 ///
@@ -23,10 +23,11 @@ pub(crate) fn record_short_circuit(ctx: &ProxyCtx, session: &Session, source: &s
     let route_id = ctx.route_id();
     let method = session.req_header().method.as_str();
     let status_str = metric_status_label(status);
-    metrics::PLUGIN_SHORT_CIRCUITS
+    ctx.metrics
+        .plugin_short_circuits
         .with_label_values(&[route_id, source, status_str])
         .inc();
-    record_request(route_id, method, status);
+    record_request(&ctx.metrics, route_id, method, status);
 }
 
 /// 记录插件触发的短路响应。
@@ -46,7 +47,7 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         ctx.plugin.request_start = Some(Instant::now());
-        metrics::ACTIVE_REQUESTS.inc();
+        ctx.metrics.active_requests.inc();
 
         // 1. 仅当请求头已携带跟踪 ID 时记录，否则延后至实际消费（日志/错误追踪）时惰性生成
         if let Some(req_id) = session
@@ -119,7 +120,14 @@ impl ProxyEngine {
         // 路径规范化防护 (SEC-1):
         // 遵循 RFC 3986 消除点段（/../、/./）与多重斜杠，防止路径遍历绕过路由匹配与鉴权插件。
         let raw_path = session.req_header().uri.path();
-        let normalized = galax_common::url_util::normalize_path(raw_path);
+        let normalized = normalize_path(raw_path);
+        if contains_encoded_path_traversal(normalized.as_ref()) {
+            log::warn!(
+                "请求路径包含编码路径穿越或编码分隔符，已按安全策略拒绝: {}",
+                raw_path
+            );
+            return self.respond_invalid_uri(session, ctx).await;
+        }
         if normalized.as_ref() != raw_path {
             let mut parts = session.req_header().uri.clone().into_parts();
             let new_pq_str =
@@ -203,7 +211,7 @@ impl ProxyEngine {
             None => {
                 let path = session.req_header().uri.path();
                 debug!("请求匹配失败 path: {}", path);
-                metrics::ROUTE_MATCH_FAILURES.inc();
+                ctx.metrics.route_match_failures.inc();
                 ctx.plugin.mark_short_circuit(
                     404,
                     Some("Router"),
@@ -274,7 +282,7 @@ impl ProxyEngine {
             return Ok(true);
         }
 
-        handler::select_handler(ctx)
+        ctx.route_executor()
             .post_request_filter(self, session, ctx)
             .await
     }
@@ -359,8 +367,9 @@ impl ProxyEngine {
             Some(plugin.name()),
             short_circuit.reason,
         );
-        let headers =
-            handler::select_handler(ctx).decorate_short_circuit_headers(short_circuit.headers);
+        let headers = ctx
+            .route_executor()
+            .decorate_short_circuit_headers(short_circuit.headers);
         respond_short_circuit(session, short_circuit.status, &short_circuit.body, headers).await?;
         record_plugin_short_circuit(ctx, session, plugin.as_ref(), short_circuit.status);
         Ok(true)
@@ -393,7 +402,7 @@ impl ProxyEngine {
         );
         let error_body =
             GatewayErrorResponse::new_json(None, "Internal Server Error", "网关内部插件执行失败");
-        let headers = handler::select_handler(ctx).decorate_short_circuit_headers(None);
+        let headers = ctx.route_executor().decorate_short_circuit_headers(None);
         respond_short_circuit(session, 500, &error_body, headers).await?;
         record_short_circuit(ctx, session, plugin.name(), 500);
         Ok(true)
@@ -406,7 +415,7 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         ctx.plugin.upstream_status = Some(upstream_response.status.as_u16());
-        handler::select_handler(ctx)
+        ctx.route_executor()
             .response_filter(session, upstream_response, ctx)
             .await
     }
@@ -418,7 +427,7 @@ impl ProxyEngine {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        handler::select_handler(ctx)
+        ctx.route_executor()
             .request_body_filter(session, body, end_of_stream, ctx)
             .await?;
         if end_of_stream {
@@ -434,7 +443,7 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         ctx.plugin.upstream_start.get_or_insert_with(Instant::now);
-        handler::select_handler(ctx)
+        ctx.route_executor()
             .upstream_request_filter(session, upstream_request, ctx)
             .await
     }
@@ -446,6 +455,7 @@ impl ProxyEngine {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<std::time::Duration>> {
-        handler::select_handler(ctx).response_body_filter(self, session, body, end_of_stream, ctx)
+        ctx.route_executor()
+            .response_body_filter(self, session, body, end_of_stream, ctx)
     }
 }

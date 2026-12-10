@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use galax_common::OpenapiLocation;
 use galax_mcp::openapi;
+use galax_model::OpenapiLocation;
 
 use super::Gateway;
 

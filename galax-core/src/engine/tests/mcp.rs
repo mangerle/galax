@@ -92,7 +92,7 @@ async fn test_service_change_refreshes_mcp_upstream_transport_snapshot() {
     )
     .expect("构造网关");
     gateway
-        .apply_dynamic(Arc::new(config.clone()))
+        .apply_dynamic(Arc::new(config.clone()), 0)
         .await
         .expect("应用初始配置");
     assert!(
@@ -119,6 +119,7 @@ async fn test_service_change_refreshes_mcp_upstream_transport_snapshot() {
             Arc::new(updated),
             ChangeMask::SERVICES,
             &DiscoveryDiff::default(),
+            0,
         )
         .await;
 

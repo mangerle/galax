@@ -37,7 +37,17 @@ impl ServiceLoadBalancer {
                 .get(&node.instance.instance_id)
                 .map(|s| s.as_ref());
             let backend = backends.get(&node.instance.instance_id);
-            if check_one_node(node, checker, state, backend, default_port, probe_timeout).await {
+            if check_one_node(
+                node,
+                checker,
+                state,
+                backend,
+                default_port,
+                probe_timeout,
+                &self.metrics,
+            )
+            .await
+            {
                 changed = true;
             }
         }
@@ -80,6 +90,7 @@ impl ServiceLoadBalancer {
                         backend_c.as_ref(),
                         default_port,
                         probe_timeout,
+                        &self.metrics,
                     )
                     .await
                 }
@@ -233,6 +244,7 @@ async fn check_one_node(
     prebuild_backend: Option<&Backend>,
     default_port: u16,
     probe_timeout: Duration,
+    metrics: &crate::metrics::LoadBalancerMetrics,
 ) -> bool {
     let port = node.instance.effective_port(default_port == 443);
     let backend = match prebuild_backend {
@@ -241,7 +253,7 @@ async fn check_one_node(
             if let Some(h) = state
                 && h.observe_health(false, checker.health_threshold(false))
             {
-                crate::metrics::HC_FAILURES.inc();
+                metrics.hc_failures.inc();
                 log::warn!(
                     "健康检查: 实例 [{}:{}] 地址格式错误,已标记不健康",
                     node.instance.ip,
@@ -268,10 +280,10 @@ async fn check_one_node(
                 node.instance.ip, port, node.instance.instance_id
             );
             if let Some(e) = errored {
-                crate::metrics::HC_FAILURES.inc();
+                metrics.hc_failures.inc();
                 log::warn!("健康检查: 实例 [{}] 变更状态为不健康: {}", summary, e);
             } else if was_known_unhealthy {
-                crate::metrics::HC_RECOVERIES.inc();
+                metrics.hc_recoveries.inc();
                 log::info!("健康检查: 实例 [{}] 恢复健康", summary);
             } else {
                 log::info!("健康检查: 实例 [{}] 首次探明健康", summary);

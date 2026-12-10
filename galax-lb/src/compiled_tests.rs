@@ -1,5 +1,5 @@
 use super::*;
-use galax_common::ServiceInstance;
+use galax_model::ServiceInstance;
 use std::collections::HashMap;
 
 fn make_node(id: &str, weight: u32, active: usize) -> Arc<LbNode> {

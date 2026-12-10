@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// 插件配置定义，代表网关插件结构化参数。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PluginDefinition {
     /// 插件名称，例如 "StripPrefix"
     pub name: String,

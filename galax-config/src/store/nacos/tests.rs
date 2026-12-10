@@ -1,5 +1,5 @@
 use super::*;
-use galax_common::{Predicates, RouteDefinition, RuntimeConfig};
+use galax_model::{Predicates, RouteDefinition, RuntimeConfig};
 
 /// 纯单元测试(不连网):模拟 modify_all 的序列化路径
 /// (闭包修改 → validate → serde_yaml::to_string → parse_dynamic_config),

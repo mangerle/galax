@@ -6,7 +6,7 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
 use crate::ProxyCtx;
-use crate::engine::{CompiledRoute, GatewayState};
+use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
 use galax_router::{RouteEntry, UpstreamTarget};
 
 use super::filter::{record_plugin_short_circuit, record_short_circuit};
@@ -15,7 +15,6 @@ use super::proxy_err;
 use crate::engine::ProxyEngine;
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::mcp::{self, McpProtocolAdapter};
-use crate::metrics;
 
 /// 上游代理失败时的错误信息载体（收敛多参列表）。
 pub(crate) struct ProxyErrorInfo<'a> {
@@ -23,27 +22,6 @@ pub(crate) struct ProxyErrorInfo<'a> {
     pub err_code: &'a str,
     pub err_msg: &'a str,
     pub responded: bool,
-}
-
-/// 上游协议静态枚举分派器：取代 `#[async_trait] dyn UpstreamHandler`，
-/// 消除每次请求阶段切换的 `Box<dyn Future>` 堆分配与虚表分派开销。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RouteProtocolHandler {
-    Http,
-    Mcp,
-}
-
-/// 根据当前请求上下文选择对应的上游协议策略处理器。
-#[inline]
-pub(crate) fn select_handler(ctx: &ProxyCtx) -> RouteProtocolHandler {
-    if ctx
-        .route()
-        .is_some_and(|r| matches!(r.target, UpstreamTarget::Mcp))
-    {
-        RouteProtocolHandler::Mcp
-    } else {
-        RouteProtocolHandler::Http
-    }
 }
 
 /// 注入 DNS 发现源的真实域名 Host 头。
@@ -55,7 +33,7 @@ fn apply_dns_host_header(upstream_request: &mut RequestHeader, ctx: &ProxyCtx) {
     }
 }
 
-impl RouteProtocolHandler {
+impl RouteExecutor {
     /// 挑选并构建上游节点 [`HttpPeer`]。
     pub(crate) async fn upstream_peer(
         self,
@@ -140,7 +118,7 @@ impl RouteProtocolHandler {
                     && ctx.plugin.upstream_status == Some(101)
                     && !ctx.plugin.has_incremented_ws_active
                 {
-                    metrics::WS_ACTIVE_CONNECTIONS.inc();
+                    ctx.metrics.ws_active_connections.inc();
                     ctx.plugin.has_incremented_ws_active = true;
                 }
             }
@@ -440,7 +418,7 @@ impl RouteProtocolHandler {
 
 /// 当常规路由未命中且存在 MCP 端点匹配时，回退至内置 MCP 聚合路由。
 pub(crate) fn match_mcp_fallback_route(
-    state: &GatewayState,
+    state: &GatewayGeneration,
     req_path: &str,
 ) -> Option<std::sync::Arc<RouteEntry<CompiledRoute>>> {
     if state.mcp.registry().is_empty() {

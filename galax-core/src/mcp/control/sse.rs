@@ -52,6 +52,7 @@ impl McpControlPlane {
             session_id.clone(),
             generation,
             reused,
+            ctx.metrics.clone(),
         );
 
         // 长连接标记:SSE GET 生命周期最长 30 分钟,logging 阶段据此跳过
@@ -92,7 +93,7 @@ impl McpControlPlane {
         // REQUESTS 计数,不补记则连接建立完全不可见——监控双重盲区)。
         // 重连复用不重复计数:同一会话断线重连不应被计为两笔新连接。
         if !reused {
-            record_request(ctx.route_id(), "GET", 200);
+            record_request(&ctx.metrics, ctx.route_id(), "GET", 200);
         }
 
         let ping_interval = Duration::from_secs(15);
@@ -147,7 +148,7 @@ impl McpControlPlane {
 
     /// SSE POST 处理
     pub(super) async fn handle_sse_post(
-        _gateway: &crate::ProxyEngine,
+        gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
         mcp_registry: &McpRegistry,
@@ -185,7 +186,8 @@ impl McpControlPlane {
         }
 
         let (request, mut state) =
-            match Self::read_jsonrpc(session, ctx, service_name, Some(sid.clone())).await? {
+            match Self::read_jsonrpc(gateway, session, ctx, service_name, Some(sid.clone())).await?
+            {
                 Some(v) => v,
                 None => return Ok(true),
             };
@@ -200,7 +202,10 @@ impl McpControlPlane {
             state.service_name.as_deref().unwrap_or("aggregate"),
         );
         let method_label = metric_method_label(&request.method);
-        crate::metrics::MCP_REQUESTS
+        gateway
+            .resources
+            .metrics
+            .mcp_requests
             .with_label_values(&[&svc_label, &method_label, "sse"])
             .inc();
 

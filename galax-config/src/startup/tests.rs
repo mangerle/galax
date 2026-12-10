@@ -1,5 +1,5 @@
 use super::*;
-use galax_common::{DiscoveryConfig, TimeoutConfig};
+use galax_model::{DiscoveryConfig, TimeoutConfig};
 use std::collections::HashMap;
 
 fn cfg_with_port(port: u16) -> GatewayConfig {
@@ -53,6 +53,38 @@ fn test_validate_rejects_zero_port() {
 fn test_validate_accepts_nonzero_port() {
     let cfg = cfg_with_port(8000);
     assert!(cfg.validate().is_ok(), "非零端口应通过校验");
+}
+
+#[test]
+fn test_gateway_config_rejects_unknown_top_level_field() {
+    let mut value = serde_yaml::to_value(cfg_with_port(8000)).expect("测试配置应可序列化");
+    let mapping = value.as_mapping_mut().expect("配置序列化后应为映射");
+    mapping.insert(
+        serde_yaml::Value::String("observabilty".to_string()),
+        serde_yaml::Value::Bool(true),
+    );
+
+    let err = serde_yaml::from_value::<GatewayConfig>(value)
+        .expect_err("顶层配置字段拼写错误必须显式失败");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "错误信息应指出未知字段，实际: {err}"
+    );
+}
+
+#[test]
+fn test_dynamic_config_spec_rejects_unknown_variant_field() {
+    let yaml = r#"
+type: File
+path: dynamic.yaml
+pathh: another.yaml
+"#;
+    let err = serde_yaml::from_str::<DynamicConfigSpec>(yaml)
+        .expect_err("动态配置源字段拼写错误必须显式失败");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "错误信息应指出未知字段，实际: {err}"
+    );
 }
 
 #[test]

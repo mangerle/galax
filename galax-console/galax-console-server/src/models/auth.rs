@@ -1,4 +1,4 @@
-use galax_common::{UserDefinition, UserRole};
+use galax_model::{UserDefinition, UserRole};
 use serde::{Deserialize, Serialize};
 
 /// 登录请求,与前端登录表单字段对齐。

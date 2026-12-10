@@ -25,8 +25,10 @@ pub use startup::{
     DynamicConfigSpec, FileLogConfig, GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation,
     ObservabilityConfig, TimestampConfig, TlsConfig,
 };
+pub use store::FileConfigStore;
+pub use store::MysqlConfigStore;
+pub use store::NacosConfigStore;
 pub use store::{
     CachedConfigStore, ChangeMask, ConfigModify, ConfigNotification, ConfigStore,
-    ConfigStoreResult, DiscoveryDiff, FileConfigStore, MysqlConfigStore, NacosConfigStore,
-    StoreError, diff_configs,
+    ConfigStoreResult, DiscoveryDiff, StoreError, diff_configs,
 };

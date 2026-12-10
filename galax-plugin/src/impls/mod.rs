@@ -59,7 +59,7 @@ pub use request_decompression::RequestDecompressionPlugin;
 pub use request_id::RequestIdPlugin;
 pub use request_transform::RequestTransformPlugin;
 pub use request_validator::RequestValidatorPlugin;
-pub use response_cache::ResponseCachePlugin;
+pub use response_cache::{ResponseCachePlugin, ResponseCachePool};
 pub use response_transform::ResponseTransformPlugin;
 pub use time_based_access::TimeBasedAccessPlugin;
 pub use traffic_mirror::TrafficMirrorPlugin;

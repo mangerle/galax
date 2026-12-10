@@ -1,57 +1,82 @@
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use prometheus::{IntCounter, IntGauge, register_int_counter, register_int_gauge};
+use prometheus::{
+    IntCounter, IntGauge, Registry, register_int_counter_with_registry,
+    register_int_gauge_with_registry,
+};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use galax_common::DynamicConfig;
+use galax_model::DynamicConfig;
 
 use super::contracts::{
-    ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, diff_configs,
+    ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError, diff_configs,
 };
 
-/// 配置仓库外部变更重载失败累计次数。
-static CONFIG_STORE_RELOAD_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
-    register_int_counter!(
-        "galax_config_store_reload_failures_total",
-        "配置仓库外部变更重载失败累计次数"
-    )
-    .expect("注册 galax_config_store_reload_failures_total 指标失败")
-});
+/// 单个配置仓库装饰器的指标集合。
+struct ConfigStoreMetrics {
+    registry: Registry,
+    reload_failures: IntCounter,
+    reload_retries: IntCounter,
+    consecutive_failures: IntGauge,
+    last_success_timestamp: IntGauge,
+}
 
-/// 配置仓库外部变更重试累计次数。
-static CONFIG_STORE_RELOAD_RETRIES: LazyLock<IntCounter> = LazyLock::new(|| {
-    register_int_counter!(
-        "galax_config_store_reload_retries_total",
-        "配置仓库外部变更重载重试累计次数"
-    )
-    .expect("注册 galax_config_store_reload_retries_total 指标失败")
-});
+impl ConfigStoreMetrics {
+    fn new() -> ConfigStoreResult<Self> {
+        let registry = Registry::new();
+        let reload_failures = register_int_counter_with_registry!(
+            "galax_config_store_reload_failures_total",
+            "配置仓库外部变更重载失败累计次数",
+            &registry
+        )
+        .map_err(|error| StoreError::Backend(format!("注册配置仓库指标失败: {error}")))?;
+        let reload_retries = register_int_counter_with_registry!(
+            "galax_config_store_reload_retries_total",
+            "配置仓库外部变更重载重试累计次数",
+            &registry
+        )
+        .map_err(|error| StoreError::Backend(format!("注册配置仓库指标失败: {error}")))?;
+        let consecutive_failures = register_int_gauge_with_registry!(
+            "galax_config_store_consecutive_failures",
+            "配置仓库当前连续重载失败次数",
+            &registry
+        )
+        .map_err(|error| StoreError::Backend(format!("注册配置仓库指标失败: {error}")))?;
+        let last_success_timestamp = register_int_gauge_with_registry!(
+            "galax_config_store_last_success_timestamp_seconds",
+            "配置仓库最近一次成功提交的 Unix 秒时间戳",
+            &registry
+        )
+        .map_err(|error| StoreError::Backend(format!("注册配置仓库指标失败: {error}")))?;
+        Ok(Self {
+            registry,
+            reload_failures,
+            reload_retries,
+            consecutive_failures,
+            last_success_timestamp,
+        })
+    }
 
-/// 配置仓库连续重载失败次数。
-static CONFIG_STORE_CONSECUTIVE_FAILURES: LazyLock<IntGauge> = LazyLock::new(|| {
-    register_int_gauge!(
-        "galax_config_store_consecutive_failures",
-        "配置仓库当前连续重载失败次数"
-    )
-    .expect("注册 galax_config_store_consecutive_failures 指标失败")
-});
+    fn record_failure(&self) {
+        self.reload_failures.inc();
+        self.consecutive_failures.inc();
+    }
 
-/// 配置仓库最近一次成功提交的 Unix 秒时间戳。
-static CONFIG_STORE_LAST_SUCCESS_TIMESTAMP: LazyLock<IntGauge> = LazyLock::new(|| {
-    register_int_gauge!(
-        "galax_config_store_last_success_timestamp_seconds",
-        "配置仓库最近一次成功提交的 Unix 秒时间戳"
-    )
-    .expect("注册 galax_config_store_last_success_timestamp_seconds 指标失败")
-});
+    fn record_success(&self) {
+        self.consecutive_failures.set(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or_default();
+        self.last_success_timestamp.set(now);
+    }
+}
 
 /// 尚未成功提交的外部变更。
 struct PendingReload {
@@ -61,20 +86,6 @@ struct PendingReload {
 
 fn next_retry_delay(current: Duration) -> Duration {
     (current * 2).min(Duration::from_secs(30))
-}
-
-fn record_reload_failure() {
-    CONFIG_STORE_RELOAD_FAILURES.inc();
-    CONFIG_STORE_CONSECUTIVE_FAILURES.inc();
-}
-
-fn record_reload_success() {
-    CONFIG_STORE_CONSECUTIVE_FAILURES.set(0);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
-    CONFIG_STORE_LAST_SUCCESS_TIMESTAMP.set(now);
 }
 
 /// 配置仓库权威快照装饰器。
@@ -98,6 +109,7 @@ pub struct CachedConfigStore {
     listener_task: Mutex<Option<JoinHandle<()>>>,
     last_backend_sequence: AtomicU64,
     revision: AtomicU64,
+    metrics: Arc<ConfigStoreMetrics>,
 }
 
 impl CachedConfigStore {
@@ -105,9 +117,10 @@ impl CachedConfigStore {
     ///
     /// # Errors
     /// 后端的首次订阅或初始配置加载失败时返回错误，避免控制面在无权威快照的情况下启动。
-    pub async fn new(backend: Arc<dyn ConfigStore>) -> Result<Arc<Self>> {
+    pub async fn new(backend: Arc<dyn ConfigStore>) -> ConfigStoreResult<Arc<Self>> {
         let mut backend_rx = backend.subscribe().await?;
         let initial = backend.load_config().await?;
+        let metrics = Arc::new(ConfigStoreMetrics::new()?);
         let (event_tx, _) = broadcast::channel(64);
         let store = Arc::new(Self {
             backend,
@@ -118,6 +131,7 @@ impl CachedConfigStore {
             listener_task: Mutex::new(None),
             last_backend_sequence: AtomicU64::new(0),
             revision: AtomicU64::new(0),
+            metrics,
         });
         store.start_listener(&mut backend_rx);
         Ok(store)
@@ -139,7 +153,7 @@ impl CachedConfigStore {
                 let received = tokio::select! {
                     _ = store.shutdown_token.cancelled() => break,
                     _ = tokio::time::sleep(retry_delay), if pending_reload.is_some() => {
-                        CONFIG_STORE_RELOAD_RETRIES.inc();
+                        store.metrics.reload_retries.inc();
                         let pending = pending_reload
                             .as_ref()
                             .and_then(|pending| pending.sequence);
@@ -149,7 +163,7 @@ impl CachedConfigStore {
                                 retry_delay = Duration::from_secs(1);
                             }
                             Err(e) => {
-                                record_reload_failure();
+                                store.metrics.record_failure();
                                 retry_delay = next_retry_delay(retry_delay);
                                 log::warn!(
                                     "配置仓库外部变更重试失败，继续保留旧快照并退避 [pending_sequence={:?}, next_retry={}s]: {:?}",
@@ -185,7 +199,7 @@ impl CachedConfigStore {
                                 retry_delay = Duration::from_secs(1);
                             }
                             Err(e) => {
-                                record_reload_failure();
+                                store.metrics.record_failure();
                                 retry_delay = next_retry_delay(Duration::from_secs(1));
                                 log::warn!(
                                     "配置后端外部变更重载失败，保留当前权威快照并进入重试 [sequence={}, next_retry={}s]: {:?}",
@@ -206,7 +220,7 @@ impl CachedConfigStore {
                                 retry_delay = Duration::from_secs(1);
                             }
                             Err(e) => {
-                                record_reload_failure();
+                                store.metrics.record_failure();
                                 retry_delay = next_retry_delay(Duration::from_secs(1));
                                 log::warn!(
                                     "配置后端落后恢复失败，保留当前权威快照并进入重试 [next_retry={}s]: {:?}",
@@ -234,7 +248,7 @@ impl CachedConfigStore {
             }
             None => self.reload_and_commit().await?,
         }
-        record_reload_success();
+        self.metrics.record_success();
         Ok(())
     }
 
@@ -297,6 +311,10 @@ impl Drop for CachedConfigStore {
 
 #[async_trait::async_trait]
 impl ConfigStore for CachedConfigStore {
+    fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily> {
+        self.metrics.registry.gather()
+    }
+
     async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
         Ok((*self.snapshot.load_full()).clone())
     }
@@ -318,6 +336,10 @@ impl ConfigStore for CachedConfigStore {
 
     fn snapshot(&self) -> Option<Arc<DynamicConfig>> {
         Some(self.snapshot.load_full())
+    }
+
+    fn current_sequence(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     fn shutdown(&self) {

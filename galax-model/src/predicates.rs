@@ -171,7 +171,7 @@ mod tests {
     /// 现在多余字段直接反序列化报错,把静默失效升级为显式失败。
     #[test]
     fn test_predicates_reject_unknown_fields() {
-        // 用 serde_json 测试(galax-common 不引入 serde_yaml 依赖,见 dynamic.rs 说明)
+        // 用 serde_json 测试(galax-model 不引入 serde_yaml 依赖,见 dynamic.rs 说明)
         let err = serde_json::from_str::<Predicates>(r#"{"Path": ["/user/**"]}"#)
             .expect_err("未知字段 Path(大写)必须报错,不能静默忽略");
         assert!(

@@ -15,6 +15,7 @@ pub use composite::CompositeDiscoveryClient;
 pub use dns_impl::{DnsDiscoveryClient, DnsDiscoveryParams};
 pub use error::{DiscoveryError, DiscoveryResult};
 pub use eureka::{EurekaDiscoveryClient, EurekaDiscoveryParams};
-pub use galax_common::ServiceInstance;
+pub use galax_model::ServiceInstance;
+pub use metrics::DiscoveryMetrics;
 pub use nacos_impl::{NacosDiscoveryClient, NacosDiscoveryParams, build_nacos_client_props};
 pub use static_impl::StaticDiscoveryClient;

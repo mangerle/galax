@@ -1,5 +1,6 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
+use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -151,6 +152,7 @@ pub struct WafLitePlugin {
     reject_status: u16,
     inspect_body: bool,
     body_limit: usize,
+    body_budget: BodyBudgetCell,
 }
 
 impl WafLitePlugin {
@@ -177,6 +179,7 @@ impl WafLitePlugin {
             reject_status: config.reject_status,
             inspect_body: config.inspect_body,
             body_limit: config.body_limit,
+            body_budget: BodyBudgetCell::default(),
         })
     }
 
@@ -305,6 +308,10 @@ impl GatewayPlugin for WafLitePlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
     }
 
+    fn attach_build_context(&self, context: &PluginBuildContext) {
+        self.body_budget.set(context.body_budget());
+    }
+
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
@@ -395,7 +402,10 @@ impl GatewayPlugin for WafLitePlugin {
 
                 if !is_binary {
                     let state = WafBodyState {
-                        collector: BodyBufferCollector::new(self.body_limit),
+                        collector: BodyBufferCollector::with_budget(
+                            self.body_limit,
+                            self.body_budget.get(),
+                        ),
                     };
                     ctx.set_state(state);
                 }

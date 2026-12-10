@@ -2,7 +2,7 @@
 
 > 状态：草案 v9（评审修订：写路径收敛为 modify_all 原子入口并删除 save_config、新增 update_route_with；数据面示例对齐现有 fail-fast 语义与「先 subscribe 后 load」顺序；MySQL 全量写/行级写竞态与事件顺序修复；文件原子写；broadcast 语义与 PartialEq 等表述修正；各节与现有代码对齐）
 > 日期：2026-07-20
-> 关联模块：galax-common、galax-config、galax-console、galax（数据面）
+> 关联模块：galax-model、galax-config、galax-console、galax（数据面）
 
 ### v9 修订摘要（相对 v8）
 
@@ -23,7 +23,7 @@
 
 ### 1.1 当前架构
 
-ConfigSource trait (galax-common/src/source.rs)：
+ConfigSource trait (galax-model/src/source.rs)：
 - load_config()  -> 全量拉取 DynamicConfig
 - watch()        -> 全量推送 watch::Receiver<DynamicConfig>
 - save_config()  -> 全量覆盖写回
@@ -367,8 +367,8 @@ pub trait ConfigStore: Send + Sync {
 - 所有 CRUD 方法提供默认实现（委托 modify_all），**默认实现即并发安全**：后端只要实现 load_config / modify_all / subscribe 即可；DB 后端可覆盖细粒度方法走行级路径提升效率。
 - update_route_with() 为路由嵌套修改提供原子入口，默认委托 modify_all，MySQL 覆盖为行锁实现。
 - 校验单层化：validate() 只在各后端 modify_all / 细粒度覆盖实现内部调用一次（闭包之后、落盘之前），默认 CRUD 不重复校验。
-- validate() 保留为 galax-common 中 DynamicConfig 的 inherent method，并返回纯类型 `ConfigValidationError`；`galax-config` 在持久化边界统一映射为 `StoreError::Validation`。`galax-common` 不依赖 tokio / async-trait / galax-mcp。
-- 实体级校验子集（id/uri 非空、MCP 保留字/下划线/OpenAPI 来源非空等不需要全量配置的规则）保留在 galax-common，供控制台与存储层复用；交叉校验（域名引用证书、base_path 冲突、upstream 存在性）在全量 `validate()` 中执行。
+- validate() 保留为 galax-model 中 DynamicConfig 的 inherent method，并返回纯类型 `ConfigValidationError`；`galax-config` 在持久化边界统一映射为 `StoreError::Validation`。`galax-model` 不依赖 tokio / async-trait / galax-mcp。
+- 实体级校验子集（id/uri 非空、MCP 保留字/下划线/OpenAPI 来源非空等不需要全量配置的规则）保留在 galax-model，供控制台与存储层复用；交叉校验（域名引用证书、base_path 冲突、upstream 存在性）在全量 `validate()` 中执行。
 - subscribe() 必填，不推送当前状态；消费方**先 subscribe 后 load_config**。
 - `modify_all_snapshot()` 返回写后共享快照，供 `CachedConfigStore` 立即提交；`modify_all()` 默认委托它并丢弃快照，保持控制台调用契约简单。
 
@@ -380,6 +380,9 @@ pub trait ConfigStore: Send + Sync {
 - `modify_all` 在后端写成功后持提交锁安装新快照，并立即广播与上一权威快照的真实差异；控制台与数据面共享同一 Arc 快照。
 - 外部变更通知只作为唤醒信号，监听任务重新读取后端最新内容后提交，晚到旧事件不会覆盖新状态。
 - 通知携带单调递增 `sequence`，重复或落后事件被丢弃；订阅落后时直接全量重载。
+- `ConfigStore::current_sequence()` 暴露当前权威内存快照的事件序号；控制面启动、Lagged 恢复和脏维度重试均使用该序号提交运行快照，数据面通过 `/health` 与 Prometheus 指标报告 `applied_config_sequence`。
+- 仅管理面用户变更不重建数据面路由或插件，但会推进已应用序号，避免多实例状态视图把权威配置已前进误判为实例未收敛。
+- 配置编译与远程 OpenAPI 预取在运行快照提交锁外执行；发现客户端网络构建在快照提交后由独立写锁串行回收，失败只登记 DISCOVERY 脏维度，不阻塞已提交配置生效。
 - 后端不再必须在广播前推进 `prev`；广播失败时保留旧 diff 基线，由下一次变更累积差异，根治永久漏维度。
 - 控制台不再维护 500ms TTL 与 SingleFlight 缓存，写后可见性由同一提交管线保证。
 
@@ -395,6 +398,7 @@ ConfigStore: Send + Sync（object-safe，可作为 Arc<dyn ConfigStore>）
 ├── modify_all_snapshot(闭包) // 写后返回共享快照（快照装饰器使用）
 ├── subscribe()              // 唯一通知通道（broadcast<ConfigNotification>，必填）
 ├── snapshot()               // 权威只读快照；裸后端默认 None，装饰器返回 Arc<DynamicConfig>
+├── current_sequence()       // 当前权威事件序号；用于多实例收敛观测与旧事件防回退
 └── shutdown()               // 停止监听/轮询任务
 ```
 
@@ -897,7 +901,7 @@ CREATE TABLE mcp_services (
 | 写串行化模型 | 全量写（modify_all）先 `SELECT ... FROM config_meta FOR UPDATE` 取全局行锁，再在**同一事务内读全量 → 闭包 → validate → 写回 → 版本自增 → 提交**，读到的一定是加锁后的最新状态，杜绝 v8「写入锁外旧快照」的丢失更新。行级 CRUD 依赖行自身排他锁，且其 `UPDATE config_meta` 同样隐式取该行排他锁，因此与 modify_all 天然互斥。**跨进程（多实例 Console 共享 MySQL）同样安全**——行锁由 MySQL 跨连接仲裁 |
 | version 列定位 | 写相关表（routes/services/mcp_services）及 config_meta 的 version 用于审计追踪，并为未来多实例乐观锁预留；**当前写入正确性不依赖 version 比对**（依赖上述行锁串行化），不要误读为已实现乐观锁 |
 | ON DELETE RESTRICT (domains.certificate_id) | 与 File 后端全量校验语义统一：有域名引用证书时拒绝删除（File 后端 validate 即此行为）。若用 SET NULL，删证书会把域名静默降级为无证书，两个后端语义分叉。Console 需先解绑域名再删证书；store 层将 FK 违例映射为友好错误 |
-| MySQL 行级 CRUD 的校验分层 | 实体级校验（id/uri 非空、MCP 保留字/下划线、OpenAPI 来源非空等无需全量配置的规则）由下沉到 galax-common 的校验子集函数（validate_route_entity / validate_mcp_entity）在 store 层调用；交叉校验（base_path 前缀冲突、upstream 须在 services 声明）行级无法完成，依赖 Console handler 前置检查，modify_all 全量路径有 validate() 兜底。残留风险见 §10 |
+| MySQL 行级 CRUD 的校验分层 | 实体级校验（id/uri 非空、MCP 保留字/下划线、OpenAPI 来源非空等无需全量配置的规则）由下沉到 galax-model 的校验子集函数（validate_route_entity / validate_mcp_entity）在 store 层调用；交叉校验（base_path 前缀冲突、upstream 须在 services 声明）行级无法完成，依赖 Console handler 前置检查，modify_all 全量路径有 validate() 兜底。残留风险见 §10 |
 | 事件广播机制 | 由 `subscribe()` 延迟启动后台 Poller 定时任务（支持随机 Jitter 抖动与超时保护），轮询 `config_meta.version`。检测到 `db_version != local_version` 时读取最新配置并广播 `ConfigEvent::FullReload`。写路径只负责写库与 `bump_version`，彻底解耦写与广播 |
 | rows_affected() 语义 | MySQL 连接不得启用 CLIENT_FOUND_ROWS 标志，否则 INSERT ... ON DUPLICATE KEY UPDATE 无实际变更时返回 1 而非 0，导致 is_new 误判。sqlx 默认不启用此标志，实现时确认连接参数。注：因 ON DUPLICATE KEY UPDATE 子句含 version = version + 1，更新分支总有字段变化，实际返回 1（INSERT）或 2（UPDATE） |
 | TINYINT(1) 代替 BOOLEAN | MySQL 5.7 的 BOOLEAN 是 TINYINT(1) 的别名，显式写更清晰 |
@@ -1074,13 +1078,13 @@ impl ConfigStore for MysqlConfigStore {
 | watch() 方法 | 删除（由 subscribe() 替代） | trait 定义及所有调用处 |
 | save_config() 方法 | 删除（写操作统一走 modify_all + CRUD，见 §3.1） | trait 定义及所有调用处 |
 | （新增）modify_all() / update_route_with() | 原子写入口 / 单路由原位修改 | galax-config/src/store/contracts |
-| DynamicConfigExt::validate() | DynamicConfig::validate()（inherent method），并拆出 validate_route_entity / validate_mcp_entity 等实体级校验子集函数供行级 CRUD 复用 | galax-config/src/dynamic.rs -> galax-common/src/config.rs |
+| DynamicConfigExt::validate() | DynamicConfig::validate()（inherent method），并拆出 validate_route_entity / validate_mcp_entity 等实体级校验子集函数供行级 CRUD 复用 | galax-config/src/dynamic.rs -> galax-model/src/config.rs |
 
 ### 8.2 迁移步骤
 
-1. 将 DynamicConfigExt::validate() 下沉为 galax-common 中 DynamicConfig 的 inherent method，并拆出实体级校验子集函数；galax-config 保留 trait 委托与 re-export
+1. 将 DynamicConfigExt::validate() 下沉为 galax-model 中 DynamicConfig 的 inherent method，并拆出实体级校验子集函数；galax-config 保留 trait 委托与 re-export
 2. 新建 galax-config/src/store/contracts，定义 ConfigEvent + ConfigModify/RouteModify 类型别名 + ConfigStore trait（load_config / modify_all / subscribe + CRUD 默认实现 + update_route_with，无 watch、无 save_config）
-3. 删除 galax-common/src/source.rs，更新 lib.rs 导出
+3. 删除 galax-model/src/source.rs，更新 lib.rs 导出
 4. FileConfigSource -> FileConfigStore，实现 ConfigStore：load_config + modify_all（Mutex 全程持锁 + write_atomic 原子落盘）+ subscribe + 构造时启动 watcher；CRUD 直接用 trait 默认实现
 5. NacosConfigSource -> NacosConfigStore，实现 ConfigStore：modify_all（本地写锁横跨 get→publish，Nacos 操作加 5s timeout）+ subscribe（收到推送后 diff 产事件）；CRUD 用默认实现
 6. 全局替换引用：ConfigSource -> ConfigStore，config_source -> config_store；删除所有 watch() / save_config() 调用
@@ -1094,7 +1098,7 @@ impl ConfigStore for MysqlConfigStore {
 
 | 阶段 | 内容 | 改动范围 |
 |------|------|----------|
-| P0 | validate() 下沉（含实体级校验子集拆分）+ 定义 ConfigEvent + ConfigStore trait（单 trait、单通知通道、modify_all 原子写入口） | galax-common/src/config.rs + galax-config/src/store/contracts（新增，替代 source.rs） |
+| P0 | validate() 下沉（含实体级校验子集拆分）+ 定义 ConfigEvent + ConfigStore trait（单 trait、单通知通道、modify_all 原子写入口） | galax-model/src/config.rs + galax-config/src/store/contracts（新增，替代 source.rs） |
 | P1 | File 后端实现（Mutex + modify_all + 临时文件原子写 + watcher diff + subscribe） | galax-config/src/store/file.rs |
 | P2 | Nacos 后端重命名 + 适配（modify_all 全程持锁 + 5s timeout + subscribe） | galax-config/src/store/nacos.rs |
 | P3 | 全局重命名 ConfigSource -> ConfigStore，删除 watch() 与 save_config() | 所有引用处 |
@@ -1102,7 +1106,7 @@ impl ConfigStore for MysqlConfigStore {
 | P5 | Console 迁移到 CRUD / update_route_with / modify_all | galax-console-server/src/handlers.rs、service.rs |
 | P6 | 数据面增量重建 apply_config_events（已实现，见 §5.2） | galax-core/src/engine.rs |
 | P7（可选） | MySQL 后端（行级 CRUD + config_meta 行锁 + event_order 顺序锁） | 新增 galax-config/src/source/mysql.rs |
-| P8（可选） | 基于 version 的多实例乐观锁、其他后端（PostgreSQL/etcd）、MCP 全局配置 CRUD | galax-common/src/config.rs、galax-config |
+| P8（可选） | 基于 version 的多实例乐观锁、其他后端（PostgreSQL/etcd）、MCP 全局配置 CRUD | galax-model/src/config.rs、galax-config |
 
 ---
 
@@ -1122,7 +1126,7 @@ impl ConfigStore for MysqlConfigStore {
 - MCP 行级校验残留风险：MySQL 行级 CRUD 只跑实体级校验子集；交叉校验（base_path 冲突、upstream 须在 services 声明）依赖 Console handler 前置检查，modify_all 全量路径有 validate() 兜底。直连 DB 的写入可绕过这些约束，非法 MCP 配置将推迟到运行期暴露——部署上禁止绕过 store 直改配置库。
 - 后端删证书语义统一：domains.certificate_id 外键改为 ON DELETE RESTRICT，与 File 后端 validate「有域名引用则拒删」一致；Console 删证书返回 FK 违例时提示先解绑域名。
 - 重命名风险：全局替换涉及多处引用，需一次性完成避免编译中断。
-- validate() 边界：galax-common 仅保留纯类型 `ConfigValidationError`，不依赖 tokio / async-trait；galax-config 在持久化边界映射为 `StoreError::Validation`。parse_yaml 依赖 serde_yaml，保留在 galax-config。
+- validate() 边界：galax-model 仅保留纯类型 `ConfigValidationError`，不依赖 tokio / async-trait；galax-config 在持久化边界映射为 `StoreError::Validation`。parse_yaml 依赖 serde_yaml，保留在 galax-config。
 - MySQL delete 幂等：delete 操作对不存在的记录返回 Ok 但不发事件（检查 rows_affected），与 File 后端 diff 行为一致。
 
 ---

@@ -1,5 +1,5 @@
 use super::route::*;
-use galax_common::{HeaderMatch, RegexSpec, RouteDefinition};
+use galax_model::{HeaderMatch, RegexSpec, RouteDefinition};
 use validator::Validate;
 
 fn make_valid_route() -> FrontendRoute {

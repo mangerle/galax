@@ -6,7 +6,6 @@ use galax_router::UpstreamTarget;
 use super::handler;
 use super::metrics_labels::{metric_method_label, record_request};
 use crate::engine::ProxyEngine;
-use crate::metrics;
 
 impl ProxyEngine {
     pub(crate) async fn handle_logging(
@@ -17,10 +16,10 @@ impl ProxyEngine {
     ) {
         ctx.release_target_instance();
         if ctx.plugin.request_start.is_some() {
-            metrics::ACTIVE_REQUESTS.dec();
+            ctx.metrics.active_requests.dec();
         }
         if ctx.plugin.has_incremented_ws_active {
-            metrics::WS_ACTIVE_CONNECTIONS.dec();
+            ctx.metrics.ws_active_connections.dec();
         }
 
         {
@@ -33,7 +32,7 @@ impl ProxyEngine {
                 // 回退 502 而非 0:status=0 是无意义标签,污染监控面板,
                 // 502(Bad Gateway)是「上游无响应」最接近的语义。
                 let status = ctx.plugin.upstream_status.unwrap_or(502);
-                record_request(route, method, status);
+                record_request(&ctx.metrics, route, method, status);
             }
 
             // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
@@ -42,7 +41,8 @@ impl ProxyEngine {
                 if let Some(start) = ctx.plugin.request_start {
                     let elapsed = start.elapsed().as_secs_f64();
                     // method 标签同样降基数:扩展方法归并为 "other"(见 metric_method_label)
-                    metrics::REQUEST_DURATION
+                    ctx.metrics
+                        .request_duration
                         .with_label_values(&[route, metric_method_label(method)])
                         .observe(elapsed);
                 }
@@ -69,7 +69,7 @@ impl ProxyEngine {
         if !tracing::enabled!(target: "access", tracing::Level::INFO) {
             return;
         }
-        struct PeerDisplay<'a>(Option<&'a galax_common::ServiceInstance>);
+        struct PeerDisplay<'a>(Option<&'a galax_model::ServiceInstance>);
         impl std::fmt::Display for PeerDisplay<'_> {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 match self.0 {
@@ -231,7 +231,8 @@ impl ProxyEngine {
                 504 => "upstream_timeout",
                 _ => "internal_error",
             };
-            metrics::UPSTREAM_ERRORS
+            ctx.metrics
+                .upstream_errors
                 .with_label_values(&[ctx.route_id(), error_type])
                 .inc();
             ctx.plugin.upstream_status = Some(status_code);
@@ -420,7 +421,7 @@ impl ProxyEngine {
         err_msg: &str,
         responded: bool,
     ) -> pingora::Result<()> {
-        handler::select_handler(ctx)
+        ctx.route_executor()
             .respond_proxy_error(
                 self,
                 session,

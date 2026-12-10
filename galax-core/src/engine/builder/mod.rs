@@ -4,21 +4,21 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
-use galax_common::{RuntimeConfig, ServiceName};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
+use galax_model::{RuntimeConfig, ServiceName};
 use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
 use galax_router::{
     PluginDefinition, Predicates, RouteDefinition, RouteEntry, RouteRegistry, UpstreamTarget,
 };
 
-use super::{CompiledDirectTarget, CompiledRoute, MCP_ROUTE_ID};
+use super::{CompiledDirectTarget, CompiledRoute, MCP_ROUTE_ID, RouteExecutor};
 use crate::proxy::proxy_err;
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 
 mod state;
 
 pub(crate) use state::{
-    SelectiveRebuildParams, rebuild_state_with_timeouts, try_build_state,
+    FullBuildParams, SelectiveRebuildParams, rebuild_state_with_timeouts, try_build_state,
     try_rebuild_state_selective,
 };
 
@@ -228,6 +228,10 @@ pub(crate) fn resolve_compiled_lb(
 /// 构建编译期固化路由注册表 [`RouteRegistry<CompiledRoute>`]：
 /// 在控制面构建阶段直接把每条路由对应的预分桶插件流水线、预计算超时策略与 LB 句柄挂到路由节点，
 /// 彻底消除数据面热路径的二次查表与超时重算。
+///
+/// `recompile_all_payloads` 用于服务级超时等会影响路由执行载荷、但不改变路由匹配定义的配置变更。
+/// 当前实现会重新编译全部显式路由载荷；牺牲一次重建性能换取配置语义一致性，后续可拆分为
+/// 独立的执行策略快照以降低十万级路由下的重建成本。
 pub(crate) fn build_compiled_route_registry(
     base: &RuntimeConfig,
     instance_cache: &PluginInstanceCache,
@@ -235,11 +239,15 @@ pub(crate) fn build_compiled_route_registry(
     lb_registry: &LoadBalancerRegistry,
     prev: Option<&RouteRegistry<CompiledRoute>>,
     global_plugins_unchanged: bool,
+    recompile_all_payloads: bool,
 ) -> Result<RouteRegistry<CompiledRoute>> {
     let explicit_routes = collect_explicit_routes(base);
     let mut global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>> = None;
 
-    let build_compiled = |route: &Arc<galax_router::Route>| -> Result<CompiledRoute> {
+    let build_compiled = |route: &Arc<galax_router::Route>| -> Result<
+        CompiledRoute,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
         let plugins = if global_plugins_unchanged
             && let Some(prev_reg) = prev
             && let Some(old_entry) = prev_reg.entries().get(&route.id)
@@ -274,6 +282,7 @@ pub(crate) fn build_compiled_route_registry(
 
         let peer_policy = PrecomputedPeerPolicy::from_route(route, &base.services, global_timeouts);
         Ok(CompiledRoute {
+            executor: RouteExecutor::for_target(&route.target),
             plugins,
             peer_policy,
             lb: resolve_compiled_lb(route, lb_registry),
@@ -287,16 +296,18 @@ pub(crate) fn build_compiled_route_registry(
         let mut upserts = Vec::new();
         for def in explicit_routes {
             new_ids.insert(def.id.clone());
-            let unchanged = prev_reg.entries().get(&def.id).is_some_and(|old| {
-                let r = &old.route;
-                r.uri == def.uri
-                    && r.order == def.order
-                    && r.predicates == def.predicates
-                    && r.plugins == def.plugins
-                    && r.strip_prefix == def.strip_prefix
-                    && r.strip_index == def.strip_index
-                    && r.timeout == def.timeout
-            });
+            // 服务级超时会被预计算进 CompiledRoute，路由定义本身不变时也必须重编译载荷。
+            let unchanged = !recompile_all_payloads
+                && prev_reg.entries().get(&def.id).is_some_and(|old| {
+                    let r = &old.route;
+                    r.uri == def.uri
+                        && r.order == def.order
+                        && r.predicates == def.predicates
+                        && r.plugins == def.plugins
+                        && r.strip_prefix == def.strip_prefix
+                        && r.strip_index == def.strip_index
+                        && r.timeout == def.timeout
+                });
             if !unchanged {
                 upserts.push(def);
             }
@@ -307,10 +318,12 @@ pub(crate) fn build_compiled_route_registry(
             .filter(|id| !new_ids.contains(*id))
             .cloned()
             .collect();
-        return prev_reg.apply_route_changes_with(upserts, &removals, build_compiled);
+        return prev_reg
+            .apply_route_changes_with(upserts, &removals, build_compiled)
+            .context("增量重建路由注册表失败");
     }
 
-    RouteRegistry::with_payload(explicit_routes, build_compiled)
+    RouteRegistry::with_payload(explicit_routes, build_compiled).context("构建路由注册表失败")
 }
 
 /// 收集显式路由（base.routes + MCP 路由），不再混入自动发现兜底路由。
@@ -393,6 +406,7 @@ pub(crate) fn build_dynamic_routes(
             Arc::new(RouteEntry {
                 route: route.clone(),
                 data: CompiledRoute {
+                    executor: RouteExecutor::Http,
                     plugins: global_plugin_chain.clone(),
                     peer_policy,
                     lb,

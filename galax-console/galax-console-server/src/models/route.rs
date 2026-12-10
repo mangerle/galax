@@ -1,7 +1,7 @@
-use galax_common::{
+use galax_config::UpstreamProtocol;
+use galax_model::{
     HeaderMatch, Predicates, RegexSpec, RouteDefinition, TimeoutConfig, UpstreamTarget,
 };
-use galax_config::UpstreamProtocol;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

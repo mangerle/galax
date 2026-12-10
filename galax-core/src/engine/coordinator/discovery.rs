@@ -1,27 +1,33 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use galax_common::{RuntimeConfig, ServiceName};
 use galax_config::DiscoveryDiff;
-use galax_discovery::build_discovery_client_from_config;
+use galax_discovery::{DiscoveryError, build_discovery_client_from_config};
+use galax_model::{RuntimeConfig, ServiceName};
 
 use super::{Gateway, build_dynamic_routes, collect_active_lb_services};
 
+/// 动态路由锁外编译最大重试次数。
+const MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS: usize = 3;
+
 impl Gateway {
-    /// 锁外调用方使用的发现源同步入口：固定按 state -> discovery 锁顺序串行化。
+    /// 锁外调用方使用的发现源同步入口。
+    ///
+    /// 运行快照先独立提交，发现客户端同步仅由 `discovery_write_lock` 串行化；网络构建
+    /// 失败时通过待重试脏维度收敛，不阻塞配置快照提交。
     pub async fn sync_discovery_sources_safe(&self) -> bool {
-        let _state_guard = self.control.state_mutex.lock().await;
         let config = self.engine.state.load_full().base_config.clone();
         self.sync_discovery_sources(&config).await
     }
 
     /// 把运行时配置的发现源全量同步到 Composite。
     ///
-    /// 调用方必须持有 `state_mutex`；本方法再获取 `discovery_write_lock`，与增量
-    /// 发现源批次共用同一串行域，旧批次无法删除新批次刚加入的源。
+    /// 本方法只获取 `discovery_write_lock`，不得在持有 `state_mutex` 时调用；与增量
+    /// 发现源批次共用同一串行域，旧批次无法删除新批次刚加入的源，同时避免网络构建
+    /// 阻塞数据面运行快照提交。
     pub(super) async fn sync_discovery_sources(&self, config: &RuntimeConfig) -> bool {
         let _discovery_guard = self.control.discovery_write_lock.lock().await;
-        let composite = &self.control.discovery;
+        let composite = self.engine.discovery_client_handle();
         {
             let last = self.control.last_synced_discovery.lock();
             if last
@@ -61,10 +67,17 @@ impl Gateway {
                     let id = source.id().to_string();
                     tokio::select! {
                         result = build_discovery_client_from_config(&source) => (id, result),
-                        _ = shutdown.cancelled() => (
-                            id,
-                            Err(anyhow::anyhow!("收到停机信号，发现客户端构建已取消")),
-                        ),
+                        _ = shutdown.cancelled() => {
+                            let cancelled_id = id.clone();
+                            (
+                                id,
+                                Err(DiscoveryError::OperationFailed {
+                                    source_id: cancelled_id,
+                                    operation: "构造服务发现客户端".to_string(),
+                                    details: "收到停机信号，客户端构建已取消".to_string(),
+                                }),
+                            )
+                        },
                     }
                 });
             }
@@ -104,7 +117,7 @@ impl Gateway {
     /// 应用发现源增删事件，返回本轮是否全部成功。
     pub(super) async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) -> bool {
         let _discovery_guard = self.control.discovery_write_lock.lock().await;
-        let composite = self.control.discovery.clone();
+        let composite = self.engine.discovery_client_handle();
         let current_config = self.engine.state.load_full().base_config.clone();
         let mut any_failed = false;
 
@@ -131,11 +144,18 @@ impl Gateway {
                 join_set.spawn(async move {
                     tokio::select! {
                         result = build_discovery_client_from_config(&source) => (id, source, result),
-                        _ = child_shutdown.cancelled() => (
-                            id,
-                            source,
-                            Err(anyhow::anyhow!("收到停机信号，发现客户端构建已取消")),
-                        ),
+                        _ = child_shutdown.cancelled() => {
+                            let cancelled_id = id.clone();
+                            (
+                                id,
+                                source,
+                                Err(DiscoveryError::OperationFailed {
+                                    source_id: cancelled_id,
+                                    operation: "构造服务发现客户端".to_string(),
+                                    details: "收到停机信号，客户端构建已取消".to_string(),
+                                }),
+                            )
+                        },
                     }
                 });
             }
@@ -195,52 +215,66 @@ impl Gateway {
 
     /// 全量替换服务发现衍生的服务名集合。
     pub async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
-        let _guard = self.control.state_mutex.lock().await;
-        let valid_services = validate_discovered_services(services);
-        let prev = self.engine.state.load_full();
-        let base = prev.base_config.clone();
-        let base_routes_count = base.routes.len();
-        let global_timeouts = prev.global_timeouts.clone();
-        let global_plugin_chain = prev.global_plugin_chain.clone();
-        let lb_registry = self.engine.lb_registry.clone();
-        let build_result = tokio::task::spawn_blocking(move || {
-            let dynamic_routes = build_dynamic_routes(
-                &base,
-                &valid_services,
-                &global_plugin_chain,
-                &global_timeouts,
-                &lb_registry,
-            );
-            (valid_services, dynamic_routes)
-        })
-        .await;
-        let (valid_services, dynamic_routes) = match build_result {
-            Ok(result) => result,
-            Err(error) => {
-                let error = anyhow::anyhow!("服务发现动态路由重建任务 join 失败: {error}");
-                self.handle_rebuild_failure("服务发现路由", &error);
-                return false;
+        let valid_services = Arc::new(validate_discovered_services(services));
+        for _ in 0..MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS {
+            let prev = self.engine.state.load_full();
+            let base = prev.base_config.clone();
+            let base_routes_count = base.routes.len();
+            let global_timeouts = prev.global_timeouts.clone();
+            let global_plugin_chain = prev.global_plugin_chain.clone();
+            let lb_registry = prev.runtime.lb_registry.clone();
+            let services_for_build = valid_services.clone();
+            let compile_base = prev.clone();
+            let build_result = tokio::task::spawn_blocking(move || {
+                build_dynamic_routes(
+                    &base,
+                    &services_for_build,
+                    &global_plugin_chain,
+                    &global_timeouts,
+                    &lb_registry,
+                )
+            })
+            .await;
+            let dynamic_routes = match build_result {
+                Ok(routes) => routes,
+                Err(error) => {
+                    let error = anyhow::anyhow!("服务发现动态路由重建任务 join 失败: {error}");
+                    self.handle_rebuild_failure("服务发现路由", &error);
+                    return false;
+                }
+            };
+
+            let _guard = self.control.state_mutex.lock().await;
+            if !Arc::ptr_eq(&self.engine.state.load_full(), &compile_base) {
+                drop(_guard);
+                continue;
             }
-        };
-        let discovered_count = valid_services.len();
-        let mut next_state = (*prev).clone();
-        next_state.dynamic_routes = Arc::new(dynamic_routes);
-        let new_state = Arc::new(next_state);
-        let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
+            let discovered_count = valid_services.len();
+            let mut next_state = (*compile_base).clone();
+            next_state.generation_id = next_state.generation_id.saturating_add(1);
+            next_state.dynamic_routes = Arc::new(dynamic_routes);
+            let new_state = Arc::new(next_state);
+            let merged_count =
+                new_state.route_registry.route_count() + new_state.dynamic_routes.len();
 
-        self.control
-            .discovered_services
-            .store(Arc::new(valid_services));
-        self.engine.state.store(new_state.clone());
-        let active_services = collect_active_lb_services(
-            &new_state.route_registry,
-            &self.control.discovered_services.load(),
-        );
-        self.engine.lb_registry.gc_unused(&active_services);
+            self.control
+                .discovered_services
+                .store(valid_services.clone());
+            self.engine.state.store(new_state.clone());
+            let active_services = collect_active_lb_services(
+                &new_state.route_registry,
+                &self.control.discovered_services.load(),
+            );
+            self.engine.lb_registry().gc_unused(&active_services);
+            drop(_guard);
 
-        drop(_guard);
-        self.handle_rebuild_success(merged_count, base_routes_count, discovered_count);
-        true
+            self.handle_rebuild_success(merged_count, base_routes_count, discovered_count);
+            return true;
+        }
+
+        let error = anyhow::anyhow!("服务发现动态路由编译连续遇到并发状态变化");
+        self.handle_rebuild_failure("服务发现路由", &error);
+        false
     }
 }
 

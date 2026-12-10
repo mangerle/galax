@@ -9,6 +9,7 @@ pub(crate) use retry::*;
 pub(crate) use subscription::*;
 
 use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::metrics::DiscoveryMetrics;
 use crate::{DiscoveryError, DiscoveryResult};
 use arc_swap::ArcSwap;
 use futures::future::join_all;
@@ -31,6 +32,8 @@ type SubscriptionMap = HashMap<String, SubscriptionCell>;
 ///
 /// 通过 `watch` 通道聚合多源实例变更，消除回调函数重入、引用循环与 `retired` 双表状态机。
 pub struct CompositeDiscoveryClient {
+    /// 当前复合发现客户端的独立指标。
+    metrics: Arc<DiscoveryMetrics>,
     clients: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
     /// 串行化 `clients` 与 `subscriptions` 的同步状态变更，不跨 `.await` 持有。
     client_write_lock: Mutex<()>,
@@ -60,7 +63,16 @@ impl Drop for CompositeDiscoveryClient {
 impl CompositeDiscoveryClient {
     /// 构造复合服务发现客户端。
     pub fn new(clients: Vec<Arc<dyn DiscoveryClient>>) -> Self {
+        Self::with_metrics(clients, Arc::new(DiscoveryMetrics::default()))
+    }
+
+    /// 使用显式实例指标创建复合发现客户端。
+    pub fn with_metrics(
+        clients: Vec<Arc<dyn DiscoveryClient>>,
+        metrics: Arc<DiscoveryMetrics>,
+    ) -> Self {
         Self {
+            metrics,
             clients: Arc::new(ArcSwap::new(Arc::new(clients))),
             client_write_lock: Mutex::new(()),
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
@@ -68,6 +80,11 @@ impl CompositeDiscoveryClient {
             shutdown_token: CancellationToken::new(),
             service_change_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// 返回当前实例的服务发现指标快照。
+    pub fn metrics(&self) -> Arc<DiscoveryMetrics> {
+        self.metrics.clone()
     }
 
     /// 返回服务集合变更唤醒句柄，供控制面动态路由循环监听以消除盲目轮询延迟。
@@ -307,6 +324,7 @@ impl CompositeDiscoveryClient {
                 spawn_initial_fetch_retry(
                     &self.retry_tasks,
                     InitialFetchRetryParams {
+                        metrics: self.metrics.clone(),
                         client: client.clone(),
                         clients_ref: self.clients.clone(),
                         service_name: service_name.to_string(),
@@ -328,6 +346,7 @@ impl CompositeDiscoveryClient {
                 spawn_initial_fetch_retry(
                     &self.retry_tasks,
                     InitialFetchRetryParams {
+                        metrics: self.metrics.clone(),
                         client: client.clone(),
                         clients_ref: self.clients.clone(),
                         service_name: service_name.to_string(),
@@ -355,6 +374,7 @@ impl CompositeDiscoveryClient {
             service_name,
             entry.clone(),
             rx,
+            self.metrics.clone(),
         );
         entry.forwarders.lock().push((cid, handle));
         (true, true)
@@ -368,26 +388,29 @@ pub(crate) fn spawn_watch_forwarder_task(
     service_name: &str,
     entry: Arc<ServiceWatchEntry>,
     mut rx: watch::Receiver<InstanceSnapshot>,
+    metrics: Arc<DiscoveryMetrics>,
 ) -> tokio::task::JoinHandle<()> {
     let cid = client.client_id().to_string();
     let svc = service_name.to_string();
 
     tokio::spawn(async move {
-        crate::metrics::WATCH_CONNECTED
+        metrics
+            .watch_connected
             .with_label_values(&[&cid, &svc])
             .set(1);
 
         'watch: loop {
             let changed = tokio::select! {
                 _ = shutdown.cancelled() => {
-                    crate::metrics::WATCH_CONNECTED.with_label_values(&[&cid, &svc]).set(0);
+                    metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
                     break;
                 }
                 changed = rx.changed() => changed,
             };
 
             if changed.is_err() {
-                crate::metrics::WATCH_CONNECTED
+                metrics
+                    .watch_connected
                     .with_label_values(&[&cid, &svc])
                     .set(0);
                 if entry.cancelled.load(Ordering::Acquire)
@@ -404,7 +427,8 @@ pub(crate) fn spawn_watch_forwarder_task(
                 if entry.cancelled.load(Ordering::Acquire)
                     || !is_client_current(&clients_ref, &client)
                 {
-                    crate::metrics::WATCH_CONNECTED
+                    metrics
+                        .watch_connected
                         .with_label_values(&[&cid, &svc])
                         .set(0);
                     log::debug!(
@@ -423,20 +447,21 @@ pub(crate) fn spawn_watch_forwarder_task(
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => {
-                        crate::metrics::WATCH_CONNECTED.with_label_values(&[&cid, &svc]).set(0);
+                        metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
                         break 'watch;
                     }
                     _ = tokio::time::sleep(retry_delay) => {}
                 }
 
-                crate::metrics::WATCH_RECONNECTS.inc();
+                metrics.watch_reconnects.inc();
                 match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.watch_service(&svc)).await
                 {
                     Ok(Ok(mut new_rx)) => {
                         if entry.cancelled.load(Ordering::Acquire)
                             || !is_client_current(&clients_ref, &client)
                         {
-                            crate::metrics::WATCH_CONNECTED
+                            metrics
+                                .watch_connected
                                 .with_label_values(&[&cid, &svc])
                                 .set(0);
                             break 'watch;
@@ -444,7 +469,8 @@ pub(crate) fn spawn_watch_forwarder_task(
                         let snap = new_rx.borrow_and_update().clone();
                         entry.cache.lock().insert(cid.clone(), snap);
                         entry.publish();
-                        crate::metrics::WATCH_CONNECTED
+                        metrics
+                            .watch_connected
                             .with_label_values(&[&cid, &svc])
                             .set(1);
                         rx = new_rx;
@@ -452,7 +478,7 @@ pub(crate) fn spawn_watch_forwarder_task(
                         continue 'watch;
                     }
                     Ok(Err(e)) => {
-                        crate::metrics::WATCH_RECONNECT_FAILURES.inc();
+                        metrics.watch_reconnect_failures.inc();
                         log::warn!(
                             "服务发现客户端 [id={}] 的服务 [{}] watch 重连失败，{} 秒后重试: {:?}",
                             cid,
@@ -462,7 +488,7 @@ pub(crate) fn spawn_watch_forwarder_task(
                         );
                     }
                     Err(_) => {
-                        crate::metrics::WATCH_RECONNECT_FAILURES.inc();
+                        metrics.watch_reconnect_failures.inc();
                         log::warn!(
                             "服务发现客户端 [id={}] 的服务 [{}] watch 重连超时({:?})，{} 秒后重试",
                             cid,

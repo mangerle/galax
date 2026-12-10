@@ -1,11 +1,9 @@
-use anyhow::Result;
-
 use crate::client::{DiscoveryClient, InstanceSnapshot};
 use crate::hub::WatchHub;
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use galax_common::IpVersion;
+use galax_model::IpVersion;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -221,7 +219,7 @@ impl DnsDiscoveryClient {
         service_name: &str,
         port: Option<u16>,
         ip_version: IpVersion,
-    ) -> Result<Vec<ServiceInstance>> {
+    ) -> DiscoveryResult<Vec<ServiceInstance>> {
         // DNS lookup 需要端口参数,但 A 记录查询不依赖端口;用 0 即可
         let lookup_port = port.unwrap_or(0);
         let lookup = tokio::time::timeout(
@@ -229,8 +227,16 @@ impl DnsDiscoveryClient {
             tokio::net::lookup_host((domain, lookup_port)),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("DNS 解析超时(5s)"))?
-        .map_err(|e| anyhow::anyhow!("DNS 解析失败:{:?}", e))?;
+        .map_err(|_| DiscoveryError::OperationFailed {
+            source_id: service_name.to_string(),
+            operation: "DNS 解析".to_string(),
+            details: format!("域名 {domain} 解析超时(5s)"),
+        })?
+        .map_err(|error| DiscoveryError::OperationFailed {
+            source_id: service_name.to_string(),
+            operation: "DNS 解析".to_string(),
+            details: format!("域名 {domain} 解析失败: {error:?}"),
+        })?;
 
         let want_v4 = ip_version != IpVersion::Ipv6;
         let want_v6 = ip_version != IpVersion::Ipv4;

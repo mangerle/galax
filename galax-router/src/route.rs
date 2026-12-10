@@ -1,4 +1,4 @@
-use galax_common::{PluginDefinition, Predicates, RouteDefinition, TimeoutConfig, UpstreamTarget};
+use galax_model::{PluginDefinition, Predicates, RouteDefinition, TimeoutConfig, UpstreamTarget};
 use std::borrow::Cow;
 use std::net::Ipv6Addr;
 
@@ -102,9 +102,7 @@ impl CompiledHostPattern {
         match self {
             Self::Any => true,
             Self::Exact(pat) => pat.eq_ignore_ascii_case(normalized_host),
-            Self::WildcardSuffix(pat) => {
-                galax_common::matches_wildcard_suffix(pat, normalized_host)
-            }
+            Self::WildcardSuffix(pat) => galax_model::matches_wildcard_suffix(pat, normalized_host),
         }
     }
 }

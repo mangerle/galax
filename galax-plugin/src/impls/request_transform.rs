@@ -1,6 +1,7 @@
 use super::transform_ops::{TransformOp, apply_all_transforms};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
+use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -58,6 +59,7 @@ fn transform_json_bytes(raw: &[u8], operations: &[TransformOp]) -> Option<Vec<u8
 pub struct RequestTransformPlugin {
     operations: Arc<Vec<TransformOp>>,
     max_body_size: usize,
+    body_budget: BodyBudgetCell,
 }
 
 impl RequestTransformPlugin {
@@ -75,6 +77,7 @@ impl RequestTransformPlugin {
         Ok(Self {
             operations: Arc::new(config.operations),
             max_body_size: config.max_body_size,
+            body_budget: BodyBudgetCell::default(),
         })
     }
 }
@@ -82,6 +85,10 @@ impl RequestTransformPlugin {
 impl GatewayPlugin for RequestTransformPlugin {
     fn name(&self) -> &str {
         "RequestTransform"
+    }
+
+    fn attach_build_context(&self, context: &PluginBuildContext) {
+        self.body_budget.set(context.body_budget());
     }
 
     fn phases(&self) -> PluginPhases {
@@ -154,7 +161,7 @@ impl GatewayPlugin for RequestTransformPlugin {
         let _ = req_header_mut.remove_header(http::header::CONTENT_LENGTH.as_str());
 
         let state = RequestTransformState {
-            collector: BodyBufferCollector::new(self.max_body_size),
+            collector: BodyBufferCollector::with_budget(self.max_body_size, self.body_budget.get()),
         };
         ctx.set_state(state);
 

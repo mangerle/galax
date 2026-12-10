@@ -1,6 +1,6 @@
 use super::*;
 use crate::registry::path_util::{format_matchit_path, validate_wildcard_placement};
-use galax_common::{HeaderMatch, Predicates, RegexSpec, RouteDefinition};
+use galax_model::{HeaderMatch, Predicates, RegexSpec, RouteDefinition};
 use std::collections::HashMap;
 
 #[test]

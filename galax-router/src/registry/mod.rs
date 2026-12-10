@@ -11,8 +11,9 @@ pub use fallback::RouteChain;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use galax_common::RouteDefinition;
+use galax_model::RouteDefinition;
 
+use crate::RouteRegistryError;
 use crate::route::Route;
 use builder::{
     BucketTargets, HostBucket, IncrementalReindexParams, apply_incremental_bucket_changes,
@@ -42,7 +43,7 @@ pub struct RouteRegistry<T = ()> {
 
 impl RouteRegistry<()> {
     /// 根据一组路由定义构建无附加编译载荷的路由注册中心。
-    pub fn new(definitions: Vec<RouteDefinition>) -> anyhow::Result<Self> {
+    pub fn new(definitions: Vec<RouteDefinition>) -> Result<Self, RouteRegistryError> {
         Self::with_payload(definitions, |_| Ok(()))
     }
 
@@ -51,17 +52,17 @@ impl RouteRegistry<()> {
         &self,
         upserts: Vec<RouteDefinition>,
         removals: &[String],
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, RouteRegistryError> {
         self.apply_route_changes_with(upserts, removals, |_| Ok(()))
     }
 
     /// 新增或更新单条路由并返回局部重建后的新注册中心。
-    pub fn with_upserted_route(&self, def: RouteDefinition) -> anyhow::Result<Self> {
+    pub fn with_upserted_route(&self, def: RouteDefinition) -> Result<Self, RouteRegistryError> {
         self.apply_route_changes(vec![def], &[])
     }
 
     /// 移除指定路由并返回局部重建后的新注册中心。
-    pub fn with_removed_route(&self, route_id: &str) -> anyhow::Result<Self> {
+    pub fn with_removed_route(&self, route_id: &str) -> Result<Self, RouteRegistryError> {
         self.apply_route_changes(Vec::new(), &[route_id.to_string()])
     }
 }
@@ -71,9 +72,9 @@ impl<T> RouteRegistry<T> {
     pub fn with_payload<F>(
         definitions: Vec<RouteDefinition>,
         build_payload: F,
-    ) -> anyhow::Result<Self>
+    ) -> Result<Self, RouteRegistryError>
     where
-        F: FnMut(&Arc<Route>) -> anyhow::Result<T>,
+        F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
     {
         let built = build_registry_buckets(definitions, build_payload)?;
         Ok(Self {
@@ -91,9 +92,9 @@ impl<T> RouteRegistry<T> {
         upserts: Vec<RouteDefinition>,
         removals: &[String],
         build_payload: F,
-    ) -> anyhow::Result<Self>
+    ) -> Result<Self, RouteRegistryError>
     where
-        F: FnMut(&Arc<Route>) -> anyhow::Result<T>,
+        F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
     {
         let built = apply_incremental_bucket_changes(
             IncrementalReindexParams {

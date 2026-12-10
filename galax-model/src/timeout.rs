@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// TCP 保活探测机制配置模型。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TcpKeepaliveConfig {
     /// 上游 TCP Keepalive 空闲探测时间（秒）
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -16,6 +17,7 @@ pub struct TcpKeepaliveConfig {
 
 /// 超时与连接池保活配置。
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TimeoutConfig {
     /// 建立 TCP 连接超时（秒）
     #[serde(skip_serializing_if = "Option::is_none")]

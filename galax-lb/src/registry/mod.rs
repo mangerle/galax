@@ -5,21 +5,23 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use anyhow::Result;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use galax_common::{HealthCheckConfig, LbPolicy};
 use galax_discovery::DiscoveryClient;
+use galax_model::{HealthCheckConfig, LbPolicy};
 
+use crate::error::{LoadBalancerRegistryError, LoadBalancerRegistryResult};
+use crate::metrics::LoadBalancerMetrics;
 use crate::service_lb::ServiceLoadBalancer;
 
 /// 单服务的懒加载 cell:OnceCell 内保存 `Result<LB + watch 转发任务句柄>`,
 /// 构建失败时调用方移除 cell 使下次请求重试。
-type LoadBalancerCell = Arc<OnceCell<Result<(Arc<ServiceLoadBalancer>, JoinHandle<()>)>>>;
+type LoadBalancerCell =
+    Arc<OnceCell<LoadBalancerRegistryResult<(Arc<ServiceLoadBalancer>, JoinHandle<()>)>>>;
 
 /// 跨轮次健康检查全局最大并发探测服务数。
 const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
@@ -27,12 +29,16 @@ const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
 const WATCH_RECONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 任务退出时统一清理 watch 连接状态指标。
-struct WatchGaugeGuard(String);
+struct WatchGaugeGuard {
+    service: String,
+    metrics: Arc<LoadBalancerMetrics>,
+}
 
 impl Drop for WatchGaugeGuard {
     fn drop(&mut self) {
-        crate::metrics::WATCH_CONNECTED
-            .with_label_values(&[&self.0])
+        self.metrics
+            .watch_connected
+            .with_label_values(&[&self.service])
             .set(0);
     }
 }
@@ -43,6 +49,8 @@ impl Drop for WatchGaugeGuard {
 /// - 服务级 LB 策略保存在 [`ArcSwap`] 中，可通过 [`apply_policies`](Self::apply_policies)
 ///   在运行时热切换；策略变更会驱逐对应服务的旧 LB 实例，使新策略即时生效。
 pub struct LoadBalancerRegistry {
+    /// 当前实例独立的 Prometheus 指标。
+    metrics: Arc<LoadBalancerMetrics>,
     /// 服务发现客户端抽象,启动时由控制面注入(OnceCell 延迟)。
     discovery_client: OnceCell<Arc<dyn DiscoveryClient>>,
     /// 服务名 → 负载均衡策略 的映射。使用 [`ArcSwap`] 使得热路径读取无锁,
@@ -84,7 +92,16 @@ impl Default for LoadBalancerRegistry {
 
 impl LoadBalancerRegistry {
     pub fn new(service_policies: HashMap<String, LbPolicy>) -> Self {
+        Self::with_metrics(service_policies, Arc::new(LoadBalancerMetrics::default()))
+    }
+
+    /// 使用显式实例指标创建注册表。
+    pub fn with_metrics(
+        service_policies: HashMap<String, LbPolicy>,
+        metrics: Arc<LoadBalancerMetrics>,
+    ) -> Self {
         Self {
+            metrics,
             discovery_client: OnceCell::new(),
             service_policies: ArcSwap::new(Arc::new(service_policies)),
             health_check_configs: ArcSwap::new(Arc::new(HashMap::new())),
@@ -100,6 +117,11 @@ impl LoadBalancerRegistry {
     pub fn shutdown(&self) {
         self.shutdown.cancel();
         self.maintenance_tasks.lock().abort_all();
+    }
+
+    /// 返回当前实例的负载均衡指标快照。
+    pub fn metrics(&self) -> Arc<LoadBalancerMetrics> {
+        self.metrics.clone()
     }
 
     /// 热路径无锁查找已就绪的服务级负载均衡器（直接读取 `ready_cache`）。
@@ -141,7 +163,7 @@ impl LoadBalancerRegistry {
     pub async fn get_or_create_load_balancer(
         &self,
         service_name: &str,
-    ) -> Result<Arc<ServiceLoadBalancer>> {
+    ) -> LoadBalancerRegistryResult<Arc<ServiceLoadBalancer>> {
         // 热路径:DashMap 分片读 + OnceCell::get 无锁读,命中即返回。
         // Ref 在 and_then 闭包内完成 get+clone 即 drop,不跨 await 持有分片读锁。
         if let Some(lb) = self.cells.get(service_name).and_then(|entry| {
@@ -157,11 +179,8 @@ impl LoadBalancerRegistry {
         let discovery_client = self
             .discovery_client
             .get()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "discovery_client 尚未注入,无法懒加载服务 [{}] 的负载均衡器",
-                    service_name
-                )
+            .ok_or_else(|| LoadBalancerRegistryError::DiscoveryClientMissing {
+                service_name: service_name.to_string(),
             })?
             .clone();
 
@@ -214,9 +233,7 @@ impl LoadBalancerRegistry {
                 if is_current {
                     self.cells.remove(service_name);
                 }
-                Err(anyhow::anyhow!(
-                    "服务 [{service_name}] 负载均衡器懒加载失败: {e}"
-                ))
+                Err(e.clone())
             }
         }
     }
@@ -228,21 +245,20 @@ impl LoadBalancerRegistry {
         service_name: &str,
         discovery_client: Arc<dyn DiscoveryClient>,
         cell: &LoadBalancerCell,
-    ) -> Result<(Arc<ServiceLoadBalancer>, JoinHandle<()>)> {
+    ) -> LoadBalancerRegistryResult<(Arc<ServiceLoadBalancer>, JoinHandle<()>)> {
         log::info!(
             "首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...",
             service_name
         );
 
         // 1. 单次建立 watch 变更监听并直接提取初始快照（消除多余 get_instances 调用与窗口吞快照）
-        let mut rx = match discovery_client.watch_service(service_name).await {
-            Ok(rx) => rx,
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "为服务 [{service_name}] 建立实例变更 watch 失败: {e}"
-                ));
-            }
-        };
+        let mut rx = discovery_client
+            .watch_service(service_name)
+            .await
+            .map_err(|source| LoadBalancerRegistryError::DiscoveryWatchFailed {
+                service_name: service_name.to_string(),
+                source,
+            })?;
         let initial_instances: Vec<_> = rx
             .borrow_and_update()
             .iter()
@@ -263,11 +279,12 @@ impl LoadBalancerRegistry {
         let hc_configs = self.health_check_configs.load();
         let hc_cfg = hc_configs.get(service_name).and_then(|c| c.as_ref());
 
-        let lb = Arc::new(ServiceLoadBalancer::new(
+        let lb = Arc::new(ServiceLoadBalancer::new_with_metrics(
             service_name.to_string(),
             initial_instances,
             policy,
             hc_cfg,
+            self.metrics.clone(),
         ));
 
         let is_orphan = self
@@ -280,21 +297,23 @@ impl LoadBalancerRegistry {
                 "服务 [{}] 在初始化期间已被策略驱逐,放弃本次构建",
                 service_name
             );
-            return Err(anyhow::anyhow!(
-                "服务 [{service_name}] 在初始化期间已被策略驱逐"
-            ));
+            return Err(LoadBalancerRegistryError::EvictedDuringInitialization {
+                service_name: service_name.to_string(),
+            });
         }
 
         let lb_clone = lb.clone();
+        let metrics = self.metrics.clone();
         let svc_name_str = service_name.to_string();
         let reconnect_client = discovery_client.clone();
         let task_shutdown = self.shutdown.clone();
         let handle = tokio::spawn(async move {
             let svc = svc_name_str;
-            let _gauge_guard = WatchGaugeGuard(svc.clone());
-            crate::metrics::WATCH_CONNECTED
-                .with_label_values(&[&svc])
-                .set(1);
+            let _gauge_guard = WatchGaugeGuard {
+                service: svc.clone(),
+                metrics: metrics.clone(),
+            };
+            metrics.watch_connected.with_label_values(&[&svc]).set(1);
 
             'watch: loop {
                 let changed = tokio::select! {
@@ -311,9 +330,7 @@ impl LoadBalancerRegistry {
                     continue;
                 }
 
-                crate::metrics::WATCH_CONNECTED
-                    .with_label_values(&[&svc])
-                    .set(0);
+                metrics.watch_connected.with_label_values(&[&svc]).set(0);
                 log::warn!("服务 [{}] 的实例变更 watch 已断开，开始自动重连", svc);
                 let mut retry_delay = std::time::Duration::from_secs(1);
 
@@ -322,7 +339,7 @@ impl LoadBalancerRegistry {
                         _ = task_shutdown.cancelled() => break 'watch,
                         _ = tokio::time::sleep(retry_delay) => {}
                     }
-                    crate::metrics::WATCH_RECONNECTS.inc();
+                    metrics.watch_reconnects.inc();
                     match tokio::time::timeout(
                         WATCH_RECONNECT_TIMEOUT,
                         reconnect_client.watch_service(&svc),
@@ -332,15 +349,13 @@ impl LoadBalancerRegistry {
                         Ok(Ok(mut new_rx)) => {
                             let instances = new_rx.borrow_and_update().clone();
                             lb_clone.update_instances_snapshot(&instances);
-                            crate::metrics::WATCH_CONNECTED
-                                .with_label_values(&[&svc])
-                                .set(1);
+                            metrics.watch_connected.with_label_values(&[&svc]).set(1);
                             log::info!("服务 [{}] 的实例变更 watch 已恢复", svc);
                             rx = new_rx;
                             continue 'watch;
                         }
                         Ok(Err(e)) => {
-                            crate::metrics::WATCH_RECONNECT_FAILURES.inc();
+                            metrics.watch_reconnect_failures.inc();
                             log::warn!(
                                 "服务 [{}] 的实例变更 watch 重连失败，{} 秒后重试: {:?}",
                                 svc,
@@ -349,7 +364,7 @@ impl LoadBalancerRegistry {
                             );
                         }
                         Err(_) => {
-                            crate::metrics::WATCH_RECONNECT_FAILURES.inc();
+                            metrics.watch_reconnect_failures.inc();
                             log::warn!(
                                 "服务 [{}] 的实例变更 watch 重连超时({:?})，{} 秒后重试",
                                 svc,

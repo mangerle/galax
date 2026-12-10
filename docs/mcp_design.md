@@ -72,7 +72,7 @@
 *   **反查算法**：聚合入口收到 `tools/call` 的 `name: "petstore_getPetById"` 时，通过最长匹配或精确服务 Map 反查剥离前缀 `petstore_`，精准定位目标服务与上游 `upstream_service`。
 
 ### 3.3 `OpenapiLocation::Inline` 在存储层、后端与 Web 控制台的完整适配
-*   **配置层 (`galax-common`)**：
+*   **配置层 (`galax-model`)**：
     ```rust
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(tag = "type", rename_all = "lowercase")]
@@ -111,7 +111,7 @@
 *   **下游响应**：响应转换为 JSON-RPC 后，**强制移除上游原始 `Content-Length`**，设置为 `Transfer-Encoding: chunked`（Streamable 模式）或正确回填 202/200 报头（SSE 模式）。
 
 ### 3.9 Upstream 裸服务名剥离与 LB 匹配
-*   `strip_upstream_prefix`（`galax-common/src/mcp.rs`）依次剥离 `lb://` -> `lbs://` -> 裸名三种形态，确保 LB 负载均衡器能够精准寻址后端服务节点。
+*   `strip_upstream_prefix`（`galax-model/src/mcp.rs`）依次剥离 `lb://` -> `lbs://` -> 裸名三种形态，确保 LB 负载均衡器能够精准寻址后端服务节点。
 
 ### 3.10 Prometheus 可观测性指标与打点补全
 *   继承现存全套指标，并补齐打点盲区：
@@ -236,7 +236,7 @@ galax/
 ├── docs/                          # 项目架构与设计文档目录
 │   └── mcp_design.md              # 【新增】MCP 模块设计与重构文档
 │
-├── galax-common/                  # 基础设施层
+├── galax-model/                  # 领域模型与配置契约
 │   └── src/
 │       ├── config.rs              # 扩充 OpenapiLocation::Inline { content: String }
 │       └── mcp.rs                 # 纯常量、SseEndpointMode、strip_upstream_prefix
@@ -285,7 +285,7 @@ galax/
 ## 6. 四阶段演进路线图 (Phased Execution Plan)
 
 ### Phase 1: 基础类型扩展、`rmcp` 接入与 `galax-mcp` 重构
-- 扩充 `OpenapiLocation::Inline`，同步更新 `galax-common`、`galax-config` MySQL 字段与 8MB 限制校验；更新控制台 Vue 组件 `McpFormDrawer.vue` 适配内联输入。
+- 扩充 `OpenapiLocation::Inline`，同步更新 `galax-model`、`galax-config` MySQL 字段与 8MB 限制校验；更新控制台 Vue 组件 `McpFormDrawer.vue` 适配内联输入。
 - `galax-mcp` 引入 `rmcp` 依赖，重构 `openapi.rs`（生成 `rmcp::model::Tool` 与 `McpRouteMetaInfo` 双产物、增加名称净化与非 object body 适配）。
 - 重构 `service.rs` 中的 `McpServiceRuntime` 实现 $O(1)$ 工具检索与双持存储。
 - 重构 `response_builder.rs` 使用 `rmcp::model::CallToolResult`（支持原生 `Content::Image`）。

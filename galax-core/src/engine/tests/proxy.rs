@@ -1,4 +1,7 @@
 use super::*;
+use crate::ProxyCtx;
+use pingora::proxy::Session;
+use tokio::io::AsyncWriteExt;
 #[tokio::test]
 async fn test_active_conns_saturating_and_reselect_cleanup() {
     use galax_discovery::ServiceInstance;
@@ -136,6 +139,53 @@ async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
     assert!(err.is_err());
 }
 
+#[tokio::test]
+async fn test_encoded_path_traversal_is_rejected_without_waf_plugin() {
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "api".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+    let gateway = Gateway::new(
+        Arc::new(LoadBalancerRegistry::new(HashMap::new())),
+        config,
+        TimeoutConfig::default(),
+        None,
+    )
+    .unwrap();
+    gateway.mark_ready();
+    let engine = gateway.proxy_engine();
+
+    let (mut client, server) = tokio::io::duplex(4096);
+    let stream: pingora::protocols::Stream = Box::new(server);
+    let mut session = Session::new_h1(stream);
+    client
+        .write_all(
+            b"GET /api/%2e%2e/admin HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("写入测试请求失败");
+    session.read_request().await.expect("读取测试请求失败");
+
+    let mut ctx = ProxyCtx::default();
+    let short_circuited = engine
+        .handle_request_filter(&mut session, &mut ctx)
+        .await
+        .expect("请求过滤不应返回内部错误");
+
+    assert!(short_circuited, "编码路径穿越必须在前置路由阶段短路");
+    assert_eq!(ctx.plugin.upstream_status, Some(400));
+}
+
 #[test]
 fn test_cleanup_orphan_plugins_exact_set_difference() {
     let global_plugin = PluginDefinition {
@@ -176,6 +226,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         &GlobalTimeouts::from_config(&TimeoutConfig::default()),
         &LoadBalancerRegistry::default(),
         None,
+        false,
         false,
     )
     .unwrap();
@@ -221,15 +272,24 @@ fn test_plugin_instance_cache_isolated_between_gateways() {
     )
     .unwrap();
 
-    assert_eq!(gw1.control.plugin_instance_cache.len(), 1);
-    assert_eq!(gw2.control.plugin_instance_cache.len(), 0);
+    assert_eq!(
+        gw1.engine.state.load().runtime.plugin_instance_cache.len(),
+        1
+    );
+    assert_eq!(
+        gw2.engine.state.load().runtime.plugin_instance_cache.len(),
+        0
+    );
 
     // gw2 清理空活跃集不得影响 gw1 的活跃插件实例
-    gw2.control
+    gw2.engine
+        .state
+        .load()
+        .runtime
         .plugin_instance_cache
         .cleanup_orphans(&HashSet::new());
     assert_eq!(
-        gw1.control.plugin_instance_cache.len(),
+        gw1.engine.state.load().runtime.plugin_instance_cache.len(),
         1,
         "gw2 的 GC 不得误删 gw1 的插件实例"
     );

@@ -1,8 +1,7 @@
 //! 控制台 handler 共享项:错误映射、错误响应生成器、内置插件元数据、密码校验、登录限流与会话辅助。
 //!
-//! 各资源 handler 子模块经 `use super::common::*` 引入这些共享项;
-//! `load_config_or_err!` 宏定义在 [`crate::handlers`] 根,展开处依赖此处的
-//! `internal_server_error`,故使用该宏的子模块需 `use super::common::*`。
+//! 各资源 handler 子模块经 `use super::common::*` 引入这些共享项。配置读写业务已迁移到
+//! `crate::application`，handler 只保留 HTTP 错误映射与认证上下文。
 
 mod password;
 mod rate_limit;
@@ -47,7 +46,7 @@ pub(crate) fn map_store_err(store_err: StoreError) -> Response {
 #[derive(Clone)]
 pub struct CurrentUser {
     pub username: String,
-    pub role: galax_common::UserRole,
+    pub role: galax_model::UserRole,
 }
 
 /// 会话有效期:勾选"自动登录"为 7 天,否则为 1 小时。

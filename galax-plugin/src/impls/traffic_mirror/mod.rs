@@ -1,6 +1,6 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
-use crate::runtime::{PluginBuildContext, ServiceEndpointResolver};
+use crate::runtime::{BodyBudgetCell, PluginBuildContext, ServiceEndpointResolver};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginErrorPolicy,
     PluginPhase, PluginPhases,
@@ -134,6 +134,8 @@ pub struct TrafficMirrorPlugin {
     shutdown: CancellationToken,
     /// 由构建上下文注入的负载均衡端点解析器，避免进程级全局单例串台。
     resolver: parking_lot::RwLock<Option<Arc<dyn ServiceEndpointResolver>>>,
+    /// 当前网关实例共享的 Body 缓冲预算。
+    body_budget: BodyBudgetCell,
     /// 在途镜像请求任务集合，插件淘汰时统一取消与中止。
     tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
 }
@@ -221,6 +223,7 @@ impl TrafficMirrorPlugin {
             shutdown: CancellationToken::new(),
             resolver: parking_lot::RwLock::new(None),
             tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
+            body_budget: BodyBudgetCell::default(),
         })
     }
 
@@ -345,6 +348,7 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 
     fn attach_build_context(&self, context: &PluginBuildContext) {
         *self.resolver.write() = context.service_resolver();
+        self.body_budget.set(context.body_budget());
     }
 
     fn request_filter<'a>(
@@ -419,7 +423,10 @@ impl GatewayPlugin for TrafficMirrorPlugin {
                     target_url,
                     method,
                     headers,
-                    collector: BodyBufferCollector::new(self.body_limit),
+                    collector: BodyBufferCollector::with_budget(
+                        self.body_limit,
+                        self.body_budget.get(),
+                    ),
                     shutdown: self.shutdown.clone(),
                 };
                 ctx.set_state(state);

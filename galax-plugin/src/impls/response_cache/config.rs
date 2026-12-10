@@ -89,15 +89,39 @@ pub(super) struct PendingCacheState {
     pub(super) skip: bool,
 }
 
-/// 全局共享有界响应缓存池默认上限 (512MB)
+/// 默认响应缓存池上限 (512MB)
 pub(super) const SHARED_CACHE_DEFAULT_BYTES: u64 = 512 * 1024 * 1024;
-/// 全局共享有界响应缓存池默认最大条目数
+/// 默认响应缓存池最大条目数
 pub(super) const SHARED_CACHE_DEFAULT_ENTRIES: usize = 10000;
 
-/// 全局共享响应缓存池，避免多路由各自独立分配 512MB 叠加导致 OOM，
-/// 同时使热更新重建插件实例时已缓存响应不被瞬间清空而引发穿透雪崩。
-static SHARED_RESPONSE_CACHE: std::sync::OnceLock<Cache<ResponseCacheKey, Arc<CacheEntry>>> =
-    std::sync::OnceLock::new();
+/// 网关实例级共享响应缓存池。
+///
+/// 同一网关内的多个 ResponseCache 插件共享一个有界池，避免按路由重复分配容量；
+/// 不同网关实例之间完全隔离，热更新时通过构建立即复用同一实例池。
+#[derive(Clone)]
+pub struct ResponseCachePool {
+    cache: Cache<ResponseCacheKey, Arc<CacheEntry>>,
+}
+
+impl Default for ResponseCachePool {
+    fn default() -> Self {
+        Self::new(SHARED_CACHE_DEFAULT_BYTES, SHARED_CACHE_DEFAULT_ENTRIES)
+    }
+}
+
+impl ResponseCachePool {
+    /// 创建指定容量边界的实例级缓存池。
+    pub fn new(max_memory_bytes: u64, max_entries: usize) -> Self {
+        Self {
+            cache: build_bounded_cache(max_memory_bytes, max_entries),
+        }
+    }
+
+    /// 返回底层缓存句柄的克隆。
+    pub fn cache(&self) -> Cache<ResponseCacheKey, Arc<CacheEntry>> {
+        self.cache.clone()
+    }
+}
 
 pub(super) fn build_bounded_cache(
     max_mem: u64,
@@ -126,12 +150,6 @@ pub(super) fn build_bounded_cache(
             u32::try_from(weighted).unwrap_or(u32::MAX).max(1)
         })
         .build()
-}
-
-pub(super) fn shared_response_cache() -> &'static Cache<ResponseCacheKey, Arc<CacheEntry>> {
-    SHARED_RESPONSE_CACHE.get_or_init(|| {
-        build_bounded_cache(SHARED_CACHE_DEFAULT_BYTES, SHARED_CACHE_DEFAULT_ENTRIES)
-    })
 }
 
 /// 规范化 ETag 用于 If-None-Match 弱验证符比对 (RFC 7232 §3.2)
