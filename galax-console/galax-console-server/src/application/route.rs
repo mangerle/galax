@@ -131,3 +131,56 @@ impl RouteApplication {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use galax_config::{ConfigStore, FileConfigStore};
+    use tempfile::{TempDir, tempdir};
+
+    use super::*;
+
+    fn test_store() -> (TempDir, Arc<dyn ConfigStore>) {
+        let directory = tempdir().expect("临时目录应创建成功");
+        let path = directory.path().join("gateway-dynamic.yaml");
+        fs::write(&path, "{}\n").expect("测试配置应写入成功");
+        let store = Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+        (directory, store)
+    }
+
+    #[tokio::test]
+    async fn route_application_preserves_atomic_crud_contract() {
+        let (_directory, store) = test_store();
+        let application = RouteApplication::new(store);
+        let route = RouteDefinition::new("orders", "lb://order-service");
+
+        application
+            .create(route.clone())
+            .await
+            .expect("创建路由应成功");
+        assert_eq!(application.list().await.expect("读取路由应成功").len(), 1);
+        assert!(matches!(
+            application.create(route).await,
+            Err(StoreError::Conflict(_))
+        ));
+
+        let mut updated = RouteDefinition::new("orders", "lb://order-service-v2");
+        updated.plugins.push(galax_model::PluginDefinition {
+            name: "RequestId".to_string(),
+            args: None,
+            order: 0,
+        });
+        application
+            .update("orders", updated.clone())
+            .await
+            .expect("更新路由应成功");
+        let listed = application.list().await.expect("读取更新后路由应成功");
+        assert_eq!(listed[0].uri, "lb://order-service-v2");
+        assert!(listed[0].plugins.is_empty(), "更新接口不得覆盖插件列表");
+
+        application.delete("orders").await.expect("删除路由应成功");
+        assert!(application.list().await.expect("读取路由应成功").is_empty());
+    }
+}

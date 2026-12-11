@@ -775,3 +775,28 @@ fn test_incremental_route_moves_between_host_buckets() {
         .expect("新 Host 桶应命中");
     assert_eq!(hit.uri, "lb://svc-b");
 }
+
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn catch_all_matches_generated_segment_paths(
+            segments in prop::collection::vec("[a-z][a-z0-9-]{0,12}", 0..6),
+            method in "[A-Z]{3,7}",
+        ) {
+            let mut definition = RouteDefinition::new("catch-all", "lb://svc");
+            definition.predicates.path = Some(vec!["/api/**".to_string()]);
+            let registry = RouteRegistry::new(vec![definition]).expect("测试路由应构建成功");
+            let path = if segments.is_empty() {
+                "/api".to_string()
+            } else {
+                format!("/api/{}", segments.join("/"))
+            };
+            prop_assert!(registry
+                .match_route_fast(&path, &method, None, |_, _| ())
+                .is_some());
+        }
+    }
+}

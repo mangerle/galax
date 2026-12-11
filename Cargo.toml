@@ -87,6 +87,8 @@ zstd = "0.13"
 mini-moka = "0.10"
 thiserror = "2"
 tokio-util = "0.7"
+proptest = "1"
+criterion = { version = "0.7", features = ["html_reports"] }
 
 
 [profile.release]

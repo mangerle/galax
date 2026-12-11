@@ -299,3 +299,22 @@ mod tests {
         assert_eq!(normalize_path("///"), "/");
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn normalize_path_is_idempotent_and_removes_ambiguous_segments(
+            segments in prop::collection::vec(prop::sample::select(vec!["a", "b", "c", ".", "..", ""]), 0..12)
+        ) {
+            let input = format!("/{}", segments.join("/"));
+            let normalized = normalize_path(&input).into_owned();
+            prop_assert!(!normalized.contains("//"));
+            prop_assert!(normalized.split('/').all(|segment| !matches!(segment, "." | "..")));
+            prop_assert_eq!(&normalize_path(&normalized).into_owned(), &normalized);
+        }
+    }
+}

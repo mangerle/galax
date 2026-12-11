@@ -6,3 +6,6 @@ authors.workspace = true
 description.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dev-dependencies]
+proptest = { workspace = true }
