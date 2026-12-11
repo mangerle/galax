@@ -52,12 +52,6 @@ pub(crate) struct GatewayMetrics {
     pub(crate) mcp_sse_dropped: IntCounter,
 }
 
-impl Default for GatewayMetrics {
-    fn default() -> Self {
-        Self::new().unwrap_or_else(|error| panic!("内置 Prometheus 指标定义非法: {error}"))
-    }
-}
-
 impl GatewayMetrics {
     /// 创建一组独立注册的网关指标。
     ///

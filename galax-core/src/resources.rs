@@ -20,15 +20,20 @@ pub(crate) struct GatewayResources {
     pub(crate) metrics: Arc<GatewayMetrics>,
 }
 
-impl Default for GatewayResources {
-    fn default() -> Self {
-        Self {
+impl GatewayResources {
+    /// 构造网关实例级有状态资源。
+    ///
+    /// # Errors
+    /// Prometheus 指标名称、标签或帮助文本非法时返回错误。指标初始化只在网关实例
+    /// 构造阶段执行一次，失败会使启动失败，而不是在请求热路径延迟暴露。
+    pub(crate) fn try_new() -> Result<Self, prometheus::Error> {
+        Ok(Self {
             body_budget: BodyMemoryBudget::default(),
             mcp_request_budget: McpMemoryBudget::new(128 * 1024 * 1024),
             mcp_response_budget: McpMemoryBudget::new(128 * 1024 * 1024),
             mcp_sse_budget: McpMemoryBudget::new(64 * 1024 * 1024),
             response_cache: Arc::new(ResponseCachePool::default()),
-            metrics: Arc::new(GatewayMetrics::default()),
-        }
+            metrics: Arc::new(GatewayMetrics::new()?),
+        })
     }
 }

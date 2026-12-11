@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use parking_lot::RwLock;
@@ -217,7 +217,8 @@ impl Gateway {
         default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {
         let global_timeouts_val = GlobalTimeouts::from_config(&timeout_config);
-        let resources = Arc::new(GatewayResources::default());
+        let resources =
+            Arc::new(GatewayResources::try_new().context("初始化网关实例级 Prometheus 指标失败")?);
 
         let default_paths = default_cert_paths
             .as_ref()

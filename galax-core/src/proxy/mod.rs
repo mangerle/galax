@@ -41,9 +41,7 @@ impl ProxyHttp for ProxyEngine {
     type CTX = ProxyCtx;
 
     fn new_ctx(&self) -> Self::CTX {
-        let mut ctx = ProxyCtx::default();
-        ctx.metrics = self.resources.metrics.clone();
-        ctx
+        ProxyCtx::new(self.resources.metrics.clone())
     }
 
     /// 2. 目标主机 IP 挑选与 HttpPeer 构建阶段

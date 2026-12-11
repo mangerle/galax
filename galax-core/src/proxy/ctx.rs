@@ -41,10 +41,15 @@ pub struct ProxyCtx {
     cold: Option<Box<ColdCtx>>,
 }
 
-impl Default for ProxyCtx {
-    fn default() -> Self {
+impl ProxyCtx {
+    /// 使用所属网关实例的指标集合创建请求上下文。
+    ///
+    /// # 设计原理（Why）
+    /// Prometheus 指标集合必须在网关实例初始化时一次性构造并长期复用。请求级只克隆
+    /// `Arc` 句柄，既不重复注册指标，也不在热路径产生 Registry 与标签对象分配。
+    pub(crate) fn new(metrics: Arc<GatewayMetrics>) -> Self {
         Self {
-            metrics: Arc::new(GatewayMetrics::default()),
+            metrics,
             plugin: PluginCtx::default(),
             matched_entry: None,
             in_flight_guard: None,
@@ -52,6 +57,15 @@ impl Default for ProxyCtx {
             upstream_reused: None,
             cold: None,
         }
+    }
+}
+
+#[cfg(test)]
+impl Default for ProxyCtx {
+    fn default() -> Self {
+        Self::new(Arc::new(
+            GatewayMetrics::new().expect("测试用 Prometheus 指标定义必须合法"),
+        ))
     }
 }
 
