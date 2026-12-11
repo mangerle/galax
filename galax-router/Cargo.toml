@@ -10,10 +10,9 @@ repository.workspace = true
 [dependencies]
 galax-model = { path = "../galax-model" }
 galax-common = { path = "../galax-common" }
-serde = { workspace = true }
 matchit = { workspace = true }
-anyhow = { workspace = true }
 log = { workspace = true }
-serde_json = { workspace = true }
-regex = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

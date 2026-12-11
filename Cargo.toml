@@ -61,7 +61,6 @@ mimalloc = "0.1.52"
 # 否则全局 registry 按版本隔离,PrometheusHttpApp 的 gather() 收不到自定义指标。
 # process feature 启用 ProcessCollector(进程级 CPU/内存/FD 指标),仅在 Linux 生效。
 prometheus = { version = "0.13", features = ["process"] }
-itoa = "1"
 regex = "1"
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 base64 = "0.22"

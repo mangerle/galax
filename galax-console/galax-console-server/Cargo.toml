@@ -21,7 +21,6 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
-tracing = { workspace = true }
 
 galax-config = { path = "../../galax-config" }
 galax-router = { path = "../../galax-router" }
@@ -38,7 +37,6 @@ axum = { workspace = true }
 axum-server = { workspace = true }
 http = { workspace = true }
 tower-http = { workspace = true, optional = true, features = ["fs", "cors"] }
-uuid = { workspace = true }
 mime_guess = { workspace = true, optional = true }
 rust-embed = { workspace = true, optional = true }
 validator = { workspace = true }

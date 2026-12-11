@@ -32,9 +32,5 @@ serde = { workspace = true }
 prometheus = { workspace = true }
 parking_lot = { workspace = true }
 dashmap = { workspace = true }
-itoa = { workspace = true }
 galax-mcp = { path = "../galax-mcp" }
-rmcp = { workspace = true }
 mini-moka = { workspace = true }
-chrono = { workspace = true }
-uuid = { workspace = true }
