@@ -11,6 +11,7 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 use tokio::sync::Notify;
 
+use galax_lb::{CompiledBackendSet, LbNode, LbPolicy, ServiceLoadBalancer};
 use galax_model::{TimeoutConfig, UpstreamProtocol};
 use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginPhase};
 
@@ -29,6 +30,34 @@ pub(crate) struct DnsCacheEntry {
     pub addrs: Vec<SocketAddr>,
     /// 缓存到期时刻(单调时钟)
     pub expires_at: Instant,
+}
+
+/// 将已选节点解析为可直接用于 Pingora 的 SocketAddr。
+fn peer_socket_addr(node: &LbNode, is_tls: bool) -> pingora::Result<SocketAddr> {
+    match node.socket_addr(is_tls) {
+        Some(addr) => Ok(addr),
+        None => {
+            let port = node.instance.effective_port(is_tls);
+            let ip = node
+                .instance
+                .ip
+                .parse()
+                .map_err(|_| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED))?;
+            Ok(SocketAddr::new(ip, port))
+        }
+    }
+}
+
+/// TLS 上游优先使用节点 SNI，未配置时回落服务名。
+fn peer_sni(node: &LbNode, service_name: &str, is_tls: bool) -> String {
+    if is_tls {
+        node.instance
+            .sni_host
+            .clone()
+            .unwrap_or_else(|| service_name.to_string())
+    } else {
+        String::new()
+    }
 }
 
 /// 多 A 记录轮换:固定取第一个 IP 时,某个 IP 挂掉后该路由持续失败直到
@@ -66,118 +95,23 @@ impl ProxyEngine {
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
-        let (lb, policy) = if let Some(binding) = ctx.compiled_lb() {
-            let lb = match binding.lb.as_ref() {
-                Some(prebound) => prebound.clone(),
-                None => self
-                    .lb_registry()
-                    .get_or_create_load_balancer(service_name)
-                    .await
-                    .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?,
-            };
-            (lb, binding.policy)
-        } else {
-            let lb = self
-                .lb_registry()
-                .get_or_create_load_balancer(service_name)
-                .await
-                .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
-            let policy = lb.policy();
-            (lb, policy)
-        };
-
-        let has_peer_filter = ctx.plugins().is_some_and(|p| p.has_upstream_peer_filters());
-        let failed_list = ctx.failed_instances();
-        let has_failed_exclusions = !failed_list.is_empty();
-
+        let (lb, policy) = self.resolve_lb_binding(ctx, service_name).await?;
+        let has_peer_filter = ctx
+            .plugins()
+            .is_some_and(|plugins| plugins.has_upstream_peer_filters());
+        let has_failed_exclusions = !ctx.failed_instances().is_empty();
         let (node, track_conns) = if has_peer_filter || has_failed_exclusions {
-            let compiled = lb.healthy_nodes_for_policy(policy);
-            let mut candidates = PeerCandidates::from_indexed(
-                compiled
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| {
-                        !has_failed_exclusions || !failed_list.contains(&n.instance.instance_id)
-                    })
-                    .map(|(idx, n)| (idx, n.instance.as_ref())),
-            );
-
-            if let Some(ref matched) = ctx.matched_entry {
-                for entry in matched.data.plugins.upstream_peer_filters.iter() {
-                    ctx.plugin.set_active_slot(entry.slot);
-                    if let Err(plugin_error) =
-                        entry
-                            .plugin
-                            .upstream_peer_filter(session, &mut candidates, &mut ctx.plugin)
-                    {
-                        if entry
-                            .plugin
-                            .error_policy(PluginPhase::UpstreamPeer)
-                            .should_abort()
-                        {
-                            error!(
-                                "插件 [{}] 执行 upstream_peer_filter 失败，按 Fail-Closed 策略终止选点: {:?}",
-                                entry.plugin.name(),
-                                plugin_error
-                            );
-                            return Err(pingora::Error::new_str(
-                                proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR,
-                            ));
-                        }
-                        log::warn!(
-                            "插件 [{}] 执行 upstream_peer_filter 失败，按 Fail-Open 策略跳过: {:?}",
-                            entry.plugin.name(),
-                            plugin_error
-                        );
-                    }
-                }
-            }
-            if candidates.is_empty() {
-                return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
-            }
-            let mut ip_buf = [0u8; 16];
-            let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
-            let picked = match candidates.into_selection(compiled.nodes.len()) {
-                PeerCandidateSelection::Bitmask(mask) => compiled.choose_by_bitmask(mask, hash_key),
-                PeerCandidateSelection::Indices(indices) => {
-                    compiled.choose_by_indices(&indices, hash_key)
-                }
-            }
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
-            (picked, compiled.track_conns)
+            self.select_filtered_peer(session, ctx, &lb, policy).await?
         } else {
-            let mut ip_buf = [0u8; 16];
-            let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
-            lb.select_primary_with_policy(policy, hash_key)
-                .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?
+            self.select_primary_peer(ctx, &lb, policy)?
         };
 
-        let socket_addr = match node.socket_addr(is_tls) {
-            Some(addr) => addr,
-            None => {
-                let port = node.instance.effective_port(is_tls);
-                let ip: std::net::IpAddr = node
-                    .instance
-                    .ip
-                    .parse()
-                    .map_err(|_| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED))?;
-                SocketAddr::new(ip, port)
-            }
-        };
+        let socket_addr = peer_socket_addr(&node, is_tls)?;
         debug!(
             "成功挑选微服务 [{}] 后端实例: {}",
             service_name, socket_addr
         );
-
-        let sni = if is_tls {
-            node.instance
-                .sni_host
-                .clone()
-                .unwrap_or_else(|| service_name.to_string())
-        } else {
-            String::new()
-        };
+        let sni = peer_sni(&node, service_name, is_tls);
 
         let guard = if track_conns {
             Some(node.acquire_in_flight())
@@ -187,6 +121,124 @@ impl ProxyEngine {
         ctx.bind_target_instance(node.instance.clone(), guard);
 
         Ok((socket_addr, sni, protocol))
+    }
+
+    /// 解析当前请求应使用的负载均衡器和代际固定策略。
+    async fn resolve_lb_binding(
+        &self,
+        ctx: &ProxyCtx,
+        service_name: &str,
+    ) -> pingora::Result<(Arc<ServiceLoadBalancer>, LbPolicy)> {
+        if let Some(binding) = ctx.compiled_lb() {
+            if let Some(prebound) = binding.lb.as_ref() {
+                return Ok((prebound.clone(), binding.policy));
+            }
+            let lb = self
+                .lb_registry()
+                .get_or_create_load_balancer(service_name)
+                .await
+                .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+            return Ok((lb, binding.policy));
+        }
+
+        let lb = self
+            .lb_registry()
+            .get_or_create_load_balancer(service_name)
+            .await
+            .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+        let policy = lb.policy();
+        Ok((lb, policy))
+    }
+
+    /// 无插件过滤且无失败节点排除时，走单次编译快照选点快路径。
+    fn select_primary_peer(
+        &self,
+        ctx: &ProxyCtx,
+        lb: &ServiceLoadBalancer,
+        policy: LbPolicy,
+    ) -> pingora::Result<(Arc<LbNode>, bool)> {
+        let mut ip_buf = [0u8; 16];
+        let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
+        lb.select_primary_with_policy(policy, hash_key)
+            .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))
+    }
+
+    /// 在插件候选过滤或失败节点排除存在时执行带候选视图的选点。
+    async fn select_filtered_peer(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        lb: &ServiceLoadBalancer,
+        policy: LbPolicy,
+    ) -> pingora::Result<(Arc<LbNode>, bool)> {
+        let compiled = lb.healthy_nodes_for_policy(policy);
+        let candidates = self.build_peer_candidates(session, ctx, &compiled)?;
+        if candidates.is_empty() {
+            return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
+        }
+
+        let mut ip_buf = [0u8; 16];
+        let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
+        let picked = match candidates.into_selection(compiled.nodes.len()) {
+            PeerCandidateSelection::Bitmask(mask) => compiled.choose_by_bitmask(mask, hash_key),
+            PeerCandidateSelection::Indices(indices) => {
+                compiled.choose_by_indices(&indices, hash_key)
+            }
+        }
+        .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
+        Ok((picked, compiled.track_conns))
+    }
+
+    /// 构建候选节点视图并串行执行 `upstream_peer_filter` 插件。
+    fn build_peer_candidates<'a>(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        compiled: &'a CompiledBackendSet,
+    ) -> pingora::Result<PeerCandidates<'a>> {
+        let failed_list = ctx.failed_instances();
+        let mut candidates = PeerCandidates::from_indexed(
+            compiled
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| {
+                    failed_list.is_empty() || !failed_list.contains(&node.instance.instance_id)
+                })
+                .map(|(index, node)| (index, node.instance.as_ref())),
+        );
+
+        if let Some(matched) = ctx.matched_entry.as_ref() {
+            for entry in matched.data.plugins.upstream_peer_filters.iter() {
+                ctx.plugin.set_active_slot(entry.slot);
+                if let Err(plugin_error) =
+                    entry
+                        .plugin
+                        .upstream_peer_filter(session, &mut candidates, &mut ctx.plugin)
+                {
+                    if entry
+                        .plugin
+                        .error_policy(PluginPhase::UpstreamPeer)
+                        .should_abort()
+                    {
+                        error!(
+                            "插件 [{}] 执行 upstream_peer_filter 失败，按 Fail-Closed 策略终止选点: {:?}",
+                            entry.plugin.name(),
+                            plugin_error
+                        );
+                        return Err(pingora::Error::new_str(
+                            proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR,
+                        ));
+                    }
+                    log::warn!(
+                        "插件 [{}] 执行 upstream_peer_filter 失败，按 Fail-Open 策略跳过: {:?}",
+                        entry.plugin.name(),
+                        plugin_error
+                    );
+                }
+            }
+        }
+        Ok(candidates)
     }
 
     /// 使用编译期预解析的 `CompiledDirectTarget` 构建直连上游目标（热路径零解析、零 `format!`）。
