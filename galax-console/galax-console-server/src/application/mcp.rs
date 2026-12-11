@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
-use galax_model::{ConfigValidationError, McpServiceConfig, OpenapiConfig, validate_mcp_entity};
+use galax_model::{McpServiceConfig, OpenapiConfig, validate_mcp_entity};
 use galax_runtime_api::RuntimeReadModel;
 
 use super::load_config_snapshot;
@@ -170,11 +170,6 @@ impl McpApplication {
 }
 
 fn validate_mcp(service: &McpServiceConfig, path_prefix: &str) -> ConfigStoreResult<()> {
-    validate_mcp_entity(service, path_prefix).map_err(|error| {
-        if error.downcast_ref::<ConfigValidationError>().is_some() {
-            StoreError::Validation(error.to_string())
-        } else {
-            StoreError::from_anyhow("校验 MCP 服务配置", error)
-        }
-    })
+    validate_mcp_entity(service, path_prefix)
+        .map_err(|error| StoreError::Validation(error.message().to_string()))
 }

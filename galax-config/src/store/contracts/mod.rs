@@ -12,11 +12,8 @@ pub use traits::*;
 use galax_model::{ConfigValidationError, DynamicConfig};
 
 /// 将纯配置校验错误映射为存储领域错误，保持控制台 HTTP 状态码契约稳定。
-pub fn map_validation_error(error: anyhow::Error) -> StoreError {
-    match error.downcast_ref::<ConfigValidationError>() {
-        Some(validation) => StoreError::Validation(validation.message().to_string()),
-        None => StoreError::from_anyhow("配置校验", error),
-    }
+pub fn map_validation_error(error: ConfigValidationError) -> StoreError {
+    StoreError::Validation(error.message().to_string())
 }
 
 /// 在持久化边界规范化并校验动态配置。

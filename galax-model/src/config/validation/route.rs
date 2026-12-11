@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 
-use anyhow::Result;
-
-use super::{validate_plugins, validation_err};
+use super::{ConfigValidationResult, validate_plugins, validation_err};
 use crate::route::RouteDefinition;
 use crate::upstream::UpstreamTarget;
 
@@ -29,7 +27,7 @@ fn validate_wildcard_placement(pattern: &str) -> bool {
 ///
 /// # Errors
 /// 当路由 ID 为空、URI 格式非法、未配置有效路径断言、包含非末尾裸通配符或存在空插件名时返回 [`crate::config::ConfigValidationError`]。
-pub fn validate_route_entity(route: &RouteDefinition) -> Result<()> {
+pub fn validate_route_entity(route: &RouteDefinition) -> ConfigValidationResult<()> {
     if route.id.trim().is_empty() {
         return Err(validation_err("存在空路由 id,路由 id 必须非空"));
     }
@@ -95,7 +93,7 @@ pub fn validate_route_entity(route: &RouteDefinition) -> Result<()> {
 }
 
 /// 跨实体:实体级校验 + 路由 id 唯一性。
-pub(super) fn validate_routes(routes: &[RouteDefinition]) -> Result<()> {
+pub(super) fn validate_routes(routes: &[RouteDefinition]) -> ConfigValidationResult<()> {
     let mut seen = HashSet::with_capacity(routes.len());
     for r in routes {
         validate_route_entity(r)?;

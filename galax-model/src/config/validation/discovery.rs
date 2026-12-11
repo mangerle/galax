@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 
-use anyhow::Result;
-
+use super::ConfigValidationResult;
 use super::validation_err;
 use crate::discovery::DiscoveryConfig;
 
 /// 跨实体服务发现源校验:实体级规则 + id 唯一性。
-pub(super) fn validate_discovery_sources(sources: &[DiscoveryConfig]) -> Result<()> {
+pub(super) fn validate_discovery_sources(
+    sources: &[DiscoveryConfig],
+) -> ConfigValidationResult<()> {
     let mut seen: HashSet<&str> = HashSet::with_capacity(sources.len());
     for src in sources {
         validate_discovery_source_entity(src)?;
@@ -23,7 +24,7 @@ pub(super) fn validate_discovery_sources(sources: &[DiscoveryConfig]) -> Result<
 ///
 /// # Errors
 /// 当发现源 id 或关键配置字段为空时返回 [`crate::config::ConfigValidationError`]。
-pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> Result<()> {
+pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> ConfigValidationResult<()> {
     let id = src.id();
     if id.trim().is_empty() {
         return Err(validation_err("发现源 id 不能为空"));

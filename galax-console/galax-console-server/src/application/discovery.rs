@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
-use galax_model::{ConfigValidationError, DiscoveryConfig, validate_discovery_source_entity};
+use galax_model::{DiscoveryConfig, validate_discovery_source_entity};
 use galax_runtime_api::RuntimeReadModel;
 
 use super::load_config_snapshot;
@@ -167,13 +167,8 @@ impl DiscoveryApplication {
 }
 
 fn validate_source(source: &DiscoveryConfig) -> ConfigStoreResult<()> {
-    validate_discovery_source_entity(source).map_err(|error| {
-        if error.downcast_ref::<ConfigValidationError>().is_some() {
-            StoreError::Validation(error.to_string())
-        } else {
-            StoreError::from_anyhow("校验发现源配置", error)
-        }
-    })
+    validate_discovery_source_entity(source)
+        .map_err(|error| StoreError::Validation(error.message().to_string()))
 }
 
 /// 序列化为面向控制台/外部展示的 JSON，对所有含密码的发现源变体统一脱敏。

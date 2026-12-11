@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::Result;
-
+use super::ConfigValidationResult;
 use super::validation_err;
 use crate::config::models::{
     MAX_OPENAPI_INLINE_CONTENT_SIZE, McpGlobalConfig, McpServiceConfig, OpenapiLocation,
@@ -14,7 +13,10 @@ use crate::service::ServiceConfig;
 ///
 /// # Errors
 /// 当 MCP 服务 id 为空、命中保留字、含非法字符或 OpenAPI 来源非法时返回 [`crate::config::ConfigValidationError`]。
-pub fn validate_mcp_entity(mcp_service: &McpServiceConfig, path_prefix: &str) -> Result<()> {
+pub fn validate_mcp_entity(
+    mcp_service: &McpServiceConfig,
+    path_prefix: &str,
+) -> ConfigValidationResult<()> {
     if mcp_service.id.trim().is_empty() {
         return Err(validation_err("MCP 服务 id 不能为空"));
     }
@@ -83,7 +85,7 @@ pub(super) fn validate_mcp(
     global: &McpGlobalConfig,
     mcp_services: &[McpServiceConfig],
     services: &BTreeMap<String, ServiceConfig>,
-) -> Result<()> {
+) -> ConfigValidationResult<()> {
     let prefix = global.path_prefix.as_str();
     if prefix.is_empty() {
         return Err(validation_err("mcp.path_prefix 不能为空"));
@@ -148,7 +150,7 @@ pub fn validate_mcp_base_path_against_prefix(
     id: &str,
     base_path: &str,
     prefix: &str,
-) -> Result<()> {
+) -> ConfigValidationResult<()> {
     if base_path == prefix {
         return Err(validation_err(format!(
             "MCP 服务 [{}] 的 base_path [{}] 与全局 path_prefix [{}] 冲突",
@@ -169,7 +171,12 @@ pub fn validate_mcp_base_path_against_prefix(
 ///
 /// # Errors
 /// 当两个 `base_path` 相等或互为路径前缀时返回 [`crate::config::ConfigValidationError`]。
-pub fn validate_mcp_base_path_pair(id_i: &str, bp_i: &str, id_j: &str, bp_j: &str) -> Result<()> {
+pub fn validate_mcp_base_path_pair(
+    id_i: &str,
+    bp_i: &str,
+    id_j: &str,
+    bp_j: &str,
+) -> ConfigValidationResult<()> {
     if bp_i == bp_j {
         return Err(validation_err(format!(
             "MCP 服务 [{}] 与 [{}] 的 base_path [{}] 重复",

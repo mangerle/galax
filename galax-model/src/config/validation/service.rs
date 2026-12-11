@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::Result;
-
+use super::ConfigValidationResult;
 use super::validation_err;
 use crate::service::{HealthCheckType, ServiceConfig, ServiceName};
 
@@ -12,7 +11,7 @@ use crate::service::{HealthCheckType, ServiceConfig, ServiceName};
 ///
 /// # Errors
 /// 当服务名非法、健康检查周期/超时/阈值不为正数或 HTTP 路径非法时返回 [`crate::config::ConfigValidationError`]。
-pub fn validate_service_entity(name: &str, service: &ServiceConfig) -> Result<()> {
+pub fn validate_service_entity(name: &str, service: &ServiceConfig) -> ConfigValidationResult<()> {
     ServiceName::try_new(name).map_err(|error| validation_err(error.to_string()))?;
 
     if let Some(ref hc) = service.health_check {
@@ -76,7 +75,7 @@ pub fn validate_service_entity(name: &str, service: &ServiceConfig) -> Result<()
 ///
 /// # Errors
 /// 任意服务配置校验失败时返回 [`crate::config::ConfigValidationError`]。
-pub fn validate_services(services: &BTreeMap<String, ServiceConfig>) -> Result<()> {
+pub fn validate_services(services: &BTreeMap<String, ServiceConfig>) -> ConfigValidationResult<()> {
     for (name, svc) in services {
         validate_service_entity(name, svc)?;
     }

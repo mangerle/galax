@@ -4,7 +4,7 @@ use thiserror::Error;
 ///
 /// 该类型属于纯数据类型契约，不依赖具体存储后端；配置仓库在持久化边界
 /// 将其映射为 [配置仓库的 StoreError::Validation]，控制台据此返回 400。
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("配置校验失败: {0}")]
 pub struct ConfigValidationError(String);
 

@@ -8,6 +8,10 @@ use crate::predicates::Predicates;
 use crate::route::RouteDefinition;
 use crate::service::{HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig};
 
+fn assert_validation_error(error: ConfigValidationError) {
+    assert!(!error.message().is_empty());
+}
+
 fn dummy_route(id: &str, path: &str) -> RouteDefinition {
     RouteDefinition {
         id: id.to_string(),
@@ -63,7 +67,7 @@ fn test_validate_services_invalid_health_check() {
     services.insert("user-service".to_string(), svc);
 
     let err = validate_services(&services).unwrap_err();
-    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
+    assert_validation_error(err);
 }
 
 #[test]
@@ -77,14 +81,14 @@ fn test_validate_returns_store_error_validation() {
         ..Default::default()
     };
     let err = cfg.validate().unwrap_err();
-    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
+    assert_validation_error(err);
 }
 
 #[test]
 fn test_validate_route_rejects_non_trailing_wildcard_and_empty_plugin() {
     let bad_wildcard = dummy_route("r1", "/api/**/detail");
     let err = validate_route_entity(&bad_wildcard).unwrap_err();
-    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
+    assert_validation_error(err);
 
     let mut bad_plugin = dummy_route("r2", "/api/**");
     bad_plugin.plugins.push(PluginDefinition {
@@ -93,7 +97,7 @@ fn test_validate_route_rejects_non_trailing_wildcard_and_empty_plugin() {
         order: 0,
     });
     let err2 = validate_route_entity(&bad_plugin).unwrap_err();
-    assert!(err2.downcast_ref::<ConfigValidationError>().is_some());
+    assert_validation_error(err2);
 }
 
 #[test]
@@ -113,7 +117,7 @@ fn test_validate_mcp_rejects_empty_id() {
         description: None,
     };
     let err = validate_mcp_entity(&svc, "/mcp-servers").unwrap_err();
-    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
+    assert_validation_error(err);
 }
 
 #[test]
@@ -123,24 +127,14 @@ fn test_validate_cert_and_domain_reject_whitespace() {
         cert: "   ".to_string(),
         key: "key".to_string(),
     };
-    assert!(
-        validate_certificate_entity(&cert)
-            .unwrap_err()
-            .downcast_ref::<ConfigValidationError>()
-            .is_some()
-    );
+    assert_validation_error(validate_certificate_entity(&cert).unwrap_err());
 
     let domain = DomainConfig {
         host: "api.example.com".to_string(),
         certificate_id: Some("   ".to_string()),
         https_mode: crate::HttpsMode::Off,
     };
-    assert!(
-        validate_domain_entity(&domain)
-            .unwrap_err()
-            .downcast_ref::<ConfigValidationError>()
-            .is_some()
-    );
+    assert_validation_error(validate_domain_entity(&domain).unwrap_err());
 }
 
 #[test]
@@ -178,5 +172,5 @@ fn test_domain_uniqueness_is_ascii_case_insensitive() {
         ..Default::default()
     };
     let err = cfg.validate().expect_err("大小写不同的同一域名应判定重复");
-    assert!(err.downcast_ref::<ConfigValidationError>().is_some());
+    assert_validation_error(err);
 }

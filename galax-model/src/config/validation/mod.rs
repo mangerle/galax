@@ -8,8 +8,6 @@ mod tests;
 
 use std::collections::HashSet;
 
-use anyhow::Result;
-
 use super::error::ConfigValidationError;
 use super::models::{
     AdminConfig, CertificateConfig, DomainConfig, DynamicConfig, RuntimeConfig, UserDefinition,
@@ -24,11 +22,13 @@ pub use mcp::{
 pub use route::validate_route_entity;
 pub use service::{validate_service_entity, validate_services};
 
-/// 构造统一的 [`ConfigValidationError`] 并包装为 [`anyhow::Error`]，
-/// 存储层在持久化边界再映射为可对外暴露的领域错误。
+/// 领域配置校验统一结果类型。
+pub type ConfigValidationResult<T> = Result<T, ConfigValidationError>;
+
+/// 构造统一的 [`ConfigValidationError`]。
 #[inline]
-pub(super) fn validation_err(msg: impl Into<String>) -> anyhow::Error {
-    ConfigValidationError::new(msg).into()
+pub(super) fn validation_err(msg: impl Into<String>) -> ConfigValidationError {
+    ConfigValidationError::new(msg)
 }
 
 impl RuntimeConfig {
@@ -38,7 +38,7 @@ impl RuntimeConfig {
     ///
     /// # Errors
     /// 当任意数据面实体或跨实体规则校验失败时返回配置校验错误。
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> ConfigValidationResult<()> {
         route::validate_routes(&self.routes)?;
         validate_plugins("全局", &self.global_plugins)?;
         service::validate_services(&self.services)?;
@@ -55,7 +55,7 @@ impl AdminConfig {
     ///
     /// # Errors
     /// 当用户字段非法、用户名重复或缺少管理员时返回配置校验错误。
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> ConfigValidationResult<()> {
         validate_users(&self.users)
     }
 }
@@ -67,7 +67,7 @@ impl DynamicConfig {
     ///
     /// # Errors
     /// 当任意实体级或跨实体规则校验失败时返回包装了 [`ConfigValidationError`] 的错误。
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> ConfigValidationResult<()> {
         self.runtime().validate()?;
         self.admin().validate()?;
         Ok(())
@@ -75,7 +75,10 @@ impl DynamicConfig {
 }
 
 /// 校验插件定义列表：每条插件的 `name` 去除空白后必须非空。
-pub(super) fn validate_plugins(scope: &str, plugins: &[PluginDefinition]) -> Result<()> {
+pub(super) fn validate_plugins(
+    scope: &str,
+    plugins: &[PluginDefinition],
+) -> ConfigValidationResult<()> {
     for (idx, p) in plugins.iter().enumerate() {
         if p.name.trim().is_empty() {
             return Err(validation_err(format!(
@@ -88,7 +91,7 @@ pub(super) fn validate_plugins(scope: &str, plugins: &[PluginDefinition]) -> Res
 }
 
 /// 实体级校验子集:证书 id/cert/key 去除空白后均非空。
-pub fn validate_certificate_entity(certificate: &CertificateConfig) -> Result<()> {
+pub fn validate_certificate_entity(certificate: &CertificateConfig) -> ConfigValidationResult<()> {
     if certificate.id.trim().is_empty() {
         return Err(validation_err("证书 id 不能为空"));
     }
@@ -108,7 +111,7 @@ pub fn validate_certificate_entity(certificate: &CertificateConfig) -> Result<()
 }
 
 /// 跨实体:实体级校验 + 证书 id 唯一性,返回已校验的证书 id 集合供域名校验引用。
-fn validate_certificates(certs: &[CertificateConfig]) -> Result<HashSet<&String>> {
+fn validate_certificates(certs: &[CertificateConfig]) -> ConfigValidationResult<HashSet<&String>> {
     let mut seen = HashSet::with_capacity(certs.len());
     for c in certs {
         validate_certificate_entity(c)?;
@@ -120,7 +123,7 @@ fn validate_certificates(certs: &[CertificateConfig]) -> Result<HashSet<&String>
 }
 
 /// 实体级校验子集:域名 host 去除空白后非空，且若显式填写了 certificate_id 则不得为空白串。
-pub fn validate_domain_entity(domain: &DomainConfig) -> Result<()> {
+pub fn validate_domain_entity(domain: &DomainConfig) -> ConfigValidationResult<()> {
     if domain.host.trim().is_empty() {
         return Err(validation_err("域名 host 不能为空"));
     }
@@ -136,7 +139,10 @@ pub fn validate_domain_entity(domain: &DomainConfig) -> Result<()> {
 }
 
 /// 跨实体:实体级校验 + host 唯一性 + 绑定证书 id 存在性。
-fn validate_domains(domains: &[DomainConfig], cert_ids: &HashSet<&String>) -> Result<()> {
+fn validate_domains(
+    domains: &[DomainConfig],
+    cert_ids: &HashSet<&String>,
+) -> ConfigValidationResult<()> {
     let mut seen = HashSet::with_capacity(domains.len());
     for d in domains {
         validate_domain_entity(d)?;
@@ -176,7 +182,7 @@ pub(crate) fn is_valid_phc(phc: &str) -> bool {
 }
 
 /// 跨实体用户校验:username 格式 + 唯一性 + 至少一个 admin + password_hash 非空。
-pub(crate) fn validate_users(users: &[UserDefinition]) -> Result<()> {
+pub(crate) fn validate_users(users: &[UserDefinition]) -> ConfigValidationResult<()> {
     let mut seen: HashSet<String> = HashSet::with_capacity(users.len());
     let mut has_admin = false;
     for u in users {
