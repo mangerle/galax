@@ -138,7 +138,7 @@ pub(crate) fn spawn_watcher(
                         sequence = sequence.saturating_add(1);
                         let sent = event_tx
                             .send(ConfigNotification {
-                                sequence,
+                                local_revision: sequence,
                                 config: new_arc.clone(),
                                 mask,
                                 discovery,

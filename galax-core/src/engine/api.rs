@@ -25,8 +25,8 @@ impl RuntimeReadModel for Gateway {
         Gateway::route_count(self)
     }
 
-    fn applied_config_sequence(&self) -> u64 {
-        Gateway::applied_config_sequence(self)
+    fn applied_local_revision(&self) -> u64 {
+        Gateway::applied_local_revision(self)
     }
 
     fn rebuild_fail_count(&self) -> u64 {
@@ -66,8 +66,12 @@ impl LifecycleControl for Gateway {
 
 #[async_trait]
 impl ControlPlaneRuntime for Gateway {
-    async fn apply_dynamic(&self, config: Arc<RuntimeConfig>, sequence: u64) -> anyhow::Result<()> {
-        Gateway::apply_dynamic(self, config, sequence).await
+    async fn apply_dynamic(
+        &self,
+        config: Arc<RuntimeConfig>,
+        local_revision: u64,
+    ) -> anyhow::Result<()> {
+        Gateway::apply_dynamic(self, config, local_revision).await
     }
 
     async fn apply_config_events(
@@ -75,9 +79,9 @@ impl ControlPlaneRuntime for Gateway {
         config: Arc<RuntimeConfig>,
         mask: ChangeMask,
         discovery: &DiscoveryDiff,
-        sequence: u64,
+        local_revision: u64,
     ) {
-        Gateway::apply_config_events(self, config, mask, discovery, sequence).await;
+        Gateway::apply_config_events(self, config, mask, discovery, local_revision).await;
     }
 
     async fn update_global_timeouts(&self, timeout: &TimeoutConfig) -> anyhow::Result<()> {

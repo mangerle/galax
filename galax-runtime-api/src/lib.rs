@@ -61,8 +61,8 @@ pub trait RuntimeReadModel: Send + Sync {
     /// 当前生效路由总数。
     fn route_count(&self) -> usize;
 
-    /// 当前运行快照已应用的实例内配置事件序号。
-    fn applied_config_sequence(&self) -> u64;
+    /// 当前运行快照已应用的实例内本地修订号。
+    fn applied_local_revision(&self) -> u64;
 
     /// 配置快照重建失败累计次数。
     fn rebuild_fail_count(&self) -> u64;
@@ -96,7 +96,11 @@ pub trait LifecycleControl: Send + Sync {
 #[async_trait]
 pub trait ControlPlaneRuntime: RuntimeReadModel + LifecycleControl {
     /// 全量应用动态配置。
-    async fn apply_dynamic(&self, config: Arc<RuntimeConfig>, sequence: u64) -> anyhow::Result<()>;
+    async fn apply_dynamic(
+        &self,
+        config: Arc<RuntimeConfig>,
+        local_revision: u64,
+    ) -> anyhow::Result<()>;
 
     /// 按变更维度应用动态配置事件。
     async fn apply_config_events(
@@ -104,7 +108,7 @@ pub trait ControlPlaneRuntime: RuntimeReadModel + LifecycleControl {
         config: Arc<RuntimeConfig>,
         mask: ChangeMask,
         discovery: &DiscoveryDiff,
-        sequence: u64,
+        local_revision: u64,
     );
 
     /// 热更新全局超时基线。

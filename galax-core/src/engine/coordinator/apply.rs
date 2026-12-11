@@ -1,6 +1,6 @@
 //! 配置应用与运行快照提交。
 //!
-//! 配置编译在控制面状态锁外执行，最终提交阶段再核对基础快照指针、配置事件序号和待重试
+//! 配置编译在控制面状态锁外执行，最终提交阶段再核对基础快照指针、实例内本地修订号和待重试
 //! 维度；发现客户端构建等外部 I/O 在运行快照提交后执行，避免阻塞数据面状态切换。
 
 use std::collections::{HashMap, HashSet};
@@ -46,7 +46,7 @@ struct IncrementalEvent {
     config: Arc<RuntimeConfig>,
     mask: ChangeMask,
     discovery: DiscoveryDiff,
-    sequence: u64,
+    local_revision: u64,
     effective_mask: ChangeMask,
     discovered: Arc<HashSet<ServiceName>>,
     prefetched: PrefetchedOpenapi,
@@ -80,7 +80,7 @@ struct IncrementalEventParams {
     config: Arc<RuntimeConfig>,
     mask: ChangeMask,
     discovery: DiscoveryDiff,
-    sequence: u64,
+    local_revision: u64,
     effective_mask: ChangeMask,
     discovered: Arc<HashSet<ServiceName>>,
     prev: Arc<GatewayGeneration>,
@@ -99,8 +99,9 @@ fn extract_lb_configs(config: &RuntimeConfig) -> LbConfigMaps {
 }
 
 /// 判断事件是否因晚到或重复而应直接丢弃。
-fn sequence_is_stale(sequence: u64, current: u64, pending_dirty: ChangeMask) -> bool {
-    sequence != 0 && (sequence < current || (sequence == current && pending_dirty.is_empty()))
+fn local_revision_is_stale(local_revision: u64, current: u64, pending_dirty: ChangeMask) -> bool {
+    local_revision != 0
+        && (local_revision < current || (local_revision == current && pending_dirty.is_empty()))
 }
 
 /// 按当前有效变更维度决定是否预取远程 OpenAPI。
@@ -124,7 +125,7 @@ fn build_incremental_event(params: IncrementalEventParams) -> IncrementalEvent {
         config,
         mask,
         discovery,
-        sequence,
+        local_revision,
         effective_mask,
         discovered,
         prev,
@@ -150,7 +151,7 @@ fn build_incremental_event(params: IncrementalEventParams) -> IncrementalEvent {
         config,
         mask,
         discovery,
-        sequence,
+        local_revision,
         effective_mask,
         prefetched,
         need_route,
@@ -299,7 +300,7 @@ impl Gateway {
 
     /// 应用动态配置 (全量重构)。
     ///
-    /// `sequence` 为配置仓库事件序号；0 表示调用方没有可用序号。非零序号用于阻止晚到的
+    /// `local_revision` 为配置仓库本地修订号；0 表示调用方没有可用序号。非零序号用于阻止晚到的
     /// 旧配置覆盖已应用的新配置。全量编译在状态锁外执行；若编译期间运行快照变化，会在
     /// 有界重试次数内基于新快照重编译。
     ///
@@ -307,13 +308,17 @@ impl Gateway {
     ///
     /// # Errors
     /// 路由、插件、TLS、MCP 或服务发现配置构建失败时返回错误，并保持旧运行快照不变。
-    pub async fn apply_dynamic(&self, config: Arc<RuntimeConfig>, sequence: u64) -> Result<()> {
-        let initial_sequence = self.applied_config_sequence();
-        if sequence != 0 && sequence < initial_sequence {
+    pub async fn apply_dynamic(
+        &self,
+        config: Arc<RuntimeConfig>,
+        local_revision: u64,
+    ) -> Result<()> {
+        let initial_local_revision = self.applied_local_revision();
+        if local_revision != 0 && local_revision < initial_local_revision {
             log::debug!(
-                "忽略晚到的全量配置快照 [sequence={}，current={}]",
-                sequence,
-                initial_sequence
+                "忽略晚到的全量配置快照 [local_revision={}，current={}]",
+                local_revision,
+                initial_local_revision
             );
             return Ok(());
         }
@@ -322,7 +327,7 @@ impl Gateway {
         let (new_policies, hc_configs) = extract_lb_configs(&config);
         for _ in 0..MAX_FULL_COMPILE_ATTEMPTS {
             let prev = self.engine.state.load_full();
-            if sequence != 0 && sequence < prev.applied_config_sequence {
+            if local_revision != 0 && local_revision < prev.applied_local_revision {
                 return Ok(());
             }
             let discovered = self.control.discovered_services.load_full();
@@ -340,8 +345,8 @@ impl Gateway {
             };
 
             let _guard = self.control.state_mutex.lock().await;
-            let current_sequence = self.applied_config_sequence();
-            if sequence != 0 && sequence < current_sequence {
+            let current_local_revision = self.applied_local_revision();
+            if local_revision != 0 && local_revision < current_local_revision {
                 return Ok(());
             }
             let current_state = self.engine.state.load_full();
@@ -357,13 +362,13 @@ impl Gateway {
                 .await;
             let active_services =
                 collect_active_lb_services(&new_state.route_registry, &discovered);
-            new_state.applied_config_sequence = current_sequence.max(sequence);
+            new_state.applied_local_revision = current_local_revision.max(local_revision);
             let plugin_instance_cache = new_state.runtime.plugin_instance_cache.clone();
             let new_state = Arc::new(new_state);
             self.engine
                 .resources
                 .metrics
-                .set_applied_config_sequence(new_state.applied_config_sequence);
+                .set_applied_local_revision(new_state.applied_local_revision);
             let active_keys =
                 collect_active_plugin_keys(&config.global_plugins, &new_state.route_registry);
             self.engine.state.store(new_state);
@@ -395,7 +400,7 @@ impl Gateway {
 
     /// 按 [`ChangeMask`] 细粒度增量应用配置变更（零深拷贝消费 `Arc<RuntimeConfig>`）。
     ///
-    /// `sequence` 为配置仓库事件序号；0 表示调用方没有可用序号。相同序号且无脏维度时
+    /// `local_revision` 为配置仓库本地修订号；0 表示调用方没有可用序号。相同序号且无脏维度时
     /// 视为重复事件跳过；相同序号存在脏维度时允许重试；更小序号直接丢弃。编译在状态锁外
     /// 执行，提交前若发现运行快照或待重试维度变化，会保留脏维度并等待下一轮重试。
     pub async fn apply_config_events(
@@ -403,10 +408,10 @@ impl Gateway {
         config_arc: Arc<RuntimeConfig>,
         mask: ChangeMask,
         discovery: &DiscoveryDiff,
-        sequence: u64,
+        local_revision: u64,
     ) {
         let Some(event) = self
-            .prepare_incremental_event(config_arc, mask, discovery.clone(), sequence)
+            .prepare_incremental_event(config_arc, mask, discovery.clone(), local_revision)
             .await
         else {
             return;
@@ -423,15 +428,15 @@ impl Gateway {
         config: Arc<RuntimeConfig>,
         mask: ChangeMask,
         discovery: DiscoveryDiff,
-        sequence: u64,
+        local_revision: u64,
     ) -> Option<IncrementalEvent> {
-        let current_sequence = self.applied_config_sequence();
+        let current_local_revision = self.applied_local_revision();
         let pending = *self.control.pending_dirty_mask.lock();
-        if sequence_is_stale(sequence, current_sequence, pending) {
+        if local_revision_is_stale(local_revision, current_local_revision, pending) {
             log::debug!(
-                "忽略晚到或重复的增量配置事件 [sequence={}，current={}]",
-                sequence,
-                current_sequence
+                "忽略晚到或重复的增量配置事件 [local_revision={}，current={}]",
+                local_revision,
+                current_local_revision
             );
             return None;
         }
@@ -440,11 +445,11 @@ impl Gateway {
             prefetch_for_effective_mask(&config, effective_before).await;
 
         let prev = self.engine.state.load_full();
-        if sequence != 0 && sequence < prev.applied_config_sequence {
+        if local_revision != 0 && local_revision < prev.applied_local_revision {
             log::debug!(
-                "忽略晚到的增量配置事件 [sequence={}，current={}]",
-                sequence,
-                prev.applied_config_sequence
+                "忽略晚到的增量配置事件 [local_revision={}，current={}]",
+                local_revision,
+                prev.applied_local_revision
             );
             return None;
         }
@@ -452,7 +457,7 @@ impl Gateway {
         let effective_mask = (mask | pending).without(ChangeMask::USERS);
         if effective_mask.is_empty() {
             let _guard = self.control.state_mutex.lock().await;
-            self.advance_applied_config_sequence(sequence, self.applied_config_sequence());
+            self.advance_applied_local_revision(local_revision, self.applied_local_revision());
             return None;
         }
         let is_full_reload = effective_mask.contains(ChangeMask::FULL_RELOAD);
@@ -468,7 +473,7 @@ impl Gateway {
             config,
             mask,
             discovery,
-            sequence,
+            local_revision,
             effective_mask,
             discovered,
             prev,
@@ -511,13 +516,13 @@ impl Gateway {
         mut new_state: GatewayGeneration,
     ) -> Option<CommittedIncrementalEvent> {
         let _guard = self.control.state_mutex.lock().await;
-        let current_sequence = self.applied_config_sequence();
+        let current_local_revision = self.applied_local_revision();
         let pending_dirty = *self.control.pending_dirty_mask.lock();
-        if sequence_is_stale(event.sequence, current_sequence, pending_dirty) {
+        if local_revision_is_stale(event.local_revision, current_local_revision, pending_dirty) {
             log::debug!(
-                "忽略晚到或重复的增量配置事件 [sequence={}，current={}]",
-                event.sequence,
-                current_sequence
+                "忽略晚到或重复的增量配置事件 [local_revision={}，current={}]",
+                event.local_revision,
+                current_local_revision
             );
             return None;
         }
@@ -537,12 +542,12 @@ impl Gateway {
         }
         let needs_full_discovery_sync = event.is_full_reload
             || (event.effective_mask.contains(ChangeMask::DISCOVERY) && event.discovery.is_empty());
-        new_state.applied_config_sequence = current_sequence.max(event.sequence);
+        new_state.applied_local_revision = current_local_revision.max(event.local_revision);
         let new_state = Arc::new(new_state);
         self.engine
             .resources
             .metrics
-            .set_applied_config_sequence(new_state.applied_config_sequence);
+            .set_applied_local_revision(new_state.applied_local_revision);
         self.engine.state.store(new_state.clone());
         let active_services = collect_active_lb_services(
             &new_state.route_registry,

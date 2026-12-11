@@ -80,8 +80,8 @@ impl ConfigStoreMetrics {
 
 /// 尚未成功提交的外部变更。
 struct PendingReload {
-    /// 已知事件序号；落后恢复路径可能只有最新快照而没有事件序号。
-    sequence: Option<u64>,
+    /// 已知后端修订号；落后恢复路径可能只有最新快照而没有修订号。
+    revision: Option<u64>,
 }
 
 fn next_retry_delay(current: Duration) -> Duration {
@@ -107,8 +107,8 @@ pub struct CachedConfigStore {
     commit_lock: tokio::sync::Mutex<()>,
     shutdown_token: CancellationToken,
     listener_task: Mutex<Option<JoinHandle<()>>>,
-    last_backend_sequence: AtomicU64,
-    revision: AtomicU64,
+    last_backend_revision: AtomicU64,
+    local_revision: AtomicU64,
     metrics: Arc<ConfigStoreMetrics>,
 }
 
@@ -129,8 +129,8 @@ impl CachedConfigStore {
             commit_lock: tokio::sync::Mutex::new(()),
             shutdown_token: CancellationToken::new(),
             listener_task: Mutex::new(None),
-            last_backend_sequence: AtomicU64::new(0),
-            revision: AtomicU64::new(0),
+            last_backend_revision: AtomicU64::new(0),
+            local_revision: AtomicU64::new(0),
             metrics,
         });
         store.start_listener(&mut backend_rx);
@@ -156,7 +156,7 @@ impl CachedConfigStore {
                         store.metrics.reload_retries.inc();
                         let pending = pending_reload
                             .as_ref()
-                            .and_then(|pending| pending.sequence);
+                            .and_then(|pending| pending.revision);
                         match store.reload_pending(pending).await {
                             Ok(()) => {
                                 pending_reload = None;
@@ -166,7 +166,7 @@ impl CachedConfigStore {
                                 store.metrics.record_failure();
                                 retry_delay = next_retry_delay(retry_delay);
                                 log::warn!(
-                                    "配置仓库外部变更重试失败，继续保留旧快照并退避 [pending_sequence={:?}, next_retry={}s]: {:?}",
+                                    "配置仓库外部变更重试失败，继续保留旧快照并退避 [pending_revision={:?}, next_retry={}s]: {:?}",
                                     pending,
                                     retry_delay.as_secs(),
                                     e
@@ -179,21 +179,21 @@ impl CachedConfigStore {
                 };
                 match received {
                     Ok(notification) => {
-                        let sequence = notification.sequence;
-                        if sequence <= store.last_backend_sequence.load(Ordering::Acquire) {
+                        let revision = notification.local_revision;
+                        if revision <= store.last_backend_revision.load(Ordering::Acquire) {
                             continue;
                         }
                         if pending_reload
                             .as_ref()
-                            .and_then(|pending| pending.sequence)
-                            .is_some_and(|pending| sequence < pending)
+                            .and_then(|pending| pending.revision)
+                            .is_some_and(|pending| revision < pending)
                         {
                             continue;
                         }
                         pending_reload = Some(PendingReload {
-                            sequence: Some(sequence),
+                            revision: Some(revision),
                         });
-                        match store.reload_pending(Some(sequence)).await {
+                        match store.reload_pending(Some(revision)).await {
                             Ok(()) => {
                                 pending_reload = None;
                                 retry_delay = Duration::from_secs(1);
@@ -202,8 +202,8 @@ impl CachedConfigStore {
                                 store.metrics.record_failure();
                                 retry_delay = next_retry_delay(Duration::from_secs(1));
                                 log::warn!(
-                                    "配置后端外部变更重载失败，保留当前权威快照并进入重试 [sequence={}, next_retry={}s]: {:?}",
-                                    sequence,
+                                    "配置后端外部变更重载失败，保留当前权威快照并进入重试 [revision={}, next_retry={}s]: {:?}",
+                                    revision,
                                     retry_delay.as_secs(),
                                     e
                                 );
@@ -212,8 +212,8 @@ impl CachedConfigStore {
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         log::warn!("配置后端通知落后 {} 批，从后端重载最新快照", skipped);
-                        let pending = pending_reload.as_ref().and_then(|pending| pending.sequence);
-                        pending_reload = Some(PendingReload { sequence: pending });
+                        let pending = pending_reload.as_ref().and_then(|pending| pending.revision);
+                        pending_reload = Some(PendingReload { revision: pending });
                         match store.reload_pending(pending).await {
                             Ok(()) => {
                                 pending_reload = None;
@@ -238,13 +238,13 @@ impl CachedConfigStore {
         *self.listener_task.lock() = Some(handle);
     }
 
-    /// 重载尚未提交的外部变更；只有成功安装快照后才推进后端事件序号。
-    async fn reload_pending(&self, sequence: Option<u64>) -> ConfigStoreResult<()> {
-        match sequence {
-            Some(sequence) => {
+    /// 重载尚未提交的外部变更；只有成功安装快照后才推进后端修订号。
+    async fn reload_pending(&self, revision: Option<u64>) -> ConfigStoreResult<()> {
+        match revision {
+            Some(revision) => {
                 self.reload_and_commit().await?;
-                self.last_backend_sequence
-                    .store(sequence, Ordering::Release);
+                self.last_backend_revision
+                    .store(revision, Ordering::Release);
             }
             None => self.reload_and_commit().await?,
         }
@@ -272,9 +272,9 @@ impl CachedConfigStore {
             return None;
         }
         self.snapshot.store(config.clone());
-        let sequence = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let local_revision = self.local_revision.fetch_add(1, Ordering::AcqRel) + 1;
         Some(ConfigNotification {
-            sequence,
+            local_revision,
             config,
             mask,
             discovery,
@@ -338,8 +338,8 @@ impl ConfigStore for CachedConfigStore {
         Some(self.snapshot.load_full())
     }
 
-    fn current_sequence(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
+    fn current_local_revision(&self) -> u64 {
+        self.local_revision.load(Ordering::Acquire)
     }
 
     fn shutdown(&self) {

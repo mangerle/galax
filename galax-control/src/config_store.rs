@@ -107,11 +107,11 @@ pub(crate) async fn init_config_store(
         initial.global_plugins.len(),
         initial.services.len()
     );
-    let initial_sequence = store.current_sequence();
+    let initial_local_revision = store.current_local_revision();
     cancellable_startup(
         shutdown,
         "应用初始配置",
-        runtime.apply_dynamic(initial.runtime_snapshot(), initial_sequence),
+        runtime.apply_dynamic(initial.runtime_snapshot(), initial_local_revision),
     )
     .await?;
 
@@ -171,8 +171,8 @@ async fn apply_notification(
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
     log::info!(
-        "收到配置变更事件 [sequence={}, summary={}]，开始增量应用(零拷贝共享快照)",
-        notification.sequence,
+        "收到配置变更事件 [local_revision={}, summary={}]，开始增量应用(零拷贝共享快照)",
+        notification.local_revision,
         notification.mask.summary()
     );
     let applied = cancellable_control(
@@ -181,7 +181,7 @@ async fn apply_notification(
             notification.runtime(),
             notification.mask,
             &notification.discovery,
-            notification.sequence,
+            notification.local_revision,
         ),
     )
     .await;
@@ -216,7 +216,7 @@ async fn recover_from_lag(
     };
     let applied = cancellable_control(
         shutdown,
-        runtime.apply_dynamic(config.runtime_snapshot(), store.current_sequence()),
+        runtime.apply_dynamic(config.runtime_snapshot(), store.current_local_revision()),
     )
     .await;
     match applied {
@@ -256,7 +256,7 @@ async fn retry_pending_changes(
             config.runtime_snapshot(),
             ChangeMask::EMPTY,
             &DiscoveryDiff::default(),
-            store.current_sequence(),
+            store.current_local_revision(),
         ),
     )
     .await;

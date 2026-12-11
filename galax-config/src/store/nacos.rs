@@ -472,7 +472,7 @@ impl NacosConfigListener {
                     if !mask.is_empty() {
                         let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         Some(ConfigNotification {
-                            sequence: seq,
+                            local_revision: seq,
                             config: new_arc.clone(),
                             mask,
                             discovery,

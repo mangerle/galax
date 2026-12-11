@@ -380,8 +380,9 @@ pub trait ConfigStore: Send + Sync {
 - `modify_all` 在后端写成功后持提交锁安装新快照，并立即广播与上一权威快照的真实差异；控制台与数据面共享同一 Arc 快照。
 - 外部变更通知只作为唤醒信号，监听任务重新读取后端最新内容后提交，晚到旧事件不会覆盖新状态。
 - 通知携带单调递增 `sequence`，重复或落后事件被丢弃；订阅落后时直接全量重载。
-- `ConfigStore::current_sequence()` 暴露当前权威内存快照的事件序号；控制面启动、Lagged 恢复和脏维度重试均使用该序号提交运行快照，数据面通过 `/health` 与 Prometheus 指标报告 `applied_config_sequence`。
-- 仅管理面用户变更不重建数据面路由或插件，但会推进已应用序号，避免多实例状态视图把权威配置已前进误判为实例未收敛。
+- `ConfigStore::current_local_revision()` 暴露当前配置仓库实例的本地修订号；控制面启动、Lagged 恢复和脏维度重试均使用该值提交运行快照，数据面通过 `/health` 与 Prometheus 指标报告 `applied_local_revision`。
+- 本地修订号不保证跨实例唯一或可比；跨进程持久版本必须由具体后端提供。
+- 仅管理面用户变更不重建数据面路由或插件，但会推进本地修订号，使实例内状态与已消费配置保持同序。
 - 配置编译与远程 OpenAPI 预取在运行快照提交锁外执行；发现客户端网络构建在快照提交后由独立写锁串行回收，失败只登记 DISCOVERY 脏维度，不阻塞已提交配置生效。
 - 后端不再必须在广播前推进 `prev`；广播失败时保留旧 diff 基线，由下一次变更累积差异，根治永久漏维度。
 - 控制台不再维护 500ms TTL 与 SingleFlight 缓存，写后可见性由同一提交管线保证。
@@ -398,7 +399,7 @@ ConfigStore: Send + Sync（object-safe，可作为 Arc<dyn ConfigStore>）
 ├── modify_all_snapshot(闭包) // 写后返回共享快照（快照装饰器使用）
 ├── subscribe()              // 唯一通知通道（broadcast<ConfigNotification>，必填）
 ├── snapshot()               // 权威只读快照；裸后端默认 None，装饰器返回 Arc<DynamicConfig>
-├── current_sequence()       // 当前权威事件序号；用于多实例收敛观测与旧事件防回退
+├── current_local_revision()       // 当前实例本地修订号；用于旧事件防回退，不可跨实例比较
 └── shutdown()               // 停止监听/轮询任务
 ```
 

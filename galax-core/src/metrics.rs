@@ -34,8 +34,8 @@ pub(crate) struct GatewayMetrics {
     pub(crate) config_rebuild_failures: IntCounter,
     /// 当前生效路由数。
     pub(crate) routes_count: IntGauge,
-    /// 当前已应用配置事件序号。
-    pub(crate) applied_config_sequence: IntGauge,
+    /// 当前已应用实例内本地修订号。
+    pub(crate) applied_local_revision: IntGauge,
     /// 当前 WebSocket 活跃连接数。
     pub(crate) ws_active_connections: IntGauge,
     /// 上游连接建立与复用计数。
@@ -103,9 +103,9 @@ impl GatewayMetrics {
         )?;
         let routes_count =
             register_int_gauge_with_registry!("galax_routes_count", "当前生效路由总数", &registry)?;
-        let applied_config_sequence = register_int_gauge_with_registry!(
-            "galax_applied_config_sequence",
-            "当前实例已应用的配置事件序号",
+        let applied_local_revision = register_int_gauge_with_registry!(
+            "galax_applied_local_revision",
+            "当前实例已应用的实例内本地修订号",
             &registry
         )?;
         let ws_active_connections = register_int_gauge_with_registry!(
@@ -162,7 +162,7 @@ impl GatewayMetrics {
             active_requests,
             config_rebuild_failures,
             routes_count,
-            applied_config_sequence,
+            applied_local_revision,
             ws_active_connections,
             upstream_connections,
             mcp_requests,
@@ -173,10 +173,10 @@ impl GatewayMetrics {
         })
     }
 
-    /// 将无符号配置事件序号安全转换为 Prometheus 有符号 gauge。
-    pub(crate) fn set_applied_config_sequence(&self, sequence: u64) {
-        self.applied_config_sequence
-            .set(i64::try_from(sequence).unwrap_or(i64::MAX));
+    /// 将无符号实例内本地修订号安全转换为 Prometheus 有符号 gauge。
+    pub(crate) fn set_applied_local_revision(&self, local_revision: u64) {
+        self.applied_local_revision
+            .set(i64::try_from(local_revision).unwrap_or(i64::MAX));
     }
 }
 

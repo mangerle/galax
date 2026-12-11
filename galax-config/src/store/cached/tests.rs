@@ -61,7 +61,7 @@ impl ConfigStore for MemoryStore {
 }
 
 #[tokio::test]
-async fn failed_backend_reload_retries_without_advancing_sequence() {
+async fn failed_backend_reload_retries_without_advancing_revision() {
     let backend = Arc::new(MemoryStore::default());
     let sender = backend.sender();
     let store = CachedConfigStore::new(backend.clone())
@@ -77,7 +77,7 @@ async fn failed_backend_reload_retries_without_advancing_sequence() {
     backend.load_failures_remaining.store(1, Ordering::Release);
     sender
         .send(ConfigNotification {
-            sequence: 7,
+            local_revision: 7,
             config: Arc::new(DynamicConfig::default()),
             mask: super::super::ChangeMask::FULL_RELOAD,
             discovery: Default::default(),
@@ -86,9 +86,9 @@ async fn failed_backend_reload_retries_without_advancing_sequence() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        store.last_backend_sequence.load(Ordering::Acquire),
+        store.last_backend_revision.load(Ordering::Acquire),
         0,
-        "加载失败时不得提前推进后端事件序号"
+        "加载失败时不得提前推进后端修订号"
     );
 
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -105,9 +105,9 @@ async fn failed_backend_reload_retries_without_advancing_sequence() {
     .await
     .expect("重试应在退避后成功提交快照");
     assert_eq!(
-        store.last_backend_sequence.load(Ordering::Acquire),
+        store.last_backend_revision.load(Ordering::Acquire),
         7,
-        "只有成功提交后才能推进事件序号"
+        "只有成功提交后才能推进修订号"
     );
 }
 
@@ -128,7 +128,11 @@ async fn write_commits_snapshot_and_notification_immediately() {
     let notification = rx.recv().await.expect("写后通知");
     assert!(notification.mask.contains(super::super::ChangeMask::ROUTES));
     assert_eq!(notification.config.routes.len(), 1);
-    assert_eq!(store.current_sequence(), 1, "写入成功后应暴露权威事件序号");
+    assert_eq!(
+        store.current_local_revision(),
+        1,
+        "写入成功后应暴露权威修订号"
+    );
 }
 
 #[tokio::test]
@@ -150,7 +154,7 @@ async fn stale_backend_event_reloads_authoritative_latest_config() {
 
     sender
         .send(ConfigNotification {
-            sequence: 1,
+            local_revision: 1,
             config: Arc::new(DynamicConfig::default()),
             mask: super::super::ChangeMask::FULL_RELOAD,
             discovery: Default::default(),

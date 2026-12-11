@@ -64,7 +64,7 @@ impl ObservabilityApp {
             "lifecycle": self.runtime.lifecycle().as_str(),
             "version": env!("CARGO_PKG_VERSION"),
             "route_count": self.runtime.route_count(),
-            "applied_config_sequence": self.runtime.applied_config_sequence(),
+            "applied_local_revision": self.runtime.applied_local_revision(),
             "rebuild_failures": self.runtime.rebuild_fail_count(),
         });
         json_response(&body)

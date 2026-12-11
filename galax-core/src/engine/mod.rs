@@ -167,8 +167,8 @@ pub(crate) struct GatewayGenerationRuntime {
 /// 网关原子发布代际。
 ///
 /// 路由、插件、TLS、MCP、LB、发现源、插件实例缓存与会话注册表句柄全部由同一个
-/// `ArcSwap` 原子切换；`generation_id` 单调递增，`applied_config_sequence` 记录外部
-/// 配置事件序号。请求一次 load 后固定使用同代际组件，避免热更新撕裂窗口。
+/// `ArcSwap` 原子切换；`generation_id` 单调递增，`applied_local_revision` 记录外部
+/// 实例内本地修订号。请求一次 load 后固定使用同代际组件，避免热更新撕裂窗口。
 #[derive(Clone)]
 pub(crate) struct GatewayGeneration {
     /// 当前数据面代际编号，仅用于观测和测试，不参与配置回滚。
@@ -187,8 +187,8 @@ pub(crate) struct GatewayGeneration {
     pub(crate) base_config: Arc<RuntimeConfig>,
     /// 与当前路由快照同版本的全局超时基线。
     pub(crate) global_timeouts: GlobalTimeouts,
-    /// 当前运行快照已应用的配置事件序号；0 表示尚未消费带序号的外部事件。
-    pub(crate) applied_config_sequence: u64,
+    /// 当前运行快照已应用的实例内本地修订号；0 表示尚未消费带序号的外部事件。
+    pub(crate) applied_local_revision: u64,
 }
 
 /// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。
@@ -266,7 +266,7 @@ impl Gateway {
             runtime,
         })?;
         resources.metrics.routes_count.set(route_count as i64);
-        resources.metrics.set_applied_config_sequence(0);
+        resources.metrics.set_applied_local_revision(0);
 
         let dns_cache = mini_moka::sync::Cache::builder()
             .max_capacity(1024)
@@ -402,8 +402,8 @@ impl Gateway {
         state.route_registry.route_count() + state.dynamic_routes.len()
     }
 
-    /// 返回当前运行快照已应用的配置事件序号。
-    pub fn applied_config_sequence(&self) -> u64 {
-        self.engine.state.load().applied_config_sequence
+    /// 返回当前运行快照已应用的实例内本地修订号。
+    pub fn applied_local_revision(&self) -> u64 {
+        self.engine.state.load().applied_local_revision
     }
 }

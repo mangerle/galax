@@ -296,7 +296,7 @@ async fn run_poller_loop(
         if !mask.is_empty() {
             let sent = event_tx
                 .send(ConfigNotification {
-                    sequence: seq,
+                    local_revision: seq,
                     config: new_arc.clone(),
                     mask,
                     discovery,

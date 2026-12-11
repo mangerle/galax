@@ -84,7 +84,7 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(GatewayGen
             )),
             base_config,
             global_timeouts: global_timeouts.clone(),
-            applied_config_sequence: 0,
+            applied_local_revision: 0,
         },
         merged_count,
     ))
@@ -185,7 +185,7 @@ pub(crate) fn try_rebuild_state_selective(
         mcp,
         base_config,
         global_timeouts: global_timeouts.clone(),
-        applied_config_sequence: prev.applied_config_sequence,
+        applied_local_revision: prev.applied_local_revision,
     })
 }
 
@@ -267,6 +267,6 @@ pub(crate) fn rebuild_state_with_timeouts(
         mcp: current.mcp.clone(),
         base_config: base,
         global_timeouts: new_global,
-        applied_config_sequence: current.applied_config_sequence,
+        applied_local_revision: current.applied_local_revision,
     })
 }

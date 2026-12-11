@@ -277,7 +277,7 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
 }
 
 #[tokio::test]
-async fn test_stale_config_sequence_does_not_overwrite_newer_runtime_state() {
+async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state() {
     let lb = Arc::new(LoadBalancerRegistry::default());
     let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {
@@ -297,7 +297,7 @@ async fn test_stale_config_sequence_does_not_overwrite_newer_runtime_state() {
     gw.apply_dynamic(Arc::new(config), 10)
         .await
         .expect("新版本配置应应用成功");
-    assert_eq!(gw.applied_config_sequence(), 10);
+    assert_eq!(gw.applied_local_revision(), 10);
     assert_eq!(gw.route_count(), 1);
 
     let mut stale = RuntimeConfig::default();
@@ -322,7 +322,7 @@ async fn test_stale_config_sequence_does_not_overwrite_newer_runtime_state() {
     )
     .await;
 
-    assert_eq!(gw.applied_config_sequence(), 10);
+    assert_eq!(gw.applied_local_revision(), 10);
     assert_eq!(gw.route_count(), 1);
     let state = gw.engine.state.load_full();
     assert!(
@@ -333,7 +333,7 @@ async fn test_stale_config_sequence_does_not_overwrite_newer_runtime_state() {
 }
 
 #[tokio::test]
-async fn test_admin_only_change_advances_applied_sequence_without_route_rebuild() {
+async fn test_admin_only_change_advances_applied_local_revision_without_route_rebuild() {
     let lb = Arc::new(LoadBalancerRegistry::default());
     let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {
@@ -364,7 +364,7 @@ async fn test_admin_only_change_advances_applied_sequence_without_route_rebuild(
     .await;
 
     let state = gw.engine.state.load_full();
-    assert_eq!(state.applied_config_sequence, 11);
+    assert_eq!(state.applied_local_revision, 11);
     assert_eq!(state.route_registry.route_count(), routes_before);
 }
 
