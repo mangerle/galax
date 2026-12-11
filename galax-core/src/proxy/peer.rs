@@ -66,17 +66,24 @@ impl ProxyEngine {
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
-        let lb = if let Some(prebound) = ctx.compiled_lb() {
-            prebound.clone()
-        } else {
-            let lb_registry = self.lb_registry();
-            match lb_registry.get_ready(service_name) {
-                Some(cached) => cached,
-                None => lb_registry
+        let (lb, policy) = if let Some(binding) = ctx.compiled_lb() {
+            let lb = match binding.lb.as_ref() {
+                Some(prebound) => prebound.clone(),
+                None => self
+                    .lb_registry()
                     .get_or_create_load_balancer(service_name)
                     .await
                     .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?,
-            }
+            };
+            (lb, binding.policy)
+        } else {
+            let lb = self
+                .lb_registry()
+                .get_or_create_load_balancer(service_name)
+                .await
+                .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+            let policy = lb.policy();
+            (lb, policy)
         };
 
         let has_peer_filter = ctx.plugins().is_some_and(|p| p.has_upstream_peer_filters());
@@ -84,7 +91,7 @@ impl ProxyEngine {
         let has_failed_exclusions = !failed_list.is_empty();
 
         let (node, track_conns) = if has_peer_filter || has_failed_exclusions {
-            let compiled = lb.healthy_nodes();
+            let compiled = lb.healthy_nodes_for_policy(policy);
             let mut candidates = PeerCandidates::from_indexed(
                 compiled
                     .nodes
@@ -142,7 +149,7 @@ impl ProxyEngine {
         } else {
             let mut ip_buf = [0u8; 16];
             let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
-            lb.select_primary(hash_key)
+            lb.select_primary_with_policy(policy, hash_key)
                 .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?
         };
 

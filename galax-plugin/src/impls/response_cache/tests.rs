@@ -264,7 +264,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
                 if h.is_empty() {
                     continue;
                 }
-                if h == "*" || !plugin.runtime.load().vary_headers.contains(&h) {
+                if h == "*" || !plugin.runtime.vary_headers.contains(&h) {
                     ctx.get_state_mut::<PendingCacheState>().unwrap().skip = true;
                 }
             }
@@ -299,7 +299,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
                 if h.is_empty() {
                     continue;
                 }
-                if h == "*" || !plugin.runtime.load().vary_headers.contains(&h) {
+                if h == "*" || !plugin.runtime.vary_headers.contains(&h) {
                     ctx2.get_state_mut::<PendingCacheState>().unwrap().skip = true;
                 }
             }
@@ -343,7 +343,7 @@ fn test_auth_cache_isolation_without_vary() {
     let state = ctx.get_state_mut::<PendingCacheState>().unwrap();
     if state.has_auth_header {
         let auth_in_vary =
-            plugin.runtime.load().vary_headers.iter().any(|h| {
+            plugin.runtime.vary_headers.iter().any(|h| {
                 h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("cookie")
             });
         if !auth_in_vary {
@@ -358,28 +358,31 @@ fn test_auth_cache_isolation_without_vary() {
 }
 
 #[test]
-fn test_reconfigure_ttl_keeps_namespace_but_bound_change_requires_new_instance() {
+fn test_fork_keeps_old_generation_unchanged_and_bound_change_requires_new_instance() {
     let plugin = ResponseCachePlugin::new(ResponseCacheConfig {
         default_ttl_secs: 300,
         ..Default::default()
     })
     .expect("构造响应缓存插件");
-    let namespace_before = plugin.runtime.load().namespace.clone();
+    let namespace_before = plugin.runtime.namespace.clone();
     assert!(
         plugin
-            .try_reconfigure(Some(&serde_json::json!({ "default_ttl_secs": 600 })))
-            .expect("TTL 热更新")
+            .fork_with_config(Some(&serde_json::json!({ "default_ttl_secs": 600 })))
+            .expect("TTL 配置派生")
+            .is_some(),
+        "仅运行参数变化时应派生共享缓存的新实例"
     );
-    assert_eq!(plugin.runtime.load().default_ttl_secs, 600);
+    assert_eq!(plugin.runtime.default_ttl_secs, 300);
     assert_eq!(
-        plugin.runtime.load().namespace,
-        namespace_before,
-        "TTL 调整不得改变缓存命名空间"
+        plugin.runtime.namespace, namespace_before,
+        "派生新代际不得修改旧实例命名空间"
     );
 
     assert!(
-        !plugin
-            .try_reconfigure(Some(&serde_json::json!({ "max_entries": 1 })))
+        plugin
+            .fork_with_config(Some(&serde_json::json!({ "max_entries": 1 })))
             .expect("边界变化应返回需重建而非错误")
+            .is_none(),
+        "缓存容量边界变化必须创建独立实例"
     );
 }

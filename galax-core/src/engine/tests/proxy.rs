@@ -248,6 +248,73 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
 }
 
 #[test]
+fn test_plugin_cache_forks_config_generation_without_mutating_old_instance() {
+    let cache = PluginInstanceCache::default();
+    let original = PluginDefinition {
+        name: "RateLimit".to_string(),
+        order: 0,
+        args: Some(serde_json::json!({
+            "algorithm": { "type": "TokenBucket", "capacity": 10, "refill_rate": 1 }
+        })),
+    };
+    let updated = PluginDefinition {
+        name: "RateLimit".to_string(),
+        order: 0,
+        args: Some(serde_json::json!({
+            "algorithm": { "type": "TokenBucket", "capacity": 20, "refill_rate": 2 }
+        })),
+    };
+
+    let old_plugin = cache.get_or_create("route-a", 0, &original).unwrap();
+    let reused = cache.get_or_create("route-a", 0, &original).unwrap();
+    assert!(Arc::ptr_eq(&old_plugin, &reused), "同配置必须复用同一实例");
+
+    let new_plugin = cache.get_or_create("route-a", 0, &updated).unwrap();
+    assert!(
+        !Arc::ptr_eq(&old_plugin, &new_plugin),
+        "配置变化必须派生新实例，旧代际继续持有旧实例"
+    );
+    let updated_again = cache.get_or_create("route-a", 0, &updated).unwrap();
+    assert!(
+        Arc::ptr_eq(&new_plugin, &updated_again),
+        "新配置稳定后必须复用新代际实例"
+    );
+}
+
+#[test]
+fn test_plugin_cache_serializes_concurrent_config_generation() {
+    let cache = PluginInstanceCache::default();
+    let original = PluginDefinition {
+        name: "RateLimit".to_string(),
+        order: 0,
+        args: Some(serde_json::json!({
+            "algorithm": { "type": "TokenBucket", "capacity": 10, "refill_rate": 1 }
+        })),
+    };
+    let updated = PluginDefinition {
+        name: "RateLimit".to_string(),
+        order: 0,
+        args: Some(serde_json::json!({
+            "algorithm": { "type": "TokenBucket", "capacity": 20, "refill_rate": 2 }
+        })),
+    };
+    let _ = cache.get_or_create("route-a", 0, &original).unwrap();
+
+    let left_cache = cache.clone();
+    let right_cache = cache.clone();
+    let left_def = updated.clone();
+    let right_def = updated.clone();
+    let left = std::thread::spawn(move || left_cache.get_or_create("route-a", 0, &left_def));
+    let right = std::thread::spawn(move || right_cache.get_or_create("route-a", 0, &right_def));
+    let left = left.join().expect("左线程不应 panic").unwrap();
+    let right = right.join().expect("右线程不应 panic").unwrap();
+    assert!(
+        Arc::ptr_eq(&left, &right),
+        "同一插件槽位的并发热更新必须收敛到同一新代际实例"
+    );
+}
+
+#[test]
 fn test_plugin_instance_cache_isolated_between_gateways() {
     let mut cfg1 = RuntimeConfig::default();
     cfg1.global_plugins.push(PluginDefinition {

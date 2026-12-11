@@ -100,16 +100,6 @@ impl AdaptiveController {
         }
     }
 
-    /// 原位热更新控制器参数（保留已采样的 `min_rtt_nanos` 与动态并发窗口）。
-    pub fn reconfigure(&self, new_cfg: ControllerConfig) {
-        let clamped = self
-            .limit
-            .load(Ordering::Relaxed)
-            .clamp(new_cfg.min_concurrency, new_cfg.max_concurrency);
-        self.limit.store(clamped, Ordering::Relaxed);
-        self.config.store(Arc::new(new_cfg));
-    }
-
     /// 获取当前在途并发数
     pub fn current_concurrency(&self) -> usize {
         self.current_concurrency.load(Ordering::Relaxed)

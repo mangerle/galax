@@ -42,7 +42,7 @@ struct BreakerFallback {
 }
 
 pub struct CircuitBreakerPlugin {
-    fallback: ArcSwap<BreakerFallback>,
+    fallback: BreakerFallback,
     runtime: Mutex<BreakerRuntime>,
     /// 请求热路径无锁读取的状态视图，由状态机变更后发布。
     view: ArcSwap<BreakerView>,
@@ -65,10 +65,10 @@ impl CircuitBreakerPlugin {
         });
         let view = runtime.view();
         Self {
-            fallback: ArcSwap::new(Arc::new(BreakerFallback {
+            fallback: BreakerFallback {
                 status: params.fallback_status,
                 body: bytes::Bytes::from(params.fallback_body),
-            })),
+            },
             runtime: Mutex::new(runtime),
             view: ArcSwap::new(Arc::new(view)),
         }
@@ -88,35 +88,6 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             | PluginPhases::ON_PROXY_ERROR
             | PluginPhases::RESPONSE_FILTER
             | PluginPhases::LOGGING
-    }
-
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
-        let val = match args {
-            Some(serde_json::Value::Null) | None => serde_json::json!({}),
-            Some(v) => v.clone(),
-        };
-        let cfg: CircuitBreakerConfig = serde_json::from_value(val)?;
-        let params = parse_circuit_breaker_params(cfg)?;
-        self.fallback.store(Arc::new(BreakerFallback {
-            status: params.fallback_status,
-            body: bytes::Bytes::from(params.fallback_body),
-        }));
-        let thresholds = BreakerThresholds {
-            failure_rate_threshold: params.failure_rate_threshold,
-            slow_call_rate_threshold: params.slow_call_rate_threshold,
-            sliding_window_size: params.sliding_window_size,
-            minimum_number_of_calls: params.minimum_number_of_calls,
-        };
-        let mut runtime = self.runtime.lock();
-        runtime.reconfigure(state_machine::BreakerRuntimeConfig {
-            thresholds,
-            wait_duration: params.wait_duration_in_open_state,
-            slow_call_duration_ms: params.slow_call_duration_ms,
-            probe_timeout: params.probe_timeout,
-            half_open_success_threshold: params.half_open_success_threshold,
-        });
-        self.publish_view(&runtime);
-        Ok(true)
     }
 
     fn request_filter<'a>(
@@ -142,7 +113,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
                 }
             };
             if !allow {
-                let fb = self.fallback.load();
+                let fb = &self.fallback;
                 return Ok(PluginAction::ShortCircuit {
                     status: fb.status,
                     body: fb.body.clone(),

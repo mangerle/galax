@@ -1,10 +1,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
-use super::AlgorithmSpec;
 use super::limiter::{RateLimitDecision, RateLimiter};
 
 /// 分桶数量。
@@ -50,14 +48,14 @@ struct SlidingWindowState {
     buckets: [Bucket; NUM_BUCKETS],
     /// 创建或窗口大小变更重置的时间点，用于计算高精度相对毫秒数
     start_time: Instant,
-    /// 记录当前桶数组对应的分桶宽度与桶数，热更新仅变更 `max_requests` 时保留全部历史计数
+    /// 记录当前桶数组对应的分桶宽度与桶数，用于检测参数布局变化并安全重置历史计数
     last_bucket_width_ms: u64,
     last_effective_buckets: usize,
 }
 
-/// 滑动窗口限流器(分桶高效实现，共享热更新参数句柄)。
+/// 滑动窗口限流器(分桶高效实现，参数在同一插件代际内不可变)。
 pub struct SlidingWindowLimiter {
-    params: Arc<ArcSwap<SlidingWindowParams>>,
+    params: SlidingWindowParams,
     state: Mutex<SlidingWindowState>,
 }
 
@@ -65,20 +63,17 @@ impl SlidingWindowLimiter {
     /// 创建一个分桶滑动窗口限流器。
     pub fn new(window: Duration, max_requests: u32) -> Self {
         let params = SlidingWindowParams::from_window(window.as_millis() as u64, max_requests);
-        Self::with_shared_params(Arc::new(ArcSwap::from_pointee(params)), params)
+        Self::with_params(params)
     }
 
-    fn with_shared_params(
-        params: Arc<ArcSwap<SlidingWindowParams>>,
-        init: SlidingWindowParams,
-    ) -> Self {
+    fn with_params(params: SlidingWindowParams) -> Self {
         Self {
             params,
             state: Mutex::new(SlidingWindowState {
                 buckets: [Bucket::default(); NUM_BUCKETS],
                 start_time: Instant::now(),
-                last_bucket_width_ms: init.bucket_width_ms,
-                last_effective_buckets: init.effective_buckets,
+                last_bucket_width_ms: params.bucket_width_ms,
+                last_effective_buckets: params.effective_buckets,
             }),
         }
     }
@@ -86,7 +81,7 @@ impl SlidingWindowLimiter {
 
 impl RateLimiter for SlidingWindowLimiter {
     fn try_acquire(&self) -> RateLimitDecision {
-        let p = self.params.load();
+        let p = self.params;
         let mut state = self.state.lock();
         let now = Instant::now();
         if state.last_bucket_width_ms != p.bucket_width_ms
@@ -150,24 +145,7 @@ impl RateLimiter for SlidingWindowLimiter {
     }
 
     fn new_instance(&self) -> Arc<dyn RateLimiter> {
-        let cur = *self.params.load_full();
-        Arc::new(SlidingWindowLimiter::with_shared_params(
-            self.params.clone(),
-            cur,
-        ))
-    }
-
-    fn reconfigure(&self, spec: &AlgorithmSpec) -> bool {
-        let AlgorithmSpec::SlidingWindow {
-            window_ms,
-            max_requests,
-        } = spec
-        else {
-            return false;
-        };
-        let next = SlidingWindowParams::from_window(*window_ms, *max_requests);
-        self.params.store(Arc::new(next));
-        true
+        Arc::new(SlidingWindowLimiter::with_params(self.params))
     }
 
     fn algorithm(&self) -> &'static str {
@@ -205,7 +183,7 @@ mod tests {
                 // 最早请求将在窗口后滑出,容忍调度抖动;
                 // ceil 分桶下实际窗口 = effective_buckets × bucket_width(可能略大于配置)
                 let ms = retry_after_ms.expect("拒绝时应给出 retry_after_ms");
-                let params = lb.params.load();
+                let params = lb.params;
                 let actual_window = params.effective_buckets as u64 * params.bucket_width_ms;
                 assert!(
                     ms <= actual_window,

@@ -228,9 +228,9 @@ struct AdaptiveRuntimeConfig {
 /// 自适应过载保护插件（Adaptive Concurrency & Load Shedding）
 pub struct AdaptiveConcurrencyPlugin {
     controller: Arc<AdaptiveController>,
-    runtime: arc_swap::ArcSwap<AdaptiveRuntimeConfig>,
-    /// CPU 联动采样器租约；配置关闭 CPU 阈值时主动释放。
-    cpu_sampler: parking_lot::Mutex<Option<CpuSamplerLease>>,
+    runtime: AdaptiveRuntimeConfig,
+    /// CPU 联动采样器租约；随插件实例生命周期自动释放。
+    _cpu_sampler: Option<CpuSamplerLease>,
 }
 
 fn validate_config_fields(
@@ -276,12 +276,12 @@ impl AdaptiveConcurrencyPlugin {
 
         Ok(Self {
             controller,
-            runtime: arc_swap::ArcSwap::new(Arc::new(AdaptiveRuntimeConfig {
+            runtime: AdaptiveRuntimeConfig {
                 priority_header: header_name,
                 reject_status: config.reject_status,
                 reject_body: bytes::Bytes::from(reject_json.to_string()),
-            })),
-            cpu_sampler: parking_lot::Mutex::new(cpu_sampler),
+            },
+            _cpu_sampler: cpu_sampler,
         })
     }
 
@@ -300,48 +300,12 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING
     }
 
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
-        let val = match args {
-            Some(serde_json::Value::Null) | None => serde_json::json!({}),
-            Some(v) => v.clone(),
-        };
-        let config: AdaptiveConcurrencyConfig = serde_json::from_value(val)?;
-        let header_name = validate_config_fields(&config)?;
-        let mut sampler = self.cpu_sampler.lock();
-        if config.cpu_threshold.is_some() && sampler.is_none() {
-            *sampler = Some(acquire_cpu_sampler()?);
-        } else if config.cpu_threshold.is_none() {
-            *sampler = None;
-        }
-        drop(sampler);
-        self.controller.reconfigure(ControllerConfig {
-            min_concurrency: config.min_concurrency,
-            max_concurrency: config.max_concurrency,
-            initial_concurrency: config.initial_concurrency,
-            sample_window_requests: config.sample_window_requests,
-            min_rtt_probe_interval: Duration::from_secs(config.min_rtt_probe_interval_secs),
-            min_rtt_probe_duration: Duration::from_secs(config.min_rtt_probe_duration_secs),
-            headroom: config.headroom,
-            cpu_threshold: config.cpu_threshold,
-        });
-        let reject_json = serde_json::json!({
-            "code": config.reject_status,
-            "message": config.reject_message,
-        });
-        self.runtime.store(Arc::new(AdaptiveRuntimeConfig {
-            priority_header: header_name,
-            reject_status: config.reject_status,
-            reject_body: bytes::Bytes::from(reject_json.to_string()),
-        }));
-        Ok(true)
-    }
-
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let rt = self.runtime.load();
+        let rt = &self.runtime;
         self.controller.update_cpu_usage(global_cpu_usage());
         let priority = session
             .req_header()

@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 /// HTTP 响应缓存插件：对可缓存的请求在网关层缓存响应，短路返回以极大降低后端压力与延迟。
 pub struct ResponseCachePlugin {
     cache: ArcSwap<Cache<ResponseCacheKey, Arc<CacheEntry>>>,
-    runtime: ArcSwap<ResponseCacheRuntime>,
+    runtime: ResponseCacheRuntime,
     max_memory_bytes: u64,
     max_entries: usize,
     body_budget: BodyBudgetCell,
@@ -48,7 +48,7 @@ impl ResponseCachePlugin {
         let runtime = build_runtime(&config);
         Ok(Self {
             cache: ArcSwap::from_pointee(cache),
-            runtime: ArcSwap::from_pointee(runtime),
+            runtime,
             max_memory_bytes: config.max_memory_bytes,
             max_entries: config.max_entries,
             body_budget: BodyBudgetCell::default(),
@@ -64,9 +64,9 @@ impl ResponseCachePlugin {
         query: Option<&str>,
         headers: Option<&http::HeaderMap>,
     ) -> ResponseCacheKey {
-        let runtime = self.runtime.load();
+        let runtime = &self.runtime;
         ResponseCacheKey::build(ResponseCacheKeyInput {
-            runtime: &runtime,
+            runtime,
             host,
             method,
             path,
@@ -85,9 +85,9 @@ impl ResponseCachePlugin {
         query: Option<&str>,
         headers: Option<&http::HeaderMap>,
     ) -> ResponseCacheKey {
-        let runtime = self.runtime.load();
+        let runtime = &self.runtime;
         ResponseCacheKey::build(ResponseCacheKeyInput {
-            runtime: &runtime,
+            runtime,
             host,
             method,
             path,
@@ -127,7 +127,10 @@ impl GatewayPlugin for ResponseCachePlugin {
         }
     }
 
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
+    fn fork_with_config(
+        &self,
+        args: Option<&serde_json::Value>,
+    ) -> crate::PluginResult<Option<Arc<dyn GatewayPlugin>>> {
         let val = match args {
             Some(serde_json::Value::Null) | None => serde_json::json!({}),
             Some(value) => value.clone(),
@@ -136,10 +139,15 @@ impl GatewayPlugin for ResponseCachePlugin {
         if config.max_memory_bytes != self.max_memory_bytes
             || config.max_entries != self.max_entries
         {
-            return Ok(false);
+            return Ok(None);
         }
-        self.runtime.store(Arc::new(build_runtime(&config)));
-        Ok(true)
+        Ok(Some(Arc::new(Self {
+            cache: ArcSwap::new(self.cache.load_full()),
+            runtime: build_runtime(&config),
+            max_memory_bytes: config.max_memory_bytes,
+            max_entries: config.max_entries,
+            body_budget: BodyBudgetCell::default(),
+        })))
     }
 
     fn request_filter<'a>(
@@ -148,7 +156,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            let runtime = self.runtime.load();
+            let runtime = &self.runtime;
             let req_header = session.req_header();
             let method = req_header.method.as_str();
 
@@ -333,7 +341,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
-        let runtime = self.runtime.load();
+        let runtime = &self.runtime;
         // 注入 X-Cache: MISS 响应头
         let _ = upstream_response.insert_header("X-Cache", "MISS");
 

@@ -64,18 +64,6 @@ impl BreakerRuntime {
         }
     }
 
-    /// 原位更新熔断器阈值与时间配置，保留当前状态机阶段与滑动窗口历史记录。
-    pub fn reconfigure(&mut self, config: BreakerRuntimeConfig) {
-        self.window.thresholds = config.thresholds;
-        while self.window.records.len() > config.thresholds.sliding_window_size {
-            self.window.records.pop_front();
-        }
-        self.recovery.wait_duration = config.wait_duration;
-        self.recovery.probe_timeout = config.probe_timeout;
-        self.slow_call_duration_ms = config.slow_call_duration_ms;
-        self.half_open_success_threshold = config.half_open_success_threshold;
-    }
-
     /// 放弃在途探测:释放探测槽但不记录结果,保持 HalfOpen。
     ///
     /// 适用场景:探测请求被后续插件短路(如限流拒绝/鉴权 401),既未到达上游

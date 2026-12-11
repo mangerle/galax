@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -116,8 +115,6 @@ const EVICT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 struct RateLimitRuntimeConfig {
     /// 模板限流器,用于为新 key 克隆出配置相同、状态独立的实例。
     template: Arc<dyn RateLimiter>,
-    /// 限流算法规格（用于热更新判定算法类型是否变更）。
-    algorithm_spec: AlgorithmSpec,
     /// 限流 key 维度。`None` 表示不区分请求方,所有请求共用一个桶。
     key_spec: Option<KeySpec>,
     /// 被限流时返回的状态码。
@@ -127,8 +124,8 @@ struct RateLimitRuntimeConfig {
 }
 
 pub struct RateLimitPlugin {
-    /// 可热更新的运行时配置快照。
-    runtime: ArcSwap<RateLimitRuntimeConfig>,
+    /// 当前插件代际独占的不可变运行配置。
+    runtime: RateLimitRuntimeConfig,
     /// key → 限流条目并发分片映射 (DashMap)。实现零全局写锁的高并发查找与分片隔离。
     entries: DashMap<String, Entry>,
     /// 近似条目计数器：消除热路径每请求调用 `DashMap::len()` 扫描全部 shard 读锁的严重瓶颈。
@@ -286,48 +283,13 @@ impl GatewayPlugin for RateLimitPlugin {
         PluginPhases::REQUEST_FILTER
     }
 
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
-        let val = match args {
-            Some(serde_json::Value::Null) | None => serde_json::json!({}),
-            Some(v) => v.clone(),
-        };
-        let cfg: RateLimitConfig = serde_json::from_value(val)?;
-        validate_rate_limit_config(&cfg)?;
-        let cur = self.runtime.load();
-        let same_family = matches!(
-            (&cur.algorithm_spec, &cfg.algorithm),
-            (
-                AlgorithmSpec::TokenBucket { .. },
-                AlgorithmSpec::TokenBucket { .. }
-            ) | (
-                AlgorithmSpec::SlidingWindow { .. },
-                AlgorithmSpec::SlidingWindow { .. }
-            )
-        );
-        if cur.key_spec != cfg.key || !same_family {
-            return Ok(false);
-        }
-        // O(1) 原位更新共享参数，所有已存在活跃 key 立即按新阈值限流且保留当前状态
-        if !cur.template.reconfigure(&cfg.algorithm) {
-            return Ok(false);
-        }
-        self.runtime.store(Arc::new(RateLimitRuntimeConfig {
-            template: cur.template.clone(),
-            algorithm_spec: cfg.algorithm,
-            key_spec: cfg.key,
-            rejected_status: cfg.rejected_status,
-            rejected_message: bytes::Bytes::from(cfg.rejected_message),
-        }));
-        Ok(true)
-    }
-
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready({
-            let rt = self.runtime.load();
+            let rt = &self.runtime;
             // 提取限流 key 与可读标签。key 为 None 时所有请求共用 SHARED_KEY 单桶。
             let (key, key_label): (Cow<'_, str>, &str) = match &rt.key_spec {
                 None => (Cow::Borrowed(SHARED_KEY), "all"), // 零堆分配，共用静态字符串
@@ -452,13 +414,12 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
         validate_rate_limit_config(&config)?;
         let template = Self::build_template(&config.algorithm)?;
         Ok(Arc::new(RateLimitPlugin {
-            runtime: ArcSwap::new(Arc::new(RateLimitRuntimeConfig {
+            runtime: RateLimitRuntimeConfig {
                 template,
-                algorithm_spec: config.algorithm,
                 key_spec: config.key,
                 rejected_status: config.rejected_status,
                 rejected_message: bytes::Bytes::from(config.rejected_message),
-            })),
+            },
             entries: DashMap::new(),
             entry_count: AtomicUsize::new(0),
             last_evict: parking_lot::Mutex::new(None),

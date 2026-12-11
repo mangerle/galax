@@ -1,10 +1,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
-use super::AlgorithmSpec;
 use super::limiter::{RateLimitDecision, RateLimiter};
 
 #[derive(Clone, Copy)]
@@ -23,26 +21,25 @@ struct TokenBucketState {
 
 /// 令牌桶限流器。
 ///
-/// 通过共享 `Arc<ArcSwap<TokenBucketParams>>` 保存速率与容量，热更新时 O(1) 原子替换，
-/// 所有已存在活跃 key 在保留当前剩余令牌的前提下立即按新阈值限流。
+/// 模板实例的速率与容量在同一插件代际内保持不变；每 key 实例复制参数并独立保存状态。
 pub struct TokenBucketLimiter {
-    params: Arc<ArcSwap<TokenBucketParams>>,
+    params: TokenBucketParams,
     state: Mutex<TokenBucketState>,
 }
 
 impl TokenBucketLimiter {
     /// 创建一个令牌桶限流器。
     pub fn new(capacity: u32, refill_per_sec: f64) -> Self {
-        Self::with_shared_params(
-            Arc::new(ArcSwap::from_pointee(TokenBucketParams {
+        Self::with_params(
+            TokenBucketParams {
                 capacity,
                 refill_per_sec,
-            })),
+            },
             capacity,
         )
     }
 
-    fn with_shared_params(params: Arc<ArcSwap<TokenBucketParams>>, initial_tokens: u32) -> Self {
+    fn with_params(params: TokenBucketParams, initial_tokens: u32) -> Self {
         Self {
             params,
             state: Mutex::new(TokenBucketState {
@@ -55,7 +52,7 @@ impl TokenBucketLimiter {
 
 impl RateLimiter for TokenBucketLimiter {
     fn try_acquire(&self) -> RateLimitDecision {
-        let p = self.params.load();
+        let p = self.params;
         let mut state = self.state.lock();
         let now = Instant::now();
 
@@ -82,26 +79,10 @@ impl RateLimiter for TokenBucketLimiter {
     }
 
     fn new_instance(&self) -> Arc<dyn RateLimiter> {
-        let cap = self.params.load().capacity;
-        Arc::new(TokenBucketLimiter::with_shared_params(
-            self.params.clone(),
-            cap,
+        Arc::new(TokenBucketLimiter::with_params(
+            self.params,
+            self.params.capacity,
         ))
-    }
-
-    fn reconfigure(&self, spec: &AlgorithmSpec) -> bool {
-        let AlgorithmSpec::TokenBucket {
-            capacity,
-            refill_rate,
-        } = spec
-        else {
-            return false;
-        };
-        self.params.store(Arc::new(TokenBucketParams {
-            capacity: *capacity,
-            refill_per_sec: *refill_rate as f64,
-        }));
-        true
     }
 
     fn algorithm(&self) -> &'static str {

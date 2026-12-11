@@ -29,11 +29,8 @@ pub trait RateLimiter: Send + Sync {
     /// 尝试获取一个配额,返回允许或拒绝(含建议重试时长)。
     fn try_acquire(&self) -> RateLimitDecision;
 
-    /// 创建一份配置相同(共享热更新参数句柄)、状态独立(归零)的新限流器实例。
+    /// 创建一份配置相同、状态独立(归零)的新限流器实例。
     fn new_instance(&self) -> Arc<dyn RateLimiter>;
-
-    /// 原位热更新共享算法参数，同算法族返回 `true`（立即对所有已存在 key 生效）。
-    fn reconfigure(&self, spec: &super::AlgorithmSpec) -> bool;
 
     /// 算法名称,用于日志与可观测性,如 `"token_bucket"`、`"sliding_window"`。
     fn algorithm(&self) -> &'static str;

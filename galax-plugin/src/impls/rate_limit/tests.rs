@@ -89,16 +89,12 @@ fn test_build_template_rejects_zero_window() {
 #[test]
 fn test_evict_idle_rate_limited() {
     let plugin = RateLimitPlugin {
-        runtime: ArcSwap::new(Arc::new(RateLimitRuntimeConfig {
+        runtime: RateLimitRuntimeConfig {
             template: Arc::new(TokenBucketLimiter::new(10, 1.0)),
-            algorithm_spec: AlgorithmSpec::TokenBucket {
-                capacity: 10,
-                refill_rate: 1,
-            },
             key_spec: None,
             rejected_status: 429,
             rejected_message: bytes::Bytes::from_static(b"x"),
-        })),
+        },
         entries: DashMap::new(),
         entry_count: AtomicUsize::new(0),
         last_evict: parking_lot::Mutex::new(None),
@@ -111,7 +107,7 @@ fn test_evict_idle_rate_limited() {
     plugin.entries.insert(
         "a".to_string(),
         Entry {
-            limiter: plugin.runtime.load().template.new_instance(),
+            limiter: plugin.runtime.template.new_instance(),
             last_access: idle_ts,
         },
     );
@@ -123,7 +119,7 @@ fn test_evict_idle_rate_limited() {
     plugin.entries.insert(
         "b".to_string(),
         Entry {
-            limiter: plugin.runtime.load().template.new_instance(),
+            limiter: plugin.runtime.template.new_instance(),
             last_access: idle_ts,
         },
     );
@@ -232,7 +228,7 @@ async fn test_long_header_key_deterministic_hash() {
 }
 
 #[tokio::test]
-async fn test_try_reconfigure_updates_existing_active_keys_immediately() {
+async fn test_new_config_generation_does_not_mutate_old_instance() {
     let config = RateLimitConfig {
         algorithm: AlgorithmSpec::SlidingWindow {
             window_ms: 10_000,
@@ -282,20 +278,28 @@ async fn test_try_reconfigure_updates_existing_active_keys_immediately() {
         PluginAction::ShortCircuit { status: 429, .. }
     ));
 
-    // 原位热更新：将同窗口最大请求数从 2 扩容到 3，已有活跃 key "alice" 应立刻允许第 3 个请求
-    let updated_args = serde_json::json!({
-        "algorithm": { "type": "SlidingWindow", "window_ms": 10000, "max_requests": 3 },
-        "key": { "type": "Header", "name": "x-user" },
-        "rejected_status": 429,
-        "rejected_message": "limit"
-    });
-    assert!(plugin.try_reconfigure(Some(&updated_args)).unwrap());
+    // 新代际使用独立实例：旧实例继续维持原配置与计数，新实例不继承旧实例的可变配置。
+    let updated_config = RateLimitConfig {
+        algorithm: AlgorithmSpec::SlidingWindow {
+            window_ms: 10_000,
+            max_requests: 3,
+        },
+        key: Some(super::KeySpec::Header {
+            name: "x-user".to_string(),
+        }),
+        rejected_status: 429,
+        rejected_message: default_rejected_message(),
+    };
+    let new_plugin = RateLimitPlugin::create_with_config(updated_config).unwrap();
     assert!(
-        matches!(send_req(&plugin, "alice").await, PluginAction::Continue),
-        "热更新扩容后已有活跃 key 应保留既有窗口计数并立即放行第 3 次请求"
+        matches!(send_req(&new_plugin, "alice").await, PluginAction::Continue),
+        "新配置代际应使用新实例的新窗口"
     );
-    assert!(matches!(
-        send_req(&plugin, "alice").await,
-        PluginAction::ShortCircuit { status: 429, .. }
-    ));
+    assert!(
+        matches!(
+            send_req(&plugin, "alice").await,
+            PluginAction::ShortCircuit { status: 429, .. }
+        ),
+        "旧实例不得被新代际配置修改"
+    );
 }

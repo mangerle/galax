@@ -228,7 +228,7 @@ pub(crate) fn rebuild_state_with_timeouts(
             executor: RouteExecutor::for_target(&route.target),
             plugins,
             peer_policy: PrecomputedPeerPolicy::from_route(route, &base.services, &new_global),
-            lb: resolve_compiled_lb(route, lb_registry),
+            lb: resolve_compiled_lb(route, &base.services, lb_registry),
             route_label: Arc::from(route.id.as_str()),
             direct_target: preparse_direct_target(route),
         })
@@ -249,7 +249,7 @@ pub(crate) fn rebuild_state_with_timeouts(
                         &base.services,
                         &new_global,
                     ),
-                    lb: resolve_compiled_lb(&entry.route, lb_registry),
+                    lb: resolve_compiled_lb(&entry.route, &base.services, lb_registry),
                     route_label: entry.data.route_label.clone(),
                     direct_target: entry.data.direct_target.clone(),
                 },

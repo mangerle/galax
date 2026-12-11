@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use galax_model::{HealthCheckConfig, LbPolicy, ServiceInstance};
 use parking_lot::Mutex;
 use pingora_load_balancing::Backend;
@@ -26,6 +27,8 @@ pub struct ServiceLoadBalancer {
     all_nodes: ArcSwap<Vec<Arc<LbNode>>>,
     /// 热路径唯一读取的编译期后端快照（健康节点切片 + 预编译选择器 + track_conns）。
     compiled: ArcSwap<CompiledBackendSet>,
+    /// 非当前基准策略的选择器视图，供旧运行代际在策略切换后继续使用其固定策略。
+    policy_views: DashMap<LbPolicy, Arc<CompiledBackendSet>>,
     /// 单一健康检查运行时配置快照，消除多原子字段并发更新的配置撕裂。
     hc_config: ArcSwap<HealthCheckRuntimeConfig>,
     health_map: ArcSwap<HashMap<String, Arc<HealthState>>>,
@@ -88,6 +91,7 @@ impl ServiceLoadBalancer {
             service_name,
             all_nodes: ArcSwap::new(Arc::new(nodes)),
             compiled: ArcSwap::new(Arc::new(compiled)),
+            policy_views: DashMap::new(),
             hc_config: ArcSwap::new(Arc::new(hc_runtime)),
             health_map: ArcSwap::new(Arc::new(health_map)),
             health_backends: ArcSwap::new(Arc::new(backends)),
@@ -108,10 +112,6 @@ impl ServiceLoadBalancer {
         self.compiled.load().policy
     }
 
-    pub fn needs_conn_tracking(&self) -> bool {
-        self.compiled.load().track_conns
-    }
-
     /// 热路径主选点：仅执行 1 次 `ArcSwap::load()` 获取完整编译快照并选点。
     #[inline]
     pub fn select_primary(&self, key: Option<&[u8]>) -> Option<(Arc<LbNode>, bool)> {
@@ -120,10 +120,53 @@ impl ServiceLoadBalancer {
         Some((node, compiled.track_conns))
     }
 
+    /// 按运行代际固定的策略选点，不受后续基准策略热更新影响。
+    #[inline]
+    pub fn select_primary_with_policy(
+        &self,
+        policy: LbPolicy,
+        key: Option<&[u8]>,
+    ) -> Option<(Arc<LbNode>, bool)> {
+        let compiled = self.compiled_for_policy(policy);
+        let node = compiled.choose(key)?;
+        Some((node, compiled.track_conns))
+    }
+
     /// 获取当前已编译的健康后端集合（供插件过滤/重试排除后调用 `choose_subset`）。
     #[inline]
     pub fn healthy_nodes(&self) -> Arc<CompiledBackendSet> {
         self.compiled.load_full()
+    }
+
+    /// 获取指定运行代际策略对应的健康后端快照。
+    #[inline]
+    pub fn healthy_nodes_for_policy(&self, policy: LbPolicy) -> Arc<CompiledBackendSet> {
+        self.compiled_for_policy(policy)
+    }
+
+    /// 返回策略对应的编译快照；基准策略直接走无锁快路径，其余策略按需编译并缓存。
+    fn compiled_for_policy(&self, policy: LbPolicy) -> Arc<CompiledBackendSet> {
+        let current = self.compiled.load_full();
+        if current.policy == policy {
+            return current;
+        }
+        if let Some(view) = self.policy_views.get(&policy) {
+            return view.clone();
+        }
+        let view = Arc::new(CompiledBackendSet::compile(current.nodes.to_vec(), policy));
+        self.policy_views.insert(policy, view.clone());
+        view
+    }
+
+    /// 节点或健康状态变化后，同步刷新所有仍被旧代际使用的策略视图。
+    fn refresh_policy_views(&self, nodes: &[Arc<LbNode>]) {
+        let policies: Vec<LbPolicy> = self.policy_views.iter().map(|entry| *entry.key()).collect();
+        for policy in policies {
+            self.policy_views.insert(
+                policy,
+                Arc::new(CompiledBackendSet::compile(nodes.to_vec(), policy)),
+            );
+        }
     }
 
     /// 返回当前全量实例快照（供控制台只读查询）。
@@ -238,8 +281,11 @@ impl ServiceLoadBalancer {
 
         let policy = self.compiled.load().policy;
         self.all_nodes.store(Arc::new(next_nodes));
-        self.compiled
-            .store(Arc::new(CompiledBackendSet::compile(healthy_nodes, policy)));
+        self.compiled.store(Arc::new(CompiledBackendSet::compile(
+            healthy_nodes.clone(),
+            policy,
+        )));
+        self.refresh_policy_views(&healthy_nodes);
     }
 
     /// 原位热更新负载均衡策略。
@@ -251,7 +297,9 @@ impl ServiceLoadBalancer {
         }
         let nodes = current.nodes.to_vec();
         self.compiled
-            .store(Arc::new(CompiledBackendSet::compile(nodes, policy)));
+            .store(Arc::new(CompiledBackendSet::compile(nodes.clone(), policy)));
+        self.policy_views
+            .insert(policy, Arc::new(CompiledBackendSet::compile(nodes, policy)));
         true
     }
 
@@ -288,8 +336,11 @@ impl ServiceLoadBalancer {
                 self.hc_config.store(Arc::new(hc_runtime));
 
                 let healthy_nodes = self.filter_healthy_nodes(&all_nodes);
-                self.compiled
-                    .store(Arc::new(CompiledBackendSet::compile(healthy_nodes, policy)));
+                self.compiled.store(Arc::new(CompiledBackendSet::compile(
+                    healthy_nodes.clone(),
+                    policy,
+                )));
+                self.refresh_policy_views(&healthy_nodes);
 
                 log::info!(
                     "服务 [{}] 的健康检查配置已热更新（类型={}，间隔={}s）",
@@ -302,10 +353,12 @@ impl ServiceLoadBalancer {
                 self.hc_config
                     .store(Arc::new(HealthCheckRuntimeConfig::default()));
                 self.health_backends.store(Arc::new(HashMap::new()));
+                let healthy_nodes = (*all_nodes).clone();
                 self.compiled.store(Arc::new(CompiledBackendSet::compile(
-                    (*all_nodes).clone(),
+                    healthy_nodes.clone(),
                     policy,
                 )));
+                self.refresh_policy_views(&healthy_nodes);
                 log::info!("服务 [{}] 的健康检查已禁用", self.service_name);
             }
         }
@@ -400,8 +453,11 @@ impl ServiceLoadBalancer {
                 let latest = self.all_nodes.load();
                 let policy = self.compiled.load().policy;
                 let healthy_nodes = self.filter_healthy_nodes(&latest);
-                self.compiled
-                    .store(Arc::new(CompiledBackendSet::compile(healthy_nodes, policy)));
+                self.compiled.store(Arc::new(CompiledBackendSet::compile(
+                    healthy_nodes.clone(),
+                    policy,
+                )));
+                self.refresh_policy_views(&healthy_nodes);
             }
         }
     }
@@ -500,5 +556,29 @@ mod tests {
         let refreshed_hc = lb.hc_config.load();
         assert!(refreshed_hc.used_sni);
         assert_eq!(refreshed_hc.probe_host, "api.internal.example");
+    }
+
+    #[test]
+    fn test_policy_view_keeps_old_generation_semantics_after_base_policy_change() {
+        let lb = ServiceLoadBalancer::new(
+            "svc".to_string(),
+            vec![mk_inst("a", 8081), mk_inst("b", 8082)],
+            LbPolicy::RoundRobin,
+            None,
+        );
+        let old_view = lb.healthy_nodes_for_policy(LbPolicy::LeastConnections);
+        assert_eq!(old_view.policy, LbPolicy::LeastConnections);
+
+        let first = old_view.nodes[0].acquire_in_flight();
+        assert!(lb.reconfigure_policy(LbPolicy::Random));
+
+        let (picked, _) = lb
+            .select_primary_with_policy(LbPolicy::LeastConnections, None)
+            .expect("旧代际策略视图应继续可用");
+        assert_eq!(
+            picked.instance.instance_id, "b",
+            "旧代际必须继续按 LeastConnections 选择，而不能读取新基准策略"
+        );
+        drop(first);
     }
 }

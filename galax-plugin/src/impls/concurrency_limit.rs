@@ -90,7 +90,7 @@ impl Drop for ConcurrencyGuard {
 
 /// 并发限制插件：限制同一时刻处理中的在途请求数，超出阈值直接快速失败熔断，保护后端免于过载雪崩。
 pub struct ConcurrencyLimitPlugin {
-    max_concurrency: AtomicUsize,
+    max_concurrency: usize,
     key_type: ConcurrencyKeyType,
     trust_xff: bool,
     global_counter: Arc<AtomicUsize>,
@@ -121,7 +121,7 @@ impl ConcurrencyLimitPlugin {
         let reject_body = bytes::Bytes::from(reject_json.to_string());
 
         Ok(Self {
-            max_concurrency: AtomicUsize::new(config.max_concurrency),
+            max_concurrency: config.max_concurrency,
             key_type: config.key_type,
             trust_xff: config.trust_x_forwarded_for,
             global_counter: Arc::new(AtomicUsize::new(0)),
@@ -164,30 +164,23 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING
     }
 
-    fn try_reconfigure(&self, args: Option<&serde_json::Value>) -> crate::PluginResult<bool> {
+    fn fork_with_config(
+        &self,
+        args: Option<&serde_json::Value>,
+    ) -> crate::PluginResult<Option<Arc<dyn GatewayPlugin>>> {
         let val = match args {
             Some(serde_json::Value::Null) | None => serde_json::json!({}),
             Some(v) => v.clone(),
         };
         let cfg: ConcurrencyLimitConfig = serde_json::from_value(val)?;
-        if cfg.max_concurrency == 0 || !(400..=599).contains(&cfg.reject_status) {
-            return Ok(false);
+        Self::validate_config_fields(&cfg)?;
+        if cfg.key_type != self.key_type || cfg.trust_x_forwarded_for != self.trust_xff {
+            return Ok(None);
         }
-        let expected_body = serde_json::json!({
-            "code": cfg.reject_status,
-            "message": cfg.reject_message,
-        })
-        .to_string();
-        if cfg.key_type != self.key_type
-            || cfg.trust_x_forwarded_for != self.trust_xff
-            || cfg.reject_status != self.reject_status
-            || expected_body.as_bytes() != self.reject_body.as_ref()
-        {
-            return Ok(false);
-        }
-        self.max_concurrency
-            .store(cfg.max_concurrency, Ordering::Relaxed);
-        Ok(true)
+        let mut plugin = Self::new(cfg)?;
+        plugin.global_counter = self.global_counter.clone();
+        plugin.ip_counters = self.ip_counters.clone();
+        Ok(Some(Arc::new(plugin)))
     }
 
     fn request_filter<'a>(
@@ -225,7 +218,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                 }
             };
 
-            let max_concurrency = self.max_concurrency.load(Ordering::Relaxed);
+            let max_concurrency = self.max_concurrency;
             // 尝试 CAS 递增并发计数
             loop {
                 let current = counter.load(Ordering::Relaxed);

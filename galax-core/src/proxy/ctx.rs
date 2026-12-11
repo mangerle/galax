@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use galax_lb::{InFlightGuard, ServiceLoadBalancer};
+use galax_lb::InFlightGuard;
 use galax_model::ServiceInstance;
 use galax_plugin::{CompiledPluginPipeline, PluginCtx};
 use galax_router::{Route, RouteEntry};
 
-use crate::engine::{CompiledRoute, RouteExecutor};
+use crate::engine::{CompiledLbBinding, CompiledRoute, RouteExecutor};
 use crate::mcp::McpCtx;
 use crate::metrics::GatewayMetrics;
 use crate::proxy::timeout::PrecomputedPeerPolicy;
@@ -95,7 +95,7 @@ impl ProxyCtx {
     }
 
     #[inline]
-    pub fn compiled_lb(&self) -> Option<&Arc<ServiceLoadBalancer>> {
+    pub fn compiled_lb(&self) -> Option<&CompiledLbBinding> {
         self.matched_entry.as_ref().and_then(|e| e.data.lb.as_ref())
     }
 

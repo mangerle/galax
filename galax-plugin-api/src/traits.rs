@@ -214,9 +214,22 @@ pub trait GatewayPlugin: Send + Sync {
         phase.default_error_policy()
     }
 
-    /// 尝试原位热更新插件配置（有状态插件如熔断器/限流器可覆写以保留运行时统计）。
-    fn try_reconfigure(&self, _args: Option<&serde_json::Value>) -> PluginResult<bool> {
-        Ok(false)
+    /// 基于新配置派生一个代际独立的新插件实例。
+    ///
+    /// # 设计原理（Why）
+    /// 热更新期间旧请求仍可能持有旧插件实例。原位修改 `self` 会让同一请求在生命周期的
+    /// 不同阶段观察到不同配置，并破坏运行快照的回滚语义，因此实现禁止原地变更配置。
+    /// 能安全保留运行态的有状态插件可在这里创建共享状态容器的新实例；无法安全共享状态时
+    /// 返回 `None`，由插件缓存通过工厂创建全新实例。
+    ///
+    /// # 契约
+    /// 本方法只允许构造并返回新实例，禁止修改 `self`。返回实例的配置必须与 `args`
+    /// 严格对应，且不得与旧实例共享可变配置视图。
+    fn fork_with_config(
+        &self,
+        _args: Option<&serde_json::Value>,
+    ) -> PluginResult<Option<Arc<dyn GatewayPlugin>>> {
+        Ok(None)
     }
 
     /// 1. 请求进入阶段过滤：在网关路由匹配完成后立刻触发。

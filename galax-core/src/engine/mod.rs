@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use galax_config::{ChangeMask, ConfigStore};
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
-use galax_model::{DiscoveryConfig, RuntimeConfig, ServiceName, TimeoutConfig};
+use galax_model::{DiscoveryConfig, LbPolicy, RuntimeConfig, ServiceName, TimeoutConfig};
 use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 use galax_router::{RouteEntry, RouteRegistry};
 
@@ -60,6 +60,16 @@ pub enum CompiledDirectTarget {
     Invalid(&'static str),
 }
 
+/// 单个运行代际固定的负载均衡绑定。
+///
+/// 策略在快照编译时固化，后续基准策略热更新不会改变旧代际的选择语义；LB 实例本身仍
+/// 跨代际共享节点、健康状态和连接计数，避免热更新破坏基础设施运行态。
+#[derive(Clone)]
+pub struct CompiledLbBinding {
+    pub lb: Option<Arc<ServiceLoadBalancer>>,
+    pub policy: LbPolicy,
+}
+
 /// 编译期固化的路由运行期执行快照：聚合预分桶插件流水线、预计算 Peer 策略、
 /// 可选预绑定负载均衡器句柄、预解析直连目标与路由指标标签。
 #[derive(Clone)]
@@ -68,7 +78,7 @@ pub struct CompiledRoute {
     pub executor: RouteExecutor,
     pub plugins: PluginChain,
     pub peer_policy: PrecomputedPeerPolicy,
-    pub lb: Option<Arc<ServiceLoadBalancer>>,
+    pub lb: Option<CompiledLbBinding>,
     pub route_label: Arc<str>,
     pub direct_target: Option<CompiledDirectTarget>,
 }

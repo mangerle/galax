@@ -1,17 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
-use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
-use galax_model::{RuntimeConfig, ServiceName};
+use galax_lb::LoadBalancerRegistry;
+use galax_model::{RuntimeConfig, ServiceConfig, ServiceName};
 use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
 use galax_router::{
     PluginDefinition, Predicates, RouteDefinition, RouteEntry, RouteRegistry, UpstreamTarget,
 };
 
-use super::{CompiledDirectTarget, CompiledRoute, MCP_ROUTE_ID, RouteExecutor};
+use super::{CompiledDirectTarget, CompiledLbBinding, CompiledRoute, MCP_ROUTE_ID, RouteExecutor};
 use crate::proxy::proxy_err;
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 
@@ -39,14 +39,26 @@ pub(crate) struct PluginInstanceKey {
     name: String,
 }
 
+/// 单个插件缓存槽位。
+///
+/// 槽位只在控制面编译期访问；使用独立互斥锁串行化同一插件的配置派生与替换，
+/// 不同插件槽位可并行编译，同时保证并发配置构建不会以旧配置覆盖新配置。
+struct PluginInstanceSlot {
+    args: Option<serde_json::Value>,
+    plugin: Arc<dyn GatewayPlugin>,
+}
+
+type PluginSlotCell = Arc<Mutex<Option<PluginInstanceSlot>>>;
+type PluginSlots = HashMap<PluginInstanceKey, PluginSlotCell>;
+
 /// 实例级插件缓存：每个“作用域 + 序号 + 插件名”槽位最多保存一个实例。
 ///
-/// 热更新时通过结构化键 O(1) 找到旧实例，优先原位重配以保留运行期状态
-/// （限流桶余量、熔断器状态等）；无法原位重配时创建新实例替换槽位。
+/// 热更新时通过结构化键 O(1) 找到旧实例，并基于旧实例派生代际独立的新实例。
+/// 旧代际继续持有旧 `Arc`，新代际只看到新配置，从架构上消除请求生命周期内的配置撕裂。
 /// 缓存归属于单个 [`super::Gateway`] 实例，避免多网关并存时互相误清理。
 #[derive(Clone, Default)]
 pub(crate) struct PluginInstanceCache {
-    inner: Arc<Mutex<HashMap<PluginInstanceKey, Arc<dyn GatewayPlugin>>>>,
+    inner: Arc<Mutex<PluginSlots>>,
     context: PluginBuildContext,
 }
 
@@ -66,32 +78,42 @@ impl PluginInstanceCache {
         def: &PluginDefinition,
     ) -> Result<Arc<dyn GatewayPlugin>> {
         let key = plugin_cache_key_at(scope, ordinal, def);
-        let candidate = self.inner.lock().get(&key).cloned();
-        // 锁外执行 try_reconfigure，避免在互斥锁内运行插件反序列化/校验逻辑。
-        if let Some(existing) = candidate.as_ref()
-            && existing.try_reconfigure(def.args.as_ref())?
+        let slot = {
+            let mut slots = self.inner.lock();
+            slots
+                .entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(None)))
+                .clone()
+        };
+        let mut slot = slot.lock();
+
+        if let Some(existing) = slot.as_ref()
+            && existing.args == def.args
         {
-            log::info!(
-                "插件实例已原位热更新配置并保留运行态: scope={}, name={}, ordinal={}",
-                scope,
-                def.name,
-                ordinal
-            );
-            return Ok(existing.clone());
+            return Ok(existing.plugin.clone());
         }
 
-        // create_plugin 在锁外执行，随后双检插入，并发构建时先完成者胜。
-        let plugin = create_plugin_with_context(def, &self.context)?;
-        let mut guard = self.inner.lock();
-        if let Some(current) = guard.get(&key) {
-            let should_replace = candidate
-                .as_ref()
-                .is_some_and(|old| Arc::ptr_eq(old, current));
-            if !should_replace {
-                return Ok(current.clone());
+        let forked = match slot.as_ref() {
+            Some(existing) => existing.plugin.fork_with_config(def.args.as_ref())?,
+            None => None,
+        };
+        let plugin = match forked {
+            Some(forked) => {
+                forked.attach_build_context(&self.context);
+                forked
             }
-        }
-        guard.insert(key, plugin.clone());
+            None => create_plugin_with_context(def, &self.context)?,
+        };
+        *slot = Some(PluginInstanceSlot {
+            args: def.args.clone(),
+            plugin: plugin.clone(),
+        });
+        log::info!(
+            "插件实例已派生新配置代际: scope={}, name={}, ordinal={}",
+            scope,
+            def.name,
+            ordinal
+        );
         Ok(plugin)
     }
 
@@ -217,10 +239,17 @@ pub(crate) fn preparse_direct_target(route: &galax_router::Route) -> Option<Comp
 /// 解析路由对应的预就绪负载均衡器句柄（冷路径一次绑定，热路径零查表）。
 pub(crate) fn resolve_compiled_lb(
     route: &galax_router::Route,
+    services: &BTreeMap<String, ServiceConfig>,
     lb_registry: &LoadBalancerRegistry,
-) -> Option<Arc<ServiceLoadBalancer>> {
+) -> Option<CompiledLbBinding> {
     match &route.target {
-        UpstreamTarget::LoadBalance { service_name, .. } => lb_registry.get_ready(service_name),
+        UpstreamTarget::LoadBalance { service_name, .. } => Some(CompiledLbBinding {
+            lb: lb_registry.get_ready(service_name),
+            policy: services
+                .get(service_name)
+                .map(|service| service.lb_policy)
+                .unwrap_or_default(),
+        }),
         _ => None,
     }
 }
@@ -285,7 +314,7 @@ pub(crate) fn build_compiled_route_registry(
             executor: RouteExecutor::for_target(&route.target),
             plugins,
             peer_policy,
-            lb: resolve_compiled_lb(route, lb_registry),
+            lb: resolve_compiled_lb(route, &base.services, lb_registry),
             route_label: Arc::from(route.id.as_str()),
             direct_target: preparse_direct_target(route),
         })
@@ -400,7 +429,7 @@ pub(crate) fn build_dynamic_routes(
         let peer_policy =
             PrecomputedPeerPolicy::from_route(&route, &base.services, global_timeouts);
         let route_label = Arc::from(route.id.as_str());
-        let lb = lb_registry.get_ready(svc.as_str());
+        let lb = resolve_compiled_lb(&route, &base.services, lb_registry);
         dynamic_routes.insert(
             svc.clone(),
             Arc::new(RouteEntry {

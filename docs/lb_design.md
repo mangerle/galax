@@ -42,7 +42,7 @@ graph TD
 
 ### 2.2 无锁化实例更新与并发驱逐
 - **无锁读写**：`ServiceLoadBalancer` 中使用 `ArcSwap<Vec<ServiceInstance>>` 替换读写锁。转发请求时，工作线程直接调用 `instances.load()` 获取只读引用（`Arc`），零加锁开销；更新时调用 `instances.store(...)` 完成原子级值交换。
-- **并发策略驱逐与退订**：当动态配置发生服务负载均衡策略变更时，`LoadBalancerRegistry::apply_policies` 驱逐旧均衡器时使用 `futures::future::join_all` 并发执行所有退订（`unsubscribe`）操作，彻底消除串行等待超时导致的网关热更新阻塞。
+- **策略代际隔离**：每条运行路由在编译时固化 `LbPolicy`。策略热更新后，新路由使用新策略，旧请求继续使用旧策略对应的编译视图；节点、健康状态、连接计数和发现订阅保持共享，不驱逐 LB 实例，也不让在途请求经历半旧半新的选择语义。
 
 ### 2.3 主动健康检查与原子状态机（Active Health Check）
 - **机制**：内置后台探针定时对实例进行 TCP / HTTP 探测。
