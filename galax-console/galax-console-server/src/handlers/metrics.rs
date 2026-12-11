@@ -79,6 +79,7 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoRes
     let mut metric_families = prometheus::gather();
     metric_families.extend(state.runtime.metric_families());
     metric_families.extend(state.config_store.metric_families());
+    metric_families.extend(state.metrics.gather());
 
     let mut active_requests = 0;
     let mut ws_active_connections = 0;

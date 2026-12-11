@@ -8,9 +8,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::router::build_app_router;
 
+mod metrics;
 mod process_metrics;
 mod system_info;
 
+pub(crate) use metrics::ConsoleMetrics;
 use process_metrics::register_process_collector;
 pub use system_info::{PortInfo, SystemInfo};
 
@@ -20,6 +22,8 @@ pub struct AppState {
     pub system_info: Arc<SystemInfo>,
     /// 网关运行时只读查询模型
     pub runtime: Arc<dyn RuntimeReadModel>,
+    /// 控制台实例级指标集合
+    pub(crate) metrics: Arc<ConsoleMetrics>,
     /// JWT 签名安全密钥字节序列
     pub jwt_secret: Vec<u8>,
     /// 登录失败限流器(按用户名 + IP,防暴力破解)
@@ -89,11 +93,15 @@ async fn start_console_server(
     let jwt_secret_bytes = base64::engine::general_purpose::STANDARD
         .decode(jwt_secret.trim())
         .map_err(|e| format!("console.jwt_secret base64 解码失败: {e}"))?;
+    let metrics = Arc::new(
+        ConsoleMetrics::try_new().map_err(|error| format!("注册控制台指标失败: {error}"))?,
+    );
 
     let state = Arc::new(AppState {
         config_store,
         system_info: Arc::new(system_info),
         runtime,
+        metrics,
         jwt_secret: jwt_secret_bytes,
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),
