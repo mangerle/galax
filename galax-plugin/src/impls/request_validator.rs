@@ -2,7 +2,7 @@ use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
-    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginError, PluginPhases,
 };
 use bytes::Bytes;
 use jsonschema::Validator;
@@ -294,7 +294,14 @@ impl GatewayPlugin for RequestValidatorPlugin {
                                 verbose_error,
                             )
                         })
-                        .await?;
+                        .await
+                        .map_err(|error| {
+                            PluginError::from_anyhow(
+                                "RequestValidator",
+                                "等待请求体校验任务",
+                                anyhow::Error::new(error),
+                            )
+                        })?;
 
                         if let Some(action) = rejection {
                             return Ok(action);

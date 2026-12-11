@@ -82,12 +82,7 @@ impl_plugin_error_from!(
     http::header::InvalidHeaderName,
     http::header::InvalidHeaderValue,
     std::io::Error,
-    regex::Error,
-    reqwest::Error,
-    jsonwebtoken::errors::Error,
-    url::ParseError,
     uuid::Error,
-    tokio::task::JoinError,
     Box<pingora::Error>,
 );
 

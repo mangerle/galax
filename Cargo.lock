@@ -1633,15 +1633,10 @@ dependencies = [
  "galax-model",
  "http",
  "inventory",
- "jsonwebtoken",
  "pingora",
- "regex",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
- "url",
  "uuid",
 ]
 
