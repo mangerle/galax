@@ -132,107 +132,137 @@ pub(crate) async fn run_config_store_loop(
     loop {
         tokio::select! {
             result = rx.recv() => {
-                match result {
-                    Ok(notif) => {
-                        log::info!(
-                            "收到配置变更事件 [sequence={}, summary={}]，开始增量应用(零拷贝共享快照)",
-                            notif.sequence,
-                            notif.mask.summary()
-                        );
-                        if cancellable_control(
-                            &shutdown,
-                            runtime.apply_config_events(
-                                notif.runtime(),
-                                notif.mask,
-                                &notif.discovery,
-                                notif.sequence,
-                            ),
-                        )
-                        .await
-                        .is_none()
-                        {
-                            log::info!("配置事件应用期间收到优雅停机信号，终止热更新");
-                            store.shutdown();
-                            break;
-                        }
+                let keep_running = match result {
+                    Ok(notification) => {
+                        apply_notification(runtime.as_ref(), notification, &shutdown).await
                     }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        log::warn!("配置事件落后 {} 批，尝试全量恢复", n);
-                        let loaded = cancellable_control(&shutdown, store.load_config()).await;
-                        match loaded {
-                            Some(Ok(config)) => {
-                                if let Some(result) =
-                                    cancellable_control(
-                                        &shutdown,
-                                        runtime.apply_dynamic(
-                                            config.runtime_snapshot(),
-                                            store.current_sequence(),
-                                        ),
-                                    )
-                                    .await
-                                    && let Err(e) = result
-                                {
-                                    log::error!(
-                                        "订阅落后全量恢复失败，保留旧配置继续提供服务: {:?}",
-                                        e
-                                    );
-                                }
-                            }
-                            Some(Err(e)) => log::error!(
-                                "订阅落后恢复时加载配置失败，保留旧配置继续提供服务: {:?}",
-                                e
-                            ),
-                            None => {
-                                log::info!("订阅落后恢复期间收到优雅停机信号，终止恢复");
-                                store.shutdown();
-                                break;
-                            }
-                        }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        recover_from_lag(runtime.as_ref(), store.as_ref(), skipped, &shutdown).await
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         log::warn!("配置事件通道已关闭，监听循环退出");
-                        break;
+                        false
                     }
+                };
+                if !keep_running {
+                    break;
                 }
             }
             _ = retry_interval.tick() => {
-                if runtime.has_pending_dirty() {
-                    log::warn!("检测到配置重建脏维度，开始定时对账重试");
-                    match cancellable_control(&shutdown, store.load_config()).await {
-                        Some(Ok(config)) => {
-                            if cancellable_control(
-                                &shutdown,
-                                runtime.apply_config_events(
-                                    config.runtime_snapshot(),
-                                    ChangeMask::EMPTY,
-                                    &DiscoveryDiff::default(),
-                                    store.current_sequence(),
-                                ),
-                            )
-                            .await
-                            .is_none()
-                            {
-                                log::info!("配置重建重试期间收到优雅停机信号，终止重试");
-                                store.shutdown();
-                                break;
-                            }
-                        }
-                        Some(Err(e)) => {
-                            log::warn!("配置重建重试读取权威快照失败，保留旧状态: {:?}", e);
-                        }
-                        None => {
-                            log::info!("配置重建重试等待期间收到优雅停机信号，终止重试");
-                            store.shutdown();
-                            break;
-                        }
-                    }
+                if runtime.has_pending_dirty()
+                    && !retry_pending_changes(runtime.as_ref(), store.as_ref(), &shutdown).await
+                {
+                    break;
                 }
             }
             _ = shutdown.cancelled() => {
                 log::info!("配置监听循环收到优雅停机信号，正在通知 ConfigStore 停止后台任务并退出");
-                store.shutdown();
                 break;
             }
         }
     }
+    store.shutdown();
+}
+
+/// 应用单个配置通知；返回 `false` 表示控制面正在停机。
+async fn apply_notification(
+    runtime: &dyn ControlPlaneRuntime,
+    notification: ConfigNotification,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> bool {
+    log::info!(
+        "收到配置变更事件 [sequence={}, summary={}]，开始增量应用(零拷贝共享快照)",
+        notification.sequence,
+        notification.mask.summary()
+    );
+    let applied = cancellable_control(
+        shutdown,
+        runtime.apply_config_events(
+            notification.runtime(),
+            notification.mask,
+            &notification.discovery,
+            notification.sequence,
+        ),
+    )
+    .await;
+    if applied.is_none() {
+        log::info!("配置事件应用期间收到优雅停机信号，终止热更新");
+        return false;
+    }
+    true
+}
+
+/// 订阅落后时重新加载权威快照并执行全量恢复。
+async fn recover_from_lag(
+    runtime: &dyn ControlPlaneRuntime,
+    store: &dyn ConfigStore,
+    skipped: u64,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> bool {
+    log::warn!("配置事件落后 {} 批，尝试全量恢复", skipped);
+    let config = match cancellable_control(shutdown, store.load_config()).await {
+        Some(Ok(config)) => config,
+        Some(Err(error)) => {
+            log::error!(
+                "订阅落后恢复时加载配置失败，保留旧配置继续提供服务: {:?}",
+                error
+            );
+            return true;
+        }
+        None => {
+            log::info!("订阅落后恢复期间收到优雅停机信号，终止恢复");
+            return false;
+        }
+    };
+    let applied = cancellable_control(
+        shutdown,
+        runtime.apply_dynamic(config.runtime_snapshot(), store.current_sequence()),
+    )
+    .await;
+    match applied {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            log::error!("订阅落后全量恢复失败，保留旧配置继续提供服务: {:?}", error);
+            true
+        }
+        None => {
+            log::info!("订阅落后恢复期间收到优雅停机信号，终止恢复");
+            false
+        }
+    }
+}
+
+/// 对失败后留下的脏维度执行低频重试。
+async fn retry_pending_changes(
+    runtime: &dyn ControlPlaneRuntime,
+    store: &dyn ConfigStore,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> bool {
+    log::warn!("检测到配置重建脏维度，开始定时对账重试");
+    let config = match cancellable_control(shutdown, store.load_config()).await {
+        Some(Ok(config)) => config,
+        Some(Err(error)) => {
+            log::warn!("配置重建重试读取权威快照失败，保留旧状态: {:?}", error);
+            return true;
+        }
+        None => {
+            log::info!("配置重建重试等待期间收到优雅停机信号，终止重试");
+            return false;
+        }
+    };
+    let applied = cancellable_control(
+        shutdown,
+        runtime.apply_config_events(
+            config.runtime_snapshot(),
+            ChangeMask::EMPTY,
+            &DiscoveryDiff::default(),
+            store.current_sequence(),
+        ),
+    )
+    .await;
+    if applied.is_none() {
+        log::info!("配置重建重试期间收到优雅停机信号，终止重试");
+        return false;
+    }
+    true
 }
