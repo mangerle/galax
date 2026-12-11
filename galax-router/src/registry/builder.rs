@@ -193,6 +193,17 @@ pub(crate) struct IncrementalReindexParams<'a, T> {
 }
 
 /// 基于现有桶映射执行局部增量重建（Cow 复用所有未受影响的 `Arc<HostBucket<T>>`）。
+struct IncrementalIndexState<T> {
+    entries: HashMap<String, Arc<RouteEntry<T>>>,
+    route_targets: HashMap<String, BucketTargets>,
+    removed_entries: Vec<Arc<RouteEntry<T>>>,
+    inserted_entries: Vec<(Arc<RouteEntry<T>>, Vec<String>)>,
+    dirty_global: bool,
+    dirty_exact: HashSet<String>,
+    dirty_wildcard: HashSet<String>,
+}
+
+/// 基于现有桶映射执行局部增量重建（Cow 复用所有未受影响的 `Arc<HostBucket<T>>`）。
 pub(crate) fn apply_incremental_bucket_changes<T, F>(
     params: IncrementalReindexParams<'_, T>,
     mut build_payload: F,
@@ -209,31 +220,61 @@ where
         upserts,
         removals,
     } = params;
-    let mut entries = base_entries.clone();
-    let mut route_targets = base_route_targets.clone();
-    let mut dirty_global = false;
-    let mut dirty_exact: HashSet<String> = HashSet::new();
-    let mut dirty_wildcard: HashSet<String> = HashSet::new();
-    let mut removed_entries: Vec<Arc<RouteEntry<T>>> = Vec::with_capacity(removals.len());
-    let mut inserted_entries: Vec<(Arc<RouteEntry<T>>, Vec<String>)> =
-        Vec::with_capacity(upserts.len());
+    let mut state = IncrementalIndexState {
+        entries: base_entries.clone(),
+        route_targets: base_route_targets.clone(),
+        removed_entries: Vec::with_capacity(removals.len()),
+        inserted_entries: Vec::with_capacity(upserts.len()),
+        dirty_global: false,
+        dirty_exact: HashSet::new(),
+        dirty_wildcard: HashSet::new(),
+    };
+    apply_route_removals(&mut state, removals);
+    apply_route_upserts(&mut state, upserts, &mut build_payload)?;
+    let (global_paths, exact_paths, wildcard_paths) =
+        build_dirty_path_maps(&state, base_global, base_exact, base_wildcard);
 
+    Ok(BuiltBuckets {
+        entries: state.entries,
+        exact_buckets: rebuild_exact_buckets(base_exact, &state.dirty_exact, exact_paths),
+        wildcard_buckets: rebuild_wildcard_buckets(
+            base_wildcard,
+            &state.dirty_wildcard,
+            wildcard_paths,
+        ),
+        global_bucket: rebuild_global_bucket(base_global, global_paths),
+        route_targets: state.route_targets,
+    })
+}
+
+/// 删除旧路由并记录其影响的 Host 桶。
+fn apply_route_removals<T>(state: &mut IncrementalIndexState<T>, removals: &[String]) {
     for id in removals {
-        if let Some(old_entry) = entries.remove(id) {
-            if let Some(targets) = route_targets.remove(id) {
+        if let Some(old_entry) = state.entries.remove(id) {
+            if let Some(targets) = state.route_targets.remove(id) {
                 mark_targets(
                     &targets,
-                    &mut dirty_global,
-                    &mut dirty_exact,
-                    &mut dirty_wildcard,
+                    &mut state.dirty_global,
+                    &mut state.dirty_exact,
+                    &mut state.dirty_wildcard,
                 );
             }
-            removed_entries.push(old_entry);
+            state.removed_entries.push(old_entry);
         }
     }
+}
 
-    for def in upserts {
-        let route = Arc::new(Route::from(def));
+/// 插入或替换路由，并构建对应的编译载荷。
+fn apply_route_upserts<T, F>(
+    state: &mut IncrementalIndexState<T>,
+    upserts: Vec<RouteDefinition>,
+    build_payload: &mut F,
+) -> Result<(), RouteRegistryError>
+where
+    F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
+{
+    for definition in upserts {
+        let route = Arc::new(Route::from(definition));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let targets = collect_route_bucket_targets(&route);
         let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
@@ -241,101 +282,131 @@ where
             source,
         })?;
         let new_entry = Arc::new(RouteEntry { route, data });
-        if let Some(old_targets) = route_targets.insert(new_entry.route.id.clone(), targets.clone())
+        let route_id = new_entry.route.id.clone();
+        if let Some(old_targets) = state
+            .route_targets
+            .insert(route_id.clone(), targets.clone())
         {
             mark_targets(
                 &old_targets,
-                &mut dirty_global,
-                &mut dirty_exact,
-                &mut dirty_wildcard,
+                &mut state.dirty_global,
+                &mut state.dirty_exact,
+                &mut state.dirty_wildcard,
             );
         }
         mark_targets(
             &targets,
-            &mut dirty_global,
-            &mut dirty_exact,
-            &mut dirty_wildcard,
+            &mut state.dirty_global,
+            &mut state.dirty_exact,
+            &mut state.dirty_wildcard,
         );
-        if let Some(old_entry) = entries.insert(new_entry.route.id.clone(), new_entry.clone()) {
-            removed_entries.push(old_entry);
+        if let Some(old_entry) = state.entries.insert(route_id, new_entry.clone()) {
+            state.removed_entries.push(old_entry);
         }
-        inserted_entries.push((new_entry, formatted_patterns));
+        state.inserted_entries.push((new_entry, formatted_patterns));
     }
+    Ok(())
+}
 
-    let mut dirty_global_paths = dirty_global.then(|| (*base_global.path_entries).clone());
-    let mut dirty_exact_paths: HostBucketPathsMap<T> = HashMap::with_capacity(dirty_exact.len());
-    for key in &dirty_exact {
-        let paths = base_exact
-            .get(key)
-            .map(|bucket| (*bucket.path_entries).clone())
-            .unwrap_or_default();
-        dirty_exact_paths.insert(key.clone(), paths);
-    }
-    let mut dirty_wildcard_paths: HostBucketPathsMap<T> =
-        HashMap::with_capacity(dirty_wildcard.len());
-    for key in &dirty_wildcard {
-        let paths = base_wildcard
-            .get(key)
-            .map(|bucket| (*bucket.path_entries).clone())
-            .unwrap_or_default();
-        dirty_wildcard_paths.insert(key.clone(), paths);
-    }
-
+/// 复制受影响的路径索引，并移除/加入本次变更路由。
+fn build_dirty_path_maps<T>(
+    state: &IncrementalIndexState<T>,
+    base_global: &Arc<HostBucket<T>>,
+    base_exact: &HashMap<String, Arc<HostBucket<T>>>,
+    base_wildcard: &HashMap<String, Arc<HostBucket<T>>>,
+) -> (
+    Option<PathEntriesMap<T>>,
+    HostBucketPathsMap<T>,
+    HostBucketPathsMap<T>,
+) {
+    let mut global_paths = state
+        .dirty_global
+        .then(|| (*base_global.path_entries).clone());
+    let mut exact_paths = clone_dirty_paths(&state.dirty_exact, base_exact);
+    let mut wildcard_paths = clone_dirty_paths(&state.dirty_wildcard, base_wildcard);
     {
         let mut dirty_maps = DirtyPathMaps {
-            global: &mut dirty_global_paths,
-            exact: &mut dirty_exact_paths,
-            wildcard: &mut dirty_wildcard_paths,
-            dirty_exact: &dirty_exact,
-            dirty_wildcard: &dirty_wildcard,
+            global: &mut global_paths,
+            exact: &mut exact_paths,
+            wildcard: &mut wildcard_paths,
+            dirty_exact: &state.dirty_exact,
+            dirty_wildcard: &state.dirty_wildcard,
         };
-        for entry in &removed_entries {
+        for entry in &state.removed_entries {
             let patterns = formatted_route_patterns(&entry.route);
             let targets = collect_route_bucket_targets(&entry.route);
             dirty_maps.remove_route(&targets, &patterns, &entry.route.id);
         }
-        for (entry, patterns) in &inserted_entries {
+        for (entry, patterns) in &state.inserted_entries {
             let targets = collect_route_bucket_targets(&entry.route);
             dirty_maps.add_route(&targets, patterns, entry);
         }
     }
+    (global_paths, exact_paths, wildcard_paths)
+}
 
-    let global_bucket = match dirty_global_paths {
-        Some(paths) => Arc::new(build_host_bucket(paths)),
-        None => base_global.clone(),
-    };
+/// 复制指定 Host 桶已有的路径索引；不存在的桶返回空映射。
+fn clone_dirty_paths<T>(
+    dirty_keys: &HashSet<String>,
+    buckets: &HashMap<String, Arc<HostBucket<T>>>,
+) -> HostBucketPathsMap<T> {
+    let mut paths = HashMap::with_capacity(dirty_keys.len());
+    for key in dirty_keys {
+        let bucket_paths = buckets
+            .get(key)
+            .map(|bucket| (*bucket.path_entries).clone())
+            .unwrap_or_default();
+        paths.insert(key.clone(), bucket_paths);
+    }
+    paths
+}
 
-    let mut exact_buckets = base_exact.clone();
-    for key in dirty_exact {
-        match dirty_exact_paths.remove(&key) {
-            Some(paths) if !paths.is_empty() => {
-                exact_buckets.insert(key, Arc::new(build_host_bucket(paths)));
-            }
-            _ => {
-                exact_buckets.remove(&key);
-            }
+fn rebuild_global_bucket<T>(
+    base_global: &Arc<HostBucket<T>>,
+    paths: Option<PathEntriesMap<T>>,
+) -> Arc<HostBucket<T>> {
+    paths
+        .map(|paths| Arc::new(build_host_bucket(paths)))
+        .unwrap_or_else(|| base_global.clone())
+}
+
+fn rebuild_exact_buckets<T>(
+    base: &HashMap<String, Arc<HostBucket<T>>>,
+    dirty_keys: &HashSet<String>,
+    mut paths: HostBucketPathsMap<T>,
+) -> HashMap<String, Arc<HostBucket<T>>> {
+    let mut buckets = base.clone();
+    for key in dirty_keys {
+        replace_bucket(&mut buckets, key, paths.remove(key));
+    }
+    buckets
+}
+
+fn rebuild_wildcard_buckets<T>(
+    base: &HashMap<String, Arc<HostBucket<T>>>,
+    dirty_keys: &HashSet<String>,
+    mut paths: HostBucketPathsMap<T>,
+) -> HashMap<String, Arc<HostBucket<T>>> {
+    let mut buckets = base.clone();
+    for key in dirty_keys {
+        replace_bucket(&mut buckets, key, paths.remove(key));
+    }
+    buckets
+}
+
+fn replace_bucket<T>(
+    buckets: &mut HashMap<String, Arc<HostBucket<T>>>,
+    key: &str,
+    paths: Option<PathEntriesMap<T>>,
+) {
+    match paths {
+        Some(paths) if !paths.is_empty() => {
+            buckets.insert(key.to_string(), Arc::new(build_host_bucket(paths)));
+        }
+        _ => {
+            buckets.remove(key);
         }
     }
-
-    let mut wildcard_buckets = base_wildcard.clone();
-    for key in dirty_wildcard {
-        match dirty_wildcard_paths.remove(&key) {
-            Some(paths) if !paths.is_empty() => {
-                wildcard_buckets.insert(key, Arc::new(build_host_bucket(paths)));
-            }
-            _ => {
-                wildcard_buckets.remove(&key);
-            }
-        }
-    }
-
-    Ok(BuiltBuckets {
-        entries,
-        exact_buckets,
-        wildcard_buckets,
-        global_bucket,
-        route_targets,
-    })
 }
 
 fn mark_targets(
