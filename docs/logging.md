@@ -181,6 +181,18 @@ log:
 | **双写时颜色统一关闭** | `file` 启用时 `ansi` 强制 `false`(避免文件颜色码)。 |
 | **静态配置,不热更新** | `log` 段为启动期一次性读取,修改后需重启网关生效。 |
 
+### 访问日志 Query 脱敏
+
+`log.access_log.query` 控制访问日志中的 Query 参数记录策略：
+
+| 值 | 行为 |
+|---|---|
+| `full` | 完整记录 Query，仅适合确认不存在敏感参数的受控环境 |
+| `redacted` | 默认值；保留参数顺序，对 token、api_key、password、signature 等敏感键值脱敏为 `******` |
+| `none` | 只记录路径，不记录 Query |
+
+请求 URI 与 `upstream_uri` 使用同一策略，encoded 参数名会先解码后再匹配敏感键。
+
 ---
 
 ## 7. 设计说明

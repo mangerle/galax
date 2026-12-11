@@ -205,6 +205,14 @@ fn test_log_file_config_default_max_files() {
 }
 
 #[test]
+fn test_access_log_query_defaults_to_redacted() {
+    assert_eq!(
+        AccessLogConfig::default().query,
+        AccessLogQueryPolicy::Redacted
+    );
+}
+
+#[test]
 fn test_validate_rejects_console_zero_port() {
     let mut cfg = cfg_with_port(8000);
     cfg.console.enabled = true;

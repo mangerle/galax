@@ -172,6 +172,19 @@ pub enum AccessLogFormat {
     Json,
 }
 
+/// 访问日志中的 Query 参数记录策略。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessLogQueryPolicy {
+    /// 原样记录完整 Query，仅适合确认无敏感参数的受控环境。
+    Full,
+    /// 保留 Query 结构并对敏感键值脱敏。
+    #[default]
+    Redacted,
+    /// 只记录路径，不记录 Query。
+    None,
+}
+
 /// 访问日志（Access Log）配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,6 +197,9 @@ pub struct AccessLogConfig {
     pub path: String,
     #[serde(default)]
     pub console: bool,
+    /// Query 参数记录策略，默认对敏感字段脱敏。
+    #[serde(default)]
+    pub query: AccessLogQueryPolicy,
 }
 
 impl AccessLogConfig {
@@ -199,6 +215,7 @@ impl Default for AccessLogConfig {
             format: AccessLogFormat::default(),
             path: Self::default_path(),
             console: false,
+            query: AccessLogQueryPolicy::default(),
         }
     }
 }

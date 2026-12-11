@@ -11,5 +11,6 @@ mod tls;
 pub use engine::{Gateway, LifecycleState, ProxyEngine};
 pub use error::{GatewayErrorResponse, respond_short_circuit};
 pub use proxy::ProxyCtx;
+pub use proxy::logging::set_access_log_query_policy;
 pub use proxy::path::rewrite_path;
 pub use tls::{GatewayTlsAcceptor, TlsCertificateManager};

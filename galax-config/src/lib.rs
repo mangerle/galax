@@ -21,9 +21,9 @@ pub use dynamic::{
 };
 
 pub use startup::{
-    AccessLogConfig, AccessLogFormat, AdminConsoleConfig, AnsiMode, ConsoleConfig, ConsoleTarget,
-    DynamicConfigSpec, FileLogConfig, GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation,
-    ObservabilityConfig, TimestampConfig, TlsConfig,
+    AccessLogConfig, AccessLogFormat, AccessLogQueryPolicy, AdminConsoleConfig, AnsiMode,
+    ConsoleConfig, ConsoleTarget, DynamicConfigSpec, FileLogConfig, GatewayConfig, HttpConfig,
+    LogConfig, LogFormat, LogRotation, ObservabilityConfig, TimestampConfig, TlsConfig,
 };
 pub use store::FileConfigStore;
 pub use store::MysqlConfigStore;
