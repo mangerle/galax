@@ -1,4 +1,8 @@
 use super::*;
+use crate::body_collector::BodyBufferCollector;
+use crate::context::PluginCtx;
+use crate::traits::GatewayPlugin;
+use pingora::http::ResponseHeader;
 
 #[test]
 fn test_response_cache_config_deserialization() {

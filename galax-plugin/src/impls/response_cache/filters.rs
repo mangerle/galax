@@ -1,0 +1,452 @@
+use super::*;
+use crate::body_collector::{BodyBufferCollector, BufferResult};
+use crate::context::PluginCtx;
+use crate::runtime::{BodyBudgetCell, PluginBuildContext};
+use crate::traits::{
+    GatewayPlugin, HookOutput, PluginAction, PluginErrorPolicy, PluginPhase, PluginPhases,
+    ResponseBodyAction,
+};
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+use pingora::http::{RequestHeader, ResponseHeader};
+use pingora::proxy::Session;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+impl GatewayPlugin for ResponseCachePlugin {
+    fn name(&self) -> &str {
+        "ResponseCache"
+    }
+
+    fn attach_build_context(&self, context: &PluginBuildContext) {
+        self.body_budget.set(context.body_budget());
+        if let Some(pool) = context.resource::<ResponseCachePool>() {
+            self.cache.store(Arc::new(pool.cache()));
+        }
+    }
+
+    fn phases(&self) -> PluginPhases {
+        PluginPhases::REQUEST_FILTER
+            | PluginPhases::RESPONSE_FILTER
+            | PluginPhases::RESPONSE_BODY_FILTER
+    }
+
+    fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
+        match phase {
+            PluginPhase::ResponseHeader | PluginPhase::ResponseBody => PluginErrorPolicy::FailOpen,
+            _ => phase.default_error_policy(),
+        }
+    }
+
+    fn fork_with_config(
+        &self,
+        args: Option<&serde_json::Value>,
+    ) -> crate::PluginResult<Option<Arc<dyn GatewayPlugin>>> {
+        let val = match args {
+            Some(serde_json::Value::Null) | None => serde_json::json!({}),
+            Some(value) => value.clone(),
+        };
+        let config: ResponseCacheConfig = serde_json::from_value(val)?;
+        if config.max_memory_bytes != self.max_memory_bytes
+            || config.max_entries != self.max_entries
+        {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self {
+            cache: ArcSwap::new(self.cache.load_full()),
+            runtime: build_runtime(&config),
+            max_memory_bytes: config.max_memory_bytes,
+            max_entries: config.max_entries,
+            body_budget: BodyBudgetCell::default(),
+        })))
+    }
+
+    fn request_filter<'a>(
+        &'a self,
+        session: &'a mut Session,
+        ctx: &'a mut PluginCtx,
+    ) -> HookOutput<'a, PluginAction> {
+        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
+            let request = session.req_header();
+            if !self.request_is_cacheable(request) {
+                return Ok(PluginAction::Continue);
+            }
+            let method = request.method.as_str();
+            let host = request
+                .headers
+                .get(http::header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .or_else(|| request.uri.host());
+            let cache_key = self.build_scoped_cache_key(
+                ctx.route_id(),
+                host,
+                method,
+                request.uri.path(),
+                request.uri.query(),
+                Some(&request.headers),
+            );
+            let has_auth_credentials = request_has_auth_credentials(request, ctx);
+            if let Some(action) = self.cached_hit_action(request, &cache_key, has_auth_credentials)
+            {
+                return Ok(action);
+            }
+            ctx.set_state(self.pending_state(cache_key, has_auth_credentials));
+            Ok(PluginAction::Continue)
+        })())
+    }
+
+    fn response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut PluginCtx,
+    ) -> crate::PluginResult<()> {
+        let runtime = &self.runtime;
+        let _ = upstream_response.insert_header("X-Cache", "MISS");
+        let status = upstream_response.status.as_u16();
+        if !runtime.cacheable_status.contains(&status)
+            || upstream_response
+                .headers
+                .contains_key(http::header::SET_COOKIE)
+        {
+            mark_skip(ctx);
+            return Ok(());
+        }
+        if let Some(vary) = disallowed_vary(&upstream_response.headers, &runtime.vary_headers) {
+            log::debug!(
+                "ResponseCache: 上游响应包含未在 vary_headers 中配置的 Vary 维度 [{}], 拒绝缓存 (Fail-Closed)",
+                vary
+            );
+            mark_skip(ctx);
+            return Ok(());
+        }
+
+        let cache_control = joined_cache_control(&upstream_response.headers);
+        if !authenticated_response_is_cacheable(ctx, runtime, cache_control.as_deref()) {
+            mark_skip(ctx);
+            return Ok(());
+        }
+        let (cacheable, ttl) =
+            Self::parse_cache_control(cache_control.as_deref(), runtime.default_ttl_secs);
+        if !cacheable || ttl.is_zero() {
+            mark_skip(ctx);
+            return Ok(());
+        }
+        update_pending_response(ctx, upstream_response, status, ttl);
+        Ok(())
+    }
+
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut PluginCtx,
+    ) -> crate::PluginResult<ResponseBodyAction> {
+        let Some(state) = ctx.get_state_mut::<PendingCacheState>() else {
+            return Ok(ResponseBodyAction::Continue);
+        };
+        if state.skip {
+            return Ok(ResponseBodyAction::Continue);
+        }
+        match state.collector.tap_chunk(body.as_ref(), end_of_stream) {
+            BufferResult::Buffering => {}
+            BufferResult::Exceeded { .. } | BufferResult::BudgetExhausted => {
+                log::debug!("ResponseCache: 响应体超出 max_body_size, 放弃本次缓存写入");
+                state.skip = true;
+            }
+            BufferResult::Completed(collected_body) => {
+                self.store_completed_entry(state, collected_body);
+            }
+        }
+        Ok(ResponseBodyAction::Continue)
+    }
+}
+
+impl ResponseCachePlugin {
+    fn request_is_cacheable(&self, request: &RequestHeader) -> bool {
+        if !self
+            .runtime
+            .cacheable_methods
+            .iter()
+            .any(|method| method == request.method.as_str())
+        {
+            return false;
+        }
+        let cache_control_bypass = request
+            .headers
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(should_bypass_cache);
+        let pragma_bypass = request
+            .headers
+            .get(http::header::PRAGMA)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("no-cache"))
+            });
+        !cache_control_bypass && !pragma_bypass
+    }
+
+    fn cached_hit_action(
+        &self,
+        request: &RequestHeader,
+        cache_key: &ResponseCacheKey,
+        has_auth_credentials: bool,
+    ) -> Option<PluginAction> {
+        let entry = self.cache.load().get(cache_key)?;
+        if entry.created_at.elapsed() > entry.ttl
+            || !authenticated_cache_entry_can_serve(&self.runtime, &entry, has_auth_credentials)
+        {
+            return None;
+        }
+        let age_secs = entry.created_at.elapsed().as_secs();
+        log::debug!(
+            "ResponseCache: 命中缓存 Key [{}] (Age: {}s)",
+            cache_key,
+            age_secs
+        );
+        conditional_not_modified_action(request, &entry, cache_key, age_secs)
+            .or_else(|| Some(full_cache_hit_action(&entry, cache_key, age_secs)))
+    }
+
+    fn pending_state(
+        &self,
+        cache_key: ResponseCacheKey,
+        has_auth_header: bool,
+    ) -> PendingCacheState {
+        PendingCacheState {
+            cache_key,
+            status: 200,
+            headers: Arc::from([]),
+            etag: None,
+            last_modified: None,
+            ttl: Duration::from_secs(self.runtime.default_ttl_secs),
+            collector: BodyBufferCollector::with_budget(
+                self.runtime.max_body_size,
+                self.body_budget.get(),
+            ),
+            has_auth_header,
+            skip: false,
+        }
+    }
+
+    fn store_completed_entry(&self, state: &PendingCacheState, collected_body: Bytes) {
+        let entry = CacheEntry {
+            status: state.status,
+            headers: state.headers.clone(),
+            body: collected_body,
+            etag: state.etag.clone(),
+            last_modified: state.last_modified.clone(),
+            created_at: Instant::now(),
+            ttl: state.ttl,
+        };
+        log::debug!(
+            "ResponseCache: 成功存入缓存 Key [{}], 大小: {} 字节, TTL: {}s",
+            state.cache_key,
+            entry.body.len(),
+            entry.ttl.as_secs()
+        );
+        self.cache
+            .load()
+            .insert(state.cache_key.clone(), Arc::new(entry));
+    }
+}
+
+fn request_has_auth_credentials(request: &RequestHeader, ctx: &PluginCtx) -> bool {
+    request.headers.contains_key(http::header::AUTHORIZATION)
+        || request.headers.contains_key(http::header::COOKIE)
+        || ctx.has_auth_credentials
+        || ctx.original_query.is_some()
+}
+
+fn authenticated_cache_entry_can_serve(
+    runtime: &ResponseCacheRuntime,
+    entry: &CacheEntry,
+    has_auth_credentials: bool,
+) -> bool {
+    if !has_auth_credentials {
+        return true;
+    }
+    let auth_in_vary = runtime.vary_headers.iter().any(|header| {
+        header.eq_ignore_ascii_case("authorization") || header.eq_ignore_ascii_case("cookie")
+    });
+    if !auth_in_vary {
+        return false;
+    }
+    cache_control_allows_shared_auth(entry.headers.iter().find_map(|(name, value)| {
+        (name == http::header::CACHE_CONTROL)
+            .then(|| value.to_str().ok())
+            .flatten()
+    }))
+}
+
+fn authenticated_response_is_cacheable(
+    ctx: &PluginCtx,
+    runtime: &ResponseCacheRuntime,
+    cache_control: Option<&str>,
+) -> bool {
+    let Some(state) = ctx.get_state::<PendingCacheState>() else {
+        return true;
+    };
+    if !state.has_auth_header {
+        return true;
+    }
+    let auth_in_vary = runtime.vary_headers.iter().any(|header| {
+        header.eq_ignore_ascii_case("authorization") || header.eq_ignore_ascii_case("cookie")
+    });
+    auth_in_vary && cache_control_allows_shared_auth(cache_control)
+}
+
+fn cache_control_allows_shared_auth(cache_control: Option<&str>) -> bool {
+    let cache_control = cache_control.unwrap_or("").to_lowercase();
+    cache_control.contains("public")
+        || cache_control.contains("s-maxage")
+        || cache_control.contains("must-revalidate")
+}
+
+fn conditional_not_modified_action(
+    request: &RequestHeader,
+    entry: &CacheEntry,
+    cache_key: &ResponseCacheKey,
+    age_secs: u64,
+) -> Option<PluginAction> {
+    if let Some(etag) = entry.etag.as_ref()
+        && request
+            .headers
+            .get(http::header::IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| matches_if_none_match(value, etag))
+    {
+        return Some(not_modified_action("ETag", etag, cache_key, age_secs));
+    }
+    if let Some(last_modified) = entry.last_modified.as_ref()
+        && request
+            .headers
+            .get(http::header::IF_MODIFIED_SINCE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| is_not_modified_since(value, last_modified))
+    {
+        return Some(not_modified_action(
+            "Last-Modified",
+            last_modified,
+            cache_key,
+            age_secs,
+        ));
+    }
+    None
+}
+
+fn not_modified_action(
+    validator: &str,
+    value: &str,
+    cache_key: &ResponseCacheKey,
+    age_secs: u64,
+) -> PluginAction {
+    PluginAction::ShortCircuit {
+        status: 304,
+        body: Bytes::new(),
+        headers: Some(vec![
+            (validator.to_string(), value.to_string()),
+            ("Age".to_string(), age_secs.to_string()),
+            ("X-Cache".to_string(), "HIT".to_string()),
+        ]),
+        reason: Some(format!(
+            "命中响应缓存 ({validator} 条件验证 304, Key: {cache_key})"
+        )),
+    }
+}
+
+fn full_cache_hit_action(
+    entry: &CacheEntry,
+    cache_key: &ResponseCacheKey,
+    age_secs: u64,
+) -> PluginAction {
+    let mut headers = Vec::with_capacity(entry.headers.len() + 2);
+    for (name, value) in entry.headers.iter() {
+        if let Ok(value) = value.to_str() {
+            headers.push((name.as_str().to_string(), value.to_string()));
+        }
+    }
+    headers.push(("Age".to_string(), age_secs.to_string()));
+    headers.push(("X-Cache".to_string(), "HIT".to_string()));
+    PluginAction::ShortCircuit {
+        status: entry.status,
+        body: entry.body.clone(),
+        headers: Some(headers),
+        reason: Some(format!("命中响应缓存 (Key: {cache_key}, Age: {age_secs}s)")),
+    }
+}
+
+fn disallowed_vary(headers: &http::HeaderMap, configured_vary: &[String]) -> Option<String> {
+    headers
+        .get_all(http::header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|value| value.trim().to_ascii_lowercase())
+        .find(|value| {
+            !value.is_empty()
+                && (value == "*" || !configured_vary.iter().any(|header| header == value))
+        })
+}
+
+fn joined_cache_control(headers: &http::HeaderMap) -> Option<String> {
+    let parts: Vec<&str> = headers
+        .get_all(http::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn update_pending_response(
+    ctx: &mut PluginCtx,
+    upstream_response: &ResponseHeader,
+    status: u16,
+    ttl: Duration,
+) {
+    let etag = upstream_response
+        .headers
+        .get(http::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let last_modified = upstream_response
+        .headers
+        .get(http::header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let headers: Vec<_> = upstream_response
+        .headers
+        .iter()
+        .filter(|(name, _)| !is_hop_by_hop_cache_header(name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
+        state.status = status;
+        state.headers = Arc::from(headers);
+        state.etag = etag;
+        state.last_modified = last_modified;
+        state.ttl = ttl;
+    }
+}
+
+fn is_hop_by_hop_cache_header(name: &str) -> bool {
+    [
+        "connection",
+        "transfer-encoding",
+        "upgrade",
+        "set-cookie",
+        "x-cache",
+    ]
+    .iter()
+    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+fn mark_skip(ctx: &mut PluginCtx) {
+    if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
+        state.skip = true;
+    }
+}
