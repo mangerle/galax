@@ -1,4 +1,5 @@
 pub mod client;
+mod fetch;
 pub mod model;
 
 #[cfg(test)]

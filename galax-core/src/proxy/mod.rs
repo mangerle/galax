@@ -1,4 +1,6 @@
+mod access_log;
 pub mod ctx;
+pub(crate) mod dns;
 pub mod filter;
 pub mod handler;
 pub mod logging;
@@ -8,6 +10,7 @@ pub mod peer;
 pub mod plugin_runner;
 pub mod timeout;
 
+pub use access_log::set_access_log_query_policy;
 pub use ctx::ProxyCtx;
 
 /// 数据面代理阶段统一错误码常量，供 `peer` 构造与 `logging` 分类共用，

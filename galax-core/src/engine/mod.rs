@@ -111,7 +111,7 @@ pub struct ProxyEngine {
     pub(crate) state: Arc<ArcSwap<GatewayGeneration>>,
     /// 当前网关实例独有的预算、缓存与后续指标资源。
     pub(crate) resources: Arc<GatewayResources>,
-    pub(crate) dns_cache: mini_moka::sync::Cache<Arc<str>, crate::proxy::peer::DnsCacheEntry>,
+    pub(crate) dns_cache: mini_moka::sync::Cache<Arc<str>, crate::proxy::dns::DnsCacheEntry>,
     /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
     pub(crate) dns_inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
     pub(crate) lifecycle: lifecycle::Lifecycle,
