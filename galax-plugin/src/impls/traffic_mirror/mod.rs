@@ -1,17 +1,11 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext, ServiceEndpointResolver};
-use crate::traits::{
-    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginErrorPolicy,
-    PluginPhase, PluginPhases,
-};
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
 use bytes::Bytes;
 use http::HeaderMap;
-use pingora::proxy::Session;
-use rand::Rng;
 use reqwest::Client;
 use serde::Deserialize;
-use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -330,157 +324,7 @@ impl TrafficMirrorPlugin {
         });
     }
 }
-impl GatewayPlugin for TrafficMirrorPlugin {
-    fn name(&self) -> &str {
-        "TrafficMirror"
-    }
-
-    fn phases(&self) -> PluginPhases {
-        PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
-    }
-
-    fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
-        match phase {
-            PluginPhase::Request | PluginPhase::RequestBody => PluginErrorPolicy::FailOpen,
-            _ => phase.default_error_policy(),
-        }
-    }
-
-    fn attach_build_context(&self, context: &PluginBuildContext) {
-        *self.resolver.write() = context.service_resolver();
-        self.body_budget.set(context.body_budget());
-    }
-
-    fn request_filter<'a>(
-        &'a self,
-        session: &'a mut Session,
-        ctx: &'a mut PluginCtx,
-    ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            // 1. WebSocket 请求不镜像（握手后为双向流，单向镜像无意义）
-            if ctx.is_websocket {
-                return Ok(PluginAction::Continue);
-            }
-
-            // 2. 采样率控制
-            if self.sample_rate < 1.0 && rand::thread_rng().gen_range(0.0..1.0) >= self.sample_rate
-            {
-                return Ok(PluginAction::Continue);
-            }
-
-            let req_header = session.req_header();
-            let method_str = req_header.method.as_str();
-            let method = match reqwest::Method::from_str(method_str) {
-                Ok(m) => m,
-                Err(_) => return Ok(PluginAction::Continue),
-            };
-
-            // 拼接路径与 Query
-            let path_and_query = req_header
-                .uri
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .unwrap_or_else(|| req_header.uri.path());
-            let Some(target_url) = self.build_target_url(path_and_query) else {
-                log::debug!("流量镜像未解析到可用健康实例，跳过本次镜像");
-                return Ok(PluginAction::Continue);
-            };
-
-            // 前置并发准入控制：在缓冲请求体之前申请 Semaphore 许可，过载时直接跳过镜像，
-            // 彻底避免为待丢弃的请求白白分配最大 1MB 请求体缓冲。
-            let permit = match self.semaphore.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
-                    log::warn!("流量镜像并发任务达到上限, 跳过本次镜像请求: {}", target_url);
-                    return Ok(PluginAction::Continue);
-                }
-            };
-
-            let headers = self.build_mirror_headers(&req_header.headers);
-
-            // 3. 判断是否需要镜像请求体
-            let has_potential_body = matches!(
-                req_header.method,
-                http::Method::POST | http::Method::PUT | http::Method::PATCH
-            );
-
-            if !self.mirror_body || !has_potential_body {
-                // 无 body 或不镜像 body：直接 spawn 异步发送
-                self.spawn_send(MirrorSendRequest {
-                    shutdown: self.shutdown.clone(),
-                    permit,
-                    timeout: self.timeout,
-                    method,
-                    target_url,
-                    headers,
-                    body: None,
-                });
-            } else {
-                // 需要镜像 body：暂存上下文到 ctx，等待 request_body_filter_sync 收集数据
-                let state = MirrorPendingState {
-                    permit,
-                    timeout: self.timeout,
-                    target_url,
-                    method,
-                    headers,
-                    collector: BodyBufferCollector::with_budget(
-                        self.body_limit,
-                        self.body_budget.get(),
-                    ),
-                    shutdown: self.shutdown.clone(),
-                };
-                ctx.set_state(state);
-            }
-
-            Ok(PluginAction::Continue)
-        })())
-    }
-
-    fn request_body_filter<'a>(
-        &'a self,
-        _session: &'a mut Session,
-        body: &'a mut Option<Bytes>,
-        end_of_stream: bool,
-        ctx: &'a mut PluginCtx,
-    ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            let Some(state) = ctx.get_state_mut::<MirrorPendingState>() else {
-                return Ok(PluginAction::Continue);
-            };
-
-            match state.collector.tap_chunk(body.as_ref(), end_of_stream) {
-                BufferResult::Buffering => {}
-                BufferResult::BudgetExhausted => {
-                    log::debug!("流量镜像全局 Body 缓冲内存配额耗尽, 放弃本次镜像并释放并发信号量");
-                    let _ = ctx.take_state::<MirrorPendingState>();
-                }
-                BufferResult::Exceeded { current_len, limit } => {
-                    log::debug!(
-                        "流量镜像请求体累计 [{}] 超出 body_limit [{} 字节], 放弃本次镜像并释放并发信号量",
-                        current_len,
-                        limit
-                    );
-                    let _ = ctx.take_state::<MirrorPendingState>();
-                }
-                BufferResult::Completed(collected) => {
-                    if let Some(st) = ctx.take_state::<MirrorPendingState>() {
-                        self.spawn_send(MirrorSendRequest {
-                            shutdown: st.shutdown,
-                            permit: st.permit,
-                            timeout: st.timeout,
-                            method: st.method,
-                            target_url: st.target_url,
-                            headers: st.headers,
-                            body: Some(collected),
-                        });
-                    }
-                }
-            }
-
-            Ok(PluginAction::Continue)
-        })())
-    }
-}
+mod filters;
 
 impl GatewayPluginWithConfig for TrafficMirrorPlugin {
     type Config = TrafficMirrorConfig;
