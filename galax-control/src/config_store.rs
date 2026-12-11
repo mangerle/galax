@@ -4,9 +4,12 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use galax_config::{ChangeMask, ConfigNotification, ConfigStore, DiscoveryDiff, DynamicConfigSpec};
-use galax_core::Gateway;
+use galax_config::{
+    ChangeMask, ConfigNotification, ConfigStore, ConfigStoreHandle, DiscoveryDiff,
+    DynamicConfigSpec,
+};
 use galax_model::DiscoveryConfig;
+use galax_runtime_api::ControlPlaneRuntime;
 
 /// 动态配置初始化句柄，供控制面循环消费事件。
 pub(crate) struct ConfigStoreInit {
@@ -44,7 +47,8 @@ where
 
 /// 在控制面启动阶段构造 [`ConfigStore`]、订阅变更事件、写入发现源种子并应用初始配置。
 pub(crate) async fn init_config_store(
-    gateway: &Arc<Gateway>,
+    runtime: &dyn ControlPlaneRuntime,
+    config_store_handle: &ConfigStoreHandle,
     spec: &DynamicConfigSpec,
     startup_discovery: &[DiscoveryConfig],
     shutdown: &CancellationToken,
@@ -53,7 +57,9 @@ pub(crate) async fn init_config_store(
         spec.build().await.map_err(anyhow::Error::from)
     })
     .await?;
-    gateway.set_config_store(store.clone());
+    config_store_handle
+        .install(store.clone())
+        .map_err(anyhow::Error::from)?;
 
     if !startup_discovery.is_empty() {
         let mut seed = startup_discovery.to_vec();
@@ -105,7 +111,7 @@ pub(crate) async fn init_config_store(
     cancellable_startup(
         shutdown,
         "应用初始配置",
-        gateway.apply_dynamic(initial.runtime_snapshot(), initial_sequence),
+        runtime.apply_dynamic(initial.runtime_snapshot(), initial_sequence),
     )
     .await?;
 
@@ -113,9 +119,12 @@ pub(crate) async fn init_config_store(
 }
 
 /// 持续消费配置变更事件并驱动网关增量或全量热更新。
-pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigStoreInit) {
+pub(crate) async fn run_config_store_loop(
+    runtime: Arc<dyn ControlPlaneRuntime>,
+    init: ConfigStoreInit,
+) {
     let ConfigStoreInit { store, mut rx } = init;
-    let shutdown = gateway.shutdown_token();
+    let shutdown = runtime.shutdown_token();
     let mut retry_interval = tokio::time::interval(std::time::Duration::from_secs(5));
     retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     retry_interval.tick().await;
@@ -132,7 +141,7 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                         );
                         if cancellable_control(
                             &shutdown,
-                            gateway.apply_config_events(
+                            runtime.apply_config_events(
                                 notif.runtime(),
                                 notif.mask,
                                 &notif.discovery,
@@ -155,7 +164,7 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                                 if let Some(result) =
                                     cancellable_control(
                                         &shutdown,
-                                        gateway.apply_dynamic(
+                                        runtime.apply_dynamic(
                                             config.runtime_snapshot(),
                                             store.current_sequence(),
                                         ),
@@ -187,13 +196,13 @@ pub(crate) async fn run_config_store_loop(gateway: Arc<Gateway>, init: ConfigSto
                 }
             }
             _ = retry_interval.tick() => {
-                if gateway.has_pending_dirty() {
+                if runtime.has_pending_dirty() {
                     log::warn!("检测到配置重建脏维度，开始定时对账重试");
                     match cancellable_control(&shutdown, store.load_config()).await {
                         Some(Ok(config)) => {
                             if cancellable_control(
                                 &shutdown,
-                                gateway.apply_config_events(
+                                runtime.apply_config_events(
                                     config.runtime_snapshot(),
                                     ChangeMask::EMPTY,
                                     &DiscoveryDiff::default(),

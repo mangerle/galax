@@ -9,15 +9,16 @@ use pingora::services::Service;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
-use galax_config::{DynamicConfigSpec, GatewayConfig};
-use galax_core::{Gateway, run_mcp_refresh_loop};
+use galax_config::{ConfigStoreHandle, DynamicConfigSpec, GatewayConfig};
 use galax_discovery::DiscoveryClient;
 use galax_lb::LoadBalancerRegistry;
 use galax_model::{DiscoveryConfig, TimeoutConfig};
+use galax_runtime_api::ControlPlaneRuntime;
 
 use crate::config_store::{init_config_store, run_config_store_loop};
 use crate::dynamic_route::run_dynamic_route_loop;
 use crate::health_check::run_health_check_loop;
+use crate::mcp::run_mcp_refresh_loop;
 
 /// 启动配置热更新时调用的日志级别更新器。
 pub type LogLevelUpdater = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
@@ -45,8 +46,9 @@ pub struct ControlPlaneConfig {
 ///   并应用初始配置」，彻底消除多 Service 并行启动时的竞态窗口；
 /// - 停机时统一触发 `gateway.shutdown()` 并等待全部后台协程有序退出。
 pub struct ControlPlaneService {
-    gateway: Arc<Gateway>,
+    runtime: Arc<dyn ControlPlaneRuntime>,
     lb_registry: Arc<LoadBalancerRegistry>,
+    config_store_handle: ConfigStoreHandle,
     config: ControlPlaneConfig,
 }
 
@@ -90,13 +92,15 @@ where
 
 impl ControlPlaneService {
     pub fn new(
-        gateway: Arc<Gateway>,
+        runtime: Arc<dyn ControlPlaneRuntime>,
         lb_registry: Arc<LoadBalancerRegistry>,
+        config_store_handle: ConfigStoreHandle,
         config: ControlPlaneConfig,
     ) -> Self {
         Self {
-            gateway,
+            runtime,
             lb_registry,
+            config_store_handle,
             config,
         }
     }
@@ -118,19 +122,20 @@ impl Service for ControlPlaneService {
             );
         }
 
-        // 1. 初始化 ConfigStore、写入发现源种子并应用初始配置。
+        // 1. 初始化 ConfigStore、发布共享句柄、写入发现源种子并应用初始配置。
         // 启动失败不再直接 process::exit，而是通过网关取消令牌进入数据面 503 降级并记录完整错误。
-        let gateway_shutdown = self.gateway.shutdown_token();
+        let gateway_shutdown = self.runtime.shutdown_token();
         let store_init = tokio::select! {
             result = init_config_store(
-                &self.gateway,
+                self.runtime.as_ref(),
+                &self.config_store_handle,
                 &self.config.dynamic_config,
                 &self.config.startup_discovery,
                 &gateway_shutdown,
             ) => result,
             _ = shutdown.changed() => {
                 log::info!("控制面在配置初始化期间收到停机信号，取消启动");
-                self.gateway.shutdown();
+                self.runtime.shutdown();
                 return;
             }
         };
@@ -138,7 +143,7 @@ impl Service for ControlPlaneService {
             Ok(init) => init,
             Err(e) => {
                 log::error!("控制面启动失败，网关保持未就绪并停止后台任务: {:?}", e);
-                self.gateway.fail();
+                self.runtime.fail();
                 return;
             }
         };
@@ -146,14 +151,14 @@ impl Service for ControlPlaneService {
         // 2. 在统一 JoinSet 中派生全部控制面后台协程
         let mut tasks = JoinSet::new();
 
-        let gw_cfg = self.gateway.clone();
+        let gw_cfg = self.runtime.clone();
         tasks.spawn(run_managed_task(
             ControlTask::ConfigStore,
             TaskKind::Critical,
             run_config_store_loop(gw_cfg, store_init),
         ));
 
-        let gw_hc = self.gateway.clone();
+        let gw_hc = self.runtime.clone();
         let lb_hc = self.lb_registry.clone();
         tasks.spawn(run_managed_task(
             ControlTask::HealthCheck,
@@ -161,7 +166,7 @@ impl Service for ControlPlaneService {
             run_health_check_loop(gw_hc, lb_hc),
         ));
 
-        let gw_mcp = self.gateway.clone();
+        let gw_mcp = self.runtime.clone();
         tasks.spawn(run_managed_task(
             ControlTask::McpRefresh,
             TaskKind::Degraded,
@@ -169,8 +174,8 @@ impl Service for ControlPlaneService {
         ));
 
         if self.config.dynamic_route {
-            let gw_dr = self.gateway.clone();
-            let discovery_client = self.gateway.discovery_client();
+            let gw_dr = self.runtime.clone();
+            let discovery_client = self.runtime.discovery_client();
             tasks.spawn(run_managed_task(
                 ControlTask::DynamicRoute,
                 TaskKind::Critical,
@@ -180,7 +185,7 @@ impl Service for ControlPlaneService {
             log::info!("dynamic_route 未开启，跳过兜底路由衍生协程");
         }
 
-        let gw_sc = self.gateway.clone();
+        let gw_sc = self.runtime.clone();
         let sc_path = self.config.startup_config_path.clone();
         let init_timeout = self.config.initial_timeout.clone();
         let init_log_level = self.config.initial_log_level.clone();
@@ -237,10 +242,10 @@ impl Service for ControlPlaneService {
 
         if runtime_failure {
             log::error!("控制面运行期故障，正在取消数据面并收口所有后台任务");
-            self.gateway.fail();
+            self.runtime.fail();
         } else {
             log::info!("控制面服务收到优雅停机信号，正在通知所有后台任务退出...");
-            self.gateway.shutdown();
+            self.runtime.shutdown();
         }
         let drain_result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while let Some(res) = tasks.join_next().await {
@@ -263,7 +268,7 @@ impl Service for ControlPlaneService {
         }
         if let Err(e) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            self.gateway.discovery_client().dispose(),
+            self.runtime.discovery_client().dispose(),
         )
         .await
         {
@@ -306,18 +311,18 @@ fn touches_startup_config(
 /// watcher 初始化失败属于非致命降级：控制面继续提供既有配置对应的数据面能力，
 /// 并在后台按指数退避重建监听器；只有收到停机信号才退出循环。
 async fn run_startup_config_watch_loop(
-    gateway: Arc<Gateway>,
+    runtime: Arc<dyn ControlPlaneRuntime>,
     config_path: String,
     mut current_timeout: TimeoutConfig,
     mut current_log_level: Option<String>,
     update_log_level: LogLevelUpdater,
 ) {
-    let shutdown = gateway.shutdown_token();
+    let shutdown = runtime.shutdown_token();
     let mut retry_delay = std::time::Duration::from_secs(1);
 
     loop {
         match run_startup_config_watch_session(
-            &gateway,
+            runtime.as_ref(),
             &config_path,
             &mut current_timeout,
             &mut current_log_level,
@@ -356,7 +361,7 @@ enum StartupWatchOutcome {
 
 /// 建立一次启动配置 watcher 并运行到停机信号。
 async fn run_startup_config_watch_session(
-    gateway: &Arc<Gateway>,
+    runtime: &dyn ControlPlaneRuntime,
     config_path: &str,
     current_timeout: &mut TimeoutConfig,
     current_log_level: &mut Option<String>,
@@ -429,7 +434,7 @@ async fn run_startup_config_watch_session(
                 };
 
                 if new_cfg.timeout != *current_timeout {
-                    match gateway.update_global_timeouts(&new_cfg.timeout).await {
+                    match runtime.update_global_timeouts(&new_cfg.timeout).await {
                         Ok(()) => {
                             *current_timeout = new_cfg.timeout;
                             log::info!("已热更新全局默认超时基线（timeout）");

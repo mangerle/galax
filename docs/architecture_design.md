@@ -49,7 +49,8 @@ graph TD
 | :--- | :--- | :--- |
 | **`galax`** | 进程入口。负责加载启动配置、初始化日志、组装 Pingora Server 与各后台服务，不承载控制面业务循环。 | `pingora::server` |
 | **`galax-control`** | 控制面运行时。负责配置仓库事件、服务发现同步、健康检查、MCP 刷新与启动配置热更新。 | `ConfigStore`, `DiscoveryClient`, `JoinSet`, `CancellationToken` |
-| **`galax-core`** | 数据面运行时编排层。实现 Pingora `ProxyHttp`，编译运行时快照并驱动路由、插件、负载均衡、TLS、MCP 与错误处理。 | `pingora::proxy`, `ArcSwap` |
+| **`galax-runtime-api`** | 数据面运行时读写契约。定义生命周期状态、只读运行模型和控制面写入接口，供控制面、控制台与可观测性模块依赖。 | `async_trait`, `RuntimeReadModel`, `ControlPlaneRuntime` |
+| **`galax-core`** | 数据面运行时实现与快照状态机。实现 Pingora `ProxyHttp`，编译并发布路由、插件、负载均衡、TLS 与 MCP 运行快照；不持有配置仓库句柄。 | `pingora::proxy`, `ArcSwap` |
 | **`galax-model`** | 领域模型与配置契约。集中定义路由、服务、插件、服务发现、MCP、超时和校验规则，不依赖运行时与网络实现。 | `serde`, `regex`, `thiserror` |
 | **`galax-common`** | 基础设施工具。仅保留 URL 编解码/规范化与原子计数等无业务语义的跨领域工具。 | `std` |
 | **`galax-config`** | 配置语义层与配置仓库实现，统一文件、MySQL、Nacos 的读写、校验、快照与通知契约。 | `serde`, `sqlx`, `nacos-sdk` |

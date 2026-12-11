@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use galax_core::Gateway;
 use galax_discovery::CompositeDiscoveryClient;
+use galax_runtime_api::ControlPlaneRuntime;
 
 /// 监听服务发现变更事件与低频兜底轮询，衍生 `/<service>/**` 兜底路由的后台循环。
 ///
@@ -14,11 +14,11 @@ use galax_discovery::CompositeDiscoveryClient;
 /// - **低频兜底**：每 30 秒执行一次兜底轮询并按发现源维度容错合并，
 ///   单个发现源临时失败时仅保留该源上次已知服务集合，不误删已生效路由。
 pub(crate) async fn run_dynamic_route_loop(
-    gateway: Arc<Gateway>,
+    runtime: Arc<dyn ControlPlaneRuntime>,
     discovery_client: Arc<CompositeDiscoveryClient>,
 ) {
     log::info!("动态路由同步任务已启动");
-    let shutdown = gateway.shutdown_token();
+    let shutdown = runtime.shutdown_token();
     let change_notify = discovery_client.service_change_notifier();
 
     let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -77,7 +77,7 @@ pub(crate) async fn run_dynamic_route_loop(
             current_services.len()
         );
 
-        let ok = gateway
+        let ok = runtime
             .replace_discovered_services(current_services.clone())
             .await;
         if ok {

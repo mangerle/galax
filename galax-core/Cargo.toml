@@ -22,6 +22,7 @@ galax-router = { path = "../galax-router" }
 galax-common = { path = "../galax-common" }
 galax-config = { path = "../galax-config" }
 galax-plugin = { path = "../galax-plugin" }
+galax-runtime-api = { path = "../galax-runtime-api" }
 galax-discovery = { path = "../galax-discovery" }
 galax-lb = { path = "../galax-lb" }
 serde_json = { workspace = true }

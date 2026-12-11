@@ -4,8 +4,8 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
-use galax_core::Gateway;
 use galax_model::{ConfigValidationError, DiscoveryConfig, validate_discovery_source_entity};
+use galax_runtime_api::RuntimeReadModel;
 
 use super::load_config_snapshot;
 
@@ -26,19 +26,19 @@ pub(crate) struct DiscoverySourceSummary {
 /// 服务发现源配置应用服务。
 #[derive(Clone)]
 pub(crate) struct DiscoveryApplication {
-    gateway: Arc<Gateway>,
+    runtime: Arc<dyn RuntimeReadModel>,
     store: Arc<dyn ConfigStore>,
 }
 
 impl DiscoveryApplication {
-    pub(crate) fn new(gateway: Arc<Gateway>, store: Arc<dyn ConfigStore>) -> Self {
-        Self { gateway, store }
+    pub(crate) fn new(runtime: Arc<dyn RuntimeReadModel>, store: Arc<dyn ConfigStore>) -> Self {
+        Self { runtime, store }
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<DiscoverySourceSummary>> {
         let config = load_config_snapshot(&self.store).await?;
         let active_ids: HashSet<String> = self
-            .gateway
+            .runtime
             .discovery_client()
             .client_ids()
             .into_iter()

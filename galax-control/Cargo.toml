@@ -10,7 +10,8 @@ repository.workspace = true
 [dependencies]
 galax-model = { path = "../galax-model" }
 galax-config = { path = "../galax-config" }
-galax-core = { path = "../galax-core" }
+galax-mcp = { path = "../galax-mcp" }
+galax-runtime-api = { path = "../galax-runtime-api" }
 galax-discovery = { path = "../galax-discovery" }
 galax-lb = { path = "../galax-lb" }
 pingora = { workspace = true }
@@ -22,3 +23,4 @@ anyhow = { workspace = true }
 log = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
+parking_lot = { workspace = true }

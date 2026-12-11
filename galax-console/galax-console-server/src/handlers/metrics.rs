@@ -77,7 +77,8 @@ fn parse_request_duration_metric(m: &prometheus::proto::Metric) -> RequestDurati
 
 pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut metric_families = prometheus::gather();
-    metric_families.extend(state.gateway.metric_families());
+    metric_families.extend(state.runtime.metric_families());
+    metric_families.extend(state.config_store.metric_families());
 
     let mut active_requests = 0;
     let mut ws_active_connections = 0;

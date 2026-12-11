@@ -6,11 +6,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use galax_config::{ChangeMask, ConfigStore};
+use galax_config::ChangeMask;
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_model::{DiscoveryConfig, LbPolicy, RuntimeConfig, ServiceName, TimeoutConfig};
@@ -20,18 +19,17 @@ use galax_router::{RouteEntry, RouteRegistry};
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 use crate::resources::GatewayResources;
 
+mod api;
 mod builder;
 mod coordinator;
 mod lifecycle;
-mod mcp;
 
 #[cfg(test)]
 mod tests;
 
 pub use builder::PluginChain;
 pub(crate) use builder::collect_active_plugin_keys;
-pub use lifecycle::LifecycleState;
-pub use mcp::run_mcp_refresh_loop;
+pub use galax_runtime_api::LifecycleState;
 
 /// 网关实例级负载均衡端点解析器，仅服务于插件构建上下文。
 struct LbMirrorResolver {
@@ -202,8 +200,6 @@ pub(crate) struct ControlPlane {
     /// 发现源对账独立串行锁：避免旧批次在锁外删除新批次刚加入的源。
     pub(super) discovery_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) rebuild_fail_count: Arc<AtomicU64>,
-    pub config_store: Arc<RwLock<Option<Arc<dyn ConfigStore>>>>,
-    pub config_store_notify: Arc<tokio::sync::Notify>,
     pub(super) default_cert_paths: Option<(String, String)>,
     /// 热更新失败时累积待重试的脏维度掩码，防止 Store 基线推进导致永久状态漂移。
     pub(super) pending_dirty_mask: Arc<parking_lot::Mutex<ChangeMask>>,
@@ -291,8 +287,6 @@ impl Gateway {
             state_mutex: Arc::new(tokio::sync::Mutex::new(())),
             discovery_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),
-            config_store: Arc::new(RwLock::new(None)),
-            config_store_notify: Arc::new(tokio::sync::Notify::new()),
             default_cert_paths,
             pending_dirty_mask: Arc::new(parking_lot::Mutex::new(ChangeMask::default())),
         });
@@ -327,9 +321,6 @@ impl Gateway {
         let mut families = self.engine.resources.metrics.registry.gather();
         families.extend(self.engine.lb_registry().metrics().gather());
         families.extend(self.engine.discovery_client_handle().metrics().gather());
-        if let Some(config_store) = self.config_store() {
-            families.extend(config_store.metric_families());
-        }
         families
     }
 
@@ -414,21 +405,5 @@ impl Gateway {
     /// 返回当前运行快照已应用的配置事件序号。
     pub fn applied_config_sequence(&self) -> u64 {
         self.engine.state.load().applied_config_sequence
-    }
-
-    /// 注册当前生效的动态配置
-    pub fn set_config_store(&self, store: Arc<dyn ConfigStore>) {
-        *self.control.config_store.write() = Some(store);
-        self.control.config_store_notify.notify_waiters();
-    }
-
-    /// 获取当前生效的动态配置
-    pub fn config_store(&self) -> Option<Arc<dyn ConfigStore>> {
-        self.control.config_store.read().clone()
-    }
-
-    /// 获取配置仓库就绪通知器
-    pub fn config_store_notify(&self) -> &tokio::sync::Notify {
-        &self.control.config_store_notify
     }
 }

@@ -7,5 +7,6 @@ mod config_store;
 mod control_plane;
 mod dynamic_route;
 mod health_check;
+mod mcp;
 
 pub use control_plane::{ControlPlaneConfig, ControlPlaneService, LogLevelUpdater};

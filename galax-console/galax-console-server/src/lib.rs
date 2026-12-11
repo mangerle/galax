@@ -5,4 +5,4 @@ mod router;
 mod service;
 mod static_files;
 
-pub use service::{ConsoleService, PortInfo, SystemInfo};
+pub use service::{ConsoleService, ConsoleServiceConfig, PortInfo, SystemInfo};

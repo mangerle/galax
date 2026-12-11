@@ -1,48 +1,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use galax_runtime_api::LifecycleState;
 use tokio_util::sync::CancellationToken;
 
-/// 网关生命周期状态。
-///
-/// 使用单一状态机表达启动、就绪、排空和故障，避免 `ready` 布尔标志与停机令牌
-/// 分别变化时出现「停止信号已触发但数据面仍认为自己就绪」的矛盾状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum LifecycleState {
-    /// 配置尚未完成首次提交，数据面拒绝接收流量。
-    Starting = 0,
-    /// 配置已提交，数据面接受流量。
-    Ready = 1,
-    /// 网关正在优雅停机，不再接受新请求。
-    Draining = 2,
-    /// 控制面发生不可恢复故障，数据面拒绝接收新流量。
-    Failed = 3,
-}
-
-impl LifecycleState {
-    /// 返回适合日志与可观测性输出的小写状态名。
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Starting => "starting",
-            Self::Ready => "ready",
-            Self::Draining => "draining",
-            Self::Failed => "failed",
-        }
-    }
-
-    /// 只有就绪状态允许数据面接收新请求。
-    pub const fn accepts_requests(self) -> bool {
-        matches!(self, Self::Ready)
-    }
-
-    fn from_raw(raw: u8) -> Self {
-        match raw {
-            0 => Self::Starting,
-            1 => Self::Ready,
-            2 => Self::Draining,
-            _ => Self::Failed,
-        }
+fn state_from_raw(raw: u8) -> LifecycleState {
+    match raw {
+        0 => LifecycleState::Starting,
+        1 => LifecycleState::Ready,
+        2 => LifecycleState::Draining,
+        _ => LifecycleState::Failed,
     }
 }
 
@@ -67,7 +34,7 @@ impl Lifecycle {
     }
 
     pub(crate) fn state(&self) -> LifecycleState {
-        LifecycleState::from_raw(self.state.load(Ordering::Acquire))
+        state_from_raw(self.state.load(Ordering::Acquire))
     }
 
     pub(crate) fn mark_ready(&self) -> bool {

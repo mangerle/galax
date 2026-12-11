@@ -12,7 +12,7 @@ use pingora::server::Server;
 use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
-use galax_config::{GatewayConfig, RuntimeConfig};
+use galax_config::{ConfigStoreHandle, GatewayConfig, RuntimeConfig};
 use galax_control::{ControlPlaneConfig, ControlPlaneService};
 use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
@@ -54,6 +54,7 @@ fn setup_gateway_proxy(
 fn setup_observability(
     server: &mut Server,
     gateway: &Arc<Gateway>,
+    config_store_handle: &ConfigStoreHandle,
     config: &GatewayConfig,
 ) -> Result<()> {
     if !config.observability.enabled {
@@ -61,6 +62,7 @@ fn setup_observability(
     }
     let app = HttpServer::new_app(observability::ObservabilityApp::new(
         gateway.clone(),
+        config_store_handle.clone(),
         &config.observability,
     ));
     let mut svc = Service::new("Observability".to_string(), app);
@@ -80,20 +82,24 @@ fn setup_observability(
 fn setup_console(
     server: &mut Server,
     gateway: &Arc<Gateway>,
+    config_store_handle: &ConfigStoreHandle,
     config: &GatewayConfig,
     system_info: galax_console_server::SystemInfo,
 ) -> Result<()> {
     if !config.console.enabled {
         return Ok(());
     }
-    let svc = galax_console_server::ConsoleService::new(
-        gateway.clone(),
-        system_info,
-        config.console.jwt_secret.expose_secret().to_string(),
-        config.console.tls_cert.clone(),
-        config.console.tls_key.clone(),
-        config.background_threads,
-    );
+    let svc =
+        galax_console_server::ConsoleService::new(galax_console_server::ConsoleServiceConfig {
+            runtime: gateway.clone(),
+            config_store_handle: config_store_handle.clone(),
+            shutdown_token: gateway.shutdown_token(),
+            system_info,
+            jwt_secret: config.console.jwt_secret.expose_secret().to_string(),
+            tls_cert: config.console.tls_cert.clone(),
+            tls_key: config.console.tls_key.clone(),
+            background_threads: config.background_threads,
+        });
     server.add_service(svc);
     Ok(())
 }
@@ -140,6 +146,7 @@ pub fn assemble_server(
     config_path: String,
     gateway: &Arc<Gateway>,
     lb_registry: &Arc<LoadBalancerRegistry>,
+    config_store_handle: &ConfigStoreHandle,
 ) -> Result<Server> {
     // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
     let system_info = galax_console_server::SystemInfo::from_config(
@@ -164,6 +171,7 @@ pub fn assemble_server(
     server.add_service(ControlPlaneService::new(
         gateway.clone(),
         lb_registry.clone(),
+        config_store_handle.clone(),
         ControlPlaneConfig {
             startup_config_path: config_path,
             initial_timeout: config.timeout.clone(),
@@ -176,8 +184,14 @@ pub fn assemble_server(
         },
     ));
 
-    setup_observability(&mut server, gateway, &config)?;
-    setup_console(&mut server, gateway, &config, system_info)?;
+    setup_observability(&mut server, gateway, config_store_handle, &config)?;
+    setup_console(
+        &mut server,
+        gateway,
+        config_store_handle,
+        &config,
+        system_info,
+    )?;
     Ok(server)
 }
 
@@ -215,6 +229,7 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
     // 2. 构建负载均衡器注册表:初始策略为空(discovery_client 由后台服务延迟注入,
     //    策略由 ConfigStoreService 加载初始配置后经 apply_policies 热切换)。
     let lb_registry = Arc::new(LoadBalancerRegistry::default());
+    let config_store_handle = ConfigStoreHandle::default();
 
     // 3. 初始化网关引擎:以空配置启动。ConfigStoreService apply 初始配置后开始接受流量。
     let default_cert_paths = if config.tls.enabled {
@@ -232,7 +247,14 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
 
     // 4. 组装 Pingora 服务器:移交 config 所有权,内部完成系统信息构造、pingora 段消费
     //    与全部服务挂载;时序约束收敛于 assemble_server 内。
-    let server = assemble_server(opt, config, config_path, &gateway, &lb_registry)?;
+    let server = assemble_server(
+        opt,
+        config,
+        config_path,
+        &gateway,
+        &lb_registry,
+        &config_store_handle,
+    )?;
 
     info!("Galax 网关服务就绪");
     server.run_forever();

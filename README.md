@@ -198,7 +198,9 @@ cargo run --package galax
 ```bash
 galax/
 ├── galax/                # 网关主程序入口 (引导与运行时配置)
-├── galax-core/           # 网关核心引擎 (实现 Pingora ProxyHttp 代理流、MCP 网关与过滤器管理)
+├── galax-runtime-api/    # 数据面运行时读写契约 (生命周期、只读运行模型与控制面写入接口)
+├── galax-core/           # 数据面运行时实现 (Pingora ProxyHttp、快照编译与代理生命周期)
+├── galax-control/        # 控制面运行时 (配置事件、服务发现、健康检查、MCP 刷新与平滑停机)
 ├── galax-model/          # 领域模型与配置契约 (路由/服务/插件/发现/MCP/超时)
 ├── galax-common/         # 基础设施工具 (URL 编解码/规范化、原子计数)
 ├── galax-config/         # 配置解析与持久化存储 (支持 File / MySQL / Nacos 三种存储后端)

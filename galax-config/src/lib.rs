@@ -30,5 +30,5 @@ pub use store::MysqlConfigStore;
 pub use store::NacosConfigStore;
 pub use store::{
     CachedConfigStore, ChangeMask, ConfigModify, ConfigNotification, ConfigStore,
-    ConfigStoreResult, DiscoveryDiff, StoreError, diff_configs,
+    ConfigStoreHandle, ConfigStoreResult, DiscoveryDiff, StoreError, diff_configs,
 };

@@ -1,0 +1,112 @@
+use std::sync::Arc;
+
+use tokio::sync::watch;
+
+use super::{ConfigStore, StoreError};
+
+/// 运行期配置仓库共享句柄。
+///
+/// # 设计原理（Why）
+/// 配置仓库在控制面启动阶段才构造完成，而控制台和可观测性服务需要在服务启动时等待它。
+/// `watch` 通道保存唯一最新值并提供无丢失的变更唤醒，避免 `Notify` 在检查与等待之间
+/// 发生唤醒丢失。控制面、控制台和管理端点只共享此句柄，不再为了读取配置仓库而依赖
+/// 具体数据面运行时实现。
+#[derive(Clone)]
+pub struct ConfigStoreHandle {
+    tx: watch::Sender<Option<Arc<dyn ConfigStore>>>,
+}
+
+impl Default for ConfigStoreHandle {
+    fn default() -> Self {
+        let (tx, _) = watch::channel(None);
+        Self { tx }
+    }
+}
+
+impl ConfigStoreHandle {
+    /// 发布唯一的配置仓库实例。
+    ///
+    /// # Errors
+    /// 已发布过配置仓库实例时返回冲突错误，防止多个控制面循环误覆盖共享句柄。
+    pub fn install(&self, store: Arc<dyn ConfigStore>) -> Result<(), StoreError> {
+        let installed = self.tx.send_if_modified(|slot| {
+            if slot.is_some() {
+                false
+            } else {
+                *slot = Some(store);
+                true
+            }
+        });
+        if installed {
+            Ok(())
+        } else {
+            Err(StoreError::Conflict(
+                "配置仓库句柄已发布，拒绝重复安装".to_string(),
+            ))
+        }
+    }
+
+    /// 返回当前已发布的配置仓库。
+    pub fn current(&self) -> Option<Arc<dyn ConfigStore>> {
+        self.tx.borrow().clone()
+    }
+
+    /// 等待控制面发布配置仓库。
+    ///
+    /// 调用方应使用 `tokio::select!` 同时监听停机令牌，避免配置初始化失败后永久等待。
+    pub async fn wait(&self) -> Arc<dyn ConfigStore> {
+        let mut rx = self.tx.subscribe();
+        loop {
+            if let Some(store) = rx.borrow().clone() {
+                return store;
+            }
+            if rx.changed().await.is_err() {
+                // 句柄自身仍持有 Sender；正常生命周期内不会关闭。保持循环可避免调用方
+                // 在这里产生伪成功返回值，实际关闭只发生在进程退出阶段。
+                continue;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::store::{ConfigNotification, ConfigStoreResult};
+    use galax_model::DynamicConfig;
+
+    struct TestConfigStore;
+
+    #[async_trait]
+    impl ConfigStore for TestConfigStore {
+        async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
+            Ok(DynamicConfig::default())
+        }
+
+        async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
+            let (tx, _) = broadcast::channel(1);
+            Ok(tx.subscribe())
+        }
+    }
+
+    #[tokio::test]
+    async fn config_store_handle_publishes_once_and_wakes_waiters() {
+        let handle = ConfigStoreHandle::default();
+        let waiter = handle.clone();
+        let waiting = tokio::spawn(async move { waiter.wait().await });
+
+        let store: Arc<dyn ConfigStore> = Arc::new(TestConfigStore);
+        handle.install(store.clone()).expect("首次发布应成功");
+        let published = waiting.await.expect("等待任务不应 panic");
+        assert!(Arc::ptr_eq(&store, &published));
+
+        let duplicate: Arc<dyn ConfigStore> = Arc::new(TestConfigStore);
+        assert!(matches!(
+            handle.install(duplicate),
+            Err(StoreError::Conflict(_))
+        ));
+    }
+}

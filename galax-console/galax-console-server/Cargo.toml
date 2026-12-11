@@ -26,7 +26,7 @@ tracing = { workspace = true }
 galax-config = { path = "../../galax-config" }
 galax-router = { path = "../../galax-router" }
 galax-plugin = { path = "../../galax-plugin" }
-galax-core = { path = "../../galax-core" }
+galax-runtime-api = { path = "../../galax-runtime-api" }
 galax-lb = { path = "../../galax-lb" }
 galax-discovery = { path = "../../galax-discovery" }
 pingora = { workspace = true }

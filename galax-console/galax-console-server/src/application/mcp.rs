@@ -3,8 +3,8 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
-use galax_core::Gateway;
 use galax_model::{ConfigValidationError, McpServiceConfig, OpenapiConfig, validate_mcp_entity};
+use galax_runtime_api::RuntimeReadModel;
 
 use super::load_config_snapshot;
 
@@ -33,18 +33,18 @@ pub(crate) struct McpToolSummary {
 /// MCP 服务配置应用服务。
 #[derive(Clone)]
 pub(crate) struct McpApplication {
-    gateway: Arc<Gateway>,
+    runtime: Arc<dyn RuntimeReadModel>,
     store: Arc<dyn ConfigStore>,
 }
 
 impl McpApplication {
-    pub(crate) fn new(gateway: Arc<Gateway>, store: Arc<dyn ConfigStore>) -> Self {
-        Self { gateway, store }
+    pub(crate) fn new(runtime: Arc<dyn RuntimeReadModel>, store: Arc<dyn ConfigStore>) -> Self {
+        Self { runtime, store }
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<McpServiceSummary>> {
         let config = load_config_snapshot(&self.store).await?;
-        let mcp = self.gateway.mcp_snapshot();
+        let mcp = self.runtime.mcp_snapshot();
         let runtime_services = mcp.registry().services_map();
         Ok(config
             .mcp_services
@@ -150,7 +150,7 @@ impl McpApplication {
     }
 
     pub(crate) fn tools(&self, service_id: &str) -> Vec<McpToolSummary> {
-        let mcp = self.gateway.mcp_snapshot();
+        let mcp = self.runtime.mcp_snapshot();
         mcp.registry()
             .services_map()
             .get(service_id)

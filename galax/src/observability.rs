@@ -17,13 +17,15 @@ use pingora::protocols::http::ServerSession;
 use prometheus::{Encoder, TextEncoder};
 use std::sync::Arc;
 
-use galax_config::ObservabilityConfig;
-use galax_core::Gateway;
+use galax_config::{ConfigStoreHandle, ObservabilityConfig};
+use galax_runtime_api::RuntimeReadModel;
 
 /// 可观测性端点应用。挂载到独立管理端口,按路径分发健康检查与指标暴露。
 pub struct ObservabilityApp {
-    /// 网关引擎引用,读取就绪状态、路由数与重建失败计数
-    gateway: Arc<Gateway>,
+    /// 网关运行时只读查询模型
+    runtime: Arc<dyn RuntimeReadModel>,
+    /// 动态配置仓库共享句柄，用于合并配置仓库指标
+    config_store: ConfigStoreHandle,
     /// 各端点路径(来自 `observability` 配置)
     paths: ObservabilityPaths,
 }
@@ -37,9 +39,14 @@ struct ObservabilityPaths {
 
 impl ObservabilityApp {
     /// 构造可观测性端点应用。`config` 决定各端点路径。
-    pub fn new(gateway: Arc<Gateway>, config: &ObservabilityConfig) -> Self {
+    pub fn new(
+        runtime: Arc<dyn RuntimeReadModel>,
+        config_store: ConfigStoreHandle,
+        config: &ObservabilityConfig,
+    ) -> Self {
         Self {
-            gateway,
+            runtime,
+            config_store,
             paths: ObservabilityPaths {
                 metrics: config.metrics_path.clone(),
                 live: config.live_path.clone(),
@@ -53,12 +60,12 @@ impl ObservabilityApp {
     fn health_snapshot(&self) -> Response<Vec<u8>> {
         let body = serde_json::json!({
             "live": true,
-            "ready": self.gateway.is_ready(),
-            "lifecycle": self.gateway.lifecycle().as_str(),
+            "ready": self.runtime.is_ready(),
+            "lifecycle": self.runtime.lifecycle().as_str(),
             "version": env!("CARGO_PKG_VERSION"),
-            "route_count": self.gateway.route_count(),
-            "applied_config_sequence": self.gateway.applied_config_sequence(),
-            "rebuild_failures": self.gateway.rebuild_fail_count(),
+            "route_count": self.runtime.route_count(),
+            "applied_config_sequence": self.runtime.applied_config_sequence(),
+            "rebuild_failures": self.runtime.rebuild_fail_count(),
         });
         json_response(&body)
     }
@@ -67,7 +74,10 @@ impl ObservabilityApp {
     fn metrics_response(&self) -> Response<Vec<u8>> {
         let encoder = TextEncoder::new();
         let mut metric_families = prometheus::gather();
-        metric_families.extend(self.gateway.metric_families());
+        metric_families.extend(self.runtime.metric_families());
+        if let Some(store) = self.config_store.current() {
+            metric_families.extend(store.metric_families());
+        }
         let mut buffer = Vec::new();
         // 编码失败时返回空 body,避免管理端口自身异常
         let _ = encoder.encode(&metric_families, &mut buffer);
@@ -89,7 +99,7 @@ impl ServeHttp for ObservabilityApp {
             text_response(200, "ok")
         } else if path == self.paths.ready.as_str() {
             // readiness:已成功应用配置才放行
-            if self.gateway.is_ready() {
+            if self.runtime.is_ready() {
                 text_response(200, "ready")
             } else {
                 text_response(503, "not ready")

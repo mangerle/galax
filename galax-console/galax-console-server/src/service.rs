@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use crate::handlers::common::LoginRateLimiter;
-use galax_config::ConfigStore;
-use galax_core::Gateway;
+use galax_config::{ConfigStore, ConfigStoreHandle};
+use galax_runtime_api::RuntimeReadModel;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use crate::router::build_app_router;
 
@@ -17,8 +18,8 @@ pub use system_info::{PortInfo, SystemInfo};
 pub struct AppState {
     pub config_store: Arc<dyn ConfigStore>,
     pub system_info: Arc<SystemInfo>,
-    /// 网关核心引擎
-    pub gateway: Arc<Gateway>,
+    /// 网关运行时只读查询模型
+    pub runtime: Arc<dyn RuntimeReadModel>,
     /// JWT 签名安全密钥字节序列
     pub jwt_secret: Vec<u8>,
     /// 登录失败限流器(按用户名 + IP,防暴力破解)
@@ -60,10 +61,10 @@ struct ConsoleServerParams {
     config_store: Arc<dyn ConfigStore>,
     system_info: SystemInfo,
     jwt_secret: String,
-    gateway: Arc<Gateway>,
+    runtime: Arc<dyn RuntimeReadModel>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
-    shutdown_token: tokio_util::sync::CancellationToken,
+    shutdown_token: CancellationToken,
 }
 
 async fn start_console_server(
@@ -73,7 +74,7 @@ async fn start_console_server(
         config_store,
         system_info,
         jwt_secret,
-        gateway,
+        runtime,
         tls_cert,
         tls_key,
         shutdown_token,
@@ -92,7 +93,7 @@ async fn start_console_server(
     let state = Arc::new(AppState {
         config_store,
         system_info: Arc::new(system_info),
-        gateway,
+        runtime,
         jwt_secret: jwt_secret_bytes,
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),
@@ -141,7 +142,9 @@ async fn start_console_server(
 // ==================== 6. 实现 Pingora 的 Service 生命周期接口 ====================
 
 pub struct ConsoleService {
-    gateway: Arc<Gateway>,
+    runtime: Arc<dyn RuntimeReadModel>,
+    config_store_handle: ConfigStoreHandle,
+    shutdown_token: CancellationToken,
     system_info: SystemInfo,
     jwt_secret: String,
     /// 可选 TLS 证书/私钥 PEM 路径:配置后控制台以 HTTPS 监听
@@ -151,22 +154,29 @@ pub struct ConsoleService {
     background_threads: usize,
 }
 
+/// 控制台服务构造参数。
+pub struct ConsoleServiceConfig {
+    pub runtime: Arc<dyn RuntimeReadModel>,
+    pub config_store_handle: ConfigStoreHandle,
+    pub shutdown_token: CancellationToken,
+    pub system_info: SystemInfo,
+    pub jwt_secret: String,
+    pub tls_cert: Option<String>,
+    pub tls_key: Option<String>,
+    pub background_threads: usize,
+}
+
 impl ConsoleService {
-    pub fn new(
-        gateway: Arc<Gateway>,
-        system_info: SystemInfo,
-        jwt_secret: String,
-        tls_cert: Option<String>,
-        tls_key: Option<String>,
-        background_threads: usize,
-    ) -> Self {
+    pub fn new(config: ConsoleServiceConfig) -> Self {
         Self {
-            gateway,
-            system_info,
-            jwt_secret,
-            tls_cert,
-            tls_key,
-            background_threads,
+            runtime: config.runtime,
+            config_store_handle: config.config_store_handle,
+            shutdown_token: config.shutdown_token,
+            system_info: config.system_info,
+            jwt_secret: config.jwt_secret,
+            tls_cert: config.tls_cert,
+            tls_key: config.tls_key,
+            background_threads: config.background_threads,
         }
     }
 }
@@ -180,28 +190,15 @@ impl pingora::services::Service for ConsoleService {
         _listeners_per_fd: usize,
     ) {
         log::info!("控制台集成服务已启动，等待网关动态配置就绪...");
-        let gateway_shutdown = self.gateway.shutdown_token();
-        let store = loop {
-            // 先创建 notified() future 再检查配置:tokio Notify 的 notify_waiters()
-            // 只唤醒「调用之后创建」的等待 future。若先检查再创建 future,set_config_store
-            // 恰好在检查返回 None 与 future 创建之间触发时,唤醒会丢失,console 在此
-            // 永久挂起直至停机(Nacos 监听器 nacos.rs 已用同样的"先建 future 再检查"模式)。
-            let notified = self.gateway.config_store_notify().notified();
-            if let Some(s) = self.gateway.config_store() {
-                break s;
+        let store = tokio::select! {
+            store = self.config_store_handle.wait() => store,
+            _ = shutdown.changed() => {
+                log::info!("控制台服务在等待配置期间收到 Pingora 停机信号，退出");
+                return;
             }
-            // 预配置窗口期同样响应优雅停机:仅监听 notified() 会让停机信号
-            // 被忽略,进程挂起直到配置仓库就绪(可能永不就绪)。
-            tokio::select! {
-                _ = notified => {}
-                _ = shutdown.changed() => {
-                    log::info!("控制台服务在等待配置期间收到 Pingora 停机信号，退出");
-                    return;
-                }
-                _ = gateway_shutdown.cancelled() => {
-                    log::info!("控制台服务在等待配置期间收到控制面故障取消信号，退出");
-                    return;
-                }
+            _ = self.shutdown_token.cancelled() => {
+                log::info!("控制台服务在等待配置期间收到控制面故障取消信号，退出");
+                return;
             }
         };
 
@@ -221,10 +218,10 @@ impl pingora::services::Service for ConsoleService {
                     config_store: store.clone(),
                     system_info: self.system_info.clone(),
                     jwt_secret: self.jwt_secret.clone(),
-                    gateway: self.gateway.clone(),
+                    runtime: self.runtime.clone(),
                     tls_cert: self.tls_cert.clone(),
                     tls_key: self.tls_key.clone(),
-                    shutdown_token: self.gateway.shutdown_token(),
+                    shutdown_token: self.shutdown_token.clone(),
                 }) => {
                     match res {
                         Ok(()) => {
@@ -238,8 +235,7 @@ impl pingora::services::Service for ConsoleService {
                     }
                 }
                 _ = shutdown.changed() => {
-                    log::info!("控制台服务收到优雅停机信号，触发全网关取消并退出");
-                    self.gateway.shutdown();
+                    log::info!("控制台服务收到优雅停机信号，退出");
                     break;
                 }
             };

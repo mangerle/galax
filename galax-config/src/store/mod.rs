@@ -1,11 +1,13 @@
 pub mod cached;
 pub mod contracts;
 pub mod file;
+pub mod handle;
 pub mod mysql;
 pub mod nacos;
 
 pub use cached::CachedConfigStore;
 pub use file::FileConfigStore;
+pub use handle::ConfigStoreHandle;
 pub use mysql::MysqlConfigStore;
 pub use nacos::{NacosConfigParams, NacosConfigStore};
 

@@ -4,11 +4,11 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult};
-use galax_core::Gateway;
 use galax_discovery::DiscoveryClient;
 use galax_model::{
     HealthCheckConfig, LbPolicy, RuntimeConfig, ServiceConfig, TimeoutConfig, UpstreamProtocol,
 };
+use galax_runtime_api::RuntimeReadModel;
 
 use super::load_config_snapshot;
 
@@ -44,13 +44,13 @@ pub(crate) struct ServiceSummary {
 /// 服务查询与配置应用服务。
 #[derive(Clone)]
 pub(crate) struct ServiceApplication {
-    gateway: Arc<Gateway>,
+    runtime: Arc<dyn RuntimeReadModel>,
     store: Arc<dyn ConfigStore>,
 }
 
 impl ServiceApplication {
-    pub(crate) fn new(gateway: Arc<Gateway>, store: Arc<dyn ConfigStore>) -> Self {
-        Self { gateway, store }
+    pub(crate) fn new(runtime: Arc<dyn RuntimeReadModel>, store: Arc<dyn ConfigStore>) -> Self {
+        Self { runtime, store }
     }
 
     pub(crate) async fn update(
@@ -70,12 +70,12 @@ impl ServiceApplication {
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<ServiceSummary>> {
-        let discovery_client = self.gateway.discovery_client();
+        let discovery_client = self.runtime.discovery_client();
         let services_with_source = discovery_client.get_services_with_source().await?;
         let mut services_list: Vec<(String, String)> = services_with_source.into_iter().collect();
         services_list.sort_by(|left, right| left.0.cmp(&right.0));
 
-        let active_balancers = self.gateway.active_balancers();
+        let active_balancers = self.runtime.active_balancers();
         let dynamic_config = load_config_snapshot(&self.store).await?;
         let query_results = query_instances(discovery_client, services_list).await;
 

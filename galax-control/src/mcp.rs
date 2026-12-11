@@ -6,8 +6,7 @@ use parking_lot::Mutex;
 
 use galax_mcp::openapi;
 use galax_model::OpenapiLocation;
-
-use super::Gateway;
+use galax_runtime_api::ControlPlaneRuntime;
 
 /// 在途标记守卫:进入即持有,任务结束(含所有提前 return 路径)自动移除。
 struct InflightGuard<'a>(&'a Mutex<HashSet<String>>, &'a str);
@@ -35,7 +34,7 @@ struct RefreshSharedState {
 }
 
 struct RefreshOneParams {
-    gateway: Arc<Gateway>,
+    runtime: Arc<dyn ControlPlaneRuntime>,
     shared: RefreshSharedState,
     service_id: String,
     url: String,
@@ -46,7 +45,7 @@ struct RefreshOneParams {
 
 async fn refresh_one_service(params: RefreshOneParams) {
     let RefreshOneParams {
-        gateway,
+        runtime,
         shared,
         service_id,
         url,
@@ -83,7 +82,7 @@ async fn refresh_one_service(params: RefreshOneParams) {
     .await;
 
     let tools = match parsed {
-        Ok(Ok(t)) => t,
+        Ok(Ok(tools)) => tools,
         Ok(Err(e)) => {
             log::error!(
                 "定时刷新解析 MCP 服务 [{}] OpenAPI 失败: {:?}",
@@ -100,17 +99,17 @@ async fn refresh_one_service(params: RefreshOneParams) {
         }
     };
 
-    let current = gateway.engine.state.load_full().base_config.clone();
+    let current = runtime.base_config();
     let still_current = current
         .mcp_services
         .iter()
-        .find(|s| s.id == service_id)
-        .map(|s| {
+        .find(|service| service.id == service_id)
+        .map(|service| {
             matches!(
-                &s.openapi.source,
-                OpenapiLocation::Remote { url: cur_url, .. } if cur_url == &url
-            ) && s.openapi.include == include
-                && s.openapi.exclude == exclude
+                &service.openapi.source,
+                OpenapiLocation::Remote { url: current_url, .. } if current_url == &url
+            ) && service.openapi.include == include
+                && service.openapi.exclude == exclude
         })
         .unwrap_or(false);
     drop(current);
@@ -125,7 +124,7 @@ async fn refresh_one_service(params: RefreshOneParams) {
     }
 
     log::info!("拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范", service_id);
-    if gateway.update_mcp_service_tools(&service_id, tools) {
+    if runtime.update_mcp_service_tools(&service_id, tools) {
         shared
             .next_due_times
             .lock()
@@ -133,17 +132,15 @@ async fn refresh_one_service(params: RefreshOneParams) {
     }
 }
 
-/// MCP 远程 OpenAPI 定时刷新后台循环：由控制面 `JoinSet` 托管，监听 `gateway.shutdown_token()` 优雅退出。
-pub async fn run_mcp_refresh_loop(gateway: Arc<Gateway>) {
+/// MCP 远程 OpenAPI 定时刷新后台循环：由控制面 `JoinSet` 托管并监听全局停机令牌。
+pub(crate) async fn run_mcp_refresh_loop(runtime: Arc<dyn ControlPlaneRuntime>) {
     log::info!("MCP 远程 OpenAPI 定时刷新后台任务已启动");
 
     let shared = RefreshSharedState {
         inflight: Arc::new(Mutex::new(HashSet::new())),
         next_due_times: Arc::new(Mutex::new(HashMap::new())),
     };
-
-    let shutdown = gateway.shutdown_token();
-    let state_clone = gateway.engine.state.clone();
+    let shutdown = runtime.shutdown_token();
     let mut refresh_tasks = tokio::task::JoinSet::new();
 
     loop {
@@ -151,25 +148,25 @@ pub async fn run_mcp_refresh_loop(gateway: Arc<Gateway>) {
             _ = tokio::time::sleep(Duration::from_secs(5)) => {
                 while refresh_tasks.try_join_next().is_some() {}
 
-                let base = state_clone.load_full().base_config.clone();
+                let base = runtime.base_config();
                 {
                     let mut times = shared.next_due_times.lock();
                     let live: HashSet<&str> = base
                         .mcp_services
                         .iter()
-                        .filter(|s| s.enabled)
-                        .map(|s| s.id.as_str())
+                        .filter(|service| service.enabled)
+                        .map(|service| service.id.as_str())
                         .collect();
-                    times.retain(|k, _| live.contains(k.as_str()));
+                    times.retain(|key, _| live.contains(key.as_str()));
                 }
-                for svc in &base.mcp_services {
-                    if !svc.enabled {
+                for service in &base.mcp_services {
+                    if !service.enabled {
                         continue;
                     }
                     if let OpenapiLocation::Remote {
                         url,
                         refresh_interval,
-                    } = &svc.openapi.source
+                    } = &service.openapi.source
                     {
                         if *refresh_interval == 0 {
                             continue;
@@ -178,17 +175,17 @@ pub async fn run_mcp_refresh_loop(gateway: Arc<Gateway>) {
                         let is_due = shared
                             .next_due_times
                             .lock()
-                            .get(&svc.id)
+                            .get(&service.id)
                             .is_none_or(|due| now >= *due);
 
-                        if is_due && shared.inflight.lock().insert(svc.id.clone()) {
+                        if is_due && shared.inflight.lock().insert(service.id.clone()) {
                             let params = RefreshOneParams {
-                                gateway: gateway.clone(),
+                                runtime: runtime.clone(),
                                 shared: shared.clone(),
-                                service_id: svc.id.clone(),
+                                service_id: service.id.clone(),
                                 url: url.clone(),
-                                include: svc.openapi.include.clone(),
-                                exclude: svc.openapi.exclude.clone(),
+                                include: service.openapi.include.clone(),
+                                exclude: service.openapi.exclude.clone(),
                                 refresh_interval: *refresh_interval,
                             };
                             let token = shutdown.clone();
