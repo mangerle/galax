@@ -251,184 +251,17 @@ pub fn route_def_to_frontend(def: &RouteDefinition) -> FrontendRoute {
 }
 
 pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, String> {
-    r.validate().map_err(|errs| {
-        let mut msg = Vec::new();
-        for (field, errors) in errs.field_errors() {
-            for err in errors {
-                if let Some(ref m) = err.message {
-                    msg.push(format!("{}: {}", field, m));
-                } else {
-                    msg.push(format!("{}: 格式不正确", field));
-                }
-            }
-        }
-        msg.join(", ")
-    })?;
+    r.validate().map_err(format_validation_errors)?;
 
-    let is_tls = r.tls.unwrap_or(false);
-    let scheme = r.scheme.as_deref().unwrap_or("http");
-
-    let uri = match r.upstream_type.as_str() {
-        "lb" => {
-            let svc_name = r.service_name.as_deref().unwrap_or("");
-            if svc_name.is_empty() {
-                return Err("负载均衡模式下，目标微服务名称不能为空".to_string());
-            }
-            if !matches!(scheme, "http" | "https" | "websocket" | "h2") {
-                return Err(format!("未知的协议类型: {scheme}"));
-            }
-            match (scheme, is_tls) {
-                ("websocket", false) => format!("lb:ws://{}", svc_name),
-                ("websocket", true) => format!("lb:wss://{}", svc_name),
-                ("h2", false) => format!("lb:h2c://{}", svc_name),
-                ("h2", true) => format!("lb:h2://{}", svc_name),
-                (_, false) => format!("lb://{}", svc_name),
-                (_, true) => format!("lbs://{}", svc_name),
-            }
-        }
-        "direct" => {
-            let host = r.direct_host.as_deref().unwrap_or("");
-            if host.is_empty() {
-                return Err("静态直连模式下，目标直连地址不能为空".to_string());
-            }
-            let schemes = ["http://", "https://", "h2://", "h2c://", "ws://", "wss://"];
-            if schemes.iter().any(|s| host.starts_with(s)) {
-                host.to_string()
-            } else {
-                let scheme = r.scheme.as_deref().unwrap_or("http");
-                let is_tls = r.tls.unwrap_or(false);
-                if !matches!(scheme, "http" | "https" | "websocket" | "h2") {
-                    return Err(format!("未知的协议类型: {scheme}"));
-                }
-                match (scheme, is_tls) {
-                    ("websocket", false) => format!("ws://{host}"),
-                    ("websocket", true) => format!("wss://{host}"),
-                    ("h2", false) => format!("h2c://{host}"),
-                    ("h2", true) => format!("h2://{host}"),
-                    (_, false) => format!("http://{host}"),
-                    (_, true) => format!("https://{host}"),
-                }
-            }
-        }
-        _ => {
-            return Err(format!("不支持的目标服务类型: {}", r.upstream_type));
-        }
-    };
-
-    let path = if r.paths.is_empty() {
-        None
-    } else {
-        Some(r.paths.clone())
-    };
-
-    let method = if r.methods.is_empty() {
-        None
-    } else {
-        Some(r.methods.clone())
-    };
-
-    let mut header_map = HashMap::new();
-    let mut generic_host_rule: Option<&FrontendHeader> = None;
-    for h in &r.headers {
-        if h.key.eq_ignore_ascii_case("Host") {
-            generic_host_rule = Some(h);
-            continue;
-        }
-        let matcher = match h.match_type.as_str() {
-            "EQUAL" => HeaderMatch::Exact(h.match_value.clone()),
-            "PRE" => HeaderMatch::Prefix(h.match_value.clone()),
-            "REGULAR" => {
-                let spec = RegexSpec::new(&h.match_value)
-                    .map_err(|e| format!("请求头正则编译失败: {}", e))?;
-                HeaderMatch::Regex(spec)
-            }
-            other => return Err(format!("请求头规则未知的匹配方式: {other}")),
-        };
-        header_map.insert(h.key.clone(), matcher);
-    }
-
-    let mut domains = r.domains.clone();
-    let mut host_matcher = r.host_matcher.clone();
-    if let Some(rule) = generic_host_rule {
-        match rule.match_type.as_str() {
-            "REGULAR" => {
-                if host_matcher.is_none() {
-                    host_matcher = Some(HostMatcherRaw::Regex {
-                        pattern: rule.match_value.clone(),
-                    });
-                }
-            }
-            "PRE" => {
-                if host_matcher.is_none() {
-                    host_matcher = Some(HostMatcherRaw::Prefix {
-                        value: rule.match_value.clone(),
-                    });
-                }
-            }
-            _ => {
-                if !domains.contains(&rule.match_value) {
-                    domains.push(rule.match_value.clone());
-                }
-            }
-        }
-    }
-
-    let host = if domains.is_empty() {
-        None
-    } else {
-        if domains.iter().all(|d| !d.contains('*')) && host_matcher.is_none() {
-            let escaped_domains: Vec<String> = domains.iter().map(|d| regex::escape(d)).collect();
-            let re_str = format!("(?i)^({})(?::\\d{{1,5}})?$", escaped_domains.join("|"));
-            let spec = RegexSpec::new(&re_str).map_err(|e| format!("域名正则编译失败: {}", e))?;
-            header_map.insert("Host".to_string(), HeaderMatch::Regex(spec));
-        }
-        Some(domains.clone())
-    };
-    match host_matcher {
-        Some(HostMatcherRaw::Regex { pattern }) => {
-            let spec = RegexSpec::new(&pattern).map_err(|e| format!("域名正则编译失败: {}", e))?;
-            header_map.insert("Host".to_string(), HeaderMatch::Regex(spec));
-        }
-        Some(HostMatcherRaw::Prefix { value }) => {
-            header_map.insert("Host".to_string(), HeaderMatch::Prefix(value));
-        }
-        None => {}
-    }
-
-    let header = if header_map.is_empty() {
-        None
-    } else {
-        Some(header_map)
-    };
-
-    let mut query_map = HashMap::new();
-    for q in &r.queries {
-        let matcher = match q.match_type.as_str() {
-            "EQUAL" => HeaderMatch::Exact(q.match_value.clone()),
-            "PRE" => HeaderMatch::Prefix(q.match_value.clone()),
-            "REGULAR" => {
-                let spec = RegexSpec::new(&q.match_value)
-                    .map_err(|e| format!("URL 参数正则编译失败: {}", e))?;
-                HeaderMatch::Regex(spec)
-            }
-            other => return Err(format!("URL 参数规则未知的匹配方式: {other}")),
-        };
-        query_map.insert(q.key.clone(), matcher);
-    }
-
-    let query = if query_map.is_empty() {
-        None
-    } else {
-        Some(query_map)
-    };
-
+    let (host, header) = build_header_and_host_predicates(r)?;
+    let query = build_query_predicates(r)?;
     Ok(RouteDefinition {
         id: r.name.clone(),
-        uri,
+        uri: build_upstream_uri(r)?,
         order: r.order.unwrap_or(0),
         predicates: Predicates {
-            path,
-            method,
+            path: non_empty_option(&r.paths),
+            method: non_empty_option(&r.methods),
             header,
             host,
             query,
@@ -438,4 +271,194 @@ pub fn frontend_to_route_def(r: &FrontendRoute) -> Result<RouteDefinition, Strin
         strip_index: r.strip_index,
         timeout: r.timeout.clone(),
     })
+}
+
+type HeaderPredicateMap = HashMap<String, HeaderMatch>;
+type HeaderHostPredicates = (Option<Vec<String>>, Option<HeaderPredicateMap>);
+
+/// 将 validator 的多字段错误收敛为单条稳定中文消息。
+fn format_validation_errors(errs: validator::ValidationErrors) -> String {
+    let mut messages = Vec::new();
+    for (field, errors) in errs.field_errors() {
+        for error in errors {
+            messages.push(match error.message.as_ref() {
+                Some(message) => format!("{field}: {message}"),
+                None => format!("{field}: 格式不正确"),
+            });
+        }
+    }
+    messages.join(", ")
+}
+
+/// 根据上游类型、协议和 TLS 设置构建规范化 URI。
+fn build_upstream_uri(r: &FrontendRoute) -> Result<String, String> {
+    match r.upstream_type.as_str() {
+        "lb" => build_lb_uri(r),
+        "direct" => build_direct_uri(r),
+        other => Err(format!("不支持的目标服务类型: {other}")),
+    }
+}
+
+/// 构建负载均衡服务 URI。
+fn build_lb_uri(r: &FrontendRoute) -> Result<String, String> {
+    let service_name = r.service_name.as_deref().unwrap_or("");
+    if service_name.is_empty() {
+        return Err("负载均衡模式下，目标微服务名称不能为空".to_string());
+    }
+    let scheme = r.scheme.as_deref().unwrap_or("http");
+    let is_tls = r.tls.unwrap_or(false);
+    validate_scheme(scheme)?;
+    Ok(match (scheme, is_tls) {
+        ("websocket", false) => format!("lb:ws://{service_name}"),
+        ("websocket", true) => format!("lb:wss://{service_name}"),
+        ("h2", false) => format!("lb:h2c://{service_name}"),
+        ("h2", true) => format!("lb:h2://{service_name}"),
+        (_, false) => format!("lb://{service_name}"),
+        (_, true) => format!("lbs://{service_name}"),
+    })
+}
+
+/// 构建静态直连 URI；已带显式 scheme 时保持用户原始输入。
+fn build_direct_uri(r: &FrontendRoute) -> Result<String, String> {
+    let host = r.direct_host.as_deref().unwrap_or("");
+    if host.is_empty() {
+        return Err("静态直连模式下，目标直连地址不能为空".to_string());
+    }
+    const EXPLICIT_SCHEMES: &[&str] =
+        &["http://", "https://", "h2://", "h2c://", "ws://", "wss://"];
+    if EXPLICIT_SCHEMES
+        .iter()
+        .any(|scheme| host.starts_with(scheme))
+    {
+        return Ok(host.to_string());
+    }
+    let scheme = r.scheme.as_deref().unwrap_or("http");
+    let is_tls = r.tls.unwrap_or(false);
+    validate_scheme(scheme)?;
+    Ok(match (scheme, is_tls) {
+        ("websocket", false) => format!("ws://{host}"),
+        ("websocket", true) => format!("wss://{host}"),
+        ("h2", false) => format!("h2c://{host}"),
+        ("h2", true) => format!("h2://{host}"),
+        (_, false) => format!("http://{host}"),
+        (_, true) => format!("https://{host}"),
+    })
+}
+
+/// 校验控制台支持的协议名称。
+fn validate_scheme(scheme: &str) -> Result<(), String> {
+    if matches!(scheme, "http" | "https" | "websocket" | "h2") {
+        Ok(())
+    } else {
+        Err(format!("未知的协议类型: {scheme}"))
+    }
+}
+
+fn non_empty_option<T: Clone>(values: &[T]) -> Option<Vec<T>> {
+    (!values.is_empty()).then(|| values.to_vec())
+}
+
+/// 构建 Header 与 Host 断言，并把兼容旧前端的 Host Header 规则折叠为 Host 谓词。
+fn build_header_and_host_predicates(r: &FrontendRoute) -> Result<HeaderHostPredicates, String> {
+    let mut header_map = HashMap::new();
+    let mut generic_host_rule = None;
+    for rule in &r.headers {
+        if rule.key.eq_ignore_ascii_case("Host") {
+            generic_host_rule = Some(rule);
+            continue;
+        }
+        header_map.insert(rule.key.clone(), build_header_match(rule, "请求头")?);
+    }
+
+    let mut domains = r.domains.clone();
+    let mut host_matcher = r.host_matcher.clone();
+    if let Some(rule) = generic_host_rule {
+        apply_generic_host_rule(rule, &mut domains, &mut host_matcher);
+    }
+    let host = build_host_predicate(&domains, host_matcher, &mut header_map)?;
+    let header = (!header_map.is_empty()).then_some(header_map);
+    Ok((host, header))
+}
+
+/// 将旧版 Host Header 规则映射到 Host 谓词字段。
+fn apply_generic_host_rule(
+    rule: &FrontendHeader,
+    domains: &mut Vec<String>,
+    host_matcher: &mut Option<HostMatcherRaw>,
+) {
+    match rule.match_type.as_str() {
+        "REGULAR" => {
+            if host_matcher.is_none() {
+                *host_matcher = Some(HostMatcherRaw::Regex {
+                    pattern: rule.match_value.clone(),
+                });
+            }
+        }
+        "PRE" => {
+            if host_matcher.is_none() {
+                *host_matcher = Some(HostMatcherRaw::Prefix {
+                    value: rule.match_value.clone(),
+                });
+            }
+        }
+        _ => {
+            if !domains.contains(&rule.match_value) {
+                domains.push(rule.match_value.clone());
+            }
+        }
+    }
+}
+
+/// 生成 Host 域名列表和最终 Host Header 正则/前缀断言。
+fn build_host_predicate(
+    domains: &[String],
+    host_matcher: Option<HostMatcherRaw>,
+    header_map: &mut HeaderPredicateMap,
+) -> Result<Option<Vec<String>>, String> {
+    let host = if domains.is_empty() {
+        None
+    } else {
+        if domains.iter().all(|domain| !domain.contains('*')) && host_matcher.is_none() {
+            let escaped: Vec<String> = domains.iter().map(|domain| regex::escape(domain)).collect();
+            let pattern = format!("(?i)^({})(?::\\d{{1,5}})?$", escaped.join("|"));
+            let spec = RegexSpec::new(&pattern).map_err(|e| format!("域名正则编译失败: {e}"))?;
+            header_map.insert("Host".to_string(), HeaderMatch::Regex(spec));
+        }
+        Some(domains.to_vec())
+    };
+
+    match host_matcher {
+        Some(HostMatcherRaw::Regex { pattern }) => {
+            let spec = RegexSpec::new(&pattern).map_err(|e| format!("域名正则编译失败: {e}"))?;
+            header_map.insert("Host".to_string(), HeaderMatch::Regex(spec));
+        }
+        Some(HostMatcherRaw::Prefix { value }) => {
+            header_map.insert("Host".to_string(), HeaderMatch::Prefix(value));
+        }
+        None => {}
+    }
+    Ok(host)
+}
+
+/// 构建 Query 断言映射。
+fn build_query_predicates(
+    r: &FrontendRoute,
+) -> Result<Option<HashMap<String, HeaderMatch>>, String> {
+    let mut query_map = HashMap::new();
+    for rule in &r.queries {
+        query_map.insert(rule.key.clone(), build_header_match(rule, "URL 参数")?);
+    }
+    Ok((!query_map.is_empty()).then_some(query_map))
+}
+
+/// 将前端匹配方式转换为后端 HeaderMatch。
+fn build_header_match(rule: &FrontendHeader, target: &str) -> Result<HeaderMatch, String> {
+    match rule.match_type.as_str() {
+        "EQUAL" => Ok(HeaderMatch::Exact(rule.match_value.clone())),
+        "PRE" => Ok(HeaderMatch::Prefix(rule.match_value.clone())),
+        "REGULAR" => RegexSpec::new(&rule.match_value)
+            .map(HeaderMatch::Regex)
+            .map_err(|e| format!("{target}正则编译失败: {e}")),
+        other => Err(format!("{target}规则未知的匹配方式: {other}")),
+    }
 }
