@@ -83,7 +83,7 @@ impl RequestValidatorPlugin {
             let mut errors = Vec::new();
             for err in validator.iter_errors(&json_value) {
                 errors.push(SchemaErrorItem {
-                    path: err.instance_path.to_string(),
+                    path: err.instance_path().to_string(),
                     message: err.to_string(),
                 });
             }
