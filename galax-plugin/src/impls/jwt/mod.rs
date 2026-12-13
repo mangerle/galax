@@ -167,7 +167,7 @@ impl JwtPlugin {
     }
 }
 impl GatewayPlugin for JwtPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "Jwt"
     }
 

@@ -70,7 +70,7 @@ impl HeaderPlugin {
     }
 }
 impl GatewayPlugin for HeaderPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "Header"
     }
 

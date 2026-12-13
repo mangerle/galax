@@ -12,6 +12,7 @@ use bytes::Bytes;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 fn default_200_status() -> Vec<u16> {
@@ -92,7 +93,7 @@ impl ResponseTransformPlugin {
     }
 }
 impl GatewayPlugin for ResponseTransformPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "ResponseTransform"
     }
 
@@ -175,7 +176,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
             BufferResult::BudgetExhausted => {
                 log::warn!("ResponseTransform: 全局 Body 缓冲内存配额耗尽，截断连接");
                 Ok(ResponseBodyAction::Truncate {
-                    reason: "ResponseTransform: 全局 Body 缓冲内存配额耗尽".to_string(),
+                    reason: Cow::Borrowed("ResponseTransform: 全局 Body 缓冲内存配额耗尽"),
                 })
             }
             BufferResult::Exceeded { current_len, limit } => {
@@ -185,10 +186,10 @@ impl GatewayPlugin for ResponseTransformPlugin {
                     limit
                 );
                 Ok(ResponseBodyAction::Truncate {
-                    reason: format!(
+                    reason: Cow::Owned(format!(
                         "响应体大小 ({} 字节) 超出最大缓冲上限 ({} 字节)",
                         current_len, limit
-                    ),
+                    )),
                 })
             }
             BufferResult::Completed(full_bytes) => {
@@ -221,8 +222,9 @@ impl GatewayPlugin for ResponseTransformPlugin {
                                     );
                                     *body = None;
                                     return Ok(ResponseBodyAction::Truncate {
-                                        reason: "响应体转换重新序列化失败，策略 Block500 触发短路"
-                                            .to_string(),
+                                        reason: Cow::Borrowed(
+                                            "响应体转换重新序列化失败，策略 Block500 触发短路",
+                                        ),
                                     });
                                 }
                                 *body = Some(full_bytes);
@@ -237,7 +239,9 @@ impl GatewayPlugin for ResponseTransformPlugin {
                             );
                             *body = None;
                             return Ok(ResponseBodyAction::Truncate {
-                                reason: "响应体 JSON 解析失败，策略 Block500 触发拦截".to_string(),
+                                reason: Cow::Borrowed(
+                                    "响应体 JSON 解析失败，策略 Block500 触发拦截",
+                                ),
                             });
                         }
                         *body = Some(full_bytes);

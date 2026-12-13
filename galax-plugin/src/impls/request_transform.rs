@@ -85,7 +85,7 @@ impl RequestTransformPlugin {
 }
 
 impl GatewayPlugin for RequestTransformPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "RequestTransform"
     }
 

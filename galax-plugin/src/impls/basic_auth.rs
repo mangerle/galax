@@ -6,10 +6,12 @@ use crate::traits::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
+use http::HeaderValue;
 use http::header::{AUTHORIZATION, HeaderName, WWW_AUTHENTICATE};
 use pingora::proxy::Session;
 use serde::Deserialize;
 use sha2::Digest;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
@@ -106,11 +108,10 @@ impl BasicAuthPlugin {
         }
 
         let www_authenticate_value = format!("Basic realm=\"{}\"", config.realm);
-        let reject_headers: ShortCircuitHeaders = vec![(
-            WWW_AUTHENTICATE.as_str().to_string(),
-            www_authenticate_value,
-        )]
-        .into();
+        let www_authenticate_hv = HeaderValue::from_str(&www_authenticate_value)
+            .map_err(|e| anyhow::anyhow!("无效的 BasicAuth realm [{}]: {}", config.realm, e))?;
+        let reject_headers: ShortCircuitHeaders =
+            vec![(WWW_AUTHENTICATE, www_authenticate_hv)].into();
         let reject_body =
             PluginAction::reject_json_bytes("UNAUTHORIZED", "Basic Authentication Required");
 
@@ -183,7 +184,7 @@ impl BasicAuthPlugin {
             status: 401,
             body: self.reject_body.clone(),
             headers: Some(self.reject_headers.clone()),
-            reason: Some("Basic Auth 认证失败或凭据无效".to_string()),
+            reason: Some(Cow::Borrowed("Basic Auth 认证失败或凭据无效")),
         }
     }
 }
@@ -204,7 +205,7 @@ fn constant_time_eq_hash(expected_hash: &[u8; 32], candidate: &str) -> bool {
         == 0
 }
 impl GatewayPlugin for BasicAuthPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "BasicAuth"
     }
 

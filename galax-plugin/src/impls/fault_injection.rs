@@ -1,10 +1,14 @@
 use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    ShortCircuitHeader,
 };
+use http::HeaderValue;
+use http::header::HeaderName;
 use pingora::proxy::Session;
 use rand::random_range;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -178,7 +182,7 @@ impl FaultInjectionPlugin {
 }
 
 impl GatewayPlugin for FaultInjectionPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "FaultInjection"
     }
 
@@ -211,7 +215,10 @@ impl GatewayPlugin for FaultInjectionPlugin {
 
         let build_abort = |abort: &AbortFaultConfig| -> crate::PluginResult<PluginAction> {
             let message = abort.body.as_deref().unwrap_or("Fault Injected by Gateway");
-            let headers = vec![("X-Fault-Injected".to_string(), "abort".to_string())];
+            let headers: Vec<ShortCircuitHeader> = vec![(
+                HeaderName::from_static("x-fault-injected"),
+                HeaderValue::from_static("abort"),
+            )];
 
             #[derive(serde::Serialize)]
             struct FaultBody<'a> {
@@ -228,7 +235,10 @@ impl GatewayPlugin for FaultInjectionPlugin {
                 status: abort.status,
                 body: bytes::Bytes::from(body),
                 headers: Some(headers.into()),
-                reason: Some(format!("故障注入模拟中断 (状态码: {})", abort.status)),
+                reason: Some(Cow::Owned(format!(
+                    "故障注入模拟中断 (状态码: {})",
+                    abort.status
+                ))),
             })
         };
 

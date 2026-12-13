@@ -8,6 +8,7 @@ use bytes::Bytes;
 use jsonschema::{Validator, canonical::Satisfiability, canonicalize};
 use pingora::proxy::Session;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 fn default_400() -> u16 {
@@ -109,7 +110,7 @@ impl RequestValidatorPlugin {
                     status: reject_status,
                     body: Bytes::from(body_str),
                     headers: None,
-                    reason: Some("JSON Schema 规范校验未通过".to_string()),
+                    reason: Some(Cow::Borrowed("JSON Schema 规范校验未通过")),
                 });
             }
         } else if !validator.is_valid(&json_value) {
@@ -164,7 +165,7 @@ impl RequestValidatorPlugin {
     }
 }
 impl GatewayPlugin for RequestValidatorPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "RequestValidator"
     }
 

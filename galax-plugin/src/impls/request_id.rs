@@ -55,7 +55,7 @@ impl RequestIdPlugin {
     }
 }
 impl GatewayPlugin for RequestIdPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "RequestId"
     }
 

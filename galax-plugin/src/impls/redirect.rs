@@ -2,8 +2,11 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
+use http::HeaderValue;
+use http::header::LOCATION;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub struct RedirectPlugin {
@@ -13,16 +16,18 @@ pub struct RedirectPlugin {
 }
 
 impl RedirectPlugin {
-    pub fn new(status: u16, location: String) -> Self {
-        let precompiled_headers = Arc::from(vec![("Location".to_string(), location)]);
-        Self {
+    pub fn try_new(status: u16, location: &str) -> anyhow::Result<Self> {
+        let value = HeaderValue::from_str(location)
+            .map_err(|e| anyhow::anyhow!("Location 头值非法(不能包含 CR/LF 等控制字符): {e}"))?;
+        let precompiled_headers = Arc::from(vec![(LOCATION, value)]);
+        Ok(Self {
             status,
             precompiled_headers,
-        }
+        })
     }
 }
 impl GatewayPlugin for RedirectPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "Redirect"
     }
 
@@ -43,7 +48,10 @@ impl GatewayPlugin for RedirectPlugin {
                 status: self.status,
                 body: bytes::Bytes::new(),
                 headers: Some(self.precompiled_headers.clone()),
-                reason: Some(format!("重定向到目标地址 (状态码: {})", self.status)),
+                reason: Some(Cow::Owned(format!(
+                    "重定向到目标地址 (状态码: {})",
+                    self.status
+                ))),
             })
         })
     }
@@ -79,7 +87,7 @@ impl GatewayPluginWithConfig for RedirectPlugin {
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         let status = validate_redirect_config(&config)?;
-        Ok(Arc::new(RedirectPlugin::new(status, config.location)))
+        Ok(Arc::new(RedirectPlugin::try_new(status, &config.location)?))
     }
 }
 

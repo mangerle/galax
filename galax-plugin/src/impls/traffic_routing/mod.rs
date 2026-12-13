@@ -234,7 +234,7 @@ impl TrafficRoutingPlugin {
 }
 
 impl GatewayPlugin for TrafficRoutingPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "TrafficRouting"
     }
 

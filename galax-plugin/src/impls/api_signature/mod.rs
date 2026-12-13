@@ -199,7 +199,7 @@ impl ApiSignaturePlugin {
     }
 }
 impl GatewayPlugin for ApiSignaturePlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "ApiSignature"
     }
 

@@ -19,6 +19,7 @@ use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
 use state_machine::BreakerView;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -82,7 +83,7 @@ impl CircuitBreakerPlugin {
     }
 }
 impl GatewayPlugin for CircuitBreakerPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "CircuitBreaker"
     }
 
@@ -124,7 +125,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
                     status: fb.status,
                     body: fb.body.clone(),
                     headers: None,
-                    reason: Some("熔断器处于开启(Open)状态，触发降级短路".to_string()),
+                    reason: Some(Cow::Borrowed("熔断器处于开启(Open)状态，触发降级短路")),
                 });
             }
             if is_probe {

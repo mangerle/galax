@@ -12,7 +12,10 @@ use serde::Deserialize;
 use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    ShortCircuitHeader,
 };
+use http::HeaderValue;
+use http::header::RETRY_AFTER;
 
 mod limiter;
 mod sliding_window;
@@ -283,7 +286,7 @@ impl RateLimitPlugin {
     }
 }
 impl GatewayPlugin for RateLimitPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "RateLimit"
     }
 
@@ -366,12 +369,14 @@ impl GatewayPlugin for RateLimitPlugin {
                         retry_after_ms.unwrap_or(0)
                     );
                     // 构造带 Retry-After 头的短路响应
-                    let mut headers = Vec::new();
+                    let mut headers: Vec<ShortCircuitHeader> = Vec::with_capacity(1);
                     if let Some(ms) = retry_after_ms {
                         // Retry-After 按 HTTP 规范以秒为单位,向上取整
                         let secs = ((ms as f64) / 1000.0).ceil() as u64;
-                        if secs > 0 {
-                            headers.push(("Retry-After".to_string(), secs.to_string()));
+                        if secs > 0
+                            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+                        {
+                            headers.push((RETRY_AFTER, val));
                         }
                     }
                     let reason = format!(
@@ -388,7 +393,7 @@ impl GatewayPlugin for RateLimitPlugin {
                         } else {
                             Some(headers.into())
                         },
-                        reason: Some(reason),
+                        reason: Some(Cow::Owned(reason)),
                     })
                 }
             }

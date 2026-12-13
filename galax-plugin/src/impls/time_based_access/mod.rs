@@ -7,6 +7,7 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, 
 use chrono_tz::Tz;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -369,7 +370,7 @@ impl TimeBasedAccessPlugin {
     }
 }
 impl GatewayPlugin for TimeBasedAccessPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "TimeBasedAccess"
     }
 
@@ -418,7 +419,7 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
                     status: self.reject_status,
                     body: self.reject_body.clone(),
                     headers: None,
-                    reason: Some(reason),
+                    reason: Some(Cow::Owned(reason)),
                 })
             }
         })

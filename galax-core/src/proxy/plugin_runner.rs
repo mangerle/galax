@@ -3,6 +3,8 @@
 //! 该模块统一处理插件阶段顺序、同步/异步 HookOutput 解析与错误策略，
 //! 避免请求、请求体、响应头和响应体阶段各自维护一套循环与错误分支。
 
+use std::borrow::Cow;
+
 use bytes::Bytes;
 use galax_plugin::{
     CompiledPluginPipeline, HookOutput, PluginAction, PluginCtx, PluginPhase, ResponseBodyAction,
@@ -17,7 +19,7 @@ pub(crate) struct RequestPluginShortCircuit {
     pub status: u16,
     pub body: Bytes,
     pub headers: Option<ShortCircuitHeaders>,
-    pub reason: Option<String>,
+    pub reason: Option<Cow<'static, str>>,
 }
 
 /// 请求类插件阶段的执行结果。
@@ -177,7 +179,7 @@ pub(crate) async fn run_response_filters(
 /// 响应体插件触发的截断结果。
 pub(crate) struct ResponseBodyFailure {
     pub plugin_index: usize,
-    pub reason: String,
+    pub reason: Cow<'static, str>,
 }
 
 /// 执行 `response_body_filter` 插件链。
@@ -214,7 +216,7 @@ pub(crate) fn run_response_body_filters(
                     );
                     return Some(ResponseBodyFailure {
                         plugin_index: index,
-                        reason: format!("响应体插件执行失败: {error}"),
+                        reason: Cow::Owned(format!("响应体插件执行失败: {error}")),
                     });
                 }
                 log::warn!(

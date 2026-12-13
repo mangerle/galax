@@ -273,7 +273,7 @@ impl WafLitePlugin {
     }
 }
 impl GatewayPlugin for WafLitePlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "WafLite"
     }
 

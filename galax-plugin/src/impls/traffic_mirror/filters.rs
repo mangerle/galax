@@ -8,7 +8,7 @@ use rand::random_range;
 use std::str::FromStr;
 
 impl GatewayPlugin for TrafficMirrorPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "TrafficMirror"
     }
 

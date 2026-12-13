@@ -63,7 +63,7 @@ impl CanarySplitPlugin {
     }
 }
 impl GatewayPlugin for CanarySplitPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "CanarySplit"
     }
 

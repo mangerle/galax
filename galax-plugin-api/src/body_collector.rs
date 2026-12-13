@@ -119,15 +119,32 @@ impl BodyBufferCollector {
         Self::with_budget(max_size, BodyMemoryBudget::default())
     }
 
-    /// 使用指定网关实例预算创建收集器。
-    pub fn with_budget(max_size: usize, budget: BodyMemoryBudget) -> Self {
+    /// 使用指定网关实例预算与容量提示创建收集器，避免多 chunk 场景反复扩容。
+    pub fn with_budget_and_capacity(
+        max_size: usize,
+        budget: BodyMemoryBudget,
+        capacity_hint: usize,
+    ) -> Self {
         let reservation = BodyMemoryReservation::new(budget);
         Self {
-            buffer: Vec::new(),
+            buffer: Vec::with_capacity(capacity_hint.min(max_size)),
             max_size,
             exceeded: false,
             retained_len: 0,
             reservation,
+        }
+    }
+
+    /// 使用指定网关实例预算创建收集器。
+    pub fn with_budget(max_size: usize, budget: BodyMemoryBudget) -> Self {
+        Self::with_budget_and_capacity(max_size, budget, 0)
+    }
+
+    /// 根据后续已知长度预留底层缓冲容量（自动钳位到 `max_size` 以防恶意超大 `Content-Length` OOM）。
+    pub fn reserve_hint(&mut self, hint: usize) {
+        let target = hint.min(self.max_size);
+        if target > self.buffer.len() {
+            self.buffer.reserve(target - self.buffer.len());
         }
     }
 
@@ -138,35 +155,7 @@ impl BodyBufferCollector {
     /// - 当 `end_of_stream` 为 `true` 时，若未超限则返回完整的 `BufferResult::Completed`。
     pub fn collect_chunk(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> BufferResult {
         let taken = body.take();
-        if self.exceeded {
-            let current = self
-                .retained_len
-                .saturating_add(taken.as_ref().map(|b| b.len()).unwrap_or(0));
-            return BufferResult::Exceeded {
-                current_len: current,
-                limit: self.max_size,
-            };
-        }
-        // 单包结束或前序全量缓冲插件在 end_of_stream 一次性写回完整 Bytes 时，直接零拷贝移交
-        if end_of_stream && self.buffer.is_empty() {
-            return match taken {
-                Some(chunk) if chunk.len() > self.max_size => {
-                    self.exceeded = true;
-                    BufferResult::Exceeded {
-                        current_len: chunk.len(),
-                        limit: self.max_size,
-                    }
-                }
-                Some(chunk) => {
-                    if !self.reservation.try_grow(chunk.len()) {
-                        return BufferResult::BudgetExhausted;
-                    }
-                    BufferResult::Completed(chunk)
-                }
-                None => BufferResult::Completed(Bytes::new()),
-            };
-        }
-        self.push_slice_inner(taken.as_deref(), end_of_stream)
+        self.handle_chunk_inner(taken.as_ref(), end_of_stream, |chunk| chunk.clone())
     }
 
     /// 旁路观察一个传入的数据分块（不修改或消费原 `*body`，供响应缓存、流量镜像等透明旁路插件复用）。
@@ -174,35 +163,45 @@ impl BodyBufferCollector {
     /// 复用与 [`collect_chunk`] 完全一致的 `max_size` 边界保护与超限内存释放机制，
     /// 但保留原分块数据继续向下游或上游透传。
     pub fn tap_chunk(&mut self, body: Option<&Bytes>, end_of_stream: bool) -> BufferResult {
+        self.handle_chunk_inner(body, end_of_stream, |chunk| chunk.clone())
+    }
+
+    /// 统一处理单块直通、超限检查与多块累积逻辑，消除 `collect_chunk` 与 `tap_chunk` 的重复骨架。
+    fn handle_chunk_inner(
+        &mut self,
+        chunk: Option<&Bytes>,
+        end_of_stream: bool,
+        into_bytes: impl FnOnce(&Bytes) -> Bytes,
+    ) -> BufferResult {
         if self.exceeded {
             let current = self
                 .retained_len
-                .saturating_add(body.map(|b| b.len()).unwrap_or(0));
+                .saturating_add(chunk.map_or(0, |b| b.len()));
             return BufferResult::Exceeded {
                 current_len: current,
                 limit: self.max_size,
             };
         }
-        // 单块结束时直接复用 Bytes 引用计数切片，避免整包 Vec 分配与拷贝
+        // 单块结束且内部缓冲为空时直接零拷贝复用 Bytes 切片，跳过 Vec 拷贝
         if end_of_stream && self.buffer.is_empty() {
-            return match body {
-                Some(chunk) if chunk.len() > self.max_size => {
+            return match chunk {
+                Some(c) if c.len() > self.max_size => {
                     self.exceeded = true;
                     BufferResult::Exceeded {
-                        current_len: chunk.len(),
+                        current_len: c.len(),
                         limit: self.max_size,
                     }
                 }
-                Some(chunk) => {
-                    if !self.reservation.try_grow(chunk.len()) {
+                Some(c) => {
+                    if !self.reservation.try_grow(c.len()) {
                         return BufferResult::BudgetExhausted;
                     }
-                    BufferResult::Completed(chunk.clone())
+                    BufferResult::Completed(into_bytes(c))
                 }
                 None => BufferResult::Completed(Bytes::new()),
             };
         }
-        self.push_slice_inner(body.map(|b| b.as_ref()), end_of_stream)
+        self.push_slice_inner(chunk.map(Bytes::as_ref), end_of_stream)
     }
 
     /// 内部共享分块追加与大小边界检查逻辑（同时受单插件上限与全局内存配额约束）。

@@ -7,6 +7,7 @@ use crate::traits::{
 use dashmap::DashMap;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -150,7 +151,7 @@ impl ConcurrencyLimitPlugin {
     }
 }
 impl GatewayPlugin for ConcurrencyLimitPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "ConcurrencyLimit"
     }
 
@@ -190,7 +191,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                             status: self.reject_status,
                             body: self.reject_body.clone(),
                             headers: None,
-                            reason: Some("无法解析客户端 IP 地址".to_string()),
+                            reason: Some(Cow::Borrowed("无法解析客户端 IP 地址")),
                         });
                     };
                     let c = match self.get_ip_counter(client_ip) {
@@ -200,7 +201,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                                 status: self.reject_status,
                                 body: self.reject_body.clone(),
                                 headers: None,
-                                reason: Some("并发限制 IP 映射表容量已满".to_string()),
+                                reason: Some(Cow::Borrowed("并发限制 IP 映射表容量已满")),
                             });
                         }
                     };
@@ -222,10 +223,10 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                         status: self.reject_status,
                         body: self.reject_body.clone(),
                         headers: None,
-                        reason: Some(format!(
+                        reason: Some(Cow::Owned(format!(
                             "并发请求数达到上限 (当前: {}, 上限: {})",
                             current, max_concurrency
-                        )),
+                        ))),
                     });
                 }
 

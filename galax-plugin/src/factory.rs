@@ -142,7 +142,7 @@ mod tests {
     struct DummyPlugin(&'static str);
 
     impl GatewayPlugin for DummyPlugin {
-        fn name(&self) -> &str {
+        fn name(&self) -> &'static str {
             self.0
         }
 

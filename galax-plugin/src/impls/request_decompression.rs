@@ -8,6 +8,7 @@ use bytes::Bytes;
 use flate2::read::GzDecoder;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -260,7 +261,7 @@ impl RequestDecompressionPlugin {
 }
 
 impl GatewayPlugin for RequestDecompressionPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "RequestDecompression"
     }
 
@@ -303,7 +304,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                     b"{\"error\":\"Unsupported Media Type\",\"message\":\"unknown Content-Encoding\"}",
                 ),
                 headers: None,
-                reason: Some(format!("不支持的 Content-Encoding [{}]", enc_str)),
+                reason: Some(Cow::Owned(format!("不支持的 Content-Encoding [{}]", enc_str))),
             }));
         };
 
@@ -318,7 +319,10 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                     b"{\"error\":\"Unsupported Media Type\",\"message\":\"Content-Encoding not allowed\"}",
                 ),
                 headers: None,
-                reason: Some(format!("Content-Encoding 算法 [{:?}] 不在白名单允许列表中", algo)),
+                reason: Some(Cow::Owned(format!(
+                    "Content-Encoding 算法 [{:?}] 不在白名单允许列表中",
+                    algo
+                ))),
             }));
         }
 

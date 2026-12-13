@@ -1,6 +1,8 @@
 use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -121,8 +123,17 @@ impl std::ops::BitOr for PluginPhases {
     }
 }
 
-/// 插件短路响应头共享切片类型（不可变共享，消除静态响应插件每请求克隆 `Vec<(String, String)>` 的堆分配）。
-pub type ShortCircuitHeaders = Arc<[(String, String)]>;
+/// 预编译的短路响应头条目，直接在配置期持有强类型 `(HeaderName, HeaderValue)`。
+///
+/// # 设计原理（Why）
+/// 过去使用 `Arc<[(String, String)]>` 时，`CorsPlugin`、`ResponseCachePlugin` 等插件
+/// 在热路径不得不把预编译头转回堆 `String`，响应写回函数还要重新执行 `from_str` 解析校验；
+/// 改为强类型 `(HeaderName, HeaderValue)` 后，`HeaderValue` 内部基于引用计数 `Bytes` 零分配复用，
+/// 写回阶段也可直接附加响应头而跳过重复校验。
+pub type ShortCircuitHeader = (HeaderName, HeaderValue);
+
+/// 插件短路响应头共享切片类型（不可变共享，消除静态响应插件每请求克隆的堆分配）。
+pub type ShortCircuitHeaders = Arc<[ShortCircuitHeader]>;
 
 /// 插件在 `request_filter` 阶段的执行决策流。
 #[derive(Debug, Clone, PartialEq)]
@@ -134,7 +145,7 @@ pub enum PluginAction {
         status: u16,
         body: Bytes,
         headers: Option<ShortCircuitHeaders>,
-        reason: Option<String>,
+        reason: Option<Cow<'static, str>>,
     },
 }
 
@@ -147,7 +158,7 @@ pub enum ResponseBodyAction {
     /// 继续传输当前响应体块。
     Continue,
     /// 截断响应体并终止当前下游流。
-    Truncate { reason: String },
+    Truncate { reason: Cow<'static, str> },
 }
 
 impl PluginAction {
@@ -168,12 +179,13 @@ impl PluginAction {
     }
 
     /// 统一生成标准格式的短路 JSON 响应体。
-    pub fn reject(status: u16, error: &str, message: &str) -> Self {
-        let body = Self::reject_json_bytes(error, message);
+    pub fn reject(status: u16, error: impl Into<Cow<'static, str>>, message: &str) -> Self {
+        let error = error.into();
+        let body = Self::reject_json_bytes(error.as_ref(), message);
         let reason = if message.is_empty() {
-            error.to_string()
+            error
         } else {
-            format!("{}: {}", error, message)
+            Cow::Owned(format!("{error}: {message}"))
         };
         Self::ShortCircuit {
             status,
@@ -188,7 +200,7 @@ impl PluginAction {
         status: u16,
         error: &str,
         message: &str,
-        reason: impl Into<String>,
+        reason: impl Into<Cow<'static, str>>,
     ) -> Self {
         let body = Self::reject_json_bytes(error, message);
         Self::ShortCircuit {
@@ -203,10 +215,11 @@ impl PluginAction {
 /// 统一的网关插件特征，提供与 Pingora 代理执行阶段对应的 7 个切面回调。
 ///
 /// `request_filter` 与 `request_body_filter` 采用 [`HookOutput`] 同步优先返回值；
-/// 其余 5 个阶段全同步执行，彻底消除不必要的 `Box::pin` 堆分配。
+/// 其余 5 个阶段全同步执行（`response_body_filter` 与 Pingora 0.9 `ProxyHttp` 同步流式契约对齐），
+/// 彻底消除不必要的 `Box::pin` 堆分配。
 pub trait GatewayPlugin: Send + Sync {
-    /// 插件名称（用于日志和识别）。
-    fn name(&self) -> &str;
+    /// 插件名称（静态字符串切片，用于访问日志、指标标签与短路记录且零堆分配）。
+    fn name(&self) -> &'static str;
 
     /// 注入构建期运行依赖；纯内存插件使用默认空实现。
     fn attach_build_context(&self, _context: &PluginBuildContext) {}
@@ -517,7 +530,7 @@ mod tests {
     struct OrderedTestPlugin(&'static str);
 
     impl GatewayPlugin for OrderedTestPlugin {
-        fn name(&self) -> &str {
+        fn name(&self) -> &'static str {
             self.0
         }
 

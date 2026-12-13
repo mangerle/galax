@@ -1,11 +1,16 @@
 use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    ShortCircuitHeader,
 };
+use http::HeaderValue;
+use http::header::{CONTENT_TYPE, HeaderName};
 use pingora::proxy::Session;
 use rand::random_range;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,13 +109,19 @@ impl MockPlugin {
         let content_type = config
             .content_type
             .unwrap_or_else(|| "application/json".to_string());
-        let mut headers: Vec<(String, String)> =
-            config.headers.unwrap_or_default().into_iter().collect();
-        if !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
-        {
-            headers.push(("Content-Type".to_string(), content_type));
+        let raw_headers = config.headers.unwrap_or_default();
+        let mut headers: Vec<ShortCircuitHeader> = Vec::with_capacity(raw_headers.len() + 1);
+        for (k, v) in raw_headers {
+            let name = HeaderName::from_str(&k)
+                .map_err(|e| anyhow::anyhow!("Mock 响应头名称 [{}] 非法: {}", k, e))?;
+            let val = HeaderValue::from_str(&v)
+                .map_err(|e| anyhow::anyhow!("Mock 响应头 [{}] 的值非法: {}", k, e))?;
+            headers.push((name, val));
+        }
+        if !headers.iter().any(|(k, _)| k == CONTENT_TYPE) {
+            let val = HeaderValue::from_str(&content_type)
+                .map_err(|e| anyhow::anyhow!("Mock content_type [{}] 非法: {}", content_type, e))?;
+            headers.push((CONTENT_TYPE, val));
         }
 
         Ok(Self {
@@ -123,7 +134,7 @@ impl MockPlugin {
 }
 
 impl GatewayPlugin for MockPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "Mock"
     }
 
@@ -140,7 +151,7 @@ impl GatewayPlugin for MockPlugin {
             status: self.status,
             body: self.body.clone(),
             headers: Some(self.headers.clone()),
-            reason: Some("Mock 插件拦截并返回模拟响应".to_string()),
+            reason: Some(Cow::Borrowed("Mock 插件拦截并返回模拟响应")),
         };
 
         if let Some(delay) = &self.delay {
@@ -190,8 +201,8 @@ mod tests {
             plugin
                 .headers
                 .iter()
-                .find(|(k, _)| k == "Content-Type")
-                .map(|(_, v)| v.as_str())
+                .find(|(k, _)| k == CONTENT_TYPE)
+                .map(|(_, v)| v.to_str().unwrap())
                 .unwrap(),
             "application/json"
         );
@@ -208,8 +219,8 @@ mod tests {
             plugin
                 .headers
                 .iter()
-                .find(|(k, _)| k == "Content-Type")
-                .map(|(_, v)| v.as_str())
+                .find(|(k, _)| k == CONTENT_TYPE)
+                .map(|(_, v)| v.to_str().unwrap())
                 .unwrap(),
             "application/xml"
         );
@@ -217,8 +228,8 @@ mod tests {
             plugin
                 .headers
                 .iter()
-                .find(|(k, _)| k == "X-Mock")
-                .map(|(_, v)| v.as_str())
+                .find(|(k, _)| k.as_str() == "x-mock")
+                .map(|(_, v)| v.to_str().unwrap())
                 .unwrap(),
             "true"
         );

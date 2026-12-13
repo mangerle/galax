@@ -6,8 +6,15 @@ mod sse;
 use crate::ProxyCtx;
 use crate::proxy::metrics_labels::record_request;
 use galax_mcp::McpRegistry;
+use galax_plugin::{ShortCircuitHeader, ShortCircuitHeaders};
+use http::HeaderValue;
+use http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, ALLOW, VARY,
+};
 use pingora::Result;
 use pingora::proxy::Session;
+use std::sync::OnceLock;
 
 /// JSON-RPC 方法白名单:仅这些方法按原样作为 Prometheus 标签,未知方法归并为 "other",
 /// 防止客户端在请求体中构造任意 method 字符串导致指标基数无限膨胀。
@@ -70,18 +77,33 @@ pub(super) fn session_id_from_query(session: &Session) -> Option<String> {
 /// `Access-Control-Allow-Origin`,否则整个响应(包括错误体)被浏览器拦截。
 /// 短路路径不经 response_filter,CorsPlugin 的响应逻辑执行不到,必须在
 /// MCP 相关路径直接附加。无凭证场景用 `*` + `Vary: Origin` 即可。
-pub(crate) fn mcp_cors_headers(existing: Option<&[(String, String)]>) -> Vec<(String, String)> {
-    let mut headers = existing.map(|slice| slice.to_vec()).unwrap_or_default();
-    if !headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Allow-Origin"))
-    {
-        headers.push(("Access-Control-Allow-Origin".to_string(), "*".to_string()));
+pub(crate) fn mcp_cors_headers(existing: Option<&[ShortCircuitHeader]>) -> ShortCircuitHeaders {
+    static DEFAULT_MCP_CORS: OnceLock<ShortCircuitHeaders> = OnceLock::new();
+    match existing {
+        None | Some([]) => DEFAULT_MCP_CORS
+            .get_or_init(|| {
+                vec![
+                    (ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*")),
+                    (VARY, HeaderValue::from_static("Origin")),
+                ]
+                .into()
+            })
+            .clone(),
+        Some(slice) => {
+            let mut headers = Vec::with_capacity(slice.len() + 2);
+            headers.extend(slice.iter().cloned());
+            if !headers
+                .iter()
+                .any(|(k, _)| *k == ACCESS_CONTROL_ALLOW_ORIGIN)
+            {
+                headers.push((ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*")));
+            }
+            if !headers.iter().any(|(k, _)| *k == VARY) {
+                headers.push((VARY, HeaderValue::from_static("Origin")));
+            }
+            headers.into()
+        }
     }
-    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Vary")) {
-        headers.push(("Vary".to_string(), "Origin".to_string()));
-    }
-    headers
 }
 
 /// MCP 控制面短路统一入口:附加 CORS 头后走共享短路路径。
@@ -95,7 +117,7 @@ pub(super) async fn respond_mcp_short_circuit(
     ctx: &mut ProxyCtx,
     status: u16,
     body: &str,
-    headers: Option<Vec<(String, String)>>,
+    headers: Option<ShortCircuitHeaders>,
 ) -> Result<bool> {
     let headers = mcp_cors_headers(headers.as_deref());
     ctx.plugin.mark_short_circuit(status, Some("MCP"), None);
@@ -214,18 +236,24 @@ impl McpControlPlane {
                 // 返回 405,浏览器端 MCP 客户端(fetch/SSE)的预检必然失败,
                 // 网关对浏览器生态不可用。返回 200 + CORS 头(与共享短路路径
                 // 一致;规范的 204 需绕过 respond_short_circuit 的 body 写入)。
-                let headers = vec![
-                    ("Allow".to_string(), "POST, OPTIONS".to_string()),
-                    (
-                        "Access-Control-Allow-Methods".to_string(),
-                        "POST, OPTIONS".to_string(),
-                    ),
-                    (
-                        "Access-Control-Allow-Headers".to_string(),
-                        "mcp-session-id, accept, content-type".to_string(),
-                    ),
-                    ("Access-Control-Max-Age".to_string(), "86400".to_string()),
-                ];
+                static PREFLIGHT_HEADERS: OnceLock<ShortCircuitHeaders> = OnceLock::new();
+                let headers = PREFLIGHT_HEADERS
+                    .get_or_init(|| {
+                        vec![
+                            (ALLOW, HeaderValue::from_static("POST, OPTIONS")),
+                            (
+                                ACCESS_CONTROL_ALLOW_METHODS,
+                                HeaderValue::from_static("POST, OPTIONS"),
+                            ),
+                            (
+                                ACCESS_CONTROL_ALLOW_HEADERS,
+                                HeaderValue::from_static("mcp-session-id, accept, content-type"),
+                            ),
+                            (ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400")),
+                        ]
+                        .into()
+                    })
+                    .clone();
                 respond_mcp_short_circuit(session, ctx, 200, "", Some(headers)).await
             }
             (http::Method::GET, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
@@ -235,7 +263,10 @@ impl McpControlPlane {
                     "Method Not Allowed",
                     "Streamable HTTP 主端点仅支持 POST。建立 SSE 长连接请访问 /mcp-servers/{service}/sse",
                 );
-                let headers = vec![("Allow".to_string(), "POST, OPTIONS".to_string())];
+                static ALLOW_HEADERS: OnceLock<ShortCircuitHeaders> = OnceLock::new();
+                let headers = ALLOW_HEADERS
+                    .get_or_init(|| vec![(ALLOW, HeaderValue::from_static("POST, OPTIONS"))].into())
+                    .clone();
                 // 与其他短路分支一致:标记 short_circuited,使 handle_logging 不再按
                 // 上游状态记录该请求(否则指标中该 405 请求状态记为 0)。
                 respond_mcp_short_circuit(session, ctx, 405, &err, Some(headers)).await

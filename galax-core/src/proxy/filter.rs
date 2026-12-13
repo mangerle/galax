@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Instant;
 
 use log::{debug, error};
@@ -117,8 +118,11 @@ impl ProxyEngine {
         };
         if let Some((reason, message)) = unavailable {
             let body = GatewayErrorResponse::new_json(None, "Service Unavailable", message);
-            ctx.plugin
-                .mark_short_circuit(503, Some("ControlPlane"), Some(reason.to_string()));
+            ctx.plugin.mark_short_circuit(
+                503,
+                Some("ControlPlane"),
+                Some(Cow::Owned(reason.to_string())),
+            );
             respond_short_circuit(session, 503, &body, None).await?;
             record_short_circuit(ctx, session, "ControlPlane", 503);
             return Ok(true);
@@ -225,7 +229,7 @@ impl ProxyEngine {
                 ctx.plugin.mark_short_circuit(
                     404,
                     Some("Router"),
-                    Some(format!("未匹配到任何路由规则: {}", path)),
+                    Some(Cow::Owned(format!("未匹配到任何路由规则: {}", path))),
                 );
                 let err_json = GatewayErrorResponse::new_json(
                     None,
@@ -310,7 +314,7 @@ impl ProxyEngine {
         ctx.plugin.mark_short_circuit(
             400,
             Some("Router"),
-            Some("请求 URI 路径非法或无法规范化".to_string()),
+            Some(Cow::Borrowed("请求 URI 路径非法或无法规范化")),
         );
         respond_short_circuit(session, 400, &err, None).await?;
         record_short_circuit(ctx, session, "Router", 400);
@@ -418,7 +422,7 @@ impl ProxyEngine {
         ctx.plugin.mark_short_circuit(
             500,
             Some(plugin.name()),
-            Some(format!("插件执行异常: {error:?}")),
+            Some(Cow::Owned(format!("插件执行异常: {error:?}"))),
         );
         let error_body =
             GatewayErrorResponse::new_json(None, "Internal Server Error", "网关内部插件执行失败");

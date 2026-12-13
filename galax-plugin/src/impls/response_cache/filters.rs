@@ -4,17 +4,20 @@ use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, HookOutput, PluginAction, PluginErrorPolicy, PluginPhase, PluginPhases,
-    ResponseBodyAction,
+    ResponseBodyAction, ShortCircuitHeader,
 };
 use arc_swap::ArcSwap;
 use bytes::Bytes;
+use http::HeaderValue;
+use http::header::{AGE, ETAG, HeaderName, LAST_MODIFIED};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl GatewayPlugin for ResponseCachePlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "ResponseCache"
     }
 
@@ -316,7 +319,7 @@ fn conditional_not_modified_action(
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| matches_if_none_match(value, etag))
     {
-        return Some(not_modified_action("ETag", etag, cache_key, age_secs));
+        return Some(not_modified_action(ETAG, etag, cache_key, age_secs));
     }
     if let Some(last_modified) = entry.last_modified.as_ref()
         && request
@@ -326,7 +329,7 @@ fn conditional_not_modified_action(
             .is_some_and(|value| is_not_modified_since(value, last_modified))
     {
         return Some(not_modified_action(
-            "Last-Modified",
+            LAST_MODIFIED,
             last_modified,
             cache_key,
             age_secs,
@@ -336,25 +339,34 @@ fn conditional_not_modified_action(
 }
 
 fn not_modified_action(
-    validator: &str,
+    validator: HeaderName,
     value: &str,
     cache_key: &ResponseCacheKey,
     age_secs: u64,
 ) -> PluginAction {
+    let validator_str = if validator == ETAG {
+        "ETag"
+    } else {
+        "Last-Modified"
+    };
+    let mut headers: Vec<ShortCircuitHeader> = Vec::with_capacity(3);
+    if let Ok(hv) = HeaderValue::from_str(value) {
+        headers.push((validator, hv));
+    }
+    if let Ok(age_hv) = HeaderValue::from_str(&age_secs.to_string()) {
+        headers.push((AGE, age_hv));
+    }
+    headers.push((
+        HeaderName::from_static("x-cache"),
+        HeaderValue::from_static("HIT"),
+    ));
     PluginAction::ShortCircuit {
         status: 304,
         body: Bytes::new(),
-        headers: Some(
-            vec![
-                (validator.to_string(), value.to_string()),
-                ("Age".to_string(), age_secs.to_string()),
-                ("X-Cache".to_string(), "HIT".to_string()),
-            ]
-            .into(),
-        ),
-        reason: Some(format!(
-            "命中响应缓存 ({validator} 条件验证 304, Key: {cache_key})"
-        )),
+        headers: Some(headers.into()),
+        reason: Some(Cow::Owned(format!(
+            "命中响应缓存 ({validator_str} 条件验证 304, Key: {cache_key})"
+        ))),
     }
 }
 
@@ -363,19 +375,24 @@ fn full_cache_hit_action(
     cache_key: &ResponseCacheKey,
     age_secs: u64,
 ) -> PluginAction {
-    let mut headers = Vec::with_capacity(entry.headers.len() + 2);
+    let mut headers: Vec<ShortCircuitHeader> = Vec::with_capacity(entry.headers.len() + 2);
     for (name, value) in entry.headers.iter() {
-        if let Ok(value) = value.to_str() {
-            headers.push((name.as_str().to_string(), value.to_string()));
-        }
+        headers.push((name.clone(), value.clone()));
     }
-    headers.push(("Age".to_string(), age_secs.to_string()));
-    headers.push(("X-Cache".to_string(), "HIT".to_string()));
+    if let Ok(age_hv) = HeaderValue::from_str(&age_secs.to_string()) {
+        headers.push((AGE, age_hv));
+    }
+    headers.push((
+        HeaderName::from_static("x-cache"),
+        HeaderValue::from_static("HIT"),
+    ));
     PluginAction::ShortCircuit {
         status: entry.status,
         body: entry.body.clone(),
         headers: Some(headers.into()),
-        reason: Some(format!("命中响应缓存 (Key: {cache_key}, Age: {age_secs}s)")),
+        reason: Some(Cow::Owned(format!(
+            "命中响应缓存 (Key: {cache_key}, Age: {age_secs}s)"
+        ))),
     }
 }
 

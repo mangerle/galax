@@ -169,7 +169,7 @@ impl CompressionPlugin {
     }
 }
 impl GatewayPlugin for CompressionPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "Compression"
     }
 

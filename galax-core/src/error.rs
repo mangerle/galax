@@ -1,9 +1,10 @@
+use galax_plugin::ShortCircuitHeader;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING};
 use pingora::Error;
 use pingora::ErrorType;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Serialize;
-use std::str::FromStr;
 
 /// 统一的网关错误响应结构体，规范化返回字段。
 #[derive(Serialize)]
@@ -42,7 +43,7 @@ pub async fn respond_short_circuit(
     session: &mut Session,
     status: u16,
     body: impl AsRef<[u8]>,
-    headers: Option<&[(String, String)]>,
+    headers: Option<&[ShortCircuitHeader]>,
 ) -> pingora::Result<()> {
     write_short_circuit_response(session, status, body, headers)
         .await
@@ -54,44 +55,38 @@ async fn write_short_circuit_response(
     session: &mut Session,
     status: u16,
     body: impl AsRef<[u8]>,
-    headers: Option<&[(String, String)]>,
+    headers: Option<&[ShortCircuitHeader]>,
 ) -> anyhow::Result<()> {
     let body_bytes = body.as_ref();
     let mut resp = ResponseHeader::build(status, None)
         .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
 
-    let mut custom_content_type: Option<&str> = None;
+    let mut custom_content_type: Option<&http::HeaderValue> = None;
     if let Some(h_list) = headers {
         for (k, v) in h_list {
-            if k.eq_ignore_ascii_case("content-length")
-                || k.eq_ignore_ascii_case("transfer-encoding")
-            {
-                log::warn!("跳过保留字段自定义响应头 [{}={}](由短路响应统一生成)", k, v);
+            if *k == CONTENT_LENGTH || *k == TRANSFER_ENCODING {
+                log::warn!(
+                    "跳过保留字段自定义响应头 [{}={}](由短路响应统一生成)",
+                    k,
+                    v.to_str().unwrap_or("<non-utf8>")
+                );
                 continue;
             }
-            if k.eq_ignore_ascii_case("content-type") {
-                custom_content_type = Some(v.as_str());
+            if *k == CONTENT_TYPE {
+                custom_content_type = Some(v);
                 continue;
             }
-            match (
-                http::header::HeaderName::from_str(k),
-                http::header::HeaderValue::from_str(v),
-            ) {
-                (Ok(h_name), Ok(h_val)) => {
-                    resp.append_header(h_name, h_val)
-                        .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
-                }
-                _ => log::warn!("跳过非法的自定义响应头 [{}={}]", k, v),
-            }
+            resp.append_header(k.clone(), v.clone())
+                .map_err(|e| anyhow::anyhow!("插入自定义响应头失败: {:?}", e))?;
         }
     }
 
     // 优先使用插件显式指定的 Content-Type(如 Mock 的 text/html、ResponseCache 的原上游类型);
     // 仅在未指定且具有响应体(非 204 No Content / 304 Not Modified / 205 Reset Content 且 body 非空)时才默认回退到 application/json
     if let Some(ct) = custom_content_type {
-        let _ = resp.insert_header("Content-Type", ct);
+        let _ = resp.insert_header(CONTENT_TYPE, ct.clone());
     } else if status != 204 && status != 304 && status != 205 && !body_bytes.is_empty() {
-        let _ = resp.insert_header("Content-Type", "application/json");
+        let _ = resp.insert_header(CONTENT_TYPE, "application/json");
     }
 
     // RFC 9110 规范：204 No Content / 304 Not Modified / 1xx 响应严禁发送实体 Body

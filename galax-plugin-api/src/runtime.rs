@@ -196,10 +196,15 @@ impl BodyBudgetCell {
         let _ = self.budget.set(budget);
     }
 
-    /// 无锁获取当前预算句柄；未显式注入时回退默认预算。
+    /// 无锁获取当前预算句柄；未显式注入时复用共享默认预算实例，避免每次新建 `Arc`。
     #[inline]
     pub fn get(&self) -> BodyMemoryBudget {
-        self.budget.get().cloned().unwrap_or_default()
+        static DEFAULT_BODY_BUDGET: std::sync::OnceLock<BodyMemoryBudget> =
+            std::sync::OnceLock::new();
+        self.budget
+            .get()
+            .unwrap_or_else(|| DEFAULT_BODY_BUDGET.get_or_init(BodyMemoryBudget::default))
+            .clone()
     }
 }
 

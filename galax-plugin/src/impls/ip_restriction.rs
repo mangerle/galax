@@ -103,7 +103,7 @@ impl IpRestrictionPlugin {
     }
 }
 impl GatewayPlugin for IpRestrictionPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "IPRestriction"
     }
 

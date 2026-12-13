@@ -248,7 +248,7 @@ fn query_values<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = Cow<'
 /// 解码,若剥离侧按原始字节比较,`?api%5Fkey=secret` 能通过认证但剥离
 /// 不命中,凭证原样转发上游(安全边界分裂)。
 impl GatewayPlugin for ApiKeyPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "ApiKey"
     }
 

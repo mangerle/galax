@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 use log::debug;
@@ -70,7 +71,7 @@ impl RouteExecutor {
     ) -> Option<galax_plugin::ShortCircuitHeaders> {
         match self {
             Self::Http => headers,
-            Self::Mcp => Some(mcp::control::mcp_cors_headers(headers.as_deref()).into()),
+            Self::Mcp => Some(mcp::control::mcp_cors_headers(headers.as_deref())),
         }
     }
 
@@ -351,7 +352,7 @@ impl RouteExecutor {
         ctx.plugin.mark_short_circuit(
             500,
             Some(plugin.name()),
-            Some(format!("请求体插件执行异常: {error:?}")),
+            Some(Cow::Owned(format!("请求体插件执行异常: {error:?}"))),
         );
         let error_body = GatewayErrorResponse::new_json(
             None,

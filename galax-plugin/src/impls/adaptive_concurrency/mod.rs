@@ -7,9 +7,13 @@ pub use controller::{AdaptiveController, ControllerConfig, RequestPriority};
 use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    ShortCircuitHeaders,
 };
+use http::HeaderValue;
+use http::header::RETRY_AFTER;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -231,7 +235,7 @@ struct AdaptiveRuntimeConfig {
     priority_header: http::header::HeaderName,
     reject_status: u16,
     reject_body: bytes::Bytes,
-    retry_after_headers: Arc<[(String, String)]>,
+    retry_after_headers: ShortCircuitHeaders,
 }
 
 /// 自适应过载保护插件（Adaptive Concurrency & Load Shedding）
@@ -280,8 +284,8 @@ impl AdaptiveConcurrencyPlugin {
 
         let reject_body =
             PluginAction::reject_json_bytes("Service Unavailable", &config.reject_message);
-        let retry_after_headers: Arc<[(String, String)]> =
-            Arc::from([("Retry-After".to_string(), "1".to_string())]);
+        let retry_after_headers: ShortCircuitHeaders =
+            Arc::from([(RETRY_AFTER, HeaderValue::from_static("1"))]);
 
         Ok(Self {
             controller,
@@ -302,7 +306,7 @@ impl AdaptiveConcurrencyPlugin {
 }
 
 impl GatewayPlugin for AdaptiveConcurrencyPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "AdaptiveConcurrency"
     }
 
@@ -336,7 +340,7 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
                 status: rt.reject_status,
                 body: rt.reject_body.clone(),
                 headers: Some(rt.retry_after_headers.clone()),
-                reason: Some(reason.to_string()),
+                reason: Some(Cow::Borrowed(reason)),
             }));
         }
 

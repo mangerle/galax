@@ -69,7 +69,7 @@ impl GrpcGovernancePlugin {
 }
 
 impl GatewayPlugin for GrpcGovernancePlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "GrpcGovernance"
     }
 

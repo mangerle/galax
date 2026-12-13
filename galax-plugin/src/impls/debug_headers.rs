@@ -106,7 +106,7 @@ impl DebugHeadersPlugin {
     }
 }
 impl GatewayPlugin for DebugHeadersPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "DebugHeaders"
     }
 

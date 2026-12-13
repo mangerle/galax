@@ -1,10 +1,17 @@
 use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    ShortCircuitHeader,
+};
+use http::HeaderValue;
+use http::header::{
+    ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, VARY,
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -123,7 +130,7 @@ impl CorsPlugin {
     }
 }
 impl GatewayPlugin for CorsPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "Cors"
     }
 
@@ -155,39 +162,23 @@ impl GatewayPlugin for CorsPlugin {
 
                 // 只有当跨域 Origin 被允许时，才下发 CORS 成功响应，否则拒绝
                 return if let Some(origin) = allowed_origin {
-                    let mut cors_headers = vec![
-                        (
-                            "Access-Control-Allow-Origin".to_string(),
-                            origin.to_str().unwrap_or("").to_string(),
-                        ),
-                        // Vary: Origin 让浏览器/CDN 按 Origin 区分预检响应缓存,
-                        // 防止 origin A 的预检结果被复用给 origin B(缓存毒化)
-                        ("Vary".to_string(), "Origin".to_string()),
-                    ];
+                    let mut cors_headers: Vec<ShortCircuitHeader> = Vec::with_capacity(6);
+                    cors_headers.push((ACCESS_CONTROL_ALLOW_ORIGIN, origin));
+                    // Vary: Origin 让浏览器/CDN 按 Origin 区分预检响应缓存,
+                    // 防止 origin A 的预检结果被复用给 origin B(缓存毒化)
+                    cors_headers.push((VARY, HeaderValue::from_static("Origin")));
 
                     if let Some(ref methods) = self.precompiled_allow_methods {
-                        cors_headers.push((
-                            "Access-Control-Allow-Methods".to_string(),
-                            methods.to_str().unwrap_or("").to_string(),
-                        ));
+                        cors_headers.push((ACCESS_CONTROL_ALLOW_METHODS, methods.clone()));
                     }
                     if let Some(ref headers) = self.precompiled_allow_headers {
-                        cors_headers.push((
-                            "Access-Control-Allow-Headers".to_string(),
-                            headers.to_str().unwrap_or("").to_string(),
-                        ));
+                        cors_headers.push((ACCESS_CONTROL_ALLOW_HEADERS, headers.clone()));
                     }
-                    if self.precompiled_allow_credentials.is_some() {
-                        cors_headers.push((
-                            "Access-Control-Allow-Credentials".to_string(),
-                            "true".to_string(),
-                        ));
+                    if let Some(ref creds) = self.precompiled_allow_credentials {
+                        cors_headers.push((ACCESS_CONTROL_ALLOW_CREDENTIALS, creds.clone()));
                     }
                     if let Some(ref max_age) = self.precompiled_max_age {
-                        cors_headers.push((
-                            "Access-Control-Max-Age".to_string(),
-                            max_age.to_str().unwrap_or("").to_string(),
-                        ));
+                        cors_headers.push((ACCESS_CONTROL_MAX_AGE, max_age.clone()));
                     }
 
                     log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");
@@ -195,7 +186,7 @@ impl GatewayPlugin for CorsPlugin {
                         status: 204, // 预检响应一般为 204 No Content
                         body: bytes::Bytes::new(),
                         headers: Some(cors_headers.into()),
-                        reason: Some("CORS 预检请求(OPTIONS)正常响应".to_string()),
+                        reason: Some(Cow::Borrowed("CORS 预检请求(OPTIONS)正常响应")),
                     })
                 } else {
                     log::warn!("Cors 插件拦截 OPTIONS 预检请求: Origin 不在允许列表中");

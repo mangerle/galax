@@ -6,6 +6,7 @@ use crate::traits::{
 use bytes::Bytes;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Body 大小限制插件:流式累计请求体与响应体字节数,超限即截断。
@@ -59,7 +60,7 @@ impl BodySizeLimitPlugin {
     }
 }
 impl GatewayPlugin for BodySizeLimitPlugin {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "BodySizeLimit"
     }
 
@@ -168,7 +169,10 @@ impl GatewayPlugin for BodySizeLimitPlugin {
                 );
                 // 响应头已发出，只能截断后续响应体并终止当前下游流。
                 return Ok(ResponseBodyAction::Truncate {
-                    reason: format!("响应体累计大小 ({} 字节) 超出限制 ({} 字节)", total, max),
+                    reason: Cow::Owned(format!(
+                        "响应体累计大小 ({} 字节) 超出限制 ({} 字节)",
+                        total, max
+                    )),
                 });
             }
         }
