@@ -47,6 +47,18 @@ pub(crate) struct Operation {
     pub parameters: Option<Vec<Parameter>>,
     #[serde(rename = "requestBody")]
     pub request_body: Option<RequestBody>,
+    /// OpenAPI 2.0 / 3.x 响应定义表（用于推导工具 `outputSchema`）。
+    #[serde(default)]
+    pub responses: BTreeMap<String, ResponseSpec>,
+}
+
+/// OpenAPI 响应条目（兼容 OAS 3.x `content` 与 Swagger 2.0 `schema`）。
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct ResponseSpec {
+    #[serde(default)]
+    pub content: Option<HashMap<String, MediaType>>,
+    #[serde(default)]
+    pub schema: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

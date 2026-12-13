@@ -32,6 +32,17 @@ impl ResponseBuilder {
         }
 
         let ct_lower = content_type.unwrap_or("").to_lowercase();
+        if !ct_lower.starts_with("image/")
+            && ct_lower.contains("json")
+            && let Ok(json_value) = serde_json::from_slice::<serde_json::Value>(body)
+        {
+            return if is_error {
+                CallToolResult::structured_error(json_value)
+            } else {
+                CallToolResult::structured(json_value)
+            };
+        }
+
         let block = if ct_lower.starts_with("image/") {
             // SVG 是文本/XML 而非栅格位图:走文本分支,让 LLM 直接读 XML。
             // 旧实现落入下方 "image/png" 兜底,base64 标错 MIME,LLM 拿到无法
@@ -123,5 +134,35 @@ mod tests {
             16777216,
         );
         assert_eq!(res.is_error, Some(true));
+    }
+
+    #[test]
+    fn test_build_tool_call_response_json_populates_structured_content() {
+        let ok = ResponseBuilder::build_call_tool_result(
+            200,
+            br#"{"id":42,"name":"doggie"}"#,
+            Some("application/json; charset=utf-8"),
+            false,
+            16777216,
+        );
+        assert_eq!(ok.is_error, Some(false));
+        assert_eq!(
+            ok.structured_content,
+            Some(serde_json::json!({"id": 42, "name": "doggie"}))
+        );
+        assert_eq!(ok.content.len(), 1);
+
+        let err = ResponseBuilder::build_call_tool_result(
+            500,
+            br#"{"error":"boom"}"#,
+            Some("application/problem+json"),
+            false,
+            16777216,
+        );
+        assert_eq!(err.is_error, Some(true));
+        assert_eq!(
+            err.structured_content,
+            Some(serde_json::json!({"error": "boom"}))
+        );
     }
 }

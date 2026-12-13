@@ -54,8 +54,7 @@ fn dispatch_initialize() {
 
 #[test]
 fn dispatch_initialize_defaults_by_transport_mode() {
-    // 回归:Streamable 传输无/未知版本时须回 2025-03-26(旧实现一律回
-    // 2024-11-05,不符合 2025-03-26 规范对协议版本 >= 2025-03-26 的要求);
+    // 回归:Streamable 传输无/未知版本时须回最新带 initialize 握手的版本(2025-11-25);
     // SSE 传输无/未知版本时回 2024-11-05。
     let reg = make_registry();
 
@@ -73,7 +72,10 @@ fn dispatch_initialize_defaults_by_transport_mode() {
         };
         match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
             DispatchOutcome::Response(resp) => {
-                assert_eq!(resp.result["protocolVersion"], "2025-03-26");
+                assert_eq!(
+                    resp.result["protocolVersion"],
+                    ProtocolVersion::LATEST_WITH_INITIALIZE.as_str()
+                );
             }
             _ => panic!("initialize 应返回 Response"),
         }
@@ -95,6 +97,33 @@ fn dispatch_initialize_defaults_by_transport_mode() {
             assert_eq!(resp.result["protocolVersion"], "2024-11-05");
         }
         _ => panic!("initialize 应返回 Response"),
+    }
+}
+
+#[test]
+fn dispatch_server_discover_returns_2026_spec_and_cache_hints() {
+    let reg = make_registry();
+    let mut ctx = McpCtx::default();
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(RequestId::Integer(1)),
+        method: "server/discover".to_string(),
+        params: None,
+        has_id: true,
+    };
+    match MethodDispatcher::dispatch(&reg, &mut ctx, &req) {
+        DispatchOutcome::Response(resp) => {
+            let versions = resp.result["supportedVersions"].as_array().unwrap();
+            assert!(versions.iter().any(|v| v == "2026-07-28"));
+            assert_eq!(resp.result["cacheScope"], "public");
+            assert_eq!(resp.result["ttlMs"], 60_000);
+            assert_eq!(resp.result["capabilities"]["tools"]["listChanged"], true);
+            assert_eq!(
+                resp.result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+                "galax-mcp"
+            );
+        }
+        _ => panic!("server/discover 应返回 Response"),
     }
 }
 

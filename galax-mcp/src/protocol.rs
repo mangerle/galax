@@ -12,6 +12,7 @@ pub use galax_model::mcp::{DEFAULT_PATH_PREFIX, RESERVED_SERVICE_NAMES, SseEndpo
 /// JSON-RPC 方法名常量。
 pub mod method {
     pub const INITIALIZE: &str = "initialize";
+    pub const SERVER_DISCOVER: &str = "server/discover";
     pub const PING: &str = "ping";
     pub const TOOLS_LIST: &str = "tools/list";
     pub const TOOLS_CALL: &str = "tools/call";

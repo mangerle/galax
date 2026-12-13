@@ -27,12 +27,62 @@ pub mod error_code {
     pub const INTERNAL_ERROR: i32 = -32603;
 }
 
-/// JSON-RPC 请求标识,可为整数或字符串。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// JSON-RPC 请求标识,可为整数（含 JSON 浮点形式整数如 `1.0`）或字符串。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum RequestId {
     Integer(i64),
     String(String),
+}
+
+impl<'de> Deserialize<'de> for RequestId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RequestIdVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RequestIdVisitor {
+            type Value = RequestId;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("整数、整数值的浮点数或字符串")
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<RequestId, E> {
+                Ok(RequestId::Integer(v))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<RequestId, E> {
+                i64::try_from(v)
+                    .map(RequestId::Integer)
+                    .map_err(|_| E::custom("请求 id 超出 i64 范围"))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<RequestId, E> {
+                // 对齐 rmcp 3.6 修复：JSON 中如 `1.0` 形式表示的整数 id 应接受为 Integer
+                if v.is_finite()
+                    && v.fract() == 0.0
+                    && v >= (i64::MIN as f64)
+                    && v < (i64::MAX as f64)
+                {
+                    Ok(RequestId::Integer(v as i64))
+                } else {
+                    Err(E::custom("浮点请求 id 必须为有限且无小数部分的整数"))
+                }
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<RequestId, E> {
+                Ok(RequestId::String(v.to_string()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<RequestId, E> {
+                Ok(RequestId::String(v))
+            }
+        }
+
+        deserializer.deserialize_any(RequestIdVisitor)
+    }
 }
 
 impl std::fmt::Display for RequestId {
@@ -285,12 +335,16 @@ mod tests {
     /// 反序列化必须失败(而非静默回落 null 后按正常请求处理)。
     #[test]
     fn test_invalid_id_type_rejected() {
-        for bad in [r#"{"a":1}"#, "[1,2]", "true"] {
+        for bad in [r#"{"a":1}"#, "[1,2]", "true", "1.5"] {
             let json = format!(r#"{{"jsonrpc":"2.0","id":{bad},"method":"ping"}}"#);
             assert!(
                 serde_json::from_str::<JsonRpcRequest>(&json).is_err(),
                 "非法 id 类型 {bad} 必须使请求解析失败(Invalid Request)"
             );
         }
+
+        let float_int: JsonRpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":7.0,"method":"ping"}"#).unwrap();
+        assert_eq!(float_int.id, Some(RequestId::Integer(7)));
     }
 }

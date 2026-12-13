@@ -1,9 +1,10 @@
-use super::model::{OpenApiSpec, Operation, Parameter};
+use super::model::{MediaType, OpenApiSpec, Operation, Parameter, ResponseSpec};
 use crate::tools::{McpRouteMetaInfo, ParamLocation, ParamMapping};
 use anyhow::{Result, anyhow};
 use http::Method;
+use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// 单个 OpenAPI Operation 解析出的双重产物。
@@ -251,7 +252,7 @@ fn build_tool_pair(
     let route_meta = McpRouteMetaInfo {
         tool_name: tool_name.clone(),
         description: description.clone(),
-        method,
+        method: method.clone(),
         uri: path.to_string(),
         params_mapping,
         headers: Vec::new(),
@@ -269,12 +270,91 @@ fn build_tool_pair(
         );
     }
 
-    let protocol_tool = rmcp::model::Tool::new(tool_name, description, Arc::new(full_input_schema));
+    let mut protocol_tool = Tool::new(tool_name, description, Arc::new(full_input_schema))
+        .with_annotations(build_tool_annotations(&method));
+    if let Some(summary) = op
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        protocol_tool = protocol_tool.with_title(summary);
+    }
+    if let Some(output_schema) = extract_output_schema(spec, &op.responses, &mut visited) {
+        protocol_tool = protocol_tool.with_raw_output_schema(Arc::new(output_schema));
+    }
 
     ParsedToolPair {
         protocol_tool,
         route_meta,
     }
+}
+
+/// 基于 HTTP 语义推导 MCP `ToolAnnotations`（供客户端区分只读/幂等/破坏性操作）。
+fn build_tool_annotations(method: &Method) -> ToolAnnotations {
+    let mut ann = ToolAnnotations::new();
+    match *method {
+        Method::GET | Method::HEAD | Method::OPTIONS => {
+            ann.read_only_hint = Some(true);
+            ann.destructive_hint = Some(false);
+            ann.idempotent_hint = Some(true);
+        }
+        Method::PUT => {
+            ann.read_only_hint = Some(false);
+            ann.destructive_hint = Some(false);
+            ann.idempotent_hint = Some(true);
+        }
+        Method::DELETE => {
+            ann.read_only_hint = Some(false);
+            ann.destructive_hint = Some(true);
+            ann.idempotent_hint = Some(true);
+        }
+        _ => {
+            ann.read_only_hint = Some(false);
+            ann.destructive_hint = Some(true);
+            ann.idempotent_hint = Some(false);
+        }
+    }
+    ann
+}
+
+/// 从 OpenAPI 成功响应定义中提取 JSON `outputSchema`（优先 `200`/`201`/`2XX`/`default`）。
+fn extract_output_schema(
+    spec: &OpenApiSpec,
+    responses: &BTreeMap<String, ResponseSpec>,
+    visited: &mut HashSet<String>,
+) -> Option<Map<String, Value>> {
+    let selected = ["200", "201", "202", "2XX", "2xx"]
+        .iter()
+        .find_map(|code| responses.get(*code))
+        .or_else(|| {
+            responses
+                .iter()
+                .find(|(k, _)| k.starts_with('2'))
+                .map(|(_, v)| v)
+        })
+        .or_else(|| responses.get("default"))?;
+
+    let raw_schema = selected
+        .content
+        .as_ref()
+        .and_then(pick_json_media_schema)
+        .or(selected.schema.as_ref())?;
+
+    let resolved = resolve_schema(spec, raw_schema, visited, 0);
+    resolved.as_object().cloned()
+}
+
+fn pick_json_media_schema(content: &HashMap<String, MediaType>) -> Option<&Value> {
+    content
+        .get("application/json")
+        .or_else(|| {
+            content
+                .iter()
+                .find(|(k, _)| k.to_ascii_lowercase().contains("json"))
+                .map(|(_, v)| v)
+        })
+        .and_then(|media| media.schema.as_ref())
 }
 
 fn ingest_body_schema(

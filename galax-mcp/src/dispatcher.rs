@@ -10,6 +10,10 @@ use crate::TransportMode;
 use crate::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId, error_code};
 use crate::protocol::method;
 use crate::service::McpRegistry;
+use rmcp::model::{
+    CacheScope, DiscoverResult, Implementation, InitializeResult, ProtocolVersion,
+    ServerCapabilities, ToolsCapability,
+};
 use serde_json::{Value, json};
 
 /// 分发结果:决定 `galax-core` 后续走短路还是继续转发。
@@ -65,6 +69,7 @@ impl MethodDispatcher {
                     mcp_ctx.transport_mode,
                 ))
             }
+            method::SERVER_DISCOVER => DispatchOutcome::Response(handle_discover(id)),
             method::PING => DispatchOutcome::Response(JsonRpcResponse::new(id, json!({}))),
             method::NOTIFICATIONS_INITIALIZED
             | method::NOTIFICATIONS_CANCELLED
@@ -101,8 +106,30 @@ impl MethodDispatcher {
     }
 }
 
-/// 服务端支持的 MCP 协议版本。
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26"];
+/// 默认协议结果缓存有效期（毫秒，SEP-2549）。
+const DEFAULT_METADATA_CACHE_TTL_MS: u64 = 60_000;
+
+/// 构建服务端能力声明（开启工具能力与变更通知能力）。
+fn server_capabilities() -> ServerCapabilities {
+    let mut tools = ToolsCapability::default();
+    tools.list_changed = Some(true);
+    let mut caps = ServerCapabilities::default();
+    caps.tools = Some(tools);
+    caps
+}
+
+/// 构建服务端实现元信息。
+fn server_implementation() -> Implementation {
+    Implementation::new("galax-mcp", env!("CARGO_PKG_VERSION"))
+}
+
+/// 将 rmcp 强类型结果序列化为 JSON-RPC `Value`。
+fn serialize_result<T: serde::Serialize>(result: &T, label: &str) -> Value {
+    serde_json::to_value(result).unwrap_or_else(|error| {
+        log::error!("序列化 MCP {label} 响应失败，回退空对象: {error}");
+        json!({})
+    })
+}
 
 /// 错误分发辅助函数:针对 Notification (id 字段**缺席**)绝不发回 Error 响应,
 /// 统一转换为 Accepted (§3.4)。判定依据是 `has_id` 而非 `id.is_none()`——
@@ -116,39 +143,49 @@ fn dispatch_error(request: &JsonRpcRequest, code: i32, msg: impl Into<String>) -
     }
 }
 
-/// 处理 initialize:与客户端协商 protocolVersion,返回 MCP Server 能力声明。
+/// 处理 `server/discover`（MCP 2026-07-28 无状态发现入口，SEP-2575 + SEP-2549）。
+fn handle_discover(id: Option<RequestId>) -> JsonRpcResponse {
+    let result = DiscoverResult::new(
+        ProtocolVersion::KNOWN_VERSIONS.to_vec(),
+        server_capabilities(),
+    )
+    .with_server_info(server_implementation())
+    .with_ttl_ms(DEFAULT_METADATA_CACHE_TTL_MS)
+    .with_cache_scope(CacheScope::Public);
+    JsonRpcResponse::new(id, serialize_result(&result, "server/discover"))
+}
+
+/// 处理 initialize:与客户端协商 protocolVersion,返回强类型 `InitializeResult`。
 ///
-/// 客户端未携带版本或携带未知版本时,按传输模式回默认版本:
-/// Streamable HTTP 传输遵循 2025-03-26 规范,要求 protocolVersion >= 2025-03-26
-/// (旧版 2024-11-05 无流式语义,客户端会按错误规范解析响应);SSE 传输回
-/// 2024-11-05 默认版本。客户端携带受支持版本时原样回显。
+/// 使用 `rmcp::model::ProtocolVersion::KNOWN_VERSIONS` 中支持握手的版本
+/// (`has_initialize()`)进行协商：Streamable 默认返回 `LATEST_WITH_INITIALIZE`
+/// (`2025-11-25`)，SSE 默认返回 `2024-11-05`；客户端携带受支持握手版本时原样回显。
 fn handle_initialize(
     id: Option<RequestId>,
     client_version: Option<&str>,
     transport: TransportMode,
 ) -> JsonRpcResponse {
     let negotiated = client_version
-        .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+        .and_then(|v| {
+            ProtocolVersion::KNOWN_VERSIONS
+                .iter()
+                .find(|known| known.as_str() == v && known.has_initialize())
+                .cloned()
+        })
         .unwrap_or(match transport {
-            TransportMode::Streamable => "2025-03-26",
-            TransportMode::Sse => crate::jsonrpc::LATEST_PROTOCOL_VERSION,
+            TransportMode::Streamable => ProtocolVersion::LATEST_WITH_INITIALIZE,
+            TransportMode::Sse => ProtocolVersion::V_2024_11_05,
         });
-    JsonRpcResponse::new(
-        id,
-        json!({
-            "protocolVersion": negotiated,
-            "capabilities": {
-                "tools": { "listChanged": true }
-            },
-            "serverInfo": {
-                "name": "galax-mcp",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }),
-    )
+
+    let mut result = InitializeResult::default();
+    result.protocol_version = negotiated;
+    result.capabilities = server_capabilities();
+    result.server_info = server_implementation();
+
+    JsonRpcResponse::new(id, serialize_result(&result, "initialize"))
 }
 
-/// 处理 tools/list:收集工具并支持 Cursor 分页 (§3.16,单页上限 100)。
+/// 处理 tools/list:收集工具并支持 Cursor 分页 (§3.16,单页上限 100)，附带 SEP-2549 缓存提示。
 fn handle_tools_list(
     registry: &McpRegistry,
     service_name: Option<&str>,
@@ -164,12 +201,23 @@ fn handle_tools_list(
         JsonRpcResponse::new(
             id,
             json!({
+                "resultType": "complete",
                 "tools": paged_tools,
-                "nextCursor": end.to_string()
+                "nextCursor": end.to_string(),
+                "ttlMs": DEFAULT_METADATA_CACHE_TTL_MS,
+                "cacheScope": CacheScope::Public
             }),
         )
     } else {
-        JsonRpcResponse::new(id, json!({ "tools": paged_tools }))
+        JsonRpcResponse::new(
+            id,
+            json!({
+                "resultType": "complete",
+                "tools": paged_tools,
+                "ttlMs": DEFAULT_METADATA_CACHE_TTL_MS,
+                "cacheScope": CacheScope::Public
+            }),
+        )
     }
 }
 

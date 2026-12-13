@@ -242,3 +242,62 @@ paths:
             .any(|p| p.name == "body" && p.raw_body)
     );
 }
+
+#[test]
+fn parse_openapi_populates_output_schema_and_annotations() {
+    let spec = r##"
+openapi: "3.0.0"
+paths:
+  /pets/{id}:
+    get:
+      operationId: getPet
+      summary: 获取宠物详情
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Pet"
+    delete:
+      operationId: deletePet
+      summary: 删除宠物
+      responses:
+        '204':
+          description: deleted
+components:
+  schemas:
+    Pet:
+      type: object
+      properties:
+        id:
+          type: integer
+"##;
+    let tools = parse_openapi(spec, &[], &[]).expect("解析应成功");
+    assert_eq!(tools.len(), 2);
+
+    let get_tool = &tools[0].protocol_tool;
+    assert_eq!(get_tool.title.as_deref(), Some("获取宠物详情"));
+    let out = get_tool
+        .output_schema
+        .as_ref()
+        .expect("GET 200 JSON 响应应填充 output_schema");
+    assert_eq!(out.get("type").and_then(|v| v.as_str()), Some("object"));
+    assert!(out.get("properties").and_then(|v| v.get("id")).is_some());
+    let get_ann = get_tool
+        .annotations
+        .as_ref()
+        .expect("应生成 ToolAnnotations");
+    assert_eq!(get_ann.read_only_hint, Some(true));
+    assert_eq!(get_ann.destructive_hint, Some(false));
+    assert_eq!(get_ann.idempotent_hint, Some(true));
+
+    let del_tool = &tools[1].protocol_tool;
+    let del_ann = del_tool
+        .annotations
+        .as_ref()
+        .expect("应生成 ToolAnnotations");
+    assert_eq!(del_ann.read_only_hint, Some(false));
+    assert_eq!(del_ann.destructive_hint, Some(true));
+    assert_eq!(del_ann.idempotent_hint, Some(true));
+}

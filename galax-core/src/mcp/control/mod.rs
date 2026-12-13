@@ -13,6 +13,7 @@ use pingora::proxy::Session;
 /// 防止客户端在请求体中构造任意 method 字符串导致指标基数无限膨胀。
 const KNOWN_JSONRPC_METHODS: &[&str] = &[
     "initialize",
+    "server/discover",
     "notifications/initialized",
     "ping",
     "tools/list",
