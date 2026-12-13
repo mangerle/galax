@@ -101,9 +101,14 @@ impl ServiceWatchEntry {
         self.tx.send_replace(merged);
     }
 
-    /// 按配置序合并各子发现源缓存快照（零字符串克隆去重）。
+    /// 按配置序合并各子发现源缓存快照（单源 O(1) 零分配直出，多源零字符串克隆去重）。
     pub fn merge_cache(&self) -> InstanceSnapshot {
         let guard = self.state.lock();
+        if guard.cache.len() == 1
+            && let Some(only) = guard.cache.values().next()
+        {
+            return only.clone();
+        }
         let total: usize = guard.cache.values().map(|v| v.len()).sum();
         let mut merged = Vec::with_capacity(total);
         let mut seen_ids: HashSet<&str> = HashSet::with_capacity(total);

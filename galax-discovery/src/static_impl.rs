@@ -13,7 +13,8 @@ use crate::{DiscoveryResult, ServiceInstance};
 pub struct StaticDiscoveryClient {
     /// 源唯一标识，对应 `DiscoveryConfig` 的 `id`
     id: String,
-    instances: ArcSwap<HashMap<String, Vec<ServiceInstance>>>,
+    /// 直接存储不可变 `InstanceSnapshot`，`watch_service` / `update_config` 推送降为 O(1) 引用计数克隆。
+    instances: ArcSwap<HashMap<String, InstanceSnapshot>>,
     /// 公共 watch 通道管理中心
     hub: WatchHub,
 }
@@ -22,24 +23,34 @@ impl StaticDiscoveryClient {
     pub fn new(id: String, static_config: HashMap<String, Vec<ServiceInstance>>) -> Self {
         Self {
             id,
-            instances: ArcSwap::new(Arc::new(static_config)),
+            instances: ArcSwap::new(Arc::new(Self::into_snapshot_map(static_config))),
             hub: WatchHub::new(),
         }
     }
 
+    fn into_snapshot_map(
+        raw: HashMap<String, Vec<ServiceInstance>>,
+    ) -> HashMap<String, InstanceSnapshot> {
+        raw.into_iter()
+            .map(|(k, v)| {
+                let snap: InstanceSnapshot = v.into_iter().map(Arc::new).collect::<Vec<_>>().into();
+                (k, snap)
+            })
+            .collect()
+    }
+
     fn snapshot_for(
-        map: &HashMap<String, Vec<ServiceInstance>>,
+        map: &HashMap<String, InstanceSnapshot>,
         service_name: &str,
     ) -> InstanceSnapshot {
         map.get(service_name)
-            .map(|v| v.iter().cloned().map(Arc::new).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into()
+            .cloned()
+            .unwrap_or_else(|| Arc::from([]))
     }
 
     /// 更新静态配置，并通过 `watch` 通道推送变更至所有活跃订阅者。
     pub async fn update_config(&self, new_config: HashMap<String, Vec<ServiceInstance>>) {
-        let new_config_arc = Arc::new(new_config);
+        let new_config_arc = Arc::new(Self::into_snapshot_map(new_config));
         self.instances.store(new_config_arc.clone());
 
         for svc_name in self.hub.active_services() {
@@ -66,7 +77,10 @@ impl DiscoveryClient for StaticDiscoveryClient {
 
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         let map = self.instances.load();
-        Ok(map.get(service_name).cloned().unwrap_or_default())
+        Ok(map
+            .get(service_name)
+            .map(|snap| snap.iter().map(|inst| (**inst).clone()).collect())
+            .unwrap_or_default())
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
