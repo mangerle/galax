@@ -18,25 +18,18 @@ use crate::dynamic::parse_dynamic_config;
 use galax_model::DynamicConfig;
 
 /// 构造 Nacos 配置中心客户端公共属性（`ClientProps`）并返回是否启用认证插件。
-fn build_nacos_client_props(
-    server_addr: String,
-    namespace: Option<String>,
-    username: Option<String>,
-    password: Option<String>,
-) -> (ClientProps, bool) {
-    let clean_addr = galax_model::nacos::clean_server_addr(&server_addr);
-    let mut props = ClientProps::new().server_addr(clean_addr);
-    if let Some(ns) = namespace {
-        props = props.namespace(ns);
+fn build_nacos_client_props(spec: &galax_model::NacosClientSpec<'_>) -> (ClientProps, bool) {
+    let mut props = ClientProps::new().server_addr(spec.cleaned_server_addr());
+    if let Some(ns) = spec.namespace {
+        props = props.namespace(ns.to_string());
     }
-    let has_auth = username.is_some() || password.is_some();
-    if let Some(user) = username {
-        props = props.auth_username(user);
+    if let Some(user) = spec.username {
+        props = props.auth_username(user.to_string());
     }
-    if let Some(pass) = password {
-        props = props.auth_password(pass);
+    if let Some(pass) = spec.password {
+        props = props.auth_password(pass.to_string());
     }
-    (props, has_auth)
+    (props, spec.has_auth())
 }
 
 /// Nacos 网络操作超时。modify_all 持锁横跨网络(get + publish),
@@ -112,8 +105,14 @@ impl NacosConfigStore {
             username,
             password,
         } = params;
-        let (props, has_auth) =
-            build_nacos_client_props(server_addr, namespace, username, password);
+        let spec = galax_model::NacosClientSpec {
+            server_addr: &server_addr,
+            namespace: namespace.as_deref(),
+            group: group.as_deref(),
+            username: username.as_deref(),
+            password: password.as_deref(),
+        };
+        let (props, has_auth) = build_nacos_client_props(&spec);
         let mut builder = ConfigServiceBuilder::new(props);
         if has_auth {
             // 启用 Nacos HTTP 认证插件(官方 SDK 要求显式开启,否则用户名密码不生效)
@@ -129,7 +128,7 @@ impl NacosConfigStore {
             })?
             .map_err(|e| anyhow::anyhow!("初始化 Nacos 配置中心客户端失败: {:?}", e))?;
 
-        let group = group.unwrap_or_else(|| galax_model::nacos::DEFAULT_GROUP.to_string());
+        let group = spec.effective_group();
         let (event_tx, _rx) = broadcast::channel(64);
 
         // 监听器随 store 生命周期注册(设计文档 §4.4 契约变更:不再随接收端 drop 注销)。

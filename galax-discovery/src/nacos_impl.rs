@@ -22,19 +22,24 @@ pub fn build_nacos_client_props(
     username: Option<String>,
     password: Option<String>,
 ) -> (ClientProps, bool) {
-    let clean_addr = galax_model::nacos::clean_server_addr(&server_addr);
-    let mut props = ClientProps::new().server_addr(clean_addr);
-    if let Some(ns) = namespace {
-        props = props.namespace(ns);
+    let spec = galax_model::NacosClientSpec {
+        server_addr: &server_addr,
+        namespace: namespace.as_deref(),
+        group: None,
+        username: username.as_deref(),
+        password: password.as_deref(),
+    };
+    let mut props = ClientProps::new().server_addr(spec.cleaned_server_addr());
+    if let Some(ns) = spec.namespace {
+        props = props.namespace(ns.to_string());
     }
-    let has_auth = username.is_some() || password.is_some();
-    if let Some(user) = username {
-        props = props.auth_username(user);
+    if let Some(user) = spec.username {
+        props = props.auth_username(user.to_string());
     }
-    if let Some(pass) = password {
-        props = props.auth_password(pass);
+    if let Some(pass) = spec.password {
+        props = props.auth_password(pass.to_string());
     }
-    (props, has_auth)
+    (props, spec.has_auth())
 }
 
 /// 单服务的已注册订阅条目：Nacos 监听器 + watch 发送端 + 自动退订监控状态。
@@ -107,10 +112,19 @@ impl NacosDiscoveryClient {
                 operation: "初始化 Nacos 服务发现客户端".to_string(),
                 details: format!("{error:?}"),
             })?;
+        let group_name = galax_model::NacosClientSpec {
+            server_addr: "",
+            namespace: None,
+            group: group_name.as_deref(),
+            username: None,
+            password: None,
+        }
+        .effective_group();
+
         Ok(Self {
             id,
             naming_service,
-            group_name: group_name.unwrap_or_else(|| galax_model::nacos::DEFAULT_GROUP.to_string()),
+            group_name,
             subscribed: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             cleanup_tasks: Mutex::new(tokio::task::JoinSet::new()),
         })

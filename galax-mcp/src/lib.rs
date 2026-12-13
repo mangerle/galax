@@ -21,7 +21,8 @@ pub mod transport;
 
 pub use budget::{McpMemoryBudget, McpMemoryReservation};
 pub use dispatcher::{DispatchOutcome, MethodDispatcher};
-pub use gateway::{McpGatewaySnapshot, McpUpstreamConfig, McpUpstreamTarget, parse_mcp_upstream};
+pub use galax_model::mcp::{McpUpstreamTarget, parse_mcp_upstream};
+pub use gateway::{McpGatewaySnapshot, McpUpstreamConfig};
 pub use jsonrpc::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseRef, LATEST_PROTOCOL_VERSION,
     RequestId,

@@ -37,13 +37,15 @@ pub use config::{
     DEFAULT_MCP_RESPONSE_BUFFER_LIMIT, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig,
     McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig, UserDefinition, UserRole,
     is_valid_username, validate_certificate_entity, validate_discovery_source_entity,
-    validate_domain_entity, validate_mcp_entity, validate_route_entity, validate_service_entity,
-    validate_services,
+    validate_discovery_sources, validate_domain_entity, validate_mcp_entity, validate_route_entity,
+    validate_service_entity, validate_services,
 };
 pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
 pub use mcp::{
-    DEFAULT_PATH_PREFIX, RESERVED_SERVICE_NAMES, SseEndpointMode, strip_upstream_prefix,
+    DEFAULT_PATH_PREFIX, McpUpstreamTarget, RESERVED_SERVICE_NAMES, SseEndpointMode,
+    parse_mcp_upstream, strip_upstream_prefix,
 };
+pub use nacos::NacosClientSpec;
 pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec, matches_wildcard_suffix};
 pub use route::RouteDefinition;

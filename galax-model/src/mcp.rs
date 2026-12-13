@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::upstream::{UpstreamProtocol, UpstreamTarget};
+
 /// MCP 端点统一前缀默认值。
 pub const DEFAULT_PATH_PREFIX: &str = "/mcp-servers";
 
@@ -29,14 +31,62 @@ pub enum SseEndpointMode {
 /// 避免与聚合入口 `/mcp-servers/sse`、`/mcp-servers/messages` 在路径上同构冲突。
 pub const RESERVED_SERVICE_NAMES: &[&str] = &["sse", "messages"];
 
-/// 从 MCP 服务 upstream 配置提取裸服务名(剥 `lb://`/`lbs://` 前缀,兼容裸名)。
+/// 解析后的 MCP 上游目标。
 ///
-/// 设计文档 §9.2 约定 `mcp_service.upstream` 使用 `lb://service` 形式(与普通路由一致),
-/// 实际调 LB 时需剥前缀取服务名查 `services` 段。裸名(无前缀)也兼容,便于与
-/// `services` 段键直配。
+/// # 设计原理（Why）
+/// 将 `lb://` / `lbs://` / `lb:h2://` 等服务发现前缀与裸服务名的解析收敛到领域模型层单一入口，
+/// 消除配置校验、MCP 快照构建与数据面选点三处各自解析导致的语义分裂。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpUpstreamTarget {
+    /// 负载均衡服务（当显式带有 `lb*://` 前缀时，`tls` 与 `protocol` 为 `Some`）。
+    LoadBalance {
+        service_name: String,
+        tls: Option<bool>,
+        protocol: Option<UpstreamProtocol>,
+    },
+    /// 非法的直连上游地址（MCP 工具后端仅支持负载均衡服务）。
+    InvalidDirect,
+    /// 非法的 `mcp://` 自引用。
+    InvalidMcpScheme,
+}
+
+/// 统一解析 MCP `upstream` 配置字符串（支持全部 `lb*://` 前缀与裸服务名）。
+pub fn parse_mcp_upstream(raw_upstream: &str) -> McpUpstreamTarget {
+    match UpstreamTarget::parse(raw_upstream) {
+        UpstreamTarget::LoadBalance {
+            service_name,
+            is_tls,
+            protocol,
+        } => McpUpstreamTarget::LoadBalance {
+            service_name,
+            tls: Some(is_tls),
+            protocol: Some(protocol),
+        },
+        UpstreamTarget::Direct { .. } if !raw_upstream.contains("://") => {
+            McpUpstreamTarget::LoadBalance {
+                service_name: raw_upstream.to_string(),
+                tls: None,
+                protocol: None,
+            }
+        }
+        UpstreamTarget::Direct { .. } => McpUpstreamTarget::InvalidDirect,
+        UpstreamTarget::Mcp => McpUpstreamTarget::InvalidMcpScheme,
+    }
+}
+
+/// 从 MCP 服务 upstream 配置提取裸服务名（剥离所有 `lb*://` 前缀，兼容裸名）。
 pub fn strip_upstream_prefix(upstream: &str) -> &str {
+    for prefix in [
+        "lb:ws://",
+        "lb:wss://",
+        "lb:h2c://",
+        "lb:h2://",
+        "lb://",
+        "lbs://",
+    ] {
+        if let Some(rest) = upstream.strip_prefix(prefix) {
+            return rest;
+        }
+    }
     upstream
-        .strip_prefix("lb://")
-        .or_else(|| upstream.strip_prefix("lbs://"))
-        .unwrap_or(upstream)
 }

@@ -15,7 +15,7 @@ use super::models::{
 };
 use crate::plugin::PluginDefinition;
 
-pub use discovery::validate_discovery_source_entity;
+pub use discovery::{validate_discovery_source_entity, validate_discovery_sources};
 pub use mcp::{
     validate_mcp_base_path_against_prefix, validate_mcp_base_path_pair, validate_mcp_entity,
 };

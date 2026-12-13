@@ -5,9 +5,7 @@ use super::validation_err;
 use crate::discovery::DiscoveryConfig;
 
 /// 跨实体服务发现源校验:实体级规则 + id 唯一性。
-pub(super) fn validate_discovery_sources(
-    sources: &[DiscoveryConfig],
-) -> ConfigValidationResult<()> {
+pub fn validate_discovery_sources(sources: &[DiscoveryConfig]) -> ConfigValidationResult<()> {
     let mut seen: HashSet<&str> = HashSet::with_capacity(sources.len());
     for src in sources {
         validate_discovery_source_entity(src)?;

@@ -5,7 +5,7 @@ use super::validation_err;
 use crate::config::models::{
     MAX_OPENAPI_INLINE_CONTENT_SIZE, McpGlobalConfig, McpServiceConfig, OpenapiLocation,
 };
-use crate::mcp::{RESERVED_SERVICE_NAMES, strip_upstream_prefix};
+use crate::mcp::{McpUpstreamTarget, RESERVED_SERVICE_NAMES, parse_mcp_upstream};
 use crate::service::ServiceConfig;
 
 /// 实体级校验子集:MCP 服务 id 非空、保留字约束、与 `path_prefix` 冲突、id 字符集(禁下划线)、
@@ -111,18 +111,33 @@ pub(super) fn validate_mcp(
             return Err(validation_err(format!("MCP 服务 id 重复: {}", svc.id)));
         }
         if let Some(upstream) = &svc.upstream {
-            if upstream.starts_with("mcp://") {
-                return Err(validation_err(format!(
-                    "MCP 服务 [{}] 的 upstream [{}] 不能使用 mcp:// scheme，仅支持 lb:// 前缀或裸服务名",
-                    svc.id, upstream
-                )));
-            }
-            let svc_name = strip_upstream_prefix(upstream);
-            if !services.contains_key(svc_name) {
-                return Err(validation_err(format!(
-                    "MCP 服务 [{}] 的 upstream [{}] 未在 services 段声明(剥前缀后为 [{}])",
-                    svc.id, upstream, svc_name
-                )));
+            match parse_mcp_upstream(upstream) {
+                McpUpstreamTarget::InvalidMcpScheme => {
+                    return Err(validation_err(format!(
+                        "MCP 服务 [{}] 的 upstream [{}] 不能使用 mcp:// scheme，仅支持 lb:// 类前缀或裸服务名",
+                        svc.id, upstream
+                    )));
+                }
+                McpUpstreamTarget::InvalidDirect => {
+                    return Err(validation_err(format!(
+                        "MCP 服务 [{}] 的 upstream [{}] 不能使用直连协议，仅支持 lb:// 类前缀或裸服务名",
+                        svc.id, upstream
+                    )));
+                }
+                McpUpstreamTarget::LoadBalance { service_name, .. } => {
+                    if service_name.trim().is_empty() {
+                        return Err(validation_err(format!(
+                            "MCP 服务 [{}] 的 upstream [{}] 缺少服务名",
+                            svc.id, upstream
+                        )));
+                    }
+                    if !services.contains_key(&service_name) {
+                        return Err(validation_err(format!(
+                            "MCP 服务 [{}] 的 upstream [{}] 未在 services 段声明(剥前缀后为 [{}])",
+                            svc.id, upstream, service_name
+                        )));
+                    }
+                }
             }
         }
         if let Some(bp) = &svc.base_path {

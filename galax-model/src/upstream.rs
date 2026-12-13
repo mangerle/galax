@@ -191,22 +191,35 @@ impl UpstreamTarget {
         scheme: &str,
         is_tls: bool,
     ) -> Result<String, String> {
-        let protocol = match scheme {
-            "http" | "https" => UpstreamProtocol::Http,
-            "websocket" => UpstreamProtocol::WebSocket,
-            "h2" => UpstreamProtocol::Http2,
+        let (protocol, effective_tls) = match scheme {
+            "http" | "http1" | "https" => (
+                UpstreamProtocol::Http,
+                is_tls || scheme.eq_ignore_ascii_case("https"),
+            ),
+            "websocket" | "ws" | "wss" => (
+                UpstreamProtocol::WebSocket,
+                is_tls || scheme.eq_ignore_ascii_case("wss"),
+            ),
+            "h2" | "http2" | "h2c" => (
+                UpstreamProtocol::Http2,
+                if scheme.eq_ignore_ascii_case("h2c") {
+                    false
+                } else {
+                    is_tls
+                },
+            ),
             other => return Err(format!("未知的协议类型: {other}")),
         };
         let upstream = if is_lb {
             Self::LoadBalance {
                 service_name: target.to_string(),
-                is_tls,
+                is_tls: effective_tls,
                 protocol,
             }
         } else {
             Self::Direct {
                 host: target.to_string(),
-                is_tls,
+                is_tls: effective_tls,
                 protocol,
             }
         };

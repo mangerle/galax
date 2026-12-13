@@ -1,7 +1,6 @@
 use super::models::{DynamicConfigSpec, GatewayConfig};
 use anyhow::Context;
 use base64::Engine;
-use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -30,16 +29,7 @@ impl GatewayConfig {
         for s in sources.iter_mut() {
             s.ensure_id();
         }
-        for s in &sources {
-            galax_model::validate_discovery_source_entity(s)
-                .with_context(|| format!("discovery 段发现源 [id={}] 校验失败", s.id()))?;
-        }
-        let mut seen: HashSet<&str> = HashSet::with_capacity(sources.len());
-        for s in &sources {
-            if !seen.insert(s.id()) {
-                anyhow::bail!("discovery 段发现源 id 重复: {}", s.id());
-            }
-        }
+        galax_model::validate_discovery_sources(&sources).context("discovery 段发现源校验失败")?;
         Ok(())
     }
 
