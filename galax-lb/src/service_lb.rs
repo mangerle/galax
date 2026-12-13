@@ -121,13 +121,22 @@ impl ServiceLoadBalancer {
     }
 
     /// 按运行代际固定的策略选点，不受后续基准策略热更新影响。
+    ///
+    /// # 设计原理（Why）
+    /// 当请求代际策略与当前基准策略一致（绝大多数热路径）时，直接通过 `ArcSwap::load()`
+    /// 借用守卫选点，避免 `load_full()` 带来的 `Arc` 原子引用计数写竞争。
     #[inline]
     pub fn select_primary_with_policy(
         &self,
         policy: LbPolicy,
         key: Option<&[u8]>,
     ) -> Option<(Arc<LbNode>, bool)> {
-        let compiled = self.compiled_for_policy(policy);
+        let current = self.compiled.load();
+        if current.policy == policy {
+            let node = current.choose(key)?;
+            return Some((node, current.track_conns));
+        }
+        let compiled = self.compiled_for_policy_slow(policy, &current);
         let node = compiled.choose(key)?;
         Some((node, compiled.track_conns))
     }
@@ -141,15 +150,19 @@ impl ServiceLoadBalancer {
     /// 获取指定运行代际策略对应的健康后端快照。
     #[inline]
     pub fn healthy_nodes_for_policy(&self, policy: LbPolicy) -> Arc<CompiledBackendSet> {
-        self.compiled_for_policy(policy)
-    }
-
-    /// 返回策略对应的编译快照；基准策略直接走无锁快路径，其余策略按需编译并缓存。
-    fn compiled_for_policy(&self, policy: LbPolicy) -> Arc<CompiledBackendSet> {
         let current = self.compiled.load_full();
         if current.policy == policy {
             return current;
         }
+        self.compiled_for_policy_slow(policy, &current)
+    }
+
+    /// 策略切换过渡期慢路径：按需编译并缓存非当前基准策略的选择器视图。
+    fn compiled_for_policy_slow(
+        &self,
+        policy: LbPolicy,
+        current: &CompiledBackendSet,
+    ) -> Arc<CompiledBackendSet> {
         if let Some(view) = self.policy_views.get(&policy) {
             return view.clone();
         }
