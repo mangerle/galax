@@ -80,6 +80,6 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        galax_common::atomic_saturating_dec(&self.node.active_conns, Ordering::Relaxed);
+        galax_model::atomic_saturating_dec(&self.node.active_conns, Ordering::Relaxed);
     }
 }

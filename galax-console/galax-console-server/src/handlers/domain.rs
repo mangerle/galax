@@ -2,66 +2,53 @@ use super::common::*;
 use axum::{
     Json,
     extract::{Path as AxumPath, State},
-    http::StatusCode,
     response::IntoResponse,
 };
 use std::sync::Arc;
 
 use crate::models::DomainPayload;
-use crate::service::{ApiResponse, AppState};
+use crate::service::AppState;
 
 /// 获取域名与 HTTPS 模式配置。
 pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let app = state.domain_app();
-    match app.list().await {
-        Ok(list) => Json(ApiResponse::success(list)).into_response(),
-        Err(error) => {
-            log::error!("读取域名配置失败: {:?}", error);
-            internal_server_error("读取域名配置失败")
-        }
-    }
+    state
+        .domain_app()
+        .list()
+        .await
+        .map_err(|e| ApiError::internal("读取域名配置失败", e))
+        .and_then(ok_json)
 }
 
 /// 创建或更新域名配置。
 pub async fn create_domain(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DomainPayload>,
-) -> impl IntoResponse {
-    match payload.protocol.as_str() {
-        "http" | "https" => {}
+) -> ApiResult<()> {
+    let https_mode = match payload.protocol.as_str() {
+        "http" => galax_model::HttpsMode::Off,
+        "https" if payload.must_https => galax_model::HttpsMode::Force,
+        "https" => galax_model::HttpsMode::On,
         other => {
-            return bad_request(format!("未知的 protocol 值 [{}],仅支持 http/https", other));
+            return Err(ApiError::bad_request(format!(
+                "未知的 protocol 值 [{}],仅支持 http/https",
+                other
+            )));
         }
-    }
-    let https_mode = if payload.protocol == "https" {
-        if payload.must_https {
-            galax_model::HttpsMode::Force
-        } else {
-            galax_model::HttpsMode::On
-        }
-    } else {
-        galax_model::HttpsMode::Off
     };
     let domain = galax_model::DomainConfig {
         host: payload.name,
         certificate_id: payload.cert_identifier.filter(|value| !value.is_empty()),
         https_mode,
     };
-    let app = state.domain_app();
-    match app.save(domain).await {
-        Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
-        Err(error) => map_store_err(error),
-    }
+    state.domain_app().save(domain).await?;
+    ok_json(())
 }
 
 /// 删除域名配置。
 pub async fn delete_domain(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
-) -> impl IntoResponse {
-    let app = state.domain_app();
-    match app.delete(&name).await {
-        Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
-        Err(error) => map_store_err(error),
-    }
+) -> ApiResult<()> {
+    state.domain_app().delete(&name).await?;
+    ok_json(())
 }

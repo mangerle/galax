@@ -5,7 +5,7 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use bytes::Bytes;
-use galax_common::url_util::{percent_decode, percent_decode_preserving_plus};
+use galax_model::url_util::{percent_decode, percent_decode_preserving_plus};
 use pingora::proxy::Session;
 use regex::RegexSet;
 use serde::Deserialize;
@@ -280,7 +280,11 @@ impl GatewayPlugin for WafLitePlugin {
     }
 
     fn phases(&self) -> PluginPhases {
-        PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
+        if self.inspect_body {
+            PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
+        } else {
+            PluginPhases::REQUEST_FILTER
+        }
     }
 
     fn attach_build_context(&self, context: &PluginBuildContext) {

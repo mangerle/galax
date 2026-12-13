@@ -97,6 +97,6 @@ pub(crate) fn percent_decode_cow(raw: &str) -> Cow<'_, str> {
     if !raw.contains('%') && !raw.contains('+') {
         Cow::Borrowed(raw)
     } else {
-        Cow::Owned(galax_common::url_util::percent_decode(raw))
+        Cow::Owned(galax_model::url_util::percent_decode(raw))
     }
 }

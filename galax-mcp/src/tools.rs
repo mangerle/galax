@@ -1,34 +1,6 @@
 //! MCP 工具定义与工具元信息(驱动 tools/call 的 HTTP 转发)。
 
 use http::Method;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-
-/// MCP 工具的输入参数 JSON Schema。
-///
-/// 简化为 `object` 类型 + `properties` + `required`,足以表达 OpenAPI 参数契约。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolInputSchema {
-    /// schema 类型,固定为 "object"。
-    #[serde(rename = "type")]
-    pub schema_type: String,
-    /// 每个参数的属性定义。
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub properties: Map<String, Value>,
-    /// 必填参数名列表。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required: Vec<String>,
-}
-
-impl Default for ToolInputSchema {
-    fn default() -> Self {
-        Self {
-            schema_type: "object".to_string(),
-            properties: Map::new(),
-            required: Vec::new(),
-        }
-    }
-}
 
 /// 参数到 HTTP 请求的位置映射。详见设计文档 §8.3。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,8 +39,6 @@ pub struct McpRouteMetaInfo {
     pub tool_name: String,
     /// 工具描述(summary + description)。
     pub description: String,
-    /// MCP 工具入参契约。
-    pub input_schema: ToolInputSchema,
     /// 映射的 HTTP 方法。
     pub method: Method,
     /// 映射的 HTTP 路径模板(含 `{param}` 占位符)。

@@ -2,41 +2,36 @@ use super::common::*;
 use axum::{
     Json,
     extract::{Extension, Path as AxumPath, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
 };
 use std::sync::Arc;
 
-use crate::service::{ApiResponse, AppState};
+use crate::service::AppState;
 
 /// Local OpenAPI 源等价于服务器任意文件读取，仅允许管理员配置。
-fn reject_local_source_for_user(
+fn ensure_local_source_allowed(
     current: &CurrentUser,
     source: &galax_model::OpenapiLocation,
-) -> Option<Response> {
-    if current.role == galax_model::UserRole::Admin {
-        return None;
-    }
-    if matches!(source, galax_model::OpenapiLocation::Local { .. }) {
-        return Some(error_response(
-            StatusCode::FORBIDDEN,
-            403,
+) -> Result<(), ApiError> {
+    if current.role != galax_model::UserRole::Admin
+        && matches!(source, galax_model::OpenapiLocation::Local { .. })
+    {
+        return Err(ApiError::forbidden(
             "OpenAPI 本地文件源仅管理员可配置(可读取服务器本地文件)",
         ));
     }
-    None
+    Ok(())
 }
 
 /// 获取 MCP 服务列表及其运行期 Tool 数量和健康状况。
-pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let app = state.mcp_app();
-    match app.list().await {
-        Ok(items) => (StatusCode::OK, Json(ApiResponse::success(items))).into_response(),
-        Err(error) => {
-            log::error!("读取 MCP 服务配置失败: {:?}", error);
-            internal_server_error("读取 MCP 服务配置失败")
-        }
-    }
+pub async fn get_mcp_services(
+    State(state): State<Arc<AppState>>,
+) -> impl axum::response::IntoResponse {
+    state
+        .mcp_app()
+        .list()
+        .await
+        .map_err(|e| ApiError::internal("读取 MCP 服务配置失败", e))
+        .and_then(ok_json)
 }
 
 /// 新建 MCP 服务配置，拒绝重复与保留字。
@@ -44,15 +39,10 @@ pub async fn create_mcp_service(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
     Json(payload): Json<galax_model::McpServiceConfig>,
-) -> impl IntoResponse {
-    if let Some(response) = reject_local_source_for_user(&current, &payload.openapi.source) {
-        return response;
-    }
-    let app = state.mcp_app();
-    match app.create(payload).await {
-        Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
-        Err(error) => map_store_err(error),
-    }
+) -> ApiResult<()> {
+    ensure_local_source_allowed(&current, &payload.openapi.source)?;
+    state.mcp_app().create(payload).await?;
+    ok_json(())
 }
 
 /// 更新已有 MCP 服务配置。
@@ -61,35 +51,25 @@ pub async fn update_mcp_service(
     Extension(current): Extension<CurrentUser>,
     AxumPath(service_id): AxumPath<String>,
     Json(payload): Json<galax_model::McpServiceConfig>,
-) -> impl IntoResponse {
-    if let Some(response) = reject_local_source_for_user(&current, &payload.openapi.source) {
-        return response;
-    }
-    let app = state.mcp_app();
-    match app.update(&service_id, payload).await {
-        Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
-        Err(error) => map_store_err(error),
-    }
+) -> ApiResult<()> {
+    ensure_local_source_allowed(&current, &payload.openapi.source)?;
+    state.mcp_app().update(&service_id, payload).await?;
+    ok_json(())
 }
 
 /// 删除 MCP 服务配置。
 pub async fn delete_mcp_service(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
-) -> impl IntoResponse {
-    let app = state.mcp_app();
-    match app.delete(&service_id).await {
-        Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
-        Err(error) => map_store_err(error),
-    }
+) -> ApiResult<()> {
+    state.mcp_app().delete(&service_id).await?;
+    ok_json(())
 }
 
 /// 获取特定 MCP 服务运行时已成功解析加载的工具明细。
 pub async fn get_mcp_service_tools(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
-) -> impl IntoResponse {
-    let app = state.mcp_app();
-    let tools = app.tools(&service_id);
-    (StatusCode::OK, Json(ApiResponse::success(tools))).into_response()
+) -> impl axum::response::IntoResponse {
+    ok_json(state.mcp_app().tools(&service_id))
 }

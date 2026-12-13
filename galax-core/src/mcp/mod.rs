@@ -167,7 +167,10 @@ impl McpProtocolAdapter {
                     *body = None;
                     return;
                 }
-                let resp = data::McpDataPlane::build_upstream_response(state, status, limit);
+                let tool_result =
+                    data::McpDataPlane::build_upstream_tool_result(state, status, limit);
+                let resp =
+                    galax_mcp::JsonRpcResponseRef::new(state.request_id.as_ref(), &tool_result);
                 if state.transport_mode == TransportMode::Sse {
                     if let Some(ref sid) = state.session_id
                         && !gateway.session_registry().push_message(sid, &resp)

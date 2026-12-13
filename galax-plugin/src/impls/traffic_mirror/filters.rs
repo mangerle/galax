@@ -13,7 +13,11 @@ impl GatewayPlugin for TrafficMirrorPlugin {
     }
 
     fn phases(&self) -> PluginPhases {
-        PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
+        if self.mirror_body {
+            PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
+        } else {
+            PluginPhases::REQUEST_FILTER
+        }
     }
 
     fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {

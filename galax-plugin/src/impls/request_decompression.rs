@@ -55,7 +55,11 @@ fn read_bounded<R: Read>(
     max_decompression_ratio: usize,
     stream_err: &'static str,
 ) -> Result<Vec<u8>, DecompressError> {
-    let mut output = Vec::new();
+    let initial_cap = input_len
+        .saturating_mul(2)
+        .min(max_decompressed_size)
+        .min(64 * 1024);
+    let mut output = Vec::with_capacity(initial_cap);
     let mut buf = [0u8; 8192];
     let mut total_read: usize = 0;
     let ratio_limit = input_len.saturating_mul(max_decompression_ratio);
@@ -78,6 +82,51 @@ fn read_bounded<R: Read>(
                 output.extend_from_slice(&buf[..n]);
             }
             Err(_) => return Err(DecompressError::InvalidStream(stream_err)),
+        }
+    }
+}
+
+/// 统一处理解压结果：将解压增量纳入全局 `BodyMemoryBudget` 检查并写回请求体或生成错误短路。
+fn apply_decompressed_result(
+    algo: DecompressAlgo,
+    compressed_len: usize,
+    res: Result<Vec<u8>, DecompressError>,
+    body: &mut Option<Bytes>,
+    budget: &crate::runtime::BodyMemoryBudget,
+) -> PluginAction {
+    match res {
+        Ok(decompressed) => {
+            let extra = decompressed.len().saturating_sub(compressed_len);
+            if extra > 0 && budget.try_reserve(extra).is_none() {
+                log::warn!(
+                    "RequestDecompression: 解压后体积 ({} 字节) 超出全局 Body 内存预算",
+                    decompressed.len()
+                );
+                return PluginAction::reject_with_reason(
+                    503,
+                    "Service Unavailable",
+                    "网关全局请求体内存预算不足，已拒绝解压请求",
+                    "解压后请求体超出全局 BodyMemoryBudget 预算",
+                );
+            }
+            log::debug!(
+                "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
+                algo,
+                compressed_len,
+                decompressed.len()
+            );
+            *body = Some(Bytes::from(decompressed));
+            PluginAction::Continue
+        }
+        Err(err) => {
+            let (status, error_code, err_msg) = err.status_and_code();
+            log::warn!("RequestDecompression: 解压拦截: {}", err_msg);
+            PluginAction::reject_with_reason(
+                status,
+                error_code,
+                err_msg,
+                format!("请求体解压失败: {}", err_msg),
+            )
         }
     }
 }
@@ -316,8 +365,12 @@ impl GatewayPlugin for RequestDecompressionPlugin {
         let max_size = self.max_decompressed_size;
         let max_ratio = self.max_decompression_ratio;
 
+        // 基于实际可能产生的最大输出（压缩体体积 × 膨胀比上限，再截断到 max_size）判定是否卸载，
+        // 避免默认 max_decompressed_size=10MB 导致 50 字节小请求也 100% 强制 Box::pin + spawn_blocking。
+        let effective_max_output = compressed_len.saturating_mul(max_ratio).min(max_size);
+        let budget = self.body_budget.get();
         if compressed_len > DECOMPRESS_OFFLOAD_THRESHOLD
-            || max_size > DECOMPRESS_MAX_SIZE_OFFLOAD_THRESHOLD
+            || effective_max_output > DECOMPRESS_MAX_SIZE_OFFLOAD_THRESHOLD
         {
             return HookOutput::pending(async move {
                 let decompressed_res = tokio::task::spawn_blocking(move || {
@@ -331,54 +384,24 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                         anyhow::Error::new(error),
                     )
                 })?;
-
-                match decompressed_res {
-                    Ok(decompressed) => {
-                        log::debug!(
-                            "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
-                            algo,
-                            compressed_len,
-                            decompressed.len()
-                        );
-                        *body = Some(Bytes::from(decompressed));
-                        Ok(PluginAction::Continue)
-                    }
-                    Err(err) => {
-                        let (status, error_code, err_msg) = err.status_and_code();
-                        log::warn!("RequestDecompression: 解压拦截: {}", err_msg);
-                        Ok(PluginAction::reject_with_reason(
-                            status,
-                            error_code,
-                            err_msg,
-                            format!("请求体解压失败: {}", err_msg),
-                        ))
-                    }
-                }
+                Ok(apply_decompressed_result(
+                    algo,
+                    compressed_len,
+                    decompressed_res,
+                    body,
+                    &budget,
+                ))
             });
         }
 
-        match decompress_bytes(algo, &compressed_bytes, max_size, max_ratio) {
-            Ok(decompressed) => {
-                log::debug!(
-                    "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
-                    algo,
-                    compressed_len,
-                    decompressed.len()
-                );
-                *body = Some(Bytes::from(decompressed));
-                HookOutput::Ready(Ok(PluginAction::Continue))
-            }
-            Err(err) => {
-                let (status, error_code, err_msg) = err.status_and_code();
-                log::warn!("RequestDecompression: 解压拦截: {}", err_msg);
-                HookOutput::Ready(Ok(PluginAction::reject_with_reason(
-                    status,
-                    error_code,
-                    err_msg,
-                    format!("请求体解压失败: {}", err_msg),
-                )))
-            }
-        }
+        let res = decompress_bytes(algo, &compressed_bytes, max_size, max_ratio);
+        HookOutput::Ready(Ok(apply_decompressed_result(
+            algo,
+            compressed_len,
+            res,
+            body,
+            &budget,
+        )))
     }
 }
 
@@ -457,9 +480,7 @@ mod tests {
         };
         let plugin = RequestDecompressionPlugin::new(config).unwrap();
 
-        let (_client, server) = tokio::io::duplex(1024);
-        let stream: pingora::protocols::Stream = Box::new(server);
-        let mut session = Session::new_h1(stream);
+        let mut session = crate::impls::test_support::mock_empty_session();
         let mut ctx = PluginCtx::default();
         ctx.set_state(RequestDecompressState {
             algo: DecompressAlgo::Gzip,

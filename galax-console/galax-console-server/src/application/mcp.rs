@@ -3,20 +3,16 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
-use galax_model::{McpServiceConfig, OpenapiConfig, validate_mcp_entity};
+use galax_model::{McpServiceConfig, validate_mcp_entity};
 use galax_runtime_api::RuntimeReadModel;
 
 use super::load_config_snapshot;
 
-/// MCP 服务展示数据。
+/// MCP 服务展示数据（通过 `#[serde(flatten)]` 复用领域模型字段，消除重复定义）。
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct McpServiceSummary {
-    pub(crate) id: String,
-    pub(crate) enabled: bool,
-    pub(crate) description: Option<String>,
-    pub(crate) base_path: Option<String>,
-    pub(crate) openapi: OpenapiConfig,
-    pub(crate) upstream: Option<String>,
+    #[serde(flatten)]
+    pub(crate) config: McpServiceConfig,
     pub(crate) tool_count: usize,
     pub(crate) healthy: bool,
     pub(crate) error_msg: Option<String>,
@@ -59,12 +55,7 @@ impl McpApplication {
                         (0, false, Some("未就绪或解析规范文件失败".to_string()))
                     };
                 McpServiceSummary {
-                    id: service.id.clone(),
-                    enabled: service.enabled,
-                    description: service.description.clone(),
-                    base_path: service.base_path.clone(),
-                    openapi: service.openapi.clone(),
-                    upstream: service.upstream.clone(),
+                    config: service.clone(),
                     tool_count,
                     healthy,
                     error_msg,
@@ -148,12 +139,12 @@ impl McpApplication {
             .get(service_id)
             .map(|runtime| {
                 runtime
-                    .meta_map()
-                    .values()
+                    .protocol_tools
+                    .iter()
                     .map(|tool| McpToolSummary {
-                        name: tool.tool_name.clone(),
-                        description: tool.description.clone(),
-                        input_schema: serde_json::to_value(&tool.input_schema).unwrap_or_default(),
+                        name: tool.name.to_string(),
+                        description: tool.description.as_deref().unwrap_or_default().to_string(),
+                        input_schema: serde_json::Value::Object((*tool.input_schema).clone()),
                     })
                     .collect()
             })

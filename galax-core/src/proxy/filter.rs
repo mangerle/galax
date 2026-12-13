@@ -13,7 +13,7 @@ use super::path::rewrite_path;
 use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::engine::{LifecycleState, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
-use galax_common::url_util::{contains_encoded_path_traversal, is_clean_path, normalize_path};
+use galax_model::url_util::{contains_encoded_path_traversal, is_clean_path, normalize_path};
 
 /// 统一记录一次成功写出的网关短路响应。
 ///

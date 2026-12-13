@@ -41,10 +41,11 @@ paths:
     assert_eq!(tools[0].route_meta.uri, "/pet/{petId}");
     assert!(
         tools[0]
-            .route_meta
+            .protocol_tool
             .input_schema
-            .required
-            .contains(&"petId".to_string())
+            .get("required")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("petId")))
     );
 }
 
@@ -224,11 +225,11 @@ paths:
           description: ok
 "#;
     let tools = parse_openapi(spec, &[], &[]).expect("解析应成功");
-    let schema = &tools[0].route_meta.input_schema;
+    let schema = &tools[0].protocol_tool.input_schema;
     assert!(
         schema
-            .properties
-            .get("body")
+            .get("properties")
+            .and_then(|v| v.get("body"))
             .and_then(|v| v.get("x-gateway-raw-body"))
             .is_none(),
         "inputSchema 不得包含内部扩展键 x-gateway-raw-body"

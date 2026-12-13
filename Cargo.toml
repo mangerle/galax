@@ -10,7 +10,6 @@ members = [
     "galax-plugin-api",
     "galax-config",
     "galax-runtime-api",
-    "galax-common",
     "galax-model",
     "galax-lb",
     "galax-mcp",

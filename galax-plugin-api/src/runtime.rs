@@ -13,9 +13,22 @@ pub struct BodyMemoryBudget {
     inner: Arc<BodyMemoryBudgetInner>,
 }
 
+#[repr(align(64))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+impl std::ops::Deref for PaddedAtomicUsize {
+    type Target = AtomicUsize;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 struct BodyMemoryBudgetInner {
-    limit: AtomicUsize,
-    used: AtomicUsize,
+    /// 只读为主的上限与高频写 `used` 分别独占 64 字节缓存行，避免多核伪共享。
+    limit: PaddedAtomicUsize,
+    used: PaddedAtomicUsize,
 }
 
 impl Default for BodyMemoryBudget {
@@ -38,8 +51,8 @@ impl BodyMemoryBudget {
     pub fn new(bytes: usize) -> Self {
         Self {
             inner: Arc::new(BodyMemoryBudgetInner {
-                limit: AtomicUsize::new(bytes.max(1024)),
-                used: AtomicUsize::new(0),
+                limit: PaddedAtomicUsize(AtomicUsize::new(bytes.max(1024))),
+                used: PaddedAtomicUsize(AtomicUsize::new(0)),
             }),
         }
     }
@@ -164,22 +177,7 @@ impl BodyMemoryReservation {
 
 impl Drop for BodyMemoryReservation {
     fn drop(&mut self) {
-        if self.bytes == 0 {
-            return;
-        }
-        let mut current = self.budget.inner.used.load(Ordering::Relaxed);
-        loop {
-            let next = current.saturating_sub(self.bytes);
-            match self.budget.inner.used.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
+        self.clear();
     }
 }
 

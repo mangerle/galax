@@ -130,11 +130,9 @@ impl McpControlPlane {
                     // 仅当确实空闲(15s 内无业务事件)才发保活帧:事件频繁流动时连接
                     // 本就活跃,空刷 :ping 是浪费(旧实现无脑每 15s 写一帧)。
                     if elapsed >= ping_interval {
-                        // 保活使用 SSE 标准注释帧 (: ping\r\n\r\n),避免触发客户端
-                        // onmessage 造成 JSON 解析报错
-                        let ping = SseEvent::new_comment(&session_id, "ping");
+                        // 保活使用静态零分配 SSE 注释帧 (: ping\r\n\r\n)
                         if session
-                            .write_response_body(Some(Bytes::from(ping.to_bytes())), false)
+                            .write_response_body(Some(Bytes::from_static(b": ping\r\n\r\n")), false)
                             .await
                             .is_err()
                         {

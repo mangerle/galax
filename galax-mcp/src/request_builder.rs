@@ -7,7 +7,7 @@
 use crate::McpCtx;
 use crate::tools::{McpRouteMetaInfo, ParamLocation};
 use bytes::Bytes;
-use galax_common::url_util::percent_decode_preserving_plus;
+use galax_model::url_util::percent_decode_preserving_plus;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -45,7 +45,7 @@ impl RequestBuilder {
         let mut path = tool.uri.clone();
         let mut query = String::new();
         let mut headers: Vec<(String, String)> = tool.headers.clone();
-        let mut body_map: serde_json::Map<String, Value> = serde_json::Map::new();
+        let mut body_fields: Vec<(&str, &Value)> = Vec::new();
 
         for pm in &tool.params_mapping {
             let Some(val) = arguments.get(&pm.name) else {
@@ -92,33 +92,49 @@ impl RequestBuilder {
                     }
                 }
                 ParamLocation::Body => {
-                    body_map.insert(pm.name.clone(), val.clone());
+                    body_fields.push((pm.name.as_str(), val));
                 }
             }
         }
 
-        // 请求体:存在 Body 位参数即组装 JSON 请求体(不限方法——真实世界的 OpenAPI
-        // 如 Elasticsearch 风格存在 GET 带 body 的场景,静默丢弃会导致上游收到残缺请求);
-        // 无 Body 位参数时置空。
-        if body_map.is_empty() {
+        // 请求体:存在 Body 位参数即组装 JSON 请求体（借用流式序列化，零 Value 深拷贝）
+        if body_fields.is_empty() {
             mcp_ctx.rewritten_body = Some(Bytes::new());
             mcp_ctx.new_body_len = Some(0);
         } else {
-            // 原始请求体解包:仅当参数显式声明 x-gateway-raw-body 时才把其值整体作为
-            // 请求体;普通名为 "body" 的真实字段仍按 {"body": ...} 组装,不再误解包。
-            let raw_body = tool
+            let raw_body_val = tool
                 .params_mapping
                 .iter()
-                .find(|pm| pm.location == ParamLocation::Body && pm.raw_body);
-            let body_value = match raw_body {
-                Some(pm) => body_map.remove(&pm.name).unwrap_or(Value::Object(body_map)),
-                None => Value::Object(body_map),
-            };
-            let body_bytes = serde_json::to_vec(&body_value).map_err(|source| {
-                RequestBuildError::SerializeBody {
-                    tool: tool.tool_name.clone(),
-                    source,
+                .find(|pm| pm.location == ParamLocation::Body && pm.raw_body)
+                .and_then(|pm| {
+                    body_fields
+                        .iter()
+                        .find(|(k, _)| *k == pm.name.as_str())
+                        .map(|(_, v)| *v)
+                });
+            let body_bytes = match raw_body_val {
+                Some(v) => serde_json::to_vec(v),
+                None => {
+                    struct BorrowedJsonObject<'a>(&'a [(&'a str, &'a Value)]);
+                    impl serde::Serialize for BorrowedJsonObject<'_> {
+                        fn serialize<S: serde::Serializer>(
+                            &self,
+                            serializer: S,
+                        ) -> Result<S::Ok, S::Error> {
+                            use serde::ser::SerializeMap;
+                            let mut map = serializer.serialize_map(Some(self.0.len()))?;
+                            for (k, v) in self.0 {
+                                map.serialize_entry(k, v)?;
+                            }
+                            map.end()
+                        }
+                    }
+                    serde_json::to_vec(&BorrowedJsonObject(&body_fields))
                 }
+            }
+            .map_err(|source| RequestBuildError::SerializeBody {
+                tool: tool.tool_name.clone(),
+                source,
             })?;
             let bytes = Bytes::from(body_bytes);
             mcp_ctx.new_body_len = Some(bytes.len());
@@ -217,14 +233,13 @@ fn percent_encode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{ParamLocation, ParamMapping, ToolInputSchema};
+    use crate::tools::{ParamLocation, ParamMapping};
     use http::Method;
 
     fn meta(method: Method, uri: &str, mapping: Vec<ParamMapping>) -> McpRouteMetaInfo {
         McpRouteMetaInfo {
             tool_name: "t".to_string(),
             description: String::new(),
-            input_schema: ToolInputSchema::default(),
             method,
             uri: uri.to_string(),
             params_mapping: mapping,
@@ -389,7 +404,6 @@ mod tests {
         let tool = McpRouteMetaInfo {
             tool_name: "t".to_string(),
             description: String::new(),
-            input_schema: ToolInputSchema::default(),
             method: Method::GET,
             uri: "/pets".to_string(),
             params_mapping: vec![pm("X-Dynamic-Key", ParamLocation::Header)],

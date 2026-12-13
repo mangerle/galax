@@ -23,7 +23,8 @@ pub use budget::{McpMemoryBudget, McpMemoryReservation};
 pub use dispatcher::{DispatchOutcome, MethodDispatcher};
 pub use gateway::{McpGatewaySnapshot, McpUpstreamConfig, McpUpstreamTarget, parse_mcp_upstream};
 pub use jsonrpc::{
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, LATEST_PROTOCOL_VERSION, RequestId,
+    JsonRpcError, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseRef, LATEST_PROTOCOL_VERSION,
+    RequestId,
 };
 pub use openapi::{
     ParsedToolPair, PrefetchedOpenapi, build_registry, fetch_remote_openapi, parse_openapi,
@@ -34,9 +35,10 @@ pub use protocol::{
 };
 pub use request_builder::{RequestBuildError, RequestBuilder};
 pub use response_builder::ResponseBuilder;
+pub use rmcp::model::CallToolResult;
 pub use service::{McpRegistry, McpServiceRuntime};
-pub use session::{MAX_SSE_SESSIONS, SessionRegistry, SseEvent};
-pub use tools::{McpRouteMetaInfo, ParamLocation, ParamMapping, ToolInputSchema};
+pub use session::{MAX_SSE_SESSIONS, SessionRegistry, SseEvent, SseReceiver};
+pub use tools::{McpRouteMetaInfo, ParamLocation, ParamMapping};
 
 use bytes::Bytes;
 use http::Method;

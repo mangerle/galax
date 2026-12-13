@@ -245,7 +245,6 @@ mod tests {
                 route_meta: McpRouteMetaInfo {
                     tool_name: (*name).to_string(),
                     description: "desc".to_string(),
-                    input_schema: Default::default(),
                     method: http::Method::GET,
                     uri: "/t".to_string(),
                     params_mapping: vec![],

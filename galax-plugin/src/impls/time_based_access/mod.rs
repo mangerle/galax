@@ -8,6 +8,7 @@ use pingora::proxy::Session;
 use serde::Deserialize;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn default_timezone() -> String {
     "Asia/Shanghai".to_string()
@@ -225,6 +226,9 @@ pub struct TimeBasedAccessPlugin {
     tz: Tz,
     reject_status: u16,
     reject_body: bytes::Bytes,
+    /// 秒级决策原子缓存：编码为 `(unix_secs << 1) | (allowed as u64)`，0 表示未初始化。
+    /// 所有时间规则精度均为秒级，200k QPS 下将 `chrono_tz` 时区查表与规则遍历降频为 1 次/秒。
+    cached_decision: AtomicU64,
 }
 
 impl TimeBasedAccessPlugin {
@@ -343,6 +347,7 @@ impl TimeBasedAccessPlugin {
             tz,
             reject_status: config.reject_status,
             reject_body,
+            cached_decision: AtomicU64::new(0),
         })
     }
 
@@ -381,11 +386,27 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready({
-            let now_in_tz = Utc::now().with_timezone(&self.tz);
+            let now_utc = Utc::now();
+            let unix_secs = now_utc.timestamp();
+            let allowed = if unix_secs > 0 {
+                let sec_u64 = unix_secs as u64;
+                let cached = self.cached_decision.load(Ordering::Relaxed);
+                if cached != 0 && (cached >> 1) == sec_u64 {
+                    (cached & 1) == 1
+                } else {
+                    let allowed = self.is_allowed(now_utc.with_timezone(&self.tz));
+                    self.cached_decision
+                        .store((sec_u64 << 1) | u64::from(allowed), Ordering::Relaxed);
+                    allowed
+                }
+            } else {
+                self.is_allowed(now_utc.with_timezone(&self.tz))
+            };
 
-            if self.is_allowed(now_in_tz) {
+            if allowed {
                 Ok(PluginAction::Continue)
             } else {
+                let now_in_tz = now_utc.with_timezone(&self.tz);
                 log::debug!(
                     "TimeBasedAccess: 当前时间 [{}] 不满足访问策略 ({:?})，拦截请求",
                     now_in_tz.to_rfc3339(),

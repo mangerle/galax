@@ -57,7 +57,7 @@ impl GrpcGovernancePlugin {
             let message = headers
                 .get("grpc-message")
                 .and_then(|v| v.to_str().ok())
-                .map(galax_common::url_util::percent_decode);
+                .map(galax_model::url_util::percent_decode);
             ctx.grpc_status = Some(GrpcStatusState {
                 status: code,
                 message,

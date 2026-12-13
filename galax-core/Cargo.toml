@@ -19,7 +19,6 @@ log = { workspace = true }
 tracing = { workspace = true }
 arc-swap = { workspace = true }
 galax-router = { path = "../galax-router" }
-galax-common = { path = "../galax-common" }
 galax-config = { path = "../galax-config" }
 galax-plugin = { path = "../galax-plugin" }
 galax-runtime-api = { path = "../galax-runtime-api" }

@@ -55,7 +55,7 @@ fn redact_query(query: &str) -> String {
             redacted.push('&');
         }
         let (raw_key, _) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded_key = galax_common::url_util::percent_decode(raw_key);
+        let decoded_key = galax_model::url_util::percent_decode(raw_key);
         if SENSITIVE_QUERY_KEYS
             .iter()
             .any(|sensitive| decoded_key.trim().eq_ignore_ascii_case(sensitive))

@@ -88,6 +88,7 @@ fn test_build_template_rejects_zero_window() {
 /// 攻击者保持活跃 key 即可让每次请求触发全表遍历与日志刷屏(二次 DoS)。
 #[test]
 fn test_evict_idle_rate_limited() {
+    let base = Instant::now();
     let plugin = RateLimitPlugin {
         runtime: RateLimitRuntimeConfig {
             template: Arc::new(TokenBucketLimiter::new(10, 1.0)),
@@ -95,20 +96,22 @@ fn test_evict_idle_rate_limited() {
             rejected_status: 429,
             rejected_message: bytes::Bytes::from_static(b"x"),
         },
+        shared_limiter: None,
+        created_at: base,
         entries: DashMap::new(),
+        ip_entries: DashMap::new(),
         entry_count: AtomicUsize::new(0),
         last_evict: parking_lot::Mutex::new(None),
     };
-    let base = Instant::now();
     let now = base + Duration::from_secs(1000);
-    let idle_ts = base; // 相当于 now - 1000s，安全超期且避免开机时间不足触发 Instant 减法下溢
+    let idle_ms = 0u64; // 相当于 now - 1000s，安全超期
 
     // 第一次触发:移除超时条目
     plugin.entries.insert(
         "a".to_string(),
         Entry {
             limiter: plugin.runtime.template.new_instance(),
-            last_access: idle_ts,
+            last_access_ms: AtomicU64::new(idle_ms),
         },
     );
     plugin.entry_count.store(1, Ordering::Relaxed);
@@ -120,7 +123,7 @@ fn test_evict_idle_rate_limited() {
         "b".to_string(),
         Entry {
             limiter: plugin.runtime.template.new_instance(),
-            last_access: idle_ts,
+            last_access_ms: AtomicU64::new(idle_ms),
         },
     );
     plugin.evict_idle(now + Duration::from_millis(100));

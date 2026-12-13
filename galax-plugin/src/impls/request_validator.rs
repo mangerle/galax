@@ -14,10 +14,6 @@ fn default_400() -> u16 {
     400
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_body_limit() -> usize {
     4 * 1024 * 1024 // 默认 4MB
 }
@@ -35,7 +31,7 @@ pub struct RequestValidatorConfig {
     #[serde(default = "default_400")]
     pub reject_status: u16,
     /// 是否在响应体中返回详细的校验错误信息，默认 true
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::impls::default_true")]
     pub verbose_error: bool,
     /// 请求体最大处理大小（字节），超过则拒绝请求，默认 4MB
     #[serde(default = "default_body_limit")]
@@ -381,9 +377,7 @@ mod tests {
         let config: RequestValidatorConfig = serde_json::from_value(json).unwrap();
         let plugin = RequestValidatorPlugin::new(config).unwrap();
 
-        let (_client, server) = tokio::io::duplex(1024);
-        let stream: pingora::protocols::Stream = Box::new(server);
-        let mut session = Session::new_h1(stream);
+        let mut session = crate::impls::test_support::mock_empty_session();
         let mut ctx = PluginCtx::default();
         ctx.set_state(ValidatorState {
             collector: BodyBufferCollector::new(1024),

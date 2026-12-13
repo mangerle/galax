@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use pingora_load_balancing::Backend;
@@ -14,6 +14,25 @@ use super::ServiceLoadBalancer;
 
 pub(super) const PASSIVE_FAILURE_THRESHOLD: u32 = 5;
 const PASSIVE_EJECT_DURATION: Duration = Duration::from_secs(15);
+
+/// 返回进程单调基准时间点（毫秒级原子门控用，避免每请求持锁比较 `Instant`）。
+fn monotonic_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// 将 `Instant` 转为相对基准时间点的正毫秒数（最小为 1，保留 0 表示“无到期任务”）。
+#[inline]
+fn instant_to_epoch_ms(ts: Instant) -> u64 {
+    let base = monotonic_epoch();
+    let ms = ts.saturating_duration_since(base).as_millis();
+    u64::try_from(ms).unwrap_or(u64::MAX).max(1)
+}
+
+#[inline]
+fn monotonic_now_ms() -> u64 {
+    instant_to_epoch_ms(Instant::now())
+}
 
 #[derive(Default)]
 pub(super) struct PassiveOutlierState {
@@ -100,13 +119,48 @@ impl ServiceLoadBalancer {
         results.into_iter().any(|c| c)
     }
 
+    /// 在持有 `passive_states` 锁的前提下同步更新无锁快路径门控（追踪节点快照与最早到期毫秒）。
+    pub(super) fn sync_passive_fast_gate(&self, states: &HashMap<String, PassiveOutlierState>) {
+        if states.is_empty() {
+            self.passive_tracked_ids.store(Arc::new(Box::new([])));
+            self.next_passive_expiry_ms.store(0, Ordering::Release);
+            self.has_passive_outliers.store(false, Ordering::Release);
+            return;
+        }
+        let ids: Box<[Box<str>]> = states.keys().map(|id| id.as_str().into()).collect();
+        let next_expiry = states
+            .values()
+            .filter_map(|st| st.ejected_until)
+            .min()
+            .map(instant_to_epoch_ms)
+            .unwrap_or(0);
+        self.passive_tracked_ids.store(Arc::new(ids));
+        self.next_passive_expiry_ms
+            .store(next_expiry, Ordering::Release);
+        self.has_passive_outliers.store(true, Ordering::Release);
+    }
+
     /// 记录一次上游请求的被动健康检查结果（Outlier Detection）。
     ///
-    /// 成功路径在无被动摘除记录时仅执行 1 次 Relaxed 原子读，零锁开销；
-    /// 连续失败达到阈值时将节点短暂摘除（受全灭 Fail-Open 保护，不会摘除最后一个可用节点）。
+    /// # 设计原理（Why）
+    /// 1. 正常无异常时仅执行 1 次 Relaxed 原子读，零锁零时钟；
+    /// 2. 即使个别节点处于失败计数或 15 秒摘除期，健康节点的成功请求也仅读取无锁的
+    ///    `next_passive_expiry_ms` 与极短 `passive_tracked_ids` 快照即可直接返回，
+    ///    彻底消除“单节点偶发 5xx 导致全服务 200k QPS 撞进全局 Mutex”的锁雪崩；
+    /// 3. 仅在失败、异常节点首次恢复或摘除冷却期满瞬间进入 `passive_states` 慢路径。
     pub fn record_passive_outcome(&self, instance_id: &str, success: bool) {
-        if success && !self.has_passive_outliers.load(Ordering::Relaxed) {
-            return;
+        if success {
+            if !self.has_passive_outliers.load(Ordering::Relaxed) {
+                return;
+            }
+            let next_expiry = self.next_passive_expiry_ms.load(Ordering::Acquire);
+            let expiry_due = next_expiry != 0 && monotonic_now_ms() >= next_expiry;
+            if !expiry_due {
+                let tracked = self.passive_tracked_ids.load();
+                if !tracked.iter().any(|id| id.as_ref() == instance_id) {
+                    return;
+                }
+            }
         }
 
         let now = Instant::now();
@@ -129,9 +183,6 @@ impl ServiceLoadBalancer {
                     }
                     st.consecutive_failures > 0 || st.ejected_until.is_some()
                 });
-                if states.is_empty() {
-                    self.has_passive_outliers.store(false, Ordering::Release);
-                }
             } else {
                 {
                     let entry = states.entry(instance_id.to_string()).or_default();
@@ -158,8 +209,8 @@ impl ServiceLoadBalancer {
                     }
                     id == instance_id || st.consecutive_failures > 0 || st.ejected_until.is_some()
                 });
-                self.has_passive_outliers.store(true, Ordering::Release);
             }
+            self.sync_passive_fast_gate(&states);
         }
 
         if need_rebuild {
@@ -167,8 +218,11 @@ impl ServiceLoadBalancer {
             let latest = self.all_nodes.load();
             let policy = self.compiled.load().policy;
             let healthy_nodes = self.filter_healthy_nodes(&latest);
-            self.compiled
-                .store(Arc::new(CompiledBackendSet::compile(healthy_nodes, policy)));
+            self.compiled.store(Arc::new(CompiledBackendSet::compile(
+                healthy_nodes.clone(),
+                policy,
+            )));
+            self.refresh_policy_views(&healthy_nodes);
         }
     }
 
@@ -185,8 +239,8 @@ impl ServiceLoadBalancer {
             states.retain(|_, st| {
                 st.consecutive_failures > 0 || st.ejected_until.is_some_and(|t| t > now)
             });
+            self.sync_passive_fast_gate(&states);
             if states.is_empty() {
-                self.has_passive_outliers.store(false, Ordering::Release);
                 HashSet::new()
             } else {
                 let mut ejected = HashSet::with_capacity(states.len());

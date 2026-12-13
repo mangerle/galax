@@ -67,6 +67,31 @@ pub use traffic_routing::TrafficRoutingPlugin;
 pub use transform_ops::TransformOp;
 pub use waf_lite::WafLitePlugin;
 
+/// 安全向下游请求注入身份/属性头：先循环移除客户端可能伪造的同名头，再校验并写入新值。
+///
+/// 收敛 `ApiKey`、`BasicAuth`、`Jwt` 等认证插件重复的防伪造头注入逻辑。
+pub(super) fn inject_header_safely(
+    session: &mut pingora::proxy::Session,
+    header_name: &http::header::HeaderName,
+    value: &str,
+    plugin_name: &str,
+) {
+    let req = session.req_header_mut();
+    while req.remove_header(header_name).is_some() {}
+    match http::HeaderValue::from_str(value) {
+        Ok(hv) => {
+            let _ = req.insert_header(header_name.clone(), hv);
+        }
+        Err(e) => {
+            log::warn!(
+                "{plugin_name} 注入头 [{}] 失败(值含非法字符): {:?}",
+                header_name,
+                e
+            );
+        }
+    }
+}
+
 /// 用新的 query 串重建 URI(保留原 scheme/authority/path;query 为空时去掉 '?')。
 /// 重建失败(理论不可达:原 URI 合法)返回 None,调用方保持原 URI。
 ///
@@ -105,7 +130,7 @@ pub(super) fn strip_query_keys(query: &str, names: &[String]) -> Option<String> 
     let mut removed_any = false;
     for pair in query.split('&') {
         let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-        let decoded = galax_common::url_util::percent_decode(key);
+        let decoded = galax_model::url_util::percent_decode(key);
         if names.contains(&decoded) {
             removed_any = true;
         } else if !pair.is_empty() {
@@ -116,5 +141,33 @@ pub(super) fn strip_query_keys(query: &str, names: &[String]) -> Option<String> 
         Some(kept.join("&"))
     } else {
         None
+    }
+}
+
+/// 插件单元测试共用脚手架（收敛各插件测试中重复的 `tokio::io::duplex` + `Session::new_h1` 样板）。
+#[cfg(test)]
+pub(crate) mod test_support {
+    use pingora::proxy::Session;
+    use tokio::io::AsyncWriteExt;
+
+    /// 构造仅挂载内存双工流、尚未读取请求头的空 `Session`（供仅测 body/response 切面的单测复用）。
+    pub(crate) fn mock_empty_session() -> Session {
+        let (_client, server) = tokio::io::duplex(1024);
+        Session::new_h1(Box::new(server))
+    }
+
+    /// 使用原始 HTTP/1.1 报文快速构造已完成请求头解析的 `Session`。
+    pub(crate) async fn mock_session(raw_http: &[u8]) -> Session {
+        let (mut client, server) = tokio::io::duplex(raw_http.len().max(1024));
+        client
+            .write_all(raw_http)
+            .await
+            .expect("写入测试 HTTP 请求失败");
+        let mut session = Session::new_h1(Box::new(server));
+        session
+            .read_request()
+            .await
+            .expect("解析测试 HTTP 请求头失败");
+        session
     }
 }

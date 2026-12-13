@@ -102,13 +102,24 @@ fn local_revision_is_stale(local_revision: u64, current: u64, pending_dirty: Cha
         && (local_revision < current || (local_revision == current && pending_dirty.is_empty()))
 }
 
+/// 判断当前有效变更维度是否需要预取远程 OpenAPI。
+///
+/// 当仅 `SERVICES` 变更且当前未启用任何 MCP 服务时跳过远程预取，避免无 MCP 场景下的无效网络开销。
+fn should_prefetch_mcp(config: &RuntimeConfig, effective_mask: ChangeMask) -> bool {
+    if effective_mask.contains(ChangeMask::FULL_RELOAD) || effective_mask.contains(ChangeMask::MCP)
+    {
+        return true;
+    }
+    effective_mask.contains(ChangeMask::SERVICES)
+        && config.mcp_services.iter().any(|svc| svc.enabled)
+}
+
 /// 按当前有效变更维度决定是否预取远程 OpenAPI。
 async fn prefetch_for_effective_mask(
     config: &Arc<RuntimeConfig>,
     effective_mask: ChangeMask,
 ) -> (bool, PrefetchedOpenapi) {
-    let prefetch_mcp = effective_mask.contains(ChangeMask::FULL_RELOAD)
-        || effective_mask.intersects(ChangeMask::MCP | ChangeMask::SERVICES);
+    let prefetch_mcp = should_prefetch_mcp(config, effective_mask);
     let prefetched = if prefetch_mcp {
         galax_mcp::openapi::prefetch_openapi(config).await
     } else {
@@ -328,10 +339,8 @@ impl Gateway {
             self.advance_applied_local_revision(local_revision, self.applied_local_revision());
             return None;
         }
-        let is_full_reload = effective_mask.contains(ChangeMask::FULL_RELOAD);
-        let need_mcp =
-            is_full_reload || effective_mask.intersects(ChangeMask::MCP | ChangeMask::SERVICES);
-        if need_mcp && !prefetch_mcp {
+        let need_prefetch = should_prefetch_mcp(&config, effective_mask);
+        if need_prefetch && !prefetch_mcp {
             *self.control.pending_dirty_mask.lock() |= effective_mask;
             log::warn!("配置事件等待应用期间新增 MCP 变更维度，已延后到下一轮重新预取 OpenAPI");
             return None;
@@ -352,7 +361,7 @@ impl Gateway {
     /// 在锁外完成增量快照编译，再执行带版本保护的提交。
     async fn compile_and_commit_event(
         &self,
-        event: IncrementalEvent,
+        mut event: IncrementalEvent,
     ) -> Option<CommittedIncrementalEvent> {
         let request = IncrementalCompileRequest {
             config: event.config.clone(),
@@ -363,8 +372,9 @@ impl Gateway {
             need_mcp: event.need_mcp,
             global_plugins_unchanged: event.global_plugins_unchanged,
         };
+        let prefetched = std::mem::take(&mut event.prefetched);
         let new_state = match self
-            .compile_incremental_state(request, Arc::new(event.prefetched.clone()))
+            .compile_incremental_state(request, Arc::new(prefetched))
             .await
         {
             Ok(state) => state,

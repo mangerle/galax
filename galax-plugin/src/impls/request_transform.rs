@@ -267,9 +267,7 @@ mod tests {
         };
         let plugin = RequestTransformPlugin::new(config).unwrap();
 
-        let (_client, server) = tokio::io::duplex(1024);
-        let stream: pingora::protocols::Stream = Box::new(server);
-        let mut session = Session::new_h1(stream);
+        let mut session = crate::impls::test_support::mock_empty_session();
         let mut ctx = PluginCtx::default();
         ctx.set_state(RequestTransformState {
             collector: BodyBufferCollector::new(20),

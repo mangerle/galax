@@ -99,8 +99,11 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            let now = Instant::now();
             let view = self.view.load();
+            if view.state == BreakerState::Closed {
+                return Ok(PluginAction::Continue);
+            }
+            let now = Instant::now();
             let (allow, is_probe, probe_started_at) = match view.fast_decision(now) {
                 Some(allow) => (allow, false, None),
                 None => {
@@ -160,6 +163,14 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             .upstream_start
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
+        // 数学不动点快路径：Closed 且滑动窗口已满且无任何失败/慢调用时，正常快成功响应
+        // 不改变窗口状态，直接免全局锁返回，将 200k QPS 正常流量锁竞争降为零。
+        if !is_failure {
+            let view = self.view.load();
+            if view.window_clean && duration_ms < view.slow_call_duration_ms {
+                return Ok(());
+            }
+        }
         let probe_snapshot = ctx
             .get_state::<BreakerProbeState>()
             .and_then(|s| s.started_at);

@@ -222,7 +222,7 @@ fn handle_tools_call(
             );
         }
     };
-    let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+    let arguments = params.get("arguments").unwrap_or(&Value::Null);
 
     // 查找工具:单服务入口限定服务;聚合入口按 {service}_{tool} 前缀反查
     let (service, tool) = match mcp_ctx.service_name.as_deref() {
@@ -285,7 +285,7 @@ fn handle_tools_call(
         }
     }
 
-    if let Err(error) = crate::request_builder::RequestBuilder::build(mcp_ctx, tool, &arguments) {
+    if let Err(error) = crate::request_builder::RequestBuilder::build(mcp_ctx, tool, arguments) {
         let (code, message) = match error {
             crate::request_builder::RequestBuildError::InvalidPathParameter { .. } => {
                 (error_code::INVALID_PARAMS, format!("工具参数非法: {error}"))

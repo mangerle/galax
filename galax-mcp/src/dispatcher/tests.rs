@@ -8,7 +8,6 @@ fn make_registry() -> McpRegistry {
     let meta = McpRouteMetaInfo {
         tool_name: "getPetById".to_string(),
         description: "查询宠物".to_string(),
-        input_schema: crate::tools::ToolInputSchema::default(),
         method: http::Method::GET,
         uri: "/pet/{petId}".to_string(),
         params_mapping: vec![crate::tools::ParamMapping {
@@ -114,7 +113,6 @@ fn dispatch_tools_list_pagination() {
                 route_meta: McpRouteMetaInfo {
                     tool_name: name,
                     description: "desc".to_string(),
-                    input_schema: crate::tools::ToolInputSchema::default(),
                     method: http::Method::GET,
                     uri: "/t".to_string(),
                     params_mapping: vec![],

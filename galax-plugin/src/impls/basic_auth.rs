@@ -1,16 +1,18 @@
 use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+    ShortCircuitHeaders,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use http::HeaderValue;
+use bytes::Bytes;
 use http::header::{AUTHORIZATION, HeaderName, WWW_AUTHENTICATE};
 use pingora::proxy::Session;
 use serde::Deserialize;
+use sha2::Digest;
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 fn default_realm() -> String {
     "Galax Realm".to_string()
@@ -42,9 +44,11 @@ pub struct BasicAuthConfig {
 }
 
 pub struct BasicAuthPlugin {
-    /// Map of username -> (password, client_id)
-    user_map: HashMap<String, (String, Option<String>)>,
-    www_authenticate_value: String,
+    /// Map of username -> (预计算密码 SHA-256 摘要, client_id)
+    user_map: HashMap<String, ([u8; 32], Option<String>)>,
+    /// 预构建 401 短路响应体与 WWW-Authenticate 响应头（热路径零分配）
+    reject_body: Bytes,
+    reject_headers: ShortCircuitHeaders,
     inject_user_header: Option<HeaderName>,
     inject_client_header: Option<HeaderName>,
     hide_credentials: bool,
@@ -93,14 +97,22 @@ impl BasicAuthPlugin {
 
         let mut user_map = HashMap::with_capacity(config.users.len());
         for user in config.users {
-            // 用户名 trim 后作为映射键（密码长度、realm、注入头等已在 validate_config_fields 完成校验）
+            // 构造期预计算静态密码 SHA-256 摘要，请求热路径仅对客户端输入做 1 次 SHA-256
+            let pass_hash: [u8; 32] = sha2::Sha256::digest(user.password.as_bytes()).into();
             user_map.insert(
                 user.username.trim().to_string(),
-                (user.password, user.client_id),
+                (pass_hash, user.client_id),
             );
         }
 
         let www_authenticate_value = format!("Basic realm=\"{}\"", config.realm);
+        let reject_headers: ShortCircuitHeaders = vec![(
+            WWW_AUTHENTICATE.as_str().to_string(),
+            www_authenticate_value,
+        )]
+        .into();
+        let reject_body =
+            PluginAction::reject_json_bytes("UNAUTHORIZED", "Basic Authentication Required");
 
         let inject_user_header = if let Some(ref h_name) = config.inject_user_header {
             let hn = HeaderName::from_str(h_name)
@@ -120,7 +132,8 @@ impl BasicAuthPlugin {
 
         Ok(Self {
             user_map,
-            www_authenticate_value,
+            reject_body,
+            reject_headers,
             inject_user_header,
             inject_client_header,
             hide_credentials: config.hide_credentials,
@@ -151,66 +164,42 @@ impl BasicAuthPlugin {
 
         let (username, password) = decoded_str.split_once(':')?;
 
-        let Some((expected_pass, client_id)) = self.user_map.get(username) else {
-            // 未知用户名:也执行一次恒等代价的哈希比较(与哑元密码)。
-            // 旧实现直接跳过比较——已知用户做 2 次 SHA-256、未知用户 0 次,
-            // 响应时间差可被用于精确枚举有效用户名;补齐后两条路径耗时一致,
-            // 存在性时序通道关闭。
-            let _ = constant_time_eq(DUMMY_PASSWORD, password);
+        let Some((expected_hash, client_id)) = self.user_map.get(username) else {
+            // 未知用户名:同样执行一次恒等代价的摘要计算与恒定时间比较，关闭存在性时序通道。
+            let _ = constant_time_eq_hash(dummy_password_hash(), password);
             return None;
         };
 
-        if constant_time_eq(expected_pass, password) {
+        if constant_time_eq_hash(expected_hash, password) {
             return Some((username.to_string(), client_id.as_deref()));
         }
 
         None
     }
 
-    /// 构建带 WWW-Authenticate 头部的 401 短路响应
+    /// 构建带 WWW-Authenticate 头部的 401 短路响应（复用构造期预构建缓冲，零序列化）
     fn reject_unauthorized(&self) -> PluginAction {
-        let headers = vec![(
-            WWW_AUTHENTICATE.as_str().to_string(),
-            self.www_authenticate_value.clone(),
-        )];
-
-        // 直接序列化替代 json! 宏:跳过中间 Value 对象分配
-        #[derive(serde::Serialize)]
-        struct UnauthorizedBody {
-            error: &'static str,
-            message: &'static str,
-        }
-        let body = serde_json::to_string(&UnauthorizedBody {
-            error: "UNAUTHORIZED",
-            message: "Basic Authentication Required",
-        })
-        .unwrap_or_else(|_| r#"{"error":"UNAUTHORIZED","message":""}"#.to_string());
-
         PluginAction::ShortCircuit {
             status: 401,
-            body: bytes::Bytes::from(body),
-            headers: Some(headers.into()),
+            body: self.reject_body.clone(),
+            headers: Some(self.reject_headers.clone()),
             reason: Some("Basic Auth 认证失败或凭据无效".to_string()),
         }
     }
 }
 
-/// 未知用户名路径的哑元密码:与该密码做哈希比较,使「用户名不存在」与
-/// 「密码错误」两条路径的哈希工作量一致,关闭用户名存在性时序通道。
-const DUMMY_PASSWORD: &str = "galax-basic-auth-dummy-4f7a9c2e8b1d";
+/// 未知用户名路径的预计算哑元摘要:与该摘要做恒定时间比较,使「用户名不存在」与
+/// 「密码错误」两条路径的工作量完全一致,关闭用户名存在性时序通道。
+fn dummy_password_hash() -> &'static [u8; 32] {
+    static HASH: OnceLock<[u8; 32]> = OnceLock::new();
+    HASH.get_or_init(|| sha2::Sha256::digest(b"galax-basic-auth-dummy-4f7a9c2e8b1d").into())
+}
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    // 先 SHA-256 摘要再恒定时间比较:旧实现长度不等立即返回 false,配合
-    // user_map 的存在性分支,攻击者可先枚举用户名、再用时序探测密码长度
-    // (低熵密码显著缩小爆破空间)。摘要长度恒定(32 字节),比较本身对全部
-    // 32 字节恒定时间执行;SHA-256 耗时随输入(攻击者可控的密码)长度变化,
-    // 仅泄露密码长度(非秘密),比较结果不随长度提前短路。
-    use sha2::Digest;
-    let a_hash = sha2::Sha256::digest(a.as_bytes());
-    let b_hash = sha2::Sha256::digest(b.as_bytes());
-    a_hash
+fn constant_time_eq_hash(expected_hash: &[u8; 32], candidate: &str) -> bool {
+    let candidate_hash = sha2::Sha256::digest(candidate.as_bytes());
+    expected_hash
         .iter()
-        .zip(b_hash.iter())
+        .zip(candidate_hash.iter())
         .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
         == 0
 }
@@ -249,39 +238,13 @@ impl GatewayPlugin for BasicAuthPlugin {
                 let _ = session.req_header_mut().remove_header(&AUTHORIZATION);
             }
 
-            // 若配置了注入用户名 Header，清除客户端可能伪造的同名头，并注入 username
+            // 若配置了注入用户名 / Client ID Header，清除客户端可能伪造的同名头并安全注入
             if let Some(ref hn) = self.inject_user_header {
-                let req = session.req_header_mut();
-                let _ = req.remove_header(hn);
-                match HeaderValue::from_str(&username) {
-                    Ok(hv) => {
-                        let _ = req.insert_header(hn.clone(), hv);
-                    }
-                    // 注入失败(客户端用户名含非法字符):上游拿不到消费者标识,
-                    // 记 warn 而非静默跳过,否则排障时误以为上游未收转发数据。
-                    Err(e) => log::warn!(
-                        "BasicAuth 注入用户头 [{}] 失败(用户名含非法字符): {:?}",
-                        hn,
-                        e
-                    ),
-                }
+                super::inject_header_safely(session, hn, &username, "BasicAuth");
             }
-
-            // 若配置了注入 Client ID Header，清除客户端可能伪造的同名头，并注入 client_id（若无 client_id 则回落使用 username）
             if let Some(ref hn) = self.inject_client_header {
-                let req = session.req_header_mut();
-                let _ = req.remove_header(hn);
                 let id_str = client_id.unwrap_or(&username);
-                match HeaderValue::from_str(id_str) {
-                    Ok(hv) => {
-                        let _ = req.insert_header(hn.clone(), hv);
-                    }
-                    Err(e) => log::warn!(
-                        "BasicAuth 注入 Client 头 [{}] 失败(值含非法字符): {:?}",
-                        hn,
-                        e
-                    ),
-                }
+                super::inject_header_safely(session, hn, id_str, "BasicAuth");
             }
 
             Ok(PluginAction::Continue)
@@ -328,13 +291,10 @@ mod tests {
         };
 
         let plugin = BasicAuthPlugin::new(config).unwrap();
-        assert_eq!(
-            plugin.www_authenticate_value,
-            "Basic realm=\"Protected Area\""
-        );
+        assert_eq!(plugin.reject_headers[0].1, "Basic realm=\"Protected Area\"");
         let user = plugin.user_map.get("admin").unwrap();
-        assert!(constant_time_eq(&user.0, "password123"));
-        assert!(!constant_time_eq(&user.0, "wrongpass"));
+        assert!(constant_time_eq_hash(&user.0, "password123"));
+        assert!(!constant_time_eq_hash(&user.0, "wrongpass"));
     }
 
     /// 回归:空密码(携带 `user:` 即可通过认证)必须构建期拒绝;

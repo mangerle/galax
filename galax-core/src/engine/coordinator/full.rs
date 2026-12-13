@@ -126,11 +126,14 @@ impl Gateway {
             drop(_guard);
 
             let discovery_ok = self.sync_discovery_sources(&config).await;
-            *self.control.pending_dirty_mask.lock() = if discovery_ok {
-                ChangeMask::EMPTY
-            } else {
-                ChangeMask::DISCOVERY
-            };
+            {
+                let mut dirty = self.control.pending_dirty_mask.lock();
+                if discovery_ok {
+                    dirty.remove(ChangeMask::DISCOVERY);
+                } else {
+                    *dirty |= ChangeMask::DISCOVERY;
+                }
+            }
             self.handle_rebuild_success(merged_count, base_routes_count, discovered.len());
             return Ok(());
         }

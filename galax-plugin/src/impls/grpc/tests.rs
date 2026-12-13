@@ -69,18 +69,9 @@ async fn test_grpc_governance_status_mapping() {
         .unwrap();
 
     let mut ctx = PluginCtx::default();
-    let (mut client, server) = tokio::io::duplex(1024);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
-
-    tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-    });
-    session.read_request().await.unwrap();
+    let mut session =
+        crate::impls::test_support::mock_session(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
 
     plugin
         .response_filter(&mut session, &mut resp, &mut ctx)

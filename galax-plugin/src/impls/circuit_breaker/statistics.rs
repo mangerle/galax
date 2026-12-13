@@ -66,6 +66,14 @@ impl SlidingWindow {
         (self.records.len(), self.failure_count, self.slow_count)
     }
 
+    /// 判断滑动窗口是否已满且无任何失败/慢调用记录（数学不动点：再记录一次正常快成功状态完全不变）。
+    #[inline]
+    pub fn is_full_and_clean(&self) -> bool {
+        self.records.len() >= self.thresholds.sliding_window_size
+            && self.failure_count == 0
+            && self.slow_count == 0
+    }
+
     pub fn should_open(&self) -> bool {
         let (total, failures, slow_calls) = self.counts();
         if total >= self.thresholds.minimum_number_of_calls {

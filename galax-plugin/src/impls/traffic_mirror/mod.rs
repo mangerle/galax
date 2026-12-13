@@ -130,14 +130,15 @@ pub struct TrafficMirrorPlugin {
     resolver: parking_lot::RwLock<Option<Arc<dyn ServiceEndpointResolver>>>,
     /// 当前网关实例共享的 Body 缓冲预算。
     body_budget: BodyBudgetCell,
-    /// 在途镜像请求任务集合，插件淘汰时统一取消与中止。
-    tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
+    /// 最大并发镜像上限（用于构造有界分发通道容量）。
+    max_concurrent: usize,
+    /// 惰性初始化的有界镜像请求分发通道，彻底消除热路径 `Mutex<JoinSet>` 全局锁争用。
+    dispatch_tx: std::sync::OnceLock<tokio::sync::mpsc::Sender<MirrorSendRequest>>,
 }
 
 impl Drop for TrafficMirrorPlugin {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        self.tasks.lock().abort_all();
     }
 }
 
@@ -216,8 +217,9 @@ impl TrafficMirrorPlugin {
             strip_headers,
             shutdown: CancellationToken::new(),
             resolver: parking_lot::RwLock::new(None),
-            tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
             body_budget: BodyBudgetCell::default(),
+            max_concurrent,
+            dispatch_tx: std::sync::OnceLock::new(),
         })
     }
 
@@ -275,58 +277,81 @@ impl TrafficMirrorPlugin {
         dest
     }
 
-    /// 异步发送镜像请求（受 `CancellationToken` 生命周期约束，剥离冲突长度头）。
-    fn spawn_send(&self, request: MirrorSendRequest) {
-        let MirrorSendRequest {
-            shutdown,
-            permit,
-            timeout,
-            method,
-            target_url,
-            mut headers,
-            body,
-        } = request;
-        headers.remove(http::header::CONTENT_LENGTH);
-        headers.remove(http::header::TRANSFER_ENCODING);
-
-        let client = match shared_mirror_client() {
-            Ok(client) => client.clone(),
-            Err(error) => {
-                log::warn!("流量镜像客户端不可用，跳过本次镜像: {error}");
-                return;
-            }
-        };
-        let mut tasks = self.tasks.lock();
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(async move {
-            let _permit = permit;
-            let mut req = client
-                .request(method, &target_url)
-                .timeout(timeout)
-                .headers(headers);
-            if let Some(bytes) = body {
-                req = req.body(bytes);
-            }
-            tokio::select! {
-                _ = shutdown.cancelled() => {
-                    log::debug!("流量镜像插件已取消，中止在途影子请求: {}", target_url);
-                }
-                res = req.send() => {
-                    match res {
-                        Ok(resp) => {
-                            log::debug!(
-                                "流量镜像发送成功, target: {}, 影子响应码: {}",
-                                target_url,
-                                resp.status()
-                            );
+    /// 获取或惰性拉起后台单分发协程（持有本地 `JoinSet`，主链路仅无锁 `try_send`）。
+    fn dispatcher(&self) -> &tokio::sync::mpsc::Sender<MirrorSendRequest> {
+        self.dispatch_tx.get_or_init(|| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<MirrorSendRequest>(self.max_concurrent);
+            let shutdown = self.shutdown.clone();
+            tokio::spawn(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            tasks.abort_all();
+                            break;
                         }
-                        Err(e) => {
-                            log::warn!("流量镜像发送失败, target: {}, 错误: {:?}", target_url, e);
+                        maybe_req = rx.recv() => {
+                            let Some(request) = maybe_req else {
+                                break;
+                            };
+                            while tasks.try_join_next().is_some() {}
+                            let Ok(client) = shared_mirror_client() else {
+                                continue;
+                            };
+                            let client = client.clone();
+                            tasks.spawn(async move {
+                                let MirrorSendRequest {
+                                    shutdown,
+                                    permit,
+                                    timeout,
+                                    method,
+                                    target_url,
+                                    mut headers,
+                                    body,
+                                } = request;
+                                let _permit = permit;
+                                headers.remove(http::header::CONTENT_LENGTH);
+                                headers.remove(http::header::TRANSFER_ENCODING);
+                                let mut req = client
+                                    .request(method, &target_url)
+                                    .timeout(timeout)
+                                    .headers(headers);
+                                if let Some(bytes) = body {
+                                    req = req.body(bytes);
+                                }
+                                tokio::select! {
+                                    _ = shutdown.cancelled() => {
+                                        log::debug!("流量镜像插件已取消，中止在途影子请求: {}", target_url);
+                                    }
+                                    res = req.send() => {
+                                        match res {
+                                            Ok(resp) => {
+                                                log::debug!(
+                                                    "流量镜像发送成功, target: {}, 影子响应码: {}",
+                                                    target_url,
+                                                    resp.status()
+                                                );
+                                            }
+                                            Err(e) => {
+                                                log::debug!("流量镜像发送失败, target: {}, 错误: {:?}", target_url, e);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
                         }
                     }
                 }
-            }
-        });
+            });
+            tx
+        })
+    }
+
+    /// 异步发送镜像请求（热路径仅无锁投递到有界通道，零全局 Mutex 争用）。
+    fn spawn_send(&self, request: MirrorSendRequest) {
+        if let Err(err) = self.dispatcher().try_send(request) {
+            log::debug!("流量镜像分发通道已满或关闭，丢弃本次镜像: {err}");
+        }
     }
 }
 mod filters;

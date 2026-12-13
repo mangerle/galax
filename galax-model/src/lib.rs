@@ -1,8 +1,7 @@
-//! Galax 领域模型与配置契约。
+//! Galax 领域模型、配置契约与零外部依赖纯工具集。
 //!
-//! 本 crate 只承载可在多个领域模块间共享的纯类型、序列化契约和校验规则，不包含运行时
-//! 资源、网络客户端或进程级状态。运行时工具保持在 `galax-common`，避免领域模型反向依赖
-//! 基础设施实现。
+//! 本 crate 承载可在多个领域模块间共享的纯类型、序列化契约、校验规则及通用字符串/原子纯工具，
+//! 不包含运行时资源、网络客户端或进程级状态。
 
 pub mod config;
 pub mod discovery;
@@ -15,6 +14,23 @@ pub mod secret;
 pub mod service;
 pub mod timeout;
 pub mod upstream;
+pub mod url_util;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// 对原子计数器执行饱和减 1（不低于 0），并返回更新前的旧值。
+pub fn atomic_saturating_dec(atom: &AtomicUsize, order: Ordering) -> usize {
+    let mut curr = atom.load(Ordering::Relaxed);
+    loop {
+        if curr == 0 {
+            return 0;
+        }
+        match atom.compare_exchange_weak(curr, curr - 1, order, Ordering::Relaxed) {
+            Ok(prev) => return prev,
+            Err(next) => curr = next,
+        }
+    }
+}
 
 pub use config::{
     AdminConfig, CertificateConfig, ConfigValidationError, ConfigValidationResult,

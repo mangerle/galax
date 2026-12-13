@@ -90,6 +90,44 @@ pub(crate) fn internal_server_error(message: impl Into<String>) -> Response {
     error_response(StatusCode::INTERNAL_SERVER_ERROR, 500, message)
 }
 
+/// 控制台统一 HTTP 错误响应载体，配合 `ApiResult<T>` 消除各 handler 重复 `match` 样板。
+pub(crate) struct ApiError(Response);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        self.0
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        Self(map_store_err(err))
+    }
+}
+
+impl ApiError {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
+        Self(bad_request(message))
+    }
+
+    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
+        Self(error_response(StatusCode::FORBIDDEN, 403, message))
+    }
+
+    pub(crate) fn internal(message: &'static str, error: impl std::fmt::Debug) -> Self {
+        log::error!("{message}: {:?}", error);
+        Self(internal_server_error(message))
+    }
+}
+
+/// 控制台 JSON 接口统一返回类型。
+pub(crate) type ApiResult<T> = Result<Json<ApiResponse<T>>, ApiError>;
+
+#[inline]
+pub(crate) fn ok_json<T>(data: T) -> ApiResult<T> {
+    Ok(Json(ApiResponse::success(data)))
+}
+
 /// 当前 Unix 秒时间戳。
 pub(crate) fn now_secs() -> u64 {
     SystemTime::now()

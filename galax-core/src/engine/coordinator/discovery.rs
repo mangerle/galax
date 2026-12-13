@@ -11,15 +11,6 @@ use super::{Gateway, build_dynamic_routes, collect_active_lb_services};
 const MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS: usize = 3;
 
 impl Gateway {
-    /// 锁外调用方使用的发现源同步入口。
-    ///
-    /// 运行快照先独立提交，发现客户端同步仅由 `discovery_write_lock` 串行化；网络构建
-    /// 失败时通过待重试脏维度收敛，不阻塞配置快照提交。
-    pub async fn sync_discovery_sources_safe(&self) -> bool {
-        let config = self.engine.state.load_full().base_config.clone();
-        self.sync_discovery_sources(&config).await
-    }
-
     /// 把运行时配置的发现源全量同步到 Composite。
     ///
     /// 本方法只获取 `discovery_write_lock`，不得在持有 `state_mutex` 时调用；与增量

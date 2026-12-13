@@ -17,6 +17,10 @@ pub struct BreakerView {
     pub probe_in_flight: bool,
     pub probe_started_at: Option<Instant>,
     pub probe_timeout: Duration,
+    /// Closed 态下滑动窗口已满且失败/慢调用均为 0，正常快成功响应可直接免锁跳过。
+    pub window_clean: bool,
+    /// 慢调用判定阈值（毫秒），供 `response_filter` 无锁快路径直接比较。
+    pub slow_call_duration_ms: u64,
 }
 
 impl BreakerView {
@@ -92,6 +96,8 @@ impl BreakerRuntime {
             probe_in_flight: self.recovery.probe_in_flight,
             probe_started_at: self.recovery.probe_started_at,
             probe_timeout: self.recovery.probe_timeout,
+            window_clean: self.state == BreakerState::Closed && self.window.is_full_and_clean(),
+            slow_call_duration_ms: self.slow_call_duration_ms,
         }
     }
 

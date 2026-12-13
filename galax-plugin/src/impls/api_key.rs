@@ -2,7 +2,6 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
-use http::HeaderValue;
 use http::header::HeaderName;
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -310,18 +309,7 @@ impl GatewayPlugin for ApiKeyPlugin {
 
             // 若配置了注入下游 Header，清除客户端可能伪造的同名头，并注入 client_id
             if let Some(ref hn) = self.inject_client_header {
-                let req = session.req_header_mut();
-                let _ = req.remove_header(hn);
-                match HeaderValue::from_str(client_id) {
-                    Ok(hv) => {
-                        let _ = req.insert_header(hn.clone(), hv);
-                    }
-                    // 注入失败(client_id 含非法字符):上游拿不到消费者标识,
-                    // 记 warn 而非静默跳过,否则排障时误以为上游未收转发数据。
-                    Err(e) => {
-                        log::warn!("ApiKey 注入 Client 头 [{}] 失败(值含非法字符): {:?}", hn, e)
-                    }
-                }
+                super::inject_header_safely(session, hn, client_id, "ApiKey");
             }
 
             Ok(PluginAction::Continue)

@@ -2,8 +2,7 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
-use galax_common::url_util::percent_decode;
-use http::HeaderValue;
+use galax_model::url_util::percent_decode;
 use http::header::HeaderName;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, errors::ErrorKind};
 use pingora::proxy::Session;
@@ -225,11 +224,6 @@ impl GatewayPlugin for JwtPlugin {
                                 else {
                                     continue;
                                 };
-                                while session
-                                    .req_header_mut()
-                                    .remove_header(header_name)
-                                    .is_some()
-                                {}
 
                                 // 检查是否全为安全可见 ASCII 字符(0x20..=0x7E)。若含非 ASCII、中文或控制字符则安全百分号编码(问题 10, 11)
                                 let final_val = if value.bytes().all(|b| (0x20..=0x7E).contains(&b))
@@ -253,20 +247,12 @@ impl GatewayPlugin for JwtPlugin {
                                     encoded
                                 };
 
-                                match HeaderValue::from_str(&final_val) {
-                                    Ok(hv) => {
-                                        let _ = session
-                                            .req_header_mut()
-                                            .insert_header(header_name.clone(), hv);
-                                    }
-                                    Err(e) => {
-                                        log::warn!(
-                                            "Jwt 插件: claim [{}] 转 HeaderValue 失败: {}",
-                                            claim_name,
-                                            e
-                                        );
-                                    }
-                                }
+                                super::inject_header_safely(
+                                    session,
+                                    header_name,
+                                    &final_val,
+                                    "Jwt",
+                                );
                             }
                             return Ok(PluginAction::Continue);
                         }

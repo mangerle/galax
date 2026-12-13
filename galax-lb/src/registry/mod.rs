@@ -259,11 +259,7 @@ impl LoadBalancerRegistry {
                 service_name: service_name.to_string(),
                 source,
             })?;
-        let initial_instances: Vec<_> = rx
-            .borrow_and_update()
-            .iter()
-            .map(|inst| (**inst).clone())
-            .collect();
+        let initial_instances = rx.borrow_and_update().clone();
         log::info!(
             "已成功为服务 [service={}] 建立实例变更 watch 监听（初始实例 {} 个）",
             service_name,
@@ -281,7 +277,7 @@ impl LoadBalancerRegistry {
 
         let lb = Arc::new(ServiceLoadBalancer::new_with_metrics(
             service_name.to_string(),
-            initial_instances,
+            &initial_instances,
             policy,
             hc_cfg,
             self.metrics.clone(),

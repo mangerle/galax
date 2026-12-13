@@ -178,6 +178,28 @@ impl JsonRpcResponse {
     }
 }
 
+/// 零中间 `serde_json::Value` AST 树的借用 JSON-RPC 2.0 成功响应信封。
+///
+/// 在 `tools/call` 上游大响应直出路径中，直接流式序列化 `result: &T`，
+/// 避免先 `serde_json::to_value` 再 `serde_json::to_vec` 造成 2 倍以上内存与 CPU 放大。
+#[derive(Debug, Serialize)]
+pub struct JsonRpcResponseRef<'a, T: Serialize> {
+    pub jsonrpc: &'static str,
+    pub id: Option<&'a RequestId>,
+    pub result: &'a T,
+}
+
+impl<'a, T: Serialize> JsonRpcResponseRef<'a, T> {
+    #[inline]
+    pub fn new(id: Option<&'a RequestId>, result: &'a T) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result,
+        }
+    }
+}
+
 /// JSON-RPC 2.0 错误响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcError {

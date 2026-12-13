@@ -16,12 +16,23 @@ pub enum RequestPriority {
 }
 
 impl RequestPriority {
-    /// 从请求头字符串解析优先级
+    /// 从请求头字符串解析优先级（零堆分配 ASCII 忽略大小写匹配）
     pub fn from_header_value(val: &str) -> Self {
-        match val.to_ascii_lowercase().as_str() {
-            "high" | "critical" | "p0" | "p1" => RequestPriority::High,
-            "low" | "background" | "offline" | "p3" | "p4" => RequestPriority::Low,
-            _ => RequestPriority::Medium,
+        if val.eq_ignore_ascii_case("high")
+            || val.eq_ignore_ascii_case("critical")
+            || val.eq_ignore_ascii_case("p0")
+            || val.eq_ignore_ascii_case("p1")
+        {
+            RequestPriority::High
+        } else if val.eq_ignore_ascii_case("low")
+            || val.eq_ignore_ascii_case("background")
+            || val.eq_ignore_ascii_case("offline")
+            || val.eq_ignore_ascii_case("p3")
+            || val.eq_ignore_ascii_case("p4")
+        {
+            RequestPriority::Low
+        } else {
+            RequestPriority::Medium
         }
     }
 }
@@ -54,10 +65,8 @@ impl Default for ControllerConfig {
     }
 }
 
-/// 采样统计窗口（受轻量级 Mutex 保护，仅采样周期满时结算）
+/// 探测与窗口结算控制状态（仅每 `sample_window_requests` 次请求结算一次，低频持锁）
 struct SampleWindow {
-    total_rtt_nanos: u64,
-    count: usize,
     probe_start: Option<Instant>,
     last_probe_time: Instant,
 }
@@ -73,7 +82,10 @@ pub struct AdaptiveController {
     min_rtt_nanos: AtomicU64,
     /// 系统 CPU 使用率（定点数表示：8550 表示 85.50%）
     cpu_usage_scaled: AtomicU32,
-    /// 采样窗口
+    /// 无锁累计采样 RTT（纳秒）与请求计数，仅达窗口阈值时进 `sample_window` 结算
+    pending_rtt_nanos: AtomicU64,
+    pending_count: AtomicUsize,
+    /// 采样窗口探测与结算锁（将每请求全局锁降频 100x）
     sample_window: Mutex<SampleWindow>,
 }
 
@@ -90,10 +102,10 @@ impl AdaptiveController {
             // 初始最小 RTT 设为 10ms (10,000,000ns)
             min_rtt_nanos: AtomicU64::new(10_000_000),
             cpu_usage_scaled: AtomicU32::new(0),
+            pending_rtt_nanos: AtomicU64::new(0),
+            pending_count: AtomicUsize::new(0),
             config: ArcSwap::new(Arc::new(config)),
             sample_window: Mutex::new(SampleWindow {
-                total_rtt_nanos: 0,
-                count: 0,
                 probe_start: None,
                 last_probe_time: now,
             }),
@@ -120,10 +132,12 @@ impl AdaptiveController {
         (self.cpu_usage_scaled.load(Ordering::Relaxed) as f32) / 100.0
     }
 
-    /// 更新 CPU 使用率
+    /// 更新 CPU 使用率（仅在数值实际变化时写入，避免 200k QPS 跨核原子写乒乓）
     pub fn update_cpu_usage(&self, cpu_pct: f32) {
         let scaled = (cpu_pct.clamp(0.0, 100.0) * 100.0) as u32;
-        self.cpu_usage_scaled.store(scaled, Ordering::Relaxed);
+        if self.cpu_usage_scaled.load(Ordering::Relaxed) != scaled {
+            self.cpu_usage_scaled.store(scaled, Ordering::Relaxed);
+        }
     }
 
     /// 尝试申请并发槽位
@@ -175,79 +189,60 @@ impl AdaptiveController {
         }
     }
 
-    /// 释放并发槽位并上报本次请求的 RTT 耗时
+    /// 释放并发槽位并上报本次请求的 RTT 耗时。
+    ///
+    /// 常规请求仅执行无锁原子累加与最小 RTT 快路径比较；仅当采样数达到
+    /// `sample_window_requests` 时才加锁结算梯度与探测周期，消除每请求全局 Mutex 串行化。
     pub fn release_and_record(&self, rtt: Duration) {
         let cfg = self.config.load();
-        // 安全递减并发在途计数
-        galax_common::atomic_saturating_dec(&self.current_concurrency, Ordering::Relaxed);
+        galax_model::atomic_saturating_dec(&self.current_concurrency, Ordering::Relaxed);
 
         let rtt_nanos = rtt.as_nanos().min(u64::MAX as u128) as u64;
-        let now = Instant::now();
+        if rtt_nanos < self.min_rtt_nanos.load(Ordering::Relaxed) {
+            self.min_rtt_nanos.fetch_min(rtt_nanos, Ordering::Relaxed);
+        }
 
-        // 更新采样窗口
+        self.pending_rtt_nanos
+            .fetch_add(rtt_nanos, Ordering::Relaxed);
+        let new_count = self.pending_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if new_count < cfg.sample_window_requests {
+            return;
+        }
+
+        let now = Instant::now();
         let mut window = self.sample_window.lock();
-        window.total_rtt_nanos = window.total_rtt_nanos.saturating_add(rtt_nanos);
-        window.count += 1;
+        let count = self.pending_count.swap(0, Ordering::AcqRel);
+        if count == 0 {
+            return;
+        }
+        let total_rtt_nanos = self.pending_rtt_nanos.swap(0, Ordering::AcqRel);
 
         // 检查 min_rtt 探测周期
-        let in_probe = if let Some(probe_start) = window.probe_start {
+        if let Some(probe_start) = window.probe_start {
             if now.duration_since(probe_start) >= cfg.min_rtt_probe_duration {
-                // 探测期结束
                 window.probe_start = None;
                 window.last_probe_time = now;
-                false
-            } else {
-                true
             }
         } else if now.duration_since(window.last_probe_time) >= cfg.min_rtt_probe_interval {
-            // 触发进入新的探测期
             window.probe_start = Some(now);
-            // 探测开始时重置 min_rtt 为当前值
             self.min_rtt_nanos.store(rtt_nanos, Ordering::Relaxed);
-            true
+        }
+
+        let sample_rtt_nanos = total_rtt_nanos / (count as u64);
+        let min_rtt_nanos = self.min_rtt_nanos.load(Ordering::Relaxed).max(1);
+
+        // 计算梯度 = minRTT / sampleRTT
+        let gradient = (min_rtt_nanos as f64) / (sample_rtt_nanos.max(1) as f64);
+        let current_limit = self.limit.load(Ordering::Relaxed) as f64;
+
+        let new_limit = if gradient >= 1.0 {
+            current_limit + cfg.headroom
         } else {
-            false
+            (current_limit * gradient).max(cfg.min_concurrency as f64)
         };
 
-        if in_probe {
-            // 探测期内不断刷新记录最小 RTT
-            let current_min = self.min_rtt_nanos.load(Ordering::Relaxed);
-            if rtt_nanos < current_min {
-                self.min_rtt_nanos.store(rtt_nanos, Ordering::Relaxed);
-            }
-        } else {
-            // 正常期间记录更小的 min_rtt
-            let current_min = self.min_rtt_nanos.load(Ordering::Relaxed);
-            if rtt_nanos < current_min {
-                self.min_rtt_nanos.store(rtt_nanos, Ordering::Relaxed);
-            }
-        }
-
-        // 当采样请求数达到窗口大小时，执行梯度计算调整并发限额
-        if window.count >= cfg.sample_window_requests {
-            let sample_rtt_nanos = window.total_rtt_nanos / (window.count as u64);
-            let min_rtt_nanos = self.min_rtt_nanos.load(Ordering::Relaxed).max(1);
-
-            // 计算梯度 = minRTT / sampleRTT
-            let gradient = (min_rtt_nanos as f64) / (sample_rtt_nanos.max(1) as f64);
-            let current_limit = self.limit.load(Ordering::Relaxed) as f64;
-
-            let new_limit = if gradient >= 1.0 {
-                // 延迟极低或无排队：平滑扩容
-                current_limit + cfg.headroom
-            } else {
-                // 排队加剧：按梯度比例快速缩容
-                (current_limit * gradient).max(cfg.min_concurrency as f64)
-            };
-
-            let clamped_limit =
-                (new_limit.round() as usize).clamp(cfg.min_concurrency, cfg.max_concurrency);
-
-            self.limit.store(clamped_limit, Ordering::Relaxed);
-
-            // 重置窗口
-            window.total_rtt_nanos = 0;
-            window.count = 0;
-        }
+        let clamped_limit =
+            (new_limit.round() as usize).clamp(cfg.min_concurrency, cfg.max_concurrency);
+        self.limit.store(clamped_limit, Ordering::Relaxed);
     }
 }

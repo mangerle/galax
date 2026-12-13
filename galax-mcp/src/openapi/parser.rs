@@ -1,5 +1,5 @@
 use super::model::{OpenApiSpec, Operation, Parameter};
-use crate::tools::{McpRouteMetaInfo, ParamLocation, ParamMapping, ToolInputSchema};
+use crate::tools::{McpRouteMetaInfo, ParamLocation, ParamMapping};
 use anyhow::{Result, anyhow};
 use http::Method;
 use serde_json::{Map, Value};
@@ -248,16 +248,9 @@ fn build_tool_pair(
         }
     }
 
-    let input_schema = ToolInputSchema {
-        schema_type: "object".to_string(),
-        properties: properties.clone(),
-        required: required.clone(),
-    };
-
     let route_meta = McpRouteMetaInfo {
         tool_name: tool_name.clone(),
         description: description.clone(),
-        input_schema,
         method,
         uri: path.to_string(),
         params_mapping,
@@ -267,12 +260,12 @@ fn build_tool_pair(
     let mut full_input_schema = Map::new();
     full_input_schema.insert("type".to_string(), Value::String("object".to_string()));
     if !properties.is_empty() {
-        full_input_schema.insert("properties".to_string(), Value::Object(properties.clone()));
+        full_input_schema.insert("properties".to_string(), Value::Object(properties));
     }
     if !required.is_empty() {
         full_input_schema.insert(
             "required".to_string(),
-            Value::Array(required.iter().cloned().map(Value::String).collect()),
+            Value::Array(required.into_iter().map(Value::String).collect()),
         );
     }
 
@@ -414,12 +407,18 @@ fn resolve_schema(
         if let Some(items) = obj.get_mut("items") {
             *items = resolve_schema(spec, items, visited, depth + 1);
         }
-        let own_props = obj.get("properties").and_then(|v| v.as_object()).cloned();
-        let own_req = obj.get("required").and_then(|v| v.as_array()).cloned();
-        if let Some(all_of) = obj.get_mut("allOf").and_then(|v| v.as_array()) {
-            let mut merged_props = own_props.unwrap_or_default();
-            let mut merged_req = own_req.unwrap_or_default();
-            for sub in all_of {
+        if let Some(all_of) = obj.get("allOf").and_then(|v| v.as_array()).cloned() {
+            let mut merged_props = obj
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let mut merged_req = obj
+                .get("required")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for sub in &all_of {
                 let resolved_sub = resolve_schema(spec, sub, visited, depth + 1);
                 if let Some(sub_props) = resolved_sub.get("properties").and_then(|v| v.as_object())
                 {

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -35,9 +35,13 @@ pub struct ServiceLoadBalancer {
     health_backends: ArcSwap<HashMap<String, Backend>>,
     last_health_check_at: Mutex<Option<Instant>>,
     check_in_progress: AtomicBool,
-    /// 被动健康检查（Outlier Detection）状态表与快路径存在标志
+    /// 被动健康检查（Outlier Detection）状态表与无锁快路径门控
     passive_states: Mutex<HashMap<String, PassiveOutlierState>>,
     has_passive_outliers: AtomicBool,
+    /// 当前被追踪异常/摘除节点 ID 的无锁快照（通常仅 1~2 项），使健康节点的成功请求完全免锁
+    passive_tracked_ids: ArcSwap<Box<[Box<str>]>>,
+    /// 所有被动摘除节点中最早的到期单调时间戳（毫秒，0 表示当前无摘除节点）
+    next_passive_expiry_ms: AtomicU64,
     write_lock: Mutex<()>,
     metrics: Arc<LoadBalancerMetrics>,
 }
@@ -50,26 +54,28 @@ impl ServiceLoadBalancer {
         policy: LbPolicy,
         health_check_cfg: Option<&HealthCheckConfig>,
     ) -> Self {
+        let arc_instances: Vec<Arc<ServiceInstance>> =
+            initial_instances.into_iter().map(Arc::new).collect();
         Self::new_with_metrics(
             service_name,
-            initial_instances,
+            &arc_instances,
             policy,
             health_check_cfg,
             Arc::new(LoadBalancerMetrics::default()),
         )
     }
 
-    /// 使用所属网关实例的指标创建负载均衡器。
+    /// 使用所属网关实例的指标创建负载均衡器（直接复用 `Arc<ServiceInstance>`，消除首建深拷贝）。
     pub(crate) fn new_with_metrics(
         service_name: String,
-        initial_instances: Vec<ServiceInstance>,
+        initial_instances: &[Arc<ServiceInstance>],
         policy: LbPolicy,
         health_check_cfg: Option<&HealthCheckConfig>,
         metrics: Arc<LoadBalancerMetrics>,
     ) -> Self {
         let nodes: Vec<Arc<LbNode>> = initial_instances
-            .into_iter()
-            .map(|inst| Arc::new(LbNode::new(Arc::new(inst))))
+            .iter()
+            .map(|inst| Arc::new(LbNode::new(inst.clone())))
             .collect();
         let fallback_sni = nodes.iter().find_map(|n| n.instance.sni_host.as_deref());
         let hc_runtime =
@@ -99,6 +105,8 @@ impl ServiceLoadBalancer {
             check_in_progress: AtomicBool::new(false),
             passive_states: Mutex::new(HashMap::new()),
             has_passive_outliers: AtomicBool::new(false),
+            passive_tracked_ids: ArcSwap::new(Arc::new(Box::new([]))),
+            next_passive_expiry_ms: AtomicU64::new(0),
             write_lock: Mutex::new(()),
             metrics,
         }
@@ -530,6 +538,7 @@ mod tests {
             if let Some(st) = states.get_mut("a") {
                 st.ejected_until = Some(Instant::now() - Duration::from_secs(1));
             }
+            lb.sync_passive_fast_gate(&states);
         }
         lb.record_passive_outcome("b", true);
         let recovered = lb.healthy_instances();

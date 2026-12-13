@@ -1,8 +1,10 @@
+use crate::body_collector::{BodyBufferCollector, BodyCollectStep};
 use crate::context::PluginCtx;
+use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
-use galax_common::url_util::hex_val;
+use galax_model::url_util::hex_val;
 use hmac::{Hmac, Mac};
 use mini_moka::sync::Cache;
 use pingora::proxy::Session;
@@ -14,10 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// 请求级流式摘要校验状态（存放于 `PluginCtx::protocol_states`，避免污染公共上下文）
+/// 请求级流式摘要校验状态（通过 `BodyBufferCollector` 纳入全局 `BodyMemoryBudget` 管控）
 struct BodyDigestState {
     hasher: Sha256,
-    buffer: Vec<u8>,
+    collector: BodyBufferCollector,
 }
 
 /// 声明 `X-Body-Sha256` 时请求体的默认缓冲上限（10MiB）：摘要校验通过前不转发任何块,
@@ -130,13 +132,13 @@ pub struct ApiSignaturePlugin {
     app_secrets: HashMap<String, String>,
     // 是否强制带 body 的方法必须声明 X-Body-Sha256(默认 false,见配置注释)
     require_body_sha256: bool,
-    // 防重放缓存:(app_key|timestamp|signature) -> 首次验签时刻。
-    // 基于 mini_moka 有界 TTL 缓存的防重放表:
-    // 仅已验签通过的请求会入缓存;窗口内(clock_skew)重复发送即拒绝,
-    // 到期自动惰性过期,超限由 TinyLFU O(1) 淘汰,避免全表扫描排序导致 CPU DoS。
-    replay_cache: Cache<String, ()>,
+    // 防重放缓存:SHA-256(app_key|timestamp|signature) 定长 32 字节摘要 -> 首次验签记录。
+    // 使用定长 `[u8; 32]` 替代动态 `String` 键，彻底消除每请求 `format!` 堆分配。
+    replay_cache: Cache<[u8; 32], ()>,
     // 声明 X-Body-Sha256 时请求体的缓冲上限(见配置 max_body_buffer_bytes)
     body_buffer_limit: usize,
+    // 全局请求体内存预算单元格（防止高并发 X-Body-Sha256 缓冲绕过全局内存水位引发 OOM）
+    body_budget: BodyBudgetCell,
 }
 
 impl ApiSignaturePlugin {
@@ -173,15 +175,22 @@ impl ApiSignaturePlugin {
             require_body_sha256,
             replay_cache,
             body_buffer_limit,
+            body_budget: BodyBudgetCell::default(),
         }
     }
 
     /// 防重放检查 + 记录(单次调用内完成「查重 → 拒绝或记录」)。
     /// 返回 `true` 表示命中窗口内重放,调用方应拒绝。
     ///
-    /// 缓存键含完整签名,只有验签通过的请求才会到达此处,攻击者无法用伪造
-    /// 请求预填缓存。
-    fn check_and_record_replay(&self, key: String) -> bool {
+    /// 使用 SHA-256 摘要作为定长 32 字节缓存键，零堆分配。
+    fn check_and_record_replay(&self, app_key: &str, timestamp_str: &str, signature: &str) -> bool {
+        let mut hasher = Sha256::new();
+        hasher.update(app_key.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(timestamp_str.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(signature.as_bytes());
+        let key: [u8; 32] = hasher.finalize().into();
         if self.replay_cache.get(&key).is_some() {
             return true;
         }
@@ -196,6 +205,10 @@ impl GatewayPlugin for ApiSignaturePlugin {
 
     fn phases(&self) -> PluginPhases {
         PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
+    }
+
+    fn attach_build_context(&self, context: &PluginBuildContext) {
+        self.body_budget.set(context.body_budget());
     }
 
     fn request_filter<'a>(
@@ -314,8 +327,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
             // 任意重放(对写接口等于重复执行同一笔操作)。缓存键含完整签名——只有
             // 验签通过的请求才入缓存,攻击者无法用伪造请求预填;客户端重试须换新
             // 时间戳重新签名(与常见云厂商签名协议一致)。
-            let replay_key = format!("{app_key}\n{timestamp_str}\n{signature}");
-            if self.check_and_record_replay(replay_key) {
+            if self.check_and_record_replay(app_key, timestamp_str, signature) {
                 log::warn!(
                     "ApiSignature 插件拦截: 检测到窗口内重放请求 [app_key={}]",
                     app_key
@@ -353,7 +365,10 @@ impl GatewayPlugin for ApiSignaturePlugin {
             if body_sha256.is_some() {
                 ctx.set_state(BodyDigestState {
                     hasher: Sha256::new(),
-                    buffer: Vec::new(),
+                    collector: BodyBufferCollector::with_budget(
+                        self.body_buffer_limit,
+                        self.body_budget.get(),
+                    ),
                 });
             }
 
@@ -376,61 +391,43 @@ impl GatewayPlugin for ApiSignaturePlugin {
             };
             if let Some(b) = body.as_ref() {
                 state.hasher.update(b.as_ref());
-                // 缓冲模式:校验通过前扣住全部请求块,不向转发管道放行——
-                // pingora 边读边发,若逐块转发,摘要校验只在最后一帧才来得及,
-                // 篡改内容已到达上游并可能已被执行(如 POST /transfer),「防篡改」
-                // 承诺不成立。校验通过后由结束块一次性注入完整缓冲体。
-                // 先检查再扩展(饱和加法防溢出):超限时立即释放已缓冲内存并拒绝。
-                if state.buffer.len().saturating_add(b.len()) > self.body_buffer_limit {
-                    let _ = ctx.take_state::<BodyDigestState>();
-                    log::warn!(
-                        "ApiSignature 插件拦截: 请求体超过摘要校验缓冲上限({})",
-                        self.body_buffer_limit
-                    );
-                    return Ok(PluginAction::reject(
-                        413,
-                        "Payload Too Large",
-                        "请求体超过 X-Body-Sha256 校验的缓冲上限",
-                    ));
-                }
-                state.buffer.extend_from_slice(b.as_ref());
             }
-            if end_of_stream {
-                // 正常情况下状态在签名校验通过且声明了 X-Body-Sha256 时初始化,
-                // 此处若缺失(如未来重构改变了初始化点)不 panic,记录 warn 后跳过校验
-                let Some(state) = ctx.take_state::<BodyDigestState>() else {
-                    log::warn!("ApiSignature 插件: 请求结束时请求体哈希器缺失,跳过摘要校验");
-                    return Ok(PluginAction::Continue);
+            let collected =
+                match state
+                    .collector
+                    .drive_or_reject("ApiSignature", body, end_of_stream)
+                {
+                    BodyCollectStep::Buffering => return Ok(PluginAction::Continue),
+                    BodyCollectStep::ShortCircuit(action) => {
+                        let _ = ctx.take_state::<BodyDigestState>();
+                        return Ok(action);
+                    }
+                    BodyCollectStep::Completed(bytes) => bytes,
                 };
-                let digest = state.hasher.finalize();
-                // 单次预分配缓冲编码,替代逐字节 format! 的 32 次独立堆分配
-                let actual = galax_common::url_util::bytes_to_hex(&digest);
-                let declared = session
-                    .req_header()
-                    .headers
-                    .get("X-Body-Sha256")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !actual.eq_ignore_ascii_case(declared) {
-                    log::warn!("ApiSignature 插件拦截: 请求体摘要不匹配 [app_key 已验签通过]");
-                    return Ok(PluginAction::reject(
-                        401,
-                        "Unauthorized",
-                        "请求体摘要与 X-Body-Sha256 不一致,请求体被篡改",
-                    ));
-                }
-                // 校验通过:一次性注入完整缓冲体(此前所有块均未转发),
-                // 上游只收到这一个完整的、经摘要验证的请求体。
-                // 无 body 请求(GET 等,end_of_stream 即到)不得注入空 body 块:
-                // 把「无 body」改写成「空 body 块」对 chunked 请求会多发终止块,
-                // 属于无必要的语义改动;仅当确实缓冲了内容才注入。
-                if !state.buffer.is_empty() {
-                    *body = Some(bytes::Bytes::from(state.buffer));
-                }
-            } else {
-                // 中间块:扣住不转发,等待结束块校验
-                *body = None;
+            let Some(state) = ctx.take_state::<BodyDigestState>() else {
+                log::warn!("ApiSignature 插件: 请求结束时请求体哈希器缺失,跳过摘要校验");
+                return Ok(PluginAction::Continue);
+            };
+            let digest = state.hasher.finalize();
+            let actual = galax_model::url_util::bytes_to_hex(&digest);
+            let declared = session
+                .req_header()
+                .headers
+                .get("X-Body-Sha256")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or("");
+            if !actual.eq_ignore_ascii_case(declared) {
+                log::warn!("ApiSignature 插件拦截: 请求体摘要不匹配 [app_key 已验签通过]");
+                return Ok(PluginAction::reject(
+                    401,
+                    "Unauthorized",
+                    "请求体摘要与 X-Body-Sha256 不一致,请求体被篡改",
+                ));
+            }
+            // 无 body 请求(GET 等,end_of_stream 即到)不得注入空 body 块
+            if !collected.is_empty() {
+                *body = Some(collected);
             }
             Ok(PluginAction::Continue)
         })())

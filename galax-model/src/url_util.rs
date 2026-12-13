@@ -2,7 +2,7 @@
 //!
 //! 此前在 `galax-router/src/registry.rs`、`galax-plugin/src/impls/jwt.rs`、
 //! `galax-plugin/src/impls/api_signature.rs` 中各有一份相同实现,
-//! 统一抽取到 `galax-common` 供所有 crate 复用。
+//! 统一抽取到 `galax-model` 供所有 crate 复用。
 
 use std::borrow::Cow;
 

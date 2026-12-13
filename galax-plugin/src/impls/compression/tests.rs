@@ -56,8 +56,6 @@ fn test_pingora_algo_mapping() {
 
 #[tokio::test]
 async fn test_compression_skips_head_request() {
-    use tokio::io::AsyncWriteExt;
-
     let config = CompressionConfig {
         algorithms: vec![CompressionAlgo::Gzip],
         min_length: 10,
@@ -66,17 +64,10 @@ async fn test_compression_skips_head_request() {
     };
     let plugin = CompressionPlugin::new(config).unwrap();
 
-    let (mut client, server) = tokio::io::duplex(1024);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
-
-    tokio::spawn(async move {
-        client
-            .write_all(b"HEAD /test HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\n\r\n")
-            .await
-            .unwrap();
-    });
-    session.read_request().await.unwrap();
+    let mut session = crate::impls::test_support::mock_session(
+        b"HEAD /test HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\n\r\n",
+    )
+    .await;
 
     let mut resp_header = ResponseHeader::build(200, None).unwrap();
     resp_header
@@ -104,8 +95,6 @@ async fn test_compression_skips_head_request() {
 
 #[tokio::test]
 async fn test_compression_skips_206_partial_content() {
-    use tokio::io::AsyncWriteExt;
-
     let config = CompressionConfig {
         algorithms: vec![CompressionAlgo::Gzip],
         min_length: 10,
@@ -114,19 +103,10 @@ async fn test_compression_skips_206_partial_content() {
     };
     let plugin = CompressionPlugin::new(config).unwrap();
 
-    let (mut client, server) = tokio::io::duplex(1024);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
-
-    tokio::spawn(async move {
-        client
-            .write_all(
-                b"GET /video.mp4 HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-499\r\nAccept-Encoding: gzip\r\n\r\n",
-            )
-            .await
-            .unwrap();
-    });
-    session.read_request().await.unwrap();
+    let mut session = crate::impls::test_support::mock_session(
+        b"GET /video.mp4 HTTP/1.1\r\nHost: example.com\r\nRange: bytes=0-499\r\nAccept-Encoding: gzip\r\n\r\n",
+    )
+    .await;
 
     let mut resp_header = ResponseHeader::build(206, None).unwrap();
     resp_header
