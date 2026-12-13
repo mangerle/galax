@@ -135,7 +135,7 @@ impl CompositeDiscoveryClient {
         if let Some(old) = replaced {
             for (_, entry) in &subscriptions {
                 entry.abort_client_forwarders(&cid);
-                entry.cache.lock().remove(&cid);
+                entry.remove_cached_snapshot(&cid);
             }
             if let Err(e) = tokio::time::timeout(DISPOSE_TIMEOUT, old.dispose()).await {
                 log::warn!("服务发现客户端 [id={}] 替换前销毁超时: {:?}", cid, e);
@@ -146,12 +146,7 @@ impl CompositeDiscoveryClient {
             if !client.supports_service(&svc) {
                 continue;
             }
-            {
-                let mut order = entry.order.lock();
-                if !order.iter().any(|x| x == &cid) {
-                    order.push(cid.clone());
-                }
-            }
+            entry.ensure_order(&cid);
             let _ = self.register_one_source(&client, &svc, &entry).await;
             entry.publish();
         }
@@ -191,8 +186,7 @@ impl CompositeDiscoveryClient {
         };
         for entry in subscriptions {
             entry.abort_client_forwarders(id);
-            entry.order.lock().retain(|x| x != id);
-            if entry.cache.lock().remove(id).is_some() {
+            if entry.remove_source(id) {
                 entry.publish();
             }
         }
@@ -258,27 +252,15 @@ impl CompositeDiscoveryClient {
         let mut tasks = self.retry_tasks.lock();
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            let removed = loop {
-                tokio::select! {
-                    _ = entry.tx.closed() => {}
-                    _ = shutdown.cancelled() => return,
-                }
-
-                let mut map = subscriptions.lock();
-                let current_opt = map
-                    .get(&svc)
-                    .and_then(|cell| cell.get())
-                    .filter(|current| Arc::ptr_eq(current, &entry));
-                let Some(current) = current_opt else {
-                    return;
-                };
-                // 唤醒加锁窗口内若有并发 watch_service 重新订阅，receiver_count > 0，继续监听下一轮关闭
-                if current.tx.receiver_count() > 0 {
-                    continue;
-                }
-                break map.remove(&svc).and_then(|cell| cell.get().cloned());
-            };
-            let Some(removed) = removed else {
+            let Some(removed) = crate::hub::wait_and_remove_unused_entry(
+                &subscriptions,
+                &svc,
+                &entry,
+                &entry.tx,
+                Some(&shutdown),
+            )
+            .await
+            else {
                 return;
             };
             removed.cancelled.store(true, Ordering::Release);
@@ -365,7 +347,7 @@ impl CompositeDiscoveryClient {
         }
 
         let snapshot = rx.borrow_and_update().clone();
-        entry.cache.lock().insert(cid.clone(), snapshot);
+        entry.insert_snapshot(cid.clone(), snapshot);
 
         let handle = spawn_watch_forwarder_task(
             client.clone(),
@@ -438,7 +420,7 @@ pub(crate) fn spawn_watch_forwarder_task(
                     break;
                 }
                 let snap = rx.borrow().clone();
-                entry.cache.lock().insert(cid.clone(), snap);
+                entry.insert_snapshot(cid.clone(), snap);
                 entry.publish();
                 continue;
             }
@@ -467,7 +449,7 @@ pub(crate) fn spawn_watch_forwarder_task(
                             break 'watch;
                         }
                         let snap = new_rx.borrow_and_update().clone();
-                        entry.cache.lock().insert(cid.clone(), snap);
+                        entry.insert_snapshot(cid.clone(), snap);
                         entry.publish();
                         metrics
                             .watch_connected

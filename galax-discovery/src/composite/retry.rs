@@ -87,7 +87,7 @@ pub(crate) fn spawn_initial_fetch_retry(
                     }
                     let snapshot = rx.borrow_and_update().clone();
                     let len = snapshot.len();
-                    entry.cache.lock().insert(client_id.clone(), snapshot);
+                    entry.insert_snapshot(client_id.clone(), snapshot);
                     entry.publish();
                     let handle = spawn_watch_forwarder_task(
                         client.clone(),

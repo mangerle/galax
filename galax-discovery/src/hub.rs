@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::InstanceSnapshot;
 
@@ -73,5 +75,41 @@ impl WatchHub {
     /// 清空全部通道（用于客户端销毁时通知消费端退出）。
     pub(crate) fn clear(&self) {
         self.channels.lock().clear();
+    }
+}
+
+/// 公共订阅清理等待器：等待 `tx` 所有接收端释放（或收到停机取消信号），
+/// 在加锁窗口内二次确认 `receiver_count() == 0` 且条目指针一致后将其从注册表移除并返回。
+///
+/// 供 `CompositeDiscoveryClient` 与 `NacosDiscoveryClient` 共享，消除重复的清理监控循环。
+pub(crate) async fn wait_and_remove_unused_entry<V>(
+    map: &Mutex<HashMap<String, Arc<OnceCell<Arc<V>>>>>,
+    svc: &str,
+    entry: &Arc<V>,
+    tx: &watch::Sender<InstanceSnapshot>,
+    shutdown: Option<&CancellationToken>,
+) -> Option<Arc<V>> {
+    loop {
+        match shutdown {
+            Some(token) => {
+                tokio::select! {
+                    _ = tx.closed() => {}
+                    _ = token.cancelled() => return None,
+                }
+            }
+            None => tx.closed().await,
+        }
+
+        let mut guard = map.lock();
+        let current_opt = guard
+            .get(svc)
+            .and_then(|cell| cell.get())
+            .filter(|current| Arc::ptr_eq(current, entry));
+        let current = current_opt?;
+        if tx.receiver_count() > 0 {
+            continue;
+        }
+        let _ = current;
+        return guard.remove(svc).and_then(|cell| cell.get().cloned());
     }
 }
