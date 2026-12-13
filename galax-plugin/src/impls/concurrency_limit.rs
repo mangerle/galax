@@ -10,7 +10,8 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 fn default_concurrency_reject_msg() -> String {
     "Service Unavailable: concurrency limit exceeded".to_string()
@@ -18,6 +19,8 @@ fn default_concurrency_reject_msg() -> String {
 
 /// 最大可追踪的不同客户端 IP 数量上限，防止 DashMap 无限制膨胀 (RES-2)
 const MAX_TRACKED_IPS: usize = 10000;
+/// IP 映射表满载后触发全表清理的最小冷却窗口（毫秒），防止攻击者保持满表并发下每请求全分片扫描。
+const IP_EVICT_COOLDOWN_MS: u64 = 1000;
 
 /// 并发限制维度
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -47,8 +50,39 @@ pub struct ConcurrencyLimitConfig {
     pub reject_message: String,
 }
 
-type IpCounterMap = Arc<DashMap<IpAddr, Arc<AtomicUsize>>>;
-type IpGuardInfo = Option<(IpAddr, IpCounterMap)>;
+/// 带近似原子计数与冷却闸门的 IP 并发追踪表，消灭热路径 `DashMap::len()` 全分片锁扫描与满表清理风暴。
+struct IpCounterTable {
+    map: DashMap<IpAddr, Arc<AtomicUsize>>,
+    count: AtomicUsize,
+    created_at: Instant,
+    last_evict_ms: AtomicU64,
+}
+
+impl IpCounterTable {
+    fn new() -> Self {
+        Self {
+            map: DashMap::new(),
+            count: AtomicUsize::new(0),
+            created_at: Instant::now(),
+            last_evict_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn try_acquire_evict_cooldown(&self) -> bool {
+        let now_ms = u64::try_from(self.created_at.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(IP_EVICT_COOLDOWN_MS);
+        let prev = self.last_evict_ms.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < IP_EVICT_COOLDOWN_MS {
+            return false;
+        }
+        self.last_evict_ms
+            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+type IpGuardInfo = Option<(IpAddr, Arc<IpCounterTable>)>;
 
 /// 状态守卫：确保请求结束时仅递减一次并发计数，且计数归零时主动清理 IP 记录
 struct ConcurrencyGuard {
@@ -72,9 +106,13 @@ impl ConcurrencyGuard {
             let prev = galax_model::atomic_saturating_dec(&self.counter, Ordering::Relaxed);
             // 当计数归零时，若为 IP 计数器则主动淘汰条目防止内存泄漏 (RES-2)
             if prev <= 1
-                && let Some((ip, ref map)) = self.ip_info
+                && let Some((ip, ref table)) = self.ip_info
+                && table
+                    .map
+                    .remove_if(&ip, |_k, v| v.load(Ordering::Relaxed) == 0)
+                    .is_some()
             {
-                map.remove_if(&ip, |_k, v| v.load(Ordering::Relaxed) == 0);
+                galax_model::atomic_saturating_dec(&table.count, Ordering::Relaxed);
             }
         }
     }
@@ -92,7 +130,7 @@ pub struct ConcurrencyLimitPlugin {
     key_type: ConcurrencyKeyType,
     trust_xff: bool,
     global_counter: Arc<AtomicUsize>,
-    ip_counters: Arc<DashMap<IpAddr, Arc<AtomicUsize>>>,
+    ip_table: Arc<IpCounterTable>,
     reject_status: u16,
     reject_body: bytes::Bytes,
 }
@@ -120,34 +158,48 @@ impl ConcurrencyLimitPlugin {
             key_type: config.key_type,
             trust_xff: config.trust_x_forwarded_for,
             global_counter: Arc::new(AtomicUsize::new(0)),
-            ip_counters: Arc::new(DashMap::new()),
+            ip_table: Arc::new(IpCounterTable::new()),
             reject_status: config.reject_status,
             reject_body,
         })
     }
 
-    /// 获取或创建指定 IP 的并发计数器，带容量上限与清理保护 (RES-2)
+    /// 获取或创建指定 IP 的并发计数器，带 O(1) 容量探测与清理冷却保护 (RES-2)
     fn get_ip_counter(&self, ip: IpAddr) -> Option<Arc<AtomicUsize>> {
-        if let Some(c) = self.ip_counters.get(&ip) {
+        if let Some(c) = self.ip_table.map.get(&ip) {
             return Some(c.clone());
         }
 
-        if self.ip_counters.len() >= MAX_TRACKED_IPS {
-            // 容量满时先清理一轮计数已为 0 的条目
-            self.ip_counters
+        if self.ip_table.count.load(Ordering::Relaxed) >= MAX_TRACKED_IPS {
+            if !self.ip_table.try_acquire_evict_cooldown() {
+                return None;
+            }
+            // 仅在冷却期到期时清理一轮计数已为 0 的条目，并重算准确原子计数
+            self.ip_table
+                .map
                 .retain(|_, v| v.load(Ordering::Relaxed) > 0);
-            if self.ip_counters.len() >= MAX_TRACKED_IPS {
+            let remaining = self.ip_table.map.len();
+            self.ip_table.count.store(remaining, Ordering::Relaxed);
+            if remaining >= MAX_TRACKED_IPS {
                 log::warn!("ConcurrencyLimit: 追踪的客户端 IP 数量达到上限, 触发安全保护");
                 return None;
             }
         }
 
-        Some(
-            self.ip_counters
-                .entry(ip)
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-                .clone(),
-        )
+        let mut inserted = false;
+        let counter = self
+            .ip_table
+            .map
+            .entry(ip)
+            .or_insert_with(|| {
+                inserted = true;
+                Arc::new(AtomicUsize::new(0))
+            })
+            .clone();
+        if inserted {
+            self.ip_table.count.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(counter)
     }
 }
 impl GatewayPlugin for ConcurrencyLimitPlugin {
@@ -170,7 +222,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         }
         let mut plugin = Self::new(cfg)?;
         plugin.global_counter = self.global_counter.clone();
-        plugin.ip_counters = self.ip_counters.clone();
+        plugin.ip_table = self.ip_table.clone();
         Ok(Some(Arc::new(plugin)))
     }
 
@@ -205,7 +257,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                             });
                         }
                     };
-                    (c, Some((client_ip, self.ip_counters.clone())))
+                    (c, Some((client_ip, self.ip_table.clone())))
                 }
             };
 
@@ -302,20 +354,57 @@ mod tests {
 
     #[test]
     fn test_concurrency_guard_release_idempotency_and_cleanup() {
-        let ip_map = Arc::new(DashMap::new());
+        let ip_table = Arc::new(IpCounterTable::new());
         let ip = "192.168.1.1".parse::<IpAddr>().unwrap();
         let counter = Arc::new(AtomicUsize::new(1));
-        ip_map.insert(ip, counter.clone());
+        ip_table.map.insert(ip, counter.clone());
+        ip_table.count.store(1, Ordering::Relaxed);
 
-        let guard = ConcurrencyGuard::new(counter.clone(), Some((ip, ip_map.clone())));
+        let guard = ConcurrencyGuard::new(counter.clone(), Some((ip, ip_table.clone())));
 
         guard.release();
         assert_eq!(counter.load(Ordering::Relaxed), 0);
-        // 归零后已从 map 移除
-        assert!(!ip_map.contains_key(&ip));
+        // 归零后已从 map 移除并扣减原子计数
+        assert!(!ip_table.map.contains_key(&ip));
+        assert_eq!(ip_table.count.load(Ordering::Relaxed), 0);
 
         // 重复释放幂等
         guard.release();
         assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_ip_table_evict_cooldown_skips_redundant_full_scan() {
+        let plugin = ConcurrencyLimitPlugin::new(ConcurrencyLimitConfig {
+            max_concurrency: 10,
+            key_type: ConcurrencyKeyType::Ip,
+            trust_x_forwarded_for: false,
+            reject_status: 503,
+            reject_message: "busy".to_string(),
+        })
+        .unwrap();
+        let stale_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        plugin
+            .ip_table
+            .map
+            .insert(stale_ip, Arc::new(AtomicUsize::new(0)));
+        // 模拟已处于冷却期内且计数触达上限：必须直接拒绝而不得扫表清理 stale_ip
+        plugin
+            .ip_table
+            .count
+            .store(MAX_TRACKED_IPS, Ordering::Relaxed);
+        let now_ms = u64::try_from(plugin.ip_table.created_at.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(IP_EVICT_COOLDOWN_MS);
+        plugin
+            .ip_table
+            .last_evict_ms
+            .store(now_ms, Ordering::Relaxed);
+
+        assert!(plugin.get_ip_counter("10.0.0.2".parse().unwrap()).is_none());
+        assert!(
+            plugin.ip_table.map.contains_key(&stale_ip),
+            "冷却期内不得触发全表 retain 扫描"
+        );
     }
 }

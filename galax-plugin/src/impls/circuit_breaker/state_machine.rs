@@ -19,6 +19,10 @@ pub struct BreakerView {
     pub probe_timeout: Duration,
     /// Closed 态下滑动窗口已满且失败/慢调用均为 0，正常快成功响应可直接免锁跳过。
     pub window_clean: bool,
+    /// Closed 态下当前窗口内是否包含错误或慢调用（决定快成功路径是否需要异步推进滑窗）。
+    pub window_has_errors: bool,
+    /// 滑动窗口最大容量（供热路径原子快成功计数阈值对齐）。
+    pub sliding_window_size: usize,
     /// 慢调用判定阈值（毫秒），供 `response_filter` 无锁快路径直接比较。
     pub slow_call_duration_ms: u64,
 }
@@ -97,6 +101,8 @@ impl BreakerRuntime {
             probe_started_at: self.recovery.probe_started_at,
             probe_timeout: self.recovery.probe_timeout,
             window_clean: self.state == BreakerState::Closed && self.window.is_full_and_clean(),
+            window_has_errors: self.state == BreakerState::Closed && self.window.has_errors(),
+            sliding_window_size: self.window.thresholds.sliding_window_size,
             slow_call_duration_ms: self.slow_call_duration_ms,
         }
     }

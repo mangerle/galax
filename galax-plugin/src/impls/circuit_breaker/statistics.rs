@@ -74,6 +74,36 @@ impl SlidingWindow {
             && self.slow_count == 0
     }
 
+    /// 窗口内是否存在任意失败或慢调用记录。
+    #[inline]
+    pub fn has_errors(&self) -> bool {
+        self.failure_count > 0 || self.slow_count > 0
+    }
+
+    /// 批量记入无锁快路径累积的正常快成功调用（上界钳位到窗口尺寸，防止无谓循环）。
+    pub fn record_clean_batch(&mut self, count: usize) {
+        if count == 0 || self.thresholds.sliding_window_size == 0 {
+            return;
+        }
+        let n = count.min(self.thresholds.sliding_window_size);
+        if n == self.thresholds.sliding_window_size {
+            self.records.clear();
+            self.failure_count = 0;
+            self.slow_count = 0;
+            self.records.resize(
+                n,
+                CallRecord {
+                    is_failure: false,
+                    is_slow: false,
+                },
+            );
+            return;
+        }
+        for _ in 0..n {
+            self.record_call(false, false);
+        }
+    }
+
     pub fn should_open(&self) -> bool {
         let (total, failures, slow_calls) = self.counts();
         if total >= self.thresholds.minimum_number_of_calls {

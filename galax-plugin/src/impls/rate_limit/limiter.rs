@@ -1,8 +1,12 @@
 use std::borrow::Cow;
+use std::fmt::Write;
+use std::str::FromStr;
 use std::sync::Arc;
 
+use http::header::HeaderName;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 /// 限流 key 的最大长度(字节)。超长 key(如 1MB 级伪造 header 值)折叠为
 /// 64 位哈希,防止单条目的内存随请求头等量级膨胀(见 `KeySpec::extract`)。
@@ -65,67 +69,76 @@ pub enum KeySpec {
     },
 }
 
-impl KeySpec {
-    /// 返回 key 维度的可读标签,用于日志。
-    pub fn label(&self) -> &'static str {
-        match self {
-            KeySpec::Ip { .. } => "ip",
-            KeySpec::Header { .. } => "header",
-        }
-    }
+/// 构建期预编译后的限流 Key 提取规格，消除热路径 `HeaderName` 字符串查找与校验开销。
+#[derive(Debug, Clone)]
+pub enum CompiledKeySpec {
+    Ip { trust_x_forwarded_for: bool },
+    Header { name: HeaderName },
+}
 
-    /// 从当前请求中提取限流 key。
-    ///
-    /// 尽可能返回 `Cow::Borrowed` 直接借用请求头中的字符串，零堆分配；
-    /// 仅在必须格式化新字符串（TCP 直连地址）时返回 `Cow::Owned`。
-    ///
-    /// 提取失败时返回静态占位值（`"unknown"`、`"missing"`），
-    /// 保证 key 永不为空，失败请求归并同一桶统一计数，避免空 key 击穿。
-    pub fn extract<'s>(&self, session: &'s Session) -> Cow<'s, str> {
+impl KeySpec {
+    /// 校验配置期 Key 规格并在构造期预编译 HTTP 请求头名。
+    pub fn compile(&self) -> anyhow::Result<CompiledKeySpec> {
         match self {
             KeySpec::Ip {
                 trust_x_forwarded_for,
+            } => Ok(CompiledKeySpec::Ip {
+                trust_x_forwarded_for: *trust_x_forwarded_for,
+            }),
+            KeySpec::Header { name } => {
+                let header_name = HeaderName::from_str(name).map_err(|e| {
+                    anyhow::anyhow!(
+                        "限流 key.header.name [{}] 不是合法的 HTTP 头名: {}",
+                        name,
+                        e
+                    )
+                })?;
+                Ok(CompiledKeySpec::Header { name: header_name })
+            }
+        }
+    }
+}
+
+impl CompiledKeySpec {
+    /// 返回 key 维度的可读标签,用于日志。
+    pub fn label(&self) -> &'static str {
+        match self {
+            CompiledKeySpec::Ip { .. } => "ip",
+            CompiledKeySpec::Header { .. } => "header",
+        }
+    }
+
+    /// 从当前请求中提取限流 key（基于预编译 `HeaderName` 直接查表）。
+    pub fn extract<'s>(&self, session: &'s Session) -> Cow<'s, str> {
+        match self {
+            CompiledKeySpec::Ip {
+                trust_x_forwarded_for,
             } => {
-                // 仅在显式开启信任时才读取代理头(见枚举文档:默认不信任,防伪造绕过)。
-                // 共享实现校验代理头为合法 IP:垃圾 XFF 值(攻击者随机字符串)
-                // 此前直接作为限流 key,轮换值即可绕过单桶配额;校验后回落
-                // 真实 IP 桶,配额按真实客户端生效。IP 需格式化为字符串作为
-                // key(直连路径原本即需 to_string,代理头路径由零分配借用
-                // 变为一次分配,换取与 ip_restriction 的口径一致)。
                 if let Some(ip) =
                     crate::impls::client_ip::resolve_client_ip(session, *trust_x_forwarded_for)
                 {
                     return Cow::Owned(ip.to_string());
                 }
-                // 直连地址不可用(非 IP 套接字)且无有效代理头:静态占位值,
-                // 失败请求归并同一桶统一计数,避免空 key 击穿。
                 Cow::Borrowed("unknown")
             }
-            KeySpec::Header { name } => session
+            CompiledKeySpec::Header { name } => session
                 .req_header()
                 .headers
                 .get(name)
                 .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| {
-                    // key 长度上限:攻击者可发送 1MB 级唯一 header 值作为 key,
-                    // 每条目内存与请求头等量级(10 万条目即百 GB 级,MAX_ENTRIES
-                    // 只能约束条数无法约束字节量)。超长值折叠为 64 位哈希,
-                    // 长度恒为定值;同值仍同桶,限流语义不变(哈希碰撞仅造成
-                    // 两个超长值共桶,概率可忽略)。
                     if s.len() > MAX_KEY_BYTES {
-                        use sha2::{Digest, Sha256};
                         let digest = Sha256::digest(s.as_bytes());
                         let mut hex_buf = String::with_capacity(17);
                         hex_buf.push('h');
                         for b in &digest[..8] {
-                            use std::fmt::Write;
                             let _ = write!(&mut hex_buf, "{:02x}", b);
                         }
                         Cow::Owned(hex_buf)
                     } else {
-                        Cow::Borrowed(s) // 直接借用请求头，零堆分配
+                        Cow::Borrowed(s)
                     }
                 })
                 .unwrap_or(Cow::Borrowed("missing")),

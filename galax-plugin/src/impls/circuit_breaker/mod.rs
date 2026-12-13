@@ -21,6 +21,7 @@ use serde::Deserialize;
 use state_machine::BreakerView;
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// 熔断器配置参数
@@ -45,6 +46,8 @@ struct BreakerFallback {
 pub struct CircuitBreakerPlugin {
     fallback: BreakerFallback,
     runtime: Mutex<BreakerRuntime>,
+    /// Closed 态下正常快成功请求的免锁批量计数器，消除冷启动及偶发异常后的全量互斥锁串行化。
+    clean_successes: AtomicUsize,
     /// 请求热路径无锁读取的状态视图，由状态机变更后发布。
     view: ArcSwap<BreakerView>,
 }
@@ -71,11 +74,23 @@ impl CircuitBreakerPlugin {
                 body: bytes::Bytes::from(params.fallback_body),
             },
             runtime: Mutex::new(runtime),
+            clean_successes: AtomicUsize::new(0),
             view: ArcSwap::new(Arc::new(view)),
         }
     }
 
+    /// 将无锁累计的正常快成功次数批量同步回滑动窗口（仅 Closed 态生效）。
+    fn flush_clean_into(&self, runtime: &mut BreakerRuntime) {
+        let drained = self.clean_successes.swap(0, Ordering::AcqRel);
+        if drained > 0 && runtime.state == BreakerState::Closed {
+            runtime.window.record_clean_batch(drained);
+        }
+    }
+
     fn publish_view(&self, runtime: &BreakerRuntime) {
+        if runtime.state != BreakerState::Closed {
+            self.clean_successes.store(0, Ordering::Relaxed);
+        }
         let next = runtime.view();
         if **self.view.load() != next {
             self.view.store(Arc::new(next));
@@ -109,6 +124,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
                 Some(allow) => (allow, false, None),
                 None => {
                     let mut rt = self.runtime.lock();
+                    self.flush_clean_into(&mut rt);
                     let allow = rt.on_request(now);
                     let snapshot = (
                         allow,
@@ -148,6 +164,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             .get_state::<BreakerProbeState>()
             .and_then(|s| s.started_at);
         let mut runtime = self.runtime.lock();
+        self.flush_clean_into(&mut runtime);
         runtime.on_response(true, duration_ms, Instant::now(), probe_snapshot);
         self.publish_view(&runtime);
         Ok(())
@@ -164,11 +181,24 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             .upstream_start
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
-        // 数学不动点快路径：Closed 且滑动窗口已满且无任何失败/慢调用时，正常快成功响应
-        // 不改变窗口状态，直接免全局锁返回，将 200k QPS 正常流量锁竞争降为零。
+        // 高并发免锁快路径：
+        // 1. 窗口已满且纯净（window_clean == true）：零原子零锁直接放行；
+        // 2. Closed 态正常快成功（!is_failure && duration < slow_threshold）：
+        //    先无锁递增 clean_successes；仅当需要促进滑窗淘汰旧错或凑满窗口时才尝试非阻塞 try_lock() 刷盘，
+        //    争用发生时直接跳过锁，交由获锁线程或后续非争用请求批量合并写入。
         if !is_failure {
             let view = self.view.load();
             if view.window_clean && duration_ms < view.slow_call_duration_ms {
+                return Ok(());
+            }
+            if view.state == BreakerState::Closed && duration_ms < view.slow_call_duration_ms {
+                let pending = self.clean_successes.fetch_add(1, Ordering::Relaxed) + 1;
+                if (view.window_has_errors || pending >= view.sliding_window_size)
+                    && let Some(mut runtime) = self.runtime.try_lock()
+                {
+                    self.flush_clean_into(&mut runtime);
+                    self.publish_view(&runtime);
+                }
                 return Ok(());
             }
         }
@@ -176,6 +206,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
             .get_state::<BreakerProbeState>()
             .and_then(|s| s.started_at);
         let mut runtime = self.runtime.lock();
+        self.flush_clean_into(&mut runtime);
         runtime.on_response(is_failure, duration_ms, Instant::now(), probe_snapshot);
         self.publish_view(&runtime);
         Ok(())

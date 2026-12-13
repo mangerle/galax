@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -21,7 +20,7 @@ mod limiter;
 mod sliding_window;
 mod token_bucket;
 
-use limiter::{KeySpec, RateLimitDecision, RateLimiter};
+use limiter::{CompiledKeySpec, KeySpec, RateLimitDecision, RateLimiter};
 use sliding_window::SlidingWindowLimiter;
 use token_bucket::TokenBucketLimiter;
 
@@ -120,7 +119,7 @@ struct RateLimitRuntimeConfig {
     /// 模板限流器,用于为新 key 克隆出配置相同、状态独立的实例。
     template: Arc<dyn RateLimiter>,
     /// 限流 key 维度。`None` 表示不区分请求方,所有请求共用一个桶。
-    key_spec: Option<KeySpec>,
+    key_spec: Option<CompiledKeySpec>,
     /// 被限流时返回的状态码。
     rejected_status: u16,
     /// 被限流时返回的响应体(构建期预构建为 Bytes, 拒绝路径共享只读配置，零拷贝)。
@@ -193,81 +192,96 @@ impl RateLimitPlugin {
     }
 
     fn evict_idle(&self, now: Instant) {
-        {
-            // 降频闸门:未到最小间隔直接跳过。last_evict 仅存 Instant 且单调
-            // 递增(每次写入均为当前时刻),duration_since 不会下溢。
-            let mut last = self.last_evict.lock();
-            if last.is_some_and(|t| now.saturating_duration_since(t) < EVICT_MIN_INTERVAL) {
-                return;
-            }
-            *last = Some(now);
+        // 非阻塞 try_lock: 已有并发线程正在执行驱逐时当前请求立即放行，消除请求线程阻塞排队。
+        let Some(mut last) = self.last_evict.try_lock() else {
+            return;
+        };
+        if last.is_some_and(|t| now.saturating_duration_since(t) < EVICT_MIN_INTERVAL) {
+            return;
         }
+        *last = Some(now);
+        drop(last);
+
         let now_ms = self.elapsed_ms(now);
         let ttl_ms = u64::try_from(IDLE_TTL.as_millis()).unwrap_or(u64::MAX);
         // 启动/创建不足 IDLE_TTL 时尚无条目可能超期，直接跳过避免误清全部桶
-        let Some(cutoff_ms) = now_ms.checked_sub(ttl_ms) else {
-            return;
-        };
-        let before = self.entries.len() + self.ip_entries.len();
-        self.entries
-            .retain(|_, entry| entry.last_access_ms.load(Ordering::Relaxed) > cutoff_ms);
-        self.ip_entries
-            .retain(|_, entry| entry.last_access_ms.load(Ordering::Relaxed) > cutoff_ms);
-        let after = self.entries.len() + self.ip_entries.len();
-        self.entry_count.store(after, Ordering::Relaxed);
-        if before != after {
-            log::info!(
-                "限流插件 DashMap 触发空闲清理:清理前 {} 个,清理后 {} 个",
-                before,
-                after
-            );
+        if let Some(cutoff_ms) = now_ms.checked_sub(ttl_ms) {
+            let before = self.entries.len() + self.ip_entries.len();
+            self.entries
+                .retain(|_, entry| entry.last_access_ms.load(Ordering::Relaxed) > cutoff_ms);
+            self.ip_entries
+                .retain(|_, entry| entry.last_access_ms.load(Ordering::Relaxed) > cutoff_ms);
+            let after = self.entries.len() + self.ip_entries.len();
+            self.entry_count.store(after, Ordering::Relaxed);
+            if before != after {
+                log::info!(
+                    "限流插件 DashMap 触发空闲清理:清理前 {} 个,清理后 {} 个",
+                    before,
+                    after
+                );
+            } else {
+                log::debug!(
+                    "限流插件 DashMap 空闲清理无过期条目(当前 {} 个,超过上限 {}),保持现状",
+                    after,
+                    MAX_ENTRIES
+                );
+            }
+            if after > MAX_ENTRIES {
+                self.evict_lru();
+            }
         } else {
-            // 无过期条目(攻击者保持活跃 key 的常态):info 会按请求频率刷屏,降为 debug
-            log::debug!(
-                "限流插件 DashMap 空闲清理无过期条目(当前 {} 个,超过上限 {}),保持现状",
-                after,
-                MAX_ENTRIES
-            );
-        }
-
-        // 空闲清理未把表压回上限(持续轮换 key 时每条都"新鲜",retain 无收益):
-        // 硬性 LRU 淘汰超出部分,让 MAX_ENTRIES 成为真正的内存硬上限。见
-        // [`Self::evict_lru`]。
-        if after > MAX_ENTRIES {
-            self.evict_lru();
+            let current = self.entries.len() + self.ip_entries.len();
+            self.entry_count.store(current, Ordering::Relaxed);
+            if current > MAX_ENTRIES {
+                self.evict_lru();
+            }
         }
     }
 
+    /// 栈上定长采样近似 LRU 淘汰：通过 512 槽栈上数组估计分位淘汰阈值，
+    /// 彻底消灭每轮分配 10 万条 `Vec<u64>`（~800KB）的大内存抖动，再分小批截断超出部分。
     fn evict_lru_map<K: Eq + std::hash::Hash + Clone>(map: &DashMap<K, Entry>) {
+        const SAMPLE_CAP: usize = 512;
+        const BATCH_CAP: usize = 256;
+
         let total = map.len();
         let excess = total.saturating_sub(MAX_ENTRIES);
         if excess == 0 {
             return;
         }
-        let mut times: Vec<u64> = Vec::with_capacity(total);
-        times.extend(
-            map.iter()
-                .map(|e| e.value().last_access_ms.load(Ordering::Relaxed)),
-        );
-        let evict_count = excess.min(times.len());
-        if evict_count == 0 {
-            return;
+        let mut samples = [0u64; SAMPLE_CAP];
+        let mut sample_len = 0usize;
+        let stride = (total / SAMPLE_CAP).max(1);
+        for (idx, entry) in map.iter().enumerate() {
+            if idx % stride == 0 {
+                samples[sample_len] = entry.value().last_access_ms.load(Ordering::Relaxed);
+                sample_len += 1;
+                if sample_len == SAMPLE_CAP {
+                    break;
+                }
+            }
         }
-        let (_, nth, _) = times.select_nth_unstable(evict_count - 1);
-        let cutoff = *nth;
-        map.retain(|_, entry| entry.last_access_ms.load(Ordering::Relaxed) >= cutoff);
+        if sample_len > 0 {
+            let evict_idx = ((excess as f64 / total as f64) * sample_len as f64)
+                .ceil()
+                .max(1.0) as usize;
+            let pivot = evict_idx.min(sample_len) - 1;
+            let (_, nth, _) = samples[..sample_len].select_nth_unstable(pivot);
+            let cutoff = *nth;
+            map.retain(|_, entry| entry.last_access_ms.load(Ordering::Relaxed) >= cutoff);
+        }
 
-        let remaining = map.len();
-        if remaining > MAX_ENTRIES {
-            let need_more = remaining - MAX_ENTRIES;
-            let tie_keys: Vec<K> = map
-                .iter()
-                .filter(|e| e.value().last_access_ms.load(Ordering::Relaxed) == cutoff)
-                .take(need_more)
-                .map(|e| e.key().clone())
-                .collect();
-            for k in tie_keys {
-                map.remove(&k);
+        // 若大量同毫秒时间戳打平导致残留仍超限，分小批定量截断（单次 Vec 上限 256 个 key）
+        let mut batch_keys: Vec<K> = Vec::with_capacity(BATCH_CAP);
+        while map.len() > MAX_ENTRIES {
+            let need = (map.len() - MAX_ENTRIES).min(BATCH_CAP);
+            batch_keys.clear();
+            batch_keys.extend(map.iter().take(need).map(|e| e.key().clone()));
+            if batch_keys.is_empty() {
+                break;
+            }
+            for k in &batch_keys {
+                map.remove(k);
             }
         }
     }
@@ -318,7 +332,7 @@ impl GatewayPlugin for RateLimitPlugin {
                 }
 
                 // IP 模式快路径：直接以栈值 `IpAddr` 查表，零 `ip.to_string()` 堆分配
-                let limiter = if let KeySpec::Ip {
+                let limiter = if let CompiledKeySpec::Ip {
                     trust_x_forwarded_for,
                 } = spec
                     && let Some(ip) =
@@ -372,9 +386,9 @@ impl GatewayPlugin for RateLimitPlugin {
                     let mut headers: Vec<ShortCircuitHeader> = Vec::with_capacity(1);
                     if let Some(ms) = retry_after_ms {
                         // Retry-After 按 HTTP 规范以秒为单位,向上取整
-                        let secs = ((ms as f64) / 1000.0).ceil() as u64;
+                        let secs = ms.div_ceil(1000);
                         if secs > 0
-                            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+                            && let Some(val) = u64_header_value(secs)
                         {
                             headers.push((RETRY_AFTER, val));
                         }
@@ -409,14 +423,8 @@ fn validate_rate_limit_config(config: &RateLimitConfig) -> anyhow::Result<()> {
             config.rejected_status
         );
     }
-    if let Some(KeySpec::Header { name }) = &config.key {
-        http::header::HeaderName::from_str(name).map_err(|e| {
-            anyhow::anyhow!(
-                "限流 key.header.name [{}] 不是合法的 HTTP 头名: {}",
-                name,
-                e
-            )
-        })?;
+    if let Some(key) = &config.key {
+        let _ = key.compile()?;
     }
     match &config.algorithm {
         AlgorithmSpec::TokenBucket {
@@ -455,7 +463,11 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         validate_rate_limit_config(&config)?;
         let template = Self::build_template(&config.algorithm)?;
-        let shared_limiter = if config.key.is_none() {
+        let key_spec = match &config.key {
+            Some(spec) => Some(spec.compile()?),
+            None => None,
+        };
+        let shared_limiter = if key_spec.is_none() {
             Some(template.new_instance())
         } else {
             None
@@ -463,7 +475,7 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
         Ok(Arc::new(RateLimitPlugin {
             runtime: RateLimitRuntimeConfig {
                 template,
-                key_spec: config.key,
+                key_spec,
                 rejected_status: config.rejected_status,
                 rejected_message: bytes::Bytes::from(config.rejected_message),
             },
@@ -475,6 +487,22 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
             last_evict: parking_lot::Mutex::new(None),
         }))
     }
+}
+
+/// 在栈上将正整数编码为 `HeaderValue`，避免 `Retry-After` 拒绝路径的堆 `String` 分配。
+#[inline]
+fn u64_header_value(mut n: u64) -> Option<HeaderValue> {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    HeaderValue::from_bytes(&buf[idx..]).ok()
 }
 
 crate::register_plugin!(
