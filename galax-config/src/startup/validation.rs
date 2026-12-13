@@ -69,9 +69,17 @@ impl GatewayConfig {
                     anyhow::bail!("动态配置源 Nacos 的 data_id 不能为空");
                 }
             }
-            DynamicConfigSpec::Mysql { url } => {
+            DynamicConfigSpec::Mysql {
+                url,
+                tls_sni_servername,
+            } => {
                 if url.trim().is_empty() {
                     anyhow::bail!("动态配置源 Mysql 的 url 不能为空");
+                }
+                if let Some(sni) = tls_sni_servername
+                    && sni.trim().is_empty()
+                {
+                    anyhow::bail!("动态配置源 Mysql 的 tls_sni_servername 不能为空");
                 }
             }
         }

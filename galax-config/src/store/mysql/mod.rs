@@ -58,9 +58,9 @@ where
 
 pub use galax_model::secret::mask_mysql_url;
 
-/// 校验并解析 `mysql://` 连接串。
-fn parse_mysql_url(raw: &str) -> Result<MySqlConnectOptions> {
-    let opts: MySqlConnectOptions = raw
+/// 校验并解析 `mysql://` 连接串，可选覆盖 TLS SNI 服务器名。
+fn parse_mysql_options(raw: &str, tls_sni_servername: Option<&str>) -> Result<MySqlConnectOptions> {
+    let mut opts: MySqlConnectOptions = raw
         .parse()
         .with_context(|| format!("解析 MySQL 连接串失败: {}", mask_mysql_url(raw)))?;
     let host = opts.get_host().trim();
@@ -73,6 +73,13 @@ fn parse_mysql_url(raw: &str) -> Result<MySqlConnectOptions> {
     let db = opts.get_database().unwrap_or("").trim();
     if db.is_empty() {
         anyhow::bail!("MySQL 连接串缺少数据库名: {}", mask_mysql_url(raw));
+    }
+    if let Some(sni) = tls_sni_servername {
+        let sni = sni.trim();
+        if sni.is_empty() {
+            anyhow::bail!("MySQL 配置的 tls_sni_servername 不能为空");
+        }
+        opts = opts.tls_sni_servername(sni);
     }
     Ok(opts)
 }
@@ -114,14 +121,25 @@ impl MysqlConfigStore {
     /// # Errors
     /// 连接串非法、建池超时或表未就绪时返回错误。
     pub async fn new(url: &str) -> ConfigStoreResult<Self> {
-        Self::try_new(url)
+        Self::with_tls_sni(url, None).await
+    }
+
+    /// 异步连接 MySQL 并支持显式覆盖 TLS SNI 服务器名，校验 `config_snapshots` 表存在性后构造配置仓库。
+    ///
+    /// # Errors
+    /// 连接串或 SNI 非法、建池超时或表未就绪时返回错误。
+    pub async fn with_tls_sni(
+        url: &str,
+        tls_sni_servername: Option<&str>,
+    ) -> ConfigStoreResult<Self> {
+        Self::try_new(url, tls_sni_servername)
             .await
             .map_err(|error| StoreError::from_anyhow("构造 MySQL 配置仓库", error))
     }
 
-    async fn try_new(url: &str) -> Result<Self> {
+    async fn try_new(url: &str, tls_sni_servername: Option<&str>) -> Result<Self> {
         let masked = mask_mysql_url(url);
-        let opts = parse_mysql_url(url)?;
+        let opts = parse_mysql_options(url, tls_sni_servername)?;
         let pool = tokio::time::timeout(
             CONNECT_TIMEOUT,
             MySqlPoolOptions::new()

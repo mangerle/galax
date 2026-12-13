@@ -14,6 +14,9 @@ pub enum DynamicConfigSpec {
     Mysql {
         /// sqlx 连接串,例如 "mysql://root:secret@127.0.0.1:3306/galax"
         url: String,
+        /// 可选 TLS SNI 服务器名覆盖，便于代理或自定义证书域名场景开启 MySQL TLS 校验。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_sni_servername: Option<String>,
     },
     /// 基于 Nacos 配置中心的动态配置源。
     Nacos {
@@ -36,9 +39,13 @@ impl std::fmt::Debug for DynamicConfigSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::File { path } => f.debug_struct("File").field("path", path).finish(),
-            Self::Mysql { url } => f
+            Self::Mysql {
+                url,
+                tls_sni_servername,
+            } => f
                 .debug_struct("Mysql")
                 .field("url", &galax_model::secret::mask_mysql_url(url))
+                .field("tls_sni_servername", tls_sni_servername)
                 .finish(),
             Self::Nacos {
                 server_addr,

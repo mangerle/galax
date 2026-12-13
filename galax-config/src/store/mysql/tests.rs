@@ -18,8 +18,59 @@ fn test_mask_mysql_url_hides_password() {
 
 #[test]
 fn test_parse_mysql_url_rejects_missing_db_or_zero_port() {
-    assert!(parse_mysql_url("mysql://user:pass@127.0.0.1:3306").is_err());
-    assert!(parse_mysql_url("mysql://user:pass@127.0.0.1:0/galax").is_err());
+    assert!(parse_mysql_options("mysql://user:pass@127.0.0.1:3306", None).is_err());
+    assert!(parse_mysql_options("mysql://user:pass@127.0.0.1:0/galax", None).is_err());
+}
+
+#[test]
+fn test_parse_mysql_options_supports_tls_sni_override() {
+    let url = "mysql://user:pass@10.0.0.8:3306/galax?ssl-mode=VERIFY_IDENTITY&tls-sni-servername=db.internal.local";
+    let opts = parse_mysql_options(url, None).unwrap();
+    let debug_str = format!("{opts:?}");
+    assert!(
+        debug_str.contains("db.internal.local"),
+        "URL 查询参数中的 tls-sni-servername 应被正确解析: {debug_str}"
+    );
+
+    let overridden = parse_mysql_options(url, Some("custom-cert.example.com")).unwrap();
+    let overridden_debug = format!("{overridden:?}");
+    assert!(
+        overridden_debug.contains("custom-cert.example.com"),
+        "显式 tls_sni_servername 应覆盖连接串默认值: {overridden_debug}"
+    );
+
+    assert!(
+        parse_mysql_options(url, Some("   ")).is_err(),
+        "空白 tls_sni_servername 应被拒绝"
+    );
+}
+
+#[test]
+fn test_dynamic_config_spec_mysql_tls_sni_deserialization() {
+    let legacy_yaml = r#"
+type: Mysql
+url: mysql://root:pass@127.0.0.1:3306/galax
+"#;
+    let legacy: crate::DynamicConfigSpec = yaml_serde::from_str(legacy_yaml).unwrap();
+    match legacy {
+        crate::DynamicConfigSpec::Mysql {
+            tls_sni_servername, ..
+        } => assert!(tls_sni_servername.is_none()),
+        _ => panic!("应反序列化为 Mysql 配置源"),
+    }
+
+    let sni_yaml = r#"
+type: Mysql
+url: mysql://root:pass@127.0.0.1:3306/galax?ssl-mode=VERIFY_IDENTITY
+tls_sni_servername: mysql-gw.example.com
+"#;
+    let sni_cfg: crate::DynamicConfigSpec = yaml_serde::from_str(sni_yaml).unwrap();
+    match sni_cfg {
+        crate::DynamicConfigSpec::Mysql {
+            tls_sni_servername, ..
+        } => assert_eq!(tls_sni_servername.as_deref(), Some("mysql-gw.example.com")),
+        _ => panic!("应反序列化为 Mysql 配置源"),
+    }
 }
 
 #[test]

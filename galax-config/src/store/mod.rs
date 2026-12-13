@@ -37,7 +37,10 @@ impl DynamicConfigSpec {
                 Self::build_nacos(server_addr, namespace, group, data_id, username, password)
                     .await?
             }
-            DynamicConfigSpec::Mysql { url } => Self::build_mysql(url).await?,
+            DynamicConfigSpec::Mysql {
+                url,
+                tls_sni_servername,
+            } => Self::build_mysql(url, tls_sni_servername.as_deref()).await?,
         };
         Ok(CachedConfigStore::new(backend).await?)
     }
@@ -75,12 +78,16 @@ impl DynamicConfigSpec {
         Ok(Arc::new(store))
     }
 
-    async fn build_mysql(url: &str) -> ConfigStoreResult<Arc<dyn ConfigStore>> {
+    async fn build_mysql(
+        url: &str,
+        tls_sni_servername: Option<&str>,
+    ) -> ConfigStoreResult<Arc<dyn ConfigStore>> {
         log::info!(
-            "正在初始化 MySQL 动态配置 [connection={}]",
-            mysql::mask_mysql_url(url)
+            "正在初始化 MySQL 动态配置 [connection={}, tls_sni={:?}]",
+            mysql::mask_mysql_url(url),
+            tls_sni_servername
         );
-        let store = MysqlConfigStore::new(url).await?;
+        let store = MysqlConfigStore::with_tls_sni(url, tls_sni_servername).await?;
         Ok(Arc::new(store))
     }
 }
