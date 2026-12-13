@@ -185,7 +185,7 @@ impl Drop for BodyMemoryReservation {
 ///
 /// 构建上下文在实例创建后注入预算；使用 `OnceLock` 实现无锁只读获取，
 /// 彻底消除请求热路径上的 `RwLock::read()` 开销。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct BodyBudgetCell {
     budget: std::sync::OnceLock<BodyMemoryBudget>,
 }

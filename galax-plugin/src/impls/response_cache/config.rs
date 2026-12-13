@@ -192,14 +192,37 @@ pub(super) fn is_not_modified_since(ims_str: &str, last_mod_str: &str) -> bool {
     }
 }
 
+/// 零堆分配判断 ASCII 字符串是否包含指定小写子串（忽略大小写）。
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|win| win.eq_ignore_ascii_case(n))
+}
+
+/// 零堆分配剥离 ASCII 大小写不敏感前缀。
+#[inline]
+fn strip_prefix_ascii_ignore_case<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let pb = prefix_lower.as_bytes();
+    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        Some(&s[pb.len()..])
+    } else {
+        None
+    }
+}
+
 /// 检查请求端 Cache-Control 是否包含强制刷新指令 (no-cache, no-store, max-age=0)
 pub(super) fn should_bypass_cache(cc_header: &str) -> bool {
     for directive in cc_header.split(',') {
-        let part = directive.trim().to_lowercase();
-        if part == "no-cache" || part == "no-store" {
+        let part = directive.trim();
+        if part.eq_ignore_ascii_case("no-cache") || part.eq_ignore_ascii_case("no-store") {
             return true;
         }
-        if let Some(val) = part.strip_prefix("max-age=")
+        if let Some(val) = strip_prefix_ascii_ignore_case(part, "max-age=")
             && let Ok(secs) = val.trim().parse::<u64>()
             && secs == 0
         {
@@ -215,22 +238,24 @@ pub(super) fn parse_cache_control(cc_header: Option<&str>, default_ttl: u64) -> 
         return (true, Duration::from_secs(default_ttl));
     };
 
-    let lower = cc.to_lowercase();
     // RFC 7234 §5.2.2.2 / §5.2.2.8: no-store、no-cache 或 private 禁止网关直接作为共享缓存复用
-    if lower.contains("no-store") || lower.contains("no-cache") || lower.contains("private") {
+    if contains_ascii_ignore_case(cc, "no-store")
+        || contains_ascii_ignore_case(cc, "no-cache")
+        || contains_ascii_ignore_case(cc, "private")
+    {
         return (false, Duration::ZERO);
     }
 
     // 优先解析 s-maxage (代理/网关专用 TTL)，其次解析 max-age
     let mut ttl_secs = default_ttl;
-    for directive in lower.split(',') {
+    for directive in cc.split(',') {
         let part = directive.trim();
-        if let Some(val) = part.strip_prefix("s-maxage=") {
+        if let Some(val) = strip_prefix_ascii_ignore_case(part, "s-maxage=") {
             if let Ok(secs) = val.trim().parse::<u64>() {
                 ttl_secs = secs;
                 break;
             }
-        } else if let Some(val) = part.strip_prefix("max-age=")
+        } else if let Some(val) = strip_prefix_ascii_ignore_case(part, "max-age=")
             && let Ok(secs) = val.trim().parse::<u64>()
         {
             ttl_secs = secs;

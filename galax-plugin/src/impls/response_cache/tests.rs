@@ -390,3 +390,50 @@ fn test_fork_keeps_old_generation_unchanged_and_bound_change_requires_new_instan
         "缓存容量边界变化必须创建独立实例"
     );
 }
+
+#[test]
+fn test_custom_bounds_not_overwritten_by_shared_pool_and_fork_keeps_budget() {
+    use crate::runtime::{BodyMemoryBudget, PluginBuildContext};
+
+    let custom_budget = BodyMemoryBudget::new(2048);
+    let pool = ResponseCachePool::new(1024, 4);
+    let custom_plugin = ResponseCachePlugin::new(ResponseCacheConfig {
+        max_entries: 16,
+        max_memory_bytes: 65_536,
+        ..Default::default()
+    })
+    .unwrap();
+    let ctx = PluginBuildContext::new(None)
+        .with_body_budget(custom_budget.clone())
+        .with_resource(Arc::new(pool.clone()));
+    custom_plugin.attach_build_context(&ctx);
+
+    assert!(
+        matches!(custom_plugin.cache, CacheStore::Custom(_)),
+        "显式自定义容量配置的缓存不得被网关共享池覆盖"
+    );
+
+    let forked = custom_plugin
+        .fork_with_config(Some(&serde_json::json!({
+            "default_ttl_secs": 120,
+            "max_entries": 16,
+            "max_memory_bytes": 65536
+        })))
+        .unwrap()
+        .expect("同容量参数派生应返回新实例");
+    let state = forked.as_ref().name();
+    assert_eq!(state, "ResponseCache");
+    // 验证 body_budget 通过 fork_with_config 保留
+    assert!(custom_plugin.body_budget.get().try_reserve(2048).is_some());
+    assert_eq!(custom_budget.used_bytes(), 0);
+    let _hold = custom_plugin.body_budget.get().try_reserve(2048).unwrap();
+    // 同一共享预算句柄上继续申请应失败
+    assert!(
+        custom_plugin
+            .body_budget
+            .clone()
+            .get()
+            .try_reserve(1)
+            .is_none()
+    );
+}

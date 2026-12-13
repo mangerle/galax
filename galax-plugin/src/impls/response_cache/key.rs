@@ -1,4 +1,4 @@
-use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::fmt::{Display, Formatter, Result as FmtResult, Write};
 
 use super::ResponseCacheRuntime;
 
@@ -112,15 +112,9 @@ impl ResponseCacheKey {
     }
 }
 
-/// 以长度前缀写入一个由外部标识组成的 Key 片段，避免分隔符碰撞。
+/// 以长度前缀写入一个由外部标识组成的 Key 片段，避免分隔符碰撞（零临时 `String` 分配）。
 fn push_len_prefixed(target: &mut String, name: &str, value: &str) {
-    target.push('[');
-    target.push_str(name);
-    target.push(':');
-    target.push_str(&value.len().to_string());
-    target.push(':');
-    target.push_str(value);
-    target.push(']');
+    let _ = write!(target, "[{name}:{}:{value}]", value.len());
 }
 
 impl From<String> for ResponseCacheKey {

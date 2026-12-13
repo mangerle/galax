@@ -130,8 +130,8 @@ pub struct TrafficMirrorPlugin {
     strip_headers: Vec<String>,
     /// 插件销毁或热更新淘汰时取消所有在途镜像任务，避免孤儿协程滞留
     shutdown: CancellationToken,
-    /// 由构建上下文注入的负载均衡端点解析器，避免进程级全局单例串台。
-    resolver: parking_lot::RwLock<Option<Arc<dyn ServiceEndpointResolver>>>,
+    /// 由构建上下文单次注入的负载均衡端点解析器（无锁只读，消除热路径 RwLock 与 Arc::clone）。
+    resolver: OnceLock<Arc<dyn ServiceEndpointResolver>>,
     /// 当前网关实例共享的 Body 缓冲预算。
     body_budget: BodyBudgetCell,
     /// 最大并发镜像上限（用于构造有界分发通道容量）。
@@ -220,7 +220,7 @@ impl TrafficMirrorPlugin {
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             strip_headers,
             shutdown: CancellationToken::new(),
-            resolver: parking_lot::RwLock::new(None),
+            resolver: OnceLock::new(),
             body_budget: BodyBudgetCell::default(),
             max_concurrent,
             dispatch_tx: std::sync::OnceLock::new(),
@@ -240,7 +240,7 @@ impl TrafficMirrorPlugin {
                 Some(format!("{}{}", base, path))
             }
             MirrorTarget::LoadBalance { service, is_tls } => {
-                let resolver = self.resolver.read().clone()?;
+                let resolver = self.resolver.get()?;
                 let base = resolver.resolve_service_base_url(service, *is_tls)?;
                 Some(format!("{}{}", base.trim_end_matches('/'), path))
             }

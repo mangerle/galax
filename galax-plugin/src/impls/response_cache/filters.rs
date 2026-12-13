@@ -1,12 +1,11 @@
 use super::*;
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
-use crate::runtime::{BodyBudgetCell, PluginBuildContext};
+use crate::runtime::PluginBuildContext;
 use crate::traits::{
     GatewayPlugin, HookOutput, PluginAction, PluginErrorPolicy, PluginPhase, PluginPhases,
     ResponseBodyAction, ShortCircuitHeader,
 };
-use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::HeaderValue;
 use http::header::{AGE, ETAG, HeaderName, LAST_MODIFIED};
@@ -24,7 +23,7 @@ impl GatewayPlugin for ResponseCachePlugin {
     fn attach_build_context(&self, context: &PluginBuildContext) {
         self.body_budget.set(context.body_budget());
         if let Some(pool) = context.resource::<ResponseCachePool>() {
-            self.cache.store(Arc::new(pool.cache()));
+            self.cache.attach_shared_pool(pool.as_ref());
         }
     }
 
@@ -52,11 +51,11 @@ impl GatewayPlugin for ResponseCachePlugin {
             return Ok(None);
         }
         Ok(Some(Arc::new(Self {
-            cache: ArcSwap::new(self.cache.load_full()),
+            cache: self.cache.fork_shared(),
             runtime: build_runtime(&config),
             max_memory_bytes: config.max_memory_bytes,
             max_entries: config.max_entries,
-            body_budget: BodyBudgetCell::default(),
+            body_budget: self.body_budget.clone(),
         })))
     }
 
@@ -195,7 +194,7 @@ impl ResponseCachePlugin {
         cache_key: &ResponseCacheKey,
         has_auth_credentials: bool,
     ) -> Option<PluginAction> {
-        let entry = self.cache.load().get(cache_key)?;
+        let entry = self.cache.get().get(cache_key)?;
         if entry.created_at.elapsed() > entry.ttl
             || !authenticated_cache_entry_can_serve(&self.runtime, &entry, has_auth_credentials)
         {
@@ -249,7 +248,7 @@ impl ResponseCachePlugin {
             entry.ttl.as_secs()
         );
         self.cache
-            .load()
+            .get()
             .insert(state.cache_key.clone(), Arc::new(entry));
     }
 }
@@ -353,7 +352,7 @@ fn not_modified_action(
     if let Ok(hv) = HeaderValue::from_str(value) {
         headers.push((validator, hv));
     }
-    if let Ok(age_hv) = HeaderValue::from_str(&age_secs.to_string()) {
+    if let Some(age_hv) = u64_header_value(age_secs) {
         headers.push((AGE, age_hv));
     }
     headers.push((
@@ -379,7 +378,7 @@ fn full_cache_hit_action(
     for (name, value) in entry.headers.iter() {
         headers.push((name.clone(), value.clone()));
     }
-    if let Ok(age_hv) = HeaderValue::from_str(&age_secs.to_string()) {
+    if let Some(age_hv) = u64_header_value(age_secs) {
         headers.push((AGE, age_hv));
     }
     headers.push((
@@ -396,17 +395,36 @@ fn full_cache_hit_action(
     }
 }
 
+/// 在栈上把无符号整数编码为 ASCII `HeaderValue`，避免 `u64::to_string` 的临时堆分配。
+fn u64_header_value(mut n: u64) -> Option<HeaderValue> {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    HeaderValue::from_bytes(&buf[idx..]).ok()
+}
+
 fn disallowed_vary(headers: &http::HeaderMap, configured_vary: &[String]) -> Option<String> {
     headers
         .get_all(http::header::VARY)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .map(|value| value.trim().to_ascii_lowercase())
+        .map(str::trim)
         .find(|value| {
             !value.is_empty()
-                && (value == "*" || !configured_vary.iter().any(|header| header == value))
+                && (*value == "*"
+                    || !configured_vary
+                        .iter()
+                        .any(|header| header.eq_ignore_ascii_case(value)))
         })
+        .map(str::to_ascii_lowercase)
 }
 
 fn joined_cache_control(headers: &http::HeaderMap) -> Option<String> {

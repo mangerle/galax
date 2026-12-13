@@ -105,8 +105,12 @@ fn release_cpu_sampler() {
     if let Some(((stop, thread), handle)) = sampler {
         stop.store(true, Ordering::Release);
         thread.unpark();
-        let _ = handle.join();
         GLOBAL_CPU_BITS.store(0, Ordering::Relaxed);
+        // 若在 Tokio 异步工作线程上随最后一个旧代际插件析构（如热更新退场），
+        // 严禁同步 join() 阻塞事件循环；后台采样线程会在唤醒后自行探测 stop 并退出。
+        if tokio::runtime::Handle::try_current().is_err() {
+            let _ = handle.join();
+        }
     }
 }
 

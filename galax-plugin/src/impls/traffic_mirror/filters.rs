@@ -28,7 +28,9 @@ impl GatewayPlugin for TrafficMirrorPlugin {
     }
 
     fn attach_build_context(&self, context: &PluginBuildContext) {
-        *self.resolver.write() = context.service_resolver();
+        if let Some(resolver) = context.service_resolver() {
+            let _ = self.resolver.set(resolver);
+        }
         self.body_budget.set(context.body_budget());
     }
 

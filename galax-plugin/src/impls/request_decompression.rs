@@ -1,6 +1,6 @@
 use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
-use crate::runtime::{BodyBudgetCell, PluginBuildContext};
+use crate::runtime::{BodyBudgetCell, BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -87,28 +87,35 @@ fn read_bounded<R: Read>(
     }
 }
 
-/// 统一处理解压结果：将解压增量纳入全局 `BodyMemoryBudget` 检查并写回请求体或生成错误短路。
+/// 统一处理解压结果：将解压增量纳入全局 `BodyMemoryBudget` 检查并把租约保留到请求上下文结束。
 fn apply_decompressed_result(
     algo: DecompressAlgo,
     compressed_len: usize,
     res: Result<Vec<u8>, DecompressError>,
     body: &mut Option<Bytes>,
-    budget: &crate::runtime::BodyMemoryBudget,
+    budget: &BodyMemoryBudget,
+    ctx: &mut PluginCtx,
 ) -> PluginAction {
     match res {
         Ok(decompressed) => {
             let extra = decompressed.len().saturating_sub(compressed_len);
-            if extra > 0 && budget.try_reserve(extra).is_none() {
-                log::warn!(
-                    "RequestDecompression: 解压后体积 ({} 字节) 超出全局 Body 内存预算",
-                    decompressed.len()
-                );
-                return PluginAction::reject_with_reason(
-                    503,
-                    "Service Unavailable",
-                    "网关全局请求体内存预算不足，已拒绝解压请求",
-                    "解压后请求体超出全局 BodyMemoryBudget 预算",
-                );
+            if extra > 0 {
+                let Some(reservation) = budget.try_reserve(extra) else {
+                    log::warn!(
+                        "RequestDecompression: 解压后体积 ({} 字节) 超出全局 Body 内存预算",
+                        decompressed.len()
+                    );
+                    return PluginAction::reject_with_reason(
+                        503,
+                        "Service Unavailable",
+                        "网关全局请求体内存预算不足，已拒绝解压请求",
+                        "解压后请求体超出全局 BodyMemoryBudget 预算",
+                    );
+                };
+                // 将增量租约挂载到请求级状态，保障解压后体在后续流水线与转发期间始终计入配额
+                if let Some(state) = ctx.get_state_mut::<RequestDecompressState>() {
+                    state.decompressed_reservation = Some(reservation);
+                }
             }
             log::debug!(
                 "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
@@ -209,6 +216,7 @@ pub struct RequestDecompressionConfig {
 struct RequestDecompressState {
     algo: DecompressAlgo,
     collector: BodyBufferCollector,
+    decompressed_reservation: Option<BodyMemoryReservation>,
 }
 
 /// 请求体解压插件：自动解压客户端压缩上传的 gzip/br/zstd 请求体，含解压炸弹防御。
@@ -335,6 +343,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                 self.max_decompressed_size,
                 self.body_budget.get(),
             ),
+            decompressed_reservation: None,
         });
 
         HookOutput::Ready(Ok(PluginAction::Continue))
@@ -347,24 +356,25 @@ impl GatewayPlugin for RequestDecompressionPlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let Some(state) = ctx.get_state_mut::<RequestDecompressState>() else {
-            return HookOutput::Ready(Ok(PluginAction::Continue));
-        };
-
-        let compressed_bytes =
-            match state
-                .collector
-                .drive_or_reject("RequestDecompression", body, end_of_stream)
-            {
-                crate::BodyCollectStep::Buffering => {
-                    return HookOutput::Ready(Ok(PluginAction::Continue));
-                }
-                crate::BodyCollectStep::ShortCircuit(action) => {
-                    return HookOutput::Ready(Ok(action));
-                }
-                crate::BodyCollectStep::Completed(bytes) => bytes,
+        let (algo, compressed_bytes) = {
+            let Some(state) = ctx.get_state_mut::<RequestDecompressState>() else {
+                return HookOutput::Ready(Ok(PluginAction::Continue));
             };
-        let algo = state.algo;
+            let compressed_bytes =
+                match state
+                    .collector
+                    .drive_or_reject("RequestDecompression", body, end_of_stream)
+                {
+                    crate::BodyCollectStep::Buffering => {
+                        return HookOutput::Ready(Ok(PluginAction::Continue));
+                    }
+                    crate::BodyCollectStep::ShortCircuit(action) => {
+                        return HookOutput::Ready(Ok(action));
+                    }
+                    crate::BodyCollectStep::Completed(bytes) => bytes,
+                };
+            (state.algo, compressed_bytes)
+        };
         let compressed_len = compressed_bytes.len();
         let max_size = self.max_decompressed_size;
         let max_ratio = self.max_decompression_ratio;
@@ -394,6 +404,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                     decompressed_res,
                     body,
                     &budget,
+                    ctx,
                 ))
             });
         }
@@ -405,6 +416,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             res,
             body,
             &budget,
+            ctx,
         )))
     }
 }
@@ -489,6 +501,7 @@ mod tests {
         ctx.set_state(RequestDecompressState {
             algo: DecompressAlgo::Gzip,
             collector: BodyBufferCollector::new(10),
+            decompressed_reservation: None,
         });
 
         // 超过 10 字节的压缩块
@@ -505,5 +518,48 @@ mod tests {
             }
             _ => panic!("应当返回 ShortCircuit 413"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_decompressed_extra_memory_stays_reserved_until_ctx_drop() {
+        let budget = BodyMemoryBudget::new(4096);
+        let plugin = RequestDecompressionPlugin::new(RequestDecompressionConfig {
+            algorithms: vec![DecompressAlgo::Gzip],
+            max_decompressed_size: 2048,
+            max_decompression_ratio: 100,
+        })
+        .unwrap();
+        plugin
+            .attach_build_context(&PluginBuildContext::new(None).with_body_budget(budget.clone()));
+
+        let raw_payload = vec![b'x'; 512];
+        let mut encoder = GzEncoder::new(Vec::new(), GzLevel::best());
+        encoder.write_all(&raw_payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < raw_payload.len());
+
+        let mut session = crate::impls::test_support::mock_empty_session();
+        {
+            let mut ctx = PluginCtx::default();
+            ctx.set_state(RequestDecompressState {
+                algo: DecompressAlgo::Gzip,
+                collector: BodyBufferCollector::with_budget(2048, budget.clone()),
+                decompressed_reservation: None,
+            });
+            let mut chunk = Some(Bytes::from(compressed));
+            let action = plugin
+                .request_body_filter(&mut session, &mut chunk, true, &mut ctx)
+                .resolve()
+                .await
+                .unwrap();
+            assert_eq!(action, PluginAction::Continue);
+            assert_eq!(chunk.as_ref().map(Bytes::len), Some(raw_payload.len()));
+            assert!(
+                budget.used_bytes() >= raw_payload.len(),
+                "解压后膨胀增量在请求结束前不得被提前释放，实际占用: {}",
+                budget.used_bytes()
+            );
+        }
+        assert_eq!(budget.used_bytes(), 0, "请求上下文析构后配额必须完整归还");
     }
 }
