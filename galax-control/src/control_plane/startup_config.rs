@@ -118,11 +118,12 @@ async fn run_startup_config_watch_session(
                 if last_content.as_deref() == Some(content.as_str()) {
                     continue;
                 }
+                let content_for_parse = content.clone();
                 last_content = Some(content);
 
                 let path_clone = config_path.to_string();
                 let parsed = tokio::task::spawn_blocking(move || {
-                    GatewayConfig::load_from_path(&path_clone)
+                    GatewayConfig::load_from_str(&content_for_parse, &path_clone)
                 })
                 .await;
 
