@@ -66,22 +66,22 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
     // 破坏(注册中心故障),与证书同级的基础设施敏感配置,必须收归 admin。
     let admin_router = Router::new()
         .route("/users", get(list_users).post(create_user))
-        .route("/users/:username", put(update_user).delete(delete_user))
+        .route("/users/{username}", put(update_user).delete(delete_user))
         .route(
             "/tls-certificates",
             get(get_tls_certificates).post(create_tls_certificate),
         )
-        .route("/tls-certificates/:id", delete(delete_tls_certificate))
+        .route("/tls-certificates/{id}", delete(delete_tls_certificate))
         .route(
             "/discovery-sources",
             get(list_discovery_sources).post(create_discovery_source),
         )
         .route(
-            "/discovery-sources/:id",
+            "/discovery-sources/{id}",
             put(update_discovery_source).delete(delete_discovery_source),
         )
         .route(
-            "/discovery-sources/:id/toggle",
+            "/discovery-sources/{id}/toggle",
             post(toggle_discovery_source),
         )
         .route("/system/info", get(system_info_handler))
@@ -93,24 +93,24 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/session/logout", post(logout_handler))
         .route("/user/info", get(user_info_handler))
         .route("/routes", get(get_routes).post(create_route))
-        .route("/routes/:id", put(update_route).delete(delete_route))
-        .route("/routes/:id/plugins", get(get_route_plugins))
-        .route("/routes/:id/plugins/:name", put(update_route_plugin))
+        .route("/routes/{id}", put(update_route).delete(delete_route))
+        .route("/routes/{id}/plugins", get(get_route_plugins))
+        .route("/routes/{id}/plugins/{name}", put(update_route_plugin))
         .route("/services", get(get_services))
-        .route("/services/:name", put(update_service_config))
+        .route("/services/{name}", put(update_service_config))
         .route("/global-plugins", get(get_global_plugins))
-        .route("/global-plugins/:name", put(update_global_plugin))
+        .route("/global-plugins/{name}", put(update_global_plugin))
         .route("/domains", get(get_domains).post(create_domain))
-        .route("/domains/:name", delete(delete_domain))
+        .route("/domains/{name}", delete(delete_domain))
         .route(
             "/mcp/services",
             get(get_mcp_services).post(create_mcp_service),
         )
         .route(
-            "/mcp/services/:id",
+            "/mcp/services/{id}",
             put(update_mcp_service).delete(delete_mcp_service),
         )
-        .route("/mcp/services/:id/tools", get(get_mcp_service_tools))
+        .route("/mcp/services/{id}/tools", get(get_mcp_service_tools))
         .merge(admin_router)
         .layer(from_fn_with_state(state.clone(), auth_middleware));
 

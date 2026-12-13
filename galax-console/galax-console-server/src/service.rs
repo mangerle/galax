@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::application::{
@@ -155,7 +156,7 @@ async fn start_console_server(
 
     let addr = format!("0.0.0.0:{}", port);
     // into_make_service_with_connect_info:登录限流按客户端 IP 维度计数需要真实源地址
-    let make_svc = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
 
     // 可选 TLS:配置证书/私钥后以 HTTPS 监听(登录密码与会话 token 不再明文传输)
     match (tls_cert, tls_key) {
@@ -163,7 +164,8 @@ async fn start_console_server(
             let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
                 .await
                 .map_err(|e| format!("加载控制台 TLS 证书失败(cert={cert}): {e}"))?;
-            let handle = axum_server::Handle::new();
+            let socket_addr: SocketAddr = addr.parse()?;
+            let handle = axum_server::Handle::<SocketAddr>::new();
             let handle_clone = handle.clone();
             let token_clone = shutdown_token.clone();
             let watch_task = tokio::spawn(async move {
@@ -171,7 +173,7 @@ async fn start_console_server(
                 handle_clone.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
             });
             log::info!("控制台服务已成功启动，正在监听地址: https://{}", addr);
-            let res = axum_server::bind_rustls(addr.parse()?, tls_config)
+            let res = axum_server::bind_rustls(socket_addr, tls_config)
                 .handle(handle)
                 .serve(make_svc)
                 .await;

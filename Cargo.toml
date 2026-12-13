@@ -24,7 +24,7 @@ repository = "https://github.com/mangerle/galax"
 
 [workspace.dependencies]
 pingora = { version = "0.9", features = ["proxy", "openssl"] }
-axum-server = { version = "0.7", features = ["tls-rustls"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 openssl = "0.10"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -63,11 +63,11 @@ jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 base64 = "0.23"
 argon2 = { version = "0.5", features = ["rand"] }
 futures = "0.3"
-axum = "0.7"
-tower-http = "0.5"
+axum = "0.8"
+tower-http = "0.7"
 mime_guess = "2.0"
 rust-embed = "8.5"
-validator = { version = "0.20", features = ["derive"] }
+validator = { version = "0.21", features = ["derive"] }
 pingora-load-balancing = "0.9"
 pingora-http = "0.9"
 rand = "0.10"
