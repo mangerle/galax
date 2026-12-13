@@ -5,7 +5,7 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginError, PluginPhases,
 };
 use bytes::Bytes;
-use jsonschema::Validator;
+use jsonschema::{Validator, canonical::Satisfiability, canonicalize};
 use pingora::proxy::Session;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -84,7 +84,8 @@ impl RequestValidatorPlugin {
             for err in validator.iter_errors(&json_value) {
                 errors.push(SchemaErrorItem {
                     path: err.instance_path().to_string(),
-                    message: err.to_string(),
+                    // 遮蔽请求体原始字段值，防止密码、密钥等敏感输入通过校验错误详情响应回显泄漏
+                    message: err.masked().to_string(),
                 });
             }
             if !errors.is_empty() {
@@ -137,8 +138,17 @@ impl RequestValidatorPlugin {
         }
 
         // 构造期一次性编译 JSON Schema 为 Validator，运行时零编译开销
-        jsonschema::validator_for(&config.schema)
-            .map_err(|e| anyhow::anyhow!("编译 JSON Schema 失败: {:?}", e))
+        let validator = jsonschema::validator_for(&config.schema)
+            .map_err(|e| anyhow::anyhow!("编译 JSON Schema 失败: {:?}", e))?;
+
+        // 利用规范化引擎在配置期静态检测恒假 Schema，防止矛盾规则导致所有请求被全量误拦截
+        if let Ok(canonical) = canonicalize(&config.schema)
+            && canonical.satisfiability() == Satisfiability::No
+        {
+            anyhow::bail!("JSON Schema 存在逻辑矛盾，任何请求体都无法满足该规则（恒假 Schema）");
+        }
+
+        Ok(validator)
     }
 
     pub fn new(config: RequestValidatorConfig) -> anyhow::Result<Self> {
@@ -405,6 +415,66 @@ mod tests {
             chunk2.unwrap().as_ref(),
             b"{\"name\":\"bob\"}",
             "校验通过后必须一次性注入完整请求体"
+        );
+    }
+
+    #[test]
+    fn test_request_validator_verbose_error_masks_sensitive_value() {
+        let json = serde_json::json!({
+            "schema": {
+                "type": "object",
+                "required": ["secret"],
+                "properties": {
+                    "secret": { "type": "string", "minLength": 16 }
+                }
+            },
+            "verbose_error": true
+        });
+        let config: RequestValidatorConfig = serde_json::from_value(json).unwrap();
+        let plugin = RequestValidatorPlugin::new(config).unwrap();
+
+        let payload = br#"{"secret":"my-raw-secret-1"}"#;
+        let action = RequestValidatorPlugin::validate_json_payload(
+            &plugin.validator,
+            payload,
+            plugin.reject_status,
+            plugin.verbose_error,
+        );
+
+        let Some(PluginAction::ShortCircuit { status, body, .. }) = action else {
+            panic!("应当返回 ShortCircuit 拦截动作");
+        };
+        assert_eq!(status, 400);
+        let body_text = std::str::from_utf8(&body).unwrap();
+        assert!(
+            !body_text.contains("my-raw-secret-1"),
+            "详细校验错误响应中不得泄漏原始请求字段值: {body_text}"
+        );
+        assert!(
+            body_text.contains("/secret"),
+            "响应中应保留错误定位路径: {body_text}"
+        );
+    }
+
+    #[test]
+    fn test_request_validator_rejects_unsatisfiable_schema() {
+        let json = serde_json::json!({
+            "schema": {
+                "type": "object",
+                "required": ["count"],
+                "properties": {
+                    "count": { "type": "integer", "minimum": 10, "maximum": 5 }
+                }
+            }
+        });
+        let config: RequestValidatorConfig = serde_json::from_value(json).unwrap();
+        assert!(
+            RequestValidatorPlugin::validate_config(config.clone()).is_err(),
+            "配置校验应拒绝恒假 Schema"
+        );
+        assert!(
+            RequestValidatorPlugin::new(config).is_err(),
+            "插件构造应拒绝恒假 Schema"
         );
     }
 }
