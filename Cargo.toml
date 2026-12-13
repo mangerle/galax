@@ -71,7 +71,7 @@ validator = { version = "0.21", features = ["derive"] }
 pingora-load-balancing = "0.9"
 pingora-http = "0.9"
 rand = "0.10"
-rmcp = "2.2.0"
+rmcp = { version = "3.13", default-features = false }
 sysinfo = "0.39"
 url = "2.5"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
