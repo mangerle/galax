@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 内联槽位状态缓冲字节上限（32 字节），覆盖指针、计数、时间窗探针等高频小型插件状态。
 const INLINE_SLOT_BYTES: usize = 32;
@@ -207,6 +207,8 @@ pub struct PluginCtx {
     pub has_incremented_ws_active: bool,
     /// gRPC 响应状态
     pub grpc_status: Option<GrpcStatusState>,
+    /// 插件请求头阶段声明的上游读超时上限（如 `GrpcGovernance` 解析出的 `grpc-timeout`）
+    pub upstream_read_timeout: Option<Duration>,
     /// 路由内置 URI 改写前的原始路径
     pub original_path: Option<String>,
     /// query 凭证剥离前的原始 query 串

@@ -284,6 +284,13 @@ impl RouteExecutor {
             )
             .apply_to(&mut peer);
         }
+        // 仅允许请求级超时（如 gRPC grpc-timeout）向更短方向收紧读超时，防止外部请求绕过网关上限
+        if let Some(override_read) = ctx.plugin.upstream_read_timeout {
+            peer.options.read_timeout = Some(match peer.options.read_timeout {
+                Some(configured) => configured.min(override_read),
+                None => override_read,
+            });
+        }
         Ok(Box::new(peer))
     }
 

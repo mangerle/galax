@@ -1,5 +1,4 @@
 use super::*;
-use bytes::Bytes;
 use std::time::Duration;
 
 #[test]
@@ -26,33 +25,40 @@ fn test_grpc_status_code_mapping() {
 }
 
 #[test]
-fn test_grpc_frame_encode_and_decode() {
-    let payload = Bytes::from_static(b"hello protobuf");
-    let frame = GrpcFrame::new(payload.clone(), false);
-
-    let mut encoded = frame.encode();
-    assert_eq!(encoded.len(), 5 + payload.len());
-
-    let decoded = GrpcFrame::decode(&mut encoded).unwrap().unwrap();
-    assert!(!decoded.compressed);
-    assert_eq!(decoded.payload, payload);
-
-    // 验证截断数据帧返回 None
-    let mut incomplete = Bytes::from_static(b"\x00\x00\x00\x00\x05abc");
-    assert_eq!(GrpcFrame::decode(&mut incomplete).unwrap(), None);
-}
-
-#[test]
-fn test_grpc_timeout_parsing_and_formatting() {
+fn test_grpc_timeout_parsing_is_panic_safe() {
     assert_eq!(parse_grpc_timeout("10S"), Some(Duration::from_secs(10)));
     assert_eq!(parse_grpc_timeout("500m"), Some(Duration::from_millis(500)));
     assert_eq!(parse_grpc_timeout("2M"), Some(Duration::from_secs(120)));
     assert_eq!(parse_grpc_timeout("1H"), Some(Duration::from_secs(3600)));
     assert_eq!(parse_grpc_timeout("100u"), Some(Duration::from_micros(100)));
     assert_eq!(parse_grpc_timeout("invalid"), None);
+    // 非 ASCII 多字节输入不得因 split_at 切片触发 panic
+    assert_eq!(parse_grpc_timeout("5秒"), None);
+}
 
-    assert_eq!(format_grpc_timeout(Duration::from_secs(5)), "5S");
-    assert_eq!(format_grpc_timeout(Duration::from_millis(250)), "250m");
+#[tokio::test]
+async fn test_grpc_governance_applies_grpc_timeout_to_ctx() {
+    use crate::traits::GatewayPlugin;
+
+    let plugin = GrpcGovernancePlugin::new(GrpcGovernanceConfig {
+        status_mapping: false,
+        log_details: false,
+    })
+    .unwrap();
+    assert!(plugin.phases().contains(PluginPhases::REQUEST_FILTER));
+
+    let mut session = crate::impls::test_support::mock_session(
+        b"POST /pkg.Svc/Call HTTP/1.1\r\nHost: localhost\r\ngrpc-timeout: 750m\r\n\r\n",
+    )
+    .await;
+    let mut ctx = PluginCtx::default();
+    let action = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await
+        .unwrap();
+    assert_eq!(action, PluginAction::Continue);
+    assert_eq!(ctx.upstream_read_timeout, Some(Duration::from_millis(750)));
 }
 
 #[tokio::test]

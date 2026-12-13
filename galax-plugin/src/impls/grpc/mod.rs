@@ -1,12 +1,10 @@
-pub mod frame;
 pub mod status;
 #[cfg(test)]
 mod tests;
 pub mod timeout;
 
-pub use frame::GrpcFrame;
 pub use status::GrpcStatusCode;
-pub use timeout::{format_grpc_timeout, parse_grpc_timeout};
+pub use timeout::parse_grpc_timeout;
 
 use crate::context::{GrpcStatusState, PluginCtx};
 use crate::traits::{
@@ -73,9 +71,9 @@ impl GatewayPlugin for GrpcGovernancePlugin {
     }
 
     fn phases(&self) -> PluginPhases {
-        let mut phases = PluginPhases::RESPONSE_FILTER;
+        let mut phases = PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER;
         if self.log_details {
-            phases = phases | PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING;
+            phases = phases | PluginPhases::LOGGING;
         }
         phases
     }
@@ -83,17 +81,20 @@ impl GatewayPlugin for GrpcGovernancePlugin {
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
-        _ctx: &'a mut PluginCtx,
+        ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let req_header = session.req_header();
-
-        if let Some(timeout_str) = req_header
+        if let Some(timeout_str) = session
+            .req_header()
             .headers
             .get("grpc-timeout")
             .and_then(|v| v.to_str().ok())
             && let Some(duration) = parse_grpc_timeout(timeout_str)
+            && !duration.is_zero()
         {
-            log::debug!("GrpcGovernance: 检测到 gRPC 超时设置: {:?}", duration);
+            ctx.upstream_read_timeout = Some(duration);
+            if self.log_details {
+                log::debug!("GrpcGovernance: 应用 gRPC 上游超时上限: {:?}", duration);
+            }
         }
 
         HookOutput::Ready(Ok(PluginAction::Continue))
@@ -166,6 +167,6 @@ crate::register_plugin!(
     GrpcGovernancePlugin,
     "GrpcGovernance",
     "gRPC 治理与状态感知 (GrpcGovernance)",
-    "感知 gRPC 5 字节消息帧、自动提取响应 Headers 与 Trailers 中的真实业务状态码并支持错误码映射与超时解析。",
+    "解析 grpc-timeout 收紧上游读超时、自动提取响应 Headers 与 Trailers 中的业务状态码并支持错误码映射。",
     "traffic"
 );

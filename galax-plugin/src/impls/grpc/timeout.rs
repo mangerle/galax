@@ -11,30 +11,20 @@ use std::time::Duration;
 /// - 'n': 纳秒 (Nanoseconds)
 pub fn parse_grpc_timeout(val: &str) -> Option<Duration> {
     let trimmed = val.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !trimmed.is_ascii() {
         return None;
     }
 
     let (num_str, unit_char) = trimmed.split_at(trimmed.len() - 1);
     let count: u64 = num_str.parse().ok()?;
 
-    match unit_char.chars().next()? {
-        'H' => Some(Duration::from_secs(count.saturating_mul(3600))),
-        'M' => Some(Duration::from_secs(count.saturating_mul(60))),
-        'S' => Some(Duration::from_secs(count)),
-        'm' => Some(Duration::from_millis(count)),
-        'u' => Some(Duration::from_micros(count)),
-        'n' => Some(Duration::from_nanos(count)),
+    match unit_char.as_bytes().first().copied()? {
+        b'H' => Some(Duration::from_secs(count.saturating_mul(3600))),
+        b'M' => Some(Duration::from_secs(count.saturating_mul(60))),
+        b'S' => Some(Duration::from_secs(count)),
+        b'm' => Some(Duration::from_millis(count)),
+        b'u' => Some(Duration::from_micros(count)),
+        b'n' => Some(Duration::from_nanos(count)),
         _ => None,
-    }
-}
-
-/// 将 `Duration` 格式化为标准的 `grpc-timeout` 头部字符串（如 "500m" 或 "10S"）
-pub fn format_grpc_timeout(duration: Duration) -> String {
-    let millis = duration.as_millis();
-    if millis >= 1000 && millis.is_multiple_of(1000) {
-        format!("{}S", duration.as_secs())
-    } else {
-        format!("{}m", millis)
     }
 }
