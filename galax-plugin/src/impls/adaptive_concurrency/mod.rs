@@ -44,7 +44,17 @@ impl Drop for CpuSamplerLease {
 }
 
 fn run_cpu_sampler(stop: Arc<AtomicBool>) {
-    let mut sys = sysinfo::System::new();
+    let mut sys = match sysinfo::System::new() {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!(
+                "初始化系统 CPU 采样器失败，自适应并发 CPU 过载保护已降级: {:?}",
+                e
+            );
+            GLOBAL_CPU_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+            return;
+        }
+    };
     sys.refresh_cpu_usage();
     GLOBAL_CPU_BITS.store(sys.global_cpu_usage().to_bits(), Ordering::Relaxed);
     while !stop.load(Ordering::Acquire) {

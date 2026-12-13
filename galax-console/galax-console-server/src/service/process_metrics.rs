@@ -67,7 +67,8 @@ mod non_linux_process_collector {
             descs.extend(virtual_memory.desc().into_iter().cloned());
 
             let pid = Pid::from_u32(std::process::id());
-            let mut sys = System::new();
+            let mut sys = System::new()
+                .map_err(|e| prometheus::Error::Msg(format!("初始化进程采集器失败: {e:?}")))?;
             sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[pid]),
                 true,
