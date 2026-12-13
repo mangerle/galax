@@ -1563,7 +1563,6 @@ dependencies = [
  "galax-lb",
  "galax-model",
  "galax-plugin",
- "galax-router",
  "galax-runtime-api",
  "http",
  "jsonwebtoken",
