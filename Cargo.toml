@@ -60,7 +60,7 @@ mimalloc = "0.1.52"
 prometheus = { version = "0.13", features = ["process"] }
 regex = "1"
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
-base64 = "0.22"
+base64 = "0.23"
 argon2 = { version = "0.5", features = ["rand"] }
 futures = "0.3"
 axum = "0.7"

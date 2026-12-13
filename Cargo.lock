@@ -1552,7 +1552,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "galax-model",
  "log",
  "nacos-sdk",
@@ -1578,7 +1578,7 @@ dependencies = [
  "async-trait",
  "axum",
  "axum-server",
- "base64 0.22.1",
+ "base64 0.23.1",
  "galax-config",
  "galax-core",
  "galax-discovery",
@@ -1686,7 +1686,7 @@ name = "galax-mcp"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "dashmap 6.2.1",
  "galax-model",
@@ -1723,7 +1723,7 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "arc-swap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "brotli 9.1.5",
  "bytes",
  "chrono",
