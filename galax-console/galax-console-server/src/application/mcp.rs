@@ -129,22 +129,14 @@ impl McpApplication {
     }
 
     pub(crate) async fn delete(&self, service_id: &str) -> ConfigStoreResult<()> {
-        let service_id_for_modify = service_id.to_string();
-        self.store
-            .modify_all(Box::new(move |config| {
-                let before = config.mcp_services.len();
-                config
-                    .mcp_services
-                    .retain(|item| item.id != service_id_for_modify);
-                if config.mcp_services.len() == before {
-                    return Err(StoreError::NotFound(format!(
-                        "未找到要删除的 MCP 服务: {service_id_for_modify}"
-                    ))
-                    .into());
-                }
-                Ok(())
-            }))
-            .await?;
+        super::delete_vec_item_by_id(
+            &self.store,
+            |config| &mut config.mcp_services,
+            |item| &item.id,
+            service_id,
+            "未找到要删除的 MCP 服务",
+        )
+        .await?;
         log::info!("成功删除 MCP 服务 [id={}]", service_id);
         Ok(())
     }

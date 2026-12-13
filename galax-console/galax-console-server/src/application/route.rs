@@ -63,23 +63,14 @@ impl RouteApplication {
     }
 
     pub(crate) async fn delete(&self, route_id: &str) -> ConfigStoreResult<()> {
-        let route_id_for_modify = route_id.to_string();
-        self.store
-            .modify_all(Box::new(move |config| {
-                let before = config.routes.len();
-                config
-                    .routes
-                    .retain(|route| route.id != route_id_for_modify);
-                if config.routes.len() == before {
-                    return Err(StoreError::NotFound(format!(
-                        "未找到要删除的路由: {}",
-                        route_id_for_modify
-                    ))
-                    .into());
-                }
-                Ok(())
-            }))
-            .await?;
+        super::delete_vec_item_by_id(
+            &self.store,
+            |config| &mut config.routes,
+            |route| &route.id,
+            route_id,
+            "未找到要删除的路由",
+        )
+        .await?;
         log::info!("成功删除路由 [id={}]", route_id);
         Ok(())
     }

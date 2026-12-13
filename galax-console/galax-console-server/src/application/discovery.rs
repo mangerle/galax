@@ -145,22 +145,14 @@ impl DiscoveryApplication {
     }
 
     pub(crate) async fn delete(&self, source_id: &str) -> ConfigStoreResult<()> {
-        let source_id_for_modify = source_id.to_string();
-        self.store
-            .modify_all(Box::new(move |config| {
-                let before = config.discovery_sources.len();
-                config
-                    .discovery_sources
-                    .retain(|source| source.id() != source_id_for_modify);
-                if config.discovery_sources.len() == before {
-                    return Err(StoreError::NotFound(format!(
-                        "未找到要删除的发现源: {source_id_for_modify}"
-                    ))
-                    .into());
-                }
-                Ok(())
-            }))
-            .await?;
+        super::delete_vec_item_by_id(
+            &self.store,
+            |config| &mut config.discovery_sources,
+            |source| source.id(),
+            source_id,
+            "未找到要删除的发现源",
+        )
+        .await?;
         log::info!("成功删除发现源 [id={}]", source_id);
         Ok(())
     }

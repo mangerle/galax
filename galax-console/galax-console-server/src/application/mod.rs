@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use galax_config::ConfigStore;
+use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_model::DynamicConfig;
 
 mod discovery;
@@ -35,4 +35,31 @@ pub(crate) async fn load_config_snapshot(
         return Ok(snapshot);
     }
     Ok(Arc::new(store.load_config().await?))
+}
+
+/// 通用按 ID 删除动态配置集合中的单个元素，未命中时返回 `StoreError::NotFound`。
+pub(crate) async fn delete_vec_item_by_id<T, FList, FId>(
+    store: &Arc<dyn ConfigStore>,
+    select_vec: FList,
+    id_of: FId,
+    id: &str,
+    not_found_prefix: &str,
+) -> ConfigStoreResult<()>
+where
+    FList: Fn(&mut DynamicConfig) -> &mut Vec<T> + Send + 'static,
+    FId: Fn(&T) -> &str + Send + 'static,
+{
+    let target_id = id.to_string();
+    let prefix = not_found_prefix.to_string();
+    store
+        .modify_all(Box::new(move |config| {
+            let items = select_vec(config);
+            let before = items.len();
+            items.retain(|item| id_of(item) != target_id);
+            if items.len() == before {
+                return Err(StoreError::NotFound(format!("{prefix}: {target_id}")).into());
+            }
+            Ok(())
+        }))
+        .await
 }
