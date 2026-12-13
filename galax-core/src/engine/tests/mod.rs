@@ -14,6 +14,7 @@ use galax_model::{
     ServiceName, UpstreamProtocol,
 };
 use galax_router::{PluginDefinition, Predicates, RouteDefinition};
+use galax_runtime_api::RuntimeReadModel;
 
 mod config;
 mod discovery;

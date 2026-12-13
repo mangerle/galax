@@ -34,19 +34,22 @@ impl RuntimeReadModel for Gateway {
     }
 
     fn mcp_snapshot(&self) -> Arc<McpGatewaySnapshot> {
-        Gateway::mcp_snapshot(self)
+        self.engine.state.load().mcp.clone()
     }
 
     fn metric_families(&self) -> Vec<MetricFamily> {
-        Gateway::metric_families(self)
+        let mut families = self.engine.resources.metrics.registry.gather();
+        families.extend(self.engine.lb_registry().metrics().gather());
+        families.extend(self.engine.discovery_client_handle().metrics().gather());
+        families
     }
 
     fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
-        Gateway::active_balancers(self)
+        self.engine.lb_registry().active_balancers()
     }
 
     fn discovery_client(&self) -> Arc<CompositeDiscoveryClient> {
-        Gateway::discovery_client(self)
+        self.engine.discovery_client_handle()
     }
 }
 

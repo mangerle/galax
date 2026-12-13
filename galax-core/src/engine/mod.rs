@@ -310,31 +310,6 @@ impl Gateway {
         crate::tls::GatewayTlsAcceptor::new(self.engine.state.clone())
     }
 
-    /// 获取当前 MCP 运行时快照，供管理面只读展示。
-    pub fn mcp_snapshot(&self) -> Arc<galax_mcp::McpGatewaySnapshot> {
-        self.engine.state.load().mcp.clone()
-    }
-
-    /// 收集当前网关实例的核心、LB 与发现指标。
-    ///
-    /// Pingora 自身指标仍来自其进程级 registry，由管理端点与本方法结果合并后统一暴露。
-    pub fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily> {
-        let mut families = self.engine.resources.metrics.registry.gather();
-        families.extend(self.engine.lb_registry().metrics().gather());
-        families.extend(self.engine.discovery_client_handle().metrics().gather());
-        families
-    }
-
-    /// 获取当前活跃负载均衡器快照，供管理面查询健康状态。
-    pub fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
-        self.engine.lb_registry().active_balancers()
-    }
-
-    /// 获取服务发现控制面客户端，供健康检查和动态路由等控制面任务共享。
-    pub fn discovery_client(&self) -> Arc<CompositeDiscoveryClient> {
-        self.engine.discovery_client_handle()
-    }
-
     /// 进入优雅停机状态，拒绝新请求并清理 SSE 会话。
     pub fn shutdown(&self) {
         self.engine.lifecycle.begin_drain();

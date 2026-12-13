@@ -238,9 +238,11 @@ impl ProxyEngine {
             }
         };
         let route = &entry.route;
-        ctx.plugin.route_id = Some(entry.data.route_label.clone());
         ctx.plugin.is_websocket = route.target.is_ws();
-        ctx.plugin.plugin_names_header = Some(entry.data.plugins.plugin_names_header.clone());
+        if !entry.data.plugins.all.is_empty() {
+            ctx.plugin.route_id = Some(entry.data.route_label.clone());
+            ctx.plugin.plugin_names_header = Some(entry.data.plugins.plugin_names_header.clone());
+        }
 
         debug!(
             "请求已成功匹配到路由 [{}] (目标 URI: {})",
