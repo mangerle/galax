@@ -1567,12 +1567,12 @@ dependencies = [
  "pingora",
  "prometheus",
  "serde_json",
- "serde_yaml",
  "tokio",
  "tracing",
  "tracing-appender",
  "tracing-log",
  "tracing-subscriber",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -1592,11 +1592,11 @@ dependencies = [
  "prometheus",
  "serde",
  "serde_json",
- "serde_yaml",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -1627,13 +1627,13 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
- "serde_yaml",
  "sysinfo",
  "tempfile",
  "tokio",
  "tokio-util",
  "tower-http 0.7.1",
  "validator",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -1725,12 +1725,12 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
- "serde_yaml",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "url",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -2584,6 +2584,12 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
+
+[[package]]
+name = "libyaml-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
 name = "libz-ng-sys"
@@ -6097,6 +6103,19 @@ name = "xxhash-rust"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
+
+[[package]]
+name = "yaml_serde"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33b729a08a9a6be689bbad3e2bf8015926db54b6622cc89c3a5f7dc174b9e918"
+dependencies = [
+ "indexmap 2.14.2",
+ "itoa",
+ "libyaml-rs",
+ "ryu",
+ "serde",
+]
 
 [[package]]
 name = "yoke"

@@ -171,7 +171,7 @@ impl ConfigStore for FileConfigStore {
         let path = self.path.clone();
         let cache = self.initial_cache.clone();
         let written = tokio::task::spawn_blocking(move || -> Result<DynamicConfig> {
-            let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
+            let content = yaml_serde::to_string(&config).context("序列化配置内容为 YAML 失败")?;
             *cache.lock() = None;
             Self::write_atomic(&path, &content)?;
             Ok(config)

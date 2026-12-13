@@ -293,7 +293,7 @@ impl NacosConfigStore {
         modify(&mut config)?;
         crate::store::validate_dynamic_config(&mut config)?;
         let (config, new_content) = tokio::task::spawn_blocking(move || {
-            let content = serde_yaml::to_string(&config).context("序列化配置内容为 YAML 失败")?;
+            let content = yaml_serde::to_string(&config).context("序列化配置内容为 YAML 失败")?;
             Ok::<_, anyhow::Error>((config, content))
         })
         .await

@@ -8,7 +8,7 @@ impl GatewayConfig {
     /// # Errors
     /// YAML 解析失败或启动配置语义校验不通过时返回错误。
     pub fn load_from_str(content: &str, source_label: &str) -> anyhow::Result<Self> {
-        let config: Self = serde_yaml::from_str(content)
+        let config: Self = yaml_serde::from_str(content)
             .with_context(|| format!("解析配置文件 {} 失败", source_label))?;
         config
             .validate()
@@ -20,7 +20,7 @@ impl GatewayConfig {
     pub fn load_from_path(config_path: &str) -> anyhow::Result<Self> {
         let file = File::open(config_path)
             .with_context(|| format!("打开配置文件 {} 失败", config_path))?;
-        let config: Self = serde_yaml::from_reader(file)
+        let config: Self = yaml_serde::from_reader(file)
             .with_context(|| format!("解析配置文件 {} 失败", config_path))?;
         config
             .validate()

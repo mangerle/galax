@@ -157,7 +157,7 @@ pub fn assemble_server(
     // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
     let pingora_conf = match config.pingora.take() {
         Some(val) => {
-            serde_yaml::from_value::<ServerConf>(val).context("解析 pingora 配置段失败")?
+            yaml_serde::from_value::<ServerConf>(val).context("解析 pingora 配置段失败")?
         }
         None => ServerConf::default(),
     };

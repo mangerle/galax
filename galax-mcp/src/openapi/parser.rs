@@ -66,7 +66,7 @@ pub fn parse_openapi(
     exclude: &[String],
 ) -> Result<Vec<ParsedToolPair>> {
     let spec: OpenApiSpec = serde_json::from_str(content)
-        .or_else(|_| serde_yaml::from_str(content))
+        .or_else(|_| yaml_serde::from_str(content))
         .map_err(|e| anyhow!("解析 OpenAPI 规范失败(JSON/YAML 均不可用): {e}"))?;
 
     if let Some(v) = &spec.openapi {

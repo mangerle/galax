@@ -2,7 +2,7 @@ use super::*;
 use galax_model::{Predicates, RouteDefinition, RuntimeConfig};
 
 /// 纯单元测试(不连网):模拟 modify_all 的序列化路径
-/// (闭包修改 → validate → serde_yaml::to_string → parse_dynamic_config),
+/// (闭包修改 → validate → yaml_serde::to_string → parse_dynamic_config),
 /// 与 file.rs 的序列化路径对齐,验证序列化产物能被无损还原。
 #[test]
 fn test_modify_all_serialize_roundtrip() {
@@ -16,7 +16,7 @@ fn test_modify_all_serialize_roundtrip() {
         .push(RouteDefinition::new("order-api", "lb://order-service"));
     config.validate().expect("修改后配置应通过语义校验");
 
-    let content = serde_yaml::to_string(&config).expect("序列化配置内容为 YAML 应成功");
+    let content = yaml_serde::to_string(&config).expect("序列化配置内容为 YAML 应成功");
     let restored = parse_dynamic_config(&content).expect("解析回读应成功");
     // DynamicConfig 未实现 PartialEq,用 Debug 全量对比(BTreeMap 按键序迭代,
     // 输出确定):任何字段的序列化/反序列化偏差都会在此暴露
@@ -47,7 +47,7 @@ fn test_construct_serialize_parse_roundtrip() {
         }],
         ..Default::default()
     });
-    let yaml = serde_yaml::to_string(&config).expect("序列化应成功");
+    let yaml = yaml_serde::to_string(&config).expect("序列化应成功");
     let restored = parse_dynamic_config(&yaml).expect("解析应成功");
     // 同上:DynamicConfig 未实现 PartialEq,用 Debug 全量对比
     assert_eq!(

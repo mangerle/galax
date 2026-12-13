@@ -141,7 +141,7 @@ pub(crate) fn parse_plugin_yaml_args(yaml: &str) -> Result<Option<serde_json::Va
     if yaml.trim().is_empty() {
         return Ok(None);
     }
-    serde_yaml::from_str::<serde_json::Value>(yaml)
+    yaml_serde::from_str::<serde_json::Value>(yaml)
         .map(Some)
         .map_err(|e| format!("YAML 格式解析失败: {e}"))
 }
@@ -162,7 +162,7 @@ pub(crate) fn build_plugin_view_list(
         let priority = configured.map(|p| p.order).unwrap_or(default_priority);
         let config_yaml = configured
             .and_then(|p| p.args.as_ref())
-            .and_then(|args| serde_yaml::to_string(args).ok())
+            .and_then(|args| yaml_serde::to_string(args).ok())
             .unwrap_or_default();
         if enabled {
             covered.push(p_meta.name);
@@ -187,7 +187,7 @@ pub(crate) fn build_plugin_view_list(
         let config_yaml = p
             .args
             .as_ref()
-            .and_then(|args| serde_yaml::to_string(args).ok())
+            .and_then(|args| yaml_serde::to_string(args).ok())
             .unwrap_or_default();
         response_plugins.push(serde_json::json!({
             "name": p.name,

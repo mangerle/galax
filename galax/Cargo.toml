@@ -17,7 +17,7 @@ galax-model = { path = "../galax-model" }
 pingora = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
-serde_yaml = { workspace = true }
+yaml_serde = { workspace = true }
 log = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -44,5 +44,5 @@ mimalloc = { workspace = true }
 galax-config = { path = "../galax-config" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
+yaml_serde = { workspace = true }
 anyhow = { workspace = true }

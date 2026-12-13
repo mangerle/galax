@@ -57,14 +57,14 @@ fn test_validate_accepts_nonzero_port() {
 
 #[test]
 fn test_gateway_config_rejects_unknown_top_level_field() {
-    let mut value = serde_yaml::to_value(cfg_with_port(8000)).expect("测试配置应可序列化");
+    let mut value = yaml_serde::to_value(cfg_with_port(8000)).expect("测试配置应可序列化");
     let mapping = value.as_mapping_mut().expect("配置序列化后应为映射");
     mapping.insert(
-        serde_yaml::Value::String("observabilty".to_string()),
-        serde_yaml::Value::Bool(true),
+        yaml_serde::Value::String("observabilty".to_string()),
+        yaml_serde::Value::Bool(true),
     );
 
-    let err = serde_yaml::from_value::<GatewayConfig>(value)
+    let err = yaml_serde::from_value::<GatewayConfig>(value)
         .expect_err("顶层配置字段拼写错误必须显式失败");
     assert!(
         err.to_string().contains("unknown field"),
@@ -79,7 +79,7 @@ type: File
 path: dynamic.yaml
 pathh: another.yaml
 "#;
-    let err = serde_yaml::from_str::<DynamicConfigSpec>(yaml)
+    let err = yaml_serde::from_str::<DynamicConfigSpec>(yaml)
         .expect_err("动态配置源字段拼写错误必须显式失败");
     assert!(
         err.to_string().contains("unknown field"),
@@ -200,7 +200,7 @@ fn test_log_file_config_default_max_files() {
     enabled: true
     path: "logs/test.log"
     "#;
-    let cfg: FileLogConfig = serde_yaml::from_str(yaml).unwrap();
+    let cfg: FileLogConfig = yaml_serde::from_str(yaml).unwrap();
     assert_eq!(cfg.max_files, 10);
 }
 
