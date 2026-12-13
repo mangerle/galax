@@ -10,7 +10,7 @@ pub enum BreakerState {
 }
 
 /// 请求热路径无锁读取的熔断状态视图。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BreakerView {
     pub state: BreakerState,
     pub open_until: Option<Instant>,

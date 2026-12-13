@@ -392,13 +392,17 @@ impl GatewayPlugin for WafLitePlugin {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default();
 
-                // 二进制与文件上传跳过请求体扫描 (问题 14)
-                let ct_lower = content_type.to_lowercase();
-                let is_binary = ct_lower.starts_with("multipart/")
-                    || ct_lower.starts_with("application/octet-stream")
-                    || ct_lower.starts_with("image/")
-                    || ct_lower.starts_with("audio/")
-                    || ct_lower.starts_with("video/");
+                // 二进制与文件上传跳过请求体扫描 (问题 14)，零堆分配 ASCII 忽略大小写匹配
+                let starts_ci = |prefix: &str| {
+                    content_type.len() >= prefix.len()
+                        && content_type.as_bytes()[..prefix.len()]
+                            .eq_ignore_ascii_case(prefix.as_bytes())
+                };
+                let is_binary = starts_ci("multipart/")
+                    || starts_ci("application/octet-stream")
+                    || starts_ci("image/")
+                    || starts_ci("audio/")
+                    || starts_ci("video/");
 
                 if !is_binary {
                     let state = WafBodyState {

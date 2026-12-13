@@ -241,23 +241,28 @@ impl TrafficMirrorPlugin {
         }
     }
 
-    /// 提取并清洗请求头，移除 Host 头、剥离敏感凭据 (SEC-3) 并注入 X-Mirror 标记
+    /// 提取并清洗请求头，移除 Host 头、剥离敏感凭据 (SEC-3) 并注入 X-Mirror 标记（零小写 String 堆分配）。
     fn build_mirror_headers(&self, src_headers: &HeaderMap) -> HeaderMap {
-        let mut dest = HeaderMap::new();
+        let mut dest = HeaderMap::with_capacity(src_headers.len() + 1);
         for (k, v) in src_headers.iter() {
-            let k_str = k.as_str().to_lowercase();
             // 忽略 Host 头，由 reqwest 根据 target URL 自动设置
             if k == http::header::HOST {
                 continue;
             }
+            let k_str = k.as_str();
             // 敏感凭据头脱敏 (SEC-3)
-            if DEFAULT_SENSITIVE_HEADERS.contains(&k_str.as_str())
-                || self.strip_headers.iter().any(|h| h == &k_str)
+            if DEFAULT_SENSITIVE_HEADERS
+                .iter()
+                .any(|h| k_str.eq_ignore_ascii_case(h))
+                || self
+                    .strip_headers
+                    .iter()
+                    .any(|h| k_str.eq_ignore_ascii_case(h))
             {
                 continue;
             }
             if let (Ok(name), Ok(val)) = (
-                reqwest::header::HeaderName::from_bytes(k.as_str().as_bytes()),
+                reqwest::header::HeaderName::from_bytes(k_str.as_bytes()),
                 reqwest::header::HeaderValue::from_bytes(v.as_bytes()),
             ) {
                 dest.append(name, val);

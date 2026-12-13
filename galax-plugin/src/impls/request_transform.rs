@@ -1,4 +1,6 @@
-use super::transform_ops::{TransformOp, apply_all_transforms};
+use super::transform_ops::{
+    CompiledTransformOp, TransformOp, apply_compiled_transforms, compile_transforms,
+};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
@@ -33,10 +35,10 @@ struct RequestTransformState {
 const BLOCKING_TRANSFORM_THRESHOLD: usize = 16 * 1024;
 
 /// 同步执行请求体 JSON 解析、字段转换与重新序列化
-fn transform_json_bytes(raw: &[u8], operations: &[TransformOp]) -> Option<Vec<u8>> {
+fn transform_json_bytes(raw: &[u8], operations: &[CompiledTransformOp]) -> Option<Vec<u8>> {
     match serde_json::from_slice::<serde_json::Value>(raw) {
         Ok(mut root) => {
-            apply_all_transforms(&mut root, operations);
+            apply_compiled_transforms(&mut root, operations);
             match serde_json::to_vec(&root) {
                 Ok(new_bytes) => Some(new_bytes),
                 Err(e) => {
@@ -57,7 +59,7 @@ fn transform_json_bytes(raw: &[u8], operations: &[TransformOp]) -> Option<Vec<u8
 
 /// 请求体转换插件：对下游 JSON 请求体执行字段级的增删改与重命名。
 pub struct RequestTransformPlugin {
-    operations: Arc<Vec<TransformOp>>,
+    operations: Arc<Vec<CompiledTransformOp>>,
     max_body_size: usize,
     body_budget: BodyBudgetCell,
 }
@@ -75,7 +77,7 @@ impl RequestTransformPlugin {
         Self::validate_config_fields(&config)?;
 
         Ok(Self {
-            operations: Arc::new(config.operations),
+            operations: Arc::new(compile_transforms(&config.operations)),
             max_body_size: config.max_body_size,
             body_budget: BodyBudgetCell::default(),
         })

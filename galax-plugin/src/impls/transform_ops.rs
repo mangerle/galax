@@ -32,15 +32,68 @@ pub fn parse_path_segments(path: &str) -> Vec<&str> {
         .collect()
 }
 
+/// 编译期预拆分的字段转换操作，彻底消除每请求重复解析路径段产生的 `Vec` 堆分配。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompiledTransformOp {
+    Set {
+        segments: Vec<String>,
+        value: serde_json::Value,
+    },
+    Remove {
+        segments: Vec<String>,
+    },
+    Rename {
+        from_segments: Vec<String>,
+        to_segments: Vec<String>,
+    },
+}
+
+/// 在插件加载期预编译全部转换操作。
+pub fn compile_transforms(operations: &[TransformOp]) -> Vec<CompiledTransformOp> {
+    operations
+        .iter()
+        .map(|op| match op {
+            TransformOp::Set { path, value } => CompiledTransformOp::Set {
+                segments: parse_path_segments(path)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                value: value.clone(),
+            },
+            TransformOp::Remove { path } => CompiledTransformOp::Remove {
+                segments: parse_path_segments(path)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            },
+            TransformOp::Rename { from, to } => CompiledTransformOp::Rename {
+                from_segments: parse_path_segments(from)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                to_segments: parse_path_segments(to)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            },
+        })
+        .collect()
+}
+
 /// 在 JSON 对象树中设置路径对应的值（自动创建缺失的中间 Object）
-pub fn set_json_path(root: &mut serde_json::Value, segments: &[&str], value: serde_json::Value) {
+pub fn set_json_path<S: AsRef<str>>(
+    root: &mut serde_json::Value,
+    segments: &[S],
+    value: serde_json::Value,
+) {
     if segments.is_empty() {
         *root = value;
         return;
     }
 
     let mut current = root;
-    for (i, &seg) in segments.iter().enumerate() {
+    for (i, seg) in segments.iter().enumerate() {
+        let seg = seg.as_ref();
         let is_last = i == segments.len() - 1;
 
         if !current.is_object() {
@@ -67,16 +120,17 @@ pub fn set_json_path(root: &mut serde_json::Value, segments: &[&str], value: ser
 }
 
 /// 在 JSON 对象树中删除路径对应的字段
-pub fn remove_json_path(
+pub fn remove_json_path<S: AsRef<str>>(
     root: &mut serde_json::Value,
-    segments: &[&str],
+    segments: &[S],
 ) -> Option<serde_json::Value> {
     if segments.is_empty() {
         return None;
     }
 
     let mut current = root;
-    for (i, &seg) in segments.iter().enumerate() {
+    for (i, seg) in segments.iter().enumerate() {
+        let seg = seg.as_ref();
         let is_last = i == segments.len() - 1;
 
         let obj = current.as_object_mut()?;
@@ -90,6 +144,28 @@ pub fn remove_json_path(
     }
 
     None
+}
+
+/// 批量按顺序执行预编译转换操作（热路径零路径解析分配）。
+pub fn apply_compiled_transforms(root: &mut serde_json::Value, operations: &[CompiledTransformOp]) {
+    for op in operations {
+        match op {
+            CompiledTransformOp::Set { segments, value } => {
+                set_json_path(root, segments, value.clone());
+            }
+            CompiledTransformOp::Remove { segments } => {
+                let _ = remove_json_path(root, segments);
+            }
+            CompiledTransformOp::Rename {
+                from_segments,
+                to_segments,
+            } => {
+                if let Some(val) = remove_json_path(root, from_segments) {
+                    set_json_path(root, to_segments, val);
+                }
+            }
+        }
+    }
 }
 
 /// 执行单次转换操作

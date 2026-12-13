@@ -75,7 +75,10 @@ impl CircuitBreakerPlugin {
     }
 
     fn publish_view(&self, runtime: &BreakerRuntime) {
-        self.view.store(Arc::new(runtime.view()));
+        let next = runtime.view();
+        if **self.view.load() != next {
+            self.view.store(Arc::new(next));
+        }
     }
 }
 impl GatewayPlugin for CircuitBreakerPlugin {
@@ -97,7 +100,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let now = Instant::now();
-            let view = self.view.load_full();
+            let view = self.view.load();
             let (allow, is_probe, probe_started_at) = match view.fast_decision(now) {
                 Some(allow) => (allow, false, None),
                 None => {

@@ -91,10 +91,7 @@ impl CorsPlugin {
                     } else {
                         Some(http::HeaderValue::from_static("*"))
                     }
-                } else if self
-                    .allow_origins_set
-                    .contains(&origin.to_ascii_lowercase())
-                {
+                } else if self.is_origin_allowed(origin) {
                     http::HeaderValue::from_str(origin).ok()
                 } else {
                     None
@@ -108,6 +105,20 @@ impl CorsPlugin {
                     None
                 }
             }
+        }
+    }
+
+    #[inline]
+    fn is_origin_allowed(&self, origin: &str) -> bool {
+        let mut buf = [0u8; 256];
+        if origin.len() <= buf.len() {
+            buf[..origin.len()].copy_from_slice(origin.as_bytes());
+            buf[..origin.len()].make_ascii_lowercase();
+            std::str::from_utf8(&buf[..origin.len()])
+                .is_ok_and(|lower| self.allow_origins_set.contains(lower))
+        } else {
+            self.allow_origins_set
+                .contains(&origin.to_ascii_lowercase())
         }
     }
 }

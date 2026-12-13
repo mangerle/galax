@@ -43,7 +43,7 @@ impl GatewayPlugin for TrafficMirrorPlugin {
             let Some(permit) = self.try_acquire_mirror_permit(&request.target_url) else {
                 return Ok(PluginAction::Continue);
             };
-            let headers = self.build_mirror_headers(&request.source_headers);
+            let headers = self.build_mirror_headers(&session.req_header().headers);
             if self.mirror_body && request.has_body {
                 ctx.set_state(self.pending_state(permit, request, headers));
             } else {
@@ -100,7 +100,6 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 struct MirrorRequestPlan {
     method: reqwest::Method,
     target_url: String,
-    source_headers: HeaderMap,
     has_body: bool,
 }
 
@@ -124,7 +123,6 @@ impl TrafficMirrorPlugin {
         Some(MirrorRequestPlan {
             method,
             target_url,
-            source_headers: request.headers.clone(),
             has_body: matches!(
                 request.method,
                 http::Method::POST | http::Method::PUT | http::Method::PATCH

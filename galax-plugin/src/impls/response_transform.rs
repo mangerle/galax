@@ -1,4 +1,6 @@
-use super::transform_ops::{TransformOp, apply_all_transforms};
+use super::transform_ops::{
+    CompiledTransformOp, TransformOp, apply_compiled_transforms, compile_transforms,
+};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
@@ -60,7 +62,7 @@ struct ResponseTransformState {
 
 /// 响应体转换插件：对上游 JSON 响应体执行字段级脱敏、重构、增删与重命名。
 pub struct ResponseTransformPlugin {
-    operations: Vec<TransformOp>,
+    operations: Vec<CompiledTransformOp>,
     status_codes: Vec<u16>,
     max_body_size: usize,
     fail_strategy: FailStrategy,
@@ -81,7 +83,7 @@ impl ResponseTransformPlugin {
         }
 
         Ok(Self {
-            operations: config.operations,
+            operations: compile_transforms(&config.operations),
             status_codes: config.status_codes,
             max_body_size: config.max_body_size,
             fail_strategy: config.fail_strategy,
@@ -223,7 +225,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
                 // 反序列化并执行转换
                 match serde_json::from_slice::<serde_json::Value>(&full_bytes) {
                     Ok(mut root) => {
-                        apply_all_transforms(&mut root, &self.operations);
+                        apply_compiled_transforms(&mut root, &self.operations);
 
                         // 重新序列化
                         match serde_json::to_vec(&root) {
