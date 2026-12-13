@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use crate::Gateway;
 use galax_mcp::openapi;
 use galax_model::OpenapiLocation;
-use galax_runtime_api::ControlPlaneRuntime;
 
 /// 在途标记守卫:进入即持有,任务结束(含所有提前 return 路径)自动移除。
 struct InflightGuard<'a>(&'a Mutex<HashSet<String>>, &'a str);
@@ -34,7 +34,7 @@ struct RefreshSharedState {
 }
 
 struct RefreshOneParams {
-    runtime: Arc<dyn ControlPlaneRuntime>,
+    runtime: Arc<Gateway>,
     shared: RefreshSharedState,
     service_id: String,
     url: String,
@@ -133,7 +133,7 @@ async fn refresh_one_service(params: RefreshOneParams) {
 }
 
 /// MCP 远程 OpenAPI 定时刷新后台循环：由控制面 `JoinSet` 托管并监听全局停机令牌。
-pub(crate) async fn run_mcp_refresh_loop(runtime: Arc<dyn ControlPlaneRuntime>) {
+pub(crate) async fn run_mcp_refresh_loop(runtime: Arc<Gateway>) {
     log::info!("MCP 远程 OpenAPI 定时刷新后台任务已启动");
 
     let shared = RefreshSharedState {

@@ -6,12 +6,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use prometheus::proto::MetricFamily;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use galax_config::ChangeMask;
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
+use galax_mcp::McpGatewaySnapshot;
 use galax_model::{DiscoveryConfig, LbPolicy, RuntimeConfig, ServiceName, TimeoutConfig};
 use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 use galax_router::{RouteEntry, RouteRegistry};
@@ -19,7 +21,6 @@ use galax_router::{RouteEntry, RouteRegistry};
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 use crate::resources::GatewayResources;
 
-mod api;
 mod builder;
 mod coordinator;
 mod lifecycle;
@@ -29,7 +30,7 @@ mod tests;
 
 pub use builder::PluginChain;
 pub(crate) use builder::collect_active_plugin_keys;
-pub use galax_runtime_api::LifecycleState;
+pub use lifecycle::LifecycleState;
 
 /// 网关实例级负载均衡端点解析器，仅服务于插件构建上下文。
 struct LbMirrorResolver {
@@ -328,7 +329,7 @@ impl Gateway {
     ///
     /// # Errors
     /// 路由快照重建失败时保留旧超时基线与旧状态，并登记待重试脏维度。
-    pub async fn update_global_timeouts(&self, tc: &TimeoutConfig) -> Result<()> {
+    pub(crate) async fn update_global_timeouts(&self, tc: &TimeoutConfig) -> Result<()> {
         let _guard = self.control.state_mutex.lock().await;
         let new_global = GlobalTimeouts::from_config(tc);
         let current = self.engine.state.load_full();
@@ -348,7 +349,7 @@ impl Gateway {
     }
 
     /// 是否存在等待下一次配置事件驱动重试的脏维度。
-    pub fn has_pending_dirty(&self) -> bool {
+    pub(crate) fn has_pending_dirty(&self) -> bool {
         !self.control.pending_dirty_mask.lock().is_empty()
     }
 
@@ -358,7 +359,7 @@ impl Gateway {
     }
 
     /// 标记网关已完成权威配置提交并可用于数据面流量。
-    pub fn mark_ready(&self) {
+    pub(crate) fn mark_ready(&self) {
         let _ = self.engine.lifecycle.mark_ready();
     }
 
@@ -381,5 +382,33 @@ impl Gateway {
     /// 返回当前运行快照已应用的实例内本地修订号。
     pub fn applied_local_revision(&self) -> u64 {
         self.engine.state.load().applied_local_revision
+    }
+
+    /// 返回当前 MCP 只读快照。
+    pub fn mcp_snapshot(&self) -> Arc<McpGatewaySnapshot> {
+        self.engine.state.load().mcp.clone()
+    }
+
+    /// 汇总当前网关实例的 Prometheus 指标。
+    pub fn metric_families(&self) -> Vec<MetricFamily> {
+        let mut families = self.engine.resources.metrics.registry.gather();
+        families.extend(self.engine.lb_registry().metrics().gather());
+        families.extend(self.engine.discovery_client_handle().metrics().gather());
+        families
+    }
+
+    /// 返回当前活跃负载均衡器快照。
+    pub fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
+        self.engine.lb_registry().active_balancers()
+    }
+
+    /// 返回控制面与控制台共享的服务发现客户端。
+    pub fn discovery_client(&self) -> Arc<CompositeDiscoveryClient> {
+        self.engine.discovery_client_handle()
+    }
+
+    /// 返回当前数据面基础配置快照。
+    pub(crate) fn base_config(&self) -> Arc<RuntimeConfig> {
+        self.engine.state.load().base_config.clone()
     }
 }

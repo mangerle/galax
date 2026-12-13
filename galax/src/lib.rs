@@ -13,8 +13,7 @@ use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
 use galax_config::{ConfigStoreHandle, GatewayConfig};
-use galax_control::{ControlPlaneConfig, ControlPlaneService};
-use galax_core::Gateway;
+use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway};
 use galax_lb::LoadBalancerRegistry;
 use galax_model::RuntimeConfig;
 

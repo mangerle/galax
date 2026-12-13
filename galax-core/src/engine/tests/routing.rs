@@ -139,6 +139,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
         &global_chain,
         &global_timeouts,
         &LoadBalancerRegistry::default(),
+        None,
     );
 
     assert_eq!(
@@ -184,6 +185,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
         &global_chain,
         &global_timeouts,
         &LoadBalancerRegistry::default(),
+        None,
     );
     let route = &dynamic_routes
         .get("secure-svc")

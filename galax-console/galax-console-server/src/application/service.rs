@@ -4,11 +4,11 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult};
+use galax_core::Gateway;
 use galax_discovery::DiscoveryClient;
 use galax_model::{
     HealthCheckConfig, LbPolicy, RuntimeConfig, ServiceConfig, TimeoutConfig, UpstreamProtocol,
 };
-use galax_runtime_api::RuntimeReadModel;
 
 use super::load_config_snapshot;
 
@@ -44,12 +44,12 @@ pub(crate) struct ServiceSummary {
 /// 服务查询与配置应用服务。
 #[derive(Clone)]
 pub(crate) struct ServiceApplication {
-    runtime: Arc<dyn RuntimeReadModel>,
+    runtime: Arc<Gateway>,
     store: Arc<dyn ConfigStore>,
 }
 
 impl ServiceApplication {
-    pub(crate) fn new(runtime: Arc<dyn RuntimeReadModel>, store: Arc<dyn ConfigStore>) -> Self {
+    pub(crate) fn new(runtime: Arc<Gateway>, store: Arc<dyn ConfigStore>) -> Self {
         Self { runtime, store }
     }
 

@@ -9,7 +9,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::super::contracts::{ChangeMask, ConfigNotification, DiscoveryDiff, diff_configs};
+use super::super::contracts::{ConfigDiffPublisher, ConfigNotification};
 use crate::store::file::store::FileConfigStore;
 use galax_model::DynamicConfig;
 
@@ -89,9 +89,8 @@ pub(crate) fn spawn_watcher(
 
     let handle = tokio::spawn(async move {
         let _debouncer = debouncer;
-        let mut prev = initial_prev;
+        let mut publisher = ConfigDiffPublisher::new(event_tx, initial_prev);
         let mut last_content = initial_content;
-        let mut sequence = 0u64;
 
         loop {
             tokio::select! {
@@ -113,27 +112,7 @@ pub(crate) fn spawn_watcher(
                     match FileConfigStore::parse_content(&content, &path) {
                         Ok(new) => {
                             last_content = Some(content);
-                            let new_arc = Arc::new(new);
-                            let (mask, discovery) = match prev.as_ref() {
-                                Some(p) => diff_configs(p, &new_arc),
-                                None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
-                            };
-                            if !mask.is_empty() {
-                                sequence = sequence.saturating_add(1);
-                                let sent = event_tx
-                                    .send(ConfigNotification {
-                                        local_revision: sequence,
-                                        config: new_arc.clone(),
-                                        mask,
-                                        discovery,
-                                    })
-                                    .is_ok();
-                                if sent {
-                                    prev = Some(new_arc);
-                                }
-                            } else {
-                                prev = Some(new_arc);
-                            }
+                            publisher.publish(Arc::new(new));
                         }
                         Err(e) => {
                             last_content = Some(content);

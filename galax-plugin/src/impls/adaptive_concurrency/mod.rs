@@ -125,9 +125,7 @@ fn default_headroom() -> f64 {
     1.0
 }
 
-fn default_503() -> u16 {
-    503
-}
+use crate::impls::default_503;
 
 fn default_reject_msg() -> String {
     "Service Unavailable: adaptive concurrency limit exceeded".to_string()

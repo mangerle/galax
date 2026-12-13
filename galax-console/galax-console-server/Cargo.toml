@@ -24,7 +24,7 @@ log = { workspace = true }
 
 galax-config = { path = "../../galax-config" }
 galax-plugin = { path = "../../galax-plugin" }
-galax-runtime-api = { path = "../../galax-runtime-api" }
+galax-core = { path = "../../galax-core" }
 galax-lb = { path = "../../galax-lb" }
 galax-discovery = { path = "../../galax-discovery" }
 pingora = { workspace = true }

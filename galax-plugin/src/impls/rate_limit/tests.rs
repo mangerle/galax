@@ -202,16 +202,9 @@ async fn test_long_header_key_deterministic_hash() {
     let long_val = "a".repeat(300);
 
     for i in 0..3 {
-        let (mut client, server) = tokio::io::duplex(1024);
-        let stream: pingora::protocols::Stream = Box::new(server);
-        let mut session = Session::new_h1(stream);
         let req_bytes =
             format!("GET /api HTTP/1.1\r\nHost: localhost\r\nx-long-key: {long_val}\r\n\r\n");
-        tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            client.write_all(req_bytes.as_bytes()).await.unwrap();
-        });
-        session.read_request().await.unwrap();
+        let mut session = crate::impls::test_support::mock_session(req_bytes.as_bytes()).await;
 
         let mut ctx = PluginCtx::default();
         let action = plugin
@@ -249,16 +242,9 @@ async fn test_new_config_generation_does_not_mutate_old_instance() {
         let plugin = plugin.clone();
         let user = user.to_string();
         async move {
-            let (mut client, server) = tokio::io::duplex(1024);
-            let stream: pingora::protocols::Stream = Box::new(server);
-            let mut session = Session::new_h1(stream);
             let req_bytes =
                 format!("GET /api HTTP/1.1\r\nHost: localhost\r\nx-user: {user}\r\n\r\n");
-            tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                client.write_all(req_bytes.as_bytes()).await.unwrap();
-            });
-            session.read_request().await.unwrap();
+            let mut session = crate::impls::test_support::mock_session(req_bytes.as_bytes()).await;
             let mut ctx = PluginCtx::default();
             plugin
                 .request_filter(&mut session, &mut ctx)

@@ -1,4 +1,5 @@
 use crate::context::PluginCtx;
+use crate::impls::default_403;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -12,10 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 fn default_timezone() -> String {
     "Asia/Shanghai".to_string()
-}
-
-fn default_403() -> u16 {
-    403
 }
 
 fn default_reject_msg() -> String {

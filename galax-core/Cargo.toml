@@ -21,7 +21,6 @@ arc-swap = { workspace = true }
 galax-router = { path = "../galax-router" }
 galax-config = { path = "../galax-config" }
 galax-plugin = { path = "../galax-plugin" }
-galax-runtime-api = { path = "../galax-runtime-api" }
 galax-discovery = { path = "../galax-discovery" }
 galax-lb = { path = "../galax-lb" }
 serde_json = { workspace = true }
@@ -33,3 +32,6 @@ parking_lot = { workspace = true }
 dashmap = { workspace = true }
 galax-mcp = { path = "../galax-mcp" }
 mini-moka = { workspace = true }
+notify = { workspace = true }
+notify-debouncer-mini = { workspace = true }
+futures = { workspace = true }

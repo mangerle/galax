@@ -166,9 +166,7 @@ async fn test_plugin_on_proxy_error_triggers_open() {
     }
 
     // 检查熔断器是否已变迁为 Open 并拦截后续请求
-    let (_client, server) = tokio::io::duplex(1024);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
+    let mut session = crate::impls::test_support::mock_empty_session();
     let mut ctx = PluginCtx::default();
 
     let action = plugin
@@ -210,9 +208,7 @@ async fn test_plugin_on_proxy_error_in_half_open_reopens() {
     }
 
     // request_filter 放行半开探测请求
-    let (_client, server) = tokio::io::duplex(1024);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
+    let mut session = crate::impls::test_support::mock_empty_session();
     let mut ctx = PluginCtx::default();
 
     let action = plugin

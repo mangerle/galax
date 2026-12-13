@@ -24,8 +24,8 @@ pub struct DnsDiscoveryClient {
     service_name: String,
     /// DNS 解析目标域名
     domain: String,
-    /// 共享实例缓存:后台任务写,get_instances 读
-    instances: Arc<ArcSwap<Vec<ServiceInstance>>>,
+    /// 共享实例快照缓存:后台任务写,watch_service 零深拷贝直出
+    instances: Arc<ArcSwap<InstanceSnapshot>>,
     /// 共享 watch 通道管理中心
     hub: Arc<WatchHub>,
     /// 后台解析任务优雅停机令牌
@@ -68,7 +68,7 @@ impl DnsDiscoveryClient {
             resolve_interval_secs,
             ip_version,
         } = params;
-        let instances = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let instances = Arc::new(ArcSwap::from_pointee(Arc::from([])));
         let hub = Arc::new(WatchHub::new());
         let shutdown_token = CancellationToken::new();
 
@@ -87,7 +87,9 @@ impl DnsDiscoveryClient {
                     domain,
                     insts.len()
                 );
-                instances.store(Arc::new(insts));
+                let snapshot: InstanceSnapshot =
+                    insts.into_iter().map(Arc::new).collect::<Vec<_>>().into();
+                instances.store(Arc::new(snapshot));
             }
             Err(e) => {
                 initial_failed = true;
@@ -154,12 +156,12 @@ impl DnsDiscoveryClient {
                                     old_insts.len(),
                                     new_insts.len()
                                 );
-                                task_instances.store(Arc::new(new_insts.clone()));
                                 let snapshot: InstanceSnapshot = new_insts
                                     .into_iter()
                                     .map(Arc::new)
                                     .collect::<Vec<_>>()
                                     .into();
+                                task_instances.store(Arc::new(snapshot.clone()));
                                 task_hub.publish(&task_service, snapshot);
                             }
                             if one_shot {
@@ -309,7 +311,12 @@ impl DiscoveryClient for DnsDiscoveryClient {
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         // 仅匹配本源的服务名,其他服务名返回空(与 Static 未知服务返回空一致)
         if service_name == self.service_name {
-            Ok(self.instances.load_full().as_ref().clone())
+            Ok(self
+                .instances
+                .load()
+                .iter()
+                .map(|inst| (**inst).clone())
+                .collect())
         } else {
             Ok(vec![])
         }
@@ -337,14 +344,7 @@ impl DiscoveryClient for DnsDiscoveryClient {
                 ),
             });
         }
-        let initial: InstanceSnapshot = self
-            .instances
-            .load_full()
-            .iter()
-            .cloned()
-            .map(Arc::new)
-            .collect::<Vec<_>>()
-            .into();
+        let initial = (**self.instances.load()).clone();
         Ok(self.hub.watch(service_name, initial))
     }
 

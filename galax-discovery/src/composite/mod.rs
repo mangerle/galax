@@ -242,56 +242,15 @@ impl CompositeDiscoveryClient {
         join_all(futures).await
     }
 
-    /// 启动一次接收端关闭监控；所有 `watch::Receiver` 释放后自动清理聚合订阅。
-    fn ensure_cleanup_monitor(&self, service_name: &str, entry: Arc<ServiceWatchEntry>) {
-        if !entry.try_start_cleanup_monitor() {
-            return;
-        }
-        let subscriptions = self.subscriptions.clone();
-        let clients = self.clients.clone();
-        let shutdown = self.shutdown_token.clone();
-        let svc = service_name.to_string();
-        let mut tasks = self.retry_tasks.lock();
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(async move {
-            let Some(removed) = crate::hub::wait_and_remove_unused_entry(
-                &subscriptions,
-                &svc,
-                &entry,
-                &entry.tx,
-                Some(&shutdown),
-            )
-            .await
-            else {
-                return;
-            };
-            removed.cancelled.store(true, Ordering::Release);
-            removed.abort_aggregator();
-
-            let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
-                .load()
-                .iter()
-                .filter(|client| client.supports_service(&svc))
-                .cloned()
-                .collect();
-            let _ = Self::fanout_with_timeout(&applicable, |client| {
-                let svc = svc.clone();
-                async move { client.unwatch_service(&svc).await }
-            })
-            .await;
-            log::debug!("聚合服务 [{}] 的最后接收端已释放，订阅资源已回收", svc);
-        });
-    }
-
     /// 为单个适用子源建立单次 `watch_service` 订阅（复用其预置初始快照，消除多余 `get_instances` 调用）并启动转发任务。
     ///
-    /// 返回 `(fetch_ok, subscribe_ok)` 供 `watch_service` 判定全部适用源是否均失败。
+    /// 返回是否成功完成初始拉取或订阅（任一成功即返回 `true`，失败时已自动派发后台首拉重试）。
     async fn register_one_source(
         &self,
         client: &Arc<dyn DiscoveryClient>,
         service_name: &str,
         entry: &Arc<ServiceWatchEntry>,
-    ) -> (bool, bool) {
+    ) -> bool {
         let cid = client.client_id().to_string();
         let watch_res =
             tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.watch_service(service_name)).await;
@@ -316,7 +275,7 @@ impl CompositeDiscoveryClient {
                         shutdown_token: self.shutdown_token.clone(),
                     },
                 );
-                return (false, false);
+                return false;
             }
             Err(_) => {
                 log::warn!(
@@ -337,19 +296,19 @@ impl CompositeDiscoveryClient {
                         shutdown_token: self.shutdown_token.clone(),
                     },
                 );
-                return (false, false);
+                return false;
             }
         };
 
         // 异步订阅返回后复查子源是否仍有效，防止与 remove_client/replace 竞态导致已删源实例回写残留
         if !is_client_current(&self.clients, client) || entry.cancelled.load(Ordering::Acquire) {
-            return (true, false);
+            return true;
         }
 
         let snapshot = rx.borrow_and_update().clone();
         entry.insert_snapshot(cid.clone(), snapshot);
         entry.push_source(cid, client.clone(), rx).await;
-        (true, true)
+        true
     }
 }
 
@@ -418,22 +377,37 @@ fn next_reconnect_future(
     })
 }
 
-/// 单服务聚合转发协程：以每服务 1 个协程驱动该服务下全部子发现源的 watch 推送与断线重连，
-/// 彻底消除 `服务数 × 发现源数` 的 `M×N` 协程膨胀。
+/// 单服务聚合转发协程构造参数对象。
+pub(crate) struct AggregatorTaskParams {
+    pub clients_ref: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
+    pub subscriptions: Arc<Mutex<SubscriptionMap>>,
+    pub shutdown: CancellationToken,
+    pub service_name: String,
+    pub entry: Arc<ServiceWatchEntry>,
+    pub cmd_rx: mpsc::Receiver<WatchSourceCmd>,
+    pub metrics: Arc<DiscoveryMetrics>,
+}
+
+/// 单服务聚合转发协程：以每服务 1 个协程同时承担全部子源的 watch 推送、断线重连与零接收端自动回收，
+/// 彻底消除每服务独立的清理监控协程与 `M×N` 转发协程膨胀。
 pub(crate) fn spawn_service_aggregator_task(
-    clients_ref: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
-    shutdown: CancellationToken,
-    service_name: &str,
-    entry: Arc<ServiceWatchEntry>,
-    mut cmd_rx: mpsc::Receiver<WatchSourceCmd>,
-    metrics: Arc<DiscoveryMetrics>,
+    params: AggregatorTaskParams,
 ) -> tokio::task::JoinHandle<()> {
-    let svc = service_name.to_string();
+    let AggregatorTaskParams {
+        clients_ref,
+        subscriptions,
+        shutdown,
+        service_name: svc,
+        entry,
+        mut cmd_rx,
+        metrics,
+    } = params;
 
     tokio::spawn(async move {
         let mut active_generations: HashMap<String, u64> = HashMap::new();
         let mut next_gen: u64 = 0;
         let mut futs: FuturesUnordered<BoxedSourceFuture> = FuturesUnordered::new();
+        let mut cleanup_armed = false;
 
         loop {
             tokio::select! {
@@ -442,6 +416,41 @@ pub(crate) fn spawn_service_aggregator_task(
                         metrics.watch_connected.with_label_values(&[cid, &svc]).set(0);
                     }
                     break;
+                }
+                _ = entry.tx.closed(), if cleanup_armed => {
+                    let removed = {
+                        let mut guard = subscriptions.lock();
+                        if entry.tx.receiver_count() != 0 {
+                            None
+                        } else if guard
+                            .get(&svc)
+                            .and_then(|cell| cell.get())
+                            .is_some_and(|current| Arc::ptr_eq(current, &entry))
+                        {
+                            guard.remove(&svc).and_then(|cell| cell.get().cloned())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(removed) = removed {
+                        removed.cancelled.store(true, Ordering::Release);
+                        for cid in active_generations.keys() {
+                            metrics.watch_connected.with_label_values(&[cid, &svc]).set(0);
+                        }
+                        let applicable: Vec<Arc<dyn DiscoveryClient>> = clients_ref
+                            .load()
+                            .iter()
+                            .filter(|client| client.supports_service(&svc))
+                            .cloned()
+                            .collect();
+                        let _ = CompositeDiscoveryClient::fanout_with_timeout(&applicable, |client| {
+                            let svc = svc.clone();
+                            async move { client.unwatch_service(&svc).await }
+                        })
+                        .await;
+                        log::debug!("聚合服务 [{}] 的最后接收端已释放，订阅资源已回收", svc);
+                        break;
+                    }
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -455,6 +464,9 @@ pub(crate) fn spawn_service_aggregator_task(
                             if active_generations.remove(&cid).is_some() {
                                 metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
                             }
+                        }
+                        Some(WatchSourceCmd::ArmCleanup) => {
+                            cleanup_armed = true;
                         }
                         None => break,
                     }

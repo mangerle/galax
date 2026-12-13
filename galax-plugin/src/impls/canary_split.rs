@@ -83,12 +83,18 @@ impl GatewayPlugin for CanarySplitPlugin {
 }
 
 impl CanarySplitPlugin {
+    /// 判断节点元数据是否命中灰度目标标签。
+    #[inline]
+    fn matches_target(&self, inst: &galax_model::ServiceInstance) -> bool {
+        inst.metadata
+            .get(&self.meta_key)
+            .is_some_and(|v| v.as_str() == self.meta_value)
+    }
+
     /// 切流筛选核心(与 Session 解耦,便于单测)。
     ///
-    /// 零克隆实现:旧实现入口无条件 clone 整张实例表(O(N) Arc 克隆 ×2,
-    /// 与 core 因 has_upstream_peer_filter 的克隆叠加),0%/100% 短路路径
-    /// 也一样克隆。先无分配扫描目标/基线节点计数,按计数决定是否 retain:
-    /// retain 是原地操作,回退路径(原列表未被修改时)直接返回,无需备份。
+    /// 零克隆实现:先无分配统计目标/基线节点计数,再按计数原地 `retain`;
+    /// 回退到全量时直接返回,不触碰原列表。
     fn split(&self, candidates: &mut PeerCandidates<'_>) {
         if candidates.is_empty() {
             return;
@@ -97,96 +103,44 @@ impl CanarySplitPlugin {
         let mut target_count = 0usize;
         let mut baseline_count = 0usize;
         for inst in candidates.iter() {
-            match inst.metadata.get(&self.meta_key) {
-                Some(v) if v.as_str() == self.meta_value => target_count += 1,
-                _ => baseline_count += 1,
-            }
-        }
-
-        // 边界极值短路(0% / 100%):零 retain、零克隆
-        if self.weight <= 0.0 {
-            // 0% 概率:保留主干老节点;全为目标节点时原列表不动(等价回退)
-            if baseline_count > 0 {
-                candidates.retain(|inst| {
-                    inst.metadata
-                        .get(&self.meta_key)
-                        .map(|v| v.as_str() != self.meta_value)
-                        .unwrap_or(true)
-                });
-            }
-            return;
-        }
-
-        if self.weight >= 100.0 {
-            // 100% 概率:保留目标新节点;无目标节点时按 auto_fallback 处理
-            if target_count > 0 {
-                candidates.retain(|inst| {
-                    inst.metadata
-                        .get(&self.meta_key)
-                        .map(|v| v.as_str() == self.meta_value)
-                        .unwrap_or(false)
-                });
-            } else if self.auto_fallback {
-                log::warn!(
-                    "CanarySplit: 100% 切流模式下未找到 [{}={}] 的目标节点，触发自动降级",
-                    self.meta_key,
-                    self.meta_value
-                );
-                // 原列表未修改,直接保留(等价回退到全量)
+            if self.matches_target(inst) {
+                target_count += 1;
             } else {
-                candidates.clear();
+                baseline_count += 1;
             }
-            return;
         }
 
-        // 概率抽样判定 (0.0 .. 100.0)
-        let rolled: f64 = rand::thread_rng().gen_range(0.0..100.0);
+        let want_target = if self.weight <= 0.0 {
+            false
+        } else if self.weight >= 100.0 {
+            true
+        } else {
+            rand::thread_rng().gen_range(0.0..100.0) < self.weight
+        };
 
-        if rolled < self.weight {
-            // 命中权重概率：尝试分流给目标灰度新节点
+        if want_target {
             if target_count > 0 {
-                candidates.retain(|inst| {
-                    inst.metadata
-                        .get(&self.meta_key)
-                        .map(|v| v.as_str() == self.meta_value)
-                        .unwrap_or(false)
-                });
+                candidates.retain(|inst| self.matches_target(inst));
             } else if self.auto_fallback {
-                // 目标灰度节点全灭:优先降级回退到不带目标标签的基线主干节点
-                log::warn!(
-                    "CanarySplit: 命中 [{:.1}%] 切流但未找到 [{}={}] 的健康节点，优先降级回退到基线主干节点",
+                log::debug!(
+                    "CanarySplit: 命中 [{:.1}%] 切流但未找到 [{}={}] 的健康节点，自动降级回退",
                     self.weight,
                     self.meta_key,
                     self.meta_value
                 );
                 if baseline_count > 0 {
-                    candidates.retain(|inst| {
-                        inst.metadata
-                            .get(&self.meta_key)
-                            .map(|v| v.as_str() != self.meta_value)
-                            .unwrap_or(true)
-                    });
+                    candidates.retain(|inst| !self.matches_target(inst));
                 }
-                // baseline_count == 0(全为目标标签):原列表未修改,等价回退全量
             } else {
-                log::warn!(
+                log::debug!(
                     "CanarySplit: 未找到 [{}={}] 的目标节点且已禁用自动降级，请求将拒绝",
                     self.meta_key,
                     self.meta_value
                 );
                 candidates.clear();
             }
-        } else {
-            // 未命中权重概率：分配给普通主干老节点
-            if baseline_count > 0 {
-                candidates.retain(|inst| {
-                    inst.metadata
-                        .get(&self.meta_key)
-                        .map(|v| v.as_str() != self.meta_value)
-                        .unwrap_or(true)
-                });
-            }
-            // baseline_count == 0(全为目标标签):原列表未修改,等价回退全量
+        } else if baseline_count > 0 {
+            candidates.retain(|inst| !self.matches_target(inst));
         }
     }
 }

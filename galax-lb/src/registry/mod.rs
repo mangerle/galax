@@ -298,82 +298,14 @@ impl LoadBalancerRegistry {
             });
         }
 
-        let lb_clone = lb.clone();
-        let metrics = self.metrics.clone();
-        let svc_name_str = service_name.to_string();
-        let reconnect_client = discovery_client.clone();
-        let task_shutdown = self.shutdown.clone();
-        let handle = tokio::spawn(async move {
-            let svc = svc_name_str;
-            let _gauge_guard = WatchGaugeGuard {
-                service: svc.clone(),
-                metrics: metrics.clone(),
-            };
-            metrics.watch_connected.with_label_values(&[&svc]).set(1);
-
-            'watch: loop {
-                let changed = tokio::select! {
-                    _ = task_shutdown.cancelled() => break,
-                    changed = rx.changed() => changed,
-                };
-                if changed.is_ok() {
-                    let new_instances = rx.borrow().clone();
-                    log::info!(
-                        "接收到服务 [service={}] 的实例变更推送事件，正在刷新本地负载均衡器...",
-                        svc
-                    );
-                    lb_clone.update_instances_snapshot(&new_instances);
-                    continue;
-                }
-
-                metrics.watch_connected.with_label_values(&[&svc]).set(0);
-                log::warn!("服务 [{}] 的实例变更 watch 已断开，开始自动重连", svc);
-                let mut retry_delay = std::time::Duration::from_secs(1);
-
-                loop {
-                    tokio::select! {
-                        _ = task_shutdown.cancelled() => break 'watch,
-                        _ = tokio::time::sleep(retry_delay) => {}
-                    }
-                    metrics.watch_reconnects.inc();
-                    match tokio::time::timeout(
-                        WATCH_RECONNECT_TIMEOUT,
-                        reconnect_client.watch_service(&svc),
-                    )
-                    .await
-                    {
-                        Ok(Ok(mut new_rx)) => {
-                            let instances = new_rx.borrow_and_update().clone();
-                            lb_clone.update_instances_snapshot(&instances);
-                            metrics.watch_connected.with_label_values(&[&svc]).set(1);
-                            log::info!("服务 [{}] 的实例变更 watch 已恢复", svc);
-                            rx = new_rx;
-                            continue 'watch;
-                        }
-                        Ok(Err(e)) => {
-                            metrics.watch_reconnect_failures.inc();
-                            log::warn!(
-                                "服务 [{}] 的实例变更 watch 重连失败，{} 秒后重试: {:?}",
-                                svc,
-                                retry_delay.as_secs(),
-                                e
-                            );
-                        }
-                        Err(_) => {
-                            metrics.watch_reconnect_failures.inc();
-                            log::warn!(
-                                "服务 [{}] 的实例变更 watch 重连超时({:?})，{} 秒后重试",
-                                svc,
-                                WATCH_RECONNECT_TIMEOUT,
-                                retry_delay.as_secs()
-                            );
-                        }
-                    }
-                    retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
-                }
-            }
-            log::debug!("服务 [{}] 实例变更 watch 监听任务已退出", svc);
-        });
+        let handle = tokio::spawn(run_lb_watch_task(LbWatchTaskParams {
+            service: service_name.to_string(),
+            lb: lb.clone(),
+            rx,
+            discovery_client: discovery_client.clone(),
+            metrics: self.metrics.clone(),
+            shutdown: self.shutdown.clone(),
+        }));
 
         Ok((lb, handle))
     }
@@ -456,4 +388,97 @@ impl LoadBalancerRegistry {
             log::info!("负载均衡策略热更新完成,共原位更新 {} 个已加载服务", updated);
         }
     }
+}
+
+/// 负载均衡器实例 watch 消费任务参数对象。
+struct LbWatchTaskParams {
+    service: String,
+    lb: Arc<ServiceLoadBalancer>,
+    rx: tokio::sync::watch::Receiver<galax_discovery::InstanceSnapshot>,
+    discovery_client: Arc<dyn DiscoveryClient>,
+    metrics: Arc<LoadBalancerMetrics>,
+    shutdown: CancellationToken,
+}
+
+/// 持续消费服务发现推送的实例快照并刷新对应负载均衡器。
+///
+/// 当上游为 `CompositeDiscoveryClient` 时，子发现源的断线重连由发现层统一处理，
+/// 此处的重连兜底仅在直连单发现源或上游通道意外关闭时触发。
+async fn run_lb_watch_task(params: LbWatchTaskParams) {
+    let LbWatchTaskParams {
+        service: svc,
+        lb,
+        mut rx,
+        discovery_client,
+        metrics,
+        shutdown,
+    } = params;
+    let _gauge_guard = WatchGaugeGuard {
+        service: svc.clone(),
+        metrics: metrics.clone(),
+    };
+    metrics.watch_connected.with_label_values(&[&svc]).set(1);
+
+    'watch: loop {
+        let changed = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            changed = rx.changed() => changed,
+        };
+        if changed.is_ok() {
+            let new_instances = rx.borrow().clone();
+            log::info!(
+                "接收到服务 [service={}] 的实例变更推送事件，正在刷新本地负载均衡器...",
+                svc
+            );
+            lb.update_instances_snapshot(&new_instances);
+            continue;
+        }
+
+        metrics.watch_connected.with_label_values(&[&svc]).set(0);
+        log::warn!("服务 [{}] 的实例变更 watch 已断开，开始自动重连", svc);
+        let mut retry_delay = std::time::Duration::from_secs(1);
+
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break 'watch,
+                _ = tokio::time::sleep(retry_delay) => {}
+            }
+            metrics.watch_reconnects.inc();
+            match tokio::time::timeout(
+                WATCH_RECONNECT_TIMEOUT,
+                discovery_client.watch_service(&svc),
+            )
+            .await
+            {
+                Ok(Ok(mut new_rx)) => {
+                    let instances = new_rx.borrow_and_update().clone();
+                    lb.update_instances_snapshot(&instances);
+                    metrics.watch_connected.with_label_values(&[&svc]).set(1);
+                    log::info!("服务 [{}] 的实例变更 watch 已恢复", svc);
+                    rx = new_rx;
+                    continue 'watch;
+                }
+                Ok(Err(e)) => {
+                    metrics.watch_reconnect_failures.inc();
+                    log::warn!(
+                        "服务 [{}] 的实例变更 watch 重连失败，{} 秒后重试: {:?}",
+                        svc,
+                        retry_delay.as_secs(),
+                        e
+                    );
+                }
+                Err(_) => {
+                    metrics.watch_reconnect_failures.inc();
+                    log::warn!(
+                        "服务 [{}] 的实例变更 watch 重连超时({:?})，{} 秒后重试",
+                        svc,
+                        WATCH_RECONNECT_TIMEOUT,
+                        retry_delay.as_secs()
+                    );
+                }
+            }
+            retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
+        }
+    }
+    log::debug!("服务 [{}] 实例变更 watch 监听任务已退出", svc);
 }

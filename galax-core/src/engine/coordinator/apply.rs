@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use anyhow::Result;
 use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_model::{HealthCheckConfig, LbPolicy, RuntimeConfig, ServiceName};
 
@@ -23,7 +24,7 @@ type LbConfigMaps = (
 /// 全量配置编译最大重试次数。
 ///
 /// 编译在状态锁外执行；若编译期间运行快照发生变化，则丢弃旧结果并基于新快照重编译。
-pub(super) const MAX_FULL_COMPILE_ATTEMPTS: usize = 3;
+const MAX_FULL_COMPILE_ATTEMPTS: usize = 3;
 
 /// 增量路由快照编译请求。
 ///
@@ -86,7 +87,7 @@ struct IncrementalEventParams {
 }
 
 /// 从动态配置中提取服务级负载均衡策略与健康检查配置映射。
-pub(super) fn extract_lb_configs(config: &RuntimeConfig) -> LbConfigMaps {
+fn extract_lb_configs(config: &RuntimeConfig) -> LbConfigMaps {
     let mut policies = HashMap::with_capacity(config.services.len());
     let mut health_checks = HashMap::with_capacity(config.services.len());
     for (k, v) in &config.services {
@@ -251,7 +252,7 @@ impl Gateway {
     ///
     /// 返回 `false` 表示本轮被跳过(拿不到 `state_mutex`)或服务已不存在——
     /// 调用方(MCP 刷新任务)据此**不记录完成时间戳**,让下轮 tick 立即重试。
-    pub fn update_mcp_service_tools(
+    pub(crate) fn update_mcp_service_tools(
         &self,
         service_id: &str,
         pairs: Vec<galax_mcp::openapi::ParsedToolPair>,
@@ -277,12 +278,95 @@ impl Gateway {
         updated
     }
 
+    pub(crate) async fn apply_dynamic(
+        &self,
+        config: Arc<RuntimeConfig>,
+        local_revision: u64,
+    ) -> Result<()> {
+        let initial_local_revision = self.applied_local_revision();
+        if local_revision != 0 && local_revision < initial_local_revision {
+            log::debug!(
+                "忽略晚到的全量配置快照 [local_revision={}，current={}]",
+                local_revision,
+                initial_local_revision
+            );
+            return Ok(());
+        }
+        let prefetched = Arc::new(galax_mcp::openapi::prefetch_openapi(&config).await);
+        let base_routes_count = config.routes.len();
+        let (new_policies, hc_configs) = extract_lb_configs(&config);
+        for _ in 0..MAX_FULL_COMPILE_ATTEMPTS {
+            let prev = self.engine.state.load_full();
+            if local_revision != 0 && local_revision < prev.applied_local_revision {
+                return Ok(());
+            }
+            let discovered = self.control.discovered_services.load_full();
+            let compile_base = prev.clone();
+            let new_state = match self
+                .compile_incremental_state(
+                    IncrementalCompileRequest {
+                        config: config.clone(),
+                        discovered: discovered.clone(),
+                        prev,
+                        need_route: true,
+                        need_tls: true,
+                        need_mcp: true,
+                        global_plugins_unchanged: false,
+                    },
+                    prefetched.clone(),
+                )
+                .await
+            {
+                Ok(state) => state,
+                Err(error) => {
+                    *self.control.pending_dirty_mask.lock() |= ChangeMask::FULL_RELOAD;
+                    self.handle_rebuild_failure("动态配置", &error);
+                    return Err(error);
+                }
+            };
+
+            let _guard = self.control.state_mutex.lock().await;
+            let current_local_revision = self.applied_local_revision();
+            if local_revision != 0 && local_revision < current_local_revision {
+                return Ok(());
+            }
+            if !Arc::ptr_eq(&self.engine.state.load_full(), &compile_base) {
+                drop(_guard);
+                continue;
+            }
+            let merged_count = self
+                .commit_generation_under_lock(
+                    new_state,
+                    Some((new_policies.clone(), hc_configs.clone())),
+                    current_local_revision.max(local_revision),
+                    true,
+                    &config,
+                )
+                .await;
+            *self.control.pending_dirty_mask.lock() = ChangeMask::DISCOVERY;
+            drop(_guard);
+
+            let discovery_ok = self.sync_discovery_sources(&config).await;
+            self.finalize_discovery_dirty_mask(discovery_ok);
+            self.handle_rebuild_success(merged_count, base_routes_count, discovered.len());
+            return Ok(());
+        }
+
+        *self.control.pending_dirty_mask.lock() |= ChangeMask::FULL_RELOAD;
+        let error = anyhow::anyhow!(
+            "全量配置编译连续 {} 次遇到并发状态变化",
+            MAX_FULL_COMPILE_ATTEMPTS
+        );
+        self.handle_rebuild_failure("动态配置", &error);
+        Err(error)
+    }
+
     /// 按 [`ChangeMask`] 细粒度增量应用配置变更（零深拷贝消费 `Arc<RuntimeConfig>`）。
     ///
     /// `local_revision` 为配置仓库本地修订号；0 表示调用方没有可用序号。相同序号且无脏维度时
     /// 视为重复事件跳过；相同序号存在脏维度时允许重试；更小序号直接丢弃。编译在状态锁外
     /// 执行，提交前若发现运行快照或待重试维度变化，会保留脏维度并等待下一轮重试。
-    pub async fn apply_config_events(
+    pub(crate) async fn apply_config_events(
         &self,
         config_arc: Arc<RuntimeConfig>,
         mask: ChangeMask,
@@ -391,7 +475,7 @@ impl Gateway {
     async fn commit_incremental_event(
         &self,
         mut event: IncrementalEvent,
-        mut new_state: GatewayGeneration,
+        new_state: GatewayGeneration,
     ) -> Option<CommittedIncrementalEvent> {
         let _guard = self.control.state_mutex.lock().await;
         let current_local_revision = self.applied_local_revision();
@@ -412,39 +496,22 @@ impl Gateway {
             log::debug!("配置编译期间运行快照或待重试维度已变化，丢弃旧编译结果并等待下一次重试");
             return None;
         }
-        let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
-        if let Some((policies, health_checks)) = event.lb_configs.take() {
-            let lb_registry = new_state.runtime.lb_registry.clone();
-            lb_registry.apply_policies(policies).await;
-            lb_registry.apply_health_check_configs(health_checks).await;
-        }
+        let merged_count = self
+            .commit_generation_under_lock(
+                new_state,
+                event.lb_configs.take(),
+                current_local_revision.max(event.local_revision),
+                event.need_route,
+                &event.config,
+            )
+            .await;
         let needs_full_discovery_sync = event.is_full_reload
             || (event.effective_mask.contains(ChangeMask::DISCOVERY) && event.discovery.is_empty());
-        new_state.applied_local_revision = current_local_revision.max(event.local_revision);
-        let new_state = Arc::new(new_state);
-        self.engine
-            .resources
-            .metrics
-            .set_applied_local_revision(new_state.applied_local_revision);
-        self.engine.state.store(new_state.clone());
-        let active_services = collect_active_lb_services(
-            &new_state.route_registry,
-            &self.control.discovered_services.load(),
-        );
-        self.engine.lb_registry().gc_unused(&active_services);
         update_pending_discovery_mask(
             &self.control.pending_dirty_mask,
             needs_full_discovery_sync,
             &event.discovery,
         );
-        if event.need_route {
-            let active_keys =
-                collect_active_plugin_keys(&event.config.global_plugins, &new_state.route_registry);
-            new_state
-                .runtime
-                .plugin_instance_cache
-                .cleanup_orphans(&active_keys);
-        }
         Some(CommittedIncrementalEvent {
             config: event.config,
             discovery: event.discovery,
@@ -459,6 +526,54 @@ impl Gateway {
         })
     }
 
+    /// 在持 `state_mutex` 的前提下原子发布新代际快照，并同步 LB 策略、回收未用服务与孤儿插件。
+    async fn commit_generation_under_lock(
+        &self,
+        mut new_state: GatewayGeneration,
+        lb_configs: Option<LbConfigMaps>,
+        applied_revision: u64,
+        cleanup_plugins: bool,
+        config: &RuntimeConfig,
+    ) -> usize {
+        let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
+        if let Some((policies, health_checks)) = lb_configs {
+            let lb_registry = new_state.runtime.lb_registry.clone();
+            lb_registry.apply_policies(policies).await;
+            lb_registry.apply_health_check_configs(health_checks).await;
+        }
+        new_state.applied_local_revision = applied_revision;
+        let new_state = Arc::new(new_state);
+        self.engine
+            .resources
+            .metrics
+            .set_applied_local_revision(new_state.applied_local_revision);
+        self.engine.state.store(new_state.clone());
+        let active_services = collect_active_lb_services(
+            &new_state.route_registry,
+            &self.control.discovered_services.load(),
+        );
+        self.engine.lb_registry().gc_unused(&active_services);
+        if cleanup_plugins {
+            let active_keys =
+                collect_active_plugin_keys(&config.global_plugins, &new_state.route_registry);
+            new_state
+                .runtime
+                .plugin_instance_cache
+                .cleanup_orphans(&active_keys);
+        }
+        merged_count
+    }
+
+    /// 根据发现源同步结果更新待重试脏掩码中的 `DISCOVERY` 位。
+    fn finalize_discovery_dirty_mask(&self, discovery_ok: bool) {
+        let mut dirty = self.control.pending_dirty_mask.lock();
+        if discovery_ok {
+            dirty.remove(ChangeMask::DISCOVERY);
+        } else {
+            *dirty |= ChangeMask::DISCOVERY;
+        }
+    }
+
     /// 完成提交后的发现同步、就绪标记和成功日志。
     async fn finish_incremental_event(&self, committed: CommittedIncrementalEvent) {
         let discovery_ok = if committed.needs_full_discovery_sync {
@@ -469,14 +584,7 @@ impl Gateway {
         } else {
             true
         };
-        {
-            let mut dirty = self.control.pending_dirty_mask.lock();
-            if discovery_ok {
-                dirty.remove(ChangeMask::DISCOVERY);
-            } else {
-                *dirty |= ChangeMask::DISCOVERY;
-            }
-        }
+        self.finalize_discovery_dirty_mask(discovery_ok);
         self.mark_ready();
         self.engine
             .resources

@@ -58,6 +58,7 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(GatewayGen
         &global_plugin_chain,
         global_timeouts,
         lb_registry,
+        None,
     );
     let merged_count = registry.route_count() + dynamic_routes.len();
 
@@ -147,6 +148,7 @@ pub(crate) fn try_rebuild_state_selective(
             &global_chain,
             global_timeouts,
             lb_registry,
+            Some(prev.dynamic_routes.as_ref()),
         ));
         (registry, dyn_routes, global_chain)
     } else {

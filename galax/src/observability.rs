@@ -18,12 +18,12 @@ use prometheus::{Encoder, TextEncoder};
 use std::sync::Arc;
 
 use galax_config::{ConfigStoreHandle, ObservabilityConfig};
-use galax_runtime_api::RuntimeReadModel;
+use galax_core::Gateway;
 
 /// 可观测性端点应用。挂载到独立管理端口,按路径分发健康检查与指标暴露。
 pub struct ObservabilityApp {
     /// 网关运行时只读查询模型
-    runtime: Arc<dyn RuntimeReadModel>,
+    runtime: Arc<Gateway>,
     /// 动态配置仓库共享句柄，用于合并配置仓库指标
     config_store: ConfigStoreHandle,
     /// 各端点路径(来自 `observability` 配置)
@@ -40,7 +40,7 @@ struct ObservabilityPaths {
 impl ObservabilityApp {
     /// 构造可观测性端点应用。`config` 决定各端点路径。
     pub fn new(
-        runtime: Arc<dyn RuntimeReadModel>,
+        runtime: Arc<Gateway>,
         config_store: ConfigStoreHandle,
         config: &ObservabilityConfig,
     ) -> Self {

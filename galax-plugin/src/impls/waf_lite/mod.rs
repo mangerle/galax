@@ -49,9 +49,7 @@ fn redact_header_for_log<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
     }
 }
 
-fn default_403() -> u16 {
-    403
-}
+use crate::impls::default_403;
 
 fn default_64kb() -> usize {
     64 * 1024 // 默认 64KB

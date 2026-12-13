@@ -1,5 +1,6 @@
 //! galax-core 模块实现了 Pingora 的 `ProxyHttp` trait，是整个网关的运行时执行引擎。
 
+mod control;
 mod engine;
 mod error;
 mod mcp;
@@ -8,6 +9,7 @@ mod proxy;
 mod resources;
 mod tls;
 
+pub use control::{ControlPlaneConfig, ControlPlaneService, LogLevelUpdater};
 pub use engine::{Gateway, LifecycleState, ProxyEngine};
 pub use error::{GatewayErrorResponse, respond_short_circuit};
 pub use proxy::ProxyCtx;

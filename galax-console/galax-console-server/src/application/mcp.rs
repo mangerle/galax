@@ -3,10 +3,10 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_core::Gateway;
 use galax_model::{McpServiceConfig, validate_mcp_entity};
-use galax_runtime_api::RuntimeReadModel;
 
-use super::load_config_snapshot;
+use super::{load_config_snapshot, vec_store};
 
 /// MCP 服务展示数据（通过 `#[serde(flatten)]` 复用领域模型字段，消除重复定义）。
 #[derive(Debug, Clone, Serialize)]
@@ -29,12 +29,12 @@ pub(crate) struct McpToolSummary {
 /// MCP 服务配置应用服务。
 #[derive(Clone)]
 pub(crate) struct McpApplication {
-    runtime: Arc<dyn RuntimeReadModel>,
+    runtime: Arc<Gateway>,
     store: Arc<dyn ConfigStore>,
 }
 
 impl McpApplication {
-    pub(crate) fn new(runtime: Arc<dyn RuntimeReadModel>, store: Arc<dyn ConfigStore>) -> Self {
+    pub(crate) fn new(runtime: Arc<Gateway>, store: Arc<dyn ConfigStore>) -> Self {
         Self { runtime, store }
     }
 
@@ -120,14 +120,9 @@ impl McpApplication {
     }
 
     pub(crate) async fn delete(&self, service_id: &str) -> ConfigStoreResult<()> {
-        super::delete_vec_item_by_id(
-            &self.store,
-            |config| &mut config.mcp_services,
-            |item| &item.id,
-            service_id,
-            "未找到要删除的 MCP 服务",
-        )
-        .await?;
+        vec_store(&self.store, |c| &mut c.mcp_services, |s| &s.id)
+            .delete_strict(service_id, "未找到要删除的 MCP 服务")
+            .await?;
         log::info!("成功删除 MCP 服务 [id={}]", service_id);
         Ok(())
     }

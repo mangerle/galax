@@ -31,9 +31,7 @@ fn default_cacheable_methods() -> Vec<String> {
     vec!["GET".to_string()]
 }
 
-fn default_true() -> bool {
-    true
-}
+use crate::impls::default_true;
 
 /// HTTP 响应缓存插件配置
 #[derive(Debug, Clone, Deserialize)]

@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use tokio::sync::Notify;
 
+use crate::Gateway;
 use galax_config::GatewayConfig;
 use galax_model::TimeoutConfig;
-use galax_runtime_api::ControlPlaneRuntime;
 
 use super::LogLevelUpdater;
 
@@ -16,7 +16,7 @@ use galax_config::store::file::watcher::touches_target;
 /// watcher 初始化失败属于非致命降级：控制面继续提供既有配置对应的数据面能力，
 /// 并在后台按指数退避重建监听器；只有收到停机信号才退出循环。
 pub(super) async fn run_startup_config_watch_loop(
-    runtime: Arc<dyn ControlPlaneRuntime>,
+    runtime: Arc<Gateway>,
     config_path: String,
     mut current_timeout: TimeoutConfig,
     mut current_log_level: Option<String>,
@@ -66,7 +66,7 @@ pub(super) enum StartupWatchOutcome {
 
 /// 建立一次启动配置 watcher 并运行到停机信号。
 async fn run_startup_config_watch_session(
-    runtime: &dyn ControlPlaneRuntime,
+    runtime: &Gateway,
     config_path: &str,
     current_timeout: &mut TimeoutConfig,
     current_log_level: &mut Option<String>,

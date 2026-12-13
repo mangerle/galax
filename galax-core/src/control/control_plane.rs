@@ -8,16 +8,16 @@ use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 use tokio::task::JoinSet;
 
+use crate::Gateway;
 use galax_config::{ConfigStoreHandle, DynamicConfigSpec};
 use galax_discovery::DiscoveryClient;
 use galax_lb::LoadBalancerRegistry;
 use galax_model::{DiscoveryConfig, TimeoutConfig};
-use galax_runtime_api::ControlPlaneRuntime;
 
-use crate::config_store::{ConfigStoreInit, init_config_store, run_config_store_loop};
-use crate::dynamic_route::run_dynamic_route_loop;
-use crate::health_check::run_health_check_loop;
-use crate::mcp::run_mcp_refresh_loop;
+use super::config_store::{ConfigStoreInit, init_config_store, run_config_store_loop};
+use super::dynamic_route::run_dynamic_route_loop;
+use super::health_check::run_health_check_loop;
+use super::mcp::run_mcp_refresh_loop;
 use startup_config::run_startup_config_watch_loop;
 
 mod startup_config;
@@ -48,7 +48,7 @@ pub struct ControlPlaneConfig {
 ///   并应用初始配置」，彻底消除多 Service 并行启动时的竞态窗口；
 /// - 停机时统一触发 `gateway.shutdown()` 并等待全部后台协程有序退出。
 pub struct ControlPlaneService {
-    runtime: Arc<dyn ControlPlaneRuntime>,
+    runtime: Arc<Gateway>,
     lb_registry: Arc<LoadBalancerRegistry>,
     config_store_handle: ConfigStoreHandle,
     config: ControlPlaneConfig,
@@ -94,7 +94,7 @@ where
 
 impl ControlPlaneService {
     pub fn new(
-        runtime: Arc<dyn ControlPlaneRuntime>,
+        runtime: Arc<Gateway>,
         lb_registry: Arc<LoadBalancerRegistry>,
         config_store_handle: ConfigStoreHandle,
         config: ControlPlaneConfig,

@@ -41,10 +41,10 @@ fn shared_eureka_client() -> std::result::Result<&'static reqwest::Client, Eurek
         .map_err(EurekaHttpClientError::clone)
 }
 
-/// Eureka 服务发现客户端实现。
+/// Eureka 服务发现客户端实现（内部直存不可变 `InstanceSnapshot`，消除订阅/发布深拷贝）。
 pub struct EurekaDiscoveryClient {
     id: String,
-    pub(crate) instances_cache: Arc<ArcSwap<HashMap<String, Vec<ServiceInstance>>>>,
+    pub(crate) instances_cache: Arc<ArcSwap<HashMap<String, InstanceSnapshot>>>,
     hub: Arc<WatchHub>,
     shutdown_token: CancellationToken,
     task_handle: Mutex<Option<JoinHandle<()>>>,
@@ -97,9 +97,20 @@ fn build_eureka_runtime(
 }
 
 /// 执行首次拉取，并在成功时安装初始实例快照。
+fn into_snapshot_map(
+    raw: HashMap<String, Vec<ServiceInstance>>,
+) -> HashMap<String, InstanceSnapshot> {
+    raw.into_iter()
+        .map(|(k, v)| {
+            let snap: InstanceSnapshot = v.into_iter().map(Arc::new).collect::<Vec<_>>().into();
+            (k, snap)
+        })
+        .collect()
+}
+
 async fn initialize_eureka_cache(
     runtime: &EurekaRuntime,
-    cache: &ArcSwap<HashMap<String, Vec<ServiceInstance>>>,
+    cache: &ArcSwap<HashMap<String, InstanceSnapshot>>,
     refresh_interval_secs: u64,
 ) -> Option<String> {
     match runtime.fetch().await {
@@ -110,7 +121,7 @@ async fn initialize_eureka_cache(
                 instances.len(),
                 hashcode
             );
-            cache.store(Arc::new(instances));
+            cache.store(Arc::new(into_snapshot_map(instances)));
             hashcode
         }
         Err(error) => {
@@ -181,9 +192,10 @@ async fn run_polling_task(params: EurekaPollTaskParams) {
         last_hashcode = new_hashcode;
 
         let old_map = cache.load_full();
+        let new_snapshot_map = into_snapshot_map(new_map);
         let (changed, pending) =
-            collect_snapshot_changes(&old_map, &new_map, &hub.active_services());
-        cache.store(Arc::new(new_map));
+            collect_snapshot_changes(&old_map, &new_snapshot_map, &hub.active_services());
+        cache.store(Arc::new(new_snapshot_map));
         if !changed {
             continue;
         }
@@ -200,8 +212,8 @@ async fn run_polling_task(params: EurekaPollTaskParams) {
 }
 
 fn collect_snapshot_changes(
-    old_map: &HashMap<String, Vec<ServiceInstance>>,
-    new_map: &HashMap<String, Vec<ServiceInstance>>,
+    old_map: &HashMap<String, InstanceSnapshot>,
+    new_map: &HashMap<String, InstanceSnapshot>,
     active_services: &[String],
 ) -> (bool, Vec<(String, InstanceSnapshot)>) {
     let mut changed = false;
@@ -209,28 +221,21 @@ fn collect_snapshot_changes(
     for service_name in active_services {
         let old_instances = old_map
             .get(service_name)
-            .map(Vec::as_slice)
+            .map(|s| s.as_ref())
             .unwrap_or_default();
-        let new_instances = new_map
-            .get(service_name)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let new_snapshot = new_map.get(service_name);
+        let new_instances = new_snapshot.map(|s| s.as_ref()).unwrap_or_default();
         if instance_fingerprints(old_instances) == instance_fingerprints(new_instances) {
             continue;
         }
         changed = true;
-        let snapshot: InstanceSnapshot = new_instances
-            .iter()
-            .cloned()
-            .map(Arc::new)
-            .collect::<Vec<_>>()
-            .into();
+        let snapshot = new_snapshot.cloned().unwrap_or_else(|| Arc::from([]));
         pending.push((service_name.clone(), snapshot));
     }
     (changed, pending)
 }
 
-fn instance_fingerprints(instances: &[ServiceInstance]) -> HashSet<InstanceFingerprint<'_>> {
+fn instance_fingerprints(instances: &[Arc<ServiceInstance>]) -> HashSet<InstanceFingerprint<'_>> {
     instances
         .iter()
         .map(|instance| {
@@ -256,7 +261,7 @@ struct EurekaRuntime {
 
 struct EurekaPollTaskParams {
     runtime: Arc<EurekaRuntime>,
-    cache: Arc<ArcSwap<HashMap<String, Vec<ServiceInstance>>>>,
+    cache: Arc<ArcSwap<HashMap<String, InstanceSnapshot>>>,
     hub: Arc<WatchHub>,
     shutdown: CancellationToken,
     initial_hashcode: Option<String>,
@@ -330,7 +335,10 @@ impl DiscoveryClient for EurekaDiscoveryClient {
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         let cache = self.instances_cache.load();
         let lower = service_name.to_lowercase();
-        Ok(cache.get(&lower).cloned().unwrap_or_default())
+        Ok(cache
+            .get(&lower)
+            .map(|snap| snap.iter().map(|inst| (**inst).clone()).collect())
+            .unwrap_or_default())
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
@@ -343,19 +351,12 @@ impl DiscoveryClient for EurekaDiscoveryClient {
         service_name: &str,
     ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         let lower = service_name.to_lowercase();
-        let initial: InstanceSnapshot = self
+        let initial = self
             .instances_cache
             .load()
             .get(&lower)
-            .map(|insts| {
-                insts
-                    .iter()
-                    .cloned()
-                    .map(Arc::new)
-                    .collect::<Vec<_>>()
-                    .into()
-            })
-            .unwrap_or_default();
+            .cloned()
+            .unwrap_or_else(|| Arc::from([]));
         Ok(self.hub.watch(&lower, initial))
     }
 

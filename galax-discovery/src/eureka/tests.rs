@@ -101,7 +101,7 @@ async fn test_subscribe_immediate_initial_callback() {
         weight: 100,
         sni_host: None,
     };
-    mock_map.insert("demo-service".to_string(), vec![inst]);
+    mock_map.insert("demo-service".to_string(), Arc::from([Arc::new(inst)]));
     client.instances_cache.store(Arc::new(mock_map));
 
     let rx = client.watch_service("demo-service").await.unwrap();

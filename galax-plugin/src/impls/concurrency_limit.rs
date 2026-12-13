@@ -1,5 +1,6 @@
 use super::client_ip::resolve_client_ip;
 use crate::context::PluginCtx;
+use crate::impls::default_503;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -9,10 +10,6 @@ use serde::Deserialize;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-fn default_503() -> u16 {
-    503
-}
 
 fn default_concurrency_reject_msg() -> String {
     "Service Unavailable: concurrency limit exceeded".to_string()

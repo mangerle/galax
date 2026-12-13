@@ -1,12 +1,11 @@
 use super::{
-    McpControlPlane, metric_method_label, metric_service_label, respond_mcp_short_circuit,
-    respond_session_limit, session_id_from_query,
+    McpControlPlane, respond_mcp_short_circuit, respond_session_limit, session_id_from_query,
 };
 use crate::ProxyCtx;
 use crate::mcp::SseSessionGuard;
 use crate::proxy::metrics_labels::record_request;
 use bytes::Bytes;
-use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher, SessionRegistry, SseEvent};
+use galax_mcp::{McpRegistry, SessionRegistry, SseEvent};
 use pingora::Result;
 use pingora::proxy::Session;
 use std::sync::Arc;
@@ -186,49 +185,16 @@ impl McpControlPlane {
             return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
         }
 
-        let (request, mut state) =
-            match Self::read_jsonrpc(gateway, session, ctx, service_name, Some(sid.clone())).await?
-            {
-                Some(v) => v,
-                None => return Ok(true),
-            };
-        state.response_buffer_limit = mcp_snapshot.response_buffer_limit();
-        state.mcp_snapshot = Some(mcp_snapshot);
-        state.transport_mode = galax_mcp::TransportMode::Sse;
-
-        let outcome = MethodDispatcher::dispatch(mcp_registry, &mut state, &request);
-        // service/method 标签经白名单降基数,详见 metric_service_label/metric_method_label
-        let svc_label = metric_service_label(
+        Self::dispatch_and_respond_post(super::jsonrpc::McpPostDispatch {
+            gateway,
+            session,
+            ctx,
             mcp_registry,
-            state.service_name.as_deref().unwrap_or("aggregate"),
-        );
-        let method_label = metric_method_label(&request.method);
-        gateway
-            .resources
-            .metrics
-            .mcp_requests
-            .with_label_values(&[&svc_label, &method_label, "sse"])
-            .inc();
-
-        match outcome {
-            DispatchOutcome::Response(resp) => {
-                Self::respond_sse(session, ctx, session_registry, &sid, &resp).await
-            }
-            DispatchOutcome::Error(err) => {
-                Self::respond_sse(session, ctx, session_registry, &sid, &err).await
-            }
-            DispatchOutcome::Accepted => Self::respond_accepted(session, ctx).await,
-            DispatchOutcome::Forward => {
-                // SSE 传输:超限错误经会话通道推送(见 forward_with_body_guard 的
-                // sse_channel 参数),与 SSE 下其他 Forward 错误同语义
-                Self::forward_with_body_guard(
-                    session,
-                    ctx,
-                    state,
-                    Some((session_registry, sid.as_str())),
-                )
-                .await
-            }
-        }
+            service_name,
+            session_id: Some(sid.clone()),
+            mcp_snapshot,
+            sse_target: Some((session_registry.as_ref(), sid.as_str())),
+        })
+        .await
     }
 }

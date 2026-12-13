@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::Gateway;
 use galax_discovery::CompositeDiscoveryClient;
-use galax_runtime_api::ControlPlaneRuntime;
 
 /// 监听服务发现变更事件与低频兜底轮询，衍生 `/<service>/**` 兜底路由的后台循环。
 ///
@@ -14,7 +14,7 @@ use galax_runtime_api::ControlPlaneRuntime;
 /// - **低频兜底**：每 30 秒执行一次兜底轮询并按发现源维度容错合并，
 ///   单个发现源临时失败时仅保留该源上次已知服务集合，不误删已生效路由。
 pub(crate) async fn run_dynamic_route_loop(
-    runtime: Arc<dyn ControlPlaneRuntime>,
+    runtime: Arc<Gateway>,
     discovery_client: Arc<CompositeDiscoveryClient>,
 ) {
     log::info!("动态路由同步任务已启动");

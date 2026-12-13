@@ -17,6 +17,8 @@ pub(crate) enum WatchSourceCmd {
     Remove {
         cid: String,
     },
+    /// 首个外部接收端订阅建立后，激活零接收端自动回收监控。
+    ArmCleanup,
 }
 
 /// 受单一互斥锁保护的聚合快照状态，消除 `cache` 与 `order` 双锁嵌套及锁序风险。
@@ -42,8 +44,8 @@ pub(crate) struct ServiceWatchEntry {
     pub aggregator_handle: Mutex<Option<JoinHandle<()>>>,
     /// 条目取消标记（回滚或 dispose 时置为 true）
     pub cancelled: Arc<AtomicBool>,
-    /// 是否已启动接收端关闭监控，避免重复派生清理任务。
-    pub cleanup_started: AtomicBool,
+    /// 是否已发送 ArmCleanup 指令激活零接收端自动回收，避免重复发送。
+    cleanup_armed: AtomicBool,
 }
 
 impl ServiceWatchEntry {
@@ -61,7 +63,7 @@ impl ServiceWatchEntry {
             cmd_tx,
             aggregator_handle: Mutex::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
-            cleanup_started: AtomicBool::new(false),
+            cleanup_armed: AtomicBool::new(false),
         };
         (entry, cmd_rx)
     }
@@ -135,11 +137,15 @@ impl ServiceWatchEntry {
         merged.into()
     }
 
-    /// 尝试标记清理监控已启动。
-    pub fn try_start_cleanup_monitor(&self) -> bool {
-        self.cleanup_started
+    /// 在外部调用方建立首个 `watch::Receiver` 后，通知聚合协程激活零接收端自动回收。
+    pub fn arm_cleanup(&self) {
+        if self
+            .cleanup_armed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+        {
+            let _ = self.cmd_tx.try_send(WatchSourceCmd::ArmCleanup);
+        }
     }
 
     /// 挂载单服务聚合转发协程句柄。

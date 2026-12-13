@@ -1,7 +1,22 @@
 /// 插件配置共用默认值:bool 字段的 serde 默认值函数(默认 true)。
-/// 各插件多处重复定义同一函数(旧实现 6 份拷贝),统一收敛于此。
+/// 各插件多处重复定义同一函数,统一收敛于此。
 pub(crate) fn default_true() -> bool {
     true
+}
+
+/// 插件配置共用默认值:bool 字段的 serde 默认值函数(默认 false)。
+pub(crate) fn default_false() -> bool {
+    false
+}
+
+/// 插件配置共用默认值:拒绝状态码 403。
+pub(crate) fn default_403() -> u16 {
+    403
+}
+
+/// 插件配置共用默认值:过载/降级状态码 503。
+pub(crate) fn default_503() -> u16 {
+    503
 }
 
 pub mod adaptive_concurrency;

@@ -4,10 +4,10 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_core::Gateway;
 use galax_model::{DiscoveryConfig, validate_discovery_source_entity};
-use galax_runtime_api::RuntimeReadModel;
 
-use super::load_config_snapshot;
+use super::{load_config_snapshot, vec_store};
 
 /// 控制台返回给前端的发现源敏感凭据脱敏哨兵字符串。
 pub(crate) const SECRET_MASK: &str = "******";
@@ -26,12 +26,12 @@ pub(crate) struct DiscoverySourceSummary {
 /// 服务发现源配置应用服务。
 #[derive(Clone)]
 pub(crate) struct DiscoveryApplication {
-    runtime: Arc<dyn RuntimeReadModel>,
+    runtime: Arc<Gateway>,
     store: Arc<dyn ConfigStore>,
 }
 
 impl DiscoveryApplication {
-    pub(crate) fn new(runtime: Arc<dyn RuntimeReadModel>, store: Arc<dyn ConfigStore>) -> Self {
+    pub(crate) fn new(runtime: Arc<Gateway>, store: Arc<dyn ConfigStore>) -> Self {
         Self { runtime, store }
     }
 
@@ -59,22 +59,8 @@ impl DiscoveryApplication {
     pub(crate) async fn create(&self, source: DiscoveryConfig) -> ConfigStoreResult<()> {
         validate_source(&source)?;
         let source_id = source.id().to_string();
-        self.store
-            .modify_all(Box::new(move |config| {
-                if config
-                    .discovery_sources
-                    .iter()
-                    .any(|existing| existing.id() == source.id())
-                {
-                    return Err(StoreError::Conflict(format!(
-                        "发现源 ID [{}] 已存在",
-                        source.id()
-                    ))
-                    .into());
-                }
-                config.discovery_sources.push(source);
-                Ok(())
-            }))
+        vec_store(&self.store, |c| &mut c.discovery_sources, |s| s.id())
+            .create(source, "发现源 ID")
             .await?;
         log::info!("成功添加发现源 [id={}]", source_id);
         Ok(())
@@ -145,14 +131,9 @@ impl DiscoveryApplication {
     }
 
     pub(crate) async fn delete(&self, source_id: &str) -> ConfigStoreResult<()> {
-        super::delete_vec_item_by_id(
-            &self.store,
-            |config| &mut config.discovery_sources,
-            |source| source.id(),
-            source_id,
-            "未找到要删除的发现源",
-        )
-        .await?;
+        vec_store(&self.store, |c| &mut c.discovery_sources, |s| s.id())
+            .delete_strict(source_id, "未找到要删除的发现源")
+            .await?;
         log::info!("成功删除发现源 [id={}]", source_id);
         Ok(())
     }

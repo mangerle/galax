@@ -72,20 +72,10 @@ async fn test_cascading_fallback_logic() {
     let raw = [inst_staging, inst_baseline];
     let mut candidates = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
 
-    let (mut client, server) = tokio::io::duplex(1024);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
-
-    tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        client
-            .write_all(
-                b"GET /api HTTP/1.1\r\nHost: localhost\r\nx-traffic-lane: dev-feature-a\r\n\r\n",
-            )
-            .await
-            .unwrap();
-    });
-    session.read_request().await.unwrap();
+    let mut session = crate::impls::test_support::mock_session(
+        b"GET /api HTTP/1.1\r\nHost: localhost\r\nx-traffic-lane: dev-feature-a\r\n\r\n",
+    )
+    .await;
 
     let mut ctx = PluginCtx::default();
     let _ = plugin
@@ -147,20 +137,10 @@ async fn test_rule_matching_and_baggage_injection() {
     })
     .unwrap();
 
-    let (mut client, server) = tokio::io::duplex(1024);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
-
-    tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        client
-            .write_all(
-                b"GET /order HTTP/1.1\r\nHost: localhost\r\nx-user-tier: vip\r\nCookie: env=gray-test\r\nbaggage: trace=123, foo=bar\r\n\r\n",
-            )
-            .await
-            .unwrap();
-    });
-    session.read_request().await.unwrap();
+    let mut session = crate::impls::test_support::mock_session(
+        b"GET /order HTTP/1.1\r\nHost: localhost\r\nx-user-tier: vip\r\nCookie: env=gray-test\r\nbaggage: trace=123, foo=bar\r\n\r\n",
+    )
+    .await;
 
     let mut ctx = PluginCtx::default();
     let _ = plugin
@@ -210,18 +190,10 @@ async fn test_disable_auto_fallback_rejects_request() {
     let raw = [inst_other];
     let mut candidates = PeerCandidates::from_indexed(raw.iter().map(|i| i.as_ref()).enumerate());
 
-    let (mut client, server) = tokio::io::duplex(1024);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
-
-    tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        client
-            .write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\nx-traffic-color: green\r\n\r\n")
-            .await
-            .unwrap();
-    });
-    session.read_request().await.unwrap();
+    let mut session = crate::impls::test_support::mock_session(
+        b"GET /api HTTP/1.1\r\nHost: localhost\r\nx-traffic-color: green\r\n\r\n",
+    )
+    .await;
 
     let mut ctx = PluginCtx::default();
     let _ = plugin

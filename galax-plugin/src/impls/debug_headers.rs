@@ -1,4 +1,5 @@
 use crate::context::PluginCtx;
+use crate::impls::{default_false, default_true};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -10,14 +11,6 @@ use std::time::Instant;
 
 fn default_trigger_header() -> String {
     "X-Debug".to_string()
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_false() -> bool {
-    false
 }
 
 /// 调试响应头注入插件配置

@@ -7,7 +7,7 @@ use serde::Serialize;
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_model::{CertificateConfig, DomainConfig};
 
-use super::load_config_snapshot;
+use super::{load_config_snapshot, vec_store};
 
 /// 证书展示数据。
 #[derive(Debug, Clone, Serialize)]
@@ -159,31 +159,16 @@ impl DomainApplication {
 
     pub(crate) async fn save(&self, domain: DomainConfig) -> ConfigStoreResult<()> {
         let domain_name = domain.host.clone();
-        self.store
-            .modify_all(Box::new(move |config| {
-                if let Some(existing) = config
-                    .domains
-                    .iter_mut()
-                    .find(|item| item.host == domain.host)
-                {
-                    *existing = domain;
-                } else {
-                    config.domains.push(domain);
-                }
-                Ok(())
-            }))
+        vec_store(&self.store, |c| &mut c.domains, |d| &d.host)
+            .upsert(domain)
             .await?;
         log::info!("成功保存域名配置 [name={}] 到配置", domain_name);
         Ok(())
     }
 
     pub(crate) async fn delete(&self, domain_name: &str) -> ConfigStoreResult<()> {
-        let name = domain_name.to_string();
-        self.store
-            .modify_all(Box::new(move |config| {
-                config.domains.retain(|item| item.host != name);
-                Ok(())
-            }))
+        vec_store(&self.store, |c| &mut c.domains, |d| &d.host)
+            .delete_idempotent(domain_name)
             .await?;
         log::info!("成功删除域名 [name={}]", domain_name);
         Ok(())

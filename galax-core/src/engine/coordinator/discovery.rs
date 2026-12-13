@@ -2,13 +2,53 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use galax_config::DiscoveryDiff;
-use galax_discovery::{DiscoveryError, build_discovery_client_from_config};
-use galax_model::{RuntimeConfig, ServiceName};
+use galax_discovery::{
+    DiscoveryClient, DiscoveryError, DiscoveryResult, build_discovery_client_from_config,
+};
+use galax_model::{DiscoveryConfig, RuntimeConfig, ServiceName};
+use tokio_util::sync::CancellationToken;
 
 use super::{Gateway, build_dynamic_routes, collect_active_lb_services};
 
 /// 动态路由锁外编译最大重试次数。
 const MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS: usize = 3;
+
+/// 单个服务发现源并发构建任务的返回三元组（源 ID、配置、构建结果）。
+type DiscoveryClientBuildItem = (
+    String,
+    DiscoveryConfig,
+    DiscoveryResult<Arc<dyn DiscoveryClient>>,
+);
+
+/// 并发构建一批服务发现客户端并监听停机取消信号，收口全量与增量同步两处重复的 JoinSet 样板。
+fn spawn_discovery_client_builds(
+    sources: Vec<DiscoveryConfig>,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinSet<DiscoveryClientBuildItem> {
+    let mut set = tokio::task::JoinSet::new();
+    for source in sources {
+        let id = source.id().to_string();
+        let child_shutdown = shutdown.clone();
+        set.spawn(async move {
+            tokio::select! {
+                result = build_discovery_client_from_config(&source) => (id, source, result),
+                _ = child_shutdown.cancelled() => {
+                    let cancelled_id = id.clone();
+                    (
+                        id,
+                        source,
+                        Err(DiscoveryError::OperationFailed {
+                            source_id: cancelled_id,
+                            operation: "构造服务发现客户端".to_string(),
+                            details: "收到停机信号，客户端构建已取消".to_string(),
+                        }),
+                    )
+                },
+            }
+        });
+    }
+    set
+}
 
 impl Gateway {
     /// 把运行时配置的发现源全量同步到 Composite。
@@ -51,30 +91,10 @@ impl Gateway {
             .collect();
         let mut all_succeeded = true;
         if !to_add.is_empty() {
-            let mut set = tokio::task::JoinSet::new();
-            for source in to_add {
-                let shutdown = self.shutdown_token();
-                set.spawn(async move {
-                    let id = source.id().to_string();
-                    tokio::select! {
-                        result = build_discovery_client_from_config(&source) => (id, result),
-                        _ = shutdown.cancelled() => {
-                            let cancelled_id = id.clone();
-                            (
-                                id,
-                                Err(DiscoveryError::OperationFailed {
-                                    source_id: cancelled_id,
-                                    operation: "构造服务发现客户端".to_string(),
-                                    details: "收到停机信号，客户端构建已取消".to_string(),
-                                }),
-                            )
-                        },
-                    }
-                });
-            }
+            let mut set = spawn_discovery_client_builds(to_add, self.shutdown_token());
             while let Some(result) = set.join_next().await {
                 match result {
-                    Ok((id, Ok(client))) => {
+                    Ok((id, _, Ok(client))) => {
                         let still_current = config
                             .discovery_sources
                             .iter()
@@ -86,7 +106,7 @@ impl Gateway {
                             log::info!("发现源 [id={}] 已变更或停用，丢弃旧构建结果", id);
                         }
                     }
-                    Ok((id, Err(error))) => {
+                    Ok((id, _, Err(error))) => {
                         log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, error);
                         all_succeeded = false;
                     }
@@ -126,30 +146,8 @@ impl Gateway {
         }
 
         if !discovery.upserted.is_empty() {
-            let mut join_set = tokio::task::JoinSet::new();
-            let shutdown = self.shutdown_token();
-            for source in &discovery.upserted {
-                let source = source.clone();
-                let id = source.id().to_string();
-                let child_shutdown = shutdown.clone();
-                join_set.spawn(async move {
-                    tokio::select! {
-                        result = build_discovery_client_from_config(&source) => (id, source, result),
-                        _ = child_shutdown.cancelled() => {
-                            let cancelled_id = id.clone();
-                            (
-                                id,
-                                source,
-                                Err(DiscoveryError::OperationFailed {
-                                    source_id: cancelled_id,
-                                    operation: "构造服务发现客户端".to_string(),
-                                    details: "收到停机信号，客户端构建已取消".to_string(),
-                                }),
-                            )
-                        },
-                    }
-                });
-            }
+            let mut join_set =
+                spawn_discovery_client_builds(discovery.upserted.clone(), self.shutdown_token());
 
             while let Some(joined) = join_set.join_next().await {
                 match joined {
@@ -205,7 +203,7 @@ impl Gateway {
     }
 
     /// 全量替换服务发现衍生的服务名集合。
-    pub async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
+    pub(crate) async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
         let valid_services = Arc::new(validate_discovered_services(services));
         for _ in 0..MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS {
             let prev = self.engine.state.load_full();
@@ -215,6 +213,7 @@ impl Gateway {
             let global_plugin_chain = prev.global_plugin_chain.clone();
             let lb_registry = prev.runtime.lb_registry.clone();
             let services_for_build = valid_services.clone();
+            let prev_dynamic_routes = prev.dynamic_routes.clone();
             let compile_base = prev.clone();
             let build_result = tokio::task::spawn_blocking(move || {
                 build_dynamic_routes(
@@ -223,6 +222,7 @@ impl Gateway {
                     &global_plugin_chain,
                     &global_timeouts,
                     &lb_registry,
+                    Some(prev_dynamic_routes.as_ref()),
                 )
             })
             .await;

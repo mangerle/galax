@@ -11,10 +11,8 @@ use nacos_sdk::api::props::ClientProps;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{
-    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, DiscoveryDiff,
-    StoreError, diff_configs,
-};
+use super::contracts::ConfigDiffPublisher;
+use crate::store::{ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
 
 use crate::dynamic::parse_dynamic_config;
 use galax_model::DynamicConfig;
@@ -83,7 +81,7 @@ pub struct NacosConfigStore {
     /// 优雅停机取消令牌
     shutdown_token: CancellationToken,
     /// 与监听器共享的 diff 基线：首次 `load_config` 成功后若仍为 `None` 则填充，避免首次变更退化为 FullReload
-    listener_prev: Arc<parking_lot::Mutex<Option<Arc<DynamicConfig>>>>,
+    publisher: Arc<parking_lot::Mutex<ConfigDiffPublisher>>,
 }
 
 impl Drop for NacosConfigStore {
@@ -139,10 +137,8 @@ impl NacosConfigStore {
         // 解析 → diff → 广播。乱序处理会让 diff 基线回退到更旧的配置,
         // 后续增量事件漏报维度(数据面停留在旧路由/旧插件状态)。
         let listener = Arc::new(NacosConfigListener {
-            prev: Arc::new(parking_lot::Mutex::new(None)),
             pending: Arc::new(parking_lot::Mutex::new(None)),
             wake: Arc::new(tokio::sync::Notify::new()),
-            sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
         tokio::time::timeout(
             NACOS_OP_TIMEOUT,
@@ -168,13 +164,15 @@ impl NacosConfigStore {
         // 消费任务在 add_listener **成功之后**再启动:add_listener 失败时
         // 不会残留阻塞在邮箱上的孤儿任务与通道(此前先 spawn 后注册,失败路径泄漏)。
         let shutdown_token = CancellationToken::new();
+        let publisher = Arc::new(parking_lot::Mutex::new(ConfigDiffPublisher::new(
+            event_tx.clone(),
+            None,
+        )));
         let consumer_handle = {
             let handle = tokio::runtime::Handle::current();
-            let prev = listener.prev.clone();
             let pending = listener.pending.clone();
             let wake = listener.wake.clone();
-            let listener_sequence = listener.sequence.clone();
-            let event_tx_clone = event_tx.clone();
+            let publisher = publisher.clone();
             let consumer_shutdown = shutdown_token.clone();
             handle.spawn(async move {
                 loop {
@@ -192,16 +190,9 @@ impl NacosConfigStore {
                             }
                         }
                     };
-                    let event_tx_clone = event_tx_clone.clone();
-                    let prev_clone = prev.clone();
-                    let listener_sequence = listener_sequence.clone();
+                    let publisher_clone = publisher.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        NacosConfigListener::process_content(
-                            &event_tx_clone,
-                            &prev_clone,
-                            &listener_sequence,
-                            content,
-                        );
+                        NacosConfigListener::process_content(&publisher_clone, content);
                     })
                     .await
                     {
@@ -225,7 +216,7 @@ impl NacosConfigStore {
             event_tx,
             consumer_handle,
             shutdown_token,
-            listener_prev: listener.prev.clone(),
+            publisher,
         })
     }
 
@@ -281,10 +272,7 @@ impl NacosConfigStore {
         })
         .await
         .context("读取 Nacos 配置解析任务 join 失败")??;
-        let mut prev_guard = self.listener_prev.lock();
-        if prev_guard.is_none() {
-            *prev_guard = Some(Arc::new(cfg.clone()));
-        }
+        self.publisher.lock().seed_if_empty(Arc::new(cfg.clone()));
         Ok(cfg)
     }
 
@@ -418,10 +406,6 @@ impl ConfigStore for NacosConfigStore {
 /// 解析失败时仅记录日志(回调签名不返回 Result,无法向上传播),基线不更新,
 /// 下次成功推送时 diff 的是累积变更,事件仍正确。
 struct NacosConfigListener {
-    /// 上一份成功处理的配置(diff 基线)。None 表示基线未建立,
-    /// 首次推送退化为 FullReload,避免把整份配置误报为「全部新增」。
-    /// 仅被串行消费任务访问(见 [`Self::process_content`])。
-    prev: Arc<parking_lot::Mutex<Option<Arc<DynamicConfig>>>>,
     /// 合并邮箱:未消费的最新推送(notify 持锁写,消费任务持锁取)。
     /// 配置推送是「整份配置」语义,最新内容即最终状态,中间态可安全合并;
     /// 相比有界通道满则丢弃,邮箱保证最新推送**必然**被消费——
@@ -430,8 +414,6 @@ struct NacosConfigListener {
     pending: Arc<parking_lot::Mutex<Option<String>>>,
     /// 唤醒消费任务(notify_one 带 permit 语义,与邮箱配套防漏唤醒)。
     wake: Arc<tokio::sync::Notify>,
-    /// 配置仓库内单调递增的通知序号，供上层丢弃迟到的旧快照。
-    sequence: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ConfigChangeListener for NacosConfigListener {
@@ -454,44 +436,9 @@ impl ConfigChangeListener for NacosConfigListener {
 
 impl NacosConfigListener {
     /// 串行消费一次推送:解析 → 与基线 diff → 更新基线 → 广播事件。
-    ///
-    /// 注意必须保持调用顺序与推送到达顺序一致(由 mpsc 单消费者保证):
-    /// 若两个推送并发处理,后到者可能先取得 prev 锁,把 diff 基线回退到
-    /// 更旧的配置,此后增量事件漏报两次推送间变化的维度。
-    fn process_content(
-        event_tx: &broadcast::Sender<ConfigNotification>,
-        prev: &Arc<parking_lot::Mutex<Option<Arc<DynamicConfig>>>>,
-        sequence: &std::sync::atomic::AtomicU64,
-        content: String,
-    ) {
+    fn process_content(publisher: &parking_lot::Mutex<ConfigDiffPublisher>, content: String) {
         match parse_dynamic_config(&content) {
-            Ok(new) => {
-                let new_arc = Arc::new(new);
-                let maybe_notif = {
-                    let mut guard = prev.lock();
-                    let (mask, discovery) = match guard.as_ref() {
-                        Some(p) => diff_configs(p, &new_arc),
-                        None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
-                    };
-                    if !mask.is_empty() {
-                        let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        Some(ConfigNotification {
-                            local_revision: seq,
-                            config: new_arc.clone(),
-                            mask,
-                            discovery,
-                        })
-                    } else {
-                        *guard = Some(new_arc.clone());
-                        None
-                    }
-                };
-                if let Some(notif) = maybe_notif
-                    && event_tx.send(notif).is_ok()
-                {
-                    *prev.lock() = Some(new_arc);
-                }
-            }
+            Ok(new) => publisher.lock().publish(Arc::new(new)),
             Err(e) => log::error!("Nacos 动态配置热重载解析失败: {:?}", e),
         }
     }

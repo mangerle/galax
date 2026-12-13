@@ -4,7 +4,7 @@ use anyhow::Result;
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_model::{PluginDefinition, RouteDefinition};
 
-use super::load_config_snapshot;
+use super::{load_config_snapshot, vec_store};
 
 /// 路由配置应用服务。
 #[derive(Clone)]
@@ -23,16 +23,8 @@ impl RouteApplication {
 
     pub(crate) async fn create(&self, route: RouteDefinition) -> ConfigStoreResult<()> {
         let route_name = route.id.clone();
-        self.store
-            .modify_all(Box::new(move |config| {
-                if config.routes.iter().any(|existing| existing.id == route.id) {
-                    return Err(
-                        StoreError::Conflict(format!("路由名称 [{}] 已存在", route.id)).into(),
-                    );
-                }
-                config.routes.push(route);
-                Ok(())
-            }))
+        vec_store(&self.store, |c| &mut c.routes, |r| &r.id)
+            .create(route, "路由名称")
             .await?;
         log::info!("成功添加路由 [name={}]", route_name);
         Ok(())
@@ -63,14 +55,9 @@ impl RouteApplication {
     }
 
     pub(crate) async fn delete(&self, route_id: &str) -> ConfigStoreResult<()> {
-        super::delete_vec_item_by_id(
-            &self.store,
-            |config| &mut config.routes,
-            |route| &route.id,
-            route_id,
-            "未找到要删除的路由",
-        )
-        .await?;
+        vec_store(&self.store, |c| &mut c.routes, |r| &r.id)
+            .delete_strict(route_id, "未找到要删除的路由")
+            .await?;
         log::info!("成功删除路由 [id={}]", route_id);
         Ok(())
     }

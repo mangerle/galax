@@ -416,13 +416,15 @@ pub(crate) fn collect_explicit_routes(base: &RuntimeConfig) -> Vec<RouteDefiniti
 }
 
 /// 构建自动发现兜底路由映射（`service_name -> Arc<RouteEntry<CompiledRoute>>`），与显式路由树分离，
-/// 保证高频微服务上下线不会触发显式路由树与插件缓存重建。
+/// 保证高频微服务上下线不会触发显式路由树与插件缓存重建；同名路由直接复用旧条目的
+/// [`RouteMetricCache`](crate::metrics::RouteMetricCache) 避免指标槽位反复冷启动。
 pub(crate) fn build_dynamic_routes(
     base: &RuntimeConfig,
     discovered: &HashSet<ServiceName>,
     global_plugin_chain: &PluginChain,
     global_timeouts: &GlobalTimeouts,
     lb_registry: &LoadBalancerRegistry,
+    prev_dynamic_routes: Option<&HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
 ) -> HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>> {
     let existing_uris: HashSet<&str> = base.routes.iter().map(|r| r.uri.as_str()).collect();
     let mut dynamic_routes = HashMap::with_capacity(discovered.len());
@@ -457,6 +459,10 @@ pub(crate) fn build_dynamic_routes(
             PrecomputedPeerPolicy::from_route(&route, &base.services, global_timeouts);
         let route_label = Arc::from(route.id.as_str());
         let lb = resolve_compiled_lb(&route, &base.services, lb_registry);
+        let metrics = prev_dynamic_routes
+            .and_then(|prev| prev.get(svc))
+            .map(|entry| entry.data.metrics.clone())
+            .unwrap_or_default();
         dynamic_routes.insert(
             svc.clone(),
             Arc::new(RouteEntry {
@@ -468,7 +474,7 @@ pub(crate) fn build_dynamic_routes(
                     lb,
                     route_label,
                     direct_target: preparse_direct_target(&route),
-                    metrics: crate::metrics::RouteMetricCache::default(),
+                    metrics,
                 },
             }),
         );

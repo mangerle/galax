@@ -6,6 +6,18 @@ use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher, SessionRegistry}
 use pingora::Result;
 use pingora::proxy::Session;
 
+/// Streamable POST 与 SSE POST 公共分发上下文参数对象。
+pub(super) struct McpPostDispatch<'a> {
+    pub(super) gateway: &'a crate::ProxyEngine,
+    pub(super) session: &'a mut Session,
+    pub(super) ctx: &'a mut ProxyCtx,
+    pub(super) mcp_registry: &'a McpRegistry,
+    pub(super) service_name: Option<String>,
+    pub(super) session_id: Option<String>,
+    pub(super) mcp_snapshot: std::sync::Arc<galax_mcp::McpGatewaySnapshot>,
+    pub(super) sse_target: Option<(&'a SessionRegistry, &'a str)>,
+}
+
 impl McpControlPlane {
     /// Streamable HTTP POST 处理
     pub(super) async fn handle_streamable_post(
@@ -56,6 +68,32 @@ impl McpControlPlane {
             .and_then(|v| v.to_str().ok())
             .map(String::from);
 
+        Self::dispatch_and_respond_post(McpPostDispatch {
+            gateway,
+            session,
+            ctx,
+            mcp_registry,
+            service_name,
+            session_id,
+            mcp_snapshot,
+            sse_target: None,
+        })
+        .await
+    }
+
+    /// 合并 Streamable POST 与 SSE POST 的公共 JSON-RPC 读取、方法分发、指标计数与响应写回骨架。
+    pub(super) async fn dispatch_and_respond_post(params: McpPostDispatch<'_>) -> Result<bool> {
+        let McpPostDispatch {
+            gateway,
+            session,
+            ctx,
+            mcp_registry,
+            service_name,
+            session_id,
+            mcp_snapshot,
+            sse_target,
+        } = params;
+
         let (request, mut state) =
             match Self::read_jsonrpc(gateway, session, ctx, service_name, session_id).await? {
                 Some(v) => v,
@@ -63,7 +101,11 @@ impl McpControlPlane {
             };
         state.response_buffer_limit = mcp_snapshot.response_buffer_limit();
         state.mcp_snapshot = Some(mcp_snapshot);
-        state.transport_mode = galax_mcp::TransportMode::Streamable;
+        state.transport_mode = if sse_target.is_some() {
+            galax_mcp::TransportMode::Sse
+        } else {
+            galax_mcp::TransportMode::Streamable
+        };
 
         let outcome = MethodDispatcher::dispatch(mcp_registry, &mut state, &request);
         // service/method 标签经白名单降基数,详见 metric_service_label/metric_method_label
@@ -72,21 +114,30 @@ impl McpControlPlane {
             state.service_name.as_deref().unwrap_or("aggregate"),
         );
         let method_label = metric_method_label(&request.method);
+        let transport_label = if sse_target.is_some() {
+            "sse"
+        } else {
+            "streamable"
+        };
         gateway
             .resources
             .metrics
             .mcp_requests
-            .with_label_values(&[&svc_label, &method_label, "streamable"])
+            .with_label_values(&[&svc_label, &method_label, transport_label])
             .inc();
 
         match outcome {
-            DispatchOutcome::Response(resp) => {
-                Self::respond_jsonrpc(session, ctx, &resp, 200).await
-            }
-            DispatchOutcome::Error(err) => Self::respond_jsonrpc(session, ctx, &err, 200).await,
+            DispatchOutcome::Response(resp) => match sse_target {
+                Some((reg, sid)) => Self::respond_sse(session, ctx, reg, sid, &resp).await,
+                None => Self::respond_jsonrpc(session, ctx, &resp, 200).await,
+            },
+            DispatchOutcome::Error(err) => match sse_target {
+                Some((reg, sid)) => Self::respond_sse(session, ctx, reg, sid, &err).await,
+                None => Self::respond_jsonrpc(session, ctx, &err, 200).await,
+            },
             DispatchOutcome::Accepted => Self::respond_accepted(session, ctx).await,
             DispatchOutcome::Forward => {
-                Self::forward_with_body_guard(session, ctx, state, None).await
+                Self::forward_with_body_guard(session, ctx, state, sse_target).await
             }
         }
     }

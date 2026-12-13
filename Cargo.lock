@@ -1496,12 +1496,10 @@ dependencies = [
  "async-trait",
  "galax-config",
  "galax-console-server",
- "galax-control",
  "galax-core",
  "galax-discovery",
  "galax-lb",
  "galax-model",
- "galax-runtime-api",
  "http",
  "log",
  "mimalloc",
@@ -1551,11 +1549,11 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "galax-config",
+ "galax-core",
  "galax-discovery",
  "galax-lb",
  "galax-model",
  "galax-plugin",
- "galax-runtime-api",
  "http",
  "jsonwebtoken",
  "log",
@@ -1578,28 +1576,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "galax-control"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures",
- "galax-config",
- "galax-discovery",
- "galax-lb",
- "galax-mcp",
- "galax-model",
- "galax-runtime-api",
- "log",
- "notify",
- "notify-debouncer-mini",
- "parking_lot 0.12.5",
- "pingora",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "galax-core"
 version = "0.7.0"
 dependencies = [
@@ -1608,6 +1584,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "dashmap 6.2.1",
+ "futures",
  "galax-config",
  "galax-discovery",
  "galax-lb",
@@ -1615,10 +1592,11 @@ dependencies = [
  "galax-model",
  "galax-plugin",
  "galax-router",
- "galax-runtime-api",
  "http",
  "log",
  "mini-moka",
+ "notify",
+ "notify-debouncer-mini",
  "openssl",
  "parking_lot 0.12.5",
  "pingora",
@@ -1774,21 +1752,6 @@ dependencies = [
  "proptest",
  "serde_json",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "galax-runtime-api"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "galax-config",
- "galax-discovery",
- "galax-lb",
- "galax-mcp",
- "galax-model",
- "prometheus",
- "tokio-util",
 ]
 
 [[package]]

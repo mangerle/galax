@@ -203,19 +203,11 @@ async fn test_jwt_inject_non_ascii_claims() {
 
     let plugin = JwtPlugin::new(config).unwrap();
 
-    let (mut client, server) = tokio::io::duplex(1024);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
-
     let req_str = format!(
         "GET /test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n",
         token
     );
-    tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        client.write_all(req_str.as_bytes()).await.unwrap();
-    });
-    session.read_request().await.unwrap();
+    let mut session = crate::impls::test_support::mock_session(req_str.as_bytes()).await;
 
     let mut ctx = PluginCtx::default();
 
@@ -256,14 +248,7 @@ async fn test_extract_token_caps_query_candidates_to_prevent_dos() {
         params.join("&")
     );
 
-    let (mut client, server) = tokio::io::duplex(4096);
-    let stream: pingora::protocols::Stream = Box::new(server);
-    let mut session = Session::new_h1(stream);
-    tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        client.write_all(req_str.as_bytes()).await.unwrap();
-    });
-    session.read_request().await.unwrap();
+    let mut session = crate::impls::test_support::mock_session(req_str.as_bytes()).await;
 
     let candidates = extract_token(
         &session,

@@ -1,6 +1,9 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use super::traits::{ChangeMask, DiscoveryDiff};
+use tokio::sync::broadcast;
+
+use super::traits::{ChangeMask, ConfigNotification, DiscoveryDiff};
 use galax_model::DiscoveryConfig;
 use galax_model::DynamicConfig;
 
@@ -65,4 +68,71 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> (ChangeMask, D
     }
 
     (mask, discovery)
+}
+
+/// 配置变更差异计算与广播发布器。
+///
+/// 统一收口 File / MySQL / Nacos 三个持久化后端共用的基线维护、差异计算、
+/// 本地修订号递增与事件广播状态机，避免三后端各自维护一套重复逻辑。
+pub(crate) struct ConfigDiffPublisher {
+    event_tx: broadcast::Sender<ConfigNotification>,
+    prev: Option<Arc<DynamicConfig>>,
+    sequence: u64,
+}
+
+impl ConfigDiffPublisher {
+    pub(crate) fn new(
+        event_tx: broadcast::Sender<ConfigNotification>,
+        initial_prev: Option<Arc<DynamicConfig>>,
+    ) -> Self {
+        Self {
+            event_tx,
+            prev: initial_prev,
+            sequence: 0,
+        }
+    }
+
+    /// 若尚未建立基线则写入初始基线（供首次加载播种，避免首次推送退化为全量）。
+    pub(crate) fn seed_if_empty(&mut self, config: Arc<DynamicConfig>) {
+        if self.prev.is_none() {
+            self.prev = Some(config);
+        }
+    }
+
+    /// 对比新配置与上次基线；若有维度变化则自增本地修订号并广播，发送成功时推进基线。
+    pub(crate) fn publish(&mut self, new_config: Arc<DynamicConfig>) {
+        let next_rev = self.sequence.saturating_add(1);
+        if self.publish_with_revision(new_config, next_rev) {
+            self.sequence = next_rev;
+        }
+    }
+
+    /// 使用外部指定的修订号对比并广播配置变更；返回是否实际尝试了广播。
+    pub(crate) fn publish_with_revision(
+        &mut self,
+        new_config: Arc<DynamicConfig>,
+        local_revision: u64,
+    ) -> bool {
+        let (mask, discovery) = match self.prev.as_ref() {
+            Some(prev) => diff_configs(prev, &new_config),
+            None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
+        };
+        if mask.is_empty() {
+            self.prev = Some(new_config);
+            return false;
+        }
+        let sent = self
+            .event_tx
+            .send(ConfigNotification {
+                local_revision,
+                config: new_config.clone(),
+                mask,
+                discovery,
+            })
+            .is_ok();
+        if sent {
+            self.prev = Some(new_config);
+        }
+        true
+    }
 }

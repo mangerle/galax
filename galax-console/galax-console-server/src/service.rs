@@ -6,7 +6,7 @@ use crate::application::{
 };
 use crate::handlers::common::LoginRateLimiter;
 use galax_config::{ConfigStore, ConfigStoreHandle};
-use galax_runtime_api::RuntimeReadModel;
+use galax_core::Gateway;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +25,7 @@ pub struct AppState {
     pub config_store: Arc<dyn ConfigStore>,
     pub system_info: Arc<SystemInfo>,
     /// 网关运行时只读查询模型
-    pub runtime: Arc<dyn RuntimeReadModel>,
+    pub runtime: Arc<Gateway>,
     /// 控制台实例级指标集合
     pub(crate) metrics: Arc<ConsoleMetrics>,
     /// JWT 签名安全密钥字节序列
@@ -109,7 +109,7 @@ struct ConsoleServerParams {
     config_store: Arc<dyn ConfigStore>,
     system_info: SystemInfo,
     jwt_secret: String,
-    runtime: Arc<dyn RuntimeReadModel>,
+    runtime: Arc<Gateway>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
     shutdown_token: CancellationToken,
@@ -194,7 +194,7 @@ async fn start_console_server(
 // ==================== 6. 实现 Pingora 的 Service 生命周期接口 ====================
 
 pub struct ConsoleService {
-    runtime: Arc<dyn RuntimeReadModel>,
+    runtime: Arc<Gateway>,
     config_store_handle: ConfigStoreHandle,
     shutdown_token: CancellationToken,
     system_info: SystemInfo,
@@ -208,7 +208,7 @@ pub struct ConsoleService {
 
 /// 控制台服务构造参数。
 pub struct ConsoleServiceConfig {
-    pub runtime: Arc<dyn RuntimeReadModel>,
+    pub runtime: Arc<Gateway>,
     pub config_store_handle: ConfigStoreHandle,
     pub shutdown_token: CancellationToken,
     pub system_info: SystemInfo,

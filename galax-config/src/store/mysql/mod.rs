@@ -23,10 +23,8 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{
-    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, DiscoveryDiff,
-    StoreError, diff_configs,
-};
+use super::contracts::ConfigDiffPublisher;
+use crate::store::{ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
 
 use galax_model::DynamicConfig;
 
@@ -219,7 +217,8 @@ async fn run_poller_loop(
     shutdown: CancellationToken,
     initial: (i64, Option<Arc<DynamicConfig>>),
 ) {
-    let (mut last_version, mut prev_config) = initial;
+    let (mut last_version, initial_prev) = initial;
+    let mut publisher = ConfigDiffPublisher::new(event_tx, initial_prev);
     let mut seq: u64 = 0;
 
     loop {
@@ -275,29 +274,8 @@ async fn run_poller_loop(
             }
         };
 
-        let new_arc = Arc::new(new_cfg);
-        let (mask, discovery) = match prev_config.as_ref() {
-            Some(prev) => diff_configs(prev, &new_arc),
-            None => (ChangeMask::FULL_RELOAD, DiscoveryDiff::default()),
-        };
-
         last_version = fetched_ver;
-
-        if !mask.is_empty() {
-            let sent = event_tx
-                .send(ConfigNotification {
-                    local_revision: seq,
-                    config: new_arc.clone(),
-                    mask,
-                    discovery,
-                })
-                .is_ok();
-            if sent {
-                prev_config = Some(new_arc);
-            }
-        } else {
-            prev_config = Some(new_arc);
-        }
+        publisher.publish_with_revision(Arc::new(new_cfg), seq);
     }
 }
 

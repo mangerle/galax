@@ -4,12 +4,12 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::Gateway;
 use galax_config::{
     ChangeMask, ConfigNotification, ConfigStore, ConfigStoreHandle, DiscoveryDiff,
     DynamicConfigSpec,
 };
 use galax_model::DiscoveryConfig;
-use galax_runtime_api::ControlPlaneRuntime;
 
 /// 动态配置初始化句柄，供控制面循环消费事件。
 pub(crate) struct ConfigStoreInit {
@@ -47,7 +47,7 @@ where
 
 /// 在控制面启动阶段构造 [`ConfigStore`]、订阅变更事件、写入发现源种子并应用初始配置。
 pub(crate) async fn init_config_store(
-    runtime: &dyn ControlPlaneRuntime,
+    runtime: &Gateway,
     config_store_handle: &ConfigStoreHandle,
     spec: &DynamicConfigSpec,
     startup_discovery: &[DiscoveryConfig],
@@ -119,10 +119,7 @@ pub(crate) async fn init_config_store(
 }
 
 /// 持续消费配置变更事件并驱动网关增量或全量热更新。
-pub(crate) async fn run_config_store_loop(
-    runtime: Arc<dyn ControlPlaneRuntime>,
-    init: ConfigStoreInit,
-) {
+pub(crate) async fn run_config_store_loop(runtime: Arc<Gateway>, init: ConfigStoreInit) {
     let ConfigStoreInit { store, mut rx } = init;
     let shutdown = runtime.shutdown_token();
     let mut retry_interval = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -166,7 +163,7 @@ pub(crate) async fn run_config_store_loop(
 
 /// 应用单个配置通知；返回 `false` 表示控制面正在停机。
 async fn apply_notification(
-    runtime: &dyn ControlPlaneRuntime,
+    runtime: &Gateway,
     notification: ConfigNotification,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
@@ -194,7 +191,7 @@ async fn apply_notification(
 
 /// 订阅落后时重新加载权威快照并执行全量恢复。
 async fn recover_from_lag(
-    runtime: &dyn ControlPlaneRuntime,
+    runtime: &Gateway,
     store: &dyn ConfigStore,
     skipped: u64,
     shutdown: &tokio_util::sync::CancellationToken,
@@ -234,7 +231,7 @@ async fn recover_from_lag(
 
 /// 对失败后留下的脏维度执行低频重试。
 async fn retry_pending_changes(
-    runtime: &dyn ControlPlaneRuntime,
+    runtime: &Gateway,
     store: &dyn ConfigStore,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {

@@ -37,29 +37,127 @@ pub(crate) async fn load_config_snapshot(
     Ok(Arc::new(store.load_config().await?))
 }
 
-/// 通用按 ID 删除动态配置集合中的单个元素，未命中时返回 `StoreError::NotFound`。
-pub(crate) async fn delete_vec_item_by_id<T, FList, FId>(
+/// 针对 `DynamicConfig` 内某个 `Vec<T>` 集合的通用原子 CRUD 辅助句柄。
+///
+/// 收口重复的 `modify_all` 判重、替换、严格删除与幂等删除样板，保持单次原子提交语义。
+pub(crate) struct VecStore<'a, T, FList, FId> {
+    store: &'a Arc<dyn ConfigStore>,
+    select_vec: FList,
+    id_of: FId,
+    _marker: std::marker::PhantomData<fn() -> T>,
+}
+
+/// 构造 `DynamicConfig` 集合 CRUD 辅助句柄。
+pub(crate) fn vec_store<T, FList, FId>(
     store: &Arc<dyn ConfigStore>,
     select_vec: FList,
     id_of: FId,
-    id: &str,
-    not_found_prefix: &str,
-) -> ConfigStoreResult<()>
+) -> VecStore<'_, T, FList, FId>
 where
+    T: Send + 'static,
     FList: Fn(&mut DynamicConfig) -> &mut Vec<T> + Send + 'static,
     FId: Fn(&T) -> &str + Send + 'static,
 {
-    let target_id = id.to_string();
-    let prefix = not_found_prefix.to_string();
-    store
-        .modify_all(Box::new(move |config| {
-            let items = select_vec(config);
-            let before = items.len();
-            items.retain(|item| id_of(item) != target_id);
-            if items.len() == before {
-                return Err(StoreError::NotFound(format!("{prefix}: {target_id}")).into());
-            }
-            Ok(())
-        }))
-        .await
+    VecStore {
+        store,
+        select_vec,
+        id_of,
+        _marker: std::marker::PhantomData,
+    }
+}
+
+impl<T, FList, FId> VecStore<'_, T, FList, FId>
+where
+    T: Send + 'static,
+    FList: Fn(&mut DynamicConfig) -> &mut Vec<T> + Send + 'static,
+    FId: Fn(&T) -> &str + Send + 'static,
+{
+    /// 新增唯一元素，若相同 ID 已存在则返回 `StoreError::Conflict`。
+    pub(crate) async fn create(self, item: T, conflict_prefix: &str) -> ConfigStoreResult<()> {
+        let Self {
+            store,
+            select_vec,
+            id_of,
+            ..
+        } = self;
+        let prefix = conflict_prefix.to_string();
+        store
+            .modify_all(Box::new(move |config| {
+                let items = select_vec(config);
+                let new_id = id_of(&item);
+                if items.iter().any(|existing| id_of(existing) == new_id) {
+                    return Err(StoreError::Conflict(format!("{prefix} [{new_id}] 已存在")).into());
+                }
+                items.push(item);
+                Ok(())
+            }))
+            .await
+    }
+
+    /// 按 ID 原地更新或追加元素（幂等 upsert）。
+    pub(crate) async fn upsert(self, item: T) -> ConfigStoreResult<()> {
+        let Self {
+            store,
+            select_vec,
+            id_of,
+            ..
+        } = self;
+        store
+            .modify_all(Box::new(move |config| {
+                let items = select_vec(config);
+                let new_id = id_of(&item);
+                if let Some(existing) = items.iter_mut().find(|existing| id_of(existing) == new_id)
+                {
+                    *existing = item;
+                } else {
+                    items.push(item);
+                }
+                Ok(())
+            }))
+            .await
+    }
+
+    /// 严格按 ID 删除单个元素，未命中时返回 `StoreError::NotFound`。
+    pub(crate) async fn delete_strict(
+        self,
+        id: &str,
+        not_found_prefix: &str,
+    ) -> ConfigStoreResult<()> {
+        let Self {
+            store,
+            select_vec,
+            id_of,
+            ..
+        } = self;
+        let target_id = id.to_string();
+        let prefix = not_found_prefix.to_string();
+        store
+            .modify_all(Box::new(move |config| {
+                let items = select_vec(config);
+                let before = items.len();
+                items.retain(|item| id_of(item) != target_id);
+                if items.len() == before {
+                    return Err(StoreError::NotFound(format!("{prefix}: {target_id}")).into());
+                }
+                Ok(())
+            }))
+            .await
+    }
+
+    /// 幂等按 ID 删除元素，未命中时不报错。
+    pub(crate) async fn delete_idempotent(self, id: &str) -> ConfigStoreResult<()> {
+        let Self {
+            store,
+            select_vec,
+            id_of,
+            ..
+        } = self;
+        let target_id = id.to_string();
+        store
+            .modify_all(Box::new(move |config| {
+                select_vec(config).retain(|item| id_of(item) != target_id);
+                Ok(())
+            }))
+            .await
+    }
 }

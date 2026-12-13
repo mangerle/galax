@@ -142,7 +142,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             && let Some(entry) = cell.get()
         {
             let rx = entry.tx.subscribe();
-            self.ensure_cleanup_monitor(service_name, entry.clone());
+            entry.arm_cleanup();
             return Ok(rx);
         }
 
@@ -168,42 +168,28 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                         .collect(),
                 );
                 let entry = Arc::new(raw_entry);
-                let agg_handle = super::spawn_service_aggregator_task(
-                    self.clients.clone(),
-                    self.shutdown_token.clone(),
-                    service_name,
-                    entry.clone(),
-                    cmd_rx,
-                    self.metrics.clone(),
-                );
+                let agg_handle =
+                    super::spawn_service_aggregator_task(super::AggregatorTaskParams {
+                        clients_ref: self.clients.clone(),
+                        subscriptions: self.subscriptions.clone(),
+                        shutdown: self.shutdown_token.clone(),
+                        service_name: service_name.to_string(),
+                        entry: entry.clone(),
+                        cmd_rx,
+                        metrics: self.metrics.clone(),
+                    });
                 entry.set_aggregator_handle(agg_handle);
 
                 let reg_futures = applicable.iter().map(|client| {
                     let entry_ref = &entry;
                     async move {
-                        let outcome = self
-                            .register_one_source(client, service_name, entry_ref)
-                            .await;
-                        (client.client_name().to_string(), outcome)
+                        self.register_one_source(client, service_name, entry_ref)
+                            .await
                     }
                 });
                 let outcomes = join_all(reg_futures).await;
 
-                let mut failed_fetch = 0usize;
-                let mut failed_watch = 0usize;
-                for (_, (fetch_ok, watch_ok)) in &outcomes {
-                    if !fetch_ok {
-                        failed_fetch += 1;
-                    }
-                    if !watch_ok {
-                        failed_watch += 1;
-                    }
-                }
-
-                if !applicable.is_empty()
-                    && failed_fetch == applicable.len()
-                    && failed_watch == applicable.len()
-                {
+                if !applicable.is_empty() && outcomes.iter().all(|ok| !ok) {
                     entry.cancelled.store(true, Ordering::Release);
                     entry.abort_aggregator();
                     return Err(anyhow::anyhow!(
@@ -221,7 +207,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         match res {
             Ok(entry) => {
                 let rx = entry.tx.subscribe();
-                self.ensure_cleanup_monitor(service_name, entry.clone());
+                entry.arm_cleanup();
                 Ok(rx)
             }
             Err(e) => {

@@ -412,18 +412,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_response_transform_passthrough_skips_oversized_content_length() {
-        use tokio::io::AsyncWriteExt;
-
-        let (mut client, server) = tokio::io::duplex(1024);
-        let stream: pingora::protocols::Stream = Box::new(server);
-        let mut session = Session::new_h1(stream);
-        tokio::spawn(async move {
-            client
-                .write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .await
-                .unwrap();
-        });
-        session.read_request().await.unwrap();
+        let mut session = crate::impls::test_support::mock_session(
+            b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
 
         // 1. Passthrough: Content-Length 超限直接跳过，保留 Content-Length 且不写入状态
         let pt_plugin = ResponseTransformPlugin::new(ResponseTransformConfig {

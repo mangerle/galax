@@ -9,7 +9,6 @@ use super::{CompiledRoute, Gateway, build_dynamic_routes};
 
 mod apply;
 mod discovery;
-mod full;
 
 impl Gateway {
     fn handle_rebuild_failure(&self, context: &str, err: &anyhow::Error) {
