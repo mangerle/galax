@@ -23,7 +23,6 @@ anyhow = { workspace = true }
 log = { workspace = true }
 
 galax-config = { path = "../../galax-config" }
-galax-router = { path = "../../galax-router" }
 galax-plugin = { path = "../../galax-plugin" }
 galax-runtime-api = { path = "../../galax-runtime-api" }
 galax-lb = { path = "../../galax-lb" }

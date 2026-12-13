@@ -58,14 +58,6 @@ pub struct FrontendRoute {
     pub tls: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutePluginPayload {
-    pub enabled: bool,
-    pub config_yaml: String,
-    pub priority: i32,
-}
-
 pub fn protocol_to_scheme(protocol: UpstreamProtocol) -> &'static str {
     match protocol {
         UpstreamProtocol::Http => "http",
@@ -299,7 +291,7 @@ fn build_upstream_uri(r: &FrontendRoute) -> Result<String, String> {
     }
 }
 
-/// 构建负载均衡服务 URI。
+/// 构建负载均衡服务 URI（委托 `galax-model` 统一协议前缀）。
 fn build_lb_uri(r: &FrontendRoute) -> Result<String, String> {
     let service_name = r.service_name.as_deref().unwrap_or("");
     if service_name.is_empty() {
@@ -307,15 +299,7 @@ fn build_lb_uri(r: &FrontendRoute) -> Result<String, String> {
     }
     let scheme = r.scheme.as_deref().unwrap_or("http");
     let is_tls = r.tls.unwrap_or(false);
-    validate_scheme(scheme)?;
-    Ok(match (scheme, is_tls) {
-        ("websocket", false) => format!("lb:ws://{service_name}"),
-        ("websocket", true) => format!("lb:wss://{service_name}"),
-        ("h2", false) => format!("lb:h2c://{service_name}"),
-        ("h2", true) => format!("lb:h2://{service_name}"),
-        (_, false) => format!("lb://{service_name}"),
-        (_, true) => format!("lbs://{service_name}"),
-    })
+    galax_model::UpstreamTarget::build_uri(true, service_name, scheme, is_tls)
 }
 
 /// 构建静态直连 URI；已带显式 scheme 时保持用户原始输入。
@@ -334,24 +318,7 @@ fn build_direct_uri(r: &FrontendRoute) -> Result<String, String> {
     }
     let scheme = r.scheme.as_deref().unwrap_or("http");
     let is_tls = r.tls.unwrap_or(false);
-    validate_scheme(scheme)?;
-    Ok(match (scheme, is_tls) {
-        ("websocket", false) => format!("ws://{host}"),
-        ("websocket", true) => format!("wss://{host}"),
-        ("h2", false) => format!("h2c://{host}"),
-        ("h2", true) => format!("h2://{host}"),
-        (_, false) => format!("http://{host}"),
-        (_, true) => format!("https://{host}"),
-    })
-}
-
-/// 校验控制台支持的协议名称。
-fn validate_scheme(scheme: &str) -> Result<(), String> {
-    if matches!(scheme, "http" | "https" | "websocket" | "h2") {
-        Ok(())
-    } else {
-        Err(format!("未知的协议类型: {scheme}"))
-    }
+    galax_model::UpstreamTarget::build_uri(false, host, scheme, is_tls)
 }
 
 fn non_empty_option<T: Clone>(values: &[T]) -> Option<Vec<T>> {

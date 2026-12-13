@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::application::RouteApplication;
 use crate::models::{
-    FrontendRoute, RoutePluginPayload, frontend_to_route_def, route_def_to_frontend,
+    FrontendRoute, PluginConfigPayload, frontend_to_route_def, route_def_to_frontend,
 };
 use crate::service::{ApiResponse, AppState};
 
@@ -100,53 +100,7 @@ pub async fn get_route_plugins(
         Err(error) => return map_store_err(error),
     };
 
-    let mut response_plugins = Vec::new();
-    // 已配置但不在内置清单中的插件(如 YAML 手写路由挂载的自定义/未知插件名):
-    // 以 custom 条目返回,前端可见且可编辑——否则 UI 显示「未配置」,保存时
-    // 因 update_route_plugin 按名替换而静默丢弃该插件(配置消失)。
-    let mut covered: Vec<&str> = Vec::new();
-    for p_meta in all_plugin_metas() {
-        let route_plugin = existing_plugins.iter().find(|p| p.name == p_meta.name);
-        let enabled = route_plugin.is_some();
-        let priority = route_plugin.map(|p| p.order).unwrap_or(0);
-        let config_yaml = route_plugin
-            .and_then(|p| p.args.as_ref())
-            .and_then(|args| serde_yaml::to_string(args).ok())
-            .unwrap_or_default();
-        if enabled {
-            covered.push(p_meta.name);
-        }
-
-        response_plugins.push(serde_json::json!({
-            "name": p_meta.name,
-            "title": p_meta.title,
-            "description": p_meta.description,
-            "category": p_meta.category,
-            "builtIn": true,
-            "enabled": enabled,
-            "priority": priority,
-            "configYaml": config_yaml
-        }));
-    }
-    // 兜底:内置清单外的已配置插件(与 get_global_plugins 的自定义条目处理一致)
-    for p in existing_plugins
-        .iter()
-        .filter(|p| !covered.contains(&p.name.as_str()))
-    {
-        response_plugins.push(serde_json::json!({
-            "name": p.name,
-            "title": p.name,
-            "description": "自定义插件(不在内置清单中)",
-            "category": "custom",
-            "builtIn": false,
-            "enabled": true,
-            "priority": p.order,
-            "configYaml": p.args.as_ref()
-                .and_then(|args| serde_yaml::to_string(args).ok())
-                .unwrap_or_default()
-        }));
-    }
-
+    let response_plugins = build_plugin_view_list(&existing_plugins, 0, "custom");
     (StatusCode::OK, Json(ApiResponse::success(response_plugins))).into_response()
 }
 
@@ -154,23 +108,17 @@ pub async fn get_route_plugins(
 pub async fn update_route_plugin(
     State(state): State<Arc<AppState>>,
     AxumPath((route_id, plugin_name)): AxumPath<(String, String)>,
-    Json(payload): Json<RoutePluginPayload>,
+    Json(payload): Json<PluginConfigPayload>,
 ) -> impl IntoResponse {
     // 插件参数 YAML 先行解析(400 提前失败,不进入写路径)
-    let args: Option<serde_json::Value> = if payload.config_yaml.trim().is_empty() {
-        None
-    } else {
-        match serde_yaml::from_str::<serde_json::Value>(&payload.config_yaml) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                return bad_request(format!("插件配置 YAML 语法解析失败: {}", e));
-            }
-        }
+    let args = match parse_plugin_yaml_args(&payload.config_yaml) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
     };
-    let plugin = payload.enabled.then_some(galax_router::PluginDefinition {
+    let plugin = payload.enabled.then_some(galax_model::PluginDefinition {
         name: plugin_name.clone(),
         args,
-        order: payload.priority,
+        order: payload.priority.unwrap_or(0),
     });
     let app = RouteApplication::new(state.config_store.clone());
     match app.update_plugin(&route_id, &plugin_name, plugin).await {

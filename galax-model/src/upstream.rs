@@ -173,6 +173,46 @@ impl UpstreamTarget {
         if is_lb { "lb://" } else { "http://" }
     }
 
+    /// 将当前目标完整序列化为 URI 字符串（例如 `"lb://orders"` 或 `"https://example.com"`）。
+    pub fn to_uri(&self) -> String {
+        match self {
+            Self::Mcp => "mcp://".to_string(),
+            Self::LoadBalance { service_name, .. } => {
+                format!("{}{}", self.to_uri_prefix(), service_name)
+            }
+            Self::Direct { host, .. } => format!("{}{}", self.to_uri_prefix(), host),
+        }
+    }
+
+    /// 根据控制台协议字段与 TLS 标志构造完整目标 URI，统一协议前缀拼装逻辑。
+    pub fn build_uri(
+        is_lb: bool,
+        target: &str,
+        scheme: &str,
+        is_tls: bool,
+    ) -> Result<String, String> {
+        let protocol = match scheme {
+            "http" | "https" => UpstreamProtocol::Http,
+            "websocket" => UpstreamProtocol::WebSocket,
+            "h2" => UpstreamProtocol::Http2,
+            other => return Err(format!("未知的协议类型: {other}")),
+        };
+        let upstream = if is_lb {
+            Self::LoadBalance {
+                service_name: target.to_string(),
+                is_tls,
+                protocol,
+            }
+        } else {
+            Self::Direct {
+                host: target.to_string(),
+                is_tls,
+                protocol,
+            }
+        };
+        Ok(upstream.to_uri())
+    }
+
     /// 获取上游协议类型
     pub fn protocol(&self) -> UpstreamProtocol {
         match self {
