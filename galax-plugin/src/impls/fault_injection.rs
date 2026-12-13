@@ -165,13 +165,13 @@ impl FaultInjectionPlugin {
         };
 
         let req_headers = &session.req_header().headers;
-        if let Some(val) = req_headers.get(&rule.name) {
-            if let Ok(val_str) = val.to_str() {
-                if let Some(expected_val) = &rule.value {
-                    return val_str == expected_val;
-                }
-                return true; // 仅检查 Key 存在
+        if let Some(val) = req_headers.get(&rule.name)
+            && let Ok(val_str) = val.to_str()
+        {
+            if let Some(expected_val) = &rule.value {
+                return val_str == expected_val;
             }
+            return true; // 仅检查 Key 存在
         }
         false
     }

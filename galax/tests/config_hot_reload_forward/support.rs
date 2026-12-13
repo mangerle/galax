@@ -281,12 +281,11 @@ impl Drop for TestEnv {
             let _ = child.wait();
         }
         // 测试失败时打印 galax 子进程日志,便于排错;通过时跳过避免刷屏。
-        if !TEST_PASSED.load(Ordering::SeqCst) {
-            if let Ok(log) = std::fs::read_to_string(self.tmp_dir.join("galax.log")) {
-                if !log.trim().is_empty() {
-                    eprintln!("=== galax 子进程日志 ===\n{}", log);
-                }
-            }
+        if !TEST_PASSED.load(Ordering::SeqCst)
+            && let Ok(log) = std::fs::read_to_string(self.tmp_dir.join("galax.log"))
+            && !log.trim().is_empty()
+        {
+            eprintln!("=== galax 子进程日志 ===\n{}", log);
         }
         // 临时目录清理:目录由本测试创建,删除安全。
         let _ = std::fs::remove_dir_all(&self.tmp_dir);

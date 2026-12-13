@@ -39,10 +39,10 @@ impl RecoveryManager {
     }
 
     pub fn check_probe_timeout(&self, now: Instant) -> bool {
-        if self.probe_in_flight {
-            if let Some(started) = self.probe_started_at {
-                return now.saturating_duration_since(started) >= self.probe_timeout;
-            }
+        if self.probe_in_flight
+            && let Some(started) = self.probe_started_at
+        {
+            return now.saturating_duration_since(started) >= self.probe_timeout;
         }
         false
     }

@@ -317,14 +317,36 @@ impl GatewayPlugin for WafLitePlugin {
             }
 
             // 2. 扫描 Query 参数(原始 + 快速判定 URL 解码输入规范化，防御 %3Cscript%3E 等编码绕过)
-            if let Some(query) = req_header.uri.query() {
-                if let Some(rule) =
+            if let Some(query) = req_header.uri.query()
+                && let Some(rule) =
                     self.inspect_normalized_with_mode(query, DecodeMode::FormEncoded)
+            {
+                log::warn!(
+                    "WafLite 触发规则 [{}] 于 Query 参数: {}, mode={:?}",
+                    rule.name(),
+                    redact_for_log(query),
+                    self.mode
+                );
+                if self.mode == WafMode::Block {
+                    return Ok(PluginAction::reject(
+                        self.reject_status,
+                        "WAF_BLOCKED",
+                        &format!("请求被 Web 防火墙拦截: 命中 {}", rule.name()),
+                    ));
+                }
+            }
+
+            // 3. 扫描请求头(包含 Referer/User-Agent 等可能携带 URL 编码载荷的请求头)
+            for (name, value) in req_header.headers.iter() {
+                if let Ok(v_str) = value.to_str()
+                    && let Some(rule) =
+                        self.inspect_normalized_with_mode(v_str, DecodeMode::PercentOnly)
                 {
                     log::warn!(
-                        "WafLite 触发规则 [{}] 于 Query 参数: {}, mode={:?}",
+                        "WafLite 触发规则 [{}] 于 Header [{}]: {}, mode={:?}",
                         rule.name(),
-                        redact_for_log(query),
+                        name,
+                        redact_header_for_log(name.as_str(), v_str),
                         self.mode
                     );
                     if self.mode == WafMode::Block {
@@ -333,30 +355,6 @@ impl GatewayPlugin for WafLitePlugin {
                             "WAF_BLOCKED",
                             &format!("请求被 Web 防火墙拦截: 命中 {}", rule.name()),
                         ));
-                    }
-                }
-            }
-
-            // 3. 扫描请求头(包含 Referer/User-Agent 等可能携带 URL 编码载荷的请求头)
-            for (name, value) in req_header.headers.iter() {
-                if let Ok(v_str) = value.to_str() {
-                    if let Some(rule) =
-                        self.inspect_normalized_with_mode(v_str, DecodeMode::PercentOnly)
-                    {
-                        log::warn!(
-                            "WafLite 触发规则 [{}] 于 Header [{}]: {}, mode={:?}",
-                            rule.name(),
-                            name,
-                            redact_header_for_log(name.as_str(), v_str),
-                            self.mode
-                        );
-                        if self.mode == WafMode::Block {
-                            return Ok(PluginAction::reject(
-                                self.reject_status,
-                                "WAF_BLOCKED",
-                                &format!("请求被 Web 防火墙拦截: 命中 {}", rule.name()),
-                            ));
-                        }
                     }
                 }
             }

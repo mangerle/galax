@@ -111,10 +111,9 @@ impl GatewayPlugin for RequestIdPlugin {
             .headers
             .get(&self.header_name)
             .and_then(|v| v.to_str().ok())
+            && let Ok(hv) = HeaderValue::from_str(id)
         {
-            if let Ok(hv) = HeaderValue::from_str(id) {
-                upstream_response.insert_header(self.header_name.clone(), hv)?;
-            }
+            upstream_response.insert_header(self.header_name.clone(), hv)?;
         }
         Ok(())
     }

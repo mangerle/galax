@@ -70,10 +70,10 @@ impl ConcurrencyGuard {
             // 安全递减，防止极端异常下 usize 下溢 (问题 22)
             let prev = galax_model::atomic_saturating_dec(&self.counter, Ordering::Relaxed);
             // 当计数归零时，若为 IP 计数器则主动淘汰条目防止内存泄漏 (RES-2)
-            if prev <= 1 {
-                if let Some((ip, ref map)) = self.ip_info {
-                    map.remove_if(&ip, |_k, v| v.load(Ordering::Relaxed) == 0);
-                }
+            if prev <= 1
+                && let Some((ip, ref map)) = self.ip_info
+            {
+                map.remove_if(&ip, |_k, v| v.load(Ordering::Relaxed) == 0);
             }
         }
     }

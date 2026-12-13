@@ -94,13 +94,13 @@ impl DebugHeadersPlugin {
     /// 检查请求是否满足触发条件
     fn should_trigger(&self, session: &Session) -> bool {
         let headers = &session.req_header().headers;
-        if let Some(val) = headers.get(&self.trigger_header) {
-            if let Ok(v_str) = val.to_str() {
-                if let Some(expected) = &self.trigger_value {
-                    return v_str.trim().eq_ignore_ascii_case(expected.trim());
-                }
-                return true;
+        if let Some(val) = headers.get(&self.trigger_header)
+            && let Ok(v_str) = val.to_str()
+        {
+            if let Some(expected) = &self.trigger_value {
+                return v_str.trim().eq_ignore_ascii_case(expected.trim());
             }
+            return true;
         }
         false
     }
@@ -166,11 +166,11 @@ impl GatewayPlugin for DebugHeadersPlugin {
         }
 
         // 5. 注入上游目标地址
-        if self.include_upstream {
-            if let Some(ref inst) = ctx.target_instance {
-                let upstream_addr = format!("{}:{}", inst.ip, inst.port);
-                let _ = upstream_response.insert_header("X-Debug-Upstream", upstream_addr);
-            }
+        if self.include_upstream
+            && let Some(ref inst) = ctx.target_instance
+        {
+            let upstream_addr = format!("{}:{}", inst.ip, inst.port);
+            let _ = upstream_response.insert_header("X-Debug-Upstream", upstream_addr);
         }
 
         Ok(())

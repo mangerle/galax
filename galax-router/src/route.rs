@@ -63,10 +63,10 @@ impl MethodMask {
         if (self.bits & Self::MATCH_ALL_BIT) != 0 {
             return true;
         }
-        if let Some(bit) = Self::method_bit(method) {
-            if (self.bits & bit) != 0 {
-                return true;
-            }
+        if let Some(bit) = Self::method_bit(method)
+            && (self.bits & bit) != 0
+        {
+            return true;
         }
         self.extra.iter().any(|m| m.eq_ignore_ascii_case(method))
     }
@@ -306,12 +306,11 @@ fn clean_host_port(host: &str) -> &str {
 /// 「匹配 example.com」的语义变化(纯增匹配原则:只放宽 `::1` ↔ `[::1]`
 /// 两种 IPv6 写法,不改变任何既有匹配行为)。
 fn strip_ipv6_brackets(s: &str) -> &str {
-    if let Some(inner) = s.strip_prefix('[') {
-        if let Some(inner) = inner.strip_suffix(']') {
-            if inner.parse::<Ipv6Addr>().is_ok() {
-                return inner;
-            }
-        }
+    if let Some(inner) = s.strip_prefix('[')
+        && let Some(inner) = inner.strip_suffix(']')
+        && inner.parse::<Ipv6Addr>().is_ok()
+    {
+        return inner;
     }
     s
 }

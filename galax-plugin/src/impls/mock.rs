@@ -71,10 +71,10 @@ impl MockPlugin {
         }
 
         // 随机延迟区间校验:上界不能小于下界
-        if let Some(MockDelay::Random { min_ms, max_ms }) = config.delay {
-            if max_ms < min_ms {
-                anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
-            }
+        if let Some(MockDelay::Random { min_ms, max_ms }) = config.delay
+            && max_ms < min_ms
+        {
+            anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
         }
 
         // 延迟上限(与 FaultInjection 同口径):注入的 sleep 占用 Pingora worker

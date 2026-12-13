@@ -32,7 +32,7 @@ pub fn parse_grpc_timeout(val: &str) -> Option<Duration> {
 /// 将 `Duration` 格式化为标准的 `grpc-timeout` 头部字符串（如 "500m" 或 "10S"）
 pub fn format_grpc_timeout(duration: Duration) -> String {
     let millis = duration.as_millis();
-    if millis >= 1000 && millis % 1000 == 0 {
+    if millis >= 1000 && millis.is_multiple_of(1000) {
         format!("{}S", duration.as_secs())
     } else {
         format!("{}m", millis)

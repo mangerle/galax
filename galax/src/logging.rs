@@ -105,10 +105,10 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
         (None, None)
     };
 
-    if let Some(guard) = access_guard {
-        if let Ok(mut guards) = LOG_GUARDS.lock() {
-            guards.push(guard);
-        }
+    if let Some(guard) = access_guard
+        && let Ok(mut guards) = LOG_GUARDS.lock()
+    {
+        guards.push(guard);
     }
 
     // 6. 构造主系统日志 Layer

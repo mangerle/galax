@@ -189,10 +189,10 @@ impl McpControlPlane {
         if let Some(m) = &state.rewritten_method {
             session.req_header_mut().set_method(m.clone());
         }
-        if let Some(u) = &state.rewritten_uri {
-            if let Ok(uri) = u.parse::<http::Uri>() {
-                session.req_header_mut().set_uri(uri);
-            }
+        if let Some(u) = &state.rewritten_uri
+            && let Ok(uri) = u.parse::<http::Uri>()
+        {
+            session.req_header_mut().set_uri(uri);
         }
         ctx.set_mcp_ctx(state);
         Ok(false)

@@ -297,10 +297,9 @@ impl GatewayPlugin for ApiKeyPlugin {
                             // 旧实现每请求 collect 临时 Vec<&str>(见 strip_query_keys 注释)
                             if let Some(filtered) =
                                 super::strip_query_keys(query, &self.query_names)
+                                && let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered)
                             {
-                                if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
-                                    session.req_header_mut().set_uri(new_uri);
-                                }
+                                session.req_header_mut().set_uri(new_uri);
                             }
                         }
                     }

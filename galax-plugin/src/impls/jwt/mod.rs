@@ -157,10 +157,9 @@ impl JwtPlugin {
                     // std::slice::from_ref:单个 &String 直接转 &[String] 切片,零堆分配
                     if let Some(filtered) =
                         super::strip_query_keys(query, std::slice::from_ref(name))
+                        && let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered)
                     {
-                        if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
-                            session.req_header_mut().set_uri(new_uri);
-                        }
+                        session.req_header_mut().set_uri(new_uri);
                     }
                 }
             }
@@ -446,16 +445,16 @@ fn query_values<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = Strin
 #[cfg(test)]
 fn parse_query_value(query: &str, name: &str) -> Option<String> {
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if percent_decode(k) == name {
-                // 先解码后 trim(与 api_key 的 form_urlencoded 实现同口径):
-                // 旧实现 trim 在解码前,客户端发送 `?token=%20abc%20`(percent
-                // 编码的空格)时解码结果是前后带空格的 " abc ",验签必失败。
-                let v = percent_decode(v);
-                let v = v.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
+        if let Some((k, v)) = pair.split_once('=')
+            && percent_decode(k) == name
+        {
+            // 先解码后 trim(与 api_key 的 form_urlencoded 实现同口径):
+            // 旧实现 trim 在解码前,客户端发送 `?token=%20abc%20`(percent
+            // 编码的空格)时解码结果是前后带空格的 " abc ",验签必失败。
+            let v = percent_decode(v);
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
             }
         }
     }

@@ -160,15 +160,15 @@ impl McpControlPlane {
         // NoMatch 分支语义一致(否则 GET /mcp-servers/nonexistent/sse 会
         // 成功创建 SSE 会话,空转等待事件)。必须在建会话与读请求体之前拦截,
         // 不存在的服务不会产生会话/资源泄漏。
-        if let Some(name) = &service_name {
-            if mcp_registry.get(name).is_none() {
-                let err = crate::GatewayErrorResponse::new_json(
-                    None,
-                    "Not Found",
-                    &format!("MCP 服务不存在或已禁用: {name}"),
-                );
-                return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
-            }
+        if let Some(name) = &service_name
+            && mcp_registry.get(name).is_none()
+        {
+            let err = crate::GatewayErrorResponse::new_json(
+                None,
+                "Not Found",
+                &format!("MCP 服务不存在或已禁用: {name}"),
+            );
+            return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
         }
 
         match (method, &endpoint) {

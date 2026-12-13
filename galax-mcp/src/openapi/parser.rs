@@ -216,11 +216,11 @@ fn build_tool_pair(
             serde_json::json!({ "type": "string" })
         };
 
-        if let Some(desc) = param.description {
-            if let Some(obj) = param_schema.as_object_mut() {
-                obj.entry("description".to_string())
-                    .or_insert(Value::String(desc));
-            }
+        if let Some(desc) = param.description
+            && let Some(obj) = param_schema.as_object_mut()
+        {
+            obj.entry("description".to_string())
+                .or_insert(Value::String(desc));
         }
 
         properties.insert(name.clone(), param_schema);
@@ -234,17 +234,17 @@ fn build_tool_pair(
             .content
             .as_ref()
             .and_then(|c| c.get("application/json").or_else(|| c.get("*/*")));
-        if let Some(media) = json_media {
-            if let Some(schema) = &media.schema {
-                ingest_body_schema(
-                    spec,
-                    schema,
-                    &mut visited,
-                    &mut properties,
-                    &mut required,
-                    &mut params_mapping,
-                );
-            }
+        if let Some(media) = json_media
+            && let Some(schema) = &media.schema
+        {
+            ingest_body_schema(
+                spec,
+                schema,
+                &mut visited,
+                &mut properties,
+                &mut required,
+                &mut params_mapping,
+            );
         }
     }
 
@@ -307,10 +307,8 @@ fn ingest_body_schema(
             let is_required = req_fields.contains(&name);
             let raw_body = matches!(sub.get("x-gateway-raw-body"), Some(Value::Bool(true)));
             let mut sub = sub;
-            if raw_body {
-                if let Some(obj) = sub.as_object_mut() {
-                    obj.remove("x-gateway-raw-body");
-                }
+            if raw_body && let Some(obj) = sub.as_object_mut() {
+                obj.remove("x-gateway-raw-body");
             }
             params_mapping.push(ParamMapping {
                 name: name.clone(),

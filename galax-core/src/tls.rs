@@ -145,26 +145,27 @@ impl TlsCertificateManager {
             && prev_mgr.default_cert_paths == owned_default_paths
         {
             default_context = prev_mgr.default_context.clone();
-        } else if let Some((cert_path, key_path)) = default_cert_paths {
-            if !cert_path.is_empty() && !key_path.is_empty() {
-                let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
-                    .context("构建默认 SslAcceptor 失败")?;
+        } else if let Some((cert_path, key_path)) = default_cert_paths
+            && !cert_path.is_empty()
+            && !key_path.is_empty()
+        {
+            let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
+                .context("构建默认 SslAcceptor 失败")?;
 
-                acceptor
-                    .set_certificate_chain_file(cert_path)
-                    .with_context(|| format!("加载默认证书链文件 [{}] 失败", cert_path))?;
+            acceptor
+                .set_certificate_chain_file(cert_path)
+                .with_context(|| format!("加载默认证书链文件 [{}] 失败", cert_path))?;
 
-                acceptor
-                    .set_private_key_file(key_path, openssl::ssl::SslFiletype::PEM)
-                    .with_context(|| format!("加载默认私钥文件 [{}] 失败", key_path))?;
+            acceptor
+                .set_private_key_file(key_path, openssl::ssl::SslFiletype::PEM)
+                .with_context(|| format!("加载默认私钥文件 [{}] 失败", key_path))?;
 
-                acceptor
-                    .check_private_key()
-                    .context("默认证书与私钥不匹配")?;
+            acceptor
+                .check_private_key()
+                .context("默认证书与私钥不匹配")?;
 
-                default_context = Some(acceptor.build().into_context());
-                info!("已成功加载并缓存默认证书");
-            }
+            default_context = Some(acceptor.build().into_context());
+            info!("已成功加载并缓存默认证书");
         }
 
         Ok(Self {
@@ -185,10 +186,10 @@ impl TlsCertificateManager {
         //    旧实现 to_ascii_lowercase 每次握手分配一次 String。
         let mut lower_buf = [0u8; 255];
         let lower = ascii_lowercase_stack(servername, &mut lower_buf);
-        if let Some(cert_id) = self.exact_cert_by_lower_domain.get(lower.as_ref()) {
-            if let Some(ctx) = self.cert_contexts.get(cert_id) {
-                return Some(ctx);
-            }
+        if let Some(cert_id) = self.exact_cert_by_lower_domain.get(lower.as_ref())
+            && let Some(ctx) = self.cert_contexts.get(cert_id)
+        {
+            return Some(ctx);
         }
 
         // 2. 通配符域名匹配 (例如 `*.example.com` 匹配 `api.example.com`)
@@ -205,10 +206,10 @@ impl TlsCertificateManager {
                 }
             }
         }
-        if let Some((_, cert_id)) = best {
-            if let Some(ctx) = self.cert_contexts.get(cert_id) {
-                return Some(ctx);
-            }
+        if let Some((_, cert_id)) = best
+            && let Some(ctx) = self.cert_contexts.get(cert_id)
+        {
+            return Some(ctx);
         }
 
         None
@@ -276,12 +277,10 @@ impl TlsAccept for GatewayTlsAcceptor {
         }
 
         // 2. 如果 SNI 匹配失败或者无 SNI，回落到默认的 fallback 证书
-        if !matched {
-            if let Some(default_ctx) = &current_state.tls_cert_manager.default_context {
-                debug!("使用默认证书上下文进行 TLS 握手兜底");
-                if let Err(e) = ssl.set_ssl_context(default_ctx) {
-                    error!("动态切换默认证书上下文失败: {:?}", e);
-                }
+        if !matched && let Some(default_ctx) = &current_state.tls_cert_manager.default_context {
+            debug!("使用默认证书上下文进行 TLS 握手兜底");
+            if let Err(e) = ssl.set_ssl_context(default_ctx) {
+                error!("动态切换默认证书上下文失败: {:?}", e);
             }
         }
     }
