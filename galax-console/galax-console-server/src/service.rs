@@ -1,5 +1,9 @@
 use std::sync::Arc;
 
+use crate::application::{
+    CertificateApplication, DiscoveryApplication, DomainApplication, GlobalPluginApplication,
+    McpApplication, RouteApplication, ServiceApplication, UserApplication,
+};
 use crate::handlers::common::LoginRateLimiter;
 use galax_config::{ConfigStore, ConfigStoreHandle};
 use galax_runtime_api::RuntimeReadModel;
@@ -40,6 +44,46 @@ impl AppState {
         &self,
     ) -> anyhow::Result<Arc<galax_model::DynamicConfig>> {
         crate::application::load_config_snapshot(&self.config_store).await
+    }
+
+    /// 构造路由配置应用层句柄。
+    pub(crate) fn route_app(&self) -> RouteApplication {
+        RouteApplication::new(self.config_store.clone())
+    }
+
+    /// 构造服务视图应用层句柄。
+    pub(crate) fn service_app(&self) -> ServiceApplication {
+        ServiceApplication::new(self.runtime.clone(), self.config_store.clone())
+    }
+
+    /// 构造服务发现源应用层句柄。
+    pub(crate) fn discovery_app(&self) -> DiscoveryApplication {
+        DiscoveryApplication::new(self.runtime.clone(), self.config_store.clone())
+    }
+
+    /// 构造 MCP 服务配置应用层句柄。
+    pub(crate) fn mcp_app(&self) -> McpApplication {
+        McpApplication::new(self.runtime.clone(), self.config_store.clone())
+    }
+
+    /// 构造全局插件应用层句柄。
+    pub(crate) fn global_plugin_app(&self) -> GlobalPluginApplication {
+        GlobalPluginApplication::new(self.config_store.clone())
+    }
+
+    /// 构造证书配置应用层句柄。
+    pub(crate) fn certificate_app(&self) -> CertificateApplication {
+        CertificateApplication::new(self.config_store.clone())
+    }
+
+    /// 构造域名配置应用层句柄。
+    pub(crate) fn domain_app(&self) -> DomainApplication {
+        DomainApplication::new(self.config_store.clone())
+    }
+
+    /// 构造用户管理应用层句柄。
+    pub(crate) fn user_app(&self) -> UserApplication {
+        UserApplication::new(self.config_store.clone())
     }
 }
 

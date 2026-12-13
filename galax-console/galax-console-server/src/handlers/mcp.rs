@@ -7,7 +7,6 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::application::McpApplication;
 use crate::service::{ApiResponse, AppState};
 
 /// Local OpenAPI 源等价于服务器任意文件读取，仅允许管理员配置。
@@ -30,7 +29,7 @@ fn reject_local_source_for_user(
 
 /// 获取 MCP 服务列表及其运行期 Tool 数量和健康状况。
 pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let app = McpApplication::new(state.runtime.clone(), state.config_store.clone());
+    let app = state.mcp_app();
     match app.list().await {
         Ok(items) => (StatusCode::OK, Json(ApiResponse::success(items))).into_response(),
         Err(error) => {
@@ -49,7 +48,7 @@ pub async fn create_mcp_service(
     if let Some(response) = reject_local_source_for_user(&current, &payload.openapi.source) {
         return response;
     }
-    let app = McpApplication::new(state.runtime.clone(), state.config_store.clone());
+    let app = state.mcp_app();
     match app.create(payload).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(error) => map_store_err(error),
@@ -66,7 +65,7 @@ pub async fn update_mcp_service(
     if let Some(response) = reject_local_source_for_user(&current, &payload.openapi.source) {
         return response;
     }
-    let app = McpApplication::new(state.runtime.clone(), state.config_store.clone());
+    let app = state.mcp_app();
     match app.update(&service_id, payload).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(error) => map_store_err(error),
@@ -78,7 +77,7 @@ pub async fn delete_mcp_service(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let app = McpApplication::new(state.runtime.clone(), state.config_store.clone());
+    let app = state.mcp_app();
     match app.delete(&service_id).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(error) => map_store_err(error),
@@ -90,7 +89,7 @@ pub async fn get_mcp_service_tools(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let app = McpApplication::new(state.runtime.clone(), state.config_store.clone());
+    let app = state.mcp_app();
     let tools = app.tools(&service_id);
     (StatusCode::OK, Json(ApiResponse::success(tools))).into_response()
 }

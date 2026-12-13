@@ -11,7 +11,6 @@ use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode}
 use serde::{Deserialize, Serialize};
 
 use super::common::*;
-use crate::application::UserApplication;
 use crate::models::{LoginRequest, LoginResponse, SetupRequest, UserInfo};
 use crate::service::{ApiResponse, AppState};
 use galax_model::UserRole;
@@ -190,7 +189,7 @@ pub async fn setup_init_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<SetupRequest>,
 ) -> Response {
-    let app = UserApplication::new(state.config_store.clone());
+    let app = state.user_app();
     match app.list().await {
         Ok(users) if !users.is_empty() => {
             return error_response(StatusCode::CONFLICT, 409, "控制台已初始化,请使用登录接口");

@@ -13,13 +13,12 @@ use axum::{
 };
 
 use super::common::*;
-use crate::application::UserApplication;
 use crate::models::{CreateUserRequest, UpdateUserRequest, UserView};
 use crate::service::{ApiResponse, AppState};
 
 /// 列出全部用户，不返回 password_hash。
 pub async fn list_users(State(state): State<Arc<AppState>>) -> Response {
-    let app = UserApplication::new(state.config_store.clone());
+    let app = state.user_app();
     match app.list().await {
         Ok(users) => {
             let views: Vec<UserView> = users.iter().map(UserView::from_def).collect();
@@ -37,7 +36,7 @@ pub async fn create_user(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CreateUserRequest>,
 ) -> Response {
-    let app = UserApplication::new(state.config_store.clone());
+    let app = state.user_app();
     match app
         .create(payload.username, payload.role, payload.password)
         .await
@@ -53,7 +52,7 @@ pub async fn update_user(
     Path(username): Path<String>,
     Json(payload): Json<UpdateUserRequest>,
 ) -> Response {
-    let app = UserApplication::new(state.config_store.clone());
+    let app = state.user_app();
     match app.update(&username, payload.password, payload.role).await {
         Ok(()) => Json(ApiResponse::success(())).into_response(),
         Err(error) => map_store_err(error),
@@ -69,7 +68,7 @@ pub async fn delete_user(
     if current.username.eq_ignore_ascii_case(&username) {
         return error_response(StatusCode::CONFLICT, 409, "不能删除当前登录的用户");
     }
-    let app = UserApplication::new(state.config_store.clone());
+    let app = state.user_app();
     match app.delete(&username).await {
         Ok(()) => Json(ApiResponse::success(())).into_response(),
         Err(error) => map_store_err(error),

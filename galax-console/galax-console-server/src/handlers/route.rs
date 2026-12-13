@@ -7,7 +7,6 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::application::RouteApplication;
 use crate::models::{
     FrontendRoute, PluginConfigPayload, frontend_to_route_def, route_def_to_frontend,
 };
@@ -15,7 +14,7 @@ use crate::service::{ApiResponse, AppState};
 
 // 获取路由列表
 pub async fn get_routes(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let app = RouteApplication::new(state.config_store.clone());
+    let app = state.route_app();
     let routes = match app.list().await {
         Ok(routes) => routes,
         Err(error) => {
@@ -40,7 +39,7 @@ pub async fn create_route(
         }
     };
 
-    let app = RouteApplication::new(state.config_store.clone());
+    let app = state.route_app();
     match app.create(route_def).await {
         Ok(()) => (StatusCode::CREATED, Json(ApiResponse::success(()))).into_response(),
         Err(e) => map_store_err(e),
@@ -69,7 +68,7 @@ pub async fn update_route(
         }
     };
 
-    let app = RouteApplication::new(state.config_store.clone());
+    let app = state.route_app();
     match app.update(&route_id, route_def).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(e) => map_store_err(e),
@@ -81,7 +80,7 @@ pub async fn delete_route(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let app = RouteApplication::new(state.config_store.clone());
+    let app = state.route_app();
     match app.delete(&route_id).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(e) => map_store_err(e),
@@ -93,7 +92,7 @@ pub async fn get_route_plugins(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let app = RouteApplication::new(state.config_store.clone());
+    let app = state.route_app();
     let existing_plugins = match app.plugins(&route_id).await {
         Ok(plugins) => plugins,
         Err(StoreError::NotFound(_)) => Vec::new(),
@@ -120,7 +119,7 @@ pub async fn update_route_plugin(
         args,
         order: payload.priority.unwrap_or(0),
     });
-    let app = RouteApplication::new(state.config_store.clone());
+    let app = state.route_app();
     match app.update_plugin(&route_id, &plugin_name, plugin).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(e) => map_store_err(e),

@@ -7,13 +7,12 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::application::DomainApplication;
 use crate::models::DomainPayload;
 use crate::service::{ApiResponse, AppState};
 
 /// 获取域名与 HTTPS 模式配置。
 pub async fn get_domains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let app = DomainApplication::new(state.config_store.clone());
+    let app = state.domain_app();
     match app.list().await {
         Ok(list) => Json(ApiResponse::success(list)).into_response(),
         Err(error) => {
@@ -48,7 +47,7 @@ pub async fn create_domain(
         certificate_id: payload.cert_identifier.filter(|value| !value.is_empty()),
         https_mode,
     };
-    let app = DomainApplication::new(state.config_store.clone());
+    let app = state.domain_app();
     match app.save(domain).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(error) => map_store_err(error),
@@ -60,7 +59,7 @@ pub async fn delete_domain(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> impl IntoResponse {
-    let app = DomainApplication::new(state.config_store.clone());
+    let app = state.domain_app();
     match app.delete(&name).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(error) => map_store_err(error),

@@ -7,13 +7,13 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::application::{ServiceApplication, ServiceSummary};
+use crate::application::ServiceSummary;
 use crate::models::ServiceConfigPayload;
 use crate::service::{ApiResponse, AppState};
 
 /// 获取服务列表与服务实例健康状态。
 pub async fn get_services(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let app = ServiceApplication::new(state.runtime.clone(), state.config_store.clone());
+    let app = state.service_app();
     match app.list().await {
         Ok(services) => Json(ApiResponse::success(services)).into_response(),
         Err(error) => {
@@ -43,7 +43,7 @@ pub async fn update_service_config(
         timeout: payload.timeout,
     };
 
-    let app = ServiceApplication::new(state.runtime.clone(), state.config_store.clone());
+    let app = state.service_app();
     match app.update(&service_name, service).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(error) => map_store_err(error),

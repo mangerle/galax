@@ -7,13 +7,12 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::application::CertificateApplication;
 use crate::models::CertificatePayload;
 use crate::service::{ApiResponse, AppState};
 
 /// 获取 TLS 证书列表，私钥不回显。
 pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let app = CertificateApplication::new(state.config_store.clone());
+    let app = state.certificate_app();
     match app.list().await {
         Ok(list) => Json(ApiResponse::success(list)).into_response(),
         Err(error) => {
@@ -28,7 +27,7 @@ pub async fn create_tls_certificate(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CertificatePayload>,
 ) -> impl IntoResponse {
-    let app = CertificateApplication::new(state.config_store.clone());
+    let app = state.certificate_app();
     match app.save(payload.name, payload.cert, payload.key).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(error) => map_store_err(error),
@@ -40,7 +39,7 @@ pub async fn delete_tls_certificate(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let app = CertificateApplication::new(state.config_store.clone());
+    let app = state.certificate_app();
     match app.delete(&id).await {
         Ok(()) => (StatusCode::OK, Json(ApiResponse::success(()))).into_response(),
         Err(error) => map_store_err(error),

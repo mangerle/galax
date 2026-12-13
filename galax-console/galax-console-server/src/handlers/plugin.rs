@@ -7,12 +7,11 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::application::GlobalPluginApplication;
 use crate::models::PluginConfigPayload;
 use crate::service::{ApiResponse, AppState};
 
 pub async fn get_global_plugins(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let app = GlobalPluginApplication::new(state.config_store.clone());
+    let app = state.global_plugin_app();
     let configured_plugins = match app.list().await {
         Ok(plugins) => plugins,
         Err(error) => {
@@ -30,7 +29,7 @@ pub async fn update_global_plugin(
     AxumPath(plugin_name): AxumPath<String>,
     Json(payload): Json<PluginConfigPayload>,
 ) -> impl IntoResponse {
-    let app = GlobalPluginApplication::new(state.config_store.clone());
+    let app = state.global_plugin_app();
     let result = if payload.enabled {
         let args = match parse_plugin_yaml_args(&payload.config_yaml) {
             Ok(v) => v,
