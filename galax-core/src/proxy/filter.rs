@@ -123,7 +123,7 @@ impl ProxyEngine {
                 Some("ControlPlane"),
                 Some(Cow::Owned(reason.to_string())),
             );
-            respond_short_circuit(session, 503, &body, None).await?;
+            respond_short_circuit(session, 503, body, None).await?;
             record_short_circuit(ctx, session, "ControlPlane", 503);
             return Ok(true);
         }
@@ -168,8 +168,9 @@ impl ProxyEngine {
             }
         }
 
-        // 作用域内快照加载并匹配路由（单次查表直接拿到 Route + CompiledPluginPipeline + PrecomputedPeerPolicy）
-        let matched_entry = {
+        // 作用域内快照加载并匹配路由（单次查表直接拿到 Route + CompiledPluginPipeline + PrecomputedPeerPolicy）；
+        // 若命中 MCP 执行器，顺带在同一代际快照下完成端点预匹配，消除进入控制面后的二次快照读取与代际撕裂窗口。
+        let (matched_entry, mcp_dispatch) = {
             let state = self.state.load();
             let req_header = session.req_header();
             let path = req_header.uri.path();
@@ -209,14 +210,22 @@ impl ProxyEngine {
             );
 
             if let Some(entry) = match_result {
-                Some(entry.clone())
+                let mcp_hint = if matches!(entry.data.executor, crate::engine::RouteExecutor::Mcp) {
+                    Some((state.mcp.clone(), state.mcp.match_endpoint(path)))
+                } else {
+                    None
+                };
+                (Some(entry.clone()), mcp_hint)
             } else if !state.dynamic_routes.is_empty()
                 && let Some(first_seg) = path.split('/').find(|s| !s.is_empty())
                 && let Some(dyn_entry) = state.dynamic_routes.get(first_seg)
             {
-                Some(dyn_entry.clone())
+                (Some(dyn_entry.clone()), None)
             } else {
-                handler::match_mcp_fallback_route(&state, path)
+                match handler::match_mcp_fallback_route(&state, path) {
+                    Some((entry, endpoint)) => (Some(entry), Some((state.mcp.clone(), endpoint))),
+                    None => (None, None),
+                }
             }
         };
 
@@ -236,11 +245,14 @@ impl ProxyEngine {
                     "Not Found",
                     &format!("请求匹配失败 path: {}", path),
                 );
-                respond_short_circuit(session, 404, &err_json, None).await?;
+                respond_short_circuit(session, 404, err_json, None).await?;
                 record_short_circuit(ctx, session, "Router", 404);
                 return Ok(true);
             }
         };
+        if let Some((mcp_snapshot, endpoint)) = mcp_dispatch {
+            ctx.set_mcp_dispatch(mcp_snapshot, endpoint);
+        }
         let route = &entry.route;
         ctx.plugin.is_websocket = route.target.is_ws();
         if !entry.data.plugins.all.is_empty() {
@@ -253,26 +265,31 @@ impl ProxyEngine {
             route.id, route.uri
         );
 
-        // 仅当路由声明了 strip_prefix/strip_index 时才克隆 URI 做改写;
-        // 未声明的纯转发路由(绝大多数)零克隆。
+        // 仅当路由声明了 strip_prefix/strip_index 时才扫描路径做改写；
+        // 且仅当流水线确实包含依赖 original_path 的插件（如 ApiSignature）时才快照原始路径，避免无谓堆分配。
         if route.strip_prefix.is_some() || route.strip_index.is_some() {
-            // 改写前快照原始路径:签名类插件须基于客户端实际发送的路径验签,
-            // 否则 strip 路由上签名必验失败(见 ProxyCtx::original_path)。
-            ctx.plugin.original_path = Some(session.req_header().uri.path().to_string());
-            let uri = session.req_header().uri.clone();
-            if let Some(new_path) = rewrite_path(uri.path(), route.strip_prefix, route.strip_index)
-            {
-                let mut parts = uri.into_parts();
-                let new_pq_str =
+            let need_original_path = entry.data.plugins.needs_original_path;
+            let raw_path = session.req_header().uri.path();
+            if need_original_path {
+                ctx.plugin.original_path = Some(raw_path.to_string());
+            }
+            if let Some(new_path) = rewrite_path(raw_path, route.strip_prefix, route.strip_index) {
+                let new_path = new_path.into_owned();
+                let mut parts = session.req_header().uri.clone().into_parts();
+                let pq: http::uri::PathAndQuery =
                     if let Some(query) = parts.path_and_query.as_ref().and_then(|pq| pq.query()) {
-                        format!("{}?{}", new_path, query)
+                        let mut pq_buf = String::with_capacity(new_path.len() + 1 + query.len());
+                        pq_buf.push_str(&new_path);
+                        pq_buf.push('?');
+                        pq_buf.push_str(query);
+                        pq_buf.parse()
                     } else {
-                        new_path
-                    };
-                let pq: http::uri::PathAndQuery = new_pq_str.parse().map_err(|e| {
-                    error!("解析内置改写后的 PathAndQuery 失败: {:?}", e);
-                    pingora::Error::new_str("UriParseError")
-                })?;
+                        new_path.parse()
+                    }
+                    .map_err(|e| {
+                        error!("解析内置改写后的 PathAndQuery 失败: {:?}", e);
+                        pingora::Error::new_str("UriParseError")
+                    })?;
                 parts.path_and_query = Some(pq);
                 let new_uri = http::Uri::from_parts(parts).map_err(|e| {
                     error!("重组内置改写后的 URI 失败: {:?}", e);
@@ -316,7 +333,7 @@ impl ProxyEngine {
             Some("Router"),
             Some(Cow::Borrowed("请求 URI 路径非法或无法规范化")),
         );
-        respond_short_circuit(session, 400, &err, None).await?;
+        respond_short_circuit(session, 400, err, None).await?;
         record_short_circuit(ctx, session, "Router", 400);
         Ok(true)
     }
@@ -391,7 +408,7 @@ impl ProxyEngine {
         respond_short_circuit(
             session,
             short_circuit.status,
-            &short_circuit.body,
+            short_circuit.body,
             headers.as_deref(),
         )
         .await?;
@@ -427,7 +444,7 @@ impl ProxyEngine {
         let error_body =
             GatewayErrorResponse::new_json(None, "Internal Server Error", "网关内部插件执行失败");
         let headers = ctx.route_executor().decorate_short_circuit_headers(None);
-        respond_short_circuit(session, 500, &error_body, headers.as_deref()).await?;
+        respond_short_circuit(session, 500, error_body, headers.as_deref()).await?;
         record_short_circuit(ctx, session, plugin.name(), 500);
         Ok(true)
     }

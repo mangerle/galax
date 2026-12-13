@@ -6,7 +6,7 @@ use crate::node::LbNode;
 use crate::rng;
 
 mod filter;
-mod selector;
+pub(crate) mod selector;
 
 use filter::{
     IndexFilter, choose_consistent_hash, choose_least_connections_by_filter, choose_p2c_by_filter,

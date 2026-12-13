@@ -1,13 +1,13 @@
 use std::net::{Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use tokio::sync::Notify;
 
+use galax_lb::ShardedCursor;
 use galax_model::UpstreamProtocol;
 
 use super::proxy_err;
@@ -21,14 +21,13 @@ pub(crate) struct DnsCacheEntry {
     pub expires_at: Instant,
 }
 
-/// 多 A 记录轮换:固定取第一个 IP 时,某个 IP 挂掉后该路由持续失败直到
-/// DNS 记录变化;原子游标取模轮换,失败可迁移。空列表(负缓存)返回 None。
+/// 多 A 记录轮换:复用缓存行隔离的 `ShardedCursor`，消除多核并发转发到多 IP 域名时的缓存行乒乓。
 fn pick_resolved_addr(addrs: &[SocketAddr]) -> Option<SocketAddr> {
-    static DNS_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    static DNS_CURSOR: ShardedCursor = ShardedCursor::new();
     if addrs.is_empty() {
         return None;
     }
-    let idx = DNS_CURSOR.fetch_add(1, Ordering::Relaxed);
+    let idx = DNS_CURSOR.next();
     Some(addrs[idx % addrs.len()])
 }
 

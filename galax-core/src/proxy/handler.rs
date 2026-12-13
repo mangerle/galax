@@ -59,7 +59,9 @@ impl RouteExecutor {
     ) -> pingora::Result<bool> {
         match self {
             Self::Http => Ok(false),
-            Self::Mcp => McpProtocolAdapter::handle_mcp_request(engine, session, ctx).await,
+            Self::Mcp => {
+                mcp::control::McpControlPlane::handle_mcp_request(engine, session, ctx).await
+            }
         }
     }
 
@@ -86,7 +88,9 @@ impl RouteExecutor {
         match self {
             Self::Http => Self::http_request_body_filter(session, body, end_of_stream, ctx).await,
             Self::Mcp => {
-                McpProtocolAdapter::on_request_body_filter(ctx, body);
+                if let Some(state) = mcp::get_mcp_state(ctx) {
+                    mcp::data::McpDataPlane::handle_request_body_filter(state, body);
+                }
                 Ok(())
             }
         }
@@ -100,8 +104,10 @@ impl RouteExecutor {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
-        if matches!(self, Self::Mcp) {
-            McpProtocolAdapter::on_upstream_request_filter(ctx, upstream_request);
+        if matches!(self, Self::Mcp)
+            && let Some(state) = mcp::get_mcp_state(ctx)
+        {
+            mcp::data::McpDataPlane::handle_upstream_request_filter(state, upstream_request);
         }
         Ok(())
     }
@@ -171,7 +177,7 @@ impl RouteExecutor {
                         "Gateway Error",
                         info.err_msg,
                     );
-                    respond_short_circuit(session, info.status_code, &err_body, None).await?;
+                    respond_short_circuit(session, info.status_code, err_body, None).await?;
                 }
                 Ok(())
             }
@@ -191,7 +197,7 @@ impl RouteExecutor {
                         "Gateway Error",
                         info.err_msg,
                     );
-                    respond_short_circuit(session, info.status_code, &err_body, None).await?;
+                    respond_short_circuit(session, info.status_code, err_body, None).await?;
                 }
                 Ok(())
             }
@@ -306,7 +312,7 @@ impl RouteExecutor {
         respond_short_circuit(
             session,
             short_circuit.status,
-            &short_circuit.body,
+            short_circuit.body,
             short_circuit.headers.as_deref(),
         )
         .await?;
@@ -359,7 +365,7 @@ impl RouteExecutor {
             "Internal Server Error",
             "网关内部插件请求体处理失败",
         );
-        respond_short_circuit(session, 500, &error_body, None).await?;
+        respond_short_circuit(session, 500, error_body, None).await?;
         record_short_circuit(ctx, session, plugin.name(), 500);
         *body = None;
         Err(pingora::Error::new(pingora::ErrorType::ReadError))
@@ -417,24 +423,25 @@ impl RouteExecutor {
     }
 }
 
-/// 当常规路由未命中且存在 MCP 端点匹配时，回退至内置 MCP 聚合路由。
+/// 当常规路由未命中且存在 MCP 端点匹配时，回退至内置 MCP 聚合路由并附带预匹配端点结果。
 pub(crate) fn match_mcp_fallback_route(
     state: &GatewayGeneration,
     req_path: &str,
-) -> Option<std::sync::Arc<RouteEntry<CompiledRoute>>> {
+) -> Option<(
+    std::sync::Arc<RouteEntry<CompiledRoute>>,
+    galax_mcp::EndpointMatch,
+)> {
     if state.mcp.registry().is_empty() {
         return None;
     }
-    let matched = !matches!(
-        state.mcp.match_endpoint(req_path),
-        galax_mcp::EndpointMatch::NoMatch
-    );
-    if !matched {
+    let endpoint = state.mcp.match_endpoint(req_path);
+    if matches!(endpoint, galax_mcp::EndpointMatch::NoMatch) {
         return None;
     }
-    state
+    let entry = state
         .route_registry
         .entries()
         .get(crate::engine::MCP_ROUTE_ID)
-        .cloned()
+        .cloned()?;
+    Some((entry, endpoint))
 }

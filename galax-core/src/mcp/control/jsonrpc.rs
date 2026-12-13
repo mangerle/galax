@@ -51,7 +51,7 @@ impl McpControlPlane {
                     "Not Acceptable",
                     "Accept 头必须包含 application/json 或 text/event-stream",
                 );
-                return respond_mcp_short_circuit(session, ctx, 406, &err, None).await;
+                return respond_mcp_short_circuit(session, ctx, 406, err, None).await;
             }
         }
 
@@ -149,8 +149,8 @@ impl McpControlPlane {
         payload: &T,
         status: u16,
     ) -> Result<bool> {
-        let body = serde_json::to_string(payload).unwrap_or_default();
-        respond_mcp_short_circuit(session, ctx, status, &body, None).await
+        let body = serde_json::to_vec(payload).unwrap_or_default();
+        respond_mcp_short_circuit(session, ctx, status, body, None).await
     }
 
     /// 经 SSE 通道推送 payload 并短路 202(SSE 用)。
@@ -166,7 +166,7 @@ impl McpControlPlane {
             // 必须累计指标供告警,不能只靠日志。
             ctx.metrics.mcp_sse_dropped.inc();
         }
-        respond_mcp_short_circuit(session, ctx, 202, "", None).await
+        respond_mcp_short_circuit(session, ctx, 202, bytes::Bytes::new(), None).await
     }
 
     /// 通知类请求短路 202(两种传输共用)。
@@ -174,7 +174,7 @@ impl McpControlPlane {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> Result<bool> {
-        respond_mcp_short_circuit(session, ctx, 202, "", None).await
+        respond_mcp_short_circuit(session, ctx, 202, bytes::Bytes::new(), None).await
     }
 
     /// 将 tools/call 分发产出的改写结果写回请求行并挂载协议状态,返回 Forward(不短路)。
@@ -189,9 +189,11 @@ impl McpControlPlane {
         if let Some(m) = &state.rewritten_method {
             session.req_header_mut().set_method(m.clone());
         }
-        if let Some(u) = &state.rewritten_uri
-            && let Ok(uri) = u.parse::<http::Uri>()
-        {
+        if let Some(u) = &state.rewritten_uri {
+            let uri: http::Uri = u.parse().map_err(|error| {
+                log::error!("MCP 改写目标 URI [{}] 解析失败: {:?}", u, error);
+                pingora::Error::new_str("InvalidRewrittenUri")
+            })?;
             session.req_header_mut().set_uri(uri);
         }
         ctx.set_mcp_ctx(state);
@@ -234,11 +236,11 @@ impl McpControlPlane {
                     // 必须累计指标供告警(与 respond_sse 同口径)。
                     ctx.metrics.mcp_sse_dropped.inc();
                 }
-                respond_mcp_short_circuit(session, ctx, 202, "", None).await
+                respond_mcp_short_circuit(session, ctx, 202, bytes::Bytes::new(), None).await
             }
             None => {
-                let body = serde_json::to_string(&err_resp).unwrap_or_default();
-                respond_mcp_short_circuit(session, ctx, 413, &body, None).await
+                let body = serde_json::to_vec(&err_resp).unwrap_or_default();
+                respond_mcp_short_circuit(session, ctx, 413, body, None).await
             }
         }
     }
@@ -253,9 +255,9 @@ impl McpControlPlane {
             galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
             "MCP 请求体超过 10MB 大小上限,触发防 DoS 熔断",
         );
-        let body = serde_json::to_string(&err_resp).unwrap_or_default();
+        let body = serde_json::to_vec(&err_resp).unwrap_or_default();
         // 负载过大是 413 Payload Too Large 而非 400:HTTP 语义与 MCP 客户端识别都更准确。
-        respond_mcp_short_circuit(session, ctx, 413, &body, None).await?;
+        respond_mcp_short_circuit(session, ctx, 413, body, None).await?;
         Ok(())
     }
 
@@ -266,8 +268,8 @@ impl McpControlPlane {
             galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
             "MCP 请求内存预算已耗尽，请稍后重试",
         );
-        let body = serde_json::to_string(&err_resp).unwrap_or_default();
-        respond_mcp_short_circuit(session, ctx, 503, &body, None).await?;
+        let body = serde_json::to_vec(&err_resp).unwrap_or_default();
+        respond_mcp_short_circuit(session, ctx, 503, body, None).await?;
         Ok(())
     }
 
@@ -324,8 +326,8 @@ impl McpControlPlane {
                 galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
                 "MCP 请求体不能为空",
             );
-            let body = serde_json::to_string(&err_resp).unwrap_or_default();
-            respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
+            let body = serde_json::to_vec(&err_resp).unwrap_or_default();
+            respond_mcp_short_circuit(session, ctx, 400, body, None).await?;
             return Ok(None);
         }
 
@@ -337,8 +339,8 @@ impl McpControlPlane {
                 galax_mcp::jsonrpc::error_code::INVALID_REQUEST,
                 "暂不支持批量 JSON-RPC 请求",
             );
-            let body = serde_json::to_string(&err_resp).unwrap_or_default();
-            respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
+            let body = serde_json::to_vec(&err_resp).unwrap_or_default();
+            respond_mcp_short_circuit(session, ctx, 400, body, None).await?;
             return Ok(None);
         }
 
@@ -368,8 +370,8 @@ impl McpControlPlane {
                         galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
                         "MCP 请求解析任务异常退出",
                     );
-                    let body = serde_json::to_string(&err_resp).unwrap_or_default();
-                    respond_mcp_short_circuit(session, ctx, 500, &body, None).await?;
+                    let body = serde_json::to_vec(&err_resp).unwrap_or_default();
+                    respond_mcp_short_circuit(session, ctx, 500, body, None).await?;
                     return Ok(None);
                 }
             }
@@ -392,8 +394,8 @@ impl McpControlPlane {
                     ),
                 };
                 let err_resp = galax_mcp::JsonRpcError::new(None, code, format!("{desc}: {e}"));
-                let body = serde_json::to_string(&err_resp).unwrap_or_default();
-                respond_mcp_short_circuit(session, ctx, 400, &body, None).await?;
+                let body = serde_json::to_vec(&err_resp).unwrap_or_default();
+                respond_mcp_short_circuit(session, ctx, 400, body, None).await?;
                 return Ok(None);
             }
         };

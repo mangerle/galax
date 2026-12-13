@@ -31,7 +31,7 @@ const KNOWN_JSONRPC_METHODS: &[&str] = &[
     "resources/unsubscribe",
     "prompts/list",
     "prompts/get",
-    "completions/complete",
+    "completion/complete",
     "logging/setLevel",
 ];
 
@@ -116,7 +116,7 @@ pub(super) async fn respond_mcp_short_circuit(
     session: &mut Session,
     ctx: &mut ProxyCtx,
     status: u16,
-    body: &str,
+    body: impl Into<bytes::Bytes>,
     headers: Option<ShortCircuitHeaders>,
 ) -> Result<bool> {
     let headers = mcp_cors_headers(headers.as_deref());
@@ -144,7 +144,7 @@ pub(super) async fn respond_session_limit(
         galax_mcp::MAX_SSE_SESSIONS
     );
     let err = crate::GatewayErrorResponse::new_json(None, "Service Unavailable", &msg);
-    respond_mcp_short_circuit(session, ctx, 503, &err, None).await
+    respond_mcp_short_circuit(session, ctx, 503, err, None).await
 }
 
 pub struct McpControlPlane;
@@ -156,17 +156,18 @@ impl McpControlPlane {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> Result<bool> {
-        // 单次快照：注册表、自定义路径、前缀与 SSE 模式全部来自同一个不可变 MCP 快照。
-        let mcp = gateway.state.load().mcp.clone();
-        let mcp_registry = mcp.registry().clone();
-        let prefix = mcp.path_prefix().to_string();
-        let mode = mcp.sse_endpoint_mode();
+        // 优先消费路由阶段同代际快照预匹配的端点与快照句柄；若绕过路由阶段直接进入
+        // （例如单元测试），则按需执行单次加载并匹配，保证始终来自同一个不可变快照。
+        let (mcp, endpoint) = match ctx.take_mcp_dispatch() {
+            Some(cached) => cached,
+            None => {
+                let mcp = gateway.state.load().mcp.clone();
+                let endpoint = mcp.match_endpoint(session.req_header().uri.path());
+                (mcp, endpoint)
+            }
+        };
+        let mcp_registry = mcp.registry();
         let session_registry = gateway.session_registry();
-
-        let path = session.req_header().uri.path().to_string();
-        let method = session.req_header().method.clone();
-
-        let endpoint = mcp.match_endpoint(&path);
 
         let service_name = match &endpoint {
             galax_mcp::EndpointMatch::StreamableHttp { service_name }
@@ -175,7 +176,7 @@ impl McpControlPlane {
             galax_mcp::EndpointMatch::NoMatch => {
                 let err =
                     crate::GatewayErrorResponse::new_json(None, "Not Found", "MCP 端点不匹配");
-                return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
+                return respond_mcp_short_circuit(session, ctx, 404, err, None).await;
             }
         };
 
@@ -191,16 +192,17 @@ impl McpControlPlane {
                 "Not Found",
                 &format!("MCP 服务不存在或已禁用: {name}"),
             );
-            return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
+            return respond_mcp_short_circuit(session, ctx, 404, err, None).await;
         }
 
+        let method = session.req_header().method.clone();
         match (method, &endpoint) {
             (http::Method::POST, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
                 Self::handle_streamable_post(
                     gateway,
                     session,
                     ctx,
-                    &mcp_registry,
+                    mcp_registry,
                     service_name,
                     mcp.clone(),
                 )
@@ -211,8 +213,8 @@ impl McpControlPlane {
                     session,
                     ctx,
                     &session_registry,
-                    &prefix,
-                    mode,
+                    mcp.path_prefix(),
+                    mcp.sse_endpoint_mode(),
                     service_name,
                     gateway.shutdown_token(),
                 )
@@ -224,7 +226,7 @@ impl McpControlPlane {
                     gateway,
                     session,
                     ctx,
-                    &mcp_registry,
+                    mcp_registry,
                     &session_registry,
                     service_name,
                     mcp.clone(),
@@ -254,7 +256,8 @@ impl McpControlPlane {
                         .into()
                     })
                     .clone();
-                respond_mcp_short_circuit(session, ctx, 200, "", Some(headers)).await
+                respond_mcp_short_circuit(session, ctx, 200, bytes::Bytes::new(), Some(headers))
+                    .await
             }
             (http::Method::GET, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
                 // 按设计文档 §3.13: Streamable HTTP GET 端点返回 405 Method Not Allowed
@@ -269,7 +272,7 @@ impl McpControlPlane {
                     .clone();
                 // 与其他短路分支一致:标记 short_circuited,使 handle_logging 不再按
                 // 上游状态记录该请求(否则指标中该 405 请求状态记为 0)。
-                respond_mcp_short_circuit(session, ctx, 405, &err, Some(headers)).await
+                respond_mcp_short_circuit(session, ctx, 405, err, Some(headers)).await
             }
             _ => {
                 let err = crate::GatewayErrorResponse::new_json(
@@ -277,7 +280,7 @@ impl McpControlPlane {
                     "Method Not Allowed",
                     "该 MCP 端点不支持此 HTTP 方法",
                 );
-                respond_mcp_short_circuit(session, ctx, 405, &err, None).await
+                respond_mcp_short_circuit(session, ctx, 405, err, None).await
             }
         }
     }

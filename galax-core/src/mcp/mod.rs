@@ -27,15 +27,6 @@ pub fn get_mcp_state(ctx: &mut ProxyCtx) -> Option<&mut McpCtx> {
 pub struct McpProtocolAdapter;
 
 impl McpProtocolAdapter {
-    /// 执行 MCP 请求的分流、控制面短路与数据面改写。
-    pub async fn handle_mcp_request(
-        gateway: &crate::ProxyEngine,
-        session: &mut Session,
-        ctx: &mut ProxyCtx,
-    ) -> Result<bool> {
-        control::McpControlPlane::handle_mcp_request(gateway, session, ctx).await
-    }
-
     /// MCP 数据面 `upstream_peer` 分派：若当前请求处于 MCP 状态，按其 `upstream_service`
     /// 解析协议/TLS 并挑选负载均衡节点构建 [`HttpPeer`]。
     pub async fn on_upstream_peer(
@@ -93,23 +84,6 @@ impl McpProtocolAdapter {
         let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
         gateway.apply_mcp_peer_options(&mut peer, protocol, upstream_config.timeout.as_ref());
         Some(Ok(Box::new(peer)))
-    }
-
-    /// 对 `ProxyCtx` 触发 MCP 上游请求头过滤。
-    pub fn on_upstream_request_filter(
-        ctx: &mut ProxyCtx,
-        upstream_request: &mut pingora::http::RequestHeader,
-    ) {
-        if let Some(state) = get_mcp_state(ctx) {
-            data::McpDataPlane::handle_upstream_request_filter(state, upstream_request);
-        }
-    }
-
-    /// 对 `ProxyCtx` 触发 MCP 请求体替换。
-    pub fn on_request_body_filter(ctx: &mut ProxyCtx, body: &mut Option<Bytes>) {
-        if let Some(state) = get_mcp_state(ctx) {
-            data::McpDataPlane::handle_request_body_filter(state, body);
-        }
     }
 
     /// 对 `ProxyCtx` 触发 MCP 响应头过滤与 Content-Type 记录。
@@ -222,7 +196,7 @@ impl McpProtocolAdapter {
                 state.request_id
             );
             let headers = control::mcp_cors_headers(None);
-            respond_short_circuit(session, 202, "", Some(&headers)).await?;
+            respond_short_circuit(session, 202, Bytes::new(), Some(&headers)).await?;
             return Ok(true);
         }
 
@@ -238,11 +212,11 @@ impl McpProtocolAdapter {
                 gateway.resources.metrics.mcp_sse_dropped.inc();
             }
             let headers = control::mcp_cors_headers(None);
-            respond_short_circuit(session, 202, "", Some(&headers)).await?;
+            respond_short_circuit(session, 202, Bytes::new(), Some(&headers)).await?;
         } else {
-            let err_body = serde_json::to_string(&err).unwrap_or_default();
+            let err_body = serde_json::to_vec(&err).unwrap_or_default();
             let headers = control::mcp_cors_headers(None);
-            respond_short_circuit(session, 200, &err_body, Some(&headers)).await?;
+            respond_short_circuit(session, 200, err_body, Some(&headers)).await?;
         }
         Ok(true)
     }

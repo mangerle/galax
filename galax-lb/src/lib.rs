@@ -8,6 +8,7 @@ mod rng;
 pub mod service_lb;
 
 pub use compiled::CompiledBackendSet;
+pub use compiled::selector::ShardedCursor;
 pub use error::{LoadBalancerRegistryError, LoadBalancerRegistryResult};
 pub use galax_model::LbPolicy;
 pub use metrics::LoadBalancerMetrics;

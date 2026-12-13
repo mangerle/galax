@@ -17,9 +17,15 @@ const CURSOR_SHARDS: usize = 16;
 #[repr(align(64))]
 struct PaddedCursor(AtomicUsize);
 
+impl PaddedCursor {
+    const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+}
+
 impl Default for PaddedCursor {
     fn default() -> Self {
-        Self(AtomicUsize::new(0))
+        Self::new()
     }
 }
 
@@ -29,15 +35,23 @@ pub struct ShardedCursor {
     shards: [PaddedCursor; CURSOR_SHARDS],
 }
 
+impl Default for ShardedCursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ShardedCursor {
-    fn new() -> Self {
+    /// 创建一个零初始化的分片游标（支持 `static` 常量上下文）。
+    pub const fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| PaddedCursor::default()),
+            shards: [const { PaddedCursor::new() }; CURSOR_SHARDS],
         }
     }
 
+    /// 返回当前线程绑定分片的单调递增值，避免多核缓存行乒乓。
     #[inline]
-    pub(super) fn next(&self) -> usize {
+    pub fn next(&self) -> usize {
         static NEXT_THREAD_SLOT: AtomicUsize = AtomicUsize::new(0);
         thread_local! {
             static THREAD_SLOT: Cell<Option<usize>> = const { Cell::new(None) };

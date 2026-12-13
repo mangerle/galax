@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use galax_lb::InFlightGuard;
+use galax_mcp::{EndpointMatch, McpGatewaySnapshot};
 use galax_model::ServiceInstance;
 use galax_plugin::{CompiledPluginPipeline, PluginCtx};
 use galax_router::{Route, RouteEntry};
@@ -17,6 +18,8 @@ pub struct ColdCtx {
     pub failed_instances: Vec<String>,
     /// MCP 控制面/数据面请求状态
     pub mcp_ctx: Option<McpCtx>,
+    /// 路由阶段同代际快照预匹配的 MCP 端点与快照句柄，避免进入控制面后二次加载/重匹配。
+    pub mcp_dispatch: Option<(Arc<McpGatewaySnapshot>, EndpointMatch)>,
 }
 
 /// 网关核心数据面代理上下文（实现 Pingora `ProxyHttp::CTX`）。
@@ -126,6 +129,14 @@ impl ProxyCtx {
 
     pub fn set_mcp_ctx(&mut self, state: McpCtx) {
         self.cold.get_or_insert_with(Default::default).mcp_ctx = Some(state);
+    }
+
+    pub fn set_mcp_dispatch(&mut self, snapshot: Arc<McpGatewaySnapshot>, endpoint: EndpointMatch) {
+        self.cold.get_or_insert_with(Default::default).mcp_dispatch = Some((snapshot, endpoint));
+    }
+
+    pub fn take_mcp_dispatch(&mut self) -> Option<(Arc<McpGatewaySnapshot>, EndpointMatch)> {
+        self.cold.as_deref_mut().and_then(|c| c.mcp_dispatch.take())
     }
 
     /// 绑定当前请求选中的目标物理实例与可选在途连接守卫。

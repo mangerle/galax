@@ -172,7 +172,7 @@ impl McpControlPlane {
                     "Bad Request",
                     "SSE POST 请求缺少 ?session_id= 参数",
                 );
-                return respond_mcp_short_circuit(session, ctx, 400, &err, None).await;
+                return respond_mcp_short_circuit(session, ctx, 400, err, None).await;
             }
         };
 
@@ -182,7 +182,7 @@ impl McpControlPlane {
                 "NotFound",
                 &format!("SSE 会话不存在或已断开: {sid}"),
             );
-            return respond_mcp_short_circuit(session, ctx, 404, &err, None).await;
+            return respond_mcp_short_circuit(session, ctx, 404, err, None).await;
         }
 
         Self::dispatch_and_respond_post(super::jsonrpc::McpPostDispatch {

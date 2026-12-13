@@ -465,6 +465,8 @@ pub struct CompiledPluginPipeline {
     pub on_proxy_error_filters: Arc<[SlottedPlugin]>,
     /// `logging` 阶段切片（洋葱逆序）
     pub logging_filters: Arc<[SlottedPlugin]>,
+    /// 当前流水线是否包含依赖 `PluginCtx::original_path` 的插件（避免无谓字符串分配）
+    pub needs_original_path: bool,
 }
 
 impl CompiledPluginPipeline {
@@ -496,6 +498,7 @@ impl CompiledPluginPipeline {
                 .into()
         };
 
+        let needs_original_path = plugins.iter().any(|p| p.name() == "ApiSignature");
         let plugin_names_header: Arc<str> = plugins
             .iter()
             .map(|p| p.name())
@@ -511,6 +514,7 @@ impl CompiledPluginPipeline {
             response_body_filters: reverse_by(PluginPhases::RESPONSE_BODY_FILTER),
             on_proxy_error_filters: reverse_by(PluginPhases::ON_PROXY_ERROR),
             logging_filters: reverse_by(PluginPhases::LOGGING),
+            needs_original_path,
             plugin_names_header,
             all: plugins.into(),
         }
