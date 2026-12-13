@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -11,7 +12,7 @@ use nacos_sdk::api::props::ClientProps;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use super::contracts::ConfigDiffPublisher;
+use super::contracts::{content_fingerprint, notify_external_snapshot};
 use crate::store::{ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
 
 use crate::dynamic::parse_dynamic_config;
@@ -73,14 +74,20 @@ pub struct NacosConfigStore {
     consumer_handle: tokio::task::JoinHandle<()>,
     /// 优雅停机取消令牌
     shutdown_token: CancellationToken,
-    /// 与监听器共享的 diff 基线：首次 `load_config` 成功后若仍为 `None` 则填充，避免首次变更退化为 FullReload
-    publisher: Arc<parking_lot::Mutex<ConfigDiffPublisher>>,
+    /// 最近一次已知内容指纹，写回后同步推进以忽略 Nacos 服务端本地回推
+    last_fingerprint: Arc<parking_lot::Mutex<Option<(usize, u64)>>>,
+}
+
+impl NacosConfigStore {
+    fn stop_consumer(&self) {
+        self.shutdown_token.cancel();
+        self.consumer_handle.abort();
+    }
 }
 
 impl Drop for NacosConfigStore {
     fn drop(&mut self) {
-        self.shutdown_token.cancel();
-        self.consumer_handle.abort();
+        self.stop_consumer();
     }
 }
 
@@ -163,15 +170,14 @@ impl NacosConfigStore {
         // 消费任务在 add_listener **成功之后**再启动:add_listener 失败时
         // 不会残留阻塞在邮箱上的孤儿任务与通道(此前先 spawn 后注册,失败路径泄漏)。
         let shutdown_token = CancellationToken::new();
-        let publisher = Arc::new(parking_lot::Mutex::new(ConfigDiffPublisher::new(
-            event_tx.clone(),
-            None,
-        )));
+        let last_fingerprint = Arc::new(parking_lot::Mutex::new(None));
         let consumer_handle = {
             let handle = tokio::runtime::Handle::current();
             let pending = listener.pending.clone();
             let wake = listener.wake.clone();
-            let publisher = publisher.clone();
+            let event_tx_clone = event_tx.clone();
+            let last_fp = last_fingerprint.clone();
+            let seq = Arc::new(AtomicU64::new(0));
             let consumer_shutdown = shutdown_token.clone();
             handle.spawn(async move {
                 loop {
@@ -189,9 +195,16 @@ impl NacosConfigStore {
                             }
                         }
                     };
-                    let publisher_clone = publisher.clone();
+                    let event_tx_ref = event_tx_clone.clone();
+                    let last_fp_ref = last_fp.clone();
+                    let seq_ref = seq.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        NacosConfigListener::process_content(&publisher_clone, content);
+                        NacosConfigListener::process_content(
+                            &event_tx_ref,
+                            &seq_ref,
+                            &last_fp_ref,
+                            content,
+                        );
                     })
                     .await
                     {
@@ -215,7 +228,7 @@ impl NacosConfigStore {
             event_tx,
             consumer_handle,
             shutdown_token,
-            publisher,
+            last_fingerprint,
         })
     }
 
@@ -263,6 +276,7 @@ impl NacosConfigStore {
 impl NacosConfigStore {
     async fn load_config_inner(&self) -> Result<DynamicConfig> {
         let (content, _) = self.fetch_content_with_md5().await?;
+        let fp = content_fingerprint(&content);
         let data_id = self.data_id.clone();
         let group = self.group.clone();
         let cfg = tokio::task::spawn_blocking(move || {
@@ -271,7 +285,10 @@ impl NacosConfigStore {
         })
         .await
         .context("读取 Nacos 配置解析任务 join 失败")??;
-        self.publisher.lock().seed_if_empty(Arc::new(cfg.clone()));
+        let mut guard = self.last_fingerprint.lock();
+        if guard.is_none() {
+            *guard = Some(fp);
+        }
         Ok(cfg)
     }
 
@@ -290,13 +307,14 @@ impl NacosConfigStore {
         .await
         .context("读取配置任务 join 失败")??;
         modify(&mut config)?;
-        crate::store::validate_dynamic_config(&mut config)?;
         let (config, new_content) = tokio::task::spawn_blocking(move || {
+            crate::store::validate_dynamic_config(&mut config).map_err(anyhow::Error::new)?;
             let content = yaml_serde::to_string(&config).context("序列化配置内容为 YAML 失败")?;
             Ok::<_, anyhow::Error>((config, content))
         })
         .await
-        .context("序列化配置任务 join 失败")??;
+        .context("校验或序列化配置任务 join 失败")??;
+        let next_fp = content_fingerprint(&new_content);
 
         let use_cas = !cas_md5.is_empty();
         let publish_fut = async {
@@ -359,8 +377,9 @@ impl NacosConfigStore {
             self.data_id,
             self.group
         );
-        // 不直接广播原生事件：Nacos 会把发布内容回推给 listener。
-        // CachedConfigStore 会在本调用返回后立即提交写后快照，并用序号对回推事件去重。
+        // 同步推进指纹，屏蔽服务端立即回推同一配置内容引发的重复解析；
+        // CachedConfigStore 会在本调用返回后立即安装最新快照并产出精确变更通知。
+        *self.last_fingerprint.lock() = Some(next_fp);
         Ok(Arc::new(config))
     }
 }
@@ -387,7 +406,7 @@ impl ConfigStore for NacosConfigStore {
     }
 
     fn shutdown(&self) {
-        self.shutdown_token.cancel();
+        self.stop_consumer();
     }
 
     fn notification_carries_snapshot(&self) -> bool {
@@ -434,11 +453,26 @@ impl ConfigChangeListener for NacosConfigListener {
 }
 
 impl NacosConfigListener {
-    /// 串行消费一次推送:解析 → 与基线 diff → 更新基线 → 广播事件。
-    fn process_content(publisher: &parking_lot::Mutex<ConfigDiffPublisher>, content: String) {
+    /// 串行消费一次推送：先校验内容指纹跳过重复/自回推内容，再解析并广播原始快照事件。
+    fn process_content(
+        event_tx: &broadcast::Sender<ConfigNotification>,
+        seq: &AtomicU64,
+        last_fingerprint: &parking_lot::Mutex<Option<(usize, u64)>>,
+        content: String,
+    ) {
+        let next_fp = content_fingerprint(&content);
+        if *last_fingerprint.lock() == Some(next_fp) {
+            return;
+        }
         match parse_dynamic_config(&content) {
-            Ok(new) => publisher.lock().publish(Arc::new(new)),
-            Err(e) => log::error!("Nacos 动态配置热重载解析失败: {:?}", e),
+            Ok(new_cfg) => {
+                *last_fingerprint.lock() = Some(next_fp);
+                notify_external_snapshot(event_tx, seq, Arc::new(new_cfg));
+            }
+            Err(e) => {
+                *last_fingerprint.lock() = Some(next_fp);
+                log::error!("Nacos 动态配置热重载解析失败: {:?}", e);
+            }
         }
     }
 }

@@ -11,8 +11,11 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::hash_map::RandomState;
 use std::future::Future;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -23,7 +26,7 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use super::contracts::ConfigDiffPublisher;
+use super::contracts::notify_external_snapshot;
 use crate::store::{ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
 
 use galax_model::DynamicConfig;
@@ -103,15 +106,23 @@ pub struct MysqlConfigStore {
     shutdown_token: CancellationToken,
     /// `subscribe()` 首轮全量建基线时暂存，供紧随其后的 `load_config()` 复用，避免启动期双倍查库。
     initial_cache: Arc<Mutex<Option<DynamicConfig>>>,
+    /// 后台轮询与本地写入共享的最新已知数据库版本号，避免本地写回后触发自重读与双重解析。
+    last_version: Arc<AtomicI64>,
     poller_started: OnceCell<()>,
 }
 
-impl Drop for MysqlConfigStore {
-    fn drop(&mut self) {
+impl MysqlConfigStore {
+    fn stop_poller(&self) {
         self.shutdown_token.cancel();
         if let Some(handle) = self.poller_task.lock().take() {
             handle.abort();
         }
+    }
+}
+
+impl Drop for MysqlConfigStore {
+    fn drop(&mut self) {
+        self.stop_poller();
     }
 }
 
@@ -163,6 +174,7 @@ impl MysqlConfigStore {
             poller_task: Mutex::new(None),
             shutdown_token: CancellationToken::new(),
             initial_cache: Arc::new(Mutex::new(None)),
+            last_version: Arc::new(AtomicI64::new(-1)),
             poller_started: OnceCell::new(),
         })
     }
@@ -180,7 +192,7 @@ impl MysqlConfigStore {
         Ok(())
     }
 
-    /// 读取当前全局快照（无行返回默认空配置）。
+    /// 读取当前全局快照并在阻塞线程池完成 JSON 解析与全量校验。
     async fn fetch_snapshot(pool: &MySqlPool) -> Result<Option<(i64, DynamicConfig)>> {
         let row: Option<(i64, String)> =
             sqlx::query_as("SELECT version, content FROM config_snapshots WHERE config_key = ?")
@@ -190,7 +202,12 @@ impl MysqlConfigStore {
                 .context("查询 MySQL 配置快照失败")?;
 
         match row {
-            Some((ver, raw)) => Ok(Some((ver, decode_snapshot(&raw)?))),
+            Some((ver, raw)) => {
+                let cfg = tokio::task::spawn_blocking(move || decode_snapshot(&raw))
+                    .await
+                    .context("解析 MySQL 配置快照任务 join 失败")??;
+                Ok(Some((ver, cfg)))
+            }
             None => Ok(None),
         }
     }
@@ -199,28 +216,30 @@ impl MysqlConfigStore {
     async fn ensure_poller_started(&self) {
         self.poller_started
             .get_or_init(|| async move {
-                let initial_state = match with_query_timeout(
+                let initial_ver = match with_query_timeout(
                     "MySQL poller 初始基线",
                     Self::fetch_snapshot(&self.pool),
                 )
                 .await
                 {
                     Ok(Some((ver, cfg))) => {
-                        *self.initial_cache.lock() = Some(cfg.clone());
-                        (ver, Some(Arc::new(cfg)))
+                        *self.initial_cache.lock() = Some(cfg);
+                        ver
                     }
-                    Ok(None) => (0, Some(Arc::new(DynamicConfig::default()))),
+                    Ok(None) => 0,
                     Err(e) => {
                         log::warn!("MySQL poller 初始基线加载失败，首轮变更将全量重载: {:?}", e);
-                        (-1, None)
+                        -1
                     }
                 };
+                self.last_version.fetch_max(initial_ver, Ordering::AcqRel);
 
                 let pool = self.pool.clone();
                 let event_tx = self.event_tx.clone();
                 let token = self.shutdown_token.clone();
+                let last_version = self.last_version.clone();
                 let handle = tokio::spawn(async move {
-                    run_poller_loop(pool, event_tx, token, initial_state).await;
+                    run_poller_loop(pool, event_tx, token, last_version).await;
                 });
                 *self.poller_task.lock() = Some(handle);
             })
@@ -228,20 +247,21 @@ impl MysqlConfigStore {
     }
 }
 
-/// 后台版本号轮询循环：每 ~1s 检查一次 `version`，仅版本推进时拉取完整快照并 diff 广播。
+/// 后台版本号轮询循环：每 ~1s 检查一次 `version`，仅外部版本变化时拉取完整快照并交由上层统一 diff。
 async fn run_poller_loop(
     pool: MySqlPool,
     event_tx: broadcast::Sender<ConfigNotification>,
     shutdown: CancellationToken,
-    initial: (i64, Option<Arc<DynamicConfig>>),
+    last_version: Arc<AtomicI64>,
 ) {
-    let (mut last_version, initial_prev) = initial;
-    let mut publisher = ConfigDiffPublisher::new(event_tx, initial_prev);
-    let mut seq: u64 = 0;
+    let seq = AtomicU64::new(0);
+    let mut jitter_state = RandomState::new().build_hasher().finish().wrapping_add(1);
 
     loop {
-        seq = seq.wrapping_add(1);
-        let jitter = (seq.wrapping_mul(6364136223846793005).wrapping_add(1)) % POLL_JITTER_MAX_MS;
+        jitter_state = jitter_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let jitter = (jitter_state >> 32) % POLL_JITTER_MAX_MS;
         let sleep_dur = Duration::from_millis(POLL_INTERVAL_MS + jitter);
 
         tokio::select! {
@@ -274,7 +294,7 @@ async fn run_poller_loop(
             }
         };
 
-        if current_ver == last_version {
+        if current_ver == last_version.load(Ordering::Acquire) {
             continue;
         }
 
@@ -292,8 +312,8 @@ async fn run_poller_loop(
             }
         };
 
-        last_version = fetched_ver;
-        publisher.publish_with_revision(Arc::new(new_cfg), seq);
+        last_version.store(fetched_ver, Ordering::Release);
+        notify_external_snapshot(&event_tx, &seq, Arc::new(new_cfg));
     }
 }
 
@@ -331,29 +351,32 @@ impl ConfigStore for MysqlConfigStore {
         .await
         .map_err(|error| StoreError::from_anyhow("锁定并读取 MySQL 配置快照", error))?;
 
-        let mut config = match row {
-            Some((_, raw)) => tokio::task::spawn_blocking(move || decode_snapshot(&raw))
-                .await
-                .map_err(|error| {
-                    StoreError::from_anyhow("解析 MySQL 配置快照任务 join 失败", error.into())
-                })?
-                .map_err(|error| StoreError::from_anyhow("解析 MySQL 配置快照", error))?,
-            None => DynamicConfig::default(),
+        let (prev_ver, mut config) = match row {
+            Some((ver, raw)) => {
+                let decoded = tokio::task::spawn_blocking(move || decode_snapshot(&raw))
+                    .await
+                    .map_err(|error| {
+                        StoreError::from_anyhow("解析 MySQL 配置快照任务 join 失败", error.into())
+                    })?
+                    .map_err(|error| StoreError::from_anyhow("解析 MySQL 配置快照", error))?;
+                (ver, decoded)
+            }
+            None => (0, DynamicConfig::default()),
         };
 
         // 直接透传闭包及全量校验返回的原始 StoreError，绝不以字符串化覆盖错误类型
         modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 MySQL 配置", error))?;
-        crate::store::validate_dynamic_config(&mut config)?;
 
         let (config, json) = tokio::task::spawn_blocking(move || {
-            let json = serde_json::to_string(&config).context("序列化 MySQL 配置快照 JSON")?;
-            Ok::<_, anyhow::Error>((config, json))
+            crate::store::validate_dynamic_config(&mut config)?;
+            serde_json::to_string(&config)
+                .map(|json| (config, json))
+                .map_err(|e| StoreError::Backend(format!("序列化 MySQL 配置快照 JSON: {e}")))
         })
         .await
         .map_err(|error| {
-            StoreError::from_anyhow("序列化 MySQL 配置快照任务 join 失败", error.into())
-        })?
-        .map_err(|error| StoreError::from_anyhow("序列化 MySQL 配置快照 JSON", error))?;
+            StoreError::from_anyhow("校验或序列化 MySQL 配置快照任务 join 失败", error.into())
+        })??;
         *self.initial_cache.lock() = None;
 
         with_query_timeout("写回 MySQL 配置快照并提交", async {
@@ -372,6 +395,8 @@ impl ConfigStore for MysqlConfigStore {
         })
         .await
         .map_err(|error| StoreError::from_anyhow("写回 MySQL 配置快照", error))?;
+        self.last_version
+            .fetch_max(prev_ver.saturating_add(1), Ordering::AcqRel);
         Ok(Arc::new(config))
     }
 
@@ -381,10 +406,7 @@ impl ConfigStore for MysqlConfigStore {
     }
 
     fn shutdown(&self) {
-        self.shutdown_token.cancel();
-        if let Some(handle) = self.poller_task.lock().take() {
-            handle.abort();
-        }
+        self.stop_poller();
     }
 
     fn notification_carries_snapshot(&self) -> bool {

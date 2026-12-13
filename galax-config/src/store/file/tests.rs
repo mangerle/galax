@@ -115,7 +115,10 @@ async fn test_propagates_syntax_error() {
 
 #[tokio::test]
 async fn test_subscribe_detects_external_file_write() {
-    let (path, store) = setup("watch", "routes: []\nglobal_plugins: []\nservices: {}\n");
+    let (path, backend) = setup("watch", "routes: []\nglobal_plugins: []\nservices: {}\n");
+    let store = crate::store::CachedConfigStore::new(Arc::new(backend))
+        .await
+        .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
     fs::write(
@@ -146,23 +149,30 @@ async fn test_subscribe_skips_unchanged_content() {
 
 #[tokio::test]
 async fn test_modify_all_events() {
-    let (_path, store) = setup("crud", "routes: []\nglobal_plugins: []\nservices: {}\n");
+    let (_path, backend) = setup("crud", "routes: []\nglobal_plugins: []\nservices: {}\n");
+    let store = crate::store::CachedConfigStore::new(Arc::new(backend))
+        .await
+        .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
-    assert!(
-        upsert_route(&store, RouteDefinition::new("a", "lb://a"))
-            .await
-            .unwrap()
-    );
+    store
+        .modify_all(Box::new(|cfg| {
+            cfg.routes.push(RouteDefinition::new("a", "lb://a"));
+            Ok(())
+        }))
+        .await
+        .unwrap();
     let notif = recv_notif(&mut rx).await;
     assert!(notif.mask.contains(ChangeMask::ROUTES));
     assert!(notif.config.routes.iter().any(|r| r.id == "a"));
 
-    assert!(
-        !upsert_route(&store, RouteDefinition::new("a", "lb://a-v2"))
-            .await
-            .unwrap()
-    );
+    store
+        .modify_all(Box::new(|cfg| {
+            cfg.routes[0] = RouteDefinition::new("a", "lb://a-v2");
+            Ok(())
+        }))
+        .await
+        .unwrap();
     let notif = recv_notif(&mut rx).await;
     assert!(notif.mask.contains(ChangeMask::ROUTES));
     assert!(
@@ -276,10 +286,13 @@ async fn test_initial_cache_invalidated_by_external_change() {
 
 #[tokio::test]
 async fn test_mcp_global_change_is_selective() {
-    let (_path, store) = setup(
+    let (_path, backend) = setup(
         "mcp-global",
         "routes: []\nglobal_plugins: []\nservices: {}\n",
     );
+    let store = crate::store::CachedConfigStore::new(Arc::new(backend))
+        .await
+        .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
     store
@@ -345,5 +358,32 @@ fn test_effective_parent_absolute_path() {
     assert_eq!(
         effective_parent(Path::new("/etc/galax/dynamic.yaml")),
         PathBuf::from("/etc/galax")
+    );
+}
+
+#[tokio::test]
+async fn test_local_modify_suppresses_watcher_self_reread() {
+    let (_path, backend) = setup(
+        "suppress-self",
+        "routes: []\nglobal_plugins: []\nservices: {}\n",
+    );
+    let mut backend_rx = backend.subscribe().await.expect("backend subscribe 应成功");
+    let store = crate::store::CachedConfigStore::new(Arc::new(backend))
+        .await
+        .expect("CachedConfigStore 构造应成功");
+
+    store
+        .modify_all(Box::new(|cfg| {
+            cfg.routes
+                .push(RouteDefinition::new("local-r1", "lb://svc"));
+            Ok(())
+        }))
+        .await
+        .expect("modify_all 应成功");
+
+    let echo = tokio::time::timeout(Duration::from_millis(800), backend_rx.recv()).await;
+    assert!(
+        echo.is_err(),
+        "本地写回已同步内容指纹，watcher 不应再次触发自重读或广播回流事件"
     );
 }
