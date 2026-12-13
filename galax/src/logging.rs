@@ -13,6 +13,7 @@ use std::io::IsTerminal;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
+use tracing::level_filters::LevelFilter;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_log::LogTracer;
 use tracing_subscriber::fmt::writer::{BoxMakeWriter, Tee};
@@ -45,8 +46,16 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
     galax_core::set_access_log_query_policy(config.access_log.query);
 
     // 2. LogTracer:桥接 `log` facade(Pingora 与现有代码均用 `log::` 宏),
-    //    使其与 `tracing::` 宏统一走下方的 subscriber 与 filter。
-    LogTracer::init().context("安装 LogTracer 失败(可能已被重复安装)")?;
+    //    并根据 EnvFilter 最大活跃级别同步收紧 `log::max_level()`。
+    //
+    // # 设计原理（Why）
+    // `LogTracer::init()` 默认将 `log::max_level()` 设为全局 `Trace`，导致 Pingora 等外部库
+    // 在热路径上的每一条 `log::debug!` / `log::trace!` 都会穿透到 `tracing_subscriber::enabled`
+    // 消耗 ~4%–5% CPU；按过滤器的 `max_level_hint()` 同步设置 `log::max_level()`（并在热更新时
+    // 联动刷新）可使低于阈值的 `log` 宏在单个整型比较处 O(1) 内联短路。
+    let initial_log_max = env_filter_to_log_max(&filter);
+    LogTracer::init_with_filter(initial_log_max)
+        .context("安装 LogTracer 失败(可能已被重复安装)")?;
 
     // 3. 公共格式选项
     let ansi = if config.file.enabled {
@@ -141,9 +150,12 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
     let _ = LOG_FILTER_UPDATER.set(Box::new(move |new_level: &str| {
         let new_filter = EnvFilter::try_new(new_level)
             .with_context(|| format!("解析热更新 log.level 过滤器失败: {}", new_level))?;
+        let next_log_max = env_filter_to_log_max(&new_filter);
         reload_handle
             .reload(new_filter)
-            .map_err(|e| anyhow::anyhow!("重载日志过滤器失败: {:?}", e))
+            .map_err(|e| anyhow::anyhow!("重载日志过滤器失败: {:?}", e))?;
+        log::set_max_level(next_log_max);
+        Ok(())
     }));
 
     // 7. 安装全局 Subscriber
@@ -169,6 +181,20 @@ fn build_filter(level: &Option<String>) -> Result<EnvFilter> {
         None => EnvFilter::try_from_env("RUST_LOG")
             .unwrap_or_else(|_| EnvFilter::try_new("info").expect("内置默认过滤器 \"info\" 合法")),
     })
+}
+
+/// 将 [`EnvFilter`] 的全局最大放行级别映射为 `log::LevelFilter`。
+///
+/// 当存在动态字段过滤等未知提示（`None`）时保守回落到 `Trace`，确保不丢失任何热路径或条件日志。
+fn env_filter_to_log_max(filter: &EnvFilter) -> log::LevelFilter {
+    match filter.max_level_hint() {
+        Some(LevelFilter::OFF) => log::LevelFilter::Off,
+        Some(LevelFilter::ERROR) => log::LevelFilter::Error,
+        Some(LevelFilter::WARN) => log::LevelFilter::Warn,
+        Some(LevelFilter::INFO) => log::LevelFilter::Info,
+        Some(LevelFilter::DEBUG) => log::LevelFilter::Debug,
+        Some(LevelFilter::TRACE) | None => log::LevelFilter::Trace,
+    }
 }
 
 /// 按 ansi 配置与 console 目标计算是否启用 ANSI 颜色(仅 console-only 场景调用)。
@@ -270,5 +296,25 @@ fn build_console_writer(console: &ConsoleConfig) -> BoxMakeWriter {
     match console.target {
         ConsoleTarget::Stdout => BoxMakeWriter::new(std::io::stdout),
         ConsoleTarget::Stderr => BoxMakeWriter::new(std::io::stderr),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_env_filter_to_log_max_tracks_highest_enabled_level() {
+        let warn = EnvFilter::try_new("warn,nacos_sdk=error,tracing=warn").unwrap();
+        assert_eq!(env_filter_to_log_max(&warn), log::LevelFilter::Warn);
+
+        let info = EnvFilter::try_new("info").unwrap();
+        assert_eq!(env_filter_to_log_max(&info), log::LevelFilter::Info);
+
+        let mixed = EnvFilter::try_new("warn,galax_core=debug").unwrap();
+        assert_eq!(env_filter_to_log_max(&mixed), log::LevelFilter::Debug);
+
+        let off = EnvFilter::try_new("off").unwrap();
+        assert_eq!(env_filter_to_log_max(&off), log::LevelFilter::Off);
     }
 }
