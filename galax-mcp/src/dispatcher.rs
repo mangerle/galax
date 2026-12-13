@@ -14,12 +14,71 @@ use rmcp::model::{
     CacheScope, DiscoverResult, Implementation, InitializeResult, ProtocolVersion,
     ServerCapabilities, ToolsCapability,
 };
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Value, json, value::RawValue};
+use std::sync::{Arc, OnceLock};
+
+/// 零 `Value` 克隆的 `tools/list` 分页响应载荷。
+///
+/// 通过共享 `Arc<[Box<RawValue>]>` 切片按 `[offset..end]` 直接流式输出预序列化工具 JSON，
+/// 彻底消除每页多达 100 个复杂 Tool Schema 的深拷贝开销。
+pub struct ToolsListPayload {
+    pub id: Option<RequestId>,
+    tools: Arc<[Box<RawValue>]>,
+    offset: usize,
+    end: usize,
+    next_cursor: Option<String>,
+    ttl_ms: u64,
+    cache_scope: CacheScope,
+}
+
+impl ToolsListPayload {
+    /// 返回当前页包含的工具数量。
+    #[inline]
+    pub fn page_len(&self) -> usize {
+        self.end.saturating_sub(self.offset)
+    }
+
+    /// 返回下一页分页游标（若存在）。
+    #[inline]
+    pub fn next_cursor(&self) -> Option<&str> {
+        self.next_cursor.as_deref()
+    }
+}
+
+#[derive(Serialize)]
+struct ToolsListResultRef<'a> {
+    #[serde(rename = "resultType")]
+    result_type: &'static str,
+    tools: &'a [Box<RawValue>],
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<&'a str>,
+    #[serde(rename = "ttlMs")]
+    ttl_ms: u64,
+    #[serde(rename = "cacheScope")]
+    cache_scope: CacheScope,
+}
+
+impl Serialize for ToolsListPayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let slice = self.tools.get(self.offset..self.end).unwrap_or_default();
+        let result = ToolsListResultRef {
+            result_type: "complete",
+            tools: slice,
+            next_cursor: self.next_cursor.as_deref(),
+            ttl_ms: self.ttl_ms,
+            cache_scope: self.cache_scope,
+        };
+        crate::jsonrpc::JsonRpcResponseRef::new(self.id.as_ref(), &result).serialize(serializer)
+    }
+}
 
 /// 分发结果:决定 `galax-core` 后续走短路还是继续转发。
 pub enum DispatchOutcome {
     /// 控制面:返回 JSON-RPC 响应体,HTTP 200。
     Response(JsonRpcResponse),
+    /// 控制面 `tools/list` 分页响应（零克隆直出预序列化 Tool RawValue）。
+    ToolsList(ToolsListPayload),
     /// 通知/SSE POST:HTTP 202 Accepted,无 JSON-RPC body。
     Accepted,
     /// 数据面:已填充 `mcp_ctx` 的转发信息,`galax-core` 应继续走转发链。
@@ -80,12 +139,7 @@ impl MethodDispatcher {
                     .as_ref()
                     .and_then(|p| p.get("cursor"))
                     .and_then(|v| v.as_str());
-                DispatchOutcome::Response(handle_tools_list(
-                    registry,
-                    mcp_ctx.service_name.as_deref(),
-                    id,
-                    cursor,
-                ))
+                handle_tools_list(registry, mcp_ctx.service_name.as_deref(), request, cursor)
             }
             method::TOOLS_CALL => handle_tools_call(registry, mcp_ctx, request),
             method::COMPLETION_COMPLETE => DispatchOutcome::Response(JsonRpcResponse::new(
@@ -185,63 +239,59 @@ fn handle_initialize(
     JsonRpcResponse::new(id, serialize_result(&result, "initialize"))
 }
 
-/// 处理 tools/list:收集工具并支持 Cursor 分页 (§3.16,单页上限 100)，附带 SEP-2549 缓存提示。
+/// 处理 `tools/list`：校验游标并使用预序列化切片零深拷贝分页输出 (§3.16, 单页上限 100)。
 fn handle_tools_list(
     registry: &McpRegistry,
     service_name: Option<&str>,
-    id: Option<RequestId>,
+    request: &JsonRpcRequest,
     cursor: Option<&str>,
-) -> JsonRpcResponse {
+) -> DispatchOutcome {
     const PAGE_SIZE: usize = 100;
-    let offset: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
-    let (paged_tools, total) = collect_paged_tools(registry, service_name, offset, PAGE_SIZE);
+    let offset: usize = match cursor {
+        None => 0,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return dispatch_error(
+                    request,
+                    error_code::INVALID_PARAMS,
+                    format!("tools/list 分页游标格式非法: {raw}"),
+                );
+            }
+        },
+    };
+    let (tools, total) = collect_paged_tools(registry, service_name);
+    let offset = offset.min(total);
     let end = offset.saturating_add(PAGE_SIZE).min(total);
+    let next_cursor = (end < total).then(|| end.to_string());
 
-    if end < total {
-        JsonRpcResponse::new(
-            id,
-            json!({
-                "resultType": "complete",
-                "tools": paged_tools,
-                "nextCursor": end.to_string(),
-                "ttlMs": DEFAULT_METADATA_CACHE_TTL_MS,
-                "cacheScope": CacheScope::Public
-            }),
-        )
-    } else {
-        JsonRpcResponse::new(
-            id,
-            json!({
-                "resultType": "complete",
-                "tools": paged_tools,
-                "ttlMs": DEFAULT_METADATA_CACHE_TTL_MS,
-                "cacheScope": CacheScope::Public
-            }),
-        )
-    }
+    DispatchOutcome::ToolsList(ToolsListPayload {
+        id: request.id.clone(),
+        tools,
+        offset,
+        end,
+        next_cursor,
+        ttl_ms: DEFAULT_METADATA_CACHE_TTL_MS,
+        cache_scope: CacheScope::Public,
+    })
 }
 
-/// 分页获取构建期序列化好的工具清单。
-fn collect_paged_tools<'a>(
-    registry: &'a McpRegistry,
+/// 获取构建期预序列化好的工具原始 JSON 切片句柄（仅一次 `Arc` 计数增加，零对象克隆）。
+fn collect_paged_tools(
+    registry: &McpRegistry,
     service_name: Option<&str>,
-    offset: usize,
-    page_size: usize,
-) -> (&'a [Value], usize) {
+) -> (Arc<[Box<RawValue>]>, usize) {
+    static EMPTY_RAW_TOOLS: OnceLock<Arc<[Box<RawValue>]>> = OnceLock::new();
     let tools = match service_name {
         Some(name) => registry
             .get(name)
-            .map(|service| service.tool_values())
-            .unwrap_or_default(),
+            .map(|service| service.tool_raw_values().clone())
+            .unwrap_or_else(|| EMPTY_RAW_TOOLS.get_or_init(|| Arc::from([])).clone()),
         // 聚合入口的 `{service_id}_{tool}` 名称、冲突去重与序列化均在快照构建期完成。
-        None => registry.aggregate_tool_values(),
+        None => registry.aggregate_tool_raw_values().clone(),
     };
     let total = tools.len();
-    if offset >= total {
-        return (&[], total);
-    }
-    let end = offset.saturating_add(page_size).min(total);
-    (&tools[offset..end], total)
+    (tools, total)
 }
 
 /// 处理 tools/call:解析工具名与参数,查表后转换 HTTP 请求信息写入 mcp_ctx。
@@ -335,7 +385,8 @@ fn handle_tools_call(
 
     if let Err(error) = crate::request_builder::RequestBuilder::build(mcp_ctx, tool, arguments) {
         let (code, message) = match error {
-            crate::request_builder::RequestBuildError::InvalidPathParameter { .. } => {
+            crate::request_builder::RequestBuildError::InvalidPathParameter { .. }
+            | crate::request_builder::RequestBuildError::InvalidHeaderParameter { .. } => {
                 (error_code::INVALID_PARAMS, format!("工具参数非法: {error}"))
             }
             crate::request_builder::RequestBuildError::SerializeBody { .. } => (

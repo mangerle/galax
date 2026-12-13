@@ -171,12 +171,15 @@ fn dispatch_tools_list_pagination() {
         has_id: true,
     };
     match MethodDispatcher::dispatch(&reg, &mut ctx, &req1) {
-        DispatchOutcome::Response(resp) => {
-            let tools = resp.result["tools"].as_array().unwrap();
+        DispatchOutcome::ToolsList(page) => {
+            assert_eq!(page.page_len(), 100);
+            assert_eq!(page.next_cursor(), Some("100"));
+            let val: serde_json::Value = serde_json::to_value(&page).unwrap();
+            let tools = val["result"]["tools"].as_array().unwrap();
             assert_eq!(tools.len(), 100);
-            assert_eq!(resp.result["nextCursor"], "100");
+            assert_eq!(val["result"]["nextCursor"], "100");
         }
-        _ => panic!("第一页应返回 Response"),
+        _ => panic!("第一页应返回 ToolsList"),
     }
 
     // 第二页 (cursor "100"): 应包含 5 条，且无 nextCursor
@@ -188,12 +191,15 @@ fn dispatch_tools_list_pagination() {
         has_id: true,
     };
     match MethodDispatcher::dispatch(&reg, &mut ctx, &req2) {
-        DispatchOutcome::Response(resp) => {
-            let tools = resp.result["tools"].as_array().unwrap();
+        DispatchOutcome::ToolsList(page) => {
+            assert_eq!(page.page_len(), 5);
+            assert_eq!(page.next_cursor(), None);
+            let val: serde_json::Value = serde_json::to_value(&page).unwrap();
+            let tools = val["result"]["tools"].as_array().unwrap();
             assert_eq!(tools.len(), 5);
-            assert!(resp.result.get("nextCursor").is_none());
+            assert!(val["result"].get("nextCursor").is_none());
         }
-        _ => panic!("第二页应返回 Response"),
+        _ => panic!("第二页应返回 ToolsList"),
     }
 }
 

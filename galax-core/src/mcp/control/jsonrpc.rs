@@ -131,6 +131,10 @@ impl McpControlPlane {
                 Some((reg, sid)) => Self::respond_sse(session, ctx, reg, sid, &resp).await,
                 None => Self::respond_jsonrpc(session, ctx, &resp, 200).await,
             },
+            DispatchOutcome::ToolsList(page) => match sse_target {
+                Some((reg, sid)) => Self::respond_sse(session, ctx, reg, sid, &page).await,
+                None => Self::respond_jsonrpc(session, ctx, &page, 200).await,
+            },
             DispatchOutcome::Error(err) => match sse_target {
                 Some((reg, sid)) => Self::respond_sse(session, ctx, reg, sid, &err).await,
                 None => Self::respond_jsonrpc(session, ctx, &err, 200).await,

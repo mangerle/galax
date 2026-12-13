@@ -1,6 +1,7 @@
 pub mod loader;
 pub mod model;
 pub mod parser;
+mod schema;
 
 #[cfg(test)]
 mod tests;

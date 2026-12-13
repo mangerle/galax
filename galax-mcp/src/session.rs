@@ -9,6 +9,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
 use crate::budget::{McpMemoryBudget, McpMemoryReservation};
@@ -77,7 +78,7 @@ impl SseEvent {
         }
     }
 
-    /// 序列化为 SSE 帧字节，支持多行 data（按 W3C SSE 规范每一行都需要有 `data:` 前缀）。
+    /// 序列化为 SSE 帧字节，支持多行 data（按 W3C SSE 规范每一行都需要 `data:` 前缀，保留末尾空行）。
     pub fn to_bytes(&self) -> Vec<u8> {
         let extra = self.event.map_or(0, |ty| 9 + ty.len()) + 16;
         let mut buf = Vec::with_capacity(self.data.len() + extra);
@@ -85,7 +86,8 @@ impl SseEvent {
             if self.data.is_empty() {
                 buf.extend_from_slice(b":\r\n\r\n");
             } else {
-                for line in self.data.lines() {
+                for raw_line in self.data.split('\n') {
+                    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
                     buf.extend_from_slice(b": ");
                     buf.extend_from_slice(line.as_bytes());
                     buf.extend_from_slice(b"\r\n");
@@ -102,7 +104,8 @@ impl SseEvent {
         if self.data.is_empty() {
             buf.extend_from_slice(b"data: \r\n");
         } else {
-            for line in self.data.lines() {
+            for raw_line in self.data.split('\n') {
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
                 buf.extend_from_slice(b"data: ");
                 buf.extend_from_slice(line.as_bytes());
                 buf.extend_from_slice(b"\r\n");
@@ -124,8 +127,10 @@ impl SseEvent {
 #[derive(Clone, Default)]
 pub struct SessionRegistry {
     sessions: Arc<DashMap<String, Arc<SessionQueue>>>,
+    /// 当前活跃会话数（O(1) 原子检查，避免在创建互斥锁内调用 `DashMap::len()` 扫描全部分片）
+    active_count: Arc<AtomicUsize>,
     /// 会话创建互斥:上限检查与插入原子化(check-then-act),
-    /// 消除并发建连时 `len() >= MAX` 检查与 `insert` 之间的窗口。
+    /// 消除并发建连时计数检查与 `insert` 之间的窗口。
     create_lock: Arc<Mutex<()>>,
     /// 当前网关实例共享的 SSE 队列内存预算。
     queue_budget: McpMemoryBudget,
@@ -155,6 +160,11 @@ impl SessionQueue {
             notify: Notify::new(),
             session_budget: McpMemoryBudget::new(MAX_SSE_SESSION_QUEUE_BYTES),
         }
+    }
+
+    fn is_closed_or_full(&self) -> bool {
+        let state = self.state.lock();
+        state.closed || state.queue.len() >= MAX_SSE_SESSION_QUEUE_LEN
     }
 
     fn try_push(&self, event: SseEvent) -> Result<(), &'static str> {
@@ -226,6 +236,7 @@ impl SessionRegistry {
     pub fn with_queue_budget(queue_budget: McpMemoryBudget) -> Self {
         Self {
             sessions: Arc::new(DashMap::new()),
+            active_count: Arc::new(AtomicUsize::new(0)),
             create_lock: Arc::new(Mutex::new(())),
             queue_budget,
         }
@@ -233,9 +244,11 @@ impl SessionRegistry {
 
     /// 触发全量停机：关闭并清空所有活跃会话队列，唤醒全部等待中的 SSE 连接退出。
     pub fn shutdown(&self) {
+        let _guard = self.create_lock.lock();
         let queues: Vec<Arc<SessionQueue>> =
             self.sessions.iter().map(|e| e.value().clone()).collect();
         self.sessions.clear();
+        self.active_count.store(0, Ordering::Release);
         for queue in queues {
             queue.close();
         }
@@ -246,13 +259,14 @@ impl SessionRegistry {
     /// 返回 `None` 表示当前会话数已达 [`MAX_SSE_SESSIONS`] 上限,调用方应回 503。
     pub fn create(&self) -> Option<(String, SseReceiver)> {
         let _guard = self.create_lock.lock();
-        if self.sessions.len() >= MAX_SSE_SESSIONS {
+        if self.active_count.load(Ordering::Acquire) >= MAX_SSE_SESSIONS {
             log::warn!("SSE 会话数已达上限 {MAX_SSE_SESSIONS},拒绝新建会话");
             return None;
         }
         let session_id = uuid::Uuid::new_v4().to_string();
         let queue = Arc::new(SessionQueue::new());
         self.sessions.insert(session_id.clone(), queue.clone());
+        self.active_count.fetch_add(1, Ordering::AcqRel);
         Some((
             session_id,
             SseReceiver {
@@ -288,11 +302,15 @@ impl SessionRegistry {
         self.queue_budget.used()
     }
 
-    /// 向指定会话推送 `message` 事件:序列化 payload 为 JSON-RPC 文本并入队。
+    /// 向指定会话推送 `message` 事件:先检查队列状态，再序列化 payload 并入队。
     pub fn push_message<T: serde::Serialize>(&self, session_id: &str, payload: &T) -> bool {
         let Some(queue) = self.sessions.get(session_id).map(|s| s.value().clone()) else {
             return false;
         };
+        if queue.is_closed_or_full() {
+            log::debug!("SSE 会话 [{session_id}] 队列已满或已关闭，跳过序列化直接丢弃");
+            return false;
+        }
         let Ok(data) = serde_json::to_string(payload) else {
             return false;
         };
@@ -337,10 +355,12 @@ impl SessionRegistry {
 
     /// 按 (session_id, 代数) 移除会话:仅当代数与当前一致才真正删除。
     pub fn remove_if_generation(&self, session_id: &str, generation: u64) -> bool {
+        let _guard = self.create_lock.lock();
         let removed = self.sessions.remove_if(session_id, |_, queue| {
             queue.state.lock().generation == generation
         });
         if let Some((_, queue)) = removed {
+            self.active_count.fetch_sub(1, Ordering::AcqRel);
             queue.close();
             true
         } else {
@@ -377,6 +397,15 @@ mod tests {
         assert_eq!(
             String::from_utf8(ev.to_bytes()).unwrap(),
             "data: line1\r\ndata: line2\r\ndata: line3\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn sse_event_to_bytes_preserves_trailing_empty_line() {
+        let ev = SseEvent::new("s1", "line1\n");
+        assert_eq!(
+            String::from_utf8(ev.to_bytes()).unwrap(),
+            "data: line1\r\ndata: \r\n\r\n"
         );
     }
 

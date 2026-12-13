@@ -81,14 +81,14 @@ impl McpDataPlane {
         }
     }
 
-    /// 上游响应结束(end_of_stream)时,构造 `CallToolResult` 供调用方配合
+    /// 上游响应结束(end_of_stream)时,构造借用型 `CallToolResultRef` 供调用方配合
     /// [`galax_mcp::JsonRpcResponseRef`] 零中间 AST 直出序列化。
-    pub fn build_upstream_tool_result(
+    pub fn build_upstream_tool_result_ref(
         state: &McpCtx,
         status: u16,
         limit: usize,
-    ) -> galax_mcp::CallToolResult {
-        ResponseBuilder::build_call_tool_result(
+    ) -> galax_mcp::CallToolResultRef<'_> {
+        ResponseBuilder::build_call_tool_result_ref(
             status,
             &state.upstream_body,
             state.upstream_content_type.as_deref(),

@@ -14,9 +14,12 @@ use thiserror::Error;
 /// MCP 工具参数构建请求时的领域错误。
 #[derive(Debug, Error)]
 pub enum RequestBuildError {
-    /// 路径参数在解码后形成非法路径段。
+    /// 路径参数在解码后形成非法路径段，或为不合法的 Null/空值。
     #[error("MCP 路径参数 [{parameter}] 非法: {reason}")]
     InvalidPathParameter { parameter: String, reason: String },
+    /// 请求头参数包含非法回车换行符或控制字符。
+    #[error("MCP 请求头参数 [{parameter}] 非法: {reason}")]
+    InvalidHeaderParameter { parameter: String, reason: String },
     /// JSON 请求体无法序列化。
     #[error("序列化 MCP 请求体失败 [tool={tool}]: {source}")]
     SerializeBody {
@@ -24,6 +27,38 @@ pub enum RequestBuildError {
         #[source]
         source: serde_json::Error,
     },
+}
+
+/// 单遍扫描将 URI 模板 `{param}` 替换为对应的已编码路径参数值，避免多次全串 `replace` 分配。
+fn replace_path_placeholders(template: &str, params: &[(&str, String)]) -> String {
+    if params.is_empty() || !template.contains('{') {
+        return template.to_string();
+    }
+    let extra: usize = params.iter().map(|(_, v)| v.len()).sum();
+    let mut out = String::with_capacity(template.len() + extra);
+    let mut rest = template;
+    while let Some(open_idx) = rest.find('{') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        if let Some(close_idx) = after_open.find('}') {
+            let key = &after_open[..close_idx];
+            if let Some((_, val)) = params.iter().find(|(name, _)| *name == key) {
+                out.push_str(val);
+            } else {
+                out.push('{');
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = &after_open[close_idx + 1..];
+        } else {
+            out.push('{');
+            out.push_str(after_open);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// tools/call 参数到 HTTP 请求的转换器。
@@ -36,13 +71,13 @@ impl RequestBuilder {
     /// Body 组装为 JSON 请求体。每个参数仅在声明的位置出现一次,不跨位置污染。
     ///
     /// # Errors
-    /// 当路径参数形成非法路径段，或 JSON 请求体序列化失败时返回领域错误。
+    /// 当路径/头参数不合法，或 JSON 请求体序列化失败时返回领域错误。
     pub fn build(
         mcp_ctx: &mut McpCtx,
         tool: &McpRouteMetaInfo,
         arguments: &Value,
     ) -> Result<(), RequestBuildError> {
-        let mut path = tool.uri.clone();
+        let mut path_params: Vec<(&str, String)> = Vec::new();
         let mut query = String::new();
         let mut headers: Vec<(String, String)> = tool.headers.clone();
         let mut body_fields: Vec<(&str, &Value)> = Vec::new();
@@ -53,16 +88,15 @@ impl RequestBuilder {
             };
             match pm.location {
                 ParamLocation::Path => {
+                    if val.is_null() {
+                        return Err(RequestBuildError::InvalidPathParameter {
+                            parameter: pm.name.clone(),
+                            reason: "路径参数不得为 null".to_string(),
+                        });
+                    }
                     let value = value_to_str(val);
                     validate_path_parameter(&pm.name, &value)?;
-                    let encoded = percent_encode(&value);
-                    let mut placeholder = String::with_capacity(pm.name.len() + 2);
-                    placeholder.push('{');
-                    placeholder.push_str(&pm.name);
-                    placeholder.push('}');
-                    if path.contains(&placeholder) {
-                        path = path.replace(&placeholder, &encoded);
-                    }
+                    path_params.push((pm.name.as_str(), percent_encode(&value)));
                 }
                 ParamLocation::Query => {
                     if !query.is_empty() {
@@ -74,13 +108,12 @@ impl RequestBuilder {
                 }
                 ParamLocation::Header => {
                     let v = value_to_str(val);
-                    // 校验无 CR/LF,防 HTTP 请求头注入
+                    // 校验无 CR/LF,防 HTTP 请求头注入（显式拒绝而非静默跳过）
                     if v.contains('\r') || v.contains('\n') {
-                        log::warn!(
-                            "MCP header 参数 [name={}] 包含非法回车换行符 (CR/LF)，已拒绝注入",
-                            pm.name
-                        );
-                        continue;
+                        return Err(RequestBuildError::InvalidHeaderParameter {
+                            parameter: pm.name.clone(),
+                            reason: "包含非法回车换行符 (CR/LF)".to_string(),
+                        });
                     }
                     if let Some(pos) = headers
                         .iter()
@@ -96,6 +129,7 @@ impl RequestBuilder {
                 }
             }
         }
+        let path = replace_path_placeholders(&tool.uri, &path_params);
 
         // 请求体:存在 Body 位参数即组装 JSON 请求体（借用流式序列化，零 Value 深拷贝）
         if body_fields.is_empty() {
@@ -151,9 +185,10 @@ impl RequestBuilder {
         let uri = if query.is_empty() {
             path
         } else {
+            let sep = if path.contains('?') { '&' } else { '?' };
             let mut full = String::with_capacity(path.len() + 1 + query.len());
             full.push_str(&path);
-            full.push('?');
+            full.push(sep);
             full.push_str(&query);
             full
         };
@@ -433,5 +468,41 @@ mod tests {
         let args = serde_json::json!({ "q": "a b" });
         RequestBuilder::build(&mut ctx, &tool, &args).unwrap();
         assert_eq!(ctx.rewritten_uri.as_deref(), Some("/search?q=a%20b"));
+    }
+
+    #[test]
+    fn existing_query_uses_ampersand_and_rejects_null_path_or_crlf_header() {
+        let mut ctx = McpCtx::default();
+        let tool = meta(
+            Method::GET,
+            "/search?v=2",
+            vec![pm("q", ParamLocation::Query)],
+        );
+        RequestBuilder::build(&mut ctx, &tool, &serde_json::json!({ "q": "rust" })).unwrap();
+        assert_eq!(ctx.rewritten_uri.as_deref(), Some("/search?v=2&q=rust"));
+
+        let path_tool = meta(
+            Method::GET,
+            "/items/{id}",
+            vec![pm("id", ParamLocation::Path)],
+        );
+        assert!(matches!(
+            RequestBuilder::build(&mut ctx, &path_tool, &serde_json::json!({ "id": null })),
+            Err(RequestBuildError::InvalidPathParameter { .. })
+        ));
+
+        let hdr_tool = meta(
+            Method::GET,
+            "/items",
+            vec![pm("Authorization", ParamLocation::Header)],
+        );
+        assert!(matches!(
+            RequestBuilder::build(
+                &mut ctx,
+                &hdr_tool,
+                &serde_json::json!({ "Authorization": "Bearer x\r\nEvil: 1" })
+            ),
+            Err(RequestBuildError::InvalidHeaderParameter { .. })
+        ));
     }
 }

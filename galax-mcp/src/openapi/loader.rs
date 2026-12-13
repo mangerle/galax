@@ -92,7 +92,7 @@ fn openapi_http_client() -> std::result::Result<&'static reqwest::Client, OpenAp
         .map_err(OpenApiHttpClientError::clone)
 }
 
-/// 锁外并发预取所有已启用 MCP 服务的远程 OpenAPI 规范并解析。
+/// 锁外并发预取并卸载阻塞解析所有已启用 MCP 服务的 OpenAPI 规范（含 Remote HTTP 与 Local 文件）。
 ///
 /// # Errors
 /// 单个服务失败会记录为对应 `Err(String)`；函数本身只在任务协调异常时降级为错误项。
@@ -103,23 +103,42 @@ pub async fn prefetch_openapi(config: &RuntimeConfig) -> PrefetchedOpenapi {
         if !svc.enabled {
             continue;
         }
-        if let OpenapiLocation::Remote { url, .. } = &svc.openapi.source {
-            let id = svc.id.clone();
-            let url = url.clone();
-            let include = svc.openapi.include.clone();
-            let exclude = svc.openapi.exclude.clone();
-            set.spawn(async move {
-                let outcome = match fetch_remote_openapi(&url).await {
-                    Ok(content) => tokio::task::spawn_blocking(move || {
+        let id = svc.id.clone();
+        let include = svc.openapi.include.clone();
+        let exclude = svc.openapi.exclude.clone();
+        match &svc.openapi.source {
+            OpenapiLocation::Remote { url, .. } => {
+                let url = url.clone();
+                set.spawn(async move {
+                    let outcome = match fetch_remote_openapi(&url).await {
+                        Ok(content) => tokio::task::spawn_blocking(move || {
+                            super::parse_openapi(&content, &include, &exclude)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("OpenAPI 解析任务 join 失败: {e}")))
+                        .map_err(|e| format!("拉取并解析 [{url}] 失败: {e}")),
+                        Err(e) => Err(format!("拉取 [{url}] 失败: {e}")),
+                    };
+                    (id, outcome)
+                });
+            }
+            OpenapiLocation::Local { path } => {
+                let path = path.clone();
+                set.spawn(async move {
+                    let loc = OpenapiLocation::Local { path: path.clone() };
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let content = load_local_or_inline_openapi(&loc)?;
                         super::parse_openapi(&content, &include, &exclude)
                     })
                     .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("OpenAPI 解析任务 join 失败: {e}")))
-                    .map_err(|e| format!("拉取并解析 [{url}] 失败: {e}")),
-                    Err(e) => Err(format!("拉取 [{url}] 失败: {e}")),
-                };
-                (id, outcome)
-            });
+                    .unwrap_or_else(|e| {
+                        Err(anyhow::anyhow!("本地 OpenAPI 解析任务 join 失败: {e}"))
+                    })
+                    .map_err(|e| format!("读取并解析本地 [{path}] 失败: {e}"));
+                    (id, outcome)
+                });
+            }
+            OpenapiLocation::Inline { .. } => {}
         }
     }
     while let Some(joined) = set.join_next().await {
@@ -127,13 +146,13 @@ pub async fn prefetch_openapi(config: &RuntimeConfig) -> PrefetchedOpenapi {
             Ok((id, outcome)) => {
                 result.insert(id, outcome);
             }
-            Err(e) => log::warn!("远程 OpenAPI 预取任务异常退出: {:?}", e),
+            Err(e) => log::warn!("OpenAPI 预取任务异常退出: {:?}", e),
         }
     }
     result
 }
 
-/// 构建 MCP 服务注册表；单个服务解析失败时降级为空工具表并保留服务条目。
+/// 构建 MCP 服务注册表；优先复用异步锁外预取结果，单个服务解析失败时降级为空工具表。
 pub fn build_registry(
     services: &[McpServiceConfig],
     prefetched: &PrefetchedOpenapi,
@@ -143,17 +162,22 @@ pub fn build_registry(
         if !svc.enabled {
             continue;
         }
-        let pairs = match &svc.openapi.source {
-            OpenapiLocation::Remote { .. } => match prefetched.get(&svc.id) {
-                Some(Ok(pairs)) => Ok(pairs.clone()),
-                Some(Err(e)) => Err(anyhow::anyhow!("预取失败: {e}")),
-                None => Err(anyhow::anyhow!(
+        let pairs = if let Some(prefetched_res) = prefetched.get(&svc.id) {
+            match prefetched_res {
+                Ok(pairs) => Ok(pairs.clone()),
+                Err(e) => Err(anyhow::anyhow!("预取失败: {e}")),
+            }
+        } else {
+            match &svc.openapi.source {
+                OpenapiLocation::Remote { .. } => Err(anyhow::anyhow!(
                     "远程 OpenAPI 尚未预取，将由后台刷新任务拉取"
                 )),
-            },
-            local_or_inline => load_local_or_inline_openapi(local_or_inline).and_then(|content| {
-                super::parse_openapi(&content, &svc.openapi.include, &svc.openapi.exclude)
-            }),
+                local_or_inline => {
+                    load_local_or_inline_openapi(local_or_inline).and_then(|content| {
+                        super::parse_openapi(&content, &svc.openapi.include, &svc.openapi.exclude)
+                    })
+                }
+            }
         };
         let pairs = match pairs {
             Ok(pairs) => pairs,
@@ -295,10 +319,20 @@ pub fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
             }
             ipv6.is_loopback()
                 || ipv6.is_unspecified()
+                || ipv6.is_multicast()
+                // 唯一本地地址 fc00::/7
                 || (octets[0] & 0xfe) == 0xfc
+                // 链路本地单播 fe80::/10
                 || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
+                // 6to4 过渡网段 2002::/16
                 || (octets[0] == 0x20 && octets[1] == 0x02)
-                || (octets[0] == 0x20 && octets[1] == 0x01)
+                // 精确限制 2001:: 下的特殊保留块（Teredo 2001::/32、Benchmarking 2001:2::/48、文档保留 2001:db8::/32），
+                // 避免误杀 2001:4860:: 等全球单播公网 IPv6 地址。
+                || (octets[0] == 0x20
+                    && octets[1] == 0x01
+                    && ((octets[2] == 0x00 && octets[3] == 0x00)
+                        || (octets[2] == 0x00 && octets[3] == 0x02 && octets[4] == 0x00 && octets[5] == 0x00)
+                        || (octets[2] == 0x0d && octets[3] == 0xb8)))
         }
     }
 }
@@ -325,6 +359,9 @@ mod tests {
             assert!(validate_remote_url_ssrf(url).is_err(), "应拒绝 {url}");
         }
         assert!(validate_remote_url_ssrf("https://example.com/openapi.json").is_ok());
+        assert!(validate_remote_url_ssrf("https://[2001:4860:4860::8888]/openapi.json").is_ok());
+        assert!(validate_remote_url_ssrf("https://[2001:db8::1]/openapi.json").is_err());
+        assert!(validate_remote_url_ssrf("https://[ff02::1]/openapi.json").is_err());
     }
 
     #[test]

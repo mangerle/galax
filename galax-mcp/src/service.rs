@@ -7,6 +7,7 @@ use crate::openapi::ParsedToolPair;
 use crate::tools::McpRouteMetaInfo;
 use rmcp::model::Tool;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -23,14 +24,17 @@ pub struct McpServiceRuntime {
     pub protocol_tools: Vec<Arc<rmcp::model::Tool>>,
     /// 内部 tools/call 转发使用的元数据索引表 (以净化后的 tool_name 为 key)。
     pub meta_map: HashMap<String, Arc<McpRouteMetaInfo>>,
-    /// 构建期序列化的 tools/list 单项，避免每次分页请求重复序列化。
+    /// 构建期序列化的 tools/list 单项，避免每次分页请求重复序列化（供控制台复用）。
     tool_values: Arc<[Value]>,
+    /// 构建期预序列化的原始 JSON 切片，供 `tools/list` 热路径零深拷贝直出。
+    tool_raw_values: Arc<[Box<RawValue>]>,
 }
 
 struct CompiledToolParts {
     protocol_tools: Vec<Arc<Tool>>,
     meta_map: HashMap<String, Arc<McpRouteMetaInfo>>,
     tool_values: Arc<[Value]>,
+    tool_raw_values: Arc<[Box<RawValue>]>,
 }
 
 impl McpServiceRuntime {
@@ -38,11 +42,14 @@ impl McpServiceRuntime {
         let mut protocol_tools = Vec::with_capacity(pairs.len());
         let mut meta_map = HashMap::with_capacity(pairs.len());
         let mut tool_values = Vec::with_capacity(pairs.len());
+        let mut tool_raw_values = Vec::with_capacity(pairs.len());
 
         for pair in pairs {
             let p_tool = Arc::new(pair.protocol_tool);
             let r_meta = Arc::new(pair.route_meta);
-            tool_values.push(serialize_tool_value(p_tool.as_ref()));
+            let val = serialize_tool_value(p_tool.as_ref());
+            tool_raw_values.push(value_to_raw_value(&val));
+            tool_values.push(val);
             protocol_tools.push(p_tool);
             meta_map.insert(r_meta.tool_name.clone(), r_meta);
         }
@@ -51,6 +58,7 @@ impl McpServiceRuntime {
             protocol_tools,
             meta_map,
             tool_values: tool_values.into(),
+            tool_raw_values: tool_raw_values.into(),
         }
     }
 
@@ -69,6 +77,7 @@ impl McpServiceRuntime {
             protocol_tools: parts.protocol_tools,
             meta_map: parts.meta_map,
             tool_values: parts.tool_values,
+            tool_raw_values: parts.tool_raw_values,
         }
     }
 
@@ -78,6 +87,7 @@ impl McpServiceRuntime {
         self.protocol_tools = parts.protocol_tools;
         self.meta_map = parts.meta_map;
         self.tool_values = parts.tool_values;
+        self.tool_raw_values = parts.tool_raw_values;
     }
 
     /// 按工具名查找工具转发元信息 (O(1) 检索)。
@@ -100,6 +110,11 @@ impl McpServiceRuntime {
         &self.tool_values
     }
 
+    /// 返回构建期预序列化的原始 JSON 工具切片（供分页响应零拷贝借用）。
+    pub fn tool_raw_values(&self) -> &Arc<[Box<RawValue>]> {
+        &self.tool_raw_values
+    }
+
     /// 返回工具元信息映射。
     pub fn meta_map(&self) -> &HashMap<String, Arc<McpRouteMetaInfo>> {
         &self.meta_map
@@ -111,6 +126,7 @@ impl McpServiceRuntime {
 pub struct McpRegistry {
     services: HashMap<String, Arc<McpServiceRuntime>>,
     aggregate_tool_values: Arc<[Value]>,
+    aggregate_tool_raw_values: Arc<[Box<RawValue>]>,
     tool_index: HashMap<String, ToolIndexEntry>,
 }
 
@@ -127,10 +143,12 @@ impl McpRegistry {
     }
 
     pub fn new_from_map(services: HashMap<String, Arc<McpServiceRuntime>>) -> Self {
-        let (aggregate_tool_values, tool_index) = build_indexes(&services);
+        let (aggregate_tool_values, aggregate_tool_raw_values, tool_index) =
+            build_indexes(&services);
         Self {
             services,
             aggregate_tool_values,
+            aggregate_tool_raw_values,
             tool_index,
         }
     }
@@ -163,10 +181,22 @@ impl McpRegistry {
         &self.aggregate_tool_values
     }
 
+    /// 返回构建期聚合后的 tools/list 原始 JSON 切片。
+    pub fn aggregate_tool_raw_values(&self) -> &Arc<[Box<RawValue>]> {
+        &self.aggregate_tool_raw_values
+    }
+
     /// 是否没有任何 MCP 服务。
     pub fn is_empty(&self) -> bool {
         self.services.is_empty()
     }
+}
+
+fn value_to_raw_value(value: &Value) -> Box<RawValue> {
+    let serialized = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+    RawValue::from_string(serialized).unwrap_or_else(|_| {
+        RawValue::from_string("{}".to_string()).expect("\"{}\" 必为合法 JSON RawValue")
+    })
 }
 
 fn serialize_tool_value(tool: &rmcp::model::Tool) -> Value {
@@ -180,9 +210,13 @@ fn serialize_tool_value(tool: &rmcp::model::Tool) -> Value {
     })
 }
 
-fn build_indexes(
-    services: &HashMap<String, Arc<McpServiceRuntime>>,
-) -> (Arc<[Value]>, HashMap<String, ToolIndexEntry>) {
+type IndexedRegistryParts = (
+    Arc<[Value]>,
+    Arc<[Box<RawValue>]>,
+    HashMap<String, ToolIndexEntry>,
+);
+
+fn build_indexes(services: &HashMap<String, Arc<McpServiceRuntime>>) -> IndexedRegistryParts {
     let mut tool_index = HashMap::new();
     for service in services.values().filter(|service| service.enabled) {
         for (tool_name, meta) in &service.meta_map {
@@ -213,6 +247,7 @@ fn build_indexes(
         .sum();
     let mut seen = HashSet::with_capacity(total_tools);
     let mut aggregate_values = Vec::with_capacity(total_tools);
+    let mut aggregate_raw_values = Vec::with_capacity(total_tools);
     for service in enabled {
         for (idx, tool) in service.protocol_tools.iter().enumerate() {
             let full_name = format!("{}_{}", service.id, tool.name);
@@ -221,10 +256,15 @@ fn build_indexes(
             }
             let mut value = service.tool_values[idx].clone();
             value["name"] = Value::String(full_name);
+            aggregate_raw_values.push(value_to_raw_value(&value));
             aggregate_values.push(value);
         }
     }
-    (aggregate_values.into(), tool_index)
+    (
+        aggregate_values.into(),
+        aggregate_raw_values.into(),
+        tool_index,
+    )
 }
 
 #[cfg(test)]

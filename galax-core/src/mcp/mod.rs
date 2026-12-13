@@ -142,7 +142,7 @@ impl McpProtocolAdapter {
                     return;
                 }
                 let tool_result =
-                    data::McpDataPlane::build_upstream_tool_result(state, status, limit);
+                    data::McpDataPlane::build_upstream_tool_result_ref(state, status, limit);
                 let resp =
                     galax_mcp::JsonRpcResponseRef::new(state.request_id.as_ref(), &tool_result);
                 if state.transport_mode == TransportMode::Sse {

@@ -20,7 +20,7 @@ pub mod tools;
 pub mod transport;
 
 pub use budget::{McpMemoryBudget, McpMemoryReservation};
-pub use dispatcher::{DispatchOutcome, MethodDispatcher};
+pub use dispatcher::{DispatchOutcome, MethodDispatcher, ToolsListPayload};
 pub use galax_model::mcp::{McpUpstreamTarget, parse_mcp_upstream};
 pub use gateway::{McpGatewaySnapshot, McpUpstreamConfig};
 pub use jsonrpc::{
@@ -35,7 +35,7 @@ pub use protocol::{
     EndpointMatch, McpCustomPath, SseEndpointMode, match_endpoint, match_endpoint_custom,
 };
 pub use request_builder::{RequestBuildError, RequestBuilder};
-pub use response_builder::ResponseBuilder;
+pub use response_builder::{CallToolResultRef, ResponseBuilder};
 pub use rmcp::model::CallToolResult;
 pub use service::{McpRegistry, McpServiceRuntime};
 pub use session::{MAX_SSE_SESSIONS, SessionRegistry, SseEvent, SseReceiver};
