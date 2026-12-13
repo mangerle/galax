@@ -223,6 +223,7 @@ struct AdaptiveRuntimeConfig {
     priority_header: http::header::HeaderName,
     reject_status: u16,
     reject_body: bytes::Bytes,
+    retry_after_headers: Arc<[(String, String)]>,
 }
 
 /// 自适应过载保护插件（Adaptive Concurrency & Load Shedding）
@@ -269,17 +270,18 @@ impl AdaptiveConcurrencyPlugin {
             None
         };
 
-        let reject_json = serde_json::json!({
-            "code": config.reject_status,
-            "message": config.reject_message,
-        });
+        let reject_body =
+            PluginAction::reject_json_bytes("Service Unavailable", &config.reject_message);
+        let retry_after_headers: Arc<[(String, String)]> =
+            Arc::from([("Retry-After".to_string(), "1".to_string())]);
 
         Ok(Self {
             controller,
             runtime: AdaptiveRuntimeConfig {
                 priority_header: header_name,
                 reject_status: config.reject_status,
-                reject_body: bytes::Bytes::from(reject_json.to_string()),
+                reject_body,
+                retry_after_headers,
             },
             _cpu_sampler: cpu_sampler,
         })
@@ -322,12 +324,10 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
                 reason
             );
 
-            let headers = vec![("Retry-After".to_string(), "1".to_string())];
-
             return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
                 status: rt.reject_status,
                 body: rt.reject_body.clone(),
-                headers: Some(headers.into()),
+                headers: Some(rt.retry_after_headers.clone()),
                 reason: Some(reason.to_string()),
             }));
         }

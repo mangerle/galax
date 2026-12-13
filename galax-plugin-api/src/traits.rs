@@ -151,8 +151,12 @@ pub enum ResponseBodyAction {
 }
 
 impl PluginAction {
-    /// 统一生成标准格式的短路 JSON 响应体。
-    pub fn reject(status: u16, error: &str, message: &str) -> Self {
+    /// 预序列化标准格式的短路 JSON 响应体（`{"error": ..., "message": ...}`）。
+    ///
+    /// # 设计原理（Why）
+    /// 将错误响应的 JSON 结构收敛到单一原语，既供 `reject` / `reject_with_reason` 复用，
+    /// 也允许高并发插件在初始化阶段预生成不可变 `Bytes` 并在热路径零分配复用。
+    pub fn reject_json_bytes(error: &str, message: &str) -> Bytes {
         #[derive(serde::Serialize)]
         struct RejectBody<'a> {
             error: &'a str,
@@ -160,6 +164,12 @@ impl PluginAction {
         }
         let body = serde_json::to_string(&RejectBody { error, message })
             .unwrap_or_else(|_| r#"{"error":"Internal Server Error","message":""}"#.to_string());
+        Bytes::from(body)
+    }
+
+    /// 统一生成标准格式的短路 JSON 响应体。
+    pub fn reject(status: u16, error: &str, message: &str) -> Self {
+        let body = Self::reject_json_bytes(error, message);
         let reason = if message.is_empty() {
             error.to_string()
         } else {
@@ -167,7 +177,7 @@ impl PluginAction {
         };
         Self::ShortCircuit {
             status,
-            body: Bytes::from(body),
+            body,
             headers: None,
             reason: Some(reason),
         }
@@ -180,16 +190,10 @@ impl PluginAction {
         message: &str,
         reason: impl Into<String>,
     ) -> Self {
-        #[derive(serde::Serialize)]
-        struct RejectBody<'a> {
-            error: &'a str,
-            message: &'a str,
-        }
-        let body = serde_json::to_string(&RejectBody { error, message })
-            .unwrap_or_else(|_| r#"{"error":"Internal Server Error","message":""}"#.to_string());
+        let body = Self::reject_json_bytes(error, message);
         Self::ShortCircuit {
             status,
-            body: Bytes::from(body),
+            body,
             headers: None,
             reason: Some(reason.into()),
         }

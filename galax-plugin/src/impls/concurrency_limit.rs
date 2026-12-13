@@ -114,11 +114,8 @@ impl ConcurrencyLimitPlugin {
     pub fn new(config: ConcurrencyLimitConfig) -> anyhow::Result<Self> {
         Self::validate_config_fields(&config)?;
 
-        let reject_json = serde_json::json!({
-            "code": config.reject_status,
-            "message": config.reject_message,
-        });
-        let reject_body = bytes::Bytes::from(reject_json.to_string());
+        let reject_body =
+            PluginAction::reject_json_bytes("Too Many Requests", &config.reject_message);
 
         Ok(Self {
             max_concurrency: config.max_concurrency,

@@ -335,11 +335,7 @@ impl TimeBasedAccessPlugin {
     pub fn new(config: TimeBasedAccessConfig) -> anyhow::Result<Self> {
         let (tz, parsed_rules) = Self::validate_and_parse(&config)?;
 
-        let reject_json = serde_json::json!({
-            "error": "Forbidden",
-            "message": config.reject_message,
-        });
-        let reject_body = bytes::Bytes::from(reject_json.to_string());
+        let reject_body = PluginAction::reject_json_bytes("Forbidden", &config.reject_message);
 
         Ok(Self {
             policy: config.policy,
