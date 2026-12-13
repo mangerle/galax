@@ -25,20 +25,24 @@ pub enum HeaderTarget {
 #[derive(Debug, Clone)]
 pub struct CompiledRule {
     pub action: HeaderAction,
-    pub target: HeaderTarget,
     pub name: http::header::HeaderName,
     pub value: Option<http::header::HeaderValue>,
 }
 
+/// 请求头/响应头修饰插件（构建期按阶段拆桶为 `request_rules` 与 `response_rules`，热路径零 `target` 分支过滤）。
 #[derive(Debug)]
 pub struct HeaderPlugin {
-    pub rules: Vec<CompiledRule>,
+    pub request_rules: Vec<CompiledRule>,
+    pub response_rules: Vec<CompiledRule>,
 }
 
 impl HeaderPlugin {
-    /// 解析并校验规则列表，同时供构建与控制台配置预检复用。
-    fn compile_rules(config_rules: &[HeaderRule]) -> anyhow::Result<Vec<CompiledRule>> {
-        let mut rules = Vec::with_capacity(config_rules.len());
+    /// 解析、校验并按阶段拆分规则列表。
+    fn compile_rules(
+        config_rules: &[HeaderRule],
+    ) -> anyhow::Result<(Vec<CompiledRule>, Vec<CompiledRule>)> {
+        let mut request_rules = Vec::new();
+        let mut response_rules = Vec::new();
         for rule in config_rules {
             let header_name = http::header::HeaderName::from_str(&rule.name)
                 .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", rule.name, e))?;
@@ -54,19 +58,25 @@ impl HeaderPlugin {
                 None
             };
 
-            rules.push(CompiledRule {
+            let compiled = CompiledRule {
                 action: rule.action,
-                target: rule.target,
                 name: header_name,
                 value: header_value,
-            });
+            };
+            match rule.target {
+                HeaderTarget::Request => request_rules.push(compiled),
+                HeaderTarget::Response => response_rules.push(compiled),
+            }
         }
-        Ok(rules)
+        Ok((request_rules, response_rules))
     }
 
     pub fn new(config_rules: Vec<HeaderRule>) -> anyhow::Result<Self> {
-        let rules = Self::compile_rules(&config_rules)?;
-        Ok(Self { rules })
+        let (request_rules, response_rules) = Self::compile_rules(&config_rules)?;
+        Ok(Self {
+            request_rules,
+            response_rules,
+        })
     }
 }
 impl GatewayPlugin for HeaderPlugin {
@@ -76,11 +86,11 @@ impl GatewayPlugin for HeaderPlugin {
 
     fn phases(&self) -> PluginPhases {
         let mut phases = PluginPhases::EMPTY;
-        for rule in &self.rules {
-            match rule.target {
-                HeaderTarget::Request => phases = phases | PluginPhases::REQUEST_FILTER,
-                HeaderTarget::Response => phases = phases | PluginPhases::RESPONSE_FILTER,
-            }
+        if !self.request_rules.is_empty() {
+            phases = phases | PluginPhases::REQUEST_FILTER;
+        }
+        if !self.response_rules.is_empty() {
+            phases = phases | PluginPhases::RESPONSE_FILTER;
         }
         phases
     }
@@ -91,29 +101,27 @@ impl GatewayPlugin for HeaderPlugin {
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            for rule in &self.rules {
-                if rule.target == HeaderTarget::Request {
-                    let req_header = session.req_header_mut();
-                    match rule.action {
-                        HeaderAction::Add => {
-                            if let Some(ref val) = rule.value {
-                                // 必须使用 append_header 同步更新 HeaderMap 与 CaseMap，防止序列化 panic
-                                req_header
-                                    .append_header(rule.name.clone(), val.clone())
-                                    .map_err(|e| {
-                                        anyhow::anyhow!("追加请求头 [{}] 失败: {:?}", rule.name, e)
-                                    })?;
-                            }
+            let req_header = session.req_header_mut();
+            for rule in &self.request_rules {
+                match rule.action {
+                    HeaderAction::Add => {
+                        if let Some(ref val) = rule.value {
+                            // 必须使用 append_header 同步更新 HeaderMap 与 CaseMap，防止序列化 panic
+                            req_header
+                                .append_header(rule.name.clone(), val.clone())
+                                .map_err(|e| {
+                                    anyhow::anyhow!("追加请求头 [{}] 失败: {:?}", rule.name, e)
+                                })?;
                         }
-                        HeaderAction::Set => {
-                            if let Some(ref val) = rule.value {
-                                // insert_header 逻辑内部会自动覆盖同名 Header 键
-                                req_header.insert_header(rule.name.clone(), val.clone())?;
-                            }
+                    }
+                    HeaderAction::Set => {
+                        if let Some(ref val) = rule.value {
+                            // insert_header 逻辑内部会自动覆盖同名 Header 键
+                            req_header.insert_header(rule.name.clone(), val.clone())?;
                         }
-                        HeaderAction::Remove => {
-                            req_header.remove_header(&rule.name);
-                        }
+                    }
+                    HeaderAction::Remove => {
+                        req_header.remove_header(&rule.name);
                     }
                 }
             }
@@ -128,26 +136,24 @@ impl GatewayPlugin for HeaderPlugin {
         _ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
         let _ = session;
-        for rule in &self.rules {
-            if rule.target == HeaderTarget::Response {
-                match rule.action {
-                    HeaderAction::Add => {
-                        if let Some(ref val) = rule.value {
-                            upstream_response
-                                .append_header(rule.name.clone(), val.clone())
-                                .map_err(|e| {
-                                    anyhow::anyhow!("追加响应头 [{}] 失败: {:?}", rule.name, e)
-                                })?;
-                        }
+        for rule in &self.response_rules {
+            match rule.action {
+                HeaderAction::Add => {
+                    if let Some(ref val) = rule.value {
+                        upstream_response
+                            .append_header(rule.name.clone(), val.clone())
+                            .map_err(|e| {
+                                anyhow::anyhow!("追加响应头 [{}] 失败: {:?}", rule.name, e)
+                            })?;
                     }
-                    HeaderAction::Set => {
-                        if let Some(ref val) = rule.value {
-                            upstream_response.insert_header(rule.name.clone(), val.clone())?;
-                        }
+                }
+                HeaderAction::Set => {
+                    if let Some(ref val) = rule.value {
+                        upstream_response.insert_header(rule.name.clone(), val.clone())?;
                     }
-                    HeaderAction::Remove => {
-                        upstream_response.remove_header(&rule.name);
-                    }
+                }
+                HeaderAction::Remove => {
+                    upstream_response.remove_header(&rule.name);
                 }
             }
         }
@@ -233,14 +239,21 @@ mod tests {
         assert!(config.rules[2].value.is_none());
 
         let plugin = HeaderPlugin::new(config.rules).unwrap();
-        assert_eq!(plugin.rules.len(), 3);
-        assert_eq!(plugin.rules[0].action, HeaderAction::Add);
-        assert_eq!(plugin.rules[0].target, HeaderTarget::Request);
-        assert_eq!(plugin.rules[0].name.as_str(), "x-request-add"); // http HeaderName will be lowercase
+        assert_eq!(plugin.request_rules.len(), 2);
+        assert_eq!(plugin.response_rules.len(), 1);
+        assert_eq!(plugin.request_rules[0].action, HeaderAction::Add);
+        assert_eq!(plugin.request_rules[0].name.as_str(), "x-request-add"); // http HeaderName will be lowercase
         assert_eq!(
-            plugin.rules[0].value.as_ref().unwrap().to_str().unwrap(),
+            plugin.request_rules[0]
+                .value
+                .as_ref()
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "add-val"
         );
+        assert_eq!(plugin.response_rules[0].action, HeaderAction::Set);
+        assert_eq!(plugin.response_rules[0].name.as_str(), "x-response-set");
     }
 
     #[test]

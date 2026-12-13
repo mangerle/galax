@@ -268,7 +268,13 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
                 if h.is_empty() {
                     continue;
                 }
-                if h == "*" || !plugin.runtime.vary_headers.contains(&h) {
+                if h == "*"
+                    || !plugin
+                        .runtime
+                        .vary_headers
+                        .iter()
+                        .any(|header| header.as_str() == h)
+                {
                     ctx.get_state_mut::<PendingCacheState>().unwrap().skip = true;
                 }
             }
@@ -303,7 +309,13 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
                 if h.is_empty() {
                     continue;
                 }
-                if h == "*" || !plugin.runtime.vary_headers.contains(&h) {
+                if h == "*"
+                    || !plugin
+                        .runtime
+                        .vary_headers
+                        .iter()
+                        .any(|header| header.as_str() == h)
+                {
                     ctx2.get_state_mut::<PendingCacheState>().unwrap().skip = true;
                 }
             }
@@ -346,10 +358,11 @@ fn test_auth_cache_isolation_without_vary() {
     // 模拟 response_filter: 检查凭据与 public 响应
     let state = ctx.get_state_mut::<PendingCacheState>().unwrap();
     if state.has_auth_header {
-        let auth_in_vary =
-            plugin.runtime.vary_headers.iter().any(|h| {
-                h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("cookie")
-            });
+        let auth_in_vary = plugin
+            .runtime
+            .vary_headers
+            .iter()
+            .any(|h| *h == http::header::AUTHORIZATION || *h == http::header::COOKIE);
         if !auth_in_vary {
             state.skip = true;
         }

@@ -19,17 +19,6 @@ const MAX_LOG_SNIPPET_BYTES: usize = 128;
 /// 请求体大于该阈值时将多轮 URL 解码与 RegexSet 扫描卸载到 `spawn_blocking`，避免阻塞 Tokio Worker。
 const WAF_BODY_OFFLOAD_THRESHOLD: usize = 8 * 1024;
 
-/// 判断请求头名称是否属于认证/会话敏感头，命中时禁止在拦截日志中明文输出头值。
-fn is_sensitive_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("cookie")
-        || name.eq_ignore_ascii_case("set-cookie")
-        || name.eq_ignore_ascii_case("x-api-key")
-        || name.eq_ignore_ascii_case("x-auth-token")
-        || name.eq_ignore_ascii_case("x-access-token")
-}
-
 /// 按 UTF-8 字符边界安全截断日志片段，防止超长载荷写满日志。
 fn redact_for_log(value: &str) -> Cow<'_, str> {
     if value.len() <= MAX_LOG_SNIPPET_BYTES {
@@ -44,7 +33,7 @@ fn redact_for_log(value: &str) -> Cow<'_, str> {
 
 /// 对请求头值进行日志安全脱敏：敏感头一律替换为 `[REDACTED]`，其余头做安全截断。
 fn redact_header_for_log<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
-    if is_sensitive_header(name) {
+    if crate::impls::is_sensitive_header(name) {
         Cow::Borrowed("[REDACTED]")
     } else {
         redact_for_log(value)

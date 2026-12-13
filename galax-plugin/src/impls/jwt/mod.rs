@@ -2,8 +2,7 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
-use galax_model::url_util::percent_decode;
-use http::header::HeaderName;
+use http::header::{AUTHORIZATION, HeaderName};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, errors::ErrorKind};
 use pingora::proxy::Session;
 use serde::Deserialize;
@@ -12,7 +11,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use super::rebuild_uri_with_query;
+use super::{query_values, rebuild_uri_with_query, strip_prefix_ignore_case};
 
 /// JWT 插件配置。
 ///
@@ -66,7 +65,7 @@ pub struct JwtConfig {
 pub struct JwtPlugin {
     decoding_key: DecodingKey,
     validation: Validation,
-    header_name: String,
+    header_name: HeaderName,
     token_prefix: String,
     query_name: Option<String>,
     /// (claim 名, 下游 header 名),header 名已预解析
@@ -121,12 +120,16 @@ impl JwtPlugin {
             None => Vec::new(),
         };
 
+        let header_name = match config.header_name {
+            Some(ref raw) => HeaderName::from_str(raw)
+                .map_err(|e| anyhow::anyhow!("无效的 JWT 提取 header 名 [{}]: {}", raw, e))?,
+            None => AUTHORIZATION,
+        };
+
         Ok(Self {
             decoding_key,
             validation,
-            header_name: config
-                .header_name
-                .unwrap_or_else(|| "Authorization".to_string()),
+            header_name,
             token_prefix: config.token_prefix.unwrap_or_else(|| "Bearer ".to_string()),
             query_name: config.query_name,
             inject_claims,
@@ -362,7 +365,7 @@ fn build_decoding_key(algorithm: Algorithm, config: &JwtConfig) -> anyhow::Resul
 /// token=valid)时首个失效即误判 401,合法客户端或被复写 query 的代理被拒绝。
 fn extract_token(
     session: &Session,
-    header_name: &str,
+    header_name: &HeaderName,
     token_prefix: &str,
     query_name: &Option<String>,
 ) -> Vec<(String, TokenSource)> {
@@ -374,15 +377,9 @@ fn extract_token(
         .get(header_name)
         .and_then(|v| v.to_str().ok())
     {
-        // 前缀剥离大小写不敏感(默认 "Bearer "):"bearer xxx" 也接受,标准客户端
-        // 可能使用任意大小写组合。
         let token = raw
             .strip_prefix(token_prefix)
             .or_else(|| strip_prefix_ignore_case(raw, token_prefix));
-        // 配置了前缀(默认 "Bearer ")但请求头不以该前缀开头:不加候选,不把整个
-        // raw 值当 token。旧实现 unwrap_or(raw) 使前缀仅具「提示性」——依赖
-        // 「只接受 Bearer 令牌」的运维假设得不到保证,裸 JWT 也会通过验签。
-        // 前缀为空串时 strip_prefix("") 恒成功,不影响「未配置前缀」的兼容路径。
         if let Some(token) = token {
             let token = token.trim();
             if !token.is_empty() {
@@ -394,7 +391,7 @@ fn extract_token(
     if let Some(name) = query_name
         && let Some(q) = session.req_header().uri.query()
     {
-        for v in query_values(q, name) {
+        for v in query_values(q, name, false) {
             if candidates.len() >= MAX_TOKEN_CANDIDATES {
                 log::debug!(
                     "Jwt 插件: 候选令牌数量达到上限 {}，已截断多余 query 令牌",
@@ -402,79 +399,17 @@ fn extract_token(
                 );
                 break;
             }
-            candidates.push((v, TokenSource::Query));
+            candidates.push((v.into_owned(), TokenSource::Query));
         }
     }
     candidates
 }
 
-/// 返回 query 串中指定参数名的**全部**非空取值(percent-decode + trim 后)。
-fn query_values<'a>(query: &'a str, name: &'a str) -> impl Iterator<Item = String> + 'a {
-    query.split('&').filter_map(move |pair| {
-        let (k, v) = pair.split_once('=')?;
-        if percent_decode(k) != name {
-            return None;
-        }
-        let v = percent_decode(v);
-        let v = v.trim();
-        if v.is_empty() {
-            None
-        } else {
-            Some(v.to_string())
-        }
-    })
-}
-
-/// 从 query 串中剔除指定参数(凭证剥离用),返回剔除后的 query 串;
-/// 无匹配参数时返回 None(调用方保持原 URI 零改动)。
-///
-/// **按原始字节剔除,不整体重编码**(同 ApiKey 插件):Serializer 重建会改变
-/// 其余参数的字节,与同路由签名类插件的验签材料不一致。
-///
-/// key 比较与认证侧同口径:两侧均对 key 做 percent_decode 后再比较,
-/// percent-encoded 参数名(如 `?to%6Ben=xxx`)在认证与剥离两侧行为一致。
-/// 从 query string 中按名取值,并对值做 URL 解码(`+` -> 空格, `%xx` -> 字节)。
-/// JWT 的 base64url 字符集本身不含需编码的字符,但客户端按标准仍可能
-/// percent 编码整个 query 值,不解码会导致「签名明明合法却校验必失败」。
-///
-/// key 同样做 percent-decode 后比较:与 `strip_query_param` 保持一致,
-/// 使 percent-encoded 参数名(如 `?to%6Ben=xxx`)在认证与剥离两侧行为统一。
-///
-/// 认证侧已改用 [`query_values`] 扫描全部同名取值;本函数仅保留供单测验证
-/// 取值口径。
 #[cfg(test)]
 fn parse_query_value(query: &str, name: &str) -> Option<String> {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && percent_decode(k) == name
-        {
-            // 先解码后 trim(与 api_key 的 form_urlencoded 实现同口径):
-            // 旧实现 trim 在解码前,客户端发送 `?token=%20abc%20`(percent
-            // 编码的空格)时解码结果是前后带空格的 " abc ",验签必失败。
-            let v = percent_decode(v);
-            let v = v.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// 忽略大小写的前缀剥离。
-///
-/// prefix 通常为 ASCII("Bearer "),但 header 值可能以多字节 UTF-8 字符紧跟其后
-/// (如 "Beareré",é 占 2 字节可能横跨 prefix.len() 边界)——直接按字节切片会 panic,
-/// 必须先校验 `is_char_boundary`。非边界时返回 None,由调用方回退原值(验签失败 401)。
-fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len()
-        && s.is_char_boundary(prefix.len())
-        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
-    {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    query_values(query, name, false)
+        .next()
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// 将 claim 值转为可注入 header 的字符串。数组取字符串元素逗号拼接(常用于 groups/roles),

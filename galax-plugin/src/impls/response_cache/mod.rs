@@ -63,7 +63,8 @@ pub struct ResponseCachePlugin {
 }
 
 impl ResponseCachePlugin {
-    pub fn new(config: ResponseCacheConfig) -> anyhow::Result<Self> {
+    pub(super) fn new_for_config(config: ResponseCacheConfig) -> anyhow::Result<Self> {
+        let runtime = build_runtime(&config)?;
         let uses_default_bounds = config.max_memory_bytes == SHARED_CACHE_DEFAULT_BYTES
             && config.max_entries == SHARED_CACHE_DEFAULT_ENTRIES;
         let cache = if !uses_default_bounds && config.max_memory_bytes > 0 {
@@ -75,7 +76,6 @@ impl ResponseCachePlugin {
             CacheStore::SharedOrLazy(OnceLock::new())
         };
 
-        let runtime = build_runtime(&config);
         Ok(Self {
             cache,
             runtime,
@@ -83,6 +83,10 @@ impl ResponseCachePlugin {
             max_entries: config.max_entries,
             body_budget: BodyBudgetCell::default(),
         })
+    }
+
+    pub fn new(config: ResponseCacheConfig) -> anyhow::Result<Self> {
+        Self::new_for_config(config)
     }
 
     /// 规范化生成缓存 Key："{HOST}:{METHOD}:{PATH}[#{VARY_HEADERS}][?{SORTED_QUERY}]" (SEC-2 Host 隔离, 跨用户 Header 隔离)
@@ -137,7 +141,8 @@ mod filters;
 impl GatewayPluginWithConfig for ResponseCachePlugin {
     type Config = ResponseCacheConfig;
 
-    fn validate_config(_config: Self::Config) -> crate::PluginResult<()> {
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        let _ = build_runtime(&config)?;
         Ok(())
     }
 

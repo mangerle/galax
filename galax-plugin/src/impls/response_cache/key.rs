@@ -43,7 +43,7 @@ impl ResponseCacheKey {
             scope,
         } = input;
         let query_len = query.map_or(0, str::len);
-        let vary_name_len: usize = runtime.vary_headers.iter().map(String::len).sum();
+        let vary_name_len: usize = runtime.vary_headers.iter().map(|h| h.as_str().len()).sum();
         let capacity = 64usize
             .saturating_add(runtime.namespace.len())
             .saturating_add(host.map_or(0, str::len))
@@ -71,7 +71,7 @@ impl ResponseCacheKey {
             let mut header_started = false;
             for header_name in &runtime.vary_headers {
                 let mut values = request_headers
-                    .get_all(header_name.as_str())
+                    .get_all(header_name)
                     .iter()
                     .filter_map(|value| value.to_str().ok());
                 let Some(first) = values.next() else {
@@ -79,7 +79,7 @@ impl ResponseCacheKey {
                 };
                 key.push(if header_started { '&' } else { '#' });
                 header_started = true;
-                key.push_str(header_name);
+                key.push_str(header_name.as_str());
                 key.push('=');
                 key.push_str(first);
                 for value in values {

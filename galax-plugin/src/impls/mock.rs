@@ -6,7 +6,6 @@ use crate::traits::{
 use http::HeaderValue;
 use http::header::{CONTENT_TYPE, HeaderName};
 use pingora::proxy::Session;
-use rand::random_range;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -37,25 +36,8 @@ pub struct MockConfig {
     pub delay: Option<MockDelay>,
 }
 
-/// 响应延迟模式
-#[derive(Deserialize)]
-#[serde(tag = "mode", rename_all = "lowercase")]
-pub enum MockDelay {
-    /// 固定延迟
-    Fixed { ms: u64 },
-    /// 随机延迟,闭区间 [min_ms, max_ms] 均匀分布
-    Random { min_ms: u64, max_ms: u64 },
-}
-
-impl MockDelay {
-    /// 采样得到本次请求的延迟毫秒数。固定模式返回常量,随机模式在闭区间内均匀采样。
-    fn sample_ms(&self) -> u64 {
-        match self {
-            MockDelay::Fixed { ms } => *ms,
-            MockDelay::Random { min_ms, max_ms } => random_range(*min_ms..=*max_ms),
-        }
-    }
-}
+/// 响应延迟模式（复用公共 `DelaySpec`）。
+pub type MockDelay = crate::impls::DelaySpec;
 
 pub struct MockPlugin {
     status: u16,
@@ -75,28 +57,11 @@ impl MockPlugin {
             anyhow::bail!("无效的 HTTP 状态码: {status},必须落在 200..=599");
         }
 
-        // 随机延迟区间校验:上界不能小于下界
-        if let Some(MockDelay::Random { min_ms, max_ms }) = config.delay
-            && max_ms < min_ms
-        {
-            anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
-        }
-
         // 延迟上限(与 FaultInjection 同口径):注入的 sleep 占用 Pingora worker
         // 请求槽,过大配置等于配置型 DoS(worker 数量有限,每请求阻塞占一个并发槽)。
         const MAX_DELAY_MS: u64 = 60_000;
         if let Some(delay) = &config.delay {
-            let max_delay_ms = match delay {
-                MockDelay::Fixed { ms } => *ms,
-                MockDelay::Random { max_ms, .. } => *max_ms,
-            };
-            if max_delay_ms > MAX_DELAY_MS {
-                anyhow::bail!(
-                    "Mock 延迟上限为 {}ms, 当前配置最大 {}ms",
-                    MAX_DELAY_MS,
-                    max_delay_ms
-                );
-            }
+            delay.validate(MAX_DELAY_MS, "Mock")?;
         }
         Ok(())
     }

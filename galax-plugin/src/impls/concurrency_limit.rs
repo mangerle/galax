@@ -1,6 +1,6 @@
 use super::client_ip::resolve_client_ip;
 use crate::context::PluginCtx;
-use crate::impls::default_503;
+use crate::impls::{ReleaseFlag, default_503};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -10,7 +10,7 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 fn default_concurrency_reject_msg() -> String {
@@ -88,7 +88,7 @@ type IpGuardInfo = Option<(IpAddr, Arc<IpCounterTable>)>;
 struct ConcurrencyGuard {
     counter: Arc<AtomicUsize>,
     ip_info: IpGuardInfo,
-    decremented: AtomicBool,
+    released: ReleaseFlag,
 }
 
 impl ConcurrencyGuard {
@@ -96,12 +96,12 @@ impl ConcurrencyGuard {
         Self {
             counter,
             ip_info,
-            decremented: AtomicBool::new(false),
+            released: ReleaseFlag::new(),
         }
     }
 
     fn release(&self) {
-        if !self.decremented.swap(true, Ordering::Relaxed) {
+        if self.released.try_claim() {
             // 安全递减，防止极端异常下 usize 下溢 (问题 22)
             let prev = galax_model::atomic_saturating_dec(&self.counter, Ordering::Relaxed);
             // 当计数归零时，若为 IP 计数器则主动淘汰条目防止内存泄漏 (RES-2)

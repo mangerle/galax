@@ -11,7 +11,6 @@ pub use timeout::{format_grpc_timeout, parse_grpc_timeout};
 use crate::context::{GrpcStatusState, PluginCtx};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
-    ResponseBodyAction,
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -74,10 +73,11 @@ impl GatewayPlugin for GrpcGovernancePlugin {
     }
 
     fn phases(&self) -> PluginPhases {
-        PluginPhases::REQUEST_FILTER
-            | PluginPhases::RESPONSE_FILTER
-            | PluginPhases::RESPONSE_BODY_FILTER
-            | PluginPhases::LOGGING
+        let mut phases = PluginPhases::RESPONSE_FILTER;
+        if self.log_details {
+            phases = phases | PluginPhases::REQUEST_FILTER | PluginPhases::LOGGING;
+        }
+        phases
     }
 
     fn request_filter<'a>(
@@ -128,16 +128,6 @@ impl GatewayPlugin for GrpcGovernancePlugin {
         }
 
         Ok(())
-    }
-
-    fn response_body_filter(
-        &self,
-        _session: &mut Session,
-        _body: &mut Option<bytes::Bytes>,
-        _end_of_stream: bool,
-        _ctx: &mut PluginCtx,
-    ) -> crate::PluginResult<ResponseBodyAction> {
-        Ok(ResponseBodyAction::Continue)
     }
 
     fn logging(&self, _session: &mut Session, ctx: &mut PluginCtx) {

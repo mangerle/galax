@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 /// 插件集由**编译期 inventory 收集**决定(各插件文件中的 `inventory::submit!`
 /// 在构建时自动汇聚),`new()` 时一次性装入,运行期不支持增删注册。
 pub struct PluginRegistry {
-    // 采用静态引用的 HashMap，避免任何运行期内存管理开销
-    creators: HashMap<String, &'static dyn PluginCreator>,
+    // 直接使用插件静态名称 &'static str 作键，避免启动注册时的堆 String 分配
+    creators: HashMap<&'static str, &'static dyn PluginCreator>,
 }
 
 impl Default for PluginRegistry {
@@ -40,7 +40,7 @@ impl PluginRegistry {
     /// 运行期注册是死 API,故不对外暴露。
     fn register(&mut self, creator: &'static dyn PluginCreator) {
         let name = creator.plugin_name();
-        if self.creators.insert(name.to_string(), creator).is_some() {
+        if self.creators.insert(name, creator).is_some() {
             log::warn!(
                 "插件创建器 [name={}] 存在同名重复注册，旧创建器已被覆盖",
                 name
@@ -69,13 +69,11 @@ impl PluginRegistry {
         let name = &def.name;
         let args = def.args.as_ref();
 
-        let creator =
-            self.creators
-                .get(name)
-                .copied()
-                .ok_or_else(|| PluginError::UnknownPlugin {
-                    plugin: name.clone(),
-                })?;
+        let creator = self.creators.get(name.as_str()).copied().ok_or_else(|| {
+            PluginError::UnknownPlugin {
+                plugin: name.clone(),
+            }
+        })?;
         let plugin = creator
             .create(args)
             .map_err(|error| error.with_plugin(name).with_operation("创建"))?;
@@ -89,13 +87,11 @@ impl PluginRegistry {
     /// 提前为「保存即报错」,用户当场看到缺失字段等具体原因。
     pub fn validate(&self, def: &galax_model::PluginDefinition) -> PluginResult<()> {
         let name = &def.name;
-        let creator =
-            self.creators
-                .get(name)
-                .copied()
-                .ok_or_else(|| PluginError::UnknownPlugin {
-                    plugin: name.clone(),
-                })?;
+        let creator = self.creators.get(name.as_str()).copied().ok_or_else(|| {
+            PluginError::UnknownPlugin {
+                plugin: name.clone(),
+            }
+        })?;
         creator
             .validate(def.args.as_ref())
             .map_err(|error| error.with_plugin(name).with_operation("校验配置"))

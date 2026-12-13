@@ -38,25 +38,8 @@ pub struct DelayFaultConfig {
     pub spec: FaultDelaySpec,
 }
 
-/// 延迟规格
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "mode", rename_all = "lowercase")]
-pub enum FaultDelaySpec {
-    /// 固定延迟毫秒数
-    Fixed { ms: u64 },
-    /// 随机延迟闭区间 [min_ms, max_ms] 均匀采样
-    Random { min_ms: u64, max_ms: u64 },
-}
-
-impl FaultDelaySpec {
-    /// 采样计算本次请求的延迟毫秒数
-    fn sample_ms(&self) -> u64 {
-        match self {
-            FaultDelaySpec::Fixed { ms } => *ms,
-            FaultDelaySpec::Random { min_ms, max_ms } => random_range(*min_ms..=*max_ms),
-        }
-    }
-}
+/// 延迟规格（复用公共 `DelaySpec`）。
+pub type FaultDelaySpec = crate::impls::DelaySpec;
 
 /// 错误中断配置细节
 #[derive(Debug, Clone, Deserialize)]
@@ -81,15 +64,22 @@ pub struct HeaderMatchRule {
     pub value: Option<String>,
 }
 
+struct CompiledHeaderMatchRule {
+    name: HeaderName,
+    value: Option<String>,
+}
+
 pub struct FaultInjectionPlugin {
     delay: Option<DelayFaultConfig>,
     abort: Option<AbortFaultConfig>,
-    match_header: Option<HeaderMatchRule>,
+    match_header: Option<CompiledHeaderMatchRule>,
 }
 
 impl FaultInjectionPlugin {
-    /// 校验 FaultInjection 配置字段合法性（无副作用，供构建与预检复用）。
-    fn validate_config_fields(config: &FaultInjectionConfig) -> anyhow::Result<()> {
+    /// 校验 FaultInjection 配置字段合法性并预编译匹配头名。
+    fn compile_validated(
+        config: &FaultInjectionConfig,
+    ) -> anyhow::Result<Option<CompiledHeaderMatchRule>> {
         if config.delay.is_none() && config.abort.is_none() {
             anyhow::bail!("FaultInjection 插件必须配置 delay 或 abort 至少一项");
         }
@@ -101,25 +91,8 @@ impl FaultInjectionPlugin {
                     delay.percentage
                 );
             }
-            let max_delay_ms = match &delay.spec {
-                FaultDelaySpec::Fixed { ms } => *ms,
-                FaultDelaySpec::Random { min_ms, max_ms } => {
-                    if max_ms < min_ms {
-                        anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
-                    }
-                    *max_ms
-                }
-            };
-            // 延迟上限:注入的 sleep 占用 Pingora worker 请求槽,过大配置等于
-            // 配置型 DoS(worker 数量有限,每个请求阻塞期间占用一个并发槽)。
             const MAX_DELAY_MS: u64 = 60_000;
-            if max_delay_ms > MAX_DELAY_MS {
-                anyhow::bail!(
-                    "延迟注入上限为 {}ms, 当前配置最大 {}ms",
-                    MAX_DELAY_MS,
-                    max_delay_ms
-                );
-            }
+            delay.spec.validate(MAX_DELAY_MS, "FaultInjection")?;
         }
 
         if let Some(abort) = &config.abort {
@@ -129,40 +102,39 @@ impl FaultInjectionPlugin {
                     abort.percentage
                 );
             }
-            // 1xx 是信息性响应,无 body 语义,不能作为最终响应下发(客户端会解析错乱)
             if !(200..=599).contains(&abort.status) {
                 anyhow::bail!("无效的 HTTP 状态码: {}, 必须落在 200..=599", abort.status);
             }
         }
 
-        // match_header.name 构建期校验:非法头名(空格/非 ASCII 等)在运行期
-        // 经 http crate 隐式转换后 `headers.get` 恒返回 None,规则永不匹配,
-        // 故障注入整体静默关闭(fail-open,混沌测试放行)——与 GrayRelease/
-        // RequestId/TrafficColoration 的构建期校验口径对齐,配错当场报错。
         if let Some(rule) = &config.match_header {
-            http::header::HeaderName::from_str(&rule.name).map_err(|e| {
+            let name = HeaderName::from_str(&rule.name).map_err(|e| {
                 anyhow::anyhow!(
                     "match_header.name [{}] 不是合法的 HTTP 头名: {}",
                     rule.name,
                     e
                 )
             })?;
+            return Ok(Some(CompiledHeaderMatchRule {
+                name,
+                value: rule.value.clone(),
+            }));
         }
 
-        Ok(())
+        Ok(None)
     }
 
     pub fn new(config: FaultInjectionConfig) -> anyhow::Result<Self> {
-        Self::validate_config_fields(&config)?;
+        let match_header = Self::compile_validated(&config)?;
 
         Ok(Self {
             delay: config.delay,
             abort: config.abort,
-            match_header: config.match_header,
+            match_header,
         })
     }
 
-    /// 检查请求是否满足 Header 匹配条件
+    /// 检查请求是否满足 Header 匹配条件（使用构造期预编译的 `HeaderName` 直接查表）。
     fn matches_header(&self, session: &Session) -> bool {
         let Some(rule) = &self.match_header else {
             return true; // 未设置匹配条件，对所有请求生效
@@ -281,7 +253,8 @@ impl GatewayPluginWithConfig for FaultInjectionPlugin {
     type Config = FaultInjectionConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
+        let _ = Self::compile_validated(&config)?;
+        Ok(())
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {

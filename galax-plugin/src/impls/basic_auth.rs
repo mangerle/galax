@@ -160,8 +160,17 @@ impl BasicAuthPlugin {
             _ => return None,
         };
 
-        let decoded_bytes = BASE64_STANDARD.decode(b64_payload).ok()?;
-        let decoded_str = std::str::from_utf8(&decoded_bytes).ok()?;
+        let mut stack_buf = [0u8; 512];
+        let heap_buf: Vec<u8>;
+        let decoded_bytes: &[u8] = match BASE64_STANDARD.decode_slice(b64_payload, &mut stack_buf) {
+            Ok(len) => &stack_buf[..len],
+            Err(base64::DecodeSliceError::OutputSliceTooSmall) => {
+                heap_buf = BASE64_STANDARD.decode(b64_payload).ok()?;
+                &heap_buf
+            }
+            Err(_) => return None,
+        };
+        let decoded_str = std::str::from_utf8(decoded_bytes).ok()?;
 
         let (username, password) = decoded_str.split_once(':')?;
 

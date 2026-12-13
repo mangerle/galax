@@ -194,7 +194,7 @@ pub(super) fn is_not_modified_since(ims_str: &str, last_mod_str: &str) -> bool {
 
 /// 零堆分配判断 ASCII 字符串是否包含指定小写子串（忽略大小写）。
 #[inline]
-fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+pub(super) fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
     if n.is_empty() {

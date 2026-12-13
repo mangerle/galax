@@ -69,29 +69,23 @@ impl GatewayPlugin for RequestIdPlugin {
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            // 1. 检查请求中是否已存在请求 ID（借用 &str 比对）
-            let existing_id = session
+            // 1. 请求头已携带合法 Request-ID 时直接原样透传（零 String 分配、零头重建与二次插表）
+            if let Some(existing) = session
                 .req_header()
                 .headers
                 .get(&self.header_name)
-                .and_then(|v| v.to_str().ok());
+                .and_then(|v| v.to_str().ok())
+            {
+                log::debug!("RequestId 插件：检测到已有请求 ID，沿用 [{}]", existing);
+                return Ok(PluginAction::Continue);
+            }
 
-            let request_id = if let Some(id) = existing_id {
-                // 沿用上游或客户端传入的 ID，保障链路完整性
-                // 转换为所有权的 String，以便解开对 session 的不可变借用以注入头部
-                log::debug!("RequestId 插件：检测到已有请求 ID，沿用 [{}]", id);
-                id.to_string()
-            } else {
-                // 按配置算法生成全局唯一新 ID
-                let new_id = self.algorithm.generate();
-                log::debug!("RequestId 插件：生成新的请求 ID [{}]", new_id);
-                new_id
-            };
-
-            // 2. 将请求 ID 注入请求头（确保上游服务始终能读取到 ID，直接使用 precompiled 的 header_name）
+            // 2. 按配置算法生成全局唯一新 ID 并注入预编译请求头
+            let new_id = self.algorithm.generate();
+            log::debug!("RequestId 插件：生成新的请求 ID [{}]", new_id);
             session
                 .req_header_mut()
-                .insert_header(self.header_name.clone(), request_id.as_str())
+                .insert_header(self.header_name.clone(), new_id.as_str())
                 .map_err(|e| anyhow::anyhow!("RequestId 插件注入请求头失败: {:?}", e))?;
 
             Ok(PluginAction::Continue)

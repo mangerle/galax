@@ -1,4 +1,6 @@
 use super::ResponseCacheConfig;
+use http::header::HeaderName;
+use std::str::FromStr;
 
 /// ResponseCache 可热更新运行时配置。
 pub(super) struct ResponseCacheRuntime {
@@ -9,21 +11,30 @@ pub(super) struct ResponseCacheRuntime {
     pub(super) cacheable_status: Vec<u16>,
     pub(super) cacheable_methods: Vec<String>,
     pub(super) vary_query: bool,
-    pub(super) vary_headers: Vec<String>,
+    pub(super) vary_headers: Vec<HeaderName>,
 }
 
-pub(super) fn build_runtime(config: &ResponseCacheConfig) -> ResponseCacheRuntime {
+pub(super) fn build_runtime(config: &ResponseCacheConfig) -> anyhow::Result<ResponseCacheRuntime> {
     let cacheable_methods: Vec<String> = config
         .cacheable_methods
         .iter()
         .map(|method| method.to_uppercase())
         .collect();
-    let vary_headers: Vec<String> = config
-        .vary_headers
-        .iter()
-        .map(|header| header.trim().to_lowercase())
-        .filter(|header| !header.is_empty())
-        .collect();
+    let mut vary_headers = Vec::with_capacity(config.vary_headers.len());
+    for raw in &config.vary_headers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let header_name = HeaderName::from_str(trimmed).map_err(|e| {
+            anyhow::anyhow!(
+                "ResponseCache vary_headers 包含非法 HTTP 头名 [{}]: {}",
+                raw,
+                e
+            )
+        })?;
+        vary_headers.push(header_name);
+    }
     let namespace = format!(
         "{}:{:?}:{:?}:{:?}:{:?}",
         config.max_body_size,
@@ -32,7 +43,7 @@ pub(super) fn build_runtime(config: &ResponseCacheConfig) -> ResponseCacheRuntim
         cacheable_methods,
         vary_headers
     );
-    ResponseCacheRuntime {
+    Ok(ResponseCacheRuntime {
         namespace,
         default_ttl_secs: config.default_ttl_secs,
         max_body_size: config.max_body_size,
@@ -40,5 +51,5 @@ pub(super) fn build_runtime(config: &ResponseCacheConfig) -> ResponseCacheRuntim
         cacheable_methods,
         vary_query: config.vary_query,
         vary_headers,
-    }
+    })
 }

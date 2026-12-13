@@ -3,9 +3,11 @@ use crate::impls::{default_false, default_true};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
+use http::header::HeaderName;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -47,7 +49,7 @@ struct DebugState {
 
 /// 调试响应头注入插件：在收到指定 Debug 请求头（如 X-Debug: true）时，在响应头注入网关路由、耗时、上游等调试诊断元数据。
 pub struct DebugHeadersPlugin {
-    trigger_header: String,
+    trigger_header: HeaderName,
     trigger_value: Option<String>,
     include_route_id: bool,
     include_plugins: bool,
@@ -58,20 +60,22 @@ pub struct DebugHeadersPlugin {
 }
 
 impl DebugHeadersPlugin {
-    /// 校验 DebugHeaders 配置字段合法性（无环境变量读取与日志副作用）。
-    fn validate_config_fields(config: &DebugHeadersConfig) -> anyhow::Result<()> {
-        if config.trigger_header.trim().is_empty() {
+    /// 校验并预编译 `trigger_header` 为 `HeaderName`。
+    fn compile_trigger_header(config: &DebugHeadersConfig) -> anyhow::Result<HeaderName> {
+        let trimmed = config.trigger_header.trim();
+        if trimmed.is_empty() {
             anyhow::bail!("DebugHeaders 插件 trigger_header 不能为空");
         }
-        Ok(())
+        HeaderName::from_str(trimmed)
+            .map_err(|e| anyhow::anyhow!("DebugHeaders trigger_header [{}] 非法: {}", trimmed, e))
     }
 
     pub fn new(config: DebugHeadersConfig) -> anyhow::Result<Self> {
-        Self::validate_config_fields(&config)?;
+        let trigger_header = Self::compile_trigger_header(&config)?;
         if config.trigger_value.is_none() {
             log::warn!(
                 "DebugHeaders 插件未配置 trigger_value 凭证密钥，任何携带 [{}] 请求头的客户端均可获取内部拓扑元数据",
-                config.trigger_header
+                trigger_header
             );
         }
 
@@ -80,7 +84,7 @@ impl DebugHeadersPlugin {
         });
 
         Ok(Self {
-            trigger_header: config.trigger_header,
+            trigger_header,
             trigger_value: config.trigger_value,
             include_route_id: config.include_route_id,
             include_plugins: config.include_plugins,
@@ -181,7 +185,8 @@ impl GatewayPluginWithConfig for DebugHeadersPlugin {
     type Config = DebugHeadersConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
+        let _ = Self::compile_trigger_header(&config)?;
+        Ok(())
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {

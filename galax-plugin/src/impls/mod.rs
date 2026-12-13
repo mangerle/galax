@@ -1,3 +1,122 @@
+/// 通用延迟规格（收敛 `Mock` 与 `FaultInjection` 重复定义的延迟枚举、校验与随机采样逻辑）。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum DelaySpec {
+    /// 固定延迟毫秒数
+    Fixed { ms: u64 },
+    /// 随机延迟闭区间 `[min_ms, max_ms]` 均匀采样
+    Random { min_ms: u64, max_ms: u64 },
+}
+
+impl DelaySpec {
+    /// 校验随机延迟区间顺序与最大延迟上限（防 worker 请求槽阻塞型 DoS）。
+    pub(super) fn validate(&self, max_delay_ms: u64, plugin_label: &str) -> anyhow::Result<()> {
+        let upper = match self {
+            Self::Fixed { ms } => *ms,
+            Self::Random { min_ms, max_ms } => {
+                if max_ms < min_ms {
+                    anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
+                }
+                *max_ms
+            }
+        };
+        if upper > max_delay_ms {
+            anyhow::bail!("{plugin_label} 延迟上限为 {max_delay_ms}ms, 当前配置最大 {upper}ms");
+        }
+        Ok(())
+    }
+
+    /// 采样得到本次请求的延迟毫秒数。
+    #[inline]
+    pub fn sample_ms(&self) -> u64 {
+        match self {
+            Self::Fixed { ms } => *ms,
+            Self::Random { min_ms, max_ms } => rand::random_range(*min_ms..=*max_ms),
+        }
+    }
+}
+
+/// 幂等原子释放标记（收敛并发守卫 `ConcurrencyGuard` 与 `AdaptiveConcurrencyGuard` 的重复 CAS 状态位）。
+pub(super) struct ReleaseFlag(std::sync::atomic::AtomicBool);
+
+impl ReleaseFlag {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// 抢占唯一一次释放权，首次调用返回 `true`，后续重复或 Drop 触发返回 `false`。
+    #[inline]
+    pub(super) fn try_claim(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+/// 判断 HTTP 头名是否属于认证/凭据敏感头（统一用于日志脱敏与流量镜像剥离，消除双份清单不一致）。
+#[inline]
+pub(super) fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-signature")
+        || name.eq_ignore_ascii_case("x-auth-token")
+        || name.eq_ignore_ascii_case("x-access-token")
+}
+
+/// 零堆分配 ASCII 大小写不敏感前缀剥离（含 UTF-8 字符边界安全检查）。
+#[inline]
+pub(super) fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// 返回 query 串中指定参数名的全部非空取值（先解码再 trim，按模式决定是否将 `+` 视为 Form 空格）。
+pub(super) fn query_values<'a>(
+    query: &'a str,
+    name: &'a str,
+    decode_form_plus: bool,
+) -> impl Iterator<Item = std::borrow::Cow<'a, str>> + 'a {
+    let raw_pairs: Box<
+        dyn Iterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)> + 'a,
+    > = if decode_form_plus {
+        Box::new(url::form_urlencoded::parse(query.as_bytes()))
+    } else {
+        Box::new(query.split('&').filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            Some((
+                std::borrow::Cow::Owned(galax_model::url_util::percent_decode(k)),
+                std::borrow::Cow::Owned(galax_model::url_util::percent_decode(v)),
+            ))
+        }))
+    };
+    raw_pairs
+        .filter(move |(k, _)| k == name)
+        .filter_map(|(_, v)| match v {
+            std::borrow::Cow::Borrowed(b) => {
+                let t = b.trim();
+                (!t.is_empty()).then_some(std::borrow::Cow::Borrowed(t))
+            }
+            std::borrow::Cow::Owned(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else if t.len() == s.len() {
+                    Some(std::borrow::Cow::Owned(s))
+                } else {
+                    Some(std::borrow::Cow::Owned(t.to_string()))
+                }
+            }
+        })
+}
+
 /// 插件配置共用默认值:bool 字段的 serde 默认值函数(默认 true)。
 /// 各插件多处重复定义同一函数,统一收敛于此。
 pub(crate) fn default_true() -> bool {

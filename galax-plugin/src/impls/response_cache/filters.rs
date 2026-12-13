@@ -52,7 +52,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         }
         Ok(Some(Arc::new(Self {
             cache: self.cache.fork_shared(),
-            runtime: build_runtime(&config),
+            runtime: build_runtime(&config)?,
             max_memory_bytes: config.max_memory_bytes,
             max_entries: config.max_entries,
             body_budget: self.body_budget.clone(),
@@ -268,9 +268,10 @@ fn authenticated_cache_entry_can_serve(
     if !has_auth_credentials {
         return true;
     }
-    let auth_in_vary = runtime.vary_headers.iter().any(|header| {
-        header.eq_ignore_ascii_case("authorization") || header.eq_ignore_ascii_case("cookie")
-    });
+    let auth_in_vary = runtime
+        .vary_headers
+        .iter()
+        .any(|header| *header == http::header::AUTHORIZATION || *header == http::header::COOKIE);
     if !auth_in_vary {
         return false;
     }
@@ -292,17 +293,20 @@ fn authenticated_response_is_cacheable(
     if !state.has_auth_header {
         return true;
     }
-    let auth_in_vary = runtime.vary_headers.iter().any(|header| {
-        header.eq_ignore_ascii_case("authorization") || header.eq_ignore_ascii_case("cookie")
-    });
+    let auth_in_vary = runtime
+        .vary_headers
+        .iter()
+        .any(|header| *header == http::header::AUTHORIZATION || *header == http::header::COOKIE);
     auth_in_vary && cache_control_allows_shared_auth(cache_control)
 }
 
 fn cache_control_allows_shared_auth(cache_control: Option<&str>) -> bool {
-    let cache_control = cache_control.unwrap_or("").to_lowercase();
-    cache_control.contains("public")
-        || cache_control.contains("s-maxage")
-        || cache_control.contains("must-revalidate")
+    let Some(cc) = cache_control else {
+        return false;
+    };
+    config::contains_ascii_ignore_case(cc, "public")
+        || config::contains_ascii_ignore_case(cc, "s-maxage")
+        || config::contains_ascii_ignore_case(cc, "must-revalidate")
 }
 
 fn conditional_not_modified_action(
@@ -410,7 +414,7 @@ fn u64_header_value(mut n: u64) -> Option<HeaderValue> {
     HeaderValue::from_bytes(&buf[idx..]).ok()
 }
 
-fn disallowed_vary(headers: &http::HeaderMap, configured_vary: &[String]) -> Option<String> {
+fn disallowed_vary(headers: &http::HeaderMap, configured_vary: &[HeaderName]) -> Option<String> {
     headers
         .get_all(http::header::VARY)
         .iter()
@@ -422,7 +426,7 @@ fn disallowed_vary(headers: &http::HeaderMap, configured_vary: &[String]) -> Opt
                 && (*value == "*"
                     || !configured_vary
                         .iter()
-                        .any(|header| header.eq_ignore_ascii_case(value)))
+                        .any(|header| header.as_str().eq_ignore_ascii_case(value)))
         })
         .map(str::to_ascii_lowercase)
 }

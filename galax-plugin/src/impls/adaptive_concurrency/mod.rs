@@ -209,7 +209,7 @@ pub(crate) fn default_probe_duration_secs() -> u64 {
 struct AdaptiveConcurrencyGuard {
     controller: Arc<AdaptiveController>,
     start_time: Instant,
-    released: AtomicBool,
+    released: crate::impls::ReleaseFlag,
 }
 
 impl AdaptiveConcurrencyGuard {
@@ -217,12 +217,12 @@ impl AdaptiveConcurrencyGuard {
         Self {
             controller,
             start_time: Instant::now(),
-            released: AtomicBool::new(false),
+            released: crate::impls::ReleaseFlag::new(),
         }
     }
 
     fn release(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
+        if self.released.try_claim() {
             let elapsed = self.start_time.elapsed();
             self.controller.release_and_record(elapsed);
         }

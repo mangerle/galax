@@ -8,7 +8,9 @@ use galax_model::ServiceInstance;
 use matchers::{ParsedRequestContext, RoutingRule};
 use pingora::proxy::Session;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -154,18 +156,21 @@ impl TrafficRoutingPlugin {
         None
     }
 
-    /// 判定当前请求的最终目标流量标签。
-    fn determine_tag(&self, session: &Session) -> String {
+    /// 判定当前请求的最终目标流量标签（尽量返回借用，减少头部无改写场景分配）。
+    fn determine_tag(&self, session: &Session) -> Cow<'_, str> {
         if let Some(existing) = self.extract_incoming_tag(session) {
-            return existing;
+            return Cow::Owned(existing);
         }
         let mut parsed = ParsedRequestContext::new();
         for rule in &self.rules {
             if rule.matches_with_ctx(session, &mut parsed) {
-                return rule.target_tag.clone();
+                return Cow::Borrowed(rule.target_tag.as_str());
             }
         }
-        self.default_tag.clone().unwrap_or_default()
+        match &self.default_tag {
+            Some(tag) => Cow::Borrowed(tag.as_str()),
+            None => Cow::Borrowed(""),
+        }
     }
 
     /// 注入自定义透传头与 W3C Baggage 标准头。
@@ -181,53 +186,58 @@ impl TrafficRoutingPlugin {
             );
         }
 
-        let new_baggage_item = format!("lane={}", active_tag);
+        let baggage_name = http::header::HeaderName::from_static("baggage");
         let combined_baggage = if let Some(old_val) = req_header
             .headers
-            .get(http::header::HeaderName::from_static("baggage"))
+            .get(&baggage_name)
             .and_then(|v| v.to_str().ok())
         {
-            let mut kept_items: Vec<&str> = old_val
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|item| {
-                    if let Some((k, _)) = item.split_once('=') {
-                        k.trim() != "lane"
-                    } else {
-                        true
+            let mut out = String::with_capacity(old_val.len() + active_tag.len() + 6);
+            for item in old_val.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+                let is_lane = item
+                    .split_once('=')
+                    .is_some_and(|(k, _)| k.trim() == "lane");
+                if !is_lane {
+                    if !out.is_empty() {
+                        out.push(',');
                     }
-                })
-                .collect();
-            kept_items.push(&new_baggage_item);
-            kept_items.join(",")
+                    out.push_str(item);
+                }
+            }
+            if !out.is_empty() {
+                out.push(',');
+            }
+            let _ = write!(&mut out, "lane={active_tag}");
+            out
         } else {
-            new_baggage_item
+            format!("lane={active_tag}")
         };
 
         if let Ok(bag_val) = http::HeaderValue::from_str(&combined_baggage)
-            && let Err(e) = req_header.insert_header("baggage", bag_val)
+            && let Err(e) = req_header.insert_header(baggage_name, bag_val)
         {
             log::warn!("TrafficRouting 插件: 注入 baggage 请求头失败: {:?}", e);
         }
     }
 
-    /// 根据当前生效标签构造级联降级候选链。
-    fn build_candidates(&self, active_tag: &str) -> Vec<String> {
-        let mut candidates = Vec::new();
+    /// 根据当前生效标签构造级联降级候选链（借用切片，零 String 克隆）。
+    fn build_candidates<'a>(&'a self, active_tag: &'a str) -> Vec<&'a str> {
+        let mut candidates: Vec<&'a str> = Vec::with_capacity(4);
         if !active_tag.is_empty() && active_tag != "baseline" {
-            candidates.push(active_tag.to_string());
+            candidates.push(active_tag);
             let chain = self
                 .fallback_chains
                 .get(active_tag)
                 .unwrap_or(&self.default_fallback_chain);
             for c in chain {
-                if !candidates.contains(c) {
-                    candidates.push(c.clone());
+                let s = c.as_str();
+                if !candidates.contains(&s) {
+                    candidates.push(s);
                 }
             }
         }
-        if !candidates.iter().any(|c| c == "baseline") {
-            candidates.push("baseline".to_string());
+        if !candidates.contains(&"baseline") {
+            candidates.push("baseline");
         }
         candidates
     }
@@ -247,7 +257,7 @@ impl GatewayPlugin for TrafficRoutingPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let determined_tag = self.determine_tag(session);
+        let determined_tag = self.determine_tag(session).into_owned();
         if self.inject_headers && !determined_tag.is_empty() {
             self.inject_propagation_headers(session, &determined_tag);
         }
@@ -269,15 +279,15 @@ impl GatewayPlugin for TrafficRoutingPlugin {
             .unwrap_or("");
         let candidates_chain = self.build_candidates(active_tag);
 
-        let matched_candidate = candidates_chain.iter().find(|cand| {
-            let is_baseline = cand.as_str() == "baseline" || cand.is_empty();
+        let matched_candidate = candidates_chain.iter().copied().find(|cand| {
+            let is_baseline = *cand == "baseline" || cand.is_empty();
             candidates
                 .iter()
                 .any(|inst| instance_matches_tag(inst, &self.meta_key, cand, is_baseline))
         });
 
         if let Some(target) = matched_candidate {
-            let is_baseline = target.as_str() == "baseline" || target.is_empty();
+            let is_baseline = target == "baseline" || target.is_empty();
             candidates
                 .retain(|inst| instance_matches_tag(inst, &self.meta_key, target, is_baseline));
             log::debug!(

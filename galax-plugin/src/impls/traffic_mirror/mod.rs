@@ -56,16 +56,6 @@ fn default_max_concurrent_mirrors() -> usize {
     1024 // 默认最大 1024 个在途并发镜像任务
 }
 
-/// 默认必须脱敏的敏感凭据头列表 (SEC-3)
-const DEFAULT_SENSITIVE_HEADERS: &[&str] = &[
-    "authorization",
-    "cookie",
-    "proxy-authorization",
-    "x-api-key",
-    "x-signature",
-    "x-auth-token",
-];
-
 /// 流量镜像插件配置。
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrafficMirrorConfig {
@@ -257,9 +247,7 @@ impl TrafficMirrorPlugin {
             }
             let k_str = k.as_str();
             // 敏感凭据头脱敏 (SEC-3)
-            if DEFAULT_SENSITIVE_HEADERS
-                .iter()
-                .any(|h| k_str.eq_ignore_ascii_case(h))
+            if crate::impls::is_sensitive_header(k_str)
                 || self
                     .strip_headers
                     .iter()
