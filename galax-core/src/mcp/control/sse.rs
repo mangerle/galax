@@ -99,6 +99,9 @@ impl McpControlPlane {
         let ping_interval = Duration::from_secs(15);
         let idle_timeout = Duration::from_secs(1800);
         let mut last_active = Instant::now();
+        let mut ping_ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
@@ -117,7 +120,7 @@ impl McpControlPlane {
                         None => break,
                     }
                 }
-                _ = tokio::time::sleep(ping_interval) => {
+                _ = ping_ticker.tick() => {
                     let elapsed = last_active.elapsed();
                     if elapsed >= idle_timeout {
                         // debug 而非 info:高并发 SSE 场景下断连日志会刷屏

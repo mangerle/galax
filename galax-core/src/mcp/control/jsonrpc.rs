@@ -291,29 +291,36 @@ impl McpControlPlane {
             return Ok(None);
         }
 
-        // 解析阶段会再构造与原始载荷同量级的 JSON 值，预留第二份预算后再卸载到阻塞线程池。
-        if !request_reservation.try_grow(raw_body.len()) {
-            drop(raw_body);
-            Self::reject_memory_budget(session, ctx).await?;
-            return Ok(None);
-        }
-        let parsed = tokio::task::spawn_blocking(move || {
+        // 小载荷（< 64KB）直接在当前异步任务同步解析，避免跨线程 spawn_blocking 调度开销；
+        // 仅大载荷预留解析缓冲后卸载到阻塞线程池。
+        const BLOCKING_PARSE_THRESHOLD: usize = 64 * 1024;
+        let (request, request_reservation) = if raw_body.len() < BLOCKING_PARSE_THRESHOLD {
             let parsed = serde_json::from_slice::<galax_mcp::JsonRpcRequest>(&raw_body);
             (parsed, request_reservation)
-        })
-        .await;
-        let (request, request_reservation) = match parsed {
-            Ok(value) => value,
-            Err(error) => {
-                log::error!("MCP JSON-RPC 阻塞解析任务异常退出: {error}");
-                let err_resp = galax_mcp::JsonRpcError::new(
-                    None,
-                    galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
-                    "MCP 请求解析任务异常退出",
-                );
-                let body = serde_json::to_string(&err_resp).unwrap_or_default();
-                respond_mcp_short_circuit(session, ctx, 500, &body, None).await?;
+        } else {
+            if !request_reservation.try_grow(raw_body.len()) {
+                drop(raw_body);
+                Self::reject_memory_budget(session, ctx).await?;
                 return Ok(None);
+            }
+            let parsed = tokio::task::spawn_blocking(move || {
+                let parsed = serde_json::from_slice::<galax_mcp::JsonRpcRequest>(&raw_body);
+                (parsed, request_reservation)
+            })
+            .await;
+            match parsed {
+                Ok(value) => value,
+                Err(error) => {
+                    log::error!("MCP JSON-RPC 阻塞解析任务异常退出: {error}");
+                    let err_resp = galax_mcp::JsonRpcError::new(
+                        None,
+                        galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
+                        "MCP 请求解析任务异常退出",
+                    );
+                    let body = serde_json::to_string(&err_resp).unwrap_or_default();
+                    respond_mcp_short_circuit(session, ctx, 500, &body, None).await?;
+                    return Ok(None);
+                }
             }
         };
         let request: galax_mcp::JsonRpcRequest = match request {

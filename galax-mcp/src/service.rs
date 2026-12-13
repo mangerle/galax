@@ -5,6 +5,7 @@
 
 use crate::openapi::ParsedToolPair;
 use crate::tools::McpRouteMetaInfo;
+use rmcp::model::Tool;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -26,7 +27,33 @@ pub struct McpServiceRuntime {
     tool_values: Arc<[Value]>,
 }
 
+struct CompiledToolParts {
+    protocol_tools: Vec<Arc<Tool>>,
+    meta_map: HashMap<String, Arc<McpRouteMetaInfo>>,
+    tool_values: Arc<[Value]>,
+}
+
 impl McpServiceRuntime {
+    fn compile_tool_parts(pairs: Vec<ParsedToolPair>) -> CompiledToolParts {
+        let mut protocol_tools = Vec::with_capacity(pairs.len());
+        let mut meta_map = HashMap::with_capacity(pairs.len());
+        let mut tool_values = Vec::with_capacity(pairs.len());
+
+        for pair in pairs {
+            let p_tool = Arc::new(pair.protocol_tool);
+            let r_meta = Arc::new(pair.route_meta);
+            tool_values.push(serialize_tool_value(p_tool.as_ref()));
+            protocol_tools.push(p_tool);
+            meta_map.insert(r_meta.tool_name.clone(), r_meta);
+        }
+
+        CompiledToolParts {
+            protocol_tools,
+            meta_map,
+            tool_values: tool_values.into(),
+        }
+    }
+
     /// 从解析得到的双重产物列表构造运行时实体。
     pub fn new(
         id: String,
@@ -34,45 +61,23 @@ impl McpServiceRuntime {
         upstream: Option<String>,
         pairs: Vec<ParsedToolPair>,
     ) -> Self {
-        let mut protocol_tools = Vec::with_capacity(pairs.len());
-        let mut meta_map = HashMap::with_capacity(pairs.len());
-        let mut tool_values = Vec::with_capacity(pairs.len());
-
-        for pair in pairs {
-            let p_tool = Arc::new(pair.protocol_tool);
-            let r_meta = Arc::new(pair.route_meta);
-            tool_values.push(serialize_tool_value(p_tool.as_ref()));
-            protocol_tools.push(p_tool);
-            meta_map.insert(r_meta.tool_name.clone(), r_meta);
-        }
-
+        let parts = Self::compile_tool_parts(pairs);
         Self {
             id,
             enabled,
             upstream,
-            protocol_tools,
-            meta_map,
-            tool_values: tool_values.into(),
+            protocol_tools: parts.protocol_tools,
+            meta_map: parts.meta_map,
+            tool_values: parts.tool_values,
         }
     }
 
     /// 更新/替换服务持有的工具集合。
     pub fn update_tools(&mut self, pairs: Vec<ParsedToolPair>) {
-        let mut protocol_tools = Vec::with_capacity(pairs.len());
-        let mut meta_map = HashMap::with_capacity(pairs.len());
-        let mut tool_values = Vec::with_capacity(pairs.len());
-
-        for pair in pairs {
-            let p_tool = Arc::new(pair.protocol_tool);
-            let r_meta = Arc::new(pair.route_meta);
-            tool_values.push(serialize_tool_value(p_tool.as_ref()));
-            protocol_tools.push(p_tool);
-            meta_map.insert(r_meta.tool_name.clone(), r_meta);
-        }
-
-        self.protocol_tools = protocol_tools;
-        self.meta_map = meta_map;
-        self.tool_values = tool_values.into();
+        let parts = Self::compile_tool_parts(pairs);
+        self.protocol_tools = parts.protocol_tools;
+        self.meta_map = parts.meta_map;
+        self.tool_values = parts.tool_values;
     }
 
     /// 按工具名查找工具转发元信息 (O(1) 检索)。

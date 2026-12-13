@@ -117,26 +117,33 @@ impl SseEvent {
 
     /// 序列化为 SSE 帧字节，支持多行 data（按 W3C SSE 规范每一行都需要有 `data:` 前缀）。
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
+        let extra = self.event.map_or(0, |ty| 9 + ty.len()) + 16;
+        let mut buf = Vec::with_capacity(self.data.len() + extra);
         if self.is_comment {
             if self.data.is_empty() {
                 buf.extend_from_slice(b":\r\n\r\n");
             } else {
                 for line in self.data.lines() {
-                    buf.extend_from_slice(format!(": {line}\r\n").as_bytes());
+                    buf.extend_from_slice(b": ");
+                    buf.extend_from_slice(line.as_bytes());
+                    buf.extend_from_slice(b"\r\n");
                 }
                 buf.extend_from_slice(b"\r\n");
             }
             return buf;
         }
         if let Some(ty) = self.event {
-            buf.extend_from_slice(format!("event: {ty}\r\n").as_bytes());
+            buf.extend_from_slice(b"event: ");
+            buf.extend_from_slice(ty.as_bytes());
+            buf.extend_from_slice(b"\r\n");
         }
         if self.data.is_empty() {
             buf.extend_from_slice(b"data: \r\n");
         } else {
             for line in self.data.lines() {
-                buf.extend_from_slice(format!("data: {line}\r\n").as_bytes());
+                buf.extend_from_slice(b"data: ");
+                buf.extend_from_slice(line.as_bytes());
+                buf.extend_from_slice(b"\r\n");
             }
         }
         buf.extend_from_slice(b"\r\n");

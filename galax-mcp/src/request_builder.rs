@@ -43,7 +43,7 @@ impl RequestBuilder {
         arguments: &Value,
     ) -> Result<(), RequestBuildError> {
         let mut path = tool.uri.clone();
-        let mut query: Vec<String> = Vec::new();
+        let mut query = String::new();
         let mut headers: Vec<(String, String)> = tool.headers.clone();
         let mut body_map: serde_json::Map<String, Value> = serde_json::Map::new();
 
@@ -55,14 +55,22 @@ impl RequestBuilder {
                 ParamLocation::Path => {
                     let value = value_to_str(val);
                     validate_path_parameter(&pm.name, &value)?;
-                    path = path.replace(&format!("{{{}}}", pm.name), &percent_encode(&value));
+                    let encoded = percent_encode(&value);
+                    let mut placeholder = String::with_capacity(pm.name.len() + 2);
+                    placeholder.push('{');
+                    placeholder.push_str(&pm.name);
+                    placeholder.push('}');
+                    if path.contains(&placeholder) {
+                        path = path.replace(&placeholder, &encoded);
+                    }
                 }
                 ParamLocation::Query => {
-                    query.push(format!(
-                        "{}={}",
-                        percent_encode(&pm.name),
-                        percent_encode(&value_to_str(val))
-                    ));
+                    if !query.is_empty() {
+                        query.push('&');
+                    }
+                    query.push_str(&percent_encode(&pm.name));
+                    query.push('=');
+                    query.push_str(&percent_encode(&value_to_str(val)));
                 }
                 ParamLocation::Header => {
                     let v = value_to_str(val);
@@ -127,7 +135,11 @@ impl RequestBuilder {
         let uri = if query.is_empty() {
             path
         } else {
-            format!("{}?{}", path, query.join("&"))
+            let mut full = String::with_capacity(path.len() + 1 + query.len());
+            full.push_str(&path);
+            full.push('?');
+            full.push_str(&query);
+            full
         };
         mcp_ctx.rewritten_method = Some(tool.method.clone());
         mcp_ctx.rewritten_uri = Some(uri);
