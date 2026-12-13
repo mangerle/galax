@@ -4,7 +4,7 @@ use crate::traits::{
 };
 use http::HeaderMap;
 use pingora::proxy::Session;
-use rand::Rng;
+use rand::random_range;
 use std::str::FromStr;
 
 impl GatewayPlugin for TrafficMirrorPlugin {
@@ -109,7 +109,7 @@ struct MirrorRequestPlan {
 
 impl TrafficMirrorPlugin {
     fn should_sample(&self) -> bool {
-        self.sample_rate >= 1.0 || rand::thread_rng().gen_range(0.0..1.0) < self.sample_rate
+        self.sample_rate >= 1.0 || random_range(0.0..1.0) < self.sample_rate
     }
 
     fn build_mirror_request(&self, session: &Session) -> Option<MirrorRequestPlan> {

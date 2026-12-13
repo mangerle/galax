@@ -3,7 +3,7 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use pingora::proxy::Session;
-use rand::Rng;
+use rand::random_range;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,7 +47,7 @@ impl MockDelay {
     fn sample_ms(&self) -> u64 {
         match self {
             MockDelay::Fixed { ms } => *ms,
-            MockDelay::Random { min_ms, max_ms } => rand::thread_rng().gen_range(*min_ms..=*max_ms),
+            MockDelay::Random { min_ms, max_ms } => random_range(*min_ms..=*max_ms),
         }
     }
 }

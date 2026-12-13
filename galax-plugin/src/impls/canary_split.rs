@@ -1,7 +1,7 @@
 use crate::context::PluginCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PeerCandidates, PluginPhases};
 use pingora::proxy::Session;
-use rand::Rng;
+use rand::random_range;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -115,7 +115,7 @@ impl CanarySplitPlugin {
         } else if self.weight >= 100.0 {
             true
         } else {
-            rand::thread_rng().gen_range(0.0..100.0) < self.weight
+            random_range(0.0..100.0) < self.weight
         };
 
         if want_target {

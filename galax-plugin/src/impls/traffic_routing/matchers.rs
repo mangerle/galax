@@ -1,6 +1,6 @@
 use galax_model::predicates::HeaderMatch;
 use pingora::proxy::Session;
-use rand::Rng;
+use rand::random_range;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -88,8 +88,7 @@ impl RoutingRule {
                 return false;
             }
             if pct < 100 {
-                let mut rng = rand::thread_rng();
-                let roll: u8 = rng.gen_range(1..=100);
+                let roll: u8 = random_range(1..=100);
                 if roll > pct {
                     return false;
                 }

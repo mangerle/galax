@@ -3,7 +3,7 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use pingora::proxy::Session;
-use rand::Rng;
+use rand::random_range;
 use serde::Deserialize;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -49,9 +49,7 @@ impl FaultDelaySpec {
     fn sample_ms(&self) -> u64 {
         match self {
             FaultDelaySpec::Fixed { ms } => *ms,
-            FaultDelaySpec::Random { min_ms, max_ms } => {
-                rand::thread_rng().gen_range(*min_ms..=*max_ms)
-            }
+            FaultDelaySpec::Random { min_ms, max_ms } => random_range(*min_ms..=*max_ms),
         }
     }
 }
@@ -202,15 +200,13 @@ impl GatewayPlugin for FaultInjectionPlugin {
             .as_ref()
             .filter(|d| {
                 d.percentage >= 100.0
-                    || (d.percentage > 0.0
-                        && rand::thread_rng().gen_range(0.0..100.0) < d.percentage)
+                    || (d.percentage > 0.0 && random_range(0.0..100.0) < d.percentage)
             })
             .map(|d| d.spec.sample_ms())
             .unwrap_or(0);
 
         let abort_hit = self.abort.as_ref().filter(|a| {
-            a.percentage >= 100.0
-                || (a.percentage > 0.0 && rand::thread_rng().gen_range(0.0..100.0) < a.percentage)
+            a.percentage >= 100.0 || (a.percentage > 0.0 && random_range(0.0..100.0) < a.percentage)
         });
 
         let build_abort = |abort: &AbortFaultConfig| -> crate::PluginResult<PluginAction> {
