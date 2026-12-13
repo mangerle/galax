@@ -78,11 +78,18 @@ impl EurekaDiscoveryClient {
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                let text =
-                    std::str::from_utf8(&bytes).map_err(|error| EurekaFetchError::InvalidUtf8 {
-                        details: error.to_string(),
+                tokio::task::spawn_blocking(move || {
+                    let text = std::str::from_utf8(&bytes).map_err(|error| {
+                        EurekaFetchError::InvalidUtf8 {
+                            details: error.to_string(),
+                        }
                     })?;
-                parse_eureka_json(text)
+                    parse_eureka_json(text)
+                })
+                .await
+                .map_err(|error| EurekaFetchError::Decode {
+                    details: format!("Eureka JSON 解析任务异常退出: {error}"),
+                })?
             }
             .await;
 

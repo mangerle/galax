@@ -138,91 +138,102 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         &self,
         service_name: &str,
     ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
-        if let Some(cell) = self.subscriptions.lock().get(service_name).cloned()
-            && let Some(entry) = cell.get()
-        {
-            let rx = entry.tx.subscribe();
-            entry.arm_cleanup();
-            return Ok(rx);
-        }
+        loop {
+            // 在持有 `subscriptions` 锁窗口内完成 `tx.subscribe()`，防止释放锁后、建立接收端前
+            // 被零接收端自动回收任务误摘除条目导致返回失效通道。
+            let cell = {
+                let mut map = self.subscriptions.lock();
+                if let Some(cell) = map.get(service_name)
+                    && let Some(entry) = cell.get()
+                    && !entry.cancelled.load(Ordering::Acquire)
+                {
+                    let rx = entry.tx.subscribe();
+                    entry.arm_cleanup();
+                    return Ok(rx);
+                }
+                map.entry(service_name.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                    .clone()
+            };
 
-        let cell = self
-            .subscriptions
-            .lock()
-            .entry(service_name.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
-            .clone();
-
-        let res = cell
-            .get_or_try_init(|| async {
-                let clients = self.clients.load_full();
-                let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
-                    .iter()
-                    .filter(|c| c.supports_service(service_name))
-                    .cloned()
-                    .collect();
-                let (raw_entry, cmd_rx) = ServiceWatchEntry::new(
-                    applicable
+            let res = cell
+                .get_or_try_init(|| async {
+                    let clients = self.clients.load_full();
+                    let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
                         .iter()
-                        .map(|c| c.client_id().to_string())
-                        .collect(),
-                );
-                let entry = Arc::new(raw_entry);
-                let agg_handle =
-                    super::spawn_service_aggregator_task(super::AggregatorTaskParams {
-                        clients_ref: self.clients.clone(),
-                        subscriptions: self.subscriptions.clone(),
-                        shutdown: self.shutdown_token.clone(),
-                        service_name: service_name.to_string(),
-                        entry: entry.clone(),
-                        cmd_rx,
-                        metrics: self.metrics.clone(),
+                        .filter(|c| c.supports_service(service_name))
+                        .cloned()
+                        .collect();
+                    let (raw_entry, cmd_rx) = ServiceWatchEntry::new(
+                        applicable
+                            .iter()
+                            .map(|c| c.client_id().to_string())
+                            .collect(),
+                    );
+                    let entry = Arc::new(raw_entry);
+                    let agg_handle =
+                        super::spawn_service_aggregator_task(super::AggregatorTaskParams {
+                            clients_ref: self.clients.clone(),
+                            subscriptions: self.subscriptions.clone(),
+                            shutdown: self.shutdown_token.clone(),
+                            service_name: service_name.to_string(),
+                            entry: entry.clone(),
+                            cmd_rx,
+                            metrics: self.metrics.clone(),
+                        });
+                    entry.set_aggregator_handle(agg_handle);
+
+                    let reg_futures = applicable.iter().map(|client| {
+                        let entry_ref = &entry;
+                        async move {
+                            self.register_one_source(client, service_name, entry_ref)
+                                .await
+                        }
                     });
-                entry.set_aggregator_handle(agg_handle);
+                    let outcomes = join_all(reg_futures).await;
 
-                let reg_futures = applicable.iter().map(|client| {
-                    let entry_ref = &entry;
-                    async move {
-                        self.register_one_source(client, service_name, entry_ref)
-                            .await
+                    if !applicable.is_empty() && outcomes.iter().all(|ok| !ok) {
+                        entry.cancelled.store(true, Ordering::Release);
+                        entry.abort_aggregator();
+                        return Err(anyhow::anyhow!(
+                            "复合服务发现客户端监听服务 [{}] 失败: 全部 {} 个适用子源初始拉取与订阅均失败",
+                            service_name,
+                            applicable.len()
+                        ));
                     }
-                });
-                let outcomes = join_all(reg_futures).await;
 
-                if !applicable.is_empty() && outcomes.iter().all(|ok| !ok) {
-                    entry.cancelled.store(true, Ordering::Release);
-                    entry.abort_aggregator();
-                    return Err(anyhow::anyhow!(
-                        "复合服务发现客户端监听服务 [{}] 失败: 全部 {} 个适用子源初始拉取与订阅均失败",
-                        service_name,
-                        applicable.len()
+                    entry.publish();
+                    Ok(entry)
+                })
+                .await;
+
+            match res {
+                Ok(entry) => {
+                    let map = self.subscriptions.lock();
+                    if map
+                        .get(service_name)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &cell))
+                        && !entry.cancelled.load(Ordering::Acquire)
+                    {
+                        let rx = entry.tx.subscribe();
+                        entry.arm_cleanup();
+                        return Ok(rx);
+                    }
+                }
+                Err(e) => {
+                    let mut map = self.subscriptions.lock();
+                    if map
+                        .get(service_name)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &cell))
+                    {
+                        map.remove(service_name);
+                    }
+                    return Err(DiscoveryError::from_anyhow(
+                        "composite",
+                        format!("监听服务 [{service_name}]"),
+                        e,
                     ));
                 }
-
-                entry.publish();
-                Ok(entry)
-            })
-            .await;
-
-        match res {
-            Ok(entry) => {
-                let rx = entry.tx.subscribe();
-                entry.arm_cleanup();
-                Ok(rx)
-            }
-            Err(e) => {
-                let mut map = self.subscriptions.lock();
-                if map
-                    .get(service_name)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &cell))
-                {
-                    map.remove(service_name);
-                }
-                Err(DiscoveryError::from_anyhow(
-                    "composite",
-                    format!("监听服务 [{service_name}]"),
-                    e,
-                ))
             }
         }
     }

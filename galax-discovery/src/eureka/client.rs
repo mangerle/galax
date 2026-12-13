@@ -1,6 +1,6 @@
 use super::model::{FetchAppsResult, InstanceFingerprint, metadata_signature};
 use crate::client::{DiscoveryClient, InstanceSnapshot};
-use crate::hub::WatchHub;
+use crate::hub::{WatchHub, into_snapshot_map, to_snapshot};
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -101,17 +101,6 @@ fn build_eureka_runtime(
 }
 
 /// 执行首次拉取，并在成功时安装初始实例快照。
-fn into_snapshot_map(
-    raw: HashMap<String, Vec<ServiceInstance>>,
-) -> HashMap<String, InstanceSnapshot> {
-    raw.into_iter()
-        .map(|(k, v)| {
-            let snap: InstanceSnapshot = v.into_iter().map(Arc::new).collect::<Vec<_>>().into();
-            (k, snap)
-        })
-        .collect()
-}
-
 async fn initialize_eureka_cache(
     runtime: &EurekaRuntime,
     cache: &ArcSwap<HashMap<String, InstanceSnapshot>>,
@@ -196,11 +185,14 @@ async fn run_polling_task(params: EurekaPollTaskParams) {
         last_hashcode = new_hashcode;
 
         let old_map = cache.load_full();
-        let new_snapshot_map = into_snapshot_map(new_map);
-        let (changed, pending) =
-            collect_snapshot_changes(&old_map, &new_snapshot_map, &hub.active_services());
+        let active_services = hub.active_services();
+        let Some((new_snapshot_map, pending)) =
+            refresh_snapshot_map(&old_map, new_map, &active_services)
+        else {
+            continue;
+        };
         cache.store(Arc::new(new_snapshot_map));
-        if !changed {
+        if pending.is_empty() {
             continue;
         }
         log::debug!(
@@ -215,28 +207,96 @@ async fn run_polling_task(params: EurekaPollTaskParams) {
     }
 }
 
-fn collect_snapshot_changes(
+type RefreshedSnapshots = (
+    HashMap<String, InstanceSnapshot>,
+    Vec<(String, InstanceSnapshot)>,
+);
+
+/// 增量重建快照表：仅对实例集合实际发生变化的服务生成新 [`InstanceSnapshot`]，
+/// 未变化的服务直接复用旧快照 `Arc`，无全局变更时直接返回 `None` 避免无效写回。
+fn refresh_snapshot_map(
     old_map: &HashMap<String, InstanceSnapshot>,
-    new_map: &HashMap<String, InstanceSnapshot>,
+    new_raw: HashMap<String, Vec<ServiceInstance>>,
     active_services: &[String],
-) -> (bool, Vec<(String, InstanceSnapshot)>) {
-    let mut changed = false;
+) -> Option<RefreshedSnapshots> {
+    let mut map_changed = old_map.len() != new_raw.len();
+    let mut new_snapshot_map = HashMap::with_capacity(new_raw.len());
+    for (svc, raw_instances) in new_raw {
+        if let Some(old_snap) = old_map.get(&svc)
+            && snapshot_matches_raw(old_snap, &raw_instances)
+        {
+            new_snapshot_map.insert(svc, old_snap.clone());
+        } else {
+            map_changed = true;
+            new_snapshot_map.insert(svc, to_snapshot(raw_instances));
+        }
+    }
+    if !map_changed {
+        return None;
+    }
+
     let mut pending = Vec::new();
     for service_name in active_services {
         let old_instances = old_map
             .get(service_name)
             .map(|s| s.as_ref())
             .unwrap_or_default();
-        let new_snapshot = new_map.get(service_name);
+        let new_snapshot = new_snapshot_map.get(service_name);
         let new_instances = new_snapshot.map(|s| s.as_ref()).unwrap_or_default();
-        if instance_fingerprints(old_instances) == instance_fingerprints(new_instances) {
+        if instances_equivalent(old_instances, new_instances) {
             continue;
         }
-        changed = true;
         let snapshot = new_snapshot.cloned().unwrap_or_else(|| Arc::from([]));
         pending.push((service_name.clone(), snapshot));
     }
-    (changed, pending)
+    Some((new_snapshot_map, pending))
+}
+
+fn snapshot_matches_raw(old: &[Arc<ServiceInstance>], new_raw: &[ServiceInstance]) -> bool {
+    if old.len() != new_raw.len() {
+        return false;
+    }
+    if old.iter().zip(new_raw.iter()).all(|(a, b)| a.as_ref() == b) {
+        return true;
+    }
+    let old_fp: HashSet<InstanceFingerprint<'_>> = old
+        .iter()
+        .map(|inst| {
+            (
+                inst.instance_id.as_str(),
+                inst.ip.as_str(),
+                inst.port,
+                inst.weight,
+                metadata_signature(&inst.metadata),
+            )
+        })
+        .collect();
+    let new_fp: HashSet<InstanceFingerprint<'_>> = new_raw
+        .iter()
+        .map(|inst| {
+            (
+                inst.instance_id.as_str(),
+                inst.ip.as_str(),
+                inst.port,
+                inst.weight,
+                metadata_signature(&inst.metadata),
+            )
+        })
+        .collect();
+    old_fp == new_fp
+}
+
+fn instances_equivalent(
+    old: &[Arc<ServiceInstance>],
+    new_instances: &[Arc<ServiceInstance>],
+) -> bool {
+    if old.len() != new_instances.len() {
+        return false;
+    }
+    if old.iter().zip(new_instances.iter()).all(|(a, b)| a == b) {
+        return true;
+    }
+    instance_fingerprints(old) == instance_fingerprints(new_instances)
 }
 
 fn instance_fingerprints(instances: &[Arc<ServiceInstance>]) -> HashSet<InstanceFingerprint<'_>> {

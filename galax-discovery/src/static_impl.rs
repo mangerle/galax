@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 
 use crate::client::{DiscoveryClient, InstanceSnapshot};
-use crate::hub::WatchHub;
+use crate::hub::{WatchHub, into_snapshot_map};
 use crate::{DiscoveryResult, ServiceInstance};
 
 /// 本地静态服务发现客户端。从静态配置中获取实例。
@@ -23,20 +23,9 @@ impl StaticDiscoveryClient {
     pub fn new(id: String, static_config: HashMap<String, Vec<ServiceInstance>>) -> Self {
         Self {
             id,
-            instances: ArcSwap::new(Arc::new(Self::into_snapshot_map(static_config))),
+            instances: ArcSwap::new(Arc::new(into_snapshot_map(static_config))),
             hub: WatchHub::new(),
         }
-    }
-
-    fn into_snapshot_map(
-        raw: HashMap<String, Vec<ServiceInstance>>,
-    ) -> HashMap<String, InstanceSnapshot> {
-        raw.into_iter()
-            .map(|(k, v)| {
-                let snap: InstanceSnapshot = v.into_iter().map(Arc::new).collect::<Vec<_>>().into();
-                (k, snap)
-            })
-            .collect()
     }
 
     fn snapshot_for(
@@ -50,7 +39,7 @@ impl StaticDiscoveryClient {
 
     /// 更新静态配置，并通过 `watch` 通道推送变更至所有活跃订阅者。
     pub async fn update_config(&self, new_config: HashMap<String, Vec<ServiceInstance>>) {
-        let new_config_arc = Arc::new(Self::into_snapshot_map(new_config));
+        let new_config_arc = Arc::new(into_snapshot_map(new_config));
         self.instances.store(new_config_arc.clone());
 
         for svc_name in self.hub.active_services() {

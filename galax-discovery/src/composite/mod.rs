@@ -144,14 +144,23 @@ impl CompositeDiscoveryClient {
             }
         }
 
-        for (svc, entry) in subscriptions {
-            if !client.supports_service(&svc) {
-                continue;
-            }
+        let applicable: Vec<(String, Arc<ServiceWatchEntry>)> = subscriptions
+            .into_iter()
+            .filter(|(svc, entry)| {
+                !entry.cancelled.load(Ordering::Acquire) && client.supports_service(svc)
+            })
+            .collect();
+        for (_, entry) in &applicable {
             entry.ensure_order(&cid);
-            let _ = self.register_one_source(&client, &svc, &entry).await;
-            entry.publish();
         }
+        join_all(applicable.into_iter().map(|(svc, entry)| {
+            let client = &client;
+            async move {
+                let _ = self.register_one_source(client, &svc, &entry).await;
+                entry.publish();
+            }
+        }))
+        .await;
         self.service_change_notify.notify_one();
     }
 
@@ -413,29 +422,20 @@ pub(crate) fn spawn_service_aggregator_task(
             tokio::select! {
                 _ = shutdown.cancelled() => {
                     for cid in active_generations.keys() {
-                        metrics.watch_connected.with_label_values(&[cid, &svc]).set(0);
+                        let _ = metrics.watch_connected.remove_label_values(&[cid, &svc]);
                     }
                     break;
                 }
                 _ = entry.tx.closed(), if cleanup_armed => {
-                    let removed = {
-                        let mut guard = subscriptions.lock();
-                        if entry.tx.receiver_count() != 0 {
-                            None
-                        } else if guard
-                            .get(&svc)
-                            .and_then(|cell| cell.get())
-                            .is_some_and(|current| Arc::ptr_eq(current, &entry))
-                        {
-                            guard.remove(&svc).and_then(|cell| cell.get().cloned())
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(removed) = removed {
+                    if let Some(removed) = crate::hub::remove_unused_entry(
+                        &subscriptions,
+                        &svc,
+                        &entry,
+                        &entry.tx,
+                    ) {
                         removed.cancelled.store(true, Ordering::Release);
                         for cid in active_generations.keys() {
-                            metrics.watch_connected.with_label_values(&[cid, &svc]).set(0);
+                            let _ = metrics.watch_connected.remove_label_values(&[cid, &svc]);
                         }
                         let applicable: Vec<Arc<dyn DiscoveryClient>> = clients_ref
                             .load()
@@ -462,7 +462,7 @@ pub(crate) fn spawn_service_aggregator_task(
                         }
                         Some(WatchSourceCmd::Remove { cid }) => {
                             if active_generations.remove(&cid).is_some() {
-                                metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
+                                let _ = metrics.watch_connected.remove_label_values(&[&cid, &svc]);
                             }
                         }
                         Some(WatchSourceCmd::ArmCleanup) => {
@@ -479,7 +479,7 @@ pub(crate) fn spawn_service_aggregator_task(
                             }
                             if entry.cancelled.load(Ordering::Acquire) || !is_client_current(&clients_ref, &client) {
                                 active_generations.remove(&cid);
-                                metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
+                                let _ = metrics.watch_connected.remove_label_values(&[&cid, &svc]);
                                 continue;
                             }
                             if changed.is_ok() {
@@ -503,7 +503,7 @@ pub(crate) fn spawn_service_aggregator_task(
                             }
                             if entry.cancelled.load(Ordering::Acquire) || !is_client_current(&clients_ref, &client) {
                                 active_generations.remove(&cid);
-                                metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
+                                let _ = metrics.watch_connected.remove_label_values(&[&cid, &svc]);
                                 continue;
                             }
                             match outcome {

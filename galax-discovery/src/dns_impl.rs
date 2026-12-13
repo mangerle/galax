@@ -1,5 +1,5 @@
 use crate::client::{DiscoveryClient, InstanceSnapshot};
-use crate::hub::WatchHub;
+use crate::hub::{WatchHub, to_snapshot};
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -87,8 +87,7 @@ impl DnsDiscoveryClient {
                     domain,
                     insts.len()
                 );
-                let snapshot: InstanceSnapshot =
-                    insts.into_iter().map(Arc::new).collect::<Vec<_>>().into();
+                let snapshot = to_snapshot(insts);
                 instances.store(Arc::new(snapshot));
             }
             Err(e) => {
@@ -143,11 +142,13 @@ impl DnsDiscoveryClient {
                     match resolve_res {
                         Ok(new_insts) => {
                             let old_insts = task_instances.load_full();
-                            let old_ids: HashSet<&str> =
-                                old_insts.iter().map(|i| i.instance_id.as_str()).collect();
-                            let new_ids: HashSet<&str> =
-                                new_insts.iter().map(|i| i.instance_id.as_str()).collect();
-                            if old_ids != new_ids {
+                            let unchanged = old_insts.len() == new_insts.len()
+                                && old_insts.iter().all(|old| {
+                                    new_insts
+                                        .iter()
+                                        .any(|new| new.instance_id == old.instance_id)
+                                });
+                            if !unchanged {
                                 log::info!(
                                     "DNS 源 [id={}, service={}, domain={}] 解析结果变更:{} -> {} 个实例",
                                     task_id,
@@ -156,11 +157,7 @@ impl DnsDiscoveryClient {
                                     old_insts.len(),
                                     new_insts.len()
                                 );
-                                let snapshot: InstanceSnapshot = new_insts
-                                    .into_iter()
-                                    .map(Arc::new)
-                                    .collect::<Vec<_>>()
-                                    .into();
+                                let snapshot = to_snapshot(new_insts);
                                 task_instances.store(Arc::new(snapshot.clone()));
                                 task_hub.publish(&task_service, snapshot);
                             }

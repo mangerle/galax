@@ -98,14 +98,17 @@ impl ServiceWatchEntry {
     }
 
     /// 合并所有子发现源缓存的实例快照（按配置序首源胜出、按 instance_id 去重）并推送最新快照。
+    /// 原子合并所有子发现源缓存的实例快照并推送最新值。
+    ///
+    /// 在同一把 `state` 锁内完成合并与 `send_replace`，消除并发线程乱序覆盖新快照的竞态。
     pub fn publish(&self) {
-        let merged = self.merge_cache();
+        let guard = self.state.lock();
+        let merged = Self::merge_locked(&guard);
         self.tx.send_replace(merged);
     }
 
     /// 按配置序合并各子发现源缓存快照（单源 O(1) 零分配直出，多源零字符串克隆去重）。
-    pub fn merge_cache(&self) -> InstanceSnapshot {
-        let guard = self.state.lock();
+    fn merge_locked(guard: &WatchState) -> InstanceSnapshot {
         if guard.cache.len() == 1
             && let Some(only) = guard.cache.values().next()
         {
