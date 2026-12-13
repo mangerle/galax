@@ -1,4 +1,4 @@
-use crate::body_collector::{BodyBufferCollector, BufferResult};
+use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -178,52 +178,18 @@ impl GatewayPlugin for RequestValidatorPlugin {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let req_header = session.req_header();
 
-            // 1. GET / HEAD / DELETE 等无 body 方法直接放行
-            if matches!(
-                req_header.method,
-                http::Method::GET
-                    | http::Method::HEAD
-                    | http::Method::DELETE
-                    | http::Method::OPTIONS
-                    | http::Method::TRACE
-            ) {
-                return Ok(PluginAction::Continue);
-            }
-
-            // 2. 检查 Content-Type：非 JSON 请求跳过校验直接放行
-            let content_type = req_header
-                .headers
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default();
-
-            let is_json = content_type.starts_with("application/json")
-                || content_type.starts_with("application/problem+json")
-                || content_type.contains("+json");
-
-            if !is_json {
-                return Ok(PluginAction::Continue);
-            }
-
-            // 3. 检查 Content-Length：若已知超限则直接 413 拦截早停
-            if let Some(content_length) = req_header
-                .headers
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<usize>().ok())
+            if crate::is_no_body_method(&req_header.method)
+                || !crate::is_json_content_type(&req_header.headers)
             {
-                if content_length > self.max_body_size {
-                    log::warn!(
-                        "RequestValidator: 请求体大小 [{}] 超出 max_body_size [{}] 字节限制",
-                        content_length,
-                        self.max_body_size
-                    );
-                    return Ok(PluginAction::reject(
-                        413,
-                        "Payload Too Large",
-                        &format!("请求体大小超出限制，最大允许 {} 字节", self.max_body_size),
-                    ));
-                }
+                return Ok(PluginAction::Continue);
+            }
+
+            if let Some(reject) = crate::check_content_length_limit(
+                "RequestValidator",
+                &req_header.headers,
+                self.max_body_size,
+            ) {
+                return Ok(reject);
             }
 
             // 初始化缓冲收集器
@@ -250,81 +216,66 @@ impl GatewayPlugin for RequestValidatorPlugin {
             return HookOutput::Ready(Ok(PluginAction::Continue));
         };
 
-        match state.collector.collect_chunk(body, end_of_stream) {
-            BufferResult::Buffering => {
-                // 中间块扣留，*body 已置为 None，避免提前泄漏给上游
-                HookOutput::Ready(Ok(PluginAction::Continue))
-            }
-            BufferResult::BudgetExhausted => {
-                log::warn!("RequestValidator: 全局 Body 缓冲内存配额耗尽，返回 503");
-                HookOutput::Ready(Ok(PluginAction::reject(
-                    503,
-                    "Service Unavailable",
-                    "全局 Body 缓冲内存配额耗尽，请稍后重试",
-                )))
-            }
-            BufferResult::Exceeded { current_len, limit } => {
-                log::warn!(
-                    "RequestValidator: 请求体累计大小 [{}] 超出上限 [{}], 触发拦截",
-                    current_len,
-                    limit
-                );
-                HookOutput::Ready(Ok(PluginAction::reject(
-                    413,
-                    "Payload Too Large",
-                    &format!("请求体大小超出限制，最大允许 {} 字节", limit),
-                )))
-            }
-            BufferResult::Completed(full_bytes) => {
-                if full_bytes.is_empty() {
+        let full_bytes =
+            match state
+                .collector
+                .drive_or_reject("RequestValidator", body, end_of_stream)
+            {
+                crate::BodyCollectStep::Buffering => {
                     return HookOutput::Ready(Ok(PluginAction::Continue));
                 }
-
-                if full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD {
-                    let validator = Arc::clone(&self.validator);
-                    let reject_status = self.reject_status;
-                    let verbose_error = self.verbose_error;
-                    return HookOutput::Pending(Box::pin(async move {
-                        let bytes_for_task = full_bytes.clone();
-                        let rejection = tokio::task::spawn_blocking(move || {
-                            Self::validate_json_payload(
-                                &validator,
-                                &bytes_for_task,
-                                reject_status,
-                                verbose_error,
-                            )
-                        })
-                        .await
-                        .map_err(|error| {
-                            PluginError::from_anyhow(
-                                "RequestValidator",
-                                "等待请求体校验任务",
-                                anyhow::Error::new(error),
-                            )
-                        })?;
-
-                        if let Some(action) = rejection {
-                            return Ok(action);
-                        }
-                        *body = Some(full_bytes);
-                        Ok(PluginAction::Continue)
-                    }));
-                }
-
-                if let Some(action) = Self::validate_json_payload(
-                    &self.validator,
-                    &full_bytes,
-                    self.reject_status,
-                    self.verbose_error,
-                ) {
+                crate::BodyCollectStep::ShortCircuit(action) => {
                     return HookOutput::Ready(Ok(action));
                 }
-
-                // 校验通过：一次性注入完整的请求体发往上游后端
-                *body = Some(full_bytes);
-                HookOutput::Ready(Ok(PluginAction::Continue))
-            }
+                crate::BodyCollectStep::Completed(bytes) => bytes,
+            };
+        if full_bytes.is_empty() {
+            return HookOutput::Ready(Ok(PluginAction::Continue));
         }
+
+        if full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD {
+            let validator = Arc::clone(&self.validator);
+            let reject_status = self.reject_status;
+            let verbose_error = self.verbose_error;
+            return HookOutput::Pending(Box::pin(async move {
+                let bytes_for_task = full_bytes.clone();
+                let rejection = tokio::task::spawn_blocking(move || {
+                    Self::validate_json_payload(
+                        &validator,
+                        &bytes_for_task,
+                        reject_status,
+                        verbose_error,
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    PluginError::from_anyhow(
+                        "RequestValidator",
+                        "等待请求体校验任务",
+                        anyhow::Error::new(error),
+                    )
+                })?;
+
+                if let Some(action) = rejection {
+                    return Ok(action);
+                }
+                *body = Some(full_bytes);
+                Ok(PluginAction::Continue)
+            }));
+        }
+
+        if let Some(action) = Self::validate_json_payload(
+            &self.validator,
+            &full_bytes,
+            self.reject_status,
+            self.verbose_error,
+        ) {
+            return HookOutput::Ready(Ok(action));
+        }
+
+        // 校验通过：一次性注入完整的请求体发往上游后端
+        *body = Some(full_bytes);
+        HookOutput::Ready(Ok(PluginAction::Continue))
     }
 }
 

@@ -1,7 +1,7 @@
 use super::transform_ops::{
     CompiledTransformOp, TransformOp, apply_compiled_transforms, compile_transforms,
 };
-use crate::body_collector::{BodyBufferCollector, BufferResult};
+use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -103,60 +103,19 @@ impl GatewayPlugin for RequestTransformPlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         let req_header = session.req_header();
+        if crate::is_no_body_method(&req_header.method)
+            || crate::is_non_identity_content_encoding(&req_header.headers)
+            || !crate::is_json_content_type(&req_header.headers)
+        {
+            return HookOutput::Ready(Ok(PluginAction::Continue));
+        }
 
-        if matches!(
-            req_header.method,
-            http::Method::GET
-                | http::Method::HEAD
-                | http::Method::DELETE
-                | http::Method::OPTIONS
-                | http::Method::TRACE
+        if let Some(reject) = crate::check_content_length_limit(
+            "RequestTransform",
+            &req_header.headers,
+            self.max_body_size,
         ) {
-            return HookOutput::Ready(Ok(PluginAction::Continue));
-        }
-
-        if let Some(encoding) = req_header
-            .headers
-            .get(http::header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-        {
-            let trimmed = encoding.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
-                return HookOutput::Ready(Ok(PluginAction::Continue));
-            }
-        }
-
-        let content_type = req_header
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-
-        let is_json = content_type.starts_with("application/json")
-            || content_type.starts_with("application/problem+json")
-            || content_type.contains("+json");
-
-        if !is_json {
-            return HookOutput::Ready(Ok(PluginAction::Continue));
-        }
-
-        if let Some(content_length) = req_header
-            .headers
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok())
-            && content_length > self.max_body_size
-        {
-            log::warn!(
-                "RequestTransform: 请求体大小 [{}] 超出 max_body_size [{}] 字节限制",
-                content_length,
-                self.max_body_size
-            );
-            return HookOutput::Ready(Ok(PluginAction::reject(
-                413,
-                "Payload Too Large",
-                &format!("请求体大小超出限制，最大允许 {} 字节", self.max_body_size),
-            )));
+            return HookOutput::Ready(Ok(reject));
         }
 
         let req_header_mut = session.req_header_mut();
@@ -181,64 +140,36 @@ impl GatewayPlugin for RequestTransformPlugin {
             return HookOutput::Ready(Ok(PluginAction::Continue));
         };
 
-        match state.collector.collect_chunk(body, end_of_stream) {
-            BufferResult::Buffering => HookOutput::Ready(Ok(PluginAction::Continue)),
-            BufferResult::BudgetExhausted => {
-                log::warn!("RequestTransform: 全局 Body 缓冲内存配额耗尽，返回 503");
-                HookOutput::Ready(Ok(PluginAction::reject(
-                    503,
-                    "Service Unavailable",
-                    "全局 Body 缓冲内存配额耗尽，请稍后重试",
-                )))
-            }
-            BufferResult::Exceeded { current_len, limit } => {
-                log::warn!(
-                    "RequestTransform: 请求体大小 [{}] 超出 max_body_size [{}], 触发拒绝",
-                    current_len,
-                    limit
-                );
-                HookOutput::Ready(Ok(PluginAction::reject(
-                    413,
-                    "Payload Too Large",
-                    &format!("请求体大小超过转换上限 ({} 字节)", limit),
-                )))
-            }
-            BufferResult::Completed(full_bytes) => {
-                if full_bytes.is_empty() {
+        let full_bytes =
+            match state
+                .collector
+                .drive_or_reject("RequestTransform", body, end_of_stream)
+            {
+                crate::BodyCollectStep::Buffering => {
                     return HookOutput::Ready(Ok(PluginAction::Continue));
                 }
+                crate::BodyCollectStep::ShortCircuit(action) => {
+                    return HookOutput::Ready(Ok(action));
+                }
+                crate::BodyCollectStep::Completed(bytes) => bytes,
+            };
+        if full_bytes.is_empty() {
+            return HookOutput::Ready(Ok(PluginAction::Continue));
+        }
 
-                let orig_len = full_bytes.len();
-                let ops = self.operations.clone();
-                if orig_len > BLOCKING_TRANSFORM_THRESHOLD {
-                    return HookOutput::pending(async move {
-                        let bytes_clone = full_bytes.clone();
-                        let transformed = tokio::task::spawn_blocking(move || {
-                            transform_json_bytes(&bytes_clone, &ops)
-                        })
+        let orig_len = full_bytes.len();
+        let ops = self.operations.clone();
+        if orig_len > BLOCKING_TRANSFORM_THRESHOLD {
+            return HookOutput::pending(async move {
+                let bytes_clone = full_bytes.clone();
+                let transformed =
+                    tokio::task::spawn_blocking(move || transform_json_bytes(&bytes_clone, &ops))
                         .await
                         .unwrap_or_else(|e| {
                             log::warn!("RequestTransform: spawn_blocking 任务异常: {:?}", e);
                             None
                         });
-                        match transformed {
-                            Some(new_bytes) => {
-                                log::debug!(
-                                    "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",
-                                    orig_len,
-                                    new_bytes.len()
-                                );
-                                *body = Some(Bytes::from(new_bytes));
-                            }
-                            None => {
-                                *body = Some(full_bytes);
-                            }
-                        }
-                        Ok(PluginAction::Continue)
-                    });
-                }
-
-                match transform_json_bytes(&full_bytes, &ops) {
+                match transformed {
                     Some(new_bytes) => {
                         log::debug!(
                             "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",
@@ -251,9 +182,24 @@ impl GatewayPlugin for RequestTransformPlugin {
                         *body = Some(full_bytes);
                     }
                 }
-                HookOutput::Ready(Ok(PluginAction::Continue))
+                Ok(PluginAction::Continue)
+            });
+        }
+
+        match transform_json_bytes(&full_bytes, &ops) {
+            Some(new_bytes) => {
+                log::debug!(
+                    "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",
+                    orig_len,
+                    new_bytes.len()
+                );
+                *body = Some(Bytes::from(new_bytes));
+            }
+            None => {
+                *body = Some(full_bytes);
             }
         }
+        HookOutput::Ready(Ok(PluginAction::Continue))
     }
 }
 

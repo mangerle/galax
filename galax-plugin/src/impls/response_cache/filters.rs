@@ -42,11 +42,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         &self,
         args: Option<&serde_json::Value>,
     ) -> crate::PluginResult<Option<Arc<dyn GatewayPlugin>>> {
-        let val = match args {
-            Some(serde_json::Value::Null) | None => serde_json::json!({}),
-            Some(value) => value.clone(),
-        };
-        let config: ResponseCacheConfig = serde_json::from_value(val)?;
+        let config: ResponseCacheConfig = crate::parse_plugin_config("ResponseCache", args)?;
         if config.max_memory_bytes != self.max_memory_bytes
             || config.max_entries != self.max_entries
         {

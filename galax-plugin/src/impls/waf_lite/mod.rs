@@ -1,4 +1,4 @@
-use crate::body_collector::{BodyBufferCollector, BufferResult};
+use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -244,59 +244,34 @@ impl WafLitePlugin {
             return Ok(PluginAction::Continue);
         };
 
-        match state.collector.collect_chunk(body, end_of_stream) {
-            BufferResult::Buffering => {
-                // 中间块暂扣（*body 已为 None），避免恶意分块提前泄漏给上游
-                Ok(PluginAction::Continue)
-            }
-            BufferResult::BudgetExhausted => {
-                log::warn!("WafLite: 全局 Body 缓冲内存配额耗尽，返回 503");
-                Ok(PluginAction::reject(
-                    503,
-                    "Service Unavailable",
-                    "全局 Body 缓冲内存配额耗尽，请稍后重试",
-                ))
-            }
-            BufferResult::Exceeded { current_len, limit } => {
+        let full_bytes = match state
+            .collector
+            .drive_or_reject("WafLite", body, end_of_stream)
+        {
+            crate::BodyCollectStep::Buffering => return Ok(PluginAction::Continue),
+            crate::BodyCollectStep::ShortCircuit(action) => return Ok(action),
+            crate::BodyCollectStep::Completed(bytes) => bytes,
+        };
+        if !full_bytes.is_empty() {
+            let text = String::from_utf8_lossy(&full_bytes);
+            if let Some(rule) = self.inspect_normalized_with_mode(&text, DecodeMode::FormEncoded) {
                 log::warn!(
-                    "WafLite 拦截: 请求体大小 [{}] 超出 body_limit [{}] 上限，防 DoS 拦截",
-                    current_len,
-                    limit
+                    "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
+                    rule.name(),
+                    self.mode
                 );
-                Ok(PluginAction::reject(
-                    413,
-                    "Payload Too Large",
-                    &format!("请求体大小超过安全扫描上限 ({} 字节)", limit),
-                ))
-            }
-            BufferResult::Completed(full_bytes) => {
-                if !full_bytes.is_empty() {
-                    let text = String::from_utf8_lossy(&full_bytes);
-                    if let Some(rule) =
-                        self.inspect_normalized_with_mode(&text, DecodeMode::FormEncoded)
-                    {
-                        log::warn!(
-                            "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
-                            rule.name(),
-                            self.mode
-                        );
-                        if self.mode == WafMode::Block {
-                            return Ok(PluginAction::reject(
-                                self.reject_status,
-                                "WAF_BLOCKED",
-                                &format!(
-                                    "请求体包含恶意内容被 Web 防火墙拦截: 命中 {}",
-                                    rule.name()
-                                ),
-                            ));
-                        }
-                    }
-                    // 检查通过，将收集到的完整请求体一次性放行发往上游
-                    *body = Some(full_bytes);
+                if self.mode == WafMode::Block {
+                    return Ok(PluginAction::reject(
+                        self.reject_status,
+                        "WAF_BLOCKED",
+                        &format!("请求体包含恶意内容被 Web 防火墙拦截: 命中 {}", rule.name()),
+                    ));
                 }
-                Ok(PluginAction::Continue)
             }
+            // 检查通过，将收集到的完整请求体一次性放行发往上游
+            *body = Some(full_bytes);
         }
+        Ok(PluginAction::Continue)
     }
 }
 impl GatewayPlugin for WafLitePlugin {

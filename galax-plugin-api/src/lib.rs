@@ -11,7 +11,11 @@ pub mod plugin_error;
 pub mod runtime;
 pub mod traits;
 
-pub use body_collector::{BodyBufferCollector, BufferResult};
+pub use body_collector::{
+    BodyBufferCollector, BodyCollectStep, BufferResult, check_content_length_limit,
+    is_json_content_type, is_no_body_method, is_non_identity_content_encoding,
+    parse_content_length,
+};
 pub use context::{ClientIpDisplay, GrpcStatusState, PluginCtx};
 pub use meta::{PluginDescriptor, PluginMeta, all_plugin_metas};
 pub use peer_candidates::{PeerCandidateIter, PeerCandidateSelection, PeerCandidates};

@@ -1,5 +1,85 @@
 use crate::runtime::{BodyMemoryBudget, BodyMemoryReservation};
+use crate::traits::PluginAction;
 use bytes::Bytes;
+
+/// 判断 HTTP 方法是否通常不携带请求体。
+#[inline]
+pub fn is_no_body_method(method: &http::Method) -> bool {
+    matches!(
+        *method,
+        http::Method::GET
+            | http::Method::HEAD
+            | http::Method::DELETE
+            | http::Method::OPTIONS
+            | http::Method::TRACE
+    )
+}
+
+/// 零堆分配判定 `Content-Type` 是否为 JSON 类型（支持 `application/json`、`application/problem+json` 及 `*+json`）。
+#[inline]
+pub fn is_json_content_type(headers: &http::HeaderMap) -> bool {
+    let Some(ct) = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let bytes = ct.as_bytes();
+    (bytes.len() >= 16 && bytes[..16].eq_ignore_ascii_case(b"application/json"))
+        || (bytes.len() >= 24 && bytes[..24].eq_ignore_ascii_case(b"application/problem+json"))
+        || ct.contains("+json")
+}
+
+/// 判断是否存在非 `identity` 的 `Content-Encoding`（如 gzip/br/zstd 压缩体）。
+#[inline]
+pub fn is_non_identity_content_encoding(headers: &http::HeaderMap) -> bool {
+    let Some(encoding) = headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let trimmed = encoding.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
+}
+
+/// 解析 `Content-Length` 请求/响应头。
+#[inline]
+pub fn parse_content_length(headers: &http::HeaderMap) -> Option<usize> {
+    headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+}
+
+/// 在请求头阶段基于 `Content-Length` 预检是否超出插件体大小上限；超限时返回 413 短路动作。
+pub fn check_content_length_limit(
+    plugin_name: &str,
+    headers: &http::HeaderMap,
+    max_body_size: usize,
+) -> Option<PluginAction> {
+    let content_length = parse_content_length(headers)?;
+    if content_length > max_body_size {
+        let _ = plugin_name;
+        Some(PluginAction::reject(
+            413,
+            "Payload Too Large",
+            &format!("请求体大小超出限制，最大允许 {} 字节", max_body_size),
+        ))
+    } else {
+        None
+    }
+}
+
+/// 驱动 `BodyBufferCollector` 并自动将超限/预算耗尽转换为标准 `PluginAction` 的结果。
+pub enum BodyCollectStep {
+    /// 正在缓冲中间分块，应继续放行等待后续分块。
+    Buffering,
+    /// 发生预算耗尽(503)或体积超限(413)，可直接短路返回。
+    ShortCircuit(PluginAction),
+    /// 已收集完整 Body 字节。
+    Completed(Bytes),
+}
 
 /// Body 缓冲收集结果枚举。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +253,35 @@ impl BodyBufferCollector {
         self.buffer.clear();
         self.exceeded = false;
         self.reservation.clear();
+    }
+
+    /// 统一驱动单次分块收集，并将预算耗尽/超限直接转换为标准 `PluginAction` 短路响应。
+    pub fn drive_or_reject(
+        &mut self,
+        plugin_name: &str,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> BodyCollectStep {
+        match self.collect_chunk(body, end_of_stream) {
+            BufferResult::Buffering => BodyCollectStep::Buffering,
+            BufferResult::BudgetExhausted => {
+                let _ = plugin_name;
+                BodyCollectStep::ShortCircuit(PluginAction::reject(
+                    503,
+                    "Service Unavailable",
+                    "全局 Body 缓冲内存配额耗尽，请稍后重试",
+                ))
+            }
+            BufferResult::Exceeded {
+                current_len: _,
+                limit,
+            } => BodyCollectStep::ShortCircuit(PluginAction::reject(
+                413,
+                "Payload Too Large",
+                &format!("请求体大小超出限制，最大允许 {} 字节", limit),
+            )),
+            BufferResult::Completed(full_bytes) => BodyCollectStep::Completed(full_bytes),
+        }
     }
 }
 

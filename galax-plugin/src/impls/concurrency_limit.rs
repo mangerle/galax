@@ -168,11 +168,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         &self,
         args: Option<&serde_json::Value>,
     ) -> crate::PluginResult<Option<Arc<dyn GatewayPlugin>>> {
-        let val = match args {
-            Some(serde_json::Value::Null) | None => serde_json::json!({}),
-            Some(v) => v.clone(),
-        };
-        let cfg: ConcurrencyLimitConfig = serde_json::from_value(val)?;
+        let cfg: ConcurrencyLimitConfig = crate::parse_plugin_config("ConcurrencyLimit", args)?;
         Self::validate_config_fields(&cfg)?;
         if cfg.key_type != self.key_type || cfg.trust_x_forwarded_for != self.trust_xff {
             return Ok(None);

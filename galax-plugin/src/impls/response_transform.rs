@@ -124,41 +124,17 @@ impl GatewayPlugin for ResponseTransformPlugin {
             return Ok(());
         }
 
-        // 2. 若响应体已被压缩（存在非 identity 的 Content-Encoding），跳过 JSON 转换
-        if let Some(encoding) = upstream_response
-            .headers
-            .get(http::header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
+        // 2. 若响应体已被压缩或非 JSON 类型，跳过 JSON 转换
+        if crate::is_non_identity_content_encoding(&upstream_response.headers)
+            || !crate::is_json_content_type(&upstream_response.headers)
         {
-            let trimmed = encoding.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
-                return Ok(());
-            }
-        }
-
-        // 3. 检查 Content-Type 是否为 JSON
-        let content_type = upstream_response
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-
-        let is_json = content_type.starts_with("application/json")
-            || content_type.starts_with("application/problem+json")
-            || content_type.contains("+json");
-
-        if !is_json {
             return Ok(());
         }
 
         // 4. 已知 Content-Length 超限时：Passthrough 策略直接流式透传（不删头、零缓冲）；
         // Block500 策略保留缓冲以便在 body 阶段安全阻断，防止超限绕过强制脱敏。
         if self.fail_strategy == FailStrategy::Passthrough
-            && let Some(content_length) = upstream_response
-                .headers
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<usize>().ok())
+            && let Some(content_length) = crate::parse_content_length(&upstream_response.headers)
             && content_length > self.max_body_size
         {
             log::warn!(
