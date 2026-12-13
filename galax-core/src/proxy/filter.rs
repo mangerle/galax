@@ -13,7 +13,7 @@ use super::path::rewrite_path;
 use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::engine::{LifecycleState, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
-use galax_common::url_util::{contains_encoded_path_traversal, normalize_path};
+use galax_common::url_util::{contains_encoded_path_traversal, is_clean_path, normalize_path};
 
 /// 统一记录一次成功写出的网关短路响应。
 ///
@@ -27,7 +27,14 @@ pub(crate) fn record_short_circuit(ctx: &ProxyCtx, session: &Session, source: &s
         .plugin_short_circuits
         .with_label_values(&[route_id, source, status_str])
         .inc();
-    record_request(&ctx.metrics, route_id, method, status);
+    if let Some(ref entry) = ctx.matched_entry {
+        entry
+            .data
+            .metrics
+            .record_request(&ctx.metrics, route_id, method, status);
+    } else {
+        record_request(&ctx.metrics, route_id, method, status);
+    }
 }
 
 /// 记录插件触发的短路响应。
@@ -119,39 +126,42 @@ impl ProxyEngine {
 
         // 路径规范化防护 (SEC-1):
         // 遵循 RFC 3986 消除点段（/../、/./）与多重斜杠，防止路径遍历绕过路由匹配与鉴权插件。
+        // 绝大多数干净路径直接由单次字节扫描 `is_clean_path` 零分配放行，跳过多遍扫描。
         let raw_path = session.req_header().uri.path();
-        let normalized = normalize_path(raw_path);
-        if contains_encoded_path_traversal(normalized.as_ref()) {
-            log::warn!(
-                "请求路径包含编码路径穿越或编码分隔符，已按安全策略拒绝: {}",
-                raw_path
-            );
-            return self.respond_invalid_uri(session, ctx).await;
-        }
-        if normalized.as_ref() != raw_path {
-            let mut parts = session.req_header().uri.clone().into_parts();
-            let new_pq_str =
-                if let Some(query) = parts.path_and_query.as_ref().and_then(|pq| pq.query()) {
-                    format!("{}?{}", normalized, query)
-                } else {
-                    normalized.into_owned()
+        if !is_clean_path(raw_path) {
+            let normalized = normalize_path(raw_path);
+            if contains_encoded_path_traversal(normalized.as_ref()) {
+                log::warn!(
+                    "请求路径包含编码路径穿越或编码分隔符，已按安全策略拒绝: {}",
+                    raw_path
+                );
+                return self.respond_invalid_uri(session, ctx).await;
+            }
+            if normalized.as_ref() != raw_path {
+                let mut parts = session.req_header().uri.clone().into_parts();
+                let new_pq_str =
+                    if let Some(query) = parts.path_and_query.as_ref().and_then(|pq| pq.query()) {
+                        format!("{}?{}", normalized, query)
+                    } else {
+                        normalized.into_owned()
+                    };
+                let pq: http::uri::PathAndQuery = match new_pq_str.parse() {
+                    Ok(pq) => pq,
+                    Err(e) => {
+                        log::warn!("路径规范化后解析 PathAndQuery 失败: {:?}", e);
+                        return self.respond_invalid_uri(session, ctx).await;
+                    }
                 };
-            let pq: http::uri::PathAndQuery = match new_pq_str.parse() {
-                Ok(pq) => pq,
-                Err(e) => {
-                    log::warn!("路径规范化后解析 PathAndQuery 失败: {:?}", e);
-                    return self.respond_invalid_uri(session, ctx).await;
-                }
-            };
-            parts.path_and_query = Some(pq);
-            let new_uri = match http::Uri::from_parts(parts) {
-                Ok(u) => u,
-                Err(e) => {
-                    log::warn!("路径规范化后重组 URI 失败: {:?}", e);
-                    return self.respond_invalid_uri(session, ctx).await;
-                }
-            };
-            session.req_header_mut().set_uri(new_uri);
+                parts.path_and_query = Some(pq);
+                let new_uri = match http::Uri::from_parts(parts) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        log::warn!("路径规范化后重组 URI 失败: {:?}", e);
+                        return self.respond_invalid_uri(session, ctx).await;
+                    }
+                };
+                session.req_header_mut().set_uri(new_uri);
+            }
         }
 
         // 作用域内快照加载并匹配路由（单次查表直接拿到 Route + CompiledPluginPipeline + PrecomputedPeerPolicy）
@@ -346,22 +356,24 @@ impl ProxyEngine {
                     .clone()
             })
             .ok_or_else(|| pingora::Error::new_str(super::proxy_err::ROUTE_MISSING))?;
-        let client_ip = ctx.plugin.client_ip_str().into_owned();
-        let uri = session.req_header().uri.to_string();
-        let method = session.req_header().method.as_str();
-        let reason = short_circuit.reason.as_deref().unwrap_or("已触发短路拦截");
-        let request_id = ctx.plugin.ensure_request_id().to_string();
-        log::debug!(
-            "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
-            request_id,
-            plugin.name(),
-            method,
-            uri,
-            ctx.route_id(),
-            client_ip,
-            short_circuit.status,
-            reason
-        );
+        if log::log_enabled!(log::Level::Debug) {
+            let client_ip = ctx.plugin.client_ip_str().into_owned();
+            let uri = session.req_header().uri.to_string();
+            let method = session.req_header().method.as_str();
+            let reason = short_circuit.reason.as_deref().unwrap_or("已触发短路拦截");
+            let request_id = ctx.plugin.ensure_request_id().to_string();
+            log::debug!(
+                "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
+                request_id,
+                plugin.name(),
+                method,
+                uri,
+                ctx.route_id(),
+                client_ip,
+                short_circuit.status,
+                reason
+            );
+        }
         ctx.plugin.mark_short_circuit(
             short_circuit.status,
             Some(plugin.name()),

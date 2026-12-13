@@ -86,11 +86,7 @@ impl ProxyHttp for ProxyEngine {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
         ctx.upstream_reused = Some(reused);
-        let reused_label = if reused { "true" } else { "false" };
-        ctx.metrics
-            .upstream_connections
-            .with_label_values(&[reused_label])
-            .inc();
+        ctx.metrics.upstream_connections_counter(reused).inc();
         log::debug!(
             "[{}] 上游连接就绪: peer={}, reused={}",
             ctx.plugin.request_id_str(),

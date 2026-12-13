@@ -136,6 +136,31 @@ fn needs_normalization(path: &str) -> bool {
     path.is_empty() || path == "." || path == ".." || path.contains("//") || path.contains("/.")
 }
 
+/// 单次字节扫描快速判定路径是否既无需规范化也不含 Percent-Encoding。
+///
+/// # 设计原理（Why）
+/// 99.9%+ 的常规请求路径（如 `/api/v1/users`）既不含 `//`、`/.` 等相对段，也不含 `%`。
+/// 此前数据面每请求需分别扫描 `needs_normalization`（含多次子串检索）与 `contains('%')`，
+/// 合并为单次线性扫描后，干净路径可直接零分配跳过后续规范化与解码检查。
+#[inline]
+pub fn is_clean_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || path == "." || path == ".." {
+        return false;
+    }
+    let mut prev = 0u8;
+    for &b in bytes {
+        if b == b'%' {
+            return false;
+        }
+        if prev == b'/' && (b == b'/' || b == b'.') {
+            return false;
+        }
+        prev = b;
+    }
+    true
+}
+
 /// 遵循 RFC 3986 Section 5.2.4 的路径规范化算法：
 /// 1. 消除点段：`/./` 变为 `/`，`/../` 弹出上一级目录；
 /// 2. 合并连续多个斜杠 `//` 为单个斜杠 `/`；
@@ -297,6 +322,33 @@ mod tests {
         assert_eq!(normalize_path("/.."), "/");
         assert_eq!(normalize_path("//"), "/");
         assert_eq!(normalize_path("///"), "/");
+    }
+
+    #[test]
+    fn test_is_clean_path() {
+        for clean in [
+            "/",
+            "/api/v1/users",
+            "/healthz",
+            "/static/app.js",
+            "a/b.txt",
+        ] {
+            assert!(is_clean_path(clean), "应判定为干净路径: {clean}");
+        }
+        for dirty in [
+            "",
+            ".",
+            "..",
+            "/a//b",
+            "/a/./b",
+            "/a/../b",
+            "/.",
+            "/..",
+            "/api/%2e%2e",
+            "/api/file%20name",
+        ] {
+            assert!(!is_clean_path(dirty), "应进入规范化或解码检查: {dirty}");
+        }
     }
 }
 

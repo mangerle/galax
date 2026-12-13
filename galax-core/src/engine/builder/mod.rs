@@ -310,6 +310,10 @@ pub(crate) fn build_compiled_route_registry(
         };
 
         let peer_policy = PrecomputedPeerPolicy::from_route(route, &base.services, global_timeouts);
+        let metrics = prev
+            .and_then(|prev_reg| prev_reg.entries().get(&route.id))
+            .map(|old| old.data.metrics.clone())
+            .unwrap_or_default();
         Ok(CompiledRoute {
             executor: RouteExecutor::for_target(&route.target),
             plugins,
@@ -317,6 +321,7 @@ pub(crate) fn build_compiled_route_registry(
             lb: resolve_compiled_lb(route, &base.services, lb_registry),
             route_label: Arc::from(route.id.as_str()),
             direct_target: preparse_direct_target(route),
+            metrics,
         })
     };
 
@@ -441,6 +446,7 @@ pub(crate) fn build_dynamic_routes(
                     lb,
                     route_label,
                     direct_target: preparse_direct_target(&route),
+                    metrics: crate::metrics::RouteMetricCache::default(),
                 },
             }),
         );

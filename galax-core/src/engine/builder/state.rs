@@ -218,12 +218,13 @@ pub(crate) fn rebuild_state_with_timeouts(
     let lb_registry = current.runtime.lb_registry.as_ref();
     let explicit_routes = collect_explicit_routes(&base);
     let rebuilt_registry = RouteRegistry::with_payload(explicit_routes, |route| {
-        let plugins = current
-            .route_registry
-            .entries()
-            .get(&route.id)
+        let old_entry = current.route_registry.entries().get(&route.id);
+        let plugins = old_entry
             .map(|entry| entry.data.plugins.clone())
             .unwrap_or_else(|| current.global_plugin_chain.clone());
+        let metrics = old_entry
+            .map(|entry| entry.data.metrics.clone())
+            .unwrap_or_default();
         Ok(CompiledRoute {
             executor: RouteExecutor::for_target(&route.target),
             plugins,
@@ -231,6 +232,7 @@ pub(crate) fn rebuild_state_with_timeouts(
             lb: resolve_compiled_lb(route, &base.services, lb_registry),
             route_label: Arc::from(route.id.as_str()),
             direct_target: preparse_direct_target(route),
+            metrics,
         })
     })
     .context("重建全局超时路由快照失败")?;
@@ -252,6 +254,7 @@ pub(crate) fn rebuild_state_with_timeouts(
                     lb: resolve_compiled_lb(&entry.route, &base.services, lb_registry),
                     route_label: entry.data.route_label.clone(),
                     direct_target: entry.data.direct_target.clone(),
+                    metrics: entry.data.metrics.clone(),
                 },
             }),
         );

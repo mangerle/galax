@@ -69,7 +69,7 @@ pub struct CompiledLbBinding {
 }
 
 /// 编译期固化的路由运行期执行快照：聚合预分桶插件流水线、预计算 Peer 策略、
-/// 可选预绑定负载均衡器句柄、预解析直连目标与路由指标标签。
+/// 可选预绑定负载均衡器句柄、预解析直连目标、路由指标标签与惰性指标缓存。
 #[derive(Clone)]
 pub struct CompiledRoute {
     /// 编译期确定的协议执行器。数据面不再读取路由目标做运行时协议判定。
@@ -79,6 +79,7 @@ pub struct CompiledRoute {
     pub lb: Option<CompiledLbBinding>,
     pub route_label: Arc<str>,
     pub direct_target: Option<CompiledDirectTarget>,
+    pub metrics: crate::metrics::RouteMetricCache,
 }
 
 /// 路由编译期生成的协议执行计划。

@@ -7,12 +7,16 @@
 //! 标签基数原则：仅使用受控标签（route / method / status / error_type / plugin）；
 //! 严禁使用 path / client_ip / request_id / upstream_instance_ip 等高基数维度。
 
+use std::sync::{Arc, OnceLock};
+
 use prometheus::{
-    HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Registry,
+    Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Registry,
     register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
     register_int_counter_with_registry, register_int_gauge_vec_with_registry,
     register_int_gauge_with_registry,
 };
+
+use crate::proxy::metrics_labels::{metric_method_label, metric_status_label};
 
 /// 单个网关实例的 Prometheus 指标集合。
 pub(crate) struct GatewayMetrics {
@@ -38,8 +42,10 @@ pub(crate) struct GatewayMetrics {
     pub(crate) applied_local_revision: IntGauge,
     /// 当前 WebSocket 活跃连接数。
     pub(crate) ws_active_connections: IntGauge,
-    /// 上游连接建立与复用计数。
-    pub(crate) upstream_connections: IntCounterVec,
+    /// 预绑定的上游连接复用计数器（避免热路径 `with_label_values` 哈希与读锁）。
+    pub(crate) upstream_connections_reused: IntCounter,
+    /// 预绑定的上游新建连接计数器（避免热路径 `with_label_values` 哈希与读锁）。
+    pub(crate) upstream_connections_new: IntCounter,
     /// MCP 请求总数。
     pub(crate) mcp_requests: IntCounterVec,
     /// MCP 工具调用计数。
@@ -119,6 +125,8 @@ impl GatewayMetrics {
             &["reused"],
             &registry
         )?;
+        let upstream_connections_reused = upstream_connections.with_label_values(&["true"]);
+        let upstream_connections_new = upstream_connections.with_label_values(&["false"]);
         let mcp_requests = register_int_counter_vec_with_registry!(
             "galax_mcp_requests_total",
             "MCP 请求总数(按 JSON-RPC 方法与传输协议)",
@@ -164,7 +172,8 @@ impl GatewayMetrics {
             routes_count,
             applied_local_revision,
             ws_active_connections,
-            upstream_connections,
+            upstream_connections_reused,
+            upstream_connections_new,
             mcp_requests,
             mcp_tool_calls,
             mcp_tool_call_duration,
@@ -177,6 +186,139 @@ impl GatewayMetrics {
     pub(crate) fn set_applied_local_revision(&self, local_revision: u64) {
         self.applied_local_revision
             .set(i64::try_from(local_revision).unwrap_or(i64::MAX));
+    }
+
+    /// 获取预绑定的上游连接复用/新建计数器，热路径零锁零哈希。
+    #[inline]
+    pub(crate) fn upstream_connections_counter(&self, reused: bool) -> &IntCounter {
+        if reused {
+            &self.upstream_connections_reused
+        } else {
+            &self.upstream_connections_new
+        }
+    }
+}
+
+/// 路由级高频状态码静态槽位数量。
+const COMMON_STATUS_COUNT: usize = 13;
+/// 路由级 HTTP 方法静态槽位数量（9 个标准方法 + 1 个 `other` 兜底）。
+const METHOD_SLOT_COUNT: usize = 10;
+
+/// 将 HTTP 方法映射为静态槽位索引与降基数标签名。
+#[inline]
+fn method_slot_index(method: &str) -> (usize, &'static str) {
+    match method {
+        "GET" => (0, "GET"),
+        "POST" => (1, "POST"),
+        "PUT" => (2, "PUT"),
+        "DELETE" => (3, "DELETE"),
+        "PATCH" => (4, "PATCH"),
+        "HEAD" => (5, "HEAD"),
+        "OPTIONS" => (6, "OPTIONS"),
+        "TRACE" => (7, "TRACE"),
+        "CONNECT" => (8, "CONNECT"),
+        _ => (9, "other"),
+    }
+}
+
+/// 将高频 HTTP 状态码映射为静态槽位索引与静态标签名。
+#[inline]
+fn common_status_slot(status: u16) -> Option<(usize, &'static str)> {
+    match status {
+        200 => Some((0, "200")),
+        201 => Some((1, "201")),
+        204 => Some((2, "204")),
+        304 => Some((3, "304")),
+        400 => Some((4, "400")),
+        401 => Some((5, "401")),
+        403 => Some((6, "403")),
+        404 => Some((7, "404")),
+        429 => Some((8, "429")),
+        500 => Some((9, "500")),
+        502 => Some((10, "502")),
+        503 => Some((11, "503")),
+        504 => Some((12, "504")),
+        _ => None,
+    }
+}
+
+/// 单个 HTTP 方法下的预绑定指标槽位。
+#[derive(Default)]
+struct MethodMetricSlot {
+    duration: OnceLock<Histogram>,
+    statuses: [OnceLock<IntCounter>; COMMON_STATUS_COUNT],
+}
+
+/// 单条路由全方法惰性指标槽位表。
+struct RouteMetricSlots {
+    methods: [MethodMetricSlot; METHOD_SLOT_COUNT],
+}
+
+impl Default for RouteMetricSlots {
+    fn default() -> Self {
+        Self {
+            methods: std::array::from_fn(|_| MethodMetricSlot::default()),
+        }
+    }
+}
+
+/// 路由级惰性 Prometheus 指标句柄缓存。
+///
+/// # 设计原理（Why）
+/// 1. 避免在编译期为 100 万条冷路由预注册 `路由 × 方法 × 状态码` 笛卡尔积指标，
+///    冷路由未命中前仅占用一个 `Arc` 指针大小且零指标注册；
+/// 2. 热点路由在首次实际命中某个 `(method, status)` 时通过 `OnceLock` 绑定并缓存句柄，
+///    后续请求直接无锁原子计数，彻底消除热路径 `with_label_values` 的 `RwLock` 与哈希查找。
+#[derive(Clone, Default)]
+pub struct RouteMetricCache {
+    slots: Arc<OnceLock<Box<RouteMetricSlots>>>,
+}
+
+impl RouteMetricCache {
+    /// 记录一次路由请求计数（高频组合走无锁预绑定槽位，冷门状态码回退到动态查找）。
+    #[inline]
+    pub(crate) fn record_request(
+        &self,
+        metrics: &GatewayMetrics,
+        route: &str,
+        method: &str,
+        status: u16,
+    ) {
+        let (method_idx, method_label) = method_slot_index(method);
+        if let Some((status_idx, status_label)) = common_status_slot(status) {
+            let slots = self.slots.get_or_init(Box::default);
+            let counter = slots.methods[method_idx].statuses[status_idx].get_or_init(|| {
+                metrics
+                    .requests
+                    .with_label_values(&[route, method_label, status_label])
+            });
+            counter.inc();
+        } else {
+            let status_label = metric_status_label(status);
+            metrics
+                .requests
+                .with_label_values(&[route, metric_method_label(method), status_label])
+                .inc();
+        }
+    }
+
+    /// 记录一次路由请求耗时分布（按方法缓存 `Histogram` 句柄）。
+    #[inline]
+    pub(crate) fn observe_duration(
+        &self,
+        metrics: &GatewayMetrics,
+        route: &str,
+        method: &str,
+        elapsed: f64,
+    ) {
+        let (method_idx, method_label) = method_slot_index(method);
+        let slots = self.slots.get_or_init(Box::default);
+        let histogram = slots.methods[method_idx].duration.get_or_init(|| {
+            metrics
+                .request_duration
+                .with_label_values(&[route, method_label])
+        });
+        histogram.observe(elapsed);
     }
 }
 
@@ -199,6 +341,43 @@ mod tests {
                 .with_label_values(&["r", "GET", "200"])
                 .get(),
             0
+        );
+    }
+
+    #[test]
+    fn route_metric_cache_records_and_observes() {
+        let metrics = GatewayMetrics::new().expect("指标应创建成功");
+        metrics.upstream_connections_counter(true).inc();
+        metrics.upstream_connections_counter(false).inc();
+        assert_eq!(metrics.upstream_connections_counter(true).get(), 1);
+        assert_eq!(metrics.upstream_connections_counter(false).get(), 1);
+
+        let cache = RouteMetricCache::default();
+        cache.record_request(&metrics, "route-a", "GET", 200);
+        cache.record_request(&metrics, "route-a", "GET", 200);
+        cache.record_request(&metrics, "route-a", "POST", 418);
+        cache.observe_duration(&metrics, "route-a", "GET", 0.012);
+
+        assert_eq!(
+            metrics
+                .requests
+                .with_label_values(&["route-a", "GET", "200"])
+                .get(),
+            2
+        );
+        assert_eq!(
+            metrics
+                .requests
+                .with_label_values(&["route-a", "POST", "4xx"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .request_duration
+                .with_label_values(&["route-a", "GET"])
+                .get_sample_count(),
+            1
         );
     }
 }
