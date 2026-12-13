@@ -272,6 +272,7 @@ pub(crate) fn build_compiled_route_registry(
 ) -> Result<RouteRegistry<CompiledRoute>> {
     let explicit_routes = collect_explicit_routes(base);
     let mut global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>> = None;
+    let mut shared_global_chain_opt: Option<PluginChain> = None;
 
     let build_compiled = |route: &Arc<galax_router::Route>| -> Result<
         CompiledRoute,
@@ -283,6 +284,27 @@ pub(crate) fn build_compiled_route_registry(
             && old_entry.route.plugins == route.plugins
         {
             old_entry.data.plugins.clone()
+        } else if route.plugins.is_empty() {
+            if let Some(ref chain) = shared_global_chain_opt {
+                chain.clone()
+            } else {
+                let global_list = match global_list_opt {
+                    Some(ref list) => list,
+                    None => {
+                        let built =
+                            resolve_global_plugin_list(&base.global_plugins, instance_cache)?;
+                        global_list_opt = Some(built);
+                        global_list_opt.as_ref().expect("已初始化 global_list_opt")
+                    }
+                };
+                let mut sorted = global_list.clone();
+                sorted.sort_by_key(|item| item.1);
+                let ordered: Vec<Arc<dyn GatewayPlugin>> =
+                    sorted.into_iter().map(|item| item.0).collect();
+                let chain = Arc::new(galax_plugin::CompiledPluginPipeline::from_plugins(ordered));
+                shared_global_chain_opt = Some(chain.clone());
+                chain
+            }
         } else {
             let global_list = match global_list_opt {
                 Some(ref list) => list,

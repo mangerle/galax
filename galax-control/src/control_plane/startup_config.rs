@@ -8,24 +8,7 @@ use galax_runtime_api::ControlPlaneRuntime;
 
 use super::LogLevelUpdater;
 
-/// 判断文件防抖事件是否触及启动配置文件（含原子保存的 `.tmp` 临时文件）。
-fn touches_startup_config(
-    events: &[notify_debouncer_mini::DebouncedEvent],
-    target_path: &std::path::Path,
-) -> bool {
-    if events.is_empty() {
-        return true;
-    }
-    let Some(target_name) = target_path.file_name() else {
-        return true;
-    };
-    let tmp_name = format!(".{}.tmp", target_name.to_string_lossy());
-    events.iter().any(|ev| {
-        ev.path
-            .file_name()
-            .is_some_and(|name| name == target_name || name.to_string_lossy() == tmp_name)
-    })
-}
+use galax_config::store::file::watcher::touches_target;
 
 /// 事件驱动监听启动配置文件（如 `gateway.yaml`），支持运行期零重启热更新
 /// 全局超时基线（`timeout`）与日志过滤级别（`log.level`）。
@@ -107,7 +90,7 @@ async fn run_startup_config_watch_session(
         std::time::Duration::from_millis(300),
         move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
             if let Ok(events) = res
-                && touches_startup_config(&events, &target_for_cb)
+                && touches_target(&events, &target_for_cb)
             {
                 notify_for_cb.notify_one();
             }

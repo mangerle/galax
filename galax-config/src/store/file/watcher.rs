@@ -24,7 +24,10 @@ pub(crate) fn effective_parent(path: &Path) -> PathBuf {
 }
 
 /// 判断防抖事件集合是否可能影响目标配置文件（含原子替换时的临时文件名）。
-fn touches_target(events: &[notify_debouncer_mini::DebouncedEvent], target_path: &Path) -> bool {
+pub fn touches_target(
+    events: &[notify_debouncer_mini::DebouncedEvent],
+    target_path: &Path,
+) -> bool {
     if events.is_empty() {
         return true;
     }
