@@ -36,19 +36,46 @@ impl DelaySpec {
     }
 }
 
-/// 幂等原子释放标记（收敛并发守卫 `ConcurrencyGuard` 与 `AdaptiveConcurrencyGuard` 的重复 CAS 状态位）。
-pub(super) struct ReleaseFlag(std::sync::atomic::AtomicBool);
+/// 可幂等释放的并发守卫载荷契约（由具体插件定义释放副作用）。
+pub(super) trait ReleaseAction {
+    fn on_release(&self);
+}
 
-impl ReleaseFlag {
+/// 通用幂等原子释放守卫：确保在显式 `release()` 或 `Drop` 时至多执行一次释放回调。
+///
+/// # 设计原理（Why）
+/// 收敛 `ConcurrencyLimit` 与 `AdaptiveConcurrency` 重复的 `AtomicBool` CAS 抢占与 `Drop`
+/// 样板；通过零大小特型静态分派保留内联存储体积（无 `FnOnce` 胖指针开销）。
+pub(super) struct AtomicReleaseGuard<T: ReleaseAction> {
+    payload: T,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl<T: ReleaseAction> AtomicReleaseGuard<T> {
     #[inline]
-    pub(super) fn new() -> Self {
-        Self(std::sync::atomic::AtomicBool::new(false))
+    pub(super) fn new(payload: T) -> Self {
+        Self {
+            payload,
+            released: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
-    /// 抢占唯一一次释放权，首次调用返回 `true`，后续重复或 Drop 触发返回 `false`。
+    /// 抢占唯一释放权并执行释放逻辑；重复调用及后续 `Drop` 均保证幂等跳过。
     #[inline]
-    pub(super) fn try_claim(&self) -> bool {
-        !self.0.swap(true, std::sync::atomic::Ordering::AcqRel)
+    pub(super) fn release(&self) {
+        if !self
+            .released
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.payload.on_release();
+        }
+    }
+}
+
+impl<T: ReleaseAction> Drop for AtomicReleaseGuard<T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

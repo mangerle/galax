@@ -206,34 +206,19 @@ pub(crate) fn default_probe_duration_secs() -> u64 {
 }
 
 /// 自适应在途状态守卫：确保在请求结束时仅释放一次并发槽位并精准统计 RTT
-struct AdaptiveConcurrencyGuard {
+struct AdaptiveRelease {
     controller: Arc<AdaptiveController>,
     start_time: Instant,
-    released: crate::impls::ReleaseFlag,
 }
 
-impl AdaptiveConcurrencyGuard {
-    fn new(controller: Arc<AdaptiveController>) -> Self {
-        Self {
-            controller,
-            start_time: Instant::now(),
-            released: crate::impls::ReleaseFlag::new(),
-        }
-    }
-
-    fn release(&self) {
-        if self.released.try_claim() {
-            let elapsed = self.start_time.elapsed();
-            self.controller.release_and_record(elapsed);
-        }
+impl crate::impls::ReleaseAction for AdaptiveRelease {
+    fn on_release(&self) {
+        let elapsed = self.start_time.elapsed();
+        self.controller.release_and_record(elapsed);
     }
 }
 
-impl Drop for AdaptiveConcurrencyGuard {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
+type AdaptiveConcurrencyGuard = crate::impls::AtomicReleaseGuard<AdaptiveRelease>;
 
 struct AdaptiveRuntimeConfig {
     priority_header: http::header::HeaderName,
@@ -348,7 +333,10 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
             }));
         }
 
-        ctx.set_state(AdaptiveConcurrencyGuard::new(self.controller.clone()));
+        ctx.set_state(AdaptiveConcurrencyGuard::new(AdaptiveRelease {
+            controller: self.controller.clone(),
+            start_time: Instant::now(),
+        }));
 
         HookOutput::Ready(Ok(PluginAction::Continue))
     }

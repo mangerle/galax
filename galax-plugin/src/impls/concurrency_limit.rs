@@ -1,6 +1,6 @@
 use super::client_ip::resolve_client_ip;
 use crate::context::PluginCtx;
-use crate::impls::{ReleaseFlag, default_503};
+use crate::impls::{AtomicReleaseGuard, ReleaseAction, default_503};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -84,45 +84,30 @@ impl IpCounterTable {
 
 type IpGuardInfo = Option<(IpAddr, Arc<IpCounterTable>)>;
 
-/// 状态守卫：确保请求结束时仅递减一次并发计数，且计数归零时主动清理 IP 记录
-struct ConcurrencyGuard {
+/// 并发限制守卫载荷：请求结束时仅递减一次并发计数，且计数归零时主动清理 IP 记录。
+struct ConcurrencyRelease {
     counter: Arc<AtomicUsize>,
     ip_info: IpGuardInfo,
-    released: ReleaseFlag,
 }
 
-impl ConcurrencyGuard {
-    fn new(counter: Arc<AtomicUsize>, ip_info: IpGuardInfo) -> Self {
-        Self {
-            counter,
-            ip_info,
-            released: ReleaseFlag::new(),
-        }
-    }
-
-    fn release(&self) {
-        if self.released.try_claim() {
-            // 安全递减，防止极端异常下 usize 下溢 (问题 22)
-            let prev = galax_model::atomic_saturating_dec(&self.counter, Ordering::Relaxed);
-            // 当计数归零时，若为 IP 计数器则主动淘汰条目防止内存泄漏 (RES-2)
-            if prev <= 1
-                && let Some((ip, ref table)) = self.ip_info
-                && table
-                    .map
-                    .remove_if(&ip, |_k, v| v.load(Ordering::Relaxed) == 0)
-                    .is_some()
-            {
-                galax_model::atomic_saturating_dec(&table.count, Ordering::Relaxed);
-            }
+impl ReleaseAction for ConcurrencyRelease {
+    fn on_release(&self) {
+        // 安全递减，防止极端异常下 usize 下溢 (问题 22)
+        let prev = galax_model::atomic_saturating_dec(&self.counter, Ordering::Relaxed);
+        // 当计数归零时，若为 IP 计数器则主动淘汰条目防止内存泄漏 (RES-2)
+        if prev <= 1
+            && let Some((ip, ref table)) = self.ip_info
+            && table
+                .map
+                .remove_if(&ip, |_k, v| v.load(Ordering::Relaxed) == 0)
+                .is_some()
+        {
+            galax_model::atomic_saturating_dec(&table.count, Ordering::Relaxed);
         }
     }
 }
 
-impl Drop for ConcurrencyGuard {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
+type ConcurrencyGuard = AtomicReleaseGuard<ConcurrencyRelease>;
 
 /// 并发限制插件：限制同一时刻处理中的在途请求数，超出阈值直接快速失败熔断，保护后端免于过载雪崩。
 pub struct ConcurrencyLimitPlugin {
@@ -296,7 +281,10 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
             }
 
             // 成功占用并发槽位，注入守卫
-            ctx.set_state(ConcurrencyGuard::new(counter, ip_info));
+            ctx.set_state(ConcurrencyGuard::new(ConcurrencyRelease {
+                counter,
+                ip_info,
+            }));
 
             Ok(PluginAction::Continue)
         })())
@@ -360,7 +348,10 @@ mod tests {
         ip_table.map.insert(ip, counter.clone());
         ip_table.count.store(1, Ordering::Relaxed);
 
-        let guard = ConcurrencyGuard::new(counter.clone(), Some((ip, ip_table.clone())));
+        let guard = ConcurrencyGuard::new(ConcurrencyRelease {
+            counter: counter.clone(),
+            ip_info: Some((ip, ip_table.clone())),
+        });
 
         guard.release();
         assert_eq!(counter.load(Ordering::Relaxed), 0);
