@@ -112,73 +112,27 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
     }
 
     // 6. 构造主系统日志 Layer
-    let main_layer = match (config.format, ts_enabled) {
-        (LogFormat::Full, true) => fmt::layer()
-            .with_writer(main_writer)
-            .with_ansi(ansi)
-            .with_target(show_target)
-            .with_thread_ids(show_thread)
-            .with_thread_names(show_thread)
-            .boxed(),
-        (LogFormat::Full, false) => fmt::layer()
-            .with_writer(main_writer)
-            .with_ansi(ansi)
-            .with_target(show_target)
-            .with_thread_ids(show_thread)
-            .with_thread_names(show_thread)
-            .without_time()
-            .boxed(),
-        (LogFormat::Compact, true) => fmt::layer()
-            .with_writer(main_writer)
-            .with_ansi(ansi)
-            .with_target(show_target)
-            .with_thread_ids(show_thread)
-            .with_thread_names(show_thread)
-            .compact()
-            .boxed(),
-        (LogFormat::Compact, false) => fmt::layer()
-            .with_writer(main_writer)
-            .with_ansi(ansi)
-            .with_target(show_target)
-            .with_thread_ids(show_thread)
-            .with_thread_names(show_thread)
-            .compact()
-            .without_time()
-            .boxed(),
-        (LogFormat::Pretty, true) => fmt::layer()
-            .with_writer(main_writer)
-            .with_ansi(ansi)
-            .with_target(show_target)
-            .with_thread_ids(show_thread)
-            .with_thread_names(show_thread)
-            .pretty()
-            .boxed(),
-        (LogFormat::Pretty, false) => fmt::layer()
-            .with_writer(main_writer)
-            .with_ansi(ansi)
-            .with_target(show_target)
-            .with_thread_ids(show_thread)
-            .with_thread_names(show_thread)
-            .pretty()
-            .without_time()
-            .boxed(),
-        (LogFormat::Json, true) => fmt::layer()
-            .with_writer(main_writer)
-            .with_ansi(ansi)
-            .with_target(show_target)
-            .with_thread_ids(show_thread)
-            .with_thread_names(show_thread)
-            .json()
-            .boxed(),
-        (LogFormat::Json, false) => fmt::layer()
-            .with_writer(main_writer)
-            .with_ansi(ansi)
-            .with_target(show_target)
-            .with_thread_ids(show_thread)
-            .with_thread_names(show_thread)
-            .json()
-            .without_time()
-            .boxed(),
+    macro_rules! build_main_layer {
+        ($($tail:ident()),*) => {{
+            let base = fmt::layer()
+                .with_writer(main_writer)
+                .with_ansi(ansi)
+                .with_target(show_target)
+                .with_thread_ids(show_thread)
+                .with_thread_names(show_thread)
+                $(.$tail())*;
+            if ts_enabled {
+                base.boxed()
+            } else {
+                base.without_time().boxed()
+            }
+        }};
+    }
+    let main_layer = match config.format {
+        LogFormat::Full => build_main_layer!(),
+        LogFormat::Compact => build_main_layer!(compact()),
+        LogFormat::Pretty => build_main_layer!(pretty()),
+        LogFormat::Json => build_main_layer!(json()),
     };
 
     let main_layer_filtered = main_layer.with_filter(main_target_filter);
