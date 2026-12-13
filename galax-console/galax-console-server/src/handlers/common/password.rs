@@ -6,7 +6,7 @@
 use anyhow::bail;
 use argon2::{
     Argon2,
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 
 /// 用 argon2id 哈希密码,返回 PHC 编码字符串(含 per-user salt)。
@@ -16,9 +16,8 @@ use argon2::{
 /// 卡死整个控制台(所有 API 请求共用同一批 worker)。
 pub(crate) async fn hash_password(password: String) -> anyhow::Result<String> {
     tokio::task::spawn_blocking(move || {
-        let salt = SaltString::generate(&mut OsRng);
         let hash = Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
+            .hash_password(password.as_bytes())
             .map_err(|e| anyhow::anyhow!("密码哈希失败: {e:?}"))?;
         Ok(hash.to_string())
     })

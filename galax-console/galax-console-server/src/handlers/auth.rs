@@ -7,7 +7,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 
 use super::common::*;
@@ -35,7 +35,7 @@ fn issue_login_response(
     username: &str,
     role: UserRole,
     remember: bool,
-    jwt_secret: &[u8],
+    encoding_key: &EncodingKey,
     gateway_protocol: &str,
     gateway_port: u16,
 ) -> Response {
@@ -47,8 +47,7 @@ fn issue_login_response(
         exp: now + ttl_secs,
         iat: now,
     };
-    let encoding_key = EncodingKey::from_secret(jwt_secret);
-    match encode(&Header::default(), &claims, &encoding_key) {
+    match encode(&Header::default(), &claims, encoding_key) {
         Ok(token) => {
             let user_info =
                 UserInfo::from_username_and_role(username, role, gateway_protocol, gateway_port);
@@ -89,9 +88,8 @@ pub async fn auth_middleware(
     };
 
     let validation = Validation::default();
-    let decoding_key = DecodingKey::from_secret(&state.jwt_secret);
 
-    match decode::<Claims>(&token, &decoding_key, &validation) {
+    match decode::<Claims>(&token, &state.jwt_decoding_key, &validation) {
         Ok(token_data) => {
             // 撤销语义:被删除的用户、被降级的管理员、以及改密前的旧 token 在有效期内
             // 不得继续生效。回查当前配置中的用户存在性、角色与最后更新时间(updated_at)。
@@ -217,7 +215,7 @@ pub async fn setup_init_handler(
                 &payload.username,
                 UserRole::Admin,
                 false,
-                &state.jwt_secret,
+                &state.jwt_encoding_key,
                 proto,
                 port,
             )
@@ -289,7 +287,7 @@ pub async fn login_handler(
                     &u.username,
                     u.role,
                     payload.remember,
-                    &state.jwt_secret,
+                    &state.jwt_encoding_key,
                     proto,
                     port,
                 )

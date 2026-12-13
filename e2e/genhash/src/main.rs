@@ -1,12 +1,10 @@
-use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
-use rand_core::OsRng;
+use argon2::password_hash::PasswordHasher;
 
 fn main() {
     let password = std::env::args().nth(1).expect("usage: genhash <password>");
-    let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .expect("hash failed");
     println!("{}", hash);
 }

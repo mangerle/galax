@@ -321,7 +321,8 @@ fn build_decoding_key(algorithm: Algorithm, config: &JwtConfig) -> anyhow::Resul
             if secret.len() < 16 {
                 anyhow::bail!("HMAC 算法 secret 长度不足 16 字节,弱密钥可被离线爆破");
             }
-            Ok(DecodingKey::from_secret(secret.as_bytes()))
+            DecodingKey::from_secret(secret.as_bytes())
+                .map_err(|e| anyhow::anyhow!("HMAC 密钥无效: {}", e))
         }
         Algorithm::RS256
         | Algorithm::RS384
@@ -352,6 +353,7 @@ fn build_decoding_key(algorithm: Algorithm, config: &JwtConfig) -> anyhow::Resul
             DecodingKey::from_ed_pem(pem.as_bytes())
                 .map_err(|e| anyhow::anyhow!("EdDSA 公钥 PEM 解析失败: {}", e))
         }
+        other => anyhow::bail!("不支持的 JWT 算法: {:?}", other),
     }
 }
 

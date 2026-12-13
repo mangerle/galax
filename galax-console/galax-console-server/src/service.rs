@@ -8,6 +8,7 @@ use crate::application::{
 use crate::handlers::common::LoginRateLimiter;
 use galax_config::{ConfigStore, ConfigStoreHandle};
 use galax_core::Gateway;
+use jsonwebtoken::{DecodingKey, EncodingKey};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -29,8 +30,10 @@ pub struct AppState {
     pub runtime: Arc<Gateway>,
     /// 控制台实例级指标集合
     pub(crate) metrics: Arc<ConsoleMetrics>,
-    /// JWT 签名安全密钥字节序列
-    pub jwt_secret: Vec<u8>,
+    /// 预构建的 JWT 签名密钥（启动期初始化校验，避免请求热路径重复构建）
+    pub(crate) jwt_encoding_key: EncodingKey,
+    /// 预构建的 JWT 验签密钥
+    pub(crate) jwt_decoding_key: DecodingKey,
     /// 登录失败限流器(按用户名 + IP,防暴力破解)
     pub(crate) login_limiter: LoginRateLimiter,
     /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
@@ -138,6 +141,10 @@ async fn start_console_server(
     let jwt_secret_bytes = base64::engine::general_purpose::STANDARD
         .decode(jwt_secret.trim())
         .map_err(|e| format!("console.jwt_secret base64 解码失败: {e}"))?;
+    let jwt_encoding_key = EncodingKey::from_secret(&jwt_secret_bytes)
+        .map_err(|e| format!("初始化控制台 JWT 签名密钥失败: {e}"))?;
+    let jwt_decoding_key = DecodingKey::from_secret(&jwt_secret_bytes)
+        .map_err(|e| format!("初始化控制台 JWT 验签密钥失败: {e}"))?;
     let metrics = Arc::new(
         ConsoleMetrics::try_new().map_err(|error| format!("注册控制台指标失败: {error}"))?,
     );
@@ -147,7 +154,8 @@ async fn start_console_server(
         system_info: Arc::new(system_info),
         runtime,
         metrics,
-        jwt_secret: jwt_secret_bytes,
+        jwt_encoding_key,
+        jwt_decoding_key,
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),
     });
