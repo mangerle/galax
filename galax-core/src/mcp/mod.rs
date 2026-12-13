@@ -249,7 +249,7 @@ impl McpProtocolAdapter {
                 state.request_id
             );
             let headers = control::mcp_cors_headers(None);
-            respond_short_circuit(session, 202, "", Some(headers)).await?;
+            respond_short_circuit(session, 202, "", Some(&headers)).await?;
             return Ok(true);
         }
 
@@ -265,11 +265,11 @@ impl McpProtocolAdapter {
                 gateway.resources.metrics.mcp_sse_dropped.inc();
             }
             let headers = control::mcp_cors_headers(None);
-            respond_short_circuit(session, 202, "", Some(headers)).await?;
+            respond_short_circuit(session, 202, "", Some(&headers)).await?;
         } else {
             let err_body = serde_json::to_string(&err).unwrap_or_default();
             let headers = control::mcp_cors_headers(None);
-            respond_short_circuit(session, 200, &err_body, Some(headers)).await?;
+            respond_short_circuit(session, 200, &err_body, Some(&headers)).await?;
         }
         Ok(true)
     }

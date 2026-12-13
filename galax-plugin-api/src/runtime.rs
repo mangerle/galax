@@ -185,28 +185,23 @@ impl Drop for BodyMemoryReservation {
 
 /// 插件实例内的 Body 预算句柄。
 ///
-/// 构建上下文在实例创建后注入预算；使用读写锁是为了让插件保持 `Send + Sync`，
-/// 临界区仅执行一次克隆，不参与请求热路径的预算计数。
+/// 构建上下文在实例创建后注入预算；使用 `OnceLock` 实现无锁只读获取，
+/// 彻底消除请求热路径上的 `RwLock::read()` 开销。
 #[derive(Debug, Default)]
 pub struct BodyBudgetCell {
-    budget: std::sync::RwLock<BodyMemoryBudget>,
+    budget: std::sync::OnceLock<BodyMemoryBudget>,
 }
 
 impl BodyBudgetCell {
-    /// 替换为当前网关实例预算。
+    /// 写入当前网关实例预算（仅在构建上下文注入时设置一次）。
     pub fn set(&self, budget: BodyMemoryBudget) {
-        *self
-            .budget
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = budget;
+        let _ = self.budget.set(budget);
     }
 
-    /// 克隆当前预算句柄。
+    /// 无锁获取当前预算句柄；未显式注入时回退默认预算。
+    #[inline]
     pub fn get(&self) -> BodyMemoryBudget {
-        self.budget
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.budget.get().cloned().unwrap_or_default()
     }
 }
 

@@ -6,6 +6,7 @@
 use bytes::Bytes;
 use galax_plugin::{
     CompiledPluginPipeline, HookOutput, PluginAction, PluginCtx, PluginPhase, ResponseBodyAction,
+    ShortCircuitHeaders,
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -15,7 +16,7 @@ pub(crate) struct RequestPluginShortCircuit {
     pub index: usize,
     pub status: u16,
     pub body: Bytes,
-    pub headers: Option<Vec<(String, String)>>,
+    pub headers: Option<ShortCircuitHeaders>,
     pub reason: Option<String>,
 }
 

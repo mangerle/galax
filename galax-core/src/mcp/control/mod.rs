@@ -69,8 +69,8 @@ pub(super) fn session_id_from_query(session: &Session) -> Option<String> {
 /// `Access-Control-Allow-Origin`,否则整个响应(包括错误体)被浏览器拦截。
 /// 短路路径不经 response_filter,CorsPlugin 的响应逻辑执行不到,必须在
 /// MCP 相关路径直接附加。无凭证场景用 `*` + `Vary: Origin` 即可。
-pub(crate) fn mcp_cors_headers(existing: Option<Vec<(String, String)>>) -> Vec<(String, String)> {
-    let mut headers = existing.unwrap_or_default();
+pub(crate) fn mcp_cors_headers(existing: Option<&[(String, String)]>) -> Vec<(String, String)> {
+    let mut headers = existing.map(|slice| slice.to_vec()).unwrap_or_default();
     if !headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("Access-Control-Allow-Origin"))
@@ -96,12 +96,12 @@ pub(super) async fn respond_mcp_short_circuit(
     body: &str,
     headers: Option<Vec<(String, String)>>,
 ) -> Result<bool> {
-    let headers = mcp_cors_headers(headers);
+    let headers = mcp_cors_headers(headers.as_deref());
     ctx.plugin.mark_short_circuit(status, Some("MCP"), None);
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
     record_request(&ctx.metrics, ctx.route_id(), method, status);
-    crate::respond_short_circuit(session, status, body, Some(headers)).await?;
+    crate::respond_short_circuit(session, status, body, Some(&headers)).await?;
     Ok(true)
 }
 

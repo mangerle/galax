@@ -382,7 +382,13 @@ impl ProxyEngine {
         let headers = ctx
             .route_executor()
             .decorate_short_circuit_headers(short_circuit.headers);
-        respond_short_circuit(session, short_circuit.status, &short_circuit.body, headers).await?;
+        respond_short_circuit(
+            session,
+            short_circuit.status,
+            &short_circuit.body,
+            headers.as_deref(),
+        )
+        .await?;
         record_plugin_short_circuit(ctx, session, plugin.as_ref(), short_circuit.status);
         Ok(true)
     }
@@ -415,7 +421,7 @@ impl ProxyEngine {
         let error_body =
             GatewayErrorResponse::new_json(None, "Internal Server Error", "网关内部插件执行失败");
         let headers = ctx.route_executor().decorate_short_circuit_headers(None);
-        respond_short_circuit(session, 500, &error_body, headers).await?;
+        respond_short_circuit(session, 500, &error_body, headers.as_deref()).await?;
         record_short_circuit(ctx, session, plugin.name(), 500);
         Ok(true)
     }

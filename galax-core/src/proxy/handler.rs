@@ -66,11 +66,11 @@ impl RouteExecutor {
     #[inline]
     pub(crate) fn decorate_short_circuit_headers(
         self,
-        headers: Option<Vec<(String, String)>>,
-    ) -> Option<Vec<(String, String)>> {
+        headers: Option<galax_plugin::ShortCircuitHeaders>,
+    ) -> Option<galax_plugin::ShortCircuitHeaders> {
         match self {
             Self::Http => headers,
-            Self::Mcp => Some(mcp::control::mcp_cors_headers(headers)),
+            Self::Mcp => Some(mcp::control::mcp_cors_headers(headers.as_deref()).into()),
         }
     }
 
@@ -306,7 +306,7 @@ impl RouteExecutor {
             session,
             short_circuit.status,
             &short_circuit.body,
-            short_circuit.headers,
+            short_circuit.headers.as_deref(),
         )
         .await?;
         record_plugin_short_circuit(ctx, session, plugin.as_ref(), short_circuit.status);

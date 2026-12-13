@@ -349,7 +349,7 @@ impl GatewayPlugin for RateLimitPlugin {
                         headers: if headers.is_empty() {
                             None
                         } else {
-                            Some(headers)
+                            Some(headers.into())
                         },
                         reason: Some(reason),
                     })

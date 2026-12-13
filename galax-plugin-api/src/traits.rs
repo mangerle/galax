@@ -121,6 +121,9 @@ impl std::ops::BitOr for PluginPhases {
     }
 }
 
+/// 插件短路响应头共享切片类型（不可变共享，消除静态响应插件每请求克隆 `Vec<(String, String)>` 的堆分配）。
+pub type ShortCircuitHeaders = Arc<[(String, String)]>;
+
 /// 插件在 `request_filter` 阶段的执行决策流。
 #[derive(Debug, Clone, PartialEq)]
 pub enum PluginAction {
@@ -130,7 +133,7 @@ pub enum PluginAction {
     ShortCircuit {
         status: u16,
         body: Bytes,
-        headers: Option<Vec<(String, String)>>,
+        headers: Option<ShortCircuitHeaders>,
         reason: Option<String>,
     },
 }
@@ -335,6 +338,26 @@ pub struct AutoPluginCreator<F> {
     _marker: std::marker::PhantomData<F>,
 }
 
+/// 零克隆反序列化插件配置（直接从 `&serde_json::Value` 解析，未提供或为 `Null` 时按空对象 `{}` 解析）。
+pub fn parse_plugin_config<T: serde::de::DeserializeOwned>(
+    plugin_name: &str,
+    args: Option<&serde_json::Value>,
+) -> PluginResult<T> {
+    let parsed = match args {
+        Some(serde_json::Value::Null) | None => {
+            serde_json::from_value(serde_json::Value::Object(serde_json::Map::new()))
+        }
+        Some(v) => T::deserialize(v),
+    };
+    parsed.map_err(|error| {
+        PluginError::from_anyhow(
+            plugin_name,
+            "解析配置",
+            anyhow::anyhow!("插件配置解析失败: {error}"),
+        )
+    })
+}
+
 impl<F> AutoPluginCreator<F> {
     pub const fn new(name: &'static str) -> Self {
         Self {
@@ -350,17 +373,7 @@ impl<F> AutoPluginCreator<F> {
     where
         F: GatewayPluginWithConfig,
     {
-        let val = match args {
-            Some(serde_json::Value::Null) | None => serde_json::json!({}),
-            Some(v) => v.clone(),
-        };
-        serde_json::from_value(val).map_err(|error| {
-            PluginError::from_anyhow(
-                self.name,
-                "解析配置",
-                anyhow::anyhow!("插件配置解析失败: {error}"),
-            )
-        })
+        parse_plugin_config(self.name, args)
     }
 }
 

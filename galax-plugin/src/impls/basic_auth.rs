@@ -189,7 +189,7 @@ impl BasicAuthPlugin {
         PluginAction::ShortCircuit {
             status: 401,
             body: bytes::Bytes::from(body),
-            headers: Some(headers),
+            headers: Some(headers.into()),
             reason: Some("Basic Auth 认证失败或凭据无效".to_string()),
         }
     }

@@ -42,7 +42,7 @@ pub async fn respond_short_circuit(
     session: &mut Session,
     status: u16,
     body: impl AsRef<[u8]>,
-    headers: Option<Vec<(String, String)>>,
+    headers: Option<&[(String, String)]>,
 ) -> pingora::Result<()> {
     write_short_circuit_response(session, status, body, headers)
         .await
@@ -54,27 +54,28 @@ async fn write_short_circuit_response(
     session: &mut Session,
     status: u16,
     body: impl AsRef<[u8]>,
-    headers: Option<Vec<(String, String)>>,
+    headers: Option<&[(String, String)]>,
 ) -> anyhow::Result<()> {
     let body_bytes = body.as_ref();
     let mut resp = ResponseHeader::build(status, None)
         .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
 
-    let mut custom_content_type = None;
+    let mut custom_content_type: Option<&str> = None;
     if let Some(h_list) = headers {
         for (k, v) in h_list {
-            let k_lower = k.to_ascii_lowercase();
-            if matches!(k_lower.as_str(), "content-length" | "transfer-encoding") {
+            if k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("transfer-encoding")
+            {
                 log::warn!("跳过保留字段自定义响应头 [{}={}](由短路响应统一生成)", k, v);
                 continue;
             }
-            if k_lower == "content-type" {
-                custom_content_type = Some(v);
+            if k.eq_ignore_ascii_case("content-type") {
+                custom_content_type = Some(v.as_str());
                 continue;
             }
             match (
-                http::header::HeaderName::from_str(&k),
-                http::header::HeaderValue::from_str(&v),
+                http::header::HeaderName::from_str(k),
+                http::header::HeaderValue::from_str(v),
             ) {
                 (Ok(h_name), Ok(h_val)) => {
                     resp.append_header(h_name, h_val)

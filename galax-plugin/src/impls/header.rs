@@ -75,7 +75,14 @@ impl GatewayPlugin for HeaderPlugin {
     }
 
     fn phases(&self) -> PluginPhases {
-        PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER
+        let mut phases = PluginPhases::EMPTY;
+        for rule in &self.rules {
+            match rule.target {
+                HeaderTarget::Request => phases = phases | PluginPhases::REQUEST_FILTER,
+                HeaderTarget::Response => phases = phases | PluginPhases::RESPONSE_FILTER,
+            }
+        }
+        phases
     }
 
     fn request_filter<'a>(

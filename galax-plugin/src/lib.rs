@@ -6,7 +6,7 @@ pub use galax_plugin_api::{
     PeerCandidateIter, PeerCandidateSelection, PeerCandidates, PluginAction, PluginBuildContext,
     PluginCreator, PluginCtx, PluginDescriptor, PluginError, PluginErrorPolicy, PluginMeta,
     PluginPhase, PluginPhases, PluginResult, ResponseBodyAction, ServiceEndpointResolver,
-    SlottedPlugin, all_plugin_metas, register_plugin,
+    ShortCircuitHeaders, SlottedPlugin, all_plugin_metas, parse_plugin_config, register_plugin,
 };
 pub use galax_plugin_api::{
     body_collector, context, meta, peer_candidates, plugin_error, runtime, traits,

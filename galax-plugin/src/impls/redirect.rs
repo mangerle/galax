@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 pub struct RedirectPlugin {
     status: u16,
-    /// 预编译的 Location 响应头列表,避免每请求分配 Vec + String。
-    precompiled_headers: Vec<(String, String)>,
+    /// 预编译的 Location 响应头共享切片,避免每请求分配 Vec + String。
+    precompiled_headers: crate::ShortCircuitHeaders,
 }
 
 impl RedirectPlugin {
     pub fn new(status: u16, location: String) -> Self {
-        let precompiled_headers = vec![("Location".to_string(), location)];
+        let precompiled_headers = Arc::from(vec![("Location".to_string(), location)]);
         Self {
             status,
             precompiled_headers,

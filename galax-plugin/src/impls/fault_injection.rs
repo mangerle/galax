@@ -231,7 +231,7 @@ impl GatewayPlugin for FaultInjectionPlugin {
             Ok(PluginAction::ShortCircuit {
                 status: abort.status,
                 body: bytes::Bytes::from(body),
-                headers: Some(headers),
+                headers: Some(headers.into()),
                 reason: Some(format!("故障注入模拟中断 (状态码: {})", abort.status)),
             })
         };

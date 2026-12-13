@@ -327,7 +327,7 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
             return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
                 status: rt.reject_status,
                 body: rt.reject_body.clone(),
-                headers: Some(headers),
+                headers: Some(headers.into()),
                 reason: Some(reason.to_string()),
             }));
         }

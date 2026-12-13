@@ -348,11 +348,14 @@ fn not_modified_action(
     PluginAction::ShortCircuit {
         status: 304,
         body: Bytes::new(),
-        headers: Some(vec![
-            (validator.to_string(), value.to_string()),
-            ("Age".to_string(), age_secs.to_string()),
-            ("X-Cache".to_string(), "HIT".to_string()),
-        ]),
+        headers: Some(
+            vec![
+                (validator.to_string(), value.to_string()),
+                ("Age".to_string(), age_secs.to_string()),
+                ("X-Cache".to_string(), "HIT".to_string()),
+            ]
+            .into(),
+        ),
         reason: Some(format!(
             "命中响应缓存 ({validator} 条件验证 304, Key: {cache_key})"
         )),
@@ -375,7 +378,7 @@ fn full_cache_hit_action(
     PluginAction::ShortCircuit {
         status: entry.status,
         body: entry.body.clone(),
-        headers: Some(headers),
+        headers: Some(headers.into()),
         reason: Some(format!("命中响应缓存 (Key: {cache_key}, Age: {age_secs}s)")),
     }
 }

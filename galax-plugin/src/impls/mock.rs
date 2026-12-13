@@ -57,7 +57,7 @@ pub struct MockPlugin {
     /// Bytes: 配置期静态 body(可能达 MB 级), 短路路径 Bytes clone 零拷贝;
     body: bytes::Bytes,
     /// 已合并 content_type 的最终响应头列表(content_type 作为默认,headers 中的同名键优先)
-    headers: Vec<(String, String)>,
+    headers: crate::ShortCircuitHeaders,
     delay: Option<MockDelay>,
 }
 
@@ -116,7 +116,7 @@ impl MockPlugin {
         Ok(Self {
             status,
             body: bytes::Bytes::from(config.body),
-            headers,
+            headers: headers.into(),
             delay: config.delay,
         })
     }

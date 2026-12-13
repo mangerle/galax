@@ -183,7 +183,7 @@ impl GatewayPlugin for CorsPlugin {
                     Ok(PluginAction::ShortCircuit {
                         status: 204, // 预检响应一般为 204 No Content
                         body: bytes::Bytes::new(),
-                        headers: Some(cors_headers),
+                        headers: Some(cors_headers.into()),
                         reason: Some("CORS 预检请求(OPTIONS)正常响应".to_string()),
                     })
                 } else {

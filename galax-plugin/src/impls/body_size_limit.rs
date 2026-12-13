@@ -64,9 +64,14 @@ impl GatewayPlugin for BodySizeLimitPlugin {
     }
 
     fn phases(&self) -> PluginPhases {
-        PluginPhases::REQUEST_FILTER
-            | PluginPhases::REQUEST_BODY_FILTER
-            | PluginPhases::RESPONSE_BODY_FILTER
+        let mut phases = PluginPhases::EMPTY;
+        if self.max_request_size.is_some() {
+            phases = phases | PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER;
+        }
+        if self.max_response_size.is_some() {
+            phases = phases | PluginPhases::RESPONSE_BODY_FILTER;
+        }
+        phases
     }
 
     fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
