@@ -32,6 +32,4 @@ parking_lot = { workspace = true }
 dashmap = { workspace = true }
 galax-mcp = { path = "../galax-mcp" }
 mini-moka = { workspace = true }
-notify = { workspace = true }
-notify-debouncer-mini = { workspace = true }
 futures = { workspace = true }

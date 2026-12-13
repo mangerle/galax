@@ -1,14 +1,12 @@
+use std::path::Path;
 use std::sync::Arc;
-
-use tokio::sync::Notify;
 
 use crate::Gateway;
 use galax_config::GatewayConfig;
+use galax_config::store::file::watcher::SingleFileWatcher;
 use galax_model::TimeoutConfig;
 
 use super::LogLevelUpdater;
-
-use galax_config::store::file::watcher::touches_target;
 
 /// 事件驱动监听启动配置文件（如 `gateway.yaml`），支持运行期零重启热更新
 /// 全局超时基线（`timeout`）与日志过滤级别（`log.level`）。
@@ -73,45 +71,16 @@ async fn run_startup_config_watch_session(
     update_log_level: &LogLevelUpdater,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> StartupWatchOutcome {
-    let target_path = std::path::PathBuf::from(config_path);
-    let parent = target_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-
-    // 防抖后的监听事件是“配置可能需要重读”的合并信号，不承载逐条事件。
-    // Notify 会保存一次唤醒许可：即使回调先于异步循环等待也会在下一轮被消费，
-    // 不会像有界通道 try_send 失败那样永久丢失本次变更。
-    let change_notify = Arc::new(Notify::new());
-    let notify_for_cb = change_notify.clone();
-    let target_for_cb = target_path.clone();
-    let mut debouncer = match notify_debouncer_mini::new_debouncer(
-        std::time::Duration::from_millis(300),
-        move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-            if let Ok(events) = res
-                && touches_target(&events, &target_for_cb)
-            {
-                notify_for_cb.notify_one();
-            }
-        },
-    ) {
-        Ok(debouncer) => debouncer,
-        Err(error) => return StartupWatchOutcome::Retry(anyhow::Error::new(error)),
+    let watcher = match SingleFileWatcher::watch(Path::new(config_path), "启动配置文件") {
+        Ok(watcher) => watcher,
+        Err(error) => return StartupWatchOutcome::Retry(error),
     };
-
-    if let Err(error) = debouncer
-        .watcher()
-        .watch(&parent, notify::RecursiveMode::NonRecursive)
-    {
-        return StartupWatchOutcome::Retry(anyhow::Error::new(error));
-    }
 
     let mut last_content = tokio::fs::read_to_string(config_path).await.ok();
 
     loop {
         tokio::select! {
-            _ = change_notify.notified() => {
+            _ = watcher.changed() => {
                 let Ok(content) = tokio::fs::read_to_string(config_path).await else {
                     continue;
                 };
@@ -171,7 +140,7 @@ async fn run_startup_config_watch_session(
                 }
             }
             _ = shutdown.cancelled() => {
-                drop(debouncer);
+                drop(watcher);
                 log::info!("启动配置事件监听任务收到优雅停机信号，退出");
                 return StartupWatchOutcome::Shutdown;
             }

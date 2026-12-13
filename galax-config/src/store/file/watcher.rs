@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use notify::RecursiveMode;
-use notify_debouncer_mini::new_debouncer;
+use notify::{RecommendedWatcher, RecursiveMode};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEvent, DebouncedEventBatch, Debouncer, new_debouncer,
+};
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -12,6 +14,76 @@ use tokio_util::sync::CancellationToken;
 use super::super::contracts::{ConfigDiffPublisher, ConfigNotification};
 use crate::store::file::store::FileConfigStore;
 use galax_model::DynamicConfig;
+
+/// 单文件防抖变更监听器。
+///
+/// # 设计原理（Why）
+/// 将单文件父目录计算、`new_debouncer` 回调装配以及 `notify-debouncer-mini 0.8` 的
+/// `DebouncedEventBatch::Events` / `DebouncedEventBatch::Rescan` 统一封装为 RAII 句柄，
+/// 供动态配置与启动配置热更新共用，消除两处重复的监听模板与事件丢失盲区。
+pub struct SingleFileWatcher {
+    _debouncer: Debouncer<RecommendedWatcher>,
+    change_notify: Arc<Notify>,
+}
+
+impl SingleFileWatcher {
+    /// 启动对指定配置文件的单文件防抖监听（监听其父目录并按文件名过滤）。
+    ///
+    /// # Errors
+    /// 当无法初始化系统文件监听器或挂载父目录 watch 失败时返回错误。
+    pub fn watch(path: &Path, label: &'static str) -> Result<Self> {
+        let parent = effective_parent(path);
+        let change_notify = Arc::new(Notify::new());
+        let notify_for_cb = change_notify.clone();
+        let target_for_cb = path.to_path_buf();
+
+        let mut debouncer = new_debouncer(
+            Duration::from_millis(300),
+            move |res: DebounceEventResult| {
+                if should_notify_for_result(&res, &target_for_cb, label) {
+                    notify_for_cb.notify_one();
+                }
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("构造{label}监听 debouncer 失败: {:?}", e))?;
+
+        debouncer
+            .watcher()
+            .watch(&parent, RecursiveMode::NonRecursive)
+            .map_err(|e| anyhow::anyhow!("监听{label}父目录 {:?} 失败: {:?}", parent, e))?;
+
+        log::info!("{label}监听器已启动 [path={:?}, parent={:?}]", path, parent);
+
+        Ok(Self {
+            _debouncer: debouncer,
+            change_notify,
+        })
+    }
+
+    /// 异步等待下一次与目标文件相关的变更信号（取消安全）。
+    pub async fn changed(&self) {
+        self.change_notify.notified().await;
+    }
+}
+
+/// 判定单次防抖回调结果是否需要唤醒上层执行重读。
+fn should_notify_for_result(res: &DebounceEventResult, target_path: &Path, label: &str) -> bool {
+    match res {
+        Ok(DebouncedEventBatch::Events(events)) => touches_target(events, target_path),
+        Ok(DebouncedEventBatch::Rescan) => {
+            log::warn!("{label}监听队列发生事件丢失，触发强制重扫 [path={target_path:?}]");
+            true
+        }
+        Ok(_) => {
+            log::debug!("{label}收到未知防抖批次类型，保守触发重扫 [path={target_path:?}]");
+            true
+        }
+        Err(err) => {
+            log::error!("{label}监听事件异常(疑似 inotify 队列溢出，强制重扫): {err:?}");
+            true
+        }
+    }
+}
 
 /// 计算用于挂载 inotify 监听的有效父目录。
 pub(crate) fn effective_parent(path: &Path) -> PathBuf {
@@ -22,10 +94,7 @@ pub(crate) fn effective_parent(path: &Path) -> PathBuf {
 }
 
 /// 判断防抖事件集合是否可能影响目标配置文件（含原子替换时的临时文件名）。
-pub fn touches_target(
-    events: &[notify_debouncer_mini::DebouncedEvent],
-    target_path: &Path,
-) -> bool {
+pub fn touches_target(events: &[DebouncedEvent], target_path: &Path) -> bool {
     if events.is_empty() {
         return true;
     }
@@ -53,49 +122,17 @@ pub(crate) fn spawn_watcher(
     initial_prev: Option<Arc<DynamicConfig>>,
     shutdown_token: CancellationToken,
 ) -> Result<JoinHandle<()>> {
-    let parent = effective_parent(&path);
-    let change_notify = Arc::new(Notify::new());
-    let notify_for_cb = change_notify.clone();
-    let target_for_cb = path.clone();
-
-    let mut debouncer = new_debouncer(
-        Duration::from_millis(300),
-        move |res: notify_debouncer_mini::DebounceEventResult| match res {
-            Ok(events) => {
-                if touches_target(&events, &target_for_cb) {
-                    notify_for_cb.notify_one();
-                }
-            }
-            Err(errs) => {
-                log::error!(
-                    "动态配置文件监听事件异常(疑似 inotify 队列溢出,强制重扫): {:?}",
-                    errs
-                );
-                notify_for_cb.notify_one();
-            }
-        },
-    )
-    .map_err(|e| anyhow::anyhow!("构造文件监听 debouncer 失败: {:?}", e))?;
-    debouncer
-        .watcher()
-        .watch(&parent, RecursiveMode::NonRecursive)
-        .map_err(|e| anyhow::anyhow!("监听单文件父目录 {:?} 失败: {:?}", parent, e))?;
-
-    log::info!(
-        "动态配置文件监听器已启动 [path={:?}, parent={:?}]",
-        path,
-        parent
-    );
+    let watcher = SingleFileWatcher::watch(&path, "动态配置文件")?;
 
     let handle = tokio::spawn(async move {
-        let _debouncer = debouncer;
+        let _watcher = watcher;
         let mut publisher = ConfigDiffPublisher::new(event_tx, initial_prev);
         let mut last_content = initial_content;
 
         loop {
             tokio::select! {
                 _ = shutdown_token.cancelled() => break,
-                _ = change_notify.notified() => {
+                _ = _watcher.changed() => {
                     let content = match tokio::fs::read_to_string(&path).await {
                         Ok(c) => c,
                         Err(e) => {
@@ -126,4 +163,34 @@ pub(crate) fn spawn_watcher(
         log::info!("动态配置监听任务已退出");
     });
     Ok(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify_debouncer_mini::DebouncedEventKind;
+
+    #[test]
+    fn rescan_and_error_batches_trigger_notification() {
+        let target = Path::new("/etc/galax/gateway.yaml");
+        let rescan: DebounceEventResult = Ok(DebouncedEventBatch::Rescan);
+        assert!(should_notify_for_result(&rescan, target, "测试配置"));
+
+        let err: DebounceEventResult = Err(notify::Error::generic("queue overflow"));
+        assert!(should_notify_for_result(&err, target, "测试配置"));
+
+        let unrelated: DebounceEventResult =
+            Ok(DebouncedEventBatch::Events(vec![DebouncedEvent::new(
+                PathBuf::from("/etc/galax/other.yaml"),
+                DebouncedEventKind::Any,
+            )]));
+        assert!(!should_notify_for_result(&unrelated, target, "测试配置"));
+
+        let related: DebounceEventResult =
+            Ok(DebouncedEventBatch::Events(vec![DebouncedEvent::new(
+                PathBuf::from("/etc/galax/.gateway.yaml.tmp"),
+                DebouncedEventKind::Any,
+            )]));
+        assert!(should_notify_for_result(&related, target, "测试配置"));
+    }
 }
