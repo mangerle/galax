@@ -5,7 +5,7 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use galax_model::url_util::hex_val;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use mini_moka::sync::Cache;
 use pingora::proxy::Session;
 use serde::Deserialize;
