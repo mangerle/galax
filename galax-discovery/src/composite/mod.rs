@@ -13,13 +13,15 @@ use crate::metrics::DiscoveryMetrics;
 use crate::{DiscoveryError, DiscoveryResult};
 use arc_swap::ArcSwap;
 use futures::future::join_all;
+use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -54,7 +56,7 @@ impl Drop for CompositeDiscoveryClient {
         for cell in self.subscriptions.lock().values() {
             if let Some(entry) = cell.get() {
                 entry.cancelled.store(true, Ordering::Release);
-                entry.abort_all_forwarders();
+                entry.abort_aggregator();
             }
         }
     }
@@ -134,7 +136,7 @@ impl CompositeDiscoveryClient {
 
         if let Some(old) = replaced {
             for (_, entry) in &subscriptions {
-                entry.abort_client_forwarders(&cid);
+                entry.remove_source_forwarder(&cid);
                 entry.remove_cached_snapshot(&cid);
             }
             if let Err(e) = tokio::time::timeout(DISPOSE_TIMEOUT, old.dispose()).await {
@@ -185,7 +187,7 @@ impl CompositeDiscoveryClient {
             (target, subscriptions)
         };
         for entry in subscriptions {
-            entry.abort_client_forwarders(id);
+            entry.remove_source_forwarder(id);
             if entry.remove_source(id) {
                 entry.publish();
             }
@@ -264,7 +266,7 @@ impl CompositeDiscoveryClient {
                 return;
             };
             removed.cancelled.store(true, Ordering::Release);
-            removed.abort_all_forwarders();
+            removed.abort_aggregator();
 
             let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
                 .load()
@@ -306,7 +308,6 @@ impl CompositeDiscoveryClient {
                 spawn_initial_fetch_retry(
                     &self.retry_tasks,
                     InitialFetchRetryParams {
-                        metrics: self.metrics.clone(),
                         client: client.clone(),
                         clients_ref: self.clients.clone(),
                         service_name: service_name.to_string(),
@@ -328,7 +329,6 @@ impl CompositeDiscoveryClient {
                 spawn_initial_fetch_retry(
                     &self.retry_tasks,
                     InitialFetchRetryParams {
-                        metrics: self.metrics.clone(),
                         client: client.clone(),
                         clients_ref: self.clients.clone(),
                         service_name: service_name.to_string(),
@@ -348,141 +348,177 @@ impl CompositeDiscoveryClient {
 
         let snapshot = rx.borrow_and_update().clone();
         entry.insert_snapshot(cid.clone(), snapshot);
-
-        let handle = spawn_watch_forwarder_task(
-            client.clone(),
-            self.clients.clone(),
-            self.shutdown_token.clone(),
-            service_name,
-            entry.clone(),
-            rx,
-            self.metrics.clone(),
-        );
-        entry.forwarders.lock().push((cid, handle));
+        entry.push_source(cid, client.clone(), rx).await;
         (true, true)
     }
 }
 
-pub(crate) fn spawn_watch_forwarder_task(
+enum SourceTaskOutput {
+    Changed {
+        cid: String,
+        generation: u64,
+        client: Arc<dyn DiscoveryClient>,
+        rx: watch::Receiver<InstanceSnapshot>,
+        changed: Result<(), watch::error::RecvError>,
+    },
+    Reconnected {
+        cid: String,
+        generation: u64,
+        client: Arc<dyn DiscoveryClient>,
+        delay: Duration,
+        outcome: DiscoveryResult<watch::Receiver<InstanceSnapshot>>,
+    },
+}
+
+type BoxedSourceFuture = Pin<Box<dyn Future<Output = SourceTaskOutput> + Send>>;
+
+fn next_changed_future(
+    cid: String,
+    generation: u64,
     client: Arc<dyn DiscoveryClient>,
+    mut rx: watch::Receiver<InstanceSnapshot>,
+) -> BoxedSourceFuture {
+    Box::pin(async move {
+        let changed = rx.changed().await;
+        SourceTaskOutput::Changed {
+            cid,
+            generation,
+            client,
+            rx,
+            changed,
+        }
+    })
+}
+
+fn next_reconnect_future(
+    cid: String,
+    generation: u64,
+    client: Arc<dyn DiscoveryClient>,
+    svc: String,
+    delay: Duration,
+) -> BoxedSourceFuture {
+    Box::pin(async move {
+        tokio::time::sleep(delay).await;
+        let outcome =
+            match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.watch_service(&svc)).await {
+                Ok(res) => res,
+                Err(_) => Err(DiscoveryError::OperationFailed {
+                    source_id: cid.clone(),
+                    operation: "watch 重连".to_string(),
+                    details: format!("操作超时({:?})", INSTANCE_FETCH_TIMEOUT),
+                }),
+            };
+        SourceTaskOutput::Reconnected {
+            cid,
+            generation,
+            client,
+            delay,
+            outcome,
+        }
+    })
+}
+
+/// 单服务聚合转发协程：以每服务 1 个协程驱动该服务下全部子发现源的 watch 推送与断线重连，
+/// 彻底消除 `服务数 × 发现源数` 的 `M×N` 协程膨胀。
+pub(crate) fn spawn_service_aggregator_task(
     clients_ref: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
     shutdown: CancellationToken,
     service_name: &str,
     entry: Arc<ServiceWatchEntry>,
-    mut rx: watch::Receiver<InstanceSnapshot>,
+    mut cmd_rx: mpsc::Receiver<WatchSourceCmd>,
     metrics: Arc<DiscoveryMetrics>,
 ) -> tokio::task::JoinHandle<()> {
-    let cid = client.client_id().to_string();
     let svc = service_name.to_string();
 
     tokio::spawn(async move {
-        metrics
-            .watch_connected
-            .with_label_values(&[&cid, &svc])
-            .set(1);
+        let mut active_generations: HashMap<String, u64> = HashMap::new();
+        let mut next_gen: u64 = 0;
+        let mut futs: FuturesUnordered<BoxedSourceFuture> = FuturesUnordered::new();
 
-        'watch: loop {
-            let changed = tokio::select! {
+        loop {
+            tokio::select! {
                 _ = shutdown.cancelled() => {
-                    metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
-                    break;
-                }
-                changed = rx.changed() => changed,
-            };
-
-            if changed.is_err() {
-                metrics
-                    .watch_connected
-                    .with_label_values(&[&cid, &svc])
-                    .set(0);
-                if entry.cancelled.load(Ordering::Acquire)
-                    || !is_client_current(&clients_ref, &client)
-                {
-                    break;
-                }
-                log::warn!(
-                    "服务发现客户端 [id={}] 的服务 [{}] watch 已断开，开始自动重连",
-                    cid,
-                    svc
-                );
-            } else {
-                if entry.cancelled.load(Ordering::Acquire)
-                    || !is_client_current(&clients_ref, &client)
-                {
-                    metrics
-                        .watch_connected
-                        .with_label_values(&[&cid, &svc])
-                        .set(0);
-                    log::debug!(
-                        "服务发现客户端 [id={}] 的晚到推送已被丢弃(源已移除或替换)",
-                        cid
-                    );
-                    break;
-                }
-                let snap = rx.borrow().clone();
-                entry.insert_snapshot(cid.clone(), snap);
-                entry.publish();
-                continue;
-            }
-
-            let mut retry_delay = Duration::from_secs(1);
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => {
-                        metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
-                        break 'watch;
+                    for cid in active_generations.keys() {
+                        metrics.watch_connected.with_label_values(&[cid, &svc]).set(0);
                     }
-                    _ = tokio::time::sleep(retry_delay) => {}
+                    break;
                 }
-
-                metrics.watch_reconnects.inc();
-                match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.watch_service(&svc)).await
-                {
-                    Ok(Ok(mut new_rx)) => {
-                        if entry.cancelled.load(Ordering::Acquire)
-                            || !is_client_current(&clients_ref, &client)
-                        {
-                            metrics
-                                .watch_connected
-                                .with_label_values(&[&cid, &svc])
-                                .set(0);
-                            break 'watch;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(WatchSourceCmd::Add { cid, client, rx }) => {
+                            next_gen = next_gen.saturating_add(1);
+                            active_generations.insert(cid.clone(), next_gen);
+                            metrics.watch_connected.with_label_values(&[&cid, &svc]).set(1);
+                            futs.push(next_changed_future(cid, next_gen, client, rx));
                         }
-                        let snap = new_rx.borrow_and_update().clone();
-                        entry.insert_snapshot(cid.clone(), snap);
-                        entry.publish();
-                        metrics
-                            .watch_connected
-                            .with_label_values(&[&cid, &svc])
-                            .set(1);
-                        rx = new_rx;
-                        log::info!("服务发现客户端 [id={}] 的服务 [{}] watch 已恢复", cid, svc);
-                        continue 'watch;
-                    }
-                    Ok(Err(e)) => {
-                        metrics.watch_reconnect_failures.inc();
-                        log::warn!(
-                            "服务发现客户端 [id={}] 的服务 [{}] watch 重连失败，{} 秒后重试: {:?}",
-                            cid,
-                            svc,
-                            retry_delay.as_secs(),
-                            e
-                        );
-                    }
-                    Err(_) => {
-                        metrics.watch_reconnect_failures.inc();
-                        log::warn!(
-                            "服务发现客户端 [id={}] 的服务 [{}] watch 重连超时({:?})，{} 秒后重试",
-                            cid,
-                            svc,
-                            INSTANCE_FETCH_TIMEOUT,
-                            retry_delay.as_secs()
-                        );
+                        Some(WatchSourceCmd::Remove { cid }) => {
+                            if active_generations.remove(&cid).is_some() {
+                                metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
+                            }
+                        }
+                        None => break,
                     }
                 }
-                retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                Some(ev) = futs.next(), if !futs.is_empty() => {
+                    match ev {
+                        SourceTaskOutput::Changed { cid, generation, client, rx, changed } => {
+                            if active_generations.get(&cid).copied() != Some(generation) {
+                                continue;
+                            }
+                            if entry.cancelled.load(Ordering::Acquire) || !is_client_current(&clients_ref, &client) {
+                                active_generations.remove(&cid);
+                                metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
+                                continue;
+                            }
+                            if changed.is_ok() {
+                                let snap = rx.borrow().clone();
+                                entry.insert_snapshot(cid.clone(), snap);
+                                entry.publish();
+                                futs.push(next_changed_future(cid, generation, client, rx));
+                            } else {
+                                metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
+                                log::warn!(
+                                    "服务发现客户端 [id={}] 的服务 [{}] watch 已断开，开始自动重连",
+                                    cid, svc
+                                );
+                                metrics.watch_reconnects.inc();
+                                futs.push(next_reconnect_future(cid, generation, client, svc.clone(), Duration::from_secs(1)));
+                            }
+                        }
+                        SourceTaskOutput::Reconnected { cid, generation, client, delay, outcome } => {
+                            if active_generations.get(&cid).copied() != Some(generation) {
+                                continue;
+                            }
+                            if entry.cancelled.load(Ordering::Acquire) || !is_client_current(&clients_ref, &client) {
+                                active_generations.remove(&cid);
+                                metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
+                                continue;
+                            }
+                            match outcome {
+                                Ok(mut new_rx) => {
+                                    let snap = new_rx.borrow_and_update().clone();
+                                    entry.insert_snapshot(cid.clone(), snap);
+                                    entry.publish();
+                                    metrics.watch_connected.with_label_values(&[&cid, &svc]).set(1);
+                                    log::info!("服务发现客户端 [id={}] 的服务 [{}] watch 已恢复", cid, svc);
+                                    futs.push(next_changed_future(cid, generation, client, new_rx));
+                                }
+                                Err(e) => {
+                                    metrics.watch_reconnect_failures.inc();
+                                    log::warn!(
+                                        "服务发现客户端 [id={}] 的服务 [{}] watch 重连失败，{} 秒后重试: {:?}",
+                                        cid, svc, delay.as_secs(), e
+                                    );
+                                    let next_delay = (delay * 2).min(Duration::from_secs(30));
+                                    metrics.watch_reconnects.inc();
+                                    futs.push(next_reconnect_future(cid, generation, client, svc.clone(), next_delay));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        log::debug!("子源 [id={}] 服务 [{}] watch 转发任务已退出", cid, svc);
+        log::debug!("服务 [{}] 聚合 watch 转发任务已退出", svc);
     })
 }

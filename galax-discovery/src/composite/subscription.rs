@@ -1,10 +1,23 @@
+use crate::DiscoveryClient;
 use crate::client::InstanceSnapshot;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+
+/// 单服务聚合转发协程的控制指令。
+pub(crate) enum WatchSourceCmd {
+    Add {
+        cid: String,
+        client: Arc<dyn DiscoveryClient>,
+        rx: watch::Receiver<InstanceSnapshot>,
+    },
+    Remove {
+        cid: String,
+    },
+}
 
 /// 受单一互斥锁保护的聚合快照状态，消除 `cache` 与 `order` 双锁嵌套及锁序风险。
 pub(crate) struct WatchState {
@@ -23,8 +36,10 @@ pub(crate) struct ServiceWatchEntry {
     pub tx: watch::Sender<InstanceSnapshot>,
     /// 受单锁保护的子源缓存与配置序状态
     pub state: Mutex<WatchState>,
-    /// 每个子源的 watch 转发任务句柄: (client_id, JoinHandle)
-    pub forwarders: Mutex<Vec<(String, JoinHandle<()>)>>,
+    /// 向单服务聚合转发协程投递子源增删指令的有界通道（容量 64）
+    pub cmd_tx: mpsc::Sender<WatchSourceCmd>,
+    /// 单服务唯一聚合转发任务句柄
+    pub aggregator_handle: Mutex<Option<JoinHandle<()>>>,
     /// 条目取消标记（回滚或 dispose 时置为 true）
     pub cancelled: Arc<AtomicBool>,
     /// 是否已启动接收端关闭监控，避免重复派生清理任务。
@@ -32,20 +47,23 @@ pub(crate) struct ServiceWatchEntry {
 }
 
 impl ServiceWatchEntry {
-    /// 创建服务聚合 watch 条目。
-    pub fn new(order: Vec<String>) -> Self {
+    /// 创建服务聚合 watch 条目及对应的控制指令接收端。
+    pub fn new(order: Vec<String>) -> (Self, mpsc::Receiver<WatchSourceCmd>) {
         let initial: InstanceSnapshot = Vec::new().into();
         let (tx, _rx) = watch::channel(initial);
-        Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let entry = Self {
             tx,
             state: Mutex::new(WatchState {
                 cache: BTreeMap::new(),
                 order,
             }),
-            forwarders: Mutex::new(Vec::new()),
+            cmd_tx,
+            aggregator_handle: Mutex::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
             cleanup_started: AtomicBool::new(false),
-        }
+        };
+        (entry, cmd_rx)
     }
 
     /// 写入指定子发现源的最新快照。
@@ -119,24 +137,34 @@ impl ServiceWatchEntry {
             .is_ok()
     }
 
-    /// 中止指定子客户端对应的全部转发任务。
-    pub fn abort_client_forwarders(&self, client_id: &str) {
-        let mut forwarders = self.forwarders.lock();
-        let mut idx = 0;
-        while idx < forwarders.len() {
-            if forwarders[idx].0 == client_id {
-                let (_, handle) = forwarders.remove(idx);
-                handle.abort();
-            } else {
-                idx += 1;
-            }
-        }
+    /// 挂载单服务聚合转发协程句柄。
+    pub fn set_aggregator_handle(&self, handle: JoinHandle<()>) {
+        *self.aggregator_handle.lock() = Some(handle);
     }
 
-    /// 中止所有子源转发任务。
-    pub fn abort_all_forwarders(&self) {
-        let mut forwarders = self.forwarders.lock();
-        for (_, handle) in forwarders.drain(..) {
+    /// 通知聚合转发协程接入新的子源 watch 流。
+    pub async fn push_source(
+        &self,
+        cid: String,
+        client: Arc<dyn crate::client::DiscoveryClient>,
+        rx: watch::Receiver<InstanceSnapshot>,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(WatchSourceCmd::Add { cid, client, rx })
+            .await;
+    }
+
+    /// 通知聚合转发协程移除指定子源（若通道已满或关闭则安全忽略，旧源推送会因 `is_client_current` 自动丢弃）。
+    pub fn remove_source_forwarder(&self, client_id: &str) {
+        let _ = self.cmd_tx.try_send(WatchSourceCmd::Remove {
+            cid: client_id.to_string(),
+        });
+    }
+
+    /// 中止当前服务的聚合转发任务。
+    pub fn abort_aggregator(&self) {
+        if let Some(handle) = self.aggregator_handle.lock().take() {
             handle.abort();
         }
     }

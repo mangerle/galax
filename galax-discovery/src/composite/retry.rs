@@ -1,7 +1,5 @@
-use super::spawn_watch_forwarder_task;
 use super::subscription::ServiceWatchEntry;
 use crate::client::DiscoveryClient;
-use crate::metrics::DiscoveryMetrics;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -18,7 +16,6 @@ const INITIAL_RETRY_MAX_ATTEMPTS: usize = 60;
 
 /// 首拉重试任务上下文参数。
 pub(crate) struct InitialFetchRetryParams {
-    pub metrics: Arc<DiscoveryMetrics>,
     pub client: Arc<dyn DiscoveryClient>,
     pub clients_ref: Arc<ArcSwap<Vec<Arc<dyn DiscoveryClient>>>>,
     pub service_name: String,
@@ -45,7 +42,6 @@ pub(crate) fn spawn_initial_fetch_retry(
     params: InitialFetchRetryParams,
 ) {
     let InitialFetchRetryParams {
-        metrics,
         client,
         clients_ref,
         service_name,
@@ -89,16 +85,9 @@ pub(crate) fn spawn_initial_fetch_retry(
                     let len = snapshot.len();
                     entry.insert_snapshot(client_id.clone(), snapshot);
                     entry.publish();
-                    let handle = spawn_watch_forwarder_task(
-                        client.clone(),
-                        clients_ref.clone(),
-                        shutdown_token.clone(),
-                        &service_name,
-                        entry.clone(),
-                        rx,
-                        metrics.clone(),
-                    );
-                    entry.forwarders.lock().push((client_id.clone(), handle));
+                    entry
+                        .push_source(client_id.clone(), client.clone(), rx)
+                        .await;
                     log::info!(
                         "复合服务发现首拉重试成功并已恢复 watch 订阅: 源 {} [id={}] 服务 [{}] 实例数={} (第 {} 次尝试)",
                         client_name,

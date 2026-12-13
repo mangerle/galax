@@ -31,7 +31,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         };
         for entry in entries {
             entry.cancelled.store(true, Ordering::Release);
-            entry.abort_all_forwarders();
+            entry.abort_aggregator();
         }
 
         let clients = self.clients.load_full();
@@ -161,12 +161,22 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     .filter(|c| c.supports_service(service_name))
                     .cloned()
                     .collect();
-                let entry = Arc::new(ServiceWatchEntry::new(
+                let (raw_entry, cmd_rx) = ServiceWatchEntry::new(
                     applicable
                         .iter()
                         .map(|c| c.client_id().to_string())
                         .collect(),
-                ));
+                );
+                let entry = Arc::new(raw_entry);
+                let agg_handle = super::spawn_service_aggregator_task(
+                    self.clients.clone(),
+                    self.shutdown_token.clone(),
+                    service_name,
+                    entry.clone(),
+                    cmd_rx,
+                    self.metrics.clone(),
+                );
+                entry.set_aggregator_handle(agg_handle);
 
                 let reg_futures = applicable.iter().map(|client| {
                     let entry_ref = &entry;
@@ -195,7 +205,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     && failed_watch == applicable.len()
                 {
                     entry.cancelled.store(true, Ordering::Release);
-                    entry.abort_all_forwarders();
+                    entry.abort_aggregator();
                     return Err(anyhow::anyhow!(
                         "复合服务发现客户端监听服务 [{}] 失败: 全部 {} 个适用子源初始拉取与订阅均失败",
                         service_name,
@@ -247,7 +257,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
 
         if let Some(entry) = removed_entry {
             entry.cancelled.store(true, Ordering::Release);
-            entry.abort_all_forwarders();
+            entry.abort_aggregator();
             let clients = self.clients.load_full();
             let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
                 .iter()
