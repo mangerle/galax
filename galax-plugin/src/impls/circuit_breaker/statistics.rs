@@ -18,32 +18,52 @@ pub struct BreakerThresholds {
 pub struct SlidingWindow {
     pub(crate) records: VecDeque<CallRecord>,
     pub(crate) thresholds: BreakerThresholds,
+    /// O(1) 增量统计窗口内失败数，消除每次响应在锁内 O(N) 遍历 VecDeque 的开销。
+    failure_count: usize,
+    /// O(1) 增量统计窗口内慢调用数。
+    slow_count: usize,
 }
 
 impl SlidingWindow {
     pub fn new(thresholds: BreakerThresholds) -> Self {
         Self {
-            records: VecDeque::new(),
+            records: VecDeque::with_capacity(thresholds.sliding_window_size.min(4096)),
             thresholds,
+            failure_count: 0,
+            slow_count: 0,
         }
     }
 
     pub fn record_call(&mut self, is_failure: bool, is_slow: bool) {
+        if self.thresholds.sliding_window_size == 0 {
+            return;
+        }
+        if self.records.len() >= self.thresholds.sliding_window_size
+            && let Some(evicted) = self.records.pop_front()
+        {
+            if evicted.is_failure {
+                self.failure_count = self.failure_count.saturating_sub(1);
+            }
+            if evicted.is_slow {
+                self.slow_count = self.slow_count.saturating_sub(1);
+            }
+        }
+        if is_failure {
+            self.failure_count += 1;
+        }
+        if is_slow {
+            self.slow_count += 1;
+        }
         self.records.push_back(CallRecord {
             is_failure,
             is_slow,
         });
-        if self.records.len() > self.thresholds.sliding_window_size {
-            self.records.pop_front();
-        }
     }
 
-    /// 统计窗口内的 (总数, 失败数, 慢调用数)。
+    /// 统计窗口内的 (总数, 失败数, 慢调用数)（O(1) 常数时间）。
+    #[inline]
     fn counts(&self) -> (usize, usize, usize) {
-        let total = self.records.len();
-        let failures = self.records.iter().filter(|r| r.is_failure).count();
-        let slow_calls = self.records.iter().filter(|r| r.is_slow).count();
-        (total, failures, slow_calls)
+        (self.records.len(), self.failure_count, self.slow_count)
     }
 
     pub fn should_open(&self) -> bool {
@@ -70,6 +90,8 @@ impl SlidingWindow {
 
     pub fn clear(&mut self) {
         self.records.clear();
+        self.failure_count = 0;
+        self.slow_count = 0;
     }
 }
 
