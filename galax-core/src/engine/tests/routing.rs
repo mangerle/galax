@@ -43,16 +43,8 @@ fn test_build_plugin_cache_sorts_by_order() {
         ..Default::default()
     };
 
-    let registry = build_compiled_route_registry(
-        &base,
-        &PluginInstanceCache::default(),
-        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
-        &LoadBalancerRegistry::default(),
-        None,
-        false,
-        false,
-    )
-    .unwrap();
+    let registry =
+        build_compiled_route_registry(&base, &PluginInstanceCache::default(), None, false).unwrap();
     let chain = &registry
         .entries()
         .get("r1")
@@ -91,18 +83,11 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
     };
     // fail-closed:未知插件必须让整体构建失败,由调用方保留旧 state。
     // 若静默跳过,安全插件(鉴权等)构建失败会变成无鉴权放行。
-    let err = match build_compiled_route_registry(
-        &base,
-        &PluginInstanceCache::default(),
-        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
-        &LoadBalancerRegistry::default(),
-        None,
-        false,
-        false,
-    ) {
-        Err(e) => e,
-        Ok(_) => panic!("未知插件应让构建失败"),
-    };
+    let err =
+        match build_compiled_route_registry(&base, &PluginInstanceCache::default(), None, false) {
+            Err(e) => e,
+            Ok(_) => panic!("未知插件应让构建失败"),
+        };
     let msg = format!("{err:?}");
     assert!(
         msg.contains("NonExistentPluginName") && msg.contains("r1"),
@@ -132,15 +117,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
     discovered.insert(ServiceName::try_new("order-service").expect("合法服务名"));
 
     let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
-    let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
-    let dynamic_routes = build_dynamic_routes(
-        &base,
-        &discovered,
-        &global_chain,
-        &global_timeouts,
-        &LoadBalancerRegistry::default(),
-        None,
-    );
+    let dynamic_routes = build_dynamic_routes(&base, &discovered, &global_chain, None);
 
     assert_eq!(
         dynamic_routes.len(),
@@ -178,15 +155,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
     discovered.insert(ServiceName::try_new("secure-svc").expect("合法服务名"));
 
     let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
-    let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
-    let dynamic_routes = build_dynamic_routes(
-        &base,
-        &discovered,
-        &global_chain,
-        &global_timeouts,
-        &LoadBalancerRegistry::default(),
-        None,
-    );
+    let dynamic_routes = build_dynamic_routes(&base, &discovered, &global_chain, None);
     let route = &dynamic_routes
         .get("secure-svc")
         .expect("应自动生成兜底路由")

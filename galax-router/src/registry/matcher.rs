@@ -1,6 +1,6 @@
 use crate::route::{Route, normalize_host};
 
-use super::builder::HostBucket;
+use super::builder::{HostBucket, LeafBucket, request_lookup_shards};
 use super::fallback::matches_fallback_path_opt;
 use super::path_util::ParsedQuery;
 use super::{RouteEntry, RouteRegistry};
@@ -25,9 +25,41 @@ struct MatchReq<'a> {
     best_order: i32,
 }
 
-/// 在单个 `HostBucket<T>` 中匹配最优路由（仅接收当前已知最优 `best_order` 做提前剪枝）。
+/// 在单个 `HostBucket<T>` 中匹配最优路由（仅扫描与请求前两段匹配的叶子分片 + `min_order` 剪枝）。
 fn match_in_bucket<'a, T, F>(
     bucket: &'a HostBucket<T>,
+    req: MatchReq<'_>,
+    get_headers: &mut F,
+    query: &mut ParsedQuery<'_>,
+) -> Option<BucketMatch<'a, T>>
+where
+    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+{
+    let mut best: Option<BucketMatch<'a, T>> = None;
+    let mut best_order = req.best_order;
+
+    for shard_opt in request_lookup_shards(req.path) {
+        let Some(shard_key) = shard_opt else {
+            break;
+        };
+        let Some(leaf) = bucket.leaf_by_key(shard_key) else {
+            continue;
+        };
+        if leaf.min_order >= best_order {
+            continue;
+        }
+        if let Some(hit) = match_in_leaf(leaf, MatchReq { best_order, ..req }, get_headers, query) {
+            best_order = hit.0.route.order;
+            best = Some(hit);
+        }
+    }
+
+    best
+}
+
+/// 在单个分片叶子桶 [`LeafBucket<T>`] 内执行 `matchit` 检索与回退链评估。
+fn match_in_leaf<'a, T, F>(
+    leaf: &'a LeafBucket<T>,
     req: MatchReq<'_>,
     get_headers: &mut F,
     query: &mut ParsedQuery<'_>,
@@ -55,7 +87,7 @@ where
     let mut local_best_order = best_order;
 
     // 1. 在桶内 matchit 树中进行路径检索并校验断言
-    if let Ok(matched) = bucket.router.at(path) {
+    if let Ok(matched) = leaf.router.at(path) {
         for entry in &matched.value.routes {
             if entry.route.order >= local_best_order {
                 break;
@@ -77,14 +109,14 @@ where
         }
     }
 
-    if bucket.fallbacks.is_empty() {
+    if leaf.fallbacks.is_empty() {
         return local_best;
     }
 
     let req_first = req_first_segment(path);
 
     // 2. 评估回退链，仅在首段前缀匹配且 min_order < local_best_order 时进入路径匹配
-    for entry in &bucket.fallbacks {
+    for entry in &leaf.fallbacks {
         let min_entry_order = entry
             .chain
             .routes

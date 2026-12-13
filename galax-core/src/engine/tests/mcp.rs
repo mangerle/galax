@@ -44,11 +44,7 @@ fn test_mcp_route_generation_and_plugins() {
         },
     });
 
-    let merged = collect_explicit_routes(&base);
-    let mcp_route = merged
-        .iter()
-        .find(|r| r.id == MCP_ROUTE_ID)
-        .expect("应包含 MCP catch-all 路由");
+    let mcp_route = build_mcp_catchall_route(&base).expect("应包含 MCP catch-all 路由");
 
     assert_eq!(mcp_route.uri, "mcp://");
     let paths = mcp_route.predicates.path.as_ref().unwrap();

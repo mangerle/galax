@@ -41,16 +41,9 @@ fn build_100k_routes_baseline() {
     };
     let rss_before = current_rss_kib();
     let started = Instant::now();
-    let registry = build_compiled_route_registry(
-        &config,
-        &PluginInstanceCache::default(),
-        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
-        &LoadBalancerRegistry::default(),
-        None,
-        false,
-        false,
-    )
-    .expect("十万级路由应构建成功");
+    let registry =
+        build_compiled_route_registry(&config, &PluginInstanceCache::default(), None, false)
+            .expect("十万级路由应构建成功");
     let elapsed = started.elapsed();
     let rss_after = current_rss_kib();
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use matchit::Router as MatchitRouter;
@@ -13,44 +13,104 @@ use super::fallback::{FallbackEntry, RouteChain};
 use super::path_util::{format_matchit_path, validate_wildcard_placement};
 
 mod host_bucket;
+mod incremental;
 
 use host_bucket::build_host_bucket;
+pub(crate) use host_bucket::{request_lookup_shards, shard_key_for_segments};
+pub(crate) use incremental::{IncrementalReindexParams, apply_incremental_bucket_changes};
 
-type PathEntriesMap<T> = HashMap<String, Vec<Arc<RouteEntry<T>>>>;
+pub(crate) type PathEntriesMap<T> = HashMap<String, Vec<Arc<RouteEntry<T>>>>;
 type HostBucketPathsMap<T> = HashMap<String, PathEntriesMap<T>>;
 
-/// 单个 Host 维度下的独立路由索引桶（包含独立的 Radix Tree 与冲突回退链）。
+/// 单个 Host 桶内部按路径静态前缀切分的分片键。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BucketShardKey {
+    /// 根路径、参数首段或全通配路由（`/`、`/**`、`/{id}/...`）
+    Unprefixed,
+    /// 确定首段且次段为参数/通配/缺失（`/api`、`/api/**`、`/api/{id}`）
+    Prefix1(u16),
+    /// 前两段均为静态字面量（`/api/v1/users`、`/api/42/**`）
+    Prefix2(u16),
+}
+
+/// 最小调度分片单元：包裹单一局部 `MatchitRouter` 与冲突回退链。
 ///
-/// 通过按 Host 分桶，不同域名的同路径路由（如 100 个域名的 `/api/**`）彻底隔离在
-/// 各自的 `MatchitRouter` 中，且单桶冲突产生的 `fallbacks` 不会拖累其他域名的快速路径。
-pub(crate) struct HostBucket<T = ()> {
+/// 百万级路由变更少量路径时，仅需克隆与重建命中的单个 `LeafBucket`，其余未受影响分片
+/// 通过 `Arc::clone` 零拷贝复用，将全桶重插耗时降至亚毫秒级。
+pub(crate) struct LeafBucket<T = ()> {
     pub(crate) router: MatchitRouter<RouteChain<T>>,
     pub(crate) fallbacks: Vec<FallbackEntry<T>>,
-    /// 桶内所有路由的最小 `order`（空桶为 `i32::MAX`），用于跨桶剪枝跳过全局桶扫描。
+    /// 叶子分片内最小 `order`（空分片为 `i32::MAX`），用于跨分片 O(1) 剪枝。
     pub(crate) min_order: i32,
-    /// 桶内路径到候选路由链的不可变索引，供增量重建只复制受影响桶。
+    /// 该叶子分片包含的路径索引映射，供局部增量重构复制。
     path_entries: Arc<PathEntriesMap<T>>,
 }
 
-/// 构建期输出的分桶路由索引集合（以 `Arc<HostBucket<T>>` 包装，支持增量 Cow 局部重建）。
+/// 单个 Host 维度下的分片路由索引桶。
+pub(crate) struct HostBucket<T = ()> {
+    pub(crate) unprefixed: Option<Arc<LeafBucket<T>>>,
+    pub(crate) seg1_shards: HashMap<u16, Arc<LeafBucket<T>>>,
+    pub(crate) seg2_shards: HashMap<u16, Arc<LeafBucket<T>>>,
+    /// 桶内全部路由的最小 `order`（空桶为 `i32::MAX`），用于跨 Host 桶跳过全局桶扫描。
+    pub(crate) min_order: i32,
+}
+
+impl<T> HostBucket<T> {
+    #[inline]
+    pub(crate) fn leaf_by_key(&self, key: BucketShardKey) -> Option<&Arc<LeafBucket<T>>> {
+        match key {
+            BucketShardKey::Unprefixed => self.unprefixed.as_ref(),
+            BucketShardKey::Prefix1(idx) => self.seg1_shards.get(&idx),
+            BucketShardKey::Prefix2(idx) => self.seg2_shards.get(&idx),
+        }
+    }
+
+    pub(crate) fn recompute_min_order(&mut self) {
+        let mut min_order = i32::MAX;
+        if let Some(ref leaf) = self.unprefixed {
+            min_order = min_order.min(leaf.min_order);
+        }
+        for leaf in self.seg1_shards.values() {
+            min_order = min_order.min(leaf.min_order);
+        }
+        for leaf in self.seg2_shards.values() {
+            min_order = min_order.min(leaf.min_order);
+        }
+        self.min_order = min_order;
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.unprefixed.is_none() && self.seg1_shards.is_empty() && self.seg2_shards.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter_leaves(&self) -> impl Iterator<Item = &LeafBucket<T>> {
+        self.unprefixed
+            .as_deref()
+            .into_iter()
+            .chain(self.seg1_shards.values().map(Arc::as_ref))
+            .chain(self.seg2_shards.values().map(Arc::as_ref))
+    }
+}
+
+/// 构建期输出的分桶路由索引集合（不额外保存冗余 `route_targets` 百万级映射）。
 pub(crate) struct BuiltBuckets<T = ()> {
     pub(crate) entries: HashMap<String, Arc<RouteEntry<T>>>,
     pub(crate) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) wildcard_buckets: HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) global_bucket: Arc<HostBucket<T>>,
-    pub(crate) route_targets: HashMap<String, BucketTargets>,
 }
 
-/// 单条路由归属的目标桶集合，供全量构建与增量重建共享。
-#[derive(Clone)]
+/// 单条路由归属的目标桶集合（按需从 [`Route`] 派生，不常驻百万级副本）。
 pub(crate) struct BucketTargets {
-    is_global: bool,
-    exact: Vec<String>,
-    wildcard: Vec<String>,
+    pub(crate) is_global: bool,
+    pub(crate) exact: Vec<String>,
+    pub(crate) wildcard: Vec<String>,
 }
 
 /// 提取一条路由命中的所有 Host 桶归属（全局桶 / 精确 Host 桶 / 通配后缀桶）。
-fn collect_route_bucket_targets(route: &Route) -> BucketTargets {
+pub(crate) fn collect_route_bucket_targets(route: &Route) -> BucketTargets {
     let hosts = route.compiled_hosts();
     if hosts.is_empty() || hosts.iter().any(|h| matches!(h, CompiledHostPattern::Any)) {
         return BucketTargets {
@@ -101,7 +161,7 @@ fn extract_formatted_patterns(route: &Route) -> Result<Vec<String>, RouteRegistr
     Ok(formatted_patterns)
 }
 
-/// 根据路由定义列表与载荷构造回调构建按 Host 分桶的多级路由索引。
+/// 根据路由定义列表与载荷构造回调构建按 Host 与前缀分片的多级路由索引。
 pub(crate) fn build_registry_buckets<T, F>(
     definitions: Vec<RouteDefinition>,
     mut build_payload: F,
@@ -109,8 +169,7 @@ pub(crate) fn build_registry_buckets<T, F>(
 where
     F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
 {
-    let mut entries = HashMap::new();
-    let mut route_targets = HashMap::with_capacity(definitions.len());
+    let mut entries = HashMap::with_capacity(definitions.len());
     let mut global_paths: PathEntriesMap<T> = HashMap::new();
     let mut exact_paths: HostBucketPathsMap<T> = HashMap::new();
     let mut wildcard_paths: HostBucketPathsMap<T> = HashMap::new();
@@ -124,7 +183,6 @@ where
         let route = Arc::new(Route::from(def));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let targets = collect_route_bucket_targets(&route);
-        route_targets.insert(route_id.clone(), targets.clone());
         let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
             route_id: route.id.clone(),
             source,
@@ -177,10 +235,5 @@ where
         exact_buckets,
         wildcard_buckets,
         global_bucket,
-        route_targets,
     })
 }
-
-mod incremental;
-
-pub(crate) use incremental::{IncrementalReindexParams, apply_incremental_bucket_changes};

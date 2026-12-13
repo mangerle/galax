@@ -220,16 +220,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         ..Default::default()
     };
     let instance_cache = PluginInstanceCache::default();
-    let registry = build_compiled_route_registry(
-        &base,
-        &instance_cache,
-        &GlobalTimeouts::from_config(&TimeoutConfig::default()),
-        &LoadBalancerRegistry::default(),
-        None,
-        false,
-        false,
-    )
-    .unwrap();
+    let registry = build_compiled_route_registry(&base, &instance_cache, None, false).unwrap();
     assert_eq!(registry.route_count(), 1);
     assert_eq!(instance_cache.len(), 2);
 

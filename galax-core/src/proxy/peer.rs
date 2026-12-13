@@ -46,23 +46,6 @@ fn peer_sni(node: &LbNode, service_name: &str, is_tls: bool) -> String {
     }
 }
 
-enum ResolvedLb<'a> {
-    Borrowed(&'a ServiceLoadBalancer),
-    Owned(Arc<ServiceLoadBalancer>),
-}
-
-impl std::ops::Deref for ResolvedLb<'_> {
-    type Target = ServiceLoadBalancer;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Borrowed(lb) => lb,
-            Self::Owned(lb) => lb,
-        }
-    }
-}
-
 impl ProxyEngine {
     /// 目标主机 IP 挑选与 HttpPeer 构建阶段。
     pub(crate) async fn handle_upstream_peer(
@@ -87,11 +70,18 @@ impl ProxyEngine {
         let has_failed_exclusions = !ctx.failed_instances().is_empty();
 
         let (node, track_conns) = if has_peer_filter || has_failed_exclusions {
-            let (lb, policy) = self.resolve_lb_binding_owned(ctx, service_name).await?;
+            let policy = self.resolve_lb_binding(ctx, service_name).await?;
+            let lb = ctx
+                .resolved_lb()
+                .cloned()
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
             self.select_filtered_peer(session, ctx, &lb, policy).await?
         } else {
-            let (lb, policy) = self.resolve_lb_binding(ctx, service_name).await?;
-            self.select_primary_peer(ctx, &lb, policy)?
+            let policy = self.resolve_lb_binding(ctx, service_name).await?;
+            let lb = ctx
+                .resolved_lb()
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+            self.select_primary_peer(ctx, lb, policy)?
         };
 
         let socket_addr = peer_socket_addr(&node, is_tls)?;
@@ -111,50 +101,38 @@ impl ProxyEngine {
         Ok((socket_addr, sni, protocol))
     }
 
-    /// 解析当前请求应使用的负载均衡器和代际固定策略（预绑定路径零 `Arc` 引用计数写操作）。
-    async fn resolve_lb_binding<'a>(
+    /// 解析并缓存当前请求应使用的负载均衡器与代际固定策略，供选点、重试与被动健康检查复用。
+    async fn resolve_lb_binding(
         &self,
-        ctx: &'a ProxyCtx,
+        ctx: &mut ProxyCtx,
         service_name: &str,
-    ) -> pingora::Result<(ResolvedLb<'a>, LbPolicy)> {
-        if let Some(binding) = ctx.compiled_lb() {
-            if let Some(prebound) = binding.lb.as_deref() {
-                return Ok((ResolvedLb::Borrowed(prebound), binding.policy));
-            }
+    ) -> pingora::Result<LbPolicy> {
+        let policy = self
+            .state
+            .load()
+            .service_policies
+            .get(service_name)
+            .map(|entry| {
+                if ctx.resolved_lb().is_none()
+                    && let Some(ref prebound) = entry.lb.lb
+                {
+                    ctx.set_resolved_lb(Arc::clone(prebound));
+                }
+                entry.lb.policy
+            });
+
+        if ctx.resolved_lb().is_none() {
             let lb = self
                 .lb_registry()
                 .get_or_create_load_balancer(service_name)
                 .await
                 .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
-            return Ok((ResolvedLb::Owned(lb), binding.policy));
+            let resolved_policy = policy.unwrap_or_else(|| lb.policy());
+            ctx.set_resolved_lb(lb);
+            return Ok(resolved_policy);
         }
 
-        let lb = self
-            .lb_registry()
-            .get_or_create_load_balancer(service_name)
-            .await
-            .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
-        let policy = lb.policy();
-        Ok((ResolvedLb::Owned(lb), policy))
-    }
-
-    /// 慢路径（带插件过滤或失败重试）获取拥有所有权的负载均衡器句柄，避免与 `ctx` 可变借用冲突。
-    async fn resolve_lb_binding_owned(
-        &self,
-        ctx: &ProxyCtx,
-        service_name: &str,
-    ) -> pingora::Result<(Arc<ServiceLoadBalancer>, LbPolicy)> {
-        match self.resolve_lb_binding(ctx, service_name).await? {
-            (ResolvedLb::Borrowed(lb), policy) => {
-                let owned = ctx
-                    .compiled_lb()
-                    .and_then(|b| b.lb.clone())
-                    .unwrap_or_else(|| unreachable!("Borrowed 分支必来自已预绑定的 Arc"));
-                let _ = lb;
-                Ok((owned, policy))
-            }
-            (ResolvedLb::Owned(lb), policy) => Ok((lb, policy)),
-        }
+        Ok(policy.unwrap_or_else(|| ctx.resolved_lb().map(|lb| lb.policy()).unwrap_or_default()))
     }
 
     /// 无插件过滤且无失败节点排除时，走单次编译快照选点快路径。

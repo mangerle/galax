@@ -73,7 +73,7 @@ impl ProxyEngine {
         }
 
         // 被动健康检查结果上报（无异常且状态码 < 500 视为成功）
-        if let Some(lb) = ctx.compiled_lb().and_then(|binding| binding.lb.as_ref())
+        if let Some(lb) = ctx.resolved_lb()
             && let Some(ref inst) = ctx.plugin.target_instance
         {
             let ok = e.is_none() && ctx.plugin.upstream_status.is_none_or(|s| s < 500);
@@ -194,7 +194,7 @@ impl ProxyEngine {
         if ctx.upstream_retry_count < MAX_CONNECT_RETRIES
             && let Some(inst) = ctx.plugin.target_instance.take()
         {
-            if let Some(lb) = ctx.compiled_lb().and_then(|binding| binding.lb.as_ref()) {
+            if let Some(lb) = ctx.resolved_lb() {
                 lb.record_passive_outcome(&inst.instance_id, false);
             }
             ctx.release_target_instance();

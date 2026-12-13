@@ -216,18 +216,23 @@ impl Gateway {
             let prev_dynamic_routes = prev.dynamic_routes.clone();
             let compile_base = prev.clone();
             let build_result = tokio::task::spawn_blocking(move || {
-                build_dynamic_routes(
+                let routes = build_dynamic_routes(
                     &base,
                     &services_for_build,
                     &global_plugin_chain,
-                    &global_timeouts,
-                    &lb_registry,
                     Some(prev_dynamic_routes.as_ref()),
-                )
+                );
+                let policies = crate::engine::builder::build_service_policies(
+                    &base.services,
+                    &services_for_build,
+                    &lb_registry,
+                    &global_timeouts,
+                );
+                (routes, policies)
             })
             .await;
-            let dynamic_routes = match build_result {
-                Ok(routes) => routes,
+            let (dynamic_routes, service_policies) = match build_result {
+                Ok(pair) => pair,
                 Err(error) => {
                     let error = anyhow::anyhow!("服务发现动态路由重建任务 join 失败: {error}");
                     self.handle_rebuild_failure("服务发现路由", &error);
@@ -244,6 +249,7 @@ impl Gateway {
             let mut next_state = (*compile_base).clone();
             next_state.generation_id = next_state.generation_id.saturating_add(1);
             next_state.dynamic_routes = Arc::new(dynamic_routes);
+            next_state.service_policies = Arc::new(service_policies);
             let new_state = Arc::new(next_state);
             let merged_count =
                 new_state.route_registry.route_count() + new_state.dynamic_routes.len();

@@ -1,15 +1,14 @@
 use std::sync::Arc;
 
-use galax_lb::InFlightGuard;
+use galax_lb::{InFlightGuard, ServiceLoadBalancer};
 use galax_mcp::{EndpointMatch, McpGatewaySnapshot};
 use galax_model::ServiceInstance;
 use galax_plugin::{CompiledPluginPipeline, PluginCtx};
 use galax_router::{Route, RouteEntry};
 
-use crate::engine::{CompiledLbBinding, CompiledRoute, RouteExecutor};
+use crate::engine::{CompiledRoute, RouteExecutor};
 use crate::mcp::McpCtx;
 use crate::metrics::GatewayMetrics;
-use crate::proxy::timeout::PrecomputedPeerPolicy;
 
 /// 网关代理冷路径扩展状态（仅在连接重试或 MCP 协议请求时按需堆分配，减小热路径 `ProxyCtx` 体积）。
 #[derive(Default)]
@@ -40,6 +39,8 @@ pub struct ProxyCtx {
     pub upstream_retry_count: u8,
     /// 上游连接是否来自连接池复用
     pub upstream_reused: Option<bool>,
+    /// 本请求已解析的负载均衡器句柄（供重试、被动健康检查与日志阶段复用）
+    resolved_lb: Option<Arc<ServiceLoadBalancer>>,
     /// 冷路径/MCP 按需扩展上下文
     cold: Option<Box<ColdCtx>>,
 }
@@ -58,6 +59,7 @@ impl ProxyCtx {
             in_flight_guard: None,
             upstream_retry_count: 0,
             upstream_reused: None,
+            resolved_lb: None,
             cold: None,
         }
     }
@@ -93,13 +95,13 @@ impl ProxyCtx {
     }
 
     #[inline]
-    pub fn peer_policy(&self) -> Option<&PrecomputedPeerPolicy> {
-        self.matched_entry.as_ref().map(|e| &e.data.peer_policy)
+    pub fn resolved_lb(&self) -> Option<&Arc<ServiceLoadBalancer>> {
+        self.resolved_lb.as_ref()
     }
 
     #[inline]
-    pub fn compiled_lb(&self) -> Option<&CompiledLbBinding> {
-        self.matched_entry.as_ref().and_then(|e| e.data.lb.as_ref())
+    pub fn set_resolved_lb(&mut self, lb: Arc<ServiceLoadBalancer>) {
+        self.resolved_lb = Some(lb);
     }
 
     #[inline]

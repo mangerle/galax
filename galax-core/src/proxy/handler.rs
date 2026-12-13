@@ -8,6 +8,7 @@ use pingora::upstreams::peer::HttpPeer;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
+use crate::proxy::timeout::PrecomputedPeerPolicy;
 use galax_router::{RouteEntry, UpstreamTarget};
 
 use super::filter::{record_plugin_short_circuit, record_short_circuit};
@@ -253,7 +254,30 @@ impl RouteExecutor {
             socket_addr, is_tls, sni_domain, protocol
         );
         let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
-        matched_entry.data.peer_policy.apply_to(&mut peer);
+        let state = engine.state.load();
+        let is_ws = route.target.is_ws();
+        let svc_policy = match &route.target {
+            UpstreamTarget::LoadBalance { service_name, .. } => {
+                state.service_policies.get(service_name.as_str())
+            }
+            _ => None,
+        };
+        if route.timeout.is_none() {
+            let policy = svc_policy.map_or_else(
+                || state.default_peer_policies.for_protocol(protocol, is_ws),
+                |p| p.peer_policy_for(protocol, is_ws),
+            );
+            policy.apply_to(&mut peer);
+        } else {
+            PrecomputedPeerPolicy::from_parts(
+                protocol,
+                route.timeout.as_ref(),
+                svc_policy.and_then(|p| p.timeout.as_ref()),
+                is_ws,
+                &state.global_timeouts,
+            )
+            .apply_to(&mut peer);
+        }
         Ok(Box::new(peer))
     }
 

@@ -16,8 +16,7 @@ use galax_model::RouteDefinition;
 use crate::RouteRegistryError;
 use crate::route::Route;
 use builder::{
-    BucketTargets, HostBucket, IncrementalReindexParams, apply_incremental_bucket_changes,
-    build_registry_buckets,
+    HostBucket, IncrementalReindexParams, apply_incremental_bucket_changes, build_registry_buckets,
 };
 use matcher::match_across_buckets;
 
@@ -34,7 +33,6 @@ pub type RouteMatch<'a> = (&'a Arc<Route>, Vec<(String, String)>);
 /// 多级 Host 分桶 + Radix Tree 泛型路由注册中心。
 pub struct RouteRegistry<T = ()> {
     entries: HashMap<String, Arc<RouteEntry<T>>>,
-    route_targets: HashMap<String, BucketTargets>,
     pub(super) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
     /// 通配符 Host 桶（以去掉 `*.` 前缀后的域名后缀为键，O(1) 查找）
     pub(super) wildcard_buckets: HashMap<String, Arc<HostBucket<T>>>,
@@ -79,7 +77,6 @@ impl<T> RouteRegistry<T> {
         let built = build_registry_buckets(definitions, build_payload)?;
         Ok(Self {
             entries: built.entries,
-            route_targets: built.route_targets,
             exact_buckets: built.exact_buckets,
             wildcard_buckets: built.wildcard_buckets,
             global_bucket: built.global_bucket,
@@ -102,7 +99,6 @@ impl<T> RouteRegistry<T> {
                 exact_buckets: &self.exact_buckets,
                 wildcard_buckets: &self.wildcard_buckets,
                 global_bucket: &self.global_bucket,
-                route_targets: &self.route_targets,
                 upserts,
                 removals,
             },
@@ -110,7 +106,6 @@ impl<T> RouteRegistry<T> {
         )?;
         Ok(Self {
             entries: built.entries,
-            route_targets: built.route_targets,
             exact_buckets: built.exact_buckets,
             wildcard_buckets: built.wildcard_buckets,
             global_bucket: built.global_bucket,
@@ -194,8 +189,8 @@ impl<T> RouteRegistry<T> {
     #[cfg(test)]
     pub(crate) fn fallback_entries_ending_with(&self, suffix: &str) -> usize {
         self.global_bucket
-            .fallbacks
-            .iter()
+            .iter_leaves()
+            .flat_map(|leaf| leaf.fallbacks.iter())
             .filter(|f| f.paths.iter().any(|(p, _)| p.ends_with(suffix)))
             .count()
     }

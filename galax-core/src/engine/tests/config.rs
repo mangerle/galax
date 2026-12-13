@@ -240,9 +240,8 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
     assert_eq!(
-        before.route_registry.entries()["r1"]
-            .data
-            .peer_policy
+        before.service_policies["svc1"]
+            .http_peer_policy
             .read_timeout,
         std::time::Duration::from_secs(2)
     );
@@ -266,13 +265,14 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
     .await;
 
     let after = gw.engine.state.load_full();
+    assert!(
+        Arc::ptr_eq(&before.route_registry, &after.route_registry),
+        "仅变更服务级超时时，显式路由注册表指针必须保持不变（零重建）"
+    );
     assert_eq!(
-        after.route_registry.entries()["r1"]
-            .data
-            .peer_policy
-            .read_timeout,
+        after.service_policies["svc1"].http_peer_policy.read_timeout,
         std::time::Duration::from_secs(7),
-        "服务级超时变化后，显式路由必须重新编译 Peer 策略"
+        "服务级超时变化后，服务运行时 Peer 策略必须立即更新"
     );
 }
 
@@ -383,4 +383,73 @@ fn gateway_rejects_preinjected_discovery_client() {
         Err(error) => error,
     };
     assert!(error.to_string().contains("已注入外部发现客户端"));
+}
+
+#[tokio::test]
+async fn test_update_global_timeouts_keeps_route_registry_unchanged() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition::new(
+        "r1".to_string(),
+        "http://127.0.0.1:8080".to_string(),
+    ));
+    config.services.insert(
+        "svc1".to_string(),
+        ServiceConfig {
+            lb_policy: LbPolicy::RoundRobin,
+            protocol: UpstreamProtocol::Http,
+            tls: false,
+            health_check: None,
+            timeout: None,
+        },
+    );
+    let gw = Gateway::new(lb, config, TimeoutConfig::default(), None).unwrap();
+    let before = gw.engine.state.load_full();
+    assert_eq!(
+        before.default_peer_policies.http.read_timeout,
+        std::time::Duration::from_secs(30)
+    );
+
+    let updated = TimeoutConfig {
+        read: Some(12),
+        ..Default::default()
+    };
+    gw.update_global_timeouts(&updated)
+        .await
+        .expect("全局超时热更新应成功");
+
+    let after = gw.engine.state.load_full();
+    assert!(
+        Arc::ptr_eq(&before.route_registry, &after.route_registry),
+        "全局超时更新不得重建显式路由注册表"
+    );
+    assert!(
+        Arc::ptr_eq(&before.dynamic_routes, &after.dynamic_routes),
+        "全局超时更新不得重建动态路由映射"
+    );
+    assert_eq!(
+        after.default_peer_policies.http.read_timeout,
+        std::time::Duration::from_secs(12)
+    );
+    assert_eq!(
+        after.service_policies["svc1"].http_peer_policy.read_timeout,
+        std::time::Duration::from_secs(12)
+    );
+}
+
+#[test]
+fn test_incremental_route_registry_reuses_arc_when_routes_unchanged() {
+    let mut r1 = RouteDefinition::new("r1".to_string(), "http://127.0.0.1:8080".to_string());
+    r1.predicates.path = Some(vec!["/api/v1/**".to_string()]);
+    let config = RuntimeConfig {
+        routes: vec![r1],
+        ..Default::default()
+    };
+    let cache = PluginInstanceCache::default();
+    let reg1 = build_compiled_route_registry(&config, &cache, None, false).unwrap();
+    let reg2 = build_compiled_route_registry(&config, &cache, Some(&reg1), true).unwrap();
+    assert!(
+        Arc::ptr_eq(&reg1, &reg2),
+        "显式路由未变更时，增量编译应零拷贝直接复用旧注册表 Arc"
+    );
 }

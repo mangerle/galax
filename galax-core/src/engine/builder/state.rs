@@ -1,19 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use galax_lb::LoadBalancerRegistry;
 use galax_model::{RuntimeConfig, ServiceName};
-use galax_router::{RouteEntry, RouteRegistry};
 
 use super::{
     PluginInstanceCache, PrefetchedOpenapi, build_compiled_route_registry, build_dynamic_routes,
-    build_global_plugin_chain, collect_explicit_routes, preparse_direct_target,
-    resolve_compiled_lb,
+    build_global_plugin_chain, build_service_policies,
 };
-use crate::engine::{CompiledRoute, GatewayGeneration, GatewayGenerationRuntime, RouteExecutor};
-use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
+use crate::engine::{DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime};
+use crate::proxy::timeout::GlobalTimeouts;
 
 /// 基于给定的 base 配置与 discovered 服务名集合,构建完整数据面快照。
 ///
@@ -42,25 +40,13 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(GatewayGen
         runtime,
     } = params;
     let base = base_config.as_ref();
-    let registry = build_compiled_route_registry(
-        base,
-        instance_cache,
-        global_timeouts,
-        lb_registry,
-        None,
-        false,
-        false,
-    )?;
+    let route_registry = build_compiled_route_registry(base, instance_cache, None, false)?;
     let global_plugin_chain = build_global_plugin_chain(&base.global_plugins, instance_cache)?;
-    let dynamic_routes = build_dynamic_routes(
-        base,
-        discovered,
-        &global_plugin_chain,
-        global_timeouts,
-        lb_registry,
-        None,
-    );
-    let merged_count = registry.route_count() + dynamic_routes.len();
+    let dynamic_routes = build_dynamic_routes(base, discovered, &global_plugin_chain, None);
+    let service_policies =
+        build_service_policies(&base.services, discovered, lb_registry, global_timeouts);
+    let default_peer_policies = DefaultPeerPolicies::from_global(global_timeouts);
+    let merged_count = route_registry.route_count() + dynamic_routes.len();
 
     // 初始化证书与域名管理器
     let tls_cert_manager = crate::tls::TlsCertificateManager::new(
@@ -73,8 +59,10 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(GatewayGen
         GatewayGeneration {
             generation_id: 1,
             runtime,
-            route_registry: Arc::new(registry),
+            route_registry,
             dynamic_routes: Arc::new(dynamic_routes),
+            service_policies: Arc::new(service_policies),
+            default_peer_policies,
             global_plugin_chain,
             tls_cert_manager: Arc::new(tls_cert_manager),
             mcp: Arc::new(galax_mcp::McpGatewaySnapshot::build(
@@ -98,6 +86,7 @@ pub(crate) struct SelectiveRebuildParams<'a> {
     pub default_cert_paths: Option<(&'a str, &'a str)>,
     pub prev: &'a GatewayGeneration,
     pub need_route: bool,
+    pub need_lb: bool,
     pub need_tls: bool,
     pub need_mcp: bool,
     pub global_plugins_unchanged: bool,
@@ -117,6 +106,7 @@ pub(crate) fn try_rebuild_state_selective(
         default_cert_paths,
         prev,
         need_route,
+        need_lb,
         need_tls,
         need_mcp,
         global_plugins_unchanged,
@@ -126,37 +116,40 @@ pub(crate) fn try_rebuild_state_selective(
         lb_registry,
     } = params;
     let base = base_config.as_ref();
-    let recompile_all_payloads = service_timeouts_changed(prev.base_config.as_ref(), base);
-    let (route_registry, dynamic_routes, global_plugin_chain) = if need_route {
-        let registry = Arc::new(build_compiled_route_registry(
+    let route_registry = if need_route {
+        build_compiled_route_registry(
             base,
             instance_cache,
-            global_timeouts,
-            lb_registry,
             Some(&prev.route_registry),
             global_plugins_unchanged,
-            recompile_all_payloads,
-        )?);
-        let global_chain = if global_plugins_unchanged {
-            prev.global_plugin_chain.clone()
-        } else {
-            build_global_plugin_chain(&base.global_plugins, instance_cache)?
-        };
-        let dyn_routes = Arc::new(build_dynamic_routes(
+        )?
+    } else {
+        prev.route_registry.clone()
+    };
+    let global_plugin_chain = if !need_route || global_plugins_unchanged {
+        prev.global_plugin_chain.clone()
+    } else {
+        build_global_plugin_chain(&base.global_plugins, instance_cache)?
+    };
+    let dynamic_routes = if need_route || need_lb {
+        Arc::new(build_dynamic_routes(
             base,
             discovered,
-            &global_chain,
-            global_timeouts,
-            lb_registry,
+            &global_plugin_chain,
             Some(prev.dynamic_routes.as_ref()),
-        ));
-        (registry, dyn_routes, global_chain)
+        ))
     } else {
-        (
-            prev.route_registry.clone(),
-            prev.dynamic_routes.clone(),
-            prev.global_plugin_chain.clone(),
-        )
+        prev.dynamic_routes.clone()
+    };
+    let service_policies = if need_lb {
+        Arc::new(build_service_policies(
+            &base.services,
+            discovered,
+            lb_registry,
+            global_timeouts,
+        ))
+    } else {
+        prev.service_policies.clone()
     };
     let tls_cert_manager = if need_tls {
         Arc::new(prev.tls_cert_manager.rebuild_incremental(
@@ -182,6 +175,8 @@ pub(crate) fn try_rebuild_state_selective(
         runtime: prev.runtime.clone(),
         route_registry,
         dynamic_routes,
+        service_policies,
+        default_peer_policies: prev.default_peer_policies.clone(),
         global_plugin_chain,
         tls_cert_manager,
         mcp,
@@ -191,82 +186,29 @@ pub(crate) fn try_rebuild_state_selective(
     })
 }
 
-/// 判断服务级超时配置是否发生变化。
-///
-/// `CompiledRoute` 会在控制面缓存服务级超时，因此即使路由定义未变化，只要服务超时变化，
-/// 就必须重新编译显式路由载荷，否则运行态会继续使用旧超时并产生配置漂移。
-fn service_timeouts_changed(prev: &RuntimeConfig, next: &RuntimeConfig) -> bool {
-    for (name, old_service) in &prev.services {
-        match next.services.get(name) {
-            Some(new_service) if old_service.timeout == new_service.timeout => {}
-            _ => return true,
-        }
-    }
-
-    next.services.iter().any(|(name, new_service)| {
-        !prev.services.contains_key(name) && new_service.timeout.is_some()
-    })
-}
-
-/// 使用新全局超时基线重建完整路由执行快照。
-///
-/// 该函数只做纯内存编译，可由控制面投递到阻塞线程池执行；输入旧快照与输出新快照
-/// 都通过引用计数共享，避免在异步工作线程中执行路由编译。
+/// 使用新全局超时基线重建服务与默认 Peer 策略快照，无需触发显式/动态路由重编译。
 pub(crate) fn rebuild_state_with_timeouts(
     current: Arc<GatewayGeneration>,
     new_global: GlobalTimeouts,
 ) -> Result<GatewayGeneration> {
     let base = current.base_config.clone();
     let lb_registry = current.runtime.lb_registry.as_ref();
-    let explicit_routes = collect_explicit_routes(&base);
-    let rebuilt_registry = RouteRegistry::with_payload(explicit_routes, |route| {
-        let old_entry = current.route_registry.entries().get(&route.id);
-        let plugins = old_entry
-            .map(|entry| entry.data.plugins.clone())
-            .unwrap_or_else(|| current.global_plugin_chain.clone());
-        let metrics = old_entry
-            .map(|entry| entry.data.metrics.clone())
-            .unwrap_or_default();
-        Ok(CompiledRoute {
-            executor: RouteExecutor::for_target(&route.target),
-            plugins,
-            peer_policy: PrecomputedPeerPolicy::from_route(route, &base.services, &new_global),
-            lb: resolve_compiled_lb(route, &base.services, lb_registry),
-            route_label: Arc::from(route.id.as_str()),
-            direct_target: preparse_direct_target(route),
-            metrics,
-        })
-    })
-    .context("重建全局超时路由快照失败")?;
-
-    let mut dynamic_routes = HashMap::with_capacity(current.dynamic_routes.len());
-    for (service, entry) in current.dynamic_routes.iter() {
-        dynamic_routes.insert(
-            service.clone(),
-            Arc::new(RouteEntry {
-                route: entry.route.clone(),
-                data: CompiledRoute {
-                    executor: entry.data.executor,
-                    plugins: entry.data.plugins.clone(),
-                    peer_policy: PrecomputedPeerPolicy::from_route(
-                        &entry.route,
-                        &base.services,
-                        &new_global,
-                    ),
-                    lb: resolve_compiled_lb(&entry.route, &base.services, lb_registry),
-                    route_label: entry.data.route_label.clone(),
-                    direct_target: entry.data.direct_target.clone(),
-                    metrics: entry.data.metrics.clone(),
-                },
-            }),
-        );
-    }
+    let discovered_services: HashSet<ServiceName> =
+        current.dynamic_routes.keys().cloned().collect();
+    let service_policies = Arc::new(build_service_policies(
+        &base.services,
+        &discovered_services,
+        lb_registry,
+        &new_global,
+    ));
 
     Ok(GatewayGeneration {
         generation_id: current.generation_id.saturating_add(1),
         runtime: current.runtime.clone(),
-        route_registry: Arc::new(rebuilt_registry),
-        dynamic_routes: Arc::new(dynamic_routes),
+        route_registry: current.route_registry.clone(),
+        dynamic_routes: current.dynamic_routes.clone(),
+        service_policies,
+        default_peer_policies: DefaultPeerPolicies::from_global(&new_global),
         global_plugin_chain: current.global_plugin_chain.clone(),
         tls_cert_manager: current.tls_cert_manager.clone(),
         mcp: current.mcp.clone(),

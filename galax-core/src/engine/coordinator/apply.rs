@@ -35,6 +35,7 @@ struct IncrementalCompileRequest {
     discovered: Arc<HashSet<ServiceName>>,
     prev: Arc<GatewayGeneration>,
     need_route: bool,
+    need_lb: bool,
     need_tls: bool,
     need_mcp: bool,
     global_plugins_unchanged: bool,
@@ -145,12 +146,8 @@ fn build_incremental_event(params: IncrementalEventParams) -> IncrementalEvent {
     let need_mcp =
         is_full_reload || effective_mask.intersects(ChangeMask::MCP | ChangeMask::SERVICES);
     let need_route = is_full_reload
-        || effective_mask.intersects(
-            ChangeMask::ROUTES
-                | ChangeMask::GLOBAL_PLUGINS
-                | ChangeMask::SERVICES
-                | ChangeMask::MCP,
-        );
+        || effective_mask
+            .intersects(ChangeMask::ROUTES | ChangeMask::GLOBAL_PLUGINS | ChangeMask::MCP);
     let need_tls = is_full_reload || effective_mask.contains(ChangeMask::TLS);
     let need_lb = is_full_reload || effective_mask.contains(ChangeMask::SERVICES);
     let global_plugins_unchanged = prev.base_config.global_plugins == config.global_plugins;
@@ -218,6 +215,7 @@ impl Gateway {
             discovered,
             prev,
             need_route,
+            need_lb,
             need_tls,
             need_mcp,
             global_plugins_unchanged,
@@ -235,6 +233,7 @@ impl Gateway {
                 default_cert_paths: default_paths,
                 prev: &prev,
                 need_route,
+                need_lb,
                 need_tls,
                 need_mcp,
                 global_plugins_unchanged,
@@ -309,6 +308,7 @@ impl Gateway {
                         discovered: discovered.clone(),
                         prev,
                         need_route: true,
+                        need_lb: true,
                         need_tls: true,
                         need_mcp: true,
                         global_plugins_unchanged: false,
@@ -452,6 +452,7 @@ impl Gateway {
             discovered: event.discovered.clone(),
             prev: event.prev.clone(),
             need_route: event.need_route,
+            need_lb: event.need_lb,
             need_tls: event.need_tls,
             need_mcp: event.need_mcp,
             global_plugins_unchanged: event.global_plugins_unchanged,

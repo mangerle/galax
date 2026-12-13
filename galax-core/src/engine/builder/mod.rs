@@ -5,13 +5,16 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
 use galax_lb::LoadBalancerRegistry;
-use galax_model::{RuntimeConfig, ServiceConfig, ServiceName};
+use galax_model::{LbPolicy, RuntimeConfig, ServiceConfig, ServiceName, UpstreamProtocol};
 use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
 use galax_router::{
     PluginDefinition, Predicates, RouteDefinition, RouteEntry, RouteRegistry, UpstreamTarget,
 };
 
-use super::{CompiledDirectTarget, CompiledLbBinding, CompiledRoute, MCP_ROUTE_ID, RouteExecutor};
+use super::{
+    CompiledDirectTarget, CompiledLbBinding, CompiledRoute, MCP_ROUTE_ID, RouteExecutor,
+    ServiceRuntimePolicy,
+};
 use crate::proxy::proxy_err;
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 
@@ -236,41 +239,128 @@ pub(crate) fn preparse_direct_target(route: &galax_router::Route) -> Option<Comp
     })
 }
 
-/// 解析路由对应的预就绪负载均衡器句柄（冷路径一次绑定，热路径零查表）。
-pub(crate) fn resolve_compiled_lb(
-    route: &galax_router::Route,
+/// 为所有已配置及已发现服务构建运行期策略表（LB 绑定 + 预计算超时策略）。
+pub(crate) fn build_service_policies(
     services: &BTreeMap<String, ServiceConfig>,
+    discovered: &HashSet<ServiceName>,
     lb_registry: &LoadBalancerRegistry,
-) -> Option<CompiledLbBinding> {
-    match &route.target {
-        UpstreamTarget::LoadBalance { service_name, .. } => Some(CompiledLbBinding {
-            lb: lb_registry.get_ready(service_name),
-            policy: services
-                .get(service_name)
-                .map(|service| service.lb_policy)
-                .unwrap_or_default(),
-        }),
-        _ => None,
+    global_timeouts: &GlobalTimeouts,
+) -> HashMap<String, ServiceRuntimePolicy> {
+    let mut policies = HashMap::with_capacity(services.len() + discovered.len());
+    for (name, cfg) in services {
+        let timeout = cfg.timeout.as_ref();
+        policies.insert(
+            name.clone(),
+            ServiceRuntimePolicy {
+                lb: CompiledLbBinding {
+                    lb: lb_registry.get_ready(name),
+                    policy: cfg.lb_policy,
+                },
+                timeout: cfg.timeout.clone(),
+                http_peer_policy: PrecomputedPeerPolicy::from_parts(
+                    UpstreamProtocol::Http,
+                    None,
+                    timeout,
+                    false,
+                    global_timeouts,
+                ),
+                h2_peer_policy: PrecomputedPeerPolicy::from_parts(
+                    UpstreamProtocol::Http2,
+                    None,
+                    timeout,
+                    false,
+                    global_timeouts,
+                ),
+                ws_peer_policy: PrecomputedPeerPolicy::from_parts(
+                    UpstreamProtocol::WebSocket,
+                    None,
+                    timeout,
+                    true,
+                    global_timeouts,
+                ),
+            },
+        );
     }
+    for svc in discovered {
+        if policies.contains_key(svc.as_str()) {
+            continue;
+        }
+        if let Some(ready_lb) = lb_registry.get_ready(svc.as_str()) {
+            policies.insert(
+                svc.as_str().to_string(),
+                ServiceRuntimePolicy {
+                    lb: CompiledLbBinding {
+                        lb: Some(ready_lb),
+                        policy: LbPolicy::default(),
+                    },
+                    timeout: None,
+                    http_peer_policy: PrecomputedPeerPolicy::from_parts(
+                        UpstreamProtocol::Http,
+                        None,
+                        None,
+                        false,
+                        global_timeouts,
+                    ),
+                    h2_peer_policy: PrecomputedPeerPolicy::from_parts(
+                        UpstreamProtocol::Http2,
+                        None,
+                        None,
+                        false,
+                        global_timeouts,
+                    ),
+                    ws_peer_policy: PrecomputedPeerPolicy::from_parts(
+                        UpstreamProtocol::WebSocket,
+                        None,
+                        None,
+                        true,
+                        global_timeouts,
+                    ),
+                },
+            );
+        }
+    }
+    policies
+}
+
+/// 构造唯一的一条 MCP catch-all 路由定义（仅当启用了至少一个 `mcp_services` 时）。
+pub(crate) fn build_mcp_catchall_route(base: &RuntimeConfig) -> Option<RouteDefinition> {
+    if base.mcp_services.is_empty() {
+        return None;
+    }
+    let mut paths = vec![format!("{}/**", base.mcp.path_prefix)];
+    for svc in &base.mcp_services {
+        if let Some(ref bp) = svc.base_path {
+            let bp_trimmed = bp.trim_end_matches('/');
+            if !bp_trimmed.is_empty() {
+                paths.push(format!("{}/**", bp_trimmed));
+            }
+        }
+    }
+    Some(RouteDefinition {
+        id: MCP_ROUTE_ID.to_string(),
+        uri: "mcp://".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(paths),
+            ..Default::default()
+        },
+        plugins: base.mcp.plugins.clone(),
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    })
 }
 
 /// 构建编译期固化路由注册表 [`RouteRegistry<CompiledRoute>`]：
-/// 在控制面构建阶段直接把每条路由对应的预分桶插件流水线、预计算超时策略与 LB 句柄挂到路由节点，
-/// 彻底消除数据面热路径的二次查表与超时重算。
-///
-/// `recompile_all_payloads` 用于服务级超时等会影响路由执行载荷、但不改变路由匹配定义的配置变更。
-/// 当前实现会重新编译全部显式路由载荷；牺牲一次重建性能换取配置语义一致性，后续可拆分为
-/// 独立的执行策略快照以降低十万级路由下的重建成本。
+/// 在控制面构建阶段直接把每条路由的预分桶插件流水线、协议执行器与直连目标挂到路由节点；
+/// 增量模式下仅克隆发生变更的路由条目，若无增删改则直接复用旧 `Arc<RouteRegistry<CompiledRoute>>`。
 pub(crate) fn build_compiled_route_registry(
     base: &RuntimeConfig,
     instance_cache: &PluginInstanceCache,
-    global_timeouts: &GlobalTimeouts,
-    lb_registry: &LoadBalancerRegistry,
-    prev: Option<&RouteRegistry<CompiledRoute>>,
+    prev: Option<&Arc<RouteRegistry<CompiledRoute>>>,
     global_plugins_unchanged: bool,
-    recompile_all_payloads: bool,
-) -> Result<RouteRegistry<CompiledRoute>> {
-    let explicit_routes = collect_explicit_routes(base);
+) -> Result<Arc<RouteRegistry<CompiledRoute>>> {
+    let mcp_route = build_mcp_catchall_route(base);
     let mut global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>> = None;
     let mut shared_global_chain_opt: Option<PluginChain> = None;
 
@@ -331,7 +421,6 @@ pub(crate) fn build_compiled_route_registry(
             ))
         };
 
-        let peer_policy = PrecomputedPeerPolicy::from_route(route, &base.services, global_timeouts);
         let metrics = prev
             .and_then(|prev_reg| prev_reg.entries().get(&route.id))
             .map(|old| old.data.metrics.clone())
@@ -339,8 +428,6 @@ pub(crate) fn build_compiled_route_registry(
         Ok(CompiledRoute {
             executor: RouteExecutor::for_target(&route.target),
             plugins,
-            peer_policy,
-            lb: resolve_compiled_lb(route, &base.services, lb_registry),
             route_label: Arc::from(route.id.as_str()),
             direct_target: preparse_direct_target(route),
             metrics,
@@ -348,71 +435,49 @@ pub(crate) fn build_compiled_route_registry(
     };
 
     if global_plugins_unchanged && let Some(prev_reg) = prev {
-        let mut new_ids = HashSet::with_capacity(explicit_routes.len());
+        let total = base.routes.len() + usize::from(mcp_route.is_some());
+        let mut new_ids = HashSet::with_capacity(total);
         let mut upserts = Vec::new();
-        for def in explicit_routes {
-            new_ids.insert(def.id.clone());
-            // 服务级超时会被预计算进 CompiledRoute，路由定义本身不变时也必须重编译载荷。
-            let unchanged = !recompile_all_payloads
-                && prev_reg.entries().get(&def.id).is_some_and(|old| {
-                    let r = &old.route;
-                    r.uri == def.uri
-                        && r.order == def.order
-                        && r.predicates == def.predicates
-                        && r.plugins == def.plugins
-                        && r.strip_prefix == def.strip_prefix
-                        && r.strip_index == def.strip_index
-                        && r.timeout == def.timeout
-                });
+        for def in base.routes.iter().chain(mcp_route.as_ref()) {
+            new_ids.insert(def.id.as_str());
+            let unchanged = prev_reg.entries().get(def.id.as_str()).is_some_and(|old| {
+                let r = &old.route;
+                r.uri == def.uri
+                    && r.order == def.order
+                    && r.predicates == def.predicates
+                    && r.plugins == def.plugins
+                    && r.strip_prefix == def.strip_prefix
+                    && r.strip_index == def.strip_index
+                    && r.timeout == def.timeout
+            });
             if !unchanged {
-                upserts.push(def);
+                upserts.push(def.clone());
             }
         }
         let removals: Vec<String> = prev_reg
             .entries()
             .keys()
-            .filter(|id| !new_ids.contains(*id))
+            .filter(|id| !new_ids.contains(id.as_str()))
             .cloned()
             .collect();
+        if upserts.is_empty() && removals.is_empty() {
+            return Ok(Arc::clone(prev_reg));
+        }
         return prev_reg
             .apply_route_changes_with(upserts, &removals, build_compiled)
+            .map(Arc::new)
             .context("增量重建路由注册表失败");
     }
 
-    RouteRegistry::with_payload(explicit_routes, build_compiled).context("构建路由注册表失败")
-}
-
-/// 收集显式路由（base.routes + MCP 路由），不再混入自动发现兜底路由。
-pub(crate) fn collect_explicit_routes(base: &RuntimeConfig) -> Vec<RouteDefinition> {
-    let mut merged = base.routes.to_vec();
-
-    // 展开 MCP 路由:所有 mcp_services 共享一条 catch-all 路由。
-    if !base.mcp_services.is_empty() {
-        let mut paths = vec![format!("{}/**", base.mcp.path_prefix)];
-        for svc in &base.mcp_services {
-            if let Some(ref bp) = svc.base_path {
-                let bp_trimmed = bp.trim_end_matches('/');
-                if !bp_trimmed.is_empty() {
-                    paths.push(format!("{}/**", bp_trimmed));
-                }
-            }
-        }
-        merged.push(RouteDefinition {
-            id: MCP_ROUTE_ID.to_string(),
-            uri: "mcp://".to_string(),
-            order: 0,
-            predicates: Predicates {
-                path: Some(paths),
-                ..Default::default()
-            },
-            plugins: base.mcp.plugins.clone(),
-            strip_prefix: None,
-            strip_index: None,
-            timeout: None,
-        });
-    }
-
-    merged
+    let explicit_routes: Vec<RouteDefinition> = base
+        .routes
+        .iter()
+        .chain(mcp_route.as_ref())
+        .cloned()
+        .collect();
+    RouteRegistry::with_payload(explicit_routes, build_compiled)
+        .map(Arc::new)
+        .context("构建路由注册表失败")
 }
 
 /// 构建自动发现兜底路由映射（`service_name -> Arc<RouteEntry<CompiledRoute>>`），与显式路由树分离，
@@ -422,8 +487,6 @@ pub(crate) fn build_dynamic_routes(
     base: &RuntimeConfig,
     discovered: &HashSet<ServiceName>,
     global_plugin_chain: &PluginChain,
-    global_timeouts: &GlobalTimeouts,
-    lb_registry: &LoadBalancerRegistry,
     prev_dynamic_routes: Option<&HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
 ) -> HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>> {
     let existing_uris: HashSet<&str> = base.routes.iter().map(|r| r.uri.as_str()).collect();
@@ -455,10 +518,7 @@ pub(crate) fn build_dynamic_routes(
             timeout: None,
         };
         let route = Arc::new(galax_router::Route::from(def));
-        let peer_policy =
-            PrecomputedPeerPolicy::from_route(&route, &base.services, global_timeouts);
         let route_label = Arc::from(route.id.as_str());
-        let lb = resolve_compiled_lb(&route, &base.services, lb_registry);
         let metrics = prev_dynamic_routes
             .and_then(|prev| prev.get(svc))
             .map(|entry| entry.data.metrics.clone())
@@ -470,8 +530,6 @@ pub(crate) fn build_dynamic_routes(
                 data: CompiledRoute {
                     executor: RouteExecutor::Http,
                     plugins: global_plugin_chain.clone(),
-                    peer_policy,
-                    lb,
                     route_label,
                     direct_target: preparse_direct_target(&route),
                     metrics,

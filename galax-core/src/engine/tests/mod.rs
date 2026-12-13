@@ -1,9 +1,8 @@
 use super::builder::{
     build_compiled_route_registry, build_dynamic_routes, build_global_plugin_chain,
-    collect_explicit_routes,
+    build_mcp_catchall_route,
 };
 use super::*;
-use crate::proxy::timeout::GlobalTimeouts;
 use std::collections::HashMap;
 use std::sync::Arc;
 

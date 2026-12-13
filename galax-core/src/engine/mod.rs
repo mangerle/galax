@@ -14,7 +14,9 @@ use galax_config::ChangeMask;
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_mcp::McpGatewaySnapshot;
-use galax_model::{DiscoveryConfig, LbPolicy, RuntimeConfig, ServiceName, TimeoutConfig};
+use galax_model::{
+    DiscoveryConfig, LbPolicy, RuntimeConfig, ServiceName, TimeoutConfig, UpstreamProtocol,
+};
 use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 use galax_router::{RouteEntry, RouteRegistry};
 
@@ -71,16 +73,100 @@ pub struct CompiledLbBinding {
 
 /// 编译期固化的路由运行期执行快照：聚合预分桶插件流水线、预计算 Peer 策略、
 /// 可选预绑定负载均衡器句柄、预解析直连目标、路由指标标签与惰性指标缓存。
+/// 单个路由的编译期执行载荷（仅含路由自身属性，与服务级策略和 LB 实例解耦）。
+///
+/// 通过将 `peer_policy` 与 `lb` 移出路由树、放入按服务索引的 [`ServiceRuntimePolicy`]，
+/// 修改服务超时或全局超时不再触发十万/百万级显式路由重编译，同时缩减单条路由常驻内存。
 #[derive(Clone)]
 pub struct CompiledRoute {
     /// 编译期确定的协议执行器。数据面不再读取路由目标做运行时协议判定。
     pub executor: RouteExecutor,
     pub plugins: PluginChain,
-    pub peer_policy: PrecomputedPeerPolicy,
-    pub lb: Option<CompiledLbBinding>,
     pub route_label: Arc<str>,
     pub direct_target: Option<CompiledDirectTarget>,
     pub metrics: crate::metrics::RouteMetricCache,
+}
+
+/// 单个服务在当前运行代际的编译期运行时策略（LB 绑定、服务超时与三协议预计算策略）。
+///
+/// 与 [`RouteRegistry<CompiledRoute>`] 正交存储，使服务超时、LB 策略或全局超时变更
+/// 可在亚毫秒内完成快照切换，无需克隆或重建显式路由注册表。
+#[derive(Clone)]
+pub(crate) struct ServiceRuntimePolicy {
+    pub(crate) lb: CompiledLbBinding,
+    pub(crate) timeout: Option<TimeoutConfig>,
+    pub(crate) http_peer_policy: PrecomputedPeerPolicy,
+    pub(crate) h2_peer_policy: PrecomputedPeerPolicy,
+    pub(crate) ws_peer_policy: PrecomputedPeerPolicy,
+}
+
+impl ServiceRuntimePolicy {
+    /// 按协议和 WebSocket 标识返回零拷贝的预计算 Peer 策略引用。
+    #[inline]
+    pub(crate) fn peer_policy_for(
+        &self,
+        protocol: UpstreamProtocol,
+        is_ws: bool,
+    ) -> &PrecomputedPeerPolicy {
+        if is_ws {
+            &self.ws_peer_policy
+        } else if protocol == UpstreamProtocol::Http2 {
+            &self.h2_peer_policy
+        } else {
+            &self.http_peer_policy
+        }
+    }
+}
+
+/// 全局超时基线下预计算的三协议默认 Peer 策略，供直连路由与未配置超时覆盖的服务零计算复用。
+#[derive(Clone)]
+pub(crate) struct DefaultPeerPolicies {
+    pub(crate) http: PrecomputedPeerPolicy,
+    pub(crate) h2: PrecomputedPeerPolicy,
+    pub(crate) ws: PrecomputedPeerPolicy,
+}
+
+impl DefaultPeerPolicies {
+    pub(crate) fn from_global(global: &GlobalTimeouts) -> Self {
+        Self {
+            http: PrecomputedPeerPolicy::from_parts(
+                UpstreamProtocol::Http,
+                None,
+                None,
+                false,
+                global,
+            ),
+            h2: PrecomputedPeerPolicy::from_parts(
+                UpstreamProtocol::Http2,
+                None,
+                None,
+                false,
+                global,
+            ),
+            ws: PrecomputedPeerPolicy::from_parts(
+                UpstreamProtocol::WebSocket,
+                None,
+                None,
+                true,
+                global,
+            ),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn for_protocol(
+        &self,
+        protocol: UpstreamProtocol,
+        is_ws: bool,
+    ) -> &PrecomputedPeerPolicy {
+        if is_ws {
+            &self.ws
+        } else if protocol == UpstreamProtocol::Http2 {
+            &self.h2
+        } else {
+            &self.http
+        }
+    }
 }
 
 /// 路由编译期生成的协议执行计划。
@@ -180,6 +266,10 @@ pub(crate) struct GatewayGeneration {
     pub(crate) route_registry: Arc<RouteRegistry<CompiledRoute>>,
     /// 自动发现衍生的兜底路由（service_name -> 编译期路由条目），与显式路由树分离，服务上下线不触发主路由树重建
     pub(crate) dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
+    /// 按服务名索引的编译期运行时策略（LB 绑定与三协议预计算超时），与路由树正交解耦
+    pub(crate) service_policies: Arc<HashMap<String, ServiceRuntimePolicy>>,
+    /// 全局默认三协议 Peer 策略快照
+    pub(crate) default_peer_policies: DefaultPeerPolicies,
     /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
     pub(crate) global_plugin_chain: PluginChain,
     pub(crate) tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,

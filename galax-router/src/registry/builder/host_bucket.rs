@@ -7,12 +7,80 @@ use super::super::RouteEntry;
 use super::super::fallback::{
     FallbackEntry, RouteChain, catch_all_bare_prefix, extract_static_first_segment,
 };
-use super::HostBucket;
+use super::{BucketShardKey, HostBucket, LeafBucket, PathEntriesMap};
 
-/// 构建单个 `HostBucket<T>`（独立的 `MatchitRouter` 与按 `min_order` 升序排列的 `fallbacks`）。
-pub(super) fn build_host_bucket<T>(
-    path_to_routes: HashMap<String, Vec<Arc<RouteEntry<T>>>>,
-) -> HostBucket<T> {
+const SEG1_SHARDS: u16 = 256;
+const SEG2_SHARDS: u16 = 1024;
+
+#[inline]
+fn fnv1a_segment(acc: u64, seg: &str) -> u64 {
+    let mut hash = acc;
+    for byte in seg.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// 判断路径段是否为字面静态段（不包含参数花括号或通配星号）。
+#[inline]
+fn is_static_segment(seg: &str) -> bool {
+    !seg.contains('{') && !seg.contains('*')
+}
+
+/// 从已格式化的路由路径或请求路径中计算前两段静态前缀分片键。
+///
+/// 当 `literal_request` 为 `true` 时将所有非空段视为字面量（请求匹配路径）；
+/// 为 `false` 时遇到参数 `{...}` 或 `*` 即终止静态前缀提取（路由模式路径）。
+#[inline]
+pub(crate) fn shard_key_for_segments(path: &str, literal_request: bool) -> BucketShardKey {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let Some(s1) = segs.next() else {
+        return BucketShardKey::Unprefixed;
+    };
+    if !literal_request && !is_static_segment(s1) {
+        return BucketShardKey::Unprefixed;
+    }
+    match segs.next() {
+        Some(s2) if literal_request || is_static_segment(s2) => {
+            let h = fnv1a_segment(fnv1a_segment(0xcbf29ce484222325, s1) ^ 0xff, s2);
+            BucketShardKey::Prefix2((h as u16) % SEG2_SHARDS)
+        }
+        _ => {
+            let h = fnv1a_segment(0xcbf29ce484222325, s1);
+            BucketShardKey::Prefix1((h as u16) % SEG1_SHARDS)
+        }
+    }
+}
+
+/// 在请求路径存在 2 段静态前缀时返回可能命中它的各级分片键（高特异 -> 低特异顺序）。
+#[inline]
+pub(crate) fn request_lookup_shards(path: &str) -> [Option<BucketShardKey>; 3] {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    match (segs.next(), segs.next()) {
+        (Some(s1), Some(s2)) => {
+            let h1 = fnv1a_segment(0xcbf29ce484222325, s1);
+            let h2 = fnv1a_segment(h1 ^ 0xff, s2);
+            [
+                Some(BucketShardKey::Prefix2((h2 as u16) % SEG2_SHARDS)),
+                Some(BucketShardKey::Prefix1((h1 as u16) % SEG1_SHARDS)),
+                Some(BucketShardKey::Unprefixed),
+            ]
+        }
+        (Some(s1), None) => {
+            let h1 = fnv1a_segment(0xcbf29ce484222325, s1);
+            [
+                Some(BucketShardKey::Prefix1((h1 as u16) % SEG1_SHARDS)),
+                Some(BucketShardKey::Unprefixed),
+                None,
+            ]
+        }
+        _ => [Some(BucketShardKey::Unprefixed), None, None],
+    }
+}
+
+/// 构建单个分片叶子桶 [`LeafBucket<T>`]（独立 `MatchitRouter` 与 `fallbacks`）。
+pub(super) fn build_leaf_bucket<T>(path_to_routes: PathEntriesMap<T>) -> LeafBucket<T> {
     let mut router = MatchitRouter::new();
     let mut fallbacks: Vec<FallbackEntry<T>> = Vec::new();
     let mut sorted_paths: Vec<(&String, &Vec<Arc<RouteEntry<T>>>)> =
@@ -81,10 +149,61 @@ pub(super) fn build_host_bucket<T>(
             .unwrap_or(i32::MAX)
     });
 
-    HostBucket {
+    LeafBucket {
         router,
         fallbacks,
         min_order,
         path_entries: Arc::new(path_to_routes),
+    }
+}
+
+/// 将单域 `HostBucket` 的全量路径映射按静态前两段切分为多个 `LeafBucket<T>`。
+pub(super) fn build_host_bucket<T>(path_to_routes: PathEntriesMap<T>) -> HostBucket<T> {
+    let mut unprefixed_map: PathEntriesMap<T> = HashMap::new();
+    let mut seg1_maps: HashMap<u16, PathEntriesMap<T>> = HashMap::new();
+    let mut seg2_maps: HashMap<u16, PathEntriesMap<T>> = HashMap::new();
+
+    for (path, routes) in path_to_routes {
+        match shard_key_for_segments(&path, false) {
+            BucketShardKey::Unprefixed => {
+                unprefixed_map.insert(path, routes);
+            }
+            BucketShardKey::Prefix1(idx) => {
+                seg1_maps.entry(idx).or_default().insert(path, routes);
+            }
+            BucketShardKey::Prefix2(idx) => {
+                seg2_maps.entry(idx).or_default().insert(path, routes);
+            }
+        }
+    }
+
+    let mut min_order = i32::MAX;
+    let unprefixed = (!unprefixed_map.is_empty()).then(|| {
+        let leaf = Arc::new(build_leaf_bucket(unprefixed_map));
+        min_order = min_order.min(leaf.min_order);
+        leaf
+    });
+    let seg1_shards = seg1_maps
+        .into_iter()
+        .map(|(k, map)| {
+            let leaf = Arc::new(build_leaf_bucket(map));
+            min_order = min_order.min(leaf.min_order);
+            (k, leaf)
+        })
+        .collect();
+    let seg2_shards = seg2_maps
+        .into_iter()
+        .map(|(k, map)| {
+            let leaf = Arc::new(build_leaf_bucket(map));
+            min_order = min_order.min(leaf.min_order);
+            (k, leaf)
+        })
+        .collect();
+
+    HostBucket {
+        unprefixed,
+        seg1_shards,
+        seg2_shards,
+        min_order,
     }
 }

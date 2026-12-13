@@ -1,8 +1,6 @@
-use std::collections::BTreeMap;
 use std::time::Duration;
 
-use galax_model::{ServiceConfig, TimeoutConfig, UpstreamProtocol};
-use galax_router::{Route, UpstreamTarget};
+use galax_model::{TimeoutConfig, UpstreamProtocol};
 use pingora::protocols::TcpKeepalive;
 use pingora::protocols::tls::ALPN;
 use pingora::upstreams::peer::HttpPeer;
@@ -22,27 +20,14 @@ pub struct PrecomputedPeerPolicy {
 }
 
 impl PrecomputedPeerPolicy {
-    /// 根据路由定义、服务级配置与全局超时基线在控制面预计算 Peer 策略。
-    pub(crate) fn from_route(
-        route: &Route,
-        services: &BTreeMap<String, ServiceConfig>,
+    /// 根据协议类型、路由/服务超时与全局超时基线预计算 Peer 策略。
+    pub(crate) fn from_parts(
+        protocol: UpstreamProtocol,
+        route_timeout: Option<&TimeoutConfig>,
+        service_timeout: Option<&TimeoutConfig>,
+        is_ws: bool,
         global: &GlobalTimeouts,
     ) -> Self {
-        let (protocol, service_timeout) = match &route.target {
-            UpstreamTarget::LoadBalance {
-                service_name,
-                protocol,
-                ..
-            } => (
-                *protocol,
-                services.get(service_name).and_then(|s| s.timeout.as_ref()),
-            ),
-            UpstreamTarget::Direct { protocol, .. } => (*protocol, None),
-            UpstreamTarget::Mcp => (UpstreamProtocol::Http, None),
-        };
-        let route_timeout = route.timeout.as_ref();
-        let is_ws = route.target.is_ws();
-
         Self {
             alpn: (protocol == UpstreamProtocol::Http2).then_some(ALPN::H2),
             connection_timeout: resolve_connect_timeout(
