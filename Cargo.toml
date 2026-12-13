@@ -36,7 +36,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-log = "0.2"
 tracing-appender = "0.2"
 anyhow = "1.0"
-arc-swap = "1.7"
+arc-swap = "1.9"
 dashmap = "6"
 parking_lot = "0.12"
 matchit = "0.9.2"
@@ -85,7 +85,7 @@ mini-moka = "0.10"
 thiserror = "2"
 tokio-util = "0.7"
 proptest = "1"
-criterion = { version = "0.7", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 
 [profile.release]
