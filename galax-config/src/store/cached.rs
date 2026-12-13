@@ -190,23 +190,31 @@ impl CachedConfigStore {
                         {
                             continue;
                         }
-                        pending_reload = Some(PendingReload {
-                            revision: Some(revision),
-                        });
-                        match store.reload_pending(Some(revision)).await {
-                            Ok(()) => {
-                                pending_reload = None;
-                                retry_delay = Duration::from_secs(1);
-                            }
-                            Err(e) => {
-                                store.metrics.record_failure();
-                                retry_delay = next_retry_delay(Duration::from_secs(1));
-                                log::warn!(
-                                    "配置后端外部变更重载失败，保留当前权威快照并进入重试 [revision={}, next_retry={}s]: {:?}",
-                                    revision,
-                                    retry_delay.as_secs(),
-                                    e
-                                );
+                        if store.backend.notification_carries_snapshot() {
+                            store
+                                .commit_external_snapshot(revision, notification.config)
+                                .await;
+                            pending_reload = None;
+                            retry_delay = Duration::from_secs(1);
+                        } else {
+                            pending_reload = Some(PendingReload {
+                                revision: Some(revision),
+                            });
+                            match store.reload_pending(Some(revision)).await {
+                                Ok(()) => {
+                                    pending_reload = None;
+                                    retry_delay = Duration::from_secs(1);
+                                }
+                                Err(e) => {
+                                    store.metrics.record_failure();
+                                    retry_delay = next_retry_delay(Duration::from_secs(1));
+                                    log::warn!(
+                                        "配置后端外部变更重载失败，保留当前权威快照并进入重试 [revision={}, next_retry={}s]: {:?}",
+                                        revision,
+                                        retry_delay.as_secs(),
+                                        e
+                                    );
+                                }
                             }
                         }
                     }
@@ -238,7 +246,21 @@ impl CachedConfigStore {
         *self.listener_task.lock() = Some(handle);
     }
 
-    /// 重载尚未提交的外部变更；只有成功安装快照后才推进后端修订号。
+    /// 直接提交后端通知已携带的完整快照，消除重复读盘/查库/RPC 与二次解析。
+    async fn commit_external_snapshot(&self, revision: u64, config: Arc<DynamicConfig>) {
+        let notif = {
+            let _commit_guard = self.commit_lock.lock().await;
+            self.install_locked(config)
+        };
+        if let Some(notif) = notif {
+            let _ = self.event_tx.send(notif);
+        }
+        self.last_backend_revision
+            .store(revision, Ordering::Release);
+        self.metrics.record_success();
+    }
+
+    /// 重载尚未提交的外部变更（仅用于 Lagged 恢复或失败重试）；只有成功安装快照后才推进后端修订号。
     async fn reload_pending(&self, revision: Option<u64>) -> ConfigStoreResult<()> {
         match revision {
             Some(revision) => {

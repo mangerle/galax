@@ -22,7 +22,6 @@ use sqlx::MySqlPool;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 use crate::store::{
     ChangeMask, ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, DiscoveryDiff,
@@ -59,16 +58,7 @@ where
         })?
 }
 
-/// 脱敏 `mysql://user:password@host:port/db` 中的密码字段，防凭据进日志。
-pub fn mask_mysql_url(raw: &str) -> String {
-    let Ok(mut u) = Url::parse(raw) else {
-        return "<invalid mysql url>".to_string();
-    };
-    if u.password().is_some() {
-        let _ = u.set_password(Some("******"));
-    }
-    u.to_string()
-}
+pub use galax_model::secret::mask_mysql_url;
 
 /// 校验并解析 `mysql://` 连接串。
 fn parse_mysql_url(raw: &str) -> Result<MySqlConnectOptions> {
@@ -346,7 +336,11 @@ impl ConfigStore for MysqlConfigStore {
         .map_err(|error| StoreError::from_anyhow("锁定并读取 MySQL 配置快照", error))?;
 
         let mut config = match row {
-            Some((_, raw)) => decode_snapshot(&raw)
+            Some((_, raw)) => tokio::task::spawn_blocking(move || decode_snapshot(&raw))
+                .await
+                .map_err(|error| {
+                    StoreError::from_anyhow("解析 MySQL 配置快照任务 join 失败", error.into())
+                })?
                 .map_err(|error| StoreError::from_anyhow("解析 MySQL 配置快照", error))?,
             None => DynamicConfig::default(),
         };
@@ -355,8 +349,15 @@ impl ConfigStore for MysqlConfigStore {
         modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 MySQL 配置", error))?;
         crate::store::validate_dynamic_config(&mut config)?;
 
-        let json = serde_json::to_string(&config)
-            .map_err(|error| StoreError::from_anyhow("序列化 MySQL 配置快照 JSON", error.into()))?;
+        let (config, json) = tokio::task::spawn_blocking(move || {
+            let json = serde_json::to_string(&config).context("序列化 MySQL 配置快照 JSON")?;
+            Ok::<_, anyhow::Error>((config, json))
+        })
+        .await
+        .map_err(|error| {
+            StoreError::from_anyhow("序列化 MySQL 配置快照任务 join 失败", error.into())
+        })?
+        .map_err(|error| StoreError::from_anyhow("序列化 MySQL 配置快照 JSON", error))?;
         *self.initial_cache.lock() = None;
 
         with_query_timeout("写回 MySQL 配置快照并提交", async {
@@ -385,5 +386,12 @@ impl ConfigStore for MysqlConfigStore {
 
     fn shutdown(&self) {
         self.shutdown_token.cancel();
+        if let Some(handle) = self.poller_task.lock().take() {
+            handle.abort();
+        }
+    }
+
+    fn notification_carries_snapshot(&self) -> bool {
+        true
     }
 }

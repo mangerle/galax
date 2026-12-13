@@ -57,6 +57,34 @@ impl From<&str> for SecretString {
     }
 }
 
+/// 脱敏 `mysql://user:password@host:port/db` 连接串中的密码字段，防止凭据进入日志。
+///
+/// 使用纯字符串扫描实现，保持 `galax-model` 不引入额外 URL 解析依赖。
+pub fn mask_mysql_url(raw: &str) -> String {
+    let Some(scheme_end) = raw.find("://") else {
+        return "<invalid mysql url>".to_string();
+    };
+    let scheme = &raw[..scheme_end];
+    if scheme.is_empty() {
+        return "<invalid mysql url>".to_string();
+    }
+    let after_scheme = &raw[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return raw.to_string();
+    };
+    let userinfo = &authority[..at_pos];
+    let Some(colon_pos) = userinfo.find(':') else {
+        return raw.to_string();
+    };
+    let user = &userinfo[..colon_pos];
+    let rest = &after_scheme[at_pos..];
+    format!("{scheme}://{user}:******{rest}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,5 +101,18 @@ mod tests {
         let secret: SecretString = serde_json::from_str("\"value\"").expect("反序列化");
         assert_eq!(secret.expose_secret(), "value");
         assert_eq!(serde_json::to_string(&secret).expect("序列化"), "\"value\"");
+    }
+
+    #[test]
+    fn mask_mysql_url_hides_password_only() {
+        assert_eq!(
+            mask_mysql_url("mysql://root:s3cr3t@127.0.0.1:3306/galax"),
+            "mysql://root:******@127.0.0.1:3306/galax"
+        );
+        assert_eq!(
+            mask_mysql_url("mysql://root@127.0.0.1:3306/galax"),
+            "mysql://root@127.0.0.1:3306/galax"
+        );
+        assert_eq!(mask_mysql_url("not-a-url"), "<invalid mysql url>");
     }
 }

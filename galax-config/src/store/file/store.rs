@@ -191,4 +191,8 @@ impl ConfigStore for FileConfigStore {
             handle.abort();
         }
     }
+
+    fn notification_carries_snapshot(&self) -> bool {
+        true
+    }
 }

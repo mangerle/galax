@@ -7,7 +7,7 @@ pub struct ServiceConfigPayload {
     pub lb_policy: LbPolicy,
     pub protocol: Option<String>,
     pub tls: Option<bool>,
-    pub health_check: Option<galax_config::dynamic::HealthCheckConfig>,
+    pub health_check: Option<galax_model::HealthCheckConfig>,
     pub timeout: Option<TimeoutConfig>,
 }
 

@@ -403,6 +403,10 @@ impl ConfigStore for NacosConfigStore {
         self.shutdown_token.cancel();
     }
 
+    fn notification_carries_snapshot(&self) -> bool {
+        true
+    }
+
     // CRUD 方法无需覆盖:默认实现全部委托 modify_all,
     // 在本地写锁保护下天然具备 read-modify-publish 原子性。
 }

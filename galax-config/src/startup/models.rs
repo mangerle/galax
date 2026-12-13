@@ -38,7 +38,7 @@ impl std::fmt::Debug for DynamicConfigSpec {
             Self::File { path } => f.debug_struct("File").field("path", path).finish(),
             Self::Mysql { url } => f
                 .debug_struct("Mysql")
-                .field("url", &crate::store::mysql::mask_mysql_url(url))
+                .field("url", &galax_model::secret::mask_mysql_url(url))
                 .finish(),
             Self::Nacos {
                 server_addr,
