@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use galax_model::ServiceInstance;
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -209,9 +210,33 @@ pub struct PluginCtx {
     current_slot: usize,
     /// 按插件实例槽位隔离的请求级私有状态（O(1) 存取，小对象内联存储消除每请求 Box 分配）
     slot_states: Vec<Option<SlotEntry>>,
+    /// 请求体共享已解析 JSON DOM 缓存（由先序校验/解析插件写入，后序转换插件零重复解析直接复用）
+    cached_request_json: Option<(Bytes, serde_json::Value)>,
 }
 
 impl PluginCtx {
+    /// 缓存当前请求体对应的已解析 JSON DOM，供同一请求后续插件免重复反序列化直接复用。
+    ///
+    /// 通过同时持有原始 `Bytes` 句柄保证底层内存指针在请求期间不被Allocator复用；
+    /// 后续插件只需 O(1) 比对指针与长度即可确认 `*body` 未被上游其他插件篡改。
+    #[inline]
+    pub fn set_cached_request_json(&mut self, raw: Bytes, value: serde_json::Value) {
+        self.cached_request_json = Some((raw, value));
+    }
+
+    /// 若缓存命中且原始字节切片未发生变化，则取出请求体 JSON DOM 所有权，避免后续原地修改前整树克隆。
+    #[inline]
+    pub fn take_cached_request_json_if_matches(
+        &mut self,
+        body: &Bytes,
+    ) -> Option<serde_json::Value> {
+        let (cached_bytes, _) = self.cached_request_json.as_ref()?;
+        if cached_bytes.as_ptr() == body.as_ptr() && cached_bytes.len() == body.len() {
+            self.cached_request_json.take().map(|(_, val)| val)
+        } else {
+            None
+        }
+    }
     /// 切换当前活跃的插件槽位索引（由核心引擎在调用插件钩子前设置）。
     #[inline]
     pub fn set_active_slot(&mut self, slot: usize) {

@@ -16,6 +16,8 @@ use std::sync::Arc;
 const MAX_DECODE_ROUNDS: usize = 3;
 /// 拦截日志回显片段的最大字节长度，防止超长载荷打爆日志存储。
 const MAX_LOG_SNIPPET_BYTES: usize = 128;
+/// 请求体大于该阈值时将多轮 URL 解码与 RegexSet 扫描卸载到 `spawn_blocking`，避免阻塞 Tokio Worker。
+const WAF_BODY_OFFLOAD_THRESHOLD: usize = 8 * 1024;
 
 /// 判断请求头名称是否属于认证/会话敏感头，命中时禁止在拦截日志中明文输出头值。
 fn is_sensitive_header(name: &str) -> bool {
@@ -142,62 +144,23 @@ struct WafBodyState {
     collector: BodyBufferCollector,
 }
 
-/// WafLite 插件：扫描常见 Web 攻击向量，拦截 SQL 注入、XSS、路径穿越等。
-pub struct WafLitePlugin {
+struct CompiledWafRules {
     rules: Vec<WafRule>,
     regex_set: RegexSet,
-    mode: WafMode,
-    reject_status: u16,
-    inspect_body: bool,
-    body_limit: usize,
-    body_budget: BodyBudgetCell,
 }
 
-impl WafLitePlugin {
-    pub fn new(config: WafLiteConfig) -> anyhow::Result<Self> {
-        if !(200..=599).contains(&config.reject_status) {
-            anyhow::bail!(
-                "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
-                config.reject_status
-            );
-        }
-
-        if config.body_limit == 0 {
-            anyhow::bail!("body_limit 不能为 0");
-        }
-
-        let patterns: Vec<&str> = config.rules.iter().map(|r| r.pattern()).collect();
-        let regex_set = RegexSet::new(&patterns)
-            .map_err(|e| anyhow::anyhow!("编译 WAF 正则规则集失败: {:?}", e))?;
-
-        Ok(Self {
-            rules: config.rules,
-            regex_set,
-            mode: config.mode,
-            reject_status: config.reject_status,
-            inspect_body: config.inspect_body,
-            body_limit: config.body_limit,
-            body_budget: BodyBudgetCell::default(),
-        })
-    }
-
-    /// 检查字符串是否匹配任意规则，若匹配返回第一个命中的规则
+impl CompiledWafRules {
     fn inspect_text(&self, text: &str) -> Option<WafRule> {
         if text.is_empty() {
             return None;
         }
         let matches = self.regex_set.matches(text);
-        if let Some(idx) = matches.into_iter().next() {
-            self.rules.get(idx).copied()
-        } else {
-            None
-        }
+        matches
+            .into_iter()
+            .next()
+            .and_then(|idx| self.rules.get(idx).copied())
     }
 
-    /// 对输入文本执行多轮 URL 解码规范化检测。
-    ///
-    /// 路径与 Header 只处理 `%XX`，保留字面 `+`，避免 Base64/Cookie 等常见值触发
-    /// 无意义的整串分配与正则扫描；query/body 按 form 编码同时处理 `+`。
     fn inspect_normalized_with_mode(&self, text: &str, mode: DecodeMode) -> Option<WafRule> {
         if let Some(rule) = self.inspect_text(text) {
             return Some(rule);
@@ -225,10 +188,85 @@ impl WafLitePlugin {
         }
         None
     }
+}
+
+/// WafLite 插件：扫描常见 Web 攻击向量，拦截 SQL 注入、XSS、路径穿越等。
+pub struct WafLitePlugin {
+    compiled: Arc<CompiledWafRules>,
+    mode: WafMode,
+    reject_status: u16,
+    inspect_body: bool,
+    body_limit: usize,
+    body_budget: BodyBudgetCell,
+}
+
+impl WafLitePlugin {
+    pub fn new(config: WafLiteConfig) -> anyhow::Result<Self> {
+        if !(200..=599).contains(&config.reject_status) {
+            anyhow::bail!(
+                "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
+                config.reject_status
+            );
+        }
+
+        if config.body_limit == 0 {
+            anyhow::bail!("body_limit 不能为 0");
+        }
+
+        let patterns: Vec<&str> = config.rules.iter().map(|r| r.pattern()).collect();
+        let regex_set = RegexSet::new(&patterns)
+            .map_err(|e| anyhow::anyhow!("编译 WAF 正则规则集失败: {:?}", e))?;
+
+        Ok(Self {
+            compiled: Arc::new(CompiledWafRules {
+                rules: config.rules,
+                regex_set,
+            }),
+            mode: config.mode,
+            reject_status: config.reject_status,
+            inspect_body: config.inspect_body,
+            body_limit: config.body_limit,
+            body_budget: BodyBudgetCell::default(),
+        })
+    }
+
+    fn inspect_normalized_with_mode(&self, text: &str, mode: DecodeMode) -> Option<WafRule> {
+        self.compiled.inspect_normalized_with_mode(text, mode)
+    }
+
+    #[cfg(test)]
+    fn inspect_text(&self, text: &str) -> Option<WafRule> {
+        self.compiled.inspect_text(text)
+    }
 
     #[cfg(test)]
     fn inspect_normalized(&self, text: &str) -> Option<WafRule> {
         self.inspect_normalized_with_mode(text, DecodeMode::FormEncoded)
+    }
+
+    fn apply_body_inspection_result(
+        full_bytes: Bytes,
+        hit_rule: Option<WafRule>,
+        mode: WafMode,
+        reject_status: u16,
+        body: &mut Option<Bytes>,
+    ) -> PluginAction {
+        if let Some(rule) = hit_rule {
+            log::warn!(
+                "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
+                rule.name(),
+                mode
+            );
+            if mode == WafMode::Block {
+                return PluginAction::reject(
+                    reject_status,
+                    "WAF_BLOCKED",
+                    &format!("请求体包含恶意内容被 Web 防火墙拦截: 命中 {}", rule.name()),
+                );
+            }
+        }
+        *body = Some(full_bytes);
+        PluginAction::Continue
     }
 
     /// 核心分块过滤与安全扫描逻辑（解耦 Session 依赖便于测试与复用）
@@ -250,26 +288,20 @@ impl WafLitePlugin {
             crate::BodyCollectStep::ShortCircuit(action) => return Ok(action),
             crate::BodyCollectStep::Completed(bytes) => bytes,
         };
-        if !full_bytes.is_empty() {
-            let text = String::from_utf8_lossy(&full_bytes);
-            if let Some(rule) = self.inspect_normalized_with_mode(&text, DecodeMode::FormEncoded) {
-                log::warn!(
-                    "WafLite 触发规则 [{}] 于请求体数据, mode={:?}",
-                    rule.name(),
-                    self.mode
-                );
-                if self.mode == WafMode::Block {
-                    return Ok(PluginAction::reject(
-                        self.reject_status,
-                        "WAF_BLOCKED",
-                        &format!("请求体包含恶意内容被 Web 防火墙拦截: 命中 {}", rule.name()),
-                    ));
-                }
-            }
-            // 检查通过，将收集到的完整请求体一次性放行发往上游
-            *body = Some(full_bytes);
+        if full_bytes.is_empty() {
+            return Ok(PluginAction::Continue);
         }
-        Ok(PluginAction::Continue)
+        let text = String::from_utf8_lossy(&full_bytes);
+        let hit_rule = self
+            .compiled
+            .inspect_normalized_with_mode(&text, DecodeMode::FormEncoded);
+        Ok(Self::apply_body_inspection_result(
+            full_bytes,
+            hit_rule,
+            self.mode,
+            self.reject_status,
+            body,
+        ))
     }
 }
 impl GatewayPlugin for WafLitePlugin {
@@ -401,10 +433,66 @@ impl GatewayPlugin for WafLitePlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready(
-            self.process_body_chunk(body, end_of_stream, ctx)
-                .map_err(crate::PluginError::from),
-        )
+        let full_bytes = {
+            let Some(state) = ctx.get_state_mut::<WafBodyState>() else {
+                return HookOutput::Ready(Ok(PluginAction::Continue));
+            };
+            match state
+                .collector
+                .drive_or_reject("WafLite", body, end_of_stream)
+            {
+                crate::BodyCollectStep::Buffering => {
+                    return HookOutput::Ready(Ok(PluginAction::Continue));
+                }
+                crate::BodyCollectStep::ShortCircuit(action) => {
+                    return HookOutput::Ready(Ok(action));
+                }
+                crate::BodyCollectStep::Completed(bytes) => bytes,
+            }
+        };
+        if full_bytes.is_empty() {
+            return HookOutput::Ready(Ok(PluginAction::Continue));
+        }
+
+        if full_bytes.len() > WAF_BODY_OFFLOAD_THRESHOLD {
+            let compiled = Arc::clone(&self.compiled);
+            let mode = self.mode;
+            let reject_status = self.reject_status;
+            return HookOutput::pending(async move {
+                let bytes_for_scan = full_bytes.clone();
+                let hit_rule = tokio::task::spawn_blocking(move || {
+                    let text = String::from_utf8_lossy(&bytes_for_scan);
+                    compiled.inspect_normalized_with_mode(&text, DecodeMode::FormEncoded)
+                })
+                .await
+                .map_err(|error| {
+                    crate::PluginError::from_anyhow(
+                        "WafLite",
+                        "等待 WAF 请求体检测任务",
+                        anyhow::Error::new(error),
+                    )
+                })?;
+                Ok(Self::apply_body_inspection_result(
+                    full_bytes,
+                    hit_rule,
+                    mode,
+                    reject_status,
+                    body,
+                ))
+            });
+        }
+
+        let text = String::from_utf8_lossy(&full_bytes);
+        let hit_rule = self
+            .compiled
+            .inspect_normalized_with_mode(&text, DecodeMode::FormEncoded);
+        HookOutput::Ready(Ok(Self::apply_body_inspection_result(
+            full_bytes,
+            hit_rule,
+            self.mode,
+            self.reject_status,
+            body,
+        )))
     }
 }
 

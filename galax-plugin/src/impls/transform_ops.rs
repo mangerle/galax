@@ -102,20 +102,32 @@ pub fn set_json_path<S: AsRef<str>>(
 
         if is_last {
             if let Some(obj) = current.as_object_mut() {
-                obj.insert(seg.to_string(), value);
+                if let Some(slot) = obj.get_mut(seg) {
+                    *slot = value;
+                } else {
+                    obj.insert(seg.to_string(), value);
+                }
             }
             return;
         }
 
-        // 确保下一层是 Object
-        let obj = current.as_object_mut().unwrap();
-        if !obj.contains_key(seg) || !obj.get(seg).unwrap().is_object() {
+        // 确保下一层是 Object，已存在合法 Object 时零键名分配直接进入下一层
+        let Some(obj) = current.as_object_mut() else {
+            return;
+        };
+        if !obj.contains_key(seg) {
             obj.insert(
                 seg.to_string(),
                 serde_json::Value::Object(serde_json::Map::new()),
             );
         }
-        current = obj.get_mut(seg).unwrap();
+        let Some(next) = obj.get_mut(seg) else {
+            return;
+        };
+        if !next.is_object() {
+            *next = serde_json::Value::Object(serde_json::Map::new());
+        }
+        current = next;
     }
 }
 
@@ -168,7 +180,8 @@ pub fn apply_compiled_transforms(root: &mut serde_json::Value, operations: &[Com
     }
 }
 
-/// 执行单次转换操作
+/// 执行单次未预编译转换操作（仅限单元测试复用）。
+#[cfg(test)]
 pub fn apply_transform_op(root: &mut serde_json::Value, op: &TransformOp) {
     match op {
         TransformOp::Set { path, value } => {
@@ -189,7 +202,8 @@ pub fn apply_transform_op(root: &mut serde_json::Value, op: &TransformOp) {
     }
 }
 
-/// 批量按顺序执行所有转换操作
+/// 批量按顺序执行未预编译转换操作（仅限单元测试复用）。
+#[cfg(test)]
 pub fn apply_all_transforms(root: &mut serde_json::Value, operations: &[TransformOp]) {
     for op in operations {
         apply_transform_op(root, op);

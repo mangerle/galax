@@ -1,5 +1,9 @@
 use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
+use crate::impls::body_pipeline::{
+    JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_json_body_chunk,
+    prepare_json_body_collector,
+};
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginError, PluginPhases,
@@ -61,18 +65,18 @@ pub struct RequestValidatorPlugin {
 }
 
 impl RequestValidatorPlugin {
-    /// 纯内存执行 JSON 解析与单次 Schema 校验，消除错误分支重复校验两遍的开销。
+    /// 纯内存执行 JSON 解析与单次 Schema 校验，通过时返回已解析 DOM 供后续转换插件复用。
     fn validate_json_payload(
         validator: &Validator,
         full_bytes: &[u8],
         reject_status: u16,
         verbose_error: bool,
-    ) -> Option<PluginAction> {
+    ) -> Result<serde_json::Value, PluginAction> {
         let json_value: serde_json::Value = match serde_json::from_slice(full_bytes) {
             Ok(v) => v,
             Err(e) => {
                 log::warn!("RequestValidator: 请求体不是合法的 JSON: {:?}", e);
-                return Some(PluginAction::reject(
+                return Err(PluginAction::reject(
                     reject_status,
                     "INVALID_JSON",
                     "请求体不是合法的 JSON 格式",
@@ -106,7 +110,7 @@ impl RequestValidatorPlugin {
                     r#"{"error":"SCHEMA_VALIDATION_FAILED","message":"Schema validation failed"}"#
                         .to_string()
                 });
-                return Some(PluginAction::ShortCircuit {
+                return Err(PluginAction::ShortCircuit {
                     status: reject_status,
                     body: Bytes::from(body_str),
                     headers: None,
@@ -115,14 +119,14 @@ impl RequestValidatorPlugin {
             }
         } else if !validator.is_valid(&json_value) {
             log::warn!("RequestValidator: 请求体 JSON Schema 校验失败");
-            return Some(PluginAction::reject(
+            return Err(PluginAction::reject(
                 reject_status,
                 "SCHEMA_VALIDATION_FAILED",
                 "请求体未能通过 JSON Schema 规范校验",
             ));
         }
 
-        None
+        Ok(json_value)
     }
 
     /// 校验配置并编译 JSON Schema（供构建与控制台预检共用）。
@@ -182,34 +186,25 @@ impl GatewayPlugin for RequestValidatorPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            let req_header = session.req_header();
-
-            if crate::is_no_body_method(&req_header.method)
-                || !crate::is_json_content_type(&req_header.headers)
-            {
-                return Ok(PluginAction::Continue);
-            }
-
-            if let Some(reject) = crate::check_content_length_limit(
-                "RequestValidator",
-                &req_header.headers,
-                self.max_body_size,
+        HookOutput::Ready(Ok(
+            match prepare_json_body_collector(
+                session,
+                &self.body_budget,
+                JsonBodyPreflightOptions {
+                    plugin_name: "RequestValidator",
+                    max_body_size: self.max_body_size,
+                    skip_non_identity_encoding: false,
+                    strip_content_length: false,
+                },
             ) {
-                return Ok(reject);
-            }
-
-            // 初始化缓冲收集器
-            let state = ValidatorState {
-                collector: BodyBufferCollector::with_budget(
-                    self.max_body_size,
-                    self.body_budget.get(),
-                ),
-            };
-            ctx.set_state(state);
-
-            Ok(PluginAction::Continue)
-        })())
+                Ok(Some(collector)) => {
+                    ctx.set_state(ValidatorState { collector });
+                    PluginAction::Continue
+                }
+                Ok(None) => PluginAction::Continue,
+                Err(reject) => reject,
+            },
+        ))
     }
 
     fn request_body_filter<'a>(
@@ -219,26 +214,25 @@ impl GatewayPlugin for RequestValidatorPlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let Some(state) = ctx.get_state_mut::<ValidatorState>() else {
-            return HookOutput::Ready(Ok(PluginAction::Continue));
-        };
-
-        let full_bytes =
-            match state
-                .collector
-                .drive_or_reject("RequestValidator", body, end_of_stream)
-            {
-                crate::BodyCollectStep::Buffering => {
+        let full_bytes = {
+            let Some(state) = ctx.get_state_mut::<ValidatorState>() else {
+                return HookOutput::Ready(Ok(PluginAction::Continue));
+            };
+            match drive_json_body_chunk(
+                "RequestValidator",
+                &mut state.collector,
+                body,
+                end_of_stream,
+            ) {
+                JsonBodyChunkOutcome::Buffering | JsonBodyChunkOutcome::Empty => {
                     return HookOutput::Ready(Ok(PluginAction::Continue));
                 }
-                crate::BodyCollectStep::ShortCircuit(action) => {
+                JsonBodyChunkOutcome::ShortCircuit(action) => {
                     return HookOutput::Ready(Ok(action));
                 }
-                crate::BodyCollectStep::Completed(bytes) => bytes,
-            };
-        if full_bytes.is_empty() {
-            return HookOutput::Ready(Ok(PluginAction::Continue));
-        }
+                JsonBodyChunkOutcome::Ready(bytes) => bytes,
+            }
+        };
 
         if full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD {
             let validator = Arc::clone(&self.validator);
@@ -246,7 +240,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
             let verbose_error = self.verbose_error;
             return HookOutput::Pending(Box::pin(async move {
                 let bytes_for_task = full_bytes.clone();
-                let rejection = tokio::task::spawn_blocking(move || {
+                let validation = tokio::task::spawn_blocking(move || {
                     Self::validate_json_payload(
                         &validator,
                         &bytes_for_task,
@@ -263,21 +257,27 @@ impl GatewayPlugin for RequestValidatorPlugin {
                     )
                 })?;
 
-                if let Some(action) = rejection {
-                    return Ok(action);
+                match validation {
+                    Err(action) => return Ok(action),
+                    Ok(parsed_dom) => {
+                        ctx.set_cached_request_json(full_bytes.clone(), parsed_dom);
+                    }
                 }
                 *body = Some(full_bytes);
                 Ok(PluginAction::Continue)
             }));
         }
 
-        if let Some(action) = Self::validate_json_payload(
+        match Self::validate_json_payload(
             &self.validator,
             &full_bytes,
             self.reject_status,
             self.verbose_error,
         ) {
-            return HookOutput::Ready(Ok(action));
+            Err(action) => return HookOutput::Ready(Ok(action)),
+            Ok(parsed_dom) => {
+                ctx.set_cached_request_json(full_bytes.clone(), parsed_dom);
+            }
         }
 
         // 校验通过：一次性注入完整的请求体发往上游后端
@@ -404,18 +404,27 @@ mod tests {
         assert_eq!(action1, PluginAction::Continue);
         assert!(chunk1.is_none(), "中间块必须被扣留置 None");
 
-        // 块 2 (结束块): 校验通过，整包注入 *body
-        let mut chunk2 = Some(Bytes::from_static(b"\"bob\"}"));
+        let mut chunk2_bytes = Some(Bytes::from_static(b"\"bob\"}"));
         let action2 = plugin
-            .request_body_filter(&mut session, &mut chunk2, true, &mut ctx)
+            .request_body_filter(&mut session, &mut chunk2_bytes, true, &mut ctx)
             .resolve()
             .await
             .unwrap();
         assert_eq!(action2, PluginAction::Continue);
+        let validated = chunk2_bytes.unwrap();
         assert_eq!(
-            chunk2.unwrap().as_ref(),
+            validated.as_ref(),
             b"{\"name\":\"bob\"}",
             "校验通过后必须一次性注入完整请求体"
+        );
+        // 共享 JSON DOM 缓存生效，后续转换插件可直接零重解析复用
+        let cached = ctx.take_cached_request_json_if_matches(&validated);
+        assert_eq!(
+            cached
+                .as_ref()
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str()),
+            Some("bob")
         );
     }
 
@@ -442,7 +451,7 @@ mod tests {
             plugin.verbose_error,
         );
 
-        let Some(PluginAction::ShortCircuit { status, body, .. }) = action else {
+        let Err(PluginAction::ShortCircuit { status, body, .. }) = action else {
             panic!("应当返回 ShortCircuit 拦截动作");
         };
         assert_eq!(status, 400);

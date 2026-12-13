@@ -3,6 +3,10 @@ use super::transform_ops::{
 };
 use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
+use crate::impls::body_pipeline::{
+    JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_json_body_chunk,
+    prepare_json_body_collector,
+};
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
@@ -34,24 +38,30 @@ struct RequestTransformState {
 /// 异步卸载阈值：请求体超过 16KB 时移交 `spawn_blocking` 执行 JSON 解析与序列化
 const BLOCKING_TRANSFORM_THRESHOLD: usize = 16 * 1024;
 
-/// 同步执行请求体 JSON 解析、字段转换与重新序列化
-fn transform_json_bytes(raw: &[u8], operations: &[CompiledTransformOp]) -> Option<Vec<u8>> {
-    match serde_json::from_slice::<serde_json::Value>(raw) {
-        Ok(mut root) => {
-            apply_compiled_transforms(&mut root, operations);
-            match serde_json::to_vec(&root) {
-                Ok(new_bytes) => Some(new_bytes),
-                Err(e) => {
-                    log::warn!("RequestTransform: 重新序列化 JSON 失败: {:?}", e);
-                    None
-                }
+/// 优先复用前序插件（如 `RequestValidator`）已解析的 JSON DOM 执行转换，命中时跳过二次 `from_slice`。
+fn transform_dom_or_bytes(
+    cached_dom: Option<serde_json::Value>,
+    raw: &[u8],
+    operations: &[CompiledTransformOp],
+) -> Option<Vec<u8>> {
+    let mut root = match cached_dom {
+        Some(dom) => dom,
+        None => match serde_json::from_slice::<serde_json::Value>(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!(
+                    "RequestTransform: 解析请求体 JSON 失败, 跳过转换透传: {:?}",
+                    e
+                );
+                return None;
             }
-        }
+        },
+    };
+    apply_compiled_transforms(&mut root, operations);
+    match serde_json::to_vec(&root) {
+        Ok(new_bytes) => Some(new_bytes),
         Err(e) => {
-            log::warn!(
-                "RequestTransform: 解析请求体 JSON 失败, 跳过转换透传: {:?}",
-                e
-            );
+            log::warn!("RequestTransform: 重新序列化 JSON 失败: {:?}", e);
             None
         }
     }
@@ -102,31 +112,25 @@ impl GatewayPlugin for RequestTransformPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let req_header = session.req_header();
-        if crate::is_no_body_method(&req_header.method)
-            || crate::is_non_identity_content_encoding(&req_header.headers)
-            || !crate::is_json_content_type(&req_header.headers)
-        {
-            return HookOutput::Ready(Ok(PluginAction::Continue));
-        }
-
-        if let Some(reject) = crate::check_content_length_limit(
-            "RequestTransform",
-            &req_header.headers,
-            self.max_body_size,
-        ) {
-            return HookOutput::Ready(Ok(reject));
-        }
-
-        let req_header_mut = session.req_header_mut();
-        let _ = req_header_mut.remove_header(http::header::CONTENT_LENGTH.as_str());
-
-        let state = RequestTransformState {
-            collector: BodyBufferCollector::with_budget(self.max_body_size, self.body_budget.get()),
-        };
-        ctx.set_state(state);
-
-        HookOutput::Ready(Ok(PluginAction::Continue))
+        HookOutput::Ready(Ok(
+            match prepare_json_body_collector(
+                session,
+                &self.body_budget,
+                JsonBodyPreflightOptions {
+                    plugin_name: "RequestTransform",
+                    max_body_size: self.max_body_size,
+                    skip_non_identity_encoding: true,
+                    strip_content_length: true,
+                },
+            ) {
+                Ok(Some(collector)) => {
+                    ctx.set_state(RequestTransformState { collector });
+                    PluginAction::Continue
+                }
+                Ok(None) => PluginAction::Continue,
+                Err(reject) => reject,
+            },
+        ))
     }
 
     fn request_body_filter<'a>(
@@ -136,39 +140,40 @@ impl GatewayPlugin for RequestTransformPlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let Some(state) = ctx.get_state_mut::<RequestTransformState>() else {
-            return HookOutput::Ready(Ok(PluginAction::Continue));
-        };
-
-        let full_bytes =
-            match state
-                .collector
-                .drive_or_reject("RequestTransform", body, end_of_stream)
-            {
-                crate::BodyCollectStep::Buffering => {
+        let full_bytes = {
+            let Some(state) = ctx.get_state_mut::<RequestTransformState>() else {
+                return HookOutput::Ready(Ok(PluginAction::Continue));
+            };
+            match drive_json_body_chunk(
+                "RequestTransform",
+                &mut state.collector,
+                body,
+                end_of_stream,
+            ) {
+                JsonBodyChunkOutcome::Buffering | JsonBodyChunkOutcome::Empty => {
                     return HookOutput::Ready(Ok(PluginAction::Continue));
                 }
-                crate::BodyCollectStep::ShortCircuit(action) => {
+                JsonBodyChunkOutcome::ShortCircuit(action) => {
                     return HookOutput::Ready(Ok(action));
                 }
-                crate::BodyCollectStep::Completed(bytes) => bytes,
-            };
-        if full_bytes.is_empty() {
-            return HookOutput::Ready(Ok(PluginAction::Continue));
-        }
+                JsonBodyChunkOutcome::Ready(bytes) => bytes,
+            }
+        };
 
+        let cached_dom = ctx.take_cached_request_json_if_matches(&full_bytes);
         let orig_len = full_bytes.len();
         let ops = self.operations.clone();
         if orig_len > BLOCKING_TRANSFORM_THRESHOLD {
             return HookOutput::pending(async move {
                 let bytes_clone = full_bytes.clone();
-                let transformed =
-                    tokio::task::spawn_blocking(move || transform_json_bytes(&bytes_clone, &ops))
-                        .await
-                        .unwrap_or_else(|e| {
-                            log::warn!("RequestTransform: spawn_blocking 任务异常: {:?}", e);
-                            None
-                        });
+                let transformed = tokio::task::spawn_blocking(move || {
+                    transform_dom_or_bytes(cached_dom, &bytes_clone, &ops)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    log::warn!("RequestTransform: spawn_blocking 任务异常: {:?}", e);
+                    None
+                });
                 match transformed {
                     Some(new_bytes) => {
                         log::debug!(
@@ -186,7 +191,7 @@ impl GatewayPlugin for RequestTransformPlugin {
             });
         }
 
-        match transform_json_bytes(&full_bytes, &ops) {
+        match transform_dom_or_bytes(cached_dom, &full_bytes, &ops) {
             Some(new_bytes) => {
                 log::debug!(
                     "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",

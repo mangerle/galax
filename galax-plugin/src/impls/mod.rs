@@ -23,6 +23,7 @@ pub mod adaptive_concurrency;
 pub mod api_key;
 pub mod api_signature;
 pub mod basic_auth;
+mod body_pipeline;
 pub mod body_size_limit;
 pub mod canary_split;
 pub mod circuit_breaker;

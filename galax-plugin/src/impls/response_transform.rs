@@ -23,6 +23,8 @@ fn default_200_status() -> Vec<u16> {
 const DEFAULT_SYNC_MAX_BODY_SIZE: usize = 64 * 1024;
 /// 同步 JSON 转换允许配置的硬上限，超过时必须改用异步卸载方案。
 const MAX_SYNC_BODY_SIZE: usize = 128 * 1024;
+/// 大于该阈值的响应在多线程 Tokio 运行时中通过 `block_in_place` 让渡工作线程，防止阻塞事件循环。
+const BLOCK_IN_PLACE_THRESHOLD: usize = 16 * 1024;
 /// 单次同步转换超过该耗时即记录告警，便于发现配置逼近 CPU 临界点。
 const SLOW_TRANSFORM_WARN_MS: u64 = 5;
 
@@ -146,11 +148,16 @@ impl GatewayPlugin for ResponseTransformPlugin {
             return Ok(());
         }
 
+        let capacity_hint = crate::parse_content_length(&upstream_response.headers).unwrap_or(0);
         // 移除原始 Content-Length，因为修改后响应体长度会改变
         let _ = upstream_response.remove_header(http::header::CONTENT_LENGTH.as_str());
 
         let state = ResponseTransformState {
-            collector: BodyBufferCollector::with_budget(self.max_body_size, self.body_budget.get()),
+            collector: BodyBufferCollector::with_budget_and_capacity(
+                self.max_body_size,
+                self.body_budget.get(),
+                capacity_hint,
+            ),
         };
         ctx.set_state(state);
 
@@ -199,12 +206,11 @@ impl GatewayPlugin for ResponseTransformPlugin {
                 let started = std::time::Instant::now();
                 let input_len = full_bytes.len();
 
-                // 反序列化并执行转换
-                match serde_json::from_slice::<serde_json::Value>(&full_bytes) {
+                let run_transform = || match serde_json::from_slice::<serde_json::Value>(
+                    &full_bytes,
+                ) {
                     Ok(mut root) => {
                         apply_compiled_transforms(&mut root, &self.operations);
-
-                        // 重新序列化
                         match serde_json::to_vec(&root) {
                             Ok(new_bytes) => {
                                 log::debug!(
@@ -213,6 +219,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
                                     new_bytes.len()
                                 );
                                 *body = Some(Bytes::from(new_bytes));
+                                Ok(())
                             }
                             Err(e) => {
                                 log::warn!("ResponseTransform: 重新序列化 JSON 失败: {:?}", e);
@@ -221,13 +228,14 @@ impl GatewayPlugin for ResponseTransformPlugin {
                                         "ResponseTransform: 策略为 Block500, 拦截损坏的响应体"
                                     );
                                     *body = None;
-                                    return Ok(ResponseBodyAction::Truncate {
+                                    return Err(ResponseBodyAction::Truncate {
                                         reason: Cow::Borrowed(
                                             "响应体转换重新序列化失败，策略 Block500 触发短路",
                                         ),
                                     });
                                 }
                                 *body = Some(full_bytes);
+                                Ok(())
                             }
                         }
                     }
@@ -238,14 +246,32 @@ impl GatewayPlugin for ResponseTransformPlugin {
                                 "ResponseTransform: 策略为 Block500, 拦截未脱敏响应体防止数据泄露 (BUG-5)"
                             );
                             *body = None;
-                            return Ok(ResponseBodyAction::Truncate {
+                            return Err(ResponseBodyAction::Truncate {
                                 reason: Cow::Borrowed(
                                     "响应体 JSON 解析失败，策略 Block500 触发拦截",
                                 ),
                             });
                         }
                         *body = Some(full_bytes);
+                        Ok(())
                     }
+                };
+
+                // Pingora 的 response_body_filter 契约本身为同步签名，无法返回 Future；
+                // 对较大 JSON 响应在多线程 Tokio 运行时中显式让出工作线程迁移其余并发任务。
+                let outcome = if input_len > BLOCK_IN_PLACE_THRESHOLD
+                    && tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                        matches!(
+                            h.runtime_flavor(),
+                            tokio::runtime::RuntimeFlavor::MultiThread
+                        )
+                    }) {
+                    tokio::task::block_in_place(run_transform)
+                } else {
+                    run_transform()
+                };
+                if let Err(truncate) = outcome {
+                    return Ok(truncate);
                 }
                 let elapsed = started.elapsed();
                 if elapsed.as_millis() as u64 >= SLOW_TRANSFORM_WARN_MS {
