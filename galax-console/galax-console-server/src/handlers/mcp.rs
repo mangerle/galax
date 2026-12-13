@@ -5,6 +5,7 @@ use axum::{
 };
 use std::sync::Arc;
 
+use crate::application::McpServiceSummary;
 use crate::service::AppState;
 
 /// Local OpenAPI 源等价于服务器任意文件读取，仅允许管理员配置。
@@ -25,13 +26,13 @@ fn ensure_local_source_allowed(
 /// 获取 MCP 服务列表及其运行期 Tool 数量和健康状况。
 pub async fn get_mcp_services(
     State(state): State<Arc<AppState>>,
-) -> impl axum::response::IntoResponse {
-    state
+) -> ApiResult<Vec<McpServiceSummary>> {
+    let services = state
         .mcp_app()
         .list()
         .await
-        .map_err(|e| ApiError::internal("读取 MCP 服务配置失败", e))
-        .and_then(ok_json)
+        .map_err(|e| ApiError::internal("读取 MCP 服务配置失败", e))?;
+    ok_json(services)
 }
 
 /// 新建 MCP 服务配置，拒绝重复与保留字。
@@ -66,10 +67,10 @@ pub async fn delete_mcp_service(
     ok_json(())
 }
 
-/// 获取特定 MCP 服务运行时已成功解析加载的工具明细。
+/// 获取特定 MCP 服务运行时已成功解析加载的工具明细（零拷贝直出预序列化 JSON 切片）。
 pub async fn get_mcp_service_tools(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
-) -> impl axum::response::IntoResponse {
+) -> ApiResult<Arc<[Box<serde_json::value::RawValue>]>> {
     ok_json(state.mcp_app().tools(&service_id))
 }

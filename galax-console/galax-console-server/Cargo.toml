@@ -38,8 +38,6 @@ http = { workspace = true }
 tower-http = { workspace = true, optional = true, features = ["fs"] }
 mime_guess = { workspace = true, optional = true }
 rust-embed = { workspace = true, optional = true }
-validator = { workspace = true }
-regex = { workspace = true }
 parking_lot = { workspace = true }
 jsonwebtoken = { workspace = true }
 argon2 = { workspace = true }

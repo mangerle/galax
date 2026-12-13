@@ -67,7 +67,6 @@ axum = "0.8"
 tower-http = "0.7"
 mime_guess = "2.0"
 rust-embed = "8.5"
-validator = { version = "0.21", features = ["derive"] }
 pingora-load-balancing = "0.9"
 pingora-http = "0.9"
 rand = "0.10"

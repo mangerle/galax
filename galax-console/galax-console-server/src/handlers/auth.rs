@@ -5,14 +5,15 @@ use axum::{
     extract::{ConnectInfo, Request, State},
     http::{StatusCode, header},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use jsonwebtoken::{EncodingKey, Header, decode, encode};
 use serde::{Deserialize, Serialize};
 
 use super::common::*;
+use crate::application::security::{dummy_argon2_verify, now_secs, verify_password};
 use crate::models::{LoginRequest, LoginResponse, SetupRequest, UserInfo};
-use crate::service::{ApiResponse, AppState};
+use crate::service::{AppState, SystemInfo};
 use galax_model::UserRole;
 
 /// JWT 荷载实体
@@ -38,7 +39,7 @@ fn issue_login_response(
     encoding_key: &EncodingKey,
     gateway_protocol: &str,
     gateway_port: u16,
-) -> Response {
+) -> ApiResult<LoginResponse> {
     let now = now_secs();
     let ttl_secs = session_ttl(remember).as_secs();
     let claims = Claims {
@@ -47,24 +48,14 @@ fn issue_login_response(
         exp: now + ttl_secs,
         iat: now,
     };
-    match encode(&Header::default(), &claims, encoding_key) {
-        Ok(token) => {
-            let user_info =
-                UserInfo::from_username_and_role(username, role, gateway_protocol, gateway_port);
-            (
-                StatusCode::OK,
-                Json(ApiResponse::success(LoginResponse {
-                    token,
-                    user: user_info,
-                })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            log::error!("签发 JWT Token 失败: {:?}", e);
-            internal_server_error("控制台内部错误: 无法签发会话 Token")
-        }
-    }
+    let token = encode(&Header::default(), &claims, encoding_key)
+        .map_err(|e| ApiError::internal("控制台内部错误: 无法签发会话 Token", e))?;
+    let user_info =
+        UserInfo::from_username_and_role(username, role, gateway_protocol, gateway_port);
+    ok_json(LoginResponse {
+        token,
+        user: user_info,
+    })
 }
 
 // ==================== 认证中间件 ====================
@@ -163,20 +154,17 @@ pub async fn require_admin(
 // ==================== 首次初始化 ====================
 
 /// 查询控制台初始化状态。前端据此判断显示引导页或登录页。
-pub async fn setup_status_handler(State(state): State<Arc<AppState>>) -> Response {
+pub async fn setup_status_handler(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<serde_json::Value> {
     // 读取配置仓库维护的权威共享快照:本端点为公开无鉴权端点(无任何限流),
     // 避免每次请求全量加载与解析配置，也避免写后 TTL 窗口导致初始化状态滞后。
-    let initialized = match state.load_config_cached().await {
-        Ok(config) => !config.admin().users.is_empty(),
-        Err(e) => {
-            log::error!("查询初始化状态时读取动态配置失败: {:?}", e);
-            return internal_server_error("读取配置失败");
-        }
-    };
-    Json(ApiResponse::success(
-        serde_json::json!({ "initialized": initialized }),
-    ))
-    .into_response()
+    let config = state
+        .load_config_cached()
+        .await
+        .map_err(|e| ApiError::internal("读取配置失败", e))?;
+    let initialized = !config.admin().users.is_empty();
+    ok_json(serde_json::json!({ "initialized": initialized }))
 }
 
 /// 首次初始化:设置首个管理员密码。仅在 users 为空(未初始化)时可调,否则 409。
@@ -184,45 +172,33 @@ pub async fn setup_status_handler(State(state): State<Arc<AppState>>) -> Respons
 pub async fn setup_init_handler(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<SetupRequest>,
-) -> Response {
+) -> ApiResult<LoginResponse> {
     let app = state.user_app();
-    match app.list().await {
-        Ok(users) if !users.is_empty() => {
-            return error_response(StatusCode::CONFLICT, 409, "控制台已初始化,请使用登录接口");
-        }
-        Ok(_) => {}
-        Err(e) => {
-            log::error!("读取动态配置失败: {:?}", e);
-            return internal_server_error("读取配置失败");
-        }
+    let users = app
+        .list()
+        .await
+        .map_err(|e| ApiError::internal("读取配置失败", e))?;
+    if !users.is_empty() {
+        return Err(ApiError::conflict("控制台已初始化,请使用登录接口"));
     }
     // 并发闸:限制 setup/init 并发,缓解未初始化期间 argon2 哈希被疯狂调用的 CPU/内存 DoS。
     // 仅在未初始化窗口生效,初始化完成后接口返回 409 不再占用配额。
-    let _permit = match state.setup_semaphore.acquire().await {
-        Ok(p) => p,
-        Err(_) => return internal_server_error("初始化服务暂不可用"),
-    };
-    match app
-        .initialize_admin(payload.username.clone(), payload.password)
+    let _permit = state
+        .setup_semaphore
+        .acquire()
         .await
-    {
-        Ok(()) => {
-            // 配置快照缓存失效:初始化成功立即生效
-            let (proto, port) = state.system_info.gateway_listen_info();
-            issue_login_response(
-                &payload.username,
-                UserRole::Admin,
-                false,
-                &state.jwt_encoding_key,
-                proto,
-                port,
-            )
-        }
-        Err(e) => {
-            log::error!("写入初始管理员账户失败: {:?}", e);
-            map_store_err(e)
-        }
-    }
+        .map_err(|e| ApiError::internal("初始化服务暂不可用", e))?;
+    app.initialize_admin(payload.username.clone(), payload.password)
+        .await?;
+    let (proto, port) = state.system_info.gateway_listen_info();
+    issue_login_response(
+        &payload.username,
+        UserRole::Admin,
+        false,
+        &state.jwt_encoding_key,
+        proto,
+        port,
+    )
 }
 
 // ==================== API 路由处理器 ====================
@@ -232,18 +208,18 @@ pub async fn login_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
     Json(payload): Json<LoginRequest>,
-) -> Response {
+) -> ApiResult<LoginResponse> {
     // argon2 输入长度上限 72 字节:超长密码直接 400,不进入哈希/限流流程,
     // 拒绝攻击者用超大 payload 消耗哈希开销
     if payload.password.len() > 72 {
-        return bad_request("密码长度不能超过 72 字节");
+        return Err(ApiError::bad_request("密码长度不能超过 72 字节"));
     }
     // 用户名长度上限:LoginRateLimiter 以用户名原文为 HashMap key,数量上限
     // (8192)只约束 key 数不约束 key 大小——axum body 上限 2MB,攻击者可用
     // 一次性超长用户名刷失败记录,把跟踪表稳态撑到 GB 级(内存耗尽 DoS)。
     // 配置层强制用户名 3-32 位(validate_users),64 上限覆盖全部合法用户。
     if payload.username.len() > 64 {
-        return bad_request("用户名格式非法");
+        return Err(ApiError::bad_request("用户名格式非法"));
     }
     // 登录限流:用户名 + IP 双维度,任一维度连续失败超过阈值即拒绝
     let client_ip = Some(addr.ip().to_string());
@@ -251,21 +227,14 @@ pub async fn login_handler(
         .login_limiter
         .is_limited(&payload.username, client_ip.as_deref())
     {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            429,
-            "登录尝试过于频繁,请稍后再试",
-        );
+        return Err(ApiError::too_many_requests("登录尝试过于频繁,请稍后再试"));
     }
     // 登录为公开可洪泛端点，直接读取配置仓库的权威共享快照，避免全量解析
     // 占满阻塞线程池；用户写入成功后快照与通知在同一提交管线内同步更新。
-    let config = match state.load_config_cached().await {
-        Ok(c) => c,
-        Err(e) => {
-            log::error!("读取动态配置失败: {:?}", e);
-            return internal_server_error("读取配置失败");
-        }
-    };
+    let config = state
+        .load_config_cached()
+        .await
+        .map_err(|e| ApiError::internal("读取配置失败", e))?;
     // 登录匹配与创建时的大小写不敏感去重语义一致:注册 \"Admin\" 后
     // \"admin\" 也应能登录(用户名本身不区分大小写,DNS/邮箱惯例)
     let user = config
@@ -279,17 +248,15 @@ pub async fn login_handler(
             if let Some(ip) = &client_ip {
                 state.login_limiter.clear_ip(ip);
             }
-            {
-                let (proto, port) = state.system_info.gateway_listen_info();
-                issue_login_response(
-                    &u.username,
-                    u.role,
-                    payload.remember,
-                    &state.jwt_encoding_key,
-                    proto,
-                    port,
-                )
-            }
+            let (proto, port) = state.system_info.gateway_listen_info();
+            issue_login_response(
+                &u.username,
+                u.role,
+                payload.remember,
+                &state.jwt_encoding_key,
+                proto,
+                port,
+            )
         }
         // 用户不存在与密码错误返回相同消息,防止用户名枚举;
         // 两条失败路径都必须**恰好一次** argon2 验证:用户不存在时执行一次
@@ -301,40 +268,40 @@ pub async fn login_handler(
             state
                 .login_limiter
                 .record_failure(&payload.username, client_ip.as_deref());
-            unauthorized("用户名或密码错误")
+            Err(ApiError::unauthorized("用户名或密码错误"))
         }
         None => {
             let _ = dummy_argon2_verify(payload.password.clone()).await;
             state
                 .login_limiter
                 .record_failure(&payload.username, client_ip.as_deref());
-            unauthorized("用户名或密码错误")
+            Err(ApiError::unauthorized("用户名或密码错误"))
         }
     }
 }
 
 /// 登出:无状态客户端登出（客户端清除 Token 即可）。
-pub async fn logout_handler() -> impl IntoResponse {
-    Json(ApiResponse::success(()))
+pub async fn logout_handler() -> ApiResult<()> {
+    ok_json(())
 }
 
 /// 获取当前登录用户信息。
 pub async fn user_info_handler(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
-) -> impl IntoResponse {
+) -> ApiResult<UserInfo> {
     let (proto, port) = state.system_info.gateway_listen_info();
-    Json(ApiResponse::success(UserInfo::from_username_and_role(
+    ok_json(UserInfo::from_username_and_role(
         &current.username,
         current.role,
         proto,
         port,
-    )))
+    ))
 }
 
 /// 获取网关运行时系统信息(版本、监听端口、启动时间等只读快照)
-pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(ApiResponse::success((*state.system_info).clone()))
+pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> ApiResult<SystemInfo> {
+    ok_json((*state.system_info).clone())
 }
 
 #[cfg(test)]

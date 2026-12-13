@@ -3,18 +3,15 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use galax_config::{ConfigStore, ConfigStoreResult};
+use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_core::Gateway;
 use galax_discovery::DiscoveryClient;
-use galax_model::{
-    HealthCheckConfig, LbPolicy, RuntimeConfig, ServiceConfig, TimeoutConfig, UpstreamProtocol,
-};
+use galax_model::{RuntimeConfig, ServiceConfig, validate_service_entity};
 
 use super::load_config_snapshot;
 
 /// 服务实例展示数据。
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceInstanceSummary {
     pub(crate) ip: String,
     pub(crate) port: u16,
@@ -24,9 +21,8 @@ pub(crate) struct ServiceInstanceSummary {
     pub(crate) metadata: HashMap<String, String>,
 }
 
-/// 服务聚合展示数据。
+/// 服务聚合展示数据（通过 `#[serde(flatten)]` 直接复用 `galax_model::ServiceConfig`）。
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceSummary {
     pub(crate) name: String,
     pub(crate) port: u16,
@@ -34,11 +30,8 @@ pub(crate) struct ServiceSummary {
     pub(crate) service_type: String,
     pub(crate) endpoints: Vec<String>,
     pub(crate) instances: Vec<ServiceInstanceSummary>,
-    pub(crate) lb_policy: LbPolicy,
-    pub(crate) protocol: UpstreamProtocol,
-    pub(crate) tls: bool,
-    pub(crate) health_check: Option<HealthCheckConfig>,
-    pub(crate) timeout: Option<TimeoutConfig>,
+    #[serde(flatten)]
+    pub(crate) config: ServiceConfig,
 }
 
 /// 服务查询与配置应用服务。
@@ -58,6 +51,8 @@ impl ServiceApplication {
         service_name: &str,
         service: ServiceConfig,
     ) -> ConfigStoreResult<()> {
+        validate_service_entity(service_name, &service)
+            .map_err(|error| StoreError::Validation(error.message().to_string()))?;
         let service_name_for_modify = service_name.to_string();
         self.store
             .modify_all(Box::new(move |config| {
@@ -170,14 +165,6 @@ fn build_service_summary(
         service_type: source_type,
         endpoints,
         instances: instance_summaries,
-        lb_policy: service_config
-            .map(|service| service.lb_policy)
-            .unwrap_or(LbPolicy::RoundRobin),
-        protocol: service_config
-            .map(|service| service.protocol)
-            .unwrap_or(UpstreamProtocol::Http),
-        tls: service_config.is_some_and(|service| service.tls),
-        health_check: service_config.and_then(|service| service.health_check.clone()),
-        timeout: service_config.and_then(|service| service.timeout.clone()),
+        config: service_config.cloned().unwrap_or_default(),
     }
 }

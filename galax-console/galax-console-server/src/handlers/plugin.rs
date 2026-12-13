@@ -5,7 +5,6 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::models::PluginConfigPayload;
 use crate::service::AppState;
 
 pub async fn get_global_plugins(

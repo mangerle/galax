@@ -1,16 +1,11 @@
-//! 控制台 handler 共享项:错误映射、错误响应生成器、内置插件元数据、密码校验、登录限流与会话辅助。
+//! 控制台 handler 共享项:错误映射、错误响应生成器、内置插件元数据、登录限流与会话辅助。
 //!
-//! 各资源 handler 子模块经 `use super::common::*` 引入这些共享项。配置读写业务已迁移到
-//! `crate::application`，handler 只保留 HTTP 错误映射与认证上下文。
+//! 各资源 handler 子模块经 `use super::common::*` 引入这些共享项。配置读写与密码安全逻辑
+//! 统一收敛至 `crate::application`，handler 只保留 HTTP 请求解析、错误映射与认证上下文。
 
-mod password;
 mod rate_limit;
 
 pub(crate) use galax_plugin::all_plugin_metas;
-pub(crate) use password::{
-    dummy_argon2_verify, hash_password, validate_password_strength, validate_username_format,
-    verify_password,
-};
 pub(crate) use rate_limit::LoginRateLimiter;
 
 use axum::{
@@ -18,10 +13,20 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use std::time::{Duration, SystemTime};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 use crate::service::ApiResponse;
 pub(crate) use galax_config::store::StoreError;
+
+/// 控制台插件启停与 YAML 配置更新载荷。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginConfigPayload {
+    pub enabled: bool,
+    pub config_yaml: String,
+    pub priority: Option<i32>,
+}
 
 /// 统一映射配置仓库写入错误:业务冲突 -> 409,目标不存在 -> 404,
 /// 语义校验失败 -> 400,操作超时 -> 504,其余(IO/后端故障等) -> 500。
@@ -110,8 +115,20 @@ impl ApiError {
         Self(bad_request(message))
     }
 
+    pub(crate) fn unauthorized(message: impl Into<String>) -> Self {
+        Self(unauthorized(message))
+    }
+
     pub(crate) fn forbidden(message: impl Into<String>) -> Self {
         Self(error_response(StatusCode::FORBIDDEN, 403, message))
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self(error_response(StatusCode::CONFLICT, 409, message))
+    }
+
+    pub(crate) fn too_many_requests(message: impl Into<String>) -> Self {
+        Self(error_response(StatusCode::TOO_MANY_REQUESTS, 429, message))
     }
 
     pub(crate) fn internal(message: &'static str, error: impl std::fmt::Debug) -> Self {
@@ -123,17 +140,17 @@ impl ApiError {
 /// 控制台 JSON 接口统一返回类型。
 pub(crate) type ApiResult<T> = Result<Json<ApiResponse<T>>, ApiError>;
 
+/// 控制台资源创建接口统一返回类型（201 Created + 标准响应体）。
+pub(crate) type ApiCreated<T> = Result<(StatusCode, Json<ApiResponse<T>>), ApiError>;
+
 #[inline]
 pub(crate) fn ok_json<T>(data: T) -> ApiResult<T> {
     Ok(Json(ApiResponse::success(data)))
 }
 
-/// 当前 Unix 秒时间戳。
-pub(crate) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+#[inline]
+pub(crate) fn created_json<T>(data: T) -> ApiCreated<T> {
+    Ok((StatusCode::CREATED, Json(ApiResponse::success(data))))
 }
 
 /// 统一解析插件 YAML 配置文本为可选 `serde_json::Value`。

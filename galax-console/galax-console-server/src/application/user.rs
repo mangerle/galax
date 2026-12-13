@@ -4,7 +4,7 @@ use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_model::{UserDefinition, UserRole};
 
 use super::load_config_snapshot;
-use crate::handlers::common::{
+use super::security::{
     hash_password, now_secs, validate_password_strength, validate_username_format,
 };
 

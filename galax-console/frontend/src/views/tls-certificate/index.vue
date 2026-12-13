@@ -34,7 +34,7 @@
               title="确定删除此证书吗？"
               ok-text="确认"
               cancel-text="取消"
-              @confirm="handleDelete(record.name)"
+              @confirm="handleDelete(record.id)"
             >
               <a-button type="link" size="small" danger>删除</a-button>
             </a-popconfirm>
@@ -115,10 +115,10 @@ const loading = ref(false);
 const dataSource = ref<any[]>([]);
 
 const columns = [
-  { title: '证书名称', dataIndex: 'name', key: 'name', width: 180 },
+  { title: '证书名称', dataIndex: 'id', key: 'id', width: 180 },
   { title: '关联域名', dataIndex: 'domains', key: 'domains' },
-  { title: '有效期开始', dataIndex: 'validityStart', key: 'validityStart', width: 180 },
-  { title: '有效期结束', dataIndex: 'validityEnd', key: 'validityEnd', width: 180 },
+  { title: '有效期开始', dataIndex: 'validity_start', key: 'validity_start', width: 180 },
+  { title: '有效期结束', dataIndex: 'validity_end', key: 'validity_end', width: 180 },
   { title: '操作', key: 'action', width: 120 }
 ];
 
@@ -152,13 +152,12 @@ const fetchCerts = async () => {
   try {
     const res = await request.get('/tls-certificates') as any[];
     dataSource.value = (res || []).map((c: any) => {
-      // 兼容原字段，拼接关联域名为字符串
       const domainsStr = Array.isArray(c.domains) ? c.domains.join(', ') : c.domains;
       return {
         ...c,
         domains: domainsStr,
-        validityStart: c.validityStart || '',
-        validityEnd: c.validityEnd || c.expireTime || ''
+        validity_start: c.validity_start || '',
+        validity_end: c.validity_end || ''
       };
     });
   } catch (error) {
@@ -179,8 +178,8 @@ const showCreateDrawer = () => {
 const showEditDrawer = (record: any) => {
   drawerState.visible = true;
   drawerState.isEdit = true;
-  drawerState.editName = record.name;
-  formState.name = record.name;
+  drawerState.editName = record.id;
+  formState.name = record.id;
   // 编辑时 key 保持为空:列表接口不回显私钥,空 key 提交由后端保留原值。
   // 不再用 Mock PEM 兜底——保存 Mock 数据会把网关 TLS 污染成假证书。
   formState.cert = record.cert || '';
@@ -206,7 +205,7 @@ const handleDrawerSubmit = async () => {
     await formRef.value.validate();
 
     await request.post('/tls-certificates', {
-      name: formState.name,
+      id: formState.name,
       cert: formState.cert,
       key: formState.key
     });

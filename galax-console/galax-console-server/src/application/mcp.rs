@@ -18,14 +18,6 @@ pub(crate) struct McpServiceSummary {
     pub(crate) error_msg: Option<String>,
 }
 
-/// MCP 工具展示数据。
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct McpToolSummary {
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) input_schema: serde_json::Value,
-}
-
 /// MCP 服务配置应用服务。
 #[derive(Clone)]
 pub(crate) struct McpApplication {
@@ -127,23 +119,14 @@ impl McpApplication {
         Ok(())
     }
 
-    pub(crate) fn tools(&self, service_id: &str) -> Vec<McpToolSummary> {
+    /// 直接复用 `McpServiceRuntime` 预序列化工具 JSON 切片，避免查询工具明细时深拷贝整棵 Schema 树。
+    pub(crate) fn tools(&self, service_id: &str) -> Arc<[Box<serde_json::value::RawValue>]> {
         let mcp = self.runtime.mcp_snapshot();
         mcp.registry()
             .services_map()
             .get(service_id)
-            .map(|runtime| {
-                runtime
-                    .protocol_tools
-                    .iter()
-                    .map(|tool| McpToolSummary {
-                        name: tool.name.to_string(),
-                        description: tool.description.as_deref().unwrap_or_default().to_string(),
-                        input_schema: serde_json::Value::Object((*tool.input_schema).clone()),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .map(|runtime| Arc::clone(runtime.tool_raw_values()))
+            .unwrap_or_else(|| Arc::from([]))
     }
 }
 

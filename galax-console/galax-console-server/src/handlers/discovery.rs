@@ -2,21 +2,23 @@ use super::common::*;
 use axum::{
     Json,
     extract::{Path as AxumPath, State},
-    response::IntoResponse,
 };
 use std::sync::Arc;
 
+use crate::application::DiscoverySourceSummary;
 use crate::service::AppState;
 use galax_model::DiscoveryConfig;
 
 /// 获取服务发现源列表,附带运行期是否已在 Composite 生效的状态。
-pub async fn list_discovery_sources(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state
+pub async fn list_discovery_sources(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<DiscoverySourceSummary>> {
+    let sources = state
         .discovery_app()
         .list()
         .await
-        .map_err(|e| ApiError::internal("读取服务发现源配置失败", e))
-        .and_then(ok_json)
+        .map_err(|e| ApiError::internal("读取服务发现源配置失败", e))?;
+    ok_json(sources)
 }
 
 /// 快速切换服务发现源的启用/停用状态。

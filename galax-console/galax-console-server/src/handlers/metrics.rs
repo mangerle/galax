@@ -1,13 +1,12 @@
-use axum::{Json, extract::State, response::IntoResponse};
+use axum::extract::State;
 use std::sync::Arc;
 
-use crate::service::AppState;
-
+use super::common::*;
 use crate::models::{
     PluginShortCircuitMetric, RequestDurationMetric, RequestMetric, SystemMetrics,
     UpstreamErrorMetric,
 };
-use crate::service::ApiResponse;
+use crate::service::AppState;
 
 fn get_label(m: &prometheus::proto::Metric, key: &str) -> String {
     m.get_label()
@@ -75,7 +74,7 @@ fn parse_request_duration_metric(m: &prometheus::proto::Metric) -> RequestDurati
     }
 }
 
-pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> ApiResult<SystemMetrics> {
     let mut metric_families = prometheus::gather();
     metric_families.extend(state.runtime.metric_families());
     metric_families.extend(state.config_store.metric_families());
@@ -164,5 +163,5 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoRes
         max_fds,
     };
 
-    Json(ApiResponse::success(metrics))
+    ok_json(metrics)
 }

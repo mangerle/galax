@@ -548,10 +548,10 @@
         <a-form-item
           name="name"
           label="路由名称"
-          tooltip="英文、数字、中划线组成，且不能以中划线开头 or 结尾，长度在 63 个字符以内"
+          tooltip="路由唯一标识，不可为空且不能包含控制字符"
           :rules="[
             { required: true, message: '请输入路由名称' },
-            { pattern: /^[a-z0-9][a-z0-9.-]*$/, message: '仅支持小写英文、数字和中划线' }
+            { pattern: /^[^\x00-\x1f\x7f]+$/, message: '路由名称不能包含控制字符' }
           ]"
         >
           <a-input v-model:value="formState.name" placeholder="请输入路由名称，如 custom-api" :disabled="drawerState.isEdit" />
@@ -839,6 +839,13 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { RedoOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons-vue';
 import request from '../../utils/request';
+import {
+  routeDefToView,
+  routeFormToDef,
+  type HostMatcherRaw,
+  type RouteDefinitionDto,
+  type RouteView,
+} from '../../utils/routeCodec';
 import * as jsYaml from 'js-yaml';
 import FaultInjectionForm from '../plugin/components/FaultInjectionForm.vue';
 import TrafficColorationForm from '../plugin/components/TrafficColorationForm.vue';
@@ -875,8 +882,8 @@ import GrpcGovernanceForm from '../plugin/components/GrpcGovernanceForm.vue';
 
 const loading = ref(false);
 const expandedRowKeys = ref<string[]>([]);
-const rawDataSource = ref<any[]>([]);
-const filteredDataSource = ref<any[]>([]);
+const rawDataSource = ref<RouteView[]>([]);
+const filteredDataSource = ref<RouteView[]>([]);
 const availablePlugins = ref<any[]>([]);
 const routePluginsMap = ref<Record<string, any[]>>({});
 
@@ -924,11 +931,11 @@ const formState = reactive({
   order: 0 as number,
   domains: [] as string[],
   // 无法无损转为普通域名的原始 Host 匹配器(非平凡正则/前缀),原样往返
-  hostMatcher: null as { type: string; pattern?: string; value?: string } | null,
+  hostMatcher: null as HostMatcherRaw | null,
   paths: ['/api'] as string[],
   methods: [] as string[],
-  headers: [] as { key: string; matchType: string; matchValue: string }[],
-  queries: [] as { key: string; matchType: string; matchValue: string }[],
+  headers: [] as { key: string; matchType: 'EQUAL' | 'PRE' | 'REGULAR'; matchValue: string }[],
+  queries: [] as { key: string; matchType: 'EQUAL' | 'PRE' | 'REGULAR'; matchValue: string }[],
   stripPrefix: 1 as number | null,
   stripIndex: null as number | null,
   timeout: {
@@ -958,8 +965,8 @@ const fetchRoutes = async () => {
     // 优先加载完服务发现中的全部微服务列表
     await fetchServices();
 
-    const res = await request.get('/routes') as any[];
-    rawDataSource.value = res || [];
+    const res = await request.get('/routes') as RouteDefinitionDto[];
+    rawDataSource.value = (res || []).map(routeDefToView);
 
     nameOptions.value = rawDataSource.value.map((item) => ({ label: item.name, value: item.name }));
     
@@ -1555,16 +1562,17 @@ const handleDrawerSubmit = async () => {
       directHostVal = formState.directProtocol + hostPart;
     }
 
-    const payload = {
+    const payload = routeFormToDef({
       name: formState.name,
       order: formState.order,
-      domains: [...formState.domains],
+      domains: formState.domains,
       hostMatcher: formState.hostMatcher,
-      paths: formState.paths.filter(p => p.trim() !== ''),
-      methods: [...formState.methods],
-      headers: formState.headers.filter(h => h.key && h.key.trim() !== ''),
-      queries: formState.queries.filter(q => q.key && q.key.trim() !== ''),
+      paths: formState.paths,
+      methods: formState.methods,
+      headers: formState.headers,
+      queries: formState.queries,
       stripPrefix: formState.stripPrefix,
+      stripIndex: formState.stripIndex,
       timeout: (() => {
         const t = formState.timeout;
         const hasT = enableTimeout.value && (t.connect || t.read || t.write || t.idle);
@@ -1588,12 +1596,11 @@ const handleDrawerSubmit = async () => {
         return res;
       })(),
       upstreamType: formState.upstreamType,
-      serviceName: formState.upstreamType === 'lb' ? formState.serviceName : '',
-      directHost: formState.upstreamType === 'direct' ? directHostVal : '',
-      isWebsocket: formState.scheme === 'websocket',
+      serviceName: formState.serviceName,
+      directHostVal,
       scheme: formState.scheme,
       tls: formState.tls
-    };
+    });
     
     if (drawerState.isEdit) {
       await request.put(`/routes/${drawerState.editName}`, payload);
@@ -1619,8 +1626,8 @@ const fetchDomainList = async () => {
   try {
     const res = await request.get('/domains') as any[];
     domainListOptions.value = (res || []).map((d: any) => ({
-      label: d.name,
-      value: d.name
+      label: d.host,
+      value: d.host
     }));
   } catch (error) {
     console.error('获取域名列表失败', error);

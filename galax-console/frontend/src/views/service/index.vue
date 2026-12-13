@@ -75,13 +75,13 @@
 
       <!-- 服务类型 Tag 渲染与操作列 (与路由配置列表保持一致) -->
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'type'">
-          <a-tag :color="record.type === 'Nacos' ? 'blue' : record.type === 'Dns' ? 'purple' : record.type === 'Eureka' ? 'green' : 'orange'">
-            {{ record.type || 'Static' }}
+        <template v-if="column.key === 'service_type'">
+          <a-tag :color="record.service_type === 'Nacos' ? 'blue' : record.service_type === 'Dns' ? 'purple' : record.service_type === 'Eureka' ? 'green' : 'orange'">
+            {{ record.service_type || 'Static' }}
           </a-tag>
         </template>
-        <template v-else-if="column.key === 'lbPolicy'">
-          <a-badge status="processing" :text="record.lbPolicy || 'round_robin'" />
+        <template v-else-if="column.key === 'lb_policy'">
+          <a-badge status="processing" :text="record.lb_policy || 'round_robin'" />
         </template>
         <template v-else-if="column.key === 'protocol'">
           <a-tag :color="record.tls ? 'purple' : 'blue'">
@@ -280,8 +280,8 @@ const columns = [
   },
   {
     title: '服务类型',
-    dataIndex: 'type',
-    key: 'type',
+    dataIndex: 'service_type',
+    key: 'service_type',
     width: 150,
   },
   {
@@ -292,8 +292,8 @@ const columns = [
   },
   {
     title: '负载均衡算法',
-    dataIndex: 'lbPolicy',
-    key: 'lbPolicy',
+    dataIndex: 'lb_policy',
+    key: 'lb_policy',
     width: 200,
   },
   {
@@ -405,7 +405,7 @@ const handleSearch = () => {
     list = list.filter((svc) => svc.name.toLowerCase().includes(filterState.name.toLowerCase()));
   }
   if (filterState.type) {
-    list = list.filter((svc) => svc.type === filterState.type);
+    list = list.filter((svc) => svc.service_type === filterState.type);
   }
   filteredDataSource.value = list;
 };
@@ -422,22 +422,22 @@ const showEditDrawer = (record: any) => {
   drawerState.editName = record.name;
   
   formState.name = record.name;
-  formState.type = record.type || 'Static';
+  formState.type = record.service_type || 'Static';
   formState.port = record.port || 80;
-  formState.lbPolicy = record.lbPolicy || 'round_robin';
+  formState.lbPolicy = record.lb_policy || 'round_robin';
   formState.protocol = record.protocol || 'http';
   formState.tls = !!record.tls;
   // 健康检查配置
-  if (record.healthCheck) {
+  if (record.health_check) {
     formState.healthEnabled = true;
     formState.healthCheck = {
-      type: record.healthCheck.type || 'http',
-      path: record.healthCheck.path || '/health',
-      interval_secs: record.healthCheck.interval_secs || 10,
-      timeout_ms: record.healthCheck.timeout_ms || 2000,
-      consecutive_success: record.healthCheck.consecutive_success || 2,
-      consecutive_failure: record.healthCheck.consecutive_failure || 3,
-      parallel: record.healthCheck.parallel || false,
+      type: record.health_check.type || 'http',
+      path: record.health_check.path || '/health',
+      interval_secs: record.health_check.interval_secs || 10,
+      timeout_ms: record.health_check.timeout_ms || 2000,
+      consecutive_success: record.health_check.consecutive_success || 2,
+      consecutive_failure: record.health_check.consecutive_failure || 3,
+      parallel: record.health_check.parallel || false,
     };
   } else {
     formState.healthEnabled = false;
@@ -484,10 +484,10 @@ const handleDrawerSubmit = async () => {
     await formRef.value.validate();
     
     const payload = {
-      lbPolicy: formState.lbPolicy,
+      lb_policy: formState.lbPolicy,
       protocol: formState.protocol,
       tls: formState.tls,
-      healthCheck: formState.healthEnabled ? formState.healthCheck : null,
+      health_check: formState.healthEnabled ? formState.healthCheck : null,
       timeout: (() => {
         const t = formState.timeout;
         const hasT = enableTimeout.value && (t.connect || t.read || t.write || t.idle);

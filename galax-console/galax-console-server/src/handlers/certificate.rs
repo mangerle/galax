@@ -2,32 +2,31 @@ use super::common::*;
 use axum::{
     Json,
     extract::{Path as AxumPath, State},
-    response::IntoResponse,
 };
 use std::sync::Arc;
 
-use crate::models::CertificatePayload;
+use crate::application::CertificateSummary;
 use crate::service::AppState;
+use galax_model::CertificateConfig;
 
 /// 获取 TLS 证书列表，私钥不回显。
-pub async fn get_tls_certificates(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state
+pub async fn get_tls_certificates(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<CertificateSummary>> {
+    let certs = state
         .certificate_app()
         .list()
         .await
-        .map_err(|e| ApiError::internal("读取 TLS 证书配置失败", e))
-        .and_then(ok_json)
+        .map_err(|e| ApiError::internal("读取 TLS 证书配置失败", e))?;
+    ok_json(certs)
 }
 
-/// 创建或更新 TLS 证书。
+/// 创建或更新 TLS 证书（直接复用 `galax_model::CertificateConfig`）。
 pub async fn create_tls_certificate(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<CertificatePayload>,
+    Json(payload): Json<CertificateConfig>,
 ) -> ApiResult<()> {
-    state
-        .certificate_app()
-        .save(payload.name, payload.cert, payload.key)
-        .await?;
+    state.certificate_app().save(payload).await?;
     ok_json(())
 }
 

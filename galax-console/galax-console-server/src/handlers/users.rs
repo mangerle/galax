@@ -8,42 +8,32 @@ use std::sync::Arc;
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
 };
 
 use super::common::*;
 use crate::models::{CreateUserRequest, UpdateUserRequest, UserView};
-use crate::service::{ApiResponse, AppState};
+use crate::service::AppState;
 
 /// 列出全部用户，不返回 password_hash。
-pub async fn list_users(State(state): State<Arc<AppState>>) -> Response {
-    let app = state.user_app();
-    match app.list().await {
-        Ok(users) => {
-            let views: Vec<UserView> = users.iter().map(UserView::from_def).collect();
-            Json(ApiResponse::success(views)).into_response()
-        }
-        Err(error) => {
-            log::error!("读取用户配置失败: {:?}", error);
-            internal_server_error("读取配置失败")
-        }
-    }
+pub async fn list_users(State(state): State<Arc<AppState>>) -> ApiResult<Vec<UserView>> {
+    let users = state
+        .user_app()
+        .list()
+        .await
+        .map_err(|error| ApiError::internal("读取用户配置失败", error))?;
+    ok_json(users.iter().map(UserView::from_def).collect())
 }
 
-/// 创建用户。
+/// 创建用户（201 Created + 标准 JSON 响应体）。
 pub async fn create_user(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CreateUserRequest>,
-) -> Response {
-    let app = state.user_app();
-    match app
+) -> ApiCreated<()> {
+    state
+        .user_app()
         .create(payload.username, payload.role, payload.password)
-        .await
-    {
-        Ok(()) => StatusCode::CREATED.into_response(),
-        Err(error) => map_store_err(error),
-    }
+        .await?;
+    created_json(())
 }
 
 /// 更新用户密码或角色，至少填写一项。
@@ -51,12 +41,12 @@ pub async fn update_user(
     State(state): State<Arc<AppState>>,
     Path(username): Path<String>,
     Json(payload): Json<UpdateUserRequest>,
-) -> Response {
-    let app = state.user_app();
-    match app.update(&username, payload.password, payload.role).await {
-        Ok(()) => Json(ApiResponse::success(())).into_response(),
-        Err(error) => map_store_err(error),
-    }
+) -> ApiResult<()> {
+    state
+        .user_app()
+        .update(&username, payload.password, payload.role)
+        .await?;
+    ok_json(())
 }
 
 /// 删除用户。禁止删除当前登录用户与最后一个管理员。
@@ -64,13 +54,10 @@ pub async fn delete_user(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
     Path(username): Path<String>,
-) -> Response {
+) -> ApiResult<()> {
     if current.username.eq_ignore_ascii_case(&username) {
-        return error_response(StatusCode::CONFLICT, 409, "不能删除当前登录的用户");
+        return Err(ApiError::conflict("不能删除当前登录的用户"));
     }
-    let app = state.user_app();
-    match app.delete(&username).await {
-        Ok(()) => Json(ApiResponse::success(())).into_response(),
-        Err(error) => map_store_err(error),
-    }
+    state.user_app().delete(&username).await?;
+    ok_json(())
 }

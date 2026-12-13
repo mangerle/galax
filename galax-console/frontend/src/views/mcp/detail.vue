@@ -80,9 +80,9 @@
             <template #bodyCell="{ column, record }">
               <!-- 参数渲染 -->
               <template v-if="column.key === 'args'">
-                <div v-if="getToolArgs(record.input_schema).length > 0">
+                <div v-if="getToolArgs(record.inputSchema ?? record.input_schema).length > 0">
                   <div 
-                    v-for="arg in getToolArgs(record.input_schema)" 
+                    v-for="arg in getToolArgs(record.inputSchema ?? record.input_schema)" 
                     :key="arg.name"
                     style="margin-bottom: 6px; font-size: 13px;"
                   >

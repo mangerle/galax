@@ -24,14 +24,14 @@
       bordered
     >
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'httpsMode'">
-          <a-tag v-if="record.httpsMode === 'force'" color="red">强制 HTTPS</a-tag>
-          <a-tag v-else-if="record.httpsMode === 'on'" color="green">HTTPS</a-tag>
+        <template v-if="column.key === 'https_mode'">
+          <a-tag v-if="record.https_mode === 'force'" color="red">强制 HTTPS</a-tag>
+          <a-tag v-else-if="record.https_mode === 'on'" color="green">HTTPS</a-tag>
           <a-tag v-else color="blue">HTTP</a-tag>
         </template>
         <template v-else-if="column.key === 'certStatus'">
-          <span v-if="record.httpsMode !== 'off'">
-            <a-tag color="green">已绑定: {{ record.certIdentifier || '默认证书' }}</a-tag>
+          <span v-if="record.https_mode !== 'off'">
+            <a-tag color="green">已绑定: {{ record.certificate_id || '默认证书' }}</a-tag>
           </span>
           <span v-else>
             <a-tag color="default">未绑定证书</a-tag>
@@ -44,7 +44,7 @@
               title="确定删除此域名吗？"
               ok-text="确认"
               cancel-text="取消"
-              @confirm="handleDelete(record.name)"
+              @confirm="handleDelete(record.host)"
             >
               <a-button type="link" size="small" danger>删除</a-button>
             </a-popconfirm>
@@ -144,10 +144,9 @@ const validateCertIdentifier = (_: any, value: any): Promise<void> => {
 };
 
 const columns = [
-  { title: '域名', dataIndex: 'name', key: 'name', width: 220 },
-  { title: '协议', key: 'httpsMode', width: 140 },
-  { title: '证书绑定状态', key: 'certStatus', width: 220 },
-  { title: '创建时间', dataIndex: 'createTime', key: 'createTime' },
+  { title: '域名', dataIndex: 'host', key: 'host', width: 240 },
+  { title: '协议', key: 'https_mode', width: 160 },
+  { title: '证书绑定状态', key: 'certStatus' },
   { title: '操作', key: 'action', width: 150 }
 ];
 
@@ -169,18 +168,7 @@ const fetchDomains = async () => {
   loading.value = true;
   try {
     const res = await request.get('/domains') as any[];
-    // 将 httpsMode 转为协议与标志
-    dataSource.value = (res || []).map((d: any) => {
-      // 兼容原有格式
-      let httpsMode = 'off';
-      if (d.certStatus === '已配置') {
-        httpsMode = 'on';
-      }
-      return {
-        ...d,
-        httpsMode: d.httpsMode || httpsMode
-      };
-    });
+    dataSource.value = res || [];
 
     // 动态提取已有证书供绑定:证书接口为 admin-only,user 角色访问会 403。
     // 独立 try 容错——证书列表拉取失败不应拖垮域名列表加载(否则 HTTPS 域名的
@@ -188,8 +176,8 @@ const fetchDomains = async () => {
     try {
       const certs = await request.get('/tls-certificates') as any[];
       certificateOptions.value = (certs || []).map((c) => ({
-        label: c.name,
-        value: c.name
+        label: c.id,
+        value: c.id
       }));
     } catch (error) {
       certificateOptions.value = [];
@@ -221,21 +209,21 @@ const showCreateDrawer = () => {
 const showEditDrawer = (record: any) => {
   drawerState.visible = true;
   drawerState.isEdit = true;
-  drawerState.editName = record.name;
+  drawerState.editName = record.host;
   
-  formState.name = record.name;
-  formState.protocol = record.httpsMode === 'off' ? 'http' : 'https';
-  formState.certIdentifier = record.certIdentifier || undefined;
-  formState.mustHttps = record.httpsMode === 'force';
+  formState.name = record.host;
+  formState.protocol = record.https_mode === 'off' ? 'http' : 'https';
+  formState.certIdentifier = record.certificate_id || undefined;
+  formState.mustHttps = record.https_mode === 'force';
 };
 
 const closeDrawer = () => {
   drawerState.visible = false;
 };
 
-const handleDelete = async (name: string) => {
+const handleDelete = async (host: string) => {
   try {
-    await request.delete(`/domains/${name}`);
+    await request.delete(`/domains/${host}`);
     message.success('删除域名成功');
     fetchDomains();
   } catch (error: any) {
@@ -246,12 +234,17 @@ const handleDelete = async (name: string) => {
 const handleDrawerSubmit = async () => {
   try {
     await formRef.value.validate();
-    
+    const httpsMode =
+      formState.protocol === 'http'
+        ? 'off'
+        : formState.mustHttps
+          ? 'force'
+          : 'on';
+
     await request.post('/domains', {
-      name: formState.name,
-      protocol: formState.protocol,
-      certIdentifier: formState.certIdentifier,
-      mustHttps: formState.mustHttps
+      host: formState.name,
+      https_mode: httpsMode,
+      certificate_id: httpsMode === 'off' ? null : formState.certIdentifier || null
     });
 
     message.success(drawerState.isEdit ? '更新域名配置成功' : '创建域名成功');

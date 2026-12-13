@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
-use galax_model::{PluginDefinition, RouteDefinition};
+use galax_model::{PluginDefinition, RouteDefinition, validate_route_entity};
 
 use super::{load_config_snapshot, vec_store};
 
@@ -22,6 +22,8 @@ impl RouteApplication {
     }
 
     pub(crate) async fn create(&self, route: RouteDefinition) -> ConfigStoreResult<()> {
+        validate_route_entity(&route)
+            .map_err(|error| StoreError::Validation(error.message().to_string()))?;
         let route_name = route.id.clone();
         vec_store(&self.store, |c| &mut c.routes, |r| &r.id)
             .create(route, "路由名称")
@@ -35,6 +37,8 @@ impl RouteApplication {
         route_id: &str,
         mut route: RouteDefinition,
     ) -> ConfigStoreResult<()> {
+        validate_route_entity(&route)
+            .map_err(|error| StoreError::Validation(error.message().to_string()))?;
         let route_id_for_modify = route_id.to_string();
         self.store
             .modify_all(Box::new(move |config| {
@@ -160,5 +164,11 @@ mod tests {
 
         application.delete("orders").await.expect("删除路由应成功");
         assert!(application.list().await.expect("读取路由应成功").is_empty());
+
+        let invalid = RouteDefinition::new("bad-scheme", "ftp://127.0.0.1:21");
+        assert!(matches!(
+            application.create(invalid).await,
+            Err(StoreError::Validation(_))
+        ));
     }
 }
