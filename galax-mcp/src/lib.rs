@@ -21,7 +21,7 @@ pub mod transport;
 
 pub use budget::{McpMemoryBudget, McpMemoryReservation};
 pub use dispatcher::{DispatchOutcome, MethodDispatcher};
-pub use gateway::{McpGatewaySnapshot, McpUpstreamConfig};
+pub use gateway::{McpGatewaySnapshot, McpUpstreamConfig, McpUpstreamTarget, parse_mcp_upstream};
 pub use jsonrpc::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, LATEST_PROTOCOL_VERSION, RequestId,
 };

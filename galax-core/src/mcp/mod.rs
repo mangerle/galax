@@ -10,8 +10,7 @@ use crate::ProxyCtx;
 use crate::error::respond_short_circuit;
 use crate::proxy::proxy_err;
 use bytes::Bytes;
-pub use galax_mcp::{McpCtx, TransportMode};
-use galax_router::UpstreamTarget;
+pub use galax_mcp::{McpCtx, McpUpstreamTarget, TransportMode, parse_mcp_upstream};
 use pingora::Result;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -58,21 +57,18 @@ impl McpProtocolAdapter {
         };
 
         let (service_name, prefix_tls, prefix_protocol) =
-            match UpstreamTarget::parse(&raw_service_name) {
-                UpstreamTarget::LoadBalance {
+            match parse_mcp_upstream(&raw_service_name) {
+                McpUpstreamTarget::LoadBalance {
                     service_name,
-                    is_tls,
+                    tls,
                     protocol,
-                } => (service_name, Some(is_tls), Some(protocol)),
-                _ if !raw_service_name.contains("://") => {
-                    (raw_service_name.to_string(), None, None)
-                }
-                UpstreamTarget::Direct { .. } => {
+                } => (service_name, tls, protocol),
+                McpUpstreamTarget::InvalidDirect => {
                     return Some(Err(pingora::Error::new_str(
                         proxy_err::MCP_UPSTREAM_MUST_BE_LB_SERVICE,
                     )));
                 }
-                UpstreamTarget::Mcp => {
+                McpUpstreamTarget::InvalidMcpScheme => {
                     return Some(Err(pingora::Error::new_str(
                         proxy_err::MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME,
                     )));

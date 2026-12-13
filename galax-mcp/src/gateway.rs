@@ -147,18 +147,58 @@ fn build_upstream_configs(
     result
 }
 
+/// 解析后的 MCP 上游目标。
+///
+/// # 设计原理（Why）
+/// 将 `lb://` / `lbs://` / `lbh2://` 等服务发现前缀与裸服务名的解析收敛到协议层统一入口，
+/// 消除快照构建与数据面选点两处重复的 `UpstreamTarget::parse` 分支，确保配置归属与运行时选点语义一致。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpUpstreamTarget {
+    /// 负载均衡服务（当显式带有 `lb://` 类前缀时，`tls` 与 `protocol` 为 `Some`）。
+    LoadBalance {
+        service_name: String,
+        tls: Option<bool>,
+        protocol: Option<UpstreamProtocol>,
+    },
+    /// 非法的直连上游地址（MCP 工具后端仅支持负载均衡服务）。
+    InvalidDirect,
+    /// 非法的 `mcp://` 自引用。
+    InvalidMcpScheme,
+}
+
+/// 统一解析 MCP `upstream` 配置字符串（支持 `lb://` 类前缀与裸服务名）。
+pub fn parse_mcp_upstream(raw_upstream: &str) -> McpUpstreamTarget {
+    match UpstreamTarget::parse(raw_upstream) {
+        UpstreamTarget::LoadBalance {
+            service_name,
+            is_tls,
+            protocol,
+        } => McpUpstreamTarget::LoadBalance {
+            service_name,
+            tls: Some(is_tls),
+            protocol: Some(protocol),
+        },
+        UpstreamTarget::Direct { .. } if !raw_upstream.contains("://") => {
+            McpUpstreamTarget::LoadBalance {
+                service_name: raw_upstream.to_string(),
+                tls: None,
+                protocol: None,
+            }
+        }
+        UpstreamTarget::Direct { .. } => McpUpstreamTarget::InvalidDirect,
+        UpstreamTarget::Mcp => McpUpstreamTarget::InvalidMcpScheme,
+    }
+}
+
 /// 将 MCP upstream 配置归一化为服务级配置使用的裸服务名。
 fn normalize_upstream_service(raw_upstream: &str) -> Option<String> {
-    match UpstreamTarget::parse(raw_upstream) {
-        UpstreamTarget::LoadBalance { service_name, .. } if !service_name.is_empty() => {
+    match parse_mcp_upstream(raw_upstream) {
+        McpUpstreamTarget::LoadBalance { service_name, .. } if !service_name.is_empty() => {
             Some(service_name)
         }
-        UpstreamTarget::Direct { .. } if !raw_upstream.contains("://") => {
-            Some(raw_upstream.to_string())
-        }
-        UpstreamTarget::LoadBalance { .. }
-        | UpstreamTarget::Direct { .. }
-        | UpstreamTarget::Mcp => None,
+        McpUpstreamTarget::LoadBalance { .. }
+        | McpUpstreamTarget::InvalidDirect
+        | McpUpstreamTarget::InvalidMcpScheme => None,
     }
 }
 
