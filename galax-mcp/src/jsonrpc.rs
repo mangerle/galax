@@ -81,40 +81,69 @@ impl<'de> Deserialize<'de> for JsonRpcRequest {
             where
                 A: serde::de::MapAccess<'de>,
             {
+                enum Field {
+                    Jsonrpc,
+                    Id,
+                    Method,
+                    Params,
+                    Ignore,
+                }
+
+                struct FieldVisitor;
+                impl<'de> serde::de::Visitor<'de> for FieldVisitor {
+                    type Value = Field;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("JSON-RPC 请求字段名")
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Field, E> {
+                        Ok(match v {
+                            "jsonrpc" => Field::Jsonrpc,
+                            "id" => Field::Id,
+                            "method" => Field::Method,
+                            "params" => Field::Params,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+
+                struct FieldSeed;
+                impl<'de> serde::de::DeserializeSeed<'de> for FieldSeed {
+                    type Value = Field;
+
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<Field, D::Error> {
+                        deserializer.deserialize_identifier(FieldVisitor)
+                    }
+                }
+
                 let mut jsonrpc: Option<String> = None;
-                let mut id: Option<Value> = None;
+                let mut id: Option<RequestId> = None;
                 let mut id_present = false;
                 let mut method: Option<String> = None;
                 let mut params: Option<Value> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "jsonrpc" => jsonrpc = Some(map.next_value()?),
-                        "id" => {
+                while let Some(field) = map.next_key_seed(FieldSeed)? {
+                    match field {
+                        Field::Jsonrpc => jsonrpc = Some(map.next_value()?),
+                        Field::Id => {
                             id_present = true;
-                            // Value 对 null 原样保留,不经过 Option 的 null 折叠
-                            id = Some(map.next_value()?);
+                            id = map.next_value().map_err(|e| {
+                                // 非法 id 类型(对象/数组/bool 等)构成 Invalid Request:
+                                // 规范 §4.2.3 要求返回 -32600 错误(id 为 null),不能
+                                // 静默回落 null 后按正常请求处理。
+                                serde::de::Error::custom(format!("id 类型不合法: {e}"))
+                            })?;
                         }
-                        "method" => method = Some(map.next_value()?),
-                        "params" => params = Some(map.next_value()?),
-                        _ => {
-                            // 未知扩展字段透传忽略(与 derive 行为一致,不 deny)
+                        Field::Method => method = Some(map.next_value()?),
+                        Field::Params => params = Some(map.next_value()?),
+                        Field::Ignore => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
                 }
-                let id = match id {
-                    // 显式 null 是合法 id(规范 §4.2.3:id 可为 null),回落 None,
-                    // has_id 已标记其出现
-                    Some(Value::Null) => None,
-                    Some(v) => Some(serde_json::from_value(v).map_err(|e| {
-                        // 非法 id 类型(对象/数组/bool 等)构成 Invalid Request:
-                        // 规范 §4.2.3 要求返回 -32600 错误(id 为 null),不能
-                        // 静默回落 null 后按正常请求处理。
-                        serde::de::Error::custom(format!("id 类型不合法: {e}"))
-                    })?),
-                    // 缺席:id 为 None(has_id=false 区分)
-                    None => None,
-                };
                 Ok(JsonRpcRequest {
                     jsonrpc: jsonrpc.ok_or_else(|| serde::de::Error::missing_field("jsonrpc"))?,
                     id,

@@ -99,42 +99,21 @@ impl McpProtocolAdapter {
         Some(Ok(Box::new(peer)))
     }
 
-    /// 上游请求头过滤/清洗处理 (§3.8)。
-    pub fn handle_upstream_request_filter(
-        state: &McpCtx,
-        upstream_request: &mut pingora::http::RequestHeader,
-    ) {
-        data::McpDataPlane::handle_upstream_request_filter(state, upstream_request);
-    }
-
     /// 对 `ProxyCtx` 触发 MCP 上游请求头过滤。
     pub fn on_upstream_request_filter(
         ctx: &mut ProxyCtx,
         upstream_request: &mut pingora::http::RequestHeader,
     ) {
         if let Some(state) = get_mcp_state(ctx) {
-            Self::handle_upstream_request_filter(state, upstream_request);
+            data::McpDataPlane::handle_upstream_request_filter(state, upstream_request);
         }
-    }
-
-    /// 请求体替换机制 (§3.23)。
-    pub fn handle_request_body_filter(state: &mut McpCtx, body: &mut Option<Bytes>) {
-        data::McpDataPlane::handle_request_body_filter(state, body);
     }
 
     /// 对 `ProxyCtx` 触发 MCP 请求体替换。
     pub fn on_request_body_filter(ctx: &mut ProxyCtx, body: &mut Option<Bytes>) {
         if let Some(state) = get_mcp_state(ctx) {
-            Self::handle_request_body_filter(state, body);
+            data::McpDataPlane::handle_request_body_filter(state, body);
         }
-    }
-
-    /// 响应头清洗与状态码改写处理 (§3.8)。
-    pub fn handle_response_filter(
-        state: &McpCtx,
-        response_header: &mut pingora::http::ResponseHeader,
-    ) {
-        data::McpDataPlane::handle_response_filter(state, response_header);
     }
 
     /// 对 `ProxyCtx` 触发 MCP 响应头过滤与 Content-Type 记录。
@@ -147,13 +126,8 @@ impl McpProtocolAdapter {
             {
                 state.upstream_content_type = Some(ct.to_string());
             }
-            Self::handle_response_filter(state, upstream_response);
+            data::McpDataPlane::handle_response_filter(state, upstream_response);
         }
-    }
-
-    /// 响应体缓冲累积与双侧上限截断处理 (§3.12)。
-    pub fn handle_response_body_filter(state: &mut McpCtx, body: &Option<Bytes>, limit: usize) {
-        data::McpDataPlane::handle_response_body_filter(state, body, limit);
     }
 
     /// MCP 响应体组装：缓冲上游体，并在 `end_of_stream` 时构建 JSON-RPC 响应，
@@ -169,7 +143,7 @@ impl McpProtocolAdapter {
 
         if let Some(state) = get_mcp_state(ctx) {
             let limit = state.response_buffer_limit;
-            Self::handle_response_body_filter(state, body, limit);
+            data::McpDataPlane::handle_response_body_filter(state, body, limit);
             if end_of_stream {
                 let svc = state.service_name.as_deref().unwrap_or("aggregate");
                 let tool = state.invoked_tool.as_deref().unwrap_or("unknown");
