@@ -20,6 +20,9 @@ struct MirrorHttpClientError {
     details: String,
 }
 
+/// 流量镜像 HTTP/1 最大响应头数量上限，防止畸形影子后端响应头耗尽内存。
+const MAX_MIRROR_HTTP1_HEADERS: usize = 256;
+
 /// 全局共享流量镜像 HTTP 客户端（复用连接池与 DNS 缓存，避免多插件实例各自建池耗尽 FD）。
 fn shared_mirror_client() -> std::result::Result<&'static Client, MirrorHttpClientError> {
     static CLIENT: OnceLock<std::result::Result<Client, MirrorHttpClientError>> = OnceLock::new();
@@ -27,6 +30,7 @@ fn shared_mirror_client() -> std::result::Result<&'static Client, MirrorHttpClie
         .get_or_init(|| {
             Client::builder()
                 .pool_max_idle_per_host(100)
+                .http1_max_headers(MAX_MIRROR_HTTP1_HEADERS)
                 .build()
                 .map_err(|error| MirrorHttpClientError {
                     details: format!("{error:#}"),
@@ -333,7 +337,18 @@ impl TrafficMirrorPlugin {
                                                 );
                                             }
                                             Err(e) => {
-                                                log::debug!("流量镜像发送失败, target: {}, 错误: {:?}", target_url, e);
+                                                let kind = if e.is_dns() {
+                                                    "DNS 解析异常"
+                                                } else if e.is_timeout() {
+                                                    "请求超时"
+                                                } else {
+                                                    "请求失败"
+                                                };
+                                                log::debug!(
+                                                    "流量镜像{kind}, target: {}, 错误: {:?}",
+                                                    target_url,
+                                                    e
+                                                );
                                             }
                                         }
                                     }

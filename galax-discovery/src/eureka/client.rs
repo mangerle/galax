@@ -24,6 +24,9 @@ struct EurekaHttpClientError {
     details: String,
 }
 
+/// Eureka 客户端 HTTP/1 最大响应头数量上限，防范畸形超大响应头攻击。
+const MAX_EUREKA_HTTP1_HEADERS: usize = 256;
+
 /// 全局复用的异步 HTTP 客户端，充分利用连接池、Keep-Alive 与本地 DNS 缓存。
 fn shared_eureka_client() -> std::result::Result<&'static reqwest::Client, EurekaHttpClientError> {
     static CLIENT: OnceLock<std::result::Result<reqwest::Client, EurekaHttpClientError>> =
@@ -32,6 +35,7 @@ fn shared_eureka_client() -> std::result::Result<&'static reqwest::Client, Eurek
         .get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
+                .http1_max_headers(MAX_EUREKA_HTTP1_HEADERS)
                 .build()
                 .map_err(|error| EurekaHttpClientError {
                     details: format!("{error:#}"),

@@ -16,6 +16,8 @@ use crate::service::{McpRegistry, McpServiceRuntime};
 
 /// 远程/本地 OpenAPI 规范大小上限（8MB），防止误配超大文件触发 OOM。
 pub const MAX_OPENAPI_BYTES: usize = 8 * 1024 * 1024;
+/// OpenAPI HTTP/1 最大响应头数量上限，防止畸形超大响应头攻击。
+const MAX_OPENAPI_HTTP1_HEADERS: usize = 256;
 
 /// 远程 OpenAPI 锁外预取结果：服务 id -> 解析后的工具对或可读错误。
 pub type PrefetchedOpenapi = HashMap<String, Result<Vec<ParsedToolPair>, String>>;
@@ -75,6 +77,7 @@ static OPENAPI_HTTP_CLIENT: LazyLock<std::result::Result<reqwest::Client, OpenAp
     LazyLock::new(|| {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .http1_max_headers(MAX_OPENAPI_HTTP1_HEADERS)
             .redirect(Policy::none())
             .dns_resolver(Arc::new(SsrfSafeResolver))
             .build()
@@ -192,6 +195,19 @@ fn load_local_or_inline_openapi(source: &OpenapiLocation) -> Result<String> {
     }
 }
 
+fn format_openapi_http_error(action: &str, url: &str, error: &reqwest::Error) -> anyhow::Error {
+    let category = if error.is_dns() {
+        "DNS 解析异常"
+    } else if error.is_timeout() {
+        "请求超时"
+    } else if error.is_connect() {
+        "TCP 连接异常"
+    } else {
+        "HTTP 传输异常"
+    };
+    anyhow::anyhow!("{action} [{url}]（{category}）: {error}")
+}
+
 /// 异步拉取远程 OpenAPI 规范（带 SSRF 前置校验、禁用重定向与 8MB 流式上限）。
 ///
 /// # Errors
@@ -203,7 +219,7 @@ pub async fn fetch_remote_openapi(url: &str) -> Result<String> {
         .get(url)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("拉取远程 OpenAPI 失败 [{url}]: {e}"))?
+        .map_err(|e| format_openapi_http_error("拉取远程 OpenAPI 失败", url, &e))?
         .error_for_status()
         .map_err(|e| anyhow::anyhow!("远程 OpenAPI 返回错误状态 [{url}]: {e}"))?;
 
@@ -217,7 +233,7 @@ pub async fn fetch_remote_openapi(url: &str) -> Result<String> {
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| anyhow::anyhow!("流式读取远程 OpenAPI 响应失败 [{url}]: {e}"))?
+        .map_err(|e| format_openapi_http_error("流式读取远程 OpenAPI 响应失败", url, &e))?
     {
         if buf.len().saturating_add(chunk.len()) > MAX_OPENAPI_BYTES {
             bail!("远程 OpenAPI 规范大小超出 8MB 上限 [{url}]");
@@ -342,5 +358,38 @@ paths:
         let registry = build_registry(&services, &PrefetchedOpenapi::new());
         assert!(!registry.is_empty());
         assert_eq!(registry.get("demo").map(|s| s.tools_count()), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_openapi_dns_failure_classification() {
+        struct DenyResolver;
+        impl Resolve for DenyResolver {
+            fn resolve(&self, _name: Name) -> Resolving {
+                Box::pin(async move {
+                    Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "mock dns failure",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>)
+                })
+            }
+        }
+        let client = reqwest::Client::builder()
+            .dns_resolver(Arc::new(DenyResolver))
+            .http1_max_headers(MAX_OPENAPI_HTTP1_HEADERS)
+            .build()
+            .unwrap();
+        let err = client
+            .get("http://openapi-missing.invalid/spec.yaml")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_dns());
+        let formatted = format_openapi_http_error(
+            "拉取远程 OpenAPI 失败",
+            "http://openapi-missing.invalid/spec.yaml",
+            &err,
+        );
+        assert!(formatted.to_string().contains("DNS 解析异常"));
     }
 }

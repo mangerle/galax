@@ -6,6 +6,19 @@ use super::client::EurekaDiscoveryClient;
 use super::model::{EurekaFetchError, EurekaResponseRoot, FetchAppsResult};
 use crate::ServiceInstance;
 
+/// 对 reqwest 底层错误进行细粒度归类，优先识别 DNS 解析异常以便故障定位。
+fn classify_eureka_request_error(phase: &str, error: &reqwest::Error) -> String {
+    if error.is_dns() {
+        format!("{phase}失败（DNS 解析异常）: {error:?}")
+    } else if error.is_timeout() {
+        format!("{phase}超时: {error:?}")
+    } else if error.is_connect() {
+        format!("{phase}失败（TCP 连接异常）: {error:?}")
+    } else {
+        format!("{phase}失败: {error:?}")
+    }
+}
+
 impl EurekaDiscoveryClient {
     pub(super) async fn fetch_eureka_apps(
         client: &reqwest::Client,
@@ -38,7 +51,7 @@ impl EurekaDiscoveryClient {
                     .await
                     .map_err(|error| EurekaFetchError::Request {
                         url: url.clone(),
-                        details: format!("HTTP 请求失败: {error:?}"),
+                        details: classify_eureka_request_error("HTTP 请求", &error),
                     })?;
                 let status = response.status();
                 let mut resp =
@@ -55,7 +68,7 @@ impl EurekaDiscoveryClient {
                         .await
                         .map_err(|error| EurekaFetchError::Request {
                             url: url.clone(),
-                            details: format!("读取响应失败: {error:?}"),
+                            details: classify_eureka_request_error("读取响应", &error),
                         })?
                 {
                     if bytes.len().saturating_add(chunk.len()) > MAX_EUREKA_BODY_BYTES {
@@ -172,4 +185,71 @@ pub(crate) fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
     }
 
     Ok((hashcode, map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    struct FailingResolver;
+
+    impl Resolve for FailingResolver {
+        fn resolve(&self, name: Name) -> Resolving {
+            let host = name.as_str().to_string();
+            Box::pin(async move {
+                let err = std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("模拟 DNS 解析失败: {host}"),
+                );
+                Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>) as Result<Addrs, _>
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_eureka_apps_classifies_dns_failure() {
+        let client = reqwest::Client::builder()
+            .dns_resolver(Arc::new(FailingResolver))
+            .build()
+            .unwrap();
+        let urls = vec!["http://eureka.invalid:8761/eureka/apps".to_string()];
+        let cursor = Arc::new(AtomicUsize::new(0));
+
+        let err = EurekaDiscoveryClient::fetch_eureka_apps(&client, &urls, &None, &None, &cursor)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DNS 解析异常"),
+            "DNS 故障应被 Error::is_dns() 精准识别: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_eureka_client_rejects_excessive_http1_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = String::from("HTTP/1.1 200 OK\r\n");
+                for i in 0..300 {
+                    raw.push_str(&format!("X-Extra-{i}: value\r\n"));
+                }
+                raw.push_str("Content-Length: 2\r\n\r\n{}");
+                let _ = socket.write_all(raw.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .http1_max_headers(256)
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/eureka/apps");
+        let res = client.get(&url).send().await;
+        assert!(res.is_err(), "超出 http1_max_headers 上限的响应必须被拒绝");
+    }
 }
