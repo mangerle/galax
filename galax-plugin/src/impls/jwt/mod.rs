@@ -505,6 +505,9 @@ fn jwt_error_message(kind: &ErrorKind) -> String {
         ErrorKind::InvalidIssuer => "JWT 签发者(iss)不匹配".to_string(),
         ErrorKind::InvalidAudience => "JWT 受众(aud)不匹配".to_string(),
         ErrorKind::ImmatureSignature => "JWT 尚未生效(nbf)".to_string(),
+        ErrorKind::InvalidAlgorithm => "JWT 签名算法不匹配".to_string(),
+        ErrorKind::InvalidClaimFormat(_) => "JWT 声明格式无效".to_string(),
+        ErrorKind::MissingRequiredClaim(_) => "JWT 缺少必需声明".to_string(),
         ErrorKind::InvalidToken => "JWT 格式无效".to_string(),
         // 其余错误类型不向客户端回显 Debug 串(可能泄露内部细节,如缺失的 claim 名)
         _ => "JWT 验证失败".to_string(),

@@ -8,7 +8,7 @@ use crate::application::{
 use crate::handlers::common::LoginRateLimiter;
 use galax_config::{ConfigStore, ConfigStoreHandle};
 use galax_core::Gateway;
-use jsonwebtoken::{DecodingKey, EncodingKey};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +34,8 @@ pub struct AppState {
     pub(crate) jwt_encoding_key: EncodingKey,
     /// 预构建的 JWT 验签密钥
     pub(crate) jwt_decoding_key: DecodingKey,
+    /// 预构建的 JWT 校验规则（锁定 HS256、强制 nbf 与 exp/sub，避免每次请求重复堆分配）
+    pub(crate) jwt_validation: Validation,
     /// 登录失败限流器(按用户名 + IP,防暴力破解)
     pub(crate) login_limiter: LoginRateLimiter,
     /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
@@ -145,6 +147,9 @@ async fn start_console_server(
         .map_err(|e| format!("初始化控制台 JWT 签名密钥失败: {e}"))?;
     let jwt_decoding_key = DecodingKey::from_secret(&jwt_secret_bytes)
         .map_err(|e| format!("初始化控制台 JWT 验签密钥失败: {e}"))?;
+    let mut jwt_validation = Validation::new(Algorithm::HS256);
+    jwt_validation.validate_nbf = true;
+    jwt_validation.set_required_spec_claims(&["exp", "sub"]);
     let metrics = Arc::new(
         ConsoleMetrics::try_new().map_err(|error| format!("注册控制台指标失败: {error}"))?,
     );
@@ -156,6 +161,7 @@ async fn start_console_server(
         metrics,
         jwt_encoding_key,
         jwt_decoding_key,
+        jwt_validation,
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),
     });

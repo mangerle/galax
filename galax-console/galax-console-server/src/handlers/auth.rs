@@ -7,7 +7,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use jsonwebtoken::{EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{EncodingKey, Header, decode, encode};
 use serde::{Deserialize, Serialize};
 
 use super::common::*;
@@ -87,9 +87,7 @@ pub async fn auth_middleware(
         None => return unauthorized("未登录或缺少认证信息"),
     };
 
-    let validation = Validation::default();
-
-    match decode::<Claims>(&token, &state.jwt_decoding_key, &validation) {
+    match decode::<Claims>(&token, &state.jwt_decoding_key, &state.jwt_validation) {
         Ok(token_data) => {
             // 撤销语义:被删除的用户、被降级的管理员、以及改密前的旧 token 在有效期内
             // 不得继续生效。回查当前配置中的用户存在性、角色与最后更新时间(updated_at)。

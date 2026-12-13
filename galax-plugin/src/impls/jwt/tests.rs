@@ -273,3 +273,105 @@ async fn test_extract_token_caps_query_candidates_to_prevent_dos() {
         PluginAction::ShortCircuit { status: 401, .. }
     ));
 }
+
+#[tokio::test]
+async fn test_jwt_rejects_unknown_crit_header_and_type_confused_claims() {
+    use base64::Engine;
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let secret = "super-secret-key-for-v12-security-tests";
+    let config = JwtConfig {
+        secret: Some(secret.to_string()),
+        public_key: None,
+        algorithm: "HS256".to_string(),
+        header_name: Some("Authorization".to_string()),
+        token_prefix: Some("Bearer ".to_string()),
+        query_name: None,
+        issuer: Some("galax-issuer".to_string()),
+        audience: Some("galax-audience".to_string()),
+        leeway_seconds: None,
+        require_exp: false,
+        inject_claims: None,
+        hide_credentials: false,
+    };
+    let plugin = JwtPlugin::new(config).unwrap();
+
+    // 1. 构造带合法 HMAC 签名但包含未知 crit 关键扩展头的 Token，验证会被拒绝
+    let header_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"alg":"HS256","typ":"JWT","crit":["x-unknown-ext"]}"#);
+    let claims_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(r#"{"sub":"alice","iss":"galax-issuer","aud":"galax-audience"}"#);
+    let signing_input = format!("{header_b64}.{claims_b64}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(signing_input.as_bytes());
+    let sig_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    let crit_token = format!("{signing_input}.{sig_b64}");
+
+    let req_crit = format!(
+        "GET /test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {crit_token}\r\n\r\n"
+    );
+    let mut session = crate::impls::test_support::mock_session(req_crit.as_bytes()).await;
+    let mut ctx = PluginCtx::default();
+    let act = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await
+        .unwrap();
+    assert!(
+        matches!(act, PluginAction::ShortCircuit { status: 401, .. }),
+        "包含未知 crit 扩展头的 Token 必须被拒绝"
+    );
+
+    // 2. 构造 iss 类型混淆（数值替代字符串）的合法签名 Token，验证会被拒绝
+    let confused_claims = serde_json::json!({
+        "sub": "alice",
+        "iss": 12345,
+        "aud": "galax-audience"
+    });
+    let confused_token = encode(
+        &Header::default(),
+        &confused_claims,
+        &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    let req_confused = format!(
+        "GET /test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {confused_token}\r\n\r\n"
+    );
+    let mut session = crate::impls::test_support::mock_session(req_confused.as_bytes()).await;
+    let mut ctx = PluginCtx::default();
+    let act = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await
+        .unwrap();
+    assert!(
+        matches!(act, PluginAction::ShortCircuit { status: 401, .. }),
+        "声明类型混淆的 Token 必须被拒绝"
+    );
+}
+
+#[test]
+fn test_jwt_rejects_empty_and_weak_hmac_secret() {
+    for weak_secret in ["", "short-key"] {
+        let config = JwtConfig {
+            secret: Some(weak_secret.to_string()),
+            public_key: None,
+            algorithm: "HS256".to_string(),
+            header_name: None,
+            token_prefix: None,
+            query_name: None,
+            issuer: None,
+            audience: None,
+            leeway_seconds: None,
+            require_exp: false,
+            inject_claims: None,
+            hide_credentials: false,
+        };
+        assert!(
+            JwtPlugin::new(config).is_err(),
+            "空密钥或过短 HMAC 密钥 [{weak_secret}] 必须被拒绝"
+        );
+    }
+}
