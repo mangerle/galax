@@ -95,7 +95,7 @@ impl SystemInfo {
             galax_config::DynamicConfigSpec::Mysql { url } => (
                 "Mysql".to_string(),
                 // 脱敏连接串中的用户名:密码段，避免凭证明文出现在系统信息页
-                galax_config::store::mysql::mask_mysql_url(url),
+                galax_model::secret::mask_mysql_url(url),
             ),
         };
         let discovery_types = config

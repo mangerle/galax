@@ -1,4 +1,4 @@
-use galax_config::UpstreamProtocol;
+use galax_model::UpstreamProtocol;
 use galax_model::{
     HeaderMatch, Predicates, RegexSpec, RouteDefinition, TimeoutConfig, UpstreamTarget,
 };

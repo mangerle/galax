@@ -30,12 +30,12 @@ pub async fn update_service_config(
     Json(payload): Json<ServiceConfigPayload>,
 ) -> impl IntoResponse {
     let protocol = match payload.protocol.as_deref() {
-        None | Some("http") => galax_config::UpstreamProtocol::Http,
-        Some("h2") => galax_config::UpstreamProtocol::Http2,
-        Some("websocket") => galax_config::UpstreamProtocol::WebSocket,
+        None | Some("http") => galax_model::UpstreamProtocol::Http,
+        Some("h2") => galax_model::UpstreamProtocol::Http2,
+        Some("websocket") => galax_model::UpstreamProtocol::WebSocket,
         Some(other) => return bad_request(format!("未知的协议类型: {other}")),
     };
-    let service = galax_config::ServiceConfig {
+    let service = galax_model::ServiceConfig {
         lb_policy: payload.lb_policy,
         protocol,
         tls: payload.tls.unwrap_or(false),

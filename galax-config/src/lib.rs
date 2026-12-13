@@ -14,11 +14,7 @@ pub mod dynamic;
 pub mod startup;
 pub mod store;
 
-pub use dynamic::{
-    AdminConfig, CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig,
-    McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig, ServiceConfig,
-    UpstreamProtocol, parse_dynamic_config,
-};
+pub use dynamic::parse_dynamic_config;
 
 pub use startup::{
     AccessLogConfig, AccessLogFormat, AccessLogQueryPolicy, AdminConsoleConfig, AnsiMode,

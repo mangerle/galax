@@ -36,14 +36,14 @@ pub async fn create_domain(
     }
     let https_mode = if payload.protocol == "https" {
         if payload.must_https {
-            galax_config::HttpsMode::Force
+            galax_model::HttpsMode::Force
         } else {
-            galax_config::HttpsMode::On
+            galax_model::HttpsMode::On
         }
     } else {
-        galax_config::HttpsMode::Off
+        galax_model::HttpsMode::Off
     };
-    let domain = galax_config::DomainConfig {
+    let domain = galax_model::DomainConfig {
         host: payload.name,
         certificate_id: payload.cert_identifier.filter(|value| !value.is_empty()),
         https_mode,

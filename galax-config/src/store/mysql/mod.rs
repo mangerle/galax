@@ -28,7 +28,7 @@ use crate::store::{
     StoreError, diff_configs,
 };
 
-use crate::dynamic::DynamicConfig;
+use galax_model::DynamicConfig;
 
 /// 配置表作用域键。
 const GLOBAL_CONFIG_KEY: &str = "global";

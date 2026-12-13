@@ -16,8 +16,8 @@ use crate::store::{
     StoreError, diff_configs,
 };
 
-use crate::dynamic::DynamicConfig;
 use crate::dynamic::parse_dynamic_config;
+use galax_model::DynamicConfig;
 
 /// 构造 Nacos 配置中心客户端公共属性（`ClientProps`）并返回是否启用认证插件。
 fn build_nacos_client_props(

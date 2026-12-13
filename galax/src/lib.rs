@@ -12,10 +12,11 @@ use pingora::server::Server;
 use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
-use galax_config::{ConfigStoreHandle, GatewayConfig, RuntimeConfig};
+use galax_config::{ConfigStoreHandle, GatewayConfig};
 use galax_control::{ControlPlaneConfig, ControlPlaneService};
 use galax_core::Gateway;
 use galax_lb::LoadBalancerRegistry;
+use galax_model::RuntimeConfig;
 
 /// 构建网关代理服务(包含 HTTP/HTTPS 双协议监听配置),注册到 Pingora 服务器。
 fn setup_gateway_proxy(

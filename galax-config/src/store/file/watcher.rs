@@ -12,8 +12,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::super::contracts::{ChangeMask, ConfigNotification, DiscoveryDiff, diff_configs};
-use crate::dynamic::DynamicConfig;
 use crate::store::file::store::FileConfigStore;
+use galax_model::DynamicConfig;
 
 /// 计算用于挂载 inotify 监听的有效父目录。
 pub(crate) fn effective_parent(path: &Path) -> PathBuf {

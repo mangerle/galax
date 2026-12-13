@@ -10,7 +10,8 @@ use super::super::contracts::{
     ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError,
 };
 use super::watcher::{effective_parent, spawn_watcher};
-use crate::dynamic::{DynamicConfig, parse_dynamic_config};
+use crate::dynamic::parse_dynamic_config;
+use galax_model::DynamicConfig;
 
 /// 基于本地文件系统的动态配置(单文件模式)。
 #[derive(Debug)]

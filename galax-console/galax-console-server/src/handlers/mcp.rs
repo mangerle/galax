@@ -13,12 +13,12 @@ use crate::service::{ApiResponse, AppState};
 /// Local OpenAPI 源等价于服务器任意文件读取，仅允许管理员配置。
 fn reject_local_source_for_user(
     current: &CurrentUser,
-    source: &galax_config::OpenapiLocation,
+    source: &galax_model::OpenapiLocation,
 ) -> Option<Response> {
     if current.role == galax_model::UserRole::Admin {
         return None;
     }
-    if matches!(source, galax_config::OpenapiLocation::Local { .. }) {
+    if matches!(source, galax_model::OpenapiLocation::Local { .. }) {
         return Some(error_response(
             StatusCode::FORBIDDEN,
             403,
@@ -44,7 +44,7 @@ pub async fn get_mcp_services(State(state): State<Arc<AppState>>) -> impl IntoRe
 pub async fn create_mcp_service(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
-    Json(payload): Json<galax_config::McpServiceConfig>,
+    Json(payload): Json<galax_model::McpServiceConfig>,
 ) -> impl IntoResponse {
     if let Some(response) = reject_local_source_for_user(&current, &payload.openapi.source) {
         return response;
@@ -61,7 +61,7 @@ pub async fn update_mcp_service(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
     AxumPath(service_id): AxumPath<String>,
-    Json(payload): Json<galax_config::McpServiceConfig>,
+    Json(payload): Json<galax_model::McpServiceConfig>,
 ) -> impl IntoResponse {
     if let Some(response) = reject_local_source_for_user(&current, &payload.openapi.source) {
         return response;

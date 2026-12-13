@@ -1,9 +1,5 @@
 use anyhow::{Context, Result};
-pub use galax_model::{
-    AdminConfig, CertificateConfig, DomainConfig, DynamicConfig, HealthCheckConfig, HttpsMode,
-    McpGlobalConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation, RouteDefinition,
-    RuntimeConfig, ServiceConfig, UpstreamProtocol,
-};
+use galax_model::DynamicConfig;
 
 /// 从 YAML 字符串反序列化 [`DynamicConfig`] 并做语义校验。
 ///
