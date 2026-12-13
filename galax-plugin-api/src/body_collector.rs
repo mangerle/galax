@@ -71,6 +71,24 @@ pub fn check_content_length_limit(
     }
 }
 
+/// 统一构造 503 全局内存预算耗尽短路响应。
+fn budget_exhausted_action() -> PluginAction {
+    PluginAction::reject(
+        503,
+        "Service Unavailable",
+        "全局 Body 缓冲内存配额耗尽，请稍后重试",
+    )
+}
+
+/// 统一构造 413 请求体超限短路响应。
+fn payload_too_large_action(limit: usize) -> PluginAction {
+    PluginAction::reject(
+        413,
+        "Payload Too Large",
+        &format!("请求体大小超出限制，最大允许 {} 字节", limit),
+    )
+}
+
 /// 驱动 `BodyBufferCollector` 并自动将超限/预算耗尽转换为标准 `PluginAction` 的结果。
 pub enum BodyCollectStep {
     /// 正在缓冲中间分块，应继续放行等待后续分块。
@@ -148,14 +166,33 @@ impl BodyBufferCollector {
         }
     }
 
+    /// 收紧允许缓冲的最大字节数（用于同一请求上多个共享收集器的插件取最小上限）。
+    pub(crate) fn tighten_limit(&mut self, max_size: usize) {
+        if max_size < self.max_size {
+            self.max_size = max_size;
+            if !self.exceeded && self.buffer.len() > max_size {
+                self.exceeded = true;
+                self.retained_len = self.buffer.len();
+                let _ = std::mem::take(&mut self.buffer);
+                self.reservation.clear();
+            }
+        }
+    }
+
     /// 处理一个传入的数据分块。
     ///
-    /// - 自动从 `body` 中 `take()` 出分块字节（使原 `*body = None`），避免数据提前泄漏；
+    /// - 在分块未结束（`end_of_stream == false`）且需要继续扣留时，吸收分块字节并将 `*body`
+    ///   设为 `Some(Bytes::new())`（遵循 Pingora `*body = None` 表示 EOF、`Some(空)` 表示
+    ///   暂缓发送的流控契约），避免提前向上游泄漏数据或触发 `Upstream PrematureBodyEnd`；
     /// - 检查累积大小是否超过 `max_size`，超限立即标记 `exceeded` 并返回 `BufferResult::Exceeded`；
     /// - 当 `end_of_stream` 为 `true` 时，若未超限则返回完整的 `BufferResult::Completed`。
     pub fn collect_chunk(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> BufferResult {
         let taken = body.take();
-        self.handle_chunk_inner(taken.as_ref(), end_of_stream, |chunk| chunk.clone())
+        let result = self.handle_chunk_inner(taken.as_ref(), end_of_stream, |chunk| chunk.clone());
+        if matches!(result, BufferResult::Buffering) {
+            *body = Some(Bytes::new());
+        }
+        result
     }
 
     /// 旁路观察一个传入的数据分块（不修改或消费原 `*body`，供响应缓存、流量镜像等透明旁路插件复用）。
@@ -265,21 +302,85 @@ impl BodyBufferCollector {
             BufferResult::Buffering => BodyCollectStep::Buffering,
             BufferResult::BudgetExhausted => {
                 let _ = plugin_name;
-                BodyCollectStep::ShortCircuit(PluginAction::reject(
-                    503,
-                    "Service Unavailable",
-                    "全局 Body 缓冲内存配额耗尽，请稍后重试",
-                ))
+                BodyCollectStep::ShortCircuit(budget_exhausted_action())
             }
             BufferResult::Exceeded {
                 current_len: _,
                 limit,
-            } => BodyCollectStep::ShortCircuit(PluginAction::reject(
-                413,
-                "Payload Too Large",
-                &format!("请求体大小超出限制，最大允许 {} 字节", limit),
-            )),
+            } => BodyCollectStep::ShortCircuit(payload_too_large_action(limit)),
             BufferResult::Completed(full_bytes) => BodyCollectStep::Completed(full_bytes),
+        }
+    }
+}
+
+/// 请求级共享完整 Body 缓冲协调器。
+///
+/// # 设计原理（Why）
+/// 当请求同时经过 `WafLite`、`RequestValidator`、`RequestTransform`、`ApiSignature` 等多个
+/// 全量请求体插件时，原本每个插件各自持有独立的 `BodyBufferCollector` 并独立申请全局配额与
+/// 槽位堆状态；抽取为请求级单一缓冲器后：
+/// 1. 首个全量插件完成聚合后，将完整 `Bytes` 快照缓存于 `completed`；
+/// 2. 后续未发生字节变更的插件在 `end_of_stream` 阶段按指针与长度 O(1) 零拷贝复用同一份 `Bytes`，
+///    消除重复 `BodyBufferCollector` 分配与重复配额占用；
+/// 3. 若前置 `RequestDecompression` 等插件替换了 `*body` 内容，自动按新插件上限校验并刷新快照。
+#[derive(Debug)]
+pub struct SharedRequestBody {
+    collector: BodyBufferCollector,
+    completed: Option<Bytes>,
+}
+
+impl SharedRequestBody {
+    /// 初始化请求级共享体缓冲协调器。
+    pub fn new(max_size: usize, budget: BodyMemoryBudget, capacity_hint: usize) -> Self {
+        Self {
+            collector: BodyBufferCollector::with_budget_and_capacity(
+                max_size,
+                budget,
+                capacity_hint,
+            ),
+            completed: None,
+        }
+    }
+
+    /// 驱动当前插件对共享请求体的一次分块/完结读取。
+    pub fn drive_or_reject(
+        &mut self,
+        plugin_name: &str,
+        max_size: usize,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> BodyCollectStep {
+        if let Some(ref cached) = self.completed {
+            if !end_of_stream {
+                if body.as_ref().is_none_or(Bytes::is_empty) {
+                    *body = Some(Bytes::new());
+                }
+                return BodyCollectStep::Buffering;
+            }
+            let Some(cur) = body.as_ref() else {
+                return BodyCollectStep::Completed(Bytes::new());
+            };
+            if cur.len() > max_size {
+                return BodyCollectStep::ShortCircuit(payload_too_large_action(max_size));
+            }
+            if cur.as_ptr() == cached.as_ptr() && cur.len() == cached.len() {
+                return BodyCollectStep::Completed(cached.clone());
+            }
+            let updated = cur.clone();
+            self.completed = Some(updated.clone());
+            return BodyCollectStep::Completed(updated);
+        }
+
+        self.collector.tighten_limit(max_size);
+        match self
+            .collector
+            .drive_or_reject(plugin_name, body, end_of_stream)
+        {
+            BodyCollectStep::Completed(full_bytes) => {
+                self.completed = Some(full_bytes.clone());
+                BodyCollectStep::Completed(full_bytes)
+            }
+            step => step,
         }
     }
 }
@@ -296,7 +397,10 @@ mod tests {
         let mut chunk1 = Some(Bytes::from_static(b"hello "));
         let res1 = collector.collect_chunk(&mut chunk1, false);
         assert_eq!(res1, BufferResult::Buffering);
-        assert!(chunk1.is_none(), "中间块必须被扣留清空为 None");
+        assert!(
+            chunk1.as_ref().is_some_and(Bytes::is_empty),
+            "中间块扣留时必须置为空 Bytes 占位，遵循 Pingora 非 EOF 语义"
+        );
         assert_eq!(collector.current_len(), 6);
 
         // 块 2 (结束块)

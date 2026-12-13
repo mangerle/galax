@@ -1,4 +1,3 @@
-use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -128,10 +127,8 @@ pub struct WafLiteConfig {
     pub body_limit: usize,
 }
 
-/// 暂存在 PluginCtx 中的 WAF 请求体状态
-struct WafBodyState {
-    collector: BodyBufferCollector,
-}
+/// 暂存在 PluginCtx 中的 WAF 请求体激活标记（零堆分配内联存储）
+struct WafBodyState;
 
 struct CompiledWafRules {
     rules: Vec<WafRule>,
@@ -265,14 +262,17 @@ impl WafLitePlugin {
         end_of_stream: bool,
         ctx: &mut PluginCtx,
     ) -> anyhow::Result<PluginAction> {
-        let Some(state) = ctx.get_state_mut::<WafBodyState>() else {
+        if !ctx.has_state::<WafBodyState>() {
             return Ok(PluginAction::Continue);
-        };
+        }
 
-        let full_bytes = match state
-            .collector
-            .drive_or_reject("WafLite", body, end_of_stream)
-        {
+        let full_bytes = match ctx.drive_shared_request_body(
+            "WafLite",
+            self.body_limit,
+            self.body_budget.get(),
+            body,
+            end_of_stream,
+        ) {
             crate::BodyCollectStep::Buffering => return Ok(PluginAction::Continue),
             crate::BodyCollectStep::ShortCircuit(action) => return Ok(action),
             crate::BodyCollectStep::Completed(bytes) => bytes,
@@ -401,13 +401,10 @@ impl GatewayPlugin for WafLitePlugin {
                     || starts_ci("video/");
 
                 if !is_binary {
-                    let state = WafBodyState {
-                        collector: BodyBufferCollector::with_budget(
-                            self.body_limit,
-                            self.body_budget.get(),
-                        ),
-                    };
-                    ctx.set_state(state);
+                    if let Some(hint) = crate::parse_content_length(&req_header.headers) {
+                        ctx.hint_request_body_capacity(hint);
+                    }
+                    ctx.set_state(WafBodyState);
                 }
             }
 
@@ -422,22 +419,23 @@ impl GatewayPlugin for WafLitePlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let full_bytes = {
-            let Some(state) = ctx.get_state_mut::<WafBodyState>() else {
+        if !ctx.has_state::<WafBodyState>() {
+            return HookOutput::Ready(Ok(PluginAction::Continue));
+        }
+        let full_bytes = match ctx.drive_shared_request_body(
+            "WafLite",
+            self.body_limit,
+            self.body_budget.get(),
+            body,
+            end_of_stream,
+        ) {
+            crate::BodyCollectStep::Buffering => {
                 return HookOutput::Ready(Ok(PluginAction::Continue));
-            };
-            match state
-                .collector
-                .drive_or_reject("WafLite", body, end_of_stream)
-            {
-                crate::BodyCollectStep::Buffering => {
-                    return HookOutput::Ready(Ok(PluginAction::Continue));
-                }
-                crate::BodyCollectStep::ShortCircuit(action) => {
-                    return HookOutput::Ready(Ok(action));
-                }
-                crate::BodyCollectStep::Completed(bytes) => bytes,
             }
+            crate::BodyCollectStep::ShortCircuit(action) => {
+                return HookOutput::Ready(Ok(action));
+            }
+            crate::BodyCollectStep::Completed(bytes) => bytes,
         };
         if full_bytes.is_empty() {
             return HookOutput::Ready(Ok(PluginAction::Continue));

@@ -412,7 +412,7 @@ mod tests {
             .response_body_filter(&mut session, &mut chunk1, false, &mut ctx)
             .unwrap();
         assert_eq!(act1, ResponseBodyAction::Continue);
-        assert!(chunk1.is_none());
+        assert!(chunk1.as_ref().is_some_and(Bytes::is_empty));
 
         // 块 2: 结束，脱敏并写回
         let mut chunk2 = Some(Bytes::from_static(b"\"ok\":true}"));

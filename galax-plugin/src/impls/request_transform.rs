@@ -1,11 +1,10 @@
 use super::transform_ops::{
     CompiledTransformOp, TransformOp, apply_compiled_transforms, compile_transforms,
 };
-use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
-    JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_json_body_chunk,
-    prepare_json_body_collector,
+    JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_shared_json_body_chunk,
+    prepare_json_body_pipeline,
 };
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -30,10 +29,8 @@ pub struct RequestTransformConfig {
     pub max_body_size: usize,
 }
 
-/// 暂存在 GatewayCtx 中的转换状态
-struct RequestTransformState {
-    collector: BodyBufferCollector,
-}
+/// 暂存在 GatewayCtx 中的转换激活标记（零堆分配内联存储）
+struct RequestTransformState;
 
 /// 异步卸载阈值：请求体超过 16KB 时移交 `spawn_blocking` 执行 JSON 解析与序列化
 const BLOCKING_TRANSFORM_THRESHOLD: usize = 16 * 1024;
@@ -113,9 +110,9 @@ impl GatewayPlugin for RequestTransformPlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready(Ok(
-            match prepare_json_body_collector(
+            match prepare_json_body_pipeline(
                 session,
-                &self.body_budget,
+                ctx,
                 JsonBodyPreflightOptions {
                     plugin_name: "RequestTransform",
                     max_body_size: self.max_body_size,
@@ -123,11 +120,11 @@ impl GatewayPlugin for RequestTransformPlugin {
                     strip_content_length: true,
                 },
             ) {
-                Ok(Some(collector)) => {
-                    ctx.set_state(RequestTransformState { collector });
+                Ok(true) => {
+                    ctx.set_state(RequestTransformState);
                     PluginAction::Continue
                 }
-                Ok(None) => PluginAction::Continue,
+                Ok(false) => PluginAction::Continue,
                 Err(reject) => reject,
             },
         ))
@@ -140,24 +137,24 @@ impl GatewayPlugin for RequestTransformPlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let full_bytes = {
-            let Some(state) = ctx.get_state_mut::<RequestTransformState>() else {
+        if !ctx.has_state::<RequestTransformState>() {
+            return HookOutput::Ready(Ok(PluginAction::Continue));
+        }
+        let full_bytes = match drive_shared_json_body_chunk(
+            "RequestTransform",
+            self.max_body_size,
+            &self.body_budget,
+            ctx,
+            body,
+            end_of_stream,
+        ) {
+            JsonBodyChunkOutcome::Buffering | JsonBodyChunkOutcome::Empty => {
                 return HookOutput::Ready(Ok(PluginAction::Continue));
-            };
-            match drive_json_body_chunk(
-                "RequestTransform",
-                &mut state.collector,
-                body,
-                end_of_stream,
-            ) {
-                JsonBodyChunkOutcome::Buffering | JsonBodyChunkOutcome::Empty => {
-                    return HookOutput::Ready(Ok(PluginAction::Continue));
-                }
-                JsonBodyChunkOutcome::ShortCircuit(action) => {
-                    return HookOutput::Ready(Ok(action));
-                }
-                JsonBodyChunkOutcome::Ready(bytes) => bytes,
             }
+            JsonBodyChunkOutcome::ShortCircuit(action) => {
+                return HookOutput::Ready(Ok(action));
+            }
+            JsonBodyChunkOutcome::Ready(bytes) => bytes,
         };
 
         let cached_dom = ctx.take_cached_request_json_if_matches(&full_bytes);
@@ -274,11 +271,9 @@ mod tests {
 
         let mut session = crate::impls::test_support::mock_empty_session();
         let mut ctx = PluginCtx::default();
-        ctx.set_state(RequestTransformState {
-            collector: BodyBufferCollector::new(20),
-        });
+        ctx.set_state(RequestTransformState);
 
-        // 块 1: 扣留
+        // 块 1: 扣留为占位空 Bytes
         let mut chunk1 = Some(Bytes::from_static(b"{\"a\":"));
         let act1 = plugin
             .request_body_filter(&mut session, &mut chunk1, false, &mut ctx)
@@ -286,7 +281,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(act1, PluginAction::Continue);
-        assert!(chunk1.is_none());
+        assert!(chunk1.as_ref().is_some_and(Bytes::is_empty));
 
         // 块 2: 结束，转换并写回
         let mut chunk2 = Some(Bytes::from_static(b"1}"));
@@ -302,12 +297,18 @@ mod tests {
         assert_eq!(parsed["a"], 1);
 
         // 超限测试
+        let small_plugin = RequestTransformPlugin::new(RequestTransformConfig {
+            operations: vec![TransformOp::Set {
+                path: "$.tag".to_string(),
+                value: serde_json::Value::String("v1".to_string()),
+            }],
+            max_body_size: 10,
+        })
+        .unwrap();
         let mut ctx_overflow = PluginCtx::default();
-        ctx_overflow.set_state(RequestTransformState {
-            collector: BodyBufferCollector::new(10),
-        });
+        ctx_overflow.set_state(RequestTransformState);
         let mut big = Some(Bytes::from_static(b"123456789012345"));
-        let act_overflow = plugin
+        let act_overflow = small_plugin
             .request_body_filter(&mut session, &mut big, false, &mut ctx_overflow)
             .resolve()
             .await

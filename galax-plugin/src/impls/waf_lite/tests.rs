@@ -152,9 +152,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     .unwrap();
 
     let mut ctx = PluginCtx::default();
-    ctx.set_state(WafBodyState {
-        collector: BodyBufferCollector::new(1024),
-    });
+    ctx.set_state(WafBodyState);
 
     // 构造两个分块的恶意请求：chunk1 = "user=admin' ", chunk2 = "OR 1=1 --"
     let mut chunk1 = Some(Bytes::from_static(b"user=admin' "));
@@ -162,7 +160,10 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
         .process_body_chunk(&mut chunk1, false, &mut ctx)
         .unwrap();
     assert_eq!(act1, PluginAction::Continue);
-    assert!(chunk1.is_none(), "未结束时 chunk 必须被暂扣 (*body = None)");
+    assert!(
+        chunk1.as_ref().is_some_and(Bytes::is_empty),
+        "未结束时 chunk 必须暂扣为空 Bytes 占位"
+    );
 
     let mut chunk2 = Some(Bytes::from_static(b"OR 1=1 --"));
     let act2 = plugin
@@ -181,16 +182,17 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
 
     // 测试正常分块请求完整放行
     let mut ctx_safe = PluginCtx::default();
-    ctx_safe.set_state(WafBodyState {
-        collector: BodyBufferCollector::new(1024),
-    });
+    ctx_safe.set_state(WafBodyState);
 
     let mut safe_chunk1 = Some(Bytes::from_static(b"user=alice&"));
     let act1 = plugin
         .process_body_chunk(&mut safe_chunk1, false, &mut ctx_safe)
         .unwrap();
     assert_eq!(act1, PluginAction::Continue);
-    assert!(safe_chunk1.is_none(), "未结束时 chunk 必须被暂扣");
+    assert!(
+        safe_chunk1.as_ref().is_some_and(Bytes::is_empty),
+        "未结束时 chunk 必须暂扣为空 Bytes 占位"
+    );
 
     let mut safe_chunk2 = Some(Bytes::from_static(b"action=login"));
     let act2 = plugin
@@ -204,12 +206,18 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     );
 
     // 测试超限拦截防 DoS
+    let small_waf = WafLitePlugin::new(WafLiteConfig {
+        mode: WafMode::Block,
+        rules: vec![WafRule::SqlInjection, WafRule::Xss],
+        reject_status: 403,
+        inspect_body: true,
+        body_limit: 10,
+    })
+    .unwrap();
     let mut ctx_overflow = PluginCtx::default();
-    ctx_overflow.set_state(WafBodyState {
-        collector: BodyBufferCollector::new(10), // 上限 10 字节
-    });
+    ctx_overflow.set_state(WafBodyState);
     let mut big_chunk = Some(Bytes::from_static(b"123456789012345"));
-    let act_overflow = plugin
+    let act_overflow = small_waf
         .process_body_chunk(&mut big_chunk, false, &mut ctx_overflow)
         .unwrap();
     match act_overflow {

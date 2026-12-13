@@ -6,9 +6,10 @@ pub use galax_plugin_api::{
     GrpcStatusState, HookOutput, PeerCandidateIter, PeerCandidateSelection, PeerCandidates,
     PluginAction, PluginBuildContext, PluginCreator, PluginCtx, PluginDescriptor, PluginError,
     PluginErrorPolicy, PluginMeta, PluginPhase, PluginPhases, PluginResult, ResponseBodyAction,
-    ServiceEndpointResolver, ShortCircuitHeader, ShortCircuitHeaders, SlottedPlugin,
-    all_plugin_metas, check_content_length_limit, is_json_content_type, is_no_body_method,
-    is_non_identity_content_encoding, parse_content_length, parse_plugin_config, register_plugin,
+    ServiceEndpointResolver, SharedRequestBody, ShortCircuitHeader, ShortCircuitHeaders,
+    SlottedPlugin, all_plugin_metas, check_content_length_limit, is_json_content_type,
+    is_no_body_method, is_non_identity_content_encoding, parse_content_length, parse_plugin_config,
+    register_plugin,
 };
 pub use galax_plugin_api::{
     body_collector, context, meta, peer_candidates, plugin_error, runtime, traits,

@@ -105,6 +105,12 @@ impl RouteExecutor {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
+        if ctx.plugin.strip_upstream_content_length {
+            let _ = upstream_request.remove_header(http::header::CONTENT_LENGTH.as_str());
+        }
+        if ctx.plugin.strip_upstream_content_encoding {
+            let _ = upstream_request.remove_header(http::header::CONTENT_ENCODING.as_str());
+        }
         if matches!(self, Self::Mcp)
             && let Some(state) = mcp::get_mcp_state(ctx)
         {

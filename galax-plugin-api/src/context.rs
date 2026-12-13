@@ -1,3 +1,5 @@
+use crate::body_collector::{BodyCollectStep, SharedRequestBody};
+use crate::runtime::BodyMemoryBudget;
 use bytes::Bytes;
 use galax_model::ServiceInstance;
 use std::any::{Any, TypeId};
@@ -192,6 +194,11 @@ pub struct PluginCtx {
     pub short_circuit_reason: Option<Cow<'static, str>>,
     /// 响应体是否在中途中断/截断
     pub response_body_truncated: bool,
+    /// 发往上游前是否需要移除 `Content-Length`（由 `RequestTransform` / `RequestDecompression` 标记，
+    /// 延迟到 `upstream_request_filter` 改写上游头，避免破坏 Pingora 下游 `BodyReader` 长度解析）
+    pub strip_upstream_content_length: bool,
+    /// 发往上游前是否需要移除 `Content-Encoding`（由 `RequestDecompression` 解压后标记）
+    pub strip_upstream_content_encoding: bool,
     /// 是否为 WebSocket 请求
     pub is_websocket: bool,
     /// 是否为长连接请求（如 SSE）
@@ -212,9 +219,37 @@ pub struct PluginCtx {
     slot_states: Vec<Option<SlotEntry>>,
     /// 请求体共享已解析 JSON DOM 缓存（由先序校验/解析插件写入，后序转换插件零重复解析直接复用）
     cached_request_json: Option<(Bytes, serde_json::Value)>,
+    /// 请求体缓冲容量提示（来自请求头预检 `Content-Length`）
+    shared_body_capacity_hint: usize,
+    /// 请求级共享完整 Body 缓冲器，避免多全量体插件重复缓冲与重复计费配额
+    shared_request_body: Option<SharedRequestBody>,
 }
 
 impl PluginCtx {
+    /// 记录请求体预检阶段观测到的 `Content-Length` 容量提示，供共享缓冲器按需一次性预分配。
+    #[inline]
+    pub fn hint_request_body_capacity(&mut self, hint: usize) {
+        if hint > self.shared_body_capacity_hint {
+            self.shared_body_capacity_hint = hint;
+        }
+    }
+
+    /// 驱动请求级共享完整 Body 收集器；跨插件复用同一份底层缓冲与全局内存配额。
+    pub fn drive_shared_request_body(
+        &mut self,
+        plugin_name: &str,
+        max_size: usize,
+        budget: BodyMemoryBudget,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> BodyCollectStep {
+        let hint = self.shared_body_capacity_hint;
+        let shared = self
+            .shared_request_body
+            .get_or_insert_with(|| SharedRequestBody::new(max_size, budget, hint));
+        shared.drive_or_reject(plugin_name, max_size, body, end_of_stream)
+    }
+
     /// 缓存当前请求体对应的已解析 JSON DOM，供同一请求后续插件免重复反序列化直接复用。
     ///
     /// 通过同时持有原始 `Bytes` 句柄保证底层内存指针在请求期间不被Allocator复用；

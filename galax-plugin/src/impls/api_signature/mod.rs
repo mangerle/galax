@@ -1,4 +1,4 @@
-use crate::body_collector::{BodyBufferCollector, BodyCollectStep};
+use crate::body_collector::BodyCollectStep;
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -16,10 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// 请求级流式摘要校验状态（通过 `BodyBufferCollector` 纳入全局 `BodyMemoryBudget` 管控）
+/// 请求级流式摘要校验状态（由请求级共享缓冲器统一纳入全局 `BodyMemoryBudget` 管控）
 struct BodyDigestState {
     hasher: Sha256,
-    collector: BodyBufferCollector,
 }
 
 /// 声明 `X-Body-Sha256` 时请求体的默认缓冲上限（10MiB）：摘要校验通过前不转发任何块,
@@ -363,12 +362,11 @@ impl GatewayPlugin for ApiSignaturePlugin {
             // 8. 客户端声明了 X-Body-Sha256:初始化流式哈希器,
             //    在 request_body_filter 结束块时校验实际请求体摘要一致。
             if body_sha256.is_some() {
+                if let Some(hint) = crate::parse_content_length(&req_header.headers) {
+                    ctx.hint_request_body_capacity(hint);
+                }
                 ctx.set_state(BodyDigestState {
                     hasher: Sha256::new(),
-                    collector: BodyBufferCollector::with_budget(
-                        self.body_buffer_limit,
-                        self.body_budget.get(),
-                    ),
                 });
             }
 
@@ -392,18 +390,20 @@ impl GatewayPlugin for ApiSignaturePlugin {
             if let Some(b) = body.as_ref() {
                 state.hasher.update(b.as_ref());
             }
-            let collected =
-                match state
-                    .collector
-                    .drive_or_reject("ApiSignature", body, end_of_stream)
-                {
-                    BodyCollectStep::Buffering => return Ok(PluginAction::Continue),
-                    BodyCollectStep::ShortCircuit(action) => {
-                        let _ = ctx.take_state::<BodyDigestState>();
-                        return Ok(action);
-                    }
-                    BodyCollectStep::Completed(bytes) => bytes,
-                };
+            let collected = match ctx.drive_shared_request_body(
+                "ApiSignature",
+                self.body_buffer_limit,
+                self.body_budget.get(),
+                body,
+                end_of_stream,
+            ) {
+                BodyCollectStep::Buffering => return Ok(PluginAction::Continue),
+                BodyCollectStep::ShortCircuit(action) => {
+                    let _ = ctx.take_state::<BodyDigestState>();
+                    return Ok(action);
+                }
+                BodyCollectStep::Completed(bytes) => bytes,
+            };
             let Some(state) = ctx.take_state::<BodyDigestState>() else {
                 log::warn!("ApiSignature 插件: 请求结束时请求体哈希器缺失,跳过摘要校验");
                 return Ok(PluginAction::Continue);

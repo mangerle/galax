@@ -1,4 +1,3 @@
-use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext};
 use crate::traits::{
@@ -212,10 +211,9 @@ pub struct RequestDecompressionConfig {
     pub max_decompression_ratio: usize,
 }
 
-/// 解压状态
+/// 解压状态（紧凑 24 字节，可直接内联存放于 PluginCtx 槽位）
 struct RequestDecompressState {
     algo: DecompressAlgo,
-    collector: BodyBufferCollector,
     decompressed_reservation: Option<BodyMemoryReservation>,
 }
 
@@ -334,15 +332,15 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             }));
         }
 
-        let _ = req_header.remove_header(http::header::CONTENT_ENCODING.as_str());
-        let _ = req_header.remove_header(http::header::CONTENT_LENGTH.as_str());
+        if let Some(hint) = crate::parse_content_length(&req_header.headers) {
+            ctx.hint_request_body_capacity(hint);
+        }
+        // 延迟到 upstream_request_filter 移除上游头部，避免破坏 Pingora 下游 BodyReader 长度计算
+        ctx.strip_upstream_content_encoding = true;
+        ctx.strip_upstream_content_length = true;
 
         ctx.set_state(RequestDecompressState {
             algo,
-            collector: BodyBufferCollector::with_budget(
-                self.max_decompressed_size,
-                self.body_budget.get(),
-            ),
             decompressed_reservation: None,
         });
 
@@ -356,24 +354,26 @@ impl GatewayPlugin for RequestDecompressionPlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let (algo, compressed_bytes) = {
-            let Some(state) = ctx.get_state_mut::<RequestDecompressState>() else {
+        let algo = {
+            let Some(state) = ctx.get_state::<RequestDecompressState>() else {
                 return HookOutput::Ready(Ok(PluginAction::Continue));
             };
-            let compressed_bytes =
-                match state
-                    .collector
-                    .drive_or_reject("RequestDecompression", body, end_of_stream)
-                {
-                    crate::BodyCollectStep::Buffering => {
-                        return HookOutput::Ready(Ok(PluginAction::Continue));
-                    }
-                    crate::BodyCollectStep::ShortCircuit(action) => {
-                        return HookOutput::Ready(Ok(action));
-                    }
-                    crate::BodyCollectStep::Completed(bytes) => bytes,
-                };
-            (state.algo, compressed_bytes)
+            state.algo
+        };
+        let compressed_bytes = match ctx.drive_shared_request_body(
+            "RequestDecompression",
+            self.max_decompressed_size,
+            self.body_budget.get(),
+            body,
+            end_of_stream,
+        ) {
+            crate::BodyCollectStep::Buffering => {
+                return HookOutput::Ready(Ok(PluginAction::Continue));
+            }
+            crate::BodyCollectStep::ShortCircuit(action) => {
+                return HookOutput::Ready(Ok(action));
+            }
+            crate::BodyCollectStep::Completed(bytes) => bytes,
         };
         let compressed_len = compressed_bytes.len();
         let max_size = self.max_decompressed_size;
@@ -500,7 +500,6 @@ mod tests {
         let mut ctx = PluginCtx::default();
         ctx.set_state(RequestDecompressState {
             algo: DecompressAlgo::Gzip,
-            collector: BodyBufferCollector::new(10),
             decompressed_reservation: None,
         });
 
@@ -543,7 +542,6 @@ mod tests {
             let mut ctx = PluginCtx::default();
             ctx.set_state(RequestDecompressState {
                 algo: DecompressAlgo::Gzip,
-                collector: BodyBufferCollector::with_budget(2048, budget.clone()),
                 decompressed_reservation: None,
             });
             let mut chunk = Some(Bytes::from(compressed));

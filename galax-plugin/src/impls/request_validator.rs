@@ -1,8 +1,7 @@
-use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
-    JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_json_body_chunk,
-    prepare_json_body_collector,
+    JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_shared_json_body_chunk,
+    prepare_json_body_pipeline,
 };
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -43,10 +42,8 @@ pub struct RequestValidatorConfig {
     pub max_body_size: usize,
 }
 
-/// 暂存在 PluginCtx 中的请求体校验状态
-struct ValidatorState {
-    collector: BodyBufferCollector,
-}
+/// 暂存在 PluginCtx 中的请求体校验激活标记（零堆分配内联存储）
+struct ValidatorState;
 
 /// 详细校验错误详情条目
 #[derive(Debug, Serialize)]
@@ -187,9 +184,9 @@ impl GatewayPlugin for RequestValidatorPlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready(Ok(
-            match prepare_json_body_collector(
+            match prepare_json_body_pipeline(
                 session,
-                &self.body_budget,
+                ctx,
                 JsonBodyPreflightOptions {
                     plugin_name: "RequestValidator",
                     max_body_size: self.max_body_size,
@@ -197,11 +194,11 @@ impl GatewayPlugin for RequestValidatorPlugin {
                     strip_content_length: false,
                 },
             ) {
-                Ok(Some(collector)) => {
-                    ctx.set_state(ValidatorState { collector });
+                Ok(true) => {
+                    ctx.set_state(ValidatorState);
                     PluginAction::Continue
                 }
-                Ok(None) => PluginAction::Continue,
+                Ok(false) => PluginAction::Continue,
                 Err(reject) => reject,
             },
         ))
@@ -214,24 +211,24 @@ impl GatewayPlugin for RequestValidatorPlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let full_bytes = {
-            let Some(state) = ctx.get_state_mut::<ValidatorState>() else {
+        if !ctx.has_state::<ValidatorState>() {
+            return HookOutput::Ready(Ok(PluginAction::Continue));
+        }
+        let full_bytes = match drive_shared_json_body_chunk(
+            "RequestValidator",
+            self.max_body_size,
+            &self.body_budget,
+            ctx,
+            body,
+            end_of_stream,
+        ) {
+            JsonBodyChunkOutcome::Buffering | JsonBodyChunkOutcome::Empty => {
                 return HookOutput::Ready(Ok(PluginAction::Continue));
-            };
-            match drive_json_body_chunk(
-                "RequestValidator",
-                &mut state.collector,
-                body,
-                end_of_stream,
-            ) {
-                JsonBodyChunkOutcome::Buffering | JsonBodyChunkOutcome::Empty => {
-                    return HookOutput::Ready(Ok(PluginAction::Continue));
-                }
-                JsonBodyChunkOutcome::ShortCircuit(action) => {
-                    return HookOutput::Ready(Ok(action));
-                }
-                JsonBodyChunkOutcome::Ready(bytes) => bytes,
             }
+            JsonBodyChunkOutcome::ShortCircuit(action) => {
+                return HookOutput::Ready(Ok(action));
+            }
+            JsonBodyChunkOutcome::Ready(bytes) => bytes,
         };
 
         if full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD {
@@ -390,11 +387,9 @@ mod tests {
 
         let mut session = crate::impls::test_support::mock_empty_session();
         let mut ctx = PluginCtx::default();
-        ctx.set_state(ValidatorState {
-            collector: BodyBufferCollector::new(1024),
-        });
+        ctx.set_state(ValidatorState);
 
-        // 块 1 (中间块): 必须被扣留，*body 置为 None
+        // 块 1 (中间块): 必须被扣留，*body 置为空 Bytes 占位以维持 Pingora 流未结束语义
         let mut chunk1 = Some(Bytes::from_static(b"{\"name\":"));
         let action1 = plugin
             .request_body_filter(&mut session, &mut chunk1, false, &mut ctx)
@@ -402,7 +397,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(action1, PluginAction::Continue);
-        assert!(chunk1.is_none(), "中间块必须被扣留置 None");
+        assert!(
+            chunk1.as_ref().is_some_and(Bytes::is_empty),
+            "中间块必须置为空 Bytes 占位"
+        );
 
         let mut chunk2_bytes = Some(Bytes::from_static(b"\"bob\"}"));
         let action2 = plugin
