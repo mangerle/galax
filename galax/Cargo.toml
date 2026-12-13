@@ -24,7 +24,6 @@ tracing-subscriber = { workspace = true }
 tracing-log = { workspace = true }
 tracing-appender = { workspace = true }
 galax-core = { path = "../galax-core" }
-galax-discovery = { path = "../galax-discovery" }
 galax-config = { path = "../galax-config" }
 galax-lb = { path = "../galax-lb" }
 galax-console-server = { path = "../galax-console/galax-console-server" }

@@ -35,7 +35,7 @@ sysinfo = { workspace = true }
 axum = { workspace = true }
 axum-server = { workspace = true }
 http = { workspace = true }
-tower-http = { workspace = true, optional = true, features = ["fs", "cors"] }
+tower-http = { workspace = true, optional = true, features = ["fs"] }
 mime_guess = { workspace = true, optional = true }
 rust-embed = { workspace = true, optional = true }
 validator = { workspace = true }
