@@ -16,7 +16,7 @@ use super::plugin_runner::{RequestPluginOutcome, run_request_body_filters};
 use super::proxy_err;
 use crate::engine::ProxyEngine;
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
-use crate::mcp::{self, McpProtocolAdapter};
+use crate::mcp::{self, McpSessionHandler};
 
 /// 上游代理失败时的错误信息载体（收敛多参列表）。
 pub(crate) struct ProxyErrorInfo<'a> {
@@ -45,7 +45,7 @@ impl RouteExecutor {
     ) -> pingora::Result<Box<HttpPeer>> {
         match self {
             Self::Http => Self::http_upstream_peer(engine, session, ctx).await,
-            Self::Mcp => McpProtocolAdapter::on_upstream_peer(engine, session, ctx)
+            Self::Mcp => McpSessionHandler::on_upstream_peer(engine, session, ctx)
                 .await
                 .unwrap_or_else(|| Err(pingora::Error::new_str(proxy_err::MCP_UPSTREAM_MISSING))),
         }
@@ -60,9 +60,7 @@ impl RouteExecutor {
     ) -> pingora::Result<bool> {
         match self {
             Self::Http => Ok(false),
-            Self::Mcp => {
-                mcp::control::McpControlPlane::handle_mcp_request(engine, session, ctx).await
-            }
+            Self::Mcp => McpSessionHandler::handle_control_request(engine, session, ctx).await,
         }
     }
 
@@ -89,9 +87,7 @@ impl RouteExecutor {
         match self {
             Self::Http => Self::http_request_body_filter(session, body, end_of_stream, ctx).await,
             Self::Mcp => {
-                if let Some(state) = mcp::get_mcp_state(ctx) {
-                    mcp::data::McpDataPlane::handle_request_body_filter(state, body);
-                }
+                McpSessionHandler::on_request_body_filter(ctx, body);
                 Ok(())
             }
         }
@@ -111,10 +107,8 @@ impl RouteExecutor {
         if ctx.plugin.strip_upstream_content_encoding {
             let _ = upstream_request.remove_header(http::header::CONTENT_ENCODING.as_str());
         }
-        if matches!(self, Self::Mcp)
-            && let Some(state) = mcp::get_mcp_state(ctx)
-        {
-            mcp::data::McpDataPlane::handle_upstream_request_filter(state, upstream_request);
+        if matches!(self, Self::Mcp) {
+            McpSessionHandler::on_upstream_request_filter(ctx, upstream_request);
         }
         Ok(())
     }
@@ -136,7 +130,7 @@ impl RouteExecutor {
                     ctx.plugin.has_incremented_ws_active = true;
                 }
             }
-            Self::Mcp => McpProtocolAdapter::on_response_filter(ctx, upstream_response),
+            Self::Mcp => McpSessionHandler::on_response_filter(ctx, upstream_response),
         }
         if let Some(ref matched) = ctx.matched_entry {
             super::plugin_runner::run_response_filters(
@@ -162,7 +156,7 @@ impl RouteExecutor {
         match self {
             Self::Http => Self::http_response_body_filter(session, body, end_of_stream, ctx),
             Self::Mcp => {
-                McpProtocolAdapter::on_response_body_filter(engine, body, end_of_stream, ctx);
+                McpSessionHandler::on_response_body_filter(engine, body, end_of_stream, ctx);
                 Ok(None)
             }
         }
@@ -189,7 +183,7 @@ impl RouteExecutor {
                 Ok(())
             }
             Self::Mcp => {
-                if !McpProtocolAdapter::on_proxy_error(
+                if !McpSessionHandler::on_proxy_error(
                     engine,
                     session,
                     ctx,

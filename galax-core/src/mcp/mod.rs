@@ -12,39 +12,91 @@ use crate::proxy::proxy_err;
 use bytes::Bytes;
 pub use galax_mcp::{McpCtx, McpUpstreamTarget, TransportMode, parse_mcp_upstream};
 use pingora::Result;
-use pingora::http::ResponseHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 pub use session::SseSessionGuard;
 
-/// 从 `ProxyCtx` 提取 `McpCtx` 的辅助函数。
-pub fn get_mcp_state(ctx: &mut ProxyCtx) -> Option<&mut McpCtx> {
-    ctx.mcp_ctx_mut()
+/// 向当前 SSE 会话推送 JSON-RPC 载荷并在投递失败时累计丢弃指标。
+fn push_sse_and_count_drop<T: serde::Serialize>(
+    gateway: &crate::ProxyEngine,
+    state: &McpCtx,
+    payload: &T,
+) {
+    if let Some(ref sid) = state.session_id
+        && !gateway.session_registry().push_message(sid, payload)
+    {
+        gateway.resources.metrics.mcp_sse_dropped.inc();
+    }
 }
 
-/// MCP 统一代理适配器：将 MCP 协议特有的全部数据面与错误面逻辑收敛于此，
-/// 避免通用 HTTP 代理主干（`filter.rs` / `peer.rs` / `logging.rs`）散落协议细节分支。
-pub struct McpProtocolAdapter;
+/// 写回附带 MCP CORS 头的短路响应。
+async fn write_mcp_short_circuit(
+    session: &mut Session,
+    status: u16,
+    body: impl Into<Bytes>,
+) -> Result<()> {
+    let headers = control::mcp_cors_headers(None);
+    respond_short_circuit(session, status, body.into(), Some(&headers)).await
+}
 
-impl McpProtocolAdapter {
-    /// MCP 数据面 `upstream_peer` 分派：若当前请求处于 MCP 状态，按其 `upstream_service`
-    /// 解析协议/TLS 并挑选负载均衡节点构建 [`HttpPeer`]。
+/// 在上游响应结束时记录工具调用次数与耗时指标。
+fn record_mcp_tool_metrics(
+    gateway: &crate::ProxyEngine,
+    state: &McpCtx,
+    status: u16,
+    start: Option<std::time::Instant>,
+) {
+    let svc = state.service_name.as_deref().unwrap_or("aggregate");
+    let tool = state.invoked_tool.as_deref().unwrap_or("unknown");
+    let status_label = if (200..300).contains(&status) {
+        "success"
+    } else {
+        "failure"
+    };
+    gateway
+        .resources
+        .metrics
+        .mcp_tool_calls
+        .with_label_values(&[svc, tool, status_label])
+        .inc();
+    if let Some(start) = start {
+        gateway
+            .resources
+            .metrics
+            .mcp_tool_call_duration
+            .with_label_values(&[svc, tool])
+            .observe(start.elapsed().as_secs_f64());
+    }
+}
+
+/// MCP 统一会话处理器：集中封装 MCP 路由在代理各生命周期阶段的控制面、数据面与错误面职责。
+pub struct McpSessionHandler;
+
+impl McpSessionHandler {
+    /// 控制面请求分流（`tools/list` / `initialize` / SSE 握手等）；返回 `true` 表示已完成响应短路。
+    pub async fn handle_control_request(
+        gateway: &crate::ProxyEngine,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> Result<bool> {
+        control::McpControlPlane::handle_mcp_request(gateway, session, ctx).await
+    }
+
+    /// MCP 数据面 `upstream_peer` 分派：按 `upstream_service` 解析协议/TLS 并选取负载节点。
     pub async fn on_upstream_peer(
         gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> Option<Result<Box<HttpPeer>>> {
         let (raw_service_name, mcp_snapshot) = {
-            let state = get_mcp_state(ctx)?;
+            let state = ctx.mcp_ctx_mut()?;
             (state.upstream_service.clone(), state.mcp_snapshot.clone())
         };
-        let raw_service_name = match raw_service_name {
-            Some(name) => name,
-            None => {
-                return Some(Err(pingora::Error::new_str(
-                    proxy_err::MCP_UPSTREAM_MISSING,
-                )));
-            }
+        let Some(raw_service_name) = raw_service_name else {
+            return Some(Err(pingora::Error::new_str(
+                proxy_err::MCP_UPSTREAM_MISSING,
+            )));
         };
 
         let (service_name, prefix_tls, prefix_protocol) =
@@ -86,9 +138,23 @@ impl McpProtocolAdapter {
         Some(Ok(Box::new(peer)))
     }
 
-    /// 对 `ProxyCtx` 触发 MCP 响应头过滤与 Content-Type 记录。
+    /// MCP 请求体替换（将 JSON-RPC 入参转为下游 REST 上游请求体）。
+    pub fn on_request_body_filter(ctx: &mut ProxyCtx, body: &mut Option<Bytes>) {
+        if let Some(state) = ctx.mcp_ctx_mut() {
+            data::McpDataPlane::handle_request_body_filter(state, body);
+        }
+    }
+
+    /// MCP 发往上游前的请求头与重算长度注入。
+    pub fn on_upstream_request_filter(ctx: &mut ProxyCtx, upstream_request: &mut RequestHeader) {
+        if let Some(state) = ctx.mcp_ctx_mut() {
+            data::McpDataPlane::handle_upstream_request_filter(state, upstream_request);
+        }
+    }
+
+    /// MCP 响应头过滤与 `Content-Type` 记录。
     pub fn on_response_filter(ctx: &mut ProxyCtx, upstream_response: &mut ResponseHeader) {
-        if let Some(state) = get_mcp_state(ctx) {
+        if let Some(state) = ctx.mcp_ctx_mut() {
             if let Some(ct) = upstream_response
                 .headers
                 .get("Content-Type")
@@ -100,8 +166,7 @@ impl McpProtocolAdapter {
         }
     }
 
-    /// MCP 响应体组装：缓冲上游体，并在 `end_of_stream` 时构建 JSON-RPC 响应，
-    /// SSE 模式经 `session_registry` 推送，Streamable 模式写回 body。
+    /// MCP 响应体组装：缓冲上游体并在 `end_of_stream` 时输出 JSON-RPC 响应。
     pub fn on_response_body_filter(
         gateway: &crate::ProxyEngine,
         body: &mut Option<Bytes>,
@@ -110,68 +175,43 @@ impl McpProtocolAdapter {
     ) {
         let status = ctx.plugin.upstream_status.unwrap_or(200);
         let start = ctx.plugin.upstream_start.or(ctx.plugin.request_start);
+        let Some(state) = ctx.mcp_ctx_mut() else {
+            return;
+        };
 
-        if let Some(state) = get_mcp_state(ctx) {
-            let limit = state.response_buffer_limit;
-            data::McpDataPlane::handle_response_body_filter(state, body, limit);
-            if end_of_stream {
-                let svc = state.service_name.as_deref().unwrap_or("aggregate");
-                let tool = state.invoked_tool.as_deref().unwrap_or("unknown");
-                let status_label = if (200..300).contains(&status) {
-                    "success"
-                } else {
-                    "failure"
-                };
-                gateway
-                    .resources
-                    .metrics
-                    .mcp_tool_calls
-                    .with_label_values(&[svc, tool, status_label])
-                    .inc();
-                if let Some(start) = start {
-                    gateway
-                        .resources
-                        .metrics
-                        .mcp_tool_call_duration
-                        .with_label_values(&[svc, tool])
-                        .observe(start.elapsed().as_secs_f64());
-                }
+        let limit = state.response_buffer_limit;
+        data::McpDataPlane::handle_response_body_filter(state, body, limit);
+        if !end_of_stream {
+            *body = None;
+            return;
+        }
 
-                if state.is_notification {
-                    *body = None;
-                    return;
-                }
-                let tool_result =
-                    data::McpDataPlane::build_upstream_tool_result_ref(state, status, limit);
-                let resp =
-                    galax_mcp::JsonRpcResponseRef::new(state.request_id.as_ref(), &tool_result);
-                if state.transport_mode == TransportMode::Sse {
-                    if let Some(ref sid) = state.session_id
-                        && !gateway.session_registry().push_message(sid, &resp)
-                    {
-                        gateway.resources.metrics.mcp_sse_dropped.inc();
-                    }
-                    *body = None;
-                } else {
-                    let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
-                    *body = Some(Bytes::from(resp_bytes));
-                }
-            } else {
-                *body = None;
-            }
+        record_mcp_tool_metrics(gateway, state, status, start);
+        if state.is_notification {
+            *body = None;
+            return;
+        }
+
+        let tool_result = data::McpDataPlane::build_upstream_tool_result_ref(state, status, limit);
+        let resp = galax_mcp::JsonRpcResponseRef::new(state.request_id.as_ref(), &tool_result);
+        if state.transport_mode == TransportMode::Sse {
+            push_sse_and_count_drop(gateway, state, &resp);
+            *body = None;
+        } else {
+            let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
+            *body = Some(Bytes::from(resp_bytes));
         }
     }
 
-    /// MCP 代理错误响应处理；返回 `true` 表示当前请求由 MCP 适配器接管写回，
-    /// 调用方无需再写通用 HTTP 错误 JSON。
+    /// MCP 代理错误响应处理；返回 `true` 表示当前请求由 MCP 会话处理器接管写回。
     pub async fn on_proxy_error(
         gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
         err_msg: &str,
         responded: bool,
-    ) -> pingora::Result<bool> {
-        let Some(state) = get_mcp_state(ctx) else {
+    ) -> Result<bool> {
+        let Some(state) = ctx.mcp_ctx_mut() else {
             return Ok(false);
         };
         if responded {
@@ -181,11 +221,7 @@ impl McpProtocolAdapter {
                     galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
                     err_msg.to_string(),
                 );
-                if let Some(ref sid) = state.session_id
-                    && !gateway.session_registry().push_message(sid, &err)
-                {
-                    gateway.resources.metrics.mcp_sse_dropped.inc();
-                }
+                push_sse_and_count_drop(gateway, state, &err);
             }
             return Ok(true);
         }
@@ -195,8 +231,7 @@ impl McpProtocolAdapter {
                 "MCP 通知类请求 [{:?}] 转发上游失败,按规范不回发错误响应: {err_msg}",
                 state.request_id
             );
-            let headers = control::mcp_cors_headers(None);
-            respond_short_circuit(session, 202, Bytes::new(), Some(&headers)).await?;
+            write_mcp_short_circuit(session, 202, Bytes::new()).await?;
             return Ok(true);
         }
 
@@ -206,17 +241,11 @@ impl McpProtocolAdapter {
             err_msg.to_string(),
         );
         if state.transport_mode == TransportMode::Sse {
-            if let Some(ref sid) = state.session_id
-                && !gateway.session_registry().push_message(sid, &err)
-            {
-                gateway.resources.metrics.mcp_sse_dropped.inc();
-            }
-            let headers = control::mcp_cors_headers(None);
-            respond_short_circuit(session, 202, Bytes::new(), Some(&headers)).await?;
+            push_sse_and_count_drop(gateway, state, &err);
+            write_mcp_short_circuit(session, 202, Bytes::new()).await?;
         } else {
             let err_body = serde_json::to_vec(&err).unwrap_or_default();
-            let headers = control::mcp_cors_headers(None);
-            respond_short_circuit(session, 200, err_body, Some(&headers)).await?;
+            write_mcp_short_circuit(session, 200, err_body).await?;
         }
         Ok(true)
     }
