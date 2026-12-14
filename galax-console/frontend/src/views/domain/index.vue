@@ -20,6 +20,7 @@
       :loading="loading"
       :dataSource="dataSource"
       :columns="columns"
+      rowKey="host"
       :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
       bordered
     >
@@ -113,7 +114,7 @@
       <template #extra>
         <a-space>
           <a-button @click="closeDrawer">取消</a-button>
-          <a-button type="primary" @click="handleDrawerSubmit">确认</a-button>
+          <a-button type="primary" :loading="submitting" @click="handleDrawerSubmit">确认</a-button>
         </a-space>
       </template>
     </a-drawer>
@@ -129,6 +130,7 @@ import { getErrorMessage } from '../../utils/request';
 import type { DomainConfig } from '../../types/console';
 
 const loading = ref(false);
+const submitting = ref(false);
 const dataSource = ref<DomainConfig[]>([]);
 const certificateOptions = ref<{ label: string; value: string }[]>([]);
 
@@ -233,18 +235,25 @@ const handleDelete = async (host: string) => {
 const handleDrawerSubmit = async () => {
   try {
     await formRef.value.validate();
-    const httpsMode =
-      formState.protocol === 'http'
-        ? 'off'
-        : formState.mustHttps
-          ? 'force'
-          : 'on';
+  } catch {
+    return;
+  }
 
-    const payload: DomainConfig = {
-      host: formState.name,
-      https_mode: httpsMode,
-      certificate_id: httpsMode === 'off' ? null : formState.certIdentifier || null
-    };
+  const httpsMode =
+    formState.protocol === 'http'
+      ? 'off'
+      : formState.mustHttps
+        ? 'force'
+        : 'on';
+
+  const payload: DomainConfig = {
+    host: formState.name,
+    https_mode: httpsMode,
+    certificate_id: httpsMode === 'off' ? null : formState.certIdentifier || null
+  };
+
+  submitting.value = true;
+  try {
     if (drawerState.isEdit) {
       await domainApi.update(drawerState.editName, payload);
     } else {
@@ -256,6 +265,8 @@ const handleDrawerSubmit = async () => {
     fetchDomains();
   } catch (err) {
     message.error(getErrorMessage(err, '保存域名失败'));
+  } finally {
+    submitting.value = false;
   }
 };
 

@@ -512,11 +512,16 @@ const buildPayload = (): Record<string, unknown> | null => {
     };
   }
 
+  if (!f.server_addr.trim()) {
+    message.warning('请填写 Nacos 服务器地址');
+    return null;
+  }
+
   return {
     type: 'Nacos',
     id: f.id,
     enabled: f.enabled,
-    server_addr: f.server_addr,
+    server_addr: f.server_addr.trim(),
     namespace: f.namespace || null,
     group: f.group || null,
     username: f.username || null,

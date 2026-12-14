@@ -9,7 +9,7 @@
     <template #extra>
       <a-space>
         <a-button @click="onClose">取消</a-button>
-        <a-button type="primary" @click="handleFormSubmit">确定</a-button>
+        <a-button type="primary" :loading="submitting" @click="handleFormSubmit">确定</a-button>
       </a-space>
     </template>
     <a-form :model="formState" layout="vertical" ref="formRef" :rules="rules">
@@ -53,7 +53,7 @@
         <div class="sub-form-title">OpenAPI 规范来源</div>
         <a-form-item label="来源类型" name="sourceType">
           <a-radio-group v-model:value="formState.sourceType">
-            <a-radio value="local">本地文件</a-radio>
+            <a-radio v-if="isAdmin || formState.sourceType === 'local'" value="local" :disabled="!isAdmin">本地文件</a-radio>
             <a-radio value="remote">远程 URL</a-radio>
             <a-radio value="inline">内联文本</a-radio>
           </a-radio-group>
@@ -143,15 +143,24 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
 import { serviceApi } from '../../../api/console';
+import { useUserStore } from '../../../stores/user';
 
-const props = defineProps<{
-  visible: boolean;
-  mode: 'create' | 'edit';
-  record?: any;
-}>();
+const RESERVED_MCP_IDS = new Set(['sse', 'messages']);
+
+const props = withDefaults(
+  defineProps<{
+    visible: boolean;
+    mode: 'create' | 'edit';
+    record?: any;
+    submitting?: boolean;
+  }>(),
+  { submitting: false }
+);
 
 const emit = defineEmits(['close', 'submit']);
 
+const userStore = useUserStore();
+const isAdmin = computed(() => userStore.isAdmin());
 const formRef = ref();
 
 // 表单状态
@@ -160,12 +169,12 @@ const formState = ref({
   enabled: true,
   description: '',
   upstream: undefined as string | undefined,
-  sourceType: 'local' as 'local' | 'remote' | 'inline',
+  sourceType: (isAdmin.value ? 'local' : 'remote') as 'local' | 'remote' | 'inline',
   localPath: '',
   remoteUrl: '',
   inlineContent: '',
   refreshInterval: 300,
-  // 编辑时保留原值，提交时原样回传（新建页不暴露编辑入口）
+  // 工具白名单与黑名单（按 operationId 过滤）
   include: [] as string[],
   exclude: [] as string[],
   basePath: undefined as string | undefined
@@ -174,11 +183,20 @@ const formState = ref({
 // 选项列表
 const serviceOptions = ref<{ value: string; label: string }[]>([]);
 
-// 表单规则（按来源类型动态切换必填项）
+const validateMcpId = (_: unknown, value: string): Promise<void> => {
+  if (!value) return Promise.resolve();
+  if (RESERVED_MCP_IDS.has(value)) {
+    return Promise.reject('服务 ID 不能使用保留字 sse 或 messages');
+  }
+  return Promise.resolve();
+};
+
+// 表单规则（按来源类型动态切换必填项；ID 规则与后端 galax-model/src/config/validation/mcp.rs 对齐，禁止下划线与点号）
 const rules = computed(() => ({
   name: [
     { required: true, message: '请输入服务唯一 ID', trigger: 'blur' },
-    { pattern: /^[A-Za-z0-9.-]{1,63}$/, message: '格式不正确 (支持字母、数字、点号和中划线)', trigger: 'blur' }
+    { pattern: /^[A-Za-z0-9-]{1,63}$/, message: '格式不正确 (仅支持字母、数字和中划线，长度 1-63 位)', trigger: 'blur' },
+    { validator: validateMcpId, trigger: 'blur' }
   ],
   upstream: [{ required: true, message: '请选择上游服务', trigger: 'change' }],
   localPath: formState.value.sourceType === 'local'
@@ -226,7 +244,7 @@ watch(() => props.visible, (newVal) => {
         remoteUrl: sourceType === 'remote' ? source.url || '' : '',
         inlineContent: sourceType === 'inline' ? source.content || '' : '',
         refreshInterval: sourceType === 'remote' ? source.refresh_interval ?? 300 : 300,
-        // 保留原值，提交时原样回传
+        // 回填工具白名单与黑名单
         include: rec.openapi?.include || [],
         exclude: rec.openapi?.exclude || [],
         basePath: rec.base_path || undefined
@@ -237,7 +255,7 @@ watch(() => props.visible, (newVal) => {
         enabled: true,
         description: '',
         upstream: undefined,
-        sourceType: 'local',
+        sourceType: isAdmin.value ? 'local' : 'remote',
         localPath: '',
         remoteUrl: '',
         inlineContent: '',

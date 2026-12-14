@@ -20,6 +20,7 @@
       :loading="loading"
       :dataSource="dataSource"
       :columns="columns"
+      rowKey="id"
       :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
       bordered
     >
@@ -56,10 +57,10 @@
         <a-form-item
           name="name"
           label="证书名称"
-          tooltip="由英文、数字、中划线组成，且不能以中划线开头或结尾"
+          tooltip="由小写英文、数字、中划线和点号组成，且必须以小写英文或数字开头和结尾"
           :rules="[
             { required: true, message: '请输入证书名称' },
-            { pattern: /^[a-z0-9][a-z0-9.-]*$/, message: '仅支持小写英文、数字和中划线' }
+            { pattern: /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/, message: '仅支持小写英文、数字、中划线和点号，且不能以中划线或点号开头/结尾' }
           ]"
         >
           <a-input v-model:value="formState.name" placeholder="请输入证书名称，如 console-ssl-cert" :disabled="drawerState.isEdit" />
@@ -98,7 +99,7 @@
       <template #extra>
         <a-space>
           <a-button @click="closeDrawer">取消</a-button>
-          <a-button type="primary" @click="handleDrawerSubmit">确认</a-button>
+          <a-button type="primary" :loading="submitting" @click="handleDrawerSubmit">确认</a-button>
         </a-space>
       </template>
     </a-drawer>
@@ -116,6 +117,7 @@ import type { CertificateSummary } from '../../types/console';
 type CertificateRow = Omit<CertificateSummary, 'domains'> & { domains: string };
 
 const loading = ref(false);
+const submitting = ref(false);
 const dataSource = ref<CertificateRow[]>([]);
 
 const columns = [
@@ -204,12 +206,18 @@ const handleDelete = async (name: string) => {
 const handleDrawerSubmit = async () => {
   try {
     await formRef.value.validate();
+  } catch {
+    return;
+  }
 
-    const payload = {
-      id: formState.name,
-      cert: formState.cert,
-      key: formState.key
-    };
+  const payload = {
+    id: formState.name,
+    cert: formState.cert,
+    key: formState.key
+  };
+
+  submitting.value = true;
+  try {
     if (drawerState.isEdit) {
       await certificateApi.update(drawerState.editName, payload);
     } else {
@@ -221,6 +229,8 @@ const handleDrawerSubmit = async () => {
     fetchCerts();
   } catch (err) {
     message.error(getErrorMessage(err, '保存证书失败'));
+  } finally {
+    submitting.value = false;
   }
 };
 

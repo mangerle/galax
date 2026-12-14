@@ -27,19 +27,20 @@
       </div>
     </div>
 
-    <!-- 页签栏看板 (对齐原图页签名称) -->
-    <a-tabs v-model:activeKey="activeTab" class="custom-tabs">
-      <!-- Tab 1: 基本信息 -->
-      <a-tab-pane key="config" tab="基本信息">
-        <!-- 基本信息卡片 -->
-        <a-card class="info-card" title="基本信息" :bordered="false">
-          <a-descriptions :column="2" :colon="true">
-            <a-descriptions-item label="服务名称">{{ serviceId }}</a-descriptions-item>
-            <a-descriptions-item label="描述">{{ mcpConfig?.description || '暂无描述' }}</a-descriptions-item>
-            <a-descriptions-item label="服务类型">{{ typeLabelMap[mcpConfig?.type] || 'OpenAPI' }}</a-descriptions-item>
-            <a-descriptions-item label="后端服务">{{ mcpConfig?.upstream || '未关联上游' }}</a-descriptions-item>
-          </a-descriptions>
-        </a-card>
+    <!-- 页签栏看板 -->
+    <a-spin :spinning="loading">
+      <a-tabs v-model:activeKey="activeTab" class="custom-tabs">
+        <!-- Tab 1: 基本信息 -->
+        <a-tab-pane key="config" tab="基本信息">
+          <!-- 基本信息卡片 -->
+          <a-card class="info-card" title="基本信息" :bordered="false">
+            <a-descriptions :column="2" :colon="true">
+              <a-descriptions-item label="服务名称">{{ serviceId }}</a-descriptions-item>
+              <a-descriptions-item label="描述">{{ mcpConfig?.description || '暂无描述' }}</a-descriptions-item>
+              <a-descriptions-item label="服务类型">OpenAPI</a-descriptions-item>
+              <a-descriptions-item label="后端服务">{{ mcpConfig?.upstream || '未关联上游' }}</a-descriptions-item>
+            </a-descriptions>
+          </a-card>
 
         <!-- 接入点信息卡片 -->
         <a-card class="info-card" title="接入点信息" :bordered="false" style="margin-top: 16px;">
@@ -189,19 +190,15 @@
           </a-tabs>
         </a-card>
       </a-tab-pane>
+      </a-tabs>
+    </a-spin>
 
-
-    </a-tabs>
-
-
-
-
-
-    <!-- 高保真编辑表单抽屉组件 -->
+    <!-- 编辑表单抽屉组件 -->
     <McpFormDrawer
       :visible="drawerState.visible"
       mode="edit"
       :record="mcpConfig"
+      :submitting="submitting"
       @close="closeDrawer"
       @submit="handleDrawerSubmit"
     />
@@ -211,7 +208,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { message } from 'ant-design-vue';
 import { useUserStore } from '../../stores/user';
@@ -228,18 +225,19 @@ import McpFormDrawer from './components/McpFormDrawer.vue';
 const route = useRoute();
 const router = useRouter();
 
-// 校验并规范化路径参数:重复查询参数(?id=a&id=b)会被 vue-router 解析成数组,
-// 直接 as string 会得到非预期值;含 / ? 等非法字符的 id 会破坏 API 路径段
-// (/mcp/services/${id})或生成错误的可复制端点 URL。限定为字母数字与 ._-、长度
-// ≤63,非法即置空,由 onMounted 的空值兜底统一引导回列表页。
-const serviceId = ref<string>(
-  String(route.query.id ?? '').match(/^[A-Za-z0-9._-]{1,63}$/)?.[0] ?? ''
-);
+// 校验并规范化路径参数：与后端 galax-model/src/config/validation/mcp.rs 及表单规则对齐，
+// 仅允许字母、数字和中划线（长度 1-63 位），非法或数组参数置空并引导回列表页。
+const MCP_ID_PATTERN = /^[A-Za-z0-9-]{1,63}$/;
+const parseServiceId = (raw: unknown): string => {
+  if (typeof raw !== 'string') return '';
+  return MCP_ID_PATTERN.test(raw) ? raw : '';
+};
+
+const serviceId = ref<string>('');
 const loading = ref(false);
+const submitting = ref(false);
 const mcpConfig = ref<any>(null);
 const activeTab = ref('config');
-
-
 
 // 客户端与命令生成
 const sseClient = ref('vscode');
@@ -249,12 +247,6 @@ const clientMap: Record<string, string> = {
   'vscode': 'VSCode (Cline)',
   'cursor': 'Cursor',
   'claude-desktop': 'Claude Desktop'
-};
-
-const typeLabelMap: Record<string, string> = {
-  'OPEN_API': 'OpenAPI',
-  'DATABASE': 'DB',
-  'DIRECT_ROUTE': '直连路由'
 };
 
 
@@ -367,13 +359,16 @@ const closeDrawer = () => {
 
 // 提交修改
 const handleDrawerSubmit = async (submitData: Record<string, unknown>) => {
+  submitting.value = true;
   try {
     await mcpApi.update(String(submitData.id), submitData);
     message.success('更新 MCP 服务成功');
     closeDrawer();
-    fetchMcpDetail();
+    await Promise.all([fetchMcpDetail(), fetchMcpTools()]);
   } catch (e) {
     message.error(getErrorMessage(e, '保存失败'));
+  } finally {
+    submitting.value = false;
   }
 };
 
@@ -451,15 +446,23 @@ const fetchMcpTools = async () => {
 
 
 
-onMounted(() => {
-  if (!serviceId.value) {
-    message.error('参数错误');
-    goBack();
-    return;
-  }
-  fetchMcpDetail();
-  fetchMcpTools();
-});
+watch(
+  () => route.query.id,
+  (rawId) => {
+    const parsed = parseServiceId(rawId);
+    serviceId.value = parsed;
+    if (!parsed) {
+      message.error('参数错误');
+      goBack();
+      return;
+    }
+    mcpConfig.value = null;
+    toolsList.value = [];
+    fetchMcpDetail();
+    fetchMcpTools();
+  },
+  { immediate: true }
+);
 </script>
 
 <style scoped>

@@ -52,7 +52,12 @@
         />
       </a-form-item>
 
-      <a-form-item label="匹配路径 (支持多路径 OR 匹配)" required>
+      <a-form-item
+        name="paths"
+        label="匹配路径 (支持多路径 OR 匹配)"
+        required
+        :rules="[{ validator: validatePaths }]"
+      >
         <div
           v-for="(_, index) in formState.paths"
           :key="index"
@@ -187,60 +192,12 @@
         <a-input-number v-model:value="formState.stripIndex" :min="0" style="width: 100%" placeholder="请输入指定裁剪路径级数，如 2" />
       </a-form-item>
 
-      <a-form-item label="配置连接超时" tooltip="开启后可以针对建连、读写和空闲连接自定义超时阈值，留空将采用服务级或全局默认配置。">
-        <a-switch v-model:checked="enableTimeout" />
-      </a-form-item>
-
-      <template v-if="enableTimeout">
-        <a-row :gutter="16">
-          <a-col :span="12">
-            <a-form-item label="建连超时时间 (秒)">
-              <a-input-number v-model:value="formState.timeout.connect" :min="1" style="width: 100%" placeholder="如 5" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="12">
-            <a-form-item label="读响应超时时间 (秒)">
-              <a-input-number v-model:value="formState.timeout.read" :min="1" style="width: 100%" placeholder="如 30" />
-            </a-form-item>
-          </a-col>
-        </a-row>
-        <a-row :gutter="16">
-          <a-col :span="12">
-            <a-form-item label="写上游超时时间 (秒)">
-              <a-input-number v-model:value="formState.timeout.write" :min="1" style="width: 100%" placeholder="如 30" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="12">
-            <a-form-item label="连接池空闲超时 (秒)">
-              <a-input-number v-model:value="formState.timeout.idle" :min="1" style="width: 100%" placeholder="如 60" />
-            </a-form-item>
-          </a-col>
-        </a-row>
-      </template>
-
-      <a-form-item label="配置 Keepalive" tooltip="开启后可以自定义 TCP Keepalive 探测逻辑，用来主动清理池中的死连接，防长尾延迟。">
-        <a-switch v-model:checked="enableKeepalive" />
-      </a-form-item>
-
-      <template v-if="enableKeepalive">
-        <a-row :gutter="16">
-          <a-col :span="8">
-            <a-form-item label="Keepalive 探测时间 (秒)">
-              <a-input-number v-model:value="formState.timeout.tcpKeepalive.idle" :min="1" style="width: 100%" placeholder="如 60" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="Keepalive 探测间隔 (秒)">
-              <a-input-number v-model:value="formState.timeout.tcpKeepalive.interval" :min="1" style="width: 100%" placeholder="如 10" />
-            </a-form-item>
-          </a-col>
-          <a-col :span="8">
-            <a-form-item label="Keepalive 最大失败次数">
-              <a-input-number v-model:value="formState.timeout.tcpKeepalive.count" :min="1" style="width: 100%" placeholder="如 3" />
-            </a-form-item>
-          </a-col>
-        </a-row>
-      </template>
+      <UpstreamTimeoutForm
+        v-model:enabled="enableTimeout"
+        v-model:keepalive-enabled="enableKeepalive"
+        :model-value="formState.timeout"
+        enable-hint="开启后可针对建连、读写和空闲连接自定义超时阈值，留空将采用服务级或全局默认配置"
+      />
 
       <a-form-item label="目标服务类型">
         <a-radio-group v-model:value="formState.upstreamType">
@@ -258,7 +215,7 @@
       >
         <a-select v-model:value="formState.serviceName" placeholder="请选择目标微服务" style="width: 100%">
           <a-select-option v-for="svc in services" :key="svc.name" :value="svc.name">
-            {{ svc.name }}<template v-if="svc.port"> (端口: {{ svc.port }})</template>
+            {{ svc.name }}
           </a-select-option>
         </a-select>
       </a-form-item>
@@ -310,11 +267,16 @@
 <script lang="ts" setup>
 import { computed, reactive, ref, watch } from 'vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
+import UpstreamTimeoutForm, {
+  createEmptyTimeoutForm,
+  hydrateTimeoutForm,
+  serializeTimeoutForm,
+  type TimeoutFormModel,
+} from '../../../components/UpstreamTimeoutForm.vue';
 import {
   routeFormToDef,
   type HostMatcherRaw,
   type RouteDefinitionDto,
-  type RouteTimeoutConfig,
   type RouteView,
   type UiMatchItem,
 } from '../../../utils/routeCodec';
@@ -326,7 +288,7 @@ const props = withDefaults(
     open: boolean;
     isEdit: boolean;
     record: RouteView | null;
-    services: Array<{ name: string; port?: number }>;
+    services: Array<{ name: string }>;
     domainOptions: Array<{ label: string; value: string }>;
     submitting?: boolean;
   }>(),
@@ -353,17 +315,7 @@ const formState = reactive({
   queries: [{ key: '', matchType: 'EQUAL', matchValue: '' }] as UiMatchItem[],
   stripPrefix: null as number | null,
   stripIndex: null as number | null,
-  timeout: {
-    connect: null as number | null,
-    read: null as number | null,
-    write: null as number | null,
-    idle: null as number | null,
-    tcpKeepalive: {
-      idle: null as number | null,
-      interval: null as number | null,
-      count: null as number | null,
-    },
-  },
+  timeout: createEmptyTimeoutForm() as TimeoutFormModel,
   upstreamType: 'lb' as 'lb' | 'direct',
   serviceName: '',
   directHost: '',
@@ -384,16 +336,18 @@ const hostMatcherDescription = computed(() => {
   return '该路由含原始 Host 匹配器,保存时原样保留';
 });
 
+const validatePaths = (_: unknown, value: string[]): Promise<void> => {
+  const validPaths = (value || []).map((p) => p.trim()).filter((p) => p.length > 0);
+  if (validPaths.length === 0) {
+    return Promise.reject('请至少填写一条非空匹配路径');
+  }
+  return Promise.resolve();
+};
+
 const resetTimeout = () => {
-  enableTimeout.value = false;
-  enableKeepalive.value = false;
-  formState.timeout = {
-    connect: null,
-    read: null,
-    write: null,
-    idle: null,
-    tcpKeepalive: { idle: null, interval: null, count: null },
-  };
+  const state = hydrateTimeoutForm(formState.timeout, null);
+  enableTimeout.value = state.enabled;
+  enableKeepalive.value = state.keepaliveEnabled;
 };
 
 watch(
@@ -436,28 +390,9 @@ watch(
     formState.stripPrefix = record.stripPrefix ?? null;
     formState.stripIndex = record.stripIndex ?? null;
 
-    if (record.timeout) {
-      enableTimeout.value = !!(
-        record.timeout.connect ||
-        record.timeout.read ||
-        record.timeout.write ||
-        record.timeout.idle
-      );
-      enableKeepalive.value = !!(record.timeout.tcp_keepalive && record.timeout.tcp_keepalive.idle);
-      formState.timeout = {
-        connect: record.timeout.connect ?? null,
-        read: record.timeout.read ?? null,
-        write: record.timeout.write ?? null,
-        idle: record.timeout.idle ?? null,
-        tcpKeepalive: {
-          idle: record.timeout.tcp_keepalive?.idle ?? null,
-          interval: record.timeout.tcp_keepalive?.interval ?? null,
-          count: record.timeout.tcp_keepalive?.count ?? null,
-        },
-      };
-    } else {
-      resetTimeout();
-    }
+    const timeoutState = hydrateTimeoutForm(formState.timeout, record.timeout);
+    enableTimeout.value = timeoutState.enabled;
+    enableKeepalive.value = timeoutState.keepaliveEnabled;
 
     formState.upstreamType = record.upstreamType || 'lb';
     formState.serviceName = record.serviceName || '';
@@ -478,28 +413,6 @@ watch(
   },
   { immediate: true }
 );
-
-const buildTimeoutPayload = (): RouteTimeoutConfig | null => {
-  const t = formState.timeout;
-  const hasT = enableTimeout.value && (t.connect || t.read || t.write || t.idle);
-  const hasK = enableKeepalive.value && t.tcpKeepalive.idle;
-  if (!hasT && !hasK) return null;
-
-  const res: RouteTimeoutConfig = {};
-  if (enableTimeout.value) {
-    if (t.connect != null) res.connect = t.connect;
-    if (t.read != null) res.read = t.read;
-    if (t.write != null) res.write = t.write;
-    if (t.idle != null) res.idle = t.idle;
-  }
-  if (enableKeepalive.value) {
-    res.tcp_keepalive = {};
-    if (t.tcpKeepalive.idle != null) res.tcp_keepalive.idle = t.tcpKeepalive.idle;
-    if (t.tcpKeepalive.interval != null) res.tcp_keepalive.interval = t.tcpKeepalive.interval;
-    if (t.tcpKeepalive.count != null) res.tcp_keepalive.count = t.tcpKeepalive.count;
-  }
-  return res;
-};
 
 const handleSubmit = async () => {
   try {
@@ -532,7 +445,7 @@ const handleSubmit = async () => {
     queries: formState.queries,
     stripPrefix: formState.stripPrefix,
     stripIndex: formState.stripIndex,
-    timeout: buildTimeoutPayload(),
+    timeout: serializeTimeoutForm(formState.timeout, enableTimeout.value, enableKeepalive.value) ?? null,
     upstreamType: formState.upstreamType,
     serviceName: formState.serviceName,
     directHostVal,

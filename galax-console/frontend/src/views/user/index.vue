@@ -46,14 +46,14 @@
 
     <!-- 新增用户弹窗 -->
     <a-modal v-model:open="createVisible" title="新增用户" @ok="handleCreate" :confirm-loading="submitting">
-      <a-form :model="createForm" layout="vertical">
-        <a-form-item label="用户名" required>
+      <a-form ref="createFormRef" :model="createForm" :rules="createRules" layout="vertical">
+        <a-form-item label="用户名" name="username">
           <a-input v-model:value="createForm.username" placeholder="3-32 位字母、数字、下划线或中划线" autocomplete="off" />
         </a-form-item>
-        <a-form-item label="密码" required>
-          <a-input-password v-model:value="createForm.password" placeholder="≥8 位,含字母和数字" autocomplete="new-password" />
+        <a-form-item label="密码" name="password">
+          <a-input-password v-model:value="createForm.password" placeholder="8-72 位，同时包含字母和数字" autocomplete="new-password" />
         </a-form-item>
-        <a-form-item label="角色" required>
+        <a-form-item label="角色" name="role">
           <a-select v-model:value="createForm.role">
             <a-select-option value="admin">管理员</a-select-option>
             <a-select-option value="user">普通用户</a-select-option>
@@ -64,14 +64,14 @@
 
     <!-- 编辑用户弹窗 -->
     <a-modal v-model:open="editVisible" title="编辑用户" @ok="handleEdit" :confirm-loading="submitting">
-      <a-form :model="editForm" layout="vertical">
+      <a-form ref="editFormRef" :model="editForm" :rules="editRules" layout="vertical">
         <a-form-item label="用户名">
           <a-input :value="editForm.username" disabled />
         </a-form-item>
-        <a-form-item label="新密码(留空则不修改)">
-          <a-input-password v-model:value="editForm.password" placeholder="≥8 位,含字母和数字" />
+        <a-form-item label="新密码(留空则不修改)" name="password">
+          <a-input-password v-model:value="editForm.password" placeholder="8-72 位，同时包含字母和数字" autocomplete="new-password" />
         </a-form-item>
-        <a-form-item label="角色">
+        <a-form-item label="角色" name="role">
           <a-select v-model:value="editForm.role">
             <a-select-option value="admin">管理员</a-select-option>
             <a-select-option value="user">普通用户</a-select-option>
@@ -99,6 +99,54 @@ const submitting = ref(false);
 const users = ref<UserView[]>([]);
 const createVisible = ref(false);
 const editVisible = ref(false);
+const createFormRef = ref();
+const editFormRef = ref();
+
+// 与后端 application/security.rs 保持一致的密码强度校验：8-72 字节且同时含字母与数字
+const validatePasswordStrength = (value: string, required: boolean): Promise<void> => {
+  if (!value) {
+    return required ? Promise.reject('请输入密码') : Promise.resolve();
+  }
+  const byteLength = new TextEncoder().encode(value).length;
+  if (byteLength < 8) {
+    return Promise.reject('密码长度至少 8 位');
+  }
+  if (byteLength > 72) {
+    return Promise.reject('密码长度不能超过 72 字节');
+  }
+  if (!/\p{L}/u.test(value) || !/\p{N}/u.test(value)) {
+    return Promise.reject('密码必须同时包含字母和数字');
+  }
+  return Promise.resolve();
+};
+
+const createRules = {
+  username: [
+    { required: true, message: '请输入用户名', trigger: 'blur' },
+    {
+      pattern: /^[A-Za-z0-9_-]{3,32}$/,
+      message: '用户名须为 3-32 位，且只能包含字母、数字、下划线和中划线',
+      trigger: 'blur',
+    },
+  ],
+  password: [
+    {
+      required: true,
+      validator: (_: unknown, value: string) => validatePasswordStrength(value, true),
+      trigger: 'blur',
+    },
+  ],
+  role: [{ required: true, message: '请选择角色', trigger: 'change' }],
+};
+
+const editRules = {
+  password: [
+    {
+      validator: (_: unknown, value: string) => validatePasswordStrength(value, false),
+      trigger: 'blur',
+    },
+  ],
+};
 
 const columns = [
   { title: '用户名', dataIndex: 'username', key: 'username' },
@@ -142,10 +190,17 @@ const showCreateModal = () => {
   createForm.username = '';
   createForm.password = '';
   createForm.role = 'user';
+  createFormRef.value?.clearValidate();
   createVisible.value = true;
 };
 
 const handleCreate = async () => {
+  try {
+    await createFormRef.value?.validate();
+  } catch {
+    return;
+  }
+
   submitting.value = true;
   try {
     await userApi.create(createForm);
@@ -164,24 +219,32 @@ const showEditModal = (record: UserView) => {
   editForm.password = '';
   editForm.role = record.role;
   editOriginalRole.value = record.role;
+  editFormRef.value?.clearValidate();
   editVisible.value = true;
 };
 
 const handleEdit = async () => {
+  try {
+    await editFormRef.value?.validate();
+  } catch {
+    return;
+  }
+
+  // 仅发送变更字段,避免未改 role 时误刷 updated_at
+  const payload: { password?: string; role?: 'admin' | 'user' } = {};
+  if (editForm.password) {
+    payload.password = editForm.password;
+  }
+  if (editForm.role !== editOriginalRole.value) {
+    payload.role = editForm.role;
+  }
+  if (!payload.password && !payload.role) {
+    message.info('未做任何修改');
+    return;
+  }
+
   submitting.value = true;
   try {
-    // 仅发送变更字段,避免未改 role 时误刷 updated_at
-    const payload: { password?: string; role?: 'admin' | 'user' } = {};
-    if (editForm.password) {
-      payload.password = editForm.password;
-    }
-    if (editForm.role !== editOriginalRole.value) {
-      payload.role = editForm.role;
-    }
-    if (!payload.password && !payload.role) {
-      message.info('未做任何修改');
-      return;
-    }
     await userApi.update(editForm.username, payload);
     message.success('用户更新成功');
     editVisible.value = false;

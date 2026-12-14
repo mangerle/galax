@@ -9,7 +9,6 @@
             v-model:value="filterState.name"
             placeholder="服务 ID（例: petstore）"
             allow-clear
-            @pressEnter="handleSearch"
           />
         </a-col>
         <a-col :span="5">
@@ -17,7 +16,6 @@
             v-model:value="filterState.upstream"
             placeholder="上游服务"
             allow-clear
-            @pressEnter="handleSearch"
           />
         </a-col>
         <a-col :span="4">
@@ -26,7 +24,6 @@
             placeholder="是否启用"
             allow-clear
             style="width: 100%;"
-            @change="handleSearch"
           >
             <a-select-option :value="true">启用</a-select-option>
             <a-select-option :value="false">禁用</a-select-option>
@@ -34,7 +31,6 @@
         </a-col>
         <a-col :span="10" style="text-align: right">
           <a-space>
-            <a-button type="primary" @click="handleSearch">查询</a-button>
             <a-button @click="handleReset">重置</a-button>
             <a-button type="primary" @click="showAddDrawer">
               添加 MCP 服务
@@ -65,9 +61,11 @@
         <!-- 启用状态开关（可直接切换） -->
         <template v-else-if="column.key === 'enabled'">
           <a-switch
-            v-model:checked="record.enabled"
+            :checked="record.enabled"
+            :loading="togglingIds.has(record.id)"
+            :disabled="togglingIds.has(record.id)"
             size="small"
-            @change="(checked: boolean) => handleToggleEnabled(record, checked)"
+            @change="(checked: boolean | string | number) => handleToggleEnabled(record, Boolean(checked))"
           />
         </template>
 
@@ -105,6 +103,7 @@
       :visible="drawerState.visible"
       :mode="drawerState.mode"
       :record="drawerState.record"
+      :submitting="submitting"
       @close="closeDrawer"
       @submit="handleDrawerSubmit"
     />
@@ -123,6 +122,8 @@ import McpFormDrawer from './components/McpFormDrawer.vue';
 
 const router = useRouter();
 const loading = ref(false);
+const submitting = ref(false);
+const togglingIds = ref<Set<string>>(new Set());
 const dataSource = ref<McpServiceSummary[]>([]);
 
 // 搜索过滤状态
@@ -179,10 +180,6 @@ const fetchMcpServices = async () => {
   }
 };
 
-const handleSearch = () => {
-  // filteredDataSource 自动计算，此处无需额外动作
-};
-
 const handleReset = () => {
   filterState.value = {
     name: '',
@@ -193,6 +190,13 @@ const handleReset = () => {
 
 // 切换启用状态（直接调 update 接口，复用列表 record 中的完整配置）
 const handleToggleEnabled = async (record: any, checked: boolean) => {
+  if (togglingIds.value.has(record.id)) return;
+  const nextSet = new Set(togglingIds.value);
+  nextSet.add(record.id);
+  togglingIds.value = nextSet;
+
+  const prevEnabled = record.enabled;
+  record.enabled = checked;
   const payload = {
     id: record.id,
     enabled: checked,
@@ -205,8 +209,12 @@ const handleToggleEnabled = async (record: any, checked: boolean) => {
     await mcpApi.update(record.id, payload);
     message.success(`已${checked ? '启用' : '禁用'} MCP 服务 [${record.id}]`);
   } catch (e) {
-    record.enabled = !checked;
+    record.enabled = prevEnabled;
     message.error(getErrorMessage(e, '切换失败'));
+  } finally {
+    const cleaned = new Set(togglingIds.value);
+    cleaned.delete(record.id);
+    togglingIds.value = cleaned;
   }
 };
 
@@ -234,6 +242,7 @@ const closeDrawer = () => {
 
 // 抽屉提交处理
 const handleDrawerSubmit = async (submitData: Record<string, unknown>) => {
+  submitting.value = true;
   try {
     if (drawerState.value.mode === 'edit') {
       await mcpApi.update(String(submitData.id), submitData);
@@ -246,6 +255,8 @@ const handleDrawerSubmit = async (submitData: Record<string, unknown>) => {
     fetchMcpServices();
   } catch (e) {
     message.error(getErrorMessage(e, '保存失败'));
+  } finally {
+    submitting.value = false;
   }
 };
 
