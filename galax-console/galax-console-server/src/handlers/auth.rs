@@ -299,9 +299,20 @@ pub async fn user_info_handler(
     ))
 }
 
-/// 获取网关运行时系统信息(版本、监听端口、启动时间等只读快照)
+/// 获取网关运行时系统信息(版本、监听端口、启动时间等只读快照，并实时合并动态服务发现源类型)
 pub async fn system_info_handler(State(state): State<Arc<AppState>>) -> ApiResult<SystemInfo> {
-    ok_json((*state.system_info).clone())
+    let mut info = (*state.system_info).clone();
+    if let Ok(config) = state.load_config_cached().await {
+        let mut types: std::collections::BTreeSet<String> =
+            info.discovery_types.iter().cloned().collect();
+        for source in &config.discovery_sources {
+            if source.is_enabled() {
+                types.insert(source.type_name().to_string());
+            }
+        }
+        info.discovery_types = types.into_iter().collect();
+    }
+    ok_json(info)
 }
 
 #[cfg(test)]
