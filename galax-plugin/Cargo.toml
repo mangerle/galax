@@ -42,6 +42,9 @@ chrono-tz = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+proptest = { workspace = true }
+
 
 
 

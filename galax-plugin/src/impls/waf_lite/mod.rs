@@ -120,15 +120,19 @@ pub struct WafLiteConfig {
     pub body_limit: usize,
 }
 
-/// 根据请求 `Content-Type` 选择最匹配的请求体规范化模式，避免对 JSON 误用表单 `+`/`%` 解码。
+/// 根据请求 `Content-Type` 选择最匹配的请求体规范化模式，避免对 JSON 与纯文本正文误用表单 `+` 解码。
 fn select_body_decode_mode(content_type: &str) -> DecodeMode {
     let media_type = content_type.split(';').next().unwrap_or("").trim();
     if media_type.eq_ignore_ascii_case("application/json")
         || media_type.len() > 5 && media_type[media_type.len() - 5..].eq_ignore_ascii_case("+json")
     {
         DecodeMode::JsonEscaped
-    } else {
+    } else if media_type.is_empty()
+        || media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+    {
         DecodeMode::FormEncoded
+    } else {
+        DecodeMode::PercentOnly
     }
 }
 

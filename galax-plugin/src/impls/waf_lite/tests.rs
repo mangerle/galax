@@ -353,6 +353,14 @@ fn test_byte_gate_matches_unfiltered_regex_set_and_handles_json_and_invalid_utf8
         select_body_decode_mode("application/x-www-form-urlencoded"),
         DecodeMode::FormEncoded
     );
+    assert_eq!(
+        select_body_decode_mode("text/plain; charset=utf-8"),
+        DecodeMode::PercentOnly
+    );
+    assert_eq!(
+        select_body_decode_mode("application/xml"),
+        DecodeMode::PercentOnly
+    );
     assert!(
         plugin
             .compiled
@@ -378,4 +386,96 @@ fn test_byte_gate_matches_unfiltered_regex_set_and_handles_json_and_invalid_utf8
         Some(WafRule::Xss),
         "JSON \\u003c 转义 XSS 必须被检测拦截"
     );
+
+    // 3. 16 字节块边界滑移测试：在所有 0..20 偏移处放置各类攻击载荷验证无跨块漏报
+    let boundary_payloads: &[&[u8]] = &[
+        b"javascript:alert(1)",
+        b"data:text/html,<script>",
+        b"union select 1",
+        b"exec xp_cmdshell",
+        b"a -- comment",
+        b"../etc/passwd",
+        b"%2e%2e/etc",
+        b"x$(whoami)",
+        b"\r\nGET / HTTP/1.1",
+        b"onload = x",
+    ];
+    for pad_len in 0..20 {
+        for payload in boundary_payloads {
+            let mut buf = vec![b'a'; pad_len];
+            buf.extend_from_slice(payload);
+            buf.extend_from_slice(b"zzzzzzzz");
+            assert_eq!(
+                plugin.compiled.inspect_bytes(&buf).is_some(),
+                raw_set.is_match(&buf),
+                "块边界偏移 {} 上载荷 {:?} 出现漏报/误报",
+                pad_len,
+                String::from_utf8_lossy(payload)
+            );
+        }
+    }
+}
+
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn build_plugin_and_raw_set() -> (WafLitePlugin, regex::bytes::RegexSet) {
+        let plugin = WafLitePlugin::new(WafLiteConfig {
+            rules: default_all_rules(),
+            mode: WafMode::Block,
+            reject_status: 403,
+            inspect_body: true,
+            body_limit: 8192,
+        })
+        .unwrap();
+        let mut raw_set_builder = regex::bytes::RegexSetBuilder::new(
+            default_all_rules()
+                .iter()
+                .map(WafRule::pattern)
+                .collect::<Vec<_>>(),
+        );
+        raw_set_builder.unicode(false);
+        (plugin, raw_set_builder.build().unwrap())
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_byte_gate_always_matches_unfiltered_regex_set(
+            prefix in prop::collection::vec(any::<u8>(), 0..48),
+            mid in prop::sample::select(vec![
+                b"".as_slice(),
+                b"union select",
+                b"UNiOn(SELECT",
+                b"or 1=1",
+                b"; drop table",
+                b"' or '",
+                b"-- ",
+                b"exec xp_a",
+                b"<script>",
+                b"javascript:x",
+                b"data:text/html",
+                b"onClick=1",
+                b"../",
+                b"%2e%2e/",
+                b".%2E/",
+                b"| id",
+                b"$(sh)",
+                b"`ls`",
+                b"\r\nGET",
+                b"\nHost:",
+            ]),
+            suffix in prop::collection::vec(any::<u8>(), 0..48),
+        ) {
+            let (plugin, raw_set) = build_plugin_and_raw_set();
+            let mut input = Vec::with_capacity(prefix.len() + mid.len() + suffix.len());
+            input.extend_from_slice(&prefix);
+            input.extend_from_slice(mid);
+            input.extend_from_slice(&suffix);
+            prop_assert_eq!(
+                plugin.compiled.inspect_bytes(&input).is_some(),
+                raw_set.is_match(&input)
+            );
+        }
+    }
 }

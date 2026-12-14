@@ -1,4 +1,4 @@
-use galax_model::url_util::percent_decode_bytes_into;
+use galax_model::url_util::{hex_val, percent_decode_bytes_into};
 use regex::bytes::{Regex, RegexBuilder};
 
 use super::WafRule;
@@ -12,41 +12,14 @@ const GATE_PATH: u8 = 1 << 2;
 const GATE_CMD: u8 = 1 << 3;
 const GATE_PROTO: u8 = 1 << 4;
 
-/// 字节快速门控分类表：仅标记 5 类 WAF 规则在字节流中必定触发的稀少起始/锚点字节，
-/// 其余 ~92% 常用字符映射到 0，使合法负载单遍循环无需进入分支判定。
-const fn build_fast_gate_lut() -> [u8; 256] {
-    let mut lut = [0u8; 256];
-    lut[b'=' as usize] = 1;
-    lut[b';' as usize] = 2;
-    lut[b'\'' as usize] = 3;
-    lut[b'<' as usize] = 4;
-    lut[b'|' as usize] = 5;
-    lut[b'&' as usize] = 5;
-    lut[b'`' as usize] = 5;
-    lut[b'$' as usize] = 6;
-    lut[b'-' as usize] = 7;
-    lut[b'.' as usize] = 8;
-    lut[b'%' as usize] = 9;
-    lut[b':' as usize] = 10;
-    lut[b'\r' as usize] = 11;
-    lut[b'\n' as usize] = 12;
-    lut[b'u' as usize] = 13;
-    lut[b'U' as usize] = 13;
-    lut[b'x' as usize] = 14;
-    lut[b'X' as usize] = 14;
-    lut
-}
-
-static FAST_GATE_LUT: [u8; 256] = build_fast_gate_lut();
-
 /// 请求输入解码与规范化策略，按协议字段与 `Content-Type` 精确区分。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DecodeMode {
-    /// 仅解码合法 `%XX`，保留 `+`（URI 路径、请求头）。
+    /// 仅解码合法 `%XX`，保留 `+`（URI 路径、请求头与显式 `text/plain`、`xml` 等非表单正文）。
     PercentOnly,
     /// 解码 `%XX` 与 `+`（Query 参数、`application/x-www-form-urlencoded` 或未标注类型的兼容正文）。
     FormEncoded,
-    /// JSON 请求体语义：禁止误将 `+`/`%` 按表单 URL 编码解码，仅当出现 JSON 反斜杠转义时解码检测绕过。
+    /// JSON 请求体语义：禁止误将 `+`/`%` 按表单 URL 编码解码，仅当单遍扫到 `\` 时解码检测 `\u00XX` 等逃逸绕过。
     JsonEscaped,
 }
 
@@ -69,9 +42,26 @@ struct CompiledRuleEntry {
     regex: Regex,
 }
 
-/// 预编译 WAF 纯字节自动机集合：
-/// 1. 使用 `regex::bytes::Regex` 并强制 `unicode(false)`，避免每请求先执行全量 `from_utf8_lossy`；
-/// 2. 与单遍字节指纹门控器联动，合法流量在几十纳秒内直接放行，免于驱动全包 Aho-Corasick DFA。
+/// 单遍快速门控扫描摘要：在同一个 16 字节块循环内同时采集 5 类 WAF 门控标记、局部起点以及
+/// JSON 转义 / URL 编码触发位置，彻底消灭后续二次遍历扫描（如重复 `position('\\')`）。
+#[derive(Default)]
+struct ScanSummary {
+    gates: u8,
+    first_path_pos: Option<usize>,
+    first_cmd_pos: Option<usize>,
+    first_proto_pos: Option<usize>,
+    first_backslash: Option<usize>,
+    has_url_decode_hint: bool,
+    last_eq_pos: Option<usize>,
+}
+
+/// 预编译 WAF 纯字节自动机集合。
+///
+/// # 设计原理（Why）
+/// 1. 全部规则使用 `regex::bytes::Regex` 并关闭 Unicode，彻底省去每请求 `from_utf8_lossy`；
+/// 2. 16 字节块级无分支快筛在一遍扫描内同步定位 WAF 触发锚点与解码逃逸字符（`\` / `%` / `+`），
+///    合法负载免进正则表达式与 Aho-Corasick 自动机，同时无需对同一 24KB 数据做第二遍扫荡；
+/// 3. 对锚点前缀固定的规则（PathTraversal / CommandInjection / ProtocolViolation）从首个触发位置切片校验。
 pub(super) struct CompiledWafRules {
     entries: Vec<CompiledRuleEntry>,
     enabled_gates: u8,
@@ -101,57 +91,84 @@ impl CompiledWafRules {
         })
     }
 
-    /// 扫描单块原始字节切片：先经单遍必要字节指纹门控快筛，仅当命中对应规则门控位时
-    /// 才唤醒该条轻量化字节正则执行精确校验。
+    /// 扫描单块原始字节切片（独立调用或单测复用）。
     pub(super) fn inspect_bytes(&self, bytes: &[u8]) -> Option<WafRule> {
         if bytes.is_empty() || self.entries.is_empty() {
             return None;
         }
-        let gates = scan_byte_gates(bytes) & self.enabled_gates;
+        let summary = scan_fast::<false>(bytes);
+        self.verify_with_summary(bytes, &summary)
+    }
+
+    /// 依据单遍扫描摘要验证命中的具体规则，对固定起始字符规则从首个命中点切片缩短正则跨度。
+    fn verify_with_summary(&self, bytes: &[u8], summary: &ScanSummary) -> Option<WafRule> {
+        let gates = summary.gates & self.enabled_gates;
         if gates == 0 {
             return None;
         }
         for entry in &self.entries {
-            if (gates & entry.gate_bit) != 0 && entry.regex.is_match(bytes) {
+            if (gates & entry.gate_bit) == 0 {
+                continue;
+            }
+            let slice = match entry.rule {
+                WafRule::PathTraversal => summary.first_path_pos.map_or(bytes, |pos| &bytes[pos..]),
+                WafRule::CommandInjection => {
+                    summary.first_cmd_pos.map_or(bytes, |pos| &bytes[pos..])
+                }
+                WafRule::ProtocolViolation => {
+                    summary.first_proto_pos.map_or(bytes, |pos| &bytes[pos..])
+                }
+                WafRule::SqlInjection | WafRule::Xss => bytes,
+            };
+            if entry.regex.is_match(slice) {
                 return Some(entry.rule);
             }
         }
         None
     }
 
-    /// 依据协议语义执行原始检查及按需多轮解码规范化扫描。
+    /// 依据协议语义执行原始检查及按需解码规范化扫描（单遍采集所有提示，合法场景零二次扫描）。
     pub(super) fn inspect_normalized_bytes(
         &self,
         bytes: &[u8],
         mode: DecodeMode,
     ) -> Option<WafRule> {
-        if let Some(rule) = self.inspect_bytes(bytes) {
-            return Some(rule);
-        }
         if bytes.is_empty() || self.entries.is_empty() {
             return None;
         }
 
-        let mut buf_a = Vec::new();
-        let mut buf_b = Vec::new();
-
         match mode {
             DecodeMode::JsonEscaped => {
-                if decode_json_escapes_into(bytes, &mut buf_a)
-                    && let Some(rule) = self.inspect_bytes(&buf_a)
-                {
+                let summary = scan_fast::<false>(bytes);
+                if let Some(rule) = self.verify_with_summary(bytes, &summary) {
                     return Some(rule);
+                }
+                let first_bs = summary.first_backslash?;
+                let mut buf = Vec::new();
+                if decode_json_escapes_from(bytes, first_bs, &mut buf) {
+                    return self.inspect_bytes(&buf);
                 }
                 None
             }
             DecodeMode::PercentOnly | DecodeMode::FormEncoded => {
                 let decode_plus = mode == DecodeMode::FormEncoded;
+                let summary = scan_fast::<true>(bytes);
+                if let Some(rule) = self.verify_with_summary(bytes, &summary) {
+                    return Some(rule);
+                }
+                if !summary.has_url_decode_hint {
+                    return None;
+                }
+
+                let mut buf_a = Vec::new();
                 if !percent_decode_bytes_into(bytes, decode_plus, &mut buf_a) {
                     return None;
                 }
                 if let Some(rule) = self.inspect_bytes(&buf_a) {
                     return Some(rule);
                 }
+
+                let mut buf_b = Vec::new();
                 for _ in 1..MAX_DECODE_ROUNDS {
                     if !percent_decode_bytes_into(&buf_a, decode_plus, &mut buf_b) {
                         break;
@@ -167,111 +184,167 @@ impl CompiledWafRules {
     }
 }
 
-/// 判断字节是否在指定长度后紧接目标 HTTP 方法/版本前缀（用于换行协议走私门控）。
-#[inline]
+#[inline(always)]
 fn is_protocol_head_byte(b: Option<&u8>) -> bool {
     matches!(b, Some(b'G' | b'P' | b'D' | b'H'))
 }
 
-/// 单遍线性字节指纹门控器（严格充要超集：任何能被对应 `WafRule` 匹配上的字节序列
-/// 均必然触发相应门控位）。
+/// 16 字节并行友好的纯位运算块判定：无查表指针依赖、无局部分支，编译期展开成紧凑 SIMD 比较链。
 ///
-/// # 设计原理（Why）
-/// 此前 `RegexSet` 将 5 条正则含大小写与短分支特征全部编译入全局 Aho-Corasick DFA，
-/// 导致合法 24KB JSON 也需逐字节查表消耗 ~8.2% CPU。本函数通过静态 256 字节 LUT 跳过
-/// 所有普通字符，仅对稀少触发字节执行 O(1) 上下文确认；99%+ 合法负载一次扫完即零正则返回。
-fn scan_byte_gates(bytes: &[u8]) -> u8 {
-    let len = bytes.len();
-    let mut mask = 0u8;
-    let mut last_eq = None;
+/// 对正常 JSON 文本常见的单独 `:`、`-`、`u`、`x` 通过相邻字节 (`b1`) 零误报过滤：
+/// 仅在真实触发危险双字节组合（`--`, `..`, `.%`, `%2`, `$(`, `t:`, `a:`, `un`, `ex`）
+/// 或单字节危险符号时返回 `true`。
+#[inline(always)]
+fn chunk16_has_trigger<const TRACK_URL: bool>(w: &[u8; 17]) -> bool {
+    let mut hit = false;
+    let mut j = 0;
+    while j < 16 {
+        let b0 = w[j];
+        let b1 = w[j + 1];
+        let b0_lc = b0 | 0x20;
+        let b1_lc = b1 | 0x20;
 
-    for (i, &b) in bytes.iter().enumerate() {
-        let tag = FAST_GATE_LUT[b as usize];
-        if tag == 0 {
-            continue;
-        }
-        match tag {
-            1 => {
-                mask |= GATE_SQLI;
-                last_eq = Some(i);
+        let single = matches!(
+            b0,
+            b'=' | b';' | b'\'' | b'<' | b'|' | b'&' | b'`' | b'\r' | b'\n' | b'\\'
+        ) || (TRACK_URL && matches!(b0, b'%' | b'+'));
+
+        let pair = (b0 == b'-' && b1 == b'-')
+            || (b0 == b'.' && (b1 == b'.' || b1 == b'%'))
+            || (b0 == b'%' && b1 == b'2')
+            || (b0 == b'$' && b1 == b'(')
+            || ((b0_lc == b't' || b0_lc == b'a') && b1 == b':')
+            || (b0_lc == b'u' && b1_lc == b'n')
+            || (b0_lc == b'e' && b1_lc == b'x');
+
+        hit |= single | pair;
+        j += 1;
+    }
+    hit
+}
+
+/// 仅对命中块的 `[start..end)` 区间精确记录 WAF 门控标记与转义偏移。
+#[inline(never)]
+fn record_chunk_details<const TRACK_URL: bool>(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    summary: &mut ScanSummary,
+) {
+    let len = bytes.len();
+    for i in start..end {
+        let b0 = bytes[i];
+        match b0 {
+            b'=' => {
+                summary.gates |= GATE_SQLI;
+                summary.last_eq_pos = Some(i);
             }
-            2 => mask |= GATE_SQLI | GATE_CMD,
-            3 => mask |= GATE_SQLI,
-            4 => mask |= GATE_XSS,
-            5 => mask |= GATE_CMD,
-            6 => {
-                if bytes.get(i + 1) == Some(&b'(') {
-                    mask |= GATE_CMD;
-                }
+            b';' => {
+                summary.gates |= GATE_SQLI | GATE_CMD;
+                summary.first_cmd_pos.get_or_insert(i);
             }
-            7 => {
-                if bytes.get(i + 1) == Some(&b'-') {
-                    mask |= GATE_SQLI;
-                }
+            b'\'' => summary.gates |= GATE_SQLI,
+            b'<' => summary.gates |= GATE_XSS,
+            b'|' | b'&' | b'`' => {
+                summary.gates |= GATE_CMD;
+                summary.first_cmd_pos.get_or_insert(i);
             }
-            8 => {
-                if matches!(bytes.get(i + 1), Some(b'.' | b'%')) {
-                    mask |= GATE_PATH;
-                }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                summary.gates |= GATE_CMD;
+                summary.first_cmd_pos.get_or_insert(i);
             }
-            9 => {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => summary.gates |= GATE_SQLI,
+            b'.' if matches!(bytes.get(i + 1), Some(b'.' | b'%')) => {
+                summary.gates |= GATE_PATH;
+                summary.first_path_pos.get_or_insert(i);
+            }
+            b'%' => {
                 if i + 2 < len && bytes[i + 1] == b'2' && bytes[i + 2].eq_ignore_ascii_case(&b'e') {
-                    mask |= GATE_PATH;
+                    summary.gates |= GATE_PATH;
+                    summary.first_path_pos.get_or_insert(i);
+                }
+                if TRACK_URL
+                    && i + 2 < len
+                    && hex_val(bytes[i + 1]).is_some()
+                    && hex_val(bytes[i + 2]).is_some()
+                {
+                    summary.has_url_decode_hint = true;
                 }
             }
-            10 => {
-                let is_js = i >= 10 && bytes[i - 10..=i].eq_ignore_ascii_case(b"javascript:");
-                let is_data = i >= 4 && bytes[i - 4..=i].eq_ignore_ascii_case(b"data:");
-                if is_js || is_data {
-                    mask |= GATE_XSS;
+            b'+' if TRACK_URL => summary.has_url_decode_hint = true,
+            b'\\' => {
+                summary.first_backslash.get_or_insert(i);
+            }
+            b't' | b'T' if i >= 9 && bytes.get(i + 1) == Some(&b':') => {
+                if bytes[i - 9..=i + 1].eq_ignore_ascii_case(b"javascript:") {
+                    summary.gates |= GATE_XSS;
                 }
             }
-            11 => {
+            b'a' | b'A' if i >= 3 && bytes.get(i + 1) == Some(&b':') => {
+                if bytes[i - 3..=i + 1].eq_ignore_ascii_case(b"data:") {
+                    summary.gates |= GATE_XSS;
+                }
+            }
+            b'\r' => {
                 let next_after_cr = if bytes.get(i + 1) == Some(&b'\n') {
                     bytes.get(i + 2)
                 } else {
                     bytes.get(i + 1)
                 };
                 if is_protocol_head_byte(next_after_cr) {
-                    mask |= GATE_PROTO;
+                    summary.gates |= GATE_PROTO;
+                    summary.first_proto_pos.get_or_insert(i);
                 }
             }
-            12 => {
-                if is_protocol_head_byte(bytes.get(i + 1)) {
-                    mask |= GATE_PROTO;
-                }
+            b'\n' if is_protocol_head_byte(bytes.get(i + 1)) => {
+                summary.gates |= GATE_PROTO;
+                summary.first_proto_pos.get_or_insert(i);
             }
-            13 => {
-                if i + 5 <= len && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"nion") {
-                    mask |= GATE_SQLI;
-                }
+            b'u' | b'U' if i + 5 <= len && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"nion") => {
+                summary.gates |= GATE_SQLI;
             }
-            14 if i >= 1 && i + 2 < len && bytes[i - 1..i + 3].eq_ignore_ascii_case(b"exec") => {
-                mask |= GATE_SQLI;
+            b'e' | b'E' if i + 4 <= len && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"xec") => {
+                summary.gates |= GATE_SQLI;
             }
             _ => {}
         }
     }
+}
 
-    if let Some(eq_pos) = last_eq
-        && (mask & GATE_XSS) == 0
+/// 单遍块级快速门控扫描。
+fn scan_fast<const TRACK_URL: bool>(bytes: &[u8]) -> ScanSummary {
+    let mut summary = ScanSummary::default();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i + 17 <= len {
+        let Ok(win): Result<&[u8; 17], _> = bytes[i..i + 17].try_into() else {
+            break;
+        };
+        if chunk16_has_trigger::<TRACK_URL>(win) {
+            record_chunk_details::<TRACK_URL>(bytes, i, i + 16, &mut summary);
+        }
+        i += 16;
+    }
+
+    if i < len {
+        record_chunk_details::<TRACK_URL>(bytes, i, len, &mut summary);
+    }
+
+    if let Some(eq_pos) = summary.last_eq_pos
+        && (summary.gates & GATE_XSS) == 0
         && bytes[..eq_pos]
             .windows(2)
             .any(|w| w.eq_ignore_ascii_case(b"on"))
     {
-        mask |= GATE_XSS;
+        summary.gates |= GATE_XSS;
     }
 
-    mask
+    summary
 }
 
-/// 轻量化 JSON 文本转义解码器：仅当输入包含 `\` 时解析 ASCII 范围的 `\u00XX` 与 `\/` / `\n` / `\r`
-/// 逃逸绕过（如 `\u003cscript\u003e`），无 `\` 则零分配直接返回 `false`。
-fn decode_json_escapes_into(bytes: &[u8], out: &mut Vec<u8>) -> bool {
-    let Some(first_bs) = bytes.iter().position(|&b| b == b'\\') else {
-        return false;
-    };
-
+/// 从单遍扫描已知的首个 `\` 偏移 `first_bs` 起解码 JSON 转义逃逸，消除重复的 `position('\\')` 扫描。
+fn decode_json_escapes_from(bytes: &[u8], first_bs: usize, out: &mut Vec<u8>) -> bool {
     out.clear();
     out.reserve(bytes.len());
     out.extend_from_slice(&bytes[..first_bs]);
@@ -289,10 +362,7 @@ fn decode_json_escapes_into(bytes: &[u8], out: &mut Vec<u8>) -> bool {
                 b'r' => Some((b'\r', 2)),
                 b't' => Some((b'\t', 2)),
                 b'u' if i + 5 < bytes.len() && bytes[i + 2] == b'0' && bytes[i + 3] == b'0' => {
-                    match (
-                        galax_model::url_util::hex_val(bytes[i + 4]),
-                        galax_model::url_util::hex_val(bytes[i + 5]),
-                    ) {
+                    match (hex_val(bytes[i + 4]), hex_val(bytes[i + 5])) {
                         (Some(h), Some(l)) => Some(((h << 4) | l, 6)),
                         _ => None,
                     }
