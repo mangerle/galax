@@ -1,115 +1,165 @@
-<h1 align="center">Galax API Gateway</h1>
+<div align="center">
+  <img src="./site/galax.svg" alt="Galax API Gateway" width="84" />
+  <h1>Galax API Gateway</h1>
+  <p><strong>基于 Rust 与 Cloudflare Pingora 构建的高性能、异步微服务 API 网关与原生 MCP 网关</strong></p>
 
-<p align="center">
-  <strong>基于 Rust 和 Pingora 打造的高性能、异步、企业级微服务 API 网关与 MCP 网关</strong>
-</p>
+  <p>
+    <a href="https://mangerle.github.io/galax/"><strong>项目主页</strong></a> ·
+    <a href="https://github.com/mangerle/galax/releases"><strong>版本下载</strong></a> ·
+    <a href="./docs/architecture_design.md"><strong>架构设计</strong></a> ·
+    <a href="./docs/plugin_usage.md"><strong>插件手册</strong></a>
+  </p>
 
----
-
-## 1. 项目简介
-
-**Galax** 是一款为微服务与 AI Context（MCP）架构量身定制的开源 API 网关，底层基于 Cloudflare 开源的 **Pingora** 代理引擎构建。它利用 Rust 语言无与伦比的安全性和并发性能，解决了传统网关在高吞吐量下的内存开销与多线程锁竞争瓶颈，提供了面向未来的高性能云原生网关解决方案。
-
----
-
-## 2. 核心特性
-
-- ⚡ **极致性能**：依托 Pingora 底层异步架构与 `tokio` 协程运行时，支持超高吞吐量与极低延迟。
-- 🧭 **基数树 + 候选链断言路由匹配**：利用基数树（Radix Tree）构建路径索引，结合 `RouteChain` 候选链与 `order` 优先级评估（数值越小越优先匹配）。支持路径（`Path`）、请求方法（`Method`）、多值请求头（`Header`，支持多值遍历）、URL 查询参数（`Query`）及域名（`Host`，含 IPv6 规范化）的多维组合断言；遵循 RFC 3986 §5.2.4 规范化消除路径遍历与安全逃逸；热路径匹配通过**按需延迟获取**与零分配迭代器实现零额外堆内存分配。
-- 🔄 **动态服务发现**：集成多源服务发现（`DiscoveryClient`），支持本地静态配置（`Static`）、Nacos 注册中心（`Nacos`，含超时孤儿注销与权重 NaN 容错）、Eureka 注册中心（`Eureka`，细粒度无锁指纹比对）与 DNS 解析（`Dns`，带有限重试上限）；支持 Composite 组合多源合并与原位替换优先级保持。
-- ⚖️ **企业级负载均衡**：内置多达 6 种负载均衡算法，包括轮询（Round Robin）、平滑加权轮询（WRR）、随机（Random）、加权随机（Weighted Random），最少连接数（Least Connections）与规避“羊群效应”的 P2C（Power of Two Choices）二选一均衡算法；健康检查计数基于 `ArcSwap::rcu` 实现原子 CAS 更新，策略变更采用并发退订消除热更新阻塞。
-- 🧩 **零锁与原子热更新**：全量路由匹配树、配置快照与插件缓存通过 `ArcSwap` 进行原子托管，运行时读操作零锁竞争，配置加载与动态服务注册热更新平滑无抖动；支持显式 `RouteOrderChanged` 路由列表序变更通知。
-- **全生态 29 个内置插件体系**：利用 Rust 的 `inventory` 机制在编译期自动汇聚插件创建器，支持全默认参数开箱即用；涵盖安全防护（`WafLite` 10 轮递归解码、`IPRestriction`、`BodySizeLimit`）、流量管控（`RateLimit`、`ConcurrencyLimit`、`AdaptiveConcurrency`、`CanarySplit`、`TrafficRouting` 全链路灰度染色与泳道隔离、`TrafficMirror`）、身份认证（`Jwt`、`ApiKey`、`BasicAuth`、`ApiSignature`）、协议与缓存（`ResponseCache` 支持请求头 Vary 隔离与 Fail-Closed 兜底、`Compression`、`Cors`、`TimeBasedAccess`、`GrpcGovernance`、`DebugHeaders`）等 29 个常用插件。
-- 🤖 **原生 MCP 网关与 OpenAPI 自动生成**：内置 Model Context Protocol（MCP）原生网关支持，自动解析 Swagger 2.0 / OpenAPI 3.0 规范并动态转换为 MCP Tools 工具集；支持远程 OpenAPI 规范定时自动刷新与开关控制（`refresh_interval: 0` 即可关闭轮询），并内置基于 Pinned IP 解析的 DNS Rebinding 防御机制。
-- 🔗 **WebSocket 代理**：基于 Pingora 原生透传能力，支持 `lb:ws://`、`ws://`、`wss://`、`lb:wss://` 四种上游协议；握手前插件链（鉴权、限流、灰度）完整生效，升级后连接自动进入双向字节流桥接，并提供协议感知的三级超时管理。
-- 📊 **运维可观测性**：内置独立管理端口，提供 `/live` `/ready` `/health` 健康检查端点与 `/metrics` Prometheus 指标暴露；核心引擎在请求生命周期四切面埋点，采集请求计数、耗时分布、上游错误及活跃连接等运行时指标。
-- **可视化控制台 (Galax Console)**：内置开箱即用的 Vue 3 + Ant Design Vue 控制台，覆盖监控面板、服务发现源、服务列表、路由配置、MCP 集成、域名、TLS 证书、全部 29 个内置插件表单与用户管理；采用统一后端应用服务层、严格 REST 创建/更新语义、跨资源引用保护、JWT 认证与 RBAC 角色隔离（`admin`/`user`）；支持默认编译期嵌入（`console-embed`）与运行期磁盘托管（`console-runtime-assets`）两种模式，支持可选 HTTPS 监听与 ETag/304 协商缓存。
-- 🔐 **传输安全**：下游 HTTPS（含 SNI 动态证书热加载）、上游 `lbs://`/`wss://`/`h2://` TLS 语义、控制台可选 HTTPS，以及全局 `has_auth_credentials` 认证凭据穿透快照。
+  <p>
+    <a href="https://github.com/mangerle/galax/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue" /></a>
+    <img alt="Rust Edition" src="https://img.shields.io/badge/rust-2024%20edition-orange" />
+    <img alt="Pingora" src="https://img.shields.io/badge/engine-Pingora%200.9-informational" />
+    <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20amd64%20%7C%20arm64-success" />
+    <a href="https://github.com/mangerle/galax/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mangerle/galax/actions/workflows/ci.yml/badge.svg" /></a>
+  </p>
+</div>
 
 ---
 
-## 3. 设计文档导航
+**Galax** 是一款面向高并发微服务与 AI Agent（Model Context Protocol）场景的开源 API 网关，底层基于 Cloudflare 开源的 **Pingora 0.9** 异步代理引擎与 `tokio` 运行时构建。系统以无锁热更新为核心设计原则，将路由匹配、插件流水线、多源服务发现、负载均衡、端到端 TLS、原生 OpenAPI 转 MCP 与嵌入式可视化控制台收拢于单一高性能二进制中。
 
-关于网关的详细设计和内部实现，请阅读以下设计文档：
+## 设计取向
 
-- 🏛️ [整体架构设计文档](docs/architecture_design.md)：了解网关的整体模块职责、核心设计决策以及请求生命周期的全景流转过程。
-- 📡 [服务发现设计文档](docs/discovery_design.md)：深入探讨静态服务发现、Nacos 服务发现、Eureka 与 DNS 发现以及 Composite 多源合并机制。
-- ⚖️ [负载均衡设计文档](docs/lb_design.md)：详细解析 `ArcSwap` 无锁化实例容器、OnceCell SingleFlight 懒加载保护、健康检查原子读改写以及 6 种流量均衡算法。
-- 🧭 [路由与断言设计文档](docs/router_design.md)：介绍基于基数树的前缀路径匹配、`order` 优先级评估链、多值 Header 谓词匹配、RFC 3986 路径规范化以及内置路径改写（`strip_prefix`/`strip_index`）原理。
-- 🔌 [网关插件设计文档](docs/plugin_design.md)：阅读基于编译期 `inventory` 汇聚的过滤器工厂、空参数默认配置回退、全局 `has_auth_credentials` 快照以及短路拦截（Short Circuit）流转设计。
-- [内置插件完整使用手册](docs/plugin_usage.md)：详细查阅内置插件的参数定义、工作阶段与 YAML 配置示例。
-- [配置中心与持久化设计文档](docs/config_store_design.md)：解析 File / MySQL / Nacos 三大配置后端架构、原子 `modify_all` 入口与 `ConfigEvent` 细粒度事件通知机制。
-- [控制台认证与管理端设计文档](docs/console_auth_design.md)：了解控制台 JWT 鉴权、RBAC 权限边界、严格 REST 语义、应用层架构与安全加固设计。
-- [MCP 网关设计文档](docs/mcp_design.md)：了解 OpenAPI 规范自动转 MCP Tools、远程刷新与 DNS Rebinding 防护设计。
-- [连接超时设计文档](docs/timeout_design.md)：解析三级优先级（路由级 > 全局 > 内置默认）与协议感知映射机制，说明 `idle_timeout`/`read_timeout` 在 HTTP 与 WebSocket 下的不同生效语义。
-- [可观测性设计文档](docs/observability_design.md)：了解独立管理端口、健康检查端点、Prometheus 指标暴露与核心引擎四切面埋点机制。
-- [日志子系统说明](docs/logging.md)：了解结构化日志、访问日志脱敏、轮转策略与终端输出配置。
-- [TLS 与证书管理设计文档](docs/tls_design.md)：了解 SNI 动态证书匹配、热加载以及上游 TLS 传输安全设计。
+- **热路径零锁与原子切换**：全量路由树、编译后插件链与负载均衡视图托管于 `ArcSwap<GatewayGeneration>`，请求期只读零锁竞争；配置变更在后台编译校验通过后原子替换，失败保留旧代际（Fail-Closed）。
+- **静态启动与动态业务分层**：监听端口、TLS 基线与配置源规格置于 `gateway.yaml`；路由、插件、域名、证书、服务策略、发现源与 MCP 服务托管于动态配置仓库（支持 File / MySQL 单表版本快照 / Nacos），修改后毫秒级热生效，无需重启网关。
+- **单一二进制开箱即用**：内置 Vue 3 + Ant Design Vue 管理控制台，默认经 `rust-embed` 编译期嵌入主程序，零外部静态服务器依赖；同时保留运行期磁盘托管特性（`console-runtime-assets`）以适配独立前端部署。
+- **默认安全与工程可观测**：控制台实施 JWT 撤销语义、RBAC 角色隔离、Argon2id 密码哈希与双维度登录限流；数据面与管理面端口物理隔离，内置健康探针与实例级 Prometheus 指标体系。
 
----
+## 核心能力
 
-## 4. 快速开始
+### 路由与协议代理
+- **基数树 + 候选链断言路由**：基于 `matchit` Radix Tree 索引路径前缀，按 `order` 优先级（数值越小越优先）评估 `Path`、`Method`、多值 `Header`、`Query` 与 `Host`（含 IPv6 规范化）多维组合断言。
+- **路径安全与改写**：遵循 RFC 3986 §5.2.4 规范化消除 `../` 路径穿越；内置 `strip_prefix` 与 `strip_index` 路径裁剪。
+- **全协议上游支持**：覆盖 HTTP/1.1、HTTP/2（`h2` / `h2c`）、gRPC、WebSocket（`ws` / `wss` / `lb:ws` / `lb:wss`）与下游 SNI 动态 TLS 终止（支持证书热加载与 HTTP/2）。
+- **四级细粒度超时**：路由级 `routes[].timeout` > 服务级 `services.<name>.timeout` > 全局热更新基线 > 内置默认，支持独立 `connect` / `read` / `write` / `idle` 与上游 `tcp_keepalive`。
 
-### 4.1 配置文件说明
+### 服务发现与负载均衡
+- **多源流式发现**：统一 `tokio::sync::watch` 快照推送模型，原生支持 `Static`、`Nacos`、`Eureka`、`Dns` 与 `Composite` 多源聚合。
+- **7 种内置均衡算法**：轮询（`round_robin`）、平滑加权轮询（`weighted_round_robin`）、随机（`random`）、加权随机（`weighted_random`）、最少连接（`least_connections`）、二选一均衡（`power_of_two_choices`）与一致性哈希（`consistent_hash`）。
+- **无锁健康状态机**：基于 `CompiledBackendSet` 预编译选择器与 `AtomicU64` 位打包主动健康检查，兼顾低延迟与故障隔离。
 
-Galax 采用「静态启动配置 + 动态配置」分层设计：启动必需的、变更频率低的字段放在静态配置文件，业务相关的路由/插件/服务策略放在动态配置文件，支持运行期热更新而无需重启。
+### 29 个内置插件体系
+全部内置插件经 Rust `inventory` 在编译期自动汇聚，支持 7 阶段洋葱模型执行与短路拦截：
 
-#### 4.1.1 静态启动配置 `gateway.yaml`
+| 分类 | 内置插件 |
+| :--- | :--- |
+| **身份认证与验签** | `Jwt`、`ApiKey`、`BasicAuth`、`ApiSignature` |
+| **安全防护与访问控制** | `WafLite`、`IPRestriction`、`BodySizeLimit`、`TimeBasedAccess`、`Cors`、`RequestValidator`、`RequestId`、`DebugHeaders` |
+| **流量治理与路由** | `RateLimit`、`ConcurrencyLimit`、`AdaptiveConcurrency`、`CircuitBreaker`、`CanarySplit`、`TrafficRouting`（全链路灰度/染色/泳道）、`TrafficMirror`、`FaultInjection`、`GrpcGovernance` |
+| **协议与报文转换** | `Header`、`Redirect`、`Mock`、`ResponseCache`、`Compression`、`RequestDecompression`、`RequestTransform`、`ResponseTransform` |
 
-在项目根目录下配置网关主配置文件 [gateway.yaml](gateway.yaml)：
+### 原生 MCP 网关
+- 自动解析 Swagger 2.0 与 OpenAPI 3.0 规范并转换为标准 MCP Tools，支持 `local`（限管理员）、`remote`（支持定时刷新与 DNS Rebinding 防护）与 `inline` 三种来源。
+- 支持 `include` / `exclude` 接口白黑名单裁剪与自定义挂载路径，冷路径上下文按需激活，不增加普通 HTTP 代理内存开销。
+
+### 嵌入式可视化控制台（Galax Console）
+- 覆盖监控面板（串行轮询 + 退避 + 实时曲线）、服务发现源、服务列表与实例健康、路由与路由级插件、MCP 集成与工具明细、域名、TLS 证书、全局插件、系统信息与用户管理。
+- 后端采用统一应用服务层与严格 REST 契约（创建返回 `201 Created` / 冲突 `409`，更新 `PUT` / 不存在 `404`），内置跨资源引用完整性校验（证书/域名防误删）、ISO-8601 UTC 证书有效期解析与静态资源 `ETag`/`304` 协商缓存。
+
+## 快速开始
+
+### 方式一：下载双架构预编译包（推荐）
+
+每次发布均提供原生编译的 **Linux `amd64`** 与 **Linux `arm64`** 产物（内置编译期嵌入的控制台前端）以及 `SHA256SUMS.txt` 校验清单：
+
+```bash
+# 按目标架构选择 amd64 或 arm64
+ARCH=amd64
+TAG=v0.7.0
+
+curl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-${ARCH}.tar.gz"
+curl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"
+
+sha256sum -c --ignore-missing SHA256SUMS.txt
+tar -xzf "galax-${TAG}-linux-${ARCH}.tar.gz"
+cd "galax-${TAG}-linux-${ARCH}"
+
+./galax -c ./gateway.yaml
+```
+
+### 方式二：从源码编译运行
+
+环境要求：Rust 稳定版（2024 Edition）、Node.js 22+（如需重新构建控制台前端）、Linux 系统依赖 `pkg-config` / `libssl-dev` / `cmake` / `perl`。
+
+```bash
+# 1. 构建并测试控制台前端（产物输出至 galax-console/frontend/dist）
+cd galax-console/frontend
+npm ci
+npm test
+npm run build
+cd ../..
+
+# 2. 编译并启动网关（默认启用 console-embed 特性，可通过 -c 指定启动配置）
+cargo run --package galax -- -c ./gateway.yaml
+```
+
+启动后默认监听端口：
+- **数据面 HTTP / HTTPS**：`8000` / `8443`
+- **管理控制台（Web UI + REST API）**：`http://127.0.0.1:9001`（首次访问引导初始化管理员账号）
+- **运维可观测端口**：`http://127.0.0.1:9000`（`/live`、`/ready`、`/health`、`/metrics`）
+
+## 配置示例
+
+### 静态启动配置 `gateway.yaml`
 
 ```yaml
-# 明文 HTTP 监听配置
 http:
   enabled: true
   port: 8000
 
-# 是否开启「服务发现衍生的兜底路由」自动同步
 dynamic_route: true
 
-# Pingora 自身的运行底层配置(透传)
 pingora:
   threads: 4
   daemon: false
-  error_log: "error.log"
+  grace_period_seconds: 30
 
-# 控制台管理端配置
+timeout:
+  idle: 60
+
+observability:
+  enabled: true
+  port: 9000
+
 console:
   enabled: true
   port: 9001
-  jwt_secret: "<请使用 openssl rand -base64 32 生成随机密钥>"
+  # 生产环境请通过 `openssl rand -base64 32` 生成独立随机密钥
+  jwt_secret: "<BASE64_32BYTE_SECRET>"
 
-# 动态配置源规格：支持 File(本地文件)、MySQL(数据库存储)与 Nacos(配置中心)
+# 动态配置源：支持 File / Mysql / Nacos
 dynamic_config:
   type: "File"
   path: "./gateway-dynamic.yaml"
 ```
 
-#### 4.1.2 动态配置 `gateway-dynamic.yaml`
-
-动态配置文件直接对应 `DynamicConfig` 数据模型，修改保存后网关会在 300ms 内自动热重载，无需重启进程：
+### 动态业务配置 `gateway-dynamic.yaml`
 
 ```yaml
-# 1. 路由定义列表
 routes:
-  - id: "user-service-route-v2"
-    order: -10 # 匹配优先级：数值越小越优先匹配
-    uri: "lb://user-service" # 转发给服务发现的 user-service
+  - id: "user-service-v2"
+    order: -10
+    uri: "lb://user-service"
+    strip_prefix: 1
+    timeout:
+      connect: 3
+      read: 30
     predicates:
-      path:
-        - "/user/**"
-      method:
-        - "GET"
-        - "POST"
+      path: ["/user/**"]
+      method: ["GET", "POST"]
       query:
         env:
           match: "exact"
-          value: "gray" # 匹配 URL 查询参数 ?env=gray
+          value: "gray"
       header:
         X-Version:
           match: "prefix"
-          value: "v2" # 匹配 Header X-Version: v2.*
-    strip_prefix: 1 # 路径裁剪前缀 1 级 (/user/info -> /info)
+          value: "v2"
     plugins:
       - name: "RateLimit"
         args:
@@ -118,20 +168,17 @@ routes:
           refill_rate: 10
           key_type: "Ip"
 
-# 2. 全局插件列表 (作用于所有路由，按 order 升序执行)
 global_plugins:
   - name: "Header"
+    order: -100
     args:
       response_add:
         X-Gateway: "Galax"
-    order: -100
 
-# 3. 服务级 LB 策略配置
 services:
   user-service:
     lb_policy: "round_robin"
 
-# 4. MCP 服务集成配置 (AI Context 自动化接口暴露)
 mcp_services:
   - id: "petstore"
     enabled: true
@@ -139,83 +186,62 @@ mcp_services:
       source:
         type: "remote"
         url: "https://petstore.swagger.io/v2/swagger.json"
-        refresh_interval: 0 # 设置为 0 表示禁用后台定时自动轮询，仅初次拉取一次
+        refresh_interval: 0
 ```
 
----
+## 设计文档导航
 
-## 4.2 编译与启动
+| 文档 | 核心内容 |
+| :--- | :--- |
+| [整体架构设计](docs/architecture_design.md) | 10 个 Workspace Crate 职责边界、运行快照与请求生命周期 |
+| [路由与断言设计](docs/router_design.md) | 基数树前缀索引、候选链评估、多值 Header 断言与路径规范化 |
+| [负载均衡设计](docs/lb_design.md) | `CompiledBackendSet`、`AtomicU64` 主动健康检查与 7 种均衡算法 |
+| [服务发现设计](docs/discovery_design.md) | `Static` / `Nacos` / `Eureka` / `Dns` 与 `watch` 快照流机制 |
+| [插件架构设计](docs/plugin_design.md) | `inventory` 编译期汇聚、7 阶段洋葱模型与 WebSocket 兼容矩阵 |
+| [内置插件使用手册](docs/plugin_usage.md) | 全部 29 个内置插件的参数契约与 YAML 配置示例 |
+| [MCP 网关设计](docs/mcp_design.md) | Swagger/OpenAPI 自动转 MCP Tools、远程刷新与安全边界 |
+| [配置中心与持久化](docs/config_store_design.md) | File / MySQL 单表版本快照 / Nacos 后端与 `CachedConfigStore` |
+| [控制台认证与管理端](docs/console_auth_design.md) | JWT 撤销、RBAC 权限表、严格 REST 语义与统一应用服务层 |
+| [连接超时设计](docs/timeout_design.md) | 四级 `TimeoutConfig` 覆盖链与 HTTP/WebSocket 协议感知映射 |
+| [可观测性设计](docs/observability_design.md) | 实例级 Prometheus Registry、管理端指标采集与健康探针 |
+| [TLS 与证书管理](docs/tls_design.md) | 下游动态 SNI 证书热加载、上游 TLS 与控制台证书管理契约 |
+| [日志子系统说明](docs/logging.md) | 结构化日志、访问日志脱敏、轮转策略与 `log.level` 热更新 |
 
-你可以通过以下命令在本地快速编译并拉起网关实例：
+## 仓库结构
 
-```bash
-# 1. 确保 Nacos (若启用了动态发现) 正在本地运行
-# 2. 编译并运行网关主进程
-cargo run --package galax
-```
-
-网关启动后，将加载 `gateway.yaml` 并在本机 `8000` 端口开启代理监听；随后根据 `dynamic_config` 自动装载动态路由与插件。
-
----
-
-## 4.3 控制台管理端 (Galax Console)
-
-Galax Console 提供了可视化的图形界面来管理网关的域名、路由及插件配置。它由 **前端 (Vue 3 / Vite)** 和 **后端 (Rust / Axum)** 组成。
-
-### 4.3.1 前端开发与打包
-
-控制台前端代码位于 [galax-console/frontend](galax-console/frontend) 目录中。
-
-```bash
-# 进入前端目录
-cd galax-console/frontend
-
-# 安装依赖
-npm install
-
-# 1. 本地开发模式 (启动 Vite 开发服务器，支持热更新与代理)
-npm run dev
-
-# 2. 运行前端核心单元测试 (routeCodec 与 usePluginYamlForm)
-npm test
-
-# 3. 生产环境打包 (类型检查并输出静态资源至 dist 目录)
-npm run build
-```
-
-### 4.3.2 控制台服务启动
-
-控制台作为网关的内嵌服务随网关一起运行（在 `gateway.yaml` 中配置 `console.enabled: true`
-并设置 `console.jwt_secret` 后，网关启动即监听 `9001` 端口，支持通过 `-c <path>` 指定自定义启动配置）：
-
-```bash
-# 默认启用 console-embed 特性，编译期嵌入 frontend/dist
-cargo run --package galax
-
-# 指定自定义启动配置文件（如文件模式本地快速调试）
-cargo run --package galax -- -c ./gateway.yaml
-```
-
-通过浏览器访问 `http://localhost:9001` 即可打开控制台图形界面。首次访问会引导设置管理员账号（基于 JWT 认证）；生产部署建议在 `gateway.yaml` 的 `console` 段配置 `tls_cert` / `tls_key` 启用 HTTPS，或经反向代理终结 TLS。
-
----
-
-## 5. 项目模块结构
-
-```bash
+```text
 galax/
-├── galax/                     # 网关主程序入口 (引导、日志、可观测性与服务组装)
-├── galax-core/                # 网关引擎与控制面 (Pingora ProxyHttp、快照编译、控制面后台服务)
-├── galax-model/               # 领域模型与配置契约 (路由/服务/插件/发现/MCP/超时/校验)
-├── galax-config/              # 配置解析与持久化存储 (支持 File / MySQL / Nacos 与权威快照缓存)
-├── galax-router/              # 路由匹配引擎 (Radix Tree 索引、RouteChain 候选链与多维断言)
-├── galax-discovery/           # 服务发现抽象与实现 (Static / Nacos / Eureka / DNS / Composite)
-├── galax-lb/                  # 6 种负载均衡算法、健康检查状态机与无锁 ArcSwap 实例容器
-├── galax-plugin/              # 编译期自动收集插件体系、29 个内置过滤器实现与上下文生命周期
-├── galax-mcp/                 # OpenAPI 规范解析与 MCP Tools 自动生成引擎
+├── galax/                     # 主程序入口、日志初始化、可观测性端口与 Pingora 组装
+├── galax-core/                # 数据面代理引擎、代际快照编译与控制面后台任务
+├── galax-router/              # 基数树路由引擎、多维断言与路径改写
+├── galax-discovery/           # 多源服务发现抽象与 Static / Nacos / Eureka / DNS 实现
+├── galax-lb/                  # 7 种负载均衡选择器、主动健康检查与无锁实例视图
+├── galax-plugin/              # 插件 SPI 契约、编译期注册表与 29 个内置插件
+├── galax-mcp/                 # OpenAPI 解析器、MCP 协议分发与会话调度
+├── galax-config/              # 启动配置校验、File / MySQL / Nacos 存储与权威缓存
+├── galax-model/               # 共享领域模型、序列化契约与实体校验器
 ├── galax-console/             # 可视化管理控制台
-│   ├── frontend/              # 前端源码 (Vue 3 / Ant Design Vue / Vite / 核心单测)
-│   └── galax-console-server/  # 控制台后端 REST API 服务 (Axum / 应用服务层 / JWT & RBAC)
-├── gateway.yaml               # 默认启动配置文件
-└── docs/                      # 详细设计与使用文档目录
+│   ├── frontend/              # Vue 3 + TypeScript + Ant Design Vue 前端源码与单测
+│   └── galax-console-server/  # Axum REST API 服务、应用服务层与静态资源托管
+├── site/                      # GitHub Pages 项目静态主页
+├── docs/                      # 13 份中文架构与专题设计文档及 SQL 脚本
+├── bench/                     # 转发与 MCP 压测脚本及性能报告
+├── cliff.toml                 # git-cliff 变更日志自动生成配置
+└── .github/workflows/         # CI 质量门禁、amd64/arm64 双架构发布与 Pages 部署
 ```
+
+## 开发与质量门禁
+
+```bash
+# Rust 格式、静态分析与全工作区测试
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
+
+# 控制台前端核心单测与生产构建
+cd galax-console/frontend && npm test && npm run build
+```
+
+## 开源协议
+
+本项目基于 [Apache-2.0](LICENSE) 协议开源。
