@@ -84,6 +84,12 @@ pub struct CompiledRoute {
     pub executor: RouteExecutor,
     pub plugins: PluginChain,
     pub direct_target: Option<CompiledDirectTarget>,
+    /// `LoadBalance` 目标在 [`GatewayGeneration::service_policies`] 中的永久槽位，
+    /// 热路径通过 O(1) 切片索引直取，彻底消除每请求 `HashMap<String, _>` 查表。
+    pub service_slot: Option<u32>,
+    /// 显式配置了 `route.timeout` 的路由在 [`GatewayGeneration::route_timeout_policies`]
+    /// 中的预合并超时槽位，避免在数据面现场重算四级超时。
+    pub timeout_slot: Option<u32>,
     pub metrics: crate::metrics::RouteMetricCache,
 }
 
@@ -95,9 +101,7 @@ pub struct CompiledRoute {
 pub(crate) struct ServiceRuntimePolicy {
     pub(crate) lb: CompiledLbBinding,
     pub(crate) timeout: Option<TimeoutConfig>,
-    pub(crate) http_peer_policy: PrecomputedPeerPolicy,
-    pub(crate) h2_peer_policy: PrecomputedPeerPolicy,
-    pub(crate) ws_peer_policy: PrecomputedPeerPolicy,
+    pub(crate) peer_policies: ProtocolPeerPolicies,
 }
 
 impl ServiceRuntimePolicy {
@@ -108,49 +112,54 @@ impl ServiceRuntimePolicy {
         protocol: UpstreamProtocol,
         is_ws: bool,
     ) -> &PrecomputedPeerPolicy {
-        if is_ws {
-            &self.ws_peer_policy
-        } else if protocol == UpstreamProtocol::Http2 {
-            &self.h2_peer_policy
-        } else {
-            &self.http_peer_policy
-        }
+        self.peer_policies.for_protocol(protocol, is_ws)
     }
 }
 
-/// 全局超时基线下预计算的三协议默认 Peer 策略，供直连路由与未配置超时覆盖的服务零计算复用。
+/// 三协议（HTTP/1.x、HTTP/2、WebSocket）预计算 Peer 策略集合。
+///
+/// 统一复用于全局默认策略、单服务运行时策略以及带 `route.timeout` 的预合并路由策略。
 #[derive(Clone)]
-pub(crate) struct DefaultPeerPolicies {
+pub(crate) struct ProtocolPeerPolicies {
     pub(crate) http: PrecomputedPeerPolicy,
     pub(crate) h2: PrecomputedPeerPolicy,
     pub(crate) ws: PrecomputedPeerPolicy,
 }
 
-impl DefaultPeerPolicies {
-    pub(crate) fn from_global(global: &GlobalTimeouts) -> Self {
+impl ProtocolPeerPolicies {
+    /// 基于「路由级 > 服务级 > 全局基线」预计算三协议 Peer 策略。
+    pub(crate) fn from_timeouts(
+        route_timeout: Option<&TimeoutConfig>,
+        service_timeout: Option<&TimeoutConfig>,
+        global: &GlobalTimeouts,
+    ) -> Self {
         Self {
             http: PrecomputedPeerPolicy::from_parts(
                 UpstreamProtocol::Http,
-                None,
-                None,
+                route_timeout,
+                service_timeout,
                 false,
                 global,
             ),
             h2: PrecomputedPeerPolicy::from_parts(
                 UpstreamProtocol::Http2,
-                None,
-                None,
+                route_timeout,
+                service_timeout,
                 false,
                 global,
             ),
             ws: PrecomputedPeerPolicy::from_parts(
                 UpstreamProtocol::WebSocket,
-                None,
-                None,
+                route_timeout,
+                service_timeout,
                 true,
                 global,
             ),
         }
+    }
+
+    pub(crate) fn from_global(global: &GlobalTimeouts) -> Self {
+        Self::from_timeouts(None, None, global)
     }
 
     #[inline]
@@ -168,6 +177,9 @@ impl DefaultPeerPolicies {
         }
     }
 }
+
+/// 全局超时基线下的三协议默认 Peer 策略类型别名。
+pub(crate) type DefaultPeerPolicies = ProtocolPeerPolicies;
 
 /// 路由编译期生成的协议执行计划。
 ///
@@ -233,8 +245,9 @@ impl ProxyEngine {
 }
 
 pub(crate) use builder::{
-    FullBuildParams, PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams,
-    build_dynamic_routes, try_build_state, try_rebuild_state_selective,
+    DynamicRoutesParams, FullBuildParams, PluginInstanceCache, PolicySlotRegistry,
+    PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes, try_build_state,
+    try_rebuild_state_selective,
 };
 
 /// MCP 路由的统一 id:所有 mcp_services 共享一条 catch-all 路由。
@@ -250,6 +263,8 @@ pub(crate) struct GatewayGenerationRuntime {
     pub(crate) discovery: Arc<CompositeDiscoveryClient>,
     pub(crate) plugin_instance_cache: PluginInstanceCache,
     pub(crate) session_registry: Arc<galax_mcp::SessionRegistry>,
+    /// 跨代际稳定的服务与自定义路由超时槽位注册表，保证路由切片索引在部分更新后持续有效。
+    pub(crate) policy_slots: PolicySlotRegistry,
 }
 
 /// 网关原子发布代际。
@@ -292,8 +307,10 @@ pub(crate) struct GatewayGeneration {
     pub(crate) route_registry: Arc<RouteRegistry<CompiledRoute>>,
     /// 自动发现衍生的兜底路由（service_name -> 编译期路由条目），与显式路由树分离，服务上下线不触发主路由树重建
     pub(crate) dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
-    /// 按服务名索引的编译期运行时策略（LB 绑定与三协议预计算超时），与路由树正交解耦
-    pub(crate) service_policies: Arc<HashMap<String, ServiceRuntimePolicy>>,
+    /// 按永久 `service_slot` 连续切片索引的编译期运行时策略（LB 绑定与三协议预计算超时），与路由树正交解耦
+    pub(crate) service_policies: Arc<[ServiceRuntimePolicy]>,
+    /// 按永久 `timeout_slot` 连续切片索引的路由级覆盖超时预合并策略
+    pub(crate) route_timeout_policies: Arc<[ProtocolPeerPolicies]>,
     /// 全局默认三协议 Peer 策略快照
     pub(crate) default_peer_policies: DefaultPeerPolicies,
     /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
@@ -307,6 +324,26 @@ pub(crate) struct GatewayGeneration {
     pub(crate) global_timeouts: GlobalTimeouts,
     /// 当前运行快照已应用的实例内本地修订号；0 表示尚未消费带序号的外部事件。
     pub(crate) applied_local_revision: u64,
+}
+
+impl GatewayGeneration {
+    /// 按 `CompiledRoute.service_slot`执行 O(1) 无锁切片查找服务运行时策略。
+    #[inline]
+    pub(crate) fn service_policy_by_slot(&self, slot: u32) -> Option<&ServiceRuntimePolicy> {
+        self.service_policies.get(slot as usize)
+    }
+
+    /// 按 `CompiledRoute.timeout_slot` 执行 O(1) 无锁切片查找路由级预合并超时策略。
+    #[inline]
+    pub(crate) fn route_timeout_policy_by_slot(&self, slot: u32) -> Option<&ProtocolPeerPolicies> {
+        self.route_timeout_policies.get(slot as usize)
+    }
+
+    /// 按服务名查找当前代际服务策略（供 MCP 动态选点及控制面/测试检查复用）。
+    pub(crate) fn service_policy_by_name(&self, name: &str) -> Option<&ServiceRuntimePolicy> {
+        let slot = self.runtime.policy_slots.service_slot(name)?;
+        self.service_policy_by_slot(slot)
+    }
 }
 
 /// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。
@@ -369,6 +406,7 @@ impl Gateway {
             discovery,
             plugin_instance_cache: plugin_instance_cache.clone(),
             session_registry,
+            policy_slots: PolicySlotRegistry::default(),
         });
         let initial_config = Arc::new(initial_config);
         let discovered = HashSet::new();

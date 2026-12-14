@@ -169,10 +169,10 @@ impl ProxyEngine {
             }
         }
 
-        // 作用域内快照加载并匹配路由（单次查表直接拿到 Route + CompiledPluginPipeline + PrecomputedPeerPolicy）；
-        // 若命中 MCP 执行器，顺带在同一代际快照下完成端点预匹配，消除进入控制面后的二次快照读取与代际撕裂窗口。
-        let (matched_entry, mcp_dispatch) = {
-            let state = self.state.load();
+        // 作用域内仅做唯一一次快照加载并匹配路由；命中后将代际句柄锚定到 ProxyCtx，
+        // 后续 upstream_peer/LB/超时阶段直接零原子加载 O(1) 槽位索引复用，消除跨代际撕裂窗口。
+        let (matched_entry, mcp_dispatch, matched_generation) = {
+            let state = self.state.load_full();
             let req_header = session.req_header();
             let path = req_header.uri.path();
             let method = req_header.method.as_str();
@@ -216,16 +216,19 @@ impl ProxyEngine {
                 } else {
                     None
                 };
-                (Some(entry.clone()), mcp_hint)
+                (Some(entry.clone()), mcp_hint, Some(state))
             } else if !state.dynamic_routes.is_empty()
                 && let Some(first_seg) = path.split('/').find(|s| !s.is_empty())
                 && let Some(dyn_entry) = state.dynamic_routes.get(first_seg)
             {
-                (Some(dyn_entry.clone()), None)
+                (Some(dyn_entry.clone()), None, Some(state))
             } else {
                 match handler::match_mcp_fallback_route(&state, path) {
-                    Some((entry, endpoint)) => (Some(entry), Some((state.mcp.clone(), endpoint))),
-                    None => (None, None),
+                    Some((entry, endpoint)) => {
+                        let mcp_snapshot = state.mcp.clone();
+                        (Some(entry), Some((mcp_snapshot, endpoint)), Some(state))
+                    }
+                    None => (None, None, None),
                 }
             }
         };
@@ -251,6 +254,9 @@ impl ProxyEngine {
                 return Ok(true);
             }
         };
+        if let Some(generation) = matched_generation {
+            ctx.set_generation(generation);
+        }
         if let Some((mcp_snapshot, endpoint)) = mcp_dispatch {
             ctx.set_mcp_dispatch(mcp_snapshot, endpoint);
         }

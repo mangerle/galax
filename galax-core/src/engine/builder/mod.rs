@@ -5,18 +5,18 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
 use galax_lb::LoadBalancerRegistry;
-use galax_model::{LbPolicy, RuntimeConfig, ServiceConfig, ServiceName, UpstreamProtocol};
+use galax_model::{RuntimeConfig, ServiceConfig, ServiceName, TimeoutConfig};
 use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
 use galax_router::{
     PluginDefinition, Predicates, RouteDefinition, RouteEntry, RouteRegistry, UpstreamTarget,
 };
 
 use super::{
-    CompiledDirectTarget, CompiledLbBinding, CompiledRoute, MCP_ROUTE_ID, RouteExecutor,
-    ServiceRuntimePolicy,
+    CompiledDirectTarget, CompiledLbBinding, CompiledRoute, MCP_ROUTE_ID, ProtocolPeerPolicies,
+    RouteExecutor, ServiceRuntimePolicy,
 };
 use crate::proxy::proxy_err;
-use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
+use crate::proxy::timeout::GlobalTimeouts;
 
 mod state;
 
@@ -24,6 +24,201 @@ pub(crate) use state::{
     FullBuildParams, SelectiveRebuildParams, rebuild_state_with_timeouts, try_build_state,
     try_rebuild_state_selective,
 };
+
+/// 跨代际只增不移的紧凑策略槽位注册表。
+///
+/// # 设计原理（Why）
+/// 将服务策略与自定义路由超时从 `HashMap<String, _>` 改为按 `u32` 槽位索引的不可变切片，
+/// 数据面 `CompiledRoute` 仅持有 8 字节槽位索引，彻底消灭请求路径上的哈希表计算与重复
+/// `state.load()`；仅在服务/全局超时变更时 O(S + R_t) 重建紧凑切片，绝不重建百万级路由树。
+#[derive(Default)]
+pub(crate) struct PolicySlotRegistry {
+    service_slots: Mutex<ServiceSlotTable>,
+    route_timeout_slots: Mutex<RouteTimeoutTable>,
+}
+
+#[derive(Default)]
+struct ServiceSlotTable {
+    slots_by_name: HashMap<String, u32>,
+    names_by_slot: Vec<String>,
+}
+
+#[derive(Clone)]
+struct RouteTimeoutSpec {
+    service_slot: Option<u32>,
+    timeout: TimeoutConfig,
+}
+
+#[derive(Default)]
+struct RouteTimeoutTable {
+    slots_by_route_id: HashMap<Arc<str>, u32>,
+    specs: Vec<Option<RouteTimeoutSpec>>,
+}
+
+impl PolicySlotRegistry {
+    /// 为指定服务名分配或复用永久连续槽位下标。
+    pub(crate) fn register_service(&self, name: &str) -> u32 {
+        let mut table = self.service_slots.lock();
+        if let Some(&slot) = table.slots_by_name.get(name) {
+            return slot;
+        }
+        let slot = table.names_by_slot.len() as u32;
+        table.names_by_slot.push(name.to_string());
+        table.slots_by_name.insert(name.to_string(), slot);
+        slot
+    }
+
+    /// 查询已有服务名的槽位下标（控制面与 MCP 无路由槽位回退专用）。
+    pub(crate) fn service_slot(&self, name: &str) -> Option<u32> {
+        self.service_slots.lock().slots_by_name.get(name).copied()
+    }
+
+    /// 返回当前已登记服务槽位总数。
+    pub(crate) fn service_count(&self) -> usize {
+        self.service_slots.lock().names_by_slot.len()
+    }
+
+    /// 为携带 `route.timeout` 的路由注册或原地更新预合并超时槽位。
+    pub(crate) fn register_route_timeout(
+        &self,
+        route_id: &Arc<str>,
+        service_slot: Option<u32>,
+        timeout: &TimeoutConfig,
+    ) -> u32 {
+        let spec = RouteTimeoutSpec {
+            service_slot,
+            timeout: timeout.clone(),
+        };
+        let mut table = self.route_timeout_slots.lock();
+        if let Some(&slot) = table.slots_by_route_id.get(route_id) {
+            if let Some(entry) = table.specs.get_mut(slot as usize) {
+                *entry = Some(spec);
+            }
+            return slot;
+        }
+        let slot = table.specs.len() as u32;
+        table.specs.push(Some(spec));
+        table.slots_by_route_id.insert(Arc::clone(route_id), slot);
+        slot
+    }
+
+    /// 当路由删除或清空 `route.timeout` 时置空对应超时槽位。
+    pub(crate) fn clear_route_timeout(&self, route_id: &str) {
+        let mut table = self.route_timeout_slots.lock();
+        if let Some(&slot) = table.slots_by_route_id.get(route_id)
+            && let Some(entry) = table.specs.get_mut(slot as usize)
+        {
+            *entry = None;
+        }
+    }
+
+    /// 返回当前已分配路由超时槽位总数。
+    pub(crate) fn route_timeout_count(&self) -> usize {
+        self.route_timeout_slots.lock().specs.len()
+    }
+
+    /// 为已分配槽位构建与槽位号严格对齐的密集 [`ServiceRuntimePolicy`] 切片。
+    pub(crate) fn build_service_policies(
+        &self,
+        services: &BTreeMap<String, ServiceConfig>,
+        discovered: &HashSet<ServiceName>,
+        lb_registry: &LoadBalancerRegistry,
+        global_timeouts: &GlobalTimeouts,
+    ) -> Arc<[ServiceRuntimePolicy]> {
+        let names: Vec<String> = {
+            let mut table = self.service_slots.lock();
+            for name in services.keys() {
+                if !table.slots_by_name.contains_key(name.as_str()) {
+                    let slot = table.names_by_slot.len() as u32;
+                    table.names_by_slot.push(name.clone());
+                    table.slots_by_name.insert(name.clone(), slot);
+                }
+            }
+            for svc in discovered {
+                if !table.slots_by_name.contains_key(svc.as_str()) {
+                    let slot = table.names_by_slot.len() as u32;
+                    let s = svc.as_str().to_string();
+                    table.names_by_slot.push(s.clone());
+                    table.slots_by_name.insert(s, slot);
+                }
+            }
+            table.names_by_slot.clone()
+        };
+
+        let mut policies = Vec::with_capacity(names.len());
+        for name in &names {
+            let cfg = services.get(name.as_str());
+            let timeout = cfg.and_then(|c| c.timeout.as_ref());
+            let policy = cfg.map(|c| c.lb_policy).unwrap_or_default();
+            policies.push(ServiceRuntimePolicy {
+                lb: CompiledLbBinding {
+                    lb: lb_registry.get_ready(name),
+                    policy,
+                },
+                timeout: timeout.cloned(),
+                peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
+            });
+        }
+        policies.into()
+    }
+
+    /// 预合并所有自定义 `route.timeout` 槽位的三协议 Peer 策略（零路径重编热更新支撑）。
+    pub(crate) fn build_route_timeout_policies(
+        &self,
+        service_policies: &[ServiceRuntimePolicy],
+        global_timeouts: &GlobalTimeouts,
+    ) -> Arc<[ProtocolPeerPolicies]> {
+        let specs: Vec<Option<RouteTimeoutSpec>> = self.route_timeout_slots.lock().specs.clone();
+        if specs.is_empty() {
+            return Arc::from([]);
+        }
+        let fallback = ProtocolPeerPolicies::from_global(global_timeouts);
+        let mut out = Vec::with_capacity(specs.len());
+        for spec_opt in specs {
+            match spec_opt {
+                Some(spec) => {
+                    let svc_timeout = spec
+                        .service_slot
+                        .and_then(|s| service_policies.get(s as usize))
+                        .and_then(|p| p.timeout.as_ref());
+                    out.push(ProtocolPeerPolicies::from_timeouts(
+                        Some(&spec.timeout),
+                        svc_timeout,
+                        global_timeouts,
+                    ));
+                }
+                None => out.push(fallback.clone()),
+            }
+        }
+        out.into()
+    }
+}
+
+/// 路由编译上下文（收敛插件缓存与槽位分配句柄，保持构建接口参数精简）。
+pub(crate) struct RouteBuildContext<'a> {
+    pub instance_cache: &'a PluginInstanceCache,
+    pub policy_slots: Option<&'a PolicySlotRegistry>,
+}
+
+impl<'a> RouteBuildContext<'a> {
+    #[cfg(test)]
+    pub(crate) fn with_cache(instance_cache: &'a PluginInstanceCache) -> Self {
+        Self {
+            instance_cache,
+            policy_slots: None,
+        }
+    }
+}
+
+/// 动态发现兜底路由构建参数对象。
+pub(crate) struct DynamicRoutesParams<'a> {
+    pub route_registry: &'a RouteRegistry<CompiledRoute>,
+    pub services: &'a BTreeMap<String, ServiceConfig>,
+    pub discovered: &'a HashSet<ServiceName>,
+    pub global_plugin_chain: &'a PluginChain,
+    pub prev_dynamic_routes: Option<&'a HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
+    pub policy_slots: Option<&'a PolicySlotRegistry>,
+}
 
 /// 锁外预取的远程 OpenAPI 解析结果:service_id -> 解析结果。
 /// 构建函数持锁执行,期间不得发起网络请求(见 [`galax_mcp::openapi::prefetch_openapi`])。
@@ -239,89 +434,7 @@ pub(crate) fn preparse_direct_target(route: &galax_router::Route) -> Option<Comp
     })
 }
 
-/// 为所有已配置及已发现服务构建运行期策略表（LB 绑定 + 预计算超时策略）。
-pub(crate) fn build_service_policies(
-    services: &BTreeMap<String, ServiceConfig>,
-    discovered: &HashSet<ServiceName>,
-    lb_registry: &LoadBalancerRegistry,
-    global_timeouts: &GlobalTimeouts,
-) -> HashMap<String, ServiceRuntimePolicy> {
-    let mut policies = HashMap::with_capacity(services.len() + discovered.len());
-    for (name, cfg) in services {
-        let timeout = cfg.timeout.as_ref();
-        policies.insert(
-            name.clone(),
-            ServiceRuntimePolicy {
-                lb: CompiledLbBinding {
-                    lb: lb_registry.get_ready(name),
-                    policy: cfg.lb_policy,
-                },
-                timeout: cfg.timeout.clone(),
-                http_peer_policy: PrecomputedPeerPolicy::from_parts(
-                    UpstreamProtocol::Http,
-                    None,
-                    timeout,
-                    false,
-                    global_timeouts,
-                ),
-                h2_peer_policy: PrecomputedPeerPolicy::from_parts(
-                    UpstreamProtocol::Http2,
-                    None,
-                    timeout,
-                    false,
-                    global_timeouts,
-                ),
-                ws_peer_policy: PrecomputedPeerPolicy::from_parts(
-                    UpstreamProtocol::WebSocket,
-                    None,
-                    timeout,
-                    true,
-                    global_timeouts,
-                ),
-            },
-        );
-    }
-    for svc in discovered {
-        if policies.contains_key(svc.as_str()) {
-            continue;
-        }
-        if let Some(ready_lb) = lb_registry.get_ready(svc.as_str()) {
-            policies.insert(
-                svc.as_str().to_string(),
-                ServiceRuntimePolicy {
-                    lb: CompiledLbBinding {
-                        lb: Some(ready_lb),
-                        policy: LbPolicy::default(),
-                    },
-                    timeout: None,
-                    http_peer_policy: PrecomputedPeerPolicy::from_parts(
-                        UpstreamProtocol::Http,
-                        None,
-                        None,
-                        false,
-                        global_timeouts,
-                    ),
-                    h2_peer_policy: PrecomputedPeerPolicy::from_parts(
-                        UpstreamProtocol::Http2,
-                        None,
-                        None,
-                        false,
-                        global_timeouts,
-                    ),
-                    ws_peer_policy: PrecomputedPeerPolicy::from_parts(
-                        UpstreamProtocol::WebSocket,
-                        None,
-                        None,
-                        true,
-                        global_timeouts,
-                    ),
-                },
-            );
-        }
-    }
-    policies
-}
-
+/// 为已发现但尚未在静态配置覆盖的服务构建兜底路由与策略（旧函数签名已收敛至 `PolicySlotRegistry`）。
 /// 构造唯一的一条 MCP catch-all 路由定义（仅当启用了至少一个 `mcp_services` 时）。
 pub(crate) fn build_mcp_catchall_route(base: &RuntimeConfig) -> Option<RouteDefinition> {
     if base.mcp_services.is_empty() {
@@ -356,10 +469,12 @@ pub(crate) fn build_mcp_catchall_route(base: &RuntimeConfig) -> Option<RouteDefi
 /// 增量模式下仅克隆发生变更的路由条目，若无增删改则直接复用旧 `Arc<RouteRegistry<CompiledRoute>>`。
 pub(crate) fn build_compiled_route_registry(
     base: &RuntimeConfig,
-    instance_cache: &PluginInstanceCache,
+    build_ctx: &RouteBuildContext<'_>,
     prev: Option<&Arc<RouteRegistry<CompiledRoute>>>,
     global_plugins_unchanged: bool,
 ) -> Result<Arc<RouteRegistry<CompiledRoute>>> {
+    let instance_cache = build_ctx.instance_cache;
+    let policy_slots = build_ctx.policy_slots;
     let mcp_route = build_mcp_catchall_route(base);
     let mut global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>> = None;
     let mut shared_global_chain_opt: Option<PluginChain> = None;
@@ -425,10 +540,26 @@ pub(crate) fn build_compiled_route_registry(
             .and_then(|prev_reg| prev_reg.entries().get(route.id.as_ref()))
             .map(|old| old.data.metrics.clone())
             .unwrap_or_default();
+        let service_slot = match (&route.target, policy_slots) {
+            (UpstreamTarget::LoadBalance { service_name, .. }, Some(slots)) => {
+                Some(slots.register_service(service_name))
+            }
+            _ => None,
+        };
+        let timeout_slot = match (route.timeout.as_ref(), policy_slots) {
+            (Some(tc), Some(slots)) => Some(slots.register_route_timeout(&route.id, service_slot, tc)),
+            (None, Some(slots)) => {
+                slots.clear_route_timeout(route.id.as_ref());
+                None
+            }
+            _ => None,
+        };
         Ok(CompiledRoute {
             executor: RouteExecutor::for_target(&route.target),
             plugins,
             direct_target: preparse_direct_target(route),
+            service_slot,
+            timeout_slot,
             metrics,
         })
     };
@@ -462,6 +593,11 @@ pub(crate) fn build_compiled_route_registry(
         if upserts.is_empty() && removals.is_empty() {
             return Ok(Arc::clone(prev_reg));
         }
+        if let Some(slots) = policy_slots {
+            for id in &removals {
+                slots.clear_route_timeout(id);
+            }
+        }
         return prev_reg
             .apply_route_changes_with(upserts, &removals, build_compiled)
             .map(Arc::new)
@@ -477,12 +613,16 @@ pub(crate) fn build_compiled_route_registry(
 /// 保证高频微服务上下线不会触发显式路由树与插件缓存重建；同名路由直接复用旧条目的
 /// [`RouteMetricCache`](crate::metrics::RouteMetricCache) 避免指标槽位反复冷启动。
 pub(crate) fn build_dynamic_routes(
-    route_registry: &RouteRegistry<CompiledRoute>,
-    services: &BTreeMap<String, ServiceConfig>,
-    discovered: &HashSet<ServiceName>,
-    global_plugin_chain: &PluginChain,
-    prev_dynamic_routes: Option<&HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
+    params: DynamicRoutesParams<'_>,
 ) -> HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>> {
+    let DynamicRoutesParams {
+        route_registry,
+        services,
+        discovered,
+        global_plugin_chain,
+        prev_dynamic_routes,
+        policy_slots,
+    } = params;
     if discovered.is_empty() {
         return HashMap::new();
     }
@@ -523,6 +663,7 @@ pub(crate) fn build_dynamic_routes(
             .and_then(|prev| prev.get(svc))
             .map(|entry| entry.data.metrics.clone())
             .unwrap_or_default();
+        let service_slot = policy_slots.map(|slots| slots.register_service(svc.as_str()));
         dynamic_routes.insert(
             svc.clone(),
             Arc::new(RouteEntry {
@@ -531,6 +672,8 @@ pub(crate) fn build_dynamic_routes(
                     executor: RouteExecutor::Http,
                     plugins: global_plugin_chain.clone(),
                     direct_target: preparse_direct_target(&route),
+                    service_slot,
+                    timeout_slot: None,
                     metrics,
                 },
             }),

@@ -134,7 +134,7 @@ impl McpSessionHandler {
             Err(e) => return Some(Err(e)),
         };
         let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
-        gateway.apply_mcp_peer_options(&mut peer, protocol, upstream_config.timeout.as_ref());
+        gateway.apply_mcp_peer_options(ctx, &mut peer, protocol, upstream_config.timeout.as_ref());
         Some(Ok(Box::new(peer)))
     }
 

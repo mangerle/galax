@@ -7,8 +7,8 @@ use galax_lb::LoadBalancerRegistry;
 use galax_model::{RuntimeConfig, ServiceName};
 
 use super::{
-    PluginInstanceCache, PrefetchedOpenapi, build_compiled_route_registry, build_dynamic_routes,
-    build_global_plugin_chain, build_service_policies,
+    DynamicRoutesParams, PluginInstanceCache, PrefetchedOpenapi, RouteBuildContext,
+    build_compiled_route_registry, build_dynamic_routes, build_global_plugin_chain,
 };
 use crate::engine::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
@@ -42,17 +42,29 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(GatewayGen
         runtime,
     } = params;
     let base = base_config.as_ref();
-    let route_registry = build_compiled_route_registry(base, instance_cache, None, false)?;
+    let policy_slots = &runtime.policy_slots;
+    let build_ctx = RouteBuildContext {
+        instance_cache,
+        policy_slots: Some(policy_slots),
+    };
+    let route_registry = build_compiled_route_registry(base, &build_ctx, None, false)?;
     let global_plugin_chain = build_global_plugin_chain(&base.global_plugins, instance_cache)?;
-    let dynamic_routes = build_dynamic_routes(
-        &route_registry,
+    let dynamic_routes = build_dynamic_routes(DynamicRoutesParams {
+        route_registry: &route_registry,
+        services: &base.services,
+        discovered,
+        global_plugin_chain: &global_plugin_chain,
+        prev_dynamic_routes: None,
+        policy_slots: Some(policy_slots),
+    });
+    let service_policies = policy_slots.build_service_policies(
         &base.services,
         discovered,
-        &global_plugin_chain,
-        None,
+        lb_registry,
+        global_timeouts,
     );
-    let service_policies =
-        build_service_policies(&base.services, discovered, lb_registry, global_timeouts);
+    let route_timeout_policies =
+        policy_slots.build_route_timeout_policies(&service_policies, global_timeouts);
     let default_peer_policies = DefaultPeerPolicies::from_global(global_timeouts);
     let merged_count = route_registry.route_count() + dynamic_routes.len();
 
@@ -69,7 +81,8 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(GatewayGen
             runtime,
             route_registry,
             dynamic_routes: Arc::new(dynamic_routes),
-            service_policies: Arc::new(service_policies),
+            service_policies,
+            route_timeout_policies,
             default_peer_policies,
             global_plugin_chain,
             tls_cert_manager: Arc::new(tls_cert_manager),
@@ -124,10 +137,15 @@ pub(crate) fn try_rebuild_state_selective(
         lb_registry,
     } = params;
     let base = base_config.as_ref();
+    let policy_slots = &prev.runtime.policy_slots;
+    let build_ctx = RouteBuildContext {
+        instance_cache,
+        policy_slots: Some(policy_slots),
+    };
     let route_registry = if need_route {
         build_compiled_route_registry(
             base,
-            instance_cache,
+            &build_ctx,
             Some(&prev.route_registry),
             global_plugins_unchanged,
         )?
@@ -140,25 +158,35 @@ pub(crate) fn try_rebuild_state_selective(
         build_global_plugin_chain(&base.global_plugins, instance_cache)?
     };
     let dynamic_routes = if need_route || need_lb {
-        Arc::new(build_dynamic_routes(
-            &route_registry,
-            &base.services,
+        Arc::new(build_dynamic_routes(DynamicRoutesParams {
+            route_registry: &route_registry,
+            services: &base.services,
             discovered,
-            &global_plugin_chain,
-            Some(prev.dynamic_routes.as_ref()),
-        ))
+            global_plugin_chain: &global_plugin_chain,
+            prev_dynamic_routes: Some(prev.dynamic_routes.as_ref()),
+            policy_slots: Some(policy_slots),
+        }))
     } else {
         prev.dynamic_routes.clone()
     };
-    let service_policies = if need_lb {
-        Arc::new(build_service_policies(
+    let service_policies = if need_lb || prev.service_policies.len() < policy_slots.service_count()
+    {
+        policy_slots.build_service_policies(
             &base.services,
             discovered,
             lb_registry,
             global_timeouts,
-        ))
+        )
     } else {
         prev.service_policies.clone()
+    };
+    let route_timeout_policies = if need_lb
+        || need_route
+        || prev.route_timeout_policies.len() < policy_slots.route_timeout_count()
+    {
+        policy_slots.build_route_timeout_policies(&service_policies, global_timeouts)
+    } else {
+        prev.route_timeout_policies.clone()
     };
     let tls_cert_manager = if need_tls {
         Arc::new(prev.tls_cert_manager.rebuild_incremental(
@@ -185,6 +213,7 @@ pub(crate) fn try_rebuild_state_selective(
         route_registry,
         dynamic_routes,
         service_policies,
+        route_timeout_policies,
         default_peer_policies: prev.default_peer_policies.clone(),
         global_plugin_chain,
         tls_cert_manager,
@@ -202,14 +231,17 @@ pub(crate) fn rebuild_state_with_timeouts(
 ) -> Result<GatewayGeneration> {
     let control_meta = current.control_meta.clone();
     let lb_registry = current.runtime.lb_registry.as_ref();
+    let policy_slots = &current.runtime.policy_slots;
     let discovered_services: HashSet<ServiceName> =
         current.dynamic_routes.keys().cloned().collect();
-    let service_policies = Arc::new(build_service_policies(
+    let service_policies = policy_slots.build_service_policies(
         &control_meta.services,
         &discovered_services,
         lb_registry,
         &new_global,
-    ));
+    );
+    let route_timeout_policies =
+        policy_slots.build_route_timeout_policies(&service_policies, &new_global);
 
     Ok(GatewayGeneration {
         generation_id: current.generation_id.saturating_add(1),
@@ -217,6 +249,7 @@ pub(crate) fn rebuild_state_with_timeouts(
         route_registry: current.route_registry.clone(),
         dynamic_routes: current.dynamic_routes.clone(),
         service_policies,
+        route_timeout_policies,
         default_peer_policies: DefaultPeerPolicies::from_global(&new_global),
         global_plugin_chain: current.global_plugin_chain.clone(),
         tls_cert_manager: current.tls_cert_manager.clone(),

@@ -9,6 +9,7 @@ use galax_model::{DiscoveryConfig, RuntimeConfig, ServiceName};
 use tokio_util::sync::CancellationToken;
 
 use super::{Gateway, build_dynamic_routes, collect_active_lb_services};
+use crate::engine::DynamicRoutesParams;
 
 /// 动态路由锁外编译最大重试次数。
 const MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS: usize = 3;
@@ -212,28 +213,33 @@ impl Gateway {
             let global_timeouts = prev.global_timeouts.clone();
             let global_plugin_chain = prev.global_plugin_chain.clone();
             let lb_registry = prev.runtime.lb_registry.clone();
+            let runtime = prev.runtime.clone();
             let services_for_build = valid_services.clone();
             let prev_dynamic_routes = prev.dynamic_routes.clone();
             let compile_base = prev.clone();
             let build_result = tokio::task::spawn_blocking(move || {
-                let routes = build_dynamic_routes(
-                    &route_registry,
-                    &control_meta.services,
-                    &services_for_build,
-                    &global_plugin_chain,
-                    Some(prev_dynamic_routes.as_ref()),
-                );
-                let policies = crate::engine::builder::build_service_policies(
+                let policy_slots = &runtime.policy_slots;
+                let routes = build_dynamic_routes(DynamicRoutesParams {
+                    route_registry: &route_registry,
+                    services: &control_meta.services,
+                    discovered: &services_for_build,
+                    global_plugin_chain: &global_plugin_chain,
+                    prev_dynamic_routes: Some(prev_dynamic_routes.as_ref()),
+                    policy_slots: Some(policy_slots),
+                });
+                let policies = policy_slots.build_service_policies(
                     &control_meta.services,
                     &services_for_build,
                     &lb_registry,
                     &global_timeouts,
                 );
-                (routes, policies)
+                let timeout_policies =
+                    policy_slots.build_route_timeout_policies(&policies, &global_timeouts);
+                (routes, policies, timeout_policies)
             })
             .await;
-            let (dynamic_routes, service_policies) = match build_result {
-                Ok(pair) => pair,
+            let (dynamic_routes, service_policies, route_timeout_policies) = match build_result {
+                Ok(triple) => triple,
                 Err(error) => {
                     let error = anyhow::anyhow!("服务发现动态路由重建任务 join 失败: {error}");
                     self.handle_rebuild_failure("服务发现路由", &error);
@@ -250,7 +256,8 @@ impl Gateway {
             let mut next_state = (*compile_base).clone();
             next_state.generation_id = next_state.generation_id.saturating_add(1);
             next_state.dynamic_routes = Arc::new(dynamic_routes);
-            next_state.service_policies = Arc::new(service_policies);
+            next_state.service_policies = service_policies;
+            next_state.route_timeout_policies = route_timeout_policies;
             let new_state = Arc::new(next_state);
             let merged_count =
                 new_state.route_registry.route_count() + new_state.dynamic_routes.len();

@@ -107,19 +107,38 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
         service_name: &str,
     ) -> pingora::Result<LbPolicy> {
-        let policy = self
-            .state
-            .load()
-            .service_policies
-            .get(service_name)
-            .map(|entry| {
-                if ctx.resolved_lb().is_none()
-                    && let Some(ref prebound) = entry.lb.lb
-                {
-                    ctx.set_resolved_lb(Arc::clone(prebound));
+        let service_slot = ctx
+            .matched_entry
+            .as_ref()
+            .and_then(|entry| entry.data.service_slot);
+        let need_prebound = ctx.resolved_lb().is_none();
+        let (prebound_lb, policy) = {
+            let fallback_state;
+            let state = match ctx.generation() {
+                Some(snapshot) => snapshot,
+                None => {
+                    fallback_state = self.state.load_full();
+                    &fallback_state
                 }
-                entry.lb.policy
-            });
+            };
+            match service_slot
+                .and_then(|slot| state.service_policy_by_slot(slot))
+                .or_else(|| state.service_policy_by_name(service_name))
+            {
+                Some(entry) => (
+                    if need_prebound {
+                        entry.lb.lb.as_ref().map(Arc::clone)
+                    } else {
+                        None
+                    },
+                    Some(entry.lb.policy),
+                ),
+                None => (None, None),
+            }
+        };
+        if let Some(prebound) = prebound_lb {
+            ctx.set_resolved_lb(prebound);
+        }
 
         if ctx.resolved_lb().is_none() {
             let lb = self
@@ -235,19 +254,19 @@ impl ProxyEngine {
     /// - H2 ALPN 仍按协议设置(与正常路径一致)。
     pub(crate) fn apply_mcp_peer_options(
         &self,
+        ctx: &ProxyCtx,
         peer: &mut HttpPeer,
         protocol: UpstreamProtocol,
         service_timeout: Option<&TimeoutConfig>,
     ) {
-        self.apply_peer_timeouts(peer, protocol, None, service_timeout, false);
+        self.apply_peer_timeouts(ctx, peer, protocol, None, service_timeout, false);
     }
 
     /// 统一的上游 peer 超时/ALPN 配置核心:按「路由级 > 服务级 > 全局 > 内置默认」
-    /// 四级优先级解析全部超时项并写入 peer。两条调用路径(普通路由 / MCP)仅
-    /// 在 `route_timeout` 与 `is_ws` 两个入参上不同,旧实现各写一份完整配置
-    /// (40+ 行重复),超时语义演进时极易分叉,收敛到此单一实现。
+    /// 四级优先级解析全部超时项并写入 peer。
     fn apply_peer_timeouts(
         &self,
+        ctx: &ProxyCtx,
         peer: &mut HttpPeer,
         protocol: UpstreamProtocol,
         route_timeout: Option<&TimeoutConfig>,
@@ -258,7 +277,14 @@ impl ProxyEngine {
             peer.options.alpn = pingora::protocols::tls::ALPN::H2;
         }
 
-        let global_timeouts = self.state.load().global_timeouts.clone();
+        let fallback_state;
+        let global_timeouts = match ctx.generation() {
+            Some(snapshot) => &snapshot.global_timeouts,
+            None => {
+                fallback_state = self.state.load_full();
+                &fallback_state.global_timeouts
+            }
+        };
         peer.options.connection_timeout = Some(resolve_connect_timeout(
             route_timeout,
             service_timeout,

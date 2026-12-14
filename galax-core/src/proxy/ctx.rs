@@ -6,7 +6,7 @@ use galax_model::ServiceInstance;
 use galax_plugin::{CompiledPluginPipeline, PluginCtx};
 use galax_router::{Route, RouteEntry};
 
-use crate::engine::{CompiledRoute, RouteExecutor};
+use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
 use crate::mcp::McpCtx;
 use crate::metrics::GatewayMetrics;
 
@@ -31,8 +31,10 @@ pub struct ProxyCtx {
     pub(crate) metrics: Arc<GatewayMetrics>,
     /// 透传给插件流水线的精简请求上下文
     pub plugin: PluginCtx,
-    /// 匹配到的编译期路由节点（单次 Arc 持有 Route + Plugins + PeerPolicy + LB + DirectTarget）
+    /// 匹配到的编译期路由节点（单次 Arc 持有 Route + Plugins + DirectTarget + 槽位索引）
     pub matched_entry: Option<Arc<RouteEntry<CompiledRoute>>>,
+    /// 请求入口阶段捕获的权威运行代际快照，供后续 `upstream_peer` 与超时期全程免重加载复用
+    pub(crate) generation: Option<Arc<GatewayGeneration>>,
     /// 强类型在途连接数 RAII 守卫：随重试替换或上下文析构自动归还 `active_conns`
     in_flight_guard: Option<InFlightGuard>,
     /// 上游建连阶段自动重试次数
@@ -56,6 +58,7 @@ impl ProxyCtx {
             metrics,
             plugin: PluginCtx::default(),
             matched_entry: None,
+            generation: None,
             in_flight_guard: None,
             upstream_retry_count: 0,
             upstream_reused: None,
@@ -78,6 +81,16 @@ impl ProxyCtx {
     #[inline]
     pub fn route(&self) -> Option<&Arc<Route>> {
         self.matched_entry.as_ref().map(|e| &e.route)
+    }
+
+    #[inline]
+    pub(crate) fn set_generation(&mut self, generation: Arc<GatewayGeneration>) {
+        self.generation = Some(generation);
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> Option<&GatewayGeneration> {
+        self.generation.as_deref()
     }
 
     /// 返回编译期固化的协议执行器；未命中路由时按普通 HTTP 执行。

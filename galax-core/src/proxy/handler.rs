@@ -8,7 +8,6 @@ use pingora::upstreams::peer::HttpPeer;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
-use crate::proxy::timeout::PrecomputedPeerPolicy;
 use galax_router::{RouteEntry, UpstreamTarget};
 
 use super::filter::{record_plugin_short_circuit, record_short_circuit};
@@ -254,30 +253,27 @@ impl RouteExecutor {
             socket_addr, is_tls, sni_domain, protocol
         );
         let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
-        let state = engine.state.load();
-        let is_ws = route.target.is_ws();
-        let svc_policy = match &route.target {
-            UpstreamTarget::LoadBalance { service_name, .. } => {
-                state.service_policies.get(service_name.as_str())
+        let fallback_state;
+        let state = match ctx.generation() {
+            Some(snapshot) => snapshot,
+            None => {
+                fallback_state = engine.state.load_full();
+                &fallback_state
             }
-            _ => None,
         };
-        if route.timeout.is_none() {
-            let policy = svc_policy.map_or_else(
-                || state.default_peer_policies.for_protocol(protocol, is_ws),
-                |p| p.peer_policy_for(protocol, is_ws),
-            );
-            policy.apply_to(&mut peer);
+        let is_ws = route.target.is_ws();
+        let peer_policy = if let Some(timeout_slot) = matched_entry.data.timeout_slot
+            && let Some(compiled) = state.route_timeout_policy_by_slot(timeout_slot)
+        {
+            compiled.for_protocol(protocol, is_ws)
+        } else if let Some(service_slot) = matched_entry.data.service_slot
+            && let Some(svc) = state.service_policy_by_slot(service_slot)
+        {
+            svc.peer_policy_for(protocol, is_ws)
         } else {
-            PrecomputedPeerPolicy::from_parts(
-                protocol,
-                route.timeout.as_ref(),
-                svc_policy.and_then(|p| p.timeout.as_ref()),
-                is_ws,
-                &state.global_timeouts,
-            )
-            .apply_to(&mut peer);
-        }
+            state.default_peer_policies.for_protocol(protocol, is_ws)
+        };
+        peer_policy.apply_to(&mut peer);
         // 仅允许请求级超时（如 gRPC grpc-timeout）向更短方向收紧读超时，防止外部请求绕过网关上限
         if let Some(override_read) = ctx.plugin.upstream_read_timeout {
             peer.options.read_timeout = Some(match peer.options.read_timeout {

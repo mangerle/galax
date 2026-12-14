@@ -242,8 +242,11 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
     assert_eq!(
-        before.service_policies["svc1"]
-            .http_peer_policy
+        before
+            .service_policy_by_name("svc1")
+            .expect("svc1 策略必须存在")
+            .peer_policies
+            .http
             .read_timeout,
         std::time::Duration::from_secs(2)
     );
@@ -272,7 +275,12 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
         "仅变更服务级超时时，显式路由注册表指针必须保持不变（零重建）"
     );
     assert_eq!(
-        after.service_policies["svc1"].http_peer_policy.read_timeout,
+        after
+            .service_policy_by_name("svc1")
+            .expect("svc1 策略必须存在")
+            .peer_policies
+            .http
+            .read_timeout,
         std::time::Duration::from_secs(7),
         "服务级超时变化后，服务运行时 Peer 策略必须立即更新"
     );
@@ -434,7 +442,12 @@ async fn test_update_global_timeouts_keeps_route_registry_unchanged() {
         std::time::Duration::from_secs(12)
     );
     assert_eq!(
-        after.service_policies["svc1"].http_peer_policy.read_timeout,
+        after
+            .service_policy_by_name("svc1")
+            .expect("svc1 策略必须存在")
+            .peer_policies
+            .http
+            .read_timeout,
         std::time::Duration::from_secs(12)
     );
 }
@@ -448,10 +461,93 @@ fn test_incremental_route_registry_reuses_arc_when_routes_unchanged() {
         ..Default::default()
     };
     let cache = PluginInstanceCache::default();
-    let reg1 = build_compiled_route_registry(&config, &cache, None, false).unwrap();
-    let reg2 = build_compiled_route_registry(&config, &cache, Some(&reg1), true).unwrap();
+    let build_ctx = RouteBuildContext::with_cache(&cache);
+    let reg1 = build_compiled_route_registry(&config, &build_ctx, None, false).unwrap();
+    let reg2 = build_compiled_route_registry(&config, &build_ctx, Some(&reg1), true).unwrap();
     assert!(
         Arc::ptr_eq(&reg1, &reg2),
         "显式路由未变更时，增量编译应零拷贝直接复用旧注册表 Arc"
+    );
+}
+
+#[tokio::test]
+async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuilding_routes() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "r-custom-timeout".to_string(),
+        uri: "lb://svc1".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/custom/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: Some(TimeoutConfig {
+            connect: Some(2),
+            read: None,
+            ..Default::default()
+        }),
+    });
+    config.services.insert(
+        "svc1".to_string(),
+        ServiceConfig {
+            lb_policy: LbPolicy::RoundRobin,
+            protocol: UpstreamProtocol::Http,
+            tls: false,
+            health_check: None,
+            timeout: Some(TimeoutConfig {
+                read: Some(8),
+                ..Default::default()
+            }),
+        },
+    );
+
+    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    let before = gw.engine.state.load_full();
+    let entry = before
+        .route_registry
+        .entries()
+        .get("r-custom-timeout")
+        .expect("路由必须存在");
+    let timeout_slot = entry.data.timeout_slot.expect("应分配预合并超时槽位");
+    assert!(entry.data.service_slot.is_some(), "应分配服务槽位");
+    let pre = before
+        .route_timeout_policy_by_slot(timeout_slot)
+        .expect("预合并超时槽位必须可 O(1) 读取");
+    assert_eq!(
+        pre.http.connection_timeout,
+        std::time::Duration::from_secs(2)
+    );
+    assert_eq!(pre.http.read_timeout, std::time::Duration::from_secs(8));
+
+    // 修改服务 read 超时：显式路由树零重建，但预合并路由超时槽位必须同步反映服务级新超时
+    let mut config_v2 = config;
+    config_v2.services.get_mut("svc1").unwrap().timeout = Some(TimeoutConfig {
+        read: Some(15),
+        ..Default::default()
+    });
+    gw.apply_config_events(
+        Arc::new(config_v2),
+        ChangeMask::SERVICES,
+        &DiscoveryDiff::default(),
+        0,
+    )
+    .await;
+
+    let after = gw.engine.state.load_full();
+    assert!(Arc::ptr_eq(&before.route_registry, &after.route_registry));
+    let updated = after
+        .route_timeout_policy_by_slot(timeout_slot)
+        .expect("更新后预合并槽位必须同步刷新");
+    assert_eq!(
+        updated.http.connection_timeout,
+        std::time::Duration::from_secs(2)
+    );
+    assert_eq!(
+        updated.http.read_timeout,
+        std::time::Duration::from_secs(15)
     );
 }
