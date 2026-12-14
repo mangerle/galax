@@ -85,13 +85,13 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             post(toggle_discovery_source),
         )
         .route("/system/info", get(system_info_handler))
-        .route("/system/metrics", get(metrics_handler))
         .layer(from_fn_with_state(state.clone(), require_admin));
 
-    // 数据面与控制面 CRUD 接口需经过认证中间件拦截
+    // 数据面与控制面 CRUD 接口及运行监控指标需经过认证中间件拦截
     let protected_router = Router::new()
         .route("/session/logout", post(logout_handler))
         .route("/user/info", get(user_info_handler))
+        .route("/system/metrics", get(metrics_handler))
         .route("/routes", get(get_routes).post(create_route))
         .route("/routes/{id}", put(update_route).delete(delete_route))
         .route("/routes/{id}/plugins", get(get_route_plugins))
