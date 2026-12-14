@@ -1,0 +1,339 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use futures::stream::{StreamExt, iter};
+use galax_model::{HealthCheckConfig, ServiceInstance};
+use parking_lot::Mutex;
+use pingora_load_balancing::Backend;
+use pingora_load_balancing::health_check::HealthCheck;
+
+use crate::health_check::{HealthCheckRuntimeConfig, HealthState, build_health_backends};
+use crate::metrics::LoadBalancerMetrics;
+use crate::node::LbNode;
+
+/// 主动健康检查跟踪器：管理探针配置、节点状态表、调度槽位并发控制及并行/串行探活执行。
+pub(super) struct ActiveHealthTracker {
+    pub(super) config: ArcSwap<HealthCheckRuntimeConfig>,
+    health_map: ArcSwap<HashMap<String, Arc<HealthState>>>,
+    health_backends: ArcSwap<HashMap<String, Backend>>,
+    last_check_at: Mutex<Option<Instant>>,
+    check_in_progress: AtomicBool,
+}
+
+impl ActiveHealthTracker {
+    /// 构建主动健康检查跟踪器并初始化节点状态与探测后端表。
+    pub(super) fn new(
+        service_name: &str,
+        nodes: &[Arc<LbNode>],
+        health_check_cfg: Option<&HealthCheckConfig>,
+    ) -> Self {
+        let fallback_sni = nodes.iter().find_map(|n| n.instance.sni_host.as_deref());
+        let hc_runtime =
+            HealthCheckRuntimeConfig::from_config(health_check_cfg, service_name, fallback_sni);
+
+        let (health_map, backends) = if hc_runtime.enabled {
+            build_initial_maps(nodes, hc_runtime.default_port, None, None)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+
+        Self {
+            config: ArcSwap::new(Arc::new(hc_runtime)),
+            health_map: ArcSwap::new(Arc::new(health_map)),
+            health_backends: ArcSwap::new(Arc::new(backends)),
+            last_check_at: Mutex::new(None),
+            check_in_progress: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_enabled(&self) -> bool {
+        self.config.load().enabled
+    }
+
+    /// 实例快照更新后同步探针 Host/SNI、状态表与后端探测目标。
+    pub(super) fn sync_on_instances_changed(&self, service_name: &str, nodes: &[Arc<LbNode>]) {
+        let mut hc_cfg = self.config.load_full();
+        if !hc_cfg.enabled {
+            return;
+        }
+
+        // 初始冷启动（如 DNS 解析暂未就绪导致实例列表为空）时探针可能先以 service_name 构建了 Host 头；
+        // 一旦后续快照带来带 sni_host 的实例，立即重建主动健康检查器使 HTTP/HTTPS 探针 Host/SNI 生效。
+        let mut rebuilt_hc = false;
+        if !hc_cfg.used_sni
+            && let Some(raw_cfg) = hc_cfg.raw_config.as_ref()
+            && let Some(sni) = nodes.iter().find_map(|n| n.instance.sni_host.as_deref())
+        {
+            let old_host = hc_cfg.probe_host.clone();
+            let rebuilt = Arc::new(HealthCheckRuntimeConfig::from_config(
+                Some(raw_cfg),
+                service_name,
+                Some(sni),
+            ));
+            self.config.store(rebuilt.clone());
+            hc_cfg = rebuilt;
+            rebuilt_hc = true;
+            log::info!(
+                "服务 [{}] 首次获取到 SNI 主机名 [{}]，已刷新主动健康检查探针 Host 头（原={}）",
+                service_name,
+                sni,
+                old_host
+            );
+        }
+
+        let old_health = self.health_map.load();
+        let prev_backends = self.health_backends.load();
+        let prev_ref = if rebuilt_hc {
+            None
+        } else {
+            Some(&**prev_backends)
+        };
+        let (new_health, new_backends) =
+            build_initial_maps(nodes, hc_cfg.default_port, Some(&old_health), prev_ref);
+        self.health_map.store(Arc::new(new_health));
+        self.health_backends.store(Arc::new(new_backends));
+    }
+
+    /// 热更新主动健康检查配置。
+    pub(super) fn reconfigure(
+        &self,
+        service_name: &str,
+        all_nodes: &[Arc<LbNode>],
+        config: Option<&HealthCheckConfig>,
+    ) {
+        match config {
+            Some(cfg) => {
+                let fallback_sni = all_nodes
+                    .iter()
+                    .find_map(|n| n.instance.sni_host.as_deref());
+                let hc_runtime =
+                    HealthCheckRuntimeConfig::from_config(Some(cfg), service_name, fallback_sni);
+                let old_health = self.health_map.load();
+                let (new_health, new_backends) =
+                    build_initial_maps(all_nodes, hc_runtime.default_port, Some(&old_health), None);
+                self.health_map.store(Arc::new(new_health));
+                self.health_backends.store(Arc::new(new_backends));
+                *self.last_check_at.lock() = None;
+                self.config.store(Arc::new(hc_runtime));
+                log::info!(
+                    "服务 [{}] 的健康检查配置已热更新（类型={}，间隔={}s）",
+                    service_name,
+                    cfg.check_type,
+                    cfg.interval_secs
+                );
+            }
+            None => {
+                self.config
+                    .store(Arc::new(HealthCheckRuntimeConfig::default()));
+                self.health_backends.store(Arc::new(HashMap::new()));
+                log::info!("服务 [{}] 的健康检查已禁用", service_name);
+            }
+        }
+    }
+
+    /// 无锁前置门控：检查健康检查是否启用、间隔是否到期并抢占执行槽位。
+    pub(super) fn try_acquire_slot(&self, now: Instant) -> bool {
+        let hc_cfg = self.config.load();
+        if !hc_cfg.enabled || hc_cfg.checker.is_none() {
+            return false;
+        }
+        {
+            let last_guard = self.last_check_at.lock();
+            if let Some(last) = *last_guard
+                && now.duration_since(last) < hc_cfg.interval
+            {
+                return false;
+            }
+        }
+        if self
+            .check_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        // 二次检查间隔防止并发抢占与更新间隔竞态
+        let mut last_guard = self.last_check_at.lock();
+        if let Some(last) = *last_guard
+            && now.duration_since(last) < hc_cfg.interval
+        {
+            self.check_in_progress.store(false, Ordering::Release);
+            return false;
+        }
+        *last_guard = Some(now);
+        true
+    }
+
+    /// 在已抢占槽位的前提下执行探测，返回是否存在健康状态变化。
+    pub(super) async fn run_probe_acquired(
+        &self,
+        nodes: &[Arc<LbNode>],
+        metrics: &LoadBalancerMetrics,
+    ) -> bool {
+        struct CheckGuard<'a>(&'a AtomicBool);
+        impl Drop for CheckGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = CheckGuard(&self.check_in_progress);
+
+        let hc_cfg = self.config.load_full();
+        let Some(checker) = hc_cfg.checker.as_ref() else {
+            return false;
+        };
+        let default_port = hc_cfg.default_port;
+        let probe_timeout = hc_cfg.probe_timeout;
+
+        let health_map = self.health_map.load_full();
+        let backends = self.health_backends.load_full();
+
+        if hc_cfg.parallel && tokio::runtime::Handle::try_current().is_ok() {
+            let futures: Vec<_> = nodes
+                .iter()
+                .map(|node| {
+                    let node_c = node.clone();
+                    let state_c = health_map.get(&node.instance.instance_id).cloned();
+                    let backend_c = backends.get(&node.instance.instance_id).cloned();
+                    async move {
+                        check_one_node(
+                            &node_c,
+                            checker.as_ref(),
+                            state_c.as_deref(),
+                            backend_c.as_ref(),
+                            default_port,
+                            probe_timeout,
+                            metrics,
+                        )
+                        .await
+                    }
+                })
+                .collect();
+            let results: Vec<bool> = iter(futures).buffer_unordered(64).collect().await;
+            results.into_iter().any(|c| c)
+        } else {
+            let mut changed = false;
+            for node in nodes {
+                let state = health_map
+                    .get(&node.instance.instance_id)
+                    .map(|s| s.as_ref());
+                let backend = backends.get(&node.instance.instance_id);
+                if check_one_node(
+                    node,
+                    checker.as_ref(),
+                    state,
+                    backend,
+                    default_port,
+                    probe_timeout,
+                    metrics,
+                )
+                .await
+                {
+                    changed = true;
+                }
+            }
+            changed
+        }
+    }
+
+    /// 按主动健康检查结果严格过滤健康实例（全灭时返回空集）。
+    pub(super) fn filter_healthy(&self, nodes: &[Arc<LbNode>]) -> Vec<Arc<LbNode>> {
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        let map = self.health_map.load();
+        let hc_enabled = self.config.load().enabled;
+        nodes
+            .iter()
+            .filter(|n| {
+                !hc_enabled
+                    || map
+                        .get(&n.instance.instance_id)
+                        .map(|h| h.ready())
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+fn build_initial_maps(
+    nodes: &[Arc<LbNode>],
+    default_port: u16,
+    old_health: Option<&HashMap<String, Arc<HealthState>>>,
+    prev_backends: Option<&HashMap<String, Backend>>,
+) -> (HashMap<String, Arc<HealthState>>, HashMap<String, Backend>) {
+    let mut new_health = HashMap::with_capacity(nodes.len());
+    let mut inst_refs: Vec<Arc<ServiceInstance>> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let id = &node.instance.instance_id;
+        let st = old_health
+            .and_then(|old| old.get(id).cloned())
+            .unwrap_or_default();
+        new_health.insert(id.clone(), st);
+        inst_refs.push(node.instance.clone());
+    }
+    let backends = build_health_backends(&inst_refs, default_port, prev_backends);
+    (new_health, backends)
+}
+
+async fn check_one_node(
+    node: &Arc<LbNode>,
+    checker: &(dyn HealthCheck + Send + Sync),
+    state: Option<&HealthState>,
+    prebuild_backend: Option<&Backend>,
+    default_port: u16,
+    probe_timeout: Duration,
+    metrics: &LoadBalancerMetrics,
+) -> bool {
+    let port = node.instance.effective_port(default_port == 443);
+    let backend = match prebuild_backend {
+        Some(b) => b,
+        None => {
+            if let Some(h) = state
+                && h.observe_health(false, checker.health_threshold(false))
+            {
+                metrics.hc_failures.inc();
+                log::warn!(
+                    "健康检查: 实例 [{}:{}] 地址格式错误,已标记不健康",
+                    node.instance.ip,
+                    port
+                );
+                return true;
+            }
+            return false;
+        }
+    };
+
+    let errored = match tokio::time::timeout(probe_timeout, checker.check(backend)).await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some(format!("健康检查探测超时({:?})", probe_timeout)),
+    };
+
+    if let Some(h) = state {
+        let was_known_unhealthy = h.known_unhealthy();
+        let threshold = checker.health_threshold(errored.is_none());
+        if h.observe_health(errored.is_none(), threshold) {
+            let summary = format!(
+                "{}:{} (instance_id={})",
+                node.instance.ip, port, node.instance.instance_id
+            );
+            if let Some(e) = errored {
+                metrics.hc_failures.inc();
+                log::warn!("健康检查: 实例 [{}] 变更状态为不健康: {}", summary, e);
+            } else if was_known_unhealthy {
+                metrics.hc_recoveries.inc();
+                log::info!("健康检查: 实例 [{}] 恢复健康", summary);
+            } else {
+                log::info!("健康检查: 实例 [{}] 首次探明健康", summary);
+            }
+            return true;
+        }
+    }
+    false
+}
