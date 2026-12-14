@@ -99,30 +99,72 @@ fn contains_encoded_separator(value: &str) -> bool {
     })
 }
 
-fn percent_decode_impl(value: &str, decode_plus: bool) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// 将字节序列执行一轮 URL 解码并写入复用缓冲 `out`，返回是否发生真实解码变更。
+///
+/// # 设计原理（Why）
+/// 上层安全插件（如 `WafLite`）对多轮编码进行检测时，绝大多数输入只包含普通字面字符
+/// 或伪 `%`（如 `"50%"`）。本函数先快速扫描首个真实可解码偏移（`+` 或合法 `%XX`），
+/// 无变化时零拷贝返回 `false`；发生解码时直接在调用方传入的 `out` 缓冲中复用内存，
+/// 同时保留原始字节语义（不强制 UTF-8 `lossy` 替换），避免攻击者利用畸形字节绕过检测。
+pub fn percent_decode_bytes_into(bytes: &[u8], decode_plus: bool, out: &mut Vec<u8>) -> bool {
     let mut i = 0;
+    let first_change = loop {
+        if i >= bytes.len() {
+            return false;
+        }
+        match bytes[i] {
+            b'+' if decode_plus => break i,
+            b'%' if i + 2 < bytes.len()
+                && hex_val(bytes[i + 1]).is_some()
+                && hex_val(bytes[i + 2]).is_some() =>
+            {
+                break i;
+            }
+            _ => i += 1,
+        }
+    };
+
+    out.clear();
+    out.reserve(bytes.len());
+    out.extend_from_slice(&bytes[..first_change]);
+
+    let mut plain_start = first_change;
+    i = first_change;
     while i < bytes.len() {
         match bytes[i] {
             b'+' if decode_plus => {
+                if plain_start < i {
+                    out.extend_from_slice(&bytes[plain_start..i]);
+                }
                 out.push(b' ');
                 i += 1;
+                plain_start = i;
             }
             b'%' if i + 2 < bytes.len() => {
                 if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push(h << 4 | l);
+                    if plain_start < i {
+                        out.extend_from_slice(&bytes[plain_start..i]);
+                    }
+                    out.push((h << 4) | l);
                     i += 3;
+                    plain_start = i;
                 } else {
-                    out.push(b'%');
                     i += 1;
                 }
             }
-            b => {
-                out.push(b);
-                i += 1;
-            }
+            _ => i += 1,
         }
+    }
+    if plain_start < bytes.len() {
+        out.extend_from_slice(&bytes[plain_start..]);
+    }
+    true
+}
+
+fn percent_decode_impl(value: &str, decode_plus: bool) -> String {
+    let mut out = Vec::new();
+    if !percent_decode_bytes_into(value.as_bytes(), decode_plus, &mut out) {
+        return value.to_string();
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -274,6 +316,16 @@ mod tests {
         // 非法 % 序列保留原字符
         assert_eq!(percent_decode("a%zz"), "a%zz");
         assert_eq!(percent_decode("100%"), "100%");
+
+        let mut buf = Vec::new();
+        assert!(!percent_decode_bytes_into(
+            b"rate=100%+ok%zz",
+            false,
+            &mut buf
+        ));
+        assert!(buf.is_empty());
+        assert!(percent_decode_bytes_into(b"a+b%3C%ff", true, &mut buf));
+        assert_eq!(buf, b"a b<\xff");
     }
 
     #[test]
