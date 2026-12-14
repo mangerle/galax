@@ -22,7 +22,7 @@ impl GatewayPlugin for ResponseCachePlugin {
 
     fn attach_build_context(&self, context: &PluginBuildContext) {
         self.body_budget.set(context.body_budget());
-        if let Some(pool) = context.resource::<ResponseCachePool>() {
+        if let Some(pool) = context.response_cache() {
             self.cache.attach_shared_pool(pool.as_ref());
         }
     }

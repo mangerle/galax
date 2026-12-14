@@ -418,7 +418,7 @@ fn test_custom_bounds_not_overwritten_by_shared_pool_and_fork_keeps_budget() {
     .unwrap();
     let ctx = PluginBuildContext::new(None)
         .with_body_budget(custom_budget.clone())
-        .with_resource(Arc::new(pool.clone()));
+        .with_response_cache(Arc::new(pool.clone()));
     custom_plugin.attach_build_context(&ctx);
 
     assert!(

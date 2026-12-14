@@ -1,5 +1,3 @@
-use std::any::{Any, TypeId};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -216,14 +214,13 @@ pub trait ServiceEndpointResolver: Send + Sync {
 
 /// 网关实例级插件资源容器。
 ///
-/// 插件运行上下文除显式服务端点解析器外，还允许注入按类型唯一实例资源，例如响应缓存池。
-/// 使用 `TypeId` 查找避免 `galax-plugin-api` 反向依赖具体插件实现，同时保持资源生命周期
-/// 与所属网关一致，彻底消除跨网关共享的进程级单例。
+/// 显式承载当前网关实例的服务端点解析器、全局 Body 内存预算与共享响应缓存池，
+/// 保持资源生命周期与所属网关一致，彻底消除 `TypeId`/`Any` 运行时类型擦除胶水。
 #[derive(Clone, Default)]
 pub struct PluginBuildContext {
     service_resolver: Option<Arc<dyn ServiceEndpointResolver>>,
     body_budget: Option<BodyMemoryBudget>,
-    resources: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    response_cache: Option<Arc<crate::ResponseCachePool>>,
 }
 
 impl PluginBuildContext {
@@ -232,7 +229,7 @@ impl PluginBuildContext {
         Self {
             service_resolver,
             body_budget: None,
-            resources: HashMap::new(),
+            response_cache: None,
         }
     }
 
@@ -242,12 +239,9 @@ impl PluginBuildContext {
         self
     }
 
-    /// 注入一个按具体类型唯一的实例资源。
-    pub fn with_resource<T>(mut self, resource: Arc<T>) -> Self
-    where
-        T: Any + Send + Sync,
-    {
-        self.resources.insert(TypeId::of::<T>(), resource);
+    /// 注入当前网关实例共享的响应缓存池。
+    pub fn with_response_cache(mut self, pool: Arc<crate::ResponseCachePool>) -> Self {
+        self.response_cache = Some(pool);
         self
     }
 
@@ -256,15 +250,9 @@ impl PluginBuildContext {
         self.body_budget.clone().unwrap_or_default()
     }
 
-    /// 按具体类型读取实例资源。
-    pub fn resource<T>(&self) -> Option<Arc<T>>
-    where
-        T: Any + Send + Sync,
-    {
-        self.resources
-            .get(&TypeId::of::<T>())
-            .cloned()
-            .and_then(|resource| resource.downcast::<T>().ok())
+    /// 读取注入的网关实例共享响应缓存池。
+    pub fn response_cache(&self) -> Option<Arc<crate::ResponseCachePool>> {
+        self.response_cache.clone()
     }
 
     /// 返回注入的服务端点解析器句柄。
@@ -302,13 +290,15 @@ mod tests {
     }
 
     #[test]
-    fn test_context_resource_round_trip() {
-        #[derive(Debug, PartialEq)]
-        struct Resource(u32);
-        let context = PluginBuildContext::default().with_resource(Arc::new(Resource(7)));
-        assert_eq!(
-            context.resource::<Resource>().as_deref(),
-            Some(&Resource(7))
-        );
+    fn test_context_response_cache_round_trip() {
+        let pool = Arc::new(crate::ResponseCachePool::new(1024, 4));
+        let context = PluginBuildContext::default().with_response_cache(pool.clone());
+        assert!(Arc::ptr_eq(
+            context
+                .response_cache()
+                .as_ref()
+                .expect("响应缓存池应已注入"),
+            &pool
+        ));
     }
 }

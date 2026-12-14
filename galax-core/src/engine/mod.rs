@@ -389,7 +389,7 @@ impl Gateway {
                 lb_registry: lb_registry.clone(),
             })))
             .with_body_budget(resources.body_budget.clone())
-            .with_resource(resources.response_cache.clone()),
+            .with_response_cache(resources.response_cache.clone()),
         );
         if lb_registry.discovery_client().is_some() {
             bail!(
