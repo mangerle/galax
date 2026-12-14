@@ -1,28 +1,38 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="400" viewBox="0 0 900 400" role="img" aria-label="Galax 横向字标">
+<svg xmlns="http://www.w3.org/2000/svg" width="950" height="400" viewBox="0 0 950 400" role="img" aria-label="Galax 横向字标">
   <defs>
-    <linearGradient id="lockup-bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#1D4ED8"/>
-      <stop offset="0.55" stop-color="#4338CA"/>
-      <stop offset="1" stop-color="#6D28D9"/>
+    <linearGradient id="l-bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="52%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
     </linearGradient>
-    <linearGradient id="lockup-ring" x1="80" y1="80" x2="432" y2="432" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#BAE6FD"/>
-      <stop offset="1" stop-color="#DDD6FE"/>
+    <linearGradient id="l-ring" x1="80" y1="80" x2="432" y2="432" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#C7D2FE"/>
     </linearGradient>
-    <linearGradient id="lockup-text" x1="400" y1="120" x2="840" y2="270" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#38BDF8"/>
-      <stop offset="0.55" stop-color="#6366F1"/>
-      <stop offset="1" stop-color="#A855F7"/>
+    <linearGradient id="l-arm-a" x1="112" y1="104" x2="404" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+    <linearGradient id="l-arm-b" x1="400" y1="408" x2="108" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C7D2FE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
     </linearGradient>
   </defs>
+
   <g transform="translate(40 40) scale(0.625)">
-    <rect width="512" height="512" rx="116" fill="url(#lockup-bg)"/>
-    <circle cx="256" cy="256" r="161" fill="#0B122E"/>
-    <path d="M380 132 A176 176 0 1 0 432 256" fill="none" stroke="url(#lockup-ring)" stroke-width="30" stroke-linecap="round"/>
-    <path d="M168 256 H328 M274 202 L328 256 L274 310" fill="none" stroke="#F8FAFC" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
-    <circle cx="380" cy="132" r="22" fill="#38BDF8"/>
-    <circle cx="168" cy="256" r="18" fill="#FBBF24"/>
+    <rect width="512" height="512" rx="116" fill="url(#l-bg)"/>
+    <circle cx="256" cy="256" r="176" fill="none" stroke="url(#l-ring)" stroke-width="18" stroke-opacity="0.88"/>
+    <circle cx="256" cy="256" r="167" fill="#0B1333"/>
+    <path d="M132 254 C132 174 196 116 276 118 C330 120 374 150 392 194 C354 162 306 154 260 168 C214 182 182 216 170 258 C164 274 132 272 132 254 Z" fill="url(#l-arm-a)"/>
+    <path d="M380 258 C380 338 316 396 236 394 C182 392 138 362 120 318 C158 350 206 358 252 344 C298 330 330 296 342 254 C348 238 380 240 380 258 Z" fill="url(#l-arm-b)"/>
+    <path d="M256 198 C262 232 280 250 314 256 C280 262 262 280 256 314 C250 280 232 262 198 256 C232 250 250 232 256 198 Z" fill="#FFFFFF"/>
   </g>
-  <text x="410" y="236" fill="url(#lockup-text)" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="148" font-weight="800" letter-spacing="-5">Galax</text>
-  <text x="416" y="294" fill="#64748B" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="30" font-weight="600" letter-spacing="4">API &amp; MCP GATEWAY</text>
+
+  <g fill="#0F172A">
+    <path d="M472 258 C430 258 400 229 400 186 C400 143 431 114 474 114 C501 114 522 124 535 141 L516 158 C506 146 492 139 475 139 C446 139 427 158 427 186 C427 215 446 234 475 234 C495 234 510 225 516 210 L516 202 L475 202 L475 180 L541 180 L541 255 L520 255 L518 238 C507 251 491 258 472 258 Z"/>
+    <path d="M597 258 C572 258 555 244 555 224 C555 203 572 191 603 191 L624 191 L624 186 C624 172 615 164 599 164 C586 164 576 169 569 177 L557 161 C568 150 583 144 602 144 C632 144 648 159 648 187 L648 255 L625 255 L625 242 C618 252 609 258 597 258 Z M602 239 C615 239 624 230 624 218 L624 208 L604 208 C587 208 579 213 579 223 C579 233 588 239 602 239 Z"/>
+    <rect x="668" y="112" width="25" height="143" rx="4"/>
+    <path d="M752 258 C727 258 710 244 710 224 C710 203 727 191 758 191 L779 191 L779 186 C779 172 770 164 754 164 C741 164 731 169 724 177 L712 161 C723 150 738 144 757 144 C787 144 803 159 803 187 L803 255 L780 255 L780 242 C773 252 764 258 752 258 Z M757 239 C770 239 779 230 779 218 L779 208 L759 208 C742 208 734 213 734 223 C734 233 743 239 757 239 Z"/>
+    <path d="M815 147 L843 147 L861 179 L879 147 L906 147 L875 199 L908 255 L880 255 L860 220 L840 255 L813 255 L846 199 Z"/>
+  </g>
 </svg>

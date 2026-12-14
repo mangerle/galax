@@ -1,5 +1,8 @@
 <div align="center">
-  <img src="./logo/galax-lockup.svg" alt="Galax API Gateway" width="380" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./logo/galax-lockup-dark.svg" />
+    <img src="./logo/galax-lockup.svg" alt="Galax API Gateway" width="380" />
+  </picture>
   <p><strong>基于 Rust 与 Cloudflare Pingora 构建的高性能、异步微服务 API 网关与原生 MCP 网关</strong></p>
 
   <p>

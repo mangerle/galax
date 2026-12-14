@@ -1,22 +1,34 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Galax 网关图标，深空蓝紫满铺底">
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="Galax 矢量图标">
   <defs>
     <linearGradient id="g-bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#1D4ED8"/>
-      <stop offset="0.55" stop-color="#4338CA"/>
-      <stop offset="1" stop-color="#6D28D9"/>
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="52%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
     </linearGradient>
     <linearGradient id="g-ring" x1="80" y1="80" x2="432" y2="432" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#BAE6FD"/>
-      <stop offset="1" stop-color="#DDD6FE"/>
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#C7D2FE"/>
+    </linearGradient>
+    <linearGradient id="g-arm-a" x1="112" y1="104" x2="404" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+    <linearGradient id="g-arm-b" x1="400" y1="408" x2="108" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C7D2FE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
     </linearGradient>
   </defs>
+
   <rect width="512" height="512" rx="116" fill="url(#g-bg)"/>
-  <circle cx="256" cy="256" r="161" fill="#0B122E"/>
-  <!-- 开放式星环与 G 形网关边界 -->
-  <path d="M380 132 A176 176 0 1 0 432 256" fill="none" stroke="url(#g-ring)" stroke-width="30" stroke-linecap="round"/>
-  <!-- 网关路由分流箭标 -->
-  <path d="M168 256 H328 M274 202 L328 256 L274 310" fill="none" stroke="#F8FAFC" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- 星轨节点与核心锚点 -->
-  <circle cx="380" cy="132" r="22" fill="#38BDF8"/>
-  <circle cx="168" cy="256" r="18" fill="#FBBF24"/>
+  <circle cx="256" cy="256" r="176" fill="none" stroke="url(#g-ring)" stroke-width="18" stroke-opacity="0.88"/>
+  <circle cx="256" cy="256" r="167" fill="#0B1333"/>
+
+  <!-- 上旋臂（圆润光翼） -->
+  <path d="M132 254 C132 174 196 116 276 118 C330 120 374 150 392 194 C354 162 306 154 260 168 C214 182 182 216 170 258 C164 274 132 272 132 254 Z" fill="url(#g-arm-a)"/>
+
+  <!-- 下旋臂（180 度中心对称光翼） -->
+  <path d="M380 258 C380 338 316 396 236 394 C182 392 138 362 120 318 C158 350 206 358 252 344 C298 330 330 296 342 254 C348 238 380 240 380 258 Z" fill="url(#g-arm-b)"/>
+
+  <!-- 中心四芒星核心 -->
+  <path d="M256 198 C262 232 280 250 314 256 C280 262 262 280 256 314 C250 280 232 262 198 256 C232 250 250 232 256 198 Z" fill="#FFFFFF"/>
 </svg>
