@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
@@ -9,6 +11,9 @@ use galax_discovery::DiscoveryClient;
 use galax_model::{RuntimeConfig, ServiceConfig, UpstreamProtocol, validate_service_entity};
 
 use super::load_config_snapshot;
+
+/// 服务列表短时快照 TTL：吸收短时间内多次刷新或并发打开服务页带来的 N+1 注册中心探测。
+const SERVICE_LIST_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// 轻量服务名称条目（供路由与 MCP 表单下拉选择使用，不触发全量实例探测）。
 #[derive(Debug, Clone, Serialize)]
@@ -36,7 +41,7 @@ pub(crate) struct ServiceInstanceSummary {
 pub(crate) struct ServiceSummary {
     pub(crate) name: String,
     pub(crate) port: u16,
-    pub(crate) namespace: &'static str,
+    pub(crate) namespace: String,
     pub(crate) service_type: String,
     pub(crate) endpoints: Vec<String>,
     pub(crate) instances: Vec<ServiceInstanceSummary>,
@@ -44,16 +49,23 @@ pub(crate) struct ServiceSummary {
     pub(crate) config: ServiceConfig,
 }
 
+type ServiceListSnapshot = (Instant, Arc<Vec<ServiceSummary>>);
+
 /// 服务查询与配置应用服务。
 #[derive(Clone)]
 pub(crate) struct ServiceApplication {
     runtime: Arc<Gateway>,
     store: Arc<dyn ConfigStore>,
+    list_cache: Arc<Mutex<Option<ServiceListSnapshot>>>,
 }
 
 impl ServiceApplication {
     pub(crate) fn new(runtime: Arc<Gateway>, store: Arc<dyn ConfigStore>) -> Self {
-        Self { runtime, store }
+        Self {
+            runtime,
+            store,
+            list_cache: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub(crate) async fn update(
@@ -70,7 +82,27 @@ impl ServiceApplication {
                 Ok(())
             }))
             .await?;
+        *self.list_cache.lock() = None;
         log::info!("成功更新服务 [{}] 的负载均衡配置", service_name);
+        Ok(())
+    }
+
+    /// 清理指定服务名的自定义服务级配置（用于移除不再存在服务的孤儿配置，回归默认策略）。
+    pub(crate) async fn delete_config(&self, service_name: &str) -> ConfigStoreResult<()> {
+        let target = service_name.to_string();
+        self.store
+            .modify_all(Box::new(move |config| {
+                if config.services.remove(&target).is_none() {
+                    return Err(StoreError::NotFound(format!(
+                        "未找到服务 [{target}] 的自定义配置"
+                    ))
+                    .into());
+                }
+                Ok(())
+            }))
+            .await?;
+        *self.list_cache.lock() = None;
+        log::info!("成功清理服务 [{}] 的自定义配置", service_name);
         Ok(())
     }
 
@@ -89,27 +121,63 @@ impl ServiceApplication {
         Ok(items)
     }
 
-    pub(crate) async fn list(&self) -> anyhow::Result<Vec<ServiceSummary>> {
-        let discovery_client = self.runtime.discovery_client();
-        let services_with_source = discovery_client.get_services_with_source().await?;
-        let mut services_list: Vec<(String, String)> = services_with_source.into_iter().collect();
-        services_list.sort_by(|left, right| left.0.cmp(&right.0));
+    pub(crate) async fn list(
+        &self,
+        keyword: Option<&str>,
+        force_refresh: bool,
+    ) -> anyhow::Result<Vec<ServiceSummary>> {
+        let cached = if !force_refresh {
+            let guard = self.list_cache.lock();
+            guard.as_ref().and_then(|(captured_at, snapshot)| {
+                (captured_at.elapsed() < SERVICE_LIST_CACHE_TTL).then(|| Arc::clone(snapshot))
+            })
+        } else {
+            None
+        };
 
-        let active_balancers = self.runtime.active_balancers();
-        let dynamic_config = load_config_snapshot(&self.store).await?;
-        let query_results = query_instances(discovery_client, services_list).await;
+        let all_services = if let Some(snapshot) = cached {
+            snapshot
+        } else {
+            let discovery_client = self.runtime.discovery_client();
+            let services_with_source = discovery_client.get_services_with_source().await?;
+            let mut services_list: Vec<(String, String)> =
+                services_with_source.into_iter().collect();
+            services_list.sort_by(|left, right| left.0.cmp(&right.0));
 
-        let mut services = Vec::with_capacity(query_results.len());
-        for (service_name, source_type, instances) in query_results {
-            services.push(build_service_summary(
-                service_name,
-                source_type,
-                instances,
-                &active_balancers,
-                &dynamic_config,
-            ));
+            let active_balancers = self.runtime.active_balancers();
+            let dynamic_config = load_config_snapshot(&self.store).await?;
+            let query_results = query_instances(discovery_client, services_list).await;
+
+            let mut services = Vec::with_capacity(query_results.len());
+            for (service_name, source_type, instances) in query_results {
+                services.push(build_service_summary(
+                    service_name,
+                    source_type,
+                    instances,
+                    &active_balancers,
+                    &dynamic_config,
+                ));
+            }
+            let snapshot = Arc::new(services);
+            *self.list_cache.lock() = Some((Instant::now(), Arc::clone(&snapshot)));
+            snapshot
+        };
+
+        let filter = keyword.map(str::trim).filter(|kw| !kw.is_empty());
+        if let Some(kw) = filter {
+            let lower = kw.to_ascii_lowercase();
+            Ok(all_services
+                .iter()
+                .filter(|item| {
+                    item.name.to_ascii_lowercase().contains(&lower)
+                        || item.service_type.to_ascii_lowercase().contains(&lower)
+                        || item.namespace.to_ascii_lowercase().contains(&lower)
+                })
+                .cloned()
+                .collect())
+        } else {
+            Ok((*all_services).clone())
         }
-        Ok(services)
     }
 }
 
@@ -185,13 +253,24 @@ fn build_service_summary(
             metadata: instance.metadata.clone(),
         })
         .collect();
+    let namespace = instances
+        .iter()
+        .find_map(|instance| {
+            instance
+                .metadata
+                .get("namespace")
+                .or_else(|| instance.metadata.get("nacos.namespace"))
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+        })
+        .unwrap_or_else(|| "default".to_string());
     ServiceSummary {
         port: instances
             .first()
             .map(|instance| instance.port)
             .unwrap_or(80),
         name: service_name,
-        namespace: "default",
+        namespace,
         service_type: source_type,
         endpoints,
         instances: instance_summaries,

@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     middleware::{from_fn, from_fn_with_state},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 
 use crate::handlers::*;
@@ -103,6 +103,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/services", get(get_services))
         .route("/services/names", get(get_service_names))
         .route("/services/{name}", put(update_service_config))
+        .route("/services/{name}/config", delete(delete_service_config))
         .route("/global-plugins", get(get_global_plugins))
         .route("/global-plugins/{name}", put(update_global_plugin))
         .route("/domains", get(get_domains).post(create_domain))
