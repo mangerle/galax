@@ -1,675 +1,541 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Galax API Gateway - 基于 Rust 与 Pingora 的高性能微服务与 MCP 网关</title>
-  <meta name="description" content="Galax 是基于 Rust 与 Cloudflare Pingora 构建的高性能、异步、企业级微服务 API 网关与原生 MCP 网关，内置 29 个插件、7 种负载均衡算法与嵌入式可视化控制台。">
-  <meta name="theme-color" content="#070b14">
-  <meta name="robots" content="index,follow">
-  <link rel="canonical" href="https://mangerle.github.io/galax/">
-  <link rel="icon" href="galax.svg" type="image/svg+xml">
-  <meta property="og:type" content="website">
-  <meta property="og:locale" content="zh_CN">
-  <meta property="og:title" content="Galax API Gateway - 高性能 Rust / Pingora 微服务与 MCP 网关">
-  <meta property="og:description" content="无锁热更新、29 个内置插件、7 种负载均衡、多源服务发现、原生 OpenAPI 转 MCP 与嵌入式控制台。">
-  <meta property="og:url" content="https://mangerle.github.io/galax/">
-  <style>
-    :root {
-      --bg: #070b14;
-      --surface-1: #0d1324;
-      --surface-2: #121b33;
-      --surface-3: #182342;
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --soft: #cbd5e1;
-      --line: rgba(148, 163, 184, 0.16);
-      --accent: #38bdf8;
-      --accent-2: #818cf8;
-      --accent-3: #a855f7;
-      --accent-ink: #04131d;
-      --radius-sm: 10px;
-      --radius-md: 16px;
-      --radius-lg: 22px;
-      --shadow: 0 28px 80px -32px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-      --curve: cubic-bezier(0.22, 1, 0.36, 1);
-    }
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galax - 基于 Rust 与 Pingora 的高性能微服务与 MCP 网关</title>
+<meta name="description" content="Galax 是基于 Rust 与 Cloudflare Pingora 构建的高性能异步微服务 API 网关与原生 MCP 网关，内置 29 个插件、7 种负载均衡算法与嵌入式可视化控制台。">
+<meta name="theme-color" content="#060B18">
+<meta name="robots" content="index,follow">
+<link rel="canonical" href="https://mangerle.github.io/galax/">
+<link rel="icon" href="galax.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:title" content="Galax - 高性能 Rust / Pingora 微服务与 MCP 网关">
+<meta property="og:description" content="零锁 ArcSwap 热更新、29 个内置插件、7 种负载均衡、多源服务发现、原生 OpenAPI 转 MCP 与嵌入式控制台。">
+<meta property="og:url" content="https://mangerle.github.io/galax/">
+<style>
+:root{
+  --bg:#060B18;--surface-1:#0B1328;--surface-2:#101B36;--surface-3:#162447;--surface-4:#1E315E;
+  --text:#F1F5F9;--muted:#94A3B8;--soft:#CBD5E1;--line:rgba(148,163,184,.16);
+  --accent:#38BDF8;--accent-2:#818CF8;--accent-strong:#7DD3FC;--accent-ink:#031525;
+  --emerald:#34D399;--gold:#FBBF24;--radius-sm:10px;--radius-md:16px;--radius-lg:22px;
+  --curve:cubic-bezier(.22,1,.36,1);
+  --shadow:0 32px 90px -36px rgba(0,0,0,.92),inset 0 1px 0 rgba(255,255,255,.06);
+}
+*{box-sizing:border-box}
+html,body{height:100%;overflow:hidden}
+body{
+  margin:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;
+  color:var(--text);background:var(--bg);
+  font:400 16px/1.55 "Inter","Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+}
+body::before{
+  content:"";position:fixed;inset:0;z-index:-2;pointer-events:none;
+  background:
+    radial-gradient(72% 58% at 52% -12%,rgba(37,99,235,.28),transparent 68%),
+    radial-gradient(42% 36% at 96% 14%,rgba(79,70,229,.22),transparent 72%),
+    radial-gradient(36% 30% at 8% 82%,rgba(56,189,248,.1),transparent 74%);
+}
+body::after{
+  content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.2;
+  background-image:linear-gradient(rgba(148,163,184,.13) 1px,transparent 1px),linear-gradient(90deg,rgba(148,163,184,.13) 1px,transparent 1px);
+  background-size:56px 56px;
+  -webkit-mask-image:radial-gradient(84% 68% at 50% 10%,#000,transparent 88%);
+  mask-image:radial-gradient(84% 68% at 50% 10%,#000,transparent 88%);
+}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit}
+code,pre{font-family:"JetBrains Mono","Fira Code",ui-monospace,SFMono-Regular,Menlo,monospace}
+::selection{background:var(--accent);color:var(--accent-ink)}
+:focus-visible{outline:2px solid var(--accent-strong);outline-offset:3px}
 
-    * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
-    body {
-      margin: 0;
-      color: var(--text);
-      background: var(--bg);
-      font: 400 16px/1.65 "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-      -webkit-font-smoothing: antialiased;
-      overflow-x: hidden;
-    }
+.container{width:min(1180px,calc(100% - 40px));margin-inline:auto}
+.kicker{display:inline-flex;align-items:center;gap:8px;color:var(--accent-strong);font-size:12px;line-height:16px;font-weight:650;letter-spacing:.05em;text-transform:uppercase}
+.kicker::before{content:"";width:7px;height:7px;border-radius:999px;background:currentColor;box-shadow:0 0 14px currentColor}
+.gradient-text{background:linear-gradient(100deg,#fff 8%,#bae6fd 44%,#7dd3fc 68%,#a5b4fc);-webkit-background-clip:text;background-clip:text;color:transparent}
 
-    body::before {
-      content: "";
-      position: fixed;
-      inset: 0;
-      z-index: -2;
-      pointer-events: none;
-      background:
-        radial-gradient(70% 55% at 50% -10%, rgba(56, 189, 248, 0.2), transparent 68%),
-        radial-gradient(45% 40% at 92% 14%, rgba(129, 140, 248, 0.18), transparent 70%),
-        radial-gradient(40% 35% at 8% 72%, rgba(168, 85, 247, 0.12), transparent 72%);
-    }
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;padding:0 18px;border:1px solid transparent;border-radius:12px;font-size:14px;font-weight:600;cursor:pointer;transition:transform .2s var(--curve),background-color .2s,border-color .2s,box-shadow .2s}
+.btn:hover{transform:translateY(-1px)}
+.btn-primary{background:linear-gradient(135deg,#38BDF8,#6366F1);color:#041220;box-shadow:0 14px 32px -14px rgba(56,189,248,.75)}
+.btn-primary:hover{box-shadow:0 16px 36px -12px rgba(56,189,248,.9)}
+.btn-secondary{border-color:var(--line);background:rgba(255,255,255,.045);color:var(--text)}
+.btn-secondary:hover{border-color:rgba(148,163,184,.36);background:rgba(255,255,255,.08)}
 
-    body::after {
-      content: "";
-      position: fixed;
-      inset: 0;
-      z-index: -1;
-      pointer-events: none;
-      opacity: 0.22;
-      background-image:
-        linear-gradient(rgba(148, 163, 184, 0.12) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(148, 163, 184, 0.12) 1px, transparent 1px);
-      background-size: 56px 56px;
-      mask-image: radial-gradient(85% 65% at 50% 8%, #000, transparent 90%);
-      -webkit-mask-image: radial-gradient(85% 65% at 50% 8%, #000, transparent 90%);
-    }
+/* Header */
+.site-header{position:relative;z-index:50;padding:14px 0 8px}
+.nav-bar{height:62px;display:flex;align-items:center;justify-content:space-between;gap:20px;padding:0 12px 0 18px;border:1px solid var(--line);border-radius:18px;background:rgba(11,19,40,.88);box-shadow:var(--shadow);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%)}
+.brand{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:700;letter-spacing:-.02em}
+.brand img{width:34px;height:34px;border-radius:9px}
+.nav-links{display:flex;align-items:center;gap:24px}
+.nav-link{position:relative;padding:7px 0;border:0;background:none;color:var(--muted);font-size:13px;font-weight:550;cursor:pointer;transition:color .2s}
+.nav-link:hover,.nav-link[aria-current="page"]{color:var(--text)}
+.nav-link[aria-current="page"]::after{content:"";position:absolute;left:0;right:0;bottom:0;height:2px;border-radius:2px;background:linear-gradient(90deg,var(--accent),var(--accent-2))}
+.nav-actions{display:flex;align-items:center;gap:8px}
+.nav-cta{min-height:36px;padding:0 14px;font-size:13px;border-radius:10px}
+.menu-toggle{display:none;width:40px;height:40px;border:0;border-radius:10px;background:transparent;cursor:pointer;place-items:center;position:relative}
+.menu-toggle span{position:absolute;width:18px;height:2px;background:var(--text);transition:transform .3s var(--curve),opacity .2s}
+.menu-toggle span:first-child{transform:translateY(-6px)}
+.menu-toggle span:last-child{transform:translateY(6px)}
+body.menu-open .menu-toggle span:first-child{transform:rotate(45deg)}
+body.menu-open .menu-toggle span:nth-child(2){opacity:0}
+body.menu-open .menu-toggle span:last-child{transform:rotate(-45deg)}
+.mobile-menu{position:fixed;inset:0;z-index:45;display:none;padding:104px 28px 32px;background:rgba(6,11,24,.97);backdrop-filter:blur(24px);opacity:0;visibility:hidden;transition:opacity .3s,visibility .3s}
+body.menu-open .mobile-menu{opacity:1;visibility:visible}
+.mobile-menu button{display:block;width:100%;padding:14px 0;border:0;background:none;color:var(--muted);text-align:left;font-size:24px;font-weight:600;cursor:pointer}
+.mobile-menu button[aria-current="page"]{color:var(--accent-strong)}
 
-    a { color: inherit; text-decoration: none; }
-    code, pre { font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace; }
+/* Deck & Slides */
+.deck{position:relative;min-height:0;overflow:hidden;isolation:isolate;outline:none}
+.slide{position:absolute;inset:0;padding:10px 0 18px;overflow-y:auto;overscroll-behavior:contain;opacity:0;visibility:hidden;transform:translateY(28px);pointer-events:none;transition:opacity .42s var(--curve),transform .55s var(--curve),visibility .42s;scrollbar-width:thin;scrollbar-color:var(--surface-4) transparent}
+.slide.is-before{transform:translateY(-28px)}
+.slide.is-active{opacity:1;visibility:visible;transform:none;pointer-events:auto}
+.slide-inner{width:min(1180px,calc(100% - 40px));min-height:100%;margin-inline:auto;display:flex;flex-direction:column;justify-content:center}
 
-    .container {
-      width: min(1160px, calc(100% - 40px));
-      margin-inline: auto;
-    }
+/* Slide 1: Hero */
+.hero-layout{display:grid;grid-template-columns:minmax(0,.92fr) minmax(460px,1.08fr);grid-template-areas:"copy visual" "stats stats";align-items:center;gap:26px 46px}
+.hero-copy{grid-area:copy}
+.hero-copy h1{margin:16px 0 0;font-size:clamp(36px,4.4vw,54px);line-height:1.08;font-weight:750;letter-spacing:-.045em}
+.hero-copy p{margin:16px 0 0;font-size:16px;line-height:1.72;color:var(--muted);max-width:520px}
+.hero-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:24px}
+.proof-line{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:18px;color:var(--muted);font-size:13px}
+.proof-line span{display:inline-flex;align-items:center;gap:6px}
+.proof-line span::before{content:"";width:6px;height:6px;border-radius:999px;background:var(--emerald)}
 
-    /* Header */
-    .site-header {
-      position: sticky;
-      top: 0;
-      z-index: 50;
-      padding: 14px 0;
-      background: linear-gradient(to bottom, rgba(7, 11, 20, 0.92), rgba(7, 11, 20, 0.65) 75%, transparent);
-    }
+/* Mockup Console Visual */
+.hero-visual{grid-area:visual}
+.console-frame{border:1px solid rgba(148,163,184,.22);border-radius:20px;background:linear-gradient(180deg,rgba(16,27,54,.92),rgba(9,15,32,.96));box-shadow:0 36px 90px -28px rgba(0,0,0,.95),0 0 0 1px rgba(56,189,248,.12);overflow:hidden}
+.frame-top{display:flex;align-items:center;justify-content:space-between;padding:11px 16px;border-bottom:1px solid var(--line);background:rgba(11,19,40,.9)}
+.dots{display:flex;gap:7px}
+.dots i{display:block;width:10px;height:10px;border-radius:999px;background:rgba(148,163,184,.35)}
+.dots i:first-child{background:#FB7185}.dots i:nth-child(2){background:#FBBF24}.dots i:last-child{background:#34D399}
+.frame-url{font-size:12px;color:var(--muted);background:rgba(6,11,24,.7);padding:3px 12px;border-radius:999px;border:1px solid var(--line)}
+.frame-badge{font-size:11px;font-weight:600;color:var(--emerald);background:rgba(52,211,153,.12);padding:2px 9px;border-radius:999px}
+.frame-body{padding:18px;display:grid;gap:14px}
+.mini-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.mini-kpi{padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:rgba(6,11,24,.55)}
+.mini-kpi span{display:block;font-size:11px;color:var(--muted)}
+.mini-kpi strong{display:block;margin-top:4px;font-size:20px;font-weight:700;letter-spacing:-.02em;color:var(--text)}
+.mini-kpi em{font-style:normal;font-size:11px;color:var(--emerald)}
+.pipeline-viz{padding:14px;border-radius:12px;border:1px solid var(--line);background:rgba(6,11,24,.55)}
+.pipeline-head{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--soft);margin-bottom:10px}
+.pipeline-nodes{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;position:relative}
+.p-node{padding:10px 8px;border-radius:10px;border:1px solid rgba(56,189,248,.22);background:rgba(22,36,71,.7);text-align:center}
+.p-node b{display:block;font-size:12px;color:var(--accent-strong)}
+.p-node small{display:block;margin-top:2px;font-size:11px;color:var(--muted)}
+.route-rows{display:grid;gap:8px}
+.r-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:rgba(16,27,54,.55);font-size:12px}
+.r-path{color:#E0F2FE;font-family:"JetBrains Mono",monospace;font-weight:600}
+.r-meta{display:flex;align-items:center;gap:6px}
+.pill{padding:2px 8px;border-radius:6px;font-size:11px;font-weight:600;background:rgba(56,189,248,.14);color:#7DD3FC}
+.pill-purple{background:rgba(129,140,248,.16);color:#C7D2FE}
+.pill-green{background:rgba(52,211,153,.14);color:#6EE7B7}
 
-    .nav-bar {
-      height: 62px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 20px;
-      padding: 0 14px 0 18px;
-      border: 1px solid var(--line);
-      border-radius: 18px;
-      background: rgba(13, 19, 36, 0.85);
-      box-shadow: var(--shadow);
-      backdrop-filter: blur(18px) saturate(140%);
-      -webkit-backdrop-filter: blur(18px) saturate(140%);
-    }
+.stat-strip{grid-area:stats;display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);border-radius:18px;background:rgba(11,19,40,.82);box-shadow:inset 0 1px 0 rgba(255,255,255,.04);overflow:hidden}
+.stat{padding:14px 20px;border-right:1px solid var(--line)}
+.stat:last-child{border-right:0}
+.stat strong{display:block;font-size:20px;line-height:24px;letter-spacing:-.025em}
+.stat span{display:block;margin-top:3px;font-size:12px;color:var(--muted)}
 
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-size: 16px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-    }
+/* Slide 2: Interactive Capabilities */
+.section-top{margin-bottom:22px}
+.section-top h2{margin:8px 0 0;font-size:clamp(26px,3.2vw,38px);line-height:1.15;letter-spacing:-.035em}
+.section-top p{margin:8px 0 0;font-size:15px;color:var(--muted);max-width:680px}
+.cap-grid{display:grid;grid-template-columns:minmax(280px,.85fr) minmax(0,1.15fr);gap:22px;align-items:stretch}
+.cap-tabs{display:grid;gap:10px}
+.cap-tab{text-align:left;padding:16px 18px;border:1px solid var(--line);border-radius:14px;background:rgba(11,19,40,.66);cursor:pointer;transition:border-color .2s,background-color .2s,transform .2s var(--curve)}
+.cap-tab:hover{border-color:rgba(148,163,184,.32);background:rgba(16,27,54,.85)}
+.cap-tab.is-selected{border-color:rgba(56,189,248,.55);background:linear-gradient(135deg,rgba(22,36,71,.95),rgba(11,19,40,.95));box-shadow:0 12px 30px -18px rgba(56,189,248,.5)}
+.cap-tab strong{display:block;font-size:15px;color:var(--text)}
+.cap-tab span{display:block;margin-top:4px;font-size:13px;color:var(--muted);line-height:1.5}
+.cap-stage{border:1px solid var(--line);border-radius:18px;background:rgba(10,16,34,.92);box-shadow:var(--shadow);padding:24px;display:flex;flex-direction:column;justify-content:space-between;gap:16px}
+.cap-panel{display:none}
+.cap-panel.is-selected{display:block}
+.cap-panel h3{margin:0 0 8px;font-size:22px;letter-spacing:-.02em}
+.cap-panel p{margin:0 0 16px;font-size:14px;color:var(--muted);line-height:1.7}
+.cap-code{margin:0;padding:16px;border-radius:12px;border:1px solid var(--line);background:rgba(6,11,24,.85);font-size:13px;line-height:1.6;color:#DBEAFE;overflow-x:auto}
+.tag-cloud{display:flex;flex-wrap:wrap;gap:7px;margin-top:14px}
 
-    .brand img {
-      width: 32px;
-      height: 32px;
-      border-radius: 9px;
-    }
+/* Slide 3: Architecture */
+.arch-split{display:grid;grid-template-columns:1.1fr .9fr;gap:20px;align-items:stretch}
+.arch-card{padding:22px;border:1px solid var(--line);border-radius:18px;background:rgba(11,19,40,.84);box-shadow:var(--shadow)}
+.arch-card h3{margin:0 0 12px;font-size:17px;color:var(--accent-strong)}
+.layer-stack{display:grid;gap:10px}
+.layer{padding:13px 15px;border-radius:12px;border:1px solid rgba(148,163,184,.16);background:rgba(16,27,54,.72)}
+.layer b{display:block;font-size:14px;color:var(--text)}
+.layer small{display:block;margin-top:3px;font-size:12px;color:var(--muted);line-height:1.55}
+.crate-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.crate{padding:11px 13px;border-radius:11px;border:1px solid var(--line);background:rgba(6,11,24,.6)}
+.crate code{font-size:12px;color:#7DD3FC;font-weight:600}
+.crate span{display:block;margin-top:3px;font-size:12px;color:var(--muted)}
 
-    .nav-links {
-      display: flex;
-      align-items: center;
-      gap: 24px;
-    }
+/* Slide 4: Quickstart & Download */
+.dl-tabs{display:inline-flex;gap:6px;padding:5px;border:1px solid var(--line);border-radius:12px;background:rgba(11,19,40,.8);margin-bottom:16px}
+.dl-tab{padding:7px 14px;border:0;border-radius:8px;background:transparent;color:var(--muted);font-size:13px;font-weight:600;cursor:pointer;transition:background-color .2s,color .2s}
+.dl-tab.is-selected{background:linear-gradient(135deg,rgba(56,189,248,.22),rgba(129,140,248,.22));color:var(--text)}
+.code-pair{display:grid;grid-template-columns:1.08fr .92fr;gap:16px}
+.code-box{border:1px solid var(--line);border-radius:16px;background:rgba(8,13,28,.94);overflow:hidden;box-shadow:var(--shadow)}
+.code-head{display:flex;align-items:center;justify-content:space-between;padding:11px 16px;border-bottom:1px solid var(--line);background:rgba(16,27,54,.75);font-size:12px;color:var(--soft);font-weight:600}
+.copy-btn{padding:4px 10px;border-radius:7px;border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--soft);font-size:12px;cursor:pointer}
+.copy-btn:hover{border-color:rgba(56,189,248,.45);color:var(--text)}
+.code-box pre{margin:0;padding:16px;font-size:12.8px;line-height:1.62;color:#DBEAFE;overflow-x:auto}
 
-    .nav-links a {
-      font-size: 14px;
-      color: var(--muted);
-      font-weight: 500;
-      transition: color 0.2s;
-    }
+/* Slide 5: Docs */
+.docs-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.doc-item{display:block;padding:15px 17px;border:1px solid var(--line);border-radius:13px;background:rgba(11,19,40,.75);transition:border-color .2s,transform .2s var(--curve),background-color .2s}
+.doc-item:hover{border-color:rgba(56,189,248,.45);background:rgba(16,27,54,.92);transform:translateY(-2px)}
+.doc-item strong{display:block;font-size:14px;color:var(--text)}
+.doc-item span{display:block;margin-top:4px;font-size:12px;color:var(--muted);line-height:1.5}
 
-    .nav-links a:hover { color: var(--text); }
+/* Footer Deck Controls */
+.deck-footer{position:relative;z-index:40;padding:10px 0 14px;border-top:1px solid rgba(148,163,184,.1);background:rgba(6,11,24,.88);backdrop-filter:blur(12px)}
+.deck-footer-inner{display:flex;align-items:center;justify-content:space-between;gap:16px;font-size:12px;color:var(--muted)}
+.pager-dots{display:flex;align-items:center;gap:8px}
+.pager-dot{width:8px;height:8px;padding:0;border:0;border-radius:999px;background:rgba(148,163,184,.3);cursor:pointer;transition:width .25s var(--curve),background-color .25s}
+.pager-dot[aria-current="true"]{width:26px;background:linear-gradient(90deg,var(--accent),var(--accent-2))}
+.pager-btns{display:flex;align-items:center;gap:6px}
+.pager-btn{height:30px;padding:0 11px;border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.03);color:var(--soft);font-size:12px;cursor:pointer}
+.pager-btn:hover:not(:disabled){border-color:rgba(56,189,248,.45);color:var(--text)}
+.pager-btn:disabled{opacity:.35;cursor:not-allowed}
 
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      min-height: 42px;
-      padding: 0 18px;
-      border-radius: 11px;
-      border: 1px solid transparent;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: transform 0.2s var(--curve), background-color 0.2s, border-color 0.2s;
-    }
-
-    .btn:hover { transform: translateY(-1px); }
-
-    .btn-primary {
-      background: linear-gradient(135deg, var(--accent), var(--accent-2));
-      color: var(--accent-ink);
-      box-shadow: 0 12px 30px -12px rgba(56, 189, 248, 0.65);
-    }
-
-    .btn-secondary {
-      border-color: var(--line);
-      background: rgba(255, 255, 255, 0.04);
-      color: var(--text);
-    }
-
-    .btn-secondary:hover {
-      border-color: rgba(148, 163, 184, 0.35);
-      background: rgba(255, 255, 255, 0.08);
-    }
-
-    .nav-cta { min-height: 36px; padding: 0 14px; font-size: 13px; }
-
-    /* Hero */
-    .hero {
-      padding: 72px 0 48px;
-    }
-
-    .kicker {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 5px 12px;
-      border-radius: 999px;
-      border: 1px solid rgba(56, 189, 248, 0.28);
-      background: rgba(56, 189, 248, 0.08);
-      color: #7dd3fc;
-      font-size: 12px;
-      font-weight: 600;
-      letter-spacing: 0.03em;
-    }
-
-    .kicker::before {
-      content: "";
-      width: 7px;
-      height: 7px;
-      border-radius: 999px;
-      background: var(--accent);
-      box-shadow: 0 0 12px var(--accent);
-    }
-
-    .hero h1 {
-      margin: 20px 0 0;
-      max-width: 820px;
-      font-size: clamp(36px, 5.2vw, 58px);
-      line-height: 1.08;
-      font-weight: 750;
-      letter-spacing: -0.04em;
-    }
-
-    .gradient-text {
-      background: linear-gradient(100deg, #ffffff 8%, #7dd3fc 46%, #a5b4fc 74%, #c084fc);
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
-    }
-
-    .hero-desc {
-      margin: 20px 0 0;
-      max-width: 700px;
-      font-size: 17px;
-      line-height: 1.75;
-      color: var(--muted);
-    }
-
-    .hero-actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-      margin-top: 28px;
-    }
-
-    .stat-strip {
-      margin-top: 44px;
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      border: 1px solid var(--line);
-      border-radius: var(--radius-md);
-      background: rgba(13, 19, 36, 0.78);
-      box-shadow: var(--shadow);
-      overflow: hidden;
-    }
-
-    .stat {
-      padding: 18px 22px;
-      border-right: 1px solid var(--line);
-    }
-
-    .stat:last-child { border-right: 0; }
-
-    .stat strong {
-      display: block;
-      font-size: 22px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      color: var(--text);
-    }
-
-    .stat span {
-      display: block;
-      margin-top: 4px;
-      font-size: 13px;
-      color: var(--muted);
-    }
-
-    /* Sections */
-    section {
-      padding: 56px 0;
-    }
-
-    .section-head {
-      max-width: 720px;
-      margin-bottom: 32px;
-    }
-
-    .section-head h2 {
-      margin: 10px 0 0;
-      font-size: clamp(26px, 3.2vw, 36px);
-      line-height: 1.18;
-      letter-spacing: -0.03em;
-    }
-
-    .section-head p {
-      margin: 12px 0 0;
-      color: var(--muted);
-      font-size: 15px;
-    }
-
-    .feature-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 18px;
-    }
-
-    .card {
-      padding: 24px;
-      border: 1px solid var(--line);
-      border-radius: var(--radius-md);
-      background: linear-gradient(180deg, rgba(18, 27, 51, 0.72), rgba(13, 19, 36, 0.85));
-      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-      transition: border-color 0.2s, transform 0.2s var(--curve);
-    }
-
-    .card:hover {
-      border-color: rgba(56, 189, 248, 0.35);
-      transform: translateY(-2px);
-    }
-
-    .card-tag {
-      display: inline-block;
-      padding: 3px 9px;
-      border-radius: 6px;
-      background: rgba(56, 189, 248, 0.1);
-      color: #7dd3fc;
-      font-size: 11px;
-      font-weight: 600;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-    }
-
-    .card h3 {
-      margin: 14px 0 8px;
-      font-size: 18px;
-      font-weight: 650;
-      letter-spacing: -0.015em;
-    }
-
-    .card p {
-      margin: 0;
-      font-size: 14px;
-      line-height: 1.7;
-      color: var(--muted);
-    }
-
-    /* Architecture Panel */
-    .arch-panel {
-      padding: 28px;
-      border: 1px solid var(--line);
-      border-radius: var(--radius-lg);
-      background: rgba(13, 19, 36, 0.88);
-      box-shadow: var(--shadow);
-    }
-
-    .arch-grid {
-      display: grid;
-      grid-template-columns: repeat(4, 1fr);
-      gap: 14px;
-      margin-top: 20px;
-    }
-
-    .arch-box {
-      padding: 16px;
-      border: 1px solid rgba(148, 163, 184, 0.18);
-      border-radius: 12px;
-      background: rgba(24, 35, 66, 0.55);
-    }
-
-    .arch-box h4 {
-      margin: 0 0 6px;
-      font-size: 14px;
-      color: #7dd3fc;
-    }
-
-    .arch-box p {
-      margin: 0;
-      font-size: 13px;
-      color: var(--muted);
-      line-height: 1.6;
-    }
-
-    /* Quickstart */
-    .code-grid {
-      display: grid;
-      grid-template-columns: 1.05fr 0.95fr;
-      gap: 18px;
-    }
-
-    .code-card {
-      border: 1px solid var(--line);
-      border-radius: var(--radius-md);
-      background: rgba(10, 15, 29, 0.92);
-      overflow: hidden;
-      box-shadow: var(--shadow);
-    }
-
-    .code-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 12px 16px;
-      border-bottom: 1px solid var(--line);
-      background: rgba(18, 27, 51, 0.7);
-      font-size: 12px;
-      color: var(--soft);
-      font-weight: 600;
-    }
-
-    .copy-btn {
-      padding: 4px 10px;
-      border-radius: 7px;
-      border: 1px solid var(--line);
-      background: rgba(255, 255, 255, 0.04);
-      color: var(--soft);
-      font-size: 12px;
-      cursor: pointer;
-    }
-
-    .copy-btn:hover {
-      border-color: rgba(56, 189, 248, 0.45);
-      color: var(--text);
-    }
-
-    pre {
-      margin: 0;
-      padding: 18px;
-      overflow-x: auto;
-      font-size: 13px;
-      line-height: 1.65;
-      color: #dbeafe;
-    }
-
-    /* Docs list */
-    .docs-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 14px;
-    }
-
-    .doc-link {
-      display: block;
-      padding: 18px 20px;
-      border: 1px solid var(--line);
-      border-radius: var(--radius-sm);
-      background: rgba(13, 19, 36, 0.72);
-      transition: border-color 0.2s, background-color 0.2s, transform 0.2s var(--curve);
-    }
-
-    .doc-link:hover {
-      border-color: rgba(56, 189, 248, 0.4);
-      background: rgba(18, 27, 51, 0.9);
-      transform: translateY(-1px);
-    }
-
-    .doc-link strong {
-      display: block;
-      font-size: 15px;
-      color: var(--text);
-    }
-
-    .doc-link span {
-      display: block;
-      margin-top: 5px;
-      font-size: 13px;
-      color: var(--muted);
-    }
-
-    /* Footer */
-    footer {
-      margin-top: 40px;
-      padding: 32px 0 48px;
-      border-top: 1px solid var(--line);
-      color: var(--muted);
-      font-size: 13px;
-    }
-
-    .footer-inner {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-    }
-
-    .footer-links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 20px;
-    }
-
-    .footer-links a:hover { color: var(--text); }
-
-    @media (max-width: 960px) {
-      .feature-grid, .docs-grid { grid-template-columns: repeat(2, 1fr); }
-      .stat-strip, .arch-grid { grid-template-columns: repeat(2, 1fr); }
-      .stat:nth-child(2) { border-right: 0; }
-      .stat:nth-child(1), .stat:nth-child(2) { border-bottom: 1px solid var(--line); }
-      .code-grid { grid-template-columns: 1fr; }
-    }
-
-    @media (max-width: 640px) {
-      .nav-links { display: none; }
-      .feature-grid, .docs-grid, .stat-strip, .arch-grid { grid-template-columns: 1fr; }
-      .stat { border-right: 0; border-bottom: 1px solid var(--line); }
-      .stat:last-child { border-bottom: 0; }
-      .hero { padding-top: 44px; }
-    }
-  </style>
+@media (max-width:980px){
+  html,body{height:auto;overflow:auto}
+  body{display:block}
+  .deck{overflow:visible}
+  .slide{position:static;opacity:1;visibility:visible;transform:none;pointer-events:auto;overflow:visible;padding:34px 0}
+  .hero-layout,.cap-grid,.arch-split,.code-pair{grid-template-columns:1fr;grid-template-areas:none}
+  .hero-copy,.hero-visual,.stat-strip{grid-area:auto}
+  .stat-strip{grid-template-columns:repeat(2,1fr)}
+  .stat:nth-child(2){border-right:0}
+  .stat:nth-child(1),.stat:nth-child(2){border-bottom:1px solid var(--line)}
+  .docs-grid{grid-template-columns:repeat(2,1fr)}
+  .pager-dots,.pager-btns{display:none}
+}
+@media (max-width:640px){
+  .nav-links,.nav-actions .btn-secondary{display:none}
+  .menu-toggle{display:grid}
+  .mobile-menu{display:block}
+  .stat-strip,.docs-grid,.mini-kpis,.pipeline-nodes,.crate-grid{grid-template-columns:1fr}
+  .stat{border-right:0;border-bottom:1px solid var(--line)}
+  .stat:last-child{border-bottom:0}
+}
+</style>
 </head>
 <body>
   <header class="site-header">
     <div class="container">
       <nav class="nav-bar" aria-label="主导航">
-        <a class="brand" href="#top">
+        <a class="brand" href="#hero" data-slide-target="0">
           <img src="galax.svg" alt="Galax Logo">
-          <span>Galax Gateway</span>
+          <span>Galax</span>
         </a>
         <div class="nav-links">
-          <a href="#features">核心能力</a>
-          <a href="#architecture">架构总览</a>
-          <a href="#quickstart">快速开始</a>
-          <a href="#docs">设计文档</a>
+          <button class="nav-link" type="button" data-slide-target="0" aria-current="page">概览</button>
+          <button class="nav-link" type="button" data-slide-target="1">核心能力</button>
+          <button class="nav-link" type="button" data-slide-target="2">架构分层</button>
+          <button class="nav-link" type="button" data-slide-target="3">下载与部署</button>
+          <button class="nav-link" type="button" data-slide-target="4">设计文档</button>
         </div>
-        <div style="display:flex;gap:8px;align-items:center">
+        <div class="nav-actions">
           <a class="btn btn-secondary nav-cta" href="https://github.com/mangerle/galax" target="_blank" rel="noopener">GitHub</a>
           <a class="btn btn-primary nav-cta" href="https://github.com/mangerle/galax/releases/latest" target="_blank" rel="noopener">下载发布版</a>
+          <button class="menu-toggle" type="button" aria-label="打开导航菜单" aria-expanded="false">
+            <span></span><span></span><span></span>
+          </button>
         </div>
       </nav>
     </div>
   </header>
 
-  <main id="top">
-    <section class="hero">
-      <div class="container">
-        <span class="kicker">Rust + Cloudflare Pingora 0.9 / Apache-2.0</span>
-        <h1>
-          面向云原生与 AI 时代的
-          <span class="gradient-text">高性能 API 网关与 MCP 网关</span>
-        </h1>
-        <p class="hero-desc">
-          Galax 基于 Rust 与 Pingora 异步引擎打造，通过 ArcSwap 零锁原子热更新消除多线程锁竞争。
-          开箱集成基数树路由、7 种负载均衡策略、多源服务发现、29 个内置插件、OpenAPI 自动转 MCP Tools 与嵌入式 Vue 3 可视化控制台。
-        </p>
-        <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/mangerle/galax/releases/latest" target="_blank" rel="noopener">下载 Linux amd64 / arm64</a>
-          <a class="btn btn-secondary" href="#quickstart">快速部署指南</a>
-          <a class="btn btn-secondary" href="https://github.com/mangerle/galax/blob/main/README.md" target="_blank" rel="noopener">阅读 README</a>
-        </div>
+  <div class="mobile-menu" id="mobile-menu" aria-hidden="true">
+    <button type="button" data-slide-target="0">概览</button>
+    <button type="button" data-slide-target="1">核心能力</button>
+    <button type="button" data-slide-target="2">架构分层</button>
+    <button type="button" data-slide-target="3">下载与部署</button>
+    <button type="button" data-slide-target="4">设计文档</button>
+  </div>
 
-        <div class="stat-strip">
-          <div class="stat">
-            <strong>29 个内置插件</strong>
-            <span>安全防护、流量治理、认证鉴权与协议转换</span>
+  <main class="deck" id="deck" tabindex="-1">
+    <!-- Slide 1: Hero -->
+    <section class="slide is-active" id="hero" aria-hidden="false">
+      <div class="slide-inner">
+        <div class="hero-layout">
+          <div class="hero-copy">
+            <span class="kicker">Rust 2024 · Pingora 0.9 · Apache-2.0</span>
+            <h1>
+              高性能微服务网关，
+              <span class="gradient-text">原生连接 AI MCP</span>
+            </h1>
+            <p>
+              Galax 基于 Rust 与 Cloudflare Pingora 异步引擎打造，采用 ArcSwap 零锁原子热更新。
+              单二进制集成基数树路由、7 种负载均衡、29 个内置插件、OpenAPI 自动转 MCP Tools 与嵌入式 Vue 3 控制台。
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="https://github.com/mangerle/galax/releases/latest" target="_blank" rel="noopener">下载 Linux amd64 / arm64</a>
+              <button class="btn btn-secondary" type="button" data-slide-target="3">三步快速启动</button>
+              <a class="btn btn-secondary" href="https://github.com/mangerle/galax" target="_blank" rel="noopener">查看源码</a>
+            </div>
+            <div class="proof-line">
+              <span>零锁 ArcSwap 热切换</span>
+              <span>单二进制内嵌控制台</span>
+              <span>File / MySQL / Nacos 配置源</span>
+            </div>
           </div>
-          <div class="stat">
-            <strong>7 种均衡算法</strong>
-            <span>WRR / LeastConn / P2C / 一致性哈希等</span>
+
+          <div class="hero-visual">
+            <div class="console-frame" aria-label="Galax 控制台与数据面运行视图示意">
+              <div class="frame-top">
+                <div class="dots"><i></i><i></i><i></i></div>
+                <div class="frame-url">console.galax.local:9001/dashboard</div>
+                <span class="frame-badge">READY · GEN #42</span>
+              </div>
+              <div class="frame-body">
+                <div class="mini-kpis">
+                  <div class="mini-kpi">
+                    <span>吞吐速率</span>
+                    <strong>48.6k <em>req/s</em></strong>
+                  </div>
+                  <div class="mini-kpi">
+                    <span>热更新切换</span>
+                    <strong>0 ms <em>无锁</em></strong>
+                  </div>
+                  <div class="mini-kpi">
+                    <span>内置插件</span>
+                    <strong>29 <em>compiled</em></strong>
+                  </div>
+                </div>
+                <div class="pipeline-viz">
+                  <div class="pipeline-head">
+                    <span>热路径执行流水线</span>
+                    <span style="color:#7DD3FC">Pingora ProxyHttp</span>
+                  </div>
+                  <div class="pipeline-nodes">
+                    <div class="p-node"><b>TLS / SNI</b><small>动态证书热载</small></div>
+                    <div class="p-node"><b>Radix Tree</b><small>多维断言匹配</small></div>
+                    <div class="p-node"><b>Plugins</b><small>7 阶段洋葱模型</small></div>
+                    <div class="p-node"><b>LB / MCP</b><small>无锁选点转发</small></div>
+                  </div>
+                </div>
+                <div class="route-rows">
+                  <div class="r-row">
+                    <span class="r-path">/api/orders/**</span>
+                    <div class="r-meta">
+                      <span class="pill">TrafficRouting</span>
+                      <span class="pill pill-green">lb:h2://order-svc</span>
+                    </div>
+                  </div>
+                  <div class="r-row">
+                    <span class="r-path">/mcp/petstore/*</span>
+                    <div class="r-meta">
+                      <span class="pill pill-purple">OpenAPI -&gt; Tools</span>
+                      <span class="pill pill-green">SSE / JSON-RPC</span>
+                    </div>
+                  </div>
+                  <div class="r-row">
+                    <span class="r-path">/ws/realtime/**</span>
+                    <div class="r-meta">
+                      <span class="pill">Jwt + RateLimit</span>
+                      <span class="pill pill-green">lb:wss://push-svc</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
-          <div class="stat">
-            <strong>零锁原子热更新</strong>
-            <span>ArcSwap 路由树与配置快照平滑切换</span>
-          </div>
-          <div class="stat">
-            <strong>amd64 + arm64</strong>
-            <span>原生双架构发布产物与 SHA256 校验清单</span>
+
+          <div class="stat-strip">
+            <div class="stat"><strong>29 个内置插件</strong><span>安全、限流、灰度泳道与报文转换</span></div>
+            <div class="stat"><strong>7 种负载均衡</strong><span>WRR / P2C / LeastConn / 一致性哈希</span></div>
+            <div class="stat"><strong>4 级细粒度超时</strong><span>路由 &gt; 服务 &gt; 全局热更新 &gt; 默认</span></div>
+            <div class="stat"><strong>amd64 + arm64</strong><span>原生双架构发布与 SHA256 校验</span></div>
           </div>
         </div>
       </div>
     </section>
 
-    <section id="features">
-      <div class="container">
-        <div class="section-head">
-          <span class="kicker">CAPABILITIES</span>
-          <h2>为高吞吐与可运维而生的核心能力</h2>
-          <p>数据面追求极致的零分配与无锁并发，控制面提供强一致的配置热更新与开箱即用的可视化管理体验。</p>
+    <!-- Slide 2: Interactive Capabilities -->
+    <section class="slide" id="features" aria-hidden="true">
+      <div class="slide-inner">
+        <div class="section-top">
+          <span class="kicker">CORE CAPABILITIES</span>
+          <h2>一套网关引擎，覆盖传统微服务与 AI Agent 接入</h2>
+          <p>点击左侧能力模块，查看对应的运行时机制与声明式配置形态。</p>
         </div>
 
-        <div class="feature-grid">
-          <article class="card">
-            <span class="card-tag">Routing</span>
-            <h3>基数树与多维断言路由</h3>
-            <p>Radix Tree 路径索引结合候选链与 order 优先级，支持 Path、Method、多值 Header、Query 与 Host 组合断言，内置 RFC 3986 路径规范化与前缀裁剪。</p>
-          </article>
-          <article class="card">
-            <span class="card-tag">Discovery &amp; LB</span>
-            <h3>多源发现与 7 种负载均衡</h3>
-            <p>统一 watch 流式服务发现，支持 Static、Nacos、Eureka、DNS 与 Composite 多源合并；预编译选择器与 AtomicU64 主动健康检查实现零锁选点。</p>
-          </article>
-          <article class="card">
-            <span class="card-tag">Plugins</span>
-            <h3>29 个编译期自动汇聚插件</h3>
-            <p>覆盖 Jwt / ApiKey / BasicAuth / ApiSignature、RateLimit / ConcurrencyLimit / AdaptiveConcurrency、TrafficRouting 全链路染色泳道、WafLite、ResponseCache 与 GrpcGovernance。</p>
-          </article>
-          <article class="card">
-            <span class="card-tag">AI Native</span>
-            <h3>原生 MCP 网关</h3>
-            <p>自动解析 Swagger 2.0 与 OpenAPI 3.0 规范并暴露为标准 MCP Tools，支持本地、远程与内联三种来源、定时刷新与 DNS Rebinding 防护。</p>
-          </article>
-          <article class="card">
-            <span class="card-tag">Console</span>
-            <h3>嵌入式可视化控制台</h3>
-            <p>内置 Vue 3 + Ant Design Vue 管理端，单二进制零依赖运行；支持 JWT 鉴权、RBAC 角色隔离、严格 REST 语义、全量 29 个插件表单与实时监控曲线。</p>
-          </article>
-          <article class="card">
-            <span class="card-tag">Security &amp; Ops</span>
-            <h3>端到端 TLS 与可观测性</h3>
-            <p>支持下游 SNI 动态证书热加载、HTTP/2 与 WebSocket 透传、四级细粒度超时控制，以及独立管理端口健康检查与 Prometheus 指标暴露。</p>
-          </article>
+        <div class="cap-grid">
+          <div class="cap-tabs" role="tablist" aria-label="核心能力切换">
+            <button class="cap-tab is-selected" type="button" role="tab" aria-selected="true" data-cap="routing">
+              <strong>基数树路由与多维断言</strong>
+              <span>Path / Method / 多值 Header / Query / Host 组合匹配与 RFC 3986 规范化</span>
+            </button>
+            <button class="cap-tab" type="button" role="tab" aria-selected="false" data-cap="lb">
+              <strong>多源发现与 7 种负载均衡</strong>
+              <span>Static / Nacos / Eureka / DNS watch 流式发现与 AtomicU64 健康状态机</span>
+            </button>
+            <button class="cap-tab" type="button" role="tab" aria-selected="false" data-cap="plugins">
+              <strong>29 个编译期自动汇聚插件</strong>
+              <span>全链路 TrafficRouting 泳道染色、WafLite、ResponseCache 与 GrpcGovernance</span>
+            </button>
+            <button class="cap-tab" type="button" role="tab" aria-selected="false" data-cap="mcp">
+              <strong>原生 MCP 网关与嵌入式控制台</strong>
+              <span>Swagger / OpenAPI 自动暴露为 MCP Tools，内置 Vue 3 可视化管理端</span>
+            </button>
+          </div>
+
+          <div class="cap-stage">
+            <div class="cap-panel is-selected" data-cap-panel="routing">
+              <h3>零分配基数树 + 候选链断言匹配</h3>
+              <p>前缀索引与 order 优先级候选链分离，请求热路径按需零分配遍历多值 Header 与 Query 参数，支持 strip_prefix / strip_index 路径裁剪及 HTTP/2、gRPC、WebSocket 全协议透传。</p>
+              <pre class="cap-code">routes:
+  - id: "orders-v2"
+    order: -10
+    uri: "lb:h2://order-service"
+    strip_prefix: 1
+    timeout: { connect: 3, read: 30 }
+    predicates:
+      path: ["/api/orders/**"]
+      method: ["GET", "POST"]
+      header:
+        X-Region: { match: "prefix", value: "cn-" }</pre>
+            </div>
+
+            <div class="cap-panel" data-cap-panel="lb">
+              <h3>无锁预编译选择器与实时实例健康感知</h3>
+              <p>DiscoveryClient 通过 tokio::sync::watch 推送快照，Composite 多源合并保持确定优先级；ServiceLoadBalancer 预编译 CompiledBackendSet，结合 AtomicU64 位打包健康检查与离群摘除，实现微秒级无锁选点。</p>
+              <pre class="cap-code">services:
+  order-service:
+    lb_policy: "power_of_two_choices"
+    protocol: "h2"
+    tls: true
+    health_check:
+      type: "http"
+      path: "/healthz"
+      interval_secs: 5
+      consecutive_failure: 3</pre>
+            </div>
+
+            <div class="cap-panel" data-cap-panel="plugins">
+              <h3>7 阶段洋葱模型与编译期插件注册表</h3>
+              <p>所有 29 个内置插件通过 inventory 自动注册，支持全局与路由级组合挂载。保存前经 validate_plugin 预检阻断非法配置，热更新自动派生新代际隔离在途请求。</p>
+              <div class="tag-cloud">
+                <span class="pill">Jwt</span><span class="pill">ApiKey</span><span class="pill">BasicAuth</span><span class="pill">ApiSignature</span>
+                <span class="pill pill-purple">TrafficRouting</span><span class="pill pill-purple">CanarySplit</span><span class="pill pill-purple">TrafficMirror</span>
+                <span class="pill pill-green">RateLimit</span><span class="pill pill-green">ConcurrencyLimit</span><span class="pill pill-green">AdaptiveConcurrency</span>
+                <span class="pill">CircuitBreaker</span><span class="pill">WafLite</span><span class="pill">ResponseCache</span><span class="pill">GrpcGovernance</span>
+                <span class="pill pill-purple">Header</span><span class="pill pill-purple">RequestTransform</span><span class="pill pill-purple">ResponseTransform</span>
+                <span class="pill pill-green">Compression</span><span class="pill pill-green">BodySizeLimit</span><span class="pill pill-green">TimeBasedAccess</span>
+              </div>
+            </div>
+
+            <div class="cap-panel" data-cap-panel="mcp">
+              <h3>OpenAPI 自动生成 MCP Tools + 单二进制控制台</h3>
+              <p>支持 Local（限管理员）、Remote（带定时刷新与 DNS Rebinding 防护）与 Inline 三种 OpenAPI 来源，按白黑名单动态裁剪工具集。嵌入式 Vue 3 控制台提供全资源严格 REST 管理与实时监控曲线。</p>
+              <pre class="cap-code">mcp_services:
+  - id: "petstore"
+    enabled: true
+    upstream: "petstore-backend"
+    openapi:
+      source:
+        type: "remote"
+        url: "https://api.example.com/openapi.json"
+        refresh_interval: 300
+      include: ["getOrder*", "listPets"]</pre>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
-    <section id="architecture">
-      <div class="container">
-        <div class="section-head">
+    <!-- Slide 3: Architecture -->
+    <section class="slide" id="architecture" aria-hidden="true">
+      <div class="slide-inner">
+        <div class="section-top">
           <span class="kicker">ARCHITECTURE</span>
-          <h2>清晰的数据面与控制面分层</h2>
-          <p>10 个职责清晰的 Rust Workspace Crate 协同工作，配置变更经原子快照无锁切换至数据面。</p>
+          <h2>数据面极致无锁，控制面强一致演进</h2>
+          <p>10 个职责清晰的 Rust Workspace Crate 协同工作，全部状态变更经编译校验后通过 ArcSwap 原子切换。</p>
         </div>
 
-        <div class="arch-panel">
-          <div style="font-size:14px;color:var(--soft);font-weight:600">
-            请求主链路：Downstream HTTP/HTTPS/WS/gRPC -&gt; Pingora Proxy -&gt; Radix Router -&gt; Compiled Plugin Pipeline -&gt; ServiceLoadBalancer -&gt; Upstream
+        <div class="arch-split">
+          <div class="arch-card">
+            <h3>分层运行视图</h3>
+            <div class="layer-stack">
+              <div class="layer">
+                <b>1. 入口与传输层（HTTP / HTTPS SNI / H2 / WS）</b>
+                <small>Pingora 监听双栈流量，TlsAcceptCallbacks 按域名动态热加载证书，管理端口与数据面物理隔离。</small>
+              </div>
+              <div class="layer">
+                <b>2. 不可变代际快照（ArcSwap&lt;GatewayGeneration&gt;）</b>
+                <small>路由树、已编译插件链与服务策略绑定在同一代际，读路径零互斥锁，热重载失败自动保留旧快照。</small>
+              </div>
+              <div class="layer">
+                <b>3. 控制面后台协同（ControlPlaneService）</b>
+                <small>统一驱动 CachedConfigStore（File / MySQL 单表快照 / Nacos）、动态兜底路由、健康检查与 MCP 刷新。</small>
+              </div>
+              <div class="layer">
+                <b>4. 嵌入式控制台（galax-console-server + Vue 3）</b>
+                <small>统一 8 个应用服务层、JWT 撤销与 RBAC 隔离、跨资源引用校验、异步指标采集与 ETag/304 静态托管。</small>
+              </div>
+            </div>
           </div>
-          <div class="arch-grid">
-            <div class="arch-box">
-              <h4>数据面核心 (galax-core / router / lb)</h4>
-              <p>基于 Pingora ProxyHttp，采用 ArcSwap&lt;GatewayGeneration&gt; 托管路由表、编译后插件链与负载均衡视图。</p>
-            </div>
-            <div class="arch-box">
-              <h4>插件与 MCP (galax-plugin / mcp)</h4>
-              <p>7 阶段洋葱模型插件流水线与独立 MCP 会话调度，按需激活冷路径上下文，不拖累普通代理吞吐。</p>
-            </div>
-            <div class="arch-box">
-              <h4>配置与发现 (galax-config / discovery)</h4>
-              <p>支持 File / MySQL 单表版本快照 / Nacos 三种配置后端，配合 CachedConfigStore 统一分发增量变更。</p>
-            </div>
-            <div class="arch-box">
-              <h4>控制台管理端 (galax-console)</h4>
-              <p>Axum 后端应用服务层 + 嵌入式前端，提供 ETag/304 协商缓存、异步指标采集与全资源引用完整性保护。</p>
+
+          <div class="arch-card">
+            <h3>Workspace 模块矩阵（10 Crates）</h3>
+            <div class="crate-grid">
+              <div class="crate"><code>galax</code><span>启动引导、日志与可观测端口</span></div>
+              <div class="crate"><code>galax-core</code><span>代理引擎、快照编译与控制面</span></div>
+              <div class="crate"><code>galax-router</code><span>基数树索引与多维断言匹配</span></div>
+              <div class="crate"><code>galax-lb</code><span>7 种均衡器与原子健康检查</span></div>
+              <div class="crate"><code>galax-discovery</code><span>Static / Nacos / Eureka / DNS</span></div>
+              <div class="crate"><code>galax-plugin</code><span>插件 SPI 与 29 个内置过滤器</span></div>
+              <div class="crate"><code>galax-mcp</code><span>OpenAPI 解析与 MCP 会话</span></div>
+              <div class="crate"><code>galax-config</code><span>File / MySQL / Nacos 权威缓存</span></div>
+              <div class="crate"><code>galax-model</code><span>共享领域模型与配置校验</span></div>
+              <div class="crate"><code>galax-console-server</code><span>Axum 管理 API 与嵌入式前端</span></div>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <section id="quickstart">
-      <div class="container">
-        <div class="section-head">
-          <span class="kicker">QUICKSTART</span>
-          <h2>三步完成下载与启动</h2>
-          <p>发布包已内置编译期嵌入的控制台前端，下载解压并准备配置文件即可运行。</p>
+    <!-- Slide 4: Quickstart & Download -->
+    <section class="slide" id="quickstart" aria-hidden="true">
+      <div class="slide-inner">
+        <div class="section-top">
+          <span class="kicker">DEPLOY IN MINUTES</span>
+          <h2>双架构原生发布，开箱即用</h2>
+          <p>每个版本标签由 GitHub Actions 原生编译 Linux amd64 与 arm64 归档，内置控制台前端与 SHA256 校验清单。</p>
         </div>
 
-        <div class="code-grid">
-          <div class="code-card">
-            <div class="code-bar">
-              <span>下载双架构发布包 (Linux amd64 / arm64)</span>
-              <button class="copy-btn" type="button" data-copy="cmd-download">复制</button>
-            </div>
-            <pre id="cmd-download"># 1. 按宿主机架构选择 amd64 或 arm64（示例以 v0.7.0 为例）
-ARCH=amd64 # ARM64 服务器改为 arm64
-TAG=v0.7.0
+        <div class="dl-tabs" role="tablist" aria-label="安装方式">
+          <button class="dl-tab is-selected" type="button" data-dl="amd64">Linux amd64</button>
+          <button class="dl-tab" type="button" data-dl="arm64">Linux arm64</button>
+          <button class="dl-tab" type="button" data-dl="source">从源码构建</button>
+        </div>
 
-curl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-${ARCH}.tar.gz"
+        <div class="code-pair">
+          <div class="code-box">
+            <div class="code-head">
+              <span id="dl-title">Linux x86_64 (amd64) 预编译发布包</span>
+              <button class="copy-btn" type="button" data-copy="dl-cmd">复制命令</button>
+            </div>
+            <pre id="dl-cmd">TAG=v0.7.0
+curl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-amd64.tar.gz"
 curl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"
 
-# 2. 校验完整性并解压
 sha256sum -c --ignore-missing SHA256SUMS.txt
-tar -xzf "galax-${TAG}-linux-${ARCH}.tar.gz"
-cd "galax-${TAG}-linux-${ARCH}"
+tar -xzf "galax-${TAG}-linux-amd64.tar.gz"
+cd "galax-${TAG}-linux-amd64"
 
-# 3. 指定配置文件启动（控制台默认监听 9001）
 ./galax -c ./gateway.yaml</pre>
           </div>
 
-          <div class="code-card">
-            <div class="code-bar">
+          <div class="code-box">
+            <div class="code-head">
               <span>最小启动配置 gateway.yaml</span>
-              <button class="copy-btn" type="button" data-copy="cmd-config">复制</button>
+              <button class="copy-btn" type="button" data-copy="cfg-cmd">复制配置</button>
             </div>
-            <pre id="cmd-config">http:
+            <pre id="cfg-cmd">http:
   enabled: true
   port: 8000
 
@@ -680,8 +546,7 @@ observability:
 console:
   enabled: true
   port: 9001
-  # 请使用 openssl rand -base64 32 生成随机密钥
-  jwt_secret: "&lt;BASE64_32BYTE_SECRET&gt;"
+  jwt_secret: "&lt;openssl rand -base64 32&gt;"
 
 dynamic_config:
   type: "File"
@@ -691,80 +556,246 @@ dynamic_config:
       </div>
     </section>
 
-    <section id="docs">
-      <div class="container">
-        <div class="section-head">
+    <!-- Slide 5: Documentation -->
+    <section class="slide" id="docs" aria-hidden="true">
+      <div class="slide-inner">
+        <div class="section-top">
           <span class="kicker">DOCUMENTATION</span>
-          <h2>完整架构与专题设计文档</h2>
-          <p>所有设计文档与当前实现持续保持同步，覆盖网关核心链路与管理端工程实践。</p>
+          <h2>13 份全中文深度设计文档，与代码持续同步</h2>
+          <p>覆盖网关核心链路、插件手册、配置中心、控制台安全与运维可观测性。</p>
         </div>
 
         <div class="docs-grid">
-          <a class="doc-link" href="https://github.com/mangerle/galax/blob/main/docs/architecture_design.md" target="_blank" rel="noopener">
-            <strong>整体架构设计</strong>
-            <span>10 个 Crate 职责分工、运行快照与请求生命周期</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/architecture_design.md" target="_blank" rel="noopener">
+            <strong>整体架构设计</strong><span>10 Crate 职责、代际快照与请求生命周期</span>
           </a>
-          <a class="doc-link" href="https://github.com/mangerle/galax/blob/main/docs/router_design.md" target="_blank" rel="noopener">
-            <strong>路由与断言引擎</strong>
-            <span>Radix Tree、候选链、多值 Header 与路径规范化</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/router_design.md" target="_blank" rel="noopener">
+            <strong>路由与断言引擎</strong><span>Radix Tree、候选链、多值 Header 与规范化</span>
           </a>
-          <a class="doc-link" href="https://github.com/mangerle/galax/blob/main/docs/lb_design.md" target="_blank" rel="noopener">
-            <strong>负载均衡与健康检查</strong>
-            <span>CompiledBackendSet、AtomicU64 状态机与 7 种策略</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/lb_design.md" target="_blank" rel="noopener">
+            <strong>负载均衡与健康检查</strong><span>CompiledBackendSet、AtomicU64 与 7 种策略</span>
           </a>
-          <a class="doc-link" href="https://github.com/mangerle/galax/blob/main/docs/discovery_design.md" target="_blank" rel="noopener">
-            <strong>多源服务发现</strong>
-            <span>Static / Nacos / Eureka / DNS 与 watch 快照流</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/discovery_design.md" target="_blank" rel="noopener">
+            <strong>多源服务发现</strong><span>Static / Nacos / Eureka / DNS 与 watch 流</span>
           </a>
-          <a class="doc-link" href="https://github.com/mangerle/galax/blob/main/docs/plugin_design.md" target="_blank" rel="noopener">
-            <strong>插件架构与使用手册</strong>
-            <span>7 阶段洋葱模型与 29 个内置插件配置说明</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/plugin_usage.md" target="_blank" rel="noopener">
+            <strong>29 个内置插件手册</strong><span>参数契约、执行阶段与完整 YAML 示例</span>
           </a>
-          <a class="doc-link" href="https://github.com/mangerle/galax/blob/main/docs/mcp_design.md" target="_blank" rel="noopener">
-            <strong>MCP 网关设计</strong>
-            <span>OpenAPI 自动转 Tools、远程刷新与安全边界</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/mcp_design.md" target="_blank" rel="noopener">
+            <strong>MCP 网关设计</strong><span>OpenAPI 自动转 Tools、远程刷新与安全边界</span>
           </a>
-          <a class="doc-link" href="https://github.com/mangerle/galax/blob/main/docs/config_store_design.md" target="_blank" rel="noopener">
-            <strong>配置中心与持久化</strong>
-            <span>File / MySQL 单表快照 / Nacos 与原子变更广播</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/config_store_design.md" target="_blank" rel="noopener">
+            <strong>配置中心与持久化</strong><span>File / MySQL 单表快照 / Nacos 与原子通知</span>
           </a>
-          <a class="doc-link" href="https://github.com/mangerle/galax/blob/main/docs/console_auth_design.md" target="_blank" rel="noopener">
-            <strong>控制台认证与管理端</strong>
-            <span>JWT 撤销、RBAC 边界、严格 REST 与应用服务层</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/console_auth_design.md" target="_blank" rel="noopener">
+            <strong>控制台认证与管理端</strong><span>JWT 撤销、RBAC 权限表与严格 REST 语义</span>
           </a>
-          <a class="doc-link" href="https://github.com/mangerle/galax/blob/main/docs/observability_design.md" target="_blank" rel="noopener">
-            <strong>可观测性、超时与 TLS</strong>
-            <span>实例级 Prometheus 指标、四级超时与动态 SNI</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/observability_design.md" target="_blank" rel="noopener">
+            <strong>可观测性、超时与 TLS</strong><span>Prometheus 指标、四级超时与动态 SNI 证书</span>
           </a>
         </div>
       </div>
     </section>
   </main>
 
-  <footer>
-    <div class="container footer-inner">
-      <div>Galax API Gateway · Apache-2.0 License · Built with Rust &amp; Pingora</div>
-      <div class="footer-links">
-        <a href="https://github.com/mangerle/galax" target="_blank" rel="noopener">源码仓库</a>
-        <a href="https://github.com/mangerle/galax/releases" target="_blank" rel="noopener">版本发布</a>
-        <a href="https://github.com/mangerle/galax/issues" target="_blank" rel="noopener">问题反馈</a>
+  <footer class="deck-footer">
+    <div class="container deck-footer-inner">
+      <div>Galax API Gateway · Apache-2.0 · <a href="https://github.com/mangerle/galax/releases" target="_blank" rel="noopener" style="color:var(--soft)">Releases</a> · <a href="https://github.com/mangerle/galax/issues" target="_blank" rel="noopener" style="color:var(--soft)">Issues</a></div>
+      <div class="pager-dots" role="tablist" aria-label="页面进度">
+        <button class="pager-dot" type="button" data-slide-target="0" aria-label="第 1 页：概览" aria-current="true"></button>
+        <button class="pager-dot" type="button" data-slide-target="1" aria-label="第 2 页：核心能力"></button>
+        <button class="pager-dot" type="button" data-slide-target="2" aria-label="第 3 页：架构分层"></button>
+        <button class="pager-dot" type="button" data-slide-target="3" aria-label="第 4 页：下载与部署"></button>
+        <button class="pager-dot" type="button" data-slide-target="4" aria-label="第 5 页：设计文档"></button>
+      </div>
+      <div class="pager-btns">
+        <button class="pager-btn" id="prev-btn" type="button" disabled>上一页</button>
+        <button class="pager-btn" id="next-btn" type="button">下一页</button>
       </div>
     </div>
   </footer>
 
-  <script>
-    document.querySelectorAll('.copy-btn').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var targetId = btn.getAttribute('data-copy');
-        var el = targetId ? document.getElementById(targetId) : null;
-        if (!el || !navigator.clipboard) return;
-        navigator.clipboard.writeText(el.textContent || '').then(function () {
-          var origin = btn.textContent;
-          btn.textContent = '已复制';
-          setTimeout(function () { btn.textContent = origin; }, 1600);
-        });
+<script>
+(function () {
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  var navLinks = Array.prototype.slice.call(document.querySelectorAll('.nav-link'));
+  var dots = Array.prototype.slice.call(document.querySelectorAll('.pager-dot'));
+  var mobileButtons = Array.prototype.slice.call(document.querySelectorAll('#mobile-menu button'));
+  var prevBtn = document.getElementById('prev-btn');
+  var nextBtn = document.getElementById('next-btn');
+  var deck = document.getElementById('deck');
+  var menuToggle = document.querySelector('.menu-toggle');
+  var mobileMenu = document.getElementById('mobile-menu');
+  var current = 0;
+  var wheelLocked = false;
+  var wheelTotal = 0;
+  var wheelIdleTimer = 0;
+
+  function isDesktopDeck() {
+    return window.innerWidth > 980;
+  }
+
+  function closeMenu() {
+    document.body.classList.remove('menu-open');
+    if (menuToggle) menuToggle.setAttribute('aria-expanded', 'false');
+    if (mobileMenu) mobileMenu.setAttribute('aria-hidden', 'true');
+  }
+
+  function updateNav() {
+    navLinks.forEach(function (btn, idx) {
+      if (idx === current) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
+    });
+    dots.forEach(function (dot, idx) {
+      if (idx === current) dot.setAttribute('aria-current', 'true');
+      else dot.removeAttribute('aria-current');
+    });
+    mobileButtons.forEach(function (btn, idx) {
+      if (idx === current) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
+    });
+    if (prevBtn) prevBtn.disabled = current === 0;
+    if (nextBtn) nextBtn.disabled = current === slides.length - 1;
+  }
+
+  function goTo(index) {
+    var next = Math.max(0, Math.min(slides.length - 1, index));
+    closeMenu();
+    if (!isDesktopDeck()) {
+      slides[next].scrollIntoView({ behavior: 'smooth' });
+      current = next;
+      updateNav();
+      return;
+    }
+    if (next === current) return;
+    slides.forEach(function (slide, idx) {
+      slide.classList.toggle('is-active', idx === next);
+      slide.classList.toggle('is-before', idx < next);
+      slide.setAttribute('aria-hidden', idx === next ? 'false' : 'true');
+      if (idx === next) slide.scrollTop = 0;
+    });
+    current = next;
+    updateNav();
+    if (history.replaceState) {
+      history.replaceState(null, '', '#' + slides[current].id);
+    }
+  }
+
+  document.querySelectorAll('[data-slide-target]').forEach(function (el) {
+    el.addEventListener('click', function (e) {
+      var target = Number(el.getAttribute('data-slide-target'));
+      if (!Number.isNaN(target)) {
+        e.preventDefault();
+        goTo(target);
+      }
+    });
+  });
+
+  if (prevBtn) prevBtn.addEventListener('click', function () { goTo(current - 1); });
+  if (nextBtn) nextBtn.addEventListener('click', function () { goTo(current + 1); });
+
+  if (menuToggle) {
+    menuToggle.addEventListener('click', function () {
+      var open = document.body.classList.toggle('menu-open');
+      menuToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (mobileMenu) mobileMenu.setAttribute('aria-hidden', open ? 'false' : 'true');
+    });
+  }
+
+  deck.addEventListener('wheel', function (event) {
+    if (!isDesktopDeck()) return;
+    if (wheelLocked) { event.preventDefault(); return; }
+    var activeSlide = slides[current];
+    if (activeSlide.scrollHeight > activeSlide.clientHeight + 2) {
+      if (event.deltaY > 0 && activeSlide.scrollTop + activeSlide.clientHeight < activeSlide.scrollHeight - 2) return;
+      if (event.deltaY < 0 && activeSlide.scrollTop > 2) return;
+    }
+    event.preventDefault();
+    wheelTotal += event.deltaY;
+    window.clearTimeout(wheelIdleTimer);
+    wheelIdleTimer = window.setTimeout(function () { wheelTotal = 0; }, 160);
+    if (Math.abs(wheelTotal) < 42) return;
+    goTo(current + (wheelTotal > 0 ? 1 : -1));
+    wheelTotal = 0;
+    wheelLocked = true;
+    window.setTimeout(function () { wheelLocked = false; }, 260);
+  }, { passive: false });
+
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && document.body.classList.contains('menu-open')) { closeMenu(); return; }
+    if (!isDesktopDeck() || document.body.classList.contains('menu-open')) return;
+    if (event.target && event.target.closest && event.target.closest('a,button,input,textarea,select')) return;
+    if (event.key === 'ArrowDown' || event.key === 'PageDown') { event.preventDefault(); goTo(current + 1); }
+    else if (event.key === 'ArrowUp' || event.key === 'PageUp') { event.preventDefault(); goTo(current - 1); }
+    else if (event.key === 'Home') { event.preventDefault(); goTo(0); }
+    else if (event.key === 'End') { event.preventDefault(); goTo(slides.length - 1); }
+  });
+
+  // 能力页签切换
+  var capTabs = Array.prototype.slice.call(document.querySelectorAll('.cap-tab'));
+  var capPanels = Array.prototype.slice.call(document.querySelectorAll('.cap-panel'));
+  capTabs.forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      var key = tab.getAttribute('data-cap');
+      capTabs.forEach(function (t) {
+        var active = t === tab;
+        t.classList.toggle('is-selected', active);
+        t.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      capPanels.forEach(function (p) {
+        p.classList.toggle('is-selected', p.getAttribute('data-cap-panel') === key);
       });
     });
-  </script>
+  });
+
+  // 下载架构切换
+  var dlPresets = {
+    amd64: {
+      title: 'Linux x86_64 (amd64) 预编译发布包',
+      cmd: 'TAG=v0.7.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-amd64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-amd64.tar.gz"\ncd "galax-${TAG}-linux-amd64"\n\n./galax -c ./gateway.yaml'
+    },
+    arm64: {
+      title: 'Linux aarch64 (arm64) 预编译发布包',
+      cmd: 'TAG=v0.7.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-arm64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-arm64.tar.gz"\ncd "galax-${TAG}-linux-arm64"\n\n./galax -c ./gateway.yaml'
+    },
+    source: {
+      title: '从源码编译（Rust 2024 + Node.js 22+）',
+      cmd: 'git clone https://github.com/mangerle/galax.git\ncd galax\n\n# 1. 构建并测试控制台前端\n(cd galax-console/frontend && npm ci && npm test && npm run build)\n\n# 2. 编译并启动网关（默认嵌入前端）\ncargo run --release --package galax -- -c ./gateway.yaml'
+    }
+  };
+  var dlTabs = Array.prototype.slice.call(document.querySelectorAll('.dl-tab'));
+  var dlTitle = document.getElementById('dl-title');
+  var dlCmd = document.getElementById('dl-cmd');
+  dlTabs.forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      var key = tab.getAttribute('data-dl');
+      var preset = dlPresets[key];
+      if (!preset) return;
+      dlTabs.forEach(function (t) { t.classList.toggle('is-selected', t === tab); });
+      if (dlTitle) dlTitle.textContent = preset.title;
+      if (dlCmd) dlCmd.textContent = preset.cmd;
+    });
+  });
+
+  // 一键复制
+  document.querySelectorAll('.copy-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var id = btn.getAttribute('data-copy');
+      var el = id ? document.getElementById(id) : null;
+      if (!el || !navigator.clipboard) return;
+      navigator.clipboard.writeText(el.textContent || '').then(function () {
+        var old = btn.textContent;
+        btn.textContent = '已复制';
+        setTimeout(function () { btn.textContent = old; }, 1500);
+      });
+    });
+  });
+
+  // 初始 Hash 跳转
+  var hashIdx = slides.findIndex(function (s) { return '#' + s.id === window.location.hash; });
+  if (hashIdx > 0 && isDesktopDeck()) goTo(hashIdx);
+  else updateNav();
+})();
+</script>
 </body>
 </html>
