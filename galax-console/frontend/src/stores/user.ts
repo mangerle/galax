@@ -1,20 +1,22 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
+import type { UserInfo } from '../types/console';
+
+const DEFAULT_USER: UserInfo = {
+  username: '',
+  displayName: '',
+  avatarUrl: '',
+  type: '',
+  gatewayProtocol: 'http',
+  gatewayPort: 8000,
+};
 
 export const useUserStore = defineStore('user', () => {
-  const currentUser = ref({
-    username: '',
-    displayName: '',
-    avatarUrl: '',
-    type: '',
-    // 网关数据面监听协议/端口(供 MCP 接入地址等外部端点拼接)
-    gatewayProtocol: 'http',
-    gatewayPort: 8000,
-  });
+  const currentUser = ref<UserInfo>({ ...DEFAULT_USER });
   // 当前用户信息是否已从后端加载(刷新后由路由守卫恢复,避免 isAdmin 误判)
   const initialized = ref(false);
 
-  const updateCurrentUser = (user: any) => {
+  const updateCurrentUser = (user: Partial<UserInfo>) => {
     currentUser.value = {
       username: user.username || '',
       displayName: user.displayName || user.username || '',
@@ -25,16 +27,9 @@ export const useUserStore = defineStore('user', () => {
     };
   };
 
-  /// 重置为未登录态(登出或 token 失效时调用)。
+  /** 重置为未登录态(登出或 token 失效时调用)。 */
   const reset = () => {
-    currentUser.value = {
-      username: '',
-      displayName: '',
-      avatarUrl: '',
-      type: '',
-      gatewayProtocol: 'http',
-      gatewayPort: 8000,
-    };
+    currentUser.value = { ...DEFAULT_USER };
     initialized.value = false;
   };
 

@@ -182,9 +182,9 @@ const toggleCollapse = () => {
   collapsed.value = !collapsed.value;
 };
 
-// 使用 computed 实时关联当前路由，确保刷新与跳转时侧边栏高亮完全同步
+// 使用 computed 实时关联当前路由（详情页优先高亮其归属菜单 activeMenu），确保刷新与跳转时侧边栏高亮完全同步
 const selectedKeys = computed({
-  get: () => [route.path],
+  get: () => [(route.meta?.activeMenu as string) || route.path],
   set: () => {}
 });
 

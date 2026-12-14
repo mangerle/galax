@@ -137,6 +137,7 @@ export interface SystemMetrics {
   routesCount: number;
   configRebuildFailures: number;
   routeMatchFailures: number;
+  authFailClosedTotal?: number;
   requestsTotal: Array<{ route: string; method: string; status: string; value: number }>;
   upstreamErrors: Array<{ route: string; errorType: string; value: number }>;
   pluginShortCircuits: Array<{ route: string; plugin: string; status: string; value: number }>;
@@ -185,17 +186,20 @@ export interface SystemInfo {
   logFormat: string;
 }
 
+/** 当前登录用户信息 */
+export interface UserInfo {
+  username: string;
+  displayName: string;
+  type: string;
+  avatarUrl: string;
+  gatewayProtocol: string;
+  gatewayPort: number;
+}
+
 /** 登录响应 */
 export interface LoginResponse {
   token: string;
-  user: {
-    username: string;
-    displayName: string;
-    type: string;
-    avatarUrl: string;
-    gatewayProtocol: string;
-    gatewayPort: number;
-  };
+  user: UserInfo;
 }
 
 export type { RouteDefinitionDto, RouteTimeoutConfig };

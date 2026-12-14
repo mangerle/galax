@@ -1,12 +1,17 @@
-import axios from 'axios';
+import axios, { AxiosHeaders, type AxiosRequestConfig } from 'axios';
 
-// ==================== 1. 已安全移出 Mock 数据 ====================
+// 未授权(401)统一回调钩子，由应用入口注入以同步重置用户 Pinia 状态，避免模块循环依赖。
+let unauthorizedHandler: (() => void) | null = null;
+// 单飞跳转锁：防止并发请求同时返回 401 时触发多次整页硬刷新。
+let redirectingToLogin = false;
 
-// ==================== 2. 已移除 Mock 拦截适配器 ====================
+export function registerUnauthorizedHandler(handler: () => void): void {
+  unauthorizedHandler = handler;
+}
 
-// ==================== 3. 创建 Axios 实例并应用适配器 ====================
 const request = axios.create({
-  timeout: 5 * 1000,
+  // 远程拉取 OpenAPI 规范或探测注册中心实例可能超过 5 秒，默认放宽至 15 秒。
+  timeout: 15 * 1000,
   baseURL: '/api',
   headers: {
     'Content-Type': 'application/json',
@@ -16,10 +21,9 @@ const request = axios.create({
 request.interceptors.request.use((config) => {
   const token = localStorage.getItem('token');
   if (token) {
-    config.headers = {
-      Authorization: `Bearer ${token}`,
-      ...config.headers,
-    } as any;
+    const headers = AxiosHeaders.from(config.headers);
+    headers.set('Authorization', `Bearer ${token}`);
+    config.headers = headers;
   }
   return config;
 });
@@ -44,20 +48,39 @@ request.interceptors.response.use(
       }
       if (status === 401) {
         localStorage.removeItem('token');
+        unauthorizedHandler?.();
         // 登录页的 401 是密码错误,不跳转,让 error 传递给调用方显示提示
-        if (!window.location.pathname.includes('/login')) {
+        if (!window.location.pathname.includes('/login') && !redirectingToLogin) {
+          redirectingToLogin = true;
           window.location.href = '/login';
-          // 跳转后仍须 reject:旧实现裸 return 让 await 调用方拿到 undefined,
-          // 后续代码可能把 401 当作请求成功继续执行(如路由守卫误判已初始化)
-          return Promise.reject(error);
         }
+        return Promise.reject(error);
       }
     }
     return Promise.reject(error);
   }
 );
 
-/// 从 Axios 或标准 Error 中提取可读的后端错误描述。
+/**
+ * 强类型 HTTP 客户端：与响应拦截器解包 `ApiResponse.data` 的行为保持类型一致，
+ * 消除 API 层满屏 `as unknown as Promise<T>` 双重强转。
+ */
+export const http = {
+  get<T>(url: string, config?: AxiosRequestConfig): Promise<T> {
+    return request.get(url, config) as Promise<T>;
+  },
+  post<T = void>(url: string, data?: unknown, config?: AxiosRequestConfig): Promise<T> {
+    return request.post(url, data, config) as Promise<T>;
+  },
+  put<T = void>(url: string, data?: unknown, config?: AxiosRequestConfig): Promise<T> {
+    return request.put(url, data, config) as Promise<T>;
+  },
+  delete<T = void>(url: string, config?: AxiosRequestConfig): Promise<T> {
+    return request.delete(url, config) as Promise<T>;
+  },
+};
+
+/** 从 Axios 或标准 Error 中提取可读的后端错误描述。 */
 export function getErrorMessage(error: unknown, fallback = '操作失败'): string {
   if (error && typeof error === 'object') {
     const errObj = error as { response?: { data?: { message?: string } }; message?: string };

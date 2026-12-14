@@ -88,7 +88,9 @@
 
 <script lang="ts" setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { message } from 'ant-design-vue';
 import { systemApi } from '../../api/console';
+import { getErrorMessage } from '../../utils/request';
 import type { SystemInfo } from '../../types/console';
 
 const loading = ref(false);
@@ -118,8 +120,8 @@ async function fetchInfo() {
   loading.value = true;
   try {
     info.value = await systemApi.getInfo();
-  } catch {
-    // 错误已由 axios 响应拦截器统一处理
+  } catch (error) {
+    message.error(getErrorMessage(error, '加载系统信息失败'));
   } finally {
     loading.value = false;
   }

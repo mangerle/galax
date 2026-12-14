@@ -2,7 +2,8 @@ import { createRouter, createWebHistory } from 'vue-router';
 import type { RouteRecordRaw } from 'vue-router';
 import Layout from '../views/layout/index.vue';
 import { useUserStore } from '../stores/user';
-import request from '../utils/request';
+import { authApi } from '../api/console';
+import { registerUnauthorizedHandler } from '../utils/request';
 
 const routes: RouteRecordRaw[] = [
   {
@@ -51,7 +52,7 @@ const routes: RouteRecordRaw[] = [
         path: 'mcp/detail',
         name: 'McpDetail',
         component: () => import('../views/mcp/detail.vue'),
-        meta: { title: 'MCP 集成详情', hidden: true }
+        meta: { title: 'MCP 集成详情', hidden: true, activeMenu: '/mcp' }
       },
       {
         path: 'domain',
@@ -86,12 +87,20 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '用户管理', icon: 'TeamOutlined', requireAdmin: true }
       }
     ]
+  },
+  {
+    path: '/:pathMatch(.*)*',
+    redirect: '/dashboard'
   }
 ];
 
 const router = createRouter({
   history: createWebHistory(),
   routes
+});
+
+registerUnauthorizedHandler(() => {
+  useUserStore().reset();
 });
 
 router.beforeEach(async (to, _, next) => {
@@ -113,14 +122,14 @@ router.beforeEach(async (to, _, next) => {
   const userStore = useUserStore();
   if (!userStore.initialized) {
     try {
-      const info = await request.get('/user/info');
+      const info = await authApi.userInfo();
       if (info) {
         userStore.updateCurrentUser(info);
+        userStore.initialized = true;
       }
-      userStore.initialized = true;
     } catch {
-      // 401 已由响应拦截器处理跳转登录页;其他错误保守放行,后续请求兜底
-      userStore.initialized = true;
+      // 401 已由响应拦截器清理状态并跳转登录页；非 401 瞬时错误不得置 initialized=true，
+      // 否则整个会话期间不再重试拉取用户信息，会导致管理员权限永久丢失。
     }
   }
   // 管理员权限校验:普通用户访问 admin 路由重定向回首页
