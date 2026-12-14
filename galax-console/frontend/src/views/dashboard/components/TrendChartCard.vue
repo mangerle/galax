@@ -17,7 +17,7 @@
         <div
           v-if="hoveredIndex !== null && points[hoveredIndex]"
           class="chart-tooltip"
-          :style="{ left: getTooltipPercentX(hoveredIndex) }"
+          :style="getTooltipStyle(hoveredIndex)"
         >
           <div class="tooltip-time">{{ points[hoveredIndex].time }}</div>
           <div
@@ -92,9 +92,9 @@
           <rect
             v-for="(_, idx) in points"
             :key="idx"
-            :x="getX(idx) - (1000 / (maxPoints - 1)) / 2"
+            :x="getX(idx) - hitRectWidth / 2"
             y="0"
-            :width="1000 / (maxPoints - 1)"
+            :width="hitRectWidth"
             height="180"
             fill="transparent"
             style="cursor: pointer"
@@ -145,16 +145,32 @@ const props = withDefaults(
 
 const hoveredIndex = ref<number | null>(null);
 
+// 防御 maxPoints <= 1 导致的除零异常
+const maxIntervalCount = computed(() => Math.max(1, props.maxPoints - 1));
+const hitRectWidth = computed(() => 1000 / maxIntervalCount.value);
+
 const getX = (index: number): number => {
   const width = 1000;
   const padding = 10;
-  return padding + (index * (width - padding * 2)) / (props.maxPoints - 1);
+  return padding + (index * (width - padding * 2)) / maxIntervalCount.value;
 };
 
-const getTooltipPercentX = (index: number): string => {
+/**
+ * 动态计算 Tooltip 水平定位与锚点，避免首尾数据点使用居中偏移时溢出卡片边界被裁剪。
+ */
+const getTooltipStyle = (index: number): Record<string, string> => {
   const paddingPercent = 1;
-  const percent = paddingPercent + (index * (100 - paddingPercent * 2)) / (props.maxPoints - 1);
-  return `${percent}%`;
+  const rawPercent =
+    paddingPercent + (index * (100 - paddingPercent * 2)) / maxIntervalCount.value;
+  const percent = Math.min(100, Math.max(0, rawPercent));
+
+  if (percent <= 18) {
+    return { left: `${percent}%`, transform: 'translateX(0%)' };
+  }
+  if (percent >= 82) {
+    return { left: `${percent}%`, transform: 'translateX(-100%)' };
+  }
+  return { left: `${percent}%`, transform: 'translateX(-50%)' };
 };
 
 const maxVals = computed<Record<string, number>>(() => {
@@ -260,7 +276,6 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
 .chart-tooltip {
   position: absolute;
   top: 8px;
-  transform: translateX(-50%);
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid #f0f0f0;
   border-radius: 8px;
@@ -270,6 +285,7 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   z-index: 10;
   min-width: 140px;
   font-size: 12px;
+  transition: left 0.12s ease, transform 0.12s ease;
 }
 
 .tooltip-time {
