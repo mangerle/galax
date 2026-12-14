@@ -54,7 +54,7 @@
       :columns="columns"
       rowKey="id"
       bordered
-      :pagination="false"
+      :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
     >
       <template #bodyCell="{ column, record }">
         <!-- 服务 ID 超链接跳转详情 -->

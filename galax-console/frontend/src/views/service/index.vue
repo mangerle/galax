@@ -38,7 +38,7 @@
       :loading="loading"
       :dataSource="filteredDataSource"
       :columns="columns"
-      :pagination="false"
+      :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
       rowKey="name"
       bordered
     >

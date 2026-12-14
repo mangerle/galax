@@ -329,6 +329,15 @@ function stopTimer() {
   }
 }
 
+const handleVisibilityChange = () => {
+  if (document.visibilityState === 'hidden') {
+    stopTimer();
+  } else {
+    fetchMetrics();
+    startTimer();
+  }
+};
+
 watch(refreshInterval, () => {
   startTimer();
 });
@@ -336,10 +345,12 @@ watch(refreshInterval, () => {
 onMounted(() => {
   fetchMetrics();
   startTimer();
+  document.addEventListener('visibilitychange', handleVisibilityChange);
 });
 
 onUnmounted(() => {
   stopTimer();
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
 });
 </script>
 

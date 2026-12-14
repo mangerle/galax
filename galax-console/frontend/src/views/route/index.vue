@@ -53,7 +53,7 @@
       :loading="loading"
       :dataSource="filteredDataSource"
       :columns="columns"
-      :pagination="false"
+      :pagination="tablePagination"
       row-key="name"
       v-model:expandedRowKeys="expandedRowKeys"
       bordered
@@ -209,6 +209,12 @@ const domainOptions = ref<Array<{ label: string; value: string }>>([]);
 const serviceOptions = ref<Array<{ label: string; value: string }>>([]);
 const expandedRowKeys = ref<string[]>([]);
 const routePluginsMap = ref<Record<string, PluginViewItem[]>>({});
+const tablePagination = {
+  defaultPageSize: 20,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50', '100'],
+  hideOnSinglePage: true,
+};
 
 const columns = [
   { title: '路由名称', dataIndex: 'name', key: 'name', width: 140 },

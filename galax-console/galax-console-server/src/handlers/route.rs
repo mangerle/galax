@@ -107,13 +107,12 @@ pub async fn get_route_plugins(
         .load_config_cached()
         .await
         .map_err(|e| ApiError::internal("读取路由插件配置失败", e))?;
-    let existing_plugins = config
+    let route = config
         .routes
         .iter()
         .find(|route| route.id == route_id)
-        .map(|route| route.plugins.clone())
-        .unwrap_or_default();
-    ok_json(build_plugin_view_list(&existing_plugins, 0, "custom"))
+        .ok_or_else(|| StoreError::NotFound(format!("未找到路由: {route_id}")))?;
+    ok_json(build_plugin_view_list(&route.plugins, 0, "custom"))
 }
 
 /// 更新指定路由的某个插件配置（启用/禁用 + 参数落盘）。
