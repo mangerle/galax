@@ -6,7 +6,10 @@ use matchit::Router as MatchitRouter;
 use super::super::fallback::{
     FallbackEntry, RouteChain, catch_all_bare_prefix, extract_static_first_segment,
 };
-use super::{BucketShardKey, HostBucket, LeafBucket, PathBuilderMap, PathEntriesMap};
+use super::{
+    BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, PathBuilderMap,
+    PathEntriesMap,
+};
 
 const SEG1_SHARDS: u16 = 256;
 const SEG2_SHARDS: u16 = 1024;
@@ -160,8 +163,50 @@ pub(super) fn build_leaf_bucket<T>(mut path_to_routes: PathBuilderMap<T>) -> Lea
     }
 }
 
-/// 将单域 `HostBucket` 的全量路径映射按静态前两段切分为多个 `LeafBucket<T>`。
+/// 根据唯一路径数量自适应构建 `Compact`（免分片）或 `Sharded`（前两段分片）单域桶。
 pub(super) fn build_host_bucket<T>(path_to_routes: PathBuilderMap<T>) -> HostBucket<T> {
+    if path_to_routes.is_empty() {
+        return HostBucket::Empty;
+    }
+
+    if path_to_routes.len() <= COMPACT_BUCKET_PATH_THRESHOLD {
+        let mut unprefixed_map: PathBuilderMap<T> = HashMap::new();
+        let mut seg1_map: PathBuilderMap<T> = HashMap::new();
+        let mut seg2_map: PathBuilderMap<T> = HashMap::new();
+
+        for (path, routes) in path_to_routes {
+            match shard_key_for_segments(&path, false) {
+                BucketShardKey::Unprefixed => {
+                    unprefixed_map.insert(path, routes);
+                }
+                BucketShardKey::Prefix1(_) => {
+                    seg1_map.insert(path, routes);
+                }
+                BucketShardKey::Prefix2(_) => {
+                    seg2_map.insert(path, routes);
+                }
+            }
+        }
+
+        let mut leaves: Vec<Arc<LeafBucket<T>>> = Vec::with_capacity(3);
+        let mut min_order = i32::MAX;
+        for map in [seg2_map, seg1_map, unprefixed_map] {
+            if !map.is_empty() {
+                let leaf = Arc::new(build_leaf_bucket(map));
+                min_order = min_order.min(leaf.min_order);
+                leaves.push(leaf);
+            }
+        }
+        return if leaves.is_empty() {
+            HostBucket::Empty
+        } else {
+            HostBucket::Compact {
+                leaves: leaves.into_boxed_slice(),
+                min_order,
+            }
+        };
+    }
+
     let mut unprefixed_map: PathBuilderMap<T> = HashMap::new();
     let mut seg1_maps: HashMap<u16, PathBuilderMap<T>> = HashMap::new();
     let mut seg2_maps: HashMap<u16, PathBuilderMap<T>> = HashMap::new();
@@ -203,7 +248,7 @@ pub(super) fn build_host_bucket<T>(path_to_routes: PathBuilderMap<T>) -> HostBuc
         })
         .collect();
 
-    HostBucket {
+    HostBucket::Sharded {
         unprefixed,
         seg1_shards,
         seg2_shards,

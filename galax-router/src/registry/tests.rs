@@ -776,6 +776,106 @@ fn test_incremental_route_moves_between_host_buckets() {
     assert_eq!(hit.uri.as_ref(), "lb://svc-b");
 }
 
+#[test]
+fn test_compact_host_bucket_and_promotion_to_sharded() {
+    use crate::registry::builder::{COMPACT_BUCKET_PATH_THRESHOLD, HostBucket};
+
+    let mut specific_post = RouteDefinition::new("specific-post", "lb://specific");
+    specific_post.order = 10;
+    specific_post.predicates = Predicates {
+        path: Some(vec!["/api/v1/orders".to_string()]),
+        method: Some(vec!["POST".to_string()]),
+        ..Default::default()
+    };
+    let mut catchall_get = RouteDefinition::new("catchall", "lb://catchall");
+    catchall_get.order = 20;
+    catchall_get.predicates = Predicates {
+        path: Some(vec!["/**".to_string()]),
+        ..Default::default()
+    };
+    let mut high_priority_prefix = RouteDefinition::new("prefix-prio", "lb://prefix");
+    high_priority_prefix.order = 1;
+    high_priority_prefix.predicates = Predicates {
+        path: Some(vec!["/static/**".to_string()]),
+        ..Default::default()
+    };
+    let mut static_low_prio = RouteDefinition::new("static-item", "lb://item");
+    static_low_prio.order = 50;
+    static_low_prio.predicates = Predicates {
+        path: Some(vec!["/static/v1/logo".to_string()]),
+        ..Default::default()
+    };
+
+    let compact_reg = RouteRegistry::new(vec![
+        specific_post,
+        catchall_get,
+        high_priority_prefix,
+        static_low_prio,
+    ])
+    .expect("紧凑桶构建应成功");
+    assert!(matches!(
+        compact_reg.global_bucket.as_ref(),
+        HostBucket::Compact { .. }
+    ));
+
+    // POST /api/v1/orders 命中精确高特异路由，GET 失败后回退到 /** 路由
+    assert_eq!(
+        compact_reg
+            .match_route_fast("/api/v1/orders", "POST", None, |_, _| {})
+            .expect("POST 应命中 specific-post")
+            .id
+            .as_ref(),
+        "specific-post"
+    );
+    assert_eq!(
+        compact_reg
+            .match_route_fast("/api/v1/orders", "GET", None, |_, _| {})
+            .expect("GET 应跨层回退命中 catchall")
+            .id
+            .as_ref(),
+        "catchall"
+    );
+    // 跨层 order 竞争：/static/** (order=1) 必须胜过 /static/v1/logo (order=50)
+    assert_eq!(
+        compact_reg
+            .match_route_fast("/static/v1/logo", "GET", None, |_, _| {})
+            .expect("order=1 的前缀桶应胜过更低优先级精确路由")
+            .id
+            .as_ref(),
+        "prefix-prio"
+    );
+
+    // 增量追加路径越过 256 阈值后自动升级为 Sharded
+    let mut reg = compact_reg;
+    for i in 0..COMPACT_BUCKET_PATH_THRESHOLD {
+        let mut r = RouteDefinition::new(format!("extra-{i}"), "lb://extra");
+        r.order = 5;
+        r.predicates = Predicates {
+            path: Some(vec![format!("/svc-{i}/v1/items")]),
+            ..Default::default()
+        };
+        reg = reg.with_upserted_route(r).expect("增量扩容路由应成功");
+    }
+    assert!(matches!(
+        reg.global_bucket.as_ref(),
+        HostBucket::Sharded { .. }
+    ));
+    assert_eq!(
+        reg.match_route_fast("/svc-42/v1/items", "GET", None, |_, _| {})
+            .expect("升级为 Sharded 后原有与新增路由均应命中")
+            .id
+            .as_ref(),
+        "extra-42"
+    );
+    assert_eq!(
+        reg.match_route_fast("/api/v1/orders", "GET", None, |_, _| {})
+            .expect("升级为 Sharded 后原有回退路由仍应命中")
+            .id
+            .as_ref(),
+        "catchall"
+    );
+}
+
 mod property_tests {
     use super::*;
     use proptest::prelude::*;

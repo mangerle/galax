@@ -44,54 +44,75 @@ pub(crate) struct LeafBucket<T = ()> {
     /// 叶子分片内最小 `order`（空分片为 `i32::MAX`），用于跨分片 O(1) 剪枝。
     pub(crate) min_order: i32,
     /// 该叶子分片包含的路径索引映射，供局部增量重构复制。
-    path_entries: Arc<PathEntriesMap<T>>,
+    pub(super) path_entries: Arc<PathEntriesMap<T>>,
 }
 
-/// 单个 Host 维度下的分片路由索引桶。
-pub(crate) struct HostBucket<T = ()> {
-    pub(crate) unprefixed: Option<Arc<LeafBucket<T>>>,
-    pub(crate) seg1_shards: HashMap<u16, Arc<LeafBucket<T>>>,
-    pub(crate) seg2_shards: HashMap<u16, Arc<LeafBucket<T>>>,
-    /// 桶内全部路由的最小 `order`（空桶为 `i32::MAX`），用于跨 Host 桶跳过全局桶扫描。
-    pub(crate) min_order: i32,
+/// 小规模单桶阈值：唯一路径模式数不超过该阈值时走免分片紧凑路径，
+/// 消除每次请求对小路由集执行的 `split('/')`、FNV-1a 计算与分片 `HashMap` 探针。
+pub(crate) const COMPACT_BUCKET_PATH_THRESHOLD: usize = 256;
+
+/// 单个 Host 维度下的路由索引桶。
+///
+/// # 设计原理（Why）
+/// - `Compact`：当单桶唯一路径模式数 `<= 256` 时，直接按静态前缀层级折叠为最多 3 个直接切片指针，
+///   热路径零切段、零哈希计算、零桶内哈希表查找，同时保持跨层级 `order` 竞争与失败回退语义严格一致；
+/// - `Sharded`：超过阈值后自动切分为 `Unprefixed` + `seg1_shards` + `seg2_shards`，
+///   保证十万/百万级路由场景下局部变更仅重建命中的极小叶子分片。
+pub(crate) enum HostBucket<T = ()> {
+    Empty,
+    Compact {
+        leaves: Box<[Arc<LeafBucket<T>>]>,
+        min_order: i32,
+    },
+    Sharded {
+        unprefixed: Option<Arc<LeafBucket<T>>>,
+        seg1_shards: HashMap<u16, Arc<LeafBucket<T>>>,
+        seg2_shards: HashMap<u16, Arc<LeafBucket<T>>>,
+        min_order: i32,
+    },
 }
 
 impl<T> HostBucket<T> {
     #[inline]
-    pub(crate) fn leaf_by_key(&self, key: BucketShardKey) -> Option<&Arc<LeafBucket<T>>> {
-        match key {
-            BucketShardKey::Unprefixed => self.unprefixed.as_ref(),
-            BucketShardKey::Prefix1(idx) => self.seg1_shards.get(&idx),
-            BucketShardKey::Prefix2(idx) => self.seg2_shards.get(&idx),
+    pub(crate) fn min_order(&self) -> i32 {
+        match self {
+            Self::Empty => i32::MAX,
+            Self::Compact { min_order, .. } | Self::Sharded { min_order, .. } => *min_order,
         }
-    }
-
-    pub(crate) fn recompute_min_order(&mut self) {
-        let mut min_order = i32::MAX;
-        if let Some(ref leaf) = self.unprefixed {
-            min_order = min_order.min(leaf.min_order);
-        }
-        for leaf in self.seg1_shards.values() {
-            min_order = min_order.min(leaf.min_order);
-        }
-        for leaf in self.seg2_shards.values() {
-            min_order = min_order.min(leaf.min_order);
-        }
-        self.min_order = min_order;
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.unprefixed.is_none() && self.seg1_shards.is_empty() && self.seg2_shards.is_empty()
+        match self {
+            Self::Empty => true,
+            Self::Compact { leaves, .. } => leaves.is_empty(),
+            Self::Sharded {
+                unprefixed,
+                seg1_shards,
+                seg2_shards,
+                ..
+            } => unprefixed.is_none() && seg1_shards.is_empty() && seg2_shards.is_empty(),
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn iter_leaves(&self) -> impl Iterator<Item = &LeafBucket<T>> {
-        self.unprefixed
-            .as_deref()
-            .into_iter()
-            .chain(self.seg1_shards.values().map(Arc::as_ref))
-            .chain(self.seg2_shards.values().map(Arc::as_ref))
+    pub(crate) fn iter_leaves(&self) -> Box<dyn Iterator<Item = &LeafBucket<T>> + '_> {
+        match self {
+            Self::Empty => Box::new(std::iter::empty()),
+            Self::Compact { leaves, .. } => Box::new(leaves.iter().map(Arc::as_ref)),
+            Self::Sharded {
+                unprefixed,
+                seg1_shards,
+                seg2_shards,
+                ..
+            } => Box::new(
+                unprefixed
+                    .as_deref()
+                    .into_iter()
+                    .chain(seg1_shards.values().map(Arc::as_ref))
+                    .chain(seg2_shards.values().map(Arc::as_ref)),
+            ),
+        }
     }
 }
 

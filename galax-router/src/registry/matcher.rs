@@ -1,6 +1,6 @@
 use crate::route::{Route, normalize_host};
 
-use super::builder::{HostBucket, LeafBucket, request_lookup_shards};
+use super::builder::{BucketShardKey, HostBucket, LeafBucket, request_lookup_shards};
 use super::fallback::matches_fallback_path_opt;
 use super::path_util::ParsedQuery;
 use super::{RouteEntry, RouteRegistry};
@@ -25,7 +25,7 @@ struct MatchReq<'a> {
     best_order: i32,
 }
 
-/// 在单个 `HostBucket<T>` 中匹配最优路由（仅扫描与请求前两段匹配的叶子分片 + `min_order` 剪枝）。
+/// 在单个 `HostBucket<T>` 中匹配最优路由（小规模走免分片紧凑快路径，大规模走前缀分片 + `min_order` 剪枝）。
 fn match_in_bucket<'a, T, F>(
     bucket: &'a HostBucket<T>,
     req: MatchReq<'_>,
@@ -38,19 +38,49 @@ where
     let mut best: Option<BucketMatch<'a, T>> = None;
     let mut best_order = req.best_order;
 
-    for shard_opt in request_lookup_shards(req.path) {
-        let Some(shard_key) = shard_opt else {
-            break;
-        };
-        let Some(leaf) = bucket.leaf_by_key(shard_key) else {
-            continue;
-        };
-        if leaf.min_order >= best_order {
-            continue;
+    match bucket {
+        HostBucket::Empty => {}
+        HostBucket::Compact { leaves, .. } => {
+            for leaf in leaves.iter() {
+                if leaf.min_order >= best_order {
+                    continue;
+                }
+                if let Some(hit) =
+                    match_in_leaf(leaf, MatchReq { best_order, ..req }, get_headers, query)
+                {
+                    best_order = hit.0.route.order;
+                    best = Some(hit);
+                }
+            }
         }
-        if let Some(hit) = match_in_leaf(leaf, MatchReq { best_order, ..req }, get_headers, query) {
-            best_order = hit.0.route.order;
-            best = Some(hit);
+        HostBucket::Sharded {
+            unprefixed,
+            seg1_shards,
+            seg2_shards,
+            ..
+        } => {
+            for shard_opt in request_lookup_shards(req.path) {
+                let Some(shard_key) = shard_opt else {
+                    break;
+                };
+                let leaf_opt = match shard_key {
+                    BucketShardKey::Unprefixed => unprefixed.as_ref(),
+                    BucketShardKey::Prefix1(idx) => seg1_shards.get(&idx),
+                    BucketShardKey::Prefix2(idx) => seg2_shards.get(&idx),
+                };
+                let Some(leaf) = leaf_opt else {
+                    continue;
+                };
+                if leaf.min_order >= best_order {
+                    continue;
+                }
+                if let Some(hit) =
+                    match_in_leaf(leaf, MatchReq { best_order, ..req }, get_headers, query)
+                {
+                    best_order = hit.0.route.order;
+                    best = Some(hit);
+                }
+            }
         }
     }
 
@@ -255,7 +285,7 @@ where
     }
 
     // 2. 检索全局桶（未限制 Host 或配置 `*` 的路由），仅当全局桶存在可能击败当前 best_order 的路由时才执行匹配
-    if registry.global_bucket.min_order < best_order
+    if registry.global_bucket.min_order() < best_order
         && let Some(hit) = match_in_bucket(
             &registry.global_bucket,
             MatchReq {

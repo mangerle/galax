@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use galax_model::RouteDefinition;
 
-use super::host_bucket::build_leaf_bucket;
+use super::host_bucket::{build_host_bucket, build_leaf_bucket};
 use super::*;
 
 /// 增量路由重建所需的现有索引与变更集合。
@@ -169,6 +169,45 @@ fn push_delta<T>(
     }
 }
 
+fn apply_ops_to_paths<T>(paths: &mut PathBuilderMap<T>, ops: Vec<PatternDelta<T>>) {
+    // 先按旧条目移除再追加新条目，避免同路由同路径更新被后删误抹掉
+    for op in &ops {
+        if let PatternDelta::Remove { pattern, route_id } = op
+            && let Some(routes) = paths.get_mut(pattern)
+        {
+            routes.retain(|entry| entry.route.id != *route_id);
+            if routes.is_empty() {
+                paths.remove(pattern);
+            }
+        }
+    }
+    for op in ops {
+        if let PatternDelta::Insert { pattern, entry } = op {
+            let routes = paths.entry(pattern).or_default();
+            routes.retain(|existing| existing.route.id != entry.route.id);
+            routes.push(entry);
+        }
+    }
+}
+
+fn recompute_sharded_min_order<T>(
+    unprefixed: Option<&Arc<LeafBucket<T>>>,
+    seg1_shards: &HashMap<u16, Arc<LeafBucket<T>>>,
+    seg2_shards: &HashMap<u16, Arc<LeafBucket<T>>>,
+) -> i32 {
+    let mut min_order = i32::MAX;
+    if let Some(leaf) = unprefixed {
+        min_order = min_order.min(leaf.min_order);
+    }
+    for leaf in seg1_shards.values() {
+        min_order = min_order.min(leaf.min_order);
+    }
+    for leaf in seg2_shards.values() {
+        min_order = min_order.min(leaf.min_order);
+    }
+    min_order
+}
+
 fn apply_host_bucket_deltas<T>(
     base: &Arc<HostBucket<T>>,
     deltas: ShardDeltaMap<T>,
@@ -176,68 +215,88 @@ fn apply_host_bucket_deltas<T>(
     if deltas.is_empty() {
         return base.clone();
     }
-    let mut unprefixed = base.unprefixed.clone();
-    let mut seg1_shards = base.seg1_shards.clone();
-    let mut seg2_shards = base.seg2_shards.clone();
 
-    for (shard_key, ops) in deltas {
-        let existing_leaf = base.leaf_by_key(shard_key);
-        let mut paths: PathBuilderMap<T> = existing_leaf
-            .map(|leaf| {
-                leaf.path_entries
-                    .iter()
-                    .map(|(k, chain)| (Arc::clone(k), chain.routes.to_vec()))
-                    .collect()
+    match base.as_ref() {
+        HostBucket::Empty => {
+            let mut paths: PathBuilderMap<T> = HashMap::new();
+            for (_, ops) in deltas {
+                apply_ops_to_paths(&mut paths, ops);
+            }
+            Arc::new(build_host_bucket(paths))
+        }
+        HostBucket::Compact { leaves, .. } => {
+            let total_paths: usize = leaves.iter().map(|leaf| leaf.path_entries.len()).sum();
+            let mut paths: PathBuilderMap<T> = HashMap::with_capacity(total_paths);
+            for leaf in leaves.iter() {
+                for (k, chain) in leaf.path_entries.iter() {
+                    paths.insert(Arc::clone(k), chain.routes.to_vec());
+                }
+            }
+            for (_, ops) in deltas {
+                apply_ops_to_paths(&mut paths, ops);
+            }
+            Arc::new(build_host_bucket(paths))
+        }
+        HostBucket::Sharded {
+            unprefixed: base_unprefixed,
+            seg1_shards: base_seg1,
+            seg2_shards: base_seg2,
+            ..
+        } => {
+            let mut unprefixed = base_unprefixed.clone();
+            let mut seg1_shards = base_seg1.clone();
+            let mut seg2_shards = base_seg2.clone();
+
+            for (shard_key, ops) in deltas {
+                let existing_leaf = match shard_key {
+                    BucketShardKey::Unprefixed => base_unprefixed.as_ref(),
+                    BucketShardKey::Prefix1(idx) => base_seg1.get(&idx),
+                    BucketShardKey::Prefix2(idx) => base_seg2.get(&idx),
+                };
+                let mut paths: PathBuilderMap<T> = existing_leaf
+                    .map(|leaf| {
+                        leaf.path_entries
+                            .iter()
+                            .map(|(k, chain)| (Arc::clone(k), chain.routes.to_vec()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                apply_ops_to_paths(&mut paths, ops);
+
+                let new_leaf = (!paths.is_empty()).then(|| Arc::new(build_leaf_bucket(paths)));
+                match shard_key {
+                    BucketShardKey::Unprefixed => unprefixed = new_leaf,
+                    BucketShardKey::Prefix1(idx) => {
+                        if let Some(leaf) = new_leaf {
+                            seg1_shards.insert(idx, leaf);
+                        } else {
+                            seg1_shards.remove(&idx);
+                        }
+                    }
+                    BucketShardKey::Prefix2(idx) => {
+                        if let Some(leaf) = new_leaf {
+                            seg2_shards.insert(idx, leaf);
+                        } else {
+                            seg2_shards.remove(&idx);
+                        }
+                    }
+                }
+            }
+
+            if unprefixed.is_none() && seg1_shards.is_empty() && seg2_shards.is_empty() {
+                return Arc::new(HostBucket::Empty);
+            }
+            let min_order =
+                recompute_sharded_min_order(unprefixed.as_ref(), &seg1_shards, &seg2_shards);
+            Arc::new(HostBucket::Sharded {
+                unprefixed,
+                seg1_shards,
+                seg2_shards,
+                min_order,
             })
-            .unwrap_or_default();
-
-        // 先按旧条目移除再追加新条目，避免同路由同路径更新被后删误抹掉
-        for op in &ops {
-            if let PatternDelta::Remove { pattern, route_id } = op
-                && let Some(routes) = paths.get_mut(pattern)
-            {
-                routes.retain(|entry| entry.route.id != *route_id);
-                if routes.is_empty() {
-                    paths.remove(pattern);
-                }
-            }
-        }
-        for op in ops {
-            if let PatternDelta::Insert { pattern, entry } = op {
-                let routes = paths.entry(pattern).or_default();
-                routes.retain(|existing| existing.route.id != entry.route.id);
-                routes.push(entry);
-            }
-        }
-
-        let new_leaf = (!paths.is_empty()).then(|| Arc::new(build_leaf_bucket(paths)));
-        match shard_key {
-            BucketShardKey::Unprefixed => unprefixed = new_leaf,
-            BucketShardKey::Prefix1(idx) => {
-                if let Some(leaf) = new_leaf {
-                    seg1_shards.insert(idx, leaf);
-                } else {
-                    seg1_shards.remove(&idx);
-                }
-            }
-            BucketShardKey::Prefix2(idx) => {
-                if let Some(leaf) = new_leaf {
-                    seg2_shards.insert(idx, leaf);
-                } else {
-                    seg2_shards.remove(&idx);
-                }
-            }
         }
     }
-
-    let mut rebuilt = HostBucket {
-        unprefixed,
-        seg1_shards,
-        seg2_shards,
-        min_order: i32::MAX,
-    };
-    rebuilt.recompute_min_order();
-    Arc::new(rebuilt)
 }
 
 fn rebuild_host_bucket_map<T>(
@@ -248,18 +307,11 @@ fn rebuild_host_bucket_map<T>(
         return base.clone();
     }
     let mut buckets = base.clone();
+    let empty_bucket = Arc::new(HostBucket::Empty);
     for (host, deltas) in deltas_by_host {
         let updated = match buckets.get(&host) {
             Some(existing) => apply_host_bucket_deltas(existing, deltas),
-            None => apply_host_bucket_deltas(
-                &Arc::new(HostBucket {
-                    unprefixed: None,
-                    seg1_shards: HashMap::new(),
-                    seg2_shards: HashMap::new(),
-                    min_order: i32::MAX,
-                }),
-                deltas,
-            ),
+            None => apply_host_bucket_deltas(&empty_bucket, deltas),
         };
         if updated.is_empty() {
             buckets.remove(&host);
