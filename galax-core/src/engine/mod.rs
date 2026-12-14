@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,7 +15,8 @@ use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_mcp::McpGatewaySnapshot;
 use galax_model::{
-    DiscoveryConfig, LbPolicy, RuntimeConfig, ServiceName, TimeoutConfig, UpstreamProtocol,
+    DiscoveryConfig, LbPolicy, McpServiceConfig, PluginDefinition, RuntimeConfig, ServiceConfig,
+    ServiceName, TimeoutConfig, UpstreamProtocol,
 };
 use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 use galax_router::{RouteEntry, RouteRegistry};
@@ -255,7 +256,33 @@ pub(crate) struct GatewayGenerationRuntime {
 ///
 /// 路由、插件、TLS、MCP、LB、发现源、插件实例缓存与会话注册表句柄全部由同一个
 /// `ArcSwap` 原子切换；`generation_id` 单调递增，`applied_local_revision` 记录外部
-/// 实例内本地修订号。请求一次 load 后固定使用同代际组件，避免热更新撕裂窗口。
+/// 控制面与服务策略共享的轻量化运行期元数据快照（剥离全量 `routes` 定义列表）。
+///
+/// 显式路由已编译并驻留于 [`RouteRegistry`]，若在 `GatewayGeneration` 中继续保留
+/// 一份未经编译的 `Vec<RouteDefinition>`，会在十万/百万级路由场景白白双倍占用
+/// 数百 MB 堆内存；因此运行态快照仅保留服务定义、全局插件、发现源与 MCP 服务元数据。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ControlConfigSnapshot {
+    pub(crate) global_plugins: Vec<PluginDefinition>,
+    pub(crate) services: BTreeMap<String, ServiceConfig>,
+    pub(crate) discovery_sources: Vec<DiscoveryConfig>,
+    pub(crate) mcp_services: Vec<McpServiceConfig>,
+}
+
+impl ControlConfigSnapshot {
+    pub(crate) fn from_runtime_config(config: &RuntimeConfig) -> Self {
+        Self {
+            global_plugins: config.global_plugins.clone(),
+            services: config.services.clone(),
+            discovery_sources: config.discovery_sources.clone(),
+            mcp_services: config.mcp_services.clone(),
+        }
+    }
+}
+
+/// 数据面代际快照：封装了路由树、动态兜底路由、编译期服务策略、TLS、MCP、
+/// 全局默认 Peer 策略、控制面元信息以及实例内本地修订号。
+/// 请求一次 load 后固定使用同代际组件，避免热更新撕裂窗口。
 #[derive(Clone)]
 pub(crate) struct GatewayGeneration {
     /// 当前数据面代际编号，仅用于观测和测试，不参与配置回滚。
@@ -274,8 +301,8 @@ pub(crate) struct GatewayGeneration {
     pub(crate) tls_cert_manager: Arc<crate::tls::TlsCertificateManager>,
     /// MCP 注册表、自定义路径、统一前缀与 SSE 模式的单一不可变快照。
     pub(crate) mcp: Arc<galax_mcp::McpGatewaySnapshot>,
-    /// 与当前路由快照同版本的数据面基础配置。
-    pub(crate) base_config: Arc<RuntimeConfig>,
+    /// 与当前路由快照同版本的轻量化控制面元信息（不含全量 `routes` 列表）。
+    pub(crate) control_meta: Arc<ControlConfigSnapshot>,
     /// 与当前路由快照同版本的全局超时基线。
     pub(crate) global_timeouts: GlobalTimeouts,
     /// 当前运行快照已应用的实例内本地修订号；0 表示尚未消费带序号的外部事件。
@@ -496,8 +523,8 @@ impl Gateway {
         self.engine.discovery_client_handle()
     }
 
-    /// 返回当前数据面基础配置快照。
-    pub(crate) fn base_config(&self) -> Arc<RuntimeConfig> {
-        self.engine.state.load().base_config.clone()
+    /// 返回当前运行态轻量化控制面元信息快照。
+    pub(crate) fn control_meta(&self) -> Arc<ControlConfigSnapshot> {
+        self.engine.state.load().control_meta.clone()
     }
 }

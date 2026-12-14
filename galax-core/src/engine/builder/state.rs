@@ -10,7 +10,9 @@ use super::{
     PluginInstanceCache, PrefetchedOpenapi, build_compiled_route_registry, build_dynamic_routes,
     build_global_plugin_chain, build_service_policies,
 };
-use crate::engine::{DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime};
+use crate::engine::{
+    ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
+};
 use crate::proxy::timeout::GlobalTimeouts;
 
 /// 基于给定的 base 配置与 discovered 服务名集合,构建完整数据面快照。
@@ -42,7 +44,13 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(GatewayGen
     let base = base_config.as_ref();
     let route_registry = build_compiled_route_registry(base, instance_cache, None, false)?;
     let global_plugin_chain = build_global_plugin_chain(&base.global_plugins, instance_cache)?;
-    let dynamic_routes = build_dynamic_routes(base, discovered, &global_plugin_chain, None);
+    let dynamic_routes = build_dynamic_routes(
+        &route_registry,
+        &base.services,
+        discovered,
+        &global_plugin_chain,
+        None,
+    );
     let service_policies =
         build_service_policies(&base.services, discovered, lb_registry, global_timeouts);
     let default_peer_policies = DefaultPeerPolicies::from_global(global_timeouts);
@@ -71,7 +79,7 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(GatewayGen
                 &base.mcp_services,
                 prefetched,
             )),
-            base_config,
+            control_meta: Arc::new(ControlConfigSnapshot::from_runtime_config(base)),
             global_timeouts: global_timeouts.clone(),
             applied_local_revision: 0,
         },
@@ -133,7 +141,8 @@ pub(crate) fn try_rebuild_state_selective(
     };
     let dynamic_routes = if need_route || need_lb {
         Arc::new(build_dynamic_routes(
-            base,
+            &route_registry,
+            &base.services,
             discovered,
             &global_plugin_chain,
             Some(prev.dynamic_routes.as_ref()),
@@ -180,7 +189,7 @@ pub(crate) fn try_rebuild_state_selective(
         global_plugin_chain,
         tls_cert_manager,
         mcp,
-        base_config,
+        control_meta: Arc::new(ControlConfigSnapshot::from_runtime_config(base)),
         global_timeouts: global_timeouts.clone(),
         applied_local_revision: prev.applied_local_revision,
     })
@@ -191,12 +200,12 @@ pub(crate) fn rebuild_state_with_timeouts(
     current: Arc<GatewayGeneration>,
     new_global: GlobalTimeouts,
 ) -> Result<GatewayGeneration> {
-    let base = current.base_config.clone();
+    let control_meta = current.control_meta.clone();
     let lb_registry = current.runtime.lb_registry.as_ref();
     let discovered_services: HashSet<ServiceName> =
         current.dynamic_routes.keys().cloned().collect();
     let service_policies = Arc::new(build_service_policies(
-        &base.services,
+        &control_meta.services,
         &discovered_services,
         lb_registry,
         &new_global,
@@ -212,7 +221,7 @@ pub(crate) fn rebuild_state_with_timeouts(
         global_plugin_chain: current.global_plugin_chain.clone(),
         tls_cert_manager: current.tls_cert_manager.clone(),
         mcp: current.mcp.clone(),
-        base_config: base,
+        control_meta,
         global_timeouts: new_global,
         applied_local_revision: current.applied_local_revision,
     })

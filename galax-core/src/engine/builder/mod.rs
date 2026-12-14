@@ -477,16 +477,24 @@ pub(crate) fn build_compiled_route_registry(
 /// 保证高频微服务上下线不会触发显式路由树与插件缓存重建；同名路由直接复用旧条目的
 /// [`RouteMetricCache`](crate::metrics::RouteMetricCache) 避免指标槽位反复冷启动。
 pub(crate) fn build_dynamic_routes(
-    base: &RuntimeConfig,
+    route_registry: &RouteRegistry<CompiledRoute>,
+    services: &BTreeMap<String, ServiceConfig>,
     discovered: &HashSet<ServiceName>,
     global_plugin_chain: &PluginChain,
     prev_dynamic_routes: Option<&HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
 ) -> HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>> {
-    let existing_uris: HashSet<&str> = base.routes.iter().map(|r| r.uri.as_str()).collect();
+    if discovered.is_empty() {
+        return HashMap::new();
+    }
+    let existing_uris: HashSet<&str> = route_registry
+        .entries()
+        .values()
+        .map(|entry| entry.route.uri.as_ref())
+        .collect();
     let mut dynamic_routes = HashMap::with_capacity(discovered.len());
 
     for svc in discovered {
-        let service_cfg = base.services.get(svc.as_str());
+        let service_cfg = services.get(svc.as_str());
         let (protocol, tls) = service_cfg.map(|s| (s.protocol, s.tls)).unwrap_or_default();
         let target = UpstreamTarget::LoadBalance {
             service_name: svc.as_str().to_string(),

@@ -369,7 +369,7 @@ impl Gateway {
             return None;
         }
 
-        let global_plugins_unchanged = prev.base_config.global_plugins == config.global_plugins;
+        let global_plugins_unchanged = prev.control_meta.global_plugins == config.global_plugins;
         let plan = RebuildPlan::from_mask(effective_mask, global_plugins_unchanged);
         let discovered = self.control.discovered_services.load_full();
         let ctx = IncrementalApplyCtx {

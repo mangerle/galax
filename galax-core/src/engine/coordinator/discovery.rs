@@ -129,11 +129,11 @@ impl Gateway {
     pub(super) async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) -> bool {
         let _discovery_guard = self.control.discovery_write_lock.lock().await;
         let composite = self.engine.discovery_client_handle();
-        let current_config = self.engine.state.load_full().base_config.clone();
+        let current_meta = self.engine.state.load_full().control_meta.clone();
         let mut any_failed = false;
 
         for id in &discovery.deleted {
-            let still_configured = current_config
+            let still_configured = current_meta
                 .discovery_sources
                 .iter()
                 .any(|source| source.id() == id);
@@ -156,7 +156,7 @@ impl Gateway {
                             .engine
                             .state
                             .load_full()
-                            .base_config
+                            .control_meta
                             .discovery_sources
                             .iter()
                             .find(|current| current.id() == id)
@@ -194,7 +194,7 @@ impl Gateway {
                 .engine
                 .state
                 .load_full()
-                .base_config
+                .control_meta
                 .discovery_sources
                 .clone();
             *self.control.last_synced_discovery.lock() = Some(discovery_sources);
@@ -207,8 +207,8 @@ impl Gateway {
         let valid_services = Arc::new(validate_discovered_services(services));
         for _ in 0..MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS {
             let prev = self.engine.state.load_full();
-            let base = prev.base_config.clone();
-            let base_routes_count = base.routes.len();
+            let control_meta = prev.control_meta.clone();
+            let route_registry = prev.route_registry.clone();
             let global_timeouts = prev.global_timeouts.clone();
             let global_plugin_chain = prev.global_plugin_chain.clone();
             let lb_registry = prev.runtime.lb_registry.clone();
@@ -217,13 +217,14 @@ impl Gateway {
             let compile_base = prev.clone();
             let build_result = tokio::task::spawn_blocking(move || {
                 let routes = build_dynamic_routes(
-                    &base,
+                    &route_registry,
+                    &control_meta.services,
                     &services_for_build,
                     &global_plugin_chain,
                     Some(prev_dynamic_routes.as_ref()),
                 );
                 let policies = crate::engine::builder::build_service_policies(
-                    &base.services,
+                    &control_meta.services,
                     &services_for_build,
                     &lb_registry,
                     &global_timeouts,
@@ -253,6 +254,7 @@ impl Gateway {
             let new_state = Arc::new(next_state);
             let merged_count =
                 new_state.route_registry.route_count() + new_state.dynamic_routes.len();
+            let base_routes_count = new_state.route_registry.route_count();
 
             self.control
                 .discovered_services

@@ -43,9 +43,9 @@ async fn test_gateway_new_and_atomic_apply() {
     assert!(gw.is_ready(), "首期 apply 后置就绪");
     let state_after_apply = gw.engine.state.load_full();
     assert_eq!(
-        state_after_apply.base_config.routes.len(),
+        state_after_apply.route_registry.route_count(),
         2,
-        "基础配置必须与路由快照同版本提交"
+        "显式路由快照必须同步提交"
     );
 
     let before_timeout_update = gw.engine.state.load_full();
@@ -63,10 +63,10 @@ async fn test_gateway_new_and_atomic_apply() {
     );
     assert!(
         Arc::ptr_eq(
-            &before_timeout_update.base_config,
-            &after_timeout_update.base_config
+            &before_timeout_update.control_meta,
+            &after_timeout_update.control_meta
         ),
-        "仅更新超时不得替换基础配置快照"
+        "仅更新超时不得替换控制面元信息快照"
     );
 
     let mut invalid_config = config.clone();

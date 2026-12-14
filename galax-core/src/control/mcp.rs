@@ -99,7 +99,7 @@ async fn refresh_one_service(params: RefreshOneParams) {
         }
     };
 
-    let current = runtime.base_config();
+    let current = runtime.control_meta();
     let still_current = current
         .mcp_services
         .iter()
@@ -148,7 +148,7 @@ pub(crate) async fn run_mcp_refresh_loop(runtime: Arc<Gateway>) {
             _ = tokio::time::sleep(Duration::from_secs(5)) => {
                 while refresh_tasks.try_join_next().is_some() {}
 
-                let base = runtime.base_config();
+                let base = runtime.control_meta();
                 {
                     let mut times = shared.next_due_times.lock();
                     let live: HashSet<&str> = base

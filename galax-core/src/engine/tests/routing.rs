@@ -117,7 +117,15 @@ fn test_merge_routes_avoids_duplicate_uri() {
     discovered.insert(ServiceName::try_new("order-service").expect("合法服务名"));
 
     let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
-    let dynamic_routes = build_dynamic_routes(&base, &discovered, &global_chain, None);
+    let route_registry =
+        build_compiled_route_registry(&base, &PluginInstanceCache::default(), None, false).unwrap();
+    let dynamic_routes = build_dynamic_routes(
+        &route_registry,
+        &base.services,
+        &discovered,
+        &global_chain,
+        None,
+    );
 
     assert_eq!(
         dynamic_routes.len(),
@@ -155,7 +163,15 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
     discovered.insert(ServiceName::try_new("secure-svc").expect("合法服务名"));
 
     let global_chain = build_global_plugin_chain(&[], &PluginInstanceCache::default()).unwrap();
-    let dynamic_routes = build_dynamic_routes(&base, &discovered, &global_chain, None);
+    let empty_registry =
+        build_compiled_route_registry(&base, &PluginInstanceCache::default(), None, false).unwrap();
+    let dynamic_routes = build_dynamic_routes(
+        &empty_registry,
+        &base.services,
+        &discovered,
+        &global_chain,
+        None,
+    );
     let route = &dynamic_routes
         .get("secure-svc")
         .expect("应自动生成兜底路由")
