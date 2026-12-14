@@ -75,7 +75,7 @@ pub struct CacheEntry {
 }
 
 /// 待写入缓存的请求中间状态
-pub(super) struct PendingCacheState {
+pub(crate) struct PendingCacheState {
     pub(super) cache_key: ResponseCacheKey,
     pub(super) status: u16,
     pub(super) headers: Arc<[(http::header::HeaderName, http::header::HeaderValue)]>,

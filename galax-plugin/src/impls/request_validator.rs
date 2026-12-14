@@ -43,8 +43,8 @@ pub struct RequestValidatorConfig {
     pub max_body_size: usize,
 }
 
-/// 暂存在 PluginCtx 中的请求体校验激活标记（零堆分配内联存储）
-struct ValidatorState;
+/// 暂存在 PluginCtx 中的请求体校验激活标记（零大小零堆分配）
+pub(crate) struct ValidatorState;
 
 /// 详细校验错误详情条目
 #[derive(Debug, Serialize)]

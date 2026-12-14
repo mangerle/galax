@@ -17,9 +17,9 @@ use std::sync::Arc;
 ///   (响应头已发,无法改状态码,仅能终止连接)。
 ///
 /// `max_request_size` / `max_response_size` 均可选,`None` 表示不限该方向。
-/// 请求级请求体/响应体累计字节数状态（存放于 `PluginCtx::protocol_states` 按 `TypeId` 隔离）。
-#[derive(Default)]
-struct BodySizeState {
+/// 请求级请求体/响应体累计字节数状态（存放于 `PluginCtx::slot_states` 按槽位隔离）。
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct BodySizeState {
     request_bytes: u64,
     response_bytes: u64,
 }

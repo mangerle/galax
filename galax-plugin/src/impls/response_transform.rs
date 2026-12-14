@@ -58,8 +58,8 @@ pub struct ResponseTransformConfig {
 }
 
 /// 暂存在 PluginCtx 中的转换状态
-struct ResponseTransformState {
-    collector: BodyBufferCollector,
+pub(crate) struct ResponseTransformState {
+    pub(crate) collector: BodyBufferCollector,
 }
 
 /// 响应体转换插件：对上游 JSON 响应体执行字段级脱敏、重构、增删与重命名。

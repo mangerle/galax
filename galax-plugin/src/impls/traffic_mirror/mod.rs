@@ -81,8 +81,8 @@ pub struct TrafficMirrorConfig {
     pub strip_headers: Vec<String>,
 }
 
-/// 暂存在 PluginCtx.protocol_state 中的镜像请求上下文。
-struct MirrorPendingState {
+/// 暂存在 PluginCtx 中的镜像请求上下文。
+pub(crate) struct MirrorPendingState {
     permit: OwnedSemaphorePermit,
     timeout: Duration,
     target_url: String,

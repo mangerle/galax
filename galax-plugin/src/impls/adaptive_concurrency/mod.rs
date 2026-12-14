@@ -206,7 +206,7 @@ pub(crate) fn default_probe_duration_secs() -> u64 {
 }
 
 /// 自适应在途状态守卫：确保在请求结束时仅释放一次并发槽位并精准统计 RTT
-struct AdaptiveRelease {
+pub(crate) struct AdaptiveRelease {
     controller: Arc<AdaptiveController>,
     start_time: Instant,
 }
@@ -218,7 +218,7 @@ impl crate::impls::ReleaseAction for AdaptiveRelease {
     }
 }
 
-type AdaptiveConcurrencyGuard = crate::impls::AtomicReleaseGuard<AdaptiveRelease>;
+pub(crate) type AdaptiveConcurrencyGuard = crate::impls::AtomicReleaseGuard<AdaptiveRelease>;
 
 struct AdaptiveRuntimeConfig {
     priority_header: http::header::HeaderName,

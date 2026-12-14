@@ -37,7 +37,7 @@ impl DelaySpec {
 }
 
 /// 可幂等释放的并发守卫载荷契约（由具体插件定义释放副作用）。
-pub(super) trait ReleaseAction {
+pub(crate) trait ReleaseAction {
     fn on_release(&self);
 }
 
@@ -46,7 +46,7 @@ pub(super) trait ReleaseAction {
 /// # 设计原理（Why）
 /// 收敛 `ConcurrencyLimit` 与 `AdaptiveConcurrency` 重复的 `AtomicBool` CAS 抢占与 `Drop`
 /// 样板；通过零大小特型静态分派保留内联存储体积（无 `FnOnce` 胖指针开销）。
-pub(super) struct AtomicReleaseGuard<T: ReleaseAction> {
+pub(crate) struct AtomicReleaseGuard<T: ReleaseAction> {
     payload: T,
     released: std::sync::atomic::AtomicBool,
 }

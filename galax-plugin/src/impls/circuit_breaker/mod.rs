@@ -224,9 +224,9 @@ impl GatewayPlugin for CircuitBreakerPlugin {
     }
 }
 
-/// 熔断器半开探测请求的上下文快照，通过 `PluginCtx::protocol_states` 隔离保存。
+/// 熔断器半开探测请求的上下文快照，通过 `PluginCtx::slot_states` 隔离保存。
 #[derive(Debug, Clone, Copy)]
-struct BreakerProbeState {
+pub(crate) struct BreakerProbeState {
     started_at: Option<Instant>,
 }
 

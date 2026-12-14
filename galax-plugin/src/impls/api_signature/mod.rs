@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 type HmacSha256 = Hmac<Sha256>;
 
 /// 请求级流式摘要校验状态（由请求级共享缓冲器统一纳入全局 `BodyMemoryBudget` 管控）
-struct BodyDigestState {
+pub(crate) struct BodyDigestState {
     hasher: Sha256,
 }
 

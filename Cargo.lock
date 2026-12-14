@@ -1622,7 +1622,6 @@ dependencies = [
  "parking_lot 0.12.5",
  "pingora",
  "prometheus",
- "regex",
  "rust-embed",
  "serde",
  "serde_json",
@@ -1631,7 +1630,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower-http 0.7.1",
- "validator",
  "yaml_serde",
 ]
 
@@ -1757,7 +1755,6 @@ dependencies = [
  "dashmap 6.2.1",
  "flate2",
  "galax-model",
- "galax-plugin-api",
  "hmac",
  "http",
  "inventory",
@@ -1767,6 +1764,7 @@ dependencies = [
  "mini-moka",
  "parking_lot 0.12.5",
  "pingora",
+ "proptest",
  "rand 0.10.4",
  "regex",
  "reqwest 0.13.5",
@@ -1780,22 +1778,6 @@ dependencies = [
  "url",
  "uuid",
  "zstd",
-]
-
-[[package]]
-name = "galax-plugin-api"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "bytes",
- "galax-model",
- "http",
- "inventory",
- "pingora",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "uuid",
 ]
 
 [[package]]
@@ -3670,28 +3652,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
  "toml_edit",
-]
-
-[[package]]
-name = "proc-macro-error-attr3"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e564d14133360e1ae169ffde5da25881b5fa47261665b8e5713c212c27799da"
-dependencies = [
- "proc-macro2",
- "quote",
-]
-
-[[package]]
-name = "proc-macro-error3"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f0d4471b3436c22106b21913b1dda531558918ae9b7ec55d58aa84b43552233"
-dependencies = [
- "proc-macro-error-attr3",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -5626,34 +5586,6 @@ checksum = "23b082222b4f6619906941c17eb2297fff4c2fb96cb60164170522942a200bd8"
 dependencies = [
  "outref",
  "vsimd",
-]
-
-[[package]]
-name = "validator"
-version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d68c6633c483df6780cc5277a417c7c2d1bceee2649d06c8ab6b0fd2dd3c81"
-dependencies = [
- "idna",
- "regex",
- "serde",
- "serde_derive",
- "serde_json",
- "url",
- "validator_derive",
-]
-
-[[package]]
-name = "validator_derive"
-version = "0.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "240e4b81c20a1d6d50d1d7265c658dfbd204e8b9ac4d80f3c931f39462196335"
-dependencies = [
- "darling",
- "proc-macro-error3",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

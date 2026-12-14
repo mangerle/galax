@@ -43,7 +43,7 @@ pub struct DebugHeadersConfig {
 }
 
 /// 调试状态暂存
-struct DebugState {
+pub(crate) struct DebugState {
     start_time: Instant,
 }
 

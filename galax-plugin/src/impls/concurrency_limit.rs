@@ -85,7 +85,7 @@ impl IpCounterTable {
 type IpGuardInfo = Option<(IpAddr, Arc<IpCounterTable>)>;
 
 /// 并发限制守卫载荷：请求结束时仅递减一次并发计数，且计数归零时主动清理 IP 记录。
-struct ConcurrencyRelease {
+pub(crate) struct ConcurrencyRelease {
     counter: Arc<AtomicUsize>,
     ip_info: IpGuardInfo,
 }
@@ -107,7 +107,7 @@ impl ReleaseAction for ConcurrencyRelease {
     }
 }
 
-type ConcurrencyGuard = AtomicReleaseGuard<ConcurrencyRelease>;
+pub(crate) type ConcurrencyGuard = AtomicReleaseGuard<ConcurrencyRelease>;
 
 /// 并发限制插件：限制同一时刻处理中的在途请求数，超出阈值直接快速失败熔断，保护后端免于过载雪崩。
 pub struct ConcurrencyLimitPlugin {

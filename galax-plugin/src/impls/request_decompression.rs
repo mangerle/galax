@@ -212,7 +212,7 @@ pub struct RequestDecompressionConfig {
 }
 
 /// 解压状态（紧凑 24 字节，可直接内联存放于 PluginCtx 槽位）
-struct RequestDecompressState {
+pub(crate) struct RequestDecompressState {
     algo: DecompressAlgo,
     decompressed_reservation: Option<BodyMemoryReservation>,
 }

@@ -28,8 +28,8 @@ pub struct RequestTransformConfig {
     pub max_body_size: usize,
 }
 
-/// 暂存在 GatewayCtx 中的转换激活标记（零堆分配内联存储）
-struct RequestTransformState;
+/// 暂存在 PluginCtx 中的转换激活标记（零大小零堆分配）
+pub(crate) struct RequestTransformState;
 
 /// 异步卸载阈值：请求体超过 16KB 时移交 `spawn_blocking` 执行 JSON 解析与序列化
 const BLOCKING_TRANSFORM_THRESHOLD: usize = 16 * 1024;

@@ -139,7 +139,7 @@ fn select_body_decode_mode(content_type: &str) -> DecodeMode {
 
 /// 暂存在 PluginCtx 中的 WAF 请求体状态与解码语义（仅 1 字节，零堆分配内联存储）
 #[derive(Clone, Copy)]
-struct WafBodyState(DecodeMode);
+pub(crate) struct WafBodyState(DecodeMode);
 
 impl Default for WafBodyState {
     fn default() -> Self {

@@ -4,11 +4,11 @@ mod runtime;
 
 use crate::runtime::BodyBudgetCell;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
+pub(crate) use config::PendingCacheState;
 pub use config::{CacheEntry, ResponseCacheConfig, ResponseCachePool};
 use config::{
-    PendingCacheState, SHARED_CACHE_DEFAULT_BYTES, SHARED_CACHE_DEFAULT_ENTRIES,
-    build_bounded_cache, is_not_modified_since, matches_if_none_match, parse_cache_control,
-    should_bypass_cache,
+    SHARED_CACHE_DEFAULT_BYTES, SHARED_CACHE_DEFAULT_ENTRIES, build_bounded_cache,
+    is_not_modified_since, matches_if_none_match, parse_cache_control, should_bypass_cache,
 };
 pub use key::ResponseCacheKey;
 use key::{CacheKeyScope, ResponseCacheKeyInput};
