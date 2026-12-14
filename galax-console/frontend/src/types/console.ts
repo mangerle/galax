@@ -1,0 +1,151 @@
+import type { RouteDefinitionDto, RouteTimeoutConfig } from '../utils/routeCodec';
+
+/** 插件视图项（与后端 build_plugin_view_list 返回结构对齐） */
+export interface PluginViewItem {
+  name: string;
+  title: string;
+  description: string;
+  category: string;
+  builtIn: boolean;
+  enabled: boolean;
+  priority: number;
+  configYaml: string;
+}
+
+/** 插件配置保存载荷 */
+export interface PluginConfigPayload {
+  enabled: boolean;
+  configYaml: string;
+  priority: number;
+}
+
+/** 服务实例展示数据 */
+export interface ServiceInstanceSummary {
+  ip: string;
+  port: number;
+  weight: number;
+  healthy: boolean;
+  protocol: string;
+  metadata: Record<string, string>;
+}
+
+/** 服务健康检查配置 */
+export interface HealthCheckConfig {
+  type: 'tcp' | 'http' | 'https';
+  path?: string;
+  interval_secs: number;
+  timeout_ms: number;
+  consecutive_success: number;
+  consecutive_failure: number;
+  parallel: boolean;
+}
+
+/** 服务聚合展示数据 */
+export interface ServiceSummary {
+  name: string;
+  port: number;
+  namespace: string;
+  service_type: string;
+  endpoints: string[];
+  instances: ServiceInstanceSummary[];
+  lb_policy?: string;
+  protocol?: string;
+  tls?: boolean;
+  health_check?: HealthCheckConfig | null;
+  timeout?: RouteTimeoutConfig | null;
+}
+
+/** 服务级配置更新载荷 */
+export interface ServiceConfigPayload {
+  lb_policy: string;
+  protocol: string;
+  tls: boolean;
+  health_check: HealthCheckConfig | null;
+  timeout: RouteTimeoutConfig | null;
+}
+
+/** 服务发现源类型 */
+export type DiscoverySourceType = 'Static' | 'Nacos' | 'Eureka' | 'Dns';
+
+/** 服务发现源展示数据 */
+export interface DiscoverySourceSummary {
+  id: string;
+  type: DiscoverySourceType;
+  enabled: boolean;
+  active: boolean;
+  config: Record<string, unknown>;
+}
+
+/** 域名配置 */
+export interface DomainConfig {
+  host: string;
+  https_mode: 'off' | 'on' | 'force';
+  certificate_id: string | null;
+}
+
+/** 证书摘要 */
+export interface CertificateSummary {
+  id: string;
+  cert: string;
+  domains: string[];
+  validity_start: string;
+  validity_end: string;
+}
+
+/** OpenAPI 来源 */
+export type OpenapiLocation =
+  | { type: 'local'; path: string }
+  | { type: 'remote'; url: string; refresh_interval?: number }
+  | { type: 'inline'; content: string };
+
+/** MCP 服务配置与运行态摘要 */
+export interface McpServiceSummary {
+  id: string;
+  enabled: boolean;
+  description?: string | null;
+  base_path?: string | null;
+  endpoint_path: string;
+  openapi: {
+    source: OpenapiLocation;
+    include?: string[];
+    exclude?: string[];
+  };
+  upstream?: string | null;
+  tool_count: number;
+  healthy: boolean;
+  error_msg?: string | null;
+}
+
+/** 用户列表项 */
+export interface UserView {
+  username: string;
+  role: 'admin' | 'user';
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 运行监控指标 */
+export interface SystemMetrics {
+  activeRequests: number;
+  wsActiveConnections: number;
+  routesCount: number;
+  configRebuildFailures: number;
+  routeMatchFailures: number;
+  requestsTotal: Array<{ route: string; method: string; status: string; value: number }>;
+  upstreamErrors: Array<{ route: string; errorType: string; value: number }>;
+  pluginShortCircuits: Array<{ route: string; plugin: string; status: string; value: number }>;
+  requestDuration: Array<{
+    route: string;
+    method: string;
+    count: number;
+    sum: number;
+    avgDurationMs: number;
+  }>;
+  cpuSecondsTotal: number;
+  memoryResidentBytes: number;
+  memoryVirtualBytes: number;
+  openFds: number;
+  maxFds: number;
+}
+
+export type { RouteDefinitionDto, RouteTimeoutConfig };
