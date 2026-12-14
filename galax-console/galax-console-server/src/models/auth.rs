@@ -78,6 +78,14 @@ pub struct UpdateUserRequest {
     pub role: Option<UserRole>,
 }
 
+/// 当前登录用户自助修改密码请求。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeOwnPasswordRequest {
+    pub old_password: String,
+    pub new_password: String,
+}
+
 /// 用户列表展示视图(不含 password_hash)。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

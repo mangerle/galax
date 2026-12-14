@@ -5,7 +5,7 @@ use galax_model::{UserDefinition, UserRole};
 
 use super::load_config_snapshot;
 use super::security::{
-    hash_password, now_secs, validate_password_strength, validate_username_format,
+    hash_password, now_secs, validate_password_strength, validate_username_format, verify_password,
 };
 
 /// 控制台用户配置应用服务。
@@ -194,5 +194,119 @@ impl UserApplication {
             .await?;
         log::info!("控制台首个管理员初始化完成 [username={}]", username);
         Ok(())
+    }
+
+    /// 当前登录用户校验原密码后修改自身密码，同步更新 `updated_at` 以吊销旧会话令牌。
+    pub(crate) async fn change_own_password(
+        &self,
+        username: &str,
+        old_password: String,
+        new_password: String,
+    ) -> ConfigStoreResult<()> {
+        if old_password.len() > 72 {
+            return Err(StoreError::Validation(
+                "原密码长度不能超过 72 字节".to_string(),
+            ));
+        }
+        validate_password_strength(&new_password)
+            .map_err(|error| StoreError::Validation(error.to_string()))?;
+        if old_password == new_password {
+            return Err(StoreError::Validation(
+                "新密码不能与当前密码相同".to_string(),
+            ));
+        }
+
+        let snapshot = load_config_snapshot(&self.store)
+            .await
+            .map_err(|error| StoreError::from_anyhow("读取用户配置", error))?;
+        let current_hash = snapshot
+            .admin()
+            .users
+            .iter()
+            .find(|item| item.username.eq_ignore_ascii_case(username))
+            .map(|item| item.password_hash.clone())
+            .ok_or_else(|| StoreError::NotFound(format!("用户 [{username}] 不存在")))?;
+
+        if !verify_password(old_password, current_hash).await {
+            return Err(StoreError::Validation("原密码错误".to_string()));
+        }
+
+        let new_hash = hash_password(new_password)
+            .await
+            .map_err(|error| StoreError::from_anyhow("哈希用户新密码", error))?;
+        let now = now_secs() as i64;
+        let target = username.to_string();
+        self.store
+            .modify_all(Box::new(move |config| {
+                let admin = config.admin_mut();
+                let user = admin
+                    .users
+                    .iter_mut()
+                    .find(|item| item.username.eq_ignore_ascii_case(&target))
+                    .ok_or_else(|| StoreError::NotFound(format!("用户 [{target}] 不存在")))?;
+                user.password_hash = new_hash;
+                user.updated_at = now;
+                Ok(())
+            }))
+            .await?;
+        log::info!("用户 [username={}] 自助修改密码成功", username);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use galax_config::FileConfigStore;
+    use std::fs;
+    use tempfile::{TempDir, tempdir};
+
+    use super::*;
+
+    fn test_user_app() -> (TempDir, UserApplication) {
+        let dir = tempdir().expect("临时目录应创建成功");
+        let path = dir.path().join("gateway-dynamic.yaml");
+        fs::write(&path, "{}\n").expect("测试配置应写入成功");
+        let store: Arc<dyn ConfigStore> =
+            Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+        (dir, UserApplication::new(store))
+    }
+
+    #[tokio::test]
+    async fn change_own_password_validates_old_password_and_updates_hash() {
+        let (_dir, app) = test_user_app();
+        app.initialize_admin("admin".to_string(), "Admin12345".to_string())
+            .await
+            .expect("初始化管理员应成功");
+        app.create("alice".to_string(), UserRole::User, "Pass12345".to_string())
+            .await
+            .expect("创建用户应成功");
+
+        // 原密码错误应返回校验失败
+        let err = app
+            .change_own_password("alice", "WrongPass1".to_string(), "NewPass123".to_string())
+            .await
+            .expect_err("原密码错误应拒绝");
+        assert!(matches!(err, StoreError::Validation(_)));
+
+        // 新旧密码相同应拒绝
+        let same_err = app
+            .change_own_password("alice", "Pass12345".to_string(), "Pass12345".to_string())
+            .await
+            .expect_err("新旧密码相同应拒绝");
+        assert!(matches!(same_err, StoreError::Validation(_)));
+
+        // 正确原密码应更新成功且可用新密码验签
+        app.change_own_password("alice", "Pass12345".to_string(), "NewPass123".to_string())
+            .await
+            .expect("正常改密应成功");
+        let users = app.list().await.expect("读取用户列表应成功");
+        let alice = users
+            .iter()
+            .find(|u| u.username == "alice")
+            .expect("应存在 alice 用户");
+        assert!(
+            verify_password("NewPass123".to_string(), alice.password_hash.clone()).await,
+            "新密码应能通过 argon2 验证"
+        );
     }
 }

@@ -91,6 +91,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
     let protected_router = Router::new()
         .route("/session/logout", post(logout_handler))
         .route("/user/info", get(user_info_handler))
+        .route("/user/password", put(change_own_password_handler))
         .route("/system/metrics", get(metrics_handler))
         .route("/routes", get(get_routes).post(create_route))
         .route("/routes/{id}", put(update_route).delete(delete_route))

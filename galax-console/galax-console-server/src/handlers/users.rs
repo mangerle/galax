@@ -11,7 +11,7 @@ use axum::{
 };
 
 use super::common::*;
-use crate::models::{CreateUserRequest, UpdateUserRequest, UserView};
+use crate::models::{ChangeOwnPasswordRequest, CreateUserRequest, UpdateUserRequest, UserView};
 use crate::service::AppState;
 
 /// 列出全部用户，不返回 password_hash。
@@ -59,5 +59,22 @@ pub async fn delete_user(
         return Err(ApiError::conflict("不能删除当前登录的用户"));
     }
     state.user_app().delete(&username).await?;
+    ok_json(())
+}
+
+/// 当前登录用户自助修改密码，成功后原有 JWT 将在下一次校验时失效。
+pub async fn change_own_password_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
+    Json(payload): Json<ChangeOwnPasswordRequest>,
+) -> ApiResult<()> {
+    state
+        .user_app()
+        .change_own_password(
+            &current.username,
+            payload.old_password,
+            payload.new_password,
+        )
+        .await?;
     ok_json(())
 }

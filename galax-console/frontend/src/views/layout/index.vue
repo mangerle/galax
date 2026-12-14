@@ -81,11 +81,60 @@
         </a-layout-content>
       </a-layout>
     </a-layout>
+
+    <!-- 当前登录用户自助修改密码弹窗 -->
+    <a-modal
+      v-model:open="passwordModalVisible"
+      title="修改密码"
+      :confirm-loading="passwordSubmitting"
+      @ok="handlePasswordSubmit"
+      @cancel="closePasswordModal"
+    >
+      <a-form ref="passwordFormRef" :model="passwordForm" layout="vertical">
+        <a-form-item
+          label="原密码"
+          name="oldPassword"
+          :rules="[{ required: true, message: '请输入原密码' }]"
+        >
+          <a-input-password
+            v-model:value="passwordForm.oldPassword"
+            placeholder="请输入当前密码"
+            autocomplete="current-password"
+          />
+        </a-form-item>
+        <a-form-item
+          label="新密码"
+          name="newPassword"
+          :rules="[
+            { required: true, message: '请输入新密码' },
+            { min: 8, max: 72, message: '密码长度须为 8-72 位' },
+            { pattern: /^(?=.*[A-Za-z])(?=.*\d).+$/, message: '密码必须同时包含字母和数字' }
+          ]"
+        >
+          <a-input-password
+            v-model:value="passwordForm.newPassword"
+            placeholder="8-72 位，必须同时包含字母和数字"
+            autocomplete="new-password"
+          />
+        </a-form-item>
+        <a-form-item
+          label="确认新密码"
+          name="confirmPassword"
+          :rules="[{ validator: validateConfirmPassword, trigger: 'change' }]"
+        >
+          <a-input-password
+            v-model:value="passwordForm.confirmPassword"
+            placeholder="请再次输入新密码"
+            autocomplete="new-password"
+          />
+        </a-form-item>
+      </a-form>
+    </a-modal>
   </a-layout>
 </template>
 
 <script lang="ts" setup>
-import { computed, ref } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useUserStore } from '../../stores/user';
 import { message } from 'ant-design-vue';
@@ -157,6 +206,57 @@ const handleMenuSelect = ({ key }: { key: string }) => {
   router.push(key);
 };
 
+const passwordModalVisible = ref(false);
+const passwordSubmitting = ref(false);
+const passwordFormRef = ref();
+const passwordForm = reactive({
+  oldPassword: '',
+  newPassword: '',
+  confirmPassword: '',
+});
+
+const validateConfirmPassword = (_: unknown, value: string): Promise<void> => {
+  if (!value) {
+    return Promise.reject('请再次输入新密码');
+  }
+  if (value !== passwordForm.newPassword) {
+    return Promise.reject('两次输入的新密码不一致');
+  }
+  return Promise.resolve();
+};
+
+const closePasswordModal = () => {
+  passwordModalVisible.value = false;
+  passwordForm.oldPassword = '';
+  passwordForm.newPassword = '';
+  passwordForm.confirmPassword = '';
+};
+
+const handlePasswordSubmit = async () => {
+  try {
+    await passwordFormRef.value.validate();
+  } catch {
+    return;
+  }
+  passwordSubmitting.value = true;
+  try {
+    await request.put('/user/password', {
+      oldPassword: passwordForm.oldPassword,
+      newPassword: passwordForm.newPassword,
+    });
+    closePasswordModal();
+    localStorage.removeItem('token');
+    userStore.reset();
+    message.success('密码修改成功，请使用新密码重新登录');
+    router.push('/login');
+  } catch (error: any) {
+    const msg = error?.response?.data?.message || error?.message || '修改密码失败';
+    message.error(msg);
+  } finally {
+    passwordSubmitting.value = false;
+  }
+};
+
 const handleMenuClick = async ({ key }: { key: string }) => {
   if (key === 'logout') {
     try {
@@ -169,11 +269,10 @@ const handleMenuClick = async ({ key }: { key: string }) => {
     message.success('已安全退出登录');
     router.push('/login');
   } else if (key === 'changePassword') {
-    if (userStore.isAdmin()) {
-      router.push('/user');
-    } else {
-      message.info('请联系管理员修改密码');
-    }
+    passwordForm.oldPassword = '';
+    passwordForm.newPassword = '';
+    passwordForm.confirmPassword = '';
+    passwordModalVisible.value = true;
   }
 };
 
