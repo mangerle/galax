@@ -1,10 +1,10 @@
 use axum::Router;
 #[cfg(feature = "embed")]
 use axum::{http::StatusCode, response::IntoResponse};
-#[cfg(feature = "runtime-assets")]
+#[cfg(all(feature = "runtime-assets", not(feature = "embed")))]
 use std::path::{Path, PathBuf};
 
-#[cfg(feature = "runtime-assets")]
+#[cfg(all(feature = "runtime-assets", not(feature = "embed")))]
 use tower_http::services::{ServeDir, ServeFile};
 
 // 如果启用了编译期嵌入特性，声明嵌入前端资源的结构体
@@ -45,7 +45,7 @@ pub fn setup_frontend_routing(app: Router) -> Router {
     app.fallback(fallback_embed_handler)
 }
 
-#[cfg(feature = "runtime-assets")]
+#[cfg(all(feature = "runtime-assets", not(feature = "embed")))]
 pub fn setup_frontend_routing(app: Router) -> Router {
     let frontend_dist_path = if Path::new("./dist").exists() {
         PathBuf::from("./dist")

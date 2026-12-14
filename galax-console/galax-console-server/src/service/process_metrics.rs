@@ -95,7 +95,9 @@ mod non_linux_process_collector {
                 if let Some(process) = sys.process(self.pid) {
                     self.resident_memory.set(process.memory() as f64);
                     self.virtual_memory.set(process.virtual_memory() as f64);
-                    self.cpu_total.set(process.run_time() as f64);
+                    // accumulated_cpu_time 返回毫秒级累计 CPU 耗时，转换为秒以对齐 process_cpu_seconds_total 语义。
+                    self.cpu_total
+                        .set(process.accumulated_cpu_time() as f64 / 1000.0);
                 }
             }
         }

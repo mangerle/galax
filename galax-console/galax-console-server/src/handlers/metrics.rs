@@ -85,6 +85,7 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> ApiResult<Sy
     let mut routes_count = 0;
     let mut config_rebuild_failures = 0;
     let mut route_match_failures = 0;
+    let mut auth_fail_closed_total = 0;
     let mut requests_total = Vec::new();
     let mut upstream_errors = Vec::new();
     let mut plugin_short_circuits = Vec::new();
@@ -114,8 +115,17 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> ApiResult<Sy
                 "galax_route_match_failures_total" => {
                     route_match_failures = get_counter_u64(m);
                 }
+                "galax_console_auth_fail_closed_total" => {
+                    auth_fail_closed_total = get_counter_u64(m);
+                }
                 "process_cpu_seconds_total" => {
-                    cpu_seconds_total = m.get_counter().get_value();
+                    // Linux ProcessCollector 导出 Counter，非 Linux sysinfo 导出 Gauge，
+                    // 兼容两种原型字段以避免跨平台永远读出 0.0。
+                    cpu_seconds_total = if m.has_counter() {
+                        m.get_counter().get_value()
+                    } else {
+                        m.get_gauge().get_value()
+                    };
                 }
                 "process_resident_memory_bytes" => {
                     memory_resident_bytes = get_gauge_u64(m);
@@ -152,6 +162,7 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> ApiResult<Sy
         routes_count,
         config_rebuild_failures,
         route_match_failures,
+        auth_fail_closed_total,
         requests_total,
         upstream_errors,
         plugin_short_circuits,

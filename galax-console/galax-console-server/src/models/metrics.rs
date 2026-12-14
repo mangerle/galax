@@ -8,6 +8,7 @@ pub struct SystemMetrics {
     pub routes_count: i64,
     pub config_rebuild_failures: u64,
     pub route_match_failures: u64,
+    pub auth_fail_closed_total: u64,
     pub requests_total: Vec<RequestMetric>,
     pub upstream_errors: Vec<UpstreamErrorMetric>,
     pub plugin_short_circuits: Vec<PluginShortCircuitMetric>,

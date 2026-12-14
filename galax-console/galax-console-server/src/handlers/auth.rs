@@ -134,7 +134,7 @@ async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole,
         Some(cfg) => is_user_record_valid(&cfg.admin().users, username, role, iat),
         None => {
             log::error!("鉴权回查读取配置失败且无历史快照，按 fail-closed 策略拒绝放行");
-            state.metrics.record_auth_fail_open();
+            state.metrics.record_auth_fail_closed();
             false
         }
     }

@@ -177,6 +177,7 @@ async fn start_console_server(
                 .serve(make_svc)
                 .await;
             watch_task.abort();
+            let _ = watch_task.await;
             res?;
         }
         _ => {
@@ -260,44 +261,57 @@ impl pingora::services::Service for ConsoleService {
             self.system_info.console_port
         );
 
+        // 将 Pingora 停机信号桥接到子级取消令牌，使内部 axum / axum_server
+        // 统一走优雅停机路径，避免外层 select! 直接 drop 服务 Future 导致在途请求中断。
+        let service_shutdown = self.shutdown_token.child_token();
+        let bridge_token = service_shutdown.clone();
+        let mut pingora_shutdown = shutdown.clone();
+        let shutdown_bridge = tokio::spawn(async move {
+            tokio::select! {
+                _ = pingora_shutdown.changed() => {
+                    log::info!("控制台服务收到 Pingora 优雅停机信号，正在通知 HTTP 服务平滑退出");
+                    bridge_token.cancel();
+                }
+                _ = bridge_token.cancelled() => {}
+            }
+        });
+
         // 运行期异常退出后循环重启(带退避):控制台是管理面,一次 bind/serve
         // 失败(如端口被占用后释放、serve 瞬时错误)就永久下线会让运维失去
         // 全部管理入口,直至进程重启。启动失败的根源配置错误由前置校验拦截,
         // 这里兜底的是运行期瞬态故障。
         let mut retry_delay = std::time::Duration::from_secs(1);
         loop {
-            let next = tokio::select! {
-                res = start_console_server(ConsoleServerParams {
-                    config_store: store.clone(),
-                    system_info: self.system_info.clone(),
-                    jwt_secret: self.jwt_secret.clone(),
-                    runtime: self.runtime.clone(),
-                    tls_cert: self.tls_cert.clone(),
-                    tls_key: self.tls_key.clone(),
-                    shutdown_token: self.shutdown_token.clone(),
-                }) => {
-                    match res {
-                        Ok(()) => {
-                            log::info!("控制台服务正常退出");
-                            break;
-                        }
-                        Err(e) => {
-                            log::error!("控制台服务异常退出,{} 秒后重启: {:?}", retry_delay.as_secs(), e);
-                            Some(retry_delay)
-                        }
-                    }
-                }
-                _ = shutdown.changed() => {
-                    log::info!("控制台服务收到优雅停机信号，退出");
+            match start_console_server(ConsoleServerParams {
+                config_store: store.clone(),
+                system_info: self.system_info.clone(),
+                jwt_secret: self.jwt_secret.clone(),
+                runtime: self.runtime.clone(),
+                tls_cert: self.tls_cert.clone(),
+                tls_key: self.tls_key.clone(),
+                shutdown_token: service_shutdown.clone(),
+            })
+            .await
+            {
+                Ok(()) => {
+                    log::info!("控制台服务正常退出");
                     break;
                 }
-            };
-            if next.is_none() {
-                break;
+                Err(e) => {
+                    if service_shutdown.is_cancelled() {
+                        log::info!("控制台服务在停机阶段退出: {:?}", e);
+                        break;
+                    }
+                    log::error!(
+                        "控制台服务异常退出,{} 秒后重启: {:?}",
+                        retry_delay.as_secs(),
+                        e
+                    );
+                }
             }
             tokio::select! {
                 _ = tokio::time::sleep(retry_delay) => {}
-                _ = shutdown.changed() => {
+                _ = service_shutdown.cancelled() => {
                     log::info!("控制台服务退避等待期间收到停机信号，正在退出");
                     break;
                 }
@@ -305,6 +319,9 @@ impl pingora::services::Service for ConsoleService {
             // 退避封顶 30s:持续失败的场景下日志/重试频率收敛
             retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
         }
+
+        service_shutdown.cancel();
+        let _ = shutdown_bridge.await;
     }
 
     fn name(&self) -> &str {
