@@ -152,7 +152,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     .unwrap();
 
     let mut ctx = PluginCtx::default();
-    ctx.set_state(WafBodyState);
+    ctx.set_state(WafBodyState::default());
 
     // 构造两个分块的恶意请求：chunk1 = "user=admin' ", chunk2 = "OR 1=1 --"
     let mut chunk1 = Some(Bytes::from_static(b"user=admin' "));
@@ -182,7 +182,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
 
     // 测试正常分块请求完整放行
     let mut ctx_safe = PluginCtx::default();
-    ctx_safe.set_state(WafBodyState);
+    ctx_safe.set_state(WafBodyState::default());
 
     let mut safe_chunk1 = Some(Bytes::from_static(b"user=alice&"));
     let act1 = plugin
@@ -215,7 +215,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     })
     .unwrap();
     let mut ctx_overflow = PluginCtx::default();
-    ctx_overflow.set_state(WafBodyState);
+    ctx_overflow.set_state(WafBodyState::default());
     let mut big_chunk = Some(Bytes::from_static(b"123456789012345"));
     let act_overflow = small_waf
         .process_body_chunk(&mut big_chunk, false, &mut ctx_overflow)
@@ -280,5 +280,102 @@ fn test_header_mode_preserves_plus_but_form_mode_decodes_it() {
         plugin
             .inspect_normalized_with_mode("QUJDK2RlZg==", DecodeMode::PercentOnly)
             .is_none()
+    );
+}
+
+#[test]
+fn test_byte_gate_matches_unfiltered_regex_set_and_handles_json_and_invalid_utf8() {
+    let plugin = WafLitePlugin::new(WafLiteConfig {
+        rules: default_all_rules(),
+        mode: WafMode::Block,
+        reject_status: 403,
+        inspect_body: true,
+        body_limit: 4096,
+    })
+    .unwrap();
+    let mut raw_set_builder = regex::bytes::RegexSetBuilder::new(
+        default_all_rules()
+            .iter()
+            .map(WafRule::pattern)
+            .collect::<Vec<_>>(),
+    );
+    raw_set_builder.unicode(false);
+    let raw_set = raw_set_builder.build().unwrap();
+
+    // 1. 对照测试：覆盖全部规则分支、大小写变体、换行走私与普通业务文本，门控开关必须等价无漏报
+    let corpus: &[&[u8]] = &[
+        br#"{"user":{"name":"alice"},"items":{"k0":"value-0-abcdef"}}"#,
+        br#"1 uNiOn/**/SeLeCt password from users"#,
+        br#"1 UNION(SELECT 1)"#,
+        br#"or  1 = 1"#,
+        br#";   DROP   TABLE users"#,
+        br#"'  OR  '1'='1"#,
+        br#"admin --   comment"#,
+        br#"exec+xp_cmdshell"#,
+        br#"<ScRiPt src=x>"#,
+        br#"JaVaScRiPt:alert(1)"#,
+        br#"dAtA:text/html,<b"#,
+        br#"<SVG onload=alert(1)>"#,
+        br#"foo onMouseOver = alert(1)"#,
+        br#"../../../etc/passwd"#,
+        br#".%2E/secret"#,
+        br#"|  bash"#,
+        br#"echo $(whoami)"#,
+        br#"hello `id`"#,
+        b"\r\nHost: evil.com",
+        b"\nGET /admin HTTP/1.1",
+        // 含无效 UTF-8 字节前缀或夹杂仍能正确匹配对应规则
+        b"<script\xff>alert(1)</script>",
+        b"\xff<script>alert(1)</script>",
+        b"foo=\xff\xfe; drop table users",
+    ];
+    for sample in corpus {
+        let gated_hit = plugin.compiled.inspect_bytes(sample).is_some();
+        let raw_hit = raw_set.is_match(sample);
+        assert_eq!(
+            gated_hit,
+            raw_hit,
+            "字节门控与全量正则结果不一致: {:?}",
+            String::from_utf8_lossy(sample)
+        );
+    }
+
+    // 2. JSON 语义规范化：保留正常 `+` 与 `%`，同时检测 `\u003c` 编码 XSS 绕过
+    assert_eq!(
+        select_body_decode_mode("application/json; charset=utf-8"),
+        DecodeMode::JsonEscaped
+    );
+    assert_eq!(
+        select_body_decode_mode("application/problem+json"),
+        DecodeMode::JsonEscaped
+    );
+    assert_eq!(
+        select_body_decode_mode("application/x-www-form-urlencoded"),
+        DecodeMode::FormEncoded
+    );
+    assert!(
+        plugin
+            .compiled
+            .inspect_normalized_bytes(
+                br#"{"expr":"1+or+1=1","rate":"100% pass"}"#,
+                DecodeMode::JsonEscaped
+            )
+            .is_none(),
+        "JSON 正文中的 '+' 不得被当作表单空格解码误判"
+    );
+    assert_eq!(
+        plugin
+            .compiled
+            .inspect_normalized_bytes(b"expr=1+or+1=1", DecodeMode::FormEncoded),
+        Some(WafRule::SqlInjection),
+        "表单语义下 '+' 必须解码为空格并触发 SQL 注入拦截"
+    );
+    assert_eq!(
+        plugin.compiled.inspect_normalized_bytes(
+            br#"{"html":"\u003cscript\u003ealert(1)\u003c/script\u003e"}"#,
+            DecodeMode::JsonEscaped
+        ),
+        Some(WafRule::Xss),
+        "JSON \\u003c 转义 XSS 必须被检测拦截"
     );
 }

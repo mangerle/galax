@@ -4,18 +4,17 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use bytes::Bytes;
-use galax_model::url_util::{percent_decode, percent_decode_preserving_plus};
 use pingora::proxy::Session;
-use regex::RegexSet;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-/// 多轮 URL 解码检测最大轮数：覆盖常见双重/三重编码绕过，同时防止大请求体陷入 CPU 放大。
-const MAX_DECODE_ROUNDS: usize = 3;
+mod scanner;
+use scanner::{CompiledWafRules, DecodeMode};
+
 /// 拦截日志回显片段的最大字节长度，防止超长载荷打爆日志存储。
 const MAX_LOG_SNIPPET_BYTES: usize = 128;
-/// 请求体大于该阈值时将多轮 URL 解码与 RegexSet 扫描卸载到 `spawn_blocking`，避免阻塞 Tokio Worker。
+/// 请求体大于该阈值时将多轮解码与门控正则扫描卸载到 `spawn_blocking`，避免阻塞 Tokio Worker。
 const WAF_BODY_OFFLOAD_THRESHOLD: usize = 8 * 1024;
 
 /// 按 UTF-8 字符边界安全截断日志片段，防止超长载荷写满日志。
@@ -101,12 +100,6 @@ pub enum WafMode {
     Detect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecodeMode {
-    PercentOnly,
-    FormEncoded,
-}
-
 /// WafLite 插件配置
 #[derive(Debug, Clone, Deserialize)]
 pub struct WafLiteConfig {
@@ -127,52 +120,25 @@ pub struct WafLiteConfig {
     pub body_limit: usize,
 }
 
-/// 暂存在 PluginCtx 中的 WAF 请求体激活标记（零堆分配内联存储）
-struct WafBodyState;
-
-struct CompiledWafRules {
-    rules: Vec<WafRule>,
-    regex_set: RegexSet,
+/// 根据请求 `Content-Type` 选择最匹配的请求体规范化模式，避免对 JSON 误用表单 `+`/`%` 解码。
+fn select_body_decode_mode(content_type: &str) -> DecodeMode {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("application/json")
+        || media_type.len() > 5 && media_type[media_type.len() - 5..].eq_ignore_ascii_case("+json")
+    {
+        DecodeMode::JsonEscaped
+    } else {
+        DecodeMode::FormEncoded
+    }
 }
 
-impl CompiledWafRules {
-    fn inspect_text(&self, text: &str) -> Option<WafRule> {
-        if text.is_empty() {
-            return None;
-        }
-        let matches = self.regex_set.matches(text);
-        matches
-            .into_iter()
-            .next()
-            .and_then(|idx| self.rules.get(idx).copied())
-    }
+/// 暂存在 PluginCtx 中的 WAF 请求体状态与解码语义（仅 1 字节，零堆分配内联存储）
+#[derive(Clone, Copy)]
+struct WafBodyState(DecodeMode);
 
-    fn inspect_normalized_with_mode(&self, text: &str, mode: DecodeMode) -> Option<WafRule> {
-        if let Some(rule) = self.inspect_text(text) {
-            return Some(rule);
-        }
-        let needs_decode = match mode {
-            DecodeMode::PercentOnly => text.contains('%'),
-            DecodeMode::FormEncoded => text.contains('%') || text.contains('+'),
-        };
-        if !needs_decode {
-            return None;
-        }
-        let mut current = text.to_string();
-        for _ in 0..MAX_DECODE_ROUNDS {
-            let decoded = match mode {
-                DecodeMode::PercentOnly => percent_decode_preserving_plus(&current),
-                DecodeMode::FormEncoded => percent_decode(&current),
-            };
-            if decoded == current {
-                break;
-            }
-            if let Some(rule) = self.inspect_text(&decoded) {
-                return Some(rule);
-            }
-            current = decoded;
-        }
-        None
+impl Default for WafBodyState {
+    fn default() -> Self {
+        Self(DecodeMode::FormEncoded)
     }
 }
 
@@ -199,15 +165,10 @@ impl WafLitePlugin {
             anyhow::bail!("body_limit 不能为 0");
         }
 
-        let patterns: Vec<&str> = config.rules.iter().map(|r| r.pattern()).collect();
-        let regex_set = RegexSet::new(&patterns)
-            .map_err(|e| anyhow::anyhow!("编译 WAF 正则规则集失败: {:?}", e))?;
+        let compiled = CompiledWafRules::compile(&config.rules)?;
 
         Ok(Self {
-            compiled: Arc::new(CompiledWafRules {
-                rules: config.rules,
-                regex_set,
-            }),
+            compiled: Arc::new(compiled),
             mode: config.mode,
             reject_status: config.reject_status,
             inspect_body: config.inspect_body,
@@ -217,12 +178,13 @@ impl WafLitePlugin {
     }
 
     fn inspect_normalized_with_mode(&self, text: &str, mode: DecodeMode) -> Option<WafRule> {
-        self.compiled.inspect_normalized_with_mode(text, mode)
+        self.compiled
+            .inspect_normalized_bytes(text.as_bytes(), mode)
     }
 
     #[cfg(test)]
     fn inspect_text(&self, text: &str) -> Option<WafRule> {
-        self.compiled.inspect_text(text)
+        self.compiled.inspect_bytes(text.as_bytes())
     }
 
     #[cfg(test)]
@@ -262,9 +224,9 @@ impl WafLitePlugin {
         end_of_stream: bool,
         ctx: &mut PluginCtx,
     ) -> anyhow::Result<PluginAction> {
-        if !ctx.has_state::<WafBodyState>() {
+        let Some(body_state) = ctx.get_state::<WafBodyState>().copied() else {
             return Ok(PluginAction::Continue);
-        }
+        };
 
         let full_bytes = match ctx.drive_shared_request_body(
             "WafLite",
@@ -280,10 +242,9 @@ impl WafLitePlugin {
         if full_bytes.is_empty() {
             return Ok(PluginAction::Continue);
         }
-        let text = String::from_utf8_lossy(&full_bytes);
         let hit_rule = self
             .compiled
-            .inspect_normalized_with_mode(&text, DecodeMode::FormEncoded);
+            .inspect_normalized_bytes(&full_bytes, body_state.0);
         Ok(Self::apply_body_inspection_result(
             full_bytes,
             hit_rule,
@@ -357,17 +318,18 @@ impl GatewayPlugin for WafLitePlugin {
                 }
             }
 
-            // 3. 扫描请求头(包含 Referer/User-Agent 等可能携带 URL 编码载荷的请求头)
+            // 3. 扫描请求头(直接按原始字节检测，避免非 UTF-8 Header 绕过检查，仅命中时按需脱敏日志)
             for (name, value) in req_header.headers.iter() {
-                if let Ok(v_str) = value.to_str()
-                    && let Some(rule) =
-                        self.inspect_normalized_with_mode(v_str, DecodeMode::PercentOnly)
+                if let Some(rule) = self
+                    .compiled
+                    .inspect_normalized_bytes(value.as_bytes(), DecodeMode::PercentOnly)
                 {
+                    let val_lossy = String::from_utf8_lossy(value.as_bytes());
                     log::warn!(
                         "WafLite 触发规则 [{}] 于 Header [{}]: {}, mode={:?}",
                         rule.name(),
                         name,
-                        redact_header_for_log(name.as_str(), v_str),
+                        redact_header_for_log(name.as_str(), &val_lossy),
                         self.mode
                     );
                     if self.mode == WafMode::Block {
@@ -404,7 +366,7 @@ impl GatewayPlugin for WafLitePlugin {
                     if let Some(hint) = crate::parse_content_length(&req_header.headers) {
                         ctx.hint_request_body_capacity(hint);
                     }
-                    ctx.set_state(WafBodyState);
+                    ctx.set_state(WafBodyState(select_body_decode_mode(content_type)));
                 }
             }
 
@@ -419,9 +381,9 @@ impl GatewayPlugin for WafLitePlugin {
         end_of_stream: bool,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        if !ctx.has_state::<WafBodyState>() {
+        let Some(body_state) = ctx.get_state::<WafBodyState>().copied() else {
             return HookOutput::Ready(Ok(PluginAction::Continue));
-        }
+        };
         let full_bytes = match ctx.drive_shared_request_body(
             "WafLite",
             self.body_limit,
@@ -441,6 +403,7 @@ impl GatewayPlugin for WafLitePlugin {
             return HookOutput::Ready(Ok(PluginAction::Continue));
         }
 
+        let decode_mode = body_state.0;
         if full_bytes.len() > WAF_BODY_OFFLOAD_THRESHOLD {
             let compiled = Arc::clone(&self.compiled);
             let mode = self.mode;
@@ -448,8 +411,7 @@ impl GatewayPlugin for WafLitePlugin {
             return HookOutput::pending(async move {
                 let bytes_for_scan = full_bytes.clone();
                 let hit_rule = tokio::task::spawn_blocking(move || {
-                    let text = String::from_utf8_lossy(&bytes_for_scan);
-                    compiled.inspect_normalized_with_mode(&text, DecodeMode::FormEncoded)
+                    compiled.inspect_normalized_bytes(&bytes_for_scan, decode_mode)
                 })
                 .await
                 .map_err(|error| {
@@ -469,10 +431,9 @@ impl GatewayPlugin for WafLitePlugin {
             });
         }
 
-        let text = String::from_utf8_lossy(&full_bytes);
         let hit_rule = self
             .compiled
-            .inspect_normalized_with_mode(&text, DecodeMode::FormEncoded);
+            .inspect_normalized_bytes(&full_bytes, decode_mode);
         HookOutput::Ready(Ok(Self::apply_body_inspection_result(
             full_bytes,
             hit_rule,
@@ -497,9 +458,7 @@ impl GatewayPluginWithConfig for WafLitePlugin {
         if config.body_limit == 0 {
             return Err(anyhow::anyhow!("body_limit 不能为 0").into());
         }
-        let patterns: Vec<&str> = config.rules.iter().map(|rule| rule.pattern()).collect();
-        RegexSet::new(&patterns)
-            .map_err(|e| anyhow::anyhow!("编译 WAF 正则规则集失败: {:?}", e))?;
+        CompiledWafRules::compile(&config.rules)?;
         Ok(())
     }
 
