@@ -8,6 +8,7 @@ pub(crate) mod metrics_labels;
 pub mod path;
 pub mod peer;
 pub mod plugin_runner;
+pub(crate) mod short_circuit;
 pub mod timeout;
 
 pub use access_log::set_access_log_query_policy;

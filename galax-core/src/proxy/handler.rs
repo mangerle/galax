@@ -10,9 +10,9 @@ use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
 use galax_router::{RouteEntry, UpstreamTarget};
 
-use super::filter::{record_plugin_short_circuit, record_short_circuit};
 use super::plugin_runner::{RequestPluginOutcome, run_request_body_filters};
 use super::proxy_err;
+use super::short_circuit::{record_plugin_short_circuit, record_short_circuit};
 use crate::engine::ProxyEngine;
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::mcp::{self, McpSessionHandler};

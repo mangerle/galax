@@ -17,6 +17,13 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) {
         ctx.release_target_instance();
+        let recorded_elapsed_secs = Self::record_logging_metrics(session, ctx);
+        Self::run_logging_plugins_and_passive_health(session, e, ctx);
+        Self::emit_access_log(session, ctx, recorded_elapsed_secs);
+    }
+
+    /// 回收活跃连接计数并记录请求次数与端到端耗时指标，返回已采集耗时供访问日志复用。
+    fn record_logging_metrics(session: &Session, ctx: &mut ProxyCtx) -> Option<f64> {
         if ctx.plugin.request_start.is_some() {
             ctx.metrics.active_requests.dec();
         }
@@ -24,36 +31,41 @@ impl ProxyEngine {
             ctx.metrics.ws_active_connections.dec();
         }
 
-        let mut recorded_elapsed_secs: Option<f64> = None;
-        {
-            let method = session.req_header().method.as_str();
-            let route = ctx.route_id();
-            let metric_cache = ctx
-                .matched_entry
-                .as_ref()
-                .map_or(&ctx.metrics.unmatched_metrics, |entry| &entry.data.metrics);
+        let method = session.req_header().method.as_str();
+        let route = ctx.route_id();
+        let metric_cache = ctx
+            .matched_entry
+            .as_ref()
+            .map_or(&ctx.metrics.unmatched_metrics, |entry| &entry.data.metrics);
 
-            if !ctx.plugin.short_circuited {
-                // fail_to_proxy 已在 logging 前设置 upstream_status;
-                // 但若 fail_to_proxy 自身写响应失败,upstream_status 可能仍为 None。
-                // 回退 502 而非 0:status=0 是无意义标签,污染监控面板,
-                // 502(Bad Gateway)是「上游无响应」最接近的语义。
-                let status = ctx.plugin.upstream_status.unwrap_or(502);
-                metric_cache.record_request(&ctx.metrics, route, method, status);
-            }
-
-            // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
-            // 最坏 30 分钟全部落进上限 10s 直方图的 +Inf 桶,扭曲请求耗时统计。
-            if !ctx.plugin.is_websocket
-                && !ctx.plugin.is_long_connection
-                && let Some(start) = ctx.plugin.request_start
-            {
-                let elapsed = start.elapsed().as_secs_f64();
-                recorded_elapsed_secs = Some(elapsed);
-                metric_cache.observe_duration(&ctx.metrics, route, method, elapsed);
-            }
+        if !ctx.plugin.short_circuited {
+            // fail_to_proxy 已在 logging 前设置 upstream_status;
+            // 但若 fail_to_proxy 自身写响应失败,upstream_status 可能仍为 None。
+            // 回退 502 而非 0:status=0 是无意义标签,污染监控面板,
+            // 502(Bad Gateway)是「上游无响应」最接近的语义。
+            let status = ctx.plugin.upstream_status.unwrap_or(502);
+            metric_cache.record_request(&ctx.metrics, route, method, status);
         }
 
+        // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
+        // 最坏 30 分钟全部落进上限 10s 直方图的 +Inf 桶,扭曲请求耗时统计。
+        if !ctx.plugin.is_websocket
+            && !ctx.plugin.is_long_connection
+            && let Some(start) = ctx.plugin.request_start
+        {
+            let elapsed = start.elapsed().as_secs_f64();
+            metric_cache.observe_duration(&ctx.metrics, route, method, elapsed);
+            return Some(elapsed);
+        }
+        None
+    }
+
+    /// 执行插件日志钩子并将本次代理结果上报至被动健康检查。
+    fn run_logging_plugins_and_passive_health(
+        session: &mut Session,
+        e: Option<&pingora::Error>,
+        ctx: &mut ProxyCtx,
+    ) {
         if let Some(ref matched) = ctx.matched_entry {
             for entry in matched.data.plugins.logging_filters.iter() {
                 ctx.plugin.set_active_slot(entry.slot);
@@ -61,16 +73,17 @@ impl ProxyEngine {
             }
         }
 
-        // 被动健康检查结果上报（无异常且状态码 < 500 视为成功）
         if let Some(lb) = ctx.resolved_lb()
             && let Some(ref inst) = ctx.plugin.target_instance
         {
             let ok = e.is_none() && ctx.plugin.upstream_status.is_none_or(|s| s < 500);
             lb.record_passive_outcome(&inst.instance_id, ok);
         }
+    }
 
-        // 统一通过 tracing::info!(target: "access", ...) 结构化直出访问日志，
-        // 使用借用切片与 Display 包装器实现零临时 String 分配。
+    /// 统一通过 `tracing::info!(target: "access", ...)` 输出结构化访问日志，
+    /// 使用借用切片与 Display 包装器实现零临时 String 分配。
+    fn emit_access_log(session: &Session, ctx: &mut ProxyCtx, recorded_elapsed_secs: Option<f64>) {
         if !tracing::enabled!(target: "access", tracing::Level::INFO) {
             return;
         }
