@@ -1,11 +1,11 @@
 use crate::context::PluginCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases};
-use pingora::http::ResponseHeader;
+use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::modules::http::compression::ResponseCompression;
 use pingora::protocols::http::compression::Algorithm;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 fn default_algorithms() -> Vec<CompressionAlgo> {
     vec![
@@ -199,13 +199,53 @@ impl GatewayPlugin for CompressionPlugin {
             .downstream_modules_ctx
             .get_mut::<ResponseCompression>()
         {
-            compression.adjust_level(0);
-            if let Some(algo) = chosen {
-                compression.adjust_algorithm_level(algo.to_pingora_algo(), safe_level);
-            }
+            apply_negotiated_compression(compression, chosen, safe_level);
         }
 
         Ok(())
+    }
+}
+
+static SYNTH_REQ_GZIP: OnceLock<Option<RequestHeader>> = OnceLock::new();
+static SYNTH_REQ_BROTLI: OnceLock<Option<RequestHeader>> = OnceLock::new();
+static SYNTH_REQ_ZSTD: OnceLock<Option<RequestHeader>> = OnceLock::new();
+
+/// 构造并缓存仅包含单个协商算法 `Accept-Encoding` 的只读请求头，消除压缩热路径堆分配。
+fn synthetic_accept_encoding_request(algo: CompressionAlgo) -> Option<&'static RequestHeader> {
+    let slot = match algo {
+        CompressionAlgo::Gzip => &SYNTH_REQ_GZIP,
+        CompressionAlgo::Brotli => &SYNTH_REQ_BROTLI,
+        CompressionAlgo::Zstd => &SYNTH_REQ_ZSTD,
+    };
+    slot.get_or_init(|| {
+        let mut req = RequestHeader::build("GET", b"/", Some(1)).ok()?;
+        req.insert_header(http::header::ACCEPT_ENCODING, algo.encoding_name())
+            .ok()?;
+        Some(req)
+    })
+    .as_ref()
+}
+
+/// 将协商完成的压缩算法与等级同步写入 Pingora 原生下游压缩模块。
+///
+/// # 设计原理（Why）
+/// Pingora 默认通过 `ResponseCompressionBuilder::enable(0)` 初始化每请求上下文（全算法等级为 0），
+/// 导致请求头阶段的 `ResponseCompressionCtx::request_filter` 因 `!is_enabled()` 直接早退而未解析
+/// `Accept-Encoding`；同时 Pingora 在响应阶段直接选取 `accept_encoding[0]` 而无视插件白名单与 `q`
+/// 权重，因此必须在此处开启目标算法等级后，以协商出的单一算法请求头补调 `request_filter`。
+fn apply_negotiated_compression(
+    compression: &mut ResponseCompression,
+    chosen: Option<CompressionAlgo>,
+    level: u32,
+) {
+    compression.adjust_level(0);
+    if let Some(algo) = chosen {
+        compression.adjust_algorithm_level(algo.to_pingora_algo(), level);
+        if compression.is_header_phase()
+            && let Some(req) = synthetic_accept_encoding_request(algo)
+        {
+            compression.request_filter(req);
+        }
     }
 }
 
