@@ -116,11 +116,18 @@ impl GatewayPlugin for ResponseTransformPlugin {
 
     fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
+        // 无响应体请求/状态码不应剥离 Content-Length 或注入分块头
+        if session.req_header().method == http::Method::HEAD {
+            return Ok(());
+        }
         let status = upstream_response.status.as_u16();
+        if upstream_response.status.is_informational() || matches!(status, 204 | 304) {
+            return Ok(());
+        }
 
         // 1. 检查状态码是否在白名单中
         if !self.status_codes.contains(&status) {
@@ -134,10 +141,15 @@ impl GatewayPlugin for ResponseTransformPlugin {
             return Ok(());
         }
 
+        let content_length = crate::parse_content_length(&upstream_response.headers);
+        if content_length == Some(0) {
+            return Ok(());
+        }
+
         // 4. 已知 Content-Length 超限时：Passthrough 策略直接流式透传（不删头、零缓冲）；
         // Block500 策略保留缓冲以便在 body 阶段安全阻断，防止超限绕过强制脱敏。
         if self.fail_strategy == FailStrategy::Passthrough
-            && let Some(content_length) = crate::parse_content_length(&upstream_response.headers)
+            && let Some(content_length) = content_length
             && content_length > self.max_body_size
         {
             log::warn!(
@@ -148,9 +160,23 @@ impl GatewayPlugin for ResponseTransformPlugin {
             return Ok(());
         }
 
-        let capacity_hint = crate::parse_content_length(&upstream_response.headers).unwrap_or(0);
-        // 移除原始 Content-Length，因为修改后响应体长度会改变
+        let capacity_hint = content_length.unwrap_or(0);
+        // 移除原始 Content-Length 与 Accept-Ranges；Pingora proxy_h1 仅在调用 response_filter 前
+        // 检测是否缺省长度，因此此处移除后必须补齐 Transfer-Encoding: chunked 以免退化为 close-delimited
         let _ = upstream_response.remove_header(http::header::CONTENT_LENGTH.as_str());
+        let _ = upstream_response.remove_header(http::header::ACCEPT_RANGES.as_str());
+        if !upstream_response
+            .headers
+            .contains_key(http::header::TRANSFER_ENCODING)
+        {
+            if upstream_response.version == http::Version::HTTP_10 {
+                upstream_response.set_version(http::Version::HTTP_11);
+            }
+            let _ = upstream_response.insert_header(
+                &http::header::TRANSFER_ENCODING,
+                http::HeaderValue::from_static("chunked"),
+            );
+        }
 
         let state = ResponseTransformState {
             collector: BodyBufferCollector::with_budget_and_capacity(
@@ -502,6 +528,72 @@ mod tests {
             .unwrap();
         assert!(resp_blk.headers.get("Content-Length").is_none());
         assert!(ctx_blk.get_state::<ResponseTransformState>().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_response_filter_adds_chunked_encoding_and_skips_head_request() {
+        let plugin = ResponseTransformPlugin::new(ResponseTransformConfig {
+            operations: vec![TransformOp::Set {
+                path: "$.ok".to_string(),
+                value: serde_json::json!(true),
+            }],
+            status_codes: vec![200],
+            max_body_size: 4096,
+            fail_strategy: FailStrategy::Passthrough,
+        })
+        .unwrap();
+
+        // 1. 普通 GET JSON 响应：剥离 Content-Length/Accept-Ranges 并补齐 Transfer-Encoding: chunked
+        let mut get_session = crate::impls::test_support::mock_session(
+            b"GET /data HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.set_version(http::Version::HTTP_10);
+        resp.insert_header("Content-Type", "application/json")
+            .unwrap();
+        resp.insert_header("Content-Length", "128").unwrap();
+        resp.insert_header("Accept-Ranges", "bytes").unwrap();
+
+        let mut ctx = PluginCtx::default();
+        plugin
+            .response_filter(&mut get_session, &mut resp, &mut ctx)
+            .unwrap();
+        assert_eq!(resp.version, http::Version::HTTP_11);
+        assert!(resp.headers.get("Content-Length").is_none());
+        assert!(resp.headers.get("Accept-Ranges").is_none());
+        assert_eq!(
+            resp.headers
+                .get("Transfer-Encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("chunked")
+        );
+        assert!(ctx.get_state::<ResponseTransformState>().is_some());
+
+        // 2. HEAD 请求不应剥离 Content-Length 或注入分块传输头
+        let mut head_session = crate::impls::test_support::mock_session(
+            b"HEAD /data HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        let mut head_resp = ResponseHeader::build(200, None).unwrap();
+        head_resp
+            .insert_header("Content-Type", "application/json")
+            .unwrap();
+        head_resp.insert_header("Content-Length", "128").unwrap();
+
+        let mut head_ctx = PluginCtx::default();
+        plugin
+            .response_filter(&mut head_session, &mut head_resp, &mut head_ctx)
+            .unwrap();
+        assert_eq!(
+            head_resp
+                .headers
+                .get("Content-Length")
+                .and_then(|v| v.to_str().ok()),
+            Some("128")
+        );
+        assert!(head_resp.headers.get("Transfer-Encoding").is_none());
+        assert!(head_ctx.get_state::<ResponseTransformState>().is_none());
     }
 }
 
