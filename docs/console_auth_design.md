@@ -280,16 +280,22 @@ CREATE TABLE IF NOT EXISTS users (
 
 | 方法 | 路径 | 角色 | 说明 |
 |---|---|---|---|
-| POST | `/api/session/logout` | any | 无状态登出(客户端清除 token) |
-| GET | `/api/user/info` | any | 当前用户信息(含网关数据面协议/端口) |
-| GET | `/api/system/info` | **admin** | 网关运行时系统信息(含配置源路径/内网地址,故限 admin) |
-| GET | `/api/system/metrics` | **admin** | Prometheus 指标 |
-| GET | `/api/users` | **admin** | 用户列表(**不返回 password_hash**) |
-| POST | `/api/users` | **admin** | 创建用户 `{username, password, role}` |
-| PUT | `/api/users/:username` | **admin** | 改密码/角色 `{password?, role?}` |
-| DELETE | `/api/users/:username` | **admin** | 删除用户 |
-| GET/POST | `/api/tls-certificates` | **admin** | 证书管理(含 TLS 私钥,故限 admin;私钥不回显) |
-| ... | 现有业务 CRUD(路由/插件/服务/域名/MCP/发现源) | any | |
+| POST | `/api/session/logout` | any | 无状态登出（客户端清除 token） |
+| GET | `/api/user/info` | any | 当前用户信息（含网关数据面协议/端口） |
+| PUT | `/api/user/password` | any | 当前用户校验原密码后自助改密，同步刷新 `updated_at` 吊销旧 token |
+| GET | `/api/system/metrics` | any | 网关运行监控指标（异步采集 + 1s 共享快照 + 高基数 Top-N 聚合桶） |
+| GET | `/api/system/info` | **admin** | 网关运行时系统信息（含配置源路径/内网地址，限 admin） |
+| GET / POST | `/api/users` | **admin** | 用户列表（不含 `password_hash`）/ 严格创建用户（201 Created / 409 Conflict） |
+| PUT / DELETE | `/api/users/{username}` | **admin** | 改密码或角色 / 删除用户（禁止删己及最后一个 admin） |
+| GET / POST | `/api/tls-certificates` | **admin** | 证书列表（私钥不回显，有效期 ISO-8601 UTC）/ 严格创建证书（201 / 409） |
+| PUT / DELETE | `/api/tls-certificates/{id}` | **admin** | 严格更新证书（私钥留空保留原值，防 TOCTOU）/ 删除证书（被域名引用拒删） |
+| GET | `/api/tls-certificates/names` | any | 轻量证书 ID 列表（不含 PEM 与私钥），供普通用户在域名管理中安全绑定证书 |
+| GET / POST / PUT / DELETE | `/api/discovery-sources[/{id}]` | **admin** | 服务发现源管理（含凭据脱敏、201 创建与 `/toggle` 启停，基础设施敏感配置收归 admin） |
+| GET / POST / PUT / DELETE | `/api/domains[/{name}]` | any | 严格创建（201/409）与更新（200/404），校验关联证书存在性，删除前检查路由引用 |
+| GET / POST / PUT / DELETE | `/api/routes[/{id}]` | any | 严格路由 CRUD 及路由级插件管理（`/routes/{id}/plugins[/{name}]`） |
+| GET / PUT / DELETE | `/api/services[/{name}[/config]]` | any | 服务列表（2s 快照缓存、支持 `keyword`/`force_refresh`）、轻量名称 `/services/names`、配置更新与孤儿配置清理 |
+| GET / PUT | `/api/global-plugins[/{name}]` | any | 全局插件列表与启停配置 |
+| GET / POST / PUT / DELETE | `/api/mcp/services[/{id}]` | any | MCP 服务 CRUD（201 创建）与工具明细查询；`local` OpenAPI 源额外限制仅 **admin** 可配 |
 
 ### 4.3 JWT Claims
 
@@ -307,12 +313,9 @@ pub struct Claims {
 }
 ```
 
-- `auth_middleware`:解码 JWT 后**回查当前配置中的用户存在性与角色**(删除/降级的用户其旧
-  token 立即失效,即"伪无状态"撤销语义)。用户数据复用配置仓库的权威共享快照,避免每个请求
-  触发一次全量配置加载;配置源瞬时故障时放行本次请求(验签已通过),防止全员登出。
-  通过后注入 `CurrentUser { username, role }` 到请求扩展
-- `require_admin` 中间件:校验 `role == Admin`,否则 403。挂在用户管理、证书管理、
-  系统信息/指标路由组上
+- `auth_middleware`：解码 JWT 后**回查当前配置中的用户存在性、角色与 `updated_at`**（被删除、降级或改密前的旧 token 立即失效，实现撤销语义）。用户数据复用配置仓库的权威共享快照；当配置源瞬时故障且有历史快照时继续校验历史快照，**若连历史快照都没有则按 fail-closed 拒绝放行并递增 `galax_console_auth_fail_closed_total` 指标**。通过后注入 `CurrentUser { username, role }` 到请求扩展。
+- `require_admin` 中间件：校验 `role == Admin`，否则返回 403。挂在用户管理、证书管理、服务发现源与系统信息路由组上。
+- `AppState` 与应用层：启动期通过 `AppState::new(AppStateInit)` 一次性初始化全部 8 个应用服务（Route / Domain / Plugin / Service / Discovery / Mcp / Certificate / User），HTTP handler 通过只读借用调用应用层，仅负责请求解析、认证上下文与状态码映射。
 
 ### 4.4 响应中的用户 DTO(不含 password_hash)
 

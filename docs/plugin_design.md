@@ -127,7 +127,7 @@ graph TD
 | **`Cors`** | `request_filter`<br>`response_filter` | 跨域资源共享。自动拦截 OPTIONS 预检请求并注入 CORS 响应头。 |
 | **`BodySizeLimit`** | `request_filter`<br>`request_body_filter`<br>`response_body_filter` | 请求与响应体大小限制，防 OOM 拒绝服务攻击。 |
 | **`Compression`** | `response_filter`<br>`response_body_filter` | 响应流式压缩。支持 gzip / brotli / zstd 算法。 |
-| **`CanarySplit`** / **`TrafficColoration`** / **`TrafficMirror`** | 流量治理 | 灰度分流、流量染色与异步流量镜像录制。 |
+| **`CanarySplit`** / **`TrafficRouting`** / **`TrafficMirror`** | 流量治理 | 按权重灰度分流、全链路流量路由与泳道染色（整合原灰度/染色/泳道）、异步流量镜像录制。 |
 | **`CircuitBreaker`** | `request_filter`<br>`response_filter` | 熔断降级。支持慢调用率与错误率滑动窗口熔断，自动 HalfOpen 探测恢复。 |
 | **`Redirect`** / **`RewritePath`** / **`Mock`** | 请求控制 | 静态重定向、正则路径重写与静态/动态 Mock 响应拦截。 |
 | **`RequestId`** | `request_filter` | 可观测性链路追踪基础插件，自动沿用或生成唯一链路 ID。 |
@@ -149,12 +149,9 @@ Galax 基于 Pingora 原生透传能力支持 WebSocket 代理:网关只负责�
 
 | 插件 | WS 兼容性 | 注意事项 |
 | :--- | :--- | :--- |
-| `AddRequestHeader` / `SetRequestHeader` | ✅ 安全 | — |
-| `AddResponseHeader` / `SetResponseHeader` | ✅ 安全 | 作用于 101 响应头。 |
-| `RemoveRequestHeader` | ⚠️ 误配风险 | **禁止删除** `Upgrade`、`Connection`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version` 等握手头,否则握手失败。 |
-| `RemoveResponseHeader` | ⚠️ 误配风险 | **禁止删除** 101 响应中的 `Upgrade`、`Connection`、`Sec-WebSocket-Accept`,否则客户端握手校验失败。 |
-| `RateLimit` | ✅ 安全 | 握手前限流;按 IP/请求头维度计数时,同一客户端的多次 WS 连接会累计计数。 |
-| `GrayRelease` | ✅ 安全 | — |
+| `Header` | 安全 | 禁止在请求/响应移除规则中删除 `Upgrade`、`Connection`、`Sec-WebSocket-*` 等握手关键头，否则握手失败。 |
+| `RateLimit` | 安全 | 握手前限流；按 IP/请求头维度计数时，同一客户端的多次 WS 连接会累计计数。 |
+| `TrafficRouting` | 安全 | 握手前执行流量染色与上游实例过滤。 |
 | `IPRestriction` | ✅ 安全 | — |
 | `Cors` | ✅ 安全 | 仅短路 `OPTIONS` 预检;WS 握手是 `GET`,不受预检逻辑影响。 |
 | `BodySizeLimit` | ✅ 安全 | WS 握手无请求体,自动放行。 |

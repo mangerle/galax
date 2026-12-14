@@ -35,19 +35,15 @@
 
 | 插件名称 | 执行阶段 | 一句话作用 |
 | :--- | :--- | :--- |
-| `AddRequestHeader` | request_filter | 追加请求头(同名则并存) |
-| `SetRequestHeader` | request_filter | 设置请求头(同名则覆盖) |
-| `RemoveRequestHeader` | request_filter | 删除请求头 |
-| `AddResponseHeader` | response_filter | 追加响应头(同名则并存) |
-| `SetResponseHeader` | response_filter | 设置响应头(同名则覆盖) |
-| `RemoveResponseHeader` | response_filter | 删除响应头 |
+| `Header` | request_filter / response_filter | 统一请求头与响应头增删改(整合原 Add/Set/Remove 头操作) |
 | `RateLimit` | request_filter | 单机限流(令牌桶 / 滑动窗口) |
 | `ConcurrencyLimit` | request_filter / logging | 并发连接数限制(单机 / IP 维度) |
+| `AdaptiveConcurrency` | request_filter / logging | 自适应并发限流(基于梯度/最小 RTT 动态调窗) |
 | `CircuitBreaker` | request_filter / response_filter | 熔断降级(失败率 / 慢调用率) |
-| `GrayRelease` | upstream_peer_filter | 灰度发布(按标签过滤实例) |
+| `TrafficRouting` | request_filter / upstream_peer_filter | 全链路流量路由与泳道染色(整合原灰度发布、染色与泳道隔离) |
 | `CanarySplit` | upstream_peer_filter | 金丝雀分流(按权重/标签分流至灰度服务) |
 | `TrafficMirror` | request_filter / request_body_filter | 流量镜像(异步影子流量复制至指定上游) |
-| `TrafficColoration` | request_filter | 流量染色(按规则匹配并注入全链路追踪标签) |
+| `GrpcGovernance` | request_filter / response_filter / logging | gRPC 超时收敛、状态码提取与错误映射 |
 | `Redirect` | request_filter | 静态重定向(3xx) |
 | `IPRestriction` | request_filter | IP 黑白名单(支持 CIDR) |
 | `TimeBasedAccess` | request_filter | 时段访问控制(日期范围/每周/特定日期) |
