@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use mini_moka::sync::Cache;
+use openssl::asn1::{Asn1Time, Asn1TimeRef};
 use openssl::pkey::PKey;
 use openssl::x509::X509;
 use serde::Serialize;
@@ -247,9 +249,26 @@ impl CertificateApplication {
     }
 }
 
+fn format_asn1_iso8601(time: &Asn1TimeRef) -> String {
+    if let Ok(epoch) = Asn1Time::from_unix(0)
+        && let Ok(diff) = epoch.diff(time)
+    {
+        let total_secs = i64::from(diff.days)
+            .saturating_mul(86_400)
+            .saturating_add(i64::from(diff.secs));
+        if let Some(dt) = DateTime::<Utc>::from_timestamp(total_secs, 0) {
+            return dt.to_rfc3339_opts(SecondsFormat::Secs, true);
+        }
+    }
+    time.to_string()
+}
+
 fn parse_x509_validity(cert_id: &str, pem: &str) -> (String, String) {
     if let Ok(x509) = X509::from_pem(pem.as_bytes()) {
-        (x509.not_before().to_string(), x509.not_after().to_string())
+        (
+            format_asn1_iso8601(x509.not_before()),
+            format_asn1_iso8601(x509.not_after()),
+        )
     } else {
         log::warn!("证书 [id={}] 有效期解析失败，返回空值", cert_id);
         (String::new(), String::new())
@@ -390,7 +409,16 @@ mod tests {
         );
         let summaries = app.list().await.expect("读取证书列表应成功");
         assert_eq!(summaries.len(), 1);
-        assert!(!summaries[0].validity_end.is_empty());
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&summaries[0].validity_start).is_ok(),
+            "起始有效期应为标准 ISO-8601 UTC 格式，实际: {}",
+            summaries[0].validity_start
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&summaries[0].validity_end).is_ok(),
+            "截止有效期应为标准 ISO-8601 UTC 格式，实际: {}",
+            summaries[0].validity_end
+        );
 
         // 4. 更新时私钥留空应保留原私钥并校验通过
         let keep_key = CertificateConfig {
