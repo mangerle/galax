@@ -68,7 +68,7 @@
 
 ### 3.2 聚合入口工具命名净化与唯一反查机制
 *   **命名规范净化**：MCP 规范严格要求工具名匹配 `^[a-zA-Z0-9_-]{1,64}$`。从 OpenAPI `operationId` 生成工具名时，必须自动将非法字符（如 `.`、中文、空格）替换为 `_`，并做 64 字符截断。
-*   **服务 ID 不变量**：`mcp_service.id` 严禁包含下划线 `_`（正则匹配 `^[a-zA-Z0-9-]+$`），防止与聚合前缀 `{service_id}_` 产生解析歧义。
+*   **服务 ID 校验与管理端契约**：`mcp_service.id` 必须非空、不得为保留字 `sse` / `messages`、严禁包含下划线 `_` 与路径危险字符（如 `/`、`\`、`..` 等），防止与聚合前缀 `{service_id}_` 或端点路径产生解析歧义；控制台前端进一步限制格式为 `/^[A-Za-z0-9-]{1,63}$/`。管理端 `POST /api/mcp/services` 创建成功返回 `201 Created`；涉及宿主机路径访问的 `Local` OpenAPI 源仅允许 `admin` 角色配置。
 *   **反查算法**：聚合入口收到 `tools/call` 的 `name: "petstore_getPetById"` 时，通过最长匹配或精确服务 Map 反查剥离前缀 `petstore_`，精准定位目标服务与上游 `upstream_service`。
 
 ### 3.3 `OpenapiLocation::Inline` 在存储层、后端与 Web 控制台的完整适配
@@ -82,15 +82,15 @@
         Inline { content: String }, // 内联模式
     }
     ```
-*   **存储与校验**：MySQL `mcp_services` 表添加 `openapi_content LONGTEXT NULL` 列。配置校验函数 `validate_mcp_entity` 显式校验 `Inline` 内容不得超过 **8MB**。
+*   **存储与校验**：MySQL 后端采用单表版本化 JSON 快照 `config_snapshots`（`galax-config/src/store/mysql/mod.rs`）统一持久化动态配置（含 `OpenapiLocation::Inline`）。配置校验函数 `validate_mcp_entity` 显式校验 `Inline` 内容不得超过 **8MB**。
 *   **Web 控制台前端 (`McpFormDrawer.vue`)**：单选框增加 `"inline"` (内联文本) 选项，并提供支持 JSON/YAML 格式的文本编辑框。
 
 ### 3.4 官方 `rmcp` 协议版本协商与 Notification 规范合规
 *   **协议版本协商**：在 `initialize` 请求中提取客户端 `protocolVersion`。服务端声明支持 `2024-11-05` 及 `2025-03-26` 等规范，若客户端版本兼容则返回客户端版本，否则返回 `rmcp::model::LATEST_PROTOCOL_VERSION`。
 *   **Notification 零回包要求**：根据 JSON-RPC 2.0 规范，**没有 `id` 字段的请求（Notification，如 `notifications/initialized`、未知 notification）服务端绝不返回任何 JSON-RPC Response**，直接回应 HTTP 202 Accepted，禁止返回 `METHOD_NOT_FOUND` 错误。
 
-### 3.5 Blocking I/O 线程隔离覆盖
-*   包含 `load_openapi_content`（基于 `ureq`/`reqwest`）的所有同步 HTTP 请求，必须包裹在 `tokio::task::spawn_blocking` 中。
+### 3.5 异步拉取与 Blocking 解析隔离覆盖
+*   远程 OpenAPI 拉取直接走异步 `reqwest`（`openapi::fetch_remote_openapi().await`），不在工作线程中执行同步网络请求；仅 CPU/阻塞敏感的 OpenAPI 解析逻辑放入 `tokio::task::spawn_blocking`。
 *   全面覆盖三种场景：1) 启动加载；2) `McpRefreshService` 5s 轮询热更新；3) `replace_discovered_services` 触发的异步重建。
 
 ### 3.6 SSE 运行时不变量与 RAII Guard 资源清理
@@ -154,31 +154,18 @@
 ### 3.20 顶层非 Object 的 RequestBody 兼容转换
 *   若 OpenAPI `requestBody` 顶层 Schema 为非 Object 类型（如 Array 或 Primitive），将其统一包装为名称为 `body` 的入参字段，保证数据透传无损。
 
-### 3.21 `GatewayCtx` 类型解耦设计与 `McpProtocolState` 定义
-*   在 `galax-plugin/src/context.rs` 中，移除强类型的 `pub mcp: Option<McpCtx>`。
-*   替换为通用类型不透明指针：
+### 3.21 上下文分层解耦设计与 `ProxyCtx` / `ColdCtx` 模型
+*   当前运行时上下文已拆分为热路径 `ProxyCtx`（`galax-core`）与插件上下文 `PluginCtx`（`galax-plugin`，无 `GatewayCtx`，且 `PluginCtx` 不包含 `protocol_state` 字段），彻底隔离插件层与 MCP 协议细节。
+*   MCP 请求状态挂载在 `ProxyCtx` 的按需冷路径结构 `ColdCtx` 中，避免普通 HTTP 请求承担 MCP 状态字段的内存开销：
     ```rust
-    pub protocol_state: Option<Box<dyn std::any::Any + Send + Sync>>,
-    ```
-*   `galax-mcp` 定义其私有状态结构体 `McpProtocolState`，在代理链中通过 `downcast_mut` 读写，彻底隔离 `galax-plugin` 与 MCP 的直接依赖：
-    ```rust
-    pub struct McpProtocolState {
-        pub service_name: Option<String>,
-        pub session_id: Option<String>,
-        pub request_id: Option<rmcp::model::RequestId>,
-        pub invoked_tool: Option<String>,
-        pub upstream_service: Option<String>,
-        pub rewritten_method: Option<http::Method>,
-        pub rewritten_uri: Option<String>,
-        pub rewritten_body: Option<bytes::Bytes>,
-        pub rewritten_headers: Option<Vec<(String, String)>>,
-        pub new_body_len: Option<usize>,
-        pub upstream_body: Vec<u8>,
-        pub body_truncated: bool,
-        pub upstream_content_type: Option<String>,
-        pub transport_mode: TransportMode, // Streamable | Sse
+    // ProxyCtx 仅在需要冷路径能力时按需分配 ColdCtx
+    pub struct ColdCtx {
+        pub mcp_ctx: Option<McpCtx>,
+        pub mcp_dispatch: Option<McpDispatch>,
+        // ... 其余冷路径字段
     }
     ```
+*   `McpCtx` 与 `McpDispatch` 承载单次请求的 `service_name`、`session_id`、`request_id`、`invoked_tool`、`upstream_service`、重写后的请求/响应缓冲与传输模式等状态，由 `galax-core/src/mcp/` 统一读写。
 
 ### 3.22 `McpServiceRuntime` 高性能检索重构与控制台兼容
 *   重构 `McpServiceRuntime` 结构体，优化工具查找复杂度从 $O(N)$ 到 $O(1)$：
@@ -242,17 +229,17 @@ galax/
 │       └── mcp.rs                 # 纯常量、SseEndpointMode、strip_upstream_prefix
 │
 ├── galax-config/                  # 配置与 MySQL 持久化层
-│   └── src/store/mysql.rs         # 适配 openapi_content LONGTEXT 字段读写
+│   └── src/store/mysql/mod.rs     # 单表 config_snapshots JSON 快照持久化
 │
 ├── galax-plugin/                  # 插件接口层
-│   └── src/context.rs             # 移除 mcp 字段，挂载 protocol_state: Option<Box<dyn Any>>
+│   └── src/context.rs             # PluginCtx（纯插件上下文，无 MCP 字段与 protocol_state）
 │
 ├── galax-mcp/                     # 纯协议与元数据层 (依赖 rmcp)
 │   ├── Cargo.toml                 # 引入 rmcp::model
 │   ├── src/
 │   │   ├── lib.rs                 # re-export rmcp::model 与内部 API
 │   │   ├── dispatcher.rs          # JSON-RPC 方法分发 (MethodDispatcher, DispatchOutcome)
-│   │   ├── openapi.rs             # OpenAPI -> rmcp::model::Tool 映射与名称净化
+│   │   ├── openapi/               # 异步 reqwest 拉取与 OpenAPI -> rmcp::model::Tool 映射/净化
 │   │   ├── protocol.rs            # 端点路径匹配 (match_endpoint, match_endpoint_custom)
 │   │   ├── request_builder.rs     # tools/call -> HTTP Request 转换
 │   │   ├── response_builder.rs    # HTTP Response -> rmcp::model::CallToolResult 转换
@@ -270,14 +257,14 @@ galax/
 │
 └── galax-core/                    # 网关运行时层
     ├── src/
-    │   ├── mcp/                   # 【新增：MCP 适配层】
+    │   ├── mcp/                   # 【MCP 适配层】
     │   │   ├── mod.rs             # McpProtocolAdapter 统一入口
-    │   │   ├── control.rs         # McpControlPlane (控制面短路与 SSE GET 握手)
+    │   │   ├── control/           # McpControlPlane (控制面短路与 SSE GET 握手)
     │   │   ├── data.rs            # McpDataPlane (tools/call 转换与 Request ID 追踪)
-    │   │   └── session.rs         # SseSessionGuard (RAII 资源清理)
-    │   ├── engine.rs              # 注册 MCP 路由路径，spawn_blocking 隔离拉取
-    │   ├── metrics.rs             # 注册全套 MCP Prometheus 指标
-    │   └── lib.rs                 # 纯粹的 ProxyHttp 代理驱动，无 MCP if 分支
+    │   │   └── session.rs         # McpSessionHandler / SseSessionGuard (会话处理与 RAII 清理)
+    │   ├── engine/                # 网关状态构建与 MCP 路由注册、异步拉取 + spawn_blocking 解析
+    │   ├── metrics.rs             # 实例级 GatewayMetrics 注册全套 MCP Prometheus 指标
+    │   └── lib.rs                 # ProxyHttp 代理驱动与 ProxyCtx / ColdCtx 分层上下文
 ```
 
 ---

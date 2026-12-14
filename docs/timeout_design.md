@@ -1,32 +1,43 @@
 # Galax 连接超时设计文档
 
-连接超时是网关代理行为中最容易误配、却最影响线上稳定性的参数之一:设得过短会误杀正常的长连接(如 WebSocket 心跳间隔大于超时),设得过长又会拖累失效连接的清理、放大资源泄漏风险。Galax 采用「三级优先级 + 协议感知映射」的设计,让用户用一个语义清晰的配置项,即可同时覆盖 HTTP 与 WebSocket 两类连接的超时管理。
+连接超时是网关代理行为中最容易误配、却最影响线上稳定性的参数之一:设得过短会误杀正常的长连接(如 WebSocket 心跳间隔大于超时),设得过长又会拖累失效连接的清理、放大资源泄漏风险。Galax 采用「结构化 `TimeoutConfig` + 四级优先级 + 协议感知映射」的设计,按字段粒度覆盖连接建立、读写、空闲清理与 TCP Keepalive,同时兼容 HTTP 与 WebSocket 两类连接。
 
 ---
 
 ## 1. 设计目标
 
-- **单一配置项**:用户只需理解「连接空闲超时」一个概念,无需区分 `idle_timeout` / `read_timeout` 等 Pingora 底层字段。
-- **协议感知**:同一配置值,网关内部按 HTTP / WebSocket 自动映射到正确的 Pingora 字段,避免 WS 连接因 `idle_timeout` 不生效而永不超时、或因 `read_timeout` 过短被误断。
-- **三级覆盖**:全局默认 → 路由级覆盖 → 内置兜底,满足「全局统一 + 个别路由特殊调优」的常见运维诉求。
-- **基线可热更新**:全局超时作为 `gateway.yaml` 中的启动基线，由启动配置 watcher 触发热更新并原子重建路由 Peer 策略；路由级超时仍由动态配置独立覆盖。
+- **结构化配置模型 (`TimeoutConfig`)**:统一使用对象结构表达 `connect`、`read`、`write`、`idle` 以及 `tcp_keepalive { idle, interval, count }`,所有字段均为可选(单位:秒),按需覆写、未配字段逐级回退。
+- **协议感知**:网关内部按 HTTP / WebSocket 自动将 `TimeoutConfig` 映射到正确的 Pingora `PeerOptions` 字段,避免 WS 连接因 `idle_timeout` 不生效而永不超时、或因 `read_timeout` 过短被误断。
+- **四级覆盖**:路由级 `routes[].timeout` → 服务级 `services.<name>.timeout` → 全局 `gateway.yaml` `timeout` → 内置默认,满足「全局统一 + 服务基线 + 个别路由特殊调优」的运维诉求。
+- **基线可热更新**:全局 `timeout` 作为 `gateway.yaml` 中的启动基线，由启动配置 watcher 触发热更新并原子重建路由 Peer 策略；服务级与路由级超时随动态配置独立热更新。
 
 ---
 
-## 2. 三级优先级机制
+## 2. 四级优先级与 `TimeoutConfig` 模型
 
-一笔请求的连接空闲超时,按以下优先级解析(前者覆盖后者):
+核心结构体 `TimeoutConfig` 定义如下字段（均为可选整数，单位为秒，内部转换为 `std::time::Duration`）：
+
+- `connect`：TCP 连接建立超时（映射到 `connection_timeout`）
+- `read`：单次 socket 读操作超时（映射到 `read_timeout`）
+- `write`：单次 socket 写操作超时（映射到 `write_timeout`）
+- `idle`：连接池空闲连接超时（映射到 `idle_timeout`，对 HTTP 生效）
+- `tcp_keepalive`：TCP 保活探测对象，包含 `{ idle, interval, count }`
+
+一笔请求的超时配置按字段粒度遵循以下四级优先级合并解析（前者覆盖后者）：
 
 ```mermaid
 graph TD
-    Start[upstream_peer 构造 HttpPeer] --> R{路由级 timeout<br/>RouteDefinition.timeout}
-    R -->|已配置| UseRoute[使用路由级值]
-    R -->|未配置| G{全局 timeout.idle<br/>静态配置}
-    G -->|已配置| UseGlobal[使用全局值]
-    G -->|未配置| D{路由协议类型<br/>route.target.is_ws}
+    Start[upstream_peer 构造 HttpPeer] --> R{路由级 routes[].timeout<br/>TimeoutConfig}
+    R -->|字段已配置| UseRoute[使用路由级字段]
+    R -->|字段未配置| S{服务级 services.&lt;name&gt;.timeout<br/>TimeoutConfig}
+    S -->|字段已配置| UseService[使用服务级字段]
+    S -->|字段未配置| G{全局 gateway.yaml timeout<br/>TimeoutConfig}
+    G -->|字段已配置| UseGlobal[使用全局字段]
+    G -->|字段未配置| D{路由协议类型<br/>route.target.is_ws}
     D -->|WebSocket| WSDefault[内置默认 300s]
     D -->|HTTP| HTTPDefault[内置默认 30s]
     UseRoute --> Apply[应用到 HttpPeer.options]
+    UseService --> Apply
     UseGlobal --> Apply
     WSDefault --> Apply
     HTTPDefault --> Apply
@@ -35,10 +46,11 @@ graph TD
 | 优先级 | 配置位置 | 字段 | 生效范围 | 是否支持热更新 |
 | :--- | :--- | :--- | :--- | :--- |
 | 1(最高) | 动态配置 `gateway-dynamic.yaml` | `routes[].timeout` | 仅该路由 | 是 |
-| 2 | 启动基线 `gateway.yaml` | `timeout.idle` | 所有未配路由级超时的路由 | 是（通过启动配置 watcher） |
-| 3(兜底) | 代码内置常量 | — | HTTP 路由 30s,WS 路由 300s | — |
+| 2 | 动态配置 `gateway-dynamic.yaml` | `services.<name>.timeout` | 指向该服务的路由 | 是 |
+| 3 | 启动基线 `gateway.yaml` | `timeout` | 所有未覆写对应字段的路由 | 是（通过启动配置 watcher） |
+| 4(兜底) | 代码内置常量 | — | HTTP 路由 30s,WS 路由 300s | — |
 
-> **单位**:路由级 `timeout` 与全局 `timeout.idle` 均为**秒**(YAML 中写整数)。网关内部统一转换为 `std::time::Duration`。
+> **配置格式**:各级 `timeout` 均为 **`TimeoutConfig` 对象**（不再支持旧版单整数写法 `timeout: 120`），各字段单位为**秒**，网关内部统一转换为 `std::time::Duration`。
 
 ---
 
@@ -86,14 +98,29 @@ WebSocket 握手成功(上游返回 `101 Switching Protocols`)后,该 TCP 连接
 
 ```yaml
 # 连接超时基线配置(由 gateway.yaml watcher 热更新)。
-# 省略整个 timeout 段或 idle 字段时,回落到内置默认(HTTP 30s,WS 300s)。
+# 省略整个 timeout 段或单个字段时,回落到内置默认(HTTP 30s,WS 300s)。
 timeout:
-  idle: 60  # 全局空闲超时 60 秒,作用于所有未配路由级超时的路由
+  connect: 5
+  read: 60
+  write: 60
+  idle: 60
+  tcp_keepalive:
+    idle: 60
+    interval: 15
+    count: 3
 ```
 
-### 4.2 路由级配置(动态,`gateway-dynamic.yaml`)
+### 4.2 服务级与路由级配置(动态,`gateway-dynamic.yaml`)
 
 ```yaml
+services:
+  notice-service:
+    lb_policy: "round_robin"
+    timeout:
+      connect: 3
+      read: 60
+      idle: 90
+
 routes:
   - id: "chat-ws-route"
     uri: "lb:ws://chat-service"   # lb:ws:// 负载均衡;wss:// 与 lb:wss:// 为 TLS 加密
@@ -101,28 +128,32 @@ routes:
       path:
         - "/chat/**"
     strip_prefix: 1
-    timeout: 120                   # 路由级超时 120 秒,覆盖全局配置(仅本路由生效)
+    timeout:                       # 必须为 TimeoutConfig 对象写法（旧版整数 timeout: 120 已失效）
+      read: 120
+      write: 120
 
   - id: "long-poll-route"
     uri: "lb://notice-service"
     predicates:
       path:
         - "/notice/**"
-    timeout: 90                    # 普通 HTTP 路由也可单独调大超时
+    timeout:
+      read: 90                     # 仅覆写 read，其余字段按 服务级 -> 全局 -> 内置默认 回退
+      idle: 90
 ```
 
 ### 4.3 解析示例
 
-假设全局 `timeout.idle: 60`,路由配置如上:
+假设全局 `timeout: { idle: 60, read: 60 }`,路由与服务配置如上:
 
-| 路由 | 路由级 timeout | 全局 timeout | 解析结果 |
-| :--- | :--- | :--- | :--- |
-| `chat-ws-route`(WS) | 120 | 60 | **120s**(路由级优先)→ 映射到 `read_timeout`/`write_timeout` |
-| `long-poll-route`(HTTP) | 90 | 60 | **90s**(路由级优先)→ 映射到 `idle_timeout`/`read_timeout` |
-| 其他未配 timeout 的 HTTP 路由 | 未配 | 60 | **60s**(全局) |
-| 其他未配 timeout 的 WS 路由 | 未配 | 60 | **60s**(全局) |
-| 全局也未配时的 HTTP 路由 | 未配 | 未配 | **30s**(内置默认) |
-| 全局也未配时的 WS 路由 | 未配 | 未配 | **300s**(内置默认) |
+| 路由 | 路由级 timeout | 服务级 timeout | 全局 timeout | 解析结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| `chat-ws-route`(WS) | `{ read: 120, write: 120 }` | 未配 | `{ idle: 60, read: 60 }` | **`read_timeout=120s` / `write_timeout=120s`**(路由级优先) |
+| `long-poll-route`(HTTP) | `{ read: 90, idle: 90 }` | `{ connect: 3, read: 60, idle: 90 }` | `{ idle: 60, read: 60 }` | **`read=90s` / `idle=90s`(路由级) + `connect=3s`(服务级)** |
+| 其他未配路由级 timeout 的 `notice-service` 路由 | 未配 | `{ connect: 3, read: 60, idle: 90 }` | `{ idle: 60, read: 60 }` | **继承服务级 `connect=3s` / `read=60s` / `idle=90s`** |
+| 其他未配 timeout 的 HTTP/WS 路由 | 未配 | 未配 | `{ idle: 60, read: 60 }` | **继承全局 `timeout` 字段** |
+| 各级均未配时的 HTTP 路由 | 未配 | 未配 | 未配 | **30s**(内置默认) |
+| 各级均未配时的 WS 路由 | 未配 | 未配 | 未配 | **300s**(内置默认) |
 
 ---
 
@@ -146,9 +177,9 @@ routes:
 2. 检查上游服务自身是否有连接超时配置(如 Nginx 的 `proxy_read_timeout`);
 3. 检查中间网络设备(如 SLB、防火墙)是否有空闲连接清理策略。
 
-### Q2:全局 `timeout.idle` 和路由级 `timeout` 同时配置,以哪个为准?
+### Q2:路由级、服务级与全局 `timeout` 同时配置,以哪个为准?
 
-**路由级优先**。这是三级优先级机制的第 1 级,全局配置仅对未配路由级超时的路由生效。
+按**四级优先级逐字段合并**:**路由级 `routes[].timeout` > 服务级 `services.<name>.timeout` > 全局 `gateway.yaml` `timeout` > 内置默认**。未在更高层级声明的字段会自动向下一级回退。
 
 ### Q3:为什么 HTTP 路由同时设了 `idle_timeout` 和 `read_timeout`?
 
@@ -165,7 +196,9 @@ routes:
     predicates:
       path:
         - "/events/**"
-    timeout: 300  # 适配 SSE 心跳间隔(确保 > 上游两次数据间的最大间隔)
+    timeout:
+      read: 300   # 适配 SSE 心跳间隔(确保 > 上游两次数据间的最大间隔)
+      idle: 300
 ```
 
 注意:调大 `read_timeout` 会削弱慢速攻击防护,建议仅对确有必要的路由单独配置,而非调大全局 `timeout.idle`。

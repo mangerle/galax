@@ -1,8 +1,14 @@
 # ConfigStore 配置仓库重构设计
 
-> 状态：草案 v9（评审修订：写路径收敛为 modify_all 原子入口并删除 save_config、新增 update_route_with；数据面示例对齐现有 fail-fast 语义与「先 subscribe 后 load」顺序；MySQL 全量写/行级写竞态与事件顺序修复；文件原子写；broadcast 语义与 PartialEq 等表述修正；各节与现有代码对齐）
+> 状态：草案 v9（历史演进设计参考；当前代码已进一步演进，权威契约见下方说明）
 > 日期：2026-07-20
 > 关联模块：galax-model、galax-config、galax-console、galax（数据面）
+
+> **当前权威实现契约（以现行代码为准）**：
+> - `ConfigStore` trait 已精简为 4 个核心方法（`load_config` / `modify_all` / `modify_all_snapshot` / `subscribe`）及 4 个辅助/生命周期方法（`snapshot` / `current_local_revision` / `metric_families` / `shutdown`），已移除 `ConfigEvent`、`RouteModify` 以及 trait 级 CRUD 默认方法；业务增删改查统一由控制台应用服务层通过 `modify_all` 原子闭包完成。
+> - 变更通知载体已演进为 `ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`，数据面按 `ChangeMask` 增量重建。
+> - MySQL 后端已重构为单表版本化 JSON 快照 `config_snapshots`（见 §7 说明）。
+> - 下文 §1–§3.3 及 §7.1–§7.3 保留 v9 演进背景与设计推导作为历史参考。
 
 ### v9 修订摘要（相对 v8）
 
@@ -394,14 +400,17 @@ pub trait ConfigStore: Send + Sync {
 
 ```
 ConfigStore: Send + Sync（object-safe，可作为 Arc<dyn ConfigStore>）
-├── load_config()            // 全量读（必填）
-├── modify_all(闭包)          // 全量原子 read-modify-write（控制台唯一写入口）
-├── modify_all_snapshot(闭包) // 写后返回共享快照（快照装饰器使用）
-├── subscribe()              // 唯一通知通道（broadcast<ConfigNotification>，必填）
+├── load_config()            // 全量读（核心方法，必填）
+├── modify_all(闭包)          // 全量原子 read-modify-write（核心方法，控制台唯一写入口）
+├── modify_all_snapshot(闭包) // 写后返回共享快照（核心方法，快照装饰器使用）
+├── subscribe()              // 唯一通知通道（核心方法，broadcast<ConfigNotification>，必填）
 ├── snapshot()               // 权威只读快照；裸后端默认 None，装饰器返回 Arc<DynamicConfig>
-├── current_local_revision()       // 当前实例本地修订号；用于旧事件防回退，不可跨实例比较
+├── current_local_revision() // 当前实例本地修订号；用于旧事件防回退，不可跨实例比较
+├── metric_families()        // 导出配置存储层实例级 Prometheus 指标族
 └── shutdown()               // 停止监听/轮询任务
 ```
+
+> **当前通知载体**：`ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`。trait 本身不再提供 `ConfigEvent`、`RouteModify` 或实体 CRUD 默认方法。
 
 > **MCP 全局配置说明**：当前 trait 未提供 MCP 全局配置（`McpGlobalConfig`：path_prefix / sse_endpoint_mode / response_buffer_limit）和 MCP 全局插件（`mcp.plugins`）的 CRUD 方法。Console 目前也无此 API，该配置仅通过 YAML 文件设置。MySQL 已预留 `mcp_global` 和 `mcp_global_plugins` 表，待未来 Console 需要时再增加对应 CRUD 方法（P8 阶段为候选）。
 
@@ -464,7 +473,7 @@ impl ConfigStore for FileConfigStore {
         let mut config = Self::load_from_path(&self.path)?;
         modify(&mut config).context("修改配置失败")?;
         config.validate().context("修改后配置语义校验失败")?;
-        let content = serde_yaml::to_string(&config)?;
+        let content = yaml_serde::to_string(&config)?;
         Self::write_atomic(&self.path, &content)?;
         Ok(())
     }
@@ -635,8 +644,8 @@ pub async fn apply_config_events(&self, config: DynamicConfig, events: &[ConfigE
     let need_lb  = events.iter().any(|e| matches!(e,
         ServiceUpserted(_, _) | ServiceDeleted(_) | FullReload(_)));
 
-    // 选择性重建：未涉及维度复用 prev 的 Arc（零拷贝），仅在 spawn_blocking 中
-    // 执行（build_mcp_registry 可能同步 ureq 拉取远程 OpenAPI）
+    // 选择性重建：未涉及维度复用 prev 的 Arc（零拷贝）；远程 OpenAPI 拉取已改为异步
+    // reqwest（fetch_remote_openapi().await），仅 OpenAPI 解析等阻塞/CPU 工作在 spawn_blocking 执行
     let prev = self.state.load_full();
     let new_state = spawn_blocking(move || try_rebuild_state_selective(
         &config, &discovered, default_paths, &prev,
@@ -674,15 +683,16 @@ pub async fn apply_config_events(&self, config: DynamicConfig, events: &[ConfigE
 ```rust
 pub struct AppState {
     pub config_store: Arc<dyn ConfigStore>,
-    pub gateway: Arc<Gateway>,
-    pub lb_registry: Arc<LoadBalancerRegistry>,
+    pub runtime: Arc<Gateway>,
     pub system_info: Arc<SystemInfo>,
-    pub accounts: Vec<ConsoleAccount>,
-    pub sessions: Arc<RwLock<HashMap<String, Session>>>,
+    pub metrics: Arc<ConsoleMetrics>,
+    // JWT 签名/验签密钥（EncodingKey / DecodingKey 等）
+    // 8 个应用服务实例（路由、服务、全局插件、域名、证书、MCP、用户、系统等）
+    // metrics_cache（/api/system/metrics 共享快照缓存）
 }
 ```
 
-（即现有 AppState 将 `config_source: Arc<dyn ConfigSource>` 替换为 `config_store: Arc<dyn ConfigStore>`，其余字段不变。）
+（说明：当前 `AppState` 已移除早期 `accounts` / `sessions` 内存会话字段，认证演进为 JWT，业务逻辑下沉至 8 个应用服务实例并通过 `runtime: Arc<Gateway>`、`metrics: Arc<ConsoleMetrics>` 与 `metrics_cache` 协作。）
 
 ### 6.2 Handler 迁移示例
 
@@ -764,6 +774,11 @@ pub async fn update_route_plugin(State(state): State<Arc<AppState>>, Json(payloa
 ---
 
 ## 7. 数据库后端实现（MySQL 5.7 兼容）
+
+> **当前实现演进说明**：现行代码（`galax-config/src/store/mysql/mod.rs`）已将 MySQL 后端重构为**单表版本化 JSON 快照**方案（表名 `config_snapshots`）：
+> - 写路径在事务内通过 `SELECT ... FOR UPDATE` 锁定最新快照行，执行 `modify_all` 闭包与全量校验后递增 `version` 写回 JSON 快照；
+> - 变更感知由后台轮询 `version` 驱动，与 `CachedConfigStore` 配合生成 `ConfigNotification`；
+> - 下文 §7.1–§7.3 描述的多表拆分与行级 CRUD 方案仅保留作历史演进参考。
 
 ### 7.1 表结构设计
 
@@ -1073,7 +1088,7 @@ impl ConfigStore for MysqlConfigStore {
 | FileConfigSource | FileConfigStore | galax-config/src/source/file.rs -> store/file.rs |
 | NacosConfigSource | NacosConfigStore | galax-config/src/source/nacos.rs -> store/nacos.rs |
 | config_source (字段) | config_store | AppState、Gateway、ConfigSourceService 等 |
-| ConfigSourceService | ConfigStoreService | galax/src/config_source.rs -> config_store.rs |
+| ConfigSourceService | ConfigStoreService | galax-core/src/control/config_store.rs |
 | source.rs (模块文件) | store.rs | galax-config/src/store/contracts |
 | source/ (模块目录) | store/ | galax-config/src/ |
 | watch() 方法 | 删除（由 subscribe() 替代） | trait 定义及所有调用处 |
@@ -1103,10 +1118,10 @@ impl ConfigStore for MysqlConfigStore {
 | P1 | File 后端实现（Mutex + modify_all + 临时文件原子写 + watcher diff + subscribe） | galax-config/src/store/file.rs |
 | P2 | Nacos 后端重命名 + 适配（modify_all 全程持锁 + 5s timeout + subscribe） | galax-config/src/store/nacos.rs |
 | P3 | 全局重命名 ConfigSource -> ConfigStore，删除 watch() 与 save_config() | 所有引用处 |
-| P4 | 数据面改为消费 subscribe()（增量重建 apply_config_events，启动失败受控降级为 503，CachedConfigStore 内部先 subscribe 后 load） | galax/src/config_store.rs |
-| P5 | Console 迁移到 CRUD / update_route_with / modify_all | galax-console-server/src/handlers.rs、service.rs |
-| P6 | 数据面增量重建 apply_config_events（已实现，见 §5.2） | galax-core/src/engine.rs |
-| P7（可选） | MySQL 后端（行级 CRUD + config_meta 行锁 + event_order 顺序锁） | 新增 galax-config/src/source/mysql.rs |
+| P4 | 数据面改为消费 subscribe()（增量重建，启动失败受控降级为 503，CachedConfigStore 内部先 subscribe 后 load） | galax-core/src/control/config_store.rs |
+| P5 | Console 迁移到应用服务层 + modify_all | galax-console/galax-console-server/src/handlers/*.rs、galax-console/galax-console-server/src/application/*.rs |
+| P6 | 数据面增量重建（按 ChangeMask 选择性重建） | galax-core/src/engine/mod.rs |
+| P7（已重构为单表快照） | MySQL 后端（单表 `config_snapshots` 版本化 JSON 快照 + `FOR UPDATE` 事务 `modify_all` + `version` 轮询） | galax-config/src/store/mysql/mod.rs |
 | P8（可选） | 基于 version 的多实例乐观锁、其他后端（PostgreSQL/etcd）、MCP 全局配置 CRUD | galax-model/src/config.rs、galax-config |
 
 ---
@@ -1127,7 +1142,7 @@ impl ConfigStore for MysqlConfigStore {
 - MCP 行级校验残留风险：MySQL 行级 CRUD 只跑实体级校验子集；交叉校验（base_path 冲突、upstream 须在 services 声明）依赖 Console handler 前置检查，modify_all 全量路径有 validate() 兜底。直连 DB 的写入可绕过这些约束，非法 MCP 配置将推迟到运行期暴露——部署上禁止绕过 store 直改配置库。
 - 后端删证书语义统一：domains.certificate_id 外键改为 ON DELETE RESTRICT，与 File 后端 validate「有域名引用则拒删」一致；Console 删证书返回 FK 违例时提示先解绑域名。
 - 重命名风险：全局替换涉及多处引用，需一次性完成避免编译中断。
-- validate() 边界：galax-model 仅保留纯类型 `ConfigValidationError`，不依赖 tokio / async-trait；galax-config 在持久化边界映射为 `StoreError::Validation`。parse_yaml 依赖 serde_yaml，保留在 galax-config。
+- validate() 边界：galax-model 仅保留纯类型 `ConfigValidationError`，不依赖 tokio / async-trait；galax-config 在持久化边界映射为 `StoreError::Validation`。parse_yaml 依赖 yaml_serde，保留在 galax-config。
 - MySQL delete 幂等：delete 操作对不存在的记录返回 Ok 但不发事件（检查 rows_affected），与 File 后端 diff 行为一致。
 
 ---

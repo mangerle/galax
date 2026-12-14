@@ -11,11 +11,10 @@
 - **`Route`**：编译后的运行时路由实体。在路由加载阶段，网关会将 `RouteDefinition` 的 `uri` 解析为强类型的上游目标 `UpstreamTarget`，极速缩短路由转发阶段的解析耗时。
 
 ### 1.2 上游目标 `UpstreamTarget`
-解析后的路由目标明确区分为四类协议和发现模式：
-1. `LoadBalance { service_name, is_tls }`: 负载均衡模式（HTTP），例如 `lb://user-service` 或 `lbs://user-service`。
-2. `Direct { host, is_tls }`: 静态直连模式（HTTP），例如 `http://127.0.0.1:8080` 或 `https://example.com`。
-3. `LoadBalanceWs { service_name, is_tls }`: 负载均衡模式（WebSocket），例如 `lb:ws://chat-service` 或 `lb:wss://chat-service`。
-4. `DirectWs { host, is_tls }`: 静态直连模式（WebSocket），例如 `ws://127.0.0.1:8081` 或 `wss://chat.example.com`。
+解析后的路由目标明确区分为三类变体：
+1. `LoadBalance { service_name, is_tls, protocol: UpstreamProtocol }`: 负载均衡模式，通过 `protocol` 区分 HTTP / WebSocket（例如 `lb://user-service`、`lbs://user-service`、`lb:ws://chat-service`、`lb:wss://chat-service`）。
+2. `Direct { host, is_tls, protocol: UpstreamProtocol }`: 静态直连模式，通过 `protocol` 区分 HTTP / WebSocket（例如 `http://127.0.0.1:8080`、`https://example.com`、`ws://127.0.0.1:8081`、`wss://chat.example.com`）。
+3. `Mcp`: MCP 协议代理模式，交由 MCP 协议层处理请求。
 
 ---
 
@@ -55,7 +54,7 @@ graph TD
 - **零分配回退匹配**：当 matchit 主前缀树未命中时，通过零堆分配的回退迭代器 `matches_fallback_path` 逐段比对兜底链，杜绝多余的临时 String 内存分配。
 
 ### 3.2 零拷贝与多值 Header 延迟获取
-- **按需延迟获取**：`match_route_multi` 接收一个 `FnMut(&str) -> &[&str]` 的多值闭包。在二次过滤阶段，只有当匹配到的候选路由配置了 `Header` 断言时，才会按需读取该 Header 的多值列表。
+- **按需延迟获取**：`match_route_multi` 与数据面快路径 `match_route_fast_entry` 均接收回调式零分配遍历闭包 `F: FnMut(&str, &mut dyn FnMut(&str) -> bool)`。在二次过滤阶段，只有当匹配到的候选路由配置了 `Header` 断言时，才会按需逐值回调遍历该 Header，避免构造中间切片或临时集合。
 - **多值 Header 匹配**：一个 HTTP Header 存在多个同名字段时（如多个 `Accept`、`Cookie`），网关会遍历全部取值进行断言，任一值匹配规则即算通过，彻底消除多值头漏判隐患。
 
 ### 3.3 断言系统（Predicates）
@@ -83,4 +82,4 @@ graph TD
   - 例如对于路径 `/api/v1/user/info`：
     - `strip_index: 2` 裁掉第 2 段（`v1`），裁剪后路径变为 `/api/user/info`。
 - **链式结合**：若两者同时配置，会先裁剪 `strip_prefix`，再在剩余的分段上裁剪 `strip_index`。
-- **原始路径快照**：若发生路径改写，网关会在 `GatewayCtx.original_path` 中自动快照改写前的原始路径，供 `ApiSignature` 等依赖原始请求路径进行验签的插件安全读取。
+- **原始路径快照**：若发生路径改写，网关会在 `PluginCtx.original_path` 中自动快照改写前的原始路径，供 `ApiSignature` 等依赖原始请求路径进行验签的插件安全读取。

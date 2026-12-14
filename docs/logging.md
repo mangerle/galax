@@ -36,6 +36,7 @@ Galax 日志基于 **tracing 生态** 实现,并通过兼容层让现有代码�
 | `show_target` | bool | `true` | 是否显示 module path(target)。 |
 | `show_thread` | bool | `false` | 是否显示线程名与线程 id。 |
 | `ansi` | enum | `auto` | ANSI 颜色:`auto` / `always` / `never`。 |
+| `access_log` | object | 见下 | 访问日志配置（含 `enabled` / `format` / `path` / `console` / `query`）。 |
 
 ### 2.1 `file`:文件输出
 
@@ -44,7 +45,7 @@ Galax 日志基于 **tracing 生态** 实现,并通过兼容层让现有代码�
 | `enabled` | bool | `true` | 是否启用文件输出。 |
 | `path` | String | `logs/galax.log` | 日志文件路径。 |
 | `rotation` | enum | `daily` | 轮转策略:`never` / `hourly` / `daily`。 |
-| `max_files` | usize | `10` | 最多保留的轮转日志文件数量。`0` 表示不限制留存。 |
+| `max_files` | usize | `10` | 最多保留的轮转日志文件数量。配置为 `0` 时实际回落为默认值 `30`（非不限制）。 |
 
 **文件命名**:tracing-appender 将路径拆分为 `prefix` + `date` + `suffix`,以 `.` 连接。例如 `logs/galax.log`(`prefix=galax`、`suffix=log`)按天轮转生成 `logs/galax.2026-07-04.log`。
 
@@ -62,6 +63,16 @@ Galax 日志基于 **tracing 生态** 实现,并通过兼容层让现有代码�
 | `enabled` | bool | `true` | 是否输出时间戳。关闭后日志不含时间。 |
 
 > 当前时间戳固定为 tracing-subscriber 默认的 RFC3339 UTC(纳秒精度)。精度与本地时区配置暂未开放,后续按需引入 `chrono`。
+
+### 2.4 `access_log`:访问日志
+
+| 字段 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | bool | `true` | 是否启用访问日志。 |
+| `format` | enum | `text` | 输出格式:`text` / `json`。 |
+| `path` | String | `logs/access.log` | 访问日志文件路径。 |
+| `console` | bool | `false` | 是否同时输出访问日志到终端。 |
+| `query` | enum | `redacted` | Query 参数记录策略:`full` / `redacted` / `none`。 |
 
 ---
 
@@ -179,7 +190,7 @@ log:
 | **已支持历史日志自动清理** | 通过 `file.max_files` 配置(默认 10)，轮转或启动时自动剔除最旧日志，防止磁盘满。 |
 | **时间戳精度/时区不可配** | 固定 RFC3339 UTC 纳秒;本地时区与精度控制暂未开放。 |
 | **双写时颜色统一关闭** | `file` 启用时 `ansi` 强制 `false`(避免文件颜色码)。 |
-| **静态配置,不热更新** | `log` 段为启动期一次性读取,修改后需重启网关生效。 |
+| **仅 `log.level` 支持热更新** | `log.level` 已支持通过启动配置 watcher 零重启热更新（同时联动 `log::set_max_level`）；其余日志输出目标、路径与格式仍为启动期静态配置，修改后需重启网关生效。 |
 
 ### 访问日志 Query 脱敏
 
@@ -207,7 +218,7 @@ log:
 
 全局 subscriber 只能 `set_global_default` 一次,而日志配置在 `gateway.yaml` 中、需先读配置才能初始化日志。解决方式:
 
-1. **配置加载阶段**:`GatewayConfig::load_from_opt` 期间日志系统尚未初始化,不发日志。
+1. **配置加载阶段**:`GatewayConfig::load_from_path` 期间日志系统尚未初始化,不发日志。
 2. **日志初始化**:配置加载完成后,`main` 调用 `logging::init_logger(&config.log)` 一次性构建并安装 subscriber(含 `LogTracer` 桥接)。
 3. **补报**:subscriber 就绪后,`main` 用 `info!` 输出"已加载网关启动配置文件"。
 
@@ -217,6 +228,6 @@ log:
 
 | 位置 | 职责 |
 | :--- | :--- |
-| `galax-config/src/startup.rs` | `LogConfig` 及子类型定义(配置语义层) |
+| `galax-config/src/startup/models.rs` | `LogConfig` 及子类型定义(配置语义层) |
 | `galax/src/logging.rs` | `init_logger`:subscriber 构建、LogTracer 桥接、`set_global_default` |
-| `galax/src/main.rs` | 调用 `init_logger`,补报启动日志 |
+| `galax/src/lib.rs` | 调用 `init_logger`,补报启动日志 |

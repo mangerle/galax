@@ -7,35 +7,50 @@
 ## 1. 核心接口与数据模型
 
 ### 1.1 服务实例模型 `ServiceInstance`
-每个物理服务节点抽象为 `ServiceInstance`，定义如下：
-- `instance_id`: 实例唯一标识（如 `ip:port#service_name`），用于多源发现时的实例去重。
+每个物理服务节点抽象为纯不可变值对象 `ServiceInstance`，定义如下：
+- `instance_id`: 实例唯一标识（缺省兜底格式为 `ip#port#service`），用于多源发现时的实例去重。
 - `service_name`: 所属微服务的名称。
 - `ip` 与 `port`: 物理节点的 IP 和端口。
-- `tags`: 标签列表，常用于版本控制或灰度发布（如 `version=v1`、`gray`）。
+- `metadata`: 元数据映射（`HashMap<String, String>`），用于版本控制、灰度发布等扩展属性（无独立 `tags` 字段）。
 - `weight`: 实例权重（默认 100），供加权负载均衡算法使用。
-- `active_conns`: 活跃连接数（使用线程安全的原子计数 `Arc<AtomicUsize>`），用于最少连接数（Least Connections）负载均衡决策。
+- `sni_host`: 可选 TLS SNI 主机名（`Option<String>`），用于 HTTPS 上游握手校验。
+
+> 注：运行时活跃连接数（`active_conns`）不属于服务发现静态实例模型，而是维护在 `galax-lb` 的 `LbNode` 中。
 
 ### 1.2 客户端特征接口 `DiscoveryClient`
-所有的服务发现源必须实现 `DiscoveryClient` trait：
+所有的服务发现源必须实现 `DiscoveryClient` trait，采用基于 `tokio::sync::watch` 的实例快照推送流：
 
 ```rust
+pub type InstanceSnapshot = Arc<[Arc<ServiceInstance>]>;
+
 #[async_trait]
 pub trait DiscoveryClient: Send + Sync {
-    // 获取发现客户端名称，如 "Static"、"Nacos"
+    // 获取发现客户端名称，如 "Static"、"Nacos"、"Dns"、"Eureka"
     fn client_name(&self) -> &str;
-    
+
+    // 获取客户端唯一标识（对应配置 id，用于运行期增删定位）
+    fn client_id(&self) -> &str;
+
+    // 优雅释放资源（断开长连接、注销远端订阅等）
+    async fn dispose(&self) -> DiscoveryResult<()> { Ok(()) }
+
     // 物理拉取：获取指定服务当前的健康可用实例列表
-    async fn get_instances(&self, service_name: &str) -> Result<Vec<ServiceInstance>>;
-    
+    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>>;
+
     // 获取注册中心当前存在的所有微服务名称列表（主要供动态路由发现服务使用）
-    async fn get_services(&self) -> Result<Vec<String>>;
-    
-    // 订阅变动：传入回调函数，当服务节点变动时，注册中心应主动推送最新列表并触发回调
-    async fn subscribe(
+    async fn get_services(&self) -> DiscoveryResult<Vec<String>>;
+
+    // 判断当前发现源是否负责指定服务名（如单服务作用域的 DnsDiscoveryClient）
+    fn supports_service(&self, _service_name: &str) -> bool { true }
+
+    // 订阅变动：返回预置初始快照的 watch::Receiver，通过 rx.changed().await 接收增量推送
+    async fn watch_service(
         &self,
         service_name: &str,
-        callback: Arc<dyn Fn(Vec<ServiceInstance>) + Send + Sync + 'static>,
-    ) -> Result<()>;
+    ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>>;
+
+    // 取消指定服务的变更订阅（下游接收端全部释放后回收远端监听资源）
+    async fn unwatch_service(&self, _service_name: &str) -> DiscoveryResult<()> { Ok(()) }
 }
 ```
 
@@ -47,13 +62,19 @@ pub trait DiscoveryClient: Send + Sync {
 graph TD
     Composite[CompositeDiscoveryClient] -->|复合管理| Static[StaticDiscoveryClient]
     Composite -->|复合管理| Nacos[NacosDiscoveryClient]
+    Composite -->|复合管理| Eureka[EurekaDiscoveryClient]
+    Composite -->|复合管理| Dns[DnsDiscoveryClient]
     
     Static -->|从本地配置读取| ConfigFile[(gateway.yaml / Static Config)]
     Nacos -->|通过 nacos-sdk-rust| NacosServer[Nacos 注册中心]
+    Eureka -->|HTTP REST 轮询| EurekaServer[Eureka 注册中心]
+    Dns -->|tokio::net::lookup_host| DnsServer[DNS 域名解析]
     
-    NacosServer -->|变动推送事件| NacosListener[NacosListener]
-    NacosListener -->|触发回调| Composite
-    Composite -->|聚合多源去重并排序| Callback[触发外部 LB 实例更新]
+    NacosServer -->|watch::Receiver 快照流| Composite
+    EurekaServer -->|watch::Receiver 快照流| Composite
+    DnsServer -->|watch::Receiver 快照流| Composite
+    Static -->|watch::Receiver 快照流| Composite
+    Composite -->|聚合多源去重并排序| WatchOut[通过 watch 通道推送至外部 LB 更新]
 ```
 
 ### 2.1 静态配置发现 `StaticDiscoveryClient`
@@ -65,7 +86,7 @@ graph TD
 - **机制**：
   - 基于官方 `nacos-sdk` Rust 版本，支持用户名密码认证。
   - **按需拉取与健壮权重解析**：拉取健康实例时，对 `inst.weight` 进行防御性校验（排除 `NaN`、负值与异常浮点数），非法时安全回退至基准默认权重 100。
-  - **动态订阅与孤儿清理**：在 `subscribe` 发生 5s 超时时，自动触发异步 `unsubscribe` 兜底注销，防止在 SDK 内部遗留孤儿 Listener 与连接泄漏。
+  - **动态订阅与孤儿清理**：在 `watch_service` 发生 5s 超时时，自动触发异步 `unsubscribe` 兜底注销，防止在 SDK 内部遗留孤儿 Listener 与连接泄漏。
 
 ### 2.3 Netflix Eureka 发现 `EurekaDiscoveryClient`
 - **定位**：兼容 Spring Cloud Eureka 体系的服务发现客户端。

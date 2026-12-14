@@ -20,8 +20,8 @@ graph TD
     end
 
     subgraph ServiceLoadBalancer 内部 (无锁高并发)
-        SLB -->|5. 从 ArcSwap 中加载实例列表| AtomicLoad[ArcSwap<Vec<ServiceInstance>>]
-        AtomicLoad -->|6. 执行负载均衡算法| Balancer[RoundRobin / WRR / P2c / LeastConn...]
+        SLB -->|5. 从 ArcSwap 加载热路径快照| AtomicLoad[ArcSwap<CompiledBackendSet>]
+        AtomicLoad -->|6. 预编译选择器直接分派| Balancer[RoundRobin / WRR / P2c / LeastConn / ConsistentHash...]
         Balancer -->|7. 决策输出| SelectedInstance[目标服务实例]
     end
     
@@ -35,29 +35,24 @@ graph TD
 ### 2.1 懒加载与 SingleFlight 保护
 - **设计痛点**：传统网关在启动时，会全量拉取注册中心上所有微服务的实例列表并建立长连接订阅。若注册中心上服务数有成百上千，这会产生极长的网关启动时间，且许多无流量的微服务白白占用了订阅资源。
 - **Galax 方案**：
-  1. 负载均衡注册表 `LoadBalancerRegistry` 内部只保存一个 `TokioMutex<HashMap<String, Arc<OnceCell<Arc<ServiceLoadBalancer>>>>>` 映射。
+  1. 负载均衡注册表 `LoadBalancerRegistry` 内部通过 `cells: DashMap<String, LoadBalancerCell>` 承载服务级懒加载细胞，并配合 `ready_cache: ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>` 提供数据面纯无锁只读查找。
   2. 当第一笔请求命中某个微服务路由时，才会触发对应 `OnceCell` 的懒加载初始化。
   3. 懒加载初始化包含两个步骤：一是物理拉取该服务在注册中心的第一批实例；二是向服务发现客户端订阅该服务的实例变动事件。
   4. 使用 `OnceCell` 的 `get_or_init` 能保证在极高并发的“首笔请求”冲突下，仅有一个协程执行物理拉取和订阅，其余协程排队等待其完成（SingleFlight），避免并发轰炸注册中心。
 
 ### 2.2 无锁化实例更新与并发驱逐
-- **无锁读写**：`ServiceLoadBalancer` 中使用 `ArcSwap<Vec<ServiceInstance>>` 替换读写锁。转发请求时，工作线程直接调用 `instances.load()` 获取只读引用（`Arc`），零加锁开销；更新时调用 `instances.store(...)` 完成原子级值交换。
+- **无锁读写**：`ServiceLoadBalancer` 内部维护全量节点快照 `all_nodes: ArcSwap<Vec<Arc<LbNode>>>` 与热路径编译快照 `compiled: ArcSwap<CompiledBackendSet>`（并辅以 `policy_views: DashMap<LbPolicy, Arc<CompiledBackendSet>>` 承载非基准策略视图）。转发请求时，工作线程直接调用 `compiled.load()` 获取只读快照，零加锁开销；实例或健康状态变更时重新编译并调用 `store(...)` 完成原子切换。
 - **策略代际隔离**：每条运行路由在编译时固化 `LbPolicy`。策略热更新后，新路由使用新策略，旧请求继续使用旧策略对应的编译视图；节点、健康状态、连接计数和发现订阅保持共享，不驱逐 LB 实例，也不让在途请求经历半旧半新的选择语义。
 
 ### 2.3 主动健康检查与原子状态机（Active Health Check）
 - **机制**：内置后台探针定时对实例进行 TCP / HTTP 探测。
-- **原子 CAS 状态转换**：探测状态记录（`HealthState`）基于 `ArcSwap::rcu` 实现原子读改写，在无锁状态下安全累加连续成功/失败计数并执行 Healthy/Unhealthy 状态翻转，杜绝多探测器并发更新时的计数覆盖与抖动。
+- **位打包原子状态转换**：探测状态记录（`HealthState`）基于单个 `AtomicU64` 位打包的无锁原子状态机实现，通过原子 CAS 安全更新健康标志与连续成功/失败计数并执行 Healthy/Unhealthy 状态翻转，杜绝多探测器并发更新时的计数覆盖与抖动。
 
 ---
 
 ## 3. 负载均衡算法实现
 
-所有负载均衡算法都实现了 `LoadBalancer` 特征接口：
-```rust
-pub trait LoadBalancer: Send + Sync {
-    fn choose(&self, instances: &[ServiceInstance], ctx: Option<&LbContext>) -> Option<ServiceInstance>;
-}
-```
+负载均衡器不通过动态分派 trait 执行选点，而是由 `CompiledBackendSet` 根据 `LbPolicy` 预编译对应选择器并直接分派，共提供 7 种内置策略：
 
 ### 3.1 经典均衡算法
 1. **轮询（Round Robin）**：无状态地循环轮转索引挑选实例。
@@ -67,8 +62,8 @@ pub trait LoadBalancer: Send + Sync {
    - 能够根据实例配置的不同权重进行均匀分配，避免权重高的节点连续承受大量请求。
 4. **加权随机（Weighted Random）**：
    - 根据节点权重比率计算总区间，随机生成落点来挑选对应的实例。
-5. **IP 哈希（Ip Hash）**：
-   - 根据客户端源 IP 计算一致性哈希，保证同一客户端 IP 的请求尽可能路由至同一后端实例。
+5. **一致性哈希（ConsistentHash）**：
+   - 基于请求键（如客户端源 IP）计算一致性哈希，保证同一键的请求尽可能稳定路由至同一后端实例，并在节点扩缩容时最小化映射迁移。
 
 ### 3.2 动态负载与工业级均衡算法
 1. **最少连接数（Least Connections）**：

@@ -21,13 +21,13 @@ Pingora 的 TLS 能力由 feature 开关:`openssl`、`rustls`、`boringssl`、`s
 
 | 后端 | 选用理由 / 不选理由 |
 | :--- | :--- |
-| **`openssl`(选用)** | 项目已通过 `reqwest → native-tls` 依赖系统 OpenSSL;启用 pingora `openssl` feature 复用同一套 `openssl` crate 与系统 `libssl`,**不引入第二套 crypto 栈,不增加构建/运行依赖**。 |
-| `rustls` | 纯 Rust、内存安全,但会引入 `aws-lc-rs`/`ring` 等第二套 crypto 栈,与现有 OpenSSL 并存,依赖面扩大。若未来计划移除系统 OpenSSL 依赖可再切换。 |
+| **`openssl`(数据面选用)** | Pingora 数据面（下游 TLS 终止与上游 TLS 连接）启用 `openssl` feature，原生支持 `TlsAcceptCallbacks` 动态 SNI 证书切换与 ALPN HTTP/2 协商。 |
+| `rustls`（控制面/客户端已启用） | 控制面与外围组件 `reqwest`、`sqlx`、`axum-server` 已启用 `rustls`，避免非数据面链路强绑定系统 OpenSSL 版本；Pingora 数据面保留 OpenSSL 以利用其动态 SNI 回调能力。 |
 | `boringssl` | 性能最佳(Cloudflare 自用),但需从源码构建 BoringSSL(CMake/Ninja),构建依赖最重,本项目暂不需要。 |
 
 ```toml
 # Cargo.toml (workspace)
-pingora = { version = "0.8", features = ["proxy", "openssl"] }
+pingora = { version = "0.9", features = ["proxy", "openssl"] }
 ```
 
 > **注**:启用 `openssl` feature 后,**下游 TLS 终止**与**上游 TLS 连接**同时生效——前者依赖 `TlsSettings`/`add_tls`,后者依赖 pingora 的 TLS connector,二者共享同一 provider。
@@ -69,7 +69,7 @@ tls:
 TLS listener 与明文 HTTP listener 挂载到**同一个 `HttpProxyService`** 上,共享路由树与插件链——这是 Pingora `Listeners` 原生支持的多端点能力,无需额外接线:
 
 ```rust
-// galax/src/main.rs
+// galax/src/lib.rs
 let mut gateway_service = http_proxy_service(&server.configuration, gateway.as_ref().clone());
 if config.http.enabled {
     let http_addr = format!("0.0.0.0:{}", config.http.port);
@@ -77,11 +77,15 @@ if config.http.enabled {
 }
 if config.tls.enabled {
     let tls_addr = format!("0.0.0.0:{}", config.tls.port);
-    gateway_service.add_tls(&tls_addr, &config.tls.cert, &config.tls.key)?;
+    let mut settings = TlsSettings::with_callbacks(gateway.tls_acceptor())?;
+    if config.tls.h2 {
+        settings.enable_h2();
+    }
+    gateway_service.add_tls_with_settings(&tls_addr, None, settings);
 }
 ```
 
-`add_tls` 内部调用 `TlsSettings::intermediate(cert_path, key_path)`,锁定 [Mozilla Intermediate](https://wiki.mozilla.org/Security/Server_Side_TLS#Intermediate_compatibility_.28recommended.29) 兼容配置(TLS 1.2 + 1.3),不开放自定义版本/套件——这是业界默认的安全基线,避免误配导致弱密码套件。
+通过 `TlsSettings::with_callbacks(gateway.tls_acceptor())` 注册动态 SNI 证书回调，并在开启 `tls.h2` 时调用 `settings.enable_h2()` 协商 ALPN HTTP/2，最后经 `add_tls_with_settings` 挂载到同一 `HttpProxyService`。默认采用 Mozilla Intermediate 兼容安全基线（TLS 1.2 + 1.3）。
 
 ### 3.4 证书热更新
 
@@ -177,7 +181,7 @@ services:
 `merge_routes` 生成兜底路由时,按服务名查 `base.services` 取 `protocol`/`tls`:
 
 ```rust
-// galax-core/src/engine/builder.rs (merge_routes)
+// galax-core/src/engine/builder/mod.rs (merge_routes)
 let service_cfg = base.services.get(svc);
 let (protocol, tls) = service_cfg.map(|s| (s.protocol, s.tls)).unwrap_or_default();
 let target = UpstreamTarget::LoadBalance { service_name: svc, is_tls: tls, protocol };
@@ -187,7 +191,7 @@ let target = UpstreamTarget::LoadBalance { service_name: svc, is_tls: tls, proto
 
 **热更新**:随 `services` 段热重载,与 `lb_policy` 同路径:修改 `gateway-dynamic.yaml` 保存后,300ms 内 `ConfigStoreService` 推送新配置,`apply_dynamic` 重建路由树并原子替换,`lbs://` 兜底路由即时生效。
 
-**抑制规则不变**:若显式路由已存在同 URI 的 `lbs://svc`,则 discovered 中 `svc` 的兜底路由被抑制(避免重复),与 `scheme` 取值无关。
+**抑制规则不变**:若显式路由已存在同 URI 的 `lbs://svc`,则 discovered 中 `svc` 的兜底路由被抑制(避免重复),与服务级 `protocol`/`tls` 取值无关。
 
 ---
 
@@ -210,7 +214,8 @@ tls:
 services:
   payment-service:
     lb_policy: "p2c"
-    scheme: "https"
+    protocol: "http"
+    tls: true
 ```
 
 ### 5.2 双栈:HTTP + HTTPS 共存
@@ -230,16 +235,29 @@ tls:
 
 ---
 
-## 6. 边界与后续
+## 6. 控制台证书管理契约
 
-**v1 范围内**:
-- 下游 TLS 终止(HTTPS 监听),三模式可切换;
+控制台围绕 `/api/tls-certificates` 提供严格的 RESTful 证书生命周期管理与安全边界：
+
+- **严格 REST 语义**：
+  - `POST /api/tls-certificates`：创建证书，成功返回 `201 Created`，ID 冲突返回 `409 Conflict`；
+  - `PUT /api/tls-certificates/{id}`：更新证书，成功返回 `200 OK`，不存在返回 `404 Not Found`；更新时若 `key` 留空，在 `modify_all` 原子闭包内自动保留原有私钥，消除读-改-写 TOCTOU 竞态；
+  - `DELETE /api/tls-certificates/{id}`：删除前校验域名引用关系，若仍有域名绑定该证书则拒绝删除（引用保护）。
+- **RBAC 权限隔离**：`/api/tls-certificates` 完整管理接口仅限 `admin` 角色访问；面向只读下拉展示的 `/api/tls-certificates/names` 对全员已认证角色开放，避免私钥或完整证书元数据越权暴露。
+- **元数据解析与缓存**：证书有效期统一规范为 **ISO-8601 UTC** 时间字符串输出，解析结果基于证书内容 **SHA-256** 哈希做 LRU 缓存，避免高频列表查询重复解析 X.509 PEM。
+
+---
+
+## 7. 边界与后续
+
+**已实现能力**:
+- 下游 TLS 终止(HTTPS 监听),纯 HTTP / 纯 HTTPS / 双栈三模式可切换;
 - 上游 TLS(显式路由 `lbs://`/`https://`/`wss://`);
-- 动态兜底路由上游协议(服务级 `scheme`)。
+- 动态兜底路由上游协议(服务级 `protocol` + `tls: true`);
+- HTTP→HTTPS 重定向(域名级 `https_mode: force`);
+- 多 SNI 动态证书热加载(`TlsSettings::with_callbacks(gateway.tls_acceptor())`);
+- 下游 HTTP/2(ALPN `settings.enable_h2()`).
 
-**v1 不做(留作后续)**:
-- HTTP→HTTPS 重定向(建议前端 ingress 承担,或后续做 redirect 插件);
-- 多 SNI 证书热加载(需 `TlsAcceptCallbacks`,openssl/boringssl 后端支持);
-- 下游 HTTP/2(ALPN `enable_h2`);
+**暂不纳入(留作后续)**:
 - 客户端 mTLS(`set_client_cert_verifier`);
 - 管理端口 TLS。
