@@ -287,7 +287,7 @@ const fetchDomainList = async () => {
 
 const fetchRoutePlugins = async (routeName: string) => {
   try {
-    const plugins = (await routeApi.listPlugins(routeName)) || [];
+    const plugins = (await routeApi.listPlugins(routeName, true)) || [];
     routePluginsMap.value[routeName] = plugins
       .filter((p) => p.enabled)
       .sort((a, b) => (a.priority || 0) - (b.priority || 0));

@@ -164,18 +164,28 @@ pub(crate) fn parse_plugin_yaml_args(yaml: &str) -> Result<Option<serde_json::Va
 }
 
 /// 统一组装控制台插件视图列表（供全局插件与路由级插件列表接口共用）。
+/// `enabled_only` 为 `true` 时仅返回已启用的插件，避免展开行等场景全量构造 30+ 个未启用插件元数据。
 pub(crate) fn build_plugin_view_list(
     existing_plugins: &[galax_model::PluginDefinition],
     default_priority: i32,
     custom_category: &str,
+    enabled_only: bool,
 ) -> Vec<serde_json::Value> {
     let metas = all_plugin_metas();
-    let mut response_plugins = Vec::with_capacity(metas.len() + existing_plugins.len());
+    let capacity = if enabled_only {
+        existing_plugins.len()
+    } else {
+        metas.len() + existing_plugins.len()
+    };
+    let mut response_plugins = Vec::with_capacity(capacity);
     let mut covered: Vec<&str> = Vec::with_capacity(existing_plugins.len());
 
     for p_meta in metas {
         let configured = existing_plugins.iter().find(|p| p.name == p_meta.name);
         let enabled = configured.is_some();
+        if enabled_only && !enabled {
+            continue;
+        }
         let priority = configured.map(|p| p.order).unwrap_or(default_priority);
         let config_yaml = configured
             .and_then(|p| p.args.as_ref())

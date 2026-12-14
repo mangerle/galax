@@ -17,7 +17,12 @@ pub async fn get_global_plugins(
         .load_config_cached()
         .await
         .map_err(|e| ApiError::internal("读取全局插件配置失败", e))?;
-    ok_json(build_plugin_view_list(&config.global_plugins, -100, "auth"))
+    ok_json(build_plugin_view_list(
+        &config.global_plugins,
+        -100,
+        "auth",
+        false,
+    ))
 }
 
 pub async fn update_global_plugin(

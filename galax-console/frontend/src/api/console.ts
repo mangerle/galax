@@ -21,10 +21,10 @@ export const routeApi = {
   update: (id: string, payload: RouteDefinitionDto) =>
     request.put(`/routes/${encodeURIComponent(id)}`, payload),
   remove: (id: string) => request.delete(`/routes/${encodeURIComponent(id)}`),
-  listPlugins: (id: string) =>
-    request.get<PluginViewItem[]>(`/routes/${encodeURIComponent(id)}/plugins`) as unknown as Promise<
-      PluginViewItem[]
-    >,
+  listPlugins: (id: string, enabledOnly = false) =>
+    request.get<PluginViewItem[]>(`/routes/${encodeURIComponent(id)}/plugins`, {
+      params: enabledOnly ? { enabled_only: true } : undefined,
+    }) as unknown as Promise<PluginViewItem[]>,
   updatePlugin: (id: string, pluginName: string, payload: PluginConfigPayload) =>
     request.put(
       `/routes/${encodeURIComponent(id)}/plugins/${encodeURIComponent(pluginName)}`,

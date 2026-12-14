@@ -1,7 +1,7 @@
 use super::common::*;
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
 };
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_model::{PluginDefinition, RouteDefinition, validate_route_entity};
@@ -98,10 +98,18 @@ pub async fn delete_route(
     ok_json(())
 }
 
-/// 获取指定路由的插件列表（返回所有内置可用插件 + 该路由已启用的回显）。
+/// 路由插件列表查询参数。
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RoutePluginsQuery {
+    #[serde(default)]
+    pub enabled_only: bool,
+}
+
+/// 获取指定路由的插件列表（默认返回全部内置插件 + 回显；`enabled_only=true` 时仅返回已启用插件）。
 pub async fn get_route_plugins(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
+    Query(query): Query<RoutePluginsQuery>,
 ) -> ApiResult<Vec<serde_json::Value>> {
     let config = state
         .load_config_cached()
@@ -112,7 +120,12 @@ pub async fn get_route_plugins(
         .iter()
         .find(|route| route.id == route_id)
         .ok_or_else(|| StoreError::NotFound(format!("未找到路由: {route_id}")))?;
-    ok_json(build_plugin_view_list(&route.plugins, 0, "custom"))
+    ok_json(build_plugin_view_list(
+        &route.plugins,
+        0,
+        "custom",
+        query.enabled_only,
+    ))
 }
 
 /// 更新指定路由的某个插件配置（启用/禁用 + 参数落盘）。
