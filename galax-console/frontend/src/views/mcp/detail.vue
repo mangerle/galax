@@ -220,7 +220,8 @@ ArrowLeftOutlined,
   EditOutlined, 
   DeleteOutlined 
 } from '@ant-design/icons-vue';
-import request from '../../utils/request';
+import { mcpApi } from '../../api/console';
+import { getErrorMessage } from '../../utils/request';
 import McpFormDrawer from './components/McpFormDrawer.vue';
 
 
@@ -365,25 +366,25 @@ const closeDrawer = () => {
 };
 
 // 提交修改
-const handleDrawerSubmit = async (submitData: any) => {
+const handleDrawerSubmit = async (submitData: Record<string, unknown>) => {
   try {
-    await request.put(`/mcp/services/${submitData.id}`, submitData);
+    await mcpApi.update(String(submitData.id), submitData);
     message.success('更新 MCP 服务成功');
     closeDrawer();
     fetchMcpDetail();
-  } catch (e: any) {
-    message.error('保存失败: ' + (e.message || e));
+  } catch (e) {
+    message.error(getErrorMessage(e, '保存失败'));
   }
 };
 
 // 删除服务
 const handleDelete = async () => {
   try {
-    await request.delete(`/mcp/services/${serviceId.value}`);
+    await mcpApi.remove(serviceId.value);
     message.success(`已删除 MCP 服务 [${serviceId.value}]`);
     router.push('/mcp');
-  } catch (e: any) {
-    message.error('删除失败: ' + (e.message || e));
+  } catch (e) {
+    message.error(getErrorMessage(e, '删除失败'));
   }
 };
 
@@ -422,15 +423,15 @@ const fallbackCopy = (text: string) => {
 const fetchMcpDetail = async () => {
   loading.value = true;
   try {
-    const res: any = await request.get('/mcp/services');
-    const matched = (res || []).find((item: any) => item.id === serviceId.value);
+    const res = (await mcpApi.list()) || [];
+    const matched = res.find((item) => item.id === serviceId.value);
     if (matched) {
       mcpConfig.value = matched;
     } else {
       message.error('未找到对应 MCP 服务配置');
     }
-  } catch (e: any) {
-    message.error('获取服务详情失败: ' + (e.message || e));
+  } catch (e) {
+    message.error(getErrorMessage(e, '获取服务详情失败'));
   } finally {
     loading.value = false;
   }
@@ -440,10 +441,9 @@ const fetchMcpDetail = async () => {
 const fetchMcpTools = async () => {
   toolsLoading.value = true;
   try {
-    const res: any = await request.get(`/mcp/services/${serviceId.value}/tools`);
-    toolsList.value = res || [];
-  } catch (e: any) {
-    message.error('获取工具列表失败: ' + (e.message || e));
+    toolsList.value = (await mcpApi.listTools(serviceId.value)) || [];
+  } catch (e) {
+    message.error(getErrorMessage(e, '获取工具列表失败'));
   } finally {
     toolsLoading.value = false;
   }

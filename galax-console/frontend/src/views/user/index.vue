@@ -13,7 +13,7 @@
       :data-source="users"
       :loading="loading"
       row-key="username"
-      :pagination="false"
+      :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
     >
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'role'">
@@ -83,18 +83,20 @@
 </template>
 
 <script lang="ts" setup>
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { PlusOutlined } from '@ant-design/icons-vue';
-import request from '../../utils/request';
+import { userApi } from '../../api/console';
+import { getErrorMessage } from '../../utils/request';
+import type { UserView } from '../../types/console';
 import { useUserStore } from '../../stores/user';
 
 const userStore = useUserStore();
-const currentUsername = userStore.currentUser.username;
+const currentUsername = computed(() => userStore.currentUser.username);
 
 const loading = ref(false);
 const submitting = ref(false);
-const users = ref<any[]>([]);
+const users = ref<UserView[]>([]);
 const createVisible = ref(false);
 const editVisible = ref(false);
 
@@ -109,16 +111,16 @@ const columns = [
 const createForm = reactive({
   username: '',
   password: '',
-  role: 'user',
+  role: 'user' as 'admin' | 'user',
 });
 
 const editForm = reactive({
   username: '',
   password: '',
-  role: 'user',
+  role: 'user' as 'admin' | 'user',
 });
 // 编辑弹窗打开时的原始角色,用于判断 role 是否变更
-const editOriginalRole = ref('user');
+const editOriginalRole = ref<'admin' | 'user'>('user');
 
 const formatTime = (ts: number) => {
   if (!ts) return '-';
@@ -128,11 +130,9 @@ const formatTime = (ts: number) => {
 const fetchUsers = async () => {
   loading.value = true;
   try {
-    const res = await request.get('/users') as any;
-    users.value = res || [];
-  } catch (error: any) {
-    const msg = error?.response?.data?.message || '加载用户列表失败';
-    message.error(msg);
+    users.value = (await userApi.list()) || [];
+  } catch (error) {
+    message.error(getErrorMessage(error, '加载用户列表失败'));
   } finally {
     loading.value = false;
   }
@@ -148,19 +148,18 @@ const showCreateModal = () => {
 const handleCreate = async () => {
   submitting.value = true;
   try {
-    await request.post('/users', createForm);
+    await userApi.create(createForm);
     message.success('用户创建成功');
     createVisible.value = false;
     fetchUsers();
-  } catch (error: any) {
-    const msg = error?.response?.data?.message || '创建用户失败';
-    message.error(msg);
+  } catch (error) {
+    message.error(getErrorMessage(error, '创建用户失败'));
   } finally {
     submitting.value = false;
   }
 };
 
-const showEditModal = (record: any) => {
+const showEditModal = (record: UserView) => {
   editForm.username = record.username;
   editForm.password = '';
   editForm.role = record.role;
@@ -172,7 +171,7 @@ const handleEdit = async () => {
   submitting.value = true;
   try {
     // 仅发送变更字段,避免未改 role 时误刷 updated_at
-    const payload: any = {};
+    const payload: { password?: string; role?: 'admin' | 'user' } = {};
     if (editForm.password) {
       payload.password = editForm.password;
     }
@@ -183,26 +182,24 @@ const handleEdit = async () => {
       message.info('未做任何修改');
       return;
     }
-    await request.put(`/users/${editForm.username}`, payload);
+    await userApi.update(editForm.username, payload);
     message.success('用户更新成功');
     editVisible.value = false;
     fetchUsers();
-  } catch (error: any) {
-    const msg = error?.response?.data?.message || '更新用户失败';
-    message.error(msg);
+  } catch (error) {
+    message.error(getErrorMessage(error, '更新用户失败'));
   } finally {
     submitting.value = false;
   }
 };
 
-const handleDelete = async (record: any) => {
+const handleDelete = async (record: UserView) => {
   try {
-    await request.delete(`/users/${record.username}`);
+    await userApi.remove(record.username);
     message.success('用户已删除');
     fetchUsers();
-  } catch (error: any) {
-    const msg = error?.response?.data?.message || '删除用户失败';
-    message.error(msg);
+  } catch (error) {
+    message.error(getErrorMessage(error, '删除用户失败'));
   }
 };
 

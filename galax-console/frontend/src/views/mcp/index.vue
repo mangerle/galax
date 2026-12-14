@@ -116,12 +116,14 @@ import { ref, onMounted, computed } from 'vue';
 import { useRouter } from 'vue-router';
 import { message } from 'ant-design-vue';
 import { RedoOutlined } from '@ant-design/icons-vue';
-import request from '../../utils/request';
+import { mcpApi } from '../../api/console';
+import { getErrorMessage } from '../../utils/request';
+import type { McpServiceSummary } from '../../types/console';
 import McpFormDrawer from './components/McpFormDrawer.vue';
 
 const router = useRouter();
 const loading = ref(false);
-const dataSource = ref<any[]>([]);
+const dataSource = ref<McpServiceSummary[]>([]);
 
 // 搜索过滤状态
 const filterState = ref({
@@ -169,10 +171,9 @@ const formatSource = (source: any) => {
 const fetchMcpServices = async () => {
   loading.value = true;
   try {
-    const res: any = await request.get('/mcp/services');
-    dataSource.value = res || [];
-  } catch (e: any) {
-    message.error('加载 MCP 服务列表失败: ' + (e.message || e));
+    dataSource.value = (await mcpApi.list()) || [];
+  } catch (e) {
+    message.error(getErrorMessage(e, '加载 MCP 服务列表失败'));
   } finally {
     loading.value = false;
   }
@@ -201,12 +202,11 @@ const handleToggleEnabled = async (record: any, checked: boolean) => {
     upstream: record.upstream ?? null
   };
   try {
-    await request.put(`/mcp/services/${record.id}`, payload);
+    await mcpApi.update(record.id, payload);
     message.success(`已${checked ? '启用' : '禁用'} MCP 服务 [${record.id}]`);
-  } catch (e: any) {
-    // 失败回滚开关状态
+  } catch (e) {
     record.enabled = !checked;
-    message.error('切换失败: ' + (e.message || e));
+    message.error(getErrorMessage(e, '切换失败'));
   }
 };
 
@@ -233,30 +233,30 @@ const closeDrawer = () => {
 };
 
 // 抽屉提交处理
-const handleDrawerSubmit = async (submitData: any) => {
+const handleDrawerSubmit = async (submitData: Record<string, unknown>) => {
   try {
     if (drawerState.value.mode === 'edit') {
-      await request.put(`/mcp/services/${submitData.id}`, submitData);
+      await mcpApi.update(String(submitData.id), submitData);
       message.success('更新 MCP 服务成功');
     } else {
-      await request.post('/mcp/services', submitData);
+      await mcpApi.create(submitData);
       message.success('添加 MCP 服务成功');
     }
     closeDrawer();
     fetchMcpServices();
-  } catch (e: any) {
-    message.error('保存失败: ' + (e.message || e));
+  } catch (e) {
+    message.error(getErrorMessage(e, '保存失败'));
   }
 };
 
 // 删除服务
 const handleDelete = async (id: string) => {
   try {
-    await request.delete(`/mcp/services/${id}`);
+    await mcpApi.remove(id);
     message.success(`已成功删除 MCP 服务 [${id}]`);
     fetchMcpServices();
-  } catch (e: any) {
-    message.error('删除失败: ' + (e.message || e));
+  } catch (e) {
+    message.error(getErrorMessage(e, '删除失败'));
   }
 };
 

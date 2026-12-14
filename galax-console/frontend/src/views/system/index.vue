@@ -88,36 +88,8 @@
 
 <script lang="ts" setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import request from '../../utils/request';
-
-interface PortInfo {
-  enabled: boolean;
-  port: number;
-}
-
-interface SystemInfo {
-  version: string;
-  buildProfile: string;
-  startedAtMs: number;
-  http: PortInfo;
-  tls: PortInfo;
-  observability: PortInfo;
-  consolePort: number;
-  pingoraThreads?: number;
-  connectTimeoutSecs?: number;
-  readTimeoutSecs?: number;
-  writeTimeoutSecs?: number;
-  idleTimeoutSecs?: number;
-  tcpKeepaliveIdleSecs?: number;
-  tcpKeepaliveIntervalSecs?: number;
-  tcpKeepaliveCount?: number;
-  dynamicRoute: boolean;
-  dynamicConfigType: string;
-  dynamicConfigDetail: string;
-  discoveryTypes: string[];
-  logLevel: string;
-  logFormat: string;
-}
+import { systemApi } from '../../api/console';
+import type { SystemInfo } from '../../types/console';
 
 const loading = ref(false);
 const info = ref<SystemInfo | null>(null);
@@ -145,7 +117,7 @@ function formatTime(ms: number): string {
 async function fetchInfo() {
   loading.value = true;
   try {
-    info.value = (await request.get('/system/info')) as SystemInfo;
+    info.value = await systemApi.getInfo();
   } catch {
     // 错误已由 axios 响应拦截器统一处理
   } finally {

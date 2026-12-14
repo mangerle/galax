@@ -138,7 +138,8 @@ import { computed, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useUserStore } from '../../stores/user';
 import { message } from 'ant-design-vue';
-import request from '../../utils/request';
+import { authApi, userApi } from '../../api/console';
+import { getErrorMessage } from '../../utils/request';
 import {
   GithubOutlined,
   LockOutlined,
@@ -240,7 +241,7 @@ const handlePasswordSubmit = async () => {
   }
   passwordSubmitting.value = true;
   try {
-    await request.put('/user/password', {
+    await userApi.changeOwnPassword({
       oldPassword: passwordForm.oldPassword,
       newPassword: passwordForm.newPassword,
     });
@@ -249,9 +250,8 @@ const handlePasswordSubmit = async () => {
     userStore.reset();
     message.success('密码修改成功，请使用新密码重新登录');
     router.push('/login');
-  } catch (error: any) {
-    const msg = error?.response?.data?.message || error?.message || '修改密码失败';
-    message.error(msg);
+  } catch (error) {
+    message.error(getErrorMessage(error, '修改密码失败'));
   } finally {
     passwordSubmitting.value = false;
   }
@@ -260,7 +260,7 @@ const handlePasswordSubmit = async () => {
 const handleMenuClick = async ({ key }: { key: string }) => {
   if (key === 'logout') {
     try {
-      await request.post('/session/logout');
+      await authApi.logout();
     } catch {
       // 登出接口失败不阻塞前端退出流程
     }

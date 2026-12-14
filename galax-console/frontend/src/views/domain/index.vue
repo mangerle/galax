@@ -20,7 +20,7 @@
       :loading="loading"
       :dataSource="dataSource"
       :columns="columns"
-      :pagination="false"
+      :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
       bordered
     >
       <template #bodyCell="{ column, record }">
@@ -124,10 +124,12 @@
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { RedoOutlined } from '@ant-design/icons-vue';
-import request from '../../utils/request';
+import { certificateApi, domainApi } from '../../api/console';
+import { getErrorMessage } from '../../utils/request';
+import type { DomainConfig } from '../../types/console';
 
 const loading = ref(false);
-const dataSource = ref<any[]>([]);
+const dataSource = ref<DomainConfig[]>([]);
 const certificateOptions = ref<{ label: string; value: string }[]>([]);
 
 // 证书必选校验:模板内联函数不支持 TS 类型注解与 Promise 全局解析(vue-tsc 报错),
@@ -167,23 +169,20 @@ const formState = reactive({
 const fetchDomains = async () => {
   loading.value = true;
   try {
-    const res = await request.get('/domains') as any[];
-    dataSource.value = res || [];
+    dataSource.value = (await domainApi.list()) || [];
 
     // 动态提取已有证书供绑定:证书接口为 admin-only,user 角色访问会 403。
-    // 独立 try 容错——证书列表拉取失败不应拖垮域名列表加载(否则 HTTPS 域名的
-    // 创建/切换表单还会因 certificateOptions 为空而卡死)。
     try {
-      const certs = await request.get('/tls-certificates') as any[];
-      certificateOptions.value = (certs || []).map((c) => ({
+      const certs = (await certificateApi.list()) || [];
+      certificateOptions.value = certs.map((c) => ({
         label: c.id,
         value: c.id
       }));
-    } catch (error) {
+    } catch {
       certificateOptions.value = [];
     }
   } catch (error) {
-    message.error('加载域名列表失败');
+    message.error(getErrorMessage(error, '加载域名列表失败'));
   } finally {
     loading.value = false;
   }
@@ -223,11 +222,11 @@ const closeDrawer = () => {
 
 const handleDelete = async (host: string) => {
   try {
-    await request.delete(`/domains/${host}`);
+    await domainApi.remove(host);
     message.success('删除域名成功');
     fetchDomains();
-  } catch (error: any) {
-    message.error(error.message || '删除域名失败');
+  } catch (error) {
+    message.error(getErrorMessage(error, '删除域名失败'));
   }
 };
 
@@ -241,7 +240,7 @@ const handleDrawerSubmit = async () => {
           ? 'force'
           : 'on';
 
-    await request.post('/domains', {
+    await domainApi.save({
       host: formState.name,
       https_mode: httpsMode,
       certificate_id: httpsMode === 'off' ? null : formState.certIdentifier || null
@@ -250,8 +249,8 @@ const handleDrawerSubmit = async () => {
     message.success(drawerState.isEdit ? '更新域名配置成功' : '创建域名成功');
     closeDrawer();
     fetchDomains();
-  } catch (err: any) {
-    message.error(err.message || '保存域名失败');
+  } catch (err) {
+    message.error(getErrorMessage(err, '保存域名失败'));
   }
 };
 

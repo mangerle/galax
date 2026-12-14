@@ -20,7 +20,7 @@
       :loading="loading"
       :dataSource="dataSource"
       :columns="columns"
-      :pagination="false"
+      :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
       bordered
     >
       <template #bodyCell="{ column, record }">
@@ -109,10 +109,14 @@
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { RedoOutlined } from '@ant-design/icons-vue';
-import request from '../../utils/request';
+import { certificateApi } from '../../api/console';
+import { getErrorMessage } from '../../utils/request';
+import type { CertificateSummary } from '../../types/console';
+
+type CertificateRow = Omit<CertificateSummary, 'domains'> & { domains: string };
 
 const loading = ref(false);
-const dataSource = ref<any[]>([]);
+const dataSource = ref<CertificateRow[]>([]);
 
 const columns = [
   { title: '证书名称', dataIndex: 'id', key: 'id', width: 180 },
@@ -150,18 +154,15 @@ const validateKey = (_: any, value: any): Promise<void> => {
 const fetchCerts = async () => {
   loading.value = true;
   try {
-    const res = await request.get('/tls-certificates') as any[];
-    dataSource.value = (res || []).map((c: any) => {
-      const domainsStr = Array.isArray(c.domains) ? c.domains.join(', ') : c.domains;
-      return {
-        ...c,
-        domains: domainsStr,
-        validity_start: c.validity_start || '',
-        validity_end: c.validity_end || ''
-      };
-    });
+    const res = (await certificateApi.list()) || [];
+    dataSource.value = res.map((c) => ({
+      ...c,
+      domains: Array.isArray(c.domains) ? c.domains.join(', ') : String(c.domains || ''),
+      validity_start: c.validity_start || '',
+      validity_end: c.validity_end || ''
+    }));
   } catch (error) {
-    message.error('加载证书列表失败');
+    message.error(getErrorMessage(error, '加载证书列表失败'));
   } finally {
     loading.value = false;
   }
@@ -192,11 +193,11 @@ const closeDrawer = () => {
 
 const handleDelete = async (name: string) => {
   try {
-    await request.delete(`/tls-certificates/${name}`);
+    await certificateApi.remove(name);
     message.success('删除证书成功');
     fetchCerts();
-  } catch (error: any) {
-    message.error(error.message || '删除证书失败');
+  } catch (error) {
+    message.error(getErrorMessage(error, '删除证书失败'));
   }
 };
 
@@ -204,7 +205,7 @@ const handleDrawerSubmit = async () => {
   try {
     await formRef.value.validate();
 
-    await request.post('/tls-certificates', {
+    await certificateApi.save({
       id: formState.name,
       cert: formState.cert,
       key: formState.key
@@ -213,8 +214,8 @@ const handleDrawerSubmit = async () => {
     message.success(drawerState.isEdit ? '修改证书配置成功' : '证书关联成功');
     closeDrawer();
     fetchCerts();
-  } catch (err: any) {
-    message.error(err.message || '保存证书失败');
+  } catch (err) {
+    message.error(getErrorMessage(err, '保存证书失败'));
   }
 };
 

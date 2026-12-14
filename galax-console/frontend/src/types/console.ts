@@ -154,4 +154,48 @@ export interface SystemMetrics {
   maxFds: number;
 }
 
+/** 网关监听端口信息 */
+export interface PortInfo {
+  enabled: boolean;
+  port: number;
+}
+
+/** 网关系统信息快照 */
+export interface SystemInfo {
+  version: string;
+  buildProfile: string;
+  startedAtMs: number;
+  http: PortInfo;
+  tls: PortInfo;
+  observability: PortInfo;
+  consolePort: number;
+  pingoraThreads?: number;
+  connectTimeoutSecs?: number;
+  readTimeoutSecs?: number;
+  writeTimeoutSecs?: number;
+  idleTimeoutSecs?: number;
+  tcpKeepaliveIdleSecs?: number;
+  tcpKeepaliveIntervalSecs?: number;
+  tcpKeepaliveCount?: number;
+  dynamicRoute: boolean;
+  dynamicConfigType: string;
+  dynamicConfigDetail: string;
+  discoveryTypes: string[];
+  logLevel: string;
+  logFormat: string;
+}
+
+/** 登录响应 */
+export interface LoginResponse {
+  token: string;
+  user: {
+    username: string;
+    displayName: string;
+    type: string;
+    avatarUrl: string;
+    gatewayProtocol: string;
+    gatewayPort: number;
+  };
+}
+
 export type { RouteDefinitionDto, RouteTimeoutConfig };

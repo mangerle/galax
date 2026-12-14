@@ -254,11 +254,13 @@
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { RedoOutlined } from '@ant-design/icons-vue';
-import request, { getErrorMessage } from '../../utils/request';
+import { serviceApi } from '../../api/console';
+import { getErrorMessage } from '../../utils/request';
+import type { ServiceSummary } from '../../types/console';
 
 const loading = ref(false);
-const rawDataSource = ref<any[]>([]);
-const filteredDataSource = ref<any[]>([]);
+const rawDataSource = ref<ServiceSummary[]>([]);
+const filteredDataSource = ref<ServiceSummary[]>([]);
 
 const filterState = reactive({
   name: '',
@@ -389,11 +391,10 @@ const formState = reactive({
 const fetchServices = async () => {
   loading.value = true;
   try {
-    const res = await request.get('/services') as any[];
-    rawDataSource.value = res || [];
+    rawDataSource.value = (await serviceApi.list()) || [];
     handleSearch();
   } catch (error) {
-    message.error('加载服务列表失败');
+    message.error(getErrorMessage(error, '加载服务列表失败'));
   } finally {
     loading.value = false;
   }
@@ -512,7 +513,7 @@ const handleDrawerSubmit = async () => {
       })(),
     };
     
-    await request.put(`/services/${drawerState.editName}`, payload);
+    await serviceApi.updateConfig(drawerState.editName, payload as any);
     message.success('服务级配置修改成功');
     
     closeDrawer();

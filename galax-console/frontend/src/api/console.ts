@@ -3,6 +3,7 @@ import type {
   CertificateSummary,
   DiscoverySourceSummary,
   DomainConfig,
+  LoginResponse,
   McpServiceSummary,
   PluginConfigPayload,
   PluginViewItem,
@@ -10,6 +11,7 @@ import type {
   ServiceConfigPayload,
   ServiceNameItem,
   ServiceSummary,
+  SystemInfo,
   SystemMetrics,
   UserView,
 } from '../types/console';
@@ -109,4 +111,21 @@ export const userApi = {
 export const metricsApi = {
   getSystemMetrics: () =>
     request.get<SystemMetrics>('/system/metrics') as unknown as Promise<SystemMetrics>,
+};
+
+/** 认证与系统信息 API */
+export const authApi = {
+  setupStatus: () =>
+    request.get<{ initialized: boolean }>('/setup/status') as unknown as Promise<{
+      initialized: boolean;
+    }>,
+  setupInit: (payload: { username: string; password: string }) =>
+    request.post<LoginResponse>('/setup/init', payload) as unknown as Promise<LoginResponse>,
+  login: (payload: { username: string; password: string; remember: boolean }) =>
+    request.post<LoginResponse>('/session/login', payload) as unknown as Promise<LoginResponse>,
+  logout: () => request.post('/session/logout'),
+};
+
+export const systemApi = {
+  getInfo: () => request.get<SystemInfo>('/system/info') as unknown as Promise<SystemInfo>,
 };

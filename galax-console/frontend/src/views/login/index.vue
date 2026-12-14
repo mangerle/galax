@@ -70,7 +70,8 @@ import { onMounted, reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { message } from 'ant-design-vue';
 import { UserOutlined, LockOutlined } from '@ant-design/icons-vue';
-import request from '../../utils/request';
+import { authApi } from '../../api/console';
+import { getErrorMessage } from '../../utils/request';
 import { useUserStore } from '../../stores/user';
 
 const router = useRouter();
@@ -81,7 +82,7 @@ const initialized = ref(true); // 默认显示登录,fetch 后更新
 // 挂载时检查初始化状态
 onMounted(async () => {
   try {
-    const res = await request.get('/setup/status') as any;
+    const res = await authApi.setupStatus();
     initialized.value = res.initialized;
   } catch {
     // 查询失败默认显示登录(后端不可达时不阻塞)
@@ -105,15 +106,14 @@ const setupForm = reactive({
 const handleLogin = async () => {
   loading.value = true;
   try {
-    const res = await request.post('/session/login', loginForm) as any;
+    const res = await authApi.login(loginForm);
     userStore.updateCurrentUser(res.user);
     localStorage.setItem('token', res.token);
     userStore.initialized = true;
     message.success('登录成功');
     router.push('/');
-  } catch (error: any) {
-    const msg = error?.response?.data?.message || '登录失败，请检查账号密码';
-    message.error(msg);
+  } catch (error) {
+    message.error(getErrorMessage(error, '登录失败，请检查账号密码'));
   } finally {
     loading.value = false;
   }
@@ -126,18 +126,17 @@ const handleSetup = async () => {
   }
   loading.value = true;
   try {
-    const res = await request.post('/setup/init', {
+    const res = await authApi.setupInit({
       username: setupForm.username,
       password: setupForm.password,
-    }) as any;
+    });
     userStore.updateCurrentUser(res.user);
     localStorage.setItem('token', res.token);
     userStore.initialized = true;
     message.success('初始化成功,已自动登录');
     router.push('/');
-  } catch (error: any) {
-    const msg = error?.response?.data?.message || '初始化失败';
-    message.error(msg);
+  } catch (error) {
+    message.error(getErrorMessage(error, '初始化失败'));
   } finally {
     loading.value = false;
   }
