@@ -1,5 +1,6 @@
 use axum::extract::State;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::common::*;
 use crate::models::{
@@ -7,6 +8,9 @@ use crate::models::{
     UpstreamErrorMetric,
 };
 use crate::service::AppState;
+
+/// 监控指标短时快照 TTL：吸收多标签页或并发轮询导致的重复 `/proc` 扫描开销。
+const METRICS_CACHE_TTL: Duration = Duration::from_secs(1);
 
 fn get_label(m: &prometheus::proto::Metric, key: &str) -> String {
     m.get_label()
@@ -74,7 +78,32 @@ fn parse_request_duration_metric(m: &prometheus::proto::Metric) -> RequestDurati
     }
 }
 
-pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> ApiResult<SystemMetrics> {
+pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> ApiResult<Arc<SystemMetrics>> {
+    // 优先命中短时共享快照，避免多端并发轮询反复触发同步 `/proc` 扫描。
+    {
+        let cache = state.metrics_cache.lock();
+        if let Some((captured_at, snapshot)) = cache.as_ref()
+            && captured_at.elapsed() < METRICS_CACHE_TTL
+        {
+            return ok_json(Arc::clone(snapshot));
+        }
+    }
+
+    let state_for_blocking = Arc::clone(&state);
+    let collected =
+        tokio::task::spawn_blocking(move || collect_system_metrics(&state_for_blocking))
+            .await
+            .map_err(|error| ApiError::internal("采集运行监控指标任务异常退出", error))?;
+    let snapshot = Arc::new(collected);
+    {
+        let mut cache = state.metrics_cache.lock();
+        *cache = Some((Instant::now(), Arc::clone(&snapshot)));
+    }
+    ok_json(snapshot)
+}
+
+/// 在阻塞线程池中收集全局、运行时、配置仓库与控制台实例级指标并汇总为前端展示模型。
+fn collect_system_metrics(state: &AppState) -> SystemMetrics {
     let mut metric_families = prometheus::gather();
     metric_families.extend(state.runtime.metric_families());
     metric_families.extend(state.config_store.metric_families());
@@ -156,7 +185,7 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> ApiResult<Sy
         }
     }
 
-    let metrics = SystemMetrics {
+    SystemMetrics {
         active_requests,
         ws_active_connections,
         routes_count,
@@ -172,7 +201,5 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> ApiResult<Sy
         memory_virtual_bytes,
         open_fds,
         max_fds,
-    };
-
-    ok_json(metrics)
+    }
 }

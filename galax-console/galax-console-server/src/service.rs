@@ -1,14 +1,17 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::application::{
     CertificateApplication, DiscoveryApplication, McpApplication, ServiceApplication,
     UserApplication,
 };
 use crate::handlers::common::LoginRateLimiter;
+use crate::models::SystemMetrics;
 use galax_config::{ConfigStore, ConfigStoreHandle};
 use galax_core::Gateway;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
+use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -40,6 +43,8 @@ pub struct AppState {
     pub(crate) login_limiter: LoginRateLimiter,
     /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
     pub(crate) setup_semaphore: Arc<Semaphore>,
+    /// 监控指标短时快照缓存(1 秒级 TTL，避免多客户端高频轮询放大 `/proc/self/fd` 采集开销)
+    pub(crate) metrics_cache: Mutex<Option<(Instant, Arc<SystemMetrics>)>>,
 }
 
 impl AppState {
@@ -149,6 +154,7 @@ async fn start_console_server(
         jwt_validation,
         login_limiter: LoginRateLimiter::new(),
         setup_semaphore: Arc::new(Semaphore::new(1)),
+        metrics_cache: Mutex::new(None),
     });
 
     let app = build_app_router(state);

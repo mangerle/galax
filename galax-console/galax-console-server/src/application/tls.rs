@@ -1,22 +1,28 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use mini_moka::sync::Cache;
 use openssl::pkey::PKey;
 use openssl::x509::X509;
-use parking_lot::Mutex;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use super::load_config_snapshot;
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_model::{CertificateConfig, validate_certificate_entity};
 
-/// 证书有效期缓存上限，避免频繁更新证书导致内存无界增长。
-const MAX_CERT_VALIDITY_CACHE: usize = 512;
+/// 证书有效期 LRU 缓存上限，避免频繁更新证书导致内存无界增长。
+const MAX_CERT_VALIDITY_CACHE: u64 = 512;
 
-/// 按证书 PEM 原文缓存 `(validity_start, validity_end)`，避免每次列表请求重复执行 OpenSSL 解析。
-fn cert_validity_cache() -> &'static Mutex<HashMap<String, (String, String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// 按证书 PEM 的 SHA-256 摘要缓存 `(validity_start, validity_end)`：
+/// 避免以数 KB PEM 原文作键带来内存与哈希开销，并借助 LRU 淘汰替代整表清空。
+fn cert_validity_cache() -> &'static Cache<[u8; 32], (String, String)> {
+    static CACHE: OnceLock<Cache<[u8; 32], (String, String)>> = OnceLock::new();
+    CACHE.get_or_init(|| Cache::new(MAX_CERT_VALIDITY_CACHE))
+}
+
+fn pem_digest(pem: &str) -> [u8; 32] {
+    Sha256::digest(pem.as_bytes()).into()
 }
 
 /// 证书展示数据（不含私钥，统一采用 camelCase 字段命名）。
@@ -54,19 +60,18 @@ impl CertificateApplication {
             }
         }
 
-        // 先尝试从内存缓存读取有效期，仅将未命中的证书卸载到阻塞线程池解析
+        // 先尝试从内存 LRU 缓存读取有效期，仅将未命中的证书卸载到阻塞线程池解析
+        let cache = cert_validity_cache();
         let mut cached_validities: Vec<Option<(String, String)>> =
             Vec::with_capacity(config.certificates.len());
-        let mut uncached: Vec<(usize, String, String)> = Vec::new();
-        {
-            let cache = cert_validity_cache().lock();
-            for (idx, cert) in config.certificates.iter().enumerate() {
-                if let Some(pair) = cache.get(&cert.cert) {
-                    cached_validities.push(Some(pair.clone()));
-                } else {
-                    cached_validities.push(None);
-                    uncached.push((idx, cert.id.clone(), cert.cert.clone()));
-                }
+        let mut uncached: Vec<(usize, String, [u8; 32], String)> = Vec::new();
+        for (idx, cert) in config.certificates.iter().enumerate() {
+            let digest = pem_digest(&cert.cert);
+            if let Some(pair) = cache.get(&digest) {
+                cached_validities.push(Some(pair));
+            } else {
+                cached_validities.push(None);
+                uncached.push((idx, cert.id.clone(), digest, cert.cert.clone()));
             }
         }
 
@@ -74,21 +79,17 @@ impl CertificateApplication {
             let parsed = tokio::task::spawn_blocking(move || {
                 uncached
                     .into_iter()
-                    .map(|(idx, id, pem)| {
+                    .map(|(idx, id, digest, pem)| {
                         let validity = parse_x509_validity(&id, &pem);
-                        (idx, pem, validity)
+                        (idx, digest, validity)
                     })
                     .collect::<Vec<_>>()
             })
             .await
             .map_err(|error| anyhow::anyhow!("TLS 证书摘要解析任务 join 失败: {error}"))?;
 
-            let mut cache = cert_validity_cache().lock();
-            if cache.len() + parsed.len() > MAX_CERT_VALIDITY_CACHE {
-                cache.clear();
-            }
-            for (idx, pem, validity) in parsed {
-                cache.insert(pem, validity.clone());
+            for (idx, digest, validity) in parsed {
+                cache.insert(digest, validity.clone());
                 cached_validities[idx] = Some(validity);
             }
         }
@@ -114,12 +115,18 @@ impl CertificateApplication {
     }
 
     pub(crate) async fn save(&self, mut cert: CertificateConfig) -> ConfigStoreResult<()> {
-        if cert.key.trim().is_empty() {
+        // 若提交时私钥留空，记录预校验阶段依赖的旧私钥摘要，并在原子提交时核验未被并发修改，
+        // 消除先读快照再写配置之间的 TOCTOU 竞态。
+        let expected_existing_key = if cert.key.trim().is_empty() {
             let snapshot = load_config_snapshot(&self.store)
                 .await
                 .map_err(|error| StoreError::from_anyhow("读取已有证书私钥", error))?;
-            cert.key = resolve_private_key(&snapshot.certificates, &cert.id, &cert.key)?;
-        }
+            let existing_key = resolve_private_key(&snapshot.certificates, &cert.id, &cert.key)?;
+            cert.key = existing_key.clone();
+            Some(existing_key)
+        } else {
+            None
+        };
         validate_certificate_entity(&cert)
             .map_err(|error| StoreError::Validation(error.message().to_string()))?;
 
@@ -133,6 +140,25 @@ impl CertificateApplication {
 
         self.store
             .modify_all(Box::new(move |config| {
+                if let Some(expected_key) = expected_existing_key.as_deref() {
+                    let current = config
+                        .certificates
+                        .iter()
+                        .find(|item| item.id == validated.id)
+                        .ok_or_else(|| {
+                            StoreError::Conflict(format!(
+                                "证书 [{}] 在保存期间已被删除，请刷新后重试",
+                                validated.id
+                            ))
+                        })?;
+                    if current.key != expected_key {
+                        return Err(StoreError::Conflict(format!(
+                            "证书 [{}] 私钥已被其他操作修改，请刷新后重试",
+                            validated.id
+                        ))
+                        .into());
+                    }
+                }
                 config.certificates.retain(|item| item.id != validated.id);
                 config.certificates.push(validated);
                 Ok(())
