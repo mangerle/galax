@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "galax"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "galax-config"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "galax-console-server"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "galax-core"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "galax-discovery"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "galax-lb"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "galax-mcp"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "galax-model"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "proptest",
@@ -1747,7 +1747,7 @@ dependencies = [
 
 [[package]]
 name = "galax-plugin"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1786,7 +1786,7 @@ dependencies = [
 
 [[package]]
 name = "galax-router"
-version = "0.7.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "galax-model",
