@@ -1,7 +1,7 @@
 //! 配置应用与运行快照提交。
 //!
-//! 配置编译在控制面状态锁外执行，最终提交阶段再核对基础快照指针、实例内本地修订号和待重试
-//! 维度；发现客户端构建等外部 I/O 在运行快照提交后执行，避免阻塞数据面状态切换。
+//! 按“不可变输入编译 -> `state_mutex` 下核对版本与原子切换 -> 锁外发现对账与指标收尾”三步流式编排，
+//! 避免编译期阻塞控制面写锁，同时消除冗余中间参数对象传递。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -26,14 +26,9 @@ type LbConfigMaps = (
 /// 编译在状态锁外执行；若编译期间运行快照发生变化，则丢弃旧结果并基于新快照重编译。
 const MAX_FULL_COMPILE_ATTEMPTS: usize = 3;
 
-/// 增量路由快照编译请求。
-///
-/// 编译阶段只读取不可变输入，不持有控制面状态锁；调用方必须在提交前再次核对基础快照
-/// 指针、配置序号和待重试维度，确保并发控制面更新不会被旧编译结果覆盖。
-struct IncrementalCompileRequest {
-    config: Arc<RuntimeConfig>,
-    discovered: Arc<HashSet<ServiceName>>,
-    prev: Arc<GatewayGeneration>,
+/// 各维度的选择性重建开关计划（由 `ChangeMask` 一次性推导，贯穿编译、提交与日志收尾）。
+#[derive(Clone, Copy)]
+struct RebuildPlan {
     need_route: bool,
     need_lb: bool,
     need_tls: bool,
@@ -41,50 +36,59 @@ struct IncrementalCompileRequest {
     global_plugins_unchanged: bool,
 }
 
-/// 完成所有预检后的增量配置事件。
-struct IncrementalEvent {
+impl RebuildPlan {
+    const fn full() -> Self {
+        Self {
+            need_route: true,
+            need_lb: true,
+            need_tls: true,
+            need_mcp: true,
+            global_plugins_unchanged: false,
+        }
+    }
+
+    fn from_mask(effective_mask: ChangeMask, global_plugins_unchanged: bool) -> Self {
+        let is_full = effective_mask.contains(ChangeMask::FULL_RELOAD);
+        Self {
+            need_route: is_full
+                || effective_mask
+                    .intersects(ChangeMask::ROUTES | ChangeMask::GLOBAL_PLUGINS | ChangeMask::MCP),
+            need_lb: is_full || effective_mask.contains(ChangeMask::SERVICES),
+            need_tls: is_full || effective_mask.contains(ChangeMask::TLS),
+            need_mcp: is_full || effective_mask.intersects(ChangeMask::MCP | ChangeMask::SERVICES),
+            global_plugins_unchanged,
+        }
+    }
+
+    fn dimensions(self) -> Vec<&'static str> {
+        let mut dims = Vec::with_capacity(4);
+        if self.need_route {
+            dims.push("路由树+插件缓存");
+        }
+        if self.need_tls {
+            dims.push("TLS证书管理器");
+        }
+        if self.need_mcp {
+            dims.push("MCP注册表");
+        }
+        if self.need_lb {
+            dims.push("LB策略+健康检查");
+        }
+        dims
+    }
+}
+
+/// 增量应用上下文（在预检、编译、锁内提交与锁外收尾之间单一传递）。
+struct IncrementalApplyCtx {
     config: Arc<RuntimeConfig>,
     mask: ChangeMask,
     discovery: DiscoveryDiff,
     local_revision: u64,
     effective_mask: ChangeMask,
     discovered: Arc<HashSet<ServiceName>>,
-    prefetched: PrefetchedOpenapi,
-    base_routes_count: usize,
-    need_route: bool,
-    need_tls: bool,
-    need_mcp: bool,
-    need_lb: bool,
+    prev: Arc<GatewayGeneration>,
+    plan: RebuildPlan,
     is_full_reload: bool,
-    lb_configs: Option<LbConfigMaps>,
-    prev: Arc<GatewayGeneration>,
-    global_plugins_unchanged: bool,
-}
-
-/// 已提交到数据面的增量配置事件。
-struct CommittedIncrementalEvent {
-    config: Arc<RuntimeConfig>,
-    discovery: DiscoveryDiff,
-    discovered: Arc<HashSet<ServiceName>>,
-    base_routes_count: usize,
-    need_route: bool,
-    need_tls: bool,
-    need_mcp: bool,
-    need_lb: bool,
-    needs_full_discovery_sync: bool,
-    merged_count: usize,
-}
-
-/// 增量事件构造参数对象。
-struct IncrementalEventParams {
-    config: Arc<RuntimeConfig>,
-    mask: ChangeMask,
-    discovery: DiscoveryDiff,
-    local_revision: u64,
-    effective_mask: ChangeMask,
-    discovered: Arc<HashSet<ServiceName>>,
-    prev: Arc<GatewayGeneration>,
-    prefetched: PrefetchedOpenapi,
 }
 
 /// 从动态配置中提取服务级负载均衡策略与健康检查配置映射。
@@ -116,61 +120,6 @@ fn should_prefetch_mcp(config: &RuntimeConfig, effective_mask: ChangeMask) -> bo
         && config.mcp_services.iter().any(|svc| svc.enabled)
 }
 
-/// 按当前有效变更维度决定是否预取远程 OpenAPI。
-async fn prefetch_for_effective_mask(
-    config: &Arc<RuntimeConfig>,
-    effective_mask: ChangeMask,
-) -> (bool, PrefetchedOpenapi) {
-    let prefetch_mcp = should_prefetch_mcp(config, effective_mask);
-    let prefetched = if prefetch_mcp {
-        galax_mcp::openapi::prefetch_openapi(config).await
-    } else {
-        PrefetchedOpenapi::new()
-    };
-    (prefetch_mcp, prefetched)
-}
-
-/// 根据最终有效变更维度构造增量编译事件。
-fn build_incremental_event(params: IncrementalEventParams) -> IncrementalEvent {
-    let IncrementalEventParams {
-        config,
-        mask,
-        discovery,
-        local_revision,
-        effective_mask,
-        discovered,
-        prev,
-        prefetched,
-    } = params;
-    let is_full_reload = effective_mask.contains(ChangeMask::FULL_RELOAD);
-    let need_mcp =
-        is_full_reload || effective_mask.intersects(ChangeMask::MCP | ChangeMask::SERVICES);
-    let need_route = is_full_reload
-        || effective_mask
-            .intersects(ChangeMask::ROUTES | ChangeMask::GLOBAL_PLUGINS | ChangeMask::MCP);
-    let need_tls = is_full_reload || effective_mask.contains(ChangeMask::TLS);
-    let need_lb = is_full_reload || effective_mask.contains(ChangeMask::SERVICES);
-    let global_plugins_unchanged = prev.base_config.global_plugins == config.global_plugins;
-    IncrementalEvent {
-        base_routes_count: config.routes.len(),
-        discovered,
-        lb_configs: need_lb.then(|| extract_lb_configs(&config)),
-        config,
-        mask,
-        discovery,
-        local_revision,
-        effective_mask,
-        prefetched,
-        need_route,
-        need_tls,
-        need_mcp,
-        need_lb,
-        is_full_reload,
-        prev,
-        global_plugins_unchanged,
-    }
-}
-
 /// 记录提交后仍需进行的发现同步维度。
 fn update_pending_discovery_mask(
     pending: &parking_lot::Mutex<ChangeMask>,
@@ -185,41 +134,16 @@ fn update_pending_discovery_mask(
     }
 }
 
-/// 生成日志中的重建维度列表。
-fn rebuild_dimensions(event: &CommittedIncrementalEvent) -> Vec<&'static str> {
-    let mut dimensions = Vec::with_capacity(4);
-    if event.need_route {
-        dimensions.push("路由树+插件缓存");
-    }
-    if event.need_tls {
-        dimensions.push("TLS证书管理器");
-    }
-    if event.need_mcp {
-        dimensions.push("MCP注册表");
-    }
-    if event.need_lb {
-        dimensions.push("LB策略+健康检查");
-    }
-    dimensions
-}
-
 impl Gateway {
-    /// 在阻塞线程池中编译增量运行快照。
-    async fn compile_incremental_state(
+    /// 在阻塞线程池中基于不可变配置与前置代际编译新运行快照。
+    async fn compile_selective_state(
         &self,
-        request: IncrementalCompileRequest,
+        config: Arc<RuntimeConfig>,
+        discovered: Arc<HashSet<ServiceName>>,
+        prev: Arc<GatewayGeneration>,
+        plan: RebuildPlan,
         prefetched: Arc<PrefetchedOpenapi>,
     ) -> anyhow::Result<GatewayGeneration> {
-        let IncrementalCompileRequest {
-            config,
-            discovered,
-            prev,
-            need_route,
-            need_lb,
-            need_tls,
-            need_mcp,
-            global_plugins_unchanged,
-        } = request;
         let default_paths = self.control.default_cert_paths.clone();
         let instance_cache = prev.runtime.plugin_instance_cache.clone();
         let lb_registry = prev.runtime.lb_registry.clone();
@@ -232,11 +156,11 @@ impl Gateway {
                 discovered: &discovered,
                 default_cert_paths: default_paths,
                 prev: &prev,
-                need_route,
-                need_lb,
-                need_tls,
-                need_mcp,
-                global_plugins_unchanged,
+                need_route: plan.need_route,
+                need_lb: plan.need_lb,
+                need_tls: plan.need_tls,
+                need_mcp: plan.need_mcp,
+                global_plugins_unchanged: plan.global_plugins_unchanged,
                 prefetched: &prefetched,
                 instance_cache: &instance_cache,
                 global_timeouts: &prev.global_timeouts,
@@ -293,7 +217,7 @@ impl Gateway {
         }
         let prefetched = Arc::new(galax_mcp::openapi::prefetch_openapi(&config).await);
         let base_routes_count = config.routes.len();
-        let (new_policies, hc_configs) = extract_lb_configs(&config);
+        let lb_configs = extract_lb_configs(&config);
         for _ in 0..MAX_FULL_COMPILE_ATTEMPTS {
             let prev = self.engine.state.load_full();
             if local_revision != 0 && local_revision < prev.applied_local_revision {
@@ -302,17 +226,11 @@ impl Gateway {
             let discovered = self.control.discovered_services.load_full();
             let compile_base = prev.clone();
             let new_state = match self
-                .compile_incremental_state(
-                    IncrementalCompileRequest {
-                        config: config.clone(),
-                        discovered: discovered.clone(),
-                        prev,
-                        need_route: true,
-                        need_lb: true,
-                        need_tls: true,
-                        need_mcp: true,
-                        global_plugins_unchanged: false,
-                    },
+                .compile_selective_state(
+                    config.clone(),
+                    discovered.clone(),
+                    prev,
+                    RebuildPlan::full(),
                     prefetched.clone(),
                 )
                 .await
@@ -337,7 +255,7 @@ impl Gateway {
             let merged_count = self
                 .commit_generation_under_lock(
                     new_state,
-                    Some((new_policies.clone(), hc_configs.clone())),
+                    Some(lb_configs.clone()),
                     current_local_revision.max(local_revision),
                     true,
                     &config,
@@ -362,10 +280,6 @@ impl Gateway {
     }
 
     /// 按 [`ChangeMask`] 细粒度增量应用配置变更（零深拷贝消费 `Arc<RuntimeConfig>`）。
-    ///
-    /// `local_revision` 为配置仓库本地修订号；0 表示调用方没有可用序号。相同序号且无脏维度时
-    /// 视为重复事件跳过；相同序号存在脏维度时允许重试；更小序号直接丢弃。编译在状态锁外
-    /// 执行，提交前若发现运行快照或待重试维度变化，会保留脏维度并等待下一轮重试。
     pub(crate) async fn apply_config_events(
         &self,
         config_arc: Arc<RuntimeConfig>,
@@ -373,26 +287,48 @@ impl Gateway {
         discovery: &DiscoveryDiff,
         local_revision: u64,
     ) {
-        let Some(event) = self
-            .prepare_incremental_event(config_arc, mask, discovery.clone(), local_revision)
+        let Some((ctx, prefetched)) = self
+            .prepare_incremental_ctx(config_arc, mask, discovery.clone(), local_revision)
             .await
         else {
             return;
         };
-        let Some(committed) = self.compile_and_commit_event(event).await else {
+
+        let new_state = match self
+            .compile_selective_state(
+                ctx.config.clone(),
+                ctx.discovered.clone(),
+                ctx.prev.clone(),
+                ctx.plan,
+                Arc::new(prefetched),
+            )
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                *self.control.pending_dirty_mask.lock() |= ctx.effective_mask;
+                self.handle_rebuild_failure("动态配置(增量)", &error);
+                return;
+            }
+        };
+
+        let Some((merged_count, needs_full_discovery_sync)) =
+            self.commit_incremental_ctx(&ctx, new_state).await
+        else {
             return;
         };
-        self.finish_incremental_event(committed).await;
+        self.finish_incremental_ctx(ctx, merged_count, needs_full_discovery_sync)
+            .await;
     }
 
-    /// 完成序号、预取、变更维度和编译基底校验。
-    async fn prepare_incremental_event(
+    /// 步骤 1：校验修订号、预取远程 OpenAPI 并推导 [`RebuildPlan`]。
+    async fn prepare_incremental_ctx(
         &self,
         config: Arc<RuntimeConfig>,
         mask: ChangeMask,
         discovery: DiscoveryDiff,
         local_revision: u64,
-    ) -> Option<IncrementalEvent> {
+    ) -> Option<(IncrementalApplyCtx, PrefetchedOpenapi)> {
         let current_local_revision = self.applied_local_revision();
         let pending = *self.control.pending_dirty_mask.lock();
         if local_revision_is_stale(local_revision, current_local_revision, pending) {
@@ -404,8 +340,12 @@ impl Gateway {
             return None;
         }
         let effective_before = (mask | pending).without(ChangeMask::USERS);
-        let (prefetch_mcp, prefetched) =
-            prefetch_for_effective_mask(&config, effective_before).await;
+        let prefetch_mcp = should_prefetch_mcp(&config, effective_before);
+        let prefetched = if prefetch_mcp {
+            galax_mcp::openapi::prefetch_openapi(&config).await
+        } else {
+            PrefetchedOpenapi::new()
+        };
 
         let prev = self.engine.state.load_full();
         if local_revision != 0 && local_revision < prev.applied_local_revision {
@@ -423,14 +363,16 @@ impl Gateway {
             self.advance_applied_local_revision(local_revision, self.applied_local_revision());
             return None;
         }
-        let need_prefetch = should_prefetch_mcp(&config, effective_mask);
-        if need_prefetch && !prefetch_mcp {
+        if should_prefetch_mcp(&config, effective_mask) && !prefetch_mcp {
             *self.control.pending_dirty_mask.lock() |= effective_mask;
             log::warn!("配置事件等待应用期间新增 MCP 变更维度，已延后到下一轮重新预取 OpenAPI");
             return None;
         }
+
+        let global_plugins_unchanged = prev.base_config.global_plugins == config.global_plugins;
+        let plan = RebuildPlan::from_mask(effective_mask, global_plugins_unchanged);
         let discovered = self.control.discovered_services.load_full();
-        Some(build_incremental_event(IncrementalEventParams {
+        let ctx = IncrementalApplyCtx {
             config,
             mask,
             discovery,
@@ -438,93 +380,55 @@ impl Gateway {
             effective_mask,
             discovered,
             prev,
-            prefetched,
-        }))
+            plan,
+            is_full_reload: effective_mask.contains(ChangeMask::FULL_RELOAD),
+        };
+        Some((ctx, prefetched))
     }
 
-    /// 在锁外完成增量快照编译，再执行带版本保护的提交。
-    async fn compile_and_commit_event(
+    /// 步骤 2：在 `state_mutex` 保护下复核快照与修订号一致性并发布新代际。
+    async fn commit_incremental_ctx(
         &self,
-        mut event: IncrementalEvent,
-    ) -> Option<CommittedIncrementalEvent> {
-        let request = IncrementalCompileRequest {
-            config: event.config.clone(),
-            discovered: event.discovered.clone(),
-            prev: event.prev.clone(),
-            need_route: event.need_route,
-            need_lb: event.need_lb,
-            need_tls: event.need_tls,
-            need_mcp: event.need_mcp,
-            global_plugins_unchanged: event.global_plugins_unchanged,
-        };
-        let prefetched = std::mem::take(&mut event.prefetched);
-        let new_state = match self
-            .compile_incremental_state(request, Arc::new(prefetched))
-            .await
-        {
-            Ok(state) => state,
-            Err(error) => {
-                *self.control.pending_dirty_mask.lock() |= event.effective_mask;
-                self.handle_rebuild_failure("动态配置(增量)", &error);
-                return None;
-            }
-        };
-        self.commit_incremental_event(event, new_state).await
-    }
-
-    /// 在控制面唯一写锁内核对版本、应用 LB 配置并发布新快照。
-    async fn commit_incremental_event(
-        &self,
-        mut event: IncrementalEvent,
+        ctx: &IncrementalApplyCtx,
         new_state: GatewayGeneration,
-    ) -> Option<CommittedIncrementalEvent> {
+    ) -> Option<(usize, bool)> {
+        let lb_configs = ctx.plan.need_lb.then(|| extract_lb_configs(&ctx.config));
         let _guard = self.control.state_mutex.lock().await;
         let current_local_revision = self.applied_local_revision();
         let pending_dirty = *self.control.pending_dirty_mask.lock();
-        if local_revision_is_stale(event.local_revision, current_local_revision, pending_dirty) {
+        if local_revision_is_stale(ctx.local_revision, current_local_revision, pending_dirty) {
             log::debug!(
                 "忽略晚到或重复的增量配置事件 [local_revision={}，current={}]",
-                event.local_revision,
+                ctx.local_revision,
                 current_local_revision
             );
             return None;
         }
-        let effective_mask_now = (event.mask | pending_dirty).without(ChangeMask::USERS);
-        if effective_mask_now != event.effective_mask
-            || !Arc::ptr_eq(&self.engine.state.load_full(), &event.prev)
+        let effective_mask_now = (ctx.mask | pending_dirty).without(ChangeMask::USERS);
+        if effective_mask_now != ctx.effective_mask
+            || !Arc::ptr_eq(&self.engine.state.load_full(), &ctx.prev)
         {
-            *self.control.pending_dirty_mask.lock() |= event.effective_mask | effective_mask_now;
+            *self.control.pending_dirty_mask.lock() |= ctx.effective_mask | effective_mask_now;
             log::debug!("配置编译期间运行快照或待重试维度已变化，丢弃旧编译结果并等待下一次重试");
             return None;
         }
         let merged_count = self
             .commit_generation_under_lock(
                 new_state,
-                event.lb_configs.take(),
-                current_local_revision.max(event.local_revision),
-                event.need_route,
-                &event.config,
+                lb_configs,
+                current_local_revision.max(ctx.local_revision),
+                ctx.plan.need_route,
+                &ctx.config,
             )
             .await;
-        let needs_full_discovery_sync = event.is_full_reload
-            || (event.effective_mask.contains(ChangeMask::DISCOVERY) && event.discovery.is_empty());
+        let needs_full_discovery_sync = ctx.is_full_reload
+            || (ctx.effective_mask.contains(ChangeMask::DISCOVERY) && ctx.discovery.is_empty());
         update_pending_discovery_mask(
             &self.control.pending_dirty_mask,
             needs_full_discovery_sync,
-            &event.discovery,
+            &ctx.discovery,
         );
-        Some(CommittedIncrementalEvent {
-            config: event.config,
-            discovery: event.discovery,
-            discovered: event.discovered,
-            base_routes_count: event.base_routes_count,
-            need_route: event.need_route,
-            need_tls: event.need_tls,
-            need_mcp: event.need_mcp,
-            need_lb: event.need_lb,
-            needs_full_discovery_sync,
-            merged_count,
-        })
+        Some((merged_count, needs_full_discovery_sync))
     }
 
     /// 在持 `state_mutex` 的前提下原子发布新代际快照，并同步 LB 策略、回收未用服务与孤儿插件。
@@ -575,13 +479,17 @@ impl Gateway {
         }
     }
 
-    /// 完成提交后的发现同步、就绪标记和成功日志。
-    async fn finish_incremental_event(&self, committed: CommittedIncrementalEvent) {
-        let discovery_ok = if committed.needs_full_discovery_sync {
-            self.sync_discovery_sources(&committed.config).await
-        } else if !committed.discovery.is_empty() {
-            self.apply_discovery_source_events(&committed.discovery)
-                .await
+    /// 步骤 3：完成锁外发现同步、就绪标记、指标与重建日志输出。
+    async fn finish_incremental_ctx(
+        &self,
+        ctx: IncrementalApplyCtx,
+        merged_count: usize,
+        needs_full_discovery_sync: bool,
+    ) {
+        let discovery_ok = if needs_full_discovery_sync {
+            self.sync_discovery_sources(&ctx.config).await
+        } else if !ctx.discovery.is_empty() {
+            self.apply_discovery_source_events(&ctx.discovery).await
         } else {
             true
         };
@@ -591,14 +499,14 @@ impl Gateway {
             .resources
             .metrics
             .routes_count
-            .set(committed.merged_count as i64);
-        let dims = rebuild_dimensions(&committed);
+            .set(merged_count as i64);
+        let dims = ctx.plan.dimensions();
         log::info!(
             "网关增量热更新:重建维度[{}],合并后路由总数 {} (base 显式 {} 条, 自动发现服务 {} 个)",
             dims.join(","),
-            committed.merged_count,
-            committed.base_routes_count,
-            committed.discovered.len(),
+            merged_count,
+            ctx.config.routes.len(),
+            ctx.discovered.len(),
         );
     }
 }
