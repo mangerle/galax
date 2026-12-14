@@ -52,8 +52,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -65,39 +65,25 @@ const formState = reactive({
   auto_fallback: true,
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      formState.meta_key = obj.meta_key ?? 'version';
-      formState.meta_value = obj.meta_value ?? '2.0.0';
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['meta_key', 'meta_value', 'weight', 'auto_fallback'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.meta_key =
+        typeof obj.meta_key === 'string' && obj.meta_key ? obj.meta_key : 'version';
+      formState.meta_value = typeof obj.meta_value === 'string' ? obj.meta_value : '2.0.0';
       formState.weight = typeof obj.weight === 'number' ? obj.weight : 5.0;
       formState.auto_fallback = obj.auto_fallback !== false;
-    }
-  } catch (e) {
-    // 保持现状
+    },
+    toObject: () => ({
+      meta_key: formState.meta_key || 'version',
+      meta_value: formState.meta_value || '',
+      weight: typeof formState.weight === 'number' ? formState.weight : 0.0,
+      auto_fallback: formState.auto_fallback,
+    }),
   }
-};
-
-const syncFormToYaml = () => {
-  const configObj = {
-    meta_key: formState.meta_key || 'version',
-    meta_value: formState.meta_value || '',
-    weight: typeof formState.weight === 'number' ? formState.weight : 0.0,
-    auto_fallback: formState.auto_fallback,
-  };
-  emit('update:modelValue', jsYaml.dump(configObj));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
 );
 </script>

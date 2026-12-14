@@ -15,8 +15,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 // Redirect 表单组件:通过 v-model 与父组件交换 YAML 字符串
 const props = defineProps<{ modelValue: string }>();
@@ -24,33 +24,23 @@ const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
 
 const formState = reactive({
   status: 302,
-  location: ''
+  location: '',
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.status = obj?.status ?? 302;
-    formState.location = obj?.location || '';
-  } catch (e) {
-    // YAML 无效,保持当前表单状态
-  }
-};
-
-const syncFormToYaml = () => {
-  emit('update:modelValue', jsYaml.dump({ status: formState.status, location: formState.location }));
-};
-
-// 外部 YAML 变化同步到表单;空配置则回填默认 YAML
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['status', 'location'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.status = Number(obj.status ?? 302);
+      formState.location = typeof obj.location === 'string' ? obj.location : '';
+    },
+    toObject: () => ({
+      status: formState.status,
+      location: formState.location,
+    }),
+  }
 );
 </script>

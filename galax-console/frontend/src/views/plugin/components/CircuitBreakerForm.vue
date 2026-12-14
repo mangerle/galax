@@ -36,9 +36,18 @@
         </a-form-item>
       </a-col>
     </a-row>
-    <a-form-item label="半开状态探测超时时间 (毫秒)">
-      <a-input-number v-model:value="formState.probe_timeout_ms" :min="1" style="width: 100%" @change="syncFormToYaml" />
-    </a-form-item>
+    <a-row :gutter="16">
+      <a-col :span="12">
+        <a-form-item label="半开状态探测超时时间 (毫秒)">
+          <a-input-number v-model:value="formState.probe_timeout_ms" :min="1" style="width: 100%" @change="syncFormToYaml" />
+        </a-form-item>
+      </a-col>
+      <a-col :span="12">
+        <a-form-item label="半开连续成功恢复阈值">
+          <a-input-number v-model:value="formState.half_open_success_threshold" :min="1" style="width: 100%" @change="syncFormToYaml" />
+        </a-form-item>
+      </a-col>
+    </a-row>
     <a-form-item label="降级 HTTP 状态码">
       <a-input-number v-model:value="formState.fallback_status" :min="100" :max="599" style="width: 100%" @change="syncFormToYaml" />
     </a-form-item>
@@ -49,10 +58,9 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
-// CircuitBreaker 表单组件:通过 v-model 与父组件交换 YAML 字符串
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
 
@@ -66,51 +74,53 @@ const formState = reactive({
   minimum_number_of_calls: 10,
   wait_duration_in_open_state: 15,
   probe_timeout_ms: 5000,
+  half_open_success_threshold: 1,
   fallback_status: 503,
-  fallback_body: DEFAULT_FALLBACK_BODY
+  fallback_body: DEFAULT_FALLBACK_BODY,
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.failure_rate_threshold = obj?.failure_rate_threshold ?? 0.5;
-    formState.slow_call_rate_threshold = obj?.slow_call_rate_threshold ?? 0.5;
-    formState.slow_call_duration_ms = obj?.slow_call_duration_ms ?? 1000;
-    formState.sliding_window_size = obj?.sliding_window_size ?? 20;
-    formState.minimum_number_of_calls = obj?.minimum_number_of_calls ?? 10;
-    formState.wait_duration_in_open_state = obj?.wait_duration_in_open_state ?? 15;
-    formState.probe_timeout_ms = obj?.probe_timeout_ms ?? 5000;
-    formState.fallback_status = obj?.fallback_status ?? 503;
-    formState.fallback_body = obj?.fallback_body ?? DEFAULT_FALLBACK_BODY;
-  } catch (e) {
-    // YAML 无效,保持当前表单状态
-  }
-};
-
-const syncFormToYaml = () => {
-  emit('update:modelValue', jsYaml.dump({
-    failure_rate_threshold: formState.failure_rate_threshold,
-    slow_call_rate_threshold: formState.slow_call_rate_threshold,
-    slow_call_duration_ms: formState.slow_call_duration_ms,
-    sliding_window_size: formState.sliding_window_size,
-    minimum_number_of_calls: formState.minimum_number_of_calls,
-    wait_duration_in_open_state: formState.wait_duration_in_open_state,
-    probe_timeout_ms: formState.probe_timeout_ms,
-    fallback_status: formState.fallback_status,
-    fallback_body: formState.fallback_body
-  }));
-};
-
-// 外部 YAML 变化同步到表单;空配置则回填默认 YAML
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: [
+      'failure_rate_threshold',
+      'slow_call_rate_threshold',
+      'slow_call_duration_ms',
+      'sliding_window_size',
+      'minimum_number_of_calls',
+      'wait_duration_in_open_state',
+      'probe_timeout_ms',
+      'half_open_success_threshold',
+      'fallback_status',
+      'fallback_body',
+    ],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.failure_rate_threshold = Number(obj.failure_rate_threshold ?? 0.5);
+      formState.slow_call_rate_threshold = Number(obj.slow_call_rate_threshold ?? 0.5);
+      formState.slow_call_duration_ms = Number(obj.slow_call_duration_ms ?? 1000);
+      formState.sliding_window_size = Number(obj.sliding_window_size ?? 20);
+      formState.minimum_number_of_calls = Number(obj.minimum_number_of_calls ?? 10);
+      formState.wait_duration_in_open_state = Number(obj.wait_duration_in_open_state ?? 15);
+      formState.probe_timeout_ms = Number(obj.probe_timeout_ms ?? 5000);
+      formState.half_open_success_threshold = Number(obj.half_open_success_threshold ?? 1);
+      formState.fallback_status = Number(obj.fallback_status ?? 503);
+      formState.fallback_body =
+        typeof obj.fallback_body === 'string' ? obj.fallback_body : DEFAULT_FALLBACK_BODY;
+    },
+    toObject: () => ({
+      failure_rate_threshold: formState.failure_rate_threshold,
+      slow_call_rate_threshold: formState.slow_call_rate_threshold,
+      slow_call_duration_ms: formState.slow_call_duration_ms,
+      sliding_window_size: formState.sliding_window_size,
+      minimum_number_of_calls: formState.minimum_number_of_calls,
+      wait_duration_in_open_state: formState.wait_duration_in_open_state,
+      probe_timeout_ms: formState.probe_timeout_ms,
+      half_open_success_threshold: formState.half_open_success_threshold,
+      fallback_status: formState.fallback_status,
+      fallback_body: formState.fallback_body,
+    }),
+  }
 );
 </script>

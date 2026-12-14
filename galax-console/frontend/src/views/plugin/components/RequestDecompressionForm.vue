@@ -39,8 +39,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -50,7 +50,6 @@ const algorithmOptions = [
   { label: 'Brotli (br)', value: 'Brotli', desc: '支持解压 Content-Encoding: br 格式请求体' },
   { label: 'Zstandard (zstd)', value: 'Zstd', desc: '支持解压 Content-Encoding: zstd 格式请求体' },
 ];
-
 
 const formState = reactive<{
   algorithms: string[];
@@ -62,40 +61,25 @@ const formState = reactive<{
   max_decompression_ratio: 100,
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      formState.algorithms = Array.isArray(obj.algorithms) && obj.algorithms.length > 0
-        ? obj.algorithms
-        : ['Gzip', 'Brotli', 'Zstd'];
-      formState.max_decompressed_size = obj.max_decompressed_size ?? 10485760;
-      formState.max_decompression_ratio = obj.max_decompression_ratio ?? 100;
-    }
-  } catch (e) {
-    // 忽略错误
-  }
-};
-
-const syncFormToYaml = () => {
-  const obj: Record<string, any> = {
-    algorithms: formState.algorithms.length > 0 ? formState.algorithms : ['Gzip', 'Brotli', 'Zstd'],
-    max_decompressed_size: formState.max_decompressed_size || 10485760,
-    max_decompression_ratio: formState.max_decompression_ratio || 100,
-  };
-
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['algorithms', 'max_decompressed_size', 'max_decompression_ratio'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.algorithms =
+        Array.isArray(obj.algorithms) && obj.algorithms.length > 0
+          ? obj.algorithms.map(String)
+          : ['Gzip', 'Brotli', 'Zstd'];
+      formState.max_decompressed_size = Number(obj.max_decompressed_size ?? 10485760);
+      formState.max_decompression_ratio = Number(obj.max_decompression_ratio ?? 100);
+    },
+    toObject: () => ({
+      algorithms: formState.algorithms.length > 0 ? formState.algorithms : ['Gzip', 'Brotli', 'Zstd'],
+      max_decompressed_size: formState.max_decompressed_size || 10485760,
+      max_decompression_ratio: formState.max_decompression_ratio || 100,
+    }),
+  }
 );
 </script>

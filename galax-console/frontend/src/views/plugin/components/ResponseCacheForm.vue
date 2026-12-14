@@ -18,6 +18,15 @@
       />
     </a-form-item>
 
+    <a-form-item label="缓存池最大内存上限 (单位: 字节)" tooltip="响应缓存占用的最大内存上限，默认 512MB (536870912 字节)">
+      <a-input-number
+        v-model:value="formState.max_memory_bytes"
+        :min="1"
+        style="width: 100%"
+        @change="syncFormToYaml"
+      />
+    </a-form-item>
+
     <a-form-item label="单条缓存响应体大小上限 (单位: 字节)" tooltip="超过该大小的响应体将跳过缓存直接下发，避免超大文件占用内存">
       <a-input-number
         v-model:value="formState.max_body_size"
@@ -58,15 +67,27 @@
         @change="syncFormToYaml"
       />
     </a-form-item>
+
+    <a-form-item label="请求头区分维度 (Vary Headers)" tooltip="参与生成缓存 Key 的请求头列表（不区分大小写，例如 X-User、Accept-Language）">
+      <a-select
+        v-model:value="formState.vary_headers"
+        mode="tags"
+        placeholder="输入请求头名后回车，例如 X-User, Accept-Language"
+        style="width: 100%"
+        @change="syncFormToYaml"
+      />
+    </a-form-item>
   </div>
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
+
+const DEFAULT_MAX_MEMORY_BYTES = 512 * 1024 * 1024;
 
 const methodOptions = [
   { label: 'GET', value: 'GET' },
@@ -77,68 +98,79 @@ const methodOptions = [
 const formState = reactive<{
   default_ttl_secs: number;
   max_entries: number;
+  max_memory_bytes: number;
   max_body_size: number;
   cacheable_methods: string[];
   cacheable_status: (number | string)[];
   vary_query: boolean;
+  vary_headers: string[];
 }>({
   default_ttl_secs: 300,
   max_entries: 10000,
+  max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
   max_body_size: 1048576,
   cacheable_methods: ['GET'],
   cacheable_status: [200],
   vary_query: true,
+  vary_headers: [],
 });
+
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: [
+      'default_ttl_secs',
+      'max_entries',
+      'max_memory_bytes',
+      'max_body_size',
+      'cacheable_methods',
+      'cacheable_status',
+      'vary_query',
+      'vary_headers',
+    ],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.default_ttl_secs = Number(obj.default_ttl_secs ?? 300);
+      formState.max_entries = Number(obj.max_entries ?? 10000);
+      formState.max_memory_bytes = Number(obj.max_memory_bytes ?? DEFAULT_MAX_MEMORY_BYTES);
+      formState.max_body_size = Number(obj.max_body_size ?? 1048576);
+      formState.cacheable_methods = Array.isArray(obj.cacheable_methods)
+        ? obj.cacheable_methods.map(String)
+        : ['GET'];
+      formState.cacheable_status = Array.isArray(obj.cacheable_status)
+        ? (obj.cacheable_status as (number | string)[])
+        : [200];
+      formState.vary_query = obj.vary_query !== false;
+      formState.vary_headers = Array.isArray(obj.vary_headers)
+        ? obj.vary_headers.map(String)
+        : [];
+    },
+    toObject: () => {
+      const statusNumbers = formState.cacheable_status
+        .map((s) => Number(s))
+        .filter((n) => !Number.isNaN(n) && n > 0);
+      const varyHeaders = formState.vary_headers.map((h) => h.trim()).filter(Boolean);
+
+      const obj: Record<string, unknown> = {
+        default_ttl_secs: formState.default_ttl_secs,
+        max_entries: formState.max_entries,
+        max_memory_bytes: formState.max_memory_bytes || DEFAULT_MAX_MEMORY_BYTES,
+        max_body_size: formState.max_body_size,
+        cacheable_methods:
+          formState.cacheable_methods.length > 0 ? formState.cacheable_methods : ['GET'],
+        cacheable_status: statusNumbers.length > 0 ? statusNumbers : [200],
+        vary_query: formState.vary_query,
+      };
+      if (varyHeaders.length > 0) {
+        obj.vary_headers = varyHeaders;
+      }
+      return obj;
+    },
+  }
+);
 
 const handleStatusChange = () => {
   syncFormToYaml();
 };
-
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      formState.default_ttl_secs = obj.default_ttl_secs ?? 300;
-      formState.max_entries = obj.max_entries ?? 10000;
-      formState.max_body_size = obj.max_body_size ?? 1048576;
-      formState.cacheable_methods = Array.isArray(obj.cacheable_methods)
-        ? obj.cacheable_methods
-        : ['GET'];
-      formState.cacheable_status = Array.isArray(obj.cacheable_status)
-        ? obj.cacheable_status
-        : [200];
-      formState.vary_query = obj.vary_query ?? true;
-    }
-  } catch (e) {
-    // 忽略错误
-  }
-};
-
-const syncFormToYaml = () => {
-  const statusNumbers = formState.cacheable_status
-    .map((s) => Number(s))
-    .filter((n) => !isNaN(n) && n > 0);
-
-  const obj: Record<string, any> = {
-    default_ttl_secs: formState.default_ttl_secs,
-    max_entries: formState.max_entries,
-    max_body_size: formState.max_body_size,
-    cacheable_methods: formState.cacheable_methods.length > 0 ? formState.cacheable_methods : ['GET'],
-    cacheable_status: statusNumbers.length > 0 ? statusNumbers : [200],
-    vary_query: formState.vary_query,
-  };
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
-);
 </script>

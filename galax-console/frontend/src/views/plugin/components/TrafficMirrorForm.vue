@@ -48,11 +48,35 @@
       />
     </a-form-item>
 
-    <a-form-item label="影子请求超时时间 (单位: 秒)">
-      <a-input-number
-        v-model:value="formState.timeout_secs"
-        :min="1"
-        :max="300"
+    <a-row :gutter="16">
+      <a-col :span="12">
+        <a-form-item label="影子请求超时时间 (单位: 秒)">
+          <a-input-number
+            v-model:value="formState.timeout_secs"
+            :min="1"
+            :max="300"
+            style="width: 100%"
+            @change="syncFormToYaml"
+          />
+        </a-form-item>
+      </a-col>
+      <a-col :span="12">
+        <a-form-item label="最大并发镜像任务数" tooltip="允许同时在途的镜像任务上限（默认 1024），超出时主动丢弃防止内存膨胀">
+          <a-input-number
+            v-model:value="formState.max_concurrent_mirrors"
+            :min="1"
+            style="width: 100%"
+            @change="syncFormToYaml"
+          />
+        </a-form-item>
+      </a-col>
+    </a-row>
+
+    <a-form-item label="额外剥离的敏感请求头 (Strip Headers)" tooltip="转发给影子服务前自动移除的自定义请求头列表">
+      <a-select
+        v-model:value="formState.strip_headers"
+        mode="tags"
+        placeholder="输入请求头名后回车，例如 X-Api-Key, X-Internal-Token"
         style="width: 100%"
         @change="syncFormToYaml"
       />
@@ -61,55 +85,71 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
 
-const formState = reactive({
+const formState = reactive<{
+  target: string;
+  sample_rate: number;
+  mirror_body: boolean;
+  body_limit: number;
+  timeout_secs: number;
+  max_concurrent_mirrors: number;
+  strip_headers: string[];
+}>({
   target: 'http://shadow-backend:8080',
   sample_rate: 1.0,
   mirror_body: false,
   body_limit: 1048576,
   timeout_secs: 5,
+  max_concurrent_mirrors: 1024,
+  strip_headers: [],
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      formState.target = obj.target ?? 'http://shadow-backend:8080';
-      formState.sample_rate = obj.sample_rate ?? 1.0;
-      formState.mirror_body = obj.mirror_body ?? false;
-      formState.body_limit = obj.body_limit ?? 1048576;
-      formState.timeout_secs = obj.timeout_secs ?? 5;
-    }
-  } catch (e) {
-    // 忽略解析错误
-  }
-};
-
-const syncFormToYaml = () => {
-  const obj: Record<string, any> = {
-    target: formState.target || 'http://shadow-backend:8080',
-    sample_rate: formState.sample_rate,
-    mirror_body: formState.mirror_body,
-    body_limit: formState.body_limit,
-    timeout_secs: formState.timeout_secs,
-  };
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: [
+      'target',
+      'sample_rate',
+      'mirror_body',
+      'body_limit',
+      'timeout_secs',
+      'max_concurrent_mirrors',
+      'strip_headers',
+    ],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.target =
+        typeof obj.target === 'string' && obj.target ? obj.target : 'http://shadow-backend:8080';
+      formState.sample_rate = Number(obj.sample_rate ?? 1.0);
+      formState.mirror_body = obj.mirror_body === true;
+      formState.body_limit = Number(obj.body_limit ?? 1048576);
+      formState.timeout_secs = Number(obj.timeout_secs ?? 5);
+      formState.max_concurrent_mirrors = Number(obj.max_concurrent_mirrors ?? 1024);
+      formState.strip_headers = Array.isArray(obj.strip_headers)
+        ? obj.strip_headers.map(String)
+        : [];
+    },
+    toObject: () => {
+      const stripHeaders = formState.strip_headers.map((h) => h.trim()).filter(Boolean);
+      const obj: Record<string, unknown> = {
+        target: formState.target || 'http://shadow-backend:8080',
+        sample_rate: formState.sample_rate,
+        mirror_body: formState.mirror_body,
+        body_limit: formState.body_limit,
+        timeout_secs: formState.timeout_secs,
+        max_concurrent_mirrors: formState.max_concurrent_mirrors || 1024,
+      };
+      if (stripHeaders.length > 0) {
+        obj.strip_headers = stripHeaders;
+      }
+      return obj;
+    },
+  }
 );
 </script>

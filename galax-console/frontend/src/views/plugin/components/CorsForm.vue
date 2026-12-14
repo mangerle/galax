@@ -29,8 +29,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 // Cors 表单组件:通过 v-model 与父组件交换 YAML 字符串
 const props = defineProps<{ modelValue: string }>();
@@ -41,42 +41,41 @@ const formState = reactive({
   allow_methods: [] as string[],
   allow_headers: [] as string[],
   allow_credentials: true,
-  max_age: 3600
+  max_age: 3600,
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.allow_origins = Array.isArray(obj?.allow_origins) ? obj.allow_origins : (obj?.allow_origins ? [obj.allow_origins] : []);
-    formState.allow_methods = Array.isArray(obj?.allow_methods) ? obj.allow_methods : (obj?.allow_methods ? [obj.allow_methods] : []);
-    formState.allow_headers = Array.isArray(obj?.allow_headers) ? obj.allow_headers : (obj?.allow_headers ? [obj.allow_headers] : []);
-    formState.allow_credentials = obj?.allow_credentials ?? true;
-    formState.max_age = obj?.max_age ?? 3600;
-  } catch (e) {
-    // YAML 无效,保持当前表单状态
-  }
+const toStringList = (val: unknown): string[] => {
+  if (Array.isArray(val)) return val.map(String);
+  if (typeof val === 'string' && val) return [val];
+  return [];
 };
 
-const syncFormToYaml = () => {
-  emit('update:modelValue', jsYaml.dump({
-    allow_origins: formState.allow_origins,
-    allow_methods: formState.allow_methods,
-    allow_headers: formState.allow_headers,
-    allow_credentials: formState.allow_credentials,
-    max_age: formState.max_age
-  }));
-};
-
-// 外部 YAML 变化同步到表单;空配置则回填默认 YAML
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: [
+      'allow_origins',
+      'allow_methods',
+      'allow_headers',
+      'allow_credentials',
+      'max_age',
+    ],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.allow_origins = toStringList(obj.allow_origins);
+      formState.allow_methods = toStringList(obj.allow_methods);
+      formState.allow_headers = toStringList(obj.allow_headers);
+      formState.allow_credentials = obj.allow_credentials !== false;
+      formState.max_age = Number(obj.max_age ?? 3600);
+    },
+    toObject: () => ({
+      allow_origins: formState.allow_origins,
+      allow_methods: formState.allow_methods,
+      allow_headers: formState.allow_headers,
+      allow_credentials: formState.allow_credentials,
+      max_age: formState.max_age,
+    }),
+  }
 );
 </script>

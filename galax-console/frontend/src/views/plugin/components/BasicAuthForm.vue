@@ -30,8 +30,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -50,6 +50,47 @@ const formState = reactive({
   hide_credentials: true,
 });
 
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['users', 'realm', 'inject_user_header', 'inject_client_header', 'hide_credentials'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) {
+        if (formState.users.length === 0) {
+          formState.users.push({ username: '', password: '', client_id: '' });
+        }
+        return;
+      }
+      formState.users = Array.isArray(obj.users) ? (obj.users as UserItem[]) : [];
+      formState.realm = typeof obj.realm === 'string' && obj.realm ? obj.realm : 'Galax Realm';
+      formState.inject_user_header = typeof obj.inject_user_header === 'string' ? obj.inject_user_header : '';
+      formState.inject_client_header = typeof obj.inject_client_header === 'string' ? obj.inject_client_header : '';
+      formState.hide_credentials = obj.hide_credentials !== false;
+    },
+    toObject: () => {
+      // 过滤掉完全未填写的空行，确保 YAML 清洁
+      const activeUsers = formState.users.filter((u) => u.username.trim() !== '' || u.password.trim() !== '');
+      const payload: Record<string, unknown> = {
+        users: activeUsers.map((u) => {
+          const userObj: Record<string, string> = { username: u.username, password: u.password };
+          if (u.client_id) userObj.client_id = u.client_id;
+          return userObj;
+        }),
+        realm: formState.realm || 'Galax Realm',
+        hide_credentials: formState.hide_credentials,
+      };
+      if (formState.inject_user_header) {
+        payload.inject_user_header = formState.inject_user_header;
+      }
+      if (formState.inject_client_header) {
+        payload.inject_client_header = formState.inject_client_header;
+      }
+      return payload;
+    },
+  }
+);
+
 const addUser = () => {
   formState.users.push({ username: '', password: '', client_id: '' });
   syncFormToYaml();
@@ -59,56 +100,4 @@ const removeUser = (index: number) => {
   formState.users.splice(index, 1);
   syncFormToYaml();
 };
-
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.users = Array.isArray(obj?.users) ? obj.users : [];
-    formState.realm = obj?.realm || 'Galax Realm';
-    formState.inject_user_header = obj?.inject_user_header || '';
-    formState.inject_client_header = obj?.inject_client_header || '';
-    formState.hide_credentials = obj?.hide_credentials !== false;
-  } catch (e) {
-    // Keep current form state if YAML parsing fails
-  }
-};
-
-const syncFormToYaml = () => {
-  // 过滤掉完全未填写的空行，确保 YAML 清洁
-  const activeUsers = formState.users.filter((u) => u.username.trim() !== '' || u.password.trim() !== '');
-
-  const payload: any = {
-    users: activeUsers.map((u) => {
-      const userObj: any = { username: u.username, password: u.password };
-      if (u.client_id) userObj.client_id = u.client_id;
-      return userObj;
-    }),
-    realm: formState.realm || 'Galax Realm',
-    hide_credentials: formState.hide_credentials,
-  };
-  if (formState.inject_user_header) {
-    payload.inject_user_header = formState.inject_user_header;
-  }
-  if (formState.inject_client_header) {
-    payload.inject_client_header = formState.inject_client_header;
-  }
-
-  emit('update:modelValue', jsYaml.dump(payload));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      if (formState.users.length === 0) {
-        // 新建时初始化一行空白输入框（包含 placeholder 格式引导，但无预填充值）
-        formState.users.push({ username: '', password: '', client_id: '' });
-      }
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
-);
 </script>

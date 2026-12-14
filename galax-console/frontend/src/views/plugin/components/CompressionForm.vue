@@ -50,8 +50,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -61,7 +61,6 @@ const algorithmOptions = [
   { label: 'Zstandard (zstd)', value: 'Zstd', desc: 'Facebook 开发的新一代超高速压缩算法，兼顾极高吞吐与高压缩比' },
   { label: 'Gzip', value: 'Gzip', desc: '最经典、通用兼容性最广的压缩标准算法' },
 ];
-
 
 const defaultTypes = [
   'text/',
@@ -84,47 +83,34 @@ const formState = reactive<{
   content_types: [...defaultTypes],
 });
 
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['algorithms', 'min_length', 'level', 'content_types'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.algorithms =
+        Array.isArray(obj.algorithms) && obj.algorithms.length > 0
+          ? obj.algorithms.map(String)
+          : ['Brotli', 'Zstd', 'Gzip'];
+      formState.min_length = Number(obj.min_length ?? 1024);
+      formState.level = Number(obj.level ?? 6);
+      formState.content_types =
+        Array.isArray(obj.content_types) && obj.content_types.length > 0
+          ? obj.content_types.map(String)
+          : [...defaultTypes];
+    },
+    toObject: () => ({
+      algorithms: formState.algorithms.length > 0 ? formState.algorithms : ['Brotli', 'Gzip'],
+      min_length: formState.min_length,
+      level: formState.level,
+      content_types: formState.content_types.length > 0 ? formState.content_types : [...defaultTypes],
+    }),
+  }
+);
+
 const handleTypesChange = () => {
   syncFormToYaml();
 };
-
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      formState.algorithms = Array.isArray(obj.algorithms) && obj.algorithms.length > 0
-        ? obj.algorithms
-        : ['Brotli', 'Zstd', 'Gzip'];
-      formState.min_length = obj.min_length ?? 1024;
-      formState.level = obj.level ?? 6;
-      formState.content_types = Array.isArray(obj.content_types) && obj.content_types.length > 0
-        ? obj.content_types
-        : [...defaultTypes];
-    }
-  } catch (e) {
-    // 忽略错误
-  }
-};
-
-const syncFormToYaml = () => {
-  const obj: Record<string, any> = {
-    algorithms: formState.algorithms.length > 0 ? formState.algorithms : ['Brotli', 'Gzip'],
-    min_length: formState.min_length,
-    level: formState.level,
-    content_types: formState.content_types.length > 0 ? formState.content_types : defaultTypes,
-  };
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
-);
 </script>

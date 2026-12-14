@@ -58,8 +58,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -72,6 +72,13 @@ const ruleOptions = [
   { label: '协议走私/违规防护 (ProtocolViolation)', value: 'ProtocolViolation', desc: '检测多重 Transfer-Encoding、CRLF 头注入等 HTTP 协议畸形报文' },
 ];
 
+const DEFAULT_RULES = [
+  'SqlInjection',
+  'Xss',
+  'PathTraversal',
+  'CommandInjection',
+  'ProtocolViolation',
+];
 
 const formState = reactive<{
   rules: string[];
@@ -80,50 +87,33 @@ const formState = reactive<{
   inspect_body: boolean;
   body_limit: number;
 }>({
-  rules: ['SqlInjection', 'Xss', 'PathTraversal', 'CommandInjection', 'ProtocolViolation'],
+  rules: [...DEFAULT_RULES],
   mode: 'Block',
   reject_status: 403,
   inspect_body: false,
   body_limit: 65536,
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      formState.rules = Array.isArray(obj.rules)
-        ? obj.rules
-        : ['SqlInjection', 'Xss', 'PathTraversal', 'CommandInjection', 'ProtocolViolation'];
-      formState.mode = obj.mode ?? 'Block';
-      formState.reject_status = obj.reject_status ?? 403;
-      formState.inspect_body = obj.inspect_body ?? false;
-      formState.body_limit = obj.body_limit ?? 65536;
-    }
-  } catch (e) {
-    // 忽略错误
-  }
-};
-
-const syncFormToYaml = () => {
-  const obj: Record<string, any> = {
-    rules: formState.rules.length > 0 ? formState.rules : ['SqlInjection'],
-    mode: formState.mode,
-    reject_status: formState.reject_status,
-    inspect_body: formState.inspect_body,
-    body_limit: formState.body_limit,
-  };
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['rules', 'mode', 'reject_status', 'inspect_body', 'body_limit'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.rules = Array.isArray(obj.rules) ? obj.rules.map(String) : [...DEFAULT_RULES];
+      formState.mode = typeof obj.mode === 'string' && obj.mode ? obj.mode : 'Block';
+      formState.reject_status = Number(obj.reject_status ?? 403);
+      formState.inspect_body = obj.inspect_body === true;
+      formState.body_limit = Number(obj.body_limit ?? 65536);
+    },
+    toObject: () => ({
+      rules: formState.rules.length > 0 ? formState.rules : ['SqlInjection'],
+      mode: formState.mode,
+      reject_status: formState.reject_status,
+      inspect_body: formState.inspect_body,
+      body_limit: formState.body_limit,
+    }),
+  }
 );
 </script>

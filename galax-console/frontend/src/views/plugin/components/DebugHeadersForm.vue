@@ -42,8 +42,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -68,48 +68,51 @@ const formState = reactive<{
   node_name: '',
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      formState.trigger_header = obj.trigger_header ?? 'X-Debug';
-      formState.trigger_value = obj.trigger_value ?? '';
-      formState.include_duration = obj.include_duration ?? true;
-      formState.include_route_id = obj.include_route_id ?? true;
-      formState.include_plugins = obj.include_plugins ?? true;
-      formState.include_upstream = obj.include_upstream ?? true;
-      formState.include_node = obj.include_node ?? false;
-      formState.node_name = obj.node_name ?? '';
-    }
-  } catch (e) {
-    // 忽略错误
-  }
-};
-
-const syncFormToYaml = () => {
-  const obj: Record<string, any> = {
-    trigger_header: formState.trigger_header || 'X-Debug',
-    trigger_value: formState.trigger_value ? formState.trigger_value : undefined,
-    include_duration: formState.include_duration,
-    include_route_id: formState.include_route_id,
-    include_plugins: formState.include_plugins,
-    include_upstream: formState.include_upstream,
-    include_node: formState.include_node,
-    node_name: formState.include_node && formState.node_name ? formState.node_name : undefined,
-  };
-
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: [
+      'trigger_header',
+      'trigger_value',
+      'include_duration',
+      'include_route_id',
+      'include_plugins',
+      'include_upstream',
+      'include_node',
+      'node_name',
+    ],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.trigger_header =
+        typeof obj.trigger_header === 'string' && obj.trigger_header
+          ? obj.trigger_header
+          : 'X-Debug';
+      formState.trigger_value = typeof obj.trigger_value === 'string' ? obj.trigger_value : '';
+      formState.include_duration = obj.include_duration !== false;
+      formState.include_route_id = obj.include_route_id !== false;
+      formState.include_plugins = obj.include_plugins !== false;
+      formState.include_upstream = obj.include_upstream !== false;
+      formState.include_node = obj.include_node === true;
+      formState.node_name = typeof obj.node_name === 'string' ? obj.node_name : '';
+    },
+    toObject: () => {
+      const obj: Record<string, unknown> = {
+        trigger_header: formState.trigger_header || 'X-Debug',
+        include_duration: formState.include_duration,
+        include_route_id: formState.include_route_id,
+        include_plugins: formState.include_plugins,
+        include_upstream: formState.include_upstream,
+        include_node: formState.include_node,
+      };
+      if (formState.trigger_value) {
+        obj.trigger_value = formState.trigger_value;
+      }
+      if (formState.include_node && formState.node_name) {
+        obj.node_name = formState.node_name;
+      }
+      return obj;
+    },
+  }
 );
 </script>

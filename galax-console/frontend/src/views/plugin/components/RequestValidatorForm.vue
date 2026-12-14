@@ -39,8 +39,9 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, ref, watch } from 'vue';
+import { reactive, ref } from 'vue';
 import * as jsYaml from 'js-yaml';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -62,54 +63,40 @@ const formState = reactive({
 
 const schemaText = ref(jsYaml.dump(defaultSchemaObj));
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      formState.reject_status = obj.reject_status ?? 400;
-      formState.verbose_error = obj.verbose_error ?? true;
-      formState.max_body_size = obj.max_body_size ?? 1048576;
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['schema', 'reject_status', 'verbose_error', 'max_body_size'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.reject_status = Number(obj.reject_status ?? 400);
+      formState.verbose_error = obj.verbose_error !== false;
+      formState.max_body_size = Number(obj.max_body_size ?? 1048576);
       if (obj.schema !== undefined) {
         schemaText.value = jsYaml.dump(obj.schema);
       }
-    }
-  } catch (e) {
-    // 忽略错误
+    },
+    toObject: () => {
+      let parsedSchema: unknown = defaultSchemaObj;
+      try {
+        if (schemaText.value.trim()) {
+          parsedSchema = jsYaml.load(schemaText.value);
+        }
+      } catch {
+        // 若用户输入暂不合规，兜底为默认 Schema
+      }
+      return {
+        schema: parsedSchema,
+        reject_status: formState.reject_status,
+        verbose_error: formState.verbose_error,
+        max_body_size: formState.max_body_size,
+      };
+    },
   }
-};
+);
 
 const handleSchemaBlur = () => {
   syncFormToYaml();
 };
-
-const syncFormToYaml = () => {
-  let parsedSchema: any = defaultSchemaObj;
-  try {
-    if (schemaText.value.trim()) {
-      parsedSchema = jsYaml.load(schemaText.value);
-    }
-  } catch (e) {
-    // 若用户输入暂不合规，先保留原始文本或兜底
-  }
-
-  const obj: Record<string, any> = {
-    schema: parsedSchema,
-    reject_status: formState.reject_status,
-    verbose_error: formState.verbose_error,
-    max_body_size: formState.max_body_size,
-  };
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
-);
 </script>

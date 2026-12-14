@@ -170,8 +170,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -194,84 +194,100 @@ const formState = reactive({
   match_header_value: 'true',
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      if (obj.delay && typeof obj.delay === 'object') {
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['delay', 'abort', 'match_header'],
+    emitOnEmpty: false,
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) {
+        formState.enable_delay = false;
+        formState.enable_abort = false;
+        formState.enable_match_header = false;
+        return;
+      }
+      if (obj.delay && typeof obj.delay === 'object' && !Array.isArray(obj.delay)) {
+        const delay = obj.delay as Record<string, unknown>;
         formState.enable_delay = true;
-        formState.delay_percentage = obj.delay.percentage ?? 10.0;
-        formState.delay_mode = obj.delay.mode === 'random' ? 'random' : 'fixed';
-        formState.delay_ms = obj.delay.ms ?? 2000;
-        formState.delay_min_ms = obj.delay.min_ms ?? 500;
-        formState.delay_max_ms = obj.delay.max_ms ?? 3000;
+        formState.delay_percentage = Number(delay.percentage ?? 10.0);
+        formState.delay_mode = delay.mode === 'random' ? 'random' : 'fixed';
+        formState.delay_ms = Number(delay.ms ?? 2000);
+        formState.delay_min_ms = Number(delay.min_ms ?? 500);
+        formState.delay_max_ms = Number(delay.max_ms ?? 3000);
       } else {
         formState.enable_delay = false;
       }
 
-      if (obj.abort && typeof obj.abort === 'object') {
+      if (obj.abort && typeof obj.abort === 'object' && !Array.isArray(obj.abort)) {
+        const abort = obj.abort as Record<string, unknown>;
         formState.enable_abort = true;
-        formState.abort_percentage = obj.abort.percentage ?? 5.0;
-        formState.abort_status = obj.abort.status ?? 503;
-        formState.abort_body = obj.abort.body ?? 'Fault Injected by Gateway';
+        formState.abort_percentage = Number(abort.percentage ?? 5.0);
+        formState.abort_status = Number(abort.status ?? 503);
+        formState.abort_body =
+          typeof abort.body === 'string' ? abort.body : 'Fault Injected by Gateway';
       } else {
         formState.enable_abort = false;
       }
 
-      if (obj.match_header && typeof obj.match_header === 'object') {
+      if (
+        obj.match_header &&
+        typeof obj.match_header === 'object' &&
+        !Array.isArray(obj.match_header)
+      ) {
+        const matchHeader = obj.match_header as Record<string, unknown>;
         formState.enable_match_header = true;
-        formState.match_header_name = obj.match_header.name ?? 'X-Chaos-Test';
-        formState.match_header_value = obj.match_header.value ?? '';
+        formState.match_header_name =
+          typeof matchHeader.name === 'string' && matchHeader.name
+            ? matchHeader.name
+            : 'X-Chaos-Test';
+        formState.match_header_value =
+          typeof matchHeader.value === 'string' ? matchHeader.value : '';
       } else {
         formState.enable_match_header = false;
       }
-    }
-  } catch (e) {
-    // 解析失败时不重置
+    },
+    toObject: () => {
+      const configObj: Record<string, unknown> = {};
+
+      if (formState.enable_delay) {
+        const delayObj: Record<string, unknown> = {
+          percentage: formState.delay_percentage ?? 0,
+          mode: formState.delay_mode,
+        };
+        if (formState.delay_mode === 'fixed') {
+          delayObj.ms = formState.delay_ms ?? 0;
+        } else {
+          delayObj.min_ms = formState.delay_min_ms ?? 0;
+          delayObj.max_ms = formState.delay_max_ms ?? 0;
+        }
+        configObj.delay = delayObj;
+      }
+
+      if (formState.enable_abort) {
+        const abortObj: Record<string, unknown> = {
+          percentage: formState.abort_percentage ?? 0,
+          status: formState.abort_status ?? 503,
+        };
+        if (formState.abort_body) {
+          abortObj.body = formState.abort_body;
+        }
+        configObj.abort = abortObj;
+      }
+
+      if (formState.enable_match_header && formState.match_header_name) {
+        const matchHeaderObj: Record<string, unknown> = {
+          name: formState.match_header_name,
+        };
+        if (formState.match_header_value) {
+          matchHeaderObj.value = formState.match_header_value;
+        }
+        configObj.match_header = matchHeaderObj;
+      }
+
+      return configObj;
+    },
   }
-};
-
-const syncFormToYaml = () => {
-  const configObj: any = {};
-
-  if (formState.enable_delay) {
-    const delayObj: any = {
-      percentage: formState.delay_percentage ?? 0,
-      mode: formState.delay_mode,
-    };
-    if (formState.delay_mode === 'fixed') {
-      delayObj.ms = formState.delay_ms ?? 0;
-    } else {
-      delayObj.min_ms = formState.delay_min_ms ?? 0;
-      delayObj.max_ms = formState.delay_max_ms ?? 0;
-    }
-    configObj.delay = delayObj;
-  }
-
-  if (formState.enable_abort) {
-    configObj.abort = {
-      percentage: formState.abort_percentage ?? 0,
-      status: formState.abort_status ?? 503,
-      body: formState.abort_body || undefined,
-    };
-  }
-
-  if (formState.enable_match_header && formState.match_header_name) {
-    configObj.match_header = {
-      name: formState.match_header_name,
-      value: formState.match_header_value || undefined,
-    };
-  }
-
-  emit('update:modelValue', jsYaml.dump(configObj));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    syncYamlToForm(val);
-  },
-  { immediate: true }
 );
 </script>
 

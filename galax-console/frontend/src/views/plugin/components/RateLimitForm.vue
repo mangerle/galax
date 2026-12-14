@@ -64,8 +64,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 // RateLimit 表单组件:通过 v-model 与父组件交换 YAML 字符串
 const props = defineProps<{ modelValue: string }>();
@@ -82,72 +82,70 @@ const formState = reactive({
   key_type: 'Ip',
   key_header_name: '',
   rejected_status: 429,
-  rejected_message: DEFAULT_REJECTED_MESSAGE
+  rejected_message: DEFAULT_REJECTED_MESSAGE,
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    const algo = obj?.algorithm || {};
-    formState.algo_type = algo.type || 'TokenBucket';
-    formState.capacity = algo.capacity ?? 100;
-    formState.refill_rate = algo.refill_rate ?? 10;
-    formState.window_ms = algo.window_ms ?? 1000;
-    formState.max_requests = algo.max_requests ?? 10;
-
-    const keySpec = obj?.key;
-    if (!keySpec) {
-      formState.key_type = 'None';
-      formState.key_header_name = '';
-    } else {
-      formState.key_type = keySpec.type || 'Ip';
-      formState.key_header_name = keySpec.name || '';
-    }
-
-    formState.rejected_status = obj?.rejected_status ?? 429;
-    formState.rejected_message = obj?.rejected_message ?? DEFAULT_REJECTED_MESSAGE;
-  } catch (e) {
-    // YAML 无效,保持当前表单状态
-  }
-};
-
-const syncFormToYaml = () => {
-  const algo: any = { type: formState.algo_type };
-  if (formState.algo_type === 'TokenBucket') {
-    algo.capacity = formState.capacity;
-    algo.refill_rate = formState.refill_rate;
-  } else {
-    algo.window_ms = formState.window_ms;
-    algo.max_requests = formState.max_requests;
-  }
-
-  let keySpec: any = null;
-  if (formState.key_type !== 'None') {
-    keySpec = { type: formState.key_type };
-    if (formState.key_type === 'Header') {
-      keySpec.name = formState.key_header_name;
-    }
-  }
-
-  emit('update:modelValue', jsYaml.dump({
-    algorithm: algo,
-    key: keySpec,
-    rejected_status: formState.rejected_status,
-    rejected_message: formState.rejected_message
-  }));
-};
-
-// 外部 YAML 变化同步到表单;空配置则回填默认 YAML
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['algorithm', 'key', 'rejected_status', 'rejected_message'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      const algo =
+        obj.algorithm && typeof obj.algorithm === 'object' && !Array.isArray(obj.algorithm)
+          ? (obj.algorithm as Record<string, unknown>)
+          : {};
+      formState.algo_type = typeof algo.type === 'string' && algo.type ? algo.type : 'TokenBucket';
+      formState.capacity = Number(algo.capacity ?? 100);
+      formState.refill_rate = Number(algo.refill_rate ?? 10);
+      formState.window_ms = Number(algo.window_ms ?? 1000);
+      formState.max_requests = Number(algo.max_requests ?? 10);
+
+      const keySpec =
+        obj.key && typeof obj.key === 'object' && !Array.isArray(obj.key)
+          ? (obj.key as Record<string, unknown>)
+          : null;
+      if (!keySpec) {
+        formState.key_type = 'None';
+        formState.key_header_name = '';
+      } else {
+        formState.key_type = typeof keySpec.type === 'string' && keySpec.type ? keySpec.type : 'Ip';
+        formState.key_header_name = typeof keySpec.name === 'string' ? keySpec.name : '';
+      }
+
+      formState.rejected_status = Number(obj.rejected_status ?? 429);
+      formState.rejected_message =
+        typeof obj.rejected_message === 'string'
+          ? obj.rejected_message
+          : DEFAULT_REJECTED_MESSAGE;
+    },
+    toObject: () => {
+      const algo: Record<string, unknown> = { type: formState.algo_type };
+      if (formState.algo_type === 'TokenBucket') {
+        algo.capacity = formState.capacity;
+        algo.refill_rate = formState.refill_rate;
+      } else {
+        algo.window_ms = formState.window_ms;
+        algo.max_requests = formState.max_requests;
+      }
+
+      let keySpec: Record<string, unknown> | null = null;
+      if (formState.key_type !== 'None') {
+        keySpec = { type: formState.key_type };
+        if (formState.key_type === 'Header') {
+          keySpec.name = formState.key_header_name;
+        }
+      }
+
+      return {
+        algorithm: algo,
+        key: keySpec,
+        rejected_status: formState.rejected_status,
+        rejected_message: formState.rejected_message,
+      };
+    },
+  }
 );
 </script>
 

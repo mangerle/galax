@@ -17,8 +17,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -31,36 +31,20 @@ const formState = reactive<{
   log_details: true,
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['status_mapping', 'log_details'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
       formState.status_mapping = obj.status_mapping === true;
       formState.log_details = obj.log_details !== false;
-    }
-  } catch (e) {
-    // 忽略错误
+    },
+    toObject: () => ({
+      status_mapping: formState.status_mapping,
+      log_details: formState.log_details,
+    }),
   }
-};
-
-const syncFormToYaml = () => {
-  const obj: Record<string, any> = {
-    status_mapping: formState.status_mapping,
-    log_details: formState.log_details,
-  };
-
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
 );
 </script>

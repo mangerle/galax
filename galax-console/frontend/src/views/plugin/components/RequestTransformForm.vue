@@ -89,10 +89,10 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, watch } from 'vue';
+import { ref } from 'vue';
 import { Empty } from 'ant-design-vue';
 import { PlusOutlined, DeleteOutlined } from '@ant-design/icons-vue';
-import * as jsYaml from 'js-yaml';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -108,6 +108,87 @@ interface UiOperation {
 const maxBodySize = ref(2097152);
 const operations = ref<UiOperation[]>([]);
 
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['operations', 'max_body_size'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) {
+        if (operations.value.length === 0) {
+          operations.value = [{ action: 'set', path: '$.metadata.gateway', valueStr: 'Galax' }];
+        }
+        return;
+      }
+      maxBodySize.value = Number(obj.max_body_size ?? 2097152);
+      if (Array.isArray(obj.operations)) {
+        operations.value = obj.operations
+          .filter(
+            (op): op is Record<string, unknown> =>
+              Boolean(op) &&
+              typeof op === 'object' &&
+              (op.action === 'set' || op.action === 'remove' || op.action === 'rename')
+          )
+          .map((op) => {
+            let valueStr = '';
+            if (op.value !== undefined) {
+              valueStr = typeof op.value === 'string' ? op.value : JSON.stringify(op.value);
+            }
+            return {
+              action: op.action as 'set' | 'remove' | 'rename',
+              path: typeof op.path === 'string' ? op.path : '',
+              valueStr,
+              from: typeof op.from === 'string' ? op.from : '',
+              to: typeof op.to === 'string' ? op.to : '',
+            };
+          });
+      } else {
+        operations.value = [];
+      }
+    },
+    toObject: () => {
+      const opsList = operations.value.map((op) => {
+        if (op.action === 'set') {
+          let val: unknown = op.valueStr ?? '';
+          try {
+            if (
+              op.valueStr?.startsWith('{') ||
+              op.valueStr?.startsWith('[') ||
+              op.valueStr === 'true' ||
+              op.valueStr === 'false'
+            ) {
+              val = JSON.parse(op.valueStr);
+            }
+          } catch {
+            val = op.valueStr;
+          }
+          return {
+            action: 'set',
+            path: op.path || '$.field',
+            value: val,
+          };
+        }
+        if (op.action === 'remove') {
+          return {
+            action: 'remove',
+            path: op.path || '$.field',
+          };
+        }
+        return {
+          action: 'rename',
+          from: op.from || 'oldField',
+          to: op.to || 'newField',
+        };
+      });
+
+      return {
+        operations: opsList,
+        max_body_size: maxBodySize.value,
+      };
+    },
+  }
+);
+
 const addOperation = () => {
   operations.value.push({
     action: 'set',
@@ -121,88 +202,6 @@ const removeOperation = (idx: number) => {
   operations.value.splice(idx, 1);
   syncFormToYaml();
 };
-
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      maxBodySize.value = obj.max_body_size ?? 2097152;
-      if (Array.isArray(obj.operations)) {
-        operations.value = obj.operations
-          .filter((op: any) => op.action === 'set' || op.action === 'remove' || op.action === 'rename')
-          .map((op: any) => {
-            let valueStr = '';
-            if (op.value !== undefined) {
-              valueStr = typeof op.value === 'string' ? op.value : JSON.stringify(op.value);
-            }
-            return {
-              action: op.action ?? 'set',
-              path: op.path ?? '',
-              valueStr,
-              from: op.from ?? '',
-              to: op.to ?? '',
-            };
-          });
-      }
-    }
-  } catch (e) {
-    // 忽略错误
-  }
-};
-
-const syncFormToYaml = () => {
-  const opsList = operations.value.map((op) => {
-    if (op.action === 'set') {
-      let val: any = op.valueStr ?? '';
-      try {
-        if (op.valueStr?.startsWith('{') || op.valueStr?.startsWith('[') || op.valueStr === 'true' || op.valueStr === 'false') {
-          val = JSON.parse(op.valueStr);
-        }
-      } catch (e) {
-        val = op.valueStr;
-      }
-      return {
-        action: 'set',
-        path: op.path || '$.field',
-        value: val,
-      };
-    } else if (op.action === 'remove') {
-      return {
-        action: 'remove',
-        path: op.path || '$.field',
-      };
-    } else if (op.action === 'rename') {
-      return {
-        action: 'rename',
-        from: op.from || 'oldField',
-        to: op.to || 'newField',
-      };
-    }
-    return { action: 'set', path: '$.field', value: '' };
-  });
-
-  const obj = {
-    operations: opsList,
-    max_body_size: maxBodySize.value,
-  };
-
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      operations.value = [
-        { action: 'set', path: '$.metadata.gateway', valueStr: 'Galax' },
-      ];
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
-);
 </script>
 
 <style scoped>

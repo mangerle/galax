@@ -72,10 +72,10 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
+import { reactive } from 'vue';
 import { Empty } from 'ant-design-vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
-import * as jsYaml from 'js-yaml';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 // Mock 表单组件:通过 v-model 与父组件交换 YAML 字符串
 const props = defineProps<{ modelValue: string }>();
@@ -89,66 +89,74 @@ const formState = reactive({
   delay_mode: 'none' as 'none' | 'fixed' | 'random',
   delay_ms: 0,
   delay_min_ms: 0,
-  delay_max_ms: 0
+  delay_max_ms: 0,
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.status = obj?.status ?? 200;
-    formState.body = obj?.body ?? '';
-    formState.content_type = obj?.content_type ?? 'application/json';
-    formState.headers = Object.entries(obj?.headers || {}).map(([k, v]) => ({ key: k, value: String(v) }));
-    const delay = obj?.delay;
-    if (!delay) {
-      formState.delay_mode = 'none';
-    } else if (delay.mode === 'fixed') {
-      formState.delay_mode = 'fixed';
-      formState.delay_ms = delay.ms ?? 0;
-    } else if (delay.mode === 'random') {
-      formState.delay_mode = 'random';
-      formState.delay_min_ms = delay.min_ms ?? 0;
-      formState.delay_max_ms = delay.max_ms ?? 0;
-    }
-  } catch (e) {
-    // YAML 无效,保持当前表单状态
-  }
-};
-
-const syncFormToYaml = () => {
-  const obj: any = {
-    status: formState.status,
-    body: formState.body,
-    content_type: formState.content_type
-  };
-  const headersMap: Record<string, string> = {};
-  formState.headers.forEach(item => {
-    if (item.key.trim()) {
-      headersMap[item.key.trim()] = item.value;
-    }
-  });
-  if (Object.keys(headersMap).length > 0) {
-    obj.headers = headersMap;
-  }
-  if (formState.delay_mode === 'fixed') {
-    obj.delay = { mode: 'fixed', ms: formState.delay_ms };
-  } else if (formState.delay_mode === 'random') {
-    obj.delay = { mode: 'random', min_ms: formState.delay_min_ms, max_ms: formState.delay_max_ms };
-  }
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-// 外部 YAML 变化同步到表单;空配置则回填默认 YAML
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['status', 'body', 'content_type', 'headers', 'delay'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.status = Number(obj.status ?? 200);
+      formState.body = typeof obj.body === 'string' ? obj.body : '';
+      formState.content_type =
+        typeof obj.content_type === 'string' && obj.content_type
+          ? obj.content_type
+          : 'application/json';
+      const rawHeaders =
+        obj.headers && typeof obj.headers === 'object' && !Array.isArray(obj.headers)
+          ? (obj.headers as Record<string, unknown>)
+          : {};
+      formState.headers = Object.entries(rawHeaders).map(([k, v]) => ({
+        key: k,
+        value: String(v ?? ''),
+      }));
+      const delay =
+        obj.delay && typeof obj.delay === 'object' && !Array.isArray(obj.delay)
+          ? (obj.delay as Record<string, unknown>)
+          : null;
+      if (!delay) {
+        formState.delay_mode = 'none';
+      } else if (delay.mode === 'fixed') {
+        formState.delay_mode = 'fixed';
+        formState.delay_ms = Number(delay.ms ?? 0);
+      } else if (delay.mode === 'random') {
+        formState.delay_mode = 'random';
+        formState.delay_min_ms = Number(delay.min_ms ?? 0);
+        formState.delay_max_ms = Number(delay.max_ms ?? 0);
+      } else {
+        formState.delay_mode = 'none';
+      }
+    },
+    toObject: () => {
+      const obj: Record<string, unknown> = {
+        status: formState.status,
+        body: formState.body,
+        content_type: formState.content_type,
+      };
+      const headersMap: Record<string, string> = {};
+      formState.headers.forEach((item) => {
+        if (item.key.trim()) {
+          headersMap[item.key.trim()] = item.value;
+        }
+      });
+      if (Object.keys(headersMap).length > 0) {
+        obj.headers = headersMap;
+      }
+      if (formState.delay_mode === 'fixed') {
+        obj.delay = { mode: 'fixed', ms: formState.delay_ms };
+      } else if (formState.delay_mode === 'random') {
+        obj.delay = {
+          mode: 'random',
+          min_ms: formState.delay_min_ms,
+          max_ms: formState.delay_max_ms,
+        };
+      }
+      return obj;
+    },
+  }
 );
 
 const addMockHeader = () => {

@@ -3,6 +3,18 @@
     <a-form-item label="允许的时钟偏差 (单位: 秒)">
       <a-input-number v-model:value="formState.clock_skew_seconds" :min="0" style="width: 100%" @change="syncFormToYaml" />
     </a-form-item>
+    <a-row :gutter="16">
+      <a-col :span="12">
+        <a-form-item label="强制校验请求体摘要 (X-Body-Sha256)" tooltip="开启后 POST/PUT/PATCH/DELETE 等带请求体方法必须携带 X-Body-Sha256 头参与签名完整性保护">
+          <a-switch v-model:checked="formState.require_body_sha256" @change="syncFormToYaml" />
+        </a-form-item>
+      </a-col>
+      <a-col :span="12">
+        <a-form-item label="请求体摘要缓冲上限 (字节)" tooltip="声明 X-Body-Sha256 时请求体的最大内存缓冲大小（默认 10MiB = 10485760）">
+          <a-input-number v-model:value="formState.max_body_buffer_bytes" :min="1" style="width: 100%" @change="syncFormToYaml" />
+        </a-form-item>
+      </a-col>
+    </a-row>
     <div style="font-weight: bold; margin-bottom: 12px">App Key 与 Secret 映射：</div>
     <div class="factor-table">
       <a-row class="factor-header" :gutter="8">
@@ -36,54 +48,65 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
+import { reactive } from 'vue';
 import { Empty } from 'ant-design-vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
-import * as jsYaml from 'js-yaml';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 // ApiSignature 表单组件:通过 v-model 与父组件交换 YAML 字符串
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
 
+const DEFAULT_MAX_BODY_BUFFER_BYTES = 10 * 1024 * 1024;
+
 const formState = reactive({
   clock_skew_seconds: 300,
-  app_secrets: [] as { key: string; value: string }[]
+  require_body_sha256: false,
+  max_body_buffer_bytes: DEFAULT_MAX_BODY_BUFFER_BYTES,
+  app_secrets: [] as { key: string; value: string }[],
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.clock_skew_seconds = obj?.clock_skew_seconds ?? 300;
-    formState.app_secrets = Object.entries(obj?.app_secrets || {}).map(([k, v]) => ({ key: k, value: String(v) }));
-  } catch (e) {
-    // YAML 无效,保持当前表单状态
-  }
-};
-
-const syncFormToYaml = () => {
-  const secretsMap: Record<string, string> = {};
-  formState.app_secrets.forEach(item => {
-    if (item.key.trim()) {
-      secretsMap[item.key.trim()] = item.value;
-    }
-  });
-  emit('update:modelValue', jsYaml.dump({
-    clock_skew_seconds: formState.clock_skew_seconds,
-    app_secrets: secretsMap
-  }));
-};
-
-// 外部 YAML 变化同步到表单;空配置则回填默认 YAML
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: [
+      'clock_skew_seconds',
+      'require_body_sha256',
+      'max_body_buffer_bytes',
+      'app_secrets',
+    ],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.clock_skew_seconds = Number(obj.clock_skew_seconds ?? 300);
+      formState.require_body_sha256 = obj.require_body_sha256 === true;
+      formState.max_body_buffer_bytes = Number(
+        obj.max_body_buffer_bytes ?? DEFAULT_MAX_BODY_BUFFER_BYTES
+      );
+      const rawSecrets =
+        obj.app_secrets && typeof obj.app_secrets === 'object' && !Array.isArray(obj.app_secrets)
+          ? (obj.app_secrets as Record<string, unknown>)
+          : {};
+      formState.app_secrets = Object.entries(rawSecrets).map(([k, v]) => ({
+        key: k,
+        value: String(v ?? ''),
+      }));
+    },
+    toObject: () => {
+      const secretsMap: Record<string, string> = {};
+      formState.app_secrets.forEach((item) => {
+        if (item.key.trim()) {
+          secretsMap[item.key.trim()] = item.value;
+        }
+      });
+      return {
+        clock_skew_seconds: formState.clock_skew_seconds,
+        require_body_sha256: formState.require_body_sha256,
+        max_body_buffer_bytes: formState.max_body_buffer_bytes || DEFAULT_MAX_BODY_BUFFER_BYTES,
+        app_secrets: secretsMap,
+      };
+    },
+  }
 );
 
 const addAppSecretItem = () => {

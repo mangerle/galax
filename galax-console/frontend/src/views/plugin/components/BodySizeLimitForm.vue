@@ -20,8 +20,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 // BodySizeLimit 表单组件:通过 v-model 与父组件交换 YAML 字符串。
 // max_request_size / max_response_size 均可选,null 表示不限该方向。
@@ -36,37 +36,32 @@ const formState = reactive<{
   max_response_size: 10485760,
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.max_request_size = obj?.max_request_size ?? 1048576;
-    formState.max_response_size = obj?.max_response_size ?? 10485760;
-  } catch (e) {
-    // YAML 无效,保持当前表单状态
-  }
-};
-
-const syncFormToYaml = () => {
-  const obj: Record<string, number> = {};
-  if (formState.max_request_size != null) {
-    obj.max_request_size = formState.max_request_size;
-  }
-  if (formState.max_response_size != null) {
-    obj.max_response_size = formState.max_response_size;
-  }
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-// 外部 YAML 变化同步到表单;空配置则回填默认 YAML
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['max_request_size', 'max_response_size'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.max_request_size =
+        obj.max_request_size !== undefined && obj.max_request_size !== null
+          ? Number(obj.max_request_size)
+          : null;
+      formState.max_response_size =
+        obj.max_response_size !== undefined && obj.max_response_size !== null
+          ? Number(obj.max_response_size)
+          : null;
+    },
+    toObject: () => {
+      const obj: Record<string, unknown> = {};
+      if (formState.max_request_size !== null && formState.max_request_size !== undefined) {
+        obj.max_request_size = formState.max_request_size;
+      }
+      if (formState.max_response_size !== null && formState.max_response_size !== undefined) {
+        obj.max_response_size = formState.max_response_size;
+      }
+      return obj;
+    },
+  }
 );
 </script>

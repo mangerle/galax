@@ -48,61 +48,58 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
+import { reactive } from 'vue';
 import { Empty } from 'ant-design-vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
-import * as jsYaml from 'js-yaml';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 // Header 表单组件:通过 v-model 与父组件交换 YAML 字符串
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
 
+interface HeaderRuleItem {
+  action: string;
+  target: string;
+  name: string;
+  value?: string;
+}
+
 const formState = reactive({
-  rules: [] as { action: string; target: string; name: string; value?: string }[]
+  rules: [] as HeaderRuleItem[],
 });
 
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.rules = Array.isArray(obj?.rules) ? obj.rules.map((r: any) => ({
-      action: r.action || 'add',
-      target: r.target || 'request',
-      name: r.name || '',
-      value: r.value !== undefined ? String(r.value) : undefined
-    })) : [];
-  } catch (e) {
-    // YAML 无效,保持当前表单状态
-  }
-};
-
-const syncFormToYaml = () => {
-  const obj = {
-    rules: formState.rules.map(rule => {
-      const item: any = {
-        action: rule.action,
-        target: rule.target,
-        name: rule.name.trim()
-      };
-      if (rule.action !== 'remove' && rule.value !== undefined) {
-        item.value = rule.value;
-      }
-      return item;
-    })
-  };
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-// 外部 YAML 变化同步到表单;空配置则回填默认 YAML
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['rules'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.rules = Array.isArray(obj.rules)
+        ? obj.rules
+            .filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object')
+            .map((r) => ({
+              action: typeof r.action === 'string' && r.action ? r.action : 'add',
+              target: typeof r.target === 'string' && r.target ? r.target : 'request',
+              name: typeof r.name === 'string' ? r.name : '',
+              value: r.value !== undefined ? String(r.value) : undefined,
+            }))
+        : [];
+    },
+    toObject: () => ({
+      rules: formState.rules.map((rule) => {
+        const item: Record<string, unknown> = {
+          action: rule.action,
+          target: rule.target,
+          name: rule.name.trim(),
+        };
+        if (rule.action !== 'remove' && rule.value !== undefined) {
+          item.value = rule.value;
+        }
+        return item;
+      }),
+    }),
+  }
 );
 
 const addHeaderRule = () => {

@@ -210,8 +210,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -244,6 +244,8 @@ const weekdayOptions = [
   { label: '周日 (Sun)', value: 7 },
 ];
 
+const DEFAULT_REJECT_MESSAGE = 'Access denied by time-based access policy';
+
 const formState = reactive<{
   policy: 'allow' | 'deny';
   rules: RuleItem[];
@@ -262,8 +264,115 @@ const formState = reactive<{
   ],
   timezone: 'Asia/Shanghai',
   reject_status: 403,
-  reject_message: 'Access denied by time-based access policy',
+  reject_message: DEFAULT_REJECT_MESSAGE,
 });
+
+const parseRuleType = (raw: unknown): RuleItem['type'] => {
+  if (
+    raw === 'weekly' ||
+    raw === 'date_range' ||
+    raw === 'after' ||
+    raw === 'before' ||
+    raw === 'specific_date'
+  ) {
+    return raw;
+  }
+  return 'weekly';
+};
+
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: [
+      'policy',
+      'timezone',
+      'rules',
+      'reject_status',
+      'reject_message',
+      'time_windows',
+      'allow_windows',
+    ],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.policy = obj.policy === 'deny' ? 'deny' : 'allow';
+
+      if (Array.isArray(obj.rules)) {
+        formState.rules = obj.rules
+          .filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object')
+          .map((r) => {
+            const type = parseRuleType(r.type);
+            const startTime = typeof r.start_time === 'string' ? r.start_time : undefined;
+            const endTime = typeof r.end_time === 'string' ? r.end_time : undefined;
+            const ruleObj: RuleItem = {
+              type,
+              time: typeof r.time === 'string' ? r.time : undefined,
+              start_time: startTime,
+              end_time: endTime,
+              days_of_week: Array.isArray(r.days_of_week) ? r.days_of_week.map(Number) : [],
+              date: typeof r.date === 'string' ? r.date : undefined,
+            };
+            if (type === 'date_range' && startTime && endTime) {
+              ruleObj.date_range = [startTime, endTime];
+            }
+            return ruleObj;
+          });
+      } else if (Array.isArray(obj.time_windows) || Array.isArray(obj.allow_windows)) {
+        // 向后兼容旧格式
+        const raw = (Array.isArray(obj.time_windows) ? obj.time_windows : obj.allow_windows) as unknown[];
+        formState.rules = raw
+          .filter((w): w is Record<string, unknown> => Boolean(w) && typeof w === 'object')
+          .map((w) => ({
+            type: 'weekly' as const,
+            days_of_week: Array.isArray(w.days_of_week) ? w.days_of_week.map(Number) : [],
+            start_time: typeof w.start_time === 'string' && w.start_time ? w.start_time : '09:00',
+            end_time: typeof w.end_time === 'string' && w.end_time ? w.end_time : '18:00',
+          }));
+      } else {
+        formState.rules = [];
+      }
+
+      formState.timezone =
+        typeof obj.timezone === 'string' && obj.timezone ? obj.timezone : 'Asia/Shanghai';
+      formState.reject_status = Number(
+        obj.reject_status ?? (formState.policy === 'deny' ? 503 : 403)
+      );
+      formState.reject_message =
+        typeof obj.reject_message === 'string' && obj.reject_message
+          ? obj.reject_message
+          : DEFAULT_REJECT_MESSAGE;
+    },
+    toObject: () => ({
+      policy: formState.policy || 'allow',
+      timezone: formState.timezone || 'Asia/Shanghai',
+      rules: formState.rules.map((r) => {
+        const item: Record<string, unknown> = { type: r.type };
+        if (r.type === 'weekly') {
+          item.days_of_week = r.days_of_week || [];
+          item.start_time = r.start_time || '00:00';
+          item.end_time = r.end_time || '23:59';
+        } else if (r.type === 'date_range') {
+          if (r.date_range && r.date_range.length === 2) {
+            item.start_time = r.date_range[0];
+            item.end_time = r.date_range[1];
+          } else {
+            item.start_time = r.start_time || '';
+            item.end_time = r.end_time || '';
+          }
+        } else if (r.type === 'after' || r.type === 'before') {
+          item.time = r.time || '';
+        } else if (r.type === 'specific_date') {
+          item.date = r.date || '';
+          item.start_time = r.start_time || '00:00';
+          item.end_time = r.end_time || '23:59';
+        }
+        return item;
+      }),
+      reject_status: formState.reject_status || 403,
+      reject_message: formState.reject_message || DEFAULT_REJECT_MESSAGE,
+    }),
+  }
+);
 
 const addRule = () => {
   formState.rules.push({
@@ -300,93 +409,4 @@ const handleRuleTypeChange = (rule: RuleItem) => {
   }
   syncFormToYaml();
 };
-
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    if (obj && typeof obj === 'object') {
-      formState.policy = obj.policy === 'deny' ? 'deny' : 'allow';
-
-      if (Array.isArray(obj.rules)) {
-        formState.rules = obj.rules.map((r: any) => {
-          const ruleObj: RuleItem = {
-            type: r.type || 'weekly',
-            time: r.time,
-            start_time: r.start_time,
-            end_time: r.end_time,
-            days_of_week: Array.isArray(r.days_of_week) ? r.days_of_week : [],
-            date: r.date,
-          };
-          if (r.type === 'date_range' && r.start_time && r.end_time) {
-            ruleObj.date_range = [r.start_time, r.end_time];
-          }
-          return ruleObj;
-        });
-      } else if (Array.isArray(obj.time_windows) || Array.isArray(obj.allow_windows)) {
-        // 向后兼容旧格式
-        const raw = obj.time_windows || obj.allow_windows;
-        formState.rules = raw.map((w: any) => ({
-          type: 'weekly',
-          days_of_week: Array.isArray(w.days_of_week) ? w.days_of_week : [],
-          start_time: w.start_time || '09:00',
-          end_time: w.end_time || '18:00',
-        }));
-      } else {
-        formState.rules = [];
-      }
-
-      formState.timezone = obj.timezone || 'Asia/Shanghai';
-      formState.reject_status = obj.reject_status ?? (formState.policy === 'deny' ? 503 : 403);
-      formState.reject_message = obj.reject_message || 'Access denied by time-based access policy';
-    }
-  } catch (e) {
-    // 忽略解析错误
-  }
-};
-
-const syncFormToYaml = () => {
-  const obj: Record<string, any> = {
-    policy: formState.policy || 'allow',
-    timezone: formState.timezone || 'Asia/Shanghai',
-    rules: formState.rules.map((r) => {
-      const item: Record<string, any> = { type: r.type };
-      if (r.type === 'weekly') {
-        item.days_of_week = r.days_of_week || [];
-        item.start_time = r.start_time || '00:00';
-        item.end_time = r.end_time || '23:59';
-      } else if (r.type === 'date_range') {
-        if (r.date_range && r.date_range.length === 2) {
-          item.start_time = r.date_range[0];
-          item.end_time = r.date_range[1];
-        } else {
-          item.start_time = r.start_time || '';
-          item.end_time = r.end_time || '';
-        }
-      } else if (r.type === 'after' || r.type === 'before') {
-        item.time = r.time || '';
-      } else if (r.type === 'specific_date') {
-        item.date = r.date || '';
-        item.start_time = r.start_time || '00:00';
-        item.end_time = r.end_time || '23:59';
-      }
-      return item;
-    }),
-    reject_status: formState.reject_status || 403,
-    reject_message: formState.reject_message || 'Access denied by time-based access policy',
-  };
-
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
-);
 </script>

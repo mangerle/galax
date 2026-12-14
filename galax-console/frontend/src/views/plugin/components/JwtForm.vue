@@ -55,6 +55,18 @@
     <a-form-item label="时钟偏差容忍 (秒)" tooltip="exp/nbf 校验的时钟偏差容忍秒数">
       <a-input-number v-model:value="formState.leeway_seconds" :min="0" style="width: 100%" @change="syncFormToYaml" />
     </a-form-item>
+    <a-row :gutter="16">
+      <a-col :span="12">
+        <a-form-item label="强制要求 exp 过期声明" tooltip="默认开启；关闭后允许不含 exp claim 的长期内部令牌通过校验">
+          <a-switch v-model:checked="formState.require_exp" @change="syncFormToYaml" />
+        </a-form-item>
+      </a-col>
+      <a-col :span="12">
+        <a-form-item label="验证通过后剥离凭证" tooltip="默认开启；转发上游前自动移除请求头或 Query 中的 JWT 令牌">
+          <a-switch v-model:checked="formState.hide_credentials" @change="syncFormToYaml" />
+        </a-form-item>
+      </a-col>
+    </a-row>
     <div style="font-weight: bold; margin-bottom: 12px">注入下游的 Claims：</div>
     <div class="factor-table">
       <a-row class="factor-header" :gutter="8">
@@ -88,10 +100,10 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
+import { reactive } from 'vue';
 import { Empty } from 'ant-design-vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
-import * as jsYaml from 'js-yaml';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 // JWT 表单组件:通过 v-model 与父组件交换 YAML 字符串,自管 formState 与双向同步
 const props = defineProps<{ modelValue: string }>();
@@ -108,70 +120,85 @@ const formState = reactive({
   issuer: '',
   audience: '',
   leeway_seconds: 60,
-  inject_claims: [] as { key: string; value: string }[]
+  require_exp: true,
+  hide_credentials: true,
+  inject_claims: [] as { key: string; value: string }[],
 });
 
-// YAML -> 表单
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.algorithm = obj?.algorithm ?? 'HS256';
-    formState.secret = obj?.secret ?? '';
-    formState.public_key = obj?.public_key ?? '';
-    formState.header_name = obj?.header_name ?? 'Authorization';
-    formState.token_prefix = obj?.token_prefix ?? 'Bearer ';
-    formState.query_name = obj?.query_name ?? '';
-    formState.enable_query = !!obj?.query_name;
-    formState.issuer = obj?.issuer ?? '';
-    formState.audience = obj?.audience ?? '';
-    formState.leeway_seconds = obj?.leeway_seconds ?? 60;
-    formState.inject_claims = Object.entries(obj?.inject_claims || {}).map(([k, v]) => ({ key: k, value: String(v) }));
-  } catch (e) {
-    // YAML 无效,保持当前表单状态
-  }
-};
-
-// 表单 -> YAML
-const syncFormToYaml = () => {
-  const obj: any = {
-    algorithm: formState.algorithm,
-    header_name: formState.header_name,
-    token_prefix: formState.token_prefix,
-    leeway_seconds: formState.leeway_seconds
-  };
-  if (formState.algorithm.startsWith('HS')) {
-    if (formState.secret) obj.secret = formState.secret;
-  } else {
-    if (formState.public_key) obj.public_key = formState.public_key;
-  }
-  if (formState.enable_query && formState.query_name) {
-    obj.query_name = formState.query_name;
-  }
-  if (formState.issuer) obj.issuer = formState.issuer;
-  if (formState.audience) obj.audience = formState.audience;
-  const claimsMap: Record<string, string> = {};
-  formState.inject_claims.forEach(item => {
-    if (item.key.trim()) {
-      claimsMap[item.key.trim()] = item.value;
-    }
-  });
-  if (Object.keys(claimsMap).length > 0) {
-    obj.inject_claims = claimsMap;
-  }
-  emit('update:modelValue', jsYaml.dump(obj));
-};
-
-// 外部 YAML 变化(YAML tab 编辑、初始加载)同步到表单;空配置则回填默认 YAML
-watch(
+const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
-  (val) => {
-    if (!val) {
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: [
+      'algorithm',
+      'secret',
+      'public_key',
+      'header_name',
+      'token_prefix',
+      'query_name',
+      'issuer',
+      'audience',
+      'leeway_seconds',
+      'require_exp',
+      'hide_credentials',
+      'inject_claims',
+    ],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) return;
+      formState.algorithm = typeof obj.algorithm === 'string' && obj.algorithm ? obj.algorithm : 'HS256';
+      formState.secret = typeof obj.secret === 'string' ? obj.secret : '';
+      formState.public_key = typeof obj.public_key === 'string' ? obj.public_key : '';
+      formState.header_name =
+        typeof obj.header_name === 'string' && obj.header_name ? obj.header_name : 'Authorization';
+      formState.token_prefix =
+        typeof obj.token_prefix === 'string' ? obj.token_prefix : 'Bearer ';
+      formState.query_name = typeof obj.query_name === 'string' ? obj.query_name : '';
+      formState.enable_query = Boolean(formState.query_name);
+      formState.issuer = typeof obj.issuer === 'string' ? obj.issuer : '';
+      formState.audience = typeof obj.audience === 'string' ? obj.audience : '';
+      formState.leeway_seconds = Number(obj.leeway_seconds ?? 60);
+      formState.require_exp = obj.require_exp !== false;
+      formState.hide_credentials = obj.hide_credentials !== false;
+      const rawClaims =
+        obj.inject_claims && typeof obj.inject_claims === 'object' && !Array.isArray(obj.inject_claims)
+          ? (obj.inject_claims as Record<string, unknown>)
+          : {};
+      formState.inject_claims = Object.entries(rawClaims).map(([k, v]) => ({
+        key: k,
+        value: String(v ?? ''),
+      }));
+    },
+    toObject: () => {
+      const obj: Record<string, unknown> = {
+        algorithm: formState.algorithm,
+        header_name: formState.header_name,
+        token_prefix: formState.token_prefix,
+        leeway_seconds: formState.leeway_seconds,
+        require_exp: formState.require_exp,
+        hide_credentials: formState.hide_credentials,
+      };
+      if (formState.algorithm.startsWith('HS')) {
+        if (formState.secret) obj.secret = formState.secret;
+      } else if (formState.public_key) {
+        obj.public_key = formState.public_key;
+      }
+      if (formState.enable_query && formState.query_name) {
+        obj.query_name = formState.query_name;
+      }
+      if (formState.issuer) obj.issuer = formState.issuer;
+      if (formState.audience) obj.audience = formState.audience;
+      const claimsMap: Record<string, string> = {};
+      formState.inject_claims.forEach((item) => {
+        if (item.key.trim()) {
+          claimsMap[item.key.trim()] = item.value;
+        }
+      });
+      if (Object.keys(claimsMap).length > 0) {
+        obj.inject_claims = claimsMap;
+      }
+      return obj;
+    },
+  }
 );
 
 const addJwtClaim = () => {

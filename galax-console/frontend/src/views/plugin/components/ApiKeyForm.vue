@@ -29,8 +29,8 @@
 </template>
 
 <script lang="ts" setup>
-import { reactive, watch } from 'vue';
-import * as jsYaml from 'js-yaml';
+import { reactive } from 'vue';
+import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -48,6 +48,49 @@ const formState = reactive({
   hide_credentials: true,
 });
 
+const { syncFormToYaml } = usePluginYamlForm(
+  () => props.modelValue,
+  (val) => emit('update:modelValue', val),
+  {
+    managedKeys: ['keys', 'header_names', 'query_names', 'inject_client_header', 'hide_credentials'],
+    fromObject: (obj, isEmpty) => {
+      if (isEmpty) {
+        if (formState.keys.length === 0) {
+          formState.keys.push({ key: '', client_id: '' });
+        }
+        return;
+      }
+      formState.keys = Array.isArray(obj.keys) ? (obj.keys as KeyItem[]) : [];
+      formState.header_names = Array.isArray(obj.header_names)
+        ? (obj.header_names as string[])
+        : ['X-API-Key', 'api-key'];
+      formState.query_names = Array.isArray(obj.query_names)
+        ? (obj.query_names as string[])
+        : ['api_key', 'apikey'];
+      formState.inject_client_header = typeof obj.inject_client_header === 'string' ? obj.inject_client_header : '';
+      formState.hide_credentials = obj.hide_credentials !== false;
+    },
+    toObject: () => {
+      // 过滤掉完全未填写的空行，确保 YAML 清洁
+      const activeKeys = formState.keys.filter((k) => k.key.trim() !== '' || k.client_id.trim() !== '');
+      const payload: Record<string, unknown> = {
+        keys: activeKeys,
+        hide_credentials: formState.hide_credentials,
+      };
+      if (formState.header_names && formState.header_names.length) {
+        payload.header_names = formState.header_names;
+      }
+      if (formState.query_names && formState.query_names.length) {
+        payload.query_names = formState.query_names;
+      }
+      if (formState.inject_client_header) {
+        payload.inject_client_header = formState.inject_client_header;
+      }
+      return payload;
+    },
+  }
+);
+
 const addKey = () => {
   formState.keys.push({ key: '', client_id: '' });
   syncFormToYaml();
@@ -57,54 +100,4 @@ const removeKey = (index: number) => {
   formState.keys.splice(index, 1);
   syncFormToYaml();
 };
-
-const syncYamlToForm = (yamlStr: string) => {
-  try {
-    const obj = jsYaml.load(yamlStr) as any;
-    formState.keys = Array.isArray(obj?.keys) ? obj.keys : [];
-    formState.header_names = Array.isArray(obj?.header_names) ? obj.header_names : ['X-API-Key', 'api-key'];
-    formState.query_names = Array.isArray(obj?.query_names) ? obj.query_names : ['api_key', 'apikey'];
-    formState.inject_client_header = obj?.inject_client_header || '';
-    formState.hide_credentials = obj?.hide_credentials !== false;
-  } catch (e) {
-    // Keep current form state if YAML parsing fails
-  }
-};
-
-const syncFormToYaml = () => {
-  // 过滤掉完全未填写的空行，确保 YAML 清洁
-  const activeKeys = formState.keys.filter((k) => k.key.trim() !== '' || k.client_id.trim() !== '');
-
-  const payload: any = {
-    keys: activeKeys,
-    hide_credentials: formState.hide_credentials,
-  };
-  if (formState.header_names && formState.header_names.length) {
-    payload.header_names = formState.header_names;
-  }
-  if (formState.query_names && formState.query_names.length) {
-    payload.query_names = formState.query_names;
-  }
-  if (formState.inject_client_header) {
-    payload.inject_client_header = formState.inject_client_header;
-  }
-
-  emit('update:modelValue', jsYaml.dump(payload));
-};
-
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      if (formState.keys.length === 0) {
-        // 新建时初始化一行空白输入框（包含 placeholder 格式引导，但无预填充值）
-        formState.keys.push({ key: '', client_id: '' });
-      }
-      syncFormToYaml();
-      return;
-    }
-    syncYamlToForm(val);
-  },
-  { immediate: true }
-);
 </script>
