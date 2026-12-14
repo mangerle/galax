@@ -8,10 +8,9 @@ use pingora::proxy::Session;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 
-use super::{query_values, rebuild_uri_with_query, strip_prefix_ignore_case};
+use super::{parse_header_name, query_values, strip_prefix_ignore_case, strip_query_credentials};
 
 /// JWT 插件配置。
 ///
@@ -112,17 +111,14 @@ impl JwtPlugin {
             Some(m) => m
                 .iter()
                 .map(|(claim, header)| {
-                    let h = HeaderName::from_str(header)
-                        .map_err(|e| anyhow::anyhow!("无效的注入 header 名 [{}]: {}", header, e))?;
-                    Ok((claim.clone(), h))
+                    Ok((claim.clone(), parse_header_name(header, "注入 header 名")?))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?,
             None => Vec::new(),
         };
 
         let header_name = match config.header_name {
-            Some(ref raw) => HeaderName::from_str(raw)
-                .map_err(|e| anyhow::anyhow!("无效的 JWT 提取 header 名 [{}]: {}", raw, e))?,
+            Some(ref raw) => parse_header_name(raw, "JWT 提取 header 名")?,
             None => AUTHORIZATION,
         };
 
@@ -149,21 +145,8 @@ impl JwtPlugin {
                 let _ = session.req_header_mut().remove_header(&self.header_name);
             }
             TokenSource::Query => {
-                let Some(name) = &self.query_name else {
-                    return;
-                };
-                let uri = session.req_header().uri.clone();
-                if let Some(query) = uri.query() {
-                    // 快照剥离前的原始 query:同路由签名类插件(ApiSignature)
-                    // 的验签材料是客户端实际发送的 query(见 PluginCtx::original_query)。
-                    ctx.original_query.get_or_insert_with(|| query.to_string());
-                    // std::slice::from_ref:单个 &String 直接转 &[String] 切片,零堆分配
-                    if let Some(filtered) =
-                        super::strip_query_keys(query, std::slice::from_ref(name))
-                        && let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered)
-                    {
-                        session.req_header_mut().set_uri(new_uri);
-                    }
+                if let Some(name) = &self.query_name {
+                    strip_query_credentials(session, ctx, std::slice::from_ref(name));
                 }
             }
         }

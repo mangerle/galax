@@ -5,7 +5,6 @@ use crate::traits::{
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use serde::Deserialize;
-use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,8 +43,7 @@ impl HeaderPlugin {
         let mut request_rules = Vec::new();
         let mut response_rules = Vec::new();
         for rule in config_rules {
-            let header_name = http::header::HeaderName::from_str(&rule.name)
-                .map_err(|e| anyhow::anyhow!("无效的 Header 键 [{}]: {}", rule.name, e))?;
+            let header_name = super::parse_header_name(&rule.name, "Header 键")?;
 
             let header_value = if let Some(ref val_str) = rule.value {
                 let val = http::header::HeaderValue::from_str(val_str)

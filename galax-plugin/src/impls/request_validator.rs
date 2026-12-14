@@ -6,7 +6,7 @@ use crate::impls::body_pipeline::{
 };
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
-    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginError, PluginPhases,
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use bytes::Bytes;
 use jsonschema::{Validator, canonical::Satisfiability, canonicalize};
@@ -250,60 +250,37 @@ impl GatewayPlugin for RequestValidatorPlugin {
             JsonBodyChunkOutcome::Ready(bytes) => bytes,
         };
 
-        if full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD {
-            let validator = Arc::clone(&self.validator);
-            let selective_plan = self.selective_plan.clone();
-            let reject_status = self.reject_status;
-            let verbose_error = self.verbose_error;
-            return HookOutput::Pending(Box::pin(async move {
-                let bytes_for_task = full_bytes.clone();
-                let validation = tokio::task::spawn_blocking(move || {
-                    Self::validate_json_payload(
-                        &validator,
-                        selective_plan.as_deref(),
-                        &bytes_for_task,
-                        reject_status,
-                        verbose_error,
-                    )
-                })
-                .await
-                .map_err(|error| {
-                    PluginError::from_anyhow(
-                        "RequestValidator",
-                        "等待请求体校验任务",
-                        anyhow::Error::new(error),
-                    )
-                })?;
-
-                match validation {
-                    Err(action) => return Ok(action),
-                    Ok(Some(parsed_dom)) => {
-                        ctx.set_cached_request_json(full_bytes.clone(), parsed_dom);
+        let offload = full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD;
+        let validator = Arc::clone(&self.validator);
+        let selective_plan = self.selective_plan.clone();
+        let reject_status = self.reject_status;
+        let verbose_error = self.verbose_error;
+        super::body_pipeline::run_with_offload(
+            "RequestValidator",
+            "等待请求体校验任务",
+            offload,
+            move || {
+                let validation = Self::validate_json_payload(
+                    &validator,
+                    selective_plan.as_deref(),
+                    &full_bytes,
+                    reject_status,
+                    verbose_error,
+                );
+                (full_bytes, validation)
+            },
+            move |(full_bytes, validation)| match validation {
+                Err(action) => action,
+                Ok(parsed_dom) => {
+                    if let Some(dom) = parsed_dom {
+                        ctx.set_cached_request_json(full_bytes.clone(), dom);
                     }
-                    Ok(None) => {}
+                    // 校验通过：一次性注入完整的请求体发往上游后端
+                    *body = Some(full_bytes);
+                    PluginAction::Continue
                 }
-                *body = Some(full_bytes);
-                Ok(PluginAction::Continue)
-            }));
-        }
-
-        match Self::validate_json_payload(
-            &self.validator,
-            self.selective_plan.as_deref(),
-            &full_bytes,
-            self.reject_status,
-            self.verbose_error,
-        ) {
-            Err(action) => return HookOutput::Ready(Ok(action)),
-            Ok(Some(parsed_dom)) => {
-                ctx.set_cached_request_json(full_bytes.clone(), parsed_dom);
-            }
-            Ok(None) => {}
-        }
-
-        // 校验通过：一次性注入完整的请求体发往上游后端
-        *body = Some(full_bytes);
-        HookOutput::Ready(Ok(PluginAction::Continue))
+            },
+        )
     }
 }
 

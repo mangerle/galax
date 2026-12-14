@@ -6,10 +6,9 @@ use http::header::HeaderName;
 use pingora::proxy::Session;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 
-use super::{query_values, rebuild_uri_with_query};
+use super::{parse_header_name, query_values, strip_query_credentials};
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct ApiKeyItem {
@@ -81,24 +80,18 @@ impl ApiKeyPlugin {
             .unwrap_or_else(|| vec!["X-API-Key".to_string(), "api-key".to_string()]);
         let mut header_names = Vec::with_capacity(raw_headers.len());
         for h in raw_headers {
-            let hn = HeaderName::from_str(&h)
-                .map_err(|e| anyhow::anyhow!("无效的 Header 名称 [{}]: {}", h, e))?;
-            // 仅保留解析后的 HeaderName:原始字符串除构造期报错外不再使用
-            // (旧实现把 (HeaderName, String) 成对存储,循环里 _raw_name 永不消费)
-            header_names.push(hn);
+            header_names.push(parse_header_name(&h, "Header 名称")?);
         }
 
         let query_names = config
             .query_names
             .unwrap_or_else(|| vec!["api_key".to_string(), "apikey".to_string()]);
 
-        let inject_client_header = if let Some(ref h_name) = config.inject_client_header {
-            let hn = HeaderName::from_str(h_name)
-                .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
-            Some(hn)
-        } else {
-            None
-        };
+        let inject_client_header = config
+            .inject_client_header
+            .as_deref()
+            .map(|h_name| parse_header_name(h_name, "注入 Header 名称"))
+            .transpose()?;
 
         Ok(Self {
             key_map,
@@ -228,21 +221,7 @@ impl GatewayPlugin for ApiKeyPlugin {
                         let _ = session.req_header_mut().remove_header(&hn);
                     }
                     ApiKeySource::Query => {
-                        let uri = session.req_header().uri.clone();
-                        if let Some(query) = uri.query() {
-                            // 快照剥离前的原始 query:同路由签名类插件(ApiSignature)
-                            // 的验签材料是客户端实际发送的 query,剥离后当前值已
-                            // 缺失凭证参数(见 PluginCtx::original_query)。
-                            ctx.original_query.get_or_insert_with(|| query.to_string());
-                            // 直接传 &self.query_names(String 切片),零堆分配——
-                            // 旧实现每请求 collect 临时 Vec<&str>(见 strip_query_keys 注释)
-                            if let Some(filtered) =
-                                super::strip_query_keys(query, &self.query_names)
-                                && let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered)
-                            {
-                                session.req_header_mut().set_uri(new_uri);
-                            }
-                        }
+                        strip_query_credentials(session, ctx, &self.query_names);
                     }
                 }
             }
@@ -282,7 +261,7 @@ crate::register_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::impls::strip_query_keys;
+    use crate::impls::{rebuild_uri_with_query, strip_query_keys};
 
     #[test]
     fn test_api_key_plugin_creation() {

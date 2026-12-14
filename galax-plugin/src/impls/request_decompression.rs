@@ -360,20 +360,22 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             };
             state.algo
         };
-        let compressed_bytes = match ctx.drive_shared_request_body(
+        let compressed_bytes = match super::body_pipeline::drive_shared_body_chunk(
             "RequestDecompression",
             self.max_decompressed_size,
-            self.body_budget.get(),
+            &self.body_budget,
+            ctx,
             body,
             end_of_stream,
         ) {
-            crate::BodyCollectStep::Buffering => {
+            super::body_pipeline::SharedBodyChunkOutcome::Buffering => {
                 return HookOutput::Ready(Ok(PluginAction::Continue));
             }
-            crate::BodyCollectStep::ShortCircuit(action) => {
+            super::body_pipeline::SharedBodyChunkOutcome::Empty => Bytes::new(),
+            super::body_pipeline::SharedBodyChunkOutcome::ShortCircuit(action) => {
                 return HookOutput::Ready(Ok(action));
             }
-            crate::BodyCollectStep::Completed(bytes) => bytes,
+            super::body_pipeline::SharedBodyChunkOutcome::Ready(bytes) => bytes,
         };
         let compressed_len = compressed_bytes.len();
         let max_size = self.max_decompressed_size;
@@ -382,42 +384,16 @@ impl GatewayPlugin for RequestDecompressionPlugin {
         // 基于实际可能产生的最大输出（压缩体体积 × 膨胀比上限，再截断到 max_size）判定是否卸载，
         // 避免默认 max_decompressed_size=10MB 导致 50 字节小请求也 100% 强制 Box::pin + spawn_blocking。
         let effective_max_output = compressed_len.saturating_mul(max_ratio).min(max_size);
+        let offload = compressed_len > DECOMPRESS_OFFLOAD_THRESHOLD
+            || effective_max_output > DECOMPRESS_MAX_SIZE_OFFLOAD_THRESHOLD;
         let budget = self.body_budget.get();
-        if compressed_len > DECOMPRESS_OFFLOAD_THRESHOLD
-            || effective_max_output > DECOMPRESS_MAX_SIZE_OFFLOAD_THRESHOLD
-        {
-            return HookOutput::pending(async move {
-                let decompressed_res = tokio::task::spawn_blocking(move || {
-                    decompress_bytes(algo, &compressed_bytes, max_size, max_ratio)
-                })
-                .await
-                .map_err(|error| {
-                    crate::PluginError::from_anyhow(
-                        "RequestDecompression",
-                        "等待解压阻塞任务",
-                        anyhow::Error::new(error),
-                    )
-                })?;
-                Ok(apply_decompressed_result(
-                    algo,
-                    compressed_len,
-                    decompressed_res,
-                    body,
-                    &budget,
-                    ctx,
-                ))
-            });
-        }
-
-        let res = decompress_bytes(algo, &compressed_bytes, max_size, max_ratio);
-        HookOutput::Ready(Ok(apply_decompressed_result(
-            algo,
-            compressed_len,
-            res,
-            body,
-            &budget,
-            ctx,
-        )))
+        super::body_pipeline::run_with_offload(
+            "RequestDecompression",
+            "等待解压阻塞任务",
+            offload,
+            move || decompress_bytes(algo, &compressed_bytes, max_size, max_ratio),
+            move |res| apply_decompressed_result(algo, compressed_len, res, body, &budget, ctx),
+        )
     }
 }
 

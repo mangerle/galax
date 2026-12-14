@@ -1,5 +1,5 @@
 use super::*;
-use crate::impls::strip_query_keys;
+use crate::impls::{rebuild_uri_with_query, strip_query_keys};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};

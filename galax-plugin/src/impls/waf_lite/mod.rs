@@ -1,3 +1,4 @@
+use super::body_pipeline::{SharedBodyChunkOutcome, drive_shared_body_chunk, run_with_offload};
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -388,63 +389,40 @@ impl GatewayPlugin for WafLitePlugin {
         let Some(body_state) = ctx.get_state::<WafBodyState>().copied() else {
             return HookOutput::Ready(Ok(PluginAction::Continue));
         };
-        let full_bytes = match ctx.drive_shared_request_body(
+        let full_bytes = match drive_shared_body_chunk(
             "WafLite",
             self.body_limit,
-            self.body_budget.get(),
+            &self.body_budget,
+            ctx,
             body,
             end_of_stream,
         ) {
-            crate::BodyCollectStep::Buffering => {
+            SharedBodyChunkOutcome::Buffering | SharedBodyChunkOutcome::Empty => {
                 return HookOutput::Ready(Ok(PluginAction::Continue));
             }
-            crate::BodyCollectStep::ShortCircuit(action) => {
+            SharedBodyChunkOutcome::ShortCircuit(action) => {
                 return HookOutput::Ready(Ok(action));
             }
-            crate::BodyCollectStep::Completed(bytes) => bytes,
+            SharedBodyChunkOutcome::Ready(bytes) => bytes,
         };
-        if full_bytes.is_empty() {
-            return HookOutput::Ready(Ok(PluginAction::Continue));
-        }
 
         let decode_mode = body_state.0;
-        if full_bytes.len() > WAF_BODY_OFFLOAD_THRESHOLD {
-            let compiled = Arc::clone(&self.compiled);
-            let mode = self.mode;
-            let reject_status = self.reject_status;
-            return HookOutput::pending(async move {
-                let bytes_for_scan = full_bytes.clone();
-                let hit_rule = tokio::task::spawn_blocking(move || {
-                    compiled.inspect_normalized_bytes(&bytes_for_scan, decode_mode)
-                })
-                .await
-                .map_err(|error| {
-                    crate::PluginError::from_anyhow(
-                        "WafLite",
-                        "等待 WAF 请求体检测任务",
-                        anyhow::Error::new(error),
-                    )
-                })?;
-                Ok(Self::apply_body_inspection_result(
-                    full_bytes,
-                    hit_rule,
-                    mode,
-                    reject_status,
-                    body,
-                ))
-            });
-        }
-
-        let hit_rule = self
-            .compiled
-            .inspect_normalized_bytes(&full_bytes, decode_mode);
-        HookOutput::Ready(Ok(Self::apply_body_inspection_result(
-            full_bytes,
-            hit_rule,
-            self.mode,
-            self.reject_status,
-            body,
-        )))
+        let offload = full_bytes.len() > WAF_BODY_OFFLOAD_THRESHOLD;
+        let compiled = Arc::clone(&self.compiled);
+        let mode = self.mode;
+        let reject_status = self.reject_status;
+        run_with_offload(
+            "WafLite",
+            "等待 WAF 请求体检测任务",
+            offload,
+            move || {
+                let hit = compiled.inspect_normalized_bytes(&full_bytes, decode_mode);
+                (full_bytes, hit)
+            },
+            move |(full_bytes, hit_rule)| {
+                Self::apply_body_inspection_result(full_bytes, hit_rule, mode, reject_status, body)
+            },
+        )
     }
 }
 

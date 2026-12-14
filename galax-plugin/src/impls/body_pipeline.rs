@@ -1,7 +1,7 @@
 use crate::body_collector::BodyCollectStep;
 use crate::context::PluginCtx;
 use crate::runtime::BodyBudgetCell;
-use crate::traits::PluginAction;
+use crate::traits::{HookOutput, PluginAction};
 use bytes::Bytes;
 use pingora::proxy::Session;
 
@@ -58,14 +58,40 @@ pub(super) fn prepare_json_body_pipeline(
 }
 
 /// 流式请求体单步驱动结果。
-pub(super) enum JsonBodyChunkOutcome {
+pub(super) enum SharedBodyChunkOutcome {
     Buffering,
     Empty,
     ShortCircuit(PluginAction),
     Ready(Bytes),
 }
 
-/// 统一驱动请求级共享 `SharedRequestBody` 并将空 Body / 中间块 / 拒断归口处理。
+pub(super) type JsonBodyChunkOutcome = SharedBodyChunkOutcome;
+
+/// 统一驱动请求级共享 `SharedRequestBody`，并将中间块/空 Body/拒断归口处理。
+pub(super) fn drive_shared_body_chunk(
+    plugin_name: &'static str,
+    max_body_size: usize,
+    budget: &BodyBudgetCell,
+    ctx: &mut PluginCtx,
+    body: &mut Option<Bytes>,
+    end_of_stream: bool,
+) -> SharedBodyChunkOutcome {
+    match ctx.drive_shared_request_body(
+        plugin_name,
+        max_body_size,
+        budget.get(),
+        body,
+        end_of_stream,
+    ) {
+        BodyCollectStep::Buffering => SharedBodyChunkOutcome::Buffering,
+        BodyCollectStep::ShortCircuit(action) => SharedBodyChunkOutcome::ShortCircuit(action),
+        BodyCollectStep::Completed(bytes) if bytes.is_empty() => SharedBodyChunkOutcome::Empty,
+        BodyCollectStep::Completed(bytes) => SharedBodyChunkOutcome::Ready(bytes),
+    }
+}
+
+/// JSON 请求体流式收集别名（复用 [`drive_shared_body_chunk`] 消除重名逻辑）。
+#[inline]
 pub(super) fn drive_shared_json_body_chunk(
     plugin_name: &'static str,
     max_body_size: usize,
@@ -74,17 +100,53 @@ pub(super) fn drive_shared_json_body_chunk(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> JsonBodyChunkOutcome {
-    match ctx.drive_shared_request_body(
-        plugin_name,
-        max_body_size,
-        budget.get(),
-        body,
-        end_of_stream,
-    ) {
-        BodyCollectStep::Buffering => JsonBodyChunkOutcome::Buffering,
-        BodyCollectStep::ShortCircuit(action) => JsonBodyChunkOutcome::ShortCircuit(action),
-        BodyCollectStep::Completed(bytes) if bytes.is_empty() => JsonBodyChunkOutcome::Empty,
-        BodyCollectStep::Completed(bytes) => JsonBodyChunkOutcome::Ready(bytes),
+    drive_shared_body_chunk(plugin_name, max_body_size, budget, ctx, body, end_of_stream)
+}
+
+/// 统一处理异步 `request_body_filter` 插件的阻塞线程池卸载（`spawn_blocking`）与本地快路径执行。
+///
+/// 收敛 `WafLite`、`RequestValidator`、`RequestTransform`、`RequestDecompression` 中重复的
+/// `offload` 判定、`HookOutput::pending`、`JoinError -> PluginError` 转换与同步分支回落逻辑。
+pub(super) fn run_with_offload<'a, T, FWork, FApply>(
+    plugin_name: &'static str,
+    op_label: &'static str,
+    offload: bool,
+    work: FWork,
+    apply: FApply,
+) -> HookOutput<'a, PluginAction>
+where
+    T: Send + 'static,
+    FWork: FnOnce() -> T + Send + 'static,
+    FApply: FnOnce(T) -> PluginAction + Send + 'a,
+{
+    if offload {
+        return HookOutput::pending(async move {
+            let result = tokio::task::spawn_blocking(work).await.map_err(|error| {
+                crate::PluginError::from_anyhow(plugin_name, op_label, anyhow::Error::new(error))
+            })?;
+            Ok(apply(result))
+        });
+    }
+    HookOutput::Ready(Ok(apply(work())))
+}
+
+/// 同步响应体过滤阶段的条件 `block_in_place` 让渡辅助（仅在多线程 Tokio 运行时且超过阈值时让出 Worker）。
+pub(super) fn run_sync_with_block_in_place<R>(
+    input_len: usize,
+    threshold: usize,
+    work: impl FnOnce() -> R,
+) -> R {
+    if input_len > threshold
+        && tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            )
+        })
+    {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
     }
 }
 

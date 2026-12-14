@@ -152,19 +152,19 @@ impl GatewayPlugin for RequestTransformPlugin {
 
         let cached_dom = ctx.take_cached_request_json_if_matches(&full_bytes);
         let orig_len = full_bytes.len();
+        let offload = orig_len > BLOCKING_TRANSFORM_THRESHOLD;
         let ops = self.operations.clone();
         let patch_plan = self.patch_plan.clone();
-        if orig_len > BLOCKING_TRANSFORM_THRESHOLD {
-            return HookOutput::pending(async move {
-                let bytes_clone = full_bytes.clone();
-                let transformed = tokio::task::spawn_blocking(move || {
-                    transform_dom_or_bytes(patch_plan.as_deref(), cached_dom, &bytes_clone, &ops)
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    log::warn!("RequestTransform: spawn_blocking 任务异常: {:?}", e);
-                    None
-                });
+        super::body_pipeline::run_with_offload(
+            "RequestTransform",
+            "等待请求体转换任务",
+            offload,
+            move || {
+                let transformed =
+                    transform_dom_or_bytes(patch_plan.as_deref(), cached_dom, &full_bytes, &ops);
+                (full_bytes, transformed)
+            },
+            move |(full_bytes, transformed)| {
                 match transformed {
                     Some(new_bytes) => {
                         log::debug!(
@@ -178,24 +178,9 @@ impl GatewayPlugin for RequestTransformPlugin {
                         *body = Some(full_bytes);
                     }
                 }
-                Ok(PluginAction::Continue)
-            });
-        }
-
-        match transform_dom_or_bytes(patch_plan.as_deref(), cached_dom, &full_bytes, &ops) {
-            Some(new_bytes) => {
-                log::debug!(
-                    "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",
-                    orig_len,
-                    new_bytes.len()
-                );
-                *body = Some(Bytes::from(new_bytes));
-            }
-            None => {
-                *body = Some(full_bytes);
-            }
-        }
-        HookOutput::Ready(Ok(PluginAction::Continue))
+                PluginAction::Continue
+            },
+        )
     }
 }
 

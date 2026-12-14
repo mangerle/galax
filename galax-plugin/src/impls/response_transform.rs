@@ -285,17 +285,11 @@ impl GatewayPlugin for ResponseTransformPlugin {
 
                 // Pingora 的 response_body_filter 契约本身为同步签名，无法返回 Future；
                 // 对较大 JSON 响应在多线程 Tokio 运行时中显式让出工作线程迁移其余并发任务。
-                let outcome = if input_len > BLOCK_IN_PLACE_THRESHOLD
-                    && tokio::runtime::Handle::try_current().is_ok_and(|h| {
-                        matches!(
-                            h.runtime_flavor(),
-                            tokio::runtime::RuntimeFlavor::MultiThread
-                        )
-                    }) {
-                    tokio::task::block_in_place(run_transform)
-                } else {
-                    run_transform()
-                };
+                let outcome = super::body_pipeline::run_sync_with_block_in_place(
+                    input_len,
+                    BLOCK_IN_PLACE_THRESHOLD,
+                    run_transform,
+                );
                 if let Err(truncate) = outcome {
                     return Ok(truncate);
                 }
