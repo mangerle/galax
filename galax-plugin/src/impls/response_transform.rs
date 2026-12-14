@@ -1,6 +1,5 @@
-use super::transform_ops::{
-    CompiledTransformOp, TransformOp, apply_compiled_transforms, compile_transforms,
-};
+use super::transform_ops::{CompiledTransformOp, TransformOp, compile_transforms};
+use super::transform_patch::{JsonTransformFailure, StreamingPatchPlan, apply_patch_or_dom};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
@@ -66,6 +65,7 @@ struct ResponseTransformState {
 /// 响应体转换插件：对上游 JSON 响应体执行字段级脱敏、重构、增删与重命名。
 pub struct ResponseTransformPlugin {
     operations: Vec<CompiledTransformOp>,
+    patch_plan: Option<StreamingPatchPlan>,
     status_codes: Vec<u16>,
     max_body_size: usize,
     fail_strategy: FailStrategy,
@@ -85,8 +85,11 @@ impl ResponseTransformPlugin {
             );
         }
 
+        let operations = compile_transforms(&config.operations);
+        let patch_plan = StreamingPatchPlan::compile(&operations);
         Ok(Self {
-            operations: compile_transforms(&config.operations),
+            operations,
+            patch_plan,
             status_codes: config.status_codes,
             max_body_size: config.max_body_size,
             fail_strategy: config.fail_strategy,
@@ -232,41 +235,25 @@ impl GatewayPlugin for ResponseTransformPlugin {
                 let started = std::time::Instant::now();
                 let input_len = full_bytes.len();
 
-                let run_transform = || match serde_json::from_slice::<serde_json::Value>(
+                let strict_validate = self.fail_strategy == FailStrategy::Block500;
+                let run_transform = || match apply_patch_or_dom(
+                    "ResponseTransform",
+                    self.patch_plan.as_ref(),
+                    None,
                     &full_bytes,
+                    &self.operations,
+                    strict_validate,
                 ) {
-                    Ok(mut root) => {
-                        apply_compiled_transforms(&mut root, &self.operations);
-                        match serde_json::to_vec(&root) {
-                            Ok(new_bytes) => {
-                                log::debug!(
-                                    "ResponseTransform: 成功完成响应体转换, 原大小: {} 字节 -> 新大小: {} 字节",
-                                    full_bytes.len(),
-                                    new_bytes.len()
-                                );
-                                *body = Some(Bytes::from(new_bytes));
-                                Ok(())
-                            }
-                            Err(e) => {
-                                log::warn!("ResponseTransform: 重新序列化 JSON 失败: {:?}", e);
-                                if self.fail_strategy == FailStrategy::Block500 {
-                                    log::error!(
-                                        "ResponseTransform: 策略为 Block500, 拦截损坏的响应体"
-                                    );
-                                    *body = None;
-                                    return Err(ResponseBodyAction::Truncate {
-                                        reason: Cow::Borrowed(
-                                            "响应体转换重新序列化失败，策略 Block500 触发短路",
-                                        ),
-                                    });
-                                }
-                                *body = Some(full_bytes);
-                                Ok(())
-                            }
-                        }
+                    Ok(new_bytes) => {
+                        log::debug!(
+                            "ResponseTransform: 成功完成响应体转换, 原大小: {} 字节 -> 新大小: {} 字节",
+                            full_bytes.len(),
+                            new_bytes.len()
+                        );
+                        *body = Some(Bytes::from(new_bytes));
+                        Ok(())
                     }
-                    Err(e) => {
-                        log::warn!("ResponseTransform: 解析响应体 JSON 失败: {:?}", e);
+                    Err(JsonTransformFailure::ParseFailed) => {
                         if self.fail_strategy == FailStrategy::Block500 {
                             log::error!(
                                 "ResponseTransform: 策略为 Block500, 拦截未脱敏响应体防止数据泄露 (BUG-5)"
@@ -275,6 +262,19 @@ impl GatewayPlugin for ResponseTransformPlugin {
                             return Err(ResponseBodyAction::Truncate {
                                 reason: Cow::Borrowed(
                                     "响应体 JSON 解析失败，策略 Block500 触发拦截",
+                                ),
+                            });
+                        }
+                        *body = Some(full_bytes);
+                        Ok(())
+                    }
+                    Err(JsonTransformFailure::SerializeFailed) => {
+                        if self.fail_strategy == FailStrategy::Block500 {
+                            log::error!("ResponseTransform: 策略为 Block500, 拦截损坏的响应体");
+                            *body = None;
+                            return Err(ResponseBodyAction::Truncate {
+                                reason: Cow::Borrowed(
+                                    "响应体转换重新序列化失败，策略 Block500 触发短路",
                                 ),
                             });
                         }
@@ -594,6 +594,68 @@ mod tests {
         );
         assert!(head_resp.headers.get("Transfer-Encoding").is_none());
         assert!(head_ctx.get_state::<ResponseTransformState>().is_none());
+    }
+
+    #[test]
+    fn test_response_transform_zero_dom_equivalence_and_block500_strict_sibling_check() {
+        let ops = vec![
+            TransformOp::Remove {
+                path: "user.secret".to_string(),
+            },
+            TransformOp::Set {
+                path: "user.gateway".to_string(),
+                value: serde_json::json!("galax"),
+            },
+        ];
+
+        // 1. 验证 Zero-DOM 补丁结果与 DOM 路径完全一致
+        let passthrough = ResponseTransformPlugin::new(ResponseTransformConfig {
+            operations: ops.clone(),
+            status_codes: vec![200],
+            max_body_size: 4096,
+            fail_strategy: FailStrategy::Passthrough,
+        })
+        .unwrap();
+        assert!(passthrough.patch_plan.is_some());
+
+        let input = br#"{"user":{"name":"alice","secret":"xyz"},"items":[1,2,3]}"#;
+        let mut session = crate::impls::test_support::mock_empty_session();
+        let mut ctx = PluginCtx::default();
+        ctx.set_state(ResponseTransformState {
+            collector: BodyBufferCollector::new(4096),
+        });
+        let mut chunk = Some(Bytes::from_static(input));
+        let act = passthrough
+            .response_body_filter(&mut session, &mut chunk, true, &mut ctx)
+            .unwrap();
+        assert_eq!(act, ResponseBodyAction::Continue);
+        let actual: serde_json::Value = serde_json::from_slice(&chunk.unwrap()).unwrap();
+        let expected = serde_json::json!({
+            "user": { "name": "alice", "gateway": "galax" },
+            "items": [1, 2, 3]
+        });
+        assert_eq!(actual, expected);
+
+        // 2. 验证 Block500 下即使兄弟数组里藏有非法语法，也不会因 Zero-DOM 跳值而放行
+        let block = ResponseTransformPlugin::new(ResponseTransformConfig {
+            operations: ops,
+            status_codes: vec![200],
+            max_body_size: 4096,
+            fail_strategy: FailStrategy::Block500,
+        })
+        .unwrap();
+        let mut ctx_blk = PluginCtx::default();
+        ctx_blk.set_state(ResponseTransformState {
+            collector: BodyBufferCollector::new(4096),
+        });
+        let mut bad_chunk = Some(Bytes::from_static(
+            br#"{"user":{"name":"alice","secret":"xyz"},"items":[bad_token]}"#,
+        ));
+        let act_blk = block
+            .response_body_filter(&mut session, &mut bad_chunk, true, &mut ctx_blk)
+            .unwrap();
+        assert!(matches!(act_blk, ResponseBodyAction::Truncate { .. }));
+        assert!(bad_chunk.is_none());
     }
 }
 

@@ -1,7 +1,5 @@
-use super::transform_ops::{
-    CompiledTransformOp, TransformOp, apply_compiled_transforms, compile_transforms,
-};
-use super::transform_patch::StreamingPatchPlan;
+use super::transform_ops::{CompiledTransformOp, TransformOp, compile_transforms};
+use super::transform_patch::{StreamingPatchPlan, apply_patch_or_dom};
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
     JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_shared_json_body_chunk,
@@ -44,32 +42,15 @@ fn transform_dom_or_bytes(
     raw: &[u8],
     operations: &[CompiledTransformOp],
 ) -> Option<Vec<u8>> {
-    if let Some(plan) = patch_plan
-        && let Some(patched) = plan.try_apply(raw)
-    {
-        return Some(patched);
-    }
-    let mut root = match cached_dom {
-        Some(dom) => dom,
-        None => match serde_json::from_slice::<serde_json::Value>(raw) {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!(
-                    "RequestTransform: 解析请求体 JSON 失败, 跳过转换透传: {:?}",
-                    e
-                );
-                return None;
-            }
-        },
-    };
-    apply_compiled_transforms(&mut root, operations);
-    match serde_json::to_vec(&root) {
-        Ok(new_bytes) => Some(new_bytes),
-        Err(e) => {
-            log::warn!("RequestTransform: 重新序列化 JSON 失败: {:?}", e);
-            None
-        }
-    }
+    apply_patch_or_dom(
+        "RequestTransform",
+        patch_plan,
+        cached_dom,
+        raw,
+        operations,
+        false,
+    )
+    .ok()
 }
 
 /// 请求体转换插件：对下游 JSON 请求体执行字段级的增删改与重命名。
@@ -241,6 +222,7 @@ crate::register_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::impls::transform_ops::apply_compiled_transforms;
 
     #[test]
     fn test_request_transform_config_deserialization() {

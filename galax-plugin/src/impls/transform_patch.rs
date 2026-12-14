@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::transform_ops::CompiledTransformOp;
+use super::transform_ops::{CompiledTransformOp, apply_compiled_transforms};
 
 /// 静态构建好的零 DOM 流式 JSON 路径补丁计划。
 ///
@@ -429,4 +429,52 @@ fn patch_object(
     append_missing_fields(branch, seen_mask, &mut wrote_any, out);
     out.push(b'}');
     Some(pos + 1)
+}
+
+/// JSON 转换流水线失败阶段。
+pub(super) enum JsonTransformFailure {
+    /// 输入字节流不是合法 JSON（包含严格校验模式下的嵌套语义错误）。
+    ParseFailed,
+    /// 修改后的 DOM 重新序列化为字节流失败。
+    SerializeFailed,
+}
+
+/// 统一执行 `Zero-DOM 流式补丁 -> 已有 DOM / 全量反序列化回退` 转换流水线。
+///
+/// 当 `strict_validate` 为 `true`（如响应体开启 `Block500` 严格脱敏防漏传）时，先利用
+/// `serde_json::IgnoredAny` 做零树分配的全量语法验证，确保兄弟分支内的畸形 JSON 不会绕过拦截。
+pub(super) fn apply_patch_or_dom(
+    plugin_name: &str,
+    patch_plan: Option<&StreamingPatchPlan>,
+    cached_dom: Option<serde_json::Value>,
+    raw: &[u8],
+    operations: &[CompiledTransformOp],
+    strict_validate: bool,
+) -> Result<Vec<u8>, JsonTransformFailure> {
+    if strict_validate && serde_json::from_slice::<serde::de::IgnoredAny>(raw).is_err() {
+        log::warn!("{}: 严格 JSON 语法校验失败", plugin_name);
+        return Err(JsonTransformFailure::ParseFailed);
+    }
+
+    if let Some(plan) = patch_plan
+        && let Some(patched) = plan.try_apply(raw)
+    {
+        return Ok(patched);
+    }
+
+    let mut root = match cached_dom {
+        Some(dom) => dom,
+        None => match serde_json::from_slice::<serde_json::Value>(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("{}: 解析 JSON 失败: {:?}", plugin_name, e);
+                return Err(JsonTransformFailure::ParseFailed);
+            }
+        },
+    };
+    apply_compiled_transforms(&mut root, operations);
+    serde_json::to_vec(&root).map_err(|e| {
+        log::warn!("{}: 重新序列化 JSON 失败: {:?}", plugin_name, e);
+        JsonTransformFailure::SerializeFailed
+    })
 }
