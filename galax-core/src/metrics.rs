@@ -46,6 +46,8 @@ pub(crate) struct GatewayMetrics {
     pub(crate) upstream_connections_reused: IntCounter,
     /// 预绑定的上游新建连接计数器（避免热路径 `with_label_values` 哈希与读锁）。
     pub(crate) upstream_connections_new: IntCounter,
+    /// MCP 协议路由未命中/转发前降级使用的 `unmatched` 固定指标槽位缓存。
+    pub(crate) unmatched_metrics: RouteMetricCache,
     /// MCP 请求总数。
     pub(crate) mcp_requests: IntCounterVec,
     /// MCP 工具调用计数。
@@ -174,6 +176,7 @@ impl GatewayMetrics {
             ws_active_connections,
             upstream_connections_reused,
             upstream_connections_new,
+            unmatched_metrics: RouteMetricCache::default(),
             mcp_requests,
             mcp_tool_calls,
             mcp_tool_call_duration,
@@ -203,6 +206,10 @@ impl GatewayMetrics {
 const COMMON_STATUS_COUNT: usize = 13;
 /// 路由级 HTTP 方法静态槽位数量（9 个标准方法 + 1 个 `other` 兜底）。
 const METHOD_SLOT_COUNT: usize = 10;
+/// 上游错误类型静态槽位数量。
+const UPSTREAM_ERROR_SLOT_COUNT: usize = 4;
+/// 高频短路（来源, 状态码）静态槽位数量。
+const SHORT_CIRCUIT_SLOT_COUNT: usize = 23;
 
 /// 将 HTTP 方法映射为静态槽位索引与降基数标签名。
 #[inline]
@@ -242,6 +249,49 @@ fn common_status_slot(status: u16) -> Option<(usize, &'static str)> {
     }
 }
 
+/// 将上游代理错误类型映射为固定槽位索引与静态标签名。
+#[inline]
+fn upstream_error_slot(error_type: &str) -> Option<(usize, &'static str)> {
+    match error_type {
+        "connect_upstream_failed" => Some((0, "connect_upstream_failed")),
+        "no_available_instance" => Some((1, "no_available_instance")),
+        "upstream_timeout" => Some((2, "upstream_timeout")),
+        "internal_error" => Some((3, "internal_error")),
+        _ => None,
+    }
+}
+
+/// 将高频（短路来源, 状态码）映射为固定槽位索引，消除 404/限流/鉴权风暴下的指标 `RwLock` 争用。
+#[inline]
+fn short_circuit_slot(source: &str, status: u16) -> Option<(usize, &'static str, &'static str)> {
+    match (source, status) {
+        ("Router", 404) => Some((0, "Router", "404")),
+        ("Router", 400) => Some((1, "Router", "400")),
+        ("ControlPlane", 503) => Some((2, "ControlPlane", "503")),
+        ("RateLimit", 429) => Some((3, "RateLimit", "429")),
+        ("ConcurrencyLimit", 429) => Some((4, "ConcurrencyLimit", "429")),
+        ("ConcurrencyLimit", 503) => Some((5, "ConcurrencyLimit", "503")),
+        ("AdaptiveConcurrency", 429) => Some((6, "AdaptiveConcurrency", "429")),
+        ("AdaptiveConcurrency", 503) => Some((7, "AdaptiveConcurrency", "503")),
+        ("CircuitBreaker", 503) => Some((8, "CircuitBreaker", "503")),
+        ("IPRestriction", 403) => Some((9, "IPRestriction", "403")),
+        ("TimeBasedAccess", 403) => Some((10, "TimeBasedAccess", "403")),
+        ("BasicAuth", 401) => Some((11, "BasicAuth", "401")),
+        ("Jwt", 401) => Some((12, "Jwt", "401")),
+        ("ApiKey", 401) => Some((13, "ApiKey", "401")),
+        ("ApiSignature", 401) => Some((14, "ApiSignature", "401")),
+        ("WafLite", 403) => Some((15, "WafLite", "403")),
+        ("BodySizeLimit", 413) => Some((16, "BodySizeLimit", "413")),
+        ("RequestValidator", 400) => Some((17, "RequestValidator", "400")),
+        ("RequestDecompression", 400) => Some((18, "RequestDecompression", "400")),
+        ("RequestDecompression", 413) => Some((19, "RequestDecompression", "413")),
+        ("Cors", 204) => Some((20, "Cors", "204")),
+        ("ResponseCache", 200) => Some((21, "ResponseCache", "200")),
+        ("Mock", 200) => Some((22, "Mock", "200")),
+        _ => None,
+    }
+}
+
 /// 单个 HTTP 方法下的预绑定指标槽位。
 #[derive(Default)]
 struct MethodMetricSlot {
@@ -252,12 +302,16 @@ struct MethodMetricSlot {
 /// 单条路由全方法惰性指标槽位表。
 struct RouteMetricSlots {
     methods: [MethodMetricSlot; METHOD_SLOT_COUNT],
+    upstream_errors: [OnceLock<IntCounter>; UPSTREAM_ERROR_SLOT_COUNT],
+    short_circuits: [OnceLock<IntCounter>; SHORT_CIRCUIT_SLOT_COUNT],
 }
 
 impl Default for RouteMetricSlots {
     fn default() -> Self {
         Self {
             methods: std::array::from_fn(|_| MethodMetricSlot::default()),
+            upstream_errors: std::array::from_fn(|_| OnceLock::new()),
+            short_circuits: std::array::from_fn(|_| OnceLock::new()),
         }
     }
 }
@@ -320,6 +374,58 @@ impl RouteMetricCache {
         });
         histogram.observe(elapsed);
     }
+
+    /// 记录一次路由/未命中路径短路指标（高频 `(source, status)` 走固定 `OnceLock` 槽位，零锁零哈希）。
+    #[inline]
+    pub(crate) fn record_short_circuit(
+        &self,
+        metrics: &GatewayMetrics,
+        route: &str,
+        source: &str,
+        status: u16,
+    ) {
+        if let Some((slot_idx, source_label, status_label)) = short_circuit_slot(source, status) {
+            let slots = self.slots.get_or_init(Box::default);
+            let counter = slots.short_circuits[slot_idx].get_or_init(|| {
+                metrics.plugin_short_circuits.with_label_values(&[
+                    route,
+                    source_label,
+                    status_label,
+                ])
+            });
+            counter.inc();
+        } else {
+            let status_label = metric_status_label(status);
+            metrics
+                .plugin_short_circuits
+                .with_label_values(&[route, source, status_label])
+                .inc();
+        }
+    }
+
+    /// 记录一次上游代理错误指标（固定 4 类错误全部走 `OnceLock` 槽位，零锁零哈希）。
+    #[inline]
+    pub(crate) fn record_upstream_error(
+        &self,
+        metrics: &GatewayMetrics,
+        route: &str,
+        error_type: &str,
+    ) {
+        if let Some((slot_idx, error_label)) = upstream_error_slot(error_type) {
+            let slots = self.slots.get_or_init(Box::default);
+            let counter = slots.upstream_errors[slot_idx].get_or_init(|| {
+                metrics
+                    .upstream_errors
+                    .with_label_values(&[route, error_label])
+            });
+            counter.inc();
+        } else {
+            metrics
+                .upstream_errors
+                .with_label_values(&[route, error_type])
+                .inc();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -357,6 +463,14 @@ mod tests {
         cache.record_request(&metrics, "route-a", "GET", 200);
         cache.record_request(&metrics, "route-a", "POST", 418);
         cache.observe_duration(&metrics, "route-a", "GET", 0.012);
+        cache.record_short_circuit(&metrics, "route-a", "RateLimit", 429);
+        cache.record_upstream_error(&metrics, "route-a", "upstream_timeout");
+        metrics
+            .unmatched_metrics
+            .record_short_circuit(&metrics, "unmatched", "Router", 404);
+        metrics
+            .unmatched_metrics
+            .record_request(&metrics, "unmatched", "GET", 404);
 
         assert_eq!(
             metrics
@@ -377,6 +491,34 @@ mod tests {
                 .request_duration
                 .with_label_values(&["route-a", "GET"])
                 .get_sample_count(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .plugin_short_circuits
+                .with_label_values(&["route-a", "RateLimit", "429"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .upstream_errors
+                .with_label_values(&["route-a", "upstream_timeout"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .plugin_short_circuits
+                .with_label_values(&["unmatched", "Router", "404"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .requests
+                .with_label_values(&["unmatched", "GET", "404"])
+                .get(),
             1
         );
     }

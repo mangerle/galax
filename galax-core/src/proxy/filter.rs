@@ -10,8 +10,7 @@ use crate::ProxyCtx;
 use galax_plugin::GatewayPlugin;
 
 use super::handler;
-use super::metrics_labels::{metric_status_label, record_request};
-use super::path::rewrite_path;
+use super::path::{rebuild_uri_with_path, rewrite_path};
 use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::engine::{LifecycleState, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
@@ -24,19 +23,12 @@ use galax_model::url_util::{contains_encoded_path_traversal, is_clean_path, norm
 pub(crate) fn record_short_circuit(ctx: &ProxyCtx, session: &Session, source: &str, status: u16) {
     let route_id = ctx.route_id();
     let method = session.req_header().method.as_str();
-    let status_str = metric_status_label(status);
-    ctx.metrics
-        .plugin_short_circuits
-        .with_label_values(&[route_id, source, status_str])
-        .inc();
-    if let Some(ref entry) = ctx.matched_entry {
-        entry
-            .data
-            .metrics
-            .record_request(&ctx.metrics, route_id, method, status);
-    } else {
-        record_request(&ctx.metrics, route_id, method, status);
-    }
+    let metric_cache = ctx
+        .matched_entry
+        .as_ref()
+        .map_or(&ctx.metrics.unmatched_metrics, |entry| &entry.data.metrics);
+    metric_cache.record_short_circuit(&ctx.metrics, route_id, source, status);
+    metric_cache.record_request(&ctx.metrics, route_id, method, status);
 }
 
 /// 记录插件触发的短路响应。
@@ -143,22 +135,7 @@ impl ProxyEngine {
                 return self.respond_invalid_uri(session, ctx).await;
             }
             if normalized.as_ref() != raw_path {
-                let mut parts = session.req_header().uri.clone().into_parts();
-                let new_pq_str =
-                    if let Some(query) = parts.path_and_query.as_ref().and_then(|pq| pq.query()) {
-                        format!("{}?{}", normalized, query)
-                    } else {
-                        normalized.into_owned()
-                    };
-                let pq: http::uri::PathAndQuery = match new_pq_str.parse() {
-                    Ok(pq) => pq,
-                    Err(e) => {
-                        log::warn!("路径规范化后解析 PathAndQuery 失败: {:?}", e);
-                        return self.respond_invalid_uri(session, ctx).await;
-                    }
-                };
-                parts.path_and_query = Some(pq);
-                let new_uri = match http::Uri::from_parts(parts) {
+                let new_uri = match rebuild_uri_with_path(&session.req_header().uri, &normalized) {
                     Ok(u) => u,
                     Err(e) => {
                         log::warn!("路径规范化后重组 URI 失败: {:?}", e);
@@ -281,24 +258,8 @@ impl ProxyEngine {
                 ctx.plugin.original_path = Some(raw_path.to_string());
             }
             if let Some(new_path) = rewrite_path(raw_path, route.strip_prefix, route.strip_index) {
-                let new_path = new_path.into_owned();
-                let mut parts = session.req_header().uri.clone().into_parts();
-                let pq: http::uri::PathAndQuery =
-                    if let Some(query) = parts.path_and_query.as_ref().and_then(|pq| pq.query()) {
-                        let mut pq_buf = String::with_capacity(new_path.len() + 1 + query.len());
-                        pq_buf.push_str(&new_path);
-                        pq_buf.push('?');
-                        pq_buf.push_str(query);
-                        pq_buf.parse()
-                    } else {
-                        new_path.parse()
-                    }
+                let new_uri = rebuild_uri_with_path(&session.req_header().uri, new_path.as_ref())
                     .map_err(|e| {
-                        error!("解析内置改写后的 PathAndQuery 失败: {:?}", e);
-                        pingora::Error::new_str("UriParseError")
-                    })?;
-                parts.path_and_query = Some(pq);
-                let new_uri = http::Uri::from_parts(parts).map_err(|e| {
                     error!("重组内置改写后的 URI 失败: {:?}", e);
                     pingora::Error::new_str("UriParseError")
                 })?;
@@ -311,12 +272,7 @@ impl ProxyEngine {
             }
         }
 
-        ctx.plugin.upstream_uri = if tracing::enabled!(target: "access", tracing::Level::INFO) {
-            Some(session.req_header().uri.to_string())
-        } else {
-            None
-        };
-
+        // 未额外覆盖 `ctx.plugin.upstream_uri` 时，logging 阶段直接复用最终请求 URI，避免每请求 `.to_string()` 堆分配。
         ctx.matched_entry = Some(entry);
         if self.run_request_plugins(session, ctx).await? {
             return Ok(true);

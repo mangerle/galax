@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use pingora::proxy::Session;
 
 use crate::ProxyCtx;
@@ -5,7 +7,6 @@ use galax_router::UpstreamTarget;
 
 use super::access_log::access_log_uri;
 use super::handler;
-use super::metrics_labels::{metric_method_label, record_request};
 use crate::engine::ProxyEngine;
 
 impl ProxyEngine {
@@ -23,9 +24,14 @@ impl ProxyEngine {
             ctx.metrics.ws_active_connections.dec();
         }
 
+        let mut recorded_elapsed_secs: Option<f64> = None;
         {
             let method = session.req_header().method.as_str();
             let route = ctx.route_id();
+            let metric_cache = ctx
+                .matched_entry
+                .as_ref()
+                .map_or(&ctx.metrics.unmatched_metrics, |entry| &entry.data.metrics);
 
             if !ctx.plugin.short_circuited {
                 // fail_to_proxy 已在 logging 前设置 upstream_status;
@@ -33,14 +39,7 @@ impl ProxyEngine {
                 // 回退 502 而非 0:status=0 是无意义标签,污染监控面板,
                 // 502(Bad Gateway)是「上游无响应」最接近的语义。
                 let status = ctx.plugin.upstream_status.unwrap_or(502);
-                if let Some(ref entry) = ctx.matched_entry {
-                    entry
-                        .data
-                        .metrics
-                        .record_request(&ctx.metrics, route, method, status);
-                } else {
-                    record_request(&ctx.metrics, route, method, status);
-                }
+                metric_cache.record_request(&ctx.metrics, route, method, status);
             }
 
             // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
@@ -50,18 +49,8 @@ impl ProxyEngine {
                 && let Some(start) = ctx.plugin.request_start
             {
                 let elapsed = start.elapsed().as_secs_f64();
-                if let Some(ref entry) = ctx.matched_entry {
-                    entry
-                        .data
-                        .metrics
-                        .observe_duration(&ctx.metrics, route, method, elapsed);
-                } else {
-                    // method 标签同样降基数:扩展方法归并为 "other"(见 metric_method_label)
-                    ctx.metrics
-                        .request_duration
-                        .with_label_values(&[route, metric_method_label(method)])
-                        .observe(elapsed);
-                }
+                recorded_elapsed_secs = Some(elapsed);
+                metric_cache.observe_duration(&ctx.metrics, route, method, elapsed);
             }
         }
 
@@ -98,16 +87,10 @@ impl ProxyEngine {
         let req_id = ctx.plugin.request_id_str();
         let target_service = Self::resolve_target_service(ctx);
         let target_peer = PeerDisplay(ctx.plugin.target_instance.as_deref());
-        let upstream_uri = ctx
-            .plugin
-            .upstream_uri
-            .as_deref()
-            .unwrap_or_else(|| session.req_header().uri.path());
-        let latency_ms = ctx
-            .plugin
-            .request_start
-            .map(|s| s.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
+        let latency_ms = recorded_elapsed_secs
+            .or_else(|| ctx.plugin.request_start.map(|s| s.elapsed().as_secs_f64()))
+            .unwrap_or(0.0)
+            * 1000.0;
         let upstream_latency_ms = ctx
             .plugin
             .upstream_start
@@ -131,7 +114,10 @@ impl ProxyEngine {
             .map(|pq| pq.as_str())
             .unwrap_or_else(|| session.req_header().uri.path());
         let uri = access_log_uri(raw_uri);
-        let upstream_uri = access_log_uri(upstream_uri);
+        let upstream_uri = match ctx.plugin.upstream_uri.as_deref() {
+            Some(saved) => access_log_uri(saved),
+            None => Cow::Borrowed(uri.as_ref()),
+        };
         let route_id = ctx.route_id();
         let grpc_status = ctx.plugin.grpc_status.as_ref().map(|g| g.status);
         let grpc_message = ctx
@@ -249,10 +235,11 @@ impl ProxyEngine {
                 504 => "upstream_timeout",
                 _ => "internal_error",
             };
-            ctx.metrics
-                .upstream_errors
-                .with_label_values(&[ctx.route_id(), error_type])
-                .inc();
+            let metric_cache = ctx
+                .matched_entry
+                .as_ref()
+                .map_or(&ctx.metrics.unmatched_metrics, |entry| &entry.data.metrics);
+            metric_cache.record_upstream_error(&ctx.metrics, ctx.route_id(), error_type);
             ctx.plugin.upstream_status = Some(status_code);
         }
 

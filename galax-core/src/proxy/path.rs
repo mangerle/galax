@@ -91,6 +91,32 @@ pub fn rewrite_path(
     Some(Cow::Owned(rewritten))
 }
 
+/// 替换 URI 路径部分（保留原有 Query 与可选 Scheme/Authority），避免 `uri.clone()` 与额外 `String` 分配。
+pub(super) fn rebuild_uri_with_path(
+    uri: &http::Uri,
+    new_path: &str,
+) -> Result<http::Uri, http::Error> {
+    let pq: http::uri::PathAndQuery = if let Some(query) = uri.query() {
+        let mut buf = String::with_capacity(new_path.len() + 1 + query.len());
+        buf.push_str(new_path);
+        buf.push('?');
+        buf.push_str(query);
+        buf.parse()?
+    } else if new_path == "/" {
+        http::uri::PathAndQuery::from_static("/")
+    } else {
+        new_path.parse()?
+    };
+
+    let mut parts = http::uri::Parts::default();
+    if uri.scheme().is_some() || uri.authority().is_some() {
+        parts.scheme = uri.scheme().cloned();
+        parts.authority = uri.authority().cloned();
+    }
+    parts.path_and_query = Some(pq);
+    Ok(http::Uri::from_parts(parts)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +148,26 @@ mod tests {
         assert_eq!(
             rewrite_path("/api/v1/orders/", None, Some(1)).as_deref(),
             Some("/v1/orders/")
+        );
+    }
+
+    #[test]
+    fn test_rebuild_uri_with_path_preserves_query_and_authority() {
+        let origin_uri: http::Uri = "/api/v1/users?active=1".parse().expect("合法 URI");
+        let rewritten = rebuild_uri_with_path(&origin_uri, "/users").expect("重建应成功");
+        assert_eq!(rewritten.to_string(), "/users?active=1");
+
+        let root_uri: http::Uri = "/api/v1".parse().expect("合法 URI");
+        let rewritten_root = rebuild_uri_with_path(&root_uri, "/").expect("重建应成功");
+        assert_eq!(rewritten_root.to_string(), "/");
+
+        let abs_uri: http::Uri = "https://example.com:8443/api/v1/items?k=v"
+            .parse()
+            .expect("合法绝对 URI");
+        let rewritten_abs = rebuild_uri_with_path(&abs_uri, "/items").expect("重建应成功");
+        assert_eq!(
+            rewritten_abs.to_string(),
+            "https://example.com:8443/items?k=v"
         );
     }
 }
