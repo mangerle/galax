@@ -4,14 +4,13 @@ import { defineAsyncComponent, type Component } from 'vue';
  * 内置插件表单组件动态注册表。
  *
  * 使用 defineAsyncComponent 按需异步加载各插件表单，避免全局插件页与路由页
- * 各自静态引入 31 个组件导致代码重复与首屏包体积膨胀。
+ * 各自静态引入全部组件导致代码重复与首屏包体积膨胀。
  */
 export const PLUGIN_FORM_REGISTRY: Record<string, Component> = {
   Header: defineAsyncComponent(() => import('./components/HeaderForm.vue')),
   ApiSignature: defineAsyncComponent(() => import('./components/ApiSignatureForm.vue')),
   CircuitBreaker: defineAsyncComponent(() => import('./components/CircuitBreakerForm.vue')),
   Cors: defineAsyncComponent(() => import('./components/CorsForm.vue')),
-  GrayRelease: defineAsyncComponent(() => import('./components/GrayReleaseForm.vue')),
   IPRestriction: defineAsyncComponent(() => import('./components/IPRestrictionForm.vue')),
   RateLimit: defineAsyncComponent(() => import('./components/RateLimitForm.vue')),
   Redirect: defineAsyncComponent(() => import('./components/RedirectForm.vue')),
@@ -22,7 +21,6 @@ export const PLUGIN_FORM_REGISTRY: Record<string, Component> = {
   ApiKey: defineAsyncComponent(() => import('./components/ApiKeyForm.vue')),
   BasicAuth: defineAsyncComponent(() => import('./components/BasicAuthForm.vue')),
   FaultInjection: defineAsyncComponent(() => import('./components/FaultInjectionForm.vue')),
-  TrafficColoration: defineAsyncComponent(() => import('./components/TrafficColorationForm.vue')),
   CanarySplit: defineAsyncComponent(() => import('./components/CanarySplitForm.vue')),
   TrafficMirror: defineAsyncComponent(() => import('./components/TrafficMirrorForm.vue')),
   RequestValidator: defineAsyncComponent(() => import('./components/RequestValidatorForm.vue')),
@@ -36,7 +34,7 @@ export const PLUGIN_FORM_REGISTRY: Record<string, Component> = {
   ConcurrencyLimit: defineAsyncComponent(() => import('./components/ConcurrencyLimitForm.vue')),
   RequestDecompression: defineAsyncComponent(() => import('./components/RequestDecompressionForm.vue')),
   AdaptiveConcurrency: defineAsyncComponent(() => import('./components/AdaptiveConcurrencyForm.vue')),
-  TrafficLane: defineAsyncComponent(() => import('./components/TrafficLaneForm.vue')),
+  TrafficRouting: defineAsyncComponent(() => import('./components/TrafficRoutingForm.vue')),
   GrpcGovernance: defineAsyncComponent(() => import('./components/GrpcGovernanceForm.vue')),
 };
 

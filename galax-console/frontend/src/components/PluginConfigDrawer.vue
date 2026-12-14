@@ -155,8 +155,8 @@ watch(
     formState.enabled = plugin.enabled;
     formState.priority = plugin.priority !== undefined ? plugin.priority : defaultPriority.value;
     const hasForm = Boolean(resolvePluginFormComponent(plugin.name));
-    formState.configYaml = plugin.configYaml || (hasForm ? '' : 'config:\n  key: value');
-    activeTabKey.value = 'form';
+    formState.configYaml = plugin.configYaml || '';
+    activeTabKey.value = hasForm ? 'form' : 'yaml';
     validateYamlSyntax();
   },
   { immediate: true }
