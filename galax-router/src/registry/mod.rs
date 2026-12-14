@@ -16,7 +16,8 @@ use galax_model::RouteDefinition;
 use crate::RouteRegistryError;
 use crate::route::Route;
 use builder::{
-    HostBucket, IncrementalReindexParams, apply_incremental_bucket_changes, build_registry_buckets,
+    HostBucket, IncrementalReindexParams, apply_incremental_bucket_changes,
+    build_registry_buckets_from_iter,
 };
 use matcher::match_across_buckets;
 
@@ -32,7 +33,7 @@ pub type RouteMatch<'a> = (&'a Arc<Route>, Vec<(String, String)>);
 
 /// 多级 Host 分桶 + Radix Tree 泛型路由注册中心。
 pub struct RouteRegistry<T = ()> {
-    entries: HashMap<String, Arc<RouteEntry<T>>>,
+    entries: HashMap<Arc<str>, Arc<RouteEntry<T>>>,
     pub(super) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
     /// 通配符 Host 桶（以去掉 `*.` 前缀后的域名后缀为键，O(1) 查找）
     pub(super) wildcard_buckets: HashMap<String, Arc<HostBucket<T>>>,
@@ -74,7 +75,19 @@ impl<T> RouteRegistry<T> {
     where
         F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
     {
-        let built = build_registry_buckets(definitions, build_payload)?;
+        Self::with_payload_refs(definitions.iter(), build_payload)
+    }
+
+    /// 基于只读路由定义迭代器构建泛型路由注册中心，免除调用方全量克隆 `RouteDefinition` 数组。
+    pub fn with_payload_refs<'a, I, F>(
+        definitions: I,
+        build_payload: F,
+    ) -> Result<Self, RouteRegistryError>
+    where
+        I: IntoIterator<Item = &'a RouteDefinition>,
+        F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let built = build_registry_buckets_from_iter(definitions, build_payload)?;
         Ok(Self {
             entries: built.entries,
             exact_buckets: built.exact_buckets,
@@ -176,7 +189,7 @@ impl<T> RouteRegistry<T> {
     }
 
     /// 获取全量路由编译节点映射。
-    pub fn entries(&self) -> &HashMap<String, Arc<RouteEntry<T>>> {
+    pub fn entries(&self) -> &HashMap<Arc<str>, Arc<RouteEntry<T>>> {
         &self.entries
     }
 

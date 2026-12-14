@@ -163,7 +163,7 @@ impl ProxyCtx {
     pub fn route_id(&self) -> &str {
         self.matched_entry
             .as_ref()
-            .map(|e| e.data.route_label.as_ref())
+            .map(|e| e.route.id.as_ref())
             .unwrap_or("unmatched")
     }
 }

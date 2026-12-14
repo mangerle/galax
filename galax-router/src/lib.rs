@@ -42,7 +42,7 @@ mod tests {
         });
         assert!(matched.is_some());
         let (route, params) = matched.unwrap();
-        assert_eq!(route.id, "user-service");
+        assert_eq!(route.id.as_ref(), "user-service");
         let path_param = params
             .iter()
             .find(|(k, _)| k == "path")

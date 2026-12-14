@@ -1,6 +1,8 @@
 use galax_model::{PluginDefinition, Predicates, RouteDefinition, TimeoutConfig, UpstreamTarget};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::net::Ipv6Addr;
+use std::sync::Arc;
 
 /// 编译期预计算的方法位掩码（覆盖标准 HTTP 方法，热路径单次按位与判定）。
 #[derive(Debug, Clone)]
@@ -107,11 +109,29 @@ impl CompiledHostPattern {
     }
 }
 
+/// 编译期字符串驻留池：消除十万/百万级路由共享相同上游 URI、模式与分段前缀的重复堆分配。
+#[derive(Default)]
+pub(crate) struct StringInterner {
+    pool: HashSet<Arc<str>>,
+}
+
+impl StringInterner {
+    #[inline]
+    pub(crate) fn intern(&mut self, value: &str) -> Arc<str> {
+        if let Some(existing) = self.pool.get(value) {
+            return Arc::clone(existing);
+        }
+        let arc: Arc<str> = Arc::from(value);
+        self.pool.insert(Arc::clone(&arc));
+        arc
+    }
+}
+
 /// 运行时路由实体。
 #[derive(Debug, Clone)]
 pub struct Route {
-    pub id: String,
-    pub uri: String,
+    pub id: Arc<str>,
+    pub uri: Arc<str>,
     pub order: i32,
     pub predicates: Predicates,
     pub plugins: Vec<PluginDefinition>,
@@ -123,6 +143,38 @@ pub struct Route {
     method_mask: MethodMask,
     /// 预规范化的 Host 模式列表（为空表示未配置 Host 限制）
     compiled_hosts: Vec<CompiledHostPattern>,
+}
+
+impl Route {
+    /// 基于只读配置引用的池化构建，避免先全量克隆 `RouteDefinition` 数组再转换。
+    pub(crate) fn from_def_interned(def: &RouteDefinition, pool: &mut StringInterner) -> Self {
+        let target = UpstreamTarget::parse(&def.uri);
+        let method_mask = MethodMask::compile(def.predicates.method.as_deref());
+        let compiled_hosts = def
+            .predicates
+            .host
+            .as_deref()
+            .map(|hosts| {
+                hosts
+                    .iter()
+                    .map(|h| CompiledHostPattern::compile(h))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Route {
+            id: Arc::from(def.id.as_str()),
+            uri: pool.intern(&def.uri),
+            order: def.order,
+            predicates: def.predicates.clone(),
+            plugins: def.plugins.clone(),
+            strip_prefix: def.strip_prefix,
+            strip_index: def.strip_index,
+            timeout: def.timeout.clone(),
+            target,
+            method_mask,
+            compiled_hosts,
+        }
+    }
 }
 
 impl From<RouteDefinition> for Route {
@@ -141,8 +193,8 @@ impl From<RouteDefinition> for Route {
             })
             .unwrap_or_default();
         Route {
-            id: def.id,
-            uri: def.uri,
+            id: Arc::from(def.id),
+            uri: Arc::from(def.uri),
             order: def.order,
             predicates: def.predicates,
             plugins: def.plugins,

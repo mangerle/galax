@@ -129,7 +129,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
         .get("order-service")
         .expect("应补全 order-service 兜底路由")
         .route;
-    assert_eq!(order_route.uri, "lb://order-service");
+    assert_eq!(order_route.uri.as_ref(), "lb://order-service");
     assert_eq!(
         order_route.predicates.path.as_deref(),
         Some(&["/order-service/**".to_string()][..])
@@ -162,7 +162,8 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
         .route;
 
     assert_eq!(
-        route.uri, "lbs://secure-svc",
+        route.uri.as_ref(),
+        "lbs://secure-svc",
         "声明 tls: true 时应生成 lbs:// 目标"
     );
 }

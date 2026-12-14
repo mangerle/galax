@@ -82,7 +82,6 @@ pub struct CompiledRoute {
     /// 编译期确定的协议执行器。数据面不再读取路由目标做运行时协议判定。
     pub executor: RouteExecutor,
     pub plugins: PluginChain,
-    pub route_label: Arc<str>,
     pub direct_target: Option<CompiledDirectTarget>,
     pub metrics: crate::metrics::RouteMetricCache,
 }

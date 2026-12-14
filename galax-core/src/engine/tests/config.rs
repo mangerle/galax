@@ -178,7 +178,8 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         .get("svc1")
         .expect("发现服务应生成动态兜底路由");
     assert_eq!(
-        route1.route.uri, "lb://svc1",
+        route1.route.uri.as_ref(),
+        "lb://svc1",
         "初始服务配置 http 对应 lb:// 目标"
     );
 
@@ -200,7 +201,8 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         .get("svc1")
         .expect("重建后兜底路由仍存在");
     assert_eq!(
-        route2.route.uri, "lb:wss://svc1",
+        route2.route.uri.as_ref(),
+        "lb:wss://svc1",
         "兜底路由目标必须反映最新服务协议,否则配置与运行态长期不一致"
     );
 }

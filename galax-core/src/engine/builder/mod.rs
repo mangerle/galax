@@ -370,7 +370,7 @@ pub(crate) fn build_compiled_route_registry(
     > {
         let plugins = if global_plugins_unchanged
             && let Some(prev_reg) = prev
-            && let Some(old_entry) = prev_reg.entries().get(&route.id)
+            && let Some(old_entry) = prev_reg.entries().get(route.id.as_ref())
             && old_entry.route.plugins == route.plugins
         {
             old_entry.data.plugins.clone()
@@ -422,13 +422,12 @@ pub(crate) fn build_compiled_route_registry(
         };
 
         let metrics = prev
-            .and_then(|prev_reg| prev_reg.entries().get(&route.id))
+            .and_then(|prev_reg| prev_reg.entries().get(route.id.as_ref()))
             .map(|old| old.data.metrics.clone())
             .unwrap_or_default();
         Ok(CompiledRoute {
             executor: RouteExecutor::for_target(&route.target),
             plugins,
-            route_label: Arc::from(route.id.as_str()),
             direct_target: preparse_direct_target(route),
             metrics,
         })
@@ -442,7 +441,7 @@ pub(crate) fn build_compiled_route_registry(
             new_ids.insert(def.id.as_str());
             let unchanged = prev_reg.entries().get(def.id.as_str()).is_some_and(|old| {
                 let r = &old.route;
-                r.uri == def.uri
+                r.uri.as_ref() == def.uri
                     && r.order == def.order
                     && r.predicates == def.predicates
                     && r.plugins == def.plugins
@@ -457,8 +456,8 @@ pub(crate) fn build_compiled_route_registry(
         let removals: Vec<String> = prev_reg
             .entries()
             .keys()
-            .filter(|id| !new_ids.contains(id.as_str()))
-            .cloned()
+            .filter(|id| !new_ids.contains(id.as_ref()))
+            .map(|id| id.to_string())
             .collect();
         if upserts.is_empty() && removals.is_empty() {
             return Ok(Arc::clone(prev_reg));
@@ -469,13 +468,7 @@ pub(crate) fn build_compiled_route_registry(
             .context("增量重建路由注册表失败");
     }
 
-    let explicit_routes: Vec<RouteDefinition> = base
-        .routes
-        .iter()
-        .chain(mcp_route.as_ref())
-        .cloned()
-        .collect();
-    RouteRegistry::with_payload(explicit_routes, build_compiled)
+    RouteRegistry::with_payload_refs(base.routes.iter().chain(mcp_route.as_ref()), build_compiled)
         .map(Arc::new)
         .context("构建路由注册表失败")
 }
@@ -518,7 +511,6 @@ pub(crate) fn build_dynamic_routes(
             timeout: None,
         };
         let route = Arc::new(galax_router::Route::from(def));
-        let route_label = Arc::from(route.id.as_str());
         let metrics = prev_dynamic_routes
             .and_then(|prev| prev.get(svc))
             .map(|entry| entry.data.metrics.clone())
@@ -530,7 +522,6 @@ pub(crate) fn build_dynamic_routes(
                 data: CompiledRoute {
                     executor: RouteExecutor::Http,
                     plugins: global_plugin_chain.clone(),
-                    route_label,
                     direct_target: preparse_direct_target(&route),
                     metrics,
                 },

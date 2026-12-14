@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Instant;
 
 use log::{debug, error};
@@ -256,7 +257,7 @@ impl ProxyEngine {
         let route = &entry.route;
         ctx.plugin.is_websocket = route.target.is_ws();
         if !entry.data.plugins.all.is_empty() {
-            ctx.plugin.route_id = Some(entry.data.route_label.clone());
+            ctx.plugin.route_id = Some(Arc::clone(&entry.route.id));
             ctx.plugin.plugin_names_header = Some(entry.data.plugins.plugin_names_header.clone());
         }
 

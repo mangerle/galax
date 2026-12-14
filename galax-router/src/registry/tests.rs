@@ -40,12 +40,12 @@ fn test_route_matching_with_order_and_predicates() {
     );
     assert!(matched.is_some());
     let (route, _) = matched.unwrap();
-    assert_eq!(route.id, "user-service-gray");
+    assert_eq!(route.id.as_ref(), "user-service-gray");
 
     let matched_prod = registry.match_route("/user/profile/info", "GET", None, |_| None);
     assert!(matched_prod.is_some());
     let (route_prod, _) = matched_prod.unwrap();
-    assert_eq!(route_prod.id, "user-service-prod");
+    assert_eq!(route_prod.id.as_ref(), "user-service-prod");
 }
 
 #[test]
@@ -102,13 +102,13 @@ fn test_param_and_catchall_coexist() {
     let (route, params) = registry
         .match_route("/user/123", "GET", None, |_| None)
         .expect("单段应命中参数路由");
-    assert_eq!(route.id, "param-route");
+    assert_eq!(route.id.as_ref(), "param-route");
     assert_eq!(params, vec![("id".to_string(), "123".to_string())]);
 
     let (route, params) = registry
         .match_route("/user/a/b", "GET", None, |_| None)
         .expect("多段应回退到 catch-all 链");
-    assert_eq!(route.id, "catch-route");
+    assert_eq!(route.id.as_ref(), "catch-route");
     assert_eq!(params, vec![("path".to_string(), "a/b".to_string())]);
 }
 
@@ -198,7 +198,7 @@ fn test_fallback_path_constraint_prevents_cross_route_matching() {
     let (route, params) = registry
         .match_route("/user/123", "POST", None, |_| None)
         .expect("谓词失败应回落到 catch-all 链");
-    assert_eq!(route.id, "catch-post");
+    assert_eq!(route.id.as_ref(), "catch-post");
     assert_eq!(params, vec![("path".to_string(), "123".to_string())]);
 
     assert!(
@@ -234,12 +234,12 @@ fn test_fallback_path_with_param_segment_catchall() {
     let (route, _) = registry
         .match_route("/orgs/42/repos", "GET", None, |_| None)
         .expect("树应命中参数路由");
-    assert_eq!(route.id, "repos");
+    assert_eq!(route.id.as_ref(), "repos");
 
     let (route, params) = registry
         .match_route("/orgs/42/teams", "GET", None, |_| None)
         .expect("回退链应命中参数段 catch-all");
-    assert_eq!(route.id, "teams");
+    assert_eq!(route.id.as_ref(), "teams");
     assert_eq!(
         params,
         vec![
@@ -297,15 +297,15 @@ fn test_single_segment_wildcard() {
     let (route, _) = registry
         .match_route("/user/a/b", "GET", None, |_| None)
         .expect("多段应命中 /** 路由");
-    assert_eq!(route.id, "multi-seg");
+    assert_eq!(route.id.as_ref(), "multi-seg");
     let (route, _) = registry
         .match_route("/user/123", "GET", None, |_| None)
         .expect("单段应命中 /* 路由");
-    assert_eq!(route.id, "single-seg");
+    assert_eq!(route.id.as_ref(), "single-seg");
     let (route, _) = registry
         .match_route("/user/", "GET", None, |_| None)
         .expect("空段应命中 /** 路由");
-    assert_eq!(route.id, "multi-seg");
+    assert_eq!(route.id.as_ref(), "multi-seg");
 }
 
 #[test]
@@ -327,13 +327,13 @@ fn test_predicate_failure_falls_back_to_catchall() {
     let (route, params) = registry
         .match_route("/user/123", "POST", None, |_| None)
         .expect("谓词失败应回落到 catch-all 链");
-    assert_eq!(route.id, "catch-post");
+    assert_eq!(route.id.as_ref(), "catch-post");
     assert_eq!(params, vec![("path".to_string(), "123".to_string())]);
 
     let (route, params) = registry
         .match_route("/user/123", "GET", None, |_| None)
         .expect("GET 应命中参数路由");
-    assert_eq!(route.id, "param-get");
+    assert_eq!(route.id.as_ref(), "param-get");
     assert_eq!(params, vec![("id".to_string(), "123".to_string())]);
 
     assert!(
@@ -362,7 +362,7 @@ fn test_fallback_param_pattern_extracts_params() {
     let (route, params) = registry
         .match_route("/user/abc", "POST", None, |_| None)
         .expect("POST 应命中 name 参数路由");
-    assert_eq!(route.id, "param-name");
+    assert_eq!(route.id.as_ref(), "param-name");
     assert_eq!(
         params,
         vec![("name".to_string(), "abc".to_string())],
@@ -372,7 +372,7 @@ fn test_fallback_param_pattern_extracts_params() {
     let (route, params) = registry
         .match_route("/user/abc", "GET", None, |_| None)
         .expect("GET 应命中 id 参数路由");
-    assert_eq!(route.id, "param-id");
+    assert_eq!(route.id.as_ref(), "param-id");
     assert_eq!(params, vec![("id".to_string(), "abc".to_string())]);
 
     assert!(
@@ -596,7 +596,7 @@ fn test_host_bucketing_cross_bucket_order_priority() {
             }
         })
         .expect("应命中通配桶路由");
-    assert_eq!(hit.id, "wild-api");
+    assert_eq!(hit.id.as_ref(), "wild-api");
 
     // 其他域名仅命中全局桶
     let hit_other = registry
@@ -606,7 +606,7 @@ fn test_host_bucketing_cross_bucket_order_priority() {
             }
         })
         .expect("应命中全局桶路由");
-    assert_eq!(hit_other.id, "global-api");
+    assert_eq!(hit_other.id.as_ref(), "global-api");
 }
 
 #[test]
@@ -687,7 +687,7 @@ fn test_incremental_bucket_rebuild_preserves_unaffected_buckets() {
             }
         })
         .expect("应匹配更新后的 /v2/** 路由");
-    assert_eq!(hit_v2.uri, "lb://svc-a-v2");
+    assert_eq!(hit_v2.uri.as_ref(), "lb://svc-a-v2");
 
     // 验证移除路由
     let reg3 = reg2.with_removed_route("r-a").unwrap();
@@ -716,7 +716,7 @@ fn test_generic_route_registry_with_payload() {
             }
         })
         .expect("大小写混合+端口的精确 Host 桶应通过栈缓冲零分配命中");
-    assert_eq!(hit.route.id, "compiled-r1");
+    assert_eq!(hit.route.id.as_ref(), "compiled-r1");
     assert_eq!(hit.data, "compiled-r1".len());
 }
 
@@ -773,7 +773,7 @@ fn test_incremental_route_moves_between_host_buckets() {
             }
         })
         .expect("新 Host 桶应命中");
-    assert_eq!(hit.uri, "lb://svc-b");
+    assert_eq!(hit.uri.as_ref(), "lb://svc-b");
 }
 
 mod property_tests {

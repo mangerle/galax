@@ -1,11 +1,11 @@
 use super::RouteEntry;
 use std::sync::Arc;
 
-/// 挂载在 Radix Tree 节点的候选路由链
+/// 挂载在 Radix Tree 节点的候选路由链（使用紧凑不可变切片共享，消除重复 Vec 克隆）。
 #[derive(Debug)]
 pub struct RouteChain<T = ()> {
-    /// 候选路由条目列表，按 Order 升序 (数值越小越优先) 排序
-    pub routes: Vec<Arc<RouteEntry<T>>>,
+    /// 候选路由条目切片，按 Order 升序 (数值越小越优先) 排序
+    pub routes: Arc<[Arc<RouteEntry<T>>]>,
 }
 
 impl<T> Clone for RouteChain<T> {
@@ -23,18 +23,18 @@ impl<T> Clone for RouteChain<T> {
 pub(crate) struct FallbackEntry<T = ()> {
     /// 该条目的路径模式列表(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`),
     /// 评估时按 OR 语义做路径约束；每个条目附带预计算的静态首段前缀，用于快速剪枝。
-    pub(crate) paths: Vec<(String, Option<String>)>,
+    pub(crate) paths: Vec<(Arc<str>, Option<Arc<str>>)>,
     pub(crate) chain: RouteChain<T>,
 }
 
 /// 提取路径模式的静态首段前缀（如 `/api/{*path}` -> `Some("api")`）；
 /// 若首段为参数、通配符或根路径 `/` 则返回 `None`。
-pub(crate) fn extract_static_first_segment(pattern: &str) -> Option<String> {
+pub(crate) fn extract_static_first_segment(pattern: &str) -> Option<Arc<str>> {
     let first = pattern.split('/').find(|s| !s.is_empty())?;
     if first.contains('{') || first.contains('*') {
         None
     } else {
-        Some(first.to_string())
+        Some(Arc::from(first))
     }
 }
 

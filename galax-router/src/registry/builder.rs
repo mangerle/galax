@@ -6,7 +6,7 @@ use matchit::Router as MatchitRouter;
 use galax_model::RouteDefinition;
 
 use crate::RouteRegistryError;
-use crate::route::{CompiledHostPattern, Route};
+use crate::route::{CompiledHostPattern, Route, StringInterner};
 
 use super::RouteEntry;
 use super::fallback::{FallbackEntry, RouteChain};
@@ -19,8 +19,9 @@ use host_bucket::build_host_bucket;
 pub(crate) use host_bucket::{request_lookup_shards, shard_key_for_segments};
 pub(crate) use incremental::{IncrementalReindexParams, apply_incremental_bucket_changes};
 
-pub(crate) type PathEntriesMap<T> = HashMap<String, Vec<Arc<RouteEntry<T>>>>;
-type HostBucketPathsMap<T> = HashMap<String, PathEntriesMap<T>>;
+pub(crate) type PathBuilderMap<T> = HashMap<Arc<str>, Vec<Arc<RouteEntry<T>>>>;
+pub(crate) type PathEntriesMap<T> = HashMap<Arc<str>, RouteChain<T>>;
+type HostBucketPathsMap<T> = HashMap<String, PathBuilderMap<T>>;
 
 /// 单个 Host 桶内部按路径静态前缀切分的分片键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -94,9 +95,9 @@ impl<T> HostBucket<T> {
     }
 }
 
-/// 构建期输出的分桶路由索引集合（不额外保存冗余 `route_targets` 百万级映射）。
+/// 构建期输出的分桶路由索引集合（不额外保存冗余 `route_targets` 百万级映射，并以 `Arc<str>` 复用键）。
 pub(crate) struct BuiltBuckets<T = ()> {
-    pub(crate) entries: HashMap<String, Arc<RouteEntry<T>>>,
+    pub(crate) entries: HashMap<Arc<str>, Arc<RouteEntry<T>>>,
     pub(crate) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) wildcard_buckets: HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) global_bucket: Arc<HostBucket<T>>,
@@ -137,8 +138,8 @@ pub(crate) fn collect_route_bucket_targets(route: &Route) -> BucketTargets {
     }
 }
 
-/// 校验并提取一条路由格式化后的路径模式列表。
-fn extract_formatted_patterns(route: &Route) -> Result<Vec<String>, RouteRegistryError> {
+/// 校验并提取一条路由格式化后的路径模式列表（驻留为 `Arc<str>` 跨树与分片共享）。
+fn extract_formatted_patterns(route: &Route) -> Result<Vec<Arc<str>>, RouteRegistryError> {
     let mut formatted_patterns = Vec::new();
     if let Some(paths) = &route.predicates.path {
         for path_pattern in paths {
@@ -150,49 +151,53 @@ fn extract_formatted_patterns(route: &Route) -> Result<Vec<String>, RouteRegistr
                     path_pattern
                 );
             }
-            formatted_patterns.push(formatted);
+            formatted_patterns.push(Arc::from(formatted));
         }
     }
     if formatted_patterns.is_empty() {
         return Err(RouteRegistryError::MissingPath {
-            route_id: route.id.clone(),
+            route_id: route.id.to_string(),
         });
     }
     Ok(formatted_patterns)
 }
 
-/// 根据路由定义列表与载荷构造回调构建按 Host 与前缀分片的多级路由索引。
-pub(crate) fn build_registry_buckets<T, F>(
-    definitions: Vec<RouteDefinition>,
+/// 基于只读路由定义迭代器与字符串驻留池构建多级路由索引（零中间 `Vec<RouteDefinition>` 克隆）。
+pub(crate) fn build_registry_buckets_from_iter<'a, I, T, F>(
+    definitions: I,
     mut build_payload: F,
 ) -> Result<BuiltBuckets<T>, RouteRegistryError>
 where
+    I: IntoIterator<Item = &'a RouteDefinition>,
     F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
 {
-    let mut entries = HashMap::with_capacity(definitions.len());
-    let mut global_paths: PathEntriesMap<T> = HashMap::new();
+    let iter = definitions.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut entries: HashMap<Arc<str>, Arc<RouteEntry<T>>> = HashMap::with_capacity(lower);
+    let mut global_paths: PathBuilderMap<T> = HashMap::new();
     let mut exact_paths: HostBucketPathsMap<T> = HashMap::new();
     let mut wildcard_paths: HostBucketPathsMap<T> = HashMap::new();
+    let mut pool = StringInterner::default();
 
-    for def in definitions {
-        let route_id = def.id.clone();
-        if entries.contains_key(&route_id) {
-            log::warn!("路由 id [{}] 重复定义,已忽略后出现的定义", route_id);
+    for def in iter {
+        if entries.contains_key(def.id.as_str()) {
+            log::warn!("路由 id [{}] 重复定义,已忽略后出现的定义", def.id);
             continue;
         }
-        let route = Arc::new(Route::from(def));
+        let route = Arc::new(Route::from_def_interned(def, &mut pool));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let targets = collect_route_bucket_targets(&route);
         let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
-            route_id: route.id.clone(),
+            route_id: route.id.to_string(),
             source,
         })?;
+        let route_id = Arc::clone(&route.id);
         let entry = Arc::new(RouteEntry { route, data });
 
         if targets.is_global {
             for pattern in &formatted_patterns {
                 global_paths
-                    .entry(pattern.clone())
+                    .entry(Arc::clone(pattern))
                     .or_default()
                     .push(entry.clone());
             }
@@ -201,7 +206,7 @@ where
                 let bucket_map = exact_paths.entry(host).or_default();
                 for pattern in &formatted_patterns {
                     bucket_map
-                        .entry(pattern.clone())
+                        .entry(Arc::clone(pattern))
                         .or_default()
                         .push(entry.clone());
                 }
@@ -210,7 +215,7 @@ where
                 let bucket_map = wildcard_paths.entry(pat).or_default();
                 for pattern in &formatted_patterns {
                     bucket_map
-                        .entry(pattern.clone())
+                        .entry(Arc::clone(pattern))
                         .or_default()
                         .push(entry.clone());
                 }

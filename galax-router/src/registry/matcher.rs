@@ -88,7 +88,7 @@ where
 
     // 1. 在桶内 matchit 树中进行路径检索并校验断言
     if let Ok(matched) = leaf.router.at(path) {
-        for entry in &matched.value.routes {
+        for entry in matched.value.routes.iter() {
             if entry.route.order >= local_best_order {
                 break;
             }
@@ -129,7 +129,7 @@ where
 
         let any_prefix_possible = entry.paths.iter().any(|(_, first_seg)| match first_seg {
             None => true,
-            Some(seg) => req_first == Some(seg.as_str()),
+            Some(seg) => req_first == Some(seg.as_ref()),
         });
         if !any_prefix_possible {
             continue;
@@ -143,7 +143,7 @@ where
             continue;
         };
 
-        for route_entry in &entry.chain.routes {
+        for route_entry in entry.chain.routes.iter() {
             if route_entry.route.order >= local_best_order {
                 break;
             }

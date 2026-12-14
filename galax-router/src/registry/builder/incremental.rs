@@ -8,7 +8,7 @@ use super::*;
 
 /// 增量路由重建所需的现有索引与变更集合。
 pub(crate) struct IncrementalReindexParams<'a, T> {
-    pub(crate) entries: &'a HashMap<String, Arc<RouteEntry<T>>>,
+    pub(crate) entries: &'a HashMap<Arc<str>, Arc<RouteEntry<T>>>,
     pub(crate) exact_buckets: &'a HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) wildcard_buckets: &'a HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) global_bucket: &'a Arc<HostBucket<T>>,
@@ -18,11 +18,11 @@ pub(crate) struct IncrementalReindexParams<'a, T> {
 
 enum PatternDelta<T> {
     Remove {
-        pattern: String,
-        route_id: String,
+        pattern: Arc<str>,
+        route_id: Arc<str>,
     },
     Insert {
-        pattern: String,
+        pattern: Arc<str>,
         entry: Arc<RouteEntry<T>>,
     },
 }
@@ -65,11 +65,10 @@ where
 
     let mut entries = base_entries.clone();
     let mut removed_entries: Vec<Arc<RouteEntry<T>>> = Vec::with_capacity(removals.len());
-    let mut inserted_entries: Vec<(Arc<RouteEntry<T>>, Vec<String>)> =
-        Vec::with_capacity(upserts.len());
+    let mut inserted_entries = Vec::with_capacity(upserts.len());
 
     for id in removals {
-        if let Some(old_entry) = entries.remove(id) {
+        if let Some(old_entry) = entries.remove(id.as_str()) {
             removed_entries.push(old_entry);
         }
     }
@@ -77,11 +76,11 @@ where
         let route = Arc::new(Route::from(definition));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
-            route_id: route.id.clone(),
+            route_id: route.id.to_string(),
             source,
         })?;
+        let route_id = Arc::clone(&route.id);
         let new_entry = Arc::new(RouteEntry { route, data });
-        let route_id = new_entry.route.id.clone();
         if let Some(old_entry) = entries.insert(route_id, new_entry.clone()) {
             removed_entries.push(old_entry);
         }
@@ -183,8 +182,13 @@ fn apply_host_bucket_deltas<T>(
 
     for (shard_key, ops) in deltas {
         let existing_leaf = base.leaf_by_key(shard_key);
-        let mut paths = existing_leaf
-            .map(|leaf| (*leaf.path_entries).clone())
+        let mut paths: PathBuilderMap<T> = existing_leaf
+            .map(|leaf| {
+                leaf.path_entries
+                    .iter()
+                    .map(|(k, chain)| (Arc::clone(k), chain.routes.to_vec()))
+                    .collect()
+            })
             .unwrap_or_default();
 
         // 先按旧条目移除再追加新条目，避免同路由同路径更新被后删误抹掉
@@ -266,7 +270,7 @@ fn rebuild_host_bucket_map<T>(
     buckets
 }
 
-fn formatted_route_patterns(route: &Route) -> Vec<String> {
+fn formatted_route_patterns(route: &Route) -> Vec<Arc<str>> {
     let mut seen = HashSet::new();
     route
         .predicates
@@ -274,7 +278,7 @@ fn formatted_route_patterns(route: &Route) -> Vec<String> {
         .as_deref()
         .unwrap_or(&[])
         .iter()
-        .map(|pattern| format_matchit_path(pattern))
-        .filter(|pattern| seen.insert(pattern.clone()))
+        .map(|pattern| Arc::<str>::from(format_matchit_path(pattern)))
+        .filter(|pattern| seen.insert(Arc::clone(pattern)))
         .collect()
 }

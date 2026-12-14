@@ -95,7 +95,7 @@ fn test_h2_authority_matches_case_insensitive_host_predicate() {
     });
 
     assert!(matched.is_some(), "HTTP/2 authority 应该成功命中 host 谓词");
-    assert_eq!(matched.unwrap().0.id, "host-test-route");
+    assert_eq!(matched.unwrap().0.id.as_ref(), "host-test-route");
 }
 
 #[tokio::test]

@@ -3,11 +3,10 @@ use std::sync::Arc;
 
 use matchit::Router as MatchitRouter;
 
-use super::super::RouteEntry;
 use super::super::fallback::{
     FallbackEntry, RouteChain, catch_all_bare_prefix, extract_static_first_segment,
 };
-use super::{BucketShardKey, HostBucket, LeafBucket, PathEntriesMap};
+use super::{BucketShardKey, HostBucket, LeafBucket, PathBuilderMap, PathEntriesMap};
 
 const SEG1_SHARDS: u16 = 256;
 const SEG2_SHARDS: u16 = 1024;
@@ -79,46 +78,50 @@ pub(crate) fn request_lookup_shards(path: &str) -> [Option<BucketShardKey>; 3] {
     }
 }
 
-/// 构建单个分片叶子桶 [`LeafBucket<T>`]（独立 `MatchitRouter` 与 `fallbacks`）。
-pub(super) fn build_leaf_bucket<T>(path_to_routes: PathEntriesMap<T>) -> LeafBucket<T> {
+/// 构建单个分片叶子桶 [`LeafBucket<T>`]（将切片路由链冻结为 `Arc<[Arc<RouteEntry<T>>]>` 跨 tree/fallback/索引共享）。
+pub(super) fn build_leaf_bucket<T>(mut path_to_routes: PathBuilderMap<T>) -> LeafBucket<T> {
     let mut router = MatchitRouter::new();
     let mut fallbacks: Vec<FallbackEntry<T>> = Vec::new();
-    let mut sorted_paths: Vec<(&String, &Vec<Arc<RouteEntry<T>>>)> =
-        path_to_routes.iter().collect();
-    sorted_paths.sort_by(|(a, _), (b, _)| {
+    let mut sorted_entries: Vec<_> = path_to_routes.drain().collect();
+    sorted_entries.sort_by(|(a, _), (b, _)| {
         a.ends_with("{*path}")
             .cmp(&b.ends_with("{*path}"))
-            .then_with(|| a.cmp(b))
+            .then_with(|| a.as_ref().cmp(b.as_ref()))
     });
 
+    let mut frozen_paths: PathEntriesMap<T> = HashMap::with_capacity(sorted_entries.len());
     let mut min_order = i32::MAX;
-    for (path, chain_routes) in sorted_paths {
-        let mut chain_routes = chain_routes.clone();
+    for (path, mut chain_routes) in sorted_entries {
         chain_routes.sort_by_key(|e| e.route.order);
         if let Some(first) = chain_routes.first() {
             min_order = min_order.min(first.route.order);
         }
         let chain = RouteChain {
-            routes: chain_routes,
+            routes: Arc::from(chain_routes),
         };
-        match router.insert(path, chain.clone()) {
+        frozen_paths.insert(Arc::clone(&path), chain.clone());
+
+        match router.insert(path.as_ref(), chain.clone()) {
             Ok(()) => {
-                if let Some(bare) = catch_all_bare_prefix(path) {
+                if let Some(bare) = catch_all_bare_prefix(&path) {
                     let candidates = if bare == "/" {
-                        vec![bare.clone()]
+                        vec![bare]
                     } else {
-                        vec![bare.clone(), format!("{bare}/")]
+                        let with_slash = format!("{bare}/");
+                        vec![bare, with_slash]
                     };
                     for bare_path in candidates {
                         if router.insert(&bare_path, chain.clone()).is_err() {
                             let duplicate = fallbacks.iter().any(|f| {
                                 f.paths.len() == 1
-                                    && f.paths.first().is_some_and(|(p, _)| p == path)
+                                    && f.paths
+                                        .first()
+                                        .is_some_and(|(p, _)| p.as_ref() == path.as_ref())
                             });
                             if !duplicate {
-                                let first_seg = extract_static_first_segment(path);
+                                let first_seg = extract_static_first_segment(&path);
                                 fallbacks.push(FallbackEntry {
-                                    paths: vec![(path.clone(), first_seg)],
+                                    paths: vec![(Arc::clone(&path), first_seg)],
                                     chain: chain.clone(),
                                 });
                             }
@@ -131,9 +134,9 @@ pub(super) fn build_leaf_bucket<T>(path_to_routes: PathEntriesMap<T>) -> LeafBuc
                     "路径 [{}] 与已注册路由冲突,转入回退匹配链(order 竞争)",
                     path
                 );
-                let first_seg = extract_static_first_segment(path);
+                let first_seg = extract_static_first_segment(&path);
                 fallbacks.push(FallbackEntry {
-                    paths: vec![(path.clone(), first_seg)],
+                    paths: vec![(path, first_seg)],
                     chain,
                 });
             }
@@ -153,15 +156,15 @@ pub(super) fn build_leaf_bucket<T>(path_to_routes: PathEntriesMap<T>) -> LeafBuc
         router,
         fallbacks,
         min_order,
-        path_entries: Arc::new(path_to_routes),
+        path_entries: Arc::new(frozen_paths),
     }
 }
 
 /// 将单域 `HostBucket` 的全量路径映射按静态前两段切分为多个 `LeafBucket<T>`。
-pub(super) fn build_host_bucket<T>(path_to_routes: PathEntriesMap<T>) -> HostBucket<T> {
-    let mut unprefixed_map: PathEntriesMap<T> = HashMap::new();
-    let mut seg1_maps: HashMap<u16, PathEntriesMap<T>> = HashMap::new();
-    let mut seg2_maps: HashMap<u16, PathEntriesMap<T>> = HashMap::new();
+pub(super) fn build_host_bucket<T>(path_to_routes: PathBuilderMap<T>) -> HostBucket<T> {
+    let mut unprefixed_map: PathBuilderMap<T> = HashMap::new();
+    let mut seg1_maps: HashMap<u16, PathBuilderMap<T>> = HashMap::new();
+    let mut seg2_maps: HashMap<u16, PathBuilderMap<T>> = HashMap::new();
 
     for (path, routes) in path_to_routes {
         match shard_key_for_segments(&path, false) {
