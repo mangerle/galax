@@ -1,7 +1,7 @@
 //! 控制台应用服务层。
 //!
-//! 承载具备跨资源聚合、业务状态校验或凭据脱敏逻辑的应用服务（如服务、发现源、MCP、证书、用户）；
-//! 纯粹的 `VecStore` 原子集合 CRUD 由对应 HTTP handler 直接调用 `vec_store` 处理，避免无意义的薄包装。
+//! 统一承载路由、域名、插件、服务、发现源、MCP、证书与用户的配置读写、业务校验与脱敏逻辑，
+//! HTTP handler 层仅负责请求解析、鉴权上下文与状态码映射。
 
 use std::sync::Arc;
 
@@ -9,14 +9,20 @@ use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_model::DynamicConfig;
 
 mod discovery;
+mod domain;
 mod mcp;
+mod plugin;
+mod route;
 pub(crate) mod security;
 mod service;
 mod tls;
 mod user;
 
 pub(crate) use discovery::{DiscoveryApplication, DiscoverySourceSummary};
+pub(crate) use domain::DomainApplication;
 pub(crate) use mcp::{McpApplication, McpServiceSummary};
+pub(crate) use plugin::PluginApplication;
+pub(crate) use route::RouteApplication;
 pub(crate) use service::{ServiceApplication, ServiceNameItem, ServiceSummary};
 pub(crate) use tls::{CertificateApplication, CertificateSummary};
 pub(crate) use user::UserApplication;

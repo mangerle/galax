@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     middleware::{from_fn, from_fn_with_state},
     response::IntoResponse,
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
 };
 
 use crate::handlers::*;
@@ -71,7 +71,10 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             "/tls-certificates",
             get(get_tls_certificates).post(create_tls_certificate),
         )
-        .route("/tls-certificates/{id}", delete(delete_tls_certificate))
+        .route(
+            "/tls-certificates/{id}",
+            put(update_tls_certificate).delete(delete_tls_certificate),
+        )
         .route(
             "/discovery-sources",
             get(list_discovery_sources).post(create_discovery_source),
@@ -103,7 +106,8 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/global-plugins", get(get_global_plugins))
         .route("/global-plugins/{name}", put(update_global_plugin))
         .route("/domains", get(get_domains).post(create_domain))
-        .route("/domains/{name}", delete(delete_domain))
+        .route("/domains/{name}", put(update_domain).delete(delete_domain))
+        .route("/tls-certificates/names", get(get_tls_certificate_names))
         .route(
             "/mcp/services",
             get(get_mcp_services).post(create_mcp_service),

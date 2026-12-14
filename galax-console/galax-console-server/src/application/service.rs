@@ -6,7 +6,7 @@ use serde::Serialize;
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_core::Gateway;
 use galax_discovery::DiscoveryClient;
-use galax_model::{RuntimeConfig, ServiceConfig, validate_service_entity};
+use galax_model::{RuntimeConfig, ServiceConfig, UpstreamProtocol, validate_service_entity};
 
 use super::load_config_snapshot;
 
@@ -168,6 +168,12 @@ fn build_service_summary(
         .iter()
         .map(|instance| format!("{}:{}", instance.ip, instance.port))
         .collect();
+    let service_config = config.services.get(&service_name);
+    let protocol = match service_config.map(|cfg| cfg.protocol).unwrap_or_default() {
+        UpstreamProtocol::Http => "HTTP",
+        UpstreamProtocol::Http2 => "HTTP/2",
+        UpstreamProtocol::WebSocket => "WebSocket",
+    };
     let instance_summaries = instances
         .iter()
         .map(|instance| ServiceInstanceSummary {
@@ -175,11 +181,10 @@ fn build_service_summary(
             port: instance.port,
             weight: instance.weight,
             healthy: !has_lb || healthy_ids.contains(&instance.instance_id),
-            protocol: "HTTP",
+            protocol,
             metadata: instance.metadata.clone(),
         })
         .collect();
-    let service_config = config.services.get(&service_name);
     ServiceSummary {
         port: instances
             .first()

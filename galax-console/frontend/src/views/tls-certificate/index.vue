@@ -205,11 +205,16 @@ const handleDrawerSubmit = async () => {
   try {
     await formRef.value.validate();
 
-    await certificateApi.save({
+    const payload = {
       id: formState.name,
       cert: formState.cert,
       key: formState.key
-    });
+    };
+    if (drawerState.isEdit) {
+      await certificateApi.update(drawerState.editName, payload);
+    } else {
+      await certificateApi.create(payload);
+    }
 
     message.success(drawerState.isEdit ? '修改证书配置成功' : '证书关联成功');
     closeDrawer();

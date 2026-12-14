@@ -47,6 +47,18 @@ impl CertificateApplication {
         Self { store }
     }
 
+    /// 仅返回已配置证书的 ID 列表（不含 PEM 与私钥），供普通用户在域名管理中安全绑定证书。
+    pub(crate) async fn list_names(&self) -> anyhow::Result<Vec<String>> {
+        let config = load_config_snapshot(&self.store).await?;
+        let mut names: Vec<String> = config
+            .certificates
+            .iter()
+            .map(|certificate| certificate.id.clone())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<CertificateSummary>> {
         let config = load_config_snapshot(&self.store).await?;
         let mut domain_map: HashMap<&str, Vec<String>> =
@@ -114,23 +126,16 @@ impl CertificateApplication {
             .collect())
     }
 
-    pub(crate) async fn save(&self, mut cert: CertificateConfig) -> ConfigStoreResult<()> {
-        // 若提交时私钥留空，记录预校验阶段依赖的旧私钥摘要，并在原子提交时核验未被并发修改，
-        // 消除先读快照再写配置之间的 TOCTOU 竞态。
-        let expected_existing_key = if cert.key.trim().is_empty() {
-            let snapshot = load_config_snapshot(&self.store)
-                .await
-                .map_err(|error| StoreError::from_anyhow("读取已有证书私钥", error))?;
-            let existing_key = resolve_private_key(&snapshot.certificates, &cert.id, &cert.key)?;
-            cert.key = existing_key.clone();
-            Some(existing_key)
-        } else {
-            None
-        };
+    /// 严格新建 TLS 证书（私钥必填，重复 ID 返回 409 Conflict）。
+    pub(crate) async fn create(&self, cert: CertificateConfig) -> ConfigStoreResult<()> {
+        if cert.key.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "私钥不能为空:新建证书必须提供与证书配对的私钥".to_string(),
+            ));
+        }
         validate_certificate_entity(&cert)
             .map_err(|error| StoreError::Validation(error.message().to_string()))?;
 
-        // 将 OpenSSL PEM 解析与公私钥配对校验卸载至阻塞线程池，避免在配置写锁内阻塞 Tokio worker
         let cert_id = cert.id.clone();
         let validated = tokio::task::spawn_blocking(move || verify_certificate_pem(cert))
             .await
@@ -140,31 +145,77 @@ impl CertificateApplication {
 
         self.store
             .modify_all(Box::new(move |config| {
-                if let Some(expected_key) = expected_existing_key.as_deref() {
-                    let current = config
-                        .certificates
-                        .iter()
-                        .find(|item| item.id == validated.id)
-                        .ok_or_else(|| {
-                            StoreError::Conflict(format!(
-                                "证书 [{}] 在保存期间已被删除，请刷新后重试",
-                                validated.id
-                            ))
-                        })?;
-                    if current.key != expected_key {
-                        return Err(StoreError::Conflict(format!(
-                            "证书 [{}] 私钥已被其他操作修改，请刷新后重试",
-                            validated.id
-                        ))
-                        .into());
-                    }
+                if config
+                    .certificates
+                    .iter()
+                    .any(|item| item.id == validated.id)
+                {
+                    return Err(
+                        StoreError::Conflict(format!("证书 ID [{}] 已存在", validated.id)).into(),
+                    );
                 }
-                config.certificates.retain(|item| item.id != validated.id);
                 config.certificates.push(validated);
                 Ok(())
             }))
             .await?;
-        log::info!("成功保存证书 [id={}] 到配置", cert_id);
+        log::info!("成功创建证书 [id={}]", cert_id);
+        Ok(())
+    }
+
+    /// 严格更新已有 TLS 证书（不存在返回 404 NotFound，私钥留空时保留原私钥并校验未并发变更）。
+    pub(crate) async fn update(
+        &self,
+        certificate_id: &str,
+        mut cert: CertificateConfig,
+    ) -> ConfigStoreResult<()> {
+        // 若提交时私钥留空，记录预校验阶段依赖的旧私钥，并在原子提交时核验未被并发修改，
+        // 消除先读快照再写配置之间的 TOCTOU 竞态。
+        let expected_existing_key = if cert.key.trim().is_empty() {
+            let snapshot = load_config_snapshot(&self.store)
+                .await
+                .map_err(|error| StoreError::from_anyhow("读取已有证书私钥", error))?;
+            let existing_key =
+                resolve_private_key(&snapshot.certificates, certificate_id, &cert.key)?;
+            cert.key = existing_key.clone();
+            Some(existing_key)
+        } else {
+            None
+        };
+        validate_certificate_entity(&cert)
+            .map_err(|error| StoreError::Validation(error.message().to_string()))?;
+
+        // 将 OpenSSL PEM 解析与公私钥配对校验卸载至阻塞线程池，避免在配置写锁内阻塞 Tokio worker
+        let cert_id = certificate_id.to_string();
+        let validated = tokio::task::spawn_blocking(move || verify_certificate_pem(cert))
+            .await
+            .map_err(|error| {
+                StoreError::from_anyhow("TLS 证书校验任务 join 失败", error.into())
+            })??;
+
+        let target_id = cert_id.clone();
+        self.store
+            .modify_all(Box::new(move |config| {
+                let existing = config
+                    .certificates
+                    .iter_mut()
+                    .find(|item| item.id == target_id)
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!("未找到要修改的证书: {target_id}"))
+                    })?;
+                if let Some(expected_key) = expected_existing_key.as_deref()
+                    && existing.key != expected_key
+                {
+                    return Err(StoreError::Conflict(format!(
+                        "证书 [{}] 私钥已被其他操作修改，请刷新后重试",
+                        target_id
+                    ))
+                    .into());
+                }
+                *existing = validated;
+                Ok(())
+            }))
+            .await?;
+        log::info!("成功更新证书 [id={}]", cert_id);
         Ok(())
     }
 

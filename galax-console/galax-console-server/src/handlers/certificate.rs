@@ -9,7 +9,19 @@ use crate::application::CertificateSummary;
 use crate::service::AppState;
 use galax_model::CertificateConfig;
 
-/// 获取 TLS 证书列表，私钥不回显。
+/// 获取轻量 TLS 证书 ID 列表（不含 PEM 与私钥，所有已认证用户可读，供域名绑定下拉使用）。
+pub async fn get_tls_certificate_names(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<String>> {
+    let names = state
+        .certificate_app()
+        .list_names()
+        .await
+        .map_err(|e| ApiError::internal("读取 TLS 证书名称列表失败", e))?;
+    ok_json(names)
+}
+
+/// 获取 TLS 证书列表，私钥不回显（仅管理员）。
 pub async fn get_tls_certificates(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Vec<CertificateSummary>> {
@@ -21,12 +33,28 @@ pub async fn get_tls_certificates(
     ok_json(certs)
 }
 
-/// 创建或更新 TLS 证书（直接复用 `galax_model::CertificateConfig`）。
+/// 严格新建 TLS 证书（201 Created，重名返回 409 Conflict）。
 pub async fn create_tls_certificate(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<CertificateConfig>,
+) -> ApiCreated<()> {
+    state.certificate_app().create(payload).await?;
+    created_json(())
+}
+
+/// 严格更新已有 TLS 证书（不存在返回 404 NotFound，私钥留空保留原值）。
+pub async fn update_tls_certificate(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<CertificateConfig>,
 ) -> ApiResult<()> {
-    state.certificate_app().save(payload).await?;
+    if payload.id != id {
+        return Err(ApiError::bad_request(format!(
+            "证书 ID 不可修改:路径 [{}] 与请求体 id [{}] 不一致,改名请删除后重建",
+            id, payload.id
+        )));
+    }
+    state.certificate_app().update(&id, payload).await?;
     ok_json(())
 }
 

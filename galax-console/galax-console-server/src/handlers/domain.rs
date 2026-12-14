@@ -3,48 +3,51 @@ use axum::{
     Json,
     extract::{Path as AxumPath, State},
 };
-use galax_config::StoreError;
-use galax_model::{DomainConfig, validate_domain_entity};
+use galax_model::DomainConfig;
 use std::sync::Arc;
 
-use crate::application::vec_store;
 use crate::service::AppState;
 
 /// 获取域名与 HTTPS 模式配置（直接复用 `galax_model::DomainConfig`）。
 pub async fn get_domains(State(state): State<Arc<AppState>>) -> ApiResult<Vec<DomainConfig>> {
-    let config = state
-        .load_config_cached()
+    let domains = state
+        .domain_app()
+        .list()
         .await
         .map_err(|e| ApiError::internal("读取域名配置失败", e))?;
-    ok_json(config.domains.clone())
+    ok_json(domains)
 }
 
-/// 创建或更新域名配置。
+/// 严格新建域名配置（201 Created，重名返回 409 Conflict）。
 pub async fn create_domain(
     State(state): State<Arc<AppState>>,
-    Json(mut payload): Json<DomainConfig>,
+    Json(payload): Json<DomainConfig>,
+) -> ApiCreated<()> {
+    state.domain_app().create(payload).await?;
+    created_json(())
+}
+
+/// 严格更新已有域名配置（不支持改名，目标不存在返回 404 NotFound）。
+pub async fn update_domain(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+    Json(payload): Json<DomainConfig>,
 ) -> ApiResult<()> {
-    payload.certificate_id = payload
-        .certificate_id
-        .filter(|value| !value.trim().is_empty());
-    validate_domain_entity(&payload)
-        .map_err(|error| StoreError::Validation(error.message().to_string()))?;
-    let domain_name = payload.host.clone();
-    vec_store(&state.config_store, |c| &mut c.domains, |d| &d.host)
-        .upsert(payload)
-        .await?;
-    log::info!("成功保存域名配置 [name={}] 到配置", domain_name);
+    if !payload.host.eq_ignore_ascii_case(&name) {
+        return Err(ApiError::bad_request(format!(
+            "域名不可修改:路径 [{}] 与请求体 host [{}] 不一致,改名请删除后重建",
+            name, payload.host
+        )));
+    }
+    state.domain_app().update(&name, payload).await?;
     ok_json(())
 }
 
-/// 删除域名配置。
+/// 删除域名配置，仍被路由引用时拒绝。
 pub async fn delete_domain(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<()> {
-    vec_store(&state.config_store, |c| &mut c.domains, |d| &d.host)
-        .delete_idempotent(&name)
-        .await?;
-    log::info!("成功删除域名 [name={}]", name);
+    state.domain_app().delete(&name).await?;
     ok_json(())
 }

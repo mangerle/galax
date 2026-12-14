@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::application::{
-    CertificateApplication, DiscoveryApplication, McpApplication, ServiceApplication,
-    UserApplication,
+    CertificateApplication, DiscoveryApplication, DomainApplication, McpApplication,
+    PluginApplication, RouteApplication, ServiceApplication, UserApplication,
 };
 use crate::handlers::common::LoginRateLimiter;
 use crate::models::SystemMetrics;
@@ -75,6 +75,21 @@ impl AppState {
     /// 构造证书配置应用层句柄。
     pub(crate) fn certificate_app(&self) -> CertificateApplication {
         CertificateApplication::new(self.config_store.clone())
+    }
+
+    /// 构造路由配置应用层句柄。
+    pub(crate) fn route_app(&self) -> RouteApplication {
+        RouteApplication::new(self.config_store.clone())
+    }
+
+    /// 构造域名配置应用层句柄。
+    pub(crate) fn domain_app(&self) -> DomainApplication {
+        DomainApplication::new(self.config_store.clone())
+    }
+
+    /// 构造全局插件配置应用层句柄。
+    pub(crate) fn plugin_app(&self) -> PluginApplication {
+        PluginApplication::new(self.config_store.clone())
     }
 
     /// 构造用户管理应用层句柄。

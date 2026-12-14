@@ -68,7 +68,9 @@ export const discoveryApi = {
 /** 域名与证书 API */
 export const domainApi = {
   list: () => request.get<DomainConfig[]>('/domains') as unknown as Promise<DomainConfig[]>,
-  save: (payload: DomainConfig) => request.post('/domains', payload),
+  create: (payload: DomainConfig) => request.post('/domains', payload),
+  update: (host: string, payload: DomainConfig) =>
+    request.put(`/domains/${encodeURIComponent(host)}`, payload),
   remove: (host: string) => request.delete(`/domains/${encodeURIComponent(host)}`),
 };
 
@@ -77,8 +79,12 @@ export const certificateApi = {
     request.get<CertificateSummary[]>('/tls-certificates') as unknown as Promise<
       CertificateSummary[]
     >,
-  save: (payload: { id: string; cert: string; key: string }) =>
+  listNames: () =>
+    request.get<string[]>('/tls-certificates/names') as unknown as Promise<string[]>,
+  create: (payload: { id: string; cert: string; key: string }) =>
     request.post('/tls-certificates', payload),
+  update: (id: string, payload: { id: string; cert: string; key: string }) =>
+    request.put(`/tls-certificates/${encodeURIComponent(id)}`, payload),
   remove: (id: string) => request.delete(`/tls-certificates/${encodeURIComponent(id)}`),
 };
 

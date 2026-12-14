@@ -171,12 +171,12 @@ const fetchDomains = async () => {
   try {
     dataSource.value = (await domainApi.list()) || [];
 
-    // 动态提取已有证书供绑定:证书接口为 admin-only,user 角色访问会 403。
+    // 使用轻量证书名称接口(不含 PEM 与私钥),所有已认证用户均可安全拉取供 HTTPS 绑定
     try {
-      const certs = (await certificateApi.list()) || [];
-      certificateOptions.value = certs.map((c) => ({
-        label: c.id,
-        value: c.id
+      const certNames = (await certificateApi.listNames()) || [];
+      certificateOptions.value = certNames.map((id) => ({
+        label: id,
+        value: id
       }));
     } catch {
       certificateOptions.value = [];
@@ -240,11 +240,16 @@ const handleDrawerSubmit = async () => {
           ? 'force'
           : 'on';
 
-    await domainApi.save({
+    const payload: DomainConfig = {
       host: formState.name,
       https_mode: httpsMode,
       certificate_id: httpsMode === 'off' ? null : formState.certIdentifier || null
-    });
+    };
+    if (drawerState.isEdit) {
+      await domainApi.update(drawerState.editName, payload);
+    } else {
+      await domainApi.create(payload);
+    }
 
     message.success(drawerState.isEdit ? '更新域名配置成功' : '创建域名成功');
     closeDrawer();
