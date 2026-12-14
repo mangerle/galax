@@ -282,7 +282,7 @@ const gatewayUrl = computed(() => {
   const user = useUserStore().currentUser;
   const proto = user.gatewayProtocol || 'http';
   const port = user.gatewayPort || 8000;
-  const rawPath = mcpConfig.value?.endpoint_path || mcpConfig.value?.base_path || `/mcp-servers/${id}`;
+  const rawPath = mcpConfig.value?.endpointPath || mcpConfig.value?.base_path || `/mcp-servers/${id}`;
   const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
   return `${proto}://${hostname}:${port}${normalizedPath}`;
 });

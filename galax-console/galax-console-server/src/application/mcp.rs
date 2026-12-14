@@ -10,6 +10,7 @@ use super::{load_config_snapshot, vec_store};
 
 /// MCP 服务展示数据（通过 `#[serde(flatten)]` 复用领域模型字段，消除重复定义）。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct McpServiceSummary {
     #[serde(flatten)]
     pub(crate) config: McpServiceConfig,

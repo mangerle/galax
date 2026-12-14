@@ -22,7 +22,7 @@ export interface PluginConfigPayload {
 /** 轻量服务名称条目 */
 export interface ServiceNameItem {
   name: string;
-  service_type: string;
+  serviceType: string;
 }
 
 /** 服务实例展示数据 */
@@ -51,7 +51,7 @@ export interface ServiceSummary {
   name: string;
   port: number;
   namespace: string;
-  service_type: string;
+  serviceType: string;
   endpoints: string[];
   instances: ServiceInstanceSummary[];
   lb_policy?: string;
@@ -94,8 +94,8 @@ export interface CertificateSummary {
   id: string;
   cert: string;
   domains: string[];
-  validity_start: string;
-  validity_end: string;
+  validityStart: string;
+  validityEnd: string;
 }
 
 /** OpenAPI 来源 */
@@ -110,16 +110,16 @@ export interface McpServiceSummary {
   enabled: boolean;
   description?: string | null;
   base_path?: string | null;
-  endpoint_path: string;
+  endpointPath: string;
   openapi: {
     source: OpenapiLocation;
     include?: string[];
     exclude?: string[];
   };
   upstream?: string | null;
-  tool_count: number;
+  toolCount: number;
   healthy: boolean;
-  error_msg?: string | null;
+  errorMsg?: string | null;
 }
 
 /** 用户列表项 */

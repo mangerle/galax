@@ -14,6 +14,7 @@ pub(crate) const SECRET_MASK: &str = "******";
 
 /// 服务发现源展示数据。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct DiscoverySourceSummary {
     pub(crate) id: String,
     #[serde(rename = "type")]

@@ -121,8 +121,8 @@ const dataSource = ref<CertificateRow[]>([]);
 const columns = [
   { title: '证书名称', dataIndex: 'id', key: 'id', width: 180 },
   { title: '关联域名', dataIndex: 'domains', key: 'domains' },
-  { title: '有效期开始', dataIndex: 'validity_start', key: 'validity_start', width: 180 },
-  { title: '有效期结束', dataIndex: 'validity_end', key: 'validity_end', width: 180 },
+  { title: '有效期开始', dataIndex: 'validityStart', key: 'validityStart', width: 180 },
+  { title: '有效期结束', dataIndex: 'validityEnd', key: 'validityEnd', width: 180 },
   { title: '操作', key: 'action', width: 120 }
 ];
 
@@ -158,8 +158,8 @@ const fetchCerts = async () => {
     dataSource.value = res.map((c) => ({
       ...c,
       domains: Array.isArray(c.domains) ? c.domains.join(', ') : String(c.domains || ''),
-      validity_start: c.validity_start || '',
-      validity_end: c.validity_end || ''
+      validityStart: c.validityStart || '',
+      validityEnd: c.validityEnd || ''
     }));
   } catch (error) {
     message.error(getErrorMessage(error, '加载证书列表失败'));

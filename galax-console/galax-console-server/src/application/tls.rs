@@ -19,8 +19,9 @@ fn cert_validity_cache() -> &'static Mutex<HashMap<String, (String, String)>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 证书展示数据（不含私钥，统一采用 snake_case 字段命名）。
+/// 证书展示数据（不含私钥，统一采用 camelCase 字段命名）。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct CertificateSummary {
     pub(crate) id: String,
     pub(crate) cert: String,

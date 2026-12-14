@@ -75,9 +75,9 @@
 
       <!-- 服务类型 Tag 渲染与操作列 (与路由配置列表保持一致) -->
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'service_type'">
-          <a-tag :color="record.service_type === 'Nacos' ? 'blue' : record.service_type === 'Dns' ? 'purple' : record.service_type === 'Eureka' ? 'green' : 'orange'">
-            {{ record.service_type || 'Static' }}
+        <template v-if="column.key === 'serviceType'">
+          <a-tag :color="record.serviceType === 'Nacos' ? 'blue' : record.serviceType === 'Dns' ? 'purple' : record.serviceType === 'Eureka' ? 'green' : 'orange'">
+            {{ record.serviceType || 'Static' }}
           </a-tag>
         </template>
         <template v-else-if="column.key === 'lb_policy'">
@@ -282,8 +282,8 @@ const columns = [
   },
   {
     title: '服务类型',
-    dataIndex: 'service_type',
-    key: 'service_type',
+    dataIndex: 'serviceType',
+    key: 'serviceType',
     width: 150,
   },
   {
@@ -406,7 +406,7 @@ const handleSearch = () => {
     list = list.filter((svc) => svc.name.toLowerCase().includes(filterState.name.toLowerCase()));
   }
   if (filterState.type) {
-    list = list.filter((svc) => svc.service_type === filterState.type);
+    list = list.filter((svc) => svc.serviceType === filterState.type);
   }
   filteredDataSource.value = list;
 };
@@ -423,7 +423,7 @@ const showEditDrawer = (record: any) => {
   drawerState.editName = record.name;
   
   formState.name = record.name;
-  formState.type = record.service_type || 'Static';
+  formState.type = record.serviceType || 'Static';
   formState.port = record.port || 80;
   formState.lbPolicy = record.lb_policy || 'round_robin';
   formState.protocol = record.protocol || 'http';

@@ -12,6 +12,7 @@ use super::load_config_snapshot;
 
 /// 轻量服务名称条目（供路由与 MCP 表单下拉选择使用，不触发全量实例探测）。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceNameItem {
     pub(crate) name: String,
     pub(crate) service_type: String,
@@ -19,6 +20,7 @@ pub(crate) struct ServiceNameItem {
 
 /// 服务实例展示数据。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceInstanceSummary {
     pub(crate) ip: String,
     pub(crate) port: u16,
@@ -30,6 +32,7 @@ pub(crate) struct ServiceInstanceSummary {
 
 /// 服务聚合展示数据（通过 `#[serde(flatten)]` 直接复用 `galax_model::ServiceConfig`）。
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceSummary {
     pub(crate) name: String,
     pub(crate) port: u16,
