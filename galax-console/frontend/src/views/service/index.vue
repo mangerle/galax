@@ -254,7 +254,7 @@
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { RedoOutlined } from '@ant-design/icons-vue';
-import request from '../../utils/request';
+import request, { getErrorMessage } from '../../utils/request';
 
 const loading = ref(false);
 const rawDataSource = ref<any[]>([]);
@@ -517,9 +517,8 @@ const handleDrawerSubmit = async () => {
     
     closeDrawer();
     fetchServices();
-  } catch (err) {
-    console.error(err);
-    message.error('修改服务配置失败');
+  } catch (err: unknown) {
+    message.error(getErrorMessage(err, '修改服务配置失败'));
   }
 };
 

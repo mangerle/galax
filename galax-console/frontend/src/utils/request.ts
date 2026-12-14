@@ -29,7 +29,7 @@ request.interceptors.response.use(
     const { status, data } = response;
     const statusCategory = Math.floor(status / 100);
     if (statusCategory === 2) {
-      if (data && data.data) {
+      if (data && typeof data === 'object' && 'data' in data) {
         return Promise.resolve(data.data);
       }
       return Promise.resolve(data);
@@ -38,7 +38,10 @@ request.interceptors.response.use(
   },
   (error) => {
     if (error.response) {
-      const { status } = error.response;
+      const { status, data } = error.response;
+      if (data && typeof data === 'object' && typeof data.message === 'string' && data.message) {
+        error.message = data.message;
+      }
       if (status === 401) {
         localStorage.removeItem('token');
         // 登录页的 401 是密码错误,不跳转,让 error 传递给调用方显示提示
@@ -53,5 +56,20 @@ request.interceptors.response.use(
     return Promise.reject(error);
   }
 );
+
+/// 从 Axios 或标准 Error 中提取可读的后端错误描述。
+export function getErrorMessage(error: unknown, fallback = '操作失败'): string {
+  if (error && typeof error === 'object') {
+    const errObj = error as { response?: { data?: { message?: string } }; message?: string };
+    const backendMsg = errObj.response?.data?.message;
+    if (typeof backendMsg === 'string' && backendMsg.trim()) {
+      return backendMsg;
+    }
+    if (typeof errObj.message === 'string' && errObj.message.trim()) {
+      return errObj.message;
+    }
+  }
+  return fallback;
+}
 
 export default request;
