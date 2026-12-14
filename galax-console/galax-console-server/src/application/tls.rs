@@ -301,3 +301,122 @@ fn ensure_key_pair(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use galax_config::FileConfigStore;
+    use galax_model::{DomainConfig, HttpsMode};
+    use openssl::asn1::Asn1Time;
+    use openssl::hash::MessageDigest;
+    use openssl::rsa::Rsa;
+    use openssl::x509::{X509Builder, X509NameBuilder};
+    use tempfile::{TempDir, tempdir};
+
+    use super::*;
+
+    fn generate_self_signed_pem() -> (String, String) {
+        let rsa = Rsa::generate(2048).expect("应能生成 RSA 密钥");
+        let pkey = PKey::from_rsa(rsa).expect("应能包装 PKey");
+        let mut name_builder = X509NameBuilder::new().expect("应能构造 X509NameBuilder");
+        name_builder
+            .append_entry_by_text("CN", "test.galax.local")
+            .expect("应能写入 CN");
+        let name = name_builder.build();
+        let mut builder = X509Builder::new().expect("应能构造 X509Builder");
+        builder.set_version(2).expect("应能设置版本");
+        builder.set_subject_name(&name).expect("应能设置 subject");
+        builder.set_issuer_name(&name).expect("应能设置 issuer");
+        builder.set_pubkey(&pkey).expect("应能设置公钥");
+        let not_before = Asn1Time::days_from_now(0).expect("应能设置起始时间");
+        let not_after = Asn1Time::days_from_now(30).expect("应能设置截止时间");
+        builder
+            .set_not_before(&not_before)
+            .expect("应能写入起始时间");
+        builder.set_not_after(&not_after).expect("应能写入截止时间");
+        builder
+            .sign(&pkey, MessageDigest::sha256())
+            .expect("应能自签名证书");
+        let cert_pem = String::from_utf8(builder.build().to_pem().expect("应能导出证书 PEM"))
+            .expect("证书 PEM 应为 UTF-8");
+        let key_pem = String::from_utf8(pkey.private_key_to_pem_pkcs8().expect("应能导出私钥 PEM"))
+            .expect("私钥 PEM 应为 UTF-8");
+        (cert_pem, key_pem)
+    }
+
+    fn test_cert_app() -> (TempDir, Arc<dyn ConfigStore>, CertificateApplication) {
+        let dir = tempdir().expect("临时目录应创建成功");
+        let path = dir.path().join("gateway-dynamic.yaml");
+        fs::write(&path, "{}\n").expect("测试配置应写入成功");
+        let store: Arc<dyn ConfigStore> =
+            Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+        let app = CertificateApplication::new(store.clone());
+        (dir, store, app)
+    }
+
+    #[tokio::test]
+    async fn certificate_crud_enforces_strict_create_update_and_reference_guard() {
+        let (_dir, store, app) = test_cert_app();
+        let (cert_pem, key_pem) = generate_self_signed_pem();
+
+        // 1. 新建缺少私钥拒绝
+        let missing_key = CertificateConfig {
+            id: "cert-a".to_string(),
+            cert: cert_pem.clone(),
+            key: String::new(),
+        };
+        assert!(matches!(
+            app.create(missing_key).await,
+            Err(StoreError::Validation(_))
+        ));
+
+        // 2. 严格创建成功，重名返回 409 Conflict
+        let valid = CertificateConfig {
+            id: "cert-a".to_string(),
+            cert: cert_pem.clone(),
+            key: key_pem,
+        };
+        app.create(valid.clone()).await.expect("新建证书应成功");
+        assert!(matches!(
+            app.create(valid).await,
+            Err(StoreError::Conflict(_))
+        ));
+
+        // 3. 轻量名称列表与完整列表均可读取且有效期已解析
+        assert_eq!(
+            app.list_names().await.expect("读取证书名列表应成功"),
+            vec!["cert-a".to_string()]
+        );
+        let summaries = app.list().await.expect("读取证书列表应成功");
+        assert_eq!(summaries.len(), 1);
+        assert!(!summaries[0].validity_end.is_empty());
+
+        // 4. 更新时私钥留空应保留原私钥并校验通过
+        let keep_key = CertificateConfig {
+            id: "cert-a".to_string(),
+            cert: cert_pem,
+            key: String::new(),
+        };
+        app.update("cert-a", keep_key)
+            .await
+            .expect("留空私钥更新证书应成功");
+
+        // 5. 被域名引用时禁止删除
+        store
+            .modify_all(Box::new(|cfg| {
+                cfg.domains.push(DomainConfig {
+                    host: "tls.example.com".to_string(),
+                    https_mode: HttpsMode::On,
+                    certificate_id: Some("cert-a".to_string()),
+                });
+                Ok(())
+            }))
+            .await
+            .expect("预置绑定域名应成功");
+        assert!(matches!(
+            app.delete("cert-a").await,
+            Err(StoreError::Conflict(_))
+        ));
+    }
+}

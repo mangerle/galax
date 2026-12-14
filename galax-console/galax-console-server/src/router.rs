@@ -140,3 +140,265 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
     // 点击劫持防护对主要攻击面失效。
     setup_frontend_routing(app).layer(from_fn(security_headers))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use galax_config::{ConfigStore, FileConfigStore};
+    use galax_core::Gateway;
+    use galax_lb::LoadBalancerRegistry;
+    use galax_model::{RuntimeConfig, TimeoutConfig};
+    use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
+    use parking_lot::Mutex;
+    use tempfile::{TempDir, tempdir};
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::handlers::common::LoginRateLimiter;
+    use crate::service::{ConsoleMetrics, PortInfo, SystemInfo};
+
+    async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<()>) {
+        let dir = tempdir().expect("临时目录应创建成功");
+        let path = dir.path().join("gateway-dynamic.yaml");
+        fs::write(&path, "{}\n").expect("测试配置应写入成功");
+        let config_store: Arc<dyn ConfigStore> =
+            Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+        let lb_registry = Arc::new(LoadBalancerRegistry::new(std::collections::HashMap::new()));
+        let runtime = Arc::new(
+            Gateway::new(
+                lb_registry,
+                RuntimeConfig::default(),
+                TimeoutConfig::default(),
+                None,
+            )
+            .expect("测试网关实例应创建成功"),
+        );
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let mut jwt_validation = Validation::new(Algorithm::HS256);
+        jwt_validation.validate_nbf = true;
+        jwt_validation.set_required_spec_claims(&["exp", "sub"]);
+        let system_info = SystemInfo {
+            version: "0.7.0-test".to_string(),
+            build_profile: "debug".to_string(),
+            started_at_ms: 0,
+            http: PortInfo {
+                enabled: true,
+                port: 8080,
+            },
+            tls: PortInfo {
+                enabled: false,
+                port: 8443,
+            },
+            observability: PortInfo {
+                enabled: false,
+                port: 9090,
+            },
+            console_port: 0,
+            pingora_threads: Some(2),
+            connect_timeout_secs: None,
+            read_timeout_secs: None,
+            write_timeout_secs: None,
+            idle_timeout_secs: None,
+            tcp_keepalive_idle_secs: None,
+            tcp_keepalive_interval_secs: None,
+            tcp_keepalive_count: None,
+            dynamic_route: false,
+            dynamic_config_type: "File".to_string(),
+            dynamic_config_detail: "test.yaml".to_string(),
+            discovery_types: vec![],
+            log_level: "info".to_string(),
+            log_format: "compact".to_string(),
+        };
+        let state = Arc::new(AppState {
+            config_store,
+            system_info: Arc::new(system_info),
+            runtime,
+            metrics: Arc::new(ConsoleMetrics::try_new().expect("测试指标应创建成功")),
+            jwt_encoding_key: EncodingKey::from_secret(secret).expect("编码密钥应创建成功"),
+            jwt_decoding_key: DecodingKey::from_secret(secret).expect("解码密钥应创建成功"),
+            jwt_validation,
+            login_limiter: LoginRateLimiter::new(),
+            setup_semaphore: Arc::new(Semaphore::new(1)),
+            metrics_cache: Mutex::new(None),
+        });
+        let app = build_app_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("测试端口应绑定成功");
+        let addr = listener.local_addr().expect("应能读取本地监听地址");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        (dir, addr, handle)
+    }
+
+    #[tokio::test]
+    async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
+        let (_dir, addr, server_handle) = spawn_test_console().await;
+        let base = format!("http://{addr}/api");
+        let client = reqwest::Client::new();
+
+        // 1. 公开接口状态与安全响应头校验
+        let status_resp = client
+            .get(format!("{base}/setup/status"))
+            .send()
+            .await
+            .expect("setup/status 请求应成功");
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        assert_eq!(
+            status_resp
+                .headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            status_resp
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let body: serde_json::Value = status_resp.json().await.expect("JSON 解析应成功");
+        assert_eq!(body["data"]["initialized"], false);
+
+        // 2. 首次初始化管理员并获取 admin JWT
+        let init_resp = client
+            .post(format!("{base}/setup/init"))
+            .json(&serde_json::json!({
+                "username": "admin",
+                "password": "AdminPassword123"
+            }))
+            .send()
+            .await
+            .expect("setup/init 请求应成功");
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let init_json: serde_json::Value = init_resp.json().await.expect("初始化响应应为 JSON");
+        let admin_token = init_json["data"]["token"]
+            .as_str()
+            .expect("初始化应签发 token")
+            .to_string();
+
+        // 3. 管理员创建普通用户并登录获取 user JWT
+        let create_user_resp = client
+            .post(format!("{base}/users"))
+            .bearer_auth(&admin_token)
+            .json(&serde_json::json!({
+                "username": "alice",
+                "password": "UserPassword123",
+                "role": "user"
+            }))
+            .send()
+            .await
+            .expect("创建普通用户请求应成功");
+        assert_eq!(create_user_resp.status(), StatusCode::CREATED);
+
+        let login_resp = client
+            .post(format!("{base}/session/login"))
+            .json(&serde_json::json!({
+                "username": "alice",
+                "password": "UserPassword123",
+                "remember": false
+            }))
+            .send()
+            .await
+            .expect("普通用户登录请求应成功");
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let login_json: serde_json::Value = login_resp.json().await.expect("登录响应应为 JSON");
+        let user_token = login_json["data"]["token"]
+            .as_str()
+            .expect("登录应签发 token")
+            .to_string();
+
+        // 4. RBAC 边界：普通用户被拒绝访问 /users 与 /tls-certificates，但可安全访问轻量 /tls-certificates/names
+        assert_eq!(
+            client
+                .get(format!("{base}/users"))
+                .bearer_auth(&user_token)
+                .send()
+                .await
+                .expect("请求应完成")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/tls-certificates"))
+                .bearer_auth(&user_token)
+                .send()
+                .await
+                .expect("请求应完成")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/tls-certificates/names"))
+                .bearer_auth(&user_token)
+                .send()
+                .await
+                .expect("请求应完成")
+                .status(),
+            StatusCode::OK
+        );
+
+        // 5. 严格 REST 语义：域名创建 201、重复 409、更新 200
+        let domain_payload = serde_json::json!({
+            "host": "app.example.com",
+            "https_mode": "off",
+            "certificate_id": null
+        });
+        assert_eq!(
+            client
+                .post(format!("{base}/domains"))
+                .bearer_auth(&user_token)
+                .json(&domain_payload)
+                .send()
+                .await
+                .expect("创建域名请求应完成")
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/domains"))
+                .bearer_auth(&user_token)
+                .json(&domain_payload)
+                .send()
+                .await
+                .expect("重复创建域名请求应完成")
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            client
+                .put(format!("{base}/domains/app.example.com"))
+                .bearer_auth(&user_token)
+                .json(&domain_payload)
+                .send()
+                .await
+                .expect("更新域名请求应完成")
+                .status(),
+            StatusCode::OK
+        );
+
+        // 6. 未匹配 /api/** 返回 404 JSON
+        let not_found_resp = client
+            .get(format!("{base}/does-not-exist"))
+            .send()
+            .await
+            .expect("404 请求应完成");
+        assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+        let nf_json: serde_json::Value = not_found_resp.json().await.expect("404 应返回 JSON");
+        assert_eq!(nf_json["code"], 404);
+
+        server_handle.abort();
+    }
+}
