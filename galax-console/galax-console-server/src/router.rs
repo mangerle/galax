@@ -152,13 +152,10 @@ mod tests {
     use galax_lb::LoadBalancerRegistry;
     use galax_model::{RuntimeConfig, TimeoutConfig};
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
-    use parking_lot::Mutex;
     use tempfile::{TempDir, tempdir};
-    use tokio::sync::Semaphore;
 
     use super::*;
-    use crate::handlers::common::LoginRateLimiter;
-    use crate::service::{ConsoleMetrics, PortInfo, SystemInfo};
+    use crate::service::{AppStateInit, ConsoleMetrics, PortInfo, SystemInfo};
 
     async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<()>) {
         let dir = tempdir().expect("临时目录应创建成功");
@@ -212,7 +209,7 @@ mod tests {
             log_level: "info".to_string(),
             log_format: "compact".to_string(),
         };
-        let state = Arc::new(AppState {
+        let state = Arc::new(AppState::new(AppStateInit {
             config_store,
             system_info: Arc::new(system_info),
             runtime,
@@ -220,10 +217,7 @@ mod tests {
             jwt_encoding_key: EncodingKey::from_secret(secret).expect("编码密钥应创建成功"),
             jwt_decoding_key: DecodingKey::from_secret(secret).expect("解码密钥应创建成功"),
             jwt_validation,
-            login_limiter: LoginRateLimiter::new(),
-            setup_semaphore: Arc::new(Semaphore::new(1)),
-            metrics_cache: Mutex::new(None),
-        });
+        }));
         let app = build_app_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

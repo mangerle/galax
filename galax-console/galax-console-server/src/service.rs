@@ -45,9 +45,61 @@ pub struct AppState {
     pub(crate) setup_semaphore: Arc<Semaphore>,
     /// 监控指标短时快照缓存(1 秒级 TTL，避免多客户端高频轮询放大 `/proc/self/fd` 采集开销)
     pub(crate) metrics_cache: Mutex<Option<(Instant, Arc<SystemMetrics>)>>,
+    service_app: ServiceApplication,
+    discovery_app: DiscoveryApplication,
+    mcp_app: McpApplication,
+    certificate_app: CertificateApplication,
+    route_app: RouteApplication,
+    domain_app: DomainApplication,
+    plugin_app: PluginApplication,
+    user_app: UserApplication,
+}
+
+/// 构造 [`AppState`] 所需参数集合。
+pub(crate) struct AppStateInit {
+    pub(crate) config_store: Arc<dyn ConfigStore>,
+    pub(crate) system_info: Arc<SystemInfo>,
+    pub(crate) runtime: Arc<Gateway>,
+    pub(crate) metrics: Arc<ConsoleMetrics>,
+    pub(crate) jwt_encoding_key: EncodingKey,
+    pub(crate) jwt_decoding_key: DecodingKey,
+    pub(crate) jwt_validation: Validation,
 }
 
 impl AppState {
+    /// 启动期一次性初始化全局状态与全部应用服务实例，避免每个 HTTP 请求重复 clone Arc 构造句柄。
+    pub(crate) fn new(init: AppStateInit) -> Self {
+        let service_app = ServiceApplication::new(init.runtime.clone(), init.config_store.clone());
+        let discovery_app =
+            DiscoveryApplication::new(init.runtime.clone(), init.config_store.clone());
+        let mcp_app = McpApplication::new(init.runtime.clone(), init.config_store.clone());
+        let certificate_app = CertificateApplication::new(init.config_store.clone());
+        let route_app = RouteApplication::new(init.config_store.clone());
+        let domain_app = DomainApplication::new(init.config_store.clone());
+        let plugin_app = PluginApplication::new(init.config_store.clone());
+        let user_app = UserApplication::new(init.config_store.clone());
+        Self {
+            config_store: init.config_store,
+            system_info: init.system_info,
+            runtime: init.runtime,
+            metrics: init.metrics,
+            jwt_encoding_key: init.jwt_encoding_key,
+            jwt_decoding_key: init.jwt_decoding_key,
+            jwt_validation: init.jwt_validation,
+            login_limiter: LoginRateLimiter::new(),
+            setup_semaphore: Arc::new(Semaphore::new(1)),
+            metrics_cache: Mutex::new(None),
+            service_app,
+            discovery_app,
+            mcp_app,
+            certificate_app,
+            route_app,
+            domain_app,
+            plugin_app,
+            user_app,
+        }
+    }
+
     /// 读取配置仓库装饰器维护的权威共享快照。
     ///
     /// 自定义测试仓库未提供快照能力时才退化为一次后端加载。
@@ -57,44 +109,44 @@ impl AppState {
         crate::application::load_config_snapshot(&self.config_store).await
     }
 
-    /// 构造服务视图应用层句柄。
-    pub(crate) fn service_app(&self) -> ServiceApplication {
-        ServiceApplication::new(self.runtime.clone(), self.config_store.clone())
+    /// 借用服务视图应用层实例。
+    pub(crate) fn service_app(&self) -> &ServiceApplication {
+        &self.service_app
     }
 
-    /// 构造服务发现源应用层句柄。
-    pub(crate) fn discovery_app(&self) -> DiscoveryApplication {
-        DiscoveryApplication::new(self.runtime.clone(), self.config_store.clone())
+    /// 借用服务发现源应用层实例。
+    pub(crate) fn discovery_app(&self) -> &DiscoveryApplication {
+        &self.discovery_app
     }
 
-    /// 构造 MCP 服务配置应用层句柄。
-    pub(crate) fn mcp_app(&self) -> McpApplication {
-        McpApplication::new(self.runtime.clone(), self.config_store.clone())
+    /// 借用 MCP 服务配置应用层实例。
+    pub(crate) fn mcp_app(&self) -> &McpApplication {
+        &self.mcp_app
     }
 
-    /// 构造证书配置应用层句柄。
-    pub(crate) fn certificate_app(&self) -> CertificateApplication {
-        CertificateApplication::new(self.config_store.clone())
+    /// 借用证书配置应用层实例。
+    pub(crate) fn certificate_app(&self) -> &CertificateApplication {
+        &self.certificate_app
     }
 
-    /// 构造路由配置应用层句柄。
-    pub(crate) fn route_app(&self) -> RouteApplication {
-        RouteApplication::new(self.config_store.clone())
+    /// 借用路由配置应用层实例。
+    pub(crate) fn route_app(&self) -> &RouteApplication {
+        &self.route_app
     }
 
-    /// 构造域名配置应用层句柄。
-    pub(crate) fn domain_app(&self) -> DomainApplication {
-        DomainApplication::new(self.config_store.clone())
+    /// 借用域名配置应用层实例。
+    pub(crate) fn domain_app(&self) -> &DomainApplication {
+        &self.domain_app
     }
 
-    /// 构造全局插件配置应用层句柄。
-    pub(crate) fn plugin_app(&self) -> PluginApplication {
-        PluginApplication::new(self.config_store.clone())
+    /// 借用全局插件配置应用层实例。
+    pub(crate) fn plugin_app(&self) -> &PluginApplication {
+        &self.plugin_app
     }
 
-    /// 构造用户管理应用层句柄。
-    pub(crate) fn user_app(&self) -> UserApplication {
-        UserApplication::new(self.config_store.clone())
+    /// 借用用户管理应用层实例。
+    pub(crate) fn user_app(&self) -> &UserApplication {
+        &self.user_app
     }
 }
 
@@ -159,7 +211,7 @@ async fn start_console_server(
         ConsoleMetrics::try_new().map_err(|error| format!("注册控制台指标失败: {error}"))?,
     );
 
-    let state = Arc::new(AppState {
+    let state = Arc::new(AppState::new(AppStateInit {
         config_store,
         system_info: Arc::new(system_info),
         runtime,
@@ -167,10 +219,7 @@ async fn start_console_server(
         jwt_encoding_key,
         jwt_decoding_key,
         jwt_validation,
-        login_limiter: LoginRateLimiter::new(),
-        setup_semaphore: Arc::new(Semaphore::new(1)),
-        metrics_cache: Mutex::new(None),
-    });
+    }));
 
     let app = build_app_router(state);
 
