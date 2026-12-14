@@ -148,202 +148,25 @@
 
     <!-- 第三区：实时趋势曲线 (两个独立折线图左右并排) -->
     <a-row :gutter="[16, 16]" class="trend-row">
-      <!-- 左：流量监控折线图 (QPS + WS) -->
       <a-col :xs="24" :lg="12">
-        <a-card title="实时吞吐量与连接趋势" :bordered="false" class="trend-card" style="position: relative;">
-          <template #extra>
-            <div class="trend-legend">
-              <span class="legend-item"><span class="legend-dot dot-blue"></span>实时吞吐量 (QPS)</span>
-              <span class="legend-item"><span class="legend-dot dot-purple"></span>WS连接</span>
-            </div>
-          </template>
-          
-          <div class="trend-container">
-            <div v-if="historyData.length < 2" class="chart-loading">
-              <a-spin tip="正在收集流量监控指标..." />
-            </div>
-            
-            <template v-else>
-              <!-- 浮动 Tooltip 提示框 -->
-              <div
-                v-if="trafficHoveredIndex !== null && historyData[trafficHoveredIndex]"
-                class="chart-tooltip"
-                :style="{ left: getTooltipPercentX(trafficHoveredIndex) }"
-              >
-                <div class="tooltip-time">{{ historyData[trafficHoveredIndex].time }}</div>
-                <div class="tooltip-row text-blue">
-                  <span>实时吞吐量:</span> <strong>{{ historyData[trafficHoveredIndex].qps.toFixed(1) }} req/s</strong>
-                </div>
-                <div class="tooltip-row text-purple">
-                  <span>WS连接:</span> <strong>{{ historyData[trafficHoveredIndex].wsActiveConnections }}</strong>
-                </div>
-              </div>
-
-              <svg viewBox="0 0 1000 180" class="trend-svg" preserveAspectRatio="none">
-                <defs>
-                  <linearGradient id="blueGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#1890ff" stop-opacity="0.35" />
-                    <stop offset="100%" stop-color="#1890ff" stop-opacity="0.00" />
-                  </linearGradient>
-                  <linearGradient id="purpleGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#722ed1" stop-opacity="0.35" />
-                    <stop offset="100%" stop-color="#722ed1" stop-opacity="0.00" />
-                  </linearGradient>
-                </defs>
-                <line x1="10" y1="10" x2="990" y2="10" stroke="#f0f0f0" stroke-width="1" />
-                <line x1="10" y1="50" x2="990" y2="50" stroke="#f0f0f0" stroke-width="1" />
-                <line x1="10" y1="90" x2="990" y2="90" stroke="#f0f0f0" stroke-width="1" />
-                <line x1="10" y1="130" x2="990" y2="130" stroke="#f0f0f0" stroke-width="1" />
-                <line x1="10" y1="170" x2="990" y2="170" stroke="#f5f5f5" stroke-width="1.5" />
-
-                <path :d="qpsPath.area" fill="url(#blueGrad)" />
-                <path :d="qpsPath.line" fill="none" stroke="#1890ff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
-
-                <path :d="wsConnectionsPath.area" fill="url(#purpleGrad)" />
-                <path :d="wsConnectionsPath.line" fill="none" stroke="#722ed1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
-
-                <!-- 垂直虚线 -->
-                <line
-                  v-if="trafficHoveredIndex !== null && historyData[trafficHoveredIndex]"
-                  :x1="getX(trafficHoveredIndex)"
-                  y1="10"
-                  :x2="getX(trafficHoveredIndex)"
-                  y2="170"
-                  stroke="#d9d9d9"
-                  stroke-dasharray="3,3"
-                  stroke-width="1"
-                />
-
-                <!-- 焦点圆圈 -->
-                <g v-if="trafficHoveredIndex !== null && historyData[trafficHoveredIndex]">
-                  <circle :cx="getX(trafficHoveredIndex)" :cy="getY(trafficHoveredIndex, 'qps')" r="5" fill="#1890ff" stroke="#ffffff" stroke-width="2" />
-                  <circle :cx="getX(trafficHoveredIndex)" :cy="getY(trafficHoveredIndex, 'wsActiveConnections')" r="5" fill="#722ed1" stroke="#ffffff" stroke-width="2" />
-                </g>
-
-                <!-- 交互感应触发区 -->
-                <rect
-                  v-for="(_, idx) in historyData"
-                  :key="idx"
-                  :x="getX(idx) - (1000 / (maxPoints - 1)) / 2"
-                  y="0"
-                  :width="1000 / (maxPoints - 1)"
-                  height="180"
-                  fill="transparent"
-                  style="cursor: pointer"
-                  @mouseenter="trafficHoveredIndex = idx"
-                  @mouseleave="trafficHoveredIndex = null"
-                />
-              </svg>
-            </template>
-          </div>
-          
-          <div class="chart-footer">
-            <div class="time-labels" v-if="historyData.length >= 2">
-              <span>{{ historyData[0].time }}</span>
-              <span>{{ historyData[Math.floor(historyData.length / 2)].time }}</span>
-              <span>{{ historyData[historyData.length - 1].time }}</span>
-            </div>
-          </div>
-        </a-card>
+        <TrendChartCard
+          id-prefix="traffic"
+          title="实时吞吐量与连接趋势"
+          loading-tip="正在收集流量监控指标..."
+          :points="historyData"
+          :max-points="maxPoints"
+          :series="trafficSeries"
+        />
       </a-col>
-
-      <!-- 右：资源监控折线图 (CPU + RSS) -->
       <a-col :xs="24" :lg="12">
-        <a-card title="实时系统资源趋势" :bordered="false" class="trend-card" style="position: relative;">
-          <template #extra>
-            <div class="trend-legend">
-              <span class="legend-item"><span class="legend-dot dot-orange"></span>CPU使用率</span>
-              <span class="legend-item"><span class="legend-dot dot-green"></span>物理内存</span>
-            </div>
-          </template>
-          
-          <div class="trend-container">
-            <div v-if="historyData.length < 2" class="chart-loading">
-              <a-spin tip="正在收集系统资源指标..." />
-            </div>
-            
-            <template v-else>
-              <!-- 浮动 Tooltip 提示框 -->
-              <div
-                v-if="resourceHoveredIndex !== null && historyData[resourceHoveredIndex]"
-                class="chart-tooltip"
-                :style="{ left: getTooltipPercentX(resourceHoveredIndex) }"
-              >
-                <div class="tooltip-time">{{ historyData[resourceHoveredIndex].time }}</div>
-                <div class="tooltip-row text-orange">
-                  <span>CPU使用率:</span> <strong>{{ historyData[resourceHoveredIndex].cpuUsage }} %</strong>
-                </div>
-                <div class="tooltip-row text-green">
-                  <span>物理内存:</span> <strong>{{ historyData[resourceHoveredIndex].memoryMB }} MB</strong>
-                </div>
-              </div>
-
-              <svg viewBox="0 0 1000 180" class="trend-svg" preserveAspectRatio="none">
-                <defs>
-                  <linearGradient id="orangeGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#fa8c16" stop-opacity="0.35" />
-                    <stop offset="100%" stop-color="#fa8c16" stop-opacity="0.00" />
-                  </linearGradient>
-                  <linearGradient id="greenGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#52c41a" stop-opacity="0.35" />
-                    <stop offset="100%" stop-color="#52c41a" stop-opacity="0.00" />
-                  </linearGradient>
-                </defs>
-                <line x1="10" y1="10" x2="990" y2="10" stroke="#f0f0f0" stroke-width="1" />
-                <line x1="10" y1="50" x2="990" y2="50" stroke="#f0f0f0" stroke-width="1" />
-                <line x1="10" y1="90" x2="990" y2="90" stroke="#f0f0f0" stroke-width="1" />
-                <line x1="10" y1="130" x2="990" y2="130" stroke="#f0f0f0" stroke-width="1" />
-                <line x1="10" y1="170" x2="990" y2="170" stroke="#f5f5f5" stroke-width="1.5" />
-
-                <path :d="cpuUsagePath.area" fill="url(#orangeGrad)" />
-                <path :d="cpuUsagePath.line" fill="none" stroke="#fa8c16" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
-
-                <path :d="memoryMBPath.area" fill="url(#greenGrad)" />
-                <path :d="memoryMBPath.line" fill="none" stroke="#52c41a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
-
-                <!-- 垂直虚线 -->
-                <line
-                  v-if="resourceHoveredIndex !== null && historyData[resourceHoveredIndex]"
-                  :x1="getX(resourceHoveredIndex)"
-                  y1="10"
-                  :x2="getX(resourceHoveredIndex)"
-                  y2="170"
-                  stroke="#d9d9d9"
-                  stroke-dasharray="3,3"
-                  stroke-width="1"
-                />
-
-                <!-- 焦点圆圈 -->
-                <g v-if="resourceHoveredIndex !== null && historyData[resourceHoveredIndex]">
-                  <circle :cx="getX(resourceHoveredIndex)" :cy="getY(resourceHoveredIndex, 'cpuUsage')" r="5" fill="#fa8c16" stroke="#ffffff" stroke-width="2" />
-                  <circle :cx="getX(resourceHoveredIndex)" :cy="getY(resourceHoveredIndex, 'memoryMB')" r="5" fill="#52c41a" stroke="#ffffff" stroke-width="2" />
-                </g>
-
-                <!-- 交互感应触发区 -->
-                <rect
-                  v-for="(_, idx) in historyData"
-                  :key="idx"
-                  :x="getX(idx) - (1000 / (maxPoints - 1)) / 2"
-                  y="0"
-                  :width="1000 / (maxPoints - 1)"
-                  height="180"
-                  fill="transparent"
-                  style="cursor: pointer"
-                  @mouseenter="resourceHoveredIndex = idx"
-                  @mouseleave="resourceHoveredIndex = null"
-                />
-              </svg>
-            </template>
-          </div>
-          
-          <div class="chart-footer">
-            <div class="time-labels" v-if="historyData.length >= 2">
-              <span>{{ historyData[0].time }}</span>
-              <span>{{ historyData[Math.floor(historyData.length / 2)].time }}</span>
-              <span>{{ historyData[historyData.length - 1].time }}</span>
-            </div>
-          </div>
-        </a-card>
+        <TrendChartCard
+          id-prefix="resource"
+          title="实时系统资源趋势"
+          loading-tip="正在收集系统资源指标..."
+          :points="historyData"
+          :max-points="maxPoints"
+          :series="resourceSeries"
+        />
       </a-col>
     </a-row>
   </div>
@@ -351,62 +174,28 @@
 
 <script lang="ts" setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
-import request from '../../utils/request';
-import { useUserStore } from '../../stores/user';
-
-// 数据结构定义
-interface RequestMetric {
-  route: string;
-  method: string;
-  status: string;
-  value: number;
-}
-
-interface UpstreamErrorMetric {
-  route: string;
-  errorType: string;
-  value: number;
-}
-
-interface PluginShortCircuitMetric {
-  route: string;
-  plugin: string;
-  status: string;
-  value: number;
-}
-
-interface RequestDurationMetric {
-  route: string;
-  method: string;
-  count: number;
-  sum: number;
-  avgDurationMs: number;
-}
-
-interface SystemMetrics {
-  activeRequests: number;
-  wsActiveConnections: number;
-  routesCount: number;
-  configRebuildFailures: number;
-  routeMatchFailures: number;
-  requestsTotal: RequestMetric[];
-  upstreamErrors: UpstreamErrorMetric[];
-  pluginShortCircuits: PluginShortCircuitMetric[];
-  requestDuration: RequestDurationMetric[];
-  cpuSecondsTotal: number;
-  memoryResidentBytes: number;
-  memoryVirtualBytes: number;
-  openFds: number;
-  maxFds: number;
-}
+import { metricsApi } from '../../api/console';
+import type { SystemMetrics } from '../../types/console';
+import TrendChartCard, { type ChartSeriesDef } from './components/TrendChartCard.vue';
 
 interface HistoryPoint {
+  [key: string]: number | string;
   time: string;
   qps: number;
   wsActiveConnections: number;
   cpuUsage: number;
   memoryMB: number;
 }
+
+const trafficSeries: ChartSeriesDef[] = [
+  { key: 'qps', label: '实时吞吐量 (QPS)', tooltipLabel: '实时吞吐量', color: '#1890ff', minMax: 5, unit: 'req/s', decimals: 1 },
+  { key: 'wsActiveConnections', label: 'WS连接', color: '#722ed1', minMax: 2 },
+];
+
+const resourceSeries: ChartSeriesDef[] = [
+  { key: 'cpuUsage', label: 'CPU使用率', color: '#fa8c16', minMax: 10, unit: '%' },
+  { key: 'memoryMB', label: '物理内存', color: '#52c41a', minMax: 50, maxScale: 1.1, unit: 'MB' },
+];
 
 const loading = ref(false);
 const metrics = ref<SystemMetrics | null>(null);
@@ -417,10 +206,6 @@ let timer: ReturnType<typeof setInterval> | null = null;
 // 时序数据存储
 const historyData = ref<HistoryPoint[]>([]);
 const maxPoints = 20;
-
-// 独立的图表悬浮数据索引跟踪
-const trafficHoveredIndex = ref<number | null>(null);
-const resourceHoveredIndex = ref<number | null>(null);
 
 // 用于计算 QPS 与 CPU 的状态值
 const lastTotalRequests = ref<number>(0);
@@ -466,77 +251,11 @@ const currentMemoryResidentMB = computed(() => {
   return (metrics.value.memoryResidentBytes / (1024 * 1024)).toFixed(1);
 });
 
-// 计算单个点X轴坐标 (SVG 1000px 尺寸)
-function getX(index: number): number {
-  const width = 1000;
-  const padding = 10;
-  return padding + (index * (width - padding * 2)) / (maxPoints - 1);
-}
-
-// 计算 Tooltip 绝对定位的 CSS 百分比值，使其精准停在对应垂直线上
-function getTooltipPercentX(index: number): string {
-  const paddingPercent = 1;
-  const percent = paddingPercent + (index * (100 - paddingPercent * 2)) / (maxPoints - 1);
-  return `${percent}%`;
-}
-
-// 缓存各指标当前最大值，防止循环渲染中重复执行 .map 计算导致 O(n²) 性能退化
-const maxVals = computed(() => {
-  const history = historyData.value;
-  if (history.length === 0) {
-    return { qps: 5, wsActiveConnections: 1, cpuUsage: 10, memoryMB: 50 };
-  }
-  return {
-    qps: Math.max(5, ...history.map(d => d.qps), 2),
-    wsActiveConnections: Math.max(1, ...history.map(d => d.wsActiveConnections), 2),
-    cpuUsage: Math.max(10, ...history.map(d => d.cpuUsage), 5),
-    memoryMB: Math.max(50, ...history.map(d => d.memoryMB)) * 1.1,
-  };
-});
-
-// 计算单个点Y轴坐标
-function getY(index: number, key: keyof Omit<HistoryPoint, 'time'>): number {
-  if (!historyData.value[index]) return 0;
-  const height = 180;
-  const padding = 10;
-  const val = historyData.value[index][key] as number;
-  const maxVal = maxVals.value[key] || 1;
-  return height - padding - (val / maxVal) * (height - padding * 2);
-}
-
-// 计算 SVG path d 属性
-function generatePath(key: keyof Omit<HistoryPoint, 'time'>): { line: string; area: string } {
-  if (historyData.value.length < 2) return { line: '', area: '' };
-
-  const height = 180;
-  const padding = 10;
-
-  const points = historyData.value.map((_, index) => {
-    return { x: getX(index), y: getY(index, key) };
-  });
-
-  let linePath = `M ${points[0].x} ${points[0].y}`;
-  for (let i = 1; i < points.length; i++) {
-    linePath += ` L ${points[i].x} ${points[i].y}`;
-  }
-
-  const lastIdx = points.length - 1;
-  const areaPath = `${linePath} L ${points[lastIdx].x} ${height - padding} L ${points[0].x} ${height - padding} Z`;
-
-  return { line: linePath, area: areaPath };
-}
-
-const qpsPath = computed(() => generatePath('qps'));
-const wsConnectionsPath = computed(() => generatePath('wsActiveConnections'));
-const cpuUsagePath = computed(() => generatePath('cpuUsage'));
-const memoryMBPath = computed(() => generatePath('memoryMB'));
-
 // 获取服务指标接口数据
 async function fetchMetrics() {
   loading.value = true;
   try {
-    const res = await request.get('/system/metrics');
-    const data = res as any as SystemMetrics;
+    const data = await metricsApi.getSystemMetrics();
     metrics.value = data;
     
     const now = new Date();
@@ -595,13 +314,9 @@ async function fetchMetrics() {
   }
 }
 
-// 自动刷新逻辑
+// 自动刷新逻辑（普通登录用户与管理员均可查看运行监控）
 function startTimer() {
   stopTimer();
-  // 指标接口为 admin-only:user 角色不轮询,避免每 2 秒一次 403 与无效后端负载
-  if (!useUserStore().isAdmin()) {
-    return;
-  }
   if (refreshInterval.value > 0) {
     timer = setInterval(fetchMetrics, refreshInterval.value);
   }
