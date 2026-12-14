@@ -1,3 +1,5 @@
+use serde::Serialize;
+
 /// 单个监听端口的启用状态与端口号,用于系统信息只读展示。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,4 +163,3 @@ impl SystemInfo {
         }
     }
 }
-use serde::Serialize;

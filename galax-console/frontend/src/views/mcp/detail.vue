@@ -274,14 +274,16 @@ const drawerState = ref({
   visible: false
 });
 
-// 计算当前网关数据面暴露的端点:协议与端口来自后端 user/info(不再硬编码 8000)
+// 计算当前网关数据面暴露的端点:协议与端口来自后端 user/info,路径优先使用后端计算好的 endpoint_path
 const gatewayUrl = computed(() => {
   const hostname = window.location.hostname;
   const id = serviceId.value;
   const user = useUserStore().currentUser;
   const proto = user.gatewayProtocol || 'http';
   const port = user.gatewayPort || 8000;
-  return `${proto}://${hostname}:${port}/mcp-servers/${id}`;
+  const rawPath = mcpConfig.value?.endpoint_path || mcpConfig.value?.base_path || `/mcp-servers/${id}`;
+  const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  return `${proto}://${hostname}:${port}${normalizedPath}`;
 });
 
 // 解析 Tool 入参 Schema

@@ -95,11 +95,46 @@
         </template>
       </div>
 
+      <a-form-item
+        label="自定义接入路径"
+        name="basePath"
+        tooltip="可选，覆盖全局 mcp.path_prefix/{id} 默认规则，须以 / 开头"
+      >
+        <a-input
+          v-model:value="formState.basePath"
+          placeholder="可选，例如: /custom-mcp/petstore"
+          allow-clear
+        />
+      </a-form-item>
+
+      <a-row :gutter="16">
+        <a-col :span="12">
+          <a-form-item label="工具白名单 (include)" tooltip="仅暴露指定的 operationId，留空不限制">
+            <a-select
+              v-model:value="formState.include"
+              mode="tags"
+              placeholder="输入 operationId 后回车"
+              style="width: 100%"
+            />
+          </a-form-item>
+        </a-col>
+        <a-col :span="12">
+          <a-form-item label="工具黑名单 (exclude)" tooltip="排除指定的 operationId">
+            <a-select
+              v-model:value="formState.exclude"
+              mode="tags"
+              placeholder="输入 operationId 后回车"
+              style="width: 100%"
+            />
+          </a-form-item>
+        </a-col>
+      </a-row>
+
       <div class="tip-box">
-        SSE 路径规则：/mcp-servers/{{ formState.name || '服务名' }}/sse
+        SSE 路径规则：{{ formState.basePath || `/mcp-servers/${formState.name || '服务名'}` }}/sse
       </div>
       <div class="tip-box" style="margin-top: 8px;">
-        HTTP 路径规则：/mcp-servers/{{ formState.name || '服务名' }}
+        HTTP 路径规则：{{ formState.basePath || `/mcp-servers/${formState.name || '服务名'}` }}
       </div>
     </a-form>
   </a-drawer>

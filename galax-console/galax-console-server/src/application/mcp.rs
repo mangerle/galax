@@ -13,6 +13,8 @@ use super::{load_config_snapshot, vec_store};
 pub(crate) struct McpServiceSummary {
     #[serde(flatten)]
     pub(crate) config: McpServiceConfig,
+    /// 网关数据面实际挂载的权威接入路径（优先使用 `base_path`，否则 `{mcp.path_prefix}/{id}`）。
+    pub(crate) endpoint_path: String,
     pub(crate) tool_count: usize,
     pub(crate) healthy: bool,
     pub(crate) error_msg: Option<String>,
@@ -34,10 +36,15 @@ impl McpApplication {
         let config = load_config_snapshot(&self.store).await?;
         let mcp = self.runtime.mcp_snapshot();
         let runtime_services = mcp.registry().services_map();
+        let prefix = config.mcp.path_prefix.trim_end_matches('/');
         Ok(config
             .mcp_services
             .iter()
             .map(|service| {
+                let endpoint_path = service
+                    .base_path
+                    .clone()
+                    .unwrap_or_else(|| format!("{prefix}/{}", service.id));
                 let (tool_count, healthy, error_msg) =
                     if let Some(runtime) = runtime_services.get(&service.id) {
                         (runtime.tools_count(), runtime.enabled, None)
@@ -48,6 +55,7 @@ impl McpApplication {
                     };
                 McpServiceSummary {
                     config: service.clone(),
+                    endpoint_path,
                     tool_count,
                     healthy,
                     error_msg,

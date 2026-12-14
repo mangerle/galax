@@ -511,8 +511,8 @@ function showEditDrawer(record: any) {
     namespace: c.namespace || '',
     group: c.group || '',
     username: c.username || '',
-    // 编辑时以哨兵回填:后端识别 ****** 时保留原密码(防止字面量覆盖真实口令)
-    password: drawerMode.value === 'edit' && record.type === 'Nacos' ? '******' : c.password || '',
+    // 仅当后端明确返回脱敏哨兵 ****** 时回填，无密码源保持为空
+    password: record.type === 'Nacos' && c.password === '******' ? '******' : '',
     services: services.length ? services : [emptyService()],
     dns_service_name: c.service_name || '',
     dns_domain: c.domain || '',
@@ -522,7 +522,7 @@ function showEditDrawer(record: any) {
     eureka_service_urls: eurekaUrls.length ? eurekaUrls : [{ url: '' }],
     eureka_refresh_interval_secs: c.refresh_interval_secs ?? 5,
     eureka_username: c.username || '',
-    eureka_password: drawerMode.value === 'edit' && record.type === 'Eureka' ? '******' : c.password || '',
+    eureka_password: record.type === 'Eureka' && c.password === '******' ? '******' : '',
   };
   drawerVisible.value = true;
 }

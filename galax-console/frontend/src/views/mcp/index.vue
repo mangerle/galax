@@ -161,6 +161,7 @@ const formatSource = (source: any) => {
   if (!source) return '-';
   if (source.type === 'local') return `本地: ${source.path}`;
   if (source.type === 'remote') return `远程: ${source.url}`;
+  if (source.type === 'inline') return `内联文本 (${source.content?.length ?? 0} 字符)`;
   return '-';
 };
 
@@ -194,6 +195,7 @@ const handleToggleEnabled = async (record: any, checked: boolean) => {
   const payload = {
     id: record.id,
     enabled: checked,
+    description: record.description ?? null,
     base_path: record.base_path ?? null,
     openapi: record.openapi,
     upstream: record.upstream ?? null
