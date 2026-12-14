@@ -70,24 +70,42 @@ impl ObservabilityApp {
         json_response(&body)
     }
 
-    /// `/metrics`:合并 Pingora 全局指标与当前网关实例 registry 后输出。
-    fn metrics_response(&self) -> Response<Vec<u8>> {
-        let encoder = TextEncoder::new();
-        let mut metric_families = prometheus::gather();
-        metric_families.extend(self.runtime.metric_families());
-        if let Some(store) = self.config_store.current() {
-            metric_families.extend(store.metric_families());
+    /// `/metrics`:将 Prometheus 指标采集与文本编码卸载至阻塞线程池，避免高基数路由场景阻塞工作线程。
+    async fn metrics_response(&self) -> Response<Vec<u8>> {
+        let runtime = Arc::clone(&self.runtime);
+        let config_store = self.config_store.clone();
+        match tokio::task::spawn_blocking(move || encode_metrics_payload(&runtime, &config_store))
+            .await
+        {
+            Ok((content_type, buffer)) => Response::builder()
+                .status(200)
+                .header(http::header::CONTENT_TYPE, content_type)
+                .header(http::header::CONTENT_LENGTH, buffer.len())
+                .body(buffer)
+                .unwrap_or_else(|_| Response::new(Vec::new())),
+            Err(error) => {
+                log::warn!("可观测性 /metrics 异步编码任务异常: {}", error);
+                text_response(500, "metrics encoding failed")
+            }
         }
-        let mut buffer = Vec::new();
-        // 编码失败时返回空 body,避免管理端口自身异常
-        let _ = encoder.encode(&metric_families, &mut buffer);
-        Response::builder()
-            .status(200)
-            .header(http::header::CONTENT_TYPE, encoder.format_type())
-            .header(http::header::CONTENT_LENGTH, buffer.len())
-            .body(buffer)
-            .unwrap_or_else(|_| Response::new(Vec::new()))
     }
+}
+
+/// 采集全局与实例级 Prometheus 指标并编码为文本字节流（运行于阻塞线程池）。
+fn encode_metrics_payload(
+    runtime: &Gateway,
+    config_store: &ConfigStoreHandle,
+) -> (String, Vec<u8>) {
+    let encoder = TextEncoder::new();
+    let mut metric_families = prometheus::gather();
+    metric_families.extend(runtime.metric_families());
+    if let Some(store) = config_store.current() {
+        metric_families.extend(store.metric_families());
+    }
+    let mut buffer = Vec::with_capacity(metric_families.len().saturating_mul(256));
+    // 编码失败时返回空 body,避免管理端口自身异常
+    let _ = encoder.encode(&metric_families, &mut buffer);
+    (encoder.format_type().to_string(), buffer)
 }
 
 #[async_trait]
@@ -107,7 +125,7 @@ impl ServeHttp for ObservabilityApp {
         } else if path == self.paths.health.as_str() {
             self.health_snapshot()
         } else if path == self.paths.metrics.as_str() {
-            self.metrics_response()
+            self.metrics_response().await
         } else {
             text_response(404, "not found")
         }
@@ -133,4 +151,35 @@ fn json_response(body: &serde_json::Value) -> Response<Vec<u8>> {
         .header(http::header::CONTENT_LENGTH, bytes.len())
         .body(bytes)
         .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_metrics_response_encodes_off_async_worker() {
+        let lb_registry = Arc::new(galax_lb::LoadBalancerRegistry::new(
+            std::collections::HashMap::new(),
+        ));
+        let gateway = Arc::new(
+            Gateway::new(
+                lb_registry,
+                galax_model::RuntimeConfig::default(),
+                galax_model::TimeoutConfig::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        let config_store = ConfigStoreHandle::default();
+        let app = ObservabilityApp::new(gateway, config_store, &ObservabilityConfig::default());
+        let resp = app.metrics_response().await;
+        assert_eq!(resp.status(), 200);
+        assert!(
+            resp.headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.starts_with("text/plain"))
+        );
+    }
 }
