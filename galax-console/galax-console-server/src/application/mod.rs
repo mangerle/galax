@@ -10,8 +10,6 @@ use galax_model::DynamicConfig;
 
 mod discovery;
 mod mcp;
-mod plugin;
-mod route;
 pub(crate) mod security;
 mod service;
 mod tls;
@@ -19,10 +17,8 @@ mod user;
 
 pub(crate) use discovery::{DiscoveryApplication, DiscoverySourceSummary};
 pub(crate) use mcp::{McpApplication, McpServiceSummary};
-pub(crate) use plugin::GlobalPluginApplication;
-pub(crate) use route::RouteApplication;
 pub(crate) use service::{ServiceApplication, ServiceSummary};
-pub(crate) use tls::{CertificateApplication, CertificateSummary, DomainApplication};
+pub(crate) use tls::{CertificateApplication, CertificateSummary};
 pub(crate) use user::UserApplication;
 
 /// 读取配置仓库维护的权威共享快照。

@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::application::{
-    CertificateApplication, DiscoveryApplication, DomainApplication, GlobalPluginApplication,
-    McpApplication, RouteApplication, ServiceApplication, UserApplication,
+    CertificateApplication, DiscoveryApplication, McpApplication, ServiceApplication,
+    UserApplication,
 };
 use crate::handlers::common::LoginRateLimiter;
 use galax_config::{ConfigStore, ConfigStoreHandle};
@@ -52,11 +52,6 @@ impl AppState {
         crate::application::load_config_snapshot(&self.config_store).await
     }
 
-    /// 构造路由配置应用层句柄。
-    pub(crate) fn route_app(&self) -> RouteApplication {
-        RouteApplication::new(self.config_store.clone())
-    }
-
     /// 构造服务视图应用层句柄。
     pub(crate) fn service_app(&self) -> ServiceApplication {
         ServiceApplication::new(self.runtime.clone(), self.config_store.clone())
@@ -72,19 +67,9 @@ impl AppState {
         McpApplication::new(self.runtime.clone(), self.config_store.clone())
     }
 
-    /// 构造全局插件应用层句柄。
-    pub(crate) fn global_plugin_app(&self) -> GlobalPluginApplication {
-        GlobalPluginApplication::new(self.config_store.clone())
-    }
-
     /// 构造证书配置应用层句柄。
     pub(crate) fn certificate_app(&self) -> CertificateApplication {
         CertificateApplication::new(self.config_store.clone())
-    }
-
-    /// 构造域名配置应用层句柄。
-    pub(crate) fn domain_app(&self) -> DomainApplication {
-        DomainApplication::new(self.config_store.clone())
     }
 
     /// 构造用户管理应用层句柄。

@@ -4,12 +4,9 @@ use openssl::pkey::PKey;
 use openssl::x509::X509;
 use serde::Serialize;
 
+use super::load_config_snapshot;
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
-use galax_model::{
-    CertificateConfig, DomainConfig, validate_certificate_entity, validate_domain_entity,
-};
-
-use super::{load_config_snapshot, vec_store};
+use galax_model::{CertificateConfig, validate_certificate_entity};
 
 /// 证书展示数据（不含私钥，统一采用 snake_case 字段命名）。
 #[derive(Debug, Clone, Serialize)]
@@ -120,45 +117,6 @@ impl CertificateApplication {
             }))
             .await?;
         log::info!("成功删除证书 [id={}]", certificate_id);
-        Ok(())
-    }
-}
-
-/// 域名配置应用服务。
-#[derive(Clone)]
-pub(crate) struct DomainApplication {
-    store: Arc<dyn ConfigStore>,
-}
-
-impl DomainApplication {
-    pub(crate) fn new(store: Arc<dyn ConfigStore>) -> Self {
-        Self { store }
-    }
-
-    pub(crate) async fn list(&self) -> anyhow::Result<Vec<DomainConfig>> {
-        let config = load_config_snapshot(&self.store).await?;
-        Ok(config.domains.clone())
-    }
-
-    pub(crate) async fn save(&self, mut domain: DomainConfig) -> ConfigStoreResult<()> {
-        domain.certificate_id = domain
-            .certificate_id
-            .filter(|value| !value.trim().is_empty());
-        validate_domain_entity(&domain)
-            .map_err(|error| StoreError::Validation(error.message().to_string()))?;
-        let domain_name = domain.host.clone();
-        vec_store(&self.store, |c| &mut c.domains, |d| &d.host)
-            .upsert(domain)
-            .await?;
-        log::info!("成功保存域名配置 [name={}] 到配置", domain_name);
-        Ok(())
-    }
-
-    pub(crate) async fn delete(&self, domain_name: &str) -> ConfigStoreResult<()> {
-        vec_store(&self.store, |c| &mut c.domains, |d| &d.host)
-            .delete_idempotent(domain_name)
-            .await?;
-        log::info!("成功删除域名 [name={}]", domain_name);
         Ok(())
     }
 }
