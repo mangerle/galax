@@ -1,74 +1,259 @@
 name: Release
 
+# Galax 双架构发布流水线：
+# - Linux amd64 (x86_64-unknown-linux-gnu)
+# - Linux arm64 (aarch64-unknown-linux-gnu，基于 GitHub 原生 ubuntu-24.04-arm runner)
+# - 基于 git-cliff (cliff.toml) 自动生成中文分类 Changelog 并注入 GitHub Release 正文
+# - 统一汇总 SHA256SUMS.txt 校验清单
+
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已存在的版本标签（例如 v0.7.0）
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-release:
-    name: Build and Release (x86_64)
+  prepare:
+    name: 校验发布标签与工作区版本
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
-      - name: Checkout code
+      - name: 检出标签对应代码
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
-      - name: Setup Node.js
+      - name: 解析标签并校验 workspace 版本一致
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ "$TAG" != v* ]]; then
+            echo "::error::发布标签必须以 v 开头，当前为: $TAG"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::标签不符合语义化版本格式: $TAG"
+            exit 1
+          fi
+          WORKSPACE_VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if [ "$WORKSPACE_VERSION" != "$VERSION" ]; then
+            echo "::error::标签版本 $VERSION 与 Cargo.toml workspace 版本 $WORKSPACE_VERSION 不一致"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  quality-gates:
+    name: 发布前质量门禁与前端构建
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'npm'
+          node-version: 22
+          cache: npm
           cache-dependency-path: galax-console/frontend/package-lock.json
 
-      - name: Build Frontend
+      - name: 运行前端单测并构建控制台静态产物
+        working-directory: galax-console/frontend
         run: |
-          cd galax-console/frontend
           npm ci
+          npm test
           npm run build
 
-      - name: Install Rust toolchain
+      - name: 上传前端静态产物供双架构嵌入复用
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-frontend-dist
+          path: galax-console/frontend/dist
+          retention-days: 1
+
+      - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Rust Cache
+      - name: 缓存 Rust 构建
         uses: Swatinem/rust-cache@v2
 
-      # 发布门禁:带 bug 的 tag 不得变成发布包
-      - name: Format check
-        run: cargo fmt --check
+      - name: 格式检查
+        run: cargo fmt --all -- --check
 
-      - name: Clippy (all targets)
+      - name: 静态分析 (Clippy)
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Test (workspace)
+      - name: 工作区回归测试
         run: cargo test --workspace
 
-      - name: Build release binary (locked)
+  changelog:
+    name: 生成版本更新日志
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出标签对应的完整提交历史
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - name: 使用 git-cliff 生成当前版本分类 Changelog
+        uses: orhun/git-cliff-action@v4
+        id: git-cliff
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+        env:
+          OUTPUT: RELEASE_CHANGELOG.md
+
+      - name: 上传 Changelog 临时产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-changelog
+          path: RELEASE_CHANGELOG.md
+          retention-days: 1
+
+  build-linux:
+    name: 构建 Linux 产物 (${{ matrix.arch }})
+    needs: [prepare, quality-gates]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: 下载控制台前端静态产物
+        uses: actions/download-artifact@v4
+        with:
+          name: console-frontend-dist
+          path: galax-console/frontend/dist
+
+      - name: 安装系统编译依赖
         run: |
-          # --locked:依赖版本漂移(Cargo.lock 被改)时构建失败,保证产物可复现
-          cargo build --release --locked --package galax
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev cmake perl
 
-      - name: Package artifacts
+      - name: 安装 Rust 稳定版工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-${{ matrix.target }}
+
+      - name: 编译 Release 二进制 (locked)
         run: |
-          mkdir -p dist
-          cp target/release/galax dist/
-          # 不打包 gateway.yaml / gateway-dynamic.yaml:配置文件含 JWT 密钥、数据库口令等
-          # 部署私密信息,发布包携带等于公开泄露;部署方应基于仓库示例自行配置。
-          cp gateway-dynamic.yaml.example dist/ 2>/dev/null || true
-          cp README.md dist/
-          cp LICENSE dist/
+          # --locked: 防止依赖漂移，确保双架构发布产物可复现
+          cargo build --release --locked --package galax --target ${{ matrix.target }}
 
-          cd dist
-          tar -czf ../galax-${{ github.ref_name }}-linux-amd64.tar.gz *
-          cd ..
+      - name: 打包发布归档与校验和
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/galax-${TAG}-linux-${ARCH}"
+          mkdir -p "$STAGE"
+          cp "target/${TARGET}/release/galax" "$STAGE/"
+          # 不打包 gateway.yaml / gateway-dynamic.yaml：配置文件含 JWT 密钥、数据库口令等私密信息
+          cp README.md LICENSE "$STAGE/"
+          cp -r docs/sql "$STAGE/sql" 2>/dev/null || true
 
-      - name: Upload artifact to GitHub Release
+          ARCHIVE="galax-${TAG}-linux-${ARCH}.tar.gz"
+          tar -C dist -czf "$ARCHIVE" "galax-${TAG}-linux-${ARCH}"
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          ls -lh "$ARCHIVE" "${ARCHIVE}.sha256"
+
+      - name: 上传架构发布产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            galax-${{ needs.prepare.outputs.tag }}-linux-${{ matrix.arch }}.tar.gz
+            galax-${{ needs.prepare.outputs.tag }}-linux-${{ matrix.arch }}.tar.gz.sha256
+          retention-days: 1
+
+  publish:
+    name: 发布 GitHub Release
+    needs: [prepare, changelog, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载 Changelog
+        uses: actions/download-artifact@v4
+        with:
+          name: release-changelog
+          path: .
+
+      - name: 下载双架构发布产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-linux-*
+          path: release-files
+          merge-multiple: true
+
+      - name: 汇总 SHA256SUMS.txt 校验清单
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-files
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 创建或更新 GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: galax-${{ github.ref_name }}-linux-amd64.tar.gz
-          generate_release_notes: true
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Galax ${{ needs.prepare.outputs.tag }}
+          body_path: RELEASE_CHANGELOG.md
+          files: |
+            release-files/*.tar.gz
+            release-files/*.tar.gz.sha256
+            release-files/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
