@@ -39,12 +39,13 @@ pub async fn toggle_discovery_source(
     ok_json(())
 }
 
+/// 新建服务发现源（201 Created），重复 ID 返回 409 Conflict。
 pub async fn create_discovery_source(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<DiscoveryConfig>,
-) -> ApiResult<()> {
+) -> ApiCreated<()> {
     state.discovery_app().create(payload).await?;
-    ok_json(())
+    created_json(())
 }
 
 /// 更新服务发现源，允许通过 payload.id 改名。

@@ -35,15 +35,15 @@ pub async fn get_mcp_services(
     ok_json(services)
 }
 
-/// 新建 MCP 服务配置，拒绝重复与保留字。
+/// 新建 MCP 服务配置（201 Created），拒绝重复与保留字。
 pub async fn create_mcp_service(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
     Json(payload): Json<galax_model::McpServiceConfig>,
-) -> ApiResult<()> {
+) -> ApiCreated<()> {
     ensure_local_source_allowed(&current, &payload.openapi.source)?;
     state.mcp_app().create(payload).await?;
-    ok_json(())
+    created_json(())
 }
 
 /// 更新已有 MCP 服务配置。

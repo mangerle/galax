@@ -383,7 +383,41 @@ mod tests {
             StatusCode::OK
         );
 
-        // 6. 未匹配 /api/** 返回 404 JSON
+        // 6. 发现源严格创建返回 201 Created，重名返回 409 Conflict
+        let discovery_payload = serde_json::json!({
+            "type": "Static",
+            "id": "static-test",
+            "enabled": true,
+            "services": {
+                "demo-svc": [
+                    { "ip": "127.0.0.1", "port": 8081, "weight": 1 }
+                ]
+            }
+        });
+        assert_eq!(
+            client
+                .post(format!("{base}/discovery-sources"))
+                .bearer_auth(&admin_token)
+                .json(&discovery_payload)
+                .send()
+                .await
+                .expect("创建发现源请求应完成")
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/discovery-sources"))
+                .bearer_auth(&admin_token)
+                .json(&discovery_payload)
+                .send()
+                .await
+                .expect("重复创建发现源请求应完成")
+                .status(),
+            StatusCode::CONFLICT
+        );
+
+        // 7. 未匹配 /api/** 返回 404 JSON
         let not_found_resp = client
             .get(format!("{base}/does-not-exist"))
             .send()
