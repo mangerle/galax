@@ -197,6 +197,7 @@ pub mod traffic_mirror;
 pub mod traffic_routing;
 pub mod transform_ops;
 mod transform_patch;
+mod validator_selective;
 pub mod waf_lite;
 
 pub use adaptive_concurrency::AdaptiveConcurrencyPlugin;

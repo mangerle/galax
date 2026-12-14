@@ -1,3 +1,4 @@
+use super::validator_selective::SelectiveSchemaPlan;
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
     JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_shared_json_body_chunk,
@@ -55,6 +56,7 @@ struct SchemaErrorItem {
 /// 请求体 JSON Schema 校验插件：在网关层将不符合规范的请求阻断在最外层。
 pub struct RequestValidatorPlugin {
     validator: Arc<Validator>,
+    selective_plan: Option<Arc<SelectiveSchemaPlan>>,
     reject_status: u16,
     verbose_error: bool,
     max_body_size: usize,
@@ -62,23 +64,38 @@ pub struct RequestValidatorPlugin {
 }
 
 impl RequestValidatorPlugin {
-    /// 纯内存执行 JSON 解析与单次 Schema 校验，通过时返回已解析 DOM 供后续转换插件复用。
+    /// 纯内存执行 JSON 解析与单次 Schema 校验；若解析产生完整 DOM 则返回 `Some(dom)` 供后续缓存复用，
+    /// 若经静态裁剪跳过了无约束子树则返回 `None` 防止残缺 DOM 污染下游缓存。
     fn validate_json_payload(
         validator: &Validator,
+        selective_plan: Option<&SelectiveSchemaPlan>,
         full_bytes: &[u8],
         reject_status: u16,
         verbose_error: bool,
-    ) -> Result<serde_json::Value, PluginAction> {
-        let json_value: serde_json::Value = match serde_json::from_slice(full_bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("RequestValidator: 请求体不是合法的 JSON: {:?}", e);
-                return Err(PluginAction::reject(
-                    reject_status,
-                    "INVALID_JSON",
-                    "请求体不是合法的 JSON 格式",
-                ));
-            }
+    ) -> Result<Option<serde_json::Value>, PluginAction> {
+        let (json_value, is_complete_dom) = match selective_plan {
+            Some(plan) => match plan.parse_selective(full_bytes) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    log::warn!("RequestValidator: 请求体不是合法的 JSON: {:?}", e);
+                    return Err(PluginAction::reject(
+                        reject_status,
+                        "INVALID_JSON",
+                        "请求体不是合法的 JSON 格式",
+                    ));
+                }
+            },
+            None => match serde_json::from_slice::<serde_json::Value>(full_bytes) {
+                Ok(v) => (v, true),
+                Err(e) => {
+                    log::warn!("RequestValidator: 请求体不是合法的 JSON: {:?}", e);
+                    return Err(PluginAction::reject(
+                        reject_status,
+                        "INVALID_JSON",
+                        "请求体不是合法的 JSON 格式",
+                    ));
+                }
+            },
         };
 
         if verbose_error {
@@ -123,7 +140,7 @@ impl RequestValidatorPlugin {
             ));
         }
 
-        Ok(json_value)
+        Ok(is_complete_dom.then_some(json_value))
     }
 
     /// 校验配置并编译 JSON Schema（供构建与控制台预检共用）。
@@ -155,9 +172,11 @@ impl RequestValidatorPlugin {
 
     pub fn new(config: RequestValidatorConfig) -> anyhow::Result<Self> {
         let validator = Self::validate_and_compile_schema(&config)?;
+        let selective_plan = SelectiveSchemaPlan::compile(&config.schema).map(Arc::new);
 
         Ok(Self {
             validator: Arc::new(validator),
+            selective_plan,
             reject_status: config.reject_status,
             verbose_error: config.verbose_error,
             max_body_size: config.max_body_size,
@@ -233,6 +252,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
 
         if full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD {
             let validator = Arc::clone(&self.validator);
+            let selective_plan = self.selective_plan.clone();
             let reject_status = self.reject_status;
             let verbose_error = self.verbose_error;
             return HookOutput::Pending(Box::pin(async move {
@@ -240,6 +260,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
                 let validation = tokio::task::spawn_blocking(move || {
                     Self::validate_json_payload(
                         &validator,
+                        selective_plan.as_deref(),
                         &bytes_for_task,
                         reject_status,
                         verbose_error,
@@ -256,9 +277,10 @@ impl GatewayPlugin for RequestValidatorPlugin {
 
                 match validation {
                     Err(action) => return Ok(action),
-                    Ok(parsed_dom) => {
+                    Ok(Some(parsed_dom)) => {
                         ctx.set_cached_request_json(full_bytes.clone(), parsed_dom);
                     }
+                    Ok(None) => {}
                 }
                 *body = Some(full_bytes);
                 Ok(PluginAction::Continue)
@@ -267,14 +289,16 @@ impl GatewayPlugin for RequestValidatorPlugin {
 
         match Self::validate_json_payload(
             &self.validator,
+            self.selective_plan.as_deref(),
             &full_bytes,
             self.reject_status,
             self.verbose_error,
         ) {
             Err(action) => return HookOutput::Ready(Ok(action)),
-            Ok(parsed_dom) => {
+            Ok(Some(parsed_dom)) => {
                 ctx.set_cached_request_json(full_bytes.clone(), parsed_dom);
             }
+            Ok(None) => {}
         }
 
         // 校验通过：一次性注入完整的请求体发往上游后端
@@ -444,6 +468,7 @@ mod tests {
         let payload = br#"{"secret":"my-raw-secret-1"}"#;
         let action = RequestValidatorPlugin::validate_json_payload(
             &plugin.validator,
+            plugin.selective_plan.as_deref(),
             payload,
             plugin.reject_status,
             plugin.verbose_error,
@@ -484,5 +509,91 @@ mod tests {
             RequestValidatorPlugin::new(config).is_err(),
             "插件构造应拒绝恒假 Schema"
         );
+    }
+
+    #[tokio::test]
+    async fn test_selective_validator_equivalency_and_syntax_enforcement() {
+        let plugin = RequestValidatorPlugin::new(RequestValidatorConfig {
+            schema: serde_json::json!({
+                "type": "object",
+                "required": ["user", "items"],
+                "properties": {
+                    "user": { "type": "object", "required": ["name"] }
+                }
+            }),
+            reject_status: 400,
+            verbose_error: true,
+            max_body_size: 8192,
+        })
+        .unwrap();
+        assert!(plugin.selective_plan.is_some(), "应激活选择性裁剪校验计划");
+
+        // 1. 合法带大量未声明子字段与尾部非法字节检测
+        let valid = br#"{"user":{"name":"alice"},"items":{"k0":"v0","k1":[1,2,3]},"extra":true}"#;
+        assert!(
+            matches!(
+                RequestValidatorPlugin::validate_json_payload(
+                    &plugin.validator,
+                    plugin.selective_plan.as_deref(),
+                    valid,
+                    400,
+                    true,
+                ),
+                Ok(None)
+            ),
+            "跳过无关子树后应校验通过且不向缓存注入残缺 DOM"
+        );
+
+        // 2. 仅出现于 required 中的字段含语法错误或尾部垃圾，必须严格拒绝为 INVALID_JSON
+        for bad in [
+            br#"{"user":{"name":"alice"},"items":{"k0":bad_token}}"#.as_slice(),
+            br#"{"user":{"name":"alice"},"items":{}} trailing"#.as_slice(),
+        ] {
+            let res = RequestValidatorPlugin::validate_json_payload(
+                &plugin.validator,
+                plugin.selective_plan.as_deref(),
+                bad,
+                400,
+                true,
+            );
+            assert!(res.is_err(), "损坏的 JSON 必须被 IgnoredAny 严格拒绝");
+        }
+
+        // 3. 缺失必填字段或非对象类型必须按 Schema 规则精确拒绝
+        assert!(
+            RequestValidatorPlugin::validate_json_payload(
+                &plugin.validator,
+                plugin.selective_plan.as_deref(),
+                br#"{"user":{"name":"alice"}}"#,
+                400,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            RequestValidatorPlugin::validate_json_payload(
+                &plugin.validator,
+                plugin.selective_plan.as_deref(),
+                br#"[1,2,3]"#,
+                400,
+                true,
+            )
+            .is_err()
+        );
+
+        // 4. additionalProperties: false 必须安全回退全量解析而不裁剪
+        let strict_plugin = RequestValidatorPlugin::new(RequestValidatorConfig {
+            schema: serde_json::json!({
+                "type": "object",
+                "required": ["name"],
+                "additionalProperties": false,
+                "properties": { "name": { "type": "string" } }
+            }),
+            reject_status: 400,
+            verbose_error: false,
+            max_body_size: 4096,
+        })
+        .unwrap();
+        assert!(strict_plugin.selective_plan.is_none());
     }
 }
