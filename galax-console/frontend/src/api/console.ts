@@ -8,6 +8,7 @@ import type {
   PluginViewItem,
   RouteDefinitionDto,
   ServiceConfigPayload,
+  ServiceNameItem,
   ServiceSummary,
   SystemMetrics,
   UserView,
@@ -42,6 +43,8 @@ export const pluginApi = {
 /** 服务管理 API */
 export const serviceApi = {
   list: () => request.get<ServiceSummary[]>('/services') as unknown as Promise<ServiceSummary[]>,
+  listNames: () =>
+    request.get<ServiceNameItem[]>('/services/names') as unknown as Promise<ServiceNameItem[]>,
   updateConfig: (name: string, payload: ServiceConfigPayload) =>
     request.put(`/services/${encodeURIComponent(name)}`, payload),
 };

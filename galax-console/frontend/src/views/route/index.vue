@@ -182,7 +182,11 @@ import { RedoOutlined } from '@ant-design/icons-vue';
 import { domainApi, routeApi, serviceApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import { routeDefToView, type RouteDefinitionDto, type RouteView } from '../../utils/routeCodec';
-import type { PluginConfigPayload, PluginViewItem, ServiceSummary } from '../../types/console';
+import type {
+  PluginConfigPayload,
+  PluginViewItem,
+  ServiceNameItem,
+} from '../../types/console';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
 import RouteFormDrawer from './components/RouteFormDrawer.vue';
 import RoutePluginDrawer from './components/RoutePluginDrawer.vue';
@@ -191,7 +195,7 @@ const loading = ref(false);
 const routeSubmitting = ref(false);
 const rawDataSource = ref<RouteView[]>([]);
 const filteredDataSource = ref<RouteView[]>([]);
-const allServices = ref<ServiceSummary[]>([]);
+const allServices = ref<ServiceNameItem[]>([]);
 const domainListOptions = ref<Array<{ label: string; value: string }>>([]);
 
 const filterState = reactive({
@@ -260,7 +264,7 @@ const pluginConfigDrawer = reactive<{
 
 const fetchServices = async () => {
   try {
-    allServices.value = (await serviceApi.list()) || [];
+    allServices.value = (await serviceApi.listNames()) || [];
   } catch {
     // 非阻断式加载
   }

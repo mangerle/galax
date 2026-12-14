@@ -142,7 +142,7 @@
 
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
-import request from '../../../utils/request';
+import { serviceApi } from '../../../api/console';
 
 const props = defineProps<{
   visible: boolean;
@@ -198,11 +198,11 @@ const rules = computed(() => ({
     : []
 }));
 
-// 获取上游微服务列表
+// 获取上游微服务列表（轻量接口，不触发全量实例探测）
 const fetchResources = async () => {
   try {
-    const services: any = await request.get('/services');
-    serviceOptions.value = (services || []).map((s: any) => ({ label: s.name, value: s.name }));
+    const services = (await serviceApi.listNames()) || [];
+    serviceOptions.value = services.map((s) => ({ label: s.name, value: s.name }));
   } catch (e) {
     console.error('获取上游服务列表失败', e);
   }

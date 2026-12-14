@@ -10,6 +10,13 @@ use galax_model::{RuntimeConfig, ServiceConfig, validate_service_entity};
 
 use super::load_config_snapshot;
 
+/// 轻量服务名称条目（供路由与 MCP 表单下拉选择使用，不触发全量实例探测）。
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ServiceNameItem {
+    pub(crate) name: String,
+    pub(crate) service_type: String,
+}
+
 /// 服务实例展示数据。
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ServiceInstanceSummary {
@@ -62,6 +69,21 @@ impl ServiceApplication {
             .await?;
         log::info!("成功更新服务 [{}] 的负载均衡配置", service_name);
         Ok(())
+    }
+
+    /// 仅返回服务名称与发现源类型，避免路由/MCP 表单页面拉取全量实例。
+    pub(crate) async fn list_names(&self) -> anyhow::Result<Vec<ServiceNameItem>> {
+        let services_with_source = self
+            .runtime
+            .discovery_client()
+            .get_services_with_source()
+            .await?;
+        let mut items: Vec<ServiceNameItem> = services_with_source
+            .into_iter()
+            .map(|(name, service_type)| ServiceNameItem { name, service_type })
+            .collect();
+        items.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(items)
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<ServiceSummary>> {

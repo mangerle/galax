@@ -98,6 +98,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/routes/{id}/plugins", get(get_route_plugins))
         .route("/routes/{id}/plugins/{name}", put(update_route_plugin))
         .route("/services", get(get_services))
+        .route("/services/names", get(get_service_names))
         .route("/services/{name}", put(update_service_config))
         .route("/global-plugins", get(get_global_plugins))
         .route("/global-plugins/{name}", put(update_global_plugin))

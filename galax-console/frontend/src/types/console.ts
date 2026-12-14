@@ -19,6 +19,12 @@ export interface PluginConfigPayload {
   priority: number;
 }
 
+/** 轻量服务名称条目 */
+export interface ServiceNameItem {
+  name: string;
+  service_type: string;
+}
+
 /** 服务实例展示数据 */
 export interface ServiceInstanceSummary {
   ip: string;
