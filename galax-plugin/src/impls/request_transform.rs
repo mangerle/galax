@@ -1,6 +1,7 @@
 use super::transform_ops::{
     CompiledTransformOp, TransformOp, apply_compiled_transforms, compile_transforms,
 };
+use super::transform_patch::StreamingPatchPlan;
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
     JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_shared_json_body_chunk,
@@ -35,12 +36,19 @@ struct RequestTransformState;
 /// 异步卸载阈值：请求体超过 16KB 时移交 `spawn_blocking` 执行 JSON 解析与序列化
 const BLOCKING_TRANSFORM_THRESHOLD: usize = 16 * 1024;
 
-/// 优先复用前序插件（如 `RequestValidator`）已解析的 JSON DOM 执行转换，命中时跳过二次 `from_slice`。
+/// 优先走 Zero-DOM 流式字节补丁器直接切片拼接；仅在未覆盖操作（如 `Rename`）或输入不适时
+/// 回退并按需复用前序插件（如 `RequestValidator`）已解析的 JSON DOM 执行转换。
 fn transform_dom_or_bytes(
+    patch_plan: Option<&StreamingPatchPlan>,
     cached_dom: Option<serde_json::Value>,
     raw: &[u8],
     operations: &[CompiledTransformOp],
 ) -> Option<Vec<u8>> {
+    if let Some(plan) = patch_plan
+        && let Some(patched) = plan.try_apply(raw)
+    {
+        return Some(patched);
+    }
     let mut root = match cached_dom {
         Some(dom) => dom,
         None => match serde_json::from_slice::<serde_json::Value>(raw) {
@@ -67,6 +75,7 @@ fn transform_dom_or_bytes(
 /// 请求体转换插件：对下游 JSON 请求体执行字段级的增删改与重命名。
 pub struct RequestTransformPlugin {
     operations: Arc<Vec<CompiledTransformOp>>,
+    patch_plan: Option<Arc<StreamingPatchPlan>>,
     max_body_size: usize,
     body_budget: BodyBudgetCell,
 }
@@ -83,8 +92,11 @@ impl RequestTransformPlugin {
     pub fn new(config: RequestTransformConfig) -> anyhow::Result<Self> {
         Self::validate_config_fields(&config)?;
 
+        let compiled = compile_transforms(&config.operations);
+        let patch_plan = StreamingPatchPlan::compile(&compiled).map(Arc::new);
         Ok(Self {
-            operations: Arc::new(compile_transforms(&config.operations)),
+            operations: Arc::new(compiled),
+            patch_plan,
             max_body_size: config.max_body_size,
             body_budget: BodyBudgetCell::default(),
         })
@@ -160,11 +172,12 @@ impl GatewayPlugin for RequestTransformPlugin {
         let cached_dom = ctx.take_cached_request_json_if_matches(&full_bytes);
         let orig_len = full_bytes.len();
         let ops = self.operations.clone();
+        let patch_plan = self.patch_plan.clone();
         if orig_len > BLOCKING_TRANSFORM_THRESHOLD {
             return HookOutput::pending(async move {
                 let bytes_clone = full_bytes.clone();
                 let transformed = tokio::task::spawn_blocking(move || {
-                    transform_dom_or_bytes(cached_dom, &bytes_clone, &ops)
+                    transform_dom_or_bytes(patch_plan.as_deref(), cached_dom, &bytes_clone, &ops)
                 })
                 .await
                 .unwrap_or_else(|e| {
@@ -188,7 +201,7 @@ impl GatewayPlugin for RequestTransformPlugin {
             });
         }
 
-        match transform_dom_or_bytes(cached_dom, &full_bytes, &ops) {
+        match transform_dom_or_bytes(patch_plan.as_deref(), cached_dom, &full_bytes, &ops) {
             Some(new_bytes) => {
                 log::debug!(
                     "RequestTransform: 成功完成请求体转换, 原大小: {} 字节 -> 新大小: {} 字节",
@@ -317,5 +330,67 @@ mod tests {
             PluginAction::ShortCircuit { status, .. } => assert_eq!(status, 413),
             _ => panic!("超限应当返回 413"),
         }
+    }
+
+    #[test]
+    fn test_streaming_patch_plan_matches_dom_equivalence_and_fallbacks() {
+        let ops = vec![
+            TransformOp::Set {
+                path: "user.gateway".to_string(),
+                value: serde_json::json!("galax"),
+            },
+            TransformOp::Set {
+                path: "$.metadata.version".to_string(),
+                value: serde_json::json!(2),
+            },
+            TransformOp::Set {
+                path: "user.role".to_string(),
+                value: serde_json::json!("super"),
+            },
+            TransformOp::Remove {
+                path: "secret".to_string(),
+            },
+            TransformOp::Remove {
+                path: "nested.drop".to_string(),
+            },
+        ];
+        let compiled = compile_transforms(&ops);
+        let plan = StreamingPatchPlan::compile(&compiled).expect("应构造零 DOM 补丁计划");
+
+        let payloads: &[&[u8]] = &[
+            br#"{"secret":true,"user":{"name":"alice","role":"guest"},"items":{"k0":"{a}[b]\"c","k1":[1,2,3]},"nested":{"drop":"x","keep":1}}"#,
+            br#"{"user":"scalar_will_be_replaced"}"#,
+            br#"{}"#,
+            br#"{"a\"b": 1, "secret": "bye"}"#,
+        ];
+
+        for raw in payloads {
+            let mut dom_expected: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            apply_compiled_transforms(&mut dom_expected, &compiled);
+
+            let patched = plan.try_apply(raw).expect("流式补丁应成功应用");
+            let dom_actual: serde_json::Value =
+                serde_json::from_slice(&patched).expect("流式补丁输出必须是合法 JSON");
+            assert_eq!(
+                dom_actual,
+                dom_expected,
+                "流式补丁输出必须与 DOM 转换 100% 等价: {}",
+                String::from_utf8_lossy(&patched)
+            );
+        }
+
+        // 错误或不支持情况必须安全返回 None 并通过回退保障等价
+        assert!(plan.try_apply(br#"[1,2,3]"#).is_none());
+        assert!(plan.try_apply(br#"{"secret":1,}"#).is_none());
+        assert!(
+            plan.try_apply(br#"{"user":{"name":"a"},"user":{"name":"b"}}"#)
+                .is_none()
+        );
+
+        let rename_compiled = compile_transforms(&[TransformOp::Rename {
+            from: "a".to_string(),
+            to: "b".to_string(),
+        }]);
+        assert!(StreamingPatchPlan::compile(&rename_compiled).is_none());
     }
 }

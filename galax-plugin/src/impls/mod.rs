@@ -196,6 +196,7 @@ pub mod time_based_access;
 pub mod traffic_mirror;
 pub mod traffic_routing;
 pub mod transform_ops;
+mod transform_patch;
 pub mod waf_lite;
 
 pub use adaptive_concurrency::AdaptiveConcurrencyPlugin;
