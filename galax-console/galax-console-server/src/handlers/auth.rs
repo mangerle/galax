@@ -117,7 +117,8 @@ fn is_user_record_valid(
 /// 鉴权回查:统一复用配置仓库的权威共享快照，
 /// 校验用户存在、角色未变且令牌签发时刻不早于最近改密/变更时间。
 ///
-/// - 配置源瞬时故障时，若已有内存快照则继续校验该快照；若连快照都没有则 fail-open 放行并递增告警指标。
+/// - 配置源瞬时故障时，若已有内存快照则继续校验该快照；若连快照都没有则 fail-closed 拒绝放行并递增告警指标，
+///   防止存储异常期间已吊销或已删除账号的令牌绕过撤销检查。
 async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole, iat: u64) -> bool {
     let cfg = match state.load_config_cached().await {
         Ok(cfg) => Some(cfg),
@@ -132,9 +133,9 @@ async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole,
     match cfg {
         Some(cfg) => is_user_record_valid(&cfg.admin().users, username, role, iat),
         None => {
-            // 存储故障且无任何快照:放行(撤销检查暂时失效,指标可告警)
+            log::error!("鉴权回查读取配置失败且无历史快照，按 fail-closed 策略拒绝放行");
             state.metrics.record_auth_fail_open();
-            true
+            false
         }
     }
 }
