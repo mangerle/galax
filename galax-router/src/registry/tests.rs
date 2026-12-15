@@ -983,6 +983,43 @@ fn test_compact_host_bucket_and_promotion_to_sharded() {
     );
 }
 
+#[test]
+fn test_sharded_bucket_demotes_to_compact_after_removals() {
+    use crate::registry::builder::{COMPACT_BUCKET_PATH_THRESHOLD, HostBucket};
+
+    let routes: Vec<RouteDefinition> = (0..=COMPACT_BUCKET_PATH_THRESHOLD)
+        .map(|i| {
+            let mut def = RouteDefinition::new(format!("r-{i}"), "lb://svc");
+            def.predicates = Predicates {
+                path: Some(vec![format!("/svc-{i}/v1/items")]),
+                ..Default::default()
+            };
+            def
+        })
+        .collect();
+    let registry = RouteRegistry::new(routes).expect("超阈值路由应构建成功");
+    assert!(matches!(
+        registry.global_bucket.as_ref(),
+        HostBucket::Sharded { .. }
+    ));
+
+    let removed = registry.with_removed_route("r-0").expect("移除路由应成功");
+    assert!(
+        matches!(removed.global_bucket.as_ref(), HostBucket::Compact { .. }),
+        "路径数回落到阈值以内后应降级为紧凑桶"
+    );
+    assert!(
+        removed
+            .match_route_fast_entry("/svc-0/v1/items", "GET", None, |_, _| {})
+            .is_none()
+    );
+    assert!(
+        removed
+            .match_route_fast_entry("/svc-1/v1/items", "GET", None, |_, _| {})
+            .is_some()
+    );
+}
+
 mod property_tests {
     use super::*;
     use proptest::prelude::*;

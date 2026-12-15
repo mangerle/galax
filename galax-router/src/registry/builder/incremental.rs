@@ -294,6 +294,32 @@ fn apply_deltas_to_sharded_bucket<T>(
     if unprefixed.is_none() && seg1_shards.is_empty() && seg2_shards.is_empty() {
         return Arc::new(HostBucket::Empty);
     }
+
+    let total_paths = unprefixed
+        .as_ref()
+        .map_or(0, |leaf| leaf.path_entries.len())
+        + seg1_shards
+            .values()
+            .map(|leaf| leaf.path_entries.len())
+            .sum::<usize>()
+        + seg2_shards
+            .values()
+            .map(|leaf| leaf.path_entries.len())
+            .sum::<usize>();
+    if total_paths <= COMPACT_BUCKET_PATH_THRESHOLD {
+        let mut paths: PathBuilderMap<T> = HashMap::with_capacity(total_paths);
+        if let Some(leaf) = unprefixed.as_ref() {
+            copy_leaf_paths(leaf, &mut paths);
+        }
+        for leaf in seg1_shards.values() {
+            copy_leaf_paths(leaf, &mut paths);
+        }
+        for leaf in seg2_shards.values() {
+            copy_leaf_paths(leaf, &mut paths);
+        }
+        return Arc::new(build_host_bucket(paths));
+    }
+
     let min_order = recompute_sharded_min_order(unprefixed.as_ref(), &seg1_shards, &seg2_shards);
     Arc::new(HostBucket::Sharded {
         unprefixed,
