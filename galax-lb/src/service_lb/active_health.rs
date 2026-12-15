@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use futures::stream::{StreamExt, iter};
-use galax_model::{HealthCheckConfig, ServiceInstance};
+use galax_model::{HealthCheckConfig, HealthCheckType, ServiceInstance};
 use parking_lot::Mutex;
 use pingora_load_balancing::Backend;
 use pingora_load_balancing::health_check::HealthCheck;
@@ -46,7 +46,7 @@ impl ActiveHealthTracker {
             HealthCheckRuntimeConfig::from_config(health_check_cfg, service_name, fallback_sni);
 
         let (health_map, backends) = if hc_runtime.enabled {
-            build_initial_maps(nodes, hc_runtime.default_port, None, None)
+            build_initial_maps(nodes, hc_runtime.is_tls, None, None)
         } else {
             (HashMap::new(), HashMap::new())
         };
@@ -77,6 +77,10 @@ impl ActiveHealthTracker {
         let mut rebuilt_hc = false;
         if !hc_cfg.used_sni
             && let Some(raw_cfg) = hc_cfg.raw_config.as_ref()
+            && matches!(
+                raw_cfg.check_type,
+                HealthCheckType::Http | HealthCheckType::Https
+            )
             && let Some(sni) = nodes.iter().find_map(|n| n.instance.sni_host.as_deref())
         {
             let old_host = hc_cfg.probe_host.clone();
@@ -104,7 +108,7 @@ impl ActiveHealthTracker {
             Some(&**prev_backends)
         };
         let (new_health, new_backends) =
-            build_initial_maps(nodes, hc_cfg.default_port, Some(&old_health), prev_ref);
+            build_initial_maps(nodes, hc_cfg.is_tls, Some(&old_health), prev_ref);
         self.health_map.store(Arc::new(new_health));
         self.health_backends.store(Arc::new(new_backends));
     }
@@ -125,7 +129,7 @@ impl ActiveHealthTracker {
                     HealthCheckRuntimeConfig::from_config(Some(cfg), service_name, fallback_sni);
                 let old_health = self.health_map.load();
                 let (new_health, new_backends) =
-                    build_initial_maps(all_nodes, hc_runtime.default_port, Some(&old_health), None);
+                    build_initial_maps(all_nodes, hc_runtime.is_tls, Some(&old_health), None);
                 self.health_map.store(Arc::new(new_health));
                 self.health_backends.store(Arc::new(new_backends));
                 *self.last_check_at.lock() = None;
@@ -207,7 +211,7 @@ impl ActiveHealthTracker {
         let Some(checker) = hc_cfg.checker.as_ref() else {
             return false;
         };
-        let default_port = hc_cfg.default_port;
+        let is_tls = hc_cfg.is_tls;
         let probe_timeout = hc_cfg.probe_timeout;
 
         let health_map = self.health_map.load_full();
@@ -226,7 +230,7 @@ impl ActiveHealthTracker {
                             checker.as_ref(),
                             state_c.as_deref(),
                             backend_c.as_ref(),
-                            default_port,
+                            is_tls,
                             probe_timeout,
                             metrics,
                         )
@@ -248,7 +252,7 @@ impl ActiveHealthTracker {
                     checker.as_ref(),
                     state,
                     backend,
-                    default_port,
+                    is_tls,
                     probe_timeout,
                     metrics,
                 )
@@ -284,7 +288,7 @@ impl ActiveHealthTracker {
 
 fn build_initial_maps(
     nodes: &[Arc<LbNode>],
-    default_port: u16,
+    is_tls: bool,
     old_health: Option<&HashMap<String, Arc<HealthState>>>,
     prev_backends: Option<&HashMap<String, Backend>>,
 ) -> (HashMap<String, Arc<HealthState>>, HashMap<String, Backend>) {
@@ -298,7 +302,7 @@ fn build_initial_maps(
         new_health.insert(id.clone(), st);
         inst_refs.push(node.instance.clone());
     }
-    let backends = build_health_backends(&inst_refs, default_port, prev_backends);
+    let backends = build_health_backends(&inst_refs, is_tls, prev_backends);
     (new_health, backends)
 }
 
@@ -307,11 +311,11 @@ async fn check_one_node(
     checker: &(dyn HealthCheck + Send + Sync),
     state: Option<&HealthState>,
     prebuild_backend: Option<&Backend>,
-    default_port: u16,
+    is_tls: bool,
     probe_timeout: Duration,
     metrics: &LoadBalancerMetrics,
 ) -> bool {
-    let port = node.instance.effective_port(default_port == 443);
+    let port = node.instance.effective_port(is_tls);
     let backend = match prebuild_backend {
         Some(b) => b,
         None => {

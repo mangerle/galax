@@ -453,4 +453,34 @@ mod tests {
             .expect("缓存视图应随实例快照刷新");
         assert_eq!(picked.instance.instance_id, "b");
     }
+
+    #[test]
+    fn test_tcp_health_check_does_not_rebuild_for_sni() {
+        let hc_cfg = galax_model::HealthCheckConfig {
+            check_type: galax_model::HealthCheckType::Tcp,
+            interval_secs: 5,
+            timeout_ms: 1000,
+            consecutive_success: 2,
+            consecutive_failure: 3,
+            path: "/health".to_string(),
+            parallel: false,
+        };
+        let lb = ServiceLoadBalancer::new(
+            "tcp-svc".to_string(),
+            Vec::new(),
+            LbPolicy::RoundRobin,
+            Some(&hc_cfg),
+        );
+        let initial_hc = lb.active_health.config.load();
+        assert!(!initial_hc.used_sni);
+        assert_eq!(initial_hc.probe_host, "tcp-svc");
+
+        let mut inst = mk_inst("tcp-1", 8080);
+        inst.sni_host = Some("api.internal.example".to_string());
+        lb.update_instances_snapshot(&[Arc::new(inst)]);
+
+        let after_hc = lb.active_health.config.load();
+        assert!(!after_hc.used_sni, "TCP 探针不使用 Host 头");
+        assert_eq!(after_hc.probe_host, "tcp-svc");
+    }
 }

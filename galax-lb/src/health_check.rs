@@ -17,7 +17,8 @@ pub(crate) struct HealthCheckRuntimeConfig {
     pub enabled: bool,
     pub interval: Duration,
     pub parallel: bool,
-    pub default_port: u16,
+    /// 主动探测是否按 TLS 协议执行（用于端口 0 回落与探测目标端口判定）
+    pub is_tls: bool,
     pub probe_timeout: Duration,
     pub checker: Option<Arc<dyn HealthCheck + Send + Sync>>,
     /// 保留原始配置副本，便于在冷启动无实例导致未解析出 `sni_host` 时后续动态重建探针。
@@ -34,7 +35,7 @@ impl Default for HealthCheckRuntimeConfig {
             enabled: false,
             interval: Duration::from_secs(DEFAULT_HEALTH_INTERVAL_SECS),
             parallel: false,
-            default_port: 80,
+            is_tls: false,
             probe_timeout: Duration::from_secs(3),
             checker: None,
             raw_config: None,
@@ -54,11 +55,11 @@ impl HealthCheckRuntimeConfig {
         let Some(cfg) = cfg else {
             return Self::default();
         };
-        let default_port = if cfg.check_type == HealthCheckType::Https {
-            443
-        } else {
-            80
-        };
+        let is_tls = cfg.check_type == HealthCheckType::Https;
+        let uses_host_header = matches!(
+            cfg.check_type,
+            HealthCheckType::Http | HealthCheckType::Https
+        );
         // 为单次异步探测追加总超时保护（覆盖 DNS/写超时/挂死场景）
         let probe_timeout = Duration::from_millis(cfg.timeout_ms.max(100))
             .saturating_add(Duration::from_millis(500));
@@ -68,11 +69,11 @@ impl HealthCheckRuntimeConfig {
             enabled: true,
             interval: Duration::from_secs(cfg.interval_secs.max(1)),
             parallel: cfg.parallel,
-            default_port,
+            is_tls,
             probe_timeout,
             checker: Some(checker),
             raw_config: Some(cfg.clone()),
-            used_sni: fallback_sni.is_some(),
+            used_sni: uses_host_header && fallback_sni.is_some(),
             probe_host: host_header.to_string(),
         }
     }
@@ -172,13 +173,12 @@ impl HealthState {
 /// 预构建实例的健康检查 `Backend` 映射，避免在每轮探测循环中重复格式化地址与构造。
 pub(crate) fn build_health_backends(
     instances: &[Arc<ServiceInstance>],
-    default_port: u16,
+    is_tls: bool,
     prev: Option<&HashMap<String, Backend>>,
 ) -> HashMap<String, Backend> {
-    let is_https = default_port == 443;
     let mut map = HashMap::with_capacity(instances.len());
     for inst in instances {
-        let port = inst.effective_port(is_https);
+        let port = inst.effective_port(is_tls);
         let addr = match inst.ip.parse::<std::net::IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port).to_string(),
             Err(_) => format!("{}:{}", inst.ip, port),
