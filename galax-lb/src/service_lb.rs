@@ -14,7 +14,7 @@ use crate::node::LbNode;
 mod active_health;
 mod outlier;
 
-use active_health::ActiveHealthTracker;
+use active_health::{ActiveHealthTracker, HealthCheckSlotGuard};
 use outlier::PassiveOutlierTracker;
 
 /// 单个服务的负载均衡器容器。
@@ -284,18 +284,23 @@ impl ServiceLoadBalancer {
     }
 
     /// 无锁前置门控：检查健康检查是否启用、间隔是否到期并抢占执行槽位。
-    pub(crate) fn try_acquire_health_check_slot(&self, now: Instant) -> bool {
+    ///
+    /// 返回的守卫须持有至 [`Self::run_health_check_acquired`] 完成，取消时随 future 析构释放。
+    pub(crate) fn try_acquire_health_check_slot(
+        &self,
+        now: Instant,
+    ) -> Option<HealthCheckSlotGuard<'_>> {
         self.active_health.try_acquire_slot(now)
     }
 
     /// 执行一轮健康检查（自动先尝试抢占执行槽位）。
     pub async fn run_health_check(&self) {
-        if self.try_acquire_health_check_slot(Instant::now()) {
+        if let Some(_slot) = self.try_acquire_health_check_slot(Instant::now()) {
             self.run_health_check_acquired().await;
         }
     }
 
-    /// 在已通过 [`Self::try_acquire_health_check_slot`] 抢占槽位的前提下执行探测。
+    /// 在已持有槽位守卫的前提下执行探测。
     pub(crate) async fn run_health_check_acquired(&self) {
         let nodes = self.all_nodes.load_full();
         if self

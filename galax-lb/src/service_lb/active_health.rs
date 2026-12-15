@@ -14,6 +14,17 @@ use crate::health_check::{HealthCheckRuntimeConfig, HealthState, build_health_ba
 use crate::metrics::LoadBalancerMetrics;
 use crate::node::LbNode;
 
+/// 主动健康检查执行槽位守卫：持有期间阻止同服务并发探测，析构自动释放。
+pub(crate) struct HealthCheckSlotGuard<'a> {
+    in_progress: &'a AtomicBool,
+}
+
+impl Drop for HealthCheckSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.in_progress.store(false, Ordering::Release);
+    }
+}
+
 /// 主动健康检查跟踪器：管理探针配置、节点状态表、调度槽位并发控制及并行/串行探活执行。
 pub(super) struct ActiveHealthTracker {
     pub(super) config: ArcSwap<HealthCheckRuntimeConfig>,
@@ -136,17 +147,20 @@ impl ActiveHealthTracker {
     }
 
     /// 无锁前置门控：检查健康检查是否启用、间隔是否到期并抢占执行槽位。
-    pub(super) fn try_acquire_slot(&self, now: Instant) -> bool {
+    ///
+    /// 返回的守卫在析构时释放并发槽位；调用方必须将其持有至探测 future 结束（含取消场景），
+    /// 避免排队前抢占导致未执行探测的服务永久停留在进行中状态。
+    pub(super) fn try_acquire_slot(&self, now: Instant) -> Option<HealthCheckSlotGuard<'_>> {
         let hc_cfg = self.config.load();
         if !hc_cfg.enabled || hc_cfg.checker.is_none() {
-            return false;
+            return None;
         }
         {
             let last_guard = self.last_check_at.lock();
             if let Some(last) = *last_guard
                 && now.duration_since(last) < hc_cfg.interval
             {
-                return false;
+                return None;
             }
         }
         if self
@@ -154,7 +168,7 @@ impl ActiveHealthTracker {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return false;
+            return None;
         }
         // 二次检查间隔防止并发抢占与更新间隔竞态
         let mut last_guard = self.last_check_at.lock();
@@ -162,26 +176,20 @@ impl ActiveHealthTracker {
             && now.duration_since(last) < hc_cfg.interval
         {
             self.check_in_progress.store(false, Ordering::Release);
-            return false;
+            return None;
         }
         *last_guard = Some(now);
-        true
+        Some(HealthCheckSlotGuard {
+            in_progress: &self.check_in_progress,
+        })
     }
 
-    /// 在已抢占槽位的前提下执行探测，返回是否存在健康状态变化。
+    /// 在已持有槽位守卫的前提下执行探测，返回是否存在健康状态变化。
     pub(super) async fn run_probe_acquired(
         &self,
         nodes: &[Arc<LbNode>],
         metrics: &LoadBalancerMetrics,
     ) -> bool {
-        struct CheckGuard<'a>(&'a AtomicBool);
-        impl Drop for CheckGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _guard = CheckGuard(&self.check_in_progress);
-
         let hc_cfg = self.config.load_full();
         let Some(checker) = hc_cfg.checker.as_ref() else {
             return false;
@@ -336,4 +344,63 @@ async fn check_one_node(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_model::HealthCheckType;
+
+    fn tracker_with_tcp_check() -> ActiveHealthTracker {
+        let cfg = HealthCheckConfig {
+            check_type: HealthCheckType::Tcp,
+            path: "/health".to_string(),
+            interval_secs: 10,
+            timeout_ms: 100,
+            consecutive_success: 2,
+            consecutive_failure: 2,
+            parallel: false,
+        };
+        ActiveHealthTracker::new("svc", &[], Some(&cfg))
+    }
+
+    #[test]
+    fn test_slot_guard_blocks_concurrent_probe_and_releases_on_drop() {
+        let tracker = tracker_with_tcp_check();
+        let now = Instant::now();
+        let slot = tracker.try_acquire_slot(now).expect("首次应抢占成功");
+        assert!(
+            tracker
+                .try_acquire_slot(now + Duration::from_secs(20))
+                .is_none(),
+            "探测执行期间必须阻止同服务并发抢占"
+        );
+        drop(slot);
+        assert!(
+            tracker
+                .try_acquire_slot(now + Duration::from_secs(20))
+                .is_some(),
+            "守卫析构后必须释放并发槽位"
+        );
+    }
+
+    #[test]
+    fn test_slot_respects_interval_after_release() {
+        let tracker = tracker_with_tcp_check();
+        let now = Instant::now();
+        let slot = tracker.try_acquire_slot(now).expect("首次应抢占成功");
+        drop(slot);
+        assert!(
+            tracker
+                .try_acquire_slot(now + Duration::from_secs(5))
+                .is_none(),
+            "未到检查间隔不得再次抢占"
+        );
+        assert!(
+            tracker
+                .try_acquire_slot(now + Duration::from_secs(10))
+                .is_some(),
+            "到达检查间隔后应允许再次抢占"
+        );
+    }
 }

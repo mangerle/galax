@@ -54,21 +54,20 @@ impl LoadBalancerRegistry {
     ///
     /// 使用惰性 stream 与 `buffer_unordered` 直接在受管 Future 内限制并发，
     /// 不再为每个到期服务派生一个等待信号量的任务，避免大规模服务场景下任务堆积。
+    /// 槽位抢占在并发流项真正被 poll 时执行并持有 RAII 守卫，确保被取消或尚在排队的项
+    /// 不会遗留 `check_in_progress` 占用。
     pub async fn run_all_health_checks(&self) {
-        let now = Instant::now();
-        let lbs: Vec<Arc<ServiceLoadBalancer>> = self
-            .ready_cache
-            .load()
-            .values()
-            .filter(|lb| lb.try_acquire_health_check_slot(now))
-            .cloned()
-            .collect();
+        let lbs: Vec<Arc<ServiceLoadBalancer>> =
+            self.ready_cache.load().values().cloned().collect();
         if lbs.is_empty() {
             return;
         }
 
         futures::stream::iter(lbs)
             .map(|lb| async move {
+                let Some(_slot) = lb.try_acquire_health_check_slot(Instant::now()) else {
+                    return;
+                };
                 if let Err(panic) = std::panic::AssertUnwindSafe(lb.run_health_check_acquired())
                     .catch_unwind()
                     .await
