@@ -1,12 +1,10 @@
-pub mod builder;
-pub mod fallback;
-pub mod matcher;
-pub mod path_util;
+mod builder;
+mod fallback;
+mod matcher;
+mod path_util;
 
 #[cfg(test)]
 mod tests;
-
-pub use fallback::RouteChain;
 
 use std::collections::HashMap;
 use std::sync::Arc;

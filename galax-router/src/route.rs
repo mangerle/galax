@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 /// 编译期预计算的方法位掩码（覆盖标准 HTTP 方法，热路径单次按位与判定）。
 #[derive(Debug, Clone)]
-pub struct MethodMask {
+pub(crate) struct MethodMask {
     /// `u16` 比特位覆盖 GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS/CONNECT/TRACE，
     /// 最高位 `1 << 15` 置 1 表示未配置方法限制（匹配任意方法）。
     bits: u16,
@@ -76,7 +76,7 @@ impl MethodMask {
 
 /// 编译期预规范化的 Host 匹配模式，避免每次请求重复执行 IPv6 解析与去尾点分配。
 #[derive(Debug, Clone)]
-pub enum CompiledHostPattern {
+pub(crate) enum CompiledHostPattern {
     /// 全局通配 `*`
     Any,
     /// 精确匹配（已去除方括号、尾点并完成 IPv6 规范化）
