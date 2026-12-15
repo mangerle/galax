@@ -14,15 +14,32 @@ use super::{
 
 const SEG1_SHARDS: u16 = 256;
 const SEG2_SHARDS: u16 = 1024;
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+const FNV_SEGMENT_SEPARATOR: u64 = 0xff;
 
 #[inline]
-fn fnv1a_segment(acc: u64, seg: &str) -> u64 {
-    let mut hash = acc;
+fn fnv1a_segment(mut hash: u64, seg: &str) -> u64 {
     for byte in seg.as_bytes() {
         hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash
+}
+
+#[inline]
+fn fnv1a_first_segment(s1: &str) -> u64 {
+    fnv1a_segment(FNV_OFFSET_BASIS, s1)
+}
+
+#[inline]
+fn fnv1a_second_segment(first_hash: u64, s2: &str) -> u64 {
+    fnv1a_segment(first_hash ^ FNV_SEGMENT_SEPARATOR, s2)
+}
+
+#[inline]
+fn shard_index(hash: u64, shard_count: u16) -> u16 {
+    (hash as u16) % shard_count
 }
 
 /// 判断路径段是否为字面静态段（不包含参数花括号或通配星号）。
@@ -46,13 +63,11 @@ pub(crate) fn shard_key_for_segments(path: &str, literal_request: bool) -> Bucke
     }
     match segs.next() {
         Some(s2) if literal_request || is_static_segment(s2) => {
-            let h = fnv1a_segment(fnv1a_segment(0xcbf29ce484222325, s1) ^ 0xff, s2);
-            BucketShardKey::Prefix2((h as u16) % SEG2_SHARDS)
+            let h1 = fnv1a_first_segment(s1);
+            let h2 = fnv1a_second_segment(h1, s2);
+            BucketShardKey::Prefix2(shard_index(h2, SEG2_SHARDS))
         }
-        _ => {
-            let h = fnv1a_segment(0xcbf29ce484222325, s1);
-            BucketShardKey::Prefix1((h as u16) % SEG1_SHARDS)
-        }
+        _ => BucketShardKey::Prefix1(shard_index(fnv1a_first_segment(s1), SEG1_SHARDS)),
     }
 }
 
@@ -62,18 +77,18 @@ pub(crate) fn request_lookup_shards(path: &str) -> [Option<BucketShardKey>; 3] {
     let mut segs = path.split('/').filter(|s| !s.is_empty());
     match (segs.next(), segs.next()) {
         (Some(s1), Some(s2)) => {
-            let h1 = fnv1a_segment(0xcbf29ce484222325, s1);
-            let h2 = fnv1a_segment(h1 ^ 0xff, s2);
+            let h1 = fnv1a_first_segment(s1);
+            let h2 = fnv1a_second_segment(h1, s2);
             [
-                Some(BucketShardKey::Prefix2((h2 as u16) % SEG2_SHARDS)),
-                Some(BucketShardKey::Prefix1((h1 as u16) % SEG1_SHARDS)),
+                Some(BucketShardKey::Prefix2(shard_index(h2, SEG2_SHARDS))),
+                Some(BucketShardKey::Prefix1(shard_index(h1, SEG1_SHARDS))),
                 Some(BucketShardKey::Unprefixed),
             ]
         }
         (Some(s1), None) => {
-            let h1 = fnv1a_segment(0xcbf29ce484222325, s1);
+            let h1 = fnv1a_first_segment(s1);
             [
-                Some(BucketShardKey::Prefix1((h1 as u16) % SEG1_SHARDS)),
+                Some(BucketShardKey::Prefix1(shard_index(h1, SEG1_SHARDS))),
                 Some(BucketShardKey::Unprefixed),
                 None,
             ]
