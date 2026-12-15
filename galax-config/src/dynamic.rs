@@ -33,8 +33,15 @@ pub fn parse_dynamic_config(content: &str) -> ConfigStoreResult<DynamicConfig> {
 pub(crate) fn deserialize_dynamic_config(content: &str) -> ConfigStoreResult<DynamicConfig> {
     let mut config: DynamicConfig = yaml_serde::from_str(content)
         .map_err(|error| StoreError::Backend(format!("解析动态配置内容失败: {error}")))?;
+    normalize_dynamic_config_ids(&mut config);
+    Ok(config)
+}
+
+/// 为缺失 id 的发现源生成稳定兜底标识。
+///
+/// 供 YAML/JSON 解码与持久化边界校验统一复用，保证发现源在下游增删与 diff 前已具备定位键。
+pub(crate) fn normalize_dynamic_config_ids(config: &mut DynamicConfig) {
     for source in &mut config.discovery_sources {
         source.ensure_id();
     }
-    Ok(config)
 }

@@ -30,6 +30,20 @@ fn decorate_backend_error(operation: &str, error: StoreError) -> StoreError {
     }
 }
 
+/// 在阻塞线程池执行配置编解码任务，并统一转换阻塞任务 join 失败错误。
+async fn run_blocking<T>(
+    operation: &str,
+    task: impl FnOnce() -> ConfigStoreResult<T> + Send + 'static,
+) -> ConfigStoreResult<T>
+where
+    T: Send + 'static,
+{
+    let join_operation = operation.to_string();
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
+}
+
 /// 在阻塞线程池解析并校验 YAML 动态配置。
 ///
 /// `operation` 描述调用现场（如“从 Nacos 加载配置(...)”），统一作为错误上下文
@@ -42,13 +56,12 @@ pub async fn parse_dynamic_config_blocking(
     content: String,
     operation: &str,
 ) -> ConfigStoreResult<DynamicConfig> {
-    let operation = operation.to_string();
-    let join_operation = operation.clone();
-    tokio::task::spawn_blocking(move || {
-        parse_dynamic_config(&content).map_err(|error| decorate_backend_error(&operation, error))
+    let task_operation = operation.to_string();
+    run_blocking(operation, move || {
+        parse_dynamic_config(&content)
+            .map_err(|error| decorate_backend_error(&task_operation, error))
     })
     .await
-    .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
 }
 
 /// 在阻塞线程池仅反序列化 YAML 动态配置（不做全量语义校验）。
@@ -60,14 +73,12 @@ pub(crate) async fn deserialize_dynamic_config_blocking(
     content: String,
     operation: &str,
 ) -> ConfigStoreResult<DynamicConfig> {
-    let operation = operation.to_string();
-    let join_operation = operation.clone();
-    tokio::task::spawn_blocking(move || {
+    let task_operation = operation.to_string();
+    run_blocking(operation, move || {
         deserialize_dynamic_config(&content)
-            .map_err(|error| decorate_backend_error(&operation, error))
+            .map_err(|error| decorate_backend_error(&task_operation, error))
     })
     .await
-    .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
 }
 
 /// 仅反序列化 JSON 配置快照并规范化发现源 ID，不执行全量语义校验。
@@ -76,9 +87,7 @@ pub(crate) async fn deserialize_dynamic_config_blocking(
 pub(crate) fn deserialize_json_snapshot(content: &str) -> ConfigStoreResult<DynamicConfig> {
     let mut config: DynamicConfig = serde_json::from_str(content)
         .map_err(|error| StoreError::Backend(format!("反序列化配置快照 JSON 失败: {error}")))?;
-    for source in &mut config.discovery_sources {
-        source.ensure_id();
-    }
+    crate::dynamic::normalize_dynamic_config_ids(&mut config);
     Ok(config)
 }
 
@@ -96,14 +105,12 @@ pub(crate) async fn deserialize_json_snapshot_blocking(
     content: String,
     operation: &str,
 ) -> ConfigStoreResult<DynamicConfig> {
-    let operation = operation.to_string();
-    let join_operation = operation.clone();
-    tokio::task::spawn_blocking(move || {
+    let task_operation = operation.to_string();
+    run_blocking(operation, move || {
         deserialize_json_snapshot(&content)
-            .map_err(|error| decorate_backend_error(&operation, error))
+            .map_err(|error| decorate_backend_error(&task_operation, error))
     })
     .await
-    .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
 }
 
 /// 在阻塞线程池解码 JSON 动态配置快照并执行全量语义校验。
@@ -111,13 +118,12 @@ pub async fn decode_json_snapshot_blocking(
     content: String,
     operation: &str,
 ) -> ConfigStoreResult<DynamicConfig> {
-    let operation = operation.to_string();
-    let join_operation = operation.clone();
-    tokio::task::spawn_blocking(move || {
-        decode_json_snapshot(&content).map_err(|error| decorate_backend_error(&operation, error))
+    let task_operation = operation.to_string();
+    run_blocking(operation, move || {
+        decode_json_snapshot(&content)
+            .map_err(|error| decorate_backend_error(&task_operation, error))
     })
     .await
-    .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
 }
 
 /// 将动态配置序列化为 YAML 文本。
@@ -137,16 +143,15 @@ pub async fn validate_and_serialize_yaml_blocking(
     mut config: DynamicConfig,
     operation: &str,
 ) -> ConfigStoreResult<(DynamicConfig, String)> {
-    let operation = operation.to_string();
-    let join_operation = operation.clone();
-    tokio::task::spawn_blocking(move || {
+    let task_operation = operation.to_string();
+    run_blocking(operation, move || {
         validate_dynamic_config(&mut config)
-            .map_err(|error| decorate_backend_error(&operation, error))?;
-        let content = serialize_yaml_config(&config, &format!("{operation}序列化配置为 YAML"))?;
+            .map_err(|error| decorate_backend_error(&task_operation, error))?;
+        let content =
+            serialize_yaml_config(&config, &format!("{task_operation}序列化配置为 YAML"))?;
         Ok((config, content))
     })
     .await
-    .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
 }
 
 /// 在阻塞线程池执行语义校验并序列化为 JSON。
@@ -154,16 +159,15 @@ pub async fn validate_and_serialize_json_blocking(
     mut config: DynamicConfig,
     operation: &str,
 ) -> ConfigStoreResult<(DynamicConfig, String)> {
-    let operation = operation.to_string();
-    let join_operation = operation.clone();
-    tokio::task::spawn_blocking(move || {
+    let task_operation = operation.to_string();
+    run_blocking(operation, move || {
         validate_dynamic_config(&mut config)
-            .map_err(|error| decorate_backend_error(&operation, error))?;
-        let content = serialize_json_config(&config, &format!("{operation}序列化配置为 JSON"))?;
+            .map_err(|error| decorate_backend_error(&task_operation, error))?;
+        let content =
+            serialize_json_config(&config, &format!("{task_operation}序列化配置为 JSON"))?;
         Ok((config, content))
     })
     .await
-    .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
 }
 
 #[cfg(test)]
@@ -200,6 +204,17 @@ mod tests {
             1,
             "操作上下文不得重复拼接: {message}"
         );
+    }
+
+    #[tokio::test]
+    async fn blocking_yaml_validation_error_preserves_validation_variant() {
+        let error = parse_dynamic_config_blocking(
+            "routes:\n  - id: bad\n    uri: \"\"\n".to_string(),
+            "测试解析非法语义 YAML",
+        )
+        .await
+        .expect_err("语义校验失败应返回错误");
+        assert!(matches!(error, StoreError::Validation(_)));
     }
 
     #[tokio::test]
