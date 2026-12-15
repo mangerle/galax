@@ -58,8 +58,7 @@ pub async fn build_discovery_client_from_config(
                 password: password
                     .as_ref()
                     .map(|value| value.expose_secret().to_string()),
-            })
-            .await?;
+            });
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
         }
         DiscoveryConfig::Dns {

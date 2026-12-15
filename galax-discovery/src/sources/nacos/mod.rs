@@ -4,7 +4,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nacos_sdk::api::naming::{NamingService, NamingServiceBuilder};
 use nacos_sdk::api::props::ClientProps;
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 use crate::core::registry::WatchSender;
@@ -78,11 +78,11 @@ pub struct NacosDiscoveryClient {
 }
 
 impl NacosDiscoveryClient {
-    /// 异步初始化官方 Nacos Naming 客户端，支持用户名密码认证。
+    /// 构造 Nacos 发现客户端。
     ///
-    /// # Errors
-    /// 连接超时或 SDK 初始化失败时返回领域错误。
-    pub async fn new(params: NacosDiscoveryParams) -> DiscoveryResult<Self> {
+    /// 构造阶段不建立网络连接：NamingService 在首次查询或订阅时惰性创建并重试，
+    /// 使 Nacos 暂时不可达不会导致发现源从复合客户端中永久缺失。
+    pub fn new(params: NacosDiscoveryParams) -> Self {
         let NacosDiscoveryParams {
             id,
             server_addr,
@@ -91,28 +91,6 @@ impl NacosDiscoveryClient {
             username,
             password,
         } = params;
-        let (props, has_auth) =
-            build_nacos_client_props(server_addr, namespace, username, password);
-        let mut builder = NamingServiceBuilder::new(props);
-        if has_auth {
-            // 启用 Nacos HTTP 认证插件（官方 SDK 要求显式开启，否则用户名密码不生效）。
-            builder = builder.enable_auth_plugin_http();
-        }
-        // Nacos 服务端不可达时，SDK 内部 gRPC 连接重试会使 build() 长时间挂起，
-        // 阻塞控制面事件循环；5 秒超时后视为不可达返回错误。
-        let naming_service = tokio::time::timeout(Duration::from_secs(5), builder.build())
-            .await
-            .map_err(|_| DiscoveryError::OperationFailed {
-                source_id: id.clone(),
-                operation: "初始化 Nacos 服务发现客户端".to_string(),
-                details: "连接超时(5s),服务端不可达,请检查地址与网络".to_string(),
-            })?
-            .map_err(|error| DiscoveryError::OperationFailed {
-                source_id: id.clone(),
-                operation: "初始化 Nacos 服务发现客户端".to_string(),
-                details: format!("{error:?}"),
-            })?;
-
         let group_name = galax_model::NacosClientSpec {
             server_addr: "",
             namespace: None,
@@ -124,12 +102,16 @@ impl NacosDiscoveryClient {
 
         let backend = Arc::new(NacosBackend {
             id: id.clone(),
-            naming_service,
+            server_addr,
+            namespace,
+            username,
+            password,
             group_name,
+            service: OnceCell::new(),
         });
-        Ok(Self {
+        Self {
             source: SubscribeSource::new(id, "Nacos", backend),
-        })
+        }
     }
 }
 
@@ -173,8 +155,47 @@ impl DiscoveryClient for NacosDiscoveryClient {
 /// Nacos SDK 协议后端：只保留 SDK 操作、超时与实例映射。
 struct NacosBackend {
     id: String,
-    naming_service: NamingService,
+    server_addr: String,
+    namespace: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
     group_name: String,
+    service: OnceCell<NamingService>,
+}
+
+impl NacosBackend {
+    /// 惰性创建 NamingService；失败后下一次调用会重新尝试。
+    async fn naming_service(&self) -> DiscoveryResult<&NamingService> {
+        self.service
+            .get_or_try_init(|| async {
+                let (props, has_auth) = build_nacos_client_props(
+                    self.server_addr.clone(),
+                    self.namespace.clone(),
+                    self.username.clone(),
+                    self.password.clone(),
+                );
+                let mut builder = NamingServiceBuilder::new(props);
+                if has_auth {
+                    // 启用 Nacos HTTP 认证插件（官方 SDK 要求显式开启，否则用户名密码不生效）。
+                    builder = builder.enable_auth_plugin_http();
+                }
+                // Nacos 服务端不可达时，SDK 内部 gRPC 连接重试会使 build() 长时间挂起，
+                // 阻塞控制面事件循环；5 秒超时后视为不可达并允许下次重试。
+                tokio::time::timeout(NACOS_OP_TIMEOUT, builder.build())
+                    .await
+                    .map_err(|_| DiscoveryError::OperationFailed {
+                        source_id: self.id.clone(),
+                        operation: "初始化 Nacos 服务发现客户端".to_string(),
+                        details: "连接超时(5s),服务端不可达,请检查地址与网络".to_string(),
+                    })?
+                    .map_err(|error| DiscoveryError::OperationFailed {
+                        source_id: self.id.clone(),
+                        operation: "初始化 Nacos 服务发现客户端".to_string(),
+                        details: format!("{error:?}"),
+                    })
+            })
+            .await
+    }
 }
 
 #[async_trait]
@@ -182,9 +203,10 @@ impl SubscribeBackend for NacosBackend {
     type Entry = NacosSubscription;
 
     async fn fetch_service(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
+        let naming = self.naming_service().await?.clone();
         let instances = tokio::time::timeout(
             NACOS_OP_TIMEOUT,
-            self.naming_service.select_instances(
+            naming.select_instances(
                 service_name.to_string(),
                 Some(self.group_name.clone()),
                 Vec::new(),
@@ -219,16 +241,13 @@ impl SubscribeBackend for NacosBackend {
 
     async fn list_services(&self) -> DiscoveryResult<Vec<String>> {
         const PAGE_SIZE: i32 = 1000;
+        let naming = self.naming_service().await?.clone();
         let mut all = Vec::new();
         let mut page = 1;
         loop {
             let list = tokio::time::timeout(
                 NACOS_OP_TIMEOUT,
-                self.naming_service.get_service_list(
-                    page,
-                    PAGE_SIZE,
-                    Some(self.group_name.clone()),
-                ),
+                naming.get_service_list(page, PAGE_SIZE, Some(self.group_name.clone())),
             )
             .await
             .map_err(|_| {
@@ -263,6 +282,7 @@ impl SubscribeBackend for NacosBackend {
         service_name: &str,
         tx: watch::Sender<InstanceSnapshot>,
     ) -> DiscoveryResult<Self::Entry> {
+        let naming = self.naming_service().await?.clone();
         let listener = Arc::new(NacosListener {
             service_name: service_name.to_string(),
             group_name: self.group_name.clone(),
@@ -270,7 +290,7 @@ impl SubscribeBackend for NacosBackend {
         });
         let subscription = tokio::time::timeout(
             NACOS_OP_TIMEOUT,
-            self.naming_service.subscribe(
+            naming.subscribe(
                 service_name.to_string(),
                 Some(self.group_name.clone()),
                 Vec::new(),
@@ -299,9 +319,10 @@ impl SubscribeBackend for NacosBackend {
     }
 
     async fn unsubscribe(&self, service_name: &str, entry: &Self::Entry) -> DiscoveryResult<()> {
+        let naming = self.naming_service().await?.clone();
         tokio::time::timeout(
             NACOS_OP_TIMEOUT,
-            self.naming_service.unsubscribe(
+            naming.unsubscribe(
                 service_name.to_string(),
                 Some(self.group_name.clone()),
                 Vec::new(),
@@ -327,5 +348,25 @@ impl SubscribeBackend for NacosBackend {
                 anyhow::anyhow!("Nacos 取消订阅 [{}] 失败: {:?}", service_name, error),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constructor_does_not_require_reachable_server() {
+        let client = NacosDiscoveryClient::new(NacosDiscoveryParams {
+            id: "n1".to_string(),
+            server_addr: "http://127.0.0.1:1".to_string(),
+            namespace: None,
+            group_name: None,
+            username: None,
+            password: None,
+        });
+
+        assert_eq!(client.client_name(), "Nacos");
+        assert_eq!(client.client_id(), "n1");
     }
 }
