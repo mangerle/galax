@@ -93,7 +93,7 @@ pub(crate) fn effective_parent(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 判断防抖事件集合是否可能影响目标配置文件（含原子替换时的临时文件名）。
+/// 判断防抖事件集合是否可能影响目标配置文件（含原子替换时的唯一临时文件名）。
 pub fn touches_target(events: &[DebouncedEvent], target_path: &Path) -> bool {
     if events.is_empty() {
         return true;
@@ -101,11 +101,15 @@ pub fn touches_target(events: &[DebouncedEvent], target_path: &Path) -> bool {
     let Some(target_name) = target_path.file_name() else {
         return true;
     };
-    let tmp_name = format!(".{}.tmp", target_name.to_string_lossy());
+    let temp_prefix = format!(".{}.", target_name.to_string_lossy());
     events.iter().any(|ev| {
-        ev.path
-            .file_name()
-            .is_some_and(|name| name == target_name || name.to_string_lossy() == tmp_name)
+        ev.path.file_name().is_some_and(|name| {
+            if name == target_name {
+                return true;
+            }
+            let name = name.to_string_lossy();
+            name.starts_with(&temp_prefix) && name.ends_with(".tmp")
+        })
     })
 }
 
@@ -202,9 +206,19 @@ mod tests {
 
         let related: DebounceEventResult =
             Ok(DebouncedEventBatch::Events(vec![DebouncedEvent::new(
-                PathBuf::from("/etc/galax/.gateway.yaml.tmp"),
+                PathBuf::from("/etc/galax/.gateway.yaml.1234.99.tmp"),
                 DebouncedEventKind::Any,
             )]));
         assert!(should_notify_for_result(&related, target, "测试配置"));
+
+        let lock_file: DebounceEventResult =
+            Ok(DebouncedEventBatch::Events(vec![DebouncedEvent::new(
+                PathBuf::from("/etc/galax/.gateway.yaml.lock"),
+                DebouncedEventKind::Any,
+            )]));
+        assert!(
+            !should_notify_for_result(&lock_file, target, "测试配置"),
+            "锁定文件变化不应触发配置重读"
+        );
     }
 }

@@ -26,4 +26,5 @@ etcd-client = { workspace = true }
 notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 parking_lot = { workspace = true }
+fs2 = { workspace = true }
 prometheus = { workspace = true }

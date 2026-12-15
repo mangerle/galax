@@ -404,3 +404,52 @@ async fn test_local_modify_suppresses_watcher_self_reread() {
         "本地写回产生的 watcher 回读事件应被快照 diff 去重，不得重复通知"
     );
 }
+
+#[tokio::test]
+async fn test_multiple_store_instances_share_file_lock_without_lost_updates() {
+    let (_path, store_a) = setup(
+        "cross-process-lock",
+        "routes: []\nglobal_plugins: []\nservices: {}\n",
+    );
+    let store_b = FileConfigStore::new(_path.clone()).expect("第二实例构造应成功");
+    let store_a = Arc::new(store_a);
+    let store_b = Arc::new(store_b);
+    let barrier = Arc::new(tokio::sync::Barrier::new(12));
+    let mut handles = Vec::with_capacity(12);
+    for index in 0..12 {
+        let store = if index % 2 == 0 {
+            store_a.clone()
+        } else {
+            store_b.clone()
+        };
+        let barrier = barrier.clone();
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let route = RouteDefinition::new(format!("r{index}"), format!("lb://svc-{index}"));
+            let is_new = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = is_new.clone();
+            store
+                .modify_all(Box::new(move |cfg| {
+                    if let Some(pos) = cfg.routes.iter().position(|item| item.id == route.id) {
+                        cfg.routes[pos] = route;
+                    } else {
+                        cfg.routes.push(route);
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(())
+                }))
+                .await
+                .expect("跨实例并发写入应成功");
+            assert!(is_new.load(std::sync::atomic::Ordering::Relaxed));
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("并发写任务不应 panic");
+    }
+    let config = store_a.load_config().await.expect("读取最终配置应成功");
+    assert_eq!(
+        config.routes.len(),
+        12,
+        "排他文件锁应串行化多实例读改写，避免丢失更新"
+    );
+}

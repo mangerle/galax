@@ -145,6 +145,11 @@ dynamic_config:
   path: "./gateway-dynamic.yaml"
 ```
 
+> **File 配置源部署契约**：File 后端写入时使用同目录唯一临时文件 + `fsync` + 原子替换，并通过
+> `.{filename}.lock` 排他文件锁串行化多个本机进程的写入。文件锁属于 advisory lock，
+> 人工编辑或其他绕过本存储的工具必须避免与在线写入并发；多主机共享网络文件系统时需确认
+> 底层文件锁语义可靠，生产多副本管理端建议改用 MySQL / Nacos / etcd 配置源。
+
 ### 独立管理端配置 `console.yaml`
 
 ```yaml

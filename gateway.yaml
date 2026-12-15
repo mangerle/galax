@@ -120,6 +120,7 @@ dynamic_config:
   #   interval_ms: 1000   # 轮询间隔，默认 1000ms，范围 100..=3600000
   #   jitter_ms: 200      # 随机抖动上限，默认 200ms，必须 <= interval_ms
   # 本地文件配置源(切换回时替换上方 Mysql 配置即可):
+  # 写入经同目录排他锁串行化并原子落盘；人工编辑不得与在线写入并发，多副本管理端建议使用配置中心
   # type: "File"
   # path: "./gateway-dynamic.yaml"
   # Nacos 配置中心示例:
