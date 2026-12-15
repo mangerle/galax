@@ -20,18 +20,8 @@ use crate::engine::ProxyEngine;
 
 /// 将已选节点解析为可直接用于 Pingora 的 SocketAddr。
 fn peer_socket_addr(node: &LbNode, is_tls: bool) -> pingora::Result<SocketAddr> {
-    match node.socket_addr(is_tls) {
-        Some(addr) => Ok(addr),
-        None => {
-            let port = node.instance.effective_port(is_tls);
-            let ip = node
-                .instance
-                .ip
-                .parse()
-                .map_err(|_| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED))?;
-            Ok(SocketAddr::new(ip, port))
-        }
-    }
+    node.try_socket_addr(is_tls)
+        .map_err(|_| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED))
 }
 
 /// TLS 上游优先使用节点 SNI，未配置时回落服务名。

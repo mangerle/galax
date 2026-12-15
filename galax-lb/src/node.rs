@@ -1,5 +1,5 @@
 use galax_model::ServiceInstance;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{AddrParseError, IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -58,11 +58,23 @@ impl LbNode {
         InFlightGuard { node: self.clone() }
     }
 
-    /// 使用预解析 IP 与有效端口直接构造 [`SocketAddr`]（零字符串分配与解析）。
+    /// 解析节点目标地址为 [`SocketAddr`]，优先复用构造期预解析 IP。
+    ///
+    /// # Errors
+    /// 实例 IP 字符串不是合法 IP 地址时返回 [`AddrParseError`]。
+    #[inline]
+    pub fn try_socket_addr(&self, is_tls: bool) -> Result<SocketAddr, AddrParseError> {
+        let ip = match self.ip_addr {
+            Some(ip) => ip,
+            None => self.instance.ip.parse::<IpAddr>()?,
+        };
+        Ok(SocketAddr::new(ip, self.instance.effective_port(is_tls)))
+    }
+
+    /// 解析节点目标地址，IP 非法时返回 `None`。
     #[inline]
     pub fn socket_addr(&self, is_tls: bool) -> Option<SocketAddr> {
-        self.ip_addr
-            .map(|ip| SocketAddr::new(ip, self.instance.effective_port(is_tls)))
+        self.try_socket_addr(is_tls).ok()
     }
 }
 
