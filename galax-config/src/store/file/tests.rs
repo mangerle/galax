@@ -490,3 +490,27 @@ async fn test_file_change_source_graceful_shutdown_returns_promptly() {
         .await
         .expect("文件变更监听任务应在限定时间内优雅退出");
 }
+
+#[tokio::test]
+async fn test_file_lock_is_released_after_modify_error() {
+    let (_path, store) = setup(
+        "lock-release-on-error",
+        "routes: []\nglobal_plugins: []\nservices: {}\n",
+    );
+    let error = store
+        .modify_all(Box::new(|_| anyhow::bail!("模拟修改失败")))
+        .await
+        .expect_err("修改闭包失败应返回错误");
+    assert!(matches!(error, StoreError::Backend(_)));
+
+    let error = upsert_route(&store, RouteDefinition::new("bad", ""))
+        .await
+        .expect_err("校验失败应返回错误");
+    assert!(matches!(error, StoreError::Validation(_)));
+
+    upsert_route(&store, RouteDefinition::new("recovered", "lb://svc"))
+        .await
+        .expect("异常路径返回后文件锁与进程写锁应已释放，可继续写入");
+    let config = store.load_config().await.expect("读取最终配置应成功");
+    assert!(config.routes.iter().any(|route| route.id == "recovered"));
+}

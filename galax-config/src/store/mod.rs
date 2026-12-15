@@ -38,9 +38,15 @@ impl DynamicConfigSpec {
     pub async fn build(&self) -> ConfigStoreResult<Arc<dyn ConfigRuntime>> {
         let (backend, source): (Arc<dyn ConfigBackend>, Arc<dyn ConfigChangeSource>) = match self {
             DynamicConfigSpec::File { path } => {
-                let path = std::path::Path::new(path);
+                let path = std::path::PathBuf::from(path);
                 log::info!("正在初始化本地文件动态配置 [path={}]", path.display());
-                let backend = FileConfigStore::new(path)?;
+                let backend_path = path.clone();
+                let backend =
+                    tokio::task::spawn_blocking(move || FileConfigStore::new(backend_path))
+                        .await
+                        .map_err(|error| {
+                            StoreError::from_anyhow("构造文件配置仓库任务 join 失败", error.into())
+                        })??;
                 let source = backend.change_source();
                 (Arc::new(backend), Arc::new(source))
             }

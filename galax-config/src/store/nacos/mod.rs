@@ -204,10 +204,7 @@ impl NacosConfigStore {
         Ok(VersionedConfig::new(config, revision))
     }
 
-    async fn modify_all_inner(
-        &self,
-        modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<VersionedConfig> {
+    async fn modify_all_inner(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
         let _guard = self.write_lock.lock().await;
         let (content, cas_md5) = self.fetch_content_with_md5().await?;
         let operation = format!(
@@ -268,7 +265,7 @@ impl ConfigBackend for NacosConfigStore {
         self.load_config_inner().await
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
+    async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
         self.modify_all_inner(modify).await
     }
 }

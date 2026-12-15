@@ -192,10 +192,7 @@ mod tests {
             Ok(VersionedConfig::new(DynamicConfig::default(), revision))
         }
 
-        async fn modify_all(
-            &self,
-            _modify: ConfigModify<'_>,
-        ) -> ConfigStoreResult<VersionedConfig> {
+        async fn modify_all(&self, _modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
             let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
             Ok(VersionedConfig::new(DynamicConfig::default(), revision))
         }

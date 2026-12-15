@@ -154,9 +154,13 @@ impl ConfigNotification {
 
 /// 对象安全的配置修改闭包。
 ///
-/// 配置后端与运行期仓库均需支持对象分发，因此修改闭包统一装箱；
+/// # 设计原理（Why）
+/// 配置后端与运行期仓库均需支持对象分发，因此修改闭包统一装箱并约束为 `'static`。
+/// 拥有型闭包允许后端把「读取旧配置 → 执行闭包 → 校验序列化 → 持久化」整体移入单个
+/// 阻塞任务执行，避免在异步工作线程执行重型修改或跨多个异步阶段持有锁。
+///
 /// 闭包返回 `Err` 或修改后 `config.validate()` 失败时，本次写入整体放弃不落盘。
-pub type ConfigModify<'a> = Box<dyn FnOnce(&mut DynamicConfig) -> Result<()> + Send + 'a>;
+pub type ConfigModify = Box<dyn FnOnce(&mut DynamicConfig) -> Result<()> + Send + 'static>;
 
 /// 同一配置仓库实例内单调递增的配置修订号。
 ///
@@ -240,7 +244,7 @@ pub trait ConfigBackend: Send + Sync {
     ///
     /// 闭包返回 `Err` 或 `config.validate()` 失败时整体回滚/放弃写入，
     /// 且必须完整透传原始 [`StoreError`] 类型链。
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig>;
+    async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig>;
 }
 
 /// 配置仓库只读视图。
@@ -269,7 +273,7 @@ pub trait ConfigView: Send + Sync {
 #[async_trait]
 pub trait ConfigRuntime: ConfigView {
     /// 原子修改并立即提交权威快照、广播细粒度通知。
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()>;
+    async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<()>;
 
     /// 订阅细粒度配置变更通知流（含差异掩码与发现源增量）。
     async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>>;

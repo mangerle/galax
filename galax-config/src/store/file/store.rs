@@ -292,35 +292,28 @@ impl ConfigBackend for FileConfigStore {
         Ok(VersionedConfig::new(config, revision))
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
+    async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
         let _guard = self.write_lock.lock().await;
         let lock_path = self.lock_path.clone();
-        let file_lock = tokio::task::spawn_blocking(move || {
-            FileLockGuard::acquire(&lock_path, FILE_LOCK_TIMEOUT)
-        })
-        .await
-        .map_err(|e| StoreError::from_anyhow("获取文件配置写锁任务 join 失败", e.into()))??;
-        let path = self.path.clone();
-        let mut config = tokio::task::spawn_blocking(move || Self::load_for_update(&path))
-            .await
-            .map_err(|e| StoreError::from_anyhow("读取配置任务 join 失败", e.into()))??;
-        // 保留原始 StoreError（Conflict / NotFound / Validation）以便上层精准映射 HTTP 状态码
-        modify(&mut config).map_err(|e| StoreError::from_anyhow("修改配置", e))?;
         let path = self.path.clone();
         let revision_clock = self.revision_clock.clone();
-        let written = tokio::task::spawn_blocking(move || -> ConfigStoreResult<VersionedConfig> {
+        tokio::task::spawn_blocking(move || -> ConfigStoreResult<VersionedConfig> {
+            // 跨进程文件锁、读取、闭包修改、校验序列化与原子写全部收敛在单个阻塞任务中，
+            // 锁守卫不会跨越任何异步 await 点，异常路径由 RAII 自动释放锁。
+            let _file_lock = FileLockGuard::acquire(&lock_path, FILE_LOCK_TIMEOUT)?;
+            let mut config =
+                Self::load_for_update(&path).map_err(|error| error.with_context("读取配置"))?;
+            // 保留原始 StoreError（Conflict / NotFound / Validation）以便上层精准映射 HTTP 状态码
+            modify(&mut config).map_err(|error| StoreError::from_anyhow("修改配置", error))?;
             crate::store::validate_dynamic_config(&mut config)?;
             let content = serialize_yaml_config(&config, "序列化配置内容为 YAML")?;
             // 在原子替换前预留修订号，保证本次写入与后续外部观测的修订号严格递增。
             let revision = revision_clock.next_revision();
-            if let Err(err) = Self::write_atomic(&path, &content) {
-                return Err(StoreError::from_anyhow("写回配置", err));
-            }
+            Self::write_atomic(&path, &content)
+                .map_err(|error| StoreError::from_anyhow("写回配置", error))?;
             Ok(VersionedConfig::new(config, revision))
         })
         .await
-        .map_err(|e| StoreError::from_anyhow("写回配置任务 join 失败", e.into()))??;
-        drop(file_lock);
-        Ok(written)
+        .map_err(|error| StoreError::from_anyhow("文件配置修改任务 join 失败", error.into()))?
     }
 }

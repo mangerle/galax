@@ -170,7 +170,7 @@ impl ConfigBackend for MysqlConfigStore {
         })
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
+    async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
         let mut tx = with_timeout("开启 MySQL 配置事务", QUERY_TIMEOUT, async {
             self.pool.begin().await.context("开启 MySQL 事务失败")
         })

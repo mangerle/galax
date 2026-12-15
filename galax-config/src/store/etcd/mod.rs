@@ -157,7 +157,7 @@ impl EtcdConfigStore {
 
     async fn modify_all_snapshot_inner(
         &self,
-        modify: ConfigModify<'_>,
+        modify: ConfigModify,
     ) -> ConfigStoreResult<VersionedConfig> {
         let _guard = self.write_lock.lock().await;
         let state = fetch_key_state(&self.client, &self.key).await?;
@@ -190,7 +190,7 @@ impl ConfigBackend for EtcdConfigStore {
         self.load_config_inner().await
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
+    async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
         self.modify_all_snapshot_inner(modify).await
     }
 }

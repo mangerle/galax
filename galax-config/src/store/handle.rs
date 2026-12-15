@@ -91,7 +91,7 @@ mod tests {
 
         async fn modify_all(
             &self,
-            modify: crate::store::ConfigModify<'_>,
+            modify: crate::store::ConfigModify,
         ) -> ConfigStoreResult<VersionedConfig> {
             let mut config = DynamicConfig::default();
             modify(&mut config).map_err(|error| StoreError::from_anyhow("测试修改", error))?;

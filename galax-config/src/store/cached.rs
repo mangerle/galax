@@ -323,10 +323,7 @@ impl CachedConfigStore {
         })
     }
 
-    async fn commit_modify(
-        &self,
-        modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    async fn commit_modify(&self, modify: ConfigModify) -> ConfigStoreResult<Arc<DynamicConfig>> {
         // 后端写入（可能包含网络/数据库 I/O）在提交锁外执行，完成后按返回修订号提交。
         let updated = self.backend.modify_all(modify).await?;
         match self.install_snapshot(updated.config.clone(), updated.revision) {
@@ -367,7 +364,7 @@ impl ConfigView for CachedConfigStore {
 
 #[async_trait::async_trait]
 impl ConfigRuntime for CachedConfigStore {
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()> {
+    async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<()> {
         self.commit_modify(modify).await.map(|_| ())
     }
 
@@ -477,7 +474,7 @@ mod tests {
             Ok(VersionedConfig::new(config, revision))
         }
 
-        async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
+        async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
             let gate = self.modify_gate.lock().take();
             if let Some(gate) = gate {
                 gate.started.notify_one();
