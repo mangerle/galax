@@ -10,8 +10,8 @@ pub struct PortInfo {
 
 /// 网关运行时系统信息快照。
 ///
-/// 由 `galax` 入口在启动期一次性构造(版本号、启动时间、静态配置关键字段),
-/// 经 [`ConsoleService`] 注入 [`AppState`],供系统设置页面只读展示。
+/// 由网关或独立管理端在启动期一次性构造（版本号、启动时间、静态配置关键字段），
+/// 供系统信息展示与节点内部运行态接口只读使用。
 /// 全部字段均为静态快照,运行期不变;运行时长由前端基于 `started_at_ms` 自行计算刷新。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

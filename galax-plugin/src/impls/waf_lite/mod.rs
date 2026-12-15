@@ -6,9 +6,10 @@ use crate::traits::{
 };
 use bytes::Bytes;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::borrow::Cow;
 use std::sync::Arc;
+
+pub use galax_plugin_schema::waf_lite::*;
 
 mod scanner;
 use scanner::{CompiledWafRules, DecodeMode};
@@ -37,88 +38,6 @@ fn redact_header_for_log<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
     } else {
         redact_for_log(value)
     }
-}
-
-use crate::impls::default_403;
-
-fn default_64kb() -> usize {
-    64 * 1024 // 默认 64KB
-}
-
-fn default_all_rules() -> Vec<WafRule> {
-    vec![
-        WafRule::SqlInjection,
-        WafRule::Xss,
-        WafRule::PathTraversal,
-        WafRule::CommandInjection,
-        WafRule::ProtocolViolation,
-    ]
-}
-
-/// WAF 规则枚举
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum WafRule {
-    SqlInjection,
-    Xss,
-    PathTraversal,
-    CommandInjection,
-    ProtocolViolation,
-}
-
-impl WafRule {
-    pub fn name(&self) -> &'static str {
-        match self {
-            WafRule::SqlInjection => "SQL注入攻击 (SqlInjection)",
-            WafRule::Xss => "跨站脚本攻击 (XSS)",
-            WafRule::PathTraversal => "目录路径穿越 (PathTraversal)",
-            WafRule::CommandInjection => "系统命令注入 (CommandInjection)",
-            WafRule::ProtocolViolation => "协议走私/违规 (ProtocolViolation)",
-        }
-    }
-
-    pub fn pattern(&self) -> &'static str {
-        match self {
-            WafRule::SqlInjection => {
-                r"(?i)(union(\s+|\+|/\*.*?\*/|\()+select|or\s+1\s*=\s*1|;\s*drop\s+table|'\s*or\s*'|--\s*$|--\s+|exec(\s|\+)+(s|x)p\w+)"
-            }
-            WafRule::Xss => {
-                r"(?i)(<script[\s/>]|javascript:|on\w+\s*=|data:text/html|<img[^>]+onerror|<svg[^>]+onload)"
-            }
-            WafRule::PathTraversal => r"(?i)(\.\./|\.\.\\|%2e%2e%2f|%2e%2e/|\.%2e/|%2e%2e%5c)",
-            WafRule::CommandInjection => {
-                r"(?i)(;\s*(cat|ls|whoami|id|nc|netcat|curl|wget|bash|sh|cmd|powershell)\b|\|\|\s*(cat|ls|whoami|id|nc|curl|wget|bash|sh|cmd|powershell)\b|&&\s*(cat|ls|whoami|id|nc|curl|wget|bash|sh|cmd|powershell)\b|\|\s*(cat|ls|whoami|id|nc|curl|wget|bash|sh|cmd|powershell)\b|`[^`]+`|\$\([^)]+\))"
-            }
-            WafRule::ProtocolViolation => r"(\r\n|\r|\n)(GET|POST|PUT|DELETE|HTTP/|Host:)",
-        }
-    }
-}
-
-/// WAF 检测模式
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-pub enum WafMode {
-    #[default]
-    Block,
-    Detect,
-}
-
-/// WafLite 插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct WafLiteConfig {
-    /// 启用的检测规则集，默认全部启用
-    #[serde(default = "default_all_rules")]
-    pub rules: Vec<WafRule>,
-    /// 检测模式：Block（拦截）或 Detect（仅日志记录不拦截）
-    #[serde(default)]
-    pub mode: WafMode,
-    /// 拦截时的 HTTP 状态码，默认 403
-    #[serde(default = "default_403")]
-    pub reject_status: u16,
-    /// 是否检查请求体，默认 false（仅检查 URL + Headers）
-    #[serde(default)]
-    pub inspect_body: bool,
-    /// 请求体检查的最大大小（字节），默认 64KB
-    #[serde(default = "default_64kb")]
-    pub body_limit: usize,
 }
 
 /// 根据请求 `Content-Type` 选择最匹配的请求体规范化模式，避免对 JSON 与纯文本正文误用表单 `+` 解码。
@@ -430,18 +349,8 @@ impl GatewayPluginWithConfig for WafLitePlugin {
     type Config = WafLiteConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        if !(200..=599).contains(&config.reject_status) {
-            return Err(anyhow::anyhow!(
-                "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
-                config.reject_status
-            )
-            .into());
-        }
-        if config.body_limit == 0 {
-            return Err(anyhow::anyhow!("body_limit 不能为 0").into());
-        }
-        CompiledWafRules::compile(&config.rules)?;
-        Ok(())
+        galax_plugin_schema::waf_lite::validate_waf_lite_config(&config)
+            .map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -449,13 +358,7 @@ impl GatewayPluginWithConfig for WafLitePlugin {
     }
 }
 
-crate::register_plugin!(
-    WafLitePlugin,
-    "WafLite",
-    "轻量应用防火墙 (WafLite)",
-    "深度扫描 URI 路径、参数、请求头与请求体，高效拦截 SQL 注入、XSS、目录穿越、命令注入等常见攻击。",
-    "security"
-);
+crate::register_plugin!(WafLitePlugin, galax_plugin_schema::waf_lite::META);
 
 #[cfg(test)]
 mod tests;

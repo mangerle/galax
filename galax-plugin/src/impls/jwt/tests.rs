@@ -1,7 +1,8 @@
 use super::*;
 use crate::impls::{rebuild_uri_with_query, strip_query_keys};
-use jsonwebtoken::{EncodingKey, Header, encode};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::json;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_secs() -> u64 {

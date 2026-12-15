@@ -5,11 +5,12 @@ mod runtime;
 use crate::runtime::BodyBudgetCell;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
 pub(crate) use config::PendingCacheState;
-pub use config::{CacheEntry, ResponseCacheConfig, ResponseCachePool};
+pub use config::{CacheEntry, ResponseCachePool};
 use config::{
     SHARED_CACHE_DEFAULT_BYTES, SHARED_CACHE_DEFAULT_ENTRIES, build_bounded_cache,
     is_not_modified_since, matches_if_none_match, parse_cache_control, should_bypass_cache,
 };
+pub use galax_plugin_schema::response_cache::*;
 pub use key::ResponseCacheKey;
 use key::{CacheKeyScope, ResponseCacheKeyInput};
 use mini_moka::sync::Cache;
@@ -142,8 +143,7 @@ impl GatewayPluginWithConfig for ResponseCachePlugin {
     type Config = ResponseCacheConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        let _ = build_runtime(&config)?;
-        Ok(())
+        validate_response_cache_config(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -153,10 +153,7 @@ impl GatewayPluginWithConfig for ResponseCachePlugin {
 
 crate::register_plugin!(
     ResponseCachePlugin,
-    "ResponseCache",
-    "响应缓存 (ResponseCache)",
-    "在网关层对可缓存的 HTTP 响应进行 LRU 缓存，支持 Cache-Control、ETag 协商与 Query 排序区分。",
-    "traffic"
+    galax_plugin_schema::response_cache::META
 );
 
 #[cfg(test)]

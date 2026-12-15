@@ -12,20 +12,9 @@ use crate::traits::{
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::sync::Arc;
 
-/// gRPC 流量治理插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct GrpcGovernanceConfig {
-    /// 是否在网关侧将 gRPC 业务错误码转换为对应的 HTTP 错误状态码（默认 false，即保持原生 gRPC 透传）
-    #[serde(default)]
-    pub status_mapping: bool,
-
-    /// 是否在访问日志与调试日志中详细记录 gRPC 状态码与业务错误详情（默认 true）
-    #[serde(default = "crate::impls::default_true")]
-    pub log_details: bool,
-}
+pub use galax_plugin_schema::grpc::*;
 
 /// gRPC 治理与状态感知插件（GrpcGovernance）
 pub struct GrpcGovernancePlugin {
@@ -154,8 +143,8 @@ impl GatewayPlugin for GrpcGovernancePlugin {
 impl GatewayPluginWithConfig for GrpcGovernancePlugin {
     type Config = GrpcGovernanceConfig;
 
-    fn validate_config(_config: Self::Config) -> crate::PluginResult<()> {
-        Ok(())
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        galax_plugin_schema::grpc::validate_config(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -163,10 +152,4 @@ impl GatewayPluginWithConfig for GrpcGovernancePlugin {
     }
 }
 
-crate::register_plugin!(
-    GrpcGovernancePlugin,
-    "GrpcGovernance",
-    "gRPC 治理与状态感知 (GrpcGovernance)",
-    "解析 grpc-timeout 收紧上游读超时、自动提取响应 Headers 与 Trailers 中的业务状态码并支持错误码映射。",
-    "traffic"
-);
+crate::register_plugin!(GrpcGovernancePlugin, galax_plugin_schema::grpc::META);

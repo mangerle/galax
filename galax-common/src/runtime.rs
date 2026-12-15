@@ -1,8 +1,6 @@
 //! 控制台运行时只读视图数据契约与查询抽象。
 
-use std::collections::{HashMap, HashSet};
-
-use async_trait::async_trait;
+use std::collections::HashMap;
 
 use galax_model::{McpServiceConfig, ServiceConfig};
 use serde::{Deserialize, Serialize};
@@ -105,31 +103,4 @@ impl NodeSelector {
             Some(id) => Self::Node(id.to_string()),
         }
     }
-}
-
-/// 控制台运行时只读查询抽象。
-#[async_trait]
-pub trait RuntimeView: Send + Sync {
-    async fn system_info(&self, selector: &NodeSelector) -> anyhow::Result<crate::SystemInfo>;
-    async fn metrics(&self, selector: &NodeSelector) -> anyhow::Result<crate::SystemMetrics>;
-    async fn service_names(&self, selector: &NodeSelector) -> anyhow::Result<Vec<ServiceNameItem>>;
-    async fn services(
-        &self,
-        selector: &NodeSelector,
-        keyword: Option<&str>,
-        force_refresh: bool,
-    ) -> anyhow::Result<Vec<ServiceSummary>>;
-    async fn discovery_active_ids(
-        &self,
-        selector: &NodeSelector,
-    ) -> anyhow::Result<HashSet<String>>;
-    async fn mcp_runtime_statuses(
-        &self,
-        selector: &NodeSelector,
-    ) -> anyhow::Result<Vec<McpRuntimeStatus>>;
-    async fn mcp_tools(
-        &self,
-        selector: &NodeSelector,
-        service_id: &str,
-    ) -> anyhow::Result<serde_json::Value>;
 }

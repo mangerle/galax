@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Galax - 基于 Rust 与 Pingora 的高性能微服务与 MCP 网关</title>
-<meta name="description" content="Galax 是基于 Rust 与 Cloudflare Pingora 构建的高性能异步微服务 API 网关与原生 MCP 网关，内置 29 个插件、7 种负载均衡算法与嵌入式可视化控制台。">
+<meta name="description" content="Galax 是基于 Rust 与 Cloudflare Pingora 构建的高性能异步微服务 API 网关与原生 MCP 网关，内置 29 个插件、7 种负载均衡算法与独立可视化管理端。">
 <meta name="theme-color" content="#060B18">
 <meta name="robots" content="index,follow">
 <link rel="canonical" href="https://mangerle.github.io/galax/">
@@ -12,7 +12,7 @@
 <meta property="og:type" content="website">
 <meta property="og:locale" content="zh_CN">
 <meta property="og:title" content="Galax - 高性能 Rust / Pingora 微服务与 MCP 网关">
-<meta property="og:description" content="零锁 ArcSwap 热更新、29 个内置插件、7 种负载均衡、多源服务发现、原生 OpenAPI 转 MCP 与嵌入式控制台。">
+<meta property="og:description" content="零锁 ArcSwap 热更新、29 个内置插件、7 种负载均衡、多源服务发现、原生 OpenAPI 转 MCP 与独立管理端。">
 <meta property="og:url" content="https://mangerle.github.io/galax/">
 <style>
 :root{
@@ -269,7 +269,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
             </h1>
             <p>
               Galax 基于 Rust 与 Cloudflare Pingora 异步引擎打造，采用 ArcSwap 零锁原子热更新。
-              单二进制集成基数树路由、7 种负载均衡、29 个内置插件、OpenAPI 自动转 MCP Tools 与嵌入式 Vue 3 控制台。
+              数据面网关与独立管理端清晰分层：基数树路由、7 种负载均衡、29 个内置插件、OpenAPI 自动转 MCP Tools 与独立 Vue 3 管理端。
             </p>
             <div class="hero-actions">
               <a class="btn btn-primary" href="https://github.com/mangerle/galax/releases/latest" target="_blank" rel="noopener">下载 Linux amd64 / arm64</a>
@@ -378,7 +378,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
               <span>全链路 TrafficRouting 泳道染色、WafLite、ResponseCache 与 GrpcGovernance</span>
             </button>
             <button class="cap-tab" type="button" role="tab" aria-selected="false" data-cap="mcp">
-              <strong>原生 MCP 网关与嵌入式控制台</strong>
+              <strong>原生 MCP 网关与独立管理端</strong>
               <span>Swagger / OpenAPI 自动暴露为 MCP Tools，内置 Vue 3 可视化管理端</span>
             </button>
           </div>
@@ -430,7 +430,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
 
             <div class="cap-panel" data-cap-panel="mcp">
               <h3>OpenAPI 自动生成 MCP Tools + 单二进制控制台</h3>
-              <p>支持 Local（限管理员）、Remote（带定时刷新与 DNS Rebinding 防护）与 Inline 三种 OpenAPI 来源，按白黑名单动态裁剪工具集。嵌入式 Vue 3 控制台提供全资源严格 REST 管理与实时监控曲线。</p>
+              <p>支持 Local（限管理员）、Remote（带定时刷新与 DNS Rebinding 防护）与 Inline 三种 OpenAPI 来源，按白黑名单动态裁剪工具集。独立 Vue 3 管理端提供全资源严格 REST 管理与实时监控曲线。</p>
               <pre class="cap-code">mcp_services:
   - id: "petstore"
     enabled: true
@@ -473,7 +473,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
                 <small>统一驱动 CachedConfigStore（File / MySQL 单表快照 / Nacos）、动态兜底路由、健康检查与 MCP 刷新。</small>
               </div>
               <div class="layer">
-                <b>4. 嵌入式控制台（galax-console-server + Vue 3）</b>
+                <b>4. 独立管理端（galax-console + Vue 3）</b>
                 <small>统一 8 个应用服务层、JWT 撤销与 RBAC 隔离、跨资源引用校验、异步指标采集与 ETag/304 静态托管。</small>
               </div>
             </div>
@@ -491,7 +491,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
               <div class="crate"><code>galax-mcp</code><span>OpenAPI 解析与 MCP 会话</span></div>
               <div class="crate"><code>galax-config</code><span>File / MySQL / Nacos 权威缓存</span></div>
               <div class="crate"><code>galax-model</code><span>共享领域模型与配置校验</span></div>
-              <div class="crate"><code>galax-console-server</code><span>Axum 管理 API 与嵌入式前端</span></div>
+              <div class="crate"><code>galax-console</code><span>Axum 管理 API 与独立管理端二进制</span></div>
             </div>
           </div>
         </div>

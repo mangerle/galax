@@ -3,15 +3,14 @@ use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext, ServiceEndpointResolver};
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
 use bytes::Bytes;
+pub use galax_plugin_schema::traffic_mirror::*;
 use http::HeaderMap;
 use reqwest::Client;
-use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 /// 全局流量镜像 HTTP 客户端初始化错误。
 #[derive(Debug, Clone, Error)]
@@ -40,47 +39,6 @@ fn shared_mirror_client() -> std::result::Result<&'static Client, MirrorHttpClie
         .map_err(MirrorHttpClientError::clone)
 }
 
-fn default_sample_rate() -> f64 {
-    1.0
-}
-
-fn default_body_limit() -> usize {
-    1024 * 1024 // 默认 1MB
-}
-
-fn default_timeout() -> u64 {
-    5 // 默认 5 秒
-}
-
-fn default_max_concurrent_mirrors() -> usize {
-    1024 // 默认最大 1024 个在途并发镜像任务
-}
-
-/// 流量镜像插件配置。
-#[derive(Debug, Clone, Deserialize)]
-pub struct TrafficMirrorConfig {
-    /// 影子服务地址（如 "http://shadow-backend:8080"）
-    pub target: String,
-    /// 镜像采样率（0.0 ~ 1.0），默认 1.0 全量镜像
-    #[serde(default = "default_sample_rate")]
-    pub sample_rate: f64,
-    /// 是否镜像请求体（POST/PUT），默认 false（仅镜像无 body 请求）
-    #[serde(default)]
-    pub mirror_body: bool,
-    /// 镜像请求体的最大缓冲大小（字节），默认 1MB
-    #[serde(default = "default_body_limit")]
-    pub body_limit: usize,
-    /// 影子请求超时时间（秒），默认 5
-    #[serde(default = "default_timeout")]
-    pub timeout_secs: u64,
-    /// 最大在途并发镜像任务数，超过时主动丢弃防止 OOM (RES-1)，默认 1024
-    #[serde(default = "default_max_concurrent_mirrors")]
-    pub max_concurrent_mirrors: usize,
-    /// 用户自定义额外剥离的敏感头列表 (SEC-3)
-    #[serde(default)]
-    pub strip_headers: Vec<String>,
-}
-
 /// 暂存在 PluginCtx 中的镜像请求上下文。
 pub(crate) struct MirrorPendingState {
     permit: OwnedSemaphorePermit,
@@ -100,13 +58,6 @@ struct MirrorSendRequest {
     target_url: String,
     headers: HeaderMap,
     body: Option<Bytes>,
-}
-
-/// 影子服务目标：支持静态 HTTP(S) 地址或服务发现 `lb://` / `lbs://` 服务名。
-#[derive(Debug, Clone)]
-enum MirrorTarget {
-    Direct(Url),
-    LoadBalance { service: String, is_tls: bool },
 }
 
 /// 流量镜像插件：将线上真实请求异步复制一份发送给影子服务。
@@ -136,49 +87,10 @@ impl Drop for TrafficMirrorPlugin {
     }
 }
 
-fn parse_mirror_target(raw: &str) -> anyhow::Result<MirrorTarget> {
-    if let Some(service) = raw.strip_prefix("lb://") {
-        let service = service.trim_end_matches('/').trim().to_string();
-        if service.is_empty() {
-            anyhow::bail!("影子服务地址 target [{}] 缺少服务名", raw);
-        }
-        return Ok(MirrorTarget::LoadBalance {
-            service,
-            is_tls: false,
-        });
-    }
-    if let Some(service) = raw.strip_prefix("lbs://") {
-        let service = service.trim_end_matches('/').trim().to_string();
-        if service.is_empty() {
-            anyhow::bail!("影子服务地址 target [{}] 缺少服务名", raw);
-        }
-        return Ok(MirrorTarget::LoadBalance {
-            service,
-            is_tls: true,
-        });
-    }
-    let target_url = Url::parse(raw)
-        .map_err(|e| anyhow::anyhow!("影子服务地址 target [{}] 无效: {:?}", raw, e))?;
-    if target_url.scheme() != "http" && target_url.scheme() != "https" {
-        anyhow::bail!("影子服务地址 scheme 必须为 http、https、lb 或 lbs: {}", raw);
-    }
-    Ok(MirrorTarget::Direct(target_url))
-}
-
 impl TrafficMirrorPlugin {
     pub fn new(config: TrafficMirrorConfig) -> anyhow::Result<Self> {
         let target = parse_mirror_target(&config.target)?;
-
-        if !(0.0..=1.0).contains(&config.sample_rate) {
-            anyhow::bail!(
-                "镜像采样率 sample_rate 必须落在 [0.0, 1.0] 区间内, 当前: {}",
-                config.sample_rate
-            );
-        }
-
-        if config.body_limit == 0 {
-            anyhow::bail!("body_limit 不能为 0");
-        }
+        validate_traffic_mirror_config(&config)?;
 
         let timeout_secs = if config.timeout_secs == 0 {
             5
@@ -363,18 +275,7 @@ impl GatewayPluginWithConfig for TrafficMirrorPlugin {
     type Config = TrafficMirrorConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        parse_mirror_target(&config.target)?;
-        if !(0.0..=1.0).contains(&config.sample_rate) {
-            return Err(anyhow::anyhow!(
-                "镜像采样率 sample_rate 必须落在 [0.0, 1.0] 区间内, 当前: {}",
-                config.sample_rate
-            )
-            .into());
-        }
-        if config.body_limit == 0 {
-            return Err(anyhow::anyhow!("body_limit 不能为 0").into());
-        }
-        Ok(())
+        validate_traffic_mirror_config(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -384,10 +285,7 @@ impl GatewayPluginWithConfig for TrafficMirrorPlugin {
 
 crate::register_plugin!(
     TrafficMirrorPlugin,
-    "TrafficMirror",
-    "流量镜像 (TrafficMirror)",
-    "将线上真实请求异步复制一份发送给影子测试服务，支持采样率与请求体镜像，主链路零阻塞。",
-    "traffic"
+    galax_plugin_schema::traffic_mirror::META
 );
 
 #[cfg(test)]

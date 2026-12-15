@@ -6,26 +6,11 @@ use crate::traits::{
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::borrow::Cow;
 use std::io::Read;
 use std::sync::Arc;
 
-fn default_decompress_algorithms() -> Vec<DecompressAlgo> {
-    vec![
-        DecompressAlgo::Gzip,
-        DecompressAlgo::Brotli,
-        DecompressAlgo::Zstd,
-    ]
-}
-
-fn default_10mb() -> usize {
-    10 * 1024 * 1024 // 默认 10MB
-}
-
-fn default_100() -> usize {
-    100 // 默认 100 倍
-}
+pub use galax_plugin_schema::request_decompression::*;
 
 /// 超过该压缩体积阈值或解压上限较大时卸载到 `tokio::task::spawn_blocking`，避免小压缩包（Zip Bomb）在事件循环内爆 CPU。
 const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 4096;
@@ -177,40 +162,6 @@ fn decompress_bytes(
     }
 }
 
-/// 支持的解压算法
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum DecompressAlgo {
-    Gzip,
-    Brotli,
-    Zstd,
-}
-
-impl DecompressAlgo {
-    pub fn from_encoding_str(s: &str) -> Option<Self> {
-        let lower = s.trim().to_lowercase();
-        match lower.as_str() {
-            "gzip" => Some(Self::Gzip),
-            "br" => Some(Self::Brotli),
-            "zstd" => Some(Self::Zstd),
-            _ => None,
-        }
-    }
-}
-
-/// 请求体解压插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct RequestDecompressionConfig {
-    /// 允许解压的 Content-Encoding 算法，默认 ["Gzip", "Brotli", "Zstd"]
-    #[serde(default = "default_decompress_algorithms")]
-    pub algorithms: Vec<DecompressAlgo>,
-    /// 解压后最大请求体大小（字节），防止 Zip Bomb 拒绝服务攻击，默认 10MB
-    #[serde(default = "default_10mb")]
-    pub max_decompressed_size: usize,
-    /// 最大解压膨胀倍数（解压后体积 / 压缩前体积），超过直接拒绝，默认 100
-    #[serde(default = "default_100")]
-    pub max_decompression_ratio: usize,
-}
-
 /// 解压状态（紧凑 24 字节，可直接内联存放于 PluginCtx 槽位）
 pub(crate) struct RequestDecompressState {
     algo: DecompressAlgo,
@@ -226,22 +177,8 @@ pub struct RequestDecompressionPlugin {
 }
 
 impl RequestDecompressionPlugin {
-    /// 校验 RequestDecompression 配置字段合法性（无副作用）。
-    fn validate_config_fields(config: &RequestDecompressionConfig) -> anyhow::Result<()> {
-        if config.algorithms.is_empty() {
-            anyhow::bail!("algorithms 不能为空");
-        }
-        if config.max_decompressed_size == 0 {
-            anyhow::bail!("max_decompressed_size 必须大于 0");
-        }
-        if config.max_decompression_ratio == 0 {
-            anyhow::bail!("max_decompression_ratio 必须大于 0");
-        }
-        Ok(())
-    }
-
     pub fn new(config: RequestDecompressionConfig) -> anyhow::Result<Self> {
-        Self::validate_config_fields(&config)?;
+        galax_plugin_schema::request_decompression::validate_config_fields(&config)?;
 
         Ok(Self {
             algorithms: config.algorithms,
@@ -401,7 +338,8 @@ impl GatewayPluginWithConfig for RequestDecompressionPlugin {
     type Config = RequestDecompressionConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
+        galax_plugin_schema::request_decompression::validate_config_fields(&config)
+            .map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -411,10 +349,7 @@ impl GatewayPluginWithConfig for RequestDecompressionPlugin {
 
 crate::register_plugin!(
     RequestDecompressionPlugin,
-    "RequestDecompression",
-    "请求体解压 (RequestDecompression)",
-    "自动解压客户端压缩上传的 Gzip/Brotli/Zstd 请求体，内嵌解压大小与膨胀比例校验以防御 Zip Bomb 拒绝服务攻击。",
-    "traffic"
+    galax_plugin_schema::request_decompression::META
 );
 
 #[cfg(test)]

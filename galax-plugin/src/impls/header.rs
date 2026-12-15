@@ -4,22 +4,8 @@ use crate::traits::{
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HeaderAction {
-    Add,
-    Set,
-    Remove,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HeaderTarget {
-    Request,
-    Response,
-}
+pub use galax_plugin_schema::header::*;
 
 #[derive(Debug, Clone)]
 pub struct CompiledRule {
@@ -43,23 +29,12 @@ impl HeaderPlugin {
         let mut request_rules = Vec::new();
         let mut response_rules = Vec::new();
         for rule in config_rules {
-            let header_name = super::parse_header_name(&rule.name, "Header 键")?;
-
-            let header_value = if let Some(ref val_str) = rule.value {
-                let val = http::header::HeaderValue::from_str(val_str)
-                    .map_err(|e| anyhow::anyhow!("无效的 Header 值 [{}]: {}", val_str, e))?;
-                Some(val)
-            } else {
-                if rule.action != HeaderAction::Remove {
-                    anyhow::bail!("当操作类型为 Add 或 Set 时，Header 值不能为空");
-                }
-                None
-            };
+            let (name, value) = parse_rule_fields(rule)?;
 
             let compiled = CompiledRule {
                 action: rule.action,
-                name: header_name,
-                value: header_value,
+                name,
+                value,
             };
             match rule.target {
                 HeaderTarget::Request => request_rules.push(compiled),
@@ -159,25 +134,12 @@ impl GatewayPlugin for HeaderPlugin {
     }
 }
 
-#[derive(Deserialize)]
-pub struct HeaderRule {
-    pub action: HeaderAction,
-    pub target: HeaderTarget,
-    pub name: String,
-    pub value: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct HeaderConfig {
-    pub rules: Vec<HeaderRule>,
-}
-
 impl GatewayPluginWithConfig for HeaderPlugin {
     type Config = HeaderConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        let _ = HeaderPlugin::compile_rules(&config.rules)?;
-        Ok(())
+        galax_plugin_schema::header::validate_header_config(&config)
+            .map_err(crate::PluginError::from)
     }
 
     fn create_with_config(
@@ -188,13 +150,7 @@ impl GatewayPluginWithConfig for HeaderPlugin {
     }
 }
 
-crate::register_plugin!(
-    HeaderPlugin,
-    "Header",
-    "Header 头修饰 (Header)",
-    "在请求或响应的不同阶段，进行追加、设置、覆盖或删除 HTTP 头操作。",
-    "traffic"
-);
+crate::register_plugin!(HeaderPlugin, galax_plugin_schema::header::META);
 
 #[cfg(test)]
 mod tests {

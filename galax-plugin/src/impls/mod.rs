@@ -1,41 +1,3 @@
-/// 通用延迟规格（收敛 `Mock` 与 `FaultInjection` 重复定义的延迟枚举、校验与随机采样逻辑）。
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(tag = "mode", rename_all = "lowercase")]
-pub enum DelaySpec {
-    /// 固定延迟毫秒数
-    Fixed { ms: u64 },
-    /// 随机延迟闭区间 `[min_ms, max_ms]` 均匀采样
-    Random { min_ms: u64, max_ms: u64 },
-}
-
-impl DelaySpec {
-    /// 校验随机延迟区间顺序与最大延迟上限（防 worker 请求槽阻塞型 DoS）。
-    pub(super) fn validate(&self, max_delay_ms: u64, plugin_label: &str) -> anyhow::Result<()> {
-        let upper = match self {
-            Self::Fixed { ms } => *ms,
-            Self::Random { min_ms, max_ms } => {
-                if max_ms < min_ms {
-                    anyhow::bail!("随机延迟区间上界({max_ms})不能小于下界({min_ms})");
-                }
-                *max_ms
-            }
-        };
-        if upper > max_delay_ms {
-            anyhow::bail!("{plugin_label} 延迟上限为 {max_delay_ms}ms, 当前配置最大 {upper}ms");
-        }
-        Ok(())
-    }
-
-    /// 采样得到本次请求的延迟毫秒数。
-    #[inline]
-    pub fn sample_ms(&self) -> u64 {
-        match self {
-            Self::Fixed { ms } => *ms,
-            Self::Random { min_ms, max_ms } => rand::random_range(*min_ms..=*max_ms),
-        }
-    }
-}
-
 /// 可幂等释放的并发守卫载荷契约（由具体插件定义释放副作用）。
 pub(crate) trait ReleaseAction {
     fn on_release(&self);
@@ -142,27 +104,6 @@ pub(super) fn query_values<'a>(
                 }
             }
         })
-}
-
-/// 插件配置共用默认值:bool 字段的 serde 默认值函数(默认 true)。
-/// 各插件多处重复定义同一函数,统一收敛于此。
-pub(crate) fn default_true() -> bool {
-    true
-}
-
-/// 插件配置共用默认值:bool 字段的 serde 默认值函数(默认 false)。
-pub(crate) fn default_false() -> bool {
-    false
-}
-
-/// 插件配置共用默认值:拒绝状态码 403。
-pub(crate) fn default_403() -> u16 {
-    403
-}
-
-/// 插件配置共用默认值:过载/降级状态码 503。
-pub(crate) fn default_503() -> u16 {
-    503
 }
 
 pub mod adaptive_concurrency;

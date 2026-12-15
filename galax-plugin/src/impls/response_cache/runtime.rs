@@ -1,6 +1,6 @@
 use super::ResponseCacheConfig;
+use galax_plugin_schema::response_cache::parse_vary_headers;
 use http::header::HeaderName;
-use std::str::FromStr;
 
 /// ResponseCache 可热更新运行时配置。
 pub(super) struct ResponseCacheRuntime {
@@ -20,21 +20,7 @@ pub(super) fn build_runtime(config: &ResponseCacheConfig) -> anyhow::Result<Resp
         .iter()
         .map(|method| method.to_uppercase())
         .collect();
-    let mut vary_headers = Vec::with_capacity(config.vary_headers.len());
-    for raw in &config.vary_headers {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let header_name = HeaderName::from_str(trimmed).map_err(|e| {
-            anyhow::anyhow!(
-                "ResponseCache vary_headers 包含非法 HTTP 头名 [{}]: {}",
-                raw,
-                e
-            )
-        })?;
-        vary_headers.push(header_name);
-    }
+    let vary_headers = parse_vary_headers(&config.vary_headers)?;
     let namespace = format!(
         "{}:{:?}:{:?}:{:?}:{:?}",
         config.max_body_size,

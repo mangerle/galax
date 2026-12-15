@@ -4,35 +4,12 @@ use crate::traits::{
 };
 use http::header::HeaderName;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{parse_header_name, query_values, strip_query_credentials};
+use super::{query_values, strip_query_credentials};
 
-#[derive(Deserialize, Clone, Debug)]
-pub struct ApiKeyItem {
-    pub key: String,
-    pub client_id: String,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct ApiKeyConfig {
-    /// 允许的 API Key 规则列表
-    pub keys: Vec<ApiKeyItem>,
-    /// 从请求头提取 API Key 的 Header 键列表（默认 `["X-API-Key", "api-key"]`）
-    #[serde(default)]
-    pub header_names: Option<Vec<String>>,
-    /// 从 URL Query 参数提取 API Key 的参数名列表（默认 `["api_key", "apikey"]`）
-    #[serde(default)]
-    pub query_names: Option<Vec<String>>,
-    /// 验证通过后向下游注入 Consumer/Client 标识的 Header 键名（如 `"X-Consumer-Id"`，可选）
-    #[serde(default)]
-    pub inject_client_header: Option<String>,
-    /// 转发给上游前是否从 Header 中剥离 API Key（默认 `true`）
-    #[serde(default = "crate::impls::default_true")]
-    pub hide_credentials: bool,
-}
+pub use galax_plugin_schema::api_key::*;
 
 pub struct ApiKeyPlugin {
     key_map: HashMap<String, String>,
@@ -59,16 +36,11 @@ enum AuthResult<'a> {
 impl ApiKeyPlugin {
     /// 校验 ApiKey 配置字段合法性（无副作用，供启动构建与控制台预检复用）。
     pub fn new(config: ApiKeyConfig) -> anyhow::Result<Self> {
-        if config.keys.is_empty() {
-            anyhow::bail!("ApiKey 插件必须包含至少一条 key 配置");
-        }
+        galax_plugin_schema::api_key::validate_config(&config)?;
 
         let mut key_map = HashMap::with_capacity(config.keys.len());
         for item in config.keys {
             let trimmed = item.key.trim();
-            if trimmed.is_empty() {
-                anyhow::bail!("ApiKey 配置中的 key 不能为空");
-            }
             // 配置 key 构建期 trim:认证侧对凭证值做 trim,配置侧带首尾空白
             // (如从 YAML 粘贴)会与所有请求凭证静默失配(fail-closed 401),
             // trim 后按规范化后的 key 建 map(与 BasicAuth username 同口径)。
@@ -240,9 +212,7 @@ impl GatewayPluginWithConfig for ApiKeyPlugin {
     type Config = ApiKeyConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        Self::new(config)
-            .map(|_| ())
-            .map_err(crate::PluginError::from)
+        galax_plugin_schema::api_key::validate_config(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -250,13 +220,7 @@ impl GatewayPluginWithConfig for ApiKeyPlugin {
     }
 }
 
-crate::register_plugin!(
-    ApiKeyPlugin,
-    "ApiKey",
-    "API Key 鉴权 (ApiKey)",
-    "校验请求头或 Query 参数中的 API Key 凭证，通过 $O(1)$ 常数时间哈希比对，支持 Client ID 注入与凭证自动剥离。",
-    "auth"
-);
+crate::register_plugin!(ApiKeyPlugin, galax_plugin_schema::api_key::META);
 
 #[cfg(test)]
 mod tests {

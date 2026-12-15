@@ -1581,27 +1581,23 @@ dependencies = [
  "async-trait",
  "galax-common",
  "galax-config",
- "galax-console-embedded",
- "galax-console-server",
  "galax-core",
+ "galax-discovery",
  "galax-lb",
  "galax-model",
- "galax-node-runtime",
  "galax-plugin",
  "http",
  "log",
  "mimalloc",
+ "parking_lot 0.12.5",
  "pingora",
  "prometheus",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "sysinfo",
  "tokio",
  "tokio-util",
- "tracing",
- "tracing-appender",
- "tracing-log",
- "tracing-subscriber",
  "url",
  "yaml_serde",
 ]
@@ -1611,7 +1607,6 @@ name = "galax-common"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "galax-config",
  "galax-model",
  "log",
@@ -1651,24 +1646,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "galax-console-embedded"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "galax-common",
- "galax-config",
- "galax-console-server",
- "galax-core",
- "galax-node-runtime",
- "log",
- "pingora",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "galax-console-server"
+name = "galax-console"
 version = "1.0.0"
 dependencies = [
  "anyhow",
@@ -1681,6 +1659,7 @@ dependencies = [
  "galax-common",
  "galax-config",
  "galax-model",
+ "galax-plugin-schema",
  "http",
  "jsonwebtoken",
  "log",
@@ -1813,26 +1792,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "galax-node-runtime"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "galax-common",
- "galax-config",
- "galax-core",
- "galax-discovery",
- "galax-lb",
- "galax-model",
- "log",
- "parking_lot 0.12.5",
- "prometheus",
- "serde_json",
- "sysinfo",
- "tokio",
-]
-
-[[package]]
 name = "galax-plugin"
 version = "1.0.0"
 dependencies = [
@@ -1846,6 +1805,7 @@ dependencies = [
  "dashmap 6.2.1",
  "flate2",
  "galax-model",
+ "galax-plugin-schema",
  "hmac",
  "http",
  "inventory",
@@ -1869,6 +1829,25 @@ dependencies = [
  "url",
  "uuid",
  "zstd",
+]
+
+[[package]]
+name = "galax-plugin-schema"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "chrono-tz",
+ "galax-model",
+ "http",
+ "inventory",
+ "jsonschema",
+ "jsonwebtoken",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]

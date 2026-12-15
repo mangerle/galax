@@ -8,7 +8,6 @@ pub mod logging;
 mod metrics;
 mod net;
 mod node;
-mod plugin;
 mod runtime;
 pub mod runtime_info;
 mod system_info;
@@ -16,9 +15,8 @@ mod system_info;
 pub use metrics::*;
 pub use net::{detect_local_ip_for_ip, detect_local_ip_for_url};
 pub use node::NodeHeartbeat;
-pub use plugin::{PluginCatalog, PluginMetaInfo};
 pub use runtime::{
-    McpRuntimeStatus, McpServiceSummary, NodeSelector, RuntimeView, ServiceInstanceSummary,
-    ServiceNameItem, ServiceSummary, paths,
+    McpRuntimeStatus, McpServiceSummary, NodeSelector, ServiceInstanceSummary, ServiceNameItem,
+    ServiceSummary, paths,
 };
 pub use system_info::{PortInfo, SystemInfo};

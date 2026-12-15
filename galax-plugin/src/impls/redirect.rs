@@ -5,9 +5,10 @@ use crate::traits::{
 use http::HeaderValue;
 use http::header::LOCATION;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::borrow::Cow;
 use std::sync::Arc;
+
+pub use galax_plugin_schema::redirect::*;
 
 pub struct RedirectPlugin {
     status: u16,
@@ -57,32 +58,11 @@ impl GatewayPlugin for RedirectPlugin {
     }
 }
 
-#[derive(Deserialize)]
-pub struct RedirectConfig {
-    pub status: Option<u16>,
-    pub location: String,
-}
-
-fn validate_redirect_config(config: &RedirectConfig) -> anyhow::Result<u16> {
-    let status = config.status.unwrap_or(302);
-    if !(300..=399).contains(&status) {
-        return Err(anyhow::anyhow!(
-            "重定向状态码必须为 3xx 范围，例如 301, 302, 307, 308"
-        ));
-    }
-    // 构建期校验 Location 为合法 Header 值:含 CR/LF 等控制字符的配置
-    // 若留到运行期,响应头会被静默丢弃,重定向直接失效
-    http::HeaderValue::from_str(&config.location)
-        .map_err(|e| anyhow::anyhow!("Location 头值非法(不能包含 CR/LF 等控制字符): {e}"))?;
-    Ok(status)
-}
-
 impl GatewayPluginWithConfig for RedirectPlugin {
     type Config = RedirectConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        let _ = validate_redirect_config(&config)?;
-        Ok(())
+        galax_plugin_schema::redirect::validate_config(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -91,13 +71,7 @@ impl GatewayPluginWithConfig for RedirectPlugin {
     }
 }
 
-crate::register_plugin!(
-    RedirectPlugin,
-    "Redirect",
-    "协议重定向 (Redirect)",
-    "对特定的 HTTP 请求执行包含指定状态码的 URI 协议重定向跳转。",
-    "traffic"
-);
+crate::register_plugin!(RedirectPlugin, galax_plugin_schema::redirect::META);
 
 #[cfg(test)]
 mod tests {

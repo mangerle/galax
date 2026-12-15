@@ -5,10 +5,10 @@ use std::sync::{Arc, OnceLock};
 use http::Response;
 
 use crate::observability::json_response;
-use galax_common::{NodeSelector, RuntimeView, SystemInfo, paths};
+use crate::runtime_view::LocalRuntimeView;
+use galax_common::{SystemInfo, paths};
 use galax_config::ConfigStoreHandle;
 use galax_core::Gateway;
-use galax_node_runtime::LocalRuntimeView;
 
 /// 节点内部运行态接口实现：持有本地运行态视图并在配置仓库就绪后惰性初始化。
 pub(crate) struct NodeRuntimeApi {
@@ -72,34 +72,29 @@ impl NodeRuntimeApi {
             return json_error_response(503, "网关配置尚未就绪");
         };
         match path {
-            paths::SYSTEM_INFO => runtime_json(view.system_info(&NodeSelector::Latest).await),
-            paths::METRICS => runtime_json(view.metrics(&NodeSelector::Latest).await),
-            paths::SERVICE_NAMES => runtime_json(view.service_names(&NodeSelector::Latest).await),
+            paths::SYSTEM_INFO => runtime_json(view.system_info().await),
+            paths::METRICS => runtime_json(view.metrics().await),
+            paths::SERVICE_NAMES => runtime_json(view.service_names().await),
             paths::DISCOVERY_ACTIVE => runtime_json(
-                view.discovery_active_ids(&NodeSelector::Latest)
+                view.discovery_active_ids()
                     .await
                     .map(|ids| ids.into_iter().collect::<Vec<_>>()),
             ),
-            paths::MCP_RUNTIME => {
-                runtime_json(view.mcp_runtime_statuses(&NodeSelector::Latest).await)
-            }
+            paths::MCP_RUNTIME => runtime_json(view.mcp_runtime_statuses().await),
             paths::SERVICES => {
                 let params = parse_query(query);
                 let keyword = params.get("keyword").map(String::as_str);
                 let force_refresh = params
                     .get("force_refresh")
                     .is_some_and(|value| matches!(value.as_str(), "true" | "1"));
-                runtime_json(
-                    view.services(&NodeSelector::Latest, keyword, force_refresh)
-                        .await,
-                )
+                runtime_json(view.services(keyword, force_refresh).await)
             }
             paths::MCP_TOOLS => {
                 let params = parse_query(query);
                 let Some(service_id) = params.get("id") else {
                     return json_error_response(400, "缺少查询参数 id");
                 };
-                runtime_json(view.mcp_tools(&NodeSelector::Latest, service_id).await)
+                runtime_json(view.mcp_tools(service_id).await)
             }
             _ => json_error_response(404, "节点内部接口不存在"),
         }

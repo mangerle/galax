@@ -1,6 +1,6 @@
 <template>
-  <!-- 运行态查询目标选择器：仅独立部署控制台展示，嵌入式模式查询本节点运行态 -->
-  <div v-if="nodeStore.consoleMode === 'standalone'" class="node-selector">
+  <!-- 运行态查询目标选择器：在最近在线节点、指定节点与集群聚合视图之间切换 -->
+  <div class="node-selector">
     <a-select
       :value="nodeStore.selectedNodeId"
       size="small"

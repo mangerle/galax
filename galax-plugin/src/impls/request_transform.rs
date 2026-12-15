@@ -1,4 +1,4 @@
-use super::transform_ops::{CompiledTransformOp, TransformOp, compile_transforms};
+use super::transform_ops::{CompiledTransformOp, compile_transforms};
 use super::transform_patch::{StreamingPatchPlan, apply_patch_or_dom};
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
@@ -11,22 +11,9 @@ use crate::traits::{
 };
 use bytes::Bytes;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::sync::Arc;
 
-fn default_2mb() -> usize {
-    2 * 1024 * 1024 // 默认 2MB
-}
-
-/// 请求体转换插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct RequestTransformConfig {
-    /// 字段操作列表，按顺序执行
-    pub operations: Vec<TransformOp>,
-    /// 请求体最大处理大小（字节），超过则拒绝请求，默认 2MB
-    #[serde(default = "default_2mb")]
-    pub max_body_size: usize,
-}
+pub use galax_plugin_schema::request_transform::*;
 
 /// 暂存在 PluginCtx 中的转换激活标记（零大小零堆分配）
 pub(crate) struct RequestTransformState;
@@ -62,16 +49,8 @@ pub struct RequestTransformPlugin {
 }
 
 impl RequestTransformPlugin {
-    /// 校验 RequestTransform 配置字段合法性（无副作用）。
-    fn validate_config_fields(config: &RequestTransformConfig) -> anyhow::Result<()> {
-        if config.max_body_size == 0 {
-            anyhow::bail!("max_body_size 不能为 0");
-        }
-        Ok(())
-    }
-
     pub fn new(config: RequestTransformConfig) -> anyhow::Result<Self> {
-        Self::validate_config_fields(&config)?;
+        validate_config_fields(&config)?;
 
         let compiled = compile_transforms(&config.operations);
         let patch_plan = StreamingPatchPlan::compile(&compiled).map(Arc::new);
@@ -188,7 +167,7 @@ impl GatewayPluginWithConfig for RequestTransformPlugin {
     type Config = RequestTransformConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
+        validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -198,16 +177,13 @@ impl GatewayPluginWithConfig for RequestTransformPlugin {
 
 crate::register_plugin!(
     RequestTransformPlugin,
-    "RequestTransform",
-    "请求体转换 (RequestTransform)",
-    "对下游 JSON 请求体执行字段级的增删修改与重命名，实现接口协议适配与参数映射。",
-    "traffic"
+    galax_plugin_schema::request_transform::META
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::impls::transform_ops::apply_compiled_transforms;
+    use crate::impls::transform_ops::{TransformOp, apply_compiled_transforms};
 
     #[test]
     fn test_request_transform_config_deserialization() {

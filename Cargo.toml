@@ -11,8 +11,8 @@ members = [
     "galax-lb",
     "galax-mcp",
     "galax-common",
-    "galax-console/galax-console-server",
-    "galax-console/galax-console-embedded"
+    "galax-plugin-schema",
+    "galax-console/galax-console"
 ]
 
 [workspace.package]

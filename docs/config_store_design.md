@@ -1128,7 +1128,7 @@ impl ConfigStore for MysqlConfigStore {
 | P2 | Nacos 后端重命名 + 适配（modify_all 全程持锁 + 5s timeout + subscribe） | galax-config/src/store/nacos.rs |
 | P3 | 全局重命名 ConfigSource -> ConfigStore，删除 watch() 与 save_config() | 所有引用处 |
 | P4 | 数据面改为消费 subscribe()（增量重建，启动失败受控降级为 503，CachedConfigStore 内部先 subscribe 后 load） | galax-core/src/control/config_store.rs |
-| P5 | Console 迁移到应用服务层 + modify_all | galax-console/galax-console-server/src/handlers/*.rs、galax-console/galax-console-server/src/application/*.rs |
+| P5 | Console 迁移到应用服务层 + modify_all | galax-console/galax-console/src/handlers/*.rs、galax-console/galax-console/src/application/*.rs |
 | P6 | 数据面增量重建（按 ChangeMask 选择性重建） | galax-core/src/engine/mod.rs |
 | P7（已重构为单表快照） | MySQL 后端（单表 `config_snapshots` 版本化 JSON 快照 + `FOR UPDATE` 事务 `modify_all` + `version` 轮询） | galax-config/src/store/mysql/mod.rs |
 | P8（可选） | 基于 version 的多实例乐观锁、其他后端（PostgreSQL/etcd）、MCP 全局配置 CRUD | galax-model/src/config.rs、galax-config |

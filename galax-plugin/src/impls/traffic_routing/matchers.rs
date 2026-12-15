@@ -1,102 +1,80 @@
-use galax_model::predicates::HeaderMatch;
+pub use galax_plugin_schema::traffic_routing::RoutingRule;
 use pingora::proxy::Session;
 use rand::random_range;
-use serde::Deserialize;
 use std::collections::HashMap;
 
-/// 单条流量路由与染色匹配规则。
-#[derive(Debug, Clone, Deserialize)]
-pub struct RoutingRule {
-    /// 规则名称
-    #[serde(default)]
-    pub name: String,
-    /// 目标流量标签（例如 "gray"、"canary" 或 "dev-feature-a"）
-    #[serde(alias = "target_lane")]
-    pub target_tag: String,
-    /// 规则优先级，数值越小越优先匹配
-    #[serde(default)]
-    pub order: i32,
-    /// 请求头匹配规则（多项为 AND 关系）
-    #[serde(default)]
-    pub headers: HashMap<String, HeaderMatch>,
-    /// URL 查询参数匹配规则（多项为 AND 关系）
-    #[serde(default)]
-    pub query: HashMap<String, HeaderMatch>,
-    /// Cookie 匹配规则（多项为 AND 关系）
-    #[serde(default)]
-    pub cookies: HashMap<String, HeaderMatch>,
-    /// 流量百分比切分 (0~100)
-    #[serde(default)]
-    pub percentage: Option<u8>,
+/// 流量路由规则运行时匹配扩展（配置结构体位于 schema crate，匹配逻辑保留在插件侧）。
+pub trait RoutingRuleMatcher {
+    /// 评估请求是否命中此流量路由规则（独立调用入口，兼容单测）。
+    fn matches(&self, session: &Session) -> bool;
 }
 
-impl RoutingRule {
-    /// 评估请求是否命中此流量路由规则（独立调用入口，兼容单测）。
-    pub fn matches(&self, session: &Session) -> bool {
+impl RoutingRuleMatcher for RoutingRule {
+    fn matches(&self, session: &Session) -> bool {
         let mut parsed = ParsedRequestContext::new();
-        self.matches_with_ctx(session, &mut parsed)
+        matches_with_ctx(self, session, &mut parsed)
+    }
+}
+
+/// 评估请求是否命中此流量路由规则，复用单请求级 Query/Cookie 懒解析缓存。
+pub(crate) fn matches_with_ctx(
+    rule: &RoutingRule,
+    session: &Session,
+    parsed: &mut ParsedRequestContext,
+) -> bool {
+    let req_header = session.req_header();
+
+    for (header_name, matcher) in &rule.headers {
+        let matched = req_header
+            .headers
+            .get(header_name.as_str())
+            .and_then(|v| v.to_str().ok())
+            .map(|val| matcher.matches(val))
+            .unwrap_or(false);
+        if !matched {
+            return false;
+        }
     }
 
-    /// 评估请求是否命中此流量路由规则，复用单请求级 Query/Cookie 懒解析缓存。
-    pub(crate) fn matches_with_ctx(
-        &self,
-        session: &Session,
-        parsed: &mut ParsedRequestContext,
-    ) -> bool {
-        let req_header = session.req_header();
-
-        for (header_name, matcher) in &self.headers {
-            let matched = req_header
-                .headers
-                .get(header_name.as_str())
-                .and_then(|v| v.to_str().ok())
+    if !rule.query.is_empty() {
+        let query_map = parsed.query_map(req_header);
+        for (query_key, matcher) in &rule.query {
+            let matched = query_map
+                .get(query_key)
                 .map(|val| matcher.matches(val))
                 .unwrap_or(false);
             if !matched {
                 return false;
             }
         }
+    }
 
-        if !self.query.is_empty() {
-            let query_map = parsed.query_map(req_header);
-            for (query_key, matcher) in &self.query {
-                let matched = query_map
-                    .get(query_key)
-                    .map(|val| matcher.matches(val))
-                    .unwrap_or(false);
-                if !matched {
-                    return false;
-                }
-            }
-        }
-
-        if !self.cookies.is_empty() {
-            let cookie_map = parsed.cookie_map(req_header);
-            for (cookie_key, matcher) in &self.cookies {
-                let matched = cookie_map
-                    .get(cookie_key)
-                    .map(|val| matcher.matches(val))
-                    .unwrap_or(false);
-                if !matched {
-                    return false;
-                }
-            }
-        }
-
-        if let Some(pct) = self.percentage {
-            if pct == 0 {
+    if !rule.cookies.is_empty() {
+        let cookie_map = parsed.cookie_map(req_header);
+        for (cookie_key, matcher) in &rule.cookies {
+            let matched = cookie_map
+                .get(cookie_key)
+                .map(|val| matcher.matches(val))
+                .unwrap_or(false);
+            if !matched {
                 return false;
             }
-            if pct < 100 {
-                let roll: u8 = random_range(1..=100);
-                if roll > pct {
-                    return false;
-                }
+        }
+    }
+
+    if let Some(pct) = rule.percentage {
+        if pct == 0 {
+            return false;
+        }
+        if pct < 100 {
+            let roll: u8 = random_range(1..=100);
+            if roll > pct {
+                return false;
             }
         }
-
-        true
     }
+
+    true
 }
 
 /// 单请求内跨规则共享的 Query 与 Cookie 懒解析缓存，避免 N 条规则重复解析。

@@ -1,66 +1,10 @@
 use crate::body_collector::BodyBufferCollector;
 use bytes::Bytes;
 use mini_moka::sync::Cache;
-use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::ResponseCacheKey;
-
-fn default_300() -> u64 {
-    300
-}
-
-fn default_10000() -> usize {
-    10000
-}
-
-fn default_1mb() -> usize {
-    1024 * 1024 // 默认 1MB
-}
-
-fn default_512mb() -> u64 {
-    512 * 1024 * 1024 // 默认 512MB
-}
-
-fn default_cacheable_status() -> Vec<u16> {
-    vec![200]
-}
-
-fn default_cacheable_methods() -> Vec<String> {
-    vec!["GET".to_string()]
-}
-
-use crate::impls::default_true;
-
-/// HTTP 响应缓存插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct ResponseCacheConfig {
-    /// 默认缓存 TTL（秒），当上游未返回 Cache-Control 时使用
-    #[serde(default = "default_300")]
-    pub default_ttl_secs: u64,
-    /// 最大缓存条目数，LRU 淘汰（已弃用，保留向后兼容）
-    #[serde(default = "default_10000")]
-    pub max_entries: usize,
-    /// 响应缓存占用的最大内存上限（字节），默认 512MB
-    #[serde(default = "default_512mb")]
-    pub max_memory_bytes: u64,
-    /// 单条缓存的最大响应体大小（字节），超过不缓存，默认 1MB
-    #[serde(default = "default_1mb")]
-    pub max_body_size: usize,
-    /// 可缓存的状态码列表，默认 [200]
-    #[serde(default = "default_cacheable_status")]
-    pub cacheable_status: Vec<u16>,
-    /// 可缓存的 HTTP 方法，默认 ["GET"]
-    #[serde(default = "default_cacheable_methods")]
-    pub cacheable_methods: Vec<String>,
-    /// 缓存 Key 是否包含 Query 参数，默认 true
-    #[serde(default = "default_true")]
-    pub vary_query: bool,
-    /// 参与生成缓存 Key 的请求头列表（不区分大小写，例如 ["X-User", "Accept-Language"]），默认空列表
-    #[serde(default)]
-    pub vary_headers: Vec<String>,
-}
 
 /// 缓存条目
 #[derive(Clone)]
@@ -263,19 +207,4 @@ pub(super) fn parse_cache_control(cc_header: Option<&str>, default_ttl: u64) -> 
     }
 
     (true, Duration::from_secs(ttl_secs))
-}
-
-impl Default for ResponseCacheConfig {
-    fn default() -> Self {
-        Self {
-            default_ttl_secs: default_300(),
-            max_entries: default_10000(),
-            max_memory_bytes: default_512mb(),
-            max_body_size: default_1mb(),
-            cacheable_status: default_cacheable_status(),
-            cacheable_methods: default_cacheable_methods(),
-            vary_query: default_true(),
-            vary_headers: Vec::new(),
-        }
-    }
 }

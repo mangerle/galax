@@ -418,19 +418,25 @@ where
 /// 声明式向全局 `inventory` 注册一个实现 [`GatewayPluginWithConfig`] 的插件及其元数据。
 #[macro_export]
 macro_rules! register_plugin {
-    ($plugin_ty:ty, $name:expr, $title:expr, $description:expr, $category:expr) => {
+    ($plugin_ty:ty, $meta:expr) => {
         inventory::submit! {
             $crate::meta::PluginDescriptor {
-                meta: $crate::meta::PluginMeta {
-                    name: $name,
-                    title: $title,
-                    description: $description,
-                    category: $category,
-                },
-                creator: &$crate::traits::AutoPluginCreator::<$plugin_ty>::new($name)
+                meta: $meta,
+                creator: &$crate::traits::AutoPluginCreator::<$plugin_ty>::new($meta.name)
                     as &'static dyn $crate::traits::PluginCreator,
             }
         }
+    };
+    ($plugin_ty:ty, $name:expr, $title:expr, $description:expr, $category:expr) => {
+        $crate::register_plugin!(
+            $plugin_ty,
+            $crate::meta::PluginMeta {
+                name: $name,
+                title: $title,
+                description: $description,
+                category: $category,
+            }
+        );
     };
 }
 

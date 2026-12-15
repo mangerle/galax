@@ -12,13 +12,13 @@ use crate::traits::{
 use http::HeaderValue;
 use http::header::RETRY_AFTER;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::borrow::Cow;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
+
+pub use galax_plugin_schema::adaptive_concurrency::*;
 
 static GLOBAL_CPU_BITS: AtomicU32 = AtomicU32::new(0);
 
@@ -119,92 +119,6 @@ fn global_cpu_usage() -> f32 {
     f32::from_bits(GLOBAL_CPU_BITS.load(Ordering::Relaxed))
 }
 
-fn default_min_concurrency() -> usize {
-    5
-}
-
-fn default_max_concurrency() -> usize {
-    1000
-}
-
-fn default_initial_concurrency() -> usize {
-    20
-}
-
-fn default_sample_window_requests() -> usize {
-    100
-}
-
-fn default_min_rtt_probe_interval_secs() -> u64 {
-    300
-}
-
-fn default_headroom() -> f64 {
-    1.0
-}
-
-use crate::impls::default_503;
-
-fn default_reject_msg() -> String {
-    "Service Unavailable: adaptive concurrency limit exceeded".to_string()
-}
-
-fn default_priority_header() -> String {
-    "X-Request-Priority".to_string()
-}
-
-/// 自适应过载保护插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct AdaptiveConcurrencyConfig {
-    /// 最小并发下限，防止过度缩容（默认 5）
-    #[serde(default = "default_min_concurrency")]
-    pub min_concurrency: usize,
-
-    /// 最大并发上限（默认 1000）
-    #[serde(default = "default_max_concurrency")]
-    pub max_concurrency: usize,
-
-    /// 初始并发限制（默认 20）
-    #[serde(default = "default_initial_concurrency")]
-    pub initial_concurrency: usize,
-
-    /// 重新计算梯度的采样请求窗口大小（默认 100）
-    #[serde(default = "default_sample_window_requests")]
-    pub sample_window_requests: usize,
-
-    /// 最小 RTT 周期性探测间隔（秒，默认 300）
-    #[serde(default = "default_min_rtt_probe_interval_secs")]
-    pub min_rtt_probe_interval_secs: u64,
-
-    /// 探测期持续时间（秒，默认 2）
-    #[serde(default = "crate::impls::adaptive_concurrency::default_probe_duration_secs")]
-    pub min_rtt_probe_duration_secs: u64,
-
-    /// 增益步长缓冲系数（默认 1.0）
-    #[serde(default = "default_headroom")]
-    pub headroom: f64,
-
-    /// CPU 过载警戒水位百分比（如 85.0，None 表示不启用 CPU 联动检测）
-    #[serde(default)]
-    pub cpu_threshold: Option<f32>,
-
-    /// 优先级请求头名称（默认 "X-Request-Priority"）
-    #[serde(default = "default_priority_header")]
-    pub priority_header: String,
-
-    /// 超限拒绝状态码（默认 503）
-    #[serde(default = "default_503")]
-    pub reject_status: u16,
-
-    /// 超限拒绝提示消息
-    #[serde(default = "default_reject_msg")]
-    pub reject_message: String,
-}
-
-pub(crate) fn default_probe_duration_secs() -> u64 {
-    2
-}
-
 /// 自适应在途状态守卫：确保在请求结束时仅释放一次并发槽位并精准统计 RTT
 pub(crate) struct AdaptiveRelease {
     controller: Arc<AdaptiveController>,
@@ -233,21 +147,6 @@ pub struct AdaptiveConcurrencyPlugin {
     runtime: AdaptiveRuntimeConfig,
     /// CPU 联动采样器租约；随插件实例生命周期自动释放。
     _cpu_sampler: Option<CpuSamplerLease>,
-}
-
-fn validate_config_fields(
-    config: &AdaptiveConcurrencyConfig,
-) -> anyhow::Result<http::header::HeaderName> {
-    if config.min_concurrency == 0 {
-        anyhow::bail!("min_concurrency 必须大于 0");
-    }
-    if config.max_concurrency < config.min_concurrency {
-        anyhow::bail!("max_concurrency 必须大于或等于 min_concurrency");
-    }
-    if !(400..=599).contains(&config.reject_status) {
-        anyhow::bail!("reject_status 必须在 400..=599 之间");
-    }
-    Ok(http::header::HeaderName::from_str(&config.priority_header)?)
 }
 
 impl AdaptiveConcurrencyPlugin {
@@ -364,8 +263,5 @@ impl GatewayPluginWithConfig for AdaptiveConcurrencyPlugin {
 
 crate::register_plugin!(
     AdaptiveConcurrencyPlugin,
-    "AdaptiveConcurrency",
-    "自适应过载保护 (AdaptiveConcurrency)",
-    "基于 BBR 延迟梯度与 CPU 硬件水位动态调整在途并发上限，过载时依据优先级自动丢弃次要流量保护核心业务。",
-    "traffic"
+    galax_plugin_schema::adaptive_concurrency::META
 );

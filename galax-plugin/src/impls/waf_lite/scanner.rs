@@ -23,16 +23,14 @@ pub(super) enum DecodeMode {
     JsonEscaped,
 }
 
-impl WafRule {
-    /// 返回对应规则的门控掩码位。
-    const fn gate_bit(self) -> u8 {
-        match self {
-            WafRule::SqlInjection => GATE_SQLI,
-            WafRule::Xss => GATE_XSS,
-            WafRule::PathTraversal => GATE_PATH,
-            WafRule::CommandInjection => GATE_CMD,
-            WafRule::ProtocolViolation => GATE_PROTO,
-        }
+/// 返回对应规则的门控掩码位。
+const fn rule_gate_bit(rule: WafRule) -> u8 {
+    match rule {
+        WafRule::SqlInjection => GATE_SQLI,
+        WafRule::Xss => GATE_XSS,
+        WafRule::PathTraversal => GATE_PATH,
+        WafRule::CommandInjection => GATE_CMD,
+        WafRule::ProtocolViolation => GATE_PROTO,
     }
 }
 
@@ -77,7 +75,7 @@ impl CompiledWafRules {
                 .unicode(false)
                 .build()
                 .map_err(|e| anyhow::anyhow!("编译 WAF 字节正则 [{:?}] 失败: {:?}", rule, e))?;
-            let gate_bit = rule.gate_bit();
+            let gate_bit = rule_gate_bit(rule);
             enabled_gates |= gate_bit;
             entries.push(CompiledRuleEntry {
                 rule,

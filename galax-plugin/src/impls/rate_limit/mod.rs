@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use pingora::proxy::Session;
-use serde::Deserialize;
 
 use crate::context::PluginCtx;
 use crate::traits::{
@@ -20,61 +19,11 @@ mod limiter;
 mod sliding_window;
 mod token_bucket;
 
-use limiter::{CompiledKeySpec, KeySpec, RateLimitDecision, RateLimiter};
+pub use galax_plugin_schema::rate_limit::*;
+
+use limiter::{RateLimitDecision, RateLimiter, extract_key};
 use sliding_window::SlidingWindowLimiter;
 use token_bucket::TokenBucketLimiter;
-
-/// 限流算法配置规格。
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type")]
-pub enum AlgorithmSpec {
-    /// 令牌桶:以恒定速率补充令牌,允许突发,长期平均速率受限。
-    TokenBucket {
-        /// 桶容量,即允许积压的最大令牌数(瞬时可放行的突发请求数)。
-        capacity: u32,
-        /// 每秒补充的令牌数(长期平均允许的 QPS)。
-        refill_rate: u32,
-    },
-    /// 滑动窗口:在指定时间窗口内最多允许 N 个请求,无窗口边界突刺。
-    SlidingWindow {
-        /// 窗口时长(毫秒)。
-        window_ms: u64,
-        /// 窗口内允许通过的最大请求数。
-        max_requests: u32,
-    },
-}
-
-/// 限流插件配置。
-#[derive(Deserialize)]
-pub struct RateLimitConfig {
-    /// 限流算法及其参数。
-    pub algorithm: AlgorithmSpec,
-    /// 限流 key 维度,决定「按什么区分请求方分别计数」。
-    ///
-    /// 留空(默认 `None`)表示**不区分请求方**,所有命中本插件的请求共用一个桶;
-    /// 此时限流的「作用范围」由插件挂载位置决定:
-    /// - 挂**路由插件** → 本路由总量限流(保护单个下游服务);
-    /// - 挂**全局插件** → 全网关总量限流(保护网关整体容量)。
-    ///
-    /// 配置为 `Ip` / `Header` 时按对应维度分别计数(防滥用 / 公平性)。
-    /// key 维度与挂载位置正交,可组合,如「路由插件 + Ip」= 本路由内每 IP 限额。
-    #[serde(default)]
-    pub key: Option<KeySpec>,
-    /// 被限流时返回的 HTTP 状态码,默认 429 Too Many Requests。
-    #[serde(default = "default_rejected_status")]
-    pub rejected_status: u16,
-    /// 被限流时返回的响应体内容(JSON 字符串)。
-    #[serde(default = "default_rejected_message")]
-    pub rejected_message: String,
-}
-
-fn default_rejected_status() -> u16 {
-    429
-}
-
-fn default_rejected_message() -> String {
-    "{\"error\": \"Too Many Requests\", \"message\": \"请求过于频繁,请稍后再试\"}".to_string()
-}
 
 /// 单个限流条目:限流器实例 + 原子最近访问时间（相对插件创建基准的毫秒数）。
 ///
@@ -353,7 +302,7 @@ impl GatewayPlugin for RateLimitPlugin {
                         entry.limiter.clone()
                     }
                 } else {
-                    let key: Cow<'_, str> = spec.extract(session);
+                    let key: Cow<'_, str> = extract_key(spec, session);
                     // 命中已有 key 仅使用 DashMap::get 分片共享读锁 + AtomicU64 更新活跃时间
                     if let Some(entry) = self.entries.get(key.as_ref()) {
                         entry.last_access_ms.store(now_ms, Ordering::Relaxed);
@@ -415,44 +364,6 @@ impl GatewayPlugin for RateLimitPlugin {
     }
 }
 
-fn validate_rate_limit_config(config: &RateLimitConfig) -> anyhow::Result<()> {
-    if !(300..600).contains(&config.rejected_status) {
-        anyhow::bail!(
-            "限流插件配置无效: rejected_status({}) 必须在 300..=599 范围内,\
-             2xx 会被客户端当作成功、1xx 无响应体语义",
-            config.rejected_status
-        );
-    }
-    if let Some(key) = &config.key {
-        let _ = key.compile()?;
-    }
-    match &config.algorithm {
-        AlgorithmSpec::TokenBucket {
-            capacity,
-            refill_rate,
-        } => {
-            if *capacity == 0 {
-                anyhow::bail!("令牌桶 capacity 必须大于 0");
-            }
-            if *refill_rate == 0 {
-                anyhow::bail!("令牌桶 refill_rate 必须大于 0");
-            }
-        }
-        AlgorithmSpec::SlidingWindow {
-            window_ms,
-            max_requests,
-        } => {
-            if *window_ms == 0 {
-                anyhow::bail!("滑动窗口 window_ms 必须大于 0");
-            }
-            if *max_requests == 0 {
-                anyhow::bail!("滑动窗口 max_requests 必须大于 0");
-            }
-        }
-    }
-    Ok(())
-}
-
 impl GatewayPluginWithConfig for RateLimitPlugin {
     type Config = RateLimitConfig;
 
@@ -505,13 +416,7 @@ fn u64_header_value(mut n: u64) -> Option<HeaderValue> {
     HeaderValue::from_bytes(&buf[idx..]).ok()
 }
 
-crate::register_plugin!(
-    RateLimitPlugin,
-    "RateLimit",
-    "限流保护 (RateLimit)",
-    "基于令牌桶与滑动窗口算法限流，支持客户端 IP 或请求头细粒度频次限流。",
-    "traffic"
-);
+crate::register_plugin!(RateLimitPlugin, galax_plugin_schema::rate_limit::META);
 
 #[cfg(test)]
 mod tests;

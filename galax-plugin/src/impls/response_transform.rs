@@ -1,4 +1,4 @@
-use super::transform_ops::{CompiledTransformOp, TransformOp, compile_transforms};
+use super::transform_ops::{CompiledTransformOp, compile_transforms};
 use super::transform_patch::{JsonTransformFailure, StreamingPatchPlan, apply_patch_or_dom};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
@@ -10,52 +10,15 @@ use crate::traits::{
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-fn default_200_status() -> Vec<u16> {
-    vec![200]
-}
+pub use galax_plugin_schema::response_transform::*;
 
-/// 同步 response_body_filter 内的默认安全处理上限。
-const DEFAULT_SYNC_MAX_BODY_SIZE: usize = 64 * 1024;
-/// 同步 JSON 转换允许配置的硬上限，超过时必须改用异步卸载方案。
-const MAX_SYNC_BODY_SIZE: usize = 128 * 1024;
 /// 大于该阈值的响应在多线程 Tokio 运行时中通过 `block_in_place` 让渡工作线程，防止阻塞事件循环。
 const BLOCK_IN_PLACE_THRESHOLD: usize = 16 * 1024;
 /// 单次同步转换超过该耗时即记录告警，便于发现配置逼近 CPU 临界点。
 const SLOW_TRANSFORM_WARN_MS: u64 = 5;
-
-fn default_sync_max_body_size() -> usize {
-    DEFAULT_SYNC_MAX_BODY_SIZE
-}
-
-/// 响应体转换失败时的容错策略 (BUG-5, 问题 16)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum FailStrategy {
-    #[default]
-    Passthrough,
-    #[serde(alias = "block_500")]
-    Block500,
-}
-
-/// 响应体转换插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct ResponseTransformConfig {
-    /// 字段操作列表，按顺序执行
-    pub operations: Vec<TransformOp>,
-    /// 触发转换的 HTTP 响应状态码列表，默认 [200]
-    #[serde(default = "default_200_status")]
-    pub status_codes: Vec<u16>,
-    /// 响应体最大处理大小（字节），超过则截断停止转换，默认 512KB
-    #[serde(default = "default_sync_max_body_size")]
-    pub max_body_size: usize,
-    /// 解析或序列化失败时的容错策略：Passthrough（透传原始响应）或 Block500（阻断响应体防止敏感数据泄露 BUG-5）
-    #[serde(default)]
-    pub fail_strategy: FailStrategy,
-}
 
 /// 暂存在 PluginCtx 中的转换状态
 pub(crate) struct ResponseTransformState {
@@ -74,16 +37,7 @@ pub struct ResponseTransformPlugin {
 
 impl ResponseTransformPlugin {
     pub fn new(config: ResponseTransformConfig) -> anyhow::Result<Self> {
-        if config.max_body_size == 0 {
-            anyhow::bail!("max_body_size 不能为 0");
-        }
-        if config.max_body_size > MAX_SYNC_BODY_SIZE {
-            anyhow::bail!(
-                "ResponseTransform max_body_size({} 字节) 超过同步转换硬上限 {} 字节，请降低处理体量",
-                config.max_body_size,
-                MAX_SYNC_BODY_SIZE
-            );
-        }
+        validate_config_fields(&config)?;
 
         let operations = compile_transforms(&config.operations);
         let patch_plan = StreamingPatchPlan::compile(&operations);
@@ -317,18 +271,7 @@ impl GatewayPluginWithConfig for ResponseTransformPlugin {
     type Config = ResponseTransformConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        if config.max_body_size == 0 {
-            return Err(anyhow::anyhow!("max_body_size 不能为 0").into());
-        }
-        if config.max_body_size > MAX_SYNC_BODY_SIZE {
-            return Err(anyhow::anyhow!(
-                "ResponseTransform max_body_size({} 字节) 超过同步转换硬上限 {} 字节",
-                config.max_body_size,
-                MAX_SYNC_BODY_SIZE
-            )
-            .into());
-        }
-        Ok(())
+        validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -338,15 +281,13 @@ impl GatewayPluginWithConfig for ResponseTransformPlugin {
 
 crate::register_plugin!(
     ResponseTransformPlugin,
-    "ResponseTransform",
-    "响应体转换 (ResponseTransform)",
-    "对上游 JSON 响应体执行字段级脱敏、重构、增删与重命名，实现统一响应结构与敏感数据擦除。",
-    "traffic"
+    galax_plugin_schema::response_transform::META
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::impls::transform_ops::TransformOp;
 
     #[test]
     fn test_response_transform_config_deserialization() {

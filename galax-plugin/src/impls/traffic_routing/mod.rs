@@ -5,63 +5,14 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PeerCandidates, PluginAction, PluginPhases,
 };
 use galax_model::ServiceInstance;
-use matchers::{ParsedRequestContext, RoutingRule};
+use matchers::{ParsedRequestContext, matches_with_ctx};
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::str::FromStr;
 use std::sync::Arc;
 
-fn default_meta_key() -> String {
-    "lane".to_string()
-}
-
-pub(crate) fn default_routing_headers() -> Vec<String> {
-    vec![
-        "x-traffic-lane".to_string(),
-        "x-traffic-color".to_string(),
-        "x-gray-version".to_string(),
-        "baggage".to_string(),
-    ]
-}
-
-/// 统一全链路流量路由与染色插件配置（整合灰度、染色与泳道隔离）。
-#[derive(Debug, Clone, Deserialize)]
-pub struct TrafficRoutingConfig {
-    /// 上游物理实例 metadata 中对应的流量标签 Key（默认 "lane"）
-    #[serde(default = "default_meta_key")]
-    pub meta_key: String,
-
-    /// 流量染色与路由规则列表（按 order 升序评估）
-    #[serde(default)]
-    pub rules: Vec<RoutingRule>,
-
-    /// 未匹配任何规则时的默认流量标签（为空表示进入基线无标签节点）
-    #[serde(default, alias = "default_lane")]
-    pub default_tag: Option<String>,
-
-    /// 级联回退链映射：针对特定标签指定降级顺序，例如 { "dev-a": ["staging", "baseline"] }
-    #[serde(default)]
-    pub fallback_chains: HashMap<String, Vec<String>>,
-
-    /// 全局默认级联回退链（若当前标签在 fallback_chains 中未单独配置）
-    #[serde(default)]
-    pub default_fallback_chain: Vec<String>,
-
-    /// 是否自动向请求头注入透传染色头与 W3C Baggage（默认 true）
-    #[serde(default = "crate::impls::default_true")]
-    pub inject_headers: bool,
-
-    /// 提取与透传用的请求头名称列表
-    #[serde(default = "default_routing_headers", alias = "lane_headers")]
-    pub routing_headers: Vec<String>,
-
-    /// 当级联回退链均无可用节点时，是否自动回退全量健康实例（默认 true，false 时返回 503）
-    #[serde(default = "crate::impls::default_true")]
-    pub auto_fallback: bool,
-}
+pub use galax_plugin_schema::traffic_routing::*;
 
 /// 运行时流量路由上下文状态。
 #[derive(Debug, Clone)]
@@ -83,30 +34,12 @@ pub struct TrafficRoutingPlugin {
 }
 
 impl TrafficRoutingPlugin {
-    /// 校验与解析全链路流量路由配置中的 Header 列表（供构建与预检共用）。
-    fn validate_and_parse_headers(
-        config: &TrafficRoutingConfig,
-    ) -> anyhow::Result<Vec<http::header::HeaderName>> {
-        if config.meta_key.trim().is_empty() {
-            anyhow::bail!("TrafficRouting: meta_key 不能为空");
-        }
-        let mut parsed_headers = Vec::with_capacity(config.routing_headers.len());
-        for raw in &config.routing_headers {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                anyhow::bail!("TrafficRouting: routing_headers 不能包含空名称");
-            }
-            parsed_headers.push(http::header::HeaderName::from_str(trimmed)?);
-        }
-        Ok(parsed_headers)
-    }
-
     /// 构建统一流量路由插件实例并校验配置字段合法性。
     ///
     /// # Errors
     /// 当 `meta_key` 为空或 `routing_headers` 包含非法 HTTP Header 名称时返回错误。
     pub fn new(mut config: TrafficRoutingConfig) -> anyhow::Result<Self> {
-        let parsed_headers = Self::validate_and_parse_headers(&config)?;
+        let parsed_headers = validate_and_parse_headers(&config)?;
         let primary_inject_header = parsed_headers
             .iter()
             .find(|h| h.as_str() != "baggage")
@@ -163,7 +96,7 @@ impl TrafficRoutingPlugin {
         }
         let mut parsed = ParsedRequestContext::new();
         for rule in &self.rules {
-            if rule.matches_with_ctx(session, &mut parsed) {
+            if matches_with_ctx(rule, session, &mut parsed) {
                 return Cow::Borrowed(rule.target_tag.as_str());
             }
         }
@@ -330,8 +263,7 @@ impl GatewayPluginWithConfig for TrafficRoutingPlugin {
     type Config = TrafficRoutingConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        let _ = Self::validate_and_parse_headers(&config)?;
-        Ok(())
+        validate_traffic_routing_config(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -341,10 +273,7 @@ impl GatewayPluginWithConfig for TrafficRoutingPlugin {
 
 crate::register_plugin!(
     TrafficRoutingPlugin,
-    "TrafficRouting",
-    "全链路流量路由 (TrafficRouting)",
-    "统一灰度发布、全链路流量染色与泳道隔离，支持多维规则匹配、W3C Baggage 透传与级联降级回退。",
-    "traffic"
+    galax_plugin_schema::traffic_routing::META
 );
 
 #[cfg(test)]

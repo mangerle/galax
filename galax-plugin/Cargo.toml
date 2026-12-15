@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 galax-model = { path = "../galax-model" }
+galax-plugin-schema = { path = "../galax-plugin-schema" }
 pingora = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }

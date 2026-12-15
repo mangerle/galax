@@ -4,53 +4,17 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::modules::http::compression::ResponseCompression;
 use pingora::protocols::http::compression::Algorithm;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
 
-fn default_algorithms() -> Vec<CompressionAlgo> {
-    vec![
-        CompressionAlgo::Brotli,
-        CompressionAlgo::Zstd,
-        CompressionAlgo::Gzip,
-    ]
+pub use galax_plugin_schema::compression::*;
+
+/// 压缩算法配置到 Pingora 压缩模块算法枚举的映射辅助。
+trait CompressionAlgoPingoraExt {
+    /// 转换为 Pingora 下游压缩模块使用的算法枚举。
+    fn to_pingora_algo(self) -> Algorithm;
 }
 
-fn default_1024() -> usize {
-    1024 // 默认 1KB
-}
-
-fn default_4() -> u32 {
-    4
-}
-
-fn default_compressible_types() -> Vec<String> {
-    vec![
-        "text/".to_string(),
-        "application/json".to_string(),
-        "application/xml".to_string(),
-        "application/javascript".to_string(),
-        "application/wasm".to_string(),
-        "image/svg+xml".to_string(),
-    ]
-}
-
-/// 支持的压缩算法
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum CompressionAlgo {
-    Gzip,
-    Brotli,
-    Zstd,
-}
-
-impl CompressionAlgo {
-    pub fn encoding_name(&self) -> &'static str {
-        match self {
-            CompressionAlgo::Gzip => "gzip",
-            CompressionAlgo::Brotli => "br",
-            CompressionAlgo::Zstd => "zstd",
-        }
-    }
-
+impl CompressionAlgoPingoraExt for CompressionAlgo {
     #[inline]
     fn to_pingora_algo(self) -> Algorithm {
         match self {
@@ -59,23 +23,6 @@ impl CompressionAlgo {
             CompressionAlgo::Zstd => Algorithm::Zstd,
         }
     }
-}
-
-/// 响应压缩插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct CompressionConfig {
-    /// 启用的压缩算法及优先级（从高到低），默认 ["Brotli", "Zstd", "Gzip"]
-    #[serde(default = "default_algorithms")]
-    pub algorithms: Vec<CompressionAlgo>,
-    /// 最小压缩阈值（字节），响应体小于此值不压缩，默认 1024
-    #[serde(default = "default_1024")]
-    pub min_length: usize,
-    /// 可压缩的 Content-Type 前缀列表
-    #[serde(default = "default_compressible_types")]
-    pub content_types: Vec<String>,
-    /// 压缩级别（1-9 或算法特定），默认 4
-    #[serde(default = "default_4")]
-    pub level: u32,
 }
 
 /// 响应压缩插件：根据客户端 Accept-Encoding 协商并配置 Pingora 原生下游流式压缩模块。
@@ -91,9 +38,7 @@ pub struct CompressionPlugin {
 
 impl CompressionPlugin {
     pub fn new(config: CompressionConfig) -> anyhow::Result<Self> {
-        if config.algorithms.is_empty() {
-            return Err(anyhow::anyhow!("algorithms 列表不能为空"));
-        }
+        validate_compression_config(&config)?;
 
         Ok(Self {
             algorithms: config.algorithms,
@@ -291,10 +236,7 @@ impl GatewayPluginWithConfig for CompressionPlugin {
     type Config = CompressionConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        if config.algorithms.is_empty() {
-            return Err(anyhow::anyhow!("algorithms 列表不能为空").into());
-        }
-        Ok(())
+        validate_compression_config(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -302,13 +244,7 @@ impl GatewayPluginWithConfig for CompressionPlugin {
     }
 }
 
-crate::register_plugin!(
-    CompressionPlugin,
-    "Compression",
-    "响应动态压缩 (Compression)",
-    "根据客户端 Accept-Encoding 请求头，对上游文本响应体动态执行 Gzip/Brotli/Zstd 压缩，节省网络带宽。",
-    "traffic"
-);
+crate::register_plugin!(CompressionPlugin, galax_plugin_schema::compression::META);
 
 #[cfg(test)]
 mod tests;

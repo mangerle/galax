@@ -1,46 +1,14 @@
 use crate::context::PluginCtx;
-use crate::impls::{default_false, default_true};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use http::header::HeaderName;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use serde::Deserialize;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
-fn default_trigger_header() -> String {
-    "X-Debug".to_string()
-}
-
-/// 调试响应头注入插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct DebugHeadersConfig {
-    /// 触发调试头注入的请求头名称，默认 "X-Debug"
-    #[serde(default = "default_trigger_header")]
-    pub trigger_header: String,
-    /// 触发所需的 Header 预期值，如为 None 则只要存在该 Header 即可触发（例如 "true" 或内部鉴权Token）
-    pub trigger_value: Option<String>,
-    /// 是否注入路由 ID (X-Debug-Route-Id)，默认 true
-    #[serde(default = "default_true")]
-    pub include_route_id: bool,
-    /// 是否注入已匹配命中的插件列表 (X-Debug-Plugins)，默认 true
-    #[serde(default = "default_true")]
-    pub include_plugins: bool,
-    /// 是否注入上游后端地址 (X-Debug-Upstream)，默认 true
-    #[serde(default = "default_true")]
-    pub include_upstream: bool,
-    /// 是否注入网关总处理耗时 (X-Debug-Duration-Ms)，默认 true
-    #[serde(default = "default_true")]
-    pub include_duration: bool,
-    /// 是否注入网关实例节点名 (X-Debug-Node)，默认 false
-    #[serde(default = "default_false")]
-    pub include_node: bool,
-    /// 静态节点名称或自定义标识
-    pub node_name: Option<String>,
-}
+pub use galax_plugin_schema::debug_headers::*;
 
 /// 调试状态暂存
 pub(crate) struct DebugState {
@@ -60,18 +28,8 @@ pub struct DebugHeadersPlugin {
 }
 
 impl DebugHeadersPlugin {
-    /// 校验并预编译 `trigger_header` 为 `HeaderName`。
-    fn compile_trigger_header(config: &DebugHeadersConfig) -> anyhow::Result<HeaderName> {
-        let trimmed = config.trigger_header.trim();
-        if trimmed.is_empty() {
-            anyhow::bail!("DebugHeaders 插件 trigger_header 不能为空");
-        }
-        HeaderName::from_str(trimmed)
-            .map_err(|e| anyhow::anyhow!("DebugHeaders trigger_header [{}] 非法: {}", trimmed, e))
-    }
-
     pub fn new(config: DebugHeadersConfig) -> anyhow::Result<Self> {
-        let trigger_header = Self::compile_trigger_header(&config)?;
+        let trigger_header = galax_plugin_schema::debug_headers::compile_trigger_header(&config)?;
         if config.trigger_value.is_none() {
             log::warn!(
                 "DebugHeaders 插件未配置 trigger_value 凭证密钥，任何携带 [{}] 请求头的客户端均可获取内部拓扑元数据",
@@ -185,8 +143,8 @@ impl GatewayPluginWithConfig for DebugHeadersPlugin {
     type Config = DebugHeadersConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        let _ = Self::compile_trigger_header(&config)?;
-        Ok(())
+        galax_plugin_schema::debug_headers::validate_config(&config)
+            .map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -194,13 +152,7 @@ impl GatewayPluginWithConfig for DebugHeadersPlugin {
     }
 }
 
-crate::register_plugin!(
-    DebugHeadersPlugin,
-    "DebugHeaders",
-    "调试响应头注入 (DebugHeaders)",
-    "当请求携带指定的调试请求头时，在响应头注入网关路由 ID、命中插件、处理耗时与上游等调试诊断元数据。",
-    "traffic"
-);
+crate::register_plugin!(DebugHeadersPlugin, galax_plugin_schema::debug_headers::META);
 
 #[cfg(test)]
 mod tests {

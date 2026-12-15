@@ -189,6 +189,7 @@ jobs:
         run: |
           # --locked: 防止依赖漂移，确保双架构发布产物可复现
           cargo build --release --locked --package galax --target ${{ matrix.target }}
+          cargo build --release --locked --package galax-console --target ${{ matrix.target }}
 
       - name: 打包发布归档与校验和
         shell: bash
@@ -201,6 +202,7 @@ jobs:
           STAGE="dist/galax-${TAG}-linux-${ARCH}"
           mkdir -p "$STAGE"
           cp "target/${TARGET}/release/galax" "$STAGE/"
+          cp "target/${TARGET}/release/galax-console" "$STAGE/"
           # 不打包 gateway.yaml / gateway-dynamic.yaml：配置文件含 JWT 密钥、数据库口令等私密信息
           cp README.md LICENSE "$STAGE/"
           cp -r docs/sql "$STAGE/sql" 2>/dev/null || true

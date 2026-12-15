@@ -7,14 +7,7 @@ use std::sync::OnceLock;
 
 use crate::traits::PluginCreator;
 
-/// 内置插件静态描述元数据。
-#[derive(Debug, Clone, Copy)]
-pub struct PluginMeta {
-    pub name: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-    pub category: &'static str,
-}
+pub use galax_plugin_schema::PluginMeta;
 
 /// 统一插件注册描述符（单一事实源：展示元数据 + 创建器）。
 pub struct PluginDescriptor {
@@ -34,4 +27,16 @@ pub fn all_plugin_metas() -> &'static [PluginMeta] {
         metas.sort_by_key(|m| m.name);
         metas
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn plugin_metadata_matches_schema_registry() {
+        assert_eq!(
+            crate::all_plugin_metas(),
+            galax_plugin_schema::all_plugin_metas().as_slice(),
+            "插件运行时元数据必须与 galax-plugin-schema 注册元数据一致"
+        );
+    }
 }

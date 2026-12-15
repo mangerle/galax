@@ -1,14 +1,11 @@
-mod console_mode;
-#[cfg(feature = "console")]
-mod console_support;
 mod node_heartbeat;
 mod node_runtime_api;
 mod observability;
+mod runtime_view;
 
 use anyhow::{Context, Result};
 use log::info;
 use pingora::server::configuration::ServerConf;
-use std::ffi::OsString;
 use std::sync::Arc;
 
 use pingora::apps::http_app::HttpServer;
@@ -93,47 +90,6 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
     Ok(())
 }
 
-/// 构建嵌入式控制台服务，仅在 config.console.enabled 时生效。
-#[cfg(feature = "console-embedded")]
-fn setup_console(ctx: RuntimeServiceContext<'_>) -> Result<()> {
-    if !ctx.config.console.enabled {
-        return Ok(());
-    }
-    let database = ctx
-        .config
-        .console
-        .database
-        .clone()
-        .context("启用控制台时必须配置 console.database")?;
-    let svc =
-        galax_console_embedded::ConsoleService::new(galax_console_embedded::ConsoleServiceConfig {
-            runtime: ctx.gateway.clone(),
-            config_store_handle: ctx.config_store_handle.clone(),
-            shutdown_token: ctx.gateway.shutdown_token(),
-            system_info: ctx.system_info.clone(),
-            database,
-            node_token: ctx.node_token.to_string(),
-            plugin_catalog: Arc::new(console_support::GatewayPluginCatalog),
-            jwt_secret: ctx.config.console.jwt_secret.expose_secret().to_string(),
-            tls_cert: ctx.config.console.tls_cert.clone(),
-            tls_key: ctx.config.console.tls_key.clone(),
-            background_threads: ctx.config.background_threads,
-        });
-    ctx.server.add_service(svc);
-    Ok(())
-}
-
-/// 未启用内嵌控制台特性时，若配置要求启用控制台则启动期快速失败。
-#[cfg(not(feature = "console-embedded"))]
-fn setup_console(ctx: RuntimeServiceContext<'_>) -> Result<()> {
-    if ctx.config.console.enabled {
-        anyhow::bail!(
-            "配置启用了嵌入式控制台（console.enabled=true），但当前 galax 构建未启用 console-embedded 特性"
-        );
-    }
-    Ok(())
-}
-
 /// 构建独立控制台模式的节点注册心跳服务。
 fn setup_node_heartbeat(ctx: RuntimeServiceContext<'_>) -> Result<()> {
     let Some(console_url) = ctx.config.console.url.clone() else {
@@ -184,10 +140,6 @@ fn preflight_bind_check(config: &GatewayConfig) -> Result<()> {
     }
     if config.observability.enabled {
         listeners.push(("可观测性", config.observability.port));
-    }
-    #[cfg(feature = "console-embedded")]
-    if config.console.enabled {
-        listeners.push(("控制台", config.console.port));
     }
     for (label, port) in listeners {
         let addr = format!("0.0.0.0:{port}");
@@ -260,27 +212,14 @@ pub fn assemble_server(
         system_info: &system_info,
         node_token: &node_token,
     })?;
-    setup_console(RuntimeServiceContext {
-        server: &mut server,
-        gateway,
-        config_store_handle,
-        config: &config,
-        system_info: &system_info,
-        node_token: &node_token,
-    })?;
     Ok(server)
 }
 
-/// 解析命令行参数并启动网关；`galax console ...` 以独立控制台模式启动。
+/// 解析命令行参数并启动网关。
 ///
 /// # Errors
 /// 启动配置加载、日志初始化、网关构建或 Pingora 服务组装失败时返回错误。
 pub fn run() -> Result<()> {
-    let mut args: Vec<OsString> = std::env::args_os().collect();
-    if args.get(1).and_then(|arg| arg.to_str()) == Some("console") {
-        args.remove(1);
-        return console_mode::run_console_only(args);
-    }
     run_with_opt(Opt::parse_args())
 }
 

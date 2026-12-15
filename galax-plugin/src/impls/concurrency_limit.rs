@@ -1,54 +1,23 @@
 use super::client_ip::resolve_client_ip;
 use crate::context::PluginCtx;
-use crate::impls::{AtomicReleaseGuard, ReleaseAction, default_503};
+use crate::impls::{AtomicReleaseGuard, ReleaseAction};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use dashmap::DashMap;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-fn default_concurrency_reject_msg() -> String {
-    "Service Unavailable: concurrency limit exceeded".to_string()
-}
+pub use galax_plugin_schema::concurrency_limit::*;
 
 /// 最大可追踪的不同客户端 IP 数量上限，防止 DashMap 无限制膨胀 (RES-2)
 const MAX_TRACKED_IPS: usize = 10000;
 /// IP 映射表满载后触发全表清理的最小冷却窗口（毫秒），防止攻击者保持满表并发下每请求全分片扫描。
 const IP_EVICT_COOLDOWN_MS: u64 = 1000;
-
-/// 并发限制维度
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ConcurrencyKeyType {
-    #[default]
-    Global,
-    Ip,
-}
-
-/// 并发限制插件配置
-#[derive(Debug, Clone, Deserialize)]
-pub struct ConcurrencyLimitConfig {
-    /// 最大并发在途请求数
-    pub max_concurrency: usize,
-    /// 并发限制维度：Global（全局）或 Ip（按客户端真实 IP）
-    #[serde(default)]
-    pub key_type: ConcurrencyKeyType,
-    /// 是否信任 X-Forwarded-For 与 X-Real-IP 等代理头（SEC-4），默认 false
-    #[serde(default)]
-    pub trust_x_forwarded_for: bool,
-    /// 超出并发限制时的拒绝状态码，默认 503
-    #[serde(default = "default_503")]
-    pub reject_status: u16,
-    /// 超出并发限制时的拒绝消息
-    #[serde(default = "default_concurrency_reject_msg")]
-    pub reject_message: String,
-}
 
 /// 带近似原子计数与冷却闸门的 IP 并发追踪表，消灭热路径 `DashMap::len()` 全分片锁扫描与满表清理风暴。
 struct IpCounterTable {
@@ -121,19 +90,8 @@ pub struct ConcurrencyLimitPlugin {
 }
 
 impl ConcurrencyLimitPlugin {
-    /// 校验并发限制配置字段合法性（无副作用，供构建、热更新与预检复用）。
-    fn validate_config_fields(config: &ConcurrencyLimitConfig) -> anyhow::Result<()> {
-        if config.max_concurrency == 0 {
-            anyhow::bail!("max_concurrency 必须大于 0");
-        }
-        if !(400..=599).contains(&config.reject_status) {
-            anyhow::bail!("reject_status 必须在 400..=599 之间");
-        }
-        Ok(())
-    }
-
     pub fn new(config: ConcurrencyLimitConfig) -> anyhow::Result<Self> {
-        Self::validate_config_fields(&config)?;
+        validate_config_fields(&config)?;
 
         let reject_body =
             PluginAction::reject_json_bytes("Too Many Requests", &config.reject_message);
@@ -201,7 +159,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         args: Option<&serde_json::Value>,
     ) -> crate::PluginResult<Option<Arc<dyn GatewayPlugin>>> {
         let cfg: ConcurrencyLimitConfig = crate::parse_plugin_config("ConcurrencyLimit", args)?;
-        Self::validate_config_fields(&cfg)?;
+        validate_config_fields(&cfg)?;
         if cfg.key_type != self.key_type || cfg.trust_x_forwarded_for != self.trust_xff {
             return Ok(None);
         }
@@ -301,7 +259,7 @@ impl GatewayPluginWithConfig for ConcurrencyLimitPlugin {
     type Config = ConcurrencyLimitConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
+        validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -311,10 +269,7 @@ impl GatewayPluginWithConfig for ConcurrencyLimitPlugin {
 
 crate::register_plugin!(
     ConcurrencyLimitPlugin,
-    "ConcurrencyLimit",
-    "并发限制 (ConcurrencyLimit)",
-    "限制同一时刻网关处理中的在途并发请求数，支持全局和客户端 IP 两种维度，超限快速失败保护后端。",
-    "traffic"
+    galax_plugin_schema::concurrency_limit::META
 );
 
 #[cfg(test)]

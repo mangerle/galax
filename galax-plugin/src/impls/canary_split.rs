@@ -2,32 +2,9 @@ use crate::context::PluginCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PeerCandidates, PluginPhases};
 use pingora::proxy::Session;
 use rand::random_range;
-use serde::Deserialize;
 use std::sync::Arc;
 
-/// 金丝雀按比例切流插件配置。
-#[derive(Debug, Clone, Deserialize)]
-pub struct CanarySplitConfig {
-    /// 上游物理节点 metadata 中的匹配 Key (默认 "version")
-    #[serde(default = "CanarySplitConfig::default_meta_key")]
-    pub meta_key: String,
-
-    /// 灰度目标节点的元数据属性值 (如 "2.0.0" 或 "canary")
-    pub meta_value: String,
-
-    /// 切入灰度目标节点的概率百分比 (0.0 ~ 100.0)
-    pub weight: f64,
-
-    /// 当目标灰度节点全灭 (0 实例) 时，是否自动降级回退到老节点 (默认 true)
-    #[serde(default = "crate::impls::default_true")]
-    pub auto_fallback: bool,
-}
-
-impl CanarySplitConfig {
-    fn default_meta_key() -> String {
-        "version".to_string()
-    }
-}
+pub use galax_plugin_schema::canary_split::*;
 
 /// 金丝雀按比例流量切分插件。
 ///
@@ -41,19 +18,8 @@ pub struct CanarySplitPlugin {
 }
 
 impl CanarySplitPlugin {
-    /// 校验金丝雀切流配置合法性（无副作用）。
-    fn validate_config_fields(config: &CanarySplitConfig) -> anyhow::Result<()> {
-        if !(0.0..=100.0).contains(&config.weight) {
-            anyhow::bail!(
-                "CanarySplit weight 必须在 [0.0, 100.0] 范围内，当前: {}",
-                config.weight
-            );
-        }
-        Ok(())
-    }
-
     pub fn new(config: CanarySplitConfig) -> anyhow::Result<Self> {
-        Self::validate_config_fields(&config)?;
+        validate_canary_split_config(&config)?;
         Ok(Self {
             meta_key: config.meta_key,
             meta_value: config.meta_value,
@@ -149,7 +115,7 @@ impl GatewayPluginWithConfig for CanarySplitPlugin {
     type Config = CanarySplitConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
+        validate_canary_split_config(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -157,13 +123,7 @@ impl GatewayPluginWithConfig for CanarySplitPlugin {
     }
 }
 
-crate::register_plugin!(
-    CanarySplitPlugin,
-    "CanarySplit",
-    "金丝雀按比例切流 (CanarySplit)",
-    "零 Header 依赖，纯粹按权重百分比进行新老物理节点的概率切流，包含目标节点全灭自动无缝降级与极值短路优化。",
-    "traffic"
-);
+crate::register_plugin!(CanarySplitPlugin, galax_plugin_schema::canary_split::META);
 
 #[cfg(test)]
 mod tests {

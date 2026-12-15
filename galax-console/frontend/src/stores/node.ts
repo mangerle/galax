@@ -12,7 +12,6 @@ import type { NodeOption } from '../types/console';
 export const useNodeStore = defineStore('node', () => {
   const selectedNodeId = ref(localStorage.getItem('selectedNodeId') || 'auto');
   const nodes = ref<NodeOption[]>([]);
-  const consoleMode = ref<'embedded' | 'standalone' | ''>('');
   const loading = ref(false);
 
   function setSelected(nodeId: string): void {
@@ -24,16 +23,7 @@ export const useNodeStore = defineStore('node', () => {
     loading.value = true;
     try {
       const response = await nodeApi.listOptions();
-      consoleMode.value = response.mode;
       nodes.value = response.nodes;
-      if (response.mode === 'embedded') {
-        // 嵌入式控制台只能查询本节点运行态，清理跨节点选择并回退自动模式。
-        if (localStorage.getItem('selectedNodeId')) {
-          localStorage.removeItem('selectedNodeId');
-        }
-        selectedNodeId.value = 'auto';
-        return;
-      }
       // 选中的具体节点已不存在时回退到自动选择，避免页面持续报错。
       if (
         selectedNodeId.value !== 'auto' &&
@@ -49,5 +39,5 @@ export const useNodeStore = defineStore('node', () => {
     }
   }
 
-  return { selectedNodeId, nodes, consoleMode, loading, setSelected, fetchNodes };
+  return { selectedNodeId, nodes, loading, setSelected, fetchNodes };
 });

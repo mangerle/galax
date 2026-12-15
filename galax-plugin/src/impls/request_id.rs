@@ -1,7 +1,6 @@
 use http::HeaderValue;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -11,23 +10,13 @@ use crate::traits::{
 };
 use std::str::FromStr;
 
-/// 支持的请求 ID 生成算法
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum IdAlgorithm {
-    /// 标准 UUID v4（格式如：550e8400-e29b-41d4-a716-446655440000）
-    #[default]
-    Uuid,
-    /// UUID v4 无横杠短格式（格式如：550e8400e29b41d4a716446655440000）
-    ShortUuid,
-}
+pub use galax_plugin_schema::request_id::*;
 
-impl IdAlgorithm {
-    pub fn generate(&self) -> String {
-        match self {
-            IdAlgorithm::Uuid => Uuid::new_v4().to_string(),
-            IdAlgorithm::ShortUuid => Uuid::new_v4().simple().to_string(),
-        }
+/// 按配置算法生成全局唯一请求 ID（UUID 生成属于运行期行为，保留在插件侧）。
+fn generate_request_id(algorithm: IdAlgorithm) -> String {
+    match algorithm {
+        IdAlgorithm::Uuid => Uuid::new_v4().to_string(),
+        IdAlgorithm::ShortUuid => Uuid::new_v4().simple().to_string(),
     }
 }
 
@@ -81,7 +70,7 @@ impl GatewayPlugin for RequestIdPlugin {
             }
 
             // 2. 按配置算法生成全局唯一新 ID 并注入预编译请求头
-            let new_id = self.algorithm.generate();
+            let new_id = generate_request_id(self.algorithm);
             log::debug!("RequestId 插件：生成新的请求 ID [{}]", new_id);
             session
                 .req_header_mut()
@@ -113,23 +102,11 @@ impl GatewayPlugin for RequestIdPlugin {
     }
 }
 
-#[derive(Deserialize)]
-pub struct RequestIdConfig {
-    /// 请求 ID 所使用的 HTTP 头名称，默认为 "X-Request-ID"
-    pub header_name: Option<String>,
-    /// ID 生成算法，可选 "uuid"（含横杠）或 "short_uuid"（无横杠），默认 "uuid"
-    pub algorithm: Option<IdAlgorithm>,
-}
-
 impl GatewayPluginWithConfig for RequestIdPlugin {
     type Config = RequestIdConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        let header_name = config
-            .header_name
-            .unwrap_or_else(|| "X-Request-ID".to_string());
-        let _ = http::header::HeaderName::from_str(&header_name)?;
-        Ok(())
+        galax_plugin_schema::request_id::validate_config(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -142,10 +119,4 @@ impl GatewayPluginWithConfig for RequestIdPlugin {
     }
 }
 
-crate::register_plugin!(
-    RequestIdPlugin,
-    "RequestId",
-    "链路唯一标识 (RequestId)",
-    "网关自动为每个传入的 HTTP 请求生成并注入链路唯一跟踪的 Request-ID 头。",
-    "security"
-);
+crate::register_plugin!(RequestIdPlugin, galax_plugin_schema::request_id::META);

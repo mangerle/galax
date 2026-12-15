@@ -9,39 +9,17 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use bytes::Bytes;
-use jsonschema::{Validator, canonical::Satisfiability, canonicalize};
+use jsonschema::Validator;
 use pingora::proxy::Session;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-fn default_400() -> u16 {
-    400
-}
-
-fn default_body_limit() -> usize {
-    4 * 1024 * 1024 // 默认 4MB
-}
+pub use galax_plugin_schema::request_validator::*;
 
 /// 超过此阈值 (16KB) 的 JSON 请求体卸载到阻塞线程池执行反序列化与 Schema 校验，
 /// 避免阻塞 Pingora Tokio 事件循环工作线程。
 const VALIDATE_OFFLOAD_THRESHOLD: usize = 16 * 1024;
-
-/// 请求体 JSON Schema 校验插件配置。
-#[derive(Debug, Clone, Deserialize)]
-pub struct RequestValidatorConfig {
-    /// JSON Schema 定义（内联 JSON 对象）
-    pub schema: serde_json::Value,
-    /// 校验失败时的 HTTP 状态码，默认 400
-    #[serde(default = "default_400")]
-    pub reject_status: u16,
-    /// 是否在响应体中返回详细的校验错误信息，默认 true
-    #[serde(default = "crate::impls::default_true")]
-    pub verbose_error: bool,
-    /// 请求体最大处理大小（字节），超过则拒绝请求，默认 4MB
-    #[serde(default = "default_body_limit")]
-    pub max_body_size: usize,
-}
 
 /// 暂存在 PluginCtx 中的请求体校验激活标记（零大小零堆分配）
 pub(crate) struct ValidatorState;
@@ -143,35 +121,11 @@ impl RequestValidatorPlugin {
         Ok(is_complete_dom.then_some(json_value))
     }
 
-    /// 校验配置并编译 JSON Schema（供构建与控制台预检共用）。
-    fn validate_and_compile_schema(config: &RequestValidatorConfig) -> anyhow::Result<Validator> {
-        if !(200..=599).contains(&config.reject_status) {
-            anyhow::bail!(
-                "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
-                config.reject_status
-            );
-        }
-
-        if config.max_body_size == 0 {
-            anyhow::bail!("max_body_size 不能为 0");
-        }
-
+    pub fn new(config: RequestValidatorConfig) -> anyhow::Result<Self> {
+        galax_plugin_schema::request_validator::validate_config_fields(&config)?;
         // 构造期一次性编译 JSON Schema 为 Validator，运行时零编译开销
         let validator = jsonschema::validator_for(&config.schema)
             .map_err(|e| anyhow::anyhow!("编译 JSON Schema 失败: {:?}", e))?;
-
-        // 利用规范化引擎在配置期静态检测恒假 Schema，防止矛盾规则导致所有请求被全量误拦截
-        if let Ok(canonical) = canonicalize(&config.schema)
-            && canonical.satisfiability() == Satisfiability::No
-        {
-            anyhow::bail!("JSON Schema 存在逻辑矛盾，任何请求体都无法满足该规则（恒假 Schema）");
-        }
-
-        Ok(validator)
-    }
-
-    pub fn new(config: RequestValidatorConfig) -> anyhow::Result<Self> {
-        let validator = Self::validate_and_compile_schema(&config)?;
         let selective_plan = SelectiveSchemaPlan::compile(&config.schema).map(Arc::new);
 
         Ok(Self {
@@ -288,8 +242,8 @@ impl GatewayPluginWithConfig for RequestValidatorPlugin {
     type Config = RequestValidatorConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        let _ = Self::validate_and_compile_schema(&config)?;
-        Ok(())
+        galax_plugin_schema::request_validator::validate_config_fields(&config)
+            .map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -299,10 +253,7 @@ impl GatewayPluginWithConfig for RequestValidatorPlugin {
 
 crate::register_plugin!(
     RequestValidatorPlugin,
-    "RequestValidator",
-    "请求体 Schema 校验 (RequestValidator)",
-    "根据配置的 JSON Schema 严格校验下游请求体，拦截非法数据并返回详细的错误路径与信息。",
-    "security"
+    galax_plugin_schema::request_validator::META
 );
 
 #[cfg(test)]

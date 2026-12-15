@@ -104,13 +104,13 @@ observability:
   enabled: true              # 是否启用管理端口
   port: 9000                 # 管理端口,必须与业务 port 不同(监听地址固定 0.0.0.0)
 
-# 网页控制台管理后台配置。
-# 开启后，可通过指定端口访问控制台前端，并在此配置网关路由、插件等。
+# 独立管理端配置（由 `galax-console -c <config>` 进程使用；数据面网关仅使用 console.url/console.token 注册心跳）。
+# 生产环境建议将管理端配置与网关配置拆分为独立文件，避免管理端数据库凭据暴露在数据面节点。
 console:
-  enabled: true              # 是否启用控制台页面与API服务
-  port: 9001                 # 控制台监听端口
-  # 是否以独立控制台进程运行（`galax console -c gateway.yaml`，不启动数据面代理监听）
-  standalone: false
+  enabled: true              # 独立管理端必须为 true
+  port: 9001                 # 管理端监听端口
+  # 独立管理端不启动数据面代理监听时需设置为 true 以跳过业务监听端口校验
+  standalone: true
   # JWT 签名密钥(必填):base64 编码,解码后须 ≥32 字节。多节点部署各节点须配同一值。
   # 请自行生成随机密钥,如 `openssl rand -base64 32`,将输出填入下方。
   # 留空或非法将导致网关启动失败。首次启动前请务必配置。
@@ -120,10 +120,10 @@ console:
   database:
     url: "mysql://galax_console:change_me@127.0.0.1:3306/galax_console"
     # tls_sni_servername: "mysql.internal"
-  # 独立控制台地址：仅数据面节点配置，启用后节点按 IP+业务端口自动生成标识并周期上报心跳
+  # 管理端地址：数据面节点配置后按 IP+业务端口自动生成标识并周期上报心跳（管理端进程忽略）
   # url: "http://127.0.0.1:9001"
-  # 节点内部接口与心跳共享令牌；独立控制台部署或配置 console.url 时必填
-  # token: "shared-node-token"
+  # 节点内部接口与心跳共享令牌；独立管理端与配置了 console.url 的网关节点必须一致
+  token: "change_me_shared_node_token"
 # 动态配置源规格:支持本地文件(File)、MySQL 数据库(Mysql)、Nacos 配置中心(Nacos)与 etcd v3(Etcd)。
 dynamic_config:
   # MySQL 数据库配置源:表结构需先执行 docs/sql/mysql.sql 初始化。

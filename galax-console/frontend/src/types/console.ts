@@ -212,6 +212,5 @@ export interface NodeOption {
 
 /** 节点选项响应（附带控制台运行模式） */
 export interface NodeOptionsResponse {
-  mode: 'embedded' | 'standalone';
   nodes: NodeOption[];
 }

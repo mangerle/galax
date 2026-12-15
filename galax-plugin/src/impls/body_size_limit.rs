@@ -5,9 +5,10 @@ use crate::traits::{
 };
 use bytes::Bytes;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::borrow::Cow;
 use std::sync::Arc;
+
+pub use galax_plugin_schema::body_size_limit::*;
 
 /// Body 大小限制插件:流式累计请求体与响应体字节数,超限即截断。
 ///
@@ -180,21 +181,12 @@ impl GatewayPlugin for BodySizeLimitPlugin {
     }
 }
 
-#[derive(Deserialize)]
-pub struct BodySizeLimitConfig {
-    /// 请求体最大字节数,可选(None 表示不限)。
-    #[serde(default)]
-    pub max_request_size: Option<u64>,
-    /// 响应体最大字节数,可选(None 表示不限)。
-    #[serde(default)]
-    pub max_response_size: Option<u64>,
-}
-
 impl GatewayPluginWithConfig for BodySizeLimitPlugin {
     type Config = BodySizeLimitConfig;
 
-    fn validate_config(_config: Self::Config) -> crate::PluginResult<()> {
-        Ok(())
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        galax_plugin_schema::body_size_limit::validate_config(&config)
+            .map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -207,10 +199,7 @@ impl GatewayPluginWithConfig for BodySizeLimitPlugin {
 
 crate::register_plugin!(
     BodySizeLimitPlugin,
-    "BodySizeLimit",
-    "Body 大小限制 (BodySizeLimit)",
-    "流式累计请求体与响应体字节数，超出限额即截断。支持 chunked 请求体，防大 body 滥用与 OOM。",
-    "security"
+    galax_plugin_schema::body_size_limit::META
 );
 
 #[cfg(test)]

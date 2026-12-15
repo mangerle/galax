@@ -23,14 +23,14 @@
 
 ---
 
-**Galax** 是一款面向高并发微服务与 AI Agent（Model Context Protocol）场景的开源 API 网关，底层基于 Cloudflare 开源的 **Pingora 0.9** 异步代理引擎与 `tokio` 运行时构建。系统以无锁热更新为核心设计原则，将路由匹配、插件流水线、多源服务发现、负载均衡、端到端 TLS、原生 OpenAPI 转 MCP 与嵌入式可视化控制台收拢于单一高性能二进制中。
+**Galax** 是一款面向高并发微服务与 AI Agent（Model Context Protocol）场景的开源 API 网关，底层基于 Cloudflare 开源的 **Pingora 0.9** 异步代理引擎与 `tokio` 运行时构建。系统以无锁热更新为核心设计原则，将路由匹配、插件流水线、多源服务发现、负载均衡、端到端 TLS、原生 OpenAPI 转 MCP 与独立可视化管理端清晰分层部署。
 
 ## 设计取向
 
 - **热路径零锁与原子切换**：全量路由树、编译后插件链与负载均衡视图托管于 `ArcSwap<GatewayGeneration>`，请求期只读零锁竞争；配置变更在后台编译校验通过后原子替换，失败保留旧代际（Fail-Closed）。
 - **静态启动与动态业务分层**：监听端口、TLS 基线与配置源规格置于 `gateway.yaml`；路由、插件、域名、证书、服务策略、发现源与 MCP 服务托管于动态配置仓库（支持 File / MySQL 单表版本快照 / Nacos / etcd v3），修改后毫秒级热生效，无需重启网关。
-- **配置中心与管理端解耦**：动态配置中心只承载网关运行时配置；控制台用户、审计日志、共享登录限流与节点注册使用独立的管理端数据库，控制台支持嵌入式运行与 `galax console` 独立部署；独立部署控制台顶部节点选择器可在最近在线节点、指定节点与集群聚合视图之间切换。
-- **单一二进制开箱即用**：内置 Vue 3 + Ant Design Vue 管理控制台，默认经 `rust-embed` 编译期嵌入主程序，零外部静态服务器依赖；同时保留运行期磁盘托管特性（`console-runtime-assets`）以适配独立前端部署。
+- **配置中心与管理端解耦**：动态配置中心只承载网关运行时配置；管理端以独立二进制 `galax-console` 部署，用户、审计日志、共享登录限流与节点注册使用独立的管理端数据库；数据面节点通过心跳注册到管理端，顶部节点选择器可在最近在线节点、指定节点与集群聚合视图之间切换。
+- **数据面与管理端独立部署**：网关二进制 `galax` 不携带任何管理端依赖；独立管理端二进制 `galax-console` 内置 Vue 3 + Ant Design Vue 前端（默认经 `rust-embed` 编译期嵌入，同时支持运行期磁盘托管特性 `runtime-assets`），不依赖 Pingora 数据面。
 - **默认安全与工程可观测**：控制台实施 JWT 撤销语义、RBAC 角色隔离、Argon2id 密码哈希与双维度登录限流；数据面与管理面端口物理隔离，内置健康探针与实例级 Prometheus 指标体系。
 
 ## 核心能力
@@ -60,15 +60,15 @@
 - 自动解析 Swagger 2.0 与 OpenAPI 3.0 规范并转换为标准 MCP Tools，支持 `local`（限管理员）、`remote`（支持定时刷新与 DNS Rebinding 防护）与 `inline` 三种来源。
 - 支持 `include` / `exclude` 接口白黑名单裁剪与自定义挂载路径，冷路径上下文按需激活，不增加普通 HTTP 代理内存开销。
 
-### 嵌入式可视化控制台（Galax Console）
+### 独立可视化控制台（Galax Console）
 - 覆盖监控面板（串行轮询 + 退避 + 实时曲线）、服务发现源、服务列表与实例健康、路由与路由级插件、MCP 集成与工具明细、域名、TLS 证书、全局插件、系统信息与用户管理。
-- 后端采用统一应用服务层与严格 REST 契约（创建返回 `201 Created` / 冲突 `409`，更新 `PUT` / 不存在 `404`），内置跨资源引用完整性校验（证书/域名防误删）、ISO-8601 UTC 证书有效期解析与静态资源 `ETag`/`304` 协商缓存。
+- 管理端以独立二进制 `galax-console` 运行，不依赖 Pingora 数据面；内置 Vue 3 + Ant Design Vue 前端（默认经 `rust-embed` 编译期嵌入），后端采用统一应用服务层与严格 REST 契约（创建返回 `201 Created` / 冲突 `409`，更新 `PUT` / 不存在 `404`），内置跨资源引用完整性校验（证书/域名防误删）、ISO-8601 UTC 证书有效期解析与静态资源 `ETag`/`304` 协商缓存。
 
 ## 快速开始
 
 ### 方式一：下载双架构预编译包（推荐）
 
-每次发布均提供原生编译的 **Linux `amd64`** 与 **Linux `arm64`** 产物（内置编译期嵌入的控制台前端）以及 `SHA256SUMS.txt` 校验清单：
+每次发布均提供原生编译的 **Linux `amd64`** 与 **Linux `arm64`** 产物，归档内包含数据面网关 `galax` 与独立管理端 `galax-console`（管理端已嵌入前端静态资源）以及 `SHA256SUMS.txt` 校验清单：
 
 ```bash
 # 按目标架构选择 amd64 或 arm64
@@ -83,6 +83,7 @@ tar -xzf "galax-${TAG}-linux-${ARCH}.tar.gz"
 cd "galax-${TAG}-linux-${ARCH}"
 
 ./galax -c ./gateway.yaml
+./galax-console -c ./gateway.yaml
 ```
 
 ### 方式二：从源码编译运行
@@ -97,11 +98,11 @@ npm test
 npm run build
 cd ../..
 
-# 2. 编译并启动网关（默认启用 console、console-embedded 与 console-embed 特性，可通过 -c 指定启动配置）
+# 2. 编译并启动数据面网关
 cargo run --package galax -- -c ./gateway.yaml
 
-# 精简数据面网关（不携带控制台服务端与嵌入式控制台）
-cargo build --package galax --no-default-features
+# 3. 编译并启动独立管理端二进制（不依赖 Pingora 数据面）
+cargo run --package galax-console -- -c ./gateway.yaml
 ```
 
 启动后默认监听端口：
@@ -231,16 +232,15 @@ galax/
 ├── galax-router/              # 基数树路由引擎、多维断言与路径改写
 ├── galax-discovery/           # 多源服务发现抽象与 Static / Nacos / Eureka / DNS 实现
 ├── galax-lb/                  # 7 种负载均衡选择器、主动健康检查与无锁实例视图
-├── galax-plugin/              # 插件 SPI 契约、编译期注册表与 29 个内置插件
+├── galax-plugin-schema/       # 插件配置结构、元数据与纯校验契约层（不依赖 Pingora）
+├── galax-plugin/              # 插件 SPI 契约、编译期注册表与 29 个内置插件运行时
 ├── galax-mcp/                 # OpenAPI 解析器、MCP 协议分发与会话调度
 ├── galax-config/              # 启动配置校验、File / MySQL / Nacos / etcd 存储与权威缓存
 ├── galax-model/               # 共享领域模型、序列化契约与实体校验器
-├── galax-node-runtime/        # 节点本地运行态只读视图与指标采集（observability 内部接口）
+├── galax-common/              # 无 Pingora 共享基础层：日志、系统信息、节点与运行态协议 DTO
 ├── galax-console/             # 可视化管理控制台
 │   ├── frontend/              # Vue 3 + TypeScript + Ant Design Vue 前端源码与单测
-│   ├── galax-console-contracts/ # 共享 DTO、SystemInfo、节点契约与 RuntimeView/PluginCatalog 抽象
-│   ├── galax-console-server/  # Axum 管理 API、管理端存储与远程节点聚合（不依赖 Pingora）
-│   └── galax-console-embedded/ # 嵌入式控制台 Pingora Service 生命周期适配
+│   └── galax-console/         # 独立管理端二进制与管理核心库（不依赖 Pingora）
 ├── site/                      # GitHub Pages 项目静态主页
 ├── docs/                      # 13 份中文架构与专题设计文档及 SQL 脚本
 ├── bench/                     # 转发与 MCP 压测脚本及性能报告

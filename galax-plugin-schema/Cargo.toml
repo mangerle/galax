@@ -1,0 +1,23 @@
+[package]
+name = "galax-plugin-schema"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Galax 内置插件配置结构、元数据与纯配置校验契约层（不依赖 Pingora）"
+
+[dependencies]
+galax-model = { path = "../galax-model" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+regex = { workspace = true }
+url = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+jsonschema = { workspace = true }
+jsonwebtoken = { workspace = true }
+http = { workspace = true }
+inventory = { workspace = true }

@@ -8,11 +8,12 @@ use galax_model::url_util::hex_val;
 use hmac::{Hmac, KeyInit, Mac};
 use mini_moka::sync::Cache;
 use pingora::proxy::Session;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use galax_plugin_schema::api_signature::*;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -20,11 +21,6 @@ type HmacSha256 = Hmac<Sha256>;
 pub(crate) struct BodyDigestState {
     hasher: Sha256,
 }
-
-/// 声明 `X-Body-Sha256` 时请求体的默认缓冲上限（10MiB）：摘要校验通过前不转发任何块,
-/// 请求体需整体驻留内存,必须设上限防高并发 OOM(超限直接 413 拒绝;路由侧
-/// BodySizeLimit 插件可在本插件之前按需限制更小的总大小,或通过 `max_body_buffer_bytes` 调整)。
-const BODY_BUFFER_LIMIT: usize = 10 * 1024 * 1024;
 
 /// 防重放缓存条目上限:通过 `mini_moka` 有界 TTL 缓存实现 O(1) 驱逐与过期淘汰,
 /// 避免缓存满载时扫描全表导致 CPU DoS。
@@ -434,24 +430,12 @@ impl GatewayPlugin for ApiSignaturePlugin {
     }
 }
 
-#[derive(Deserialize)]
-pub struct ApiSignatureConfig {
-    pub clock_skew_seconds: Option<u64>,
-    pub app_secrets: HashMap<String, String>,
-    /// 是否强制带 body 的方法(POST/PUT/PATCH/DELETE)必须携带 `X-Body-Sha256`。
-    /// 默认 `false`:请求体摘要是可选的签名材料,客户端不声明时 body 不在签名覆盖
-    /// 范围内,可被篡改后重放。对写接口建议开启,使请求体纳入完整性保护。
-    pub require_body_sha256: Option<bool>,
-    /// 声明 `X-Body-Sha256` 时请求体的缓冲上限(字节),默认 10MiB。摘要校验
-    /// 通过前请求体需整体驻留内存,按部署内存预算调小可收紧该占用面。
-    pub max_body_buffer_bytes: Option<u64>,
-}
-
 impl GatewayPluginWithConfig for ApiSignaturePlugin {
     type Config = ApiSignatureConfig;
 
-    fn validate_config(_config: Self::Config) -> crate::PluginResult<()> {
-        Ok(())
+    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
+        galax_plugin_schema::api_signature::validate_config(&config)
+            .map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -467,13 +451,7 @@ impl GatewayPluginWithConfig for ApiSignaturePlugin {
     }
 }
 
-crate::register_plugin!(
-    ApiSignaturePlugin,
-    "ApiSignature",
-    "API 签名校验 (ApiSignature)",
-    "针对客户端请求携带的签名及时间戳进行完整性与合法性校验。",
-    "auth"
-);
+crate::register_plugin!(ApiSignaturePlugin, galax_plugin_schema::api_signature::META);
 
 #[cfg(test)]
 mod tests;

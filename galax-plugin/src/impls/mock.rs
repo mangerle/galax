@@ -6,38 +6,20 @@ use crate::traits::{
 use http::HeaderValue;
 use http::header::{CONTENT_TYPE, HeaderName};
 use pingora::proxy::Session;
-use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Mock 插件配置。
-///
-/// 命中路由即短路返回固定响应,不转发上游,用于联调占位、降级 mock 与容错测试。
-#[derive(Deserialize)]
-pub struct MockConfig {
-    /// 响应状态码,省略时默认 200
-    pub status: Option<u16>,
+pub use galax_plugin_schema::mock::*;
 
-    /// 响应体,省略时为空字符串
-    #[serde(default)]
-    pub body: String,
-
-    /// Content-Type 响应头,省略时默认 application/json。
-    /// 若 `headers` 中显式配置了 Content-Type,则以 `headers` 为准。
-    pub content_type: Option<String>,
-
-    /// 额外自定义响应头,省略时无
-    pub headers: Option<HashMap<String, String>>,
-
-    /// 响应延迟模拟,省略时不延迟
-    pub delay: Option<MockDelay>,
+/// 按延迟规格采样本次延迟毫秒数（随机采样留在插件侧，避免 schema crate 引入 `rand`）。
+pub(crate) fn sample_delay_ms(spec: &DelaySpec) -> u64 {
+    match spec {
+        DelaySpec::Fixed { ms } => *ms,
+        DelaySpec::Random { min_ms, max_ms } => rand::random_range(*min_ms..=*max_ms),
+    }
 }
-
-/// 响应延迟模式（复用公共 `DelaySpec`）。
-pub type MockDelay = crate::impls::DelaySpec;
 
 pub struct MockPlugin {
     status: u16,
@@ -49,25 +31,8 @@ pub struct MockPlugin {
 }
 
 impl MockPlugin {
-    /// 校验 Mock 配置状态码与延迟区间合法性（无响应体拷贝副作用）。
-    fn validate_config_fields(config: &MockConfig) -> anyhow::Result<()> {
-        let status = config.status.unwrap_or(200);
-        // 1xx 是信息性响应,无 body 语义,不能作为最终响应下发(客户端会解析错乱)
-        if !(200..=599).contains(&status) {
-            anyhow::bail!("无效的 HTTP 状态码: {status},必须落在 200..=599");
-        }
-
-        // 延迟上限(与 FaultInjection 同口径):注入的 sleep 占用 Pingora worker
-        // 请求槽,过大配置等于配置型 DoS(worker 数量有限,每请求阻塞占一个并发槽)。
-        const MAX_DELAY_MS: u64 = 60_000;
-        if let Some(delay) = &config.delay {
-            delay.validate(MAX_DELAY_MS, "Mock")?;
-        }
-        Ok(())
-    }
-
     pub fn new(config: MockConfig) -> anyhow::Result<Self> {
-        Self::validate_config_fields(&config)?;
+        validate_config_fields(&config)?;
         let status = config.status.unwrap_or(200);
 
         // 合并响应头:content_type 作为 Content-Type 默认值,headers 中已存在的同名键优先保留
@@ -120,7 +85,7 @@ impl GatewayPlugin for MockPlugin {
         };
 
         if let Some(delay) = &self.delay {
-            let ms = delay.sample_ms();
+            let ms = sample_delay_ms(delay);
             return HookOutput::pending(async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 Ok(action)
@@ -135,7 +100,7 @@ impl GatewayPluginWithConfig for MockPlugin {
     type Config = MockConfig;
 
     fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        Self::validate_config_fields(&config).map_err(crate::PluginError::from)
+        validate_config_fields(&config).map_err(crate::PluginError::from)
     }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
@@ -143,13 +108,7 @@ impl GatewayPluginWithConfig for MockPlugin {
     }
 }
 
-crate::register_plugin!(
-    MockPlugin,
-    "Mock",
-    "Mock 固定响应 (Mock)",
-    "命中路由即短路返回固定状态码、响应体与响应头的模拟响应，支持固定或随机延迟，用于联调占位与容错测试。",
-    "traffic"
-);
+crate::register_plugin!(MockPlugin, galax_plugin_schema::mock::META);
 
 #[cfg(test)]
 mod tests {
@@ -258,7 +217,7 @@ mod tests {
         match &plugin.delay {
             Some(MockDelay::Fixed { ms }) => {
                 assert_eq!(*ms, 300);
-                assert_eq!(MockDelay::Fixed { ms: 250 }.sample_ms(), 250);
+                assert_eq!(sample_delay_ms(&MockDelay::Fixed { ms: 250 }), 250);
             }
             _ => panic!("预期 Fixed 延迟变体"),
         }
@@ -272,7 +231,7 @@ mod tests {
             max_ms: 200,
         };
         for _ in 0..2000 {
-            let v = random.sample_ms();
+            let v = sample_delay_ms(&random);
             assert!((100..=200).contains(&v), "采样值 {v} 越出区间");
         }
     }

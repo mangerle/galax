@@ -1,0 +1,614 @@
+//! 独立部署控制台的远程运行时视图（通过节点注册表查询在线网关节点）。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
+
+use super::aggregate::{
+    aggregate_metrics, merge_mcp_statuses, merge_mcp_tools, merge_service_names, merge_services,
+};
+use crate::admin::{NodeRecord, NodeRegistryStore};
+use galax_common::{
+    McpRuntimeStatus, NodeSelector, ServiceNameItem, ServiceSummary, SystemInfo, SystemMetrics,
+    paths,
+};
+
+/// 远程节点查询超时。
+const REMOTE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// 集群聚合时同时向节点发起的最大查询并发数。
+const MAX_CONCURRENT_NODE_QUERIES: usize = 16;
+/// 节点列表短时缓存 TTL：减少高并发请求反复查询管理端节点注册表。
+const NODE_LIST_CACHE_TTL: Duration = Duration::from_secs(1);
+/// 运行指标快照短时缓存 TTL：吸收多用户轮询造成的集群指标扇出风暴。
+const METRICS_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
+/// 运行指标缓存最大条目数，防止节点大量更替或异常查询导致内存无界增长。
+const MAX_METRICS_CACHE_ENTRIES: usize = 256;
+
+#[derive(Default)]
+struct RemoteCache {
+    nodes: Option<(Instant, Arc<Vec<NodeRecord>>)>,
+    metrics: HashMap<NodeSelector, (Instant, Arc<SystemMetrics>)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct NodeRuntimeClient {
+    admin_store: Arc<dyn NodeRegistryStore>,
+    client: reqwest::Client,
+    node_token: String,
+    cache: Arc<Mutex<RemoteCache>>,
+}
+
+impl NodeRuntimeClient {
+    pub(crate) fn new(
+        admin_store: Arc<dyn NodeRegistryStore>,
+        node_token: String,
+    ) -> anyhow::Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(REMOTE_QUERY_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| anyhow::anyhow!("构建节点运行态查询 HTTP 客户端失败: {error}"))?;
+        Ok(Self {
+            admin_store,
+            client,
+            node_token,
+            cache: Arc::new(Mutex::new(RemoteCache::default())),
+        })
+    }
+
+    pub(crate) async fn list_nodes_cached(&self) -> anyhow::Result<Arc<Vec<NodeRecord>>> {
+        let cached = {
+            let guard = self.cache.lock();
+            guard.nodes.as_ref().and_then(|(captured_at, nodes)| {
+                (captured_at.elapsed() < NODE_LIST_CACHE_TTL).then(|| Arc::clone(nodes))
+            })
+        };
+        if let Some(nodes) = cached {
+            return Ok(nodes);
+        }
+        let nodes = Arc::new(
+            self.admin_store
+                .list_nodes(now_secs())
+                .await
+                .map_err(|error| anyhow::anyhow!("查询节点注册表失败: {error}"))?,
+        );
+        self.cache.lock().nodes = Some((Instant::now(), Arc::clone(&nodes)));
+        Ok(nodes)
+    }
+
+    pub(crate) async fn list_online_nodes(&self) -> anyhow::Result<Vec<NodeRecord>> {
+        let mut nodes: Vec<NodeRecord> = self
+            .list_nodes_cached()
+            .await?
+            .iter()
+            .filter(|node| node.online)
+            .cloned()
+            .collect();
+        nodes.sort_by(|left, right| {
+            right
+                .last_heartbeat_at
+                .cmp(&left.last_heartbeat_at)
+                .then_with(|| left.node_id.cmp(&right.node_id))
+        });
+        if nodes.is_empty() {
+            anyhow::bail!("当前没有在线的网关节点可查询");
+        }
+        Ok(nodes)
+    }
+
+    pub(crate) async fn resolve_nodes(
+        &self,
+        selector: &NodeSelector,
+    ) -> anyhow::Result<Vec<NodeRecord>> {
+        match selector {
+            NodeSelector::Latest => {
+                let mut nodes = self.list_online_nodes().await?;
+                let latest = nodes.remove(0);
+                Ok(vec![latest])
+            }
+            NodeSelector::Cluster => self.list_online_nodes().await,
+            NodeSelector::Node(node_id) => {
+                let nodes = self.list_nodes_cached().await?;
+                let Some(node) = nodes.iter().find(|node| node.node_id == *node_id).cloned() else {
+                    anyhow::bail!("节点 [{node_id}] 不存在");
+                };
+                if !node.online {
+                    anyhow::bail!("节点 [{node_id}] 当前离线");
+                }
+                Ok(vec![node])
+            }
+        }
+    }
+
+    fn cached_metrics(&self, selector: &NodeSelector) -> Option<Arc<SystemMetrics>> {
+        let guard = self.cache.lock();
+        guard
+            .metrics
+            .get(selector)
+            .and_then(|(captured_at, metrics)| {
+                (captured_at.elapsed() < METRICS_SNAPSHOT_CACHE_TTL).then(|| Arc::clone(metrics))
+            })
+    }
+
+    fn store_metrics(&self, selector: NodeSelector, metrics: Arc<SystemMetrics>) {
+        let mut guard = self.cache.lock();
+        guard
+            .metrics
+            .retain(|_, (captured_at, _)| captured_at.elapsed() < METRICS_SNAPSHOT_CACHE_TTL);
+        if guard.metrics.len() < MAX_METRICS_CACHE_ENTRIES {
+            guard.metrics.insert(selector, (Instant::now(), metrics));
+        }
+    }
+
+    pub(crate) async fn fetch_metrics(
+        &self,
+        selector: &NodeSelector,
+    ) -> anyhow::Result<SystemMetrics> {
+        let nodes = self.resolve_nodes(selector).await?;
+        if *selector != NodeSelector::Cluster {
+            return self.request_node_json(&nodes[0], paths::METRICS, &[]).await;
+        }
+        let snapshots = self
+            .fetch_many::<SystemMetrics>(&nodes, paths::METRICS, &[])
+            .await?;
+        Ok(aggregate_metrics(snapshots))
+    }
+
+    pub(crate) async fn request_node_json<T: DeserializeOwned>(
+        &self,
+        node: &NodeRecord,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> anyhow::Result<T> {
+        let base = node.api_url.trim_end_matches('/');
+        let mut url = reqwest::Url::parse(&format!("{base}{path}")).map_err(|error| {
+            anyhow::anyhow!(
+                "节点 [{}] 的 api_url 非法({}): {error}",
+                node.node_id,
+                node.api_url
+            )
+        })?;
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in query {
+                pairs.append_pair(key, value);
+            }
+        }
+        let mut builder = self.client.get(url);
+        if !self.node_token.is_empty() {
+            builder = builder.header(paths::NODE_TOKEN_HEADER, &self.node_token);
+        }
+        let response = tokio::time::timeout(REMOTE_QUERY_TIMEOUT, builder.send())
+            .await
+            .map_err(|_| anyhow::anyhow!("请求节点 [{}] 运行态接口超时", node.node_id))?
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "请求节点 [{}] 运行态接口失败({}{}): {error}",
+                    node.node_id,
+                    node.api_url,
+                    path
+                )
+            })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            let preview: String = body.chars().take(256).collect();
+            anyhow::bail!(
+                "节点 [{}] 运行态接口返回错误(status={status}, path={path}): {preview}",
+                node.node_id
+            );
+        }
+        response.json::<T>().await.map_err(|error| {
+            anyhow::anyhow!(
+                "解析节点 [{}] 运行态响应失败(path={path}): {error}",
+                node.node_id
+            )
+        })
+    }
+
+    /// 向多个节点并发拉取同一运行态接口；集群模式下单节点瞬时失败记录告警并使用其余节点结果。
+    pub(crate) async fn fetch_many<T: DeserializeOwned + Send + 'static>(
+        &self,
+        nodes: &[NodeRecord],
+        path: &str,
+        query: &[(String, String)],
+    ) -> anyhow::Result<Vec<T>> {
+        let mut set = tokio::task::JoinSet::new();
+        let mut remaining = nodes.iter();
+        let mut results = Vec::with_capacity(nodes.len());
+        let mut errors = Vec::new();
+        loop {
+            while set.len() < MAX_CONCURRENT_NODE_QUERIES {
+                let Some(node) = remaining.next() else {
+                    break;
+                };
+                let view = self.clone();
+                let node = node.clone();
+                let path = path.to_string();
+                let query = query.to_vec();
+                set.spawn(async move {
+                    let query_refs: Vec<(&str, &str)> = query
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                        .collect();
+                    let result = view.request_node_json::<T>(&node, &path, &query_refs).await;
+                    (node.node_id, result)
+                });
+            }
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            match joined {
+                Ok((_, Ok(value))) => results.push(value),
+                Ok((node_id, Err(error))) => {
+                    log::warn!("查询节点 [{}] 运行态失败: {}", node_id, error);
+                    errors.push(format!("{node_id}: {error}"));
+                }
+                Err(error) => {
+                    log::warn!("节点运行态查询任务异常退出: {}", error);
+                    errors.push(format!("join: {error}"));
+                }
+            }
+        }
+        if results.is_empty() && !errors.is_empty() {
+            anyhow::bail!("查询全部节点运行态失败: {}", errors.join("; "));
+        }
+        Ok(results)
+    }
+
+    pub(crate) async fn fetch_first<T: DeserializeOwned>(
+        &self,
+        selector: &NodeSelector,
+        path: &str,
+    ) -> anyhow::Result<T> {
+        let nodes = self.resolve_nodes(selector).await?;
+        let Some(node) = nodes.first() else {
+            anyhow::bail!("当前没有在线的网关节点可查询");
+        };
+        self.request_node_json(node, path, &[]).await
+    }
+}
+
+impl NodeRuntimeClient {
+    pub(crate) async fn system_info(&self, selector: &NodeSelector) -> anyhow::Result<SystemInfo> {
+        self.fetch_first(selector, paths::SYSTEM_INFO).await
+    }
+
+    pub(crate) async fn metrics(&self, selector: &NodeSelector) -> anyhow::Result<SystemMetrics> {
+        if let Some(cached) = self.cached_metrics(selector) {
+            return Ok((*cached).clone());
+        }
+        let metrics = self.fetch_metrics(selector).await?;
+        self.store_metrics(selector.clone(), Arc::new(metrics.clone()));
+        Ok(metrics)
+    }
+
+    pub(crate) async fn service_names(
+        &self,
+        selector: &NodeSelector,
+    ) -> anyhow::Result<Vec<ServiceNameItem>> {
+        let nodes = self.resolve_nodes(selector).await?;
+        if *selector != NodeSelector::Cluster {
+            return self
+                .request_node_json(&nodes[0], paths::SERVICE_NAMES, &[])
+                .await;
+        }
+        let lists = self
+            .fetch_many::<Vec<ServiceNameItem>>(&nodes, paths::SERVICE_NAMES, &[])
+            .await?;
+        Ok(merge_service_names(lists))
+    }
+
+    pub(crate) async fn services(
+        &self,
+        selector: &NodeSelector,
+        keyword: Option<&str>,
+        force_refresh: bool,
+    ) -> anyhow::Result<Vec<ServiceSummary>> {
+        let nodes = self.resolve_nodes(selector).await?;
+        let force_refresh = if force_refresh { "true" } else { "false" };
+        let mut query: Vec<(String, String)> =
+            vec![("force_refresh".to_string(), force_refresh.to_string())];
+        if let Some(keyword) = keyword {
+            query.push(("keyword".to_string(), keyword.to_string()));
+        }
+        if *selector != NodeSelector::Cluster {
+            let query_refs: Vec<(&str, &str)> = query
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            return self
+                .request_node_json(&nodes[0], paths::SERVICES, &query_refs)
+                .await;
+        }
+        let lists = self
+            .fetch_many::<Vec<ServiceSummary>>(&nodes, paths::SERVICES, &query)
+            .await?;
+        Ok(merge_services(lists))
+    }
+
+    pub(crate) async fn discovery_active_ids(
+        &self,
+        selector: &NodeSelector,
+    ) -> anyhow::Result<HashSet<String>> {
+        let nodes = self.resolve_nodes(selector).await?;
+        if *selector != NodeSelector::Cluster {
+            let ids: Vec<String> = self
+                .request_node_json(&nodes[0], paths::DISCOVERY_ACTIVE, &[])
+                .await?;
+            return Ok(ids.into_iter().collect());
+        }
+        let lists = self
+            .fetch_many::<Vec<String>>(&nodes, paths::DISCOVERY_ACTIVE, &[])
+            .await?;
+        Ok(lists.into_iter().flatten().collect())
+    }
+
+    pub(crate) async fn mcp_runtime_statuses(
+        &self,
+        selector: &NodeSelector,
+    ) -> anyhow::Result<Vec<McpRuntimeStatus>> {
+        let nodes = self.resolve_nodes(selector).await?;
+        if *selector != NodeSelector::Cluster {
+            return self
+                .request_node_json(&nodes[0], paths::MCP_RUNTIME, &[])
+                .await;
+        }
+        let lists = self
+            .fetch_many::<Vec<McpRuntimeStatus>>(&nodes, paths::MCP_RUNTIME, &[])
+            .await?;
+        Ok(merge_mcp_statuses(lists))
+    }
+
+    pub(crate) async fn mcp_tools(
+        &self,
+        selector: &NodeSelector,
+        service_id: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let nodes = self.resolve_nodes(selector).await?;
+        let query = vec![("id".to_string(), service_id.to_string())];
+        if *selector != NodeSelector::Cluster {
+            return self
+                .request_node_json(&nodes[0], paths::MCP_TOOLS, &[("id", service_id)])
+                .await;
+        }
+        let values = self
+            .fetch_many::<serde_json::Value>(&nodes, paths::MCP_TOOLS, &query)
+            .await?;
+        Ok(merge_mcp_tools(values))
+    }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::NodeRegistration;
+    use crate::admin::memory::MemoryAdminStore;
+    use async_trait::async_trait;
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    pub(crate) async fn remote_runtime_client_uses_registered_node_and_token() {
+        let app = axum::Router::new()
+            .route(
+                paths::SERVICE_NAMES,
+                get(|headers: HeaderMap| async move {
+                    if headers
+                        .get(paths::NODE_TOKEN_HEADER)
+                        .and_then(|value| value.to_str().ok())
+                        != Some("node-token")
+                    {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({"error": "unauthorized"})),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!([
+                            {"name": "demo", "serviceType": "Static"}
+                        ])),
+                    )
+                }),
+            )
+            .route(
+                paths::DISCOVERY_ACTIVE,
+                get(|| async { axum::Json(serde_json::json!(["static-1"])) }),
+            )
+            .route(
+                paths::MCP_TOOLS,
+                get(|Query(query): Query<HashMap<String, String>>| async move {
+                    assert_eq!(query.get("id").map(String::as_str), Some("svc"));
+                    axum::Json(serde_json::json!([{"name": "tool-a"}]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("测试节点端口应绑定成功");
+        let addr = listener.local_addr().expect("应能读取监听地址");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let admin_store = Arc::new(MemoryAdminStore::new());
+        let now = now_secs();
+        admin_store
+            .upsert_node_heartbeat(
+                NodeRegistration {
+                    node_id: "node-1".to_string(),
+                    api_url: format!("http://{addr}"),
+                    version: "1.0.0".to_string(),
+                    started_at: 1,
+                    metadata: String::new(),
+                },
+                now,
+            )
+            .await
+            .expect("写入节点心跳应成功");
+        let view = NodeRuntimeClient::new(admin_store, "node-token".to_string())
+            .expect("构造远程视图应成功");
+
+        let names = view
+            .service_names(&NodeSelector::Latest)
+            .await
+            .expect("查询服务名称应成功");
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].name, "demo");
+        let active = view
+            .discovery_active_ids(&NodeSelector::Node("node-1".to_string()))
+            .await
+            .expect("查询发现源应成功");
+        assert!(active.contains("static-1"));
+        let tools = view
+            .mcp_tools(&NodeSelector::Cluster, "svc")
+            .await
+            .expect("查询 MCP 工具应成功");
+        assert_eq!(tools[0]["name"], "tool-a");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    pub(crate) async fn remote_runtime_client_reports_when_no_node_online() {
+        let view = NodeRuntimeClient::new(Arc::new(MemoryAdminStore::new()), String::new())
+            .expect("构造远程视图应成功");
+        let error = view
+            .service_names(&NodeSelector::Latest)
+            .await
+            .expect_err("无在线节点应返回错误");
+        assert!(error.to_string().contains("没有在线"));
+    }
+    #[tokio::test]
+    pub(crate) async fn remote_runtime_client_caches_metrics_per_selector() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let route_hits = hits.clone();
+        let app = axum::Router::new().route(
+            paths::METRICS,
+            get(move || {
+                let hits = route_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(SystemMetrics::default())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("测试节点端口应绑定成功");
+        let addr = listener.local_addr().expect("应能读取监听地址");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let admin_store = Arc::new(MemoryAdminStore::new());
+        admin_store
+            .upsert_node_heartbeat(
+                NodeRegistration {
+                    node_id: "node-1".to_string(),
+                    api_url: format!("http://{addr}"),
+                    version: "1.0.0".to_string(),
+                    started_at: 1,
+                    metadata: String::new(),
+                },
+                now_secs(),
+            )
+            .await
+            .expect("写入节点心跳应成功");
+        let view = NodeRuntimeClient::new(admin_store, String::new()).expect("构造远程视图应成功");
+
+        view.metrics(&NodeSelector::Cluster)
+            .await
+            .expect("首次集群指标查询应成功");
+        view.metrics(&NodeSelector::Cluster)
+            .await
+            .expect("缓存命中集群指标查询应成功");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "集群指标扇出应命中短时缓存");
+
+        view.metrics(&NodeSelector::Latest)
+            .await
+            .expect("首次最近节点指标查询应成功");
+        view.metrics(&NodeSelector::Latest)
+            .await
+            .expect("缓存命中最近节点指标查询应成功");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "不同节点选择维度应独立缓存");
+
+        server.abort();
+    }
+
+    struct CountingNodeStore {
+        inner: MemoryAdminStore,
+        list_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl NodeRegistryStore for CountingNodeStore {
+        async fn upsert_node_heartbeat(
+            &self,
+            registration: NodeRegistration,
+            now: i64,
+        ) -> crate::admin::AdminResult<()> {
+            self.inner.upsert_node_heartbeat(registration, now).await
+        }
+
+        async fn list_nodes(&self, now: i64) -> crate::admin::AdminResult<Vec<NodeRecord>> {
+            self.list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list_nodes(now).await
+        }
+
+        async fn prune_expired_nodes(&self, cutoff: i64) -> crate::admin::AdminResult<u64> {
+            self.inner.prune_expired_nodes(cutoff).await
+        }
+    }
+
+    #[tokio::test]
+    pub(crate) async fn remote_runtime_client_caches_node_list() {
+        use std::sync::atomic::Ordering;
+
+        let store = Arc::new(CountingNodeStore {
+            inner: MemoryAdminStore::new(),
+            list_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        store
+            .upsert_node_heartbeat(
+                NodeRegistration {
+                    node_id: "node-1".to_string(),
+                    api_url: "http://127.0.0.1:9000".to_string(),
+                    version: "1.0.0".to_string(),
+                    started_at: 1,
+                    metadata: String::new(),
+                },
+                now_secs(),
+            )
+            .await
+            .expect("写入节点心跳应成功");
+        let view =
+            NodeRuntimeClient::new(store.clone(), String::new()).expect("构造远程视图应成功");
+        view.list_online_nodes()
+            .await
+            .expect("首次在线节点查询应成功");
+        view.list_online_nodes()
+            .await
+            .expect("缓存命中在线节点查询应成功");
+        assert_eq!(
+            store.list_calls.load(Ordering::SeqCst),
+            1,
+            "短时内节点列表查询应复用缓存"
+        );
+    }
+}
