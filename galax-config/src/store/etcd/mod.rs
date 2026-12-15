@@ -332,5 +332,4 @@ async fn commit_with_cas(
 }
 
 #[cfg(test)]
-#[path = "etcd/tests.rs"]
 mod tests;
