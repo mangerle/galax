@@ -278,6 +278,9 @@ impl ServiceLoadBalancer {
     /// 原位热更新健康检查配置。
     pub fn reconfigure_health_check(&self, config: Option<&HealthCheckConfig>) {
         let _write_guard = self.write_lock.lock();
+        if self.active_health.is_config_unchanged(config) {
+            return;
+        }
         let all_nodes = self.all_nodes.load_full();
         self.active_health
             .reconfigure(&self.service_name, &all_nodes, config);

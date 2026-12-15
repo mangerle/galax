@@ -149,6 +149,16 @@ impl ActiveHealthTracker {
         }
     }
 
+    /// 判断给定健康检查配置与当前运行配置是否一致，供上层跳过重复重建。
+    pub(super) fn is_config_unchanged(&self, config: Option<&HealthCheckConfig>) -> bool {
+        let current = self.config.load();
+        match (current.raw_config.as_ref(), config) {
+            (None, None) => true,
+            (Some(current_cfg), Some(new_cfg)) => current_cfg == new_cfg,
+            _ => false,
+        }
+    }
+
     /// 无锁前置门控：检查健康检查是否启用、间隔是否到期并抢占执行槽位。
     ///
     /// 返回的守卫在析构时释放并发槽位；调用方必须将其持有至探测 future 结束（含取消场景），
@@ -456,5 +466,28 @@ mod tests {
             .cloned()
             .expect("重新启用应重新建立状态");
         assert!(fresh_state.ready(), "重新启用不得继承禁用前的不健康状态");
+    }
+
+    #[test]
+    fn test_health_config_unchanged_detection() {
+        let cfg = HealthCheckConfig {
+            check_type: HealthCheckType::Tcp,
+            path: "/health".to_string(),
+            interval_secs: 10,
+            timeout_ms: 100,
+            consecutive_success: 2,
+            consecutive_failure: 2,
+            parallel: false,
+        };
+        let tracker = ActiveHealthTracker::new("svc", &[], Some(&cfg));
+        assert!(tracker.is_config_unchanged(Some(&cfg)));
+        assert!(!tracker.is_config_unchanged(None));
+        let mut changed = cfg.clone();
+        changed.interval_secs = 20;
+        assert!(!tracker.is_config_unchanged(Some(&changed)));
+
+        tracker.reconfigure("svc", &[], None);
+        assert!(tracker.is_config_unchanged(None));
+        assert!(!tracker.is_config_unchanged(Some(&cfg)));
     }
 }
