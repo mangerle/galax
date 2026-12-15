@@ -35,8 +35,9 @@ pub struct ServiceLoadBalancer {
 }
 
 impl ServiceLoadBalancer {
-    /// 构造单个服务的负载均衡器。
-    pub fn new(
+    /// 测试辅助：构造单个服务的负载均衡器并使用独立指标注册表。
+    #[cfg(test)]
+    pub(crate) fn new(
         service_name: String,
         initial_instances: Vec<ServiceInstance>,
         policy: LbPolicy,
@@ -117,9 +118,10 @@ impl ServiceLoadBalancer {
         Some((node, compiled.track_conns))
     }
 
-    /// 获取当前已编译的健康后端集合（供插件过滤/重试排除后调用 `choose_by_indices`/`choose_by_bitmask`）。
+    /// 测试辅助：获取当前已编译的健康后端集合。
+    #[cfg(test)]
     #[inline]
-    pub fn healthy_nodes(&self) -> Arc<CompiledBackendSet> {
+    pub(crate) fn healthy_nodes(&self) -> Arc<CompiledBackendSet> {
         self.compiled.load_full()
     }
 

@@ -70,7 +70,7 @@ impl ShardedCursor {
 }
 
 /// 预编译负载均衡选择器（针对已构建节点列表的零分配热路径调度结构）。
-pub enum CompiledSelector {
+pub(super) enum CompiledSelector {
     RoundRobin {
         cursor: ShardedCursor,
     },

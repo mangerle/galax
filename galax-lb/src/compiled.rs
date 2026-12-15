@@ -24,7 +24,7 @@ mod tests;
 /// 彻底取代多级指针跳转与 `SnapshotCache` 指纹缓存（消除 FNV-1a 碰撞越界风险）。
 pub struct CompiledBackendSet {
     pub nodes: Box<[Arc<LbNode>]>,
-    pub selector: CompiledSelector,
+    selector: CompiledSelector,
     pub policy: LbPolicy,
     pub track_conns: bool,
 }
