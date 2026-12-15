@@ -25,6 +25,22 @@ impl Drop for HealthCheckSlotGuard<'_> {
     }
 }
 
+/// 主动健康状态归属的实例端点标识；端点变化后旧状态不得继承到新端点。
+#[derive(Clone, PartialEq, Eq)]
+struct NodeEndpoint {
+    ip: String,
+    port: u16,
+    sni_host: Option<String>,
+}
+
+/// 一次主动健康映射重建的产物集合。
+#[derive(Default)]
+struct InitialHealthMaps {
+    health_map: HashMap<String, Arc<HealthState>>,
+    backends: HashMap<String, Backend>,
+    endpoints: HashMap<String, NodeEndpoint>,
+}
+
 /// 主动健康检查不可变运行态快照。
 ///
 /// 将探针配置、实例状态表与预构建探测后端打包为同一发布单元，读路径一次加载即可获得
@@ -33,6 +49,7 @@ struct ActiveHealthState {
     config: HealthCheckRuntimeConfig,
     health_map: HashMap<String, Arc<HealthState>>,
     backends: HashMap<String, Backend>,
+    endpoints: HashMap<String, NodeEndpoint>,
 }
 
 /// 主动健康检查跟踪器：管理探针配置、节点状态表、调度槽位并发控制及并行/串行探活执行。
@@ -53,17 +70,18 @@ impl ActiveHealthTracker {
         let hc_runtime =
             HealthCheckRuntimeConfig::from_config(health_check_cfg, service_name, fallback_sni);
 
-        let (health_map, backends) = if hc_runtime.enabled {
+        let initial = if hc_runtime.enabled {
             build_initial_maps(nodes, hc_runtime.is_tls, None, None)
         } else {
-            (HashMap::new(), HashMap::new())
+            InitialHealthMaps::default()
         };
 
         Self {
             state: ArcSwap::new(Arc::new(ActiveHealthState {
                 config: hc_runtime,
-                health_map,
-                backends,
+                health_map: initial.health_map,
+                backends: initial.backends,
+                endpoints: initial.endpoints,
             })),
             last_check_at: Mutex::new(None),
             check_in_progress: AtomicBool::new(false),
@@ -116,16 +134,13 @@ impl ActiveHealthTracker {
         } else {
             Some(&current.backends)
         };
-        let (new_health, new_backends) = build_initial_maps(
-            nodes,
-            hc_cfg.is_tls,
-            Some(&current.health_map),
-            prev_backends,
-        );
+        let old_maps = Some((&current.health_map, &current.endpoints));
+        let maps = build_initial_maps(nodes, hc_cfg.is_tls, old_maps, prev_backends);
         self.state.store(Arc::new(ActiveHealthState {
             config: hc_cfg,
-            health_map: new_health,
-            backends: new_backends,
+            health_map: maps.health_map,
+            backends: maps.backends,
+            endpoints: maps.endpoints,
         }));
     }
 
@@ -144,18 +159,15 @@ impl ActiveHealthTracker {
                 let hc_runtime =
                     HealthCheckRuntimeConfig::from_config(Some(cfg), service_name, fallback_sni);
                 let current = self.state.load();
-                let (new_health, new_backends) = build_initial_maps(
-                    all_nodes,
-                    hc_runtime.is_tls,
-                    Some(&current.health_map),
-                    None,
-                );
+                let old_maps = Some((&current.health_map, &current.endpoints));
+                let maps = build_initial_maps(all_nodes, hc_runtime.is_tls, old_maps, None);
                 drop(current);
                 *self.last_check_at.lock() = None;
                 self.state.store(Arc::new(ActiveHealthState {
                     config: hc_runtime,
-                    health_map: new_health,
-                    backends: new_backends,
+                    health_map: maps.health_map,
+                    backends: maps.backends,
+                    endpoints: maps.endpoints,
                 }));
                 log::info!(
                     "服务 [{}] 的健康检查配置已热更新（类型={}，间隔={}s）",
@@ -171,6 +183,7 @@ impl ActiveHealthTracker {
                     config: HealthCheckRuntimeConfig::default(),
                     health_map: HashMap::new(),
                     backends: HashMap::new(),
+                    endpoints: HashMap::new(),
                 }));
                 log::info!("服务 [{}] 的健康检查已禁用", service_name);
             }
@@ -310,22 +323,45 @@ impl ActiveHealthTracker {
     }
 }
 
+type OldHealthMaps<'a> = (
+    &'a HashMap<String, Arc<HealthState>>,
+    &'a HashMap<String, NodeEndpoint>,
+);
+
+/// 基于节点集合重建健康状态、探测后端与端点映射；仅当实例端点未变化时复用旧健康状态，
+/// 防止旧端点的在途探测结果或历史判定被继承到新端点。
 fn build_initial_maps(
     nodes: &[Arc<LbNode>],
     is_tls: bool,
-    old_health: Option<&HashMap<String, Arc<HealthState>>>,
+    old: Option<OldHealthMaps<'_>>,
     prev_backends: Option<&HashMap<String, Backend>>,
-) -> (HashMap<String, Arc<HealthState>>, HashMap<String, Backend>) {
+) -> InitialHealthMaps {
     let mut new_health = HashMap::with_capacity(nodes.len());
+    let mut endpoints = HashMap::with_capacity(nodes.len());
     for node in nodes {
         let id = &node.instance.instance_id;
-        let st = old_health
-            .and_then(|old| old.get(id).cloned())
+        let endpoint = NodeEndpoint {
+            ip: node.instance.ip.clone(),
+            port: node.instance.effective_port(is_tls),
+            sni_host: node.instance.sni_host.clone(),
+        };
+        let state = old
+            .and_then(|(old_health, old_endpoints)| {
+                old_endpoints
+                    .get(id)
+                    .filter(|old_endpoint| **old_endpoint == endpoint)
+                    .and_then(|_| old_health.get(id).cloned())
+            })
             .unwrap_or_default();
-        new_health.insert(id.clone(), st);
+        new_health.insert(id.clone(), state);
+        endpoints.insert(id.clone(), endpoint);
     }
     let backends = build_health_backends(nodes, is_tls, prev_backends);
-    (new_health, backends)
+    InitialHealthMaps {
+        health_map: new_health,
+        backends,
+        endpoints,
+    }
 }
 
 async fn check_one_node(
@@ -444,10 +480,14 @@ mod tests {
     }
 
     fn test_node(id: &str) -> Arc<LbNode> {
+        test_node_at(id, "127.0.0.1")
+    }
+
+    fn test_node_at(id: &str, ip: &str) -> Arc<LbNode> {
         Arc::new(LbNode::new(Arc::new(ServiceInstance {
             instance_id: id.to_string(),
             service_name: "svc".to_string(),
-            ip: "127.0.0.1".to_string(),
+            ip: ip.to_string(),
             port: 8080,
             metadata: HashMap::new(),
             weight: 100,
@@ -517,5 +557,46 @@ mod tests {
         tracker.reconfigure("svc", &[], None);
         assert!(tracker.is_config_unchanged(None));
         assert!(!tracker.is_config_unchanged(Some(&cfg)));
+    }
+
+    #[test]
+    fn test_endpoint_change_resets_active_health_state() {
+        let cfg = HealthCheckConfig {
+            check_type: HealthCheckType::Tcp,
+            path: "/health".to_string(),
+            interval_secs: 10,
+            timeout_ms: 100,
+            consecutive_success: 2,
+            consecutive_failure: 2,
+            parallel: false,
+        };
+        let old_node = test_node("a");
+        let tracker = ActiveHealthTracker::new("svc", std::slice::from_ref(&old_node), Some(&cfg));
+        let old_state = tracker
+            .state
+            .load()
+            .health_map
+            .get("a")
+            .cloned()
+            .expect("初始应建立健康状态");
+        assert!(old_state.observe_health(false, 2));
+        assert!(!old_state.ready());
+
+        tracker.sync_on_instances_changed("svc", std::slice::from_ref(&old_node));
+        assert!(
+            !tracker.state.load().health_map["a"].ready(),
+            "端点未变时应保留既有健康状态"
+        );
+
+        let new_node = test_node_at("a", "127.0.0.2");
+        tracker.sync_on_instances_changed("svc", &[new_node]);
+        let fresh = tracker
+            .state
+            .load()
+            .health_map
+            .get("a")
+            .cloned()
+            .expect("新端点应建立独立状态");
+        assert!(fresh.ready(), "端点变化必须重置继承的主动健康状态");
     }
 }

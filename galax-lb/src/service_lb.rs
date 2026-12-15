@@ -240,11 +240,19 @@ impl ServiceLoadBalancer {
         }
 
         let mut next_nodes = Vec::with_capacity(new_instances.len());
+        let mut endpoint_changed_ids = HashSet::new();
         for new_inst in new_instances {
             if let Some(old_node) = old_by_id.get(new_inst.instance_id.as_str()) {
                 if old_node.instance.as_ref() == new_inst.as_ref() {
                     next_nodes.push((*old_node).clone());
                 } else {
+                    let old_inst = old_node.instance.as_ref();
+                    if old_inst.ip != new_inst.ip
+                        || old_inst.port != new_inst.port
+                        || old_inst.sni_host != new_inst.sni_host
+                    {
+                        endpoint_changed_ids.insert(new_inst.instance_id.clone());
+                    }
                     next_nodes.push(Arc::new(LbNode::with_shared_conns(
                         new_inst.clone(),
                         old_node.shared_conns(),
@@ -259,6 +267,7 @@ impl ServiceLoadBalancer {
             .sync_on_instances_changed(&self.service_name, &next_nodes);
         self.all_nodes.store(Arc::new(next_nodes.clone()));
         self.passive_outlier.retain_nodes(&next_nodes);
+        self.passive_outlier.reset_instances(&endpoint_changed_ids);
         self.publish_healthy_snapshot(&next_nodes);
     }
 
@@ -507,6 +516,29 @@ mod tests {
             ids,
             vec!["a", "a"],
             "重复 ID 快照不得被误判为无变化而保留已移除节点"
+        );
+    }
+
+    #[test]
+    fn test_endpoint_change_resets_passive_outlier_state() {
+        let lb = ServiceLoadBalancer::new(
+            "svc".to_string(),
+            vec![mk_inst("a", 8081), mk_inst("b", 8082)],
+            LbPolicy::RoundRobin,
+            None,
+        );
+        for _ in 0..PASSIVE_FAILURE_THRESHOLD {
+            lb.record_passive_outcome("a", false);
+        }
+        assert_eq!(lb.healthy_instances().len(), 1, "实例 a 应被临时摘除");
+
+        let mut changed_a = mk_inst("a", 8081);
+        changed_a.ip = "127.0.0.2".to_string();
+        lb.update_instances_snapshot(&[Arc::new(changed_a), Arc::new(mk_inst("b", 8082))]);
+        assert_eq!(
+            lb.healthy_instances().len(),
+            2,
+            "实例端点变化后旧端点的被动摘除状态应被清除"
         );
     }
 }

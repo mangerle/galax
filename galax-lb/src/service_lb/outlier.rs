@@ -100,6 +100,22 @@ impl PassiveOutlierTracker {
         self.sync_fast_gate(&states);
     }
 
+    /// 清理指定实例 ID 的被动摘除状态（实例端点变更后旧故障历史不再代表新端点）。
+    pub(super) fn reset_instances(&self, instance_ids: &HashSet<String>) {
+        if instance_ids.is_empty() {
+            return;
+        }
+        let mut states = self.states.lock();
+        if states.is_empty() {
+            return;
+        }
+        let before = states.len();
+        states.retain(|id, _| !instance_ids.contains(id));
+        if states.len() != before {
+            self.sync_fast_gate(&states);
+        }
+    }
+
     /// 记录一次上游请求结果；返回是否触发了节点摘除或恢复、需要重编健康快照。
     pub(super) fn record_outcome(
         &self,
