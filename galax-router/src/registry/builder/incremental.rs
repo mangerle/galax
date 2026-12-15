@@ -93,10 +93,7 @@ where
         inserted_entries.push((new_entry, formatted_patterns));
     }
 
-    let mut global_deltas: ShardDeltaMap<T> = HashMap::new();
-    let mut exact_deltas: HostShardDeltaMap<T> = HashMap::new();
-    let mut wildcard_deltas: HostShardDeltaMap<T> = HashMap::new();
-
+    let mut deltas = DeltaTables::<T>::new();
     for old_entry in &removed_entries {
         let targets = collect_route_bucket_targets(&old_entry.route);
         for pattern in extract_formatted_patterns(&old_entry.route)? {
@@ -104,14 +101,7 @@ where
                 pattern: pattern.clone(),
                 route_id: old_entry.route.id.clone(),
             };
-            push_delta(
-                &targets,
-                &pattern,
-                delta,
-                &mut global_deltas,
-                &mut exact_deltas,
-                &mut wildcard_deltas,
-            );
+            deltas.push(&targets, &pattern, delta);
         }
     }
     for (entry, patterns) in &inserted_entries {
@@ -121,17 +111,15 @@ where
                 pattern: pattern.clone(),
                 entry: entry.clone(),
             };
-            push_delta(
-                &targets,
-                pattern,
-                delta,
-                &mut global_deltas,
-                &mut exact_deltas,
-                &mut wildcard_deltas,
-            );
+            deltas.push(&targets, pattern, delta);
         }
     }
 
+    let DeltaTables {
+        global: global_deltas,
+        exact: exact_deltas,
+        wildcard: wildcard_deltas,
+    } = deltas;
     let global_bucket = apply_host_bucket_deltas(base_global, global_deltas);
     let exact_buckets = rebuild_host_bucket_map(base_exact, exact_deltas);
     let wildcard_buckets = rebuild_host_bucket_map(base_wildcard, wildcard_deltas);
@@ -144,34 +132,44 @@ where
     })
 }
 
-fn push_delta<T>(
-    targets: &BucketTargets,
-    pattern: &str,
-    delta: PatternDelta<T>,
-    global_deltas: &mut ShardDeltaMap<T>,
-    exact_deltas: &mut HostShardDeltaMap<T>,
-    wildcard_deltas: &mut HostShardDeltaMap<T>,
-) {
-    let shard_key = shard_key_for_segments(pattern);
-    if targets.is_global {
-        global_deltas.entry(shard_key).or_default().push(delta);
-        return;
+/// 增量变更分发容器：按 Host 归属将路径增量归类到全局/精确/通配桶分片表。
+struct DeltaTables<T> {
+    global: ShardDeltaMap<T>,
+    exact: HostShardDeltaMap<T>,
+    wildcard: HostShardDeltaMap<T>,
+}
+
+impl<T> DeltaTables<T> {
+    fn new() -> Self {
+        Self {
+            global: HashMap::new(),
+            exact: HashMap::new(),
+            wildcard: HashMap::new(),
+        }
     }
-    for host in &targets.exact {
-        exact_deltas
-            .entry(host.clone())
-            .or_default()
-            .entry(shard_key)
-            .or_default()
-            .push(delta.clone());
-    }
-    for suffix in &targets.wildcard {
-        wildcard_deltas
-            .entry(suffix.clone())
-            .or_default()
-            .entry(shard_key)
-            .or_default()
-            .push(delta.clone());
+
+    fn push(&mut self, targets: &BucketTargets, pattern: &str, delta: PatternDelta<T>) {
+        let shard_key = shard_key_for_segments(pattern);
+        if targets.is_global {
+            self.global.entry(shard_key).or_default().push(delta);
+            return;
+        }
+        for host in &targets.exact {
+            self.exact
+                .entry(host.clone())
+                .or_default()
+                .entry(shard_key)
+                .or_default()
+                .push(delta.clone());
+        }
+        for suffix in &targets.wildcard {
+            self.wildcard
+                .entry(suffix.clone())
+                .or_default()
+                .entry(shard_key)
+                .or_default()
+                .push(delta.clone());
+        }
     }
 }
 
