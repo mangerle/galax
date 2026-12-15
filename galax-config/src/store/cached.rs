@@ -28,6 +28,7 @@ struct ConfigStoreMetrics {
     registry: Registry,
     reload_failures: IntCounter,
     reload_retries: IntCounter,
+    stale_snapshots: IntCounter,
     consecutive_failures: IntGauge,
     last_success_timestamp: IntGauge,
 }
@@ -47,6 +48,12 @@ impl ConfigStoreMetrics {
             &registry
         )
         .map_err(|error| StoreError::Backend(format!("注册配置仓库指标失败: {error}")))?;
+        let stale_snapshots = register_int_counter_with_registry!(
+            "galax_config_store_stale_snapshots_total",
+            "配置仓库丢弃的重复或晚到旧快照累计次数",
+            &registry
+        )
+        .map_err(|error| StoreError::Backend(format!("注册配置仓库指标失败: {error}")))?;
         let consecutive_failures = register_int_gauge_with_registry!(
             "galax_config_store_consecutive_failures",
             "配置仓库当前连续重载失败次数",
@@ -63,6 +70,7 @@ impl ConfigStoreMetrics {
             registry,
             reload_failures,
             reload_retries,
+            stale_snapshots,
             consecutive_failures,
             last_success_timestamp,
         })
@@ -81,6 +89,20 @@ impl ConfigStoreMetrics {
             .unwrap_or_default();
         self.last_success_timestamp.set(now);
     }
+
+    fn record_stale(&self) {
+        self.stale_snapshots.inc();
+    }
+}
+
+/// 快照安装结果，用于区分真正提交、无内容变化与旧快照丢弃三种路径。
+enum SnapshotInstall {
+    /// 内容发生变化并成功提交，携带广播通知
+    Applied(ConfigNotification),
+    /// 修订号更新但配置内容未变化
+    Unchanged,
+    /// 修订号不大于已应用快照，重复或晚到事件被丢弃
+    Stale,
 }
 
 /// 配置仓库权威快照装饰器。
@@ -132,6 +154,7 @@ impl CachedConfigStore {
         let change_subscription = source.start(emitter).await?;
         let initial = backend.load_config().await?;
         let metrics = Arc::new(ConfigStoreMetrics::new()?);
+        metrics.record_success();
         let (event_tx, _) = broadcast::channel(64);
         let store = Arc::new(Self {
             backend,
@@ -238,10 +261,14 @@ impl CachedConfigStore {
     ///
     /// 仅执行纯内存安装与广播投递，不包含任何异步等待。
     fn commit_external_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
-        if let Some(notif) = self.install_snapshot(config, revision) {
-            let _ = self.event_tx.send(notif);
+        match self.install_snapshot(config, revision) {
+            SnapshotInstall::Applied(notif) => {
+                let _ = self.event_tx.send(notif);
+                self.metrics.record_success();
+            }
+            SnapshotInstall::Unchanged => self.metrics.record_success(),
+            SnapshotInstall::Stale => self.metrics.record_stale(),
         }
-        self.metrics.record_success();
     }
 
     /// 从后端重新加载最新快照并提交（用于 `Invalidated`、Lagged 恢复或失败重试）。
@@ -250,10 +277,14 @@ impl CachedConfigStore {
     /// 更新的本地写入或外部快照安装，本次较旧结果会被直接丢弃。
     async fn reload_pending(&self) -> ConfigStoreResult<()> {
         let loaded = self.backend.load_config().await?;
-        if let Some(notif) = self.install_snapshot(loaded.config, loaded.revision) {
-            let _ = self.event_tx.send(notif);
+        match self.install_snapshot(loaded.config, loaded.revision) {
+            SnapshotInstall::Applied(notif) => {
+                let _ = self.event_tx.send(notif);
+                self.metrics.record_success();
+            }
+            SnapshotInstall::Unchanged => self.metrics.record_success(),
+            SnapshotInstall::Stale => self.metrics.record_stale(),
         }
-        self.metrics.record_success();
         Ok(())
     }
 
@@ -264,7 +295,7 @@ impl CachedConfigStore {
         &self,
         config: Arc<DynamicConfig>,
         revision: ConfigRevision,
-    ) -> Option<ConfigNotification> {
+    ) -> SnapshotInstall {
         let _install_guard = self.commit_lock.lock();
         let applied_revision = self.applied_revision.load(Ordering::Acquire);
         if revision <= applied_revision {
@@ -273,18 +304,18 @@ impl CachedConfigStore {
                 revision,
                 applied_revision
             );
-            return None;
+            return SnapshotInstall::Stale;
         }
         let previous = self.snapshot.load_full();
         let (mask, discovery) = diff_configs(&previous, &config);
         // 即使内容相同也要推进已应用修订号，后续更旧事件才能被准确识别。
         self.applied_revision.store(revision, Ordering::Release);
         if mask.is_empty() && discovery.is_empty() {
-            return None;
+            return SnapshotInstall::Unchanged;
         }
         self.snapshot.store(config.clone());
         let local_revision = self.local_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        Some(ConfigNotification {
+        SnapshotInstall::Applied(ConfigNotification {
             local_revision,
             config,
             mask,
@@ -298,8 +329,13 @@ impl CachedConfigStore {
     ) -> ConfigStoreResult<Arc<DynamicConfig>> {
         // 后端写入（可能包含网络/数据库 I/O）在提交锁外执行，完成后按返回修订号提交。
         let updated = self.backend.modify_all(modify).await?;
-        if let Some(notif) = self.install_snapshot(updated.config.clone(), updated.revision) {
-            let _ = self.event_tx.send(notif);
+        match self.install_snapshot(updated.config.clone(), updated.revision) {
+            SnapshotInstall::Applied(notif) => {
+                let _ = self.event_tx.send(notif);
+                self.metrics.record_success();
+            }
+            SnapshotInstall::Unchanged => self.metrics.record_success(),
+            SnapshotInstall::Stale => self.metrics.record_stale(),
         }
         Ok(updated.config)
     }
@@ -556,6 +592,18 @@ mod tests {
             1,
             "写入成功后应暴露权威修订号"
         );
+        store.metrics.last_success_timestamp.set(0);
+        store
+            .modify_all(Box::new(|config| {
+                config.routes[0] = RouteDefinition::new("r1", "lb://svc-v2");
+                Ok(())
+            }))
+            .await
+            .expect("二次写入成功");
+        assert!(
+            store.metrics.last_success_timestamp.get() > 0,
+            "本地写提交成功后应刷新最近成功提交时间指标"
+        );
     }
 
     #[tokio::test]
@@ -594,6 +642,8 @@ mod tests {
         let store = new_store(backend, source.clone()).await;
         let applied = store.applied_revision.load(Ordering::Acquire);
         assert_eq!(applied, 5, "初始快照安装后应记录其后端修订号");
+        store.metrics.last_success_timestamp.set(123);
+        let stale_before = store.metrics.stale_snapshots.get();
 
         let mut stale = DynamicConfig::default();
         stale
@@ -614,6 +664,16 @@ mod tests {
             "被拒绝的旧快照不得产生通知修订号"
         );
         assert_eq!(store.applied_revision.load(Ordering::Acquire), 5);
+        assert_eq!(
+            store.metrics.stale_snapshots.get(),
+            stale_before + 1,
+            "旧快照被丢弃应累计到 stale_snapshots 指标"
+        );
+        assert_eq!(
+            store.metrics.last_success_timestamp.get(),
+            123,
+            "旧快照被丢弃不得刷新最近成功提交时间"
+        );
 
         let mut newer = DynamicConfig::default();
         newer
