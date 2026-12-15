@@ -97,8 +97,11 @@ npm test
 npm run build
 cd ../..
 
-# 2. 编译并启动网关（默认启用 console-embed 特性，可通过 -c 指定启动配置）
+# 2. 编译并启动网关（默认启用 console、console-embedded 与 console-embed 特性，可通过 -c 指定启动配置）
 cargo run --package galax -- -c ./gateway.yaml
+
+# 精简数据面网关（不携带控制台服务端与嵌入式控制台）
+cargo build --package galax --no-default-features
 ```
 
 启动后默认监听端口：
@@ -232,9 +235,12 @@ galax/
 ├── galax-mcp/                 # OpenAPI 解析器、MCP 协议分发与会话调度
 ├── galax-config/              # 启动配置校验、File / MySQL / Nacos / etcd 存储与权威缓存
 ├── galax-model/               # 共享领域模型、序列化契约与实体校验器
+├── galax-node-runtime/        # 节点本地运行态只读视图与指标采集（observability 内部接口）
 ├── galax-console/             # 可视化管理控制台
 │   ├── frontend/              # Vue 3 + TypeScript + Ant Design Vue 前端源码与单测
-│   └── galax-console-server/  # Axum REST API 服务、应用服务层与静态资源托管
+│   ├── galax-console-contracts/ # 共享 DTO、SystemInfo、节点契约与 RuntimeView/PluginCatalog 抽象
+│   ├── galax-console-server/  # Axum 管理 API、管理端存储与远程节点聚合（不依赖 Pingora）
+│   └── galax-console-embedded/ # 嵌入式控制台 Pingora Service 生命周期适配
 ├── site/                      # GitHub Pages 项目静态主页
 ├── docs/                      # 13 份中文架构与专题设计文档及 SQL 脚本
 ├── bench/                     # 转发与 MCP 压测脚本及性能报告

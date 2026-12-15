@@ -7,8 +7,11 @@ pub mod runtime;
 mod service;
 mod static_files;
 
-pub use admin::NodeHeartbeat;
+pub use galax_console_contracts::{
+    McpRuntimeStatus, McpServiceSummary, NodeHeartbeat, NodeSelector, PortInfo, RuntimeView,
+    ServiceInstanceSummary, ServiceNameItem, ServiceSummary, SystemInfo, SystemMetrics, paths,
+};
 pub use service::{
-    ConsoleService, ConsoleServiceConfig, PortInfo, StandaloneConsoleConfig, SystemInfo,
-    run_standalone_console,
+    ConsoleMetrics, ConsoleMode, ConsoleServeConfig, LocalNodeIdentity, StandaloneConsoleConfig,
+    run_standalone_console, serve_console,
 };

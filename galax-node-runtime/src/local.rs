@@ -1,4 +1,4 @@
-//! 嵌入式控制台的本地运行时视图（直接访问同进程 Gateway 运行时）。
+//! 网关节点本地运行时视图（直接访问同进程 Gateway 运行时）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,12 +12,13 @@ use galax_core::Gateway;
 use galax_discovery::DiscoveryClient;
 use galax_model::{DynamicConfig, RuntimeConfig, UpstreamProtocol};
 
-use super::metrics::build_system_metrics;
-use super::{NodeSelector, RuntimeView};
-use crate::models::{
-    McpRuntimeStatus, ServiceInstanceSummary, ServiceNameItem, ServiceSummary, SystemMetrics,
+use galax_console_contracts::{
+    McpRuntimeStatus, NodeSelector, RuntimeView, ServiceInstanceSummary, ServiceNameItem,
+    ServiceSummary, SystemInfo, SystemMetrics,
 };
-use crate::service::{ConsoleMetrics, SystemInfo, register_process_collector};
+
+use crate::metrics::build_system_metrics;
+use crate::process_metrics::register_process_collector;
 
 /// 服务列表短时快照 TTL：吸收短时间内多次刷新或并发打开服务页带来的 N+1 注册中心探测。
 const SERVICE_LIST_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -29,7 +30,7 @@ pub struct LocalRuntimeView {
     runtime: Arc<Gateway>,
     config_store: Arc<dyn ConfigStore>,
     system_info: Arc<SystemInfo>,
-    console_metrics: Option<Arc<ConsoleMetrics>>,
+    extra_metrics: Option<Arc<dyn Fn() -> Vec<prometheus::proto::MetricFamily> + Send + Sync>>,
     service_cache: Arc<Mutex<Option<ServiceListSnapshot>>>,
 }
 
@@ -45,14 +46,17 @@ impl LocalRuntimeView {
             runtime,
             config_store,
             system_info,
-            console_metrics: None,
+            extra_metrics: None,
             service_cache: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// 附加控制台实例级指标来源（仅嵌入式控制台提供）。
-    pub(crate) fn with_console_metrics(mut self, console_metrics: Arc<ConsoleMetrics>) -> Self {
-        self.console_metrics = Some(console_metrics);
+    /// 附加额外的 Prometheus 指标来源（嵌入式控制台用于合并控制台实例级指标）。
+    pub fn with_extra_metrics<F>(mut self, source: F) -> Self
+    where
+        F: Fn() -> Vec<prometheus::proto::MetricFamily> + Send + Sync + 'static,
+    {
+        self.extra_metrics = Some(Arc::new(source));
         self
     }
 
@@ -73,13 +77,13 @@ impl RuntimeView for LocalRuntimeView {
     async fn metrics(&self, _selector: &NodeSelector) -> anyhow::Result<SystemMetrics> {
         let runtime = self.runtime.clone();
         let config_store = self.config_store.clone();
-        let console_metrics = self.console_metrics.clone();
+        let extra_metrics = self.extra_metrics.clone();
         tokio::task::spawn_blocking(move || {
             let mut metric_families = prometheus::gather();
             metric_families.extend(runtime.metric_families());
             metric_families.extend(config_store.metric_families());
-            if let Some(metrics) = console_metrics {
-                metric_families.extend(metrics.gather());
+            if let Some(source) = extra_metrics {
+                metric_families.extend(source());
             }
             build_system_metrics(metric_families)
         })

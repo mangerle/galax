@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::common::*;
-use crate::models::SystemMetrics;
 use crate::service::AppState;
+use galax_console_contracts::SystemMetrics;
 
 /// 监控指标短时快照 TTL：吸收多标签页或并发轮询导致的重复采集开销。
 const METRICS_CACHE_TTL: Duration = Duration::from_secs(1);

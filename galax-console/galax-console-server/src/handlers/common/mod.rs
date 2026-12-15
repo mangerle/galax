@@ -3,8 +3,6 @@
 //! 各资源 handler 子模块经 `use super::common::*` 引入这些共享项。配置读写与密码安全逻辑
 //! 统一收敛至 `crate::application`，handler 只保留 HTTP 请求解析、错误映射与认证上下文。
 
-pub(crate) use galax_plugin::all_plugin_metas;
-
 use axum::{
     Json,
     http::StatusCode,
@@ -15,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::admin::{AdminStore, NewAuditLog};
-use crate::runtime::NodeSelector;
 use crate::service::ApiResponse;
 pub(crate) use galax_config::store::StoreError;
+use galax_console_contracts::{NodeSelector, PluginCatalog};
 
 /// 控制台插件启停与 YAML 配置更新载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,12 +164,13 @@ pub(crate) fn parse_plugin_yaml_args(yaml: &str) -> Result<Option<serde_json::Va
 /// 统一组装控制台插件视图列表（供全局插件与路由级插件列表接口共用）。
 /// `enabled_only` 为 `true` 时仅返回已启用的插件，避免展开行等场景全量构造 30+ 个未启用插件元数据。
 pub(crate) fn build_plugin_view_list(
+    plugin_catalog: &dyn PluginCatalog,
     existing_plugins: &[galax_model::PluginDefinition],
     default_priority: i32,
     custom_category: &str,
     enabled_only: bool,
 ) -> Vec<serde_json::Value> {
-    let metas = all_plugin_metas();
+    let metas = plugin_catalog.plugin_metas();
     let capacity = if enabled_only {
         existing_plugins.len()
     } else {
@@ -180,7 +179,7 @@ pub(crate) fn build_plugin_view_list(
     let mut response_plugins = Vec::with_capacity(capacity);
     let mut covered: Vec<&str> = Vec::with_capacity(existing_plugins.len());
 
-    for p_meta in metas {
+    for p_meta in metas.iter() {
         let configured = existing_plugins.iter().find(|p| p.name == p_meta.name);
         let enabled = configured.is_some();
         if enabled_only && !enabled {
@@ -192,7 +191,7 @@ pub(crate) fn build_plugin_view_list(
             .and_then(|args| yaml_serde::to_string(args).ok())
             .unwrap_or_default();
         if enabled {
-            covered.push(p_meta.name);
+            covered.push(p_meta.name.as_str());
         }
 
         response_plugins.push(serde_json::json!({

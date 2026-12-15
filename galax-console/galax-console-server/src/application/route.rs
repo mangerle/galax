@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_console_contracts::PluginCatalog;
 use galax_model::{PluginDefinition, RouteDefinition, validate_route_entity};
 
 use super::{load_config_snapshot, vec_store};
@@ -9,11 +10,15 @@ use super::{load_config_snapshot, vec_store};
 #[derive(Clone)]
 pub(crate) struct RouteApplication {
     store: Arc<dyn ConfigStore>,
+    plugin_catalog: Arc<dyn PluginCatalog>,
 }
 
 impl RouteApplication {
-    pub(crate) fn new(store: Arc<dyn ConfigStore>) -> Self {
-        Self { store }
+    pub(crate) fn new(store: Arc<dyn ConfigStore>, plugin_catalog: Arc<dyn PluginCatalog>) -> Self {
+        Self {
+            store,
+            plugin_catalog,
+        }
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<RouteDefinition>> {
@@ -88,7 +93,8 @@ impl RouteApplication {
         plugin: Option<PluginDefinition>,
     ) -> ConfigStoreResult<()> {
         if let Some(def) = plugin.as_ref() {
-            galax_plugin::factory::validate_plugin(def)
+            self.plugin_catalog
+                .validate_plugin(def)
                 .map_err(|error| StoreError::Validation(format!("插件配置无效: {error:#}")))?;
         }
         let route_id_for_modify = route_id.to_string();
@@ -125,9 +131,25 @@ mod tests {
     use std::fs;
 
     use galax_config::FileConfigStore;
+    use galax_console_contracts::PluginMetaInfo;
     use tempfile::{TempDir, tempdir};
 
     use super::*;
+
+    struct TestPluginCatalog;
+
+    impl PluginCatalog for TestPluginCatalog {
+        fn plugin_metas(&self) -> Arc<[PluginMetaInfo]> {
+            Arc::from([])
+        }
+
+        fn validate_plugin(
+            &self,
+            _definition: &galax_model::PluginDefinition,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
 
     fn test_route_app() -> (TempDir, RouteApplication) {
         let directory = tempdir().expect("临时目录应创建成功");
@@ -135,7 +157,10 @@ mod tests {
         fs::write(&path, "{}\n").expect("测试配置应写入成功");
         let store: Arc<dyn ConfigStore> =
             Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
-        (directory, RouteApplication::new(store))
+        (
+            directory,
+            RouteApplication::new(store, Arc::new(TestPluginCatalog)),
+        )
     }
 
     #[tokio::test]

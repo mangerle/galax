@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_console_contracts::PluginCatalog;
 use galax_model::PluginDefinition;
 
 use super::{load_config_snapshot, vec_store};
@@ -9,11 +10,15 @@ use super::{load_config_snapshot, vec_store};
 #[derive(Clone)]
 pub(crate) struct PluginApplication {
     store: Arc<dyn ConfigStore>,
+    plugin_catalog: Arc<dyn PluginCatalog>,
 }
 
 impl PluginApplication {
-    pub(crate) fn new(store: Arc<dyn ConfigStore>) -> Self {
-        Self { store }
+    pub(crate) fn new(store: Arc<dyn ConfigStore>, plugin_catalog: Arc<dyn PluginCatalog>) -> Self {
+        Self {
+            store,
+            plugin_catalog,
+        }
     }
 
     pub(crate) async fn list_global(&self) -> anyhow::Result<Vec<PluginDefinition>> {
@@ -30,7 +35,8 @@ impl PluginApplication {
         plugin: Option<PluginDefinition>,
     ) -> ConfigStoreResult<()> {
         if let Some(def) = plugin {
-            galax_plugin::factory::validate_plugin(&def)
+            self.plugin_catalog
+                .validate_plugin(&def)
                 .map_err(|error| StoreError::Validation(format!("插件配置无效: {error:#}")))?;
             vec_store(&self.store, |c| &mut c.global_plugins, |p| &p.name)
                 .upsert(def)

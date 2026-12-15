@@ -13,9 +13,9 @@ runtime-assets = ["dep:tower-http"]
 
 [dependencies]
 galax-model = { path = "../../galax-model" }
+galax-console-contracts = { path = "../galax-console-contracts" }
 sqlx = { workspace = true }
 reqwest = { workspace = true }
-url = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 openssl = { workspace = true }
@@ -26,14 +26,8 @@ anyhow = { workspace = true }
 log = { workspace = true }
 
 galax-config = { path = "../../galax-config" }
-galax-plugin = { path = "../../galax-plugin" }
-galax-core = { path = "../../galax-core" }
-galax-lb = { path = "../../galax-lb" }
-galax-discovery = { path = "../../galax-discovery" }
-pingora = { workspace = true }
 async-trait = { workspace = true }
 prometheus = { workspace = true }
-sysinfo = { workspace = true }
 
 axum = { workspace = true }
 axum-server = { workspace = true }

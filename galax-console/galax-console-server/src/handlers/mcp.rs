@@ -5,8 +5,8 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::models::McpServiceSummary;
 use crate::service::AppState;
+use galax_console_contracts::McpServiceSummary;
 
 /// Local OpenAPI 源等价于服务器任意文件读取，仅允许管理员配置。
 fn ensure_local_source_allowed(

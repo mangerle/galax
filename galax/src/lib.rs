@@ -1,6 +1,9 @@
+#[cfg(feature = "console")]
+mod console_support;
 mod logging;
 mod node_heartbeat;
 mod observability;
+mod runtime_info;
 
 use anyhow::{Context, Result};
 use log::info;
@@ -15,7 +18,7 @@ use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
 use galax_config::{ConfigStoreHandle, GatewayConfig};
-use galax_console_server::{NodeHeartbeat, SystemInfo};
+use galax_console_contracts::{NodeHeartbeat, SystemInfo};
 use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway};
 use galax_lb::LoadBalancerRegistry;
 use galax_model::RuntimeConfig;
@@ -90,7 +93,8 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
     Ok(())
 }
 
-/// 构建嵌入式控制台服务,仅在 config.console.enabled 时生效。
+/// 构建嵌入式控制台服务，仅在 config.console.enabled 时生效。
+#[cfg(feature = "console-embedded")]
 fn setup_console(ctx: RuntimeServiceContext<'_>) -> Result<()> {
     if !ctx.config.console.enabled {
         return Ok(());
@@ -102,19 +106,31 @@ fn setup_console(ctx: RuntimeServiceContext<'_>) -> Result<()> {
         .clone()
         .context("启用控制台时必须配置 console.database")?;
     let svc =
-        galax_console_server::ConsoleService::new(galax_console_server::ConsoleServiceConfig {
+        galax_console_embedded::ConsoleService::new(galax_console_embedded::ConsoleServiceConfig {
             runtime: ctx.gateway.clone(),
             config_store_handle: ctx.config_store_handle.clone(),
             shutdown_token: ctx.gateway.shutdown_token(),
             system_info: ctx.system_info.clone(),
             database,
             node_token: ctx.node_token.to_string(),
+            plugin_catalog: Arc::new(console_support::GatewayPluginCatalog),
             jwt_secret: ctx.config.console.jwt_secret.expose_secret().to_string(),
             tls_cert: ctx.config.console.tls_cert.clone(),
             tls_key: ctx.config.console.tls_key.clone(),
             background_threads: ctx.config.background_threads,
         });
     ctx.server.add_service(svc);
+    Ok(())
+}
+
+/// 未启用内嵌控制台特性时，若配置要求启用控制台则启动期快速失败。
+#[cfg(not(feature = "console-embedded"))]
+fn setup_console(ctx: RuntimeServiceContext<'_>) -> Result<()> {
+    if ctx.config.console.enabled {
+        anyhow::bail!(
+            "配置启用了嵌入式控制台（console.enabled=true），但当前 galax 构建未启用 console-embedded 特性"
+        );
+    }
     Ok(())
 }
 
@@ -169,6 +185,7 @@ fn preflight_bind_check(config: &GatewayConfig) -> Result<()> {
     if config.observability.enabled {
         listeners.push(("可观测性", config.observability.port));
     }
+    #[cfg(feature = "console-embedded")]
     if config.console.enabled {
         listeners.push(("控制台", config.console.port));
     }
@@ -191,7 +208,7 @@ pub fn assemble_server(
     config_store_handle: &ConfigStoreHandle,
 ) -> Result<Server> {
     // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
-    let system_info = SystemInfo::from_config(
+    let system_info = runtime_info::build_system_info(
         &config,
         env!("CARGO_PKG_VERSION").to_string(),
         env!("BUILD_PROFILE").to_string(),
@@ -268,6 +285,7 @@ pub fn run() -> Result<()> {
 }
 
 /// 以独立控制台进程启动（不启动网关数据面代理监听）。
+#[cfg(feature = "console")]
 fn run_console_only(args: Vec<OsString>) -> Result<()> {
     let opt = Opt::parse_from_args(args);
     let config_path = opt
@@ -287,7 +305,7 @@ fn run_console_only(args: Vec<OsString>) -> Result<()> {
     }
     info!("已加载独立控制台启动配置文件: {}", config_path);
 
-    let system_info = SystemInfo::from_config(
+    let system_info = runtime_info::build_system_info(
         &config,
         env!("CARGO_PKG_VERSION").to_string(),
         env!("BUILD_PROFILE").to_string(),
@@ -312,6 +330,7 @@ fn run_console_only(args: Vec<OsString>) -> Result<()> {
                 config_store,
                 console: console_config,
                 node_token,
+                plugin_catalog: Arc::new(console_support::GatewayPluginCatalog),
                 system_info,
                 shutdown_token: shutdown_token.clone(),
             },
@@ -327,6 +346,12 @@ fn run_console_only(args: Vec<OsString>) -> Result<()> {
             }
         }
     })
+}
+
+/// 未启用 console 特性时明确拒绝独立控制台子命令。
+#[cfg(not(feature = "console"))]
+fn run_console_only(_args: Vec<OsString>) -> Result<()> {
+    anyhow::bail!("当前 galax 构建未启用 console 特性，不支持独立控制台模式")
 }
 
 /// 使用指定 Pingora 命令行参数启动网关，供集成测试和嵌入场景复用。

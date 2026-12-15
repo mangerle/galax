@@ -10,10 +10,11 @@ use serde::de::DeserializeOwned;
 use super::aggregate::{
     aggregate_metrics, merge_mcp_statuses, merge_mcp_tools, merge_service_names, merge_services,
 };
-use super::{NodeSelector, RuntimeView, paths};
 use crate::admin::{AdminStore, NodeRecord};
-use crate::models::{McpRuntimeStatus, ServiceNameItem, ServiceSummary, SystemMetrics};
-use crate::service::SystemInfo;
+use galax_console_contracts::{
+    McpRuntimeStatus, NodeSelector, RuntimeView, ServiceNameItem, ServiceSummary, SystemInfo,
+    SystemMetrics, paths,
+};
 
 /// 远程节点查询超时。
 const REMOTE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);

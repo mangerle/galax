@@ -67,6 +67,7 @@ pub async fn get_route_plugins(
 ) -> ApiResult<Vec<serde_json::Value>> {
     let route = state.route_app().get(&route_id).await?;
     ok_json(build_plugin_view_list(
+        state.plugin_catalog().as_ref(),
         &route.plugins,
         0,
         "custom",

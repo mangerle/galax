@@ -16,8 +16,9 @@ use crate::application::security::{dummy_argon2_verify, now_secs, verify_passwor
 use crate::models::{
     LoginRequest, LoginResponse, SetupRequest, UserDefinition, UserInfo, UserRole,
 };
-use crate::runtime::NodeSelector;
-use crate::service::{AppState, SystemInfo};
+use galax_console_contracts::{NodeSelector, SystemInfo};
+
+use crate::service::AppState;
 
 /// JWT 荷载实体
 #[derive(Debug, Serialize, Deserialize)]

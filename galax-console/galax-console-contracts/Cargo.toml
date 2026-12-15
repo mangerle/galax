@@ -1,0 +1,17 @@
+[package]
+name = "galax-console-contracts"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Galax 控制台与管理端共享契约：运行态 DTO、系统信息、节点心跳与运行态视图抽象"
+
+[dependencies]
+galax-model = { path = "../../galax-model" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+url = { workspace = true }
+tokio = { workspace = true }

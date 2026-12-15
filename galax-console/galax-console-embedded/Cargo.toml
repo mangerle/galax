@@ -1,0 +1,21 @@
+[package]
+name = "galax-console-embedded"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Galax 网关嵌入式控制台服务（Pingora 生命周期适配）"
+
+[dependencies]
+galax-console-contracts = { path = "../galax-console-contracts" }
+galax-console-server = { path = "../galax-console-server" }
+galax-node-runtime = { path = "../../galax-node-runtime" }
+galax-config = { path = "../../galax-config" }
+galax-core = { path = "../../galax-core" }
+pingora = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }

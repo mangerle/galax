@@ -4,9 +4,9 @@ use std::sync::Arc;
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
 use galax_model::{McpServiceConfig, validate_mcp_entity};
 
+use galax_console_contracts::{McpRuntimeStatus, McpServiceSummary, NodeSelector, RuntimeView};
+
 use super::{load_config_snapshot, vec_store};
-use crate::models::McpServiceSummary;
-use crate::runtime::{NodeSelector, RuntimeView};
 
 /// MCP 服务配置应用服务。
 #[derive(Clone)]
@@ -28,7 +28,7 @@ impl McpApplication {
         selector: &NodeSelector,
     ) -> anyhow::Result<Vec<McpServiceSummary>> {
         let config = load_config_snapshot(&self.store).await?;
-        let runtime_services: HashMap<String, crate::models::McpRuntimeStatus> = self
+        let runtime_services: HashMap<String, McpRuntimeStatus> = self
             .runtime_view
             .mcp_runtime_statuses(selector)
             .await?

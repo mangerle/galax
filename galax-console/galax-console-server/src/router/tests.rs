@@ -3,16 +3,84 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use galax_config::{ConfigStore, FileConfigStore};
-use galax_core::Gateway;
-use galax_lb::LoadBalancerRegistry;
-use galax_model::{RuntimeConfig, TimeoutConfig};
+use galax_console_contracts::{
+    McpRuntimeStatus, NodeSelector, PluginCatalog, PluginMetaInfo, RuntimeView, ServiceNameItem,
+    ServiceSummary, SystemInfo, SystemMetrics,
+};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use tempfile::{TempDir, tempdir};
 
 use super::*;
 use crate::admin::{AdminStore, memory::MemoryAdminStore};
-use crate::runtime::{LocalRuntimeView, RuntimeView};
-use crate::service::{AppStateInit, ConsoleMetrics, ConsoleMode, PortInfo, SystemInfo};
+use crate::service::{AppStateInit, ConsoleMetrics, ConsoleMode};
+use galax_console_contracts::PortInfo;
+
+/// 路由测试使用的空插件目录实现。
+struct StubPluginCatalog;
+
+impl PluginCatalog for StubPluginCatalog {
+    fn plugin_metas(&self) -> Arc<[PluginMetaInfo]> {
+        Arc::from([])
+    }
+
+    fn validate_plugin(&self, _definition: &galax_model::PluginDefinition) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// 路由测试使用的确定性运行态只读视图。
+struct StubRuntimeView {
+    system_info: Arc<SystemInfo>,
+}
+
+#[async_trait::async_trait]
+impl RuntimeView for StubRuntimeView {
+    async fn system_info(&self, _selector: &NodeSelector) -> anyhow::Result<SystemInfo> {
+        Ok((*self.system_info).clone())
+    }
+
+    async fn metrics(&self, _selector: &NodeSelector) -> anyhow::Result<SystemMetrics> {
+        Ok(SystemMetrics::default())
+    }
+
+    async fn service_names(
+        &self,
+        _selector: &NodeSelector,
+    ) -> anyhow::Result<Vec<ServiceNameItem>> {
+        Ok(Vec::new())
+    }
+
+    async fn services(
+        &self,
+        _selector: &NodeSelector,
+        _keyword: Option<&str>,
+        _force_refresh: bool,
+    ) -> anyhow::Result<Vec<ServiceSummary>> {
+        Ok(Vec::new())
+    }
+
+    async fn discovery_active_ids(
+        &self,
+        _selector: &NodeSelector,
+    ) -> anyhow::Result<std::collections::HashSet<String>> {
+        Ok(std::collections::HashSet::new())
+    }
+
+    async fn mcp_runtime_statuses(
+        &self,
+        _selector: &NodeSelector,
+    ) -> anyhow::Result<Vec<McpRuntimeStatus>> {
+        Ok(Vec::new())
+    }
+
+    async fn mcp_tools(
+        &self,
+        _selector: &NodeSelector,
+        _service_id: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::Value::Array(Vec::new()))
+    }
+}
 
 async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<()>) {
     let dir = tempdir().expect("临时目录应创建成功");
@@ -20,16 +88,6 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
     fs::write(&path, "{}\n").expect("测试配置应写入成功");
     let config_store: Arc<dyn ConfigStore> =
         Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
-    let lb_registry = Arc::new(LoadBalancerRegistry::new(std::collections::HashMap::new()));
-    let runtime = Arc::new(
-        Gateway::new(
-            lb_registry,
-            RuntimeConfig::default(),
-            TimeoutConfig::default(),
-            None,
-        )
-        .expect("测试网关实例应创建成功"),
-    );
     let secret = b"0123456789abcdef0123456789abcdef";
     let mut jwt_validation = Validation::new(Algorithm::HS256);
     jwt_validation.validate_nbf = true;
@@ -67,11 +125,9 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
         log_format: "compact".to_string(),
     });
     let admin_store: Arc<dyn AdminStore> = Arc::new(MemoryAdminStore::new());
-    let runtime_view: Arc<dyn RuntimeView> = Arc::new(LocalRuntimeView::new(
-        runtime,
-        config_store.clone(),
-        system_info.clone(),
-    ));
+    let runtime_view: Arc<dyn RuntimeView> = Arc::new(StubRuntimeView {
+        system_info: system_info.clone(),
+    });
     let state = Arc::new(AppState::new(AppStateInit {
         config_store,
         admin_store,
@@ -82,6 +138,7 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
         jwt_decoding_key: DecodingKey::from_secret(secret).expect("解码密钥应创建成功"),
         jwt_validation,
         node_token: "test-node-token".to_string(),
+        plugin_catalog: Arc::new(StubPluginCatalog),
         console_mode: ConsoleMode::Embedded,
     }));
     let app = build_app_router(state);

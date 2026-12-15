@@ -47,7 +47,7 @@ graph TD
 
 | 模块名称 | 职责定位 | 核心技术 / 依赖 |
 | :--- | :--- | :--- |
-| **`galax`** | 进程入口。负责加载启动配置、初始化日志、组装 Pingora Server 与各后台服务；支持数据面网关与 `galax console` 独立控制台两种运行模式。 | `pingora::server` |
+| **`galax`** | 进程入口。负责加载启动配置、初始化日志、组装 Pingora Server 与各后台服务；支持数据面网关与 `galax console` 独立控制台两种运行模式。通过 `console`、`console-embedded`、`console-embed`、`console-runtime-assets` 特性按需裁剪控制台能力，`--no-default-features` 可构建不含控制台服务端的精简网关。 | `pingora::server` |
 | **`galax-core`** | 数据面运行时实现、快照状态机与控制面运行时（`src/control/`）。实现 Pingora `ProxyHttp`，编译并发布路由、插件、负载均衡、TLS 与 MCP 运行快照，同时承载配置仓库事件、服务发现同步、健康检查与动态路由刷新循环。 | `pingora::proxy`, `ArcSwap`, `JoinSet`, `CancellationToken` |
 | **`galax-router`** | 路由匹配引擎。提供 Host 分桶、Radix Tree、谓词匹配、路径改写与增量重建。 | `matchit`, `regex` |
 | **`galax-discovery`** | 服务发现抽象与多源实现，通过 `watch` 通道聚合 Static、DNS、Nacos、Eureka 实例快照。 | `watch`, `reqwest`, `nacos-sdk` |
@@ -56,7 +56,10 @@ graph TD
 | **`galax-model`** | 领域模型与配置契约。集中定义路由、服务、插件、服务发现、MCP、超时和校验规则，不依赖运行时与网络实现。 | `serde`, `regex`, `thiserror` |
 | **`galax-lb`** | 服务级后端快照、选点与主被动健康状态，提供轮询、随机、加权、最少连接、P2C、一致性哈希等策略。 | `ArcSwap`, `pingora-load-balancing` |
 | **`galax-mcp`** | MCP 协议层，包含 JSON-RPC、OpenAPI 工具生成、请求/响应转换、会话与传输模型。 | `rmcp`, `serde_json` |
-| **`galax-console/galax-console-server`** | 管理 API 与前端静态资源托管，支持嵌入式与独立部署两种形态。通过 `RuntimeView` 查询本地或远程节点运行态；管理端独立 MySQL 存储用户、审计日志、共享登录限流与节点注册，与配置中心彻底分离。 | `axum`, `jsonwebtoken`, `sqlx`, `reqwest` |
+| **`galax-console/galax-console-contracts`** | 控制台、节点内部接口与管理端共享契约：运行态 DTO、`SystemInfo`、`NodeHeartbeat`、`NodeSelector`、`RuntimeView` 与 `PluginCatalog` 抽象，不依赖数据面运行时、Pingora、HTTP 框架或数据库。 | `serde`, `async-trait`, `galax-model` |
+| **`galax-console/galax-console-server`** | 管理 API、认证与会话、配置 CRUD、管理端独立 MySQL（用户/审计日志/登录限流/节点注册）与远程节点 `RuntimeView` 聚合；支持嵌入前端与运行期磁盘静态资源托管。不依赖 `galax-core`、`galax-lb`、`galax-discovery`、`galax-plugin` 或 Pingora。 | `axum`, `jsonwebtoken`, `sqlx`, `reqwest` |
+| **`galax-console/galax-console-embedded`** | 嵌入式控制台的 Pingora Service 生命周期适配，按网关配置等待动态配置就绪、拉起管理 HTTP 服务并接入优雅停机与异常退避重启。 | `pingora`, `galax-core`, `galax-node-runtime` |
+| **`galax-node-runtime`** | 节点本地运行态只读视图 `LocalRuntimeView` 与 Prometheus 指标采集适配，供节点 observability 内部运行态接口（以及嵌入式控制台）复用。 | `galax-core`, `galax-lb`, `galax-discovery`, `prometheus` |
 
 
 ---

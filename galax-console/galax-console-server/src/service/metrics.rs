@@ -1,7 +1,7 @@
 use prometheus::{IntCounter, Registry, register_int_counter_with_registry};
 
 /// 控制台实例级 Prometheus 指标。
-pub(crate) struct ConsoleMetrics {
+pub struct ConsoleMetrics {
     registry: Registry,
     auth_fail_closed_total: IntCounter,
 }
@@ -11,7 +11,7 @@ impl ConsoleMetrics {
     ///
     /// # Errors
     /// 指标名称、帮助文本或重复注册非法时返回错误。
-    pub(crate) fn try_new() -> Result<Self, prometheus::Error> {
+    pub fn try_new() -> Result<Self, prometheus::Error> {
         let registry = Registry::new();
         let auth_fail_closed_total = register_int_counter_with_registry!(
             "galax_console_auth_fail_closed_total",
@@ -30,7 +30,7 @@ impl ConsoleMetrics {
     }
 
     /// 收集当前控制台实例指标。
-    pub(crate) fn gather(&self) -> Vec<prometheus::proto::MetricFamily> {
+    pub fn gather(&self) -> Vec<prometheus::proto::MetricFamily> {
         self.registry.gather()
     }
 }

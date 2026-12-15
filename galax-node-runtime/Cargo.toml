@@ -1,0 +1,24 @@
+[package]
+name = "galax-node-runtime"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "网关节点本地运行态只读视图与指标采集适配器（供节点内部接口与嵌入式控制台复用）"
+
+[dependencies]
+galax-console-contracts = { path = "../galax-console/galax-console-contracts" }
+galax-config = { path = "../galax-config" }
+galax-core = { path = "../galax-core" }
+galax-lb = { path = "../galax-lb" }
+galax-discovery = { path = "../galax-discovery" }
+galax-model = { path = "../galax-model" }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true }
+prometheus = { workspace = true }
+parking_lot = { workspace = true }
+sysinfo = { workspace = true }

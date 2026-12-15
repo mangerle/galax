@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::common::*;
-use crate::admin::{NodeHeartbeat, NodeRecord, NodeRegistration};
-use crate::runtime::paths::NODE_TOKEN_HEADER;
+use galax_console_contracts::{NodeHeartbeat, paths::NODE_TOKEN_HEADER};
+
+use crate::admin::{NodeRecord, NodeRegistration};
 use crate::service::{AppState, ConsoleMode};
 
 /// 节点注册心跳上报（内部节点接口，使用共享节点令牌鉴权）。

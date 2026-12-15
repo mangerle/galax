@@ -5,9 +5,8 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::models::{ServiceNameItem, ServiceSummary};
-use crate::runtime::NodeSelector;
 use crate::service::AppState;
+use galax_console_contracts::{NodeSelector, ServiceNameItem, ServiceSummary};
 use galax_model::ServiceConfig;
 
 /// 服务列表查询参数（支持关键词过滤与强制绕过短时快照缓存）。

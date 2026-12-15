@@ -2,12 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::models::{
-    McpRuntimeStatus, RequestDurationMetric, RequestMetric, ServiceNameItem, ServiceSummary,
-    SystemMetrics, UpstreamErrorMetric,
+use galax_console_contracts::{
+    McpRuntimeStatus, PluginShortCircuitMetric, RequestDurationMetric, RequestMetric,
+    ServiceNameItem, ServiceSummary, SystemMetrics, UpstreamErrorMetric, cap_system_metrics,
 };
-
-use super::metrics::cap_system_metrics;
 
 pub(super) fn aggregate_metrics(items: Vec<SystemMetrics>) -> SystemMetrics {
     let mut active_requests = 0_i64;
@@ -96,18 +94,17 @@ pub(super) fn aggregate_metrics(items: Vec<SystemMetrics>) -> SystemMetrics {
     upstream_errors.sort_unstable_by(|left, right| {
         (&left.route, &left.error_type).cmp(&(&right.route, &right.error_type))
     });
-    let mut plugin_short_circuits: Vec<crate::models::PluginShortCircuitMetric> =
-        plugin_short_circuits
-            .into_iter()
-            .map(
-                |((route, plugin, status), value)| crate::models::PluginShortCircuitMetric {
-                    route,
-                    plugin,
-                    status,
-                    value,
-                },
-            )
-            .collect();
+    let mut plugin_short_circuits: Vec<PluginShortCircuitMetric> = plugin_short_circuits
+        .into_iter()
+        .map(
+            |((route, plugin, status), value)| PluginShortCircuitMetric {
+                route,
+                plugin,
+                status,
+                value,
+            },
+        )
+        .collect();
     plugin_short_circuits.sort_unstable_by(|left, right| {
         (&left.route, &left.plugin, &left.status).cmp(&(&right.route, &right.plugin, &right.status))
     });
@@ -239,7 +236,7 @@ pub(super) fn merge_mcp_tools(values: Vec<serde_json::Value>) -> serde_json::Val
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{
+    use galax_console_contracts::{
         RequestDurationMetric, RequestMetric, ServiceInstanceSummary, UpstreamErrorMetric,
     };
 

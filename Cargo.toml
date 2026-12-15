@@ -10,7 +10,10 @@ members = [
     "galax-model",
     "galax-lb",
     "galax-mcp",
-    "galax-console/galax-console-server"
+    "galax-console/galax-console-contracts",
+    "galax-node-runtime",
+    "galax-console/galax-console-server",
+    "galax-console/galax-console-embedded"
 ]
 
 [workspace.package]

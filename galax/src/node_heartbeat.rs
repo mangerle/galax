@@ -4,9 +4,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use galax_console_server::NodeHeartbeat;
-use galax_console_server::runtime::detect_local_ip_for_url;
-use galax_console_server::runtime::paths::NODE_TOKEN_HEADER;
+use galax_console_contracts::{NodeHeartbeat, detect_local_ip_for_url, paths::NODE_TOKEN_HEADER};
 use reqwest::Client;
 use tokio_util::sync::CancellationToken;
 

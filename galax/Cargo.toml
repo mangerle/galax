@@ -8,12 +8,19 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["console-embed"]
-console-embed = ["galax-console-server/embed"]
-console-runtime-assets = ["galax-console-server/runtime-assets"]
+default = ["console", "console-embedded", "console-embed"]
+# 独立控制台模式（galax console）依赖的 Axum 管理服务端，不含 Pingora 数据面
+console = ["dep:galax-console-server"]
+# 网关进程内嵌控制台（Pingora Service 生命周期适配）
+console-embedded = ["console", "dep:galax-console-embedded"]
+# 将前端静态资源编译期嵌入管理服务端
+console-embed = ["console", "galax-console-server/embed"]
+# 运行期托管磁盘前端 dist 目录（与 console-embed 二选一）
+console-runtime-assets = ["console", "galax-console-server/runtime-assets"]
 
 [dependencies]
 galax-model = { path = "../galax-model" }
+galax-plugin = { path = "../galax-plugin" }
 pingora = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -27,7 +34,10 @@ tracing-appender = { workspace = true }
 galax-core = { path = "../galax-core" }
 galax-config = { path = "../galax-config" }
 galax-lb = { path = "../galax-lb" }
-galax-console-server = { path = "../galax-console/galax-console-server" }
+galax-console-contracts = { path = "../galax-console/galax-console-contracts" }
+galax-node-runtime = { path = "../galax-node-runtime" }
+galax-console-server = { path = "../galax-console/galax-console-server", optional = true }
+galax-console-embedded = { path = "../galax-console/galax-console-embedded", optional = true }
 reqwest = { workspace = true }
 url = { workspace = true }
 prometheus = { workspace = true }

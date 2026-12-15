@@ -1,16 +1,9 @@
 //! 运行指标聚合：将 Prometheus 指标族转换为控制台前端展示模型。
 
-use std::cmp::Reverse;
-
-use crate::models::{
+use galax_console_contracts::{
     PluginShortCircuitMetric, RequestDurationMetric, RequestMetric, SystemMetrics,
     UpstreamErrorMetric,
 };
-
-/// 单个高基数明细数组的最大返回条目数；超出时保留热点 Top-(N-1) 并将长尾折叠为 `__other__`，
-/// 在封顶序列化体积的同时保持总请求量、总错误数与平均耗时数学守恒。
-const MAX_METRIC_SERIES: usize = 200;
-const OTHER_BUCKET_LABEL: &str = "__other__";
 
 fn get_label(m: &prometheus::proto::Metric, key: &str) -> String {
     m.get_label()
@@ -155,124 +148,6 @@ pub(crate) fn build_system_metrics(
         open_fds,
         max_fds,
     };
-    cap_system_metrics(&mut metrics);
+    galax_console_contracts::cap_system_metrics(&mut metrics);
     metrics
-}
-
-/// 对聚合后的指标明细执行高基数封顶折叠。
-pub(crate) fn cap_system_metrics(metrics: &mut SystemMetrics) {
-    cap_request_metrics(&mut metrics.requests_total, MAX_METRIC_SERIES);
-    cap_upstream_error_metrics(&mut metrics.upstream_errors, MAX_METRIC_SERIES);
-    cap_plugin_short_circuit_metrics(&mut metrics.plugin_short_circuits, MAX_METRIC_SERIES);
-    cap_request_duration_metrics(&mut metrics.request_duration, MAX_METRIC_SERIES);
-}
-
-fn cap_request_metrics(items: &mut Vec<RequestMetric>, limit: usize) {
-    if items.len() <= limit || limit == 0 {
-        return;
-    }
-    items.sort_unstable_by_key(|item| Reverse(item.value));
-    let tail = items.split_off(limit - 1);
-    let tail_total: u64 = tail.into_iter().map(|item| item.value).sum();
-    if tail_total > 0 {
-        items.push(RequestMetric {
-            route: OTHER_BUCKET_LABEL.to_string(),
-            method: OTHER_BUCKET_LABEL.to_string(),
-            status: OTHER_BUCKET_LABEL.to_string(),
-            value: tail_total,
-        });
-    }
-}
-
-fn cap_upstream_error_metrics(items: &mut Vec<UpstreamErrorMetric>, limit: usize) {
-    if items.len() <= limit || limit == 0 {
-        return;
-    }
-    items.sort_unstable_by_key(|item| Reverse(item.value));
-    let tail = items.split_off(limit - 1);
-    let tail_total: u64 = tail.into_iter().map(|item| item.value).sum();
-    if tail_total > 0 {
-        items.push(UpstreamErrorMetric {
-            route: OTHER_BUCKET_LABEL.to_string(),
-            error_type: OTHER_BUCKET_LABEL.to_string(),
-            value: tail_total,
-        });
-    }
-}
-
-fn cap_plugin_short_circuit_metrics(items: &mut Vec<PluginShortCircuitMetric>, limit: usize) {
-    if items.len() <= limit || limit == 0 {
-        return;
-    }
-    items.sort_unstable_by_key(|item| Reverse(item.value));
-    let tail = items.split_off(limit - 1);
-    let tail_total: u64 = tail.into_iter().map(|item| item.value).sum();
-    if tail_total > 0 {
-        items.push(PluginShortCircuitMetric {
-            route: OTHER_BUCKET_LABEL.to_string(),
-            plugin: OTHER_BUCKET_LABEL.to_string(),
-            status: OTHER_BUCKET_LABEL.to_string(),
-            value: tail_total,
-        });
-    }
-}
-
-fn cap_request_duration_metrics(items: &mut Vec<RequestDurationMetric>, limit: usize) {
-    if items.len() <= limit || limit == 0 {
-        return;
-    }
-    items.sort_unstable_by_key(|item| Reverse(item.count));
-    let tail = items.split_off(limit - 1);
-    let (tail_count, tail_sum) = tail.into_iter().fold((0_u64, 0.0_f64), |(c, s), item| {
-        (c + item.count, s + item.sum)
-    });
-    if tail_count > 0 {
-        items.push(RequestDurationMetric {
-            route: OTHER_BUCKET_LABEL.to_string(),
-            method: OTHER_BUCKET_LABEL.to_string(),
-            count: tail_count,
-            sum: tail_sum,
-            avg_duration_ms: (tail_sum / tail_count as f64) * 1000.0,
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cap_metrics_bounds_cardinality_and_preserves_totals() {
-        let mut reqs: Vec<RequestMetric> = (1..=250)
-            .map(|i| RequestMetric {
-                route: format!("r-{i}"),
-                method: "GET".to_string(),
-                status: "200".to_string(),
-                value: i as u64,
-            })
-            .collect();
-        let expected_sum: u64 = reqs.iter().map(|m| m.value).sum();
-        cap_request_metrics(&mut reqs, 50);
-        assert_eq!(reqs.len(), 50);
-        assert_eq!(reqs[0].value, 250);
-        assert_eq!(reqs.last().expect("应存在长尾桶").route, OTHER_BUCKET_LABEL);
-        assert_eq!(reqs.iter().map(|m| m.value).sum::<u64>(), expected_sum);
-
-        let mut durations: Vec<RequestDurationMetric> = (1..=100)
-            .map(|i| RequestDurationMetric {
-                route: format!("r-{i}"),
-                method: "GET".to_string(),
-                count: i as u64,
-                sum: i as f64 * 0.01,
-                avg_duration_ms: 10.0,
-            })
-            .collect();
-        let expected_count: u64 = durations.iter().map(|m| m.count).sum();
-        cap_request_duration_metrics(&mut durations, 20);
-        assert_eq!(durations.len(), 20);
-        assert_eq!(
-            durations.iter().map(|m| m.count).sum::<u64>(),
-            expected_count
-        );
-    }
 }

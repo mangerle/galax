@@ -1580,10 +1580,14 @@ dependencies = [
  "anyhow",
  "async-trait",
  "galax-config",
+ "galax-console-contracts",
+ "galax-console-embedded",
  "galax-console-server",
  "galax-core",
  "galax-lb",
  "galax-model",
+ "galax-node-runtime",
+ "galax-plugin",
  "http",
  "log",
  "mimalloc",
@@ -1628,6 +1632,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "galax-console-contracts"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "galax-model",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "galax-console-embedded"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "galax-config",
+ "galax-console-contracts",
+ "galax-console-server",
+ "galax-core",
+ "galax-node-runtime",
+ "log",
+ "pingora",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "galax-console-server"
 version = "1.0.0"
 dependencies = [
@@ -1639,11 +1673,8 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "galax-config",
- "galax-core",
- "galax-discovery",
- "galax-lb",
+ "galax-console-contracts",
  "galax-model",
- "galax-plugin",
  "http",
  "jsonwebtoken",
  "log",
@@ -1651,7 +1682,6 @@ dependencies = [
  "mini-moka",
  "openssl",
  "parking_lot 0.12.5",
- "pingora",
  "prometheus",
  "reqwest 0.13.5",
  "rust-embed",
@@ -1659,12 +1689,10 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
- "sysinfo",
  "tempfile",
  "tokio",
  "tokio-util",
  "tower-http 0.7.1",
- "url",
  "yaml_serde",
 ]
 
@@ -1774,6 +1802,26 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "galax-node-runtime"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "galax-config",
+ "galax-console-contracts",
+ "galax-core",
+ "galax-discovery",
+ "galax-lb",
+ "galax-model",
+ "log",
+ "parking_lot 0.12.5",
+ "prometheus",
+ "serde_json",
+ "sysinfo",
+ "tokio",
 ]
 
 [[package]]

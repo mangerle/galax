@@ -1,18 +1,19 @@
 //! 控制台 HTTP 服务启动与生命周期管理（嵌入式和独立部署共用）。
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::admin::{
     AdminStore, MysqlAdminStore, NODE_EXPIRE_AFTER_SECS, NODE_PRUNE_INTERVAL_SECS, NodeRegistration,
 };
 use crate::router::build_app_router;
-use crate::runtime::{RemoteRuntimeView, RuntimeView};
-use galax_config::{AdminConsoleConfig, ConfigStore};
+use crate::runtime::RemoteRuntimeView;
+use galax_config::{AdminConsoleConfig, AdminDatabaseConfig, ConfigStore};
+use galax_console_contracts::{PluginCatalog, RuntimeView, SystemInfo};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use tokio_util::sync::CancellationToken;
 
-use super::{AppState, AppStateInit, ConsoleMetrics, ConsoleMode, SystemInfo};
+use super::{AppState, AppStateInit, ConsoleMetrics, ConsoleMode};
 
 /// 嵌入式控制台本地节点心跳周期（秒）。
 const LOCAL_NODE_HEARTBEAT_SECS: u64 = 10;
@@ -27,6 +28,7 @@ pub(super) struct ConsoleServerParams {
     pub(super) tls_cert: Option<String>,
     pub(super) tls_key: Option<String>,
     pub(super) node_token: String,
+    pub(super) plugin_catalog: Arc<dyn PluginCatalog>,
     pub(super) console_mode: ConsoleMode,
     pub(super) local_node: Option<NodeRegistration>,
     pub(super) shutdown_token: CancellationToken,
@@ -45,6 +47,7 @@ pub(super) async fn start_console_server(
         tls_cert,
         tls_key,
         node_token,
+        plugin_catalog,
         console_mode,
         local_node,
         shutdown_token,
@@ -76,6 +79,7 @@ pub(super) async fn start_console_server(
         jwt_decoding_key,
         jwt_validation,
         node_token,
+        plugin_catalog,
         console_mode,
     }));
 
@@ -204,6 +208,97 @@ fn spawn_local_node_heartbeat(
     })
 }
 
+/// 嵌入式控制台注册本地节点所需的端点身份信息。
+#[derive(Debug, Clone)]
+pub struct LocalNodeIdentity {
+    /// 节点本机可达 IP
+    pub ip: IpAddr,
+    /// 节点业务监听端口（HTTP，未启用时用 TLS）
+    pub service_port: u16,
+    /// 节点 observability 监听端口
+    pub observability_port: u16,
+    /// 网关版本号
+    pub version: String,
+    /// 进程启动时间（Unix 毫秒时间戳）
+    pub started_at: i64,
+    /// 附加元数据
+    pub metadata: String,
+}
+
+impl From<LocalNodeIdentity> for NodeRegistration {
+    fn from(identity: LocalNodeIdentity) -> Self {
+        let node_id = SocketAddr::new(identity.ip, identity.service_port).to_string();
+        let api_url = format!(
+            "http://{}",
+            SocketAddr::new(identity.ip, identity.observability_port)
+        );
+        Self {
+            node_id,
+            api_url,
+            version: identity.version,
+            started_at: identity.started_at,
+            metadata: identity.metadata,
+        }
+    }
+}
+
+/// 控制台 HTTP 服务启动参数（嵌入式与独立部署共用的运行时装配输入）。
+pub struct ConsoleServeConfig {
+    /// 动态配置仓库
+    pub config_store: Arc<dyn ConfigStore>,
+    /// 运行态只读视图（本地或远程节点聚合）
+    pub runtime_view: Arc<dyn RuntimeView>,
+    /// 控制台本地系统信息快照
+    pub system_info: SystemInfo,
+    /// 管理端独立数据库配置
+    pub database: AdminDatabaseConfig,
+    /// 控制台实例级指标
+    pub metrics: Arc<ConsoleMetrics>,
+    /// JWT 签名密钥（base64 编码）
+    pub jwt_secret: String,
+    /// 可选控制台 TLS 证书路径
+    pub tls_cert: Option<String>,
+    /// 可选控制台 TLS 私钥路径
+    pub tls_key: Option<String>,
+    /// 节点内部接口与心跳共享令牌
+    pub node_token: String,
+    /// 宿主提供的插件校验与元数据能力
+    pub plugin_catalog: Arc<dyn PluginCatalog>,
+    /// 控制台运行模式
+    pub console_mode: ConsoleMode,
+    /// 嵌入式模式下的本地节点注册身份；独立部署为 None
+    pub local_node: Option<LocalNodeIdentity>,
+    /// 全局停机令牌
+    pub shutdown_token: CancellationToken,
+}
+
+/// 启动控制台 HTTP 服务（自动初始化管理端数据库并拉起后台任务）。
+///
+/// # Errors
+/// 管理端数据库连接失败、JWT 密钥非法、TLS 证书加载失败或 HTTP 服务异常退出时返回错误。
+pub async fn serve_console(
+    config: ConsoleServeConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let admin_store: Arc<dyn AdminStore> = Arc::new(MysqlAdminStore::new(&config.database).await?);
+    let local_node = config.local_node.map(NodeRegistration::from);
+    start_console_server(ConsoleServerParams {
+        config_store: config.config_store,
+        admin_store,
+        runtime_view: config.runtime_view,
+        system_info: config.system_info,
+        metrics: config.metrics,
+        jwt_secret: config.jwt_secret,
+        tls_cert: config.tls_cert,
+        tls_key: config.tls_key,
+        node_token: config.node_token,
+        plugin_catalog: config.plugin_catalog,
+        console_mode: config.console_mode,
+        local_node,
+        shutdown_token: config.shutdown_token,
+    })
+    .await
+}
+
 /// 独立部署控制台所需的运行参数。
 pub struct StandaloneConsoleConfig {
     /// 动态配置仓库（控制台用其读写网关配置）
@@ -212,6 +307,8 @@ pub struct StandaloneConsoleConfig {
     pub console: AdminConsoleConfig,
     /// 节点内部接口与心跳共享令牌
     pub node_token: String,
+    /// 宿主提供的插件校验与元数据能力
+    pub plugin_catalog: Arc<dyn PluginCatalog>,
     /// 控制台本地系统信息（监听端口、日志与配置源展示兜底）
     pub system_info: SystemInfo,
     /// 全局停机令牌
@@ -243,6 +340,7 @@ pub async fn run_standalone_console(
         tls_cert: config.console.tls_cert.clone(),
         tls_key: config.console.tls_key.clone(),
         node_token: config.node_token,
+        plugin_catalog: config.plugin_catalog,
         console_mode: ConsoleMode::Standalone,
         local_node: None,
         shutdown_token: config.shutdown_token,

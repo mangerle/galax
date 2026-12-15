@@ -8,9 +8,9 @@ use prometheus::{Encoder, TextEncoder};
 use std::sync::{Arc, OnceLock};
 
 use galax_config::{ConfigStoreHandle, ObservabilityConfig};
-use galax_console_server::SystemInfo;
-use galax_console_server::runtime::{LocalRuntimeView, NodeSelector, RuntimeView, paths};
+use galax_console_contracts::{NodeSelector, RuntimeView, SystemInfo, paths};
 use galax_core::Gateway;
+use galax_node_runtime::LocalRuntimeView;
 
 /// 可观测性端点应用所需的节点运行元数据。
 pub struct ObservabilityRuntimeInfo {
@@ -266,6 +266,7 @@ fn json_error_response(status: u16, message: &str) -> Response<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_console_contracts::PortInfo;
 
     #[tokio::test]
     async fn test_metrics_response_encodes_off_async_worker() {
@@ -286,15 +287,15 @@ mod tests {
             version: "0.7.0-test".to_string(),
             build_profile: "debug".to_string(),
             started_at_ms: 0,
-            http: galax_console_server::PortInfo {
+            http: PortInfo {
                 enabled: true,
                 port: 8080,
             },
-            tls: galax_console_server::PortInfo {
+            tls: PortInfo {
                 enabled: false,
                 port: 8443,
             },
-            observability: galax_console_server::PortInfo {
+            observability: PortInfo {
                 enabled: true,
                 port: 9000,
             },
@@ -338,21 +339,22 @@ mod tests {
 mod internal_endpoint_tests {
     use super::*;
     use galax_config::FileConfigStore;
+    use galax_console_contracts::PortInfo;
 
     fn test_system_info() -> SystemInfo {
         SystemInfo {
             version: "0.7.0-test".to_string(),
             build_profile: "debug".to_string(),
             started_at_ms: 0,
-            http: galax_console_server::PortInfo {
+            http: PortInfo {
                 enabled: true,
                 port: 8080,
             },
-            tls: galax_console_server::PortInfo {
+            tls: PortInfo {
                 enabled: false,
                 port: 8443,
             },
-            observability: galax_console_server::PortInfo {
+            observability: PortInfo {
                 enabled: true,
                 port: 9000,
             },

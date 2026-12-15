@@ -49,27 +49,6 @@ pub struct AuditLogEntry {
     pub created_at: i64,
 }
 
-/// 节点心跳上报载荷（节点配置不包含运行态查询地址）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NodeHeartbeat {
-    /// 节点上报的本机可达 IP（必填，不再回退控制台侧来源地址）
-    #[serde(default)]
-    pub ip: String,
-    /// 节点业务监听端口（HTTP，未启用时用 TLS），控制台按 IP + 该端口生成节点标识
-    #[serde(default)]
-    pub service_port: u16,
-    /// 节点 observability 监听端口，控制台按上报 IP + 该端口生成运行态查询地址
-    #[serde(default)]
-    pub observability_port: u16,
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub started_at: i64,
-    #[serde(default)]
-    pub metadata: String,
-}
-
 /// 节点注册记录写入参数（运行态查询地址由控制台推导后写入注册表）。
 #[derive(Debug, Clone)]
 pub(crate) struct NodeRegistration {
