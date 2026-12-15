@@ -62,10 +62,11 @@ struct WatchGaugeGuard {
 
 impl Drop for WatchGaugeGuard {
     fn drop(&mut self) {
-        self.metrics
+        // 移除标签序列而非置 0，避免已回收服务在 Prometheus 中永久残留 0 值时间序列
+        let _ = self
+            .metrics
             .watch_connected
-            .with_label_values(&[&self.service])
-            .set(0);
+            .remove_label_values(&[&self.service]);
     }
 }
 

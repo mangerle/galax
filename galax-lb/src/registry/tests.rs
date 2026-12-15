@@ -158,6 +158,33 @@ async fn test_watch_task_handle_drop_aborts_background_task() {
     .expect("句柄析构应中止并释放后台 watch 任务");
 }
 
+#[test]
+fn test_watch_gauge_guard_removes_label_series() {
+    let metrics = Arc::new(LoadBalancerMetrics::new().expect("测试指标定义应合法"));
+    metrics.watch_connected.with_label_values(&["svc"]).set(1);
+    let has_series = |current: &LoadBalancerMetrics| {
+        current.gather().iter().any(|family| {
+            family.get_name() == "galax_lb_instance_watch_connected"
+                && family.get_metric().iter().any(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.get_name() == "service" && label.get_value() == "svc")
+                })
+        })
+    };
+    assert!(has_series(&metrics));
+
+    drop(WatchGaugeGuard {
+        service: "svc".to_string(),
+        metrics: metrics.clone(),
+    });
+    assert!(
+        !has_series(&metrics),
+        "watch 任务退出后必须移除对应服务标签序列，避免标签基数泄漏"
+    );
+}
+
 #[tokio::test]
 async fn test_shutdown_cancels_inflight_reconnect_attempt() {
     let hang_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
