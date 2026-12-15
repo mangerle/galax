@@ -28,3 +28,6 @@ notify-debouncer-mini = { workspace = true }
 parking_lot = { workspace = true }
 fs2 = { workspace = true }
 prometheus = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

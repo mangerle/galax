@@ -194,7 +194,13 @@ mod tests {
         assert_eq!(policy.jitter_max_ms, 50);
     }
 
-    #[tokio::test]
+    async fn settle_poll_task() {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn polling_source_emits_only_on_revision_change_and_stops_on_shutdown() {
         let backend = Arc::new(FakeBackend::default());
         let source = PollingSource::new(
@@ -207,19 +213,18 @@ mod tests {
         let emitter = ChangeEmitter::new();
         let mut rx = emitter.subscribe();
         let subscription = source.start(emitter).await.expect("启动轮询源应成功");
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "版本未变化时不应广播事件"
-        );
+        settle_poll_task().await;
+        assert!(rx.try_recv().is_err(), "版本未变化时不应广播初始事件");
 
         backend.revision.store(1, Ordering::Release);
-        let change = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("版本变化后应收到变更事件")
-            .expect("广播通道应保持打开");
+        tokio::time::advance(Duration::from_millis(9)).await;
+        settle_poll_task().await;
+        assert!(rx.try_recv().is_err(), "未到轮询间隔不应拉取配置并广播");
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 0);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle_poll_task().await;
+        let change = rx.try_recv().expect("到达轮询间隔后应收到变更事件");
         match change {
             ConfigChange::Snapshot { revision, .. } => {
                 assert_eq!(revision, 1, "广播快照应携带实际加载到的后端修订号");
@@ -228,12 +233,9 @@ mod tests {
         }
         assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                .await
-                .is_err(),
-            "同一版本不应重复拉取配置并广播"
-        );
+        tokio::time::advance(Duration::from_millis(10)).await;
+        settle_poll_task().await;
+        assert!(rx.try_recv().is_err(), "同一版本不应重复拉取配置并广播");
         assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
 
         subscription.shutdown().await;
