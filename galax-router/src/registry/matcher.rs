@@ -210,6 +210,26 @@ struct RequestHosts {
 }
 
 impl RequestHosts {
+    /// 追加一个规范化后的 Host：首个可入栈的 Host 写入栈缓冲，其余退化到堆向量。
+    fn push(&mut self, raw_host: &str) {
+        let norm = normalize_host(raw_host);
+        if self.stack_len.is_none()
+            && self.overflow.is_empty()
+            && norm.len() <= self.stack_buf.len()
+        {
+            let len = norm.len();
+            self.stack_buf[..len].copy_from_slice(norm.as_bytes());
+            self.stack_buf[..len].make_ascii_lowercase();
+            self.stack_len = Some(len);
+        } else {
+            if let Some(prev_len) = self.stack_len.take() {
+                let prev = std::str::from_utf8(&self.stack_buf[..prev_len]).unwrap_or_default();
+                self.overflow.push(prev.to_string());
+            }
+            self.overflow.push(norm.to_ascii_lowercase());
+        }
+    }
+
     fn collect<F>(get_headers: &mut F) -> Self
     where
         F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
@@ -220,23 +240,7 @@ impl RequestHosts {
             overflow: Vec::new(),
         };
         get_headers("Host", &mut |raw_host| {
-            let norm = normalize_host(raw_host);
-            if hosts.stack_len.is_none()
-                && hosts.overflow.is_empty()
-                && norm.len() <= hosts.stack_buf.len()
-            {
-                let len = norm.len();
-                hosts.stack_buf[..len].copy_from_slice(norm.as_bytes());
-                hosts.stack_buf[..len].make_ascii_lowercase();
-                hosts.stack_len = Some(len);
-            } else {
-                if let Some(prev_len) = hosts.stack_len.take() {
-                    let prev =
-                        std::str::from_utf8(&hosts.stack_buf[..prev_len]).unwrap_or_default();
-                    hosts.overflow.push(prev.to_string());
-                }
-                hosts.overflow.push(norm.to_ascii_lowercase());
-            }
+            hosts.push(raw_host);
             true
         });
         hosts
