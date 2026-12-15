@@ -3,6 +3,7 @@ mod console_mode;
 mod console_support;
 mod logging;
 mod node_heartbeat;
+mod node_runtime_api;
 mod observability;
 mod runtime_info;
 
