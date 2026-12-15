@@ -89,6 +89,12 @@ impl ConfigStoreMetrics {
 /// 外部变更按事件类型处理：`Snapshot` 直接零重复 I/O 提交，`Invalidated` 则回读后端
 /// 最新内容后提交，失败时指数退避重试。
 ///
+/// # 并发与锁边界
+/// [`commit_lock`](Self::commit_lock) 仅保护内存中的快照安装、差异计算与修订号递增，
+/// 绝不跨越后端网络或数据库 I/O；写操作与重载 I/O 均在锁外完成，返回后端修订号后
+/// 再进入短临界区按修订号比较提交，较旧结果会被直接丢弃，从而避免慢 I/O 阻塞外部
+/// 快照提交，同时消除旧快照覆盖新状态的竞态。
+///
 /// # 权衡
 /// `Invalidated` 外部变更会多一次后端读取，配置变更属低频冷路径，以少量 I/O 换取
 /// 后端实现简洁与强一致性；敏感热路径应优先使用 [`ConfigView::snapshot`]
@@ -98,7 +104,8 @@ pub struct CachedConfigStore {
     change_subscription: ChangeSubscription,
     snapshot: Arc<ArcSwap<DynamicConfig>>,
     event_tx: broadcast::Sender<ConfigNotification>,
-    commit_lock: tokio::sync::Mutex<()>,
+    /// 只保护内存快照安装与修订号推进的短临界区锁，不跨越任何外部 I/O。
+    commit_lock: Mutex<()>,
     shutdown_token: CancellationToken,
     listener_task: Mutex<Option<JoinHandle<()>>>,
     local_revision: AtomicU64,
@@ -128,7 +135,7 @@ impl CachedConfigStore {
             change_subscription,
             snapshot: Arc::new(ArcSwap::from(initial.config)),
             event_tx,
-            commit_lock: tokio::sync::Mutex::new(()),
+            commit_lock: Mutex::new(()),
             shutdown_token: CancellationToken::new(),
             listener_task: Mutex::new(None),
             local_revision: AtomicU64::new(0),
@@ -177,7 +184,7 @@ impl CachedConfigStore {
                 };
                 match received {
                     Ok(ConfigChange::Snapshot { config, revision }) => {
-                        store.commit_external_snapshot(config, revision).await;
+                        store.commit_external_snapshot(config, revision);
                         pending_reload = false;
                         backoff.reset();
                     }
@@ -225,39 +232,37 @@ impl CachedConfigStore {
     }
 
     /// 直接提交后端通知已携带的完整快照，消除重复读盘/查库/RPC 与二次解析。
-    async fn commit_external_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
-        let notif = {
-            let _commit_guard = self.commit_lock.lock().await;
-            self.install_locked(config, revision)
-        };
-        if let Some(notif) = notif {
+    ///
+    /// 仅执行纯内存安装与广播投递，不包含任何异步等待。
+    fn commit_external_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
+        if let Some(notif) = self.install_snapshot(config, revision) {
             let _ = self.event_tx.send(notif);
         }
         self.metrics.record_success();
     }
 
     /// 从后端重新加载最新快照并提交（用于 `Invalidated`、Lagged 恢复或失败重试）。
+    ///
+    /// 后端读取在提交锁外完成；返回后按修订号在短临界区内比较提交，若加载期间已有
+    /// 更新的本地写入或外部快照安装，本次较旧结果会被直接丢弃。
     async fn reload_pending(&self) -> ConfigStoreResult<()> {
-        let notif = {
-            let _commit_guard = self.commit_lock.lock().await;
-            let loaded = self.backend.load_config().await?;
-            self.install_locked(loaded.config, loaded.revision)
-        };
-        if let Some(notif) = notif {
+        let loaded = self.backend.load_config().await?;
+        if let Some(notif) = self.install_snapshot(loaded.config, loaded.revision) {
             let _ = self.event_tx.send(notif);
         }
         self.metrics.record_success();
         Ok(())
     }
 
-    /// 在持有提交锁时安装快照并构造广播通知（广播投递在锁外执行以缩小临界区）。
+    /// 在短临界区内比较修订号、安装快照并构造广播通知（广播投递在锁外执行）。
     ///
     /// 修订号不高于当前已安装快照时视为重复或晚到旧快照直接丢弃，防止旧事件覆盖新状态。
-    fn install_locked(
+    fn install_snapshot(
         &self,
         config: Arc<DynamicConfig>,
         revision: ConfigRevision,
     ) -> Option<ConfigNotification> {
+        let _install_guard = self.commit_lock.lock();
         let applied_revision = self.applied_revision.load(Ordering::Acquire);
         if revision <= applied_revision {
             log::debug!(
@@ -288,16 +293,12 @@ impl CachedConfigStore {
         &self,
         modify: ConfigModify<'_>,
     ) -> ConfigStoreResult<Arc<DynamicConfig>> {
-        let (updated, notif) = {
-            let _commit_guard = self.commit_lock.lock().await;
-            let updated = self.backend.modify_all(modify).await?;
-            let notif = self.install_locked(updated.config.clone(), updated.revision);
-            (updated.config, notif)
-        };
-        if let Some(notif) = notif {
+        // 后端写入（可能包含网络/数据库 I/O）在提交锁外执行，完成后按返回修订号提交。
+        let updated = self.backend.modify_all(modify).await?;
+        if let Some(notif) = self.install_snapshot(updated.config.clone(), updated.revision) {
             let _ = self.event_tx.send(notif);
         }
-        Ok(updated)
+        Ok(updated.config)
     }
 }
 
@@ -354,11 +355,28 @@ mod tests {
     use crate::store::{ConfigBackend, StoreError, VersionedConfig};
     use galax_model::RouteDefinition;
 
+    /// 用于确定性阻塞后端 I/O 的测试闸门。
+    struct IoGate {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl IoGate {
+        fn new() -> Self {
+            Self {
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
     #[derive(Default)]
     struct MemoryStore {
         config: Mutex<DynamicConfig>,
         revision: AtomicU64,
         load_failures_remaining: AtomicUsize,
+        load_gate: Mutex<Option<Arc<IoGate>>>,
+        modify_gate: Mutex<Option<Arc<IoGate>>>,
     }
 
     #[async_trait::async_trait]
@@ -373,12 +391,22 @@ mod tests {
             {
                 return Err(StoreError::Backend("测试注入的配置加载失败".to_string()));
             }
+            let gate = self.load_gate.lock().take();
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
             let config = self.config.lock().clone();
             let revision = self.revision.load(Ordering::Acquire);
             Ok(VersionedConfig::new(config, revision))
         }
 
         async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
+            let gate = self.modify_gate.lock().take();
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
             let mut config = self.config.lock();
             modify(&mut config).map_err(|error| StoreError::from_anyhow("测试配置修改", error))?;
             config
@@ -576,6 +604,123 @@ mod tests {
             .emit_versioned(VersionedConfig::new(same_revision, 6));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.snapshot().routes[0].id, "newer");
+    }
+
+    #[tokio::test]
+    async fn backend_io_does_not_hold_snapshot_commit_lock() {
+        let backend = Arc::new(MemoryStore::default());
+        backend.revision.store(1, Ordering::Release);
+        let source = Arc::new(ManualChangeSource::default());
+        let store = new_store(backend.clone(), source.clone()).await;
+
+        let modify_gate = Arc::new(IoGate::new());
+        *backend.modify_gate.lock() = Some(modify_gate.clone());
+        let modifying_store = store.clone();
+        let modify_task = tokio::spawn(async move {
+            modifying_store
+                .modify_all(Box::new(|config| {
+                    config
+                        .routes
+                        .push(RouteDefinition::new("local-write", "lb://local"));
+                    Ok(())
+                }))
+                .await
+        });
+        modify_gate.started.notified().await;
+
+        // 慢写进行期间，外部快照必须能够立即进入短临界区完成安装。
+        let mut external = DynamicConfig::default();
+        external
+            .routes
+            .push(RouteDefinition::new("external-new", "lb://external"));
+        source
+            .emitter()
+            .emit_versioned(VersionedConfig::new(external, 5));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if store
+                    .snapshot()
+                    .routes
+                    .first()
+                    .map(|route| route.id.as_str())
+                    == Some("external-new")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("后端写 I/O 进行期间外部快照不应被提交锁阻塞");
+
+        modify_gate.release.notify_one();
+        modify_task
+            .await
+            .expect("写任务不应 panic")
+            .expect("写操作应返回成功");
+        assert_eq!(
+            store.snapshot().routes[0].id,
+            "external-new",
+            "晚到的较旧写入结果不得覆盖已安装的新外部快照"
+        );
+        assert_eq!(store.applied_revision.load(Ordering::Acquire), 5);
+    }
+
+    #[tokio::test]
+    async fn reload_io_does_not_hold_snapshot_commit_lock() {
+        let backend = Arc::new(MemoryStore::default());
+        backend.revision.store(1, Ordering::Release);
+        let source = Arc::new(ManualChangeSource::default());
+        let store = new_store(backend.clone(), source.clone()).await;
+
+        backend
+            .config
+            .lock()
+            .routes
+            .push(RouteDefinition::new("backend-reload", "lb://backend"));
+        backend.revision.store(2, Ordering::Release);
+        let load_gate = Arc::new(IoGate::new());
+        *backend.load_gate.lock() = Some(load_gate.clone());
+        let reload_store = store.clone();
+        let reload_task = tokio::spawn(async move { reload_store.reload_pending().await });
+        load_gate.started.notified().await;
+
+        // 后端重载 I/O 尚未返回时，外部新快照仍应立即提交。
+        let mut newer = DynamicConfig::default();
+        newer
+            .routes
+            .push(RouteDefinition::new("external-newer", "lb://newer"));
+        source
+            .emitter()
+            .emit_versioned(VersionedConfig::new(newer, 3));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if store
+                    .snapshot()
+                    .routes
+                    .first()
+                    .map(|route| route.id.as_str())
+                    == Some("external-newer")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("后端重载 I/O 进行期间外部快照不应被提交锁阻塞");
+
+        load_gate.release.notify_one();
+        reload_task
+            .await
+            .expect("重载任务不应 panic")
+            .expect("重载应返回成功");
+        assert_eq!(
+            store.snapshot().routes[0].id,
+            "external-newer",
+            "晚到的较旧重载结果不得覆盖已安装的新外部快照"
+        );
+        assert_eq!(store.applied_revision.load(Ordering::Acquire), 3);
     }
 
     #[tokio::test]
