@@ -146,7 +146,7 @@ fn push_delta<T>(
     exact_deltas: &mut HostShardDeltaMap<T>,
     wildcard_deltas: &mut HostShardDeltaMap<T>,
 ) {
-    let shard_key = shard_key_for_segments(pattern, false);
+    let shard_key = shard_key_for_segments(pattern);
     if targets.is_global {
         global_deltas.entry(shard_key).or_default().push(delta);
         return;

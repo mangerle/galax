@@ -49,21 +49,20 @@ fn is_static_segment(seg: &str) -> bool {
     !seg.contains('{') && !seg.contains('*')
 }
 
-/// 从已格式化的路由路径或请求路径中计算前两段静态前缀分片键。
+/// 从已格式化的路由路径计算前两段静态前缀分片键。
 ///
-/// 当 `literal_request` 为 `true` 时将所有非空段视为字面量（请求匹配路径）；
-/// 为 `false` 时遇到参数 `{...}` 或 `*` 即终止静态前缀提取（路由模式路径）。
+/// 遇到参数 `{...}` 或通配符 `*` 即终止静态前缀提取。
 #[inline]
-pub(crate) fn shard_key_for_segments(path: &str, literal_request: bool) -> BucketShardKey {
+pub(crate) fn shard_key_for_segments(path: &str) -> BucketShardKey {
     let mut segs = non_empty_segments(path);
     let Some(s1) = segs.next() else {
         return BucketShardKey::Unprefixed;
     };
-    if !literal_request && !is_static_segment(s1) {
+    if !is_static_segment(s1) {
         return BucketShardKey::Unprefixed;
     }
     match segs.next() {
-        Some(s2) if literal_request || is_static_segment(s2) => {
+        Some(s2) if is_static_segment(s2) => {
             let h1 = fnv1a_first_segment(s1);
             let h2 = fnv1a_second_segment(h1, s2);
             BucketShardKey::Prefix2(shard_index(h2, SEG2_SHARDS))
@@ -193,7 +192,7 @@ pub(super) fn build_host_bucket<T>(path_to_routes: PathBuilderMap<T>) -> HostBuc
         let mut seg2_map: PathBuilderMap<T> = HashMap::new();
 
         for (path, routes) in path_to_routes {
-            match shard_key_for_segments(&path, false) {
+            match shard_key_for_segments(&path) {
                 BucketShardKey::Unprefixed => {
                     unprefixed_map.insert(path, routes);
                 }
@@ -230,7 +229,7 @@ pub(super) fn build_host_bucket<T>(path_to_routes: PathBuilderMap<T>) -> HostBuc
     let mut seg2_maps: HashMap<u16, PathBuilderMap<T>> = HashMap::new();
 
     for (path, routes) in path_to_routes {
-        match shard_key_for_segments(&path, false) {
+        match shard_key_for_segments(&path) {
             BucketShardKey::Unprefixed => {
                 unprefixed_map.insert(path, routes);
             }
