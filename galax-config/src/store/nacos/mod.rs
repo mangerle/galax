@@ -3,16 +3,17 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use nacos_sdk::api::config::{
-    ConfigChangeListener, ConfigResponse, ConfigService, ConfigServiceBuilder,
-};
-use nacos_sdk::api::error::Error as NacosError;
+use nacos_sdk::api::config::ConfigServiceBuilder;
 use nacos_sdk::api::props::ClientProps;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::parse_dynamic_config;
+
+mod client;
+
+use client::{NacosConfigClient, NacosConfigPushListener, NacosSdkClient};
 
 use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource, RevisionClock};
 use super::contracts::{
@@ -63,7 +64,7 @@ pub struct NacosConfigParams {
 /// [`StoreError::Conflict`]。Nacos 公开 SDK 不提供条件创建能力，因此 `data_id`
 /// 必须预先在 Nacos 中发布，缺失时读取返回 [`StoreError::NotFound`]。
 pub struct NacosConfigStore {
-    config_service: ConfigService,
+    client: Arc<dyn NacosConfigClient>,
     data_id: String,
     group: String,
     /// 写操作互斥锁,保证 read-modify-publish 原子性(进程内串行化)
@@ -120,13 +121,22 @@ impl NacosConfigStore {
             data_id,
             group
         );
-        Ok(Self {
-            config_service,
+        Ok(Self::with_client(
+            Arc::new(NacosSdkClient::new(config_service)),
+            data_id,
+            group,
+        ))
+    }
+
+    /// 使用自定义客户端实现构造配置仓库（供测试注入模拟客户端）。
+    fn with_client(client: Arc<dyn NacosConfigClient>, data_id: String, group: String) -> Self {
+        Self {
+            client,
             data_id,
             group,
             write_lock: Mutex::new(()),
             revision_clock: RevisionClock::new(),
-        })
+        }
     }
 
     /// 构造共享同一客户端、配置坐标与修订号时钟的 Nacos 推送监听源。
@@ -140,7 +150,7 @@ impl NacosConfigStore {
     /// 单写者约定避免并发写入。
     pub fn change_source(&self) -> NacosChangeSource {
         NacosChangeSource {
-            config_service: self.config_service.clone(),
+            client: self.client.clone(),
             data_id: self.data_id.clone(),
             group: self.group.clone(),
             revision_clock: self.revision_clock.clone(),
@@ -152,27 +162,21 @@ impl NacosConfigStore {
     /// 配置不存在时返回 [`StoreError::NotFound`]，明确要求调用方先在 Nacos 控制台发布
     /// `data_id`，与 SDK 不提供条件创建能力的约束保持一致。
     async fn fetch_content_with_md5(&self) -> ConfigStoreResult<(String, String)> {
+        let client = self.client.clone();
         let data_id = self.data_id.clone();
         let group = self.group.clone();
         let fetched = with_timeout(
             format!("Nacos get_config(data_id={data_id}, group={group})"),
             NACOS_OP_TIMEOUT,
-            async {
-                match self
-                    .config_service
-                    .get_config(data_id.clone(), group.clone())
+            async move {
+                client
+                    .get_config(&data_id, &group)
                     .await
-                {
-                    Ok(resp) => Ok(Some((resp.content().to_string(), resp.md5().to_string()))),
-                    Err(NacosError::ConfigNotFound(_)) => Ok(None),
-                    Err(error) => Err(anyhow::anyhow!(
-                        "从 Nacos 拉取配置失败(data_id={data_id}, group={group}): {error:?}"
-                    )),
-                }
+                    .map_err(anyhow::Error::msg)
             },
         )
         .await?;
-        let Some((content, md5)) = fetched else {
+        let Some(stored) = fetched else {
             return Err(StoreError::NotFound(format!(
                 "Nacos 配置不存在(data_id={}, group={}),请先在 Nacos 控制台发布该配置",
                 self.data_id, self.group
@@ -182,10 +186,10 @@ impl NacosConfigStore {
             "已从 Nacos 加载动态配置 [data_id={}, group={}, len={}, md5={}]",
             self.data_id,
             self.group,
-            content.len(),
-            md5
+            stored.content.len(),
+            stored.md5
         );
-        Ok((content, md5))
+        Ok((stored.content, stored.md5))
     }
 
     async fn load_config_inner(&self) -> ConfigStoreResult<VersionedConfig> {
@@ -223,6 +227,7 @@ impl NacosConfigStore {
         // 在发布前预留修订号：发布成功后的配置版本必然排在更早的观测事件之后。
         let revision = self.revision_clock.next_revision();
 
+        let client = self.client.clone();
         let data_id = self.data_id.clone();
         let group = self.group.clone();
         let publish_data_id = data_id.clone();
@@ -231,18 +236,12 @@ impl NacosConfigStore {
             format!("Nacos publish_config_cas(data_id={data_id}, group={group})"),
             NACOS_OP_TIMEOUT,
             async move {
-                self.config_service
-                    .publish_config_cas(
-                        data_id,
-                        group,
-                        new_content,
-                        Some("yaml".to_string()),
-                        cas_md5,
-                    )
+                client
+                    .publish_config_cas(&data_id, &group, new_content, cas_md5)
                     .await
                     .map_err(|error| {
                         anyhow::anyhow!(
-                            "发布配置到 Nacos 失败(data_id={publish_data_id}, group={publish_group}): {error:?}"
+                            "发布配置到 Nacos 失败(data_id={publish_data_id}, group={publish_group}): {error}"
                         )
                     })
             },
@@ -276,7 +275,7 @@ impl ConfigBackend for NacosConfigStore {
 
 /// Nacos 配置中心推送监听源。
 pub struct NacosChangeSource {
-    config_service: ConfigService,
+    client: Arc<dyn NacosConfigClient>,
     data_id: String,
     group: String,
     revision_clock: RevisionClock,
@@ -292,13 +291,13 @@ impl ConfigChangeSource for NacosChangeSource {
             wake: Arc::new(tokio::sync::Notify::new()),
             revision_clock: self.revision_clock.clone(),
         });
+        let pending = listener.pending.clone();
+        let wake = listener.wake.clone();
+        let push_listener: Arc<dyn NacosConfigPushListener> = listener;
         tokio::time::timeout(
             NACOS_OP_TIMEOUT,
-            self.config_service.add_listener(
-                self.data_id.clone(),
-                self.group.clone(),
-                listener.clone(),
-            ),
+            self.client
+                .add_listener(&self.data_id, &self.group, push_listener),
         )
         .await
         .map_err(|_| {
@@ -309,18 +308,13 @@ impl ConfigChangeSource for NacosChangeSource {
         })?
         .map_err(|error| {
             StoreError::Backend(format!(
-                "注册 Nacos 配置监听失败(data_id={}, group={}): {:?}",
-                self.data_id, self.group, error
+                "注册 Nacos 配置监听失败(data_id={}, group={}): {error}",
+                self.data_id, self.group
             ))
         })?;
 
         let shutdown = CancellationToken::new();
-        let task = spawn_nacos_consumer(
-            listener.pending.clone(),
-            listener.wake.clone(),
-            emitter,
-            shutdown.clone(),
-        );
+        let task = spawn_nacos_consumer(pending, wake, emitter, shutdown.clone());
         log::info!(
             "Nacos 动态配置监听已启动 [data_id={}, group={}]",
             self.data_id,
@@ -379,8 +373,8 @@ fn spawn_nacos_consumer(
 
 /// Nacos 配置变更监听器。
 ///
-/// SDK 在长连接收到变更时回调 [`ConfigChangeListener::notify`](同步上下文)：
-/// 回调运行在 SDK 同步线程，仅覆盖合并邮箱并唤醒消费任务，不做任何解析。
+/// 客户端适配器在 SDK 同步回调线程调用 [`NacosConfigPushListener::on_push`]：
+/// 仅覆盖合并邮箱并唤醒消费任务，不做任何解析。
 struct NacosConfigListener {
     /// 合并邮箱：未消费的最新推送（整份配置语义，最新内容即最终状态）。
     pending: Arc<parking_lot::Mutex<Option<PendingConfigPush>>>,
@@ -396,16 +390,10 @@ struct PendingConfigPush {
     revision: ConfigRevision,
 }
 
-impl ConfigChangeListener for NacosConfigListener {
-    fn notify(&self, config_resp: ConfigResponse) {
-        log::info!(
-            "收到 Nacos 配置变更推送 [data_id={}, group={}, md5={}]",
-            config_resp.data_id(),
-            config_resp.group(),
-            config_resp.md5()
-        );
+impl NacosConfigPushListener for NacosConfigListener {
+    fn on_push(&self, content: String, _md5: String) {
         let pending_push = PendingConfigPush {
-            content: config_resp.content().to_string(),
+            content,
             revision: self.revision_clock.next_revision(),
         };
         *self.pending.lock() = Some(pending_push);
@@ -414,194 +402,4 @@ impl ConfigChangeListener for NacosConfigListener {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-    use crate::parse_dynamic_config;
-    use crate::store::contracts::ConfigChange;
-    use galax_model::{DynamicConfig, Predicates, RouteDefinition, RuntimeConfig};
-
-    const VALID_DYNAMIC_YAML: &str = "routes: []\nglobal_plugins: []\nservices: {}\n";
-
-    #[tokio::test]
-    async fn consumer_deduplicates_updates_and_stops_gracefully() {
-        let emitter = ChangeEmitter::new();
-        let mut rx = emitter.subscribe();
-        let pending = Arc::new(parking_lot::Mutex::new(None));
-        let wake = Arc::new(tokio::sync::Notify::new());
-        let shutdown = CancellationToken::new();
-        let task = spawn_nacos_consumer(
-            pending.clone(),
-            wake.clone(),
-            emitter.clone(),
-            shutdown.clone(),
-        );
-
-        *pending.lock() = Some(PendingConfigPush {
-            content: VALID_DYNAMIC_YAML.to_string(),
-            revision: 1,
-        });
-        wake.notify_one();
-        let change = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("首次推送应触发广播")
-            .expect("广播通道应保持打开");
-        match change {
-            ConfigChange::Snapshot { revision, .. } => assert_eq!(revision, 1),
-            ConfigChange::Invalidated => panic!("Nacos 推送不应广播失效事件"),
-        }
-
-        *pending.lock() = Some(PendingConfigPush {
-            content: VALID_DYNAMIC_YAML.to_string(),
-            revision: 2,
-        });
-        wake.notify_one();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), rx.recv())
-                .await
-                .is_err(),
-            "相同推送内容应被指纹去重"
-        );
-
-        let invalid = "routes: \"not-a-list\"\n".to_string();
-        *pending.lock() = Some(PendingConfigPush {
-            content: invalid.clone(),
-            revision: 3,
-        });
-        wake.notify_one();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !emitter.is_content_known(&invalid) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("非法推送应被记录为已观测内容，避免重复解析");
-        assert!(rx.try_recv().is_err(), "非法推送不得广播事件");
-
-        shutdown.cancel();
-        tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .expect("消费任务应响应停机信号退出")
-            .expect("消费任务不应 panic");
-    }
-
-    #[test]
-    fn listener_merges_latest_push_and_assigns_monotonic_revision() {
-        let listener = NacosConfigListener {
-            pending: Arc::new(parking_lot::Mutex::new(None)),
-            wake: Arc::new(tokio::sync::Notify::new()),
-            revision_clock: RevisionClock::new(),
-        };
-        let response = |content: &str| {
-            ConfigResponse::new(
-                "data-id".to_string(),
-                "DEFAULT_GROUP".to_string(),
-                "public".to_string(),
-                content.to_string(),
-                "yaml".to_string(),
-                "md5".to_string(),
-            )
-        };
-        ConfigChangeListener::notify(&listener, response("first"));
-        assert_eq!(
-            listener
-                .pending
-                .lock()
-                .as_ref()
-                .expect("首次推送应写入邮箱")
-                .revision,
-            1
-        );
-        ConfigChangeListener::notify(&listener, response("second"));
-        let pending = listener.pending.lock();
-        let pending = pending.as_ref().expect("第二次推送应写入邮箱");
-        assert_eq!(pending.content, "second");
-        assert_eq!(
-            pending.revision, 2,
-            "推送合并邮箱应保留最新内容与更大修订号"
-        );
-    }
-
-    /// 纯单元测试(不连网):模拟 modify_all 的序列化路径
-    /// (闭包修改 → validate → yaml_serde::to_string → parse_dynamic_config),
-    /// 与 file.rs 的序列化路径对齐,验证序列化产物能被无损还原。
-    #[test]
-    fn test_modify_all_serialize_roundtrip() {
-        let mut config = DynamicConfig::from_runtime(RuntimeConfig {
-            routes: vec![RouteDefinition::new("user-api", "lb://user-service")],
-            ..Default::default()
-        });
-        // 模拟 modify_all 的修改闭包
-        config
-            .routes
-            .push(RouteDefinition::new("order-api", "lb://order-service"));
-        config.validate().expect("修改后配置应通过语义校验");
-
-        let content = yaml_serde::to_string(&config).expect("序列化配置内容为 YAML 应成功");
-        let restored = parse_dynamic_config(&content).expect("解析回读应成功");
-        // DynamicConfig 未实现 PartialEq,用 Debug 全量对比(BTreeMap 按键序迭代,
-        // 输出确定):任何字段的序列化/反序列化偏差都会在此暴露
-        assert_eq!(
-            format!("{restored:?}"),
-            format!("{config:?}"),
-            "序列化往返必须无损还原"
-        );
-    }
-
-    /// 直接构造 DynamicConfig → 序列化 → 解析的纯单元测试(不连网)。
-    #[test]
-    fn test_construct_serialize_parse_roundtrip() {
-        let config = DynamicConfig::from_runtime(RuntimeConfig {
-            routes: vec![RouteDefinition {
-                id: "user-api".to_string(),
-                uri: "lb://user-service".to_string(),
-                order: 0,
-                predicates: Predicates {
-                    path: Some(vec!["/user/**".to_string()]),
-                    host: Some(vec!["api.example.com".to_string()]),
-                    ..Default::default()
-                },
-                plugins: vec![],
-                strip_prefix: None,
-                strip_index: None,
-                timeout: None,
-            }],
-            ..Default::default()
-        });
-        let yaml = yaml_serde::to_string(&config).expect("序列化应成功");
-        let restored = parse_dynamic_config(&yaml).expect("解析应成功");
-        // 同上:DynamicConfig 未实现 PartialEq,用 Debug 全量对比
-        assert_eq!(
-            format!("{restored:?}"),
-            format!("{config:?}"),
-            "构造 → 序列化 → 解析 往返必须无损"
-        );
-    }
-
-    #[test]
-    fn test_parse_dynamic_config_valid() {
-        let content = r#"
-routes:
-  - id: user-api
-    uri: "lb://user-service"
-    predicates:
-      path:
-        - "/user/**"
-global_plugins: []
-services: {}
-"#;
-        let cfg = parse_dynamic_config(content).expect("合法 YAML 应解析成功");
-        assert_eq!(cfg.routes.len(), 1);
-        assert_eq!(cfg.routes[0].id, "user-api");
-    }
-
-    #[test]
-    fn test_parse_dynamic_config_rejects_invalid() {
-        let content = "routes: \"not-a-list\"\n";
-        assert!(
-            parse_dynamic_config(content).is_err(),
-            "非法 YAML 应解析失败"
-        );
-    }
-}
+mod tests;
