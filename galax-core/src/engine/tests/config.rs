@@ -342,42 +342,6 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
     assert!(!state.route_registry.entries().contains_key("stale-route"));
 }
 
-#[tokio::test]
-async fn test_admin_only_change_advances_applied_local_revision_without_route_rebuild() {
-    let lb = Arc::new(LoadBalancerRegistry::default());
-    let mut config = RuntimeConfig::default();
-    config.routes.push(RouteDefinition {
-        id: "r1".to_string(),
-        uri: "http://127.0.0.1:8080".to_string(),
-        order: 0,
-        predicates: Predicates {
-            path: Some(vec!["/r1/**".to_string()]),
-            ..Default::default()
-        },
-        plugins: vec![],
-        strip_prefix: None,
-        strip_index: None,
-        timeout: None,
-    });
-    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
-    gw.apply_dynamic(Arc::new(config.clone()), 10)
-        .await
-        .expect("初始配置应应用成功");
-    let routes_before = gw.engine.state.load_full().route_registry.route_count();
-
-    gw.apply_config_events(
-        Arc::new(config),
-        ChangeMask::USERS,
-        &DiscoveryDiff::default(),
-        11,
-    )
-    .await;
-
-    let state = gw.engine.state.load_full();
-    assert_eq!(state.applied_local_revision, 11);
-    assert_eq!(state.route_registry.route_count(), routes_before);
-}
-
 #[test]
 fn gateway_rejects_preinjected_discovery_client() {
     use galax_discovery::{DiscoveryClient, StaticDiscoveryClient};

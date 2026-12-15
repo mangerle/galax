@@ -109,10 +109,17 @@ observability:
 console:
   enabled: true              # 是否启用控制台页面与API服务
   port: 9001                 # 控制台监听端口
+  # 是否以独立控制台进程运行（`galax console -c gateway.yaml`，不启动数据面代理监听）
+  standalone: false
   # JWT 签名密钥(必填):base64 编码,解码后须 ≥32 字节。多节点部署各节点须配同一值。
   # 请自行生成随机密钥,如 `openssl rand -base64 32`,将输出填入下方。
   # 留空或非法将导致网关启动失败。首次启动前请务必配置。
   jwt_secret: "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY="
+  # 管理端独立数据库（与下方 dynamic_config 配置中心数据库完全分离，建议独立 schema + 独立账号）
+  # 表结构需先执行 docs/sql/console.sql 初始化。
+  database:
+    url: "mysql://galax_console:change_me@127.0.0.1:3306/galax_console"
+    # tls_sni_servername: "mysql.internal"
 # 动态配置源规格:支持本地文件(File)、MySQL 数据库(Mysql)、Nacos 配置中心(Nacos)与 etcd v3(Etcd)。
 dynamic_config:
   # MySQL 数据库配置源:表结构需先执行 docs/sql/mysql.sql 初始化。
@@ -135,3 +142,14 @@ dynamic_config:
   # key: "/galax/dynamic-config"
   # username: "root"        # 可选,与 password 必须成对配置
   # password: "password"
+
+# 节点身份与独立控制台协同配置。
+node:
+  # 节点唯一标识，留空默认「主机名-业务端口」
+  # id: "gateway-1"
+  # 节点只读运行态接口外部可达地址（独立控制台远程查询节点时使用）
+  # api_url: "http://127.0.0.1:9000"
+  # 独立控制台地址：配置后本节点周期性向该控制台上报注册心跳（仅数据面节点需要）
+  # console_url: "http://127.0.0.1:9001"
+  # 节点内部接口与心跳共享令牌；独立部署控制台或配置 console_url 时必填
+  # token: "shared-node-token"

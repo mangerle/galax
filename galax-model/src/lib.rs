@@ -33,12 +33,11 @@ pub fn atomic_saturating_dec(atom: &AtomicUsize, order: Ordering) -> usize {
 }
 
 pub use config::{
-    AdminConfig, CertificateConfig, ConfigValidationError, ConfigValidationResult,
+    CertificateConfig, ConfigValidationError, ConfigValidationResult,
     DEFAULT_MCP_RESPONSE_BUFFER_LIMIT, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig,
-    McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig, UserDefinition, UserRole,
-    is_valid_username, validate_certificate_entity, validate_discovery_source_entity,
-    validate_discovery_sources, validate_domain_entity, validate_mcp_entity, validate_route_entity,
-    validate_service_entity, validate_services,
+    McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig, validate_certificate_entity,
+    validate_discovery_source_entity, validate_discovery_sources, validate_domain_entity,
+    validate_mcp_entity, validate_route_entity, validate_service_entity, validate_services,
 };
 pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
 pub use mcp::{

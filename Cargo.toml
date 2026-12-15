@@ -25,7 +25,7 @@ repository = "https://github.com/mangerle/galax"
 pingora = { version = "0.9", features = ["proxy", "openssl"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 openssl = "0.10"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util", "signal"] }
 serde = { version = "1", features = ["derive", "rc"] }
 yaml_serde = "0.10"
 async-trait = "0.1"

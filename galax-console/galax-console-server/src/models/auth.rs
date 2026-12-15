@@ -1,5 +1,38 @@
-use galax_model::{UserDefinition, UserRole};
 use serde::{Deserialize, Serialize};
+use std::fmt::{Debug, Formatter, Result as FmtResult};
+
+/// 管理端用户角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserRole {
+    /// 管理员：可管理用户、审计与全部业务配置
+    Admin,
+    /// 普通用户：仅可操作业务配置
+    User,
+}
+
+/// 管理端用户记录（由独立管理端数据库持久化）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDefinition {
+    pub username: String,
+    pub role: UserRole,
+    pub password_hash: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 手写 Debug：password_hash 始终脱敏，避免凭据哈希进入日志。
+impl Debug for UserDefinition {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("UserDefinition")
+            .field("username", &self.username)
+            .field("role", &self.role)
+            .field("password_hash", &"******")
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
 
 /// 登录请求,与前端登录表单字段对齐。
 #[derive(Debug, Clone, Deserialize)]

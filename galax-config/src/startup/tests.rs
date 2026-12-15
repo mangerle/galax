@@ -23,8 +23,13 @@ fn cfg_with_port(port: u16) -> GatewayConfig {
             jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_string()
                 .into(),
+            database: Some(AdminDatabaseConfig {
+                url: "mysql://console:pass@127.0.0.1:3306/galax_console".to_string(),
+                tls_sni_servername: None,
+            }),
             ..Default::default()
         },
+        node: NodeConfig::default(),
     }
 }
 
@@ -340,6 +345,38 @@ fn test_validate_rejects_short_jwt_secret() {
 }
 
 #[test]
+fn test_validate_requires_console_database_when_enabled() {
+    let mut cfg = cfg_with_port(8000);
+    cfg.console.enabled = true;
+    cfg.console.port = 39005;
+    cfg.console.database = None;
+    let err = cfg
+        .validate()
+        .expect_err("启用控制台缺少管理端数据库应拒绝");
+    assert!(format!("{err:?}").contains("console.database"));
+}
+
+#[test]
+fn test_validate_standalone_console_requires_node_token_and_allows_no_listener() {
+    let mut cfg = cfg_with_port(8000);
+    cfg.http.enabled = false;
+    cfg.console.enabled = true;
+    cfg.console.standalone = true;
+    cfg.console.port = 39006;
+    let err = cfg
+        .validate()
+        .expect_err("独立控制台缺少 node.token 应拒绝");
+    assert!(format!("{err:?}").contains("node.token"));
+
+    cfg.node.token = "shared-node-token".to_string().into();
+    assert!(
+        cfg.validate().is_ok(),
+        "配置 node.token 后独立控制台可无业务监听端口: {:?}",
+        cfg.validate()
+    );
+}
+
+#[test]
 fn test_validate_rejects_empty_nacos_discovery_server_addr() {
     let mut cfg = cfg_with_port(8000);
     cfg.discovery = vec![DiscoveryConfig::Nacos {
@@ -408,4 +445,29 @@ fn test_admin_console_config_debug_redacts_jwt_secret() {
 
     let warnings = cfg.collect_security_warnings();
     assert_eq!(warnings.len(), 1, "使用默认密钥时应收集到 1 条安全告警");
+}
+
+#[test]
+fn test_admin_database_debug_masks_password() {
+    let db = AdminDatabaseConfig {
+        url: "mysql://console:s3cr3t@127.0.0.1:3306/galax_console".to_string(),
+        tls_sni_servername: None,
+    };
+    let debug = format!("{db:?}");
+    assert!(!debug.contains("s3cr3t") && debug.contains("******"));
+}
+
+#[test]
+fn test_node_console_url_requires_observability() {
+    let mut cfg = cfg_with_port(8000);
+    cfg.node.console_url = Some("http://127.0.0.1:9001".to_string());
+    cfg.node.token = "node-token".to_string().into();
+    cfg.observability.enabled = false;
+    let err = cfg
+        .validate()
+        .expect_err("缺少 observability 应拒绝心跳节点配置");
+    assert!(format!("{err:?}").contains("observability"));
+    cfg.observability.enabled = true;
+    cfg.observability.port = 39010;
+    assert!(cfg.validate().is_ok());
 }

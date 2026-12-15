@@ -17,9 +17,10 @@ pub mod store;
 pub use dynamic::parse_dynamic_config;
 
 pub use startup::{
-    AccessLogConfig, AccessLogFormat, AccessLogQueryPolicy, AdminConsoleConfig, AnsiMode,
-    ConsoleConfig, ConsoleTarget, DynamicConfigSpec, FileLogConfig, GatewayConfig, HttpConfig,
-    LogConfig, LogFormat, LogRotation, ObservabilityConfig, TimestampConfig, TlsConfig,
+    AccessLogConfig, AccessLogFormat, AccessLogQueryPolicy, AdminConsoleConfig,
+    AdminDatabaseConfig, AnsiMode, ConsoleConfig, ConsoleTarget, DynamicConfigSpec, FileLogConfig,
+    GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation, NodeConfig, ObservabilityConfig,
+    TimestampConfig, TlsConfig,
 };
 pub use store::EtcdConfigStore;
 pub use store::FileConfigStore;

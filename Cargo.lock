@@ -1589,12 +1589,16 @@ dependencies = [
  "mimalloc",
  "pingora",
  "prometheus",
+ "reqwest 0.13.5",
+ "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-log",
  "tracing-subscriber",
+ "url",
  "yaml_serde",
 ]
 
@@ -1654,11 +1658,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "sysinfo",
  "tempfile",
  "tokio",
  "tokio-util",
  "tower-http 0.7.1",
+ "url",
  "yaml_serde",
 ]
 

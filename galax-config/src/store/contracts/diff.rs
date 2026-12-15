@@ -65,10 +65,6 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> (ChangeMask, D
     if prev.certificates != new.certificates || prev.domains != new.domains {
         mask |= ChangeMask::TLS;
     }
-    if prev.admin().users != new.admin().users {
-        mask |= ChangeMask::USERS;
-    }
-
     if prev.discovery_sources != new.discovery_sources {
         mask |= ChangeMask::DISCOVERY;
         let has_empty_id = prev

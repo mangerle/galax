@@ -230,7 +230,7 @@ impl Gateway {
             );
             return None;
         }
-        let effective_before = (mask | pending).without(ChangeMask::USERS);
+        let effective_before = mask | pending;
         let prefetch_mcp = should_prefetch_mcp(&config, effective_before);
         let prefetched = if prefetch_mcp {
             galax_mcp::openapi::prefetch_openapi(&config).await
@@ -248,7 +248,7 @@ impl Gateway {
             return None;
         }
         let pending = *self.control.pending_dirty_mask.lock();
-        let effective_mask = (mask | pending).without(ChangeMask::USERS);
+        let effective_mask = mask | pending;
         if effective_mask.is_empty() {
             let _guard = self.control.state_mutex.lock().await;
             self.advance_applied_local_revision(local_revision, self.applied_local_revision());
@@ -295,7 +295,7 @@ impl Gateway {
             );
             return None;
         }
-        let effective_mask_now = (ctx.mask | pending_dirty).without(ChangeMask::USERS);
+        let effective_mask_now = ctx.mask | pending_dirty;
         if effective_mask_now != ctx.effective_mask
             || !Arc::ptr_eq(&self.engine.state.load_full(), &ctx.prev)
         {

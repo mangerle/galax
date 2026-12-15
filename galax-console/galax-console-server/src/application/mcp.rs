@@ -1,42 +1,40 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde::Serialize;
-
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
-use galax_core::Gateway;
 use galax_model::{McpServiceConfig, validate_mcp_entity};
 
 use super::{load_config_snapshot, vec_store};
-
-/// MCP 服务展示数据（通过 `#[serde(flatten)]` 复用领域模型字段，消除重复定义）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct McpServiceSummary {
-    #[serde(flatten)]
-    pub(crate) config: McpServiceConfig,
-    /// 网关数据面实际挂载的权威接入路径（优先使用 `base_path`，否则 `{mcp.path_prefix}/{id}`）。
-    pub(crate) endpoint_path: String,
-    pub(crate) tool_count: usize,
-    pub(crate) healthy: bool,
-    pub(crate) error_msg: Option<String>,
-}
+use crate::models::McpServiceSummary;
+use crate::runtime::{NodeSelector, RuntimeView};
 
 /// MCP 服务配置应用服务。
 #[derive(Clone)]
 pub(crate) struct McpApplication {
-    runtime: Arc<Gateway>,
+    runtime_view: Arc<dyn RuntimeView>,
     store: Arc<dyn ConfigStore>,
 }
 
 impl McpApplication {
-    pub(crate) fn new(runtime: Arc<Gateway>, store: Arc<dyn ConfigStore>) -> Self {
-        Self { runtime, store }
+    pub(crate) fn new(runtime_view: Arc<dyn RuntimeView>, store: Arc<dyn ConfigStore>) -> Self {
+        Self {
+            runtime_view,
+            store,
+        }
     }
 
-    pub(crate) async fn list(&self) -> anyhow::Result<Vec<McpServiceSummary>> {
+    pub(crate) async fn list(
+        &self,
+        selector: &NodeSelector,
+    ) -> anyhow::Result<Vec<McpServiceSummary>> {
         let config = load_config_snapshot(&self.store).await?;
-        let mcp = self.runtime.mcp_snapshot();
-        let runtime_services = mcp.registry().services_map();
+        let runtime_services: HashMap<String, crate::models::McpRuntimeStatus> = self
+            .runtime_view
+            .mcp_runtime_statuses(selector)
+            .await?
+            .into_iter()
+            .map(|status| (status.service_id.clone(), status))
+            .collect();
         let prefix = config.mcp.path_prefix.trim_end_matches('/');
         Ok(config
             .mcp_services
@@ -48,7 +46,7 @@ impl McpApplication {
                     .unwrap_or_else(|| format!("{prefix}/{}", service.id));
                 let (tool_count, healthy, error_msg) =
                     if let Some(runtime) = runtime_services.get(&service.id) {
-                        (runtime.tools_count(), runtime.enabled, None)
+                        (runtime.tool_count, runtime.enabled, None)
                     } else if !service.enabled {
                         (0, false, Some("服务已禁用".to_string()))
                     } else {
@@ -128,14 +126,13 @@ impl McpApplication {
         Ok(())
     }
 
-    /// 直接复用 `McpServiceRuntime` 预序列化工具 JSON 切片，避免查询工具明细时深拷贝整棵 Schema 树。
-    pub(crate) fn tools(&self, service_id: &str) -> Arc<[Box<serde_json::value::RawValue>]> {
-        let mcp = self.runtime.mcp_snapshot();
-        mcp.registry()
-            .services_map()
-            .get(service_id)
-            .map(|runtime| Arc::clone(runtime.tool_raw_values()))
-            .unwrap_or_else(|| Arc::from([]))
+    /// 获取 MCP 服务运行时已加载的工具 JSON 明细。
+    pub(crate) async fn tools(
+        &self,
+        selector: &NodeSelector,
+        service_id: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.runtime_view.mcp_tools(selector, service_id).await
     }
 }
 

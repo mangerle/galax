@@ -5,7 +5,8 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::application::{ServiceNameItem, ServiceSummary};
+use crate::models::{ServiceNameItem, ServiceSummary};
+use crate::runtime::NodeSelector;
 use crate::service::AppState;
 use galax_model::ServiceConfig;
 
@@ -15,15 +16,23 @@ pub struct ServiceListQuery {
     pub keyword: Option<String>,
     #[serde(default)]
     pub force_refresh: bool,
+    pub node_id: Option<String>,
+}
+
+impl ServiceListQuery {
+    fn selector(&self) -> NodeSelector {
+        NodeSelector::parse(self.node_id.as_deref())
+    }
 }
 
 /// 获取轻量服务名称列表（不探测实例详情）。
 pub async fn get_service_names(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<NodeSelectionQuery>,
 ) -> ApiResult<Vec<ServiceNameItem>> {
     let names = state
         .service_app()
-        .list_names()
+        .list_names(&query.selector())
         .await
         .map_err(|error| ApiError::internal("查询服务名称列表失败", error))?;
     ok_json(names)
@@ -36,7 +45,11 @@ pub async fn get_services(
 ) -> ApiResult<Vec<ServiceSummary>> {
     let services = state
         .service_app()
-        .list(query.keyword.as_deref(), query.force_refresh)
+        .list(
+            &query.selector(),
+            query.keyword.as_deref(),
+            query.force_refresh,
+        )
         .await
         .map_err(|error| ApiError::internal("查询服务列表失败", error))?;
     ok_json(services)

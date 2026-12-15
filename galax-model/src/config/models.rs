@@ -5,7 +5,6 @@ use crate::route::RouteDefinition;
 use crate::service::ServiceConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -48,46 +47,6 @@ pub struct DomainConfig {
     pub https_mode: HttpsMode,
 }
 
-/// 用户角色
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UserRole {
-    /// 管理员:可管理用户 + 全部业务配置
-    Admin,
-    /// 普通用户:仅业务配置,不能 CRUD 用户
-    User,
-}
-
-/// 控制台用户定义
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct UserDefinition {
-    /// 用户名(唯一键,匹配 ^[a-zA-Z0-9_-]{3,32}$)
-    pub username: String,
-    /// 角色
-    pub role: UserRole,
-    /// argon2id PHC 编码字符串(含 per-user salt + 代价参数)。
-    /// 示例:$argon2id$v=19$m=19456,t=2,p=1$<base64-salt>$<base64-hash>
-    pub password_hash: String,
-    /// 创建时间(Unix 秒)
-    pub created_at: i64,
-    /// 最后修改密码时间(Unix 秒)
-    pub updated_at: i64,
-}
-
-/// 手写 Debug:password_hash 输出 `******`,避免哈希值进日志(最小披露原则)。
-impl Debug for UserDefinition {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        f.debug_struct("UserDefinition")
-            .field("username", &self.username)
-            .field("role", &self.role)
-            .field("password_hash", &"******")
-            .field("created_at", &self.created_at)
-            .field("updated_at", &self.updated_at)
-            .finish()
-    }
-}
-
 /// 数据面运行时配置。
 ///
 /// 该类型只包含代理请求热路径可以观察到的配置。管理面用户、控制台状态不得进入
@@ -121,47 +80,23 @@ pub struct RuntimeConfig {
     pub discovery_sources: Vec<DiscoveryConfig>,
 }
 
-/// 管理面配置。
-///
-/// 当前仅有控制台用户；后续控制台专属配置继续收敛到该类型，避免与运行时配置
-/// 共享变更、校验和快照生命周期。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AdminConfig {
-    /// 控制台用户列表(随动态配置热更新)。
-    /// 为空表示未初始化,控制台进入首次引导流程(见 docs/console_auth_design.md)。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub users: Vec<UserDefinition>,
-}
-
 /// 动态配置文档聚合。
 ///
-/// 数据面与管理面共享同一个持久化文档和版本，但通过内部 `Arc` 分别持有两个配置
-/// 域。MCP、路由构建等数据面消费者只能取得 [`RuntimeConfig`] 快照；控制台只能通过
-/// [`DynamicConfig::admin`] / [`DynamicConfig::admin_mut`] 修改管理面状态。
-///
-/// `serde(flatten)` 保持现有 YAML/JSON 的扁平字段格式，因此无需迁移已有配置仓库。
+/// 动态配置仓库只承载网关运行时配置；管理端用户、审计、限流与节点注册等数据
+/// 由独立的管理端数据库持久化，不再进入本快照。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DynamicConfig {
     #[serde(flatten)]
     runtime: Arc<RuntimeConfig>,
-    #[serde(flatten)]
-    admin: Arc<AdminConfig>,
 }
 
 impl DynamicConfig {
-    /// 使用两个配置域构造聚合配置。
-    pub fn new(runtime: RuntimeConfig, admin: AdminConfig) -> Self {
+    /// 使用运行时配置构造动态配置快照。
+    pub fn from_runtime(runtime: RuntimeConfig) -> Self {
         Self {
             runtime: Arc::new(runtime),
-            admin: Arc::new(admin),
         }
-    }
-
-    /// 使用运行时配置构造聚合配置，管理面配置为空。
-    pub fn from_runtime(runtime: RuntimeConfig) -> Self {
-        Self::new(runtime, AdminConfig::default())
     }
 
     /// 读取数据面运行时配置。
@@ -177,16 +112,6 @@ impl DynamicConfig {
     /// 以写时复制方式获取可变的运行时配置。
     pub fn runtime_mut(&mut self) -> &mut RuntimeConfig {
         Arc::make_mut(&mut self.runtime)
-    }
-
-    /// 读取管理面配置。
-    pub fn admin(&self) -> &AdminConfig {
-        &self.admin
-    }
-
-    /// 以写时复制方式获取可变的管理面配置。
-    pub fn admin_mut(&mut self) -> &mut AdminConfig {
-        Arc::make_mut(&mut self.admin)
     }
 }
 

@@ -1,6 +1,6 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemMetrics {
     pub active_requests: i64,
@@ -20,7 +20,7 @@ pub struct SystemMetrics {
     pub max_fds: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestMetric {
     pub route: String,
@@ -29,7 +29,7 @@ pub struct RequestMetric {
     pub value: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamErrorMetric {
     pub route: String,
@@ -37,7 +37,7 @@ pub struct UpstreamErrorMetric {
     pub value: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginShortCircuitMetric {
     pub route: String,
@@ -46,7 +46,7 @@ pub struct PluginShortCircuitMetric {
     pub value: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestDurationMetric {
     pub route: String,

@@ -1,36 +1,47 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::admin::{AdminStore, MysqlAdminStore, NodeHeartbeat};
 use crate::application::{
     CertificateApplication, DiscoveryApplication, DomainApplication, McpApplication,
     PluginApplication, RouteApplication, ServiceApplication, UserApplication,
 };
-use crate::handlers::common::LoginRateLimiter;
 use crate::models::SystemMetrics;
-use galax_config::{ConfigStore, ConfigStoreHandle};
+use crate::runtime::{LocalRuntimeView, RuntimeView};
+use galax_config::{AdminDatabaseConfig, ConfigStore, ConfigStoreHandle};
 use galax_core::Gateway;
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
+use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::router::build_app_router;
-
 mod metrics;
 mod process_metrics;
+mod server;
 mod system_info;
 
 pub(crate) use metrics::ConsoleMetrics;
-use process_metrics::register_process_collector;
+pub(crate) use process_metrics::register_process_collector;
+pub use server::{StandaloneConsoleConfig, run_standalone_console};
 pub use system_info::{PortInfo, SystemInfo};
+
+/// 控制台运行模式（用于前端判断是否展示跨节点选择器）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ConsoleMode {
+    /// 嵌入网关进程内，仅能查询本节点运行态
+    Embedded,
+    /// 独立控制台进程，可查询节点注册表中的多个节点并聚合
+    Standalone,
+}
 
 /// 控制台全局状态
 pub struct AppState {
     pub config_store: Arc<dyn ConfigStore>,
+    pub(crate) admin_store: Arc<dyn AdminStore>,
+    pub(crate) runtime_view: Arc<dyn RuntimeView>,
+    /// 控制台本地静态配置快照（用于节点系统信息不可用时的兜底展示）
     pub system_info: Arc<SystemInfo>,
-    /// 网关运行时只读查询模型
-    pub runtime: Arc<Gateway>,
     /// 控制台实例级指标集合
     pub(crate) metrics: Arc<ConsoleMetrics>,
     /// 预构建的 JWT 签名密钥（启动期初始化校验，避免请求热路径重复构建）
@@ -39,12 +50,14 @@ pub struct AppState {
     pub(crate) jwt_decoding_key: DecodingKey,
     /// 预构建的 JWT 校验规则（锁定 HS256、强制 nbf 与 exp/sub，避免每次请求重复堆分配）
     pub(crate) jwt_validation: Validation,
-    /// 登录失败限流器(按用户名 + IP,防暴力破解)
-    pub(crate) login_limiter: LoginRateLimiter,
     /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
     pub(crate) setup_semaphore: Arc<Semaphore>,
-    /// 监控指标短时快照缓存(1 秒级 TTL，避免多客户端高频轮询放大 `/proc/self/fd` 采集开销)
+    /// 监控指标短时快照缓存(1 秒级 TTL，避免多客户端高频轮询放大重复采集开销)
     pub(crate) metrics_cache: Mutex<Option<(Instant, Arc<SystemMetrics>)>>,
+    /// 节点内部接口与心跳共享令牌
+    pub(crate) node_token: String,
+    /// 控制台运行模式
+    pub(crate) console_mode: ConsoleMode,
     service_app: ServiceApplication,
     discovery_app: DiscoveryApplication,
     mcp_app: McpApplication,
@@ -58,37 +71,43 @@ pub struct AppState {
 /// 构造 [`AppState`] 所需参数集合。
 pub(crate) struct AppStateInit {
     pub(crate) config_store: Arc<dyn ConfigStore>,
+    pub(crate) admin_store: Arc<dyn AdminStore>,
+    pub(crate) runtime_view: Arc<dyn RuntimeView>,
     pub(crate) system_info: Arc<SystemInfo>,
-    pub(crate) runtime: Arc<Gateway>,
     pub(crate) metrics: Arc<ConsoleMetrics>,
     pub(crate) jwt_encoding_key: EncodingKey,
     pub(crate) jwt_decoding_key: DecodingKey,
     pub(crate) jwt_validation: Validation,
+    pub(crate) node_token: String,
+    pub(crate) console_mode: ConsoleMode,
 }
 
 impl AppState {
     /// 启动期一次性初始化全局状态与全部应用服务实例，避免每个 HTTP 请求重复 clone Arc 构造句柄。
     pub(crate) fn new(init: AppStateInit) -> Self {
-        let service_app = ServiceApplication::new(init.runtime.clone(), init.config_store.clone());
+        let service_app =
+            ServiceApplication::new(init.runtime_view.clone(), init.config_store.clone());
         let discovery_app =
-            DiscoveryApplication::new(init.runtime.clone(), init.config_store.clone());
-        let mcp_app = McpApplication::new(init.runtime.clone(), init.config_store.clone());
+            DiscoveryApplication::new(init.runtime_view.clone(), init.config_store.clone());
+        let mcp_app = McpApplication::new(init.runtime_view.clone(), init.config_store.clone());
         let certificate_app = CertificateApplication::new(init.config_store.clone());
         let route_app = RouteApplication::new(init.config_store.clone());
         let domain_app = DomainApplication::new(init.config_store.clone());
         let plugin_app = PluginApplication::new(init.config_store.clone());
-        let user_app = UserApplication::new(init.config_store.clone());
+        let user_app = UserApplication::new(init.admin_store.clone());
         Self {
             config_store: init.config_store,
+            admin_store: init.admin_store,
+            runtime_view: init.runtime_view,
             system_info: init.system_info,
-            runtime: init.runtime,
             metrics: init.metrics,
             jwt_encoding_key: init.jwt_encoding_key,
             jwt_decoding_key: init.jwt_decoding_key,
             jwt_validation: init.jwt_validation,
-            login_limiter: LoginRateLimiter::new(),
             setup_semaphore: Arc::new(Semaphore::new(1)),
             metrics_cache: Mutex::new(None),
+            node_token: init.node_token,
+            console_mode: init.console_mode,
             service_app,
             discovery_app,
             mcp_app,
@@ -107,6 +126,10 @@ impl AppState {
         &self,
     ) -> anyhow::Result<Arc<galax_model::DynamicConfig>> {
         crate::application::load_config_snapshot(&self.config_store).await
+    }
+
+    pub(crate) fn runtime_view(&self) -> &Arc<dyn RuntimeView> {
+        &self.runtime_view
     }
 
     /// 借用服务视图应用层实例。
@@ -168,101 +191,6 @@ impl<T> ApiResponse<T> {
     }
 }
 
-struct ConsoleServerParams {
-    config_store: Arc<dyn ConfigStore>,
-    system_info: SystemInfo,
-    jwt_secret: String,
-    runtime: Arc<Gateway>,
-    tls_cert: Option<String>,
-    tls_key: Option<String>,
-    shutdown_token: CancellationToken,
-}
-
-async fn start_console_server(
-    params: ConsoleServerParams,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let ConsoleServerParams {
-        config_store,
-        system_info,
-        jwt_secret,
-        runtime,
-        tls_cert,
-        tls_key,
-        shutdown_token,
-    } = params;
-    register_process_collector();
-    let port = system_info.console_port;
-    log::info!("正在初始化控制台后台 API 并读取配置源...");
-
-    // jwt_secret 为 base64 编码,解码后用作 JWT HMAC 签名密钥字节。
-    // 合法性已在启动期 validate_console 校验,此处解码失败属防御性处理。
-    use base64::Engine;
-    let jwt_secret_bytes = base64::engine::general_purpose::STANDARD
-        .decode(jwt_secret.trim())
-        .map_err(|e| format!("console.jwt_secret base64 解码失败: {e}"))?;
-    let jwt_encoding_key = EncodingKey::from_secret(&jwt_secret_bytes)
-        .map_err(|e| format!("初始化控制台 JWT 签名密钥失败: {e}"))?;
-    let jwt_decoding_key = DecodingKey::from_secret(&jwt_secret_bytes)
-        .map_err(|e| format!("初始化控制台 JWT 验签密钥失败: {e}"))?;
-    let mut jwt_validation = Validation::new(Algorithm::HS256);
-    jwt_validation.validate_nbf = true;
-    jwt_validation.set_required_spec_claims(&["exp", "sub"]);
-    let metrics = Arc::new(
-        ConsoleMetrics::try_new().map_err(|error| format!("注册控制台指标失败: {error}"))?,
-    );
-
-    let state = Arc::new(AppState::new(AppStateInit {
-        config_store,
-        system_info: Arc::new(system_info),
-        runtime,
-        metrics,
-        jwt_encoding_key,
-        jwt_decoding_key,
-        jwt_validation,
-    }));
-
-    let app = build_app_router(state);
-
-    let addr = format!("0.0.0.0:{}", port);
-    // into_make_service_with_connect_info:登录限流按客户端 IP 维度计数需要真实源地址
-    let make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
-
-    // 可选 TLS:配置证书/私钥后以 HTTPS 监听(登录密码与会话 token 不再明文传输)
-    match (tls_cert, tls_key) {
-        (Some(cert), Some(key)) => {
-            let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
-                .await
-                .map_err(|e| format!("加载控制台 TLS 证书失败(cert={cert}): {e}"))?;
-            let socket_addr: SocketAddr = addr.parse()?;
-            let handle = axum_server::Handle::<SocketAddr>::new();
-            let handle_clone = handle.clone();
-            let token_clone = shutdown_token.clone();
-            let watch_task = tokio::spawn(async move {
-                token_clone.cancelled().await;
-                handle_clone.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
-            });
-            log::info!("控制台服务已成功启动，正在监听地址: https://{}", addr);
-            let res = axum_server::bind_rustls(socket_addr, tls_config)
-                .handle(handle)
-                .serve(make_svc)
-                .await;
-            watch_task.abort();
-            let _ = watch_task.await;
-            res?;
-        }
-        _ => {
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
-            log::info!("控制台服务已成功启动，正在监听地址: http://{}", addr);
-            axum::serve(listener, make_svc)
-                .with_graceful_shutdown(async move {
-                    shutdown_token.cancelled().await;
-                })
-                .await?;
-        }
-    }
-    Ok(())
-}
-
 // ==================== 6. 实现 Pingora 的 Service 生命周期接口 ====================
 
 pub struct ConsoleService {
@@ -270,6 +198,8 @@ pub struct ConsoleService {
     config_store_handle: ConfigStoreHandle,
     shutdown_token: CancellationToken,
     system_info: SystemInfo,
+    database: AdminDatabaseConfig,
+    node_token: String,
     jwt_secret: String,
     /// 可选 TLS 证书/私钥 PEM 路径:配置后控制台以 HTTPS 监听
     tls_cert: Option<String>,
@@ -278,12 +208,14 @@ pub struct ConsoleService {
     background_threads: usize,
 }
 
-/// 控制台服务构造参数。
+/// 嵌入式控制台服务构造参数。
 pub struct ConsoleServiceConfig {
     pub runtime: Arc<Gateway>,
     pub config_store_handle: ConfigStoreHandle,
     pub shutdown_token: CancellationToken,
     pub system_info: SystemInfo,
+    pub database: AdminDatabaseConfig,
+    pub node_token: String,
     pub jwt_secret: String,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
@@ -297,11 +229,51 @@ impl ConsoleService {
             config_store_handle: config.config_store_handle,
             shutdown_token: config.shutdown_token,
             system_info: config.system_info,
+            database: config.database,
+            node_token: config.node_token,
             jwt_secret: config.jwt_secret,
             tls_cert: config.tls_cert,
             tls_key: config.tls_key,
             background_threads: config.background_threads,
         }
+    }
+
+    async fn run_once(
+        &self,
+        store: Arc<dyn ConfigStore>,
+        shutdown_token: CancellationToken,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let admin_store: Arc<dyn AdminStore> =
+            Arc::new(MysqlAdminStore::new(&self.database).await?);
+        let metrics = Arc::new(ConsoleMetrics::try_new()?);
+        let system_info = Arc::new(self.system_info.clone());
+        let runtime_view: Arc<dyn RuntimeView> = Arc::new(
+            LocalRuntimeView::new(self.runtime.clone(), store.clone(), system_info.clone())
+                .with_console_metrics(metrics.clone()),
+        );
+        let local_node = NodeHeartbeat {
+            node_id: system_info.node_id.clone(),
+            name: system_info.node_id.clone(),
+            api_url: system_info.node_api_url.clone(),
+            version: system_info.version.clone(),
+            started_at: system_info.started_at_ms,
+            metadata: String::new(),
+        };
+        server::start_console_server(server::ConsoleServerParams {
+            config_store: store,
+            admin_store,
+            runtime_view,
+            system_info: (*system_info).clone(),
+            metrics,
+            jwt_secret: self.jwt_secret.clone(),
+            tls_cert: self.tls_cert.clone(),
+            tls_key: self.tls_key.clone(),
+            node_token: self.node_token.clone(),
+            console_mode: ConsoleMode::Embedded,
+            local_node: Some(local_node),
+            shutdown_token,
+        })
+        .await
     }
 }
 
@@ -347,22 +319,10 @@ impl pingora::services::Service for ConsoleService {
         });
 
         // 运行期异常退出后循环重启(带退避):控制台是管理面,一次 bind/serve
-        // 失败(如端口被占用后释放、serve 瞬时错误)就永久下线会让运维失去
-        // 全部管理入口,直至进程重启。启动失败的根源配置错误由前置校验拦截,
-        // 这里兜底的是运行期瞬态故障。
+        // 失败就永久下线会让运维失去全部管理入口,直至进程重启。
         let mut retry_delay = std::time::Duration::from_secs(1);
         loop {
-            match start_console_server(ConsoleServerParams {
-                config_store: store.clone(),
-                system_info: self.system_info.clone(),
-                jwt_secret: self.jwt_secret.clone(),
-                runtime: self.runtime.clone(),
-                tls_cert: self.tls_cert.clone(),
-                tls_key: self.tls_key.clone(),
-                shutdown_token: service_shutdown.clone(),
-            })
-            .await
-            {
+            match self.run_once(store.clone(), service_shutdown.clone()).await {
                 Ok(()) => {
                     log::info!("控制台服务正常退出");
                     break;

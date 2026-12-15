@@ -9,10 +9,7 @@ mod tests;
 use std::collections::HashSet;
 
 use super::error::ConfigValidationError;
-use super::models::{
-    AdminConfig, CertificateConfig, DomainConfig, DynamicConfig, RuntimeConfig, UserDefinition,
-    UserRole,
-};
+use super::models::{CertificateConfig, DomainConfig, DynamicConfig, RuntimeConfig};
 use crate::plugin::PluginDefinition;
 
 pub use discovery::{validate_discovery_source_entity, validate_discovery_sources};
@@ -50,16 +47,6 @@ impl RuntimeConfig {
     }
 }
 
-impl AdminConfig {
-    /// 校验管理面配置语义。
-    ///
-    /// # Errors
-    /// 当用户字段非法、用户名重复或缺少管理员时返回配置校验错误。
-    pub fn validate(&self) -> ConfigValidationResult<()> {
-        validate_users(&self.users)
-    }
-}
-
 impl DynamicConfig {
     /// 校验配置语义(实体级规则 + 跨实体规则),全量校验唯一入口。
     ///
@@ -68,9 +55,7 @@ impl DynamicConfig {
     /// # Errors
     /// 当任意实体级或跨实体规则校验失败时返回包装了 [`ConfigValidationError`] 的错误。
     pub fn validate(&self) -> ConfigValidationResult<()> {
-        self.runtime().validate()?;
-        self.admin().validate()?;
-        Ok(())
+        self.runtime().validate()
     }
 }
 
@@ -161,58 +146,6 @@ fn validate_domains(
                 d.host, cert_id
             )));
         }
-    }
-    Ok(())
-}
-
-/// 用户名格式校验:3-32 位,仅含 `a-zA-Z0-9_-`。
-pub fn is_valid_username(username: &str) -> bool {
-    let len = username.len();
-    if !(3..=32).contains(&len) {
-        return false;
-    }
-    username
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-/// argon2 PHC 格式轻量校验:以 `$argon2` 开头且至少含算法段与一段后续内容。
-pub(crate) fn is_valid_phc(phc: &str) -> bool {
-    phc.starts_with("$argon2") && phc.matches('$').count() >= 2
-}
-
-/// 跨实体用户校验:username 格式 + 唯一性 + 至少一个 admin + password_hash 非空。
-pub(crate) fn validate_users(users: &[UserDefinition]) -> ConfigValidationResult<()> {
-    let mut seen: HashSet<String> = HashSet::with_capacity(users.len());
-    let mut has_admin = false;
-    for u in users {
-        if !is_valid_username(&u.username) {
-            return Err(validation_err(format!(
-                "用户名 [{}] 非法:须为 3-32 位字母、数字、下划线或中划线",
-                u.username
-            )));
-        }
-        if u.password_hash.is_empty() {
-            return Err(validation_err(format!(
-                "用户 [{}] 的 password_hash 不能为空",
-                u.username
-            )));
-        }
-        if !is_valid_phc(&u.password_hash) {
-            return Err(validation_err(format!(
-                "用户 [{}] 的 password_hash 不是合法的 argon2 PHC 格式(应以 $argon2 开头)",
-                u.username
-            )));
-        }
-        if !seen.insert(u.username.to_ascii_lowercase()) {
-            return Err(validation_err(format!("用户名重复: {}", u.username)));
-        }
-        if u.role == UserRole::Admin {
-            has_admin = true;
-        }
-    }
-    if !users.is_empty() && !has_admin {
-        return Err(validation_err("用户列表非空时至少需要一个 admin 角色用户"));
     }
     Ok(())
 }

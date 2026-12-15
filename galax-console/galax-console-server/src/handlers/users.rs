@@ -1,6 +1,6 @@
 //! 控制台用户管理 handler(admin only):列表 / 创建 / 改密改角色 / 删除。
 //!
-//! 用户数据存于动态配置的管理面 `AdminConfig.users`，具体业务规则由
+//! 用户数据存于独立的管理端数据库，具体业务规则由
 //! [`UserApplication`] 负责，HTTP handler 仅处理鉴权上下文与响应映射。
 
 use std::sync::Arc;
@@ -16,11 +16,7 @@ use crate::service::AppState;
 
 /// 列出全部用户，不返回 password_hash。
 pub async fn list_users(State(state): State<Arc<AppState>>) -> ApiResult<Vec<UserView>> {
-    let users = state
-        .user_app()
-        .list()
-        .await
-        .map_err(|error| ApiError::internal("读取用户配置失败", error))?;
+    let users = state.user_app().list().await?;
     ok_json(users.iter().map(UserView::from_def).collect())
 }
 

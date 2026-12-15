@@ -20,10 +20,10 @@ mod user;
 
 pub(crate) use discovery::{DiscoveryApplication, DiscoverySourceSummary};
 pub(crate) use domain::DomainApplication;
-pub(crate) use mcp::{McpApplication, McpServiceSummary};
+pub(crate) use mcp::McpApplication;
 pub(crate) use plugin::PluginApplication;
 pub(crate) use route::RouteApplication;
-pub(crate) use service::{ServiceApplication, ServiceNameItem, ServiceSummary};
+pub(crate) use service::ServiceApplication;
 pub(crate) use tls::{CertificateApplication, CertificateSummary};
 pub(crate) use user::UserApplication;
 

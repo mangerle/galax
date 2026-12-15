@@ -1,12 +1,9 @@
-//! 控制台 handler 共享项:错误映射、错误响应生成器、内置插件元数据、登录限流与会话辅助。
+//! 控制台 handler 共享项:错误映射、错误响应生成器、内置插件元数据、审计辅助与运行态节点选择参数。
 //!
 //! 各资源 handler 子模块经 `use super::common::*` 引入这些共享项。配置读写与密码安全逻辑
 //! 统一收敛至 `crate::application`，handler 只保留 HTTP 请求解析、错误映射与认证上下文。
 
-mod rate_limit;
-
 pub(crate) use galax_plugin::all_plugin_metas;
-pub(crate) use rate_limit::LoginRateLimiter;
 
 use axum::{
     Json,
@@ -14,8 +11,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::admin::{AdminStore, NewAuditLog};
+use crate::runtime::NodeSelector;
 use crate::service::ApiResponse;
 pub(crate) use galax_config::store::StoreError;
 
@@ -51,7 +51,7 @@ pub(crate) fn map_store_err(store_err: StoreError) -> Response {
 #[derive(Clone)]
 pub struct CurrentUser {
     pub username: String,
-    pub role: galax_model::UserRole,
+    pub role: crate::models::UserRole,
 }
 
 /// 会话有效期:勾选"自动登录"为 7 天,否则为 1 小时。
@@ -229,4 +229,37 @@ pub(crate) fn build_plugin_view_list(
     }
 
     response_plugins
+}
+
+/// best-effort 写入管理端审计日志：失败只记录告警，不影响主业务响应。
+pub(crate) async fn record_audit_best_effort(store: &Arc<dyn AdminStore>, entry: NewAuditLog) {
+    if let Err(error) = store.record_audit(entry).await {
+        log::warn!("写入管理端审计日志失败: {error}");
+    }
+}
+
+/// 将受保护写请求映射为审计动作分类（不记录请求体，避免敏感信息落库）。
+pub(crate) fn audit_action_for_mutation(method: &str, path: &str) -> String {
+    let category = if path.starts_with("/users") {
+        "user_management"
+    } else if path.starts_with("/user/") {
+        "user_self_service"
+    } else if path.starts_with("/session") {
+        "session"
+    } else {
+        "config_change"
+    };
+    format!("{category}:{method}")
+}
+
+/// 运行态查询节点选择参数（`node_id` 缺省为最近在线节点，`cluster` 为集群聚合）。
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct NodeSelectionQuery {
+    pub node_id: Option<String>,
+}
+
+impl NodeSelectionQuery {
+    pub(crate) fn selector(&self) -> NodeSelector {
+        NodeSelector::parse(self.node_id.as_deref())
+    }
 }

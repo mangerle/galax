@@ -1,6 +1,6 @@
 /// 进程级指标采集器(CPU/内存/FD):metrics 页面依赖 process_* 指标,
 /// 不注册则永远为 0。默认 registry 注册一次(重复注册会报错)。
-pub(super) fn register_process_collector() {
+pub(crate) fn register_process_collector() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
         #[cfg(target_os = "linux")]

@@ -1,0 +1,455 @@
+//! 管理端存储的内存实现，仅用于单元测试与路由测试。
+
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use galax_config::StoreError;
+use parking_lot::Mutex;
+
+use super::{
+    AdminStore, AuditLogEntry, NODE_ONLINE_TTL_SECS, NewAuditLog, NodeHeartbeat, NodeRecord,
+    normalize_username,
+};
+use crate::models::{UserDefinition, UserRole};
+
+const LOGIN_WINDOW_SECS: i64 = 300;
+const USERNAME_MAX_FAILURES: i64 = 30;
+const IP_MAX_FAILURES: i64 = 20;
+
+#[derive(Default)]
+struct MemoryState {
+    users: Vec<UserDefinition>,
+    failures: Vec<(String, i64)>,
+    audit_logs: Vec<AuditLogEntry>,
+    next_audit_id: i64,
+    nodes: HashMap<String, StoredNode>,
+}
+
+struct StoredNode {
+    heartbeat: NodeHeartbeat,
+    last_heartbeat_at: i64,
+}
+
+pub(crate) struct MemoryAdminStore {
+    state: Mutex<MemoryState>,
+}
+
+impl MemoryAdminStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(MemoryState::default()),
+        }
+    }
+}
+
+#[async_trait]
+impl AdminStore for MemoryAdminStore {
+    async fn setup_initialized(&self) -> Result<bool, StoreError> {
+        Ok(!self.state.lock().users.is_empty())
+    }
+
+    async fn list_users(&self) -> Result<Vec<UserDefinition>, StoreError> {
+        let mut users = self.state.lock().users.clone();
+        users.sort_by(|left, right| left.username.cmp(&right.username));
+        Ok(users)
+    }
+
+    async fn find_user(&self, username: &str) -> Result<Option<UserDefinition>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .users
+            .iter()
+            .find(|user| user.username.eq_ignore_ascii_case(username))
+            .cloned())
+    }
+
+    async fn create_user(
+        &self,
+        username: &str,
+        role: UserRole,
+        password_hash: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.lock();
+        if state
+            .users
+            .iter()
+            .any(|user| user.username.eq_ignore_ascii_case(username))
+        {
+            return Err(StoreError::Conflict(format!("用户 [{username}] 已存在")));
+        }
+        state.users.push(UserDefinition {
+            username: username.to_string(),
+            role,
+            password_hash: password_hash.to_string(),
+            created_at: now,
+            updated_at: now,
+        });
+        Ok(())
+    }
+
+    async fn update_user(
+        &self,
+        username: &str,
+        password_hash: Option<&str>,
+        role: Option<UserRole>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.lock();
+        let admin_count = state
+            .users
+            .iter()
+            .filter(|user| user.role == UserRole::Admin)
+            .count();
+        let Some(index) = state
+            .users
+            .iter()
+            .position(|user| user.username.eq_ignore_ascii_case(username))
+        else {
+            return Err(StoreError::NotFound(format!("用户 [{username}] 不存在")));
+        };
+        if role == Some(UserRole::User)
+            && state.users[index].role == UserRole::Admin
+            && admin_count <= 1
+        {
+            return Err(StoreError::Conflict(
+                "至少保留一个 admin 角色用户".to_string(),
+            ));
+        }
+        if let Some(hash) = password_hash {
+            state.users[index].password_hash = hash.to_string();
+        }
+        if let Some(role) = role {
+            state.users[index].role = role;
+        }
+        state.users[index].updated_at = now;
+        Ok(())
+    }
+
+    async fn delete_user(&self, username: &str) -> Result<(), StoreError> {
+        let mut state = self.state.lock();
+        let admin_count = state
+            .users
+            .iter()
+            .filter(|user| user.role == UserRole::Admin)
+            .count();
+        let Some(index) = state
+            .users
+            .iter()
+            .position(|user| user.username.eq_ignore_ascii_case(username))
+        else {
+            return Err(StoreError::NotFound(format!("用户 [{username}] 不存在")));
+        };
+        if state.users[index].role == UserRole::Admin && admin_count <= 1 {
+            return Err(StoreError::Conflict(
+                "至少保留一个 admin 角色用户".to_string(),
+            ));
+        }
+        state.users.remove(index);
+        Ok(())
+    }
+
+    async fn initialize_admin(
+        &self,
+        username: &str,
+        password_hash: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.lock();
+        if !state.users.is_empty() {
+            return Err(StoreError::Conflict(
+                "控制台已初始化,请使用登录接口".to_string(),
+            ));
+        }
+        state.users.push(UserDefinition {
+            username: username.to_string(),
+            role: UserRole::Admin,
+            password_hash: password_hash.to_string(),
+            created_at: now,
+            updated_at: now,
+        });
+        Ok(())
+    }
+
+    async fn change_own_password(
+        &self,
+        username: &str,
+        password_hash: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.lock();
+        let Some(user) = state
+            .users
+            .iter_mut()
+            .find(|user| user.username.eq_ignore_ascii_case(username))
+        else {
+            return Err(StoreError::NotFound(format!("用户 [{username}] 不存在")));
+        };
+        user.password_hash = password_hash.to_string();
+        user.updated_at = now;
+        Ok(())
+    }
+
+    async fn is_login_limited(
+        &self,
+        username: &str,
+        ip: Option<&str>,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
+        let state = self.state.lock();
+        if let Some(ip) = ip {
+            let count = state
+                .failures
+                .iter()
+                .filter(|(key, at)| key == &ip_key(ip) && *at > cutoff)
+                .count();
+            if count >= IP_MAX_FAILURES as usize {
+                return Ok(true);
+            }
+        }
+        let count = state
+            .failures
+            .iter()
+            .filter(|(key, at)| key == &user_key(username) && *at > cutoff)
+            .count();
+        Ok(count >= USERNAME_MAX_FAILURES as usize)
+    }
+
+    async fn record_login_failure(
+        &self,
+        username: &str,
+        ip: Option<&str>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
+        let mut state = self.state.lock();
+        state.failures.retain(|(_, at)| *at > cutoff);
+        for key in failure_keys(username, ip) {
+            state.failures.push((key, now));
+        }
+        Ok(())
+    }
+
+    async fn clear_login_limits(&self, username: &str, ip: Option<&str>) -> Result<(), StoreError> {
+        let keys = failure_keys(username, ip);
+        let mut state = self.state.lock();
+        state.failures.retain(|(key, _)| !keys.contains(key));
+        Ok(())
+    }
+
+    async fn record_audit(&self, entry: NewAuditLog) -> Result<(), StoreError> {
+        let mut state = self.state.lock();
+        state.next_audit_id += 1;
+        let id = state.next_audit_id;
+        state.audit_logs.push(AuditLogEntry {
+            id,
+            username: entry.username,
+            action: entry.action,
+            method: entry.method,
+            path: entry.path,
+            status_code: entry.status_code,
+            detail: entry.detail,
+            created_at: entry.created_at,
+        });
+        Ok(())
+    }
+
+    async fn list_audit_logs(
+        &self,
+        limit: u32,
+        username: Option<&str>,
+    ) -> Result<Vec<AuditLogEntry>, StoreError> {
+        let limit = limit.clamp(1, 500) as usize;
+        let state = self.state.lock();
+        let mut logs: Vec<AuditLogEntry> = state
+            .audit_logs
+            .iter()
+            .filter(
+                |entry| match username.map(str::trim).filter(|v| !v.is_empty()) {
+                    Some(username) => entry.username.eq_ignore_ascii_case(username),
+                    None => true,
+                },
+            )
+            .cloned()
+            .collect();
+        logs.sort_by_key(|left| std::cmp::Reverse(left.id));
+        logs.truncate(limit);
+        Ok(logs)
+    }
+
+    async fn upsert_node_heartbeat(
+        &self,
+        heartbeat: NodeHeartbeat,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state.lock();
+        state.nodes.insert(
+            heartbeat.node_id.clone(),
+            StoredNode {
+                heartbeat,
+                last_heartbeat_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    async fn list_nodes(&self, now: i64) -> Result<Vec<NodeRecord>, StoreError> {
+        let state = self.state.lock();
+        let mut nodes: Vec<NodeRecord> = state
+            .nodes
+            .values()
+            .map(|node| NodeRecord {
+                node_id: node.heartbeat.node_id.clone(),
+                name: node.heartbeat.name.clone(),
+                api_url: node.heartbeat.api_url.clone(),
+                version: node.heartbeat.version.clone(),
+                started_at: node.heartbeat.started_at,
+                last_heartbeat_at: node.last_heartbeat_at,
+                metadata: node.heartbeat.metadata.clone(),
+                online: now.saturating_sub(node.last_heartbeat_at) <= NODE_ONLINE_TTL_SECS,
+            })
+            .collect();
+        nodes.sort_by_key(|left| std::cmp::Reverse(left.last_heartbeat_at));
+        Ok(nodes)
+    }
+}
+
+fn user_key(username: &str) -> String {
+    format!("user:{}", normalize_username(username))
+}
+
+fn ip_key(ip: &str) -> String {
+    format!("ip:{ip}")
+}
+
+fn failure_keys(username: &str, ip: Option<&str>) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
+    keys.push(user_key(username));
+    if let Some(ip) = ip {
+        keys.push(ip_key(ip));
+    }
+    keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn initialize_admin_is_atomic_and_last_admin_is_protected() {
+        let store = MemoryAdminStore::new();
+        assert!(!store.setup_initialized().await.unwrap());
+        store.initialize_admin("admin", "hash", 100).await.unwrap();
+        assert!(store.setup_initialized().await.unwrap());
+        assert!(matches!(
+            store.initialize_admin("other", "hash", 101).await,
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store
+                .update_user("admin", None, Some(UserRole::User), 102)
+                .await,
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.delete_user("admin").await,
+            Err(StoreError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn login_limiter_is_case_insensitive_shared_and_window_sliding() {
+        let store = MemoryAdminStore::new();
+        let now = 10_000;
+        for _ in 0..USERNAME_MAX_FAILURES {
+            store
+                .record_login_failure("Admin", Some("1.1.1.1"), now)
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .is_login_limited("admin", Some("2.2.2.2"), now)
+                .await
+                .unwrap()
+        );
+        // 窗口滑动后旧记录失效
+        assert!(
+            !store
+                .is_login_limited("admin", Some("2.2.2.2"), now + 301)
+                .await
+                .unwrap()
+        );
+        store.clear_login_limits("ADMIN", None).await.unwrap();
+        assert!(!store.is_login_limited("admin", None, now).await.unwrap());
+
+        for i in 0..IP_MAX_FAILURES {
+            store
+                .record_login_failure(&format!("user-{i}"), Some("9.9.9.9"), now)
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .is_login_limited("other", Some("9.9.9.9"), now)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_and_node_registry_semantics() {
+        let store = MemoryAdminStore::new();
+        store
+            .record_audit(NewAuditLog {
+                username: "admin".to_string(),
+                action: "config_change:POST".to_string(),
+                method: "POST".to_string(),
+                path: "/api/routes".to_string(),
+                status_code: 201,
+                detail: String::new(),
+                created_at: 10,
+            })
+            .await
+            .unwrap();
+        store
+            .record_audit(NewAuditLog {
+                username: "alice".to_string(),
+                action: "login_success".to_string(),
+                method: "POST".to_string(),
+                path: "/api/session/login".to_string(),
+                status_code: 200,
+                detail: String::new(),
+                created_at: 11,
+            })
+            .await
+            .unwrap();
+        let latest = store.list_audit_logs(1, None).await.unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].username, "alice");
+        let filtered = store.list_audit_logs(10, Some("ADMIN")).await.unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].path, "/api/routes");
+
+        store
+            .upsert_node_heartbeat(
+                NodeHeartbeat {
+                    node_id: "node-1".to_string(),
+                    name: "node-1".to_string(),
+                    api_url: "http://127.0.0.1:9000".to_string(),
+                    version: "1.0.0".to_string(),
+                    started_at: 1,
+                    metadata: String::new(),
+                },
+                100,
+            )
+            .await
+            .unwrap();
+        let nodes = store.list_nodes(110).await.unwrap();
+        assert!(nodes[0].online);
+        let nodes = store.list_nodes(200).await.unwrap();
+        assert!(!nodes[0].online);
+    }
+}

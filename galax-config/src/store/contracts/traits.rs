@@ -28,8 +28,7 @@ impl ChangeMask {
     pub const TLS: Self = Self(1 << 3);
     pub const MCP: Self = Self(1 << 4);
     pub const DISCOVERY: Self = Self(1 << 5);
-    pub const USERS: Self = Self(1 << 6);
-    pub const FULL_RELOAD: Self = Self(1 << 7);
+    pub const FULL_RELOAD: Self = Self(1 << 6);
 
     /// 是否无任何变更。
     #[inline]
@@ -87,9 +86,6 @@ impl ChangeMask {
         }
         if self.contains(Self::DISCOVERY) {
             dims.push("Discovery");
-        }
-        if self.contains(Self::USERS) {
-            dims.push("Users");
         }
         dims.join(", ")
     }

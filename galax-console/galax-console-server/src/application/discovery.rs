@@ -4,10 +4,10 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
-use galax_core::Gateway;
 use galax_model::{DiscoveryConfig, validate_discovery_source_entity};
 
 use super::{load_config_snapshot, vec_store};
+use crate::runtime::{NodeSelector, RuntimeView};
 
 /// 控制台返回给前端的发现源敏感凭据脱敏哨兵字符串。
 pub(crate) const SECRET_MASK: &str = "******";
@@ -27,23 +27,24 @@ pub(crate) struct DiscoverySourceSummary {
 /// 服务发现源配置应用服务。
 #[derive(Clone)]
 pub(crate) struct DiscoveryApplication {
-    runtime: Arc<Gateway>,
+    runtime_view: Arc<dyn RuntimeView>,
     store: Arc<dyn ConfigStore>,
 }
 
 impl DiscoveryApplication {
-    pub(crate) fn new(runtime: Arc<Gateway>, store: Arc<dyn ConfigStore>) -> Self {
-        Self { runtime, store }
+    pub(crate) fn new(runtime_view: Arc<dyn RuntimeView>, store: Arc<dyn ConfigStore>) -> Self {
+        Self {
+            runtime_view,
+            store,
+        }
     }
 
-    pub(crate) async fn list(&self) -> anyhow::Result<Vec<DiscoverySourceSummary>> {
+    pub(crate) async fn list(
+        &self,
+        selector: &NodeSelector,
+    ) -> anyhow::Result<Vec<DiscoverySourceSummary>> {
         let config = load_config_snapshot(&self.store).await?;
-        let active_ids: HashSet<String> = self
-            .runtime
-            .discovery_client()
-            .client_ids()
-            .into_iter()
-            .collect();
+        let active_ids: HashSet<String> = self.runtime_view.discovery_active_ids(selector).await?;
         Ok(config
             .discovery_sources
             .iter()

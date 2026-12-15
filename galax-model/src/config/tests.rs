@@ -1,8 +1,7 @@
 use super::models::{
-    AdminConfig, DynamicConfig, McpGlobalConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation,
-    RuntimeConfig, UserDefinition, UserRole,
+    DynamicConfig, McpGlobalConfig, McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig,
 };
-use super::validation::{is_valid_phc, validate_route_entity, validate_users};
+use super::validation::validate_route_entity;
 use crate::route::RouteDefinition;
 use crate::service::ServiceConfig;
 
@@ -21,7 +20,6 @@ fn empty_dynamic_config_serializes_to_empty_object() {
     assert_eq!(parsed.mcp, McpGlobalConfig::default());
     assert!(parsed.mcp_services.is_empty());
     assert!(parsed.discovery_sources.is_empty());
-    assert!(parsed.admin().users.is_empty());
 }
 
 #[test]
@@ -306,75 +304,18 @@ fn modified_mcp_config_serialized() {
 }
 
 #[test]
-fn runtime_and_admin_configs_preserve_flat_serialization_contract() {
-    let config = DynamicConfig::new(
-        RuntimeConfig {
-            routes: vec![RouteDefinition::new("r1", "lb://svc")],
-            ..Default::default()
-        },
-        AdminConfig {
-            users: vec![user(
-                "admin",
-                UserRole::Admin,
-                "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
-            )],
-        },
-    );
+fn legacy_admin_users_field_is_rejected_and_not_serialized() {
+    let config = DynamicConfig::from_runtime(RuntimeConfig {
+        routes: vec![RouteDefinition::new("r1", "lb://svc")],
+        ..Default::default()
+    });
+    let value = serde_json::to_value(&config).expect("序列化应成功");
+    assert!(value.get("routes").is_some());
+    assert!(value.get("users").is_none(), "管理端数据不得进入动态配置");
 
-    let value = serde_json::to_value(&config).expect("聚合配置序列化应成功");
-    assert!(value.get("routes").is_some(), "运行时字段必须保持扁平");
-    assert!(value.get("users").is_some(), "管理面字段必须保持扁平");
-
-    let parsed: DynamicConfig = serde_json::from_value(value).expect("聚合配置反序列化应成功");
-    assert_eq!(parsed.runtime(), config.runtime());
-    assert_eq!(parsed.admin(), config.admin());
-}
-
-fn user(name: &str, role: UserRole, phc: &str) -> UserDefinition {
-    UserDefinition {
-        username: name.to_string(),
-        role,
-        password_hash: phc.to_string(),
-        created_at: 0,
-        updated_at: 0,
-    }
-}
-
-#[test]
-fn is_valid_phc_accepts_argon2_prefix() {
-    assert!(is_valid_phc("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$hGFhZG"));
-    assert!(is_valid_phc("$argon2id$test"));
-    assert!(!is_valid_phc(""));
-    assert!(!is_valid_phc("plaintext-password"));
-    assert!(!is_valid_phc("$argon2id"));
-}
-
-#[test]
-fn validate_users_requires_at_least_one_admin() {
-    assert!(validate_users(&[]).is_ok());
-    assert!(validate_users(&[user("admin", UserRole::Admin, "$argon2id$v=19$x$s")]).is_ok());
-    let err = validate_users(&[user("user1", UserRole::User, "$argon2id$v=19$x$s")])
-        .expect_err("非空用户列表无 admin 应拒绝");
-    assert!(format!("{err:?}").contains("admin"), "实际: {err:?}");
-    let err = validate_users(&[
-        user("admin", UserRole::Admin, "$argon2id$v=19$x$s"),
-        user("admin", UserRole::User, "$argon2id$v=19$y$s"),
-    ])
-    .expect_err("重复用户名应拒绝");
-    assert!(format!("{err:?}").contains("重复"), "实际: {err:?}");
-}
-
-#[test]
-fn validate_users_rejects_bad_password_hash() {
-    let err =
-        validate_users(&[user("admin", UserRole::Admin, "")]).expect_err("空 password_hash 应拒绝");
-    assert!(
-        format!("{err:?}").contains("password_hash"),
-        "实际: {err:?}"
-    );
-    let err = validate_users(&[user("admin", UserRole::Admin, "plaintext123")])
-        .expect_err("非 argon2 的 password_hash 应拒绝");
-    assert!(format!("{err:?}").contains("argon2"), "实际: {err:?}");
+    let err = serde_json::from_str::<DynamicConfig>(r#"{"users":[]}"#)
+        .expect_err("旧管理面字段必须被拒绝");
+    assert!(err.to_string().contains("unknown field"), "实际: {err}");
 }
 
 fn mcp_with_prefix(prefix: &str) -> DynamicConfig {

@@ -1,9 +1,11 @@
 mod logging;
+mod node_heartbeat;
 mod observability;
 
 use anyhow::{Context, Result};
 use log::info;
 use pingora::server::configuration::ServerConf;
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use pingora::apps::http_app::HttpServer;
@@ -13,6 +15,7 @@ use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
 use galax_config::{ConfigStoreHandle, GatewayConfig};
+use galax_console_server::{NodeHeartbeat, SystemInfo};
 use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway};
 use galax_lb::LoadBalancerRegistry;
 use galax_model::RuntimeConfig;
@@ -50,27 +53,36 @@ fn setup_gateway_proxy(
     Ok(())
 }
 
+/// 组装可观测性、控制台等后台服务时共享的运行时上下文。
+struct RuntimeServiceContext<'a> {
+    server: &'a mut Server,
+    gateway: &'a Arc<Gateway>,
+    config_store_handle: &'a ConfigStoreHandle,
+    config: &'a GatewayConfig,
+    system_info: &'a SystemInfo,
+    node_token: &'a str,
+}
+
 /// 构建可观测性服务(health / metrics),仅在 config.observability.enabled 时生效。
-fn setup_observability(
-    server: &mut Server,
-    gateway: &Arc<Gateway>,
-    config_store_handle: &ConfigStoreHandle,
-    config: &GatewayConfig,
-) -> Result<()> {
-    if !config.observability.enabled {
+fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
+    if !ctx.config.observability.enabled {
         return Ok(());
     }
     let app = HttpServer::new_app(observability::ObservabilityApp::new(
-        gateway.clone(),
-        config_store_handle.clone(),
-        &config.observability,
+        ctx.gateway.clone(),
+        ctx.config_store_handle.clone(),
+        &ctx.config.observability,
+        observability::ObservabilityRuntimeInfo {
+            system_info: ctx.system_info.clone(),
+            node_token: ctx.node_token.to_string(),
+        },
     ));
     let mut svc = Service::new("Observability".to_string(), app);
     // 健康/指标接口低并发,用 background_threads(避免全局 pingora.threads=4 放大)
-    svc.threads = Some(config.background_threads);
-    let addr = format!("0.0.0.0:{}", config.observability.port);
+    svc.threads = Some(ctx.config.background_threads);
+    let addr = format!("0.0.0.0:{}", ctx.config.observability.port);
     svc.add_tcp(&addr);
-    server.add_service(svc);
+    ctx.server.add_service(svc);
     info!(
         "已启用可观测性管理: {} (/live /ready /health /metrics)",
         addr
@@ -79,28 +91,57 @@ fn setup_observability(
 }
 
 /// 构建嵌入式控制台服务,仅在 config.console.enabled 时生效。
-fn setup_console(
-    server: &mut Server,
-    gateway: &Arc<Gateway>,
-    config_store_handle: &ConfigStoreHandle,
-    config: &GatewayConfig,
-    system_info: galax_console_server::SystemInfo,
-) -> Result<()> {
-    if !config.console.enabled {
+fn setup_console(ctx: RuntimeServiceContext<'_>) -> Result<()> {
+    if !ctx.config.console.enabled {
         return Ok(());
     }
+    let database = ctx
+        .config
+        .console
+        .database
+        .clone()
+        .context("启用控制台时必须配置 console.database")?;
     let svc =
         galax_console_server::ConsoleService::new(galax_console_server::ConsoleServiceConfig {
-            runtime: gateway.clone(),
-            config_store_handle: config_store_handle.clone(),
-            shutdown_token: gateway.shutdown_token(),
-            system_info,
-            jwt_secret: config.console.jwt_secret.expose_secret().to_string(),
-            tls_cert: config.console.tls_cert.clone(),
-            tls_key: config.console.tls_key.clone(),
-            background_threads: config.background_threads,
+            runtime: ctx.gateway.clone(),
+            config_store_handle: ctx.config_store_handle.clone(),
+            shutdown_token: ctx.gateway.shutdown_token(),
+            system_info: ctx.system_info.clone(),
+            database,
+            node_token: ctx.node_token.to_string(),
+            jwt_secret: ctx.config.console.jwt_secret.expose_secret().to_string(),
+            tls_cert: ctx.config.console.tls_cert.clone(),
+            tls_key: ctx.config.console.tls_key.clone(),
+            background_threads: ctx.config.background_threads,
         });
-    server.add_service(svc);
+    ctx.server.add_service(svc);
+    Ok(())
+}
+
+/// 构建独立控制台模式的节点注册心跳服务。
+fn setup_node_heartbeat(ctx: RuntimeServiceContext<'_>) -> Result<()> {
+    let Some(console_url) = ctx.config.node.console_url.clone() else {
+        return Ok(());
+    };
+    if ctx.node_token.is_empty() {
+        anyhow::bail!("配置 node.console_url 时必须配置 node.token");
+    }
+    let heartbeat = NodeHeartbeat {
+        node_id: ctx.system_info.node_id.clone(),
+        name: ctx.system_info.node_id.clone(),
+        api_url: ctx.system_info.node_api_url.clone(),
+        version: ctx.system_info.version.clone(),
+        started_at: ctx.system_info.started_at_ms,
+        metadata: String::new(),
+    };
+    let svc = node_heartbeat::NodeHeartbeatService::new(
+        heartbeat,
+        console_url,
+        ctx.node_token.to_string(),
+        ctx.gateway.shutdown_token(),
+        ctx.config.background_threads,
+    );
+    ctx.server.add_service(svc);
     Ok(())
 }
 
@@ -149,11 +190,12 @@ pub fn assemble_server(
     config_store_handle: &ConfigStoreHandle,
 ) -> Result<Server> {
     // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
-    let system_info = galax_console_server::SystemInfo::from_config(
+    let system_info = SystemInfo::from_config(
         &config,
         env!("CARGO_PKG_VERSION").to_string(),
         env!("BUILD_PROFILE").to_string(),
     );
+    let node_token = config.node.token.expose_secret().to_string();
     // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
     let pingora_conf = match config.pingora.take() {
         Some(val) => {
@@ -184,23 +226,106 @@ pub fn assemble_server(
         },
     ));
 
-    setup_observability(&mut server, gateway, config_store_handle, &config)?;
-    setup_console(
-        &mut server,
+    setup_observability(RuntimeServiceContext {
+        server: &mut server,
         gateway,
         config_store_handle,
-        &config,
-        system_info,
-    )?;
+        config: &config,
+        system_info: &system_info,
+        node_token: &node_token,
+    })?;
+    setup_node_heartbeat(RuntimeServiceContext {
+        server: &mut server,
+        gateway,
+        config_store_handle,
+        config: &config,
+        system_info: &system_info,
+        node_token: &node_token,
+    })?;
+    setup_console(RuntimeServiceContext {
+        server: &mut server,
+        gateway,
+        config_store_handle,
+        config: &config,
+        system_info: &system_info,
+        node_token: &node_token,
+    })?;
     Ok(server)
 }
 
-/// 解析命令行参数并启动网关。
+/// 解析命令行参数并启动网关；`galax console ...` 以独立控制台模式启动。
 ///
 /// # Errors
 /// 启动配置加载、日志初始化、网关构建或 Pingora 服务组装失败时返回错误。
 pub fn run() -> Result<()> {
+    let mut args: Vec<OsString> = std::env::args_os().collect();
+    if args.get(1).and_then(|arg| arg.to_str()) == Some("console") {
+        args.remove(1);
+        return run_console_only(args);
+    }
     run_with_opt(Opt::parse_args())
+}
+
+/// 以独立控制台进程启动（不启动网关数据面代理监听）。
+fn run_console_only(args: Vec<OsString>) -> Result<()> {
+    let opt = Opt::parse_from_args(args);
+    let config_path = opt
+        .conf
+        .clone()
+        .unwrap_or_else(|| "gateway.yaml".to_string());
+    let config = GatewayConfig::load_from_path(&config_path)?;
+    logging::init_logger(&config.log)?;
+    for warning in config.collect_security_warnings() {
+        log::warn!("{}", warning);
+    }
+    if !config.console.enabled {
+        anyhow::bail!("独立控制台模式要求设置 console.enabled=true");
+    }
+    if !config.console.standalone {
+        log::warn!("未设置 console.standalone=true，仍按独立控制台模式启动（不启动数据面监听）");
+    }
+    info!("已加载独立控制台启动配置文件: {}", config_path);
+
+    let system_info = SystemInfo::from_config(
+        &config,
+        env!("CARGO_PKG_VERSION").to_string(),
+        env!("BUILD_PROFILE").to_string(),
+    );
+    let dynamic_config = config.dynamic_config.clone();
+    let console_config = config.console.clone();
+    let node_token = config.node.token.expose_secret().to_string();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("创建独立控制台 Tokio 运行时失败")?;
+    runtime.block_on(async move {
+        let config_store = dynamic_config
+            .build()
+            .await
+            .map_err(anyhow::Error::from)
+            .context("构建动态配置仓库失败")?;
+        let shutdown_token = tokio_util::sync::CancellationToken::new();
+        let server = galax_console_server::run_standalone_console(
+            galax_console_server::StandaloneConsoleConfig {
+                config_store,
+                console: console_config,
+                node_token,
+                system_info,
+                shutdown_token: shutdown_token.clone(),
+            },
+        );
+        tokio::pin!(server);
+        info!("Galax 独立控制台服务就绪");
+        tokio::select! {
+            result = &mut server => result.map_err(|error| anyhow::anyhow!("独立控制台运行失败: {error}")),
+            _ = tokio::signal::ctrl_c() => {
+                log::info!("收到退出信号，正在优雅停止独立控制台...");
+                shutdown_token.cancel();
+                server.await.map_err(|error| anyhow::anyhow!("独立控制台停止失败: {error}"))
+            }
+        }
+    })
 }
 
 /// 使用指定 Pingora 命令行参数启动网关，供集成测试和嵌入场景复用。

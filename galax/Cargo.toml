@@ -16,6 +16,7 @@ console-runtime-assets = ["galax-console-server/runtime-assets"]
 galax-model = { path = "../galax-model" }
 pingora = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 anyhow = { workspace = true }
 yaml_serde = { workspace = true }
 log = { workspace = true }
@@ -27,7 +28,10 @@ galax-core = { path = "../galax-core" }
 galax-config = { path = "../galax-config" }
 galax-lb = { path = "../galax-lb" }
 galax-console-server = { path = "../galax-console/galax-console-server" }
+reqwest = { workspace = true }
+url = { workspace = true }
 prometheus = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 http = { workspace = true }
@@ -42,6 +46,8 @@ mimalloc = { workspace = true }
 # 驱动网关子进程的文件 watcher 热更新。
 galax-config = { path = "../galax-config" }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 yaml_serde = { workspace = true }
 anyhow = { workspace = true }

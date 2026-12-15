@@ -5,6 +5,7 @@ import type {
   DomainConfig,
   LoginResponse,
   McpServiceSummary,
+  NodeOptionsResponse,
   PluginConfigPayload,
   PluginViewItem,
   RouteDefinitionDto,
@@ -119,4 +120,9 @@ export const authApi = {
 
 export const systemApi = {
   getInfo: () => http.get<SystemInfo>('/system/info'),
+};
+
+/** 节点注册与选择器 API */
+export const nodeApi = {
+  listOptions: () => http.get<NodeOptionsResponse>('/nodes/options'),
 };

@@ -1,11 +1,11 @@
 use super::common::*;
 use axum::{
     Json,
-    extract::{Extension, Path as AxumPath, State},
+    extract::{Extension, Path as AxumPath, Query, State},
 };
 use std::sync::Arc;
 
-use crate::application::McpServiceSummary;
+use crate::models::McpServiceSummary;
 use crate::service::AppState;
 
 /// Local OpenAPI 源等价于服务器任意文件读取，仅允许管理员配置。
@@ -13,7 +13,7 @@ fn ensure_local_source_allowed(
     current: &CurrentUser,
     source: &galax_model::OpenapiLocation,
 ) -> Result<(), ApiError> {
-    if current.role != galax_model::UserRole::Admin
+    if current.role != crate::models::UserRole::Admin
         && matches!(source, galax_model::OpenapiLocation::Local { .. })
     {
         return Err(ApiError::forbidden(
@@ -26,10 +26,11 @@ fn ensure_local_source_allowed(
 /// 获取 MCP 服务列表及其运行期 Tool 数量和健康状况。
 pub async fn get_mcp_services(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<NodeSelectionQuery>,
 ) -> ApiResult<Vec<McpServiceSummary>> {
     let services = state
         .mcp_app()
-        .list()
+        .list(&query.selector())
         .await
         .map_err(|e| ApiError::internal("读取 MCP 服务配置失败", e))?;
     ok_json(services)
@@ -71,6 +72,12 @@ pub async fn delete_mcp_service(
 pub async fn get_mcp_service_tools(
     State(state): State<Arc<AppState>>,
     AxumPath(service_id): AxumPath<String>,
-) -> ApiResult<Arc<[Box<serde_json::value::RawValue>]>> {
-    ok_json(state.mcp_app().tools(&service_id))
+    Query(query): Query<NodeSelectionQuery>,
+) -> ApiResult<serde_json::Value> {
+    let tools = state
+        .mcp_app()
+        .tools(&query.selector(), &service_id)
+        .await
+        .map_err(|error| ApiError::internal("读取 MCP 工具明细失败", error))?;
+    ok_json(tools)
 }

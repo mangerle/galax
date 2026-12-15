@@ -56,7 +56,8 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
     let public_router = Router::new()
         .route("/setup/status", get(setup_status_handler))
         .route("/setup/init", post(setup_init_handler))
-        .route("/session/login", post(login_handler));
+        .route("/session/login", post(login_handler))
+        .route("/internal/nodes/heartbeat", post(node_heartbeat_handler));
 
     // 用户管理、证书管理与服务发现源路由:需 admin 角色。
     // 证书含 TLS 私钥,属最敏感资源,即使普通 user 角色也不得读取;
@@ -67,6 +68,8 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
     let admin_router = Router::new()
         .route("/users", get(list_users).post(create_user))
         .route("/users/{username}", put(update_user).delete(delete_user))
+        .route("/audit-logs", get(list_audit_logs_handler))
+        .route("/nodes", get(list_nodes_handler))
         .route(
             "/tls-certificates",
             get(get_tls_certificates).post(create_tls_certificate),
@@ -94,6 +97,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
     let protected_router = Router::new()
         .route("/session/logout", post(logout_handler))
         .route("/user/info", get(user_info_handler))
+        .route("/nodes/options", get(list_node_options_handler))
         .route("/user/password", put(change_own_password_handler))
         .route("/system/metrics", get(metrics_handler))
         .route("/routes", get(get_routes).post(create_route))
@@ -156,7 +160,9 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::*;
-    use crate::service::{AppStateInit, ConsoleMetrics, PortInfo, SystemInfo};
+    use crate::admin::{AdminStore, memory::MemoryAdminStore};
+    use crate::runtime::{LocalRuntimeView, RuntimeView};
+    use crate::service::{AppStateInit, ConsoleMetrics, ConsoleMode, PortInfo, SystemInfo};
 
     async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<()>) {
         let dir = tempdir().expect("临时目录应创建成功");
@@ -178,7 +184,9 @@ mod tests {
         let mut jwt_validation = Validation::new(Algorithm::HS256);
         jwt_validation.validate_nbf = true;
         jwt_validation.set_required_spec_claims(&["exp", "sub"]);
-        let system_info = SystemInfo {
+        let system_info = Arc::new(SystemInfo {
+            node_id: "test-node".to_string(),
+            node_api_url: "http://127.0.0.1:9090".to_string(),
             version: "0.7.0-test".to_string(),
             build_profile: "debug".to_string(),
             started_at_ms: 0,
@@ -209,15 +217,24 @@ mod tests {
             discovery_types: vec![],
             log_level: "info".to_string(),
             log_format: "compact".to_string(),
-        };
+        });
+        let admin_store: Arc<dyn AdminStore> = Arc::new(MemoryAdminStore::new());
+        let runtime_view: Arc<dyn RuntimeView> = Arc::new(LocalRuntimeView::new(
+            runtime,
+            config_store.clone(),
+            system_info.clone(),
+        ));
         let state = Arc::new(AppState::new(AppStateInit {
             config_store,
-            system_info: Arc::new(system_info),
-            runtime,
+            admin_store,
+            runtime_view,
+            system_info,
             metrics: Arc::new(ConsoleMetrics::try_new().expect("测试指标应创建成功")),
             jwt_encoding_key: EncodingKey::from_secret(secret).expect("编码密钥应创建成功"),
             jwt_decoding_key: DecodingKey::from_secret(secret).expect("解码密钥应创建成功"),
             jwt_validation,
+            node_token: "test-node-token".to_string(),
+            console_mode: ConsoleMode::Embedded,
         }));
         let app = build_app_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -418,7 +435,112 @@ mod tests {
             StatusCode::CONFLICT
         );
 
-        // 7. 未匹配 /api/** 返回 404 JSON
+        // 6.1 运行时只读视图：系统信息、指标与服务列表通过 RuntimeView 聚合
+        let info_resp = client
+            .get(format!("{base}/system/info"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("系统信息请求应完成");
+        assert_eq!(info_resp.status(), StatusCode::OK);
+        let info_json: serde_json::Value = info_resp.json().await.expect("系统信息应为 JSON");
+        assert_eq!(info_json["data"]["nodeId"], "test-node");
+        let metrics_resp = client
+            .get(format!("{base}/system/metrics"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("指标请求应完成");
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let metrics_json: serde_json::Value = metrics_resp.json().await.expect("指标应为 JSON");
+        assert!(metrics_json["data"].get("routesCount").is_some());
+        let services_resp = client
+            .get(format!("{base}/services"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("服务列表请求应完成");
+        assert_eq!(services_resp.status(), StatusCode::OK);
+
+        // 7. 审计日志：受保护写操作已落管理端审计日志，普通用户不可读
+        assert_eq!(
+            client
+                .get(format!("{base}/audit-logs"))
+                .bearer_auth(&user_token)
+                .send()
+                .await
+                .expect("请求应完成")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let audit_resp = client
+            .get(format!("{base}/audit-logs?limit=50"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("审计日志请求应完成");
+        assert_eq!(audit_resp.status(), StatusCode::OK);
+        let audit_json: serde_json::Value = audit_resp.json().await.expect("审计日志应为 JSON");
+        let logs = audit_json["data"].as_array().expect("审计日志应为数组");
+        assert!(
+            logs.iter().any(|log| log["username"] == "admin"
+                && log["action"]
+                    .as_str()
+                    .is_some_and(|action| action.starts_with("user_management:"))),
+            "应记录管理员创建用户审计日志: {logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|log| log["username"] == "alice" && log["path"] == "/api/domains"),
+            "应记录普通用户配置变更审计日志: {logs:?}"
+        );
+
+        // 8. 节点注册心跳与节点列表
+        let heartbeat_body = serde_json::json!({
+            "nodeId": "node-test",
+            "name": "node-test",
+            "apiUrl": "http://127.0.0.1:9090",
+            "version": "1.0.0",
+            "startedAt": 1,
+            "metadata": ""
+        });
+        assert_eq!(
+            client
+                .post(format!("{base}/internal/nodes/heartbeat"))
+                .json(&heartbeat_body)
+                .send()
+                .await
+                .expect("心跳请求应完成")
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/internal/nodes/heartbeat"))
+                .header("x-galax-node-token", "test-node-token")
+                .json(&heartbeat_body)
+                .send()
+                .await
+                .expect("心跳请求应完成")
+                .status(),
+            StatusCode::OK
+        );
+        let nodes_resp = client
+            .get(format!("{base}/nodes"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("节点列表请求应完成");
+        assert_eq!(nodes_resp.status(), StatusCode::OK);
+        let nodes_json: serde_json::Value = nodes_resp.json().await.expect("节点列表应为 JSON");
+        let nodes = nodes_json["data"].as_array().expect("节点列表应为数组");
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node["nodeId"] == "node-test" && node["online"] == true)
+        );
+
+        // 9. 未匹配 /api/** 返回 404 JSON
         let not_found_resp = client
             .get(format!("{base}/does-not-exist"))
             .send()

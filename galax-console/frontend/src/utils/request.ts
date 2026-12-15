@@ -18,12 +18,36 @@ const request = axios.create({
   },
 });
 
+// 这些 GET 接口返回运行态数据，支持通过 node_id 选择节点或集群聚合视图。
+const RUNTIME_GET_PATH_PREFIXES = [
+  '/system/metrics',
+  '/system/info',
+  '/services',
+  '/discovery-sources',
+  '/mcp/services',
+];
+
 request.interceptors.request.use((config) => {
   const token = localStorage.getItem('token');
   if (token) {
     const headers = AxiosHeaders.from(config.headers);
     headers.set('Authorization', `Bearer ${token}`);
     config.headers = headers;
+  }
+  const method = (config.method ?? 'get').toLowerCase();
+  const selectedNodeId = localStorage.getItem('selectedNodeId');
+  if (
+    method === 'get' &&
+    selectedNodeId &&
+    selectedNodeId !== 'auto' &&
+    config.url &&
+    RUNTIME_GET_PATH_PREFIXES.some((prefix) => config.url!.startsWith(prefix))
+  ) {
+    const baseParams =
+      config.params && typeof config.params === 'object' && !(config.params instanceof URLSearchParams)
+        ? { ...config.params }
+        : {};
+    config.params = { ...baseParams, node_id: selectedNodeId };
   }
   return config;
 });

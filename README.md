@@ -29,6 +29,7 @@
 
 - **热路径零锁与原子切换**：全量路由树、编译后插件链与负载均衡视图托管于 `ArcSwap<GatewayGeneration>`，请求期只读零锁竞争；配置变更在后台编译校验通过后原子替换，失败保留旧代际（Fail-Closed）。
 - **静态启动与动态业务分层**：监听端口、TLS 基线与配置源规格置于 `gateway.yaml`；路由、插件、域名、证书、服务策略、发现源与 MCP 服务托管于动态配置仓库（支持 File / MySQL 单表版本快照 / Nacos / etcd v3），修改后毫秒级热生效，无需重启网关。
+- **配置中心与管理端解耦**：动态配置中心只承载网关运行时配置；控制台用户、审计日志、共享登录限流与节点注册使用独立的管理端数据库，控制台支持嵌入式运行与 `galax console` 独立部署；独立部署控制台顶部节点选择器可在最近在线节点、指定节点与集群聚合视图之间切换。
 - **单一二进制开箱即用**：内置 Vue 3 + Ant Design Vue 管理控制台，默认经 `rust-embed` 编译期嵌入主程序，零外部静态服务器依赖；同时保留运行期磁盘托管特性（`console-runtime-assets`）以适配独立前端部署。
 - **默认安全与工程可观测**：控制台实施 JWT 撤销语义、RBAC 角色隔离、Argon2id 密码哈希与双维度登录限流；数据面与管理面端口物理隔离，内置健康探针与实例级 Prometheus 指标体系。
 
@@ -102,7 +103,7 @@ cargo run --package galax -- -c ./gateway.yaml
 
 启动后默认监听端口：
 - **数据面 HTTP / HTTPS**：`8000` / `8443`
-- **管理控制台（Web UI + REST API）**：`http://127.0.0.1:9001`（首次访问引导初始化管理员账号）
+- **管理控制台（Web UI + REST API）**：`http://127.0.0.1:9001`（首次访问引导初始化管理员账号；首次启用前先执行 `docs/sql/console.sql` 初始化独立管理端数据库）
 - **运维可观测端口**：`http://127.0.0.1:9000`（`/live`、`/ready`、`/health`、`/metrics`）
 
 ## 配置示例
@@ -133,11 +134,19 @@ console:
   port: 9001
   # 生产环境请通过 `openssl rand -base64 32` 生成独立随机密钥
   jwt_secret: "<BASE64_32BYTE_SECRET>"
+  # 管理端独立数据库（与 dynamic_config 配置中心库完全分离，建议独立 schema/账号）
+  database:
+    url: "mysql://galax_console:<PASSWORD>@127.0.0.1:3306/galax_console"
 
 # 动态配置源：支持 File / Mysql / Nacos / Etcd
 dynamic_config:
   type: "File"
   path: "./gateway-dynamic.yaml"
+
+# 独立控制台部署时数据面节点配置注册地址与共享令牌
+# node:
+#   console_url: "http://127.0.0.1:9001"
+#   token: "<SHARED_NODE_TOKEN>"
 ```
 
 ### 动态业务配置 `gateway-dynamic.yaml`

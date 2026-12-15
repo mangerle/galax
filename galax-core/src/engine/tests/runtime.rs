@@ -125,50 +125,6 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     assert_eq!(ctx.upstream_retry_count, 2);
 }
 
-#[tokio::test]
-async fn test_admin_users_never_enter_runtime_snapshot_or_trigger_rebuild() {
-    use galax_model::{AdminConfig, DynamicConfig, UserDefinition, UserRole};
-
-    let gateway = Gateway::new(
-        Arc::new(LoadBalancerRegistry::default()),
-        RuntimeConfig::default(),
-        TimeoutConfig::default(),
-        None,
-    )
-    .expect("构造网关");
-    let user = UserDefinition {
-        username: "admin".to_string(),
-        role: UserRole::Admin,
-        password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".to_string(),
-        created_at: 1,
-        updated_at: 1,
-    };
-    let dynamic = DynamicConfig::new(
-        RuntimeConfig::default(),
-        AdminConfig {
-            users: vec![user.clone()],
-        },
-    );
-    gateway
-        .apply_dynamic(dynamic.runtime_snapshot(), 0)
-        .await
-        .expect("应用配置");
-
-    let state_before = gateway.engine.state.load_full();
-    gateway
-        .apply_config_events(
-            dynamic.runtime_snapshot(),
-            ChangeMask::USERS,
-            &DiscoveryDiff::default(),
-            0,
-        )
-        .await;
-    assert!(
-        Arc::ptr_eq(&state_before, &gateway.engine.state.load_full()),
-        "纯用户变更不得触发数据面状态重建"
-    );
-}
-
 #[test]
 fn test_gateway_instance_resources_and_generation_runtime_are_isolated() {
     let first = Gateway::new(

@@ -3,6 +3,7 @@
 //! `service.rs` 通过 `use crate::handlers::*;` 引用各 handler,故本模块对子模块
 //! 公共 handler 做 glob re-export。共享项(错误响应、内置插件元数据等)在 [`common`]。
 
+mod audit;
 mod auth;
 mod certificate;
 pub(crate) mod common;
@@ -10,17 +11,20 @@ mod discovery;
 mod domain;
 mod mcp;
 mod metrics;
+mod nodes;
 mod plugin;
 mod route;
 mod service;
 mod users;
 
+pub use audit::*;
 pub use auth::*;
 pub use certificate::*;
 pub use discovery::*;
 pub use domain::*;
 pub use mcp::*;
 pub use metrics::*;
+pub use nodes::*;
 pub use plugin::*;
 pub use route::*;
 pub use service::*;

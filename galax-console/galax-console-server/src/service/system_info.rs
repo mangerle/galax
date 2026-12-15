@@ -1,7 +1,7 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// 单个监听端口的启用状态与端口号,用于系统信息只读展示。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PortInfo {
     pub enabled: bool,
@@ -13,9 +13,13 @@ pub struct PortInfo {
 /// 由 `galax` 入口在启动期一次性构造(版本号、启动时间、静态配置关键字段),
 /// 经 [`ConsoleService`] 注入 [`AppState`],供系统设置页面只读展示。
 /// 全部字段均为静态快照,运行期不变;运行时长由前端基于 `started_at_ms` 自行计算刷新。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemInfo {
+    /// 节点唯一标识（用于节点注册表与多节点运行态查询）
+    pub node_id: String,
+    /// 节点只读运行态接口外部可达地址
+    pub node_api_url: String,
     /// 网关版本号,取自 `galax` crate 的 `CARGO_PKG_VERSION`
     pub version: String,
     /// 编译模式, "debug" 或 "release"
@@ -117,8 +121,12 @@ impl SystemInfo {
         };
 
         let tcp_keepalive = config.timeout.tcp_keepalive.as_ref();
+        let node_id = config.node.effective_id(config);
+        let node_api_url = config.node.effective_api_url(config);
 
         Self {
+            node_id,
+            node_api_url,
             version,
             build_profile,
             started_at_ms,

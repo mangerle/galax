@@ -1,24 +1,22 @@
-//! 可观测性端点应用:在独立管理端口上提供健康检查与 Prometheus 指标暴露。
-//!
-//! 通过实现 Pingora 的 [`ServeHttp`] trait,按请求路径分发到 `/live`、`/ready`、
-//! `/health`、`/metrics` 四类端点。`/metrics` 复用 `prometheus` 全局 registry,
-//! 经 `prometheus::gather()` 统一收集 Pingora 自身指标与网关自定义指标。
-//!
-//! 端口语义:
-//! - `/live`:进程存活,能响应即 200(K8s livenessProbe);
-//! - `/ready`:网关就绪(已成功应用配置),200/503(K8s readinessProbe / startupProbe);
-//! - `/health`:综合健康快照(JSON),供人工排查;
-//! - `/metrics`:Prometheus 文本格式指标。
+//! 可观测性端点应用:在独立管理端口上提供健康检查、Prometheus 指标与节点内部运行态查询。
 
 use async_trait::async_trait;
 use http::Response;
 use pingora::apps::http_app::ServeHttp;
 use pingora::protocols::http::ServerSession;
 use prometheus::{Encoder, TextEncoder};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use galax_config::{ConfigStoreHandle, ObservabilityConfig};
+use galax_console_server::SystemInfo;
+use galax_console_server::runtime::{LocalRuntimeView, NodeSelector, RuntimeView, paths};
 use galax_core::Gateway;
+
+/// 可观测性端点应用所需的节点运行元数据。
+pub struct ObservabilityRuntimeInfo {
+    pub system_info: SystemInfo,
+    pub node_token: String,
+}
 
 /// 可观测性端点应用。挂载到独立管理端口,按路径分发健康检查与指标暴露。
 pub struct ObservabilityApp {
@@ -28,6 +26,9 @@ pub struct ObservabilityApp {
     config_store: ConfigStoreHandle,
     /// 各端点路径(来自 `observability` 配置)
     paths: ObservabilityPaths,
+    runtime_info: ObservabilityRuntimeInfo,
+    /// 节点内部运行态接口的本地视图（配置仓库就绪后惰性初始化）
+    local_view: OnceLock<Arc<LocalRuntimeView>>,
 }
 
 struct ObservabilityPaths {
@@ -43,6 +44,7 @@ impl ObservabilityApp {
         runtime: Arc<Gateway>,
         config_store: ConfigStoreHandle,
         config: &ObservabilityConfig,
+        runtime_info: ObservabilityRuntimeInfo,
     ) -> Self {
         Self {
             runtime,
@@ -53,7 +55,23 @@ impl ObservabilityApp {
                 ready: config.ready_path.clone(),
                 health: config.health_path.clone(),
             },
+            runtime_info,
+            local_view: OnceLock::new(),
         }
+    }
+
+    fn local_view(&self) -> Option<Arc<LocalRuntimeView>> {
+        if let Some(view) = self.local_view.get() {
+            return Some(view.clone());
+        }
+        let store = self.config_store.current()?;
+        let view = Arc::new(LocalRuntimeView::new(
+            self.runtime.clone(),
+            store,
+            Arc::new(self.runtime_info.system_info.clone()),
+        ));
+        let _ = self.local_view.set(view);
+        self.local_view.get().cloned()
     }
 
     /// `/health` 综合快照:返回 JSON,含 live/ready/版本/路由数/重建失败计数。
@@ -89,6 +107,62 @@ impl ObservabilityApp {
             }
         }
     }
+
+    fn authorize_node(&self, headers: &http::HeaderMap) -> bool {
+        if self.runtime_info.node_token.is_empty() {
+            return false;
+        }
+        headers
+            .get(paths::NODE_TOKEN_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value == self.runtime_info.node_token)
+    }
+
+    async fn internal_runtime_response(
+        &self,
+        path: &str,
+        query: Option<&str>,
+        headers: &http::HeaderMap,
+    ) -> Response<Vec<u8>> {
+        if !self.authorize_node(headers) {
+            return json_error_response(401, "节点内部接口鉴权失败");
+        }
+        let Some(view) = self.local_view() else {
+            return json_error_response(503, "网关配置尚未就绪");
+        };
+        match path {
+            paths::SYSTEM_INFO => runtime_json(view.system_info(&NodeSelector::Latest).await),
+            paths::METRICS => runtime_json(view.metrics(&NodeSelector::Latest).await),
+            paths::SERVICE_NAMES => runtime_json(view.service_names(&NodeSelector::Latest).await),
+            paths::DISCOVERY_ACTIVE => runtime_json(
+                view.discovery_active_ids(&NodeSelector::Latest)
+                    .await
+                    .map(|ids| ids.into_iter().collect::<Vec<_>>()),
+            ),
+            paths::MCP_RUNTIME => {
+                runtime_json(view.mcp_runtime_statuses(&NodeSelector::Latest).await)
+            }
+            paths::SERVICES => {
+                let params = parse_query(query);
+                let keyword = params.get("keyword").map(String::as_str);
+                let force_refresh = params
+                    .get("force_refresh")
+                    .is_some_and(|value| matches!(value.as_str(), "true" | "1"));
+                runtime_json(
+                    view.services(&NodeSelector::Latest, keyword, force_refresh)
+                        .await,
+                )
+            }
+            paths::MCP_TOOLS => {
+                let params = parse_query(query);
+                let Some(service_id) = params.get("id") else {
+                    return json_error_response(400, "缺少查询参数 id");
+                };
+                runtime_json(view.mcp_tools(&NodeSelector::Latest, service_id).await)
+            }
+            _ => json_error_response(404, "节点内部接口不存在"),
+        }
+    }
 }
 
 /// 采集全局与实例级 Prometheus 指标并编码为文本字节流（运行于阻塞线程池）。
@@ -112,6 +186,11 @@ fn encode_metrics_payload(
 impl ServeHttp for ObservabilityApp {
     async fn response(&self, http_session: &mut ServerSession) -> Response<Vec<u8>> {
         let path = http_session.req_header().uri.path();
+        let query = http_session.req_header().uri.query();
+        if path.starts_with(paths::PREFIX) {
+            let headers = http_session.req_header().headers.clone();
+            return self.internal_runtime_response(path, query, &headers).await;
+        }
         if path == self.paths.live.as_str() {
             // liveness:进程存活即 200,最轻量
             text_response(200, "ok")
@@ -132,6 +211,26 @@ impl ServeHttp for ObservabilityApp {
     }
 }
 
+fn parse_query(query: Option<&str>) -> std::collections::HashMap<String, String> {
+    let mut params = std::collections::HashMap::new();
+    if let Some(query) = query {
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            params.insert(key.into_owned(), value.into_owned());
+        }
+    }
+    params
+}
+
+fn runtime_json<T: serde::Serialize>(result: anyhow::Result<T>) -> Response<Vec<u8>> {
+    match result {
+        Ok(value) => match serde_json::to_value(value) {
+            Ok(value) => json_response(&value),
+            Err(error) => json_error_response(500, &format!("序列化运行态数据失败: {error}")),
+        },
+        Err(error) => json_error_response(500, &format!("节点运行态查询失败: {error}")),
+    }
+}
+
 /// 构造纯文本响应。
 fn text_response(status: u16, body: &str) -> Response<Vec<u8>> {
     Response::builder()
@@ -147,6 +246,17 @@ fn json_response(body: &serde_json::Value) -> Response<Vec<u8>> {
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
         .status(200)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CONTENT_LENGTH, bytes.len())
+        .body(bytes)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+fn json_error_response(status: u16, message: &str) -> Response<Vec<u8>> {
+    let body = serde_json::json!({ "error": message });
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(http::header::CONTENT_LENGTH, bytes.len())
         .body(bytes)
@@ -172,7 +282,49 @@ mod tests {
             .unwrap(),
         );
         let config_store = ConfigStoreHandle::default();
-        let app = ObservabilityApp::new(gateway, config_store, &ObservabilityConfig::default());
+        let system_info = SystemInfo {
+            node_id: "test-node".to_string(),
+            node_api_url: "http://127.0.0.1:9000".to_string(),
+            version: "0.7.0-test".to_string(),
+            build_profile: "debug".to_string(),
+            started_at_ms: 0,
+            http: galax_console_server::PortInfo {
+                enabled: true,
+                port: 8080,
+            },
+            tls: galax_console_server::PortInfo {
+                enabled: false,
+                port: 8443,
+            },
+            observability: galax_console_server::PortInfo {
+                enabled: true,
+                port: 9000,
+            },
+            console_port: 9001,
+            pingora_threads: Some(2),
+            connect_timeout_secs: None,
+            read_timeout_secs: None,
+            write_timeout_secs: None,
+            idle_timeout_secs: None,
+            tcp_keepalive_idle_secs: None,
+            tcp_keepalive_interval_secs: None,
+            tcp_keepalive_count: None,
+            dynamic_route: false,
+            dynamic_config_type: "File".to_string(),
+            dynamic_config_detail: "test.yaml".to_string(),
+            discovery_types: vec![],
+            log_level: "info".to_string(),
+            log_format: "compact".to_string(),
+        };
+        let app = ObservabilityApp::new(
+            gateway,
+            config_store,
+            &ObservabilityConfig::default(),
+            ObservabilityRuntimeInfo {
+                system_info,
+                node_token: "test-token".to_string(),
+            },
+        );
         let resp = app.metrics_response().await;
         assert_eq!(resp.status(), 200);
         assert!(
@@ -181,5 +333,124 @@ mod tests {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ct| ct.starts_with("text/plain"))
         );
+    }
+}
+
+#[cfg(test)]
+mod internal_endpoint_tests {
+    use super::*;
+    use galax_config::FileConfigStore;
+
+    fn test_system_info() -> SystemInfo {
+        SystemInfo {
+            node_id: "test-node".to_string(),
+            node_api_url: "http://127.0.0.1:9000".to_string(),
+            version: "0.7.0-test".to_string(),
+            build_profile: "debug".to_string(),
+            started_at_ms: 0,
+            http: galax_console_server::PortInfo {
+                enabled: true,
+                port: 8080,
+            },
+            tls: galax_console_server::PortInfo {
+                enabled: false,
+                port: 8443,
+            },
+            observability: galax_console_server::PortInfo {
+                enabled: true,
+                port: 9000,
+            },
+            console_port: 9001,
+            pingora_threads: Some(2),
+            connect_timeout_secs: None,
+            read_timeout_secs: None,
+            write_timeout_secs: None,
+            idle_timeout_secs: None,
+            tcp_keepalive_idle_secs: None,
+            tcp_keepalive_interval_secs: None,
+            tcp_keepalive_count: None,
+            dynamic_route: false,
+            dynamic_config_type: "File".to_string(),
+            dynamic_config_detail: "test.yaml".to_string(),
+            discovery_types: vec![],
+            log_level: "info".to_string(),
+            log_format: "compact".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_runtime_endpoints_require_token_and_return_snapshot() {
+        let path = std::env::temp_dir().join(format!(
+            "galax_observability_test_{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "{}\n").expect("测试配置应写入成功");
+        let store: Arc<dyn galax_config::ConfigStore> =
+            Arc::new(FileConfigStore::new(&path).expect("文件配置源应创建成功"));
+        let config_store = ConfigStoreHandle::default();
+        config_store.install(store).expect("安装配置仓库应成功");
+
+        let gateway = Arc::new(
+            Gateway::new(
+                Arc::new(galax_lb::LoadBalancerRegistry::new(
+                    std::collections::HashMap::new(),
+                )),
+                galax_model::RuntimeConfig::default(),
+                galax_model::TimeoutConfig::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        let app = ObservabilityApp::new(
+            gateway,
+            config_store,
+            &ObservabilityConfig::default(),
+            ObservabilityRuntimeInfo {
+                system_info: test_system_info(),
+                node_token: "node-token".to_string(),
+            },
+        );
+
+        let empty_headers = http::HeaderMap::new();
+        let unauthorized = app
+            .internal_runtime_response(paths::SYSTEM_INFO, None, &empty_headers)
+            .await;
+        assert_eq!(unauthorized.status(), 401);
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            paths::NODE_TOKEN_HEADER,
+            http::HeaderValue::from_static("node-token"),
+        );
+        let info = app
+            .internal_runtime_response(paths::SYSTEM_INFO, None, &headers)
+            .await;
+        assert_eq!(info.status(), 200);
+        let info_json: serde_json::Value =
+            serde_json::from_slice(info.body()).expect("系统信息应为合法 JSON");
+        assert_eq!(info_json["nodeId"], "test-node");
+
+        let metrics = app
+            .internal_runtime_response(paths::METRICS, None, &headers)
+            .await;
+        assert_eq!(metrics.status(), 200);
+        let metrics_json: serde_json::Value =
+            serde_json::from_slice(metrics.body()).expect("指标应为合法 JSON");
+        assert!(metrics_json.get("routesCount").is_some());
+
+        let services = app
+            .internal_runtime_response(paths::SERVICES, Some("force_refresh=true"), &headers)
+            .await;
+        assert_eq!(services.status(), 200);
+        let services_json: serde_json::Value =
+            serde_json::from_slice(services.body()).expect("服务列表应为合法 JSON");
+        assert!(services_json.is_array());
+
+        let tools = app
+            .internal_runtime_response(paths::MCP_TOOLS, None, &headers)
+            .await;
+        assert_eq!(tools.status(), 400);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

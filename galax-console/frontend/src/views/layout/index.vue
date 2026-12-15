@@ -11,6 +11,27 @@
       </div>
       
       <div class="right-actions">
+        <!-- 运行态查询目标选择器：仅独立部署控制台展示，嵌入式模式查询本节点运行态 -->
+        <div v-if="nodeStore.consoleMode === 'standalone'" class="node-selector">
+          <a-select
+            :value="nodeStore.selectedNodeId"
+            size="small"
+            style="width: 230px"
+            :loading="nodeStore.loading"
+            @change="handleNodeChange"
+          >
+            <a-select-option value="auto">自动（最近在线节点）</a-select-option>
+            <a-select-option value="cluster">集群总览（聚合在线节点）</a-select-option>
+            <a-select-option
+              v-for="node in nodeStore.nodes"
+              :key="node.nodeId"
+              :value="node.nodeId"
+            >
+              {{ node.online ? '在线' : '离线' }} · {{ node.name }} ({{ node.nodeId }})
+            </a-select-option>
+          </a-select>
+        </div>
+
         <!-- 顶部右侧 Github 图标 -->
         <a href="https://github.com/mangerle/galax" target="_blank" class="action-item">
           <GithubOutlined style="font-size: 18px" />
@@ -77,7 +98,7 @@
         <a-layout-content
           style="background: #fff; padding: 24px; margin: 0; height: 100%; border-radius: 8px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05); overflow-y: auto"
         >
-          <router-view />
+          <router-view :key="routeViewKey" />
         </a-layout-content>
       </a-layout>
     </a-layout>
@@ -134,8 +155,9 @@
 </template>
 
 <script lang="ts" setup>
-import { computed, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { useNodeStore } from '../../stores/node';
 import { useUserStore } from '../../stores/user';
 import { message } from 'ant-design-vue';
 import { authApi, userApi } from '../../api/console';
@@ -175,8 +197,34 @@ const iconMap: Record<string, any> = {
 const route = useRoute();
 const router = useRouter();
 const userStore = useUserStore();
+const nodeStore = useNodeStore();
 
 const collapsed = ref(false);
+let nodeRefreshTimer: ReturnType<typeof setInterval> | null = null;
+
+const routeViewKey = computed(
+  () => `${route.fullPath}::${nodeStore.selectedNodeId}`
+);
+
+const handleNodeChange = (value: unknown) => {
+  if (typeof value === 'string') {
+    nodeStore.setSelected(value);
+  }
+};
+
+onMounted(() => {
+  void nodeStore.fetchNodes();
+  nodeRefreshTimer = setInterval(() => {
+    void nodeStore.fetchNodes();
+  }, 30000);
+});
+
+onUnmounted(() => {
+  if (nodeRefreshTimer !== null) {
+    clearInterval(nodeRefreshTimer);
+    nodeRefreshTimer = null;
+  }
+});
 
 const toggleCollapse = () => {
   collapsed.value = !collapsed.value;
@@ -362,6 +410,11 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   display: flex;
   align-items: center;
   gap: 16px;
+}
+
+.node-selector {
+  display: flex;
+  align-items: center;
 }
 
 .action-item {

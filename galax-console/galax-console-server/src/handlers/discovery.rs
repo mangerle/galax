@@ -1,7 +1,7 @@
 use super::common::*;
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
 };
 use std::sync::Arc;
 
@@ -12,10 +12,11 @@ use galax_model::DiscoveryConfig;
 /// 获取服务发现源列表,附带运行期是否已在 Composite 生效的状态。
 pub async fn list_discovery_sources(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<NodeSelectionQuery>,
 ) -> ApiResult<Vec<DiscoverySourceSummary>> {
     let sources = state
         .discovery_app()
-        .list()
+        .list(&query.selector())
         .await
         .map_err(|e| ApiError::internal("读取服务发现源配置失败", e))?;
     ok_json(sources)
