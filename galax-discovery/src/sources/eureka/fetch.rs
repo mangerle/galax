@@ -168,7 +168,7 @@ pub(crate) fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
             };
             let instance_id = inst
                 .instance_id
-                .unwrap_or_else(|| format!("{}#{}#{}", ip, port, service_name));
+                .unwrap_or_else(|| ServiceInstance::default_instance_id(&ip, port, &service_name));
 
             let weight = inst
                 .metadata

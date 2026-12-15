@@ -1,94 +1,76 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tokio::sync::watch;
 
 use crate::client::{DiscoveryClient, InstanceSnapshot};
-use crate::hub::{WatchHub, into_snapshot_map};
+use crate::core::{ServiceNamePolicy, ServiceScope, SourceCore};
 use crate::{DiscoveryResult, ServiceInstance};
 
 /// 本地静态服务发现客户端。从静态配置中获取实例。
+///
+/// 实例缓存、watch 广播与差异推送全部委托给 [`SourceCore`]，本类型只负责
+/// 静态配置入口与首次载入。
 pub struct StaticDiscoveryClient {
-    /// 源唯一标识，对应 `DiscoveryConfig` 的 `id`
-    id: String,
-    /// 直接存储不可变 `InstanceSnapshot`，`watch_service` / `update_config` 推送降为 O(1) 引用计数克隆。
-    instances: ArcSwap<HashMap<String, InstanceSnapshot>>,
-    /// 公共 watch 通道管理中心
-    hub: WatchHub,
+    pub(crate) core: Arc<SourceCore>,
 }
 
 impl StaticDiscoveryClient {
+    /// 以静态配置构造客户端。
     pub fn new(id: String, static_config: HashMap<String, Vec<ServiceInstance>>) -> Self {
         Self {
-            id,
-            instances: ArcSwap::new(Arc::new(into_snapshot_map(static_config))),
-            hub: WatchHub::new(),
+            core: SourceCore::new_manual(
+                id,
+                "Static",
+                ServiceScope::All,
+                ServiceNamePolicy::Identity,
+                static_config,
+            ),
         }
-    }
-
-    fn snapshot_for(
-        map: &HashMap<String, InstanceSnapshot>,
-        service_name: &str,
-    ) -> InstanceSnapshot {
-        map.get(service_name)
-            .cloned()
-            .unwrap_or_else(|| Arc::from([]))
     }
 
     /// 更新静态配置，并通过 `watch` 通道推送变更至所有活跃订阅者。
     pub async fn update_config(&self, new_config: HashMap<String, Vec<ServiceInstance>>) {
-        let new_config_arc = Arc::new(into_snapshot_map(new_config));
-        self.instances.store(new_config_arc.clone());
-
-        for svc_name in self.hub.active_services() {
-            let snapshot = Self::snapshot_for(&new_config_arc, &svc_name);
-            self.hub.publish(&svc_name, snapshot);
-        }
+        self.core.apply_all(new_config);
     }
 }
 
 #[async_trait]
 impl DiscoveryClient for StaticDiscoveryClient {
     fn client_name(&self) -> &str {
-        "Static"
+        self.core.client_name()
     }
 
     fn client_id(&self) -> &str {
-        &self.id
+        self.core.client_id()
     }
 
     async fn dispose(&self) -> DiscoveryResult<()> {
-        self.hub.clear();
-        Ok(())
+        self.core.dispose().await
     }
 
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
-        let map = self.instances.load();
-        Ok(map
-            .get(service_name)
-            .map(|snap| snap.iter().map(|inst| (**inst).clone()).collect())
-            .unwrap_or_default())
+        self.core.get_instances(service_name).await
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
-        let map = self.instances.load();
-        Ok(map.keys().cloned().collect())
+        self.core.get_services().await
+    }
+
+    fn supports_service(&self, service_name: &str) -> bool {
+        self.core.supports_service(service_name)
     }
 
     async fn watch_service(
         &self,
         service_name: &str,
     ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
-        let map = self.instances.load();
-        let initial = Self::snapshot_for(&map, service_name);
-        Ok(self.hub.watch(service_name, initial))
+        self.core.watch_service(service_name).await
     }
 
     async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
-        self.hub.unwatch(service_name);
-        Ok(())
+        self.core.unwatch_service(service_name).await
     }
 }
 
@@ -110,12 +92,12 @@ mod tests {
     }
 
     fn sample_config() -> HashMap<String, Vec<ServiceInstance>> {
-        let mut m = HashMap::new();
-        m.insert(
+        let mut map = HashMap::new();
+        map.insert(
             "order".to_string(),
             vec![inst("1", "10.0.0.1", 8080), inst("2", "10.0.0.2", 8080)],
         );
-        m
+        map
     }
 
     #[tokio::test]
@@ -135,9 +117,9 @@ mod tests {
     #[tokio::test]
     async fn get_services_lists_keys() {
         let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
-        let mut svcs = client.get_services().await.unwrap();
-        svcs.sort();
-        assert_eq!(svcs, vec!["order".to_string()]);
+        let mut services = client.get_services().await.unwrap();
+        services.sort();
+        assert_eq!(services, vec!["order".to_string()]);
     }
 
     #[tokio::test]
@@ -156,17 +138,31 @@ mod tests {
 
         drop(rx1);
 
-        let mut new_cfg = sample_config();
-        new_cfg.insert("order".to_string(), vec![inst("9", "10.0.0.9", 9090)]);
-        client.update_config(new_cfg).await;
+        let mut new_config = sample_config();
+        new_config.insert("order".to_string(), vec![inst("9", "10.0.0.9", 9090)]);
+        client.update_config(new_config).await;
 
         rx2.changed().await.unwrap();
-        let snap = rx2.borrow().clone();
-        assert_eq!(snap.len(), 1);
-        assert_eq!(snap[0].instance_id, "9");
+        let snapshot = rx2.borrow().clone();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].instance_id, "9");
 
         drop(rx2);
         client.unwatch_service("order").await.unwrap();
-        assert!(client.hub.active_services().is_empty());
+        assert!(client.core.hub.active_services().is_empty());
+    }
+
+    #[tokio::test]
+    async fn update_with_unchanged_config_does_not_notify() {
+        let client = StaticDiscoveryClient::new("s1".to_string(), sample_config());
+        let mut rx = client.watch_service("order").await.unwrap();
+        client.update_config(sample_config()).await;
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), rx.changed())
+                .await
+                .is_err(),
+            "内容未变化时不得重复推送"
+        );
     }
 }

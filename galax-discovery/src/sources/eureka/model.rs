@@ -348,13 +348,3 @@ pub(crate) enum EurekaFetchError {
 
 pub(crate) type FetchAppsResult =
     Result<(Option<String>, HashMap<String, Vec<crate::ServiceInstance>>), EurekaFetchError>;
-
-/// 实例内容指纹:instance_id/ip/port/weight + metadata 签名。
-pub(crate) type InstanceFingerprint<'a> = (&'a str, &'a str, u16, u32, Vec<(&'a str, &'a str)>);
-
-/// metadata 指纹签名
-pub(crate) fn metadata_signature(m: &HashMap<String, String>) -> Vec<(&str, &str)> {
-    let mut pairs: Vec<(&str, &str)> = m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    pairs.sort_unstable();
-    pairs
-}

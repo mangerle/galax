@@ -100,6 +100,14 @@ impl ServiceInstance {
         100
     }
 
+    /// 生成多源去重使用的默认实例 ID：`ip#port#service_name`。
+    ///
+    /// 发现源未提供协议级实例 ID 时统一使用本格式，确保 Static、DNS、Eureka
+    /// 等不同来源指向同一物理实例时能够被 Composite 正确去重。
+    pub fn default_instance_id(ip: &str, port: u16, service_name: &str) -> String {
+        format!("{ip}#{port}#{service_name}")
+    }
+
     /// 返回实际连接端口：若配置端口为 `0`（如 DNS 未指定端口），则按是否 TLS 回落到 `443` / `80`。
     pub fn effective_port(&self, is_tls: bool) -> u16 {
         if self.port == 0 {
@@ -303,7 +311,8 @@ impl DiscoveryConfig {
                         inst.service_name = svc_name.clone();
                     }
                     if inst.instance_id.is_empty() {
-                        inst.instance_id = format!("{}#{}#{}", inst.ip, inst.port, svc_name);
+                        inst.instance_id =
+                            ServiceInstance::default_instance_id(&inst.ip, inst.port, svc_name);
                     }
                 }
             }

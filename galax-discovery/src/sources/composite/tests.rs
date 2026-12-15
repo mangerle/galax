@@ -682,12 +682,12 @@ async fn test_last_receiver_drop_auto_removes_composite_subscription() {
     let client = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "test", 8080)]);
     let composite = CompositeDiscoveryClient::new(vec![client]);
     let rx = composite.watch_service("test").await.expect("建立订阅");
-    assert_eq!(composite.subscriptions.lock().len(), 1);
+    assert_eq!(composite.subscriptions.entries_with_services().len(), 1);
 
     drop(rx);
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if composite.subscriptions.lock().is_empty() {
+            if composite.subscriptions.entries_with_services().is_empty() {
                 break;
             }
             tokio::task::yield_now().await;

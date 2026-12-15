@@ -1,21 +1,17 @@
-pub mod builder;
-pub mod client;
-pub mod composite;
-pub mod dns_impl;
-pub mod error;
-pub mod eureka;
-mod hub;
+mod builder;
+mod client;
+mod core;
+mod error;
 mod metrics;
-pub mod nacos_impl;
-pub mod static_impl;
+mod sources;
 
 pub use builder::build_discovery_client_from_config;
 pub use client::{DiscoveryClient, InstanceSnapshot};
-pub use composite::CompositeDiscoveryClient;
-pub use dns_impl::{DnsDiscoveryClient, DnsDiscoveryParams};
 pub use error::{DiscoveryError, DiscoveryResult};
-pub use eureka::{EurekaDiscoveryClient, EurekaDiscoveryParams};
 pub use galax_model::ServiceInstance;
 pub use metrics::DiscoveryMetrics;
-pub use nacos_impl::{NacosDiscoveryClient, NacosDiscoveryParams, build_nacos_client_props};
-pub use static_impl::StaticDiscoveryClient;
+pub use sources::{
+    CompositeDiscoveryClient, DnsDiscoveryClient, DnsDiscoveryParams, EurekaDiscoveryClient,
+    EurekaDiscoveryParams, NacosDiscoveryClient, NacosDiscoveryParams, StaticDiscoveryClient,
+    build_nacos_client_props,
+};

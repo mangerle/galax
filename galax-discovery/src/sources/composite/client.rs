@@ -23,13 +23,8 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         self.shutdown_token.cancel();
         self.retry_tasks.lock().abort_all();
 
-        let entries: Vec<Arc<ServiceWatchEntry>> = {
-            let mut map = self.subscriptions.lock();
-            map.drain()
-                .filter_map(|(_, cell)| cell.get().cloned())
-                .collect()
-        };
-        for entry in entries {
+        let entries = self.subscriptions.drain_entries();
+        for (_, entry) in entries {
             entry.cancelled.store(true, Ordering::Release);
             entry.abort_aggregator();
         }
@@ -139,25 +134,19 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         service_name: &str,
     ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         loop {
-            // 在持有 `subscriptions` 锁窗口内完成 `tx.subscribe()`，防止释放锁后、建立接收端前
-            // 被零接收端自动回收任务误摘除条目导致返回失效通道。
-            let cell = {
-                let mut map = self.subscriptions.lock();
-                if let Some(cell) = map.get(service_name)
-                    && let Some(entry) = cell.get()
-                    && !entry.cancelled.load(Ordering::Acquire)
-                {
-                    let rx = entry.tx.subscribe();
+            if let Some((entry, rx)) = self.subscriptions.get_and_subscribe(service_name) {
+                if !entry.cancelled.load(Ordering::Acquire) {
                     entry.arm_cleanup();
                     return Ok(rx);
                 }
-                map.entry(service_name.to_string())
-                    .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
-                    .clone()
-            };
+                // 条目已被取消但仍留在表中时无法复用，摘除后重新初始化。
+                self.subscriptions.remove_current(service_name, &entry);
+                continue;
+            }
 
-            let res = cell
-                .get_or_try_init(|| async {
+            let entry = self
+                .subscriptions
+                .get_or_try_init(service_name, || async {
                     let clients = self.clients.load_full();
                     let applicable: Vec<Arc<dyn DiscoveryClient>> = clients
                         .iter()
@@ -195,62 +184,39 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     if !applicable.is_empty() && outcomes.iter().all(|ok| !ok) {
                         entry.cancelled.store(true, Ordering::Release);
                         entry.abort_aggregator();
-                        return Err(anyhow::anyhow!(
-                            "复合服务发现客户端监听服务 [{}] 失败: 全部 {} 个适用子源初始拉取与订阅均失败",
-                            service_name,
-                            applicable.len()
+                        return Err(DiscoveryError::from_anyhow(
+                            "composite",
+                            format!("监听服务 [{service_name}]"),
+                            anyhow::anyhow!(
+                                "复合服务发现客户端监听服务 [{}] 失败: 全部 {} 个适用子源初始拉取与订阅均失败",
+                                service_name,
+                                applicable.len()
+                            ),
                         ));
                     }
 
                     entry.publish();
                     Ok(entry)
                 })
-                .await;
+                .await?;
 
-            match res {
-                Ok(entry) => {
-                    let map = self.subscriptions.lock();
-                    if map
-                        .get(service_name)
-                        .is_some_and(|cur| Arc::ptr_eq(cur, &cell))
-                        && !entry.cancelled.load(Ordering::Acquire)
-                    {
-                        let rx = entry.tx.subscribe();
-                        entry.arm_cleanup();
-                        return Ok(rx);
-                    }
-                }
-                Err(e) => {
-                    let mut map = self.subscriptions.lock();
-                    if map
-                        .get(service_name)
-                        .is_some_and(|cur| Arc::ptr_eq(cur, &cell))
-                    {
-                        map.remove(service_name);
-                    }
-                    return Err(DiscoveryError::from_anyhow(
-                        "composite",
-                        format!("监听服务 [{service_name}]"),
-                        e,
-                    ));
-                }
+            let Some(rx) = self
+                .subscriptions
+                .subscribe_if_current(service_name, &entry)
+            else {
+                continue;
+            };
+            if entry.cancelled.load(Ordering::Acquire) {
+                self.subscriptions.remove_current(service_name, &entry);
+                continue;
             }
+            entry.arm_cleanup();
+            return Ok(rx);
         }
     }
 
     async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
-        let removed_entry = {
-            let mut map = self.subscriptions.lock();
-            let should_remove = map
-                .get(service_name)
-                .and_then(|cell| cell.get())
-                .is_some_and(|entry| entry.tx.receiver_count() == 0);
-            if should_remove {
-                map.remove(service_name).and_then(|c| c.get().cloned())
-            } else {
-                None
-            }
-        };
+        let removed_entry = self.subscriptions.take_if_idle(service_name);
 
         if let Some(entry) = removed_entry {
             entry.cancelled.store(true, Ordering::Release);

@@ -34,7 +34,7 @@ pub trait DiscoveryClient: Send + Sync {
     // 优雅释放资源（断开长连接、注销远端订阅等）
     async fn dispose(&self) -> DiscoveryResult<()> { Ok(()) }
 
-    // 物理拉取：获取指定服务当前的健康可用实例列表
+    // 获取实例：快照型源读本地快照，订阅型源保持实时远端查询语义
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>>;
 
     // 获取注册中心当前存在的所有微服务名称列表（主要供动态路由发现服务使用）
@@ -54,55 +54,68 @@ pub trait DiscoveryClient: Send + Sync {
 }
 ```
 
+统一语义约定：
+- `supports_service` 为 `false` 的服务名，`watch_service` 返回 `Err`；支持但当前无实例时返回空快照流，二者不可混淆。
+- 快照型源（Static、DNS、Eureka）的 `get_instances` 读取本地权威快照；Nacos 保持实时远端查询语义，避免未订阅服务缓存陈旧。
+- 服务名大小写规范化由源策略统一处理（Eureka 小写，其余保持原样），并贯穿 `get_instances`、`get_services`、`watch_service`、`unwatch_service`。
+- 首次订阅时源必须确保至少成功拉取一次；失败返回 `Err`，由 Composite 的首拉重试统一接管。
+
 ---
 
-## 2. 服务发现源实现
+## 2. 统一运行时内核
 
 ```mermaid
 graph TD
-    Composite[CompositeDiscoveryClient] -->|复合管理| Static[StaticDiscoveryClient]
-    Composite -->|复合管理| Nacos[NacosDiscoveryClient]
-    Composite -->|复合管理| Eureka[EurekaDiscoveryClient]
-    Composite -->|复合管理| Dns[DnsDiscoveryClient]
-    
-    Static -->|从本地配置读取| ConfigFile[(gateway.yaml / Static Config)]
-    Nacos -->|通过 nacos-sdk-rust| NacosServer[Nacos 注册中心]
-    Eureka -->|HTTP REST 轮询| EurekaServer[Eureka 注册中心]
-    Dns -->|tokio::net::lookup_host| DnsServer[DNS 域名解析]
-    
-    NacosServer -->|watch::Receiver 快照流| Composite
-    EurekaServer -->|watch::Receiver 快照流| Composite
-    DnsServer -->|watch::Receiver 快照流| Composite
-    Static -->|watch::Receiver 快照流| Composite
-    Composite -->|聚合多源去重并排序| WatchOut[通过 watch 通道推送至外部 LB 更新]
+    Static[Static] --> Core[SourceCore]
+    Dns[DNS] --> Core
+    Eureka[Eureka] --> Core
+    Core --> Store[SnapshotStore 权威快照]
+    Core --> Hub[WatchHub 按服务广播]
+    Core --> Lifecycle[Lifecycle 停机与后台任务]
+    Core --> Driver[PollingDriver 周期刷新]
+    Driver --> Pull[PullBackend]
+    Dns -.实现.-> Pull
+    Eureka -.实现.-> Pull
+    Nacos[Nacos] --> SubCore[SubscribeSource]
+    SubCore --> Backend[SubscribeBackend]
+    SubCore --> Registry[SubscriptionRegistry]
+    SubCore --> Lifecycle
+    Composite[CompositeDiscoveryClient] --> Registry
+    Composite --> Aggregator[单服务聚合协程]
 ```
 
-### 2.1 静态配置发现 `StaticDiscoveryClient`
-- **定位**：用于本地调试、固定 IP 资源的直连代理或容器化环境下的固定服务。
-- **机制**：在配置中指定静态服务的 IP、端口和权重。网关启动时载入内存，支持配置热更新通知。
+服务发现源被拆为「统一运行时内核 + 协议后端」两层：
 
-### 2.2 动态注册中心发现 `NacosDiscoveryClient`
-- **定位**：基于微服务架构（Spring Cloud / Nacos）的生产网关，提供服务实例的自动发现与下线清理。
-- **机制**：
-  - 基于官方 `nacos-sdk` Rust 版本，支持用户名密码认证。
-  - **按需拉取与健壮权重解析**：拉取健康实例时，对 `inst.weight` 进行防御性校验（排除 `NaN`、负值与异常浮点数），非法时安全回退至基准默认权重 100。
-  - **动态订阅与孤儿清理**：在 `watch_service` 发生 5s 超时时，自动触发异步 `unsubscribe` 兜底注销，防止在 SDK 内部遗留孤儿 Listener 与连接泄漏。
+### 2.1 快照型内核 `SourceCore`
+- **适用源**：Static、DNS、Eureka。
+- **职责**：维护 `service -> InstanceSnapshot` 权威缓存；统一实例差异比较（`instance_id`、`ip`、`port`、`weight`、`metadata`、`sni_host` 全字段、顺序无关）；仅向实际变化的活跃订阅者推送；统一服务名作用域与规范化策略；统一 `dispose` 停机与 `Drop` 兜底。
+- **数据入口**：
+  - Static 由控制面调用 `apply_all` 推送全量配置；
+  - DNS/Eureka 实现 `PullBackend::pull()`，由内核完成初始拉取与周期调度。
+- **初始失败语义**：客户端构造不会因远端不可达而失败；`watch_service` 在首次订阅时确保至少成功拉取一次，失败返回 `Err`，交由 Composite 的首拉重试接管；`refresh_interval > 0` 时由周期刷新恢复。源内部不再保留各自的一次性重试状态机。
 
-### 2.3 Netflix Eureka 发现 `EurekaDiscoveryClient`
-- **定位**：兼容 Spring Cloud Eureka 体系的服务发现客户端。
-- **机制**：
-  - 基于 HTTP REST API 定时轮询 Eureka Server 获取实例列表。
-  - **细粒度无锁指纹比对**：持锁仅做轻量订阅者回调列表快照后立即释放互斥锁，在锁外执行全量实例指纹计算与变更 Diff，杜绝长时间占锁阻塞并发订阅。
+### 2.2 拉取驱动 `PollingDriver`
+- DNS/Eureka 共用同一轮询骨架：正常按配置间隔刷新，失败进入指数退避（上限 30 秒），成功即重置；停机由 `Lifecycle` 的取消令牌打断。
+- Eureka 的 `apps_hashcode` 短路保留在 `PullBackend` 内：协议层判定无变更时返回 `PullOutcome::Unchanged`，内核跳过快照重建与广播。
 
-### 2.4 DNS 域名解析发现 `DnsDiscoveryClient`
-- **定位**：针对 Kubernetes Headless Service、外部域名或动态 DNS 解析。
-- **机制**：
-  - 基于异步 `tokio::net::lookup_host` 进行 DNS 解析并将 IP 列表映射为实例。
-  - **重试上限防护**：一次性域名解析失败时，重试任务引入 `MAX_ONE_SHOT_RETRIES = 5` 最大重试次数上限，超过上限后优雅退出并记录错误，防止后台无限循环泄漏。
+### 2.3 协议后端
+- **`PullBackend`**：一次全量拉取 + 字段映射。DNS 只解析单服务域名；Eureka 负责 HTTP、多 URL 游标故障漂移、hashcode 与 JSON 解析。
+- **`SubscribeBackend`**：`fetch_service` / `list_services` / `subscribe` / `unsubscribe` 四个协议方法；Nacos 实现统一包裹 5 秒超时，实例映射函数 `map_nacos_instance` 与推送回调共用同一过滤口径（enabled + healthy）。
+- **`SubscribeSource<B>`**：订阅型通用内核，统一承担首次订阅取数、并发首建、失败回滚、零接收端自动退订、`dispose` 与生命周期管理。新增订阅型发现源只需实现 `SubscribeBackend`，无需再写订阅注册表与清理状态机。
 
-### 2.5 复合多源发现 `CompositeDiscoveryClient`
+### 2.4 订阅注册表 `SubscriptionRegistry`
+Nacos 与 Composite 共用同一套按服务订阅状态机：
+- `OnceCell` 保证并发首次订阅只初始化一次；
+- 初始化失败按 `Arc::ptr_eq` 精确回滚空单元格；
+- 建立接收端与注册表操作在同一把短锁内完成，避免锁外窗口被零接收端清理误摘；
+- 最后一个接收端释放后自动摘除条目，并执行各源的清理动作（Nacos `unsubscribe`、Composite 聚合协程退出与子源退订）。
+
+### 2.5 生命周期 `Lifecycle`
+轮询任务、Nacos 自动退订监控统一纳入 `JoinSet`：`shutdown` 先发取消信号并限时等待任务收尾，超时才强制中止；`Drop` 保留同步取消 + 中止兜底，杜绝孤儿任务。完美对齐 `galax-config` 的 `ChangeSubscription` 生命周期模式。
+
+### 2.6 复合多源发现 `CompositeDiscoveryClient`
 - **定位**：实现静态资源、Nacos、Eureka、DNS 多源并存与统一聚合。
 - **并发与同步设计**：
-  1. **并发拉取**：在订阅初始化时，并发地向所有子客户端发送请求并配置超时限制，避免单源故障挂死。
-  2. **去重合并与优先级保持**：基于 `instance_id` 去重；热更新同 ID 发现源时采用**原位替换**并保留原始 `sub.order` 索引位置，保证“配置序首源胜出”的合并规则不会因热重载而产生抖动。
-  3. **并发安全的极速更新缓存**：内部维护线程安全的子源缓存，任何子源产生变动推送时极速重写并触发负载均衡器（ArcSwap）原子切换。
+  1. **并发拉取**：订阅初始化时并发向所有子客户端请求并配置超时限制，避免单源故障挂死。
+  2. **去重合并与优先级保持**：基于 `instance_id` 去重；同 ID 源热替换保持原始配置序，保证“配置序首源胜出”的合并规则不抖动。
+  3. **单服务聚合协程**：每服务 1 个协程同时承担多源 watch 推送、断线重连与零接收端自动回收，避免 `M×N` 转发协程膨胀；订阅表复用 `SubscriptionRegistry`。

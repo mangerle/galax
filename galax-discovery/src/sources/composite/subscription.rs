@@ -1,5 +1,6 @@
 use crate::DiscoveryClient;
 use crate::client::InstanceSnapshot;
+use crate::core::registry::WatchSender;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -46,6 +47,12 @@ pub(crate) struct ServiceWatchEntry {
     pub cancelled: Arc<AtomicBool>,
     /// 是否已发送 ArmCleanup 指令激活零接收端自动回收，避免重复发送。
     cleanup_armed: AtomicBool,
+}
+
+impl WatchSender for ServiceWatchEntry {
+    fn sender(&self) -> &watch::Sender<InstanceSnapshot> {
+        &self.tx
+    }
 }
 
 impl ServiceWatchEntry {

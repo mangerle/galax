@@ -1,6 +1,7 @@
-pub mod client;
+mod backend;
+mod client;
 mod fetch;
-pub mod model;
+mod model;
 
 #[cfg(test)]
 mod tests;

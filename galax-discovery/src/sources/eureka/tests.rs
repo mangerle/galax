@@ -2,7 +2,6 @@ use super::client::{EurekaDiscoveryClient, parse_eureka_json};
 use crate::ServiceInstance;
 use crate::client::DiscoveryClient;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 #[test]
 fn test_parse_eureka_json() {
@@ -91,8 +90,7 @@ async fn test_subscribe_immediate_initial_callback() {
     .await
     .expect("Eureka 客户端应可构建");
 
-    let mut mock_map = HashMap::new();
-    let inst = ServiceInstance {
+    let instance = ServiceInstance {
         instance_id: "192.168.1.50#8080#demo-service".to_string(),
         service_name: "demo-service".to_string(),
         ip: "192.168.1.50".to_string(),
@@ -101,13 +99,14 @@ async fn test_subscribe_immediate_initial_callback() {
         weight: 100,
         sni_host: None,
     };
-    mock_map.insert("demo-service".to_string(), Arc::from([Arc::new(inst)]));
-    client.instances_cache.store(Arc::new(mock_map));
+    let mut mock_config = HashMap::new();
+    mock_config.insert("demo-service".to_string(), vec![instance]);
+    client.core.apply_all(mock_config);
 
     let rx = client.watch_service("demo-service").await.unwrap();
-    let insts = rx.borrow().clone();
-    assert_eq!(insts.len(), 1);
-    assert_eq!(insts[0].ip, "192.168.1.50");
+    let instances = rx.borrow().clone();
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0].ip, "192.168.1.50");
     drop(rx);
     client.unwatch_service("demo-service").await.unwrap();
 }
