@@ -140,6 +140,21 @@ fn test_conflicting_param_routes_deterministic() {
 }
 
 #[test]
+fn test_extract_formatted_patterns_deduplicates() {
+    let mut def = RouteDefinition::new("dup-paths", "lb://svc");
+    def.predicates.path = Some(vec![
+        "/api/**".to_string(),
+        "api/**".to_string(),
+        "/api/**".to_string(),
+    ]);
+    let route = crate::route::Route::from(def);
+    let patterns =
+        crate::registry::builder::extract_formatted_patterns(&route).expect("路径模式应提取成功");
+    assert_eq!(patterns.len(), 1, "格式化后相同的路径模式必须去重");
+    assert_eq!(patterns[0].as_ref(), "/api/{*path}");
+}
+
+#[test]
 fn test_validate_wildcard_placement() {
     assert!(validate_wildcard_placement("/api/**"));
     assert!(validate_wildcard_placement("/api/*"));

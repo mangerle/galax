@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use matchit::Router as MatchitRouter;
@@ -160,19 +160,25 @@ pub(crate) fn collect_route_bucket_targets(route: &Route) -> BucketTargets {
 }
 
 /// 校验并提取一条路由格式化后的路径模式列表（驻留为 `Arc<str>` 跨树与分片共享）。
-fn extract_formatted_patterns(route: &Route) -> Result<Vec<Arc<str>>, RouteRegistryError> {
-    let mut formatted_patterns = Vec::new();
-    if let Some(paths) = &route.predicates.path {
-        for path_pattern in paths {
-            let formatted = format_matchit_path(path_pattern);
-            if !validate_wildcard_placement(path_pattern) {
-                log::warn!(
-                    "路由 [{}] 的路径模式 [{}] 含非末尾通配符,将按字面量注册,不会匹配任何请求",
-                    route.id,
-                    path_pattern
-                );
-            }
-            formatted_patterns.push(Arc::from(formatted));
+///
+/// 全量构建与增量重建共用本函数，保证通配符告警与格式化后去重的语义一致。
+pub(super) fn extract_formatted_patterns(
+    route: &Route,
+) -> Result<Vec<Arc<str>>, RouteRegistryError> {
+    let paths = route.predicates.path.as_deref().unwrap_or(&[]);
+    let mut formatted_patterns = Vec::with_capacity(paths.len());
+    let mut seen = HashSet::with_capacity(paths.len());
+    for path_pattern in paths {
+        if !validate_wildcard_placement(path_pattern) {
+            log::warn!(
+                "路由 [{}] 的路径模式 [{}] 含非末尾通配符,将按字面量注册,不会匹配任何请求",
+                route.id,
+                path_pattern
+            );
+        }
+        let formatted: Arc<str> = Arc::from(format_matchit_path(path_pattern));
+        if seen.insert(Arc::clone(&formatted)) {
+            formatted_patterns.push(formatted);
         }
     }
     if formatted_patterns.is_empty() {

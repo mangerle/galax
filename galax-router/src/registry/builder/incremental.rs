@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use galax_model::RouteDefinition;
@@ -93,7 +93,7 @@ where
 
     for old_entry in &removed_entries {
         let targets = collect_route_bucket_targets(&old_entry.route);
-        for pattern in formatted_route_patterns(&old_entry.route) {
+        for pattern in extract_formatted_patterns(&old_entry.route)? {
             let delta = PatternDelta::Remove {
                 pattern: pattern.clone(),
                 route_id: old_entry.route.id.clone(),
@@ -320,17 +320,4 @@ fn rebuild_host_bucket_map<T>(
         }
     }
     buckets
-}
-
-fn formatted_route_patterns(route: &Route) -> Vec<Arc<str>> {
-    let mut seen = HashSet::new();
-    route
-        .predicates
-        .path
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|pattern| Arc::<str>::from(format_matchit_path(pattern)))
-        .filter(|pattern| seen.insert(Arc::clone(pattern)))
-        .collect()
 }
