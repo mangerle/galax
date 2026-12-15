@@ -58,8 +58,10 @@ pub struct NacosConfigParams {
 ///
 /// 写操作经 [`ConfigBackend::modify_all`]:本地写锁保护下
 /// 「get_config → 闭包 → validate → publish_config」全程原子(进程内串行化)。
-/// 注意本地锁不能阻止外部写者(另一进程/人工在 Nacos 控制台直发同一 data_id),
-/// 部署要求上约定单写者(设计文档 §10)。
+/// 注意本地锁不能阻止外部写者(另一进程/人工在 Nacos 控制台直发同一 data_id);
+/// 所有写入都必须基于读取到的配置 MD5 执行 CAS 发布，CAS 冲突返回
+/// [`StoreError::Conflict`]。Nacos 公开 SDK 不提供条件创建能力，因此 `data_id`
+/// 必须预先在 Nacos 中发布，缺失时读取返回 [`StoreError::NotFound`]。
 pub struct NacosConfigStore {
     config_service: ConfigService,
     data_id: String,
@@ -146,35 +148,44 @@ impl NacosConfigStore {
     }
 
     /// 拉取配置原始内容（统一超时与友好错误映射）。
+    ///
+    /// 配置不存在时返回 [`StoreError::NotFound`]，明确要求调用方先在 Nacos 控制台发布
+    /// `data_id`，与 SDK 不提供条件创建能力的约束保持一致。
     async fn fetch_content_with_md5(&self) -> ConfigStoreResult<(String, String)> {
         let data_id = self.data_id.clone();
         let group = self.group.clone();
-        let resp = with_timeout(
+        let fetched = with_timeout(
             format!("Nacos get_config(data_id={data_id}, group={group})"),
             NACOS_OP_TIMEOUT,
             async {
-                self.config_service
+                match self
+                    .config_service
                     .get_config(data_id.clone(), group.clone())
                     .await
-                    .map_err(|error| match &error {
-                        NacosError::ConfigNotFound(_) => anyhow::anyhow!(
-                            "Nacos 配置不存在(data_id={data_id}, group={group}),请先在 Nacos 控制台发布该配置"
-                        ),
-                        _ => anyhow::anyhow!(
-                            "从 Nacos 拉取配置失败(data_id={data_id}, group={group}): {error:?}"
-                        ),
-                    })
+                {
+                    Ok(resp) => Ok(Some((resp.content().to_string(), resp.md5().to_string()))),
+                    Err(NacosError::ConfigNotFound(_)) => Ok(None),
+                    Err(error) => Err(anyhow::anyhow!(
+                        "从 Nacos 拉取配置失败(data_id={data_id}, group={group}): {error:?}"
+                    )),
+                }
             },
         )
         .await?;
+        let Some((content, md5)) = fetched else {
+            return Err(StoreError::NotFound(format!(
+                "Nacos 配置不存在(data_id={}, group={}),请先在 Nacos 控制台发布该配置",
+                self.data_id, self.group
+            )));
+        };
         log::info!(
             "已从 Nacos 加载动态配置 [data_id={}, group={}, len={}, md5={}]",
             self.data_id,
             self.group,
-            resp.content().len(),
-            resp.md5()
+            content.len(),
+            md5
         );
-        Ok((resp.content().to_string(), resp.md5().to_string()))
+        Ok((content, md5))
     }
 
     async fn load_config_inner(&self) -> ConfigStoreResult<VersionedConfig> {
@@ -203,50 +214,43 @@ impl NacosConfigStore {
         modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 Nacos 配置", error))?;
         let (config, new_content) =
             validate_and_serialize_yaml_blocking(config, "校验并序列化 Nacos 配置").await?;
+        if cas_md5.trim().is_empty() {
+            return Err(StoreError::Backend(format!(
+                "Nacos 配置缺少 MD5，拒绝执行无 CAS 发布(data_id={}, group={})",
+                self.data_id, self.group
+            )));
+        }
         // 在发布前预留修订号：发布成功后的配置版本必然排在更早的观测事件之后。
         let revision = self.revision_clock.next_revision();
 
-        let use_cas = !cas_md5.is_empty();
         let data_id = self.data_id.clone();
         let group = self.group.clone();
         let publish_data_id = data_id.clone();
         let publish_group = group.clone();
         let success = with_timeout(
-            format!("Nacos publish_config(data_id={data_id}, group={group})"),
+            format!("Nacos publish_config_cas(data_id={data_id}, group={group})"),
             NACOS_OP_TIMEOUT,
             async move {
-                let result = if use_cas {
-                    self.config_service
-                        .publish_config_cas(
-                            data_id,
-                            group,
-                            new_content,
-                            Some("yaml".to_string()),
-                            cas_md5,
-                        )
-                        .await
-                } else {
-                    self.config_service
-                        .publish_config(data_id, group, new_content, Some("yaml".to_string()))
-                        .await
-                };
-                result.map_err(|error| {
-                    anyhow::anyhow!(
-                        "发布配置到 Nacos 失败(data_id={publish_data_id}, group={publish_group}): {error:?}"
+                self.config_service
+                    .publish_config_cas(
+                        data_id,
+                        group,
+                        new_content,
+                        Some("yaml".to_string()),
+                        cas_md5,
                     )
-                })
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "发布配置到 Nacos 失败(data_id={publish_data_id}, group={publish_group}): {error:?}"
+                        )
+                    })
             },
         )
         .await?;
         if !success {
-            if use_cas {
-                return Err(StoreError::Conflict(format!(
-                    "Nacos 配置在修改期间已被其他节点更新(CAS MD5 校验冲突, data_id={}, group={}),请刷新后重试",
-                    self.data_id, self.group
-                )));
-            }
-            return Err(StoreError::Backend(format!(
-                "发布配置到 Nacos 失败:服务端返回 false(data_id={}, group={})",
+            return Err(StoreError::Conflict(format!(
+                "Nacos 配置在修改期间已被其他节点更新(CAS MD5 校验冲突, data_id={}, group={}),请刷新后重试",
                 self.data_id, self.group
             )));
         }

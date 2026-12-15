@@ -149,6 +149,10 @@ dynamic_config:
 > `.{filename}.lock` 排他文件锁串行化多个本机进程的写入。文件锁属于 advisory lock，
 > 人工编辑或其他绕过本存储的工具必须避免与在线写入并发；多主机共享网络文件系统时需确认
 > 底层文件锁语义可靠，生产多副本管理端建议改用 MySQL / Nacos / etcd 配置源。
+>
+> **动态配置源缺失配置契约**：MySQL 无快照行、etcd 无 key 时按空配置启动；File 配置文件不存在时
+> 启动失败（运行期删除保留旧快照）；Nacos 的 `data_id` 必须预先在 Nacos 中发布，缺失时返回
+> `NotFound`，写入始终基于读取到的 MD5 执行 CAS 发布，冲突需刷新后重试。
 
 ### 独立管理端配置 `console.yaml`
 

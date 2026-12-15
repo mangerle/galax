@@ -13,6 +13,7 @@
 > - MySQL 后端采用单表版本化 JSON 快照 `config_snapshots`（见 §7 说明），以 `version` 列作为后端修订号，由通用 `PollingSource` 按可选配置 `dynamic_config.poll.interval_ms`（默认 1000ms，范围 100..=3600000）与 `poll.jitter_ms`（默认 200ms，不大于 interval）轮询版本变化；该模式适合中小规模集群，大规模集群或强实时同步场景建议选用 Nacos / etcd 的推送与 Watch 订阅机制。
 > - etcd v3 后端（`galax-config/src/store/etcd/`）：单键存完整 YAML 快照，写路径以 `mod_revision`/`create_revision` 事务 CAS 串行化，订阅走 Watch + 断线重连全量对账，事件修订号来自 `mod_revision`。
 > - File 后端写入采用同目录唯一临时文件 + `sync_all` + 原子替换，并以 `.{filename}.lock` 排他文件锁串行化多进程写入；锁为 advisory lock，部署契约与限制见 README。
+> - 缺失配置契约：MySQL 无快照行、etcd 无 key 按空配置启动；File 配置文件不存在启动失败（运行期删除保留旧快照）；Nacos `data_id` 必须预发布，缺失返回 `NotFound`，写入强制使用 MD5 CAS 发布，冲突返回 `Conflict`。
 > - 启动配置拆分为网关 `GatewayConfig` 与独立管理端 `ConsoleServerConfig`，各自按配置域组织模型与校验；`DynamicConfig` 只承载网关运行时配置，控制台用户、审计日志、共享登录限流与节点注册由独立管理端数据库（`docs/sql/console.sql`）持久化。
 > - 下文 §1–§3.3 及 §7.1–§7.3 保留 v9 演进背景与设计推导作为历史参考。
 
