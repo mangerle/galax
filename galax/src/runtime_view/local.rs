@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 
 use galax_config::ConfigView;
 use galax_core::Gateway;
-use galax_discovery::DiscoveryClient;
+use galax_discovery::DiscoveryQuery;
 use galax_model::{RuntimeConfig, UpstreamProtocol};
 
 use galax_common::{
@@ -203,7 +203,7 @@ impl LocalRuntimeView {
 }
 
 async fn query_instances(
-    client: Arc<dyn DiscoveryClient>,
+    client: Arc<dyn DiscoveryQuery>,
     services: Vec<(String, String)>,
 ) -> Vec<(String, String, Vec<galax_discovery::ServiceInstance>)> {
     const MAX_CONCURRENT_INSTANCE_QUERIES: usize = 16;

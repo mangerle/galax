@@ -1,6 +1,6 @@
 use super::{CompositeDiscoveryClient, ServiceWatchEntry};
 use crate::ServiceInstance;
-use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 use crate::{DiscoveryError, DiscoveryResult};
 use async_trait::async_trait;
 use futures::future::join_all;
@@ -20,38 +20,13 @@ impl CompositeDiscoveryClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for CompositeDiscoveryClient {
+impl DiscoveryQuery for CompositeDiscoveryClient {
     fn client_name(&self) -> &str {
         "Composite"
     }
 
     fn client_id(&self) -> &str {
         "composite"
-    }
-
-    async fn dispose(&self) -> DiscoveryResult<()> {
-        self.shutdown_token.cancel();
-        self.retry_tasks.lock().abort_all();
-        let entries = self.subscriptions.drain_entries();
-        for (_, entry) in entries {
-            entry.cancelled.store(true, Ordering::Release);
-            entry.abort_aggregator();
-        }
-
-        let clients = self.clients.load_full();
-        let results =
-            Self::fanout_with_timeout(&clients, |c| async move { c.dispose().await }).await;
-        for (client, res) in results {
-            if let Err(e) = res {
-                log::warn!(
-                    "子服务发现客户端 {} [id={}] 停机销毁失败: {:?}",
-                    client.client_name(),
-                    client.client_id(),
-                    e
-                );
-            }
-        }
-        Ok(())
     }
 
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
@@ -139,6 +114,34 @@ impl DiscoveryClient for CompositeDiscoveryClient {
             }
         }
         Ok(result)
+    }
+}
+
+#[async_trait]
+impl DiscoveryClient for CompositeDiscoveryClient {
+    async fn dispose(&self) -> DiscoveryResult<()> {
+        self.shutdown_token.cancel();
+        self.retry_tasks.lock().abort_all();
+        let entries = self.subscriptions.drain_entries();
+        for (_, entry) in entries {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.abort_aggregator();
+        }
+
+        let clients = self.clients.load_full();
+        let results =
+            Self::fanout_with_timeout(&clients, |c| async move { c.dispose().await }).await;
+        for (client, res) in results {
+            if let Err(e) = res {
+                log::warn!(
+                    "子服务发现客户端 {} [id={}] 停机销毁失败: {:?}",
+                    client.client_name(),
+                    client.client_id(),
+                    e
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn watch_service(

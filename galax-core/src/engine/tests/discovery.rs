@@ -1,7 +1,7 @@
 use super::*;
 #[tokio::test]
 async fn test_full_reload_syncs_discovery_sources() {
-    use galax_discovery::DiscoveryClient;
+    use galax_discovery::DiscoveryQuery;
     use galax_model::discovery::ServiceInstance;
 
     fn inst(port: u16) -> ServiceInstance {

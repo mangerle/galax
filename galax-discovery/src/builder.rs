@@ -122,7 +122,7 @@ pub async fn build_discovery_client_from_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::DiscoveryClient;
+    use crate::client::DiscoveryQuery;
     use galax_model::{DiscoveryConfig, ServiceInstance};
     use std::collections::HashMap;
     fn inst(id: &str, ip: &str, port: u16) -> ServiceInstance {

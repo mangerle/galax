@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use galax_model::IpVersion;
 use tokio::sync::watch;
 
-use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 use crate::core::{PullBackend, PullOutcome, ServiceNamePolicy, ServiceScope, SourceCore};
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 
@@ -155,7 +155,7 @@ impl PullBackend for DnsPullBackend {
 }
 
 #[async_trait]
-impl DiscoveryClient for DnsDiscoveryClient {
+impl DiscoveryQuery for DnsDiscoveryClient {
     fn client_name(&self) -> &str {
         self.core.client_name()
     }
@@ -164,16 +164,19 @@ impl DiscoveryClient for DnsDiscoveryClient {
         self.core.client_id()
     }
 
-    async fn dispose(&self) -> DiscoveryResult<()> {
-        self.core.dispose().await
-    }
-
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         self.core.get_instances(service_name).await
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
         self.core.get_services().await
+    }
+}
+
+#[async_trait]
+impl DiscoveryClient for DnsDiscoveryClient {
+    async fn dispose(&self) -> DiscoveryResult<()> {
+        self.core.dispose().await
     }
 
     fn supports_service(&self, service_name: &str) -> bool {

@@ -17,28 +17,34 @@
 
 > 注：运行时活跃连接数（`active_conns`）不属于服务发现静态实例模型，而是维护在 `galax-lb` 的 `LbNode` 中。
 
-### 1.2 客户端特征接口 `DiscoveryClient`
-所有的服务发现源必须实现 `DiscoveryClient` trait，采用基于 `tokio::sync::watch` 的实例快照推送流：
+### 1.2 查询契约 `DiscoveryQuery` 与订阅契约 `DiscoveryClient`
+服务发现源按职责实现两个契约：运行态/管理面只依赖只读查询接口，数据面依赖订阅与生命周期接口。
 
 ```rust
 pub type InstanceSnapshot = Arc<[Arc<ServiceInstance>]>;
 
 #[async_trait]
-pub trait DiscoveryClient: Send + Sync {
+pub trait DiscoveryQuery: Send + Sync {
     // 获取发现客户端名称，如 "Static"、"Nacos"、"Dns"、"Eureka"
     fn client_name(&self) -> &str;
 
     // 获取客户端唯一标识（对应配置 id，用于运行期增删定位）
     fn client_id(&self) -> &str;
 
-    // 优雅释放资源（断开长连接、注销远端订阅等）
-    async fn dispose(&self) -> DiscoveryResult<()> { Ok(()) }
-
     // 获取实例：快照型源读本地快照，订阅型源保持实时远端查询语义
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>>;
 
     // 获取注册中心当前存在的所有微服务名称列表（主要供动态路由发现服务使用）
     async fn get_services(&self) -> DiscoveryResult<Vec<String>>;
+
+    // 获取所有微服务名称及其来源类型
+    async fn get_services_with_source(&self) -> DiscoveryResult<Vec<(String, String)>>;
+}
+
+#[async_trait]
+pub trait DiscoveryClient: DiscoveryQuery {
+    // 优雅释放资源（断开长连接、注销远端订阅等），幂等且不可逆
+    async fn dispose(&self) -> DiscoveryResult<()> { Ok(()) }
 
     // 判断当前发现源是否负责指定服务名（如单服务作用域的 DnsDiscoveryClient）
     fn supports_service(&self, _service_name: &str) -> bool { true }
@@ -53,6 +59,8 @@ pub trait DiscoveryClient: Send + Sync {
     async fn unwatch_service(&self, _service_name: &str) -> DiscoveryResult<()> { Ok(()) }
 }
 ```
+
+服务发现源同时实现两个契约；`CompositeDiscoveryClient` 作为数据面聚合实现 `DiscoveryClient`，运行态视图仅依赖 `Arc<dyn DiscoveryQuery>`，避免获得订阅与停机权限。
 
 统一语义约定：
 - `supports_service` 为 `false` 的服务名，`watch_service` 返回 `Err`；支持但当前无实例时返回空快照流，二者不可混淆。

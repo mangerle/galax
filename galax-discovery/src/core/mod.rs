@@ -27,7 +27,7 @@ pub(crate) use contracts::{
 pub(crate) use lifecycle::Lifecycle;
 pub(crate) use subscribe::SubscribeSource;
 
-use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 use hub::WatchHub;
 use store::SnapshotStore;
@@ -209,24 +209,13 @@ impl SourceCore {
 }
 
 #[async_trait]
-impl DiscoveryClient for SourceCore {
+impl DiscoveryQuery for SourceCore {
     fn client_name(&self) -> &str {
         self.name
     }
 
     fn client_id(&self) -> &str {
         &self.id
-    }
-
-    async fn dispose(&self) -> DiscoveryResult<()> {
-        self.lifecycle.shutdown().await;
-        self.hub.clear();
-        log::info!(
-            "{} 发现源 [id={}] 后台任务已停止，订阅通道已清空",
-            self.name,
-            self.id
-        );
-        Ok(())
     }
 
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
@@ -244,6 +233,20 @@ impl DiscoveryClient for SourceCore {
             return Ok(vec![service.to_string()]);
         }
         Ok(self.store.services())
+    }
+}
+
+#[async_trait]
+impl DiscoveryClient for SourceCore {
+    async fn dispose(&self) -> DiscoveryResult<()> {
+        self.lifecycle.shutdown().await;
+        self.hub.clear();
+        log::info!(
+            "{} 发现源 [id={}] 后台任务已停止，订阅通道已清空",
+            self.name,
+            self.id
+        );
+        Ok(())
     }
 
     fn supports_service(&self, service_name: &str) -> bool {

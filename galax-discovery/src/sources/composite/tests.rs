@@ -1,5 +1,5 @@
 use super::*;
-use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 use crate::{DiscoveryError, DiscoveryResult as Result, ServiceInstance};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -31,25 +31,13 @@ impl MockDiscoveryClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for MockDiscoveryClient {
+impl DiscoveryQuery for MockDiscoveryClient {
     fn client_name(&self) -> &str {
         &self.name
     }
 
     fn client_id(&self) -> &str {
         &self.id
-    }
-
-    fn supports_service(&self, service_name: &str) -> bool {
-        match &self.supported {
-            Some(s) => s == service_name,
-            None => true,
-        }
-    }
-
-    async fn dispose(&self) -> Result<()> {
-        self.disposed.store(true, Ordering::Release);
-        Ok(())
     }
 
     async fn get_instances(&self, _service_name: &str) -> Result<Vec<ServiceInstance>> {
@@ -65,6 +53,21 @@ impl DiscoveryClient for MockDiscoveryClient {
 
     async fn get_services(&self) -> Result<Vec<String>> {
         Ok(vec![])
+    }
+}
+
+#[async_trait]
+impl DiscoveryClient for MockDiscoveryClient {
+    fn supports_service(&self, service_name: &str) -> bool {
+        match &self.supported {
+            Some(s) => s == service_name,
+            None => true,
+        }
+    }
+
+    async fn dispose(&self) -> Result<()> {
+        self.disposed.store(true, Ordering::Release);
+        Ok(())
     }
 
     async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
@@ -146,7 +149,7 @@ impl MockServicesFailureClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for MockServicesFailureClient {
+impl DiscoveryQuery for MockServicesFailureClient {
     fn client_name(&self) -> &str {
         "Static"
     }
@@ -170,7 +173,10 @@ impl DiscoveryClient for MockServicesFailureClient {
             Ok(vec!["svc-a".to_string(), "svc-b".to_string()])
         }
     }
+}
 
+#[async_trait]
+impl DiscoveryClient for MockServicesFailureClient {
     async fn watch_service(
         &self,
         _service_name: &str,
@@ -246,7 +252,7 @@ struct FlakyFetchClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for FlakyFetchClient {
+impl DiscoveryQuery for FlakyFetchClient {
     fn client_name(&self) -> &str {
         "Nacos"
     }
@@ -269,7 +275,10 @@ impl DiscoveryClient for FlakyFetchClient {
     async fn get_services(&self) -> Result<Vec<String>> {
         Ok(vec![])
     }
+}
 
+#[async_trait]
+impl DiscoveryClient for FlakyFetchClient {
     async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
         let initial: InstanceSnapshot = self
             .get_instances(service_name)
@@ -375,7 +384,7 @@ struct ManualPushClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for ManualPushClient {
+impl DiscoveryQuery for ManualPushClient {
     fn client_name(&self) -> &str {
         "Static"
     }
@@ -391,7 +400,10 @@ impl DiscoveryClient for ManualPushClient {
     async fn get_services(&self) -> Result<Vec<String>> {
         Ok(vec![])
     }
+}
 
+#[async_trait]
+impl DiscoveryClient for ManualPushClient {
     async fn watch_service(
         &self,
         _service_name: &str,
@@ -524,7 +536,7 @@ struct SlowRemoveClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for SlowRemoveClient {
+impl DiscoveryQuery for SlowRemoveClient {
     fn client_name(&self) -> &str {
         "Slow"
     }
@@ -542,7 +554,10 @@ impl DiscoveryClient for SlowRemoveClient {
     async fn get_services(&self) -> Result<Vec<String>> {
         Ok(vec![])
     }
+}
 
+#[async_trait]
+impl DiscoveryClient for SlowRemoveClient {
     async fn watch_service(&self, service_name: &str) -> Result<watch::Receiver<InstanceSnapshot>> {
         let initial: InstanceSnapshot = self
             .get_instances(service_name)
@@ -593,7 +608,7 @@ struct AlwaysFailApplicableClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for AlwaysFailApplicableClient {
+impl DiscoveryQuery for AlwaysFailApplicableClient {
     fn client_name(&self) -> &str {
         "Nacos"
     }
@@ -613,7 +628,10 @@ impl DiscoveryClient for AlwaysFailApplicableClient {
     async fn get_services(&self) -> Result<Vec<String>> {
         Ok(vec![])
     }
+}
 
+#[async_trait]
+impl DiscoveryClient for AlwaysFailApplicableClient {
     async fn watch_service(
         &self,
         _service_name: &str,
@@ -708,7 +726,7 @@ struct ReconnectDiscoveryClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for ReconnectDiscoveryClient {
+impl DiscoveryQuery for ReconnectDiscoveryClient {
     fn client_name(&self) -> &str {
         "Reconnect"
     }
@@ -724,7 +742,10 @@ impl DiscoveryClient for ReconnectDiscoveryClient {
     async fn get_services(&self) -> Result<Vec<String>> {
         Ok(vec!["svc".to_string()])
     }
+}
 
+#[async_trait]
+impl DiscoveryClient for ReconnectDiscoveryClient {
     async fn watch_service(
         &self,
         _service_name: &str,

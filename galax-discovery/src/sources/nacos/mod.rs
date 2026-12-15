@@ -6,7 +6,7 @@ use nacos_sdk::api::naming::{NamingService, NamingServiceBuilder};
 use nacos_sdk::api::props::ClientProps;
 use tokio::sync::watch;
 
-use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 use crate::core::registry::WatchSender;
 use crate::core::{SubscribeBackend, SubscribeSource};
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
@@ -134,7 +134,7 @@ impl NacosDiscoveryClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for NacosDiscoveryClient {
+impl DiscoveryQuery for NacosDiscoveryClient {
     fn client_name(&self) -> &str {
         self.source.client_name()
     }
@@ -143,16 +143,19 @@ impl DiscoveryClient for NacosDiscoveryClient {
         self.source.client_id()
     }
 
-    async fn dispose(&self) -> DiscoveryResult<()> {
-        self.source.dispose().await
-    }
-
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         self.source.get_instances(service_name).await
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
         self.source.get_services().await
+    }
+}
+
+#[async_trait]
+impl DiscoveryClient for NacosDiscoveryClient {
+    async fn dispose(&self) -> DiscoveryResult<()> {
+        self.source.dispose().await
     }
 
     async fn watch_service(

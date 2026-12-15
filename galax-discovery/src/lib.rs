@@ -6,7 +6,7 @@ mod metrics;
 mod sources;
 
 pub use builder::build_discovery_client_from_config;
-pub use client::{DiscoveryClient, InstanceSnapshot};
+pub use client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 pub use error::{DiscoveryError, DiscoveryResult};
 pub use galax_model::ServiceInstance;
 pub use metrics::DiscoveryMetrics;

@@ -9,7 +9,7 @@ use super::Lifecycle;
 use super::contracts::SubscribeBackend;
 use super::registry::{SubscriptionRegistry, WatchSender};
 use super::store::to_snapshot;
-use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 
 /// 订阅条目包装：在协议条目之外记录自动清理监控是否已启动。
@@ -123,7 +123,7 @@ impl<B: SubscribeBackend> SubscribeSource<B> {
 }
 
 #[async_trait]
-impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
+impl<B: SubscribeBackend> DiscoveryQuery for SubscribeSource<B> {
     fn client_name(&self) -> &str {
         self.name
     }
@@ -132,6 +132,25 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
         &self.id
     }
 
+    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
+        self.ensure_active()?;
+        self.backend
+            .fetch_service(service_name)
+            .await
+            .map_err(|error| error.with_source_id(&self.id))
+    }
+
+    async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
+        self.ensure_active()?;
+        self.backend
+            .list_services()
+            .await
+            .map_err(|error| error.with_source_id(&self.id))
+    }
+}
+
+#[async_trait]
+impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
     async fn dispose(&self) -> DiscoveryResult<()> {
         self.lifecycle.shutdown().await;
         let entries = self.subscriptions.drain_entries();
@@ -166,22 +185,6 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
         });
         join_all(tasks).await;
         Ok(())
-    }
-
-    async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
-        self.ensure_active()?;
-        self.backend
-            .fetch_service(service_name)
-            .await
-            .map_err(|error| error.with_source_id(&self.id))
-    }
-
-    async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
-        self.ensure_active()?;
-        self.backend
-            .list_services()
-            .await
-            .map_err(|error| error.with_source_id(&self.id))
     }
 
     async fn watch_service(

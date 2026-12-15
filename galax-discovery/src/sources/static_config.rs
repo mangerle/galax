@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::watch;
 
-use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 use crate::core::{ServiceNamePolicy, ServiceScope, SourceCore};
 use crate::{DiscoveryResult, ServiceInstance};
 
@@ -37,7 +37,7 @@ impl StaticDiscoveryClient {
 }
 
 #[async_trait]
-impl DiscoveryClient for StaticDiscoveryClient {
+impl DiscoveryQuery for StaticDiscoveryClient {
     fn client_name(&self) -> &str {
         self.core.client_name()
     }
@@ -46,16 +46,19 @@ impl DiscoveryClient for StaticDiscoveryClient {
         self.core.client_id()
     }
 
-    async fn dispose(&self) -> DiscoveryResult<()> {
-        self.core.dispose().await
-    }
-
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
         self.core.get_instances(service_name).await
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
         self.core.get_services().await
+    }
+}
+
+#[async_trait]
+impl DiscoveryClient for StaticDiscoveryClient {
+    async fn dispose(&self) -> DiscoveryResult<()> {
+        self.core.dispose().await
     }
 
     fn supports_service(&self, service_name: &str) -> bool {

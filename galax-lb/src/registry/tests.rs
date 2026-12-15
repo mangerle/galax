@@ -1,6 +1,6 @@
 use super::*;
 use galax_discovery::{
-    CompositeDiscoveryClient, DiscoveryError, DiscoveryResult, InstanceSnapshot,
+    CompositeDiscoveryClient, DiscoveryError, DiscoveryQuery, DiscoveryResult, InstanceSnapshot,
 };
 use parking_lot::Mutex as ParkingMutex;
 use std::collections::HashMap as StdHashMap;
@@ -26,7 +26,7 @@ struct FlakyDiscoveryClient {
     watch_tx: ParkingMutex<Option<watch::Sender<InstanceSnapshot>>>,
 }
 
-impl DiscoveryClient for FlakyDiscoveryClient {
+impl DiscoveryQuery for FlakyDiscoveryClient {
     fn client_name(&self) -> &str {
         "Flaky"
     }
@@ -75,7 +75,9 @@ impl DiscoveryClient for FlakyDiscoveryClient {
     {
         Box::pin(async move { Ok(vec![]) })
     }
+}
 
+impl DiscoveryClient for FlakyDiscoveryClient {
     fn watch_service<'life0, 'life1, 'async_trait>(
         &'life0 self,
         service_name: &'life1 str,
