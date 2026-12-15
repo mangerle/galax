@@ -219,8 +219,16 @@ async fn handle_event(ctx: &EtcdWatchContext, event: &Event) {
 /// 大配置的指纹计算、重复解析判断与 YAML 解析统一卸载到阻塞线程池，且内容所有权
 /// 一次性移入任务中复用，消除异步工作线程扫描与整份内容克隆的双重开销。
 async fn handle_external_content(ctx: &EtcdWatchContext, content: String, revision: u64) {
-    let emitter = ctx.emitter.clone();
-    let key = ctx.key.clone();
+    process_external_content(ctx.emitter.clone(), ctx.key.clone(), content, revision).await;
+}
+
+/// 在阻塞线程池执行外部内容去重、解析与广播。
+async fn process_external_content(
+    emitter: ChangeEmitter,
+    key: String,
+    content: String,
+    revision: u64,
+) {
     let parsed = tokio::task::spawn_blocking(move || {
         let fingerprint = ChangeEmitter::fingerprint(&content);
         if emitter.is_fingerprint_known(fingerprint) {
@@ -244,7 +252,7 @@ async fn handle_external_content(ctx: &EtcdWatchContext, content: String, revisi
     })
     .await;
     if let Err(error) = parsed {
-        log::error!("etcd 动态配置解析任务异常退出 [key={}]: {error}", ctx.key);
+        log::error!("etcd 动态配置解析任务异常退出: {error}");
     }
 }
 
@@ -253,5 +261,36 @@ async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Duration) -> 
     tokio::select! {
         _ = tokio::time::sleep(duration) => true,
         _ = shutdown.cancelled() => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::contracts::ConfigChange;
+
+    #[tokio::test]
+    async fn external_content_deduplicates_and_records_invalid_payload() {
+        let emitter = ChangeEmitter::new();
+        let mut rx = emitter.subscribe();
+        let valid = "routes: []\nglobal_plugins: []\nservices: {}\n".to_string();
+
+        process_external_content(emitter.clone(), "test-key".to_string(), valid.clone(), 5).await;
+        let change = rx.try_recv().expect("首次外部内容应广播快照");
+        match change {
+            ConfigChange::Snapshot { revision, .. } => assert_eq!(revision, 5),
+            ConfigChange::Invalidated => panic!("etcd 推送不应广播失效事件"),
+        }
+
+        process_external_content(emitter.clone(), "test-key".to_string(), valid, 6).await;
+        assert!(rx.try_recv().is_err(), "相同内容不应重复广播");
+
+        let invalid = "routes: \"not-a-list\"\n".to_string();
+        process_external_content(emitter.clone(), "test-key".to_string(), invalid.clone(), 7).await;
+        assert!(
+            emitter.is_content_known(&invalid),
+            "非法内容应记录指纹以避免重复解析刷屏"
+        );
+        assert!(rx.try_recv().is_err(), "非法内容不得广播快照");
     }
 }

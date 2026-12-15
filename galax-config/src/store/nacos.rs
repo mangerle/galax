@@ -9,6 +9,7 @@ use nacos_sdk::api::config::{
 use nacos_sdk::api::error::Error as NacosError;
 use nacos_sdk::api::props::ClientProps;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::parse_dynamic_config;
@@ -309,48 +310,13 @@ impl ConfigChangeSource for NacosChangeSource {
             ))
         })?;
 
-        let pending = listener.pending.clone();
-        let wake = listener.wake.clone();
         let shutdown = CancellationToken::new();
-        let task_shutdown = shutdown.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let notified = wake.notified();
-                let pending_push = pending.lock().take();
-                let pending_push = match pending_push {
-                    Some(pending_push) => pending_push,
-                    None => {
-                        tokio::select! {
-                            _ = notified => continue,
-                            _ = task_shutdown.cancelled() => {
-                                log::info!("Nacos 配置监听消费任务收到停机信号，退出");
-                                break;
-                            }
-                        }
-                    }
-                };
-                let emitter_ref = emitter.clone();
-                if let Err(error) = tokio::task::spawn_blocking(move || {
-                    let PendingConfigPush { content, revision } = pending_push;
-                    if emitter_ref.is_content_known(&content) {
-                        return;
-                    }
-                    match parse_dynamic_config(&content) {
-                        Ok(new_config) => {
-                            emitter_ref.emit_content(&content, new_config, revision);
-                        }
-                        Err(error) => {
-                            emitter_ref.mark_content_seen(&content);
-                            log::error!("Nacos 动态配置热重载解析失败: {:?}", error);
-                        }
-                    }
-                })
-                .await
-                {
-                    log::error!("Nacos 配置解析任务执行失败: {error}");
-                }
-            }
-        });
+        let task = spawn_nacos_consumer(
+            listener.pending.clone(),
+            listener.wake.clone(),
+            emitter,
+            shutdown.clone(),
+        );
         log::info!(
             "Nacos 动态配置监听已启动 [data_id={}, group={}]",
             self.data_id,
@@ -358,6 +324,53 @@ impl ConfigChangeSource for NacosChangeSource {
         );
         Ok(ChangeSubscription::new("Nacos 配置监听", shutdown, task))
     }
+}
+
+/// 启动 Nacos 推送消费任务：串行消费合并邮箱，去重、解析并广播带修订号快照。
+fn spawn_nacos_consumer(
+    pending: Arc<parking_lot::Mutex<Option<PendingConfigPush>>>,
+    wake: Arc<tokio::sync::Notify>,
+    emitter: ChangeEmitter,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let notified = wake.notified();
+            let pending_push = pending.lock().take();
+            let pending_push = match pending_push {
+                Some(pending_push) => pending_push,
+                None => {
+                    tokio::select! {
+                        _ = notified => continue,
+                        _ = shutdown.cancelled() => {
+                            log::info!("Nacos 配置监听消费任务收到停机信号，退出");
+                            break;
+                        }
+                    }
+                }
+            };
+            let emitter_ref = emitter.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                let PendingConfigPush { content, revision } = pending_push;
+                if emitter_ref.is_content_known(&content) {
+                    return;
+                }
+                match parse_dynamic_config(&content) {
+                    Ok(new_config) => {
+                        emitter_ref.emit_content(&content, new_config, revision);
+                    }
+                    Err(error) => {
+                        emitter_ref.mark_content_seen(&content);
+                        log::error!("Nacos 动态配置热重载解析失败: {:?}", error);
+                    }
+                }
+            })
+            .await
+            {
+                log::error!("Nacos 配置解析任务执行失败: {error}");
+            }
+        }
+    })
 }
 
 /// Nacos 配置变更监听器。
@@ -398,8 +411,113 @@ impl ConfigChangeListener for NacosConfigListener {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use super::*;
     use crate::parse_dynamic_config;
+    use crate::store::contracts::ConfigChange;
     use galax_model::{DynamicConfig, Predicates, RouteDefinition, RuntimeConfig};
+
+    const VALID_DYNAMIC_YAML: &str = "routes: []\nglobal_plugins: []\nservices: {}\n";
+
+    #[tokio::test]
+    async fn consumer_deduplicates_updates_and_stops_gracefully() {
+        let emitter = ChangeEmitter::new();
+        let mut rx = emitter.subscribe();
+        let pending = Arc::new(parking_lot::Mutex::new(None));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let shutdown = CancellationToken::new();
+        let task = spawn_nacos_consumer(
+            pending.clone(),
+            wake.clone(),
+            emitter.clone(),
+            shutdown.clone(),
+        );
+
+        *pending.lock() = Some(PendingConfigPush {
+            content: VALID_DYNAMIC_YAML.to_string(),
+            revision: 1,
+        });
+        wake.notify_one();
+        let change = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("首次推送应触发广播")
+            .expect("广播通道应保持打开");
+        match change {
+            ConfigChange::Snapshot { revision, .. } => assert_eq!(revision, 1),
+            ConfigChange::Invalidated => panic!("Nacos 推送不应广播失效事件"),
+        }
+
+        *pending.lock() = Some(PendingConfigPush {
+            content: VALID_DYNAMIC_YAML.to_string(),
+            revision: 2,
+        });
+        wake.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "相同推送内容应被指纹去重"
+        );
+
+        let invalid = "routes: \"not-a-list\"\n".to_string();
+        *pending.lock() = Some(PendingConfigPush {
+            content: invalid.clone(),
+            revision: 3,
+        });
+        wake.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !emitter.is_content_known(&invalid) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("非法推送应被记录为已观测内容，避免重复解析");
+        assert!(rx.try_recv().is_err(), "非法推送不得广播事件");
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("消费任务应响应停机信号退出")
+            .expect("消费任务不应 panic");
+    }
+
+    #[test]
+    fn listener_merges_latest_push_and_assigns_monotonic_revision() {
+        let listener = NacosConfigListener {
+            pending: Arc::new(parking_lot::Mutex::new(None)),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            revision_clock: RevisionClock::new(),
+        };
+        let response = |content: &str| {
+            ConfigResponse::new(
+                "data-id".to_string(),
+                "DEFAULT_GROUP".to_string(),
+                "public".to_string(),
+                content.to_string(),
+                "yaml".to_string(),
+                "md5".to_string(),
+            )
+        };
+        ConfigChangeListener::notify(&listener, response("first"));
+        assert_eq!(
+            listener
+                .pending
+                .lock()
+                .as_ref()
+                .expect("首次推送应写入邮箱")
+                .revision,
+            1
+        );
+        ConfigChangeListener::notify(&listener, response("second"));
+        let pending = listener.pending.lock();
+        let pending = pending.as_ref().expect("第二次推送应写入邮箱");
+        assert_eq!(pending.content, "second");
+        assert_eq!(
+            pending.revision, 2,
+            "推送合并邮箱应保留最新内容与更大修订号"
+        );
+    }
 
     /// 纯单元测试(不连网):模拟 modify_all 的序列化路径
     /// (闭包修改 → validate → yaml_serde::to_string → parse_dynamic_config),

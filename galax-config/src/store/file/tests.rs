@@ -1,7 +1,8 @@
 use super::*;
 use crate::store::file::watcher::effective_parent;
 use crate::store::{
-    ChangeMask, ConfigBackend, ConfigNotification, ConfigRuntime, ConfigStoreResult, StoreError,
+    ChangeMask, ConfigBackend, ConfigChangeSource, ConfigNotification, ConfigRuntime,
+    ConfigStoreResult, StoreError,
 };
 use galax_model::RouteDefinition;
 use std::fs;
@@ -452,4 +453,40 @@ async fn test_multiple_store_instances_share_file_lock_without_lost_updates() {
         12,
         "排他文件锁应串行化多实例读改写，避免丢失更新"
     );
+}
+
+#[tokio::test]
+async fn test_file_change_source_start_fails_when_parent_missing() {
+    let dir = temp_dir("source-start-fail");
+    let path = dir.join("dynamic.yaml");
+    fs::write(&path, "routes: []\nglobal_plugins: []\nservices: {}\n").unwrap();
+    let store = FileConfigStore::new(&path).expect("FileConfigStore 应创建成功");
+    let source = store.change_source();
+    fs::remove_dir_all(&dir).unwrap();
+
+    let error = match source.start(crate::store::ChangeEmitter::new()).await {
+        Ok(_) => panic!("监听父目录缺失时推送源启动应失败"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, StoreError::Backend(_)));
+    assert!(
+        format!("{error}").contains("监听"),
+        "启动失败应包含监听上下文: {error}"
+    );
+}
+
+#[tokio::test]
+async fn test_file_change_source_graceful_shutdown_returns_promptly() {
+    let (_path, backend) = setup(
+        "source-graceful-shutdown",
+        "routes: []\nglobal_plugins: []\nservices: {}\n",
+    );
+    let source = backend.change_source();
+    let subscription = source
+        .start(crate::store::ChangeEmitter::new())
+        .await
+        .expect("文件变更源应启动成功");
+    tokio::time::timeout(Duration::from_secs(1), subscription.shutdown())
+        .await
+        .expect("文件变更监听任务应在限定时间内优雅退出");
 }
