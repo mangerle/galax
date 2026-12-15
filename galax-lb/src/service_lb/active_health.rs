@@ -138,9 +138,12 @@ impl ActiveHealthTracker {
                 );
             }
             None => {
+                // 禁用时同步清空实例健康状态与调度进度，避免重新启用时继承陈旧状态
                 self.config
                     .store(Arc::new(HealthCheckRuntimeConfig::default()));
+                self.health_map.store(Arc::new(HashMap::new()));
                 self.health_backends.store(Arc::new(HashMap::new()));
+                *self.last_check_at.lock() = None;
                 log::info!("服务 [{}] 的健康检查已禁用", service_name);
             }
         }
@@ -402,5 +405,56 @@ mod tests {
                 .is_some(),
             "到达检查间隔后应允许再次抢占"
         );
+    }
+
+    fn test_node(id: &str) -> Arc<LbNode> {
+        Arc::new(LbNode::new(Arc::new(ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "svc".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 8080,
+            metadata: HashMap::new(),
+            weight: 100,
+            sni_host: None,
+        })))
+    }
+
+    #[test]
+    fn test_disable_clears_health_state_before_reenable() {
+        let cfg = HealthCheckConfig {
+            check_type: HealthCheckType::Tcp,
+            path: "/health".to_string(),
+            interval_secs: 10,
+            timeout_ms: 100,
+            consecutive_success: 2,
+            consecutive_failure: 2,
+            parallel: false,
+        };
+        let nodes = vec![test_node("a")];
+        let tracker = ActiveHealthTracker::new("svc", &nodes, Some(&cfg));
+        let old_state = tracker
+            .health_map
+            .load()
+            .get("a")
+            .cloned()
+            .expect("启用时应为实例建立健康状态");
+        assert!(old_state.observe_health(false, 2));
+        assert!(!old_state.ready());
+
+        tracker.reconfigure("svc", &nodes, None);
+        assert!(!tracker.is_enabled());
+        assert!(
+            tracker.health_map.load().is_empty(),
+            "禁用后必须清空陈旧实例健康状态"
+        );
+
+        tracker.reconfigure("svc", &nodes, Some(&cfg));
+        let fresh_state = tracker
+            .health_map
+            .load()
+            .get("a")
+            .cloned()
+            .expect("重新启用应重新建立状态");
+        assert!(fresh_state.ready(), "重新启用不得继承禁用前的不健康状态");
     }
 }
