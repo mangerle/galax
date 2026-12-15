@@ -11,11 +11,8 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::hash_map::RandomState;
-use std::future::Future;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -26,8 +23,10 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use tokio::sync::{OnceCell, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use super::contracts::notify_external_snapshot;
-use crate::store::{ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
+use super::contracts::{
+    ConfigChange, ConfigModify, ConfigStore, ConfigStoreResult, Jitter, StoreError,
+    decode_json_snapshot_blocking, validate_and_serialize_json_blocking, with_timeout,
+};
 
 use galax_model::DynamicConfig;
 
@@ -43,21 +42,6 @@ const VERSION_POLL_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL_INTERVAL_MS: u64 = 1000;
 /// 轮询抖动上限(毫秒)。
 const POLL_JITTER_MAX_MS: u64 = 200;
-
-/// 为异步数据库操作包裹统一超时，超时返回 [`StoreError::Timeout`]，内部业务错误原样透传。
-async fn with_query_timeout<T, F>(operation: &str, fut: F) -> Result<T>
-where
-    F: Future<Output = Result<T>>,
-{
-    tokio::time::timeout(QUERY_TIMEOUT, fut)
-        .await
-        .map_err(|_| {
-            anyhow::Error::new(StoreError::Timeout {
-                operation: operation.to_string(),
-                timeout_ms: QUERY_TIMEOUT.as_millis() as u64,
-            })
-        })?
-}
 
 pub use galax_model::secret::mask_mysql_url;
 
@@ -87,21 +71,10 @@ fn parse_mysql_options(raw: &str, tls_sni_servername: Option<&str>) -> Result<My
     Ok(opts)
 }
 
-/// 从 JSON 文本反序列化 [`DynamicConfig`] 并兜底生成发现源 ID。
-fn decode_snapshot(json_str: &str) -> Result<DynamicConfig> {
-    let mut cfg: DynamicConfig =
-        serde_json::from_str(json_str).context("反序列化 MySQL 配置快照 JSON 失败")?;
-    for src in &mut cfg.discovery_sources {
-        src.ensure_id();
-    }
-    crate::store::validate_dynamic_config(&mut cfg)?;
-    Ok(cfg)
-}
-
 /// 基于 MySQL 单表版本化快照的动态配置仓库。
 pub struct MysqlConfigStore {
     pool: MySqlPool,
-    event_tx: broadcast::Sender<ConfigNotification>,
+    event_tx: broadcast::Sender<ConfigChange>,
     poller_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_token: CancellationToken,
     /// `subscribe()` 首轮全量建基线时暂存，供紧随其后的 `load_config()` 复用，避免启动期双倍查库。
@@ -151,21 +124,27 @@ impl MysqlConfigStore {
     async fn try_new(url: &str, tls_sni_servername: Option<&str>) -> Result<Self> {
         let masked = mask_mysql_url(url);
         let opts = parse_mysql_options(url, tls_sni_servername)?;
-        let pool = tokio::time::timeout(
+        let pool = with_timeout(
+            format!("连接 MySQL 配置仓库({masked})"),
             CONNECT_TIMEOUT,
-            MySqlPoolOptions::new()
-                .max_connections(8)
-                .connect_with(opts),
+            async {
+                MySqlPoolOptions::new()
+                    .max_connections(8)
+                    .connect_with(opts)
+                    .await
+                    .with_context(|| format!("连接 MySQL 配置仓库失败: {masked}"))
+            },
         )
         .await
-        .map_err(|_| anyhow::anyhow!("连接 MySQL 配置仓库超时(5s): {masked}"))?
-        .with_context(|| format!("连接 MySQL 配置仓库失败: {masked}"))?;
+        .map_err(anyhow::Error::new)?;
 
-        with_query_timeout(
+        with_timeout(
             "检查 MySQL 配置快照表",
+            QUERY_TIMEOUT,
             Self::verify_schema_ready(&pool, &masked),
         )
-        .await?;
+        .await
+        .map_err(anyhow::Error::new)?;
 
         let (event_tx, _) = broadcast::channel(64);
         Ok(Self {
@@ -203,9 +182,9 @@ impl MysqlConfigStore {
 
         match row {
             Some((ver, raw)) => {
-                let cfg = tokio::task::spawn_blocking(move || decode_snapshot(&raw))
+                let cfg = decode_json_snapshot_blocking(raw, "解析 MySQL 配置快照")
                     .await
-                    .context("解析 MySQL 配置快照任务 join 失败")??;
+                    .map_err(anyhow::Error::new)?;
                 Ok(Some((ver, cfg)))
             }
             None => Ok(None),
@@ -216,8 +195,9 @@ impl MysqlConfigStore {
     async fn ensure_poller_started(&self) {
         self.poller_started
             .get_or_init(|| async move {
-                let initial_ver = match with_query_timeout(
+                let initial_ver = match with_timeout(
                     "MySQL poller 初始基线",
+                    QUERY_TIMEOUT,
                     Self::fetch_snapshot(&self.pool),
                 )
                 .await
@@ -250,19 +230,15 @@ impl MysqlConfigStore {
 /// 后台版本号轮询循环：每 ~1s 检查一次 `version`，仅外部版本变化时拉取完整快照并交由上层统一 diff。
 async fn run_poller_loop(
     pool: MySqlPool,
-    event_tx: broadcast::Sender<ConfigNotification>,
+    event_tx: broadcast::Sender<ConfigChange>,
     shutdown: CancellationToken,
     last_version: Arc<AtomicI64>,
 ) {
-    let seq = AtomicU64::new(0);
-    let mut jitter_state = RandomState::new().build_hasher().finish().wrapping_add(1);
+    let mut jitter = Jitter::from_entropy();
 
     loop {
-        jitter_state = jitter_state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let jitter = (jitter_state >> 32) % POLL_JITTER_MAX_MS;
-        let sleep_dur = Duration::from_millis(POLL_INTERVAL_MS + jitter);
+        let sleep_dur =
+            Duration::from_millis(POLL_INTERVAL_MS + jitter.next_ms(POLL_JITTER_MAX_MS));
 
         tokio::select! {
             _ = tokio::time::sleep(sleep_dur) => {}
@@ -272,48 +248,48 @@ async fn run_poller_loop(
             }
         }
 
-        let current_ver = match tokio::time::timeout(
-            VERSION_POLL_TIMEOUT,
-            sqlx::query_scalar::<_, i64>(
-                "SELECT version FROM config_snapshots WHERE config_key = ?",
-            )
-            .bind(GLOBAL_CONFIG_KEY)
-            .fetch_optional(&pool),
-        )
-        .await
-        {
-            Ok(Ok(Some(v))) => v,
-            Ok(Ok(None)) => 0,
-            Ok(Err(e)) => {
-                log::warn!("MySQL 轮询查询配置版本失败: {:?}", e);
-                continue;
-            }
-            Err(_) => {
-                log::warn!("MySQL 轮询查询配置版本超时(1s)");
-                continue;
-            }
-        };
+        let current_ver =
+            match with_timeout("MySQL 轮询查询配置版本", VERSION_POLL_TIMEOUT, async {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT version FROM config_snapshots WHERE config_key = ?",
+                )
+                .bind(GLOBAL_CONFIG_KEY)
+                .fetch_optional(&pool)
+                .await
+                .context("MySQL 轮询查询配置版本失败")
+            })
+            .await
+            {
+                Ok(Some(v)) => v,
+                Ok(None) => 0,
+                Err(error) => {
+                    log::warn!("MySQL 轮询查询配置版本失败，保留旧基线等待下次重试: {error}");
+                    continue;
+                }
+            };
 
         if current_ver == last_version.load(Ordering::Acquire) {
             continue;
         }
 
-        let fetched = with_query_timeout("MySQL poller 拉取新版本快照", async {
-            MysqlConfigStore::fetch_snapshot(&pool).await
-        })
+        let fetched = with_timeout(
+            "MySQL poller 拉取新版本快照",
+            QUERY_TIMEOUT,
+            MysqlConfigStore::fetch_snapshot(&pool),
+        )
         .await;
 
         let (fetched_ver, new_cfg) = match fetched {
             Ok(Some((v, cfg))) => (v, cfg),
             Ok(None) => (0, DynamicConfig::default()),
-            Err(e) => {
-                log::warn!("MySQL poller 拉取新版本快照失败，保留旧基线: {:?}", e);
+            Err(error) => {
+                log::warn!("MySQL poller 拉取新版本快照失败，保留旧基线: {error:?}");
                 continue;
             }
         };
 
         last_version.store(fetched_ver, Ordering::Release);
-        notify_external_snapshot(&event_tx, &seq, Arc::new(new_cfg));
+        let _ = event_tx.send(ConfigChange::snapshot(new_cfg));
     }
 }
 
@@ -323,42 +299,36 @@ impl ConfigStore for MysqlConfigStore {
         if let Some(cached) = self.initial_cache.lock().take() {
             return Ok(cached);
         }
-        let snapshot = with_query_timeout("读取 MySQL 配置快照", Self::fetch_snapshot(&self.pool))
-            .await
-            .map_err(|error| StoreError::from_anyhow("读取 MySQL 配置快照", error))?;
+        let snapshot = with_timeout(
+            "读取 MySQL 配置快照",
+            QUERY_TIMEOUT,
+            Self::fetch_snapshot(&self.pool),
+        )
+        .await?;
         Ok(snapshot.map(|(_, cfg)| cfg).unwrap_or_default())
     }
 
-    async fn modify_all_snapshot(
-        &self,
-        modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
-        let mut tx = with_query_timeout("开启 MySQL 配置事务", async {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
+        let mut tx = with_timeout("开启 MySQL 配置事务", QUERY_TIMEOUT, async {
             self.pool.begin().await.context("开启 MySQL 事务失败")
         })
-        .await
-        .map_err(|error| StoreError::from_anyhow("开启 MySQL 配置事务", error))?;
+        .await?;
 
-        let row: Option<(i64, String)> = with_query_timeout("锁定并读取 MySQL 配置快照", async {
-            sqlx::query_as(
-                "SELECT version, content FROM config_snapshots WHERE config_key = ? FOR UPDATE",
-            )
-            .bind(GLOBAL_CONFIG_KEY)
-            .fetch_optional(&mut *tx)
-            .await
-            .context("锁定读取 MySQL 配置快照失败")
-        })
-        .await
-        .map_err(|error| StoreError::from_anyhow("锁定并读取 MySQL 配置快照", error))?;
+        let row: Option<(i64, String)> =
+            with_timeout("锁定并读取 MySQL 配置快照", QUERY_TIMEOUT, async {
+                sqlx::query_as(
+                    "SELECT version, content FROM config_snapshots WHERE config_key = ? FOR UPDATE",
+                )
+                .bind(GLOBAL_CONFIG_KEY)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("锁定读取 MySQL 配置快照失败")
+            })
+            .await?;
 
         let (prev_ver, mut config) = match row {
             Some((ver, raw)) => {
-                let decoded = tokio::task::spawn_blocking(move || decode_snapshot(&raw))
-                    .await
-                    .map_err(|error| {
-                        StoreError::from_anyhow("解析 MySQL 配置快照任务 join 失败", error.into())
-                    })?
-                    .map_err(|error| StoreError::from_anyhow("解析 MySQL 配置快照", error))?;
+                let decoded = decode_json_snapshot_blocking(raw, "解析 MySQL 配置快照").await?;
                 (ver, decoded)
             }
             None => (0, DynamicConfig::default()),
@@ -367,19 +337,11 @@ impl ConfigStore for MysqlConfigStore {
         // 直接透传闭包及全量校验返回的原始 StoreError，绝不以字符串化覆盖错误类型
         modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 MySQL 配置", error))?;
 
-        let (config, json) = tokio::task::spawn_blocking(move || {
-            crate::store::validate_dynamic_config(&mut config)?;
-            serde_json::to_string(&config)
-                .map(|json| (config, json))
-                .map_err(|e| StoreError::Backend(format!("序列化 MySQL 配置快照 JSON: {e}")))
-        })
-        .await
-        .map_err(|error| {
-            StoreError::from_anyhow("校验或序列化 MySQL 配置快照任务 join 失败", error.into())
-        })??;
+        let (config, json) =
+            validate_and_serialize_json_blocking(config, "校验并序列化 MySQL 配置快照").await?;
         *self.initial_cache.lock() = None;
 
-        with_query_timeout("写回 MySQL 配置快照并提交", async {
+        with_timeout("写回 MySQL 配置快照并提交", QUERY_TIMEOUT, async {
             sqlx::query(
                 "INSERT INTO config_snapshots (config_key, version, content)
                  VALUES (?, 1, ?)
@@ -391,25 +353,20 @@ impl ConfigStore for MysqlConfigStore {
             .await
             .context("更新 MySQL 配置快照失败")?;
             tx.commit().await.context("提交 MySQL 事务失败")?;
-            Ok(())
+            Ok::<(), anyhow::Error>(())
         })
-        .await
-        .map_err(|error| StoreError::from_anyhow("写回 MySQL 配置快照", error))?;
+        .await?;
         self.last_version
             .fetch_max(prev_ver.saturating_add(1), Ordering::AcqRel);
         Ok(Arc::new(config))
     }
 
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>> {
         self.ensure_poller_started().await;
         Ok(self.event_tx.subscribe())
     }
 
     fn shutdown(&self) {
         self.stop_poller();
-    }
-
-    fn notification_carries_snapshot(&self) -> bool {
-        true
     }
 }

@@ -15,8 +15,12 @@ pub use nacos::{NacosConfigParams, NacosConfigStore};
 
 use crate::startup::DynamicConfigSpec;
 pub use contracts::{
-    ChangeMask, ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, DiscoveryDiff,
-    StoreError, diff_configs, map_validation_error, validate_dynamic_config,
+    ChangeMask, ConfigChange, ConfigModify, ConfigNotification, ConfigRuntime, ConfigStore,
+    ConfigStoreResult, DiscoveryDiff, Jitter, RetryBackoff, StoreError, decode_json_snapshot,
+    decode_json_snapshot_blocking, diff_configs, map_validation_error, parse_yaml_config,
+    parse_yaml_config_blocking, serialize_json_config, serialize_yaml_config,
+    validate_and_serialize_json_blocking, validate_and_serialize_yaml_blocking,
+    validate_dynamic_config, with_timeout,
 };
 use std::sync::Arc;
 
@@ -25,7 +29,7 @@ impl DynamicConfigSpec {
     ///
     /// 异步签名：部分实现（如 Nacos）需在构造阶段初始化与服务端的长连接。
     /// 所有官方后端随 crate 固定编译，不存在“配置类型存在但当前构建未启用”的运行期分支。
-    pub async fn build(&self) -> ConfigStoreResult<Arc<dyn ConfigStore>> {
+    pub async fn build(&self) -> ConfigStoreResult<Arc<dyn ConfigRuntime>> {
         let backend = match self {
             DynamicConfigSpec::File { path } => Self::build_file(std::path::Path::new(path))?,
             DynamicConfigSpec::Nacos {

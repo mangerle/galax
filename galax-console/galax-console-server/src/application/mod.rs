@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::DynamicConfig;
 
 mod discovery;
@@ -27,24 +27,18 @@ pub(crate) use service::ServiceApplication;
 pub(crate) use tls::{CertificateApplication, CertificateSummary};
 pub(crate) use user::UserApplication;
 
-/// 读取配置仓库维护的权威共享快照。
+/// 读取配置仓库维护的权威共享快照（零拷贝）。
 ///
-/// 自定义测试仓库未提供快照能力时退化为一次后端加载；生产配置仓库由 `CachedConfigStore`
-/// 保证快照与写入提交同源。
-pub(crate) async fn load_config_snapshot(
-    store: &Arc<dyn ConfigStore>,
-) -> anyhow::Result<Arc<DynamicConfig>> {
-    if let Some(snapshot) = store.snapshot() {
-        return Ok(snapshot);
-    }
-    Ok(Arc::new(store.load_config().await?))
+/// [`ConfigRuntime`] 的权威快照与写入提交同源，控制台读路径统一消费该快照。
+pub(crate) fn load_config_snapshot(store: &Arc<dyn ConfigRuntime>) -> Arc<DynamicConfig> {
+    store.snapshot()
 }
 
 /// 针对 `DynamicConfig` 内某个 `Vec<T>` 集合的通用原子 CRUD 辅助句柄。
 ///
 /// 收口重复的 `modify_all` 判重、替换、严格删除与幂等删除样板，保持单次原子提交语义。
 pub(crate) struct VecStore<'a, T, FList, FId> {
-    store: &'a Arc<dyn ConfigStore>,
+    store: &'a Arc<dyn ConfigRuntime>,
     select_vec: FList,
     id_of: FId,
     _marker: std::marker::PhantomData<fn() -> T>,
@@ -52,7 +46,7 @@ pub(crate) struct VecStore<'a, T, FList, FId> {
 
 /// 构造 `DynamicConfig` 集合 CRUD 辅助句柄。
 pub(crate) fn vec_store<T, FList, FId>(
-    store: &Arc<dyn ConfigStore>,
+    store: &Arc<dyn ConfigRuntime>,
     select_vec: FList,
     id_of: FId,
 ) -> VecStore<'_, T, FList, FId>

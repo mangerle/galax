@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -12,7 +11,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::super::contracts::{ConfigNotification, content_fingerprint, notify_external_snapshot};
+use super::super::contracts::{ConfigChange, content_fingerprint};
 use crate::store::file::store::FileConfigStore;
 use galax_model::DynamicConfig;
 
@@ -118,7 +117,7 @@ pub fn touches_target(events: &[DebouncedEvent], target_path: &Path) -> bool {
 /// 且仅发送原始快照事件交由 `CachedConfigStore` 统一计算 diff。
 pub(crate) fn spawn_watcher(
     path: PathBuf,
-    event_tx: broadcast::Sender<ConfigNotification>,
+    event_tx: broadcast::Sender<ConfigChange>,
     initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
     last_fingerprint: Arc<parking_lot::Mutex<Option<(usize, u64)>>>,
     shutdown_token: CancellationToken,
@@ -127,7 +126,6 @@ pub(crate) fn spawn_watcher(
 
     let handle = tokio::spawn(async move {
         let _watcher = watcher;
-        let seq = AtomicU64::new(0);
 
         loop {
             tokio::select! {
@@ -164,7 +162,9 @@ pub(crate) fn spawn_watcher(
                     .await;
 
                     match parsed {
-                        Ok(Some(new_cfg)) => notify_external_snapshot(&event_tx, &seq, new_cfg),
+                        Ok(Some(new_cfg)) => {
+                            let _ = event_tx.send(ConfigChange::Snapshot(new_cfg));
+                        }
                         Ok(None) => {}
                         Err(e) => log::error!("动态配置热重载阻塞任务异常退出: {:?}", e),
                     }

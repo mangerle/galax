@@ -17,18 +17,18 @@
 //!   该语义与进程重启后“键不存在按空配置启动”不同，属于运行期安全降级策略。
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use etcd_client::{Client, Event, EventType, WatchOptions};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::contracts::{content_fingerprint, notify_external_snapshot};
-use crate::store::{ConfigNotification, ConfigStoreResult};
+use crate::store::ConfigStoreResult;
+use crate::store::contracts::{ConfigChange, RetryBackoff, content_fingerprint};
 
-use super::{ContentFingerprint, ETCD_OP_TIMEOUT, fetch_key_state, parse_content};
+use super::{ContentFingerprint, ETCD_OP_TIMEOUT, fetch_key_state};
+use crate::store::contracts::parse_yaml_config_blocking;
 
 /// 重连最小退避。
 const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(1);
@@ -43,9 +43,7 @@ const RECONNECT_JITTER_MAX_MS: u64 = 500;
 pub(super) struct EtcdWatchContext {
     pub(super) client: Client,
     pub(super) key: String,
-    pub(super) event_tx: broadcast::Sender<ConfigNotification>,
-    /// 仅监听任务使用的本地修订号序列。
-    pub(super) seq: AtomicU64,
+    pub(super) event_tx: broadcast::Sender<ConfigChange>,
     pub(super) last_fingerprint: Arc<parking_lot::Mutex<Option<ContentFingerprint>>>,
     pub(super) shutdown: CancellationToken,
 }
@@ -75,43 +73,6 @@ enum WatchExit {
     StreamClosed(String),
 }
 
-/// 指数退避 + 随机抖动，限制重连频率并错峰。
-pub(super) struct ReconnectBackoff {
-    base: Duration,
-    jitter_state: u64,
-}
-
-impl ReconnectBackoff {
-    pub(super) fn new() -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
-            .unwrap_or(0);
-        let seed = nanos ^ (u64::from(std::process::id()) << 32) ^ 1;
-        Self {
-            base: RECONNECT_MIN_DELAY,
-            jitter_state: seed,
-        }
-    }
-
-    /// 返回本次等待时长，并推进下一档基础退避。
-    pub(super) fn next_delay(&mut self) -> Duration {
-        self.jitter_state = self
-            .jitter_state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let jitter_ms = (self.jitter_state >> 32) % RECONNECT_JITTER_MAX_MS;
-        let delay = self.base + Duration::from_millis(jitter_ms);
-        self.base = (self.base * 2).min(RECONNECT_MAX_DELAY);
-        delay
-    }
-
-    /// 连接稳定后重置退避档位。
-    pub(super) fn reset(&mut self) {
-        self.base = RECONNECT_MIN_DELAY;
-    }
-}
-
 /// 将读取到的集群 revision 转换为 Watch 起始 revision；未知 revision 时交由 etcd 从当前开始监听。
 pub(super) fn watch_start_revision(header_revision: i64) -> i64 {
     if header_revision > 0 {
@@ -127,7 +88,11 @@ pub(super) fn spawn_watch_task(ctx: EtcdWatchContext, start_revision: i64) -> Jo
 
 async fn run_watch_loop(ctx: EtcdWatchContext, start_revision: i64) {
     let mut next_revision = start_revision;
-    let mut backoff = ReconnectBackoff::new();
+    let mut backoff = RetryBackoff::new(
+        RECONNECT_MIN_DELAY,
+        RECONNECT_MAX_DELAY,
+        RECONNECT_JITTER_MAX_MS,
+    );
     loop {
         if ctx.shutdown.is_cancelled() {
             log::info!("etcd 配置监听任务收到停机信号，退出");
@@ -254,10 +219,11 @@ async fn handle_external_content(ctx: &EtcdWatchContext, content: String) {
     if *ctx.last_fingerprint.lock() == Some(fingerprint) {
         return;
     }
-    match parse_content(content, &ctx.key).await {
+    let operation = format!("解析 etcd 动态配置(key={})", ctx.key);
+    match parse_yaml_config_blocking(content, &operation).await {
         Ok(config) => {
             *ctx.last_fingerprint.lock() = Some(fingerprint);
-            notify_external_snapshot(&ctx.event_tx, &ctx.seq, Arc::new(config));
+            let _ = ctx.event_tx.send(ConfigChange::snapshot(config));
         }
         Err(error) => {
             // 记录已观测指纹，避免断线重连对账反复解析同一份非法配置刷屏；

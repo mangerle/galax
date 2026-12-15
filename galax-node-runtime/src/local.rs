@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 
-use galax_config::ConfigStore;
+use galax_config::ConfigRuntime;
 use galax_core::Gateway;
 use galax_discovery::DiscoveryClient;
 use galax_model::{DynamicConfig, RuntimeConfig, UpstreamProtocol};
@@ -28,7 +28,7 @@ type ServiceListSnapshot = (Instant, Arc<Vec<ServiceSummary>>);
 /// 本地运行时只读视图。
 pub struct LocalRuntimeView {
     runtime: Arc<Gateway>,
-    config_store: Arc<dyn ConfigStore>,
+    config_store: Arc<dyn ConfigRuntime>,
     system_info: Arc<SystemInfo>,
     extra_metrics: Option<Arc<dyn Fn() -> Vec<prometheus::proto::MetricFamily> + Send + Sync>>,
     service_cache: Arc<Mutex<Option<ServiceListSnapshot>>>,
@@ -38,7 +38,7 @@ impl LocalRuntimeView {
     /// 构造本地运行时视图；进程级指标采集器会在此惰性注册一次。
     pub fn new(
         runtime: Arc<Gateway>,
-        config_store: Arc<dyn ConfigStore>,
+        config_store: Arc<dyn ConfigRuntime>,
         system_info: Arc<SystemInfo>,
     ) -> Self {
         register_process_collector();
@@ -61,10 +61,7 @@ impl LocalRuntimeView {
     }
 
     async fn load_config(&self) -> anyhow::Result<Arc<DynamicConfig>> {
-        if let Some(snapshot) = self.config_store.snapshot() {
-            return Ok(snapshot);
-        }
-        Ok(Arc::new(self.config_store.load_config().await?))
+        Ok(self.config_store.snapshot())
     }
 }
 

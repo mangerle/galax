@@ -8,7 +8,7 @@ use crate::admin::{
 };
 use crate::router::build_app_router;
 use crate::runtime::RemoteRuntimeView;
-use galax_config::{AdminConsoleConfig, AdminDatabaseConfig, ConfigStore};
+use galax_config::{AdminConsoleConfig, AdminDatabaseConfig, ConfigRuntime};
 use galax_console_contracts::{PluginCatalog, RuntimeView, SystemInfo};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use tokio_util::sync::CancellationToken;
@@ -19,7 +19,7 @@ use super::{AppState, AppStateInit, ConsoleMetrics, ConsoleMode};
 const LOCAL_NODE_HEARTBEAT_SECS: u64 = 10;
 
 pub(super) struct ConsoleServerParams {
-    pub(super) config_store: Arc<dyn ConfigStore>,
+    pub(super) config_store: Arc<dyn ConfigRuntime>,
     pub(super) admin_store: Arc<dyn AdminStore>,
     pub(super) runtime_view: Arc<dyn RuntimeView>,
     pub(super) system_info: SystemInfo,
@@ -245,7 +245,7 @@ impl From<LocalNodeIdentity> for NodeRegistration {
 /// 控制台 HTTP 服务启动参数（嵌入式与独立部署共用的运行时装配输入）。
 pub struct ConsoleServeConfig {
     /// 动态配置仓库
-    pub config_store: Arc<dyn ConfigStore>,
+    pub config_store: Arc<dyn ConfigRuntime>,
     /// 运行态只读视图（本地或远程节点聚合）
     pub runtime_view: Arc<dyn RuntimeView>,
     /// 控制台本地系统信息快照
@@ -302,7 +302,7 @@ pub async fn serve_console(
 /// 独立部署控制台所需的运行参数。
 pub struct StandaloneConsoleConfig {
     /// 动态配置仓库（控制台用其读写网关配置）
-    pub config_store: Arc<dyn ConfigStore>,
+    pub config_store: Arc<dyn ConfigRuntime>,
     /// 静态控制台配置（jwt_secret / port / TLS / 管理端数据库）
     pub console: AdminConsoleConfig,
     /// 节点内部接口与心跳共享令牌

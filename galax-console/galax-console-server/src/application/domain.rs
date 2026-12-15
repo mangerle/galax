@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{DomainConfig, validate_domain_entity};
 
 use super::load_config_snapshot;
@@ -11,16 +11,16 @@ use super::load_config_snapshot;
 /// 防止写入悬空证书 ID 或删除仍在路由中使用的域名。
 #[derive(Clone)]
 pub(crate) struct DomainApplication {
-    store: Arc<dyn ConfigStore>,
+    store: Arc<dyn ConfigRuntime>,
 }
 
 impl DomainApplication {
-    pub(crate) fn new(store: Arc<dyn ConfigStore>) -> Self {
+    pub(crate) fn new(store: Arc<dyn ConfigRuntime>) -> Self {
         Self { store }
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<DomainConfig>> {
-        Ok(load_config_snapshot(&self.store).await?.domains.clone())
+        Ok(load_config_snapshot(&self.store).domains.clone())
     }
 
     /// 严格新建域名配置（重复域名返回 409，引用不存在证书返回 400）。
@@ -136,25 +136,24 @@ fn ensure_certificate_exists(
 mod tests {
     use std::fs;
 
-    use galax_config::FileConfigStore;
+    use crate::test_support::cached_file_store;
     use galax_model::{CertificateConfig, HttpsMode, RouteDefinition};
     use tempfile::{TempDir, tempdir};
 
     use super::*;
 
-    fn test_domain_app() -> (TempDir, Arc<dyn ConfigStore>, DomainApplication) {
+    async fn test_domain_app() -> (TempDir, Arc<dyn ConfigRuntime>, DomainApplication) {
         let dir = tempdir().expect("临时目录应创建成功");
         let path = dir.path().join("gateway-dynamic.yaml");
         fs::write(&path, "{}\n").expect("测试配置应写入成功");
-        let store: Arc<dyn ConfigStore> =
-            Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+        let store = cached_file_store(&path).await;
         let app = DomainApplication::new(store.clone());
         (dir, store, app)
     }
 
     #[tokio::test]
     async fn domain_crud_enforces_strict_rest_and_cross_resource_integrity() {
-        let (_dir, store, app) = test_domain_app();
+        let (_dir, store, app) = test_domain_app().await;
 
         // 1. 绑定不存在证书应被拦截
         let missing_cert = DomainConfig {

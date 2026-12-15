@@ -1,6 +1,9 @@
 use super::*;
 use crate::store::file::watcher::effective_parent;
-use crate::store::{ChangeMask, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
+use crate::store::{
+    ChangeMask, ConfigChange, ConfigNotification, ConfigRuntime, ConfigStore, ConfigStoreResult,
+    StoreError,
+};
 use galax_model::RouteDefinition;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,13 @@ fn setup(tag: &str, yaml: &str) -> (PathBuf, FileConfigStore) {
 }
 
 async fn recv_notif(rx: &mut broadcast::Receiver<ConfigNotification>) -> ConfigNotification {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("等待文件变更事件超时(5s)")
+        .expect("broadcast 通道意外关闭或滞后")
+}
+
+async fn recv_change(rx: &mut broadcast::Receiver<ConfigChange>) -> ConfigChange {
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("等待文件变更事件超时(5s)")
@@ -140,7 +150,7 @@ async fn test_subscribe_skips_unchanged_content() {
     let content_b = "routes:\n  - id: x\n    uri: lb://x\n    predicates:\n      path:\n        - \"/x/**\"\nglobal_plugins: []\nservices: {}\n";
 
     fs::write(&path, content_b).unwrap();
-    let _ = recv_notif(&mut rx).await;
+    let _ = recv_change(&mut rx).await;
 
     fs::write(&path, content_b).unwrap();
     let no_event = tokio::time::timeout(Duration::from_millis(1000), rx.recv()).await;

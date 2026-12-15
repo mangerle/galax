@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use galax_config::{AdminDatabaseConfig, ConfigStore};
+use galax_config::{AdminDatabaseConfig, ConfigRuntime};
 use galax_console_contracts::{PluginCatalog, RuntimeView, SystemInfo, detect_local_ip_for_ip};
 use galax_console_server::{
     ConsoleMetrics, ConsoleMode, ConsoleServeConfig, LocalNodeIdentity, serve_console,
@@ -61,7 +61,7 @@ impl ConsoleService {
 
     async fn run_once(
         &self,
-        store: Arc<dyn ConfigStore>,
+        store: Arc<dyn ConfigRuntime>,
         shutdown_token: CancellationToken,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let metrics = Arc::new(ConsoleMetrics::try_new()?);

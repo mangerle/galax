@@ -6,7 +6,7 @@ use crate::application::{
     CertificateApplication, DiscoveryApplication, DomainApplication, McpApplication,
     PluginApplication, RouteApplication, ServiceApplication, UserApplication,
 };
-use galax_config::ConfigStore;
+use galax_config::ConfigRuntime;
 use galax_console_contracts::{PluginCatalog, RuntimeView, SystemInfo, SystemMetrics};
 use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
 use parking_lot::Mutex;
@@ -33,7 +33,7 @@ pub enum ConsoleMode {
 
 /// 控制台全局状态
 pub struct AppState {
-    pub config_store: Arc<dyn ConfigStore>,
+    pub config_store: Arc<dyn ConfigRuntime>,
     pub(crate) admin_store: Arc<dyn AdminStore>,
     pub(crate) runtime_view: Arc<dyn RuntimeView>,
     /// 控制台本地静态配置快照（用于节点系统信息不可用时的兜底展示）
@@ -68,7 +68,7 @@ pub struct AppState {
 
 /// 构造 [`AppState`] 所需参数集合。
 pub(crate) struct AppStateInit {
-    pub(crate) config_store: Arc<dyn ConfigStore>,
+    pub(crate) config_store: Arc<dyn ConfigRuntime>,
     pub(crate) admin_store: Arc<dyn AdminStore>,
     pub(crate) runtime_view: Arc<dyn RuntimeView>,
     pub(crate) system_info: Arc<SystemInfo>,
@@ -121,13 +121,9 @@ impl AppState {
         }
     }
 
-    /// 读取配置仓库装饰器维护的权威共享快照。
-    ///
-    /// 自定义测试仓库未提供快照能力时才退化为一次后端加载。
-    pub(crate) async fn load_config_cached(
-        &self,
-    ) -> anyhow::Result<Arc<galax_model::DynamicConfig>> {
-        crate::application::load_config_snapshot(&self.config_store).await
+    /// 读取配置仓库装饰器维护的权威共享快照（零拷贝）。
+    pub(crate) fn load_config_cached(&self) -> Arc<galax_model::DynamicConfig> {
+        crate::application::load_config_snapshot(&self.config_store)
     }
 
     pub(crate) fn runtime_view(&self) -> &Arc<dyn RuntimeView> {

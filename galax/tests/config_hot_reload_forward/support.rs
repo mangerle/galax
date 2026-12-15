@@ -56,6 +56,7 @@ impl StoreTestExt for FileConfigStore {
             Ok(())
         }))
         .await
+        .map(|_| ())
     }
 
     async fn upsert_global_plugin(&self, plugin: PluginDefinition) -> ConfigStoreResult<bool> {
@@ -85,6 +86,7 @@ impl StoreTestExt for FileConfigStore {
             Ok(())
         }))
         .await
+        .map(|_| ())
     }
 
     async fn upsert_service(
@@ -127,6 +129,7 @@ impl StoreTestExt for FileConfigStore {
             Ok(())
         }))
         .await
+        .map(|_| ())
     }
 
     async fn upsert_domain(&self, domain: DomainConfig) -> ConfigStoreResult<bool> {
@@ -152,6 +155,7 @@ impl StoreTestExt for FileConfigStore {
             Ok(())
         }))
         .await
+        .map(|_| ())
     }
 
     async fn upsert_mcp_service(&self, svc: McpServiceConfig) -> ConfigStoreResult<bool> {
@@ -177,6 +181,7 @@ impl StoreTestExt for FileConfigStore {
             Ok(())
         }))
         .await
+        .map(|_| ())
     }
 }
 

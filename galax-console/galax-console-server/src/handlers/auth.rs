@@ -397,16 +397,15 @@ pub async fn system_info_handler(
             (*state.system_info).clone()
         }
     };
-    if let Ok(config) = state.load_config_cached().await {
-        let mut types: std::collections::BTreeSet<String> =
-            info.discovery_types.iter().cloned().collect();
-        for source in &config.discovery_sources {
-            if source.is_enabled() {
-                types.insert(source.type_name().to_string());
-            }
+    let config = state.load_config_cached();
+    let mut types: std::collections::BTreeSet<String> =
+        info.discovery_types.iter().cloned().collect();
+    for source in &config.discovery_sources {
+        if source.is_enabled() {
+            types.insert(source.type_name().to_string());
         }
-        info.discovery_types = types.into_iter().collect();
     }
+    info.discovery_types = types.into_iter().collect();
     ok_json(info)
 }
 

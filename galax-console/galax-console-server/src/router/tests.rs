@@ -2,7 +2,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use galax_config::{ConfigStore, FileConfigStore};
+use galax_config::{CachedConfigStore, ConfigRuntime, FileConfigStore};
 use galax_console_contracts::{
     McpRuntimeStatus, NodeSelector, PluginCatalog, PluginMetaInfo, RuntimeView, ServiceNameItem,
     ServiceSummary, SystemInfo, SystemMetrics,
@@ -86,8 +86,10 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
     let dir = tempdir().expect("临时目录应创建成功");
     let path = dir.path().join("gateway-dynamic.yaml");
     fs::write(&path, "{}\n").expect("测试配置应写入成功");
-    let config_store: Arc<dyn ConfigStore> =
-        Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+    let backend = Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+    let config_store: Arc<dyn ConfigRuntime> = CachedConfigStore::new(backend)
+        .await
+        .expect("测试快照配置仓库应创建成功");
     let secret = b"0123456789abcdef0123456789abcdef";
     let mut jwt_validation = Validation::new(Algorithm::HS256);
     jwt_validation.validate_nbf = true;

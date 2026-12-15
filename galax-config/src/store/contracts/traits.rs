@@ -8,7 +8,7 @@ use tokio::sync::broadcast;
 use galax_model::DiscoveryConfig;
 use galax_model::DynamicConfig;
 
-use super::{ConfigStoreResult, StoreError};
+use super::ConfigStoreResult;
 
 /// 动态配置变更维度位掩码。
 ///
@@ -158,69 +158,80 @@ impl ConfigNotification {
 /// 闭包返回 `Err` 或修改后 `config.validate()` 失败时，本次写入整体放弃不落盘。
 pub type ConfigModify<'a> = Box<dyn FnOnce(&mut DynamicConfig) -> Result<()> + Send + 'a>;
 
-/// 精简统一的动态配置仓库契约（4 核心方法）。
+/// 持久化后端发布的配置变更信号。
+///
+/// # 设计原理（Why）
+/// 后端只表达“最新配置已就绪”或“配置可能已变化”两种语义，不再各自维护修订号、
+/// 差异计算或「通知是否携带快照」布尔标记：
+/// - [`ConfigChange::Snapshot`] 直接携带已解析校验的完整快照，供快照装饰器零重复 I/O 提交；
+/// - [`ConfigChange::Invalidated`] 仅发送失效信号，由装饰器回读后端最新配置。
+#[derive(Debug, Clone)]
+pub enum ConfigChange {
+    /// 后端已完成读取与解析，直接携带最新完整动态配置快照。
+    Snapshot(Arc<DynamicConfig>),
+    /// 配置可能已变化，需重新调用 [`ConfigStore::load_config`] 获取最新内容。
+    Invalidated,
+}
+
+impl ConfigChange {
+    /// 以完整配置值构造快照变更事件，避免调用方手写 `Arc::new`。
+    pub fn snapshot(config: DynamicConfig) -> Self {
+        Self::Snapshot(Arc::new(config))
+    }
+}
+
+/// 动态配置持久化后端核心契约（仅持久化读写与变更订阅）。
 ///
 /// - 全量读：[`load_config`](Self::load_config)；
-/// - 原子写：[`modify_all`](Self::modify_all)（在后端并发保护域内完成「读-改-校验-写」）；
-/// - 变更订阅：[`subscribe`](Self::subscribe)（有界 `broadcast` 通道）；
-/// - 优雅停机：[`shutdown`](Self::shutdown)。
+/// - 原子写：[`modify_all`](Self::modify_all)（在后端并发保护域内完成「读-改-校验-写」并返回持久化快照）；
+/// - 变更订阅：[`subscribe`](Self::subscribe)（有界 `broadcast` 通道，返回原始 [`ConfigChange`]）。
+///
+/// 内存权威快照、本地修订号、指标与细粒度通知由 [`ConfigRuntime`]（`CachedConfigStore`）统一提供，
+/// 裸后端不再重复承担这些运行期职责。
 #[async_trait]
 pub trait ConfigStore: Send + Sync {
     /// 拉取最新的完整动态配置内容。
     async fn load_config(&self) -> ConfigStoreResult<DynamicConfig>;
 
-    /// 在后端并发保护下执行原子的「读-改-校验-写」。
+    /// 在后端并发保护下执行原子的「校读-改-校验-写」，并返回已持久化的新快照。
     ///
     /// 闭包返回 `Err` 或 `config.validate()` 失败时整体回滚/放弃写入，
-    /// 且必须完整透传原始 [`crate::store::StoreError`] 类型链。
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()> {
-        self.modify_all_snapshot(modify).await.map(|_| ())
-    }
+    /// 且必须完整透传原始 [`StoreError`] 类型链。
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>>;
 
-    /// 执行原子写入并返回已持久化的新快照。
+    /// 订阅后端原始配置变更事件流。
     ///
-    /// 裸后端覆写本方法以省去写后二次读取；快照装饰器据此立即提交内存状态与通知。
-    async fn modify_all_snapshot(
-        &self,
-        _modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
-        Err(StoreError::Backend("当前配置源不支持写入操作".to_string()))
-    }
+    /// 消费方须先调用 `subscribe()` 再调用 `load_config()` 避免漏事件。
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>>;
 
-    /// 订阅配置变更通知流。消费方须先调用 `subscribe()` 再调用 `load_config()` 避免漏事件。
+    /// 停止后端后台监听或轮询任务（幂等；默认无操作）。
+    fn shutdown(&self) {}
+}
+
+/// 面向控制面/控制台的权威配置仓库运行期视图。
+///
+/// 由 `CachedConfigStore` 装饰器实现：包装任意 [`ConfigStore`] 持久化后端，
+/// 维护权威共享快照、本地修订号、Prometheus 指标与细粒度 [`ConfigNotification`] 订阅。
+#[async_trait]
+pub trait ConfigRuntime: Send + Sync {
+    /// 读取当前权威配置值（内部克隆共享快照）。
+    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig>;
+
+    /// 原子修改并立即提交权威快照、广播细粒度通知。
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()>;
+
+    /// 订阅细粒度配置变更通知流（含差异掩码与发现源增量）。
     async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>>;
 
-    /// 返回当前权威内存快照；未实现快照缓存的裸后端返回 `None`。
-    ///
-    /// 控制台读路径与数据面提交路径统一消费该快照，避免自建 TTL 缓存造成
-    /// 写后延迟、SingleFlight 重复与多份状态漂移。
-    fn snapshot(&self) -> Option<Arc<DynamicConfig>> {
-        None
-    }
+    /// 返回当前权威共享快照（零拷贝）。
+    fn snapshot(&self) -> Arc<DynamicConfig>;
 
-    /// 返回当前配置仓库实例的本地修订号；不支持修订号的实现返回 0。
-    ///
-    /// 修订号只在单个配置仓库实例生命周期内单调递增，不保证跨实例或跨进程可比；
-    /// 跨进程持久版本必须由具体后端另行提供。
-    fn current_local_revision(&self) -> u64 {
-        0
-    }
+    /// 返回当前配置仓库实例的本地修订号，仅在本实例生命周期内单调递增。
+    fn current_local_revision(&self) -> u64;
 
     /// 返回当前配置仓库实例的 Prometheus 指标快照。
-    ///
-    /// 裸后端未定义指标时返回空集合；快照装饰器返回其独立 registry 内容。
-    fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily> {
-        Vec::new()
-    }
+    fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily>;
 
-    /// 通知配置仓库停止后台监听或轮询任务，配合网关全局停机优雅退场。
-    fn shutdown(&self) {}
-
-    /// 后端发布的 [`ConfigNotification`] 是否已携带完整、可直接提交的新快照。
-    ///
-    /// File / MySQL / Nacos / etcd 后端在通知前已完成读取与解析，返回 `true` 可使快照装饰器
-    /// 零重复 IO/RPC 直接提交；仅发送唤醒信号的轻量或测试后端返回 `false` 走重载流程。
-    fn notification_carries_snapshot(&self) -> bool {
-        false
-    }
+    /// 停止监听任务并通知底层后端释放后台资源。
+    fn shutdown(&self);
 }

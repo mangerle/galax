@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{ServiceConfig, validate_service_entity};
 
 use galax_console_contracts::{NodeSelector, RuntimeView, ServiceNameItem, ServiceSummary};
@@ -9,11 +9,11 @@ use galax_console_contracts::{NodeSelector, RuntimeView, ServiceNameItem, Servic
 #[derive(Clone)]
 pub(crate) struct ServiceApplication {
     runtime_view: Arc<dyn RuntimeView>,
-    store: Arc<dyn ConfigStore>,
+    store: Arc<dyn ConfigRuntime>,
 }
 
 impl ServiceApplication {
-    pub(crate) fn new(runtime_view: Arc<dyn RuntimeView>, store: Arc<dyn ConfigStore>) -> Self {
+    pub(crate) fn new(runtime_view: Arc<dyn RuntimeView>, store: Arc<dyn ConfigRuntime>) -> Self {
         Self {
             runtime_view,
             store,

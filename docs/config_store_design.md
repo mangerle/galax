@@ -5,8 +5,10 @@
 > 关联模块：galax-model、galax-config、galax-console、galax（数据面）
 
 > **当前权威实现契约（以现行代码为准）**：
-> - `ConfigStore` trait 已精简为 4 个核心方法（`load_config` / `modify_all` / `modify_all_snapshot` / `subscribe`）及 4 个辅助/生命周期方法（`snapshot` / `current_local_revision` / `metric_families` / `shutdown`），已移除 `ConfigEvent`、`RouteModify` 以及 trait 级 CRUD 默认方法；业务增删改查统一由控制台应用服务层通过 `modify_all` 原子闭包完成。
-> - 变更通知载体已演进为 `ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`，数据面按 `ChangeMask` 增量重建。
+> - 持久化后端核心契约 `ConfigStore` 只保留 3 个方法：`load_config` / `modify_all`（返回持久化后的 `Arc<DynamicConfig>`）/ `subscribe`（返回 `broadcast::Receiver<ConfigChange>`），不再混入快照、修订号、指标或通知优化标记。
+> - 后端原始变更事件统一为 `ConfigChange::{Snapshot(Arc<DynamicConfig>), Invalidated}`：快照型后端直接携带完整快照供上层零重复 I/O 提交，失效型后端只发唤醒信号由上层重读。
+> - 控制面/控制台使用的权威运行期视图为 `ConfigRuntime`（由 `CachedConfigStore` 实现）：维护共享快照、本地修订号、Prometheus 指标与细粒度通知 `ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`，数据面按 `ChangeMask` 增量重建。
+> - 公共 YAML/JSON 解析、校验、序列化、统一超时、指数退避与抖动收敛到 `galax-config/src/store/contracts/{codec,helpers,backoff}.rs`，各后端不再重复实现。
 > - MySQL 后端已重构为单表版本化 JSON 快照 `config_snapshots`（见 §7 说明）。
 > - 新增 etcd v3 后端（`galax-config/src/store/etcd.rs`）：单键存完整 YAML 快照，写路径以 `mod_revision`/`create_revision` 事务 CAS 串行化，订阅走 Watch + 断线重连全量对账。
 > - `DynamicConfig` 已移除控制台用户等管理面数据，只承载网关运行时配置；控制台用户、审计日志、共享登录限流与节点注册由独立管理端数据库（`docs/sql/console.sql`）持久化。
@@ -378,7 +380,7 @@ pub trait ConfigStore: Send + Sync {
 - validate() 保留为 galax-model 中 DynamicConfig 的 inherent method，并返回纯类型 `ConfigValidationError`；`galax-config` 在持久化边界统一映射为 `StoreError::Validation`。`galax-model` 不依赖 tokio / async-trait / galax-mcp。
 - 实体级校验子集（id/uri 非空、MCP 保留字/下划线/OpenAPI 来源非空等不需要全量配置的规则）保留在 galax-model，供控制台与存储层复用；交叉校验（域名引用证书、base_path 冲突、upstream 存在性）在全量 `validate()` 中执行。
 - subscribe() 必填，不推送当前状态；消费方**先 subscribe 后 load_config**。
-- `modify_all_snapshot()` 返回写后共享快照，供 `CachedConfigStore` 立即提交；`modify_all()` 默认委托它并丢弃快照，保持控制台调用契约简单。
+- `ConfigStore::modify_all()` 直接返回写后共享快照，供 `CachedConfigStore` 立即提交；控制台通过 `ConfigRuntime::modify_all()` 获得简洁的 `ConfigStoreResult<()>` 调用契约。
 
 ### 3.3.1 CachedConfigStore 权威快照
 
@@ -386,9 +388,9 @@ pub trait ConfigStore: Send + Sync {
 
 - 构造顺序固定为「订阅后端 → 加载初始快照 → 启动监听」，消除启动窗口漏事件。
 - `modify_all` 在后端写成功后持提交锁安装新快照，并立即广播与上一权威快照的真实差异；控制台与数据面共享同一 Arc 快照。
-- 外部变更通知只作为唤醒信号，监听任务重新读取后端最新内容后提交，晚到旧事件不会覆盖新状态。
-- 通知携带单调递增 `sequence`，重复或落后事件被丢弃；订阅落后时直接全量重载。
-- `ConfigStore::current_local_revision()` 暴露当前配置仓库实例的本地修订号；控制面启动、Lagged 恢复和脏维度重试均使用该值提交运行快照，数据面通过 `/health` 与 Prometheus 指标报告 `applied_local_revision`。
+- 外部变更事件按类型处理：`ConfigChange::Snapshot` 直接提交完整快照（零重复 I/O），`ConfigChange::Invalidated` 或广播 `Lagged` 时回读后端最新内容；回读失败按统一指数退避重试，保留旧快照。
+- 后端事件顺序由各自有界通道保证，`CachedConfigStore` 串行处理事件并在提交锁内安装快照，不再由后端维护修订号序列。
+- `ConfigRuntime::current_local_revision()` 暴露当前配置仓库实例的本地修订号；控制面启动、Lagged 恢复和脏维度重试均使用该值提交运行快照，数据面通过 `/health` 与 Prometheus 指标报告 `applied_local_revision`。
 - 本地修订号不保证跨实例唯一或可比；跨进程持久版本必须由具体后端提供。
 - 仅管理面用户变更不重建数据面路由或插件，但会推进本地修订号，使实例内状态与已消费配置保持同序。
 - 配置编译与远程 OpenAPI 预取在运行快照提交锁外执行；发现客户端网络构建在快照提交后由独立写锁串行回收，失败只登记 DISCOVERY 脏维度，不阻塞已提交配置生效。
@@ -401,18 +403,23 @@ pub trait ConfigStore: Send + Sync {
 
 
 ```
-ConfigStore: Send + Sync（object-safe，可作为 Arc<dyn ConfigStore>）
-├── load_config()            // 全量读（核心方法，必填）
-├── modify_all(闭包)          // 全量原子 read-modify-write（核心方法，控制台唯一写入口）
-├── modify_all_snapshot(闭包) // 写后返回共享快照（核心方法，快照装饰器使用）
-├── subscribe()              // 唯一通知通道（核心方法，broadcast<ConfigNotification>，必填）
-├── snapshot()               // 权威只读快照；裸后端默认 None，装饰器返回 Arc<DynamicConfig>
-├── current_local_revision() // 当前实例本地修订号；用于旧事件防回退，不可跨实例比较
-├── metric_families()        // 导出配置存储层实例级 Prometheus 指标族
-└── shutdown()               // 停止监听/轮询任务
+ConfigStore: Send + Sync（裸持久化后端，object-safe）
+├── load_config()            // 全量读
+├── modify_all(闭包)          // 原子 read-modify-write，返回持久化后的 Arc<DynamicConfig>
+├── subscribe()              // 原始变更事件通道 broadcast<ConfigChange>
+└── shutdown()               // 停止后端监听/轮询任务（默认无操作）
+
+ConfigRuntime: Send + Sync（权威运行期视图，由 CachedConfigStore 实现）
+├── load_config()            // 读取当前权威配置值
+├── modify_all(闭包)          // 原子修改并提交权威快照、广播细粒度通知
+├── subscribe()              // 细粒度通知通道 broadcast<ConfigNotification>
+├── snapshot()               // 权威共享快照 Arc<DynamicConfig>（零拷贝）
+├── current_local_revision() // 当前实例本地修订号，不可跨实例比较
+├── metric_families()        // 导出配置仓库实例级 Prometheus 指标族
+└── shutdown()               // 停止装饰器监听并通知后端释放后台任务
 ```
 
-> **当前通知载体**：`ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`。trait 本身不再提供 `ConfigEvent`、`RouteModify` 或实体 CRUD 默认方法。
+> **当前事件载体**：后端原始事件 `ConfigChange::{Snapshot(Arc<DynamicConfig>), Invalidated}`；装饰器面向消费方通知 `ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`。trait 不再提供实体 CRUD 默认方法，增删改查统一由控制台应用服务层通过 `modify_all` 原子闭包完成。
 
 > **MCP 全局配置说明**：当前 trait 未提供 MCP 全局配置（`McpGlobalConfig`：path_prefix / sse_endpoint_mode / response_buffer_limit）和 MCP 全局插件（`mcp.plugins`）的 CRUD 方法。Console 目前也无此 API，该配置仅通过 YAML 文件设置。MySQL 已预留 `mcp_global` 和 `mcp_global_plugins` 表，待未来 Console 需要时再增加对应 CRUD 方法（P8 阶段为候选）。
 

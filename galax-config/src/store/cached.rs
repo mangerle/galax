@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 use galax_model::DynamicConfig;
 
 use super::contracts::{
-    ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError, diff_configs,
+    ConfigChange, ConfigModify, ConfigNotification, ConfigRuntime, ConfigStore, ConfigStoreResult,
+    RetryBackoff, StoreError, diff_configs,
 };
 
 /// 单个配置仓库装饰器的指标集合。
@@ -78,28 +79,18 @@ impl ConfigStoreMetrics {
     }
 }
 
-/// 尚未成功提交的外部变更。
-struct PendingReload {
-    /// 已知后端修订号；落后恢复路径可能只有最新快照而没有修订号。
-    revision: Option<u64>,
-}
-
-fn next_retry_delay(current: Duration) -> Duration {
-    (current * 2).min(Duration::from_secs(30))
-}
-
 /// 配置仓库权威快照装饰器。
 ///
 /// # 设计原理（Why）
-/// 裸后端只负责持久化与提供外部变更信号，内存快照、差异计算和通知提交统一收敛到
-/// 本装饰器：写操作返回后立即提交新快照并广播，外部变更则先重读后端最新内容再提交。
-/// 这消除了各后端各自维护 `prev` 基线导致的“广播失败后永久漏维度”，也让控制台与
-/// 数据面共享同一份只读快照。
+/// 裸 [`ConfigStore`] 后端只负责持久化读写与发布 [`ConfigChange`]；内存权威快照、
+/// 差异计算、本地修订号、指标与细粒度 [`ConfigNotification`] 统一收敛到本装饰器。
+/// 写操作返回后立即提交新快照并广播；外部变更按事件类型处理：`Snapshot` 直接零重复
+/// I/O 提交，`Invalidated` 则回读后端最新内容后提交，失败时指数退避重试。
 ///
 /// # 权衡
-/// 外部变更事件会多一次后端读取，配置变更属低频冷路径，以少量 I/O 换取强一致性。
-/// `load_config()` 为避免暴露内部生命周期，仍返回配置值克隆；控制面热路径应优先使用
-/// [`snapshot`](Self::snapshot) 的零深拷贝共享句柄。
+/// `Invalidated` 外部变更会多一次后端读取，配置变更属低频冷路径，以少量 I/O 换取
+/// 后端实现简洁与强一致性；敏感热路径应优先使用 [`snapshot`](ConfigRuntime::snapshot)
+/// 的零深拷贝共享句柄。
 pub struct CachedConfigStore {
     backend: Arc<dyn ConfigStore>,
     snapshot: Arc<ArcSwap<DynamicConfig>>,
@@ -107,7 +98,6 @@ pub struct CachedConfigStore {
     commit_lock: tokio::sync::Mutex<()>,
     shutdown_token: CancellationToken,
     listener_task: Mutex<Option<JoinHandle<()>>>,
-    last_backend_revision: AtomicU64,
     local_revision: AtomicU64,
     metrics: Arc<ConfigStoreMetrics>,
 }
@@ -129,7 +119,6 @@ impl CachedConfigStore {
             commit_lock: tokio::sync::Mutex::new(()),
             shutdown_token: CancellationToken::new(),
             listener_task: Mutex::new(None),
-            last_backend_revision: AtomicU64::new(0),
             local_revision: AtomicU64::new(0),
             metrics,
         });
@@ -142,34 +131,30 @@ impl CachedConfigStore {
         &self.backend
     }
 
-    fn start_listener(self: &Arc<Self>, backend_rx: &mut broadcast::Receiver<ConfigNotification>) {
+    fn start_listener(self: &Arc<Self>, backend_rx: &mut broadcast::Receiver<ConfigChange>) {
         let mut rx = backend_rx.resubscribe();
         let store = self.clone();
         let handle = tokio::spawn(async move {
-            let mut pending_reload: Option<PendingReload> = None;
+            let mut pending_reload = false;
             let mut retry_delay = Duration::from_secs(1);
+            let mut backoff = RetryBackoff::new(Duration::from_secs(1), Duration::from_secs(30), 0);
 
             loop {
                 let received = tokio::select! {
                     _ = store.shutdown_token.cancelled() => break,
-                    _ = tokio::time::sleep(retry_delay), if pending_reload.is_some() => {
+                    _ = tokio::time::sleep(retry_delay), if pending_reload => {
                         store.metrics.reload_retries.inc();
-                        let pending = pending_reload
-                            .as_ref()
-                            .and_then(|pending| pending.revision);
-                        match store.reload_pending(pending).await {
+                        match store.reload_pending().await {
                             Ok(()) => {
-                                pending_reload = None;
-                                retry_delay = Duration::from_secs(1);
+                                pending_reload = false;
+                                backoff.reset();
                             }
-                            Err(e) => {
+                            Err(error) => {
                                 store.metrics.record_failure();
-                                retry_delay = next_retry_delay(retry_delay);
+                                retry_delay = backoff.next_delay();
                                 log::warn!(
-                                    "配置仓库外部变更重试失败，继续保留旧快照并退避 [pending_revision={:?}, next_retry={}s]: {:?}",
-                                    pending,
-                                    retry_delay.as_secs(),
-                                    e
+                                    "配置仓库外部变更重试失败，继续保留旧快照并退避 [next_retry={}s]: {error:?}",
+                                    retry_delay.as_secs()
                                 );
                             }
                         }
@@ -178,62 +163,42 @@ impl CachedConfigStore {
                     received = rx.recv() => received,
                 };
                 match received {
-                    Ok(notification) => {
-                        let revision = notification.local_revision;
-                        if revision <= store.last_backend_revision.load(Ordering::Acquire) {
-                            continue;
-                        }
-                        if pending_reload
-                            .as_ref()
-                            .and_then(|pending| pending.revision)
-                            .is_some_and(|pending| revision < pending)
-                        {
-                            continue;
-                        }
-                        if store.backend.notification_carries_snapshot() {
-                            store
-                                .commit_external_snapshot(revision, notification.config)
-                                .await;
-                            pending_reload = None;
-                            retry_delay = Duration::from_secs(1);
-                        } else {
-                            pending_reload = Some(PendingReload {
-                                revision: Some(revision),
-                            });
-                            match store.reload_pending(Some(revision)).await {
-                                Ok(()) => {
-                                    pending_reload = None;
-                                    retry_delay = Duration::from_secs(1);
-                                }
-                                Err(e) => {
-                                    store.metrics.record_failure();
-                                    retry_delay = next_retry_delay(Duration::from_secs(1));
-                                    log::warn!(
-                                        "配置后端外部变更重载失败，保留当前权威快照并进入重试 [revision={}, next_retry={}s]: {:?}",
-                                        revision,
-                                        retry_delay.as_secs(),
-                                        e
-                                    );
-                                }
+                    Ok(ConfigChange::Snapshot(config)) => {
+                        store.commit_external_snapshot(config).await;
+                        pending_reload = false;
+                        backoff.reset();
+                    }
+                    Ok(ConfigChange::Invalidated) => {
+                        pending_reload = true;
+                        match store.reload_pending().await {
+                            Ok(()) => {
+                                pending_reload = false;
+                                backoff.reset();
+                            }
+                            Err(error) => {
+                                store.metrics.record_failure();
+                                retry_delay = backoff.next_delay();
+                                log::warn!(
+                                    "配置后端外部变更失效后重载失败，保留当前权威快照并进入重试 [next_retry={}s]: {error:?}",
+                                    retry_delay.as_secs()
+                                );
                             }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         log::warn!("配置后端通知落后 {} 批，从后端重载最新快照", skipped);
-                        let pending = pending_reload.as_ref().and_then(|pending| pending.revision);
-                        pending_reload = Some(PendingReload { revision: pending });
-                        match store.reload_pending(pending).await {
+                        pending_reload = true;
+                        match store.reload_pending().await {
                             Ok(()) => {
-                                pending_reload = None;
-                                retry_delay = Duration::from_secs(1);
+                                pending_reload = false;
+                                backoff.reset();
                             }
-                            Err(e) => {
+                            Err(error) => {
                                 store.metrics.record_failure();
-                                retry_delay = next_retry_delay(Duration::from_secs(1));
+                                retry_delay = backoff.next_delay();
                                 log::warn!(
-                                    "配置后端落后恢复失败，保留当前权威快照并进入重试 [next_retry={}s]: {:?}",
-                                    retry_delay.as_secs(),
-                                    e
+                                    "配置后端落后恢复失败，保留当前权威快照并进入重试 [next_retry={}s]: {error:?}",
+                                    retry_delay.as_secs()
                                 );
                             }
                         }
@@ -247,7 +212,7 @@ impl CachedConfigStore {
     }
 
     /// 直接提交后端通知已携带的完整快照，消除重复读盘/查库/RPC 与二次解析。
-    async fn commit_external_snapshot(&self, revision: u64, config: Arc<DynamicConfig>) {
+    async fn commit_external_snapshot(&self, config: Arc<DynamicConfig>) {
         let notif = {
             let _commit_guard = self.commit_lock.lock().await;
             self.install_locked(config)
@@ -255,26 +220,11 @@ impl CachedConfigStore {
         if let Some(notif) = notif {
             let _ = self.event_tx.send(notif);
         }
-        self.last_backend_revision
-            .store(revision, Ordering::Release);
         self.metrics.record_success();
     }
 
-    /// 重载尚未提交的外部变更（仅用于 Lagged 恢复或失败重试）；只有成功安装快照后才推进后端修订号。
-    async fn reload_pending(&self, revision: Option<u64>) -> ConfigStoreResult<()> {
-        match revision {
-            Some(revision) => {
-                self.reload_and_commit().await?;
-                self.last_backend_revision
-                    .store(revision, Ordering::Release);
-            }
-            None => self.reload_and_commit().await?,
-        }
-        self.metrics.record_success();
-        Ok(())
-    }
-
-    async fn reload_and_commit(&self) -> ConfigStoreResult<()> {
+    /// 从后端重新加载最新快照并提交（用于 `Invalidated`、Lagged 恢复或失败重试）。
+    async fn reload_pending(&self) -> ConfigStoreResult<()> {
         let notif = {
             let _commit_guard = self.commit_lock.lock().await;
             let config = self.backend.load_config().await?;
@@ -283,6 +233,7 @@ impl CachedConfigStore {
         if let Some(notif) = notif {
             let _ = self.event_tx.send(notif);
         }
+        self.metrics.record_success();
         Ok(())
     }
 
@@ -302,16 +253,14 @@ impl CachedConfigStore {
             discovery,
         })
     }
-}
 
-impl CachedConfigStore {
     async fn commit_modify(
         &self,
         modify: ConfigModify<'_>,
     ) -> ConfigStoreResult<Arc<DynamicConfig>> {
         let (updated, notif) = {
             let _commit_guard = self.commit_lock.lock().await;
-            let updated = self.backend.modify_all_snapshot(modify).await?;
+            let updated = self.backend.modify_all(modify).await?;
             let notif = self.install_locked(updated.clone());
             (updated, notif)
         };
@@ -332,11 +281,7 @@ impl Drop for CachedConfigStore {
 }
 
 #[async_trait::async_trait]
-impl ConfigStore for CachedConfigStore {
-    fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily> {
-        self.metrics.registry.gather()
-    }
-
+impl ConfigRuntime for CachedConfigStore {
     async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
         Ok((*self.snapshot.load_full()).clone())
     }
@@ -345,23 +290,20 @@ impl ConfigStore for CachedConfigStore {
         self.commit_modify(modify).await.map(|_| ())
     }
 
-    async fn modify_all_snapshot(
-        &self,
-        modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
-        self.commit_modify(modify).await
-    }
-
     async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
         Ok(self.event_tx.subscribe())
     }
 
-    fn snapshot(&self) -> Option<Arc<DynamicConfig>> {
-        Some(self.snapshot.load_full())
+    fn snapshot(&self) -> Arc<DynamicConfig> {
+        self.snapshot.load_full()
     }
 
     fn current_local_revision(&self) -> u64 {
         self.local_revision.load(Ordering::Acquire)
+    }
+
+    fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily> {
+        self.metrics.registry.gather()
     }
 
     fn shutdown(&self) {

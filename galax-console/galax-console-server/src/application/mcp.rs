@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{McpServiceConfig, validate_mcp_entity};
 
 use galax_console_contracts::{McpRuntimeStatus, McpServiceSummary, NodeSelector, RuntimeView};
@@ -12,11 +12,11 @@ use super::{load_config_snapshot, vec_store};
 #[derive(Clone)]
 pub(crate) struct McpApplication {
     runtime_view: Arc<dyn RuntimeView>,
-    store: Arc<dyn ConfigStore>,
+    store: Arc<dyn ConfigRuntime>,
 }
 
 impl McpApplication {
-    pub(crate) fn new(runtime_view: Arc<dyn RuntimeView>, store: Arc<dyn ConfigStore>) -> Self {
+    pub(crate) fn new(runtime_view: Arc<dyn RuntimeView>, store: Arc<dyn ConfigRuntime>) -> Self {
         Self {
             runtime_view,
             store,
@@ -27,7 +27,7 @@ impl McpApplication {
         &self,
         selector: &NodeSelector,
     ) -> anyhow::Result<Vec<McpServiceSummary>> {
-        let config = load_config_snapshot(&self.store).await?;
+        let config = load_config_snapshot(&self.store);
         let runtime_services: HashMap<String, McpRuntimeStatus> = self
             .runtime_view
             .mcp_runtime_statuses(selector)

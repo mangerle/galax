@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_console_contracts::PluginCatalog;
 use galax_model::PluginDefinition;
 
@@ -9,12 +9,15 @@ use super::{load_config_snapshot, vec_store};
 /// 全局插件配置应用服务。
 #[derive(Clone)]
 pub(crate) struct PluginApplication {
-    store: Arc<dyn ConfigStore>,
+    store: Arc<dyn ConfigRuntime>,
     plugin_catalog: Arc<dyn PluginCatalog>,
 }
 
 impl PluginApplication {
-    pub(crate) fn new(store: Arc<dyn ConfigStore>, plugin_catalog: Arc<dyn PluginCatalog>) -> Self {
+    pub(crate) fn new(
+        store: Arc<dyn ConfigRuntime>,
+        plugin_catalog: Arc<dyn PluginCatalog>,
+    ) -> Self {
         Self {
             store,
             plugin_catalog,
@@ -22,10 +25,7 @@ impl PluginApplication {
     }
 
     pub(crate) async fn list_global(&self) -> anyhow::Result<Vec<PluginDefinition>> {
-        Ok(load_config_snapshot(&self.store)
-            .await?
-            .global_plugins
-            .clone())
+        Ok(load_config_snapshot(&self.store).global_plugins.clone())
     }
 
     /// 启用或禁用单个全局插件配置。

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_console_contracts::PluginCatalog;
 use galax_model::{PluginDefinition, RouteDefinition, validate_route_entity};
 
@@ -9,12 +9,15 @@ use super::{load_config_snapshot, vec_store};
 /// 路由与路由级插件配置应用服务。
 #[derive(Clone)]
 pub(crate) struct RouteApplication {
-    store: Arc<dyn ConfigStore>,
+    store: Arc<dyn ConfigRuntime>,
     plugin_catalog: Arc<dyn PluginCatalog>,
 }
 
 impl RouteApplication {
-    pub(crate) fn new(store: Arc<dyn ConfigStore>, plugin_catalog: Arc<dyn PluginCatalog>) -> Self {
+    pub(crate) fn new(
+        store: Arc<dyn ConfigRuntime>,
+        plugin_catalog: Arc<dyn PluginCatalog>,
+    ) -> Self {
         Self {
             store,
             plugin_catalog,
@@ -22,13 +25,11 @@ impl RouteApplication {
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<RouteDefinition>> {
-        Ok(load_config_snapshot(&self.store).await?.routes.clone())
+        Ok(load_config_snapshot(&self.store).routes.clone())
     }
 
     pub(crate) async fn get(&self, route_id: &str) -> ConfigStoreResult<RouteDefinition> {
-        let config = load_config_snapshot(&self.store)
-            .await
-            .map_err(|error| StoreError::from_anyhow("读取路由配置", error))?;
+        let config = load_config_snapshot(&self.store);
         config
             .routes
             .iter()
@@ -130,7 +131,7 @@ impl RouteApplication {
 mod tests {
     use std::fs;
 
-    use galax_config::FileConfigStore;
+    use crate::test_support::cached_file_store;
     use galax_console_contracts::PluginMetaInfo;
     use tempfile::{TempDir, tempdir};
 
@@ -151,12 +152,11 @@ mod tests {
         }
     }
 
-    fn test_route_app() -> (TempDir, RouteApplication) {
+    async fn test_route_app() -> (TempDir, RouteApplication) {
         let directory = tempdir().expect("临时目录应创建成功");
         let path = directory.path().join("gateway-dynamic.yaml");
         fs::write(&path, "{}\n").expect("测试配置应写入成功");
-        let store: Arc<dyn ConfigStore> =
-            Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+        let store = cached_file_store(&path).await;
         (
             directory,
             RouteApplication::new(store, Arc::new(TestPluginCatalog)),
@@ -165,7 +165,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_crud_preserves_atomic_contract() {
-        let (_directory, app) = test_route_app();
+        let (_directory, app) = test_route_app().await;
         let route = RouteDefinition::new("orders", "lb://order-service");
 
         app.create(route.clone()).await.expect("创建路由应成功");

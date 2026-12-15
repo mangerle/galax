@@ -7,11 +7,10 @@ use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
 use super::super::contracts::{
-    ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError,
-    content_fingerprint,
+    ConfigChange, ConfigModify, ConfigStore, ConfigStoreResult, StoreError, content_fingerprint,
+    parse_yaml_config, serialize_yaml_config,
 };
 use super::watcher::{effective_parent, spawn_watcher};
-use crate::dynamic::parse_dynamic_config;
 use galax_model::DynamicConfig;
 
 /// 基于本地文件系统的动态配置(单文件模式)。
@@ -22,7 +21,7 @@ pub struct FileConfigStore {
     /// 写操作互斥锁,保证 read-modify-write 原子性
     write_lock: Mutex<()>,
     /// 事件广播通道
-    event_tx: broadcast::Sender<ConfigNotification>,
+    event_tx: broadcast::Sender<ConfigChange>,
     /// 一次性初始加载缓存
     initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
     /// 最近一次已知内容指纹，写回前同步更新以屏蔽本地写入回环。
@@ -97,7 +96,7 @@ impl FileConfigStore {
     }
 
     pub(crate) fn parse_content(content: &str, path: &Path) -> Result<DynamicConfig> {
-        let config = parse_dynamic_config(content)
+        let config = parse_yaml_config(content)
             .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))?;
         log::info!(
             "从配置文件 [path={:?}] 加载动态配置 [routes={}, global_plugins={}, services={}]",
@@ -165,10 +164,7 @@ impl ConfigStore for FileConfigStore {
         loaded.map_err(|e| StoreError::from_anyhow("加载动态配置", e))
     }
 
-    async fn modify_all_snapshot(
-        &self,
-        modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
         let _guard = self.write_lock.lock().await;
         let path = self.path.clone();
         let mut config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
@@ -182,8 +178,7 @@ impl ConfigStore for FileConfigStore {
         let last_fingerprint = self.last_fingerprint.clone();
         let written = tokio::task::spawn_blocking(move || -> ConfigStoreResult<DynamicConfig> {
             crate::store::validate_dynamic_config(&mut config)?;
-            let content = yaml_serde::to_string(&config)
-                .map_err(|e| StoreError::Backend(format!("序列化配置内容为 YAML 失败: {e}")))?;
+            let content = serialize_yaml_config(&config, "序列化配置内容为 YAML")?;
             let prev_fp = *last_fingerprint.lock();
             *last_fingerprint.lock() = Some(content_fingerprint(&content));
             *cache.lock() = None;
@@ -198,15 +193,11 @@ impl ConfigStore for FileConfigStore {
         Ok(Arc::new(written))
     }
 
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>> {
         Ok(self.event_tx.subscribe())
     }
 
     fn shutdown(&self) {
         self.stop_watcher();
-    }
-
-    fn notification_carries_snapshot(&self) -> bool {
-        true
     }
 }

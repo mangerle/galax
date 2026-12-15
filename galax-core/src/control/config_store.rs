@@ -6,14 +6,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Gateway;
 use galax_config::{
-    ChangeMask, ConfigNotification, ConfigStore, ConfigStoreHandle, DiscoveryDiff,
+    ChangeMask, ConfigNotification, ConfigRuntime, ConfigStoreHandle, DiscoveryDiff,
     DynamicConfigSpec,
 };
 use galax_model::DiscoveryConfig;
 
 /// 动态配置初始化句柄，供控制面循环消费事件。
 pub(crate) struct ConfigStoreInit {
-    pub(crate) store: Arc<dyn ConfigStore>,
+    pub(crate) store: Arc<dyn ConfigRuntime>,
     pub(crate) rx: broadcast::Receiver<ConfigNotification>,
 }
 
@@ -192,7 +192,7 @@ async fn apply_notification(
 /// 订阅落后时重新加载权威快照并执行全量恢复。
 async fn recover_from_lag(
     runtime: &Gateway,
-    store: &dyn ConfigStore,
+    store: &dyn ConfigRuntime,
     skipped: u64,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
@@ -232,7 +232,7 @@ async fn recover_from_lag(
 /// 对失败后留下的脏维度执行低频重试。
 async fn retry_pending_changes(
     runtime: &Gateway,
-    store: &dyn ConfigStore,
+    store: &dyn ConfigRuntime,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
     log::warn!("检测到配置重建脏维度，开始定时对账重试");

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{DiscoveryConfig, validate_discovery_source_entity};
 
 use super::{load_config_snapshot, vec_store};
@@ -28,11 +28,11 @@ pub(crate) struct DiscoverySourceSummary {
 #[derive(Clone)]
 pub(crate) struct DiscoveryApplication {
     runtime_view: Arc<dyn RuntimeView>,
-    store: Arc<dyn ConfigStore>,
+    store: Arc<dyn ConfigRuntime>,
 }
 
 impl DiscoveryApplication {
-    pub(crate) fn new(runtime_view: Arc<dyn RuntimeView>, store: Arc<dyn ConfigStore>) -> Self {
+    pub(crate) fn new(runtime_view: Arc<dyn RuntimeView>, store: Arc<dyn ConfigRuntime>) -> Self {
         Self {
             runtime_view,
             store,
@@ -43,7 +43,7 @@ impl DiscoveryApplication {
         &self,
         selector: &NodeSelector,
     ) -> anyhow::Result<Vec<DiscoverySourceSummary>> {
-        let config = load_config_snapshot(&self.store).await?;
+        let config = load_config_snapshot(&self.store);
         let active_ids: HashSet<String> = self.runtime_view.discovery_active_ids(selector).await?;
         Ok(config
             .discovery_sources

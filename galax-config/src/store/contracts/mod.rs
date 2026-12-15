@@ -1,12 +1,23 @@
+pub mod backoff;
+pub mod codec;
 pub mod diff;
 pub mod error;
+pub mod helpers;
 pub mod traits;
 
 #[cfg(test)]
 mod tests;
 
+pub use backoff::{Jitter, RetryBackoff};
+pub(crate) use codec::content_fingerprint;
+pub use codec::{
+    decode_json_snapshot, decode_json_snapshot_blocking, parse_yaml_config,
+    parse_yaml_config_blocking, serialize_json_config, serialize_yaml_config,
+    validate_and_serialize_json_blocking, validate_and_serialize_yaml_blocking,
+};
 pub use diff::*;
 pub use error::{ConfigStoreResult, StoreError};
+pub use helpers::with_timeout;
 pub use traits::*;
 
 use galax_model::{ConfigValidationError, DynamicConfig};

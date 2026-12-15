@@ -27,6 +27,7 @@ pub use store::FileConfigStore;
 pub use store::MysqlConfigStore;
 pub use store::NacosConfigStore;
 pub use store::{
-    CachedConfigStore, ChangeMask, ConfigModify, ConfigNotification, ConfigStore,
-    ConfigStoreHandle, ConfigStoreResult, DiscoveryDiff, StoreError, diff_configs,
+    CachedConfigStore, ChangeMask, ConfigChange, ConfigModify, ConfigNotification, ConfigRuntime,
+    ConfigStore, ConfigStoreHandle, ConfigStoreResult, DiscoveryDiff, StoreError, diff_configs,
+    map_validation_error, validate_dynamic_config,
 };

@@ -20,7 +20,6 @@
 //! - etcd 本身不提供配置管理 UI、灰度发布与多环境模型，这些能力仍需外部控制台承担。
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,9 +28,10 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::contracts::content_fingerprint;
-use crate::dynamic::parse_dynamic_config;
-use crate::store::{ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
+use super::contracts::{
+    ConfigChange, ConfigModify, ConfigStore, ConfigStoreResult, StoreError, content_fingerprint,
+    parse_yaml_config_blocking, validate_and_serialize_yaml_blocking, with_timeout,
+};
 use galax_model::DynamicConfig;
 
 mod watch;
@@ -111,7 +111,7 @@ pub struct EtcdConfigStore {
     key: String,
     /// 进程内写操作互斥锁，与 etcd 跨进程 CAS 共同保证读改写顺序执行。
     write_lock: Mutex<()>,
-    event_tx: broadcast::Sender<ConfigNotification>,
+    event_tx: broadcast::Sender<ConfigChange>,
     /// 最近一次已观测内容指纹；写成功后同步推进以屏蔽自身 Watch 回环。
     last_fingerprint: Arc<parking_lot::Mutex<Option<ContentFingerprint>>>,
     shutdown_token: CancellationToken,
@@ -148,7 +148,6 @@ impl EtcdConfigStore {
             client: client.clone(),
             key: key.clone(),
             event_tx: event_tx.clone(),
-            seq: AtomicU64::new(0),
             last_fingerprint: last_fingerprint.clone(),
             shutdown: shutdown_token.clone(),
         };
@@ -183,7 +182,8 @@ impl EtcdConfigStore {
             return Ok(DynamicConfig::default());
         };
         let fingerprint = content_fingerprint(&value.content);
-        let config = parse_content(value.content, &self.key).await?;
+        let operation = format!("解析 etcd 动态配置(key={})", self.key);
+        let config = parse_yaml_config_blocking(value.content, &operation).await?;
         // 仅在尚无基线时写入指纹：启动期若监听任务已先观测到更新内容并推进指纹，
         // 本次较旧的读取结果不得覆盖它。
         let mut guard = self.last_fingerprint.lock();
@@ -199,15 +199,18 @@ impl EtcdConfigStore {
     ) -> ConfigStoreResult<Arc<DynamicConfig>> {
         let _guard = self.write_lock.lock().await;
         let state = fetch_key_state(&self.client, &self.key).await?;
+        let operation = format!("解析 etcd 动态配置(key={})", self.key);
         let (mut config, expected_mod_revision) = match state.value {
             Some(value) => (
-                parse_content(value.content, &self.key).await?,
+                parse_yaml_config_blocking(value.content, &operation).await?,
                 Some(value.mod_revision),
             ),
             None => (DynamicConfig::default(), None),
         };
         modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 etcd 配置", error))?;
-        let (config, new_content) = validate_and_serialize(config, &self.key).await?;
+        let serialize_operation = format!("校验并序列化 etcd 动态配置(key={})", self.key);
+        let (config, new_content) =
+            validate_and_serialize_yaml_blocking(config, &serialize_operation).await?;
         commit_with_cas(&self.client, &self.key, &new_content, expected_mod_revision).await?;
         log::info!("已发布动态配置到 etcd [key={}]", self.key);
         *self.last_fingerprint.lock() = Some(content_fingerprint(&new_content));
@@ -227,23 +230,16 @@ impl ConfigStore for EtcdConfigStore {
         self.load_config_inner().await
     }
 
-    async fn modify_all_snapshot(
-        &self,
-        modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
         self.modify_all_snapshot_inner(modify).await
     }
 
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>> {
         Ok(self.event_tx.subscribe())
     }
 
     fn shutdown(&self) {
         self.stop_watch();
-    }
-
-    fn notification_carries_snapshot(&self) -> bool {
-        true
     }
 }
 
@@ -278,18 +274,13 @@ async fn connect_client(
     if let (Some(user), Some(pass)) = (username, password) {
         options = options.with_user(user, pass);
     }
-    tokio::time::timeout(
-        ETCD_OP_TIMEOUT,
-        Client::connect(endpoints.to_vec(), Some(options)),
-    )
-    .await
-    .map_err(|_| timeout_error(format!("连接 etcd({})", endpoints.join(","))))?
-    .map_err(|error| {
-        StoreError::Backend(format!(
-            "连接 etcd 集群失败(endpoints={}): {error}",
-            endpoints.join(",")
-        ))
+    let joined = endpoints.join(",");
+    with_timeout(format!("连接 etcd({joined})"), ETCD_OP_TIMEOUT, async {
+        Client::connect(endpoints.to_vec(), Some(options))
+            .await
+            .map_err(|error| anyhow::anyhow!("连接 etcd 集群失败(endpoints={joined}): {error}"))
     })
+    .await
 }
 
 /// 获取 key 当前值与响应头 revision。
@@ -297,12 +288,13 @@ async fn fetch_key_state(client: &Client, key: &str) -> ConfigStoreResult<EtcdKe
     // etcd_client::Client 内部共享 gRPC Channel，clone 成本低；克隆出可变句柄
     // 让并发读取/写入无需共享同一把客户端互斥锁。
     let mut client = client.clone();
-    let response = tokio::time::timeout(ETCD_OP_TIMEOUT, client.get(key.to_string(), None))
-        .await
-        .map_err(|_| timeout_error(format!("etcd get(key={key})")))?
-        .map_err(|error| {
-            StoreError::Backend(format!("从 etcd 读取配置失败(key={key}): {error}"))
-        })?;
+    let response = with_timeout(format!("etcd get(key={key})"), ETCD_OP_TIMEOUT, async {
+        client
+            .get(key.to_string(), None)
+            .await
+            .map_err(|error| anyhow::anyhow!("从 etcd 读取配置失败(key={key}): {error}"))
+    })
+    .await?;
     let header_revision = response
         .header()
         .map(|header| header.revision())
@@ -348,66 +340,19 @@ async fn commit_with_cas(
 ) -> ConfigStoreResult<()> {
     let txn = build_put_txn(key, new_content, expected_mod_revision);
     let mut client = client.clone();
-    let response = tokio::time::timeout(ETCD_OP_TIMEOUT, client.txn(txn))
-        .await
-        .map_err(|_| timeout_error(format!("etcd txn(key={key})")))?
-        .map_err(|error| StoreError::Backend(format!("写入 etcd 配置失败(key={key}): {error}")))?;
+    let response = with_timeout(format!("etcd txn(key={key})"), ETCD_OP_TIMEOUT, async {
+        client
+            .txn(txn)
+            .await
+            .map_err(|error| anyhow::anyhow!("写入 etcd 配置失败(key={key}): {error}"))
+    })
+    .await?;
     if !response.succeeded() {
         return Err(StoreError::Conflict(format!(
             "etcd 配置在修改期间已被其他节点更新(CAS 冲突, key={key}),请刷新后重试"
         )));
     }
     Ok(())
-}
-
-/// 在阻塞线程池解析并校验 YAML 配置，避免大配置解析阻塞异步工作线程。
-async fn parse_content(content: String, key: &str) -> ConfigStoreResult<DynamicConfig> {
-    let parse_key = key.to_string();
-    let join_key = key.to_string();
-    tokio::task::spawn_blocking(move || {
-        parse_dynamic_config(&content).map_err(|error| {
-            StoreError::Backend(format!(
-                "解析 etcd 动态配置失败(key={parse_key}): {error:#}"
-            ))
-        })
-    })
-    .await
-    .map_err(|error| {
-        StoreError::Backend(format!(
-            "解析 etcd 配置任务异常退出(key={join_key}): {error}"
-        ))
-    })?
-}
-
-/// 在阻塞线程池执行统一语义校验并序列化为 YAML。
-async fn validate_and_serialize(
-    mut config: DynamicConfig,
-    key: &str,
-) -> ConfigStoreResult<(DynamicConfig, String)> {
-    let serialize_key = key.to_string();
-    let join_key = key.to_string();
-    tokio::task::spawn_blocking(move || -> ConfigStoreResult<(DynamicConfig, String)> {
-        crate::store::validate_dynamic_config(&mut config)?;
-        let content = yaml_serde::to_string(&config).map_err(|error| {
-            StoreError::Backend(format!(
-                "序列化 etcd 动态配置为 YAML 失败(key={serialize_key}): {error}"
-            ))
-        })?;
-        Ok((config, content))
-    })
-    .await
-    .map_err(|error| {
-        StoreError::Backend(format!(
-            "校验或序列化 etcd 配置任务异常退出(key={join_key}): {error}"
-        ))
-    })?
-}
-
-fn timeout_error(operation: String) -> StoreError {
-    StoreError::Timeout {
-        operation,
-        timeout_ms: ETCD_OP_TIMEOUT.as_millis() as u64,
-    }
 }
 
 #[cfg(test)]

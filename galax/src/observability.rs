@@ -383,8 +383,11 @@ mod internal_endpoint_tests {
             std::process::id()
         ));
         std::fs::write(&path, "{}\n").expect("测试配置应写入成功");
-        let store: Arc<dyn galax_config::ConfigStore> =
-            Arc::new(FileConfigStore::new(&path).expect("文件配置源应创建成功"));
+        let backend = Arc::new(FileConfigStore::new(&path).expect("文件配置源应创建成功"));
+        let store: Arc<dyn galax_config::ConfigRuntime> =
+            galax_config::CachedConfigStore::new(backend)
+                .await
+                .expect("缓存配置源应创建成功");
         let config_store = ConfigStoreHandle::default();
         config_store.install(store).expect("安装配置仓库应成功");
 

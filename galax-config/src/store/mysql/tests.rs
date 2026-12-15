@@ -90,7 +90,7 @@ fn test_snapshot_json_roundtrip() {
         },
     );
     let json = serde_json::to_string(&cfg).unwrap();
-    let decoded = decode_snapshot(&json).unwrap();
+    let decoded = crate::store::decode_json_snapshot(&json).unwrap();
     assert_eq!(decoded.routes.len(), 1);
     assert_eq!(
         decoded.services.get("svc1").unwrap().lb_policy,

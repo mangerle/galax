@@ -1,42 +1,8 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::broadcast;
-
-use super::traits::{ChangeMask, ConfigNotification, DiscoveryDiff};
+use super::traits::{ChangeMask, DiscoveryDiff};
 use galax_model::DiscoveryConfig;
 use galax_model::DynamicConfig;
-
-/// 对配置文本计算轻量确定性指纹 `(字节长度, FNV-1a 64-bit)`。
-///
-/// # 设计原理（Why）
-/// 本地写回与外部监听通过 16 字节指纹去重，避免在内存中常驻整份多 MB YAML/JSON 文本。
-pub(crate) fn content_fingerprint(content: &str) -> (usize, u64) {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in content.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    (content.len(), hash)
-}
-
-/// 后端将外部加载好的完整配置快照直接送交上层 [`CachedConfigStore`] 统一计算 diff。
-///
-/// 裸后端自身不保留 `prev` 基线也不调用 `diff_configs`，彻底消除双重 diff 与多份基线拷贝。
-pub(crate) fn notify_external_snapshot(
-    tx: &broadcast::Sender<ConfigNotification>,
-    seq: &AtomicU64,
-    config: Arc<DynamicConfig>,
-) {
-    let local_revision = seq.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-    let _ = tx.send(ConfigNotification {
-        local_revision,
-        config,
-        mask: ChangeMask::FULL_RELOAD,
-        discovery: DiscoveryDiff::default(),
-    });
-}
 
 /// 对比两份 [`DynamicConfig`]，产出轻量 [`ChangeMask`] 位掩码与 [`DiscoveryDiff`]。
 ///

@@ -1,8 +1,7 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use nacos_sdk::api::config::{
     ConfigChangeListener, ConfigResponse, ConfigService, ConfigServiceBuilder,
@@ -12,10 +11,11 @@ use nacos_sdk::api::props::ClientProps;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use super::contracts::{content_fingerprint, notify_external_snapshot};
-use crate::store::{ConfigModify, ConfigNotification, ConfigStore, ConfigStoreResult, StoreError};
-
-use crate::dynamic::parse_dynamic_config;
+use super::contracts::{
+    ConfigChange, ConfigModify, ConfigStore, ConfigStoreResult, StoreError, content_fingerprint,
+    parse_yaml_config, parse_yaml_config_blocking, validate_and_serialize_yaml_blocking,
+    with_timeout,
+};
 use galax_model::DynamicConfig;
 
 /// 构造 Nacos 配置中心客户端公共属性（`ClientProps`）并返回是否启用认证插件。
@@ -52,7 +52,8 @@ pub struct NacosConfigParams {
 /// 一个 `dataId` 对应一份完整的 [`DynamicConfig`] YAML 字符串。
 /// 构造时通过 [`ConfigService::add_listener`] 注册监听(随 store 生命周期存活);
 /// Nacos 服务端经长连接推送变更(含本仓库 publish 后的回推)时,
-/// 监听回调 diff 新旧配置,向 [`broadcast`](broadcast) 通道广播细粒度 [`ConfigEvent`]。
+/// 监听回调解析校验后向 [`broadcast`](broadcast) 通道发布原始 [`ConfigChange`]，
+/// 由上层 `CachedConfigStore` 统一计算差异并广播细粒度通知。
 ///
 /// 写操作经 [`ConfigStore::modify_all`]:本地写锁保护下
 /// 「get_config → 闭包 → validate → publish_config」全程原子(进程内串行化)。
@@ -68,8 +69,8 @@ pub struct NacosConfigStore {
     group: String,
     /// 写操作互斥锁,保证 read-modify-publish 原子性(进程内串行化)
     write_lock: Mutex<()>,
-    /// 事件广播通道(构造时创建一次,subscribe 复用)
-    event_tx: broadcast::Sender<ConfigNotification>,
+    /// 原始变更事件广播通道(构造时创建一次,subscribe 复用)
+    event_tx: broadcast::Sender<ConfigChange>,
     /// 后台配置监听消费任务句柄（Drop 时中止，防孤儿任务泄漏）
     consumer_handle: tokio::task::JoinHandle<()>,
     /// 优雅停机取消令牌
@@ -177,7 +178,6 @@ impl NacosConfigStore {
             let wake = listener.wake.clone();
             let event_tx_clone = event_tx.clone();
             let last_fp = last_fingerprint.clone();
-            let seq = Arc::new(AtomicU64::new(0));
             let consumer_shutdown = shutdown_token.clone();
             handle.spawn(async move {
                 loop {
@@ -197,14 +197,8 @@ impl NacosConfigStore {
                     };
                     let event_tx_ref = event_tx_clone.clone();
                     let last_fp_ref = last_fp.clone();
-                    let seq_ref = seq.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        NacosConfigListener::process_content(
-                            &event_tx_ref,
-                            &seq_ref,
-                            &last_fp_ref,
-                            content,
-                        );
+                        NacosConfigListener::process_content(&event_tx_ref, &last_fp_ref, content);
                     })
                     .await
                     {
@@ -232,36 +226,28 @@ impl NacosConfigStore {
         })
     }
 
-    /// 拉取配置原始内容(带超时与友好错误映射)。
-    async fn fetch_content_with_md5(&self) -> Result<(String, String)> {
-        let resp = tokio::time::timeout(
+    /// 拉取配置原始内容（统一超时与友好错误映射）。
+    async fn fetch_content_with_md5(&self) -> ConfigStoreResult<(String, String)> {
+        let data_id = self.data_id.clone();
+        let group = self.group.clone();
+        let resp = with_timeout(
+            format!("Nacos get_config(data_id={data_id}, group={group})"),
             NACOS_OP_TIMEOUT,
-            self.config_service
-                .get_config(self.data_id.clone(), self.group.clone()),
+            async {
+                self.config_service
+                    .get_config(data_id.clone(), group.clone())
+                    .await
+                    .map_err(|error| match &error {
+                        NacosError::ConfigNotFound(_) => anyhow::anyhow!(
+                            "Nacos 配置不存在(data_id={data_id}, group={group}),请先在 Nacos 控制台发布该配置"
+                        ),
+                        _ => anyhow::anyhow!(
+                            "从 Nacos 拉取配置失败(data_id={data_id}, group={group}): {error:?}"
+                        ),
+                    })
+            },
         )
-        .await
-        .map_err(|_| {
-            anyhow::Error::new(StoreError::Timeout {
-                operation: format!(
-                    "Nacos get_config(data_id={}, group={})",
-                    self.data_id, self.group
-                ),
-                timeout_ms: NACOS_OP_TIMEOUT.as_millis() as u64,
-            })
-        })?
-        .map_err(|e| match &e {
-            NacosError::ConfigNotFound(_) => anyhow::anyhow!(
-                "Nacos 配置不存在(data_id={}, group={}),请先在 Nacos 控制台发布该配置",
-                self.data_id,
-                self.group
-            ),
-            _ => anyhow::anyhow!(
-                "从 Nacos 拉取配置失败(data_id={}, group={}): {:?}",
-                self.data_id,
-                self.group,
-                e
-            ),
-        })?;
+        .await?;
         log::info!(
             "已从 Nacos 加载动态配置 [data_id={}, group={}, len={}, md5={}]",
             self.data_id,
@@ -274,103 +260,80 @@ impl NacosConfigStore {
 }
 
 impl NacosConfigStore {
-    async fn load_config_inner(&self) -> Result<DynamicConfig> {
+    async fn load_config_inner(&self) -> ConfigStoreResult<DynamicConfig> {
         let (content, _) = self.fetch_content_with_md5().await?;
-        let fp = content_fingerprint(&content);
-        let data_id = self.data_id.clone();
-        let group = self.group.clone();
-        let cfg = tokio::task::spawn_blocking(move || {
-            parse_dynamic_config(&content)
-                .with_context(|| format!("从 Nacos 加载配置失败(data_id={data_id}, group={group})"))
-        })
-        .await
-        .context("读取 Nacos 配置解析任务 join 失败")??;
+        let fingerprint = content_fingerprint(&content);
+        let operation = format!(
+            "从 Nacos 加载配置(data_id={}, group={})",
+            self.data_id, self.group
+        );
+        let cfg = parse_yaml_config_blocking(content, &operation).await?;
         let mut guard = self.last_fingerprint.lock();
         if guard.is_none() {
-            *guard = Some(fp);
+            *guard = Some(fingerprint);
         }
         Ok(cfg)
     }
 
-    async fn modify_all_snapshot_inner(
+    async fn modify_all_inner(
         &self,
         modify: ConfigModify<'_>,
-    ) -> Result<Arc<DynamicConfig>> {
+    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
         let _guard = self.write_lock.lock().await;
         let (content, cas_md5) = self.fetch_content_with_md5().await?;
-        let data_id = self.data_id.clone();
-        let group = self.group.clone();
-        let mut config = tokio::task::spawn_blocking(move || {
-            parse_dynamic_config(&content)
-                .with_context(|| format!("从 Nacos 加载配置失败(data_id={data_id}, group={group})"))
-        })
-        .await
-        .context("读取配置任务 join 失败")??;
-        modify(&mut config)?;
-        let (config, new_content) = tokio::task::spawn_blocking(move || {
-            crate::store::validate_dynamic_config(&mut config).map_err(anyhow::Error::new)?;
-            let content = yaml_serde::to_string(&config).context("序列化配置内容为 YAML 失败")?;
-            Ok::<_, anyhow::Error>((config, content))
-        })
-        .await
-        .context("校验或序列化配置任务 join 失败")??;
+        let operation = format!(
+            "从 Nacos 加载配置(data_id={}, group={})",
+            self.data_id, self.group
+        );
+        let mut config = parse_yaml_config_blocking(content, &operation).await?;
+        modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 Nacos 配置", error))?;
+        let (config, new_content) =
+            validate_and_serialize_yaml_blocking(config, "校验并序列化 Nacos 配置").await?;
         let next_fp = content_fingerprint(&new_content);
 
         let use_cas = !cas_md5.is_empty();
-        let publish_fut = async {
-            if use_cas {
-                self.config_service
-                    .publish_config_cas(
-                        self.data_id.clone(),
-                        self.group.clone(),
-                        new_content,
-                        Some("yaml".to_string()),
-                        cas_md5,
+        let data_id = self.data_id.clone();
+        let group = self.group.clone();
+        let publish_data_id = data_id.clone();
+        let publish_group = group.clone();
+        let success = with_timeout(
+            format!("Nacos publish_config(data_id={data_id}, group={group})"),
+            NACOS_OP_TIMEOUT,
+            async move {
+                let result = if use_cas {
+                    self.config_service
+                        .publish_config_cas(
+                            data_id,
+                            group,
+                            new_content,
+                            Some("yaml".to_string()),
+                            cas_md5,
+                        )
+                        .await
+                } else {
+                    self.config_service
+                        .publish_config(data_id, group, new_content, Some("yaml".to_string()))
+                        .await
+                };
+                result.map_err(|error| {
+                    anyhow::anyhow!(
+                        "发布配置到 Nacos 失败(data_id={publish_data_id}, group={publish_group}): {error:?}"
                     )
-                    .await
-            } else {
-                self.config_service
-                    .publish_config(
-                        self.data_id.clone(),
-                        self.group.clone(),
-                        new_content,
-                        Some("yaml".to_string()),
-                    )
-                    .await
-            }
-        };
-
-        let success = tokio::time::timeout(NACOS_OP_TIMEOUT, publish_fut)
-            .await
-            .map_err(|_| {
-                anyhow::Error::new(StoreError::Timeout {
-                    operation: format!(
-                        "Nacos publish_config(data_id={}, group={})",
-                        self.data_id, self.group
-                    ),
-                    timeout_ms: NACOS_OP_TIMEOUT.as_millis() as u64,
                 })
-            })?
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "发布配置到 Nacos 失败(data_id={}, group={}): {:?}",
-                    self.data_id,
-                    self.group,
-                    e
-                )
-            })?;
+            },
+        )
+        .await?;
         if !success {
             if use_cas {
-                anyhow::bail!(StoreError::Conflict(format!(
+                return Err(StoreError::Conflict(format!(
                     "Nacos 配置在修改期间已被其他节点更新(CAS MD5 校验冲突, data_id={}, group={}),请刷新后重试",
                     self.data_id, self.group
                 )));
             }
-            anyhow::bail!(
+            return Err(StoreError::Backend(format!(
                 "发布配置到 Nacos 失败:服务端返回 false(data_id={}, group={})",
-                self.data_id,
-                self.group
-            );
+                self.data_id, self.group
+            )));
         }
         log::info!(
             "已发布动态配置到 Nacos [data_id={}, group={}]",
@@ -378,7 +341,7 @@ impl NacosConfigStore {
             self.group
         );
         // 同步推进指纹，屏蔽服务端立即回推同一配置内容引发的重复解析；
-        // CachedConfigStore 会在本调用返回后立即安装最新快照并产出精确变更通知。
+        // 快照装饰器会在本调用返回后立即安装最新快照并产出精确变更通知。
         *self.last_fingerprint.lock() = Some(next_fp);
         Ok(Arc::new(config))
     }
@@ -387,34 +350,20 @@ impl NacosConfigStore {
 #[async_trait]
 impl ConfigStore for NacosConfigStore {
     async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
-        self.load_config_inner()
-            .await
-            .map_err(|error| StoreError::from_anyhow("加载 Nacos 配置", error))
+        self.load_config_inner().await
     }
 
-    async fn modify_all_snapshot(
-        &self,
-        modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
-        self.modify_all_snapshot_inner(modify)
-            .await
-            .map_err(|error| StoreError::from_anyhow("修改 Nacos 配置", error))
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
+        self.modify_all_inner(modify).await
     }
 
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>> {
         Ok(self.event_tx.subscribe())
     }
 
     fn shutdown(&self) {
         self.stop_consumer();
     }
-
-    fn notification_carries_snapshot(&self) -> bool {
-        true
-    }
-
-    // CRUD 方法无需覆盖:默认实现全部委托 modify_all,
-    // 在本地写锁保护下天然具备 read-modify-publish 原子性。
 }
 
 /// Nacos 配置变更监听器。
@@ -453,10 +402,9 @@ impl ConfigChangeListener for NacosConfigListener {
 }
 
 impl NacosConfigListener {
-    /// 串行消费一次推送：先校验内容指纹跳过重复/自回推内容，再解析并广播原始快照事件。
+    /// 串行消费一次推送：先校验内容指纹跳过重复/自回推内容，再解析并广播原始变更事件。
     fn process_content(
-        event_tx: &broadcast::Sender<ConfigNotification>,
-        seq: &AtomicU64,
+        event_tx: &broadcast::Sender<ConfigChange>,
         last_fingerprint: &parking_lot::Mutex<Option<(usize, u64)>>,
         content: String,
     ) {
@@ -464,10 +412,10 @@ impl NacosConfigListener {
         if *last_fingerprint.lock() == Some(next_fp) {
             return;
         }
-        match parse_dynamic_config(&content) {
+        match parse_yaml_config(&content) {
             Ok(new_cfg) => {
                 *last_fingerprint.lock() = Some(next_fp);
-                notify_external_snapshot(event_tx, seq, Arc::new(new_cfg));
+                let _ = event_tx.send(ConfigChange::snapshot(new_cfg));
             }
             Err(e) => {
                 *last_fingerprint.lock() = Some(next_fp);

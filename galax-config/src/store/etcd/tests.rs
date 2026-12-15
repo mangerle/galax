@@ -1,6 +1,7 @@
-use super::watch::{ReconnectBackoff, watch_start_revision};
+use super::watch::watch_start_revision;
 use super::*;
-use crate::store::{CachedConfigStore, ChangeMask};
+use crate::parse_dynamic_config;
+use crate::store::{CachedConfigStore, ChangeMask, ConfigRuntime, RetryBackoff};
 use galax_model::{RouteDefinition, RuntimeConfig};
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,7 +134,7 @@ fn test_watch_start_revision_handles_unknown_and_known_revision() {
 
 #[test]
 fn test_reconnect_backoff_grows_bounded_with_jitter_and_resets() {
-    let mut backoff = ReconnectBackoff::new();
+    let mut backoff = RetryBackoff::new(Duration::from_secs(1), Duration::from_secs(30), 500);
     let first = backoff.next_delay();
     assert!(
         first >= Duration::from_secs(1) && first < Duration::from_millis(1500),

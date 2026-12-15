@@ -10,7 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::load_config_snapshot;
-use galax_config::{ConfigStore, ConfigStoreResult, StoreError};
+use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{CertificateConfig, validate_certificate_entity};
 
 /// 证书有效期 LRU 缓存上限，避免频繁更新证书导致内存无界增长。
@@ -41,17 +41,17 @@ pub(crate) struct CertificateSummary {
 /// 证书配置应用服务。
 #[derive(Clone)]
 pub(crate) struct CertificateApplication {
-    store: Arc<dyn ConfigStore>,
+    store: Arc<dyn ConfigRuntime>,
 }
 
 impl CertificateApplication {
-    pub(crate) fn new(store: Arc<dyn ConfigStore>) -> Self {
+    pub(crate) fn new(store: Arc<dyn ConfigRuntime>) -> Self {
         Self { store }
     }
 
     /// 仅返回已配置证书的 ID 列表（不含 PEM 与私钥），供普通用户在域名管理中安全绑定证书。
     pub(crate) async fn list_names(&self) -> anyhow::Result<Vec<String>> {
-        let config = load_config_snapshot(&self.store).await?;
+        let config = load_config_snapshot(&self.store);
         let mut names: Vec<String> = config
             .certificates
             .iter()
@@ -62,7 +62,7 @@ impl CertificateApplication {
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<CertificateSummary>> {
-        let config = load_config_snapshot(&self.store).await?;
+        let config = load_config_snapshot(&self.store);
         let mut domain_map: HashMap<&str, Vec<String>> =
             HashMap::with_capacity(config.certificates.len());
         for domain in &config.domains {
@@ -173,9 +173,7 @@ impl CertificateApplication {
         // 若提交时私钥留空，记录预校验阶段依赖的旧私钥，并在原子提交时核验未被并发修改，
         // 消除先读快照再写配置之间的 TOCTOU 竞态。
         let expected_existing_key = if cert.key.trim().is_empty() {
-            let snapshot = load_config_snapshot(&self.store)
-                .await
-                .map_err(|error| StoreError::from_anyhow("读取已有证书私钥", error))?;
+            let snapshot = load_config_snapshot(&self.store);
             let existing_key =
                 resolve_private_key(&snapshot.certificates, certificate_id, &cert.key)?;
             cert.key = existing_key.clone();
@@ -325,7 +323,7 @@ fn ensure_key_pair(
 mod tests {
     use std::fs;
 
-    use galax_config::FileConfigStore;
+    use crate::test_support::cached_file_store;
     use galax_model::{DomainConfig, HttpsMode};
     use openssl::asn1::Asn1Time;
     use openssl::hash::MessageDigest;
@@ -364,19 +362,18 @@ mod tests {
         (cert_pem, key_pem)
     }
 
-    fn test_cert_app() -> (TempDir, Arc<dyn ConfigStore>, CertificateApplication) {
+    async fn test_cert_app() -> (TempDir, Arc<dyn ConfigRuntime>, CertificateApplication) {
         let dir = tempdir().expect("临时目录应创建成功");
         let path = dir.path().join("gateway-dynamic.yaml");
         fs::write(&path, "{}\n").expect("测试配置应写入成功");
-        let store: Arc<dyn ConfigStore> =
-            Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+        let store = cached_file_store(&path).await;
         let app = CertificateApplication::new(store.clone());
         (dir, store, app)
     }
 
     #[tokio::test]
     async fn certificate_crud_enforces_strict_create_update_and_reference_guard() {
-        let (_dir, store, app) = test_cert_app();
+        let (_dir, store, app) = test_cert_app().await;
         let (cert_pem, key_pem) = generate_self_signed_pem();
 
         // 1. 新建缺少私钥拒绝

@@ -1,4 +1,5 @@
 use super::*;
+use crate::parse_dynamic_config;
 use galax_model::{Predicates, RouteDefinition, RuntimeConfig};
 
 /// 纯单元测试(不连网):模拟 modify_all 的序列化路径

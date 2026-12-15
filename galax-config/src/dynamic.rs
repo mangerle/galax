@@ -1,21 +1,9 @@
-use anyhow::{Context, Result};
 use galax_model::DynamicConfig;
 
 /// 从 YAML 字符串反序列化 [`DynamicConfig`] 并做语义校验。
 ///
-/// 校验规则([`DynamicConfig::validate`])是 `galax-model` 中 `DynamicConfig` 的 inherent
-/// method,供各 [`ConfigStore`](crate::store::ConfigStore) 后端的写路径复用。
-/// 本函数因依赖 `yaml_serde` 反序列化,留在 `galax-config`(配置语义层),不下沉到
-/// `galax-model`--避免领域模型 crate 引入 `yaml_serde` 依赖。
-pub fn parse_dynamic_config(content: &str) -> Result<DynamicConfig> {
-    let mut config: DynamicConfig =
-        yaml_serde::from_str(content).context("解析动态配置内容失败")?;
-    // 发现源 id 可缺失(与启动配置 discovery 段同契约,见 docs):validate 前先
-    // ensure_id 兜底生成,否则同一份「省略 id 的源」在启动段可加载、在动态配置
-    // 里却被「发现源 id 不能为空」拒绝,两条配置层行为分叉。
-    for src in config.discovery_sources.iter_mut() {
-        src.ensure_id();
-    }
-    config.validate()?;
-    Ok(config)
+/// 实现委托至配置仓库统一编解码辅助 `contracts::codec::parse_yaml_config`，
+/// 确保启动迁移、控制台与各配置后端使用完全一致的解析与校验规则。
+pub fn parse_dynamic_config(content: &str) -> anyhow::Result<DynamicConfig> {
+    crate::store::contracts::codec::parse_yaml_config(content)
 }
