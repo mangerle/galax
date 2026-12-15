@@ -87,9 +87,8 @@ pub enum CompiledHostPattern {
 
 impl CompiledHostPattern {
     fn compile(raw: &str) -> Self {
-        let p = strip_ipv6_brackets(raw);
-        let p = trim_trailing_dot(p);
-        let p = canonicalize_ipv6(p);
+        let normalized = normalize_host_literal(raw);
+        let p = normalized.as_ref();
         if p == "*" {
             Self::Any
         } else if p.starts_with("*.") {
@@ -333,12 +332,11 @@ impl Route {
         if !skip_host_check && !self.compiled_hosts.is_empty() {
             let mut matched = false;
             get_headers("Host", &mut |raw_host| {
-                let actual = trim_trailing_dot(strip_ipv6_brackets(clean_host_port(raw_host)));
-                let normalized = canonicalize_ipv6(actual);
+                let normalized = normalize_host(raw_host);
                 if self
                     .compiled_hosts
                     .iter()
-                    .any(|pat| pat.matches_normalized(&normalized))
+                    .any(|pat| pat.matches_normalized(normalized.as_ref()))
                 {
                     matched = true;
                     return false;
@@ -374,8 +372,14 @@ impl Route {
 
 /// 将请求侧原始 Host Header 规范化为统一比较形式（剥离端口、去尾点、去方括号并规范化 IPv6）。
 pub(crate) fn normalize_host(raw_host: &str) -> Cow<'_, str> {
-    let actual = trim_trailing_dot(strip_ipv6_brackets(clean_host_port(raw_host)));
-    canonicalize_ipv6(actual)
+    normalize_host_literal(clean_host_port(raw_host))
+}
+
+/// 对不含端口的 Host 字面量执行统一规范化（去 IPv6 方括号、去尾点并规范化 IPv6 文本）。
+fn normalize_host_literal(host: &str) -> Cow<'_, str> {
+    let host = strip_ipv6_brackets(host);
+    let host = trim_trailing_dot(host);
+    canonicalize_ipv6(host)
 }
 
 /// 清洗 Host 头部，剥离可能存在的端口号，支持 IPv4、IPv6 及标准域名。
@@ -443,9 +447,8 @@ fn canonicalize_ipv6(s: &str) -> Cow<'_, str> {
 #[cfg(test)]
 fn match_host(pattern: &str, host: &str) -> bool {
     let compiled = CompiledHostPattern::compile(pattern);
-    let actual = trim_trailing_dot(strip_ipv6_brackets(host));
-    let normalized = canonicalize_ipv6(actual);
-    compiled.matches_normalized(&normalized)
+    let normalized = normalize_host(host);
+    compiled.matches_normalized(normalized.as_ref())
 }
 
 #[cfg(test)]
