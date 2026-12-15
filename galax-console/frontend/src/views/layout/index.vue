@@ -11,26 +11,7 @@
       </div>
       
       <div class="right-actions">
-        <!-- 运行态查询目标选择器：仅独立部署控制台展示，嵌入式模式查询本节点运行态 -->
-        <div v-if="nodeStore.consoleMode === 'standalone'" class="node-selector">
-          <a-select
-            :value="nodeStore.selectedNodeId"
-            size="small"
-            style="width: 230px"
-            :loading="nodeStore.loading"
-            @change="handleNodeChange"
-          >
-            <a-select-option value="auto">自动（最近在线节点）</a-select-option>
-            <a-select-option value="cluster">集群总览（聚合在线节点）</a-select-option>
-            <a-select-option
-              v-for="node in nodeStore.nodes"
-              :key="node.nodeId"
-              :value="node.nodeId"
-            >
-              {{ node.online ? '在线' : '离线' }} · {{ node.nodeId }}
-            </a-select-option>
-          </a-select>
-        </div>
+        <NodeSelector />
 
         <!-- 顶部右侧 Github 图标 -->
         <a href="https://github.com/mangerle/galax" target="_blank" class="action-item">
@@ -103,65 +84,19 @@
       </a-layout>
     </a-layout>
 
-    <!-- 当前登录用户自助修改密码弹窗 -->
-    <a-modal
-      v-model:open="passwordModalVisible"
-      title="修改密码"
-      :confirm-loading="passwordSubmitting"
-      @ok="handlePasswordSubmit"
-      @cancel="closePasswordModal"
-    >
-      <a-form ref="passwordFormRef" :model="passwordForm" layout="vertical">
-        <a-form-item
-          label="原密码"
-          name="oldPassword"
-          :rules="[{ required: true, message: '请输入原密码' }]"
-        >
-          <a-input-password
-            v-model:value="passwordForm.oldPassword"
-            placeholder="请输入当前密码"
-            autocomplete="current-password"
-          />
-        </a-form-item>
-        <a-form-item
-          label="新密码"
-          name="newPassword"
-          :rules="[
-            { required: true, message: '请输入新密码' },
-            { min: 8, max: 72, message: '密码长度须为 8-72 位' },
-            { pattern: /^(?=.*[A-Za-z])(?=.*\d).+$/, message: '密码必须同时包含字母和数字' }
-          ]"
-        >
-          <a-input-password
-            v-model:value="passwordForm.newPassword"
-            placeholder="8-72 位，必须同时包含字母和数字"
-            autocomplete="new-password"
-          />
-        </a-form-item>
-        <a-form-item
-          label="确认新密码"
-          name="confirmPassword"
-          :rules="[{ validator: validateConfirmPassword, trigger: 'change' }]"
-        >
-          <a-input-password
-            v-model:value="passwordForm.confirmPassword"
-            placeholder="请再次输入新密码"
-            autocomplete="new-password"
-          />
-        </a-form-item>
-      </a-form>
-    </a-modal>
+    <ChangePasswordModal v-model:open="passwordModalVisible" />
   </a-layout>
 </template>
 
 <script lang="ts" setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useNodeStore } from '../../stores/node';
 import { useUserStore } from '../../stores/user';
 import { message } from 'ant-design-vue';
-import { authApi, userApi } from '../../api/console';
-import { getErrorMessage } from '../../utils/request';
+import { authApi } from '../../api/console';
+import ChangePasswordModal from './ChangePasswordModal.vue';
+import NodeSelector from './NodeSelector.vue';
 import {
   GithubOutlined,
   LockOutlined,
@@ -205,12 +140,6 @@ let nodeRefreshTimer: ReturnType<typeof setInterval> | null = null;
 const routeViewKey = computed(
   () => `${route.fullPath}::${nodeStore.selectedNodeId}`
 );
-
-const handleNodeChange = (value: unknown) => {
-  if (typeof value === 'string') {
-    nodeStore.setSelected(value);
-  }
-};
 
 onMounted(() => {
   void nodeStore.fetchNodes();
@@ -256,54 +185,6 @@ const handleMenuSelect = ({ key }: { key: string }) => {
 };
 
 const passwordModalVisible = ref(false);
-const passwordSubmitting = ref(false);
-const passwordFormRef = ref();
-const passwordForm = reactive({
-  oldPassword: '',
-  newPassword: '',
-  confirmPassword: '',
-});
-
-const validateConfirmPassword = (_: unknown, value: string): Promise<void> => {
-  if (!value) {
-    return Promise.reject('请再次输入新密码');
-  }
-  if (value !== passwordForm.newPassword) {
-    return Promise.reject('两次输入的新密码不一致');
-  }
-  return Promise.resolve();
-};
-
-const closePasswordModal = () => {
-  passwordModalVisible.value = false;
-  passwordForm.oldPassword = '';
-  passwordForm.newPassword = '';
-  passwordForm.confirmPassword = '';
-};
-
-const handlePasswordSubmit = async () => {
-  try {
-    await passwordFormRef.value.validate();
-  } catch {
-    return;
-  }
-  passwordSubmitting.value = true;
-  try {
-    await userApi.changeOwnPassword({
-      oldPassword: passwordForm.oldPassword,
-      newPassword: passwordForm.newPassword,
-    });
-    closePasswordModal();
-    localStorage.removeItem('token');
-    userStore.reset();
-    message.success('密码修改成功，请使用新密码重新登录');
-    router.push('/login');
-  } catch (error) {
-    message.error(getErrorMessage(error, '修改密码失败'));
-  } finally {
-    passwordSubmitting.value = false;
-  }
-};
 
 const handleMenuClick = async ({ key }: { key: string }) => {
   if (key === 'logout') {
@@ -317,9 +198,6 @@ const handleMenuClick = async ({ key }: { key: string }) => {
     message.success('已安全退出登录');
     router.push('/login');
   } else if (key === 'changePassword') {
-    passwordForm.oldPassword = '';
-    passwordForm.newPassword = '';
-    passwordForm.confirmPassword = '';
     passwordModalVisible.value = true;
   }
 };
@@ -410,11 +288,6 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   display: flex;
   align-items: center;
   gap: 16px;
-}
-
-.node-selector {
-  display: flex;
-  align-items: center;
 }
 
 .action-item {
