@@ -36,8 +36,8 @@ fn decorate_backend_error(operation: &str, error: StoreError) -> StoreError {
 /// 前缀注入一次，避免与内部错误信息重复拼接。
 ///
 /// # Errors
-/// 解析或校验失败返回携带操作上下文的 [`StoreError::Backend`]；阻塞任务异常退出
-/// 返回任务退出错误。
+/// YAML 语法错误返回携带操作上下文的 [`StoreError::Backend`]；语义校验失败保留
+/// [`StoreError::Validation`]；阻塞任务异常退出返回任务退出错误。
 pub async fn parse_dynamic_config_blocking(
     content: String,
     operation: &str,
@@ -45,7 +45,7 @@ pub async fn parse_dynamic_config_blocking(
     let operation = operation.to_string();
     let join_operation = operation.clone();
     tokio::task::spawn_blocking(move || {
-        parse_dynamic_config(&content).map_err(|error| StoreError::from_anyhow(&operation, error))
+        parse_dynamic_config(&content).map_err(|error| decorate_backend_error(&operation, error))
     })
     .await
     .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
@@ -64,7 +64,7 @@ pub(crate) async fn deserialize_dynamic_config_blocking(
     let join_operation = operation.clone();
     tokio::task::spawn_blocking(move || {
         deserialize_dynamic_config(&content)
-            .map_err(|error| StoreError::from_anyhow(&operation, error))
+            .map_err(|error| decorate_backend_error(&operation, error))
     })
     .await
     .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
@@ -202,12 +202,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn yaml_and_json_syntax_errors_return_backend_variant() {
+        let yaml_error =
+            parse_dynamic_config_blocking("routes: [unclosed".to_string(), "测试解析 YAML")
+                .await
+                .expect_err("非法 YAML 语法应解析失败");
+        assert!(matches!(yaml_error, StoreError::Backend(_)));
+
+        let json_error = decode_json_snapshot_blocking("{not-json".to_string(), "测试解析 JSON")
+            .await
+            .expect_err("非法 JSON 语法应解析失败");
+        assert!(matches!(json_error, StoreError::Backend(_)));
+    }
+
     #[test]
     fn raw_yaml_deserialize_skips_semantic_validation_until_write_boundary() {
         let content = "routes:\n  - id: bad\n    uri: \"\"\n";
         assert!(
-            parse_dynamic_config(content).is_err(),
-            "对外解析入口必须执行语义校验"
+            matches!(
+                parse_dynamic_config(content),
+                Err(StoreError::Validation(_))
+            ),
+            "对外 YAML 解析入口必须执行语义校验并返回 Validation"
         );
         let raw = deserialize_dynamic_config(content).expect("原始反序列化应只做语法解析");
         assert_eq!(raw.routes.len(), 1);

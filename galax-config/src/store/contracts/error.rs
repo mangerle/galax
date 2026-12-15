@@ -31,6 +31,20 @@ impl StoreError {
             Err(error) => Self::Backend(format!("{}: {error:#}", operation.as_ref())),
         }
     }
+
+    /// 为错误详情补充操作上下文并保留原错误变体。
+    ///
+    /// 供边界层附加文件路径等定位信息，避免用字符串化覆盖原始 [`StoreError`] 变体。
+    pub fn with_context(self, context: impl AsRef<str>) -> Self {
+        let context = context.as_ref();
+        match self {
+            Self::Validation(detail) => Self::Validation(format!("{context}: {detail}")),
+            Self::NotFound(detail) => Self::NotFound(format!("{context}: {detail}")),
+            Self::Conflict(detail) => Self::Conflict(format!("{context}: {detail}")),
+            Self::Backend(detail) => Self::Backend(format!("{context}: {detail}")),
+            Self::Timeout { .. } => self,
+        }
+    }
 }
 
 /// 配置仓库统一结果类型。

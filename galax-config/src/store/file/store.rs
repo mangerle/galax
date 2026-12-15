@@ -107,9 +107,9 @@ impl FileConfigStore {
         std::fs::read_to_string(path).with_context(|| format!("读取动态配置单文件 {:?} 失败", path))
     }
 
-    pub(crate) fn parse_content(content: &str, path: &Path) -> Result<DynamicConfig> {
+    pub(crate) fn parse_content(content: &str, path: &Path) -> ConfigStoreResult<DynamicConfig> {
         let config = parse_dynamic_config(content)
-            .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))?;
+            .map_err(|error| error.with_context(format!("加载动态配置单文件 {:?} 失败", path)))?;
         log::info!(
             "从配置文件 [path={:?}] 加载动态配置 [routes={}, global_plugins={}, services={}]",
             path,
@@ -120,16 +120,18 @@ impl FileConfigStore {
         Ok(config)
     }
 
-    fn load_from_path(path: &Path) -> Result<DynamicConfig> {
-        let content = Self::read_content(path)?;
+    fn load_from_path(path: &Path) -> ConfigStoreResult<DynamicConfig> {
+        let content = Self::read_content(path)
+            .map_err(|error| StoreError::from_anyhow("读取动态配置单文件", error))?;
         Self::parse_content(&content, path)
     }
 
     /// 写路径读取旧配置：仅做语法解析与发现源 ID 规范化，持久化前统一做一次完整校验。
-    fn load_for_update(path: &Path) -> Result<DynamicConfig> {
-        let content = Self::read_content(path)?;
+    fn load_for_update(path: &Path) -> ConfigStoreResult<DynamicConfig> {
+        let content = Self::read_content(path)
+            .map_err(|error| StoreError::from_anyhow("读取动态配置单文件", error))?;
         deserialize_dynamic_config(&content)
-            .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))
+            .map_err(|error| error.with_context(format!("加载动态配置单文件 {:?} 失败", path)))
     }
 
     fn unique_temp_path(path: &Path) -> Result<PathBuf> {
@@ -284,10 +286,9 @@ impl ConfigBackend for FileConfigStore {
         // 在读取文件之前预留修订号，使并发或乱序返回的快照仍按观测时序排序。
         let revision = self.revision_clock.next_revision();
         let path = self.path.clone();
-        let loaded = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
+        let config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
             .await
-            .map_err(|e| StoreError::from_anyhow("加载动态配置任务 join 失败", e.into()))?;
-        let config = loaded.map_err(|e| StoreError::from_anyhow("加载动态配置", e))?;
+            .map_err(|e| StoreError::from_anyhow("加载动态配置任务 join 失败", e.into()))??;
         Ok(VersionedConfig::new(config, revision))
     }
 
@@ -302,8 +303,7 @@ impl ConfigBackend for FileConfigStore {
         let path = self.path.clone();
         let mut config = tokio::task::spawn_blocking(move || Self::load_for_update(&path))
             .await
-            .map_err(|e| StoreError::from_anyhow("读取配置任务 join 失败", e.into()))?
-            .map_err(|e| StoreError::from_anyhow("读取配置", e))?;
+            .map_err(|e| StoreError::from_anyhow("读取配置任务 join 失败", e.into()))??;
         // 保留原始 StoreError（Conflict / NotFound / Validation）以便上层精准映射 HTTP 状态码
         modify(&mut config).map_err(|e| StoreError::from_anyhow("修改配置", e))?;
         let path = self.path.clone();
