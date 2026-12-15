@@ -477,12 +477,14 @@ async fn run_lb_watch_task(params: LbWatchTaskParams) {
                 _ = tokio::time::sleep(retry_delay) => {}
             }
             metrics.watch_reconnects.inc();
-            match tokio::time::timeout(
-                WATCH_RECONNECT_TIMEOUT,
-                discovery_client.watch_service(&svc),
-            )
-            .await
-            {
+            let attempt = tokio::select! {
+                _ = shutdown.cancelled() => break 'watch,
+                result = tokio::time::timeout(
+                    WATCH_RECONNECT_TIMEOUT,
+                    discovery_client.watch_service(&svc),
+                ) => result,
+            };
+            match attempt {
                 Ok(Ok(mut new_rx)) => {
                     let instances = new_rx.borrow_and_update().clone();
                     lb.update_instances_snapshot(&instances);

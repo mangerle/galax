@@ -24,6 +24,9 @@ struct FlakyDiscoveryClient {
     attempts: std::sync::atomic::AtomicUsize,
     instances: Vec<galax_discovery::ServiceInstance>,
     watch_tx: ParkingMutex<Option<watch::Sender<InstanceSnapshot>>>,
+    hang_watch: std::sync::atomic::AtomicBool,
+    hang_entered: Arc<std::sync::atomic::AtomicBool>,
+    watch_dropped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DiscoveryQuery for FlakyDiscoveryClient {
@@ -94,6 +97,18 @@ impl DiscoveryClient for FlakyDiscoveryClient {
         Self: 'async_trait,
     {
         Box::pin(async move {
+            if self.hang_watch.load(std::sync::atomic::Ordering::Acquire) {
+                struct DropMarker(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for DropMarker {
+                    fn drop(&mut self) {
+                        self.0.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _marker = DropMarker(self.watch_dropped.clone());
+                self.hang_entered
+                    .store(true, std::sync::atomic::Ordering::Release);
+                std::future::pending::<()>().await;
+            }
             let instances = self.get_instances(service_name).await?;
             let snapshot: InstanceSnapshot = instances
                 .into_iter()
@@ -144,6 +159,48 @@ async fn test_watch_task_handle_drop_aborts_background_task() {
 }
 
 #[tokio::test]
+async fn test_shutdown_cancels_inflight_reconnect_attempt() {
+    let hang_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flaky = Arc::new(FlakyDiscoveryClient {
+        attempts: std::sync::atomic::AtomicUsize::new(1),
+        instances: vec![svc_inst("1")],
+        watch_tx: ParkingMutex::new(None),
+        hang_watch: std::sync::atomic::AtomicBool::new(false),
+        hang_entered: hang_entered.clone(),
+        watch_dropped: watch_dropped.clone(),
+    });
+    let reg = LoadBalancerRegistry::new(StdHashMap::new());
+    reg.set_discovery_client(flaky.clone() as Arc<dyn DiscoveryClient>);
+    let _lb = reg
+        .get_or_create_load_balancer("X")
+        .await
+        .expect("首次懒加载应成功");
+
+    flaky
+        .hang_watch
+        .store(true, std::sync::atomic::Ordering::Release);
+    *flaky.watch_tx.lock() = None;
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !hang_entered.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watch 任务应进入重连尝试");
+
+    reg.shutdown();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !watch_dropped.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("停机必须取消进行中的 watch 重连尝试");
+}
+
+#[tokio::test]
 async fn test_lazy_load_failure_not_cached_then_recovers() {
     // 回归:首次构建失败(首拉全源失败)必须返回 Err 且不缓存,
     // 下次请求重新走懒加载直到成功,不得把失败结果固化进 OnceCell。
@@ -151,6 +208,9 @@ async fn test_lazy_load_failure_not_cached_then_recovers() {
         attempts: std::sync::atomic::AtomicUsize::new(0),
         instances: vec![svc_inst("1")],
         watch_tx: ParkingMutex::new(None),
+        hang_watch: std::sync::atomic::AtomicBool::new(false),
+        hang_entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        watch_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }) as Arc<dyn DiscoveryClient>;
     let composite: Arc<dyn DiscoveryClient> = Arc::new(CompositeDiscoveryClient::new(vec![flaky]));
     let reg = LoadBalancerRegistry::new(StdHashMap::new());
