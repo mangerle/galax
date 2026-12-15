@@ -16,7 +16,7 @@ use galax_model::DynamicConfig;
 
 use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 use super::contracts::{
-    ConfigBackend, ConfigChange, ConfigModify, ConfigNotification, ConfigRuntime,
+    ConfigBackend, ConfigChange, ConfigModify, ConfigNotification, ConfigRevision, ConfigRuntime,
     ConfigStoreResult, RetryBackoff, StoreError, diff_configs,
 };
 
@@ -102,6 +102,8 @@ pub struct CachedConfigStore {
     shutdown_token: CancellationToken,
     listener_task: Mutex<Option<JoinHandle<()>>>,
     local_revision: AtomicU64,
+    /// 最近一次已安装快照的后端修订号，用于拒绝晚到的旧事件。
+    applied_revision: AtomicU64,
     metrics: Arc<ConfigStoreMetrics>,
 }
 
@@ -124,12 +126,13 @@ impl CachedConfigStore {
         let store = Arc::new(Self {
             backend,
             change_subscription,
-            snapshot: Arc::new(ArcSwap::from_pointee(initial)),
+            snapshot: Arc::new(ArcSwap::from(initial.config)),
             event_tx,
             commit_lock: tokio::sync::Mutex::new(()),
             shutdown_token: CancellationToken::new(),
             listener_task: Mutex::new(None),
             local_revision: AtomicU64::new(0),
+            applied_revision: AtomicU64::new(initial.revision),
             metrics,
         });
         store.start_listener(&mut backend_rx);
@@ -173,8 +176,8 @@ impl CachedConfigStore {
                     received = rx.recv() => received,
                 };
                 match received {
-                    Ok(ConfigChange::Snapshot(config)) => {
-                        store.commit_external_snapshot(config).await;
+                    Ok(ConfigChange::Snapshot { config, revision }) => {
+                        store.commit_external_snapshot(config, revision).await;
                         pending_reload = false;
                         backoff.reset();
                     }
@@ -222,10 +225,10 @@ impl CachedConfigStore {
     }
 
     /// 直接提交后端通知已携带的完整快照，消除重复读盘/查库/RPC 与二次解析。
-    async fn commit_external_snapshot(&self, config: Arc<DynamicConfig>) {
+    async fn commit_external_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
         let notif = {
             let _commit_guard = self.commit_lock.lock().await;
-            self.install_locked(config)
+            self.install_locked(config, revision)
         };
         if let Some(notif) = notif {
             let _ = self.event_tx.send(notif);
@@ -237,8 +240,8 @@ impl CachedConfigStore {
     async fn reload_pending(&self) -> ConfigStoreResult<()> {
         let notif = {
             let _commit_guard = self.commit_lock.lock().await;
-            let config = self.backend.load_config().await?;
-            self.install_locked(Arc::new(config))
+            let loaded = self.backend.load_config().await?;
+            self.install_locked(loaded.config, loaded.revision)
         };
         if let Some(notif) = notif {
             let _ = self.event_tx.send(notif);
@@ -248,9 +251,26 @@ impl CachedConfigStore {
     }
 
     /// 在持有提交锁时安装快照并构造广播通知（广播投递在锁外执行以缩小临界区）。
-    fn install_locked(&self, config: Arc<DynamicConfig>) -> Option<ConfigNotification> {
+    ///
+    /// 修订号不高于当前已安装快照时视为重复或晚到旧快照直接丢弃，防止旧事件覆盖新状态。
+    fn install_locked(
+        &self,
+        config: Arc<DynamicConfig>,
+        revision: ConfigRevision,
+    ) -> Option<ConfigNotification> {
+        let applied_revision = self.applied_revision.load(Ordering::Acquire);
+        if revision <= applied_revision {
+            log::debug!(
+                "丢弃重复或晚到的旧配置快照 [snapshot_revision={}, applied_revision={}]",
+                revision,
+                applied_revision
+            );
+            return None;
+        }
         let previous = self.snapshot.load_full();
         let (mask, discovery) = diff_configs(&previous, &config);
+        // 即使内容相同也要推进已应用修订号，后续更旧事件才能被准确识别。
+        self.applied_revision.store(revision, Ordering::Release);
         if mask.is_empty() && discovery.is_empty() {
             return None;
         }
@@ -271,8 +291,8 @@ impl CachedConfigStore {
         let (updated, notif) = {
             let _commit_guard = self.commit_lock.lock().await;
             let updated = self.backend.modify_all(modify).await?;
-            let notif = self.install_locked(updated.clone());
-            (updated, notif)
+            let notif = self.install_locked(updated.config.clone(), updated.revision);
+            (updated.config, notif)
         };
         if let Some(notif) = notif {
             let _ = self.event_tx.send(notif);
@@ -333,18 +353,19 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::store::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
-    use crate::store::{ConfigBackend, StoreError};
+    use crate::store::{ConfigBackend, StoreError, VersionedConfig};
     use galax_model::RouteDefinition;
 
     #[derive(Default)]
     struct MemoryStore {
         config: Mutex<DynamicConfig>,
+        revision: AtomicU64,
         load_failures_remaining: AtomicUsize,
     }
 
     #[async_trait::async_trait]
     impl ConfigBackend for MemoryStore {
-        async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
+        async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
             if self
                 .load_failures_remaining
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
@@ -354,19 +375,19 @@ mod tests {
             {
                 return Err(StoreError::Backend("测试注入的配置加载失败".to_string()));
             }
-            Ok(self.config.lock().clone())
+            let config = self.config.lock().clone();
+            let revision = self.revision.load(Ordering::Acquire);
+            Ok(VersionedConfig::new(config, revision))
         }
 
-        async fn modify_all(
-            &self,
-            modify: ConfigModify<'_>,
-        ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+        async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
             let mut config = self.config.lock();
             modify(&mut config).map_err(|error| StoreError::from_anyhow("测试配置修改", error))?;
             config
                 .validate()
                 .map_err(super::super::map_validation_error)?;
-            Ok(Arc::new(config.clone()))
+            let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+            Ok(VersionedConfig::new(config.clone(), revision))
         }
     }
 
@@ -423,6 +444,7 @@ mod tests {
             .lock()
             .routes
             .push(RouteDefinition::new("retry-route", "lb://retry-svc"));
+        backend.revision.fetch_add(1, Ordering::AcqRel);
         backend.load_failures_remaining.store(1, Ordering::Release);
         source.emitter().emit_invalidated();
 
@@ -482,6 +504,7 @@ mod tests {
             .lock()
             .routes
             .push(RouteDefinition::new("r-external", "lb://svc"));
+        backend.revision.fetch_add(1, Ordering::AcqRel);
         source.emitter().emit_invalidated();
 
         let notification = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -490,6 +513,71 @@ mod tests {
             .expect("广播通道应保持打开");
         assert_eq!(notification.config.routes.len(), 1);
         assert_eq!(store.snapshot().routes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_external_snapshot_cannot_overwrite_newer_state() {
+        let backend = Arc::new(MemoryStore::default());
+        backend
+            .config
+            .lock()
+            .routes
+            .push(RouteDefinition::new("initial-new", "lb://new"));
+        backend.revision.store(5, Ordering::Release);
+        let source = Arc::new(ManualChangeSource::default());
+        let store = new_store(backend, source.clone()).await;
+        let applied = store.applied_revision.load(Ordering::Acquire);
+        assert_eq!(applied, 5, "初始快照安装后应记录其后端修订号");
+
+        let mut stale = DynamicConfig::default();
+        stale
+            .routes
+            .push(RouteDefinition::new("stale-old", "lb://old"));
+        source
+            .emitter()
+            .emit_versioned(VersionedConfig::new(stale, 3));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            store.snapshot().routes[0].id,
+            "initial-new",
+            "修订号更小的晚到旧快照必须被拒绝"
+        );
+        assert_eq!(
+            store.current_local_revision(),
+            0,
+            "被拒绝的旧快照不得产生通知修订号"
+        );
+        assert_eq!(store.applied_revision.load(Ordering::Acquire), 5);
+
+        let mut newer = DynamicConfig::default();
+        newer
+            .routes
+            .push(RouteDefinition::new("newer", "lb://newer"));
+        source
+            .emitter()
+            .emit_versioned(VersionedConfig::new(newer, 6));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if store.snapshot().routes[0].id == "newer" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("修订号更高的快照应正常提交");
+        assert_eq!(store.applied_revision.load(Ordering::Acquire), 6);
+
+        // 相同修订号但内容不同的异常事件同样不得覆盖已安装快照。
+        let mut same_revision = DynamicConfig::default();
+        same_revision
+            .routes
+            .push(RouteDefinition::new("same-rev-other", "lb://other"));
+        source
+            .emitter()
+            .emit_versioned(VersionedConfig::new(same_revision, 6));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.snapshot().routes[0].id, "newer");
     }
 
     #[tokio::test]

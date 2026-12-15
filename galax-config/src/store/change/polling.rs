@@ -111,8 +111,8 @@ impl<B: RevisionedBackend + 'static> ConfigChangeSource for PollingSource<B> {
                     backoff.reset();
                     continue;
                 }
-                let config = match backend.load_config().await {
-                    Ok(config) => config,
+                let snapshot = match backend.load_config().await {
+                    Ok(snapshot) => snapshot,
                     Err(error) => {
                         log::warn!(
                             "配置轮询发现变更但拉取最新配置失败，保留旧基线并退避重试: {error}"
@@ -121,10 +121,15 @@ impl<B: RevisionedBackend + 'static> ConfigChangeSource for PollingSource<B> {
                         continue;
                     }
                 };
-                last_revision = revision;
+                // 以实际加载快照携带的后端修订号作为下一次比对基线，避免并发写入时
+                // 用旧探测版本号跳过尚未拉取到的新内容。
+                last_revision = match revision {
+                    Some(_) => Some(snapshot.revision),
+                    None => None,
+                };
                 use_backoff = false;
                 backoff.reset();
-                emitter.emit_snapshot(config);
+                emitter.emit_versioned(snapshot);
             }
         });
         Ok(ChangeSubscription::new(shutdown, task))
@@ -143,7 +148,9 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::store::contracts::{ConfigChange, ConfigModify, ConfigStoreResult};
+    use crate::store::contracts::{
+        ConfigChange, ConfigModify, ConfigRevision, ConfigStoreResult, VersionedConfig,
+    };
     use galax_model::DynamicConfig;
 
     #[derive(Default)]
@@ -154,22 +161,24 @@ mod tests {
 
     #[async_trait]
     impl ConfigBackend for FakeBackend {
-        async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
+        async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
             self.loads.fetch_add(1, Ordering::SeqCst);
-            Ok(DynamicConfig::default())
+            let revision = self.revision.load(Ordering::Acquire);
+            Ok(VersionedConfig::new(DynamicConfig::default(), revision))
         }
 
         async fn modify_all(
             &self,
             _modify: ConfigModify<'_>,
-        ) -> ConfigStoreResult<Arc<DynamicConfig>> {
-            Ok(Arc::new(DynamicConfig::default()))
+        ) -> ConfigStoreResult<VersionedConfig> {
+            let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+            Ok(VersionedConfig::new(DynamicConfig::default(), revision))
         }
     }
 
     #[async_trait]
     impl RevisionedBackend for FakeBackend {
-        async fn poll_revision(&self) -> ConfigStoreResult<Option<u64>> {
+        async fn poll_revision(&self) -> ConfigStoreResult<Option<ConfigRevision>> {
             Ok(Some(self.revision.load(Ordering::Acquire)))
         }
     }
@@ -211,7 +220,12 @@ mod tests {
             .await
             .expect("版本变化后应收到变更事件")
             .expect("广播通道应保持打开");
-        assert!(matches!(change, ConfigChange::Snapshot(_)));
+        match change {
+            ConfigChange::Snapshot { revision, .. } => {
+                assert_eq!(revision, 1, "广播快照应携带实际加载到的后端修订号");
+            }
+            ConfigChange::Invalidated => panic!("轮询源不应广播失效事件"),
+        }
         assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
 
         assert!(

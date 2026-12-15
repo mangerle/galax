@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use galax_common::{PortInfo, SystemInfo, SystemMetrics, paths};
-use galax_config::{CachedConfigStore, ConfigRuntime, FileChangeSource, FileConfigStore};
+use galax_config::{CachedConfigStore, ConfigRuntime, FileConfigStore};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use tempfile::{TempDir, tempdir};
 
@@ -17,9 +17,9 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
     let dir = tempdir().expect("临时目录应创建成功");
     let path = dir.path().join("gateway-dynamic.yaml");
     fs::write(&path, "{}\n").expect("测试配置应写入成功");
-    let source = FileChangeSource::new(&path);
     let backend = Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
-    let config_store: Arc<dyn ConfigRuntime> = CachedConfigStore::new(backend, Arc::new(source))
+    let source = Arc::new(backend.change_source());
+    let config_store: Arc<dyn ConfigRuntime> = CachedConfigStore::new(backend, source)
         .await
         .expect("测试快照配置仓库应创建成功");
     let secret = b"0123456789abcdef0123456789abcdef";

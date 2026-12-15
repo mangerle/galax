@@ -75,7 +75,7 @@ mod tests {
 
     use super::*;
     use crate::store::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
-    use crate::store::{CachedConfigStore, ConfigBackend, ConfigStoreResult};
+    use crate::store::{CachedConfigStore, ConfigBackend, ConfigStoreResult, VersionedConfig};
     use galax_model::DynamicConfig;
     use tokio_util::sync::CancellationToken;
 
@@ -83,17 +83,17 @@ mod tests {
 
     #[async_trait]
     impl ConfigBackend for TestConfigStore {
-        async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
-            Ok(DynamicConfig::default())
+        async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
+            Ok(VersionedConfig::new(DynamicConfig::default(), 0))
         }
 
         async fn modify_all(
             &self,
             modify: crate::store::ConfigModify<'_>,
-        ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+        ) -> ConfigStoreResult<VersionedConfig> {
             let mut config = DynamicConfig::default();
             modify(&mut config).map_err(|error| StoreError::from_anyhow("测试修改", error))?;
-            Ok(Arc::new(config))
+            Ok(VersionedConfig::new(config, 1))
         }
     }
 

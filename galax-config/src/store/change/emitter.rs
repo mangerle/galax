@@ -5,6 +5,7 @@
 //! [`ChangeSubscription`] 以 RAII 形式取消和回收。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
@@ -13,10 +14,34 @@ use tokio_util::sync::CancellationToken;
 
 use galax_model::DynamicConfig;
 
-use crate::store::contracts::{ConfigChange, content_fingerprint};
+use crate::store::contracts::{ConfigChange, ConfigRevision, VersionedConfig, content_fingerprint};
 
 /// 内容指纹类型（字节长度 + 轻量哈希）。
 type ContentFingerprint = (usize, u64);
+
+/// 进程内共享的单调修订号时钟，供无服务端版本的推送源与持久化后端共享排序。
+#[derive(Debug, Clone)]
+pub(crate) struct RevisionClock {
+    next: Arc<AtomicU64>,
+}
+
+impl RevisionClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            next: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn next_revision(&self) -> ConfigRevision {
+        self.next.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
+impl Default for RevisionClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 struct ChangeEmitterInner {
     tx: broadcast::Sender<ConfigChange>,
@@ -61,10 +86,15 @@ impl ChangeEmitter {
         *self.inner.last_content_fingerprint.lock() = Some(content_fingerprint(content));
     }
 
-    /// 当原始内容相对最近一次已发射内容发生变化时，直接广播完整快照。
+    /// 当原始内容相对最近一次已发射内容发生变化时，直接广播完整快照与修订号。
     ///
     /// 返回 `true` 表示事件已发送，`false` 表示相同内容被指纹去重。
-    pub fn emit_content(&self, content: &str, config: DynamicConfig) -> bool {
+    pub fn emit_content(
+        &self,
+        content: &str,
+        config: DynamicConfig,
+        revision: ConfigRevision,
+    ) -> bool {
         let fingerprint = content_fingerprint(content);
         {
             let mut guard = self.inner.last_content_fingerprint.lock();
@@ -73,13 +103,16 @@ impl ChangeEmitter {
             }
             *guard = Some(fingerprint);
         }
-        let _ = self.inner.tx.send(ConfigChange::snapshot(config));
+        let _ = self.inner.tx.send(ConfigChange::snapshot(config, revision));
         true
     }
 
-    /// 直接广播一个已经解析完成的完整快照（用于按版本号去重的轮询源）。
-    pub fn emit_snapshot(&self, config: DynamicConfig) {
-        let _ = self.inner.tx.send(ConfigChange::snapshot(config));
+    /// 直接广播一个已经解析完成的版本化快照（用于按版本号去重的轮询源）。
+    pub fn emit_versioned(&self, snapshot: VersionedConfig) {
+        let _ = self.inner.tx.send(ConfigChange::Snapshot {
+            config: snapshot.config,
+            revision: snapshot.revision,
+        });
     }
 
     /// 广播配置失效信号，由上层重新调用后端加载最新配置。

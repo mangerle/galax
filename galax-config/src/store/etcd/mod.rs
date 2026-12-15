@@ -19,7 +19,6 @@
 //! - HTTPS 端点依赖系统信任根校验服务端证书，私有 CA 需先安装到系统证书库。
 //! - etcd 本身不提供配置管理 UI、灰度发布与多环境模型，这些能力仍需外部控制台承担。
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,8 +28,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 use super::contracts::{
-    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, parse_yaml_config_blocking,
-    validate_and_serialize_yaml_blocking, with_timeout,
+    ConfigBackend, ConfigModify, ConfigRevision, ConfigStoreResult, StoreError, VersionedConfig,
+    parse_yaml_config_blocking, validate_and_serialize_yaml_blocking, with_timeout,
 };
 use galax_model::DynamicConfig;
 
@@ -142,20 +141,22 @@ impl EtcdConfigStore {
         }
     }
 
-    async fn load_config_inner(&self) -> ConfigStoreResult<DynamicConfig> {
+    async fn load_config_inner(&self) -> ConfigStoreResult<VersionedConfig> {
         let state = fetch_key_state(&self.client, &self.key).await?;
         let Some(value) = state.value else {
             log::warn!("etcd 配置键不存在，按空配置处理 [key={}]", self.key);
-            return Ok(DynamicConfig::default());
+            return Ok(VersionedConfig::new(DynamicConfig::default(), 0));
         };
+        let revision = revision_from_i64(value.mod_revision);
         let operation = format!("解析 etcd 动态配置(key={})", self.key);
-        parse_yaml_config_blocking(value.content, &operation).await
+        let config = parse_yaml_config_blocking(value.content, &operation).await?;
+        Ok(VersionedConfig::new(config, revision))
     }
 
     async fn modify_all_snapshot_inner(
         &self,
         modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    ) -> ConfigStoreResult<VersionedConfig> {
         let _guard = self.write_lock.lock().await;
         let state = fetch_key_state(&self.client, &self.key).await?;
         let operation = format!("解析 etcd 动态配置(key={})", self.key);
@@ -170,21 +171,31 @@ impl EtcdConfigStore {
         let serialize_operation = format!("校验并序列化 etcd 动态配置(key={})", self.key);
         let (config, new_content) =
             validate_and_serialize_yaml_blocking(config, &serialize_operation).await?;
-        commit_with_cas(&self.client, &self.key, &new_content, expected_mod_revision).await?;
-        log::info!("已发布动态配置到 etcd [key={}]", self.key);
-        Ok(Arc::new(config))
+        let revision =
+            commit_with_cas(&self.client, &self.key, &new_content, expected_mod_revision).await?;
+        log::info!(
+            "已发布动态配置到 etcd [key={}, revision={}]",
+            self.key,
+            revision
+        );
+        Ok(VersionedConfig::new(config, revision))
     }
 }
 
 #[async_trait]
 impl ConfigBackend for EtcdConfigStore {
-    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
+    async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
         self.load_config_inner().await
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
         self.modify_all_snapshot_inner(modify).await
     }
+}
+
+/// 将 etcd 的 i64 revision 防御性转换为无符号修订号，负值按 0 处理。
+pub(super) fn revision_from_i64(revision: i64) -> ConfigRevision {
+    revision.max(0) as ConfigRevision
 }
 
 /// etcd Watch 推送变更源。
@@ -307,13 +318,13 @@ fn build_put_txn(key: &str, new_content: &str, expected_mod_revision: Option<i64
     )])
 }
 
-/// 提交 CAS 写入；版本被其他写者推进时返回 [`StoreError::Conflict`]。
+/// 提交 CAS 写入并返回事务落盘后的集群修改修订号；版本被其他写者推进时返回 [`StoreError::Conflict`]。
 async fn commit_with_cas(
     client: &Client,
     key: &str,
     new_content: &str,
     expected_mod_revision: Option<i64>,
-) -> ConfigStoreResult<()> {
+) -> ConfigStoreResult<ConfigRevision> {
     let txn = build_put_txn(key, new_content, expected_mod_revision);
     let mut client = client.clone();
     let response = with_timeout(format!("etcd txn(key={key})"), ETCD_OP_TIMEOUT, async {
@@ -328,7 +339,14 @@ async fn commit_with_cas(
             "etcd 配置在修改期间已被其他节点更新(CAS 冲突, key={key}),请刷新后重试"
         )));
     }
-    Ok(())
+    let revision = response
+        .header()
+        .map(|header| header.revision())
+        .filter(|revision| *revision > 0)
+        .ok_or_else(|| {
+            StoreError::Backend(format!("etcd 事务响应缺少有效集群修订号(key={key})"))
+        })?;
+    Ok(revision_from_i64(revision))
 }
 
 #[cfg(test)]

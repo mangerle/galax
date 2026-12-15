@@ -27,8 +27,9 @@ pub use store::MysqlConfigStore;
 pub use store::NacosConfigStore;
 pub use store::{
     CachedConfigStore, ChangeEmitter, ChangeMask, ChangeSubscription, ConfigBackend, ConfigChange,
-    ConfigChangeSource, ConfigModify, ConfigNotification, ConfigRuntime, ConfigStoreHandle,
-    ConfigStoreResult, DiscoveryDiff, PollPolicy, PollingSource, RevisionedBackend, StoreError,
-    diff_configs, map_validation_error, validate_dynamic_config,
+    ConfigChangeSource, ConfigModify, ConfigNotification, ConfigRevision, ConfigRuntime,
+    ConfigStoreHandle, ConfigStoreResult, DiscoveryDiff, PollPolicy, PollingSource,
+    RevisionedBackend, StoreError, VersionedConfig, diff_configs, map_validation_error,
+    validate_dynamic_config,
 };
 pub use store::{FileChangeSource, FileConfigStore};

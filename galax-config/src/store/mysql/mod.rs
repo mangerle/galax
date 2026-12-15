@@ -11,7 +11,6 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -21,8 +20,8 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 
 use super::change::RevisionedBackend;
 use super::contracts::{
-    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, decode_json_snapshot_blocking,
-    validate_and_serialize_json_blocking, with_timeout,
+    ConfigBackend, ConfigModify, ConfigRevision, ConfigStoreResult, StoreError, VersionedConfig,
+    decode_json_snapshot_blocking, validate_and_serialize_json_blocking, with_timeout,
 };
 
 use galax_model::DynamicConfig;
@@ -155,17 +154,22 @@ impl MysqlConfigStore {
 
 #[async_trait]
 impl ConfigBackend for MysqlConfigStore {
-    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
+    async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
         let snapshot = with_timeout(
             "读取 MySQL 配置快照",
             QUERY_TIMEOUT,
             Self::fetch_snapshot(&self.pool),
         )
         .await?;
-        Ok(snapshot.map(|(_, cfg)| cfg).unwrap_or_default())
+        Ok(match snapshot {
+            Some((version, config)) => {
+                VersionedConfig::new(config, version.max(0) as ConfigRevision)
+            }
+            None => VersionedConfig::new(DynamicConfig::default(), 0),
+        })
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
         let mut tx = with_timeout("开启 MySQL 配置事务", QUERY_TIMEOUT, async {
             self.pool.begin().await.context("开启 MySQL 事务失败")
         })
@@ -196,7 +200,7 @@ impl ConfigBackend for MysqlConfigStore {
         let (config, json) =
             validate_and_serialize_json_blocking(config, "校验并序列化 MySQL 配置快照").await?;
 
-        with_timeout("写回 MySQL 配置快照并提交", QUERY_TIMEOUT, async {
+        let revision = with_timeout("写回 MySQL 配置快照并提交", QUERY_TIMEOUT, async {
             sqlx::query(
                 "INSERT INTO config_snapshots (config_key, version, content)
                  VALUES (?, 1, ?)
@@ -207,11 +211,17 @@ impl ConfigBackend for MysqlConfigStore {
             .execute(&mut *tx)
             .await
             .context("更新 MySQL 配置快照失败")?;
+            let version: i64 =
+                sqlx::query_scalar("SELECT version FROM config_snapshots WHERE config_key = ?")
+                    .bind(GLOBAL_CONFIG_KEY)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .context("读取 MySQL 写入后配置版本失败")?;
             tx.commit().await.context("提交 MySQL 事务失败")?;
-            Ok::<(), anyhow::Error>(())
+            Ok::<ConfigRevision, anyhow::Error>(version.max(0) as ConfigRevision)
         })
         .await?;
-        Ok(Arc::new(config))
+        Ok(VersionedConfig::new(config, revision))
     }
 }
 

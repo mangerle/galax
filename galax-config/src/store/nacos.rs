@@ -11,12 +11,12 @@ use nacos_sdk::api::props::ClientProps;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
+use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource, RevisionClock};
 use super::contracts::{
-    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, parse_yaml_config,
-    parse_yaml_config_blocking, validate_and_serialize_yaml_blocking, with_timeout,
+    ConfigBackend, ConfigModify, ConfigRevision, ConfigStoreResult, StoreError, VersionedConfig,
+    parse_yaml_config, parse_yaml_config_blocking, validate_and_serialize_yaml_blocking,
+    with_timeout,
 };
-use galax_model::DynamicConfig;
 
 /// 构造 Nacos 配置中心客户端公共属性（`ClientProps`）并返回是否启用认证插件。
 fn build_nacos_client_props(spec: &galax_model::NacosClientSpec<'_>) -> (ClientProps, bool) {
@@ -63,6 +63,8 @@ pub struct NacosConfigStore {
     group: String,
     /// 写操作互斥锁,保证 read-modify-publish 原子性(进程内串行化)
     write_lock: Mutex<()>,
+    /// 与同源 Nacos 推送监听共享的进程内单调修订号时钟
+    revision_clock: RevisionClock,
 }
 
 impl NacosConfigStore {
@@ -118,15 +120,25 @@ impl NacosConfigStore {
             data_id,
             group,
             write_lock: Mutex::new(()),
+            revision_clock: RevisionClock::new(),
         })
     }
 
-    /// 构造共享同一客户端与配置坐标的 Nacos 推送监听源。
+    /// 构造共享同一客户端、配置坐标与修订号时钟的 Nacos 推送监听源。
+    ///
+    /// # 设计原理（Why）
+    /// Nacos 公开 SDK 不暴露服务端单调版本号，因此存储读写与推送监听共享进程内
+    /// [`RevisionClock`]，写前与读前预留修订号，使本地写入、首次加载与推送事件在
+    /// 同一实例内可比较，避免晚到的旧推送覆盖已提交的新快照。
+    /// # 代价与局限
+    /// 修订号仅保证单进程内的观测顺序；多实例共享同一 `dataId` 时依赖 Nacos CAS 与
+    /// 单写者约定避免并发写入。
     pub fn change_source(&self) -> NacosChangeSource {
         NacosChangeSource {
             config_service: self.config_service.clone(),
             data_id: self.data_id.clone(),
             group: self.group.clone(),
+            revision_clock: self.revision_clock.clone(),
         }
     }
 
@@ -162,19 +174,22 @@ impl NacosConfigStore {
         Ok((resp.content().to_string(), resp.md5().to_string()))
     }
 
-    async fn load_config_inner(&self) -> ConfigStoreResult<DynamicConfig> {
+    async fn load_config_inner(&self) -> ConfigStoreResult<VersionedConfig> {
+        // 在发起网络读取前预留修订号，使并发拉取的返回顺序与观测时序一致。
+        let revision = self.revision_clock.next_revision();
         let (content, _) = self.fetch_content_with_md5().await?;
         let operation = format!(
             "从 Nacos 加载配置(data_id={}, group={})",
             self.data_id, self.group
         );
-        parse_yaml_config_blocking(content, &operation).await
+        let config = parse_yaml_config_blocking(content, &operation).await?;
+        Ok(VersionedConfig::new(config, revision))
     }
 
     async fn modify_all_inner(
         &self,
         modify: ConfigModify<'_>,
-    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    ) -> ConfigStoreResult<VersionedConfig> {
         let _guard = self.write_lock.lock().await;
         let (content, cas_md5) = self.fetch_content_with_md5().await?;
         let operation = format!(
@@ -185,6 +200,8 @@ impl NacosConfigStore {
         modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 Nacos 配置", error))?;
         let (config, new_content) =
             validate_and_serialize_yaml_blocking(config, "校验并序列化 Nacos 配置").await?;
+        // 在发布前预留修订号：发布成功后的配置版本必然排在更早的观测事件之后。
+        let revision = self.revision_clock.next_revision();
 
         let use_cas = !cas_md5.is_empty();
         let data_id = self.data_id.clone();
@@ -235,17 +252,17 @@ impl NacosConfigStore {
             self.data_id,
             self.group
         );
-        Ok(Arc::new(config))
+        Ok(VersionedConfig::new(config, revision))
     }
 }
 
 #[async_trait]
 impl ConfigBackend for NacosConfigStore {
-    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
+    async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
         self.load_config_inner().await
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
         self.modify_all_inner(modify).await
     }
 }
@@ -255,6 +272,7 @@ pub struct NacosChangeSource {
     config_service: ConfigService,
     data_id: String,
     group: String,
+    revision_clock: RevisionClock,
 }
 
 #[async_trait]
@@ -265,6 +283,7 @@ impl ConfigChangeSource for NacosChangeSource {
         let listener = Arc::new(NacosConfigListener {
             pending: Arc::new(parking_lot::Mutex::new(None)),
             wake: Arc::new(tokio::sync::Notify::new()),
+            revision_clock: self.revision_clock.clone(),
         });
         tokio::time::timeout(
             NACOS_OP_TIMEOUT,
@@ -295,9 +314,9 @@ impl ConfigChangeSource for NacosChangeSource {
         let task = tokio::spawn(async move {
             loop {
                 let notified = wake.notified();
-                let content = pending.lock().take();
-                let content = match content {
-                    Some(content) => content,
+                let pending_push = pending.lock().take();
+                let pending_push = match pending_push {
+                    Some(pending_push) => pending_push,
                     None => {
                         tokio::select! {
                             _ = notified => continue,
@@ -310,12 +329,13 @@ impl ConfigChangeSource for NacosChangeSource {
                 };
                 let emitter_ref = emitter.clone();
                 if let Err(error) = tokio::task::spawn_blocking(move || {
+                    let PendingConfigPush { content, revision } = pending_push;
                     if emitter_ref.is_content_known(&content) {
                         return;
                     }
                     match parse_yaml_config(&content) {
                         Ok(new_config) => {
-                            emitter_ref.emit_content(&content, new_config);
+                            emitter_ref.emit_content(&content, new_config, revision);
                         }
                         Err(error) => {
                             emitter_ref.mark_content_seen(&content);
@@ -344,9 +364,17 @@ impl ConfigChangeSource for NacosChangeSource {
 /// 回调运行在 SDK 同步线程，仅覆盖合并邮箱并唤醒消费任务，不做任何解析。
 struct NacosConfigListener {
     /// 合并邮箱：未消费的最新推送（整份配置语义，最新内容即最终状态）。
-    pending: Arc<parking_lot::Mutex<Option<String>>>,
+    pending: Arc<parking_lot::Mutex<Option<PendingConfigPush>>>,
     /// 唤醒消费任务（notify_one 带 permit 语义，与邮箱配套防漏唤醒）。
     wake: Arc<tokio::sync::Notify>,
+    /// 与存储后端共享的修订号时钟，在推送回调入口处按到达顺序预留修订号。
+    revision_clock: RevisionClock,
+}
+
+/// 推送回调写入合并邮箱的待解析内容及其预留修订号。
+struct PendingConfigPush {
+    content: String,
+    revision: ConfigRevision,
 }
 
 impl ConfigChangeListener for NacosConfigListener {
@@ -357,17 +385,19 @@ impl ConfigChangeListener for NacosConfigListener {
             config_resp.group(),
             config_resp.md5()
         );
-        let content = config_resp.content().to_string();
-        *self.pending.lock() = Some(content);
+        let pending_push = PendingConfigPush {
+            content: config_resp.content().to_string(),
+            revision: self.revision_clock.next_revision(),
+        };
+        *self.pending.lock() = Some(pending_push);
         self.wake.notify_one();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::parse_dynamic_config;
-    use galax_model::{Predicates, RouteDefinition, RuntimeConfig};
+    use galax_model::{DynamicConfig, Predicates, RouteDefinition, RuntimeConfig};
 
     /// 纯单元测试(不连网):模拟 modify_all 的序列化路径
     /// (闭包修改 → validate → yaml_serde::to_string → parse_dynamic_config),

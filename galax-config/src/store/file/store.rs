@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
+use super::super::change::RevisionClock;
 use super::super::contracts::{
-    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, parse_yaml_config,
+    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, VersionedConfig, parse_yaml_config,
     serialize_yaml_config,
 };
 use galax_model::DynamicConfig;
@@ -14,12 +14,16 @@ use galax_model::DynamicConfig;
 /// 基于本地文件系统的动态配置持久化后端(单文件模式)。
 ///
 /// 本类型只负责文件读写与原子替换；文件监听由 [`super::watcher::FileChangeSource`] 承担。
+/// 文件后端本身不提供跨进程版本号，因此本类型与同源变更监听共享一个进程内单调
+/// [`RevisionClock`]，保证读写与监听事件在同一个全序中比较，避免晚到的旧快照覆盖新状态。
 #[derive(Debug)]
 pub struct FileConfigStore {
     /// 完整配置 YAML 的物理路径
     path: PathBuf,
     /// 写操作互斥锁,保证 read-modify-write 原子性
     write_lock: Mutex<()>,
+    /// 与同源变更监听共享的进程内单调修订号时钟
+    revision_clock: RevisionClock,
 }
 
 impl FileConfigStore {
@@ -37,12 +41,24 @@ impl FileConfigStore {
         Ok(Self {
             path,
             write_lock: Mutex::new(()),
+            revision_clock: RevisionClock::new(),
         })
     }
 
     /// 返回配置文件路径，供对应的变更监听源复用。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 构造共享同一文件路径与修订号时钟的变更监听源。
+    ///
+    /// # 设计原理（Why）
+    /// 单文件后端没有服务端版本号，若存储后端与监听源各自独立计数，监听事件可能
+    /// 携带比新加载快照更大的修订号而反向覆盖；共享时钟确保读写与监听观测严格有序。
+    /// # 代价与局限
+    /// 修订号只在当前进程内单调，多进程同时直写同一文件的顺序仍需部署方保证单写者约定。
+    pub fn change_source(&self) -> super::watcher::FileChangeSource {
+        super::watcher::FileChangeSource::new_shared(self.path.clone(), self.revision_clock.clone())
     }
 
     pub(crate) fn read_content(path: &Path) -> Result<String> {
@@ -107,15 +123,18 @@ impl FileConfigStore {
 
 #[async_trait]
 impl ConfigBackend for FileConfigStore {
-    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
+    async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
+        // 在读取文件之前预留修订号，使并发或乱序返回的快照仍按观测时序排序。
+        let revision = self.revision_clock.next_revision();
         let path = self.path.clone();
         let loaded = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
             .await
             .map_err(|e| StoreError::from_anyhow("加载动态配置任务 join 失败", e.into()))?;
-        loaded.map_err(|e| StoreError::from_anyhow("加载动态配置", e))
+        let config = loaded.map_err(|e| StoreError::from_anyhow("加载动态配置", e))?;
+        Ok(VersionedConfig::new(config, revision))
     }
 
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig> {
         let _guard = self.write_lock.lock().await;
         let path = self.path.clone();
         let mut config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
@@ -125,16 +144,19 @@ impl ConfigBackend for FileConfigStore {
         // 保留原始 StoreError（Conflict / NotFound / Validation）以便上层精准映射 HTTP 状态码
         modify(&mut config).map_err(|e| StoreError::from_anyhow("修改配置", e))?;
         let path = self.path.clone();
-        let written = tokio::task::spawn_blocking(move || -> ConfigStoreResult<DynamicConfig> {
+        let revision_clock = self.revision_clock.clone();
+        let written = tokio::task::spawn_blocking(move || -> ConfigStoreResult<VersionedConfig> {
             crate::store::validate_dynamic_config(&mut config)?;
             let content = serialize_yaml_config(&config, "序列化配置内容为 YAML")?;
+            // 在原子替换前预留修订号，保证本次写入与后续外部观测的修订号严格递增。
+            let revision = revision_clock.next_revision();
             if let Err(err) = Self::write_atomic(&path, &content) {
                 return Err(StoreError::from_anyhow("写回配置", err));
             }
-            Ok(config)
+            Ok(VersionedConfig::new(config, revision))
         })
         .await
         .map_err(|e| StoreError::from_anyhow("写回配置任务 join 失败", e.into()))??;
-        Ok(Arc::new(written))
+        Ok(written)
     }
 }

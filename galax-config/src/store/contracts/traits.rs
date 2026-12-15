@@ -158,25 +158,69 @@ impl ConfigNotification {
 /// 闭包返回 `Err` 或修改后 `config.validate()` 失败时，本次写入整体放弃不落盘。
 pub type ConfigModify<'a> = Box<dyn FnOnce(&mut DynamicConfig) -> Result<()> + Send + 'a>;
 
+/// 同一配置仓库实例内单调递增的配置修订号。
+///
+/// 不同后端可来自服务端版本号（MySQL `version`、etcd `mod_revision`）或进程内
+/// 共享时钟（File/Nacos）；调用方只做同实例内的先后比较，不保证跨实例可比。
+pub type ConfigRevision = u64;
+
+/// 带修订号的配置快照：持久化读写与变更事件统一携带，用于拒绝晚到的旧快照。
+#[derive(Debug, Clone)]
+pub struct VersionedConfig {
+    /// 完整动态配置快照
+    pub config: Arc<DynamicConfig>,
+    /// 与该快照对应的后端修订号
+    pub revision: ConfigRevision,
+}
+
+impl VersionedConfig {
+    /// 以配置值与修订号构造版本化快照。
+    pub fn new(config: DynamicConfig, revision: ConfigRevision) -> Self {
+        Self {
+            config: Arc::new(config),
+            revision,
+        }
+    }
+
+    /// 以共享配置快照与修订号构造版本化快照。
+    pub fn from_arc(config: Arc<DynamicConfig>, revision: ConfigRevision) -> Self {
+        Self { config, revision }
+    }
+}
+
+impl std::ops::Deref for VersionedConfig {
+    type Target = DynamicConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
+}
+
 /// 持久化后端发布的配置变更信号。
 ///
 /// # 设计原理（Why）
-/// 后端只表达“最新配置已就绪”或“配置可能已变化”两种语义，不再各自维护修订号、
-/// 差异计算或「通知是否携带快照」布尔标记：
-/// - [`ConfigChange::Snapshot`] 直接携带已解析校验的完整快照，供快照装饰器零重复 I/O 提交；
+/// 快照事件携带后端修订号，供快照装饰器丢弃晚到的旧快照，避免外部旧事件覆盖
+/// 初始加载或本地写入的新状态：
+/// - [`ConfigChange::Snapshot`] 携带已解析校验的完整快照及修订号；
 /// - [`ConfigChange::Invalidated`] 仅发送失效信号，由装饰器回读后端最新配置。
 #[derive(Debug, Clone)]
 pub enum ConfigChange {
-    /// 后端已完成读取与解析，直接携带最新完整动态配置快照。
-    Snapshot(Arc<DynamicConfig>),
+    /// 后端已完成读取与解析，直接携带最新完整动态配置快照与修订号。
+    Snapshot {
+        config: Arc<DynamicConfig>,
+        revision: ConfigRevision,
+    },
     /// 配置可能已变化，需重新调用 [`ConfigBackend::load_config`] 获取最新内容。
     Invalidated,
 }
 
 impl ConfigChange {
-    /// 以完整配置值构造快照变更事件，避免调用方手写 `Arc::new`。
-    pub fn snapshot(config: DynamicConfig) -> Self {
-        Self::Snapshot(Arc::new(config))
+    /// 以完整配置值与修订号构造快照变更事件，避免调用方手写 `Arc::new`。
+    pub fn snapshot(config: DynamicConfig, revision: ConfigRevision) -> Self {
+        Self::Snapshot {
+            config: Arc::new(config),
+            revision,
+        }
     }
 }
 
@@ -189,14 +233,14 @@ impl ConfigChange {
 /// 内存权威快照、本地修订号、指标与细粒度通知由 [`ConfigRuntime`]（`CachedConfigStore`）统一提供。
 #[async_trait]
 pub trait ConfigBackend: Send + Sync {
-    /// 拉取最新的完整动态配置内容。
-    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig>;
+    /// 拉取最新的完整动态配置内容及其修订号。
+    async fn load_config(&self) -> ConfigStoreResult<VersionedConfig>;
 
-    /// 在后端并发保护下执行原子的「读-改-校验-写」，并返回已持久化的新快照。
+    /// 在后端并发保护下执行原子的「读-改-校验-写」，并返回已持久化的新快照及修订号。
     ///
     /// 闭包返回 `Err` 或 `config.validate()` 失败时整体回滚/放弃写入，
     /// 且必须完整透传原始 [`StoreError`] 类型链。
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>>;
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig>;
 }
 
 /// 面向控制面/控制台的权威配置仓库运行期视图。

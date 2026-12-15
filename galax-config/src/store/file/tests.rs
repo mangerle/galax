@@ -1,8 +1,7 @@
 use super::*;
 use crate::store::file::watcher::effective_parent;
 use crate::store::{
-    ChangeMask, ConfigBackend, ConfigNotification, ConfigRuntime, ConfigStoreResult,
-    FileChangeSource, StoreError,
+    ChangeMask, ConfigBackend, ConfigNotification, ConfigRuntime, ConfigStoreResult, StoreError,
 };
 use galax_model::RouteDefinition;
 use std::fs;
@@ -119,8 +118,9 @@ async fn test_propagates_syntax_error() {
 #[tokio::test]
 async fn test_subscribe_detects_external_file_write() {
     let (path, backend) = setup("watch", "routes: []\nglobal_plugins: []\nservices: {}\n");
-    let source = FileChangeSource::new(&path);
-    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
+    let backend = Arc::new(backend);
+    let source = backend.change_source();
+    let store = crate::store::CachedConfigStore::new(backend, Arc::new(source))
         .await
         .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
@@ -139,8 +139,9 @@ async fn test_subscribe_detects_external_file_write() {
 #[tokio::test]
 async fn test_subscribe_skips_unchanged_content() {
     let (path, backend) = setup("dedup", "routes: []\nglobal_plugins: []\nservices: {}\n");
-    let source = FileChangeSource::new(&path);
-    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
+    let backend = Arc::new(backend);
+    let source = backend.change_source();
+    let store = crate::store::CachedConfigStore::new(backend, Arc::new(source))
         .await
         .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
@@ -157,9 +158,10 @@ async fn test_subscribe_skips_unchanged_content() {
 
 #[tokio::test]
 async fn test_modify_all_events() {
-    let (path, backend) = setup("crud", "routes: []\nglobal_plugins: []\nservices: {}\n");
-    let source = FileChangeSource::new(&path);
-    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
+    let (_path, backend) = setup("crud", "routes: []\nglobal_plugins: []\nservices: {}\n");
+    let backend = Arc::new(backend);
+    let source = backend.change_source();
+    let store = crate::store::CachedConfigStore::new(backend, Arc::new(source))
         .await
         .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
@@ -295,12 +297,13 @@ async fn test_initial_cache_invalidated_by_external_change() {
 
 #[tokio::test]
 async fn test_mcp_global_change_is_selective() {
-    let (path, backend) = setup(
+    let (_path, backend) = setup(
         "mcp-global",
         "routes: []\nglobal_plugins: []\nservices: {}\n",
     );
-    let source = FileChangeSource::new(&path);
-    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
+    let backend = Arc::new(backend);
+    let source = backend.change_source();
+    let store = crate::store::CachedConfigStore::new(backend, Arc::new(source))
         .await
         .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
@@ -373,12 +376,13 @@ fn test_effective_parent_absolute_path() {
 
 #[tokio::test]
 async fn test_local_modify_suppresses_watcher_self_reread() {
-    let (path, backend) = setup(
+    let (_path, backend) = setup(
         "suppress-self",
         "routes: []\nglobal_plugins: []\nservices: {}\n",
     );
-    let source = FileChangeSource::new(&path);
-    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
+    let backend = Arc::new(backend);
+    let source = backend.change_source();
+    let store = crate::store::CachedConfigStore::new(backend, Arc::new(source))
         .await
         .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");

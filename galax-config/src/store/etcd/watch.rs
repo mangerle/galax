@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::store::change::ChangeEmitter;
 use crate::store::contracts::{ConfigStoreResult, RetryBackoff, parse_yaml_config_blocking};
 
-use super::{ETCD_OP_TIMEOUT, fetch_key_state};
+use super::{ETCD_OP_TIMEOUT, fetch_key_state, revision_from_i64};
 
 /// 重连最小退避。
 const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(1);
@@ -49,7 +49,10 @@ impl EtcdWatchContext {
     pub(super) async fn resync(&self) -> ConfigStoreResult<i64> {
         let state = fetch_key_state(&self.client, &self.key).await?;
         match state.value {
-            Some(value) => handle_external_content(self, value.content).await,
+            Some(value) => {
+                let revision = revision_from_i64(value.mod_revision);
+                handle_external_content(self, value.content, revision).await;
+            }
             None => log::warn!(
                 "etcd 配置键不存在，保留当前已加载快照继续服务 [key={}]",
                 self.key
@@ -198,7 +201,8 @@ async fn handle_event(ctx: &EtcdWatchContext, event: &Event) {
                     return;
                 }
             };
-            handle_external_content(ctx, content).await;
+            let revision = revision_from_i64(kv.mod_revision());
+            handle_external_content(ctx, content, revision).await;
         }
         EventType::Delete => {
             log::warn!(
@@ -209,8 +213,8 @@ async fn handle_event(ctx: &EtcdWatchContext, event: &Event) {
     }
 }
 
-/// 处理来自 Watch 或重连对账的最新内容：指纹去重 → 解析校验 → 广播快照。
-async fn handle_external_content(ctx: &EtcdWatchContext, content: String) {
+/// 处理来自 Watch 或重连对账的最新内容：指纹去重 → 解析校验 → 广播带修订号快照。
+async fn handle_external_content(ctx: &EtcdWatchContext, content: String, revision: u64) {
     if ctx.emitter.is_content_known(&content) {
         return;
     }
@@ -218,7 +222,7 @@ async fn handle_external_content(ctx: &EtcdWatchContext, content: String) {
     let content_for_parse = content.clone();
     match parse_yaml_config_blocking(content_for_parse, &operation).await {
         Ok(config) => {
-            ctx.emitter.emit_content(&content, config);
+            ctx.emitter.emit_content(&content, config, revision);
         }
         Err(error) => {
             // 记录已观测内容，避免断线重连对账反复解析同一份非法配置刷屏；

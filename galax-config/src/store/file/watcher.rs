@@ -11,7 +11,7 @@ use notify_debouncer_mini::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
+use super::super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource, RevisionClock};
 use super::super::contracts::{ConfigStoreResult, StoreError};
 use crate::store::file::store::FileConfigStore;
 
@@ -113,13 +113,15 @@ pub fn touches_target(events: &[DebouncedEvent], target_path: &Path) -> bool {
 #[derive(Debug, Clone)]
 pub struct FileChangeSource {
     path: PathBuf,
+    revision_clock: RevisionClock,
 }
 
 impl FileChangeSource {
-    /// 构造基于指定配置文件路径的变更源（监听器在 `start` 时创建）。
-    pub fn new<P: AsRef<Path>>(path: P) -> Self {
+    /// 由 [`FileConfigStore::change_source`] 调用，共享同一文件路径与修订号时钟。
+    pub(crate) fn new_shared(path: PathBuf, revision_clock: RevisionClock) -> Self {
         Self {
-            path: path.as_ref().to_path_buf(),
+            path,
+            revision_clock,
         }
     }
 }
@@ -130,6 +132,7 @@ impl ConfigChangeSource for FileChangeSource {
         let watcher = SingleFileWatcher::watch(&self.path, "动态配置文件")
             .map_err(|error| StoreError::from_anyhow("启动动态配置文件监听", error))?;
         let path = self.path.clone();
+        let revision_clock = self.revision_clock.clone();
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {
@@ -138,6 +141,8 @@ impl ConfigChangeSource for FileChangeSource {
                 tokio::select! {
                     _ = task_shutdown.cancelled() => break,
                     _ = _watcher.changed() => {
+                        // 在读取文件前预留修订号，使事件修订号与文件内容观测时序一致。
+                        let revision = revision_clock.next_revision();
                         let path_cloned = path.clone();
                         let emitter_cloned = emitter.clone();
                         let parsed = tokio::task::spawn_blocking(move || {
@@ -153,7 +158,7 @@ impl ConfigChangeSource for FileChangeSource {
                             }
                             match FileConfigStore::parse_content(&content, &path_cloned) {
                                 Ok(new_config) => {
-                                    emitter_cloned.emit_content(&content, new_config);
+                                    emitter_cloned.emit_content(&content, new_config, revision);
                                 }
                                 Err(error) => {
                                     emitter_cloned.mark_content_seen(&content);

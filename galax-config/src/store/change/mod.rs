@@ -5,6 +5,7 @@ mod polling;
 
 use async_trait::async_trait;
 
+pub(crate) use emitter::RevisionClock;
 pub use emitter::{ChangeEmitter, ChangeSubscription};
 pub use polling::{PollPolicy, PollingSource, RevisionedBackend};
 

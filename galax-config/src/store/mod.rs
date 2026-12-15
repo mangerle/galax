@@ -13,12 +13,12 @@ pub use change::{
     RevisionedBackend,
 };
 pub use contracts::{
-    ChangeMask, ConfigBackend, ConfigChange, ConfigModify, ConfigNotification, ConfigRuntime,
-    ConfigStoreResult, DiscoveryDiff, Jitter, RetryBackoff, StoreError, decode_json_snapshot,
-    decode_json_snapshot_blocking, diff_configs, map_validation_error, parse_yaml_config,
-    parse_yaml_config_blocking, serialize_json_config, serialize_yaml_config,
-    validate_and_serialize_json_blocking, validate_and_serialize_yaml_blocking,
-    validate_dynamic_config, with_timeout,
+    ChangeMask, ConfigBackend, ConfigChange, ConfigModify, ConfigNotification, ConfigRevision,
+    ConfigRuntime, ConfigStoreResult, DiscoveryDiff, Jitter, RetryBackoff, StoreError,
+    VersionedConfig, decode_json_snapshot, decode_json_snapshot_blocking, diff_configs,
+    map_validation_error, parse_yaml_config, parse_yaml_config_blocking, serialize_json_config,
+    serialize_yaml_config, validate_and_serialize_json_blocking,
+    validate_and_serialize_yaml_blocking, validate_dynamic_config, with_timeout,
 };
 pub use etcd::{EtcdChangeSource, EtcdConfigParams, EtcdConfigStore};
 pub use file::{FileChangeSource, FileConfigStore};
@@ -40,9 +40,9 @@ impl DynamicConfigSpec {
             DynamicConfigSpec::File { path } => {
                 let path = std::path::Path::new(path);
                 log::info!("正在初始化本地文件动态配置 [path={}]", path.display());
-                let backend = Arc::new(FileConfigStore::new(path)?);
-                let source = Arc::new(FileChangeSource::new(path));
-                (backend, source)
+                let backend = FileConfigStore::new(path)?;
+                let source = backend.change_source();
+                (Arc::new(backend), Arc::new(source))
             }
             DynamicConfigSpec::Nacos {
                 server_addr,
