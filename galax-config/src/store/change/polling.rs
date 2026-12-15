@@ -157,11 +157,36 @@ mod tests {
     struct FakeBackend {
         revision: AtomicU64,
         loads: AtomicU64,
+        fail_polls_remaining: AtomicU64,
+        fail_loads_remaining: AtomicU64,
+    }
+
+    impl FakeBackend {
+        fn fail_next_poll(&self) {
+            self.fail_polls_remaining.store(1, Ordering::Release);
+        }
+
+        fn fail_next_load(&self) {
+            self.fail_loads_remaining.store(1, Ordering::Release);
+        }
+
+        fn consume_failure(counter: &AtomicU64) -> bool {
+            counter
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+        }
     }
 
     #[async_trait]
     impl ConfigBackend for FakeBackend {
         async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
+            if Self::consume_failure(&self.fail_loads_remaining) {
+                return Err(crate::StoreError::Backend(
+                    "测试注入的轮询配置加载失败".to_string(),
+                ));
+            }
             self.loads.fetch_add(1, Ordering::SeqCst);
             let revision = self.revision.load(Ordering::Acquire);
             Ok(VersionedConfig::new(DynamicConfig::default(), revision))
@@ -179,6 +204,11 @@ mod tests {
     #[async_trait]
     impl RevisionedBackend for FakeBackend {
         async fn poll_revision(&self) -> ConfigStoreResult<Option<ConfigRevision>> {
+            if Self::consume_failure(&self.fail_polls_remaining) {
+                return Err(crate::StoreError::Backend(
+                    "测试注入的版本探测失败".to_string(),
+                ));
+            }
             Ok(Some(self.revision.load(Ordering::Acquire)))
         }
     }
@@ -237,6 +267,58 @@ mod tests {
         settle_poll_task().await;
         assert!(rx.try_recv().is_err(), "同一版本不应重复拉取配置并广播");
         assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
+
+        subscription.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_source_backs_off_then_recovers_from_probe_and_load_failures() {
+        let backend = Arc::new(FakeBackend::default());
+        let source = PollingSource::new(
+            backend.clone(),
+            PollPolicy {
+                interval: Duration::from_millis(10),
+                jitter_max_ms: 0,
+            },
+        );
+        let emitter = ChangeEmitter::new();
+        let mut rx = emitter.subscribe();
+        let subscription = source.start(emitter).await.expect("启动轮询源应成功");
+        settle_poll_task().await;
+
+        // 版本探测失败应进入退避，不提前拉取或广播配置。
+        backend.fail_next_poll();
+        backend.revision.store(1, Ordering::Release);
+        tokio::time::advance(Duration::from_millis(10)).await;
+        settle_poll_task().await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 0);
+
+        // 退避 1s 后重新探测成功并拉取快照。
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle_poll_task().await;
+        let change = rx.try_recv().expect("退避结束后应拉取并广播快照");
+        match change {
+            ConfigChange::Snapshot { revision, .. } => assert_eq!(revision, 1),
+            ConfigChange::Invalidated => panic!("轮询源不应广播失效事件"),
+        }
+
+        // 发现新版本但加载失败应保留旧基线并退避重试。
+        backend.fail_next_load();
+        backend.revision.store(2, Ordering::Release);
+        tokio::time::advance(Duration::from_millis(10)).await;
+        settle_poll_task().await;
+        assert!(rx.try_recv().is_err(), "加载失败时不得广播快照");
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle_poll_task().await;
+        let change = rx.try_recv().expect("退避结束后应重新拉取并广播快照");
+        match change {
+            ConfigChange::Snapshot { revision, .. } => assert_eq!(revision, 2),
+            ConfigChange::Invalidated => panic!("轮询源不应广播失效事件"),
+        }
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 2);
 
         subscription.shutdown().await;
     }

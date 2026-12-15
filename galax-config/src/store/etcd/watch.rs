@@ -8,7 +8,11 @@
 //!   `header_revision + 1` 续订，断线期间的写入不会丢失。
 //! - **重连退避与抖动**：连续失败指数退避（1s 到 30s）并叠加随机抖动，避免多节点
 //!   同时重连打爆 etcd；稳定运行超过阈值后重置退避，避免长期故障期间持续高频重连。
-//! - **事件对账去重**：通过最近观测内容指纹跳过自身写入回环与重复内容。
+//! - **事件对账去重**：在阻塞线程池内完成原始内容指纹判断与解析，跳过自身写入回环、
+//!   重复内容与断线对账重放。
+//! - **传输层解耦**：[`EtcdWatchTransport`] 将 etcd 协议事件抽象为最小状态机输入，
+//!   生产实现直接封装 etcd v3 `Client`，测试实现可在无网络环境下确定性覆盖创建失败重试、
+//!   流关闭对账、续订起点与停机清理分支。
 //!
 //! # 权衡
 //! - 配置变更属于低频冷路径，未对同一响应批次内多个 Put 事件做合并解析；
@@ -16,15 +20,18 @@
 //! - 键被删除时保留当前已加载快照，避免误删导致全量路由瞬间清空；
 //!   该语义与进程重启后“键不存在按空配置启动”不同，属于运行期安全降级策略。
 
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-use etcd_client::{Client, Event, EventType, WatchOptions};
+use async_trait::async_trait;
+use etcd_client::{Client, EventType, WatchOptions, WatchStream};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::parse_dynamic_config;
 use crate::store::change::ChangeEmitter;
-use crate::store::contracts::{ConfigStoreResult, RetryBackoff};
+use crate::store::contracts::{ConfigRevision, ConfigStoreResult, RetryBackoff};
 
 use super::{ETCD_OP_TIMEOUT, fetch_key_state, revision_from_i64};
 
@@ -37,9 +44,168 @@ const RECONNECT_RESET_AFTER: Duration = Duration::from_secs(10);
 /// 退避随机抖动上限，避免多节点同时重连。
 const RECONNECT_JITTER_MAX_MS: u64 = 500;
 
+/// Watch 重连退避策略集合，允许测试注入零延迟策略避免真实等待。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WatchRetryPolicy {
+    pub(super) min_delay: Duration,
+    pub(super) max_delay: Duration,
+    pub(super) reset_after: Duration,
+    pub(super) jitter_max_ms: u64,
+}
+
+impl Default for WatchRetryPolicy {
+    fn default() -> Self {
+        Self {
+            min_delay: RECONNECT_MIN_DELAY,
+            max_delay: RECONNECT_MAX_DELAY,
+            reset_after: RECONNECT_RESET_AFTER,
+            jitter_max_ms: RECONNECT_JITTER_MAX_MS,
+        }
+    }
+}
+
+/// 从 etcd 协议层抽象出的单条 Watch 事件。
+#[derive(Debug, Clone)]
+pub(super) enum WatchEventData {
+    /// 键值写入或更新，携带完整 YAML 内容与 `mod_revision`。
+    Put {
+        content: String,
+        revision: ConfigRevision,
+    },
+    /// 键被删除，运行期保留当前已加载快照。
+    Delete,
+}
+
+/// 单次 Watch 流读取结果。
+pub(super) enum WatchBatch {
+    /// 一批有序事件。
+    Events(Vec<WatchEventData>),
+    /// 服务端取消监听（可能发生日志压缩）。
+    Canceled(String),
+    /// 监听流正常关闭。
+    Closed,
+    /// 读取监听流失败。
+    Failed(String),
+}
+
+/// 断线重连对账所需的最小键状态快照。
+pub(super) struct WatchResyncState {
+    /// 键存在时的完整 YAML 内容与 `mod_revision`
+    pub(super) value: Option<(String, ConfigRevision)>,
+    /// 响应头携带的集群当前 revision，用于计算续订起点
+    pub(super) header_revision: i64,
+}
+
+/// etcd Watch 传输层抽象。
+#[async_trait]
+pub(super) trait EtcdWatchTransport: Send + Sync {
+    /// 读取当前键值状态用于断线对账。
+    async fn fetch_state(&self, key: &str) -> ConfigStoreResult<WatchResyncState>;
+
+    /// 按指定起始 revision 建立一次 Watch 会话。
+    async fn open_stream(
+        &self,
+        key: &str,
+        start_revision: i64,
+    ) -> Result<Box<dyn EtcdWatchStream>, String>;
+}
+
+/// 单条 Watch 流抽象。
+#[async_trait]
+pub(super) trait EtcdWatchStream: Send {
+    /// 读取下一批事件或返回流终止原因。
+    async fn next_batch(&mut self) -> WatchBatch;
+}
+
+/// 生产 etcd 客户端实现的 Watch 流适配器。
+struct EtcdClientWatchStream {
+    key: String,
+    stream: WatchStream,
+}
+
+#[async_trait]
+impl EtcdWatchTransport for Client {
+    async fn fetch_state(&self, key: &str) -> ConfigStoreResult<WatchResyncState> {
+        let state = fetch_key_state(self, key).await?;
+        Ok(WatchResyncState {
+            value: state
+                .value
+                .map(|value| (value.content, revision_from_i64(value.mod_revision))),
+            header_revision: state.header_revision,
+        })
+    }
+
+    async fn open_stream(
+        &self,
+        key: &str,
+        start_revision: i64,
+    ) -> Result<Box<dyn EtcdWatchStream>, String> {
+        let mut client = self.clone();
+        let options = WatchOptions::new().with_start_revision(start_revision);
+        let stream = client
+            .watch(key.to_string(), Some(options))
+            .await
+            .map_err(|error| format!("建立监听失败: {error}"))?;
+        Ok(Box::new(EtcdClientWatchStream {
+            key: key.to_string(),
+            stream,
+        }))
+    }
+}
+
+#[async_trait]
+impl EtcdWatchStream for EtcdClientWatchStream {
+    async fn next_batch(&mut self) -> WatchBatch {
+        loop {
+            match self.stream.message().await {
+                Ok(Some(response)) => {
+                    if response.canceled() {
+                        return WatchBatch::Canceled(format!(
+                            "服务端取消监听(可能发生日志压缩): {}",
+                            response.cancel_reason()
+                        ));
+                    }
+                    if response.created() {
+                        continue;
+                    }
+                    let mut events = Vec::with_capacity(response.events().len());
+                    for event in response.events() {
+                        match event.event_type() {
+                            EventType::Put => {
+                                let Some(kv) = event.kv() else {
+                                    continue;
+                                };
+                                let content = match kv.value_str() {
+                                    Ok(value) => value.to_string(),
+                                    Err(error) => {
+                                        log::warn!(
+                                            "etcd 配置变更值不是合法 UTF-8，保留旧快照 [key={}, error={}]",
+                                            self.key,
+                                            error
+                                        );
+                                        continue;
+                                    }
+                                };
+                                events.push(WatchEventData::Put {
+                                    content,
+                                    revision: revision_from_i64(kv.mod_revision()),
+                                });
+                            }
+                            EventType::Delete => events.push(WatchEventData::Delete),
+                        }
+                    }
+                    return WatchBatch::Events(events);
+                }
+                Ok(None) => return WatchBatch::Closed,
+                Err(error) => return WatchBatch::Failed(format!("监听流读取失败: {error}")),
+            }
+        }
+    }
+}
+
 /// 后台监听任务与写路径共享的上下文。
 pub(super) struct EtcdWatchContext {
-    pub(super) client: Client,
+    pub(super) transport: Arc<dyn EtcdWatchTransport>,
     pub(super) key: String,
     pub(super) emitter: ChangeEmitter,
     pub(super) shutdown: CancellationToken,
@@ -48,11 +214,11 @@ pub(super) struct EtcdWatchContext {
 impl EtcdWatchContext {
     /// 拉取键当前值并同步到广播通道；返回用于续订的最新集群 revision。
     pub(super) async fn resync(&self) -> ConfigStoreResult<i64> {
-        let state = fetch_key_state(&self.client, &self.key).await?;
+        let state = self.transport.fetch_state(&self.key).await?;
         match state.value {
-            Some(value) => {
-                let revision = revision_from_i64(value.mod_revision);
-                handle_external_content(self, value.content, revision).await;
+            Some((content, revision)) => {
+                process_external_content(self.emitter.clone(), self.key.clone(), content, revision)
+                    .await;
             }
             None => log::warn!(
                 "etcd 配置键不存在，保留当前已加载快照继续服务 [key={}]",
@@ -83,16 +249,21 @@ pub(super) fn watch_start_revision(header_revision: i64) -> i64 {
 }
 
 pub(super) fn spawn_watch_task(ctx: EtcdWatchContext, start_revision: i64) -> JoinHandle<()> {
-    tokio::spawn(run_watch_loop(ctx, start_revision))
+    spawn_watch_task_with_policy(ctx, start_revision, WatchRetryPolicy::default())
 }
 
-async fn run_watch_loop(ctx: EtcdWatchContext, start_revision: i64) {
+/// 以指定重连策略启动 Watch 后台任务（供测试注入零延迟策略）。
+pub(super) fn spawn_watch_task_with_policy(
+    ctx: EtcdWatchContext,
+    start_revision: i64,
+    policy: WatchRetryPolicy,
+) -> JoinHandle<()> {
+    tokio::spawn(run_watch_loop(ctx, start_revision, policy))
+}
+
+async fn run_watch_loop(ctx: EtcdWatchContext, start_revision: i64, policy: WatchRetryPolicy) {
     let mut next_revision = start_revision;
-    let mut backoff = RetryBackoff::new(
-        RECONNECT_MIN_DELAY,
-        RECONNECT_MAX_DELAY,
-        RECONNECT_JITTER_MAX_MS,
-    );
+    let mut backoff = RetryBackoff::new(policy.min_delay, policy.max_delay, policy.jitter_max_ms);
     loop {
         if ctx.shutdown.is_cancelled() {
             log::info!("etcd 配置监听任务收到停机信号，退出");
@@ -116,7 +287,7 @@ async fn run_watch_loop(ctx: EtcdWatchContext, start_revision: i64) {
                 }
             }
             WatchExit::StreamClosed(reason) => {
-                if session_started.elapsed() >= RECONNECT_RESET_AFTER {
+                if session_started.elapsed() >= policy.reset_after {
                     backoff.reset();
                 }
                 log::warn!("etcd 配置监听中断({reason})，重新同步 [key={}]", ctx.key);
@@ -139,18 +310,16 @@ async fn run_watch_loop(ctx: EtcdWatchContext, start_revision: i64) {
 
 /// 建立一次 Watch 流并持续处理事件，直到停机或流终止。
 async fn watch_once(ctx: &EtcdWatchContext, start_revision: i64) -> WatchExit {
-    let mut client = ctx.client.clone();
-    let options = WatchOptions::new().with_start_revision(start_revision);
-    let created = tokio::select! {
+    let opened = tokio::select! {
         _ = ctx.shutdown.cancelled() => return WatchExit::Shutdown,
         result = tokio::time::timeout(
             ETCD_OP_TIMEOUT,
-            client.watch(ctx.key.clone(), Some(options)),
+            ctx.transport.open_stream(&ctx.key, start_revision),
         ) => result,
     };
-    let mut stream = match created {
+    let mut stream = match opened {
         Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => return WatchExit::CreateFailed(format!("建立监听失败: {error}")),
+        Ok(Err(reason)) => return WatchExit::CreateFailed(reason),
         Err(_) => {
             return WatchExit::CreateFailed(format!(
                 "建立监听超时({}ms)",
@@ -159,53 +328,30 @@ async fn watch_once(ctx: &EtcdWatchContext, start_revision: i64) -> WatchExit {
         }
     };
     loop {
-        let message = tokio::select! {
+        let batch = tokio::select! {
             _ = ctx.shutdown.cancelled() => return WatchExit::Shutdown,
-            result = stream.message() => result,
+            batch = stream.next_batch() => batch,
         };
-        match message {
-            Ok(Some(response)) => {
-                if response.canceled() {
-                    return WatchExit::StreamClosed(format!(
-                        "服务端取消监听(可能发生日志压缩): {}",
-                        response.cancel_reason()
-                    ));
-                }
-                if response.created() {
-                    continue;
-                }
-                for event in response.events() {
+        match batch {
+            WatchBatch::Events(events) => {
+                for event in events {
                     handle_event(ctx, event).await;
                 }
             }
-            Ok(None) => return WatchExit::StreamClosed("监听流已关闭".to_string()),
-            Err(error) => return WatchExit::StreamClosed(format!("监听流读取失败: {error}")),
+            WatchBatch::Canceled(reason) => return WatchExit::StreamClosed(reason),
+            WatchBatch::Closed => return WatchExit::StreamClosed("监听流已关闭".to_string()),
+            WatchBatch::Failed(reason) => return WatchExit::StreamClosed(reason),
         }
     }
 }
 
 /// 处理单条 Watch 事件。
-async fn handle_event(ctx: &EtcdWatchContext, event: &Event) {
-    match event.event_type() {
-        EventType::Put => {
-            let Some(kv) = event.kv() else {
-                return;
-            };
-            let content = match kv.value_str() {
-                Ok(value) => value.to_string(),
-                Err(error) => {
-                    log::warn!(
-                        "etcd 配置变更值不是合法 UTF-8，保留旧快照 [key={}, error={}]",
-                        ctx.key,
-                        error
-                    );
-                    return;
-                }
-            };
-            let revision = revision_from_i64(kv.mod_revision());
-            handle_external_content(ctx, content, revision).await;
+async fn handle_event(ctx: &EtcdWatchContext, event: WatchEventData) {
+    match event {
+        WatchEventData::Put { content, revision } => {
+            process_external_content(ctx.emitter.clone(), ctx.key.clone(), content, revision).await;
         }
-        EventType::Delete => {
+        WatchEventData::Delete => {
             log::warn!(
                 "etcd 配置键被删除，保留当前已加载快照继续服务 [key={}]",
                 ctx.key
@@ -218,16 +364,11 @@ async fn handle_event(ctx: &EtcdWatchContext, event: &Event) {
 ///
 /// 大配置的指纹计算、重复解析判断与 YAML 解析统一卸载到阻塞线程池，且内容所有权
 /// 一次性移入任务中复用，消除异步工作线程扫描与整份内容克隆的双重开销。
-async fn handle_external_content(ctx: &EtcdWatchContext, content: String, revision: u64) {
-    process_external_content(ctx.emitter.clone(), ctx.key.clone(), content, revision).await;
-}
-
-/// 在阻塞线程池执行外部内容去重、解析与广播。
 async fn process_external_content(
     emitter: ChangeEmitter,
     key: String,
     content: String,
-    revision: u64,
+    revision: ConfigRevision,
 ) {
     let parsed = tokio::task::spawn_blocking(move || {
         let fingerprint = ChangeEmitter::fingerprint(&content);
@@ -266,8 +407,18 @@ async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Duration) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
+    use parking_lot::Mutex;
+
     use super::*;
     use crate::store::contracts::ConfigChange;
+
+    fn yaml_with_route(route_id: &str) -> String {
+        format!(
+            "routes:\n  - id: {route_id}\n    uri: lb://{route_id}\n    predicates:\n      path:\n        - \"/{route_id}/**\"\nglobal_plugins: []\nservices: {{}}\n"
+        )
+    }
 
     #[tokio::test]
     async fn external_content_deduplicates_and_records_invalid_payload() {
@@ -292,5 +443,139 @@ mod tests {
             "非法内容应记录指纹以避免重复解析刷屏"
         );
         assert!(rx.try_recv().is_err(), "非法内容不得广播快照");
+    }
+
+    enum ScriptedOpen {
+        Fail(String),
+        Stream {
+            batches: Vec<WatchBatch>,
+            close_after: bool,
+        },
+    }
+
+    struct FakeStream {
+        batches: VecDeque<WatchBatch>,
+        close_after: bool,
+    }
+
+    #[async_trait]
+    impl EtcdWatchStream for FakeStream {
+        async fn next_batch(&mut self) -> WatchBatch {
+            if let Some(batch) = self.batches.pop_front() {
+                return batch;
+            }
+            if self.close_after {
+                return WatchBatch::Closed;
+            }
+            std::future::pending().await
+        }
+    }
+
+    struct FakeTransport {
+        states: Mutex<VecDeque<WatchResyncState>>,
+        opens: Mutex<VecDeque<ScriptedOpen>>,
+        starts: Mutex<Vec<i64>>,
+    }
+
+    #[async_trait]
+    impl EtcdWatchTransport for FakeTransport {
+        async fn fetch_state(&self, _key: &str) -> ConfigStoreResult<WatchResyncState> {
+            self.states
+                .lock()
+                .pop_front()
+                .ok_or_else(|| crate::StoreError::Backend("测试重连对账状态队列已耗尽".to_string()))
+        }
+
+        async fn open_stream(
+            &self,
+            _key: &str,
+            start_revision: i64,
+        ) -> Result<Box<dyn EtcdWatchStream>, String> {
+            self.starts.lock().push(start_revision);
+            let script = self.opens.lock().pop_front();
+            match script {
+                Some(ScriptedOpen::Fail(reason)) => Err(reason),
+                Some(ScriptedOpen::Stream {
+                    batches,
+                    close_after,
+                }) => Ok(Box::new(FakeStream {
+                    batches: batches.into(),
+                    close_after,
+                })),
+                None => Err("测试 Watch 打开脚本已耗尽".to_string()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_loop_retries_reconnects_resyncs_and_stops_on_shutdown() {
+        let emitter = ChangeEmitter::new();
+        let mut rx = emitter.subscribe();
+        let shutdown = CancellationToken::new();
+        let transport = Arc::new(FakeTransport {
+            states: Mutex::new(VecDeque::from([WatchResyncState {
+                value: Some((yaml_with_route("b"), 12)),
+                header_revision: 12,
+            }])),
+            opens: Mutex::new(VecDeque::from([
+                ScriptedOpen::Fail("建立监听失败: 模拟首次连接失败".to_string()),
+                ScriptedOpen::Stream {
+                    batches: vec![WatchBatch::Events(vec![WatchEventData::Put {
+                        content: yaml_with_route("a"),
+                        revision: 11,
+                    }])],
+                    close_after: true,
+                },
+                ScriptedOpen::Stream {
+                    batches: vec![WatchBatch::Events(vec![
+                        WatchEventData::Put {
+                            content: yaml_with_route("c"),
+                            revision: 13,
+                        },
+                        WatchEventData::Delete,
+                    ])],
+                    close_after: false,
+                },
+            ])),
+            starts: Mutex::new(Vec::new()),
+        });
+        let ctx = EtcdWatchContext {
+            transport: transport.clone(),
+            key: "/test/key".to_string(),
+            emitter,
+            shutdown: shutdown.clone(),
+        };
+        let policy = WatchRetryPolicy {
+            min_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            reset_after: Duration::from_secs(3600),
+            jitter_max_ms: 0,
+        };
+        let task = spawn_watch_task_with_policy(ctx, 10, policy);
+
+        let first = rx.recv().await.expect("首个 Put 事件应广播快照");
+        let second = rx.recv().await.expect("断线对账内容应广播快照");
+        let third = rx.recv().await.expect("续订后的 Put 事件应广播快照");
+        let revisions = [first, second, third].map(|change| match change {
+            ConfigChange::Snapshot { revision, .. } => revision,
+            ConfigChange::Invalidated => panic!("etcd Watch 不应广播失效事件"),
+        });
+        assert_eq!(
+            revisions,
+            [11, 12, 13],
+            "重试、对账与续订事件应保持正确修订号顺序"
+        );
+        assert_eq!(
+            *transport.starts.lock(),
+            vec![10, 10, 13],
+            "创建失败应由同一 revision 重试，断线对账后应从 header_revision + 1 续订"
+        );
+        assert!(rx.try_recv().is_err(), "删除事件不得清空或广播新快照");
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("监听任务应响应停机信号优雅退出")
+            .expect("监听任务不应 panic");
     }
 }

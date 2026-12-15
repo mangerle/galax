@@ -19,6 +19,7 @@
 //! - HTTPS 端点依赖系统信任根校验服务端证书，私有 CA 需先安装到系统证书库。
 //! - etcd 本身不提供配置管理 UI、灰度发布与多环境模型，这些能力仍需外部控制台承担。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -216,7 +217,7 @@ impl ConfigChangeSource for EtcdChangeSource {
         let start_revision = watch::watch_start_revision(state.header_revision);
         let shutdown = CancellationToken::new();
         let ctx = watch::EtcdWatchContext {
-            client: self.client.clone(),
+            transport: Arc::new(self.client.clone()),
             key: self.key.clone(),
             emitter,
             shutdown: shutdown.clone(),
