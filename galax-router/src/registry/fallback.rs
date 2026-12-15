@@ -20,11 +20,12 @@ impl<T> Clone for RouteChain<T> {
 /// 回退链条目。
 ///
 /// 树外的冲突路由没有 matchit 路径校验,评估时必须用 [`matches_fallback_path_opt`]
-/// 对每条模式做路径约束,否则任意路径的请求都可能命中回退路由并被错误转发。
+/// 对模式做路径约束,否则任意路径的请求都可能命中回退路由并被错误转发。
 pub(crate) struct FallbackEntry<T = ()> {
-    /// 该条目的路径模式列表(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`),
-    /// 评估时按 OR 语义做路径约束；每个条目附带预计算的静态首段前缀，用于快速剪枝。
-    pub(crate) paths: Vec<(Arc<str>, Option<Arc<str>>)>,
+    /// 该条目的路径模式(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`)。
+    pub(crate) pattern: Arc<str>,
+    /// 预计算的静态首段前缀，用于快速剪枝；首段为参数或通配符时为 `None`。
+    pub(crate) first_segment: Option<Arc<str>>,
     pub(crate) chain: RouteChain<T>,
 }
 

@@ -151,19 +151,15 @@ where
             break;
         }
 
-        let any_prefix_possible = entry.paths.iter().any(|(_, first_seg)| match first_seg {
+        let prefix_possible = match entry.first_segment.as_ref() {
             None => true,
             Some(seg) => req_first == Some(seg.as_ref()),
-        });
-        if !any_prefix_possible {
+        };
+        if !prefix_possible {
             continue;
         }
 
-        let Some(params) = entry
-            .paths
-            .iter()
-            .find_map(|(p, _)| matches_fallback_path_opt(path, p, need_params))
-        else {
+        let Some(params) = matches_fallback_path_opt(path, &entry.pattern, need_params) else {
             continue;
         };
 

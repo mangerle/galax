@@ -132,16 +132,13 @@ pub(super) fn build_leaf_bucket<T>(mut path_to_routes: PathBuilderMap<T>) -> Lea
                     };
                     for bare_path in candidates {
                         if router.insert(&bare_path, chain.clone()).is_err() {
-                            let duplicate = fallbacks.iter().any(|f| {
-                                f.paths.len() == 1
-                                    && f.paths
-                                        .first()
-                                        .is_some_and(|(p, _)| p.as_ref() == path.as_ref())
-                            });
+                            let duplicate = fallbacks
+                                .iter()
+                                .any(|f| f.pattern.as_ref() == path.as_ref());
                             if !duplicate {
-                                let first_seg = extract_static_first_segment(&path);
                                 fallbacks.push(FallbackEntry {
-                                    paths: vec![(Arc::clone(&path), first_seg)],
+                                    pattern: Arc::clone(&path),
+                                    first_segment: extract_static_first_segment(&path),
                                     chain: chain.clone(),
                                 });
                             }
@@ -154,9 +151,9 @@ pub(super) fn build_leaf_bucket<T>(mut path_to_routes: PathBuilderMap<T>) -> Lea
                     "路径 [{}] 与已注册路由冲突,转入回退匹配链(order 竞争)",
                     path
                 );
-                let first_seg = extract_static_first_segment(&path);
                 fallbacks.push(FallbackEntry {
-                    paths: vec![(path, first_seg)],
+                    first_segment: extract_static_first_segment(&path),
+                    pattern: path,
                     chain,
                 });
             }

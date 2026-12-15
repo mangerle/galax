@@ -204,7 +204,7 @@ impl<T> RouteRegistry<T> {
         self.global_bucket
             .iter_leaves()
             .flat_map(|leaf| leaf.fallbacks.iter())
-            .filter(|f| f.paths.iter().any(|(p, _)| p.ends_with(suffix)))
+            .filter(|f| f.pattern.ends_with(suffix))
             .count()
     }
 }
