@@ -8,7 +8,8 @@ use pingora::upstreams::peer::HttpPeer;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
-use galax_router::{RouteEntry, UpstreamTarget};
+use galax_model::UpstreamTarget;
+use galax_router::RouteEntry;
 
 use super::plugin_runner::{RequestPluginOutcome, run_request_body_filters};
 use super::proxy_err;

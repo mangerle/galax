@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use galax_model::ServiceName;
-use galax_router::{RouteRegistry, UpstreamTarget};
+use galax_model::{ServiceName, UpstreamTarget};
+use galax_router::RouteRegistry;
 
 use super::{CompiledRoute, Gateway, build_dynamic_routes};
 

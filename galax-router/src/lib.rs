@@ -6,16 +6,13 @@ pub mod registry;
 pub mod route;
 
 pub use error::RouteRegistryError;
-pub use galax_model::{
-    HeaderMatch, PluginDefinition, Predicates, RegexSpec, RouteDefinition, TcpKeepaliveConfig,
-    TimeoutConfig, UpstreamTarget,
-};
 pub use registry::{RouteEntry, RouteMatch, RouteRegistry};
 pub use route::Route;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_model::{HeaderMatch, Predicates, RegexSpec, RouteDefinition};
     use std::collections::HashMap;
 
     #[test]

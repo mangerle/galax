@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use pingora::proxy::Session;
 
 use crate::ProxyCtx;
-use galax_router::UpstreamTarget;
+use galax_model::UpstreamTarget;
 
 use super::access_log::access_log_uri;
 use super::handler;

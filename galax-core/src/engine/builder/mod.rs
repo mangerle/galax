@@ -5,11 +5,12 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
 use galax_lb::LoadBalancerRegistry;
-use galax_model::{RuntimeConfig, ServiceConfig, ServiceName, TimeoutConfig};
-use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
-use galax_router::{
-    PluginDefinition, Predicates, RouteDefinition, RouteEntry, RouteRegistry, UpstreamTarget,
+use galax_model::{
+    PluginDefinition, Predicates, RouteDefinition, RuntimeConfig, ServiceConfig, ServiceName,
+    TimeoutConfig, UpstreamTarget,
 };
+use galax_plugin::{GatewayPlugin, PluginBuildContext, create_plugin_with_context};
+use galax_router::{RouteEntry, RouteRegistry};
 
 use super::{
     CompiledDirectTarget, CompiledLbBinding, CompiledRoute, MCP_ROUTE_ID, ProtocolPeerPolicies,

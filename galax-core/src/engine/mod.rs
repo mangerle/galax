@@ -16,7 +16,7 @@ use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_mcp::McpGatewaySnapshot;
 use galax_model::{
     DiscoveryConfig, LbPolicy, McpServiceConfig, PluginDefinition, RuntimeConfig, ServiceConfig,
-    ServiceName, TimeoutConfig, UpstreamProtocol,
+    ServiceName, TimeoutConfig, UpstreamProtocol, UpstreamTarget,
 };
 use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 use galax_router::{RouteEntry, RouteRegistry};
@@ -193,9 +193,9 @@ pub enum RouteExecutor {
 
 impl RouteExecutor {
     /// 根据路由目标固化协议执行器。
-    pub(crate) fn for_target(target: &galax_router::UpstreamTarget) -> Self {
+    pub(crate) fn for_target(target: &UpstreamTarget) -> Self {
         match target {
-            galax_router::UpstreamTarget::Mcp => Self::Mcp,
+            UpstreamTarget::Mcp => Self::Mcp,
             _ => Self::Http,
         }
     }
