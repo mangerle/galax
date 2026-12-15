@@ -105,6 +105,7 @@ mod tests {
     impl ConfigChangeSource for TestChangeSource {
         async fn start(&self, _emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
             Ok(ChangeSubscription::new(
+                "测试配置变更源",
                 CancellationToken::new(),
                 tokio::spawn(async {}),
             ))

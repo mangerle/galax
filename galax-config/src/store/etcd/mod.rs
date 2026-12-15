@@ -226,7 +226,7 @@ impl ConfigChangeSource for EtcdChangeSource {
             self.key,
             start_revision
         );
-        Ok(ChangeSubscription::new(shutdown, task))
+        Ok(ChangeSubscription::new("etcd 配置监听", shutdown, task))
     }
 }
 

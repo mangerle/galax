@@ -175,7 +175,7 @@ impl ConfigChangeSource for FileChangeSource {
             }
             log::info!("动态配置监听任务已退出");
         });
-        Ok(ChangeSubscription::new(shutdown, task))
+        Ok(ChangeSubscription::new("动态配置文件监听", shutdown, task))
     }
 }
 

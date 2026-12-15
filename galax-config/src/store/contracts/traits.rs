@@ -275,5 +275,10 @@ pub trait ConfigRuntime: ConfigView {
     async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>>;
 
     /// 停止监听任务并通知底层后端释放后台资源。
+    ///
+    /// 同步兜底接口：立即发出取消信号并中止后台任务，不等待任务收尾。
     fn shutdown(&self);
+
+    /// 优雅停止监听任务与变更源后台任务，在限定超时内等待其退出并回收句柄。
+    async fn shutdown_gracefully(&self);
 }

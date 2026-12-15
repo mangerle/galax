@@ -155,7 +155,7 @@ pub(crate) async fn run_config_store_loop(runtime: Arc<Gateway>, init: ConfigSto
             }
         }
     }
-    store.shutdown();
+    store.shutdown_gracefully().await;
 }
 
 /// 应用单个配置通知；返回 `false` 表示控制面正在停机。

@@ -355,7 +355,7 @@ impl ConfigChangeSource for NacosChangeSource {
             self.data_id,
             self.group
         );
-        Ok(ChangeSubscription::new(shutdown, task))
+        Ok(ChangeSubscription::new("Nacos 配置监听", shutdown, task))
     }
 }
 

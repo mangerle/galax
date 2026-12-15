@@ -132,7 +132,7 @@ impl<B: RevisionedBackend + 'static> ConfigChangeSource for PollingSource<B> {
                 emitter.emit_versioned(snapshot);
             }
         });
-        Ok(ChangeSubscription::new(shutdown, task))
+        Ok(ChangeSubscription::new("配置轮询", shutdown, task))
     }
 }
 
@@ -236,6 +236,6 @@ mod tests {
         );
         assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
 
-        subscription.shutdown();
+        subscription.shutdown().await;
     }
 }

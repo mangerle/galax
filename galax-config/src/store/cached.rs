@@ -20,6 +20,9 @@ use super::contracts::{
     ConfigStoreResult, ConfigView, RetryBackoff, StoreError, diff_configs,
 };
 
+/// 权威快照监听任务的默认优雅停机等待上限。
+const LISTENER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 单个配置仓库装饰器的指标集合。
 struct ConfigStoreMetrics {
     registry: Registry,
@@ -308,6 +311,7 @@ impl Drop for CachedConfigStore {
         if let Some(handle) = self.listener_task.lock().take() {
             handle.abort();
         }
+        self.change_subscription.abort();
     }
 }
 
@@ -340,7 +344,43 @@ impl ConfigRuntime for CachedConfigStore {
         if let Some(handle) = self.listener_task.lock().take() {
             handle.abort();
         }
-        self.change_subscription.shutdown();
+        self.change_subscription.abort();
+    }
+
+    async fn shutdown_gracefully(&self) {
+        self.shutdown_token.cancel();
+        self.change_subscription.cancel();
+        let listener_task = self.listener_task.lock().take();
+        let listener_wait = wait_listener_shutdown(listener_task);
+        let subscription_shutdown = self.change_subscription.shutdown();
+        tokio::join!(listener_wait, subscription_shutdown);
+    }
+}
+
+/// 在限定超时内等待配置仓库权威快照监听任务退出，超时后强制中止并回收句柄。
+async fn wait_listener_shutdown(listener_task: Option<JoinHandle<()>>) {
+    let Some(mut listener_task) = listener_task else {
+        return;
+    };
+    match tokio::time::timeout(LISTENER_SHUTDOWN_TIMEOUT, &mut listener_task).await {
+        Ok(Ok(())) => log::debug!("配置仓库权威快照监听任务已优雅退出"),
+        Ok(Err(error)) if error.is_panic() => {
+            log::error!("配置仓库权威快照监听任务发生 panic: {error}");
+        }
+        Ok(Err(error)) if error.is_cancelled() => {
+            log::debug!("配置仓库权威快照监听任务已中止");
+        }
+        Ok(Err(error)) => {
+            log::warn!("配置仓库权威快照监听任务异常退出: {error}");
+        }
+        Err(_) => {
+            log::warn!(
+                "配置仓库权威快照监听任务未在 {}ms 内退出，强制中止",
+                LISTENER_SHUTDOWN_TIMEOUT.as_millis()
+            );
+            listener_task.abort();
+            let _ = listener_task.await;
+        }
     }
 }
 
@@ -446,7 +486,7 @@ mod tests {
             let shutdown = CancellationToken::new();
             *self.shutdown.lock() = Some(shutdown.clone());
             let task = tokio::spawn(async {});
-            Ok(ChangeSubscription::new(shutdown, task))
+            Ok(ChangeSubscription::new("测试配置变更源", shutdown, task))
         }
     }
 
