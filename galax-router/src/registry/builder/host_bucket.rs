@@ -4,99 +4,15 @@ use std::sync::Arc;
 use matchit::Router as MatchitRouter;
 
 use super::super::RouteEntry;
+use super::super::bucket::{
+    BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, PathEntriesMap,
+    shard_key_for_segments,
+};
 use super::super::fallback::{
     FallbackEntry, RouteChain, catch_all_bare_prefix, extract_static_first_segment,
     split_catch_all_pattern,
 };
-use super::super::path_util::non_empty_segments;
-use super::{
-    BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, PathBuilderMap,
-    PathEntriesMap,
-};
-
-const SEG1_SHARDS: u16 = 256;
-const SEG2_SHARDS: u16 = 1024;
-const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-const FNV_PRIME: u64 = 0x100000001b3;
-const FNV_SEGMENT_SEPARATOR: u64 = 0xff;
-
-#[inline]
-fn fnv1a_segment(mut hash: u64, seg: &str) -> u64 {
-    for byte in seg.as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
-
-#[inline]
-fn fnv1a_first_segment(s1: &str) -> u64 {
-    fnv1a_segment(FNV_OFFSET_BASIS, s1)
-}
-
-#[inline]
-fn fnv1a_second_segment(first_hash: u64, s2: &str) -> u64 {
-    fnv1a_segment(first_hash ^ FNV_SEGMENT_SEPARATOR, s2)
-}
-
-#[inline]
-fn shard_index(hash: u64, shard_count: u16) -> u16 {
-    (hash as u16) % shard_count
-}
-
-/// 判断路径段是否为字面静态段（不包含参数花括号或通配星号）。
-#[inline]
-fn is_static_segment(seg: &str) -> bool {
-    !seg.contains('{') && !seg.contains('*')
-}
-
-/// 从已格式化的路由路径计算前两段静态前缀分片键。
-///
-/// 遇到参数 `{...}` 或通配符 `*` 即终止静态前缀提取。
-#[inline]
-pub(crate) fn shard_key_for_segments(path: &str) -> BucketShardKey {
-    let mut segs = non_empty_segments(path);
-    let Some(s1) = segs.next() else {
-        return BucketShardKey::Unprefixed;
-    };
-    if !is_static_segment(s1) {
-        return BucketShardKey::Unprefixed;
-    }
-    match segs.next() {
-        Some(s2) if is_static_segment(s2) => {
-            let h1 = fnv1a_first_segment(s1);
-            let h2 = fnv1a_second_segment(h1, s2);
-            BucketShardKey::Prefix2(shard_index(h2, SEG2_SHARDS))
-        }
-        _ => BucketShardKey::Prefix1(shard_index(fnv1a_first_segment(s1), SEG1_SHARDS)),
-    }
-}
-
-/// 在请求路径存在 2 段静态前缀时返回可能命中它的各级分片键（高特异 -> 低特异顺序）。
-#[inline]
-pub(crate) fn request_lookup_shards(path: &str) -> [Option<BucketShardKey>; 3] {
-    let mut segs = non_empty_segments(path);
-    match (segs.next(), segs.next()) {
-        (Some(s1), Some(s2)) => {
-            let h1 = fnv1a_first_segment(s1);
-            let h2 = fnv1a_second_segment(h1, s2);
-            [
-                Some(BucketShardKey::Prefix2(shard_index(h2, SEG2_SHARDS))),
-                Some(BucketShardKey::Prefix1(shard_index(h1, SEG1_SHARDS))),
-                Some(BucketShardKey::Unprefixed),
-            ]
-        }
-        (Some(s1), None) => {
-            let h1 = fnv1a_first_segment(s1);
-            [
-                Some(BucketShardKey::Prefix1(shard_index(h1, SEG1_SHARDS))),
-                Some(BucketShardKey::Unprefixed),
-                None,
-            ]
-        }
-        _ => [Some(BucketShardKey::Unprefixed), None, None],
-    }
-}
+use super::PathBuilderMap;
 
 /// 排序后的路径模式与其候选路由条目列表。
 type SortedPathEntries<T> = Vec<(Arc<str>, Vec<Arc<RouteEntry<T>>>)>;

@@ -4,7 +4,16 @@ use std::sync::Arc;
 use galax_model::RouteDefinition;
 
 use super::host_bucket::{build_host_bucket, build_leaf_bucket};
-use super::*;
+use super::{
+    BucketTargets, BuiltBuckets, PathBuilderMap, collect_route_bucket_targets,
+    extract_formatted_patterns, validate_route_method_predicate,
+};
+use crate::RouteRegistryError;
+use crate::registry::RouteEntry;
+use crate::registry::bucket::{
+    BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, shard_key_for_segments,
+};
+use crate::route::Route;
 
 /// 增量路由重建所需的现有索引与变更集合。
 pub(crate) struct IncrementalReindexParams<'a, T> {

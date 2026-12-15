@@ -896,7 +896,7 @@ fn test_incremental_route_moves_between_host_buckets() {
 
 #[test]
 fn test_compact_host_bucket_and_promotion_to_sharded() {
-    use crate::registry::builder::{COMPACT_BUCKET_PATH_THRESHOLD, HostBucket};
+    use crate::registry::bucket::{COMPACT_BUCKET_PATH_THRESHOLD, HostBucket};
 
     let mut specific_post = RouteDefinition::new("specific-post", "lb://specific");
     specific_post.order = 10;
@@ -996,7 +996,7 @@ fn test_compact_host_bucket_and_promotion_to_sharded() {
 
 #[test]
 fn test_sharded_bucket_demotes_to_compact_after_removals() {
-    use crate::registry::builder::{COMPACT_BUCKET_PATH_THRESHOLD, HostBucket};
+    use crate::registry::bucket::{COMPACT_BUCKET_PATH_THRESHOLD, HostBucket};
 
     let routes: Vec<RouteDefinition> = (0..=COMPACT_BUCKET_PATH_THRESHOLD)
         .map(|i| {

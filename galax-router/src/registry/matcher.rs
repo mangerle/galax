@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::route::{Route, normalize_host};
 
-use super::builder::{HostBucket, LeafBucket, request_lookup_shards};
+use super::bucket::{HostBucket, LeafBucket, request_lookup_shards};
 use super::fallback::matches_fallback_path_opt;
 use super::path_util::{ParsedQuery, first_non_empty_segment};
 use super::{RouteEntry, RouteRegistry};

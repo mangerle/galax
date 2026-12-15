@@ -1,3 +1,4 @@
+mod bucket;
 mod builder;
 mod fallback;
 mod matcher;
@@ -13,9 +14,9 @@ use galax_model::RouteDefinition;
 
 use crate::RouteRegistryError;
 use crate::route::Route;
+use bucket::HostBucket;
 use builder::{
-    HostBucket, IncrementalReindexParams, apply_incremental_bucket_changes,
-    build_registry_buckets_from_iter,
+    IncrementalReindexParams, apply_incremental_bucket_changes, build_registry_buckets_from_iter,
 };
 use matcher::match_across_buckets;
 

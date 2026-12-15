@@ -1,139 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use matchit::Router as MatchitRouter;
-
 use galax_model::RouteDefinition;
 use galax_model::route::is_valid_wildcard_placement;
 
 use crate::RouteRegistryError;
+use crate::registry::RouteEntry;
+use crate::registry::bucket::HostBucket;
+use crate::registry::path_util::format_matchit_path;
 use crate::route::{CompiledHostPattern, Route, StringInterner};
-
-use super::RouteEntry;
-use super::fallback::{FallbackEntry, RouteChain};
-use super::path_util::format_matchit_path;
 
 mod host_bucket;
 mod incremental;
 
 use host_bucket::build_host_bucket;
-pub(crate) use host_bucket::{request_lookup_shards, shard_key_for_segments};
 pub(crate) use incremental::{IncrementalReindexParams, apply_incremental_bucket_changes};
 
 pub(crate) type PathBuilderMap<T> = HashMap<Arc<str>, Vec<Arc<RouteEntry<T>>>>;
-pub(crate) type PathEntriesMap<T> = HashMap<Arc<str>, RouteChain<T>>;
 type HostBucketPathsMap<T> = HashMap<String, PathBuilderMap<T>>;
-
-/// 单个 Host 桶内部按路径静态前缀切分的分片键。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum BucketShardKey {
-    /// 根路径、参数首段或全通配路由（`/`、`/**`、`/{id}/...`）
-    Unprefixed,
-    /// 确定首段且次段为参数/通配/缺失（`/api`、`/api/**`、`/api/{id}`）
-    Prefix1(u16),
-    /// 前两段均为静态字面量（`/api/v1/users`、`/api/42/**`）
-    Prefix2(u16),
-}
-
-/// 最小调度分片单元：包裹单一局部 `MatchitRouter` 与冲突回退链。
-///
-/// 百万级路由变更少量路径时，仅需重建命中的单个 `LeafBucket`，其余未受影响分片
-/// 通过 `Arc::clone` 零拷贝复用，将重建开销限制在单分片规模内。
-pub(crate) struct LeafBucket<T = ()> {
-    pub(crate) router: MatchitRouter<RouteChain<T>>,
-    pub(crate) fallbacks: Vec<FallbackEntry<T>>,
-    /// 叶子分片内最小 `order`（空分片为 `i32::MAX`），用于跨分片 O(1) 剪枝。
-    pub(crate) min_order: i32,
-    /// 该叶子分片包含的路径索引映射，供局部增量重构复制。
-    pub(super) path_entries: Arc<PathEntriesMap<T>>,
-}
-
-/// 小规模单桶阈值：唯一路径模式数不超过该阈值时走免分片紧凑路径，
-/// 消除每次请求对小路由集执行的 `split('/')`、FNV-1a 计算与分片 `HashMap` 探针。
-pub(crate) const COMPACT_BUCKET_PATH_THRESHOLD: usize = 256;
-
-/// 单个 Host 维度下的路由索引桶。
-///
-/// # 设计原理（Why）
-/// - `Compact`：当单桶唯一路径模式数 `<= 256` 时，直接按静态前缀层级折叠为最多 3 个直接切片指针，
-///   热路径零切段、零哈希计算、零桶内哈希表查找，同时保持跨层级 `order` 竞争与失败回退语义严格一致；
-/// - `Sharded`：超过阈值后自动切分为 `Unprefixed` + `seg1_shards` + `seg2_shards`，
-///   保证十万/百万级路由场景下局部变更仅重建命中的极小叶子分片。
-pub(crate) enum HostBucket<T = ()> {
-    Empty,
-    Compact {
-        leaves: Box<[Arc<LeafBucket<T>>]>,
-        min_order: i32,
-    },
-    Sharded {
-        unprefixed: Option<Arc<LeafBucket<T>>>,
-        seg1_shards: HashMap<u16, Arc<LeafBucket<T>>>,
-        seg2_shards: HashMap<u16, Arc<LeafBucket<T>>>,
-        min_order: i32,
-    },
-}
-
-impl<T> HostBucket<T> {
-    #[inline]
-    pub(crate) fn min_order(&self) -> i32 {
-        match self {
-            Self::Empty => i32::MAX,
-            Self::Compact { min_order, .. } | Self::Sharded { min_order, .. } => *min_order,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::Compact { leaves, .. } => leaves.is_empty(),
-            Self::Sharded {
-                unprefixed,
-                seg1_shards,
-                seg2_shards,
-                ..
-            } => unprefixed.is_none() && seg1_shards.is_empty() && seg2_shards.is_empty(),
-        }
-    }
-
-    /// 根据分片键获取对应前缀分片叶子，非分片桶返回 `None`。
-    #[inline]
-    pub(crate) fn leaf_for_shard(&self, shard_key: BucketShardKey) -> Option<&LeafBucket<T>> {
-        match self {
-            Self::Sharded {
-                unprefixed,
-                seg1_shards,
-                seg2_shards,
-                ..
-            } => match shard_key {
-                BucketShardKey::Unprefixed => unprefixed.as_deref(),
-                BucketShardKey::Prefix1(idx) => seg1_shards.get(&idx).map(Arc::as_ref),
-                BucketShardKey::Prefix2(idx) => seg2_shards.get(&idx).map(Arc::as_ref),
-            },
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn iter_leaves(&self) -> Box<dyn Iterator<Item = &LeafBucket<T>> + '_> {
-        match self {
-            Self::Empty => Box::new(std::iter::empty()),
-            Self::Compact { leaves, .. } => Box::new(leaves.iter().map(Arc::as_ref)),
-            Self::Sharded {
-                unprefixed,
-                seg1_shards,
-                seg2_shards,
-                ..
-            } => Box::new(
-                unprefixed
-                    .as_deref()
-                    .into_iter()
-                    .chain(seg1_shards.values().map(Arc::as_ref))
-                    .chain(seg2_shards.values().map(Arc::as_ref)),
-            ),
-        }
-    }
-}
 
 /// 构建期输出的分桶路由索引集合（不额外保存冗余 `route_targets` 百万级映射，并以 `Arc<str>` 复用键）。
 pub(crate) struct BuiltBuckets<T = ()> {
