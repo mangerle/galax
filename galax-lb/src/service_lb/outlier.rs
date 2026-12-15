@@ -80,6 +80,26 @@ impl PassiveOutlierTracker {
         self.has_outliers.store(true, Ordering::Release);
     }
 
+    /// 实例快照更新后清理已不在当前节点集合中的被动摘除状态。
+    ///
+    /// 连续失败但尚未摘除、或已下线不再承载流量的实例条目不会自行清零；
+    /// 不随实例快照清理会导致动态实例 churn 下状态表与 tracked_ids 持续膨胀。
+    pub(super) fn retain_nodes(&self, nodes: &[Arc<LbNode>]) {
+        if !self.has_outliers.load(Ordering::Acquire) {
+            return;
+        }
+        let active_ids: HashSet<&str> = nodes
+            .iter()
+            .map(|node| node.instance.instance_id.as_str())
+            .collect();
+        let mut states = self.states.lock();
+        if states.is_empty() {
+            return;
+        }
+        states.retain(|id, _| active_ids.contains(id.as_str()));
+        self.sync_fast_gate(&states);
+    }
+
     /// 记录一次上游请求结果；返回是否触发了节点摘除或恢复、需要重编健康快照。
     pub(super) fn record_outcome(
         &self,
@@ -88,7 +108,7 @@ impl PassiveOutlierTracker {
         success: bool,
     ) -> bool {
         if success {
-            if !self.has_outliers.load(Ordering::Relaxed) {
+            if !self.has_outliers.load(Ordering::Acquire) {
                 return false;
             }
             let next_expiry = self.next_expiry_ms.load(Ordering::Acquire);
@@ -205,5 +225,57 @@ impl PassiveOutlierTracker {
             st.ejected_until = Some(Instant::now() - Duration::from_secs(1));
         }
         self.sync_fast_gate(&states);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_model::ServiceInstance;
+
+    fn test_node(id: &str) -> Arc<LbNode> {
+        Arc::new(LbNode::new(Arc::new(ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "svc".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 8080,
+            metadata: HashMap::new(),
+            weight: 100,
+            sni_host: None,
+        })))
+    }
+
+    #[test]
+    fn test_retain_nodes_prunes_removed_instances() {
+        let tracker = PassiveOutlierTracker::new();
+        tracker.record_outcome("svc", "gone", false);
+        tracker.record_outcome("svc", "stay", false);
+        assert!(tracker.has_outliers.load(Ordering::Acquire));
+
+        tracker.retain_nodes(&[test_node("stay")]);
+        {
+            let states = tracker.states.lock();
+            assert!(!states.contains_key("gone"), "已移除实例状态应被清理");
+            assert!(states.contains_key("stay"), "仍存在的实例状态应保留");
+        }
+        let tracked = tracker.tracked_ids.load();
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].as_ref(), "stay");
+    }
+
+    #[test]
+    fn test_retain_nodes_clears_fast_gate_when_all_removed() {
+        let tracker = PassiveOutlierTracker::new();
+        for _ in 0..PASSIVE_FAILURE_THRESHOLD {
+            tracker.record_outcome("svc", "gone", false);
+        }
+        assert!(tracker.has_outliers.load(Ordering::Acquire));
+        assert_ne!(tracker.next_expiry_ms.load(Ordering::Acquire), 0);
+
+        tracker.retain_nodes(&[]);
+        assert!(!tracker.has_outliers.load(Ordering::Acquire));
+        assert_eq!(tracker.next_expiry_ms.load(Ordering::Acquire), 0);
+        assert!(tracker.tracked_ids.load().is_empty());
+        assert!(tracker.states.lock().is_empty());
     }
 }

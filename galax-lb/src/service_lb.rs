@@ -255,6 +255,7 @@ impl ServiceLoadBalancer {
         self.active_health
             .sync_on_instances_changed(&self.service_name, &next_nodes);
         self.all_nodes.store(Arc::new(next_nodes.clone()));
+        self.passive_outlier.retain_nodes(&next_nodes);
         self.publish_healthy_snapshot(&next_nodes);
     }
 
