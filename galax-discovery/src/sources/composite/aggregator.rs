@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{DiscoveryClient, InstanceSnapshot};
+use crate::core::Jitter;
 use crate::core::registry::SubscriptionRegistry;
 use crate::metrics::DiscoveryMetrics;
 use crate::{DiscoveryError, DiscoveryResult};
@@ -170,6 +171,7 @@ pub(crate) fn spawn_service_aggregator_task(
     tokio::spawn(async move {
         let mut gauges = ActiveWatchGauges::new(metrics.clone(), svc.clone());
         let mut next_gen: u64 = 0;
+        let mut reconnect_jitter = Jitter::from_entropy();
         let mut futs: FuturesUnordered<BoxedSourceFuture> = FuturesUnordered::new();
         let mut cleanup_armed = false;
 
@@ -234,7 +236,9 @@ pub(crate) fn spawn_service_aggregator_task(
                                     cid, svc
                                 );
                                 metrics.watch_reconnects.inc();
-                                futs.push(next_reconnect_future(cid, generation, client, svc.clone(), Duration::from_secs(1)));
+                                let delay = Duration::from_secs(1)
+                                    + Duration::from_millis(reconnect_jitter.next_ms(500));
+                                futs.push(next_reconnect_future(cid, generation, client, svc.clone(), delay));
                             }
                         }
                         SourceTaskOutput::Reconnected { cid, generation, client, delay, outcome } => {
@@ -260,7 +264,8 @@ pub(crate) fn spawn_service_aggregator_task(
                                         "服务发现客户端 [id={}] 的服务 [{}] watch 重连失败，{} 秒后重试: {:?}",
                                         cid, svc, delay.as_secs(), e
                                     );
-                                    let next_delay = (delay * 2).min(Duration::from_secs(30));
+                                    let next_delay = (delay * 2).min(Duration::from_secs(30))
+                                        + Duration::from_millis(reconnect_jitter.next_ms(500));
                                     metrics.watch_reconnects.inc();
                                     futs.push(next_reconnect_future(cid, generation, client, svc.clone(), next_delay));
                                 }

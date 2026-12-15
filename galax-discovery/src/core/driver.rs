@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::SourceCore;
-use super::backoff::RetryBackoff;
+use super::backoff::{Jitter, RetryBackoff};
 
 /// 启动拉取型发现源的周期刷新任务。
 ///
@@ -17,17 +17,19 @@ pub(crate) fn spawn_polling_task(core: &Arc<SourceCore>, interval: Duration) {
     let token = core.lifecycle.token();
     let weak_core = Arc::downgrade(core);
     let max_delay = Duration::from_secs(30).max(interval);
+    let jitter_max_ms = (interval.as_millis() / 5).min(1000) as u64;
 
     // 任务只持有 `SourceCore` 的弱引用，因此不会形成「core 持有 JoinSet、
     // JoinSet 持有 core」的 Arc 环。
     core.lifecycle.spawn(async move {
-        let mut backoff = RetryBackoff::new(interval, max_delay);
+        let mut jitter = Jitter::from_entropy();
+        let mut backoff = RetryBackoff::with_jitter(interval, max_delay, jitter_max_ms);
         let mut use_backoff = false;
         loop {
             let delay = if use_backoff {
                 backoff.next_delay()
             } else {
-                interval
+                interval + Duration::from_millis(jitter.next_ms(jitter_max_ms))
             };
             if !sleep_or_shutdown(&token, delay).await {
                 break;

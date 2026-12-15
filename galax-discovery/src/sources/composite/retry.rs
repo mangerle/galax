@@ -1,6 +1,6 @@
 use super::subscription::ServiceWatchEntry;
 use crate::client::DiscoveryClient;
-use crate::core::Lifecycle;
+use crate::core::{Lifecycle, RetryBackoff};
 use arc_swap::ArcSwap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,11 +49,16 @@ pub(crate) fn spawn_initial_fetch_retry(lifecycle: &Lifecycle, params: InitialFe
     let client_name = client.client_name().to_string();
 
     lifecycle.spawn(async move {
-        let mut delay = INITIAL_RETRY_BASE_DELAY;
+        let mut backoff = RetryBackoff::with_jitter(
+            INITIAL_RETRY_BASE_DELAY,
+            INITIAL_RETRY_MAX_DELAY,
+            250,
+        );
         for attempt in 1..=INITIAL_RETRY_MAX_ATTEMPTS {
             if cancelled.load(Ordering::Acquire) || shutdown_token.is_cancelled() {
                 return;
             }
+            let delay = backoff.next_delay();
             tokio::select! {
                 _ = shutdown_token.cancelled() => return,
                 _ = tokio::time::sleep(delay) => {}
@@ -112,7 +117,6 @@ pub(crate) fn spawn_initial_fetch_retry(lifecycle: &Lifecycle, params: InitialFe
                     );
                 }
             }
-            delay = (delay * 2).min(INITIAL_RETRY_MAX_DELAY);
         }
         log::warn!(
             "复合服务发现首拉重试耗尽 ({} 次), 放弃源 {} [id={}] 服务 [{}]",

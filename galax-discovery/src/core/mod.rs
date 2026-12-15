@@ -21,6 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::watch;
 
+pub(crate) use backoff::{Jitter, RetryBackoff};
 pub(crate) use contracts::{
     PullBackend, PullOutcome, ServiceNamePolicy, ServiceScope, SubscribeBackend,
 };
