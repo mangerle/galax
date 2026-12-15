@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use matchit::Router as MatchitRouter;
 
-use super::fallback::{FallbackEntry, RouteChain};
+use super::chain::RouteChain;
+use super::fallback::FallbackEntry;
 use super::path::non_empty_segments;
 
 const SEG1_SHARDS: u16 = 256;

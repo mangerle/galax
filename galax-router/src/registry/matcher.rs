@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::route::{Route, normalize_host};
 
 use super::bucket::{HostBucket, LeafBucket, request_lookup_shards};
-use super::fallback::matches_fallback_path_opt;
+use super::fallback::match_fallback_path;
 use super::path::first_non_empty_segment;
 use super::query::ParsedQuery;
 use super::{RouteEntry, RouteRegistry};
@@ -149,8 +149,7 @@ where
             continue;
         }
 
-        let Some(params) = matches_fallback_path_opt(req.path, &entry.pattern, req.need_params)
-        else {
+        let Some(params) = match_fallback_path(req.path, &entry.pattern, req.need_params) else {
             continue;
         };
 

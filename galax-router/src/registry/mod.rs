@@ -1,5 +1,6 @@
 mod bucket;
 mod builder;
+mod chain;
 mod fallback;
 mod matcher;
 mod path;

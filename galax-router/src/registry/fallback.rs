@@ -1,26 +1,11 @@
-use super::RouteEntry;
+use super::chain::RouteChain;
 use super::path::non_empty_segments;
 use super::pattern::split_catch_all_pattern;
 use std::sync::Arc;
 
-/// 挂载在 Radix Tree 节点的候选路由链（使用紧凑不可变切片共享，消除重复 Vec 克隆）。
-#[derive(Debug)]
-pub(crate) struct RouteChain<T = ()> {
-    /// 候选路由条目切片，按 Order 升序 (数值越小越优先) 排序
-    pub(crate) routes: Arc<[Arc<RouteEntry<T>>]>,
-}
-
-impl<T> Clone for RouteChain<T> {
-    fn clone(&self) -> Self {
-        Self {
-            routes: self.routes.clone(),
-        }
-    }
-}
-
 /// 回退链条目。
 ///
-/// 树外的冲突路由没有 matchit 路径校验,评估时必须用 [`matches_fallback_path_opt`]
+/// 树外的冲突路由没有 matchit 路径校验,评估时必须用 [`match_fallback_path`]
 /// 对模式做路径约束,否则任意路径的请求都可能命中回退路由并被错误转发。
 pub(crate) struct FallbackEntry<T = ()> {
     /// 该条目的路径模式(matchit 格式化后,如 `/user/{id}`、`/user/{*path}`)。
@@ -39,15 +24,11 @@ fn extract_param_name(segment: &str) -> Option<&str> {
 ///
 /// 参数模式与 catch-all 共用同一段级匹配实现，并统一过滤空路径段。这样
 /// `/a//b` 在两条匹配路径上的语义一致，不会因是否触发回退链而改变命中结果。
-pub(crate) fn matches_fallback_path_opt(
+pub(crate) fn match_fallback_path(
     path: &str,
     pattern: &str,
-    collect_params: bool,
+    collect: bool,
 ) -> Option<Vec<(String, String)>> {
-    match_fallback_path(path, pattern, collect_params)
-}
-
-fn match_fallback_path(path: &str, pattern: &str, collect: bool) -> Option<Vec<(String, String)>> {
     let mut params = collect.then(Vec::new);
     if let Some((prefix, catch_all_name)) = split_catch_all_pattern(pattern) {
         if prefix.is_empty() {
@@ -144,14 +125,13 @@ mod tests {
 
     #[test]
     fn test_param_and_catchall_filter_empty_segments_consistently() {
-        assert!(matches_fallback_path_opt("/a//b", "/a/{id}", false).is_some());
+        assert!(match_fallback_path("/a//b", "/a/{id}", false).is_some());
         assert_eq!(
-            matches_fallback_path_opt("/a//b", "/a/{id}", true),
+            match_fallback_path("/a//b", "/a/{id}", true),
             Some(vec![("id".to_string(), "b".to_string())])
         );
-        assert!(matches_fallback_path_opt("/a//b", "/a/{*path}", false).is_some());
-        let params =
-            matches_fallback_path_opt("/a//b", "/a/{*path}", true).expect("catch-all 应匹配");
+        assert!(match_fallback_path("/a//b", "/a/{*path}", false).is_some());
+        let params = match_fallback_path("/a//b", "/a/{*path}", true).expect("catch-all 应匹配");
         assert_eq!(params.len(), 1);
         assert!(params[0].1.ends_with('b'));
     }
@@ -159,11 +139,11 @@ mod tests {
     #[test]
     fn test_named_catch_all_matches_fallback_path() {
         assert_eq!(
-            matches_fallback_path_opt("/a/b/c", "/a/{*rest}", true),
+            match_fallback_path("/a/b/c", "/a/{*rest}", true),
             Some(vec![("rest".to_string(), "b/c".to_string())])
         );
         assert_eq!(
-            matches_fallback_path_opt("/a", "/a/{*rest}", true),
+            match_fallback_path("/a", "/a/{*rest}", true),
             Some(vec![("rest".to_string(), "".to_string())])
         );
     }
@@ -218,7 +198,7 @@ mod property_tests {
             };
 
             let tree = router.at(&path);
-            let fallback = matches_fallback_path_opt(&path, &pattern, true);
+            let fallback = match_fallback_path(&path, &pattern, true);
             prop_assert_eq!(tree.is_ok(), fallback.is_some(), "模式 [{}] 路径 [{}]", pattern, path);
             if let (Ok(matched), Some(fallback_params)) = (tree, fallback) {
                 let tree_params: Vec<(String, String)> = matched
@@ -265,7 +245,7 @@ mod property_tests {
             prop_assume!(inserted.is_ok());
 
             let tree = router.at(&path);
-            let fallback = matches_fallback_path_opt(&path, &pattern, true);
+            let fallback = match_fallback_path(&path, &pattern, true);
             prop_assert!(tree.is_ok() && fallback.is_some(), "模式 [{}] 路径 [{}]", pattern, path);
             if let (Ok(matched), Some(fallback_params)) = (tree, fallback) {
                 let tree_params: Vec<(String, String)> = matched
