@@ -6,7 +6,7 @@ use tokio::sync::watch;
 
 use super::backend::EurekaPullBackend;
 use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
-use crate::core::{ServiceNamePolicy, ServiceScope, SourceCore};
+use crate::core::{ServiceNamePolicy, ServiceScope, SourceCore, SourceIngest, SourceSpec};
 use crate::{DiscoveryResult, ServiceInstance};
 
 #[cfg(test)]
@@ -51,15 +51,14 @@ impl EurekaDiscoveryClient {
         )?);
         let interval =
             (refresh_interval_secs > 0).then(|| Duration::from_secs(refresh_interval_secs));
-        let core = SourceCore::new_pull(
+        let core = SourceCore::new(SourceSpec {
             id,
-            "Eureka",
-            ServiceScope::All,
-            ServiceNamePolicy::Lowercase,
-            backend,
-            interval,
-        )
-        .await;
+            name: "Eureka",
+            scope: ServiceScope::All,
+            normalizer: ServiceNamePolicy::Lowercase,
+            ingest: SourceIngest::Pull { backend, interval },
+        });
+        core.start().await;
         Ok(Self { core })
     }
 }

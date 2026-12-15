@@ -32,6 +32,30 @@ use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 use hub::WatchHub;
 use store::SnapshotStore;
 
+/// 快照型发现源的数据进入方式。
+pub(crate) enum SourceIngest {
+    /// 控制面主动推送的全量静态实例表。
+    Manual(HashMap<String, Vec<ServiceInstance>>),
+    /// 协议后端定时拉取。
+    Pull {
+        backend: Arc<dyn PullBackend>,
+        interval: Option<Duration>,
+    },
+}
+
+/// 快照型发现源构造规格。
+///
+/// 将标识、作用域、规范化策略与数据入口收敛为参数对象，避免内核构造函数
+/// 继续平铺多个参数；`Single` 作用域在构造时即按规范化策略转为最终比较键，
+/// 防止作用域与大小写策略组合出永不匹配的非法状态。
+pub(crate) struct SourceSpec {
+    pub(crate) id: String,
+    pub(crate) name: &'static str,
+    pub(crate) scope: ServiceScope,
+    pub(crate) normalizer: ServiceNamePolicy,
+    pub(crate) ingest: SourceIngest,
+}
+
 /// 快照型发现源运行时内核。
 ///
 /// # 设计原理（Why）
@@ -53,6 +77,9 @@ pub(crate) struct SourceCore {
     pub(crate) hub: WatchHub,
     pub(crate) lifecycle: Lifecycle,
     backend: Option<Arc<dyn PullBackend>>,
+    interval: Option<Duration>,
+    /// 拉取任务是否已启动，防止重复 `start` 派生多个轮询任务。
+    started: AtomicBool,
     /// 是否已完成过至少一次成功拉取（含合法的空结果）。
     ready: AtomicBool,
     /// 串行化首次就绪拉取与周期拉取，避免同一源并发重复请求。
@@ -60,72 +87,73 @@ pub(crate) struct SourceCore {
 }
 
 impl SourceCore {
-    /// 构造推送型（Static）发现源内核。
-    pub(crate) fn new_manual(
-        id: String,
-        name: &'static str,
-        scope: ServiceScope,
-        normalizer: ServiceNamePolicy,
-        initial: HashMap<String, Vec<ServiceInstance>>,
-    ) -> Arc<Self> {
+    /// 按规格构造发现源内核；拉取型源需随后调用 [`start`](Self::start)。
+    pub(crate) fn new(spec: SourceSpec) -> Arc<Self> {
+        let SourceSpec {
+            id,
+            name,
+            scope,
+            normalizer,
+            ingest,
+        } = spec;
+        let scope = match scope {
+            ServiceScope::Single(service_name) => {
+                ServiceScope::Single(normalizer.normalize(&service_name).into_owned())
+            }
+            ServiceScope::All => ServiceScope::All,
+        };
+        let (store, backend, interval, ready) = match ingest {
+            SourceIngest::Manual(initial) => (SnapshotStore::new(initial), None, None, true),
+            SourceIngest::Pull { backend, interval } => {
+                (SnapshotStore::empty(), Some(backend), interval, false)
+            }
+        };
         Arc::new(Self {
             id,
             name,
             scope,
             normalizer,
-            store: SnapshotStore::new(initial),
+            store,
             hub: WatchHub::new(),
             lifecycle: Lifecycle::new(),
-            backend: None,
-            ready: AtomicBool::new(true),
+            backend,
+            interval,
+            started: AtomicBool::new(false),
+            ready: AtomicBool::new(ready),
             refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
-    /// 构造拉取型发现源内核，执行一次初始拉取并按需启动周期刷新。
+    /// 执行一次初始拉取并按需启动周期刷新。
     ///
     /// 初始拉取失败不会使构造失败：网关应允许单个发现源暂时不可达，首次订阅时
-    /// 会再尝试一次，失败则由 Composite 的首拉重试接管。
-    pub(crate) async fn new_pull(
-        id: String,
-        name: &'static str,
-        scope: ServiceScope,
-        normalizer: ServiceNamePolicy,
-        backend: Arc<dyn PullBackend>,
-        interval: Option<Duration>,
-    ) -> Arc<Self> {
-        let core = Arc::new(Self {
-            id,
-            name,
-            scope,
-            normalizer,
-            store: SnapshotStore::empty(),
-            hub: WatchHub::new(),
-            lifecycle: Lifecycle::new(),
-            backend: Some(backend),
-            ready: AtomicBool::new(false),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        });
-
-        match core.refresh().await {
+    /// 会再尝试一次，失败则由 Composite 的首拉重试接管。手动推送型源无需调用。
+    pub(crate) async fn start(self: &Arc<Self>) {
+        if self.backend.is_none() {
+            return;
+        }
+        if self.started.swap(true, Ordering::AcqRel) {
+            log::debug!("{} 发现源 [id={}] 已启动，忽略重复调用", self.name, self.id);
+            return;
+        }
+        match self.refresh().await {
             Ok(()) => log::info!(
                 "{} 发现源 [id={}] 初始拉取成功，当前服务数: {}",
-                core.name,
-                core.id,
-                core.store.services().len()
+                self.name,
+                self.id,
+                self.store.services().len()
             ),
             Err(error) => log::warn!(
                 "{} 发现源 [id={}] 初始拉取失败，等待周期刷新或首次订阅时重试: {:?}",
-                core.name,
-                core.id,
+                self.name,
+                self.id,
                 error
             ),
         }
 
-        if let Some(interval) = interval.filter(|interval| !interval.is_zero()) {
-            driver::spawn_polling_task(&core, interval);
+        if let Some(interval) = self.interval.filter(|interval| !interval.is_zero()) {
+            driver::spawn_polling_task(self, interval);
         }
-        core
     }
 
     /// 返回发现源 ID。
@@ -346,15 +374,39 @@ mod tests {
     }
 
     async fn build_core(backend: MockPullBackend) -> Arc<SourceCore> {
-        SourceCore::new_pull(
-            "mock".to_string(),
-            "Mock",
-            ServiceScope::All,
-            ServiceNamePolicy::Identity,
-            Arc::new(backend),
-            None,
-        )
-        .await
+        let core = SourceCore::new(SourceSpec {
+            id: "mock".to_string(),
+            name: "Mock",
+            scope: ServiceScope::All,
+            normalizer: ServiceNamePolicy::Identity,
+            ingest: SourceIngest::Pull {
+                backend: Arc::new(backend),
+                interval: None,
+            },
+        });
+        core.start().await;
+        core
+    }
+
+    #[tokio::test]
+    async fn single_scope_is_normalized_at_construction() {
+        let core = SourceCore::new(SourceSpec {
+            id: "single".to_string(),
+            name: "Mock",
+            scope: ServiceScope::Single("MySvc".to_string()),
+            normalizer: ServiceNamePolicy::Lowercase,
+            ingest: SourceIngest::Manual(HashMap::new()),
+        });
+
+        assert_eq!(
+            core.get_services().await.unwrap(),
+            vec!["mysvc".to_string()],
+            "单服务作用域必须以规范化后的键对外暴露"
+        );
+        assert!(
+            core.supports_service("MYSVC"),
+            "大小写不同的服务名应匹配规范化后的作用域"
+        );
     }
 
     #[tokio::test]

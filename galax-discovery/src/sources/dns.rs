@@ -7,7 +7,9 @@ use galax_model::IpVersion;
 use tokio::sync::watch;
 
 use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
-use crate::core::{PullBackend, PullOutcome, ServiceNamePolicy, ServiceScope, SourceCore};
+use crate::core::{
+    PullBackend, PullOutcome, ServiceNamePolicy, ServiceScope, SourceCore, SourceIngest, SourceSpec,
+};
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 
 /// DNS 域名服务发现客户端。
@@ -52,15 +54,14 @@ impl DnsDiscoveryClient {
         });
         let interval =
             (resolve_interval_secs > 0).then(|| Duration::from_secs(resolve_interval_secs));
-        let core = SourceCore::new_pull(
+        let core = SourceCore::new(SourceSpec {
             id,
-            "Dns",
-            ServiceScope::Single(service_name),
-            ServiceNamePolicy::Identity,
-            backend,
-            interval,
-        )
-        .await;
+            name: "Dns",
+            scope: ServiceScope::Single(service_name),
+            normalizer: ServiceNamePolicy::Identity,
+            ingest: SourceIngest::Pull { backend, interval },
+        });
+        core.start().await;
         Self { core }
     }
 

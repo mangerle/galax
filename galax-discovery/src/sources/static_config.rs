@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 
 use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
-use crate::core::{ServiceNamePolicy, ServiceScope, SourceCore};
+use crate::core::{ServiceNamePolicy, ServiceScope, SourceCore, SourceIngest, SourceSpec};
 use crate::{DiscoveryResult, ServiceInstance};
 
 /// 本地静态服务发现客户端。从静态配置中获取实例。
@@ -20,17 +20,17 @@ impl StaticDiscoveryClient {
     /// 以静态配置构造客户端。
     pub fn new(id: String, static_config: HashMap<String, Vec<ServiceInstance>>) -> Self {
         Self {
-            core: SourceCore::new_manual(
+            core: SourceCore::new(SourceSpec {
                 id,
-                "Static",
-                ServiceScope::All,
-                ServiceNamePolicy::Identity,
-                static_config,
-            ),
+                name: "Static",
+                scope: ServiceScope::All,
+                normalizer: ServiceNamePolicy::Identity,
+                ingest: SourceIngest::Manual(static_config),
+            }),
         }
     }
 
-    /// 更新静态配置，并通过 `watch` 通道推送变更至所有活跃订阅者。
+    /// 更新静态配置，并仅向实例实际变化的活跃订阅者推送。
     pub async fn update_config(&self, new_config: HashMap<String, Vec<ServiceInstance>>) {
         self.core.apply_all(new_config);
     }
