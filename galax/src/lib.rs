@@ -1,3 +1,4 @@
+mod console_mode;
 #[cfg(feature = "console")]
 mod console_support;
 mod logging;
@@ -279,79 +280,9 @@ pub fn run() -> Result<()> {
     let mut args: Vec<OsString> = std::env::args_os().collect();
     if args.get(1).and_then(|arg| arg.to_str()) == Some("console") {
         args.remove(1);
-        return run_console_only(args);
+        return console_mode::run_console_only(args);
     }
     run_with_opt(Opt::parse_args())
-}
-
-/// 以独立控制台进程启动（不启动网关数据面代理监听）。
-#[cfg(feature = "console")]
-fn run_console_only(args: Vec<OsString>) -> Result<()> {
-    let opt = Opt::parse_from_args(args);
-    let config_path = opt
-        .conf
-        .clone()
-        .unwrap_or_else(|| "gateway.yaml".to_string());
-    let config = GatewayConfig::load_from_path(&config_path)?;
-    logging::init_logger(&config.log)?;
-    for warning in config.collect_security_warnings() {
-        log::warn!("{}", warning);
-    }
-    if !config.console.enabled {
-        anyhow::bail!("独立控制台模式要求设置 console.enabled=true");
-    }
-    if !config.console.standalone {
-        log::warn!("未设置 console.standalone=true，仍按独立控制台模式启动（不启动数据面监听）");
-    }
-    info!("已加载独立控制台启动配置文件: {}", config_path);
-
-    let system_info = runtime_info::build_system_info(
-        &config,
-        env!("CARGO_PKG_VERSION").to_string(),
-        env!("BUILD_PROFILE").to_string(),
-    );
-    let dynamic_config = config.dynamic_config.clone();
-    let console_config = config.console.clone();
-    let node_token = config.console.token.expose_secret().to_string();
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("创建独立控制台 Tokio 运行时失败")?;
-    runtime.block_on(async move {
-        let config_store = dynamic_config
-            .build()
-            .await
-            .map_err(anyhow::Error::from)
-            .context("构建动态配置仓库失败")?;
-        let shutdown_token = tokio_util::sync::CancellationToken::new();
-        let server = galax_console_server::run_standalone_console(
-            galax_console_server::StandaloneConsoleConfig {
-                config_store,
-                console: console_config,
-                node_token,
-                plugin_catalog: Arc::new(console_support::GatewayPluginCatalog),
-                system_info,
-                shutdown_token: shutdown_token.clone(),
-            },
-        );
-        tokio::pin!(server);
-        info!("Galax 独立控制台服务就绪");
-        tokio::select! {
-            result = &mut server => result.map_err(|error| anyhow::anyhow!("独立控制台运行失败: {error}")),
-            _ = tokio::signal::ctrl_c() => {
-                log::info!("收到退出信号，正在优雅停止独立控制台...");
-                shutdown_token.cancel();
-                server.await.map_err(|error| anyhow::anyhow!("独立控制台停止失败: {error}"))
-            }
-        }
-    })
-}
-
-/// 未启用 console 特性时明确拒绝独立控制台子命令。
-#[cfg(not(feature = "console"))]
-fn run_console_only(_args: Vec<OsString>) -> Result<()> {
-    anyhow::bail!("当前 galax 构建未启用 console 特性，不支持独立控制台模式")
 }
 
 /// 使用指定 Pingora 命令行参数启动网关，供集成测试和嵌入场景复用。
