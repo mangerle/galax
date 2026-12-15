@@ -23,3 +23,7 @@ reqwest = { workspace = true }
 tokio-util = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
+
+[dev-dependencies]
+# 使用暂停时钟确定性验证轮询与退避调度，避免测试依赖真实时间。
+tokio = { workspace = true, features = ["test-util"] }

@@ -330,13 +330,23 @@ mod tests {
     struct MockPullBackend {
         instances: Mutex<Vec<ServiceInstance>>,
         fail_remaining: AtomicUsize,
+        calls: Arc<AtomicUsize>,
     }
 
     impl MockPullBackend {
         fn new(instances: Vec<ServiceInstance>, fail_remaining: usize) -> Self {
+            Self::with_calls(instances, fail_remaining, Arc::new(AtomicUsize::new(0)))
+        }
+
+        fn with_calls(
+            instances: Vec<ServiceInstance>,
+            fail_remaining: usize,
+            calls: Arc<AtomicUsize>,
+        ) -> Self {
             Self {
                 instances: Mutex::new(instances),
                 fail_remaining: AtomicUsize::new(fail_remaining),
+                calls,
             }
         }
     }
@@ -344,6 +354,7 @@ mod tests {
     #[async_trait]
     impl PullBackend for MockPullBackend {
         async fn pull(&self) -> DiscoveryResult<PullOutcome> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
             let failed = self
                 .fail_remaining
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
@@ -423,6 +434,37 @@ mod tests {
         );
         let rx = core.watch_service("svc").await.expect("订阅应成功");
         assert_eq!(rx.borrow().len(), 1, "订阅应返回初始快照");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_driver_refreshes_periodically() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend = MockPullBackend::with_calls(vec![instance("1")], 0, calls.clone());
+        let core = SourceCore::new(SourceSpec {
+            id: "poll".to_string(),
+            name: "Mock",
+            scope: ServiceScope::All,
+            normalizer: ServiceNamePolicy::Identity,
+            ingest: SourceIngest::Pull {
+                backend: Arc::new(backend),
+                interval: Some(Duration::from_millis(100)),
+            },
+        });
+        core.start().await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "start 应执行一次初始拉取");
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            calls.load(Ordering::Relaxed) >= 2,
+            "周期任务应在间隔到达后再次拉取"
+        );
+        core.dispose().await.expect("停机应成功");
     }
 
     #[tokio::test]

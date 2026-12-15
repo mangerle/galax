@@ -114,3 +114,41 @@ fn log_task_result(result: Result<(), JoinError>) {
         Err(error) => log::warn!("服务发现后台任务异常退出: {error}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_waits_for_task_cleanup() {
+        let lifecycle = Lifecycle::new();
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let cleaned_flag = cleaned.clone();
+        let token = lifecycle.token();
+        lifecycle.spawn(async move {
+            token.cancelled().await;
+            tokio::task::yield_now().await;
+            cleaned_flag.store(true, Ordering::Release);
+        });
+
+        lifecycle.shutdown().await;
+        assert!(
+            cleaned.load(Ordering::Acquire),
+            "优雅停机必须等待任务完成在途清理"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_marks_lifecycle_cancelled_and_is_idempotent() {
+        let lifecycle = Lifecycle::new();
+        let token = lifecycle.token();
+        lifecycle.spawn(std::future::pending());
+        lifecycle.abort();
+        lifecycle.abort();
+        assert!(lifecycle.is_cancelled());
+        assert!(token.is_cancelled());
+    }
+}

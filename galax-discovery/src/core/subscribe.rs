@@ -266,9 +266,15 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
     use super::*;
 
-    struct TestBackend;
+    #[derive(Default)]
+    struct TestBackend {
+        unsubscribes: AtomicUsize,
+    }
 
     struct TestEntry {
         tx: watch::Sender<InstanceSnapshot>,
@@ -308,13 +314,15 @@ mod tests {
             _service_name: &str,
             _entry: &Self::Entry,
         ) -> DiscoveryResult<()> {
+            self.unsubscribes.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
     }
 
     #[tokio::test]
     async fn subscribe_source_initializes_and_reuses_entry() {
-        let source = SubscribeSource::new("s1".to_string(), "Test", Arc::new(TestBackend));
+        let source =
+            SubscribeSource::new("s1".to_string(), "Test", Arc::new(TestBackend::default()));
         let rx1 = source.watch_service("svc").await.expect("首次订阅应成功");
         let rx2 = source.watch_service("svc").await.expect("复用订阅应成功");
         assert_eq!(
@@ -329,7 +337,8 @@ mod tests {
 
     #[tokio::test]
     async fn dispose_is_terminal_for_watch_and_query() {
-        let source = SubscribeSource::new("s1".to_string(), "Test", Arc::new(TestBackend));
+        let source =
+            SubscribeSource::new("s1".to_string(), "Test", Arc::new(TestBackend::default()));
         let _rx = source.watch_service("svc").await.expect("首次订阅应成功");
         source.dispose().await.expect("停机应成功");
 
@@ -339,5 +348,21 @@ mod tests {
         );
         assert!(source.get_instances("svc").await.is_err());
         assert!(source.get_services().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn last_receiver_drop_triggers_auto_unsubscribe() {
+        let backend = Arc::new(TestBackend::default());
+        let source = SubscribeSource::new("s1".to_string(), "Test", backend.clone());
+        let rx = source.watch_service("svc").await.expect("首次订阅应成功");
+        drop(rx);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while backend.unsubscribes.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("最后接收端释放后应自动退订");
     }
 }

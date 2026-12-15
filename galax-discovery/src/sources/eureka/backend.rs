@@ -90,7 +90,7 @@ impl PullBackend for EurekaPullBackend {
         })?;
 
         let mut last_hashcode = self.last_hashcode.lock();
-        if hashcode.is_some() && hashcode == *last_hashcode {
+        if should_skip_hashcode(&hashcode, &last_hashcode) {
             return Ok(PullOutcome::Unchanged);
         }
         *last_hashcode = hashcode;
@@ -98,9 +98,28 @@ impl PullBackend for EurekaPullBackend {
     }
 }
 
+/// 协议层 hashcode 未变化时跳过快照重建；无 hashcode 时必须按全量处理。
+fn should_skip_hashcode(hashcode: &Option<String>, last_hashcode: &Option<String>) -> bool {
+    hashcode.is_some() && hashcode == last_hashcode
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashcode_short_circuit_requires_some_and_equal_value() {
+        assert!(should_skip_hashcode(
+            &Some("UP_1".to_string()),
+            &Some("UP_1".to_string())
+        ));
+        assert!(!should_skip_hashcode(
+            &Some("UP_2".to_string()),
+            &Some("UP_1".to_string())
+        ));
+        assert!(!should_skip_hashcode(&None, &None));
+        assert!(!should_skip_hashcode(&Some("UP_1".to_string()), &None));
+    }
 
     #[test]
     fn shared_client_reuses_same_instance() {

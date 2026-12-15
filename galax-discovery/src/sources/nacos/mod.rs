@@ -138,7 +138,6 @@ impl DiscoveryClient for NacosDiscoveryClient {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
