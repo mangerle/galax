@@ -222,17 +222,11 @@ impl LoadBalancerRegistry {
             Err(e) => {
                 // 构建失败(首次拉取/订阅失败,无实例变更推送通道):移除 cell,
                 // 下次请求重新走懒加载直到成功,修复「失败后永久 503」问题。
-                // 移除前校验 Arc 指针身份:构建期间其他请求可能已重建出新 cell
-                // (如驱逐后并发懒加载),无条件 remove 会误删新 cell、使并发
-                // 构建成果丢失并退化回重复失败。
-                let is_current = self
-                    .cells
-                    .get(service_name)
-                    .map(|entry| Arc::ptr_eq(entry.value(), &cell))
-                    .unwrap_or(false);
-                if is_current {
-                    self.cells.remove(service_name);
-                }
+                // 通过 remove_if 在同一分片锁内完成指针身份校验与删除:
+                // 构建期间其他请求可能已移除旧 cell 并重建出新 cell,分离的
+                // 先查后删会在并发下误删新 cell、使并发构建成果丢失。
+                self.cells
+                    .remove_if(service_name, |_, value| Arc::ptr_eq(value, &cell));
                 Err(e.clone())
             }
         }
