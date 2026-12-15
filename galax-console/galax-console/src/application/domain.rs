@@ -20,7 +20,7 @@ impl DomainApplication {
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<DomainConfig>> {
-        Ok(load_config_snapshot(&self.store).domains.clone())
+        Ok(load_config_snapshot(self.store.as_ref()).domains.clone())
     }
 
     /// 严格新建域名配置（重复域名返回 409，引用不存在证书返回 400）。

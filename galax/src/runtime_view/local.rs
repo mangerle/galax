@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use galax_config::ConfigRuntime;
+use galax_config::ConfigView;
 use galax_core::Gateway;
 use galax_discovery::DiscoveryClient;
-use galax_model::{DynamicConfig, RuntimeConfig, UpstreamProtocol};
+use galax_model::{RuntimeConfig, UpstreamProtocol};
 
 use galax_common::{
     McpRuntimeStatus, ServiceInstanceSummary, ServiceNameItem, ServiceSummary, SystemInfo,
@@ -30,7 +30,7 @@ type MetricsSnapshot = (Instant, SystemMetrics);
 /// 本地运行时只读视图。
 pub struct LocalRuntimeView {
     runtime: Arc<Gateway>,
-    config_store: Arc<dyn ConfigRuntime>,
+    config_store: Arc<dyn ConfigView>,
     system_info: Arc<SystemInfo>,
     metrics_cache: Mutex<Option<MetricsSnapshot>>,
     service_cache: Arc<Mutex<Option<ServiceListSnapshot>>>,
@@ -40,7 +40,7 @@ impl LocalRuntimeView {
     /// 构造本地运行时视图；进程级指标采集器会在此惰性注册一次。
     pub fn new(
         runtime: Arc<Gateway>,
-        config_store: Arc<dyn ConfigRuntime>,
+        config_store: Arc<dyn ConfigView>,
         system_info: Arc<SystemInfo>,
     ) -> Self {
         register_process_collector();
@@ -51,10 +51,6 @@ impl LocalRuntimeView {
             metrics_cache: Mutex::new(None),
             service_cache: Arc::new(Mutex::new(None)),
         }
-    }
-
-    async fn load_config(&self) -> anyhow::Result<Arc<DynamicConfig>> {
-        Ok(self.config_store.snapshot())
     }
 }
 
@@ -128,7 +124,7 @@ impl LocalRuntimeView {
             services_list.sort_by(|left, right| left.0.cmp(&right.0));
 
             let active_balancers = self.runtime.active_balancers();
-            let dynamic_config = self.load_config().await?;
+            let dynamic_config = self.config_store.snapshot();
             let query_results = query_instances(discovery_client, services_list).await;
 
             let mut services = Vec::with_capacity(query_results.len());

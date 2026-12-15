@@ -243,21 +243,14 @@ pub trait ConfigBackend: Send + Sync {
     async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<VersionedConfig>;
 }
 
-/// 面向控制面/控制台的权威配置仓库运行期视图。
+/// 配置仓库只读视图。
 ///
-/// 由 `CachedConfigStore` 装饰器实现：包装任意 [`ConfigBackend`] 持久化后端，
-/// 维护权威共享快照、本地修订号、Prometheus 指标与细粒度 [`ConfigNotification`] 订阅。
-#[async_trait]
-pub trait ConfigRuntime: Send + Sync {
-    /// 读取当前权威配置值（内部克隆共享快照）。
-    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig>;
-
-    /// 原子修改并立即提交权威快照、广播细粒度通知。
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()>;
-
-    /// 订阅细粒度配置变更通知流（含差异掩码与发现源增量）。
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>>;
-
+/// # 设计原理（Why）
+/// 数据面运行态、可观测性与控制台只读列表仅需消费共享快照、修订号与指标，
+/// 不应被迫依赖写入能力。将只读能力独立为 [`ConfigView`]，读写能力统一的
+/// [`ConfigRuntime`] 以本特型为父特型，消费方按最小权限选择 `Arc<dyn ConfigView>`
+/// 或 `Arc<dyn ConfigRuntime>`，同时杜绝为读取而深拷贝整份配置。
+pub trait ConfigView: Send + Sync {
     /// 返回当前权威共享快照（零拷贝）。
     fn snapshot(&self) -> Arc<DynamicConfig>;
 
@@ -266,6 +259,20 @@ pub trait ConfigRuntime: Send + Sync {
 
     /// 返回当前配置仓库实例的 Prometheus 指标快照。
     fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily>;
+}
+
+/// 面向控制面/控制台的权威配置仓库运行期接口（只读视图 + 写入与生命周期能力）。
+///
+/// 由 `CachedConfigStore` 装饰器实现：包装任意 [`ConfigBackend`] 持久化后端，
+/// 维护权威共享快照、本地修订号、Prometheus 指标与细粒度 [`ConfigNotification`] 订阅。
+/// 只读消费方应优先依赖 [`ConfigView`]，避免获得不必要的写入权限。
+#[async_trait]
+pub trait ConfigRuntime: ConfigView {
+    /// 原子修改并立即提交权威快照、广播细粒度通知。
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()>;
+
+    /// 订阅细粒度配置变更通知流（含差异掩码与发现源增量）。
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>>;
 
     /// 停止监听任务并通知底层后端释放后台资源。
     fn shutdown(&self);

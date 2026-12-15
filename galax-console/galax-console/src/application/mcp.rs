@@ -31,7 +31,7 @@ impl McpApplication {
         &self,
         selector: &NodeSelector,
     ) -> anyhow::Result<Vec<McpServiceSummary>> {
-        let config = load_config_snapshot(&self.store);
+        let config = load_config_snapshot(self.store.as_ref());
         let runtime_services: HashMap<String, McpRuntimeStatus> = self
             .runtime_client
             .mcp_runtime_statuses(selector)

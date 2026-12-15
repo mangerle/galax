@@ -17,7 +17,9 @@ impl PluginApplication {
     }
 
     pub(crate) async fn list_global(&self) -> anyhow::Result<Vec<PluginDefinition>> {
-        Ok(load_config_snapshot(&self.store).global_plugins.clone())
+        Ok(load_config_snapshot(self.store.as_ref())
+            .global_plugins
+            .clone())
     }
 
     /// 启用或禁用单个全局插件配置。

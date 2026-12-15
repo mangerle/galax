@@ -28,7 +28,7 @@ pub use store::NacosConfigStore;
 pub use store::{
     CachedConfigStore, ChangeEmitter, ChangeMask, ChangeSubscription, ConfigBackend, ConfigChange,
     ConfigChangeSource, ConfigModify, ConfigNotification, ConfigRevision, ConfigRuntime,
-    ConfigStoreHandle, ConfigStoreResult, DiscoveryDiff, PollPolicy, PollingSource,
+    ConfigStoreHandle, ConfigStoreResult, ConfigView, DiscoveryDiff, PollPolicy, PollingSource,
     RevisionedBackend, StoreError, VersionedConfig, diff_configs, map_validation_error,
     validate_dynamic_config,
 };

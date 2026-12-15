@@ -17,11 +17,11 @@ impl RouteApplication {
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<RouteDefinition>> {
-        Ok(load_config_snapshot(&self.store).routes.clone())
+        Ok(load_config_snapshot(self.store.as_ref()).routes.clone())
     }
 
     pub(crate) async fn get(&self, route_id: &str) -> ConfigStoreResult<RouteDefinition> {
-        let config = load_config_snapshot(&self.store);
+        let config = load_config_snapshot(self.store.as_ref());
         config
             .routes
             .iter()

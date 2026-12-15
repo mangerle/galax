@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Gateway;
 use galax_config::{
-    ChangeMask, ConfigNotification, ConfigRuntime, ConfigStoreHandle, DiscoveryDiff,
+    ChangeMask, ConfigNotification, ConfigRuntime, ConfigStoreHandle, ConfigView, DiscoveryDiff,
     DynamicConfigSpec,
 };
 use galax_model::DiscoveryConfig;
@@ -96,10 +96,7 @@ pub(crate) async fn init_config_store(
         store.subscribe().await.map_err(anyhow::Error::from)
     })
     .await?;
-    let initial = cancellable_startup(shutdown, "加载初始配置", async {
-        store.load_config().await.map_err(anyhow::Error::from)
-    })
-    .await?;
+    let initial = store.snapshot();
 
     log::info!(
         "初始动态配置已就绪 [routes={}, global_plugins={}, services={}]",
@@ -189,28 +186,17 @@ async fn apply_notification(
     true
 }
 
-/// 订阅落后时重新加载权威快照并执行全量恢复。
+/// 订阅落后时消费权威共享快照并执行全量恢复。
+///
+/// 直接复用 [`ConfigView::snapshot`] 的零拷贝共享句柄，避免深拷贝整份配置。
 async fn recover_from_lag(
     runtime: &Gateway,
-    store: &dyn ConfigRuntime,
+    store: &dyn ConfigView,
     skipped: u64,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
     log::warn!("配置事件落后 {} 批，尝试全量恢复", skipped);
-    let config = match cancellable_control(shutdown, store.load_config()).await {
-        Some(Ok(config)) => config,
-        Some(Err(error)) => {
-            log::error!(
-                "订阅落后恢复时加载配置失败，保留旧配置继续提供服务: {:?}",
-                error
-            );
-            return true;
-        }
-        None => {
-            log::info!("订阅落后恢复期间收到优雅停机信号，终止恢复");
-            return false;
-        }
-    };
+    let config = store.snapshot();
     let applied = cancellable_control(
         shutdown,
         runtime.apply_dynamic(config.runtime_snapshot(), store.current_local_revision()),
@@ -230,23 +216,15 @@ async fn recover_from_lag(
 }
 
 /// 对失败后留下的脏维度执行低频重试。
+///
+/// 直接复用 [`ConfigView::snapshot`] 的零拷贝共享句柄，避免深拷贝整份配置。
 async fn retry_pending_changes(
     runtime: &Gateway,
-    store: &dyn ConfigRuntime,
+    store: &dyn ConfigView,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
     log::warn!("检测到配置重建脏维度，开始定时对账重试");
-    let config = match cancellable_control(shutdown, store.load_config()).await {
-        Some(Ok(config)) => config,
-        Some(Err(error)) => {
-            log::warn!("配置重建重试读取权威快照失败，保留旧状态: {:?}", error);
-            return true;
-        }
-        None => {
-            log::info!("配置重建重试等待期间收到优雅停机信号，终止重试");
-            return false;
-        }
-    };
+    let config = store.snapshot();
     let applied = cancellable_control(
         shutdown,
         runtime.apply_config_events(

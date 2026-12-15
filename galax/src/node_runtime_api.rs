@@ -136,7 +136,7 @@ fn json_error_response(status: u16, message: &str) -> Response<Vec<u8>> {
 mod tests {
     use super::*;
     use galax_common::PortInfo;
-    use galax_config::{CachedConfigStore, ConfigRuntime, FileConfigStore};
+    use galax_config::{CachedConfigStore, ConfigView, FileConfigStore};
     use galax_core::Gateway;
     use galax_lb::LoadBalancerRegistry;
     use galax_model::{RuntimeConfig, TimeoutConfig};
@@ -184,7 +184,7 @@ mod tests {
         std::fs::write(&path, "{}\n").expect("测试配置应写入成功");
         let backend = Arc::new(FileConfigStore::new(&path).expect("文件配置源应创建成功"));
         let source = backend.change_source();
-        let store: Arc<dyn ConfigRuntime> = CachedConfigStore::new(backend, Arc::new(source))
+        let store: Arc<dyn ConfigView> = CachedConfigStore::new(backend, Arc::new(source))
             .await
             .expect("缓存配置源应创建成功");
         let config_store = ConfigStoreHandle::default();

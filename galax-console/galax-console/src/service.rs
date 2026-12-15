@@ -7,7 +7,7 @@ use crate::application::{
 };
 use crate::runtime::NodeRuntimeClient;
 use galax_common::SystemInfo;
-use galax_config::ConfigRuntime;
+use galax_config::{ConfigRuntime, ConfigView};
 use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
 use tokio::sync::Semaphore;
 
@@ -19,7 +19,8 @@ pub use server::{StandaloneConsoleConfig, run_standalone_console};
 
 /// 控制台全局状态
 pub struct AppState {
-    pub config_store: Arc<dyn ConfigRuntime>,
+    /// 只读配置视图，供处理器与列表查询消费共享快照
+    pub config_view: Arc<dyn ConfigView>,
     pub(crate) user_store: Arc<dyn UserStore>,
     pub(crate) login_limit_store: Arc<dyn LoginLimitStore>,
     pub(crate) audit_store: Arc<dyn AuditLogStore>,
@@ -65,6 +66,7 @@ pub(crate) struct AppStateInit {
 impl AppState {
     /// 启动期一次性初始化全局状态与全部应用服务实例，避免每个 HTTP 请求重复 clone Arc 构造句柄。
     pub(crate) fn new(init: AppStateInit) -> Self {
+        let config_view: Arc<dyn ConfigView> = init.config_store.clone();
         let service_app =
             ServiceApplication::new(init.runtime_client.clone(), init.config_store.clone());
         let discovery_app =
@@ -80,7 +82,7 @@ impl AppState {
         let node_store: Arc<dyn NodeRegistryStore> = init.admin_store.clone();
         let user_app = UserApplication::new(user_store.clone());
         Self {
-            config_store: init.config_store,
+            config_view,
             user_store,
             login_limit_store,
             audit_store,
@@ -106,7 +108,7 @@ impl AppState {
 
     /// 读取配置仓库装饰器维护的权威共享快照（零拷贝）。
     pub(crate) fn load_config_cached(&self) -> Arc<galax_model::DynamicConfig> {
-        crate::application::load_config_snapshot(&self.config_store)
+        self.config_view.snapshot()
     }
 
     pub(crate) fn runtime_client(&self) -> &Arc<NodeRuntimeClient> {

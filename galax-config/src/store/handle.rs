@@ -2,18 +2,18 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-use super::{ConfigRuntime, StoreError};
+use super::{ConfigView, StoreError};
 
-/// 运行期配置仓库共享句柄。
+/// 运行期配置仓库只读视图共享句柄。
 ///
 /// # 设计原理（Why）
-/// 配置仓库在控制面启动阶段才构造完成，而控制台和可观测性服务需要在服务启动时等待它。
+/// 配置仓库在控制面启动阶段才构造完成，而节点运行态与可观测性服务需要在服务启动时等待它。
 /// `watch` 通道保存唯一最新值并提供无丢失的变更唤醒，避免 `Notify` 在检查与等待之间
-/// 发生唤醒丢失。控制面、控制台和管理端点只共享此句柄，不再为了读取配置仓库而依赖
-/// 具体数据面运行时实现。
+/// 发生唤醒丢失。本句柄对外只暴露 [`ConfigView`]，确保只读消费方无法获得写能力；
+/// 控制面自身的写入仍持有完整的 `ConfigRuntime`。
 #[derive(Clone)]
 pub struct ConfigStoreHandle {
-    tx: watch::Sender<Option<Arc<dyn ConfigRuntime>>>,
+    tx: watch::Sender<Option<Arc<dyn ConfigView>>>,
 }
 
 impl Default for ConfigStoreHandle {
@@ -24,11 +24,11 @@ impl Default for ConfigStoreHandle {
 }
 
 impl ConfigStoreHandle {
-    /// 发布唯一的配置仓库实例。
+    /// 发布唯一的配置仓库只读视图。
     ///
     /// # Errors
-    /// 已发布过配置仓库实例时返回冲突错误，防止多个控制面循环误覆盖共享句柄。
-    pub fn install(&self, store: Arc<dyn ConfigRuntime>) -> Result<(), StoreError> {
+    /// 已发布过配置仓库视图时返回冲突错误，防止多个控制面循环误覆盖共享句柄。
+    pub fn install(&self, store: Arc<dyn ConfigView>) -> Result<(), StoreError> {
         let installed = self.tx.send_if_modified(|slot| {
             if slot.is_some() {
                 false
@@ -46,15 +46,15 @@ impl ConfigStoreHandle {
         }
     }
 
-    /// 返回当前已发布的配置仓库。
-    pub fn current(&self) -> Option<Arc<dyn ConfigRuntime>> {
+    /// 返回当前已发布的配置仓库只读视图。
+    pub fn current(&self) -> Option<Arc<dyn ConfigView>> {
         self.tx.borrow().clone()
     }
 
-    /// 等待控制面发布配置仓库。
+    /// 等待控制面发布配置仓库只读视图。
     ///
     /// 调用方应使用 `tokio::select!` 同时监听停机令牌，避免配置初始化失败后永久等待。
-    pub async fn wait(&self) -> Arc<dyn ConfigRuntime> {
+    pub async fn wait(&self) -> Arc<dyn ConfigView> {
         let mut rx = self.tx.subscribe();
         loop {
             if let Some(store) = rx.borrow().clone() {
@@ -75,7 +75,9 @@ mod tests {
 
     use super::*;
     use crate::store::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
-    use crate::store::{CachedConfigStore, ConfigBackend, ConfigStoreResult, VersionedConfig};
+    use crate::store::{
+        CachedConfigStore, ConfigBackend, ConfigStoreResult, ConfigView, VersionedConfig,
+    };
     use galax_model::DynamicConfig;
     use tokio_util::sync::CancellationToken;
 
@@ -115,7 +117,7 @@ mod tests {
         let waiter = handle.clone();
         let waiting = tokio::spawn(async move { waiter.wait().await });
 
-        let store: Arc<dyn ConfigRuntime> =
+        let store: Arc<dyn ConfigView> =
             CachedConfigStore::new(Arc::new(TestConfigStore), Arc::new(TestChangeSource))
                 .await
                 .expect("构造测试运行时配置仓库应成功");
@@ -123,7 +125,7 @@ mod tests {
         let published = waiting.await.expect("等待任务不应 panic");
         assert!(Arc::ptr_eq(&store, &published));
 
-        let duplicate: Arc<dyn ConfigRuntime> =
+        let duplicate: Arc<dyn ConfigView> =
             CachedConfigStore::new(Arc::new(TestConfigStore), Arc::new(TestChangeSource))
                 .await
                 .expect("构造重复测试配置仓库应成功");

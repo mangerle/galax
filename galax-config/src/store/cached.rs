@@ -17,7 +17,7 @@ use galax_model::DynamicConfig;
 use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 use super::contracts::{
     ConfigBackend, ConfigChange, ConfigModify, ConfigNotification, ConfigRevision, ConfigRuntime,
-    ConfigStoreResult, RetryBackoff, StoreError, diff_configs,
+    ConfigStoreResult, ConfigView, RetryBackoff, StoreError, diff_configs,
 };
 
 /// 单个配置仓库装饰器的指标集合。
@@ -91,7 +91,7 @@ impl ConfigStoreMetrics {
 ///
 /// # 权衡
 /// `Invalidated` 外部变更会多一次后端读取，配置变更属低频冷路径，以少量 I/O 换取
-/// 后端实现简洁与强一致性；敏感热路径应优先使用 [`snapshot`](ConfigRuntime::snapshot)
+/// 后端实现简洁与强一致性；敏感热路径应优先使用 [`ConfigView::snapshot`]
 /// 的零深拷贝共享句柄。
 pub struct CachedConfigStore {
     backend: Arc<dyn ConfigBackend>,
@@ -310,20 +310,7 @@ impl Drop for CachedConfigStore {
     }
 }
 
-#[async_trait::async_trait]
-impl ConfigRuntime for CachedConfigStore {
-    async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
-        Ok((*self.snapshot.load_full()).clone())
-    }
-
-    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()> {
-        self.commit_modify(modify).await.map(|_| ())
-    }
-
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
-        Ok(self.event_tx.subscribe())
-    }
-
+impl ConfigView for CachedConfigStore {
     fn snapshot(&self) -> Arc<DynamicConfig> {
         self.snapshot.load_full()
     }
@@ -334,6 +321,17 @@ impl ConfigRuntime for CachedConfigStore {
 
     fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily> {
         self.metrics.registry.gather()
+    }
+}
+
+#[async_trait::async_trait]
+impl ConfigRuntime for CachedConfigStore {
+    async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<()> {
+        self.commit_modify(modify).await.map(|_| ())
+    }
+
+    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {
+        Ok(self.event_tx.subscribe())
     }
 
     fn shutdown(&self) {

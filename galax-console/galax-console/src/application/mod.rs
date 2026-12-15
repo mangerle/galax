@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
+use galax_config::{ConfigRuntime, ConfigStoreResult, ConfigView, StoreError};
 use galax_model::DynamicConfig;
 
 mod discovery;
@@ -29,9 +29,9 @@ pub(crate) use user::UserApplication;
 
 /// 读取配置仓库维护的权威共享快照（零拷贝）。
 ///
-/// [`ConfigRuntime`] 的权威快照与写入提交同源，控制台读路径统一消费该快照。
-pub(crate) fn load_config_snapshot(store: &Arc<dyn ConfigRuntime>) -> Arc<DynamicConfig> {
-    store.snapshot()
+/// 参数仅要求只读 [`ConfigView`]，控制台读路径无需感知写入与生命周期能力。
+pub(crate) fn load_config_snapshot(view: &dyn ConfigView) -> Arc<DynamicConfig> {
+    view.snapshot()
 }
 
 /// 针对 `DynamicConfig` 内某个 `Vec<T>` 集合的通用原子 CRUD 辅助句柄。

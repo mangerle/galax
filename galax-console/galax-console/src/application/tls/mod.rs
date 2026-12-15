@@ -37,7 +37,7 @@ impl CertificateApplication {
 
     /// 仅返回已配置证书的 ID 列表（不含 PEM 与私钥），供普通用户在域名管理中安全绑定证书。
     pub(crate) async fn list_names(&self) -> anyhow::Result<Vec<String>> {
-        let config = load_config_snapshot(&self.store);
+        let config = load_config_snapshot(self.store.as_ref());
         let mut names: Vec<String> = config
             .certificates
             .iter()
@@ -48,7 +48,7 @@ impl CertificateApplication {
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<CertificateSummary>> {
-        let config = load_config_snapshot(&self.store);
+        let config = load_config_snapshot(self.store.as_ref());
         let mut domain_map: HashMap<&str, Vec<String>> =
             HashMap::with_capacity(config.certificates.len());
         for domain in &config.domains {
@@ -128,7 +128,7 @@ impl CertificateApplication {
         // 若提交时私钥留空，记录预校验阶段依赖的旧私钥，并在原子提交时核验未被并发修改，
         // 消除先读快照再写配置之间的 TOCTOU 竞态。
         let expected_existing_key = if cert.key.trim().is_empty() {
-            let snapshot = load_config_snapshot(&self.store);
+            let snapshot = load_config_snapshot(self.store.as_ref());
             let existing_key =
                 resolve_private_key(&snapshot.certificates, certificate_id, &cert.key)?;
             cert.key = existing_key.clone();

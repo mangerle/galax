@@ -47,7 +47,7 @@ impl DiscoveryApplication {
         &self,
         selector: &NodeSelector,
     ) -> anyhow::Result<Vec<DiscoverySourceSummary>> {
-        let config = load_config_snapshot(&self.store);
+        let config = load_config_snapshot(self.store.as_ref());
         let active_ids: HashSet<String> =
             self.runtime_client.discovery_active_ids(selector).await?;
         Ok(config
