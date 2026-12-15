@@ -158,7 +158,6 @@ mod tests {
                 enabled: true,
                 port: 9000,
             },
-            console_port: 9001,
             pingora_threads: Some(2),
             connect_timeout_secs: None,
             read_timeout_secs: None,

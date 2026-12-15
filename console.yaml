@@ -1,0 +1,40 @@
+# Galax 独立管理端示例配置（`galax-console -c console.yaml`）。
+# 管理端进程不启动 Pingora 数据面，只负责配置 CRUD、账号权限、审计与节点注册。
+
+# 必须指向与数据面网关相同的动态配置中心
+dynamic_config:
+  type: "File"
+  path: "./gateway-dynamic.yaml"
+  # type: "Mysql"
+  # url: "mysql://root:123456@127.0.0.1:3306/galax"
+  # poll:
+  #   interval_ms: 1000
+  #   jitter_ms: 200
+  # type: "Nacos"
+  # server_addr: "127.0.0.1:8848"
+  # data_id: "gateway-dynamic.yaml"
+  # type: "Etcd"
+  # endpoints: ["http://127.0.0.1:2379"]
+  # key: "/galax/dynamic-config"
+
+log:
+  level: "info"
+  format: full
+  console:
+    enabled: true
+    target: stdout
+  file:
+    enabled: false
+
+console:
+  port: 9001
+  # JWT 签名密钥（必填）：base64 编码，解码后须 ≥32 字节；请使用 `openssl rand -base64 32` 生成
+  jwt_secret: "change_me_base64_jwt_secret_with_at_least_32_bytes"
+  # 管理端独立 MySQL 数据库（与 dynamic_config 配置中心数据库完全分离）
+  database:
+    url: "mysql://galax_console:change_me@127.0.0.1:3306/galax_console"
+  # 节点内部接口与心跳共享令牌（必填；须与网关 console.token 保持一致）
+  token: "change_me_shared_node_token"
+  # 可选：控制台 TLS 证书/私钥路径，成对配置后以 HTTPS 监听
+  # tls_cert: "/etc/galax/console.crt"
+  # tls_key: "/etc/galax/console.key"

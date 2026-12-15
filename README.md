@@ -83,7 +83,7 @@ tar -xzf "galax-${TAG}-linux-${ARCH}.tar.gz"
 cd "galax-${TAG}-linux-${ARCH}"
 
 ./galax -c ./gateway.yaml
-./galax-console -c ./gateway.yaml
+./galax-console -c ./console.yaml
 ```
 
 ### 方式二：从源码编译运行
@@ -102,7 +102,7 @@ cd ../..
 cargo run --package galax -- -c ./gateway.yaml
 
 # 3. 编译并启动独立管理端二进制（不依赖 Pingora 数据面）
-cargo run --package galax-console -- -c ./gateway.yaml
+cargo run --package galax-console -- -c ./console.yaml
 ```
 
 启动后默认监听端口：
@@ -133,25 +133,42 @@ observability:
   enabled: true
   port: 9000
 
+# 节点向独立管理端注册心跳（可选；管理端配置见 console.yaml）
+console: {}
+# console:
+#   url: "http://127.0.0.1:9001"
+#   token: "<SHARED_NODE_TOKEN>"
+
+# 动态配置源：支持 File / Mysql / Nacos / Etcd
+dynamic_config:
+  type: "File"
+  path: "./gateway-dynamic.yaml"
+```
+
+### 独立管理端配置 `console.yaml`
+
+```yaml
+dynamic_config:
+  type: "File"
+  path: "./gateway-dynamic.yaml"
+
+log:
+  level: "info"
+  format: full
+  console:
+    enabled: true
+  file:
+    enabled: false
+
 console:
-  enabled: true
   port: 9001
   # 生产环境请通过 `openssl rand -base64 32` 生成独立随机密钥
   jwt_secret: "<BASE64_32BYTE_SECRET>"
   # 管理端独立数据库（与 dynamic_config 配置中心库完全分离，建议独立 schema/账号）
   database:
     url: "mysql://galax_console:<PASSWORD>@127.0.0.1:3306/galax_console"
-
-# 动态配置源：支持 File / Mysql / Nacos / Etcd
-dynamic_config:
-  type: "File"
-  path: "./gateway-dynamic.yaml"
-
-# 独立控制台部署时数据面节点配置注册地址与共享令牌
-# console:
-#   enabled: false
-#   url: "http://127.0.0.1:9001"
-#   token: "<SHARED_NODE_TOKEN>"
+  # 节点内部接口与心跳共享令牌（须与网关 console.token 一致）
+  token: "<SHARED_NODE_TOKEN>"
 ```
 
 ### 动态业务配置 `gateway-dynamic.yaml`

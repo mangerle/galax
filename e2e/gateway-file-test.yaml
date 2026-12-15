@@ -31,8 +31,6 @@ observability:
   enabled: true
   port: 9100
 
-console:
-  enabled: false
 
 dynamic_config:
   type: "File"

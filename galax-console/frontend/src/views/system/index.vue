@@ -55,9 +55,6 @@
           <a-tag v-if="info?.observability?.enabled" color="green">{{ info.observability.port }}</a-tag>
           <a-tag v-else color="default">未启用</a-tag>
         </a-descriptions-item>
-        <a-descriptions-item label="控制台端口">
-          <a-tag color="blue">{{ info?.consolePort ?? '-' }}</a-tag>
-        </a-descriptions-item>
       </a-descriptions>
 
       <a-descriptions title="配置概览" bordered :column="2" style="margin-top: 24px">

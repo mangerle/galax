@@ -19,15 +19,28 @@ fn cfg_with_port(port: u16) -> GatewayConfig {
         timeout: TimeoutConfig::default(),
         log: LogConfig::default(),
         observability: ObservabilityConfig::default(),
-        console: AdminConsoleConfig {
+        console: NodeRegistrationConfig::default(),
+    }
+}
+
+fn console_server_cfg() -> ConsoleServerConfig {
+    ConsoleServerConfig {
+        dynamic_config: DynamicConfigSpec::File {
+            path: "x.yaml".to_string(),
+        },
+        log: LogConfig::default(),
+        console: ConsoleAdminConfig {
+            port: 39001,
             jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_string()
                 .into(),
+            tls_cert: None,
+            tls_key: None,
             database: Some(AdminDatabaseConfig {
                 url: "mysql://console:pass@127.0.0.1:3306/galax_console".to_string(),
                 tls_sni_servername: None,
             }),
-            ..Default::default()
+            token: "shared-node-token".to_string().into(),
         },
     }
 }
@@ -265,46 +278,42 @@ fn test_access_log_query_defaults_to_redacted() {
 }
 
 #[test]
-fn test_validate_rejects_console_zero_port() {
-    let mut cfg = cfg_with_port(8000);
-    cfg.console.enabled = true;
+fn test_console_validate_rejects_zero_port() {
+    let mut cfg = console_server_cfg();
     cfg.console.port = 0;
     let err = cfg.validate().expect_err("console.port=0 应校验失败");
     assert!(
-        format!("{:?}", err).contains("console.port"),
-        "错误信息应提示 console.port,实际:{}",
-        err
+        format!("{err:?}").contains("console.port"),
+        "错误信息应提示 console.port,实际:{err:?}"
     );
 }
 
 #[test]
-fn test_validate_rejects_console_http_port_conflict() {
-    let mut cfg = cfg_with_port(8000);
-    cfg.console.enabled = true;
+fn test_console_config_is_independent_from_gateway_listener() {
+    let mut cfg = console_server_cfg();
     cfg.console.port = 8000;
-    let err = cfg
-        .validate()
-        .expect_err("console.port 与 http.port 冲突应校验失败");
     assert!(
-        format!("{:?}", err).contains("console.port"),
-        "错误信息应提示 console.port,实际:{}",
-        err
+        cfg.validate().is_ok(),
+        "管理端配置不再校验数据面监听端口冲突"
     );
+
+    let mut gateway = cfg_with_port(8000);
+    gateway.console.url = Some("http://127.0.0.1:9001".to_string());
+    gateway.console.token = "node-token".to_string().into();
+    gateway.observability.enabled = true;
+    gateway.observability.port = 9000;
+    assert!(gateway.validate().is_ok(), "网关只校验节点注册配置");
 }
 
 #[test]
-fn test_validate_accepts_console_distinct_port() {
-    let mut cfg = cfg_with_port(8000);
-    cfg.console.enabled = true;
-    cfg.console.port = 39001;
-    assert!(cfg.validate().is_ok(), "console 独立端口应通过校验");
+fn test_console_validate_accepts_valid_server_config() {
+    let cfg = console_server_cfg();
+    assert!(cfg.validate().is_ok(), "合法独立管理端配置应通过校验");
 }
 
 #[test]
-fn test_validate_rejects_empty_jwt_secret_when_enabled() {
-    let mut cfg = cfg_with_port(8000);
-    cfg.console.enabled = true;
-    cfg.console.port = 39002;
+fn test_console_validate_rejects_empty_jwt_secret() {
+    let mut cfg = console_server_cfg();
     cfg.console.jwt_secret = String::new().into();
     let err = cfg.validate().expect_err("空 jwt_secret 应校验失败");
     assert!(
@@ -314,10 +323,8 @@ fn test_validate_rejects_empty_jwt_secret_when_enabled() {
 }
 
 #[test]
-fn test_validate_rejects_invalid_base64_jwt_secret() {
-    let mut cfg = cfg_with_port(8000);
-    cfg.console.enabled = true;
-    cfg.console.port = 39003;
+fn test_console_validate_rejects_invalid_base64_jwt_secret() {
+    let mut cfg = console_server_cfg();
     cfg.console.jwt_secret = "not valid base64 !!!".to_string().into();
     let err = cfg
         .validate()
@@ -329,10 +336,8 @@ fn test_validate_rejects_invalid_base64_jwt_secret() {
 }
 
 #[test]
-fn test_validate_rejects_short_jwt_secret() {
-    let mut cfg = cfg_with_port(8000);
-    cfg.console.enabled = true;
-    cfg.console.port = 39004;
+fn test_console_validate_rejects_short_jwt_secret() {
+    let mut cfg = console_server_cfg();
     cfg.console.jwt_secret = "0123456789ab".to_string().into();
     let err = cfg
         .validate()
@@ -344,35 +349,30 @@ fn test_validate_rejects_short_jwt_secret() {
 }
 
 #[test]
-fn test_validate_requires_console_database_when_enabled() {
-    let mut cfg = cfg_with_port(8000);
-    cfg.console.enabled = true;
-    cfg.console.port = 39005;
+fn test_console_validate_requires_database() {
+    let mut cfg = console_server_cfg();
     cfg.console.database = None;
-    let err = cfg
-        .validate()
-        .expect_err("启用控制台缺少管理端数据库应拒绝");
+    let err = cfg.validate().expect_err("管理端缺少数据库配置应拒绝");
     assert!(format!("{err:?}").contains("console.database"));
 }
 
 #[test]
-fn test_validate_standalone_console_requires_console_token_and_allows_no_listener() {
+fn test_console_validate_requires_node_token() {
+    let mut cfg = console_server_cfg();
+    cfg.console.token = String::new().into();
+    let err = cfg.validate().expect_err("管理端缺少 console.token 应拒绝");
+    assert!(format!("{err:?}").contains("console.token"));
+}
+
+#[test]
+fn test_gateway_requires_business_listener_even_with_console_registration() {
     let mut cfg = cfg_with_port(8000);
     cfg.http.enabled = false;
-    cfg.console.enabled = true;
-    cfg.console.standalone = true;
-    cfg.console.port = 39006;
-    let err = cfg
-        .validate()
-        .expect_err("独立控制台缺少 console.token 应拒绝");
-    assert!(format!("{err:?}").contains("console.token"));
-
+    cfg.console.url = Some("http://127.0.0.1:9001".to_string());
     cfg.console.token = "shared-node-token".to_string().into();
-    assert!(
-        cfg.validate().is_ok(),
-        "配置 console.token 后独立控制台可无业务监听端口: {:?}",
-        cfg.validate()
-    );
+    cfg.observability.enabled = true;
+    let err = cfg.validate().expect_err("网关必须启用业务监听端口");
+    assert!(format!("{err:?}").contains("至少需要启用一个"));
 }
 
 #[test]
@@ -428,9 +428,8 @@ fn test_validate_accepts_valid_discovery() {
 }
 
 #[test]
-fn test_admin_console_config_debug_redacts_jwt_secret() {
-    let mut cfg = cfg_with_port(8000);
-    cfg.console.enabled = true;
+fn test_console_config_debug_redacts_jwt_secret() {
+    let mut cfg = console_server_cfg();
     cfg.console.jwt_secret = "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY="
         .to_string()
         .into();
@@ -472,14 +471,56 @@ fn test_console_url_requires_observability() {
 }
 
 #[test]
-fn test_standalone_requires_console_enabled() {
-    let mut cfg = cfg_with_port(8000);
-    cfg.console.enabled = false;
-    cfg.console.standalone = true;
-    let err = cfg
-        .validate()
-        .expect_err("standalone=true 但未启用控制台应拒绝");
-    assert!(format!("{err:?}").contains("console.standalone"));
+fn test_console_config_parses_server_fields_and_gateway_only_accepts_registration_fields() {
+    let console_yaml = r#"
+dynamic_config:
+  type: File
+  path: dynamic.yaml
+console:
+  port: 9001
+  jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  database:
+    url: "mysql://console:pass@127.0.0.1:3306/galax_console"
+  token: "shared-node-token"
+"#;
+    let cfg: ConsoleServerConfig =
+        yaml_serde::from_str(console_yaml).expect("管理端配置应可反序列化");
+    assert_eq!(cfg.console.port, 9001);
+    assert!(cfg.validate().is_ok());
+
+    let gateway_yaml = r#"
+http:
+  enabled: true
+  port: 8000
+dynamic_config:
+  type: File
+  path: dynamic.yaml
+console:
+  url: "http://127.0.0.1:9001"
+  token: "shared-node-token"
+"#;
+    let gateway: GatewayConfig =
+        yaml_serde::from_str(gateway_yaml).expect("网关配置应只包含节点注册字段");
+    assert_eq!(
+        gateway.console.url.as_deref(),
+        Some("http://127.0.0.1:9001")
+    );
+    assert!(
+        yaml_serde::from_str::<GatewayConfig>(
+            r#"
+http:
+  enabled: true
+  port: 8000
+dynamic_config:
+  type: File
+  path: dynamic.yaml
+console:
+  port: 9001
+"#
+        )
+        .is_err(),
+        "网关 console 段不应接受管理端服务端口等字段"
+    );
 }
 
 #[test]

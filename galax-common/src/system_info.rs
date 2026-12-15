@@ -28,8 +28,6 @@ pub struct SystemInfo {
     pub tls: PortInfo,
     /// 可观测性管理端口
     pub observability: PortInfo,
-    /// 控制台监听端口
-    pub console_port: u16,
     /// Pingora 工作线程数
     pub pingora_threads: Option<usize>,
     /// 全局建连超时(秒)

@@ -385,7 +385,7 @@ impl Default for ObservabilityConfig {
 
 /// 管理端数据库配置（独立于动态配置中心数据库）。
 ///
-/// 仅控制台进程使用，保存用户账号、审计日志、共享登录限流与节点注册数据；
+/// 仅管理端进程使用，保存用户账号、审计日志、共享登录限流与节点注册数据；
 /// 网关数据面与配置中心均不访问该连接。
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -407,13 +407,23 @@ impl std::fmt::Debug for AdminDatabaseConfig {
     }
 }
 
-/// 控制台管理服务配置。
+/// 数据面节点向独立管理端注册心跳所需的配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRegistrationConfig {
+    /// 管理端地址；配置后节点周期上报注册心跳（例如 `http://console-host:9001`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// 节点内部接口与心跳共享令牌；配置 `url` 时必填
+    #[serde(default)]
+    pub token: SecretString,
+}
+
+/// 独立管理端服务端配置（与数据面网关配置完全分离）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AdminConsoleConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default = "AdminConsoleConfig::default_port")]
+pub struct ConsoleAdminConfig {
+    #[serde(default = "ConsoleAdminConfig::default_port")]
     pub port: u16,
     #[serde(default)]
     pub jwt_secret: SecretString,
@@ -421,40 +431,46 @@ pub struct AdminConsoleConfig {
     pub tls_cert: Option<String>,
     #[serde(default)]
     pub tls_key: Option<String>,
-    /// 是否以独立控制台进程运行（不启动数据面代理监听）
-    #[serde(default)]
-    pub standalone: bool,
-    /// 管理端独立数据库配置；console.enabled=true 时必填
+    /// 管理端独立数据库配置（必填）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<AdminDatabaseConfig>,
-    /// 独立控制台地址；数据面节点配置后周期上报注册心跳（例如 `http://console-host:9001`）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// 节点内部接口与心跳共享令牌（独立控制台部署或配置 console.url 时必填）
+    /// 节点内部接口与心跳共享令牌（必填）
     #[serde(default)]
     pub token: SecretString,
 }
 
-impl AdminConsoleConfig {
+impl ConsoleAdminConfig {
+    /// 管理端默认监听端口。
     pub fn default_port() -> u16 {
         9001
     }
 }
 
-impl Default for AdminConsoleConfig {
+impl Default for ConsoleAdminConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             port: Self::default_port(),
             jwt_secret: SecretString::default(),
             tls_cert: None,
             tls_key: None,
-            standalone: false,
             database: None,
-            url: None,
             token: SecretString::default(),
         }
     }
+}
+
+/// 独立管理端进程启动配置。
+///
+/// 管理端只需要动态配置源、日志配置与管理端服务配置，不包含数据面监听端口或
+/// Pingora 配置；通过独立二进制 `galax-console -c console.yaml` 加载。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleServerConfig {
+    pub dynamic_config: DynamicConfigSpec,
+    #[serde(default)]
+    pub log: LogConfig,
+    #[serde(default)]
+    pub console: ConsoleAdminConfig,
 }
 
 /// 明文 HTTP 监听配置。
@@ -527,7 +543,7 @@ pub struct GatewayConfig {
     /// 已废弃的启动期服务发现兼容字段。
     ///
     /// 新配置应使用动态配置中的 `discovery_sources`。该字段仅在动态配置尚无发现源时
-    /// 作为一次性迁移种子写入，之后由 ConfigStore 成为唯一事实来源。
+    /// 作为一次性迁移种子写入，之后由配置仓库成为唯一事实来源。
     #[serde(default)]
     pub discovery: Vec<DiscoveryConfig>,
     #[serde(default)]
@@ -545,7 +561,7 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub observability: ObservabilityConfig,
     #[serde(default)]
-    pub console: AdminConsoleConfig,
+    pub console: NodeRegistrationConfig,
 }
 
 impl GatewayConfig {

@@ -169,7 +169,6 @@ export interface SystemInfo {
   http: PortInfo;
   tls: PortInfo;
   observability: PortInfo;
-  consolePort: number;
   pingoraThreads?: number;
   connectTimeoutSecs?: number;
   readTimeoutSecs?: number;

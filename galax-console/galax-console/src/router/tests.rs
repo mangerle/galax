@@ -42,7 +42,6 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
             enabled: false,
             port: 9090,
         },
-        console_port: 0,
         pingora_threads: Some(2),
         connect_timeout_secs: None,
         read_timeout_secs: None,

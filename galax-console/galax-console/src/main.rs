@@ -6,31 +6,23 @@
 use std::ffi::OsString;
 
 use anyhow::{Context, Result};
-use log::{info, warn};
+use log::info;
 
-use galax_common::{logging, runtime_info::build_system_info};
-use galax_config::GatewayConfig;
+use galax_common::logging;
+use galax_common::runtime_info::build_console_system_info;
+use galax_config::ConsoleServerConfig;
 use galax_console::{StandaloneConsoleConfig, run_standalone_console};
 
 fn main() -> Result<()> {
     let config_path = parse_config_path(std::env::args_os().skip(1))?;
-    let config = GatewayConfig::load_from_path(&config_path)?;
+    let config = ConsoleServerConfig::load_from_path(&config_path)?;
     logging::init_logger(&config.log)?;
     for warning in config.collect_security_warnings() {
-        warn!("{warning}");
-    }
-    if !config.console.enabled {
-        anyhow::bail!("独立管理端模式要求设置 console.enabled=true");
-    }
-    if !config.console.standalone {
-        warn!("未设置 console.standalone=true，仍按独立管理端模式启动（不启动数据面监听）");
-    }
-    if config.console.token.is_empty() {
-        anyhow::bail!("独立管理端必须配置 console.token（节点内部接口与心跳鉴权令牌）");
+        log::warn!("{warning}");
     }
     info!("已加载独立管理端启动配置文件: {config_path}");
 
-    let system_info = build_system_info(
+    let system_info = build_console_system_info(
         &config,
         env!("CARGO_PKG_VERSION").to_string(),
         env!("BUILD_PROFILE").to_string(),
@@ -70,7 +62,7 @@ fn main() -> Result<()> {
     })
 }
 
-/// 解析 `-c` / `--conf` 配置文件参数，默认读取当前目录的 `gateway.yaml`。
+/// 解析 `-c` / `--conf` 配置文件参数，默认读取当前目录的 `console.yaml`。
 fn parse_config_path(mut args: impl Iterator<Item = OsString>) -> Result<String> {
     let mut config_path: Option<String> = None;
     while let Some(arg) = args.next() {
@@ -101,5 +93,5 @@ fn parse_config_path(mut args: impl Iterator<Item = OsString>) -> Result<String>
             anyhow::bail!("未知命令行参数: {text}");
         }
     }
-    Ok(config_path.unwrap_or_else(|| "gateway.yaml".to_string()))
+    Ok(config_path.unwrap_or_else(|| "console.yaml".to_string()))
 }

@@ -10,13 +10,14 @@ use crate::admin::{
 use crate::router::build_app_router;
 use crate::runtime::NodeRuntimeClient;
 use galax_common::SystemInfo;
-use galax_config::{AdminConsoleConfig, ConfigRuntime};
+use galax_config::{ConfigRuntime, ConsoleAdminConfig};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use tokio_util::sync::CancellationToken;
 
 use super::{AppState, AppStateInit, ConsoleMetrics};
 
 struct ConsoleServerParams {
+    port: u16,
     config_store: Arc<dyn ConfigRuntime>,
     admin_store: Arc<dyn AdminStore>,
     runtime_client: Arc<NodeRuntimeClient>,
@@ -33,6 +34,7 @@ async fn start_console_server(
     params: ConsoleServerParams,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ConsoleServerParams {
+        port,
         config_store,
         admin_store,
         runtime_client,
@@ -44,7 +46,6 @@ async fn start_console_server(
         node_token,
         shutdown_token,
     } = params;
-    let port = system_info.console_port;
     log::info!("正在初始化管理端后台 API 并读取配置源...");
 
     // jwt_secret 为 base64 编码,解码后用作 JWT HMAC 签名密钥字节。
@@ -207,7 +208,7 @@ pub struct StandaloneConsoleConfig {
     /// 动态配置仓库（管理端用其读写网关配置）
     pub config_store: Arc<dyn ConfigRuntime>,
     /// 静态管理端配置（jwt_secret / port / TLS / 管理端数据库）
-    pub console: AdminConsoleConfig,
+    pub console: ConsoleAdminConfig,
     /// 节点内部接口与心跳共享令牌
     pub node_token: String,
     /// 管理端本地系统信息（监听端口、日志与配置源展示兜底）
@@ -237,6 +238,7 @@ pub async fn run_standalone_console(
     let admin_store: Arc<dyn AdminStore> = admin_store;
     let metrics = Arc::new(ConsoleMetrics::try_new()?);
     start_console_server(ConsoleServerParams {
+        port: config.console.port,
         config_store: config.config_store,
         admin_store,
         runtime_client,
