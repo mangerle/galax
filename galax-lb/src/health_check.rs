@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use galax_model::{HealthCheckConfig, HealthCheckType, ServiceInstance};
+use galax_model::{HealthCheckConfig, HealthCheckType};
 use pingora_http::RequestHeader;
 use pingora_load_balancing::Backend;
 use pingora_load_balancing::health_check::{HealthCheck, HttpHealthCheck, TcpHealthCheck};
+
+use crate::node::LbNode;
 
 const DEFAULT_HEALTH_INTERVAL_SECS: u64 = 10;
 
@@ -172,12 +174,13 @@ impl HealthState {
 
 /// 预构建实例的健康检查 `Backend` 映射，避免在每轮探测循环中重复格式化地址与构造。
 pub(crate) fn build_health_backends(
-    instances: &[Arc<ServiceInstance>],
+    nodes: &[Arc<LbNode>],
     is_tls: bool,
     prev: Option<&HashMap<String, Backend>>,
 ) -> HashMap<String, Backend> {
-    let mut map = HashMap::with_capacity(instances.len());
-    for inst in instances {
+    let mut map = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        let inst = &node.instance;
         let port = inst.effective_port(is_tls);
         let addr = match inst.ip.parse::<std::net::IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port).to_string(),

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use futures::stream::{StreamExt, iter};
-use galax_model::{HealthCheckConfig, HealthCheckType, ServiceInstance};
+use galax_model::{HealthCheckConfig, HealthCheckType};
 use parking_lot::Mutex;
 use pingora_load_balancing::Backend;
 use pingora_load_balancing::health_check::HealthCheck;
@@ -293,16 +293,14 @@ fn build_initial_maps(
     prev_backends: Option<&HashMap<String, Backend>>,
 ) -> (HashMap<String, Arc<HealthState>>, HashMap<String, Backend>) {
     let mut new_health = HashMap::with_capacity(nodes.len());
-    let mut inst_refs: Vec<Arc<ServiceInstance>> = Vec::with_capacity(nodes.len());
     for node in nodes {
         let id = &node.instance.instance_id;
         let st = old_health
             .and_then(|old| old.get(id).cloned())
             .unwrap_or_default();
         new_health.insert(id.clone(), st);
-        inst_refs.push(node.instance.clone());
     }
-    let backends = build_health_backends(&inst_refs, is_tls, prev_backends);
+    let backends = build_health_backends(nodes, is_tls, prev_backends);
     (new_health, backends)
 }
 
@@ -366,7 +364,7 @@ async fn check_one_node(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use galax_model::HealthCheckType;
+    use galax_model::{HealthCheckType, ServiceInstance};
 
     fn tracker_with_tcp_check() -> ActiveHealthTracker {
         let cfg = HealthCheckConfig {
