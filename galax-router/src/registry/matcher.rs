@@ -2,19 +2,13 @@ use crate::route::{Route, normalize_host};
 
 use super::builder::{BucketShardKey, HostBucket, LeafBucket, request_lookup_shards};
 use super::fallback::matches_fallback_path_opt;
-use super::path_util::ParsedQuery;
+use super::path_util::{ParsedQuery, first_non_empty_segment};
 use super::{RouteEntry, RouteRegistry};
 
 /// 路由桶匹配结果引用 + 可选路径参数列表。
 pub(super) type BucketMatch<'a, T> = (&'a Arc<RouteEntry<T>>, Vec<(String, String)>);
 
 use std::sync::Arc;
-
-/// 判断请求路径的首段前缀是否能通过 `FallbackEntry` 的静态首段剪枝。
-#[inline]
-fn req_first_segment(path: &str) -> Option<&str> {
-    path.split('/').find(|s| !s.is_empty())
-}
 
 /// 单桶匹配请求上下文参数。
 struct MatchReq<'a> {
@@ -143,7 +137,7 @@ where
         return local_best;
     }
 
-    let req_first = req_first_segment(path);
+    let req_first = first_non_empty_segment(path);
 
     // 2. 评估回退链，仅在首段前缀匹配且 min_order < local_best_order 时进入路径匹配
     for entry in &leaf.fallbacks {

@@ -1,4 +1,5 @@
 use super::RouteEntry;
+use super::path_util::{first_non_empty_segment, non_empty_segments};
 use std::sync::Arc;
 
 /// 挂载在 Radix Tree 节点的候选路由链（使用紧凑不可变切片共享，消除重复 Vec 克隆）。
@@ -30,7 +31,7 @@ pub(crate) struct FallbackEntry<T = ()> {
 /// 提取路径模式的静态首段前缀（如 `/api/{*path}` -> `Some("api")`）；
 /// 若首段为参数、通配符或根路径 `/` 则返回 `None`。
 pub(crate) fn extract_static_first_segment(pattern: &str) -> Option<Arc<str>> {
-    let first = pattern.split('/').find(|s| !s.is_empty())?;
+    let first = first_non_empty_segment(pattern)?;
     if first.contains('{') || first.contains('*') {
         None
     } else {
@@ -83,8 +84,8 @@ fn match_fallback_path(path: &str, pattern: &str, collect: bool) -> Option<Vec<(
             }
             return Some(params.unwrap_or_default());
         }
-        let mut rest_segs = prefix.split('/').filter(|segment| !segment.is_empty());
-        let mut path_segs = path.split('/').filter(|segment| !segment.is_empty());
+        let mut rest_segs = non_empty_segments(prefix);
+        let mut path_segs = non_empty_segments(path);
         let mut consumed_count = 0;
         loop {
             match (rest_segs.next(), path_segs.next()) {
@@ -111,8 +112,8 @@ fn match_fallback_path(path: &str, pattern: &str, collect: bool) -> Option<Vec<(
             }
         }
     } else if pattern.contains('{') {
-        let mut pattern_segs = pattern.split('/').filter(|segment| !segment.is_empty());
-        let mut path_segs = path.split('/').filter(|segment| !segment.is_empty());
+        let mut pattern_segs = non_empty_segments(pattern);
+        let mut path_segs = non_empty_segments(path);
         loop {
             match (pattern_segs.next(), path_segs.next()) {
                 (Some(pattern_seg), Some(path_seg)) => {

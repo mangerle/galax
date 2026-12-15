@@ -7,6 +7,7 @@ use super::super::fallback::{
     FallbackEntry, RouteChain, catch_all_bare_prefix, extract_static_first_segment,
     split_catch_all_pattern,
 };
+use super::super::path_util::non_empty_segments;
 use super::{
     BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, PathBuilderMap,
     PathEntriesMap,
@@ -54,7 +55,7 @@ fn is_static_segment(seg: &str) -> bool {
 /// 为 `false` 时遇到参数 `{...}` 或 `*` 即终止静态前缀提取（路由模式路径）。
 #[inline]
 pub(crate) fn shard_key_for_segments(path: &str, literal_request: bool) -> BucketShardKey {
-    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let mut segs = non_empty_segments(path);
     let Some(s1) = segs.next() else {
         return BucketShardKey::Unprefixed;
     };
@@ -74,7 +75,7 @@ pub(crate) fn shard_key_for_segments(path: &str, literal_request: bool) -> Bucke
 /// 在请求路径存在 2 段静态前缀时返回可能命中它的各级分片键（高特异 -> 低特异顺序）。
 #[inline]
 pub(crate) fn request_lookup_shards(path: &str) -> [Option<BucketShardKey>; 3] {
-    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let mut segs = non_empty_segments(path);
     match (segs.next(), segs.next()) {
         (Some(s1), Some(s2)) => {
             let h1 = fnv1a_first_segment(s1);
