@@ -8,6 +8,7 @@ use galax_model::LbPolicy;
 use crate::node::LbNode;
 use crate::rng;
 
+/// WRR 调度表目标长度上限；正权重节点数不超过该值时调度表长度严格不超过上限。
 const MAX_WRR_SCHEDULE_LEN: usize = 4096;
 const BASE_VIRTUAL_NODES: usize = 160;
 const MAX_VIRTUAL_NODES_PER_INSTANCE: usize = 640;
@@ -143,31 +144,17 @@ pub(super) fn choose_weighted_random_linear(nodes: &[Arc<LbNode>]) -> Option<Arc
     nodes.last().cloned()
 }
 
-/// 生成平滑加权轮询（SWRR）预计算周期索引表，必要时等比例缩放避免调度表爆炸。
+/// 生成平滑加权轮询（SWRR）预计算周期索引表；正权重节点数超过上限时长度由节点数决定，
+/// 否则严格缩放到 [`MAX_WRR_SCHEDULE_LEN`] 以内。
 fn build_wrr_schedule(nodes: &[Arc<LbNode>]) -> Vec<usize> {
     let weights: Vec<u64> = nodes.iter().map(|n| n.instance.weight as u64).collect();
-    let raw_total: u64 = weights.iter().sum();
+    let raw_total: u64 = weights.iter().fold(0u64, |acc, &w| acc.saturating_add(w));
     if raw_total == 0 {
         return Vec::new();
     }
 
-    let scaled: Vec<i64> = if raw_total > MAX_WRR_SCHEDULE_LEN as u64 {
-        let divisor = raw_total.div_ceil(MAX_WRR_SCHEDULE_LEN as u64);
-        weights
-            .iter()
-            .map(|&w| {
-                if w == 0 {
-                    0
-                } else {
-                    w.div_ceil(divisor) as i64
-                }
-            })
-            .collect()
-    } else {
-        weights.iter().map(|&w| w as i64).collect()
-    };
-
-    let total: i64 = scaled.iter().sum();
+    let scaled = scale_wrr_weights(&weights, raw_total);
+    let total: i64 = scaled.iter().fold(0i64, |acc, &w| acc.saturating_add(w));
     if total <= 0 {
         return Vec::new();
     }
@@ -188,6 +175,63 @@ fn build_wrr_schedule(nodes: &[Arc<LbNode>]) -> Vec<usize> {
         schedule.push(best_idx);
     }
     schedule
+}
+
+/// 将原始权重缩放到 WRR 调度表目标长度内，正权重节点至少分配 1 个槽位。
+///
+/// # 设计原理（Why）
+/// 直接按 `div_ceil(divisor)` 缩放会让每个小权重节点至少获得 1 个槽位，
+/// 大量小权重节点叠加单个大权重节点时总长度仍会突破上限。改为先为每个正权重节点
+/// 预留 1 个基础槽位，再将剩余槽位按权重用最大余数法分配：正权重节点数不超过上限时，
+/// 调度表长度恰好等于上限且比例失真最小；节点数本身超过上限时无法为每个节点分配
+/// 多个槽位，退化为每节点 1 个槽位，此时长度受节点数而非权重绝对值约束。
+fn scale_wrr_weights(weights: &[u64], raw_total: u64) -> Vec<i64> {
+    if raw_total <= MAX_WRR_SCHEDULE_LEN as u64 {
+        return weights.iter().map(|&w| w as i64).collect();
+    }
+    let positive_count = weights.iter().filter(|&&w| w > 0).count();
+    if positive_count == 0 {
+        return vec![0; weights.len()];
+    }
+    if positive_count >= MAX_WRR_SCHEDULE_LEN {
+        return weights.iter().map(|&w| i64::from(w > 0)).collect();
+    }
+
+    let remaining = (MAX_WRR_SCHEDULE_LEN - positive_count) as u64;
+    let mut extras = vec![0u64; weights.len()];
+    let mut remainders: Vec<(u64, usize)> = Vec::with_capacity(positive_count);
+    let mut allocated = 0u64;
+    for (idx, &w) in weights.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        let numerator = (w as u128) * (remaining as u128);
+        let base = (numerator / raw_total as u128) as u64;
+        let rem = (numerator % raw_total as u128) as u64;
+        extras[idx] = base;
+        allocated = allocated.saturating_add(base);
+        remainders.push((rem, idx));
+    }
+
+    let leftover = remaining.saturating_sub(allocated) as usize;
+    if leftover > 0 && !remainders.is_empty() {
+        remainders.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, idx) in remainders.into_iter().take(leftover) {
+            extras[idx] = extras[idx].saturating_add(1);
+        }
+    }
+
+    weights
+        .iter()
+        .enumerate()
+        .map(|(idx, &w)| {
+            if w == 0 {
+                0
+            } else {
+                1i64 + i64::try_from(extras[idx]).unwrap_or(i64::MAX)
+            }
+        })
+        .collect()
 }
 
 #[inline]
@@ -318,4 +362,56 @@ fn build_consistent_hash_ring(nodes: &[Arc<LbNode>]) -> Vec<(u64, usize)> {
     }
     ring.sort_unstable_by_key(|&(h, _)| h);
     ring
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_model::ServiceInstance;
+    use std::collections::HashMap;
+
+    fn make_node(id: String, weight: u32) -> Arc<LbNode> {
+        Arc::new(LbNode::new(Arc::new(ServiceInstance {
+            instance_id: id,
+            service_name: "svc".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 8080,
+            metadata: HashMap::new(),
+            weight,
+            sni_host: None,
+        })))
+    }
+
+    #[test]
+    fn test_wrr_schedule_bound_with_many_small_weights() {
+        let mut nodes: Vec<Arc<LbNode>> = (0..1000)
+            .map(|idx| make_node(format!("small-{idx}"), 1))
+            .collect();
+        nodes.push(make_node("big".to_string(), 1_000_000));
+
+        let schedule = build_wrr_schedule(&nodes);
+        assert_eq!(
+            schedule.len(),
+            MAX_WRR_SCHEDULE_LEN,
+            "大量小权重节点不应使调度表突破长度上限"
+        );
+        let big_count = schedule.iter().filter(|&&idx| idx == 1000).count();
+        assert!(
+            big_count > 2500,
+            "大权重节点应获得主要调度槽位，实际 {big_count}"
+        );
+    }
+
+    #[test]
+    fn test_wrr_schedule_handles_positive_nodes_over_limit() {
+        let nodes: Vec<Arc<LbNode>> = (0..(MAX_WRR_SCHEDULE_LEN + 5))
+            .map(|idx| make_node(format!("n-{idx}"), 1))
+            .collect();
+        let schedule = build_wrr_schedule(&nodes);
+        assert_eq!(
+            schedule.len(),
+            nodes.len(),
+            "正权重节点数超过上限时每个节点至少保留一个槽位"
+        );
+    }
 }
