@@ -4,7 +4,7 @@ use thiserror::Error;
 /// 负载均衡器注册表领域错误。
 ///
 /// 该类型保留懒加载失败所处的明确阶段，使上层能够区分“依赖尚未注入”“发现源订阅失败”
-/// 与“并发驱逐导致的预期中止”，避免用字符串错误丢失可匹配语义。
+/// 与“并发回收或替换导致的预期中止”，避免用字符串错误丢失可匹配语义。
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum LoadBalancerRegistryError {
     /// 网关尚未注入服务发现客户端。
@@ -17,9 +17,9 @@ pub enum LoadBalancerRegistryError {
         #[source]
         source: DiscoveryError,
     },
-    /// 初始化过程中该服务已被配置变更驱逐。
-    #[error("服务 [{service_name}] 在负载均衡器初始化期间已被配置代际驱逐")]
-    EvictedDuringInitialization { service_name: String },
+    /// 初始化过程中该服务的 cell 已被回收或替换。
+    #[error("服务 [{service_name}] 的负载均衡器初始化期间已被回收或替换")]
+    RemovedDuringInitialization { service_name: String },
 }
 
 /// 负载均衡器注册表统一结果类型。

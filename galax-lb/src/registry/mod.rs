@@ -74,7 +74,7 @@ impl Drop for WatchGaugeGuard {
 ///
 /// - 首次访问某个服务时通过 [`OnceCell`] 做 SingleFlight 懒加载；
 /// - 服务级 LB 策略保存在 [`ArcSwap`] 中，可通过 [`apply_policies`](Self::apply_policies)
-///   在运行时热切换；策略变更会驱逐对应服务的旧 LB 实例，使新策略即时生效。
+///   在运行时热切换；策略变更对已就绪服务原位重配，保留已有运行状态。
 pub struct LoadBalancerRegistry {
     /// 当前实例独立的 Prometheus 指标。
     metrics: Arc<LoadBalancerMetrics>,
@@ -236,7 +236,7 @@ impl LoadBalancerRegistry {
                         "服务 [{}] 初始化完成时 cell 已被回收，放弃本次构建并中止 watch 任务",
                         service_name
                     );
-                    return Err(LoadBalancerRegistryError::EvictedDuringInitialization {
+                    return Err(LoadBalancerRegistryError::RemovedDuringInitialization {
                         service_name: service_name.to_string(),
                     });
                 }
@@ -327,7 +327,7 @@ impl LoadBalancerRegistry {
                 "服务 [{}] 在初始化期间已被回收或替换,放弃本次构建",
                 service_name
             );
-            return Err(LoadBalancerRegistryError::EvictedDuringInitialization {
+            return Err(LoadBalancerRegistryError::RemovedDuringInitialization {
                 service_name: service_name.to_string(),
             });
         }
