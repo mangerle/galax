@@ -108,6 +108,42 @@ impl DiscoveryClient for FlakyDiscoveryClient {
 }
 
 #[tokio::test]
+async fn test_watch_task_handle_drop_aborts_background_task() {
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started_flag = started.clone();
+    let dropped_flag = dropped.clone();
+    let handle = LbWatchTaskHandle::new(tokio::spawn(async move {
+        struct DropMarker(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _marker = DropMarker(dropped_flag);
+        started_flag.store(true, std::sync::atomic::Ordering::Release);
+        std::future::pending::<()>().await;
+    }));
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !started.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("后台任务应已启动");
+
+    drop(handle);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !dropped.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("句柄析构应中止并释放后台 watch 任务");
+}
+
+#[tokio::test]
 async fn test_lazy_load_failure_not_cached_then_recovers() {
     // 回归:首次构建失败(首拉全源失败)必须返回 Err 且不缓存,
     // 下次请求重新走懒加载直到成功,不得把失败结果固化进 OnceCell。

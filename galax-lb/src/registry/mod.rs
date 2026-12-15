@@ -21,7 +21,33 @@ use crate::service_lb::ServiceLoadBalancer;
 /// 单服务的懒加载 cell:OnceCell 内保存 `Result<LB + watch 转发任务句柄>`,
 /// 构建失败时调用方移除 cell 使下次请求重试。
 type LoadBalancerCell =
-    Arc<OnceCell<LoadBalancerRegistryResult<(Arc<ServiceLoadBalancer>, JoinHandle<()>)>>>;
+    Arc<OnceCell<LoadBalancerRegistryResult<(Arc<ServiceLoadBalancer>, LbWatchTaskHandle)>>>;
+
+/// watch 转发任务句柄包装器：随所属 cell 析构自动中止后台任务。
+///
+/// # 设计原理（Why）
+/// 后台 watch 任务脱离注册表生命周期会成为孤儿任务，长期占用发现源订阅与指标标签；
+/// 将 `JoinHandle` 封装为 RAII 句柄后，无论 cell 被 GC 回收、初始化失败还是等待者被取消，
+/// 只要 cell 结果被释放就会终止对应任务，不依赖手工清理路径覆盖所有分支。
+struct LbWatchTaskHandle {
+    handle: JoinHandle<()>,
+}
+
+impl LbWatchTaskHandle {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self { handle }
+    }
+
+    fn abort(&self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for LbWatchTaskHandle {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
 
 /// 跨轮次健康检查全局最大并发探测服务数。
 const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
@@ -201,7 +227,18 @@ impl LoadBalancerRegistry {
             })
             .await;
         match result {
-            Ok((lb, _)) => {
+            Ok((lb, handle)) => {
+                if !self.is_current_cell(service_name, &cell) {
+                    // 初始化期间 cell 已被 GC 回收或替换，刚派生的 watch 任务不能继续存活
+                    handle.abort();
+                    log::warn!(
+                        "服务 [{}] 初始化完成时 cell 已被回收，放弃本次构建并中止 watch 任务",
+                        service_name
+                    );
+                    return Err(LoadBalancerRegistryError::EvictedDuringInitialization {
+                        service_name: service_name.to_string(),
+                    });
+                }
                 // 二次核对策略与健康检查配置：防止 build_load_balancer 跨 await 期间并发热更新被跳过
                 let latest_policy = self
                     .service_policies
@@ -232,6 +269,13 @@ impl LoadBalancerRegistry {
         }
     }
 
+    /// 判断指定 cell 是否仍是注册表当前纳管的实例。
+    fn is_current_cell(&self, service_name: &str, cell: &LoadBalancerCell) -> bool {
+        self.cells
+            .get(service_name)
+            .is_some_and(|entry| Arc::ptr_eq(entry.value(), cell))
+    }
+
     /// 构建并初始化单个服务的负载均衡器,通过 `watch_service` 监听实例变更。
     /// 由 [`OnceCell::get_or_init`] 保证对同一服务全局只执行一次。
     async fn build_load_balancer(
@@ -239,7 +283,7 @@ impl LoadBalancerRegistry {
         service_name: &str,
         discovery_client: Arc<dyn DiscoveryClient>,
         cell: &LoadBalancerCell,
-    ) -> LoadBalancerRegistryResult<(Arc<ServiceLoadBalancer>, JoinHandle<()>)> {
+    ) -> LoadBalancerRegistryResult<(Arc<ServiceLoadBalancer>, LbWatchTaskHandle)> {
         log::info!(
             "首笔请求命中了服务 [{}] 的路由，启动懒加载初始化过程...",
             service_name
@@ -277,14 +321,9 @@ impl LoadBalancerRegistry {
             self.metrics.clone(),
         ));
 
-        let is_orphan = self
-            .cells
-            .get(service_name)
-            .map(|entry| !Arc::ptr_eq(entry.value(), cell))
-            .unwrap_or(true);
-        if is_orphan {
+        if !self.is_current_cell(service_name, cell) {
             log::warn!(
-                "服务 [{}] 在初始化期间已被策略驱逐,放弃本次构建",
+                "服务 [{}] 在初始化期间已被回收或替换,放弃本次构建",
                 service_name
             );
             return Err(LoadBalancerRegistryError::EvictedDuringInitialization {
@@ -292,14 +331,14 @@ impl LoadBalancerRegistry {
             });
         }
 
-        let handle = tokio::spawn(run_lb_watch_task(LbWatchTaskParams {
+        let handle = LbWatchTaskHandle::new(tokio::spawn(run_lb_watch_task(LbWatchTaskParams {
             service: service_name.to_string(),
             lb: lb.clone(),
             rx,
             discovery_client: discovery_client.clone(),
             metrics: self.metrics.clone(),
             shutdown: self.shutdown.clone(),
-        }));
+        })));
 
         Ok((lb, handle))
     }
