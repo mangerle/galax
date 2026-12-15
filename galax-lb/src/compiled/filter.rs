@@ -6,50 +6,39 @@ use crate::rng;
 
 use super::selector::{compare_weighted_load, fnv1a_hash, rand_usize};
 
-/// 零堆分配的下标集合过滤器（128 节点以内使用栈上 `u128` 位掩码）。
+/// 零堆分配的候选下标集合过滤器。
+///
+/// 全量路径直接用 `All(len)` 表达，插件过滤路径使用下标切片或 128 位栈上位图，
+/// 统一由选点算法按需枚举候选，不再为不同候选来源维护重复策略实现。
 pub(super) enum IndexFilter<'a> {
+    All(usize),
     Bitmask128(u128),
     Slice(&'a [usize]),
-    NodeSubset {
-        nodes: &'a [Arc<LbNode>],
-        subset: &'a [Arc<LbNode>],
-    },
 }
 
-impl<'a> IndexFilter<'a> {
-    #[inline]
-    pub(super) fn from_nodes(
-        nodes: &'a [Arc<LbNode>],
-        subset: &'a [Arc<LbNode>],
-    ) -> IndexFilter<'a> {
-        IndexFilter::NodeSubset { nodes, subset }
-    }
-
+impl IndexFilter<'_> {
     #[inline]
     pub(super) fn contains(&self, idx: usize) -> bool {
         match self {
+            Self::All(len) => idx < *len,
             Self::Bitmask128(mask) => idx < 128 && (*mask & (1u128 << idx)) != 0,
-            Self::Slice(slice) => slice.contains(&idx),
-            Self::NodeSubset { nodes, subset } => nodes
-                .get(idx)
-                .is_some_and(|node| subset.iter().any(|candidate| Arc::ptr_eq(node, candidate))),
+            Self::Slice(indices) => indices.contains(&idx),
         }
     }
 
     #[inline]
     pub(super) fn len(&self) -> usize {
         match self {
+            Self::All(len) => *len,
             Self::Bitmask128(mask) => mask.count_ones() as usize,
             Self::Slice(indices) => indices.len(),
-            Self::NodeSubset { nodes, .. } => {
-                (0..nodes.len()).filter(|&idx| self.contains(idx)).count()
-            }
         }
     }
 
     #[inline]
     pub(super) fn nth(&self, mut rank: usize) -> Option<usize> {
         match self {
+            Self::All(len) => (rank < *len).then_some(rank),
             Self::Bitmask128(mask) => {
                 let mut remaining = *mask;
                 while remaining != 0 {
@@ -63,15 +52,17 @@ impl<'a> IndexFilter<'a> {
                 None
             }
             Self::Slice(indices) => indices.get(rank).copied(),
-            Self::NodeSubset { nodes, .. } => {
-                (0..nodes.len()).filter(|&idx| self.contains(idx)).nth(rank)
-            }
         }
     }
 
     #[inline]
     pub(super) fn for_each(&self, mut f: impl FnMut(usize)) {
         match self {
+            Self::All(len) => {
+                for idx in 0..*len {
+                    f(idx);
+                }
+            }
             Self::Bitmask128(mask) => {
                 let mut remaining = *mask;
                 while remaining != 0 {
@@ -85,17 +76,39 @@ impl<'a> IndexFilter<'a> {
                     f(idx);
                 }
             }
-            Self::NodeSubset { nodes, .. } => {
-                for idx in 0..nodes.len() {
-                    if self.contains(idx) {
-                        f(idx);
-                    }
-                }
-            }
         }
     }
 }
 
+/// 在当前候选集合中均匀随机选点（无有效节点时返回 `None`）。
+pub(super) fn choose_random_by_filter(
+    nodes: &[Arc<LbNode>],
+    filter: &IndexFilter<'_>,
+) -> Option<Arc<LbNode>> {
+    let count = filter.len();
+    if count == 0 {
+        return None;
+    }
+    let pick = rand_usize(count);
+    filter.nth(pick).and_then(|idx| nodes.get(idx)).cloned()
+}
+
+/// 基于全量前缀和快照的加权随机快速路径（`O(log N)` 二分）。
+pub(super) fn choose_weighted_random_precomputed(
+    nodes: &[Arc<LbNode>],
+    prefix_sums: &[u64],
+    total_weight: u64,
+    filter: &IndexFilter<'_>,
+) -> Option<Arc<LbNode>> {
+    if total_weight == 0 || prefix_sums.is_empty() {
+        return choose_random_by_filter(nodes, filter);
+    }
+    let target = rng::fast_random(total_weight);
+    let idx = prefix_sums.partition_point(|&sum| sum <= target);
+    nodes.get(idx).cloned()
+}
+
+/// 过滤候选集合上的加权随机选点（两遍扫描，无需临时前缀和分配）。
 pub(super) fn choose_weighted_random_by_filter(
     nodes: &[Arc<LbNode>],
     filter: &IndexFilter<'_>,
@@ -133,15 +146,18 @@ pub(super) fn choose_weighted_random_by_filter(
     selected.or(last_valid).cloned()
 }
 
+/// 过滤候选集合上的最少加权负载选点。
+///
+/// 零在途连接且正权重节点之间按蓄水池抽签消除顺序偏置；每个候选只处理一次，
+/// 首节点在初始化后直接返回，不会重复参与抽签计数。
 pub(super) fn choose_least_connections_by_filter(
     nodes: &[Arc<LbNode>],
     filter: &IndexFilter<'_>,
 ) -> Option<Arc<LbNode>> {
-    let first = filter.nth(0).and_then(|idx| nodes.get(idx))?;
-    let mut best_node = first;
-    let mut best_conns = first.active_conns();
-    let mut best_weight = first.instance.weight;
-    let mut zero_tie_count = usize::from(best_conns == 0 && best_weight > 0);
+    let mut best_node: Option<&Arc<LbNode>> = None;
+    let mut best_conns = 0usize;
+    let mut best_weight = 0u32;
+    let mut zero_tie_count = 0usize;
 
     filter.for_each(|idx| {
         let Some(node) = nodes.get(idx) else {
@@ -149,28 +165,42 @@ pub(super) fn choose_least_connections_by_filter(
         };
         let conns = node.active_conns();
         let weight = node.instance.weight;
+        if best_node.is_none() {
+            best_node = Some(node);
+            best_conns = conns;
+            best_weight = weight;
+            zero_tie_count = usize::from(conns == 0 && weight > 0);
+            return;
+        }
         let ord = compare_weighted_load(conns, weight, best_conns, best_weight);
         if ord == CmpOrdering::Less {
-            best_node = node;
+            best_node = Some(node);
             best_conns = conns;
             best_weight = weight;
             zero_tie_count = usize::from(conns == 0 && weight > 0);
         } else if ord == CmpOrdering::Equal && conns == 0 && weight > 0 && best_conns == 0 {
-            zero_tie_count += 1;
+            zero_tie_count = zero_tie_count.saturating_add(1);
             if rand_usize(zero_tie_count) == 0 {
-                best_node = node;
+                best_node = Some(node);
                 best_weight = weight;
             }
         }
     });
-    Some(best_node.clone())
+    best_node.cloned()
 }
 
+/// 过滤候选集合上的 P2C（随机二选一比较加权负载）选点。
 pub(super) fn choose_p2c_by_filter(
     nodes: &[Arc<LbNode>],
     filter: &IndexFilter<'_>,
 ) -> Option<Arc<LbNode>> {
     let len = filter.len();
+    if len == 0 {
+        return None;
+    }
+    if len == 1 {
+        return filter.nth(0).and_then(|idx| nodes.get(idx)).cloned();
+    }
     let pos_a = rand_usize(len);
     let mut pos_b = rand_usize(len - 1);
     if pos_b >= pos_a {
@@ -198,23 +228,28 @@ pub(super) fn choose_p2c_by_filter(
     Some(chosen.clone())
 }
 
-pub(super) fn choose_consistent_hash(
+/// 过滤候选集合上的一致性哈希选点：从虚拟节点环的 key 落点顺时针寻找候选成员，
+/// 无 key 或环内无候选时回退为候选集合均匀随机。
+pub(super) fn choose_consistent_hash_by_filter(
     nodes: &[Arc<LbNode>],
     ring: &[(u64, usize)],
+    filter: &IndexFilter<'_>,
     key: Option<&[u8]>,
 ) -> Option<Arc<LbNode>> {
     if ring.is_empty() {
-        let idx = rand_usize(nodes.len());
-        return Some(nodes[idx].clone());
+        return choose_random_by_filter(nodes, filter);
     }
     let key_hash = match key {
         Some(k) if !k.is_empty() => fnv1a_hash(k),
-        _ => {
-            let idx = rand_usize(nodes.len());
-            return Some(nodes[idx].clone());
-        }
+        _ => return choose_random_by_filter(nodes, filter),
     };
     let pos = ring.partition_point(|&(h, _)| h < key_hash);
-    let (_, node_idx) = ring.get(pos).copied().unwrap_or(ring[0]);
-    nodes.get(node_idx).cloned()
+    for &(_, node_idx) in ring[pos..].iter().chain(ring[..pos].iter()) {
+        if filter.contains(node_idx)
+            && let Some(node) = nodes.get(node_idx)
+        {
+            return Some(node.clone());
+        }
+    }
+    choose_random_by_filter(nodes, filter)
 }

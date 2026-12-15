@@ -69,18 +69,19 @@ mod tests {
         assert_ne!(choose1.instance.instance_id, choose2.instance.instance_id);
 
         let compiled = lb1.healthy_nodes();
-        let v2_subset: Vec<Arc<LbNode>> = compiled
+        let v2_indices: Vec<usize> = compiled
             .nodes
             .iter()
-            .filter(|n| {
-                n.instance
+            .enumerate()
+            .filter(|(_, node)| {
+                node.instance
                     .metadata
                     .get("version")
                     .is_some_and(|v| v == "v2")
             })
-            .cloned()
+            .map(|(idx, _)| idx)
             .collect();
-        let choose_v2 = compiled.choose_subset(&v2_subset, None).unwrap();
+        let choose_v2 = compiled.choose_by_indices(&v2_indices, None).unwrap();
         assert_eq!(choose_v2.instance.instance_id, "inst-2");
     }
 }

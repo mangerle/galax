@@ -153,7 +153,7 @@ fn test_consistent_hash_pins_same_key_and_minimal_remapping() {
 }
 
 #[test]
-fn test_choose_subset_works_without_cache_panic() {
+fn test_choose_by_indices_works_without_cache_panic() {
     let nodes = vec![
         make_node("n1", 100, 0),
         make_node("n2", 200, 0),
@@ -169,13 +169,35 @@ fn test_choose_subset_works_without_cache_panic() {
         LbPolicy::ConsistentHash,
     ] {
         let compiled = CompiledBackendSet::compile(nodes.clone(), policy);
-        let subset = vec![nodes[0].clone(), nodes[2].clone()];
-        let picked = compiled.choose_subset(&subset, Some(b"1.2.3.4")).unwrap();
+        let indices = [0usize, 2usize];
+        let picked = compiled
+            .choose_by_indices(&indices, Some(b"1.2.3.4"))
+            .unwrap();
         assert!(
             picked.instance.instance_id == "n1" || picked.instance.instance_id == "n3",
             "子集选择只能命中子集成员"
         );
     }
+}
+
+#[test]
+fn test_least_connections_zero_tie_is_unbiased() {
+    let nodes = vec![make_node("a", 100, 0), make_node("b", 100, 0)];
+    let compiled = CompiledBackendSet::compile(nodes, LbPolicy::LeastConnections);
+    let mut a_count = 0usize;
+    let mut b_count = 0usize;
+    for _ in 0..2000 {
+        let id = &compiled.choose(None).unwrap().instance.instance_id;
+        if id == "a" {
+            a_count += 1;
+        } else {
+            b_count += 1;
+        }
+    }
+    assert!(
+        a_count > 800 && b_count > 800,
+        "零在途连接抽签不得偏向首节点: a={a_count}, b={b_count}"
+    );
 }
 
 #[test]

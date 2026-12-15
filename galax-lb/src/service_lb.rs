@@ -117,7 +117,7 @@ impl ServiceLoadBalancer {
         Some((node, compiled.track_conns))
     }
 
-    /// 获取当前已编译的健康后端集合（供插件过滤/重试排除后调用 `choose_subset`）。
+    /// 获取当前已编译的健康后端集合（供插件过滤/重试排除后调用 `choose_by_indices`/`choose_by_bitmask`）。
     #[inline]
     pub fn healthy_nodes(&self) -> Arc<CompiledBackendSet> {
         self.compiled.load_full()

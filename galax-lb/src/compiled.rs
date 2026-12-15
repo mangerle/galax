@@ -3,19 +3,16 @@ use std::sync::Arc;
 use galax_model::LbPolicy;
 
 use crate::node::LbNode;
-use crate::rng;
 
 mod filter;
 pub(crate) mod selector;
 
 use filter::{
-    IndexFilter, choose_consistent_hash, choose_least_connections_by_filter, choose_p2c_by_filter,
-    choose_weighted_random_by_filter,
+    IndexFilter, choose_consistent_hash_by_filter, choose_least_connections_by_filter,
+    choose_p2c_by_filter, choose_random_by_filter, choose_weighted_random_by_filter,
+    choose_weighted_random_precomputed,
 };
-use selector::{
-    CompiledSelector, build_selector, choose_least_connections, choose_p2c,
-    choose_weighted_random_linear, fnv1a_hash, rand_usize,
-};
+use selector::{CompiledSelector, build_selector};
 
 #[cfg(test)]
 #[path = "compiled_tests.rs"]
@@ -50,47 +47,8 @@ impl CompiledBackendSet {
 
     /// 主路径 O(1) / O(log N) 选择一个节点（零堆分配、零二次查表）。
     pub fn choose(&self, key: Option<&[u8]>) -> Option<Arc<LbNode>> {
-        if self.nodes.is_empty() {
-            return None;
-        }
-        if self.nodes.len() == 1 {
-            return Some(self.nodes[0].clone());
-        }
-        match &self.selector {
-            CompiledSelector::RoundRobin { cursor } => {
-                let idx = cursor.next() % self.nodes.len();
-                Some(self.nodes[idx].clone())
-            }
-            CompiledSelector::Random => {
-                let idx = rand_usize(self.nodes.len());
-                Some(self.nodes[idx].clone())
-            }
-            CompiledSelector::WeightedRoundRobin { schedule, cursor } => {
-                if schedule.is_empty() {
-                    let idx = rand_usize(self.nodes.len());
-                    return Some(self.nodes[idx].clone());
-                }
-                let step = cursor.next() % schedule.len();
-                Some(self.nodes[schedule[step]].clone())
-            }
-            CompiledSelector::WeightedRandom {
-                prefix_sums,
-                total_weight,
-            } => {
-                if *total_weight == 0 || prefix_sums.is_empty() {
-                    let idx = rand_usize(self.nodes.len());
-                    return Some(self.nodes[idx].clone());
-                }
-                let target = rng::fast_random(*total_weight);
-                let idx = prefix_sums.partition_point(|&sum| sum <= target);
-                self.nodes.get(idx).cloned()
-            }
-            CompiledSelector::LeastConnections => choose_least_connections(&self.nodes),
-            CompiledSelector::PowerOfTwoChoices => choose_p2c(&self.nodes),
-            CompiledSelector::ConsistentHash { ring } => {
-                choose_consistent_hash(&self.nodes, ring, key)
-            }
-        }
+        let filter = IndexFilter::All(self.nodes.len());
+        self.choose_by_filter(&filter, key)
     }
 
     /// 基于下标切片在当前后端快照中零分配选点。
@@ -115,6 +73,10 @@ impl CompiledBackendSet {
         self.choose_by_filter(&IndexFilter::Bitmask128(mask), key)
     }
 
+    /// 全量候选与过滤后候选共享的统一选点实现。
+    ///
+    /// 所有策略只在 [`IndexFilter`] 抽象上执行一次，候选集合通过无分配视图传入，
+    /// 避免全量路径、位图路径与下标路径各自维护一套策略分支而产生行为漂移。
     fn choose_by_filter(
         &self,
         filter: &IndexFilter<'_>,
@@ -135,13 +97,7 @@ impl CompiledBackendSet {
                     .and_then(|idx| self.nodes.get(idx))
                     .cloned()
             }
-            CompiledSelector::Random => {
-                let pick = rand_usize(candidate_count);
-                filter
-                    .nth(pick)
-                    .and_then(|idx| self.nodes.get(idx))
-                    .cloned()
-            }
+            CompiledSelector::Random => choose_random_by_filter(&self.nodes, filter),
             CompiledSelector::WeightedRoundRobin { schedule, cursor } => {
                 if !schedule.is_empty() {
                     let start = cursor.next() % schedule.len();
@@ -157,100 +113,27 @@ impl CompiledBackendSet {
                     .and_then(|idx| self.nodes.get(idx))
                     .cloned()
             }
-            CompiledSelector::WeightedRandom { .. } => {
-                choose_weighted_random_by_filter(&self.nodes, filter)
+            CompiledSelector::WeightedRandom {
+                prefix_sums,
+                total_weight,
+            } => {
+                if matches!(filter, IndexFilter::All(_)) {
+                    choose_weighted_random_precomputed(
+                        &self.nodes,
+                        prefix_sums,
+                        *total_weight,
+                        filter,
+                    )
+                } else {
+                    choose_weighted_random_by_filter(&self.nodes, filter)
+                }
             }
             CompiledSelector::LeastConnections => {
                 choose_least_connections_by_filter(&self.nodes, filter)
             }
             CompiledSelector::PowerOfTwoChoices => choose_p2c_by_filter(&self.nodes, filter),
             CompiledSelector::ConsistentHash { ring } => {
-                if ring.is_empty() {
-                    let pick = rand_usize(candidate_count);
-                    return filter
-                        .nth(pick)
-                        .and_then(|idx| self.nodes.get(idx))
-                        .cloned();
-                }
-                let key_hash = match key {
-                    Some(k) if !k.is_empty() => fnv1a_hash(k),
-                    _ => {
-                        let pick = rand_usize(candidate_count);
-                        return filter
-                            .nth(pick)
-                            .and_then(|idx| self.nodes.get(idx))
-                            .cloned();
-                    }
-                };
-                let pos = ring.partition_point(|&(h, _)| h < key_hash);
-                for &(_, node_idx) in ring[pos..].iter().chain(ring[..pos].iter()) {
-                    if filter.contains(node_idx) {
-                        return self.nodes.get(node_idx).cloned();
-                    }
-                }
-                let pick = rand_usize(candidate_count);
-                filter
-                    .nth(pick)
-                    .and_then(|idx| self.nodes.get(idx))
-                    .cloned()
-            }
-        }
-    }
-
-    /// 为插件/重试过滤后的子集按当前策略选择一个节点（零缓存、零指纹碰撞）。
-    pub fn choose_subset(&self, subset: &[Arc<LbNode>], key: Option<&[u8]>) -> Option<Arc<LbNode>> {
-        if subset.is_empty() {
-            return None;
-        }
-        if subset.len() == 1 {
-            return Some(subset[0].clone());
-        }
-        match &self.selector {
-            CompiledSelector::RoundRobin { cursor } => {
-                let idx = cursor.next() % subset.len();
-                Some(subset[idx].clone())
-            }
-            CompiledSelector::WeightedRoundRobin { schedule, cursor } => {
-                let filter = IndexFilter::from_nodes(&self.nodes, subset);
-                if !schedule.is_empty() {
-                    let start = cursor.next() % schedule.len();
-                    for &node_idx in schedule[start..].iter().chain(schedule[..start].iter()) {
-                        if filter.contains(node_idx) {
-                            return self.nodes.get(node_idx).cloned();
-                        }
-                    }
-                }
-                let idx = cursor.next() % subset.len();
-                Some(subset[idx].clone())
-            }
-            CompiledSelector::Random => {
-                let idx = rand_usize(subset.len());
-                Some(subset[idx].clone())
-            }
-            CompiledSelector::WeightedRandom { .. } => choose_weighted_random_linear(subset),
-            CompiledSelector::LeastConnections => choose_least_connections(subset),
-            CompiledSelector::PowerOfTwoChoices => choose_p2c(subset),
-            CompiledSelector::ConsistentHash { ring } => {
-                if ring.is_empty() {
-                    let idx = rand_usize(subset.len());
-                    return Some(subset[idx].clone());
-                }
-                let key_hash = match key {
-                    Some(k) if !k.is_empty() => fnv1a_hash(k),
-                    _ => {
-                        let idx = rand_usize(subset.len());
-                        return Some(subset[idx].clone());
-                    }
-                };
-                let filter = IndexFilter::from_nodes(&self.nodes, subset);
-                let pos = ring.partition_point(|&(h, _)| h < key_hash);
-                for &(_, node_idx) in ring[pos..].iter().chain(ring[..pos].iter()) {
-                    if filter.contains(node_idx) {
-                        return self.nodes.get(node_idx).cloned();
-                    }
-                }
-                let idx = rand_usize(subset.len());
-                Some(subset[idx].clone())
+                choose_consistent_hash_by_filter(&self.nodes, ring, filter, key)
             }
         }
     }

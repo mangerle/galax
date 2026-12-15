@@ -125,25 +125,6 @@ fn build_prefix_sums(nodes: &[Arc<LbNode>]) -> (Vec<u64>, u64) {
     (prefix, sum)
 }
 
-pub(super) fn choose_weighted_random_linear(nodes: &[Arc<LbNode>]) -> Option<Arc<LbNode>> {
-    let total: u64 = nodes
-        .iter()
-        .fold(0u64, |acc, n| acc.saturating_add(n.instance.weight as u64));
-    if total == 0 {
-        let idx = rand_usize(nodes.len());
-        return Some(nodes[idx].clone());
-    }
-    let target = rng::fast_random(total);
-    let mut acc: u64 = 0;
-    for node in nodes {
-        acc = acc.saturating_add(node.instance.weight as u64);
-        if acc > target {
-            return Some(node.clone());
-        }
-    }
-    nodes.last().cloned()
-}
-
 /// 生成平滑加权轮询（SWRR）预计算周期索引表；正权重节点数超过上限时长度由节点数决定，
 /// 否则严格缩放到 [`MAX_WRR_SCHEDULE_LEN`] 以内。
 fn build_wrr_schedule(nodes: &[Arc<LbNode>]) -> Vec<usize> {
@@ -253,72 +234,20 @@ pub(super) fn compare_weighted_load(
     }
 }
 
-pub(super) fn choose_least_connections(nodes: &[Arc<LbNode>]) -> Option<Arc<LbNode>> {
-    let first = nodes.first()?;
-    let mut best_idx = 0usize;
-    let mut best_conns = first.active_conns();
-    let mut best_weight = first.instance.weight;
-    let mut zero_tie_count = usize::from(best_conns == 0 && best_weight > 0);
-    let mut zero_tie_chosen = 0usize;
-
-    for (idx, node) in nodes.iter().enumerate().skip(1) {
-        let conns = node.active_conns();
-        let weight = node.instance.weight;
-        let ord = compare_weighted_load(conns, weight, best_conns, best_weight);
-        if ord == CmpOrdering::Less {
-            best_idx = idx;
-            best_conns = conns;
-            best_weight = weight;
-            zero_tie_count = usize::from(conns == 0 && weight > 0);
-            zero_tie_chosen = idx;
-        } else if ord == CmpOrdering::Equal && conns == 0 && weight > 0 && best_conns == 0 {
-            zero_tie_count += 1;
-            if rand_usize(zero_tie_count) == 0 {
-                zero_tie_chosen = idx;
-                best_idx = idx;
-                best_weight = weight;
-            }
-        }
-    }
-    let _ = zero_tie_chosen;
-    Some(nodes[best_idx].clone())
-}
-
-pub(super) fn choose_p2c(nodes: &[Arc<LbNode>]) -> Option<Arc<LbNode>> {
-    let len = nodes.len();
-    let idx_a = rand_usize(len);
-    let mut idx_b = rand_usize(len - 1);
-    if idx_b >= idx_a {
-        idx_b += 1;
-    }
-    let a = &nodes[idx_a];
-    let b = &nodes[idx_b];
-    let ord = compare_weighted_load(
-        a.active_conns(),
-        a.instance.weight,
-        b.active_conns(),
-        b.instance.weight,
-    );
-    let chosen = match ord {
-        CmpOrdering::Less => a,
-        CmpOrdering::Greater => b,
-        CmpOrdering::Equal => {
-            if rand_usize(2) == 0 {
-                a
-            } else {
-                b
-            }
-        }
-    };
-    Some(chosen.clone())
-}
-
 #[inline]
 pub(super) fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    fnv1a_hash_parts(&[bytes])
+}
+
+/// 对多个连续字节段做单次 FNV-1a 累积哈希，避免拼接分段产生临时缓冲。
+#[inline]
+fn fnv1a_hash_parts(parts: &[&[u8]]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for part in parts {
+        for &b in *part {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
     }
     hash
 }
@@ -333,7 +262,9 @@ fn build_consistent_hash_ring(nodes: &[Arc<LbNode>]) -> Vec<(u64, usize)> {
     if active_count == 0 {
         return Vec::new();
     }
-    let total_weight: u64 = nodes.iter().map(|n| n.instance.weight as u64).sum();
+    let total_weight: u64 = nodes
+        .iter()
+        .fold(0u64, |acc, n| acc.saturating_add(n.instance.weight as u64));
     let avg_weight = (total_weight / active_count as u64).max(1);
 
     let mut ring = Vec::with_capacity(active_count * BASE_VIRTUAL_NODES);
@@ -348,15 +279,8 @@ fn build_consistent_hash_ring(nodes: &[Arc<LbNode>]) -> Vec<(u64, usize)> {
         ) as usize;
         let id = node.instance.instance_id.as_bytes();
         for v in 0..vnodes {
-            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            for &b in id {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
-            for &b in &v.to_le_bytes() {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
+            let v_bytes = v.to_le_bytes();
+            let hash = fnv1a_hash_parts(&[id, &v_bytes]);
             ring.push((hash, idx));
         }
     }
