@@ -220,3 +220,113 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use matchit::Router as MatchitRouter;
+    use proptest::prelude::*;
+
+    const STATIC_SEGMENTS: [&str; 3] = ["a", "b", "c"];
+
+    fn build_pattern(prefix_spec: &[(bool, usize)]) -> String {
+        let segments: Vec<String> = prefix_spec
+            .iter()
+            .enumerate()
+            .map(|(idx, (is_param, static_choice))| {
+                if *is_param {
+                    format!("{{p{idx}}}")
+                } else {
+                    STATIC_SEGMENTS[*static_choice % STATIC_SEGMENTS.len()].to_string()
+                }
+            })
+            .collect();
+        if segments.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", segments.join("/"))
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn fallback_param_pattern_parity_with_matchit(
+            prefix_spec in prop::collection::vec((any::<bool>(), 0usize..3), 0..4),
+            path_choices in prop::collection::vec(0usize..3, 0..5),
+        ) {
+            let pattern = build_pattern(&prefix_spec);
+            let mut router = MatchitRouter::new();
+            let inserted = router.insert(&pattern, ());
+            prop_assume!(inserted.is_ok());
+
+            let path = if path_choices.is_empty() {
+                "/".to_string()
+            } else {
+                let segments: Vec<&str> = path_choices
+                    .iter()
+                    .map(|choice| STATIC_SEGMENTS[*choice % STATIC_SEGMENTS.len()])
+                    .collect();
+                format!("/{}", segments.join("/"))
+            };
+
+            let tree = router.at(&path);
+            let fallback = matches_fallback_path_opt(&path, &pattern, true);
+            prop_assert_eq!(tree.is_ok(), fallback.is_some(), "模式 [{}] 路径 [{}]", pattern, path);
+            if let (Ok(matched), Some(fallback_params)) = (tree, fallback) {
+                let tree_params: Vec<(String, String)> = matched
+                    .params
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect();
+                prop_assert_eq!(tree_params, fallback_params, "模式 [{}] 路径 [{}]", pattern, path);
+            }
+        }
+
+        #[test]
+        fn fallback_catchall_parity_with_matchit(
+            prefix_spec in prop::collection::vec((any::<bool>(), 0usize..3), 0..3),
+            path_prefix_choices in prop::collection::vec(0usize..3, 0..3),
+            tail in prop::collection::vec(prop::sample::select(vec!["a", "b", "c"]), 1..4),
+        ) {
+            prop_assume!(prefix_spec.len() == path_prefix_choices.len());
+            let mut pattern = build_pattern(&prefix_spec);
+            let path_prefix: Vec<&str> = prefix_spec
+                .iter()
+                .zip(path_prefix_choices.iter())
+                .map(|((is_param, static_choice), path_choice)| {
+                    if *is_param {
+                        STATIC_SEGMENTS[*path_choice % STATIC_SEGMENTS.len()]
+                    } else {
+                        STATIC_SEGMENTS[*static_choice % STATIC_SEGMENTS.len()]
+                    }
+                })
+                .collect();
+            let path_segments: Vec<&str> = path_prefix
+                .into_iter()
+                .chain(tail.iter().copied())
+                .collect();
+            let path = format!("/{}", path_segments.join("/"));
+            if pattern == "/" {
+                pattern = "/{*rest}".to_string();
+            } else {
+                pattern.push_str("/{*rest}");
+            }
+
+            let mut router = MatchitRouter::new();
+            let inserted = router.insert(&pattern, ());
+            prop_assume!(inserted.is_ok());
+
+            let tree = router.at(&path);
+            let fallback = matches_fallback_path_opt(&path, &pattern, true);
+            prop_assert!(tree.is_ok() && fallback.is_some(), "模式 [{}] 路径 [{}]", pattern, path);
+            if let (Ok(matched), Some(fallback_params)) = (tree, fallback) {
+                let tree_params: Vec<(String, String)> = matched
+                    .params
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect();
+                prop_assert_eq!(tree_params, fallback_params, "模式 [{}] 路径 [{}]", pattern, path);
+            }
+        }
+    }
+}
