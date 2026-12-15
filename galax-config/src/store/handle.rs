@@ -72,16 +72,17 @@ impl ConfigStoreHandle {
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
-    use tokio::sync::broadcast;
 
     use super::*;
-    use crate::store::{CachedConfigStore, ConfigChange, ConfigStore, ConfigStoreResult};
+    use crate::store::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
+    use crate::store::{CachedConfigStore, ConfigBackend, ConfigStoreResult};
     use galax_model::DynamicConfig;
+    use tokio_util::sync::CancellationToken;
 
     struct TestConfigStore;
 
     #[async_trait]
-    impl ConfigStore for TestConfigStore {
+    impl ConfigBackend for TestConfigStore {
         async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
             Ok(DynamicConfig::default())
         }
@@ -94,10 +95,17 @@ mod tests {
             modify(&mut config).map_err(|error| StoreError::from_anyhow("测试修改", error))?;
             Ok(Arc::new(config))
         }
+    }
 
-        async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>> {
-            let (tx, _) = broadcast::channel(1);
-            Ok(tx.subscribe())
+    struct TestChangeSource;
+
+    #[async_trait]
+    impl ConfigChangeSource for TestChangeSource {
+        async fn start(&self, _emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+            Ok(ChangeSubscription::new(
+                CancellationToken::new(),
+                tokio::spawn(async {}),
+            ))
         }
     }
 
@@ -107,16 +115,18 @@ mod tests {
         let waiter = handle.clone();
         let waiting = tokio::spawn(async move { waiter.wait().await });
 
-        let store: Arc<dyn ConfigRuntime> = CachedConfigStore::new(Arc::new(TestConfigStore))
-            .await
-            .expect("构造测试运行时配置仓库应成功");
+        let store: Arc<dyn ConfigRuntime> =
+            CachedConfigStore::new(Arc::new(TestConfigStore), Arc::new(TestChangeSource))
+                .await
+                .expect("构造测试运行时配置仓库应成功");
         handle.install(store.clone()).expect("首次发布应成功");
         let published = waiting.await.expect("等待任务不应 panic");
         assert!(Arc::ptr_eq(&store, &published));
 
-        let duplicate: Arc<dyn ConfigRuntime> = CachedConfigStore::new(Arc::new(TestConfigStore))
-            .await
-            .expect("构造重复测试配置仓库应成功");
+        let duplicate: Arc<dyn ConfigRuntime> =
+            CachedConfigStore::new(Arc::new(TestConfigStore), Arc::new(TestChangeSource))
+                .await
+                .expect("构造重复测试配置仓库应成功");
         assert!(matches!(
             handle.install(duplicate),
             Err(StoreError::Conflict(_))

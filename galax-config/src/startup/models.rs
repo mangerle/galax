@@ -1,6 +1,39 @@
 use galax_model::{DiscoveryConfig, SecretString, TimeoutConfig};
 use serde::{Deserialize, Serialize};
 
+/// 轮询型配置源调度策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PollPolicyConfig {
+    /// 轮询间隔（毫秒），默认 1000，允许范围 100..=3600000。
+    #[serde(default = "PollPolicyConfig::default_interval_ms")]
+    pub interval_ms: u64,
+    /// 随机抖动上限（毫秒），默认 200，必须不大于 `interval_ms`。
+    #[serde(default = "PollPolicyConfig::default_jitter_ms")]
+    pub jitter_ms: u64,
+}
+
+impl PollPolicyConfig {
+    /// 默认轮询间隔（毫秒）。
+    pub const fn default_interval_ms() -> u64 {
+        1000
+    }
+
+    /// 默认随机抖动上限（毫秒）。
+    pub const fn default_jitter_ms() -> u64 {
+        200
+    }
+}
+
+impl Default for PollPolicyConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: Self::default_interval_ms(),
+            jitter_ms: Self::default_jitter_ms(),
+        }
+    }
+}
+
 /// 动态配置源的静态描述:告诉网关「去哪里拉动态配置」。
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
@@ -17,6 +50,9 @@ pub enum DynamicConfigSpec {
         /// 可选 TLS SNI 服务器名覆盖，便于代理或自定义证书域名场景开启 MySQL TLS 校验。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tls_sni_servername: Option<String>,
+        /// 配置版本轮询调度策略。
+        #[serde(default)]
+        poll: PollPolicyConfig,
     },
     /// 基于 Nacos 配置中心的动态配置源。
     Nacos {
@@ -55,10 +91,12 @@ impl std::fmt::Debug for DynamicConfigSpec {
             Self::Mysql {
                 url,
                 tls_sni_servername,
+                poll,
             } => f
                 .debug_struct("Mysql")
                 .field("url", &galax_model::secret::mask_mysql_url(url))
                 .field("tls_sni_servername", tls_sni_servername)
+                .field("poll", poll)
                 .finish(),
             Self::Nacos {
                 server_addr,

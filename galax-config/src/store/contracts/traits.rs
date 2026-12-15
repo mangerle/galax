@@ -169,7 +169,7 @@ pub type ConfigModify<'a> = Box<dyn FnOnce(&mut DynamicConfig) -> Result<()> + S
 pub enum ConfigChange {
     /// 后端已完成读取与解析，直接携带最新完整动态配置快照。
     Snapshot(Arc<DynamicConfig>),
-    /// 配置可能已变化，需重新调用 [`ConfigStore::load_config`] 获取最新内容。
+    /// 配置可能已变化，需重新调用 [`ConfigBackend::load_config`] 获取最新内容。
     Invalidated,
 }
 
@@ -180,37 +180,28 @@ impl ConfigChange {
     }
 }
 
-/// 动态配置持久化后端核心契约（仅持久化读写与变更订阅）。
+/// 动态配置持久化后端核心契约（仅持久化读写）。
 ///
 /// - 全量读：[`load_config`](Self::load_config)；
-/// - 原子写：[`modify_all`](Self::modify_all)（在后端并发保护域内完成「读-改-校验-写」并返回持久化快照）；
-/// - 变更订阅：[`subscribe`](Self::subscribe)（有界 `broadcast` 通道，返回原始 [`ConfigChange`]）。
+/// - 原子写：[`modify_all`](Self::modify_all)（在后端并发保护域内完成「读-改-校验-写」并返回持久化快照）。
 ///
-/// 内存权威快照、本地修订号、指标与细粒度通知由 [`ConfigRuntime`]（`CachedConfigStore`）统一提供，
-/// 裸后端不再重复承担这些运行期职责。
+/// 变更检测由独立的 [`ConfigChangeSource`](crate::store::ConfigChangeSource) 承担，
+/// 内存权威快照、本地修订号、指标与细粒度通知由 [`ConfigRuntime`]（`CachedConfigStore`）统一提供。
 #[async_trait]
-pub trait ConfigStore: Send + Sync {
+pub trait ConfigBackend: Send + Sync {
     /// 拉取最新的完整动态配置内容。
     async fn load_config(&self) -> ConfigStoreResult<DynamicConfig>;
 
-    /// 在后端并发保护下执行原子的「校读-改-校验-写」，并返回已持久化的新快照。
+    /// 在后端并发保护下执行原子的「读-改-校验-写」，并返回已持久化的新快照。
     ///
     /// 闭包返回 `Err` 或 `config.validate()` 失败时整体回滚/放弃写入，
     /// 且必须完整透传原始 [`StoreError`] 类型链。
     async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>>;
-
-    /// 订阅后端原始配置变更事件流。
-    ///
-    /// 消费方须先调用 `subscribe()` 再调用 `load_config()` 避免漏事件。
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>>;
-
-    /// 停止后端后台监听或轮询任务（幂等；默认无操作）。
-    fn shutdown(&self) {}
 }
 
 /// 面向控制面/控制台的权威配置仓库运行期视图。
 ///
-/// 由 `CachedConfigStore` 装饰器实现：包装任意 [`ConfigStore`] 持久化后端，
+/// 由 `CachedConfigStore` 装饰器实现：包装任意 [`ConfigBackend`] 持久化后端，
 /// 维护权威共享快照、本地修订号、Prometheus 指标与细粒度 [`ConfigNotification`] 订阅。
 #[async_trait]
 pub trait ConfigRuntime: Send + Sync {

@@ -247,7 +247,8 @@ async fn test_etcd_watch_external_put_live() {
     })
     .await
     .expect("连接 etcd 失败");
-    let store = CachedConfigStore::new(Arc::new(backend))
+    let source = backend.change_source();
+    let store = CachedConfigStore::new(Arc::new(backend), Arc::new(source))
         .await
         .expect("构造快照装饰器失败");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");

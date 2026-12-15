@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use galax_config::{ConfigStore, ConfigStoreResult, FileConfigStore};
+use galax_config::{ConfigBackend, ConfigStoreResult, FileConfigStore};
 use galax_model::{
     CertificateConfig, DomainConfig, HealthCheckConfig, HealthCheckType, HttpsMode, LbPolicy,
     McpServiceConfig, OpenapiConfig, OpenapiLocation, PluginDefinition, Predicates,

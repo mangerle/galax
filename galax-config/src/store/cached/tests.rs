@@ -1,31 +1,20 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::store::StoreError;
+use tokio_util::sync::CancellationToken;
+
+use crate::store::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
+use crate::store::{ConfigBackend, StoreError};
 use galax_model::RouteDefinition;
 
 #[derive(Default)]
 struct MemoryStore {
     config: Mutex<DynamicConfig>,
-    event_tx: Mutex<Option<broadcast::Sender<ConfigChange>>>,
-    shutdown: AtomicBool,
     load_failures_remaining: AtomicUsize,
 }
 
-impl MemoryStore {
-    fn sender(&self) -> broadcast::Sender<ConfigChange> {
-        let mut guard = self.event_tx.lock();
-        guard
-            .get_or_insert_with(|| {
-                let (tx, _) = broadcast::channel(8);
-                tx
-            })
-            .clone()
-    }
-}
-
 #[async_trait::async_trait]
-impl ConfigStore for MemoryStore {
+impl ConfigBackend for MemoryStore {
     async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
         if self
             .load_failures_remaining
@@ -47,34 +36,63 @@ impl ConfigStore for MemoryStore {
             .map_err(super::super::map_validation_error)?;
         Ok(Arc::new(config.clone()))
     }
+}
 
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>> {
-        Ok(self.sender().subscribe())
+#[derive(Default)]
+struct ManualChangeSource {
+    emitter: Mutex<Option<ChangeEmitter>>,
+    shutdown: Mutex<Option<CancellationToken>>,
+}
+
+impl ManualChangeSource {
+    fn emitter(&self) -> ChangeEmitter {
+        self.emitter
+            .lock()
+            .clone()
+            .expect("变更源应已启动并保存 emitter")
     }
 
-    fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+    fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown
+            .lock()
+            .clone()
+            .expect("变更源应已启动并保存取消令牌")
     }
+}
+
+#[async_trait::async_trait]
+impl ConfigChangeSource for ManualChangeSource {
+    async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+        *self.emitter.lock() = Some(emitter);
+        let shutdown = CancellationToken::new();
+        *self.shutdown.lock() = Some(shutdown.clone());
+        let task = tokio::spawn(async {});
+        Ok(ChangeSubscription::new(shutdown, task))
+    }
+}
+
+async fn new_store(
+    backend: Arc<MemoryStore>,
+    source: Arc<ManualChangeSource>,
+) -> Arc<CachedConfigStore> {
+    CachedConfigStore::new(backend, source)
+        .await
+        .expect("构造快照仓库")
 }
 
 #[tokio::test]
 async fn invalidated_backend_reload_retries_until_snapshot_committed() {
     let backend = Arc::new(MemoryStore::default());
-    let sender = backend.sender();
-    let store = CachedConfigStore::new(backend.clone())
-        .await
-        .expect("构造快照仓库");
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend.clone(), source.clone()).await;
 
-    {
-        let mut config = backend.config.lock();
-        config
-            .routes
-            .push(RouteDefinition::new("retry-route", "lb://retry-svc"));
-    }
+    backend
+        .config
+        .lock()
+        .routes
+        .push(RouteDefinition::new("retry-route", "lb://retry-svc"));
     backend.load_failures_remaining.store(1, Ordering::Release);
-    sender
-        .send(ConfigChange::Invalidated)
-        .expect("发送失效事件");
+    source.emitter().emit_invalidated();
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
@@ -98,7 +116,8 @@ async fn invalidated_backend_reload_retries_until_snapshot_committed() {
 #[tokio::test]
 async fn write_commits_snapshot_and_notification_immediately() {
     let backend = Arc::new(MemoryStore::default());
-    let store = CachedConfigStore::new(backend).await.expect("构造快照仓库");
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend, source).await;
     let mut rx = store.subscribe().await.expect("订阅事件");
     store
         .modify_all(Box::new(|config| {
@@ -122,10 +141,8 @@ async fn write_commits_snapshot_and_notification_immediately() {
 #[tokio::test]
 async fn invalidated_backend_event_reloads_authoritative_latest_config() {
     let backend = Arc::new(MemoryStore::default());
-    let sender = backend.sender();
-    let store = CachedConfigStore::new(backend.clone())
-        .await
-        .expect("构造快照仓库");
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend.clone(), source.clone()).await;
     let mut rx = store.subscribe().await.expect("订阅事件");
 
     backend
@@ -133,9 +150,7 @@ async fn invalidated_backend_event_reloads_authoritative_latest_config() {
         .lock()
         .routes
         .push(RouteDefinition::new("r-external", "lb://svc"));
-    sender
-        .send(ConfigChange::Invalidated)
-        .expect("发送失效事件");
+    source.emitter().emit_invalidated();
 
     let notification = tokio::time::timeout(Duration::from_secs(1), rx.recv())
         .await
@@ -146,11 +161,11 @@ async fn invalidated_backend_event_reloads_authoritative_latest_config() {
 }
 
 #[tokio::test]
-async fn shutdown_propagates_to_backend() {
+async fn shutdown_cancels_change_source_subscription() {
     let backend = Arc::new(MemoryStore::default());
-    let store = CachedConfigStore::new(backend.clone())
-        .await
-        .expect("构造快照仓库");
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend, source.clone()).await;
+    let token = source.shutdown_token();
     store.shutdown();
-    assert!(backend.shutdown.load(Ordering::Acquire));
+    assert!(token.is_cancelled(), "快照仓库停机应级联取消变更源后台任务");
 }

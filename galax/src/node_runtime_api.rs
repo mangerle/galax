@@ -183,8 +183,9 @@ mod tests {
             std::process::id()
         ));
         std::fs::write(&path, "{}\n").expect("测试配置应写入成功");
+        let source = galax_config::FileChangeSource::new(&path);
         let backend = Arc::new(FileConfigStore::new(&path).expect("文件配置源应创建成功"));
-        let store: Arc<dyn ConfigRuntime> = CachedConfigStore::new(backend)
+        let store: Arc<dyn ConfigRuntime> = CachedConfigStore::new(backend, Arc::new(source))
             .await
             .expect("缓存配置源应创建成功");
         let config_store = ConfigStoreHandle::default();

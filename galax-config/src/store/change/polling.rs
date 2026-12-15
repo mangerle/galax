@@ -1,0 +1,227 @@
+//! 通用配置轮询驱动。
+//!
+//! 轮询型后端只需实现 [`RevisionedBackend::poll_revision`] 提供低成本版本探测，
+//! 调度周期、抖动、失败退避、取消与快照广播全部收敛在 [`PollingSource`]。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+
+use crate::startup::PollPolicyConfig;
+use crate::store::contracts::{ConfigBackend, ConfigStoreResult, Jitter, RetryBackoff};
+
+use super::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
+
+/// 支持低成本版本探测的配置后端能力。
+#[async_trait]
+pub trait RevisionedBackend: ConfigBackend {
+    /// 返回当前配置修订号；`None` 表示版本未知，需要每轮重新加载配置。
+    async fn poll_revision(&self) -> ConfigStoreResult<Option<u64>>;
+}
+
+/// 轮询调度策略。
+#[derive(Debug, Clone, Copy)]
+pub struct PollPolicy {
+    /// 正常轮询间隔。
+    pub interval: Duration,
+    /// 随机抖动上限（毫秒），用于错开多实例同时轮询。
+    pub jitter_max_ms: u64,
+}
+
+impl Default for PollPolicy {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_millis(1000),
+            jitter_max_ms: 200,
+        }
+    }
+}
+
+impl From<&PollPolicyConfig> for PollPolicy {
+    fn from(config: &PollPolicyConfig) -> Self {
+        Self {
+            interval: Duration::from_millis(config.interval_ms),
+            jitter_max_ms: config.jitter_ms,
+        }
+    }
+}
+
+/// 通用轮询变更源。
+pub struct PollingSource<B: RevisionedBackend> {
+    backend: Arc<B>,
+    policy: PollPolicy,
+}
+
+impl<B: RevisionedBackend + 'static> PollingSource<B> {
+    /// 构造轮询源。
+    pub fn new(backend: Arc<B>, policy: PollPolicy) -> Self {
+        Self { backend, policy }
+    }
+}
+
+#[async_trait]
+impl<B: RevisionedBackend + 'static> ConfigChangeSource for PollingSource<B> {
+    async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+        // 在 CachedConfigStore 首次加载之前建立基线，避免启动窗口漏变更。
+        let initial_revision = match self.backend.poll_revision().await {
+            Ok(revision) => revision,
+            Err(error) => {
+                log::warn!("配置轮询初始基线探测失败，首轮将重新建立基线并拉取配置: {error}");
+                None
+            }
+        };
+        let backend = Arc::clone(&self.backend);
+        let policy = self.policy;
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let mut last_revision = initial_revision;
+            let mut jitter = Jitter::from_entropy();
+            let retry_min = policy.interval.max(Duration::from_secs(1));
+            let retry_max = Duration::from_secs(30).max(retry_min);
+            let mut backoff = RetryBackoff::new(retry_min, retry_max, 0);
+            let mut use_backoff = false;
+
+            loop {
+                let delay = if use_backoff {
+                    backoff.next_delay()
+                } else {
+                    policy.interval + Duration::from_millis(jitter.next_ms(policy.jitter_max_ms))
+                };
+                if !sleep_or_shutdown(&task_shutdown, delay).await {
+                    log::info!("配置轮询任务收到停机信号，退出");
+                    break;
+                }
+                let revision = match backend.poll_revision().await {
+                    Ok(revision) => revision,
+                    Err(error) => {
+                        log::warn!("配置轮询探测版本失败，保留旧基线并退避重试: {error}");
+                        use_backoff = true;
+                        continue;
+                    }
+                };
+                let changed = match revision {
+                    Some(revision) => last_revision != Some(revision),
+                    None => true,
+                };
+                if !changed {
+                    use_backoff = false;
+                    backoff.reset();
+                    continue;
+                }
+                let config = match backend.load_config().await {
+                    Ok(config) => config,
+                    Err(error) => {
+                        log::warn!(
+                            "配置轮询发现变更但拉取最新配置失败，保留旧基线并退避重试: {error}"
+                        );
+                        use_backoff = true;
+                        continue;
+                    }
+                };
+                last_revision = revision;
+                use_backoff = false;
+                backoff.reset();
+                emitter.emit_snapshot(config);
+            }
+        });
+        Ok(ChangeSubscription::new(shutdown, task))
+    }
+}
+
+async fn sleep_or_shutdown(token: &CancellationToken, duration: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(duration) => true,
+        _ = token.cancelled() => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::store::contracts::{ConfigChange, ConfigModify, ConfigStoreResult};
+    use galax_model::DynamicConfig;
+
+    #[derive(Default)]
+    struct FakeBackend {
+        revision: AtomicU64,
+        loads: AtomicU64,
+    }
+
+    #[async_trait]
+    impl ConfigBackend for FakeBackend {
+        async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(DynamicConfig::default())
+        }
+
+        async fn modify_all(
+            &self,
+            _modify: ConfigModify<'_>,
+        ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+            Ok(Arc::new(DynamicConfig::default()))
+        }
+    }
+
+    #[async_trait]
+    impl RevisionedBackend for FakeBackend {
+        async fn poll_revision(&self) -> ConfigStoreResult<Option<u64>> {
+            Ok(Some(self.revision.load(Ordering::Acquire)))
+        }
+    }
+
+    #[test]
+    fn poll_policy_from_config_uses_configured_interval_and_jitter() {
+        let config = PollPolicyConfig {
+            interval_ms: 2500,
+            jitter_ms: 50,
+        };
+        let policy = PollPolicy::from(&config);
+        assert_eq!(policy.interval, Duration::from_millis(2500));
+        assert_eq!(policy.jitter_max_ms, 50);
+    }
+
+    #[tokio::test]
+    async fn polling_source_emits_only_on_revision_change_and_stops_on_shutdown() {
+        let backend = Arc::new(FakeBackend::default());
+        let source = PollingSource::new(
+            backend.clone(),
+            PollPolicy {
+                interval: Duration::from_millis(10),
+                jitter_max_ms: 0,
+            },
+        );
+        let emitter = ChangeEmitter::new();
+        let mut rx = emitter.subscribe();
+        let subscription = source.start(emitter).await.expect("启动轮询源应成功");
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "版本未变化时不应广播事件"
+        );
+
+        backend.revision.store(1, Ordering::Release);
+        let change = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("版本变化后应收到变更事件")
+            .expect("广播通道应保持打开");
+        assert!(matches!(change, ConfigChange::Snapshot(_)));
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "同一版本不应重复拉取配置并广播"
+        );
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
+
+        subscription.shutdown();
+    }
+}

@@ -3,92 +3,46 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use tokio::sync::{Mutex, broadcast};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::Mutex;
 
 use super::super::contracts::{
-    ConfigChange, ConfigModify, ConfigStore, ConfigStoreResult, StoreError, content_fingerprint,
-    parse_yaml_config, serialize_yaml_config,
+    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, parse_yaml_config,
+    serialize_yaml_config,
 };
-use super::watcher::{effective_parent, spawn_watcher};
 use galax_model::DynamicConfig;
 
-/// 基于本地文件系统的动态配置(单文件模式)。
+/// 基于本地文件系统的动态配置持久化后端(单文件模式)。
+///
+/// 本类型只负责文件读写与原子替换；文件监听由 [`super::watcher::FileChangeSource`] 承担。
 #[derive(Debug)]
 pub struct FileConfigStore {
     /// 完整配置 YAML 的物理路径
     path: PathBuf,
     /// 写操作互斥锁,保证 read-modify-write 原子性
     write_lock: Mutex<()>,
-    /// 事件广播通道
-    event_tx: broadcast::Sender<ConfigChange>,
-    /// 一次性初始加载缓存
-    initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
-    /// 最近一次已知内容指纹，写回前同步更新以屏蔽本地写入回环。
-    last_fingerprint: Arc<parking_lot::Mutex<Option<(usize, u64)>>>,
-    /// 文件监听任务句柄，Drop 时取消并 abort，禁止成为脱缰线程。
-    watcher_task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// 文件监听任务优雅停机令牌
-    shutdown_token: CancellationToken,
 }
 
 impl FileConfigStore {
-    fn stop_watcher(&self) {
-        self.shutdown_token.cancel();
-        if let Some(handle) = self.watcher_task.lock().take() {
-            handle.abort();
-        }
-    }
-}
-
-impl Drop for FileConfigStore {
-    fn drop(&mut self) {
-        // 仅广播取消信号，不在 Drop 内同步 join 阻塞可能运行于 Tokio worker 的调用线程
-        self.stop_watcher();
-    }
-}
-
-impl FileConfigStore {
-    /// 构造文件配置仓库并启动 watcher 线程。
+    /// 构造文件配置持久化后端，仅校验父目录存在，不启动任何后台监听。
     pub fn new<P: Into<PathBuf>>(path: P) -> ConfigStoreResult<Self> {
         Self::try_new(path).map_err(|error| StoreError::from_anyhow("构造文件配置仓库", error))
     }
 
     fn try_new<P: Into<PathBuf>>(path: P) -> Result<Self> {
         let path = path.into();
-        let parent = effective_parent(&path);
+        let parent = super::watcher::effective_parent(&path);
         if !parent.is_dir() {
             anyhow::bail!("动态配置单文件父目录 {:?} 不存在,无法挂载监听", parent);
         }
-
-        // 先完成初始文件读取与缓存填充，再启动监听线程，消除「线程先清缓存、主线程后回写旧值」的竞态
-        let initial_content = Self::read_content(&path).ok();
-        let initial_fingerprint = initial_content.as_deref().map(content_fingerprint);
-        let initial_parsed = initial_content
-            .as_deref()
-            .and_then(|c| Self::parse_content(c, &path).ok());
-
-        let (event_tx, _rx) = broadcast::channel(64);
-        let initial_cache = Arc::new(parking_lot::Mutex::new(initial_parsed));
-        let last_fingerprint = Arc::new(parking_lot::Mutex::new(initial_fingerprint));
-        let shutdown_token = CancellationToken::new();
-        let watcher_task = spawn_watcher(
-            path.clone(),
-            event_tx.clone(),
-            initial_cache.clone(),
-            last_fingerprint.clone(),
-            shutdown_token.clone(),
-        )?;
-
         Ok(Self {
             path,
             write_lock: Mutex::new(()),
-            event_tx,
-            initial_cache,
-            last_fingerprint,
-            watcher_task: parking_lot::Mutex::new(Some(watcher_task)),
-            shutdown_token,
         })
+    }
+
+    /// 返回配置文件路径，供对应的变更监听源复用。
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub(crate) fn read_content(path: &Path) -> Result<String> {
@@ -152,11 +106,8 @@ impl FileConfigStore {
 }
 
 #[async_trait]
-impl ConfigStore for FileConfigStore {
+impl ConfigBackend for FileConfigStore {
     async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
-        if let Some(cached) = self.initial_cache.lock().take() {
-            return Ok(cached);
-        }
         let path = self.path.clone();
         let loaded = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
             .await
@@ -174,16 +125,10 @@ impl ConfigStore for FileConfigStore {
         // 保留原始 StoreError（Conflict / NotFound / Validation）以便上层精准映射 HTTP 状态码
         modify(&mut config).map_err(|e| StoreError::from_anyhow("修改配置", e))?;
         let path = self.path.clone();
-        let cache = self.initial_cache.clone();
-        let last_fingerprint = self.last_fingerprint.clone();
         let written = tokio::task::spawn_blocking(move || -> ConfigStoreResult<DynamicConfig> {
             crate::store::validate_dynamic_config(&mut config)?;
             let content = serialize_yaml_config(&config, "序列化配置内容为 YAML")?;
-            let prev_fp = *last_fingerprint.lock();
-            *last_fingerprint.lock() = Some(content_fingerprint(&content));
-            *cache.lock() = None;
             if let Err(err) = Self::write_atomic(&path, &content) {
-                *last_fingerprint.lock() = prev_fp;
                 return Err(StoreError::from_anyhow("写回配置", err));
             }
             Ok(config)
@@ -191,13 +136,5 @@ impl ConfigStore for FileConfigStore {
         .await
         .map_err(|e| StoreError::from_anyhow("写回配置任务 join 失败", e.into()))??;
         Ok(Arc::new(written))
-    }
-
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>> {
-        Ok(self.event_tx.subscribe())
-    }
-
-    fn shutdown(&self) {
-        self.stop_watcher();
     }
 }

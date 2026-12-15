@@ -481,3 +481,76 @@ fn test_standalone_requires_console_enabled() {
         .expect_err("standalone=true 但未启用控制台应拒绝");
     assert!(format!("{err:?}").contains("console.standalone"));
 }
+
+#[test]
+fn test_mysql_poll_policy_defaults_and_custom_deserialization() {
+    let default_spec: DynamicConfigSpec =
+        yaml_serde::from_str("type: Mysql\nurl: mysql://root:pass@127.0.0.1:3306/galax\n")
+            .expect("默认 MySQL 配置应反序列化成功");
+    match default_spec {
+        DynamicConfigSpec::Mysql { poll, .. } => {
+            assert_eq!(poll, PollPolicyConfig::default());
+            assert_eq!(poll.interval_ms, 1000);
+            assert_eq!(poll.jitter_ms, 200);
+        }
+        _ => panic!("应反序列化为 Mysql 配置源"),
+    }
+
+    let custom_spec: DynamicConfigSpec = yaml_serde::from_str(
+        r#"
+type: Mysql
+url: mysql://root:pass@127.0.0.1:3306/galax
+poll:
+  interval_ms: 2500
+  jitter_ms: 50
+"#,
+    )
+    .expect("自定义 poll 配置应反序列化成功");
+    match custom_spec {
+        DynamicConfigSpec::Mysql { poll, .. } => {
+            assert_eq!(poll.interval_ms, 2500);
+            assert_eq!(poll.jitter_ms, 50);
+        }
+        _ => panic!("应反序列化为 Mysql 配置源"),
+    }
+}
+
+#[test]
+fn test_validate_rejects_invalid_mysql_poll_policy() {
+    let mysql_spec = |poll: PollPolicyConfig| DynamicConfigSpec::Mysql {
+        url: "mysql://root:pass@127.0.0.1:3306/galax".to_string(),
+        tls_sni_servername: None,
+        poll,
+    };
+
+    let mut cfg = cfg_with_port(8000);
+    cfg.dynamic_config = mysql_spec(PollPolicyConfig {
+        interval_ms: 99,
+        jitter_ms: 0,
+    });
+    let err = cfg.validate().expect_err("轮询间隔小于下限应校验失败");
+    assert!(
+        format!("{err:?}").contains("poll.interval_ms"),
+        "错误信息应提示 poll.interval_ms，实际: {err:?}"
+    );
+
+    cfg.dynamic_config = mysql_spec(PollPolicyConfig {
+        interval_ms: 1000,
+        jitter_ms: 1001,
+    });
+    let err = cfg.validate().expect_err("抖动超过轮询间隔应校验失败");
+    assert!(
+        format!("{err:?}").contains("poll.jitter_ms"),
+        "错误信息应提示 poll.jitter_ms，实际: {err:?}"
+    );
+
+    cfg.dynamic_config = mysql_spec(PollPolicyConfig {
+        interval_ms: 3_600_001,
+        jitter_ms: 0,
+    });
+    let err = cfg.validate().expect_err("轮询间隔超过上限应校验失败");
+    assert!(
+        format!("{err:?}").contains("poll.interval_ms"),
+        "错误信息应提示 poll.interval_ms，实际: {err:?}"
+    );
+}

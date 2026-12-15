@@ -65,6 +65,7 @@ impl GatewayConfig {
             DynamicConfigSpec::Mysql {
                 url,
                 tls_sni_servername,
+                poll,
             } => {
                 if url.trim().is_empty() {
                     anyhow::bail!("动态配置源 Mysql 的 url 不能为空");
@@ -73,6 +74,21 @@ impl GatewayConfig {
                     && sni.trim().is_empty()
                 {
                     anyhow::bail!("动态配置源 Mysql 的 tls_sni_servername 不能为空");
+                }
+                if poll.interval_ms < 100 {
+                    anyhow::bail!("动态配置源 Mysql 的 poll.interval_ms 不能小于 100 毫秒");
+                }
+                if poll.interval_ms > 3_600_000 {
+                    anyhow::bail!(
+                        "动态配置源 Mysql 的 poll.interval_ms 不能超过 3600000 毫秒(1 小时)"
+                    );
+                }
+                if poll.jitter_ms > poll.interval_ms {
+                    anyhow::bail!(
+                        "动态配置源 Mysql 的 poll.jitter_ms({}) 不能大于 poll.interval_ms({})",
+                        poll.jitter_ms,
+                        poll.interval_ms
+                    );
                 }
             }
             DynamicConfigSpec::Etcd {

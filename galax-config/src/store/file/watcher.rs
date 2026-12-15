@@ -3,17 +3,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use async_trait::async_trait;
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{
     DebounceEventResult, DebouncedEvent, DebouncedEventBatch, Debouncer, new_debouncer,
 };
-use tokio::sync::{Notify, broadcast};
-use tokio::task::JoinHandle;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::super::contracts::{ConfigChange, content_fingerprint};
+use super::super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
+use super::super::contracts::{ConfigStoreResult, StoreError};
 use crate::store::file::store::FileConfigStore;
-use galax_model::DynamicConfig;
 
 /// 单文件防抖变更监听器。
 ///
@@ -109,72 +109,69 @@ pub fn touches_target(events: &[DebouncedEvent], target_path: &Path) -> bool {
     })
 }
 
-/// 启动纯异步文件监听协程(构造时调用一次)，返回任务句柄。
-///
-/// # 设计原理（Why）
-/// 使用 `notify` 回调 + `tokio::sync::Notify` 驱动纯异步等待，并将重读与 YAML 解析卸载到
-/// `spawn_blocking`，避免阻塞 Tokio Worker；结合内容指纹去重屏蔽本地写回引发的自重读，
-/// 且仅发送原始快照事件交由 `CachedConfigStore` 统一计算 diff。
-pub(crate) fn spawn_watcher(
+/// 本地文件事件驱动的配置变更源。
+#[derive(Debug, Clone)]
+pub struct FileChangeSource {
     path: PathBuf,
-    event_tx: broadcast::Sender<ConfigChange>,
-    initial_cache: Arc<parking_lot::Mutex<Option<DynamicConfig>>>,
-    last_fingerprint: Arc<parking_lot::Mutex<Option<(usize, u64)>>>,
-    shutdown_token: CancellationToken,
-) -> Result<JoinHandle<()>> {
-    let watcher = SingleFileWatcher::watch(&path, "动态配置文件")?;
+}
 
-    let handle = tokio::spawn(async move {
-        let _watcher = watcher;
+impl FileChangeSource {
+    /// 构造基于指定配置文件路径的变更源（监听器在 `start` 时创建）。
+    pub fn new<P: AsRef<Path>>(path: P) -> Self {
+        Self {
+            path: path.as_ref().to_path_buf(),
+        }
+    }
+}
 
-        loop {
-            tokio::select! {
-                _ = shutdown_token.cancelled() => break,
-                _ = _watcher.changed() => {
-                    let path_cloned = path.clone();
-                    let cache_cloned = initial_cache.clone();
-                    let fp_cloned = last_fingerprint.clone();
-                    let parsed = tokio::task::spawn_blocking(move || {
-                        let content = match FileConfigStore::read_content(&path_cloned) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                log::error!("动态配置热重载读取失败: {:?}", e);
-                                return None;
+#[async_trait]
+impl ConfigChangeSource for FileChangeSource {
+    async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+        let watcher = SingleFileWatcher::watch(&self.path, "动态配置文件")
+            .map_err(|error| StoreError::from_anyhow("启动动态配置文件监听", error))?;
+        let path = self.path.clone();
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let _watcher = watcher;
+            loop {
+                tokio::select! {
+                    _ = task_shutdown.cancelled() => break,
+                    _ = _watcher.changed() => {
+                        let path_cloned = path.clone();
+                        let emitter_cloned = emitter.clone();
+                        let parsed = tokio::task::spawn_blocking(move || {
+                            let content = match FileConfigStore::read_content(&path_cloned) {
+                                Ok(content) => content,
+                                Err(error) => {
+                                    log::error!("动态配置热重载读取失败: {:?}", error);
+                                    return;
+                                }
+                            };
+                            if emitter_cloned.is_content_known(&content) {
+                                return;
                             }
-                        };
-                        let next_fp = content_fingerprint(&content);
-                        if *fp_cloned.lock() == Some(next_fp) {
-                            return None;
-                        }
-                        *cache_cloned.lock() = None;
-                        match FileConfigStore::parse_content(&content, &path_cloned) {
-                            Ok(new_cfg) => {
-                                *fp_cloned.lock() = Some(next_fp);
-                                Some(Arc::new(new_cfg))
+                            match FileConfigStore::parse_content(&content, &path_cloned) {
+                                Ok(new_config) => {
+                                    emitter_cloned.emit_content(&content, new_config);
+                                }
+                                Err(error) => {
+                                    emitter_cloned.mark_content_seen(&content);
+                                    log::error!("动态配置热重载扫描失败: {:?}", error);
+                                }
                             }
-                            Err(e) => {
-                                *fp_cloned.lock() = Some(next_fp);
-                                log::error!("动态配置热重载扫描失败: {:?}", e);
-                                None
-                            }
+                        })
+                        .await;
+                        if let Err(error) = parsed {
+                            log::error!("动态配置热重载阻塞任务异常退出: {:?}", error);
                         }
-                    })
-                    .await;
-
-                    match parsed {
-                        Ok(Some(new_cfg)) => {
-                            let _ = event_tx.send(ConfigChange::Snapshot(new_cfg));
-                        }
-                        Ok(None) => {}
-                        Err(e) => log::error!("动态配置热重载阻塞任务异常退出: {:?}", e),
                     }
                 }
             }
-        }
-
-        log::info!("动态配置监听任务已退出");
-    });
-    Ok(handle)
+            log::info!("动态配置监听任务已退出");
+        });
+        Ok(ChangeSubscription::new(shutdown, task))
+    }
 }
 
 #[cfg(test)]

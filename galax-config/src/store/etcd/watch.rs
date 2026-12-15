@@ -16,19 +16,16 @@
 //! - 键被删除时保留当前已加载快照，避免误删导致全量路由瞬间清空；
 //!   该语义与进程重启后“键不存在按空配置启动”不同，属于运行期安全降级策略。
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use etcd_client::{Client, Event, EventType, WatchOptions};
-use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::ConfigStoreResult;
-use crate::store::contracts::{ConfigChange, RetryBackoff, content_fingerprint};
+use crate::store::change::ChangeEmitter;
+use crate::store::contracts::{ConfigStoreResult, RetryBackoff, parse_yaml_config_blocking};
 
-use super::{ContentFingerprint, ETCD_OP_TIMEOUT, fetch_key_state};
-use crate::store::contracts::parse_yaml_config_blocking;
+use super::{ETCD_OP_TIMEOUT, fetch_key_state};
 
 /// 重连最小退避。
 const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(1);
@@ -43,8 +40,7 @@ const RECONNECT_JITTER_MAX_MS: u64 = 500;
 pub(super) struct EtcdWatchContext {
     pub(super) client: Client,
     pub(super) key: String,
-    pub(super) event_tx: broadcast::Sender<ConfigChange>,
-    pub(super) last_fingerprint: Arc<parking_lot::Mutex<Option<ContentFingerprint>>>,
+    pub(super) emitter: ChangeEmitter,
     pub(super) shutdown: CancellationToken,
 }
 
@@ -215,20 +211,19 @@ async fn handle_event(ctx: &EtcdWatchContext, event: &Event) {
 
 /// 处理来自 Watch 或重连对账的最新内容：指纹去重 → 解析校验 → 广播快照。
 async fn handle_external_content(ctx: &EtcdWatchContext, content: String) {
-    let fingerprint = content_fingerprint(&content);
-    if *ctx.last_fingerprint.lock() == Some(fingerprint) {
+    if ctx.emitter.is_content_known(&content) {
         return;
     }
     let operation = format!("解析 etcd 动态配置(key={})", ctx.key);
-    match parse_yaml_config_blocking(content, &operation).await {
+    let content_for_parse = content.clone();
+    match parse_yaml_config_blocking(content_for_parse, &operation).await {
         Ok(config) => {
-            *ctx.last_fingerprint.lock() = Some(fingerprint);
-            let _ = ctx.event_tx.send(ConfigChange::snapshot(config));
+            ctx.emitter.emit_content(&content, config);
         }
         Err(error) => {
-            // 记录已观测指纹，避免断线重连对账反复解析同一份非法配置刷屏；
+            // 记录已观测内容，避免断线重连对账反复解析同一份非法配置刷屏；
             // 内容变化后指纹不同，仍会重新解析并尝试热更新。
-            *ctx.last_fingerprint.lock() = Some(fingerprint);
+            ctx.emitter.mark_content_seen(&content);
             log::warn!(
                 "etcd 动态配置热更新解析或校验失败，保留旧快照 [key={}, error={}]",
                 ctx.key,

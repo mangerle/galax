@@ -1,8 +1,8 @@
 use super::*;
 use crate::store::file::watcher::effective_parent;
 use crate::store::{
-    ChangeMask, ConfigChange, ConfigNotification, ConfigRuntime, ConfigStore, ConfigStoreResult,
-    StoreError,
+    ChangeMask, ConfigBackend, ConfigNotification, ConfigRuntime, ConfigStoreResult,
+    FileChangeSource, StoreError,
 };
 use galax_model::RouteDefinition;
 use std::fs;
@@ -31,13 +31,6 @@ fn setup(tag: &str, yaml: &str) -> (PathBuf, FileConfigStore) {
 }
 
 async fn recv_notif(rx: &mut broadcast::Receiver<ConfigNotification>) -> ConfigNotification {
-    tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("等待文件变更事件超时(5s)")
-        .expect("broadcast 通道意外关闭或滞后")
-}
-
-async fn recv_change(rx: &mut broadcast::Receiver<ConfigChange>) -> ConfigChange {
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("等待文件变更事件超时(5s)")
@@ -126,7 +119,8 @@ async fn test_propagates_syntax_error() {
 #[tokio::test]
 async fn test_subscribe_detects_external_file_write() {
     let (path, backend) = setup("watch", "routes: []\nglobal_plugins: []\nservices: {}\n");
-    let store = crate::store::CachedConfigStore::new(Arc::new(backend))
+    let source = FileChangeSource::new(&path);
+    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
         .await
         .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
@@ -144,13 +138,17 @@ async fn test_subscribe_detects_external_file_write() {
 
 #[tokio::test]
 async fn test_subscribe_skips_unchanged_content() {
-    let (path, store) = setup("dedup", "routes: []\nglobal_plugins: []\nservices: {}\n");
+    let (path, backend) = setup("dedup", "routes: []\nglobal_plugins: []\nservices: {}\n");
+    let source = FileChangeSource::new(&path);
+    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
+        .await
+        .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
     let content_b = "routes:\n  - id: x\n    uri: lb://x\n    predicates:\n      path:\n        - \"/x/**\"\nglobal_plugins: []\nservices: {}\n";
 
     fs::write(&path, content_b).unwrap();
-    let _ = recv_change(&mut rx).await;
+    let _ = recv_notif(&mut rx).await;
 
     fs::write(&path, content_b).unwrap();
     let no_event = tokio::time::timeout(Duration::from_millis(1000), rx.recv()).await;
@@ -159,8 +157,9 @@ async fn test_subscribe_skips_unchanged_content() {
 
 #[tokio::test]
 async fn test_modify_all_events() {
-    let (_path, backend) = setup("crud", "routes: []\nglobal_plugins: []\nservices: {}\n");
-    let store = crate::store::CachedConfigStore::new(Arc::new(backend))
+    let (path, backend) = setup("crud", "routes: []\nglobal_plugins: []\nservices: {}\n");
+    let source = FileChangeSource::new(&path);
+    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
         .await
         .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
@@ -296,11 +295,12 @@ async fn test_initial_cache_invalidated_by_external_change() {
 
 #[tokio::test]
 async fn test_mcp_global_change_is_selective() {
-    let (_path, backend) = setup(
+    let (path, backend) = setup(
         "mcp-global",
         "routes: []\nglobal_plugins: []\nservices: {}\n",
     );
-    let store = crate::store::CachedConfigStore::new(Arc::new(backend))
+    let source = FileChangeSource::new(&path);
+    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
         .await
         .expect("CachedConfigStore 构造应成功");
     let mut rx = store.subscribe().await.expect("subscribe 应成功");
@@ -373,14 +373,15 @@ fn test_effective_parent_absolute_path() {
 
 #[tokio::test]
 async fn test_local_modify_suppresses_watcher_self_reread() {
-    let (_path, backend) = setup(
+    let (path, backend) = setup(
         "suppress-self",
         "routes: []\nglobal_plugins: []\nservices: {}\n",
     );
-    let mut backend_rx = backend.subscribe().await.expect("backend subscribe 应成功");
-    let store = crate::store::CachedConfigStore::new(Arc::new(backend))
+    let source = FileChangeSource::new(&path);
+    let store = crate::store::CachedConfigStore::new(Arc::new(backend), Arc::new(source))
         .await
         .expect("CachedConfigStore 构造应成功");
+    let mut rx = store.subscribe().await.expect("subscribe 应成功");
 
     store
         .modify_all(Box::new(|cfg| {
@@ -391,9 +392,11 @@ async fn test_local_modify_suppresses_watcher_self_reread() {
         .await
         .expect("modify_all 应成功");
 
-    let echo = tokio::time::timeout(Duration::from_millis(800), backend_rx.recv()).await;
+    let notification = recv_notif(&mut rx).await;
+    assert!(notification.mask.contains(ChangeMask::ROUTES));
+    let echo = tokio::time::timeout(Duration::from_millis(800), rx.recv()).await;
     assert!(
         echo.is_err(),
-        "本地写回已同步内容指纹，watcher 不应再次触发自重读或广播回流事件"
+        "本地写回产生的 watcher 回读事件应被快照 diff 去重，不得重复通知"
     );
 }

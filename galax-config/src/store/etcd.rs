@@ -24,13 +24,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use etcd_client::{Client, Compare, CompareOp, ConnectOptions, Txn, TxnOp};
-use tokio::sync::{Mutex, broadcast};
-use tokio::task::JoinHandle;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 use super::contracts::{
-    ConfigChange, ConfigModify, ConfigStore, ConfigStoreResult, StoreError, content_fingerprint,
-    parse_yaml_config_blocking, validate_and_serialize_yaml_blocking, with_timeout,
+    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, parse_yaml_config_blocking,
+    validate_and_serialize_yaml_blocking, with_timeout,
 };
 use galax_model::DynamicConfig;
 
@@ -43,11 +43,6 @@ const ETCD_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const ETCD_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// TCP 层保活探测间隔。
 const ETCD_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
-/// 本地配置事件广播通道容量（有界通道，消订阅端滞后走全量恢复）。
-const ETCD_EVENT_CHANNEL_CAPACITY: usize = 64;
-
-/// 最近一次观测到的配置内容指纹（长度 + 轻量哈希）。
-pub(super) type ContentFingerprint = (usize, u64);
 
 /// etcd 配置仓库构造参数。
 pub struct EtcdConfigParams {
@@ -105,24 +100,22 @@ struct EtcdKeyValue {
     mod_revision: i64,
 }
 
-/// 基于 etcd v3 的动态配置仓库。
+/// 基于 etcd v3 的动态配置仓库（持久化后端）。
+///
+/// 本类型只负责单键读取与 CAS 写入；Watch 订阅与重连对账由
+/// [`EtcdChangeSource`] 承担，并通过 [`ConfigChangeSource`] 接入 `CachedConfigStore`。
 pub struct EtcdConfigStore {
     client: Client,
     key: String,
     /// 进程内写操作互斥锁，与 etcd 跨进程 CAS 共同保证读改写顺序执行。
     write_lock: Mutex<()>,
-    event_tx: broadcast::Sender<ConfigChange>,
-    /// 最近一次已观测内容指纹；写成功后同步推进以屏蔽自身 Watch 回环。
-    last_fingerprint: Arc<parking_lot::Mutex<Option<ContentFingerprint>>>,
-    shutdown_token: CancellationToken,
-    watch_handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl EtcdConfigStore {
-    /// 异步初始化 etcd 客户端，读取初始 revision 并启动 Watch 监听。
+    /// 异步初始化 etcd 客户端；地址参数非法、etcd 不可达或认证失败时返回错误。
     ///
     /// # Errors
-    /// 地址参数非法、etcd 不可达、认证失败或读取初始键失败时返回对应 [`StoreError`]。
+    /// 参数非法、连接超时、认证失败等返回对应 [`StoreError`]。
     pub async fn new(params: EtcdConfigParams) -> ConfigStoreResult<Self> {
         params.validate()?;
         let EtcdConfigParams {
@@ -134,44 +127,18 @@ impl EtcdConfigStore {
         let endpoints = normalize_endpoints(endpoints);
         let key = key.trim().to_string();
         let client = connect_client(&endpoints, username, password).await?;
-
-        let state = fetch_key_state(&client, &key).await?;
-        let initial_fingerprint = state
-            .value
-            .as_ref()
-            .map(|value| content_fingerprint(&value.content));
-        let start_revision = watch::watch_start_revision(state.header_revision);
-        let (event_tx, _rx) = broadcast::channel(ETCD_EVENT_CHANNEL_CAPACITY);
-        let shutdown_token = CancellationToken::new();
-        let last_fingerprint = Arc::new(parking_lot::Mutex::new(initial_fingerprint));
-        let watch_ctx = watch::EtcdWatchContext {
-            client: client.clone(),
-            key: key.clone(),
-            event_tx: event_tx.clone(),
-            last_fingerprint: last_fingerprint.clone(),
-            shutdown: shutdown_token.clone(),
-        };
-        let watch_handle = watch::spawn_watch_task(watch_ctx, start_revision);
-        log::info!(
-            "etcd 动态配置监听已启动 [key={}, start_revision={}]",
-            key,
-            start_revision
-        );
         Ok(Self {
             client,
             key,
             write_lock: Mutex::new(()),
-            event_tx,
-            last_fingerprint,
-            shutdown_token,
-            watch_handle: parking_lot::Mutex::new(Some(watch_handle)),
         })
     }
 
-    fn stop_watch(&self) {
-        self.shutdown_token.cancel();
-        if let Some(handle) = self.watch_handle.lock().take() {
-            handle.abort();
+    /// 构造共享同一 etcd 客户端与键路径的 Watch 变更源。
+    pub fn change_source(&self) -> EtcdChangeSource {
+        EtcdChangeSource {
+            client: self.client.clone(),
+            key: self.key.clone(),
         }
     }
 
@@ -181,16 +148,8 @@ impl EtcdConfigStore {
             log::warn!("etcd 配置键不存在，按空配置处理 [key={}]", self.key);
             return Ok(DynamicConfig::default());
         };
-        let fingerprint = content_fingerprint(&value.content);
         let operation = format!("解析 etcd 动态配置(key={})", self.key);
-        let config = parse_yaml_config_blocking(value.content, &operation).await?;
-        // 仅在尚无基线时写入指纹：启动期若监听任务已先观测到更新内容并推进指纹，
-        // 本次较旧的读取结果不得覆盖它。
-        let mut guard = self.last_fingerprint.lock();
-        if guard.is_none() {
-            *guard = Some(fingerprint);
-        }
-        Ok(config)
+        parse_yaml_config_blocking(value.content, &operation).await
     }
 
     async fn modify_all_snapshot_inner(
@@ -213,19 +172,12 @@ impl EtcdConfigStore {
             validate_and_serialize_yaml_blocking(config, &serialize_operation).await?;
         commit_with_cas(&self.client, &self.key, &new_content, expected_mod_revision).await?;
         log::info!("已发布动态配置到 etcd [key={}]", self.key);
-        *self.last_fingerprint.lock() = Some(content_fingerprint(&new_content));
         Ok(Arc::new(config))
     }
 }
 
-impl Drop for EtcdConfigStore {
-    fn drop(&mut self) {
-        self.stop_watch();
-    }
-}
-
 #[async_trait]
-impl ConfigStore for EtcdConfigStore {
+impl ConfigBackend for EtcdConfigStore {
     async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
         self.load_config_inner().await
     }
@@ -233,13 +185,37 @@ impl ConfigStore for EtcdConfigStore {
     async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
         self.modify_all_snapshot_inner(modify).await
     }
+}
 
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>> {
-        Ok(self.event_tx.subscribe())
-    }
+/// etcd Watch 推送变更源。
+pub struct EtcdChangeSource {
+    client: Client,
+    key: String,
+}
 
-    fn shutdown(&self) {
-        self.stop_watch();
+#[async_trait]
+impl ConfigChangeSource for EtcdChangeSource {
+    async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+        let state = fetch_key_state(&self.client, &self.key).await?;
+        if let Some(value) = state.value {
+            // 记录初始观测内容，避免 Watch 首个事件或重连对账重复广播未变化内容。
+            emitter.mark_content_seen(&value.content);
+        }
+        let start_revision = watch::watch_start_revision(state.header_revision);
+        let shutdown = CancellationToken::new();
+        let ctx = watch::EtcdWatchContext {
+            client: self.client.clone(),
+            key: self.key.clone(),
+            emitter,
+            shutdown: shutdown.clone(),
+        };
+        let task = watch::spawn_watch_task(ctx, start_revision);
+        log::info!(
+            "etcd 动态配置监听已启动 [key={}, start_revision={}]",
+            self.key,
+            start_revision
+        );
+        Ok(ChangeSubscription::new(shutdown, task))
     }
 }
 

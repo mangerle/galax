@@ -8,13 +8,13 @@ use nacos_sdk::api::config::{
 };
 use nacos_sdk::api::error::Error as NacosError;
 use nacos_sdk::api::props::ClientProps;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 use super::contracts::{
-    ConfigChange, ConfigModify, ConfigStore, ConfigStoreResult, StoreError, content_fingerprint,
-    parse_yaml_config, parse_yaml_config_blocking, validate_and_serialize_yaml_blocking,
-    with_timeout,
+    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, parse_yaml_config,
+    parse_yaml_config_blocking, validate_and_serialize_yaml_blocking, with_timeout,
 };
 use galax_model::DynamicConfig;
 
@@ -47,57 +47,28 @@ pub struct NacosConfigParams {
     pub password: Option<String>,
 }
 
-/// 基于 Nacos 配置中心的动态配置。
+/// 基于 Nacos 配置中心的动态配置持久化后端。
 ///
 /// 一个 `dataId` 对应一份完整的 [`DynamicConfig`] YAML 字符串。
-/// 构造时通过 [`ConfigService::add_listener`] 注册监听(随 store 生命周期存活);
-/// Nacos 服务端经长连接推送变更(含本仓库 publish 后的回推)时,
-/// 监听回调解析校验后向 [`broadcast`](broadcast) 通道发布原始 [`ConfigChange`]，
-/// 由上层 `CachedConfigStore` 统一计算差异并广播细粒度通知。
+/// 本类型只负责持久化读写；Nacos 推送监听由对等的 [`NacosChangeSource`] 承担，
+/// 后者通过 [`ConfigChangeSource`] 接入 `CachedConfigStore`。
 ///
-/// 写操作经 [`ConfigStore::modify_all`]:本地写锁保护下
+/// 写操作经 [`ConfigBackend::modify_all`]:本地写锁保护下
 /// 「get_config → 闭包 → validate → publish_config」全程原子(进程内串行化)。
 /// 注意本地锁不能阻止外部写者(另一进程/人工在 Nacos 控制台直发同一 data_id),
 /// 部署要求上约定单写者(设计文档 §10)。
-///
-/// **客户端生命周期**:内部持有的 [`ConfigService`] 维护与服务端的长连接,
-/// 必须长期存活直至应用停止。本结构由上层 `Arc<dyn ConfigStore>` 持有,
-/// 与网关生命周期一致,符合官方「一个应用仅一个 Config 客户端且长期持有」的建议。
 pub struct NacosConfigStore {
     config_service: ConfigService,
     data_id: String,
     group: String,
     /// 写操作互斥锁,保证 read-modify-publish 原子性(进程内串行化)
     write_lock: Mutex<()>,
-    /// 原始变更事件广播通道(构造时创建一次,subscribe 复用)
-    event_tx: broadcast::Sender<ConfigChange>,
-    /// 后台配置监听消费任务句柄（Drop 时中止，防孤儿任务泄漏）
-    consumer_handle: tokio::task::JoinHandle<()>,
-    /// 优雅停机取消令牌
-    shutdown_token: CancellationToken,
-    /// 最近一次已知内容指纹，写回后同步推进以忽略 Nacos 服务端本地回推
-    last_fingerprint: Arc<parking_lot::Mutex<Option<(usize, u64)>>>,
 }
 
 impl NacosConfigStore {
-    fn stop_consumer(&self) {
-        self.shutdown_token.cancel();
-        self.consumer_handle.abort();
-    }
-}
-
-impl Drop for NacosConfigStore {
-    fn drop(&mut self) {
-        self.stop_consumer();
-    }
-}
-
-impl NacosConfigStore {
-    /// 异步初始化 Nacos 配置中心客户端并注册变更监听。
+    /// 异步初始化 Nacos 配置中心客户端（不启动变更监听）。
     ///
-    /// 参数语义与 [`galax_discovery::NacosDiscoveryClient::new`] 保持一致,
-    /// 额外接受 `data_id` 指定要监听的配置项。
-    /// 客户端属性构造复用 [`build_nacos_client_props`],与服务发现侧统一,避免漂移。
+    /// 参数语义与服务发现侧保持一致，额外接受 `data_id` 指定配置项。
     pub async fn new(params: NacosConfigParams) -> ConfigStoreResult<Self> {
         Self::try_new(params)
             .await
@@ -137,93 +108,26 @@ impl NacosConfigStore {
             .map_err(|e| anyhow::anyhow!("初始化 Nacos 配置中心客户端失败: {:?}", e))?;
 
         let group = spec.effective_group();
-        let (event_tx, _rx) = broadcast::channel(64);
-
-        // 监听器随 store 生命周期注册(设计文档 §4.4 契约变更:不再随接收端 drop 注销)。
-        // 事件串行化:notify 只写入合并邮箱,唯一消费任务串行处理
-        // 解析 → diff → 广播。乱序处理会让 diff 基线回退到更旧的配置,
-        // 后续增量事件漏报维度(数据面停留在旧路由/旧插件状态)。
-        let listener = Arc::new(NacosConfigListener {
-            pending: Arc::new(parking_lot::Mutex::new(None)),
-            wake: Arc::new(tokio::sync::Notify::new()),
-        });
-        tokio::time::timeout(
-            NACOS_OP_TIMEOUT,
-            config_service.add_listener(data_id.clone(), group.clone(), listener.clone()),
-        )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "注册 Nacos 配置监听超时(5s,data_id={}, group={}),服务端不可达",
-                data_id,
-                group
-            )
-        })?
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "注册 Nacos 配置监听失败(data_id={}, group={}): {:?}",
-                data_id,
-                group,
-                e
-            )
-        })?;
-
-        // 消费任务在 add_listener **成功之后**再启动:add_listener 失败时
-        // 不会残留阻塞在邮箱上的孤儿任务与通道(此前先 spawn 后注册,失败路径泄漏)。
-        let shutdown_token = CancellationToken::new();
-        let last_fingerprint = Arc::new(parking_lot::Mutex::new(None));
-        let consumer_handle = {
-            let handle = tokio::runtime::Handle::current();
-            let pending = listener.pending.clone();
-            let wake = listener.wake.clone();
-            let event_tx_clone = event_tx.clone();
-            let last_fp = last_fingerprint.clone();
-            let consumer_shutdown = shutdown_token.clone();
-            handle.spawn(async move {
-                loop {
-                    let notified = wake.notified();
-                    let content = pending.lock().take();
-                    let content = match content {
-                        Some(c) => c,
-                        None => {
-                            tokio::select! {
-                                _ = notified => continue,
-                                _ = consumer_shutdown.cancelled() => {
-                                    log::info!("Nacos 配置监听消费任务收到停机信号，退出");
-                                    break;
-                                }
-                            }
-                        }
-                    };
-                    let event_tx_ref = event_tx_clone.clone();
-                    let last_fp_ref = last_fp.clone();
-                    if let Err(e) = tokio::task::spawn_blocking(move || {
-                        NacosConfigListener::process_content(&event_tx_ref, &last_fp_ref, content);
-                    })
-                    .await
-                    {
-                        log::error!("Nacos 配置解析任务执行失败: {e}");
-                    }
-                }
-            })
-        };
-
         log::info!(
-            "Nacos 动态配置监听已启动 [data_id={}, group={}]",
+            "Nacos 动态配置客户端已初始化 [data_id={}, group={}]",
             data_id,
             group
         );
-
         Ok(Self {
             config_service,
             data_id,
             group,
             write_lock: Mutex::new(()),
-            event_tx,
-            consumer_handle,
-            shutdown_token,
-            last_fingerprint,
         })
+    }
+
+    /// 构造共享同一客户端与配置坐标的 Nacos 推送监听源。
+    pub fn change_source(&self) -> NacosChangeSource {
+        NacosChangeSource {
+            config_service: self.config_service.clone(),
+            data_id: self.data_id.clone(),
+            group: self.group.clone(),
+        }
     }
 
     /// 拉取配置原始内容（统一超时与友好错误映射）。
@@ -257,22 +161,14 @@ impl NacosConfigStore {
         );
         Ok((resp.content().to_string(), resp.md5().to_string()))
     }
-}
 
-impl NacosConfigStore {
     async fn load_config_inner(&self) -> ConfigStoreResult<DynamicConfig> {
         let (content, _) = self.fetch_content_with_md5().await?;
-        let fingerprint = content_fingerprint(&content);
         let operation = format!(
             "从 Nacos 加载配置(data_id={}, group={})",
             self.data_id, self.group
         );
-        let cfg = parse_yaml_config_blocking(content, &operation).await?;
-        let mut guard = self.last_fingerprint.lock();
-        if guard.is_none() {
-            *guard = Some(fingerprint);
-        }
-        Ok(cfg)
+        parse_yaml_config_blocking(content, &operation).await
     }
 
     async fn modify_all_inner(
@@ -289,7 +185,6 @@ impl NacosConfigStore {
         modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 Nacos 配置", error))?;
         let (config, new_content) =
             validate_and_serialize_yaml_blocking(config, "校验并序列化 Nacos 配置").await?;
-        let next_fp = content_fingerprint(&new_content);
 
         let use_cas = !cas_md5.is_empty();
         let data_id = self.data_id.clone();
@@ -340,15 +235,12 @@ impl NacosConfigStore {
             self.data_id,
             self.group
         );
-        // 同步推进指纹，屏蔽服务端立即回推同一配置内容引发的重复解析；
-        // 快照装饰器会在本调用返回后立即安装最新快照并产出精确变更通知。
-        *self.last_fingerprint.lock() = Some(next_fp);
         Ok(Arc::new(config))
     }
 }
 
 #[async_trait]
-impl ConfigStore for NacosConfigStore {
+impl ConfigBackend for NacosConfigStore {
     async fn load_config(&self) -> ConfigStoreResult<DynamicConfig> {
         self.load_config_inner().await
     }
@@ -356,30 +248,104 @@ impl ConfigStore for NacosConfigStore {
     async fn modify_all(&self, modify: ConfigModify<'_>) -> ConfigStoreResult<Arc<DynamicConfig>> {
         self.modify_all_inner(modify).await
     }
+}
 
-    async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigChange>> {
-        Ok(self.event_tx.subscribe())
-    }
+/// Nacos 配置中心推送监听源。
+pub struct NacosChangeSource {
+    config_service: ConfigService,
+    data_id: String,
+    group: String,
+}
 
-    fn shutdown(&self) {
-        self.stop_consumer();
+#[async_trait]
+impl ConfigChangeSource for NacosChangeSource {
+    async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+        // 事件串行化：notify 只写入合并邮箱，唯一消费任务串行解析并广播，
+        // 避免乱序消费导致旧配置覆盖新配置。
+        let listener = Arc::new(NacosConfigListener {
+            pending: Arc::new(parking_lot::Mutex::new(None)),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        });
+        tokio::time::timeout(
+            NACOS_OP_TIMEOUT,
+            self.config_service.add_listener(
+                self.data_id.clone(),
+                self.group.clone(),
+                listener.clone(),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            StoreError::Backend(format!(
+                "注册 Nacos 配置监听超时(5s,data_id={}, group={}),服务端不可达",
+                self.data_id, self.group
+            ))
+        })?
+        .map_err(|error| {
+            StoreError::Backend(format!(
+                "注册 Nacos 配置监听失败(data_id={}, group={}): {:?}",
+                self.data_id, self.group, error
+            ))
+        })?;
+
+        let pending = listener.pending.clone();
+        let wake = listener.wake.clone();
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let notified = wake.notified();
+                let content = pending.lock().take();
+                let content = match content {
+                    Some(content) => content,
+                    None => {
+                        tokio::select! {
+                            _ = notified => continue,
+                            _ = task_shutdown.cancelled() => {
+                                log::info!("Nacos 配置监听消费任务收到停机信号，退出");
+                                break;
+                            }
+                        }
+                    }
+                };
+                let emitter_ref = emitter.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    if emitter_ref.is_content_known(&content) {
+                        return;
+                    }
+                    match parse_yaml_config(&content) {
+                        Ok(new_config) => {
+                            emitter_ref.emit_content(&content, new_config);
+                        }
+                        Err(error) => {
+                            emitter_ref.mark_content_seen(&content);
+                            log::error!("Nacos 动态配置热重载解析失败: {:?}", error);
+                        }
+                    }
+                })
+                .await
+                {
+                    log::error!("Nacos 配置解析任务执行失败: {error}");
+                }
+            }
+        });
+        log::info!(
+            "Nacos 动态配置监听已启动 [data_id={}, group={}]",
+            self.data_id,
+            self.group
+        );
+        Ok(ChangeSubscription::new(shutdown, task))
     }
 }
 
 /// Nacos 配置变更监听器。
 ///
-/// SDK 在长连接收到变更时回调 [`ConfigChangeListener::notify`](同步上下文):
-/// 重新解析 + 校验后,与缓存的上一份配置 diff,产出细粒度事件批次广播。
-/// 解析失败时仅记录日志(回调签名不返回 Result,无法向上传播),基线不更新,
-/// 下次成功推送时 diff 的是累积变更,事件仍正确。
+/// SDK 在长连接收到变更时回调 [`ConfigChangeListener::notify`](同步上下文)：
+/// 回调运行在 SDK 同步线程，仅覆盖合并邮箱并唤醒消费任务，不做任何解析。
 struct NacosConfigListener {
-    /// 合并邮箱:未消费的最新推送(notify 持锁写,消费任务持锁取)。
-    /// 配置推送是「整份配置」语义,最新内容即最终状态,中间态可安全合并;
-    /// 相比有界通道满则丢弃,邮箱保证最新推送**必然**被消费——
-    /// 否则「最新推送被丢、旧推送被处理」,数据面停留在过期配置且此后
-    /// 无任何事件驱动收敛(永久陈旧)。
+    /// 合并邮箱：未消费的最新推送（整份配置语义，最新内容即最终状态）。
     pending: Arc<parking_lot::Mutex<Option<String>>>,
-    /// 唤醒消费任务(notify_one 带 permit 语义,与邮箱配套防漏唤醒)。
+    /// 唤醒消费任务（notify_one 带 permit 语义，与邮箱配套防漏唤醒）。
     wake: Arc<tokio::sync::Notify>,
 }
 
@@ -391,37 +357,9 @@ impl ConfigChangeListener for NacosConfigListener {
             config_resp.group(),
             config_resp.md5()
         );
-        // 回调运行在 SDK 同步线程:仅覆盖邮箱 + 唤醒,不做任何解析。
-        // 解析 + diff + 广播由唯一消费任务串行处理(spawn_blocking),
-        // 既避免大配置的 YAML 解析阻塞 SDK 回调线程,又保证两次推送的
-        // 处理顺序与到达顺序一致(覆盖只影响未消费的最新条目)。
         let content = config_resp.content().to_string();
         *self.pending.lock() = Some(content);
         self.wake.notify_one();
-    }
-}
-
-impl NacosConfigListener {
-    /// 串行消费一次推送：先校验内容指纹跳过重复/自回推内容，再解析并广播原始变更事件。
-    fn process_content(
-        event_tx: &broadcast::Sender<ConfigChange>,
-        last_fingerprint: &parking_lot::Mutex<Option<(usize, u64)>>,
-        content: String,
-    ) {
-        let next_fp = content_fingerprint(&content);
-        if *last_fingerprint.lock() == Some(next_fp) {
-            return;
-        }
-        match parse_yaml_config(&content) {
-            Ok(new_cfg) => {
-                *last_fingerprint.lock() = Some(next_fp);
-                let _ = event_tx.send(ConfigChange::snapshot(new_cfg));
-            }
-            Err(e) => {
-                *last_fingerprint.lock() = Some(next_fp);
-                log::error!("Nacos 动态配置热重载解析失败: {:?}", e);
-            }
-        }
     }
 }
 

@@ -5,3 +5,4 @@ pub mod watcher;
 mod tests;
 
 pub use store::FileConfigStore;
+pub use watcher::FileChangeSource;

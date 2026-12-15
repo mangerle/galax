@@ -14,9 +14,10 @@ use tokio_util::sync::CancellationToken;
 
 use galax_model::DynamicConfig;
 
+use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 use super::contracts::{
-    ConfigChange, ConfigModify, ConfigNotification, ConfigRuntime, ConfigStore, ConfigStoreResult,
-    RetryBackoff, StoreError, diff_configs,
+    ConfigBackend, ConfigChange, ConfigModify, ConfigNotification, ConfigRuntime,
+    ConfigStoreResult, RetryBackoff, StoreError, diff_configs,
 };
 
 /// 单个配置仓库装饰器的指标集合。
@@ -82,17 +83,19 @@ impl ConfigStoreMetrics {
 /// 配置仓库权威快照装饰器。
 ///
 /// # 设计原理（Why）
-/// 裸 [`ConfigStore`] 后端只负责持久化读写与发布 [`ConfigChange`]；内存权威快照、
-/// 差异计算、本地修订号、指标与细粒度 [`ConfigNotification`] 统一收敛到本装饰器。
-/// 写操作返回后立即提交新快照并广播；外部变更按事件类型处理：`Snapshot` 直接零重复
-/// I/O 提交，`Invalidated` 则回读后端最新内容后提交，失败时指数退避重试。
+/// 裸 [`ConfigBackend`] 后端只负责持久化读写，[`ConfigChangeSource`] 负责产生原始
+/// [`ConfigChange`]；内存权威快照、差异计算、本地修订号、指标与细粒度
+/// [`ConfigNotification`] 统一收敛到本装饰器。写操作返回后立即提交新快照并广播；
+/// 外部变更按事件类型处理：`Snapshot` 直接零重复 I/O 提交，`Invalidated` 则回读后端
+/// 最新内容后提交，失败时指数退避重试。
 ///
 /// # 权衡
 /// `Invalidated` 外部变更会多一次后端读取，配置变更属低频冷路径，以少量 I/O 换取
 /// 后端实现简洁与强一致性；敏感热路径应优先使用 [`snapshot`](ConfigRuntime::snapshot)
 /// 的零深拷贝共享句柄。
 pub struct CachedConfigStore {
-    backend: Arc<dyn ConfigStore>,
+    backend: Arc<dyn ConfigBackend>,
+    change_subscription: ChangeSubscription,
     snapshot: Arc<ArcSwap<DynamicConfig>>,
     event_tx: broadcast::Sender<ConfigNotification>,
     commit_lock: tokio::sync::Mutex<()>,
@@ -107,13 +110,20 @@ impl CachedConfigStore {
     ///
     /// # Errors
     /// 后端的首次订阅或初始配置加载失败时返回错误，避免控制面在无权威快照的情况下启动。
-    pub async fn new(backend: Arc<dyn ConfigStore>) -> ConfigStoreResult<Arc<Self>> {
-        let mut backend_rx = backend.subscribe().await?;
+    pub async fn new(
+        backend: Arc<dyn ConfigBackend>,
+        source: Arc<dyn ConfigChangeSource>,
+    ) -> ConfigStoreResult<Arc<Self>> {
+        let emitter = ChangeEmitter::new();
+        let mut backend_rx = emitter.subscribe();
+        // 先启动变更源再加载初始配置：推送源事件进入已订阅通道，轮询源先建立版本基线。
+        let change_subscription = source.start(emitter).await?;
         let initial = backend.load_config().await?;
         let metrics = Arc::new(ConfigStoreMetrics::new()?);
         let (event_tx, _) = broadcast::channel(64);
         let store = Arc::new(Self {
             backend,
+            change_subscription,
             snapshot: Arc::new(ArcSwap::from_pointee(initial)),
             event_tx,
             commit_lock: tokio::sync::Mutex::new(()),
@@ -127,7 +137,7 @@ impl CachedConfigStore {
     }
 
     /// 返回底层持久化仓库引用。
-    pub fn backend(&self) -> &Arc<dyn ConfigStore> {
+    pub fn backend(&self) -> &Arc<dyn ConfigBackend> {
         &self.backend
     }
 
@@ -311,7 +321,7 @@ impl ConfigRuntime for CachedConfigStore {
         if let Some(handle) = self.listener_task.lock().take() {
             handle.abort();
         }
-        self.backend.shutdown();
+        self.change_subscription.shutdown();
     }
 }
 

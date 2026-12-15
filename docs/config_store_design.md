@@ -5,11 +5,11 @@
 > 关联模块：galax-model、galax-config、galax-console、galax（数据面）
 
 > **当前权威实现契约（以现行代码为准）**：
-> - 持久化后端核心契约 `ConfigStore` 只保留 3 个方法：`load_config` / `modify_all`（返回持久化后的 `Arc<DynamicConfig>`）/ `subscribe`（返回 `broadcast::Receiver<ConfigChange>`），不再混入快照、修订号、指标或通知优化标记。
-> - 后端原始变更事件统一为 `ConfigChange::{Snapshot(Arc<DynamicConfig>), Invalidated}`：快照型后端直接携带完整快照供上层零重复 I/O 提交，失效型后端只发唤醒信号由上层重读。
-> - 控制面/控制台使用的权威运行期视图为 `ConfigRuntime`（由 `CachedConfigStore` 实现）：维护共享快照、本地修订号、Prometheus 指标与细粒度通知 `ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`，数据面按 `ChangeMask` 增量重建。
+> - 配置仓库按三层拆分：持久化后端 `ConfigBackend`（只保留 `load_config` / `modify_all`，返回持久化后的 `Arc<DynamicConfig>`）、变更检测源 `ConfigChangeSource`（`start(ChangeEmitter) -> ChangeSubscription`）与权威运行期视图 `ConfigRuntime`（由 `CachedConfigStore` 装配 backend + source 实现）。
+> - 公共变更层 `store/change/` 统一提供 `ChangeEmitter`（有界广播通道 + 原始内容指纹去重）、`ChangeSubscription`（RAII 取消/回收后台任务）与 `PollingSource`/`RevisionedBackend` 通用轮询驱动；推送型后端（File/Nacos/etcd）只负责传输监听，轮询型后端（MySQL）只实现版本探测 `poll_revision()`，不再各自手写轮询循环、广播通道与停机清理。
+> - 后端原始变更事件统一为 `ConfigChange::{Snapshot(Arc<DynamicConfig>), Invalidated}`；控制面/控制台通过 `ConfigRuntime` 获取权威共享快照、本地修订号、Prometheus 指标与细粒度通知 `ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`。
 > - 公共 YAML/JSON 解析、校验、序列化、统一超时、指数退避与抖动收敛到 `galax-config/src/store/contracts/{codec,helpers,backoff}.rs`，各后端不再重复实现。
-> - MySQL 后端已重构为单表版本化 JSON 快照 `config_snapshots`（见 §7 说明）；其约 1s 的版本轮询同步适合中小规模集群，大规模集群或强实时同步场景建议选用 Nacos / etcd 的推送与 Watch 订阅机制。
+> - MySQL 后端采用单表版本化 JSON 快照 `config_snapshots`（见 §7 说明），由通用 `PollingSource` 按可选配置 `dynamic_config.poll.interval_ms`（默认 1000ms，范围 100..=3600000）与 `poll.jitter_ms`（默认 200ms，不大于 interval）轮询版本变化；该模式适合中小规模集群，大规模集群或强实时同步场景建议选用 Nacos / etcd 的推送与 Watch 订阅机制。
 > - 新增 etcd v3 后端（`galax-config/src/store/etcd.rs`）：单键存完整 YAML 快照，写路径以 `mod_revision`/`create_revision` 事务 CAS 串行化，订阅走 Watch + 断线重连全量对账。
 > - `DynamicConfig` 已移除控制台用户等管理面数据，只承载网关运行时配置；控制台用户、审计日志、共享登录限流与节点注册由独立管理端数据库（`docs/sql/console.sql`）持久化。
 > - 下文 §1–§3.3 及 §7.1–§7.3 保留 v9 演进背景与设计推导作为历史参考。

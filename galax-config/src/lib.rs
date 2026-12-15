@@ -20,14 +20,15 @@ pub use startup::{
     AccessLogConfig, AccessLogFormat, AccessLogQueryPolicy, AdminConsoleConfig,
     AdminDatabaseConfig, AnsiMode, ConsoleConfig, ConsoleTarget, DynamicConfigSpec, FileLogConfig,
     GatewayConfig, HttpConfig, LogConfig, LogFormat, LogRotation, ObservabilityConfig,
-    TimestampConfig, TlsConfig,
+    PollPolicyConfig, TimestampConfig, TlsConfig,
 };
 pub use store::EtcdConfigStore;
-pub use store::FileConfigStore;
 pub use store::MysqlConfigStore;
 pub use store::NacosConfigStore;
 pub use store::{
-    CachedConfigStore, ChangeMask, ConfigChange, ConfigModify, ConfigNotification, ConfigRuntime,
-    ConfigStore, ConfigStoreHandle, ConfigStoreResult, DiscoveryDiff, StoreError, diff_configs,
-    map_validation_error, validate_dynamic_config,
+    CachedConfigStore, ChangeEmitter, ChangeMask, ChangeSubscription, ConfigBackend, ConfigChange,
+    ConfigChangeSource, ConfigModify, ConfigNotification, ConfigRuntime, ConfigStoreHandle,
+    ConfigStoreResult, DiscoveryDiff, PollPolicy, PollingSource, RevisionedBackend, StoreError,
+    diff_configs, map_validation_error, validate_dynamic_config,
 };
+pub use store::{FileChangeSource, FileConfigStore};

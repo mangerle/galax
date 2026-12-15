@@ -129,6 +129,10 @@ dynamic_config:
   # MySQL 数据库配置源:表结构需先执行 docs/sql/mysql.sql 初始化。
   type: "Mysql"
   url: "mysql://root:123456@127.0.0.1:3306/galax"
+  # 可选的配置版本轮询调度（仅 Mysql 等轮询型配置源使用；省略时使用默认值）
+  # poll:
+  #   interval_ms: 1000   # 轮询间隔，默认 1000ms，范围 100..=3600000
+  #   jitter_ms: 200      # 随机抖动上限，默认 200ms，必须 <= interval_ms
   # 本地文件配置源(切换回时替换上方 Mysql 配置即可):
   # type: "File"
   # path: "./gateway-dynamic.yaml"
