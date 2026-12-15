@@ -8,9 +8,9 @@ use super::super::bucket::{
     BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, PathEntriesMap,
     shard_key_for_segments,
 };
-use super::super::fallback::{
-    FallbackEntry, RouteChain, catch_all_bare_prefix, extract_static_first_segment,
-    split_catch_all_pattern,
+use super::super::fallback::{FallbackEntry, RouteChain};
+use super::super::pattern::{
+    catch_all_bare_prefix, extract_static_first_segment, split_catch_all_pattern,
 };
 use super::PathBuilderMap;
 

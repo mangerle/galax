@@ -4,7 +4,8 @@ use crate::route::{Route, normalize_host};
 
 use super::bucket::{HostBucket, LeafBucket, request_lookup_shards};
 use super::fallback::matches_fallback_path_opt;
-use super::path_util::{ParsedQuery, first_non_empty_segment};
+use super::path::first_non_empty_segment;
+use super::query::ParsedQuery;
 use super::{RouteEntry, RouteRegistry};
 
 /// 路由桶匹配结果引用 + 可选路径参数列表。

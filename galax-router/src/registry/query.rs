@@ -1,16 +1,6 @@
 use std::borrow::Cow;
 
-/// 遍历路径中的非空分段（跳过前导斜杠与连续斜杠）。
-#[inline]
-pub(crate) fn non_empty_segments(path: &str) -> impl Iterator<Item = &str> + '_ {
-    path.split('/').filter(|segment| !segment.is_empty())
-}
-
-/// 提取路径中的首个非空分段，空路径返回 `None`。
-#[inline]
-pub(crate) fn first_non_empty_segment(path: &str) -> Option<&str> {
-    non_empty_segments(path).next()
-}
+use galax_model::url_util::percent_decode;
 
 /// 单次解析并复用解码结果的 Query 参数集合。
 pub(crate) struct ParsedQuery<'a> {
@@ -53,43 +43,12 @@ fn parse_query<'a>(query_str: &'a str) -> Vec<(Cow<'a, str>, Cow<'a, str>)> {
     entries
 }
 
-/// 格式化路径，使之与 matchit 兼容。
-/// - `"/api/**"` 转换为多段 catch-all `"/api/{*path}"`(匹配任意层级)
-/// - `"/api/*"` 转换为单段参数 `"/api/{seg}"`(仅匹配单段,与 Spring 语义一致)
-pub(crate) fn format_matchit_path(pattern: &str) -> String {
-    let mut p = pattern.to_string();
-    if !p.starts_with('/') {
-        p.insert(0, '/');
-    }
-    let prefix = |rest: &str| -> Option<String> {
-        let rest = rest.trim_end_matches('/');
-        if rest.is_empty() {
-            None
-        } else {
-            Some(rest.to_string())
-        }
-    };
-    if let Some(rest) = p.strip_suffix("/**") {
-        return match prefix(rest) {
-            None => "/{*path}".to_string(),
-            Some(prefix) => format!("{prefix}/{{*path}}"),
-        };
-    }
-    if let Some(rest) = p.strip_suffix("/*") {
-        return match prefix(rest) {
-            None => "/{seg}".to_string(),
-            Some(prefix) => format!("{prefix}/{{seg}}"),
-        };
-    }
-    p
-}
-
 /// 按需对 URL 片段执行百分比解码：若不包含 `%` 与 `+`，直接零拷贝借用返回，消除堆分配。
 #[inline]
 pub(crate) fn percent_decode_cow(raw: &str) -> Cow<'_, str> {
     if !raw.contains('%') && !raw.contains('+') {
         Cow::Borrowed(raw)
     } else {
-        Cow::Owned(galax_model::url_util::percent_decode(raw))
+        Cow::Owned(percent_decode(raw))
     }
 }

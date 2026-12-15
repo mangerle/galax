@@ -7,7 +7,7 @@ use galax_model::route::is_valid_wildcard_placement;
 use crate::RouteRegistryError;
 use crate::registry::RouteEntry;
 use crate::registry::bucket::HostBucket;
-use crate::registry::path_util::format_matchit_path;
+use crate::registry::pattern::format_matchit_path;
 use crate::route::{CompiledHostPattern, Route, StringInterner};
 
 mod host_bucket;

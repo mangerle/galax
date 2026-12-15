@@ -2,7 +2,9 @@ mod bucket;
 mod builder;
 mod fallback;
 mod matcher;
-mod path_util;
+mod path;
+mod pattern;
+mod query;
 
 #[cfg(test)]
 mod tests;

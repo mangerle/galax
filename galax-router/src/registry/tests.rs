@@ -1,5 +1,5 @@
 use super::*;
-use crate::registry::path_util::format_matchit_path;
+use crate::registry::pattern::format_matchit_path;
 use galax_model::{HeaderMatch, Predicates, RegexSpec, RouteDefinition};
 use std::collections::HashMap;
 
